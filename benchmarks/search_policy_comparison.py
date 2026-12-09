@@ -363,6 +363,22 @@ def validate_reference_diagnostics(run, protocol):
     require(cost <= run["metric_and_candidate_serialization_ms"], label + ": diagnostic time exceeds metric time")
 
 
+def validate_factorial_failure_work(run):
+    label = run["run_id"] + ".factorial_failure_work"
+    work = run.get("factorial_failure_work")
+    require(isinstance(work, dict), label + ": missing counted failure receipt")
+    joint, energy_only, other, unresolved = (
+        integer(work.get(key), label + "." + key)
+        for key in ("known_joint_evaluations", "known_energy_only_evaluations",
+                    "known_other_evaluations", "unresolved_evaluations")
+    )
+    indeterminate = boolean(work.get("indeterminate"), label + ".indeterminate")
+    require(not indeterminate and unresolved == run["unknown_evaluation_work"] == 0,
+            label + ": equal-work comparison requires a determinate receipt")
+    require(joint == run["measured_joint_evaluations"] and energy_only == other == 0,
+            label + ": counted failure work disagrees with measured calls")
+
+
 def validate_replica_diagnostics(run):
     label = run["run_id"] + ".replica_bh"
     d = run.get("replica_bh")
@@ -596,9 +612,9 @@ def validate_records(records):
     elif replica_protocol:
         arms = tuple(unique(p.get("arms"), "protocol.arms"))
         selectable = ALL_REPLICA_ARMS if steric_protocol else REPLICA_ARMS
-        require(all(arm in ARMS + selectable for arm in arms) and any(arm in selectable for arm in arms),
+        require(all(arm in ARMS + selectable + FACTORIAL_ARMS for arm in arms) and any(arm in selectable for arm in arms),
                 "replica protocol requires at least one declared replica arm")
-        require(any(arm in STERIC_ARMS for arm in arms) == steric_protocol,
+        require(any(arm in STERIC_ARMS + FACTORIAL_ARMS[2:] for arm in arms) == steric_protocol,
                 "steric protocol requires at least one declared steric arm")
         require(p.get("replica_bh") == REPLICA_CONFIG, "unsupported replica controller configuration")
         refinement = "floor_15_percent_of_total_joint_cap_hard_refinement" if steric_protocol else "none_search_only_smoke"
@@ -630,6 +646,7 @@ def validate_records(records):
         integer(cap, "evaluation cap", 1)
     budgets = caps if mode == "evaluations" else unique(p.get("time_budgets_ms"), "protocol.time_budgets_ms")
     if mode == "search_time":
+        require(not set(arms).intersection(FACTORIAL_ARMS), "factorial arms require fixed evaluation budgets")
         for deadline in budgets:
             require(number(deadline, "time budget", 0) > 0, "time budget must be positive")
         require(caps == [p.get("time_evaluation_cap")], "time mode must have one declared safety evaluation cap")
@@ -658,7 +675,8 @@ def validate_records(records):
         elif kind == "candidate":
             run_id, selection = record.get("run_id"), record.get("selection")
             require(run_id in runs and selection in SELECTIONS, "candidate has no preceding run or invalid selection")
-            scope = ("observer_capture_ordinal_not_native_lineage" if selection == "common" else "native_strategy_candidate_lineage")
+            scope = ("observer_capture_ordinal_not_native_lineage" if selection == "common"
+                     and runs[run_id]["strategy"] not in FACTORIAL_ARMS else "native_strategy_candidate_lineage")
             require(record.get("identity_scope") == scope, "candidate identity scope mismatch")
             require(isinstance(record.get("candidate"), dict), "missing candidate object")
             candidates[run_id][selection].append(record["candidate"])
@@ -714,6 +732,8 @@ def validate_records(records):
             integer(run.get(field), run_id + "." + field)
         calls = run["measured_joint_evaluations"]
         require(calls <= cap and run["unused_evaluation_cap"] == cap - calls, run_id + ": hard evaluation cap violated")
+        if arm in FACTORIAL_ARMS and run["status"] == "search_error" and run.get("controller_joint_evaluations") is None:
+            validate_factorial_failure_work(run)
         require(run["measured_energy_only_evaluations"] == run["unknown_evaluation_work"] == 0,
                 run_id + ": unaccounted or incompatible evaluation work")
         require(run["backend_evaluation_errors"] <= calls and run["measured_calls_in_failed_solves"] <= calls,
@@ -796,7 +816,7 @@ def validate_records(records):
             close(stage["reference_local_stage_ms"] + stage["search_and_controller_ms"],
                   run["search_ms"], label + ".total_search_and_reference")
             close(stage["repulsion_grid_setup_ms"],
-                  fixtures[name]["repulsion_grid_build_ms"] if arm in STERIC_ARMS else 0,
+                  fixtures[name]["repulsion_grid_build_ms"] if arm in STERIC_ARMS + FACTORIAL_ARMS[2:] else 0,
                   label + ".grid_setup")
         if replica_protocol:
             validate_reference_diagnostics(run, p)
@@ -1265,6 +1285,17 @@ def self_test():
                     r["search_plus_selection_ms"] = 2.0
                     self.rows.append(r)
             self.rows.append({"record": "completion", "completed": True})
+
+        def test_factorial_uncertain_failure_blocks_equal_work(self):
+            work = dict(known_joint_evaluations=5, known_energy_only_evaluations=0,
+                        known_other_evaluations=0, unresolved_evaluations=0, indeterminate=False)
+            row = dict(run_id="test", factorial_failure_work=work,
+                       measured_joint_evaluations=5, unknown_evaluation_work=0)
+            validate_factorial_failure_work(row)
+            for unresolved in (0, 3):
+                with self.assertRaisesRegex(ValueError, "equal-work comparison requires"):
+                    validate_factorial_failure_work(dict(row, unknown_evaluation_work=unresolved,
+                        factorial_failure_work=dict(work, unresolved_evaluations=unresolved, indeterminate=True)))
 
         def test_checkpoint_work_and_parent_audit(self):
             receipt = dict(checkpoint_before_proposal=5, joint_evaluations_at_checkpoint=70,

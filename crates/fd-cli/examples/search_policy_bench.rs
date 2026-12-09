@@ -33,7 +33,7 @@ use fd_optim::csa::{
 };
 use fd_optim::lga::LgaConfig;
 use fd_optim::mc_search::restart::{run_checkpoint_mc, CheckpointDiagnostics, CheckpointPolicy};
-use fd_optim::mc_search::steric_bank::{run_steric_bank_factorial, StericBankCell};
+use fd_optim::mc_search::steric_bank::{run_steric_bank_factorial_with_observer, StericBankCell};
 use fd_optim::mc_search::{
     derive_stream_rng, optimize_pose_local_counted, CandidatePose, CountedLocalOptResult,
     LocalOptConfig, LocalOptOutcome, LocalOptWork, OptimizerVariant, PoseEnergy, PoseEvaluation,
@@ -196,6 +196,10 @@ struct Options {
 
 impl Options {
     fn parse() -> AnyResult<Option<Self>> {
+        Self::parse_args(std::env::args().skip(1))
+    }
+
+    fn parse_args(mut args: impl Iterator<Item = String>) -> AnyResult<Option<Self>> {
         let mut o = Self {
             fixtures: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../fixtures/pdb_complexes"),
@@ -216,7 +220,6 @@ impl Options {
             output: None,
             source_revision: "unspecified".into(),
         };
-        let mut args = std::env::args().skip(1);
         let mut explicit_eval_budgets = false;
         let mut explicit_time_cap = false;
         let mut explicit_arms = false;
@@ -287,6 +290,9 @@ impl Options {
                 "--source-revision" => o.source_revision = value,
                 _ => return Err(format!("unknown argument {key}").into()),
             }
+        }
+        if o.has_factorial_arms() && !o.time_budgets_ms.is_empty() {
+            return Err("steric bank factorial arms require fixed evaluation budgets".into());
         }
         if explicit_eval_budgets && !o.time_budgets_ms.is_empty() {
             return Err("--budgets and --time-budgets-ms are mutually exclusive".into());
@@ -848,9 +854,11 @@ struct MeasuredEvaluator<'a> {
     prepared: PreparedGridEvaluator<'a>,
     steric: Option<PreparedStericGridEvaluator<'a>>,
     refined_protocol: bool,
+    factorial_capture: bool,
     checkpoint_geometry: RefCell<Option<BatchGeometry>>,
     local_batches: Cell<usize>,
     promotion_started: Cell<Option<Instant>>,
+    promotion_start_calls: Cell<usize>,
     promotion_ms: Cell<f64>,
     scratch: RefCell<BenchmarkScratch>,
     calls: Cell<usize>,
@@ -926,9 +934,11 @@ impl<'a> MeasuredEvaluator<'a> {
             prepared: PreparedGridEvaluator::new(&fixture.system, grid)?,
             steric: None,
             refined_protocol: false,
+            factorial_capture: false,
             checkpoint_geometry: RefCell::new(None),
             local_batches: Cell::new(0),
             promotion_started: Cell::new(None),
+            promotion_start_calls: Cell::new(0),
             promotion_ms: Cell::new(0.0),
             scratch: RefCell::new(BenchmarkScratch {
                 grid: GridEvalScratch::new(),
@@ -1203,6 +1213,7 @@ impl MeasuredEvaluator<'_> {
         let mut results = Vec::with_capacity(starts.len());
         if promotion && self.promotion_started.get().is_none() {
             self.promotion_started.set(Some(Instant::now()));
+            self.promotion_start_calls.set(self.calls.get());
         }
         for (pose, &budget) in starts.iter().zip(budgets) {
             let local_id = self.local_calls.get();
@@ -1253,6 +1264,10 @@ impl MeasuredEvaluator<'_> {
                         .borrow_mut()
                         .entry(format!("{:?}", outcome.termination))
                         .or_default() += 1;
+                    if self.factorial_capture {
+                        results.push(counted);
+                        continue;
+                    }
                     let heavy: Vec<_> = self
                         .fixture
                         .heavy
@@ -2215,6 +2230,7 @@ fn run_one(
     );
     let cancel = AtomicBool::new(false);
     let mut eval = MeasuredEvaluator::new(f, spec.budget, &cancel)?;
+    eval.factorial_capture = spec.arm.factorial_cell().is_some();
     eval.refined_protocol = (options.has_replica_arms() && options.has_steric_arms())
         || options.has_factorial_arms()
         || options.has_checkpoint_arms();
@@ -2236,6 +2252,7 @@ fn run_one(
     let mut checkpoint = None;
     let mut csa_traj_label: Option<&'static str> = None;
     let mut factorial_diag = None;
+    let mut factorial_failure = None;
     let (mut result, mut replica) = if let Some(policy) = &policy {
         (run_strategy(&eval, &cfg, policy, Some(&cancel)), None)
     } else if let Some(cell) = spec.arm.factorial_cell() {
@@ -2251,19 +2268,42 @@ fn run_one(
             lambda: 1.0,
             promotion: true,
         };
-        match run_steric_bank_factorial(
+        match run_steric_bank_factorial_with_observer(
             handles,
             &promotion,
             &cfg,
             cell,
             &|c| fixture_geometry_valid(f, &c.pose, &c.atom_coords),
+            &|candidate| {
+                if let Some(progress) = &eval.reference_progress {
+                    progress.borrow_mut().observe(
+                        candidate.energy.search_objective,
+                        eval.local_calls.get() - 1,
+                        eval.calls.get(),
+                        start,
+                    );
+                }
+                eval.pool.borrow_mut().push(candidate.clone());
+            },
             Some(&cancel),
         ) {
             Ok((counted, diag)) => {
                 factorial_diag = Some(diag);
                 (Ok(counted.result), None)
             }
-            Err(failed) => (Err(failed.error), None),
+            Err(failed) => {
+                let ([work], [unresolved], [indeterminate]) = (
+                    failed.task_work.as_slice(),
+                    failed.task_unresolved_evaluations.as_slice(),
+                    failed.task_indeterminate_evaluations.as_slice(),
+                ) else {
+                    return Err(
+                        "factorial controller returned an invalid single-task receipt".into(),
+                    );
+                };
+                factorial_failure = Some((*work, *unresolved, *indeterminate));
+                (Err(failed.error), None)
+            }
         }
     } else if let Arm::Checkpoint(mode) = spec.arm {
         let observed = Cell::new(None);
@@ -2407,7 +2447,10 @@ fn run_one(
         .as_ref()
         .and_then(|r| r.diagnostics.steric.as_ref())
         .map_or(0, |r| r.promotion_work.joint_evaluations);
-    if !spec.arm.is_steric() && reserve > 0 {
+    if spec.arm.factorial_cell().is_some() && eval.promotion_started.get().is_some() {
+        promotion_used = eval.calls.get() - eval.promotion_start_calls.get();
+    }
+    if spec.arm.factorial_cell().is_none() && !spec.arm.is_steric() && reserve > 0 {
         if let Ok(r) = &mut result {
             promotion_used = refine_hard_controls(&eval, &cfg, reserve)?;
             r.accounting.total_joint_evaluations += promotion_used;
@@ -2417,7 +2460,7 @@ fn run_one(
         }
     }
     let search_ms = elapsed_ms(start);
-    let extra_grid_ms = if options.has_replica_arms() && spec.arm.is_steric() {
+    let extra_grid_ms = if spec.arm.is_steric() {
         f.repulsion_grid_ms
     } else {
         0.0
@@ -2509,7 +2552,22 @@ fn run_one(
         spec.budget.saturating_sub(eval.calls.get()),
     );
     j.number("measured_energy_only_evaluations", 0);
-    j.number("unknown_evaluation_work", 0);
+    j.number(
+        "unknown_evaluation_work",
+        factorial_failure.map_or(0, |(_, unresolved, _)| unresolved),
+    );
+    if let Some((work, unresolved, indeterminate)) = factorial_failure {
+        let mut receipt = Json::new();
+        receipt.number("known_joint_evaluations", work.joint_evaluations);
+        receipt.number(
+            "known_energy_only_evaluations",
+            work.energy_only_evaluations,
+        );
+        receipt.number("known_other_evaluations", work.other_evaluations);
+        receipt.number("unresolved_evaluations", unresolved);
+        receipt.boolean("indeterminate", indeterminate);
+        j.raw("factorial_failure_work", receipt.finish());
+    }
     j.number("backend_evaluation_errors", eval.backend_errors.get());
     j.number("prevented_calls_at_cap", eval.prevented_calls.get());
     j.number(
@@ -2662,7 +2720,10 @@ fn run_one(
             });
             j.string(
                 "status",
-                if replica_mismatch || checkpoint_mismatch {
+                if replica_mismatch
+                    || checkpoint_mismatch
+                    || (spec.arm.factorial_cell().is_some() && !controller_matches)
+                {
                     "search_error"
                 } else if eval.initial_deadline_interrupted.get() {
                     "initialization_deadline_exhausted"
@@ -2721,7 +2782,11 @@ fn run_one(
             j.string("error", &e.to_string());
             j.string(
                 "counter_accounting_status",
-                "controller_unavailable_independent_actual_calls_known",
+                if factorial_failure.is_some() {
+                    "factorial_failure_work_recorded"
+                } else {
+                    "controller_unavailable_independent_actual_calls_known"
+                },
             );
             j.raw("controller_joint_evaluations", "null".into());
             j.raw("controller_matches_measured", "null".into());
@@ -2739,7 +2804,7 @@ fn run_one(
             j.string("selection", selection);
             j.string(
                 "identity_scope",
-                if selection == "common" {
+                if selection == "common" && spec.arm.factorial_cell().is_none() {
                     "observer_capture_ordinal_not_native_lineage"
                 } else {
                     "native_strategy_candidate_lineage"
@@ -2881,7 +2946,7 @@ fn run(options: Options) -> AnyResult<()> {
         header.string("initial_slot_accounting_scope", "raw CPU cohort and packed FP32 start fingerprints name the submitted inputs; initial_attempts counts admitted rows and initial_slots_initialized is seed-bank occupancy");
         header.string("timing_design", "CUDA session and shared fixture grid build precede search; each repeat packs starts and allocates a fresh workspace; search includes upload, all resident rounds and final device readback; final host reconstruction, clustering, metrics and JSONL output are outside search");
     } else {
-        header.string("common_output_policy", if options.has_checkpoint_arms() { "geometry-checked hard local outcomes, including Metropolis-rejected proposals; objective-sorted retained-graph 2A clustering, K=9, no energy window; separate from restart banks" } else if options.has_steric_arms() { "geometry-checked hard local outcomes and qualified hard promotions; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window; never feeds back" } else { "all eligible finite feasible local minima, including native-rejected proposals; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window, no pool truncation; never feeds back" });
+        header.string("common_output_policy", if options.has_factorial_arms() { "factorial cells capture eligible position-zero hard minima and qualified terminal hard promotions before native clustering; common output uses objective-sorted retained-graph 2A clustering, K=9, no energy window" } else if options.has_checkpoint_arms() { "geometry-checked hard local outcomes, including Metropolis-rejected proposals; objective-sorted retained-graph 2A clustering, K=9, no energy window; separate from restart banks" } else if options.has_steric_arms() { "geometry-checked hard local outcomes and qualified hard promotions; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window; never feeds back" } else { "all eligible finite feasible local minima, including native-rejected proposals; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window, no pool truncation; never feeds back" });
         header.string("native_policy_scope", if options.has_checkpoint_arms() { "16 hard-objective MC chains with native output retention; fixed restart slots and per-slot evaluation quotas" } else { "complete untuned policies; MC chain quotas, LGA population with local rate 1, CSA bank and default cutoff schedule differ; native retention remains different" });
         header.string("counter_scope", "independent attempted backend energy+gradient calls including failures; hard cap prevents excess calls; no unmeasured evaluator work");
         header.string("initial_slot_accounting_scope", "controller-native initialized/failed slot counts; CSA duplicate minima can reduce accepted bank slots without local-solve errors; observed raw starts and local_errors are recorded independently");
@@ -3154,6 +3219,28 @@ mod tests {
         assert_eq!(Arm::from_arg("mc").unwrap(), LEGACY_ARMS[0]);
     }
 
+    #[test]
+    fn factorial_arms_reject_time_budgets_even_in_mixed_panels() {
+        for arms in [
+            "factorial_h0",
+            "mc,factorial_h1",
+            "factorial_s0",
+            "rebh_swap,factorial_s1",
+        ] {
+            let error = Options::parse_args(
+                ["--arms", arms, "--time-budgets-ms", "500"]
+                    .into_iter()
+                    .map(String::from),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(
+                error.to_string(),
+                "steric bank factorial arms require fixed evaluation budgets"
+            );
+        }
+    }
+
     fn tiny_fixture() -> Fixture {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
         let receptor = load_prepared_molecule(&dir.join("mini_receptor.fdmol")).unwrap();
@@ -3355,6 +3442,78 @@ mod tests {
         assert!(denied.is_err());
         assert!(!counted);
         assert_eq!(eval.calls.get(), 2);
+    }
+
+    #[test]
+    fn factorial_search_and_promotions_are_independent_of_panel_composition() {
+        let mut fixture = tiny_fixture();
+        let FixtureGrid::Cpu(grid) = &fixture.grid else {
+            unreachable!()
+        };
+        fixture.repulsion_grid = Some(RepulsionGrid::build(&fixture.system, grid, 1).unwrap());
+        let cohort = fixture.cohort(42).unwrap();
+        let digest = fixture.cohort_digest(&cohort);
+        for selector in ["factorial_h0", "factorial_s0"] {
+            let mut options = Options::parse_args(
+                [
+                    "--arms",
+                    selector,
+                    "--local-evals",
+                    "8",
+                    "--budgets",
+                    "2048",
+                ]
+                .into_iter()
+                .map(String::from),
+            )
+            .unwrap()
+            .unwrap();
+            let arm = options.arms[0];
+            let mut receipts = Vec::new();
+            for _ in 0..2 {
+                let mut bytes = Vec::new();
+                run_one(
+                    &mut bytes,
+                    &options,
+                    &fixture,
+                    RunSpec {
+                        seed: 42,
+                        budget: 2048,
+                        time_budget_ms: None,
+                        repeat: 0,
+                        order: 0,
+                        arm,
+                        cohort: &cohort,
+                        cohort_digest: &digest,
+                    },
+                )
+                .unwrap();
+                let text = String::from_utf8(bytes).unwrap();
+                let run = text.lines().next().unwrap();
+                assert!(run.contains(r#""controller_matches_measured":true"#));
+                let candidates: Vec<_> = text.lines().skip(1).map(str::to_owned).collect();
+                assert!(candidates
+                    .iter()
+                    .any(|row| row.contains(r#""selection":"common""#)));
+                assert!(candidates
+                    .iter()
+                    .all(|row| row
+                        .contains(r#""identity_scope":"native_strategy_candidate_lineage""#)));
+                let work = json_value(run, "measured_joint_evaluations")
+                    .unwrap()
+                    .split(',')
+                    .next()
+                    .unwrap();
+                let pool = json_value(run, "common_pool_count")
+                    .unwrap()
+                    .split(',')
+                    .next()
+                    .unwrap();
+                receipts.push((work.to_owned(), pool.to_owned(), candidates));
+                options.arms.push(Arm::RebhR2Swap);
+            }
+            assert_eq!(receipts[0], receipts[1]);
+        }
     }
 
     #[test]

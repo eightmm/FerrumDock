@@ -183,14 +183,22 @@ fn outcome_to_candidate(
     })
 }
 
+#[derive(Default)]
+struct OutstandingSolve {
+    unresolved: usize,
+    indeterminate: bool,
+}
+
 fn optimize_slot(
     evaluator: &dyn PoseSearchEvaluator,
     pose: &Pose,
     config: &super::LocalOptConfig,
     budget: usize,
     work_acc: &mut LocalOptWork,
+    outstanding: &mut OutstandingSolve,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<(CountedLocalOptResult, usize, bool), SearchError> {
+    outstanding.unresolved = budget;
     let mut outcomes =
         evaluator.optimize_batch_counted(std::slice::from_ref(pose), config, &[budget])?;
     if outcomes.len() != 1 {
@@ -201,12 +209,18 @@ fn optimize_slot(
     let receipt = outcomes.pop().expect("one receipt");
     let w = receipt.work;
     charge_work(work_acc, w);
-    let spent =
-        w.checked_total()
-            .filter(|&s| s <= budget)
-            .ok_or(SearchError::EvaluatorMismatch(
-                "factorial local solve exceeded reservation",
-            ))?;
+    outstanding.indeterminate = receipt.is_indeterminate();
+    let spent = w.checked_total();
+    outstanding.unresolved = if outstanding.indeterminate {
+        budget.saturating_sub(spent.unwrap_or(usize::MAX))
+    } else {
+        0
+    };
+    let spent = spent
+        .filter(|&s| s <= budget)
+        .ok_or(SearchError::EvaluatorMismatch(
+            "factorial local solve exceeded reservation",
+        ))?;
     if receipt.is_indeterminate() {
         return Err(receipt
             .result
@@ -224,6 +238,27 @@ pub fn run_steric_bank_factorial(
     search: &SearchConfig,
     cell: StericBankCell,
     geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
+    run_steric_bank_factorial_with_observer(
+        evaluators,
+        promotion,
+        search,
+        cell,
+        geometry_valid,
+        &|_| {},
+        cancel,
+    )
+}
+
+/// Observe every geometry-qualified hard archive admission before native clustering.
+pub fn run_steric_bank_factorial_with_observer(
+    evaluators: [&dyn PoseSearchEvaluator; WIDTH],
+    promotion: &dyn PoseSearchEvaluator,
+    search: &SearchConfig,
+    cell: StericBankCell,
+    geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    observe_hard: &dyn Fn(&CandidatePose),
     cancel: Option<&AtomicBool>,
 ) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
     let fail_early = |err: SearchError| CountedBatchSearchError {
@@ -292,6 +327,7 @@ pub fn run_steric_bank_factorial(
         ..SearchAccounting::default()
     };
 
+    let mut outstanding = OutstandingSolve::default();
     let res = run_factorial_inner(
         evaluators,
         promotion,
@@ -302,6 +338,8 @@ pub fn run_steric_bank_factorial(
         base_quota,
         rem_quota,
         geometry_valid,
+        observe_hard,
+        &mut outstanding,
         cancel,
         &mut diag,
         &mut acct,
@@ -337,8 +375,10 @@ pub fn run_steric_bank_factorial(
         Err(error) => Err(CountedBatchSearchError {
             error,
             task_work: vec![total_work],
-            task_unresolved_evaluations: vec![0],
-            task_indeterminate_evaluations: vec![false],
+            task_unresolved_evaluations: vec![outstanding.unresolved],
+            task_indeterminate_evaluations: vec![
+                outstanding.indeterminate || outstanding.unresolved != 0,
+            ],
         }),
     }
 }
@@ -354,6 +394,8 @@ fn run_factorial_inner(
     base_quota: usize,
     rem_quota: usize,
     geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    observe_hard: &dyn Fn(&CandidatePose),
+    outstanding: &mut OutstandingSolve,
     cancel: Option<&AtomicBool>,
     diag: &mut StericBankDiagnostics,
     acct: &mut SearchAccounting,
@@ -428,6 +470,7 @@ fn run_factorial_inner(
                 &search.local_opt,
                 budget,
                 &mut diag.search_work,
+                outstanding,
                 &is_cancelled,
             )?;
             sw.remaining_prefix -= spent;
@@ -465,9 +508,10 @@ fn run_factorial_inner(
                     acct.proposals_infeasible += 1;
                 }
             } else if cand.feasible && geometry_valid(&cand) {
-                update_best_pose(&mut best, &cand);
-                hard_archive.push(cand.clone());
                 if is_hard_donor_slot(slot) {
+                    update_best_pose(&mut best, &cand);
+                    observe_hard(&cand);
+                    hard_archive.push(cand.clone());
                     hard_bank.offer(cand.clone(), BANK_CUTOFF_ANGSTROM)?;
                 } else if !cell.is_steric() {
                     stage_soft_candidate(
@@ -495,6 +539,7 @@ fn run_factorial_inner(
         }
     }
 
+    acct.cancelled |= is_cancelled();
     acct.chains_initialized = slots.iter().filter(|s| s.initialized).count();
     acct.chains_failed_initialization = SLOTS - acct.chains_initialized;
     if acct.chains_initialized == 0 {
@@ -520,6 +565,7 @@ fn run_factorial_inner(
                         best: &mut Option<CandidatePose>,
                         acct: &mut SearchAccounting,
                         diag: &mut StericBankDiagnostics,
+                        outstanding: &mut OutstandingSolve,
                         next_id: &mut u64|
      -> Result<(), SearchError> {
         let mut proposal_step = 0usize;
@@ -579,6 +625,7 @@ fn run_factorial_inner(
                     &search.local_opt,
                     budget,
                     &mut diag.search_work,
+                    outstanding,
                     &is_cancelled,
                 )?;
                 if prefix_phase {
@@ -625,11 +672,14 @@ fn run_factorial_inner(
                         acct.proposals_infeasible += 1;
                     }
                 } else if cand.feasible && geometry_valid(&cand) {
-                    update_best_pose(best, &cand);
-                    hard_archive.push(cand.clone());
-                    if prefix_phase && is_hard_donor_slot(slot) {
-                        hard_bank.offer(cand.clone(), BANK_CUTOFF_ANGSTROM)?;
-                    } else if !cell.is_steric() && !is_hard_donor_slot(slot) {
+                    if is_hard_donor_slot(slot) {
+                        update_best_pose(best, &cand);
+                        observe_hard(&cand);
+                        hard_archive.push(cand.clone());
+                        if prefix_phase {
+                            hard_bank.offer(cand.clone(), BANK_CUTOFF_ANGSTROM)?;
+                        }
+                    } else if !cell.is_steric() {
                         stage_soft_candidate(
                             &mut hard_refine_pending[slot],
                             search,
@@ -689,6 +739,7 @@ fn run_factorial_inner(
         &mut best,
         acct,
         diag,
+        outstanding,
         &mut next_id,
     )?;
 
@@ -715,6 +766,10 @@ fn run_factorial_inner(
 
         let mut bank_cursor = 0usize;
         for (idx, &slot) in RECIPIENT_SLOTS.iter().enumerate() {
+            if is_cancelled() {
+                acct.cancelled = true;
+                break;
+            }
             if !slots[slot].initialized {
                 continue;
             }
@@ -746,6 +801,7 @@ fn run_factorial_inner(
                 &search.local_opt,
                 budget,
                 &mut diag.search_work,
+                outstanding,
                 &is_cancelled,
             )?;
             sw.remaining_suffix -= spent;
@@ -765,6 +821,7 @@ fn run_factorial_inner(
                     outcome_to_candidate(outcome, slot, proposal_idx, cid, heavy, search)
                 {
                     if cand.feasible && geometry_valid(&cand) {
+                        observe_hard(&cand);
                         update_best_pose(&mut best, &cand);
                         hard_archive.push(cand.clone());
                         sw.pose = cand.pose;
@@ -797,6 +854,7 @@ fn run_factorial_inner(
             &mut best,
             acct,
             diag,
+            outstanding,
             &mut next_id,
         )?;
     }
@@ -832,6 +890,7 @@ fn run_factorial_inner(
                 &search.local_opt,
                 budget,
                 &mut diag.promotion_work,
+                outstanding,
                 &is_cancelled,
             )?;
             rem_promo -= spent;
@@ -855,6 +914,7 @@ fn run_factorial_inner(
                     diag.soft_promotions_qualified += 1;
                 }
                 update_best_pose(&mut best, &cand);
+                observe_hard(&cand);
                 hard_archive.push(cand);
             }
         }
@@ -870,6 +930,7 @@ fn run_factorial_inner(
         metric: search.rmsd_metric.clone(),
     };
     let candidates = cluster_top_k(&hard_archive, &final_cfg)?;
+    acct.cancelled |= is_cancelled();
     let budget_exhausted = !acct.cancelled
         && (diag.search_work.joint_evaluations + diag.promotion_work.joint_evaluations)
             >= search.max_total_evaluations.unwrap_or(usize::MAX);
@@ -952,6 +1013,166 @@ mod tests {
         s.local_opt.max_evaluations = 8;
         s.local_opt.max_iterations = 8;
         s
+    }
+
+    #[test]
+    fn all_hard_explorers_emit_only_after_reserved_refinement() {
+        let reference = LambdaWellsEval {
+            lambda: 1.0,
+            emit_invalid_soft_bait: false,
+        };
+        let search = base_search(42, 1024);
+        for cell in [StericBankCell::HardFresh, StericBankCell::HardBank] {
+            let promotions = std::cell::Cell::new(0);
+            struct Promotion<'a>(&'a LambdaWellsEval, &'a std::cell::Cell<usize>);
+            impl PoseSearchEvaluator for Promotion<'_> {
+                fn active_torsions(&self) -> usize {
+                    0
+                }
+                fn heavy_atom_indices(&self) -> &[usize] {
+                    &[0]
+                }
+                fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+                    self.1.set(self.1.get() + 1);
+                    self.0.evaluate_pose(pose)
+                }
+            }
+            let promoted = std::cell::Cell::new(0);
+            let (_, diag) = run_steric_bank_factorial_with_observer(
+                [&reference; WIDTH],
+                &Promotion(&reference, &promotions),
+                &search,
+                cell,
+                &|_| true,
+                &|cand| {
+                    if cand.chain_id % WIDTH != 0 {
+                        assert!(promotions.get() > 0);
+                        promoted.set(promoted.get() + 1);
+                    }
+                },
+                None,
+            )
+            .unwrap();
+            assert!(promoted.get() > 0);
+            assert!(diag.promotion_work.joint_evaluations > 0);
+        }
+    }
+
+    #[test]
+    fn cancelled_all_hard_exploration_cannot_return_unpromoted_minima() {
+        let reference = LambdaWellsEval {
+            lambda: 1.0,
+            emit_invalid_soft_bait: false,
+        };
+        for cell in [StericBankCell::HardFresh, StericBankCell::HardBank] {
+            let cancel = AtomicBool::new(false);
+            let geometry = |cand: &CandidatePose| {
+                if cand.proposal_index > 0 && cand.chain_id % WIDTH != 0 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                cand.chain_id % WIDTH != 0
+            };
+            let (result, diag) = run_steric_bank_factorial(
+                [&reference; WIDTH],
+                &reference,
+                &base_search(77, 1024),
+                cell,
+                &geometry,
+                Some(&cancel),
+            )
+            .unwrap();
+            assert_eq!(result.result.stop_reason, SearchStopReason::Cancelled);
+            assert!(result.result.best_search_pose.is_none());
+            assert!(result.result.candidates.is_empty());
+            assert_eq!(diag.promotion_work, LocalOptWork::default());
+            assert!(result.work.joint_evaluations > 0);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReceiptFault {
+        Dispatch,
+        Missing,
+        Indeterminate(usize),
+        OverBudget,
+        Denied,
+    }
+
+    impl PoseSearchEvaluator for ReceiptFault {
+        fn active_torsions(&self) -> usize {
+            0
+        }
+        fn heavy_atom_indices(&self) -> &[usize] {
+            &[0]
+        }
+        fn evaluate_pose(&self, _: &Pose) -> Result<PoseEvaluation, EvalError> {
+            unreachable!("scripted counted dispatch")
+        }
+        fn optimize_batch_counted(
+            &self,
+            _: &[Pose],
+            _: &super::super::LocalOptConfig,
+            budgets: &[usize],
+        ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
+            assert_eq!(budgets, [8]);
+            let error = SearchError::EvaluatorMismatch("interrupted factorial solve");
+            match self {
+                Self::Dispatch => Err(error),
+                Self::Missing => Ok(vec![]),
+                Self::Indeterminate(spent) => Ok(vec![CountedLocalOptResult::indeterminate(
+                    error,
+                    LocalOptWork::joint(*spent),
+                )]),
+                Self::OverBudget => Ok(vec![CountedLocalOptResult::complete(
+                    Err(error),
+                    LocalOptWork::joint(9),
+                )]),
+                Self::Denied => {
+                    let mut receipt =
+                        CountedLocalOptResult::complete(Err(error), LocalOptWork::joint(2));
+                    receipt.evaluation_denied = true;
+                    Ok(vec![receipt])
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_dispatch_keeps_unresolved_work_and_exact_denial_charges_only_spent_work() {
+        let search = base_search(42, 1024);
+        let run = |fault: &ReceiptFault| {
+            run_steric_bank_factorial(
+                [fault; WIDTH],
+                fault,
+                &search,
+                StericBankCell::HardFresh,
+                &|_| true,
+                None,
+            )
+        };
+        for (fault, spent) in [
+            (ReceiptFault::Dispatch, 0),
+            (ReceiptFault::Missing, 0),
+            (ReceiptFault::Indeterminate(3), 3),
+            (ReceiptFault::Indeterminate(8), 8),
+        ] {
+            let failure = run(&fault).unwrap_err();
+            assert_eq!(failure.task_work, [LocalOptWork::joint(spent)]);
+            assert_eq!(failure.task_unresolved_evaluations, [8 - spent]);
+            assert_eq!(failure.task_indeterminate_evaluations, [true]);
+        }
+        for (fault, indeterminate) in [
+            (ReceiptFault::OverBudget, false),
+            (ReceiptFault::Indeterminate(9), true),
+        ] {
+            let failure = run(&fault).unwrap_err();
+            assert_eq!(failure.task_work, [LocalOptWork::joint(9)]);
+            assert_eq!(failure.task_unresolved_evaluations, [0]);
+            assert_eq!(failure.task_indeterminate_evaluations, [indeterminate]);
+        }
+        let (cancelled, _) = run(&ReceiptFault::Denied).unwrap();
+        assert_eq!(cancelled.work, LocalOptWork::joint(2));
+        assert_eq!(cancelled.result.stop_reason, SearchStopReason::Cancelled);
     }
 
     #[test]
