@@ -1,5 +1,4 @@
 use super::*;
-use fd_scoring::ferrum_interactions::{ChargeGroup, HbondSite, InteractionFeatures};
 
 pub(super) struct Profiles {
     pub xs: Vec<(Vec3, XsSiteTemplate)>,
@@ -14,7 +13,6 @@ pub(super) fn prepare(g: &Graph, profile: ScoringProfileId) -> Result<Profiles> 
     let mut ad4 = Vec::new();
     let mut indices = Vec::new();
     let mut ferrum = Vec::new();
-    let mut rows = vec![None; g.atoms.len()];
     for (i, a) in g.atoms.iter().enumerate() {
         let atom_type = a
             .ad_type
@@ -37,7 +35,6 @@ pub(super) fn prepare(g: &Graph, profile: ScoringProfileId) -> Result<Profiles> 
                 Element::S => 16,
                 _ => return Err(invalid("unsupported native Ferrum element")),
             };
-            rows[i] = Some(ferrum.len());
             indices.push(i);
             ferrum.push(FerrumAtom {
                 atomic_number,
@@ -45,86 +42,12 @@ pub(super) fn prepare(g: &Graph, profile: ScoringProfileId) -> Result<Profiles> 
             });
         }
     }
-    let mut neighbors = vec![Vec::new(); indices.len()];
-    let mut donated = vec![false; indices.len()];
-    for b in &g.bonds {
-        for (a, n) in [(b.atom_a, b.atom_b), (b.atom_b, b.atom_a)] {
-            if let Some(row) = rows[a] {
-                if let Some(j) = rows[n] {
-                    neighbors[row].push(j);
-                }
-                donated[row] |= g.atoms[n].ad_type == AdAtomType::HD;
-            }
-        }
-    }
-    let mut features = InteractionFeatures::default();
-    for (row, &i) in indices.iter().enumerate() {
-        let a = &g.atoms[i];
-        let r = &g.residues[a.residue];
-        let n = &neighbors[row];
-        if a.element == Element::C && n.iter().all(|&j| g.atoms[indices[j]].element == Element::C) {
-            features.hydrophobes.push(row);
-        }
-        // Ferrum's heavy-neighbor cones have their own chemistry. Neutral
-        // acid hydroxyl O is a donor only; thioether S is an acceptor.
-        let acceptor = matches!(a.ad_type, AdAtomType::NA | AdAtomType::OA | AdAtomType::SA)
-            && !matches!((r.state.as_str(), a.name), ("ASH", "OD2") | ("GLH", "OE2"));
-        let acceptor = acceptor && (a.element != Element::S || r.state == "MET");
-        if !acceptor && !donated[row] {
-            continue;
-        }
-        let t = &templates::TEMPLATES[r.template.as_str()][a.name];
-        let tetra = matches!(t.class, "OH" | "N3" | "S" | "SH");
-        let target_cosine = match (tetra, n.len()) {
-            (true, 1) => 1. / 3.,
-            (true, 2) => 1. / 3f64.sqrt(),
-            (false, 1) => 0.5,
-            (_, 2 | 3) => 1.,
-            _ => return Err(invalid("unsupported directional-site heavy coordination")),
-        };
-        let site = HbondSite {
-            atom: row,
-            neighbors: n.clone(),
-            target_cosine,
-        };
-        if acceptor {
-            features.hbond.acceptors.push(site.clone());
-        }
-        if donated[row] {
-            features.hbond.donors.push(site);
-        }
-    }
-    for (r, atoms) in g.residues.iter().zip(&g.indices) {
-        let mut charge = |names: &[&str], q| {
-            let members = names
-                .iter()
-                .map(|n| (rows[atoms[n]].unwrap(), 1. / names.len() as f64))
-                .collect();
-            features
-                .charge_groups
-                .push(ChargeGroup { members, charge: q });
-        };
-        if g.atoms[atoms["N"]].formal_charge == 1 {
-            charge(&["N"], 1);
-        }
-        if atoms.contains_key("OXT") {
-            charge(&["O", "OXT"], -1);
-        }
-        match r.state.as_str() {
-            "ARG" => charge(&["NE", "NH1", "NH2"], 1),
-            "LYS" => charge(&["NZ"], 1),
-            "HIP" => charge(&["ND1", "NE2"], 1),
-            "ASP" => charge(&["OD1", "OD2"], -1),
-            "GLU" => charge(&["OE1", "OE2"], -1),
-            _ => {}
-        }
-    }
     Ok(Profiles {
         xs,
         ad4,
         ferrum,
         indices,
-        features: SideFeatures::confirmed(&features),
+        features: SideFeatures::unknown(),
     })
 }
 
@@ -143,7 +66,7 @@ pub(super) fn digest(state: &ChemicalState, g: &Graph, options: &ReceptorOptions
     for s in [
         TABLE_HASH.as_str(),
         crate::TYPING_POLICY,
-        fd_scoring::ferrum::S1_PROFILE_ID,
+        fd_scoring::ferrum::PROFILE_ID,
         &state.state_id,
     ] {
         field(s.as_bytes());

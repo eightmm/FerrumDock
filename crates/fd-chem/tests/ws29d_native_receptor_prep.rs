@@ -170,7 +170,15 @@ fn pinned_meeko_graph_and_ad_types() {
     assert_eq!(r.ad4_sites().len(), r.atoms().len());
     assert_eq!(r.ferrum_indices().len(), 53);
     assert_eq!(r.ferrum_atoms().len(), 53);
-    assert!(r.ferrum_features().unknown_categories().is_empty());
+    assert_eq!(
+        r.ferrum_features().unknown_categories(),
+        [
+            "hydrophobes",
+            "charge_groups",
+            "hbond_donors",
+            "hbond_acceptors",
+        ]
+    );
     for a in r.atoms().iter().filter(|a| a.element != Element::H) {
         same_bits(
             a.position,

@@ -144,6 +144,8 @@ impl NativeReceptorPreparation {
     pub fn ferrum_indices(&self) -> &[usize] {
         &self.scoring.indices
     }
+    /// FerrumScore S1 feature status. Each category remains unknown pending
+    /// validation against the pinned EFF receptor feature typing.
     pub fn ferrum_features(&self) -> &SideFeatures {
         &self.scoring.features
     }

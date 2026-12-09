@@ -99,12 +99,15 @@ side, `hydrophobes` (serials), `charge_groups` (`charge` -1/1 and weighted
 an empty list asserts absence, a missing key is an error. Hydrogens, unknown
 serials, unknown keys and invalid sites are exit 2.
 
-Why the features are declared, not perceived: the pinned EFF typing uses RDKit
-SMARTS (ligand donors, acceptors, hydrophobes, delocalized charge groups,
-aromatic rings) and canonical residue/atom-name tables (receptor). FerrumDock
-does not perceive bonds orders, aromaticity or protonation, so a faithful
-producer is a separate, validated increment. `dock`, `screen` and CUDA do not
-accept S1.
+The pinned EFF typing uses RDKit SMARTS for ligands and canonical
+residue/atom-name tables for receptors. The WS29-D native receptor library assigns
+template-based bond orders, aromaticity, and selected residue states. It supplies
+S0 heavy-atom rows and reports all four S1 feature categories as `Unknown` pending
+validation against the EFF receptor typing.
+[WS29-D receptor preparation](workstreams/29d-native-receptor-preparation.md)
+
+S1 requires complete declarations for CPU direct scoring, minimization, and
+prepared-complex docking refinement.
 
 Not in S1: aromatic pi stacking, cation-pi, halogen bonds, metal coordination,
 torsion strain, and the data-driven fitting (#40).

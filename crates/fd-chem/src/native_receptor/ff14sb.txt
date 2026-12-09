@@ -1,4 +1,4 @@
-# AmberTools 22.5 public-domain dat/leap parameters. See WS29-D for source hashes.
+# Residue templates derived from AmberTools 22.5. See WS29-D for source hashes and pending license review.
 # name element ff-type charge x y z bonded-neighbor-names (within residue)
 [ALA]
 N N N -0.415700 3.325770 1.547909 -1.607204E-06 H CA

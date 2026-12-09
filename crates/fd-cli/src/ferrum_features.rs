@@ -1,11 +1,11 @@
 //! `--ferrum-features` reader for `score-complex --scoring ferrum-s1`.
 //!
-//! FerrumDock perceives no donors, acceptors, charge groups or hydrophobes, and
-//! the pinned EFF feature typing (RDKit SMARTS and residue tables) is not
-//! reproduced. The caller therefore declares every feature in an
-//! `fd-ferrum-features-v1` file, by PDBQT atom serial of the prepared inputs,
-//! and every list must be present: an empty list asserts absence, a missing key
-//! is an error, so unknown is never read as absent.
+//! S1 requires caller declarations for donors, acceptors, charge groups and
+//! hydrophobes. Native receptor preparation leaves those categories unknown
+//! pending validation against the pinned EFF receptor typing. Every category
+//! must have a list in the `fd-ferrum-features-v1` file, and atom references use
+//! prepared PDBQT serials. An empty list asserts absence. A missing key is an
+//! error.
 //!
 //! ```json
 //! {"schema": "fd-ferrum-features-v1",

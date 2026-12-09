@@ -99,3 +99,20 @@ https://github.com/rlabduke/reference_data/tree/7b0c33dd2885380f44c49ede639d84d5
 The upstream attribution, license text and per-file hashes of the embedded
 CSV inputs are available in the source tree and release archives at:
 crates/fd-chem/data/rotamers/richardson-top8000-7b0c33dd/
+
+Amber ff14SB residue templates
+------------------------------
+
+license review PENDING (D-015/FD-013)
+
+The native receptor preparation code embeds a derived table of residue atom
+names, elements, Amber atom types, charges, reference coordinates and bonds.
+The source data match the amino12.lib, aminont12.lib and aminoct12.lib
+libraries selected by leaprc.protein.ff14SB in AmberTools 22.5. WS29-D lists
+the source hashes, extraction details and owner review required for
+redistribution of crates/fd-chem/src/native_receptor/ff14sb.txt.
+
+Maier JA et al. (2015). ff14SB: Improving the Accuracy of Protein Side Chain
+and Backbone Parameters from ff99SB. J. Chem. Theory Comput. 11, 3696–3713.
+https://doi.org/10.1021/acs.jctc.5b00255
+docs/workstreams/29d-native-receptor-preparation.md
