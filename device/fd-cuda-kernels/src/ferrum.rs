@@ -118,7 +118,7 @@ pub unsafe fn fd_ferrum_s0_atoms_f32(
 }
 
 #[inline(always)]
-unsafe fn physical_row<const GRAD: bool>(
+pub(super) unsafe fn physical_row<const GRAD: bool>(
     receptor: *const Site,
     ligand: *const Site,
     offsets: *const u32,
@@ -206,7 +206,7 @@ unsafe fn pose_row<const GRAD: bool>(
 }
 
 #[inline(always)]
-fn boxed_row<const GRAD: bool>(
+pub(super) fn boxed_row<const GRAD: bool>(
     physical: AtomResult,
     config: PoseConfig,
     position: [f32; 3],

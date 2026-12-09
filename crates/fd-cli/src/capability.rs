@@ -98,7 +98,7 @@ pub struct Request {
 pub enum Scope {
     Full,
     HostDirectRanking,
-    HostMcOpt00,
+    SingleSeedMcOpt00,
 }
 
 struct Row {
@@ -168,7 +168,7 @@ const TABLE: &[Row] = &[
         mode: Direct,
         backend: Cuda,
         profiles: &[FerrumS0],
-        scope: HostMcOpt00,
+        scope: SingleSeedMcOpt00,
     },
     Row {
         operations: SEARCH,
@@ -288,7 +288,7 @@ pub fn descriptions(operations: &[Operation]) -> impl Iterator<Item = String> + 
                 .join(", ");
             let details = match row.scope {
                 Full => "",
-                HostMcOpt00 => " (single-seed host MC with opt00)",
+                SingleSeedMcOpt00 => " (single-seed opt00 MC, host by default or --resident-mc)",
                 HostDirectRanking => " (grid search with declared CPU direct ranking)",
             };
             Some(format!(

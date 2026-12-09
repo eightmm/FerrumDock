@@ -1,0 +1,272 @@
+{
+  "archived_input_reference_sha256": "03871e9f70085e5ee874344a1b5ab1387434b21aabce415b1151bfd063ac3208",
+  "attempts": [
+    {
+      "binary_sha256": "91fbf293f41cbda402e1f09d5014e41ea6fa041eae9224e2955ff508528de2b6",
+      "gpu": {
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "memory_mib": 16303,
+        "name": "NVIDIA GeForce RTX 5070 Ti"
+      },
+      "input_sha256": {
+        "box.json": "6d7e42f79f9aa01edb3f7a3551d01fbfc1c096d8220fb1b9a2fbf0af302f798d",
+        "crystal_ligand_heavy.json": "5ba563e735b9077b434df87b98eee9076c5727ea2fd6cd22c7760fe8bc19d909",
+        "ligand.fdmol": "638bb18ac31903e4a5e32e6d16f112a3b190aa505061ded325f931642879bd00",
+        "ligand.pdbqt": "6028cf676a7fe37e14cee8af5df0cec2e37e8c6aa78ce9de2da9803077107ff2",
+        "receptor.fdmol": "1f52f3ab2d456911bcd83c2fc8a68e9b823803529f021d40e0b3c331370858b4",
+        "receptor.pdbqt": "86d6c3be226b77154e558e65a680bbd5add89a0baae9ae33d8cb24d38ef0a697"
+      },
+      "job": "3676",
+      "ptx_sha256": "91731f27ee41807330e94443b37986b00a11270c359793f5616691bc69c228de",
+      "rm_profiling_admin_only": true,
+      "seed": 42,
+      "target": "10gs",
+      "worker_sha256": "9d4c91063e25ae63d80444d51a7b0429ebb40426dddfea7061c3c042953169ee"
+    },
+    {
+      "binary_sha256": "91fbf293f41cbda402e1f09d5014e41ea6fa041eae9224e2955ff508528de2b6",
+      "gpu": {
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "memory_mib": 16303,
+        "name": "NVIDIA GeForce RTX 5070 Ti"
+      },
+      "input_sha256": {
+        "box.json": "2ce4d569a7bb5982d850b1054a9bdb977c0b2469f531c159c6449dc9d85334ad",
+        "crystal_ligand_heavy.json": "607fcb2b9cf36dcbb0235da19347c948e2ced72042d5ddfc76210b558006099c",
+        "ligand.fdmol": "7e4409d6abff967ab8e48c272247bd68bd9c0e4ccf471864a7b92dcd0b3aefe7",
+        "ligand.pdbqt": "4cabeede73bb53b0b1547791ab520a6ecefe0a8db658c5d3b72b8b2fdd5d07a1",
+        "receptor.fdmol": "4b4d176057b3e25d61c3fb2000d62f8b4285060a83990b4ef34a8c2139385851",
+        "receptor.pdbqt": "9245f3fcb45cb29a8b7c53ab5fcc50fdd7ea99bb9f66a0fbcae3d70617575a10"
+      },
+      "job": "3675",
+      "ptx_sha256": "91731f27ee41807330e94443b37986b00a11270c359793f5616691bc69c228de",
+      "rm_profiling_admin_only": true,
+      "seed": 42,
+      "target": "1stp",
+      "worker_sha256": "9d4c91063e25ae63d80444d51a7b0429ebb40426dddfea7061c3c042953169ee"
+    },
+    {
+      "binary_sha256": "91fbf293f41cbda402e1f09d5014e41ea6fa041eae9224e2955ff508528de2b6",
+      "gpu": {
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "8.9",
+        "driver": "595.99.02",
+        "memory_mib": 16376,
+        "name": "NVIDIA GeForce RTX 4070 Ti SUPER"
+      },
+      "input_sha256": {
+        "box.json": "6d7e42f79f9aa01edb3f7a3551d01fbfc1c096d8220fb1b9a2fbf0af302f798d",
+        "crystal_ligand_heavy.json": "5ba563e735b9077b434df87b98eee9076c5727ea2fd6cd22c7760fe8bc19d909",
+        "ligand.fdmol": "638bb18ac31903e4a5e32e6d16f112a3b190aa505061ded325f931642879bd00",
+        "ligand.pdbqt": "6028cf676a7fe37e14cee8af5df0cec2e37e8c6aa78ce9de2da9803077107ff2",
+        "receptor.fdmol": "1f52f3ab2d456911bcd83c2fc8a68e9b823803529f021d40e0b3c331370858b4",
+        "receptor.pdbqt": "86d6c3be226b77154e558e65a680bbd5add89a0baae9ae33d8cb24d38ef0a697"
+      },
+      "job": "3679",
+      "ptx_sha256": "91731f27ee41807330e94443b37986b00a11270c359793f5616691bc69c228de",
+      "rm_profiling_admin_only": true,
+      "seed": 42,
+      "target": "10gs",
+      "worker_sha256": "9d4c91063e25ae63d80444d51a7b0429ebb40426dddfea7061c3c042953169ee"
+    },
+    {
+      "binary_sha256": "91fbf293f41cbda402e1f09d5014e41ea6fa041eae9224e2955ff508528de2b6",
+      "gpu": {
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "8.9",
+        "driver": "595.99.02",
+        "memory_mib": 16376,
+        "name": "NVIDIA GeForce RTX 4070 Ti SUPER"
+      },
+      "input_sha256": {
+        "box.json": "2ce4d569a7bb5982d850b1054a9bdb977c0b2469f531c159c6449dc9d85334ad",
+        "crystal_ligand_heavy.json": "607fcb2b9cf36dcbb0235da19347c948e2ced72042d5ddfc76210b558006099c",
+        "ligand.fdmol": "7e4409d6abff967ab8e48c272247bd68bd9c0e4ccf471864a7b92dcd0b3aefe7",
+        "ligand.pdbqt": "4cabeede73bb53b0b1547791ab520a6ecefe0a8db658c5d3b72b8b2fdd5d07a1",
+        "receptor.fdmol": "4b4d176057b3e25d61c3fb2000d62f8b4285060a83990b4ef34a8c2139385851",
+        "receptor.pdbqt": "9245f3fcb45cb29a8b7c53ab5fcc50fdd7ea99bb9f66a0fbcae3d70617575a10"
+      },
+      "job": "3677",
+      "ptx_sha256": "91731f27ee41807330e94443b37986b00a11270c359793f5616691bc69c228de",
+      "rm_profiling_admin_only": true,
+      "seed": 42,
+      "target": "1stp",
+      "worker_sha256": "9d4c91063e25ae63d80444d51a7b0429ebb40426dddfea7061c3c042953169ee"
+    }
+  ],
+  "gates": {
+    "corrected_cpu": {
+      "job": 3680,
+      "stages": {
+        "clippy": "0",
+        "fmt": "0",
+        "optimizer-example": "0",
+        "workspace": "0"
+      },
+      "state": "passed",
+      "tests": {
+        "optimizer-example": {
+          "failed": 0,
+          "ignored": 0,
+          "passed": 3
+        },
+        "workspace": {
+          "failed": 0,
+          "ignored": 102,
+          "passed": 1024
+        }
+      }
+    },
+    "corrected_gpu": {
+      "job": 3681,
+      "stages": {
+        "cli-fp64": "0",
+        "cli-integration": "0",
+        "cli-resident": "0",
+        "fd-cuda": "0"
+      },
+      "state": "passed",
+      "tests": {
+        "cli-fp64": {
+          "failed": 0,
+          "ignored": 0,
+          "passed": 1
+        },
+        "cli-integration": {
+          "failed": 0,
+          "ignored": 0,
+          "passed": 20
+        },
+        "cli-resident": {
+          "failed": 0,
+          "ignored": 0,
+          "passed": 1
+        },
+        "fd-cuda": {
+          "failed": 0,
+          "ignored": 0,
+          "passed": 238
+        }
+      }
+    },
+    "corrected_source": {
+      "changed_paths": [
+        "crates/fd-cuda/tests/cuda_rust_cr01_pair_poc.rs"
+      ],
+      "input_sha256": "2828306057bc6588117a133781ab727c75b22c552a905b105bd501c5eca2b2f0",
+      "measured_runtime_unchanged": true
+    },
+    "cpu": {
+      "failed_workspace_tests": [
+        "rust_ptx_fp64_is_limited_to_grid_build_population_policy_and_cold_angles"
+      ],
+      "first_unexpected_fp64": {
+        "line": 95867,
+        "opcode": "setp.le.f64"
+      },
+      "job": 3668,
+      "stages": {
+        "clippy": "0",
+        "fmt": "0",
+        "optimizer-example": "0",
+        "workspace": "101"
+      },
+      "state": "failed"
+    },
+    "gpu": {
+      "job": 3678,
+      "stages": {
+        "cli-fp64": "0",
+        "cli-resident": "0",
+        "fd-cuda": "101"
+      },
+      "state": "failed"
+    },
+    "preflight": {
+      "docking_attempts": 0,
+      "error_log_sha256": [
+        "89969065af9caa78da13f4ffae80b218016be565b50405ffd920559e359f70e2",
+        "89969065af9caa78da13f4ffae80b218016be565b50405ffd920559e359f70e2",
+        "273c349136d7b42070558f5e66644744b7e614b2b5e5da21197396f87f65ac44",
+        "273c349136d7b42070558f5e66644744b7e614b2b5e5da21197396f87f65ac44"
+      ],
+      "failed_shards": 4,
+      "jobs": [
+        3671,
+        3673
+      ]
+    },
+    "smoke_3669": {
+      "cli_tests_passed": 1,
+      "gpu": {
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "memory_mib": 16303,
+        "name": "NVIDIA GeForce RTX 5070 Ti"
+      },
+      "job": 3669,
+      "memcheck_chains": 2,
+      "memcheck_errors": 0,
+      "memcheck_steps": 1
+    },
+    "smoke_3670": {
+      "cli_tests_passed": 1,
+      "gpu": {
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "8.9",
+        "driver": "595.99.02",
+        "memory_mib": 16376,
+        "name": "NVIDIA GeForce RTX 4070 Ti SUPER"
+      },
+      "job": 3670,
+      "memcheck_chains": 2,
+      "memcheck_errors": 0,
+      "memcheck_steps": 1
+    }
+  },
+  "integrated_host_revision": "4eab0e6",
+  "pilot_jobs": [
+    3675,
+    3677
+  ],
+  "preflight_jobs": [
+    3671,
+    3673
+  ],
+  "ptx": {
+    "assembled_resource_sm75": {
+      "fd_ferrum_s0_mc_bank_f64": {
+        "local_bytes": 0,
+        "registers": 128,
+        "shared_bytes": 0,
+        "stack_bytes": 0
+      },
+      "fd_ferrum_s0_mc_search_f32": {
+        "local_bytes": 0,
+        "registers": 255,
+        "shared_bytes": 16,
+        "stack_bytes": 672
+      }
+    },
+    "build_jobs": [
+      3661,
+      3663
+    ],
+    "cuda_rust_commit": "32b93c104dc6e6445a9884f8e16f4862f2da951f",
+    "manifest_sha256": "42c9ac29e4be4b2acbdc8bee951a0d4b52b04d298330e56ed9ca0d80f96fda11",
+    "ptx_sha256": "91731f27ee41807330e94443b37986b00a11270c359793f5616691bc69c228de",
+    "ptx_version": "7.0",
+    "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "source_sha256": "bac63b995c370d84ae6b0a5cdff3819dfb36c1528ad32472a325b3eea0d79ab7",
+    "target": "sm_75"
+  },
+  "qualification_source_seal_sha256": "b08a46ff0c7a48b16180e603e0bfabcc32c307486cac60756288fa90959e1c7a",
+  "rust_host_toolchain": "1.85.1",
+  "schema_version": "fd-s0-resident-pilot-v1",
+  "source_seal_sha256": "f078fff1b3451d9abfe256934f6d94d1d37b7a4d7beda13bd72b19641e661af5"
+}

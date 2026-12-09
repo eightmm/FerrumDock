@@ -7,6 +7,11 @@ mod ad4;
 mod ad4_abi;
 mod ferrum;
 mod ferrum_abi;
+mod ferrum_mc;
+mod ferrum_mc_abi;
+mod ferrum_mc_bank;
+mod ferrum_mc_control;
+mod ferrum_mc_geometry;
 mod neighbor_abi;
 mod population;
 mod population_accepted;
@@ -2990,7 +2995,7 @@ mod local_opt {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn run_s0_opt00_lane(
+    pub(super) unsafe fn run_s0_opt00_lane(
         receptor: *const crate::ferrum_abi::Site,
         ligand: *const crate::ferrum_abi::Site,
         heavy: *const u32,

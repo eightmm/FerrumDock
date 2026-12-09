@@ -254,19 +254,32 @@ ferrumdock dock --backend cuda --scoring ferrum-s0 \
 ```
 
 Use an explicit box with `--box-json PATH` or both `--center X,Y,Z` and
-`--size X,Y,Z`. The host runs Monte Carlo from one seed (default `0`) and
+`--size X,Y,Z`. By default the host runs Monte Carlo from one seed (default `0`) and
 sends same-system cohorts of up to 32 equal-budget poses to CUDA for native
 opt00 (BFGS/Armijo) local optimization. The selected device defaults to
 ordinal `0`. Optional effort controls are `--exhaustiveness` (chains, default
 `8`), `--mc-steps N|auto`, `--local-evals N|auto` and `--num-modes` (default
 `9`). The auto budgets use the formulas above. The route also accepts
 `--search-strategy mc` and `--optimizer opt00`. Other search strategies,
-multi-seed flags, resident MC and refinement options are rejected with exit
-`2`. An unavailable CUDA driver or device fails with exit `1` and leaves a
-new output directory uncreated.
+multi-seed flags and refinement options are rejected with exit `2`. An
+unavailable CUDA driver or device fails with exit `1`.
 
-Each native solve counts its joint value and gradient evaluations against
-`--local-evals`. A separate value-only CUDA replay of the emitted pose, when
+Add `--resident-mc` to run initialization, proposals, opt00 solves, emitted-pose
+replay, Metropolis acceptance and candidate selection on the selected GPU.
+Both controllers use the same seed and chain identities, local evaluation
+caps, feasibility tolerance and direct heavy-atom RMSD selection. Resident
+MC requires a validated fragment tree (up to 64 torsions) and sufficient free
+device memory for the chains, replay rows and candidate bank. A failed
+resident request returns an error without switching controllers or reducing
+the requested effort. Direct CUDA docking accepts the prepared S0 profile.
+S1/S2 interaction terms and unsupported elements, including retained metals,
+are outside its admitted chemistry.
+
+Direct S0 evaluates intermolecular repulsive and attractive Lennard-Jones
+terms, an intermolecular steric barrier, and intraligand repulsive and
+attractive Lennard-Jones terms. The box penalty contributes to the search
+objective. Each native solve counts its joint value and gradient evaluations
+against `--local-evals`. A separate value-only CUDA replay of the emitted pose, when
 an initial score is available, has its own reserved evaluation and counter.
 [FerrumScore S0 CUDA artifacts](#ferrumscore-s0-cuda-docking-artifacts),
 [CUDA implementation and live checks](workstreams/23-native-ferrumscore-cuda.md#s0-cuda-evidence)
@@ -861,13 +874,19 @@ with each score.
 ### FerrumScore S0 CUDA docking artifacts
 
 The `fd-ferrum-s0-dock-v1` manifest is published last. It records
-`backend: "cuda"`, `execution: "host-mc"`, `mode: "direct"`,
+`backend: "cuda"`, `execution: "host-mc"` or `"resident-mc"`, `mode: "direct"`,
 `optimizer: "opt00"`, `precision: "fp32"` and
 `rank_by: "search_objective"`. It includes the scoring profile and units,
 device and driver identity, PTX SHA-256, prepared molecule digests, box and
-effective effort settings, initialized chains, attempted proposals,
-`joint_evaluations`, `replay_evaluations`, `search_seconds`, `stop_reason`
-and artifact byte counts and SHA-256 hashes.
+effective effort settings, initialization attempts and successful chains,
+attempted and accepted proposals, and local optimizer iterations. It also
+records the five physical term names and the FP64 geometry used for replay.
+Fields include `joint_evaluations`, `replay_evaluations`, `search_seconds`, `stop_reason`
+and artifact byte counts and SHA-256 hashes. Resident runs also report
+`device_workspace_bytes` (planned allocation bytes) and `resident_stage_ms`
+with upload, search-kernel, bank-kernel and download durations. The two
+kernel timings use CUDA events on the owner stream. Upload includes allocation
+and buffer initialization, and download covers receipt transfer to the host.
 
 The `scores.tsv` columns in order are `rank`, `candidate_id`, `chain_id`,
 `proposal_index`, `physical_kcal_mol`, `box_penalty` and
