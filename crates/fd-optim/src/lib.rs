@@ -10,6 +10,7 @@
 
 pub mod cache;
 pub mod checkpoint;
+pub mod conformer;
 pub mod csa;
 pub mod decoy_dataset;
 pub mod geom_precond;
