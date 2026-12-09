@@ -1,0 +1,117 @@
+{
+  "stages": [
+    {
+      "chains": 128,
+      "job_id": "3487_1",
+      "local_evals": 128,
+      "mc_steps": 30,
+      "note": "No settled work receipt. Repeated timeouts stopped the pilot shards.",
+      "seed": 42,
+      "stage": "CUDA S0 host MC exact-budget pilot",
+      "status": "timeout",
+      "target": "10gs",
+      "timeout_seconds": 150,
+      "wall_seconds": 150.06057786208112
+    },
+    {
+      "chains": 128,
+      "job_id": "3487_1",
+      "local_evals": 128,
+      "mc_steps": 30,
+      "note": "No settled work receipt. Repeated timeouts stopped the pilot shards.",
+      "seed": 43,
+      "stage": "CUDA S0 host MC exact-budget pilot",
+      "status": "timeout",
+      "target": "10gs",
+      "timeout_seconds": 150,
+      "wall_seconds": 150.05270880903117
+    },
+    {
+      "chains": 128,
+      "job_id": "3586_16",
+      "local_evals": 128,
+      "mc_steps": 30,
+      "note": "No settled work receipt. Repeated timeouts stopped the pilot shards.",
+      "seed": 42,
+      "stage": "CUDA S0 host MC exact-budget pilot",
+      "status": "timeout",
+      "target": "1stp",
+      "timeout_seconds": 150,
+      "wall_seconds": 150.0592032399727
+    },
+    {
+      "attempts": 10,
+      "chains": 128,
+      "job_id": "3487_0",
+      "local_evals": 128,
+      "mc_steps": 30,
+      "note": "Prepared receptor includes calcium. No native S0 output.",
+      "stage": "CUDA S0 host MC exact-budget pilot",
+      "status": "unsupported chemistry",
+      "target": "3ptb"
+    },
+    {
+      "chains": 128,
+      "job_id": "3588",
+      "joint_evaluations": 33794,
+      "local_evals": 128,
+      "mc_steps": 1,
+      "note": "Cold first launch. Outside the exact-budget pilot.",
+      "proposals_attempted": 128,
+      "seed": 42,
+      "stage": "CUDA S0 smaller runtime check",
+      "status": "success",
+      "target": "1stp",
+      "wall_seconds": 41.53
+    },
+    {
+      "chains": 128,
+      "job_id": "3588",
+      "joint_evaluations": 49387,
+      "local_evals": 128,
+      "mc_steps": 2,
+      "note": "Subsequent launch in the same CUDA cache. Outside the exact-budget pilot.",
+      "proposals_attempted": 256,
+      "seed": 42,
+      "stage": "CUDA S0 smaller runtime check",
+      "status": "success",
+      "target": "1stp",
+      "wall_seconds": 41.92
+    },
+    {
+      "chains": 128,
+      "mc_steps": 30,
+      "note": "Standalone CPU ferrum-s0 dock exited 2. error: ferrum-s0 docking requires explicit --backend cuda",
+      "stage": "CPU standalone docking admission",
+      "status": "unsupported",
+      "target": "1stp"
+    },
+    {
+      "chains": 128,
+      "mc_steps": 30,
+      "note": "Standalone CPU ferrum-s2 dock exited 2. error: dock: unsupported --backend cpu --mode grid --scoring ferrum-s2 (no implementation for this combination)",
+      "stage": "CPU standalone docking admission",
+      "status": "unsupported",
+      "target": "1stp"
+    },
+    {
+      "chains": 128,
+      "job_id": "3589",
+      "mc_steps": 30,
+      "note": "Cancelled when the scope changed to frozen-pose reranking. No terminal docking result.",
+      "seed": 42,
+      "stage": "Extended CUDA S0 feasibility probe",
+      "status": "cancelled",
+      "target": "1stp",
+      "timeout_seconds": 600
+    },
+    {
+      "chains": 128,
+      "mc_steps": 30,
+      "note": "The S0 dock parser rejected the resident MC flag before search. The supported experimental CUDA S0 route uses host MC.",
+      "stage": "Resident CUDA S0 docking admission",
+      "status": "unsupported",
+      "target": "1stp"
+    }
+  ]
+}

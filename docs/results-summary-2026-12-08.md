@@ -239,6 +239,31 @@ Keep admission diagnostic. Any follow-up on deeper candidate recovery
 needs frozen held-out validation.
 [Final-snapshot bank experiment](../benchmarks/results/final_snapshot_bank_2026-12-09/RESULTS.md)
 
+### Fixed-coordinate FerrumScore S0 reranking
+
+CPU FP64 direct S0 reranked the original nine poses per key from #153’s
+128 × 30 CUDA Vina-profile runs. All 240 archived pose lists matched their
+original hashes and RMSDs. S0 scored 210 lists and rejected 30 with
+unsupported receptor elements. In the same 210 scorable pairs, top-1
+changed from 109 to 89, with nine gains and 29 losses. The paired change
+was −9.52 percentage points (target-clustered 95% CI [−25.00, +6.00]).
+Top-3 changed from 121 to 123 and top-9 remained 133. The winning rank
+changed in 102 lists. The full original pool had an oracle bound of
+147/240, or 27 more hits than its original top-1.
+
+S0 ranks by the sum of intermolecular Lennard-Jones terms, a steric
+barrier and variable intraligand Lennard-Jones terms. The fixed-coordinate
+experiment uses the CPU reference for the same physical terms implemented
+by the direct CUDA value and gradient path. Its paired results cover the
+frozen development lists.
+
+In the separate CUDA feasibility pilot, the 128 × 30 host-MC commands on
+10GS and 1STP reached the 150 s cap without validated work receipts. Main
+exposes experimental CUDA S0 host MC. Resident S0 MC and standalone CPU
+S0/S2 docking remain unavailable. The reranking study leaves FerrumScore
+docking quality unmeasured.
+[Fixed-coordinate reranking and CUDA feasibility](../benchmarks/results/ferrumscore_vs_vina_dev_2026-12-09/RESULTS.md)
+
 ## Release and comparator gates
 
 FerrumDock's own code is Apache-2.0. FD-013 still requires a second-host clean-machine rehearsal, reproducibility CI evidence, candidate-matched GPU qualification, final bundled PTX/cuda-oxide notices and verified banner provenance. Preserve the Richardson Top8000 data's separate CC-BY-4.0 attribution and notices. Representative matched-quality Vina runs, GNINA with CNN disabled and Uni-Dock batch mode remain open. GNINA and Uni-Dock were absent from the benchmark environment’s command path and shared installation, so neither was compared. The reported Vina and AutoDock-GPU results establish no matched-effort speedup. The AutoDock-GPU AD4 baseline covers development-set pose RMSD and command latency with separately timed AutoGrid preprocessing. [Stage-one protocol](../benchmarks/results/external_comparator_2026-12-08/PROTOCOL.md) · [Release checklist](release-checklist.md) · [Third-party notices](third-party-notices.md) · [Banner provenance](assets/PROVENANCE.md) · [Comparator protocol](external-benchmark-runner.md)
