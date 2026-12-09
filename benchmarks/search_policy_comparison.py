@@ -34,8 +34,10 @@ ARM_NAMES = dict(zip(ARMS, ("MC", "LGA", "CSA")))
 REPLICA_ARMS = ("rebh_noswap", "rebh_swap")
 ARM_NAMES.update(zip(REPLICA_ARMS, ("RE-BH no swap", "RE-BH swap")))
 STERIC_ARMS = ("rebh_r2_noswap", "rebh_r2_swap")
+CUSTOM_ARMS = ("csa-indep4-v1", "csa-short-mc4-v1")
 ALL_REPLICA_ARMS = REPLICA_ARMS + STERIC_ARMS
 ARM_NAMES.update(zip(STERIC_ARMS, ("Steric RE-BH no swap", "Steric RE-BH swap")))
+ARM_NAMES.update(zip(CUSTOM_ARMS, ("CSA indep4", "CSA short-MC4")))
 SELECTIONS = ("common", "native")
 SCHEMA = "fd-search-policy-cpu-v1"
 REPLICA_SCHEMA = "fd-search-policy-cpu-v2"
@@ -486,6 +488,9 @@ def validate_records(records):
         require(p.get("reference_refinement") == refinement, "unsupported reference refinement protocol")
         if steric_protocol:
             require(p.get("steric_exchange") == STERIC_CONFIG, "unsupported steric controller configuration")
+    elif "arms" in p:
+        arms = tuple(unique(p.get("arms"), "protocol.arms"))
+        require(all(arm in ARMS + CUSTOM_ARMS for arm in arms), "unsupported custom CPU search arm")
     require(isinstance(p.get("source_revision"), str) and p["source_revision"], "missing source revision")
     digest(p.get("harness_source_sha256"), "protocol.harness_source_sha256")
     complexes = unique(p.get("complexes"), "protocol.complexes")
@@ -879,7 +884,7 @@ def aggregate(audit):
     paired = []
     index = {(u["complex"], u["seed"], u["budget_value"], u["strategy"]): u for u in unit_records}
     references = [(arm, ARMS[0]) for arm in arms if arm != ARMS[0]] if ARMS[0] in arms else []
-    for no_swap, swap in (REPLICA_ARMS, STERIC_ARMS):
+    for no_swap, swap in (REPLICA_ARMS, STERIC_ARMS, CUSTOM_ARMS):
         if no_swap in arms and swap in arms:
             references.append((swap, no_swap))
     for budget in audit["budgets"]:
@@ -935,7 +940,7 @@ def markdown(summary):
     p = summary["protocol"]
     mode = p.get("budget_mode", "evaluations")
     replica_protocol = p["schema"] != SCHEMA
-    title = " / ".join(ARM_NAMES[arm] for arm in p["arms"]) if replica_protocol else "MC / LGA / CSA"
+    title = " / ".join(ARM_NAMES[arm] for arm in p["arms"]) if (replica_protocol or "arms" in p) else "MC / LGA / CSA"
     lines = [f"# {title} CPU search comparison", "",
              f"Validated **{p['expected_runs']} / {p['expected_runs']} planned runs**, "
              f"{len(p['complexes'])} structures, {len(p['seeds'])} seeds, {p['repeats']} repetitions.", "",
