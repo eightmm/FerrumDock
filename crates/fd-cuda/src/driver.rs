@@ -141,6 +141,8 @@ impl McChunkMode {
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[allow(clippy::arc_with_non_send_sync)] // Arc is required for resource ownership; handles remain thread-affine.
 mod linux {
+    mod s0_mc;
+    pub(crate) use s0_mc::run_s0_mc;
     mod s0_population;
     use super::*;
     pub(crate) use s0_population::S0PopulationWorkspace;
@@ -1142,6 +1144,31 @@ mod linux {
         }
 
         #[test]
+        fn ferrum_s0_opt00_batch_spreads_only_within_device_limits() {
+            use crate::GridKernelMapping::ThreadPerPose;
+
+            let shape = |poses, sms, limits| {
+                local_opt_launch_shape(
+                    CudaFunction::FERRUM_S0_OPT00_BATCH_ENTRY,
+                    ThreadPerPose,
+                    poses,
+                    sms,
+                    limits,
+                )
+                .unwrap()
+            };
+            assert_eq!(shape(2, 64, MOCK_LAUNCH_LIMITS), (2, 1));
+            assert_eq!(shape(35, 64, MOCK_LAUNCH_LIMITS), (35, 1));
+            assert_eq!(shape(35, 32, MOCK_LAUNCH_LIMITS), (2, 32));
+
+            let small_grid = CudaLaunchLimits {
+                max_grid_x: 1,
+                ..MOCK_LAUNCH_LIMITS
+            };
+            assert_eq!(shape(16, 64, small_grid), (1, 32));
+        }
+
+        #[test]
         fn population_solve_requires_owned_caps_and_thread_mapping() {
             use crate::GridKernelMapping::{ThreadPerPose, WarpPerPose};
 
@@ -2093,15 +2120,18 @@ mod linux {
 
         const BLOCK_THREADS: u32 = 128;
         let (block_threads, poses_per_block) = match mapping {
-            // OPT-02's thread entry uses only per-pose data. Independent CTAs
-            // let small cohorts run across more than one multiprocessor.
+            // These thread entries use independent per-pose state. Separate
+            // CTAs let a small cohort run across multiple multiprocessors.
             ThreadPerPose
-                if entry == crate::CudaLocalOptimizerVariant::Opt02CautiousLbfgs.kernel_name()
+                if (entry
+                    == crate::CudaLocalOptimizerVariant::Opt02CautiousLbfgs.kernel_name()
+                    || entry == CudaFunction::FERRUM_S0_OPT00_BATCH_ENTRY)
                     && num_poses <= multiprocessor_count
                     && num_poses <= limits.max_grid_x =>
             {
                 (1, 1)
             }
+            ThreadPerPose if entry == CudaFunction::FERRUM_S0_OPT00_BATCH_ENTRY => (32, 32),
             ThreadPerPose => (BLOCK_THREADS, BLOCK_THREADS),
             WarpPerPose => (BLOCK_THREADS, 4),
             BlockPerPose => (BLOCK_THREADS, 1),
@@ -2117,6 +2147,7 @@ mod linux {
         name: String,
     }
     impl CudaFunction {
+        const FERRUM_S0_OPT00_BATCH_ENTRY: &'static str = "fd_ferrum_s0_opt00_batch_f32";
         pub(crate) const POPULATION_SOLVE_ENTRY: &'static str =
             "fd_vina_population_solve_bfgs_thread_f32";
 
@@ -2444,9 +2475,19 @@ mod linux {
         let n = batch.map_or(1, |b| b.poses.len());
         let count = u32::try_from(n)
             .map_err(|_| CudaError::InvalidInput("S0 optimizer cohort exceeds u32"))?;
-        let threads = if batch.is_some() { 32 } else { 1 };
-        ctx.launch_limits
-            .check(count.div_ceil(threads), 1, threads, 0)?;
+        let threads = if batch.is_some() {
+            local_opt_launch_shape(
+                CudaFunction::FERRUM_S0_OPT00_BATCH_ENTRY,
+                crate::GridKernelMapping::ThreadPerPose,
+                count,
+                ctx.multiprocessor_count,
+                ctx.launch_limits,
+            )?
+            .1
+        } else {
+            ctx.launch_limits.check(1, 1, 1, 0)?;
+            1
+        };
         let rec_len = cohort_span::<Site>(b.receptor.len(), n)?;
         let atom_len = cohort_span::<crate::FdVec3F32>(p.atoms.len(), n)?;
         let vector_len = cohort_span::<f32>(p.vectors, n)?;
@@ -2485,7 +2526,7 @@ mod linux {
                 orientations.push(q);
                 angles.extend(theta);
             }
-            "fd_ferrum_s0_opt00_batch_f32"
+            CudaFunction::FERRUM_S0_OPT00_BATCH_ENTRY
         } else {
             "fd_ferrum_s0_opt00_f32"
         };
@@ -4911,8 +4952,8 @@ pub use linux::CudaContext;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) use linux::{
     ad4_grid_opt00, ad4_grid_pose, build_ad4_grid, evaluate_atom_rows, ferrum_opt00,
-    ferrum_opt00_batch, ferrum_pose_rows, CudaBuffer, CudaDriver, CudaEvent, CudaFunction,
-    CudaHostPinned, CudaMcKernel, CudaStream, S0PopulationWorkspace,
+    ferrum_opt00_batch, ferrum_pose_rows, run_s0_mc, CudaBuffer, CudaDriver, CudaEvent,
+    CudaFunction, CudaHostPinned, CudaMcKernel, CudaStream, S0PopulationWorkspace,
 };
 
 /// Explicitly load the driver, initialize it and enumerate hardware.

@@ -8,7 +8,7 @@ use crate::molecule::{load_prepared_snapshot, PreparedSnapshot, SnapshotLimits};
 use crate::{MoleculeRole, PrepareError, PreparedMolecule};
 use fd_core::Vec3;
 use fd_scoring::{AtomSite, SearchBox, VinaPairScorer, VinaWeights};
-pub use library::{ATTRIBUTION, LIBRARY_ID, LIBRARY_LICENSE, LIBRARY_SHA256SUMS};
+pub use library::{rotamer_modes, ATTRIBUTION, LIBRARY_ID, LIBRARY_LICENSE, LIBRARY_SHA256SUMS};
 use residues::Residue;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
@@ -46,6 +46,61 @@ pub struct Member {
     /// Absolute chi in radians, in selection order and then proximal to distal.
     pub chis: Vec<Vec<f64>>,
     pub packing_score: f64,
+}
+
+/// Prepare Vina/Vinardo sidechain strain pairs for the supplied XS receptor sites.
+/// Mobile and returned pair offsets use site order. Each site's atom_index maps
+/// it to the original prepared atom and its full-graph covalent exclusions.
+pub fn sidechain_strain_pairs(
+    receptor: &PreparedMolecule,
+    sites: &[fd_scoring::profiles::TypedSite],
+    mobile_sites: &[usize],
+) -> Result<Vec<(usize, usize)>, fd_core::EvalError> {
+    use fd_core::EvalError;
+    if receptor.provenance.role != MoleculeRole::Receptor
+        || receptor.provenance.bond_source != crate::BondSource::AuthoritativeGraph
+    {
+        return Err(EvalError::InvalidInput(
+            "sidechain strain requires a prepared receptor bond graph",
+        ));
+    }
+    let mut mapped = BTreeSet::new();
+    for site in sites {
+        let xs = receptor
+            .atoms
+            .get(site.atom_index)
+            .and_then(|atom| atom.xs_type);
+        if xs.map(|ty| ty.scorer_site_type()) != Some(site.site_type)
+            || !mapped.insert(site.atom_index)
+        {
+            return Err(EvalError::InvalidInput("invalid sidechain XS site mapping"));
+        }
+    }
+    let mut mobile = vec![false; sites.len()];
+    for &index in mobile_sites {
+        let flag = mobile.get_mut(index).ok_or(EvalError::InvalidInput(
+            "mobile sidechain site out of bounds",
+        ))?;
+        if *flag {
+            return Err(EvalError::InvalidInput("duplicate mobile sidechain site"));
+        }
+        *flag = true;
+    }
+    let mut pairs = Vec::new();
+    for &i in mobile_sites {
+        let a = sites[i].atom_index;
+        for (j, site) in sites.iter().enumerate() {
+            let b = site.atom_index;
+            if !mobile[j]
+                && !receptor
+                    .bonded_exclusions
+                    .contains_key(&(a.min(b), a.max(b)))
+            {
+                pairs.push((i, j));
+            }
+        }
+    }
+    Ok(pairs)
 }
 
 pub fn load_sidechain_receptor(path: &Path) -> Result<PreparedSnapshot, PrepareError> {

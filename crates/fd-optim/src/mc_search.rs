@@ -3,7 +3,10 @@
 //! molecular local optimization (`Opt00Bfgs`, `Opt01Lbfgs`, `Opt02CautiousLbfgs`,
 //! `Opt03Adadelta`).
 
+#[cfg(test)]
+mod adaptive;
 pub(crate) mod replica;
+pub mod restart;
 
 use crate::rmsd::{
     cluster_top_k, ClusteringConfig, DiversePoseCandidate, RmsdError, RmsdMetric,
@@ -1437,6 +1440,33 @@ fn sample_initial_pose(
     })
 }
 
+fn propose_move(
+    cfg: &SearchConfig,
+    pose: &Pose,
+    chain_id: usize,
+    proposal_idx: usize,
+    torsions: usize,
+) -> Result<Pose, EvalError> {
+    let mut sel_rng = derive_stream_rng(
+        cfg.seed,
+        cfg.ligand_identity_hash,
+        chain_id,
+        RngPhase::MoveSelection,
+        proposal_idx,
+        0,
+    );
+    let move_kind = select_move(&mut sel_rng, cfg.mutation_probs, torsions);
+    let mut val_rng = derive_stream_rng(
+        cfg.seed,
+        cfg.ligand_identity_hash,
+        chain_id,
+        RngPhase::MoveValue,
+        proposal_idx,
+        0,
+    );
+    mutate_pose(pose, move_kind, &mut val_rng, cfg)
+}
+
 fn extract_heavy_coords(
     atom_coords: &[Vec3],
     heavy_indices: &[usize],
@@ -1605,9 +1635,16 @@ pub fn run_mc_search_batch_counted<E: PoseSearchEvaluator + ?Sized>(
         };
         configs.len()
     ];
-    run_mc_search_mixed_batch_counted(configs, &layouts, cancel, None, |_, starts, budgets| {
-        evaluator.optimize_batch_counted(starts, &configs[0].local_opt, budgets)
-    })
+    run_mc_search_mixed_batch_counted(
+        configs,
+        &layouts,
+        cancel,
+        None,
+        None,
+        |_, starts, budgets| {
+            evaluator.optimize_batch_counted(starts, &configs[0].local_opt, budgets)
+        },
+    )
 }
 
 /// Geometry used by the MC controller for an individual ligand.
@@ -1631,14 +1668,21 @@ pub fn run_mc_search_mixed_batch(
         &[usize],
     ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError>,
 ) -> Result<Vec<McSearchResult>, BatchSearchError> {
-    run_mc_search_mixed_batch_counted(configs, layouts, cancel, None, |owners, starts, budgets| {
-        optimize(owners, starts, budgets).map(|results| {
-            results
-                .into_iter()
-                .map(CountedLocalOptResult::from_legacy_result)
-                .collect()
-        })
-    })
+    run_mc_search_mixed_batch_counted(
+        configs,
+        layouts,
+        cancel,
+        None,
+        None,
+        |owners, starts, budgets| {
+            optimize(owners, starts, budgets).map(|results| {
+                results
+                    .into_iter()
+                    .map(CountedLocalOptResult::from_legacy_result)
+                    .collect()
+            })
+        },
+    )
     .map(|results| results.into_iter().map(|counted| counted.result).collect())
     .map_err(BatchSearchError::from)
 }
@@ -1648,6 +1692,7 @@ fn run_mc_search_mixed_batch_counted(
     layouts: &[McTaskLayout<'_>],
     cancel: Option<&AtomicBool>,
     mut replica: Option<&mut replica::ReplicaController<'_>>,
+    mut restart: Option<&mut restart::RestartController<'_>>,
     mut optimize: impl FnMut(
         &[(usize, usize)],
         &[Pose],
@@ -1716,7 +1761,7 @@ fn run_mc_search_mixed_batch_counted(
 
     let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
 
-    let is_replica = replica.is_some();
+    let experimental = replica.is_some() || restart.is_some();
     let mut dispatch =
         |tasks: &mut [TaskSearchState<'_>],
          owners: &[(usize, usize)],
@@ -1738,7 +1783,7 @@ fn run_mc_search_mixed_batch_counted(
                 let task = &mut tasks[task_idx];
                 // A guard may interrupt a solve even in the final batch.
                 // Otherwise cancellation takes effect before the next dispatch.
-                task.cancelled |= (cancelled || is_replica) && outcome.evaluation_denied;
+                task.cancelled |= (cancelled || experimental) && outcome.evaluation_denied;
                 let chain = &mut task.chains[chain_id];
                 let work = outcome.work;
                 task.indeterminate_evaluations |= outcome.is_indeterminate();
@@ -1776,7 +1821,7 @@ fn run_mc_search_mixed_batch_counted(
                 }
             }
             if outcomes.len() != owners.len() {
-                if is_replica {
+                if experimental {
                     tasks[0].indeterminate_evaluations = true;
                 }
                 error.get_or_insert(SearchError::EvaluatorMismatch(
@@ -1795,7 +1840,7 @@ fn run_mc_search_mixed_batch_counted(
                 .max()
                 .unwrap_or(0);
             for retry in 0..=max_init_retries {
-                if is_cancelled() || (is_replica && tasks[0].cancelled) {
+                if is_cancelled() || (experimental && tasks[0].cancelled) {
                     for task in tasks.iter_mut() {
                         if retry <= task.config.max_init_retries_per_chain
                             && task
@@ -1859,7 +1904,7 @@ fn run_mc_search_mixed_batch_counted(
                         continue;
                     };
                     task.accounting.total_local_iterations += outcome.iterations;
-                    if is_replica
+                    if experimental
                         && (outcome_res.evaluation_denied
                             || !replica::valid_pose(&outcome, layouts[task_idx].active_torsions))
                     {
@@ -1896,6 +1941,9 @@ fn run_mc_search_mixed_batch_counted(
                         feasible,
                     };
                     task.next_candidate_id += 1;
+                    if let Some(controller) = restart.as_deref_mut() {
+                        controller.observe(&candidate)?;
+                    }
                     let retain = match replica.as_deref_mut() {
                         Some(controller) => controller.retain(task.config, &candidate)?,
                         None => true,
@@ -1918,7 +1966,7 @@ fn run_mc_search_mixed_batch_counted(
             }
 
             for task in tasks.iter_mut() {
-                task.cancelled |= is_replica && is_cancelled();
+                task.cancelled |= experimental && is_cancelled();
                 task.accounting.chains_failed_initialization = task
                     .config
                     .num_chains
@@ -1932,7 +1980,7 @@ fn run_mc_search_mixed_batch_counted(
                 .max()
                 .unwrap_or(0);
             for proposal_idx in 1..=max_proposals {
-                if is_cancelled() || (is_replica && tasks[0].cancelled) {
+                if is_cancelled() || (experimental && tasks[0].cancelled) {
                     for task in tasks.iter_mut() {
                         if !task.budget_exhausted
                             && !task.cancelled
@@ -1947,6 +1995,9 @@ fn run_mc_search_mixed_batch_counted(
                     }
                     break;
                 }
+                if let Some(controller) = restart.as_deref_mut() {
+                    controller.maybe_restart(&mut tasks[0], proposal_idx);
+                }
                 let mut batch_owners: Vec<(usize, usize)> = Vec::new();
                 let mut batch_starts: Vec<Pose> = Vec::new();
                 let mut batch_budgets: Vec<usize> = Vec::new();
@@ -1960,33 +2011,23 @@ fn run_mc_search_mixed_batch_counted(
                     let mut task_attempted = 0usize;
                     for (chain_id, chain) in task.chains.iter().enumerate() {
                         if chain.initialized && chain.remaining_quota > 0 {
-                            let mut sel_rng = derive_stream_rng(
-                                task.config.seed,
-                                task.config.ligand_identity_hash,
-                                chain_id,
-                                RngPhase::MoveSelection,
-                                proposal_idx,
-                                0,
-                            );
-                            let move_kind = select_move(
-                                &mut sel_rng,
-                                task.config.mutation_probs,
-                                layouts[task_idx].active_torsions,
-                            );
-                            let mut val_rng = derive_stream_rng(
-                                task.config.seed,
-                                task.config.ligand_identity_hash,
-                                chain_id,
-                                RngPhase::MoveValue,
-                                proposal_idx,
-                                0,
-                            );
-                            let trial = mutate_pose(
-                                &chain.walker.pose,
-                                move_kind,
-                                &mut val_rng,
-                                task.config,
-                            )?;
+                            let torsions = layouts[task_idx].active_torsions;
+                            let fresh = match restart.as_deref_mut() {
+                                Some(ctrl) => {
+                                    ctrl.fresh_start(task.config, chain_id, proposal_idx, torsions)?
+                                }
+                                None => None,
+                            };
+                            let trial = match fresh {
+                                Some(start) => start,
+                                None => propose_move(
+                                    task.config,
+                                    &chain.walker.pose,
+                                    chain_id,
+                                    proposal_idx,
+                                    torsions,
+                                )?,
+                            };
                             batch_owners.push((task_idx, chain_id));
                             batch_starts.push(trial);
                             batch_budgets.push(
@@ -2023,7 +2064,7 @@ fn run_mc_search_mixed_batch_counted(
                     match outcome_res.result {
                         Ok(outcome) => {
                             task.accounting.total_local_iterations += outcome.iterations;
-                            if is_replica
+                            if experimental
                                 && (outcome_res.evaluation_denied
                                     || !replica::valid_pose(
                                         &outcome,
@@ -2068,6 +2109,15 @@ fn run_mc_search_mixed_batch_counted(
                                 feasible,
                             };
                             task.next_candidate_id += 1;
+                            let fresh_acceptance = if let Some(controller) = restart.as_deref_mut()
+                            {
+                                controller.observe(&candidate)?;
+                                controller
+                                    .is_fresh(chain_id, proposal_idx)
+                                    .then(|| controller.accept_fresh(&candidate))
+                            } else {
+                                None
+                            };
                             let retain = match replica.as_deref_mut() {
                                 Some(controller) => controller.retain(task.config, &candidate)?,
                                 None => true,
@@ -2084,7 +2134,9 @@ fn run_mc_search_mixed_batch_counted(
 
                             let delta_e = outcome.energy.search_objective
                                 - chain.walker.energy.search_objective;
-                            let accepted = if let Some(controller) = replica.as_deref_mut() {
+                            let accepted = if let Some(accepted) = fresh_acceptance {
+                                accepted
+                            } else if let Some(controller) = replica.as_deref_mut() {
                                 controller.accept_proposal(
                                     task.config,
                                     chain_id,
@@ -2111,8 +2163,9 @@ fn run_mc_search_mixed_batch_counted(
                                 chain.walker.pose = outcome.pose;
                                 chain.walker.energy = outcome.energy;
                                 chain.walker.feasible = feasible;
-                                task.accounting.proposals_accepted_mc += 1;
-                            } else {
+                                task.accounting.proposals_accepted_mc +=
+                                    usize::from(fresh_acceptance.is_none());
+                            } else if fresh_acceptance.is_none() {
                                 task.accounting.proposals_rejected_mc += 1;
                             }
                         }

@@ -41,6 +41,8 @@ fn rust_ptx_and_manifest_provenance() {
         "fd_ad4_grid_pose_f32",
         "fd_ad4_direct_atoms_f32",
         "fd_ferrum_s0_atoms_f32",
+        "fd_ferrum_s0_mc_search_f32",
+        "fd_ferrum_s0_mc_bank_f64",
         "fd_vina_grid_pose_thread_f32",
         "fd_vina_grid_pose_warp_f32",
         "fd_vina_grid_pose_block_f32",
@@ -110,6 +112,28 @@ fn rust_ptx_and_manifest_provenance() {
             .unwrap_or_default()
             .starts_with(".param .u32 "));
         assert!(parameters.next().is_none());
+    }
+    for (entry, count) in [
+        ("fd_ferrum_s0_mc_search_f32", 19),
+        ("fd_ferrum_s0_mc_bank_f64", 7),
+    ] {
+        let parameters = ptx_text
+            .split_once(&format!(".visible .entry {entry}("))
+            .and_then(|(_, body)| body.split_once(')'))
+            .expect("resident S0 MC PTX parameter list")
+            .0
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty());
+        let mut actual = 0;
+        for parameter in parameters {
+            assert!(
+                parameter.starts_with(".param .u64 .ptr "),
+                "{entry}: {parameter}"
+            );
+            actual += 1;
+        }
+        assert_eq!(actual, count, "{entry}");
     }
     for mapping in ["thread", "warp", "block"] {
         let name = format!(".visible .entry fd_vina_grid_pose_{mapping}_f32(");
@@ -220,6 +244,11 @@ fn rust_ptx_and_manifest_provenance() {
         "src/ad4_abi.rs",
         "src/ferrum.rs",
         "src/ferrum_abi.rs",
+        "src/ferrum_mc.rs",
+        "src/ferrum_mc_abi.rs",
+        "src/ferrum_mc_bank.rs",
+        "src/ferrum_mc_control.rs",
+        "src/ferrum_mc_geometry.rs",
         "src/neighbor_abi.rs",
         "src/lib.rs",
         "src/population.rs",
@@ -282,7 +311,9 @@ fn rust_ptx_fp64_is_limited_to_grid_build_population_policy_and_cold_angles() {
     for (line_index, line) in ptx.lines().enumerate() {
         let line = line.trim_start();
         if let Some(entry) = line.strip_prefix(".visible .entry ") {
-            allow_fp64 = entry.starts_with("fd_population_diversity_f64(")
+            allow_fp64 = entry.starts_with("fd_ferrum_s0_mc_search_f32(")
+                || entry.starts_with("fd_ferrum_s0_mc_bank_f64(")
+                || entry.starts_with("fd_population_diversity_f64(")
                 || entry.starts_with("fd_population_csa_bank_update_f64(")
                 || entry.starts_with("fd_population_csa_prepare_accepted_f64(")
                 || entry.starts_with("fd_population_csa_prepare_round_f32(")
@@ -292,9 +323,11 @@ fn rust_ptx_fp64_is_limited_to_grid_build_population_policy_and_cold_angles() {
                 || entry.starts_with("fd_vina_build_grid_f32(")
                 || entry.starts_with("fd_vina_build_grid_checked_f32(");
         } else if line.starts_with(".func ") {
-            // Out-of-range angle fallbacks and the CPU-reference population math.
+            // Out-of-range angle fallbacks and CPU-reference search and ranking math.
             allow_fp64 = line.contains(" fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold(")
                 || line.contains(" fd_cuda_kernels__local_opt__sincos_f32_cold(")
+                || line.contains(" fd_cuda_kernels__ferrum_mc_control__metropolis(")
+                || line.contains(" fd_cuda_kernels__ferrum_mc_bank__select(")
                 || line.contains(" fd_cuda_kernels__population_csa__bank_offer(")
                 || line
                     .contains(" fd_cuda_kernels__population_csa_moves__CsaStreams__plan_parents(")

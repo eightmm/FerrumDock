@@ -1,4 +1,4 @@
-//! Experimental single-task Parquet migration sink. The schema tag deliberately
+//! Experimental Parquet migration sink. The schema tag deliberately
 //! stays distinct from the proposed canonical v1 until all operation adapters exist.
 
 mod export;
@@ -7,6 +7,7 @@ mod mixed;
 mod publication;
 mod reader;
 mod schema;
+pub(super) mod screen;
 pub(super) use export::{export, validate};
 pub(super) use reader::inspect;
 
@@ -36,6 +37,8 @@ use crate::writer::{bond_source_label, hydrogen_policy_label, PoseOutputRecord};
 
 const SCHEMA: &str = "fd-single-dock-parquet-preview-1";
 const MIXED_SCHEMA: &str = "fd-single-dock-parquet-preview-2";
+const SCREEN_SCHEMA: &str = "fd-screen-parquet-preview-1";
+const MIXED_SCREEN_SCHEMA: &str = "fd-screen-parquet-preview-2";
 const CHUNK: &str = "000000";
 const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_POSE_ATOMS: usize = 256 * 1024;
@@ -224,13 +227,24 @@ struct Catalog<'a> {
     conformer: String,
 }
 
+fn conformer_id(prepared: &str, frame: &str) -> String {
+    identity(
+        "fd-preview/conformer",
+        &[prepared.as_bytes(), frame.as_bytes()],
+    )
+}
+
 impl<'a> Catalog<'a> {
-    fn new((mol, manifest, pdbqt): Source<'a>, frame: &str) -> Self {
-        let prepared = identity("fd-preview/prepared", &[manifest, pdbqt]);
-        let conformer = identity(
-            "fd-preview/conformer",
-            &[prepared.as_bytes(), frame.as_bytes()],
-        );
+    fn new(source: Source<'a>, frame: &str) -> Self {
+        Self::with_id(
+            source,
+            identity("fd-preview/prepared", &[source.1, source.2]),
+            frame,
+        )
+    }
+
+    fn with_id((mol, manifest, pdbqt): Source<'a>, prepared: String, frame: &str) -> Self {
+        let conformer = conformer_id(&prepared, frame);
         Self {
             mol,
             manifest,
@@ -376,6 +390,26 @@ impl<'a> Catalog<'a> {
     }
 }
 
+struct TaskKey<'a> {
+    id: &'a str,
+    ordinal: usize,
+    operation: &'static str,
+    attempt: String,
+    rank_scope: String,
+}
+
+impl<'a> TaskKey<'a> {
+    fn new(id: &'a str, ordinal: usize, operation: &'static str) -> Self {
+        Self {
+            id,
+            ordinal,
+            operation,
+            attempt: format!("{id}/0"),
+            rank_scope: format!("{id}/final"),
+        }
+    }
+}
+
 fn task(
     version: &str,
     run: &RunManifestInput,
@@ -383,64 +417,65 @@ fn task(
     run_id: &str,
     receptor: &Catalog<'_>,
     ligand: &Catalog<'_>,
+    key: &TaskKey<'_>,
 ) -> Result<RecordBatch> {
     let e = &run.effort;
-    record(
-        version,
-        "tasks",
-        run_id,
-        vec![
-            string("chunk_id", CHUNK),
-            string("task_id", "0"),
-            count("logical_ordinal", 0),
-            string("operation", "dock"),
-            string("attempt_id", "0/0"),
-            string("rank_scope", "0/final"),
-            string("status", run.status.as_str()),
-            string("receptor_conformer_id", &receptor.conformer),
-            string("ligand_conformer_id", &ligand.conformer),
-            string("scoring_profile", &run.scoring_profile),
-            string("backend", &run.backend),
-            string("optimizer", &run.optimizer),
-            string("search_strategy", &run.search_strategy),
-            string("refine_direct", &run.refine_direct),
-            string("rmsd_metric", &run.rmsd_metric_name),
-            count("seed", run.seed),
-            real("grid_spacing_angstrom", run.spacing_angstrom),
-            list(
-                "box_center_xyz",
-                Arc::new(Float64Array::from(vec![
-                    run.search_box.center.x,
-                    run.search_box.center.y,
-                    run.search_box.center.z,
-                ])),
-                vec![3],
-            )?,
-            list(
-                "box_size_xyz",
-                Arc::new(Float64Array::from(vec![
-                    run.search_box.size.x,
-                    run.search_box.size.y,
-                    run.search_box.size.z,
-                ])),
-                vec![3],
-            )?,
-            count("local_max_evaluations", run.local_max_evaluations as u64),
-            count("requested_modes", e.num_modes_requested as u64),
-            count("retained_count", run.poses.len() as u64),
-            count("chains_requested", e.chains_requested as u64),
-            count("chains_completed", e.chains_completed as u64),
-            count("proposals_requested", e.mc_proposals_requested as u64),
-            count("proposals_completed", e.mc_proposals_completed as u64),
-            count("search_evaluations", e.total_evaluations as u64),
-            count("refine_evaluations", run.direct_refine_evaluations as u64),
-            real("grid_build_ms", run.timing_ms.grid_build_ms),
-            real("search_ms", run.timing_ms.search_ms),
-            real("refine_ms", run.refine_direct_ms),
-            // Preserve legacy fields during migration, alongside queryable science columns.
-            string("legacy_run_manifest", manifest_text),
-        ],
-    )
+    let cols = vec![
+        string("chunk_id", CHUNK),
+        string("task_id", key.id),
+        count("logical_ordinal", key.ordinal as u64),
+        string("operation", key.operation),
+        string("attempt_id", &key.attempt),
+        string("rank_scope", &key.rank_scope),
+        string("status", run.status.as_str()),
+        string("receptor_conformer_id", &receptor.conformer),
+        string("ligand_conformer_id", &ligand.conformer),
+        string("scoring_profile", &run.scoring_profile),
+        string("backend", &run.backend),
+        string("optimizer", &run.optimizer),
+        string("search_strategy", &run.search_strategy),
+        string("refine_direct", &run.refine_direct),
+        string("rmsd_metric", &run.rmsd_metric_name),
+        count("seed", run.seed),
+        real("grid_spacing_angstrom", run.spacing_angstrom),
+        list(
+            "box_center_xyz",
+            Arc::new(Float64Array::from(vec![
+                run.search_box.center.x,
+                run.search_box.center.y,
+                run.search_box.center.z,
+            ])),
+            vec![3],
+        )?,
+        list(
+            "box_size_xyz",
+            Arc::new(Float64Array::from(vec![
+                run.search_box.size.x,
+                run.search_box.size.y,
+                run.search_box.size.z,
+            ])),
+            vec![3],
+        )?,
+        count("local_max_evaluations", run.local_max_evaluations as u64),
+        count("requested_modes", e.num_modes_requested as u64),
+        count("retained_count", run.poses.len() as u64),
+        count("chains_requested", e.chains_requested as u64),
+        count("chains_completed", e.chains_completed as u64),
+        count("proposals_requested", e.mc_proposals_requested as u64),
+        count("proposals_completed", e.mc_proposals_completed as u64),
+        count("search_evaluations", e.total_evaluations as u64),
+        count("refine_evaluations", run.direct_refine_evaluations as u64),
+        real("grid_build_ms", run.timing_ms.grid_build_ms),
+        real("search_ms", run.timing_ms.search_ms),
+        real("refine_ms", run.refine_direct_ms),
+        // Preserve legacy fields during migration, alongside queryable science columns.
+        string("legacy_run_manifest", manifest_text),
+    ];
+    if key.operation == "screen" {
+        screen::task_record(version, run_id, cols, true, None)
+    } else {
+        record(version, "tasks", run_id, cols)
+    }
 }
 
 fn poses(
@@ -450,6 +485,7 @@ fn poses(
     frame: &str,
     receptor: &Catalog<'_>,
     ligand: &Catalog<'_>,
+    key: &TaskKey<'_>,
 ) -> Result<RecordBatch> {
     let p = &run.poses;
     let mut unique = BTreeSet::new();
@@ -477,7 +513,7 @@ fn poses(
                 "fd-preview/pose",
                 &[
                     run_id.as_bytes(),
-                    b"0/0",
+                    key.attempt.as_bytes(),
                     &(v.candidate_id as u64).to_le_bytes(),
                     run.refine_direct.as_bytes(),
                 ],
@@ -486,14 +522,14 @@ fn poses(
         .collect();
     let mut columns = vec![
         repeated("chunk_id", CHUNK),
-        repeated("task_id", "0"),
-        repeated("attempt_id", "0/0"),
+        repeated("task_id", key.id),
+        repeated("attempt_id", &key.attempt),
         column("pose_id", false, StringArray::from(ids)),
         integers("candidate_id", |v| v.candidate_id),
         integers("chain_id", |v| v.chain_id),
         integers("proposal_index", |v| v.proposal_index),
         repeated("role", "retained"),
-        repeated("rank_scope", "0/final"),
+        repeated("rank_scope", &key.rank_scope),
         integers("rank", |v| v.rank),
         repeated("receptor_conformer_id", &receptor.conformer),
         repeated("ligand_conformer_id", &ligand.conformer),
@@ -602,6 +638,9 @@ pub(super) fn write_dataset(
     lig: Source<'_>,
     searched: &[fd_optim::mc_search::CandidatePose],
 ) -> Result<()> {
+    if let Some(result) = screen::capture(path, run, legacy, rec, lig, searched) {
+        return result;
+    }
     let run_id = publication::random_id()?;
     let frame = identity(
         "fd-preview/frame",
@@ -609,40 +648,28 @@ pub(super) fn write_dataset(
     );
     let receptor = Catalog::new(rec, &frame);
     let ligand = Catalog::new(lig, &frame);
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let staging = publication::Staging::new(parent, &run_id)?;
-    let chunks = staging.path.join("chunks");
-    let chunk = chunks.join(CHUNK);
-    fs::create_dir(&chunks)?;
-    fs::create_dir(&chunk)?;
-    let write = |kind: &str, batches: Vec<RecordBatch>| {
-        write_table(&chunk.join(format!("{kind}.parquet")), kind, &batches)
-    };
     let dataset_schema = if run.refine_profile.is_some() {
         MIXED_SCHEMA
     } else {
         SCHEMA
     };
+    let key = TaskKey::new("0", 0, "dock");
     let mut tables = vec![
-        write(
+        (
             "molecules",
             vec![
                 receptor.molecule(dataset_schema, &run_id)?,
                 ligand.molecule(dataset_schema, &run_id)?,
             ],
-        )?,
-        write(
+        ),
+        (
             "conformers",
             vec![
                 receptor.geometry(dataset_schema, &run_id, &frame)?,
                 ligand.geometry(dataset_schema, &run_id, &frame)?,
             ],
-        )?,
-        write(
+        ),
+        (
             "tasks",
             vec![task(
                 dataset_schema,
@@ -651,9 +678,10 @@ pub(super) fn write_dataset(
                 &run_id,
                 &receptor,
                 &ligand,
+                &key,
             )?],
-        )?,
-        write(
+        ),
+        (
             "poses",
             vec![poses(
                 dataset_schema,
@@ -662,16 +690,49 @@ pub(super) fn write_dataset(
                 &frame,
                 &receptor,
                 &ligand,
+                &key,
             )?],
-        )?,
+        ),
     ];
     if dataset_schema == MIXED_SCHEMA {
-        let batch = mixed::record(run, searched, &run_id, &frame, &receptor, &ligand)?;
-        tables.push(write(mixed::TABLE, vec![batch])?);
+        let batch = mixed::record(
+            dataset_schema,
+            run,
+            searched,
+            &run_id,
+            &frame,
+            (&receptor, &ligand),
+            &key,
+        )?;
+        tables.push((mixed::TABLE, vec![batch]));
     }
+    publish_dataset(path, dataset_schema, &run_id, run.status.as_str(), tables)
+}
+
+fn publish_dataset(
+    path: &Path,
+    dataset_schema: &str,
+    run_id: &str,
+    status: &str,
+    batches: Vec<(&str, Vec<RecordBatch>)>,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let staging = publication::Staging::new(parent, run_id)?;
+    let chunks = staging.path.join("chunks");
+    let chunk = chunks.join(CHUNK);
+    fs::create_dir(&chunks)?;
+    fs::create_dir(&chunk)?;
+    let tables = batches
+        .into_iter()
+        .map(|(kind, batches)| write_table(&chunk.join(format!("{kind}.parquet")), kind, &batches))
+        .collect::<Result<Vec<_>>>()?;
     File::open(&chunk)?.sync_all()?;
     File::open(&chunks)?.sync_all()?;
-    let manifest=format!("{{\"schema\":\"{dataset_schema}\",\"run_id\":\"{run_id}\",\"chunk_id\":\"{CHUNK}\",\"status\":{},\"tables\":[{}]}}\n",json_escape(run.status.as_str()),tables.join(","));
+    let manifest=format!("{{\"schema\":\"{dataset_schema}\",\"run_id\":\"{run_id}\",\"chunk_id\":\"{CHUNK}\",\"status\":{},\"tables\":[{}]}}\n",json_escape(status),tables.join(","));
     let temp = staging.path.join("manifest.json");
     let mut marker = OpenOptions::new()
         .create_new(true)
@@ -680,7 +741,7 @@ pub(super) fn write_dataset(
     marker.write_all(manifest.as_bytes())?;
     marker.sync_all()?;
     File::open(&staging.path)?.sync_all()?;
-    if dataset_schema == MIXED_SCHEMA {
+    if dataset_schema != SCHEMA {
         validate(&staging.path)?;
     }
     staging.publish(path)?;

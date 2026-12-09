@@ -264,6 +264,21 @@ S0/S2 docking remain unavailable. The reranking study leaves FerrumScore
 docking quality unmeasured.
 [Fixed-coordinate reranking and CUDA feasibility](../benchmarks/results/ferrumscore_vs_vina_dev_2026-12-09/RESULTS.md)
 
+### CUDA S0 host-MC launch profiling
+
+On the RTX 5070 Ti, baseline 128 × 30 runs exceeded the 150 s cap on
+10GS and 1STP. Nsight Systems identified the CUDA opt00 solver as the
+dominant cost after cold module loading. Spreading small cohorts across
+multiprocessors cut uninstrumented command time to 106.60 s on 10GS and
+30.31 s on 1STP. Both paired 16 × 5 controls preserved exact work receipts
+and bit-identical output artifacts.
+
+The partial development run recorded 64 successes and 10 3PTB failures
+from unsupported chemistry. Of the 166 keys classified as not run, two
+were interrupted before a terminal receipt and 164 never started. The
+partial run supports no full-panel quality inference.
+[Profiling, parity and partial-run receipts](../benchmarks/results/ferrumscore_s0_dock_profile_2026-12-09/RESULTS.md)
+
 ## Release and comparator gates
 
 FerrumDock's own code is Apache-2.0. FD-013 still requires a second-host clean-machine rehearsal, reproducibility CI evidence, candidate-matched GPU qualification, final bundled PTX/cuda-oxide notices and verified banner provenance. Preserve the Richardson Top8000 data's separate CC-BY-4.0 attribution and notices. Representative matched-quality Vina runs, GNINA with CNN disabled and Uni-Dock batch mode remain open. GNINA and Uni-Dock were absent from the benchmark environment’s command path and shared installation, so neither was compared. The reported Vina and AutoDock-GPU results establish no matched-effort speedup. The AutoDock-GPU AD4 baseline covers development-set pose RMSD and command latency with separately timed AutoGrid preprocessing. [Stage-one protocol](../benchmarks/results/external_comparator_2026-12-08/PROTOCOL.md) · [Release checklist](release-checklist.md) · [Third-party notices](third-party-notices.md) · [Banner provenance](assets/PROVENANCE.md) · [Comparator protocol](external-benchmark-runner.md)
