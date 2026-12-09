@@ -15,6 +15,9 @@ pub mod decoy_dataset;
 pub mod geom_precond;
 pub mod lga;
 pub mod mc_search;
+pub use mc_search::adaptive::{
+    run_mc_search_adaptive_counted, AdaptiveMcConfig, AdaptiveMcDiagnostics,
+};
 pub mod rmsd;
 pub mod scheduler;
 pub mod search_strategy;

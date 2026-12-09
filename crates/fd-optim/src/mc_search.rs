@@ -3,6 +3,7 @@
 //! molecular local optimization (`Opt00Bfgs`, `Opt01Lbfgs`, `Opt02CautiousLbfgs`,
 //! `Opt03Adadelta`).
 
+pub mod adaptive;
 pub(crate) mod replica;
 
 use crate::rmsd::{
@@ -1359,13 +1360,17 @@ fn solve_fixed_chart<E: PoseSearchEvaluator + ?Sized>(
 }
 
 #[derive(Clone, Copy, Debug)]
-enum MoveKind {
+pub(super) enum MoveKind {
     Translation,
     Rotation,
     Torsion,
 }
 
-fn select_move(rng: &mut Pcg64, probs: MutationProbabilities, active_torsions: usize) -> MoveKind {
+pub(super) fn select_move(
+    rng: &mut Pcg64,
+    probs: MutationProbabilities,
+    active_torsions: usize,
+) -> MoveKind {
     let p_t = probs.translation;
     let p_r = probs.rotation;
     let p_tor = if active_torsions > 0 {
@@ -1384,7 +1389,7 @@ fn select_move(rng: &mut Pcg64, probs: MutationProbabilities, active_torsions: u
     }
 }
 
-fn mutate_pose(
+pub(super) fn mutate_pose(
     pose: &Pose,
     kind: MoveKind,
     rng: &mut Pcg64,
@@ -1414,7 +1419,7 @@ fn mutate_pose(
     Ok(trial)
 }
 
-fn sample_initial_pose(
+pub(super) fn sample_initial_pose(
     rng: &mut Pcg64,
     box_bounds: &SearchBoxBounds,
     active_torsions: usize,
@@ -1437,7 +1442,7 @@ fn sample_initial_pose(
     })
 }
 
-fn extract_heavy_coords(
+pub(super) fn extract_heavy_coords(
     atom_coords: &[Vec3],
     heavy_indices: &[usize],
 ) -> Result<Vec<Vec3>, SearchError> {
@@ -2228,7 +2233,7 @@ fn run_mc_search_mixed_batch_counted(
         .collect())
 }
 
-fn update_best_pose(best: &mut Option<CandidatePose>, candidate: &CandidatePose) {
+pub(super) fn update_best_pose(best: &mut Option<CandidatePose>, candidate: &CandidatePose) {
     let replace = match best {
         None => true,
         Some(prev) => {
