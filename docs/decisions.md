@@ -39,7 +39,10 @@ On 2026-12-09, the candidate-diversity audit added a hidden, unsupported
 `dock` flag to observe which CUDA resident MC candidates reached and survived
 the host selector. The flag is a temporary reproduction aid. Remove it once
 follow-up evidence supersedes the audit conclusions, and preserve the audit
-report and scalar evidence. [CLI audit entry](cli-and-artifacts.md#private-resident-mc-audit)
+report and scalar evidence. The every-step observation flag inherits this
+policy. It keeps the original archive admission schedule and adds a private
+trace for the snapshot-coverage investigation. Remove it once follow-up
+evidence supersedes those conclusions. [CLI audit entry](cli-and-artifacts.md#private-resident-mc-audit)
 
 ## Changing a decision
 

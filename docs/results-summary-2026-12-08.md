@@ -138,8 +138,7 @@ The exploratory 30-proposal arm used the best-performing chain count at
 15 proposals and reused the development seeds. At 128 chains, doubling
 proposals added eight top-1 hits (+3.3 percentage points, paired target-cluster
 95% CI −0.8 to +8.7) and 14 top-9 hits (+5.8 points, +2.5 to +9.6).
-No tested CUDA setting reached the archived Vina hit counts, leaving time at
-that quality unmeasured.
+No CUDA setting in that sweep reached the archived Vina hit counts.
 [Selection and paired intervals](../benchmarks/results/cuda_budget_sweep_2026-12-09/RESULTS.md)
 
 ### Why top-1 is below Vina
@@ -172,9 +171,19 @@ from 147 to 148. At depths 16 and 22 the same-bank oracle reached 157/240 and
 162/240. These are candidate-availability bounds.
 [Candidate-diversity audit](../benchmarks/results/candidate_diversity_audit_2026-12-09/RESULTS.md)
 
-Audit snapshot coverage for the 73 misses and evaluate search controls at
-fixed wall time. Deeper opt-in output gives a larger candidate pool for a
-future ranking test.
+The finer audit exposed an eligible near-native in 21 of the 73 misses while
+preserving the ranked poses, effort ledgers, and original candidate stream
+on all 146 case and control runs. Nine cases exposed a near-native current
+state at the existing final boundary. For the other 52 misses without a fine
+hit, rejected non-best trials and solver intermediates remain unobserved.
+At the 22.774 s Vina e8 deadline, all 720 CUDA commands finished. Top-1 and
+top-9 hit counts were 116/149 at 256 chains × 15 proposals, 125/151 at 64 × 60,
+and 120/147 at 128 × 30, each over 240 attempts. Realized proposals met the
+three-way 5% tolerance for 239/240 keys. Paired intervals against 128 × 30
+include zero for both metrics. The archived Vina commands returned 84/86
+hits by that deadline and 124/160 over their full run. The comparison leaves
+matched-effort speedup unestablished.
+[Snapshot coverage and deadline control](../benchmarks/results/snapshot_coverage_fixed_time_2026-12-09/RESULTS.md)
 
 ## Release and comparator gates
 

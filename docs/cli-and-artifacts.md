@@ -221,6 +221,17 @@ configuration it preserves ranked poses, RMSDs and scientific effort.
 Trace collection adds I/O to command wall time.
 [Candidate-diversity audit](../benchmarks/results/candidate_diversity_audit_2026-12-09/RESULTS.md)
 
+The optional `--audit-resident-mc-every-step` flag is also hidden and
+unsupported, and may be removed without notice. It requires
+`--audit-resident-mc-candidates` and inherits its full guard. This flag adds
+private stderr records at initialization (step 0) and after each of the
+30 proposals per chain. The side trace records feasible initialized or newly
+accepted current poses and feasible initial or changed best poses. Rejected
+trials that never become a chain best remain unobserved. Host archive
+admission and selection still use the original 1, 1 and 28 proposal chunks.
+The default launch cadence is unchanged. Extra device-to-host copies and
+trace serialization affect timings, which are outside parity comparisons.
+
 #### Direct CUDA FerrumScore S0 docking
 
 ```sh
