@@ -8,7 +8,7 @@ use crate::molecule::{load_prepared_snapshot, PreparedSnapshot, SnapshotLimits};
 use crate::{MoleculeRole, PrepareError, PreparedMolecule};
 use fd_core::Vec3;
 use fd_scoring::{AtomSite, SearchBox, VinaPairScorer, VinaWeights};
-pub use library::{ATTRIBUTION, LIBRARY_ID, LIBRARY_LICENSE, LIBRARY_SHA256SUMS};
+pub use library::{rotamer_modes, ATTRIBUTION, LIBRARY_ID, LIBRARY_LICENSE, LIBRARY_SHA256SUMS};
 use residues::Residue;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
