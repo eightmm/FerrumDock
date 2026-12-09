@@ -34,6 +34,16 @@ pub(super) fn geometry_id(ligand: &str, frame: &str, coords: &[Vec3]) -> String 
     )
 }
 
+pub(super) const MAX_REPLAY_PAIRS: usize = 32_000_000;
+
+pub(super) fn replay_pairs(receptor_atoms: usize, ligand_atoms: usize, poses: usize) -> usize {
+    let intra = ligand_atoms.saturating_mul(ligand_atoms.saturating_sub(1)) / 2;
+    receptor_atoms
+        .saturating_mul(ligand_atoms)
+        .saturating_add(intra)
+        .saturating_mul(poses)
+}
+
 pub(super) fn check_capacity(
     receptor: &PreparedMolecule,
     ligand: &PreparedMolecule,
@@ -43,10 +53,9 @@ pub(super) fn check_capacity(
     let r = receptor.atoms.len();
     let l = ligand.atoms.len();
     let intra = l.saturating_mul(l.saturating_sub(1)) / 2;
-    let replay_pairs = r.saturating_mul(l).saturating_add(intra);
     if l.saturating_mul(poses).saturating_mul(2) > MAX_POSE_ATOMS
         || (poses != 0 && intra > 1_000_000)
-        || replay_pairs.saturating_mul(poses) > 32_000_000
+        || replay_pairs(r, l, poses) > MAX_REPLAY_PAIRS
     {
         return Err("mixed Parquet geometry or FP64 replay capacity exceeded".into());
     }
@@ -60,10 +69,14 @@ fn parameter_id(profile_id: &str, parameters: Vec<u8>) -> String {
     )
 }
 
-fn searched_pose_id(run: &str, candidate: usize) -> String {
+fn searched_pose_id(run: &str, attempt: &str, candidate: usize) -> String {
     identity(
         "fd-preview-2/searched-pose",
-        &[run.as_bytes(), b"0/0", &(candidate as u64).to_le_bytes()],
+        &[
+            run.as_bytes(),
+            attempt.as_bytes(),
+            &(candidate as u64).to_le_bytes(),
+        ],
     )
 }
 
@@ -221,12 +234,13 @@ fn terms(evaluated: &fd_scoring::ferrum_pose::FerrumPoseEvaluation) -> [f64; 5] 
 }
 
 pub(super) fn record(
+    version: &str,
     run: &RunManifestInput,
     searched: &[CandidatePose],
     run_id: &str,
     frame: &str,
-    receptor: &Catalog<'_>,
-    ligand: &Catalog<'_>,
+    (receptor, ligand): (&Catalog<'_>, &Catalog<'_>),
+    key: &TaskKey<'_>,
 ) -> Result<RecordBatch> {
     let p = &run.poses;
     let by_id: BTreeMap<_, _> = searched
@@ -296,7 +310,8 @@ pub(super) fn record(
             "search_pose_id",
             false,
             StringArray::from_iter_values(
-                p.iter().map(|v| searched_pose_id(run_id, v.candidate_id)),
+                p.iter()
+                    .map(|v| searched_pose_id(run_id, &key.attempt, v.candidate_id)),
             ),
         ),
         repeated("search_precision", "fp64"),
@@ -351,7 +366,10 @@ pub(super) fn record(
             replayed.iter().map(|v| terms(v)[index]).collect(),
         ));
     }
-    super::record(MIXED_SCHEMA, TABLE, run_id, cols)
+    if version == MIXED_SCREEN_SCHEMA {
+        cols.insert(0, repeated("task_id", key.id));
+    }
+    super::record(version, TABLE, run_id, cols)
 }
 
 struct GridRecord {
@@ -364,6 +382,7 @@ pub(super) struct Validator<'a> {
     rows: BTreeMap<usize, (RecordBatch, usize)>,
     prepared_id: &'a str,
     run_id: &'a str,
+    attempt: &'a str,
     frame: &'a str,
     profile: &'static ScorerProfile,
     groups: (String, String),
@@ -378,7 +397,7 @@ pub(super) struct Validator<'a> {
 
 impl<'a> Validator<'a> {
     pub(super) fn new(
-        table: reader::Table,
+        rows: BTreeMap<usize, (RecordBatch, usize)>,
         sources: (&PreparedMolecule, &PreparedMolecule),
         task: &Row<'a>,
         prepared_id: &'a str,
@@ -387,28 +406,12 @@ impl<'a> Validator<'a> {
     ) -> Result<Self> {
         task.matches("backend", "cpu")?;
         task.matches("refine_direct", "rescore")?;
-        if task.index("retained_count")? != table.rows
-            || task.index("refine_evaluations")? != table.rows
+        if task.index("retained_count")? != rows.len()
+            || task.index("refine_evaluations")? != rows.len()
         {
             return Err("mixed-profile row count or refinement effort mismatch".into());
         }
-        check_capacity(sources.0, sources.1, table.rows)?;
-        let mut rows = BTreeMap::new();
-        for batch in table.reader.with_batch_size(16).build()? {
-            let b = batch?;
-            for i in 0..b.num_rows() {
-                let r = Row(&b, i);
-                if rows
-                    .insert(r.index("candidate_id")?, (b.clone(), i))
-                    .is_some()
-                {
-                    return Err("duplicate scientific candidate ID".into());
-                }
-            }
-        }
-        if rows.len() != table.rows {
-            return Err("scientific row count mismatch".into());
-        }
+        check_capacity(sources.0, sources.1, rows.len())?;
         let receptor_id = task.text("receptor_conformer_id")?;
         let ligand_id = task.text("ligand_conformer_id")?;
         let profile = search_profile(task.text("scoring_profile")?)?;
@@ -436,6 +439,7 @@ impl<'a> Validator<'a> {
             rows,
             prepared_id,
             run_id,
+            attempt: task.text("attempt_id")?,
             frame,
             profile,
             groups,
@@ -471,7 +475,7 @@ impl<'a> Validator<'a> {
             ("final_comparison_group_id", &self.groups.1),
             (
                 "search_pose_id",
-                &searched_pose_id(self.run_id, pose.candidate_id),
+                &searched_pose_id(self.run_id, self.attempt, pose.candidate_id),
             ),
             ("search_precision", "fp64"),
             ("final_precision", "fp64"),

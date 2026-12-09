@@ -141,6 +141,8 @@ impl McChunkMode {
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[allow(clippy::arc_with_non_send_sync)] // Arc is required for resource ownership; handles remain thread-affine.
 mod linux {
+    mod s0_mc;
+    pub(crate) use s0_mc::run_s0_mc;
     mod s0_population;
     use super::*;
     pub(crate) use s0_population::S0PopulationWorkspace;
@@ -4950,8 +4952,8 @@ pub use linux::CudaContext;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) use linux::{
     ad4_grid_opt00, ad4_grid_pose, build_ad4_grid, evaluate_atom_rows, ferrum_opt00,
-    ferrum_opt00_batch, ferrum_pose_rows, CudaBuffer, CudaDriver, CudaEvent, CudaFunction,
-    CudaHostPinned, CudaMcKernel, CudaStream, S0PopulationWorkspace,
+    ferrum_opt00_batch, ferrum_pose_rows, run_s0_mc, CudaBuffer, CudaDriver, CudaEvent,
+    CudaFunction, CudaHostPinned, CudaMcKernel, CudaStream, S0PopulationWorkspace,
 };
 
 /// Explicitly load the driver, initialize it and enumerate hardware.

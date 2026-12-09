@@ -644,6 +644,14 @@ impl MolecularKinematics {
     pub fn joints(&self) -> &[TorsionJoint] {
         &self.joints
     }
+    /// Enclosing fragment per joint and owning fragment per atom, in prepared
+    /// order. The root fragment index equals the joint count. A caller that
+    /// only supports fragment transforms must reject `None` at admission.
+    pub fn fragment_tree_indices(&self) -> Option<(&[u32], &[u32])> {
+        self.tree
+            .as_ref()
+            .map(|t| (t.enclosing.as_slice(), t.owner.as_slice()))
+    }
     /// Sequential per-joint reference implementation: every joint rotates its
     /// whole moving list. Kept as the independent oracle for [`Self::apply_pose`].
     pub fn apply_pose_reference(

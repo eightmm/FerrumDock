@@ -9341,11 +9341,20 @@ mod tests {
     }
 
     #[test]
-    fn ferrum_s0_dock_requires_cuda_host_mc_and_opt00() {
+    fn ferrum_s0_dock_requires_cuda_mc_and_opt00() {
         for (args, expected) in [
             (vec![], "--backend cuda"),
             (vec!["--backend", "cuda", "--optimizer", "opt01"], "opt00"),
-            (vec!["--backend", "cuda", "--resident-mc"], "host MC"),
+            (
+                vec![
+                    "--backend",
+                    "cuda",
+                    "--resident-mc",
+                    "--search-strategy",
+                    "lga",
+                ],
+                "--search-strategy mc",
+            ),
             (vec!["--backend", "cuda", "--spacing", "0.5"], "--spacing"),
         ] {
             let mut options = vec!["--scoring", "ferrum-s0"];

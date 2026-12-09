@@ -43,6 +43,7 @@ CUDA work. [FerrumScore pose evaluation and verification](../ferrumscore-effdock
 | F05 CUDA S0 local optimization (#111 F1b, #134) | The device library implements direct opt00 for one prepared pose with separate output replay. Job 2719 passed the single-pose numerical and solver checks. Standalone CUDA S0 `minimize` CLI dispatch remains open. |
 | F05 CUDA S0 cohorts and docking (#111 F1c) | The device library solves ordered same-system cohorts. The CUDA S0 `dock` route runs single-seed host Monte Carlo with up to 32 equal-budget opt00 starts per cohort and separately counted CUDA output replay. Job 2736 passed cohort, host controller and CLI checks. |
 | F05 CUDA S0 resident search (#111 F1d) | The Rust library supports explicit-start native CSA and LGA with direct S0. Job 2751 checked the device controllers against CPU FP64 scores on emitted fixture poses. |
+| F05 CUDA S0 resident Monte Carlo | Single-seed direct S0 docking accepts `--resident-mc` for device proposals, opt00, replay, acceptance and bank selection. Host-controlled MC remains the default. [Paired pilot](#resident-s0-monte-carlo-pilot) |
 | Remaining F05 CUDA search integration | Multi-seed docking, S1/S2 CUDA, FerrumScore screening and multi-GPU execution remain open. |
 | S2 J10–J12 | CPU FP64 direct score and opt00 minimize with declared features and parameters. CUDA, validated default parameters and the independent J05 torsion term remain open. [Equations and parameter provenance](../ferrumscore-effdock.md#declared-s2-cpu-reference) |
 | Independent EFF reference values | open: no EFF fixture values exist, so parity is unverified. |
@@ -53,6 +54,26 @@ ligand coordinates and a nonzero SE(3)/torsion chart, fused-ring saturation,
 and directed cation–π/halogen symmetry checks. On four checked-in complexes,
 three completed score and minimize with test parameters and one (3PTB)
 rejected its retained calcium. This evidence covers CPU execution.
+
+### Resident S0 Monte Carlo pilot
+
+The paired pilot used 10GS and 1STP, seed 42, at 16 chains × 5 steps and
+128 chains × 30 steps on two GPU models. Each solve had a cap of 128 joint
+evaluations plus a separately counted replay. All eight host/resident pairs
+matched on observed work counts, ranked pose files and scores. Compute
+Sanitizer memcheck reported zero errors in the two device smoke runs
+(jobs 3669 and 3670).
+
+| GPU | Target | Warm host MC wall time (s), 128 × 30 | Warm resident MC wall time (s), 128 × 30 |
+| --- | --- | ---: | ---: |
+| RTX 5070 Ti | 10GS | 106.436 | 63.090 |
+| RTX 5070 Ti | 1STP | 30.903 | 9.077 |
+| RTX 4070 Ti SUPER | 10GS | 109.044 | 55.432 |
+| RTX 4070 Ti SUPER | 1STP | 31.557 | 8.428 |
+
+Timing spans command launch through exit. These measurements cover the
+two prepared targets, the stated seed, and the specified devices.
+[Pilot protocol and measurement boundaries](../../benchmarks/results/ferrumscore_s0_resident_2026-12-09/PILOT.md)
 
 ### S0 CUDA evidence
 

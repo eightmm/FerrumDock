@@ -27,7 +27,10 @@ use fd_cuda::{
     GpuReceptorGrid, LocalOptLigandDesc, LocalOptPoseF32, LocalOptPoseResult, LocalOptTermination,
     PairBatchTiming,
 };
-use fd_optim::csa::CsaConfig;
+use fd_optim::csa::{
+    run_csa_child_trajectory_counted, CsaChildTrajectoryConfig, CsaChildTrajectoryMode, CsaConfig,
+    OperatorWeights,
+};
 use fd_optim::lga::LgaConfig;
 use fd_optim::mc_search::{
     adaptive::{run_mc_search_adaptive_counted, AdaptiveMcConfig},
@@ -79,6 +82,8 @@ enum Arm {
     RebhR2NoSwap,
     RebhR2Swap,
     McAdaptive,
+    CsaIndep4,
+    CsaShortMc4,
 }
 
 const LEGACY_ARMS: [Arm; 3] = [Arm::Mc, Arm::Lga, Arm::Csa];
@@ -95,6 +100,8 @@ impl Arm {
             "rebh_r2_noswap" => Ok(Self::RebhR2NoSwap),
             "rebh_r2_swap" => Ok(Self::RebhR2Swap),
             "mc_adaptive" => Ok(Self::McAdaptive),
+            "csa_indep4" => Ok(Self::CsaIndep4),
+            "csa_short_mc4" => Ok(Self::CsaShortMc4),
             _ => Err(format!("unknown search arm {value:?}").into()),
         }
     }
@@ -110,6 +117,8 @@ impl Arm {
             Self::RebhR2NoSwap => "rebh_r2_noswap",
             Self::RebhR2Swap => "rebh_r2_swap",
             Self::McAdaptive => "mc-adaptive-v1",
+            Self::CsaIndep4 => "csa-indep4-v1",
+            Self::CsaShortMc4 => "csa-short-mc4-v1",
         }
     }
 
@@ -271,7 +280,7 @@ impl Options {
             }
         } else if o.cuda_device_ordinal.is_some() {
             return Err("--cuda-device-ordinal requires --arms native_csa or --matched-lga".into());
-        } else if !o.has_replica_arms() && !o.has_adaptive_arms() {
+        } else if !o.has_replica_arms() && !o.has_adaptive_arms() && !o.has_csa_trajectory_arms() {
             if arms != BTreeSet::from(LEGACY_ARMS) {
                 return Err(
                     "the legacy panel uses mc,lga,csa. A custom panel must include a replica arm."
@@ -348,6 +357,12 @@ impl Options {
 
     fn has_adaptive_arms(&self) -> bool {
         self.arms.contains(&Arm::McAdaptive)
+    }
+
+    fn has_csa_trajectory_arms(&self) -> bool {
+        self.arms
+            .iter()
+            .any(|arm| matches!(arm, Arm::CsaIndep4 | Arm::CsaShortMc4))
     }
 
     fn native_csa(&self) -> bool {
@@ -1322,9 +1337,13 @@ fn legacy_strategy(arm: Arm, budget: usize) -> Option<StrategyConfig> {
             rounds: budget,
             ..Default::default()
         })),
-        Arm::RebhNoSwap | Arm::RebhSwap | Arm::RebhR2NoSwap | Arm::RebhR2Swap | Arm::McAdaptive => {
-            None
-        }
+        Arm::RebhNoSwap
+        | Arm::RebhSwap
+        | Arm::RebhR2NoSwap
+        | Arm::RebhR2Swap
+        | Arm::McAdaptive
+        | Arm::CsaIndep4
+        | Arm::CsaShortMc4 => None,
     }
 }
 
@@ -1897,17 +1916,45 @@ fn run_one(
     }
     let start = Instant::now();
     eval.begin_search(start, spec.time_budget_ms)?;
-    let mut adaptive_label: Option<&'static str> = None;
+    let mut custom_label: Option<&'static str> = None;
     let (mut result, mut replica) = if let Some(policy) = &policy {
         (run_strategy(&eval, &cfg, policy, Some(&cancel)), None)
     } else if spec.arm == Arm::McAdaptive {
-        adaptive_label = Some("mc-adaptive-v1");
+        custom_label = Some("mc-adaptive-v1");
         match run_mc_search_adaptive_counted(
             &eval,
             &cfg,
             &AdaptiveMcConfig::default(),
             Some(&cancel),
         ) {
+            Ok((counted, _diag)) => (Ok(counted.result), None),
+            Err(failed) => (Err(failed.error), None),
+        }
+    } else if matches!(spec.arm, Arm::CsaIndep4 | Arm::CsaShortMc4) {
+        let mode = match spec.arm {
+            Arm::CsaIndep4 => CsaChildTrajectoryMode::IndependentChildren,
+            Arm::CsaShortMc4 => CsaChildTrajectoryMode::ShortMcTrajectory,
+            _ => unreachable!(),
+        };
+        custom_label = Some(match mode {
+            CsaChildTrajectoryMode::IndependentChildren => "csa-indep4-v1",
+            CsaChildTrajectoryMode::ShortMcTrajectory => "csa-short-mc4-v1",
+        });
+        let traj_cfg = CsaChildTrajectoryConfig {
+            csa: CsaConfig {
+                bank_size: STARTS,
+                rounds: spec.budget,
+                children_per_seed: 4,
+                operator_weights: OperatorWeights {
+                    mutation: 1.0,
+                    crossover: 0.0,
+                },
+                ..Default::default()
+            },
+            mode,
+            temperature_kcal_mol: 1.2,
+        };
+        match run_csa_child_trajectory_counted(&eval, &cfg, &traj_cfg, Some(&cancel)) {
             Ok((counted, _diag)) => (Ok(counted.result), None),
             Err(failed) => (Err(failed.error), None),
         }
@@ -2165,7 +2212,7 @@ fn run_one(
     j.string("timing_scope", "CPU search includes initialization, native selection and capture; common selection separate; prepared totals are stage-sum estimates excluding raw preparation, process startup, cohort/config construction and output IO");
     if let Some(policy) = &policy {
         j.string("resolved_native_policy", &format!("{policy:?}"));
-    } else if let Some(label) = adaptive_label {
+    } else if let Some(label) = custom_label {
         j.string("resolved_native_policy", label);
     } else if let Some(r) = &replica {
         j.string(
@@ -2431,7 +2478,7 @@ fn run(options: Options) -> AnyResult<()> {
     if cuda.is_none() {
         header.string("mc_config", "temperature=1.2 kcal/mol; translation_step=2A; rotation_step=1rad; torsion_step=pi; mutation probabilities=0.35/0.35/0.30; horizon=global cap per chain; native archive=64");
     }
-    if options.has_replica_arms() || options.has_adaptive_arms() {
+    if options.has_replica_arms() || options.has_adaptive_arms() || options.has_csa_trajectory_arms() {
         header.raw(
             "arms",
             array(options.arms.iter().map(|arm| quote(arm.name()))),
