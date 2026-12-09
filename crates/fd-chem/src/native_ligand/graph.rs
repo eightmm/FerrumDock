@@ -2,7 +2,7 @@ use super::{
     scoring, HydrogenAddition, NativeAtom, NativeAtomId, NativeLigandError as Error, NativeProfile,
     PreparedLigandSystem, SourceBondPerception, TorsionCounts,
 };
-use crate::gateway::{AtomId, AtomValence, DeclaredBondOrder, SdfRecord};
+use crate::gateway::{touches_triple_bond, AtomId, AtomValence, DeclaredBondOrder, SdfRecord};
 use crate::molecule::{bonded_exclusions, effective_torsions, ordered, rigid_fragments};
 use crate::{Bond, BondOrder, Element};
 use fd_core::{MolecularKinematics, TorsionJoint, Vec3};
@@ -171,6 +171,7 @@ impl Graph {
                 conjugated_single,
             });
         }
+        let incident_orders = |i: usize| self.adj[i].iter().map(|&(_, e)| record.bonds[e].order);
         for (bond, perceived) in self.bonds.iter_mut().zip(&perception) {
             let (a, b) = (bond.atom_a, bond.atom_b);
             bond.rotatable = bond.order == BondOrder::Single
@@ -178,7 +179,8 @@ impl Graph {
                 && !perceived.amide
                 && !perceived.conjugated_single
                 && heavy_degree[a] > 1
-                && heavy_degree[b] > 1;
+                && heavy_degree[b] > 1
+                && !touches_triple_bond(incident_orders(a).chain(incident_orders(b)));
         }
         for (i, (source, &valence)) in record.atoms.iter().zip(valences).enumerate() {
             let aromatic = aromatic_atoms[i];
@@ -366,6 +368,7 @@ impl Graph {
     pub(super) fn into_prepared(
         mut self,
         profile: NativeProfile,
+        charge_model: super::PartialChargeModel,
     ) -> Result<PreparedLigandSystem, Error> {
         let neighbors: Vec<Vec<usize>> = self
             .adj
@@ -450,7 +453,7 @@ impl Graph {
         .map_err(Error::Evaluation)?;
         let bonded_exclusions = bonded_exclusions(&neighbors, None)
             .expect("unbounded exclusion construction has no count limit");
-        let typing = scoring::type_graph(&self, profile)?;
+        let typing = scoring::type_graph(&self, profile, charge_model)?;
         Ok(PreparedLigandSystem {
             atoms: self.atoms,
             bonds: self.bonds,

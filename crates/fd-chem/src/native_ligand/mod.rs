@@ -95,7 +95,10 @@ pub struct HydrogenProvenance {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartialChargeModel {
-    GasteigerMarsiliSigmaV1,
+    /// Twelve RDKit Gasteiger steps on supported neutral orbital environments.
+    RdkitGasteiger12V1,
+    /// Native orbital and resonance assignments outside the AD4 scoring domain.
+    ApproximateSigmaV1,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -223,7 +226,7 @@ pub enum NativeLigandError {
     Stereo(StereoError),
     Typing(TypingError),
     Evaluation(EvalError),
-    ChargeConvergence,
+    InvalidPartialCharges,
 }
 
 impl fmt::Display for NativeLigandError {
@@ -239,7 +242,9 @@ impl fmt::Display for NativeLigandError {
             Self::Stereo(err) => err.fmt(f),
             Self::Typing(err) => err.fmt(f),
             Self::Evaluation(err) => err.fmt(f),
-            Self::ChargeConvergence => f.write_str("native partial charges did not converge"),
+            Self::InvalidPartialCharges => f.write_str(
+                "native partial charges exceed bounds or violate total charge conservation",
+            ),
         }
     }
 }
@@ -292,9 +297,9 @@ pub fn prepare_sdf_ligand(
     let state = apply_preparation_policy(admitted.as_state(), &policy)
         .map_err(NativeLigandError::Policy)?;
     let stereo_atom_ids = graph.atoms.iter().map(|atom| atom.id).collect();
-    let mut charges = hydrogens::assign_charges(&mut graph)?;
+    let mut charges = hydrogens::assign_charges(&mut graph, &perception)?;
     let hydrogens = hydrogens::apply_profile(&mut graph, options.profile, &mut charges)?;
-    let prepared = graph.into_prepared(options.profile)?;
+    let prepared = graph.into_prepared(options.profile, charges.model)?;
     Ok(NativeLigandPreparation {
         source,
         state,

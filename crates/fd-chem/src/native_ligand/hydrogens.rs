@@ -1,7 +1,7 @@
 use super::graph::{adjacency, source_id, Graph, Hybrid};
 use super::{
     ChargeProvenance, HydrogenProvenance, NativeAtom, NativeAtomId, NativeLigandError as Error,
-    NativeProfile, PartialChargeModel,
+    NativeProfile, PartialChargeModel, SourceBondPerception,
 };
 use crate::gateway::Isotope;
 use crate::{Bond, BondOrder, Element, HydrogenPolicy};
@@ -147,28 +147,27 @@ fn spatial_order(a: Vec3, b: Vec3) -> std::cmp::Ordering {
         .then_with(|| a.z.total_cmp(&b.z))
 }
 
-/// Empirical sigma orbital coefficients from Gasteiger–Marsili, as tabulated
-/// in MATCH 71 (2014), 645–656, Table 1. Unsupported orbitals have no fallback.
+/// Orbital parameters for the supported elements in RDKit Release_2026_09_3,
+/// Code/GraphMol/PartialCharges/GasteigerParams.cpp (sources in WS29-A).
 fn coefficients(graph: &Graph, i: usize, delocalized_oxygen: bool) -> Result<[f64; 3], Error> {
     let atom = &graph.atoms[i];
     Ok(match (atom.element, graph.hybrid[i]) {
-        (Element::H, _) => [7.17, 13.17, -0.56],
+        (Element::H, _) => [7.17, 6.24, -0.56],
         (Element::C, Hybrid::Tetrahedral) => [7.98, 9.18, 1.88],
         (Element::C, Hybrid::Planar) => [8.79, 9.32, 1.51],
         (Element::C, Hybrid::Linear) => [10.39, 9.45, 0.73],
         (Element::N, Hybrid::Tetrahedral) => [11.54, 10.82, 1.36],
         (Element::N, Hybrid::Planar) => [12.87, 11.15, 0.85],
         (Element::N, Hybrid::Linear) => [15.68, 11.70, -0.27],
-        (Element::O, _) if delocalized_oxygen => [17.07, 13.79, 0.41],
-        (Element::O, _) if graph.aromatic_donor[i] => [17.07, 13.79, 0.47],
-        (Element::O, Hybrid::Tetrahedral) => [14.20, 12.92, 1.39],
-        (Element::O, Hybrid::Planar) => [17.07, 13.79, 0.41],
-        (Element::F, _) => [16.96, 13.85, 2.31],
-        (Element::Cl, _) => [11.85, 9.69, 1.35],
+        (Element::O, _) if delocalized_oxygen => [17.07, 13.79, 0.47],
+        (Element::O, Hybrid::Tetrahedral) => [14.18, 12.92, 1.39],
+        (Element::O, Hybrid::Planar) => [17.07, 13.79, 0.47],
+        (Element::F, _) => [14.66, 13.85, 2.31],
+        (Element::Cl, _) => [11.00, 9.69, 1.35],
         (Element::Br, _) => [10.08, 8.47, 1.16],
         (Element::I, _) => [9.90, 7.96, 0.96],
-        (Element::S, Hybrid::Tetrahedral) => [12., 11., 1.20],
-        (Element::S, Hybrid::Planar) => [16., 13., 0.3],
+        (Element::S, Hybrid::Tetrahedral) => [10.14, 9.13, 1.38],
+        (Element::S, Hybrid::Planar) => [10.88, 9.49, 1.33],
         _ => {
             return Err(Error::Atom(
                 source_id(atom),
@@ -178,7 +177,43 @@ fn coefficients(graph: &Graph, i: usize, delocalized_oxygen: bool) -> Result<[f6
     })
 }
 
-pub(super) fn assign_charges(graph: &mut Graph) -> Result<ChargeProvenance, Error> {
+fn charge_model(graph: &Graph, perception: &[SourceBondPerception]) -> PartialChargeModel {
+    if graph.atoms.iter().any(|atom| atom.formal_charge != 0) {
+        return PartialChargeModel::ApproximateSigmaV1;
+    }
+    if perception.iter().all(|b| !b.ring && !b.conjugated_single) {
+        return PartialChargeModel::RdkitGasteiger12V1;
+    }
+    // Neutral aromatic C/N systems and attached primary arylamines have
+    // independently checked planar orbital assignments. Other conjugated
+    // environments need a separate hybridization and resonance comparison.
+    let aromatic_cn = graph.atoms.iter().enumerate().all(|(i, atom)| {
+        let neighbors = &graph.adj[i];
+        atom.element == Element::H
+            || (matches!(atom.element, Element::C | Element::N)
+                && neighbors.iter().any(|&(_, e)| graph.bonds[e].aromatic))
+            || (graph.delocalized_nitrogen[i]
+                && neighbors
+                    .iter()
+                    .filter(|&&(j, _)| graph.atoms[j].element == Element::H)
+                    .count()
+                    == 2
+                && neighbors.iter().any(|&(j, _)| {
+                    graph.atoms[j].element == Element::C
+                        && graph.adj[j].iter().any(|&(_, e)| graph.bonds[e].aromatic)
+                }))
+    });
+    if aromatic_cn {
+        PartialChargeModel::RdkitGasteiger12V1
+    } else {
+        PartialChargeModel::ApproximateSigmaV1
+    }
+}
+
+pub(super) fn assign_charges(
+    graph: &mut Graph,
+    perception: &[SourceBondPerception],
+) -> Result<ChargeProvenance, Error> {
     let mut q: Vec<_> = graph
         .atoms
         .iter()
@@ -234,7 +269,10 @@ pub(super) fn assign_charges(graph: &mut Graph) -> Result<ChargeProvenance, Erro
         .collect();
     let mut delta = vec![0.; q.len()];
     let mut electronegativity = vec![0.; q.len()];
-    for iteration in 1..=48 {
+    // RDKit/Meeko use twelve synchronous steps, starting at 1/2 and halving.
+    // A small step under damping is not an electronegativity convergence test.
+    const ITERATIONS: i32 = 12;
+    for iteration in 1..=ITERATIONS {
         for ((chi, &[a, b, c]), &charge) in electronegativity.iter_mut().zip(&params).zip(&q) {
             *chi = a + charge * (b + c * charge);
         }
@@ -248,35 +286,31 @@ pub(super) fn assign_charges(graph: &mut Graph) -> Result<ChargeProvenance, Erro
             delta[b] -= transfer;
         }
         let damping = 0.5_f64.powi(iteration);
-        for (charge, step) in q.iter_mut().zip(&mut delta) {
-            *step *= damping;
-            *charge += *step;
+        for (charge, step) in q.iter_mut().zip(&delta) {
+            *charge += damping * step;
             if !charge.is_finite() || charge.abs() > 2. {
-                return Err(Error::ChargeConvergence);
+                return Err(Error::InvalidPartialCharges);
             }
-        }
-        if delta.iter().all(|step| step.abs() < 1e-10) {
-            let partial_total_e = q.iter().sum::<f64>();
-            if (partial_total_e - f64::from(formal_total_e)).abs() > 1e-10 {
-                return Err(Error::ChargeConvergence);
-            }
-            for (atom, charge) in graph.atoms.iter_mut().zip(q) {
-                atom.partial_charge_e = charge;
-            }
-            return Ok(ChargeProvenance {
-                model: PartialChargeModel::GasteigerMarsiliSigmaV1,
-                formal_total_e,
-                partial_total_e,
-                iterations: iteration as u32,
-                unmerged_charges_e: graph
-                    .atoms
-                    .iter()
-                    .map(|a| (a.id, a.partial_charge_e))
-                    .collect(),
-            });
         }
     }
-    Err(Error::ChargeConvergence)
+    let partial_total_e = q.iter().sum::<f64>();
+    if (partial_total_e - f64::from(formal_total_e)).abs() > 1e-10 {
+        return Err(Error::InvalidPartialCharges);
+    }
+    for (atom, charge) in graph.atoms.iter_mut().zip(q) {
+        atom.partial_charge_e = charge;
+    }
+    Ok(ChargeProvenance {
+        model: charge_model(graph, perception),
+        formal_total_e,
+        partial_total_e,
+        iterations: ITERATIONS as u32,
+        unmerged_charges_e: graph
+            .atoms
+            .iter()
+            .map(|a| (a.id, a.partial_charge_e))
+            .collect(),
+    })
 }
 
 pub(super) fn apply_profile(
@@ -343,7 +377,7 @@ pub(super) fn apply_profile(
     graph.adj = adjacency(&graph.atoms, &graph.bonds);
     charges.partial_total_e = graph.atoms.iter().map(|a| a.partial_charge_e).sum();
     if (charges.partial_total_e - f64::from(charges.formal_total_e)).abs() > 1e-10 {
-        return Err(Error::ChargeConvergence);
+        return Err(Error::InvalidPartialCharges);
     }
     Ok(hydrogens.into_iter().map(|(_, row)| row).collect())
 }

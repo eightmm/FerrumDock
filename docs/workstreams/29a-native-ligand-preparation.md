@@ -114,7 +114,7 @@ matching. It accepts a valence deficit on C, N, O or S only under
 IDs, bond orders, formal charges, isotope encodings and heavy coordinates
 are preserved. Generated H have a parent and ordinal. The artifact records
 the local geometry and torsion policy versions, merged-H charge transfers
-and partial charges under the native Gasteiger–Marsili sigma model.
+and the model, iteration count and full explicit-atom partial charges in e.
 [Preparation tests](../../crates/fd-chem/tests/ws29a_native_ligand_prep.rs)
 
 For supported tetrahedral C and N⁺ centers, absolute atom parity and the
@@ -143,6 +143,43 @@ are native model assignments. Independent comparisons across a broader
 range of nitrogen environments remain an A05 gate.
 [Meeko 0.8.0 AD4 typing rules](https://github.com/forlilab/Meeko/blob/v0.8.0/meeko/data/params/ad4_types.json#L7-L24) ·
 [XS typing](../../crates/fd-chem/src/typing.rs)
+
+### Partial-charge reference and AD4 scope
+
+The native calculation uses the Gasteiger–Marsili orbital parameters in
+RDKit 2026.09.3. It evaluates electronegativities from the preceding step,
+scales charge transfer by the donor's positive-ion reference (20.02 for H),
+and performs the twelve damped steps used by Meeko's default charge model.
+Damping starts at 0.5 and halves at each step. Charge bounds and molecular
+charge conservation are checked before AD4 site construction.
+[RDKit orbital parameters](https://github.com/rdkit/rdkit/blob/Release_2026_09_3/Code/GraphMol/PartialCharges/GasteigerParams.cpp) ·
+[RDKit charge iteration](https://github.com/rdkit/rdkit/blob/Release_2026_09_3/Code/GraphMol/PartialCharges/GasteigerCharges.cpp) ·
+[Meeko 0.8.0 charge calculation](https://github.com/forlilab/Meeko/blob/v0.8.0/meeko/utils/rdkitutils.py)
+
+`RdkitGasteiger12V1` covers admitted molecules with zero formal charge on
+every atom and either (a) an acyclic graph with no perceived conjugated
+single bonds or (b) aromatic C/N heavy atoms, optionally bearing primary
+amines on aromatic carbon. Other environments receive `ApproximateSigmaV1`.
+For example, native carboxylate seeding handles one resonance family,
+whereas RDKit also shares charges across other conjugated same-element
+centers. The native graph also assigns a different hybridization to the
+single-bonded ester oxygen. For approximate charges the AD4 type can be
+inspected with `ad4_atom_type`. The library withholds charge-bearing sites
+and rejects AD4 model and evaluator construction.
+
+For the reference vectors, use the `tools/prepare_input.py` package pins.
+Construct `mol = Chem.AddHs(Chem.MolFromSmiles(smiles))` and call
+`meeko.utils.rdkitutils.compute_gasteiger_charges(mol)`. The two-heavy-atom
+fixtures are `CO`, `C=O`, `CF`, `CCl`, `CBr`, `CI`, `CS`, `C=S`, `CN`,
+`C#N` and `C#C`. For retained AD4 charges, embed with
+`AllChem.EmbedMolecule(mol, randomSeed=42)` and take `atom.charge`
+in input index order for every atom with `is_ignore == False` in
+`meeko.MoleculePreparation().prepare(mol)[0].atoms`. Methanol and the
+aromatic fixtures `n1cnccc1`, `n1cncnc1`, `c12c(ncnc1)[nH]cn2` and
+`n1c(cccc1)N` exercise charge transfer and retention. The tests compare
+stored FP64 references rounded to 15 decimal places at absolute tolerance
+1e-12 e. Broader charge, typing and docking parity remains an A05 gate.
+[Preparation tests](../../crates/fd-chem/tests/ws29a_native_ligand_prep.rs)
 
 ## A04: Torsion tree
 Choose chemically allowed acyclic rotatable bonds with versioned policy;
@@ -193,15 +230,19 @@ ring, root and nesting invariants, and the stereo admission boundary for selecte
 fused, bridged and spiro rings.
 The separate in-memory preparation artifact uses
 `native-acyclic-heavy-rotors-v1`. It selects acyclic single bonds whose
-endpoints each have another heavy neighbor, and freezes amides and all
-recognized conjugated singles, including biphenyl links and bridges between
+endpoints each have another heavy neighbor. It shares the A04 triple-bond
+exclusion and freezes amides and all recognized conjugated singles, including biphenyl links and bridges between
 a π system and an eligible heteroatom lone pair. This conservative rule can
 exclude physically accessible rotations. The largest rigid fragment by
 heavy-atom count is the root, with ties resolved by the lowest atom ID.
 The artifact reports active joints, native assigned TORSDOF and effective
 Vina torsions. It uses the shared prepared-molecule fragment, graph-distance
 exclusion and effective-torsion routines. Independent comparison against
-prepared ligands remains an A05 gate.
+prepared ligands remains an A05 gate. The propionitrile fixture checks zero
+active, reported and effective torsions. The oct-4-yne fixture checks both
+frozen bonds adjacent to the alkyne and retained outer rotors. Joint
+endpoints are compared across the two preparation policies on shared fixtures.
+[Shared A04 geometry tests](../../crates/fd-chem/tests/native_torsions.rs)
 
 ## A05: Acceptance
 Independent pinned RDKit/Meeko reference (tools/prepare_input.py) with

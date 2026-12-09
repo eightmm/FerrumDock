@@ -1,5 +1,5 @@
 use super::graph::Graph;
-use super::{NativeLigandError as Error, NativeProfile, PreparedLigandSystem};
+use super::{NativeLigandError as Error, NativeProfile, PartialChargeModel, PreparedLigandSystem};
 use crate::{
     assign_xs_types, AdAtomType, BondSource, Element, MoleculeRole, PreparedMolecule, XsAtomType,
 };
@@ -14,6 +14,7 @@ use fd_scoring::{MolecularSystem, ScoringProfileId, SearchBox, VinaPairScorer, X
 pub(super) enum Typing {
     Xs(ScoringProfileId, Vec<Option<XsAtomType>>),
     Ad4(Vec<Ad4Site>),
+    Ad4TypesOnly(Vec<Ad4AtomType>),
     FerrumS0(Vec<(usize, FerrumAtom)>),
 }
 
@@ -75,7 +76,11 @@ fn ad_labels(graph: &Graph, profile: NativeProfile) -> Vec<AdAtomType> {
         .collect()
 }
 
-pub(super) fn type_graph(graph: &Graph, profile: NativeProfile) -> Result<Typing, Error> {
+pub(super) fn type_graph(
+    graph: &Graph,
+    profile: NativeProfile,
+    charge_model: PartialChargeModel,
+) -> Result<Typing, Error> {
     match profile {
         NativeProfile::Vina | NativeProfile::Vinardo => {
             let xs_profile = match profile {
@@ -92,27 +97,35 @@ pub(super) fn type_graph(graph: &Graph, profile: NativeProfile) -> Result<Typing
             Ok(Typing::Xs(xs_profile, sites))
         }
         NativeProfile::Ad4 => {
-            let sites = graph
+            let types = graph
                 .atoms
                 .iter()
                 .zip(ad_labels(graph, profile))
                 .map(|(atom, label)| {
                     // AD4's published registry uses OA for oxygen. It has no
                     // registered nonaccepting O type for positive oxygen.
-                    let atom_type = label.code().parse::<Ad4AtomType>().map_err(|_| {
+                    label.code().parse::<Ad4AtomType>().map_err(|_| {
                         Error::Atom(
                             super::graph::source_id(atom),
                             "unsupported native AD4 atom type",
                         )
-                    })?;
-                    Ok(Ad4Site {
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if charge_model != PartialChargeModel::RdkitGasteiger12V1 {
+                return Ok(Typing::Ad4TypesOnly(types));
+            }
+            Ok(Typing::Ad4(
+                types
+                    .into_iter()
+                    .zip(&graph.atoms)
+                    .map(|(atom_type, atom)| Ad4Site {
                         atom_type,
                         charge: atom.partial_charge_e,
                         position: atom.position_angstrom,
                     })
-                })
-                .collect::<Result<_, _>>()?;
-            Ok(Typing::Ad4(sites))
+                    .collect(),
+            ))
         }
         NativeProfile::FerrumS0 => Ok(Typing::FerrumS0(
             graph
@@ -141,6 +154,16 @@ impl PreparedLigandSystem {
             _ => None,
         }
     }
+    /// AD4 type inspection also works for ligands with approximate native charges.
+    pub fn ad4_atom_type(&self, atom_index: usize) -> Option<Ad4AtomType> {
+        match &self.typing {
+            Typing::Ad4(sites) => sites.get(atom_index).map(|site| site.atom_type),
+            Typing::Ad4TypesOnly(types) => types.get(atom_index).copied(),
+            _ => None,
+        }
+    }
+
+    /// Scoring sites are available only for AD4-qualified charge environments.
     pub fn ad4_sites(&self) -> Option<&[Ad4Site]> {
         match &self.typing {
             Typing::Ad4(sites) => Some(sites),
@@ -221,6 +244,9 @@ impl PreparedLigandSystem {
         profile: Ad4Profile,
         search_box: SearchBox,
     ) -> Result<Ad4LigandModel, EvalError> {
+        if matches!(self.typing, Typing::Ad4TypesOnly(_)) {
+            return Err(EvalError::InvalidInput("native AD4 scoring requires validated ligand charges; this chemical environment has approximate charges"));
+        }
         let sites = self.ad4_sites().ok_or(EvalError::InvalidInput(
             "native ligand requires the AD4 profile",
         ))?;

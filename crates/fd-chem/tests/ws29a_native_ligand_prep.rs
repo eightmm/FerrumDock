@@ -165,7 +165,7 @@ fn native_conformer_coordinates_are_exact_and_hydrogen_transfer_is_auditable() {
     );
     assert_eq!(
         united.charges().model,
-        PartialChargeModel::GasteigerMarsiliSigmaV1
+        PartialChargeModel::RdkitGasteiger12V1
     );
     assert_eq!(
         united.charges().unmerged_charges_e,
@@ -235,6 +235,194 @@ fn native_conformer_coordinates_are_exact_and_hydrogen_transfer_is_auditable() {
     exact_source_coords(&v2);
 }
 
+fn assert_ad4_charge_rejection(prep: &NativeLigandPreparation) {
+    assert_eq!(prep.charges().model, PartialChargeModel::ApproximateSigmaV1);
+    assert!(prep.prepared().ad4_sites().is_none());
+    let search = SearchBox::new(Vec3::ZERO, Vec3::new(30., 30., 30.)).unwrap();
+    for err in [
+        prep.prepared()
+            .ad4_model(Ad4Profile::default(), search)
+            .err()
+            .unwrap(),
+        prep.prepared()
+            .ad4_evaluator(Vec::new(), Ad4Profile::default(), search)
+            .err()
+            .unwrap(),
+    ] {
+        assert!(err
+            .to_string()
+            .contains("requires validated ligand charges"));
+    }
+}
+
+#[test]
+fn conjugated_neutral_ester_requires_independent_orbital_assignment_for_ad4() {
+    let text = v3000(
+        &[
+            atom("C", 0., 0., 0.),
+            atom("C", 1.5, 0., 0.),
+            atom("O", 2.1, 1.1, 0.),
+            atom("O", 2.2, -1.1, 0.),
+            atom("C", 3.6, -1.1, 0.),
+        ],
+        &[(1, 2, 1), (2, 3, 2), (2, 4, 1), (4, 5, 1)],
+        false,
+    );
+    let prep = prepare(&text, NativeProfile::Ad4);
+    assert_eq!(prep.prepared().ad4_atom_type(3), Some(Ad4AtomType::OA));
+    assert_ad4_charge_rejection(&prep);
+}
+
+#[test]
+fn explicit_atom_charges_match_the_pinned_meeko_reference() {
+    // Every graph has carbon first, followed by the indicated element. AddHs
+    // appends H in parent order. WS29-A records the reference recipe.
+    let cases: &[(&str, u8, &[f64])] = &[
+        (
+            "O",
+            1,
+            &[
+                0.031940683717728,
+                -0.399630243557307,
+                0.052686631817630,
+                0.052686631817630,
+                0.052686631817630,
+                0.209629664386690,
+            ],
+        ),
+        (
+            "O",
+            2,
+            &[
+                0.106382253658542,
+                -0.307097026186410,
+                0.100357386263934,
+                0.100357386263934,
+            ],
+        ),
+        (
+            "F",
+            1,
+            &[
+                0.078507957114791,
+                -0.254729738495739,
+                0.058740593793649,
+                0.058740593793649,
+                0.058740593793649,
+            ],
+        ),
+        (
+            "Cl",
+            1,
+            &[
+                0.010839185573870,
+                -0.130430634198531,
+                0.039863816208220,
+                0.039863816208220,
+                0.039863816208220,
+            ],
+        ),
+        (
+            "Br",
+            1,
+            &[
+                -0.008478783163140,
+                -0.096551507677219,
+                0.035010096946786,
+                0.035010096946786,
+                0.035010096946786,
+            ],
+        ),
+        (
+            "I",
+            1,
+            &[
+                -0.012097334964143,
+                -0.090134358388300,
+                0.034077231117481,
+                0.034077231117481,
+                0.034077231117481,
+            ],
+        ),
+        (
+            "S",
+            1,
+            &[
+                -0.021450825072965,
+                -0.182803759389940,
+                0.034113353639709,
+                0.034113353639709,
+                0.034113353639709,
+                0.101914523543779,
+            ],
+        ),
+        (
+            "S",
+            2,
+            &[
+                -0.035149355872475,
+                -0.097277364544278,
+                0.066213360208376,
+                0.066213360208376,
+            ],
+        ),
+        (
+            "N",
+            1,
+            &[
+                -0.019502380004263,
+                -0.333269054757071,
+                0.038858758728168,
+                0.038858758728168,
+                0.038858758728168,
+                0.118097579288416,
+                0.118097579288416,
+            ],
+        ),
+        (
+            "N",
+            3,
+            &[0.046163383444775, -0.201967245309733, 0.155803861864959],
+        ),
+        (
+            "C",
+            3,
+            &[
+                -0.123544287428693,
+                -0.123544287428693,
+                0.123544287428693,
+                0.123544287428693,
+            ],
+        ),
+    ];
+    for &(symbol, order, reference) in cases {
+        let text = v3000(
+            &[atom("C", 0., 0., 0.), atom(symbol, 1.4, 0., 0.)],
+            &[(1, 2, order)],
+            false,
+        );
+        let prep = prepare(&text, NativeProfile::Ad4);
+        assert_eq!(prep.charges().model, PartialChargeModel::RdkitGasteiger12V1);
+        assert_eq!(prep.charges().iterations, 12);
+        let charges = &prep.charges().unmerged_charges_e;
+        assert_eq!(charges.len(), reference.len());
+        for ((_, actual), &expected) in charges.iter().zip(reference) {
+            close(*actual, expected, 1e-12);
+        }
+        if symbol == "O" && order == 1 {
+            let sites = prep.prepared().ad4_sites().unwrap();
+            assert_eq!(sites.len(), 3);
+            for (site, expected) in
+                sites
+                    .iter()
+                    .zip([0.190000579170618, -0.399630243557307, 0.209629664386690])
+            {
+                close(site.charge, expected, 1e-12);
+            }
+        }
+    }
+}
+
 #[test]
 fn fused_cycles_agree_across_kekule_and_aromatic_encodings() {
     let atoms = [
@@ -299,7 +487,7 @@ fn check_heteroaromatic_encodings(
     extra_bonds: &[Connection],
     acceptors: &[usize],
     nonaccepting_donors: &[(usize, usize)],
-    hydrogen_count: usize,
+    (hydrogen_count, meeko_site_charges): (usize, &[f64]),
 ) {
     for profile in [
         NativeProfile::Ad4,
@@ -367,6 +555,11 @@ fn check_heteroaromatic_encodings(
             }
             if profile == NativeProfile::Ad4 {
                 let sites = prepared.ad4_sites().unwrap();
+                assert_eq!(prep.charges().model, PartialChargeModel::RdkitGasteiger12V1);
+                assert_eq!(sites.len(), meeko_site_charges.len());
+                for (site, &expected) in sites.iter().zip(meeko_site_charges) {
+                    close(site.charge, expected, 1e-12);
+                }
                 for &i in acceptors {
                     assert_eq!(sites[i].atom_type, Ad4AtomType::NA, "{case}, atom {i}");
                 }
@@ -408,7 +601,17 @@ fn pyrimidine_preparation_is_independent_of_bond_encoding() {
         &[],
         &[0, 2],
         &[],
-        4,
+        (
+            4,
+            &[
+                -0.244831909561581,
+                0.221000920843831,
+                -0.244831909561581,
+                0.114246462651149,
+                0.040169972977032,
+                0.114246462651149,
+            ],
+        ),
     );
 }
 
@@ -421,7 +624,17 @@ fn one_three_five_triazine_preparation_is_independent_of_bond_encoding() {
         &[],
         &[0, 2, 4],
         &[],
-        3,
+        (
+            3,
+            &[
+                -0.224903631479512,
+                0.224903631479512,
+                -0.224903631479512,
+                0.224903631479512,
+                -0.224903631479512,
+                0.224903631479512,
+            ],
+        ),
     );
 }
 
@@ -459,7 +672,21 @@ fn purine_preparation_is_independent_of_bond_encoding() {
         &[(7, 10, 1)],
         &[2, 4, 8],
         &[(6, 1)],
-        4,
+        (
+            4,
+            &[
+                0.125728858926365,
+                0.160040446646091,
+                -0.216924937430681,
+                0.223786297865237,
+                -0.242388378635364,
+                0.144761714760477,
+                -0.329156790219975,
+                0.198602781960505,
+                -0.233524918942822,
+                0.169074925070167,
+            ],
+        ),
     );
 }
 
@@ -474,7 +701,20 @@ fn two_aminopyridine_preparation_is_independent_of_bond_encoding() {
         &[(2, 7, 1)],
         &[0],
         &[(6, 2)],
-        6,
+        (
+            6,
+            &[
+                -0.239787788312757,
+                0.122766265814137,
+                0.046331526009098,
+                0.005380448710099,
+                0.020249616899754,
+                0.113271044717519,
+                -0.383702812633850,
+                0.157745849398000,
+                0.157745849398000,
+            ],
+        ),
     );
 }
 
@@ -625,10 +865,8 @@ fn heterocycle_amide_and_zwitterion_types_are_chemical_state_dependent() {
     close(glycine.charges().partial_total_e, 0., 1e-12);
     close(rows[3].partial_charge_e, rows[4].partial_charge_e, 1e-14);
     assert!(rows[3].partial_charge_e < -0.4);
-    assert_eq!(
-        glycine.prepared().ad4_sites().unwrap()[0].atom_type,
-        Ad4AtomType::N
-    );
+    assert_eq!(glycine.prepared().ad4_atom_type(0), Some(Ad4AtomType::N));
+    assert_ad4_charge_rejection(&glycine);
 }
 
 fn tetrahedron() -> ([Atom<'static>; 5], [Connection; 4]) {
