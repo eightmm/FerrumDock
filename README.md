@@ -242,8 +242,8 @@ Every attempt counts toward the hit-rate denominator, including 21
 FerrumDock used one pinned host CPU per command and one GPU for each CUDA
 task. The fresh RTX 5070 Ti sweep ran with memory instrumentation, up to two
 concurrent GPU slots, and uneven first-command JIT exposure across settings.
-The engines used different search budgets. The command latencies describe
-the measured settings, leaving matched-time performance unresolved.
+The engines used different search budgets. The full-run command medians
+describe those operating points. The later deadline control appears below.
 GNINA and Uni-Dock were absent from the benchmark environment.
 Broader external qualification remains open.
 [External benchmark results and protocol](benchmarks/results/external_comparator_2026-12-08/RESULTS.md) · [Historical four-complex Vina comparison](benchmarks/fd008_upstream_comparison.md)
@@ -264,11 +264,11 @@ At 128 chains and 30 proposals per chain, the separate medians were
 reused the development cohort used to select its chain count. Doubling proposals at 128 chains added
 eight top-1 hits (+3.3 percentage points, paired target-cluster 95% CI
 −0.8 to +8.7) and 14 top-9 hits (+5.8 points, +2.5 to +9.6).
-The Vina exhaustiveness-8 hit counts remained above all tested CUDA settings,
-so time at that quality remains unmeasured.
+All CUDA settings in that sweep fell below the full-run Vina
+exhaustiveness-8 counts.
 [CUDA budget sweep](benchmarks/results/cuda_budget_sweep_2026-12-09/RESULTS.md)
 
-#### Why top-1 is below Vina
+#### What the pose recovery diagnostics show
 
 A shared finite local probe classified more FerrumDock misses as search-consistent
 than scoring/ranking-consistent at 16 chains, while scoring/ranking-consistent
@@ -284,9 +284,40 @@ Of 93 top-9 misses, 73 lacked a near-native among the exposed feasible host
 snapshots. A smaller final-only cutoff or larger rolling cap left hit counts
 unchanged. Tightening both cutoffs left top-1 unchanged, moved top-3 to
 130/240 and top-9 to 148/240. Retaining depth 16 or 22 gives same-bank oracle
-bounds of 157/240 and 162/240, respectively. Next steps are to audit snapshot
-coverage for the 73 misses and compare search controls at fixed wall time.
+bounds of 157/240 and 162/240, respectively.
 [Candidate-diversity audit](benchmarks/results/candidate_diversity_audit_2026-12-09/RESULTS.md)
+
+#### Fixed-work CUDA comparison at the Vina e8 deadline
+
+The follow-up counted hits from commands that returned by 22.774 s, the
+archived median for Vina exhaustiveness 8 on one CPU, including 21 timeouts.
+Each CUDA shard used one RTX 5070 Ti and one pinned host CPU. The three CUDA
+arms requested the same total number of proposals. Realized proposal counts
+met the three-way 5% tolerance on 239/240 paired keys. The table lists
+proposals per chain.
+
+| Setting | Top-1 by deadline | Top-9 by deadline | Median CUDA command |
+| --- | ---: | ---: | ---: |
+| CUDA 256 chains × 15 proposals | 116/240 | 149/240 | 0.673 s |
+| CUDA 64 chains × 60 proposals | 125/240 | 151/240 | 1.275 s |
+| CUDA 128 chains × 30 proposals | 120/240 | 147/240 | 0.864 s |
+| Archived Vina exhaustiveness 8 | 84/240 | 86/240 | — |
+
+All CUDA commands returned by the deadline. Late commands and timeouts
+count as misses. Paired target-cluster intervals against 128 × 30 include
+zero for both metrics, so the experiment did not establish a winner among
+CUDA settings. Over its full measured run, Vina returned 124/240 top-1
+and 160/240 top-9 hits, compared with 125/240 and 151/240 for CUDA 64 × 60.
+The deadline comparison leaves matched-effort speedup unestablished.
+[Fixed-work comparison](benchmarks/results/snapshot_coverage_fixed_time_2026-12-09/RESULTS.md#fixed-work-outcomes-at-the-vina-e8-command-deadline)
+
+Finer observation exposed eligible near-natives in 21 of the 73 misses
+with no previously observed near-native. The remaining 52 had no finer hit. Rejected
+non-best trials and local minimizer intermediates remain unobserved. Nine
+cases showed a near-native current state at the original final boundary.
+That supports testing opt-in admission from the existing final snapshot
+without another kernel launch. A top-1 gain remains unmeasured.
+[Snapshot coverage](benchmarks/results/snapshot_coverage_fixed_time_2026-12-09/RESULTS.md#snapshot-coverage)
 
 ## Architecture
 

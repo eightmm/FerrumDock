@@ -1,10 +1,58 @@
 # FerrumDock results through December 9, 2026
 
-The December 9 follow-up records the merged primary-weighted allocation pilot.
+## Current status and what to run
+
+On merged main at `ec9189d`, FerrumDock provides experimental prepared-input
+docking and screening on Linux x86_64 CPU and NVIDIA CUDA. Vina and Vinardo
+workflows retain CPU reference scoring, host-controlled search and opt-in
+resident CUDA search. Run the prepared 3PTB CPU quick start from the
+repository root once the locked build dependencies are available. Use the
+CUDA doctor command on an assigned GPU. The `status` footer still lists
+CUDA AD4 grids and CUDA FerrumScore docking as open. The capability rows
+give the implemented scope.
+[CLI status source](../crates/fd-cli/src/main.rs) · [Build prerequisites](../README.md#quick-start) · [CLI and artifacts](cli-and-artifacts.md)
+
+```sh
+cargo build --release --locked --offline -p fd-cli
+fd=./target/release/ferrumdock
+fixture=fixtures/pdb_complexes/3ptb
+out=$(mktemp -d)
+"$fd" status
+"$fd" doctor --backend cpu
+"$fd" dock --receptor "$fixture/receptor.fdmol" \
+  --ligand "$fixture/ligand.fdmol" --box-json "$fixture/box.json" \
+  --backend cpu --scoring vina --seed 42 \
+  --exhaustiveness 2 --mc-steps 4 --local-evals 64 --num-modes 3 \
+  --out-dir "$out/3ptb"
+# On an assigned NVIDIA GPU
+"$fd" doctor --backend cuda --smoke
+```
+
+| Development setting | Command median | Top-1 by 22.774 s | Top-9 by 22.774 s |
+| --- | ---: | ---: | ---: |
+| CUDA 256 chains × 15 proposals | 0.673 s | 116/240 | 149/240 |
+| CUDA 64 chains × 60 proposals | 1.275 s | 125/240 | 151/240 |
+| CUDA 128 chains × 30 proposals | 0.864 s | 120/240 | 147/240 |
+| Archived Vina 1.2.7 exhaustiveness 8 | 22.774 s | 84/240 | 86/240 |
+
+Proposals are per chain. Hit counts use direct heavy-atom RMSD ≤ 2 Å and
+include late commands and failures as misses. Each CUDA shard used one
+RTX 5070 Ti and one pinned host CPU. The one-CPU Vina median includes 21
+timeouts. The CUDA arms each requested 3,840 total proposals. On 239/240 paired
+keys, the highest and lowest realized proposal counts differed by at most 5%
+of the lowest count. Paired target-cluster 95% intervals
+against 128 × 30 include zero for both metrics. Vina returned 124/240
+top-1 and 160/240 top-9 over its full measured run. The deadline results
+leave matched-effort speedup unestablished.
+[Deadline control](../benchmarks/results/snapshot_coverage_fixed_time_2026-12-09/RESULTS.md#fixed-work-outcomes-at-the-vina-e8-command-deadline)
+
+The two tracked issues below have merged fixes. #144 corrected MC manifest
+accounting, and #145 guarded the Linux journal test flake. The historical
+NFS journal-header limitation remains part of the release evidence. FD-013
+qualification and representative external comparisons remain open.
+[Merged fixes](#merged-fixes-and-december-9-follow-up) · [Release and comparator gates](#release-and-comparator-gates)
 
 ## Implemented on main
-
-FerrumDock is an experimental Linux x86_64 CPU/NVIDIA CUDA docking engine. Prepared Vina and Vinardo workflows retain CPU reference scoring, host-controlled search and opt-in resident CUDA search. The runtime snapshot is `8969cd7`. The subsequent merge at `ba2e11b` adds the pocket replay and ensemble tests. Optimizer and device choices remain workload dependent. [CLI and artifacts](cli-and-artifacts.md) · [Release matrix PR](https://github.com/eightmm/FerrumDock/pull/142) · [Pocket replay PR](https://github.com/eightmm/FerrumDock/pull/141)
 
 - FerrumScore S0 supports direct CUDA values and Cartesian gradients, a standalone prepared-pose opt00 Rust API, and single-seed host MC docking with CUDA opt00 cohorts. Standalone CUDA S0 minimization through the CLI remains open. S0 resident CSA and LGA are opt-in APIs. S1 and S2 remain CPU-direct experiments. [FerrumScore implementation and pilot](workstreams/23-native-ferrumscore-cuda.md)
 - AD4 supports native CUDA grids, pose values and gradients, and CLI opt00 minimization via `minimize --scoring ad4 --mode grid --backend cuda`. Native raw-input chemistry is a separate CPU-direct Vina/Vinardo scoring lane for a restricted glycine receptor and neutral, acyclic, single-bonded 3D C/O/H ligands with explicit hydrogens. Broader native preparation and docking remain open. [AD4 CUDA scope](workstreams/22-native-ad4-cuda.md) · [Native preparation contract](workstreams/29f-native-preparation-pipeline.md)
@@ -116,7 +164,7 @@ The draft workstreams below describe remaining gates. The implemented slices and
 
 On five paired development cases, six FerrumDock CPU misses were consistent with search error and four with scoring or ranking under the shared objective. The development-set gap and effort needed to match Vina remain unresolved. [Search versus scoring diagnostic](../benchmarks/results/search_vs_scoring_diagnostic_2026-12-09/RESULTS.md)
 
-## CUDA budget and the remaining top-1 gap
+## Earlier CUDA budget sweep
 
 The RTX 5070 Ti sweep used the same 24 development targets and ten seeds.
 Fresh settings used one GPU and one pinned host CPU per shard, with up to two
@@ -141,7 +189,7 @@ proposals added eight top-1 hits (+3.3 percentage points, paired target-cluster
 No CUDA setting in that sweep reached the archived Vina hit counts.
 [Selection and paired intervals](../benchmarks/results/cuda_budget_sweep_2026-12-09/RESULTS.md)
 
-### Why top-1 is below Vina
+### What the pose recovery diagnostics show
 
 The full diagnosis replayed 1,200 development attempts. Paired four-to-sixteen-start
 comparisons added 33 CPU and 35 CUDA top-1 hits. At 16 chains, FerrumDock
@@ -171,19 +219,15 @@ from 147 to 148. At depths 16 and 22 the same-bank oracle reached 157/240 and
 162/240. These are candidate-availability bounds.
 [Candidate-diversity audit](../benchmarks/results/candidate_diversity_audit_2026-12-09/RESULTS.md)
 
-The finer audit exposed an eligible near-native in 21 of the 73 misses while
-preserving the ranked poses, effort ledgers, and original candidate stream
-on all 146 case and control runs. Nine cases exposed a near-native current
-state at the existing final boundary. For the other 52 misses without a fine
-hit, rejected non-best trials and solver intermediates remain unobserved.
-At the 22.774 s Vina e8 deadline, all 720 CUDA commands finished. Top-1 and
-top-9 hit counts were 116/149 at 256 chains × 15 proposals, 125/151 at 64 × 60,
-and 120/147 at 128 × 30, each over 240 attempts. Realized proposals met the
-three-way 5% tolerance for 239/240 keys. Paired intervals against 128 × 30
-include zero for both metrics. The archived Vina commands returned 84/86
-hits by that deadline and 124/160 over their full run. The comparison leaves
-matched-effort speedup unestablished.
-[Snapshot coverage and deadline control](../benchmarks/results/snapshot_coverage_fixed_time_2026-12-09/RESULTS.md)
+The finer audit exposed eligible near-natives in 21 of the 73 prior misses
+while all 146 case and control runs preserved ranked poses, effort ledgers
+and the original candidate stream. The other 52 misses had no observed
+fine hit. Rejected non-best trials and local minimizer intermediates remain
+unobserved. Of the 21, nine exposed a near-native current state at the original
+final boundary. The next experiment is to admit those current states to an
+opt-in bank using the existing final snapshot, with no extra kernel launch.
+Its effect on top-1 recovery is unmeasured.
+[Snapshot coverage](../benchmarks/results/snapshot_coverage_fixed_time_2026-12-09/RESULTS.md#snapshot-coverage)
 
 ## Release and comparator gates
 

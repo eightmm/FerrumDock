@@ -1,6 +1,6 @@
 # FerrumDock project charter and execution roadmap
 
-Updated 2026-12-09 against merged `main` at `4ac67bb`. FerrumDock remains
+Updated 2026-12-09 against merged `main` at `ec9189d`. FerrumDock remains
 experimental for prepared-input CPU and NVIDIA CUDA docking and screening.
 The December 3 CPU/CUDA verification below describes the earlier `53b663e`
 baseline. Wave O17 made Rust-authored bundled PTX the sole kernel backend, and
@@ -114,6 +114,19 @@ snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan
   were not installed in the benchmark environment and were not compared.
   [Vina and FerrumDock results](benchmarks/results/external_comparator_2026-12-08/RESULTS.md) ·
   [AutoDock-GPU results](benchmarks/results/autodock_gpu_comparator_2026-12-08/RESULTS.md)
+
+- Finer snapshots exposed near-natives in 21 of 73 misses with no
+  previously observed near-native. The other 52 had no observed hit at the
+  finer cadence. Of the 21, nine exposed a near-native current state at the
+  existing final boundary,
+  supporting an opt-in admission experiment with no extra kernel launch.
+  Top-1 benefit remains unmeasured. At the historical 22.774 s Vina e8
+  deadline, top-1/top-9 were 116/149 for CUDA 256 × 15, 125/151 for 64 × 60,
+  120/147 for 128 × 30 and 84/86 for one-CPU Vina, each over 240 planned
+  attempts. Full-run Vina had 124/160 hits. Paired intervals against
+  128 × 30 include zero for both metrics. The deadline comparison leaves
+  matched-effort speedup unestablished.
+  [Snapshot coverage and deadline control](benchmarks/results/snapshot_coverage_fixed_time_2026-12-09/RESULTS.md)
 
 ## Mission
 
