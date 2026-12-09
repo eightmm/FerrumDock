@@ -3,8 +3,9 @@
 Status: **The experimental external path implements E20-01 through E20-05**:
 prepared `fdensemble-v1` inputs, common-reference selection, an optional
 prepared-member/ligand-conformer builder, and opt-in bounded adaptive search.
-Equal pair allocation remains the default. E20-06 through E20-08 and #40
-remain deferred. The
+Equal pair allocation remains the default. E20-06 adds an experimental CPU
+library objective for joint ligand and single-χ side-chain refinement.
+CLI integration, E20-07, E20-08 and #40 remain deferred. The
 [CLI contract](../cli-and-artifacts.md#external-double-ensemble-dock-experimental-wave-o18) defines
 the implemented interface and the [release checklist](../release-checklist.md)
 records verification. The design below preserves the original proposed
@@ -186,7 +187,22 @@ using the full prepared bond graph. The remaining nonbonded energies vary
 with χ as the distances change. The explicitly scaled rotamer prior supplies
 the only periodic χ potential.
 
-Only after rigid-member baseline and output/validity gates: optional joint optimization of ligand SE(3)/torsions and selected receptor chi, with backbone fixed. Define a new molecular kinematics adapter for receptor side chains (existing receptor `to_kinematics` rejects this); validate residue torsion graph, moving sets, shared atom mapping, exclusions, constraints and gradients, including all receptor intra and inter effects. Use direct evaluation for changed receptor atoms; cached fields only for proven fixed additive interactions. Reset quasi-Newton history across chart/objective changes. Compare against ligand-only direct refinement with equal budget, preserve original if candidate becomes invalid, report failed/refined status, exact pose and receptor identity. Non-additive solvation and moving receptor terms require declared capable evaluator; report unsupported otherwise. Start CPU FP64 oracle/finite differences, then device parity if useful. No silent joint-flex capability, backbone optimization or trained rescoring.
+The experimental CPU FP64 `JointSidechainOracle` and `JointSidechainChart`
+couple ligand SE(3) and torsions with one χ on one receptor side chain. The
+backbone stays fixed. The direct Vina/Vinardo objective includes ligand
+interactions with fixed and mobile receptor atoms, supplied ligand intramolecular
+pairs, an optional search-box penalty, mobile–fixed receptor strain and a scaled
+rotamer prior. It returns both coordinate sets and analytic derivatives.
+Joint optimization rejects multi-χ side chains because the objective lacks
+mobile–mobile receptor nonbonded terms that can vary with multiple χ rotations.
+The standalone `SidechainOracle` still accepts multi-χ inputs for its
+side-chain-only objective.
+
+Ensemble CLI integration depends on validating joint geometry, stereochemistry
+and clashes, reporting refinement status and preserving the input candidate on
+failure. Refined output must record the matching receptor coordinates and
+candidate identity. Matched-budget comparisons against ligand-only refinement
+and any later GPU parity remain open.
 
 ## 9. E20-07 — GPU grid optimization (profile-driven)
 
@@ -227,11 +243,11 @@ No default promotion without reproducible quality/time Pareto benefit and no reg
 | E20-03 rank/output | #32/#34/#36 existing archive/report/finalization. Per-run intra-reference rank inversion regression, equal-score ties, two receptor states with same pose, valid mapping, actual matched receptor output and partial failures. |
 | E20-04 generators | Prepared bundling and optional pinned RDKit/Meeko ETKDGv3/MMFF94 ligand conformers are implemented. Automatic receptor generation remains open. |
 | E20-05 adaptive | Opt-in bounded equal/adaptive staged policy and terminal pair ledger outcomes are implemented. Quality/performance comparison remains open. |
-| E20-06 refinement | fd-core kinematics, fd-scoring objective, fd-optim local solver; #36 validation. CPU finite differences, fixed atoms, joint geometry/stereo/clash and matching output; then optional GPU parity. |
+| E20-06 refinement | Experimental CPU objective and optimizer chart for ligand plus one receptor χ. CLI candidate validation and matching receptor output remain open. |
 | E20-07 grid performance | #24/#25/#27/#42. Independent/full/delta energies and gradients, cache key changes and active lease lifetime, measured VRAM/lookup/builder evidence. |
 | E20-08 evidence | #31. Pinned fixtures, matched work/time, honest failure denominator and quality/throughput frontier. |
 
-E20-01–05 provide an experimental external-ensemble milestone. E20-06/07 are conditional measured extensions; E20-08 remains the comparative evidence gate. Baseline #20/41/42 and CUDA gates take precedence; preserve current defaults. No performance or quality benefit is claimed for the generator or adaptive policy.
+E20-01–05 provide an experimental external-ensemble milestone. E20-06 provides a CPU library objective. E20-07 remains profile-driven and E20-08 remains the comparative evidence gate. Baseline #20/41/42 and CUDA gates take precedence. Quality and performance benefits of the generator, adaptive policy and joint refinement remain unmeasured.
 
 ### Background references (conceptual; pin revisions and licenses before implementation)
 

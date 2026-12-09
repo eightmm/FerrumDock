@@ -20,17 +20,13 @@ impl Objective for LigandOnlySlice<'_> {
 
     fn evaluate(&self, point: &[f64], gradient: &mut [f64]) -> Result<f64, fd_core::EvalError> {
         let val = self.0.evaluate(point, gradient)?;
-        // Freeze the final 2 ASP side-chain chi DOFs by zeroing their derivative components.
-        let total = self.0.dimension();
-        let lig_dof = total - 2;
-        for g in &mut gradient[lig_dof..] {
-            *g = 0.0;
-        }
+        // Freeze the final coordinate, the SER chi.
+        gradient[self.0.dimension() - 1] = 0.0;
         Ok(val)
     }
 }
 
-struct AspFixture {
+struct SerFixture {
     receptor: Vec<TypedSite>,
     mobile: Vec<usize>,
     bonds: Vec<(usize, usize)>,
@@ -39,9 +35,9 @@ struct AspFixture {
     modes: Vec<RotamerMode>,
 }
 
-fn asp_fixture() -> AspFixture {
+fn ser_fixture() -> SerFixture {
     use ScorerSiteType::*;
-    let table = include_str!("../../fd-chem/data/rotamers/richardson-top8000-7b0c33dd/ASP.csv");
+    let table = include_str!("../../fd-chem/data/rotamers/richardson-top8000-7b0c33dd/SER.csv");
     let modes = table
         .lines()
         .skip(1)
@@ -49,9 +45,7 @@ fn asp_fixture() -> AspFixture {
             let fields: Vec<_> = row.split(',').collect();
             RotamerMode {
                 frequency: fields[3].parse().unwrap(),
-                center_radians: (0..2)
-                    .map(|k| fields[4 + 2 * k].parse::<f64>().unwrap().to_radians())
-                    .collect(),
+                center_radians: vec![fields[4].parse::<f64>().unwrap().to_radians()],
             }
         })
         .collect();
@@ -73,42 +67,25 @@ fn asp_fixture() -> AspFixture {
         },
         TypedSite {
             atom_index: 3,
-            site_type: CH,
+            site_type: ODA,
             position: Vec3::new(2.04, 0.52, 1.32),
         },
         TypedSite {
             atom_index: 4,
-            site_type: OA,
-            position: Vec3::new(3.52, 0.88, 1.33),
-        },
-        TypedSite {
-            atom_index: 5,
-            site_type: OA,
-            position: Vec3::new(1.29, 0.83, 2.25),
-        },
-        TypedSite {
-            atom_index: 6,
             site_type: CP,
             position: Vec3::new(-0.59, -1.28, -0.55),
         },
         TypedSite {
-            atom_index: 7,
+            atom_index: 5,
             site_type: OA,
             position: Vec3::new(-1.76, -1.50, -0.81),
         },
     ];
-    let path = vec![0, 1, 2, 3, 4];
-    let bonds = vec![(0, 1), (1, 2), (2, 3), (3, 4), (3, 5), (1, 6), (6, 7)];
-    let mobile = vec![3, 4, 5];
-    let mut strain_pairs = Vec::new();
-    for (i, depth) in [(3, 1usize), (4, 2), (5, 2)] {
-        for (j, fdepth) in [(0, 2usize), (1, 1), (2, 0), (6, 2), (7, 3)] {
-            if depth + fdepth > 3 {
-                strain_pairs.push((i, j));
-            }
-        }
-    }
-    AspFixture {
+    let path = vec![0, 1, 2, 3];
+    let bonds = vec![(0, 1), (1, 2), (2, 3), (1, 4), (4, 5)];
+    let mobile = vec![3];
+    let strain_pairs = vec![(3, 5)];
+    SerFixture {
         receptor,
         mobile,
         bonds,
@@ -120,14 +97,14 @@ fn asp_fixture() -> AspFixture {
 
 #[test]
 fn joint_bfgs_and_lbfgs_outperform_fixed_sidechain_and_preserve_geometry() {
-    let AspFixture {
+    let SerFixture {
         receptor,
         mobile,
         bonds,
         strain_pairs,
         path,
         modes,
-    } = asp_fixture();
+    } = ser_fixture();
     let lig_ref = vec![
         Vec3::new(0.0, 0.0, 0.0),
         Vec3::new(1.5, 0.0, 0.0),
@@ -181,13 +158,15 @@ fn joint_bfgs_and_lbfgs_outperform_fixed_sidechain_and_preserve_geometry() {
     )
     .unwrap();
 
-    // Start in an unfavorable sidechain clash near atom 4.
+    // Start in an unfavorable sidechain clash near the serine hydroxyl.
     let start_pose = Pose {
         translation: Vec3::new(1.9, 0.9, 1.35),
         orientation: UnitQuaternion::IDENTITY,
         torsions: vec![0.1],
     };
-    let start_chis = oracle.reference_chis().to_vec();
+    // Start between the pinned SER rotamer centers so both joint optimizers
+    // have a meaningful receptor coordinate to relax.
+    let start_chis = vec![0.3];
     let chart = JointSidechainChart::new(&oracle, start_pose.clone(), start_chis.clone()).unwrap();
     let start_eval = oracle.evaluate(&start_pose, &start_chis).unwrap();
     let x0 = vec![0.0; chart.dimension()];
@@ -211,14 +190,28 @@ fn joint_bfgs_and_lbfgs_outperform_fixed_sidechain_and_preserve_geometry() {
     )
     .unwrap();
 
+    let chi_coordinate = chart.dimension() - 1;
+    assert_eq!(fixed_res.point[chi_coordinate], 0.0);
+    assert!(joint_res.point[chi_coordinate].abs() > 1e-4);
+    assert!(lbfgs_res.point[chi_coordinate].abs() > 1e-4);
     assert!(joint_res.energy < start_eval.energy.total);
-    assert!(joint_res.energy < fixed_res.energy - 1e-4);
-    assert!(lbfgs_res.energy < fixed_res.energy - 1e-4);
+    assert!(
+        joint_res.energy < fixed_res.energy - 1e-4,
+        "joint {} fixed {}",
+        joint_res.energy,
+        fixed_res.energy
+    );
+    assert!(
+        lbfgs_res.energy < fixed_res.energy - 1e-4,
+        "L-BFGS {} fixed {}",
+        lbfgs_res.energy,
+        fixed_res.energy
+    );
 
-    // Fixed receptor atoms (0, 1, 2, 6, 7) must stay stationary and bond lengths must hold.
+    // Fixed receptor atoms (0, 1, 2, 4, 5) must stay stationary and bond lengths must hold.
     let (opt_pose, opt_chis) = chart.decode(&joint_res.point).unwrap();
     let opt_eval = oracle.evaluate(&opt_pose, &opt_chis).unwrap();
-    for fixed_idx in [0usize, 1, 2, 6, 7] {
+    for fixed_idx in [0usize, 1, 2, 4, 5] {
         assert!(
             (opt_eval.receptor_coords[fixed_idx] - receptor[fixed_idx].position).norm() <= 1e-12
         );

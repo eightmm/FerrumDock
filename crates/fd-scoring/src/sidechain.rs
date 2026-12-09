@@ -425,6 +425,7 @@ pub struct JointSidechainInput<'a> {
     pub chi_path: &'a [usize],
     pub ligand_kinematics: &'a MolecularKinematics,
     pub ligand_sites: &'a [JointLigandSite],
+    /// Pairs of offsets into `ligand_sites`, with the smaller offset first.
     pub ligand_intra_pairs: &'a [(usize, usize)],
     pub search_box: Option<SearchBox>,
 }
@@ -435,6 +436,9 @@ pub struct JointSidechainTerms {
     pub ligand_mobile_inter: f64,
     pub ligand_intra: f64,
     pub ligand_box_penalty: f64,
+    /// Mobile–fixed receptor pair energy. Within the supported single-chi
+    /// mobile group, mobile–mobile distances are constant and their energy
+    /// is omitted.
     pub sidechain_strain: f64,
     pub sidechain_rotamer_prior: f64,
     pub total: f64,
@@ -480,7 +484,9 @@ pub struct JointSidechainEvaluation {
 }
 
 /// FP64 continuous direct objective coupling ligand SE(3)+torsions with one
-/// flexible receptor side chain (`chi` angles) on a fixed backbone.
+/// single-chi receptor side chain on a fixed backbone. With two or more
+/// chis, mobile–mobile distances can vary and would require a strain term
+/// this objective does not evaluate.
 pub struct JointSidechainOracle<'a> {
     sc: ValidatedSidechain<'a>,
     ligand_kinematics: &'a MolecularKinematics,
@@ -509,6 +515,11 @@ impl<'a> JointSidechainOracle<'a> {
             modes,
             kt,
         )?;
+        if sc.reference_chis.len() > 1 {
+            return Err(EvalError::InvalidInput(
+                "joint sidechain optimization supports at most one chi",
+            ));
+        }
         let ligand_atoms = input.ligand_kinematics.reference_coords().len();
         let mut seen_ligand_atoms = BTreeSet::new();
         for site in input.ligand_sites {

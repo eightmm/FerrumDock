@@ -167,110 +167,203 @@ fn ligand_fixture() -> (
 }
 
 #[test]
-fn joint_sidechain_chart_gradients_match_central_finite_differences_and_sidechain_parity() {
-    let (lig_kin, lig_sites, lig_intra, search_box) = ligand_fixture();
-    for residue in ["SER", "ASP", "LYS"] {
+fn joint_sidechain_rejects_multiple_valid_chis() {
+    let (lig_kin, lig_sites, lig_intra, _) = ligand_fixture();
+    for residue in ["ASP", "LYS"] {
         let res = residue_fixture(residue);
-        for profile in PROFILES {
-            let input = JointSidechainInput {
+        let sidechain = SidechainOracle::new(
+            "vina",
+            SidechainInput {
+                receptor: &res.receptor,
+                mobile_atoms: &res.mobile,
+                strain_pairs: &res.strain_pairs,
+                bonds: &res.bonds,
+                chi_path: &res.path,
+                environment: &[],
+            },
+            &res.modes,
+            KT,
+        )
+        .unwrap();
+        assert_eq!(
+            sidechain
+                .evaluate(&res.modes[0].center_radians)
+                .unwrap()
+                .d_energy_d_chi
+                .len(),
+            res.path.len() - 3
+        );
+        assert_eq!(
+            JointSidechainOracle::new(
+                "vina",
+                JointSidechainInput {
+                    receptor: &res.receptor,
+                    mobile_atoms: &res.mobile,
+                    strain_pairs: &res.strain_pairs,
+                    receptor_bonds: &res.bonds,
+                    chi_path: &res.path,
+                    ligand_kinematics: &lig_kin,
+                    ligand_sites: &lig_sites,
+                    ligand_intra_pairs: &lig_intra,
+                    search_box: None,
+                },
+                &res.modes,
+                KT,
+            )
+            .err(),
+            Some(EvalError::InvalidInput(
+                "joint sidechain optimization supports at most one chi"
+            )),
+            "{residue}"
+        );
+    }
+}
+
+#[test]
+fn joint_ligand_intra_pairs_follow_reordered_site_indices() {
+    let (lig_kin, lig_sites, lig_intra, _) = ligand_fixture();
+    let mut reordered_sites = lig_sites.clone();
+    reordered_sites.swap(1, 4);
+    let res = residue_fixture("SER");
+    let evaluate = |sites, pairs| {
+        let oracle = JointSidechainOracle::new(
+            "vina",
+            JointSidechainInput {
                 receptor: &res.receptor,
                 mobile_atoms: &res.mobile,
                 strain_pairs: &res.strain_pairs,
                 receptor_bonds: &res.bonds,
                 chi_path: &res.path,
                 ligand_kinematics: &lig_kin,
-                ligand_sites: &lig_sites,
-                ligand_intra_pairs: &lig_intra,
-                search_box: Some(search_box),
-            };
-            let oracle = JointSidechainOracle::new(profile, input, &res.modes, KT).unwrap();
-            let base_pose = Pose {
-                translation: Vec3::new(1.8, 1.6, 2.3),
-                orientation: UnitQuaternion::from_rotation_vector(Vec3::new(0.42, -0.31, 0.55))
-                    .unwrap(),
-                torsions: vec![0.4, -0.65],
-            };
-            let base_chis: Vec<f64> = oracle
-                .reference_chis()
-                .iter()
-                .enumerate()
-                .map(|(k, &c)| c + 0.15 * (k as f64 + 1.0))
-                .collect();
-            let chart =
-                JointSidechainChart::new(&oracle, base_pose.clone(), base_chis.clone()).unwrap();
-            // Evaluate strictly away from the chart origin (nonzero phi, eta, chi).
-            let mut point = vec![0.0; chart.dimension()];
-            point[0] = 0.08;
-            point[1] = -0.05;
-            point[2] = 0.06;
-            point[3] = 0.35;
-            point[4] = -0.25;
-            point[5] = 0.18;
-            point[6] = -0.12;
-            point[7] = 0.09;
-            for k in 0..oracle.chi_count() {
-                point[8 + k] = 0.07 * ((k % 2) as f64 * 2.0 - 1.0);
-            }
+                ligand_sites: sites,
+                ligand_intra_pairs: pairs,
+                search_box: None,
+            },
+            &res.modes,
+            KT,
+        )
+        .unwrap();
+        let mut pose = Pose::identity(2);
+        pose.translation = Vec3::new(1.8, 1.6, 2.3);
+        pose.torsions = vec![0.4, -0.65];
+        oracle.evaluate(&pose, oracle.reference_chis()).unwrap()
+    };
+    let identity = evaluate(&lig_sites, &lig_intra);
+    let reordered = evaluate(&reordered_sites, &[(0, 1)]);
+    assert!(identity.energy.ligand_intra.abs() > 1e-6);
+    assert!((identity.energy.ligand_intra - reordered.energy.ligand_intra).abs() <= 1e-12);
+    for (expected, actual) in identity
+        .d_energy_d_ligand_pose
+        .iter()
+        .zip(reordered.d_energy_d_ligand_pose)
+    {
+        assert!((expected - actual).abs() <= 1e-12);
+    }
+}
 
-            let mut analytic = vec![0.0; chart.dimension()];
-            let _val = chart.evaluate(&point, &mut analytic).unwrap();
+#[test]
+fn joint_sidechain_chart_gradients_match_central_finite_differences_and_sidechain_parity() {
+    let (lig_kin, lig_sites, lig_intra, search_box) = ligand_fixture();
+    let res = residue_fixture("SER");
+    for profile in PROFILES {
+        let input = JointSidechainInput {
+            receptor: &res.receptor,
+            mobile_atoms: &res.mobile,
+            strain_pairs: &res.strain_pairs,
+            receptor_bonds: &res.bonds,
+            chi_path: &res.path,
+            ligand_kinematics: &lig_kin,
+            ligand_sites: &lig_sites,
+            ligand_intra_pairs: &lig_intra,
+            search_box: Some(search_box),
+        };
+        let oracle = JointSidechainOracle::new(profile, input, &res.modes, KT).unwrap();
+        let base_pose = Pose {
+            translation: Vec3::new(1.8, 1.6, 2.3),
+            orientation: UnitQuaternion::from_rotation_vector(Vec3::new(0.42, -0.31, 0.55))
+                .unwrap(),
+            torsions: vec![0.4, -0.65],
+        };
+        let base_chis: Vec<f64> = oracle
+            .reference_chis()
+            .iter()
+            .enumerate()
+            .map(|(k, &c)| c + 0.15 * (k as f64 + 1.0))
+            .collect();
+        let chart =
+            JointSidechainChart::new(&oracle, base_pose.clone(), base_chis.clone()).unwrap();
+        // Evaluate strictly away from the chart origin (nonzero phi, eta, chi).
+        let mut point = vec![0.0; chart.dimension()];
+        point[0] = 0.08;
+        point[1] = -0.05;
+        point[2] = 0.06;
+        point[3] = 0.35;
+        point[4] = -0.25;
+        point[5] = 0.18;
+        point[6] = -0.12;
+        point[7] = 0.09;
+        for k in 0..oracle.chi_count() {
+            point[8 + k] = 0.07 * ((k % 2) as f64 * 2.0 - 1.0);
+        }
 
-            let mut scratch = vec![0.0; chart.dimension()];
-            for i in 0..chart.dimension() {
-                let mut plus = point.clone();
-                plus[i] += EPS;
-                let mut minus = point.clone();
-                minus[i] -= EPS;
-                let ep = chart.evaluate(&plus, &mut scratch).unwrap();
-                let em = chart.evaluate(&minus, &mut scratch).unwrap();
-                let fd = (ep - em) / (2.0 * EPS);
-                let diff = (analytic[i] - fd).abs();
-                assert!(
-                    diff <= 1e-5,
-                    "{residue}/{profile} dof={i}: analytic={} fd={fd} diff={diff}",
-                    analytic[i]
-                );
-            }
+        let mut analytic = vec![0.0; chart.dimension()];
+        let _val = chart.evaluate(&point, &mut analytic).unwrap();
 
-            // Parity check vs standalone SidechainOracle at the decoded state.
-            let (decoded_pose, decoded_chis) = chart.decode(&point).unwrap();
-            let joint_eval = oracle.evaluate(&decoded_pose, &decoded_chis).unwrap();
-            let env: Vec<TypedSite> = lig_sites
-                .iter()
-                .map(|s| {
-                    site(
-                        10_000 + s.atom_index,
-                        s.site_type,
-                        joint_eval.ligand_coords[s.atom_index].x,
-                        joint_eval.ligand_coords[s.atom_index].y,
-                        joint_eval.ligand_coords[s.atom_index].z,
-                    )
-                })
-                .collect();
-            let sc_only = SidechainOracle::new(
-                profile,
-                SidechainInput {
-                    receptor: &res.receptor,
-                    mobile_atoms: &res.mobile,
-                    strain_pairs: &res.strain_pairs,
-                    bonds: &res.bonds,
-                    chi_path: &res.path,
-                    environment: &env,
-                },
-                &res.modes,
-                KT,
-            )
-            .unwrap();
-            let sc_eval = sc_only.evaluate(&decoded_chis).unwrap();
+        let mut scratch = vec![0.0; chart.dimension()];
+        for i in 0..chart.dimension() {
+            let mut plus = point.clone();
+            plus[i] += EPS;
+            let mut minus = point.clone();
+            minus[i] -= EPS;
+            let ep = chart.evaluate(&plus, &mut scratch).unwrap();
+            let em = chart.evaluate(&minus, &mut scratch).unwrap();
+            let fd = (ep - em) / (2.0 * EPS);
+            let diff = (analytic[i] - fd).abs();
             assert!(
-                (joint_eval.energy.ligand_mobile_inter - sc_eval.energy.interaction).abs() <= 1e-12
-            );
-            assert!((joint_eval.energy.sidechain_strain - sc_eval.energy.strain).abs() <= 1e-12);
-            assert!(
-                (joint_eval.energy.sidechain_rotamer_prior - sc_eval.energy.rotamer_prior).abs()
-                    <= 1e-12
+                diff <= 1e-5,
+                "SER/{profile} dof={i}: analytic={} fd={fd} diff={diff}",
+                analytic[i]
             );
         }
+
+        // Parity check vs standalone SidechainOracle at the decoded state.
+        let (decoded_pose, decoded_chis) = chart.decode(&point).unwrap();
+        let joint_eval = oracle.evaluate(&decoded_pose, &decoded_chis).unwrap();
+        let env: Vec<TypedSite> = lig_sites
+            .iter()
+            .map(|s| {
+                site(
+                    10_000 + s.atom_index,
+                    s.site_type,
+                    joint_eval.ligand_coords[s.atom_index].x,
+                    joint_eval.ligand_coords[s.atom_index].y,
+                    joint_eval.ligand_coords[s.atom_index].z,
+                )
+            })
+            .collect();
+        let sc_only = SidechainOracle::new(
+            profile,
+            SidechainInput {
+                receptor: &res.receptor,
+                mobile_atoms: &res.mobile,
+                strain_pairs: &res.strain_pairs,
+                bonds: &res.bonds,
+                chi_path: &res.path,
+                environment: &env,
+            },
+            &res.modes,
+            KT,
+        )
+        .unwrap();
+        let sc_eval = sc_only.evaluate(&decoded_chis).unwrap();
+        assert!(
+            (joint_eval.energy.ligand_mobile_inter - sc_eval.energy.interaction).abs() <= 1e-12
+        );
+        assert!((joint_eval.energy.sidechain_strain - sc_eval.energy.strain).abs() <= 1e-12);
+        assert!(
+            (joint_eval.energy.sidechain_rotamer_prior - sc_eval.energy.rotamer_prior).abs()
+                <= 1e-12
+        );
     }
 }
 
