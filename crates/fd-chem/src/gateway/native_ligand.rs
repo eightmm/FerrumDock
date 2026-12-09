@@ -2,6 +2,8 @@ use super::{
     parse_sdf_records, AtomId, BondStereo, ChemicalState, DeclaredBondOrder, Dimensionality,
     Radical, SdfAtom, SdfDocument, SdfError, SdfRecord, SdfVersion, StateError,
 };
+use crate::native_ligand::{self, AdmittedGeometry, HydrogenAddition};
+use crate::Element;
 use std::fmt;
 
 /// A source chemical state admitted by the native 3D SDF rules.
@@ -35,7 +37,46 @@ impl ValidatedChemicalState {
         let record = document
             .record(ordinal)
             .map_err(NativeLigandError::Selection)?;
-        let bond_in_ring = validate(record)?;
+        let checks = validate_source(record, AdmissionPolicy::Explicit)?;
+        Self::bind(document, ordinal, checks.bond_in_ring)
+    }
+
+    /// The geometry lane can resolve explicit aromaticity, hydrogen deficits
+    /// and stereo only while preparing its conformer. Bind the source state
+    /// after all of those checks succeed, keeping the public entry point strict.
+    pub(crate) fn from_preparation_document(
+        document: &SdfDocument,
+        addition: HydrogenAddition,
+    ) -> Result<(Self, AdmittedGeometry), native_ligand::NativeLigandError> {
+        let record = document
+            .single()
+            .map_err(native_ligand::NativeLigandError::State)?;
+        if record.atoms.len() > native_ligand::MAX_SOURCE_ATOMS
+            || record.bonds.len() > native_ligand::MAX_SOURCE_BONDS
+        {
+            return Err(native_ligand::NativeLigandError::Limit(
+                "native SDF atom or bond limit exceeded",
+            ));
+        }
+        let checks = validate_source(record, AdmissionPolicy::Perceive3d)
+            .map_err(native_ligand::NativeLigandError::Admission)?;
+        let state = Self::bind(document, record.ordinal, checks.bond_in_ring)
+            .map_err(native_ligand::NativeLigandError::Admission)?;
+        let geometry = native_ligand::admit_geometry(
+            state.as_state(),
+            record,
+            document.version,
+            addition,
+            state.bond_in_ring(),
+        )?;
+        Ok((state, geometry))
+    }
+
+    fn bind(
+        document: &SdfDocument,
+        ordinal: usize,
+        bond_in_ring: Vec<bool>,
+    ) -> Result<Self, NativeLigandError> {
         let state = ChemicalState::from_sdf_record(document, ordinal)
             .map_err(NativeLigandError::Selection)?;
         Ok(Self {
@@ -157,7 +198,60 @@ struct Neighbor {
     order: usize,
 }
 
-fn validate(record: &SdfRecord) -> Result<Vec<bool>, NativeLigandError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdmissionPolicy {
+    Explicit,
+    Perceive3d,
+}
+
+struct SourceChecks {
+    bond_in_ring: Vec<bool>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AtomValence {
+    pub(crate) element: Element,
+    expected: u8,
+}
+
+impl AtomValence {
+    pub(crate) fn hydrogen_deficit(
+        self,
+        id: AtomId,
+        declared_valence: u8,
+        used: usize,
+        complete: bool,
+    ) -> Result<u8, NativeLigandRejection> {
+        let expected = usize::from(self.expected);
+        if used > expected
+            || (used < expected
+                && !(complete
+                    && matches!(
+                        self.element,
+                        Element::C | Element::N | Element::O | Element::S
+                    )))
+        {
+            return Err(NativeLigandRejection::UnsatisfiedValence {
+                atom: id,
+                bond_order_sum: used,
+                expected,
+            });
+        }
+        if declared_valence != 0 && declared_valence != self.expected {
+            return Err(NativeLigandRejection::ConflictingValence {
+                atom: id,
+                bond_order_sum: used,
+                declared: declared_valence,
+            });
+        }
+        Ok((expected - used) as u8)
+    }
+}
+
+fn validate_source(
+    record: &SdfRecord,
+    policy: AdmissionPolicy,
+) -> Result<SourceChecks, NativeLigandError> {
     use NativeLigandRejection as Reject;
 
     let reject = |line, reason| NativeLigandError::Rejected {
@@ -171,7 +265,7 @@ fn validate(record: &SdfRecord) -> Result<Vec<bool>, NativeLigandError> {
             Reject::RequiresDeclared3d(record.dimensionality),
         ));
     }
-    if record.chiral_flag {
+    if policy == AdmissionPolicy::Explicit && record.chiral_flag {
         return Err(reject(record.first_line, Reject::ChiralFlag));
     }
     let topology = record
@@ -198,6 +292,7 @@ fn validate(record: &SdfRecord) -> Result<Vec<bool>, NativeLigandError> {
             DeclaredBondOrder::Single => 1,
             DeclaredBondOrder::Double => 2,
             DeclaredBondOrder::Triple => 3,
+            DeclaredBondOrder::Aromatic if policy == AdmissionPolicy::Perceive3d => 1,
             DeclaredBondOrder::Aromatic => {
                 return Err(reject(bond.line, Reject::AromaticBond { first, second }));
             }
@@ -224,12 +319,68 @@ fn validate(record: &SdfRecord) -> Result<Vec<bool>, NativeLigandError> {
     }
 
     for (atom, neighbors) in record.atoms.iter().zip(&adjacency) {
-        check_atom(atom, neighbors).map_err(|reason| reject(atom.line, reason))?;
+        if atom.radical != Radical::Absent {
+            return Err(reject(
+                atom.line,
+                Reject::Radical {
+                    atom: AtomId(atom.number),
+                    radical: atom.radical,
+                },
+            ));
+        }
+        if policy == AdmissionPolicy::Explicit && atom.stereo_parity != 0 {
+            return Err(reject(
+                atom.line,
+                Reject::AtomStereo {
+                    atom: AtomId(atom.number),
+                    parity: atom.stereo_parity,
+                },
+            ));
+        }
+        if policy == AdmissionPolicy::Explicit {
+            let valence = atom_valence(AtomId(atom.number), &atom.symbol, atom.formal_charge)
+                .map_err(|reason| reject(atom.line, reason))?;
+            let used = neighbors.iter().map(|neighbor| neighbor.order).sum();
+            valence
+                .hydrogen_deficit(AtomId(atom.number), atom.declared_valence, used, false)
+                .map_err(|reason| reject(atom.line, reason))?;
+        }
+        if neighbors
+            .iter()
+            .filter(|neighbor| neighbor.order == 2)
+            .count()
+            > 1
+        {
+            return Err(reject(
+                atom.line,
+                Reject::CumulatedDoubleBonds {
+                    atom: AtomId(atom.number),
+                },
+            ));
+        }
     }
-    for (atom, neighbors) in record.atoms.iter().zip(&adjacency) {
+    if policy == AdmissionPolicy::Explicit {
+        validate_explicit_stereo(record, &adjacency)?;
+    }
+    Ok(SourceChecks {
+        bond_in_ring: topology.bond_in_ring,
+    })
+}
+
+fn validate_explicit_stereo(
+    record: &SdfRecord,
+    adjacency: &[Vec<Neighbor>],
+) -> Result<(), NativeLigandError> {
+    use NativeLigandRejection as Reject;
+    let reject = |line, reason| NativeLigandError::Rejected {
+        record: record.ordinal,
+        line,
+        reason,
+    };
+    for (atom, neighbors) in record.atoms.iter().zip(adjacency) {
         if neighbors.len() >= 3
             && neighbors.iter().all(|neighbor| neighbor.order == 1)
-            && !equivalent_terminal_pair(neighbors, None, &record.atoms, &adjacency)
+            && !equivalent_terminal_pair(neighbors, None, &record.atoms, adjacency)
         {
             return Err(reject(
                 atom.line,
@@ -245,13 +396,13 @@ fn validate(record: &SdfRecord) -> Result<Vec<bool>, NativeLigandError> {
                 bond.first - 1,
                 bond.second - 1,
                 &record.atoms,
-                &adjacency,
+                adjacency,
             )
             && possible_double_bond_stereo(
                 bond.second - 1,
                 bond.first - 1,
                 &record.atoms,
-                &adjacency,
+                adjacency,
             )
         {
             return Err(reject(
@@ -263,67 +414,39 @@ fn validate(record: &SdfRecord) -> Result<Vec<bool>, NativeLigandError> {
             ));
         }
     }
-    Ok(topology.bond_in_ring)
+    Ok(())
 }
 
-fn check_atom(atom: &SdfAtom, neighbors: &[Neighbor]) -> Result<(), NativeLigandRejection> {
+pub(crate) fn atom_valence(
+    id: AtomId,
+    symbol: &str,
+    formal_charge: i8,
+) -> Result<AtomValence, NativeLigandRejection> {
     use NativeLigandRejection as Reject;
-
-    let id = AtomId(atom.number);
-    if atom.radical != Radical::Absent {
-        return Err(Reject::Radical {
-            atom: id,
-            radical: atom.radical,
-        });
-    }
-    if atom.stereo_parity != 0 {
-        return Err(Reject::AtomStereo {
-            atom: id,
-            parity: atom.stereo_parity,
-        });
-    }
-    let neutral_valence = match atom.symbol.as_str() {
-        "H" | "F" | "Cl" | "Br" | "I" => 1,
-        "O" | "S" => 2,
-        "N" => 3,
-        "C" => 4,
+    let (element, neutral) = match symbol {
+        "H" => (Element::H, 1),
+        "F" => (Element::F, 1),
+        "Cl" => (Element::Cl, 1),
+        "Br" => (Element::Br, 1),
+        "I" => (Element::I, 1),
+        "O" => (Element::O, 2),
+        "S" => (Element::S, 2),
+        "N" => (Element::N, 3),
+        "C" => (Element::C, 4),
         _ => {
             return Err(Reject::UnsupportedElement {
                 atom: id,
-                symbol: atom.symbol.clone(),
+                symbol: symbol.to_owned(),
             })
         }
     };
-    let expected = match (atom.symbol.as_str(), atom.formal_charge) {
-        (_, 0) => neutral_valence,
-        ("N", 1) => 4,
-        ("O", -1) => 1,
+    let expected = match (element, formal_charge) {
+        (_, 0) => neutral,
+        (Element::N, 1) => 4,
+        (Element::O, -1) => 1,
         (_, charge) => return Err(Reject::UnsupportedCharge { atom: id, charge }),
     };
-    let bond_order_sum = neighbors.iter().map(|neighbor| neighbor.order).sum();
-    if bond_order_sum != expected {
-        return Err(Reject::UnsatisfiedValence {
-            atom: id,
-            bond_order_sum,
-            expected,
-        });
-    }
-    if atom.declared_valence != 0 && usize::from(atom.declared_valence) != bond_order_sum {
-        return Err(Reject::ConflictingValence {
-            atom: id,
-            bond_order_sum,
-            declared: atom.declared_valence,
-        });
-    }
-    if neighbors
-        .iter()
-        .filter(|neighbor| neighbor.order == 2)
-        .count()
-        > 1
-    {
-        return Err(Reject::CumulatedDoubleBonds { atom: id });
-    }
-    Ok(())
+    Ok(AtomValence { element, expected })
 }
 
 fn possible_double_bond_stereo(

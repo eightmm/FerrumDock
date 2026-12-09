@@ -1,10 +1,41 @@
 # WS29-C [P1] — Native SMILES/2D graph embedding
 
-Parent [#60](https://github.com/eightmm/FerrumDock/pull/60); design-only.
-Baseline 1b5f07a9. A owns graph/state/typing; B owns isolated geometry
+Parent design [#60](https://github.com/eightmm/FerrumDock/pull/60), baseline `1b5f07a9`. A owns graph/state/typing; B owns isolated geometry
 FF/optimization and diversity. Existing tools/prepare_input.py and
 tools/generate_ensemble.py pinned RDKit ETKDGv3/MMFF94 are references.
 Do not create a second graph or broad cheminformatics suite.
+
+## Native library implementation
+
+`fd_chem::native_embedding::parse_smiles` and `parse_sdf_2d` admit one
+connected, carbon-containing ligand using WS29-A's native topology. The
+supported closed-shell elements are H, C, N, O, F, S, Cl, Br and I. Supported
+formal charges are neutral atoms, N(+1) and O(−1). SMILES bracket H counts
+must agree with the shared valence calculation. Supported aromatic circuits
+use the same normalized order for Kekulé and aromatic encodings. Ligands
+requiring unsupported valence, radical, axial, relative or unresolved stereo
+return errors before coordinate generation.
+
+`Graph::source()` exposes the ordered declarations and input digest. SMILES
+retains the original text and a coordinate-free `ChemicalState<()>`. The
+SDF state retains the declared 2D positions and original CTfile bond orders.
+`Graph::perception()` gives the shared native bond annotations in source
+order. The geometry view appends generated H atoms in parent order. For a 2D
+wedge, an explicit H keeps its source index in the parity frame.
+
+`embed` uses the bounded `fd-dg-v1` host geometry profile with at most 256
+explicit atoms and 64 candidate attempts. Each retained member carries its
+source state ID. `Conformer::prepare(&graph, profile)` verifies this identity,
+atom count, distances, planarity and specified stereo against the current
+coordinates. It preserves the supplied rows for generated H and applies
+WS29-A's charges, profile-specific H retention and typing, exclusions and
+native rotor selection. AD4 requires the supported Gasteiger charge model.
+The integration tests exercise nitrile and alkyne rotors and AD4 sites,
+benzene encodings, source identity, isotope parity and rejection of unresolved
+stereo-dependent centers. Independent conformer-quality comparison and
+symmetry-aware ensemble retention remain C03/C04 gates.
+[Native ligand policies](29a-native-ligand-preparation.md) ·
+[Distance-geometry integration tests](../../crates/fd-chem/tests/ws29c_distance_geometry.rs)
 
 ## C01: Evaluate Rust dependency before adoption
 sci-form (https://github.com/jigonzalez930209/sci-form) advertises pure

@@ -351,7 +351,7 @@ fn assemble(
     options: &str,
 ) -> Result<PreparedMolecule<NativeAtomRecord>, NativePreparationError> {
     let serial = |index: usize| match &state.atoms[index].origin {
-        AtomOrigin::Sdf { .. } => state.atoms[index].id.0 as u32,
+        AtomOrigin::Smiles { .. } | AtomOrigin::Sdf { .. } => state.atoms[index].id.0 as u32,
         AtomOrigin::Pdb(info) => info.serial as u32,
     };
     let element = |index: usize| input_atoms[index].0;

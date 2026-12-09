@@ -49,6 +49,15 @@ memory. The synthetic fixture covers both analytic XS profiles. The next
 chemistry gate is independent toolkit comparison on the admitted state and
 qualification of complete standard-protein receptor templates.
 
+### Native ligand embedding (#167)
+
+The WS29-C library reads restricted SMILES and 2D SDF using shared WS29-A
+topology and passes validated conformers to native profile preparation.
+Fixtures cover aromatic encoding parity, nitrile and alkyne preparation,
+and stereo-dependent substituent rejection. External conformer quality
+and downstream docking recovery remain unmeasured.
+[Scope and verification](workstreams/29c-native-distance-geometry.md#native-library-implementation)
+
 ### Recorded status (2026-12-02)
 
 | Items | Status | Evidence and limits |

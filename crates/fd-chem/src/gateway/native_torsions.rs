@@ -59,9 +59,9 @@ struct BranchSpan {
 
 impl NativeTorsions {
     /// Construct geometry using declared single-bond bridges with a heavy
-    /// substituent at each end. Declared C(=O/S)–N links and bridges
-    /// flanked by declared multiple bonds remain rigid. Source atom IDs
-    /// determine the root and traversal order.
+    /// substituent at each end. Declared C(=O/S)–N links, bridges next to
+    /// declared triple bonds, and bridges flanked by declared multiple bonds
+    /// remain rigid. Source atom IDs determine the root and traversal order.
     pub fn from_state(admitted: &ValidatedChemicalState) -> Result<Self, NativeTorsionError> {
         use DeclaredBondOrder::{Double, Single, Triple};
 
@@ -110,10 +110,10 @@ impl NativeTorsions {
                 .iter()
                 .any(|neighbor| matches!(orders[neighbor.bond], Double | Triple))
         };
-        let has_triple_bond = |index: usize| {
+        let incident_orders = |index: usize| {
             adjacency[index]
                 .iter()
-                .any(|neighbor| orders[neighbor.bond] == Triple)
+                .map(|neighbor| orders[neighbor.bond])
         };
         let is_amide = |carbon: usize, nitrogen: usize| {
             element[carbon] == "C"
@@ -132,8 +132,7 @@ impl NativeTorsions {
                     && element[b] != "H"
                     && has_heavy_substituent(a, b)
                     && has_heavy_substituent(b, a)
-                    && !has_triple_bond(a)
-                    && !has_triple_bond(b)
+                    && !touches_triple_bond(incident_orders(a).chain(incident_orders(b)))
                     && !(has_multiple_bond(a) && has_multiple_bond(b))
                     && !is_amide(a, b)
                     && !is_amide(b, a)
@@ -205,6 +204,13 @@ impl NativeTorsions {
     pub fn effective_torsions(&self) -> Option<f64> {
         None
     }
+}
+
+pub(crate) fn touches_triple_bond(
+    mut incident_orders: impl Iterator<Item = DeclaredBondOrder>,
+) -> bool {
+    // Single bonds at a linear triple-bond endpoint share its axis.
+    incident_orders.any(|order| order == DeclaredBondOrder::Triple)
 }
 
 fn declared_order(bond: &StateBond) -> Result<DeclaredBondOrder, NativeTorsionError> {
