@@ -131,8 +131,10 @@ Use `ferrumdock --help` and command help for the current options. Use
 - **Scoring and refinement.** Fixed-pose Vina and Vinardo support direct and
   grid evaluation on CPU and CUDA. AD4 supports direct scoring on both
   backends, imported AutoGrid maps via a CPU scoring command and CUDA Rust
-  APIs, and native analytic-grid CUDA minimization with opt00. AD4 docking
-  and screening remain open. Experimental FerrumScore S0 supports direct
+  APIs, and native analytic-grid CUDA minimization with opt00. Experimental
+  single-seed AD4 docking (`dock --scoring ad4`, grid host MC with opt00, CPU or
+  CUDA, CPU FP64 replay) is available; AD4 screening, multi-seed and resident
+  search remain open. Experimental FerrumScore S0 supports direct
   scoring on both backends. S0 minimization uses CPU direct mode in the CLI,
   with direct CUDA opt00 available through Rust APIs. The CUDA pose values
   and gradients were checked against CPU FP64. S1 and S2 direct scoring use the CPU

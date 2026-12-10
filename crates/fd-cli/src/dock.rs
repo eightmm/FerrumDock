@@ -2,6 +2,7 @@
 //! minimization docking wired directly to [`fd_optim::mc_search`] and
 //! [`fd_optim::rmsd`], with atomic run-directory output.
 
+mod ad4_search;
 mod candidate_audit;
 mod ferrum_refine;
 mod ferrum_search;
@@ -7166,6 +7167,12 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .any(|w| w[0] == "--scoring" && w[1] == "ferrum-s0")
     {
         return ferrum_search::run(args);
+    }
+    if args
+        .windows(2)
+        .any(|w| w[0] == "--scoring" && w[1] == "ad4")
+    {
+        return ad4_search::run(args);
     }
     if let Some(mode) = args.iter().find(|arg| {
         matches!(
