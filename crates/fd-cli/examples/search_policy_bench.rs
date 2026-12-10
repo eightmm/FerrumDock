@@ -236,6 +236,8 @@ impl Options {
                      --arms mc,lga,csa,rebh_noswap,rebh_swap,rebh_r2_noswap,rebh_r2_swap\n\
                      CPU MC checkpoint comparison (evaluation or search-time budgets):\n\
                      --arms mc_checkpoint_continue,mc_checkpoint_fresh,mc_checkpoint_energy,mc_checkpoint_csa\n\
+                     Steric bank factorial comparison, fixed evaluation budgets only:\n\
+                     --arms factorial_h0,factorial_h1,factorial_s0,factorial_s1\n\
                      Native CUDA CSA, fixed evaluation budgets only:\n\
                      --arms native_csa --cuda-device-ordinal 0\n\
                      Matched LGA (CPU, host CUDA, native CUDA):\n\
@@ -2531,9 +2533,16 @@ fn run_one(
             .unwrap_or_else(|| "null".into()),
     );
     j.number("measured_joint_evaluations", eval.calls.get());
-    if options.has_replica_arms() && options.has_steric_arms() {
+    if spec.arm.factorial_cell().is_some()
+        || (options.has_replica_arms() && options.has_steric_arms())
+    {
+        let reference_reserve = if spec.arm.factorial_cell().is_some() {
+            reference_reserve_v2(spec.budget)
+        } else {
+            reserve
+        };
         let mut stage = Json::new();
-        stage.number("reference_evaluation_reserve", reserve);
+        stage.number("reference_evaluation_reserve", reference_reserve);
         stage.number("reference_joint_evaluations", promotion_used);
         stage.number(
             "search_joint_evaluations",
@@ -3470,7 +3479,9 @@ mod tests {
             .unwrap();
             let arm = options.arms[0];
             let mut receipts = Vec::new();
-            for _ in 0..2 {
+            for companion in [None, Some(Arm::RebhSwap), Some(Arm::RebhR2Swap)] {
+                options.arms.truncate(1);
+                options.arms.extend(companion);
                 let mut bytes = Vec::new();
                 run_one(
                     &mut bytes,
@@ -3499,20 +3510,54 @@ mod tests {
                     .iter()
                     .all(|row| row
                         .contains(r#""identity_scope":"native_strategy_candidate_lineage""#)));
-                let work = json_value(run, "measured_joint_evaluations")
+                let evaluations = |record, key| {
+                    json_value(record, key)
+                        .unwrap()
+                        .split([',', '}'])
+                        .next()
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap()
+                };
+                let work = evaluations(run, "measured_joint_evaluations");
+                assert_eq!(evaluations(run, "initial_starts_observed"), STARTS);
+                let stage = json_value(run, "reference_stage")
                     .unwrap()
-                    .split(',')
-                    .next()
-                    .unwrap();
-                let pool = json_value(run, "common_pool_count")
+                    .split_once('}')
                     .unwrap()
-                    .split(',')
-                    .next()
-                    .unwrap();
-                receipts.push((work.to_owned(), pool.to_owned(), candidates));
-                options.arms.push(Arm::RebhR2Swap);
+                    .0;
+                let bank = json_value(run, "factorial_bank")
+                    .unwrap()
+                    .split_once('}')
+                    .unwrap()
+                    .0;
+                let search_work = evaluations(stage, "search_joint_evaluations");
+                let promotion_work = evaluations(stage, "reference_joint_evaluations");
+                let reserve = evaluations(stage, "reference_evaluation_reserve");
+                assert_eq!(reserve, 307);
+                assert!(promotion_work <= reserve);
+                assert_eq!(search_work + promotion_work, work);
+                assert_eq!(evaluations(bank, "promotion_budget"), reserve);
+                assert_eq!(evaluations(bank, "search_joint_evaluations"), search_work);
+                assert_eq!(
+                    evaluations(bank, "promotion_joint_evaluations"),
+                    promotion_work
+                );
+                for key in ["reference_local_stage_ms", "search_and_controller_ms"] {
+                    let ms = json_value(stage, key)
+                        .unwrap()
+                        .split(',')
+                        .next()
+                        .unwrap()
+                        .parse::<f64>()
+                        .unwrap();
+                    assert!(ms.is_finite() && ms >= 0.0);
+                }
+                let pool = evaluations(run, "common_pool_count");
+                receipts.push((search_work, promotion_work, pool, candidates));
             }
             assert_eq!(receipts[0], receipts[1]);
+            assert_eq!(receipts[0], receipts[2]);
         }
     }
 
