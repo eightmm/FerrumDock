@@ -16,8 +16,8 @@ mod json_min;
 use json_min::{Parser, Value};
 
 const FLAG: &str = "--ensemble-joint-refine";
-const CENTER: &str = "3.5,-0.5,2";
-const SIZE: &str = "10,10,10";
+const CENTER: &str = "4.0,0.0,1.0";
+const SIZE: &str = "16,16,16";
 const MC_STEPS: usize = 4;
 const LOCAL_EVALS: usize = 48;
 const EVALS: usize = (1 + MC_STEPS) * LOCAL_EVALS + 1;
@@ -124,6 +124,8 @@ fn args(receptor: &Path, ligand: &Path, out: &Path, extra: &[&str]) -> Vec<Strin
         out.to_str().unwrap(),
         "--seed",
         "7",
+        "--cpu-threads",
+        "1",
         "--spacing",
         "0.5",
         "--ensemble-starts",
