@@ -5,6 +5,7 @@ mod conformers;
 mod dock;
 mod doctor;
 mod ensemble_dock;
+mod ensemble_joint;
 mod ensemble_output;
 mod ensemble_policy;
 mod ferrum_cmd;
@@ -128,6 +129,7 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                    --ensemble-stage2-pairs N --ensemble-exploratory-pairs N]
                   [--backend cpu|cuda] [--device-ordinal N | --devices LIST]
                   [--spacing ANGSTROM] [--num-modes N] [--seed N] [--cpu-threads N]
+                  [--ensemble-joint-refine]
 ";
 
 const SCREEN_USAGE: &str = "  ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda]
@@ -172,6 +174,10 @@ Supply explicit MC and local budgets and the two request-wide caps.
 Equal allocation uses --ensemble-starts. Adaptive allocation requires all
 four stage quotas and selects which pairs advance after the broad stage.
 Ensemble --backend selects grid search. Matched direct ranking runs on CPU.
+--ensemble-joint-refine (CPU only, default off) refines the best rigid poses with
+a bounded FP64 BFGS over the ligand and one mobile single-chi SER, CYS, THR or
+VAL side chain. It writes joint-refinement.json and leaves the rigid output
+unchanged; failed checks keep the rigid result.
 ";
 
 const SCREEN_DESCRIPTION: &str =

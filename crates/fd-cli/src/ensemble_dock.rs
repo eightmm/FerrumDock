@@ -39,6 +39,7 @@ const ENSEMBLE_OPTIONS: [&str; 7] = [
     "--ensemble-policy",
     "--ensemble-workers",
 ];
+const JOINT_REFINE_FLAG: &str = "--ensemble-joint-refine";
 const STAGE_OPTIONS: [&str; 4] = [
     "--ensemble-stage1-starts",
     "--ensemble-stage2-starts",
@@ -52,7 +53,9 @@ const MAX_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
 
 pub(crate) fn requested(args: &[String]) -> bool {
     args.iter().any(|arg| {
-        ENSEMBLE_OPTIONS.contains(&arg.as_str()) || STAGE_OPTIONS.contains(&arg.as_str())
+        ENSEMBLE_OPTIONS.contains(&arg.as_str())
+            || STAGE_OPTIONS.contains(&arg.as_str())
+            || arg == JOINT_REFINE_FLAG
     })
 }
 
@@ -62,6 +65,7 @@ struct EnsembleArgs {
     out_dir: String,
     backend: BackendKind,
     resident_mc: bool,
+    joint_refine: bool,
     device_ordinal: i32,
     cpu_budget: CpuThreadBudget,
     search_workers: usize,
@@ -93,10 +97,15 @@ impl EnsembleArgs {
             "--mc-steps",
             "--local-evals",
         ]);
-        let options =
-            Options::parse_with_removed(args, &valued, &["--resident-mc"], REMOVED_DOCK_OPTIONS)
-                .map_err(|e| usage_err(format!("ensemble dock: {}", e.message)))?;
+        let options = Options::parse_with_removed(
+            args,
+            &valued,
+            &["--resident-mc", JOINT_REFINE_FLAG],
+            REMOVED_DOCK_OPTIONS,
+        )
+        .map_err(|e| usage_err(format!("ensemble dock: {}", e.message)))?;
         let resident_mc = options.switches.contains("--resident-mc");
+        let joint_refine = options.switches.contains(JOINT_REFINE_FLAG);
         let required = |flag| {
             options
                 .values
@@ -127,6 +136,11 @@ impl EnsembleArgs {
             fd_cli::capability::Profile::Vina,
             crate::dock::RefineDirectMode::None,
         )?;
+        if joint_refine && backend != BackendKind::Cpu {
+            return Err(usage_err(format!(
+                "{JOINT_REFINE_FLAG} is a CPU FP64 stage and requires --backend cpu"
+            )));
+        }
         if resident_mc && backend != BackendKind::Cuda {
             return Err(usage_err("--resident-mc requires --backend cuda"));
         }
@@ -251,6 +265,7 @@ impl EnsembleArgs {
             out_dir: required("--out-dir")?.clone(),
             backend,
             resident_mc,
+            joint_refine,
             device_ordinal,
             cpu_budget,
             search_workers,
@@ -891,6 +906,9 @@ pub(super) fn run_with_reservation(
         .find(|m| m.member_id == ligands.reference_member_id)
         .ok_or_else(|| usage_err("ensemble reference ligand was not found"))?;
     let symmetry = PreparedDock::ensemble_rmsd_metric(&reference.molecule)?;
+    if args.joint_refine {
+        crate::ensemble_joint::validate(&receptors, &ligands)?;
+    }
     // Keep validation before output reservation, including ordinal availability.
     let pool = if args.devices.len() > 1 {
         let config = MultiGpuConfig::new(args.devices.clone(), ENSEMBLE_CUDA_BYTES);
@@ -988,6 +1006,10 @@ pub(super) fn run_with_reservation(
             ledger.pair_terminal(pair)?;
         }
     }
+    let joint_report = args
+        .joint_refine
+        .then(|| crate::ensemble_joint::run(&receptors, &ligands, &candidates, args.num_modes))
+        .transpose()?;
     let written = ensemble_output::publish(
         &ledger,
         &receptors,
@@ -997,6 +1019,15 @@ pub(super) fn run_with_reservation(
         candidates,
         &symmetry,
     )?;
+    if let Some(report) = joint_report {
+        ensemble_output::write_artifact(
+            out_dir,
+            crate::ensemble_joint::ARTIFACT,
+            report.as_bytes(),
+            None,
+        )?;
+        println!("joint_refinement = {}", crate::ensemble_joint::ARTIFACT);
+    }
     let failed = records
         .iter()
         .filter(|record| record.error.is_some())
