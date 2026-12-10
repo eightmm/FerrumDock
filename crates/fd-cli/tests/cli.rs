@@ -193,7 +193,7 @@ fn invalid_requests_fail_without_silent_defaults() {
         vec!["plan", "--seed", "-1"],
         vec!["plan", "--backend"],
         vec!["plan", "--backend", "cuda", "--backend", "cpu"],
-        vec!["status", "--json"],
+        vec!["status", "--json", "--json"],
         vec!["missing-command"],
     ] {
         let output = run(&args);

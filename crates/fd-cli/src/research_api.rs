@@ -44,6 +44,7 @@ use crate::cpu_runtime::{
 use crate::cuda_runtime::{
     build_cuda_grid, build_cuda_ligand_desc, cuda_opt_outcome, solve_cuda_batch,
 };
+use crate::scientific_policy::{FieldOrigin, ResolvedScientificConfig};
 use fd_chem::{
     build_molecular_system_with_profile, load_prepared_molecule, sha256_hex, BondSource,
     HydrogenPolicy, PrepareError, PreparedMolecule,
@@ -137,6 +138,36 @@ impl DockRequest {
             grid_spacing_angstrom: 0.375,
             evaluation_budget: None,
         }
+    }
+
+    /// The shared resolved scientific configuration for this request. Equal
+    /// explicit science resolves to the same value and digest as dock/screen.
+    pub fn scientific_config(&self) -> Result<ResolvedScientificConfig, DockError> {
+        let bad = DockError::InvalidRequest;
+        let backend = match self.backend {
+            Backend::Cpu => capability::Backend::Cpu,
+            Backend::Cuda { .. } => capability::Backend::Cuda,
+        };
+        let explicit = FieldOrigin::Explicit;
+        ResolvedScientificConfig::builder(
+            SearchBox::new(self.search_box.center, self.search_box.size)
+                .map_err(|e| bad(format!("invalid search box: {e}")))?,
+        )
+        .backend(backend)
+        .profile(self.profile, explicit)
+        .search_strategy("mc", explicit)
+        .exhaustiveness(self.exhaustiveness, explicit)
+        .mc_steps(self.mc_steps, explicit)
+        .local_evals(self.local_evals, explicit)
+        .optimizer(self.optimizer, explicit)
+        .seed(self.seed, explicit)
+        .rmsd_metric("direct", explicit)
+        .grid_spacing(self.grid_spacing_angstrom, explicit)
+        .refine_direct("none", explicit)
+        .refine_top_k(None, explicit)
+        .num_modes(self.num_modes, explicit)
+        .build()
+        .map_err(bad)
     }
 
     fn validate(&self) -> Result<SearchBox, DockError> {

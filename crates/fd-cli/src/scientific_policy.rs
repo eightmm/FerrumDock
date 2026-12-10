@@ -1,0 +1,323 @@
+//! Shared resolved scientific configuration for dock, screen, ensemble and the
+//! research API. Callers resolve their own inputs (CLI flags, task rows, request
+//! structs) into one value so identical explicit science yields identical
+//! configuration and digest, and unsupported combinations fail before allocation.
+
+use std::collections::BTreeMap;
+
+use fd_chem::sha256_hex;
+use fd_core::Vec3;
+use fd_optim::mc_search::OptimizerVariant;
+use fd_scoring::{profile_for, ScoringProfileId, SearchBox};
+
+use crate::capability::Backend;
+
+const DIGEST_SCHEMA: &str = "fd-resolved-scientific-config/1";
+
+/// Provenance of a resolved field. Ordering is precedence: `Explicit` wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FieldOrigin {
+    Default,
+    Preset,
+    Explicit,
+}
+
+impl FieldOrigin {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Preset => "preset",
+            Self::Explicit => "explicit",
+        }
+    }
+}
+
+/// Scientific fields tracked for origin.
+pub const FIELDS: [&str; 13] = [
+    "profile",
+    "search_strategy",
+    "exhaustiveness",
+    "mc_steps",
+    "local_evals",
+    "optimizer",
+    "seed",
+    "rmsd_metric",
+    "search_box",
+    "grid_spacing",
+    "refine_direct",
+    "refine_top_k",
+    "num_modes",
+];
+
+/// Resolved science. Operation capability constraints stay with the caller.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedScientificConfig {
+    pub profile: ScoringProfileId,
+    pub backend: Backend,
+    pub search_strategy: &'static str,
+    pub exhaustiveness: usize,
+    pub mc_steps: usize,
+    pub local_evals: usize,
+    pub optimizer: OptimizerVariant,
+    pub seed: u64,
+    pub rmsd_metric: &'static str,
+    pub search_box: SearchBox,
+    pub grid_spacing_angstrom: f64,
+    pub refine_direct: &'static str,
+    pub refine_top_k: Option<usize>,
+    pub num_modes: usize,
+    origins: BTreeMap<&'static str, FieldOrigin>,
+}
+
+impl ResolvedScientificConfig {
+    /// Start from the unambiguous defaults; every field but the caller-supplied
+    /// box is `Default`-origin.
+    pub fn builder(search_box: SearchBox) -> ScientificConfigBuilder {
+        ScientificConfigBuilder {
+            cfg: Self {
+                profile: ScoringProfileId::Vina,
+                backend: Backend::Cpu,
+                search_strategy: "mc",
+                exhaustiveness: 8,
+                mc_steps: 16,
+                local_evals: 128,
+                optimizer: OptimizerVariant::Opt00Bfgs,
+                seed: 0,
+                rmsd_metric: "direct",
+                search_box,
+                grid_spacing_angstrom: 0.375,
+                refine_direct: "none",
+                refine_top_k: None,
+                num_modes: 9,
+                origins: FIELDS
+                    .iter()
+                    .map(|f| {
+                        // The box is always supplied by the caller.
+                        let origin = if *f == "search_box" {
+                            FieldOrigin::Explicit
+                        } else {
+                            FieldOrigin::Default
+                        };
+                        (*f, origin)
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    pub fn origin(&self, field: &str) -> Option<FieldOrigin> {
+        self.origins.get(field).copied()
+    }
+
+    /// Deterministic digest of the scientific values; origins are excluded so
+    /// the same science from a preset or flags hashes identically.
+    pub fn digest(&self) -> String {
+        let bits = |v: f64| format!("{:016x}", (v + 0.0).to_bits());
+        let b = &self.search_box;
+        sha256_hex(
+            format!(
+                "{DIGEST_SCHEMA}\nprofile={}\nbackend={}\nsearch_strategy={}\nexhaustiveness={}\n\
+                 mc_steps={}\nlocal_evals={}\noptimizer={}\nseed={}\nrmsd_metric={}\n\
+                 box_center={},{},{}\nbox_size={},{},{}\nspacing={}\nrefine_direct={}\n\
+                 refine_top_k={}\nnum_modes={}\n",
+                profile_for(self.profile).tag(),
+                self.backend.label(),
+                self.search_strategy,
+                self.exhaustiveness,
+                self.mc_steps,
+                self.local_evals,
+                self.optimizer.as_str(),
+                self.seed,
+                self.rmsd_metric,
+                bits(b.center.x),
+                bits(b.center.y),
+                bits(b.center.z),
+                bits(b.size.x),
+                bits(b.size.y),
+                bits(b.size.z),
+                bits(self.grid_spacing_angstrom),
+                self.refine_direct,
+                self.refine_top_k.map_or("none".into(), |v| v.to_string()),
+                self.num_modes,
+            )
+            .as_bytes(),
+        )
+    }
+
+    /// Fail-closed checks that need no inputs or devices.
+    pub fn validate(&self) -> Result<(), String> {
+        for (v, name) in [
+            (self.exhaustiveness, "exhaustiveness"),
+            (self.mc_steps, "mc_steps"),
+            (self.local_evals, "local_evals"),
+            (self.num_modes, "num_modes"),
+        ] {
+            if v == 0 {
+                return Err(format!("{name} must be positive"));
+            }
+        }
+        if self.refine_top_k == Some(0) {
+            return Err("refine_top_k must be positive when set".into());
+        }
+        if self.refine_top_k.is_some() && self.refine_direct == "none" {
+            return Err("refine_top_k requires refine_direct rescore or minimize".into());
+        }
+        let s = self.grid_spacing_angstrom;
+        if !s.is_finite() || !(0.05..=4.0).contains(&s) {
+            return Err("grid_spacing_angstrom must be finite and within 0.05..=4.0".into());
+        }
+        if self.backend == Backend::Cuda && u32::try_from(self.local_evals).is_err() {
+            return Err(format!(
+                "local_evals {} exceeds the CUDA backend limit of {}",
+                self.local_evals,
+                u32::MAX
+            ));
+        }
+        Ok(())
+    }
+
+    /// One-line `field=origin` summary for diagnostics and tests.
+    pub fn origin_summary(&self) -> String {
+        FIELDS
+            .iter()
+            .map(|f| format!("{f}={}", self.origins[f].label()))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+/// Applies values by precedence: a lower-origin write never replaces a higher one.
+pub struct ScientificConfigBuilder {
+    cfg: ResolvedScientificConfig,
+}
+
+macro_rules! setter {
+    ($name:ident, $key:literal, $field:ident, $ty:ty) => {
+        pub fn $name(mut self, value: $ty, origin: FieldOrigin) -> Self {
+            if self.take($key, origin) {
+                self.cfg.$field = value;
+            }
+            self
+        }
+    };
+}
+
+impl ScientificConfigBuilder {
+    fn take(&mut self, field: &'static str, origin: FieldOrigin) -> bool {
+        let slot = self.cfg.origins.get_mut(field).expect("tracked field");
+        if origin >= *slot {
+            *slot = origin;
+            true
+        } else {
+            false
+        }
+    }
+
+    setter!(profile, "profile", profile, ScoringProfileId);
+    setter!(
+        search_strategy,
+        "search_strategy",
+        search_strategy,
+        &'static str
+    );
+    setter!(exhaustiveness, "exhaustiveness", exhaustiveness, usize);
+    setter!(mc_steps, "mc_steps", mc_steps, usize);
+    setter!(local_evals, "local_evals", local_evals, usize);
+    setter!(optimizer, "optimizer", optimizer, OptimizerVariant);
+    setter!(seed, "seed", seed, u64);
+    setter!(rmsd_metric, "rmsd_metric", rmsd_metric, &'static str);
+    setter!(grid_spacing, "grid_spacing", grid_spacing_angstrom, f64);
+    setter!(refine_direct, "refine_direct", refine_direct, &'static str);
+    setter!(refine_top_k, "refine_top_k", refine_top_k, Option<usize>);
+    setter!(num_modes, "num_modes", num_modes, usize);
+
+    /// Backend is a capability constraint rather than tracked science.
+    pub fn backend(mut self, backend: Backend) -> Self {
+        self.cfg.backend = backend;
+        self
+    }
+
+    pub fn search_box(
+        mut self,
+        center: Vec3,
+        size: Vec3,
+        origin: FieldOrigin,
+    ) -> Result<Self, String> {
+        let search_box =
+            SearchBox::new(center, size).map_err(|e| format!("invalid search box: {e}"))?;
+        if self.take("search_box", origin) {
+            self.cfg.search_box = search_box;
+        }
+        Ok(self)
+    }
+
+    pub fn build(self) -> Result<ResolvedScientificConfig, String> {
+        self.cfg.validate()?;
+        Ok(self.cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use FieldOrigin::*;
+
+    fn bx() -> SearchBox {
+        SearchBox::new(Vec3::new(1.0, 2.0, 3.0), Vec3::new(10.0, 10.0, 10.0)).unwrap()
+    }
+
+    #[test]
+    fn precedence_explicit_over_preset_over_default() {
+        let cfg = ResolvedScientificConfig::builder(bx())
+            .mc_steps(32, Explicit)
+            .mc_steps(64, Preset)
+            .local_evals(200, Preset)
+            .local_evals(300, Default)
+            .build()
+            .unwrap();
+        assert_eq!((cfg.mc_steps, cfg.local_evals), (32, 200));
+        assert_eq!(cfg.origin("mc_steps"), Some(Explicit));
+        assert_eq!(cfg.origin("local_evals"), Some(Preset));
+        assert_eq!(cfg.origin("seed"), Some(Default));
+    }
+
+    #[test]
+    fn digest_ignores_origin_but_not_science() {
+        let a = ResolvedScientificConfig::builder(bx())
+            .seed(7, Explicit)
+            .build()
+            .unwrap();
+        let b = ResolvedScientificConfig::builder(bx())
+            .seed(7, Preset)
+            .build()
+            .unwrap();
+        let c = ResolvedScientificConfig::builder(bx())
+            .seed(8, Explicit)
+            .build()
+            .unwrap();
+        assert_eq!(a.digest(), b.digest());
+        assert_ne!(a.digest(), c.digest());
+        assert_eq!(a.digest().len(), 64);
+    }
+
+    #[test]
+    fn rejects_unsupported_combinations() {
+        let base = || ResolvedScientificConfig::builder(bx());
+        assert!(base().exhaustiveness(0, Explicit).build().is_err());
+        assert!(base().refine_top_k(Some(2), Explicit).build().is_err());
+        assert!(base().grid_spacing(f64::NAN, Explicit).build().is_err());
+        assert!(base()
+            .backend(Backend::Cuda)
+            .local_evals(u32::MAX as usize + 1, Explicit)
+            .build()
+            .is_err());
+        assert!(base()
+            .refine_direct("rescore", Explicit)
+            .refine_top_k(Some(2), Explicit)
+            .build()
+            .is_ok());
+        assert!(base()
+            .search_box(Vec3::ZERO, Vec3::new(0.0, 1.0, 1.0), Explicit)
+            .is_err());
+    }
+}

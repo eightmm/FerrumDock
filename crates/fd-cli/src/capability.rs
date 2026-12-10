@@ -101,7 +101,36 @@ pub enum Scope {
     SingleSeedMcOpt00,
 }
 
+/// Strongest live evidence behind a row. Recorded statically; never probed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveEvidence {
+    CpuCiReference,
+    SingleGpuMeasured,
+    MultiGpuMeasured,
+    /// Experimental or not measured on hardware.
+    Unmeasured,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseStatus {
+    SupportedPreview,
+    Experimental,
+    Blocked,
+    Unsupported,
+}
+
+labels!(LiveEvidence {
+    CpuCiReference => "cpu-ci-reference", SingleGpuMeasured => "single-gpu-measured",
+    MultiGpuMeasured => "multi-gpu-measured", Unmeasured => "unmeasured",
+});
+labels!(ReleaseStatus {
+    SupportedPreview => "supported-preview", Experimental => "experimental",
+    Blocked => "blocked", Unsupported => "unsupported",
+});
+
 struct Row {
+    evidence: LiveEvidence,
+    status: ReleaseStatus,
     operations: &'static [Operation],
     mode: ObjectiveMode,
     backend: Backend,
@@ -109,12 +138,17 @@ struct Row {
     scope: Scope,
 }
 
-use {Backend::*, ObjectiveMode::*, Operation::*, Profile::*, Scope::*};
+use {
+    Backend::*, LiveEvidence::*, ObjectiveMode::*, Operation::*, Profile::*, ReleaseStatus::*,
+    Scope::*,
+};
 
 const ANALYTIC: &[Profile] = &[Vina, Vinardo];
 const SEARCH: &[Operation] = &[Dock, Screen, ResearchApi];
 const TABLE: &[Row] = &[
     Row {
+        evidence: CpuCiReference,
+        status: SupportedPreview,
         operations: &[Score],
         mode: Direct,
         backend: Cpu,
@@ -122,6 +156,8 @@ const TABLE: &[Row] = &[
         scope: Full,
     },
     Row {
+        evidence: CpuCiReference,
+        status: SupportedPreview,
         operations: &[Score],
         mode: Grid,
         backend: Cpu,
@@ -129,6 +165,8 @@ const TABLE: &[Row] = &[
         scope: Full,
     },
     Row {
+        evidence: Unmeasured,
+        status: Experimental,
         operations: &[Score],
         mode: Direct,
         backend: Cuda,
@@ -136,6 +174,8 @@ const TABLE: &[Row] = &[
         scope: Full,
     },
     Row {
+        evidence: SingleGpuMeasured,
+        status: SupportedPreview,
         operations: &[Score],
         mode: Grid,
         backend: Cuda,
@@ -143,6 +183,8 @@ const TABLE: &[Row] = &[
         scope: Full,
     },
     Row {
+        evidence: CpuCiReference,
+        status: SupportedPreview,
         operations: &[Minimize],
         mode: Direct,
         backend: Cpu,
@@ -150,6 +192,8 @@ const TABLE: &[Row] = &[
         scope: Full,
     },
     Row {
+        evidence: CpuCiReference,
+        status: SupportedPreview,
         operations: &[Minimize],
         mode: Grid,
         backend: Cpu,
@@ -157,6 +201,8 @@ const TABLE: &[Row] = &[
         scope: Full,
     },
     Row {
+        evidence: Unmeasured,
+        status: Experimental,
         operations: &[Minimize],
         mode: Grid,
         backend: Cuda,
@@ -164,6 +210,8 @@ const TABLE: &[Row] = &[
         scope: Full,
     },
     Row {
+        evidence: Unmeasured,
+        status: Experimental,
         operations: &[Dock],
         mode: Direct,
         backend: Cuda,
@@ -171,6 +219,8 @@ const TABLE: &[Row] = &[
         scope: SingleSeedMcOpt00,
     },
     Row {
+        evidence: CpuCiReference,
+        status: SupportedPreview,
         operations: SEARCH,
         mode: Grid,
         backend: Cpu,
@@ -178,6 +228,8 @@ const TABLE: &[Row] = &[
         scope: Full,
     },
     Row {
+        evidence: SingleGpuMeasured,
+        status: SupportedPreview,
         operations: SEARCH,
         mode: Grid,
         backend: Cuda,
@@ -185,6 +237,8 @@ const TABLE: &[Row] = &[
         scope: Full,
     },
     Row {
+        evidence: CpuCiReference,
+        status: Experimental,
         operations: &[Ensemble],
         mode: Grid,
         backend: Cpu,
@@ -192,6 +246,8 @@ const TABLE: &[Row] = &[
         scope: HostDirectRanking,
     },
     Row {
+        evidence: Unmeasured,
+        status: Experimental,
         operations: &[Ensemble],
         mode: Grid,
         backend: Cuda,
@@ -299,4 +355,74 @@ pub fn descriptions(operations: &[Operation]) -> impl Iterator<Item = String> + 
             ))
         })
     })
+}
+
+impl Scope {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Full => "full",
+            HostDirectRanking => "host-direct-ranking",
+            SingleSeedMcOpt00 => "single-seed-mc-opt00",
+        }
+    }
+}
+
+/// Deterministic machine-readable registry of every row, including rows this
+/// build cannot dispatch (`build_support: false`). Static; never probes hardware.
+pub fn to_json() -> String {
+    let rows = [Score, Minimize, Dock, Screen, Ensemble, ResearchApi]
+        .iter()
+        .flat_map(|&operation| {
+            TABLE
+                .iter()
+                .filter(move |row| row.operations.contains(&operation))
+                .map(move |row| {
+                    let profiles = row
+                        .profiles
+                        .iter()
+                        .map(|p| format!("\"{}\"", p.label()))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!(
+                        "{{\"operation\":\"{}\",\"mode\":\"{}\",\"backend\":\"{}\",\"profiles\":[{profiles}],\"scope\":\"{}\",\"build_support\":{},\"live_evidence\":\"{}\",\"release_status\":\"{}\"}}",
+                        operation.label(),
+                        row.mode.label(),
+                        row.backend.label(),
+                        row.scope.label(),
+                        build_backend_supported(row.backend),
+                        row.evidence.label(),
+                        row.status.label(),
+                    )
+                })
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"schema\":\"ferrumdock-capability-registry-v1\",\"cuda_hardware_probed\":false,\"rows\":[{rows}]}}"
+    )
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn json_is_deterministic_and_lists_every_row() {
+        let a = to_json();
+        assert_eq!(a, to_json());
+        assert!(a.starts_with("{\"schema\":\"ferrumdock-capability-registry-v1\""));
+        assert!(a.contains("\"cuda_hardware_probed\":false"));
+        let expanded: usize = TABLE.iter().map(|r| r.operations.len()).sum();
+        assert_eq!(a.matches("\"operation\":").count(), expanded);
+    }
+
+    #[test]
+    fn no_cpu_row_claims_gpu_evidence_and_gpu_rows_never_claim_cpu_ci() {
+        for row in TABLE {
+            match row.backend {
+                Cpu => assert_eq!(row.evidence, CpuCiReference),
+                Cuda => assert_ne!(row.evidence, CpuCiReference),
+            }
+        }
+    }
 }
