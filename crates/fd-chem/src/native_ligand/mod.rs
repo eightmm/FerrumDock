@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub(crate) use graph::{Graph as NativeGraph, Hybrid, TopologyAtom};
+pub mod export;
 mod graph;
 mod hydrogens;
 mod scoring;

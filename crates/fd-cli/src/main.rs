@@ -13,6 +13,7 @@ mod inspect_input;
 mod json_min;
 mod manifest;
 mod minimize_cmd;
+mod native_prepare;
 mod prepare_input;
 mod receptor_sidechains;
 mod restraints_json;
@@ -57,6 +58,7 @@ USAGE:
   ferrumdock atom-types
   ferrumdock inspect-pdbqt PATH
   ferrumdock inspect-prepared PATH [--ferrum-identity]
+  ferrumdock prepare-ligand-native (--sdf PATH [--sdf-version v2000|v3000] [--2d] | --smiles TEXT) --out-dir DIR [--seed N] [--scoring vina|vinardo|ad4] [--hydrogens keep|complete] [--overwrite]
   ferrumdock inspect-input PATH [--format pdb|pdbqt|sdf|mmcif|xyz] [--policy strict|auto]
                         [--model N] [--chains A,B] [--json]
   ferrumdock score-complex --receptor PATH --ligand PATH [--mode direct|grid]
@@ -301,6 +303,10 @@ fn print_help(command: Option<&str>) {
             print!("{}", receptor_sidechains::HELP);
             return;
         }
+        Some("prepare-ligand-native") => {
+            print!("{}", native_prepare::HELP);
+            return;
+        }
         Some("doctor") => {
             println!("ferrumdock doctor [--json] [--backend cpu|cuda] [--device-ordinal N] [--smoke]\nInspect visible CUDA devices without creating a context. --backend cpu skips discovery. --smoke runs a single pair on the selected visible ordinal (default 0).");
             return;
@@ -366,6 +372,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
             Ok(())
         }
         "conformers" => conformers::run(rest),
+        "prepare-ligand-native" => native_prepare::run(rest),
         "receptor-sidechains" => receptor_sidechains::run(rest),
         "status" => status(rest),
         "doctor" => doctor::run(rest),
