@@ -18,7 +18,7 @@ All 15 PRs were open drafts. GitHub reported `MERGEABLE` and `CLEAN` against the
 | [#115](#115-native-chemistry) | Native preparation | `2b0c802` | `main` | Applies | Keep as spec |
 | [#116](#116-multi-pocket-and-ensemble-qualification) | Pocket and ensemble qualification | `d41e13f` | `main` | Applies | Keep as spec |
 | [#117](#117-scientific-and-portable-release-qualification) | Release evidence | `fc6a207` | `main` | Applies | Keep as spec |
-| [#126](#126-steric-search-and-restart-factorial) | Steric × restart protocol | `e5c19c1` | `main` | Applies | Keep as spec |
+| [#126](#126-steric-search-and-restart-factorial) | Steric × restart protocol | `e5c19c1` | `main` | Applies | Experimental CPU implementation in #174. Broader comparison pending. |
 | [#127](#127-native-csa-audit-and-short-mc-children) | Native CSA audit and follow-up | `21e1fd4` | `main` | Applies | Rebase and merge the audit slice after live validation |
 | [#128](#128-hard-mc-checkpoint-restarts) | Four checkpoint controls | `62d8d2c` | `main` | Applies | Rebase and merge after owner review and authorization of the experiment |
 | [#129](#129-checkpoint-panel-and-auditor) | Checkpoint panel and analysis | `1d5aac9` | `feat/mc-checkpoint-restart-arms` (#128) | Child patch applies. Execution needs #128 | Rebase and merge after #128 |
@@ -110,9 +110,9 @@ All 15 PRs were open drafts. GitHub reported `MERGEABLE` and `CLEAN` against the
 
 **Draft.** A benchmark protocol for four CPU cells crossing hard versus steric-softened search allocations with fresh versus hard-bank restarts. [Draft #126](https://github.com/eightmm/FerrumDock/pull/126)
 
-**On main.** #120 supplies counted R2 no-swap search, steric repulsion scaling and hard-reference promotion. The draft smoke exercises those existing controls. The four-cell restart controller and interaction result are still proposed. [R2 protocol on main](../benchmarks/search_policy_protocol.md#matched-steric-replica-exchange-comparison)
+**Implementation in #174.** The experimental CPU benchmark implements H0, H1, S0 and S1 under fixed evaluation caps, with explicit position-zero slot roles, a paired checkpoint and a terminal hard-reference promotion reserve. [Implementation PR #174](https://github.com/eightmm/FerrumDock/pull/174) · [Factorial protocol](../benchmarks/search_policy_protocol.md#cpu-steric-search--hard-bank-restart-factorial)
 
-**Next slice.** Keep as a spec. Wait for a paired hard-checkpoint result from #128/#129. If it warrants the factorial, freeze identical slot roles, a common checkpoint and hard-reference qualification before measuring the interaction.
+**Next slice.** The gate smoke covers execution and accounting on its fixture. The broader paired factorial comparison and held-out confirmation remain open. Use the paired results to evaluate the restart and steric effects before considering a policy change.
 
 ### 127. Native CSA audit and short-MC children
 
