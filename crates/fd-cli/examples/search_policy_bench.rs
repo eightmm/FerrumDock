@@ -32,7 +32,10 @@ use fd_optim::csa::{
     OperatorWeights,
 };
 use fd_optim::lga::LgaConfig;
-use fd_optim::mc_search::restart::{run_checkpoint_mc, CheckpointDiagnostics, CheckpointPolicy};
+use fd_optim::mc_search::restart::{
+    run_checkpoint_mc, run_multi_epoch_mc, CheckpointDiagnostics, CheckpointPolicy,
+    MultiEpochConfig, MultiEpochDiagnostics,
+};
 use fd_optim::mc_search::{
     derive_stream_rng, optimize_pose_local_counted, CandidatePose, CountedLocalOptResult,
     LocalOptConfig, LocalOptOutcome, LocalOptWork, OptimizerVariant, PoseEnergy, PoseEvaluation,
@@ -90,6 +93,8 @@ enum Arm {
     RebhR2Swap,
     CsaIndep4,
     CsaShortMc4,
+    McMultiEpochE3Csa,
+    McMultiEpochE4Csa,
 }
 
 const LEGACY_ARMS: [Arm; 3] = [Arm::Mc, Arm::Lga, Arm::Csa];
@@ -115,6 +120,8 @@ impl Arm {
             ),
             "csa_indep4" => Ok(Self::CsaIndep4),
             "csa_short_mc4" => Ok(Self::CsaShortMc4),
+            "mc_multi_epoch_e3_csa" => Ok(Self::McMultiEpochE3Csa),
+            "mc_multi_epoch_e4_csa" => Ok(Self::McMultiEpochE4Csa),
             _ => Err(format!("unknown search arm {value:?}").into()),
         }
     }
@@ -135,6 +142,8 @@ impl Arm {
             Self::RebhR2Swap => "rebh_r2_swap",
             Self::CsaIndep4 => "csa-indep4-v1",
             Self::CsaShortMc4 => "csa-short-mc4-v1",
+            Self::McMultiEpochE3Csa => "mc-multi-epoch-e3-csa",
+            Self::McMultiEpochE4Csa => "mc-multi-epoch-e4-csa",
         }
     }
 
@@ -302,7 +311,8 @@ impl Options {
             if !o.arms.iter().all(|arm| matches!(arm, Arm::Checkpoint(_))) {
                 return Err("checkpoint MC arms use a standalone CPU panel".into());
             }
-        } else if !o.has_replica_arms() && !o.has_csa_trajectory_arms() {
+        } else if !o.has_replica_arms() && !o.has_csa_trajectory_arms() && !o.has_multi_epoch_arms()
+        {
             if arms != BTreeSet::from(LEGACY_ARMS) {
                 return Err(
                     "the legacy panel uses mc,lga,csa. A custom panel must include a replica arm."
@@ -387,6 +397,12 @@ impl Options {
         self.arms
             .iter()
             .any(|arm| matches!(arm, Arm::CsaIndep4 | Arm::CsaShortMc4))
+    }
+
+    fn has_multi_epoch_arms(&self) -> bool {
+        self.arms
+            .iter()
+            .any(|arm| matches!(arm, Arm::McMultiEpochE3Csa | Arm::McMultiEpochE4Csa))
     }
 
     fn native_csa(&self) -> bool {
@@ -1537,7 +1553,9 @@ fn legacy_strategy(arm: Arm, budget: usize) -> Option<StrategyConfig> {
         | Arm::RebhR2NoSwap
         | Arm::RebhR2Swap
         | Arm::CsaIndep4
-        | Arm::CsaShortMc4 => None,
+        | Arm::CsaShortMc4
+        | Arm::McMultiEpochE3Csa
+        | Arm::McMultiEpochE4Csa => None,
     }
 }
 
@@ -2199,8 +2217,32 @@ fn run_one(
     eval.begin_search(start, spec.time_budget_ms)?;
     let mut checkpoint = None;
     let mut csa_traj_label: Option<&'static str> = None;
+    let mut multi_epoch_diag: Option<MultiEpochDiagnostics> = None;
     let (mut result, mut replica) = if let Some(policy) = &policy {
         (run_strategy(&eval, &cfg, policy, Some(&cancel)), None)
+    } else if matches!(spec.arm, Arm::McMultiEpochE3Csa | Arm::McMultiEpochE4Csa) {
+        csa_traj_label = Some(spec.arm.name());
+        let num_epochs = match spec.arm {
+            Arm::McMultiEpochE3Csa => 3,
+            Arm::McMultiEpochE4Csa => 4,
+            _ => unreachable!(),
+        };
+        let multi_cfg = MultiEpochConfig {
+            num_epochs,
+            ..Default::default()
+        };
+        let (run, diag) = run_multi_epoch_mc(
+            &eval,
+            &cfg,
+            &multi_cfg,
+            &|c| fixture_geometry_valid(f, &c.pose, &c.atom_coords),
+            Some(&cancel),
+        );
+        multi_epoch_diag = Some(diag);
+        match run {
+            Ok(counted) => (Ok(counted.result), None),
+            Err(failed) => (Err(failed.error), None),
+        }
     } else if let Arm::Checkpoint(mode) = spec.arm {
         let observed = Cell::new(None);
         let due = |work: LocalOptWork| {
@@ -2561,6 +2603,18 @@ fn run_one(
     if let Some(checkpoint_json) = checkpoint_json {
         j.raw("checkpoint_mc", checkpoint_json);
     }
+    if let Some(diag) = &multi_epoch_diag {
+        let mut me = Json::new();
+        me.number("config_num_epochs", diag.config_num_epochs);
+        me.number("triggered_epochs", diag.triggered_epochs.len());
+        me.number("total_eligible_candidates", diag.total_eligible_candidates);
+        me.number("total_bank_installed", diag.total_bank_installed);
+        me.number("total_fresh_attempts", diag.total_fresh_attempts);
+        me.number("total_fresh_installed", diag.total_fresh_installed);
+        me.number("total_skipped_slots", diag.total_skipped_slots);
+        me.number("final_bank_size", diag.final_bank_size);
+        j.raw("multi_epoch_mc", me.finish());
+    }
     j.raw("common_output", common_quality.summary);
     j.raw("native_output", native_quality.summary);
     match &result {
@@ -2825,6 +2879,7 @@ fn run(options: Options) -> AnyResult<()> {
     if options.has_checkpoint_arms()
         || options.has_replica_arms()
         || options.has_csa_trajectory_arms()
+        || options.has_multi_epoch_arms()
     {
         header.raw(
             "arms",
