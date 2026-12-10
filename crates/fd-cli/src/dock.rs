@@ -79,7 +79,7 @@ use fd_cli::cuda_runtime::{
     build_cuda_grid, build_cuda_ligand_desc, cuda_opt_options, cuda_opt_outcome, cuda_opt_start,
     cuda_variant, cuda_variant_params,
 };
-use fd_cli::scientific_policy::ResolvedScientificConfig;
+use fd_cli::scientific_policy::{PolicyPreset, ResolvedScientificConfig};
 #[cfg(test)]
 use fd_cuda::{FdAtomSiteF32, FD_NO_XS_TYPE};
 
@@ -2437,7 +2437,19 @@ impl DockArgs {
             })
             .profile(self.scoring.profile(), Explicit)
             .search_strategy(self.search_strategy.as_str(), Explicit)
-            .exhaustiveness(self.exhaustiveness, Explicit)
+            .exhaustiveness(
+                self.exhaustiveness,
+                if matches!(
+                    self.opt_ins.auto_budget,
+                    AutoBudgetPolicy::CudaResidentWideV1 {
+                        auto_exhaustiveness: true
+                    }
+                ) {
+                    Preset
+                } else {
+                    Explicit
+                },
+            )
             .mc_steps(mc_steps, budget_origin(self.mc_steps))
             .local_evals(local_evals, budget_origin(self.local_evals))
             .optimizer(self.optimizer, Explicit)
@@ -7995,6 +8007,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--cuda-mapping",
         "--device-ordinal",
         "--spacing",
+        "--policy-preset",
     ];
     let switches = [
         candidate_audit::FLAG,
@@ -8104,7 +8117,50 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             "--init-sampler halton on CUDA requires MC search and optimizer opt00 or opt01",
         ));
     }
-    let resident_mc = flag_set.contains("--resident-mc") || cuda_halton;
+    let policy_preset = match values.get("--policy-preset") {
+        Some(raw) => Some(PolicyPreset::parse(raw).map_err(usage_err)?),
+        None => None,
+    };
+    let mut resident_mc = flag_set.contains("--resident-mc") || cuda_halton;
+    if let Some(preset) = policy_preset {
+        let scoring = ScoringKind::parse(
+            values
+                .get("--scoring")
+                .map(String::as_str)
+                .unwrap_or("vina"),
+            fd_cli::capability::Operation::Dock,
+            backend,
+        )?;
+        preset
+            .check_compatible(
+                match backend {
+                    BackendKind::Cpu => fd_cli::capability::Backend::Cpu,
+                    BackendKind::Cuda => fd_cli::capability::Backend::Cuda,
+                },
+                search_strategy.as_str(),
+                scoring.profile(),
+            )
+            .map_err(usage_err)?;
+        match preset {
+            PolicyPreset::ResidentWideV1 => {
+                if resident_csa || resident_lga {
+                    return Err(usage_err(format!(
+                        "{} cannot be combined with --resident-csa or --resident-lga",
+                        preset.id()
+                    )));
+                }
+                resident_mc = true;
+            }
+            PolicyPreset::LegacyV1 => {
+                if resident_mc {
+                    return Err(usage_err(format!(
+                        "{} conflicts with resident MC (--resident-mc or CUDA halton starts)",
+                        preset.id()
+                    )));
+                }
+            }
+        }
+    }
     let cuda_mapping = validate_cuda_execution_options(
         backend,
         resident_mc,
@@ -9550,6 +9606,22 @@ mod tests {
         .collect();
         args.extend(extra.iter().map(|s| (*s).to_owned()));
         args
+    }
+
+    #[test]
+    fn policy_preset_resident_wide_matches_resident_mc_flag() {
+        let preset = parse_dock_args(&base_args(&[
+            "--backend",
+            "cuda",
+            "--policy-preset",
+            "resident-wide@1",
+        ]))
+        .unwrap();
+        let flag = parse_dock_args(&base_args(&["--backend", "cuda", "--resident-mc"])).unwrap();
+        assert!(preset.resident_mc);
+        assert_eq!(preset.exhaustiveness, flag.exhaustiveness);
+        assert_eq!(preset.opt_ins.auto_budget, flag.opt_ins.auto_budget);
+        assert!(parse_dock_args(&base_args(&["--policy-preset", "legacy@1"])).is_ok());
     }
 
     #[test]

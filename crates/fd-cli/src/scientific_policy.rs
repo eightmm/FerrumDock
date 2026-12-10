@@ -176,6 +176,39 @@ impl ResolvedScientificConfig {
         Ok(())
     }
 
+    /// Structured provenance: every field with its value and origin, the
+    /// optional preset label and the science digest.
+    pub fn provenance(&self, preset: Option<PolicyPreset>) -> Provenance {
+        let b = &self.search_box;
+        let value = |f: &str| match f {
+            "profile" => profile_for(self.profile).tag().to_string(),
+            "search_strategy" => self.search_strategy.to_string(),
+            "exhaustiveness" => self.exhaustiveness.to_string(),
+            "mc_steps" => self.mc_steps.to_string(),
+            "local_evals" => self.local_evals.to_string(),
+            "optimizer" => self.optimizer.as_str().to_string(),
+            "seed" => self.seed.to_string(),
+            "rmsd_metric" => self.rmsd_metric.to_string(),
+            "search_box" => format!(
+                "center={},{},{};size={},{},{}",
+                b.center.x, b.center.y, b.center.z, b.size.x, b.size.y, b.size.z
+            ),
+            "grid_spacing" => self.grid_spacing_angstrom.to_string(),
+            "refine_direct" => self.refine_direct.to_string(),
+            "refine_top_k" => self.refine_top_k.map_or("none".into(), |v| v.to_string()),
+            "num_modes" => self.num_modes.to_string(),
+            _ => unreachable!("tracked field"),
+        };
+        Provenance {
+            preset: preset.map(PolicyPreset::id),
+            digest: self.digest(),
+            fields: FIELDS
+                .iter()
+                .map(|f| (*f, value(f), self.origins[f]))
+                .collect(),
+        }
+    }
+
     /// One-line `field=origin` summary for diagnostics and tests.
     pub fn origin_summary(&self) -> String {
         FIELDS
@@ -183,6 +216,115 @@ impl ResolvedScientificConfig {
             .map(|f| format!("{f}={}", self.origins[f].label()))
             .collect::<Vec<_>>()
             .join(",")
+    }
+}
+
+/// Versioned, named bundle of scientific defaults. Preset values carry
+/// `FieldOrigin::Preset`, so any explicit field still wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyPreset {
+    /// Established defaults; budgets stay with the caller's resolution.
+    LegacyV1,
+    /// CUDA resident MC with wide populations and shallow chains.
+    ResidentWideV1,
+}
+
+impl PolicyPreset {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::LegacyV1 => "legacy@1",
+            Self::ResidentWideV1 => "resident-wide@1",
+        }
+    }
+
+    /// Fail-closed parse: unknown names are rejected.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "legacy@1" => Ok(Self::LegacyV1),
+            "resident-wide@1" => Ok(Self::ResidentWideV1),
+            other => Err(format!(
+                "unsupported policy preset '{other}'; choose legacy@1, resident-wide@1"
+            )),
+        }
+    }
+
+    /// Reject incompatible operation/backend/strategy/profile combinations
+    /// before any input is read or device is probed.
+    pub fn check_compatible(
+        self,
+        backend: Backend,
+        search_strategy: &str,
+        profile: ScoringProfileId,
+    ) -> Result<(), String> {
+        if self == Self::ResidentWideV1 {
+            if backend != Backend::Cuda {
+                return Err(format!("{} requires --backend cuda", self.id()));
+            }
+            if search_strategy != "mc" {
+                return Err(format!("{} requires --search-strategy mc", self.id()));
+            }
+            if !matches!(profile, ScoringProfileId::Vina | ScoringProfileId::Vinardo) {
+                return Err(format!(
+                    "{} supports only the vina and vinardo scoring profiles",
+                    self.id()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply preset-level defaults with `Preset` origin. `LegacyV1` leaves
+    /// budgets to the caller (the dof-scaled resolution lives with the
+    /// operation); `ResidentWideV1` sets the wide population and budgets.
+    pub fn apply(
+        self,
+        builder: ScientificConfigBuilder,
+        num_torsions: usize,
+        _ligand_heavy_atoms: usize,
+    ) -> ScientificConfigBuilder {
+        match self {
+            Self::LegacyV1 => builder,
+            Self::ResidentWideV1 => builder
+                .exhaustiveness(256, FieldOrigin::Preset)
+                .mc_steps(
+                    if num_torsions <= 12 { 30 } else { 60 },
+                    FieldOrigin::Preset,
+                )
+                .local_evals(128, FieldOrigin::Preset),
+        }
+    }
+}
+
+/// Resolved fields as `(name, value, origin)` plus preset label and digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Provenance {
+    pub preset: Option<&'static str>,
+    pub digest: String,
+    pub fields: Vec<(&'static str, String, FieldOrigin)>,
+}
+
+impl Provenance {
+    /// Compact JSON object for manifests.
+    pub fn to_json(&self) -> String {
+        let fields = self
+            .fields
+            .iter()
+            .map(|(f, v, o)| {
+                format!(
+                    "\"{f}\":{{\"value\":\"{}\",\"origin\":\"{}\"}}",
+                    v.replace('\\', "\\\\").replace('"', "\\\""),
+                    o.label()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let preset = self
+            .preset
+            .map_or("null".to_string(), |p| format!("\"{p}\""));
+        format!(
+            "{{\"preset\":{preset},\"digest\":\"{}\",\"fields\":{{{fields}}}}}",
+            self.digest
+        )
     }
 }
 

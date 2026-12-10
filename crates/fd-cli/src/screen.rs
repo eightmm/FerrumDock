@@ -485,6 +485,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--out-dir",
         "--parquet-dir",
         "--preset",
+        "--policy-preset",
         "--backend",
         "--cuda-mapping",
         "--search-strategy",
@@ -566,7 +567,13 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
     }
     // Keep defaults separate from flags so optimizer and CUDA mapping
     // selection can distinguish omitted options from explicit overrides.
-    let (preset, defaults) = match values.get("--preset").map(String::as_str) {
+    if values.contains_key("--preset") && values.contains_key("--policy-preset") {
+        return Err(usage_err(
+            "--preset and --policy-preset are aliases; pass one",
+        ));
+    }
+    let preset_raw = values.get("--preset").or(values.get("--policy-preset"));
+    let (preset, defaults) = match preset_raw.map(String::as_str) {
         None => (None, DEFAULT_SCREEN_SCIENCE),
         Some(LEGACY_PRESET_ID) => (Some(LEGACY_PRESET_ID), &LEGACY_V1_SCIENCE),
         Some(other) => {
