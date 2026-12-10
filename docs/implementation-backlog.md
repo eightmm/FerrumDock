@@ -375,16 +375,18 @@ pinned RDKit/Meeko ETKDGv3/MMFF94 ligand conformers from the preparation
 sidecar; the prepared path adds no dependency. E20-05 adds opt-in bounded
 adaptive staging; equal allocation remains default and `--ensemble-starts`
 conflicts with adaptive policy. The ledger records terminal pair outcomes and
-does not double-charge stage-1 work. Receptor conformer generation, flexible
-refinement, grid optimization, and comparative performance or quality remain
-open. [CLI contract](cli-and-artifacts.md#external-double-ensemble-dock-experimental-wave-o18),
+does not double-charge stage-1 work.
+[CLI contract](cli-and-artifacts.md#external-double-ensemble-dock-experimental-wave-o18),
 [Release evidence](release-checklist.md),
 [WS20 plan](workstreams/20-double-ensemble-docking.md)
 
-E20-06–08 remain deferred: flexible receptor refinement, grid optimization,
-and comparative scientific/performance evidence. Automatic receptor
-conformer generation remains deferred within E20-04. Project decision #40 also
-remains deferred.
+[E20-06](workstreams/20-double-ensemble-docking.md#8-e20-06--selective-flexible-refinement-and-fixed-parameter-physics)
+provides an experimental CPU FP64 library objective and optimizer chart for
+joint ligand pose and torsion refinement with one receptor side-chain χ.
+The objective rejects multi-χ inputs because it lacks mobile–mobile receptor
+nonbonded terms. Ensemble CLI integration, E20-07 grid optimization and
+E20-08 comparative scientific and performance evidence remain open. E20-04
+automatic receptor conformer generation and project decision #40 remain deferred.
 
 ## 5. Deferred topics, retained without making them release gates
 

@@ -44,7 +44,8 @@ FACTORIAL_ARMS = (
     "factorial-s0-steric-fresh",
     "factorial-s1-steric-bank",
 )
-CUSTOM_ARMS = CSA_TRAJECTORY_ARMS + ("mc-adaptive-v1",) + FACTORIAL_ARMS
+MULTI_EPOCH_ARMS = ("mc-multi-epoch-e3-csa", "mc-multi-epoch-e4-csa")
+CUSTOM_ARMS = CSA_TRAJECTORY_ARMS + ("mc-adaptive-v1",) + MULTI_EPOCH_ARMS + FACTORIAL_ARMS
 ALL_REPLICA_ARMS = REPLICA_ARMS + STERIC_ARMS
 ARM_NAMES.update(zip(STERIC_ARMS, ("Steric RE-BH no swap", "Steric RE-BH swap")))
 ARM_NAMES.update(zip(CSA_TRAJECTORY_ARMS, ("CSA indep4", "CSA short-MC4")))
@@ -55,6 +56,7 @@ ARM_NAMES.update(
         ("H0 Hard/Fresh", "H1 Hard/Bank", "S0 Steric/Fresh", "S1 Steric/Bank"),
     )
 )
+ARM_NAMES.update(zip(MULTI_EPOCH_ARMS, ("MC multi-epoch E3", "MC multi-epoch E4")))
 CHECKPOINT_ARMS = tuple("mc_checkpoint_" + policy for policy in ("continue", "fresh", "energy", "csa"))
 ARM_NAMES.update(zip(CHECKPOINT_ARMS, ("Continue MC", "Fresh starts", "Energy bank", "CSA bank")))
 CHECKPOINT_SCHEMA = "fd-search-policy-cpu-checkpoint-v1"
@@ -635,17 +637,19 @@ def validate_records(records):
     replica_protocol = p["schema"] in (REPLICA_SCHEMA, STERIC_SCHEMA)
     steric_protocol = p["schema"] == STERIC_SCHEMA
     arms = ARMS
-    if p["schema"] == CHECKPOINT_SCHEMA:
+    if "arms" in p or replica_protocol or p["schema"] == CHECKPOINT_SCHEMA:
         arms = tuple(unique(p.get("arms"), "protocol.arms"))
+        if set(arms).intersection(FACTORIAL_ARMS):
+            require(set(arms) <= set(FACTORIAL_ARMS), "factorial arms require a standalone panel")
+    if p["schema"] == CHECKPOINT_SCHEMA:
         require(set(arms) <= set(CHECKPOINT_ARMS), "unknown checkpoint arm")
         require(p.get("starts") == 16 and p.get("backend") == "single_thread_cpu_fp64_vina_grid",
                 "unexpected checkpoint cohort or objective")
     elif replica_protocol:
-        arms = tuple(unique(p.get("arms"), "protocol.arms"))
         selectable = ALL_REPLICA_ARMS if steric_protocol else REPLICA_ARMS
-        require(all(arm in ARMS + selectable + FACTORIAL_ARMS for arm in arms) and any(arm in selectable for arm in arms),
+        require(all(arm in ARMS + selectable for arm in arms) and any(arm in selectable for arm in arms),
                 "replica protocol requires at least one declared replica arm")
-        require(any(arm in STERIC_ARMS + FACTORIAL_ARMS[2:] for arm in arms) == steric_protocol,
+        require(any(arm in STERIC_ARMS for arm in arms) == steric_protocol,
                 "steric protocol requires at least one declared steric arm")
         require(p.get("replica_bh") == REPLICA_CONFIG, "unsupported replica controller configuration")
         refinement = "floor_15_percent_of_total_joint_cap_hard_refinement" if steric_protocol else "none_search_only_smoke"
@@ -653,7 +657,6 @@ def validate_records(records):
         if steric_protocol:
             require(p.get("steric_exchange") == STERIC_CONFIG, "unsupported steric controller configuration")
     elif "arms" in p:
-        arms = tuple(unique(p.get("arms"), "protocol.arms"))
         require(all(arm in ARMS + CUSTOM_ARMS for arm in arms), "unsupported custom CPU search arm")
     require(isinstance(p.get("source_revision"), str) and p["source_revision"], "missing source revision")
     digest(p.get("harness_source_sha256"), "protocol.harness_source_sha256")
@@ -1099,7 +1102,7 @@ def aggregate(audit):
     paired = []
     index = {(u["complex"], u["seed"], u["budget_value"], u["strategy"]): u for u in unit_records}
     references = [(arm, ARMS[0]) for arm in arms if arm != ARMS[0]] if ARMS[0] in arms else []
-    for no_swap, swap in (REPLICA_ARMS, STERIC_ARMS, CSA_TRAJECTORY_ARMS):
+    for no_swap, swap in (REPLICA_ARMS, STERIC_ARMS, CSA_TRAJECTORY_ARMS, MULTI_EPOCH_ARMS):
         if no_swap in arms and swap in arms:
             references.append((swap, no_swap))
     h0, h1, s0, s1 = FACTORIAL_ARMS
@@ -1379,6 +1382,15 @@ def self_test():
                                              search_joint_evaluations=20, promotion_joint_evaluations=4)
                 records.append(run)
             return records + [self.rows[-1]]
+
+        def test_mixed_factorial_protocol_rejected(self):
+            for schema, companion in ((SCHEMA, ARMS[0]), (SCHEMA, MULTI_EPOCH_ARMS[0]),
+                                      (REPLICA_SCHEMA, REPLICA_ARMS[0]), (STERIC_SCHEMA, STERIC_ARMS[0])):
+                records = self.factorial_panel()
+                records[0].update(schema=schema, arms=[FACTORIAL_ARMS[0], companion])
+                with self.subTest(schema=schema, companion=companion):
+                    with self.assertRaisesRegex(ValueError, "factorial arms require a standalone panel"):
+                        validate_records(records)
 
         def test_factorial_generated_report(self):
             summary = aggregate(validate_records(self.factorial_panel()))

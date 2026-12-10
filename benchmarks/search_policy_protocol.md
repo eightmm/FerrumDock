@@ -264,8 +264,9 @@ the separate hard-MC continuation, fresh, energy-bank and CSA-bank experiment.
 ## CPU steric search × hard-bank restart factorial
 
 The experimental CPU benchmark crosses the exploration objective with the
-checkpoint restart policy. The four selectors require fixed evaluation
-budgets, including when combined with other supported arms.
+checkpoint restart policy. Run factorial arms as a standalone panel with
+fixed evaluation budgets. For the paired comparison, use all four selectors
+in the same `--arms` argument.
 
 | Cell | `--arms` selector | Exploration objective across ladder positions 0–3 | Restarts at the checkpoint |
 | --- | --- | --- | --- |
@@ -307,9 +308,9 @@ equal-work validation. Both output selections use
 `identity_scope=native_strategy_candidate_lineage` for factorial candidates
 because the common observer retains the controller's candidate IDs.
 
-The runner and analyzer retain the existing schema tags. Factorial rows
-receive the same validation in standalone and mixed panels, including the
-16-start cohort and the exact `reference_stage` work decomposition.
+The runner and analyzer retain the existing schema tags. The analyzer
+validates the 16-start cohort and the exact `reference_stage` work
+decomposition for factorial rows.
 Before reporting the four paired contrasts, the analyzer requires matching
 realized checkpoint evaluations within H0/H1 and within S0/S1 for each
 complex, seed, cap and repeat. Report achieved work alongside the
