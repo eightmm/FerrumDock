@@ -25,6 +25,7 @@ pub(super) fn atomic_number(element: Element) -> u8 {
         Element::N => 7,
         Element::O => 8,
         Element::F => 9,
+        Element::P => 15,
         Element::S => 16,
         Element::Cl => 17,
         Element::Br => 35,
@@ -69,6 +70,7 @@ fn ad_labels(graph: &Graph, profile: NativeProfile) -> Vec<AdAtomType> {
                 }
                 Element::S => AdAtomType::S,
                 Element::F => AdAtomType::F,
+                Element::P => AdAtomType::P,
                 Element::Cl => AdAtomType::Cl,
                 Element::Br => AdAtomType::Br,
                 Element::I => AdAtomType::I,

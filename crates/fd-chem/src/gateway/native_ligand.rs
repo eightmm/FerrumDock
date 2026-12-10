@@ -223,6 +223,15 @@ impl AtomValence {
         }
     }
 
+    /// Valence of a neutral phosphorus with a P=X bond (phosphate,
+    /// phosphonate, phosphine oxide); other phosphorus stays trivalent.
+    pub(crate) fn pentavalent(self) -> Self {
+        Self {
+            expected: 5,
+            ..self
+        }
+    }
+
     pub(crate) fn hydrogen_deficit(
         self,
         id: AtomId,
@@ -236,7 +245,7 @@ impl AtomValence {
                 && !(complete
                     && matches!(
                         self.element,
-                        Element::C | Element::N | Element::O | Element::S
+                        Element::C | Element::N | Element::O | Element::S | Element::P
                     )))
         {
             return Err(NativeLigandRejection::UnsatisfiedValence {
@@ -305,7 +314,14 @@ fn validate_source(
                 return Err(reject(bond.line, Reject::AromaticBond { first, second }));
             }
         };
-        if bond.stereo != BondStereo::None {
+        // 3D perception derives parity from coordinates, so wedge direction
+        // is redundant there; undefined ("either") marks stay rejected.
+        let admitted_stereo = match bond.stereo {
+            BondStereo::None => true,
+            BondStereo::Up | BondStereo::Down => policy == AdmissionPolicy::Perceive3d,
+            BondStereo::Either | BondStereo::CisTransEither => false,
+        };
+        if !admitted_stereo {
             return Err(reject(
                 bond.line,
                 Reject::BondStereo {
@@ -367,6 +383,8 @@ fn validate_source(
                 .map_err(|reason| reject(atom.line, reason))?;
             if sulfonyl {
                 valence = valence.hexavalent();
+            } else if atom.symbol == "P" && neighbors.iter().any(|n| n.order == 2) {
+                valence = valence.pentavalent();
             }
             let used = neighbors.iter().map(|neighbor| neighbor.order).sum();
             valence
@@ -460,6 +478,7 @@ pub(crate) fn atom_valence(
         "I" => (Element::I, 1),
         "O" => (Element::O, 2),
         "S" => (Element::S, 2),
+        "P" => (Element::P, 3),
         "N" => (Element::N, 3),
         "C" => (Element::C, 4),
         _ => {
