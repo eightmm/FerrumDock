@@ -28,6 +28,7 @@ mod pose;
 pub use pose::*;
 
 pub mod geometry_metric;
+pub mod result_schema;
 
 use std::fmt;
 use std::ops::{Add, Mul, Neg, Sub};
