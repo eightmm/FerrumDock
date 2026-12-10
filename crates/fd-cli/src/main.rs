@@ -13,6 +13,7 @@ mod inspect_input;
 mod json_min;
 mod manifest;
 mod minimize_cmd;
+mod native_prepare;
 mod prepare_input;
 mod receptor_sidechains;
 mod restraints_json;
@@ -57,6 +58,7 @@ USAGE:
   ferrumdock atom-types
   ferrumdock inspect-pdbqt PATH
   ferrumdock inspect-prepared PATH [--ferrum-identity]
+  ferrumdock prepare-ligand-native (--sdf PATH [--sdf-version v2000|v3000] [--2d] | --smiles TEXT) --out-dir DIR [--seed N] [--scoring vina|vinardo|ad4] [--hydrogens keep|complete] [--overwrite]
   ferrumdock inspect-input PATH [--format pdb|pdbqt|sdf|mmcif|xyz] [--policy strict|auto]
                         [--model N] [--chains A,B] [--json]
   ferrumdock score-complex --receptor PATH --ligand PATH [--mode direct|grid]
@@ -193,6 +195,7 @@ atom-types  List raw AD labels and explicit Vina XS parameters separately.
 inspect-pdbqt  Inspect atom records only; does not validate molecular topology.
 inspect-prepared  Import a .fdmol manifest with its PDBQT: validate the declared
             graph, torsion tree and provenance, and report assigned Vina XS types.
+prepare-ligand-native  Prepare a SMILES or SDF ligand and write PDBQT, .fdmol and preparation.json.
 score-complex  Score the identity pose (input coordinates) of a prepared receptor
             and ligand (.fdmol paths) under vina, vinardo, ad4, ferrum-s0, ferrum-s1 or ferrum-s2. Default mode is
             direct. --spacing applies to grid mode only (default 0.375). Default
@@ -301,6 +304,10 @@ fn print_help(command: Option<&str>) {
             print!("{}", receptor_sidechains::HELP);
             return;
         }
+        Some("prepare-ligand-native") => {
+            print!("{}", native_prepare::HELP);
+            return;
+        }
         Some("doctor") => {
             println!("ferrumdock doctor [--json] [--backend cpu|cuda] [--device-ordinal N] [--smoke]\nInspect visible CUDA devices without creating a context. --backend cpu skips discovery. --smoke runs a single pair on the selected visible ordinal (default 0).");
             return;
@@ -366,6 +373,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
             Ok(())
         }
         "conformers" => conformers::run(rest),
+        "prepare-ligand-native" => native_prepare::run(rest),
         "receptor-sidechains" => receptor_sidechains::run(rest),
         "status" => status(rest),
         "doctor" => doctor::run(rest),
@@ -481,6 +489,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
         "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ"
     );
     println!("External preparation adapter runner (prepare-input): available (no bundled adapter)");
+    println!("Native ligand preparation (prepare-ligand-native): SMILES and SDF to PDBQT and .fdmol; preparation report schema ferrumdock-native-ligand-preparation-v1");
     println!("Native preparation prototype (score-complex --native): restricted explicit-H GLY PDB and 3D SDF, CPU direct Vina/Vinardo");
     println!("Native prepared receptor side-chain members (receptor-sidechains): experimental CPU generation");
     println!("Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available");
@@ -1193,6 +1202,8 @@ fn cuda_energy_breakdown(
 }
 
 fn extract_ad4_sites(molecule: &PreparedMolecule, role: &str) -> Result<Vec<Ad4Site>, CliError> {
+    fd_chem::ad4::validate_prepared_charge_domain(molecule)
+        .map_err(|error| CliError::usage(format!("{role}: {error}")))?;
     let mut sites = Vec::with_capacity(molecule.atoms.len());
     for atom in &molecule.atoms {
         let atom_type = atom

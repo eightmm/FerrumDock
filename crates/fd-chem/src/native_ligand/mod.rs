@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub(crate) use graph::{Graph as NativeGraph, Hybrid, TopologyAtom};
+pub mod export;
 mod graph;
 mod hydrogens;
 mod scoring;
@@ -191,6 +192,7 @@ pub struct PreparedLigandSystem {
     root_atoms: Vec<usize>,
     torsions: TorsionCounts,
     bonded_exclusions: std::collections::BTreeMap<(usize, usize), u8>,
+    charge_model: PartialChargeModel,
     typing: scoring::Typing,
 }
 

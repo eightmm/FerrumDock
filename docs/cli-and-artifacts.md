@@ -24,6 +24,7 @@ candidate generation, parent selection and the search ledger.
 | `inspect-prepared PATH` | Imports an `fdmol-v1` manifest and its PDBQT, validating the declared graph, torsion tree and provenance. | Molecule and atom-map diagnostics with assigned XS types on stdout. |
 | `inspect-input PATH` | Inspects PDB, PDBQT, SDF (V2000/V3000), mmCIF (`_atom_site`) or single-frame XYZ. Applies the selected inspection policy where applicable. | Text or `--json` diagnostics on stdout. |
 | `prepare-input` | Runs an explicitly selected external adapter and validates its prepared output for the requested receptor or ligand role. | `molecule.fdmol` (`fdmol-v1`) and its referenced PDBQT in `--out-dir`. Text or `--json` provenance and cache key on stdout. |
+| `prepare-ligand-native` | Prepares one ligand in Rust from a supported 3D SDF record, 2D SDF record or SMILES string. | `ligand.fdmol` (`fdmol-v1`), `ligand.pdbqt` and `preparation.json` (`ferrumdock-native-ligand-preparation-v1`) in `--out-dir`. |
 | `score-complex` | Scores a prepared input pose. [`--native`](workstreams/29f-native-preparation-pipeline.md#c1-cpu-direct-prototype) exposes the narrow native chemistry prototype. Vina and Vinardo support direct and grid evaluation on CPU and CUDA. AD4 supports CPU direct, CPU grid (including imported AutoGrid maps), and CUDA direct. Experimental FerrumScore supports S0 on CPU and CUDA direct, and partial S1 on CPU direct with declared features. S2 adds CPU direct stacking, cation–π and halogen bonding with declared features and a supplied parameter file. | Score components and scoring metadata on stdout. |
 | `minimize` | Locally optimizes the input pose using Vina or Vinardo on CPU direct/grid or CUDA grid with opt00–opt03. CPU direct also supports AD4 and experimental FerrumScore S0/S1/S2 with opt00. | `poses.pdbqt`, `poses.sdf` and `manifest.json` (`fd-minimize-v1` for Vina/Vinardo or `fd-minimize-direct-v1` for AD4/FerrumScore) in a new run directory. |
 | `plan` | Validates a design-only docking configuration as a dry run. | Plan on stdout. |
@@ -377,6 +378,36 @@ channels, CUDA/PTX identity, and actual local joint evaluations. Initial
 and final device value-only evaluations appear separately from the solver
 cap. This experimental path requires CUDA and terminates with an error
 before artifact publication if the device or evaluation fails.
+
+#### Native ligand preparation
+
+`ferrumdock prepare-ligand-native` requires `--out-dir DIR` and one input.
+Use `--sdf PATH` for one 3D record, with `--sdf-version v2000|v3000` to
+override format detection. Use `--sdf PATH --2d` or `--smiles TEXT` to embed
+one conformer. `--seed N` controls embedding and defaults to 0. For 3D SDF,
+`--hydrogens keep` is the default and `--hydrogens complete` adds missing
+hydrogens within the supported valence rules. Use `--overwrite` to replace
+existing output files. The command validates the prepared ligand by reloading
+`ligand.fdmol` and its referenced `ligand.pdbqt`.
+[Native ligand scope](workstreams/29a-native-ligand-preparation.md),
+[Embedding scope](workstreams/29c-native-distance-geometry.md#native-library-implementation)
+
+The PDBQT export rounds each coordinate to three decimal places in Å and
+each partial charge to three decimal places in elementary charge units.
+Atom records follow torsion-tree traversal, starting with `ROOT` and
+continuing through nested `BRANCH` blocks. Serials are one-based indices in
+prepared atom order. Use serials to identify atoms across the artifacts.
+The `preparation.json` sidecar records the source kind and digest, preparation
+options, charge model, atom and torsion counts, native and written partial
+charge sums, and SHA-256 digests of both ligand files.
+
+`--scoring` selects `vina` (default), `vinardo` or `ad4`. Native AD4 export
+requires the validated `RdkitGasteiger12V1` charge domain and rejects
+`ApproximateSigmaV1` charges. Vina and Vinardo exports with approximate charges
+carry a charge-domain `REMARK` in the PDBQT bytes covered by the `fdmol-v1`
+input digest. AD4 scoring rejects such an input using the PDBQT marker, even
+when `preparation.json` is absent.
+[Partial-charge reference and AD4 scope](workstreams/29a-native-ligand-preparation.md#partial-charge-reference-and-ad4-scope)
 
 #### Prepared ligand conformers
 
