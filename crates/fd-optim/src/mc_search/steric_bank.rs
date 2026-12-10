@@ -7,6 +7,11 @@
 //! - `HardBank` (`H1`): all slots evaluate `λ = 1.0`; two slots restart fresh, two from the hard bank.
 //! - `StericFresh` (`S0`): slots evaluate `λ in [1.0, 0.8, 0.6, 0.4]` with 0 swaps; four hard slots restart fresh.
 //! - `StericBank` (`S1`): steric slots with 0 swaps; two hard slots restart fresh, two from the hard bank.
+//!
+//! The separate `steric-cooperative-v1` policy reuses S1 but spends up to half
+//! the hard-reference reserve at the checkpoint, feeding promoted soft poses
+//! into the common hard bank before restarting hard walkers. Historical T08
+//! cells keep their terminal-only promotion schedule.
 
 use super::replica::{reference_reserve_v2, SLOTS, WIDTH};
 use super::{
@@ -25,6 +30,9 @@ const BANK_CUTOFF_ANGSTROM: f64 = 2.0;
 const SOFT_EPOCH_INTERVAL: usize = 8;
 const RECIPIENT_SLOTS: [usize; 4] = [0, 4, 8, 12];
 const CHECKPOINT_FRESH_DOMAIN: u64 = u64::from_be_bytes(*b"CHKFRSH1");
+
+/// Fixed, opt-in CPU reference policy; no replica swaps or adaptive lambdas.
+pub const STERIC_COOPERATIVE_V1: &str = "steric-cooperative-v1";
 
 /// Experimental cell in the 2×2 steric-search × hard-bank factorial (#126).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +66,10 @@ impl StericBankCell {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StericBankDiagnostics {
     pub cell: StericBankCell,
+    /// True only for the separate cooperative policy, never the four T08 cells.
+    pub cooperative: bool,
+    pub checkpoint_promotion_work: LocalOptWork,
+    pub checkpoint_soft_promotions_qualified: usize,
     pub checkpoint_evals: usize,
     pub bank_size_at_checkpoint: usize,
     pub bank_restarts_applied: usize,
@@ -261,6 +273,53 @@ pub fn run_steric_bank_factorial_with_observer(
     observe_hard: &dyn Fn(&CandidatePose),
     cancel: Option<&AtomicBool>,
 ) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
+    run_steric_bank_policy(
+        evaluators,
+        promotion,
+        search,
+        cell,
+        geometry_valid,
+        observe_hard,
+        cancel,
+        false,
+    )
+}
+
+/// Run the selected two-epoch cooperative steric search with the existing
+/// 16-slot CPU controller. Evaluator order is [1.0, 0.8, 0.6, 0.4]; promotion
+/// must use the same hard objective and geometry as evaluator zero.
+/// The total evaluation cap is shared by exploration and all promotions.
+/// This reference API does not imply CUDA-resident support.
+pub fn run_steric_cooperative(
+    evaluators: [&dyn PoseSearchEvaluator; WIDTH],
+    promotion: &dyn PoseSearchEvaluator,
+    search: &SearchConfig,
+    geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
+    run_steric_bank_policy(
+        evaluators,
+        promotion,
+        search,
+        StericBankCell::StericBank,
+        geometry_valid,
+        &|_| {},
+        cancel,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_steric_bank_policy(
+    evaluators: [&dyn PoseSearchEvaluator; WIDTH],
+    promotion: &dyn PoseSearchEvaluator,
+    search: &SearchConfig,
+    cell: StericBankCell,
+    geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    observe_hard: &dyn Fn(&CandidatePose),
+    cancel: Option<&AtomicBool>,
+    cooperative: bool,
+) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
     let fail_early = |err: SearchError| CountedBatchSearchError {
         error: err,
         task_work: vec![LocalOptWork::default()],
@@ -308,6 +367,9 @@ pub fn run_steric_bank_factorial_with_observer(
 
     let mut diag = StericBankDiagnostics {
         cell,
+        cooperative,
+        checkpoint_promotion_work: LocalOptWork::default(),
+        checkpoint_soft_promotions_qualified: 0,
         checkpoint_evals: 0,
         bank_size_at_checkpoint: 0,
         bank_restarts_applied: 0,
@@ -676,7 +738,7 @@ fn run_factorial_inner(
                         update_best_pose(best, &cand);
                         observe_hard(&cand);
                         hard_archive.push(cand.clone());
-                        if prefix_phase {
+                        if prefix_phase || diag.cooperative {
                             hard_bank.offer(cand.clone(), BANK_CUTOFF_ANGSTROM)?;
                         }
                     } else if !cell.is_steric() {
@@ -744,6 +806,31 @@ fn run_factorial_inner(
     )?;
 
     diag.checkpoint_evals = diag.search_work.joint_evaluations;
+    if diag.cooperative && !acct.cancelled && !is_cancelled() {
+        // Use part of the already reserved hard budget, not extra work.
+        // Unspent checkpoint reserve rolls into terminal promotion.
+        let checkpoint_budget = diag.promotion_budget / 2;
+        promote_pending(
+            &mut soft_pending,
+            promotion,
+            search,
+            cell,
+            checkpoint_budget,
+            heavy,
+            geometry_valid,
+            observe_hard,
+            outstanding,
+            &is_cancelled,
+            diag,
+            acct,
+            &mut next_id,
+            &mut best,
+            &mut hard_archive,
+            Some(&mut hard_bank),
+        )?;
+        diag.checkpoint_promotion_work = diag.promotion_work;
+        diag.checkpoint_soft_promotions_qualified = diag.soft_promotions_qualified;
+    }
     diag.bank_size_at_checkpoint = hard_bank.len();
 
     // Stage 2b: Checkpoint intervention on RECIPIENT_SLOTS ([0, 4, 8, 12]).
@@ -770,7 +857,7 @@ fn run_factorial_inner(
                 acct.cancelled = true;
                 break;
             }
-            if !slots[slot].initialized {
+            if !slots[slot].initialized || (diag.cooperative && slots[slot].remaining_suffix == 0) {
                 continue;
             }
             // In H1/S1, slots index 0 and 1 (slots 0, 4) restart fresh; indices 2 and 3 (slots 8, 12) use bank.
@@ -865,63 +952,30 @@ fn run_factorial_inner(
     } else {
         &mut hard_refine_pending
     };
-    for q in queues.iter_mut() {
-        q.sort_by(|a, b| b.cmp_energy(a));
-    }
-    let mut rem_promo = diag.promotion_budget;
-    while rem_promo > 0 && !acct.cancelled && !is_cancelled() {
-        let mut any = false;
-        for (slot, q) in queues.iter_mut().enumerate() {
-            if rem_promo == 0 || acct.cancelled || is_cancelled() {
-                if is_cancelled() {
-                    acct.cancelled = true;
-                }
-                break;
-            }
-            let Some(src) = q.pop() else {
-                continue;
-            };
-            any = true;
-            let budget = rem_promo.min(search.local_opt.max_evaluations);
-            diag.soft_promotions_attempted += usize::from(cell.is_steric());
-            let (receipt, spent, denied) = optimize_slot(
-                promotion,
-                &src.pose,
-                &search.local_opt,
-                budget,
-                &mut diag.promotion_work,
-                outstanding,
-                &is_cancelled,
-            )?;
-            rem_promo -= spent;
-            if denied {
-                acct.cancelled = true;
-                break;
-            }
-            let Ok(outcome) = receipt.result else {
-                continue;
-            };
-            acct.total_local_iterations += outcome.iterations;
-            let cid = next_id;
-            next_id += 1;
-            let Some(cand) =
-                outcome_to_candidate(outcome, slot, src.proposal_index, cid, heavy, search)
-            else {
-                continue;
-            };
-            if cand.feasible && geometry_valid(&cand) {
-                if cell.is_steric() {
-                    diag.soft_promotions_qualified += 1;
-                }
-                update_best_pose(&mut best, &cand);
-                observe_hard(&cand);
-                hard_archive.push(cand);
-            }
-        }
-        if !any {
-            break;
-        }
-    }
+    let spent_promotion = diag.promotion_work.checked_total().ok_or(
+        SearchError::EvaluatorMismatch("promotion work overflow"),
+    )?;
+    let terminal_budget = diag.promotion_budget.checked_sub(spent_promotion).ok_or(
+        SearchError::EvaluatorMismatch("promotion work exceeded reserve"),
+    )?;
+    promote_pending(
+        queues,
+        promotion,
+        search,
+        cell,
+        terminal_budget,
+        heavy,
+        geometry_valid,
+        observe_hard,
+        outstanding,
+        &is_cancelled,
+        diag,
+        acct,
+        &mut next_id,
+        &mut best,
+        &mut hard_archive,
+        None,
+    )?;
 
     let final_cfg = ClusteringConfig {
         rmsd_cutoff: search.archive_rmsd_cutoff,
@@ -950,6 +1004,93 @@ fn run_factorial_inner(
         stop_reason,
         accounting: acct.clone(),
     })
+}
+
+/// Promote soft candidates under the hard objective. Queue ordering is local to
+/// each slot (never compare different lambdas); round-robin slots avoid giving
+/// all reserve to one potential. Optional bank admission happens only after the
+/// same geometry and feasibility gate as hard output.
+#[allow(clippy::too_many_arguments)]
+fn promote_pending(
+    queues: &mut [Vec<QueuedSoftPose>; SLOTS],
+    promotion: &dyn PoseSearchEvaluator,
+    search: &SearchConfig,
+    cell: StericBankCell,
+    budget: usize,
+    heavy: &[usize],
+    geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    observe_hard: &dyn Fn(&CandidatePose),
+    outstanding: &mut OutstandingSolve,
+    is_cancelled: &dyn Fn() -> bool,
+    diag: &mut StericBankDiagnostics,
+    acct: &mut SearchAccounting,
+    next_id: &mut u64,
+    best: &mut Option<CandidatePose>,
+    hard_archive: &mut Vec<CandidatePose>,
+    mut bank: Option<&mut CsaBank>,
+) -> Result<(), SearchError> {
+    for q in queues.iter_mut() {
+        q.sort_by(|a, b| b.cmp_energy(a));
+    }
+    let mut rem_promo = budget;
+    while rem_promo > 0 && !acct.cancelled && !is_cancelled() {
+        let mut any = false;
+        for (slot, q) in queues.iter_mut().enumerate() {
+            if rem_promo == 0 || acct.cancelled || is_cancelled() {
+                if is_cancelled() {
+                    acct.cancelled = true;
+                }
+                break;
+            }
+            let Some(src) = q.pop() else {
+                continue;
+            };
+            any = true;
+            let budget = rem_promo.min(search.local_opt.max_evaluations);
+            diag.soft_promotions_attempted += usize::from(cell.is_steric());
+            let (receipt, spent, denied) = optimize_slot(
+                promotion,
+                &src.pose,
+                &search.local_opt,
+                budget,
+                &mut diag.promotion_work,
+                outstanding,
+                is_cancelled,
+            )?;
+            rem_promo -= spent;
+            if denied {
+                acct.cancelled = true;
+                break;
+            }
+            let Ok(outcome) = receipt.result else {
+                continue;
+            };
+            acct.total_local_iterations += outcome.iterations;
+            let cid = *next_id;
+            *next_id += 1;
+            let Some(cand) =
+                outcome_to_candidate(outcome, slot, src.proposal_index, cid, heavy, search)
+            else {
+                continue;
+            };
+            if cand.feasible && geometry_valid(&cand) {
+                if cell.is_steric() {
+                    diag.soft_promotions_qualified += 1;
+                }
+                update_best_pose(best, &cand);
+                observe_hard(&cand);
+                if let Some(bank) = bank.as_deref_mut() {
+                    bank.offer(cand.clone(), BANK_CUTOFF_ANGSTROM)?;
+                }
+                hard_archive.push(cand);
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1288,6 +1429,81 @@ mod tests {
         assert_eq!(diag.bank_underfill, 2);
         assert_eq!(diag.fresh_restarts_applied, 4);
         assert!(res.result.candidates.is_empty());
+    }
+
+    #[test]
+    fn cooperative_promotes_before_restart_and_charges_same_reserve() {
+        let evals = REPLICA_LAMBDAS_V2.map(|lambda| LambdaWellsEval {
+            lambda,
+            emit_invalid_soft_bait: true,
+        });
+        let handles: [&dyn PoseSearchEvaluator; WIDTH] =
+            [&evals[0], &evals[1], &evals[2], &evals[3]];
+        let search = base_search(42, 4096);
+        // Only promoted soft-slot candidates may qualify. The original
+        // hard-only prefix cannot seed the bank under this test predicate.
+        let geometry = |c: &CandidatePose| c.chain_id % WIDTH != 0;
+        let (legacy, old) = run_steric_bank_factorial(
+            handles,
+            &evals[0],
+            &search,
+            StericBankCell::StericBank,
+            &geometry,
+            None,
+        )
+        .unwrap();
+        assert!(!old.cooperative);
+        assert_eq!(old.checkpoint_promotion_work, LocalOptWork::default());
+        assert_eq!(old.bank_size_at_checkpoint, 0);
+        assert_eq!(old.bank_restarts_applied, 0);
+
+        let run = || run_steric_cooperative(handles, &evals[0], &search, &geometry, None);
+        let (result, diag) = run().unwrap();
+        let (replayed, replay_diag) = run().unwrap();
+        assert!(diag.cooperative);
+        assert!(diag.checkpoint_promotion_work.joint_evaluations > 0);
+        assert!(diag.checkpoint_soft_promotions_qualified > 0);
+        assert!(diag.bank_size_at_checkpoint > 0);
+        assert!(diag.bank_restarts_applied > 0);
+        assert_eq!(diag.exchange_attempts, 0);
+        assert_eq!(diag.exchange_accepts, 0);
+        assert_eq!(diag.promotion_budget, old.promotion_budget);
+        assert!(diag.checkpoint_promotion_work.checked_total().unwrap() <= diag.promotion_budget / 2);
+        assert!(diag.promotion_work.checked_total().unwrap() <= diag.promotion_budget);
+        assert_eq!(
+            result.work.checked_total().unwrap(),
+            diag.search_work.checked_total().unwrap() + diag.promotion_work.checked_total().unwrap()
+        );
+        assert!(result.work.checked_total().unwrap() <= 4096);
+        assert!(legacy.work.checked_total().unwrap() <= 4096);
+        assert_eq!(result.result, replayed.result);
+        assert_eq!(result.work, replayed.work);
+        assert_eq!(diag, replay_diag);
+        assert!(!result.result.candidates.is_empty());
+        for candidate in &result.result.candidates {
+            let hard = evals[0].evaluate_pose(&candidate.pose).unwrap();
+            assert!((hard.energy.search_objective - candidate.energy.search_objective).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn cooperative_rejects_failed_hard_geometry_and_never_restarts_from_soft_energy() {
+        let evals = REPLICA_LAMBDAS_V2.map(|lambda| LambdaWellsEval {
+            lambda,
+            emit_invalid_soft_bait: true,
+        });
+        let handles: [&dyn PoseSearchEvaluator; WIDTH] =
+            [&evals[0], &evals[1], &evals[2], &evals[3]];
+        let (result, diag) =
+            run_steric_cooperative(handles, &evals[0], &base_search(77, 4096), &|_| false, None)
+                .unwrap();
+        assert!(diag.checkpoint_promotion_work.joint_evaluations > 0);
+        assert_eq!(diag.checkpoint_soft_promotions_qualified, 0);
+        assert_eq!(diag.soft_promotions_qualified, 0);
+        assert_eq!(diag.bank_size_at_checkpoint, 0);
+        assert_eq!(diag.bank_restarts_applied, 0);
+        assert!(result.result.candidates.is_empty());
+        assert!(result.result.best_search_pose.is_none());
     }
 
     #[test]
