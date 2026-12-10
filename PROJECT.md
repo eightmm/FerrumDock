@@ -28,6 +28,13 @@ snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan
   natively, hypervalent sulfonyl (`CS(=O)(=O)N`) is rejected natively, `--scoring ad4` restricts to
   `RdkitGasteiger12V1`, and unspecified `C=N` imine stereo (`NC(=N)c1ccccc1`) fails closed in both pipelines.
   [WS29-G live audit](docs/ws29g-conformance-audit-2026-12-10.md)
+- **Native receptor preparation (`WS29-D`, `fd_chem::native_receptor` + `prepare-receptor-native`):**
+  Pure-Rust Gasteiger-Marsili standard-protein receptor preparation (20 canonical amino acids,
+  `HID`/`HIE`/`HIP`, `CYX` disulfides via `SSBOND`, `ASH`/`GLH`/`LYN`/`ARN`, charged or `neutral-n` termini,
+  united-atom nonpolar H merging, AD4 + XS typing, `#![forbid(unsafe_code)]`, zero AmberTools/`ff14sb` data).
+  Live parity check against `RDKit 2026.9.3` + `Meeko 0.8.0` across `3PTB`, `10GS`, `1HSG`, `1STP` (`8,935` atoms)
+  matched `100%` on atom counts and AD4/XS types (`0` mismatches), matched internal residue charges within
+  `<= 0.004 e` (`<= 0.021 e` at termini), and reproduced `score-complex --scoring vina` to 12 decimal places.
 - **T15 wide CUDA resident-MC policy (`#181`, `#182`) and multi-GPU scaling (`#177`):**
   Single-GPU qualification on NVIDIA RTX PRO 6000 Blackwell passed (`fd-cuda` `122`, `dock_real_pdb` `11/11`,
   `screen_cli` `9/9`, `fd009_optimizer_bench` `3/3`). T03 CPU 360-run study (`393,216` evaluation cap) showed

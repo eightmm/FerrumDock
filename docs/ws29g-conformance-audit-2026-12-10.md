@@ -52,3 +52,22 @@ On the shared 3D geometry of `butanol.sdf`:
 4. **Remaining functional-group / scope gaps:**
    - **Hypervalent sulfonyl (`CS(=O)(=O)N`):** rejected natively (`unsupported cumulated or exocyclic aromatic multiple bond`), accepted by Meeko (`S/S_P`).
    - **Macrocycles & unassigned imine E/Z:** Fail closed intentionally; unspecified `NC(=N)c1ccccc1` fails closed in both pipelines.
+
+---
+
+## 4. Native Receptor Parity vs Meeko 0.8.0 (`WS29-D`, `prepare-receptor-native`)
+
+Compared `ferrumdock prepare-receptor-native --termini neutral-n --drop-hetero` (`GasteigerMarsili12V1`, self-contained Apache-2.0 templates, zero AmberTools/`ff14sb`) against `tools/prepare_input.py` (`RDKit 2026.9.3` + `Meeko 0.8.0`) on four pinned panel PDB structures (`data/local/panel_v1/raw/{3PTB,10GS,1HSG,1STP}.pdb`), scoring each complex against its pinned `fixtures/pdb_complexes/<id>/ligand.fdmol`:
+
+| PDB (Chains) | Atoms (Nat / Mk) | Only Nat / Mk | AD4 Type Mismatches | Max `\|Δq\|` (e) | Internal Non-terminal Max `\|Δq\|` (e) | Vina `intermolecular` (Nat vs Mk, kcal/mol) | AD4 `intermolecular_ad4_kcal_mol` (Nat vs Mk) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `3PTB` (`A`, 6 S-S) | `2009` / `2009` | `0` / `0` | `0` | `0.0200` (N-term `ILE16 N`) | `0.0040` (`HIS91 C`) | `-6.145862639771` vs `-6.145862639771` | `-4.523956` vs `-4.513811` |
+| `10GS` (`AB`) | `3972` / `3972` | `0` / `0` | `0` | `0.0210` (N-term `PRO2 N`) | `<= 0.004` | `-12.330716355712` vs `-12.330716355712` | `-7.962915` vs `+476.114072` (`SER A 65 HG` H-angle clash at `0.742 A` in Mk) |
+| `1HSG` (`AB`) | `1842` / `1842` | `0` / `0` | `0` | `0.0210` (N-term `PRO1 N`) | `<= 0.004` | `-19.281465318939` vs `-19.281465318939` | `-11.953528` vs `-11.968869` |
+| `1STP` (`A`) | `1112` / `1112` | `0` / `0` | `0` | `0.0200` (C-term `VAL133 C`) | `0.0030` (`LEU124 N`) | `-8.697871836916` vs `-8.697871836916` | `-5.930312` vs `-4.647653` |
+
+### Key receptor parity conclusions
+1. **Zero missing/extra atoms and zero AD4/XS typing mismatches** across all `8,935` receptor atoms in the four multi-chain / disulfide-containing proteins (`only_nat = 0`, `only_mk = 0`, `ad_type_mismatches = 0`).
+2. **Exact Vina single-point energy parity** to 12 decimal places on all four crystal complexes (`score-complex --scoring vina`).
+3. **Sub-0.005 e internal partial-charge parity** across canonical amino acids (including symmetric carboxylate `-0.5/-0.5`, 3-nitrogen guanidinium `+1/3` seeding, and planar conjugated phenolic `TYR OH`); residual `0.020–0.021 e` differences are confined to polymer termini due to intentional explicit C-terminal carboxylate vs uncapped truncation policy.
+4. **AD4 close-contact note:** Fixed-geometry polar-H (`-OH`, `-SH`) placement angle without crystallographic H-bond optimization can differ near tight pocket contacts (e.g. `10GS` `SER A 65 HG`, `1STP`), shifting static AD4 pair energies while leaving Vina heavy-atom scoring unaffected.
