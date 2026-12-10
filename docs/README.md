@@ -60,6 +60,7 @@ checklist records the measured hardware and software boundaries.
 | --- | --- |
 | [Implementation plan](implementation-plan.md) | Milestone order and coarse implementation status |
 | [Implementation backlog](implementation-backlog.md) | Canonical detailed task IDs, dependencies, status and acceptance evidence |
+| [WS29-G live conformance audit, 2026-12-10](ws29g-conformance-audit-2026-12-10.md) | Live 11-molecule `prepare-ligand-native` vs pinned RDKit `2026.9.3` / Meeko `0.8.0` parity and gap audit |
 | [Draft PR status, 2026-12-09](draft-pr-status-2026-12-09.md) | Merged coverage, branch applicability and owner decisions for the open drafts |
 | [Project charter](../PROJECT.md) | Current integration baseline and execution roadmap |
 | [Decisions](decisions.md) | Founding scope and accepted direction |
