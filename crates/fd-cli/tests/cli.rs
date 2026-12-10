@@ -338,7 +338,7 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "Raw input gateway inspection (inspect-input): available",
         "Receptor-cached streaming screening CLI (screen): available",
         "CUDA hardware probed by status: false",
-        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 docking and screening; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)",
+        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)",
         "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ",
         "Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available",
         "Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available",
@@ -1875,7 +1875,7 @@ fn score_complex_ad4_direct_and_grid_on_3ptb() {
 }
 
 #[test]
-fn score_complex_ad4_rejects_unknown_type_and_dock_still_rejects_ad4() {
+fn score_complex_ad4_rejects_unknown_type_and_unsupported_ad4_search_modes() {
     let dir = scratch("ad4-unknown-type");
     let manifest_path = dir.join("si_ligand.fdmol");
     let pdbqt_path = dir.join("one_torsion_ligand.pdbqt");
@@ -1952,7 +1952,7 @@ fn score_complex_ad4_rejects_unknown_type_and_dock_still_rejects_ad4() {
     assert!(overlap.stdout.is_empty());
     assert!(String::from_utf8_lossy(&overlap.stderr).contains("coincident atom centers"));
 
-    // dock and screen must continue rejecting --scoring ad4 with exit 2.
+    // AD4 dock is single-seed grid MC only; multi-seed and screen reject with exit 2.
     let dock_ad4 = run(&[
         "dock",
         "--receptor",
@@ -1967,6 +1967,8 @@ fn score_complex_ad4_rejects_unknown_type_and_dock_still_rejects_ad4() {
         dir.join("out").to_str().unwrap(),
         "--scoring",
         "ad4",
+        "--seeds",
+        "1,2",
     ]);
     assert_eq!(dock_ad4.status.code(), Some(2));
     assert!(dock_ad4.stdout.is_empty());

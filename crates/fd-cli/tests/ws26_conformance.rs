@@ -1555,7 +1555,7 @@ fn screen_width_preserves_task_identity_scores_and_effort() {
 
 fn cuda_rejections(dir: &Path) {
     let out = dir.join("reject");
-    for profile in ["ad4", "ferrum-s1", "ferrum-s2"] {
+    for profile in ["ferrum-s1", "ferrum-s2"] {
         let msg = dock(2, &out, "cuda", "42", false, &["--scoring", profile]);
         assert!(
             msg.contains(profile) && msg.contains("unsupported --backend cuda"),
@@ -1660,6 +1660,14 @@ fn advertised_capabilities_match_dispatch() {
             .count(),
         usize::from(capability.implemented)
     );
+    let ad4_dock_row = "dock cuda grid — ad4 (single-seed host MC with opt00)";
+    assert_eq!(
+        status
+            .lines()
+            .filter(|line| line.trim() == ad4_dock_row)
+            .count(),
+        usize::from(capability.implemented)
+    );
     let ad4_minimize_row = "minimize cuda grid — vina, vinardo, ad4";
     assert_eq!(
         status
@@ -1681,7 +1689,7 @@ fn advertised_capabilities_match_dispatch() {
             words.as_slice(),
             ["minimize" | "dock" | "screen" | "ensemble", "cuda", ..]
                 | ["research", "api", "cuda", ..]
-        ) && ![s0_dock_row, ad4_minimize_row].contains(&line.trim())
+        ) && ![s0_dock_row, ad4_dock_row, ad4_minimize_row].contains(&line.trim())
         {
             assert!(
                 !lower.contains("ad4") && !lower.contains("ferrum"),

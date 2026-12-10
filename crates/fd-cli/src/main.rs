@@ -107,6 +107,8 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   [--refine-scoring ferrum-s0|ferrum-s1|ferrum-s2] [--ferrum-features PATH]
                   [--ferrum-s2-parameters PATH]
                   [--restraints-json PATH] [--init-sampler random|halton] [--overwrite]
+  ferrumdock dock --scoring ad4 [--backend cpu|cuda] --receptor PATH --ligand PATH (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir NEW_DIR [--reference-ligand PATH]
+                  (single-seed grid MC with opt00; no multi-seed, pocket-set, ensemble, resident or lga/csa)
   ferrumdock dock --backend cuda --scoring ferrum-s0 --receptor PATH --ligand PATH
                   (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir PATH
                   [--seed N] [--device-ordinal N]
@@ -540,7 +542,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
     println!("Project license (D-015): {}", env!("CARGO_PKG_LICENSE"));
     println!(
-        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 docking and screening; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)"
+        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)"
     );
     println!(
         "Analytic pair potential (not upstream spline tables); full Vina/GNINA parity not claimed"

@@ -1,0 +1,295 @@
+//! `dock --scoring ad4`: single-seed host MC with opt00 on the CPU FP64 grid
+//! and the CUDA analytic grid, always replayed on the CPU FP64 grid.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/pdb_complexes/3ptb")
+        .join(name)
+}
+
+fn scratch(case: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("fd-ad4-dock-{}-{case}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
+fn dock_with(ligand: &Path, out: &Path, backend: &str, extra: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+        .args(["dock", "--scoring", "ad4", "--backend", backend])
+        .arg("--receptor")
+        .arg(fixture("receptor.fdmol"))
+        .arg("--ligand")
+        .arg(ligand)
+        .arg("--box-json")
+        .arg(fixture("box.json"))
+        .arg("--out-dir")
+        .arg(out)
+        .args([
+            "--exhaustiveness",
+            "2",
+            "--mc-steps",
+            "3",
+            "--local-evals",
+            "32",
+            "--num-modes",
+            "3",
+            "--seed",
+            "7",
+            "--spacing",
+            "0.5",
+        ])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+fn dock(out: &Path, backend: &str, extra: &[&str]) -> Output {
+    dock_with(&fixture("ligand.fdmol"), out, backend, extra)
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn score_rows(out: &Path) -> Vec<Vec<String>> {
+    fs::read_to_string(out.join("scores.tsv"))
+        .unwrap()
+        .lines()
+        .skip(1)
+        .map(|line| line.split('\t').map(str::to_owned).collect())
+        .collect()
+}
+
+#[test]
+fn cpu_dock_publishes_finite_ad4_poses_and_manifest() {
+    let out = scratch("cpu");
+    let result = dock(
+        &out,
+        "cpu",
+        &[
+            "--reference-ligand",
+            fixture("ligand.fdmol").to_str().unwrap(),
+        ],
+    );
+    assert!(result.status.success(), "{}", stderr(&result));
+    let manifest = fs::read_to_string(out.join("manifest.json")).unwrap();
+    for fragment in [
+        r#""schema_version": "fd-ad4-dock-v1""#,
+        r#""backend": "cpu""#,
+        r#""mode": "grid""#,
+        r#""optimizer": "opt00""#,
+        r#""seed": 7"#,
+        r#""reference_ligand": true"#,
+        r#""cuda_execution": null"#,
+        r#""timing_ms""#,
+        r#""stop_reason": "Completed""#,
+    ] {
+        assert!(
+            manifest.contains(fragment),
+            "missing {fragment}\n{manifest}"
+        );
+    }
+    let rows = score_rows(&out);
+    assert!((1..=3).contains(&rows.len()));
+    for row in &rows {
+        let reported: f64 = row[4].parse().unwrap();
+        let inter: f64 = row[5].parse().unwrap();
+        let torsional: f64 = row[7].parse().unwrap();
+        assert!(reported.is_finite());
+        assert!((reported - (inter + torsional)).abs() < 1e-9);
+        assert!(row.last().unwrap().parse::<f64>().unwrap().is_finite());
+        // The CPU search objective and its FP64 replay are the same evaluator.
+        assert_eq!(row[9], row[10]);
+    }
+    let pdbqt = fs::read_to_string(out.join("poses.pdbqt")).unwrap();
+    assert_eq!(
+        pdbqt.lines().filter(|l| l.starts_with("MODEL ")).count(),
+        rows.len()
+    );
+    assert!(pdbqt.contains("PROFILE=ad4"));
+    assert_eq!(
+        fs::read_to_string(out.join("poses.sdf"))
+            .unwrap()
+            .matches("$$$$")
+            .count(),
+        rows.len()
+    );
+    // The same seed reproduces the same ranked scores.
+    let again = scratch("cpu-again");
+    assert!(dock(&again, "cpu", &[]).status.success());
+    let strip = |dir: &Path| -> Vec<String> {
+        score_rows(dir)
+            .into_iter()
+            .map(|r| r[..11].join("\t"))
+            .collect()
+    };
+    assert_eq!(strip(&out), strip(&again));
+    fs::remove_dir_all(out).unwrap();
+    fs::remove_dir_all(again).unwrap();
+}
+
+#[test]
+fn unsupported_ad4_combinations_fail_before_creating_output() {
+    for (case, extra, message) in [
+        (
+            "seeds",
+            &["--seeds", "1,2"][..],
+            "'--seeds' is not supported",
+        ),
+        (
+            "num-seeds",
+            &["--num-seeds", "2"][..],
+            "'--num-seeds' is not supported",
+        ),
+        (
+            "pockets",
+            &["--pocket-set", "pockets.json"][..],
+            "'--pocket-set' is not supported",
+        ),
+        (
+            "sidechains",
+            &["--receptor-sidechains", "x.json"][..],
+            "'--receptor-sidechains' is not supported",
+        ),
+        (
+            "ensemble",
+            &["--ligand-ensemble", "x.json"][..],
+            "'--ligand-ensemble' is not supported",
+        ),
+        (
+            "resident-mc",
+            &["--resident-mc"][..],
+            "'--resident-mc' is not supported",
+        ),
+        (
+            "resident-csa",
+            &["--resident-csa"][..],
+            "'--resident-csa' is not supported",
+        ),
+        (
+            "lga",
+            &["--search-strategy", "lga"][..],
+            "--search-strategy mc",
+        ),
+        (
+            "csa",
+            &["--search-strategy", "csa"][..],
+            "--search-strategy mc",
+        ),
+        (
+            "optimizer",
+            &["--optimizer", "opt01"][..],
+            "--optimizer opt00",
+        ),
+        (
+            "refine",
+            &["--refine-direct", "rescore"][..],
+            "'--refine-direct' is not supported",
+        ),
+    ] {
+        for backend in ["cpu", "cuda"] {
+            let out = scratch(case);
+            let result = dock(&out, backend, extra);
+            assert_eq!(
+                result.status.code(),
+                Some(2),
+                "{case}/{backend}: {}",
+                stderr(&result)
+            );
+            assert!(
+                stderr(&result).contains(message),
+                "{case}/{backend}: {}",
+                stderr(&result)
+            );
+            assert!(!out.exists(), "{case}/{backend}");
+        }
+    }
+}
+
+#[test]
+fn explicit_cuda_never_falls_back_to_cpu() {
+    let out = scratch("device");
+    let result = dock(&out, "cuda", &["--device-ordinal", "2147483647"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        stderr(&result).contains("CPU fallback is disabled"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn approximate_charge_ligand_is_rejected_before_search() {
+    let prepared = scratch("approximate-ligand");
+    let result = Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+        .env_clear()
+        .args([
+            "prepare-ligand-native",
+            "--smiles",
+            "Nc1ccc(S(N)(=O)=O)cc1",
+            "--scoring",
+            "vina",
+            "--out-dir",
+        ])
+        .arg(&prepared)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stderr(&result));
+    let out = scratch("approximate");
+    let result = dock_with(&prepared.join("ligand.fdmol"), &out, "cpu", &[]);
+    assert_eq!(result.status.code(), Some(2), "{}", stderr(&result));
+    assert!(
+        stderr(&result)
+            .contains("AD4 scoring does not support approximate-sigma-v1 ligand charges"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(!out.exists());
+    fs::remove_dir_all(prepared).unwrap();
+}
+
+#[test]
+#[ignore = "requires a live NVIDIA GPU and bundled Rust PTX"]
+fn live_cuda_dock_matches_cpu_fp64_replay() {
+    let out = scratch("cuda");
+    let result = dock(&out, "cuda", &[]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    let manifest = fs::read_to_string(out.join("manifest.json")).unwrap();
+    for fragment in [
+        r#""backend": "cuda""#,
+        r#""search_precision": "fp32""#,
+        r#""replay_precision": "fp64""#,
+        r#""grid_source": "native-analytic""#,
+        r#""execution": "host-mc-device-opt00""#,
+    ] {
+        assert!(
+            manifest.contains(fragment),
+            "missing {fragment}\n{manifest}"
+        );
+    }
+    let rows = score_rows(&out);
+    assert!(!rows.is_empty());
+    for row in &rows {
+        let replay: f64 = row[9].parse().unwrap();
+        let device: f64 = row[10].parse().unwrap();
+        assert!(replay.is_finite() && device.is_finite());
+        assert!(
+            (replay - device).abs() <= 5e-2 + 1e-2 * replay.abs(),
+            "CPU FP64 replay {replay} vs CUDA {device}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(out.join("poses.pdbqt"))
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("MODEL "))
+            .count(),
+        rows.len()
+    );
+    fs::remove_dir_all(out).unwrap();
+}
