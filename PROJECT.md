@@ -1,6 +1,6 @@
 # FerrumDock project charter and execution roadmap
 
-Updated 2026-12-09 against merged `main` at `ec9189d`. FerrumDock remains
+Updated 2026-12-10 against merged `main` (`1b3a029`, PRs `#162`–`#184`). FerrumDock remains
 experimental for prepared-input CPU and NVIDIA CUDA docking and screening.
 The December 3 CPU/CUDA verification below describes the earlier `53b663e`
 baseline. Wave O17 made Rust-authored bundled PTX the sole kernel backend, and
@@ -12,6 +12,42 @@ solvers and bounded ensemble workers.
 Read the repository rules and check the current revision before using this
 snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan.md),
 [Detailed backlog](docs/implementation-backlog.md), [Decision register](docs/open-decisions.md)
+
+## Verified state — 2026-12-10
+
+- **Native ligand preparation (`#162`, `#167`, `#169`, `#180`, `#184`) and WS29-G conformance audit:**
+  Pure-Rust 3D SDF preparation (`fd_chem::native_ligand`), SMILES/2D distance-geometry embedding
+  (`fd_chem::native_embedding`), native conformer sampling (`fd_optim::conformer`), fixed-backbone
+  pocket rotamers (`fd_chem::native_rotamers`), and the compiler-free `ferrumdock prepare-ligand-native`
+  CLI workflow landed on `main` (`#![forbid(unsafe_code)]`). In a live 11-molecule audit against
+  pinned `RDKit 2026.9.3` + `Meeko 0.8.0` (`tools/prepare_input.py`, `--seed 42`), all nine jointly
+  accepted ligands matched exactly on retained atom counts, united-atom nonpolar-H merging, AD4/XS
+  labels, and sorted PDBQT partial charges (`max |Δq| = 0.000 e`); shared 3D `butanol.sdf` single-point
+  energies vs `3ptb` matched to 12 decimal places (`intermolecular = 1.860419505215 kcal/mol` Vina,
+  `4.431001859263 kcal/mol` AD4). Known differences: terminal `-OH`/`-NH2` polar-H torsions stay frozen
+  natively, hypervalent sulfonyl (`CS(=O)(=O)N`) is rejected natively, `--scoring ad4` restricts to
+  `RdkitGasteiger12V1`, and unspecified `C=N` imine stereo (`NC(=N)c1ccccc1`) fails closed in both pipelines.
+  [WS29-G live audit](docs/ws29g-conformance-audit-2026-12-10.md)
+- **T15 wide CUDA resident-MC policy (`#181`, `#182`) and multi-GPU scaling (`#177`):**
+  Single-GPU qualification on NVIDIA RTX PRO 6000 Blackwell passed (`fd-cuda` `122`, `dock_real_pdb` `11/11`,
+  `screen_cli` `9/9`, `fd009_optimizer_bench` `3/3`). T03 CPU 360-run study (`393,216` evaluation cap) showed
+  `Steric RE-BH no swap` improved Top-K <=2 Å Graph by `+10.0 pp` (`74.2%` vs `64.2%`) over hard MC.
+  Suite 1 (`panel_v1`, 875 runs) established Resident MC superiority over Resident CSA (`56.6%` / `67.4%` in
+  `0.981 s` vs `51.4%` / `64.6%` in `2.843 s`) and `opt00` BFGS over `opt01` L-BFGS (`56.6%`/`67.4%` vs
+  `54.9%`/`61.1%`). Suite 2 (`panel_v2` 24× `13+` targets, 600 runs) selected `256` chains × `60` steps for
+  `13+` (`33.3%` Top-1 Sym, `61.7%` Top-9 Sym in `1.742 s`). `#182` adopted `cuda-resident-wide-v1`
+  (`exhaustiveness=256`, `mc_steps=30` for `<=12` torsions / `60` for `>12`, `local_evals=128`, `opt00`),
+  verified on 105 live `panel_v1` default runs (`59.0%` Top-1 Sym, `70.5%` Top-9 Sym, `0.944 s` median wall).
+  Two-GPU `screen_cli` passed live on 2× RTX 5070 Ti and 2× RTX 4070 Ti SUPER (`1.74×` and `1.72×` speedups).
+  [Policy study](benchmarks/results/t03_t04_t11_policy_2026-12-10/RESULTS.md) ·
+  [Multi-GPU report](benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md)
+- **External comparators (`#178`), canonical schema (`#183`), FD-013 notices (`#179`), and branch hygiene:**
+  `panel_v2` (121 targets) and T02/T05 comparator runs against Vina 1.2.7, Uni-Dock v1.2.0, and GNINA v1.3.3
+  (`--cnn_scoring none`), FD-013 third-party notice / PTX SHA-256 / Top8000 CC BY 4.0 checks (`test_release_notices.py`),
+  and WS28-A canonical Parquet result schema / FK invariants (`crates/fd-core/src/result_schema.rs`) are merged.
+  PR `#161` (WS29-D native receptor templates) was closed without merging pending AmberTools 22.5 `ff14sb.txt`
+  redistribution licensing/provenance resolution and `SideFeatures::confirmed` fixes; historical draft PRs
+  (`#90`, `#98`, `#110`–`#117`, `#126`–`#129`, `#132`) were closed so `main` remains the single active branch.
 
 ## Verified state — 2026-12-09
 
