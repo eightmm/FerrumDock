@@ -218,14 +218,14 @@ fn overwrite_guard_blocks_until_requested() {
 }
 
 #[test]
-fn approximate_ester_charges_remain_restricted_after_export() {
+fn approximate_charges_remain_restricted_after_export() {
     let scratch = Scratch::new("charge-domain");
     for profile in ["vina", "vinardo", "ad4"] {
         let out = scratch.path(profile);
         let prepared = bin(&[
             "prepare-ligand-native",
             "--smiles",
-            "CC(=O)OC",
+            "Nc1ccc(S(N)(=O)=O)cc1",
             "--scoring",
             profile,
             "--out-dir",

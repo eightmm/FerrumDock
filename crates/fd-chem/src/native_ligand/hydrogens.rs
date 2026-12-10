@@ -1,4 +1,4 @@
-use super::graph::{adjacency, source_id, Graph, Hybrid};
+use super::graph::{adjacency, is_sulfonyl, source_id, Graph, Hybrid};
 use super::{
     ChargeProvenance, HydrogenProvenance, NativeAtom, NativeAtomId, NativeLigandError as Error,
     NativeProfile, PartialChargeModel, SourceBondPerception,
@@ -193,35 +193,101 @@ fn coefficients(graph: &Graph, i: usize, delocalized_oxygen: bool) -> Result<[f6
 }
 
 fn charge_model(graph: &Graph, perception: &[SourceBondPerception]) -> PartialChargeModel {
-    if graph.atoms.iter().any(|atom| atom.formal_charge != 0) {
-        return PartialChargeModel::ApproximateSigmaV1;
-    }
-    if perception.iter().all(|b| !b.ring && !b.conjugated_single) {
+    let neutral = graph.atoms.iter().all(|atom| atom.formal_charge == 0);
+    if neutral && perception.iter().all(|b| !b.ring && !b.conjugated_single) {
         return PartialChargeModel::RdkitGasteiger12V1;
+    }
+    if perception.iter().any(|b| b.ring && !b.aromatic) {
+        return PartialChargeModel::ApproximateSigmaV1;
     }
     // Neutral aromatic C/N systems and attached primary arylamines have
     // independently checked planar orbital assignments. Other conjugated
     // environments need a separate hybridization and resonance comparison.
-    let aromatic_cn = graph.atoms.iter().enumerate().all(|(i, atom)| {
-        let neighbors = &graph.adj[i];
-        atom.element == Element::H
-            || (matches!(atom.element, Element::C | Element::N)
-                && neighbors.iter().any(|&(_, e)| graph.bonds[e].aromatic))
-            || (graph.delocalized_nitrogen[i]
-                && neighbors
-                    .iter()
-                    .filter(|&&(j, _)| graph.atoms[j].element == Element::H)
-                    .count()
-                    == 2
-                && neighbors.iter().any(|&(j, _)| {
-                    graph.atoms[j].element == Element::C
-                        && graph.adj[j].iter().any(|&(_, e)| graph.bonds[e].aromatic)
-                }))
-    });
-    if aromatic_cn {
+    let aromatic_cn = neutral
+        && graph.atoms.iter().enumerate().all(|(i, atom)| {
+            let neighbors = &graph.adj[i];
+            atom.element == Element::H
+                || (matches!(atom.element, Element::C | Element::N)
+                    && neighbors.iter().any(|&(_, e)| graph.bonds[e].aromatic))
+                || (graph.delocalized_nitrogen[i]
+                    && neighbors
+                        .iter()
+                        .filter(|&&(j, _)| graph.atoms[j].element == Element::H)
+                        .count()
+                        == 2
+                    && neighbors.iter().any(|&(j, _)| {
+                        graph.atoms[j].element == Element::C
+                            && graph.adj[j].iter().any(|&(_, e)| graph.bonds[e].aromatic)
+                    }))
+        });
+    if aromatic_cn || (0..graph.atoms.len()).all(|i| verified_environment(graph, perception, i)) {
         PartialChargeModel::RdkitGasteiger12V1
     } else {
         PartialChargeModel::ApproximateSigmaV1
+    }
+}
+
+/// Atom environments whose hybridization, resonance seeding and final charge
+/// were compared atom-by-atom with RDKit ComputeGasteigerCharges
+/// (max |dq| <= 1e-5 e; WS29-A conformance audit, 2026-12-10). Anything else
+/// in a conjugated or charged molecule stays on the approximate model.
+fn verified_environment(graph: &Graph, perception: &[SourceBondPerception], i: usize) -> bool {
+    let atom = &graph.atoms[i];
+    let edges = &graph.adj[i];
+    let order = |e: usize| graph.bonds[e].order;
+    let aromatic = edges.iter().any(|&(_, e)| graph.bonds[e].aromatic);
+    let conjugated = edges
+        .iter()
+        .any(|&(_, e)| perception.get(e).is_some_and(|p| p.conjugated_single));
+    let only = |elements: &[Element]| {
+        edges
+            .iter()
+            .all(|&(j, _)| elements.contains(&graph.atoms[j].element))
+    };
+    match (atom.element, atom.formal_charge) {
+        (Element::H | Element::F | Element::Cl | Element::Br | Element::I, 0) => true,
+        (Element::C, 0) => {
+            // Non-aromatic C=C/C=N conjugation was not compared with RDKit.
+            let alkene_like = edges.iter().any(|&(j, e)| {
+                order(e) == BondOrder::Double && graph.atoms[j].element != Element::O
+            });
+            aromatic || !alkene_like || !conjugated
+        }
+        (Element::N, 0) => {
+            aromatic
+                || (graph.delocalized_nitrogen[i]
+                    && edges
+                        .iter()
+                        .any(|&(_, e)| perception.get(e).is_some_and(|p| p.amide)))
+                || (!conjugated && graph.hybrid[i] != Hybrid::Planar)
+        }
+        (Element::N, 1) => {
+            edges.len() == 4
+                && edges.iter().all(|&(j, e)| {
+                    order(e) == BondOrder::Single
+                        && matches!(graph.atoms[j].element, Element::C | Element::H)
+                        && graph.hybrid[j] == Hybrid::Tetrahedral
+                })
+        }
+        (Element::O, 0) => !aromatic && only(&[Element::C, Element::H, Element::S]),
+        (Element::O, -1) => {
+            // Carboxylate: terminal O- on a carbon that also carries a C=O.
+            matches!(edges.as_slice(), &[(c, _)] if graph.atoms[c].element == Element::C
+                && graph.adj[c].iter().filter(|&&(j, e)| {
+                    graph.atoms[j].element == Element::O
+                        && graph.adj[j].len() == 1
+                        && order(e) == BondOrder::Double
+                }).count() == 1)
+        }
+        (Element::S, 0) => {
+            is_sulfonyl(
+                &graph.adj,
+                &graph.bonds,
+                |j| (graph.atoms[j].element, graph.atoms[j].formal_charge),
+                i,
+            ) || (!conjugated && !aromatic)
+        }
+        _ => false,
     }
 }
 

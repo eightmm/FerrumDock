@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn smiles_round_trip_and_ad4_types() {
-        let graph = parse_smiles("NC(=O)c1ccccc1").unwrap();
+        let graph = parse_smiles("Nc1ccc(S(N)(=O)=O)cc1").unwrap();
         let conformer = embed(&graph, EmbedOptions::default())
             .unwrap()
             .conformers
