@@ -6,7 +6,7 @@
 
 ## Overall Summary
 
-| Arm | Targets | Completed / Planned | Top-1 Direct (`<=2Å`) [95% CI] | Top-9 Direct | Top-1 Sym (`<=2Å`) [95% CI] | Top-9 Sym | E2E Med / P90 (s) | Throughput (comp/h) |
+| Arm | Targets | Completed / Planned | Top-1 Direct (`<=2Å`) [95% CI] | Top-9 Direct | Top-1 Sym (`<=2Å`) [95% CI] | Top-9 Sym | E2E Med / P90 (s) | Completions / summed run-wall hour |
 | --- | ---: | ---: | --- | --- | --- | --- | ---: | ---: |
 | `vina_cpu_exh8` | 121 | 317/363 | 192/363 (52.9%) [44.4–61.4%] | 263/363 (72.5%) | 203/363 (55.9%) [47.4–64.5%] | 266/363 (73.3%) | 35.203 / 150.145 | 59 |
 | `gnina_cnnoff` | 121 | 350/363 | 198/363 (54.5%) [46.3–63.1%] | 295/363 (81.3%) | 212/363 (58.4%) [49.9–66.7%] | 305/363 (84.0%) | 24.129 / 92.078 | 94 |

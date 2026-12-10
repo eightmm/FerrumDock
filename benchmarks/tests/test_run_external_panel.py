@@ -50,6 +50,26 @@ class PanelV2Tests(unittest.TestCase):
 
 
 class ExternalPanelHarnessTests(unittest.TestCase):
+    def test_search_timing_reads_ferrumdock_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "manifest.json"
+            self.assertIsNone(EXT_PANEL.read_search_seconds(manifest))
+            for contents, expected in (
+                ('{"timing_ms": {"search_ms": 1250.5, "search": 9}}', 1.2505),
+                ('{"timing_ms": {"search_ms": 0}}', 0.0),
+                ('{"timing_ms": {"search": 1250}}', None),
+                ('{"timing_ms": {"search_ms": true}}', None),
+                ('{"timing_ms": {"search_ms": "1250"}}', None),
+                ('{"timing_ms": {"search_ms": -1}}', None),
+                ('{"timing_ms": {"search_ms": 1e999}}', None),
+                ('{"timing_ms": null}', None),
+                ('[]', None),
+                ('{', None),
+            ):
+                with self.subTest(contents=contents):
+                    manifest.write_text(contents, encoding="utf-8")
+                    self.assertEqual(EXT_PANEL.read_search_seconds(manifest), expected)
+
     def test_build_commands_for_all_arms(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -137,6 +157,7 @@ class ExternalPanelHarnessTests(unittest.TestCase):
         self.assertEqual(s1["n_planned"], 2)
         self.assertEqual(s1["n_completed"], 1)
         self.assertEqual(s1["n_failed"], 1)
+        self.assertEqual(s1["throughput_completed_per_hour"], round(3600 / 150.5, 1))
         self.assertEqual(s1["top1_direct"]["hits"], 1)
         self.assertEqual(s1["top1_direct"]["planned"], 2)
         self.assertAlmostEqual(s1["top1_direct"]["pct"], 50.0)
@@ -161,16 +182,49 @@ class ExternalPanelHarnessTests(unittest.TestCase):
             )
             out_json = root / "sum.json"
             out_md = root / "sum.md"
-            subprocess.run([
+            argv = [
                 sys.executable, str(BENCH_DIR / "run_external_panel.py"),
                 "--manifest", str(manifest), "--targets-dir", str(root),
-                "--arms", "fd_cuda_rmc_high", "--seeds", "all", "--aggregate-only",
+                "--arms", "fd_cuda_rmc_high,vina_cpu_exh8", "--seeds", "all", "--aggregate-only",
                 "--out-jsonl", str(jsonl), "--summary-json", str(out_json), "--summary-md", str(out_md),
-            ], check=True)
+                "--cpu-workers", "2", "--timeout", "33",
+            ]
+            subprocess.run(argv, check=True)
             data = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(data["metadata"]["total_records"], 1)
             self.assertEqual(data["metadata"]["seeds"], [42])
+            self.assertNotIn("cpu_workers", data["metadata"])
+            self.assertNotIn("timeout_s", data["metadata"])
+            self.assertIn("CPU attempts can overlap", out_md.read_text(encoding="utf-8"))
             self.assertEqual(data["summary"]["overall"]["fd_cuda_rmc_high"]["top1_sym"]["hits"], 1)
+
+            gpu_row = json.loads(jsonl.read_text(encoding="utf-8"))
+            gpu_row["protocol"] = {"timeout_s": 150, "gpu_lock_enabled": False}
+            cpu_row = {
+                **gpu_row,
+                "arm": "vina_cpu_exh8",
+                "protocol": {"timeout_s": 150, "cpu_workers": 8},
+            }
+            for cpu_protocol, expected in (
+                (cpu_row["protocol"], {"timeout_s": 150, "cpu_workers": 8}),
+                ({"timeout_s": 200, "cpu_workers": 8}, {"cpu_workers": 8}),
+                ({"timeout_s": 150, "cpu_workers": []}, {"timeout_s": 150}),
+                (None, {}),
+            ):
+                with self.subTest(cpu_protocol=cpu_protocol):
+                    cpu_row["protocol"] = cpu_protocol
+                    jsonl.write_text(
+                        "\n".join(json.dumps(row) for row in (gpu_row, cpu_row)) + "\n",
+                        encoding="utf-8",
+                    )
+                    subprocess.run(argv, check=True)
+                    metadata = json.loads(out_json.read_text(encoding="utf-8"))["metadata"]
+                    protocol_keys = ("timeout_s", "cpu_workers", "gpu_lock_enabled")
+                    self.assertEqual(
+                        {key: metadata[key] for key in protocol_keys if key in metadata},
+                        {**expected, "gpu_lock_enabled": False},
+                    )
+
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@
 
 ## Overall Summary
 
-| Arm | Targets | Completed / Planned | Top-1 Direct (`<=2Å`) [95% CI] | Top-9 Direct | Top-1 Sym (`<=2Å`) [95% CI] | Top-9 Sym | E2E Med / P90 (s) | Throughput (comp/h) |
+| Arm | Targets | Completed / Planned | Top-1 Direct (`<=2Å`) [95% CI] | Top-9 Direct | Top-1 Sym (`<=2Å`) [95% CI] | Top-9 Sym | E2E Med / P90 (s) | Completions / summed run-wall hour |
 | --- | ---: | ---: | --- | --- | --- | --- | ---: | ---: |
 | `fd_cuda_rmc_auto` | 35 | 175/175 | 82/175 (46.9%) [32.6–61.1%] | 92/175 (52.6%) | 83/175 (47.4%) [33.1–61.7%] | 95/175 (54.3%) | 4.544 / 18.439 | 412 |
 | `fd_cuda_rmc_wide` | 35 | 175/175 | 95/175 (54.3%) [40.0–69.1%] | 107/175 (61.1%) | 97/175 (55.4%) [41.1–69.7%] | 111/175 (63.4%) | 0.616 / 0.779 | 5650 |

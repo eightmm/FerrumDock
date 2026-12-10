@@ -46,6 +46,10 @@ ALL_ARMS = GPU_ARMS + CPU_ARMS
 
 RMSD_THRESHOLD = 2.0
 DEFAULT_TIMEOUT_S = 150
+COMPLETION_RATE_DEFINITION = (
+    "Completions per summed subprocess wall hour, including time spent in failed attempts. "
+    "GPU attempts run serially. CPU attempts can overlap, so the sum does not measure elapsed lane time."
+)
 DEFAULT_GPU_LOCK = Path("/tmp/fd-gpu-bench.lock")
 
 _VINA_WORKER_CODE = r"""
@@ -317,6 +321,20 @@ def build_command(
     raise ValueError(f"unsupported arm: {arm}")
 
 
+def read_search_seconds(manifest_file: Path) -> float | None:
+    """Read optional FerrumDock search timing without affecting pose validation."""
+    try:
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        timing = manifest.get("timing_ms") if isinstance(manifest, dict) else None
+        search_ms = timing.get("search_ms") if isinstance(timing, dict) else None
+        if type(search_ms) not in (int, float):
+            return None
+        seconds = search_ms / 1000.0
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return None
+    return round(seconds, 5) if math.isfinite(seconds) and seconds >= 0 else None
+
+
 def run_one(
     arm: str,
     target_id: str,
@@ -379,12 +397,7 @@ def run_one(
             return row
 
         if arm.startswith("fd_"):
-            manifest_file = out_dir / "manifest.json"
-            if manifest_file.is_file():
-                m = json.loads(manifest_file.read_text(encoding="utf-8"))
-                t_ms = m.get("timing_ms", {})
-                if isinstance(t_ms.get("search"), (int, float)):
-                    row["search_seconds"] = round(float(t_ms["search"]) / 1000.0, 5)
+            row["search_seconds"] = read_search_seconds(out_dir / "manifest.json")
 
         if not pose_path.is_file():
             row["failure_reason"] = f"missing_pose_output: {pose_path.name}"
@@ -402,7 +415,7 @@ def run_one(
 
 
 def summarize_subset(records: list[dict]) -> dict:
-    """Compute hit rates, clustered CIs, latencies, and throughput for a filtered record slice."""
+    """Compute hit rates, clustered CIs, latencies, and completion rates for a filtered record slice."""
     n_planned = len(records)
     completed = [r for r in records if r["success"]]
     n_ok = len(completed)
@@ -439,7 +452,7 @@ def summarize_subset(records: list[dict]) -> dict:
         }
 
     total_wall = sum(walls)
-    lig_per_hour = round(n_ok * 3600.0 / total_wall, 1) if total_wall > 0 else None
+    completions_per_wall_hour = round(n_ok * 3600.0 / total_wall, 1) if total_wall > 0 else None
     fail_reasons = dict(Counter(r["failure_reason"] for r in records if not r["success"] and r.get("failure_reason")))
     return {
         "n_targets": len(by_target),
@@ -455,7 +468,7 @@ def summarize_subset(records: list[dict]) -> dict:
         "wall_p90_s": round(percentile(walls, 0.90), 4) if walls else None,
         "search_median_s": round(statistics.median(searches), 4) if searches else None,
         "search_p90_s": round(percentile(searches, 0.90), 4) if searches else None,
-        "throughput_completed_per_hour": lig_per_hour,
+        "throughput_completed_per_hour": completions_per_wall_hour,
     }
 
 
@@ -492,16 +505,20 @@ def aggregate_records(records: list[dict], arms_order: list[str]) -> dict:
 
 def format_markdown(title: str, agg: dict, arms_order: list[str], metadata: dict) -> str:
     """Render concise Markdown summary tables for overall, split, and strata comparisons."""
+    timeout_s = metadata.get("timeout_s")
+    timeout_label = f"`{timeout_s}s`" if timeout_s is not None else "unavailable or mixed"
     lines = [
         f"# {title}",
         "",
         f"- **Manifest:** `{metadata.get('manifest_path', '')}` (`{metadata.get('n_targets', 0)}` targets)",
-        f"- **Seeds:** `{metadata.get('seeds', [])}` | **Timeout:** `{metadata.get('timeout_s', DEFAULT_TIMEOUT_S)}s`",
+        f"- **Seeds:** `{metadata.get('seeds', [])}` | **Timeout:** {timeout_label}",
         f"- **Success criterion:** Heavy-atom receptor-frame RMSD `<= 2.0 Å` (Direct and RDKit chirality-aware Symmetry); failures remain in planned denominators.",
+        "",
+        COMPLETION_RATE_DEFINITION,
         "",
         "## Overall Summary",
         "",
-        "| Arm | Targets | Completed / Planned | Top-1 Direct (`<=2Å`) [95% CI] | Top-9 Direct | Top-1 Sym (`<=2Å`) [95% CI] | Top-9 Sym | E2E Med / P90 (s) | Throughput (comp/h) |",
+        "| Arm | Targets | Completed / Planned | Top-1 Direct (`<=2Å`) [95% CI] | Top-9 Direct | Top-1 Sym (`<=2Å`) [95% CI] | Top-9 Sym | E2E Med / P90 (s) | Completions / summed run-wall hour |",
         "| --- | ---: | ---: | --- | --- | --- | --- | ---: | ---: |",
     ]
 
@@ -572,7 +589,10 @@ def main() -> int:
     parser.add_argument("--seeds", default="42,43,44,45,46")
     parser.add_argument("--split", choices=("all", "dev", "held_out"), default="all")
     parser.add_argument("--targets", help="Optional comma-separated target ID subset")
-    parser.add_argument("--out-jsonl", required=True, type=Path)
+    parser.add_argument(
+        "--out-jsonl", required=True, type=Path,
+        help="Per-attempt results. Archive this JSONL with the panel manifest and summaries.",
+    )
     parser.add_argument("--summary-json", required=True, type=Path)
     parser.add_argument("--summary-md", required=True, type=Path)
     parser.add_argument("--title", default="External Comparator Panel Results")
@@ -633,6 +653,14 @@ def main() -> int:
 
     new_records: list[dict] = []
     if not args.aggregate_only:
+        gpu_selected = [a for a in arms if a in GPU_ARMS]
+        cpu_selected = [a for a in arms if a in CPU_ARMS]
+        cpu_workers = max(1, args.cpu_workers)
+        protocol = {"timeout_s": args.timeout}
+        if gpu_selected:
+            protocol["gpu_lock_enabled"] = not args.no_gpu_lock
+        if cpu_selected:
+            protocol["cpu_workers"] = cpu_workers
         # Preload target geometry and RDKit symmetry permutations once per target.
         cases: dict[str, tuple] = {}
         syms: dict[str, tuple[list[tuple[int, ...]], str]] = {}
@@ -644,9 +672,6 @@ def main() -> int:
 
         mode = "a" if args.resume else "w"
         with args.out_jsonl.open(mode, encoding="utf-8") as log_f:
-            gpu_selected = [a for a in arms if a in GPU_ARMS]
-            cpu_selected = [a for a in arms if a in CPU_ARMS]
-
             if gpu_selected:
                 with gpu_lock(DEFAULT_GPU_LOCK, not args.no_gpu_lock):
                     for seed in seeds:
@@ -662,6 +687,7 @@ def main() -> int:
                                     args.targets_dir.resolve() / tid, bins,
                                     syms[tid][0], syms[tid][1], cases[tid], args.timeout,
                                 )
+                                rec["protocol"] = protocol
                                 log_f.write(json.dumps(rec) + "\n")
                                 log_f.flush()
                                 new_records.append(rec)
@@ -675,7 +701,7 @@ def main() -> int:
                     for tid in target_ids
                     if (arm, tid, seed) not in done_keys
                 ]
-                with ThreadPoolExecutor(max_workers=max(1, args.cpu_workers)) as pool:
+                with ThreadPoolExecutor(max_workers=cpu_workers) as pool:
                     futs = {
                         pool.submit(
                             run_one, arm, tid, all_targets[tid], seed,
@@ -686,6 +712,7 @@ def main() -> int:
                     }
                     for fut in as_completed(futs):
                         rec = fut.result()
+                        rec["protocol"] = protocol
                         log_f.write(json.dumps(rec) + "\n")
                         log_f.flush()
                         new_records.append(rec)
@@ -707,9 +734,27 @@ def main() -> int:
         "split": args.split,
         "arms": arms,
         "seeds": used_seeds,
-        "timeout_s": args.timeout,
         "total_records": len(scoped),
+        "throughput_completed_per_hour_definition": COMPLETION_RATE_DEFINITION,
     }
+    # Resume and aggregate-only can combine rows from different or unknown protocols.
+    for key, relevant_arms, value_type in (
+        ("timeout_s", ALL_ARMS, int),
+        ("cpu_workers", CPU_ARMS, int),
+        ("gpu_lock_enabled", GPU_ARMS, bool),
+    ):
+        values = set()
+        for row in scoped:
+            if row["arm"] not in relevant_arms:
+                continue
+            protocol = row.get("protocol")
+            value = protocol.get(key) if isinstance(protocol, dict) else None
+            if type(value) is not value_type:
+                break
+            values.add(value)
+        else:
+            if len(values) == 1:
+                meta[key] = values.pop()
     args.summary_json.parent.mkdir(parents=True, exist_ok=True)
     args.summary_json.write_text(json.dumps({"metadata": meta, "summary": agg}, indent=2) + "\n", encoding="utf-8")
     args.summary_md.parent.mkdir(parents=True, exist_ok=True)

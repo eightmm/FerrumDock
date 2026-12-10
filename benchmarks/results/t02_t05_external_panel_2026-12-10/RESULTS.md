@@ -7,8 +7,8 @@ This study delivers three artifacts and verified empirical benchmarks at revisio
 1. **Expanded `panel_v2` Benchmark Dataset (`121` targets: `82 dev`, `39 held_out`)**: Built and SHA-256 verified using [prepare_panel_v2.py](../../panel_v2/prepare_panel_v2.py) and [manifest.json](../../panel_v2/manifest.json) across `35 panel_v1` + `40 panel_v1_quota` + `46 panel_v2_expansion` public wwPDB CC0 1.0 structures (`0` excluded, `726` prepared files, `242` raw PDB/CCD files verified locally).
 2. **T02 960-Run CPU Checkpoint Benchmark (`panel_v1` `dev` 24 targets × 10 seeds)**: Audited **960/960 planned runs** with zero errors ([t02_dev24.md](t02_dev24.md)). Continuous MC (`Continue MC`: Direct Top-1 `117/240 = 48.8%`, Top-9 `150/240 = 62.5%`) outperformed or matched checkpointed restarts (`Fresh starts`: `116/240 = 48.3%`, `Energy bank`: `115/240 = 47.9%`, `CSA bank`: `115/240 = 47.9%`; paired `CSA bank - Continue MC` Top-1 delta `-0.83 pp [95% CI -2.08, +0.00]`), establishing no promotion case for T06 checkpoint bank restart on the equal-evaluation Vina profile.
 3. **T05 External Comparator Suites (5,246 total benchmark runs across `FerrumDock --resident-mc`, `Uni-Dock v1.2.0 GPU`, `AutoDock Vina 1.2.7 CPU`, and `GNINA v1.3.3 --cnn_scoring none`)**: Evaluated with both Direct heavy-atom receptor-frame RMSD and RDKit chirality-aware Symmetry RMSD (`<= 2.0 Å`), keeping every 150 s timeout and failure in planned denominators ([suite_a.md](suite_a.md), [suite_a_matched5.md](suite_a_matched5.md), [suite_b.md](suite_b.md), [suite_b_matched3.md](suite_b_matched3.md)).
-   - **Suite A (`panel_v1` 35 targets, matched 5 seeds `42..46`, `175` runs/arm)**: `fd_cuda_rmc_high` (`c128-s30`) achieved the highest overall Top-1 accuracy (**`99/175 = 56.6%`**, `held_out`: **`39/55 = 70.9%`**, Top-9 Sym `118/175 = 67.4%`) at **`0.840 s`** median E2E (`4,007 comp/h`) — **`2.2–2.4×` faster than `Uni-Dock v1.2.0 GPU`** (`1.848–1.986 s`, `55.4%`), **`33×` faster than `GNINA --cnn_scoring none`** (`28.039 s`, `54.3%`, `10` timeouts), and **`49×` faster than `Vina 1.2.7 CPU`** (`40.955 s`, `51.4%`, `33` timeouts). Meanwhile `fd_cuda_rmc_wide` (`c128-s15`) reached `55.4%` Top-1 Sym in **`0.616 s`** median (`5,650 comp/h`, `3.0–3.2×` faster than Uni-Dock GPU).
-   - **Suite B (`panel_v2` 121 targets, GPU 5 seeds `605` runs/arm + CPU matched 3 seeds `363` runs/arm)**: Across all `121` complexes (`605` runs/arm), `fd_cuda_rmc_high` reached **`365/605 = 60.3%` Top-1 Sym [52.2–68.3%]**, **`479/605 = 79.2%` Top-9 Sym**, `0` failures, **`0.897 s`** median (`3,902 comp/h`, `held_out`: `65.6%` Top-1 Sym / `81.5%` Top-9 Sym), vs `unidock_gpu_detail` (`59.8%` Top-1 / `80.2%` Top-9, `1.521 s`, `2,124 comp/h`) and `unidock_gpu_balance` (`59.2%` / `79.8%`, `1.494 s`, `2,176 comp/h`). On matched 3 seeds (`363` runs/arm), GPU arms lead `vina_cpu_exh8` (`55.9%`, `46` timeouts, `35.203 s`) by `+3.1–4.7 pp` and match `gnina_cnnoff` (`58.4%`, `13` timeouts, `24.129 s`) while running **`27–53×` faster**.
+   - **Suite A, matched 5 seeds (175 runs/arm).** FerrumDock high reached 99/175 (56.6%) Top-1 Sym and 118/175 (67.4%) Top-9 Sym, including 39/55 (70.9%) held-out Top-1 hits. Median per-run E2E was 0.840 s for high and 0.616 s for wide (55.4% Top-1 Sym), versus 1.848–1.986 s for the two Uni-Dock GPU arms (both 55.4%). GNINA and Vina reached 54.3% and 51.4% Top-1 Sym with 10 and 33 timeouts, respectively.
+   - **Suite B, 121 targets.** Across five GPU seeds, FerrumDock high reached 365/605 (60.3%) Top-1 Sym and 479/605 (79.2%) Top-9 Sym, with zero failures and 0.897 s median E2E. Uni-Dock detail reached 59.8% and 80.2% at 1.521 s, and balance reached 59.2% and 79.8% at 1.494 s. The matched three-seed comparison below uses 363 planned runs per arm.
 
 ---
 
@@ -23,6 +23,24 @@ This study delivers three artifacts and verified empirical benchmarks at revisio
 - **Pinned chemistry stack**: Python `3.12.12`, `rdkit==2026.9.3`, `meeko==0.8.0`, `scipy==1.18.1`, `gemmi==0.7.5`, `numpy==2.5.5`
 
 ---
+
+## T05 invocation and timing evidence
+
+The command below reconstructs the runner interface for each suite and lane. Use the suite manifest and its prepared targets directory, and a distinct output prefix for each lane. The archived lane summaries record the target set, arms, seeds and timeout. The original command line and actual CPU worker count were not archived. The command makes the runner default of eight CPU workers explicit.
+
+```sh
+python3 benchmarks/run_external_panel.py \
+  --manifest "$manifest" --targets-dir "$targets_dir" --split all \
+  --arms "$arms" --seeds "$seeds" --timeout 150 --cpu-workers 8 \
+  --ferrumdock "$fd" --unidock "$unidock" --vina-python "$vina_python" --gnina "$gnina" \
+  --out-jsonl "$prefix.jsonl" --summary-json "$prefix.json" --summary-md "$prefix.md"
+```
+
+Pass comma-separated arm and seed lists. Suite A used GPU seeds 42–51 and CPU seeds 42–46. Suite B used GPU seeds 42–46 and CPU seeds 42–44. Both GPU lanes included FerrumDock wide/high and Uni-Dock balance/detail. Suite A also included FerrumDock auto. Both CPU lanes used Vina and GNINA. [Suite A GPU](suite_a_gpu_summary.json) · [Suite A CPU](suite_a_cpu_summary.json) · [Suite B GPU](suite_b_gpu_summary.json) · [Suite B CPU](suite_b_cpu_summary.json)
+
+Each lane reports completions divided by the sum of all run wall times in hours, including failed runs. GPU runs were serialized. CPU runs used concurrent single-threaded processes whose wall times overlap. CPU contention affects the recorded latency and exposure to the 150 s timeout. All timeouts count as misses in planned accuracy denominators. The archive provides neither elapsed CPU-lane throughput nor isolated CPU latency.
+
+FerrumDock search timing was lost because the original reader missed the manifest field `timing_ms.search_ms`. Across eight T05 summary JSON files all 546 `search_median_s` entries are null (98 in the combined Suite A summary and 84 in Suite B). Original T05 per-run JSONL, manifests and logs were unavailable for recovery. The separate T02 CPU checkpoint cohort cannot supply these timings. The archived nulls are retained. Future runs must preserve the complete per-run rows and runner metadata alongside the summaries so stage timings and denominators can be audited.
 
 ## T02: 960-Run CPU Checkpoint Comparison (`panel_v1` `dev` 24 Targets × 10 Seeds)
 
@@ -48,7 +66,7 @@ Paired 24-target bootstrap differences (`10,000` draws):
 
 See [suite_a.md](suite_a.md) (2,100 runs total) and [suite_a_matched5.md](suite_a_matched5.md) (1,225 matched 5-seed runs).
 
-| Arm | Cohort | Completed / Planned | Top-1 Direct [95% CI] | Top-1 Sym [95% CI] | Top-9 Sym | E2E Med / P90 (s) | Throughput (comp/h) | `held_out` Top-1 Sym |
+| Arm | Cohort | Completed / Planned | Top-1 Direct [95% CI] | Top-1 Sym [95% CI] | Top-9 Sym | E2E Med / P90 (s) | Completions / summed run-wall hour | `held_out` Top-1 Sym |
 | --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: |
 | `fd_cuda_rmc_auto` | 10 seeds | `350/350` | `47.4%` [33.4–61.4%] | `48.0%` [34.0–62.3%] | `55.1%` | `4.578 / 18.450` | `411` | `67/110 (60.9%)` |
 | `fd_cuda_rmc_wide` | 10 seeds | `350/350` | `54.3%` [40.0–68.9%] | `54.9%` [40.9–69.1%] | `63.4%` | `0.637 / 0.834` | `5,419` | `78/110 (70.9%)` |
@@ -62,7 +80,10 @@ See [suite_a.md](suite_a.md) (2,100 runs total) and [suite_a_matched5.md](suite_
 | `gnina_cnnoff` | 5 seeds (`42..46`) | `165/175` | `54.3%` [37.1–71.4%] | `54.3%` [37.1–71.4%] | `71.4%` | `28.039 / 110.586` | `74` | `35/55 (63.6%)` |
 | `vina_cpu_exh8` | 5 seeds (`42..46`) | `142/175` | `51.4%` [35.4–66.9%] | `51.4%` [35.4–66.9%] | `65.7%` | `40.955 / 150.149` | `45` | `34/55 (61.8%)` |
 
-Key finding on `fd_cuda_rmc_auto`: Default `8` chains with DOF-scaled `mc_steps=auto` (`4.578 s` median, `18.450 s` P90) scored `8.9 pp` worse on Top-1 (`48.0%`) than `fd_cuda_rmc_high` (`128` chains × `30` steps, `56.9%`, `0.896 s`), proving wide parallel chain exploration (`c128`) dominates narrow deep chains on CUDA.
+In the 10-seed GPU cohort, `fd_cuda_rmc_auto` used 8 chains with DOF-scaled
+`mc_steps=auto` and reached 48.0% Top-1 Sym at 4.578 s median wall time.
+`fd_cuda_rmc_high` used 128 chains × 30 steps and reached 56.9% at 0.896 s.
+The arms differed in both chain count and proposal depth.
 
 ---
 
@@ -72,7 +93,7 @@ See [suite_b.md](suite_b.md) (3,146 total runs: GPU 5 seeds `42..46` + CPU 3 see
 
 ### GPU 5-Seed Full Cohort (`605` runs/arm) & Matched 3-Seed CPU vs GPU (`363` runs/arm)
 
-| Arm | Cohort | Completed / Planned | Top-1 Direct [95% CI] | Top-1 Sym [95% CI] | Top-9 Sym | E2E Med / P90 (s) | Throughput (comp/h) | `dev` / `held_out` Top-1 Sym |
+| Arm | Cohort | Completed / Planned | Top-1 Direct [95% CI] | Top-1 Sym [95% CI] | Top-9 Sym | E2E Med / P90 (s) | Completions / summed run-wall hour | `dev` / `held_out` Top-1 Sym |
 | --- | --- | ---: | --- | --- | ---: | ---: | ---: | --- |
 | `fd_cuda_rmc_wide` | 5 seeds (`42..46`) | `605/605` | `52.7%` [45.0–60.2%] | `57.5%` [49.6–65.1%] | `75.9%` | `0.664 / 0.842` | `5,274` | `55.1%` / `62.6%` |
 | `fd_cuda_rmc_high` | 5 seeds (`42..46`) | `605/605` | `55.5%` [47.4–63.3%] | **`60.3%`** [52.2–68.3%] | `79.2%` | `0.897 / 1.251` | `3,902` | `57.8%` / `65.6%` |
@@ -84,6 +105,18 @@ See [suite_b.md](suite_b.md) (3,146 total runs: GPU 5 seeds `42..46` + CPU 3 see
 | `unidock_gpu_detail` | 3 seeds (`42..44`) | `363/363` | `55.9%` [47.4–63.9%] | `60.6%` [52.3–68.6%] | `79.9%` | `1.486 / 2.485` | `2,144` | `56.9%` / `68.4%` |
 | `gnina_cnnoff` | 3 seeds (`42..44`) | `350/363` | `54.5%` [46.3–63.1%] | `58.4%` [49.9–66.7%] | `84.0%` | `24.129 / 92.078` | `94` | `56.1%` / `63.2%` |
 | `vina_cpu_exh8` | 3 seeds (`42..44`) | `317/363` | `52.9%` [44.4–61.4%] | `55.9%` [47.4–64.5%] | `73.3%` | `35.203 / 150.145` | `59` | `54.5%` / `59.0%` |
+
+### Matched three-seed Top-1 Sym differences
+
+All gaps use the observed hit-count difference divided by 363. The 95% target-cluster bootstrap intervals describe each arm individually. The archive contains no paired intervals for these gaps. [Matched three-seed summary](suite_b_matched3_summary.json)
+
+| Arm | Top-1 Sym hits / planned | Top-1 Sym (marginal 95% CI) | Gap vs Vina (pp) |
+| --- | ---: | ---: | ---: |
+| `vina_cpu_exh8` | 203/363 | 55.92% [47.38–64.46%] | reference |
+| `fd_cuda_rmc_wide` | 208/363 | 57.30% [49.31–65.01%] | +1.38 |
+| `fd_cuda_rmc_high` | 214/363 | 58.95% [50.69–66.94%] | +3.03 |
+| `unidock_gpu_balance` | 216/363 | 59.50% [51.24–67.22%] | +3.58 |
+| `unidock_gpu_detail` | 220/363 | 60.61% [52.34–68.60%] | +4.68 |
 
 ### `panel_v2` Structural Breakdown (`suite_b_summary.json`, 5 GPU seeds / 3 CPU seeds, Top-1 Sym)
 
@@ -100,7 +133,5 @@ See [suite_b.md](suite_b.md) (3,146 total runs: GPU 5 seeds `42..46` + CPU 3 see
 
 ## Scope, Limitations, and Remaining Work
 
-- **Backend parity**: `Vina 1.2.7` and `GNINA --cnn_scoring none` ran single-threaded on CPU (`--cpu 1`), whereas `FerrumDock` and `Uni-Dock v1.2.0` executed on NVIDIA CUDA GPU; speed ratios reflect single-process E2E latency under the `150 s` per-run policy.
 - **13+ torsion Top-9 headroom**: On `panel_v2` `13+` flexible ligands (`24` targets), `fd_cuda_rmc_high` achieves `24.2%` Top-1 Sym (`40.8%` Top-9 Sym) in `1.066 s`, whereas `unidock_gpu_detail` reaches `26.7%` Top-1 (`54.2%` Top-9) in `2.490 s` and `gnina_cnnoff` reaches `58.3%` Top-9 in `92.771 s`. Increasing proposal depth on high-torsion ligands remains an immediate high-value target.
-- **Auto default preset**: Updating FerrumDock CUDA `auto` defaults from `c8` + large `mc_steps` toward wide parallel chains (`c128-s15/s30`) is strongly supported by both `Suite A` and `Suite B` data.
 - **Symmetry RMSD fallback note**: RDKit `GetSubstructMatches(..., useChirality=True)` printed kekulization warnings on a small subset of fused heteroaromatic ligands whose `fdmol` topology carried bond order `aromatic` without localized Kekule alternation, falling back to `UpdatePropertyCache`/`SetAromaticity` (identity permutation is always retained so `sym_rmsd <= direct_rmsd` holds strictly).
