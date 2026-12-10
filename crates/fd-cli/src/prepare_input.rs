@@ -227,7 +227,7 @@ const O_NOFOLLOW: i32 = 0x20000;
 const O_NONBLOCK: i32 = 0x800;
 
 /// Opens `path` read-only without following a final symlink or blocking on a FIFO.
-fn open_nofollow(path: &Path) -> std::io::Result<fs::File> {
+pub(crate) fn open_nofollow(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(target_os = "linux")]
