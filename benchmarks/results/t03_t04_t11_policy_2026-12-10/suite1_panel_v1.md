@@ -1,5 +1,7 @@
 # T04/T11 Policy Sweep Suite 1 (panel_v1, 35 targets, 5 seeds)
 
+> Archived mixed-split sweep. Held-out outcomes informed policy selection. The pooled and held-out tables are descriptive and contaminated for tuning. See the [development-only results and limitations](RESULTS.md).
+
 - **Targets:** `35` | **Seeds:** `[42, 43, 44, 45, 46]` | **Timeout:** `150s`
 
 ## Overall

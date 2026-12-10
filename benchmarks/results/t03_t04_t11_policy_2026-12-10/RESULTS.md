@@ -3,7 +3,7 @@
 - **Date:** `2026-12-10`
 - **Base revision:** `3113e0b` (`origin/main` + `#167`)
 - **Hardware:** NVIDIA RTX PRO 6000 Blackwell Workstation Edition (CUDA, bundled Rust PTX) + 20-thread CPU
-- **Runner:** [run_policy_sweep.py](run_policy_sweep.py) (pinned `panel_v1` 35 targets and `panel_v2` 121-target `13+` stratum)
+- **Runner:** [run_policy_sweep.py](run_policy_sweep.py) (pinned `panel_v1` 35 targets and the 24-target `13+` stratum of the 121-target `panel_v2`)
 
 ---
 
@@ -34,43 +34,34 @@ Full 360-run audited comparison using `benchmarks/search_policy_comparison.py` (
 
 ---
 
-## 3. T04 & T11 — Resident CSA vs Resident MC & `opt00` vs `opt01` (`panel_v1` Suite 1)
+## 3. T04 and T11 on the 24 Suite 1 development targets
 
-875 planned GPU runs (`35` `panel_v1` targets = `24 dev` + `11 held_out`, `5` seeds `[42..46]`, `0` timeouts/errors; full output in [suite1_panel_v1.md](suite1_panel_v1.md)):
+Each arm completed 120/120 runs (five seeds per target, 42–46). Both development tables extract the archived `summary.by_split[arm].dev` aggregates. The per-run rows were unavailable. Success cells show hits/planned at RMSD ≤2 Å, the hit percentage and its archived 95% target-bootstrap interval in percent (10,000 draws). These intervals describe individual arms. Paired differences and their uncertainty require target-level results. [Suite 1 summary](suite1_panel_v1_summary.json)
 
-| Arm | Runs | Top-1 Direct [95% CI] | Top-1 Sym [95% CI] | Top-9 Sym | Wall Med / P90 (s) | Kernel Med (s) | Comp/h |
-| --- | ---: | --- | --- | --- | ---: | ---: | ---: |
-| `rmc_c128_s30_opt00` | 175/175 | 99/175 (56.6%) [41.1–71.4%] | 99/175 (56.6%) [41.1–71.4%] | 118/175 (67.4%) | **0.981 / 1.364** | **0.543** | **3476** |
-| `rmc_c128_s30_opt01` | 175/175 | 96/175 (54.9%) [40.6–69.1%] | 96/175 (54.9%) [40.6–69.1%] | 107/175 (61.1%) | 1.010 / 1.560 | 0.557 | 3207 |
-| `rmc_c128_s60_opt00` | 175/175 | **103/175 (58.9%)** [43.4–74.3%] | **104/175 (59.4%)** [44.0–74.9%] | **127/175 (72.6%)** | 1.494 / 2.162 | 1.048 | 2284 |
-| `rmc_c256_s30_opt00` | 175/175 | 102/175 (58.3%) [42.9–73.7%] | 103/175 (58.9%) [43.4–74.3%] | 120/175 (68.6%) | 1.049 / 1.579 | 0.545 | 3144 |
-| `rcsa_halton_opt00` | 175/175 | 89/175 (50.9%) [37.1–65.1%] | 90/175 (51.4%) [37.7–65.7%] | 113/175 (64.6%) | 2.843 / 5.156 | 2.353 | 1166 |
+| Arm | Top-1 direct | Top-9 direct | Top-1 symmetry | Top-9 symmetry | Wall median / P90 (s) | Kernel median (s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| `rmc_c128_s30_opt00` | 60/120 (50.00%) [31.67–68.33] | 72/120 (60.00%) [41.67–77.50] | 60/120 (50.00%) [31.67–68.33] | 74/120 (61.67%) [43.33–78.33] | 0.9631 / 1.4002 | 0.5363 |
+| `rmc_c128_s30_opt01` | 58/120 (48.33%) [31.67–65.83] | 64/120 (53.33%) [35.83–70.00] | 58/120 (48.33%) [31.67–65.83] | 68/120 (56.67%) [39.17–73.33] | 1.0087 / 1.5824 | 0.5567 |
+| `rmc_c128_s60_opt00` | 63/120 (52.50%) [33.33–71.67] | 81/120 (67.50%) [49.17–84.17] | 63/120 (52.50%) [33.33–71.67] | 83/120 (69.17%) [51.67–85.00] | 1.4850 / 2.2745 | 1.0310 |
+| `rmc_c256_s30_opt00` | 63/120 (52.50%) [33.33–71.67] | 74/120 (61.67%) [43.33–79.17] | 63/120 (52.50%) [33.33–71.67] | 77/120 (64.17%) [45.83–80.83] | 1.0503 / 1.7248 | 0.5426 |
+| `rcsa_halton_opt00` | 53/120 (44.17%) [27.50–61.67] | 67/120 (55.83%) [39.17–71.67] | 53/120 (44.17%) [27.50–61.67] | 71/120 (59.17%) [42.50–75.00] | 2.8438 / 5.4113 | 2.3504 |
 
-Held-out split (`11` targets, `55` runs/arm):
-- `rmc_c128_s60_opt00`: **`74.5%` Top-1 Sym (`41/55`), `80.0%` Top-9 (`44/55`)**, `1.529 s`
-- `rmc_c256_s30_opt00`: **`72.7%` Top-1 Sym (`40/55`), `78.2%` Top-9 (`43/55`)**, `1.028 s`
-- `rmc_c128_s30_opt00`: **`70.9%` Top-1 Sym (`39/55`), `80.0%` Top-9 (`44/55`)**, `1.007 s`
-- `rcsa_halton_opt00`: `67.3%` Top-1 Sym (`37/55`), `76.4%` Top-9 (`42/55`), `2.843 s`
+**T04 compared different search budgets and initial samplers.** Resident MC used random starts, 128 chains and 30 steps. Its 3,840 scheduled proposals allowed up to 491,520 local evaluations at 128 per proposal, excluding initialization. Resident CSA used Halton starts, exhaustiveness 64 and 16 requested MC steps. The coordinator maps those settings to a bank of 128 and eight rounds of 32 parents × four children. Including the initial bank gives at most 1,152 local solves and 147,456 local evaluations at the same cap. Actual work can be lower. The archive lacks evaluation receipts for matching effort, and the timing and hit counts cannot establish an accuracy advantage at equal effort. [Runner arms](run_policy_sweep.py) · [Budget mapping](../../../crates/fd-cli/src/dock.rs) · [Resident CSA coordinator](../../../crates/fd-cuda/src/population/resident_csa.rs)
 
-**Takeaways (T04 & T11):**
-- **T04 (Resident MC vs Resident CSA):** `rmc_c128_s30_opt00` beats `rcsa_halton_opt00` on both accuracy (`+5.2 pp` Top-1 Sym, `+2.8 pp` Top-9 Sym) and speed (`2.90x` faster wall time, `4.33x` faster kernel time: `0.543 s` vs `2.353 s`). Even doubled depth (`rmc_c128_s60_opt00`) remains `1.90x` faster (`1.494 s` vs `2.843 s`) with `+8.0 pp` higher Top-1 Sym.
-- **T11 (`opt00` BFGS vs `opt01` L-BFGS):** `opt00` outperforms `opt01` across both Suite 1 (`56.6%` vs `54.9%` Top-1 Sym; `67.4%` vs `61.1%` Top-9; `0.981 s` vs `1.010 s`) and Suite 2 (`28.3%` vs `24.2%` Top-1 Sym; `52.5%` vs `45.8%` Top-9; `1.748 s` vs `1.818 s`). Retain `opt00` as default.
+## 4. T11 and T15 on the 16 Suite 2 high-torsion development targets
 
----
+Each arm completed 80/80 runs (16 targets with 13+ active torsions, seeds 42–46). [Suite 2 summary](suite2_13plus_summary.json)
 
-## 4. `13+` High-Torsion CUDA Scaling (`panel_v2` Suite 2) & T15 Policy Recommendation
+| Arm | Top-1 direct | Top-9 direct | Top-1 symmetry | Top-9 symmetry | Wall median / P90 (s) | Kernel median (s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| `rmc_c128_s30_opt00` | 15/80 (18.75%) [7.50–32.50] | 28/80 (35.00%) [18.75–52.50] | 15/80 (18.75%) [7.50–32.50] | 31/80 (38.75%) [21.25–57.50] | 1.1183 / 1.6077 | 0.6371 |
+| `rmc_c128_s60_opt00` | 15/80 (18.75%) [3.75–37.50] | 35/80 (43.75%) [25.00–62.50] | 16/80 (20.00%) [5.00–40.00] | 40/80 (50.00%) [31.25–70.00] | 1.7250 / 2.5724 | 1.2213 |
+| `rmc_c256_s30_opt00` | 16/80 (20.00%) [6.25–36.25] | 30/80 (37.50%) [20.00–56.25] | 17/80 (21.25%) [7.50–37.50] | 36/80 (45.00%) [27.50–63.75] | 1.0994 / 1.5629 | 0.6454 |
+| `rmc_c256_s60_opt00` | 18/80 (22.50%) [6.25–42.50] | 41/80 (51.25%) [33.75–70.00] | 20/80 (25.00%) [7.50–45.00] | 48/80 (60.00%) [42.50–77.50] | 1.7163 / 2.5886 | 1.2326 |
+| `rmc_c128_s60_opt01` | 14/80 (17.50%) [6.25–31.25] | 25/80 (31.25%) [15.00–50.00] | 16/80 (20.00%) [8.75–32.50] | 37/80 (46.25%) [28.75–65.00] | 1.7767 / 2.6677 | 1.2716 |
 
-600 planned GPU runs (`24` `13+`-torsion targets in `panel_v2` × `5` seeds `[42..46]`, `0` timeouts/errors; full output in [suite2_13plus.md](suite2_13plus.md)):
+**T11 optimizer comparison.** At 128 chains and 30 steps in Suite 1, opt00 and opt01 recorded 60 and 58 Top-1 symmetry hits out of 120. At 128 chains and 60 steps in Suite 2, both recorded 16/80, with 40 and 37 Top-9 symmetry hits respectively. These descriptive development results do not justify an optimizer change.
 
-| Arm | Runs | Top-1 Direct [95% CI] | Top-1 Sym [95% CI] | Top-9 Sym | Wall Med / P90 (s) | Kernel Med (s) | Comp/h |
-| --- | ---: | --- | --- | --- | ---: | ---: | ---: |
-| `rmc_c128_s30_opt00` | 120/120 | 27/120 (22.5%) [11.7–35.0%] | 29/120 (24.2%) [12.5–37.5%] | 49/120 (40.8%) | 1.135 / 1.516 | **0.671** | 2827 |
-| `rmc_c128_s60_opt00` | 120/120 | 33/120 (27.5%) [13.3–43.3%] | 34/120 (28.3%) [13.3–44.2%] | 63/120 (52.5%) | 1.748 / 2.360 | 1.293 | 1824 |
-| `rmc_c256_s30_opt00` | 120/120 | 32/120 (26.7%) [13.3–40.8%] | 35/120 (29.2%) [15.8–44.2%] | 59/120 (49.2%) | **1.126 / 1.522** | 0.680 | **2862** |
-| **`rmc_c256_s60_opt00`** | **120/120** | **38/120 (31.7%) [15.8–48.3%]** | **40/120 (33.3%) [17.5–50.0%]** | **74/120 (61.7%)** | **1.742 / 2.359** | **1.304** | **1838** |
-| `rmc_c128_s60_opt01` | 120/120 | 26/120 (21.7%) [10.8–34.2%] | 29/120 (24.2%) [12.5–36.7%] | 55/120 (45.8%) | 1.818 / 2.443 | 1.357 | 1770 |
+**T15 remains a hypothesis.** At 256 chains and 60 steps, the high-torsion development arm recorded 20/80 Top-1 symmetry hits and 48/80 Top-9, compared with 16/80 and 40/80 at 128 chains and 60 steps. For ≤12 torsions, the Suite 1 development roster contains 17 targets (85 planned runs per arm). The archive gives separate split and torsion-stratum summaries. Their intersection’s hit counts, timings and arm differences cannot be recovered from those marginals. The proposed 256-chain policy with 30 steps for ≤12 torsions and 60 steps for 13+ therefore lacks development evidence for the full rule. [Suite 1 roster](../../panel_v1/manifest.json) · [Suite 2 roster](../search_policy_rebh_2026-12-07/panel_v2_manifest_summary.md)
 
-**Recommendation for T15 (`--backend cuda --resident-mc` auto-budget policy):**
-- Adopt **`256` chains** uniformly across all ligands (`DEFAULT_RESIDENT_MC_EXHAUSTIVENESS = 256`), keeping **`opt00` (BFGS+Armijo)** and **`local_evals = 128`**:
-  - For **`<= 12` active torsions**: **`256` chains × `30` MC steps** (`rmc_c256_s30_opt00`) improves `panel_v1` accuracy (`58.9%` Top-1 Sym / `68.6%` Top-9 Sym vs `56.6%` / `67.4%` at `c128_s30`) at virtually identical kernel time (`0.545 s` vs `0.543 s`, `1.049 s` wall median).
-  - For **`13+` active torsions**: **`256` chains × `60` MC steps** (`rmc_c256_s60_opt00`) dominates Suite 2 (`33.3%` Top-1 Sym, `50.0%` `held_out` Top-1 Sym, **`61.7%` Top-9 Sym** — `+20.9 pp` over `c128_s30` and **`+9.2 pp` Top-9 / `+5.0 pp` Top-1 over `c128_s60`**) in **`1.742 s`** median wall time (zero wall-time penalty vs `c128_s60` `1.748 s`).
+**Held-out exposure.** The original selection used pooled results from Suite 1 (24 development and 11 held-out targets) and Suite 2 (16 development and eight held-out targets), including the Suite 2 held-out 20/40 Top-1 symmetry result at 256 chains and 60 steps. Three held-out targets appeared in both suites (`1elc`, `1odx`, `1ppm`). The pooled and held-out results are descriptive observations contaminated for tuning. Extracting development summaries retrospectively cannot restore independent confirmation. A policy decision requires a development-only evaluation of both strata, freezing the policy and decision criteria, then evaluating once on an untouched confirmatory cohort. The revised runner defaults to `--split dev`. Both `--split held_out` and `--split all` require `--confirm-held-out`. [Panel split contract](../../../docs/benchmark-panel.md) · [Suite 1 archive](suite1_panel_v1.md) · [Suite 2 archive](suite2_13plus.md)

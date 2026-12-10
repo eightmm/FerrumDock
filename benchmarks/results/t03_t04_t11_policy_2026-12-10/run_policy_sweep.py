@@ -354,7 +354,7 @@ def render_markdown(title: str, agg: dict, arms: list[str], meta: dict) -> str:
     lines = [
         f"# {title}",
         "",
-        f"- **Targets:** `{meta['n_targets']}` | **Seeds:** `{meta['seeds']}` | **Timeout:** `{meta['timeout_s']}s`",
+        f"- **Split:** `{meta['split']}` | **Targets:** `{meta['n_targets']}` | **Seeds:** `{meta['seeds']}` | **Timeout:** `{meta['timeout_s']}s`",
         "",
         "## Overall",
         "",
@@ -423,6 +423,8 @@ def main() -> int:
     parser.add_argument("--targets-dir", required=True, type=Path)
     parser.add_argument("--arms", required=True)
     parser.add_argument("--seeds", default="42,43,44,45,46")
+    parser.add_argument("--split", default="dev", choices=("dev", "held_out", "all"), help="Panel split (default: dev)")
+    parser.add_argument("--confirm-held-out", action="store_true", help="Required explicit acknowledgement when --split is held_out or all")
     parser.add_argument("--stratum", help="Optional torsion stratum filter (e.g. 13+)")
     parser.add_argument("--targets", help="Optional comma-separated target filter")
     parser.add_argument("--ferrumdock", required=True, type=Path)
@@ -434,6 +436,8 @@ def main() -> int:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--no-gpu-lock", action="store_true")
     args = parser.parse_args()
+    if args.split in ("held_out", "all") and not args.confirm_held_out:
+        parser.error(f"--split {args.split} requires --confirm-held-out")
 
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
     for a in arms:
@@ -446,29 +450,60 @@ def main() -> int:
         if args.manifest
         else parse_panel_v2_targets(args.panel_v2_summary)
     )
-    if args.targets:
+    eligible = {
+        tid for tid, meta in all_targets.items()
+        if meta["split"] in ("dev", "held_out")
+        and (args.split == "all" or meta["split"] == args.split)
+        and (args.stratum is None or meta["ligand"]["torsion_stratum"] == args.stratum)
+    }
+    if args.targets is not None:
         wanted = {t.strip().lower() for t in args.targets.split(",") if t.strip()}
-        target_ids = sorted(t for t in wanted if t in all_targets)
-    else:
-        target_ids = sorted(
-            tid for tid, m in all_targets.items()
-            if not args.stratum or m["ligand"]["torsion_stratum"] == args.stratum
-        )
+        if not wanted:
+            parser.error("--targets requires at least one target ID")
+        if unknown := wanted - all_targets.keys():
+            parser.error(f"unknown target IDs: {', '.join(sorted(unknown))}")
+        if mismatched := wanted - eligible:
+            parser.error(
+                f"target IDs outside the requested split ({args.split}) or torsion stratum "
+                f"({args.stratum or 'any'}): {', '.join(sorted(mismatched))}"
+            )
+        eligible = wanted
+    if not eligible:
+        parser.error(f"no targets match split {args.split} and torsion stratum {args.stratum or 'any'}")
+    target_ids = sorted(eligible)
 
-    existing: list[dict] = []
+    scoped: list[dict] = []
     done: set[tuple[str, str, int]] = set()
     if args.resume and args.out_jsonl.is_file():
-        for line in args.out_jsonl.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                r = json.loads(line)
-                existing.append(r)
-                done.add((r["arm"], r["target_id"], int(r["seed"])))
+        resumed: dict[tuple[str, str, int], dict] = {}
+        for line_no, line in enumerate(args.out_jsonl.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            arm, tid, seed = row["arm"], row["target_id"], int(row["seed"])
+            key = (arm, tid, seed)
+            if arm not in arms or tid not in eligible or seed not in seeds:
+                continue
+            meta = all_targets[tid]
+            expected = {"split": meta["split"], "torsion_stratum": meta["ligand"]["torsion_stratum"]}
+            for field, value in expected.items():
+                if row.get(field) != value:
+                    parser.error(
+                        f"{args.out_jsonl}:{line_no}: resumed target {tid} has {field}={row.get(field)!r}, "
+                        f"expected {value!r} from the frozen panel"
+                    )
+            if key in resumed:
+                if resumed[key] != row:
+                    parser.error(f"{args.out_jsonl}:{line_no}: conflicting resumed rows for arm {arm}, target {tid}, seed {seed}")
+                continue
+            resumed[key] = row
+            scoped.append(row)
+            done.add(key)
 
     cases = {tid: ce.load_case(args.targets_dir.resolve() / tid) for tid in target_ids}
     syms = {tid: rdkit_symmetry_permutations(args.targets_dir.resolve() / tid, cases[tid][3], cases[tid][4]) for tid in target_ids}
 
     args.out_jsonl.parent.mkdir(parents=True, exist_ok=True)
-    new_rows: list[dict] = []
     fd_bin = str(args.ferrumdock.resolve())
     with gpu_lock(not args.no_gpu_lock):
         with args.out_jsonl.open("a" if args.resume else "w", encoding="utf-8") as log_f:
@@ -482,13 +517,9 @@ def main() -> int:
                         rec = run_one(arm, tid, all_targets[tid], seed, args.targets_dir.resolve() / tid, fd_bin, syms[tid][0], syms[tid][1], cases[tid], args.timeout)
                         log_f.write(json.dumps(rec) + "\n")
                         log_f.flush()
-                        new_rows.append(rec)
+                        scoped.append(rec)
                         done.add((arm, tid, seed))
 
-    scoped = [
-        r for r in existing + new_rows
-        if r["arm"] in set(arms) and r["target_id"] in set(target_ids) and int(r["seed"]) in set(seeds)
-    ]
     agg = {
         "overall": {a: summarize_slice([r for r in scoped if r["arm"] == a]) for a in arms},
         "by_split": {
@@ -503,7 +534,15 @@ def main() -> int:
             for a in arms
         },
     }
-    meta = {"n_targets": len(target_ids), "seeds": seeds, "arms": arms, "stratum": args.stratum, "timeout_s": args.timeout, "total_records": len(scoped)}
+    meta = {
+        "n_targets": len(target_ids),
+        "seeds": seeds,
+        "arms": arms,
+        "split": args.split,
+        "stratum": args.stratum,
+        "timeout_s": args.timeout,
+        "total_records": len(scoped),
+    }
     args.summary_json.parent.mkdir(parents=True, exist_ok=True)
     args.summary_json.write_text(json.dumps({"metadata": meta, "summary": agg}, indent=2) + "\n", encoding="utf-8")
     args.summary_md.parent.mkdir(parents=True, exist_ok=True)
