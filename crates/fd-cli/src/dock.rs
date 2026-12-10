@@ -2022,6 +2022,8 @@ pub(crate) struct SearchOptIns {
     pub(crate) admit_final_current: bool,
     pub(crate) ferrum_refine: Option<ferrum_refine::Request>,
     pub(crate) parquet_dir: Option<PathBuf>,
+    /// `--result-schema v1`: publish canonical `fd-result-v1` instead of the preview.
+    pub(crate) canonical_results: bool,
     pub(crate) restraints: Option<std::sync::Arc<RestraintsFile>>,
     pub(crate) device_diversity: bool,
     pub(crate) resident_csa: bool,
@@ -3985,15 +3987,25 @@ impl PreparedDock {
         if let (Some(path), Some([rec, lig])) =
             (&self.cfg.opt_ins.parquet_dir, &self.parquet_sources)
         {
-            crate::result_dataset::write_dataset(
-                path,
-                run,
-                &text,
-                (&self.receptor, &self.receptor_bytes, rec),
-                (&self.ligand, &self.ligand_bytes, lig),
-                searched,
-            )
-            .map_err(|error| {
+            let published = if self.cfg.opt_ins.canonical_results {
+                crate::result_dataset::write_canonical_dock(
+                    path,
+                    run,
+                    profile_for(self.cfg.scoring.profile()).tag(),
+                    (&self.receptor, &self.receptor_bytes),
+                    (&self.ligand, &self.ligand_bytes),
+                )
+            } else {
+                crate::result_dataset::write_dataset(
+                    path,
+                    run,
+                    &text,
+                    (&self.receptor, &self.receptor_bytes, rec),
+                    (&self.ligand, &self.ligand_bytes, lig),
+                    searched,
+                )
+            };
+            published.map_err(|error| {
                 exec_err(format!(
                     "native dock manifest published at {}. Could not complete Parquet dataset publication at {} ({error})",
                     out.join(manifest.path).display(),
@@ -7942,6 +7954,7 @@ fn parse_search_opt_ins(
         admit_final_current: false,
         ferrum_refine: None,
         parquet_dir: None,
+        canonical_results: false,
         device_diversity: false,
         resident_csa: false,
         resident_lga: false,
@@ -7971,6 +7984,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--size",
         "--out-dir",
         "--parquet-dir",
+        "--result-schema",
         "--seed",
         "--seeds",
         "--num-seeds",
@@ -8296,6 +8310,27 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         crate::result_dataset::check_destination(path, Path::new(&out_dir)).map_err(usage_err)?;
     }
     opt_ins.ferrum_refine = ferrum_refine::Request::parse(&values, refine_direct)?;
+    opt_ins.canonical_results = match values.get("--result-schema").map(String::as_str) {
+        None => false,
+        Some(schema @ ("preview" | "v1")) => {
+            if opt_ins.parquet_dir.is_none() {
+                return Err(usage_err("--result-schema requires --parquet-dir"));
+            }
+            if schema == "v1"
+                && (opt_ins.ferrum_refine.is_some() || refine_direct == RefineDirectMode::Minimize)
+            {
+                return Err(usage_err(
+                    "--result-schema v1 supports --refine-direct none or rescore with the Vina/Vinardo profile; minimize and Ferrum refinement are not implemented",
+                ));
+            }
+            schema == "v1"
+        }
+        Some(other) => {
+            return Err(usage_err(format!(
+                "unsupported --result-schema '{other}'; choose preview or v1"
+            )));
+        }
+    };
     if opt_ins.parquet_dir.is_some()
         && opt_ins.ferrum_refine.is_some()
         && (backend != BackendKind::Cpu

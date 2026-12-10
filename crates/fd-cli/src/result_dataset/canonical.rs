@@ -51,8 +51,6 @@ pub(super) fn validate(dataset: Dataset) -> Result<usize> {
 
 /// Validate, encode and atomically publish one chunk (`chunks/000000`) as a
 /// new `fd-result-v1` directory. Multi-chunk runs belong to WS28-D.
-// The operation adapters that call this land with WS28-D; tests exercise it.
-#[allow(dead_code)]
 pub(super) fn write(path: &Path, run_id: &str, chunk: &Chunk) -> Result<()> {
     if !valid_run_id(run_id) {
         return Err("run_id must be 1-64 characters of [A-Za-z0-9._-]".into());
