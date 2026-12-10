@@ -11,8 +11,8 @@ use fd_cli::cpu_runtime::{heavy_atom_indices, FEASIBILITY_BOX_TOLERANCE_ANGSTROM
 use fd_core::{ScoreDirection, Vec3};
 use fd_optim::mc_search::SearchBoxBounds;
 use fd_optim::rmsd::{
-    compute_rmsd, rmsd_is_below, validate_pose_geometry, GeometryCheckConfig, PoseGeometryReport,
-    RmsdMetric, DEFAULT_RMSD_CUTOFF_ANGSTROM,
+    compute_rmsd, rmsd_is_below, GeometryCheckConfig, PoseGeometryReport, RmsdMetric,
+    DEFAULT_RMSD_CUTOFF_ANGSTROM,
 };
 use fd_scoring::{CpuThreadBudget, EnergyBreakdown, EvaluationMode, ReportedScore};
 
@@ -716,15 +716,15 @@ impl PairCandidate {
         // The reference is the searched conformer. As in search, the separate
         // box feasibility rule considers heavy atoms.
         let mut outcome = CandidateOutcome::new("invalid-geometry");
-        match validate_pose_geometry(
-            None,
+        match fd_cli::finalization::validate_geometry(
             &pose.coords,
             Some(&reference),
             &bonds,
             None,
             geometry_config,
         ) {
-            Ok(report) => {
+            Ok(validation) => {
+                let report = validation.report;
                 outcome.geometry = Some(geometry_json(&report));
                 if !report.valid {
                     return (outcome, None);
