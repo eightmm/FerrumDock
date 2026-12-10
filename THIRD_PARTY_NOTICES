@@ -41,6 +41,9 @@ and Meta Platforms copyright in licenses/.
 https://github.com/gyscos/zstd-rs
 https://github.com/facebook/zstd
 
+tiny-keccak 2.0.2 (CC0-1.0)
+A public-domain dedication. The archives carry the crate's license text.
+
 MIT and Unicode license texts
 The archives include the pinned MIT texts for bytes, crunchy, libm and
 twox-hash. libm's LICENSE.txt also records its musl libc and CORE-MATH
@@ -52,6 +55,10 @@ Bundled Rust PTX
 
 The bundled kernels use cuda-device and cuda-repr 0.5.0 from NVIDIA/cuda-rust,
 licensed under Apache-2.0, at revision 32b93c104dc6e6445a9884f8e16f4862f2da951f.
+The PTX is compiled from FerrumDock's Rust kernel source with NVIDIA
+cuda-oxide from that revision. kernels/rust-ptx/fd_cuda_kernels.ptx has
+SHA-256 91731f27ee41807330e94443b37986b00a11270c359793f5616691bc69c228de,
+as recorded in kernels/rust-ptx/manifest.json.
 The isolated device lockfile also pins bytemuck 1.25.2 (Zlib OR Apache-2.0 OR MIT).
 https://github.com/NVIDIA/cuda-rust/tree/32b93c104dc6e6445a9884f8e16f4862f2da951f
 

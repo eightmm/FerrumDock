@@ -490,9 +490,15 @@ at fixed wall time and time at matched pose quality against pinned baselines.
   CC BY 4.0 and are excluded from FerrumDock's Apache-2.0 grant. Carry the
   attribution, upstream license, upstream README and input checksums in
   release archives. [Third-party notices](third-party-notices.md)
-- **Artwork.** Confirm authorship and redistribution rights for the repository
-  banner before including it in a public source distribution.
-  [Asset provenance](assets/PROVENANCE.md)
+- **Artwork.** Open: `docs/assets/ferrumdock-banner.jpg` has unrecorded
+  authorship and license (audit 2026-12-10). Confirm them before including it
+  in a public source distribution. [Asset provenance](assets/PROVENANCE.md)
+- **Audit 2026-12-10.** Linux x86-64 Cargo metadata still resolves 53 external
+  crates, none copyleft (`tiny-keccak` is CC0-1.0). The bundled PTX SHA-256
+  matches `kernels/rust-ptx/manifest.json`, and `benchmarks/tests/test_release_notices.py`
+  checks it with the notice texts. Open FD-013 gates: cuda-rust/cuda-oxide
+  upstream notice texts, banner rights, clean-machine rehearsal on a second
+  host, and reproducibility CI evidence. This audit did not run any of them.
 - **Upstream source provenance:**
   - AutoDock Vina (`bb64e5e26b520569a86360d69248069b5e665b3f`): PDBQT field offsets, XS radii, pair-potential equations, and rotational reporting weight `0.05846` are independently implemented from documented equations and checked against pinned reference values; no upstream docking engine code was copied.
   - GNINA (`0002d8b59bbc62aa1d1ff165cacc79e76b0d4452`) & Uni-Dock (`ebde3b4a22c8b2c7b26e523cc15109aab815be21`): comparator anchors only.
