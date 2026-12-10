@@ -715,7 +715,11 @@ fn run_factorial_inner(
                     acct.proposals_rejected_local_failure += 1;
                     continue;
                 };
-                let epoch = proposal_step.saturating_sub(1) / SOFT_EPOCH_INTERVAL;
+                let epoch = if diag.cooperative {
+                    proposal_idx.saturating_sub(1) / SOFT_EPOCH_INTERVAL
+                } else {
+                    proposal_step.saturating_sub(1) / SOFT_EPOCH_INTERVAL
+                };
                 if is_soft_slot(slot) {
                     if cand.feasible {
                         stage_soft_candidate(
@@ -828,6 +832,11 @@ fn run_factorial_inner(
             &mut hard_archive,
             Some(&mut hard_bank),
         )?;
+        // The promotion pass sorts by energy across epochs. Restore contiguous
+        // chronological epoch groups before stage_soft_candidate appends again.
+        for queue in &mut soft_pending {
+            queue.sort_by(|a, b| a.epoch.cmp(&b.epoch).then_with(|| a.cmp_energy(b)));
+        }
         diag.checkpoint_promotion_work = diag.promotion_work;
         diag.checkpoint_soft_promotions_qualified = diag.soft_promotions_qualified;
     }
@@ -857,7 +866,8 @@ fn run_factorial_inner(
                 acct.cancelled = true;
                 break;
             }
-            if !slots[slot].initialized || (diag.cooperative && slots[slot].remaining_suffix == 0) {
+            if !slots[slot].initialized || (diag.cooperative && slots[slot].remaining_suffix == 0)
+            {
                 continue;
             }
             // In H1/S1, slots index 0 and 1 (slots 0, 4) restart fresh; indices 2 and 3 (slots 8, 12) use bank.
@@ -952,12 +962,16 @@ fn run_factorial_inner(
     } else {
         &mut hard_refine_pending
     };
-    let spent_promotion = diag.promotion_work.checked_total().ok_or(
-        SearchError::EvaluatorMismatch("promotion work overflow"),
-    )?;
-    let terminal_budget = diag.promotion_budget.checked_sub(spent_promotion).ok_or(
-        SearchError::EvaluatorMismatch("promotion work exceeded reserve"),
-    )?;
+    let spent_promotion = diag
+        .promotion_work
+        .checked_total()
+        .ok_or(SearchError::EvaluatorMismatch("promotion work overflow"))?;
+    let terminal_budget = diag
+        .promotion_budget
+        .checked_sub(spent_promotion)
+        .ok_or(SearchError::EvaluatorMismatch(
+            "promotion work exceeded reserve",
+        ))?;
     promote_pending(
         queues,
         promotion,
@@ -1468,7 +1482,9 @@ mod tests {
         assert_eq!(diag.exchange_attempts, 0);
         assert_eq!(diag.exchange_accepts, 0);
         assert_eq!(diag.promotion_budget, old.promotion_budget);
-        assert!(diag.checkpoint_promotion_work.checked_total().unwrap() <= diag.promotion_budget / 2);
+        assert!(
+            diag.checkpoint_promotion_work.checked_total().unwrap() <= diag.promotion_budget / 2
+        );
         assert!(diag.promotion_work.checked_total().unwrap() <= diag.promotion_budget);
         assert_eq!(
             result.work.checked_total().unwrap(),
@@ -1482,7 +1498,9 @@ mod tests {
         assert!(!result.result.candidates.is_empty());
         for candidate in &result.result.candidates {
             let hard = evals[0].evaluate_pose(&candidate.pose).unwrap();
-            assert!((hard.energy.search_objective - candidate.energy.search_objective).abs() < 1e-10);
+            assert!(
+                (hard.energy.search_objective - candidate.energy.search_objective).abs() < 1e-10
+            );
         }
     }
 
