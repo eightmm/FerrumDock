@@ -78,6 +78,7 @@ use fd_cli::cuda_runtime::{
     build_cuda_grid, build_cuda_ligand_desc, cuda_opt_options, cuda_opt_outcome, cuda_opt_start,
     cuda_variant, cuda_variant_params,
 };
+use fd_cli::scientific_policy::ResolvedScientificConfig;
 #[cfg(test)]
 use fd_cuda::{FdAtomSiteF32, FD_NO_XS_TYPE};
 
@@ -2412,6 +2413,43 @@ impl DockArgs {
         }
     }
 
+    /// Shared resolved science for this configuration. Auto budgets are
+    /// `Preset`; every other field was resolved by the caller (`Explicit`).
+    /// Capability constraints (backend, profile) stay with the operation.
+    pub(crate) fn scientific_config(
+        &self,
+        search_box: SearchBox,
+        mc_steps: usize,
+        local_evals: usize,
+        refine_direct: RefineDirectMode,
+        refine_top_k: Option<usize>,
+    ) -> Result<ResolvedScientificConfig, (u8, String)> {
+        use fd_cli::scientific_policy::FieldOrigin::{Explicit, Preset};
+        let budget_origin = |b: BudgetValue| match b {
+            BudgetValue::Auto => Preset,
+            BudgetValue::Explicit(_) => Explicit,
+        };
+        ResolvedScientificConfig::builder(search_box)
+            .backend(match self.backend {
+                BackendKind::Cpu => fd_cli::capability::Backend::Cpu,
+                BackendKind::Cuda => fd_cli::capability::Backend::Cuda,
+            })
+            .profile(self.scoring.profile(), Explicit)
+            .search_strategy(self.search_strategy.as_str(), Explicit)
+            .exhaustiveness(self.exhaustiveness, Explicit)
+            .mc_steps(mc_steps, budget_origin(self.mc_steps))
+            .local_evals(local_evals, budget_origin(self.local_evals))
+            .optimizer(self.optimizer, Explicit)
+            .seed(self.seed, Explicit)
+            .rmsd_metric(self.rmsd_metric.as_str(), Explicit)
+            .grid_spacing(self.spacing, Explicit)
+            .refine_direct(refine_direct.as_str(), Explicit)
+            .refine_top_k(refine_top_k, Explicit)
+            .num_modes(self.num_modes, Explicit)
+            .build()
+            .map_err(usage_err)
+    }
+
     fn resident_population(&self) -> bool {
         self.opt_ins.resident_csa || self.opt_ins.resident_lga
     }
@@ -3831,6 +3869,13 @@ impl PreparedDock {
         let resolved_mc_steps =
             cfg.resolve_mc_steps(heavy_indices.len(), ligand.active_torsion_count);
         let resolved_local_evals = cfg.resolve_local_evals(ligand.active_torsion_count);
+        cfg.scientific_config(
+            search_box,
+            resolved_mc_steps,
+            resolved_local_evals,
+            RefineDirectMode::None,
+            None,
+        )?;
         // The ensemble planner has already checked effort for explicit
         // initialization, which has no legacy random-start retries.
         if !matches!(box_source, PreparedBoxSource::Ensemble) {
@@ -8782,6 +8827,88 @@ fn extract_resident_chunk_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_and_research_api_resolve_identical_scientific_config() {
+        use fd_cli::research_api::{
+            Backend as ApiBackend, BoxSpec as ApiBox, DockRequest, MoleculeSource,
+        };
+        use fd_cli::scientific_policy::FieldOrigin;
+        let (center, size) = (Vec3::new(1.0, -2.0, 3.5), Vec3::new(12.0, 14.0, 16.0));
+        let cfg = DockArgs {
+            receptor_path: "r".into(),
+            ligand_path: "l".into(),
+            out_dir: "o".into(),
+            box_spec: BoxSpec::Explicit { center, size },
+            backend: BackendKind::Cpu,
+            cuda_mapping: CudaMappingKind::Auto,
+            resident_mc: false,
+            search_strategy: SearchStrategyKind::Mc,
+            rmsd_metric: RmsdMetricKind::Direct,
+            device_ordinal: 0,
+            seed: 7,
+            exhaustiveness: 3,
+            num_modes: 4,
+            mc_steps: BudgetValue::Explicit(5),
+            local_evals: BudgetValue::Explicit(64),
+            cpu_budget: CpuThreadBudget {
+                threads: 1,
+                source: CpuThreadSource::Explicit,
+            },
+            optimizer: OptimizerVariant::Opt00Bfgs,
+            auto_optimizer: false,
+            scoring: ScoringKind::Vina,
+            spacing: 0.5,
+            overwrite: false,
+            opt_ins: SearchOptIns::default(),
+        };
+        let search_box = SearchBox::new(center, size).unwrap();
+        let from_dock = cfg
+            .scientific_config(search_box, 5, 64, RefineDirectMode::None, None)
+            .unwrap();
+        let mut req = DockRequest::new(
+            MoleculeSource::Manifest("r".into()),
+            MoleculeSource::Manifest("l".into()),
+            ApiBox { center, size },
+        );
+        req.backend = ApiBackend::Cpu;
+        req.seed = 7;
+        req.exhaustiveness = 3;
+        req.num_modes = 4;
+        req.mc_steps = 5;
+        req.local_evals = 64;
+        req.grid_spacing_angstrom = 0.5;
+        let from_api = req.scientific_config().unwrap();
+        assert_eq!(from_dock, from_api);
+        assert_eq!(from_dock.digest(), from_api.digest());
+
+        // Auto budgets are Preset, never Explicit; resolved values still digest equally.
+        let mut auto = cfg.clone();
+        auto.mc_steps = BudgetValue::Auto;
+        let from_auto = auto
+            .scientific_config(search_box, 5, 64, RefineDirectMode::None, None)
+            .unwrap();
+        assert_eq!(from_auto.origin("mc_steps"), Some(FieldOrigin::Preset));
+        assert_eq!(from_auto.origin("local_evals"), Some(FieldOrigin::Explicit));
+        assert_eq!(from_auto.digest(), from_dock.digest());
+
+        // Fail closed: top-k without refinement, oversized CUDA local_evals.
+        assert!(cfg
+            .scientific_config(search_box, 5, 64, RefineDirectMode::None, Some(2))
+            .is_err());
+        let mut cuda = cfg;
+        cuda.backend = BackendKind::Cuda;
+        assert!(cuda
+            .scientific_config(
+                search_box,
+                5,
+                u32::MAX as usize + 1,
+                RefineDirectMode::None,
+                None
+            )
+            .is_err());
+    }
+
     use fd_chem::build_molecular_system;
     use fd_cli::cpu_runtime::{shift_pose_to_kinematics, to_pose_evaluation};
     use fd_core::UnitQuaternion;

@@ -51,7 +51,7 @@ const DEFAULT_BOX_MARGIN: f64 = 4.0;
 const GENERAL_USAGE: &str = "FerrumDock 0.1.0 — experimental empirical docking CLI
 
 USAGE:
-  ferrumdock status
+  ferrumdock status [--json]
   ferrumdock doctor [--json] [--backend cpu|cuda] [--device-ordinal N] [--smoke]
   ferrumdock inspect-results DATASET_DIR
   ferrumdock validate-results DATASET_DIR
@@ -447,7 +447,11 @@ fn print_package_identity() {
 }
 
 fn status(args: &[String]) -> Result<(), CliError> {
-    Options::parse(args, &[], &[])?;
+    let options = Options::parse(args, &[], &["--json"])?;
+    if options.switches.contains("--json") {
+        println!("{}", capability::to_json());
+        return Ok(());
+    }
     let cuda = fd_cuda::status();
     println!("FerrumDock: experimental empirical docking CLI");
     if option_env!("FD_PACKAGE_DIRTY").is_some() {
