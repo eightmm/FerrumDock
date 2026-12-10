@@ -3,8 +3,9 @@
 
 use super::templates::{build_residue_template, resolve_residue_name, Hybrid, ResidueTemplate};
 use super::{
-    AltlocPolicy, DisulfidePolicy, HeteroPolicy, NativeReceptorError as Error,
-    NativeReceptorOptions, MAX_RECEPTOR_ATOMS, MAX_RECEPTOR_BYTES,
+    AltlocPolicy, DisulfidePolicy, HeteroPolicy, InferredDisulfide, NativeReceptorError as Error,
+    NativeReceptorOptions, OmittedResidue, MAX_RECEPTOR_ATOMS, MAX_RECEPTOR_BYTES,
+    OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM,
 };
 use crate::gateway::{
     parse_mmcif_atom_sites, parse_pdb_raw_records, AtomRecordKind, PdbAtomRecord, PdbDialect,
@@ -64,6 +65,8 @@ pub(super) struct ReceptorGraph {
     pub resonance: Vec<ResonanceTarget>,
     pub residue_count: usize,
     pub disulfide_count: usize,
+    pub inferred_disulfides: Vec<InferredDisulfide>,
+    pub omitted_incomplete_residues: Vec<OmittedResidue>,
     pub peptide_bond_count: usize,
     pub chain_breaks: usize,
     pub dropped_hetero_count: usize,
@@ -298,6 +301,61 @@ fn build_from_records(
         });
     }
 
+    // Opt-in: omit incomplete residues strictly outside the interaction shell.
+    let mut omitted_incomplete_residues: Vec<OmittedResidue> = Vec::new();
+    if let Some(search_box) = &options.omit_incomplete_outside_box {
+        let half = search_box.size * 0.5;
+        let mut kept: Vec<RawResidue<'_>> = Vec::with_capacity(residues.len());
+        let mut force_break = false;
+        for mut res in residues {
+            let missing = incomplete_heavy_atoms(&res.resname, &res.records, options);
+            if missing.is_empty() {
+                if force_break {
+                    res.ter_before = true;
+                    force_break = false;
+                }
+                kept.push(res);
+                continue;
+            }
+            let min_distance = res
+                .records
+                .iter()
+                .map(|r| {
+                    let d = r.position - search_box.center;
+                    let dx = (d.x.abs() - half.x).max(0.0);
+                    let dy = (d.y.abs() - half.y).max(0.0);
+                    let dz = (d.z.abs() - half.z).max(0.0);
+                    (dx * dx + dy * dy + dz * dz).sqrt()
+                })
+                .fold(f64::INFINITY, f64::min);
+            if min_distance.is_nan() || min_distance <= OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM {
+                return Err(Error::Chemistry(format!(
+                    "residue {} ({}) missing required heavy atom(s) {} and lies {:.3} A from the search box (min_distance_to_box <= {:.1} A); refusing to omit",
+                    res.key,
+                    res.resname,
+                    missing.join(","),
+                    min_distance,
+                    OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM
+                )));
+            }
+            omitted_incomplete_residues.push(OmittedResidue {
+                chain: res.key.chain,
+                residue_seq: res.key.residue_seq,
+                insertion_code: res.key.insertion_code,
+                residue_name: res.resname.clone(),
+                missing_atoms: missing,
+                min_distance_to_box_angstrom: min_distance,
+            });
+            force_break = true;
+        }
+        residues = kept;
+        if residues.is_empty() {
+            return Err(Error::Policy(
+                "no polymer residues remain after omitting incomplete residues".to_owned(),
+            ));
+        }
+    }
+
     // Map declared SSBOND disulfides within the selected residues.
     let mut disulfide_pairs: Vec<(usize, usize)> = Vec::new();
     let mut disulfide_res: BTreeSet<usize> = BTreeSet::new();
@@ -307,7 +365,7 @@ fn build_from_records(
         .map(|(i, r)| (r.key.clone(), i))
         .collect();
 
-    if options.disulfides == DisulfidePolicy::DeclaredSsbond {
+    {
         for sb in ssbonds {
             let (Some(&i), Some(&j)) = (
                 res_index_by_key.get(&sb.first),
@@ -358,6 +416,61 @@ fn build_from_records(
                 )));
             }
             disulfide_pairs.push(if i < j { (i, j) } else { (j, i) });
+        }
+    }
+
+    let mut inferred_disulfides: Vec<InferredDisulfide> = Vec::new();
+    if options.disulfides == DisulfidePolicy::Infer {
+        let sgs: Vec<(usize, Vec3)> = residues
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| r.resname.trim() == "CYS" && !disulfide_res.contains(i))
+            .filter_map(|(i, r)| {
+                r.records
+                    .iter()
+                    .find(|a| a.info.name == "SG")
+                    .map(|a| (i, a.position))
+            })
+            .collect();
+        let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); sgs.len()];
+        for a in 0..sgs.len() {
+            for b in (a + 1)..sgs.len() {
+                if (sgs[a].1 - sgs[b].1).norm() < 2.5 {
+                    neighbors[a].push(b);
+                    neighbors[b].push(a);
+                }
+            }
+        }
+        for (a, n) in neighbors.iter().enumerate() {
+            if n.len() >= 2 {
+                return Err(Error::Chemistry(format!(
+                    "ambiguous CYS SG contacts: {} is within 2.5 A of {} other cysteine SG atoms; declare SSBOND records",
+                    residues[sgs[a].0].key,
+                    n.len()
+                )));
+            }
+        }
+        for (a, n) in neighbors.iter().enumerate() {
+            let Some(&b) = n.first() else { continue };
+            if b < a {
+                continue;
+            }
+            let dist = (sgs[a].1 - sgs[b].1).norm();
+            if dist < 1.6 {
+                return Err(Error::Geometry(format!(
+                    "inferred disulfide {} -- {} SG-SG distance {:.3} A outside [1.6, 2.5] A",
+                    residues[sgs[a].0].key, residues[sgs[b].0].key, dist
+                )));
+            }
+            let (i, j) = (sgs[a].0, sgs[b].0);
+            disulfide_res.insert(i);
+            disulfide_res.insert(j);
+            disulfide_pairs.push((i.min(j), i.max(j)));
+            inferred_disulfides.push(InferredDisulfide {
+                first: residues[i].key.clone(),
+                second: residues[j].key.clone(),
+                sg_distance_angstrom: dist,
+            });
         }
     }
 
@@ -664,12 +777,33 @@ fn build_from_records(
         resonance,
         residue_count: residues.len(),
         disulfide_count: disulfide_pairs.len(),
+        inferred_disulfides,
+        omitted_incomplete_residues,
         peptide_bond_count: peptide_links.len(),
         chain_breaks,
         dropped_hetero_count,
         n_termini_count,
         c_termini_count,
     })
+}
+
+/// Required template heavy atoms absent from a residue's source records.
+fn incomplete_heavy_atoms(
+    resname: &str,
+    records: &[&PdbAtomRecord],
+    options: &NativeReceptorOptions,
+) -> Vec<String> {
+    let Some(canonical) = resolve_residue_name(resname, options.his_default, false) else {
+        return Vec::new();
+    };
+    let Some(tmpl) = build_residue_template(canonical, false, false, options.termini) else {
+        return Vec::new();
+    };
+    tmpl.heavy
+        .iter()
+        .filter(|spec| !records.iter().any(|r| r.info.name == spec.name))
+        .map(|spec| spec.name.to_owned())
+        .collect()
 }
 
 pub(super) fn build_adj(n: usize, bonds: &[Bond]) -> Vec<Vec<(usize, usize)>> {

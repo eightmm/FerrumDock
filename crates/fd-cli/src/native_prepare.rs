@@ -451,7 +451,7 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-pub(super) const COMPLEX_HELP: &str = "ferrumdock prepare-complex-native (--pdb PATH | --mmcif PATH) [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero] [--his-state hie|hid|hip] [--termini charged|neutral-n] (--sdf PATH [--sdf-version v2000|v3000] [--2d] [--hydrogens keep|complete] | --smiles TEXT) [--seed N] [--scoring vina|vinardo|ad4] --out-dir DIR [--cache-dir DIR] [--overwrite] [--json]\n\
+pub(super) const COMPLEX_HELP: &str = "ferrumdock prepare-complex-native (--pdb PATH | --mmcif PATH) [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] (--sdf PATH [--sdf-version v2000|v3000] [--2d] [--hydrogens keep|complete] | --smiles TEXT) [--seed N] [--scoring vina|vinardo|ad4] --out-dir DIR [--cache-dir DIR] [--overwrite] [--json]\n\
      Prepare a receptor and a ligand natively in one step. Writes receptor.pdbqt, receptor.fdmol,\n\
      ligand.pdbqt, ligand.fdmol and complex-preparation.json (both reports) to --out-dir.\n\
      Both inputs are prepared and validated before any file is written, so a failure leaves no partial output.\n\

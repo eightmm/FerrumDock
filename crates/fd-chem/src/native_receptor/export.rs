@@ -185,6 +185,8 @@ pub(super) fn serialize_and_validate(
         xs_types: typed.xs_types,
         residue_count: typed.graph.residue_count,
         disulfide_count: typed.graph.disulfide_count,
+        inferred_disulfides: typed.graph.inferred_disulfides,
+        omitted_incomplete_residues: typed.graph.omitted_incomplete_residues,
         peptide_bond_count: typed.graph.peptide_bond_count,
         chain_breaks: typed.graph.chain_breaks,
         dropped_hetero_count: typed.graph.dropped_hetero_count,

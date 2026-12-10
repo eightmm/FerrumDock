@@ -225,3 +225,181 @@ fn overwrite_and_fail_closed_cli_guards() {
         .join("receptor.pdbqt")
         .exists());
 }
+
+fn pdb_line(serial: usize, name: &str, res: &str, chain: char, seq: i32, p: [f64; 3]) -> String {
+    let el = &name[..1];
+    format!(
+        "ATOM  {serial:>5}  {name:<3} {res:3} {chain}{seq:>4}    {:8.3}{:8.3}{:8.3}  1.00 10.00          {el:>2}\n",
+        p[0], p[1], p[2]
+    )
+}
+
+/// Single-residue CYS chains; chain B (and C) are point reflections of chain A
+/// through a point `sg_gap` from A's SG, so SG-SG is exactly `sg_gap` apart.
+fn cys_chain_pdb(reflect_dirs: &[[f64; 3]], sg_gap: f64) -> String {
+    let atoms: [(&str, [f64; 3]); 6] = [
+        ("N", [-1.5, 0.0, 0.0]),
+        ("CA", [0.0, 1.4, 0.0]),
+        ("C", [1.5, 0.0, 0.0]),
+        ("O", [1.5, -1.2, 0.0]),
+        ("CB", [0.0, 2.9, 0.0]),
+        ("SG", [1.0, 3.9, 1.0]),
+    ];
+    let sg = atoms[5].1;
+    let mut out = String::new();
+    let mut serial = 0;
+    let mut emit = |chain: char, f: &dyn Fn([f64; 3]) -> [f64; 3]| {
+        for (name, p) in &atoms {
+            serial += 1;
+            out.push_str(&pdb_line(serial, name, "CYS", chain, 1, f(*p)));
+        }
+        out.push_str("TER\n");
+    };
+    emit('A', &|p| p);
+    for (i, dir) in reflect_dirs.iter().enumerate() {
+        let mid = [
+            sg[0] + dir[0] * sg_gap / 2.0,
+            sg[1] + dir[1] * sg_gap / 2.0,
+            sg[2] + dir[2] * sg_gap / 2.0,
+        ];
+        emit((b'B' + i as u8) as char, &|p| {
+            [
+                2.0 * mid[0] - p[0],
+                2.0 * mid[1] - p[1],
+                2.0 * mid[2] - p[2],
+            ]
+        });
+    }
+    out.push_str("END\n");
+    out
+}
+
+fn prepare(pdb: &str, dir: &str, extra: &[&str]) -> Output {
+    let mut args = vec!["prepare-receptor-native", "--pdb", pdb, "--out-dir", dir];
+    args.extend_from_slice(extra);
+    bin(&args)
+}
+
+#[test]
+fn disulfides_infer_is_opt_in_and_rejects_ambiguous_clusters() {
+    let scratch = Scratch::new("disulfide-infer");
+    let pair = scratch.path("pair.pdb");
+    fs::write(&pair, cys_chain_pdb(&[[1.0, 0.0, 0.0]], 2.05)).unwrap();
+
+    let declared = prepare(&pair, &scratch.path("declared"), &[]);
+    assert!(!declared.status.success());
+    assert!(
+        stderr(&declared).contains("undeclared close CYS SG-SG contact"),
+        "{}",
+        stderr(&declared)
+    );
+
+    let dir = scratch.path("infer");
+    assert_ok(&prepare(&pair, &dir, &["--disulfides", "infer"]));
+    assert_ok(&bin(&[
+        "inspect-prepared",
+        &format!("{dir}/receptor.fdmol"),
+    ]));
+    let report = fs::read_to_string(format!("{dir}/preparation.json")).unwrap();
+    assert!(report.contains("\"disulfide_count\": 1"), "{report}");
+    assert!(
+        report.contains("\"inferred_disulfides\": [{\"first\": \"A1\", \"second\": \"B1\""),
+        "{report}"
+    );
+    let pdbqt = fs::read_to_string(format!("{dir}/receptor.pdbqt")).unwrap();
+    assert!(pdbqt.contains("CYX"), "{pdbqt}");
+    assert!(!pdbqt.contains(" HG "), "{pdbqt}");
+
+    let triple = scratch.path("triple.pdb");
+    fs::write(
+        &triple,
+        cys_chain_pdb(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], 2.05),
+    )
+    .unwrap();
+    let rejected = prepare(&triple, &scratch.path("triple"), &["--disulfides", "infer"]);
+    assert!(!rejected.status.success());
+    assert!(
+        stderr(&rejected).contains("ambiguous CYS SG contacts"),
+        "{}",
+        stderr(&rejected)
+    );
+    assert!(!Path::new(&scratch.path("triple"))
+        .join("receptor.pdbqt")
+        .exists());
+}
+
+fn incomplete_far_pdb(offset_x: f64) -> String {
+    let mut text = MINI_RECEPTOR_PDB.replace("END\n", "");
+    let atoms: [(&str, [f64; 3]); 5] = [
+        ("N", [-1.5, 0.0, 0.0]),
+        ("CA", [0.0, 1.4, 0.0]),
+        ("C", [1.5, 0.0, 0.0]),
+        ("O", [1.5, -1.2, 0.0]),
+        ("CB", [0.0, 2.9, 0.0]),
+    ];
+    for (i, (name, p)) in atoms.iter().enumerate() {
+        text.push_str(&pdb_line(
+            20 + i,
+            name,
+            "SER",
+            'B',
+            1,
+            [p[0] + offset_x, p[1], p[2]],
+        ));
+    }
+    text.push_str("TER\nEND\n");
+    text
+}
+
+#[test]
+fn omit_incomplete_outside_box_requires_distance_beyond_shell() {
+    let scratch = Scratch::new("omit-incomplete");
+    let box_json = scratch.path("box.json");
+    fs::write(
+        &box_json,
+        "{\"center\": [3.0, 1.0, 0.0], \"size\": [10.0, 10.0, 10.0]}\n",
+    )
+    .unwrap();
+
+    // Default stays strict regardless of distance.
+    let far = scratch.path("far.pdb");
+    fs::write(&far, incomplete_far_pdb(60.0)).unwrap();
+    let strict = prepare(&far, &scratch.path("strict"), &[]);
+    assert!(!strict.status.success());
+    assert!(stderr(&strict).contains("missing required heavy atom"));
+
+    let dir = scratch.path("far_out");
+    assert_ok(&prepare(
+        &far,
+        &dir,
+        &["--omit-incomplete-outside-box", &box_json],
+    ));
+    assert_ok(&bin(&[
+        "inspect-prepared",
+        &format!("{dir}/receptor.fdmol"),
+    ]));
+    let report = fs::read_to_string(format!("{dir}/preparation.json")).unwrap();
+    assert!(report.contains("\"residue_count\": 2"), "{report}");
+    assert!(
+        report.contains("\"omitted_incomplete_residues\": [{\"chain\": \"B\", \"resseq\": 1, \"insertion_code\": null, \"resname\": \"SER\", \"missing_atoms\": [\"OG\"], \"min_distance_to_box_angstrom\":"),
+        "{report}"
+    );
+
+    // Residue within the 8 A shell of the box still fails closed.
+    let near = scratch.path("near.pdb");
+    fs::write(&near, incomplete_far_pdb(14.0)).unwrap();
+    let refused = prepare(
+        &near,
+        &scratch.path("near_out"),
+        &["--omit-incomplete-outside-box", &box_json],
+    );
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("min_distance_to_box"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(!Path::new(&scratch.path("near_out"))
+        .join("receptor.pdbqt")
+        .exists());
+}
