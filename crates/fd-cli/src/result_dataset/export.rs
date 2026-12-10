@@ -279,6 +279,12 @@ fn valid_task_id(id: &str) -> bool {
 
 fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) -> Result<usize> {
     let mut d = reader::open(path)?;
+    if d.is_canonical() {
+        if format.is_some() {
+            return Err("export of fd-result-v1 datasets is not implemented (WS28-C)".into());
+        }
+        return canonical::validate(d);
+    }
     let topology = catalog_index(d.catalog_rows("molecules")?, "prepared_id")?;
     let conformers = catalog_index(d.catalog_rows("conformers")?, "conformer_id")?;
     let mut capacity = screen::Capacity::default();

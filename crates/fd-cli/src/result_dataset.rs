@@ -1,6 +1,8 @@
 //! Experimental Parquet migration sink. The schema tag deliberately
 //! stays distinct from the proposed canonical v1 until all operation adapters exist.
 
+mod canonical;
+mod canonical_codec;
 mod export;
 mod limits;
 mod mixed;
@@ -29,7 +31,9 @@ use fd_core::Vec3;
 use fd_scoring::EvaluationMode;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
+#[cfg(test)]
 use parquet::basic::{Compression, ZstdLevel};
+#[cfg(test)]
 use parquet::file::properties::WriterProperties;
 
 use crate::manifest::{json_escape, PoseRefinementRecord, RunManifestInput};
@@ -592,13 +596,7 @@ fn poses(
 
 fn write_table(path: &Path, kind: &str, batches: &[RecordBatch]) -> Result<String> {
     let file = OpenOptions::new().create_new(true).write(true).open(path)?;
-    let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
-        .set_dictionary_enabled(false)
-        .set_encoding(parquet::basic::Encoding::PLAIN)
-        .set_writer_version(parquet::file::properties::WriterVersion::PARQUET_1_0)
-        .set_max_row_group_row_count(Some(1024))
-        .build();
+    let props = canonical_codec::writer_properties()?;
     let schema = batches[0].schema();
     let mut writer = ArrowWriter::try_new(&file, schema.clone(), Some(props))?;
     for batch in batches {

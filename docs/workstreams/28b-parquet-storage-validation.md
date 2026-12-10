@@ -116,3 +116,21 @@ limit, I/O failure and caller cancellation; no panic on malformed file.
 
 No default CLI change here. Hand sealed-chunk contract to D and validated
 projection to C. E owns benchmark/cutover and live GPU qualification.
+
+## Implementation status (#188 R1)
+
+`crates/fd-cli/src/result_dataset/canonical_codec.rs` derives the Arrow schema,
+file metadata and identity checks from `fd_core::result_schema` (no copied
+column list). `canonical.rs` adds the single-chunk (`chunks/000000`) writer,
+reusing `publish_dataset` (staging, no-replace rename, post-write
+`validate`) and the existing `limits::preflight`/`reader::open` bounds. The
+manifest `schema` selects the reader explicitly: `fd-result-v1` versus the four
+unchanged `fd-*-parquet-preview-*` tags. `validate-results` recomputes
+molecule/conformer identities, checks the foreign keys that exist in the
+registry (`conformers.molecule_id`, `poses.task_id`,
+`poses.{ligand,receptor}_conformer_id`, conformer parents) and runs
+`validate_chunk` (attempts, ranks, terminal tasks, finite scores). Not done:
+multi-chunk datasets and cross-chunk reconciliation (WS28-D), `export` of
+canonical data (WS28-C, refused explicitly), PyArrow/DuckDB interop, and CLI
+production wiring (the writer has no operation adapter yet). Row caps per
+table: 8192 molecules, 16384 conformers, 4096 tasks, 32768 poses.
