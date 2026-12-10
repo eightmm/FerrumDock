@@ -15,7 +15,7 @@ The historical starting point is the [bootstrap](bootstrap-validation.md).
 | --- | --- | --- |
 | Fixed-pose evaluation | Vina/Vinardo CUDA direct and flexible grids, AD4 and FerrumScore S0 CUDA direct terms and atom gradients, CPU imported AutoGrid maps | Live CUDA comparisons for the new kernels, AD4 GPU grids and molecular search, extended FerrumScore profiles |
 | Local optimization | CPU direct bounded opt00 on AD4, FerrumScore S0 and declared-feature S1 with profile-specific pose and score output | CUDA minimization for these profiles |
-| Population search and devices | LGA and CSA reuse a persistent direct-RMSD coordinate bank on a selected device. Device-specific launch validation and driver-free diagnostics are available. | Resident candidate generation and selection, physical multi-device equivalence and throughput |
+| Population search and devices | LGA and CSA reuse a persistent direct-RMSD coordinate bank on a selected device. Device-specific launch validation and driver-free diagnostics are available. | Resident candidate generation and selection, population-search multi-device equivalence and throughput |
 | Prepared chemistry | Ring membership from declared bonds and reproducible sampling of prepared ligand torsions with symmetry, stereo and RMSD checks | General raw-input chemistry perception and receptor conformer generation |
 | Result datasets | Single-seed `dock --parquet-dir`, bounded independent reader, atomic Linux publication, SDF/PDBQT/TSV export. Preview-2 adds CPU Vina/Vinardo search plus Ferrum S0 rescore with separate rankings and independent S0 FP64 replay. | S1/S2 feature and parameter replay, coordinate-changing refinement lineage, screen/ensemble output, multi-task restart/merge, larger workload qualification |
 
@@ -65,7 +65,7 @@ qualification of complete standard-protein receptor templates.
 | FD-008 | Implemented for single and multi-seed complexes (`53b663e`); Wave O12 adds prepared CPU evaluators (WS16), `screen --refine-direct`/`--refine-top-k`, `pose_geometry` (WS17) and multi-seed `ensemble_poses` (WS13) | CPU/CUDA, `opt00`–`opt03`, Vina/Vinardo, `--seeds`/`--num-seeds` (`fd-dock-multiseed-v1` + bounded CUDA batch packing), opt-in `--resident-mc`, default `dof-scaled-v1` budgets (`--mc-steps auto`, `--local-evals auto`), parallel active-type CPU grids/search (`--cpu-threads`). Q-007 adds final CPU direct `--refine-direct none\|rescore\|minimize` (default `none`). FD-008.04 records 86 total runs across CUDA and PyPI `vina 1.2.7`. [Q-007](open-decisions.md#q-007-resolution), [report](../benchmarks/fd008_upstream_comparison.md) |
 | FD-009 | **Measured, no promotion** | Automorphism-corrected RMSD, seeds 42–44, and matched-start `opt01` history ablation (`m = 3, 5, 7` measured, `m = 11` rejected at `FD_LBFGS_MAX_HISTORY=7`). `opt00` stays the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
 | FD-010 | Single-device CLI measured; homogeneous GPU packing, `--resident-mc`, prefetch/output workers implemented | `screen` caches receptor grids (`grid_ptx_sha256` provenance), packs compatible identical-ligand CUDA tasks under `--max-inflight` with exact parity, supports `auto` budgets and `--cpu-threads`, and exposes opt-in `--resident-mc`. Single-launch heterogeneous distinct-ligand GPU dispatch (`fd-cuda::heterogeneous` / `hetero_dispatch`), overlap measurement, and actual memory accounting remain open. [Report](../benchmarks/fd010_screening_report.md), [prefetch](prepared-prefetch.md), [output worker](output-worker.md), [solver](../crates/fd-cuda/src/cross_ligand.rs) |
-| FD-011 | Device pool and CLI sharding implemented, hardware validation partial | `fd-cuda::multi_gpu` has one-live-GPU and simulated 2/4-device evidence. PR #9 adds static `screen --devices` sharding, device-thread sessions and manifest-order aggregation. Physical 2+ GPU execution/scaling remain open. [Pool tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs), [CLI runtime](multi-device-runtime.md) |
+| FD-011 | Device pool and CLI sharding implemented, hardware validation partial | `fd-cuda::multi_gpu` has one-live-GPU and simulated 2/4-device evidence. PR #9 adds static `screen --devices` sharding, device-thread sessions and manifest-order aggregation. Static Vina resident MC was measured on one node per model, with 32 tasks per arm and two paired repeats. The median one-device to two-device wall-time ratios were 1.74× for 2× RTX 5070 Ti and 1.72× for 2× RTX 4070 Ti SUPER. Four-device scaling, dynamic-schedule throughput and this paired workload on other GPU models remain open. [Two-device results](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md) |
 | CR-00..CR-08 | Rust PTX selected as sole CUDA backend by owner-authorized O17 cutover; historical CR-08 parity gates remain open | `rust-bundled` is the sole provenance; `--cuda-kernels` selection is removed. `--resident-mc` stays opt-in (`opt00`/`opt01`), and `--cuda-mapping` remains available. The cutover does not claim multi-complex parity, Compute Sanitizer, or wider CUDA validation. [Historical RFC/evidence](cuda-rust-migration.md), [Q-023](open-decisions.md) |
 | FD-012 | Out of scope | External AI rescoring removed; native direct scoring/refinement remains. Do not reactivate without an explicit new owner decision. |
 | FD-013 | Checklist current | Rust and Python policy CI are implemented. FerrumDock adopted Apache-2.0 for its own code on 2026-12-07. FD-013 still requires a clean-machine rehearsal on a second host, reproducibility CI evidence, final bundled PTX/cuda-oxide notices, and confirmation of the banner rights in `docs/assets`. The embedded Richardson Top8000 rotamer data retain CC BY 4.0 and are excluded from the Apache-2.0 grant. [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES) [D-015](open-decisions.md#d-015--q-019-resolution) [Release checklist](release-checklist.md) |
@@ -112,9 +112,9 @@ probe. Unavailable CUDA or invisible ordinals exit 1.
 [Integrity contract](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity),
 [Release verification](release-checklist.md#3-recorded-verification-2026-12-02)
 
-Open work includes FD-013 release qualification, physical 2+ GPU
-validation and scaling, FD-003.04 upstream term/gradient comparisons and
-Vina spline tables, broader CR-08 parity validation, single-launch heterogeneous
+Open work includes FD-013 release qualification, broader multi-GPU qualification,
+FD-003.04 upstream term/gradient comparisons and Vina spline tables,
+broader CR-08 parity validation, single-launch heterogeneous
 distinct-ligand GPU batches, single-ligand warp-cooperative (`CR-06`) CLI
 wiring, AD4 GPU grids/docking and trained external model weights.
 
@@ -129,8 +129,7 @@ The focused stage preserves receptor-to-device mapping and reserves its own
 starts before dispatch. The O21 integration on `1b5f07a` passed 691 release
 workspace tests. Serial and parallel CPU adaptive runs produced the same
 artifacts and the same ledger records, with worker-dependent event ordering.
-The bundled PTX and its six source hashes match the manifest. Live single-
-and multi-GPU qualification is pending.
+The bundled PTX and its six source hashes match the manifest. Live GPU qualification for these population and ensemble paths remains open.
 See the [CLI contracts](cli-and-artifacts.md),
 [ensemble evidence](workstreams/20-double-ensemble-docking.md) and
 [multi-device qualification](multi-device-runtime.md).
@@ -306,8 +305,14 @@ policy with matched work and static MC parity. The prototype is test-only.
 | --- | --- | --- | --- |
 | FD-011.01 | FD-010 | Receptor-aware memory budget, grid lifetime and eviction | Per-device byte-bounded LRU and receptor/box identity are implemented. Cache accounting and eviction are covered in tests. Workload-level turnover costs remain open |
 | FD-011.02 | .01 | Independent paired-complex workload and Uni-Dock paired-batch comparator | PR #10 implements single-complex latency runs. A real paired-batch workload and comparable results remain open. [Runner](external-benchmark-runner.md) |
-| FD-011.03 | FD-010 | Multi-device task ownership and error isolation | CLI static shards and library per-ordinal ownership are implemented. Single-GPU live and simulated 2/4-device pool tests cover cache behavior and failures. The CLI two-device test awaits hardware. [Runtime](multi-device-runtime.md) |
-| FD-011.04 | .02, .03 | Fixed-work and scaled-work measurements | Device utilization, CPU/I/O limits, total cost and quality reported with scaling efficiency |
+| FD-011.03 | FD-010 | Multi-device task ownership and error isolation | CLI static shards and library per-ordinal ownership are implemented. Single-GPU live and simulated 2/4-device pool tests cover cache behavior and failures. The CLI two-device test passed on RTX 5070 Ti and RTX 4070 Ti SUPER for static and dynamic task ownership. [Two-device results](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md) |
+| FD-011.04 | .02, .03 | Fixed-work and scaled-work measurements | Fixed-work static one-to-two-device wall time, paired task results and sampled memory were recorded. Four-device scaling, dynamic-schedule throughput, this paired workload on other GPU models and scaled-work measurements remain open. [Two-device results](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md) |
+
+**Open CR-06 gap.** On RTX 4070 Ti SUPER, the 1HSG/opt00 batch-16 comparison
+had a 0.23356 absolute gap in mean energy against the <0.2 requirement. The
+warp mean energy was lower (better) than the thread mean. The focused recheck
+reproduced the exact means deterministically on the same physical device.
+[Test results](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md#test-gates), [same-device recheck](../benchmarks/results/multigpu_validation_2026-12-10/rtx4070-recheck-tests.log)
 
 ### FD-012 — External AI rescoring (retired)
 
@@ -400,9 +405,9 @@ while broader CR-08 parity/validation remains open. FD-007/010 can validate sing
 batches across distinct ligands.
 FD-003.04 can close upstream per-term and
 gradient comparisons. FD-009 can extend the evaluation-budget and
-time-to-target study before reconsidering `opt01`. FD-011 can run the
-two-device integration test when assigned hardware is available. Update
-the status for the work actually demonstrated.
+time-to-target study before reconsidering `opt01`. FD-011 can measure
+four-device scaling and dynamic-schedule throughput when assigned hardware
+is available. Update the status for the work actually demonstrated.
 [Project roadmap](../PROJECT.md#execution-roadmap), [Open decisions](open-decisions.md)
 
 The draft schemas and proposed CUDA/search conventions may be refined during

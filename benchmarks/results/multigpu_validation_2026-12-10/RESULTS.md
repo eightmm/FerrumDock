@@ -23,7 +23,7 @@ assignments, memory measurements, CLI stage timing totals and realized work. The
 reports include the corresponding per-task receipts and paired comparisons.
 [Benchmark CSV](benchmark.csv), [GPU memory samples](gpu-memory.csv)
 
-| GPU model | Arm | Validated tasks | Chains completed / requested | Proposals completed / requested | Total evaluations |
+| GPU model | Arm | Validated tasks | Chains started successfully / requested | Proposals completed / requested | Total evaluations |
 | --- | --- | ---: | ---: | ---: | ---: |
 | RTX 5070 Ti | warmup | 4 | 16/16 | 32/32 | 6,288 |
 | RTX 5070 Ti | repeat-1-gpu-1 | 32 | 2,017/2,048 | 60,510/61,440 | 7,877,096 |
@@ -38,11 +38,15 @@ reports include the corresponding per-task receipts and paired comparisons.
 
 All 256 measured task attempts completed with no failed, cancelled, missing,
 unexpected or duplicate terminal rows. Each measured arm requested 2,048
-chains and 61,440 proposals. The 5070 Ti arms each completed 2,017 chains
-and 60,510 proposals across 7,877,096 evaluations. The 4070 Ti SUPER arms
-each completed 2,015 chains and 60,450 proposals across 7,873,655
-evaluations. The paired audit confirmed that realized effort matched for each
-task within each hardware pair.
+chains and 61,440 proposals. The CLI's `chains_completed` field counts chains
+that initialized successfully. In each RTX 5070 Ti arm, 2,017 chains started
+and 31 failed to start. Each arm completed 60,510 proposals across 7,877,096
+evaluations. In each RTX 4070 Ti SUPER arm, 2,015 chains started and 33 failed
+to start. Each arm completed 60,450 proposals across 7,873,655 evaluations.
+The paired audit confirmed that realized effort matched for each task within
+each hardware pair.
+[Resident search accounting](../../../crates/fd-cli/src/dock.rs#L8401),
+[CLI receipt mapping](../../../crates/fd-cli/src/dock.rs#L6206)
 
 ## Test gates
 
@@ -54,8 +58,9 @@ task within each hardware pair.
 On RTX 4070 Ti SUPER, the single-device CUDA crate lane stopped at
 `live_cuda_cooperative_local_opt_matches_cpu_and_thread` with exit 101.
 For 1HSG/opt00, batch 16, the thread and warp mean energies were
-−16.014291003346443 and −16.2478546500206, an absolute gap of 0.233564
-against the test's <0.2 requirement. Cargo skipped the remaining CUDA
+−16.014291003346443 and −16.2478546500206, respectively. The warp mean energy
+was lower, and the absolute gap of 0.23356 exceeded the test's strict
+requirement of less than 0.2. Cargo skipped the remaining CUDA
 crate binaries in this invocation. Job 3720 exited 1 after completing the
 separate single-device CLI tests and the resident benchmark successfully.
 [CUDA failure output](rtx4070tisuper-tests.log),
@@ -91,11 +96,12 @@ device compiler, driver API, GPU memory capacities and visibility mapping.
 
 ## Workload and audit
 
-Each hardware job ran the two-device CLI integration test and both
-single-device controls before the resident-MC benchmark. The integration
-test exercised four 3PTB tasks with both static sharding and the dynamic
-queue, and compared dynamic task artifacts to single-device runs on the
-ordinal that handled each task. The controls restricted `CUDA_VISIBLE_DEVICES` to the first assigned selector. The
+Each GPU model used one node. Each hardware job ran the two-device CLI
+integration test and both single-device controls before the resident-MC
+benchmark. The integration test exercised four 3PTB tasks with both static
+sharding and the dynamic queue, and compared dynamic task artifacts to
+single-device runs on the ordinal that handled each task. The controls
+restricted `CUDA_VISIBLE_DEVICES` to the first assigned selector. The
 benchmark retained both assigned selectors with `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
 Its one-device arms selected CUDA ordinal `0`, and its two-device arms
 selected `0,1` using `--device-schedule static`. The CUDA driver enumerated
@@ -132,8 +138,9 @@ one-device arms. This run collected neither kernel occupancy nor
 process-isolated VRAM.
 
 The evidence applies to static 1→2-device scaling for this prepared Vina
-resident-MC workload. Dynamic scheduling throughput, four-device scaling,
-broader chemistry and release qualification remain open.
+resident-MC workload. Dynamic-schedule throughput, four-device scaling,
+this workload on other GPU types, broader chemistry and release qualification
+remain open.
 
 The published logs compact successful Rust gates to commands, test outcomes
 and suite summaries. They retain failed-gate output and screen stdout and

@@ -313,10 +313,13 @@ One ordinal selects single-device execution. Two or more visible ordinals
 select static sharding by default, with batch rows in manifest order. On
 2026-12-10, source `3ff0aa7` passed the live task-identity test for static and
 dynamic screen routing on two RTX 5070 Ti GPUs and on two RTX 4070 Ti SUPER GPUs.
-Static resident Vina MC on the 32-task prepared workload ran 1.74× and 1.72×
-faster, respectively, at matching realized work and artifact hashes within
-each hardware pair. The 4070 Ti SUPER single-device CR-06 cooperative optimizer
-check failed.
+For static resident Vina MC on the 32-task prepared workload, the two-device
+arm was 1.74× as fast as the one-device arm on RTX 5070 Ti and 1.72× as fast on
+RTX 4070 Ti SUPER, by median paired wall-time ratio. Each hardware pair ran on
+one node with two paired repeats and matching realized work and artifact
+hashes within each pair. Four-device scaling, dynamic-schedule throughput and
+this workload on other GPU types remain unverified. The RTX 4070 Ti SUPER
+single-device CR-06 cooperative optimizer check failed.
 [Multi-device runtime](docs/multi-device-runtime.md), [CLI tests](crates/fd-cli/tests/screen_cli.rs),
 [Two-device validation](benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md)
 
