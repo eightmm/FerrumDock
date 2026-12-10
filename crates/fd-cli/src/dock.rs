@@ -159,6 +159,37 @@ pub(crate) fn budget_policy_label(mc: BudgetValue, local: BudgetValue) -> &'stat
         _ => "mixed",
     }
 }
+
+/// Chains for `dock --resident-mc` when `--exhaustiveness` is omitted.
+pub(crate) const DEFAULT_RESIDENT_MC_EXHAUSTIVENESS: usize = 256;
+const RESIDENT_WIDE_POLICY: &str = "cuda-resident-wide-v1";
+
+/// `cuda-resident-wide-v1` MC proposals per chain: wide resident populations
+/// need shallow chains, deepened only for highly flexible ligands.
+pub(crate) fn resolve_resident_mc_auto_steps(active_torsions: usize) -> usize {
+    if active_torsions <= 12 {
+        30
+    } else {
+        60
+    }
+}
+
+/// `cuda-resident-wide-v1` local optimization evaluations per launch.
+pub(crate) fn resolve_resident_mc_auto_local_evals() -> usize {
+    128
+}
+
+/// Automatic effort policy for omitted budget flags. Only `dock` argument
+/// parsing selects the resident policy, so `screen`, ensemble and pocket
+/// configurations keep `dof-scaled-v1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AutoBudgetPolicy {
+    #[default]
+    DofScaledV1,
+    CudaResidentWideV1 {
+        auto_exhaustiveness: bool,
+    },
+}
 const MAX_DIRECT_REFINE_EVALS_PER_POSE: usize = 256;
 // The opt-in shortlist uses a stricter cutoff than the 2 Å search archive.
 pub(crate) const REFINE_RMSD_CUTOFF_ANGSTROM: f64 = 3.0;
@@ -1995,6 +2026,7 @@ pub(crate) struct SearchOptIns {
     pub(crate) resident_lga: bool,
     pub(crate) init_sampler: InitSamplerKind,
     pub(crate) precondition: PreconditionKind,
+    pub(crate) auto_budget: AutoBudgetPolicy,
 }
 
 impl SearchOptIns {
@@ -2341,6 +2373,45 @@ pub(crate) struct DockArgs {
 }
 
 impl DockArgs {
+    fn resident_wide_auto(&self) -> bool {
+        matches!(
+            self.opt_ins.auto_budget,
+            AutoBudgetPolicy::CudaResidentWideV1 { .. }
+        )
+    }
+
+    fn resolve_mc_steps(&self, heavy_atoms: usize, active_torsions: usize) -> usize {
+        match self.mc_steps {
+            BudgetValue::Auto if self.resident_wide_auto() => {
+                resolve_resident_mc_auto_steps(active_torsions)
+            }
+            budget => budget.resolve_mc_steps(heavy_atoms, active_torsions),
+        }
+    }
+
+    fn resolve_local_evals(&self, active_torsions: usize) -> usize {
+        match self.local_evals {
+            BudgetValue::Auto if self.resident_wide_auto() => {
+                resolve_resident_mc_auto_local_evals()
+            }
+            budget => budget.resolve_local_evals(active_torsions),
+        }
+    }
+
+    fn budget_policy(&self) -> &'static str {
+        match self.opt_ins.auto_budget {
+            AutoBudgetPolicy::CudaResidentWideV1 {
+                auto_exhaustiveness,
+            } if auto_exhaustiveness
+                || self.mc_steps == BudgetValue::Auto
+                || self.local_evals == BudgetValue::Auto =>
+            {
+                RESIDENT_WIDE_POLICY
+            }
+            _ => budget_policy_label(self.mc_steps, self.local_evals),
+        }
+    }
+
     fn resident_population(&self) -> bool {
         self.opt_ins.resident_csa || self.opt_ins.resident_lga
     }
@@ -3757,12 +3828,9 @@ impl PreparedDock {
         let ligand_hash =
             u64::from_str_radix(&ligand.provenance.input_sha256[..16], 16).unwrap_or(0);
 
-        let resolved_mc_steps = cfg
-            .mc_steps
-            .resolve_mc_steps(heavy_indices.len(), ligand.active_torsion_count);
-        let resolved_local_evals = cfg
-            .local_evals
-            .resolve_local_evals(ligand.active_torsion_count);
+        let resolved_mc_steps =
+            cfg.resolve_mc_steps(heavy_indices.len(), ligand.active_torsion_count);
+        let resolved_local_evals = cfg.resolve_local_evals(ligand.active_torsion_count);
         // The ensemble planner has already checked effort for explicit
         // initialization, which has no legacy random-start retries.
         if !matches!(box_source, PreparedBoxSource::Ensemble) {
@@ -7155,10 +7223,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         }
     }
     println!("seed = {}", cfg.seed);
-    println!(
-        "budget_policy = {}",
-        budget_policy_label(cfg.mc_steps, cfg.local_evals)
-    );
+    println!("budget_policy = {}", cfg.budget_policy());
     println!("mc_steps = {}", prepared.resolved_mc_steps());
     println!("local_evals = {}", prepared.resolved_local_evals());
     if cfg.backend == BackendKind::Cpu {
@@ -7527,7 +7592,7 @@ fn run_multiseed_dock(
     ));
     json.push_str(&format!(
         "  \"budget_policy\": {},\n",
-        json_escape(budget_policy_label(cfg.mc_steps, cfg.local_evals))
+        json_escape(cfg.budget_policy())
     ));
     json.push_str(&format!("  \"exhaustiveness\": {},\n", cfg.exhaustiveness));
     json.push_str(&format!(
@@ -7707,10 +7772,7 @@ fn run_multiseed_dock(
         println!("refine_profile_id = {}", profile.model.profile_id());
         println!("reported_score_profile_id = {}", profile.model.profile_id());
     }
-    println!(
-        "budget_policy = {}",
-        budget_policy_label(cfg.mc_steps, cfg.local_evals)
-    );
+    println!("budget_policy = {}", cfg.budget_policy());
     println!("mc_steps = {}", prepared_seeds[0].resolved_mc_steps());
     println!("local_evals = {}", prepared_seeds[0].resolved_local_evals());
     if cfg.backend == BackendKind::Cpu {
@@ -7834,6 +7896,7 @@ fn parse_search_opt_ins(
         restraints,
         init_sampler,
         precondition,
+        auto_budget: AutoBudgetPolicy::DofScaledV1,
     })
 }
 
@@ -8192,10 +8255,21 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         ));
     }
     let seed = seeds[0];
+    // Resident MC is CUDA-only (validated above) and never combined with
+    // resident CSA/LGA, so this policy cannot reach CPU or host-MC runs.
+    if resident_mc {
+        opt_ins.auto_budget = AutoBudgetPolicy::CudaResidentWideV1 {
+            auto_exhaustiveness: !values.contains_key("--exhaustiveness"),
+        };
+    }
     let exhaustiveness = parse_pos_usize(
         values.get("--exhaustiveness"),
         "--exhaustiveness",
-        DEFAULT_EXHAUSTIVENESS,
+        if resident_mc {
+            DEFAULT_RESIDENT_MC_EXHAUSTIVENESS
+        } else {
+            DEFAULT_EXHAUSTIVENESS
+        },
     )?;
     let num_modes = parse_pos_usize(values.get("--num-modes"), "--num-modes", DEFAULT_NUM_MODES)?;
     let mc_steps =
@@ -8250,12 +8324,16 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         return Err(usage_err("--spacing must be finite and positive"));
     }
 
+    // Auto budgets are checked at their smallest dof-scaled value or the
+    // largest resident-wide value; the per-ligand value is rechecked later.
     let check_steps = match mc_steps {
         BudgetValue::Explicit(n) => n,
+        BudgetValue::Auto if resident_mc => resolve_resident_mc_auto_steps(usize::MAX),
         BudgetValue::Auto => 32,
     };
     let check_evals = match local_evals {
         BudgetValue::Explicit(n) => n,
+        BudgetValue::Auto if resident_mc => resolve_resident_mc_auto_local_evals(),
         BudgetValue::Auto => 128,
     };
     checked_effort_for_backend(backend, exhaustiveness, check_steps, check_evals)?;
@@ -10075,6 +10153,117 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(bad_mc.0, 2);
+    }
+
+    #[test]
+    fn resident_mc_auto_budget_is_wide_and_torsion_adaptive() {
+        assert_eq!(resolve_resident_mc_auto_steps(0), 30);
+        assert_eq!(resolve_resident_mc_auto_steps(12), 30);
+        assert_eq!(resolve_resident_mc_auto_steps(13), 60);
+        assert_eq!(resolve_resident_mc_auto_local_evals(), 128);
+
+        for flags in [
+            &["--backend", "cuda", "--resident-mc"][..],
+            &["--backend", "cuda", "--init-sampler", "halton"][..],
+        ] {
+            let cfg = parse_dock_args(&base_args(flags)).unwrap();
+            assert!(cfg.resident_mc, "{flags:?}");
+            assert_eq!(cfg.exhaustiveness, DEFAULT_RESIDENT_MC_EXHAUSTIVENESS);
+            assert_eq!(cfg.exhaustiveness, 256);
+            assert_eq!(cfg.mc_steps, BudgetValue::Auto);
+            assert_eq!(cfg.local_evals, BudgetValue::Auto);
+            assert_eq!(cfg.optimizer, OptimizerVariant::Opt00Bfgs);
+            assert_eq!(cfg.resolve_mc_steps(9, 1), 30);
+            assert_eq!(cfg.resolve_mc_steps(45, 12), 30);
+            assert_eq!(cfg.resolve_mc_steps(45, 13), 60);
+            assert_eq!(cfg.resolve_local_evals(1), 128);
+            assert_eq!(cfg.resolve_local_evals(20), 128);
+            assert_eq!(cfg.budget_policy(), "cuda-resident-wide-v1");
+        }
+
+        let explicit = parse_dock_args(&base_args(&[
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--exhaustiveness",
+            "16",
+            "--mc-steps",
+            "15",
+            "--local-evals",
+            "64",
+        ]))
+        .unwrap();
+        assert_eq!(explicit.exhaustiveness, 16);
+        assert_eq!(explicit.resolve_mc_steps(45, 14), 15);
+        assert_eq!(explicit.resolve_local_evals(14), 64);
+        assert_eq!(explicit.budget_policy(), "explicit");
+
+        // Any omitted component keeps the resident-wide label.
+        let chains_only = parse_dock_args(&base_args(&[
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--mc-steps",
+            "15",
+            "--local-evals",
+            "64",
+        ]))
+        .unwrap();
+        assert_eq!(chains_only.exhaustiveness, 256);
+        assert_eq!(chains_only.budget_policy(), "cuda-resident-wide-v1");
+        let steps_auto = parse_dock_args(&base_args(&[
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--exhaustiveness",
+            "16",
+            "--local-evals",
+            "64",
+        ]))
+        .unwrap();
+        assert_eq!(steps_auto.exhaustiveness, 16);
+        assert_eq!(steps_auto.resolve_mc_steps(45, 14), 60);
+        assert_eq!(steps_auto.resolve_local_evals(14), 64);
+        assert_eq!(steps_auto.budget_policy(), "cuda-resident-wide-v1");
+    }
+
+    #[test]
+    fn non_resident_auto_budget_keeps_dof_scaled_policy() {
+        let csa = [
+            "--backend",
+            "cuda",
+            "--search-strategy",
+            "csa",
+            "--resident-csa",
+            "--init-sampler",
+            "halton",
+        ];
+        let lga = [
+            "--backend",
+            "cuda",
+            "--search-strategy",
+            "lga",
+            "--resident-lga",
+            "--init-sampler",
+            "halton",
+        ];
+        for flags in [
+            &["--backend", "cpu"][..],
+            &["--backend", "cuda"][..],
+            &csa[..],
+            &lga[..],
+        ] {
+            let cfg = parse_dock_args(&base_args(flags)).unwrap();
+            assert!(!cfg.resident_mc, "{flags:?}");
+            assert_eq!(cfg.opt_ins.auto_budget, AutoBudgetPolicy::DofScaledV1);
+            assert_eq!(cfg.exhaustiveness, DEFAULT_EXHAUSTIVENESS);
+            assert_eq!(cfg.resolve_mc_steps(45, 14), resolve_auto_mc_steps(45, 14));
+            assert_eq!(cfg.resolve_local_evals(14), resolve_auto_local_evals(14));
+            assert_eq!(cfg.budget_policy(), "dof-scaled-v1");
+        }
+        let mixed =
+            parse_dock_args(&base_args(&["--backend", "cuda", "--mc-steps", "15"])).unwrap();
+        assert_eq!(mixed.budget_policy(), "mixed");
     }
 
     #[test]
