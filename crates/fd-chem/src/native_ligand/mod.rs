@@ -2,13 +2,15 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) use graph::{Graph as NativeGraph, Hybrid, TopologyAtom};
 mod graph;
 mod hydrogens;
 mod scoring;
 mod stereochemistry;
+pub(crate) use stereochemistry::constitutional_classes;
 
 use crate::gateway::{
-    apply_preparation_policy, parse_sdf_v2000, parse_sdf_v3000, AtomId, AtomValence, ChemicalState,
+    apply_preparation_policy, parse_sdf_v2000, parse_sdf_v3000, AtomId, ChemicalState,
     ComponentPolicy, CoordinatePolicy, FormalChargePolicy, Isotope, PolicyError, PreparationMode,
     PreparationPolicy, ProtonationPolicy, SdfError, SdfRecord, SdfVersion, StateError,
     ValidatedChemicalState,
@@ -217,6 +219,7 @@ impl PreparedLigandSystem {
 #[derive(Debug)]
 pub enum NativeLigandError {
     Limit(&'static str),
+    Source(crate::gateway::NativeLigandRejection),
     Sdf(SdfError),
     State(StateError),
     Admission(crate::gateway::NativeLigandError),
@@ -233,12 +236,13 @@ impl fmt::Display for NativeLigandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Limit(detail) => f.write_str(detail),
+            Self::Source(reason) => write!(f, "ligand source rejected ({reason:?})"),
             Self::Sdf(err) => err.fmt(f),
             Self::State(err) => err.fmt(f),
             Self::Admission(err) => err.fmt(f),
             Self::Policy(err) => err.fmt(f),
-            Self::Atom(id, detail) => write!(f, "SDF atom {}: {detail}", id.0),
-            Self::Bond(a, b, detail) => write!(f, "SDF bond {}–{}: {detail}", a.0, b.0),
+            Self::Atom(id, detail) => write!(f, "ligand atom {}: {detail}", id.0),
+            Self::Bond(a, b, detail) => write!(f, "ligand bond {}–{}: {detail}", a.0, b.0),
             Self::Stereo(err) => err.fmt(f),
             Self::Typing(err) => err.fmt(f),
             Self::Evaluation(err) => err.fmt(f),
@@ -283,7 +287,7 @@ pub fn prepare_sdf_ligand(
     let (
         admitted,
         AdmittedGeometry {
-            mut graph,
+            graph,
             perception,
             stereo,
         },
@@ -297,9 +301,11 @@ pub fn prepare_sdf_ligand(
     let state = apply_preparation_policy(admitted.as_state(), &policy)
         .map_err(NativeLigandError::Policy)?;
     let stereo_atom_ids = graph.atoms.iter().map(|atom| atom.id).collect();
-    let mut charges = hydrogens::assign_charges(&mut graph, &perception)?;
-    let hydrogens = hydrogens::apply_profile(&mut graph, options.profile, &mut charges)?;
-    let prepared = graph.into_prepared(options.profile, charges.model)?;
+    let NativeConformerPreparation {
+        charges,
+        hydrogens,
+        prepared,
+    } = prepare_conformer(graph, &perception, options.profile)?;
     Ok(NativeLigandPreparation {
         source,
         state,
@@ -322,19 +328,57 @@ pub(crate) struct AdmittedGeometry {
 }
 
 pub(crate) fn admit_geometry(
+    state: &ChemicalState,
     record: &SdfRecord,
     version: SdfVersion,
     addition: HydrogenAddition,
     ring: &[bool],
-    valences: &[AtomValence],
 ) -> Result<AdmittedGeometry, NativeLigandError> {
-    let mut graph = graph::Graph::from_record(record, valences)?;
-    let perception = graph.perceive(record, ring, valences, addition)?;
-    hydrogens::complete(&mut graph)?;
+    let (topology, perception) = graph::Graph::from_state(state, addition, Some(ring))?;
+    let positions: Vec<_> = record.atoms.iter().map(|atom| atom.position).collect();
+    let mut graph = topology.with_positions(&positions)?;
+    hydrogens::complete(&mut graph, None)?;
     let stereo = stereochemistry::validate(&graph, record, version)?;
     Ok(AdmittedGeometry {
         graph,
         perception,
         stereo,
     })
+}
+
+/// Profile-specific output of preparing one validated, ordered geometry.
+#[derive(Clone, Debug)]
+pub struct NativeConformerPreparation {
+    pub charges: ChargeProvenance,
+    pub hydrogens: Vec<HydrogenProvenance>,
+    pub prepared: PreparedLigandSystem,
+}
+
+fn prepare_conformer(
+    mut graph: graph::Graph,
+    perception: &[SourceBondPerception],
+    profile: NativeProfile,
+) -> Result<NativeConformerPreparation, NativeLigandError> {
+    let mut charges = hydrogens::assign_charges(&mut graph, perception)?;
+    let hydrogens = hydrogens::apply_profile(&mut graph, profile, &mut charges)?;
+    let prepared = graph.into_prepared(profile, charges.model)?;
+    Ok(NativeConformerPreparation {
+        charges,
+        hydrogens,
+        prepared,
+    })
+}
+
+pub(crate) fn prepare_embedded(
+    topology: &graph::Graph<TopologyAtom>,
+    perception: &[SourceBondPerception],
+    positions: &[Vec3],
+    profile: NativeProfile,
+) -> Result<NativeConformerPreparation, NativeLigandError> {
+    let (source, generated) = positions
+        .split_at_checked(topology.atoms.len())
+        .ok_or(NativeLigandError::Limit("missing source atom coordinates"))?;
+    let mut graph = topology.with_positions(source)?;
+    hydrogens::complete(&mut graph, Some(generated))?;
+    prepare_conformer(graph, perception, profile)
 }

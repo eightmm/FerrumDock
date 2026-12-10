@@ -43,7 +43,7 @@ checklist records the measured hardware and software boundaries.
 | Document | Current scope |
 | --- | --- |
 | [Prepared prefetch](prepared-prefetch.md) | PR #7 prepared-input worker, `--prep-prefetch`, `--host-budget-mib` and `--device-budget-mib` nominal credits |
-| [Multi-device runtime](multi-device-runtime.md) | PR #9 `--devices`, thread-owned CUDA sessions, deterministic static shards and manifest-order ledger. Physical 2+ GPU tests remain pending |
+| [Multi-device runtime](multi-device-runtime.md) | `--devices` with thread-owned CUDA sessions, static and dynamic scheduling, manifest-order ledger, and live two-device validation |
 | [Output worker](output-worker.md) | PR #11 `--output-worker`, bounded handoff and write acknowledgements |
 | [Raw preparation bridge](raw-preparation-bridge.md) | PR #8 standalone `tools/prepare_input.py` for selected PDB and SDF/SMILES with pinned RDKit/Meeko |
 | [External benchmark runner](external-benchmark-runner.md) | PR #10 `benchmarks/compare_engines.py` for prepared single-complex latency against local engines |
@@ -84,7 +84,7 @@ rather than editing them to imply that later checks were already run.
 | FD-009 optimizer comparison | Automorphism-corrected RMSD, `opt01` histories 3/5/7 and rejection of 11 at `FD_LBFGS_MAX_HISTORY=7`. Three seeds are recorded and `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
 | MC / LGA / CSA CPU pilot | Shared 16 raw starts, four prepared complexes, three seeds, evaluation-count and search-time budgets; 432 completed/audited runs. BFGS remains fixed; no default or GPU promotion. [Report](../benchmarks/search_policy_cpu_report.md), [protocol](../benchmarks/search_policy_protocol.md), [artifacts](../benchmarks/results/search_policy_cpu_2026-12-03/) |
 | [Benchmark Panel v1](benchmark-panel.md) | Protocol addendum for the 35-target (`24 dev` / `11 held_out`) blind stratified RCSB self-redocking panel (`benchmarks/panel_v1/`) |
-| FD-010 and FD-011 CUDA screening | `screen` reports bucketing, stage timings and cache metrics. FD-010 timing covers the single-device per-ligand path. The CUDA library adds a shared-grid `cross_ligand` solver and a `multi_gpu` pool verified on one live GPU plus simulated 2/4-device tests. [Screening report](../benchmarks/fd010_screening_report.md), [CUDA tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs) |
+| FD-010 and FD-011 CUDA screening | `screen` reports bucketing, stage timings and cache metrics. FD-010 timing covers the single-device per-ligand path. The CUDA library adds a shared-grid `cross_ligand` solver and a `multi_gpu` pool verified on one live GPU plus simulated 2/4-device tests. [Screening report](../benchmarks/fd010_screening_report.md), [CUDA tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs). The two-device CLI test passed on one 2× RTX 5070 Ti node and one 2× RTX 4070 Ti SUPER node. The static Vina resident-MC benchmark matched 32 tasks per arm in each of two repeats per node, with median one-device to two-device wall-time ratios of 1.74× and 1.72×, respectively. [2026-12-10 hardware report](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md) |
 | FD-012.01/.02, FD-014.03/.04 and raw inputs | `rescore` external AI subprocess command was retired in PR `#45` (native `--refine-direct rescore|minimize` remains). `score-pair --ad4` reports typed CPU AD4 pair energies and gradients. `prepare-input` runs an external preparation adapter and validates its output. `inspect-input` covers `pdb`, `pdbqt`, `sdf` (V2000/V3000), `mmcif` and `xyz`. XYZ remains `inspected-only` without preparation policy enforcement. [Status and component links](implementation-backlog.md#recorded-status-2026-12-02) |
 
 Wave H–N and baseline `53b663e` library, protocol, benchmark and CLI additions
@@ -96,9 +96,11 @@ CPU grids and parallel CPU local search (`--cpu-threads`), default
 / `--refine-top-k`, `screen --refine-direct`/`--refine-top-k`, prepared CPU evaluators (outputs byte-identical, 3.5–15.7× CPU `dock` wall time; [addendum](../benchmarks/unidock_comparison_report.md)), manifest `pose_geometry` and multi-seed `ensemble_poses`, `score-complex --scoring ferrum-s0` ([FerrumScore](ferrumscore-effdock.md)), opt-in `--resident-mc` on `dock` and `screen`, raw
 inspection, `prepare-input` and AD4 pair scoring. Wave O21 adds internal solver
 and CUDA kernel selection, compatible mixed-ligand CUDA screening and bounded
-workers for equal and adaptive ensemble search. Live multi-GPU execution,
-multi-complex Rust PTX quality and parity, upstream Vina spline tables,
-and AD4 GPU grids/docking remain open. D-015 adopts Apache-2.0 for
+workers for equal and adaptive ensemble search. Four-device scaling,
+dynamic-schedule throughput, and the paired workload on other GPU types remain
+open. The single-device CR-06 cooperative optimizer failure reproduced on the
+same RTX 4070 Ti SUPER. Multi-complex Rust PTX quality and parity, upstream
+Vina spline tables, and AD4 GPU grids/docking also remain open. D-015 adopts Apache-2.0 for
 FerrumDock-owned code. FD-013 release gates remain open.
 [D-015 decision](open-decisions.md#d-015--q-019-resolution) · [Third-party notices](third-party-notices.md)
 [CLI and artifact integrity](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity),

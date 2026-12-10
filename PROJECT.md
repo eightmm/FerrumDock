@@ -211,7 +211,7 @@ license, upstream README and input checksums.
 | --- | --- | --- |
 | Rigid protein receptor, ordinary flexible small molecule, explicit box and declared prepared graph | Validate selected raw preparation workflows, source mapping and chemistry profiles with pinned tools | Flexible receptor, covalent docking, generalized protein or pocket prediction |
 | CPU/CUDA Vina/Vinardo-form scoring, host MC and independent local optimizers, AD4 direct and grid references, CUDA AD4 grid opt00 and CUDA direct S0 | Upstream per-term and derivative comparisons, AD4 docking and screening, measured optimizer and geometry-scaling experiments | Neural gradients and learned search |
-| Prepared single-complex docking, one/many-receptor screening, optional prefetch and output workers, measured-byte admission, mixed-ligand CUDA MC and static CUDA sharding | Physical multi-GPU evidence, broader heterogeneous resident MC and pipeline qualification, supported packaging | UI, web service and cluster orchestration |
+| Prepared single-complex docking, one/many-receptor screening, optional prefetch and output workers, measured-byte admission, mixed-ligand CUDA MC and static CUDA sharding | Broader multi-GPU, heterogeneous resident MC and pipeline qualification, supported packaging | UI, web service and cluster orchestration |
 | External preparation, restricted native raw scoring and native empirical final refinement, standalone Python preparation and comparison tools | Live chemistry bridge and engine comparator runs, versioned support and reproducible latency/throughput | Trained ML weights and model integration as separate work |
 
 Formats describe the records the parser accepts. Chemistry profiles determine
@@ -310,9 +310,18 @@ validation gates remain open.
 (exit 2) before probing a multi-device list. Missing/unreadable manifest
 files and CUDA discovery or invisible ordinals are execution errors (exit 1).
 One ordinal selects single-device execution. Two or more visible ordinals
-select the static shard runtime, with batch rows in manifest order. Physical
-2+ GPU execution and scaling remain unverified on the recorded one-GPU host.
-[Multi-device runtime](docs/multi-device-runtime.md), [CLI tests](crates/fd-cli/tests/screen_cli.rs)
+select static sharding by default, with batch rows in manifest order. On
+2026-12-10, source `3ff0aa7` passed the live task-identity test for static and
+dynamic screen routing on two RTX 5070 Ti GPUs and on two RTX 4070 Ti SUPER GPUs.
+For static resident Vina MC on the 32-task prepared workload, the two-device
+arm was 1.74× as fast as the one-device arm on RTX 5070 Ti and 1.72× as fast on
+RTX 4070 Ti SUPER, by median paired wall-time ratio. Each hardware pair ran on
+one node with two paired repeats and matching realized work and artifact
+hashes within each pair. Four-device scaling, dynamic-schedule throughput and
+this workload on other GPU types remain unverified. The RTX 4070 Ti SUPER
+single-device CR-06 cooperative optimizer check failed.
+[Multi-device runtime](docs/multi-device-runtime.md), [CLI tests](crates/fd-cli/tests/screen_cli.rs),
+[Two-device validation](benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md)
 
 ## Filesystem and subprocess contracts
 
@@ -373,7 +382,7 @@ separately.
 [Recorded verification](docs/release-checklist.md#3-recorded-verification-2026-12-02)
 
 Separate validation gates remain for trained ML weights, upstream Vina spline
-tables, physical multi-GPU execution, and representative mixed-ligand and
+tables, broader multi-GPU scaling, and representative mixed-ligand and
 matched-quality resident search. [Open decisions](docs/open-decisions.md) ·
 [Release checklist](docs/release-checklist.md)
 

@@ -23,17 +23,37 @@ ferrumdock screen --backend cuda --devices 0,1,2,3 --manifest jobs.json \
   --out-dir results --device-schedule dynamic --prep-prefetch --max-inflight 4 --device-budget-mib 24000
 ```
 
-Host nominal byte credit is divided by selected device count; inflight count
-and device budget are per worker. Extra producer payloads and actual RSS,
-free VRAM and cache/allocator overhead still require measurement. Workers may rebuild the same grid on different devices. Compatible tasks use
-the ordinary screen packing and stream paths within each window. Physical multi-GPU execution and speedup remain unverified. The
-two-GPU integration test is ignored by default and requires two assigned visible
-devices. Verify single-device tests, device initialization failures, seeded
-task outputs, 1/2/4-device throughput, memory and output accounting before
-promotion. The dynamic screen queue assigns unprepared windows. It does not currently
-choose workers by resident receptor grid or measured free memory.
+The runtime divides nominal host byte credit by the selected device count.
+Inflight count and device budget are per worker. The paired benchmark
+measured peak child RSS and sampled device-wide memory usage. Those
+measurements are separate from the nominal credits and do not isolate process
+VRAM, cache or allocator overhead. Workers may rebuild the same grid on
+different devices. Compatible tasks use the ordinary
+screen packing and stream paths within each window. The dynamic screen queue
+assigns unprepared windows without considering resident receptor grids or
+measured free memory.
+
+The two-device CLI integration test exercises static and dynamic scheduling.
+It is ignored by default and requires two assigned visible devices. It passed
+on one Linux node with 2× RTX 5070 Ti and one with 2× RTX 4070 Ti SUPER. On
+each node, the prepared Vina resident-MC benchmark matched 32 tasks per arm
+in each of two repeats. With static scheduling, the median one-device to
+two-device wall-time ratio was 1.74× on the RTX 5070 Ti node and 1.72× on
+the RTX 4070 Ti SUPER node.
+
+Four-device scaling, dynamic-schedule throughput, and this paired workload
+on other GPU types remain unverified. The single-device CR-06 cooperative
+optimizer test failed on the RTX 4070 Ti SUPER and reproduced on the same
+device. Its absolute thread-versus-warp mean-energy gap was 0.234, above
+the required threshold of 0.2. The warp path had lower mean energy.
+[2026-12-10 hardware report](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md)
 
 ## Fixed-work qualification
+
+Before promoting this runtime, verify the single-device gates, device
+initialization failures, seeded task outputs, four-device scaling,
+dynamic-schedule throughput, memory and output accounting for the target
+configuration.
 
 On an allocated Linux GPU host, build the release CLI and run
 `python3 benchmarks/screen_scaling.py --gpus 4 --out /path/to/new-run`.

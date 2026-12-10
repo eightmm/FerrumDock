@@ -94,7 +94,7 @@ unimplemented, and full Vina/GNINA parity remains unclaimed.
 | Q-012 | RNG algorithm, seed derivation and schedule reproducibility | Version logical chain/mutation keys; preserve identity through compaction; prefer explicit per-chain quotas when repeatability matters | **Resolved** ([record](#q-012-resolution)) |
 | Q-013 | Initial-pose distribution, move sizes, temperature, quotas and diversity thresholds | Start with explicit versioned parameters for the documented MC state machine; never import an upstream default without checking its semantics | FD-007: distribution/unit tests, state-machine cases and seeded quality experiments; no numerical defaults are frozen here |
 | Q-014 | Optimizer acceptance/promotion criteria | Keep `opt00` (BFGS/Armijo) as the default | FD-009 tested graph-automorphism RMSD, three seeds and `opt01` history 3/5/7. History 11 was rejected at `FD_LBFGS_MAX_HISTORY=7`. A broader matched-quality and budget study remains open. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
-| Q-015 | Grid caching, OOM retry, cancellation and partial batches | Cache by scientific identity and preserve terminal records and per-task scientific effort. The CUDA pool has device-local cache budgets and explicit failure isolation | FD-010 recorded single-device cache/bucketing and stage timings. FD-011 has one live GPU and simulated 2/4-device fault coverage. Static CUDA sharding, prepared prefetch and bounded output workers are integrated. Physical 2+ GPU validation and wider memory, OOM and scaling evidence remain open. [Screening report](../benchmarks/fd010_screening_report.md), [pool](../crates/fd-cuda/src/multi_gpu.rs) |
+| Q-015 | Grid caching, OOM retry, cancellation and partial batches | Cache by scientific identity and preserve terminal records and per-task scientific effort. The CUDA pool has device-local cache budgets and explicit failure isolation | FD-010 recorded single-device cache/bucketing and stage timings. FD-011 has live two-device CLI coverage on RTX 5070 Ti and RTX 4070 Ti SUPER and simulated 2/4-device fault coverage. Static CUDA sharding, prepared prefetch and bounded output workers are integrated. Wider memory, OOM and scaling evidence remains open. [Two-device results](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md), [Screening report](../benchmarks/fd010_screening_report.md), [pool](../crates/fd-cuda/src/multi_gpu.rs) |
 
 The feasibility report may recommend proceeding, revising a layout/contract, or
 pausing a costly implementation path. It must state which observation supports
@@ -170,11 +170,23 @@ visible ordinals use static shards and thread-owned sessions with
 manifest-order aggregation. Host budget is nominal and divided by the
 number of selected devices. `--prep-prefetch` and `--output-worker` opt in
 to CPU overlap, and `--device-budget-mib` sets nominal device credits per
-worker. Physical 2+ GPU tests and measured scaling remain open.
+worker. The two-device CLI test passed for static and dynamic task ownership
+on both tested GPU models. The static Vina resident-MC benchmark used one
+node per model and 32 tasks per arm in each of two paired repeats. The median
+one-device to two-device wall-time ratios were 1.74× for 2× RTX 5070 Ti and
+1.72× for 2× RTX 4070 Ti SUPER. Four-device scaling, dynamic-schedule throughput
+and this paired workload on other GPU models remain open.
+[Two-device results](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md)
 [Prefetch](prepared-prefetch.md), [Multi-device runtime](multi-device-runtime.md),
 [Output worker](output-worker.md)
 
 ### Follow-up evidence
+
+**Open CR-06 gap.** On RTX 4070 Ti SUPER, the 1HSG/opt00 batch-16 comparison
+had a 0.23356 absolute gap in mean energy against the <0.2 requirement. The
+warp mean energy was lower (better) than the thread mean. The focused recheck
+reproduced the exact means deterministically on the same physical device.
+[Test results](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md#test-gates), [same-device recheck](../benchmarks/results/multigpu_validation_2026-12-10/rtx4070-recheck-tests.log)
 
 | Area | Active boundary |
 | --- | --- |

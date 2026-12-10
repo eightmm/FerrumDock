@@ -260,3 +260,61 @@ runs.
 
 The [one-checkpoint MC restart protocol](mc_checkpoint_protocol.md) specifies
 the separate hard-MC continuation, fresh, energy-bank and CSA-bank experiment.
+
+## CPU steric search × hard-bank restart factorial
+
+The experimental CPU benchmark crosses the exploration objective with the
+checkpoint restart policy. Run factorial arms as a standalone panel with
+fixed evaluation budgets. For the paired comparison, use all four selectors
+in the same `--arms` argument.
+
+| Cell | `--arms` selector | Exploration objective across ladder positions 0–3 | Restarts at the checkpoint |
+| --- | --- | --- | --- |
+| H0 | `factorial_h0` | Hard at every position (λ = 1.0) | Four fresh |
+| H1 | `factorial_h1` | Hard at every position (λ = 1.0) | Two fresh, two from the hard bank when available |
+| S0 | `factorial_s0` | λ = 1.0, 0.8, 0.6, 0.4 | Four fresh |
+| S1 | `factorial_s1` | λ = 1.0, 0.8, 0.6, 0.4 | Two fresh, two from the hard bank when available |
+
+All cells start from the same 16 ordered poses in four ladders of four slots
+and run without replica exchange. The checkpoint follows the two-thirds
+prefix of the per-slot exploration quotas. Only position zero in each
+ladder (slots 0, 4, 8 and 12) can donate geometry-qualified minima to
+the hard bank or contribute directly to output during exploration. At the
+checkpoint H0 and S0 restart those four slots from the shared fresh-start
+streams. H1 and S1 use those same streams for slots 0 and 4, and try the
+hard bank for slots 8 and 12, falling back to the corresponding fresh
+stream when a donor is unavailable. Fresh local solves consume the
+recipient's remaining exploration quota.
+
+Every cell reserves floor(15% of the total evaluation cap) for terminal
+hard-reference solves. For the other 12 slots, eligible exploration
+candidates can reach either output only after a hard-reference solve
+qualifies them, even in H0 and H1. Promotion uses deterministic round-robin
+slot order and selects by objective within each slot. Qualified results
+join the position-zero minima for native and common output. Common output
+uses objective-sorted retained-graph 2 Å clustering with K=9 and no energy
+window.
+
+Successful runs record `factorial_bank` with the cell, realized
+`checkpoint_evals`, checkpoint bank size, bank and fresh restarts, bank
+underfill, soft promotion and exchange counts, `promotion_budget`, and
+search and promotion joint evaluations. The two stage counts sum to the
+independently measured joint calls, with promotion bounded by its reserve.
+Counted controller failures record `factorial_failure_work` with known
+joint, energy-only and other evaluations and any unresolved or indeterminate
+work, and set `counter_accounting_status` to
+`factorial_failure_work_recorded`. Unresolved or indeterminate work prevents
+equal-work validation. Both output selections use
+`identity_scope=native_strategy_candidate_lineage` for factorial candidates
+because the common observer retains the controller's candidate IDs.
+
+The runner and analyzer retain the existing schema tags. The analyzer
+validates the 16-start cohort and the exact `reference_stage` work
+decomposition for factorial rows.
+Before reporting the four paired contrasts, the analyzer requires matching
+realized checkpoint evaluations within H0/H1 and within S0/S1 for each
+complex, seed, cap and repeat. Report achieved work alongside the
+comparisons since a fixed cap can leave unused quota. A gate smoke checks
+execution and accounting on its fixture. Broader paired comparison and
+held-out evidence remain
+required for policy selection. [Implementation PR #174](https://github.com/eightmm/FerrumDock/pull/174)

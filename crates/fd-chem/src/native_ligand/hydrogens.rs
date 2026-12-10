@@ -7,7 +7,8 @@ use crate::gateway::Isotope;
 use crate::{Bond, BondOrder, Element, HydrogenPolicy};
 use fd_core::Vec3;
 
-pub(super) fn complete(graph: &mut Graph) -> Result<(), Error> {
+pub(super) fn complete(graph: &mut Graph, supplied_h: Option<&[Vec3]>) -> Result<(), Error> {
+    let mut supplied = supplied_h.map(|h| h.iter().copied());
     let source_atoms = graph.atoms.len();
     for i in 0..source_atoms {
         let missing = graph.missing_hydrogens[i];
@@ -16,10 +17,19 @@ pub(super) fn complete(graph: &mut Graph) -> Result<(), Error> {
         }
         let atom = &graph.atoms[i];
         let parent = source_id(atom);
-        let positions = local_hydrogen_positions(graph, i, missing).ok_or(Error::Atom(
-            parent,
-            "cannot construct a nondegenerate local hydrogen geometry",
-        ))?;
+        let positions = match &mut supplied {
+            Some(h) => {
+                let positions: Vec<_> = h.take(usize::from(missing)).collect();
+                if positions.len() != usize::from(missing) {
+                    return Err(Error::Atom(parent, "missing embedded hydrogen coordinates"));
+                }
+                positions
+            }
+            None => local_hydrogen_positions(graph, i, missing).ok_or(Error::Atom(
+                parent,
+                "cannot construct a nondegenerate local hydrogen geometry",
+            ))?,
+        };
         for (ordinal, position_angstrom) in (1..=missing).zip(positions) {
             let j = graph.atoms.len();
             graph.atoms.push(NativeAtom {
@@ -42,6 +52,11 @@ pub(super) fn complete(graph: &mut Graph) -> Result<(), Error> {
             graph.delocalized_nitrogen.push(false);
             graph.aromatic_donor.push(false);
         }
+    }
+    if supplied.is_some_and(|mut h| h.next().is_some()) {
+        return Err(Error::Limit(
+            "unexpected extra embedded hydrogen coordinates",
+        ));
     }
     for (i, atom) in graph.atoms.iter().enumerate() {
         if !atom.position_angstrom.is_finite()
@@ -373,7 +388,6 @@ pub(super) fn apply_profile(
     retain_rows(&mut graph.hybrid, &kept);
     retain_rows(&mut graph.delocalized_nitrogen, &kept);
     retain_rows(&mut graph.aromatic_donor, &kept);
-    retain_rows(&mut graph.declared_valence, &kept);
     graph.adj = adjacency(&graph.atoms, &graph.bonds);
     charges.partial_total_e = graph.atoms.iter().map(|a| a.partial_charge_e).sum();
     if (charges.partial_total_e - f64::from(charges.formal_total_e)).abs() > 1e-10 {
