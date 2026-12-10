@@ -22,7 +22,48 @@ fn identity(molecule: &PreparedMolecule) -> String {
     sha256_hex(format!("ad4-molecule-identity-v1\n{molecule:#?}").as_bytes())
 }
 
+/// Require a validated charge domain for native ligand artifacts used by AD4.
+/// External preparations without the native charge-domain marker retain their
+/// existing type and charge validation.
+pub fn validate_prepared_charge_domain(molecule: &PreparedMolecule) -> Result<(), EvalError> {
+    use crate::native_ligand::export::{
+        APPROXIMATE_AD4_ERROR, APPROXIMATE_DOMAIN, CHARGE_DOMAIN_PREFIX, GASTEIGER_DOMAIN,
+        PREPARATION_TOOL,
+    };
+    if molecule.provenance.role != MoleculeRole::Ligand {
+        return Ok(());
+    }
+    let mut markers = molecule
+        .remarks
+        .iter()
+        .filter_map(|line| line.strip_prefix(CHARGE_DOMAIN_PREFIX));
+    let domain = markers.next();
+    if markers.next().is_some() {
+        return Err(EvalError::InvalidInput(
+            "duplicate native ligand charge-domain marker",
+        ));
+    }
+    match domain {
+        Some(value) if value.strip_prefix(' ') == Some(GASTEIGER_DOMAIN) => Ok(()),
+        Some(value) if value.strip_prefix(' ') == Some(APPROXIMATE_DOMAIN) => {
+            Err(EvalError::InvalidInput(APPROXIMATE_AD4_ERROR))
+        }
+        Some(_) => Err(EvalError::InvalidInput(
+            "invalid native ligand charge-domain marker",
+        )),
+        None if molecule.provenance.schema_version == crate::manifest::SCHEMA_VERSION
+            && molecule.provenance.preparation_tool == PREPARATION_TOOL =>
+        {
+            Err(EvalError::InvalidInput(
+                "missing native ligand charge-domain marker; re-prepare the ligand",
+            ))
+        }
+        None => Ok(()),
+    }
+}
+
 fn sites(molecule: &PreparedMolecule) -> Result<Vec<Ad4Site>, EvalError> {
+    validate_prepared_charge_domain(molecule)?;
     if molecule.atoms.is_empty() {
         return Err(EvalError::InvalidInput("AD4 molecule has no atoms"));
     }

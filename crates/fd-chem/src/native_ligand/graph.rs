@@ -592,6 +592,7 @@ impl Graph {
             root_atoms: root,
             torsions,
             bonded_exclusions,
+            charge_model,
             typing,
         })
     }

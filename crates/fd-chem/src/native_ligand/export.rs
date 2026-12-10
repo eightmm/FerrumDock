@@ -14,6 +14,12 @@ use crate::{sha256_hex, AdAtomType, BondOrder, Element, TYPING_POLICY};
 use std::fmt::{self, Write};
 use std::str::FromStr;
 
+pub(crate) const CHARGE_DOMAIN_PREFIX: &str = "REMARK FerrumDock charge-domain";
+pub(crate) const GASTEIGER_DOMAIN: &str = "rdkit-gasteiger12-v1";
+pub(crate) const APPROXIMATE_DOMAIN: &str = "approximate-sigma-v1";
+pub(crate) const APPROXIMATE_AD4_ERROR: &str =
+    "AD4 scoring does not support approximate-sigma-v1 ligand charges";
+
 pub const PDBQT_NAME: &str = "ligand.pdbqt";
 pub const PREPARATION_TOOL: &str = "ferrumdock-native";
 
@@ -37,6 +43,7 @@ pub struct ExportedLigand {
 pub enum ExportError {
     /// The scoring profile has no AD4/PDBQT atom-type representation.
     UnsupportedProfile,
+    ApproximateAd4Charges,
     UnsupportedAtom(usize, &'static str),
     Text(&'static str),
     Tree(&'static str),
@@ -46,6 +53,7 @@ pub enum ExportError {
 impl fmt::Display for ExportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ApproximateAd4Charges => f.write_str(APPROXIMATE_AD4_ERROR),
             Self::UnsupportedProfile => {
                 f.write_str("the ferrum-s0 profile has no PDBQT atom-type representation")
             }
@@ -99,7 +107,8 @@ fn ad_labels(
     }
     let labels: Vec<&'static str> = match &system.typing {
         Typing::FerrumS0(_) => return Err(ExportError::UnsupportedProfile),
-        Typing::Ad4(_) | Typing::Ad4TypesOnly(_) => (0..n)
+        Typing::Ad4TypesOnly(_) => return Err(ExportError::ApproximateAd4Charges),
+        Typing::Ad4(_) => (0..n)
             .map(|i| system.ad4_atom_type(i).map(|t| t.code()))
             .collect::<Option<_>>()
             .ok_or(ExportError::UnsupportedProfile)?,
@@ -261,6 +270,11 @@ fn pdbqt_text(
     }
     let joints = system.kinematics.joints();
     let mut out = format!("REMARK FerrumDock native ligand preparation {molecule_id}\n");
+    let domain = match system.charge_model {
+        super::PartialChargeModel::RdkitGasteiger12V1 => GASTEIGER_DOMAIN,
+        super::PartialChargeModel::ApproximateSigmaV1 => APPROXIMATE_DOMAIN,
+    };
+    writeln!(out, "{CHARGE_DOMAIN_PREFIX} {domain}").unwrap();
     let mut stack = vec![Step::Block(None)];
     while let Some(step) = stack.pop() {
         match step {
@@ -499,6 +513,7 @@ mod tests {
             let system = prepared.prepared();
             assert!(system.torsions().active >= 2);
             let (exported, loaded) = export(system, prepared.hydrogens());
+            crate::ad4::validate_prepared_charge_domain(&loaded).unwrap();
             assert!(exported.pdbqt.contains("\nROOT\n"));
             assert!(exported.pdbqt.contains("\nBRANCH "));
             assert!(exported
@@ -519,31 +534,64 @@ mod tests {
             .unwrap()
             .conformers
             .remove(0);
-        for profile in [NativeProfile::Vina, NativeProfile::Ad4] {
+        for profile in [
+            NativeProfile::Vina,
+            NativeProfile::Vinardo,
+            NativeProfile::Ad4,
+        ] {
             let prep = conformer.prepare(&graph, profile).unwrap();
+            if profile == NativeProfile::Ad4 {
+                assert!(prep.prepared.ad4_atom_type(0).is_some());
+                let options = ExportOptions {
+                    molecule_id: "unit-test",
+                    preparation_options: "",
+                    hydrogens: &prep.hydrogens,
+                };
+                assert_eq!(
+                    export_ligand(&prep.prepared, options),
+                    Err(ExportError::ApproximateAd4Charges)
+                );
+                continue;
+            }
             let (exported, loaded) = export(&prep.prepared, &prep.hydrogens);
+            assert_eq!(
+                crate::ad4::validate_prepared_charge_domain(&loaded),
+                Err(fd_core::EvalError::InvalidInput(APPROXIMATE_AD4_ERROR))
+            );
             assert!(exported.fdmol.contains("retained_parent="));
-            assert_round_trip_xs_or_ad4(&prep.prepared, &loaded, profile);
+            assert_round_trip(&prep.prepared, &loaded);
         }
     }
 
-    fn assert_round_trip_xs_or_ad4(
-        system: &PreparedLigandSystem,
-        loaded: &PreparedMolecule,
-        profile: NativeProfile,
-    ) {
-        if profile == NativeProfile::Ad4 {
-            for (i, _) in system.atoms().iter().enumerate() {
-                let atom = &loaded.atoms[loaded.serial_to_index[&(i as u32 + 1)]];
-                assert_eq!(
-                    atom.raw.raw_ad_type,
-                    system.ad4_atom_type(i).unwrap().code()
-                );
-            }
-            assert_eq!(loaded.active_torsion_count, system.torsions().active);
-        } else {
-            assert_round_trip(system, loaded);
+    #[test]
+    fn native_ad4_export_requires_a_single_validated_charge_marker() {
+        let prep = prepare_sdf_ligand(
+            BUTANOL.as_bytes(),
+            SdfVersion::V3000,
+            NativeLigandOptions {
+                profile: NativeProfile::Ad4,
+                hydrogen_addition: HydrogenAddition::ExplicitOnly,
+            },
+        )
+        .unwrap();
+        let (_, mut loaded) = export(prep.prepared(), prep.hydrogens());
+        for (i, _) in prep.prepared().atoms().iter().enumerate() {
+            let atom = &loaded.atoms[loaded.serial_to_index[&(i as u32 + 1)]];
+            assert_eq!(
+                atom.raw.raw_ad_type,
+                prep.prepared().ad4_atom_type(i).unwrap().code()
+            );
         }
+        crate::ad4::validate_prepared_charge_domain(&loaded).unwrap();
+        let marker = format!("{CHARGE_DOMAIN_PREFIX} {GASTEIGER_DOMAIN}");
+        loaded.remarks.push(marker.clone());
+        assert!(crate::ad4::validate_prepared_charge_domain(&loaded).is_err());
+        loaded.remarks.retain(|line| line != &marker);
+        assert!(crate::ad4::validate_prepared_charge_domain(&loaded).is_err());
+        loaded
+            .remarks
+            .push(format!("{CHARGE_DOMAIN_PREFIX} unknown"));
+        assert!(crate::ad4::validate_prepared_charge_domain(&loaded).is_err());
     }
 
     #[test]

@@ -192,6 +192,7 @@ pub struct PreparedLigandSystem {
     root_atoms: Vec<usize>,
     torsions: TorsionCounts,
     bonded_exclusions: std::collections::BTreeMap<(usize, usize), u8>,
+    charge_model: PartialChargeModel,
     typing: scoring::Typing,
 }
 

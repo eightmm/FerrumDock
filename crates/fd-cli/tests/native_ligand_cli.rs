@@ -137,6 +137,15 @@ fn sdf_prepares_inspects_and_scores() {
         ]));
         assert_ok(&bin(&["inspect-prepared", &format!("{dir}/ligand.fdmol")]));
     }
+    assert_ok(&bin(&[
+        "score-complex",
+        "--scoring",
+        "ad4",
+        "--receptor",
+        &fixture("receptor.fdmol"),
+        "--ligand",
+        &format!("{out}-ad4/ligand.fdmol"),
+    ]));
     let fdmol = format!("{out}-vina/ligand.fdmol");
     let scored = bin(&[
         "score-complex",
@@ -206,4 +215,52 @@ fn overwrite_guard_blocks_until_requested() {
     assert_eq!(fs::read(format!("{out}/ligand.fdmol")).unwrap(), before);
     assert_ok(&run("CCN", &["--overwrite"]));
     assert_ne!(fs::read(format!("{out}/ligand.fdmol")).unwrap(), before);
+}
+
+#[test]
+fn approximate_ester_charges_remain_restricted_after_export() {
+    let scratch = Scratch::new("charge-domain");
+    for profile in ["vina", "vinardo", "ad4"] {
+        let out = scratch.path(profile);
+        let prepared = bin(&[
+            "prepare-ligand-native",
+            "--smiles",
+            "CC(=O)OC",
+            "--scoring",
+            profile,
+            "--out-dir",
+            &out,
+        ]);
+        if profile == "ad4" {
+            assert!(!prepared.status.success());
+            assert!(
+                stderr(&prepared).contains("charge"),
+                "{}",
+                stderr(&prepared)
+            );
+            assert!(!Path::new(&out).join("ligand.fdmol").exists());
+            continue;
+        }
+        assert_ok(&prepared);
+        let score = |scoring| {
+            bin(&[
+                "score-complex",
+                "--receptor",
+                &fixture("receptor.fdmol"),
+                "--ligand",
+                &format!("{out}/ligand.fdmol"),
+                "--scoring",
+                scoring,
+            ])
+        };
+        assert_ok(&score(profile));
+        let rejected = score("ad4");
+        assert!(!rejected.status.success());
+        assert!(
+            stderr(&rejected)
+                .contains("AD4 scoring does not support approximate-sigma-v1 ligand charges"),
+            "{}",
+            stderr(&rejected)
+        );
+    }
 }
