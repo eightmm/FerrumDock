@@ -100,7 +100,7 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir PATH
                   [--backend cpu|cuda] [--scoring vina|vinardo]
                   [--seed N] [--num-seeds N] [--seeds S1,S2,...]
-                  [--parquet-dir NEW_DIR]
+                  [--parquet-dir NEW_DIR [--result-schema preview|v1]]
                   [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N]
                   [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
@@ -156,6 +156,8 @@ prepared-complex dock accepts --refine-scoring ferrum-s0, ferrum-s1, or ferrum-s
 S1 requires --ferrum-features (fd-ferrum-features-v1). S2 requires
 --ferrum-features (fd-ferrum-features-v2) and --ferrum-s2-parameters.
 Ferrum refinement uses CPU FP64 and ranks by its physical energy.
+--result-schema v1 writes canonical fd-result-v1 (single seed, --refine-direct
+none or rescore, Vina/Vinardo); the default preview schema is unchanged.
 --parquet-dir supports mixed-profile results for single-seed CPU grid search
 with Ferrum S0 rescore, without --refine-top-k or --restraints-json.
 --refine-top-k limits refinement to that many diverse poses.

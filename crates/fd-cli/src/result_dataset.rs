@@ -3,6 +3,7 @@
 
 mod canonical;
 mod canonical_codec;
+mod canonical_dock;
 mod export;
 mod limits;
 mod mixed;
@@ -52,6 +53,17 @@ const MAX_GRAPH_ENTRIES: usize = 2_000_000;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Source<'a> = (&'a PreparedMolecule, &'a [u8], &'a [u8]);
 type Column = (FieldRef, ArrayRef);
+
+/// Opt-in canonical `fd-result-v1` publication of one single-seed dock run.
+pub(super) fn write_canonical_dock(
+    path: &Path,
+    run: &RunManifestInput,
+    profile_tag: &str,
+    rec: (&PreparedMolecule, &[u8]),
+    lig: (&PreparedMolecule, &[u8]),
+) -> Result<()> {
+    canonical_dock::write(path, run, profile_tag, rec, lig)
+}
 
 pub(super) fn check_size(
     r: &PreparedSnapshot,
