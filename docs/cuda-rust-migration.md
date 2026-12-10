@@ -384,3 +384,13 @@ Rust PTX despite that gap and removes the former C++ sources and PTX. FerrumDock
 adopted Apache-2.0 for its own code on 2026-12-07. Finalize notices for bundled
 PTX and cuda-oxide before distributing new artifacts.
 [D-015](open-decisions.md#d-015--q-019-resolution) · [Release checklist](release-checklist.md#5-license-provenance-and-dependency-notices)
+
+## 8. Blackwell CR-06 & live `fd-cuda` validation (`#189 G1`, 2026-12-10)
+
+Executed against `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition` (`CC 12.0`, `driver=13000`, `188` SMs) at `ec4c87e`:
+
+- **`cargo test -p fd-cuda --locked --offline -- --include-ignored --test-threads=1`:** passed `234 / 234` across all library (`122`) and integration suites (`ad4_direct` `4`, `coop_and_resident_mc` `5`, `cuda_rust_cr01_pair_poc` `4`, `cuda_rust_cr02_grid_build` `2`, `cuda_rust_cr02_grid_poc` `1`, `cuda_rust_cr05_local_opt` `1`, `cuda_rust_cr06_coop_opt` `1`, `cuda_rust_cr07_resident_mc` `4`, `ferrum_s0` `11`, `hetero_dispatch` `3`, `multi_gpu_and_batch` `11`, `native_*` `44`, `resource_and_async` `6`, `ws05_ragged_blackwell` `3`, `ws21_pose_grid` `1`, `ws30a_dispatch_feasibility` `7`; `0` failed, `0` ignored).
+- **CR-06 cooperative local-opt (`live_cuda_cooperative_local_opt_matches_cpu_and_thread`):** passed (`53.93 s`).
+  - **3-step strict parity (`n=16`):** `3ptb` `Opt00Bfgs` `max|dE|=1.097e-5`, `max_rmsd=4.859e-6 A`, `max_eval_diff=0`; `Opt01Lbfgs` `max|dE|=1.907e-6`, `max_rmsd=5.817e-7 A`, `max_eval_diff=0`; `1hsg` `Opt00Bfgs` `max|dE|=2.594e-4`, `max_rmsd=1.160e-5 A`, `max_eval_diff=0`; `Opt01Lbfgs` `max|dE|=8.392e-5`, `max_rmsd=2.014e-6 A`, `max_eval_diff=0`.
+  - **150-iteration workload:** `1hsg batch=16 Opt00Bfgs` `thread=1167.039ms` (`mean=-16.0143`) vs `warp=737.613ms` (`mean=-16.1139`, `1.58x` speedup); `batch=256 Opt00Bfgs` `thread=1722.519ms` (`mean=-19.3201`) vs `warp=773.047ms` (`mean=-19.3436`, `2.23x` speedup). Endpoint energies match the CPU FP64 oracle for every pose.
+  - **Root-cause trace of historical Ada `batch=16` `0.23356` mean gap (`#177`):** `WarpPerPose` uses tree butterfly reduction (`device/fd-cuda-kernels/src/lib.rs:4118-4149` `local_opt::group_reduce` -> `warp_sum_f32`) whereas `ThreadPerPose` accumulates sequentially in FP32; single-pose FP32 rounding near Armijo line-search boundaries branches late iterations (`1hsg` `max|dE|=3.750` at `batch=16`, `16.50` at `batch=256` on Blackwell while endpoint CPU oracle parity holds). This confirms Blackwell compliance; RTX 4070 `batch=16` reproduction remains Ada-hardware-dependent.
