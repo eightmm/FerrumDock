@@ -866,8 +866,7 @@ fn run_factorial_inner(
                 acct.cancelled = true;
                 break;
             }
-            if !slots[slot].initialized || (diag.cooperative && slots[slot].remaining_suffix == 0)
-            {
+            if !slots[slot].initialized || (diag.cooperative && slots[slot].remaining_suffix == 0) {
                 continue;
             }
             // In H1/S1, slots index 0 and 1 (slots 0, 4) restart fresh; indices 2 and 3 (slots 8, 12) use bank.
@@ -966,12 +965,9 @@ fn run_factorial_inner(
         .promotion_work
         .checked_total()
         .ok_or(SearchError::EvaluatorMismatch("promotion work overflow"))?;
-    let terminal_budget = diag
-        .promotion_budget
-        .checked_sub(spent_promotion)
-        .ok_or(SearchError::EvaluatorMismatch(
-            "promotion work exceeded reserve",
-        ))?;
+    let terminal_budget = diag.promotion_budget.checked_sub(spent_promotion).ok_or(
+        SearchError::EvaluatorMismatch("promotion work exceeded reserve"),
+    )?;
     promote_pending(
         queues,
         promotion,
@@ -1488,7 +1484,8 @@ mod tests {
         assert!(diag.promotion_work.checked_total().unwrap() <= diag.promotion_budget);
         assert_eq!(
             result.work.checked_total().unwrap(),
-            diag.search_work.checked_total().unwrap() + diag.promotion_work.checked_total().unwrap()
+            diag.search_work.checked_total().unwrap()
+                + diag.promotion_work.checked_total().unwrap()
         );
         assert!(result.work.checked_total().unwrap() <= 4096);
         assert!(legacy.work.checked_total().unwrap() <= 4096);
