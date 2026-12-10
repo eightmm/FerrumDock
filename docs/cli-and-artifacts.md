@@ -723,8 +723,18 @@ or unreadable manifests, CUDA discovery failure and invisible ordinals exit 1.
 Discovery for multiple ordinals precedes overwrite invalidation. A completed
 batch writes both batch files and exits 0 if every task completed or 1 if a
 task failed. A fatal worker or batch-level error can exit 1 before the batch
-manifest is written. Physical 2+ GPU execution and scaling remain unverified.
+manifest is written.
 [Multi-device runtime](multi-device-runtime.md), [Screening tests](../crates/fd-cli/tests/screen_cli.rs)
+
+The two-device CLI integration test passed on one Linux node with 2× RTX 5070 Ti
+and one with 2× RTX 4070 Ti SUPER. The prepared Vina resident-MC benchmark
+matched 32 tasks per arm in each of two repeats on each node. The median
+one-device to two-device wall-time ratios for static scheduling were 1.74×
+on the RTX 5070 Ti node and 1.72× on the RTX 4070 Ti SUPER node. Four-device
+scaling, dynamic-schedule throughput, and this paired workload on other GPU
+types remain unverified. The single-device CR-06 cooperative optimizer test
+failed on the RTX 4070 Ti SUPER and reproduced on the same device.
+[2026-12-10 hardware report](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md)
 
 ### Steric replica-exchange benchmark
 

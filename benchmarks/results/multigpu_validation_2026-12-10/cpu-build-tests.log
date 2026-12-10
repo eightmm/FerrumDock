@@ -1,0 +1,210 @@
+Command: cargo clean
+Exit code: 0
+Removed 0 files
+
+Command: cargo fmt --all -- --check
+Exit code: 0
+
+Command: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+Exit code: 0
+Finished `dev` profile [unoptimized] target(s) in 31.31s
+
+Command: cargo test --workspace --locked --offline --no-fail-fast
+Exit code: 0
+Finished `test` profile [unoptimized] target(s) in 3m 34s
+Running unittests src/lib.rs (target/multigpu-validation/build/debug/deps/fd_chem-038dc5256e2d7aff)
+test result: ok. 86 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.34s
+Running tests/ferrum_plan.rs (target/multigpu-validation/build/debug/deps/ferrum_plan-bf5b7fd5e15691da)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+Running tests/gateway_tests.rs (target/multigpu-validation/build/debug/deps/gateway_tests-cd716c6ca9a01b5a)
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.60s
+Running tests/imported_autogrid_reference.rs (target/multigpu-validation/build/debug/deps/imported_autogrid_reference-20196f31f9a35961)
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/native_ligand.rs (target/multigpu-validation/build/debug/deps/native_ligand-215aec64248474a6)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/native_preparation.rs (target/multigpu-validation/build/debug/deps/native_preparation-f9d3f211d80f679a)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+Running tests/native_torsions.rs (target/multigpu-validation/build/debug/deps/native_torsions-ffc89592617d7d8f)
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+Running tests/prep_adapter_tests.rs (target/multigpu-validation/build/debug/deps/prep_adapter_tests-a85c1f1c25392bc1)
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.65s
+Running tests/real_pdb_fixtures.rs (target/multigpu-validation/build/debug/deps/real_pdb_fixtures-cb65304ca9800790)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+Running tests/real_pdb_scoring.rs (target/multigpu-validation/build/debug/deps/real_pdb_scoring-2b735cd0c31fd276)
+test result: ok. 9 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 16.21s
+Running tests/result_identity.rs (target/multigpu-validation/build/debug/deps/result_identity-6afb3476fe59b8f5)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+Running tests/roundtrip.rs (target/multigpu-validation/build/debug/deps/roundtrip-a78305cd1b71c374)
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+Running tests/ws29a_native_ligand_prep.rs (target/multigpu-validation/build/debug/deps/ws29a_native_ligand_prep-94b06a404734fc1e)
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+Running unittests src/lib.rs (target/multigpu-validation/build/debug/deps/fd_cli-33884b59c32365c7)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.50s
+Running unittests src/main.rs (target/multigpu-validation/build/debug/deps/ferrumdock-421f2446086448fa)
+test result: ok. 146 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 7.32s
+Running tests/ad4_cuda_autogrid.rs (target/multigpu-validation/build/debug/deps/ad4_cuda_autogrid-18eaf56407ffafe0)
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/ad4_cuda_minimize.rs (target/multigpu-validation/build/debug/deps/ad4_cuda_minimize-3e637c103e2905c8)
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.29s
+Running tests/cli.rs (target/multigpu-validation/build/debug/deps/cli-16dbe3b875c87bb9)
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.76s
+Running tests/dock_real_pdb.rs (target/multigpu-validation/build/debug/deps/dock_real_pdb-a3d0bccd2f6c9e26)
+test result: ok. 21 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 11.59s
+Running tests/ensemble_dock_cli.rs (target/multigpu-validation/build/debug/deps/ensemble_dock_cli-9821ddee05ca545f)
+test result: ok. 16 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 1.09s
+Running tests/ferrum_score.rs (target/multigpu-validation/build/debug/deps/ferrum_score-ab5993cbd30dbede)
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.77s
+Running tests/fixed_chart.rs (target/multigpu-validation/build/debug/deps/fixed_chart-fc06fa08c165e578)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.28s
+Running tests/native_preparation_cli.rs (target/multigpu-validation/build/debug/deps/native_preparation_cli-ce1f1118c4b7238f)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+Running tests/pocket_dock_cli.rs (target/multigpu-validation/build/debug/deps/pocket_dock_cli-cae008401b3d3be0)
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s
+Running tests/receptor_sidechains_cli.rs (target/multigpu-validation/build/debug/deps/receptor_sidechains_cli-d6874b521e2f05aa)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.37s
+Running tests/research_api.rs (target/multigpu-validation/build/debug/deps/research_api-f9a225f00eb81607)
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.68s
+Running tests/result_dataset.rs (target/multigpu-validation/build/debug/deps/result_dataset-782970a1e34152a1)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.69s
+Running tests/screen_cli.rs (target/multigpu-validation/build/debug/deps/screen_cli-47902d6ffab84ebe)
+test result: ok. 29 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 11.69s
+Running tests/screen_intake.rs (target/multigpu-validation/build/debug/deps/screen_intake-db68860557148086)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/screen_parquet.rs (target/multigpu-validation/build/debug/deps/screen_parquet-218a6fda190bda28)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.02s
+Running tests/search_opt_ins.rs (target/multigpu-validation/build/debug/deps/search_opt_ins-cc21636a28ba618b)
+test result: ok. 11 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 18.48s
+Running tests/ws21_operations.rs (target/multigpu-validation/build/debug/deps/ws21_operations-465eff178c62ec1f)
+test result: ok. 5 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 4.39s
+Running tests/ws26_capability_report.rs (target/multigpu-validation/build/debug/deps/ws26_capability_report-4b69fc48ae236933)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+Running tests/ws26_conformance.rs (target/multigpu-validation/build/debug/deps/ws26_conformance-959ea5d120fec510)
+test result: ok. 12 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 2.61s
+Running tests/ws28c_sdf_export.rs (target/multigpu-validation/build/debug/deps/ws28c_sdf_export-58bf8f4af74f2516)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.49s
+Running tests/ws30c_cpu_no_cuda_probe.rs (target/multigpu-validation/build/debug/deps/ws30c_cpu_no_cuda_probe-91e1dc77cd95e8f4)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.09s
+Running unittests src/lib.rs (target/multigpu-validation/build/debug/deps/fd_core-d40a13c5753fc2fc)
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+Running unittests src/lib.rs (target/multigpu-validation/build/debug/deps/fd_cuda-3b3071391293fdce)
+test result: ok. 99 passed; 0 failed; 23 ignored; 0 measured; 0 filtered out; finished in 14.44s
+Running tests/ad4_direct.rs (target/multigpu-validation/build/debug/deps/ad4_direct-ca398073300a47bf)
+test result: ok. 0 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/coop_and_resident_mc.rs (target/multigpu-validation/build/debug/deps/coop_and_resident_mc-0fec1684c14d904b)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/cuda_rust_cr01_pair_poc.rs (target/multigpu-validation/build/debug/deps/cuda_rust_cr01_pair_poc-770447e1b74fc7cc)
+test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.16s
+Running tests/cuda_rust_cr02_grid_build.rs (target/multigpu-validation/build/debug/deps/cuda_rust_cr02_grid_build-2876a4fff3c52fff)
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/cuda_rust_cr02_grid_poc.rs (target/multigpu-validation/build/debug/deps/cuda_rust_cr02_grid_poc-06a58500647a2109)
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/cuda_rust_cr05_local_opt.rs (target/multigpu-validation/build/debug/deps/cuda_rust_cr05_local_opt-b36b58fb6d3d0c51)
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/cuda_rust_cr06_coop_opt.rs (target/multigpu-validation/build/debug/deps/cuda_rust_cr06_coop_opt-dc719725cdeeb207)
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/cuda_rust_cr07_resident_mc.rs (target/multigpu-validation/build/debug/deps/cuda_rust_cr07_resident_mc-26592dd1571bc6c4)
+test result: ok. 0 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/ferrum_s0.rs (target/multigpu-validation/build/debug/deps/ferrum_s0-55e5125ee28bfef5)
+test result: ok. 1 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/hetero_dispatch.rs (target/multigpu-validation/build/debug/deps/hetero_dispatch-4712230193268097)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/multi_gpu_and_batch.rs (target/multigpu-validation/build/debug/deps/multi_gpu_and_batch-e1f3be2b37a19527)
+test result: ok. 8 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.17s
+Running tests/native_csa_live.rs (target/multigpu-validation/build/debug/deps/native_csa_live-d2a136e2875a2552)
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/native_ferrum_mc_bank.rs (target/multigpu-validation/build/debug/deps/native_ferrum_mc_bank-93911f357d41728d)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/native_ferrum_mc_control.rs (target/multigpu-validation/build/debug/deps/native_ferrum_mc_control-258da77ab641321c)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/native_ferrum_mc_geometry.rs (target/multigpu-validation/build/debug/deps/native_ferrum_mc_geometry-135c46ae78b6c87a)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/native_lga_live.rs (target/multigpu-validation/build/debug/deps/native_lga_live-7fa81dc3ff4d806e)
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/native_population_csa_bank.rs (target/multigpu-validation/build/debug/deps/native_population_csa_bank-54f50d0f100cb369)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/native_population_csa_moves.rs (target/multigpu-validation/build/debug/deps/native_population_csa_moves-ca85115481f0501d)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/native_population_lga.rs (target/multigpu-validation/build/debug/deps/native_population_lga-76c619ce6831049c)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/native_population_lga_moves.rs (target/multigpu-validation/build/debug/deps/native_population_lga_moves-c9c7e98c65f46442)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/native_population_lga_update.rs (target/multigpu-validation/build/debug/deps/native_population_lga_update-4eb50e6188848328)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/native_population_rng.rs (target/multigpu-validation/build/debug/deps/native_population_rng-216ad6fbb289c28f)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/native_population_settle.rs (target/multigpu-validation/build/debug/deps/native_population_settle-bfeb419ccce247b3)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/native_population_work.rs (target/multigpu-validation/build/debug/deps/native_population_work-06d217371b0bac60)
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/resource_and_async.rs (target/multigpu-validation/build/debug/deps/resource_and_async-4cec0568bd22eb88)
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/ws05_ragged_blackwell.rs (target/multigpu-validation/build/debug/deps/ws05_ragged_blackwell-bfd48e70792dcf18)
+test result: ok. 1 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.10s
+Running tests/ws21_pose_grid.rs (target/multigpu-validation/build/debug/deps/ws21_pose_grid-e006c83953b3715b)
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/ws30a_dispatch_feasibility.rs (target/multigpu-validation/build/debug/deps/ws30a_dispatch_feasibility-5796924fb57e6fe6)
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running unittests src/lib.rs (target/multigpu-validation/build/debug/deps/fd_optim-c0bc8cc318f4905f)
+test result: ok. 79 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.22s
+Running tests/cache_and_checkpoint.rs (target/multigpu-validation/build/debug/deps/cache_and_checkpoint-f9a493306f3e2066)
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+Running tests/csa_and_strategy.rs (target/multigpu-validation/build/debug/deps/csa_and_strategy-ceebed4b7a6ed423)
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+Running tests/decoy_dataset.rs (target/multigpu-validation/build/debug/deps/decoy_dataset-1cbcd445afc77c0f)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+Running tests/geom_precond.rs (target/multigpu-validation/build/debug/deps/geom_precond-ee5a835b88bc986e)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+Running tests/lga_strategy.rs (target/multigpu-validation/build/debug/deps/lga_strategy-9b2346cfa068a5af)
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/population_accounting.rs (target/multigpu-validation/build/debug/deps/population_accounting-607275f6ce93db1e)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/shared_initial_poses.rs (target/multigpu-validation/build/debug/deps/shared_initial_poses-c8021e0693c65850)
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/slurm_shard.rs (target/multigpu-validation/build/debug/deps/slurm_shard-73c369f29ba8558e)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/stereo_rmsd.rs (target/multigpu-validation/build/debug/deps/stereo_rmsd-72b546ad316e96a4)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/streaming_pipeline.rs (target/multigpu-validation/build/debug/deps/streaming_pipeline-3430d7b83333c57d)
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/telemetry.rs (target/multigpu-validation/build/debug/deps/telemetry-eb75626964f28f8f)
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/ws29b_conformers.rs (target/multigpu-validation/build/debug/deps/ws29b_conformers-bbe168ac7fc489a3)
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+Running unittests src/lib.rs (target/multigpu-validation/build/debug/deps/fd_scoring-9146894cd9dffcac)
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.55s
+Running tests/ad4_custom_rescore.rs (target/multigpu-validation/build/debug/deps/ad4_custom_rescore-dbed73f8d3f12ae4)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/ad4_grid.rs (target/multigpu-validation/build/debug/deps/ad4_grid-b0185cfe6d82b945)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+Running tests/ad4_pose.rs (target/multigpu-validation/build/debug/deps/ad4_pose-db935e52acaaa042)
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.10s
+Running tests/custom_and_ad4_map.rs (target/multigpu-validation/build/debug/deps/custom_and_ad4_map-e6d846ccb557cf80)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/ferrum_pose.rs (target/multigpu-validation/build/debug/deps/ferrum_pose-6e367dc41111356f)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+Running tests/ferrum_reference.rs (target/multigpu-validation/build/debug/deps/ferrum_reference-9e7b253b337a78cb)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/plugin_registry.rs (target/multigpu-validation/build/debug/deps/plugin_registry-da98f1c1df0fc1df)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/profile_oracle.rs (target/multigpu-validation/build/debug/deps/profile_oracle-d09e01d181e7d391)
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+Running tests/scoring_differential_oracle.rs (target/multigpu-validation/build/debug/deps/scoring_differential_oracle-fb3b0579d938a921)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.40s
+Running tests/sidechain_energy_fd.rs (target/multigpu-validation/build/debug/deps/sidechain_energy_fd-2f9fa309beedbcae)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Doc-tests fd_chem
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Doc-tests fd_cli
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Doc-tests fd_core
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Doc-tests fd_cuda
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Doc-tests fd_optim
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Doc-tests fd_scoring
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Command: cargo build --release -p fd-cli --locked --offline
+Exit code: 0
+Finished `release` profile [optimized] target(s) in 1m 27s

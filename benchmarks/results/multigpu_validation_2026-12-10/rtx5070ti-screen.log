@@ -1,0 +1,169 @@
+warmup
+Command: '{BINARY}' screen --manifest '{OUT}/warmup.json' --out-dir '{OUT}/warmup' --backend cuda --resident-mc --devices 0,1 --device-schedule static --scoring vina --optimizer opt00 --rmsd-metric direct --refine-direct none --exhaustiveness 4 --mc-steps 2 --local-evals 128 --num-modes 9 --cpu-threads 8 --max-inflight 4 --grid-cache-entries 4
+Exit code: 0
+stdout:
+FerrumDock CUDA screening finished (experimental device-local screening; analytic vina pair terms)
+out_dir = {PRIVATE_PATH}
+backend = cuda
+search_strategy = mc-chains@1
+rmsd_metric = direct
+optimizer = opt00
+scoring = vina
+tasks_total = 4
+tasks_completed = 4
+tasks_failed = 0
+grid_cache_hits = 0
+grid_cache_misses = 4
+grid_evictions = 0
+batches_dispatched = 4
+packed_launches = 2
+packed_tasks = 4
+total_ms = 1162.620
+prepare_ms_total = 21.877
+grid_build_ms_total = 864.997
+search_ms_total = 134.575
+refine_direct_ms_total = 0.000
+direct_refine_evaluations = 0
+write_ms_total = 469.623
+cuda_kernel_ms_total = 141.714
+throughput_tasks_per_sec = 3.441
+throughput_evaluations_per_sec = 5408.475
+ligand_buckets = 17-32_t3-7:1(1/1 ok,mean=340.9ms,p95=340.9ms); 33-64_t16+:1(1/1 ok,mean=372.8ms,p95=372.8ms); 33-64_t8-15:1(1/1 ok,mean=371.7ms,p95=371.7ms); le16_t0-2:1(1/1 ok,mean=405.7ms,p95=405.7ms)
+
+stderr:
+
+repeat-1-gpu-1
+Command: '{BINARY}' screen --manifest '{OUT}/workload.json' --out-dir '{OUT}/repeat-1-gpu-1' --backend cuda --resident-mc --devices 0 --device-schedule static --scoring vina --optimizer opt00 --rmsd-metric direct --refine-direct none --exhaustiveness 64 --mc-steps 30 --local-evals 128 --num-modes 9 --cpu-threads 8 --max-inflight 4 --grid-cache-entries 4
+Exit code: 0
+stdout:
+FerrumDock CUDA screening finished (experimental device-local screening; analytic vina pair terms)
+out_dir = {PRIVATE_PATH}
+backend = cuda
+search_strategy = mc-chains@1
+rmsd_metric = direct
+optimizer = opt00
+scoring = vina
+tasks_total = 32
+tasks_completed = 32
+tasks_failed = 0
+grid_cache_hits = 28
+grid_cache_misses = 4
+grid_evictions = 0
+batches_dispatched = 32
+packed_launches = 13
+packed_tasks = 29
+total_ms = 8278.479
+prepare_ms_total = 155.766
+grid_build_ms_total = 850.600
+search_ms_total = 6790.684
+refine_direct_ms_total = 0.000
+direct_refine_evaluations = 0
+write_ms_total = 3559.378
+cuda_kernel_ms_total = 11058.719
+throughput_tasks_per_sec = 3.865
+throughput_evaluations_per_sec = 951514.880
+ligand_buckets = 17-32_t3-7:8(8/8 ok,mean=289.6ms,p95=483.6ms); 33-64_t16+:8(8/8 ok,mean=432.5ms,p95=506.7ms); 33-64_t8-15:8(8/8 ok,mean=428.7ms,p95=518.8ms); le16_t0-2:8(8/8 ok,mean=268.7ms,p95=538.7ms)
+
+stderr:
+
+repeat-1-gpu-2
+Command: '{BINARY}' screen --manifest '{OUT}/workload.json' --out-dir '{OUT}/repeat-1-gpu-2' --backend cuda --resident-mc --devices 0,1 --device-schedule static --scoring vina --optimizer opt00 --rmsd-metric direct --refine-direct none --exhaustiveness 64 --mc-steps 30 --local-evals 128 --num-modes 9 --cpu-threads 8 --max-inflight 4 --grid-cache-entries 4
+Exit code: 0
+stdout:
+FerrumDock CUDA screening finished (experimental device-local screening; analytic vina pair terms)
+out_dir = {PRIVATE_PATH}
+backend = cuda
+search_strategy = mc-chains@1
+rmsd_metric = direct
+optimizer = opt00
+scoring = vina
+tasks_total = 32
+tasks_completed = 32
+tasks_failed = 0
+grid_cache_hits = 28
+grid_cache_misses = 4
+grid_evictions = 0
+batches_dispatched = 16
+packed_launches = 8
+packed_tasks = 32
+total_ms = 4761.454
+prepare_ms_total = 157.375
+grid_build_ms_total = 864.287
+search_ms_total = 4459.647
+refine_direct_ms_total = 0.000
+direct_refine_evaluations = 0
+write_ms_total = 1967.964
+cuda_kernel_ms_total = 5622.500
+throughput_tasks_per_sec = 6.721
+throughput_evaluations_per_sec = 1654346.914
+ligand_buckets = 17-32_t3-7:8(8/8 ok,mean=208.3ms,p95=388.2ms); 33-64_t16+:8(8/8 ok,mean=208.9ms,p95=392.2ms); 33-64_t8-15:8(8/8 ok,mean=255.1ms,p95=445.2ms); le16_t0-2:8(8/8 ok,mean=258.8ms,p95=508.4ms)
+
+stderr:
+
+repeat-2-gpu-2
+Command: '{BINARY}' screen --manifest '{OUT}/workload.json' --out-dir '{OUT}/repeat-2-gpu-2' --backend cuda --resident-mc --devices 0,1 --device-schedule static --scoring vina --optimizer opt00 --rmsd-metric direct --refine-direct none --exhaustiveness 64 --mc-steps 30 --local-evals 128 --num-modes 9 --cpu-threads 8 --max-inflight 4 --grid-cache-entries 4
+Exit code: 0
+stdout:
+FerrumDock CUDA screening finished (experimental device-local screening; analytic vina pair terms)
+out_dir = {PRIVATE_PATH}
+backend = cuda
+search_strategy = mc-chains@1
+rmsd_metric = direct
+optimizer = opt00
+scoring = vina
+tasks_total = 32
+tasks_completed = 32
+tasks_failed = 0
+grid_cache_hits = 28
+grid_cache_misses = 4
+grid_evictions = 0
+batches_dispatched = 16
+packed_launches = 8
+packed_tasks = 32
+total_ms = 4745.121
+prepare_ms_total = 171.020
+grid_build_ms_total = 864.590
+search_ms_total = 4449.891
+refine_direct_ms_total = 0.000
+direct_refine_evaluations = 0
+write_ms_total = 1980.223
+cuda_kernel_ms_total = 5613.545
+throughput_tasks_per_sec = 6.744
+throughput_evaluations_per_sec = 1660041.109
+ligand_buckets = 17-32_t3-7:8(8/8 ok,mean=208.0ms,p95=389.9ms); 33-64_t16+:8(8/8 ok,mean=211.0ms,p95=394.0ms); 33-64_t8-15:8(8/8 ok,mean=254.6ms,p95=445.9ms); le16_t0-2:8(8/8 ok,mean=259.6ms,p95=499.8ms)
+
+stderr:
+
+repeat-2-gpu-1
+Command: '{BINARY}' screen --manifest '{OUT}/workload.json' --out-dir '{OUT}/repeat-2-gpu-1' --backend cuda --resident-mc --devices 0 --device-schedule static --scoring vina --optimizer opt00 --rmsd-metric direct --refine-direct none --exhaustiveness 64 --mc-steps 30 --local-evals 128 --num-modes 9 --cpu-threads 8 --max-inflight 4 --grid-cache-entries 4
+Exit code: 0
+stdout:
+FerrumDock CUDA screening finished (experimental device-local screening; analytic vina pair terms)
+out_dir = {PRIVATE_PATH}
+backend = cuda
+search_strategy = mc-chains@1
+rmsd_metric = direct
+optimizer = opt00
+scoring = vina
+tasks_total = 32
+tasks_completed = 32
+tasks_failed = 0
+grid_cache_hits = 28
+grid_cache_misses = 4
+grid_evictions = 0
+batches_dispatched = 32
+packed_launches = 8
+packed_tasks = 24
+total_ms = 8276.447
+prepare_ms_total = 154.728
+grid_build_ms_total = 848.389
+search_ms_total = 6825.365
+refine_direct_ms_total = 0.000
+direct_refine_evaluations = 0
+write_ms_total = 2543.819
+cuda_kernel_ms_total = 11133.752
+throughput_tasks_per_sec = 3.866
+throughput_evaluations_per_sec = 951748.536
+ligand_buckets = 17-32_t3-7:8(8/8 ok,mean=318.2ms,p95=452.9ms); 33-64_t16+:8(8/8 ok,mean=349.5ms,p95=478.3ms); 33-64_t8-15:8(8/8 ok,mean=343.7ms,p95=486.8ms); le16_t0-2:8(8/8 ok,mean=285.2ms,p95=507.2ms)
+
+stderr:
