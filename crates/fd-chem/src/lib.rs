@@ -31,6 +31,7 @@ pub mod molecule;
 pub mod native_embedding;
 pub mod native_ligand;
 pub mod native_preparation;
+pub mod native_rotamers;
 pub mod prep_adapter;
 pub mod result_identity;
 pub mod roundtrip;
