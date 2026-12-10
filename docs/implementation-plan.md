@@ -54,8 +54,8 @@ The synthetic optimizer demo and pair-scoring command check development plumbing
 > 2. Extend multi-complex `CR-08` quality and throughput validation of the
 >    Rust CUDA backend.
 > 3. Expand `FD-009` optimizer/search comparisons (`opt01` L-BFGS, `lga`/`csa`),
->    close `FD-003.04` upstream per-term/gradient comparisons, and run `FD-011`
->    live multi-GPU validation when a 2+ GPU host is assigned.
+>    close `FD-003.04` upstream per-term/gradient comparisons, and extend `FD-011`
+>    with four-device scaling and dynamic-schedule throughput measurements.
 > Record the actual device, driver, revision, and toolchain for each GPU measurement.
 
 Task completion requires source, tests, and evidence recorded together. A task is not complete because its future interface is declared. A later session should update this document with a commit or report link, rather than silently changing a checkbox.
@@ -77,7 +77,7 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | FD-008 | Real docking CLI and baseline validation | FD-007 | `fd-cli` (`dock`, `writer`, `manifest`), `dock_real_pdb` | Experimental CPU/CUDA `dock`, Vina/Vinardo, optional CPU final direct refinement (Q-007), and [FD-008.04 86-run PyPI Vina 1.2.7 comparison](../benchmarks/fd008_upstream_comparison.md) |
 | FD-009 | Controlled optimizer comparisons | FD-008 | `fd-cuda` (`fd009_optimizer_bench`), `benchmarks/` | Blackwell measurements include symmetry-corrected RMSD, three seeds and history ablation. `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md) |
 | FD-010 | Batched screening and scheduling | FD-008 | `fd-optim` (`scheduler`, `streaming`), `fd-cli` (`screen`), `fd-cuda::cross_ligand` | CLI bucketing and stage timings measured on one device. The shared-grid CUDA solver has separate library coverage. [Single-device report](../benchmarks/fd010_screening_report.md) |
-| FD-011 | Receptor heterogeneity and multi-GPU | FD-010 | `fd-cuda::multi_gpu`, `fd-cli` (`screen`) | Pool implemented with live single-GPU and simulated 2/4-device tests. `screen --devices` validates selected ordinals before dispatching static CUDA shards. Live validation on 2+ physical GPUs, dynamic scheduling and scaling measurements remain open. [Runtime](multi-device-runtime.md) |
+| FD-011 | Receptor heterogeneity and multi-GPU | FD-010 | `fd-cuda::multi_gpu`, `fd-cli` (`screen`) | Pool implemented with live single-GPU and simulated 2/4-device tests. `screen --devices` validates selected ordinals before dispatching static CUDA shards. Static Vina resident MC was measured on one node per model, with 32 tasks per arm and two paired repeats. The median one-device to two-device wall-time ratios were 1.74× for 2× RTX 5070 Ti and 1.72× for 2× RTX 4070 Ti SUPER. Four-device scaling, dynamic-schedule throughput and this paired workload on other GPU models remain open. [Two-device results](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md) |
 | FD-012 | External rescoring adapter (retired) | FD-008 | Removed in PR `#45` | Historical `ferrumdock rescore` subprocess command retired in PR `#45`; classical empirical docking and native `--refine-direct` retained |
 | CR-00..CR-08 | Gated CUDA Rust migration workstream cross-cutting FD-004/006/007/009/010/011/013 | FD-004, FD-006 | [`cuda-rust-migration.md`](cuda-rust-migration.md) | **Wave O17 uses bundled Rust PTX as the sole CUDA backend.** Multi-complex FD-009 scale profiling and remaining CR-08 validation are open. [Q-023](open-decisions.md) |
 | FD-013 | Initial supported release, environment matrix and packaging | FD-008, toolchain work begins with FD-004 | `docs/release-checklist.md`, CI | FerrumDock adopted Apache-2.0 for its own code on 2026-12-07. FD-013 release gates remain open. [D-015](open-decisions.md#d-015--q-019-resolution) · [Release checklist](release-checklist.md) |
@@ -336,9 +336,11 @@ Blackwell Max-Q (CC 12.0, driver 580.178.04), and bundled PTX. The
 - **FD-011 (`01b30b4`)**: `multi_gpu` owns a worker and byte-bounded grid cache
   per ordinal, with static partitioning or a work queue and per-device failure
   records. Evidence covers a single live GPU and fault injection with 2/4
-  simulated devices. The CLI now runs static device shards. Live validation on
-  2+ physical GPUs, a paired-batch comparator, dynamic CLI scheduling and
-  scaling measurements remain open.
+  simulated devices. Later evidence at `3ff0aa7` showed that both static and
+  dynamic CLI task ownership passed the physical two-device integration test
+  on RTX 5070 Ti and RTX 4070 Ti SUPER.
+  A paired-batch comparator and broader throughput qualification remain open.
+  [Two-device results](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md)
   [Device pool](../crates/fd-cuda/src/multi_gpu.rs), [integration tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs)
 - **FD-012.01/.02 (`075dc3a`)**: `fd-rescore-batch-v1` uses a synchronous
   subprocess with an explicit coordinate copy. It validates pose IDs and atom

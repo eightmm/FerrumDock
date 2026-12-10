@@ -1,0 +1,204 @@
+Command: cargo test -p fd-cuda --test cuda_rust_cr06_coop_opt --locked --offline -- --include-ignored --test-threads=1
+Exit code: 101
+    Finished `test` profile [unoptimized] target(s) in 0.07s
+     Running tests/cuda_rust_cr06_coop_opt.rs (target/multigpu-validation/build/debug/deps/cuda_rust_cr06_coop_opt-dc719725cdeeb207)
+
+running 1 test
+test live_cuda_cooperative_local_opt_matches_cpu_and_thread ... FAILED
+
+failures:
+
+---- live_cuda_cooperative_local_opt_matches_cpu_and_thread stdout ----
+GPU[0]: NVIDIA GeForce RTX 4070 Ti SUPER (CC 8.9, driver=13020, SMs=66)
+Complex 3ptb: atoms=12, torsions=1, intra_pairs=6, dim=7
+PASS 3ptb/Opt00Bfgs 3-step Thread vs Warp (n=16): max|dE|=1.097e-5, max_rmsd=4.859e-6 A, max_eval_diff=0
+PASS 3ptb/Opt01Lbfgs 3-step Thread vs Warp (n=16): max|dE|=1.907e-6, max_rmsd=5.817e-7 A, max_eval_diff=0
+BENCH 3ptb batch=16  Opt00Bfgs : thread=36.233ms, warp=17.296ms, warp_speedup_vs_thread=2.09x | mean_thread=-5.9021, mean_warp=-5.9155, max|dE|=1.135e-1, max_rmsd=4.765e-1 A
+BENCH 3ptb batch=16  Opt01Lbfgs: thread=37.625ms, warp=14.234ms, warp_speedup_vs_thread=2.64x | mean_thread=-5.8845, mean_warp=-5.8871, max|dE|=5.409e-2, max_rmsd=1.351e-1 A
+BENCH 3ptb batch=256 Opt00Bfgs : thread=51.474ms, warp=17.464ms, warp_speedup_vs_thread=2.95x | mean_thread=-5.8721, mean_warp=-5.8720, max|dE|=1.135e-1, max_rmsd=4.765e-1 A
+BENCH 3ptb batch=256 Opt01Lbfgs: thread=53.807ms, warp=18.536ms, warp_speedup_vs_thread=2.90x | mean_thread=-5.8817, mean_warp=-5.8814, max|dE|=1.589e-1, max_rmsd=3.205e-1 A
+Complex 1hsg: atoms=49, torsions=14, intra_pairs=786, dim=20
+PASS 1hsg/Opt00Bfgs 3-step Thread vs Warp (n=16): max|dE|=1.678e-4, max_rmsd=9.068e-6 A, max_eval_diff=0
+PASS 1hsg/Opt01Lbfgs 3-step Thread vs Warp (n=16): max|dE|=8.392e-5, max_rmsd=2.054e-6 A, max_eval_diff=0
+
+thread 'live_cuda_cooperative_local_opt_matches_cpu_and_thread' panicked at crates/fd-cuda/tests/cuda_rust_cr06_coop_opt.rs:288:17:
+1hsg/Opt00Bfgs batch=16 mean energy mismatch: thread=-16.014291003346443 vs warp=-16.2478546500206
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    live_cuda_cooperative_local_opt_matches_cpu_and_thread
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.36s
+
+error: test failed, to rerun pass `-p fd-cuda --test cuda_rust_cr06_coop_opt`
+
+Command: cargo test -p fd-cuda --no-fail-fast --locked --offline --test cuda_rust_cr07_resident_mc --test ferrum_s0 --test hetero_dispatch --test multi_gpu_and_batch --test native_csa_live --test native_ferrum_mc_bank --test native_ferrum_mc_control --test native_ferrum_mc_geometry --test native_lga_live --test native_population_csa_bank --test native_population_csa_moves --test native_population_lga --test native_population_lga_moves --test native_population_lga_update --test native_population_rng --test native_population_settle --test native_population_work --test resource_and_async --test ws05_ragged_blackwell --test ws21_pose_grid --test ws30a_dispatch_feasibility -- --include-ignored --test-threads=1
+Exit code: 0
+     Running tests/cuda_rust_cr07_resident_mc.rs (target/multigpu-validation/build/debug/deps/cuda_rust_cr07_resident_mc-26592dd1571bc6c4)
+running 4 tests
+test live_blackwell_cr07_resident_mc_and_bench ... ok
+test live_resident_mc_concurrent_multistream_distinct_ligands_matches_solo_bit_for_bit ... ok
+test live_resident_mc_packed_multiseed_matches_solo_bit_for_bit ... ok
+test live_resident_mc_retains_grid_allocations_when_pending_handle_is_forgotten ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.53s
+     Running tests/ferrum_s0.rs (target/multigpu-validation/build/debug/deps/ferrum_s0-55e5125ee28bfef5)
+running 11 tests
+test direct_s0_scores_drive_grid_free_csa_bank_and_lga_archive ... ok
+test ferrum_s0_opt00_cpu_fixture_accepts_two_fixed_chart_steps ... ok
+test live_ferrum_s0_opt00_batch_anchors_and_isolates_singular_lanes_across_blocks ... ok
+test live_ferrum_s0_opt00_batch_matches_single_lanes ... ok
+test live_ferrum_s0_opt00_budgets_and_rejected_trials_preserve_accepted_state ... ok
+test live_ferrum_s0_opt00_chart_rejection_and_invalid_bounds ... ok
+test live_ferrum_s0_opt00_fixed_chart_and_replay_match_cpu ... ok
+test live_ferrum_s0_opt00_keeps_large_base_translation_in_fp64 ... ok
+test live_ferrum_s0_opt00_wraps_large_base_torsion_before_fp32 ... ok
+test live_ferrum_s0_pose_batch_box_and_chart_gradients ... ok
+test live_ferrum_s0_terms_gradients_scales_cutoffs_and_failures ... ok
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.16s
+     Running tests/hetero_dispatch.rs (target/multigpu-validation/build/debug/deps/hetero_dispatch-4712230193268097)
+running 3 tests
+test fault_isolated_to_owning_task ... ok
+test groups_by_grid_and_complexity_preserving_seeds ... ok
+test microbatch_respects_byte_and_count_caps_and_keeps_tail ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/multi_gpu_and_batch.rs (target/multigpu-validation/build/debug/deps/multi_gpu_and_batch-e1f3be2b37a19527)
+running 11 tests
+test affinity_isolates_fatal_workers_and_reports_outages ... ok
+test affinity_prefers_exact_residency_until_cold_work_ages ... ok
+test affinity_reserves_workspace_and_rejects_impossible_demands ... ok
+test affinity_validates_budgets_and_key_sizes_before_starting_workers ... ok
+test grid_cache_separates_kernel_and_ptx_provenance ... ok
+test idle_devices_take_remaining_work_on_two_and_four_ordinals ... ok
+test live_cross_ligand_packed_matches_per_ligand_3ptb_1stp_10gs ... ok
+test live_pool_ordinal0_cache_eviction_and_failure_isolation ... ok
+test live_two_ordinals_affinity_matches_static ... ok
+test real_fixture_ligands_bucket_deterministically_on_cpu ... ok
+test simulated_pool_over_real_cache_accounting_rejects_bad_config ... ok
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 81.13s
+     Running tests/native_csa_live.rs (target/multigpu-validation/build/debug/deps/native_csa_live-d2a136e2875a2552)
+running 2 tests
+test live_direct_s0_resident_csa_seed_child_and_budget ... ok
+test live_native_csa_matches_host_init_and_preserves_chunked_work ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.10s
+     Running tests/native_ferrum_mc_bank.rs (target/multigpu-validation/build/debug/deps/native_ferrum_mc_bank-93911f357d41728d)
+running 5 tests
+test replay_checks_workspace_shape_overflow_and_receipt_order ... ok
+test replay_holds_a_wide_initialization_and_first_proposal_before_pruning ... ok
+test replay_matches_cpu_on_strict_rolling_threshold_and_multiple_prunes ... ok
+test replay_matches_cpu_order_cutoff_ids_and_infeasible_best ... ok
+test replay_rejects_overflowed_rmsd_instead_of_accepting_the_pair ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/native_ferrum_mc_control.rs (target/multigpu-validation/build/debug/deps/native_ferrum_mc_control-258da77ab641321c)
+running 3 tests
+test initialization_matches_host_domains_across_retries ... ok
+test metropolis_matches_strict_log_threshold_and_zero_temperature ... ok
+test proposals_match_host_move_selection_and_values ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/native_ferrum_mc_geometry.rs (target/multigpu-validation/build/debug/deps/native_ferrum_mc_geometry-135c46ae78b6c87a)
+running 3 tests
+test reference_only_kinematics_cannot_supply_fragment_indices ... ok
+test rejects_invalid_rows_without_publishing_success ... ok
+test replay_identity_nested_and_rigid_poses_against_host_tree_and_sequential_oracle ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/native_lga_live.rs (target/multigpu-validation/build/debug/deps/native_lga_live-7fa81dc3ff4d806e)
+running 2 tests
+test live_direct_s0_resident_lga_scores_and_settles_mixed_generations ... ok
+test live_native_lga_matches_host_init_and_preserves_mixed_chunked_work ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.09s
+     Running tests/native_population_csa_bank.rs (target/multigpu-validation/build/debug/deps/native_population_csa_bank-54f50d0f100cb369)
+running 5 tests
+test bank_distinguishes_malformed_inputs_from_rejected_offers ... ok
+test bank_underfills_for_near_duplicates_and_uses_a_strict_cutoff ... ok
+test nearest_distance_tie_uses_the_first_slot ... ok
+test parent_picks_follow_the_cpu_sweep_and_preserve_random_draws ... ok
+test rank_ties_use_stable_ids_and_worst_keeps_the_last_equal_slot ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/native_population_csa_moves.rs (target/multigpu-validation/build/debug/deps/native_population_csa_moves-ca85115481f0501d)
+running 3 tests
+test csa_proposals_match_the_cpu_for_both_parent_policies ... ok
+test csa_rejects_invalid_proposal_coordinates ... ok
+test csa_skips_the_operator_draw_when_crossover_is_unavailable ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/native_population_lga.rs (target/multigpu-validation/build/debug/deps/native_population_lga-76c619ce6831049c)
+running 5 tests
+test root_crossover_matches_cpu_translation_and_shortest_hemisphere ... ok
+test score_branch_matches_cpu_strict_rate_comparison ... ok
+test torsion_crossover_matches_cpu_at_wrap_and_half_turn_boundaries ... ok
+test tournament_matches_cpu_fitness_and_selection_stream ... ok
+test tournament_uses_full_words_retains_first_tie_and_draws_when_underfilled ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/native_population_lga_moves.rs (target/multigpu-validation/build/debug/deps/native_population_lga_moves-c9c7e98c65f46442)
+running 3 tests
+test explicit_seed_routes_on_initialization_stream_even_at_rate_endpoints ... ok
+test invalid_geometry_never_draws_an_evaluation_branch ... ok
+test proposal_geometry_and_draw_receipts_match_cpu_streams ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/native_population_lga_update.rs (target/multigpu-validation/build/debug/deps/native_population_lga_update-4eb50e6188848328)
+running 4 tests
+test archive_prunes_each_insertion_and_keeps_exact_boundaries ... ok
+test generation_checks_metadata_before_observations_or_buffer_writes ... ok
+test order_and_replacement_preserve_identity_and_distinguish_unattempted_slots ... ok
+test paired_counted_cpu_lga_matches_generation_start_trace_and_every_archive_prune ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/native_population_rng.rs (target/multigpu-validation/build/debug/deps/native_population_rng-216ad6fbb289c28f)
+running 1 test
+test population_streams_match_cpu_bit_for_bit ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/native_population_settle.rs (target/multigpu-validation/build/debug/deps/native_population_settle-bfeb419ccce247b3)
+running 6 tests
+test abi::tests::abi_layouts_match_fd_cuda_abi_h ... ok
+test counts_failed_calls_and_refunds_unused_cap_after_all_rows_settle ... ok
+test definite_overspend_keeps_actual_work_and_other_receipts ... ok
+test denies_replay_foreign_attempt_and_work_on_a_skipped_row ... ok
+test malformed_receipts_withhold_only_unverified_reservations ... ok
+test no_op_preserves_exact_cumulative_work_and_prelaunch_failure_spends_zero ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/native_population_work.rs (target/multigpu-validation/build/debug/deps/native_population_work-06d217371b0bac60)
+running 10 tests
+test a_full_indeterminate_receipt_still_closes_admission ... ok
+test counter_overflow_retains_verified_lower_bounds_by_category ... ok
+test overspend_reports_actual_work_and_allows_other_receipts_to_settle ... ok
+test partial_batch_retains_missing_and_indeterminate_credits ... ok
+test receipt_kind_mismatch_quarantines_the_slot_and_closes_admission ... ok
+test rejects_duplicate_and_stale_settlement_without_charging ... ok
+test rejects_foreign_task_attempt_and_slot_with_the_same_batch_id ... ok
+test reserves_mixed_candidates_in_logical_order_before_dispatch ... ok
+test settles_definite_failure_and_verified_cancel_against_cpu_counts ... ok
+test splitting_a_round_retains_planned_caps_after_an_early_refund ... ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/resource_and_async.rs (target/multigpu-validation/build/debug/deps/resource_and_async-4cec0568bd22eb88)
+running 6 tests
+test device_budget_saturates_and_process_rss_is_optional ... ok
+test failure_propagates_to_dependents_only_without_fallback ... ok
+test live_ws06_context_memory_info_and_budget ... ok
+test partial_upload_preserves_resources_and_credits_until_drain ... ok
+test pipeline_orders_stages_by_event_dependencies ... ok
+test quota_enforced_atomically_and_released_on_drop ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+     Running tests/ws05_ragged_blackwell.rs (target/multigpu-validation/build/debug/deps/ws05_ragged_blackwell-bfd48e70792dcf18)
+running 3 tests
+test live_ragged_resident_mixed_optimizers_and_paused_tasks_match_solo ... ok
+test live_ws05_ragged_blackwell ... ok
+test prepared_ws05_batch_has_distinct_task_shapes_and_starts ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.69s
+     Running tests/ws21_pose_grid.rs (target/multigpu-validation/build/debug/deps/ws21_pose_grid-e006c83953b3715b)
+running 1 test
+test live_pose_grid_energies_preserve_order_and_match_joint_kernel ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+     Running tests/ws30a_dispatch_feasibility.rs (target/multigpu-validation/build/debug/deps/ws30a_dispatch_feasibility-5796924fb57e6fe6)
+running 7 tests
+test bundled_target_gate_rejects_sub_sm75_with_typed_error ... ok
+test constrained_block_geometry_retains_whole_warps_for_cooperative_shapes ... ok
+test grid_limit_includes_exact_fit_and_rejects_all_larger_grids ... ok
+test oversized_scratch_cannot_wrap_into_a_feasible_shape ... ok
+test per_block_and_per_sm_register_limits_include_exact_fit ... ok
+test register_estimates_round_up_to_a_warp_allocation ... ok
+test shared_memory_limits_exclude_the_preferred_block_shape ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Command: cargo test -p fd-cuda --doc --locked --offline -- --include-ignored --test-threads=1
+Exit code: 0
+   Doc-tests fd_cuda
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
