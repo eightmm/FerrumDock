@@ -74,6 +74,10 @@ impl Dataset {
         matches!(self.schema.as_str(), SCREEN_SCHEMA | MIXED_SCREEN_SCHEMA)
     }
 
+    pub(super) fn is_canonical(&self) -> bool {
+        self.schema == canonical::SCHEMA_ID
+    }
+
     pub(super) fn is_mixed(&self) -> bool {
         matches!(self.schema.as_str(), MIXED_SCHEMA | MIXED_SCREEN_SCHEMA)
     }
@@ -93,18 +97,30 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
         "manifest",
     )?;
     let schema = take_string(&mut fields, "schema")?;
-    if !matches!(
-        schema.as_str(),
-        SCHEMA | MIXED_SCHEMA | SCREEN_SCHEMA | MIXED_SCREEN_SCHEMA
-    ) || take_string(&mut fields, "chunk_id")? != CHUNK
+    let canonical = schema == canonical::SCHEMA_ID;
+    if !(canonical
+        || matches!(
+            schema.as_str(),
+            SCHEMA | MIXED_SCHEMA | SCREEN_SCHEMA | MIXED_SCREEN_SCHEMA
+        ))
+        || take_string(&mut fields, "chunk_id")? != CHUNK
     {
         return Err("unsupported result schema or chunk".into());
     }
     let run_id = take_string(&mut fields, "run_id")?;
     let status = take_string(&mut fields, "status")?;
     let screen = matches!(schema.as_str(), SCREEN_SCHEMA | MIXED_SCREEN_SCHEMA);
-    let alternate_status = if screen { "failed" } else { "no_valid_pose" };
-    if !digest(&run_id) || (status != "completed" && status != alternate_status) {
+    let alternate_status = match (canonical, screen) {
+        (true, _) => "completed",
+        (false, true) => "failed",
+        (false, false) => "no_valid_pose",
+    };
+    let run_id_ok = if canonical {
+        canonical::valid_run_id(&run_id)
+    } else {
+        digest(&run_id)
+    };
+    if !run_id_ok || (status != "completed" && status != alternate_status) {
         return Err("invalid run ID or terminal status".into());
     }
     let Value::Array(entries) = take(&mut fields, "tables")? else {
@@ -131,16 +147,20 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
         {
             return Err("invalid or duplicate table descriptor".into());
         }
-        let count_valid = match (screen, kind.as_str()) {
-            (true, "molecules" | "conformers") => rows <= 2 * screen::MAX_TASKS,
-            (true, "tasks") => (1..=screen::MAX_TASKS).contains(&rows),
-            (true, "poses" | mixed::TABLE) => rows <= screen::MAX_POSES,
-            (false, "molecules" | "conformers") => rows == 2,
-            (false, "tasks") => rows == 1,
-            (false, "poses" | mixed::TABLE) => {
-                rows <= MAX_POSE_ATOMS && (rows == 0) == (status == "no_valid_pose")
+        let count_valid = if canonical {
+            canonical::row_count_valid(&kind, rows)
+        } else {
+            match (screen, kind.as_str()) {
+                (true, "molecules" | "conformers") => rows <= 2 * screen::MAX_TASKS,
+                (true, "tasks") => (1..=screen::MAX_TASKS).contains(&rows),
+                (true, "poses" | mixed::TABLE) => rows <= screen::MAX_POSES,
+                (false, "molecules" | "conformers") => rows == 2,
+                (false, "tasks") => rows == 1,
+                (false, "poses" | mixed::TABLE) => {
+                    rows <= MAX_POSE_ATOMS && (rows == 0) == (status == "no_valid_pose")
+                }
+                _ => false,
             }
-            _ => false,
         };
         if !count_valid {
             return Err(format!("unexpected {kind} row count").into());
@@ -153,6 +173,13 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
         }
         limits::preflight(&bytes, rows)?;
         let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))?;
+        let table = Table { kind, rows, reader };
+        if canonical {
+            canonical::check_table(&table, &run_id)?;
+            tables.push(table);
+            continue;
+        }
+        let Table { kind, rows, reader } = table;
         let fingerprint = schema::fingerprint(&schema, &kind, reader.schema().fields())?;
         let meta = reader.schema().metadata();
         for (key, value) in [
