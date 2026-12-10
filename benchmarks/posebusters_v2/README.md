@@ -1,0 +1,91 @@
+# PoseBusters v2 — canonical FerrumDock pose-recovery benchmark
+
+**Decision:** use only the final published 308-complex PoseBusters v2 cohort for
+the next representative search evaluation. Keep existing panel_v1/v2 for
+development/regression; do not add another new dataset now. This PR adds an
+offline source manifest importer, not benchmark results or a completed
+preparation pipeline.
+
+## Source and freeze
+
+Buttenschoen, Morris & Deane, Chemical Science 15, 3130–3139 (2024),
+[doi:10.1039/D3SC04185A](https://doi.org/10.1039/D3SC04185A).
+[Zenodo record 8278563](https://zenodo.org/records/8278563), data CC BY 4.0.
+Archive contains the 428 preprint structures and Astex data. Only the
+[authors' final 308 PDB_CCD identifiers](https://github.com/maabuu/posebusters/files/14516485/posebusters_pdb_ccd_ids.txt)
+are eligible; the authors removed crystal-contact cases during peer review
+([clarification](https://github.com/maabuu/posebusters/issues/26)).
+Do not rebuild or silently replace the list. Preserve upstream attribution.
+Raw data and generated files remain in ignored data/local, not in git.
+
+```sh
+mkdir -p data/local/posebusters_v2
+curl -fL 'https://zenodo.org/records/8278563/files/posebusters_paper_data.zip' \
+  -o data/local/posebusters_v2/posebusters_paper_data.zip
+curl -fL 'https://github.com/maabuu/posebusters/files/14516485/posebusters_pdb_ccd_ids.txt' \
+  -o data/local/posebusters_v2/posebusters_pdb_ccd_ids.txt
+python3 benchmarks/posebusters_v2/freeze_sources.py \
+  --archive data/local/posebusters_v2/posebusters_paper_data.zip \
+  --roster data/local/posebusters_v2/posebusters_pdb_ccd_ids.txt \
+  --out data/local/posebusters_v2/source_manifest.json
+python3 -m unittest discover -s benchmarks/tests -p test_posebusters_v2.py -v
+```
+
+Importer checks archive MD5, records SHA-256 of archive, roster and members,
+requires 308 unique IDs, marks exact PDB overlap with current panel_v2 and
+keeps every planned row. It assumes upstream per-ID protein, ligand, ligands
+and start_conf filenames, and fails visibly on ambiguous or missing inputs.
+Author roster attachment and archive bytes were not fetched or inspected
+during authoring; operator must verify roster authenticity and member layout,
+then freeze the generated digest and review missing entries before execution.
+No synthetic roster or invented overlap counts.
+
+## Preparation contract (next implementation step)
+
+Reuse existing FerrumDock pinned preparation and metric helpers rather than
+a new chemistry engine. Use supplied protein PDB (preserve relevant cofactors
+and ions; reject unsupported chemistry explicitly) and ligand_start_conf.sdf
+as the independent starting conformer. Verify ligand graph, charge, stereo
+and atom mapping against references; do not initialize from crystal coordinates
+or optimize the box around predictions. Use the same prepared graph and
+fixed receptor-frame box for every arm. Define box from reference heavy-atom
+bounding box plus 5 Å padding on each face (minimum full width 20 Å per axis),
+record dimensions and label as known-pocket holo redocking, not blind docking.
+If a source is missing or preparation fails, retain its planned terminal row.
+Do not modify the source to make a difficult case pass. Keep native chemistry
+qualification separate; benchmark-only RDKit/Meeko and PoseBusters are allowed.
+Pin actual package versions, input and prepared SHA-256, reference map, CLI
+revision and PTX hash before running.
+
+## Frozen evaluation (defer execution until search is implemented)
+
+- Two initial arms only: current standard MC/opt00 and selected
+  steric-cooperative-v1 (#194), same scorer (Vina), geometry and seeds
+  42–46. Compare the same backend; CPU reference first if needed, CUDA vs
+  CUDA once the resident implementation exists. No hidden CPU fallback.
+- Fixed total counted objective/gradient budget including all promotion,
+  restart and refinement work; compare equal-work and separately measured
+  equal-wall-time endpoints. Do not equate chains/proposals with evaluations.
+  Freeze exact cap and policy before evaluation; no tuning on PB outcomes.
+- Primary endpoint: Top-1 receptor-frame symmetry-corrected heavy-atom
+  RMSD <= 2 Å AND PB-valid on that same pose. Secondary: Top-1 RMSD-only,
+  Top-1 PB-valid, Top-9 joint success (same pose passes both), direct RMSD,
+  per-check failure, time and evaluation counts. Use independent
+  PoseBusters redock configuration with original conditioning receptor and
+  reference ligand; record version, exact checks and per-pose output.
+  Use validated graph/stereo-aware symmetry RMSD without ligand alignment.
+  Evaluate native output ranks; no RMSD oracle reranking.
+- Keep all 308 targets × five planned seeds per arm in official denominator,
+  including preparation failures, unsupported molecules, missing results,
+  and timeouts. Report completed/scorable counts separately. Also report
+  predeclared exact-PDB-nonoverlap subset, and audit protein family and
+  ligand scaffold exposure before calling it independent confirmation.
+  Do not claim absence of related targets from exact-PDB exclusion alone.
+- Bootstrap paired differences at target (or family-cluster) level, not
+  individual seeds. Report torsion strata 0–2, 3–6, 7–12, 13+, and per-target
+  receipts, first-result/total time and resource evidence. No promotion
+  of experimental default until criteria are frozen and tested.
+
+Scope: one benchmark, no additional cohort, no benchmark runs or large
+data commits in this PR. Existing search policy handoff #190 remains
+responsible for algorithm implementation.
