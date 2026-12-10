@@ -112,6 +112,9 @@ pub(super) fn validate(
             (Element::C, Element::O | Element::S) | (Element::O | Element::S, Element::C) => {
                 continue
             }
+            // Graph perception admits two S=O bonds only on sulfonyl sulfur,
+            // whose terminal oxygens carry no double-bond stereo.
+            (Element::S, Element::O) | (Element::O, Element::S) => continue,
             (Element::C, Element::C) => {}
             _ => return Err(error("unsupported non-carbon double bond stereo")),
         }

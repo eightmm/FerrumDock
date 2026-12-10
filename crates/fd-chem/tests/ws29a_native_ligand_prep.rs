@@ -235,28 +235,8 @@ fn native_conformer_coordinates_are_exact_and_hydrogen_transfer_is_auditable() {
     exact_source_coords(&v2);
 }
 
-fn assert_ad4_charge_rejection(prep: &NativeLigandPreparation) {
-    assert_eq!(prep.charges().model, PartialChargeModel::ApproximateSigmaV1);
-    assert!(prep.prepared().ad4_sites().is_none());
-    let search = SearchBox::new(Vec3::ZERO, Vec3::new(30., 30., 30.)).unwrap();
-    for err in [
-        prep.prepared()
-            .ad4_model(Ad4Profile::default(), search)
-            .err()
-            .unwrap(),
-        prep.prepared()
-            .ad4_evaluator(Vec::new(), Ad4Profile::default(), search)
-            .err()
-            .unwrap(),
-    ] {
-        assert!(err
-            .to_string()
-            .contains("requires validated ligand charges"));
-    }
-}
-
 #[test]
-fn conjugated_neutral_ester_requires_independent_orbital_assignment_for_ad4() {
+fn conjugated_neutral_ester_is_ad4_qualified_by_atom_mapped_rdkit_parity() {
     let text = v3000(
         &[
             atom("C", 0., 0., 0.),
@@ -270,7 +250,9 @@ fn conjugated_neutral_ester_requires_independent_orbital_assignment_for_ad4() {
     );
     let prep = prepare(&text, NativeProfile::Ad4);
     assert_eq!(prep.prepared().ad4_atom_type(3), Some(Ad4AtomType::OA));
-    assert_ad4_charge_rejection(&prep);
+    // Ester oxygen is sp2 as in RDKit; see ws29a_native_rdkit_parity.rs.
+    assert_eq!(prep.charges().model, PartialChargeModel::RdkitGasteiger12V1);
+    assert!(prep.prepared().ad4_sites().is_some());
 }
 
 #[test]
@@ -866,7 +848,11 @@ fn heterocycle_amide_and_zwitterion_types_are_chemical_state_dependent() {
     close(rows[3].partial_charge_e, rows[4].partial_charge_e, 1e-14);
     assert!(rows[3].partial_charge_e < -0.4);
     assert_eq!(glycine.prepared().ad4_atom_type(0), Some(Ad4AtomType::N));
-    assert_ad4_charge_rejection(&glycine);
+    assert_eq!(
+        glycine.charges().model,
+        PartialChargeModel::RdkitGasteiger12V1
+    );
+    assert!(glycine.prepared().ad4_sites().is_some());
 }
 
 fn tetrahedron() -> ([Atom<'static>; 5], [Connection; 4]) {
