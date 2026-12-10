@@ -4,9 +4,13 @@
 //! The oracle evaluates only mobile–environment and mobile–fixed receptor pairs.
 //! Mobile–mobile terms and fixed receptor–ligand constants are outside its objective.
 
+use crate::molecular::SearchBox;
 use crate::profiles::TypedSite;
-use crate::{profile_for, ScorerProfile, ScoringProfileId};
-use fd_core::{wrap_angle_pi, EvalError, MolecularKinematics, Pose, TorsionJoint, Vec3};
+use crate::{profile_for, ScorerProfile, ScorerSiteType, ScoringProfileId};
+use fd_core::{
+    validate_buffers, wrap_angle_pi, EvalError, LocalChart, MolecularKinematics, Objective, Pose,
+    TorsionJoint, Vec3,
+};
 use std::collections::BTreeSet;
 
 /// A named-atom mode, e.g. from `fd_chem::sidechains::rotamer_modes("LYS")`.
@@ -72,14 +76,190 @@ pub struct SidechainEvaluation {
 }
 
 pub struct SidechainOracle<'a> {
+    sc: ValidatedSidechain<'a>,
+    environment: &'a [TypedSite],
+}
+
+/// Shared receptor side-chain chemistry, kinematics, exclusions and rotamer prior.
+struct ValidatedSidechain<'a> {
     profile: &'static ScorerProfile,
     receptor: &'a [TypedSite],
-    environment: &'a [TypedSite],
     geometry: MolecularKinematics,
     reference_chis: Vec<f64>,
     strain_pairs: &'a [(usize, usize)],
     modes: Vec<RotamerMode>,
     kt: f64,
+    fixed_atoms: Vec<usize>,
+    max_receptor_atom_id: usize,
+}
+
+struct SidechainSpec<'a> {
+    receptor: &'a [TypedSite],
+    mobile_atoms: &'a [usize],
+    strain_pairs: &'a [(usize, usize)],
+    bonds: &'a [(usize, usize)],
+    chi_path: &'a [usize],
+}
+
+fn parse_sidechain_profile(profile: &str) -> Result<&'static ScorerProfile, EvalError> {
+    Ok(profile_for(match profile {
+        "vina" => ScoringProfileId::Vina,
+        "vinardo" => ScoringProfileId::Vinardo,
+        _ => {
+            return Err(EvalError::InvalidInput(
+                "unsupported sidechain scoring profile",
+            ))
+        }
+    }))
+}
+
+impl<'a> ValidatedSidechain<'a> {
+    fn new(
+        profile: &str,
+        spec: SidechainSpec<'a>,
+        modes: &[RotamerMode],
+        kt: f64,
+    ) -> Result<Self, EvalError> {
+        let profile = parse_sidechain_profile(profile)?;
+        let SidechainSpec {
+            receptor,
+            mobile_atoms,
+            strain_pairs,
+            bonds,
+            chi_path,
+        } = spec;
+        let mut ids = BTreeSet::new();
+        let mut max_receptor_atom_id = 0usize;
+        for site in receptor {
+            if !site.position.is_finite() {
+                return Err(EvalError::NonFinite("sidechain site position"));
+            }
+            if !ids.insert(site.atom_index) {
+                return Err(EvalError::InvalidInput(
+                    "duplicate sidechain system atom identity",
+                ));
+            }
+            max_receptor_atom_id = max_receptor_atom_id.max(site.atom_index);
+        }
+        let neighbors = adjacency(receptor.len(), bonds)?;
+        if !(4..=7).contains(&chi_path.len())
+            || chi_path.iter().any(|&i| i >= receptor.len())
+            || chi_path.iter().collect::<BTreeSet<_>>().len() != chi_path.len()
+            || chi_path
+                .windows(2)
+                .any(|p| !neighbors[p[0]].contains(&p[1]))
+        {
+            return Err(EvalError::InvalidInput("invalid bonded sidechain chi path"));
+        }
+        let coordinates: Vec<_> = receptor.iter().map(|s| s.position).collect();
+        let mut joints = Vec::new();
+        let mut reference_chis = Vec::new();
+        for q in chi_path.windows(4) {
+            joints.push(chi_joint(&neighbors, q[1], q[2])?);
+            reference_chis.push(absolute_chi(&coordinates, q)?);
+        }
+        // A bridge into another residue can be acyclic. Require the chemical
+        // selection and the graph cut to agree before rotating any coordinates.
+        let mut selected = mobile_atoms.to_vec();
+        selected.sort_unstable();
+        if selected != joints[0].moving_atoms {
+            return Err(EvalError::InvalidInput(
+                "chi subtree disagrees with the declared mobile sidechain atoms",
+            ));
+        }
+        let pivot = coordinates[chi_path[1]];
+        let geometry = MolecularKinematics::new(coordinates, pivot, joints)?;
+        let mut seen = BTreeSet::new();
+        for &(mobile, fixed) in strain_pairs {
+            if fixed >= receptor.len()
+                || selected.binary_search(&mobile).is_err()
+                || selected.binary_search(&fixed).is_ok()
+                || !seen.insert((mobile, fixed))
+            {
+                return Err(EvalError::InvalidInput(
+                    "invalid or duplicate mobile–fixed strain pair",
+                ));
+            }
+        }
+        let sum: f64 = modes.iter().map(|m| m.frequency).sum();
+        if !kt.is_finite() || kt < 0.0 || !sum.is_finite() || sum <= 0.0 {
+            return Err(EvalError::InvalidInput(
+                "invalid rotamer energy scale or frequencies",
+            ));
+        }
+        let mut normalized_modes = modes.to_vec();
+        for m in &mut normalized_modes {
+            if m.center_radians.len() != reference_chis.len() || m.frequency <= 0.0 {
+                return Err(EvalError::InvalidInput("invalid sidechain rotamer mode"));
+            }
+            m.frequency /= sum;
+            for center in &mut m.center_radians {
+                *center = wrap_angle_pi(*center)?;
+            }
+        }
+        let fixed_atoms: Vec<usize> = (0..receptor.len())
+            .filter(|i| selected.binary_search(i).is_err())
+            .collect();
+        Ok(Self {
+            profile,
+            receptor,
+            geometry,
+            reference_chis,
+            strain_pairs,
+            modes: normalized_modes,
+            kt,
+            fixed_atoms,
+            max_receptor_atom_id,
+        })
+    }
+
+    fn apply_chis(&self, chi_radians: &[f64]) -> Result<(Vec<f64>, Pose, Vec<Vec3>), EvalError> {
+        if chi_radians.len() != self.reference_chis.len() {
+            return Err(EvalError::Dimension {
+                expected: self.reference_chis.len(),
+                actual: chi_radians.len(),
+            });
+        }
+        let chis: Vec<_> = chi_radians
+            .iter()
+            .copied()
+            .map(wrap_angle_pi)
+            .collect::<Result<_, _>>()?;
+        let mut pose = Pose::identity(chis.len());
+        for ((offset, &angle), &reference) in pose
+            .torsions
+            .iter_mut()
+            .zip(&chis)
+            .zip(&self.reference_chis)
+        {
+            *offset = angle - reference;
+        }
+        let mut coords = vec![Vec3::ZERO; self.receptor.len()];
+        self.geometry.apply_pose_reference(&pose, &mut coords)?;
+        Ok((chis, pose, coords))
+    }
+
+    fn prior(&self, chis: &[f64]) -> (f64, [f64; 4]) {
+        const KAPPA: f64 = 8.0;
+        let mut sum = 0.0;
+        let mut gradient = [0.0; 4];
+        for mode in &self.modes {
+            let mut slope = [0.0; 4];
+            let mut log_kernel = 0.0;
+            for (k, (&angle, &center)) in chis.iter().zip(&mode.center_radians).enumerate() {
+                let (sin, cos) = (angle - center).sin_cos();
+                log_kernel += KAPPA * (cos - 1.0);
+                slope[k] = KAPPA * sin;
+            }
+            // At four chis the smallest possible kernel is exp(-64).
+            let weight = mode.frequency * log_kernel.exp();
+            sum += weight;
+            for (g, s) in gradient.iter_mut().zip(slope) {
+                *g += weight * s;
+            }
+        }
+        (-self.kt * sum.ln(), gradient.map(|g| self.kt * (g / sum)))
+    }
 }
 
 fn adjacency(count: usize, bonds: &[(usize, usize)]) -> Result<Vec<Vec<usize>>, EvalError> {
@@ -151,15 +331,6 @@ impl<'a> SidechainOracle<'a> {
         modes: &[RotamerMode],
         kt: f64,
     ) -> Result<Self, EvalError> {
-        let profile = profile_for(match profile {
-            "vina" => ScoringProfileId::Vina,
-            "vinardo" => ScoringProfileId::Vinardo,
-            _ => {
-                return Err(EvalError::InvalidInput(
-                    "unsupported sidechain scoring profile",
-                ))
-            }
-        });
         let SidechainInput {
             receptor,
             mobile_atoms,
@@ -168,8 +339,20 @@ impl<'a> SidechainOracle<'a> {
             bonds,
             chi_path,
         } = input;
-        let mut ids = BTreeSet::new();
-        for site in receptor.iter().chain(environment) {
+        let sc = ValidatedSidechain::new(
+            profile,
+            SidechainSpec {
+                receptor,
+                mobile_atoms,
+                strain_pairs,
+                bonds,
+                chi_path,
+            },
+            modes,
+            kt,
+        )?;
+        let mut ids: BTreeSet<usize> = receptor.iter().map(|s| s.atom_index).collect();
+        for site in environment {
             if !site.position.is_finite() {
                 return Err(EvalError::NonFinite("sidechain site position"));
             }
@@ -179,148 +362,41 @@ impl<'a> SidechainOracle<'a> {
                 ));
             }
         }
-        let neighbors = adjacency(receptor.len(), bonds)?;
-        if !(4..=7).contains(&chi_path.len())
-            || chi_path.iter().any(|&i| i >= receptor.len())
-            || chi_path.iter().collect::<BTreeSet<_>>().len() != chi_path.len()
-            || chi_path
-                .windows(2)
-                .any(|p| !neighbors[p[0]].contains(&p[1]))
-        {
-            return Err(EvalError::InvalidInput("invalid bonded sidechain chi path"));
-        }
-        let coordinates: Vec<_> = receptor.iter().map(|s| s.position).collect();
-        let mut joints = Vec::new();
-        let mut reference_chis = Vec::new();
-        for q in chi_path.windows(4) {
-            joints.push(chi_joint(&neighbors, q[1], q[2])?);
-            reference_chis.push(absolute_chi(&coordinates, q)?);
-        }
-        // A bridge into another residue can be acyclic. Require the chemical
-        // selection and the graph cut to agree before rotating any coordinates.
-        let mut selected = mobile_atoms.to_vec();
-        selected.sort_unstable();
-        if selected != joints[0].moving_atoms {
-            return Err(EvalError::InvalidInput(
-                "chi subtree disagrees with the declared mobile sidechain atoms",
-            ));
-        }
-        let pivot = coordinates[chi_path[1]];
-        let geometry = MolecularKinematics::new(coordinates, pivot, joints)?;
-        let mut seen = BTreeSet::new();
-        for &(mobile, fixed) in strain_pairs {
-            if fixed >= receptor.len()
-                || selected.binary_search(&mobile).is_err()
-                || selected.binary_search(&fixed).is_ok()
-                || !seen.insert((mobile, fixed))
-            {
-                return Err(EvalError::InvalidInput(
-                    "invalid or duplicate mobile–fixed strain pair",
-                ));
-            }
-        }
-        let sum: f64 = modes.iter().map(|m| m.frequency).sum();
-        if !kt.is_finite() || kt < 0.0 || !sum.is_finite() || sum <= 0.0 {
-            return Err(EvalError::InvalidInput(
-                "invalid rotamer energy scale or frequencies",
-            ));
-        }
-        let mut modes = modes.to_vec();
-        for m in &mut modes {
-            if m.center_radians.len() != reference_chis.len() || m.frequency <= 0.0 {
-                return Err(EvalError::InvalidInput("invalid sidechain rotamer mode"));
-            }
-            m.frequency /= sum;
-            for center in &mut m.center_radians {
-                *center = wrap_angle_pi(*center)?;
-            }
-        }
-        Ok(Self {
-            profile,
-            receptor,
-            environment,
-            geometry,
-            reference_chis,
-            strain_pairs,
-            modes,
-            kt,
-        })
-    }
-
-    fn prior(&self, chis: &[f64]) -> (f64, [f64; 4]) {
-        const KAPPA: f64 = 8.0;
-        let mut sum = 0.0;
-        let mut gradient = [0.0; 4];
-        for mode in &self.modes {
-            let mut slope = [0.0; 4];
-            let mut log_kernel = 0.0;
-            for (k, (&angle, &center)) in chis.iter().zip(&mode.center_radians).enumerate() {
-                let (sin, cos) = (angle - center).sin_cos();
-                log_kernel += KAPPA * (cos - 1.0);
-                slope[k] = KAPPA * sin;
-            }
-            // At four chis the smallest possible kernel is exp(-64).
-            let weight = mode.frequency * log_kernel.exp();
-            sum += weight;
-            for (g, s) in gradient.iter_mut().zip(slope) {
-                *g += weight * s;
-            }
-        }
-        (-self.kt * sum.ln(), gradient.map(|g| self.kt * (g / sum)))
+        Ok(Self { sc, environment })
     }
 
     pub fn evaluate(&self, chi_radians: &[f64]) -> Result<SidechainEvaluation, EvalError> {
-        if chi_radians.len() != self.reference_chis.len() {
-            return Err(EvalError::Dimension {
-                expected: self.reference_chis.len(),
-                actual: chi_radians.len(),
-            });
-        }
-        let chis: Vec<_> = chi_radians
-            .iter()
-            .copied()
-            .map(wrap_angle_pi)
-            .collect::<Result<_, _>>()?;
-        let mut pose = Pose::identity(chis.len());
-        for ((offset, &angle), &reference) in pose
-            .torsions
-            .iter_mut()
-            .zip(&chis)
-            .zip(&self.reference_chis)
-        {
-            *offset = angle - reference;
-        }
-        let mut coords = vec![Vec3::ZERO; self.receptor.len()];
-        self.geometry.apply_pose_reference(&pose, &mut coords)?;
+        let (chis, pose, coords) = self.sc.apply_chis(chi_radians)?;
         let site = |i: usize| TypedSite {
             position: coords[i],
-            ..self.receptor[i]
+            ..self.sc.receptor[i]
         };
         let mut interaction = 0.;
         let mut strain = 0.;
         let mut interaction_grad = vec![Vec3::ZERO; coords.len()];
         let mut strain_grad = vec![Vec3::ZERO; coords.len()];
-        for &i in &self.geometry.joints()[0].moving_atoms {
+        for &i in &self.sc.geometry.joints()[0].moving_atoms {
             for neighbor in self.environment {
-                let pair = self.profile.evaluate_pair(&site(i), neighbor)?;
+                let pair = self.sc.profile.evaluate_pair(&site(i), neighbor)?;
                 interaction += pair.energy;
                 interaction_grad[i] = interaction_grad[i] + pair.gradient_left;
             }
         }
-        for &(i, j) in self.strain_pairs {
-            let pair = self.profile.evaluate_pair(&site(i), &site(j))?;
+        for &(i, j) in self.sc.strain_pairs {
+            let pair = self.sc.profile.evaluate_pair(&site(i), &site(j))?;
             strain += pair.energy;
             strain_grad[i] = strain_grad[i] + pair.gradient_left;
         }
         let project = |grad: &[Vec3]| {
             let mut result = vec![0.; pose.dof()];
-            self.geometry
+            self.sc
+                .geometry
                 .project_gradient_reference(&pose, &coords, grad, &mut result)?;
             Ok::<_, EvalError>(result)
         };
         let di = project(&interaction_grad)?;
         let ds = project(&strain_grad)?;
-        let (prior, dp) = self.prior(&chis);
+        let (prior, dp) = self.sc.prior(&chis);
         let d_energy_d_chi = (0..chis.len())
             .map(|k| SidechainTerms::new(di[6 + k], ds[6 + k], dp[k]))
             .collect::<Result<_, _>>()?;
@@ -328,5 +404,381 @@ impl<'a> SidechainOracle<'a> {
             energy: SidechainTerms::new(interaction, strain, prior)?,
             d_energy_d_chi,
         })
+    }
+}
+
+/// Heavy XS-active site on a movable ligand referencing an atom index inside
+/// [`JointSidechainInput::ligand_kinematics`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JointLigandSite {
+    pub atom_index: usize,
+    pub site_type: ScorerSiteType,
+}
+
+/// Inputs for WS20 E20-06 continuous joint optimization of one flexible ligand and
+/// one fixed-backbone receptor side chain.
+pub struct JointSidechainInput<'a> {
+    pub receptor: &'a [TypedSite],
+    pub mobile_atoms: &'a [usize],
+    pub strain_pairs: &'a [(usize, usize)],
+    pub receptor_bonds: &'a [(usize, usize)],
+    pub chi_path: &'a [usize],
+    pub ligand_kinematics: &'a MolecularKinematics,
+    pub ligand_sites: &'a [JointLigandSite],
+    /// Pairs of offsets into `ligand_sites`, with the smaller offset first.
+    pub ligand_intra_pairs: &'a [(usize, usize)],
+    pub search_box: Option<SearchBox>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct JointSidechainTerms {
+    pub ligand_fixed_inter: f64,
+    pub ligand_mobile_inter: f64,
+    pub ligand_intra: f64,
+    pub ligand_box_penalty: f64,
+    /// Mobile–fixed receptor pair energy. Within the supported single-chi
+    /// mobile group, mobile–mobile distances are constant and their energy
+    /// is omitted.
+    pub sidechain_strain: f64,
+    pub sidechain_rotamer_prior: f64,
+    pub total: f64,
+}
+
+impl JointSidechainTerms {
+    fn from_parts(
+        ligand_fixed_inter: f64,
+        ligand_mobile_inter: f64,
+        ligand_intra: f64,
+        ligand_box_penalty: f64,
+        sidechain_strain: f64,
+        sidechain_rotamer_prior: f64,
+    ) -> Result<Self, EvalError> {
+        let total = ligand_fixed_inter
+            + ligand_mobile_inter
+            + ligand_intra
+            + ligand_box_penalty
+            + sidechain_strain
+            + sidechain_rotamer_prior;
+        if !total.is_finite() {
+            return Err(EvalError::NonFinite("joint sidechain objective"));
+        }
+        Ok(Self {
+            ligand_fixed_inter,
+            ligand_mobile_inter,
+            ligand_intra,
+            ligand_box_penalty,
+            sidechain_strain,
+            sidechain_rotamer_prior,
+            total,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JointSidechainEvaluation {
+    pub energy: JointSidechainTerms,
+    pub d_energy_d_ligand_pose: Vec<f64>,
+    pub d_energy_d_chi: Vec<f64>,
+    pub ligand_coords: Vec<Vec3>,
+    pub receptor_coords: Vec<Vec3>,
+}
+
+/// FP64 continuous direct objective coupling ligand SE(3)+torsions with one
+/// single-chi receptor side chain on a fixed backbone. With two or more
+/// chis, mobile–mobile distances can vary and would require a strain term
+/// this objective does not evaluate.
+pub struct JointSidechainOracle<'a> {
+    sc: ValidatedSidechain<'a>,
+    ligand_kinematics: &'a MolecularKinematics,
+    ligand_sites: &'a [JointLigandSite],
+    ligand_intra_pairs: &'a [(usize, usize)],
+    search_box: Option<SearchBox>,
+    ligand_id_base: usize,
+}
+
+impl<'a> JointSidechainOracle<'a> {
+    pub fn new(
+        profile: &str,
+        input: JointSidechainInput<'a>,
+        modes: &[RotamerMode],
+        kt: f64,
+    ) -> Result<Self, EvalError> {
+        let sc = ValidatedSidechain::new(
+            profile,
+            SidechainSpec {
+                receptor: input.receptor,
+                mobile_atoms: input.mobile_atoms,
+                strain_pairs: input.strain_pairs,
+                bonds: input.receptor_bonds,
+                chi_path: input.chi_path,
+            },
+            modes,
+            kt,
+        )?;
+        if sc.reference_chis.len() > 1 {
+            return Err(EvalError::InvalidInput(
+                "joint sidechain optimization supports at most one chi",
+            ));
+        }
+        let ligand_atoms = input.ligand_kinematics.reference_coords().len();
+        let mut seen_ligand_atoms = BTreeSet::new();
+        for site in input.ligand_sites {
+            if site.atom_index >= ligand_atoms {
+                return Err(EvalError::InvalidInput(
+                    "joint sidechain ligand site index out of range",
+                ));
+            }
+            if !seen_ligand_atoms.insert(site.atom_index) {
+                return Err(EvalError::InvalidInput(
+                    "duplicate joint sidechain ligand site atom",
+                ));
+            }
+        }
+        let mut seen_intra = BTreeSet::new();
+        for &(a, b) in input.ligand_intra_pairs {
+            if a >= input.ligand_sites.len()
+                || b >= input.ligand_sites.len()
+                || a >= b
+                || !seen_intra.insert((a, b))
+            {
+                return Err(EvalError::InvalidInput(
+                    "invalid or duplicate joint sidechain ligand intra pair",
+                ));
+            }
+        }
+        if let Some(search_box) = &input.search_box {
+            search_box.validate()?;
+        }
+        let ligand_id_base = sc
+            .max_receptor_atom_id
+            .checked_add(1)
+            .and_then(|b| b.checked_add(ligand_atoms))
+            .map(|_| sc.max_receptor_atom_id + 1)
+            .ok_or(EvalError::InvalidInput(
+                "joint sidechain atom identifier space overflow",
+            ))?;
+        Ok(Self {
+            sc,
+            ligand_kinematics: input.ligand_kinematics,
+            ligand_sites: input.ligand_sites,
+            ligand_intra_pairs: input.ligand_intra_pairs,
+            search_box: input.search_box,
+            ligand_id_base,
+        })
+    }
+
+    pub fn ligand_dof(&self) -> usize {
+        6 + self.ligand_kinematics.joints().len()
+    }
+
+    pub fn chi_count(&self) -> usize {
+        self.sc.reference_chis.len()
+    }
+
+    pub fn total_dof(&self) -> usize {
+        self.ligand_dof() + self.chi_count()
+    }
+
+    pub fn reference_chis(&self) -> &[f64] {
+        &self.sc.reference_chis
+    }
+
+    pub fn evaluate(
+        &self,
+        ligand_pose: &Pose,
+        chi_radians: &[f64],
+    ) -> Result<JointSidechainEvaluation, EvalError> {
+        ligand_pose.validate()?;
+        if ligand_pose.torsions.len() != self.ligand_kinematics.joints().len() {
+            return Err(EvalError::Dimension {
+                expected: self.ligand_kinematics.joints().len(),
+                actual: ligand_pose.torsions.len(),
+            });
+        }
+        let (chis, sc_pose, receptor_coords) = self.sc.apply_chis(chi_radians)?;
+        let ligand_atom_count = self.ligand_kinematics.reference_coords().len();
+        let mut ligand_coords = vec![Vec3::ZERO; ligand_atom_count];
+        self.ligand_kinematics
+            .apply_pose(ligand_pose, &mut ligand_coords)?;
+
+        let mut ligand_cart_grad = vec![Vec3::ZERO; ligand_atom_count];
+        let mut rec_cart_grad = vec![Vec3::ZERO; receptor_coords.len()];
+        let rec_site = |i: usize| TypedSite {
+            position: receptor_coords[i],
+            ..self.sc.receptor[i]
+        };
+        let lig_site = |s: JointLigandSite| TypedSite {
+            atom_index: self.ligand_id_base + s.atom_index,
+            site_type: s.site_type,
+            position: ligand_coords[s.atom_index],
+        };
+
+        let mut ligand_fixed_inter = 0.0;
+        let mut ligand_mobile_inter = 0.0;
+        let mut ligand_box_penalty = 0.0;
+        for &site in self.ligand_sites {
+            let left = lig_site(site);
+            for &fixed_idx in &self.sc.fixed_atoms {
+                let pair = self.sc.profile.evaluate_pair(&left, &rec_site(fixed_idx))?;
+                ligand_fixed_inter += pair.energy;
+                ligand_cart_grad[site.atom_index] =
+                    ligand_cart_grad[site.atom_index] + pair.gradient_left;
+            }
+            for &mobile_idx in &self.sc.geometry.joints()[0].moving_atoms {
+                let pair = self
+                    .sc
+                    .profile
+                    .evaluate_pair(&left, &rec_site(mobile_idx))?;
+                ligand_mobile_inter += pair.energy;
+                ligand_cart_grad[site.atom_index] =
+                    ligand_cart_grad[site.atom_index] + pair.gradient_left;
+                rec_cart_grad[mobile_idx] = rec_cart_grad[mobile_idx] + pair.gradient_right;
+            }
+            if let Some(search_box) = &self.search_box {
+                let (penalty, grad) = search_box.penalty(left.position);
+                ligand_box_penalty += penalty;
+                ligand_cart_grad[site.atom_index] = ligand_cart_grad[site.atom_index] + grad;
+            }
+        }
+
+        let mut ligand_intra = 0.0;
+        for &(a, b) in self.ligand_intra_pairs {
+            let sa = self.ligand_sites[a];
+            let sb = self.ligand_sites[b];
+            let pair = self
+                .sc
+                .profile
+                .evaluate_pair(&lig_site(sa), &lig_site(sb))?;
+            ligand_intra += pair.energy;
+            ligand_cart_grad[sa.atom_index] = ligand_cart_grad[sa.atom_index] + pair.gradient_left;
+            ligand_cart_grad[sb.atom_index] = ligand_cart_grad[sb.atom_index] + pair.gradient_right;
+        }
+
+        let mut sidechain_strain = 0.0;
+        for &(mobile_idx, fixed_idx) in self.sc.strain_pairs {
+            let pair = self
+                .sc
+                .profile
+                .evaluate_pair(&rec_site(mobile_idx), &rec_site(fixed_idx))?;
+            sidechain_strain += pair.energy;
+            rec_cart_grad[mobile_idx] = rec_cart_grad[mobile_idx] + pair.gradient_left;
+        }
+
+        let mut d_energy_d_ligand_pose = vec![0.0; ligand_pose.dof()];
+        self.ligand_kinematics.project_gradient(
+            ligand_pose,
+            &ligand_coords,
+            &ligand_cart_grad,
+            &mut d_energy_d_ligand_pose,
+        )?;
+        let mut sc_tangent = vec![0.0; sc_pose.dof()];
+        self.sc.geometry.project_gradient_reference(
+            &sc_pose,
+            &receptor_coords,
+            &rec_cart_grad,
+            &mut sc_tangent,
+        )?;
+        let (sidechain_rotamer_prior, dp) = self.sc.prior(&chis);
+        let d_energy_d_chi: Vec<f64> = (0..chis.len()).map(|k| sc_tangent[6 + k] + dp[k]).collect();
+        if !d_energy_d_ligand_pose.iter().all(|v| v.is_finite())
+            || !d_energy_d_chi.iter().all(|v| v.is_finite())
+        {
+            return Err(EvalError::NonFinite("joint sidechain derivative"));
+        }
+
+        Ok(JointSidechainEvaluation {
+            energy: JointSidechainTerms::from_parts(
+                ligand_fixed_inter,
+                ligand_mobile_inter,
+                ligand_intra,
+                ligand_box_penalty,
+                sidechain_strain,
+                sidechain_rotamer_prior,
+            )?,
+            d_energy_d_ligand_pose,
+            d_energy_d_chi,
+            ligand_coords,
+            receptor_coords,
+        })
+    }
+}
+
+/// Fixed-chart Euclidean objective over `[delta_t, phi, eta_lig..., delta_chi...]` for
+/// continuous joint ligand + flexible side-chain local optimization (`E20-06`).
+pub struct JointSidechainChart<'a> {
+    oracle: &'a JointSidechainOracle<'a>,
+    ligand_chart: LocalChart,
+    base_chis: Vec<f64>,
+}
+
+impl<'a> JointSidechainChart<'a> {
+    pub fn new(
+        oracle: &'a JointSidechainOracle<'a>,
+        base_ligand_pose: Pose,
+        base_chis: Vec<f64>,
+    ) -> Result<Self, EvalError> {
+        let ligand_chart = LocalChart::new(base_ligand_pose)?;
+        if ligand_chart.dimension() != oracle.ligand_dof() {
+            return Err(EvalError::Dimension {
+                expected: oracle.ligand_dof(),
+                actual: ligand_chart.dimension(),
+            });
+        }
+        if base_chis.len() != oracle.chi_count() {
+            return Err(EvalError::Dimension {
+                expected: oracle.chi_count(),
+                actual: base_chis.len(),
+            });
+        }
+        let wrapped_chis = base_chis
+            .into_iter()
+            .map(wrap_angle_pi)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            oracle,
+            ligand_chart,
+            base_chis: wrapped_chis,
+        })
+    }
+
+    pub fn decode(&self, point: &[f64]) -> Result<(Pose, Vec<f64>), EvalError> {
+        if point.len() != self.dimension() {
+            return Err(EvalError::Dimension {
+                expected: self.dimension(),
+                actual: point.len(),
+            });
+        }
+        if !point.iter().all(|v| v.is_finite()) {
+            return Err(EvalError::NonFinite("joint sidechain point"));
+        }
+        let lig_dof = self.ligand_chart.dimension();
+        let ligand_pose = self.ligand_chart.pose_at(&point[..lig_dof])?;
+        let chis = self
+            .base_chis
+            .iter()
+            .zip(&point[lig_dof..])
+            .map(|(&base, &delta)| wrap_angle_pi(base + delta))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((ligand_pose, chis))
+    }
+}
+
+impl Objective for JointSidechainChart<'_> {
+    fn dimension(&self) -> usize {
+        self.oracle.total_dof()
+    }
+
+    fn evaluate(&self, point: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
+        validate_buffers(point, gradient, self.dimension())?;
+        let (ligand_pose, chis) = self.decode(point)?;
+        let eval = self.oracle.evaluate(&ligand_pose, &chis)?;
+        let lig_dof = self.ligand_chart.dimension();
+        self.ligand_chart.pullback_gradient(
+            &point[..lig_dof],
+            &eval.d_energy_d_ligand_pose,
+            &mut gradient[..lig_dof],
+        )?;
+        gradient[lig_dof..].copy_from_slice(&eval.d_energy_d_chi);
+        Ok(eval.energy.total)
     }
 }
