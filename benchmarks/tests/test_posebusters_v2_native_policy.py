@@ -378,7 +378,7 @@ class TestNativePolicy(unittest.TestCase):
         def run(cmd, **_kw):
             self.cmds.append(list(cmd))
             if "--help" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, HELP_NEW + " [--observed-v2000-carbon-stereo] [--retain-edo-gol] [--retain-sulfate]", "")
+                return subprocess.CompletedProcess(cmd, 0, HELP_NEW + " [--observed-v2000-carbon-stereo] [--retain-edo-gol] [--retain-sulfate] [--retain-dms]", "")
             out = Path(cmd[cmd.index("--out-dir") + 1])
             out.mkdir(parents=True)
             for fn in ("receptor.pdbqt", "receptor.fdmol", "ligand.fdmol"):
@@ -591,6 +591,241 @@ class TestNativePolicy(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.one(h, policy)
             self.assertFalse((self.targets / "1ABC_LIG").exists(), label)
+
+    def _dms_group(self, observed=False, seq=501, base=60, **over):
+        heavy, pairs = PREP.DMS_CCD
+        out = [base + i for i in range(4)]
+        g = {
+            "model": None, "chain": "A", "residue_name": "DMS", "residue_seq": seq,
+            "insertion_code": None, "atom_names": list(heavy),
+            "source_serials": [base * 10 + i for i in range(4)],
+            "source_lines": [base * 10 + 100 + i for i in range(4)], "output_serials": out,
+            "hydrogen_source": "observed-source" if observed else "modeled-heavy-only",
+            "source_hydrogens": [],
+        }
+        if observed:
+            g["source_hydrogens"] = [
+                {"atom_name": h, "parent_atom_name": parent, "source_serial": base * 10 + 50 + i,
+                 "source_line": base * 10 + 150 + i, "source_ordinal": base * 10 + 50 + i,
+                 "source_formal_charge": None, "output_identity": "merged-into-parent",
+                 "output_serial": None, "merged_parent_output_serial": out[heavy.index(parent)],
+                 "transferred_charge_e": 0.0 if i == 0 else 0.03}
+                for i, (h, parent) in enumerate(pairs)
+            ]
+        g.update(over)
+        return g
+
+    def _dms_report(self, groups=None, options=None, **over):
+        groups = [self._dms_group()] if groups is None else groups
+        if options is None:
+            options = "pdb x" + (" retain-dms=dms-ccd-v1" if groups else "")
+            if any(g.get("source_hydrogens") for g in groups if isinstance(g, dict)):
+                options += " dms-hydrogens=observed-complete-v1"
+        rec = {
+            "options": options, "retained_dms_policy": "dms-ccd-v1",
+            "retained_dms_charge_domain": "native-gasteiger12-dms-approx-v1",
+            "retained_dms_group_count": len(groups), "retained_dms_groups": groups,
+        }
+        rec.update(over)
+        return {"receptor": rec, "ligand": {"options": "y"}}
+
+    def test_dms_policy_is_independent_distinct_and_default_unchanged(self):
+        base = PREP.resolve_native_policy(True)
+        dms = PREP.resolve_native_policy(True, retain_dms=True)
+        every = PREP.resolve_native_policy(
+            True, retain_edo_gol=True, retain_sulfate=True, retain_dms=True, allow_fixed_zinc=True)
+        self.assertEqual(base, PREP.DEFAULT_NATIVE_POLICY)
+        self.assertEqual(dms["dms"], "retain-dms-ccd")
+        self.assertIn("dms=retain-dms-ccd", dms["name"])
+        self.assertTrue(dms["name"].startswith(base["name"]))
+        for key in ("solvent", "sulfate", "ligand_stereo"):
+            self.assertNotIn(key, dms)
+        self.assertEqual(PREP._native_policy_switches(dms), ["--retain-dms"])
+        self.assertEqual(
+            PREP._native_policy_switches(every),
+            ["--allow-fixed-zinc", "--retain-edo-gol", "--retain-sulfate", "--retain-dms"],
+        )
+        with self.assertRaises(ValueError):
+            PREP.resolve_native_policy(False, retain_dms=True)
+
+    def test_dms_preflight_requires_help_switch(self):
+        policy = PREP.resolve_native_policy(True, retain_dms=True)
+
+        def run(help_text):
+            return lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, help_text, "")
+
+        with mock.patch.object(PREP.subprocess, "run", run(HELP_NEW + " [--retain-sulfate]")):
+            with self.assertRaisesRegex(ValueError, "--retain-dms"):
+                PREP.preflight_native_cli(Path("x"), policy)
+        with mock.patch.object(PREP.subprocess, "run", run(HELP_NEW + " [--retain-dms]")):
+            self.assertEqual(PREP.preflight_native_cli(Path("x"), policy), "supported")
+
+    def test_dms_flag_passed_once_and_receipt_recorded_heavy_only_observed_and_zero(self):
+        policy = PREP.resolve_native_policy(True, retain_dms=True)
+        cases = {
+            "modeled-heavy-only": ([self._dms_group()], "modeled-heavy-only", 1),
+            "observed-source": ([self._dms_group(observed=True)], "observed-source", 1),
+            "mixed": ([self._dms_group(), self._dms_group(observed=True, seq=502, base=80)], "mixed", 2),
+            "none": ([], "none", 0),
+        }
+        for label, (groups, want, count) in cases.items():
+            with self.subTest(label), Harness(self) as h, mock.patch.object(
+                PREP.subprocess, "run", self._report_run(self._dms_report(groups))
+            ):
+                res = self.one(h, policy)
+                self.assertEqual(self.cmds[0].count("--retain-dms"), 1)
+                self.assertNotIn("--drop-hetero", self.cmds[0])
+                rec = res["native_preparation_receipt"]
+                self.assertEqual(rec["retained_dms_policy"], "dms-ccd-v1")
+                self.assertEqual(rec["retained_dms_charge_domain"], "native-gasteiger12-dms-approx-v1")
+                self.assertEqual(rec["retained_dms_group_count"], count)
+                self.assertEqual(rec["retained_dms_hydrogen_provenance"], want)
+                self.assertEqual(len(rec["retained_dms_groups"]), count)
+                shutil.rmtree(self.targets / "1ABC_LIG")
+
+    def test_dms_composes_with_other_retention_and_requires_disjoint_outputs(self):
+        policy = PREP.resolve_native_policy(
+            True, retain_edo_gol=True, retain_sulfate=True, retain_dms=True, allow_fixed_zinc=True)
+        report = self._dms_report([self._dms_group(observed=True)])
+        report["receptor"].update(solvent_report([solvent_group("EDO"), solvent_group("GOL", seq=402, base=30)])["receptor"]
+                                  | {"options": report["receptor"]["options"] + " retain-solvent=edo-gol-ccd-v1"})
+        report["receptor"].update(self._sulfate_report()["receptor"] | {"options": report["receptor"]["options"]})
+        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
+            res = self.one(h, policy)
+        rec = res["native_preparation_receipt"]
+        self.assertEqual(rec["retained_dms_group_count"], 1)
+        self.assertEqual(rec["retained_solvent_group_count"], 2)
+        self.assertEqual(rec["retained_sulfate_group_count"], 1)
+        for cmd_flag in ("--retain-dms", "--retain-edo-gol", "--retain-sulfate", "--allow-fixed-zinc"):
+            self.assertEqual(self.cmds[0].count(cmd_flag), 1)
+        shutil.rmtree(self.targets / "1ABC_LIG")
+        # Output-serial collision with any other retained family fails the row.
+        for label in ("solvent output", "sulfate output"):
+            bad = json.loads(json.dumps(report))
+            if label == "solvent output":
+                bad["receptor"]["retained_solvent_groups"] = [solvent_group("EDO", base=60)]
+                bad["receptor"]["retained_solvent_group_count"] = 1
+            else:
+                bad["receptor"]["retained_sulfate_groups"][0]["output_serials"] = [60, 61, 62, 63, 64]
+            with self.subTest(label), Harness(self) as h, mock.patch.object(
+                PREP.subprocess, "run", self._report_run(bad)
+            ):
+                with self.assertRaisesRegex(ValueError, "share"):
+                    self.one(h, policy)
+
+    def test_dms_observed_h_source_line_may_not_collide_with_other_family(self):
+        policy = PREP.resolve_native_policy(
+            True, retain_edo_gol=True, retain_sulfate=True, retain_dms=True, allow_fixed_zinc=True)
+        base = self._dms_report([self._dms_group(observed=True)])
+        base["receptor"].update(self._sulfate_report()["receptor"] | {"options": base["receptor"]["options"]})
+        base["receptor"].update(solvent_report([solvent_group("EDO")])["receptor"]
+                                | {"options": base["receptor"]["options"] + " retain-solvent=edo-gol-ccd-v1"})
+        dms = base["receptor"]["retained_dms_groups"][0]
+        self.assertTrue(dms["source_hydrogens"])
+        sources = {
+            "sulfate heavy": base["receptor"]["retained_sulfate_groups"][0]["source_lines"][0],
+            "solvent heavy": base["receptor"]["retained_solvent_groups"][0]["source_lines"][0],
+            "solvent H": base["receptor"]["retained_solvent_groups"][0]["source_hydrogens"][0]["source_line"]
+            if base["receptor"]["retained_solvent_groups"][0]["source_hydrogens"] else None,
+        }
+        for label, line in sources.items():
+            if line is None:
+                continue
+            bad = json.loads(json.dumps(base))
+            bad["receptor"]["retained_dms_groups"][0]["source_hydrogens"][0]["source_line"] = line
+            with self.subTest(label), Harness(self) as h, mock.patch.object(
+                PREP.subprocess, "run", self._report_run(bad)
+            ):
+                with self.assertRaisesRegex(ValueError, "share source_lines"):
+                    self.one(h, policy)
+        shutil.rmtree(self.targets / "1ABC_LIG", ignore_errors=True)
+
+    def test_dms_requested_receipt_is_strictly_validated_and_never_unknown(self):
+        policy = PREP.resolve_native_policy(True, retain_dms=True)
+        obs = self._dms_group(observed=True)
+
+        def hs_edit(idx=2, **kw):
+            g = self._dms_group(observed=True)
+            g["source_hydrogens"][idx].update(kw)
+            return g
+
+        def swapped():
+            g = self._dms_group(observed=True)
+            g["source_hydrogens"][0], g["source_hydrogens"][1] = g["source_hydrogens"][1], g["source_hydrogens"][0]
+            return g
+
+        dup_line = self._dms_group(observed=True)
+        dup_line["source_hydrogens"][1]["source_line"] = dup_line["source_hydrogens"][0]["source_line"]
+        heavy_clash = self._dms_group(observed=True)
+        heavy_clash["source_hydrogens"][0]["source_line"] = heavy_clash["source_lines"][0]
+        short = self._dms_group(observed=True)
+        short["source_hydrogens"] = short["source_hydrogens"][:5]
+        no_prov = self._dms_group()
+        del no_prov["hydrogen_source"], no_prov["source_hydrogens"]
+        bad = {
+            "absent keys (older CLI)": {"receptor": {"options": "x"}, "ligand": {"options": "y"}},
+            "wrong policy": self._dms_report(retained_dms_policy="dms-ccd-v0"),
+            "wrong domain": self._dms_report(retained_dms_charge_domain="other"),
+            "count mismatch": self._dms_report(retained_dms_group_count=2),
+            "bool count": self._dms_report(groups=[], retained_dms_group_count=False),
+            "null groups": self._dms_report(retained_dms_groups=None),
+            "group not object": self._dms_report(groups=["x"], options="retain-dms=dms-ccd-v1"),
+            "wrong residue": self._dms_report(groups=[self._dms_group(residue_name="EDO")]),
+            "bad names": self._dms_report(groups=[self._dms_group(atom_names=["S", "O", "C2", "C1"])]),
+            "five output atoms": self._dms_report(groups=[self._dms_group(output_serials=[60, 61, 62, 63, 64])]),
+            "repeated output": self._dms_report(groups=[self._dms_group(output_serials=[60, 61, 62, 62])]),
+            "repeated source line": self._dms_report(groups=[self._dms_group(source_lines=[1, 1, 2, 3])]),
+            "bool serial": self._dms_report(groups=[self._dms_group(source_serials=[True, 2, 3, 4])]),
+            "zero line": self._dms_report(groups=[self._dms_group(source_lines=[0, 1, 2, 3])]),
+            "bad model": self._dms_report(groups=[self._dms_group(model="1")]),
+            "bad chain": self._dms_report(groups=[self._dms_group(chain="")]),
+            "missing hydrogen provenance": self._dms_report(groups=[no_prov]),
+            "hydrogen_source contradicts": self._dms_report(
+                groups=[self._dms_group(hydrogen_source="observed-source")]),
+            "observed claims modeled": self._dms_report(groups=[self._dms_group(
+                observed=True, hydrogen_source="modeled-heavy-only")]),
+            "partial observed set": self._dms_report(groups=[short]),
+            "hydrogen out of CCD order": self._dms_report(groups=[swapped()]),
+            "wrong parent": self._dms_report(groups=[hs_edit(5, parent_atom_name="C1")]),
+            "retained methyl hydrogen": self._dms_report(groups=[hs_edit(
+                output_identity="retained", output_serial=60, merged_parent_output_serial=None,
+                transferred_charge_e=None)]),
+            "wrong merged parent serial": self._dms_report(groups=[hs_edit(merged_parent_output_serial=63)]),
+            "nan transfer": self._dms_report(groups=[hs_edit(transferred_charge_e=float("nan"))]),
+            "null transfer": self._dms_report(groups=[hs_edit(transferred_charge_e=None)]),
+            "bool transfer": self._dms_report(groups=[hs_edit(transferred_charge_e=True)]),
+            "charged source hydrogen": self._dms_report(groups=[hs_edit(source_formal_charge=1)]),
+            "duplicate source hydrogen line": self._dms_report(groups=[dup_line]),
+            "hydrogen line equals heavy line": self._dms_report(groups=[heavy_clash]),
+            "repeated residue identity": self._dms_report(
+                groups=[self._dms_group(), self._dms_group(source_lines=[1, 2, 3, 4], output_serials=[1, 2, 3, 4],
+                                                           source_serials=[1, 2, 3, 4])]),
+            "groups share output serials": self._dms_report(
+                groups=[self._dms_group(), self._dms_group(residue_seq=502, source_lines=[1, 2, 3, 4],
+                                                           source_serials=[1, 2, 3, 4])]),
+            "options lack token for groups": self._dms_report(options="pdb x"),
+            "options carry token for zero groups": self._dms_report(groups=[], options="pdb x retain-dms=dms-ccd-v1"),
+            "options claim observed without any": self._dms_report(
+                options="pdb x retain-dms=dms-ccd-v1 dms-hydrogens=observed-complete-v1"),
+            "options omit observed token": self._dms_report(groups=[obs], options="pdb x retain-dms=dms-ccd-v1"),
+        }
+        for label, report in bad.items():
+            with self.subTest(label), Harness(self) as h, mock.patch.object(
+                PREP.subprocess, "run", self._report_run(report)
+            ):
+                with self.assertRaises(ValueError):
+                    self.one(h, policy)
+            self.assertFalse((self.targets / "1ABC_LIG").exists(), label)
+
+    def test_dms_not_requested_keeps_older_receipts_without_dms_keys(self):
+        policy = PREP.resolve_native_policy(True, retain_sulfate=True)
+        with Harness(self) as h, mock.patch.object(
+            PREP.subprocess, "run", self._report_run(self._sulfate_report())
+        ):
+            res = self.one(h, policy)
+        rec = res["native_preparation_receipt"]
+        self.assertFalse([k for k in rec if "dms" in k])
+        self.assertNotIn("--retain-dms", self.cmds[0])
 
     def test_sulfate_not_requested_keeps_older_artifacts_and_adds_no_sulfate_receipt(self):
         policy = PREP.resolve_native_policy(True, retain_edo_gol=True)

@@ -33,14 +33,28 @@ pub(crate) const SULFATE_OPTION_TOKEN: &str = "retain-sulfate=so4-ccd-v1";
 /// (charge-domain remark) or option provenance. Either alone suffices, so a
 /// stripped remark or an externally relabelled tool cannot hide the artifact.
 pub(crate) fn is_native_sulfate_receptor(molecule: &crate::PreparedMolecule) -> bool {
-    let domain = format!("REMARK FerrumDock charge-domain {SULFATE_CHARGE_DOMAIN}");
+    has_native_marker(molecule, SULFATE_CHARGE_DOMAIN, SULFATE_OPTION_TOKEN)
+}
+
+/// Polymer Gasteiger-Marsili charges plus an approximate Gasteiger charge set
+/// on retained neutral DMS. Not an AD4 charge model.
+pub const DMS_CHARGE_DOMAIN: &str = "native-gasteiger12-dms-approx-v1";
+pub(crate) const DMS_OPTION_TOKEN: &str = "retain-dms=dms-ccd-v1";
+
+/// Same remark-or-option gate as sulfate, for native fixed-DMS receptors.
+pub(crate) fn is_native_dms_receptor(molecule: &crate::PreparedMolecule) -> bool {
+    has_native_marker(molecule, DMS_CHARGE_DOMAIN, DMS_OPTION_TOKEN)
+}
+
+fn has_native_marker(molecule: &crate::PreparedMolecule, domain: &str, token: &str) -> bool {
+    let domain = format!("REMARK FerrumDock charge-domain {domain}");
     molecule.remarks.iter().any(|line| *line == domain)
         || (molecule.provenance.preparation_tool == PREPARATION_TOOL
             && molecule
                 .provenance
                 .preparation_options
                 .split_whitespace()
-                .any(|t| t == SULFATE_OPTION_TOKEN))
+                .any(|t| t == token))
 }
 
 pub(crate) fn is_fixed_ion_option_token(token: &str) -> bool {
@@ -133,13 +147,22 @@ fn colocated_ion_error(
     ))
 }
 
-fn retained_solvent_groups(
+/// Receipts of the retained EDO/GOL groups (`dms == false`) or DMS groups.
+fn receipt_groups(
     atoms: &[ReceptorAtom],
     source_hydrogens: &[SolventSourceHydrogenDecl],
     merged: &[MergedSolventHydrogen],
+    dms: bool,
 ) -> Result<Vec<RetainedSolventGroup>, Error> {
+    let member = |a: &ReceptorAtom| {
+        if dms {
+            a.retained_dms
+        } else {
+            a.retained_solvent
+        }
+    };
     let mut groups: Vec<RetainedSolventGroup> = Vec::new();
-    for (idx, atom) in atoms.iter().enumerate().filter(|(_, a)| a.retained_solvent) {
+    for (idx, atom) in atoms.iter().enumerate().filter(|(_, a)| member(a)) {
         let new_group = groups.last().is_none_or(|g| {
             (g.chain, g.residue_seq, g.insertion_code)
                 != (atom.chain, atom.residue_seq, atom.insertion_code)
@@ -191,7 +214,7 @@ fn retained_solvent_groups(
         };
         let find = |name: &str| {
             atoms.iter().position(|a| {
-                a.retained_solvent
+                member(a)
                     && (a.chain, a.residue_seq, a.insertion_code) == key
                     && a.atom_name == name
             })
@@ -362,13 +385,21 @@ pub(super) fn serialize_and_validate(
             })
         })
         .collect();
-    let retained_solvent_groups = retained_solvent_groups(
+    let retained_solvent_groups = receipt_groups(
         &typed.graph.atoms,
         &typed.graph.solvent_source_hydrogens,
         &typed.merged_solvent_hydrogens,
+        false,
+    )?;
+    let retained_dms_groups = receipt_groups(
+        &typed.graph.atoms,
+        &typed.graph.dms_source_hydrogens,
+        &typed.merged_dms_hydrogens,
+        true,
     )?;
     let retained_sulfate_groups = retained_sulfate_groups(&typed.graph.atoms)?;
-    if fixed_ions.is_empty() && retained_sulfate_groups.is_empty() {
+    if fixed_ions.is_empty() && retained_sulfate_groups.is_empty() && retained_dms_groups.is_empty()
+    {
         writeln!(pdbqt, "{CHARGE_DOMAIN_REMARK}").expect("String write");
     }
     if !fixed_ions.is_empty() {
@@ -386,9 +417,15 @@ pub(super) fn serialize_and_validate(
         .expect("String write");
     }
 
+    if !retained_dms_groups.is_empty() {
+        writeln!(pdbqt, "REMARK FerrumDock charge-domain {DMS_CHARGE_DOMAIN}")
+            .expect("String write");
+    }
+
     let check_colocation = !fixed_ions.is_empty()
         || !retained_solvent_groups.is_empty()
-        || !retained_sulfate_groups.is_empty();
+        || !retained_sulfate_groups.is_empty()
+        || !retained_dms_groups.is_empty();
     let mut seen_coords: HashMap<CoordKey, usize> = if !check_colocation {
         HashMap::new()
     } else {
@@ -414,8 +451,10 @@ pub(super) fn serialize_and_validate(
                 canonical_coord_bytes(&y),
                 canonical_coord_bytes(&z),
             ];
-            let is_ion =
-                atom.ion_source.is_some() || atom.retained_solvent || atom.retained_sulfate;
+            let is_ion = atom.ion_source.is_some()
+                || atom.retained_solvent
+                || atom.retained_sulfate
+                || atom.retained_dms;
             match seen_coords.entry(key) {
                 Entry::Vacant(slot) => {
                     slot.insert(idx);
@@ -427,6 +466,7 @@ pub(super) fn serialize_and_validate(
                         || prev_atom.ion_source.is_some()
                         || prev_atom.retained_solvent
                         || prev_atom.retained_sulfate
+                        || prev_atom.retained_dms
                     {
                         let (ion_idx, other_idx) = if is_ion {
                             (idx, prev_idx)
@@ -455,7 +495,10 @@ pub(super) fn serialize_and_validate(
             )));
         }
         let ad = typed.ad_types[idx].code();
-        let record = if atom.ion_source.is_some() || atom.retained_solvent || atom.retained_sulfate
+        let record = if atom.ion_source.is_some()
+            || atom.retained_solvent
+            || atom.retained_sulfate
+            || atom.retained_dms
         {
             "HETATM"
         } else {
@@ -565,6 +608,7 @@ pub(super) fn serialize_and_validate(
         solvent_omission_scope: None,
         retained_solvent_groups,
         retained_sulfate_groups,
+        retained_dms_groups,
         peptide_bond_count: typed.graph.peptide_bond_count,
         chain_breaks: typed.graph.chain_breaks,
         dropped_hetero_count: typed.graph.dropped_hetero_count,

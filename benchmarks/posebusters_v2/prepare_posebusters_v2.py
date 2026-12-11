@@ -95,6 +95,7 @@ def resolve_native_policy(
     observed_v2000_carbon_stereo: bool = False,
     retain_edo_gol: bool = False,
     retain_sulfate: bool = False,
+    retain_dms: bool = False,
 ) -> dict:
     """Resolve the named native receptor policy; unsupported HETATM always fails closed.
 
@@ -110,7 +111,9 @@ def resolve_native_policy(
     the default policy name and bytes are unchanged. retain_sulfate (receptor, PDB SO4 kept
     as fixed atoms) is a third independent opt-in: it does not alias or imply EDO/GOL
     retention, fixed ions or omission, and PB2 never passes --drop-hetero, so the CLI's
-    mutual exclusion with it cannot trigger.
+    mutual exclusion with it cannot trigger. retain_dms (receptor, standalone neutral PDB DMS
+    kept as fixed atoms with approximate charges) is a fourth independent opt-in with the same
+    properties and its own name segment.
 
     Incomplete residues are rejected unless outside-box omission is requested; even
     then the CLI keeps rejecting incomplete residues within its interaction shell.
@@ -122,11 +125,11 @@ def resolve_native_policy(
     if (
         infer_disulfides or omit_incomplete_outside_box or allow_fixed_zinc
         or allow_fixed_divalent_ions or observed_v2000_carbon_stereo or retain_edo_gol
-        or retain_sulfate
+        or retain_sulfate or retain_dms
     ) and not native_prep:
         raise ValueError(
             "--infer-disulfides/--omit-incomplete-outside-box/--allow-fixed-zinc/"
-            "--allow-fixed-divalent-ions/--observed-v2000-carbon-stereo/--retain-edo-gol/--retain-sulfate "
+            "--allow-fixed-divalent-ions/--observed-v2000-carbon-stereo/--retain-edo-gol/--retain-sulfate/--retain-dms "
             "require --native-prep"
         )
     hetero = (
@@ -152,6 +155,9 @@ def resolve_native_policy(
     if retain_sulfate:
         policy["sulfate"] = "retain-so4-ccd"
         keys.append("sulfate")
+    if retain_dms:
+        policy["dms"] = "retain-dms-ccd"
+        keys.append("dms")
     policy["name"] = "native-receptor-v1/" + "/".join(f"{k}={policy[k]}" for k in keys)
     return policy
 
@@ -175,6 +181,8 @@ def _native_policy_switches(policy: dict) -> list[str]:
         needed.append("--retain-edo-gol")
     if policy.get("sulfate"):
         needed.append("--retain-sulfate")
+    if policy.get("dms"):
+        needed.append("--retain-dms")
     return needed
 
 
@@ -241,6 +249,10 @@ SULFATE_FORMAL_TOTAL = -2
 # the printed total by <= 3e-6, and the unrounded total is -2 to < 1e-8 (Rust test).
 SULFATE_CHARGE_TOLERANCE = 1e-5
 SOLVENT_POLICY = "edo-gol-ccd-v1"
+DMS_POLICY = "dms-ccd-v1"
+DMS_CHARGE_DOMAIN = "native-gasteiger12-dms-approx-v1"
+DMS_OPTION_TOKEN = "retain-dms=" + DMS_POLICY
+DMS_OBSERVED_OPTION_TOKEN = "dms-hydrogens=observed-complete-v1"
 LIGAND_STEREO_POLICY = "native-stereo-v2000-observed-carbon-parity-3d-v1"
 LIGAND_STEREO_COORDINATES = "source-atom-block-3d-angstrom-v1"
 # CCD heavy atoms and (hydrogen, parent) pairs, from fd-chem native_receptor/source.rs EDO_SPEC/GOL_SPEC.
@@ -255,6 +267,11 @@ SOLVENT_CCD = {
          ("H31", "C3"), ("H32", "C3"), ("HO3", "O3")],
     ),
 }
+# fd-chem native_receptor/source.rs DMS_SPEC: CCD order, parents are the two methyl carbons.
+DMS_CCD = (
+    ["S", "O", "C1", "C2"],
+    [("H11", "C1"), ("H12", "C1"), ("H13", "C1"), ("H21", "C2"), ("H22", "C2"), ("H23", "C2")],
+)
 SOURCE_HYDROGEN_FIELDS = (
     "atom_name", "parent_atom_name", "source_serial", "source_line", "source_ordinal",
     "source_formal_charge", "output_identity", "output_serial", "merged_parent_output_serial",
@@ -377,14 +394,16 @@ def _sulfate_receipt(rec: dict) -> dict:
     }
 
 
-def _source_hydrogens(g: dict, what: str, heavy_serials: list, heavy_lines: list) -> None:
+def _source_hydrogens(
+    g: dict, what: str, heavy_serials: list, heavy_lines: list, ccd=None, ordered: bool = False,
+) -> None:
     """Complete CCD observed-H identity with the CLI's fixed united-atom disposition.
 
     The CLI always prepares with UnitedNonpolarPolarRetained: a hydrogen on a carbon is
     merged into that carbon (no output atom, charge transferred); one on an oxygen stays an
     explicit output atom at its source coordinates.
     """
-    heavy, pairs = SOLVENT_CCD[g["residue_name"]]
+    heavy, pairs = ccd or SOLVENT_CCD[g["residue_name"]]
     hs = g["source_hydrogens"]
     if not isinstance(hs, list):
         raise ValueError(f"receptor report {what} source_hydrogens is not a list")
@@ -394,6 +413,8 @@ def _source_hydrogens(g: dict, what: str, heavy_serials: list, heavy_lines: list
     if sorted((h["atom_name"], h["parent_atom_name"]) for h in hs if isinstance(h["atom_name"], str)
               and isinstance(h["parent_atom_name"], str)) != sorted(pairs) or len(hs) != len(pairs):
         raise ValueError(f"receptor report {what} observed hydrogens are not the complete CCD set")
+    if ordered and [(h["atom_name"], h["parent_atom_name"]) for h in hs] != pairs:
+        raise ValueError(f"receptor report {what} observed hydrogens are not in CCD order")
     serials, lines, ordinals = [], [], []
     retained_out, merged_parent = [], {}
     for h in hs:
@@ -495,9 +516,109 @@ def _solvent_hydrogen_receipt(groups: list) -> str:
     return classes[0] if len(set(classes)) == 1 else "mixed"
 
 
+def _dms_group(g, what: str) -> tuple:
+    """Validate one retained DMS group; returns (residue key, hydrogen provenance class).
+
+    Unlike EDO/GOL, the hydrogen provenance keys are mandatory (a DMS group only exists in
+    a CLI that emits them) and the united-atom output is exactly the four heavy atoms.
+    """
+    if not isinstance(g, dict):
+        raise ValueError(f"receptor report {what} is not an object")
+    key = _residue_key(g, what)
+    if g.get("residue_name") != "DMS":
+        raise ValueError(f"receptor report {what} residue_name is not DMS")
+    heavy = DMS_CCD[0]
+    if g.get("atom_names") != heavy:
+        raise ValueError(f"receptor report {what} atom_names are not S,O,C1,C2")
+    if not _int_list(g.get("source_serials"), len(heavy), distinct=True):
+        raise ValueError(f"receptor report {what} source_serials is malformed")
+    if not _int_list(g.get("source_lines"), len(heavy), positive=True, distinct=True):
+        raise ValueError(f"receptor report {what} source_lines is malformed")
+    if not _int_list(g.get("output_serials"), len(heavy), positive=True, distinct=True):
+        raise ValueError(f"receptor report {what} output_serials are not the four united-atom heavy atoms")
+    if "hydrogen_source" not in g or "source_hydrogens" not in g:
+        raise ValueError(f"receptor report {what} lacks hydrogen provenance")
+    src, hs = g["hydrogen_source"], g["source_hydrogens"]
+    if src not in ("observed-source", "modeled-heavy-only") or not isinstance(hs, list):
+        raise ValueError(f"receptor report {what} hydrogen provenance is malformed")
+    if (src == "observed-source") != bool(hs):
+        raise ValueError(f"receptor report {what} hydrogen_source contradicts source_hydrogens")
+    if hs:
+        _source_hydrogens(g, what, g["source_serials"], g["source_lines"], DMS_CCD, ordered=True)
+        for h in hs:
+            if h["output_identity"] != "merged-into-parent" or h["merged_parent_output_serial"] != (
+                g["output_serials"][heavy.index(h["parent_atom_name"])]
+            ):
+                raise ValueError(f"receptor report {what} methyl hydrogen is not merged into its parent carbon")
+    return key, src
+
+
+def _dms_receipt(rec: dict, options: str) -> dict:
+    """Strictly typed copy of the CLI's retained-DMS receipt; any gap or contradiction raises.
+
+    Called only when --retain-dms was requested, so a report without the keys fails the row
+    instead of being read as "zero DMS groups"; an opted-in true zero (count 0, empty list,
+    no option token) is distinct from a missing or malformed receipt.
+    """
+    for key in ("retained_dms_policy", "retained_dms_charge_domain",
+                "retained_dms_group_count", "retained_dms_groups"):
+        if key not in rec:
+            raise ValueError(f"receptor report lacks {key}; DMS retention was not applied")
+    if rec["retained_dms_policy"] != DMS_POLICY:
+        raise ValueError("receptor report retained_dms_policy is not " + DMS_POLICY)
+    if rec["retained_dms_charge_domain"] != DMS_CHARGE_DOMAIN:
+        raise ValueError("receptor report retained_dms_charge_domain is unexpected")
+    count, groups = rec["retained_dms_group_count"], rec["retained_dms_groups"]
+    if not _is_int(count) or count < 0 or not isinstance(groups, list) or len(groups) != count:
+        raise ValueError("receptor report retained_dms group count does not match its groups")
+    keys, classes = set(), []
+    seen = {"source_serials": set(), "source_lines": set(), "output_serials": set()}
+    for i, g in enumerate(groups):
+        key, cls = _dms_group(g, f"retained_dms group {i}")
+        keys.add(key)
+        classes.append(cls)
+        for name, used in seen.items():
+            if used & set(g[name]):
+                raise ValueError(f"receptor report retained_dms groups share {name}")
+            used.update(g[name])
+        for h in g["source_hydrogens"]:
+            for name, field in (("source_serials", "source_serial"), ("source_lines", "source_line")):
+                if h[field] in seen[name]:
+                    raise ValueError(f"receptor report retained_dms groups share {name}")
+                seen[name].add(h[field])
+    if len(keys) != len(groups):
+        raise ValueError("receptor report retained_dms groups repeat a residue identity")
+    if (DMS_OPTION_TOKEN in options.split()) != bool(groups):
+        raise ValueError("receptor report options contradict the retained DMS groups")
+    if (DMS_OBSERVED_OPTION_TOKEN in options.split()) != ("observed-source" in classes):
+        raise ValueError("receptor report options contradict the DMS hydrogen provenance")
+    provenance = (
+        "none" if not groups
+        else classes[0] if len(set(classes)) == 1 else "mixed"
+    )
+    return {
+        "retained_dms_policy": rec["retained_dms_policy"],
+        "retained_dms_charge_domain": rec["retained_dms_charge_domain"],
+        "retained_dms_group_count": count,
+        "retained_dms_groups": groups,
+        "retained_dms_hydrogen_provenance": provenance,
+    }
+
+
+def _group_values(g: dict, name: str) -> list:
+    """Validated heavy-atom values plus, for source_lines, every observed source-H line."""
+    values = list(g[name])
+    if name == "source_lines":
+        values += [h["source_line"] for h in g.get("source_hydrogens", [])]
+    return values
+
+
 def _native_receipt(stage_dir: Path, policy: dict) -> dict | None:
     """Per-target source identities of the opt-in decisions, from the CLI's own report."""
-    strict = bool(policy.get("ligand_stereo") or policy.get("solvent") or policy.get("sulfate"))
+    strict = bool(
+        policy.get("ligand_stereo") or policy.get("solvent") or policy.get("sulfate")
+        or policy.get("dms")
+    )
     omit = bool(policy["omit_incomplete_outside_box"])
     if not (strict or omit):
         return None
@@ -545,6 +666,19 @@ def _native_receipt(stage_dir: Path, policy: dict) -> dict | None:
             solvent_out = {s for g in rec["retained_solvent_groups"] for s in g["output_serials"]}
             if any(s in solvent_out for g in rec["retained_sulfate_groups"] for s in g["output_serials"]):
                 raise ValueError("receptor report solvent and sulfate groups share output_serials")
+    if policy.get("dms"):
+        receipt.update(_dms_receipt(rec, rec["options"]))
+        # Retained families own disjoint output atoms and source records.
+        owners = []
+        if policy.get("solvent"):
+            owners.append(("solvent", rec["retained_solvent_groups"]))
+        if policy.get("sulfate"):
+            owners.append(("sulfate", rec["retained_sulfate_groups"]))
+        for label, other in owners:
+            for name in ("output_serials", "source_lines"):
+                used = {s for g in other for s in _group_values(g, name)}
+                if any(s in used for g in rec["retained_dms_groups"] for s in _group_values(g, name)):
+                    raise ValueError(f"receptor report dms and {label} groups share {name}")
     if omit:
         receipt["incomplete_residue_omission"] = _omission_receipt(report)
     return receipt
@@ -1036,6 +1170,8 @@ def _prepare_one_native(
             cmd.append("--retain-edo-gol")
         if policy.get("sulfate"):
             cmd.append("--retain-sulfate")
+        if policy.get("dms"):
+            cmd.append("--retain-dms")
         if cache_dir is not None:
             cmd.extend(["--cache-dir", str(cache_dir)])
         # The box lives in private temp storage, never in the stage directory, so the
@@ -1106,12 +1242,13 @@ def prepare_cohort(
     observed_v2000_carbon_stereo: bool = False,
     retain_edo_gol: bool = False,
     retain_sulfate: bool = False,
+    retain_dms: bool = False,
 ) -> dict:
     """Prepare PoseBusters v2 targets cleanly and emit a 308-row manifest retaining failures."""
     policy = resolve_native_policy(
         native_prep, infer_disulfides, omit_incomplete_outside_box, allow_fixed_zinc,
         allow_fixed_divalent_ions, observed_v2000_carbon_stereo, retain_edo_gol,
-        retain_sulfate,
+        retain_sulfate, retain_dms,
     )
     preflight = preflight_native_cli(ferrumdock_bin, policy) if native_prep else None
     pi.load_backend()
@@ -1234,6 +1371,10 @@ def main() -> None:
     parser.add_argument("--retain-sulfate", action="store_true",
                         help="native-only: pass --retain-sulfate (complete standalone SO4 kept as fixed "
                              "receptor atoms; independent of --retain-edo-gol and the fixed-ion options)")
+    parser.add_argument("--retain-dms", action="store_true",
+                        help="native-only: pass --retain-dms (complete standalone neutral DMS kept as "
+                             "fixed receptor atoms with approximate charges; independent of the other "
+                             "retention options)")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
@@ -1242,6 +1383,7 @@ def main() -> None:
             args.native_prep, args.infer_disulfides, args.omit_incomplete_outside_box,
             args.allow_fixed_zinc, args.allow_fixed_divalent_ions,
             args.observed_v2000_carbon_stereo, args.retain_edo_gol, args.retain_sulfate,
+            args.retain_dms,
         )
     except ValueError as exc:
         parser.error(str(exc))
@@ -1265,6 +1407,7 @@ def main() -> None:
         observed_v2000_carbon_stereo=args.observed_v2000_carbon_stereo,
         retain_edo_gol=args.retain_edo_gol,
         retain_sulfate=args.retain_sulfate,
+        retain_dms=args.retain_dms,
     )
     print(json.dumps(manifest["summary"], indent=2, sort_keys=True))
 
