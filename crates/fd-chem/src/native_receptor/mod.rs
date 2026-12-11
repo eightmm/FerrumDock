@@ -344,6 +344,11 @@ pub struct PreparedReceptor {
     pub retained_solvent_groups: Vec<RetainedSolventGroup>,
     /// Empty unless a sulfate-retaining API ran and admitted SO4 groups.
     pub retained_sulfate_groups: Vec<RetainedSulfateGroup>,
+    /// Empty unless [`prepare_pdb_receptor_retaining_dms`] admitted DMS groups
+    /// (same receipt type as EDO/GOL: heavy atoms keep source identity;
+    /// `source_hydrogens` is empty when the six methyl H were modeled and lists
+    /// every observed H with its retain/merge disposition otherwise).
+    pub retained_dms_groups: Vec<RetainedSolventGroup>,
     pub peptide_bond_count: usize,
     pub chain_breaks: usize,
     pub dropped_hetero_count: usize,
@@ -407,7 +412,8 @@ pub fn prepare_pdb_receptor(
     options: &NativeReceptorOptions,
 ) -> Result<PreparedReceptor, NativeReceptorError> {
     check_fixed_ion_options(options)?;
-    let graph = source::parse_and_build_pdb(bytes, options, source::SolventMode::Off, false)?;
+    let graph =
+        source::parse_and_build_pdb(bytes, options, source::SolventMode::Off, false, false)?;
     finalize_receptor(graph, "pdb", options, None)
 }
 
@@ -474,8 +480,13 @@ pub fn prepare_pdb_receptor_omitting_solvent(
         required_clearance_angstrom,
         query_domain: "ligand-sites-inside-search-box",
     };
-    let graph =
-        source::parse_and_build_pdb(bytes, options, source::SolventMode::Omit(&scope), false)?;
+    let graph = source::parse_and_build_pdb(
+        bytes,
+        options,
+        source::SolventMode::Omit(&scope),
+        false,
+        false,
+    )?;
     let mut receptor = finalize_receptor(graph, "pdb", options, Some(&scope))?;
     receptor.solvent_omission_scope = Some(scope);
     Ok(receptor)
@@ -514,7 +525,8 @@ pub fn prepare_pdb_receptor_retaining_solvent(
                 .to_owned(),
         ));
     }
-    let graph = source::parse_and_build_pdb(bytes, options, source::SolventMode::Retain, false)?;
+    let graph =
+        source::parse_and_build_pdb(bytes, options, source::SolventMode::Retain, false, false)?;
     finalize_receptor(graph, "pdb", options, None)
 }
 
@@ -560,7 +572,7 @@ pub fn prepare_pdb_receptor_retaining_sulfate(
     options: &NativeReceptorOptions,
 ) -> Result<PreparedReceptor, NativeReceptorError> {
     check_sulfate_options(options)?;
-    let graph = source::parse_and_build_pdb(bytes, options, source::SolventMode::Off, true)?;
+    let graph = source::parse_and_build_pdb(bytes, options, source::SolventMode::Off, true, false)?;
     finalize_receptor(graph, "pdb", options, None)
 }
 
@@ -572,7 +584,71 @@ pub fn prepare_pdb_receptor_retaining_solvent_and_sulfate(
     options: &NativeReceptorOptions,
 ) -> Result<PreparedReceptor, NativeReceptorError> {
     check_sulfate_options(options)?;
-    let graph = source::parse_and_build_pdb(bytes, options, source::SolventMode::Retain, true)?;
+    let graph =
+        source::parse_and_build_pdb(bytes, options, source::SolventMode::Retain, true, false)?;
+    finalize_receptor(graph, "pdb", options, None)
+}
+
+/// Versioned policy id of the fixed-DMS retention (CCD `DMS`).
+pub const RETAINED_DMS_POLICY: &str = "dms-ccd-v1";
+
+/// Other native retention families composed with DMS retention; each keeps
+/// its own admission, receipts and provenance token.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DmsComposition {
+    /// Also retain complete EDO/GOL groups.
+    pub solvent: bool,
+    /// Also retain standalone SO4 groups.
+    pub sulfate: bool,
+}
+
+/// Ordinary PDB receptor (Vina/Vinardo only) that additionally retains every
+/// standalone neutral dimethyl sulfoxide (`DMS` `HETATM` group) as a fixed
+/// component: actual source heavy-atom coordinates, the RCSB CCD `DMS` graph
+/// (S=O, S-C1, S-C2), and the existing `OA`/`S`/`C` AD labels (generic XS
+/// types, no new parameters). A group is exactly the four CCD heavy atoms,
+/// either alone (the six methyl H are modeled from heavy-atom geometry, never
+/// reported as source) or with the complete six observed CCD hydrogens
+/// (`H11-H13`, `H21-H23`, used as given and receipted with their actual
+/// retain/merge disposition and transferred Gasteiger charge in
+/// `retained_dms_groups`). Declared element, neutral-or-blank charge,
+/// occupancy 1.00, no altloc, no LINK/SLTBRG, CONECT absent or exactly the CCD
+/// bonds from both atoms, sulfoxide bond and angle windows, no covalent-range
+/// overlap and no metal or undeclared-element `HETATM` within coordination
+/// distance of either O or S; anything else, and every other `HETATM`, fails
+/// closed. Charges are the approximate generic Gasteiger set (double-bonded O
+/// and sp3 S rows) and make no electrostatic or calibrated-DMS claim: the
+/// artifact carries `retain-dms=dms-ccd-v1` and the
+/// `native-gasteiger12-dms-approx-v1` charge domain, which AD4 and
+/// FerrumScore refuse. Without DMS the output is byte-identical to the
+/// corresponding existing entry point. Fixed ions compose independently;
+/// `composition` adds EDO/GOL and/or SO4 retention. Incompatible with
+/// `--drop-hetero`, mmCIF and the typed lane; no CLI surface.
+pub fn prepare_pdb_receptor_retaining_dms(
+    bytes: &[u8],
+    options: &NativeReceptorOptions,
+    composition: DmsComposition,
+) -> Result<PreparedReceptor, NativeReceptorError> {
+    check_fixed_ion_options(options)?;
+    if options.hetero != HeteroPolicy::Reject {
+        return Err(NativeReceptorError::Policy(
+            "DMS retention is incompatible with --drop-hetero".to_owned(),
+        ));
+    }
+    if !matches!(
+        options.profile,
+        NativeProfile::Vina | NativeProfile::Vinardo
+    ) {
+        return Err(NativeReceptorError::Policy(
+            "DMS retention supports only the generic vina and vinardo scoring profiles".to_owned(),
+        ));
+    }
+    let solvent = if composition.solvent {
+        source::SolventMode::Retain
+    } else {
+        source::SolventMode::Off
+    };
+    let graph = source::parse_and_build_pdb(bytes, options, solvent, composition.sulfate, true)?;
     finalize_receptor(graph, "pdb", options, None)
 }
 
@@ -610,7 +686,8 @@ pub fn prepare_pdb_receptor_typed(
             "typed receptor lane does not admit fixed ions".to_owned(),
         ));
     }
-    let graph = source::parse_and_build_pdb(bytes, options, source::SolventMode::Off, false)?;
+    let graph =
+        source::parse_and_build_pdb(bytes, options, source::SolventMode::Off, false, false)?;
     let typed = charges::assign_charges_and_types(graph, options.profile, options.hydrogen_policy)?;
     let (molecule_id, mut prep_opts) = identity_and_options(&typed, "pdb", options, None);
     // Selection identity: the same raw bytes can yield different model/altloc
@@ -703,6 +780,13 @@ fn identity_and_options(
     if typed.graph.atoms.iter().any(|a| a.retained_sulfate) {
         prep_opts.push(' ');
         prep_opts.push_str(export::SULFATE_OPTION_TOKEN);
+    }
+    if typed.graph.atoms.iter().any(|a| a.retained_dms) {
+        prep_opts.push(' ');
+        prep_opts.push_str(export::DMS_OPTION_TOKEN);
+        if !typed.graph.dms_source_hydrogens.is_empty() {
+            prep_opts.push_str(" dms-hydrogens=observed-complete-v1");
+        }
     }
     if let (Some(token), true) = (options.fixed_ions.option_token(), has_fixed_ions) {
         prep_opts.push(' ');
