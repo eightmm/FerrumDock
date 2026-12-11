@@ -409,7 +409,7 @@ single-device CR-06 cooperative optimizer check failed.
 
 | Lane | Checks and boundary |
 | --- | --- |
-| [Rust CI](.github/workflows/ci.yml) | Ubuntu CPU formatting, strict Clippy, locked offline workspace tests, FD-009 example tests, release build and smoke checks on Rust 1.85.1 |
+| [Rust CI](.github/workflows/ci.yml) | Ubuntu CPU formatting, strict Clippy, locked offline workspace tests, FD-009 example tests, release build and smoke checks on Rust 1.85.1, installed into an isolated `RUSTUP_HOME` under `RUNNER_TEMP` so image-preinstalled toolchains are never modified |
 | [Preparation policy](.github/workflows/preparation-policy.yml) | Path-filtered Python syntax and unittest checks. Live RDKit/Meeko execution has a separate gate |
 | [Benchmark policy](.github/workflows/benchmark-policy.yml) | Path-filtered Python syntax and metric unit checks. Live pinned GNINA/Uni-Dock execution has a separate gate |
 | [Explicit live GPU lane](docs/release-checklist.md#4-cpu-vs-gpu-validation) | Recorded one RTX PRO 6000 Blackwell Max-Q (CC 12.0), driver 580.178.04, CUDA Driver API 13000 (13.0). Runs ignored device tests on assigned hardware outside CPU CI. Current counts and revision-specific results are in the [release checklist](docs/release-checklist.md#3-recorded-verification-2026-12-02) |

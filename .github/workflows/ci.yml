@@ -25,8 +25,18 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/parquet-check"
           "$RUNNER_TEMP/parquet-check/bin/python" -m pip install --only-binary=:all: pyarrow==19.0.1
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.85.1 --profile minimal --component rustfmt,clippy
+      - name: Install pinned Rust toolchain in an isolated Rustup home
+        run: |
+          # Keep the image's preinstalled toolchains untouched: they may carry
+          # clippy-preview/cargo-clippy files that conflict with a reinstall.
+          # CARGO_HOME and its rustup proxies are unchanged.
+          export RUSTUP_HOME="$RUNNER_TEMP/rustup-home"
+          mkdir -p "$RUSTUP_HOME"
+          {
+            echo "RUSTUP_HOME=$RUSTUP_HOME"
+            echo "RUSTUP_TOOLCHAIN=1.85.1"
+          } >> "$GITHUB_ENV"
+          rustup toolchain install 1.85.1 --profile minimal --component rustfmt,clippy
       - name: Provision locked host dependencies
         run: cargo fetch --locked --target x86_64-unknown-linux-gnu
       - name: Formatting
