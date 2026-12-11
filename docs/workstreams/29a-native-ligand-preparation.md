@@ -142,8 +142,38 @@ geometry, mirror/inverted marks and all V3000 records keep the strict errors.
 (`source-atom-block-3d-angstrom-v1`: unmodified source rows, never
 re-embedded; a permitted single implicit H is a locally derived fourth
 neighbor, so such centers are three-plus-one geometry rather than four source
-rows) and the atoms admitted only by observed parity; the source record is not rewritten and no flag is invented. CLI and
-manifest wiring is separate.
+rows) and the atoms admitted only by observed parity; the source record is not rewritten and no flag is invented. The CLI opt-in is
+described under "CLI opt-in: observed V2000 carbon parity" below.
+
+For unmarked neutral tetrahedral ring carbons in 3D SDF preparation,
+`certified_monocycle_equivalence` certifies bounded constitutional and
+stereochemical equivalence across an isolated, chordless, neutral, saturated
+simple monocycle of 3–8 atoms (`MAX_MONOCYCLE_RING_SIZE = 8`). Every ring bond
+must be an unmarked non-aromatic single bond, and every ring vertex must have
+exactly two ring bonds and be neutral unmarked tetrahedral `C` (degree 4) or
+divalent `O`/`S` (degree 2). Equivalence holds either between the center's two
+ring arms—when every non-center ring carbon carries two identical exocyclic
+subtrees and the ring path is palindromic by element, isotope mass and raw
+encoding, formal charge, hybridization, degree and balanced exocyclic tree
+(leaving the center's own exocyclic substituents unrestricted, including a
+neighboring declared stereocenter whose wedge originates at that neighbor)—or
+between the center's two exocyclic branches when they are isomorphic subtrees.
+Checked exocyclic subtrees are acyclic, unmarked, single-bonded, stereocenter-free
+trees of at most 16 atoms (`MAX_EXOCYCLIC_SUBTREE_ATOMS = 16`) over neutral
+monovalent `H`/`F`/`Cl`/`Br`/`I`, divalent `O`/`S` and tetrahedral `C`.
+Declared parity or a center-originating wedge on such an achiral ring carbon
+still fails closed; `ValidatedChemicalState::from_sdf` keeps its terminal-only
+gate, `C=C`/`C=N` substituent checks keep exocyclic alkylidene rings closed,
+and non-aromatic rings retain `ApproximateSigmaV1` charges (`Vina`, `Vinardo`
+and `FerrumS0` prepare scoring systems while AD4 sites remain withheld).
+Remaining uncertainty and unsupported cases (all failing closed): rings larger
+than 8 atoms, checked exocyclic subtrees above 16 atoms, fused/bridged/spiro
+polycycles, ring `N`/`P`, charged or unsaturated ring atoms, `1,k`-disubstituted
+cis/trans or meso/pseudoasymmetric ring stereochemistry, `R`/`S` or `E`/`Z`
+1-WL false ties, mixed raw isotope encodings, acyclic centers bearing two
+cyclic groups, and 2D/SMILES embedding ring-symmetry perception; empirical
+corpus admission uplift and AD4 non-aromatic ring charge parity remain separate
+unmeasured gates.
 [RDKit 2026.09.3 atom parity](https://github.com/rdkit/rdkit/blob/Release_2026_09_3/Code/GraphMol/Chirality.cpp#L3351-L3409) ·
 [Native stereo checks](../../crates/fd-chem/src/native_ligand/stereochemistry.rs)
 
@@ -289,3 +319,20 @@ cache option text only when set (default option text, IDs and report bytes are
 unchanged), and adds `stereo_policy`, `stereo_coordinates` and
 `observed_parity_source_atoms` (1-based source atom numbers; `[]` when the
 chiral flag was set) to `preparation.json`.
+
+Cache identity: the observed-parity option text additionally carries
+`validation=monocycle-proof-v1`, so entries cached before the isolated-monocycle
+equivalence proof above (and its stereochemical validation) are never replayed
+for this opt-in; the strict default option text, and therefore its cache keys and
+report bytes, are unchanged. The proof is consulted inside
+`distinct_substituents` (`native_ligand/stereochemistry.rs`) only for a tetrahedral
+center whose two equally labelled neighbours no terminal rule already certified, a
+case that formerly ended as "unresolved stereogenic substituent equivalence". It
+therefore cannot change any previously accepted preparation (strict or opt-in): the
+earlier certifications return before it, and a center without equal labels never
+reaches it. It can only admit, under the strict default too, an unmarked
+(`stereo_parity == 0`) achiral center of a proven monocycle that was formerly
+rejected; parity-marked centers still fail closed. Failed preparations are never
+cached (`native_prep_cache::resolve` stores only successful bundles) and the strict
+option text keeps its keys, so no stale replay or stale validation result exists.
+This is read from source, not measured on a corpus.

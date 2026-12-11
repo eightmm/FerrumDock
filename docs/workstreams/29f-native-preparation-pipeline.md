@@ -124,8 +124,30 @@ PDBQT text) is specified in
 [29d D06](29d-native-receptor-preparation.md#d06-typed-receptor-lane-i2-no-pdbqt-text);
 the I2 CLI consumes it together with the typed ligand and I1 identity work.
 
+Fixed standalone sulfate retention for Vina/Vinardo is specified in
+[29d D09](29d-native-receptor-preparation.md#d09-opt-in-retention-of-a-standalone-sulfate-dianion-library-api-experimental)
+and exposed by `--retain-sulfate` on `prepare-receptor-native` and
+`prepare-complex-native` ([29d CLI](29d-native-receptor-preparation.md#cli-opt-ins-retain-complete-neutral-edogol-and-standalone-sulfate));
+AD4/FerrumScore refuse its artifacts.
+
 The PB2 helper (`benchmarks/posebusters_v2/prepare_posebusters_v2.py`) exposes
-`--observed-v2000-carbon-stereo` and `--retain-edo-gol` as independent
-native-only opt-ins in one `prepare-complex-native` pass. Each adds a policy
-name segment and a per-row `native_preparation_receipt` read from the CLI's own
-report; a binary without the switch fails the run in the preflight.
+`--observed-v2000-carbon-stereo`, `--retain-edo-gol` and `--retain-sulfate` as
+independent native-only opt-ins in one `prepare-complex-native` pass. Each adds a
+policy name segment and a per-row `native_preparation_receipt` read from the
+CLI's own report; a binary without the switch fails the run in the preflight.
+A requested sulfate policy requires the validated receipt (policy, charge domain,
+count equal to the groups, residue `SO4`, CCD atoms, formal charges `[0,0,0,-1,-1]`
+totalling -2, finite partial charges conserving -2 within 1e-5, distinct positive
+source lines/ordinals/output serials; count 0 is a valid explicit empty receipt) and
+fails the row otherwise, so an older CLI is never read as "zero sulfate". For
+EDO/GOL the receipt validates the envelope, policy, count and every group's heavy
+and hydrogen identity, and adds `retained_solvent_hydrogen_provenance`: `none` (no
+retained group, a true zero), `observed-source`, `modeled-heavy-only`, `mixed`, or
+`unknown` only when every group is an older-CLI group with neither source-hydrogen
+field. Half-present fields, a mix of older and current groups, a partial or
+contradictory hydrogen set (C-parent hydrogens must be merged, O-parent retained,
+with parent/output serial linkage) and nonfinite or mistyped numbers fail the row.
+Cache namespaces stay strict: `report=source-h-v1` (EDO/GOL) and
+`validation=monocycle-proof-v1` (observed-parity ligand) keep older bytes from
+replaying; the strict ligand key is unchanged because failures are never cached. The Meeko/RDKit arm accepts none of these and its
+manifests carry no native policy.
