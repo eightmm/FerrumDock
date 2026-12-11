@@ -167,8 +167,9 @@ in-memory run records. Success rows carry hard-refined valid coordinates;
 `no_valid_pose` and `execution_failed` seeds carry none. Failed-seed effort is
 exact when the failed run reports it complete, otherwise unknown, and no
 execution identity is recorded for it. Every seed's request digest comes from
-the same resolved request inputs plus its seed, independent of outcome, and
-equals the single-seed digest. Single-seed and preview defaults are unchanged.
+the same resolved request inputs (including actual starting receptor/ligand
+conformer identities and verified prepared input digests) plus its seed,
+independent of outcome, and equals the single-seed digest. Single-seed and preview defaults are unchanged.
 Boundaries are enforced at argument parsing, before any allocation or work:
 the 4096-seed cap applies to `--num-seeds` and `--seeds` before expansion, and
 the scope requires `--search-strategy mc` without `--refine-top-k`,
@@ -181,3 +182,22 @@ captured.
 Not covered: CUDA multi-seed, LGA/CSA or other searches, minimize, Ferrum
 refinement, screen, and any schema change. Qualification of large seed counts
 and hardware remains open.
+
+## R3c: fresh CPU screen canonical rows (scope)
+
+`screen --result-schema v1 --parquet-dir NEW_DIR` (CPU, Vina or Vinardo,
+independent MC, `--refine-direct rescore` only, so the strict hard-reference
+finalizer owns final geometry) captures each finalized task's run
+record through the existing screen output hook (`write_canonical_dock` inside
+the task scope) and builds rows with the shared `canonical_dock` per-task path
+(`Operation::Screen`). The collector deduplicates molecule and conformer rows by
+content identity, keeps manifest order and publishes one canonical chunk after
+the batch, within the preview preflight caps and the canonical row caps. Every
+parsed task has a terminal row; tasks that never produced a run record use the
+documented `fd-screen/unresolved-request-v3` request digest (binding the requested box
+values, never paths; failure text is a fixed category) instead of an
+invented molecule identity (see `docs/result-dataset.md`). Resume/shards, CUDA,
+`none`/minimize/top-k, mixed and non-MC searches are rejected at parsing. Retained
+screen-journal state is untouched; the canonical journal is the next increment. Evidence: `screen_cli`, `ws28c_canonical_dock_cli`, `canonical_dock` and `canonical_screen` canonical tests (mixed completed,
+no_valid_pose, failed preparation and duplicate inputs on 3ptb, determinism,
+coordinate parity with the legacy pose file, task/pose and loaded 16 MiB input-byte caps with rollback, checksum-free same-manifest conformer retention and distinct starting-conformer/provenance request digests, box-bound failed-task digests and early rejection).

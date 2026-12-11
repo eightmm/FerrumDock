@@ -94,8 +94,10 @@ the pooled ensemble are written as before and are not part of the dataset.
 
 - Task ids are `task-<ordinal>-seed-<seed>`; attempts are `<task>#attempt-0`;
   pose ids derive from run, task, attempt, candidate and stage, so they are
-  unique across seeds. The request digest includes the seed; the execution
-  identity records the observed CPU execution.
+  unique across seeds. The resolved request digest binds the seed, actual
+  starting receptor and ligand conformer identities, verified prepared input
+  digests (`fdmol` + `pdbqt`) and resolved policy; the execution identity
+  records the observed CPU execution.
 - Ranks are per task (`<task>/final`, primary scope). Poses of different seeds
   are never ranked against each other; pooled ranks stay in the legacy
   ensemble output.
@@ -126,6 +128,59 @@ the pooled ensemble are written as before and are not part of the dataset.
   32768 poses (`seeds x --num-modes`) and 262144 retained pose atoms.
 - CUDA multi-seed with `--result-schema v1`, and preview multi-seed, are
   rejected.
+
+## Canonical `fd-result-v1` for fresh CPU screens (`screen --result-schema v1`)
+
+`screen --parquet-dir NEW_DIR --result-schema v1` publishes one canonical
+chunk for a fresh CPU independent-MC screen (Vina or Vinardo) with
+`--refine-direct rescore` only: final coordinates come from the strict
+hard-reference finalizer shared with `dock` (finite, clash-checked). Grid-only
+`none` and `minimize` are not qualified for screen yet. It reuses the screen's output capture and the
+shared canonical dock row builder; no legacy pose or JSON file is read back.
+Without the option, or with `--result-schema preview`, the preview dataset is
+unchanged.
+
+- Rows leave in manifest order whatever order tasks finish. Each task's
+  `task_id` is the manifest label and `operation` is `screen`. Ranks are per
+  task (`<task>/final`); exact post-finalization coordinates and attempts come
+  from the finalized run record.
+- Every parsed task gets one terminal row: `completed`, `no_valid_pose` (no
+  poses), `rejected` (preparation or admission failure, no attempt, no
+  execution identity), `execution_failed` (grid/search/write failure, one
+  failed attempt) or `cancelled`. Effort is known only when the run reported it
+  complete, otherwise unknown. Observed execution is recorded only for tasks
+  that ran. `error_message` is a fixed category per failure kind ("an input
+  could not be prepared", ...); legacy batch diagnostics, which may quote local
+  paths, stay only in the legacy outputs. A shared receptor-grid failure
+  settles before any search, so its single failed attempt has known zero effort
+  and no execution identity.
+- Molecule and conformer rows are deduplicated by content identity across tasks
+  and come only from tasks that produced a run record; duplicate inputs publish
+  one pair, while distinct starting geometries or PDBQT snapshots sharing a
+  checksum-free `fdmol` manifest keep distinct conformers and distinct resolved
+  `request_digest` values. A failed input never receives a molecule identity.
+- A task without a run record has no molecule identity, so its `request_digest`
+  uses the separate domain `fd-screen/unresolved-request-v3`. It binds the task
+  label, the seed, the digest of each input's prepared files verified at
+  preflight, the requested box (explicit values, or the values of a bounded
+  <=64 KiB box file verified at preflight) and the effective requested policy
+  (scoring, optimizer, search strategy, budgets, spacing, modes). Evidence that
+  preflight could not load is `unavailable`. These are requested/preflight
+  fingerprints, not observed execution: a later failure never replaces them
+  or implies an input changed, so one failed request ID with distinct verified
+  boxes keeps distinct digests. It never hashes a path and never equals a
+  resolved request digest.
+- The existing preview preflight admits the batch (at most 1024 tasks, 16384
+  requested poses, 262144 retained pose atoms, 16 MiB inputs) before any work;
+  each finalized task is then rechecked all-or-nothing against the same
+  capacity using the sources and poses that actually finished (a changed
+  snapshot becomes that task's write failure), and the canonical writer checks
+  the single chunk's row caps.
+- Rejected at argument parsing: `--result-schema` without `--parquet-dir`,
+  CUDA, `--resume` and shards, `--refine-direct none|minimize` (including the
+  default), `--refine-top-k`, `--refine-scoring` (mixed profile) and non-MC
+  search strategies.
+- The canonical screen journal is not part of this slice.
 
 ## Mixed-profile CPU rescore preview
 

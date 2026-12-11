@@ -5,6 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use arrow_array::{Array, Float64Array, ListArray, StringArray, UInt64Array};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
 fn bin(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
         .args(args)
@@ -2642,5 +2645,729 @@ fn verified_slurm_shards_reconcile_in_original_order_with_single_screen_results(
     assert_eq!(corrupt.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&corrupt.stderr).contains("SHA-256 mismatch"));
     assert!(!target.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// ---- `screen --result-schema v1`: canonical fd-result-v1 for fresh CPU screens.
+
+const CANONICAL_FAST: [&str; 12] = [
+    "--exhaustiveness",
+    "2",
+    "--mc-steps",
+    "2",
+    "--local-evals",
+    "48",
+    "--num-modes",
+    "2",
+    "--spacing",
+    "1.0",
+    "--cpu-threads",
+    "1",
+];
+
+fn canonical_batches(dataset: &Path, table: &str) -> Vec<arrow_array::RecordBatch> {
+    let file = fs::File::open(dataset.join(format!("chunks/000000/{table}.parquet"))).unwrap();
+    ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn canonical_strings(dataset: &Path, table: &str, column: &str) -> Vec<Option<String>> {
+    canonical_batches(dataset, table)
+        .iter()
+        .flat_map(|batch| {
+            let values = batch
+                .column_by_name(column)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (0..values.len())
+                .map(|i| (!values.is_null(i)).then(|| values.value(i).to_owned()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn canonical_ids(dataset: &Path, table: &str, column: &str) -> Vec<String> {
+    canonical_strings(dataset, table, column)
+        .into_iter()
+        .map(Option::unwrap)
+        .collect()
+}
+
+fn canonical_counts(dataset: &Path, table: &str, column: &str) -> Vec<Option<u64>> {
+    canonical_batches(dataset, table)
+        .iter()
+        .flat_map(|batch| {
+            let values = batch
+                .column_by_name(column)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            (0..values.len())
+                .map(|i| (!values.is_null(i)).then(|| values.value(i)))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn canonical_coordinates(dataset: &Path) -> Vec<Vec<f64>> {
+    canonical_batches(dataset, "poses")
+        .iter()
+        .flat_map(|batch| {
+            let list = batch
+                .column_by_name("coordinates_xyz")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .unwrap();
+            (0..list.len())
+                .map(|i| {
+                    let values = list.value(i);
+                    let values = values.as_any().downcast_ref::<Float64Array>().unwrap();
+                    values.values().to_vec()
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn validated_poses(dataset: &Path) -> usize {
+    let out = bin(&["validate-results", dataset.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .strip_prefix("validated_poses = ")
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn canonical_screen(manifest: &str, dir: &Path, name: &str, extra: &[&str]) -> (Output, PathBuf) {
+    let dataset = dir.join(name);
+    let out_dir = dir.join(format!("{name}-out"));
+    let mut args: Vec<&str> = vec![
+        "--parquet-dir",
+        dataset.to_str().unwrap(),
+        "--result-schema",
+        "v1",
+        "--seed",
+        "3",
+    ];
+    // Options the caller overrides replace the helper's default.
+    let mut fast = CANONICAL_FAST.to_vec();
+    if extra.contains(&"--num-modes") {
+        let at = fast.iter().position(|a| *a == "--num-modes").unwrap();
+        fast.drain(at..at + 2);
+    }
+    args.extend_from_slice(&fast);
+    // The strict hard-reference finalizer is the only qualified v1 path.
+    if !extra.contains(&"--refine-direct") {
+        args.extend(["--refine-direct", "rescore"]);
+    }
+    args.extend_from_slice(extra);
+    (screen(manifest, &out_dir, &args), dataset)
+}
+
+fn mixed_canonical_manifest(dir: &Path) -> String {
+    let tiny = format!(
+        r#"{{"task_id": "tiny", "receptor": "{}", "ligand": "{}", "box": {{"center": [-1.8555, 14.366, 16.748], "size": [0.5, 0.5, 0.5]}}}}"#,
+        complex_file("3ptb", "receptor.fdmol"),
+        complex_file("3ptb", "ligand.fdmol"),
+    );
+    let missing = format!(
+        r#"{{"task_id": "missing", "receptor": "{}", "ligand": "{}", "box_json": "{}"}}"#,
+        complex_file("3ptb", "no-such-receptor.fdmol"),
+        complex_file("3ptb", "ligand.fdmol"),
+        complex_file("3ptb", "box.json"),
+    );
+    write_manifest(
+        dir,
+        &[
+            task("good-1", "3ptb", ""),
+            tiny,
+            missing,
+            // Same prepared inputs and box, another seed.
+            task("good-2", "3ptb", r#", "seed": 9"#),
+        ],
+    )
+}
+
+#[test]
+fn canonical_screen_publishes_one_terminal_row_per_task_in_manifest_order() {
+    let dir = scratch("canonical-mixed");
+    let manifest = mixed_canonical_manifest(&dir);
+    let (first, a) = canonical_screen(&manifest, &dir, "a", &[]);
+    assert_eq!(first.status.code(), Some(1));
+    let (second, b) = canonical_screen(&manifest, &dir, "b", &[]);
+    assert_eq!(second.status.code(), Some(1));
+    // Exit 1 reports the failed tasks; the dataset itself is complete.
+    assert!(String::from_utf8_lossy(&first.stderr).contains("2 of 4 tasks did not complete"));
+    assert_eq!(validated_poses(&a), 4);
+    assert!(fs::read_to_string(a.join("manifest.json"))
+        .unwrap()
+        .contains("\"schema\":\"fd-result-v1\""));
+
+    let ids = canonical_ids(&a, "tasks", "task_id");
+    assert_eq!(ids, ["good-1", "tiny", "missing", "good-2"]);
+    assert_eq!(
+        canonical_ids(&a, "tasks", "status"),
+        ["completed", "no_valid_pose", "rejected", "completed"]
+    );
+    assert_eq!(
+        canonical_counts(&a, "tasks", "logical_ordinal"),
+        [Some(0), Some(1), Some(2), Some(3)]
+    );
+    assert_eq!(
+        canonical_counts(&a, "tasks", "retained_count"),
+        [Some(2), Some(0), Some(0), Some(2)]
+    );
+    // Known effort stays known; a preparation rejection never ran anything.
+    let work = canonical_counts(&a, "tasks", "work_evaluations");
+    assert!(work[0].unwrap() > 0 && work[1].unwrap() > 0);
+    assert_eq!(work[2], Some(0));
+    // No observed execution is invented for the unresolved input.
+    let execution = canonical_strings(&a, "tasks", "execution_identity_id");
+    assert!(execution[0].is_some() && execution[1].is_some() && execution[3].is_some());
+    assert!(execution[2].is_none());
+    let codes = canonical_strings(&a, "tasks", "error_code");
+    assert_eq!(codes[2].as_deref(), Some("preparation_failed"));
+    assert!(codes[0].is_none() && codes[3].is_none());
+    let operations = canonical_ids(&a, "tasks", "operation");
+    assert!(operations.iter().all(|o| o == "screen"));
+
+    // Duplicate inputs publish one molecule and one conformer per prepared
+    // receptor and ligand, shared by both completed tasks.
+    assert_eq!(canonical_ids(&a, "molecules", "molecule_id").len(), 2);
+    assert_eq!(canonical_ids(&a, "conformers", "conformer_id").len(), 2);
+    assert_eq!(
+        canonical_ids(&a, "molecules", "role"),
+        ["receptor", "ligand"]
+    );
+    // Ranks are per task and the seed enters the request identity.
+    assert_eq!(
+        canonical_counts(&a, "poses", "rank"),
+        [Some(1), Some(2), Some(1), Some(2)]
+    );
+    let task_of_pose = canonical_ids(&a, "poses", "task_id");
+    assert_eq!(task_of_pose, ["good-1", "good-1", "good-2", "good-2"]);
+    let digests = canonical_ids(&a, "tasks", "request_digest");
+    assert_eq!(
+        digests
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        4
+    );
+
+    // Exact post-finalization coordinates: the rank-1 pose equals the legacy
+    // pose file of the same task to its printed precision.
+    let coordinates = canonical_coordinates(&a);
+    let legacy = fs::read_to_string(dir.join("a-out/tasks/good-1/poses.pdbqt")).unwrap();
+    let model: Vec<_> = legacy
+        .split("ENDMDL")
+        .next()
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("ATOM") || l.starts_with("HETATM"))
+        .map(|l| {
+            let at =
+                |from: usize| format!("{:.3}", l[from..from + 8].trim().parse::<f64>().unwrap());
+            [at(30), at(38), at(46)]
+        })
+        .collect();
+    let mut canonical: Vec<_> = coordinates[0]
+        .chunks(3)
+        .map(|c| {
+            [
+                format!("{:.3}", c[0]),
+                format!("{:.3}", c[1]),
+                format!("{:.3}", c[2]),
+            ]
+        })
+        .collect();
+    let mut model = model;
+    canonical.sort();
+    model.sort();
+    assert_eq!(canonical, model);
+
+    // The same manifest and options publish the same logical content.
+    for (table, column) in [
+        ("tasks", "task_id"),
+        ("tasks", "request_digest"),
+        ("tasks", "execution_identity_id"),
+        ("molecules", "molecule_id"),
+        ("conformers", "conformer_id"),
+    ] {
+        assert_eq!(
+            canonical_strings(&a, table, column),
+            canonical_strings(&b, table, column),
+            "{table}.{column}"
+        );
+    }
+    assert_eq!(canonical_coordinates(&a), canonical_coordinates(&b));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn canonical_screen_unresolved_request_digest_is_a_separate_deterministic_domain() {
+    let dir = scratch("canonical-unresolved");
+    let missing = |id: &str, receptor: &str| {
+        format!(
+            r#"{{"task_id": "{id}", "receptor": "{}", "ligand": "{}", "box_json": "{}"}}"#,
+            complex_file("3ptb", receptor),
+            complex_file("3ptb", "ligand.fdmol"),
+            complex_file("3ptb", "box.json"),
+        )
+    };
+    let manifest = write_manifest(
+        &dir,
+        &[
+            missing("gone-a", "absent-a.fdmol"),
+            missing("gone-b", "absent-b.fdmol"),
+            task("ok", "3ptb", ""),
+        ],
+    );
+    let (run, a) = canonical_screen(&manifest, &dir, "a", &[]);
+    assert_eq!(run.status.code(), Some(1));
+    let (_, b) = canonical_screen(&manifest, &dir, "b", &[]);
+    let first = canonical_ids(&a, "tasks", "request_digest");
+    assert_eq!(first, canonical_ids(&b, "tasks", "request_digest"));
+    // Distinct labels never collide, and neither equals a resolved request.
+    assert_eq!(
+        first
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
+    );
+    assert!(first.iter().all(|d| d.starts_with("sha256:")));
+    // The failed ligand-less tasks cite no molecule and no path.
+    let dataset_text: Vec<u8> = fs::read(a.join("chunks/000000/tasks.parquet")).unwrap();
+    assert!(!String::from_utf8_lossy(&dataset_text).contains("absent-a"));
+    assert_eq!(validated_poses(&a), 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn canonical_screen_all_failed_batch_still_publishes_terminal_rows() {
+    let dir = scratch("canonical-all-failed");
+    let manifest = write_manifest(
+        &dir,
+        &[format!(
+            r#"{{"task_id": "only", "receptor": "{}", "ligand": "{}", "box_json": "{}"}}"#,
+            complex_file("3ptb", "absent.fdmol"),
+            complex_file("3ptb", "ligand.fdmol"),
+            complex_file("3ptb", "box.json"),
+        )],
+    );
+    let (run, dataset) = canonical_screen(&manifest, &dir, "ds", &[]);
+    assert_eq!(run.status.code(), Some(1));
+    assert_eq!(validated_poses(&dataset), 0);
+    assert_eq!(canonical_ids(&dataset, "tasks", "status"), ["rejected"]);
+    assert!(canonical_ids(&dataset, "molecules", "molecule_id").is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn screen_preview_stays_the_default_and_explicit_preview_matches() {
+    let dir = scratch("canonical-preview");
+    let manifest = write_manifest(&dir, &[task("p", "3ptb", "")]);
+    for (name, schema) in [("default", None), ("explicit", Some("preview"))] {
+        let dataset = dir.join(name);
+        let out_dir = dir.join(format!("{name}-out"));
+        let mut extra = vec!["--parquet-dir", dataset.to_str().unwrap(), "--seed", "3"];
+        if let Some(schema) = schema {
+            extra.extend(["--result-schema", schema]);
+        }
+        extra.extend(CANONICAL_FAST);
+        let run = screen(&manifest, &out_dir, &extra);
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let text = fs::read_to_string(dataset.join("manifest.json")).unwrap();
+        assert!(text.contains("fd-screen-parquet-preview-1"), "{text}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn canonical_screen_rejects_unsupported_requests_before_any_work() {
+    let dir = scratch("canonical-reject");
+    let manifest = write_manifest(&dir, &[task("r", "3ptb", "")]);
+    let cases: [(&str, &[&str]); 11] = [
+        ("needs-parquet", &["--result-schema", "v1"]),
+        (
+            "unknown-schema",
+            &["--parquet-dir", "P", "--result-schema", "v2"],
+        ),
+        // Without the strict finalizer neither default nor none is qualified.
+        (
+            "default-none",
+            &["--parquet-dir", "P", "--result-schema", "v1"],
+        ),
+        (
+            "explicit-none",
+            &[
+                "--parquet-dir",
+                "P",
+                "--result-schema",
+                "v1",
+                "--refine-direct",
+                "none",
+            ],
+        ),
+        (
+            "minimize",
+            &[
+                "--parquet-dir",
+                "P",
+                "--result-schema",
+                "v1",
+                "--refine-direct",
+                "minimize",
+            ],
+        ),
+        (
+            "mixed",
+            &[
+                "--parquet-dir",
+                "P",
+                "--result-schema",
+                "v1",
+                "--refine-direct",
+                "rescore",
+                "--refine-scoring",
+                "ferrum-s0",
+            ],
+        ),
+        (
+            "top-k",
+            &[
+                "--parquet-dir",
+                "P",
+                "--result-schema",
+                "v1",
+                "--refine-direct",
+                "rescore",
+                "--refine-top-k",
+                "1",
+            ],
+        ),
+        (
+            "gpu",
+            &[
+                "--parquet-dir",
+                "P",
+                "--result-schema",
+                "v1",
+                "--refine-direct",
+                "rescore",
+                "--backend",
+                "cuda",
+            ],
+        ),
+        (
+            "resume",
+            &[
+                "--parquet-dir",
+                "P",
+                "--result-schema",
+                "v1",
+                "--refine-direct",
+                "rescore",
+                "--resume",
+            ],
+        ),
+        (
+            "shards",
+            &[
+                "--parquet-dir",
+                "P",
+                "--result-schema",
+                "v1",
+                "--refine-direct",
+                "rescore",
+                "--shard-index",
+                "0",
+                "--shard-count",
+                "2",
+            ],
+        ),
+        (
+            "non-mc",
+            &[
+                "--parquet-dir",
+                "P",
+                "--result-schema",
+                "v1",
+                "--refine-direct",
+                "rescore",
+                "--search-strategy",
+                "lga",
+            ],
+        ),
+    ];
+    for (label, flags) in cases {
+        let dataset = dir.join(format!("{label}-ds"));
+        let out_dir = dir.join(format!("{label}-out"));
+        let flags: Vec<String> = flags
+            .iter()
+            .map(|f| {
+                if *f == "P" {
+                    dataset.to_str().unwrap().to_owned()
+                } else {
+                    (*f).to_owned()
+                }
+            })
+            .collect();
+        let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+        let run = screen(&manifest, &out_dir, &flags);
+        assert_eq!(
+            run.status.code(),
+            Some(2),
+            "{label}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(!dataset.exists() && !out_dir.exists(), "{label} did work");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn canonical_screen_enforces_the_task_and_pose_caps_before_work() {
+    let dir = scratch("canonical-caps");
+    let many: Vec<String> = (0..1025)
+        .map(|i| task(&format!("t{i}"), "3ptb", ""))
+        .collect();
+    let manifest = write_manifest(&dir, &many);
+    let (run, dataset) = canonical_screen(&manifest, &dir, "tasks", &[]);
+    assert_eq!(
+        run.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(!dataset.exists() && !dir.join("tasks-out").exists());
+
+    let one = write_manifest(&dir, &[task("one", "3ptb", "")]);
+    let (run, dataset) = canonical_screen(&one, &dir, "poses", &["--num-modes", "20000"]);
+    assert_eq!(
+        run.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run.stderr).contains("capacity exceeded"));
+    assert!(!dataset.exists() && !dir.join("poses-out").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn write_checksum_free_screen_ligand(dir: &Path, dx: f64, target_total_bytes: usize) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    let raw_manifest = fs::read_to_string(complex_file("3ptb", "ligand.fdmol")).unwrap();
+    let mut manifest = String::with_capacity(raw_manifest.len());
+    for line in raw_manifest.lines() {
+        if !line.starts_with("input_sha256 ") {
+            manifest.push_str(line);
+            manifest.push('\n');
+        }
+    }
+    assert!(!manifest.contains("input_sha256"));
+    let fdmol = dir.join("ligand.fdmol");
+    fs::write(&fdmol, &manifest).unwrap();
+
+    let raw_pdbqt = fs::read_to_string(complex_file("3ptb", "ligand.pdbqt")).unwrap();
+    let mut pdbqt = String::with_capacity(
+        target_total_bytes
+            .saturating_sub(manifest.len())
+            .max(raw_pdbqt.len())
+            + 64,
+    );
+    for line in raw_pdbqt.lines() {
+        if line.starts_with("ATOM  ") || line.starts_with("HETATM") {
+            let x: f64 = line[30..38].trim().parse().unwrap();
+            pdbqt.push_str(&line[..30]);
+            pdbqt.push_str(&format!("{:8.3}", x + dx));
+            pdbqt.push_str(&line[38..]);
+        } else {
+            pdbqt.push_str(line);
+        }
+        pdbqt.push('\n');
+    }
+    let base_total = manifest.len() + pdbqt.len();
+    if base_total < target_total_bytes {
+        let mut remaining = target_total_bytes - base_total;
+        let blank_line = format!("{}\n", " ".repeat(2047));
+        while remaining >= blank_line.len() {
+            pdbqt.push_str(&blank_line);
+            remaining -= blank_line.len();
+        }
+        if remaining > 0 {
+            pdbqt.push_str(&" ".repeat(remaining - 1));
+            pdbqt.push('\n');
+        }
+    }
+    fs::write(dir.join("ligand.pdbqt"), &pdbqt).unwrap();
+    fdmol
+}
+
+#[test]
+fn canonical_screen_retains_distinct_checksum_free_conformers_and_enforces_input_byte_cap() {
+    let dir = scratch("canonical-checksum-free");
+    let lig_a = write_checksum_free_screen_ligand(&dir.join("lig-a"), 0.0, 0);
+    let lig_b = write_checksum_free_screen_ligand(&dir.join("lig-b"), 0.75, 0);
+    assert_eq!(fs::read(&lig_a).unwrap(), fs::read(&lig_b).unwrap());
+
+    let entry = |id: &str, lig: &Path| {
+        format!(
+            r#"{{"task_id": "{id}", "receptor": "{}", "ligand": "{}", "box_json": "{}"}}"#,
+            complex_file("3ptb", "receptor.fdmol"),
+            lig.display(),
+            complex_file("3ptb", "box.json"),
+        )
+    };
+    let manifest = write_manifest(&dir, &[entry("cf-a", &lig_a), entry("cf-b", &lig_b)]);
+    let (run, dataset) = canonical_screen(&manifest, &dir, "pair", &[]);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(validated_poses(&dataset), 4);
+    assert_eq!(
+        canonical_ids(&dataset, "molecules", "role"),
+        ["receptor", "ligand"]
+    );
+    let conformer_ids = canonical_ids(&dataset, "conformers", "conformer_id");
+    assert_eq!(conformer_ids.len(), 3);
+    let conformer_coords: Vec<Vec<f64>> = canonical_batches(&dataset, "conformers")
+        .iter()
+        .flat_map(|batch| {
+            let list = batch
+                .column_by_name("coordinates_xyz")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .unwrap();
+            (0..list.len())
+                .map(|i| {
+                    let values = list.value(i);
+                    values
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap()
+                        .values()
+                        .to_vec()
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_ne!(conformer_coords[1], conformer_coords[2]);
+    for (a_xyz, b_xyz) in conformer_coords[1]
+        .chunks_exact(3)
+        .zip(conformer_coords[2].chunks_exact(3))
+    {
+        assert!((b_xyz[0] - a_xyz[0] - 0.75).abs() < 1e-6);
+        assert!((b_xyz[1] - a_xyz[1]).abs() < 1e-6);
+        assert!((b_xyz[2] - a_xyz[2]).abs() < 1e-6);
+    }
+    let pose_conformers = canonical_ids(&dataset, "poses", "ligand_conformer_id");
+    assert_eq!(
+        pose_conformers,
+        [
+            conformer_ids[1].clone(),
+            conformer_ids[1].clone(),
+            conformer_ids[2].clone(),
+            conformer_ids[2].clone(),
+        ]
+    );
+    let request_digests = canonical_ids(&dataset, "tasks", "request_digest");
+    assert_eq!(request_digests.len(), 2);
+    assert_ne!(
+        request_digests[0], request_digests[1],
+        "distinct checksum-free starting conformers must produce distinct request digests"
+    );
+
+    // Explicit over-limit (> 16 MiB) input byte count across a checksum-free
+    // same-manifest pair: each task alone is 9 MiB (< 16 MiB), combined > 16 MiB.
+    let big_a = write_checksum_free_screen_ligand(&dir.join("big-a"), 0.0, 9 * 1024 * 1024);
+    let big_b = write_checksum_free_screen_ligand(&dir.join("big-b"), 0.75, 9 * 1024 * 1024);
+    assert_eq!(fs::read(&big_a).unwrap(), fs::read(&big_b).unwrap());
+    let over_manifest = write_manifest(&dir, &[entry("big-1", &big_a), entry("big-2", &big_b)]);
+    let (over_run, over_ds) = canonical_screen(&over_manifest, &dir, "over-bytes", &[]);
+    assert_eq!(
+        over_run.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&over_run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&over_run.stderr).contains("capacity exceeded"));
+    assert!(!over_ds.exists() && !dir.join("over-bytes-out").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn canonical_screen_failed_task_request_binds_box_values_never_paths() {
+    let dir = scratch("canonical-box");
+    let explicit = |id: &str, size: f64| {
+        format!(
+            r#"{{"task_id": "{id}", "receptor": "{}", "ligand": "{}", "box": {{"center": [0, 0, 0], "size": [{size}, 10, 10]}}}}"#,
+            complex_file("3ptb", "absent-receptor.fdmol"),
+            complex_file("3ptb", "ligand.fdmol"),
+        )
+    };
+    let boxed = |id: &str, folder: &str, size: f64| {
+        let path = dir.join(folder);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(
+            path.join("box.json"),
+            format!(r#"{{"center": [0, 0, 0], "size": [{size}, 10, 10]}}"#),
+        )
+        .unwrap();
+        format!(
+            r#"{{"task_id": "{id}", "receptor": "{}", "ligand": "{}", "box_json": "{}"}}"#,
+            complex_file("3ptb", "absent-receptor.fdmol"),
+            complex_file("3ptb", "ligand.fdmol"),
+            path.join("box.json").display()
+        )
+    };
+    // Same task label so only the box can tell the requests apart.
+    let digests = |name: &str, entry: String| {
+        let manifest = write_manifest(&dir, &[entry]);
+        let (run, dataset) = canonical_screen(&manifest, &dir, name, &[]);
+        assert_eq!(run.status.code(), Some(1));
+        let digest = canonical_ids(&dataset, "tasks", "request_digest")[0].clone();
+        let raw = fs::read(dataset.join("chunks/000000/tasks.parquet")).unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        assert!(!text.contains("absent-receptor") && !text.contains(dir.to_str().unwrap()));
+        let messages = canonical_strings(&dataset, "tasks", "error_message");
+        assert_eq!(
+            messages[0].as_deref(),
+            Some("an input could not be prepared")
+        );
+        digest
+    };
+    let a = digests("e20", explicit("same", 20.0));
+    assert_eq!(a, digests("e20-again", explicit("same", 20.0)));
+    assert_ne!(a, digests("e24", explicit("same", 24.0)));
+    // A box file binds its values: relocating it keeps the digest, editing
+    // it changes the digest.
+    let j = digests("j20", boxed("same", "one", 20.0));
+    assert_eq!(j, digests("j20-moved", boxed("same", "two", 20.0)));
+    assert_ne!(j, digests("j24", boxed("same", "three", 24.0)));
     fs::remove_dir_all(dir).unwrap();
 }

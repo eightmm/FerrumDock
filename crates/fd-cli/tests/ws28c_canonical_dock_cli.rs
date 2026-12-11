@@ -567,3 +567,138 @@ fn canonical_multiseed_grid_build_failure_records_zero_work_tasks_in_seed_order(
     );
     assert_eq!(validated_poses(&dataset), 0);
 }
+
+fn write_checksum_free_dock_member(
+    dest_dir: &Path,
+    fdmol_name: &str,
+    pdbqt_name: &str,
+    dx: f64,
+) -> PathBuf {
+    fs::create_dir_all(dest_dir).unwrap();
+    let src = fixture();
+    let raw_manifest = fs::read_to_string(src.join(fdmol_name)).unwrap();
+    let mut manifest = String::with_capacity(raw_manifest.len());
+    for line in raw_manifest.lines() {
+        if !line.starts_with("input_sha256 ") {
+            manifest.push_str(line);
+            manifest.push('\n');
+        }
+    }
+    assert!(!manifest.contains("input_sha256"));
+    let fdmol = dest_dir.join(fdmol_name);
+    fs::write(&fdmol, &manifest).unwrap();
+
+    let raw_pdbqt = fs::read_to_string(src.join(pdbqt_name)).unwrap();
+    let mut pdbqt = String::with_capacity(raw_pdbqt.len() + 64);
+    for line in raw_pdbqt.lines() {
+        if line.starts_with("ATOM  ") || line.starts_with("HETATM") {
+            let x: f64 = line[30..38].trim().parse().unwrap();
+            pdbqt.push_str(&line[..30]);
+            pdbqt.push_str(&format!("{:8.3}", x + dx));
+            pdbqt.push_str(&line[38..]);
+        } else {
+            pdbqt.push_str(line);
+        }
+        pdbqt.push('\n');
+    }
+    fs::write(dest_dir.join(pdbqt_name), &pdbqt).unwrap();
+    fdmol
+}
+
+#[test]
+fn canonical_dock_request_digest_distinguishes_checksum_free_coordinates_and_replays_across_paths()
+{
+    let s = Scratch::new("checksum-free-dock");
+    let rec_a = write_checksum_free_dock_member(
+        &s.0.join("rec-a"),
+        "receptor.fdmol",
+        "receptor.pdbqt",
+        0.0,
+    );
+    let rec_b = write_checksum_free_dock_member(
+        &s.0.join("rec-b"),
+        "receptor.fdmol",
+        "receptor.pdbqt",
+        0.5,
+    );
+    let rec_a_moved = write_checksum_free_dock_member(
+        &s.0.join("moved/rec-a"),
+        "receptor.fdmol",
+        "receptor.pdbqt",
+        0.0,
+    );
+    let lig_a =
+        write_checksum_free_dock_member(&s.0.join("lig-a"), "ligand.fdmol", "ligand.pdbqt", 0.0);
+    let lig_b =
+        write_checksum_free_dock_member(&s.0.join("lig-b"), "ligand.fdmol", "ligand.pdbqt", 0.75);
+    let lig_a_moved = write_checksum_free_dock_member(
+        &s.0.join("moved/lig-a"),
+        "ligand.fdmol",
+        "ligand.pdbqt",
+        0.0,
+    );
+    assert_eq!(fs::read(&rec_a).unwrap(), fs::read(&rec_b).unwrap());
+    assert_eq!(fs::read(&lig_a).unwrap(), fs::read(&lig_b).unwrap());
+
+    let run_pair = |tag: &str, rec: &Path, lig: &Path, seed_args: &[&str]| -> PathBuf {
+        let out_dir = s.0.join(format!("legacy-{tag}"));
+        let dataset = s.0.join(format!("ds-{tag}"));
+        let mut args = vec![
+            "dock",
+            "--receptor",
+            rec.to_str().unwrap(),
+            "--ligand",
+            lig.to_str().unwrap(),
+            "--center",
+            "-1.8555,14.366,16.748",
+            "--size",
+            "20,20,20",
+            "--exhaustiveness",
+            "1",
+            "--mc-steps",
+            "1",
+            "--local-evals",
+            "16",
+            "--spacing",
+            "1",
+            "--cpu-threads",
+            "1",
+            "--num-modes",
+            "1",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--parquet-dir",
+            dataset.to_str().unwrap(),
+            "--result-schema",
+            "v1",
+        ];
+        args.extend_from_slice(seed_args);
+        let out = invoke(&args);
+        assert!(
+            out.status.success(),
+            "{tag}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(validated_poses(&dataset) >= 1);
+        dataset
+    };
+
+    let ds_base = run_pair("base", &rec_a, &lig_a, &["--seed", "11"]);
+    let ds_lig_b = run_pair("lig-b", &rec_a, &lig_b, &["--seed", "11"]);
+    let ds_rec_b = run_pair("rec-b", &rec_b, &lig_a, &["--seed", "11"]);
+    let ds_moved = run_pair("moved", &rec_a_moved, &lig_a_moved, &["--seed", "11"]);
+    let ds_multi_lig_b = run_pair("multi-lig-b", &rec_a, &lig_b, &["--seeds", "7,11"]);
+
+    let d_base = &string_column(&ds_base, "tasks", "request_digest")[0];
+    let d_lig_b = &string_column(&ds_lig_b, "tasks", "request_digest")[0];
+    let d_rec_b = &string_column(&ds_rec_b, "tasks", "request_digest")[0];
+    let d_moved = &string_column(&ds_moved, "tasks", "request_digest")[0];
+    let d_multi_lig_b = string_column(&ds_multi_lig_b, "tasks", "request_digest");
+
+    assert_ne!(d_base, d_lig_b);
+    assert_ne!(d_base, d_rec_b);
+    assert_ne!(d_lig_b, d_rec_b);
+    assert_eq!(d_base, d_moved);
+    assert_eq!(&d_multi_lig_b[1], d_lig_b);
+    assert_ne!(&d_multi_lig_b[1], d_base);
+}

@@ -206,6 +206,10 @@ struct Shared {
     ligand_row: MoleculeRow,
     receptor: ConformerRow,
     ligand: ConformerRow,
+    receptor_verified: VerifiedInput,
+    ligand_verified: VerifiedInput,
+    receptor_prepared_digest: String,
+    ligand_prepared_digest: String,
     frame: String,
     ligand_state: String,
     scorer: Scorer,
@@ -220,9 +224,11 @@ impl Shared {
     fn new(
         run: &RequestInputs,
         profile_tag: &str,
-        rec: (&PreparedMolecule, &[u8]),
-        lig: (&PreparedMolecule, &[u8]),
+        rec: CanonicalSource<'_>,
+        lig: CanonicalSource<'_>,
     ) -> Result<Self> {
+        let receptor_prepared_digest = format!("sha256:{}", rec.2.verify(rec.0, rec.1)?);
+        let ligand_prepared_digest = format!("sha256:{}", lig.2.verify(lig.0, lig.1)?);
         let frame = format!("receptor-frame:{}", rec.0.provenance.input_sha256);
         let receptor_row = molecule(rec.0, rec.1)?;
         let ligand_row = molecule(lig.0, lig.1)?;
@@ -244,6 +250,10 @@ impl Shared {
             ligand_row,
             receptor,
             ligand,
+            receptor_verified: rec.2.clone(),
+            ligand_verified: lig.2.clone(),
+            receptor_prepared_digest,
+            ligand_prepared_digest,
             frame,
             ligand_state,
             scorer: Scorer {
@@ -263,8 +273,24 @@ impl Shared {
         })
     }
 
-    /// Request digest of one task: the shared policy plus that task's seed.
-    fn request_digest(&self, run: &RequestInputs, seed: u64) -> Result<String> {
+    fn matches_run_inputs(&self, run: &RunManifestInput) -> bool {
+        self.receptor_verified
+            .matches_manifest_summary(self.receptor.atom_count as usize, &run.receptor)
+            && self
+                .ligand_verified
+                .matches_manifest_summary(self.ligand.atom_count as usize, &run.ligand)
+    }
+
+    /// Request digest of one task: the shared policy plus that task's seed,
+    /// bound to both actual starting conformer identities and verified prepared
+    /// input digests so neither coordinates nor input-derived RNG can vary
+    /// silently under a checksum-free manifest.
+    fn request_digest(
+        &self,
+        operation: Operation,
+        run: &RequestInputs,
+        seed: u64,
+    ) -> Result<String> {
         let mut policy = std::collections::BTreeMap::new();
         let mut put = |k: &str, v: String| policy.insert(k.to_owned(), v);
         put("backend", run.backend.clone());
@@ -305,8 +331,16 @@ impl Shared {
             "restraints_sha256",
             run.opt_ins.restraints_sha256.clone().unwrap_or_default(),
         );
+        put(
+            "receptor_prepared_digest",
+            self.receptor_prepared_digest.clone(),
+        );
+        put(
+            "ligand_prepared_digest",
+            self.ligand_prepared_digest.clone(),
+        );
         Ok(rs::request_digest(&RequestIdentity {
-            operation: Operation::Dock,
+            operation,
             scorer: ScorerIdentity {
                 profile_id: self.scorer.profile.clone(),
                 profile_version: self.scorer.version.clone(),
@@ -315,8 +349,8 @@ impl Shared {
                 requested_precision: self.grid_precision,
             },
             seed: Some(seed),
-            input_ligand_id: self.ligand_row.molecule_id.clone(),
-            input_receptor_ids: vec![self.receptor_row.molecule_id.clone()],
+            input_ligand_id: self.ligand.conformer_id.clone(),
+            input_receptor_ids: vec![self.receptor.conformer_id.clone()],
             policy,
         })?)
     }
@@ -354,6 +388,7 @@ fn run_task(
     run_id: &str,
     task_id: &str,
     ordinal: u64,
+    operation: Operation,
 ) -> Result<(TaskRow, Vec<PoseRow>)> {
     if run.refine_profile.is_some()
         || (sh.rescored && run.pose_refinements.len() != run.poses.len())
@@ -366,8 +401,10 @@ fn run_task(
     // One request-identity path for every outcome: the common resolved inputs
     // plus the seed. A run record that disagrees with them is a publication
     // invariant violation, never a second identity.
-    let request_digest = sh.request_digest(inputs, run.seed)?;
-    if sh.request_digest(&RequestInputs::from_run(run), run.seed)? != request_digest {
+    let request_digest = sh.request_digest(operation, inputs, run.seed)?;
+    if !sh.matches_run_inputs(run)
+        || sh.request_digest(operation, &RequestInputs::from_run(run), run.seed)? != request_digest
+    {
         return Err(format!(
             "canonical request identity drift for seed {}: run record disagrees with the resolved request",
             run.seed
@@ -480,7 +517,7 @@ fn run_task(
         task_id: task_id.into(),
         run_id: run_id.into(),
         logical_ordinal: ordinal,
-        operation: Operation::Dock,
+        operation,
         request_digest,
         execution_identity_id: Some(execution.clone()),
         status,
@@ -506,15 +543,41 @@ pub(super) fn write(
     path: &Path,
     run: &RunManifestInput,
     profile_tag: &str,
-    rec: (&PreparedMolecule, &[u8]),
-    lig: (&PreparedMolecule, &[u8]),
+    rec: CanonicalSource<'_>,
+    lig: CanonicalSource<'_>,
 ) -> Result<()> {
     let run_id = publication::random_id()?;
     let inputs = RequestInputs::from_run(run);
     let sh = Shared::new(&inputs, profile_tag, rec, lig)?;
-    let (task, poses) = run_task(&sh, &inputs, run, &run_id, TASK, 0)?;
+    let (task, poses) = run_task(&sh, &inputs, run, &run_id, TASK, 0, Operation::Dock)?;
     let chunk = sh.chunk(vec![task], poses);
     canonical::write(path, &run_id, &chunk)
+}
+
+/// Rows of one finalized screen task: the shared per-task path of a dock run
+/// with the caller's task id and ordinal. Molecule and conformer rows repeat
+/// across tasks; the screen collector deduplicates them by content identity.
+pub(super) fn task_chunk(
+    run_id: &str,
+    task_id: &str,
+    ordinal: u64,
+    run: &RunManifestInput,
+    profile_tag: &str,
+    rec: CanonicalSource<'_>,
+    lig: CanonicalSource<'_>,
+) -> Result<Chunk> {
+    let inputs = RequestInputs::from_run(run);
+    let sh = Shared::new(&inputs, profile_tag, rec, lig)?;
+    let (task, poses) = run_task(
+        &sh,
+        &inputs,
+        run,
+        run_id,
+        task_id,
+        ordinal,
+        Operation::Screen,
+    )?;
+    Ok(sh.chunk(vec![task], poses))
 }
 
 /// A requested seed whose run produced no final run record.
@@ -544,8 +607,8 @@ pub(super) fn write_multiseed(
     path: &Path,
     inputs: &RequestInputs,
     profile_tag: &str,
-    rec: (&PreparedMolecule, &[u8]),
-    lig: (&PreparedMolecule, &[u8]),
+    rec: CanonicalSource<'_>,
+    lig: CanonicalSource<'_>,
     terminals: &[SeedTerminal],
 ) -> Result<()> {
     if terminals.is_empty() {
@@ -560,7 +623,15 @@ pub(super) fn write_multiseed(
         match terminal {
             SeedTerminal::Run(run) => {
                 let task_id = format!("task-{ordinal}-seed-{}", run.seed);
-                let (task, task_poses) = run_task(&sh, inputs, run, &run_id, &task_id, ordinal)?;
+                let (task, task_poses) = run_task(
+                    &sh,
+                    inputs,
+                    run,
+                    &run_id,
+                    &task_id,
+                    ordinal,
+                    Operation::Dock,
+                )?;
                 tasks.push(task);
                 poses.extend(task_poses);
             }
@@ -577,7 +648,7 @@ pub(super) fn write_multiseed(
                     run_id: run_id.clone(),
                     logical_ordinal: ordinal,
                     operation: Operation::Dock,
-                    request_digest: sh.request_digest(inputs, failed.seed)?,
+                    request_digest: sh.request_digest(Operation::Dock, inputs, failed.seed)?,
                     execution_identity_id: None,
                     status: TaskStatus::ExecutionFailed,
                     error_code: Some("seed_execution_failed".into()),
@@ -641,24 +712,28 @@ mod tests {
         })
     }
 
-    fn publish(dir: &Path, terminals: &[SeedTerminal]) -> Chunk {
+    fn load_fixture_pair() -> (
+        (PreparedSnapshot, VerifiedInput),
+        (PreparedSnapshot, VerifiedInput),
+    ) {
         let fixtures =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/3ptb");
         let load = |name: &str| {
-            let path = fixtures.join(name);
-            (
-                fd_chem::load_prepared_molecule(&path).unwrap(),
-                fs::read(&path).unwrap(),
-            )
+            let snap = fd_chem::molecule::load_prepared_files(&fixtures.join(name)).unwrap();
+            let verified = VerifiedInput::from_snapshot(&snap);
+            (snap, verified)
         };
-        let (rec, rec_bytes) = load("receptor.fdmol");
-        let (lig, lig_bytes) = load("ligand.fdmol");
+        (load("receptor.fdmol"), load("ligand.fdmol"))
+    }
+
+    fn publish(dir: &Path, terminals: &[SeedTerminal]) -> Chunk {
+        let ((rec, rec_ver), (lig, lig_ver)) = load_fixture_pair();
         write_multiseed(
             dir,
             &inputs(),
             "vina",
-            (&rec, &rec_bytes),
-            (&lig, &lig_bytes),
+            (&rec.molecule, &rec.manifest_bytes, &rec_ver),
+            (&lig.molecule, &lig.manifest_bytes, &lig_ver),
             terminals,
         )
         .unwrap();
@@ -732,20 +807,20 @@ mod tests {
             EffortSummary, MoleculeInputSummary, SearchOptInSummary, TimingSummaryMs,
         };
         use crate::writer::PoseOutputRecord;
-        let mol = |id: &str| MoleculeInputSummary {
-            fdmol_path: format!("{id}.fdmol"),
-            fdmol_sha256: "a".repeat(64),
-            pdbqt_sha256: "b".repeat(64),
-            molecule_id: id.to_owned(),
-            typing_policy: "xs-v1".to_owned(),
-            hydrogen_policy: "explicit",
-            bond_source: "fdmol",
-            atom_count: atoms,
-            xs_site_count: 1,
-            active_torsion_count: 0,
-            reported_torsdof: Some(0),
-            vina_effective_torsions: 0.0,
-        };
+        let ((rec, _), (lig, _)) = load_fixture_pair();
+        assert_eq!(lig.molecule.atoms.len(), atoms);
+        let rec_summary = MoleculeInputSummary::from_prepared(
+            "receptor.fdmol",
+            &rec.manifest_bytes,
+            &rec.molecule,
+            1,
+        );
+        let lig_summary = MoleculeInputSummary::from_prepared(
+            "ligand.fdmol",
+            &lig.manifest_bytes,
+            &lig.molecule,
+            1,
+        );
         let pose = |rank: usize| PoseOutputRecord {
             rank,
             candidate_id: rank - 1,
@@ -811,8 +886,8 @@ mod tests {
             local_max_evaluations: i.local_max_evaluations,
             rmsd_cutoff_angstrom: i.rmsd_cutoff_angstrom,
             mc_temperature_kcal_mol: i.mc_temperature_kcal_mol,
-            receptor: mol("rec"),
-            ligand: mol("lig"),
+            receptor: rec_summary,
+            ligand: lig_summary,
             effort: EffortSummary {
                 chains_requested: i.chains_requested,
                 chains_completed: i.chains_requested,
@@ -936,5 +1011,143 @@ mod tests {
                 .collect()
         };
         assert_eq!(digests(&mixed_out), digests(&failed_out));
+    }
+
+    #[test]
+    fn request_digest_binds_both_starting_conformers_and_verified_input_digests() {
+        let ((rec, rec_ver), (lig, lig_ver)) = load_fixture_pair();
+        let req = inputs();
+        let base_sh = Shared::new(
+            &req,
+            "vina",
+            (&rec.molecule, &rec.manifest_bytes, &rec_ver),
+            (&lig.molecule, &lig.manifest_bytes, &lig_ver),
+        )
+        .unwrap();
+        let base_digest = base_sh.request_digest(Operation::Screen, &req, 7).unwrap();
+
+        // 1. Shifting starting ligand or receptor coordinates while keeping
+        //    verified input digests unchanged changes `conformer_id` and `request_digest`.
+        let mut shifted_lig = lig.molecule.clone();
+        shifted_lig.atoms[0].raw.position_angstrom.x += 0.25;
+        let lig_sh = Shared::new(
+            &req,
+            "vina",
+            (&rec.molecule, &rec.manifest_bytes, &rec_ver),
+            (&shifted_lig, &lig.manifest_bytes, &lig_ver),
+        )
+        .unwrap();
+        assert_eq!(
+            lig_sh.ligand_prepared_digest,
+            base_sh.ligand_prepared_digest
+        );
+        assert_ne!(lig_sh.ligand.conformer_id, base_sh.ligand.conformer_id);
+        assert_ne!(
+            lig_sh.request_digest(Operation::Screen, &req, 7).unwrap(),
+            base_digest
+        );
+
+        let mut shifted_rec = rec.molecule.clone();
+        shifted_rec.atoms[0].raw.position_angstrom.y += 0.25;
+        let rec_sh = Shared::new(
+            &req,
+            "vina",
+            (&shifted_rec, &rec.manifest_bytes, &rec_ver),
+            (&lig.molecule, &lig.manifest_bytes, &lig_ver),
+        )
+        .unwrap();
+        assert_eq!(
+            rec_sh.receptor_prepared_digest,
+            base_sh.receptor_prepared_digest
+        );
+        assert_ne!(rec_sh.receptor.conformer_id, base_sh.receptor.conformer_id);
+        assert_ne!(
+            rec_sh.request_digest(Operation::Screen, &req, 7).unwrap(),
+            base_digest
+        );
+
+        // 2. Trailing PDBQT padding under an identical checksum-free fdmol keeps
+        //    identical conformer IDs while changing the verified input digest
+        //    (and `input_sha256` RNG stream), so `request_digest` must also differ.
+        let checksum_free_manifest: Vec<u8> = std::str::from_utf8(&lig.manifest_bytes)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("input_sha256 "))
+            .flat_map(|l| [l, "\n"])
+            .collect::<String>()
+            .into_bytes();
+        let unpadded_lig = PreparedSnapshot {
+            molecule: lig.molecule.clone(),
+            manifest_bytes: checksum_free_manifest.clone(),
+            pdbqt_bytes: lig.pdbqt_bytes.clone(),
+        };
+        let unpadded_ver = VerifiedInput::from_snapshot(&unpadded_lig);
+
+        let mut padded_pdbqt = lig.pdbqt_bytes.clone();
+        padded_pdbqt.extend_from_slice(b"   \n");
+        let mut padded_mol = lig.molecule.clone();
+        padded_mol.provenance.input_sha256 = sha256_hex(&padded_pdbqt);
+        let padded_snap = PreparedSnapshot {
+            molecule: padded_mol,
+            manifest_bytes: checksum_free_manifest,
+            pdbqt_bytes: padded_pdbqt,
+        };
+        let padded_ver = VerifiedInput::from_snapshot(&padded_snap);
+
+        let unpadded_sh = Shared::new(
+            &req,
+            "vina",
+            (&rec.molecule, &rec.manifest_bytes, &rec_ver),
+            (
+                &unpadded_lig.molecule,
+                &unpadded_lig.manifest_bytes,
+                &unpadded_ver,
+            ),
+        )
+        .unwrap();
+        let padded_sh = Shared::new(
+            &req,
+            "vina",
+            (&rec.molecule, &rec.manifest_bytes, &rec_ver),
+            (
+                &padded_snap.molecule,
+                &padded_snap.manifest_bytes,
+                &padded_ver,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            unpadded_sh.ligand.conformer_id,
+            padded_sh.ligand.conformer_id
+        );
+        assert_ne!(
+            unpadded_sh.ligand_prepared_digest,
+            padded_sh.ligand_prepared_digest
+        );
+        assert_ne!(
+            unpadded_sh
+                .request_digest(Operation::Screen, &req, 7)
+                .unwrap(),
+            padded_sh
+                .request_digest(Operation::Screen, &req, 7)
+                .unwrap()
+        );
+
+        // 3. Mismatched `VerifiedInput` or drifted `RunManifestInput` fails closed.
+        assert!(Shared::new(
+            &req,
+            "vina",
+            (&rec.molecule, &rec.manifest_bytes, &rec_ver),
+            (
+                &unpadded_lig.molecule,
+                &unpadded_lig.manifest_bytes,
+                &padded_ver
+            ),
+        )
+        .is_err());
+
+        let mut drifted = run_record(7, lig.molecule.atoms.len(), 1);
+        drifted.ligand.pdbqt_sha256 = "0".repeat(64);
+        assert!(run_task(&base_sh, &req, &drifted, "run-0", "t-0", 0, Operation::Dock).is_err());
     }
 }
