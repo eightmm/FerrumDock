@@ -1,5 +1,14 @@
-use super::{aligned_rmsd, distance_bounds, metric, DistanceBounds, Error, Graph};
+use super::{
+    aligned_rmsd, distance_bounds, metric, DistanceBounds, EmbeddingSource, Error, Graph, Origin,
+    PROFILE_ID,
+};
+use crate::gateway::{AtomId, AtomOrigin};
+use crate::native_ligand::{
+    ChargeProvenance, HydrogenProvenance, NativeAtom, NativeAtomId, NativeLigandOptions,
+    NativeProfile,
+};
 use crate::stereo::{BondStereo, ChiralParity};
+use crate::PreparedMolecule;
 use fd_core::Vec3;
 
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +70,106 @@ impl Conformer {
             profile,
         )
         .map_err(Error::chemistry)
+    }
+}
+/// `PreparationProvenance::schema_version` of embedded SMILES members; distinct from the
+/// SDF `native-sdf-graph-v1` so persisted `input_sha256` is unambiguously a raw SMILES digest.
+pub const EMBEDDED_SMILES_SCHEMA: &str = "native-smiles-graph-v1";
+
+/// One embedded SMILES member prepared for Vina, with the histories the retained
+/// [`PreparedMolecule`] alone cannot carry.
+///
+/// `member_id` and `member_seed` are copied from the caller-supplied [`Conformer`];
+/// they label the member but do not attest that the seed was executed.
+/// `stereo_atom_ids[i]` names explicit-H atom `i`, the index space of the
+/// authoritative `graph.stereo()`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmbeddedPreparedMember {
+    pub molecule: PreparedMolecule<NativeAtom>,
+    pub hydrogens: Vec<HydrogenProvenance>,
+    pub charges: ChargeProvenance,
+    pub stereo_atom_ids: Vec<NativeAtomId>,
+    pub member_id: u64,
+    pub member_seed: u64,
+}
+
+impl Conformer {
+    /// Prepare this member once for [`NativeProfile::Vina`] and adapt it directly into
+    /// [`PreparedMolecule<NativeAtom>`] without PDBQT. Only SMILES-sourced graphs are
+    /// admitted; `input_sha256` is the raw SMILES digest (not a `.smi` row digest),
+    /// `molecule_id` the source state ID and `schema_version`
+    /// [`EMBEDDED_SMILES_SCHEMA`]. `graph` remains the owner of `stereo()`.
+    pub fn prepared_molecule(
+        &self,
+        graph: &Graph,
+        profile: NativeProfile,
+    ) -> Result<EmbeddedPreparedMember, Error> {
+        if profile != NativeProfile::Vina {
+            return Err(Error::Input(
+                "embedded PreparedMolecule adapter admits NativeProfile::Vina only",
+            ));
+        }
+        let EmbeddingSource::Smiles { text, state } = graph.source() else {
+            return Err(Error::Input(
+                "embedded PreparedMolecule adapter admits SMILES sources only",
+            ));
+        };
+        if state.provenance.source_sha256 != crate::sha256_hex(text.as_bytes())
+            || state
+                .atoms
+                .iter()
+                .any(|a| !matches!(a.origin, AtomOrigin::Smiles { .. }))
+        {
+            return Err(Error::Input("SMILES source state disagrees with its text"));
+        }
+        let preparation = self.prepare(graph, profile)?;
+        let mut ordinals = vec![0u8; graph.topology.atoms.len()];
+        let stereo_atom_ids: Vec<NativeAtomId> = graph
+            .atoms()
+            .iter()
+            .map(|atom| match atom.origin {
+                Origin::Source(i) => NativeAtomId::Source(graph.topology.atoms[i].id),
+                Origin::AddedHydrogen { parent } => {
+                    ordinals[parent] += 1;
+                    NativeAtomId::GeneratedHydrogen {
+                        parent: graph.topology.atoms[parent].id,
+                        ordinal: ordinals[parent],
+                    }
+                }
+            })
+            .collect();
+        let molecule = crate::native_ligand::prepared::adapt_parts(
+            crate::native_ligand::prepared::LigandParts {
+                molecule_id: &state.state_id,
+                source_sha256: &state.provenance.source_sha256,
+                source_tag: format!(
+                    "smiles-dg profile={PROFILE_ID} member_id={} member_seed={}",
+                    self.member_id, self.member_seed
+                ),
+                schema_version: EMBEDDED_SMILES_SCHEMA,
+                source_atom_ids: state.atoms.iter().map(|a| a.id).collect::<Vec<AtomId>>(),
+                stereo: graph.stereo(),
+                stereo_atom_ids: &stereo_atom_ids,
+                hydrogens: &preparation.hydrogens,
+                charges: &preparation.charges,
+                prepared: &preparation.prepared,
+                options: NativeLigandOptions {
+                    profile,
+                    hydrogen_addition: crate::native_ligand::HydrogenAddition::CompleteValence,
+                },
+                hydrogen_geometry_policy: PROFILE_ID,
+                torsion_policy: crate::native_ligand::TORSION_POLICY,
+            },
+        )
+        .map_err(|e| Error::Chemistry(e.to_string()))?;
+        Ok(EmbeddedPreparedMember {
+            molecule,
+            hydrogens: preparation.hydrogens,
+            charges: preparation.charges,
+            stereo_atom_ids,
+            member_id: self.member_id,
+            member_seed: self.member_seed,
+        })
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

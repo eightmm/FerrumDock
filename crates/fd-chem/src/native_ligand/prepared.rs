@@ -38,17 +38,18 @@
 
 use super::export::{APPROXIMATE_DOMAIN, GASTEIGER_DOMAIN, PREPARATION_TOOL};
 use super::{
-    HydrogenAddition, NativeAtom, NativeAtomId, NativeLigandPreparation, NativeProfile,
-    PartialChargeModel, GRAPH_POLICY,
+    ChargeProvenance, HydrogenAddition, HydrogenProvenance, NativeAtom, NativeAtomId,
+    NativeLigandOptions, NativeLigandPreparation, NativeProfile, PartialChargeModel,
+    PreparedLigandSystem, GRAPH_POLICY,
 };
 use crate::document::PdbqtBranch;
-use crate::gateway::{AtomOrigin, Dimensionality, Isotope, SourceReader};
+use crate::gateway::{AtomId, AtomOrigin, Dimensionality, Isotope, SourceReader};
 use crate::manifest::PreparationProvenance;
 use crate::molecule::{
     bonded_exclusions, check_torsion_tree, effective_torsions, ordered, rigid_fragments,
     PreparedAtomCoordinates,
 };
-use crate::stereo::StereoError;
+use crate::stereo::{StereoError, StereoMetadata};
 use crate::{
     BondOrder, BondSource, Element, MoleculeRole, PrepareError, PreparedAtom, PreparedMolecule,
 };
@@ -158,20 +159,85 @@ pub fn adapt_vina_ligand(
         SourceReader::SdfV3000 => "sdf-v3000",
         other => return Err(NativePreparedLigandError::UnsupportedReader(other)),
     };
-    let source_sha256 = &state.provenance.source_sha256;
-    if !is_lowercase_sha256_hex(source_sha256) {
-        return Err(NativePreparedLigandError::InconsistentPreparation(
-            "source_sha256 must be 64 lowercase hexadecimal digits",
-        ));
-    }
     if preparation.perception().len() != state.bonds.len() {
         return Err(NativePreparedLigandError::InconsistentPreparation(
             "source bond perception count disagrees with state bonds",
         ));
     }
+    if state
+        .atoms
+        .iter()
+        .any(|atom| !matches!(atom.origin, AtomOrigin::Sdf { .. }))
+    {
+        return Err(NativePreparedLigandError::InconsistentPreparation(
+            "expected SDF AtomOrigin on source atom",
+        ));
+    }
+    adapt_parts(LigandParts {
+        molecule_id: &state.state_id,
+        source_sha256: &state.provenance.source_sha256,
+        source_tag: reader_tag.to_owned(),
+        schema_version: GRAPH_POLICY,
+        source_atom_ids: state.atoms.iter().map(|atom| atom.id).collect(),
+        stereo: preparation.stereo(),
+        stereo_atom_ids: preparation.stereo_atom_ids(),
+        hydrogens: preparation.hydrogens(),
+        charges: preparation.charges(),
+        prepared: preparation.prepared(),
+        options,
+        hydrogen_geometry_policy: preparation.hydrogen_geometry_policy(),
+        torsion_policy: preparation.torsion_policy(),
+    })
+}
 
-    let stereo = preparation.stereo();
-    let stereo_ids = preparation.stereo_atom_ids();
+/// Validated pieces of one native Vina ligand, independent of how its
+/// coordinates were produced (3D SDF or an embedded conformer).
+pub(crate) struct LigandParts<'a> {
+    pub molecule_id: &'a str,
+    pub source_sha256: &'a str,
+    /// Source/reader identity written verbatim after `reader=` in provenance options.
+    pub source_tag: String,
+    /// `PreparationProvenance::schema_version`; also written as `graph=` in the options.
+    pub schema_version: &'a str,
+    pub source_atom_ids: Vec<AtomId>,
+    pub stereo: &'a StereoMetadata,
+    pub stereo_atom_ids: &'a [NativeAtomId],
+    pub hydrogens: &'a [HydrogenProvenance],
+    pub charges: &'a ChargeProvenance,
+    pub prepared: &'a PreparedLigandSystem,
+    pub options: NativeLigandOptions,
+    pub hydrogen_geometry_policy: &'a str,
+    pub torsion_policy: &'a str,
+}
+
+pub(crate) fn adapt_parts(
+    parts: LigandParts<'_>,
+) -> Result<PreparedMolecule<NativeAtom>, NativePreparedLigandError> {
+    let LigandParts {
+        molecule_id,
+        source_sha256,
+        source_tag,
+        schema_version,
+        source_atom_ids,
+        stereo,
+        stereo_atom_ids: stereo_ids,
+        hydrogens,
+        charges,
+        prepared: system,
+        options,
+        hydrogen_geometry_policy,
+        torsion_policy,
+    } = parts;
+    if options.profile != NativeProfile::Vina {
+        return Err(NativePreparedLigandError::UnsupportedProfile(
+            options.profile,
+        ));
+    }
+    if !is_lowercase_sha256_hex(source_sha256) {
+        return Err(NativePreparedLigandError::InconsistentPreparation(
+            "source_sha256 must be 64 lowercase hexadecimal digits",
+        ));
+    }
     if stereo.atom_count != stereo_ids.len() {
         return Err(NativePreparedLigandError::InconsistentPreparation(
             "stereo atom_count disagrees with stereo_atom_ids",
@@ -189,7 +255,6 @@ pub fn adapt_vina_ligand(
         }
     }
 
-    let system = preparation.prepared();
     let atoms = system.atoms();
     if atoms.is_empty() {
         return Err(NativePreparedLigandError::InconsistentPreparation(
@@ -208,20 +273,14 @@ pub fn adapt_vina_ligand(
     }
 
     let mut state_atom_ids = BTreeSet::new();
-    for state_atom in &state.atoms {
-        if !matches!(state_atom.origin, AtomOrigin::Sdf { .. }) {
-            return Err(NativePreparedLigandError::InconsistentPreparation(
-                "expected SDF AtomOrigin on source atom",
-            ));
-        }
-        if !state_atom_ids.insert(state_atom.id) {
+    for id in source_atom_ids {
+        if !state_atom_ids.insert(id) {
             return Err(NativePreparedLigandError::InconsistentPreparation(
                 "duplicate AtomId in ChemicalState",
             ));
         }
     }
 
-    let charges = preparation.charges();
     let mut unmerged_by_id = BTreeMap::new();
     for &(id, q) in &charges.unmerged_charges_e {
         if !q.is_finite() || unmerged_by_id.insert(id, q).is_some() {
@@ -344,7 +403,7 @@ pub fn adapt_vina_ligand(
     let mut merged_count = 0_usize;
     let mut merged_source_ids = BTreeSet::new();
     let mut seen_hydrogens = BTreeSet::new();
-    for row in preparation.hydrogens() {
+    for row in hydrogens {
         let _ = convert_isotope(row.atom, row.isotope)?;
         if !seen_hydrogens.insert(row.atom) || !stereo_id_set.contains(&row.atom) {
             return Err(NativePreparedLigandError::InconsistentPreparation(
@@ -520,15 +579,13 @@ pub fn adapt_vina_ligand(
         PartialChargeModel::ApproximateSigmaV1 => APPROXIMATE_DOMAIN,
     };
     let preparation_options = format!(
-        "reader={reader_tag} graph={GRAPH_POLICY} hydrogens={addition_tag} hydrogen_geometry={} torsions={} charges={charge_domain}",
-        preparation.hydrogen_geometry_policy(),
-        preparation.torsion_policy(),
+        "reader={source_tag} graph={schema_version} hydrogens={addition_tag} hydrogen_geometry={hydrogen_geometry_policy} torsions={torsion_policy} charges={charge_domain}",
     );
 
     let molecule = PreparedMolecule {
         provenance: PreparationProvenance {
-            schema_version: GRAPH_POLICY.to_owned(),
-            molecule_id: state.state_id.clone(),
+            schema_version: schema_version.to_owned(),
+            molecule_id: molecule_id.to_owned(),
             role: MoleculeRole::Ligand,
             coordinate_unit: "angstrom".to_owned(),
             charge_unit: "elementary_charge".to_owned(),
@@ -538,7 +595,7 @@ pub fn adapt_vina_ligand(
             typing_policy: options.profile.typing_policy().to_owned(),
             hydrogen_policy: options.profile.hydrogen_policy(),
             bond_source: BondSource::AuthoritativeGraph,
-            input_sha256: source_sha256.clone(),
+            input_sha256: source_sha256.to_owned(),
         },
         atoms: prepared_atoms,
         serial_to_index,
