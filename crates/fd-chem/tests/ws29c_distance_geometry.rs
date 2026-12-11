@@ -741,3 +741,536 @@ fn isotope_stereo_uses_native_default_mass_equivalence() {
     assert_eq!(graph.stereo().tetrahedral_centers.len(), 1);
     assert!(parse_smiles("[2H]C(F)Cl").is_err());
 }
+
+fn vec3_bits(v: Vec3) -> [u64; 3] {
+    [v.x, v.y, v.z].map(f64::to_bits)
+}
+
+fn assert_prepared_member_bitwise_eq(left: &PreparedMember, right: &PreparedMember) {
+    assert_eq!(left.source_state_id(), right.source_state_id());
+    assert_eq!(left.member_id, right.member_id);
+    assert_eq!(left.member_seed, right.member_seed);
+    assert_eq!(left.refinement_steps, right.refinement_steps);
+    assert_eq!(left.profile, right.profile);
+    assert_eq!(left.coordinates.len(), right.coordinates.len());
+    for (&a, &b) in left.coordinates.iter().zip(&right.coordinates) {
+        assert_eq!(vec3_bits(a), vec3_bits(b));
+    }
+    assert_eq!(left.preparation.charges, right.preparation.charges);
+    assert_eq!(
+        left.preparation.hydrogens.len(),
+        right.preparation.hydrogens.len()
+    );
+    for (a, b) in left
+        .preparation
+        .hydrogens
+        .iter()
+        .zip(&right.preparation.hydrogens)
+    {
+        assert_eq!(a.atom, b.atom);
+        assert_eq!(a.parent, b.parent);
+        assert_eq!(a.isotope, b.isotope);
+        assert_eq!(a.prepared_index, b.prepared_index);
+        assert_eq!(
+            vec3_bits(a.position_angstrom),
+            vec3_bits(b.position_angstrom)
+        );
+        assert_eq!(
+            a.transferred_charge_e.to_bits(),
+            b.transferred_charge_e.to_bits()
+        );
+    }
+    let (ls, rs) = (&left.preparation.prepared, &right.preparation.prepared);
+    assert_eq!(ls.atoms().len(), rs.atoms().len());
+    for (a, b) in ls.atoms().iter().zip(rs.atoms()) {
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.element, b.element);
+        assert_eq!(a.formal_charge, b.formal_charge);
+        assert_eq!(a.isotope, b.isotope);
+        assert_eq!(a.rigid_fragment, b.rigid_fragment);
+        assert_eq!(a.partial_charge_e.to_bits(), b.partial_charge_e.to_bits());
+        assert_eq!(
+            vec3_bits(a.position_angstrom),
+            vec3_bits(b.position_angstrom)
+        );
+    }
+    assert_eq!(ls.bonds(), rs.bonds());
+    assert_eq!(ls.root_atoms(), rs.root_atoms());
+    assert_eq!(ls.torsions(), rs.torsions());
+    assert_eq!(ls.bonded_exclusions(), rs.bonded_exclusions());
+    assert_eq!(ls.kinematics().joints(), rs.kinematics().joints());
+    assert_eq!(
+        vec3_bits(ls.kinematics().pivot_ref()),
+        vec3_bits(rs.kinematics().pivot_ref())
+    );
+    for (&a, &b) in ls
+        .kinematics()
+        .reference_coords()
+        .iter()
+        .zip(rs.kinematics().reference_coords())
+    {
+        assert_eq!(vec3_bits(a), vec3_bits(b));
+    }
+    assert_eq!(ls.xs_types(), rs.xs_types());
+    assert_eq!(ls.ad4_sites(), rs.ad4_sites());
+    assert_eq!(ls.ferrum_sites(), rs.ferrum_sites());
+}
+
+#[test]
+fn prepared_ensemble_retains_deterministic_multi_member_receipts_without_quantization() {
+    use fd_chem::native_ligand::{NativeAtomId, NativeProfile};
+
+    let pentane = parse_smiles("CCCCC").unwrap();
+    let options = EmbedOptions {
+        seed: 1234,
+        first_member: 10,
+        requested: 3,
+        max_attempts: 16,
+        rmsd_cutoff: 0.15,
+    };
+    let embedded = embed(&pentane, options).unwrap();
+    assert_eq!(embedded.conformers.len(), 3);
+    assert_eq!(embedded.shortfall, 0);
+
+    for profile in [
+        NativeProfile::Vina,
+        NativeProfile::Vinardo,
+        NativeProfile::Ad4,
+        NativeProfile::FerrumS0,
+    ] {
+        let prepared = embed_and_prepare(&pentane, options, profile).unwrap();
+        let via_ensemble = embedded.prepare(&pentane, profile).unwrap();
+        assert_eq!(prepared.source_state_id(), pentane.source().state_id());
+        assert_eq!(via_ensemble.source_state_id(), pentane.source().state_id());
+        assert_eq!(prepared.profile, profile);
+        assert_eq!(prepared.requested, 3);
+        assert_eq!(prepared.attempted, embedded.attempted);
+        assert_eq!(prepared.rejected, embedded.rejected);
+        assert!(prepared.preparation_failures.is_empty());
+        assert_eq!(prepared.shortfall, 0);
+        assert_eq!(prepared.accounted_attempts(), prepared.attempted);
+        assert_eq!(prepared.members.len(), 3);
+        assert!(prepared
+            .members
+            .windows(2)
+            .all(|w| w[0].member_id < w[1].member_id));
+
+        let ref_member = &prepared.members[0];
+        for ((member, from_ensemble), conformer) in prepared
+            .members
+            .iter()
+            .zip(&via_ensemble.members)
+            .zip(&embedded.conformers)
+        {
+            assert_prepared_member_bitwise_eq(member, from_ensemble);
+            assert_eq!(member.source_state_id(), pentane.source().state_id());
+            assert_eq!(member.member_id, conformer.member_id);
+            assert_eq!(member.member_seed, conformer.member_seed);
+            assert_eq!(member.refinement_steps, conformer.refinement_steps);
+
+            // Single-member replay by logical member_id reproduces the exact receipt.
+            let replay = embed_and_prepare(
+                &pentane,
+                EmbedOptions {
+                    first_member: member.member_id,
+                    requested: 1,
+                    max_attempts: 1,
+                    ..options
+                },
+                profile,
+            )
+            .unwrap();
+            assert_eq!(replay.members.len(), 1);
+            assert_prepared_member_bitwise_eq(member, &replay.members[0]);
+
+            // Direct Conformer::prepare produces the exact same typed preparation.
+            let single = conformer.prepare(&pentane, profile).unwrap();
+            assert_eq!(member.preparation.charges, single.charges);
+
+            // Every member shares topology, typing, charges, kinematics tree and exclusions.
+            let (sys, ref_sys) = (
+                &member.preparation.prepared,
+                &ref_member.preparation.prepared,
+            );
+            assert_eq!(member.preparation.charges, ref_member.preparation.charges);
+            assert_eq!(sys.bonds(), ref_sys.bonds());
+            assert_eq!(sys.root_atoms(), ref_sys.root_atoms());
+            assert_eq!(sys.torsions(), ref_sys.torsions());
+            assert_eq!(sys.bonded_exclusions(), ref_sys.bonded_exclusions());
+            assert_eq!(sys.kinematics().joints(), ref_sys.kinematics().joints());
+            assert_eq!(sys.xs_types(), ref_sys.xs_types());
+            assert_eq!(
+                sys.atoms()
+                    .iter()
+                    .map(|a| (
+                        a.id,
+                        a.element,
+                        a.formal_charge,
+                        a.isotope,
+                        a.partial_charge_e.to_bits()
+                    ))
+                    .collect::<Vec<_>>(),
+                ref_sys
+                    .atoms()
+                    .iter()
+                    .map(|a| (
+                        a.id,
+                        a.element,
+                        a.formal_charge,
+                        a.isotope,
+                        a.partial_charge_e.to_bits()
+                    ))
+                    .collect::<Vec<_>>(),
+            );
+
+            // Coordinates retain full FP64 values from embedding without 3-decimal PDBQT rounding.
+            let mut has_sub_millangstrom_precision = false;
+            for atom in sys.atoms() {
+                if let NativeAtomId::Source(id) = atom.id {
+                    let expected = member.coordinates[id.0 - 1];
+                    assert_eq!(vec3_bits(atom.position_angstrom), vec3_bits(expected));
+                    let rounded = Vec3::new(
+                        (expected.x * 1e3).round() * 1e-3,
+                        (expected.y * 1e3).round() * 1e-3,
+                        (expected.z * 1e3).round() * 1e-3,
+                    );
+                    if vec3_bits(atom.position_angstrom) != vec3_bits(rounded) {
+                        has_sub_millangstrom_precision = true;
+                    }
+                }
+            }
+            assert!(has_sub_millangstrom_precision);
+        }
+
+        // Retained prepared members remain geometrically distinct.
+        for i in 0..prepared.members.len() {
+            for j in 0..i {
+                let a: Vec<_> = prepared.members[i].preparation.prepared.atoms()[..5]
+                    .iter()
+                    .map(|atom| atom.position_angstrom)
+                    .collect();
+                let b: Vec<_> = prepared.members[j].preparation.prepared.atoms()[..5]
+                    .iter()
+                    .map(|atom| atom.position_angstrom)
+                    .collect();
+                assert!(aligned_rmsd(&a, &b).unwrap() >= options.rmsd_cutoff);
+            }
+        }
+    }
+
+    // 2D SDF fixture preserves CTfile source_state_id and polar-H retention across members.
+    let ethanol_2d = parse_sdf_2d(ETHANOL.as_bytes()).unwrap();
+    let ethanol_ens = embed_and_prepare(
+        &ethanol_2d,
+        EmbedOptions {
+            seed: 77,
+            requested: 2,
+            max_attempts: 12,
+            rmsd_cutoff: 0.05,
+            ..Default::default()
+        },
+        NativeProfile::Vina,
+    )
+    .unwrap();
+    assert_eq!(
+        ethanol_ens.source_state_id(),
+        ethanol_2d.source().state_id()
+    );
+    assert!(ethanol_ens.members.len() >= 2);
+    for m in &ethanol_ens.members {
+        // United-atom ethanol retains C, C, O plus the polar hydroxyl H (4 atoms).
+        assert_eq!(m.preparation.prepared.atoms().len(), 4);
+        assert_eq!(m.preparation.hydrogens.len(), 6);
+        assert_eq!(
+            m.preparation
+                .hydrogens
+                .iter()
+                .filter(|h| h.prepared_index.is_some())
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn prepared_ensemble_separates_member_preparation_failures_without_renumbering() {
+    use fd_chem::native_ligand::NativeProfile;
+
+    let chiral = parse_smiles("F[C@H](Cl)CCO").unwrap();
+    let options = EmbedOptions {
+        seed: 314,
+        first_member: 5,
+        requested: 3,
+        max_attempts: 16,
+        rmsd_cutoff: 0.10,
+    };
+    let clean_ensemble = embed(&chiral, options).unwrap();
+    assert_eq!(clean_ensemble.conformers.len(), 3);
+    let clean_prepared = clean_ensemble
+        .prepare(&chiral, NativeProfile::Vina)
+        .unwrap();
+    let original_ids: Vec<u64> = clean_ensemble
+        .conformers
+        .iter()
+        .map(|c| c.member_id)
+        .collect();
+    let original_seeds: Vec<u64> = clean_ensemble
+        .conformers
+        .iter()
+        .map(|c| c.member_seed)
+        .collect();
+
+    // Invert stereochemistry on the middle member: surviving members 0 and 2 keep
+    // their exact member_id, member_seed and prepared receipts without renumbering.
+    let mut middle_corrupted = clean_ensemble.clone();
+    for p in &mut middle_corrupted.conformers[1].coordinates {
+        p.x = -p.x;
+    }
+    let partial = middle_corrupted
+        .prepare(&chiral, NativeProfile::Vina)
+        .unwrap();
+    assert_eq!(partial.source_state_id(), chiral.source().state_id());
+    assert_eq!(partial.requested, 3);
+    assert_eq!(partial.attempted, clean_ensemble.attempted);
+    assert_eq!(partial.rejected, clean_ensemble.rejected);
+    assert_eq!(partial.shortfall, clean_ensemble.shortfall + 1);
+    assert_eq!(partial.members.len(), 2);
+    assert_eq!(partial.members[0].member_id, original_ids[0]);
+    assert_eq!(partial.members[1].member_id, original_ids[2]);
+    assert_eq!(partial.members[0].member_seed, original_seeds[0]);
+    assert_eq!(partial.members[1].member_seed, original_seeds[2]);
+    assert_prepared_member_bitwise_eq(&partial.members[0], &clean_prepared.members[0]);
+    assert_prepared_member_bitwise_eq(&partial.members[1], &clean_prepared.members[2]);
+    assert_eq!(partial.preparation_failures.len(), 1);
+    assert_eq!(partial.preparation_failures[0].member_id, original_ids[1]);
+    assert_eq!(
+        partial.preparation_failures[0].member_seed,
+        original_seeds[1]
+    );
+    assert!(matches!(
+        partial.preparation_failures[0].error,
+        Error::Geometry(_)
+    ));
+    assert_eq!(partial.accounted_attempts(), partial.attempted);
+
+    // Rigid translation past the 1e6 Å native finite-coordinate domain passes
+    // internal DG distance/stereo checks and fails inside native_ligand preparation.
+    let mut chemistry_corrupted = clean_ensemble.clone();
+    for p in &mut chemistry_corrupted.conformers[0].coordinates {
+        p.x += 2.0e6;
+    }
+    let partial_chem = chemistry_corrupted
+        .prepare(&chiral, NativeProfile::Ad4)
+        .unwrap();
+    assert_eq!(partial_chem.rejected, clean_ensemble.rejected);
+    assert_eq!(partial_chem.members.len(), 2);
+    assert_eq!(
+        partial_chem
+            .members
+            .iter()
+            .map(|m| (m.member_id, m.member_seed))
+            .collect::<Vec<_>>(),
+        vec![
+            (original_ids[1], original_seeds[1]),
+            (original_ids[2], original_seeds[2]),
+        ]
+    );
+    assert_eq!(partial_chem.preparation_failures.len(), 1);
+    assert_eq!(
+        partial_chem.preparation_failures[0].member_id,
+        original_ids[0]
+    );
+    assert!(matches!(
+        partial_chem.preparation_failures[0].error,
+        Error::Chemistry(_)
+    ));
+    assert_eq!(partial_chem.shortfall, clean_ensemble.shortfall + 1);
+    assert_eq!(partial_chem.accounted_attempts(), partial_chem.attempted);
+
+    // Zero surviving prepared conformers fails closed while preserving both
+    // embedding rejections and per-member preparation failure records.
+    let mut all_corrupted = clean_ensemble.clone();
+    for c in &mut all_corrupted.conformers {
+        for p in &mut c.coordinates {
+            p.x = -p.x;
+        }
+    }
+    let err = all_corrupted
+        .prepare(&chiral, NativeProfile::Vina)
+        .unwrap_err();
+    match err {
+        Error::NoPreparedConformers {
+            attempted,
+            rejected,
+            preparation_failures,
+        } => {
+            assert_eq!(attempted, clean_ensemble.attempted);
+            assert_eq!(rejected, clean_ensemble.rejected);
+            assert_eq!(
+                preparation_failures
+                    .iter()
+                    .map(|f| (f.member_id, f.member_seed))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (original_ids[0], original_seeds[0]),
+                    (original_ids[1], original_seeds[1]),
+                    (original_ids[2], original_seeds[2]),
+                ]
+            );
+        }
+        other => panic!("expected NoPreparedConformers, got {other:?}"),
+    }
+}
+
+#[test]
+fn prepared_ensemble_shortfall_and_contract_invariants() {
+    use fd_chem::native_ligand::NativeProfile;
+
+    // Duplicate-limited methane reports exact shortfall and attempt accounting.
+    let methane = parse_smiles("C").unwrap();
+    let prepared = embed_and_prepare(
+        &methane,
+        EmbedOptions {
+            requested: 4,
+            max_attempts: 3,
+            ..Default::default()
+        },
+        NativeProfile::Vina,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            prepared.requested,
+            prepared.attempted,
+            prepared.members.len(),
+            prepared.rejected.duplicate,
+            prepared.preparation_failures.len(),
+            prepared.shortfall,
+            prepared.accounted_attempts(),
+        ),
+        (4, 3, 1, 2, 0, 3, 3)
+    );
+    assert_eq!(prepared.members[0].member_id, 0);
+
+    // Zero-conformer embedding failures propagate without fabricating an empty receipt.
+    assert!(matches!(
+        embed_and_prepare(
+            &methane,
+            EmbedOptions {
+                max_attempts: 0,
+                ..Default::default()
+            },
+            NativeProfile::Vina,
+        ),
+        Err(Error::NoConformers { attempted: 0, .. })
+    ));
+    let cyclooctane = parse_smiles("C1CCCCCCC1").unwrap();
+    assert!(matches!(
+        embed_and_prepare(
+            &cyclooctane,
+            EmbedOptions {
+                seed: 2,
+                max_attempts: 1,
+                ..Default::default()
+            },
+            NativeProfile::Vina,
+        ),
+        Err(Error::NoConformers {
+            attempted: 1,
+            rejected: Rejections { geometry: 1, .. },
+        })
+    ));
+
+    // Cross-state and malformed Ensemble inputs fail closed at the boundary.
+    let original = parse_smiles("F[C@H](Cl)Br").unwrap();
+    let opposite = parse_smiles("F[C@@H](Cl)Br").unwrap();
+    let base = embed(&original, EmbedOptions::default()).unwrap();
+    assert_eq!(
+        base.prepare(&opposite, NativeProfile::Vina).unwrap_err(),
+        Error::Input("conformer and graph source identities differ")
+    );
+
+    let pentane = parse_smiles("CCCCC").unwrap();
+    let multi = embed(
+        &pentane,
+        EmbedOptions {
+            seed: 1234,
+            requested: 2,
+            max_attempts: 12,
+            rmsd_cutoff: 0.15,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(multi.conformers.len(), 2);
+    let mut reordered = multi.clone();
+    reordered.conformers.swap(0, 1);
+    assert_eq!(
+        reordered
+            .prepare(&pentane, NativeProfile::Vina)
+            .unwrap_err(),
+        Error::Input("embedded ensemble member IDs must be strictly ascending")
+    );
+    let mut duplicated_id = multi;
+    duplicated_id.conformers[1].member_id = duplicated_id.conformers[0].member_id;
+    assert_eq!(
+        duplicated_id
+            .prepare(&pentane, NativeProfile::Vina)
+            .unwrap_err(),
+        Error::Input("embedded ensemble member IDs must be strictly ascending")
+    );
+
+    let foreign = embed(
+        &opposite,
+        EmbedOptions {
+            first_member: 60,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut mixed_state = Ensemble {
+        conformers: vec![base.conformers[0].clone(), foreign.conformers[0].clone()],
+        attempted: 2,
+        rejected: Rejections::default(),
+        shortfall: 0,
+    };
+    assert_eq!(
+        mixed_state
+            .prepare(&original, NativeProfile::Vina)
+            .unwrap_err(),
+        Error::Input("conformer and graph source identities differ")
+    );
+
+    mixed_state.conformers.pop();
+    mixed_state.attempted = 5;
+    assert_eq!(
+        mixed_state
+            .prepare(&original, NativeProfile::Vina)
+            .unwrap_err(),
+        Error::Input("invalid embedded ensemble accounting")
+    );
+
+    let empty = Ensemble {
+        conformers: vec![],
+        attempted: 0,
+        rejected: Rejections::default(),
+        shortfall: 1,
+    };
+    assert_eq!(
+        empty.prepare(&original, NativeProfile::Vina).unwrap_err(),
+        Error::Input("embedded ensemble contains no conformers")
+    );
+
+    let over_budget = Ensemble {
+        conformers: vec![base.conformers[0].clone()],
+        attempted: 1,
+        rejected: Rejections::default(),
+        shortfall: MAX_DG_CANDIDATES,
+    };
+    assert_eq!(
+        over_budget
+            .prepare(&original, NativeProfile::Vina)
+            .unwrap_err(),
+        Error::Input("embedded ensemble exceeds candidate budget")
+    );
+}
