@@ -1,5 +1,6 @@
 //! Rebuild selected molecular exports from verified embedded inputs and stored
 //! Cartesian poses. No external preparation files or rescoring are needed.
+use super::canonical_codec;
 use super::reader::Dataset;
 use super::*;
 use crate::writer::{
@@ -280,10 +281,14 @@ fn valid_task_id(id: &str) -> bool {
 fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) -> Result<usize> {
     let mut d = reader::open(path)?;
     if d.is_canonical() {
-        if format.is_some() {
-            return Err("export of fd-result-v1 datasets is not implemented (WS28-C)".into());
-        }
-        return canonical::validate(d);
+        return match format {
+            None => canonical::validate(d),
+            Some(Format::Tsv) => canonical_tsv(&canonical::read(d)?, top, out),
+            Some(_) => Err(
+                "export of fd-result-v1 datasets is not implemented (WS28-C) for .sdf/.pdbqt; only .tsv is supported"
+                    .into(),
+            ),
+        };
     }
     let topology = catalog_index(d.catalog_rows("molecules")?, "prepared_id")?;
     let conformers = catalog_index(d.catalog_rows("conformers")?, "conformer_id")?;
@@ -456,6 +461,106 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
     }
     if count == 0 && matches!(format, Some(Format::Sdf | Format::Pdbqt)) {
         return Err("no retained structures to export".into());
+    }
+    Ok(count)
+}
+
+const CANONICAL_TSV_HEADER: &str = "pose_id\ttask_id\trank_scope_id\trank\tcandidate_id\tstage\tscoring_profile\tprofile_version\tevaluation_mode\tprecision\tscore_direction\tunit\trank_score\treported_score\tsearch_objective";
+
+/// Metadata is written verbatim, so a value that could start a new row or
+/// column (any control character, including TAB/CR/LF, or a Unicode line
+/// separator) is rejected rather than escaped. A string whose first
+/// non-whitespace character is `=`, `+`, `-` or `@` is also rejected because
+/// spreadsheets evaluate it as a formula. This applies to metadata strings
+/// only; stored numeric scores go through `score_cell` and may be negative.
+fn safe_cell(value: &str) -> Result<&str> {
+    if value
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(
+            "stored metadata contains a control character that cannot be exported to TSV".into(),
+        );
+    }
+    if value.trim_start().starts_with(['=', '+', '-', '@']) {
+        return Err(
+            "stored metadata starts with a spreadsheet formula character and cannot be exported to TSV"
+                .into(),
+        );
+    }
+    Ok(value)
+}
+
+fn score_cell(value: Option<f64>) -> Result<String> {
+    match value {
+        None => Ok("unavailable".into()),
+        Some(v) if v.is_finite() => Ok(v.to_string()),
+        Some(_) => Err("non-finite stored score".into()),
+    }
+}
+
+/// Export the final retained rows of one fully validated canonical dock task
+/// in primary-scope rank order. Stored values are copied; nothing is rescored.
+fn canonical_tsv(chunk: &canonical_codec::Chunk, top: usize, out: &mut dyn Write) -> Result<usize> {
+    use fd_core::result_schema::{Operation, RankScopeKind};
+    let [task] = chunk.tasks.as_slice() else {
+        return Err(
+            "fd-result-v1 export of multi-task datasets is not implemented (WS28-C)".into(),
+        );
+    };
+    let task = &task.record;
+    if task.operation != Operation::Dock {
+        return Err(
+            "fd-result-v1 export of non-dock operations is not implemented (WS28-C)".into(),
+        );
+    }
+    let mut rows = Vec::new();
+    if let Some(scope) = task.rank_scopes.iter().find(|s| s.primary) {
+        if scope.kind != RankScopeKind::TaskFinal {
+            return Err("unsupported primary rank scope kind for TSV export".into());
+        }
+        for pose in &chunk.poses {
+            let p = &pose.record;
+            if p.rank_scope_id.as_deref() != Some(scope.scope_id.as_str()) {
+                continue;
+            }
+            let (Some(rank), true, Some(e)) = (
+                p.rank,
+                p.valid,
+                p.designated_evaluation.and_then(|i| p.evaluations.get(i)),
+            ) else {
+                return Err(
+                    "primary-scope pose lacks a rank, validity or designated evaluation".into(),
+                );
+            };
+            rows.push((rank, p, e));
+        }
+        rows.sort_by_key(|(rank, ..)| *rank);
+    }
+    writeln!(out, "{CANONICAL_TSV_HEADER}")?;
+    let mut count = 0;
+    for (rank, p, e) in rows.into_iter().take(top) {
+        let scope = p.rank_scope_id.as_deref().unwrap_or_default();
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            safe_cell(&p.pose_id)?,
+            safe_cell(&p.task_id)?,
+            safe_cell(scope)?,
+            rank,
+            p.candidate_id,
+            e.stage.as_str(),
+            safe_cell(&e.profile_id)?,
+            safe_cell(&e.profile_version)?,
+            e.evaluation_mode.as_str(),
+            e.precision.as_str(),
+            fd_core::result_schema::score_direction_label(e.direction),
+            safe_cell(&e.unit)?,
+            score_cell(e.rank_score)?,
+            score_cell(e.reported_score)?,
+            score_cell(e.search_objective)?,
+        )?;
+        count += 1;
     }
     Ok(count)
 }
@@ -657,4 +762,51 @@ pub(crate) fn export(root: &Path, path: &Path, top: usize) -> Result<()> {
     fs::hard_link(&staged, path)?;
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod canonical_tsv_tests {
+    use super::*;
+
+    #[test]
+    fn metadata_that_could_inject_cells_or_rows_is_rejected() {
+        assert_eq!(safe_cell("vina-1.2").unwrap(), "vina-1.2");
+        for bad in ["a\tb", "a\nb", "a\rb", "a\u{85}b", "a\u{2028}b", "a\0b"] {
+            assert!(safe_cell(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn formula_capable_metadata_is_rejected_but_regular_text_is_verbatim() {
+        for bad in [
+            "=1+1",
+            "+x",
+            "-x",
+            "@sum",
+            "  =x",
+            " \u{a0}-x",
+            "\u{3000}@x",
+        ] {
+            assert!(safe_cell(bad).is_err(), "{bad:?}");
+        }
+        for ok in ["vina-1.2", "kcal/mol", "a=b", "x+y", "u@h", "1.0", ""] {
+            assert_eq!(safe_cell(ok).unwrap(), ok);
+        }
+    }
+
+    #[test]
+    fn negative_and_signed_zero_scores_are_not_treated_as_formulas() {
+        assert_eq!(score_cell(Some(-7.1)).unwrap(), "-7.1");
+        assert_eq!(score_cell(Some(-0.0)).unwrap(), "-0");
+        assert_eq!(score_cell(Some(-1e-9)).unwrap(), "-0.000000001");
+    }
+
+    #[test]
+    fn scores_are_shortest_round_trip_or_explicitly_unavailable() {
+        assert_eq!(score_cell(None).unwrap(), "unavailable");
+        assert_eq!(score_cell(Some(-0.0)).unwrap(), "-0");
+        assert_eq!(score_cell(Some(-7.1)).unwrap(), "-7.1");
+        assert!(score_cell(Some(f64::NAN)).is_err());
+        assert!(score_cell(Some(f64::INFINITY)).is_err());
+    }
 }
