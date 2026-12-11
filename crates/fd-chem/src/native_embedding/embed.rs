@@ -1,15 +1,16 @@
 use super::{
     aligned_rmsd, distance_bounds, metric, DistanceBounds, EmbeddingSource, Error, Graph, Origin,
-    PROFILE_ID,
+    MAX_DG_CANDIDATES, PROFILE_ID,
 };
-use crate::gateway::{AtomId, AtomOrigin};
+use crate::gateway::{AtomId, AtomOrigin, ChemicalState};
 use crate::native_ligand::{
-    ChargeProvenance, HydrogenProvenance, NativeAtom, NativeAtomId, NativeLigandOptions,
-    NativeProfile,
+    ChargeProvenance, HydrogenProvenance, NativeAtom, NativeAtomId, NativeConformerPreparation,
+    NativeLigandOptions, NativeProfile,
 };
 use crate::stereo::{BondStereo, ChiralParity};
 use crate::PreparedMolecule;
 use fd_core::Vec3;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug)]
 pub struct EmbedOptions {
@@ -49,20 +50,12 @@ impl Conformer {
     pub fn prepare(
         &self,
         graph: &Graph,
-        profile: crate::native_ligand::NativeProfile,
-    ) -> Result<crate::native_ligand::NativeConformerPreparation, Error> {
+        profile: NativeProfile,
+    ) -> Result<NativeConformerPreparation, Error> {
         if self.source_state_id != graph.source().state_id() {
             return Err(Error::Input("conformer and graph source identities differ"));
         }
-        if self.coordinates.len() != graph.atoms().len() {
-            return Err(Error::Geometry("conformer and explicit atom counts differ"));
-        }
-        let bounds = distance_bounds(graph)?;
-        if !valid(&self.coordinates, graph, &bounds, &restraints(graph)) {
-            return Err(Error::Geometry(
-                "conformer violates source geometry or stereochemistry",
-            ));
-        }
+        validate_conformer_geometry(&self.coordinates, graph)?;
         crate::native_ligand::prepare_embedded(
             &graph.topology,
             graph.perception(),
@@ -72,6 +65,188 @@ impl Conformer {
         .map_err(Error::chemistry)
     }
 }
+
+fn validate_conformer_geometry(coordinates: &[Vec3], graph: &Graph) -> Result<(), Error> {
+    if coordinates.len() != graph.atoms().len() {
+        return Err(Error::Geometry("conformer and explicit atom counts differ"));
+    }
+    let bounds = distance_bounds(graph)?;
+    if !valid(coordinates, graph, &bounds, &restraints(graph)) {
+        return Err(Error::Geometry(
+            "conformer violates source geometry or stereochemistry",
+        ));
+    }
+    Ok(())
+}
+
+fn admitted_smiles_state(graph: &Graph) -> Result<&ChemicalState<()>, Error> {
+    let EmbeddingSource::Smiles { text, state } = graph.source() else {
+        return Err(Error::Input(
+            "embedded PreparedMolecule adapter admits SMILES sources only",
+        ));
+    };
+    if state.provenance.source_sha256 != crate::sha256_hex(text.as_bytes())
+        || state
+            .atoms
+            .iter()
+            .any(|a| !matches!(a.origin, AtomOrigin::Smiles { .. }))
+    {
+        return Err(Error::Input("SMILES source state disagrees with its text"));
+    }
+    Ok(state)
+}
+
+fn explicit_atom_ids(graph: &Graph) -> Vec<NativeAtomId> {
+    let mut ordinals = vec![0u8; graph.topology.atoms.len()];
+    graph
+        .atoms()
+        .iter()
+        .map(|atom| match atom.origin {
+            Origin::Source(i) => NativeAtomId::Source(graph.topology.atoms[i].id),
+            Origin::AddedHydrogen { parent } => {
+                ordinals[parent] += 1;
+                NativeAtomId::GeneratedHydrogen {
+                    parent: graph.topology.atoms[parent].id,
+                    ordinal: ordinals[parent],
+                }
+            }
+        })
+        .collect()
+}
+
+fn explicit_hydrogens_from_graph(
+    graph: &Graph,
+    stereo_atom_ids: &[NativeAtomId],
+) -> Result<BTreeMap<NativeAtomId, crate::native_ligand::prepared::ExplicitHydrogen>, Error> {
+    if stereo_atom_ids.len() != graph.atoms().len() || graph.adj.len() != graph.atoms().len() {
+        return Err(Error::Chemistry(
+            "explicit-H graph atom and adjacency counts disagree".to_owned(),
+        ));
+    }
+    let mut explicit_hydrogens = BTreeMap::new();
+    for (idx, atom) in graph.atoms().iter().enumerate() {
+        let atom_id = stereo_atom_ids[idx];
+        if atom.element != "H" {
+            let Origin::Source(src_idx) = atom.origin else {
+                return Err(Error::Chemistry(
+                    "non-hydrogen explicit-H atom must originate from source".to_owned(),
+                ));
+            };
+            if graph
+                .topology
+                .atoms
+                .get(src_idx)
+                .map(|src| NativeAtomId::Source(src.id))
+                != Some(atom_id)
+            {
+                return Err(Error::Chemistry(
+                    "explicit-H heavy atom identity disagrees with source topology".to_owned(),
+                ));
+            }
+            continue;
+        }
+        let &[(parent_graph_idx, crate::gateway::DeclaredBondOrder::Single)] =
+            graph.adj[idx].as_slice()
+        else {
+            return Err(Error::Chemistry(
+                "explicit-H hydrogen must have one single-bonded parent".to_owned(),
+            ));
+        };
+        let Some(parent_atom) = graph.atoms().get(parent_graph_idx) else {
+            return Err(Error::Chemistry(
+                "explicit-H hydrogen parent index out of bounds".to_owned(),
+            ));
+        };
+        if parent_atom.element == "H" {
+            return Err(Error::Chemistry(
+                "explicit-H hydrogen parent cannot be hydrogen".to_owned(),
+            ));
+        }
+        let Origin::Source(parent_src_idx) = parent_atom.origin else {
+            return Err(Error::Chemistry(
+                "explicit-H hydrogen parent must originate from source".to_owned(),
+            ));
+        };
+        let Some(parent_topology) = graph.topology.atoms.get(parent_src_idx) else {
+            return Err(Error::Chemistry(
+                "explicit-H hydrogen parent missing from source topology".to_owned(),
+            ));
+        };
+        let parent = parent_topology.id;
+        match (atom.origin, atom_id) {
+            (Origin::Source(src_idx), NativeAtomId::Source(source_id))
+                if graph.topology.atoms.get(src_idx).map(|src| src.id) == Some(source_id) => {}
+            (
+                Origin::AddedHydrogen {
+                    parent: origin_parent,
+                },
+                NativeAtomId::GeneratedHydrogen {
+                    parent: id_parent,
+                    ordinal,
+                },
+            ) if origin_parent == parent_src_idx && id_parent == parent && ordinal > 0 => {}
+            _ => {
+                return Err(Error::Chemistry(
+                    "explicit-H hydrogen identity disagrees with graph topology".to_owned(),
+                ));
+            }
+        }
+        let isotope = atom.isotope.map_or(
+            crate::gateway::Isotope::Default,
+            crate::gateway::Isotope::MassNumber,
+        );
+        if explicit_hydrogens
+            .insert(
+                atom_id,
+                crate::native_ligand::prepared::ExplicitHydrogen {
+                    parent,
+                    isotope,
+                    merged: parent_atom.element == "C",
+                },
+            )
+            .is_some()
+        {
+            return Err(Error::Chemistry(
+                "duplicate explicit-H hydrogen identity".to_owned(),
+            ));
+        }
+    }
+    Ok(explicit_hydrogens)
+}
+
+fn adapt_smiles_preparation(
+    graph: &Graph,
+    state: &ChemicalState<()>,
+    stereo_atom_ids: &[NativeAtomId],
+    member_id: u64,
+    member_seed: u64,
+    preparation: &NativeConformerPreparation,
+) -> Result<PreparedMolecule<NativeAtom>, Error> {
+    let explicit_hydrogens = explicit_hydrogens_from_graph(graph, stereo_atom_ids)?;
+    crate::native_ligand::prepared::adapt_parts(crate::native_ligand::prepared::LigandParts {
+        molecule_id: &state.state_id,
+        source_sha256: &state.provenance.source_sha256,
+        source_tag: format!(
+            "smiles-dg profile={PROFILE_ID} member_id={member_id} member_seed={member_seed}"
+        ),
+        schema_version: EMBEDDED_SMILES_SCHEMA,
+        source_atom_ids: state.atoms.iter().map(|a| a.id).collect::<Vec<AtomId>>(),
+        explicit_hydrogens,
+        stereo: graph.stereo(),
+        stereo_atom_ids,
+        hydrogens: &preparation.hydrogens,
+        charges: &preparation.charges,
+        prepared: &preparation.prepared,
+        options: NativeLigandOptions {
+            profile: NativeProfile::Vina,
+            hydrogen_addition: crate::native_ligand::HydrogenAddition::CompleteValence,
+        },
+        hydrogen_geometry_policy: PROFILE_ID,
+        torsion_policy: crate::native_ligand::TORSION_POLICY,
+    })
+    .map_err(|e| Error::Chemistry(e.to_string()))
+}
+
 /// `PreparationProvenance::schema_version` of embedded SMILES members; distinct from the
 /// SDF `native-sdf-graph-v1` so persisted `input_sha256` is unambiguously a raw SMILES digest.
 pub const EMBEDDED_SMILES_SCHEMA: &str = "native-smiles-graph-v1";
@@ -79,18 +254,31 @@ pub const EMBEDDED_SMILES_SCHEMA: &str = "native-smiles-graph-v1";
 /// One embedded SMILES member prepared for Vina, with the histories the retained
 /// [`PreparedMolecule`] alone cannot carry.
 ///
-/// `member_id` and `member_seed` are copied from the caller-supplied [`Conformer`];
-/// they label the member but do not attest that the seed was executed.
-/// `stereo_atom_ids[i]` names explicit-H atom `i`, the index space of the
+/// `member_id` and `member_seed` are copied from the caller-supplied [`Conformer`]
+/// or [`PreparedMember`]; they label the member but do not attest that the seed was
+/// executed. `stereo_atom_ids[i]` names explicit-H atom `i`, the index space of the
 /// authoritative `graph.stereo()`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EmbeddedPreparedMember {
+    chemical_graph_id: String,
     pub molecule: PreparedMolecule<NativeAtom>,
     pub hydrogens: Vec<HydrogenProvenance>,
     pub charges: ChargeProvenance,
     pub stereo_atom_ids: Vec<NativeAtomId>,
     pub member_id: u64,
     pub member_seed: u64,
+}
+impl EmbeddedPreparedMember {
+    /// Coordinate-free identity (`fd-native-chemical-graph-v1`) of the underlying
+    /// ordered explicit-H chemical graph shared across conformers.
+    pub fn chemical_graph_id(&self) -> &str {
+        &self.chemical_graph_id
+    }
+
+    /// Source declaration state ID (`molecule.provenance.molecule_id`).
+    pub fn source_state_id(&self) -> &str {
+        &self.molecule.provenance.molecule_id
+    }
 }
 
 impl Conformer {
@@ -109,60 +297,20 @@ impl Conformer {
                 "embedded PreparedMolecule adapter admits NativeProfile::Vina only",
             ));
         }
-        let EmbeddingSource::Smiles { text, state } = graph.source() else {
-            return Err(Error::Input(
-                "embedded PreparedMolecule adapter admits SMILES sources only",
-            ));
-        };
-        if state.provenance.source_sha256 != crate::sha256_hex(text.as_bytes())
-            || state
-                .atoms
-                .iter()
-                .any(|a| !matches!(a.origin, AtomOrigin::Smiles { .. }))
-        {
-            return Err(Error::Input("SMILES source state disagrees with its text"));
-        }
+        let state = admitted_smiles_state(graph)?;
+        let chemical_graph_id = graph.chemical_graph_id()?;
         let preparation = self.prepare(graph, profile)?;
-        let mut ordinals = vec![0u8; graph.topology.atoms.len()];
-        let stereo_atom_ids: Vec<NativeAtomId> = graph
-            .atoms()
-            .iter()
-            .map(|atom| match atom.origin {
-                Origin::Source(i) => NativeAtomId::Source(graph.topology.atoms[i].id),
-                Origin::AddedHydrogen { parent } => {
-                    ordinals[parent] += 1;
-                    NativeAtomId::GeneratedHydrogen {
-                        parent: graph.topology.atoms[parent].id,
-                        ordinal: ordinals[parent],
-                    }
-                }
-            })
-            .collect();
-        let molecule = crate::native_ligand::prepared::adapt_parts(
-            crate::native_ligand::prepared::LigandParts {
-                molecule_id: &state.state_id,
-                source_sha256: &state.provenance.source_sha256,
-                source_tag: format!(
-                    "smiles-dg profile={PROFILE_ID} member_id={} member_seed={}",
-                    self.member_id, self.member_seed
-                ),
-                schema_version: EMBEDDED_SMILES_SCHEMA,
-                source_atom_ids: state.atoms.iter().map(|a| a.id).collect::<Vec<AtomId>>(),
-                stereo: graph.stereo(),
-                stereo_atom_ids: &stereo_atom_ids,
-                hydrogens: &preparation.hydrogens,
-                charges: &preparation.charges,
-                prepared: &preparation.prepared,
-                options: NativeLigandOptions {
-                    profile,
-                    hydrogen_addition: crate::native_ligand::HydrogenAddition::CompleteValence,
-                },
-                hydrogen_geometry_policy: PROFILE_ID,
-                torsion_policy: crate::native_ligand::TORSION_POLICY,
-            },
-        )
-        .map_err(|e| Error::Chemistry(e.to_string()))?;
+        let stereo_atom_ids = explicit_atom_ids(graph);
+        let molecule = adapt_smiles_preparation(
+            graph,
+            state,
+            &stereo_atom_ids,
+            self.member_id,
+            self.member_seed,
+            &preparation,
+        )?;
         Ok(EmbeddedPreparedMember {
+            chemical_graph_id,
             molecule,
             hydrogens: preparation.hydrogens,
             charges: preparation.charges,
@@ -178,12 +326,244 @@ pub struct Rejections {
     pub geometry: usize,
     pub duplicate: usize,
 }
+impl Rejections {
+    pub const fn total(self) -> usize {
+        self.metric
+            .saturating_add(self.geometry)
+            .saturating_add(self.duplicate)
+    }
+
+    fn checked_total(self) -> Option<usize> {
+        self.metric
+            .checked_add(self.geometry)?
+            .checked_add(self.duplicate)
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ensemble {
     pub conformers: Vec<Conformer>,
     pub attempted: usize,
     pub rejected: Rejections,
     pub shortfall: usize,
+}
+
+/// Per-member preparation failure recorded separately from distance-geometry [`Rejections`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberPreparationFailure {
+    pub member_id: u64,
+    pub member_seed: u64,
+    pub error: Error,
+}
+
+/// Retained in-memory preparation receipt for one embedded conformer without
+/// fixed-column PDBQT serialization.
+#[derive(Clone, Debug)]
+pub struct PreparedMember {
+    source_state_id: String,
+    chemical_graph_id: String,
+    pub member_id: u64,
+    pub member_seed: u64,
+    /// Full explicit-H coordinates in [`Graph::atoms`] order before profile merging.
+    pub coordinates: Vec<Vec3>,
+    pub refinement_steps: usize,
+    pub profile: NativeProfile,
+    pub preparation: NativeConformerPreparation,
+}
+impl PreparedMember {
+    pub fn source_state_id(&self) -> &str {
+        &self.source_state_id
+    }
+
+    pub fn chemical_graph_id(&self) -> &str {
+        &self.chemical_graph_id
+    }
+
+    /// Adapt an already prepared SMILES [`NativeProfile::Vina`] conformer receipt
+    /// directly into [`EmbeddedPreparedMember`] without re-running native charge,
+    /// hydrogen or torsion preparation or formatting PDBQT records. Verifies
+    /// retained and merged hydrogen identities and parent edges against `graph`.
+    pub fn prepared_molecule(&self, graph: &Graph) -> Result<EmbeddedPreparedMember, Error> {
+        if self.profile != NativeProfile::Vina {
+            return Err(Error::Input(
+                "embedded PreparedMolecule adapter admits NativeProfile::Vina only",
+            ));
+        }
+        let state = admitted_smiles_state(graph)?;
+        if self.source_state_id != state.state_id {
+            return Err(Error::Input("conformer and graph source identities differ"));
+        }
+        let chemical_graph_id = graph.chemical_graph_id()?;
+        if self.chemical_graph_id != chemical_graph_id {
+            return Err(Error::Input(
+                "conformer and graph chemical identities differ",
+            ));
+        }
+        validate_conformer_geometry(&self.coordinates, graph)?;
+        let stereo_atom_ids = explicit_atom_ids(graph);
+        let vec3_bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        let coords_by_id: BTreeMap<NativeAtomId, [u64; 3]> = stereo_atom_ids
+            .iter()
+            .copied()
+            .zip(self.coordinates.iter().copied().map(vec3_bits))
+            .collect();
+        let system = &self.preparation.prepared;
+        if system.kinematics().reference_coords().len() != system.atoms().len()
+            || system
+                .atoms()
+                .iter()
+                .zip(system.kinematics().reference_coords())
+                .any(|(atom, &ref_coord)| {
+                    let bits = vec3_bits(atom.position_angstrom);
+                    coords_by_id.get(&atom.id) != Some(&bits) || vec3_bits(ref_coord) != bits
+                })
+            || self
+                .preparation
+                .hydrogens
+                .iter()
+                .any(|row| coords_by_id.get(&row.atom) != Some(&vec3_bits(row.position_angstrom)))
+        {
+            return Err(Error::Chemistry(
+                "prepared member coordinates disagree with its preparation".to_owned(),
+            ));
+        }
+        let molecule = adapt_smiles_preparation(
+            graph,
+            state,
+            &stereo_atom_ids,
+            self.member_id,
+            self.member_seed,
+            &self.preparation,
+        )?;
+        Ok(EmbeddedPreparedMember {
+            chemical_graph_id,
+            molecule,
+            hydrogens: self.preparation.hydrogens.clone(),
+            charges: self.preparation.charges.clone(),
+            stereo_atom_ids,
+            member_id: self.member_id,
+            member_seed: self.member_seed,
+        })
+    }
+}
+
+/// Bounded in-memory preparation of an embedded [`Ensemble`] for one chemical state.
+#[derive(Clone, Debug)]
+pub struct PreparedEnsemble {
+    source_state_id: String,
+    chemical_graph_id: String,
+    pub profile: NativeProfile,
+    pub members: Vec<PreparedMember>,
+    pub requested: usize,
+    pub attempted: usize,
+    pub rejected: Rejections,
+    pub preparation_failures: Vec<MemberPreparationFailure>,
+    pub shortfall: usize,
+}
+impl PreparedEnsemble {
+    pub fn source_state_id(&self) -> &str {
+        &self.source_state_id
+    }
+
+    pub fn chemical_graph_id(&self) -> &str {
+        &self.chemical_graph_id
+    }
+
+    /// Accounted candidate attempts across embedding rejections, per-member
+    /// preparation failures and retained prepared members.
+    pub fn accounted_attempts(&self) -> usize {
+        self.rejected
+            .total()
+            .saturating_add(self.preparation_failures.len())
+            .saturating_add(self.members.len())
+    }
+}
+
+impl Ensemble {
+    /// Prepare every embedded conformer against `graph` under `profile`,
+    /// preserving source-state and chemical-graph identities and logical
+    /// `member_id` / `member_seed` without renumbering or PDBQT serialization.
+    pub fn prepare(
+        &self,
+        graph: &Graph,
+        profile: NativeProfile,
+    ) -> Result<PreparedEnsemble, Error> {
+        if self.conformers.is_empty() {
+            return Err(Error::Input("embedded ensemble contains no conformers"));
+        }
+        let Some(requested) = self.conformers.len().checked_add(self.shortfall) else {
+            return Err(Error::Input("invalid embedded ensemble accounting"));
+        };
+        if self.conformers.len() > MAX_DG_CANDIDATES
+            || requested > MAX_DG_CANDIDATES
+            || self.attempted > MAX_DG_CANDIDATES
+        {
+            return Err(Error::Input("embedded ensemble exceeds candidate budget"));
+        }
+        let Some(rejected_total) = self.rejected.checked_total() else {
+            return Err(Error::Input("invalid embedded ensemble accounting"));
+        };
+        if rejected_total.checked_add(self.conformers.len()) != Some(self.attempted) {
+            return Err(Error::Input("invalid embedded ensemble accounting"));
+        }
+        if self
+            .conformers
+            .windows(2)
+            .any(|w| w[0].member_id >= w[1].member_id)
+        {
+            return Err(Error::Input(
+                "embedded ensemble member IDs must be strictly ascending",
+            ));
+        }
+        let state_id = graph.source().state_id();
+        if self
+            .conformers
+            .iter()
+            .any(|c| c.source_state_id != state_id)
+        {
+            return Err(Error::Input("conformer and graph source identities differ"));
+        }
+        let chemical_graph_id = graph.chemical_graph_id()?;
+        let mut members = Vec::with_capacity(self.conformers.len());
+        let mut preparation_failures = Vec::new();
+        for conformer in &self.conformers {
+            match conformer.prepare(graph, profile) {
+                Ok(preparation) => members.push(PreparedMember {
+                    source_state_id: conformer.source_state_id.clone(),
+                    chemical_graph_id: chemical_graph_id.clone(),
+                    member_id: conformer.member_id,
+                    member_seed: conformer.member_seed,
+                    coordinates: conformer.coordinates.clone(),
+                    refinement_steps: conformer.refinement_steps,
+                    profile,
+                    preparation,
+                }),
+                Err(error) => preparation_failures.push(MemberPreparationFailure {
+                    member_id: conformer.member_id,
+                    member_seed: conformer.member_seed,
+                    error,
+                }),
+            }
+        }
+        if members.is_empty() {
+            return Err(Error::NoPreparedConformers {
+                attempted: self.attempted,
+                rejected: self.rejected,
+                preparation_failures,
+            });
+        }
+        let shortfall = self.shortfall + preparation_failures.len();
+        Ok(PreparedEnsemble {
+            source_state_id: state_id.to_owned(),
+            chemical_graph_id,
+            profile,
+            members,
+            requested,
+            attempted: self.attempted,
+            rejected: self.rejected,
+            preparation_failures,
+            shortfall,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -398,12 +778,12 @@ fn refine(p: &mut Vec<Vec3>, g: &Graph, b: &DistanceBounds, terms: &[Volume]) ->
     None
 }
 
-/// Generate at most 64 logical candidates, retaining validated members in
-/// ascending ID order. Heavy-atom RMSD uses fixed atom correspondence.
+/// Generate at most [`MAX_DG_CANDIDATES`] logical candidates, retaining validated
+/// members in ascending ID order. Heavy-atom RMSD uses fixed atom correspondence.
 pub fn embed(g: &Graph, options: EmbedOptions) -> Result<Ensemble, Error> {
     if options.requested == 0
-        || options.requested > 64
-        || options.max_attempts > 64
+        || options.requested > MAX_DG_CANDIDATES
+        || options.max_attempts > MAX_DG_CANDIDATES
         || !options.rmsd_cutoff.is_finite()
         || options.rmsd_cutoff <= 0.0
         || options
@@ -476,4 +856,14 @@ pub fn embed(g: &Graph, options: EmbedOptions) -> Result<Ensemble, Error> {
         });
     }
     Ok(result)
+}
+
+/// Embed a bounded distance-geometry ensemble with [`embed`] and prepare its
+/// retained members in memory with [`Ensemble::prepare`].
+pub fn embed_and_prepare(
+    g: &Graph,
+    options: EmbedOptions,
+    profile: NativeProfile,
+) -> Result<PreparedEnsemble, Error> {
+    embed(g, options)?.prepare(g, profile)
 }
