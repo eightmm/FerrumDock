@@ -212,9 +212,12 @@ def verify_inputs(src, joined, source_path, archive_path, joined_path, binary_pa
         allow_fixed_zinc=recorded.get("hetero") == "fixed-zinc-pdb",
         allow_fixed_divalent_ions=recorded.get("hetero") == "fixed-divalent-pdb",
         observed_v2000_carbon_stereo="ligand_stereo" in recorded,
+        observed_v2000_phosphorus_stereo="ligand_phosphorus_stereo" in recorded,
         retain_edo_gol="solvent" in recorded,
         retain_sulfate="sulfate" in recorded,
         retain_dms="dms" in recorded,
+        model_gol_oh="gol_oh" in recorded,
+        retain_peg="peg" in recorded,
     )
     if {k: v for k, v in recorded.items() if k != "cli_preflight"} != policy:
         raise ValueError("recorded native policy is not a resolvable policy")
@@ -291,7 +294,7 @@ def _switch_gaps(binary, policy, timeout):
             gaps[side] = f"{sub} --help failed: {type(exc).__name__}"
             continue
         text = decode_stream(res.stdout) + decode_stream(res.stderr)
-        missing = [f for f in needed if f not in text]
+        missing = [f for f in needed if not PREP.help_has_switch(text, f)]
         if res.returncode != 0:
             gaps[side] = f"{sub} --help failed"
         elif missing:

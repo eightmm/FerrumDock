@@ -193,6 +193,30 @@ class TestNativePolicy(unittest.TestCase):
             {"target_id": "1ABC_LIG"}, raw_paths(self.root), self.targets, self.fd, None, policy
         )
 
+    def test_gol_peg_joined_argv_and_cli(self):
+        for gol, peg in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(gol=gol, peg=peg), Harness(self) as h:
+                policy = PREP.resolve_native_policy(True, model_gol_oh=gol, retain_peg=peg)
+                with mock.patch.object(PREP, "_native_receipt", return_value=None):
+                    self.one(h, policy)
+                cmd = h.calls[0]
+                self.assertEqual("--model-gol-oh" in cmd, gol)
+                self.assertEqual("--retain-peg" in cmd, peg)
+        for flag, key in (("--model-gol-oh", "model_gol_oh"), ("--retain-peg", "retain_peg")):
+            with mock.patch.object(sys, "argv", ["prepare", "--ferrumdock", str(self.fd), flag]), \
+                    mock.patch.object(PREP, "prepare_cohort") as cohort, self.assertRaises(SystemExit):
+                PREP.main()
+            cohort.assert_not_called()
+            with Harness(self, HELP_OLD) as h, mock.patch.object(PREP, "_extract_raw_target") as extract:
+                with self.assertRaisesRegex(ValueError, flag):
+                    self._cohort(h, **{key: True})
+            extract.assert_not_called()
+            with mock.patch.object(sys, "argv", ["prepare", "--ferrumdock", str(self.fd),
+                                                 "--native-prep", flag]), \
+                    mock.patch.object(PREP, "prepare_cohort", return_value={"summary": {}}) as cohort:
+                PREP.main()
+            self.assertTrue(cohort.call_args.kwargs[key])
+
     def test_defaults_emit_no_policy_flags(self):
         with Harness(self) as h:
             res = self.one(h, None)
@@ -1078,6 +1102,7 @@ class TestNativePolicy(unittest.TestCase):
         for kw, flag in (
             ({"retain_edo_gol": True}, "--retain-edo-gol"),
             ({"observed_v2000_carbon_stereo": True}, "--observed-v2000-carbon-stereo"),
+            ({"observed_v2000_phosphorus_stereo": True}, "--observed-v2000-phosphorus-stereo"),
         ):
             with Harness(self, HELP_DIV) as h, \
                     mock.patch.object(PREP, "_extract_raw_target") as extract:
@@ -1729,6 +1754,706 @@ class TestFailureStageTracking(unittest.TestCase):
             with self.assertRaises(ValueError) as cm2:
                 PREP._parse_single_sdf(present_sdf, "reference")
         self.assertEqual(cm2.exception.failure_stage, PREP.STAGE_LIGAND_PARSING)
+
+
+class GolPegControlsTest(unittest.TestCase):
+    def test_new_controls_do_not_fabricate_or_modify_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "complex-preparation.json"
+            raw = b'{"receptor": {"unrecognized": true}}\n'
+            report.write_bytes(raw)
+            for gol, peg in ((True, False), (False, True), (True, True)):
+                with self.subTest(gol=gol, peg=peg):
+                    policy = PREP.resolve_native_policy(True, model_gol_oh=gol, retain_peg=peg)
+                    with self.assertRaises(ValueError):
+                        PREP._native_receipt(Path(tmp), policy)
+                    self.assertEqual(report.read_bytes(), raw)
+
+    def test_independent_policy_and_exact_routing(self):
+        base = PREP.resolve_native_policy(True)
+        self.assertEqual(PREP.native_policy_args(base), [])
+        for gol, peg in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(gol=gol, peg=peg):
+                policy = PREP.resolve_native_policy(True, model_gol_oh=gol, retain_peg=peg)
+                flags = (["--model-gol-oh"] if gol else []) + (["--retain-peg"] if peg else [])
+                self.assertEqual(PREP.native_policy_args(policy), [("receptor", [f]) for f in flags])
+                self.assertEqual(PREP._native_policy_switches(policy), flags)
+                self.assertEqual("gol_oh" in policy, gol)
+                self.assertEqual("peg" in policy, peg)
+                if flags:
+                    self.assertNotEqual(policy["name"], base["name"])
+                    with self.assertRaises(ValueError):
+                        PREP.resolve_native_policy(False, model_gol_oh=gol, retain_peg=peg)
+        composed = PREP.resolve_native_policy(True, retain_edo_gol=True, retain_dms=True,
+                                              model_gol_oh=True, retain_peg=True)
+        self.assertEqual(PREP.native_policy_args(composed), [
+            ("receptor", ["--retain-edo-gol"]), ("receptor", ["--retain-dms"]),
+            ("receptor", ["--model-gol-oh"]), ("receptor", ["--retain-peg"])])
+
+    def test_preflight_requires_exact_requested_flags(self):
+        policy = PREP.resolve_native_policy(True, model_gol_oh=True, retain_peg=True)
+        with mock.patch.object(PREP.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "--model-gol-oh --retain-peg-extra", "")):
+            with self.assertRaisesRegex(ValueError, "--retain-peg"):
+                PREP.preflight_native_cli(Path("binary"), policy)
+
+
+class NewReceiptTests(unittest.TestCase):
+    def test_peg_rejects_swapped_polar_outputs_and_stale_token(self):
+        import copy
+        PREP.SOLVENT_CCD["PEG"] = PREP.PEG_CCD
+        try:
+            group = solvent_group("PEG", seq=501, base=60)
+            rec = {"options": "retain-peg=peg-ccd-v1 peg-hydrogens=observed-complete-v1",
+                   "retained_peg_policy": PREP.PEG_POLICY, "retained_peg_group_count": 1,
+                   "retained_peg_groups": [group]}
+            bad = copy.deepcopy(rec)
+            hs = [h for h in bad["retained_peg_groups"][0]["source_hydrogens"] if h["output_identity"] == "retained"]
+            hs[0]["output_serial"], hs[1]["output_serial"] = hs[1]["output_serial"], hs[0]["output_serial"]
+            with self.assertRaises(ValueError):
+                self.receipt(bad, retain_peg=True)
+            bad = copy.deepcopy(rec)
+            bad.update(retained_peg_group_count=0, retained_peg_groups=[])
+            with self.assertRaises(ValueError):
+                self.receipt(bad, retain_peg=True)
+        finally:
+            del PREP.SOLVENT_CCD["PEG"]
+    def receipt(self, rec, **flags):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "complex-preparation.json").write_text(json.dumps(
+                {"receptor": rec, "ligand": {"options": ""}}))
+            return PREP._native_receipt(Path(tmp), PREP.resolve_native_policy(True, **flags))
+
+    def test_requested_receipts_are_required_and_zero_is_valid(self):
+        for flag, prefix, version in (("model_gol_oh", "modeled_gol_oh", "gol-missing-oh-modeled-v1"),
+                                      ("retain_peg", "retained_peg", "peg-ccd-v1")):
+            policy = PREP.resolve_native_policy(True, **{flag: True})
+            rec = {"options": ""}
+            if flag == "model_gol_oh":
+                rec.update(retained_solvent_policy=PREP.SOLVENT_POLICY, retained_solvent_group_count=0,
+                           retained_solvent_groups=[])
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "complex-preparation.json"
+                def write():
+                    path.write_text(json.dumps({"receptor": rec, "ligand": {"options": ""}}))
+                write()
+                with self.assertRaises(ValueError):
+                    PREP._native_receipt(Path(tmp), policy)
+                rec[prefix + "_policy"] = version
+                rec[prefix + ("_count" if flag == "model_gol_oh" else "_group_count")] = 0
+                rec[prefix + ("_hydrogens" if flag == "model_gol_oh" else "_groups")] = []
+                write()
+                self.assertEqual(PREP._native_receipt(Path(tmp), policy)[prefix + "_policy"], version)
+
+    def test_partial_gol_requires_exact_matching_modeled_row(self):
+        import copy
+        group = solvent_group("GOL")
+        group["source_hydrogens"] = [h for h in group["source_hydrogens"] if h["atom_name"] != "HO2"]
+        h = dict(model=None, chain="A", residue_name="GOL", residue_seq=401, insertion_code=None,
+                 atom_name="HO2", parent_atom_name="O2", parent_source_serial=103, parent_source_line=203,
+                 source_serial=None, hydrogen_source="modeled", output_serial=17, parent_output_serial=13,
+                 position_angstrom=[1.0, 2.0, 3.0], policy=PREP.GOL_OH_POLICY)
+        rec = solvent_report([group])["receptor"]
+        rec["options"] += " solvent-hydrogens=observed-with-modeled-gol-oh-v1"
+        rec.update(modeled_gol_oh_policy=PREP.GOL_OH_POLICY, modeled_gol_oh_count=1,
+                   modeled_gol_oh_hydrogens=[h])
+        self.assertEqual(self.receipt(rec, model_gol_oh=True)["retained_solvent_hydrogen_provenance"], "mixed")
+        for mutation in ("missing_identity", "missing_provenance", "swapped_output", "stale_token"):
+            bad = copy.deepcopy(rec)
+            g = bad["retained_solvent_groups"][0]
+            if mutation == "missing_identity":
+                del g["model"]
+            elif mutation == "missing_provenance":
+                del g["hydrogen_source"]
+                del g["source_hydrogens"]
+            elif mutation == "swapped_output":
+                g["source_hydrogens"][2]["output_serial"], bad["modeled_gol_oh_hydrogens"][0]["output_serial"] = 17, 16
+            else:
+                bad["options"] += " solvent-hydrogens=observed-complete-v1"
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                self.receipt(bad, model_gol_oh=True)
+        group["hydrogen_source"] = "observed-source-with-modeled-oh"
+        with self.assertRaises(ValueError):
+            self.receipt(rec, model_gol_oh=True)
+        group["hydrogen_source"] = "observed-source"
+        for field, value in (("parent_output_serial", 10), ("source_serial", 5),
+                             ("position_angstrom", [0, float("nan"), 0]), ("policy", "wrong")):
+            bad = copy.deepcopy(rec)
+            bad["modeled_gol_oh_hydrogens"][0][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.receipt(bad, model_gol_oh=True)
+        bad = copy.deepcopy(rec)
+        bad.update(modeled_gol_oh_count=0, modeled_gol_oh_hydrogens=[])
+        with self.assertRaises(ValueError):
+            self.receipt(bad, model_gol_oh=True)
+
+    def test_peg_observed_and_modeled_and_overlap(self):
+        import copy
+        original = PREP.SOLVENT_CCD.get("PEG")
+        PREP.SOLVENT_CCD["PEG"] = PREP.PEG_CCD
+        try:
+            group = solvent_group("PEG", seq=501, base=60)
+            rec = {"options": "retain-peg=peg-ccd-v1 peg-hydrogens=observed-complete-v1", "retained_peg_policy": PREP.PEG_POLICY,
+                   "retained_peg_group_count": 1, "retained_peg_groups": [group]}
+            self.receipt(rec, retain_peg=True)
+            modeled = copy.deepcopy(rec)
+            modeled["retained_peg_groups"][0].update(hydrogen_source="modeled-heavy-only", source_hydrogens=[])
+            modeled["options"] = "retain-peg=peg-ccd-v1"
+            self.receipt(modeled, retain_peg=True)
+            bad = copy.deepcopy(rec)
+            bad["retained_peg_groups"][0]["source_hydrogens"][1]["merged_parent_output_serial"] = 60
+            with self.assertRaises(ValueError):
+                self.receipt(bad, retain_peg=True)
+            rec.update(solvent_report([solvent_group("EDO", base=60)])["receptor"])
+            with self.assertRaisesRegex(ValueError, "share"):
+                self.receipt(rec, retain_peg=True, retain_edo_gol=True)
+        finally:
+            if original is None:
+                del PREP.SOLVENT_CCD["PEG"]
+            else:
+                PREP.SOLVENT_CCD["PEG"] = original
+
+
+class PhosphorusPolicyTests(unittest.TestCase):
+    def test_switch_combinations_and_native_only(self):
+        with self.assertRaises(ValueError):
+            PREP.resolve_native_policy(False, observed_v2000_phosphorus_stereo=True)
+        for carbon in (False, True):
+            policy = PREP.resolve_native_policy(True, observed_v2000_carbon_stereo=carbon,
+                                                observed_v2000_phosphorus_stereo=True, retain_peg=True)
+            switches = PREP._native_policy_switches(policy)
+            self.assertIn('--observed-v2000-phosphorus-stereo', switches)
+            self.assertEqual('--observed-v2000-carbon-stereo' in switches, carbon)
+            self.assertIn(('ligand', ['--observed-v2000-phosphorus-stereo']), PREP.native_policy_args(policy))
+        self.assertNotIn('ligand_phosphorus_stereo', PREP.DEFAULT_NATIVE_POLICY)
+
+    def test_receipt_valid_zero_and_malformed(self):
+        center = {'source_center': 1, 'source_ordered_neighbors': [2, 3, 4, 5],
+                  'source_terminal_oxo': 2, 'source_hydroxyl_oxygen': 3,
+                  'source_hydroxyl_hydrogen': 6, 'source_bridging_oxygens': [4, 5],
+                  'source_parity': 1, 'parity': 'Cw', 'prepared_center_index': 0,
+                  'prepared_ordered_neighbor_indices': [1, 2, 3, 4]}
+        for carbon in (False, True):
+            policy = PREP.resolve_native_policy(True, observed_v2000_carbon_stereo=carbon,
+                                                observed_v2000_phosphorus_stereo=True)
+            identifier = ('native-stereo-v2000-observed-carbon-and-neutral-oxo-pv-parity-3d-v1' if carbon
+                          else 'native-stereo-v2000-observed-neutral-oxo-pv-parity-3d-v1')
+            ligand = {'options': 'x', 'atom_count': 5, 'phosphorus_stereo_policy': identifier,
+                      'observed_phosphorus_centers': [center]}
+            if carbon:
+                ligand.update(stereo_policy=STEREO_POLICY, stereo_coordinates=STEREO_COORDS,
+                              observed_parity_source_atoms=[])
+            with tempfile.TemporaryDirectory() as d:
+                path = Path(d) / 'complex-preparation.json'
+                def check(lig):
+                    path.write_text(json.dumps({'receptor': {'options': 'x'}, 'ligand': lig}))
+                    return PREP._native_receipt(Path(d), policy)
+                self.assertEqual(check(ligand)['ligand_observed_phosphorus_centers'], [center])
+                self.assertEqual(check({**ligand, 'observed_phosphorus_centers': []})['ligand_observed_phosphorus_centers'], [])
+                for change in ({'observed_phosphorus_centers': None}, {'atom_count': True},
+                               {'phosphorus_stereo_policy': 'wrong'}):
+                    with self.subTest(change=change), self.assertRaises(ValueError):
+                        check({**ligand, **change})
+                for change in ({'source_center': 0}, {'source_ordered_neighbors': [2, 3, 4, 4]},
+                               {'source_hydroxyl_hydrogen': 2}, {'source_bridging_oxygens': [2, 5]},
+                               {'source_parity': True}, {'parity': 'Ccw'},
+                               {'prepared_center_index': 5}, {'prepared_ordered_neighbor_indices': [0, 2, 3, 4]},
+                               {'prepared_ordered_neighbor_indices': [1, 2, 3, 5]}):
+                    with self.subTest(change=change), self.assertRaises(ValueError):
+                        check({**ligand, 'observed_phosphorus_centers': [{**center, **change}]})
+                with self.assertRaises(ValueError):
+                    check({**ligand, 'observed_phosphorus_centers': [center, center]})
+
+
+class ComposedReceiptForgeryTests(unittest.TestCase):
+    """Regression coverage for forged unrequested receptor selection evidence on the composed gate."""
+
+    def _check(self, rec, lig=None, **policy_flags):
+        ligand = {"options": ""} if lig is None else lig
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "complex-preparation.json").write_text(
+                json.dumps({"receptor": rec, "ligand": ligand}), encoding="utf-8"
+            )
+            return PREP._native_receipt(Path(tmp), PREP.resolve_native_policy(True, **policy_flags))
+
+    @staticmethod
+    def _peg_zero_rec(options="native pdb gasteiger12-v1 chains=all his=hie termini=neutral-n scoring=vina"):
+        return {
+            "options": options,
+            "retained_peg_policy": PREP.PEG_POLICY,
+            "retained_peg_group_count": 0,
+            "retained_peg_groups": [],
+        }
+
+    @staticmethod
+    def _peg_one_rec():
+        heavy, pairs = PREP.PEG_CCD
+        polar = [p for p in pairs if p[1].startswith("O")]
+        out = list(range(60, 69))
+        parent_out = {name: out[i] for i, name in enumerate(heavy)}
+        hs = []
+        for i, (h, parent) in enumerate(pairs):
+            row = {
+                "atom_name": h, "parent_atom_name": parent,
+                "source_serial": 650 + i, "source_line": 750 + i, "source_ordinal": 650 + i,
+                "source_formal_charge": None,
+            }
+            if parent.startswith("O"):
+                row.update(output_identity="retained", output_serial=out[7 + polar.index((h, parent))],
+                           merged_parent_output_serial=None, transferred_charge_e=None)
+            else:
+                row.update(output_identity="merged-into-parent", output_serial=None,
+                           merged_parent_output_serial=parent_out[parent], transferred_charge_e=0.04)
+            hs.append(row)
+        group = {
+            "model": None, "chain": "A", "residue_name": "PEG", "residue_seq": 501,
+            "insertion_code": None, "atom_names": list(heavy),
+            "source_serials": list(range(600, 607)),
+            "source_lines": list(range(700, 707)),
+            "output_serials": out,
+            "hydrogen_source": "observed-source",
+            "source_hydrogens": hs,
+        }
+        return {
+            "options": "native pdb retain-peg=peg-ccd-v1 peg-hydrogens=observed-complete-v1",
+            "retained_peg_policy": PREP.PEG_POLICY,
+            "retained_peg_group_count": 1,
+            "retained_peg_groups": [group],
+        }
+
+    @staticmethod
+    def _ion_entry(code="ZN", element="Zn", seq=901, serial=9001, line=9010, out_serial=900):
+        return {
+            "source_serial": serial, "source_line": line,
+            "model": None, "chain": "A", "residue_name": code, "residue_seq": seq,
+            "insertion_code": None, "atom_name": code, "element": element,
+            "formal_charge": 2, "position_angstrom": [4.314, 7.6, -32.076],
+            "output_serial": out_serial,
+        }
+
+    @classmethod
+    def _ion_block(cls, policy_id="zn-pdb-hetatm-v1", ions=None):
+        rows = [cls._ion_entry()] if ions is None else ions
+        return {
+            "fixed_ion_policy": policy_id,
+            "charge_domain": "native-gasteiger12-fixed-formal-ion-v1",
+            "ad4_compatible": False,
+            "fixed_ion_count": len(rows),
+            "fixed_ions": rows,
+        }
+
+    def test_rejects_unrequested_option_tokens_variants_duplicates_and_opposite_ion_policy(self):
+        # 1. Known unrequested selection tokens under --retain-peg alone.
+        for forged in (
+            "retain-solvent=edo-gol-ccd-v1",
+            "solvent-hydrogens=observed-complete-v1",
+            "solvent-hydrogens=observed-with-modeled-gol-oh-v1",
+            "retain-sulfate=so4-ccd-v1",
+            "retain-dms=dms-ccd-v1",
+            "dms-hydrogens=observed-complete-v1",
+            "fixed-ions=zn-pdb-hetatm-v1",
+            "fixed-ions=divalent-pdb-hetatm-v1",
+        ):
+            with self.subTest(unrequested=forged):
+                rec = self._peg_zero_rec(f"native pdb {forged}")
+                with self.assertRaisesRegex(ValueError, "options contradict selection provenance"):
+                    self._check(rec, retain_peg=True)
+
+        # Unrequested PEG tokens under --model-gol-oh alone, and modeled-GOL token without --model-gol-oh.
+        gol_zero = {
+            "options": "native pdb",
+            "retained_solvent_policy": PREP.SOLVENT_POLICY,
+            "retained_solvent_group_count": 0,
+            "retained_solvent_groups": [],
+            "modeled_gol_oh_policy": PREP.GOL_OH_POLICY,
+            "modeled_gol_oh_count": 0,
+            "modeled_gol_oh_hydrogens": [],
+        }
+        for forged in ("retain-peg=peg-ccd-v1", "peg-hydrogens=observed-complete-v1"):
+            with self.subTest(gol_only=forged):
+                with self.assertRaisesRegex(ValueError, "options contradict selection provenance"):
+                    self._check({**gol_zero, "options": f"native pdb {forged}"}, model_gol_oh=True)
+
+        solv_peg = {
+            **self._peg_zero_rec("native pdb retain-solvent=edo-gol-ccd-v1 solvent-hydrogens=observed-with-modeled-gol-oh-v1"),
+            "retained_solvent_policy": PREP.SOLVENT_POLICY,
+            "retained_solvent_group_count": 1,
+            "retained_solvent_groups": [solvent_group("EDO")],
+        }
+        with self.assertRaisesRegex(ValueError, "options contradict selection provenance"):
+            self._check(solv_peg, retain_edo_gol=True, retain_peg=True)
+
+        # 2. Wrong variant / prefix tokens (both when family is disabled and when enabled).
+        for bad_variant in (
+            "retain-solvent=edo-gol-ccd-v0",
+            "solvent-hydrogens=modeled-heavy-only",
+            "retain-peg=peg-ccd-v0",
+            "peg-hydrogens=modeled-heavy-only",
+            "retain-sulfate=so4-ccd-v0",
+            "retain-dms=dms-ccd-v0",
+            "dms-hydrogens=modeled-heavy-only",
+            "fixed-ions=ca-pdb-hetatm-v1",
+            "fixed-ion=zn-pdb-hetatm-v1",
+            "retain-water=h2o-ccd-v1",
+            "model-gol-oh=gol-missing-oh-modeled-v1",
+            "peg=retain-peg-v1",
+            "solvent=retain-edo-gol-ccd",
+            "sulfate-hydrogens=observed-complete-v1",
+            "omit-solvent-outside-box=EDO,GOL",
+            "report=peg-v1",
+            "--retain-peg",
+        ):
+            with self.subTest(variant=bad_variant):
+                rec = self._peg_zero_rec(f"native pdb {bad_variant}")
+                with self.assertRaisesRegex(ValueError, "options contain conflicting selection provenance"):
+                    self._check(rec, retain_peg=True)
+
+        # Unrequested disulfide / omission option tokens when those flags are off.
+        with self.assertRaisesRegex(ValueError, "unrequested disulfide provenance"):
+            self._check(self._peg_zero_rec("native pdb disulfides=infer"), retain_peg=True)
+        with self.assertRaisesRegex(ValueError, "unrequested omission provenance"):
+            self._check(
+                self._peg_zero_rec("native pdb omit-incomplete-outside-box=center:0.0,0.0,0.0;size:20.0,20.0,20.0;min-distance:8.0"),
+                retain_peg=True,
+            )
+
+        # 3. Duplicated option counts and required absence on zero selections.
+        one_peg = self._peg_one_rec()
+        self._check(one_peg, retain_peg=True)
+        for dup_opts in (
+            one_peg["options"] + " retain-peg=peg-ccd-v1",
+            one_peg["options"] + " peg-hydrogens=observed-complete-v1",
+        ):
+            with self.subTest(dup=dup_opts):
+                with self.assertRaisesRegex(ValueError, "options contradict selection provenance"):
+                    self._check({**one_peg, "options": dup_opts}, retain_peg=True)
+        for zero_present in (
+            "native pdb retain-peg=peg-ccd-v1",
+            "native pdb retain-peg=peg-ccd-v1 retain-peg=peg-ccd-v1",
+            "native pdb peg-hydrogens=observed-complete-v1",
+        ):
+            with self.subTest(zero_present=zero_present):
+                with self.assertRaisesRegex(ValueError, "options contradict selection provenance"):
+                    self._check(self._peg_zero_rec(zero_present), retain_peg=True)
+
+        # 4. Forbidden opposite ion policy (options token, fixed_ion_policy, and ion species).
+        zn_rec = {
+            **self._peg_zero_rec("native pdb fixed-ions=zn-pdb-hetatm-v1"),
+            **self._ion_block("zn-pdb-hetatm-v1", [self._ion_entry("ZN", "Zn")]),
+        }
+        self._check(zn_rec, retain_peg=True, allow_fixed_zinc=True)
+        # Duplicated valid ion token.
+        with self.assertRaisesRegex(ValueError, "options contradict selection provenance"):
+            self._check(
+                {**zn_rec, "options": "native pdb fixed-ions=zn-pdb-hetatm-v1 fixed-ions=zn-pdb-hetatm-v1"},
+                retain_peg=True, allow_fixed_zinc=True,
+            )
+        # Opposite divalent option token under --allow-fixed-zinc (even with 0 ions or with valid Zn block).
+        with self.assertRaisesRegex(ValueError, "options contradict selection provenance"):
+            self._check(
+                self._peg_zero_rec("native pdb fixed-ions=divalent-pdb-hetatm-v1"),
+                retain_peg=True, allow_fixed_zinc=True,
+            )
+        with self.assertRaisesRegex(ValueError, "options contradict selection provenance"):
+            self._check(
+                {**zn_rec, "options": "native pdb fixed-ions=zn-pdb-hetatm-v1 fixed-ions=divalent-pdb-hetatm-v1"},
+                retain_peg=True, allow_fixed_zinc=True,
+            )
+        # Opposite fixed_ion_policy field under --allow-fixed-zinc and under --allow-fixed-divalent-ions.
+        with self.assertRaisesRegex(ValueError, "fixed_ion_policy contradicts requested hetero policy"):
+            self._check(
+                {**zn_rec, "fixed_ion_policy": "divalent-pdb-hetatm-v1"},
+                retain_peg=True, allow_fixed_zinc=True,
+            )
+        div_rec = {
+            **self._peg_zero_rec("native pdb fixed-ions=divalent-pdb-hetatm-v1"),
+            **self._ion_block("divalent-pdb-hetatm-v1", [self._ion_entry("MG", "Mg")]),
+        }
+        self._check(div_rec, retain_peg=True, allow_fixed_divalent_ions=True)
+        with self.assertRaisesRegex(ValueError, "options contradict selection provenance"):
+            self._check(
+                self._peg_zero_rec("native pdb fixed-ions=zn-pdb-hetatm-v1"),
+                retain_peg=True, allow_fixed_divalent_ions=True,
+            )
+        with self.assertRaisesRegex(ValueError, "fixed_ion_policy contradicts requested hetero policy"):
+            self._check(
+                {**div_rec, "fixed_ion_policy": "zn-pdb-hetatm-v1"},
+                retain_peg=True, allow_fixed_divalent_ions=True,
+            )
+        # Non-Zn species smuggled under --allow-fixed-zinc.
+        with self.assertRaisesRegex(ValueError, "fixed ion entry is malformed"):
+            self._check(
+                {**zn_rec, "fixed_ions": [self._ion_entry("MG", "Mg")]},
+                retain_peg=True, allow_fixed_zinc=True,
+            )
+
+    def test_rejects_unrequested_complete_empty_and_orphan_selection_receipts(self):
+        base_peg = self._peg_zero_rec()
+        unrequested_under_peg = [
+            ("retained_solvent", {"retained_solvent_policy": PREP.SOLVENT_POLICY,
+                                  "retained_solvent_group_count": 1,
+                                  "retained_solvent_groups": [solvent_group("EDO")]}),
+            ("retained_solvent", {"retained_solvent_policy": PREP.SOLVENT_POLICY,
+                                  "retained_solvent_group_count": 0,
+                                  "retained_solvent_groups": []}),
+            ("retained_solvent", {"retained_solvent_policy": PREP.SOLVENT_POLICY}),
+            ("retained_solvent", {"retained_solvent_group_count": 0}),
+            ("retained_solvent", {"retained_solvent_groups": []}),
+            ("modeled_gol_oh", {"modeled_gol_oh_policy": PREP.GOL_OH_POLICY,
+                                "modeled_gol_oh_count": 0,
+                                "modeled_gol_oh_hydrogens": []}),
+            ("modeled_gol_oh", {"modeled_gol_oh_policy": PREP.GOL_OH_POLICY}),
+            ("modeled_gol_oh", {"modeled_gol_oh_count": 0}),
+            ("modeled_gol_oh", {"modeled_gol_oh_hydrogens": []}),
+            ("retained_sulfate", {"retained_sulfate_policy": PREP.SULFATE_POLICY,
+                                  "retained_sulfate_charge_domain": PREP.SULFATE_CHARGE_DOMAIN,
+                                  "retained_sulfate_group_count": 0,
+                                  "retained_sulfate_groups": []}),
+            ("retained_sulfate", {"retained_sulfate_policy": PREP.SULFATE_POLICY}),
+            ("retained_sulfate", {"retained_sulfate_charge_domain": PREP.SULFATE_CHARGE_DOMAIN}),
+            ("retained_sulfate", {"retained_sulfate_group_count": 0}),
+            ("retained_sulfate", {"retained_sulfate_groups": []}),
+            ("retained_dms", {"retained_dms_policy": PREP.DMS_POLICY,
+                              "retained_dms_charge_domain": PREP.DMS_CHARGE_DOMAIN,
+                              "retained_dms_group_count": 0,
+                              "retained_dms_groups": []}),
+            ("retained_dms", {"retained_dms_policy": PREP.DMS_POLICY}),
+            ("retained_dms", {"retained_dms_charge_domain": PREP.DMS_CHARGE_DOMAIN}),
+            ("retained_dms", {"retained_dms_group_count": 0}),
+            ("retained_dms", {"retained_dms_groups": []}),
+            ("fixed_ion", self._ion_block()),
+            ("fixed_ion", self._ion_block(ions=[])),
+            ("fixed_ion", {"fixed_ions": []}),
+            ("fixed_ion", {"fixed_ion_count": 0}),
+            ("fixed_ion", {"fixed_ion_policy": "zn-pdb-hetatm-v1"}),
+            ("fixed_ion", {"charge_domain": "native-gasteiger12-fixed-formal-ion-v1"}),
+            ("fixed_ion", {"ad4_compatible": False}),
+        ]
+        for label, extra in unrequested_under_peg:
+            with self.subTest(label=label, keys=sorted(extra)):
+                with self.assertRaisesRegex(ValueError, f"contains unrequested {label} receipt"):
+                    self._check({**base_peg, **extra}, retain_peg=True)
+
+        # Under --model-gol-oh alone, any retained_peg complete/empty/orphan field is rejected.
+        gol_zero = {
+            "options": "native pdb",
+            "retained_solvent_policy": PREP.SOLVENT_POLICY,
+            "retained_solvent_group_count": 0,
+            "retained_solvent_groups": [],
+            "modeled_gol_oh_policy": PREP.GOL_OH_POLICY,
+            "modeled_gol_oh_count": 0,
+            "modeled_gol_oh_hydrogens": [],
+        }
+        for extra in (
+            self._peg_one_rec(),
+            {"retained_peg_policy": PREP.PEG_POLICY, "retained_peg_group_count": 0, "retained_peg_groups": []},
+            {"retained_peg_policy": PREP.PEG_POLICY},
+            {"retained_peg_group_count": 0},
+            {"retained_peg_groups": []},
+        ):
+            payload = {**gol_zero, **{k: v for k, v in extra.items() if k != "options"}}
+            with self.subTest(peg_extra=sorted(extra)):
+                with self.assertRaisesRegex(ValueError, "contains unrequested retained_peg receipt"):
+                    self._check(payload, model_gol_oh=True)
+
+        # Under --retain-edo-gol + --retain-peg (without --model-gol-oh), modeled_gol_oh_* is rejected.
+        solv_peg_zero = {
+            **base_peg,
+            "retained_solvent_policy": PREP.SOLVENT_POLICY,
+            "retained_solvent_group_count": 0,
+            "retained_solvent_groups": [],
+        }
+        self._check(solv_peg_zero, retain_edo_gol=True, retain_peg=True)
+        for extra in (
+            {"modeled_gol_oh_policy": PREP.GOL_OH_POLICY, "modeled_gol_oh_count": 0, "modeled_gol_oh_hydrogens": []},
+            {"modeled_gol_oh_hydrogens": []},
+        ):
+            with self.assertRaisesRegex(ValueError, "contains unrequested modeled_gol_oh receipt"):
+                self._check({**solv_peg_zero, **extra}, retain_edo_gol=True, retain_peg=True)
+
+        # Actual enabled-zero under --allow-fixed-zinc / --allow-fixed-divalent-ions omits fixed_ion_* keys,
+        # whereas forged empty fixed_ions: [] or orphan fixed_ion_* keys under an active ion policy fail.
+        self._check(base_peg, retain_peg=True, allow_fixed_zinc=True)
+        self._check(base_peg, retain_peg=True, allow_fixed_divalent_ions=True)
+        with self.assertRaisesRegex(ValueError, "fixed ion selection is malformed"):
+            self._check({**base_peg, **self._ion_block(ions=[])}, retain_peg=True, allow_fixed_zinc=True)
+        for partial in (
+            {"fixed_ions": [self._ion_entry()]},
+            {"fixed_ion_count": 1},
+            {"fixed_ion_policy": "zn-pdb-hetatm-v1"},
+        ):
+            with self.subTest(partial=sorted(partial)):
+                with self.assertRaisesRegex(ValueError, "fixed ion selection is incomplete"):
+                    self._check({**base_peg, **partial}, retain_peg=True, allow_fixed_zinc=True)
+
+        # Cross-family collision between an enabled PEG group and an enabled fixed ion is rejected.
+        peg_one = self._peg_one_rec()
+        colliding_ion = self._ion_entry(seq=901, serial=9001, line=9010, out_serial=60)
+        with self.assertRaisesRegex(ValueError, "groups share output_serial"):
+            self._check(
+                {**peg_one, "options": peg_one["options"] + " fixed-ions=zn-pdb-hetatm-v1",
+                 **self._ion_block("zn-pdb-hetatm-v1", [colliding_ion])},
+                retain_peg=True, allow_fixed_zinc=True,
+            )
+
+    def test_modeled_gol_child_requires_explicit_identity_keys_while_allowing_null(self):
+        import copy
+        group = solvent_group("GOL")
+        group["source_hydrogens"] = [x for x in group["source_hydrogens"] if x["atom_name"] != "HO2"]
+        child = {
+            "model": None, "chain": "A", "residue_name": "GOL", "residue_seq": 401,
+            "insertion_code": None, "atom_name": "HO2", "parent_atom_name": "O2",
+            "parent_source_serial": 103, "parent_source_line": 203, "source_serial": None,
+            "hydrogen_source": "modeled", "output_serial": 17, "parent_output_serial": 13,
+            "position_angstrom": [1.0, 2.0, 3.0], "policy": PREP.GOL_OH_POLICY,
+        }
+        rec = {
+            "options": "native pdb retain-solvent=edo-gol-ccd-v1 solvent-hydrogens=observed-with-modeled-gol-oh-v1",
+            "retained_solvent_policy": PREP.SOLVENT_POLICY,
+            "retained_solvent_group_count": 1,
+            "retained_solvent_groups": [group],
+            "modeled_gol_oh_policy": PREP.GOL_OH_POLICY,
+            "modeled_gol_oh_count": 1,
+            "modeled_gol_oh_hydrogens": [child],
+        }
+        # Permitted null values when keys are present.
+        out = self._check(rec, model_gol_oh=True)
+        self.assertEqual(out["retained_solvent_hydrogen_provenance"], "mixed")
+
+        # Absent keys on modeled_gol_oh_hydrogens child row must fail, even when parent has null.
+        for missing_key in ("model", "chain", "residue_seq", "insertion_code"):
+            bad = copy.deepcopy(rec)
+            del bad["modeled_gol_oh_hydrogens"][0][missing_key]
+            with self.subTest(missing_key=missing_key):
+                with self.assertRaisesRegex(ValueError, "modeled GOL hydrogen identity is incomplete"):
+                    self._check(bad, model_gol_oh=True)
+
+        # Non-null model and insertion_code match when identical, and fail when mismatched with parent.
+        explicit = copy.deepcopy(rec)
+        explicit["retained_solvent_groups"][0].update(model=2, insertion_code="B")
+        explicit["modeled_gol_oh_hydrogens"][0].update(model=2, insertion_code="B")
+        self._check(explicit, model_gol_oh=True)
+        mismatch = copy.deepcopy(explicit)
+        mismatch["modeled_gol_oh_hydrogens"][0]["insertion_code"] = None
+        with self.assertRaisesRegex(ValueError, "modeled GOL hydrogen has no unique group"):
+            self._check(mismatch, model_gol_oh=True)
+
+    def test_real_7uxs_combined_ho2_two_phosphorus_mixed_provenance_and_explicit_zeros(self):
+        gol_b = {
+            "model": None, "chain": "B", "residue_name": "GOL", "residue_seq": 502, "insertion_code": None,
+            "atom_names": ["C1", "O1", "C2", "O2", "C3", "O3"],
+            "source_serials": [6210, 6211, 6212, 6213, 6214, 6215],
+            "source_lines": [6213, 6214, 6215, 6216, 6217, 6218],
+            "output_serials": [3830, 3831, 3832, 3833, 3834, 3835, 3836, 3837, 3838],
+            "hydrogen_source": "observed-source",
+            "source_hydrogens": [
+                {"atom_name": "H11", "parent_atom_name": "C1", "source_serial": 6216, "source_line": 6219, "source_ordinal": 6216, "source_formal_charge": None, "output_identity": "merged-into-parent", "output_serial": None, "merged_parent_output_serial": 3830, "transferred_charge_e": 0.059207},
+                {"atom_name": "H12", "parent_atom_name": "C1", "source_serial": 6217, "source_line": 6220, "source_ordinal": 6217, "source_formal_charge": None, "output_identity": "merged-into-parent", "output_serial": None, "merged_parent_output_serial": 3830, "transferred_charge_e": 0.059207},
+                {"atom_name": "HO1", "parent_atom_name": "O1", "source_serial": 6218, "source_line": 6221, "source_ordinal": 6218, "source_formal_charge": None, "output_identity": "retained", "output_serial": 3836, "merged_parent_output_serial": None, "transferred_charge_e": None},
+                {"atom_name": "H2", "parent_atom_name": "C2", "source_serial": 6219, "source_line": 6222, "source_ordinal": 6219, "source_formal_charge": None, "output_identity": "merged-into-parent", "output_serial": None, "merged_parent_output_serial": 3832, "transferred_charge_e": 0.064947},
+                {"atom_name": "HO2", "parent_atom_name": "O2", "source_serial": 6220, "source_line": 6223, "source_ordinal": 6220, "source_formal_charge": None, "output_identity": "retained", "output_serial": 3837, "merged_parent_output_serial": None, "transferred_charge_e": None},
+                {"atom_name": "H31", "parent_atom_name": "C3", "source_serial": 6221, "source_line": 6224, "source_ordinal": 6221, "source_formal_charge": None, "output_identity": "merged-into-parent", "output_serial": None, "merged_parent_output_serial": 3834, "transferred_charge_e": 0.059207},
+                {"atom_name": "H32", "parent_atom_name": "C3", "source_serial": 6222, "source_line": 6225, "source_ordinal": 6222, "source_formal_charge": None, "output_identity": "merged-into-parent", "output_serial": None, "merged_parent_output_serial": 3834, "transferred_charge_e": 0.059207},
+                {"atom_name": "HO3", "parent_atom_name": "O3", "source_serial": 6223, "source_line": 6226, "source_ordinal": 6223, "source_formal_charge": None, "output_identity": "retained", "output_serial": 3838, "merged_parent_output_serial": None, "transferred_charge_e": None},
+            ],
+        }
+        gol_a = {
+            "model": None, "chain": "A", "residue_name": "GOL", "residue_seq": 502, "insertion_code": None,
+            "atom_names": ["C1", "O1", "C2", "O2", "C3", "O3"],
+            "source_serials": [6229, 6230, 6231, 6232, 6233, 6234],
+            "source_lines": [6232, 6233, 6234, 6235, 6236, 6237],
+            "output_serials": [3839, 3840, 3841, 3842, 3843, 3844, 3845, 3846, 3847],
+            "hydrogen_source": "observed-source",
+            "source_hydrogens": [
+                {"atom_name": "H11", "parent_atom_name": "C1", "source_serial": 6235, "source_line": 6238, "source_ordinal": 6235, "source_formal_charge": None, "output_identity": "merged-into-parent", "output_serial": None, "merged_parent_output_serial": 3839, "transferred_charge_e": 0.059207},
+                {"atom_name": "H12", "parent_atom_name": "C1", "source_serial": 6236, "source_line": 6239, "source_ordinal": 6236, "source_formal_charge": None, "output_identity": "merged-into-parent", "output_serial": None, "merged_parent_output_serial": 3839, "transferred_charge_e": 0.059207},
+                {"atom_name": "HO1", "parent_atom_name": "O1", "source_serial": 6237, "source_line": 6240, "source_ordinal": 6237, "source_formal_charge": None, "output_identity": "retained", "output_serial": 3845, "merged_parent_output_serial": None, "transferred_charge_e": None},
+                {"atom_name": "H2", "parent_atom_name": "C2", "source_serial": 6238, "source_line": 6241, "source_ordinal": 6238, "source_formal_charge": None, "output_identity": "merged-into-parent", "output_serial": None, "merged_parent_output_serial": 3841, "transferred_charge_e": 0.064947},
+                {"atom_name": "H31", "parent_atom_name": "C3", "source_serial": 6239, "source_line": 6242, "source_ordinal": 6239, "source_formal_charge": None, "output_identity": "merged-into-parent", "output_serial": None, "merged_parent_output_serial": 3843, "transferred_charge_e": 0.059207},
+                {"atom_name": "H32", "parent_atom_name": "C3", "source_serial": 6240, "source_line": 6243, "source_ordinal": 6240, "source_formal_charge": None, "output_identity": "merged-into-parent", "output_serial": None, "merged_parent_output_serial": 3843, "transferred_charge_e": 0.059207},
+                {"atom_name": "HO3", "parent_atom_name": "O3", "source_serial": 6241, "source_line": 6244, "source_ordinal": 6241, "source_formal_charge": None, "output_identity": "retained", "output_serial": 3847, "merged_parent_output_serial": None, "transferred_charge_e": None},
+            ],
+        }
+        rec = {
+            "options": (
+                "native pdb gasteiger12-v1 chains=all his=hie termini=neutral-n scoring=vina "
+                "disulfides=infer retain-solvent=edo-gol-ccd-v1 "
+                "solvent-hydrogens=observed-with-modeled-gol-oh-v1 retain-sulfate=so4-ccd-v1"
+            ),
+            "dropped_hetero_count": 0,
+            "omitted_incomplete_residues": [],
+            "retained_solvent_policy": "edo-gol-ccd-v1",
+            "retained_solvent_group_count": 2,
+            "retained_solvent_groups": [gol_b, gol_a],
+            "modeled_gol_oh_policy": "gol-missing-oh-modeled-v1",
+            "modeled_gol_oh_count": 1,
+            "modeled_gol_oh_hydrogens": [{
+                "model": None, "chain": "A", "residue_name": "GOL", "residue_seq": 502,
+                "insertion_code": None, "atom_name": "HO2", "parent_atom_name": "O2",
+                "parent_source_serial": 6232, "parent_source_line": 6235, "source_serial": None,
+                "hydrogen_source": "modeled", "output_serial": 3846, "parent_output_serial": 3842,
+                "position_angstrom": [-2.479, 48.475, -20.566], "policy": "gol-missing-oh-modeled-v1",
+            }],
+            "retained_peg_policy": "peg-ccd-v1",
+            "retained_peg_group_count": 0,
+            "retained_peg_groups": [],
+            "retained_sulfate_policy": "so4-ccd-v1",
+            "retained_sulfate_charge_domain": "native-gasteiger12-sulfate-approx-v1",
+            "retained_sulfate_group_count": 1,
+            "retained_sulfate_groups": [{
+                "model": None, "chain": "B", "residue_name": "SO4", "residue_seq": 503,
+                "insertion_code": None, "policy": "so4-ccd-v1",
+                "charge_domain": "native-gasteiger12-sulfate-approx-v1",
+                "atom_names": ["S", "O1", "O2", "O3", "O4"],
+                "source_serials": [6224, 6225, 6226, 6227, 6228],
+                "source_lines": [6227, 6228, 6229, 6230, 6231],
+                "source_ordinals": [6224, 6225, 6226, 6227, 6228],
+                "source_formal_charges": [None, None, None, -1, -1],
+                "formal_charges": [0, 0, 0, -1, -1],
+                "partial_charges_e": [0.013221, -0.503305, -0.503305, -0.503305, -0.503305],
+                "formal_total_e": -2, "partial_total_e": -2.0,
+                "output_serials": [3848, 3849, 3850, 3851, 3852],
+            }],
+            "retained_dms_policy": "dms-ccd-v1",
+            "retained_dms_charge_domain": "native-gasteiger12-dms-approx-v1",
+            "retained_dms_group_count": 0,
+            "retained_dms_groups": [],
+        }
+        lig = {
+            "options": (
+                "native 3d sdf v2000 scoring=vina hydrogens=keep "
+                "stereo=native-stereo-v2000-observed-carbon-parity-3d-v1 validation=monocycle-proof-v1 "
+                "phosphorus-stereo=native-stereo-v2000-observed-carbon-and-neutral-oxo-pv-parity-3d-v1"
+            ),
+            "atom_count": 42,
+            "stereo_policy": STEREO_POLICY,
+            "stereo_coordinates": STEREO_COORDS,
+            "observed_parity_source_atoms": [8, 9, 10, 11, 13, 14, 15, 16],
+            "phosphorus_stereo_policy": "native-stereo-v2000-observed-carbon-and-neutral-oxo-pv-parity-3d-v1",
+            "observed_phosphorus_centers": [
+                {"source_center": 34, "source_ordered_neighbors": [22, 26, 27, 28],
+                 "source_terminal_oxo": 26, "source_hydroxyl_oxygen": 27, "source_hydroxyl_hydrogen": 55,
+                 "source_bridging_oxygens": [22, 28], "source_parity": 2, "parity": "Ccw",
+                 "prepared_center_index": 33, "prepared_ordered_neighbor_indices": [21, 25, 26, 27]},
+                {"source_center": 35, "source_ordered_neighbors": [28, 29, 30, 31],
+                 "source_terminal_oxo": 29, "source_hydroxyl_oxygen": 30, "source_hydroxyl_hydrogen": 56,
+                 "source_bridging_oxygens": [28, 31], "source_parity": 2, "parity": "Ccw",
+                 "prepared_center_index": 34, "prepared_ordered_neighbor_indices": [27, 28, 29, 30]},
+            ],
+        }
+        out = self._check(
+            rec, lig,
+            infer_disulfides=True, allow_fixed_divalent_ions=True,
+            observed_v2000_carbon_stereo=True, observed_v2000_phosphorus_stereo=True,
+            retain_edo_gol=True, retain_sulfate=True, retain_dms=True,
+            model_gol_oh=True, retain_peg=True,
+        )
+        self.assertEqual(out["retained_solvent_hydrogen_provenance"], "mixed")
+        self.assertEqual(out["modeled_gol_oh_count"], 1)
+        self.assertEqual(out["modeled_gol_oh_hydrogens"][0]["atom_name"], "HO2")
+        self.assertEqual(out["retained_peg_group_count"], 0)
+        self.assertEqual(out["retained_dms_group_count"], 0)
+        self.assertEqual(out["retained_dms_hydrogen_provenance"], "none")
+        self.assertEqual([c["source_center"] for c in out["ligand_observed_phosphorus_centers"]], [34, 35])
 
 
 if __name__ == "__main__":

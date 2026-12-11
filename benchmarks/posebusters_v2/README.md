@@ -81,6 +81,20 @@ and `--allow-fixed-divalent-ions` (`hetero=fixed-divalent-pdb`, Zn/Mg/Ca/Mn,
 CLI #227) are native-only and mutually exclusive; the builder scores with
 Vina, matching the CLI's Vina/Vinardo-only restriction. A binary lacking the
 requested switch fails the run before any target.
+`--model-gol-oh` and `--retain-peg` are independent native-only opt-ins,
+both off by default. The former requests retention of eligible complete EDO/GOL
+and modeling of exactly one otherwise missing GOL OH; the latter requests PEG
+retention. The harness records distinct versioned policy segments and forwards
+only requested switches to the receptor and joined commands. Each requested option
+requires its versioned native report, including an explicit zero count and empty
+list when absent (whereas fixed-ion fields are omitted by the CLI when zero ions
+are retained); unrequested selection fields and unrequested, duplicate or
+conflicting option provenance tokens (including opposite fixed-ion policies) are
+rejected on the composed gate. GOL modeled OH rows require explicit
+`model`/`chain`/`residue_seq`/`insertion_code` keys and are checked against the seven observed
+hydrogens and their group identities; PEG groups require the CCD heavy atoms and
+either modeled hydrogens or the complete observed set. The receipt validates
+reported identities and finite coordinates, not the scientific placement itself.
 `--observed-v2000-carbon-stereo` (ligand) and `--retain-edo-gol` (complete
 neutral unlinked EDO/GOL kept as fixed receptor atoms, never omitted) are
 independent native-only opt-ins; each adds a policy-name segment and, per
@@ -165,3 +179,10 @@ including failures with their `failure_stage`, stays in the denominator.
 Scope: one benchmark, no additional cohort, no benchmark runs or large
 data commits in this PR. Existing search policy handoff #190 remains
 responsible for algorithm implementation.
+
+Native preparation also accepts the independent ligand opt-in
+`--observed-v2000-phosphorus-stereo`. It requires CLI support and records the
+native phosphorus policy and source/prepared atom-map receipts, including an
+explicit empty list when no phosphorus centers were admitted. It can be
+combined with the carbon stereo and receptor options; diagnostics replay the
+same resolved ligand policy.
