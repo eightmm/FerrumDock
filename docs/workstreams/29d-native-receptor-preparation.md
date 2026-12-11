@@ -61,3 +61,39 @@ fail-closed unknown state, no silent fallback. Receptor input from
 apo/holo separately; no use of target ligand/holo side chain to repair
 apo for evaluation. Verify prepared-only regression, source-independent
 export where supported and #55 atom mapping. G owns native promotion.
+
+## D05: Severe undeclared heavy-atom contact check
+`native_receptor::geometry::find_severe_undeclared_contact` (and the error
+form `validate_no_severe_undeclared_contact`) is an explicit, read-only
+library check on an existing receptor-role `PreparedMolecule`. Preparation,
+`fdmol`/PDBQT bytes, options, cache keys, CLI and report schemas are
+unchanged; nothing calls it implicitly. Native exact PB2 7WKL had a standard
+Lys NZ and Asp OD2 at 1.3815 A with no declared bond and still prepared.
+
+Scope: protein `ATOM` records whose element is `C`/`N`/`O`/`S`. A pair is
+reported when `distance <= r(a) + r(b) + 0.20 A` (inclusive; Cordero 2008
+single-bond radii, DOI 10.1039/B801115J, with the existing receptor bond
+tolerance) and `b` is not within three bonds of `a`. Bond distance is derived
+here by a bounded breadth-first search over `PreparedMolecule::bonds` across
+all physical atoms, so `HETATM` atoms can be path intermediates; the cached
+`bonded_exclusions` is neither trusted nor repaired, and no bond is inferred.
+No by-residue or by-name exception exists. `HETATM` records, explicit
+metals/cofactors/solvent and hydrogens are never distance candidates, and
+coordinates are never written.
+
+Decision conditions: a non-receptor role; a bond that is out of range,
+self-referential or a duplicate undirected pair; more than
+`MAX_SEVERE_CONTACT_BONDS` bonds or `MAX_RECEPTOR_ATOMS` atoms; a non-finite or
+`|coordinate| > 1e6 A` position on any atom; or an aggregate of more than 16
+million candidate-pair visits plus graph-node expansions fail with the existing
+`NativeReceptorError` (`Policy`, `Chemistry`, `Geometry`, `Limit`) instead of
+clearing. Candidates are binned on a hash grid whose cell width is the largest
+cutoff plus 1e-6 A, absorbing FP64 rounding at cell boundaries while the actual
+cutoff stays unchanged, so no O(N^2) pair list is built. With several
+violations the one with the lowest `(atom_a, atom_b)` prepared index is
+returned with serials, distance and limit.
+
+`Ok(None)` or `Ok(())` only states that this severe geometry subset was not
+observed. It is not a clashscore, strength estimate, evidence of true covalency
+or full all-atom validation (distinct: DOI 10.1002/pro.3330), and no data from
+either publication is imported.

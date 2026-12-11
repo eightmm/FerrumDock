@@ -1509,6 +1509,18 @@ pub(crate) fn plausible_receptor_bond(a: Element, b: Element, bond: &Bond, lengt
         .is_some_and(|ideal| (length - ideal).abs() <= MOBILE_RECEPTOR_BOND_TOLERANCE_ANGSTROM)
 }
 
+/// Inclusive upper bound of the conservative single-bond covalent range.
+pub(crate) fn single_bond_covalent_range(a: Element, b: Element) -> f64 {
+    let single = Bond {
+        atom_a: 0,
+        atom_b: 1,
+        order: BondOrder::Single,
+        aromatic: false,
+        rotatable: false,
+    };
+    covalent_bond_length(a, b, &single) + MOBILE_RECEPTOR_BOND_TOLERANCE_ANGSTROM
+}
+
 pub(crate) fn bond_angle_degrees(
     coords: &[Vec3],
     center: usize,

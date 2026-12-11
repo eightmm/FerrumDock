@@ -2,12 +2,19 @@
 //! receptor preparation (`fd_chem::native_receptor`).
 
 use fd_chem::gateway::PdbModelSelection;
+use fd_chem::molecule::{Bond, BondOrder, MoleculeRole};
 use fd_chem::native_ligand::NativeProfile;
+use fd_chem::native_receptor::geometry::{
+    find_severe_undeclared_contact, validate_no_severe_undeclared_contact, SevereContact,
+    MAX_SEVERE_CONTACT_BONDS,
+};
 use fd_chem::native_receptor::{
     prepare_mmcif_receptor, prepare_pdb_receptor, AltlocPolicy, DisulfidePolicy, HeteroPolicy,
     HistidineState, NativeReceptorError, NativeReceptorOptions, TerminiPolicy,
 };
-use fd_chem::{load_prepared_molecule, HydrogenPolicy};
+use fd_chem::{
+    load_prepared_molecule, BondSource, Element, HydrogenPolicy, PreparedMolecule, RecordKind,
+};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
@@ -547,4 +554,300 @@ ATOM      6  CB  ALA A   1       1.950  -0.750   1.250  1.00 10.00           C
         Err(NativeReceptorError::Policy(_))
     ));
     assert_eq!(DisulfidePolicy::default(), DisulfidePolicy::DeclaredSsbond);
+}
+
+fn severe_fixture() -> PreparedMolecule {
+    prepare_pdb_receptor(twenty_residue_pdb().as_bytes(), &Default::default())
+        .expect("fixture prepares")
+        .prepared
+}
+
+fn find(mol: &PreparedMolecule, chain: char, resseq: i32, name: &str) -> usize {
+    let key = format!("{chain}{resseq:>4}");
+    mol.atoms
+        .iter()
+        .position(|a| a.raw.atom_name.trim() == name && a.raw.raw_record[21..26] == key)
+        .unwrap_or_else(|| panic!("{name} {key}"))
+}
+
+fn put(mol: &mut PreparedMolecule, i: usize, at: [f64; 3]) {
+    let p = &mut mol.atoms[i].raw.position_angstrom;
+    (p.x, p.y, p.z) = (at[0], at[1], at[2]);
+}
+
+/// Isolate `a` and `b` at `distance` along x, far from every fixture atom.
+fn isolate_pair(mol: &mut PreparedMolecule, a: usize, b: usize, distance: f64) {
+    isolate_pair_at(mol, a, b, distance, 500.0);
+}
+
+fn isolate_pair_at(mol: &mut PreparedMolecule, a: usize, b: usize, distance: f64, y: f64) {
+    put(mol, a, [0.0, y, 500.0]);
+    put(mol, b, [distance, y, 500.0]);
+}
+
+fn lys_asp(mol: &PreparedMolecule) -> (usize, usize) {
+    // Standard Lys NZ and Asp OD2 with no declared bond, as in native PB2 7WKL.
+    (find(mol, 'A', 15, "NZ"), find(mol, 'A', 13, "OD2"))
+}
+
+#[test]
+fn severe_contact_reports_unbonded_n_o_at_exact_range_edge() {
+    let mut mol = severe_fixture();
+    assert_eq!(find_severe_undeclared_contact(&mol), Ok(None));
+    let (nz, od2) = lys_asp(&mol);
+    isolate_pair(&mut mol, nz, od2, 1.3815);
+    let hit = find_severe_undeclared_contact(&mol).unwrap().unwrap();
+    let (a, b) = (nz.min(od2), nz.max(od2));
+    assert_eq!((hit.atom_a, hit.atom_b), (a, b));
+    assert_eq!(
+        (hit.serial_a, hit.serial_b),
+        (mol.atoms[a].raw.serial, mol.atoms[b].raw.serial)
+    );
+    assert_eq!(hit.distance_angstrom, 1.3815);
+    // Cordero N 0.71 + O 0.66 + 0.20 tolerance.
+    assert!((hit.limit_angstrom - 1.57).abs() < 1e-12);
+    let message = validate_no_severe_undeclared_contact(&mol)
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains(&format!("serial {}-{}", hit.serial_a, hit.serial_b)));
+    assert!(matches!(
+        validate_no_severe_undeclared_contact(&mol),
+        Err(NativeReceptorError::Geometry(_))
+    ));
+
+    // Inclusive at the limit, clear one ulp beyond; C-C uses its own limit.
+    isolate_pair(&mut mol, nz, od2, hit.limit_angstrom);
+    assert!(find_severe_undeclared_contact(&mol).unwrap().is_some());
+    let beyond = f64::from_bits(hit.limit_angstrom.to_bits() + 1);
+    isolate_pair(&mut mol, nz, od2, beyond);
+    assert_eq!(find_severe_undeclared_contact(&mol), Ok(None));
+    let (ca, cb) = (find(&mol, 'A', 3, "CG1"), find(&mol, 'A', 4, "CD1"));
+    isolate_pair_at(&mut mol, ca, cb, 1.72 - 1e-9, 700.0);
+    assert!(find_severe_undeclared_contact(&mol).unwrap().is_some());
+    isolate_pair_at(&mut mol, ca, cb, 3.4, 700.0);
+    assert_eq!(find_severe_undeclared_contact(&mol), Ok(None));
+}
+
+#[test]
+fn severe_contact_honors_declared_peptide_and_disulfide_bonds() {
+    let mol = severe_fixture();
+    let (c, n) = (find(&mol, 'A', 1, "C"), find(&mol, 'A', 2, "N"));
+    let (sa, sb) = (find(&mol, 'A', 9, "SG"), find(&mol, 'B', 1, "SG"));
+    let dist = |i: usize, j: usize| {
+        (mol.atoms[i].raw.position_angstrom - mol.atoms[j].raw.position_angstrom).norm()
+    };
+    assert!(dist(c, n) < 1.67 && dist(sa, sb) < 2.30);
+    assert_eq!(find_severe_undeclared_contact(&mol), Ok(None));
+    for (x, y, serials) in [(c, n, (c, n)), (sa, sb, (sa, sb))] {
+        let mut stripped = mol.clone();
+        let key = (x.min(y), x.max(y));
+        stripped
+            .bonds
+            .retain(|b| (b.atom_a.min(b.atom_b), b.atom_a.max(b.atom_b)) != key);
+        // The cached exclusions still list the pair: the graph is authoritative.
+        assert!(stripped.bonded_exclusions.contains_key(&key));
+        let hit = find_severe_undeclared_contact(&stripped).unwrap().unwrap();
+        assert_eq!((hit.atom_a, hit.atom_b), key);
+        assert_eq!(hit.serial_a, mol.atoms[serials.0].raw.serial);
+    }
+}
+
+#[test]
+fn severe_contact_first_violation_is_lowest_prepared_identity() {
+    let mut mol = severe_fixture();
+    let first = find(&mol, 'A', 1, "N");
+    let lower = find(&mol, 'A', 13, "OD2");
+    let higher = find(&mol, 'A', 15, "NZ");
+    assert!(first < lower && lower < higher);
+    // The negative-x cell is visited first, despite holding the higher index.
+    put(&mut mol, first, [0.0, 500.0, 500.0]);
+    put(&mut mol, lower, [1.4, 500.0, 500.0]);
+    put(&mut mol, higher, [-1.4, 500.0, 500.0]);
+    let hit: SevereContact = find_severe_undeclared_contact(&mol).unwrap().unwrap();
+    assert_eq!((hit.atom_a, hit.atom_b), (first, lower));
+}
+
+#[test]
+fn severe_contact_ignores_hetero_records_and_metals() {
+    let mut mol = severe_fixture();
+    let (nz, od2) = lys_asp(&mol);
+    isolate_pair(&mut mol, nz, od2, 1.0);
+    assert!(find_severe_undeclared_contact(&mol).unwrap().is_some());
+    let mut hetero = mol.clone();
+    hetero.atoms[od2].raw.record_kind = RecordKind::Hetatm;
+    assert_eq!(find_severe_undeclared_contact(&hetero), Ok(None));
+    hetero.atoms[od2].element = Element::Zn;
+    assert_eq!(find_severe_undeclared_contact(&hetero), Ok(None));
+    // A metal outside the C/N/O/S initial domain is not a candidate either.
+    mol.atoms[od2].element = Element::Zn;
+    assert_eq!(find_severe_undeclared_contact(&mol), Ok(None));
+}
+
+#[test]
+fn severe_contact_rejects_unknown_connectivity_even_when_clear() {
+    let base = severe_fixture();
+    assert_eq!(find_severe_undeclared_contact(&base), Ok(None));
+    for empty in [false, true] {
+        let mut mol = base.clone();
+        mol.provenance.bond_source = BondSource::Unknown;
+        if empty {
+            mol.bonds.clear();
+            // Keep all candidates farther apart than the largest cutoff.
+            for (i, atom) in mol.atoms.iter_mut().enumerate() {
+                atom.raw.position_angstrom = fd_core::Vec3::new(i as f64 * 3.0, 0.0, 0.0);
+            }
+        }
+        assert!(matches!(
+            find_severe_undeclared_contact(&mol),
+            Err(NativeReceptorError::Policy(_))
+        ));
+    }
+}
+
+#[test]
+fn severe_contact_rejects_unsupported_role_graph_and_geometry() {
+    let base = severe_fixture();
+    let mut ligand = base.clone();
+    ligand.provenance.role = MoleculeRole::Ligand;
+    assert!(matches!(
+        find_severe_undeclared_contact(&ligand),
+        Err(NativeReceptorError::Policy(_))
+    ));
+    let mut bad = base.clone();
+    bad.bonds[0].atom_b = bad.atoms.len();
+    assert!(matches!(
+        find_severe_undeclared_contact(&bad),
+        Err(NativeReceptorError::Chemistry(_))
+    ));
+    let mut dup = base.clone();
+    let first = dup.bonds[0];
+    dup.bonds.push(Bond {
+        atom_a: first.atom_b,
+        atom_b: first.atom_a,
+        ..first
+    });
+    assert!(matches!(
+        find_severe_undeclared_contact(&dup),
+        Err(NativeReceptorError::Chemistry(_))
+    ));
+    let mut slot = base.clone();
+    slot.bonds[0].atom_a = slot.bonds[0].atom_b;
+    assert!(matches!(
+        find_severe_undeclared_contact(&slot),
+        Err(NativeReceptorError::Chemistry(_))
+    ));
+    let mut many = base.clone();
+    many.bonds
+        .resize(MAX_SEVERE_CONTACT_BONDS + 1, many.bonds[0]);
+    assert!(matches!(
+        find_severe_undeclared_contact(&many),
+        Err(NativeReceptorError::Limit(_))
+    ));
+    for bad_value in [f64::NAN, f64::INFINITY, 2.0e6] {
+        // Even a HETATM atom must have usable coordinates: no false clear.
+        let mut bad = base.clone();
+        let i = find(&bad, 'A', 13, "OD2");
+        bad.atoms[i].raw.record_kind = RecordKind::Hetatm;
+        put(&mut bad, i, [bad_value, 0.0, 0.0]);
+        assert!(matches!(
+            find_severe_undeclared_contact(&bad),
+            Err(NativeReceptorError::Geometry(_))
+        ));
+    }
+    let mut big = base.clone();
+    let atom = big.atoms[0].clone();
+    big.atoms
+        .resize(fd_chem::native_receptor::MAX_RECEPTOR_ATOMS + 1, atom);
+    assert!(matches!(
+        find_severe_undeclared_contact(&big),
+        Err(NativeReceptorError::Limit(_))
+    ));
+}
+
+/// Cutoff for an S-S pair, taken from the reported contact limit.
+fn sulfur_pair(mol: &mut PreparedMolecule) -> (usize, usize, f64) {
+    let (a, b) = lys_asp(mol);
+    mol.atoms[a].element = Element::S;
+    mol.atoms[b].element = Element::S;
+    isolate_pair(mol, a, b, 2.0);
+    let hit = find_severe_undeclared_contact(mol).unwrap().unwrap();
+    assert!((hit.limit_angstrom - 2.30).abs() < 1e-12);
+    (a, b, hit.limit_angstrom)
+}
+
+#[test]
+fn severe_contact_cell_boundary_is_inclusive_and_exact() {
+    let mut mol = severe_fixture();
+    let (a, b, limit) = sulfur_pair(&mut mol);
+    // Straddle two cell boundaries: -1e-17 floors to -1, the cutoff lands in cell 1.
+    for (x0, x1, expect) in [
+        (-1e-17, limit, true),
+        (-1e-17, 2.3000000000000003, limit >= 2.3000000000000003),
+        (0.0, f64::from_bits(limit.to_bits() + 1), false),
+    ] {
+        put(&mut mol, a, [x0, 500.0, 500.0]);
+        put(&mut mol, b, [x1, 500.0, 500.0]);
+        assert_eq!(
+            find_severe_undeclared_contact(&mol).unwrap().is_some(),
+            expect,
+            "{x0} {x1}"
+        );
+    }
+}
+
+/// Append an isolated `HETATM` link atom far from the fixture.
+fn add_link(mol: &mut PreparedMolecule, slot: usize) -> usize {
+    let mut atom = mol.atoms[0].clone();
+    atom.raw.record_kind = RecordKind::Hetatm;
+    atom.element = Element::Zn;
+    atom.raw.position_angstrom = fd_core::Vec3::new(0.0, 900.0, 40.0 * slot as f64);
+    mol.atoms.push(atom);
+    mol.atoms.len() - 1
+}
+
+fn link(mol: &mut PreparedMolecule, a: usize, b: usize) {
+    mol.bonds.push(Bond {
+        atom_a: a,
+        atom_b: b,
+        order: BondOrder::Single,
+        aromatic: false,
+        rotatable: false,
+    });
+}
+
+#[test]
+fn severe_contact_uses_graph_depth_not_cached_exclusions() {
+    let base = severe_fixture();
+    let (nz, od2) = lys_asp(&base);
+    let key = (nz.min(od2), nz.max(od2));
+
+    // A forged cache entry cannot hide a pair that has no bond path.
+    let mut forged = base.clone();
+    isolate_pair(&mut forged, nz, od2, 1.4);
+    forged.bonded_exclusions.insert(key, 1);
+    assert!(find_severe_undeclared_contact(&forged).unwrap().is_some());
+
+    // Genuine paths through HETATM intermediates exclude the pair with an
+    // empty cache; a fourth bond does not, even with a stale cache entry.
+    for (edges, excluded) in [(2, true), (3, true), (4, false)] {
+        let mut mol = base.clone();
+        isolate_pair(&mut mol, nz, od2, 1.4);
+        mol.bonded_exclusions.remove(&key);
+        let mut prev = nz;
+        for slot in 1..edges {
+            let h = add_link(&mut mol, slot);
+            link(&mut mol, prev, h);
+            prev = h;
+        }
+        link(&mut mol, prev, od2);
+        assert_eq!(
+            find_severe_undeclared_contact(&mol).unwrap().is_none(),
+            excluded,
+            "{edges} edges"
+        );
+        if !excluded {
+            mol.bonded_exclusions.insert(key, 3);
+            assert!(find_severe_undeclared_contact(&mol).unwrap().is_some());
+        }
+    }
 }
