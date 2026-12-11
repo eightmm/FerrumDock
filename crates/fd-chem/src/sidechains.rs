@@ -103,6 +103,63 @@ pub fn sidechain_strain_pairs(
     Ok(pairs)
 }
 
+/// Single-chi residues joint refinement can move.
+const JOINT_RESIDUES: [&str; 4] = ["SER", "CYS", "THR", "VAL"];
+
+/// An exact mobile CYS/SER/THR/VAL side chain. Motion is the shared SC-0
+/// CA-CB rotation applied to the complete prepared graph, hydrogens included.
+pub struct SingleChiGroup {
+    residue: Residue,
+    label: String,
+}
+impl SingleChiGroup {
+    /// Raw PDB residue label (name, chain, number, insertion code).
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+    pub fn residue_name(&self) -> &str {
+        &self.residue.name
+    }
+    /// Prepared indices of the N, CA, CB and gamma atoms defining chi.
+    pub fn chi_atoms(&self) -> [usize; 4] {
+        self.residue.chis[0].quad
+    }
+    /// Every atom the CA-CB rotation moves (heavy and hydrogen), ascending.
+    pub fn moving_atoms(&self) -> &[usize] {
+        &self.residue.chis[0].moving
+    }
+    pub fn chi(&self, xyz: &[Vec3]) -> Result<f64, String> {
+        self.residue.chis[0].value(xyz)
+    }
+    /// Rotate the moving atoms of `xyz` so chi equals `target` radians.
+    pub fn rotate(&self, xyz: &mut [Vec3], target: f64) -> Result<(), String> {
+        self.residue.chis[0].rotate(xyz, target)
+    }
+    /// Metal-contact and covalent bond/angle checks for the rotated `xyz`.
+    pub fn verify(&self, mol: &PreparedMolecule, xyz: &[Vec3]) -> Result<(), String> {
+        residues::verify(mol, xyz, &self.residue)
+    }
+}
+
+/// Eligible groups for explicitly declared mobile atoms (prepared indices), in
+/// chain/number/insertion order. The declaration must equal the atoms moved by
+/// each residue's CA-CB cut; ambiguous, incomplete, cross-linked, metal-near or
+/// unsupported residues are rejected.
+pub fn single_chi_groups(
+    mol: &PreparedMolecule,
+    declared: &BTreeSet<usize>,
+) -> Result<Vec<SingleChiGroup>, String> {
+    let xyz: Vec<_> = mol.atoms.iter().map(|a| a.raw.position_angstrom).collect();
+    Ok(residues::declared(mol, &xyz, declared, &JOINT_RESIDUES)?
+        .into_iter()
+        .map(|residue| SingleChiGroup {
+            label: ensemble::residue_label(&mol.atoms[residue.members[0]].raw.raw_record)
+                .to_owned(),
+            residue,
+        })
+        .collect())
+}
+
 pub fn load_sidechain_receptor(path: &Path) -> Result<PreparedSnapshot, PrepareError> {
     let parent = path
         .parent()
@@ -549,3 +606,56 @@ pub fn generate(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod joint_tests {
+    use super::*;
+
+    const MINI: &str = include_str!("../../../fixtures/mini_receptor.pdbqt");
+    const MANIFEST: &str = include_str!("../../../fixtures/mini_receptor.fdmol");
+
+    fn mini(pdbqt: &str) -> PreparedMolecule {
+        let manifest: Vec<_> = MANIFEST
+            .lines()
+            .filter(|l| !l.starts_with("input_sha256 "))
+            .collect();
+        crate::prepare_molecule(&(manifest.join("\n") + "\n"), pdbqt).unwrap()
+    }
+
+    #[test]
+    fn verify_rejects_a_rotation_that_reaches_a_metal() {
+        let mol = mini(MINI);
+        let declared: BTreeSet<usize> = [107, 108].map(|s| mol.serial_to_index[&s]).into();
+        let group = &single_chi_groups(&mol, &declared).unwrap()[0];
+        let mut xyz: Vec<_> = mol.atoms.iter().map(|a| a.raw.position_angstrom).collect();
+        let (og, zn) = (mol.serial_to_index[&107], mol.serial_to_index[&200]);
+        assert_eq!(group.moving_atoms(), [og, og + 1]);
+        let before = xyz[og];
+        group.verify(&mol, &xyz).unwrap();
+        // Put a zinc just beyond where the half-turned OG lands: farther than
+        // 3 Å from the input OG (eligible) but within 3 Å of the rotated OG.
+        let chi = group.chi(&xyz).unwrap();
+        group.rotate(&mut xyz, chi + PI).unwrap();
+        let landed = xyz[og];
+        let outward = (landed - before).try_normalize(1e-9).unwrap();
+        let metal = landed + outward * 0.4;
+        assert!((metal - before).norm() > 3.0 && (metal - landed).norm() < 3.0);
+        let old = format!("{:8.3}{:8.3}{:8.3}", 9.9, 1.5, 0.0);
+        let moved = MINI.replace(
+            &old,
+            &format!("{:8.3}{:8.3}{:8.3}", metal.x, metal.y, metal.z),
+        );
+        assert_ne!(moved, MINI);
+        let mol = mini(&moved);
+        let group = &single_chi_groups(&mol, &declared).unwrap()[0];
+        let mut xyz: Vec<_> = mol.atoms.iter().map(|a| a.raw.position_angstrom).collect();
+        assert_eq!(zn, mol.serial_to_index[&200]);
+        group.verify(&mol, &xyz).unwrap();
+        group.rotate(&mut xyz, chi + PI).unwrap();
+        let reason = group.verify(&mol, &xyz).unwrap_err();
+        assert!(
+            reason.starts_with("metal-proximity atom=107 metal=200"),
+            "{reason}"
+        );
+    }
+}
