@@ -28,6 +28,7 @@
 use crate::rmsd::{automorphism_rmsd, RmsdError};
 use crate::{minimize_lbfgs, LbfgsOptions, OptimizeError, Termination};
 use fd_core::{EvalError, MolecularKinematics, Objective, Pose, Vec3};
+use fd_scoring::bonded;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -508,8 +509,6 @@ pub struct GeometryModel {
 
 /// Distances below this make a bond, a pair, a normal or an axis singular.
 const SINGULAR: f64 = 1e-8;
-/// `sin(theta)` below this is a linear angle: the angle gradient is singular.
-const LINEAR_SIN: f64 = 1e-6;
 
 fn finite_positive(value: f64, what: &str) -> Result<(), ConformerError> {
     if value.is_finite() && value > 0.0 {
@@ -789,36 +788,17 @@ impl GeometryModel {
         g.reset(3 * n);
         let mut terms = ModelTerms::default();
         for t in &self.bonds {
-            let d = x(t.a) - x(t.b);
-            let r = d.norm();
-            if r < SINGULAR {
-                return Err(EvalError::SingularGeometry("coincident bonded atoms"));
-            }
-            terms.bond += 0.5 * t.k * (r - t.r0) * (r - t.r0);
-            let f = d * (t.k * (r - t.r0) / r);
-            add(&mut g.bond, t.a, f);
-            add(&mut g.bond, t.b, -f);
+            let e = bonded::bond_stretch(x(t.a), x(t.b), t.r0, t.k)?;
+            terms.bond += e.energy;
+            add(&mut g.bond, t.a, e.grad_a);
+            add(&mut g.bond, t.b, -e.grad_a);
         }
         for t in &self.angles {
-            let (u, w) = (x(t.a) - x(t.b), x(t.c) - x(t.b));
-            let (nu, nw) = (u.norm(), w.norm());
-            if nu < SINGULAR || nw < SINGULAR {
-                return Err(EvalError::SingularGeometry("coincident angle atoms"));
-            }
-            let cos = (u.dot(w) / (nu * nw)).clamp(-1.0, 1.0);
-            let sin = (1.0 - cos * cos).sqrt();
-            if sin < LINEAR_SIN {
-                return Err(EvalError::SingularGeometry("linear angle"));
-            }
-            let theta = cos.acos();
-            terms.angle += 0.5 * t.k * (theta - t.theta0) * (theta - t.theta0);
-            let dcos_du = w * (1.0 / (nu * nw)) - u * (cos / (nu * nu));
-            let dcos_dw = u * (1.0 / (nu * nw)) - w * (cos / (nw * nw));
-            let scale = -t.k * (theta - t.theta0) / sin;
-            let (ga, gc) = (dcos_du * scale, dcos_dw * scale);
-            add(&mut g.angle, t.a, ga);
-            add(&mut g.angle, t.c, gc);
-            add(&mut g.angle, t.b, -(ga + gc));
+            let e = bonded::angle_bend(x(t.a), x(t.b), x(t.c), t.theta0, t.k)?;
+            terms.angle += e.energy;
+            add(&mut g.angle, t.a, e.grad_a);
+            add(&mut g.angle, t.c, e.grad_c);
+            add(&mut g.angle, t.b, e.grad_vertex());
         }
         for t in &self.torsions {
             let (phi, grads) = dihedral_with_gradient(x(t.a), x(t.b), x(t.c), x(t.d))?;
