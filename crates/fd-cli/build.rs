@@ -16,13 +16,22 @@ use std::process::Command;
 fn collect(path: &Path, files: &mut Vec<PathBuf>) {
     println!("cargo:rerun-if-changed={}", path.display());
     let meta = fs::symlink_metadata(path).expect("read preparation fingerprint input metadata");
-    assert!(!meta.file_type().is_symlink(), "unexpected symlink in build input");
+    assert!(
+        !meta.file_type().is_symlink(),
+        "unexpected symlink in build input"
+    );
     if meta.is_dir() {
         for entry in fs::read_dir(path).expect("read preparation fingerprint directory") {
-            collect(&entry.expect("read preparation fingerprint entry").path(), files);
+            collect(
+                &entry.expect("read preparation fingerprint entry").path(),
+                files,
+            );
         }
     } else {
-        assert!(meta.is_file(), "unexpected preparation fingerprint input type");
+        assert!(
+            meta.is_file(),
+            "unexpected preparation fingerprint input type"
+        );
         files.push(path.to_owned());
     }
 }
@@ -34,13 +43,19 @@ fn main() {
     for name in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
         collect(&root.join(name), &mut files);
     }
-    for name in ["fd-core", "fd-chem", "fd-scoring", "fd-optim", "fd-cli", "fd-cuda"] {
+    for name in [
+        "fd-core",
+        "fd-chem",
+        "fd-scoring",
+        "fd-optim",
+        "fd-cli",
+        "fd-cuda",
+    ] {
         let krate = root.join("crates").join(name);
         collect(&krate.join("Cargo.toml"), &mut files);
         collect(&krate.join("src"), &mut files);
         for optional in ["data", "build.rs"] {
             let path = krate.join(optional);
-            println!("cargo:rerun-if-changed={}", path.display());
             if path.exists() {
                 collect(&path, &mut files);
             }

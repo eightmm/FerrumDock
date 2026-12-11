@@ -105,10 +105,8 @@ fn ligand_miss_then_hit_is_byte_identical() {
     let second = ok(&run(&b));
     assert!(second.contains("cache_hit = true"), "{second}");
     assert_eq!(key_of(&first), key_of(&second));
-    let sidecar = fs::read_to_string(
-        Path::new(&cache).join(key_of(&first)).join("entry.json"),
-    )
-    .unwrap();
+    let sidecar =
+        fs::read_to_string(Path::new(&cache).join(key_of(&first)).join("entry.json")).unwrap();
     assert!(sidecar.contains("\"schema\": \"native-prep-cache-v2\""));
     assert!(sidecar.contains("\"preparation_build_id\": \""));
     for name in ["ligand.pdbqt", "ligand.fdmol", "preparation.json"] {

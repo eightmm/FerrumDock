@@ -337,10 +337,8 @@ mod tests {
 
     #[test]
     fn publish_rollback_preserves_existing_file_on_create_new_failure() {
-        let root = std::env::temp_dir().join(format!(
-            "fd-native-publish-rollback-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("fd-native-publish-rollback-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root).unwrap();
         fs::write(root.join("existing"), b"another writer").unwrap();
