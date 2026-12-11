@@ -151,6 +151,17 @@ before scratch cleanup. Receipts contain basenames and digests, with no absolute
 machine paths or raw subprocess/exception messages; failure details remain in
 the hashed prepared manifest where applicable.
 
+A `dock_failed` row from a nonzero exit or missing poses keeps its status and
+planned denominator and adds the engine's own receipt: `engine_receipt`
+(`valid`, `absent` or `invalid`), `engine_status`, `engine_exit_code`,
+`run_manifest_sha256` and the same stored metrics as completed rows
+(`search_seconds`, `total_evaluations`, ...). Digest, parse and metrics derive from one read of the
+manifest bytes (the same extraction `_read_manifest_metrics` uses); a non-string
+or unknown status makes the receipt `invalid`. Without a valid manifest they are `null`
+(unknown), never zero. `engine_inconsistency` lists a declared status/exit-code
+mismatch, a declared exit code that differs from the process return code, or a
+`completed` manifest on a failed row. Subprocess stdout/stderr is not stored.
+
 Engine metric dispatch accepts only `fd-dock-run-v1` and `fd-ad4-dock-v1`.
 Their search timings, execution labels, precision and evaluation counters have
 different locations and meanings. Missing quantities stay JSON null, including

@@ -733,6 +733,119 @@ class TestPoseBustersSources(unittest.TestCase):
         self.assertEqual((gpu["search_execution"], gpu["ptx_sha256"], gpu["search_precision"]),
                          ("resident-mc", self.PTX, None))
 
+    def _nvp_payload(self, **over):
+        doc = json.loads(self._dock_run_payload(cuda=False))
+        doc.update(status="no_valid_pose", exit_code=1)
+        doc["effort"].update(feasible_candidates_observed=0, num_modes_written=0)
+        doc.update(over)
+        return json.dumps(doc)
+
+    def _receipt(self, text, returncode=1):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            if text is not None:
+                path.write_text(text, encoding="utf-8")
+            return RUN._failure_receipt(path, returncode)
+
+    def test_failure_receipt_valid_no_valid_pose_keeps_status_digest_and_work(self):
+        text = self._nvp_payload()
+        r = self._receipt(text)
+        self.assertEqual((r["engine_receipt"], r["engine_status"], r["engine_exit_code"]),
+                         ("valid", "no_valid_pose", 1))
+        self.assertEqual(r["run_manifest_sha256"], RUN.hashlib.sha256(text.encode()).hexdigest())
+        self.assertEqual(r["engine_inconsistency"], [])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            path.write_text(text, encoding="utf-8")
+            paired = RUN._read_manifest_metrics(path)
+        self.assertEqual({k: r[k] for k in paired}, paired)
+        self.assertEqual((r["total_evaluations"], r["search_seconds"]), (1234, 0.654))
+
+    def test_failure_receipt_flags_inconsistent_status_and_exit(self):
+        mismatch = self._receipt(self._nvp_payload(exit_code=0), 1)["engine_inconsistency"]
+        self.assertEqual(mismatch, ["declared_status_exit_code_mismatch",
+                                    "declared_exit_code_differs_from_process_returncode"])
+        done = self._receipt(self._dock_run_payload(cuda=False), 0)
+        self.assertEqual((done["engine_status"], done["engine_inconsistency"]),
+                         ("completed", ["completed_manifest_on_failed_row"]))
+
+    def test_failure_receipt_absent_and_malformed_are_unavailable_never_zero(self):
+        bad = {"truncated": "{\"status\": ", "not_object": "[]",
+               "unknown_schema": self._nvp_payload(schema_version="other"),
+               "unknown_status": self._nvp_payload(status="weird"),
+               "list_status": self._nvp_payload(status=[]),
+               "object_status": self._nvp_payload(status={}),
+               "string_exit": self._nvp_payload(exit_code="1"),
+               "negative_evaluations": self._nvp_payload(effort={"total_evaluations": -1}),
+               "bad_container": self._nvp_payload(timing_ms=[])}
+        cases = {"absent": self._receipt(None)} | {k: self._receipt(v) for k, v in bad.items()}
+        for name, r in cases.items():
+            self.assertEqual(r["engine_receipt"], "absent" if name == "absent" else "invalid", name)
+            unknown = [v for k, v in r.items() if k not in ("engine_receipt", "engine_inconsistency")]
+            self.assertEqual(unknown, [None] * len(unknown), name)
+            self.assertEqual(r["engine_inconsistency"], [], name)
+
+    def test_failure_receipt_uses_one_byte_snapshot(self):
+        first, second = self._nvp_payload(), self._nvp_payload(status="completed", exit_code=0)
+        reads = iter([first.encode(), second.encode()])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            path.write_text(first, encoding="utf-8")
+            with mock.patch.object(Path, "read_bytes", side_effect=lambda self: next(reads), autospec=True) as rb, \
+                    mock.patch.object(Path, "read_text", side_effect=AssertionError("second read")), \
+                    mock.patch.object(Path, "open", side_effect=AssertionError("second open")):
+                r = RUN._failure_receipt(path, 1)
+        self.assertEqual(rb.call_count, 1)
+        self.assertEqual((r["engine_receipt"], r["engine_status"], r["engine_inconsistency"]),
+                         ("valid", "no_valid_pose", []))
+        self.assertEqual(r["run_manifest_sha256"], RUN.hashlib.sha256(first.encode()).hexdigest())
+        self.assertEqual(r["total_evaluations"], 1234)
+
+    def test_run_benchmark_failure_rows_keep_receipts_and_denominator(self):
+        secret = "MOLECULE-DEPENDENT-OUTPUT"
+        with tempfile.TemporaryDirectory() as tmp:
+            kinds = {"0001_NVP": 1, "0002_NON": 3, "0003_BAD": 1, "0004_OK": 0}
+            targets = [self._prepared_target(tmp, tid) for tid in kinds]
+            args = self._prepared_args(tmp, targets, [1])
+
+            def fake_run(cmd, **kwargs):
+                run_dir = Path(cmd[cmd.index("--out-dir") + 1])
+                kind = Path(cmd[cmd.index("--receptor") + 1]).parent.name
+                run_dir.mkdir()
+                if kind == "0001_NVP":
+                    (run_dir / "manifest.json").write_text(self._nvp_payload())
+                elif kind == "0003_BAD":
+                    (run_dir / "manifest.json").write_text("{")
+                elif kind == "0004_OK":
+                    (run_dir / "poses.pdbqt").write_text("synthetic poses")
+                    (run_dir / "manifest.json").write_text(self._dock_run_payload(cuda=False))
+                return mock.Mock(returncode=kinds[kind], stdout=secret, stderr=secret)
+
+            def evaluate(*a, **k):
+                return {"top1_direct_rmsd": 1.0, "top1_sym_rmsd": 1.0, "top9_sym_rmsd": 1.0,
+                        "symmetry_method": RUN.MEASURED_SYMMETRY_METHOD}
+
+            with mock.patch.object(RUN, "_load_target_geometry", self._fake_geometry), \
+                    mock.patch.object(RUN.rep, "rdkit_symmetry_permutations",
+                                      return_value=([(0,)], RUN.MEASURED_SYMMETRY_METHOD)), \
+                    mock.patch.object(RUN, "_evaluate_run_result", evaluate), \
+                    mock.patch.object(RUN.subprocess, "run", fake_run):
+                summary = RUN.run_benchmark(args)
+            with RUN.lzma.open(args.out_dir / "runs.jsonl.xz", "rt") as stream:
+                rows = {r["target_id"]: r for r in map(json.loads, stream)}
+        self.assertEqual([rows[t]["status"] for t in kinds], ["dock_failed"] * 3 + ["completed"])
+        nvp = rows["0001_NVP"]
+        self.assertEqual((nvp["engine_status"], nvp["total_evaluations"], nvp["exit_code"]), ("no_valid_pose", 1234, 1))
+        self.assertEqual(rows["0002_NON"]["engine_receipt"], "absent")
+        self.assertEqual(rows["0003_BAD"]["engine_receipt"], "invalid")
+        for tid in ("0002_NON", "0003_BAD"):
+            self.assertIsNone(rows[tid]["total_evaluations"])
+            self.assertIsNone(rows[tid]["engine_status"])
+        self.assertNotIn("engine_receipt", rows["0004_OK"])
+        self.assertNotIn(secret, json.dumps(rows))
+        overall = summary["aggregates"]["overall"]
+        self.assertEqual((overall["n_planned"], overall["n_completed"], overall["n_failed"]), (4, 1, 3))
+
     def test_ad4_manifest_metrics_keep_joint_and_energy_only_distinct(self):
         cpu = self._metrics(self._ad4_payload(cuda=False))
         self.assertEqual(cpu, {
