@@ -57,6 +57,23 @@ qualification separate; benchmark-only RDKit/Meeko and PoseBusters are allowed.
 Pin actual package versions, input and prepared SHA-256, reference map, CLI
 revision and PTX hash before running.
 
+Independent preparation diagnostics: the joined `--native-prep` run records only
+its first failure. `collect_preparation_diagnostics.py --source-manifest M --archive Z
+--joint-prep-manifest J --ferrumdock BIN --out NEW.json [--stage-timeout 60]` runs three
+stages per source row regardless of the others: raw reference/start identity, native
+`prepare-ligand-native` on the start SDF and native `prepare-receptor-native` on the PDB,
+with options from the joined manifest's recorded policy (same `native_policy_args` as the
+combined command; no cache directory). Inputs are pinned: archive and source digests,
+executable digest equal to the joined manifest's, `rust_native` arm and identical ordered
+target ids; any mismatch or duplicate is rejected. Statuses are `pass`, `fail`, `blocked`
+(source role gap, unsupported CLI switch, or the box-scoped `--omit-incomplete-outside-box`
+policy without a valid reference box) and `timeout`; joined decisions are copied unchanged.
+`hetero` counts HETATM groups per residue name by the named method
+`any-hetatm-atom-inside-reference-box-v1` (any atom in the closed reference box, no
+padding), with `unknown_box` when the box is unavailable. Output is exactly the
+`fd-pb2-stage-diagnostics-v1` input of `audit_preparation.py`, is exclusive-create and
+host paths are scrubbed from reasons. It is local diagnostic evidence, not admission.
+
 Native receptor policies are opt-in and recorded in the manifest
 `native_preparation_policy` (`hetero`, name, CLI preflight). The default
 rejects every receptor HETATM. `--allow-fixed-zinc` (`hetero=fixed-zinc-pdb`)

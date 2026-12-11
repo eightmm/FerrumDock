@@ -737,6 +737,48 @@ def compute_reference_box(heavy_coords: list[tuple[float, float, float]]) -> dic
     }
 
 
+def native_policy_args(policy: dict) -> list[tuple[str, list[str]]]:
+    """Policy argv tokens in the exact combined-command order, tagged by owning side.
+
+    The same resolved policy drives prepare-complex-native and the independent
+    ligand/receptor diagnostics, so options never drift between them.
+    """
+    out = []
+    if policy["disulfides"] != "declared":
+        out.append(("receptor", ["--disulfides", policy["disulfides"]]))
+    if policy["hetero"] == "fixed-zinc-pdb":
+        out.append(("receptor", ["--allow-fixed-zinc"]))
+    elif policy["hetero"] == "fixed-divalent-pdb":
+        out.append(("receptor", ["--allow-fixed-divalent-ions"]))
+    if policy.get("ligand_stereo"):
+        out.append(("ligand", ["--observed-v2000-carbon-stereo"]))
+    if policy.get("solvent"):
+        out.append(("receptor", ["--retain-edo-gol"]))
+    if policy.get("sulfate"):
+        out.append(("receptor", ["--retain-sulfate"]))
+    if policy.get("dms"):
+        out.append(("receptor", ["--retain-dms"]))
+    return out
+
+
+def reference_heavy_box(mol_ref) -> dict:
+    """Fixed box from the reference ligand's heavy atoms (6-decimal coordinates)."""
+    conf = mol_ref.GetConformer()
+    return compute_reference_box([
+        tuple(round(float(v), 6) for v in (pt.x, pt.y, pt.z))
+        for pt in (
+            conf.GetAtomPosition(a.GetIdx())
+            for a in mol_ref.GetAtoms() if a.GetAtomicNum() > 1
+        )
+    ])
+
+
+def write_omission_box(path: Path, box: dict) -> None:
+    path.write_text(
+        json.dumps({"center": box["center"], "size": box["size"]}) + "\n", encoding="utf-8"
+    )
+
+
 @_failure_stage(STAGE_SOURCE_EXTRACTION)
 def _safe_extract_member(
     archive: zipfile.ZipFile, info: dict, dst_path: Path
@@ -1132,14 +1174,7 @@ def _prepare_one_native(
         start_to_ref, _, _ = _match_start_to_ref_heavy(mol_start, mol_ref)
         # One box, fixed by the reference ligand before preparation, feeds both the
         # omission switch and box.json; _write_reference_and_box rejects any drift.
-        ref_conf = mol_ref.GetConformer()
-        shared_box = compute_reference_box([
-            tuple(round(float(v), 6) for v in (pt.x, pt.y, pt.z))
-            for pt in (
-                ref_conf.GetAtomPosition(a.GetIdx())
-                for a in mol_ref.GetAtoms() if a.GetAtomicNum() > 1
-            )
-        ])
+        shared_box = reference_heavy_box(mol_ref)
 
     policy = policy or DEFAULT_NATIVE_POLICY
     with _failure_stage(STAGE_NATIVE_COMPLEX_PREP):
@@ -1158,20 +1193,8 @@ def _prepare_one_native(
             "--scoring", "vina",
             "--out-dir", str(stage_dir),
         ]
-        if policy["disulfides"] != "declared":
-            cmd.extend(["--disulfides", policy["disulfides"]])
-        if policy["hetero"] == "fixed-zinc-pdb":
-            cmd.append("--allow-fixed-zinc")
-        elif policy["hetero"] == "fixed-divalent-pdb":
-            cmd.append("--allow-fixed-divalent-ions")
-        if policy.get("ligand_stereo"):
-            cmd.append("--observed-v2000-carbon-stereo")
-        if policy.get("solvent"):
-            cmd.append("--retain-edo-gol")
-        if policy.get("sulfate"):
-            cmd.append("--retain-sulfate")
-        if policy.get("dms"):
-            cmd.append("--retain-dms")
+        for _side, tokens in native_policy_args(policy):
+            cmd.extend(tokens)
         if cache_dir is not None:
             cmd.extend(["--cache-dir", str(cache_dir)])
         # The box lives in private temp storage, never in the stage directory, so the
@@ -1179,10 +1202,7 @@ def _prepare_one_native(
         with tempfile.TemporaryDirectory(prefix="fd-pb2-box-") as box_tmp:
             if policy["omit_incomplete_outside_box"]:
                 box_path = Path(box_tmp) / "omit_box.json"
-                box_path.write_text(
-                    json.dumps({"center": shared_box["center"], "size": shared_box["size"]}) + "\n",
-                    encoding="utf-8",
-                )
+                write_omission_box(box_path, shared_box)
                 cmd.extend(["--omit-incomplete-outside-box", str(box_path)])
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if res.returncode != 0:
