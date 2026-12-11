@@ -5,8 +5,8 @@ use fd_chem::gateway::{Declared, PdbModelSelection};
 use fd_chem::native_ligand::NativeProfile;
 use fd_chem::native_receptor::{
     prepare_mmcif_receptor, prepare_pdb_receptor, prepare_pdb_receptor_omitting_solvent,
-    prepare_pdb_receptor_retaining_dms, prepare_pdb_receptor_retaining_solvent,
-    prepare_pdb_receptor_retaining_solvent_and_sulfate,
+    prepare_pdb_receptor_retaining_dms, prepare_pdb_receptor_retaining_peg,
+    prepare_pdb_receptor_retaining_solvent, prepare_pdb_receptor_retaining_solvent_and_sulfate,
     prepare_pdb_receptor_retaining_solvent_modeling_gol_oh, prepare_pdb_receptor_retaining_sulfate,
     prepare_pdb_receptor_typed, AltlocPolicy, DisulfidePolicy, DmsComposition, FixedIonPolicy,
     HeteroPolicy, HistidineState, NativeReceptorAtomOrigin, NativeReceptorError,
@@ -5859,4 +5859,870 @@ fn modeled_gol_oh_composes_with_fixed_ions_and_is_refused_by_ad4_and_ferrum() {
     let (full, _) = gol_without(&[], |_| {});
     fd_chem::ad4::validate_prepared_charge_domain(&gol_model(&full).unwrap().receptor.prepared)
         .unwrap();
+}
+
+// ---- opt-in retention of standalone neutral PEG (CCD `PEG`, library API) ----
+
+/// CCD-order PEG (di(hydroxyethyl)ether): C-C 1.52 A, C-O 1.43 A, tetrahedral
+/// angles, O-C-C-O gauche and C-O-C-C anti-ish, C-H 1.09 A, O-H 0.96 A. Raw
+/// 3-decimal coordinates (no shift); the first seven rows are the heavy atoms.
+const PEG_ROWS: [(&str, Xyz); 17] = [
+    ("O1", [0.000, 0.000, 0.000]),
+    ("C1", [1.430, 0.000, 0.000]),
+    ("C2", [1.950, 1.428, 0.000]),
+    ("O2", [1.578, 2.072, 1.222]),
+    ("C3", [2.042, 3.423, 1.278]),
+    ("C4", [1.512, 4.089, 2.538]),
+    ("O4", [0.087, 4.182, 2.466]),
+    ("HO1", [-0.305, -0.910, 0.000]),
+    ("H11", [1.791, -0.516, -0.890]),
+    ("H12", [1.791, -0.516, 0.890]),
+    ("H21", [1.520, 1.971, -0.842]),
+    ("H22", [3.036, 1.419, -0.090]),
+    ("H31", [1.685, 3.966, 0.403]),
+    ("H32", [3.132, 3.433, 1.293]),
+    ("H41", [1.937, 5.089, 2.626]),
+    ("H42", [1.794, 3.496, 3.408]),
+    ("HO4", [-0.232, 4.604, 3.267]),
+];
+const PEG_SHIFT: Xyz = [1.0, -9.0, 0.5];
+/// Output PEG hydrogens that survive united-atom merging, by CCD name.
+const PEG_POLAR_H: [&str; 2] = ["HO1", "HO4"];
+/// Pinned independent RDKit 2026.09.3 12-iteration Gasteiger values of an
+/// isolated, unmerged PEG (not produced by this crate).
+const PEG_Q_O_TERMINAL: f64 = -0.393_980_324_9;
+const PEG_Q_C_TERMINAL: f64 = 0.066_503_144_0;
+const PEG_Q_C_MIDDLE: f64 = 0.069_837_709_0;
+const PEG_Q_O_ETHER: f64 = -0.376_688_071_2;
+const PEG_Q_H_HYDROXYL: f64 = 0.210_155_630_2;
+const PEG_Q_H_TERMINAL_C: f64 = 0.058_814_264_4;
+const PEG_Q_H_MIDDLE_C: f64 = 0.059_099_674_2;
+
+fn peg_q(name: &str) -> f64 {
+    match name {
+        "O1" | "O4" => PEG_Q_O_TERMINAL,
+        "C1" | "C4" => PEG_Q_C_TERMINAL,
+        "C2" | "C3" => PEG_Q_C_MIDDLE,
+        "O2" => PEG_Q_O_ETHER,
+        "HO1" | "HO4" => PEG_Q_H_HYDROXYL,
+        "H11" | "H12" | "H41" | "H42" => PEG_Q_H_TERMINAL_C,
+        "H21" | "H22" | "H31" | "H32" => PEG_Q_H_MIDDLE_C,
+        other => panic!("{other}"),
+    }
+}
+
+fn peg_rows(n: usize, shift: Xyz) -> DmsRows {
+    PEG_ROWS[..n]
+        .iter()
+        .map(|&(name, p)| (name.to_owned(), [0, 1, 2].map(|i| p[i] + shift[i])))
+        .collect()
+}
+
+fn peg_from(rows: &[(String, Xyz)], serial: u32, seq: i32) -> String {
+    rows.iter()
+        .enumerate()
+        .map(|(i, (n, p))| {
+            hetatm(
+                serial + i as u32,
+                n,
+                ' ',
+                "PEG",
+                'A',
+                seq,
+                *p,
+                1.0,
+                &n[..1],
+                "",
+            )
+        })
+        .collect()
+}
+
+/// Heavy-only (`n == 7`) or complete observed-H (`n == 17`) group.
+fn peg_text(serial: u32, seq: i32, n: usize) -> String {
+    peg_from(&peg_rows(n, PEG_SHIFT), serial, seq)
+}
+
+fn peg_with(
+    body: &str,
+    options: &NativeReceptorOptions,
+) -> Result<fd_chem::native_receptor::PegReceptor, NativeReceptorError> {
+    prepare_pdb_receptor_retaining_peg(with_ions(body).as_bytes(), options)
+}
+
+fn peg_ok(body: &str) -> fd_chem::native_receptor::PegReceptor {
+    peg_with(body, &NativeReceptorOptions::default()).unwrap()
+}
+
+fn peg_policy_with(body: &str, needle: &str, options: &NativeReceptorOptions) {
+    match peg_with(body, options) {
+        Err(NativeReceptorError::Policy(m)) => {
+            assert!(m.contains(needle), "{m:?} lacks {needle:?}")
+        }
+        other => panic!("expected Policy error containing {needle:?}, got {other:?}"),
+    }
+}
+
+fn peg_policy(body: &str, needle: &str) {
+    peg_policy_with(body, needle, &NativeReceptorOptions::default());
+}
+
+/// Names, residue names, AD labels and charges of the HETATM rows of a PDBQT.
+fn pdbqt_hetatms(pdbqt: &str) -> Vec<(String, String, String, f64)> {
+    pdbqt
+        .lines()
+        .filter(|l| l.starts_with("HETATM"))
+        .map(|l| {
+            (
+                l[12..16].trim().to_owned(),
+                l[17..20].trim().to_owned(),
+                l.split_whitespace().last().unwrap().to_owned(),
+                l.split_whitespace().rev().nth(1).unwrap().parse().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Reciprocal (or, with `one_way`, forward-only) CONECT lines of CCD name pairs.
+fn peg_conect(pairs: &[(&str, &str)], serial: u32, one_way: bool) -> String {
+    let id = |n: &str| serial + PEG_ROWS.iter().position(|(m, _)| *m == n).unwrap() as u32;
+    let mut adj: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+    for (a, b) in pairs {
+        adj.entry(id(a)).or_default().push(id(b));
+        if !one_way {
+            adj.entry(id(b)).or_default().push(id(a));
+        }
+    }
+    adj.iter().map(|(f, t)| conect_line(*f, t)).collect()
+}
+
+const PEG_HEAVY_BONDS: [(&str, &str); 6] = [
+    ("O1", "C1"),
+    ("C1", "C2"),
+    ("C2", "O2"),
+    ("O2", "C3"),
+    ("C3", "C4"),
+    ("C4", "O4"),
+];
+const PEG_H_BONDS: [(&str, &str); 10] = [
+    ("O1", "HO1"),
+    ("C1", "H11"),
+    ("C1", "H12"),
+    ("C2", "H21"),
+    ("C2", "H22"),
+    ("C3", "H31"),
+    ("C3", "H32"),
+    ("C4", "H41"),
+    ("C4", "H42"),
+    ("O4", "HO4"),
+];
+
+#[test]
+fn retained_peg_both_shapes_keep_ccd_graph_roles_charges_and_receipts() {
+    let n0 = prepare_pdb_receptor(with_ions("").as_bytes(), &NativeReceptorOptions::default())
+        .unwrap()
+        .pdbqt
+        .lines()
+        .filter(|l| l.starts_with("ATOM"))
+        .count();
+    let explicit_opts = NativeReceptorOptions {
+        hydrogen_policy: HydrogenPolicy::ExplicitAll,
+        ..Default::default()
+    };
+    let n0_explicit = prepare_pdb_receptor(with_ions("").as_bytes(), &explicit_opts)
+        .unwrap()
+        .pdbqt
+        .lines()
+        .filter(|l| l.starts_with("ATOM"))
+        .count();
+    for n in [7usize, 17] {
+        let body = peg_text(20, 401, n);
+        // United-atom policy: C-bound H merge into their carbons.
+        let united = peg_ok(&body);
+        let rec = &united.receptor;
+        let atoms = pdbqt_hetatms(&rec.pdbqt);
+        let names: Vec<&str> = atoms.iter().map(|a| a.0.as_str()).collect();
+        assert_eq!(
+            names,
+            ["O1", "C1", "C2", "O2", "C3", "C4", "O4", "HO1", "HO4"],
+            "n={n}"
+        );
+        assert!(atoms.iter().all(|a| a.1 == "PEG"));
+        let merged = |name: &str| match name {
+            "C1" | "C4" => PEG_Q_C_TERMINAL + 2.0 * PEG_Q_H_TERMINAL_C,
+            "C2" | "C3" => PEG_Q_C_MIDDLE + 2.0 * PEG_Q_H_MIDDLE_C,
+            other => peg_q(other),
+        };
+        let mut total = 0.0;
+        for (name, _, ad, q) in &atoms {
+            // PDBQT carries three decimals.
+            assert!((q - merged(name)).abs() < 5.1e-4, "{name}: {q}");
+            total += q;
+            let want = match name.as_str() {
+                "O1" | "O2" | "O4" => "OA",
+                "HO1" | "HO4" => "HD",
+                _ => "C",
+            };
+            assert_eq!(ad, want, "{name}");
+        }
+        assert!(total.abs() < 5e-3, "neutral: {total}");
+        // Donor/acceptor roles: terminal hydroxyls DA, ether acceptor, C polar.
+        let xs = |name: &str| rec.xs_types[n0 + names.iter().position(|m| *m == name).unwrap()];
+        use fd_chem::XsAtomType::{CP, OA, ODA};
+        assert_eq!(
+            ["O1", "O2", "O4", "C1", "C2", "C3", "C4"].map(xs),
+            [ODA, OA, ODA, CP, CP, CP, CP].map(Some)
+        );
+        assert_eq!(rec.charges.formal_total_e, 0);
+        // Graph: six single heavy bonds, two O-H after merging, none external.
+        let bonds: Vec<&str> = rec
+            .fdmol
+            .lines()
+            .filter(|l| l.starts_with("bond "))
+            .collect();
+        let peg_bonds: Vec<&&str> = bonds
+            .iter()
+            .filter(|l| {
+                let f: Vec<usize> = l
+                    .split_whitespace()
+                    .skip(1)
+                    .take(2)
+                    .map(|x| x.parse().unwrap())
+                    .collect();
+                f.iter().all(|i| *i > n0)
+            })
+            .collect();
+        assert_eq!(peg_bonds.len(), 8);
+        assert!(peg_bonds.iter().all(|l| l.contains(" single ")));
+        assert!(bonds.iter().all(|l| {
+            let f: Vec<usize> = l
+                .split_whitespace()
+                .skip(1)
+                .take(2)
+                .map(|x| x.parse().unwrap())
+                .collect();
+            f.iter().all(|i| *i > n0) == f.iter().any(|i| *i > n0)
+        }));
+        // Provenance marker only with PEG; observed H add their own token.
+        assert!(rec.fdmol.contains("retain-peg=peg-ccd-v1"));
+        assert_eq!(
+            rec.fdmol.contains("peg-hydrogens=observed-complete-v1"),
+            n == 17
+        );
+        assert!(!rec.fdmol.contains("retain-solvent"));
+        assert!(rec.retained_solvent_groups.is_empty() && rec.retained_dms_groups.is_empty());
+        let g = &united.retained_peg_groups[0];
+        assert_eq!(
+            (g.chain, g.residue_seq, g.residue_name.as_str()),
+            ('A', 401, "PEG")
+        );
+        assert_eq!(g.atom_names, ["O1", "C1", "C2", "O2", "C3", "C4", "O4"]);
+        assert_eq!(g.source_serials, [20, 21, 22, 23, 24, 25, 26]);
+        assert_eq!(g.output_serials, (n0 + 1..=n0 + 9).collect::<Vec<_>>());
+        if n == 7 {
+            // Modelled hydrogens claim no source record.
+            assert!(g.source_hydrogens.is_empty());
+        } else {
+            assert_eq!(g.source_hydrogens.len(), 10);
+            for (h, (name, _)) in g.source_hydrogens.iter().zip(&PEG_ROWS[7..]) {
+                assert_eq!(h.atom_name, *name);
+                assert_eq!(h.source_serial, 20 + (7 + h_index(name)) as i64);
+                match h.disposition {
+                    DmsDisposition::Retained { output_serial } => {
+                        assert!(PEG_POLAR_H.contains(&h.atom_name.as_str()));
+                        assert_eq!(names[output_serial - n0 - 1], h.atom_name);
+                    }
+                    DmsDisposition::MergedIntoParent {
+                        parent_output_serial,
+                        transferred_charge_e,
+                    } => {
+                        assert_eq!(
+                            names[parent_output_serial - n0 - 1],
+                            h.parent_atom_name,
+                            "{name}"
+                        );
+                        assert!((transferred_charge_e - peg_q(name)).abs() < 1e-9, "{name}");
+                    }
+                }
+            }
+        }
+        // ExplicitAll keeps every H; observed H keep their source coordinates.
+        let explicit = peg_with(&body, &explicit_opts).unwrap();
+        let rows = pdbqt_hetatms(&explicit.receptor.pdbqt);
+        assert_eq!(rows.len(), 17, "n={n}");
+        for (name, _, ad, q) in &rows {
+            assert!((q - peg_q(name)).abs() < 5.1e-4, "{name}: {q}");
+            let want = match name.as_str() {
+                "O1" | "O2" | "O4" => "OA",
+                "HO1" | "HO4" => "HD",
+                n if n.starts_with('H') => "H",
+                _ => "C",
+            };
+            assert_eq!(ad, want, "{name}");
+        }
+        for (i, (name, p)) in peg_rows(n, PEG_SHIFT).iter().enumerate() {
+            let got = pdbqt_xyz(pdbqt_atom_line(
+                &explicit.receptor.pdbqt,
+                n0_explicit + 1 + i,
+            ));
+            assert!((0..3).all(|k| (got[k] - p[k]).abs() < 5e-4), "{name}");
+        }
+        assert_eq!(explicit.retained_peg_groups[0].output_serials.len(), 17);
+    }
+}
+
+fn h_index(name: &str) -> usize {
+    PEG_ROWS[7..].iter().position(|(n, _)| *n == name).unwrap()
+}
+
+#[test]
+fn retained_peg_is_additive_and_leaves_every_other_lane_byte_identical() {
+    let pocket = pocket_solvent();
+    let plain = retain(&pocket).unwrap();
+    let with_peg_api = peg_ok(&pocket);
+    assert_eq!(with_peg_api.receptor.pdbqt, plain.pdbqt);
+    assert_eq!(with_peg_api.receptor.fdmol, plain.fdmol);
+    assert!(with_peg_api.retained_peg_groups.is_empty());
+    assert!(!plain.fdmol.contains("retain-peg"));
+    // Fixed ions compose through options exactly as in the base API.
+    let ion = format!("{pocket}{}", good_divalent(60, "ZN", 501, [3.0, 6.0, 2.0]));
+    let ions = ion_options(FixedIonPolicy::ZincPdbHetatm);
+    let base = retain_with(&ion, &ions).unwrap();
+    let via_peg = peg_with(&ion, &ions).unwrap();
+    assert_eq!(base.pdbqt, via_peg.receptor.pdbqt);
+    assert_eq!(base.fdmol, via_peg.receptor.fdmol);
+    // PEG coexists with ordinary EDO/GOL retention.
+    let mixed = format!(
+        "{pocket}{}",
+        peg_from(&peg_rows(7, [15.0, -9.0, 0.5]), 80, 401)
+    );
+    let r = peg_ok(&mixed);
+    assert_eq!(r.retained_peg_groups.len(), 1);
+    assert_eq!(
+        r.receptor.retained_solvent_groups.len(),
+        plain.retained_solvent_groups.len()
+    );
+    assert!(r.receptor.fdmol.contains("retain-solvent=edo-gol-ccd-v1"));
+    assert!(r.receptor.fdmol.contains("retain-peg=peg-ccd-v1"));
+    // Every existing entry point keeps refusing a PEG HETATM.
+    let body = peg_text(20, 401, 7);
+    let text = with_ions(&body);
+    let opts = NativeReceptorOptions::default();
+    let refusals = [
+        prepare_pdb_receptor(text.as_bytes(), &opts).map(|_| ()),
+        prepare_pdb_receptor_retaining_solvent(text.as_bytes(), &opts).map(|_| ()),
+        prepare_pdb_receptor_retaining_sulfate(text.as_bytes(), &opts).map(|_| ()),
+        prepare_pdb_receptor_retaining_solvent_and_sulfate(text.as_bytes(), &opts).map(|_| ()),
+        prepare_pdb_receptor_retaining_dms(text.as_bytes(), &opts, DmsComposition::default())
+            .map(|_| ()),
+        prepare_pdb_receptor_retaining_solvent_modeling_gol_oh(text.as_bytes(), &opts).map(|_| ()),
+        prepare_pdb_receptor_typed(text.as_bytes(), &opts).map(|_| ()),
+    ];
+    for r in refusals {
+        assert!(
+            matches!(&r, Err(NativeReceptorError::Policy(m)) if m.contains("unsupported HETATM PEG")),
+            "{r:?}"
+        );
+    }
+    // Scope: PDB Vina/Vinardo only, no --drop-hetero.
+    for profile in [NativeProfile::Ad4, NativeProfile::FerrumS0] {
+        peg_policy_with(
+            &body,
+            "PEG retention supports only",
+            &NativeReceptorOptions {
+                profile,
+                ..Default::default()
+            },
+        );
+    }
+    peg_policy_with(
+        &body,
+        "incompatible with --drop-hetero",
+        &NativeReceptorOptions {
+            hetero: HeteroPolicy::DropSelected,
+            ..Default::default()
+        },
+    );
+    peg_ok(&body);
+    peg_with(
+        &body,
+        &NativeReceptorOptions {
+            profile: NativeProfile::Vinardo,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+/// Two complete observed-H PEG residues related by a point reflection whose
+/// heavy atoms stay > 2.0 A apart while the retained HO1 pair is ~0.2 A apart.
+fn reciprocal_peg_pair(second_mirrored: bool) -> String {
+    let first = PEG_ROWS
+        .iter()
+        .map(|&(n, p)| (n.to_owned(), [p[0] + 20.0, p[1] - 20.0, p[2]]))
+        .collect::<Vec<_>>();
+    let second = PEG_ROWS
+        .iter()
+        .map(|&(n, p)| {
+            let q = if second_mirrored {
+                [19.326 - p[0], -22.010 - p[1], p[2]]
+            } else {
+                [p[0] + 40.0, p[1] - 20.0, p[2]]
+            };
+            (n.to_owned(), q)
+        })
+        .collect::<Vec<_>>();
+    if second_mirrored {
+        let dist = |a: &[f64; 3], b: &[f64; 3]| {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        };
+        let (mut heavy, mut ho1) = (f64::INFINITY, f64::INFINITY);
+        for (i, (an, a)) in first.iter().enumerate() {
+            for (j, (bn, b)) in second.iter().enumerate() {
+                if i < 7 && j < 7 {
+                    heavy = heavy.min(dist(a, b));
+                }
+                if an == "HO1" && bn == "HO1" {
+                    ho1 = dist(a, b);
+                }
+            }
+        }
+        assert!(heavy > 2.0, "heavy-atom floor {heavy}");
+        assert!((ho1 - 0.2).abs() < 0.05, "HO1 separation {ho1}");
+    }
+    format!(
+        "{}{}",
+        peg_from(&first, 20, 401),
+        peg_from(&second, 60, 402)
+    )
+}
+
+#[test]
+fn observed_peg_hydrogens_are_clash_checked_against_other_groups() {
+    let clash = reciprocal_peg_pair(true);
+    match peg_with(&clash, &NativeReceptorOptions::default()) {
+        Err(NativeReceptorError::Geometry(m)) => {
+            assert!(m.contains("observed hydrogen HO1 of PEG"), "{m}");
+            assert!(m.contains("PEG402") && m.contains("(< 1.5 A)"), "{m}");
+        }
+        other => panic!("expected observed-H contact rejection, got {other:?}"),
+    }
+    let ok = peg_ok(&reciprocal_peg_pair(false));
+    assert_eq!(ok.retained_peg_groups.len(), 2);
+}
+
+#[test]
+fn retained_peg_rejects_wrong_partial_disordered_and_nonneutral_groups() {
+    let heavy = peg_text(20, 401, 7);
+    let all = peg_text(20, 401, 17);
+    let lines = |t: &str| t.lines().map(|l| format!("{l}\n")).collect::<Vec<_>>();
+    let drop = |t: &str, k: usize| {
+        let mut l = lines(t);
+        l.remove(k);
+        l.concat()
+    };
+    let edit = |t: &str, k: usize, from: &str, to: &str| {
+        let mut l = lines(t);
+        assert!(l[k].contains(from), "{:?}", l[k]);
+        l[k] = l[k].replacen(from, to, 1);
+        l.concat()
+    };
+    let cases = [
+        // Missing heavy atom; partial hydrogen set (9, 12 and 16 of 17 rows).
+        (drop(&heavy, 3), "residue key has 6 atom record(s)"),
+        (drop(&all, 16), "residue key has 16 atom record(s)"),
+        (drop(&all, 9), "residue key has 16 atom record(s)"),
+        (
+            lines(&all)[..12].concat(),
+            "residue key has 12 atom record(s)",
+        ),
+        // Wrong, disordered and duplicate names.
+        (edit(&heavy, 3, "O2  ", "O3  "), "unexpected atom name"),
+        (edit(&heavy, 1, "C1  ", "C5  "), "unexpected atom name"),
+        (edit(&all, 9, "H12 ", "H11 "), "duplicate atom H11"),
+        (edit(&all, 10, "H21 ", "H1  "), "unexpected atom name"),
+        // Source fields.
+        (edit(&heavy, 2, "  1.00", "  0.50"), "occupancy"),
+        (
+            edit(&heavy, 2, "PEG", "PEG").replace("          C", "          N"),
+            "must declare element",
+        ),
+        (
+            edit(&heavy, 6, "           O", "           O1+"),
+            "nonzero formal charge",
+        ),
+        (
+            edit(&all, 7, "           H", "           H1+"),
+            "nonzero formal charge",
+        ),
+        (
+            edit(&heavy, 0, "O1   PEG", "O1  APEG"),
+            "alternate locations",
+        ),
+    ];
+    for (body, needle) in &cases {
+        peg_policy(body, needle);
+    }
+    // A heavy bond stretched to 2.1 A (C4-O4) leaves the CCD length window.
+    let mut rows = peg_rows(7, PEG_SHIFT);
+    let (c4, o4) = (rows[5].1, rows[6].1);
+    rows[6].1 = [0, 1, 2].map(|k| o4[k] + (o4[k] - c4[k]) * 0.5);
+    peg_policy(&peg_from(&rows, 20, 401), "distance");
+    // Swapped O1/C1 labels reject by bond length.
+    let mut rows = peg_rows(7, PEG_SHIFT);
+    let (a, b) = (rows[1].1, rows[2].1);
+    rows[1].1 = b;
+    rows[2].1 = a;
+    peg_policy(&peg_from(&rows, 20, 401), "distance");
+    // Invalid but complete H sets: far H, H on the wrong parent, coincident H.
+    let moved = |name: &str, p: Xyz| {
+        let mut rows = peg_rows(17, PEG_SHIFT);
+        rows.iter_mut().find(|(n, _)| n == name).unwrap().1 = p;
+        peg_from(&rows, 20, 401)
+    };
+    let at = |name: &str| peg_rows(17, PEG_SHIFT)[h_index(name) + 7].1;
+    peg_policy(&moved("HO1", [0.0, -12.0, 0.5]), "outside the plausible");
+    peg_policy(&moved("H11", at("H31")), "hydrogen H11");
+    peg_policy(&moved("H12", at("H11")), "coincident");
+    // A geminal H flipped into the heavy-neighbour plane is refused.
+    let mut flat = at("H22");
+    flat[2] = at("H21")[2];
+    peg_policy(&moved("H22", flat), "hydrogen H22");
+}
+
+#[test]
+fn retained_peg_contact_context_link_and_conect_fail_closed() {
+    let heavy = peg_text(20, 401, 7);
+    let all = peg_text(20, 401, 17);
+    let o2 = peg_rows(7, PEG_SHIFT)[3].1;
+    // Another residue within covalent range of a PEG heavy atom.
+    let clash = format!(
+        "{heavy}HETATM   99  O   HOH A 999    {:>8.3}{:>8.3}{:>8.3}  1.00 20.00           O\n",
+        o2[0] + 1.0,
+        o2[1] + 1.0,
+        o2[2]
+    );
+    peg_policy(&clash, "covalent-range contact");
+    // Metal (and undeclared-element HETATM) near an O, even as a fixed ion.
+    let zn = |p: Xyz| hetatm(60, "ZN", ' ', "ZN", 'A', 501, p, 1.0, "ZN", "2+");
+    let near_o2 = [o2[0] + 2.2, o2[1], o2[2]];
+    peg_policy(&format!("{heavy}{}", zn(near_o2)), "metal coordination");
+    peg_policy_with(
+        &format!("{heavy}{}", zn(near_o2)),
+        "metal coordination",
+        &ion_options(FixedIonPolicy::ZincPdbHetatm),
+    );
+    let far = peg_with(
+        &format!("{heavy}{}", zn([o2[0] + 2.2, o2[1] - 9.0, o2[2]])),
+        &ion_options(FixedIonPolicy::ZincPdbHetatm),
+    )
+    .unwrap();
+    assert_eq!(
+        (far.receptor.fixed_ions.len(), far.retained_peg_groups.len()),
+        (1, 1)
+    );
+    // Terminal carbon contacts are covalent-range only, never coordination.
+    peg_policy(
+        &format!(
+            "{heavy}{}",
+            hetatm(
+                60,
+                "FE",
+                ' ',
+                "HEM",
+                'A',
+                600,
+                [11.0, 8.0, 1.0],
+                1.0,
+                "FE",
+                ""
+            )
+        ),
+        "unsupported HETATM HEM",
+    );
+    // LINK/SLTBRG on either end.
+    for link in [
+        link_record("LINK", ("O1", "PEG", 'A', 401), ("OG", "SER", 'A', 2)),
+        link_record("SLTBRG", ("O4", "PEG", 'A', 401), ("OG", "SER", 'A', 2)),
+    ] {
+        peg_policy(&format!("{link}{heavy}"), "LINK/SLTBRG");
+    }
+    // CONECT: absent, exact reciprocal heavy-only, exact reciprocal full.
+    let heavy_conect = peg_conect(&PEG_HEAVY_BONDS, 20, false);
+    let full_pairs: Vec<(&str, &str)> = PEG_HEAVY_BONDS
+        .iter()
+        .chain(&PEG_H_BONDS)
+        .copied()
+        .collect();
+    let full_conect = peg_conect(&full_pairs, 20, false);
+    peg_ok(&format!("{heavy}{heavy_conect}"));
+    peg_ok(&format!("{all}{heavy_conect}"));
+    peg_ok(&format!("{all}{full_conect}"));
+    let cases = [
+        // One-way edges.
+        (
+            format!("{heavy}{}", peg_conect(&PEG_HEAVY_BONDS, 20, true)),
+            "from both atoms",
+        ),
+        (
+            format!("{all}{}", peg_conect(&full_pairs, 20, true)),
+            "from both atoms",
+        ),
+        // Partial heavy and partial hydrogen sets.
+        (
+            format!("{heavy}{}", peg_conect(&PEG_HEAVY_BONDS[..5], 20, false)),
+            "part of the CCD bond set",
+        ),
+        (
+            format!("{all}{}", peg_conect(&full_pairs[..14], 20, false)),
+            "part of the CCD hydrogen bond set",
+        ),
+        // Non-CCD pair and a dangling/external partner.
+        (
+            format!("{heavy}{}", peg_conect(&[("O1", "C2")], 20, false)),
+            "not a PEG CCD bond",
+        ),
+        (
+            format!("{heavy}{}", conect_line(20, &[1])),
+            "links this group to another atom",
+        ),
+        (
+            format!("{heavy}{}", conect_line(20, &[9999])),
+            "links this group to another atom",
+        ),
+        // Hydrogen CONECT without observed hydrogens dangles.
+        (
+            format!("{heavy}{}", peg_conect(&full_pairs, 20, false)),
+            "links this group to another atom",
+        ),
+    ];
+    for (body, needle) in &cases {
+        peg_policy(body, needle);
+    }
+}
+
+/// Heavy-only PEG whose constructed HO1 lands on a neighbouring residue while
+/// every heavy-atom separation passes the 2 A admission floor.
+#[test]
+fn retained_peg_modeled_hydrogen_external_clash_fails_closed() {
+    const CLASH_SHIFT: Xyz = [5.030, 6.290, 0.000];
+    let rows = peg_rows(7, CLASH_SHIFT);
+    let heavy = peg_from(&rows, 20, 401);
+    let receptor =
+        prepare_pdb_receptor(with_ions("").as_bytes(), &NativeReceptorOptions::default()).unwrap();
+    let min_heavy = receptor
+        .pdbqt
+        .lines()
+        .filter(|l| l.starts_with("ATOM") && !l.ends_with("HD") && !l.ends_with(" H"))
+        .map(pdbqt_xyz)
+        .flat_map(|a| {
+            rows.iter()
+                .map(move |(_, p)| (0..3).map(|k| (a[k] - p[k]).powi(2)).sum::<f64>().sqrt())
+        })
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        min_heavy > 2.0,
+        "premise: heavy atoms are clear ({min_heavy})"
+    );
+    // Heavy-only admission passes every early gate; the constructed hydrogen
+    // is what collides, so the group is refused rather than retained.
+    match peg_with(&heavy, &NativeReceptorOptions::default()) {
+        Err(NativeReceptorError::Geometry(m)) => {
+            assert!(m.contains("modelled hydrogen HO1 of PEG A401"), "{m}");
+            assert!(m.contains("OG") && m.contains("< 1.5 A"), "{m}");
+        }
+        other => panic!("expected Geometry clash, got {other:?}"),
+    }
+    // Adjacent far control: same group translated away from the residue passes
+    // the same guard and keeps the ordinary PEG graph.
+    let far = peg_ok(&peg_text(20, 401, 7));
+    assert_eq!(far.retained_peg_groups.len(), 1);
+    assert_eq!(pdbqt_hetatms(&far.receptor.pdbqt).len(), 9);
+}
+
+#[test]
+fn retained_peg_scores_identically_to_explicit_fixture_for_vina_and_vinardo() {
+    use fd_scoring::{ReceptorGrid, ScoringProfileId, SearchBox, VinaPairScorer};
+    let shift: Xyz = [7.5, -7.0, 0.5];
+    let ligand = probe_ligand();
+    let search_box = SearchBox::new(
+        fd_core::Vec3::new(9.0, 0.0, 1.0),
+        fd_core::Vec3::new(14.0, 14.0, 14.0),
+    )
+    .unwrap();
+    for (native, profile) in [
+        (NativeProfile::Vina, ScoringProfileId::Vina),
+        (NativeProfile::Vinardo, ScoringProfileId::Vinardo),
+    ] {
+        let options = NativeReceptorOptions {
+            profile: native,
+            ..Default::default()
+        };
+        let plain = prepare_pdb_receptor(with_ions("").as_bytes(), &options).unwrap();
+        let n0 = plain
+            .pdbqt
+            .lines()
+            .filter(|l| l.starts_with("ATOM"))
+            .count();
+        // Independent fixture: hand-composed rows and bonds from the CCD graph
+        // and the pinned RDKit charges (merged into C), appended to the plain
+        // receptor; no PEG admission or export code involved.
+        let rows = peg_rows(17, shift);
+        let merged_q = |name: &str| match name {
+            "C1" | "C4" => PEG_Q_C_TERMINAL + 2.0 * PEG_Q_H_TERMINAL_C,
+            "C2" | "C3" => PEG_Q_C_MIDDLE + 2.0 * PEG_Q_H_MIDDLE_C,
+            other => peg_q(other),
+        };
+        let kept: Vec<&(String, Xyz)> = rows
+            .iter()
+            .filter(|(n, _)| !n.starts_with('H') || n.starts_with("HO"))
+            .collect();
+        let mut pdbqt = plain.pdbqt.clone();
+        for (i, (name, p)) in kept.iter().enumerate() {
+            let ad = match name.as_str() {
+                n if n.starts_with("HO") => "HD",
+                n if n.starts_with('O') => "OA",
+                _ => "C",
+            };
+            writeln!(
+                pdbqt,
+                "HETATM{:>5}  {name:<3} PEG A 401    {:>8.3}{:>8.3}{:>8.3}  1.00  0.00  {:>8.3} {ad:<2}",
+                n0 + 1 + i,
+                p[0],
+                p[1],
+                p[2],
+                merged_q(name)
+            )
+            .unwrap();
+        }
+        // The hand-written fixture carries the physically expected charges
+        // (not just coordinates), independent of the coordinate-only score.
+        let fixture_rows = pdbqt_hetatms(&pdbqt);
+        assert_eq!(fixture_rows.len(), 9);
+        for (name, _, _, q) in &fixture_rows {
+            assert!((q - merged_q(name)).abs() < 5.1e-4, "{name}: {q}");
+        }
+        assert!(fixture_rows.iter().map(|r| r.3).sum::<f64>().abs() < 5e-3);
+        assert!(fixture_rows.iter().any(|r| r.0 == "O1" && r.3 < -0.39));
+        let id = |n: &str| n0 + 1 + kept.iter().position(|(m, _)| m == n).unwrap();
+        let mut fdmol: Vec<String> = plain
+            .fdmol
+            .lines()
+            .map(|l| {
+                if l.starts_with("input_sha256 ") {
+                    format!("input_sha256 {}", sha256_hex(pdbqt.as_bytes()))
+                } else {
+                    l.to_owned()
+                }
+            })
+            .collect();
+        for h in PEG_POLAR_H {
+            let parent = if h == "HO1" { "O1" } else { "O4" };
+            fdmol.push(format!(
+                "atom {} retained_parent={} formal_charge=0",
+                id(h),
+                id(parent)
+            ));
+        }
+        for (a, b) in PEG_HEAVY_BONDS
+            .iter()
+            .chain(&[("O1", "HO1"), ("O4", "HO4")])
+        {
+            fdmol.push(format!(
+                "bond {} {} single aromatic=false rotatable=false",
+                id(a),
+                id(b)
+            ));
+        }
+        let fixture = fd_chem::prepare_molecule(&(fdmol.join("\n") + "\n"), &pdbqt).unwrap();
+        let eval = |receptor: &fd_chem::PreparedMolecule| {
+            let system = fd_chem::build_molecular_system_with_profile(
+                receptor,
+                &ligand,
+                search_box,
+                VinaPairScorer::for_profile(profile),
+                profile,
+            )
+            .unwrap();
+            let pose = fd_core::Pose::identity(ligand.active_torsion_count);
+            let grid = ReceptorGrid::build(
+                &system,
+                &receptor.provenance.input_sha256,
+                &receptor.provenance.typing_policy,
+                0.5,
+            )
+            .unwrap();
+            (
+                system
+                    .evaluate_direct(&pose)
+                    .unwrap()
+                    .breakdown
+                    .intermolecular,
+                system
+                    .evaluate_grid(&grid, &pose)
+                    .unwrap()
+                    .breakdown
+                    .intermolecular,
+            )
+        };
+        let (fd, fg) = eval(&fixture);
+        let (pd, _) = eval(&plain.prepared);
+        for n in [7, 17] {
+            let r = peg_with(&peg_text_shift(20, 401, n, shift), &options).unwrap();
+            let (rd, rg) = eval(&r.receptor.prepared);
+            assert!([fd, fg, rd, rg, pd].iter().all(|v| v.is_finite()));
+            assert!(
+                (fd - rd).abs() < 1e-9,
+                "{profile:?} direct n={n}: {fd} {rd}"
+            );
+            assert!((fg - rg).abs() < 1e-9, "{profile:?} grid n={n}: {fg} {rg}");
+            assert!((rd - pd).abs() > 1e-3, "{profile:?}: {rd} vs {pd}");
+        }
+    }
+}
+
+fn peg_text_shift(serial: u32, seq: i32, n: usize, shift: Xyz) -> String {
+    peg_from(&peg_rows(n, shift), serial, seq)
+}
+
+#[test]
+fn retained_peg_artifacts_are_refused_by_ad4_and_ferrum() {
+    let lig = load_prepared_molecule(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/pdb_complexes/3ptb/ligand.fdmol"),
+    )
+    .unwrap();
+    for n in [7, 17] {
+        let rec = peg_ok(&peg_text(20, 401, n)).receptor;
+        let dir = std::env::temp_dir().join(format!("fd-ws29d-peg-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("receptor.pdbqt"), &rec.pdbqt).unwrap();
+        fs::write(dir.join("receptor.fdmol"), &rec.fdmol).unwrap();
+        let loaded = load_prepared_molecule(&dir.join("receptor.fdmol")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        // PEG keeps the generic charge domain; the option token is the marker.
+        let mut stripped = loaded.clone();
+        stripped.remarks.retain(|r| !r.contains("charge-domain"));
+        for molecule in [&rec.prepared, &loaded, &stripped] {
+            assert!(
+                matches!(
+                    fd_chem::ad4::validate_prepared_charge_domain(molecule),
+                    Err(fd_core::EvalError::InvalidInput(m)) if m.contains("fixed-PEG")
+                ),
+                "{:?}",
+                molecule.provenance
+            );
+            assert!(fd_chem::ad4::PreparedAd4::new(molecule, &lig).is_err());
+            assert!(matches!(
+                fd_chem::ferrum::PreparedFerrum::new(molecule, &lig),
+                Err(fd_core::EvalError::InvalidInput(m)) if m.contains("fixed-PEG")
+            ));
+        }
+    }
+    // Artifacts without PEG keep their own verdicts.
+    let edo = retain(&pocket_solvent()).unwrap();
+    fd_chem::ad4::validate_prepared_charge_domain(&edo.prepared).unwrap();
+    let via_peg_api = peg_ok(&pocket_solvent()).receptor;
+    fd_chem::ad4::validate_prepared_charge_domain(&via_peg_api.prepared).unwrap();
 }

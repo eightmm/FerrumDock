@@ -60,6 +60,19 @@ pub(crate) fn is_native_dms_receptor(molecule: &crate::PreparedMolecule) -> bool
     has_native_marker(molecule, DMS_CHARGE_DOMAIN, DMS_OPTION_TOKEN)
 }
 
+pub(crate) const PEG_OPTION_TOKEN: &str = "retain-peg=peg-ccd-v1";
+
+/// True when option provenance records a retained fixed PEG. PEG keeps the
+/// generic Gasteiger charge domain, so the option token is the only marker.
+pub(crate) fn is_native_peg_receptor(molecule: &crate::PreparedMolecule) -> bool {
+    molecule.provenance.preparation_tool == PREPARATION_TOOL
+        && molecule
+            .provenance
+            .preparation_options
+            .split_whitespace()
+            .any(|t| t == PEG_OPTION_TOKEN)
+}
+
 fn has_native_marker(molecule: &crate::PreparedMolecule, domain: &str, token: &str) -> bool {
     let domain = format!("REMARK FerrumDock charge-domain {domain}");
     molecule.remarks.iter().any(|line| *line == domain)
@@ -161,19 +174,25 @@ fn colocated_ion_error(
     ))
 }
 
-/// Receipts of the retained EDO/GOL groups (`dms == false`) or DMS groups.
+/// Which retained family a receipt list covers.
+#[derive(Clone, Copy)]
+enum ReceiptFamily {
+    EdoGol,
+    Dms,
+    Peg,
+}
+
+/// Receipts of the retained EDO/GOL, DMS or PEG groups.
 fn receipt_groups(
     atoms: &[ReceptorAtom],
     source_hydrogens: &[SolventSourceHydrogenDecl],
     merged: &[MergedSolventHydrogen],
-    dms: bool,
+    family: ReceiptFamily,
 ) -> Result<Vec<RetainedSolventGroup>, Error> {
-    let member = |a: &ReceptorAtom| {
-        if dms {
-            a.retained_dms
-        } else {
-            a.retained_solvent
-        }
+    let member = |a: &ReceptorAtom| match family {
+        ReceiptFamily::EdoGol => a.retained_solvent,
+        ReceiptFamily::Dms => a.retained_dms,
+        ReceiptFamily::Peg => a.retained_peg,
     };
     let mut groups: Vec<RetainedSolventGroup> = Vec::new();
     for (idx, atom) in atoms.iter().enumerate().filter(|(_, a)| member(a)) {
@@ -438,6 +457,25 @@ pub(super) fn serialize_and_validate_with_modeled(
     preparation_options: &str,
     hydrogen_policy: HydrogenPolicy,
 ) -> Result<(PreparedReceptor, Vec<ModeledSolventHydrogen>), Error> {
+    serialize_and_validate_all(typed, molecule_id, preparation_options, hydrogen_policy)
+        .map(|(receptor, modeled, _)| (receptor, modeled))
+}
+
+/// [`serialize_and_validate_with_modeled`] that also returns the retained-PEG
+/// receipts (empty unless a PEG group was admitted).
+pub(super) fn serialize_and_validate_all(
+    typed: TypedReceptorGraph,
+    molecule_id: &str,
+    preparation_options: &str,
+    hydrogen_policy: HydrogenPolicy,
+) -> Result<
+    (
+        PreparedReceptor,
+        Vec<ModeledSolventHydrogen>,
+        Vec<RetainedSolventGroup>,
+    ),
+    Error,
+> {
     if molecule_id.is_empty()
         || molecule_id
             .chars()
@@ -480,13 +518,19 @@ pub(super) fn serialize_and_validate_with_modeled(
         &typed.graph.atoms,
         &typed.graph.solvent_source_hydrogens,
         &typed.merged_solvent_hydrogens,
-        false,
+        ReceiptFamily::EdoGol,
     )?;
     let retained_dms_groups = receipt_groups(
         &typed.graph.atoms,
         &typed.graph.dms_source_hydrogens,
         &typed.merged_dms_hydrogens,
-        true,
+        ReceiptFamily::Dms,
+    )?;
+    let retained_peg_groups = receipt_groups(
+        &typed.graph.atoms,
+        &typed.graph.peg_source_hydrogens,
+        &typed.merged_peg_hydrogens,
+        ReceiptFamily::Peg,
     )?;
     let retained_sulfate_groups = retained_sulfate_groups(&typed.graph.atoms)?;
     let modeled_solvent_hydrogens = modeled_hydrogen_receipts(&typed)?;
@@ -517,7 +561,8 @@ pub(super) fn serialize_and_validate_with_modeled(
     let check_colocation = !fixed_ions.is_empty()
         || !retained_solvent_groups.is_empty()
         || !retained_sulfate_groups.is_empty()
-        || !retained_dms_groups.is_empty();
+        || !retained_dms_groups.is_empty()
+        || !retained_peg_groups.is_empty();
     let mut seen_coords: HashMap<CoordKey, usize> = if !check_colocation {
         HashMap::new()
     } else {
@@ -546,7 +591,8 @@ pub(super) fn serialize_and_validate_with_modeled(
             let is_ion = atom.ion_source.is_some()
                 || atom.retained_solvent
                 || atom.retained_sulfate
-                || atom.retained_dms;
+                || atom.retained_dms
+                || atom.retained_peg;
             match seen_coords.entry(key) {
                 Entry::Vacant(slot) => {
                     slot.insert(idx);
@@ -559,6 +605,7 @@ pub(super) fn serialize_and_validate_with_modeled(
                         || prev_atom.retained_solvent
                         || prev_atom.retained_sulfate
                         || prev_atom.retained_dms
+                        || prev_atom.retained_peg
                     {
                         let (ion_idx, other_idx) = if is_ion {
                             (idx, prev_idx)
@@ -591,6 +638,7 @@ pub(super) fn serialize_and_validate_with_modeled(
             || atom.retained_solvent
             || atom.retained_sulfate
             || atom.retained_dms
+            || atom.retained_peg
         {
             "HETATM"
         } else {
@@ -712,5 +760,6 @@ pub(super) fn serialize_and_validate_with_modeled(
             fixed_ions,
         },
         modeled_solvent_hydrogens,
+        retained_peg_groups,
     ))
 }
