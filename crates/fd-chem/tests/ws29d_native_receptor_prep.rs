@@ -6254,6 +6254,63 @@ fn retained_peg_is_additive_and_leaves_every_other_lane_byte_identical() {
     .unwrap();
 }
 
+/// Two complete observed-H PEG residues related by a point reflection whose
+/// heavy atoms stay > 2.0 A apart while the retained HO1 pair is ~0.2 A apart.
+fn reciprocal_peg_pair(second_mirrored: bool) -> String {
+    let first = PEG_ROWS
+        .iter()
+        .map(|&(n, p)| (n.to_owned(), [p[0] + 20.0, p[1] - 20.0, p[2]]))
+        .collect::<Vec<_>>();
+    let second = PEG_ROWS
+        .iter()
+        .map(|&(n, p)| {
+            let q = if second_mirrored {
+                [19.326 - p[0], -22.010 - p[1], p[2]]
+            } else {
+                [p[0] + 40.0, p[1] - 20.0, p[2]]
+            };
+            (n.to_owned(), q)
+        })
+        .collect::<Vec<_>>();
+    if second_mirrored {
+        let dist = |a: &[f64; 3], b: &[f64; 3]| {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        };
+        let (mut heavy, mut ho1) = (f64::INFINITY, f64::INFINITY);
+        for (i, (an, a)) in first.iter().enumerate() {
+            for (j, (bn, b)) in second.iter().enumerate() {
+                if i < 7 && j < 7 {
+                    heavy = heavy.min(dist(a, b));
+                }
+                if an == "HO1" && bn == "HO1" {
+                    ho1 = dist(a, b);
+                }
+            }
+        }
+        assert!(heavy > 2.0, "heavy-atom floor {heavy}");
+        assert!((ho1 - 0.2).abs() < 0.05, "HO1 separation {ho1}");
+    }
+    format!(
+        "{}{}",
+        peg_from(&first, 20, 401),
+        peg_from(&second, 60, 402)
+    )
+}
+
+#[test]
+fn observed_peg_hydrogens_are_clash_checked_against_other_groups() {
+    let clash = reciprocal_peg_pair(true);
+    match peg_with(&clash, &NativeReceptorOptions::default()) {
+        Err(NativeReceptorError::Geometry(m)) => {
+            assert!(m.contains("observed hydrogen HO1 of PEG"), "{m}");
+            assert!(m.contains("PEG402") && m.contains("(< 1.5 A)"), "{m}");
+        }
+        other => panic!("expected observed-H contact rejection, got {other:?}"),
+    }
+    let ok = peg_ok(&reciprocal_peg_pair(false));
+    assert_eq!(ok.retained_peg_groups.len(), 2);
+}
+
 #[test]
 fn retained_peg_rejects_wrong_partial_disordered_and_nonneutral_groups() {
     let heavy = peg_text(20, 401, 7);

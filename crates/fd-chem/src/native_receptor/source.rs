@@ -1074,6 +1074,9 @@ fn build_from_records(
     // Heavy-only PEG groups: every hydrogen is constructed, so each is checked
     // against the whole receptor once all residues exist (no GOL receipts).
     let mut generated_peg_groups: Vec<ResKey> = Vec::new();
+    // Complete observed-H PEG groups: their source hydrogens get the same
+    // whole-receptor clash floors against every atom outside the group.
+    let mut observed_peg_groups: Vec<ResKey> = Vec::new();
     for (key, spec, group) in &retained_solvent {
         let is_dms = spec.code == DMS_SPEC.code;
         let is_peg = spec.code == PEG_SPEC.code;
@@ -1137,8 +1140,12 @@ fn build_from_records(
         // Admission guarantees heavy atoms only, every CCD hydrogen, or (modelled-OH
         // opt-in) every CCD hydrogen but one GOL hydroxyl hydrogen.
         let observed = group.len() > spec.atoms.len();
-        if is_peg && !observed {
-            generated_peg_groups.push(*key);
+        if is_peg {
+            if observed {
+                observed_peg_groups.push(*key);
+            } else {
+                generated_peg_groups.push(*key);
+            }
         }
         for &(parent, hnames) in spec.hydrogens {
             let parent_idx = idx_by_name[parent];
@@ -1326,6 +1333,7 @@ fn build_from_records(
     let adj = build_adj(atoms.len(), &bonds);
     check_modeled_hydrogens(&atoms, &adj, &modeled_solvent_hydrogens)?;
     check_generated_peg_hydrogens(&atoms, &adj, &generated_peg_groups)?;
+    check_observed_peg_hydrogen_clashes(&atoms, &observed_peg_groups)?;
 
     Ok(ReceptorGraph {
         source_sha256: records.source_sha256.clone(),
@@ -2775,6 +2783,45 @@ fn check_generated_peg_hydrogens(
             return Err(Error::Geometry(format!("{label} is not singly bonded")));
         };
         check_generated_hydrogen_geometry(&label, &atoms[parent].atom_name, atoms, adj, h, parent)?;
+    }
+    Ok(())
+}
+
+/// Every source hydrogen of a complete observed PEG gets the same whole-receptor
+/// floors as a constructed one (non-parent heavy atom 1.5 A, other hydrogen
+/// 1.0 A) against every atom outside its own group. Bonded and within-group
+/// pairs are already justified by `check_observed_hydrogens`.
+fn check_observed_peg_hydrogen_clashes(
+    atoms: &[ReceptorAtom],
+    groups: &[ResKey],
+) -> Result<(), Error> {
+    let key = |a: &ReceptorAtom| (a.chain, a.residue_seq, a.insertion_code);
+    for ha in atoms.iter().filter(|a| {
+        a.retained_peg
+            && a.element == Element::H
+            && !matches!(a.source, AtomSource::Generated)
+            && groups.contains(&key(a))
+    }) {
+        for other in atoms.iter().filter(|o| key(o) != key(ha)) {
+            let dist = (other.position_angstrom - ha.position_angstrom).norm();
+            let floor = if other.element == Element::H {
+                SOLVENT_H_H_MIN_ANGSTROM
+            } else {
+                SOLVENT_H_NON_PARENT_MIN_ANGSTROM
+            };
+            if dist.is_nan() || dist < floor {
+                return Err(Error::Geometry(format!(
+                    "observed hydrogen {} of PEG {}{}{} lies {dist:.3} A from {} {}{} (< {floor} A)",
+                    ha.atom_name,
+                    ha.chain,
+                    ha.residue_seq,
+                    ha.insertion_code.unwrap_or(' '),
+                    other.atom_name,
+                    other.residue_name,
+                    other.residue_seq
+                )));
+            }
+        }
     }
     Ok(())
 }
