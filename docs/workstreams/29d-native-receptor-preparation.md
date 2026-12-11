@@ -424,3 +424,57 @@ the modelled direction.
 - Limits: synthetic tests only (no real PDB or scoring-accuracy evidence); the
   O-H torsion is one deterministic choice; the 1.5/1.0/2.0/3.2 A floors are the
   existing solvent-hydrogen and contact policy values, not fitted to data.
+
+## D12: Opt-in retention of standalone neutral PEG (library API, experimental)
+`prepare_pdb_receptor_retaining_peg(bytes, options) -> PegReceptor` retains
+complete PDB CCD `PEG` (di(hydroxyethyl)ether, neutral C4H10O3; RCSB
+`ligand/PEG` and `files.rcsb.org/ligands/view/PEG.cif`, CC0, covered by
+`THIRD_PARTY_NOTICES`) `HETATM` groups as fixed components for Vina/Vinardo,
+together with ordinary EDO/GOL retention (same admission as
+`prepare_pdb_receptor_retaining_solvent`). Existing entry points, including
+omission, sulfate, DMS, modelled GOL and typed, are unchanged and still refuse
+PEG (`unsupported HETATM PEG`); no PEG input is admitted implicitly.
+`PegReceptor { receptor, retained_peg_groups }` wraps the unchanged
+`PreparedReceptor` shape (the exhaustive-destructure test still holds).
+- CCD graph: heavy atoms `O1 C1 C2 O2 C3 C4 O4`, six single bonds
+  `O1-C1-C2-O2-C3-C4-O4`; terminal hydroxyls `O1/HO1` and `O4/HO4`, ether `O2`;
+  hydrogens `H11 H12`, `H21 H22`, `H31 H32`, `H41 H42`. Output order is the
+  heavy atoms, then hydrogens in CCD order; no stereocentre.
+- Shapes: heavy-only (the ten hydrogens are modelled from heavy-atom geometry by
+  the existing placement, `source_hydrogens` empty; no experimental-position
+  claim) or the complete observed ten (source coordinates used as given,
+  receipted with retain/merge disposition and transferred Gasteiger charge).
+  Any partial, duplicate, unknown or geometrically invalid hydrogen set rejects.
+- Admission reuses the D08a/DMS group code with reciprocal CONECT required:
+  occupancy 1.00, no altloc, declared elements, neutral-or-blank charge, exact
+  names, plausible C-C/C-O lengths, no LINK/SLTBRG, CONECT absent, exactly the
+  six reciprocal heavy bonds, or those plus every parent-H bond (all listed
+  from both atoms; one-way, partial, non-CCD, dangling or external edges
+  reject), no other-residue heavy atom within 2.0 A of any PEG heavy atom, and
+  no metal or undeclared-element `HETATM` within 3.2 A of an oxygen.
+- Charges are the generic 12-iteration Gasteiger set with the existing sp3 rows;
+  no new type or force-field alias. Regression references (independent RDKit
+  2026.09.3, isolated unmerged PEG): O1/O4 -0.39398, C1/C4 +0.06650, C2/C3
+  +0.06984, O2 -0.37669, hydroxyl H +0.21016, C1/C4 H +0.05881, C2/C3 H
+  +0.05910. Roles: O1/O4 donor-acceptor, O2 acceptor, C polar (`CP`).
+- Provenance: `retain-peg=peg-ccd-v1` (plus `peg-hydrogens=observed-complete-v1`
+  for observed hydrogens) only when a PEG group is present; otherwise the
+  artifact is byte-identical to the base retention API. The charge-domain remark
+  stays generic, so the option token is the marker: `validate_prepared_charge_domain`
+  (AD4) and `PreparedFerrum::new` refuse it.
+- Tests (`ws29d_native_receptor_prep`, `retained_peg_*`): both shapes with
+  charges/types/roles/receipts, byte identity and old-entry-point refusals,
+  negative selection and contact/CONECT/LINK gates, same direct and grid score
+  as an independently composed explicit fixture for Vina and Vinardo, AD4/Ferrum
+  refusal. Synthetic geometry; no corpus or real-structure scoring evidence.
+- Heavy-only groups construct every hydrogen; after all residues exist each is
+  checked with the modelled-H geometry (O-H/C-H length, angle at the parent,
+  1.5 A non-parent heavy and 1.0 A hydrogen floors against the whole receptor),
+  so a constructed HO1 landing 1.15 A from a neighbouring SER OG fails closed
+  (`Geometry`) although all heavy separations exceed 2 A. This guard is PEG-only,
+  adds no GOL receipt, and leaves EDO/GOL output untouched.
+  Coverage limit: the two geminal hydrogens of a CH2 are chemically equivalent
+  in PEG, so no wrong-branch (swapped H11/H12) case is chemically
+  discriminating; no angle-valid swap test is claimed.
+- Not composed with sulfate, DMS, modelled GOL or omission; no CLI surface, no
+  mmCIF or typed lane.
