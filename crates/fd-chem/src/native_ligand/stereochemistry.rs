@@ -259,6 +259,67 @@ pub(super) fn validate(
             (Element::P, Element::O | Element::S) | (Element::O | Element::S, Element::P) => {
                 continue
             }
+            (Element::N, Element::O) | (Element::O, Element::N) => {
+                let (n, o_double) = if elements.0 == Element::N {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                let terminal_o = |o: usize, charge: i8, order: BondOrder| {
+                    graph.atoms[o].element == Element::O
+                        && graph.atoms[o].formal_charge == charge
+                        && graph.missing_hydrogens[o] == 0
+                        && matches!(
+                            graph.adj[o].as_slice(),
+                            &[(nb, e)]
+                                if nb == n
+                                    && !graph.bonds[e].aromatic
+                                    && graph.bonds[e].order == order
+                        )
+                };
+                let is_nitro = graph.atoms[n].element == Element::N
+                    && graph.atoms[n].formal_charge == 1
+                    && graph.missing_hydrogens[n] == 0
+                    && graph.adj[n].len() == 3
+                    && terminal_o(o_double, 0, BondOrder::Double)
+                    && {
+                        let (mut valence, mut c_single, mut o_minus, mut matched_o) =
+                            (0usize, 0usize, 0usize, 0usize);
+                        for &(j, e) in &graph.adj[n] {
+                            let edge = &graph.bonds[e];
+                            if edge.aromatic {
+                                valence = 0;
+                                break;
+                            }
+                            valence += match edge.order {
+                                BondOrder::Single => 1,
+                                BondOrder::Double => 2,
+                                BondOrder::Triple => 3,
+                                BondOrder::Aromatic => {
+                                    valence = 0;
+                                    break;
+                                }
+                            };
+                            if j == o_double && edge.order == BondOrder::Double {
+                                matched_o += 1;
+                            } else if edge.order == BondOrder::Single
+                                && graph.atoms[j].element == Element::C
+                                && graph.atoms[j].formal_charge == 0
+                            {
+                                c_single += 1;
+                            } else if edge.order == BondOrder::Single
+                                && terminal_o(j, -1, BondOrder::Single)
+                            {
+                                o_minus += 1;
+                            }
+                        }
+                        valence == 4 && matched_o == 1 && c_single == 1 && o_minus == 1
+                    };
+                if is_nitro {
+                    continue;
+                }
+                return Err(error("unsupported non-carbon double bond stereo"));
+            }
             (Element::C, Element::C) => {}
             // Acyclic imine, oxime, hydrazone; ring C=N has no E/Z here.
             (Element::C, Element::N) | (Element::N, Element::C) => {

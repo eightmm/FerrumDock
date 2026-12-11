@@ -1001,6 +1001,653 @@ fn source_admission_preserves_the_shared_charge_boundary() {
     assert!(matches!(result, Err(NativeLigandError::Admission(actual)) if actual == error));
 }
 
+fn nitromethane(swap_oxygens: bool) -> ([Atom<'static>; 7], [Connection; 6]) {
+    let double_o = atom("O", 2.08, 1.08, 0.);
+    let single_o_minus = Atom {
+        options: " CHG=-1",
+        ..atom("O", 2.08, -1.08, 0.)
+    };
+    let (o3, o4, b3, b4) = if swap_oxygens {
+        (single_o_minus, double_o, 1, 2)
+    } else {
+        (double_o, single_o_minus, 2, 1)
+    };
+    (
+        [
+            atom("C", 0., 0., 0.),
+            Atom {
+                options: " CHG=1",
+                ..atom("N", 1.49, 0., 0.)
+            },
+            o3,
+            o4,
+            atom("H", -0.36, 1.03, 0.),
+            atom("H", -0.36, -0.51, 0.89),
+            atom("H", -0.36, -0.51, -0.89),
+        ],
+        [
+            (1, 2, 1),
+            (2, 3, b3),
+            (2, 4, b4),
+            (1, 5, 1),
+            (1, 6, 1),
+            (1, 7, 1),
+        ],
+    )
+}
+
+#[test]
+fn achiral_terminal_nitro_is_admitted_without_double_bond_stereo_or_graph_rewrite() {
+    use fd_chem::{BondOrder, Element};
+
+    for swap_oxygens in [false, true] {
+        let (atoms, mut bonds) = nitromethane(swap_oxygens);
+        let expected_charges = if swap_oxygens {
+            [0, 1, -1, 0]
+        } else {
+            [0, 1, 0, -1]
+        };
+        let expected_orders = if swap_oxygens {
+            [BondOrder::Single, BondOrder::Single, BondOrder::Double]
+        } else {
+            [BondOrder::Single, BondOrder::Double, BondOrder::Single]
+        };
+        for reverse_double in [false, true] {
+            if reverse_double {
+                let idx = if swap_oxygens { 2 } else { 1 };
+                bonds[idx] = (bonds[idx].1, bonds[idx].0, bonds[idx].2);
+            }
+            let text = v3000(&atoms, &bonds, false);
+            let admitted =
+                ValidatedChemicalState::from_sdf(text.as_bytes(), SdfVersion::V3000, 1).unwrap();
+            for addition in [
+                HydrogenAddition::ExplicitOnly,
+                HydrogenAddition::CompleteValence,
+            ] {
+                let vina = prepare_sdf_ligand(
+                    text.as_bytes(),
+                    SdfVersion::V3000,
+                    options(NativeProfile::Vina, addition),
+                )
+                .unwrap();
+                assert_eq!(admitted.as_state().atoms, vina.state().atoms);
+                assert_eq!(admitted.as_state().bonds, vina.state().bonds);
+                exact_source_coords(&vina);
+                assert!(vina.stereo().double_bonds.is_empty());
+                assert!(vina.stereo().tetrahedral_centers.is_empty());
+                assert_eq!(vina.charges().formal_total_e, 0);
+                close(vina.charges().partial_total_e, 0., 1e-12);
+
+                let prepared = vina.prepared();
+                assert_eq!(prepared.torsions().active, 0);
+                let ids: Vec<_> = prepared.atoms().iter().map(|a| a.id).collect();
+                assert_eq!(
+                    ids,
+                    [
+                        NativeAtomId::Source(AtomId(1)),
+                        NativeAtomId::Source(AtomId(2)),
+                        NativeAtomId::Source(AtomId(3)),
+                        NativeAtomId::Source(AtomId(4)),
+                    ]
+                );
+                let elements: Vec<_> = prepared.atoms().iter().map(|a| a.element).collect();
+                assert_eq!(elements, [Element::C, Element::N, Element::O, Element::O]);
+                let charges: Vec<_> = prepared.atoms().iter().map(|a| a.formal_charge).collect();
+                assert_eq!(charges, expected_charges);
+                let bond_summary: Vec<_> = prepared
+                    .bonds()
+                    .iter()
+                    .map(|b| {
+                        (
+                            b.atom_a.min(b.atom_b),
+                            b.atom_a.max(b.atom_b),
+                            b.order,
+                            b.aromatic,
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    bond_summary,
+                    [
+                        (0, 1, expected_orders[0], false),
+                        (1, 2, expected_orders[1], false),
+                        (1, 3, expected_orders[2], false),
+                    ]
+                );
+                assert_eq!(
+                    prepared.xs_types().unwrap().1,
+                    &[
+                        Some(XsAtomType::CP),
+                        Some(XsAtomType::NP),
+                        Some(XsAtomType::OA),
+                        Some(XsAtomType::OA),
+                    ]
+                );
+            }
+
+            let ad4 = prepare_sdf_ligand(
+                text.as_bytes(),
+                SdfVersion::V3000,
+                options(NativeProfile::Ad4, HydrogenAddition::ExplicitOnly),
+            )
+            .unwrap();
+            assert_eq!(ad4.charges().model, PartialChargeModel::ApproximateSigmaV1);
+            assert!(ad4.prepared().ad4_sites().is_none());
+            assert_eq!(
+                [0, 1, 2, 3].map(|i| ad4.prepared().ad4_atom_type(i)),
+                [
+                    Some(Ad4AtomType::C),
+                    Some(Ad4AtomType::N),
+                    Some(Ad4AtomType::OA),
+                    Some(Ad4AtomType::OA),
+                ]
+            );
+
+            let ferrum = prepare_sdf_ligand(
+                text.as_bytes(),
+                SdfVersion::V3000,
+                options(NativeProfile::FerrumS0, HydrogenAddition::ExplicitOnly),
+            )
+            .unwrap();
+            assert_eq!(ferrum.prepared().atoms().len(), 7);
+            assert!(ferrum.stereo().double_bonds.is_empty());
+        }
+    }
+
+    let (atoms, bonds) = nitromethane(false);
+    let v2 =
+        v2000(&atoms, &bonds, false).replace("M  END\n", "M  CHG  2   2   1   4  -1\nM  END\n");
+    let v2_prep = prepare_sdf_ligand(
+        v2.as_bytes(),
+        SdfVersion::V2000,
+        options(NativeProfile::Vinardo, HydrogenAddition::ExplicitOnly),
+    )
+    .unwrap();
+    assert!(v2_prep.stereo().double_bonds.is_empty());
+    assert_eq!(
+        v2_prep.prepared().xs_types().unwrap().1,
+        &[
+            Some(XsAtomType::CP),
+            Some(XsAtomType::NP),
+            Some(XsAtomType::OA),
+            Some(XsAtomType::OA),
+        ]
+    );
+    let exported = fd_chem::native_ligand::export::export_ligand(
+        v2_prep.prepared(),
+        fd_chem::native_ligand::export::ExportOptions {
+            molecule_id: "nitromethane",
+            preparation_options: "test",
+            hydrogens: v2_prep.hydrogens(),
+        },
+    )
+    .unwrap();
+    let round_tripped = fd_chem::prepare_molecule(&exported.fdmol, &exported.pdbqt).unwrap();
+    assert_eq!(
+        round_tripped
+            .atoms
+            .iter()
+            .map(|a| (a.element, a.formal_charge, a.xs_type))
+            .collect::<Vec<_>>(),
+        [
+            (Element::C, Some(0), Some(XsAtomType::CP)),
+            (Element::N, Some(1), Some(XsAtomType::NP)),
+            (Element::O, Some(0), Some(XsAtomType::OA)),
+            (Element::O, Some(-1), Some(XsAtomType::OA)),
+        ]
+    );
+
+    // Composes with observed V2000 carbon/phosphorus stereo options without
+    // relaxing strict carbon parity when chiral_flag is clear.
+    let (base_tet, _) = tetrahedron();
+    let chiral_nitro_atoms = [
+        base_tet[0],
+        base_tet[1],
+        base_tet[2],
+        Atom {
+            options: " CHG=1",
+            ..atom("N", -0.82, 0.82, -0.82)
+        },
+        base_tet[4],
+        atom("O", -1.85, 1.35, -0.45),
+        Atom {
+            options: " CHG=-1",
+            ..atom("O", -0.55, 0.95, -1.98)
+        },
+    ];
+    let chiral_nitro_bonds = [
+        (1, 2, 1),
+        (1, 3, 1),
+        (1, 4, 1),
+        (1, 5, 1),
+        (4, 6, 2),
+        (4, 7, 1),
+    ];
+    let chiral_nitro_v2 = v2000(&chiral_nitro_atoms, &chiral_nitro_bonds, false)
+        .replace("M  END\n", "M  CHG  2   4   1   7  -1\nM  END\n");
+    for strict_res in [
+        prepare_sdf_ligand(
+            chiral_nitro_v2.as_bytes(),
+            SdfVersion::V2000,
+            options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+        )
+        .map(|_| ()),
+        p_prepare(
+            &chiral_nitro_v2,
+            SdfVersion::V2000,
+            NativeProfile::Vina,
+            HydrogenAddition::ExplicitOnly,
+            NativeStereoPolicy::Strict,
+        )
+        .map(|_| ()),
+    ] {
+        assert!(matches!(
+            strict_res,
+            Err(NativeLigandError::Atom(
+                AtomId(1),
+                "tetrahedral center requires consistent absolute CTfile parity"
+            ))
+        ));
+    }
+    let carbon_admitted = observed_v2000(&chiral_nitro_v2).unwrap();
+    assert!(carbon_admitted.stereo().double_bonds.is_empty());
+    assert_eq!(
+        carbon_admitted.stereo_provenance().observed_parity_centers,
+        [NativeAtomId::Source(AtomId(1))]
+    );
+    let composed_admitted = p_prepare(
+        &chiral_nitro_v2,
+        SdfVersion::V2000,
+        NativeProfile::Vina,
+        HydrogenAddition::ExplicitOnly,
+        OBSERVED,
+    )
+    .unwrap();
+    assert!(composed_admitted.observed_phosphorus_centers().is_empty());
+    assert!(composed_admitted
+        .preparation()
+        .stereo()
+        .double_bonds
+        .is_empty());
+    assert_eq!(
+        composed_admitted
+            .preparation()
+            .stereo_provenance()
+            .observed_parity_centers,
+        [NativeAtomId::Source(AtomId(1))]
+    );
+
+    // Aryl nitro on an aromatic ring carbon keeps ring aromaticity and
+    // discrete charge-separated terminal nitro bond orders.
+    let mut aryl = hexagon(["C", "C", "C", "C", "C", "C"]).to_vec();
+    aryl.extend([
+        Atom {
+            options: " CHG=1",
+            ..atom("N", 2.88, 0., 0.)
+        },
+        atom("O", 3.47, 1.08, 0.),
+        Atom {
+            options: " CHG=-1",
+            ..atom("O", 3.47, -1.08, 0.)
+        },
+    ]);
+    let mut aryl_bonds: Vec<_> = HEXAGON_EDGES.iter().map(|&(a, b)| (a, b, 4)).collect();
+    aryl_bonds.extend([(1, 7, 1), (7, 8, 2), (7, 9, 1)]);
+    let nitrobenzene = prepare(&v3000(&aryl, &aryl_bonds, false), NativeProfile::Vina);
+    assert!(nitrobenzene.stereo().double_bonds.is_empty());
+    assert!(nitrobenzene.perception()[..6].iter().all(|b| b.aromatic));
+    assert!(nitrobenzene.perception()[6..].iter().all(|b| !b.aromatic));
+}
+
+#[test]
+fn non_nitro_n_o_lookalikes_and_unsupported_hetero_double_bonds_remain_rejected() {
+    let (valid_atoms, valid_bonds) = nitromethane(false);
+    let valid_v3000 = v3000(&valid_atoms, &valid_bonds, false);
+    let valid_v2000 = v2000(&valid_atoms, &valid_bonds, false)
+        .replace("M  END\n", "M  CHG  2   2   1   4  -1\nM  END\n");
+
+    // Explicit ambiguous cis/trans stereo on nitro N=O must fail closed.
+    let v3_ambiguous = valid_v3000.replace("M  V30 2 2 2 3", "M  V30 2 2 2 3 CFG=2");
+    assert!(prepare_sdf_ligand(
+        v3_ambiguous.as_bytes(),
+        SdfVersion::V3000,
+        options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+    )
+    .is_err());
+    let v2_ambiguous = valid_v2000.replace("  2  3  2  0  0  0  0", "  2  3  2  3  0  0  0");
+    assert!(prepare_sdf_ligand(
+        v2_ambiguous.as_bytes(),
+        SdfVersion::V2000,
+        options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+    )
+    .is_err());
+
+    let stereo_rejected = [
+        (
+            "nitroso C-N=O",
+            v3000(
+                &[
+                    atom("C", 0., 0., 0.),
+                    atom("N", 1.45, 0., 0.),
+                    atom("O", 2.08, 1.05, 0.),
+                ],
+                &[(1, 2, 1), (2, 3, 2)],
+                false,
+            ),
+            (AtomId(2), AtomId(3)),
+        ),
+        (
+            "nitrite ester C-O-N=O",
+            v3000(
+                &[
+                    atom("C", 0., 0., 0.),
+                    atom("O", 1.43, 0., 0.),
+                    atom("N", 2.15, 1.15, 0.),
+                    atom("O", 3.35, 1.15, 0.),
+                ],
+                &[(1, 2, 1), (2, 3, 1), (3, 4, 2)],
+                false,
+            ),
+            (AtomId(3), AtomId(4)),
+        ),
+        (
+            "nitrate ester C-O-[N+](=O)[O-]",
+            v3000(
+                &[
+                    atom("C", 0., 0., 0.),
+                    atom("O", 1.43, 0., 0.),
+                    Atom {
+                        options: " CHG=1",
+                        ..atom("N", 2.25, 1.1, 0.)
+                    },
+                    atom("O", 3.45, 1.1, 0.),
+                    Atom {
+                        options: " CHG=-1",
+                        ..atom("O", 1.65, 2.2, 0.)
+                    },
+                ],
+                &[(1, 2, 1), (2, 3, 1), (3, 4, 2), (3, 5, 1)],
+                false,
+            ),
+            (AtomId(3), AtomId(4)),
+        ),
+        (
+            "nitramine C-NH-[N+](=O)[O-]",
+            v3000(
+                &[
+                    atom("C", 0., 0., 0.),
+                    atom("N", 1.45, 0., 0.),
+                    Atom {
+                        options: " CHG=1",
+                        ..atom("N", 2.25, 1.1, 0.)
+                    },
+                    atom("O", 3.45, 1.1, 0.),
+                    Atom {
+                        options: " CHG=-1",
+                        ..atom("O", 1.65, 2.2, 0.)
+                    },
+                ],
+                &[(1, 2, 1), (2, 3, 1), (3, 4, 2), (3, 5, 1)],
+                false,
+            ),
+            (AtomId(3), AtomId(4)),
+        ),
+        (
+            "nitronic acid C-[N+](=O)OH (missing O- charge / external H)",
+            v3000(
+                &[
+                    atom("C", 0., 0., 0.),
+                    Atom {
+                        options: " CHG=1",
+                        ..atom("N", 1.49, 0., 0.)
+                    },
+                    atom("O", 2.08, 1.08, 0.),
+                    atom("O", 2.08, -1.08, 0.),
+                    atom("H", 3.04, -1.08, 0.),
+                ],
+                &[(1, 2, 1), (2, 3, 2), (2, 4, 1), (4, 5, 1)],
+                false,
+            ),
+            (AtomId(2), AtomId(3)),
+        ),
+        (
+            "O-alkyl nitronate C-[N+](=O)-O-C (external O substituent)",
+            v3000(
+                &[
+                    atom("C", 0., 0., 0.),
+                    Atom {
+                        options: " CHG=1",
+                        ..atom("N", 1.49, 0., 0.)
+                    },
+                    atom("O", 2.08, 1.08, 0.),
+                    atom("O", 2.08, -1.08, 0.),
+                    atom("C", 3.48, -1.08, 0.),
+                ],
+                &[(1, 2, 1), (2, 3, 2), (2, 4, 1), (4, 5, 1)],
+                false,
+            ),
+            (AtomId(2), AtomId(3)),
+        ),
+        (
+            "protonated C-[NH+]=O without O-",
+            v3000(
+                &[
+                    atom("C", 0., 0., 0.),
+                    Atom {
+                        options: " CHG=1",
+                        ..atom("N", 1.45, 0., 0.)
+                    },
+                    atom("O", 2.08, 1.08, 0.),
+                    atom("H", 1.95, -0.88, 0.),
+                ],
+                &[(1, 2, 1), (2, 3, 2), (2, 4, 1)],
+                false,
+            ),
+            (AtomId(2), AtomId(3)),
+        ),
+        (
+            "thionitroso C-N=S",
+            v3000(
+                &[
+                    atom("C", 0., 0., 0.),
+                    atom("N", 1.45, 0., 0.),
+                    atom("S", 2.25, 1.35, 0.),
+                ],
+                &[(1, 2, 1), (2, 3, 2)],
+                false,
+            ),
+            (AtomId(2), AtomId(3)),
+        ),
+        (
+            "phosphaalkene C=P",
+            v3000(
+                &[
+                    atom("C", -1.45, 0.2, 0.),
+                    atom("C", 0., 0., 0.),
+                    atom("P", 1.67, 0., 0.),
+                    atom("C", 2.65, 1.45, 0.),
+                ],
+                &[(1, 2, 1), (2, 3, 2), (3, 4, 1)],
+                false,
+            ),
+            (AtomId(2), AtomId(3)),
+        ),
+        (
+            "azo N=N",
+            v3000(
+                &[
+                    atom("C", -1.35, 0.8, 0.),
+                    atom("N", 0., 0., 0.),
+                    atom("N", 1.25, 0., 0.),
+                    atom("C", 2.1, -1.1, 0.),
+                ],
+                &[(1, 2, 1), (2, 3, 2), (3, 4, 1)],
+                false,
+            ),
+            (AtomId(2), AtomId(3)),
+        ),
+    ];
+    for (name, sdf, (first, second)) in stereo_rejected {
+        for err in [
+            prepare_sdf_ligand(
+                sdf.as_bytes(),
+                SdfVersion::V3000,
+                options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+            )
+            .expect_err(name),
+            observed(
+                &sdf,
+                SdfVersion::V3000,
+                HydrogenAddition::CompleteValence,
+                OBSERVED,
+            )
+            .expect_err(name),
+            p_prepare(
+                &sdf,
+                SdfVersion::V3000,
+                NativeProfile::Vina,
+                HydrogenAddition::CompleteValence,
+                NativeStereoPolicy::Strict,
+            )
+            .expect_err(name),
+            p_prepare(
+                &sdf,
+                SdfVersion::V3000,
+                NativeProfile::Vina,
+                HydrogenAddition::CompleteValence,
+                OBSERVED,
+            )
+            .expect_err(name),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    NativeLigandError::Bond(
+                        a,
+                        b,
+                        "unsupported non-carbon double bond stereo"
+                    ) if a == first && b == second
+                ),
+                "{name}: unexpected error {err:?}"
+            );
+        }
+    }
+
+    // Preserved #268 acyclic C=N imine/oxime contract: 3D-resolved geometry
+    // perceives E/Z, while collinear N-substituent geometry fails closed.
+    for (name, resolved, collinear) in [
+        (
+            "imine C=N",
+            v3000(
+                &[
+                    atom("C", -0.7, 1.2, 0.),
+                    atom("C", 0., 0., 0.),
+                    atom("N", 1.28, 0., 0.),
+                    atom("C", 2.05, 1.22, 0.),
+                ],
+                &[(1, 2, 1), (2, 3, 2), (3, 4, 1)],
+                false,
+            ),
+            v3000(
+                &[
+                    atom("C", -0.7, 1.2, 0.),
+                    atom("C", 0., 0., 0.),
+                    atom("N", 1.28, 0., 0.),
+                    atom("C", 2.70, 0., 0.),
+                ],
+                &[(1, 2, 1), (2, 3, 2), (3, 4, 1)],
+                false,
+            ),
+        ),
+        (
+            "oxime C=N-OH",
+            v3000(
+                &[
+                    atom("C", -0.7, 1.2, 0.),
+                    atom("C", 0., 0., 0.),
+                    atom("N", 1.28, 0., 0.),
+                    atom("O", 2.05, 1.15, 0.),
+                ],
+                &[(1, 2, 1), (2, 3, 2), (3, 4, 1)],
+                false,
+            ),
+            v3000(
+                &[
+                    atom("C", -0.7, 1.2, 0.),
+                    atom("C", 0., 0., 0.),
+                    atom("N", 1.28, 0., 0.),
+                    atom("O", 2.68, 0., 0.),
+                ],
+                &[(1, 2, 1), (2, 3, 2), (3, 4, 1)],
+                false,
+            ),
+        ),
+    ] {
+        let prep = prepare_sdf_ligand(
+            resolved.as_bytes(),
+            SdfVersion::V3000,
+            options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+        )
+        .unwrap_or_else(|err| panic!("{name}: {err:?}"));
+        assert_eq!(prep.stereo().double_bonds.len(), 1, "{name}");
+        assert_eq!(
+            prep.stereo().double_bonds[0].stereo,
+            BondStereo::Z,
+            "{name}"
+        );
+        assert!(
+            matches!(
+                prepare_sdf_ligand(
+                    collinear.as_bytes(),
+                    SdfVersion::V3000,
+                    options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+                ),
+                Err(NativeLigandError::Bond(
+                    AtomId(2),
+                    AtomId(3),
+                    "alkene 3D geometry does not uniquely encode cis or trans"
+                ))
+            ),
+            "{name} collinear geometry must fail closed"
+        );
+    }
+
+    // Missing or altered formal charges on a nitro connectivity fail closed
+    // across both ExplicitOnly and CompleteValence.
+    for (name, bad) in [
+        ("missing N+ charge", valid_v3000.replace(" CHG=1", "")),
+        ("missing O- charge", valid_v3000.replace(" CHG=-1", "")),
+        (
+            "uncharged both",
+            valid_v3000.replace(" CHG=1", "").replace(" CHG=-1", ""),
+        ),
+        ("wrong N charge", valid_v3000.replace("CHG=1", "CHG=2")),
+        ("wrong O charge", valid_v3000.replace("CHG=-1", "CHG=-2")),
+        (
+            "pentavalent uncharged N(=O)=O",
+            valid_v3000
+                .replace(" CHG=1", "")
+                .replace(" CHG=-1", "")
+                .replace("M  V30 3 1 2 4", "M  V30 3 2 2 4"),
+        ),
+    ] {
+        for addition in [
+            HydrogenAddition::ExplicitOnly,
+            HydrogenAddition::CompleteValence,
+        ] {
+            assert!(
+                prepare_sdf_ligand(
+                    bad.as_bytes(),
+                    SdfVersion::V3000,
+                    options(NativeProfile::Vina, addition),
+                )
+                .is_err(),
+                "unexpectedly accepted {name} ({addition:?})"
+            );
+        }
+    }
+}
+
 #[test]
 fn invalid_or_ambiguous_source_records_fail_closed() {
     let (atoms, bonds) = butanol();
