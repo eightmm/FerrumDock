@@ -2,8 +2,8 @@
 //! strict `fd_chem::prepare_molecule` round-trip validation.
 
 use super::charges::TypedReceptorGraph;
-use super::source::ReceptorAtom;
-use super::{FixedIonSite, NativeReceptorError as Error, PreparedReceptor};
+use super::source::{AtomSource, ReceptorAtom};
+use super::{FixedIonSite, NativeReceptorError as Error, PreparedReceptor, RetainedSolventGroup};
 use crate::{prepare_molecule, sha256_hex, BondOrder, Element, HydrogenPolicy};
 use std::collections::{hash_map::Entry, HashMap};
 use std::fmt::Write as _;
@@ -110,6 +110,38 @@ fn colocated_ion_error(
     ))
 }
 
+fn retained_solvent_groups(atoms: &[ReceptorAtom]) -> Vec<RetainedSolventGroup> {
+    let mut groups: Vec<RetainedSolventGroup> = Vec::new();
+    for (idx, atom) in atoms.iter().enumerate().filter(|(_, a)| a.retained_solvent) {
+        let new_group = groups.last().is_none_or(|g| {
+            (g.chain, g.residue_seq, g.insertion_code)
+                != (atom.chain, atom.residue_seq, atom.insertion_code)
+        });
+        if new_group {
+            groups.push(RetainedSolventGroup {
+                chain: atom.chain,
+                residue_seq: atom.residue_seq,
+                insertion_code: atom.insertion_code,
+                residue_name: atom.residue_name.clone(),
+                model: None,
+                atom_names: Vec::new(),
+                source_serials: Vec::new(),
+                source_lines: Vec::new(),
+                output_serials: Vec::new(),
+            });
+        }
+        let group = groups.last_mut().expect("group pushed above");
+        group.output_serials.push(idx + 1);
+        if let AtomSource::Record { info, line, .. } = &atom.source {
+            group.model = info.model;
+            group.atom_names.push(atom.atom_name.clone());
+            group.source_serials.push(info.serial);
+            group.source_lines.push(*line);
+        }
+    }
+    groups
+}
+
 pub(super) fn serialize_and_validate(
     typed: TypedReceptorGraph,
     molecule_id: &str,
@@ -154,6 +186,7 @@ pub(super) fn serialize_and_validate(
             })
         })
         .collect();
+    let retained_solvent_groups = retained_solvent_groups(&typed.graph.atoms);
     if fixed_ions.is_empty() {
         writeln!(pdbqt, "{CHARGE_DOMAIN_REMARK}").expect("String write");
     } else {
@@ -164,7 +197,8 @@ pub(super) fn serialize_and_validate(
         .expect("String write");
     }
 
-    let mut seen_coords: HashMap<CoordKey, usize> = if fixed_ions.is_empty() {
+    let check_colocation = !fixed_ions.is_empty() || !retained_solvent_groups.is_empty();
+    let mut seen_coords: HashMap<CoordKey, usize> = if !check_colocation {
         HashMap::new()
     } else {
         HashMap::with_capacity(typed.graph.atoms.len())
@@ -183,13 +217,13 @@ pub(super) fn serialize_and_validate(
         let x = coord_field(atom.position_angstrom.x, serial)?;
         let y = coord_field(atom.position_angstrom.y, serial)?;
         let z = coord_field(atom.position_angstrom.z, serial)?;
-        if !fixed_ions.is_empty() {
+        if check_colocation {
             let key = [
                 canonical_coord_bytes(&x),
                 canonical_coord_bytes(&y),
                 canonical_coord_bytes(&z),
             ];
-            let is_ion = atom.ion_source.is_some();
+            let is_ion = atom.ion_source.is_some() || atom.retained_solvent;
             match seen_coords.entry(key) {
                 Entry::Vacant(slot) => {
                     slot.insert(idx);
@@ -197,7 +231,7 @@ pub(super) fn serialize_and_validate(
                 Entry::Occupied(slot) => {
                     let prev_idx = *slot.get();
                     let prev_atom = &typed.graph.atoms[prev_idx];
-                    if is_ion || prev_atom.ion_source.is_some() {
+                    if is_ion || prev_atom.ion_source.is_some() || prev_atom.retained_solvent {
                         let (ion_idx, other_idx) = if is_ion {
                             (idx, prev_idx)
                         } else {
@@ -225,7 +259,7 @@ pub(super) fn serialize_and_validate(
             )));
         }
         let ad = typed.ad_types[idx].code();
-        let record = if atom.ion_source.is_some() {
+        let record = if atom.ion_source.is_some() || atom.retained_solvent {
             "HETATM"
         } else {
             "ATOM  "
@@ -330,6 +364,9 @@ pub(super) fn serialize_and_validate(
         disulfide_count: typed.graph.disulfide_count,
         inferred_disulfides: typed.graph.inferred_disulfides,
         omitted_incomplete_residues: typed.graph.omitted_incomplete_residues,
+        omitted_solvent_groups: typed.graph.omitted_solvent_groups,
+        solvent_omission_scope: None,
+        retained_solvent_groups,
         peptide_bond_count: typed.graph.peptide_bond_count,
         chain_breaks: typed.graph.chain_breaks,
         dropped_hetero_count: typed.graph.dropped_hetero_count,

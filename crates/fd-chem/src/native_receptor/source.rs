@@ -4,8 +4,9 @@
 use super::templates::{build_residue_template, resolve_residue_name, Hybrid, ResidueTemplate};
 use super::{
     AltlocPolicy, DisulfidePolicy, FixedIonPolicy, HeteroPolicy, InferredDisulfide,
-    NativeReceptorError as Error, NativeReceptorOptions, OmittedResidue, MAX_RECEPTOR_ATOMS,
-    MAX_RECEPTOR_BYTES, OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM,
+    NativeReceptorError as Error, NativeReceptorOptions, OmittedResidue, OmittedSolventGroup,
+    SolventOmissionScope, MAX_RECEPTOR_ATOMS, MAX_RECEPTOR_BYTES,
+    OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM,
 };
 use crate::gateway::{
     parse_mmcif_atom_sites, parse_pdb_raw_records, AtomRecordKind, Declared, PdbAtomInfo,
@@ -13,6 +14,7 @@ use crate::gateway::{
 };
 use crate::{Bond, BondOrder, Element};
 use fd_core::Vec3;
+use fd_scoring::SearchBox;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,6 +32,15 @@ impl std::fmt::Display for ResidueKey {
         }
         Ok(())
     }
+}
+
+/// How complete neutral EDO/GOL `HETATM` groups are treated. `Omit` is the
+/// experimental box-scoped API; `Retain` keeps them as fixed receptor atoms.
+#[derive(Clone, Copy)]
+pub(super) enum SolventMode<'a> {
+    Off,
+    Omit(&'a SolventOmissionScope),
+    Retain,
 }
 
 /// Source record of a fixed ion; `None` for every polymer atom and hydrogen.
@@ -80,6 +91,8 @@ pub(super) struct ReceptorAtom {
     pub partial_charge_e: f64,
     pub is_cys_disulfide: bool,
     pub ion_source: Option<IonSource>,
+    /// Atom of a retained complete EDO/GOL group (heavy atom or generated H).
+    pub retained_solvent: bool,
     pub source: AtomSource,
 }
 
@@ -101,6 +114,7 @@ pub(super) struct ReceptorGraph {
     pub disulfide_count: usize,
     pub inferred_disulfides: Vec<InferredDisulfide>,
     pub omitted_incomplete_residues: Vec<OmittedResidue>,
+    pub omitted_solvent_groups: Vec<OmittedSolventGroup>,
     pub peptide_bond_count: usize,
     pub chain_breaks: usize,
     pub dropped_hetero_count: usize,
@@ -117,6 +131,7 @@ struct SsbondDecl {
 pub(super) fn parse_and_build_pdb(
     bytes: &[u8],
     options: &NativeReceptorOptions,
+    solvent: SolventMode<'_>,
 ) -> Result<ReceptorGraph, Error> {
     if bytes.len() > MAX_RECEPTOR_BYTES {
         return Err(Error::Limit(format!(
@@ -126,7 +141,7 @@ pub(super) fn parse_and_build_pdb(
     let records =
         parse_pdb_raw_records(bytes, PdbDialect::Pdb).map_err(|e| Error::Parse(e.to_string()))?;
     let ssbonds = parse_ssbonds(&records)?;
-    build_from_records(&records, &ssbonds, options)
+    build_from_records(&records, &ssbonds, options, solvent)
 }
 
 pub(super) fn parse_and_build_mmcif(
@@ -139,7 +154,7 @@ pub(super) fn parse_and_build_mmcif(
         )));
     }
     let records = parse_mmcif_atom_sites(bytes).map_err(|e| Error::Parse(e.to_string()))?;
-    build_from_records(&records, &[], options)
+    build_from_records(&records, &[], options, SolventMode::Off)
 }
 
 fn parse_ssbonds(records: &PdbRecords) -> Result<Vec<SsbondDecl>, Error> {
@@ -195,6 +210,7 @@ fn build_from_records(
     records: &PdbRecords,
     ssbonds: &[SsbondDecl],
     options: &NativeReceptorOptions,
+    solvent: SolventMode<'_>,
 ) -> Result<ReceptorGraph, Error> {
     let target_model: Option<i64> = match options.model {
         PdbModelSelection::NoModelRecords => {
@@ -236,6 +252,15 @@ fn build_from_records(
         }
     }
 
+    if let SolventMode::Omit(scope) = solvent {
+        scope
+            .search_box
+            .validate()
+            .map_err(|e| Error::Policy(format!("invalid omit-solvent search box: {e}")))?;
+    }
+    let mut omitted_solvent_groups: Vec<OmittedSolventGroup> = Vec::new();
+    let mut retained_solvent: Vec<(ResKey, SolventSpec, Vec<&PdbAtomRecord>)> = Vec::new();
+    let mut solvent_ctx: Option<SolventContext<'_>> = None;
     let mut dropped_hetero_count = 0usize;
     let mut polymer_records: Vec<&PdbAtomRecord> = Vec::new();
     let mut ion_records: Vec<(&PdbAtomRecord, Element)> = Vec::new();
@@ -255,7 +280,10 @@ fn build_from_records(
                     ion_context = Some(FixedIonContext::build(
                         records,
                         target_model,
-                        options.fixed_ions,
+                        match options.fixed_ions {
+                            FixedIonPolicy::ZincPdbHetatm => "fixed zinc",
+                            _ => "fixed divalent ion",
+                        },
                     )?);
                 }
                 if let Some(ctx) = &ion_context {
@@ -264,8 +292,40 @@ fn build_from_records(
                 ion_records.push((rec, spec.element));
                 continue;
             }
+            if let (true, Some(spec)) = (!matches!(solvent, SolventMode::Off), solvent_spec(rec)) {
+                if solvent_ctx.is_none() {
+                    solvent_ctx = Some(SolventContext::build(records, target_model)?);
+                }
+                if let Some(ctx) = &solvent_ctx {
+                    let key = (
+                        rec.info.chain,
+                        rec.info.residue_seq,
+                        rec.info.insertion_code,
+                    );
+                    match solvent {
+                        SolventMode::Omit(scope) => {
+                            if !omitted_solvent_groups
+                                .iter()
+                                .any(|g| (g.chain, g.residue_seq, g.insertion_code) == key)
+                            {
+                                omitted_solvent_groups
+                                    .push(admit_omitted_solvent(rec, spec, ctx, scope)?);
+                            }
+                        }
+                        SolventMode::Retain => {
+                            if !retained_solvent.iter().any(|(k, _, _)| *k == key) {
+                                let group = admit_solvent_group(rec, spec, ctx, true)?.to_vec();
+                                retained_solvent.push((key, *spec, group));
+                            }
+                        }
+                        SolventMode::Off => {}
+                    }
+                }
+                continue;
+            }
             // Altloc filtering must not hide a hetero record the opt-in rejects.
-            if options.fixed_ions != FixedIonPolicy::None && options.hetero == HeteroPolicy::Reject
+            if (options.fixed_ions != FixedIonPolicy::None || !matches!(solvent, SolventMode::Off))
+                && options.hetero == HeteroPolicy::Reject
             {
                 return Err(Error::Policy(format!(
                     "line {}: unsupported HETATM {} ({}{}) without --drop-hetero",
@@ -367,7 +427,6 @@ fn build_from_records(
         search_box
             .validate()
             .map_err(|e| Error::Policy(format!("invalid omit-incomplete search box: {e}")))?;
-        let half = search_box.size * 0.5;
         let mut kept: Vec<RawResidue<'_>> = Vec::with_capacity(residues.len());
         let mut force_break = false;
         for mut res in residues {
@@ -383,13 +442,7 @@ fn build_from_records(
             let min_distance = res
                 .records
                 .iter()
-                .map(|r| {
-                    let d = r.position - search_box.center;
-                    let dx = (d.x.abs() - half.x).max(0.0);
-                    let dy = (d.y.abs() - half.y).max(0.0);
-                    let dz = (d.z.abs() - half.z).max(0.0);
-                    (dx * dx + dy * dy + dz * dz).sqrt()
-                })
+                .map(|r| box_shell_distance(r.position, search_box))
                 .fold(f64::INFINITY, f64::min);
             if min_distance.is_nan() || min_distance <= OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM {
                 return Err(Error::Chemistry(format!(
@@ -690,6 +743,7 @@ fn build_from_records(
                 partial_charge_e: f64::NAN,
                 is_cys_disulfide: canonical == "CYX",
                 ion_source: None,
+                retained_solvent: false,
                 source: AtomSource::of(rec),
             });
             atom_idx_map.insert(spec.name.to_owned(), idx);
@@ -829,6 +883,7 @@ fn build_from_records(
                     partial_charge_e: f64::NAN,
                     is_cys_disulfide: false,
                     ion_source: None,
+                    retained_solvent: false,
                     source,
                 });
                 bonds.push(Bond {
@@ -869,8 +924,108 @@ fn build_from_records(
                 line: rec.line,
                 model: rec.info.model,
             }),
+            retained_solvent: false,
             source: AtomSource::of(rec),
         });
+    }
+
+    // Retained EDO/GOL: actual source heavy-atom coordinates in CCD order,
+    // CCD single bonds, constructed hydrogens; no bond to any other residue.
+    for (key, spec, group) in &retained_solvent {
+        let mut idx_by_name: BTreeMap<&str, usize> = BTreeMap::new();
+        for name in spec.atoms {
+            let rec = group
+                .iter()
+                .find(|r| r.info.name.trim() == *name)
+                .ok_or_else(|| Error::Chemistry(format!("solvent atom {name} missing")))?;
+            if atoms.len() >= MAX_RECEPTOR_ATOMS {
+                return Err(Error::Limit(format!(
+                    "receptor atom count exceeds {MAX_RECEPTOR_ATOMS}"
+                )));
+            }
+            idx_by_name.insert(name, atoms.len());
+            atoms.push(ReceptorAtom {
+                atom_name: (*name).to_owned(),
+                residue_name: spec.code.to_owned(),
+                chain: key.0,
+                residue_seq: key.1,
+                insertion_code: key.2,
+                element: if name.starts_with('C') {
+                    Element::C
+                } else {
+                    Element::O
+                },
+                position_angstrom: rec.position,
+                formal_charge: 0,
+                hybrid: Hybrid::Tetrahedral,
+                aromatic_donor: false,
+                delocalized_nitrogen: false,
+                partial_charge_e: f64::NAN,
+                is_cys_disulfide: false,
+                ion_source: None,
+                retained_solvent: true,
+                source: AtomSource::of(rec),
+            });
+        }
+        for &(p, q) in spec.bonds {
+            bonds.push(Bond {
+                atom_a: idx_by_name[p],
+                atom_b: idx_by_name[q],
+                order: BondOrder::Single,
+                aromatic: false,
+                rotatable: false,
+            });
+        }
+        let group_adj = build_adj(atoms.len(), &bonds);
+        for &(parent, hnames) in spec.hydrogens {
+            let parent_idx = idx_by_name[parent];
+            let placed =
+                place_hydrogens(&atoms, &group_adj, parent_idx, hnames.len()).ok_or_else(|| {
+                    Error::Geometry(format!(
+                        "cannot construct hydrogen geometry for solvent {}{}.{}:{parent}",
+                        key.0, key.1, spec.code
+                    ))
+                })?;
+            for (&hname, pos) in hnames.iter().zip(placed) {
+                if atoms.len() >= MAX_RECEPTOR_ATOMS {
+                    return Err(Error::Limit(format!(
+                        "receptor atom count exceeds {MAX_RECEPTOR_ATOMS}"
+                    )));
+                }
+                if !pos.is_finite() {
+                    return Err(Error::Geometry(format!(
+                        "non-finite generated hydrogen coordinate solvent {}{}.{hname}",
+                        key.0, key.1
+                    )));
+                }
+                let h_idx = atoms.len();
+                atoms.push(ReceptorAtom {
+                    atom_name: hname.to_owned(),
+                    residue_name: spec.code.to_owned(),
+                    chain: key.0,
+                    residue_seq: key.1,
+                    insertion_code: key.2,
+                    element: Element::H,
+                    position_angstrom: pos,
+                    formal_charge: 0,
+                    hybrid: Hybrid::Tetrahedral,
+                    aromatic_donor: false,
+                    delocalized_nitrogen: false,
+                    partial_charge_e: f64::NAN,
+                    is_cys_disulfide: false,
+                    ion_source: None,
+                    retained_solvent: true,
+                    source: AtomSource::Generated,
+                });
+                bonds.push(Bond {
+                    atom_a: parent_idx,
+                    atom_b: h_idx,
+                    order: BondOrder::Single,
+                    aromatic: false,
+                    rotatable: false,
+                });
+            }
+        }
     }
 
     let adj = build_adj(atoms.len(), &bonds);
@@ -885,6 +1040,7 @@ fn build_from_records(
         disulfide_count: disulfide_pairs.len(),
         inferred_disulfides,
         omitted_incomplete_residues,
+        omitted_solvent_groups,
         peptide_bond_count: peptide_links.len(),
         chain_breaks,
         dropped_hetero_count,
@@ -983,15 +1139,7 @@ struct FixedIonContext {
 }
 
 impl FixedIonContext {
-    fn build(
-        records: &PdbRecords,
-        target_model: Option<i64>,
-        policy: FixedIonPolicy,
-    ) -> Result<Self, Error> {
-        let prefix = match policy {
-            FixedIonPolicy::ZincPdbHetatm => "fixed zinc",
-            _ => "fixed divalent ion",
-        };
+    fn build(records: &PdbRecords, target_model: Option<i64>, prefix: &str) -> Result<Self, Error> {
         let mut residue_counts = std::collections::HashMap::new();
         for a in records
             .atoms
@@ -1111,6 +1259,309 @@ fn admit_fixed_ion(
         return reject("a LINK/SLTBRG record involves this residue key");
     }
     Ok(())
+}
+
+/// Distance (A) from `p` to the search box (0 inside it); NaN when any
+/// intermediate is non-finite, so callers' `NaN` rejection also covers
+/// overflowing coordinates. Scaled by the largest axis excess so squaring
+/// cannot overflow.
+fn box_shell_distance(p: Vec3, search_box: &SearchBox) -> f64 {
+    let half = search_box.size * 0.5;
+    let d = p - search_box.center;
+    let excess = [
+        (d.x.abs() - half.x).max(0.0),
+        (d.y.abs() - half.y).max(0.0),
+        (d.z.abs() - half.z).max(0.0),
+    ];
+    if !p.is_finite() || !half.is_finite() || excess.iter().any(|e| !e.is_finite()) {
+        return f64::NAN;
+    }
+    let m = excess.iter().copied().fold(0.0, f64::max);
+    if m == 0.0 {
+        return 0.0;
+    }
+    let sum: f64 = excess.iter().map(|e| (e / m) * (e / m)).sum();
+    let dist = m * sum.sqrt();
+    if dist.is_finite() {
+        dist
+    } else {
+        f64::NAN
+    }
+}
+
+/// Complete PDB-CCD heavy-atom identity of an omittable/retainable solvent group.
+#[derive(Clone, Copy)]
+struct SolventSpec {
+    code: &'static str,
+    atoms: &'static [&'static str],
+    /// CCD single bonds; a CONECT set must equal this exactly or be absent.
+    bonds: &'static [(&'static str, &'static str)],
+    /// CCD hydrogen names per heavy parent, in CCD order (retention only).
+    hydrogens: &'static [(&'static str, &'static [&'static str])],
+}
+
+const EDO_SPEC: SolventSpec = SolventSpec {
+    code: "EDO",
+    atoms: &["C1", "O1", "C2", "O2"],
+    bonds: &[("C1", "O1"), ("C1", "C2"), ("C2", "O2")],
+    hydrogens: &[
+        ("C1", &["H11", "H12"]),
+        ("O1", &["HO1"]),
+        ("C2", &["H21", "H22"]),
+        ("O2", &["HO2"]),
+    ],
+};
+const GOL_SPEC: SolventSpec = SolventSpec {
+    code: "GOL",
+    atoms: &["C1", "O1", "C2", "O2", "C3", "O3"],
+    bonds: &[
+        ("C1", "O1"),
+        ("C1", "C2"),
+        ("C2", "O2"),
+        ("C2", "C3"),
+        ("C3", "O3"),
+    ],
+    hydrogens: &[
+        ("C1", &["H11", "H12"]),
+        ("O1", &["HO1"]),
+        ("C2", &["H2"]),
+        ("O2", &["HO2"]),
+        ("C3", &["H31", "H32"]),
+        ("O3", &["HO3"]),
+    ],
+};
+
+fn solvent_spec(rec: &PdbAtomRecord) -> Option<&'static SolventSpec> {
+    match rec.info.residue_name.trim() {
+        "EDO" => Some(&EDO_SPEC),
+        "GOL" => Some(&GOL_SPEC),
+        _ => None,
+    }
+}
+
+/// Selected-model atom records by residue key plus the shared link/CONECT
+/// facts; built once, only when an EDO/GOL HETATM is met.
+struct SolventContext<'a> {
+    groups: std::collections::HashMap<ResKey, Vec<&'a PdbAtomRecord>>,
+    links: FixedIonContext,
+    ter_lines: &'a [usize],
+    /// Directed CONECT (from, to) serial pairs applying to the selected model.
+    conect_edges: Vec<(i64, i64)>,
+}
+
+impl<'a> SolventContext<'a> {
+    fn build(records: &'a PdbRecords, target_model: Option<i64>) -> Result<Self, Error> {
+        let mut groups: std::collections::HashMap<ResKey, Vec<&PdbAtomRecord>> =
+            std::collections::HashMap::new();
+        for a in records
+            .atoms
+            .iter()
+            .filter(|a| a.info.model == target_model)
+        {
+            groups
+                .entry((a.info.chain, a.info.residue_seq, a.info.insertion_code))
+                .or_default()
+                .push(a);
+        }
+        let conect_edges = records
+            .conect
+            .iter()
+            .filter(|c| c.model.is_none() || c.model == target_model)
+            .flat_map(|c| c.bonded.iter().map(move |b| (c.serial, *b)))
+            .collect();
+        Ok(Self {
+            groups,
+            links: FixedIonContext::build(records, target_model, "EDO/GOL solvent")?,
+            ter_lines: &records.ter_lines,
+            conect_edges,
+        })
+    }
+}
+
+/// Admission of one complete, neutral, unlinked EDO/GOL source group. Every
+/// atom of the residue key must be a HETATM of the same code, exactly the CCD
+/// heavy-atom set (each once, contiguous records, declared C/O element, no
+/// altloc, occupancy 1.00, charge blank or 0, and for retention CCD-plausible
+/// bond lengths), with
+/// no CONECT/LINK/SLTBRG involvement beyond the exact CCD bond set. Returns the
+/// group records in source order.
+fn admit_solvent_group<'c, 'a>(
+    rec: &PdbAtomRecord,
+    spec: &SolventSpec,
+    ctx: &'c SolventContext<'a>,
+    check_bond_lengths: bool,
+) -> Result<&'c [&'a PdbAtomRecord], Error> {
+    let info = &rec.info;
+    let key = (info.chain, info.residue_seq, info.insertion_code);
+    let reject = |why: &str| {
+        Err(Error::Policy(format!(
+            "line {}: solvent {} {}{}{} rejected: {why}",
+            rec.line,
+            spec.code,
+            info.chain,
+            info.residue_seq,
+            info.insertion_code.unwrap_or(' ')
+        )))
+    };
+    let group = ctx.groups.get(&key).map(Vec::as_slice).unwrap_or_default();
+    if group.len() != spec.atoms.len() {
+        return reject(&format!(
+            "residue key has {} atom record(s), expected the complete {}-atom set (heavy atoms only; source hydrogens are not admitted)",
+            group.len(),
+            spec.atoms.len()
+        ));
+    }
+    if group.windows(2).any(|w| w[1].ordinal != w[0].ordinal + 1) {
+        return reject("atom records are not contiguous");
+    }
+    if let (Some(first), Some(last)) = (group.first(), group.last()) {
+        if ctx
+            .ter_lines
+            .iter()
+            .any(|t| *t > first.line && *t < last.line)
+        {
+            return reject("atom records are not contiguous (TER inside the group)");
+        }
+    }
+    let mut names: Vec<&str> = Vec::with_capacity(group.len());
+    for a in group {
+        let ai = &a.info;
+        if ai.kind != AtomRecordKind::Hetatm || ai.residue_name.trim() != spec.code {
+            return reject("residue key is shared with a different residue");
+        }
+        let name = ai.name.trim();
+        let Some(expected) = spec.atoms.iter().find(|n| **n == name) else {
+            return reject(&format!("unexpected atom name {name:?}"));
+        };
+        if names.contains(expected) {
+            return reject(&format!("duplicate atom {name}"));
+        }
+        names.push(expected);
+        let want = &expected[..1];
+        if a.element.known().map(String::as_str) != Some(want) {
+            return reject(&format!(
+                "atom {name} must declare element {want} in columns 77-78"
+            ));
+        }
+        if matches!(a.formal_charge.known(), Some(&c) if c != 0) {
+            return reject("a nonzero formal charge is declared");
+        }
+        if ai.altloc.is_some() {
+            return reject("alternate locations are ambiguous");
+        }
+        if ai.occupancy != Some(1.0) {
+            return reject("occupancy must be exactly 1.00");
+        }
+        if !a.position.is_finite() {
+            return reject("non-finite coordinate");
+        }
+    }
+    let position = |n: &str| {
+        group
+            .iter()
+            .find(|a| a.info.name.trim() == n)
+            .map(|a| a.position)
+    };
+    for &(p, q) in spec.bonds.iter().filter(|_| check_bond_lengths) {
+        let (Some(pp), Some(qp)) = (position(p), position(q)) else {
+            return reject("a CCD bond atom is missing");
+        };
+        let d = (pp - qp).norm();
+        let (lo, hi) = if p.starts_with('C') && q.starts_with('C') {
+            (1.30, 1.75)
+        } else {
+            (1.15, 1.65)
+        };
+        if !(lo..=hi).contains(&d) {
+            return reject(&format!(
+                "{p}-{q} distance {d:.3} A is outside the plausible [{lo}, {hi}] A range"
+            ));
+        }
+    }
+    // Standard intra-residue CONECT (each CCD bond once per direction) is
+    // admitted; any external, unknown, repeated or partial set is not.
+    let serial_name: std::collections::HashMap<i64, &str> = group
+        .iter()
+        .map(|a| (a.info.serial, a.info.name.trim()))
+        .collect();
+    if serial_name.len() != group.len() {
+        return reject("atom serials are not unique within the group");
+    }
+    let mut directed = std::collections::HashSet::new();
+    let mut declared = std::collections::BTreeSet::new();
+    for &(from, to) in &ctx.conect_edges {
+        let (f, t) = (serial_name.get(&from), serial_name.get(&to));
+        if f.is_none() && t.is_none() {
+            continue;
+        }
+        let (Some(f), Some(t)) = (f, t) else {
+            return reject("a CONECT record links this group to another atom");
+        };
+        let edge = if f < t { (*f, *t) } else { (*t, *f) };
+        if !spec.bonds.contains(&edge) {
+            return reject(&format!("CONECT {f}-{t} is not a {} CCD bond", spec.code));
+        }
+        if !directed.insert((from, to)) {
+            return reject("a CONECT bond is repeated");
+        }
+        declared.insert(edge);
+    }
+    if !declared.is_empty() && declared.len() != spec.bonds.len() {
+        return reject("CONECT declares only part of the CCD bond set");
+    }
+    if ctx.links.linked_keys.contains(&key) {
+        return reject("a LINK/SLTBRG record involves this residue key");
+    }
+    Ok(group)
+}
+
+/// Admission of one complete solvent group for box-scoped omission: the common
+/// group admission plus strict clearance from the search box.
+fn admit_omitted_solvent(
+    rec: &PdbAtomRecord,
+    spec: &SolventSpec,
+    ctx: &SolventContext<'_>,
+    scope: &SolventOmissionScope,
+) -> Result<OmittedSolventGroup, Error> {
+    let info = &rec.info;
+    let key = (info.chain, info.residue_seq, info.insertion_code);
+    let group = admit_solvent_group(rec, spec, ctx, false)?;
+    let mut min_distance = f64::INFINITY;
+    for a in group {
+        let d = box_shell_distance(a.position, &scope.search_box);
+        if !d.is_finite() {
+            return Err(Error::Policy(format!(
+                "line {}: omitted-solvent {} rejected: box distance is not finite",
+                rec.line, spec.code
+            )));
+        }
+        min_distance = min_distance.min(d);
+    }
+    if min_distance <= scope.required_clearance_angstrom {
+        return Err(Error::Policy(format!(
+            "line {}: omitted-solvent {} {}{}{} rejected: lies {min_distance:.3} A from the search box (<= {:.3} A cutoff+grid clearance); in-pocket solvent is not omitted",
+            rec.line,
+            spec.code,
+            info.chain,
+            info.residue_seq,
+            info.insertion_code.unwrap_or(' '),
+            scope.required_clearance_angstrom
+        )));
+    }
+    Ok(OmittedSolventGroup {
+        chain: key.0,
+        residue_seq: key.1,
+        insertion_code: key.2,
+        residue_name: spec.code.to_owned(),
+        model: info.model,
+        atom_names: group
+            .iter()
+            .map(|a| a.info.name.trim().to_owned())
+            .collect(),
+        source_serials: group.iter().map(|a| a.info.serial).collect(),
+        source_lines: group.iter().map(|a| a.line).collect(),
+        min_distance_to_box_angstrom: min_distance,
+    })
 }
 
 pub(super) fn build_adj(n: usize, bonds: &[Bond]) -> Vec<Vec<(usize, usize)>> {

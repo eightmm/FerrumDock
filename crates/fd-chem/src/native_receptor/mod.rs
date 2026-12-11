@@ -161,6 +161,64 @@ pub struct OmittedResidue {
     pub min_distance_to_box_angstrom: f64,
 }
 
+/// One complete neutral EDO/GOL source group omitted from a receptor because
+/// it lies wholly beyond the 8 A box shell (source identity and records).
+/// Query domain over which an EDO/GOL omission leaves every score unchanged.
+/// Outside it (ligand coordinates beyond the box hull, direct evaluation at
+/// out-of-box sites, grid nodes beyond `grid_spacing_angstrom`) the receptor
+/// is not equivalent to the one with the omitted atoms.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolventOmissionScope {
+    pub search_box: SearchBox,
+    /// `vina` or `vinardo`; the cutoff below belongs to this profile.
+    pub profile: &'static str,
+    pub cutoff_angstrom: f64,
+    /// Largest lattice spacing of any downstream grid. A lattice built as
+    /// `ceil(size / spacing) + 1` nodes overshoots the box by less than one
+    /// spacing on each axis, so a corner node lies up to `sqrt(3) * spacing`
+    /// (the 3-axis diagonal) outside the box and sees atoms within the cutoff.
+    pub grid_spacing_angstrom: f64,
+    /// `cutoff + sqrt(3) * grid spacing`: every omitted atom lies strictly
+    /// farther than this (Euclidean) from the box hull.
+    pub required_clearance_angstrom: f64,
+    /// Score queries (ligand sites) must lie inside the search box hull.
+    pub query_domain: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OmittedSolventGroup {
+    pub chain: char,
+    pub residue_seq: i32,
+    pub insertion_code: Option<char>,
+    pub residue_name: String,
+    pub model: Option<i64>,
+    /// Source atom names, serials and 1-based line numbers, in file order.
+    pub atom_names: Vec<String>,
+    pub source_serials: Vec<i64>,
+    pub source_lines: Vec<usize>,
+    pub min_distance_to_box_angstrom: f64,
+}
+
+/// One complete neutral EDO/GOL source group retained as a fixed receptor
+/// component. Output serials are 1-based PDBQT/fdmol serials after hydrogen
+/// merging; heavy atoms keep their source record identity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetainedSolventGroup {
+    pub chain: char,
+    pub residue_seq: i32,
+    pub insertion_code: Option<char>,
+    pub residue_name: String,
+    pub model: Option<i64>,
+    /// Heavy-atom names, source serials and 1-based line numbers follow the
+    /// canonical CCD/output atom order, not source-file order; generated
+    /// hydrogens have no source record and appear only in `output_serials`.
+    pub atom_names: Vec<String>,
+    pub source_serials: Vec<i64>,
+    pub source_lines: Vec<usize>,
+    /// Output serials of every retained atom of the group (heavy and H).
+    pub output_serials: Vec<usize>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct InferredDisulfide {
     pub first: ResidueKey,
@@ -201,6 +259,13 @@ pub struct PreparedReceptor {
     pub disulfide_count: usize,
     pub inferred_disulfides: Vec<InferredDisulfide>,
     pub omitted_incomplete_residues: Vec<OmittedResidue>,
+    /// Empty unless [`prepare_pdb_receptor_omitting_solvent`] omitted groups.
+    pub omitted_solvent_groups: Vec<OmittedSolventGroup>,
+    /// Set whenever the omission API ran (even with no group omitted); the
+    /// receptor is valid only inside this scope.
+    pub solvent_omission_scope: Option<SolventOmissionScope>,
+    /// Empty unless [`prepare_pdb_receptor_retaining_solvent`] ran.
+    pub retained_solvent_groups: Vec<RetainedSolventGroup>,
     pub peptide_bond_count: usize,
     pub chain_breaks: usize,
     pub dropped_hetero_count: usize,
@@ -264,8 +329,110 @@ pub fn prepare_pdb_receptor(
     options: &NativeReceptorOptions,
 ) -> Result<PreparedReceptor, NativeReceptorError> {
     check_fixed_ion_options(options)?;
-    let graph = source::parse_and_build_pdb(bytes, options)?;
-    finalize_receptor(graph, "pdb", options)
+    let graph = source::parse_and_build_pdb(bytes, options, source::SolventMode::Off)?;
+    finalize_receptor(graph, "pdb", options, None)
+}
+
+/// Ordinary PDB receptor (Vina/Vinardo only) that additionally omits complete
+/// neutral, unlinked EDO and GOL `HETATM` groups lying wholly farther than
+/// `cutoff + sqrt(3) * grid_spacing_angstrom` from `solvent_box`, reported in
+/// `omitted_solvent_groups`, with the guarantee recorded in
+/// `solvent_omission_scope`. The result is valid only for ligand score queries
+/// inside the box hull and lattices of at most that spacing; it is not a
+/// generic receptor. Anything else about those groups (partial, altloc,
+/// charged, external CONECT/LINK/SLTBRG, inside the clearance) and every other
+/// `HETATM` fails closed; fixed ions compose independently. Incompatible with
+/// `--drop-hetero`, with a different `omit_incomplete_outside_box`, mmCIF and
+/// the typed lane.
+pub fn prepare_pdb_receptor_omitting_solvent(
+    bytes: &[u8],
+    options: &NativeReceptorOptions,
+    solvent_box: &SearchBox,
+    grid_spacing_angstrom: f64,
+) -> Result<PreparedReceptor, NativeReceptorError> {
+    check_fixed_ion_options(options)?;
+    if options.hetero != HeteroPolicy::Reject {
+        return Err(NativeReceptorError::Policy(
+            "EDO/GOL omission is incompatible with --drop-hetero".to_owned(),
+        ));
+    }
+    let profile = match options.profile {
+        NativeProfile::Vina => "vina",
+        NativeProfile::Vinardo => "vinardo",
+        _ => {
+            return Err(NativeReceptorError::Policy(
+                "EDO/GOL omission supports only the generic vina and vinardo scoring profiles"
+                    .to_owned(),
+            ))
+        }
+    };
+    if !grid_spacing_angstrom.is_finite() || grid_spacing_angstrom <= 0.0 {
+        return Err(NativeReceptorError::Policy(
+            "EDO/GOL omission needs a finite positive grid spacing".to_owned(),
+        ));
+    }
+    solvent_box.validate().map_err(|e| {
+        NativeReceptorError::Policy(format!("invalid omit-solvent search box: {e}"))
+    })?;
+    if let Some(other) = &options.omit_incomplete_outside_box {
+        if other.center != solvent_box.center || other.size != solvent_box.size {
+            return Err(NativeReceptorError::Policy(
+                "omit-incomplete and omit-solvent search boxes must be identical".to_owned(),
+            ));
+        }
+    }
+    let required_clearance_angstrom =
+        OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM + 3.0_f64.sqrt() * grid_spacing_angstrom;
+    if !required_clearance_angstrom.is_finite() {
+        return Err(NativeReceptorError::Policy(
+            "EDO/GOL omission grid spacing is out of range".to_owned(),
+        ));
+    }
+    let scope = SolventOmissionScope {
+        search_box: *solvent_box,
+        profile,
+        cutoff_angstrom: OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM,
+        grid_spacing_angstrom,
+        required_clearance_angstrom,
+        query_domain: "ligand-sites-inside-search-box",
+    };
+    let graph = source::parse_and_build_pdb(bytes, options, source::SolventMode::Omit(&scope))?;
+    let mut receptor = finalize_receptor(graph, "pdb", options, Some(&scope))?;
+    receptor.solvent_omission_scope = Some(scope);
+    Ok(receptor)
+}
+
+/// Ordinary PDB receptor (Vina/Vinardo only) that additionally retains every
+/// complete, neutral, unlinked standard `EDO`/`GOL` `HETATM` group, at any
+/// position including inside the pocket, as a fixed component: actual source
+/// heavy-atom coordinates, the exact PDB-CCD C/O single-bond graph, and
+/// hydrogens/charges/types from the shared receptor processing. Source and
+/// output identity are listed in `retained_solvent_groups`. Anything partial,
+/// altloc, charged, shared with another residue, with source hydrogens, bonded
+/// by CONECT/LINK/SLTBRG beyond the CCD bond set, or any other `HETATM`
+/// (HEM, ions as substituents, ...) fails closed; fixed ions compose
+/// independently. Incompatible with `--drop-hetero`, mmCIF and the typed lane.
+pub fn prepare_pdb_receptor_retaining_solvent(
+    bytes: &[u8],
+    options: &NativeReceptorOptions,
+) -> Result<PreparedReceptor, NativeReceptorError> {
+    check_fixed_ion_options(options)?;
+    if options.hetero != HeteroPolicy::Reject {
+        return Err(NativeReceptorError::Policy(
+            "EDO/GOL retention is incompatible with --drop-hetero".to_owned(),
+        ));
+    }
+    if !matches!(
+        options.profile,
+        NativeProfile::Vina | NativeProfile::Vinardo
+    ) {
+        return Err(NativeReceptorError::Policy(
+            "EDO/GOL retention supports only the generic vina and vinardo scoring profiles"
+                .to_owned(),
+        ));
+    }
+    let graph = source::parse_and_build_pdb(bytes, options, source::SolventMode::Retain)?;
+    finalize_receptor(graph, "pdb", options, None)
 }
 
 pub fn prepare_mmcif_receptor(
@@ -279,7 +446,7 @@ pub fn prepare_mmcif_receptor(
         )));
     }
     let graph = source::parse_and_build_mmcif(bytes, options)?;
-    finalize_receptor(graph, "mmcif", options)
+    finalize_receptor(graph, "mmcif", options, None)
 }
 
 /// Typed-graph receptor for ordinary standard-protein PDB with the generic
@@ -302,9 +469,9 @@ pub fn prepare_pdb_receptor_typed(
             "typed receptor lane does not admit fixed ions".to_owned(),
         ));
     }
-    let graph = source::parse_and_build_pdb(bytes, options)?;
+    let graph = source::parse_and_build_pdb(bytes, options, source::SolventMode::Off)?;
     let typed = charges::assign_charges_and_types(graph, options.profile, options.hydrogen_policy)?;
-    let (molecule_id, mut prep_opts) = identity_and_options(&typed, "pdb", options);
+    let (molecule_id, mut prep_opts) = identity_and_options(&typed, "pdb", options, None);
     // Selection identity: the same raw bytes can yield different model/altloc
     // selections. Typed lane only; the legacy export identity is unchanged.
     prep_opts.push_str(&format!(
@@ -325,9 +492,10 @@ fn finalize_receptor(
     graph: source::ReceptorGraph,
     format_tag: &str,
     options: &NativeReceptorOptions,
+    solvent: Option<&SolventOmissionScope>,
 ) -> Result<PreparedReceptor, NativeReceptorError> {
     let typed = charges::assign_charges_and_types(graph, options.profile, options.hydrogen_policy)?;
-    let (molecule_id, prep_opts) = identity_and_options(&typed, format_tag, options);
+    let (molecule_id, prep_opts) = identity_and_options(&typed, format_tag, options, solvent);
     export::serialize_and_validate(typed, &molecule_id, &prep_opts, options.hydrogen_policy)
 }
 
@@ -335,8 +503,10 @@ fn identity_and_options(
     typed: &charges::TypedReceptorGraph,
     format_tag: &str,
     options: &NativeReceptorOptions,
+    solvent: Option<&SolventOmissionScope>,
 ) -> (String, String) {
     let has_fixed_ions = typed.graph.atoms.iter().any(|a| a.ion_source.is_some());
+    let has_retained_solvent = typed.graph.atoms.iter().any(|a| a.retained_solvent);
     let short = &typed.graph.source_sha256[..12.min(typed.graph.source_sha256.len())];
     let molecule_id = options
         .molecule_id
@@ -373,6 +543,18 @@ fn identity_and_options(
             b.center.x, b.center.y, b.center.z, b.size.x, b.size.y, b.size.z,
             OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM
         ));
+    }
+    if let Some(scope) = solvent {
+        let b = &scope.search_box;
+        prep_opts.push_str(&format!(
+            " omit-solvent-outside-box=EDO,GOL;center:{:?},{:?},{:?};size:{:?},{:?},{:?};profile:{};cutoff:{:?};grid-spacing:{:?};min-distance:{:?};query:{}",
+            b.center.x, b.center.y, b.center.z, b.size.x, b.size.y, b.size.z,
+            scope.profile, scope.cutoff_angstrom, scope.grid_spacing_angstrom,
+            scope.required_clearance_angstrom, scope.query_domain
+        ));
+    }
+    if has_retained_solvent {
+        prep_opts.push_str(" retain-solvent=edo-gol-ccd-v1");
     }
     if let (Some(token), true) = (options.fixed_ions.option_token(), has_fixed_ions) {
         prep_opts.push(' ');
