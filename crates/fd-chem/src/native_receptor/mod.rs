@@ -3,6 +3,7 @@
 
 mod charges;
 pub mod export;
+pub mod geometry;
 mod source;
 mod templates;
 
