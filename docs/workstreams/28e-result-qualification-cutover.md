@@ -34,6 +34,40 @@ identical finalized results, never recomputes search. Include schema and
 export in status/help only when implemented. Update release notes and
 schema policy, examples and troubleshooting.
 
+### R3a: shared direct-finalization selection (#214 I1)
+
+`finalization::select_ranked_poses` is the single ranking/pool/recluster
+step used by `finalize_candidates` and by dock `--refine-direct`. It borrows
+coordinates through clustering and clones none when not reclustering. Ranking
+is eligible first, then score (`-0.0 == 0.0`), then (chain, proposal,
+candidate). Legacy `rescore` only reorders (infeasible poses kept, after
+feasible, no recluster, no truncation); legacy `minimize` reclusters feasible
+poses (all poses when none is feasible) on post-minimization heavy
+coordinates with the configured RMSD metric.
+
+Strict canonical (`--result-schema v1`, `StrictFeasible`): a pose is eligible
+only if its final box feasibility holds and its final all-atom coordinates
+pass the shared `validate_geometry` (finite, no steric clash). Ineligible
+poses are never selected and there is no all-invalid fallback. Per-pose
+evaluations stay counted. With zero eligible poses the dock caller publishes
+the existing `no_valid_pose` manifest with zero poses and returns the
+`no_valid_pose` error, so no `Completed` manifest or fabricated pose exists.
+
+Scope: no new schema, no multi-seed (R3b), no screen/research API wiring, no
+physics/default change.
+
+Evidence: unit tests in `finalization.rs` cover pool policies (including
+strict), tie/-0.0 order and recluster; `dock.rs`
+`strict_canonical_rescore_excludes_rejected_poses_and_never_fabricates`
+covers mixed, all-rejected and legacy replay on 3ptb through the real
+`refine_candidates_direct`; `dock_real_pdb` exercises the CPU modes.
+Limits: no hardware (GPU) run; the all-rejected caller publication reuses the
+existing no-valid-pose path but is not exercised end to end; strict geometry
+checks only finite/clash, not bond-length, valence or protein–ligand
+criteria, and `--result-schema v1` still rejects `minimize`/Ferrum
+refinement, so strict reclustering is unit-tested only; search-time and final
+geometry stay separate; selection is not bit-compared with pre-R3a output.
+
 ## E02: Scientific and integrity acceptance matrix
 
 Integrate #51 cross-operation conformance with result checks; rows carry

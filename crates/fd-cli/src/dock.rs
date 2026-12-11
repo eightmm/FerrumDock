@@ -79,6 +79,10 @@ use fd_cli::cuda_runtime::{
     build_cuda_grid, build_cuda_ligand_desc, cuda_opt_options, cuda_opt_outcome, cuda_opt_start,
     cuda_variant, cuda_variant_params,
 };
+use fd_cli::finalization::{
+    select_ranked_poses, validate_geometry, ArchiveReclusterSpec, InfeasiblePool, RankedPose,
+    ReclusterMetric,
+};
 use fd_cli::scientific_policy::{PolicyPreset, ResolvedScientificConfig};
 #[cfg(test)]
 use fd_cuda::{FdAtomSiteF32, FD_NO_XS_TYPE};
@@ -6232,6 +6236,19 @@ impl PreparedDock {
             total_local_solves.saturating_sub(truncated_local_solves + failed_local_solves)
         };
 
+        // Search-stage feasible work; independent of the final selected count.
+        let search_feasible_observed = if cfg.opt_ins.resident_lga {
+            acc.chains_initialized + acc.proposals_accepted_mc
+        } else {
+            match cfg.search_strategy {
+                SearchStrategyKind::Mc => {
+                    total_attempts.saturating_sub(failed_local_solves + acc.proposals_infeasible)
+                }
+                SearchStrategyKind::Lga | SearchStrategyKind::Csa => total_attempts.saturating_sub(
+                    acc.proposals_rejected_local_failure + acc.proposals_infeasible,
+                ),
+            }
+        };
         let manifest_input =
             |status: RunStatus,
              exit_code: u8,
@@ -6310,12 +6327,14 @@ impl PreparedDock {
                 diagnostics,
             };
 
-        if search.candidates.is_empty()
-            || matches!(
-                search.stop_reason,
-                SearchStopReason::NoFeasiblePoses | SearchStopReason::AllChainsFailedInitialization
-            )
-        {
+        // Publishes the zero-pose `no_valid_pose` manifest. `scores.tsv` is
+        // empty; no pose artifact or canonical pose is fabricated.
+        let publish_no_valid_pose = |spend: &mut RefinementSpend,
+                                     diagnostics: String,
+                                     feasible_candidates_observed: usize,
+                                     direct_refine_evaluations: usize,
+                                     refine_direct_ms: f64|
+         -> Result<(), (u8, String)> {
             let write_start = Instant::now();
             let empty_poses: Vec<PoseOutputRecord> = Vec::new();
             let empty_refs: &[PoseRefinementRecord] = &[];
@@ -6354,7 +6373,7 @@ impl PreparedDock {
                 converged_local_solves,
                 truncated_local_solves,
                 failed_local_solves,
-                feasible_candidates_observed: 0,
+                feasible_candidates_observed,
                 num_modes_requested: cfg.num_modes,
                 num_modes_written: 0,
             };
@@ -6368,20 +6387,36 @@ impl PreparedDock {
                             RunStatus::NoValidPose,
                             1,
                             effort,
-                            0,
-                            0.0,
+                            direct_refine_evaluations,
+                            refine_direct_ms,
                             write_ms,
                             empty_poses,
                             Vec::new(),
                             vec![scores_art],
-                            Some(format!(
-                                "no feasible pose found inside the declared search box ({:?})",
-                                search.stop_reason
-                            )),
+                            Some(diagnostics),
                         ),
                         &[],
                     )
                 },
+            )?;
+            Ok(())
+        };
+
+        if search.candidates.is_empty()
+            || matches!(
+                search.stop_reason,
+                SearchStopReason::NoFeasiblePoses | SearchStopReason::AllChainsFailedInitialization
+            )
+        {
+            publish_no_valid_pose(
+                spend,
+                format!(
+                    "no feasible pose found inside the declared search box ({:?})",
+                    search.stop_reason
+                ),
+                0,
+                0,
+                0.0,
             )?;
             return Err(exec_err(
                 "no_valid_pose: search completed with zero feasible candidates inside the search box",
@@ -6447,6 +6482,19 @@ impl PreparedDock {
                 let refine_direct_ms = refine_start.elapsed().as_secs_f64() * 1000.0;
                 spend.ms = refine_direct_ms;
                 let mut outcome = refined?;
+                if outcome.pose_records.is_empty() {
+                    publish_no_valid_pose(
+                        spend,
+                        "no pose passed final direct-evaluation feasibility and geometry validation"
+                            .to_owned(),
+                        search_feasible_observed,
+                        outcome.direct_evaluations,
+                        refine_direct_ms,
+                    )?;
+                    return Err(exec_err(
+                        "no_valid_pose: no refined pose passed strict canonical feasibility and geometry validation",
+                    ));
+                }
                 if self.ferrum_refine.is_some() {
                     let by_id: BTreeMap<_, _> = search
                         .candidates
@@ -6545,18 +6593,6 @@ impl PreparedDock {
         )?;
         let write_ms = write_start.elapsed().as_secs_f64() * 1000.0;
 
-        let feasible_observed = if cfg.opt_ins.resident_lga {
-            acc.chains_initialized + acc.proposals_accepted_mc
-        } else {
-            match cfg.search_strategy {
-                SearchStrategyKind::Mc => {
-                    total_attempts.saturating_sub(failed_local_solves + acc.proposals_infeasible)
-                }
-                SearchStrategyKind::Lga | SearchStrategyKind::Csa => total_attempts.saturating_sub(
-                    acc.proposals_rejected_local_failure + acc.proposals_infeasible,
-                ),
-            }
-        };
         let effort = EffortSummary {
             chains_requested: acc.chains_requested,
             chains_completed: acc.chains_initialized,
@@ -6572,7 +6608,7 @@ impl PreparedDock {
             converged_local_solves,
             truncated_local_solves,
             failed_local_solves,
-            feasible_candidates_observed: feasible_observed,
+            feasible_candidates_observed: search_feasible_observed,
             num_modes_requested: cfg.num_modes,
             num_modes_written: pose_records.len(),
         };
@@ -6688,6 +6724,19 @@ impl PreparedDock {
             .resolved_local_evals
             .min(MAX_DIRECT_REFINE_EVALS_PER_POSE);
         let mut refined = Vec::with_capacity(candidates.len());
+        // Strict canonical results rank only poses whose final coordinates
+        // also pass the shared geometry validator (finite, no steric clash).
+        let strict = self.cfg.opt_ins.canonical_results;
+        let bonds: Vec<(usize, usize)> = if strict {
+            self.ligand
+                .bonds
+                .iter()
+                .map(|b| (b.atom_a, b.atom_b))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let geometry_config = fd_optim::rmsd::GeometryCheckConfig::default();
 
         for cand in candidates {
             let grid_score = report_score(
@@ -6751,6 +6800,20 @@ impl PreparedDock {
             } else {
                 direct_breakdown.search_objective
             };
+            let rank_eligible = if strict {
+                final_state.feasible
+                    && validate_geometry(
+                        &final_state.atom_coords,
+                        None,
+                        &bonds,
+                        None,
+                        &geometry_config,
+                    )
+                    .map_err(|e| exec_err(e.to_string()))?
+                    .feasible()
+            } else {
+                final_state.feasible
+            };
             refined.push(RefinedCandidate {
                 candidate_id: cand.candidate_id as usize,
                 chain_id: cand.chain_id,
@@ -6759,6 +6822,7 @@ impl PreparedDock {
                 heavy_coords: final_state.heavy_coords,
                 max_box_violation: final_state.max_box_violation,
                 feasible: final_state.feasible,
+                rank_eligible,
                 grid_score,
                 direct_pre_score,
                 refinement_rmsd_delta_angstrom,
@@ -6767,34 +6831,66 @@ impl PreparedDock {
             });
         }
 
-        // Feasibility precedes the selected direct scorer’s ranking key.
-        refined.sort_by(|a, b| {
-            (!a.feasible)
-                .cmp(&(!b.feasible))
-                .then_with(|| (a.rank_energy + 0.0).total_cmp(&(b.rank_energy + 0.0)))
-                .then_with(|| {
-                    (a.chain_id, a.proposal_index, a.candidate_id).cmp(&(
-                        b.chain_id,
-                        b.proposal_index,
-                        b.candidate_id,
-                    ))
+        // Feasibility precedes the selected direct scorer’s ranking key. Both
+        // modes share the finalization selection; rescore only reorders
+        // (infeasible poses stay, after feasible ones), minimize additionally
+        // reclusters on post-minimization heavy coordinates.
+        if !refined.is_empty() {
+            let poses: Vec<RankedPose<'_>> = refined
+                .iter()
+                .map(|r| RankedPose {
+                    score: r.rank_energy,
+                    feasible: r.rank_eligible,
+                    coords: &r.heavy_coords,
+                    tie: (r.chain_id, r.proposal_index, r.candidate_id as u64),
                 })
-        });
-
-        if mode == RefineDirectMode::Minimize && !refined.is_empty() {
-            let recluster_cfg = ClusteringConfig {
-                rmsd_cutoff: self.search_cfg.archive_rmsd_cutoff,
-                max_modes: self.cfg.num_modes,
-                energy_window: self.search_cfg.energy_window,
-                metric: self.search_cfg.rmsd_metric.clone(),
-            };
-            let feasible_only: Vec<RefinedCandidate> =
-                refined.iter().filter(|r| r.feasible).cloned().collect();
-            refined = if !feasible_only.is_empty() {
-                cluster_top_k(&feasible_only, &recluster_cfg).map_err(exec_err)?
+                .collect();
+            let selection = if mode == RefineDirectMode::Minimize {
+                let recluster = ArchiveReclusterSpec {
+                    metric: match &self.search_cfg.rmsd_metric {
+                        RmsdMetric::DirectAtomOrder => ReclusterMetric::DirectRmsd,
+                        RmsdMetric::SymmetryAware(group) => {
+                            ReclusterMetric::SymmetryRmsd(group.clone())
+                        }
+                    },
+                    rmsd_cutoff_angstrom: self.search_cfg.archive_rmsd_cutoff,
+                    max_modes: self.cfg.num_modes,
+                    energy_window: self.search_cfg.energy_window,
+                };
+                select_ranked_poses(
+                    &poses,
+                    self.cfg.num_modes,
+                    Some(&recluster),
+                    if strict {
+                        InfeasiblePool::StrictFeasible
+                    } else {
+                        InfeasiblePool::FeasibleOnly
+                    },
+                )
             } else {
-                cluster_top_k(&refined, &recluster_cfg).map_err(exec_err)?
-            };
+                let pool = if strict {
+                    InfeasiblePool::StrictFeasible
+                } else {
+                    InfeasiblePool::FeasibleFirst
+                };
+                select_ranked_poses(&poses, poses.len(), None, pool)
+            }
+            .map_err(exec_err)?;
+            refined = selection
+                .indices
+                .iter()
+                .map(|&i| refined[i].clone())
+                .collect();
+        }
+
+        if refined.is_empty() {
+            // Only reachable when strict: no eligible pose is fabricated.
+            return Ok(DirectRefineOutcome {
+                pose_records: Vec::new(),
+                pose_refinements: Vec::new(),
+                direct_evaluations: calls.get(),
+                best_grid_reported_score: best_grid_score.reported_score,
+            });
         }
 
         let best_direct_intra = refined[0].direct_breakdown.intramolecular;
@@ -6938,20 +7034,8 @@ struct RefinedCandidate {
     refinement_rmsd_delta_angstrom: f64,
     direct_breakdown: EnergyBreakdown,
     rank_energy: f64,
-}
-
-impl DiversePoseCandidate for RefinedCandidate {
-    fn sort_energy(&self) -> f64 {
-        self.rank_energy
-    }
-
-    fn heavy_coords(&self) -> &[Vec3] {
-        &self.heavy_coords
-    }
-
-    fn tie_break_key(&self) -> (usize, usize, u64) {
-        (self.chain_id, self.proposal_index, self.candidate_id as u64)
-    }
+    /// Selection eligibility: `feasible`, plus geometry validity when strict.
+    rank_eligible: bool,
 }
 
 struct DirectRefineOutcome {
@@ -10972,6 +11056,264 @@ mod tests {
             "converged poses within rmsd_cutoff must collapse cleanly"
         );
         assert_eq!(outcome.pose_refinements.len(), 1);
+    }
+
+    #[test]
+    fn strict_canonical_rescore_excludes_rejected_poses_and_never_fabricates() {
+        let fixture_path = |name: &str| fixture(&format!("pdb_complexes/3ptb/{name}"));
+        let cfg_for = |canonical: bool| DockArgs {
+            receptor_path: fixture_path("receptor.fdmol").to_str().unwrap().to_owned(),
+            ligand_path: fixture_path("ligand.fdmol").to_str().unwrap().to_owned(),
+            out_dir: "unused".to_owned(),
+            box_spec: BoxSpec::JsonFile(fixture_path("box.json").to_str().unwrap().to_owned()),
+            backend: BackendKind::Cpu,
+            cuda_mapping: CudaMappingKind::Auto,
+            resident_mc: false,
+            search_strategy: SearchStrategyKind::Mc,
+            rmsd_metric: RmsdMetricKind::Direct,
+            device_ordinal: 0,
+            seed: 42,
+            exhaustiveness: 1,
+            num_modes: 4,
+            mc_steps: BudgetValue::Explicit(1),
+            local_evals: BudgetValue::Explicit(64),
+            cpu_budget: CpuThreadBudget {
+                threads: 1,
+                source: CpuThreadSource::Explicit,
+            },
+            optimizer: OptimizerVariant::Opt00Bfgs,
+            auto_optimizer: false,
+            scoring: ScoringKind::Vina,
+            spacing: 0.5,
+            overwrite: false,
+            opt_ins: SearchOptIns {
+                canonical_results: canonical,
+                ..SearchOptIns::default()
+            },
+        };
+        let strict = PreparedDock::prepare(&cfg_for(true)).unwrap();
+        let legacy = PreparedDock::prepare(&cfg_for(false)).unwrap();
+        let direct_eval = CpuDirectEvaluator::new(&strict.system, &strict.heavy_indices);
+        let pivot = strict.system.kinematics.pivot_ref();
+        let candidate = |id: u64, shift: f64| {
+            let pose = Pose {
+                translation: pivot + Vec3::new(shift, 0.0, 0.0),
+                orientation: UnitQuaternion::IDENTITY,
+                torsions: vec![0.0],
+            };
+            let ev = direct_eval.evaluate_pose(&pose).unwrap();
+            let hc = extract_checked_heavy_coords(
+                &ev.atom_coords,
+                &strict.heavy_indices,
+                strict.ligand.atoms.len(),
+            )
+            .unwrap();
+            let viol = strict.search_cfg.search_box.max_violation(&hc);
+            CandidatePose {
+                candidate_id: id,
+                chain_id: id as usize,
+                proposal_index: 0,
+                pose,
+                energy: ev.energy,
+                heavy_coords: hc,
+                atom_coords: ev.atom_coords,
+                local_termination: LocalTermination::GradientConverged,
+                local_truncated: false,
+                local_evaluations: 1,
+                local_iterations: 0,
+                max_box_violation_angstrom: viol,
+                feasible: viol <= strict.search_cfg.search_box.feasibility_tolerance_angstrom,
+            }
+        };
+        let (inside, outside) = (candidate(1, 0.0), candidate(2, 200.0));
+        assert!(inside.feasible && !outside.feasible);
+        let torsion_acc = TorsionAccounting {
+            vina_effective_torsions: strict.ligand.vina_effective_torsions,
+            active_torsion_count: strict.ligand.active_torsion_count,
+            reported_torsdof: strict.ligand.reported_torsdof,
+        };
+        let rotor_weight = profile_for(ScoringProfileId::Vina).rotor_weight();
+        let run = |prepared: &PreparedDock, cands: &[CandidatePose]| {
+            let mut spend = RefinementSpend::default();
+            let outcome = prepared
+                .refine_candidates_direct(
+                    cands,
+                    RefineDirectMode::Rescore,
+                    torsion_acc,
+                    rotor_weight,
+                    &mut spend,
+                )
+                .unwrap();
+            (outcome, spend.direct_evaluations)
+        };
+
+        // Mixed: the rejected pose is excluded; evaluations are still counted.
+        let (mixed, evals) = run(&strict, &[outside.clone(), inside.clone()]);
+        assert_eq!(mixed.pose_records.len(), 1);
+        assert_eq!(mixed.pose_records[0].candidate_id, 1);
+        assert!(mixed.pose_records[0].feasible);
+        assert_eq!(mixed.pose_refinements.len(), 1);
+        assert!(evals >= 2);
+        // All rejected: empty outcome, no fallback pose.
+        let (none, evals) = run(&strict, &[outside.clone()]);
+        assert!(none.pose_records.is_empty() && none.pose_refinements.is_empty());
+        assert!(evals >= 1);
+        // Legacy replay keeps the rejected pose after the feasible one.
+        let (kept, _) = run(&legacy, &[outside.clone(), inside]);
+        let order: Vec<_> = kept.pose_records.iter().map(|p| p.candidate_id).collect();
+        assert_eq!(order, [1, 2]);
+        let (fallback, _) = run(&legacy, &[outside]);
+        assert_eq!(fallback.pose_records.len(), 1);
+        assert!(!fallback.pose_records[0].feasible);
+    }
+
+    #[test]
+    fn strict_canonical_no_valid_pose_keeps_search_effort_and_direct_work() {
+        use arrow_array::{Array, StringArray, UInt64Array};
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let root = std::env::temp_dir().join(format!("fd-cli-strict-nvp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (out_dir, dataset) = (root.join("native"), root.join("dataset"));
+        fs::create_dir_all(&out_dir).unwrap();
+        let fixture_path = |name: &str| fixture(&format!("pdb_complexes/3ptb/{name}"));
+        let cfg = parse_dock_args(&[
+            "--receptor".into(),
+            fixture_path("receptor.fdmol")
+                .to_string_lossy()
+                .into_owned(),
+            "--ligand".into(),
+            fixture_path("ligand.fdmol").to_string_lossy().into_owned(),
+            "--out-dir".into(),
+            out_dir.to_string_lossy().into_owned(),
+            "--box-json".into(),
+            fixture_path("box.json").to_string_lossy().into_owned(),
+            "--parquet-dir".into(),
+            dataset.to_string_lossy().into_owned(),
+            "--result-schema".into(),
+            "v1".into(),
+            "--refine-direct".into(),
+            "rescore".into(),
+            "--exhaustiveness".into(),
+            "1".into(),
+            "--mc-steps".into(),
+            "1".into(),
+            "--local-evals".into(),
+            "8".into(),
+            "--cpu-threads".into(),
+            "1".into(),
+            "--overwrite".into(),
+        ])
+        .unwrap();
+        let prepared = PreparedDock::prepare(&cfg).unwrap();
+        let direct_eval = CpuDirectEvaluator::new(&prepared.system, &prepared.heavy_indices);
+        // A search-feasible archive pose whose final direct state leaves the box.
+        let pose = Pose {
+            translation: prepared.system.kinematics.pivot_ref() + Vec3::new(200.0, 0.0, 0.0),
+            orientation: UnitQuaternion::IDENTITY,
+            torsions: vec![0.0],
+        };
+        let ev = direct_eval.evaluate_pose(&pose).unwrap();
+        let heavy_coords = extract_checked_heavy_coords(
+            &ev.atom_coords,
+            &prepared.heavy_indices,
+            prepared.ligand.atoms.len(),
+        )
+        .unwrap();
+        let candidate = CandidatePose {
+            candidate_id: 1,
+            chain_id: 0,
+            proposal_index: 0,
+            pose,
+            energy: ev.energy,
+            heavy_coords,
+            atom_coords: ev.atom_coords,
+            local_termination: LocalTermination::GradientConverged,
+            local_truncated: false,
+            local_evaluations: 1,
+            local_iterations: 0,
+            max_box_violation_angstrom: 0.0,
+            feasible: true,
+        };
+        let run = SearchRun {
+            search: McSearchResult {
+                best_search_pose: Some(candidate.clone()),
+                candidates: vec![candidate],
+                stop_reason: SearchStopReason::Completed,
+                accounting: SearchAccounting {
+                    chains_requested: 1,
+                    chains_initialized: 1,
+                    init_attempts: 1,
+                    proposals_attempted: 2,
+                    proposals_infeasible: 1,
+                    total_joint_evaluations: 9,
+                    ..SearchAccounting::default()
+                },
+            },
+            failed_energy_only_evaluations: 0,
+            search_ms: 1.0,
+            cuda: None,
+            charge: GridCharge::default(),
+        };
+        let mut spend = RefinementSpend::default();
+        let err = prepared
+            .finish_nodes_with_refinement_spend(
+                [2, 2, 2],
+                run,
+                "not-applicable",
+                TotalClock::Phases,
+                RefineDirectMode::Rescore,
+                None,
+                EnsemblePoses::Omit,
+                &mut spend,
+            )
+            .err()
+            .expect("strict no-valid-pose must be an execution error");
+        assert!(err.1.contains("no_valid_pose"), "{}", err.1);
+        assert!(spend.direct_evaluations > 0);
+
+        // Search had feasible work (1 init + 2 proposals - 1 infeasible = 2),
+        // final validation selected none; direct evaluations are charged.
+        let manifest = fs::read_to_string(out_dir.join("manifest.json")).unwrap();
+        assert!(
+            manifest.contains("\"status\": \"no_valid_pose\""),
+            "{manifest}"
+        );
+        assert!(manifest.contains("\"feasible_candidates_observed\": 2"));
+        assert!(manifest.contains("\"num_modes_written\": 0"));
+        assert!(manifest.contains("\"poses\": ["), "{manifest}");
+        assert!(!manifest.contains("\"rank\""));
+        assert!(manifest.contains(&format!(
+            "\"direct_refine_evaluations\": {}",
+            spend.direct_evaluations
+        )));
+        assert!(!out_dir.join("poses.pdbqt").exists());
+
+        let file = fs::File::open(dataset.join("chunks/000000/tasks.parquet")).unwrap();
+        let batches: Vec<_> = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let column = |name: &str| batches[0].column_by_name(name).unwrap();
+        let status = column("status")
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!((status.len(), status.value(0)), (1, "no_valid_pose"));
+        let retained = column("retained_count")
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(retained.value(0), 0);
+        let work = column("work_evaluations")
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(work.value(0), 9 + spend.direct_evaluations as u64);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
