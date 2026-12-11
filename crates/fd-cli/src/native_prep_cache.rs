@@ -3,7 +3,8 @@
 //!
 //! An entry is `<cache-dir>/<key>/{<kind>.pdbqt,<kind>.fdmol,preparation.json,
 //! entry.json}`. The key hashes the schema/tool version, operation kind, raw
-//! input digest and normalized options. Hits are re-verified (sidecar, file
+//! input digest, normalized options and a build-time preparation fingerprint.
+//! Hits are re-verified (sidecar, file
 //! digests and an in-memory `prepare_molecule` reload); a damaged entry is an
 //! error, never silently recomputed or trusted.
 
@@ -14,7 +15,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-const SCHEMA: &str = "native-prep-cache-v1";
+const SCHEMA: &str = "native-prep-cache-v2";
+const PREP_BUILD_ID: &str = env!("FD_NATIVE_PREP_BUILD_ID");
 const REPORT_NAME: &str = "preparation.json";
 const SIDECAR_NAME: &str = "entry.json";
 const MAX_ENTRY_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -65,9 +67,18 @@ pub(crate) struct Cache {
 }
 
 pub(crate) fn cache_key(kind: Kind, input_sha256: &str, normalized_options: &str) -> String {
+    cache_key_for_build(kind, input_sha256, normalized_options, PREP_BUILD_ID)
+}
+
+fn cache_key_for_build(
+    kind: Kind,
+    input_sha256: &str,
+    normalized_options: &str,
+    build_id: &str,
+) -> String {
     sha256_hex(
         format!(
-            "{SCHEMA}\0{}\0{}\0{input_sha256}\0{normalized_options}",
+            "{SCHEMA}\0{}\0{build_id}\0{}\0{input_sha256}\0{normalized_options}",
             env!("CARGO_PKG_VERSION"),
             kind.label()
         )
@@ -77,7 +88,7 @@ pub(crate) fn cache_key(kind: Kind, input_sha256: &str, normalized_options: &str
 
 fn sidecar_text(kind: Kind, key: &str, bundle: &Bundle) -> String {
     format!(
-        "{{\n  \"schema\": \"{SCHEMA}\",\n  \"tool_version\": \"{}\",\n  \"kind\": \"{}\",\n  \"key\": \"{key}\",\n  \"{}_sha256\": \"{}\",\n  \"{}_sha256\": \"{}\",\n  \"report_sha256\": \"{}\"\n}}\n",
+        "{{\n  \"schema\": \"{SCHEMA}\",\n  \"tool_version\": \"{}\",\n  \"preparation_build_id\": \"{PREP_BUILD_ID}\",\n  \"kind\": \"{}\",\n  \"key\": \"{key}\",\n  \"{}_sha256\": \"{}\",\n  \"{}_sha256\": \"{}\",\n  \"report_sha256\": \"{}\"\n}}\n",
         env!("CARGO_PKG_VERSION"),
         kind.label(),
         kind.pdbqt_name(),
@@ -268,8 +279,17 @@ pub(crate) fn publish(
             if overwrite && fs::symlink_metadata(&path).is_ok() {
                 fs::remove_file(&path).map_err(|e| exec(format!("{}: {e}", path.display())))?;
             }
+            // Track only files we actually created. In particular, a failed
+            // create_new must never put another writer's file on the rollback list.
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|e| exec(format!("{}: {e}", path.display())))?;
             written.push(path.clone());
-            write_new(&path, bytes)?;
+            file.write_all(bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(|e| exec(format!("{}: {e}", path.display())))?;
         }
         validate()
     })();
@@ -300,4 +320,65 @@ pub(crate) fn ensure_free(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(dead_code, clippy::all)]
+#[path = "../build.rs"]
+mod build_script;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rustflag_identity_ignores_only_path_remapping() {
+        let id = super::build_script::identity_flags;
+        let package = |root: &str, target: &str| {
+            [
+                "-C",
+                "opt-level=3",
+                "--remap-path-prefix",
+                &format!("{root}=/ferrumdock"),
+                "--remap-path-prefix",
+                &format!("{target}=/ferrumdock-target"),
+            ]
+            .join("\x1f")
+        };
+        assert_eq!(id(&package("/a", "/t1")), id(&package("/b/c", "/t2")));
+        assert_eq!(id(&package("/a", "/t1")), "-C\x1fopt-level=3");
+        assert_eq!(id(""), id("--remap-path-prefix=/x=/y"));
+        assert_eq!(
+            id("--remap-path-prefix=/x=/y\x1f-Copt-level=1"),
+            "-Copt-level=1"
+        );
+        assert_ne!(id("-C\x1fopt-level=1"), id(&package("/a", "/t1")));
+        assert_ne!(id("-Ctarget-cpu=native"), id(""));
+    }
+
+    #[test]
+    fn build_id_is_in_the_cache_identity() {
+        let key = |build_id| cache_key_for_build(Kind::Ligand, "input", "options", build_id);
+        assert_ne!(key("a"), key("b"));
+        assert_eq!(key("a"), key("a"));
+        assert_eq!(PREP_BUILD_ID.len(), 64);
+        assert!(PREP_BUILD_ID.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn publish_rollback_preserves_existing_file_on_create_new_failure() {
+        let root =
+            std::env::temp_dir().join(format!("fd-native-publish-rollback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("existing"), b"another writer").unwrap();
+        let files = [
+            ("new".to_owned(), b"ours".as_slice()),
+            ("existing".to_owned(), b"not ours".as_slice()),
+        ];
+        assert!(publish(&root, &files, false, || Ok(())).is_err());
+        assert!(!root.join("new").exists());
+        assert_eq!(fs::read(root.join("existing")).unwrap(), b"another writer");
+        fs::remove_dir_all(root).unwrap();
+    }
 }
