@@ -331,7 +331,7 @@ class TestNativePolicy(unittest.TestCase):
         build = [c for c in calls if "--help" not in c][0]
         self.assertEqual(build.count("--allow-fixed-divalent-ions"), 1)
 
-    def _report_run(self, report):
+    def _report_run(self, report, raw=None):
         self.cmds = []
 
         def run(cmd, **_kw):
@@ -343,7 +343,9 @@ class TestNativePolicy(unittest.TestCase):
             for fn in ("receptor.pdbqt", "receptor.fdmol", "ligand.fdmol"):
                 (out / fn).write_text(fn)
             (out / "ligand.pdbqt").write_text(PDBQT)
-            if report is not None:
+            if raw is not None:
+                (out / "complex-preparation.json").write_text(raw)
+            elif report is not None:
                 (out / "complex-preparation.json").write_text(json.dumps(report))
             return subprocess.CompletedProcess(cmd, 0, "", "")
         return run
@@ -411,6 +413,95 @@ class TestNativePolicy(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "retained_solvent_groups"):
                 self.one(h, policy)
         self.assertFalse((self.targets / "1ABC_LIG").exists())
+
+    def _omit_receipt(self, receptor_extra, policy=None):
+        policy = policy or PREP.resolve_native_policy(True, omit_incomplete_outside_box=True)
+        report = {"receptor": {"options": "x", **receptor_extra}, "ligand": {"options": "y"}}
+        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
+            return self.one(h, policy)
+
+    def test_omission_receipt_distinguishes_zero_nonzero_and_unknown(self):
+        res = self._omit_receipt({"omitted_incomplete_residues": []})
+        zero = res["native_preparation_receipt"]["incomplete_residue_omission"]
+        self.assertEqual((zero["status"], zero["count"], zero["residues"]), ("none", 0, []))
+        self.assertEqual(zero["source"], PREP.OMISSION_SOURCE)
+        entry = {"chain": "B", "resseq": 1, "insertion_code": None, "resname": "SER",
+                 "missing_atoms": ["OG"], "min_distance_to_box_angstrom": 9.5}
+        res = self._omit_receipt({"omitted_incomplete_residues": [entry]})
+        some = res["native_preparation_receipt"]["incomplete_residue_omission"]
+        self.assertEqual((some["status"], some["count"]), ("omitted", 1))
+        self.assertEqual(some["residues"], [
+            {"chain": "B", "resseq": 1, "insertion_code": None, "resname": "SER"}])
+        self.assertFalse(some["residues_truncated"])
+        # Older CLI report without the key: unknown, never zero; row still prepares.
+        res = self._omit_receipt({})
+        unk = res["native_preparation_receipt"]["incomplete_residue_omission"]
+        self.assertEqual(res["prep_status"], "prepared")
+        self.assertEqual((unk["status"], unk["count"], unk["residues"]), ("unknown", None, []))
+
+    def test_omission_receipt_absent_report_is_unknown_and_not_requested_is_absent(self):
+        with Harness(self) as h:  # omit policy, CLI wrote no complex-preparation.json
+            res = self.one(h, PREP.resolve_native_policy(True, omit_incomplete_outside_box=True))
+        self.assertEqual(
+            res["native_preparation_receipt"]["incomplete_residue_omission"]["status"], "unknown")
+        # Stereo-only policy: omission was not requested, so no omission observation.
+        report = {"receptor": {"options": "x", "omitted_incomplete_residues": []},
+                  "ligand": {"options": "y", "stereo_policy": "p", "stereo_coordinates": "c",
+                             "observed_parity_source_atoms": []}}
+        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
+            res = self.one(h, PREP.resolve_native_policy(True, observed_v2000_carbon_stereo=True))
+        self.assertNotIn("incomplete_residue_omission", res["native_preparation_receipt"])
+
+    def test_omission_receipt_is_bounded_and_malformed_source_fails_row(self):
+        many = [{"chain": "A", "resseq": i, "insertion_code": None, "resname": "SER"}
+                for i in range(PREP.OMISSION_LISTED_MAX + 5)]
+        res = self._omit_receipt({"omitted_incomplete_residues": many})
+        r = res["native_preparation_receipt"]["incomplete_residue_omission"]
+        self.assertEqual(r["count"], len(many))
+        self.assertEqual(len(r["residues"]), PREP.OMISSION_LISTED_MAX)
+        self.assertTrue(r["residues_truncated"])
+        good = {"chain": "A", "resseq": 1, "insertion_code": None, "resname": "SER"}
+        for bad in ("3", {"n": 1}, [1], [{**good, "resseq": True}], [{**good, "chain": 7}],
+                    [{**good, "resname": "X" * 40}], [{k: v for k, v in good.items() if k != "chain"}]):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "omitted_incomplete_residues"):
+                    self._omit_receipt({"omitted_incomplete_residues": bad})
+                self.assertFalse((self.targets / "1ABC_LIG").exists())
+
+    def test_omission_receipt_validates_entries_beyond_listing_bound(self):
+        good = {"chain": "A", "resseq": 1, "insertion_code": None, "resname": "SER"}
+        items = [dict(good, resseq=i) for i in range(PREP.OMISSION_LISTED_MAX)]
+        for bad in ("x", {**good, "resseq": True}, {**good, "resname": "X" * 40}):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "omitted_incomplete_residues"):
+                    self._omit_receipt({"omitted_incomplete_residues": items + [bad]})
+                self.assertFalse((self.targets / "1ABC_LIG").exists())
+
+    def test_omission_receipt_wrong_parent_type_is_malformed_not_unknown(self):
+        policy = PREP.resolve_native_policy(True, omit_incomplete_outside_box=True)
+        for report in ({"receptor": [], "ligand": {"options": "y"}},
+                       {"receptor": None, "ligand": {"options": "y"}}, []):
+            with self.subTest(report=report):
+                with Harness(self) as h, mock.patch.object(
+                        PREP.subprocess, "run", self._report_run(report)):
+                    with self.assertRaises(ValueError):
+                        self.one(h, policy)
+                self.assertFalse((self.targets / "1ABC_LIG").exists())
+        # A present on-disk JSON null is malformed; only an absent file is unknown.
+        with Harness(self) as h, mock.patch.object(
+                PREP.subprocess, "run", self._report_run(None, raw="null")):
+            with self.assertRaisesRegex(ValueError, "parent is not an object"):
+                self.one(h, policy)
+        self.assertFalse((self.targets / "1ABC_LIG").exists())
+        # Truly absent receptor key stays unknown.
+        res = self._omit_receipt_report({"ligand": {"options": "y"}})
+        self.assertEqual(
+            res["native_preparation_receipt"]["incomplete_residue_omission"]["status"], "unknown")
+
+    def _omit_receipt_report(self, report):
+        policy = PREP.resolve_native_policy(True, omit_incomplete_outside_box=True)
+        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
+            return self.one(h, policy)
 
     def test_unsupported_binary_for_new_switches_fails_before_any_target(self):
         for kw, flag in (

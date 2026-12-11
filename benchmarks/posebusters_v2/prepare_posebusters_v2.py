@@ -168,15 +168,77 @@ def _native_policy_switches(policy: dict) -> list[str]:
     return needed
 
 
+OMISSION_SOURCE = "complex-preparation.json:receptor.omitted_incomplete_residues"
+OMISSION_LISTED_MAX = 64
+_OMISSION_STR_MAX = 16
+
+
+def _omission_receipt(report: dict) -> dict:
+    """Derived audit observation of the CLI's incomplete-residue omission; never a gate.
+
+    "none" = key present and empty (exact zero); "omitted" = nonzero; "unknown" = key
+    absent (older CLI; callers pass {} for an absent report), never reported as zero.
+    Malformed data, including a present JSON null report, raises.
+    """
+    base = {"source": OMISSION_SOURCE}
+    unknown = {**base, "status": "unknown", "count": None, "residues": [], "residues_truncated": False}
+    if not isinstance(report, dict):
+        raise ValueError("preparation report omitted_incomplete_residues parent is not an object")
+    if "receptor" not in report:
+        return unknown
+    rec = report["receptor"]
+    if not isinstance(rec, dict):
+        raise ValueError("receptor report for omitted_incomplete_residues is not an object")
+    if "omitted_incomplete_residues" not in rec:
+        return unknown
+    items = rec["omitted_incomplete_residues"]
+    if not isinstance(items, list):
+        raise ValueError("receptor report omitted_incomplete_residues is not a list")
+    residues = []
+    # Every entry is validated because each is counted; only the first bound entries are kept.
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError("receptor report omitted_incomplete_residues entry is not an object")
+        chain, resname, icode, resseq = (
+            item.get("chain"), item.get("resname"), item.get("insertion_code"), item.get("resseq"),
+        )
+        if (
+            not isinstance(chain, str) or not isinstance(resname, str)
+            or not (icode is None or isinstance(icode, str))
+            or isinstance(resseq, bool) or not isinstance(resseq, int)
+            or any(len(v) > _OMISSION_STR_MAX for v in (chain, resname, icode or ""))
+        ):
+            raise ValueError("receptor report omitted_incomplete_residues entry is malformed")
+        if i < OMISSION_LISTED_MAX:
+            residues.append(
+                {"chain": chain, "resseq": resseq, "insertion_code": icode, "resname": resname}
+            )
+    return {
+        **base,
+        "status": "omitted" if items else "none",
+        "count": len(items),
+        "residues": residues,
+        "residues_truncated": len(items) > OMISSION_LISTED_MAX,
+    }
+
+
 def _native_receipt(stage_dir: Path, policy: dict) -> dict | None:
     """Per-target source identities of the opt-in decisions, from the CLI's own report."""
-    if not (policy.get("ligand_stereo") or policy.get("solvent")):
+    strict = bool(policy.get("ligand_stereo") or policy.get("solvent"))
+    omit = bool(policy["omit_incomplete_outside_box"])
+    if not (strict or omit):
         return None
-    report = json.loads((stage_dir / "complex-preparation.json").read_text(encoding="utf-8"))
-    receipt: dict = {
-        "receptor_options": report["receptor"]["options"],
-        "ligand_options": report["ligand"]["options"],
-    }
+    report_path = stage_dir / "complex-preparation.json"
+    if not strict and not report_path.exists():
+        # Omission-only audit: an older CLI without the report is "unknown", not a failure.
+        return {"incomplete_residue_omission": _omission_receipt({})}
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    receipt: dict = {}
+    if strict:
+        receipt = {
+            "receptor_options": report["receptor"]["options"],
+            "ligand_options": report["ligand"]["options"],
+        }
     if policy.get("ligand_stereo"):
         lig = report["ligand"]
         for key in ("stereo_policy", "stereo_coordinates", "observed_parity_source_atoms"):
@@ -190,6 +252,8 @@ def _native_receipt(stage_dir: Path, policy: dict) -> dict | None:
             raise ValueError("receptor report lacks retained_solvent_groups; retention was not applied")
         receipt["retained_solvent_policy"] = rec["retained_solvent_policy"]
         receipt["retained_solvent_groups"] = rec["retained_solvent_groups"]
+    if omit:
+        receipt["incomplete_residue_omission"] = _omission_receipt(report)
     return receipt
 
 

@@ -68,7 +68,14 @@ requested switch fails the run before any target.
 neutral unlinked EDO/GOL kept as fixed receptor atoms, never omitted) are
 independent native-only opt-ins; each adds a policy-name segment and, per
 prepared row, a `native_preparation_receipt` with the CLI-reported options,
-observed-parity source atoms and retained-group source/output serials. Results prepared under
+observed-parity source atoms and retained-group source/output serials. When `--omit-incomplete-outside-box` is
+requested, the receipt also carries `incomplete_residue_omission`, a derived
+audit observation (no gate, no changed prep option) read from
+`complex-preparation.json:receptor.omitted_incomplete_residues`:
+`status` `none` (key present, empty; `count` 0), `omitted` (`count` > 0, with up
+to 64 listed `chain/resseq/insertion_code/resname` and `residues_truncated`) or
+`unknown` (key or report absent, e.g. an older CLI; `count` null, never zero).
+Every entry is validated and counted (only the first 64 are listed). A malformed entry, or a present but wrongly typed report/`receptor` object, fails that row like other receipt errors; only a truly absent report, `receptor` or key is `unknown`. Results prepared under
 different policies are separate and must not be pooled; every planned row,
 including failures with their `failure_stage`, stays in the denominator.
 
