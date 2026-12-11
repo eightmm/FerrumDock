@@ -11,7 +11,10 @@ mod smiles;
 mod stereo_guard;
 
 pub use bounds::{distance_bounds, DistanceBounds};
-pub use embed::{embed, Conformer, EmbedOptions, Ensemble, Rejections};
+pub use embed::{
+    embed, embed_and_prepare, Conformer, EmbedOptions, Ensemble, MemberPreparationFailure,
+    PreparedEnsemble, PreparedMember, Rejections,
+};
 pub use graph::{Atom, Edge, EmbeddingSource, Graph, Origin};
 pub use metric::aligned_rmsd;
 pub use sdf::parse_sdf_2d;
@@ -21,6 +24,9 @@ pub use smiles::parse_smiles;
 pub const PROFILE_ID: &str = "fd-dg-v1";
 
 pub const MAX_DG_ATOMS: usize = 256;
+
+/// Maximum candidate attempts and retained members in one bounded embedding batch.
+pub const MAX_DG_CANDIDATES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -33,6 +39,11 @@ pub enum Error {
     NoConformers {
         attempted: usize,
         rejected: Rejections,
+    },
+    NoPreparedConformers {
+        attempted: usize,
+        rejected: Rejections,
+        preparation_failures: Vec<MemberPreparationFailure>,
     },
 }
 
@@ -47,6 +58,15 @@ impl std::fmt::Display for Error {
                 attempted,
                 rejected,
             } => write!(f, "zero conformers in {attempted} attempts ({rejected:?})"),
+            Self::NoPreparedConformers {
+                attempted,
+                rejected,
+                preparation_failures,
+            } => write!(
+                f,
+                "zero prepared conformers in {attempted} attempts ({rejected:?}, {} preparation failures)",
+                preparation_failures.len()
+            ),
         }
     }
 }

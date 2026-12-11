@@ -1,4 +1,7 @@
-use super::{aligned_rmsd, distance_bounds, metric, DistanceBounds, Error, Graph};
+use super::{
+    aligned_rmsd, distance_bounds, metric, DistanceBounds, Error, Graph, MAX_DG_CANDIDATES,
+};
+use crate::native_ligand::{NativeConformerPreparation, NativeProfile};
 use crate::stereo::{BondStereo, ChiralParity};
 use fd_core::Vec3;
 
@@ -40,8 +43,8 @@ impl Conformer {
     pub fn prepare(
         &self,
         graph: &Graph,
-        profile: crate::native_ligand::NativeProfile,
-    ) -> Result<crate::native_ligand::NativeConformerPreparation, Error> {
+        profile: NativeProfile,
+    ) -> Result<NativeConformerPreparation, Error> {
         if self.source_state_id != graph.source().state_id() {
             return Err(Error::Input("conformer and graph source identities differ"));
         }
@@ -69,12 +72,164 @@ pub struct Rejections {
     pub geometry: usize,
     pub duplicate: usize,
 }
+impl Rejections {
+    pub const fn total(self) -> usize {
+        self.metric
+            .saturating_add(self.geometry)
+            .saturating_add(self.duplicate)
+    }
+
+    fn checked_total(self) -> Option<usize> {
+        self.metric
+            .checked_add(self.geometry)?
+            .checked_add(self.duplicate)
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ensemble {
     pub conformers: Vec<Conformer>,
     pub attempted: usize,
     pub rejected: Rejections,
     pub shortfall: usize,
+}
+
+/// Per-member preparation failure recorded separately from distance-geometry [`Rejections`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberPreparationFailure {
+    pub member_id: u64,
+    pub member_seed: u64,
+    pub error: Error,
+}
+
+/// Retained in-memory preparation receipt for one embedded conformer without
+/// fixed-column PDBQT serialization.
+#[derive(Clone, Debug)]
+pub struct PreparedMember {
+    source_state_id: String,
+    pub member_id: u64,
+    pub member_seed: u64,
+    /// Full explicit-H coordinates in [`Graph::atoms`] order before profile merging.
+    pub coordinates: Vec<Vec3>,
+    pub refinement_steps: usize,
+    pub profile: NativeProfile,
+    pub preparation: NativeConformerPreparation,
+}
+impl PreparedMember {
+    pub fn source_state_id(&self) -> &str {
+        &self.source_state_id
+    }
+}
+
+/// Bounded in-memory preparation of an embedded [`Ensemble`] for one chemical state.
+#[derive(Clone, Debug)]
+pub struct PreparedEnsemble {
+    source_state_id: String,
+    pub profile: NativeProfile,
+    pub members: Vec<PreparedMember>,
+    pub requested: usize,
+    pub attempted: usize,
+    pub rejected: Rejections,
+    pub preparation_failures: Vec<MemberPreparationFailure>,
+    pub shortfall: usize,
+}
+impl PreparedEnsemble {
+    pub fn source_state_id(&self) -> &str {
+        &self.source_state_id
+    }
+
+    /// Accounted candidate attempts across embedding rejections, per-member
+    /// preparation failures and retained prepared members.
+    pub fn accounted_attempts(&self) -> usize {
+        self.rejected
+            .total()
+            .saturating_add(self.preparation_failures.len())
+            .saturating_add(self.members.len())
+    }
+}
+
+impl Ensemble {
+    /// Prepare every embedded conformer against `graph` under `profile`,
+    /// preserving source-state identity and logical `member_id` / `member_seed`
+    /// without renumbering or PDBQT serialization.
+    pub fn prepare(
+        &self,
+        graph: &Graph,
+        profile: NativeProfile,
+    ) -> Result<PreparedEnsemble, Error> {
+        if self.conformers.is_empty() {
+            return Err(Error::Input("embedded ensemble contains no conformers"));
+        }
+        let Some(requested) = self.conformers.len().checked_add(self.shortfall) else {
+            return Err(Error::Input("invalid embedded ensemble accounting"));
+        };
+        if self.conformers.len() > MAX_DG_CANDIDATES
+            || requested > MAX_DG_CANDIDATES
+            || self.attempted > MAX_DG_CANDIDATES
+        {
+            return Err(Error::Input("embedded ensemble exceeds candidate budget"));
+        }
+        let Some(rejected_total) = self.rejected.checked_total() else {
+            return Err(Error::Input("invalid embedded ensemble accounting"));
+        };
+        if rejected_total.checked_add(self.conformers.len()) != Some(self.attempted) {
+            return Err(Error::Input("invalid embedded ensemble accounting"));
+        }
+        if self
+            .conformers
+            .windows(2)
+            .any(|w| w[0].member_id >= w[1].member_id)
+        {
+            return Err(Error::Input(
+                "embedded ensemble member IDs must be strictly ascending",
+            ));
+        }
+        let state_id = graph.source().state_id();
+        if self
+            .conformers
+            .iter()
+            .any(|c| c.source_state_id != state_id)
+        {
+            return Err(Error::Input("conformer and graph source identities differ"));
+        }
+        let mut members = Vec::with_capacity(self.conformers.len());
+        let mut preparation_failures = Vec::new();
+        for conformer in &self.conformers {
+            match conformer.prepare(graph, profile) {
+                Ok(preparation) => members.push(PreparedMember {
+                    source_state_id: conformer.source_state_id.clone(),
+                    member_id: conformer.member_id,
+                    member_seed: conformer.member_seed,
+                    coordinates: conformer.coordinates.clone(),
+                    refinement_steps: conformer.refinement_steps,
+                    profile,
+                    preparation,
+                }),
+                Err(error) => preparation_failures.push(MemberPreparationFailure {
+                    member_id: conformer.member_id,
+                    member_seed: conformer.member_seed,
+                    error,
+                }),
+            }
+        }
+        if members.is_empty() {
+            return Err(Error::NoPreparedConformers {
+                attempted: self.attempted,
+                rejected: self.rejected,
+                preparation_failures,
+            });
+        }
+        let shortfall = self.shortfall + preparation_failures.len();
+        Ok(PreparedEnsemble {
+            source_state_id: state_id.to_owned(),
+            profile,
+            members,
+            requested,
+            attempted: self.attempted,
+            rejected: self.rejected,
+            preparation_failures,
+            shortfall,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -289,12 +444,12 @@ fn refine(p: &mut Vec<Vec3>, g: &Graph, b: &DistanceBounds, terms: &[Volume]) ->
     None
 }
 
-/// Generate at most 64 logical candidates, retaining validated members in
-/// ascending ID order. Heavy-atom RMSD uses fixed atom correspondence.
+/// Generate at most [`MAX_DG_CANDIDATES`] logical candidates, retaining validated
+/// members in ascending ID order. Heavy-atom RMSD uses fixed atom correspondence.
 pub fn embed(g: &Graph, options: EmbedOptions) -> Result<Ensemble, Error> {
     if options.requested == 0
-        || options.requested > 64
-        || options.max_attempts > 64
+        || options.requested > MAX_DG_CANDIDATES
+        || options.max_attempts > MAX_DG_CANDIDATES
         || !options.rmsd_cutoff.is_finite()
         || options.rmsd_cutoff <= 0.0
         || options
@@ -367,4 +522,14 @@ pub fn embed(g: &Graph, options: EmbedOptions) -> Result<Ensemble, Error> {
         });
     }
     Ok(result)
+}
+
+/// Embed a bounded distance-geometry ensemble with [`embed`] and prepare its
+/// retained members in memory with [`Ensemble::prepare`].
+pub fn embed_and_prepare(
+    g: &Graph,
+    options: EmbedOptions,
+    profile: NativeProfile,
+) -> Result<PreparedEnsemble, Error> {
+    embed(g, options)?.prepare(g, profile)
 }
