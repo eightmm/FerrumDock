@@ -2590,7 +2590,8 @@ fn retained_solvent_rejects_malformed_incomplete_and_conflated_groups() {
     );
     retain_policy(&format!("{}{hoh}", text(&edo)), "complete 4-atom");
     retain_policy(&format!("{hoh}{}", text(&edo)), "unsupported HETATM");
-    // Source hydrogens are not admitted.
+    // A partial source hydrogen set is not admitted (complete sets are: see
+    // the observed-hydrogen tests below).
     let h = hetatm(
         24,
         "H11",
@@ -2603,10 +2604,7 @@ fn retained_solvent_rejects_malformed_incomplete_and_conflated_groups() {
         "H",
         "",
     );
-    retain_policy(
-        &format!("{}{h}", text(&edo)),
-        "source hydrogens are not admitted",
-    );
+    retain_policy(&format!("{}{h}", text(&edo)), "no partial hydrogen set");
     // Other hetero classes are never silently accepted beside retained EDO.
     let hem = hetatm(
         50,
@@ -2812,5 +2810,872 @@ fn retained_edo_scores_identically_to_explicit_fixture_for_vina_and_vinardo() {
         // Ordinary receptors score unchanged through the retaining API.
         let same = retain_with("", &options).unwrap();
         assert_eq!(energy(&same.prepared).to_bits(), without.to_bits());
+    }
+}
+
+// ---- complete observed EDO/GOL hydrogens (#244 follow-up) -------------------
+
+type Named = Vec<(String, Xyz)>;
+
+const EXPLICIT_ALL: NativeReceptorOptions = NativeReceptorOptions {
+    model: PdbModelSelection::NoModelRecords,
+    chains: None,
+    altloc: AltlocPolicy::RejectAmbiguous,
+    hetero: HeteroPolicy::Reject,
+    his_default: HistidineState::Hie,
+    disulfides: DisulfidePolicy::Declared,
+    termini: TerminiPolicy::Charged,
+    profile: NativeProfile::Vina,
+    hydrogen_policy: HydrogenPolicy::ExplicitAll,
+    molecule_id: None,
+    omit_incomplete_outside_box: None,
+    fixed_ions: FixedIonPolicy::None,
+};
+
+fn round3_xyz(p: Xyz) -> Xyz {
+    p.map(|v| (v * 1000.0).round() / 1000.0)
+}
+
+/// Heavy atoms followed by the CCD hydrogens (spec order) of one solvent group
+/// at the coordinates the generated-hydrogen path produces (3 decimals).
+fn observed_group(code: &str, seq: i32, base: &[(&'static str, Xyz)]) -> Named {
+    let explicit =
+        retain_with(&retained_text(code, 20, seq, base), &EXPLICIT_ALL).expect("heavy-only");
+    explicit
+        .pdbqt
+        .lines()
+        .filter(|l| l.starts_with("HETATM"))
+        .map(|l| {
+            let c = |a: usize, b: usize| l[a..b].trim().parse::<f64>().unwrap();
+            (
+                l[12..16].trim().to_owned(),
+                [c(30, 38), c(38, 46), c(46, 54)],
+            )
+        })
+        .collect()
+}
+
+fn at(group: &Named, name: &str) -> Xyz {
+    group.iter().find(|(n, _)| n == name).unwrap().1
+}
+
+fn set(group: &mut Named, name: &str, p: Xyz) {
+    group.iter_mut().find(|(n, _)| n == name).unwrap().1 = round3_xyz(p);
+}
+
+/// Rotate hydrogen `h` about the `parent` -> `toward` bond axis (keeps its bond
+/// length and angle, changes only the torsion).
+fn rotate_h(group: &mut Named, h: &str, parent: &str, toward: &str, degrees: f64) {
+    let (o, t, p) = (at(group, parent), at(group, toward), at(group, h));
+    let sub = |a: Xyz, b: Xyz| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: Xyz, b: Xyz| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: Xyz, b: Xyz| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let k = sub(t, o);
+    let n = dot(k, k).sqrt();
+    let k = [k[0] / n, k[1] / n, k[2] / n];
+    let v = sub(p, o);
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let kv = cross(k, v);
+    let kd = dot(k, v);
+    let rotated = [0, 1, 2].map(|i| o[i] + v[i] * cos + kv[i] * sin + k[i] * kd * (1.0 - cos));
+    set(group, h, rotated);
+}
+
+/// PDB records of one group in `order` (indices into `group`), serials
+/// `serial0 + file position`; returns the text and name -> serial.
+fn observed_text(
+    code: &str,
+    serial0: u32,
+    seq: i32,
+    group: &Named,
+    order: &[usize],
+) -> (String, std::collections::BTreeMap<String, u32>) {
+    let mut text = String::new();
+    let mut serials = std::collections::BTreeMap::new();
+    for (pos, &i) in order.iter().enumerate() {
+        let (name, xyz) = &group[i];
+        let serial = serial0 + pos as u32;
+        serials.insert(name.clone(), serial);
+        text.push_str(&hetatm(
+            serial,
+            name,
+            ' ',
+            code,
+            'A',
+            seq,
+            *xyz,
+            1.0,
+            &name[..1],
+            "",
+        ));
+    }
+    (text, serials)
+}
+
+fn reversed(n: usize) -> Vec<usize> {
+    (0..n).rev().collect()
+}
+
+fn observed_edo() -> Named {
+    observed_group("EDO", 201, &shifted(&EDO_XYZ, [8.0, 0.5, 1.0]))
+}
+
+fn observed_gol() -> Named {
+    observed_group("GOL", 202, &shifted(&GOL_XYZ, [2.0, -4.5, 0.5]))
+}
+
+fn pdbqt_atom_line(pdbqt: &str, serial: usize) -> &str {
+    pdbqt
+        .lines()
+        .filter(|l| l.starts_with("ATOM") || l.starts_with("HETATM"))
+        .nth(serial - 1)
+        .unwrap()
+}
+
+fn pdbqt_xyz(line: &str) -> Xyz {
+    let c = |a: usize, b: usize| line[a..b].trim().parse::<f64>().unwrap();
+    [c(30, 38), c(38, 46), c(46, 54)]
+}
+
+#[test]
+fn observed_edo_gol_hydrogens_are_retained_not_regenerated_with_receipts() {
+    use fd_chem::native_receptor::{
+        RetainedSolventSourceHydrogen, SolventSourceHydrogenDisposition,
+    };
+    let (mut edo, mut gol) = (observed_edo(), observed_gol());
+    // Observed polar hydrogens in a different torsion than the generated ones.
+    rotate_h(&mut edo, "HO1", "O1", "C1", 120.0);
+    rotate_h(&mut edo, "HO2", "O2", "C2", 240.0);
+    rotate_h(&mut gol, "HO2", "O2", "C2", 120.0);
+    let heavy_only = retain(&pocket_solvent()).unwrap();
+    // Reordered source records: reverse order for EDO, hydroxyls first for GOL.
+    let (edo_text, edo_serials) = observed_text("EDO", 20, 201, &edo, &reversed(edo.len()));
+    let gol_order: Vec<usize> = [10, 12, 13, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11].into();
+    let (gol_text, gol_serials) = observed_text("GOL", 40, 202, &gol, &gol_order);
+    let body = format!("{edo_text}{gol_text}");
+    let r = retain(&body).unwrap();
+    let n_plain = r.prepared.atoms.len() - 15;
+    // Same atoms, order and charges as the heavy-only receptor; only the two
+    // polar hydrogens moved to their observed coordinates.
+    assert_eq!(r.prepared.atoms.len(), heavy_only.prepared.atoms.len());
+    // Observed C-H merge into their parents exactly like generated ones.
+    assert_eq!(
+        r.nonpolar_h_merged_count,
+        heavy_only.nonpolar_h_merged_count
+    );
+    assert_eq!(
+        r.nonpolar_h_transferred_charge_e.to_bits(),
+        heavy_only.nonpolar_h_transferred_charge_e.to_bits()
+    );
+    let (a, b): (Vec<&str>, Vec<&str>) = (
+        r.pdbqt.lines().collect(),
+        heavy_only.pdbqt.lines().collect(),
+    );
+    let moved = a.iter().zip(&b).skip(1).filter(|(x, y)| x != y).count();
+    assert_eq!(
+        moved, 3,
+        "HO1/HO2 of EDO and HO2 of GOL moved (header id aside)"
+    );
+    let mut merged_charge = 0.0_f64;
+    let explicit_run = retain_with(&body, &EXPLICIT_ALL).unwrap();
+    for (g, c, serials) in [(0usize, &edo, &edo_serials), (1, &gol, &gol_serials)] {
+        let group = &r.retained_solvent_groups[g];
+        // Heavy fields keep CCD order and source identity of the heavy atoms.
+        let heavy: Vec<&str> = c
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .filter(|n| !n.starts_with('H'))
+            .collect();
+        assert_eq!(group.atom_names, heavy);
+        assert_eq!(
+            group.source_serials,
+            heavy
+                .iter()
+                .map(|n| i64::from(serials[*n]))
+                .collect::<Vec<_>>()
+        );
+        let want_h = if g == 0 { 6 } else { 8 };
+        assert_eq!(group.source_hydrogens.len(), want_h);
+        let mut merged = 0;
+        for RetainedSolventSourceHydrogen {
+            atom_name,
+            parent_atom_name,
+            source_serial,
+            source_line,
+            source_ordinal,
+            source_formal_charge,
+            disposition,
+        } in &group.source_hydrogens
+        {
+            assert_eq!(*source_serial, i64::from(serials[atom_name]));
+            assert!(*source_line >= 1);
+            // Serials were assigned by file position, so ordinal - serial is
+            // constant inside a group; the charge column was blank.
+            assert_eq!(
+                *source_ordinal as i64 - *source_serial,
+                group.source_hydrogens[0].source_ordinal as i64
+                    - group.source_hydrogens[0].source_serial
+            );
+            assert_eq!(*source_formal_charge, None);
+            let parent_idx = group
+                .atom_names
+                .iter()
+                .position(|n| n == parent_atom_name)
+                .unwrap();
+            match disposition {
+                SolventSourceHydrogenDisposition::Retained { output_serial } => {
+                    assert!(atom_name.starts_with("HO"), "{atom_name}");
+                    let line = pdbqt_atom_line(&r.pdbqt, *output_serial);
+                    assert_eq!(line[12..16].trim(), atom_name);
+                    assert!(line.ends_with(" HD"));
+                    assert_eq!(
+                        pdbqt_xyz(line),
+                        round3_xyz(at(c, atom_name)),
+                        "{atom_name} not source"
+                    );
+                }
+                SolventSourceHydrogenDisposition::MergedIntoParent {
+                    parent_output_serial,
+                    transferred_charge_e,
+                } => {
+                    merged += 1;
+                    merged_charge += transferred_charge_e;
+                    // The merge loop's per-H charge equals the Gasteiger charge
+                    // the same H carries when nothing is merged (3 d.p. text).
+                    let explicit_h = explicit_run.retained_solvent_groups[g]
+                        .source_hydrogens
+                        .iter()
+                        .find(|h| h.atom_name == *atom_name)
+                        .unwrap();
+                    let SolventSourceHydrogenDisposition::Retained { output_serial } =
+                        explicit_h.disposition
+                    else {
+                        panic!("{explicit_h:?}")
+                    };
+                    let q: f64 = pdbqt_atom_line(&explicit_run.pdbqt, output_serial)[70..76]
+                        .trim()
+                        .parse()
+                        .unwrap();
+                    assert!(
+                        (q - transferred_charge_e).abs() < 6e-4,
+                        "{atom_name}: {q} vs {transferred_charge_e}"
+                    );
+                    assert!(!atom_name.starts_with("HO"));
+                    let line = pdbqt_atom_line(&r.pdbqt, *parent_output_serial);
+                    assert_eq!(line[12..16].trim(), parent_atom_name);
+                    assert_eq!(*parent_output_serial, group.output_serials[parent_idx]);
+                }
+            }
+        }
+        assert_eq!(merged, want_h - if g == 0 { 2 } else { 3 });
+        // Charge conservation inside the group after the merge transfer.
+        let q: f64 = group
+            .output_serials
+            .iter()
+            .map(|s| {
+                pdbqt_atom_line(&r.pdbqt, *s)[70..76]
+                    .trim()
+                    .parse::<f64>()
+                    .unwrap()
+            })
+            .sum();
+        assert!(q.abs() < 0.005, "group charge {q}");
+    }
+    assert!(merged_charge != 0.0);
+    assert!(r.charges.partial_total_e.abs() < 1e-8);
+    // Heavy-only receptors report no receipts and keep the old identity token.
+    assert!(heavy_only
+        .retained_solvent_groups
+        .iter()
+        .all(|g| g.source_hydrogens.is_empty()));
+    let opts = &r.prepared.provenance.preparation_options;
+    assert!(opts.contains("retain-solvent=edo-gol-ccd-v1 solvent-hydrogens=observed-complete-v1"));
+    assert!(!heavy_only
+        .prepared
+        .provenance
+        .preparation_options
+        .contains("solvent-hydrogens"));
+    // Production artifact round trip keeps the observed coordinates.
+    let reloaded = fd_chem::prepare_molecule(&r.fdmol, &r.pdbqt).unwrap();
+    assert_eq!(reloaded.atoms.len(), r.prepared.atoms.len());
+    let serial = n_plain + 5; // EDO HO1 output serial
+    assert_eq!(
+        pdbqt_xyz(pdbqt_atom_line(&r.pdbqt, serial)),
+        round3_xyz(at(&edo, "HO1"))
+    );
+    // ExplicitAll keeps every observed hydrogen as an atom (nothing merged).
+    let explicit = retain_with(&body, &EXPLICIT_ALL).unwrap();
+    let g = &explicit.retained_solvent_groups[0];
+    assert_eq!(g.output_serials.len(), 10);
+    for h in &g.source_hydrogens {
+        let SolventSourceHydrogenDisposition::Retained { output_serial } = h.disposition else {
+            panic!("{h:?}")
+        };
+        assert_eq!(
+            pdbqt_xyz(pdbqt_atom_line(&explicit.pdbqt, output_serial)),
+            round3_xyz(at(&edo, &h.atom_name))
+        );
+    }
+    assert_eq!(explicit.nonpolar_h_merged_count, 0);
+}
+
+#[test]
+fn observed_hydrogens_at_generated_positions_reproduce_heavy_only_bytes() {
+    let edo = observed_edo();
+    let options = NativeReceptorOptions {
+        molecule_id: Some("same-id".to_owned()),
+        ..Default::default()
+    };
+    let heavy_only = retain_with(&pocket_solvent(), &options).unwrap();
+    let (edo_text, _) = observed_text("EDO", 20, 201, &edo, &(0..edo.len()).collect::<Vec<_>>());
+    let gol = observed_gol();
+    let (gol_text, _) = observed_text("GOL", 30, 202, &gol, &reversed(gol.len()));
+    let r = retain_with(&format!("{edo_text}{gol_text}"), &options).unwrap();
+    assert_eq!(r.pdbqt, heavy_only.pdbqt);
+    let strip = |t: &str| {
+        t.lines()
+            .map(|l| l.replace(" solvent-hydrogens=observed-complete-v1", ""))
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (strip(&r.fdmol), strip(&heavy_only.fdmol));
+    // Only the source hash line differs besides the provenance token.
+    let diff: Vec<_> = a.iter().zip(&b).filter(|(x, y)| x != y).collect();
+    assert!(
+        diff.is_empty() || diff.iter().all(|(x, _)| x.starts_with("input_sha256")),
+        "{diff:?}"
+    );
+}
+
+#[test]
+fn observed_edo_scores_identically_to_independent_fixture_for_vina_and_vinardo() {
+    use fd_scoring::{ScoringProfileId, SearchBox, VinaPairScorer};
+    let mut edo = observed_edo();
+    rotate_h(&mut edo, "HO1", "O1", "C1", 120.0);
+    rotate_h(&mut edo, "HO2", "O2", "C2", 240.0);
+    let (text, _) = observed_text("EDO", 20, 201, &edo, &reversed(edo.len()));
+    let ligand = probe_ligand();
+    let search_box = SearchBox::new(
+        fd_core::Vec3::new(9.0, 0.0, 1.0),
+        fd_core::Vec3::new(14.0, 14.0, 14.0),
+    )
+    .unwrap();
+    for (native, profile) in [
+        (NativeProfile::Vina, ScoringProfileId::Vina),
+        (NativeProfile::Vinardo, ScoringProfileId::Vinardo),
+    ] {
+        let options = NativeReceptorOptions {
+            profile: native,
+            ..Default::default()
+        };
+        let plain = prepare_pdb_receptor(with_ions("").as_bytes(), &options).unwrap();
+        // Independent fixture: the hand-written EDO with the observed HO coordinates.
+        let mut fixture = plain.clone();
+        let edited: String = EXPLICIT_EDO_PDBQT
+            .lines()
+            .map(|l| {
+                let xyz = match l[12..16].trim() {
+                    "HO1" => Some(at(&edo, "HO1")),
+                    "HO2" => Some(at(&edo, "HO2")),
+                    _ => None,
+                };
+                match xyz {
+                    Some(p) => format!(
+                        "{}{:8.3}{:8.3}{:8.3}{}\n",
+                        &l[..30],
+                        p[0],
+                        p[1],
+                        p[2],
+                        &l[54..]
+                    ),
+                    None => format!("{l}\n"),
+                }
+            })
+            .collect();
+        assert!(edited.contains(&format!("{:8.3}", at(&edo, "HO1")[0])));
+        // Reuse the fixture builder through a swapped constant-equivalent receptor.
+        fixture.pdbqt = format!("{}{edited}", plain.pdbqt);
+        let observed = retain_with(&text, &options).unwrap();
+        let fixture_mol = {
+            let mut fdmol: Vec<String> = plain
+                .fdmol
+                .lines()
+                .map(|l| {
+                    if l.starts_with("input_sha256 ") {
+                        format!("input_sha256 {}", sha256_hex(fixture.pdbqt.as_bytes()))
+                    } else {
+                        l.to_owned()
+                    }
+                })
+                .collect();
+            let first_bond = fdmol.iter().position(|l| l.starts_with("bond ")).unwrap();
+            let (atoms, bonds) = EXPLICIT_EDO_FDMOL
+                .lines()
+                .partition::<Vec<_>, _>(|l| l.starts_with("atom"));
+            fdmol.splice(
+                first_bond..first_bond,
+                atoms.iter().map(|l| (*l).to_owned()),
+            );
+            fdmol.extend(bonds.iter().map(|l| (*l).to_owned()));
+            fd_chem::prepare_molecule(&(fdmol.join("\n") + "\n"), &fixture.pdbqt).unwrap()
+        };
+        let energy = |receptor: &fd_chem::PreparedMolecule| {
+            let system = fd_chem::build_molecular_system_with_profile(
+                receptor,
+                &ligand,
+                search_box,
+                VinaPairScorer::for_profile(profile),
+                profile,
+            )
+            .unwrap();
+            let pose = fd_core::Pose::identity(ligand.active_torsion_count);
+            system
+                .evaluate_direct(&pose)
+                .unwrap()
+                .breakdown
+                .intermolecular
+        };
+        let (from_fixture, from_observed) = (energy(&fixture_mol), energy(&observed.prepared));
+        assert!(from_fixture.is_finite() && from_observed.is_finite());
+        assert_eq!(
+            from_fixture.to_bits(),
+            from_observed.to_bits(),
+            "{profile:?}"
+        );
+        // Polar hydrogens carry no Vina/Vinardo pair term, so the observed
+        // torsion is verified by coordinates in the receipt test; the EDO
+        // itself is a real contributor.
+        let without = energy(&plain.prepared);
+        assert!((from_observed - without).abs() > 1e-3, "{profile:?}");
+    }
+}
+
+#[test]
+fn observed_hydrogens_fail_closed_on_malformed_geometry_and_metadata() {
+    let edo = observed_edo();
+    let n = edo.len();
+    let text = |g: &Named| observed_text("EDO", 20, 201, g, &(0..g.len()).collect::<Vec<_>>()).0;
+    assert!(retain(&text(&edo)).is_ok());
+    let without =
+        |name: &str| -> Named { edo.iter().filter(|(k, _)| k != name).cloned().collect() };
+    // Partial hydrogen sets (one missing, only polar, only C-H) and extras.
+    retain_policy(&text(&without("H22")), "no partial hydrogen set");
+    let polar: Named = edo
+        .iter()
+        .filter(|(k, _)| !k.starts_with("H") || k.starts_with("HO"))
+        .cloned()
+        .collect();
+    retain_policy(&text(&polar), "no partial hydrogen set");
+    let mut extra = edo.clone();
+    extra.push(("H13".to_owned(), [9.0, 0.0, 2.0]));
+    retain_policy(&text(&extra), "no partial hydrogen set");
+    // Duplicate and unknown hydrogen names (the record count stays complete).
+    let mut dup = edo.clone();
+    dup[n - 1].0 = "HO1".to_owned();
+    retain_policy(&text(&dup), "duplicate atom");
+    let mut unk = edo.clone();
+    unk[n - 1].0 = "HO3".to_owned();
+    retain_policy(&text(&unk), "unexpected atom name");
+    let mut heavy_missing = edo.clone();
+    heavy_missing[3].0 = "H13".to_owned();
+    retain_policy(&text(&heavy_missing), "unexpected atom name");
+    // GOL-only hydrogen name in an EDO residue; EDO atoms in a GOL residue.
+    let mut cross = edo.clone();
+    cross[n - 1].0 = "H2".to_owned();
+    retain_policy(&text(&cross), "unexpected atom name");
+    let gol_as_edo = observed_text("GOL", 20, 201, &edo, &(0..n).collect::<Vec<_>>()).0;
+    retain_policy(&gol_as_edo, "complete 6-atom");
+    // Literal element: hydrogen must declare H; heavy atoms still C/O.
+    let line_edit = |i: usize, f: &dyn Fn(&mut String)| {
+        let mut t: Vec<String> = text(&edo).lines().map(str::to_owned).collect();
+        f(&mut t[i]);
+        t.join("\n") + "\n"
+    };
+    retain_policy(
+        &line_edit(4, &|l| l.replace_range(76..78, " C")),
+        "must declare element H",
+    );
+    retain_policy(
+        &line_edit(4, &|l| l.replace_range(76..78, "  ")),
+        "must declare element H",
+    );
+    retain_policy(
+        &line_edit(n - 1, &|l| l.replace_range(78..80, "1+")),
+        "nonzero formal charge",
+    );
+    retain_policy(
+        &line_edit(5, &|l| l.replace_range(16..17, "A")),
+        "alternate locations",
+    );
+    retain_policy(
+        &line_edit(6, &|l| l.replace_range(54..60, "  0.50")),
+        "occupancy",
+    );
+    // Geometry: stretched, collapsed onto the parent, coincident H-H, collinear.
+    let mut far = edo.clone();
+    set(&mut far, "HO2", {
+        let p = at(&edo, "HO2");
+        [p[0] + 2.5, p[1], p[2]]
+    });
+    retain_policy(&text(&far), "plausible");
+    let mut collapsed = edo.clone();
+    let o2 = at(&edo, "O2");
+    set(&mut collapsed, "HO2", o2);
+    retain_policy(&text(&collapsed), "plausible");
+    let mut same = edo.clone();
+    let h11 = at(&edo, "H11");
+    set(&mut same, "H12", h11);
+    retain_policy(&text(&same), "coincident");
+    let mut linear = edo.clone();
+    let (o1, c1) = (at(&edo, "O1"), at(&edo, "C1"));
+    let u: Vec<f64> = (0..3).map(|i| (o1[i] - c1[i]) / 1.4).collect();
+    set(
+        &mut linear,
+        "HO1",
+        [
+            o1[0] + 0.96 * u[0],
+            o1[1] + 0.96 * u[1],
+            o1[2] + 0.96 * u[2],
+        ],
+    );
+    retain_policy(&text(&linear), "angle");
+    // Wrong parent: HO1 swapped onto O2's side, and an in-range H nearer to
+    // another heavy atom than to its CCD parent.
+    let mut swapped = edo.clone();
+    let (a, b) = (at(&edo, "HO1"), at(&edo, "HO2"));
+    set(&mut swapped, "HO1", b);
+    set(&mut swapped, "HO2", a);
+    retain_policy(&text(&swapped), "plausible");
+    let mut wrong = edo.clone();
+    let (v, w) = (
+        [c1[0] - o1[0], c1[1] - o1[1], c1[2] - o1[2]],
+        [0.0, 0.0, 1.0],
+    );
+    let (vn, k) = (1.4, 0.5);
+    // Point 1.0 A from O1 at 60 degrees to O1->C1: 1.25 A from C1 (in range), nearer O1.
+    let perp = {
+        let d = (v[0] * w[0] + v[1] * w[1] + v[2] * w[2]) / (vn * vn);
+        let q = [w[0] - d * v[0], w[1] - d * v[1], w[2] - d * v[2]];
+        let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt();
+        [q[0] / l, q[1] / l, q[2] / l]
+    };
+    let p: Vec<f64> = (0..3)
+        .map(|i| o1[i] + k * v[i] / vn + (0.75_f64).sqrt() * perp[i])
+        .collect();
+    set(&mut wrong, "H11", [p[0], p[1], p[2]]);
+    retain_policy(&text(&wrong), "not clearly bonded to its CCD parent C1");
+    // Contiguity, TER and shared key.
+    let mut split: Vec<String> = text(&edo).lines().map(str::to_owned).collect();
+    split.insert(5, "TER".to_owned());
+    retain_policy(&(split.join("\n") + "\n"), "TER inside");
+    let hoh = hetatm(
+        90,
+        "O",
+        ' ',
+        "HOH",
+        'A',
+        201,
+        [20.0, 0.0, 0.0],
+        1.0,
+        "O",
+        "",
+    );
+    retain_policy(&format!("{}{hoh}", text(&edo)), "complete 4-atom");
+    let mut gap: Vec<String> = text(&edo).lines().map(str::to_owned).collect();
+    gap.insert(
+        5,
+        hetatm(
+            91,
+            "N",
+            ' ',
+            "HOH",
+            'A',
+            777,
+            [20.0, 0.0, 0.0],
+            1.0,
+            "N",
+            "",
+        )
+        .trim_end()
+        .to_owned(),
+    );
+    retain_policy(&(gap.join("\n") + "\n"), "not contiguous");
+}
+
+#[test]
+fn observed_hydrogens_follow_the_selected_model_only() {
+    let edo = observed_edo();
+    let n = edo.len();
+    let complete = observed_text("EDO", 20, 201, &edo, &(0..n).collect::<Vec<_>>()).0;
+    let partial = observed_text(
+        "EDO",
+        20,
+        201,
+        &edo[..n - 1].to_vec(),
+        &(0..n - 1).collect::<Vec<_>>(),
+    )
+    .0;
+    let protein = ZN_MINI_PROTEIN
+        .lines()
+        .filter(|l| l.starts_with("ATOM"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let file = |a: &str, b: &str| {
+        format!("MODEL        1\n{protein}{a}ENDMDL\nMODEL        2\n{protein}{b}ENDMDL\nEND\n")
+    };
+    let pick = |m: i64, text: &str| {
+        prepare_pdb_receptor_retaining_solvent(
+            text.as_bytes(),
+            &NativeReceptorOptions {
+                model: PdbModelSelection::Model(m),
+                ..Default::default()
+            },
+        )
+    };
+    let f = file(&partial, &complete);
+    let ok = pick(2, &f).unwrap();
+    assert_eq!(ok.retained_solvent_groups[0].source_hydrogens.len(), 6);
+    assert_eq!(ok.retained_solvent_groups[0].model, Some(2));
+    assert!(
+        matches!(pick(1, &f), Err(NativeReceptorError::Policy(m)) if m.contains("no partial hydrogen set"))
+    );
+}
+
+#[test]
+fn observed_hydrogen_conect_policy_is_none_heavy_only_or_full() {
+    let edo = observed_edo();
+    let n = edo.len();
+    let (text, s) = observed_text("EDO", 20, 201, &edo, &reversed(n));
+    let conect = |pairs: &[(&str, &str)]| -> String {
+        let mut out = String::new();
+        for (a, b) in pairs {
+            out.push_str(&format!("CONECT{:>5}{:>5}\n", s[*a], s[*b]));
+            out.push_str(&format!("CONECT{:>5}{:>5}\n", s[*b], s[*a]));
+        }
+        out
+    };
+    let heavy = [("C1", "O1"), ("C1", "C2"), ("C2", "O2")];
+    let h_all = [
+        ("C1", "H11"),
+        ("C1", "H12"),
+        ("O1", "HO1"),
+        ("C2", "H21"),
+        ("C2", "H22"),
+        ("O2", "HO2"),
+    ];
+    let cases = |extra: &[(&str, &str)]| conect(&[&heavy[..], extra].concat());
+    // Absent, heavy-only declaration and full declaration are admitted.
+    assert!(retain(&text).is_ok());
+    assert!(retain(&format!("{text}{}", cases(&[]))).is_ok());
+    let full = retain(&format!("{text}{}", cases(&h_all))).unwrap();
+    assert_eq!(full.retained_solvent_groups[0].source_hydrogens.len(), 6);
+    // Partial hydrogen declaration, H-only declaration, wrong parent, H-H,
+    // unknown atom and external links fail closed.
+    retain_policy(
+        &format!("{text}{}", cases(&h_all[..5])),
+        "only part of the CCD hydrogen bond set",
+    );
+    retain_policy(
+        &format!("{text}{}", conect(&h_all)),
+        "only part of the CCD bond set",
+    );
+    retain_policy(
+        &format!("{text}{}", cases(&[("C1", "HO2")])),
+        "not a EDO CCD bond",
+    );
+    retain_policy(
+        &format!("{text}{}", cases(&[("H11", "H12")])),
+        "not a EDO CCD bond",
+    );
+    retain_policy(
+        &format!("{text}{}", cases(&[("O1", "HO2")])),
+        "not a EDO CCD bond",
+    );
+    let ext = format!("CONECT{:>5}{:>5}\n", s["HO1"], 2);
+    retain_policy(&format!("{text}{}{ext}", cases(&[])), "another atom");
+    let repeated = format!("{}CONECT{:>5}{:>5}\n", cases(&h_all), s["O1"], s["HO1"]);
+    retain_policy(&format!("{text}{repeated}"), "repeated");
+    let link = link_record(
+        "LINK        ",
+        ("HO1", "EDO", 'A', 201),
+        ("OG", "SER", 'A', 2),
+    );
+    retain_policy(&format!("{link}{text}"), "LINK/SLTBRG");
+    // Observed lane: every declared pair must be listed from both atoms (wwPDB
+    // CONECT is directed). One-way heavy-only, one-way full, and a full set
+    // missing a single reverse edge are rejected.
+    let one_way = |pairs: &[(&str, &str)]| -> String {
+        let mut out = String::new();
+        for (a, b) in pairs {
+            out.push_str(&format!("CONECT{:>5}{:>5}\n", s[*a], s[*b]));
+        }
+        out
+    };
+    retain_policy(
+        &format!("{text}{}", one_way(&heavy)),
+        "not declared reciprocally",
+    );
+    retain_policy(
+        &format!("{text}{}", one_way(&[&heavy[..], &h_all[..]].concat())),
+        "not declared reciprocally",
+    );
+    let missing_reverse = format!("{}{}", cases(&h_all[..5]), one_way(&[("O2", "HO2")]));
+    retain_policy(
+        &format!("{text}{missing_reverse}"),
+        "not declared reciprocally",
+    );
+    // Heavy-only groups keep the historical directed-set acceptance.
+    let heavy_text = retained_text("EDO", 20, 201, &shifted(&EDO_XYZ, [8.0, 0.5, 1.0]));
+    assert!(retain(&format!(
+        "{heavy_text}CONECT   20   21   22\nCONECT   22   23\n"
+    ))
+    .is_ok());
+}
+
+use fd_chem::native_receptor::SolventSourceHydrogenDisposition;
+
+#[test]
+fn observed_riding_length_hydrogens_are_admitted_at_source_coordinates() {
+    // Crystallographic/riding-style short X-H (x0.9 of the generated length).
+    let edo = observed_edo();
+    let mut short = edo.clone();
+    for (h, parent) in [("H11", "C1"), ("H12", "C1"), ("HO1", "O1"), ("HO2", "O2")] {
+        let (p, q) = (at(&edo, parent), at(&edo, h));
+        set(&mut short, h, [0, 1, 2].map(|i| p[i] + 0.9 * (q[i] - p[i])));
+    }
+    let order: Vec<usize> = (0..short.len()).collect();
+    let r = retain(&observed_text("EDO", 20, 201, &short, &order).0).unwrap();
+    let ho2 = r.retained_solvent_groups[0]
+        .source_hydrogens
+        .iter()
+        .find(|h| h.atom_name == "HO2")
+        .unwrap();
+    let SolventSourceHydrogenDisposition::Retained { output_serial } = ho2.disposition else {
+        panic!("{ho2:?}")
+    };
+    assert_eq!(
+        pdbqt_xyz(pdbqt_atom_line(&r.pdbqt, output_serial)),
+        round3_xyz(at(&short, "HO2"))
+    );
+}
+
+#[test]
+fn observed_geminal_hydrogens_must_sit_in_opposite_hemispheres() {
+    let edo = observed_edo();
+    let text = |g: &Named| observed_text("EDO", 20, 201, g, &(0..g.len()).collect::<Vec<_>>()).0;
+    // Plausible bond lengths, angles and H-H spacing, but both C1 hydrogens on
+    // the same side of the O1-C1-C2 plane (local C1-origin offsets).
+    let c1 = at(&edo, "C1");
+    let off = |v: Xyz| [c1[0] + v[0], c1[1] + v[1], c1[2] + v[2]];
+    let mut same_side = edo.clone();
+    set(&mut same_side, "H11", off([0.0036, -0.0468, -1.0890]));
+    set(&mut same_side, "H12", off([-0.5582, -0.7567, -0.5513]));
+    retain_policy(&text(&same_side), "opposite hemispheres");
+    // The generated straddling pair is admitted.
+    assert!(retain(&text(&edo)).is_ok());
+}
+
+#[test]
+fn observed_hydrogens_are_vina_vinardo_pdb_retention_only() {
+    let edo = observed_edo();
+    let text = observed_text("EDO", 20, 201, &edo, &(0..edo.len()).collect::<Vec<_>>()).0;
+    let pdb = with_ions(&text);
+    for profile in [NativeProfile::Ad4, NativeProfile::FerrumS0] {
+        let r = retain_with(
+            &text,
+            &NativeReceptorOptions {
+                profile,
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(r, Err(NativeReceptorError::Policy(_))),
+            "{profile:?}"
+        );
+    }
+    assert!(retain_with(
+        &text,
+        &NativeReceptorOptions {
+            profile: NativeProfile::Vinardo,
+            ..Default::default()
+        }
+    )
+    .is_ok());
+    // Ordinary, typed and omission entry points never admit the group.
+    assert!(matches!(
+        prepare_pdb_receptor(pdb.as_bytes(), &NativeReceptorOptions::default()),
+        Err(NativeReceptorError::Policy(m)) if m.contains("unsupported HETATM")
+    ));
+    assert!(prepare_pdb_receptor_typed(pdb.as_bytes(), &NativeReceptorOptions::default()).is_err());
+    let far = observed_group("EDO", 201, &shifted(&EDO_XYZ, [60.0, 0.0, 0.0]));
+    let far_text =
+        with_ions(&observed_text("EDO", 20, 201, &far, &(0..far.len()).collect::<Vec<_>>()).0);
+    let omitted = prepare_pdb_receptor_omitting_solvent(
+        far_text.as_bytes(),
+        &NativeReceptorOptions::default(),
+        &solvent_box(),
+        SOLVENT_GRID_SPACING,
+    );
+    assert!(
+        matches!(omitted, Err(NativeReceptorError::Policy(m)) if m.contains("source hydrogens are not admitted"))
+    );
+    assert!(matches!(
+        retain_with(
+            &text,
+            &NativeReceptorOptions {
+                hetero: HeteroPolicy::DropSelected,
+                ..Default::default()
+            }
+        ),
+        Err(NativeReceptorError::Policy(_))
+    ));
+    // Default heavy-only bytes of the retaining API are untouched by H support.
+    let plain =
+        prepare_pdb_receptor(with_ions("").as_bytes(), &NativeReceptorOptions::default()).unwrap();
+    let same = retain("").unwrap();
+    assert_eq!((&same.pdbqt, &same.fdmol), (&plain.pdbqt, &plain.fdmol));
+}
+
+/// Heavy-only retention bytes measured on the #244 seed (4a57f414) and pinned
+/// here: observed-hydrogen support must not move generated-hydrogen output.
+#[test]
+fn heavy_only_retention_bytes_match_the_244_seed_goldens() {
+    const PDBQT: &str = "fa9b42e4bf5afe53c033e443f7d03ff9c68b8438ea8fd3330774486afd111d4c";
+    const EXPLICIT_PDBQT: &str = "1bcdb9e8c5f7a738fead5870663c3c5620a7f496e7c7aa391106d629c58a6ae9";
+    for (profile, fdmol, explicit_fdmol) in [
+        (
+            NativeProfile::Vina,
+            "8964c575ea04ef54d19b4c3367d9ff148e56b3302e464b0c1a5488ad79329b08",
+            "f4d94251c84904449697800594d0791708fb4d67d0d26a9720e13f9b871f5c46",
+        ),
+        (
+            NativeProfile::Vinardo,
+            "00e20a54e6355e930ec260cdea179c7b25eb3c246d0f7b2744a65cbf333a8fb0",
+            "8cddc9d1cc09a488f9469e0abfa54600071387b53415982134dff97cd34d8acc",
+        ),
+    ] {
+        let options = NativeReceptorOptions {
+            profile,
+            ..Default::default()
+        };
+        let united = retain_with(&pocket_solvent(), &options).unwrap();
+        let explicit = retain_with(
+            &pocket_solvent(),
+            &NativeReceptorOptions {
+                hydrogen_policy: HydrogenPolicy::ExplicitAll,
+                ..options
+            },
+        )
+        .unwrap();
+        assert_eq!(sha256_hex(united.pdbqt.as_bytes()), PDBQT, "{profile:?}");
+        assert_eq!(sha256_hex(united.fdmol.as_bytes()), fdmol, "{profile:?}");
+        assert_eq!(sha256_hex(explicit.pdbqt.as_bytes()), EXPLICIT_PDBQT);
+        assert_eq!(sha256_hex(explicit.fdmol.as_bytes()), explicit_fdmol);
     }
 }
