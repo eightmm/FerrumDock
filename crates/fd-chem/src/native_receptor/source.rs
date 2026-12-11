@@ -304,6 +304,9 @@ fn build_from_records(
     // Opt-in: omit incomplete residues strictly outside the interaction shell.
     let mut omitted_incomplete_residues: Vec<OmittedResidue> = Vec::new();
     if let Some(search_box) = &options.omit_incomplete_outside_box {
+        search_box
+            .validate()
+            .map_err(|e| Error::Policy(format!("invalid omit-incomplete search box: {e}")))?;
         let half = search_box.size * 0.5;
         let mut kept: Vec<RawResidue<'_>> = Vec::with_capacity(residues.len());
         let mut force_break = false;
@@ -432,26 +435,25 @@ fn build_from_records(
                     .map(|a| (i, a.position))
             })
             .collect();
-        let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); sgs.len()];
+        // One partner slot per SG: a second contact is rejected immediately,
+        // so memory stays O(n) even for densely overlapping cysteines.
+        let mut partner: Vec<Option<usize>> = vec![None; sgs.len()];
         for a in 0..sgs.len() {
             for b in (a + 1)..sgs.len() {
                 if (sgs[a].1 - sgs[b].1).norm() < 2.5 {
-                    neighbors[a].push(b);
-                    neighbors[b].push(a);
+                    if let Some(over) = [a, b].into_iter().find(|&k| partner[k].is_some()) {
+                        return Err(Error::Chemistry(format!(
+                            "ambiguous CYS SG contacts: {} is within 2.5 A of at least 2 other cysteine SG atoms; declare SSBOND records",
+                            residues[sgs[over].0].key
+                        )));
+                    }
+                    partner[a] = Some(b);
+                    partner[b] = Some(a);
                 }
             }
         }
-        for (a, n) in neighbors.iter().enumerate() {
-            if n.len() >= 2 {
-                return Err(Error::Chemistry(format!(
-                    "ambiguous CYS SG contacts: {} is within 2.5 A of {} other cysteine SG atoms; declare SSBOND records",
-                    residues[sgs[a].0].key,
-                    n.len()
-                )));
-            }
-        }
-        for (a, n) in neighbors.iter().enumerate() {
-            let Some(&b) = n.first() else { continue };
+        for (a, p) in partner.iter().enumerate() {
+            let Some(b) = *p else { continue };
             if b < a {
                 continue;
             }
