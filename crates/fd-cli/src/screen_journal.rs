@@ -124,6 +124,7 @@ pub(super) fn plan(cfg: &ScreenArgs, tasks: &mut [TaskDef]) -> Result<journal::P
         .str("backend", cfg.backend.as_str())
         .str("mapping", cfg.cuda_mapping.as_str())
         .u64("resident", cfg.resident_mc.into())
+        .str("policy_preset", cfg.preset.unwrap_or("none"))
         .u64("ragged", cfg.ragged_mc.into())
         .u64("automatic_ragged", cfg.auto_ragged.into())
         .str("strategy", cfg.search_strategy.as_str())
