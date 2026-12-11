@@ -7,8 +7,8 @@ use fd_chem::gateway::PdbModelSelection;
 use fd_chem::native_ligand::NativeProfile;
 use fd_chem::native_receptor::export::{FDMOL_NAME, PDBQT_NAME};
 use fd_chem::native_receptor::{
-    prepare_mmcif_receptor, prepare_pdb_receptor, AltlocPolicy, DisulfidePolicy, HeteroPolicy,
-    HistidineState, NativeReceptorOptions, TerminiPolicy, MAX_RECEPTOR_BYTES,
+    prepare_mmcif_receptor, prepare_pdb_receptor, AltlocPolicy, DisulfidePolicy, FixedIonPolicy,
+    HeteroPolicy, HistidineState, NativeReceptorOptions, TerminiPolicy, MAX_RECEPTOR_BYTES,
 };
 use fd_chem::{load_prepared_molecule, sha256_hex, HydrogenPolicy};
 use std::fmt::Write as _;
@@ -16,9 +16,11 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub(super) const HELP: &str = "ferrumdock prepare-receptor-native (--pdb PATH | --mmcif PATH) --out-dir DIR [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] [--scoring vina|vinardo|ad4] [--cache-dir DIR] [--overwrite]\n\
+pub(super) const HELP: &str = "ferrumdock prepare-receptor-native (--pdb PATH | --mmcif PATH) --out-dir DIR [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero | --allow-fixed-zinc | --allow-fixed-divalent-ions] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] [--scoring vina|vinardo|ad4] [--cache-dir DIR] [--overwrite]\n\
      Prepare one standard-protein receptor with built-in Gasteiger-Marsili partial charges (no Python/RDKit/Meeko/AmberTools).\n\
-     --chains accepts single-character chain IDs (e.g. A or AB). Without --drop-hetero, any HETATM fails closed.\n\
+     --allow-fixed-zinc and --allow-fixed-divalent-ions (mutually exclusive, PDB only, vina/vinardo only, incompatible with --drop-hetero) keep explicit source HETATM records as bond-free fixed +2 ions (--allow-fixed-zinc: Zn only; --allow-fixed-divalent-ions: Zn, Mg, Ca, Mn; an ion-free PDB prepares as usual);\n\
+     each needs exact PDB element and matching atom/residue name (ZN, MG, CA, MN), a 2+ charge, occupancy 1.00, no altloc/residue/coordinate collision and no CONECT/LINK/SLTBRG. Not usable with AD4 or FerrumScore.\n\
+     --chains accepts single-character chain IDs (e.g. A or AB). Without --drop-hetero or a fixed-ion opt-in, any HETATM fails closed (the fixed-ion opt-ins admit only their declared species above and still reject every other HETATM).\n\
      --disulfides infer also bonds mutual-nearest undeclared CYS SG pairs < 2.5 A (3-way contacts fail closed).
      --omit-incomplete-outside-box omits residues with missing heavy atoms only if > 8 A from the box ({center,size}); closer ones fail closed.
      Writes receptor.pdbqt, receptor.fdmol and preparation.json, then reloads and validates them.\n\
@@ -95,6 +97,12 @@ pub(crate) const RECEPTOR_VALUED: [&str; 8] = [
     "--omit-incomplete-outside-box",
 ];
 
+pub(crate) const RECEPTOR_SWITCHES: [&str; 3] = [
+    "--drop-hetero",
+    "--allow-fixed-zinc",
+    "--allow-fixed-divalent-ions",
+];
+
 pub(crate) fn job_from(
     opt: &Options,
     command: &str,
@@ -152,6 +160,41 @@ pub(crate) fn job_from(
         HeteroPolicy::Reject
     };
 
+    let allow_zn = opt.switches.contains("--allow-fixed-zinc");
+    let allow_divalent = opt.switches.contains("--allow-fixed-divalent-ions");
+    if allow_zn && allow_divalent {
+        return Err(CliError::usage(
+            "--allow-fixed-zinc and --allow-fixed-divalent-ions are mutually exclusive",
+        ));
+    }
+    let fixed_ions = if let Some((flag, policy)) = allow_zn
+        .then_some(("--allow-fixed-zinc", FixedIonPolicy::ZincPdbHetatm))
+        .or_else(|| {
+            allow_divalent.then_some((
+                "--allow-fixed-divalent-ions",
+                FixedIonPolicy::DivalentPdbHetatm,
+            ))
+        }) {
+        if opt.switches.contains("--drop-hetero") {
+            return Err(CliError::usage(format!(
+                "{flag} is incompatible with --drop-hetero"
+            )));
+        }
+        if matches!(input, InputKind::Mmcif(_)) {
+            return Err(CliError::usage(format!(
+                "{flag} requires --pdb; mmCIF struct_conn is not handled"
+            )));
+        }
+        if !matches!(profile, NativeProfile::Vina | NativeProfile::Vinardo) {
+            return Err(CliError::usage(format!(
+                "{flag} supports only --scoring vina or vinardo"
+            )));
+        }
+        policy
+    } else {
+        FixedIonPolicy::None
+    };
+
     let his_default = match opt.choice("--his-state", "hie", &["hie", "hid", "hip"])? {
         "hie" => HistidineState::Hie,
         "hid" => HistidineState::Hid,
@@ -188,6 +231,7 @@ pub(crate) fn job_from(
         hydrogen_policy: HydrogenPolicy::UnitedNonpolarPolarRetained,
         molecule_id: None,
         omit_incomplete_outside_box,
+        fixed_ions,
     };
     Ok(ReceptorJob { input, options })
 }
@@ -277,10 +321,50 @@ fn build(job: &ReceptorJob, source_kind: &str, bytes: &[u8]) -> Result<Bundle, C
             .collect::<Vec<_>>()
             .join(", ")
     );
+    // Additive metadata: absent (byte-identical report) unless ions were retained.
+    let extra = if receptor.fixed_ions.is_empty() {
+        String::new()
+    } else {
+        let policy_id = options
+            .fixed_ions
+            .policy_id()
+            .ok_or_else(|| exec("retained fixed ions without an active fixed-ion policy"))?;
+        let sites: Vec<String> = receptor
+            .fixed_ions
+            .iter()
+            .map(|ion| {
+                format!(
+                    "    {{\"source_serial\": {}, \"source_line\": {}, \"model\": {}, \"chain\": {}, \"residue_name\": {}, \"residue_seq\": {}, \"insertion_code\": {}, \"atom_name\": {}, \"element\": {}, \"formal_charge\": {}, \"position_angstrom\": [{:.3}, {:.3}, {:.3}], \"output_serial\": {}}}",
+                    ion.source_serial,
+                    ion.source_line,
+                    ion.model.map_or("null".to_owned(), |m| m.to_string()),
+                    json_string(&ion.chain.to_string()),
+                    json_string(&ion.residue_name),
+                    ion.residue_seq,
+                    ion.insertion_code
+                        .map_or("null".to_owned(), |c| json_string(&c.to_string())),
+                    json_string(&ion.atom_name),
+                    json_string(ion.element.symbol()),
+                    ion.formal_charge,
+                    ion.position_angstrom.x,
+                    ion.position_angstrom.y,
+                    ion.position_angstrom.z,
+                    ion.output_serial,
+                )
+            })
+            .collect();
+        format!(
+            ",\n  \"fixed_ion_policy\": {},\n  \"charge_domain\": \"{}\",\n  \"ad4_compatible\": false,\n  \"fixed_ion_count\": {},\n  \"fixed_ions\": [\n{}\n  ]",
+            json_string(policy_id),
+            fd_chem::native_receptor::export::FIXED_ION_CHARGE_DOMAIN,
+            sites.len(),
+            sites.join(",\n"),
+        )
+    };
     let mut report = String::new();
     let _ = write!(
         report,
-        "{{\n  \"schema\": \"ferrumdock-native-receptor-preparation-v1\",\n  \"tool\": \"ferrumdock prepare-receptor-native\",\n  \"molecule_id\": {},\n  \"source_kind\": \"{}\",\n  \"source_sha256\": \"{}\",\n  \"options\": {},\n  \"charge_model\": \"{}\",\n  \"residue_count\": {},\n  \"atom_count\": {},\n  \"bond_count\": {},\n  \"disulfide_count\": {},\n  \"peptide_bond_count\": {},\n  \"chain_breaks\": {},\n  \"dropped_hetero_count\": {},\n  \"inferred_disulfides\": {},\n  \"omitted_incomplete_residues\": {},\n  \"formal_charge_sum\": {},\n  \"partial_charge_sum_native\": {:.6},\n  \"partial_charge_sum_written\": {:.6},\n  \"receptor_pdbqt_sha256\": \"{}\",\n  \"receptor_fdmol_sha256\": \"{}\"\n}}\n",
+        "{{\n  \"schema\": \"ferrumdock-native-receptor-preparation-v1\",\n  \"tool\": \"ferrumdock prepare-receptor-native\",\n  \"molecule_id\": {},\n  \"source_kind\": \"{}\",\n  \"source_sha256\": \"{}\",\n  \"options\": {},\n  \"charge_model\": \"{}\",\n  \"residue_count\": {},\n  \"atom_count\": {},\n  \"bond_count\": {},\n  \"disulfide_count\": {},\n  \"peptide_bond_count\": {},\n  \"chain_breaks\": {},\n  \"dropped_hetero_count\": {},\n  \"inferred_disulfides\": {},\n  \"omitted_incomplete_residues\": {},\n  \"formal_charge_sum\": {},\n  \"partial_charge_sum_native\": {:.6},\n  \"partial_charge_sum_written\": {:.6},\n  \"receptor_pdbqt_sha256\": \"{}\",\n  \"receptor_fdmol_sha256\": \"{}\"{}\n}}\n",
         json_string(&mol_id),
         source_kind,
         receptor.source_sha256,
@@ -300,6 +384,7 @@ fn build(job: &ReceptorJob, source_kind: &str, bytes: &[u8]) -> Result<Bundle, C
         written_sum,
         receptor.pdbqt_sha256,
         receptor.fdmol_sha256,
+        extra,
     );
     Ok(Bundle {
         pdbqt: receptor.pdbqt,
@@ -361,6 +446,8 @@ pub(crate) fn files(bundle: &Bundle) -> [(String, &[u8]); 3] {
 }
 
 pub(super) fn run(args: &[String]) -> Result<(), CliError> {
+    let mut switches = Vec::from(RECEPTOR_SWITCHES);
+    switches.push("--overwrite");
     let opt = Options::parse(
         args,
         &[
@@ -377,7 +464,7 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
             "--scoring",
             "--cache-dir",
         ],
-        &["--drop-hetero", "--overwrite"],
+        &switches,
     )?;
     let out_dir = PathBuf::from(
         opt.values
@@ -412,4 +499,32 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
         out_dir.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_ion_policies_change_receptor_cache_identity() {
+        let key = |fixed_ions| {
+            let options = NativeReceptorOptions {
+                fixed_ions,
+                ..Default::default()
+            };
+            native_prep_cache::cache_key(Kind::Receptor, "abc", &format!("pdb {options:?}"))
+        };
+        assert_ne!(
+            key(FixedIonPolicy::None),
+            key(FixedIonPolicy::ZincPdbHetatm)
+        );
+        assert_ne!(
+            key(FixedIonPolicy::None),
+            key(FixedIonPolicy::DivalentPdbHetatm)
+        );
+        assert_ne!(
+            key(FixedIonPolicy::ZincPdbHetatm),
+            key(FixedIonPolicy::DivalentPdbHetatm)
+        );
+    }
 }
