@@ -557,11 +557,19 @@ def _opt_str(value, label: str):
     return value
 
 
-def _read_manifest_metrics(manifest_path: Path) -> dict:
-    """Map an engine manifest onto row metrics; a quantity the schema does not report stays None."""
-    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+def _manifest_doc(data: bytes) -> dict:
+    doc = json.loads(data.decode("utf-8"))
     if not isinstance(doc, dict):
         raise ValueError("engine manifest is not a JSON object")
+    return doc
+
+
+def _read_manifest_metrics(manifest_path: Path) -> dict:
+    return _metrics_from_doc(_manifest_doc(manifest_path.read_bytes()))
+
+
+def _metrics_from_doc(doc: dict) -> dict:
+    """Map an engine manifest onto row metrics; a quantity the schema does not report stays None."""
     schema = doc.get("schema_version")
     for key in ("timing_ms", "configuration", "effort"):
         if doc.get(key) is not None and not isinstance(doc[key], dict):
@@ -604,6 +612,49 @@ def _read_manifest_metrics(manifest_path: Path) -> dict:
         "ptx_sha256": _opt_str(_field(cuda, "ptx_sha256"), "cuda_execution.ptx_sha256"),
         **out,
     }
+
+
+_ENGINE_EXIT_BY_STATUS = {"completed": 0, "no_valid_pose": 1}  # crates/fd-cli/src/manifest.rs RunStatus
+_UNAVAILABLE_METRICS = {
+    "engine_schema": None, "search_seconds": None, "ptx_sha256": None, "search_execution": None,
+    "search_label": None, "search_precision": None, "total_evaluations": None,
+    "joint_evaluations": None, "energy_only_evaluations": None,
+}
+
+
+def _failure_receipt(manifest_path: Path, returncode: int) -> dict:
+    """Engine status, digest and stored work for a failed dock row; unavailable (None) is never zero.
+
+    Never raises and keeps no subprocess output. The row status stays the caller's `dock_failed`.
+    Digest, parse and metrics all derive from one read of the manifest bytes.
+    """
+    unavailable = {"engine_receipt": "absent", "engine_status": None, "engine_exit_code": None,
+                   "run_manifest_sha256": None, "engine_inconsistency": [], **_UNAVAILABLE_METRICS}
+    if not manifest_path.is_file():
+        return unavailable
+    try:
+        data = manifest_path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        doc = _manifest_doc(data)
+        metrics = _metrics_from_doc(doc)
+        status, code = doc.get("status"), doc.get("exit_code")
+        if not isinstance(status, str) or status not in _ENGINE_EXIT_BY_STATUS:
+            raise ValueError("engine manifest status is not a known RunStatus")
+        if metrics["engine_schema"] == DOCK_RUN_SCHEMA and (isinstance(code, bool) or not isinstance(code, int)):
+            raise ValueError("engine manifest exit_code is not an integer")
+        if metrics["engine_schema"] != DOCK_RUN_SCHEMA:
+            code = None  # fd-ad4-dock-v1 declares no exit code
+    except (OSError, ValueError):  # JSON and UTF-8 decode errors are ValueErrors
+        return {**unavailable, "engine_receipt": "invalid"}
+    problems = []
+    if code is not None and _ENGINE_EXIT_BY_STATUS[status] != code:
+        problems.append("declared_status_exit_code_mismatch")
+    if code is not None and code != returncode:
+        problems.append("declared_exit_code_differs_from_process_returncode")
+    if status == "completed":
+        problems.append("completed_manifest_on_failed_row")
+    return {"engine_receipt": "valid", "engine_status": status, "engine_exit_code": code,
+            "run_manifest_sha256": digest, "engine_inconsistency": problems, **metrics}
 
 
 def summarize_records(records: list[dict], expected_pb: bool = True) -> dict:
@@ -875,6 +926,7 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                             base["exit_code"] = proc.returncode
                             if proc.returncode != 0 or not (run_dir / "poses.pdbqt").is_file():
                                 base["status"] = "dock_failed"
+                                base.update(_failure_receipt(run_dir / "manifest.json", proc.returncode))
                                 base["failure_reason"] = "nonzero exit or missing poses.pdbqt"
                                 records.append(base)
                                 continue
