@@ -255,6 +255,42 @@ pub struct RetainedSolventSourceHydrogen {
     pub disposition: SolventSourceHydrogenDisposition,
 }
 
+/// Versioned policy id of the modelled GOL hydroxyl hydrogen.
+pub const MODELED_GOL_OH_POLICY: &str = "gol-missing-oh-modeled-v1";
+
+/// One GOL hydroxyl hydrogen that has no source record: the group's other
+/// seven CCD hydrogens are observed (receipted in
+/// [`RetainedSolventGroup::source_hydrogens`]) and this one was placed by the
+/// deterministic normal-hydrogen geometry. Its direction is modelled, not a
+/// crystal hydrogen and not affinity evidence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModeledSolventHydrogen {
+    pub chain: char,
+    pub residue_seq: i32,
+    pub insertion_code: Option<char>,
+    pub residue_name: String,
+    /// CCD name of the modelled atom (`HO1`, `HO2` or `HO3`).
+    pub atom_name: String,
+    /// CCD parent oxygen name.
+    pub parent_atom_name: String,
+    /// 1-based PDBQT/fdmol serials of the modelled H and its parent O.
+    pub output_serial: usize,
+    pub parent_output_serial: usize,
+    pub position_angstrom: fd_core::Vec3,
+    /// [`MODELED_GOL_OH_POLICY`].
+    pub policy: &'static str,
+}
+
+/// Result of [`prepare_pdb_receptor_retaining_solvent_modeling_gol_oh`]: the
+/// ordinary [`PreparedReceptor`] (unchanged shape; its `retained_solvent_groups`
+/// keep the true observed/merged hydrogen receipts) plus the modelled hydrogens.
+#[derive(Clone, Debug)]
+pub struct ModeledGolOhReceptor {
+    pub receptor: PreparedReceptor,
+    /// One entry per modelled hydroxyl hydrogen; empty when no GOL needed one.
+    pub modeled_hydrogens: Vec<ModeledSolventHydrogen>,
+}
+
 /// Versioned policy id of the fixed-sulfate retention (CCD `SO4`).
 pub const RETAINED_SULFATE_POLICY: &str = "so4-ccd-v1";
 
@@ -530,6 +566,55 @@ pub fn prepare_pdb_receptor_retaining_solvent(
     finalize_receptor(graph, "pdb", options, None)
 }
 
+/// [`prepare_pdb_receptor_retaining_solvent`] that additionally admits a
+/// standalone, standard `GOL` group carrying every CCD heavy atom and exactly
+/// seven of its eight CCD hydrogens, the absent one being a hydroxyl hydrogen
+/// (`HO1`/`HO2`/`HO3`). Every observed atom keeps its source coordinates; the
+/// missing hydroxyl H is placed by the deterministic normal-hydrogen geometry
+/// (the same position the heavy-only lane generates), carries no source record
+/// and is listed in [`ModeledGolOhReceptor::modeled_hydrogens`] while the seven observed
+/// hydrogens keep their receipts. The group is refused with a missing C-bound
+/// or more than one missing H, heavy/occupancy/altloc/charge/geometry faults,
+/// LINK/SLTBRG, any CONECT other than (1) absent, (2) exactly the five CCD
+/// heavy bonds each listed from both atoms, or (3) those plus exactly the seven
+/// observed parent-H bonds each listed from both atoms (one-way, partial,
+/// H-only, dangling or external edges are refused), a covalent-range neighbour, a metal or
+/// undeclared-element `HETATM` near the modelled hydroxyl O, or a generated H
+/// clashing with any receptor atom. Every other group (EDO, complete GOL,
+/// heavy-only) behaves exactly as in the base API, so a receptor without such
+/// a GOL is byte-identical to it. The artifact carries
+/// `solvent-hydrogens=observed-with-modeled-gol-oh-v1` only when a hydrogen
+/// was modelled; AD4 and FerrumScore refuse it. Vina/Vinardo PDB only; fixed
+/// ions compose through `options`; no sulfate/DMS/omission composition.
+pub fn prepare_pdb_receptor_retaining_solvent_modeling_gol_oh(
+    bytes: &[u8],
+    options: &NativeReceptorOptions,
+) -> Result<ModeledGolOhReceptor, NativeReceptorError> {
+    check_fixed_ion_options(options)?;
+    if options.hetero != HeteroPolicy::Reject {
+        return Err(NativeReceptorError::Policy(
+            "EDO/GOL retention is incompatible with --drop-hetero".to_owned(),
+        ));
+    }
+    if !matches!(
+        options.profile,
+        NativeProfile::Vina | NativeProfile::Vinardo
+    ) {
+        return Err(NativeReceptorError::Policy(
+            "modelled GOL hydroxyl hydrogen supports only the generic vina and vinardo scoring profiles"
+                .to_owned(),
+        ));
+    }
+    let graph = source::parse_and_build_pdb(
+        bytes,
+        options,
+        source::SolventMode::RetainModelGolOh,
+        false,
+        false,
+    )?;
+    finalize_receptor_with_modeled(graph, options)
+}
+
 fn check_sulfate_options(options: &NativeReceptorOptions) -> Result<(), NativeReceptorError> {
     check_fixed_ion_options(options)?;
     if options.hetero != HeteroPolicy::Reject {
@@ -717,6 +802,24 @@ fn finalize_receptor(
     export::serialize_and_validate(typed, &molecule_id, &prep_opts, options.hydrogen_policy)
 }
 
+fn finalize_receptor_with_modeled(
+    graph: source::ReceptorGraph,
+    options: &NativeReceptorOptions,
+) -> Result<ModeledGolOhReceptor, NativeReceptorError> {
+    let typed = charges::assign_charges_and_types(graph, options.profile, options.hydrogen_policy)?;
+    let (molecule_id, prep_opts) = identity_and_options(&typed, "pdb", options, None);
+    let (receptor, modeled_hydrogens) = export::serialize_and_validate_with_modeled(
+        typed,
+        &molecule_id,
+        &prep_opts,
+        options.hydrogen_policy,
+    )?;
+    Ok(ModeledGolOhReceptor {
+        receptor,
+        modeled_hydrogens,
+    })
+}
+
 fn identity_and_options(
     typed: &charges::TypedReceptorGraph,
     format_tag: &str,
@@ -773,7 +876,10 @@ fn identity_and_options(
     }
     if has_retained_solvent {
         prep_opts.push_str(" retain-solvent=edo-gol-ccd-v1");
-        if !typed.graph.solvent_source_hydrogens.is_empty() {
+        if !typed.graph.modeled_solvent_hydrogens.is_empty() {
+            prep_opts.push(' ');
+            prep_opts.push_str(export::MODELED_GOL_OH_OPTION_TOKEN);
+        } else if !typed.graph.solvent_source_hydrogens.is_empty() {
             prep_opts.push_str(" solvent-hydrogens=observed-complete-v1");
         }
     }

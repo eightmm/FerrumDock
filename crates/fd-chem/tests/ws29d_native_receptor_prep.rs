@@ -6,7 +6,8 @@ use fd_chem::native_ligand::NativeProfile;
 use fd_chem::native_receptor::{
     prepare_mmcif_receptor, prepare_pdb_receptor, prepare_pdb_receptor_omitting_solvent,
     prepare_pdb_receptor_retaining_dms, prepare_pdb_receptor_retaining_solvent,
-    prepare_pdb_receptor_retaining_solvent_and_sulfate, prepare_pdb_receptor_retaining_sulfate,
+    prepare_pdb_receptor_retaining_solvent_and_sulfate,
+    prepare_pdb_receptor_retaining_solvent_modeling_gol_oh, prepare_pdb_receptor_retaining_sulfate,
     prepare_pdb_receptor_typed, AltlocPolicy, DisulfidePolicy, DmsComposition, FixedIonPolicy,
     HeteroPolicy, HistidineState, NativeReceptorAtomOrigin, NativeReceptorError,
     NativeReceptorOptions, SolventSourceHydrogenDisposition as DmsDisposition, TerminiPolicy,
@@ -5213,4 +5214,649 @@ fn retained_dms_artifacts_are_refused_by_ad4_and_ferrum_even_when_markers_are_st
         fd_chem::ad4::validate_prepared_charge_domain(&so4.prepared),
         Err(fd_core::EvalError::InvalidInput(m)) if m.contains("fixed-sulfate")
     ));
+}
+
+// ---- modelled single GOL hydroxyl hydrogen (#214 P1) -----------------------
+
+/// Clear of the mini protein (> 2 A from every heavy atom) unlike the pocket GOL.
+const MODEL_GOL_SHIFT: Xyz = [2.0, -7.0, 0.5];
+
+fn model_gol() -> Named {
+    observed_group("GOL", 202, &shifted(&GOL_XYZ, MODEL_GOL_SHIFT))
+}
+
+fn gol_model(
+    body: &str,
+) -> Result<fd_chem::native_receptor::ModeledGolOhReceptor, NativeReceptorError> {
+    gol_model_with(body, &NativeReceptorOptions::default())
+}
+
+fn gol_model_with(
+    body: &str,
+    options: &NativeReceptorOptions,
+) -> Result<fd_chem::native_receptor::ModeledGolOhReceptor, NativeReceptorError> {
+    prepare_pdb_receptor_retaining_solvent_modeling_gol_oh(with_ions(body).as_bytes(), options)
+}
+
+fn gol_model_policy(body: &str, needle: &str) {
+    match gol_model(body) {
+        Err(NativeReceptorError::Policy(m)) => {
+            assert!(m.contains(needle), "{m:?} lacks {needle:?}")
+        }
+        other => panic!("expected Policy error containing {needle:?}, got {other:?}"),
+    }
+}
+
+/// Observed GOL 202 (polar H torsions moved) without the named atoms; returns
+/// the text and name -> serial.
+fn gol_without(
+    absent: &[&str],
+    tweak: impl FnOnce(&mut Named),
+) -> (String, std::collections::BTreeMap<String, u32>) {
+    let mut gol = model_gol();
+    rotate_h(&mut gol, "HO2", "O2", "C2", 120.0);
+    rotate_h(&mut gol, "HO1", "O1", "C1", 200.0);
+    tweak(&mut gol);
+    let order: Vec<usize> = (0..gol.len())
+        .filter(|&i| !absent.contains(&gol[i].0.as_str()))
+        .collect();
+    observed_text("GOL", 40, 202, &gol, &order)
+}
+
+fn gol_conect(s: &std::collections::BTreeMap<String, u32>, pairs: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for (a, b) in pairs {
+        writeln!(out, "CONECT{:>5}{:>5}", s[*a], s[*b]).unwrap();
+        writeln!(out, "CONECT{:>5}{:>5}", s[*b], s[*a]).unwrap();
+    }
+    out
+}
+
+const GOL_HEAVY_BONDS: [(&str, &str); 5] = [
+    ("C1", "O1"),
+    ("C1", "C2"),
+    ("C2", "O2"),
+    ("C2", "C3"),
+    ("C3", "O3"),
+];
+const GOL_OBSERVED_H_NO_HO3: [(&str, &str); 7] = [
+    ("C1", "H11"),
+    ("C1", "H12"),
+    ("O1", "HO1"),
+    ("C2", "H2"),
+    ("O2", "HO2"),
+    ("C3", "H31"),
+    ("C3", "H32"),
+];
+
+#[test]
+fn modeled_gol_oh_supplements_one_hydroxyl_with_mixed_receipts_and_exact_mapping() {
+    use fd_chem::native_receptor::MODELED_GOL_OH_POLICY;
+    for (absent, parent) in [("HO1", "O1"), ("HO2", "O2"), ("HO3", "O3")] {
+        let (text, s) = gol_without(&[absent], |_| {});
+        // The base API and the strict default still refuse the partial group.
+        retain_policy(&text, "no partial hydrogen set");
+        assert!(matches!(
+            prepare_pdb_receptor(
+                with_ions(&text).as_bytes(),
+                &NativeReceptorOptions::default()
+            ),
+            Err(NativeReceptorError::Policy(_))
+        ));
+        let out = gol_model(&text).unwrap();
+        let (r, m) = (&out.receptor, &out.modeled_hydrogens);
+        let heavy_only = retain(&retained_text(
+            "GOL",
+            40,
+            202,
+            &shifted(&GOL_XYZ, MODEL_GOL_SHIFT),
+        ))
+        .unwrap();
+        assert_eq!(r.prepared.atoms.len(), heavy_only.prepared.atoms.len());
+        assert_eq!(m.len(), 1, "{absent}");
+        assert_eq!(
+            (m[0].atom_name.as_str(), m[0].parent_atom_name.as_str()),
+            (absent, parent)
+        );
+        assert_eq!(
+            (m[0].chain, m[0].residue_seq, m[0].policy),
+            ('A', 202, MODELED_GOL_OH_POLICY)
+        );
+        assert_eq!(
+            pdbqt_atom_line(&r.pdbqt, m[0].output_serial)[12..16].trim(),
+            absent
+        );
+        assert_eq!(
+            pdbqt_atom_line(&r.pdbqt, m[0].parent_output_serial)[12..16].trim(),
+            parent
+        );
+        // Modelled position equals the deterministic heavy-only placement.
+        let want = pdbqt_xyz(pdbqt_atom_line(&heavy_only.pdbqt, m[0].output_serial));
+        assert_eq!(
+            pdbqt_xyz(pdbqt_atom_line(&r.pdbqt, m[0].output_serial)),
+            want
+        );
+        // Receipts: seven observed H (no modelled one), no source record for it.
+        let g = &r.retained_solvent_groups[0];
+        let names: Vec<&str> = g
+            .source_hydrogens
+            .iter()
+            .map(|h| h.atom_name.as_str())
+            .collect();
+        assert_eq!(names.len(), 7);
+        assert!(!names.contains(&absent));
+        assert!(g.output_serials.contains(&m[0].output_serial));
+        assert_eq!(g.atom_names, ["C1", "O1", "C2", "O2", "C3", "O3"]);
+        assert_eq!(g.source_serials.len(), 6);
+        for h in &g.source_hydrogens {
+            assert_eq!(h.source_serial, i64::from(s[&h.atom_name]));
+        }
+        // Mixed provenance: never labelled observed-complete.
+        let opts = &r.prepared.provenance.preparation_options;
+        assert!(opts.contains("retain-solvent=edo-gol-ccd-v1"), "{opts}");
+        assert!(
+            opts.contains("solvent-hydrogens=observed-with-modeled-gol-oh-v1"),
+            "{opts}"
+        );
+        assert!(!opts.contains("observed-complete"), "{opts}");
+        // Observed heavy and H coordinates are untouched (explicit lane).
+        let ex_out = gol_model_with(&text, &EXPLICIT_ALL).unwrap();
+        let ex = &ex_out.receptor;
+        let hs = &ex.retained_solvent_groups[0].source_hydrogens;
+        for h in hs {
+            let SolventSourceHydrogenDisposition::Retained { output_serial } = h.disposition else {
+                panic!("explicit-all must retain every observed H");
+            };
+            let mut want = model_gol();
+            rotate_h(&mut want, "HO2", "O2", "C2", 120.0);
+            rotate_h(&mut want, "HO1", "O1", "C1", 200.0);
+            assert_eq!(
+                pdbqt_xyz(pdbqt_atom_line(&ex.pdbqt, output_serial)),
+                at(&want, &h.atom_name),
+                "{}",
+                h.atom_name
+            );
+        }
+        assert_eq!(ex_out.modeled_hydrogens.len(), 1);
+        // Vinardo composes; charge/provenance is the ordinary retained one.
+        let vinardo = NativeReceptorOptions {
+            profile: NativeProfile::Vinardo,
+            ..Default::default()
+        };
+        assert_eq!(
+            gol_model_with(&text, &vinardo)
+                .unwrap()
+                .modeled_hydrogens
+                .len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn modeled_gol_oh_leaves_ordinary_complete_and_heavy_only_artifacts_byte_identical() {
+    let same = |a: &fd_chem::native_receptor::PreparedReceptor,
+                b: &fd_chem::native_receptor::PreparedReceptor| {
+        assert_eq!(a.pdbqt, b.pdbqt);
+        assert_eq!(a.fdmol, b.fdmol);
+        assert_eq!(a.retained_solvent_groups, b.retained_solvent_groups);
+    };
+    let same = |a: &fd_chem::native_receptor::ModeledGolOhReceptor,
+                b: &fd_chem::native_receptor::PreparedReceptor| {
+        assert!(a.modeled_hydrogens.is_empty());
+        same(&a.receptor, b);
+    };
+    // Truly ordinary PDB, pocket EDO+GOL heavy-only, complete observed GOL.
+    same(&gol_model("").unwrap(), &retain("").unwrap());
+    let pocket = pocket_solvent();
+    same(&gol_model(&pocket).unwrap(), &retain(&pocket).unwrap());
+    let (full, _) = gol_without(&[], |_| {});
+    same(&gol_model(&full).unwrap(), &retain(&full).unwrap());
+    assert!(gol_model(&full)
+        .unwrap()
+        .receptor
+        .prepared
+        .provenance
+        .preparation_options
+        .contains("observed-complete-v1"));
+    // Existing lanes (omission/DMS/sulfate/fixed ions) are still the old code.
+    let plain =
+        prepare_pdb_receptor(with_ions("").as_bytes(), &NativeReceptorOptions::default()).unwrap();
+    assert_eq!(gol_model("").unwrap().receptor.pdbqt, plain.pdbqt);
+}
+
+#[test]
+fn modeled_gol_oh_accepts_only_absent_or_reciprocal_ccd_conect() {
+    let (text, s) = gol_without(&["HO3"], |_| {});
+    let heavy = gol_conect(&s, &GOL_HEAVY_BONDS);
+    let all = format!("{heavy}{}", gol_conect(&s, &GOL_OBSERVED_H_NO_HO3));
+    assert!(gol_model(&text).is_ok());
+    assert!(gol_model(&format!("{text}{heavy}")).is_ok());
+    assert!(gol_model(&format!("{text}{all}")).is_ok());
+    let one_way = |pairs: &[(&str, &str)]| -> String {
+        let mut out = String::new();
+        for (a, b) in pairs {
+            writeln!(out, "CONECT{:>5}{:>5}", s[*a], s[*b]).unwrap();
+        }
+        out
+    };
+    gol_model_policy(
+        &format!("{text}{}", one_way(&GOL_HEAVY_BONDS)),
+        "not declared reciprocally",
+    );
+    gol_model_policy(
+        &format!("{text}{heavy}{}", one_way(&GOL_OBSERVED_H_NO_HO3)),
+        "not declared reciprocally",
+    );
+    // Partial observed-H declaration, H-only, wrong pair, repeated, external.
+    gol_model_policy(
+        &format!(
+            "{text}{heavy}{}",
+            gol_conect(&s, &GOL_OBSERVED_H_NO_HO3[..6])
+        ),
+        "only part of the CCD hydrogen bond set",
+    );
+    gol_model_policy(
+        &format!("{text}{}", gol_conect(&s, &GOL_OBSERVED_H_NO_HO3)),
+        "only part of the CCD bond set",
+    );
+    gol_model_policy(
+        &format!("{text}{all}{}", gol_conect(&s, &[("O1", "HO2")])),
+        "not a GOL CCD bond",
+    );
+    gol_model_policy(
+        &format!("{text}{all}CONECT{:>5}{:>5}\n", s["O1"], s["HO1"]),
+        "repeated",
+    );
+    gol_model_policy(
+        &format!("{text}{all}CONECT{:>5}{:>5}\n", s["HO1"], 2),
+        "another atom",
+    );
+    // A CONECT pointing at the absent hydroxyl H has no record to bind to.
+    gol_model_policy(
+        &format!(
+            "{text}{heavy}CONECT{:>5}{:>5}\nCONECT{:>5}{:>5}\n",
+            s["O3"], 999, 999, s["O3"]
+        ),
+        "another atom",
+    );
+}
+
+#[test]
+fn modeled_gol_oh_refuses_everything_but_one_missing_hydroxyl_hydrogen() {
+    // C-bound H missing, two missing, hydroxyl plus C-bound, heavy missing.
+    for absent in [
+        vec!["H2"],
+        vec!["H11"],
+        vec!["H32"],
+        vec!["HO1", "HO2"],
+        vec!["HO3", "H2"],
+        vec!["HO1", "HO2", "HO3"],
+        vec!["O3"],
+        vec!["C2"],
+        vec!["O1", "HO3"],
+    ] {
+        let (text, _) = gol_without(&absent, |_| {});
+        gol_model_policy(&text, "GOL");
+    }
+    gol_model_policy(&gol_without(&["H2"], |_| {}).0, "C-bound");
+    // Duplicate H, unknown name, wrong element, EDO partial is not modelled.
+    let (mut dup, _) = gol_without(&["HO3"], |_| {});
+    dup.push_str(&hetatm(
+        60, "HO1", ' ', "GOL", 'A', 202, [0.0; 3], 1.0, "H", "",
+    ));
+    gol_model_policy(&dup, "duplicate atom HO1");
+    let (mut unknown, _) = gol_without(&["HO3"], |_| {});
+    unknown.push_str(&hetatm(
+        60, "HX", ' ', "GOL", 'A', 202, [0.0; 3], 1.0, "H", "",
+    ));
+    gol_model_policy(&unknown, "unexpected atom name");
+    let mut edo = observed_edo();
+    edo.retain(|(n, _)| n != "HO2");
+    let order: Vec<usize> = (0..edo.len()).collect();
+    gol_model_policy(&observed_text("EDO", 20, 201, &edo, &order).0, "EDO");
+    // Column-exact element/geometry faults are in the discriminating test below.
+    let (t, _) = gol_without(&["HO3"], |g| set(g, "HO1", at(g, "O1")));
+    gol_model_policy(&t, "lies 0.000 A from its parent O1");
+    // Contradictory observed H geometry (H sent to the far side of a heavy atom).
+    let (t, _) = gol_without(&["HO3"], |g| {
+        let o = at(g, "O2");
+        set(g, "HO2", [o[0] + 3.0, o[1], o[2]]);
+    });
+    gol_model_policy(&t, "hydrogen HO2");
+    // LINK on the group, and a non-modelled opt-out stays strict.
+    let (t, _) = gol_without(&["HO3"], |_| {});
+    let link = link_record(
+        "LINK        ",
+        ("O3", "GOL", 'A', 202),
+        ("OG", "SER", 'A', 2),
+    );
+    gol_model_policy(&format!("{link}{t}"), "LINK/SLTBRG");
+    // Unsupported scope: AD4/Ferrum profiles and --drop-hetero fail closed.
+    for profile in [NativeProfile::Ad4, NativeProfile::FerrumS0] {
+        let opts = NativeReceptorOptions {
+            profile,
+            ..Default::default()
+        };
+        assert!(matches!(
+            gol_model_with(&t, &opts),
+            Err(NativeReceptorError::Policy(_))
+        ));
+    }
+    let drop = NativeReceptorOptions {
+        hetero: HeteroPolicy::DropSelected,
+        ..Default::default()
+    };
+    assert!(matches!(
+        gol_model_with(&t, &drop),
+        Err(NativeReceptorError::Policy(_))
+    ));
+}
+
+/// Replace `new` at 0-based byte columns `cols` of the GOL record named `atom`,
+/// asserting the old content so a misplaced column cannot pass silently.
+fn edit_gol_column(
+    text: &str,
+    atom: &str,
+    cols: std::ops::Range<usize>,
+    old: &str,
+    new: &str,
+) -> String {
+    assert_eq!(old.len(), new.len());
+    let mut hit = 0;
+    let out: String = text
+        .split_inclusive('\n')
+        .map(|l| {
+            if l.starts_with("HETATM") && l[12..16].trim() == atom && &l[17..20] == "GOL" {
+                hit += 1;
+                assert_eq!(&l[cols.clone()], old, "{atom} cols {cols:?} in {l:?}");
+                format!("{}{new}{}", &l[..cols.start], &l[cols.end..])
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect();
+    assert_eq!(hit, 1, "{atom}");
+    assert_ne!(out, text);
+    out
+}
+
+fn gol_model_policy_exact(body: &str, needle: &str, not: &[&str]) {
+    match gol_model(body) {
+        Err(NativeReceptorError::Policy(m)) => {
+            assert!(m.contains(needle), "{m:?} lacks {needle:?}");
+            for n in not {
+                assert!(!m.contains(n), "{m:?} wrongly contains {n:?}");
+            }
+        }
+        other => panic!(
+            "expected Policy error containing {needle:?}, got {:?}",
+            other.map(|_| ())
+        ),
+    }
+}
+
+#[test]
+fn modeled_gol_oh_refuses_columnar_source_faults_at_their_specific_gate() {
+    let (text, _) = gol_without(&["HO3"], |_| {});
+    // Altloc is column 17 (index 16); atom name is columns 13-16.
+    for atom in ["HO1", "H2", "O2", "C1"] {
+        let t = edit_gol_column(&text, atom, 16..17, " ", "A");
+        gol_model_policy_exact(&t, "alternate locations", &["unexpected atom name"]);
+    }
+    // Formal charge is columns 79-80 (index 78..80), observed H and heavy.
+    for (atom, el) in [("HO1", "H"), ("H11", "H"), ("O3", "O"), ("C3", "C")] {
+        let t = edit_gol_column(
+            &text,
+            atom,
+            76..80,
+            &format!(" {el}  "),
+            &format!(" {el}1+"),
+        );
+        gol_model_policy_exact(&t, "nonzero formal charge", &[]);
+    }
+    // Occupancy is columns 55-60 (index 54..60).
+    for atom in ["HO2", "H32", "O1", "C2"] {
+        let t = edit_gol_column(&text, atom, 54..60, "  1.00", "  0.50");
+        gol_model_policy_exact(&t, "occupancy must be exactly 1.00", &[]);
+    }
+    // Declared element is columns 77-78 (index 76..78).
+    let t = edit_gol_column(&text, "HO1", 76..78, " H", " O");
+    gol_model_policy_exact(&t, "must declare element H", &[]);
+    // Missing and extra records.
+    gol_model_policy_exact(
+        &gol_without(&["HO3", "HO2"], |_| {}).0,
+        "residue key has 12",
+        &[],
+    );
+    gol_model_policy_exact(
+        &gol_without(&["O3"], |_| {}).0,
+        "heavy-atom set is incomplete",
+        &[],
+    );
+    gol_model_policy_exact(&gol_without(&["H2"], |_| {}).0, "C-bound", &[]);
+    let mut extra = text.clone();
+    extra.push_str(&hetatm(
+        60, "HX", ' ', "GOL", 'A', 202, [0.0; 3], 1.0, "H", "",
+    ));
+    gol_model_policy_exact(&extra, "unexpected atom name", &[]);
+    let mut extra = text.clone();
+    extra.push_str(&hetatm(
+        60, "O2", ' ', "GOL", 'A', 202, [0.0; 3], 1.0, "O", "",
+    ));
+    gol_model_policy_exact(&extra, "duplicate atom O2", &[]);
+    // An observed H too close to a non-parent heavy atom (0.97 A from O1 toward O2).
+    let (t, _) = gol_without(&["HO3"], |g| {
+        let (o1, o2) = (at(g, "O1"), at(g, "O2"));
+        let d = [o2[0] - o1[0], o2[1] - o1[1], o2[2] - o1[2]];
+        let n = (d.iter().map(|v| v * v).sum::<f64>()).sqrt();
+        set(g, "HO1", [0, 1, 2].map(|i| o1[i] + d[i] / n * 0.97));
+    });
+    gol_model_policy_exact(&t, "not clearly bonded", &[]);
+}
+
+/// Rodrigues rotation of `p` about the axis through the origin.
+fn rot_about(p: Xyz, axis: Xyz, ang: f64) -> Xyz {
+    let n = (axis.iter().map(|v| v * v).sum::<f64>()).sqrt();
+    let k = axis.map(|v| v / n);
+    let (c, s) = (ang.cos(), ang.sin());
+    let kxp = [
+        k[1] * p[2] - k[2] * p[1],
+        k[2] * p[0] - k[0] * p[2],
+        k[0] * p[1] - k[1] * p[0],
+    ];
+    let kdp = k[0] * p[0] + k[1] * p[1] + k[2] * p[2];
+    [0, 1, 2].map(|i| p[i] * c + kxp[i] * s + k[i] * kdp * (1.0 - c))
+}
+
+#[test]
+fn modeled_gol_oh_refuses_a_new_hydrogen_closer_than_one_angstrom_to_another_hydrogen() {
+    let (text, _) = gol_without(&["HO3"], |_| {});
+    let base = gol_model(&text).unwrap();
+    let ho3 = pdbqt_xyz(pdbqt_atom_line(
+        &base.receptor.pdbqt,
+        base.modeled_hydrogens[0].output_serial,
+    ));
+    let o3 = at(&model_gol(), "O3");
+    let u = {
+        let d = [ho3[0] - o3[0], ho3[1] - o3[1], ho3[2] - o3[2]];
+        let n = (d.iter().map(|v| v * v).sum::<f64>()).sqrt();
+        d.map(|v| v / n)
+    };
+    // Observed EDO whose HO1 sits `gap` A beyond the modelled H along O3->H and
+    // whose O1 continues another ~0.97 A in that direction (so the O stays
+    // >= 1.5 A from the modelled H). The rest of the EDO is spun to be clear.
+    let edo_with_clash = |gap: f64, spin: f64| -> String {
+        let mut edo = observed_edo();
+        rotate_h(&mut edo, "HO1", "O1", "C1", 120.0);
+        rotate_h(&mut edo, "HO2", "O2", "C2", 240.0);
+        let (o1, h1) = (at(&edo, "O1"), at(&edo, "HO1"));
+        let v = [h1[0] - o1[0], h1[1] - o1[1], h1[2] - o1[2]];
+        // Rotate the whole EDO so that O1->HO1 points along -u, then spin.
+        let n = (v.iter().map(|x| x * x).sum::<f64>()).sqrt();
+        let from = v.map(|x| x / n);
+        let to = u.map(|x| -x);
+        let axis = [
+            from[1] * to[2] - from[2] * to[1],
+            from[2] * to[0] - from[0] * to[2],
+            from[0] * to[1] - from[1] * to[0],
+        ];
+        let dotv: f64 = (0..3).map(|i| from[i] * to[i]).sum();
+        let ang = dotv.clamp(-1.0, 1.0).acos();
+        let o_target = [0, 1, 2].map(|i| ho3[i] + u[i] * (gap + n));
+        for (_, p) in edo.iter_mut() {
+            let rel = [p[0] - o1[0], p[1] - o1[1], p[2] - o1[2]];
+            let r = rot_about(rot_about(rel, axis, ang), to, spin);
+            *p = [0, 1, 2].map(|i| ((o_target[i] + r[i]) * 1000.0).round() / 1000.0);
+        }
+        observed_text("EDO", 80, 203, &edo, &(0..edo.len()).collect::<Vec<_>>()).0
+    };
+    // Control: the same EDO 2.5 A beyond the modelled H clears every floor, so
+    // the refusal below is the H-H floor and not a contrived-pose artifact.
+    let ok = gol_model(&format!("{text}{}", edo_with_clash(2.5, 0.0)));
+    let accepted = ok.is_ok();
+    let mut seen = vec![format!("control accepted={accepted}")];
+    for spin in [0.0_f64, 1.0, 2.0, 3.0, 4.0, 5.0] {
+        match gol_model(&format!("{text}{}", edo_with_clash(0.8, spin))) {
+            Err(NativeReceptorError::Geometry(m)) if m.contains("(< 1 A)") => return,
+            other => seen.push(format!("{:?}", other.map(|_| ()))),
+        }
+    }
+    assert!(accepted, "control refused: {seen:#?}");
+    panic!("no spin produced the 1.0 A H-H refusal: {seen:#?}");
+}
+
+#[test]
+fn modeled_gol_oh_keeps_the_prepared_receptor_struct_shape() {
+    use fd_chem::native_receptor::PreparedReceptor;
+    // Exhaustive destructuring: adding or removing a field breaks this test.
+    let PreparedReceptor {
+        prepared: _,
+        pdbqt: _,
+        fdmol: _,
+        pdbqt_sha256: _,
+        fdmol_sha256: _,
+        source_sha256: _,
+        charges: _,
+        xs_profile: _,
+        xs_types: _,
+        residue_count: _,
+        disulfide_count: _,
+        inferred_disulfides: _,
+        omitted_incomplete_residues: _,
+        omitted_solvent_groups: _,
+        solvent_omission_scope: _,
+        retained_solvent_groups: _,
+        retained_sulfate_groups: _,
+        retained_dms_groups: _,
+        peptide_bond_count: _,
+        chain_breaks: _,
+        dropped_hetero_count: _,
+        n_termini_count: _,
+        c_termini_count: _,
+        nonpolar_h_merged_count: _,
+        nonpolar_h_transferred_charge_e: _,
+        fixed_ions: _,
+    } = gol_model("").unwrap().receptor;
+}
+
+#[test]
+fn modeled_gol_oh_refuses_metal_covalent_neighbour_and_clashing_hydrogen() {
+    let (text, _) = gol_without(&["HO3"], |_| {});
+    let base = gol_model(&text).unwrap();
+    let ho3 = pdbqt_xyz(pdbqt_atom_line(
+        &base.receptor.pdbqt,
+        base.modeled_hydrogens[0].output_serial,
+    ));
+    let o3 = at(&model_gol(), "O3");
+    // A listed metal at O3 (modelled hydroxyl) refuses; the same metal at the
+    // observed-H hydroxyl O1 is outside the modelled hydroxyl and is not.
+    let zn_at = |p: Xyz| good_divalent(70, "ZN", 300, p);
+    let near = [o3[0] + 2.0, o3[1] + 0.2, o3[2] + 0.2];
+    let opts = ion_options(FixedIonPolicy::ZincPdbHetatm);
+    let with_zn = format!("{text}{}", zn_at(near));
+    gol_model_policy_with(
+        &with_zn,
+        &NativeReceptorOptions::default(),
+        "metal coordination",
+    );
+    match gol_model_with(&with_zn, &opts) {
+        Err(NativeReceptorError::Policy(m)) => assert!(m.contains("metal"), "{m}"),
+        other => panic!("expected metal refusal, got {other:?}"),
+    }
+    let o1 = at(&model_gol(), "O1");
+    let far = format!("{text}{}", zn_at([o1[0] - 2.0, o1[1] + 0.2, o1[2] + 0.2]));
+    assert!(gol_model_with(&far, &opts).is_ok());
+    // Covalent-range neighbour: an EDO atom 1.9 A from a GOL heavy atom.
+    let mut edo = shifted(&EDO_XYZ, [40.0, 40.0, 40.0]);
+    edo[0].1 = [o3[0] + 1.9, o3[1], o3[2]];
+    edo[1].1 = [o3[0] + 3.3, o3[1], o3[2]];
+    edo[2].1 = [o3[0] + 1.9, o3[1] + 1.5, o3[2]];
+    edo[3].1 = [o3[0] + 1.9, o3[1] + 1.5, o3[2] + 1.4];
+    gol_model_policy(
+        &format!("{text}{}", retained_text("EDO", 80, 203, &edo)),
+        "covalent-range",
+    );
+    // Clash: another group's heavy atom 1.2 A beyond the modelled H (2.2 A from
+    // O3, so no covalent-range hit) violates the 1.5 A H-heavy floor.
+    let o3_to_h = [ho3[0] - o3[0], ho3[1] - o3[1], ho3[2] - o3[2]];
+    let len = (o3_to_h.iter().map(|v| v * v).sum::<f64>()).sqrt();
+    let x = [0, 1, 2].map(|i| ho3[i] + o3_to_h[i] / len * 1.2);
+    let perp = [-o3_to_h[1] / len, o3_to_h[0] / len, 0.0];
+    let step = |k: f64| [0, 1, 2].map(|i| x[i] + perp[i] * k);
+    let edo = [
+        ("C1", x),
+        ("O1", step(1.4)),
+        ("C2", step(-1.4)),
+        ("O2", step(-2.8)),
+    ];
+    // Heavy-only EDO atoms may not satisfy CCD bonds in this contrived pose;
+    // any rejection must be a Policy/Geometry failure that names no success.
+    match gol_model(&format!("{text}{}", retained_text("EDO", 80, 203, &edo))) {
+        Err(NativeReceptorError::Geometry(m)) => assert!(m.contains("would lie"), "{m}"),
+        other => panic!("expected clash refusal, got {:?}", other.map(|_| ())),
+    }
+}
+
+fn gol_model_policy_with(body: &str, options: &NativeReceptorOptions, needle: &str) {
+    match gol_model_with(body, options) {
+        Err(NativeReceptorError::Policy(m)) => {
+            assert!(m.contains(needle), "{m:?} lacks {needle:?}")
+        }
+        other => panic!("expected Policy error containing {needle:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn modeled_gol_oh_composes_with_fixed_ions_and_is_refused_by_ad4_and_ferrum() {
+    let lig = load_prepared_molecule(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/pdb_complexes/3ptb/ligand.fdmol"),
+    )
+    .unwrap();
+    let (text, _) = gol_without(&["HO2"], |_| {});
+    let zn = good_divalent(70, "ZN", 300, [30.0, 30.0, 30.0]);
+    let opts = ion_options(FixedIonPolicy::ZincPdbHetatm);
+    let out = gol_model_with(&format!("{text}{zn}"), &opts).unwrap();
+    let r = &out.receptor;
+    assert_eq!(r.fixed_ions.len(), 1);
+    assert_eq!(out.modeled_hydrogens.len(), 1);
+    assert!(fd_chem::ad4::validate_prepared_charge_domain(&r.prepared).is_err());
+    assert!(matches!(
+        fd_chem::ferrum::PreparedFerrum::new(&r.prepared, &lig),
+        Err(fd_core::EvalError::InvalidInput(_))
+    ));
+    let m = gol_model(&text).unwrap().receptor;
+    assert!(matches!(
+        fd_chem::ad4::validate_prepared_charge_domain(&m.prepared),
+        Err(fd_core::EvalError::InvalidInput(e)) if e.contains("modelled GOL hydroxyl")
+    ));
+    assert!(matches!(
+        fd_chem::ferrum::PreparedFerrum::new(&m.prepared, &lig),
+        Err(fd_core::EvalError::InvalidInput(e)) if e.contains("modelled GOL hydroxyl")
+    ));
+    // A complete observed GOL receptor is not affected by the guard.
+    let (full, _) = gol_without(&[], |_| {});
+    fd_chem::ad4::validate_prepared_charge_domain(&gol_model(&full).unwrap().receptor.prepared)
+        .unwrap();
 }
