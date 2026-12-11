@@ -15,8 +15,26 @@ pub(super) struct Staging {
 }
 
 impl Staging {
+    pub(super) fn dir_name(id: &str) -> String {
+        format!(".fd-stage-{id}")
+    }
+
+    /// Remove a staging directory an interrupted process of this run left.
+    pub(super) fn discard_stale(parent: &Path, id: &str) -> io::Result<()> {
+        let path = parent.join(Self::dir_name(id));
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staging path is not a real directory",
+            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) fn new(parent: &Path, id: &str) -> io::Result<Self> {
-        let path = parent.join(format!(".fd-stage-{id}"));
+        let path = parent.join(Self::dir_name(id));
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -28,6 +46,20 @@ impl Staging {
             path,
             published: false,
         })
+    }
+
+    /// Take ownership of a staged directory a previous process left behind.
+    pub(super) fn adopt(path: PathBuf) -> Self {
+        Self {
+            path,
+            published: false,
+        }
+    }
+
+    /// Keep the staged directory on disk and return its path.
+    pub(super) fn persist(mut self) -> PathBuf {
+        self.published = true;
+        self.path.clone()
     }
 
     #[cfg(target_os = "linux")]

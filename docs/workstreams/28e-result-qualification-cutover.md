@@ -196,8 +196,91 @@ the batch, within the preview preflight caps and the canonical row caps. Every
 parsed task has a terminal row; tasks that never produced a run record use the
 documented `fd-screen/unresolved-request-v3` request digest (binding the requested box
 values, never paths; failure text is a fixed category) instead of an
-invented molecule identity (see `docs/result-dataset.md`). Resume/shards, CUDA,
-`none`/minimize/top-k, mixed and non-MC searches are rejected at parsing. Retained
-screen-journal state is untouched; the canonical journal is the next increment. Evidence: `screen_cli`, `ws28c_canonical_dock_cli`, `canonical_dock` and `canonical_screen` canonical tests (mixed completed,
+invented molecule identity (see `docs/result-dataset.md`). Shards, CUDA,
+`none`/minimize/top-k, mixed and non-MC searches are rejected at parsing. #214 R4:
+`--resume --result-schema v1` seals one single-task canonical dataset per terminal
+in the existing journal (nested fixed names, SHA-256 sealed before the terminal
+commit), binds the schema in the plan, composes the final dataset in manifest
+order from those sealed records and commits its manifest digest in the
+`finalized` event before the no-replace rename and before the batch completion
+marker (see `docs/result-dataset.md`). The legacy flat journal and preview resume
+rejection are unchanged. Interruption evidence: `screen::tests::canonical_resume_*`
+(process exit at `after_observed`, `before_seal`, `after_seal`,
+`after_task_publication`, `before_finalized`, `after_finalized`, `after_dataset`,
+`after_manifest`, dataset equal to the uninterrupted run after excluding run-id
+derived columns), `screen_cli` `canonical_resume_*` (real CLI fresh/idempotent,
+exact-commitment adoption, rebuild, foreign/tampered/linked refusal, incompatible
+requests) and `journal::tests::canonical_journal_*`. Not covered: shards,
+CUDA, multi-attempt rows, kill of a live process at an arbitrary instruction. Evidence: `screen_cli`, `ws28c_canonical_dock_cli`, `canonical_dock` and `canonical_screen` canonical tests (mixed completed,
 no_valid_pose, failed preparation and duplicate inputs on 3ptb, determinism,
 coordinate parity with the legacy pose file, task/pose and loaded 16 MiB input-byte caps with rollback, checksum-free same-manifest conformer retention and distinct starting-conformer/provenance request digests, box-bound failed-task digests and early rejection).
+
+## R4 attempt history and input evidence (review repair)
+
+A resumed canonical screen records every journal attempt of a task, in
+order, with IDs `<task>#attempt-<n>` from 0. Earlier attempts are `failed`
+(interrupted before a terminal commit); their effort is known only when the
+journal saw both the search and refinement counters complete, otherwise it is
+unknown. Task `work_evaluations` is the checked sum or unknown. Poses belong
+to the final attempt. A preparation or admission rejection after an interrupted attempt is spent
+work too: with no earlier attempt it stays task-level only; with earlier
+attempts a proven-zero rejection is omitted, while unknown or positive effort
+keeps a `failed` attempt (next journal ordinal, no execution identity) under
+task status `rejected`. The writer and reader share `rejection_attempt`. Reading a sealed task rejects attempts, IDs, effort
+or pose ownership that disagree with the journal. The terminal status and
+final attempt come from the journal's terminal record, never from the sealed
+row: completed and no-valid-pose are `succeeded`, a preparation or admission
+rejection has a final attempt only per that rule, search/grid/write failures are `failed`, and
+cancellation is `cancelled`. Every attempt's effort must equal the journal's
+exactly (unknown is never accepted as, or replaced by, a known value, zero
+included). With no sealed attempt (a rejection that has none), the task
+total must equal the rejecting journal attempt's own effort exactly: known zero
+only for known zero, unknown only for unknown. Otherwise it must equal the
+checked sum of the sealed attempts.
+
+Input evidence is measured, not estimated. `parquet_preflight` already loads
+every prepared input and verifies it against the plan digest; it now keeps the
+resulting `InputSize` metadata (digest, frame, exact manifest plus PDBQT bytes,
+atom, bond, exclusion and subtree counts; no input bodies) per unique path.
+Every run, including `--resume`, therefore holds the exact measured raw file
+sizes of the files it verified. They are used three times, by role
+(receptor first, ligand second): (1) at seal, the inputs a finalized task loaded
+must equal the preflight measurement of its receptor and ligand paths; (2) when
+a sealed task is read for staging or for rebuilding a lost staged dataset, the
+sealed `canonical_inputs` must equal the same measurement field by field, so a
+forged digest, frame, byte count or graph count is refused and a byte or dedup
+discount cannot be claimed; (3) the rows of the sealed dataset must agree with
+the role: atom count, bond count, subtree members (checked sum of torsion
+moving atoms) and the role's own single conformer atom count. Captured rows
+come from the prepared lane, so they must carry `bond_source`
+`authoritative-graph`, a bond list of the measured count and a torsion list
+(exactly empty when the measured subtree total is zero). Every torsion is a
+prepared branch: its moving subtree is nonempty, strictly ascending, contains
+the child atom and excludes the parent atom, so a zero-member torsion cannot
+hide beside a real one. Equal-size different graphs are valid; swapped roles
+are not. A task that did not run to a result (rejected, failed, cancelled)
+carries no task or attempt execution identity; one present is rejected. Exclusion counts and bytes
+exist only in the measurement, so they are bound by it alone. A completed or
+no-valid-pose task has catalog rows and requires both inputs measured; absent
+preflight is never accepted, and the former 32 bytes-per-atom count floor was
+removed as subsumed. Tasks without catalog rows (rejected, failed, cancelled)
+carry no sizes and need no measurement. `InputSize.frame` is the prepared
+input's frame identity, a different namespace from the canonical pose frame
+and is never compared with it. The rebuild path of a lost staged dataset takes
+the measurement from the collector of the resumed process and refuses a
+measurement that does not cover every manifest task; it is no longer replaced
+by an empty default. A staged dataset that still exists is adopted on its exact
+journal commitment alone, because that digest already commits to every row. A
+journal record that predates `canonical_inputs` fails closed with its own
+message. Tests: `canonical_screen::tests::sealed_sizes_*`,
+`unknown_graphs_and_equal_sized_graphs_*`, `captured_tasks_need_both_*`,
+`finalized_inputs_must_be_*` and the real-CLI `canonical_resume_*` rebuild.
+
+Limits that remain: preflight still reads each prepared input fully before any
+work, so source memory is bounded only by the existing input caps; a task's
+attempt depth is bounded by the journal, not by a new cap; and finalization
+still assembles all sealed tasks in memory (bounded by the canonical row and
+byte caps) rather than streaming them. These are not addressed here.
+
+Pending: this section does not claim full R4; the independent R4 gate and
+publication belong to Main.

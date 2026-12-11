@@ -52,6 +52,12 @@ pub(super) fn validate(dataset: Dataset) -> Result<usize> {
 /// Validate, encode and atomically publish one chunk (`chunks/000000`) as a
 /// new `fd-result-v1` directory. Multi-chunk runs belong to WS28-D.
 pub(super) fn write(path: &Path, run_id: &str, chunk: &Chunk) -> Result<()> {
+    stage(path, run_id, chunk)?.publish(path)?;
+    Ok(())
+}
+
+/// Validate and encode one chunk into the private sibling of `path`.
+pub(super) fn stage(path: &Path, run_id: &str, chunk: &Chunk) -> Result<publication::Staging> {
     if !valid_run_id(run_id) {
         return Err("run_id must be 1-64 characters of [A-Za-z0-9._-]".into());
     }
@@ -67,7 +73,7 @@ pub(super) fn write(path: &Path, run_id: &str, chunk: &Chunk) -> Result<()> {
             codec::table_batches(*kind, &rows, run_id, CHUNK)?,
         ));
     }
-    publish_dataset(path, SCHEMA_ID, run_id, "completed", tables)
+    stage_dataset(path, SCHEMA_ID, run_id, "completed", tables)
 }
 
 #[cfg(all(test, target_os = "linux"))]

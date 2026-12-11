@@ -170,7 +170,22 @@ pub(super) fn check_size(
     Ok(())
 }
 
+pub(super) fn check_destination_separate(
+    path: &Path,
+    out: &Path,
+) -> std::result::Result<(), String> {
+    check_destination_with(path, out, false)
+}
+
 pub(super) fn check_destination(path: &Path, out: &Path) -> std::result::Result<(), String> {
+    check_destination_with(path, out, true)
+}
+
+fn check_destination_with(
+    path: &Path,
+    out: &Path,
+    must_be_new: bool,
+) -> std::result::Result<(), String> {
     if !cfg!(target_os = "linux") {
         return Err("--parquet-dir requires Linux no-replace directory publication".into());
     }
@@ -195,6 +210,7 @@ pub(super) fn check_destination(path: &Path, out: &Path) -> std::result::Result<
     }
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) if !must_be_new => Ok(()),
         Ok(_) => Err(format!(
             "--parquet-dir must name a new directory: {}",
             path.display()
@@ -782,6 +798,19 @@ fn publish_dataset(
     status: &str,
     batches: Vec<(&str, Vec<RecordBatch>)>,
 ) -> Result<()> {
+    stage_dataset(path, dataset_schema, run_id, status, batches)?.publish(path)?;
+    Ok(())
+}
+
+/// Complete and validate a dataset in a private sibling directory of `path`
+/// without publishing it.
+fn stage_dataset(
+    path: &Path,
+    dataset_schema: &str,
+    run_id: &str,
+    status: &str,
+    batches: Vec<(&str, Vec<RecordBatch>)>,
+) -> Result<publication::Staging> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -810,6 +839,5 @@ fn publish_dataset(
     if dataset_schema != SCHEMA {
         validate(&staging.path)?;
     }
-    staging.publish(path)?;
-    Ok(())
+    Ok(staging)
 }

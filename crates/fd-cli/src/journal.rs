@@ -17,6 +17,39 @@ const SCHEMA: &str = "fd-screen-journal-v1";
 const ZERO: Digest256 = Digest256::from_bytes([0; 32]);
 const LIMIT: u64 = 1024 * 1024;
 const BATCH_FILES: [&str; 2] = ["batch_summary.tsv", "batch_manifest.json"];
+/// Header marker of a journal whose terminal tasks also seal one single-task
+/// `fd-result-v1` dataset. Legacy headers omit it, so their bytes are unchanged.
+pub(super) const CANONICAL_SCHEMA: &str = "fd-result-v1";
+/// Fixed relative layout of that dataset inside a task directory
+/// (`result_dataset::screen::TASK_DATASET_DIR`).
+const CANONICAL_FILES: [&str; 5] = [
+    "canonical/manifest.json",
+    "canonical/chunks/000000/molecules.parquet",
+    "canonical/chunks/000000/conformers.parquet",
+    "canonical/chunks/000000/tasks.parquet",
+    "canonical/chunks/000000/poses.parquet",
+];
+const CANONICAL_DIRS: [&str; 3] = ["canonical", "canonical/chunks", "canonical/chunks/000000"];
+const COMPLETED_CANONICAL: [&str; 9] = [
+    "manifest.json",
+    "poses.pdbqt",
+    "poses.sdf",
+    "scores.tsv",
+    CANONICAL_FILES[0],
+    CANONICAL_FILES[1],
+    CANONICAL_FILES[2],
+    CANONICAL_FILES[3],
+    CANONICAL_FILES[4],
+];
+const NO_POSE_CANONICAL: [&str; 7] = [
+    "manifest.json",
+    "scores.tsv",
+    CANONICAL_FILES[0],
+    CANONICAL_FILES[1],
+    CANONICAL_FILES[2],
+    CANONICAL_FILES[3],
+    CANONICAL_FILES[4],
+];
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -209,6 +242,7 @@ pub(super) struct Plan {
     pub total: usize,
     pub index: usize,
     pub count: usize,
+    pub canonical: bool,
 }
 
 impl Plan {
@@ -222,7 +256,7 @@ impl Plan {
 
     fn encode(&self) -> String {
         format!(
-            r#"{{"kind":"header","schema":"{SCHEMA}","run_id":"{}","request_sha256":"{}","build_sha256":"{}","kernel_sha256":{},"tasks":{},"shard_index":{},"shard_count":{}}}"#,
+            r#"{{"kind":"header","schema":"{SCHEMA}","run_id":"{}","request_sha256":"{}","build_sha256":"{}","kernel_sha256":{},"tasks":{},"shard_index":{},"shard_count":{}{}}}"#,
             nonce(),
             self.digest,
             self.build,
@@ -230,7 +264,12 @@ impl Plan {
                 .map_or_else(|| "null".into(), |digest| json_escape(&digest.to_string())),
             self.total,
             self.index,
-            self.count
+            self.count,
+            if self.canonical {
+                format!(r#","result_schema":"{CANONICAL_SCHEMA}""#)
+            } else {
+                String::new()
+            }
         )
     }
 
@@ -248,6 +287,11 @@ impl Plan {
             total: event.usize("tasks")?,
             index: event.usize("shard_index")?,
             count: event.usize("shard_count")?,
+            canonical: match event.optional("result_schema") {
+                None => false,
+                Some(Json::Str(schema)) if schema == CANONICAL_SCHEMA => true,
+                Some(_) => return Err("unsupported journal result schema".into()),
+            },
         };
         if plan.total == 0
             || plan.total > MAX_TASKS
@@ -289,6 +333,17 @@ impl Work {
         })
     }
 
+    /// Evaluations the attempt is known to have spent: only when both the
+    /// search and refinement counters are complete. Anything else is unknown,
+    /// never zero.
+    pub(super) fn spent(self) -> Option<u64> {
+        (self.search_complete && self.refinement_complete)
+            .then(|| {
+                (self.search_evaluations as u64).checked_add(self.refinement_evaluations as u64)
+            })
+            .flatten()
+    }
+
     fn follows(self, previous: Self) -> bool {
         self.search_evaluations >= previous.search_evaluations
             && (!previous.search_complete
@@ -315,11 +370,27 @@ impl Artifact {
         )
     }
 
+    /// Every directory above a nested artifact must be a real directory; the
+    /// leaf's no-follow open does not cover them.
+    fn require_parents(dir: &Path, name: &str) -> Result<()> {
+        let mut parent = dir.to_path_buf();
+        let mut parts = name.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                break;
+            }
+            parent.push(part);
+            require_dir(&parent)?;
+        }
+        Ok(())
+    }
+
     fn collect(dir: &Path, names: &[&str], sync: bool) -> Result<Vec<Self>> {
         require_dir(dir)?;
         let files = names
             .iter()
             .map(|name| {
+                Self::require_parents(dir, name)?;
                 let digest = hash_file(&dir.join(name), sync)?;
                 Ok(Self {
                     name: (*name).to_owned(),
@@ -328,12 +399,21 @@ impl Artifact {
             })
             .collect::<Result<Vec<_>>>()?;
         if sync {
+            for sub in CANONICAL_DIRS.iter().rev() {
+                if names
+                    .iter()
+                    .any(|name| name.starts_with(&format!("{sub}/")))
+                {
+                    sync_dir(&dir.join(sub))?;
+                }
+            }
             sync_dir(dir)?;
         }
         Ok(files)
     }
 
     fn verify(&self, dir: &Path) -> Result<()> {
+        Self::require_parents(dir, &self.name)?;
         let path = dir.join(&self.name);
         if hash_file(&path, false)? != self.digest {
             return Err(fs_error(&path, "artifact SHA-256 mismatch"));
@@ -378,12 +458,20 @@ pub(super) struct Terminal {
 }
 
 impl Terminal {
-    fn names(record: &Object) -> Result<&'static [&'static str]> {
-        match (record.string("status")?, record.string("failure_kind")?) {
-            ("completed", "") => Ok(&TASK_ARTIFACTS),
-            ("failed", "no_valid_pose") => Ok(&["manifest.json", "scores.tsv"]),
-            ("failed", kind) if !kind.is_empty() => Ok(&[]),
-            ("cancelled", "cancelled") => Ok(&[]),
+    fn names(record: &Object, canonical: bool) -> Result<&'static [&'static str]> {
+        match (
+            record.string("status")?,
+            record.string("failure_kind")?,
+            canonical,
+        ) {
+            ("completed", "", false) => Ok(&TASK_ARTIFACTS),
+            ("completed", "", true) => Ok(&COMPLETED_CANONICAL),
+            ("failed", "no_valid_pose", false) => Ok(&["manifest.json", "scores.tsv"]),
+            ("failed", "no_valid_pose", true) => Ok(&NO_POSE_CANONICAL),
+            ("failed", kind, false) if !kind.is_empty() => Ok(&[]),
+            ("cancelled", "cancelled", false) => Ok(&[]),
+            ("failed", kind, true) if !kind.is_empty() => Ok(&CANONICAL_FILES),
+            ("cancelled", "cancelled", true) => Ok(&CANONICAL_FILES),
             _ => Err("invalid journal terminal task status".into()),
         }
     }
@@ -418,6 +506,9 @@ struct Finalized {
     stage: String,
     artifacts: Vec<Artifact>,
     failed: usize,
+    /// SHA-256 of the staged canonical dataset's `manifest.json`, committed
+    /// before the dataset is renamed into place.
+    dataset: Option<Digest256>,
 }
 
 struct State {
@@ -464,10 +555,20 @@ impl State {
             if self.entries.len() != self.plan.len() || expected_failed != failed {
                 return Err("finalized journal task totals disagree with the shard plan".into());
             }
+            let dataset = match event.optional("dataset_sha256") {
+                None => None,
+                Some(_) => Some(event.digest("dataset_sha256")?),
+            };
+            if dataset.is_some() != self.plan.canonical {
+                return Err(
+                    "finalized journal dataset commitment disagrees with its schema".into(),
+                );
+            }
             self.finalized = Some(Finalized {
                 stage,
                 failed,
                 artifacts: Artifact::decode_list(&event, &BATCH_FILES)?,
+                dataset,
             });
             return Ok(());
         }
@@ -508,7 +609,7 @@ impl State {
                     if record.string("task_id")? != id {
                         return Err("journal terminal task ID disagrees with the attempt".into());
                     }
-                    let names = Terminal::names(&record)?;
+                    let names = Terminal::names(&record, self.plan.canonical)?;
                     entry.sealed = Some(Terminal {
                         ordinal,
                         id: id.to_owned(),
@@ -539,7 +640,7 @@ impl State {
 pub(super) struct Object(Vec<(String, Json)>);
 
 impl Object {
-    fn from_json(value: Json) -> Result<Self> {
+    pub(super) fn from_json(value: Json) -> Result<Self> {
         match value {
             Json::Obj(fields) => Ok(Self(fields)),
             _ => Err("expected a journal JSON object".into()),
@@ -556,6 +657,10 @@ impl Object {
             .find(|(k, _)| k == key)
             .map(|(_, value)| value)
             .ok_or_else(|| format!("missing journal field {key}"))
+    }
+
+    pub(super) fn optional(&self, key: &str) -> Option<&Json> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
     pub(super) fn string(&self, key: &str) -> Result<&str> {
@@ -820,6 +925,25 @@ impl Journal {
             .and_then(|entry| entry.sealed.as_ref().filter(|_| entry.committed))
     }
 
+    /// Work of every journal attempt of a task, in attempt order; `None` where
+    /// the attempt never observed any.
+    pub(super) fn attempt_work(&self, ordinal: usize) -> Vec<Option<Work>> {
+        self.state
+            .entries
+            .get(&ordinal)
+            .map_or_else(Vec::new, |entry| entry.attempts.clone())
+    }
+
+    /// Work of the attempts that precede `attempt` (1-based).
+    pub(super) fn prior_work(&self, ordinal: usize, attempt: usize) -> Result<Vec<Option<Work>>> {
+        let all = self.attempt_work(ordinal);
+        let prior = attempt
+            .checked_sub(1)
+            .filter(|n| *n <= all.len())
+            .ok_or("journal has no record of the attempts before this one")?;
+        Ok(all[..prior].to_vec())
+    }
+
     pub(super) fn next_attempt(&self, ordinal: usize) -> usize {
         self.state
             .entries
@@ -925,7 +1049,7 @@ impl Journal {
         work: Work,
     ) -> Result<()> {
         let stage = self.stage_path(ordinal, attempt);
-        let names = Terminal::names(&Object::parse(record)?)?;
+        let names = Terminal::names(&Object::parse(record)?, self.state.plan.canonical)?;
         boundary("before_seal")?;
         let artifacts = if names.is_empty() {
             Vec::new()
@@ -1015,14 +1139,92 @@ impl Journal {
     }
 
     pub(super) fn recover_batch(&self) -> Result<Option<usize>> {
+        self.recover_with(|_| Err("legacy journal carries a dataset commitment".into()))
+    }
+
+    /// Complete an interrupted finalization. A canonical dataset is adopted
+    /// by `adopt` against its committed digest before the batch marker.
+    pub(super) fn recover_with(
+        &self,
+        adopt: impl FnOnce(Digest256) -> Result<()>,
+    ) -> Result<Option<usize>> {
         let Some(finalized) = &self.state.finalized else {
             return Ok(None);
         };
+        if let Some(digest) = finalized.dataset {
+            adopt(digest)?;
+            boundary("after_dataset")?;
+        }
         self.publish_batch()?;
         Ok(Some(finalized.failed))
     }
 
+    pub(super) fn run_id(&self) -> &str {
+        &self.state.run_id
+    }
+
+    pub(super) fn is_canonical(&self) -> bool {
+        self.state.plan.canonical
+    }
+
+    /// Attempt staging directory, created on first use for terminals that
+    /// never reached `observe`.
+    pub(super) fn ensure_stage(&self, ordinal: usize, attempt: usize) -> Result<PathBuf> {
+        let stage = self.stage_path(ordinal, attempt);
+        match fs::create_dir(&stage) {
+            Ok(()) => sync_dir(&self.root.join(PRIVATE))?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => require_dir(&stage)?,
+            Err(e) => return Err(fs_error(&stage, e)),
+        }
+        Ok(stage)
+    }
+
+    /// A failed attempt seals only its canonical record; any legacy file it
+    /// left half-written in its private stage is discarded, never published.
+    pub(super) fn discard_unsealed_files(&self, stage: &Path) -> Result<()> {
+        require_dir(stage)?;
+        for entry in fs::read_dir(stage).map_err(|e| fs_error(stage, e))? {
+            let path = entry.map_err(|e| fs_error(stage, e))?.path();
+            if path.file_name().is_some_and(|name| name == "canonical") {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path).map_err(|e| fs_error(&path, e))?;
+            if meta.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            }
+            .map_err(|e| fs_error(&path, e))?;
+        }
+        Ok(())
+    }
+
+    /// Public task directory of a committed terminal, with every sealed
+    /// artifact digest checked again immediately before the caller reads it.
+    pub(super) fn verified_task_dir(&self, terminal: &Terminal) -> Result<PathBuf> {
+        let dir = self.task_dir(&terminal.id);
+        terminal.verify(&dir)?;
+        Ok(dir)
+    }
+
     pub(super) fn finish(&mut self, summary: &str, manifest: &str, failed: usize) -> Result<()> {
+        self.finish_with(summary, manifest, failed, None, |_| Ok(()))
+    }
+
+    /// Commit the batch completion and, for a canonical journal, the staged
+    /// dataset digest. `publish` renames the dataset into place after the
+    /// commitment is durable and before the batch marker is published.
+    pub(super) fn finish_with(
+        &mut self,
+        summary: &str,
+        manifest: &str,
+        failed: usize,
+        dataset: Option<Digest256>,
+        publish: impl FnOnce(Digest256) -> Result<()>,
+    ) -> Result<()> {
+        if dataset.is_some() != self.state.plan.canonical {
+            return Err("canonical journals must commit exactly one dataset digest".into());
+        }
         let stage_name = format!("batch-{}", nonce());
         let stage = self.root.join(PRIVATE).join(&stage_name);
         fs::create_dir(&stage).map_err(|e| fs_error(&stage, e))?;
@@ -1034,10 +1236,15 @@ impl Journal {
         sync_dir(&self.root.join(PRIVATE))?;
         boundary("before_finalized")?;
         self.event(format!(
-            "{{\"kind\":\"finalized\",\"stage\":\"{stage_name}\",\"failed\":{failed},\"artifacts\":[{}]}}",
+            "{{\"kind\":\"finalized\",\"stage\":\"{stage_name}\",\"failed\":{failed}{},\"artifacts\":[{}]}}",
+            dataset.map_or_else(String::new, |digest| format!(",\"dataset_sha256\":\"{digest}\"")),
             Artifact::encode_list(&artifacts)
         ))?;
         boundary("after_finalized")?;
+        if let Some(digest) = dataset {
+            publish(digest)?;
+            boundary("after_dataset")?;
+        }
         self.publish_batch()
     }
 }
@@ -1074,6 +1281,9 @@ pub(super) fn merge(roots: &[PathBuf], destination: &Path) -> Result<usize> {
         .first()
         .ok_or_else(|| "no shard roots supplied".to_owned())?;
     let plan = &first.state.plan;
+    if sources.iter().any(|source| source.state.plan.canonical) {
+        return Err("canonical result journals do not support shard merge".into());
+    }
     if sources.len() != plan.count {
         return Err(format!(
             "expected {} shard roots, received {}",
@@ -1212,6 +1422,7 @@ mod tests {
             total: TASKS.len(),
             index: 0,
             count: 1,
+            canonical: false,
         }
     }
 
@@ -1257,6 +1468,79 @@ mod tests {
         }
         let binding = journal.batch_binding();
         journal.finish("a\nb\n", &binding, 0)
+    }
+
+    #[test]
+    fn canonical_journal_seals_nested_artifacts_and_commits_one_dataset_digest() {
+        let _guard = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = Scratch::new();
+        let root = scratch.0.join("canonical");
+        let canonical = Plan {
+            canonical: true,
+            total: 1,
+            ..plan()
+        };
+        let mut journal = Journal::open(&root, &canonical, &TASKS[..1]).unwrap();
+        journal.intent(0, "a", 1).unwrap();
+        let work = Work {
+            search_evaluations: 1,
+            search_complete: true,
+            refinement_evaluations: 0,
+            refinement_complete: true,
+        };
+        let stage = journal.ensure_stage(0, 1).unwrap();
+        // The legacy files alone do not seal a canonical terminal.
+        for name in TASK_ARTIFACTS {
+            write_new(&stage.join(name), name.as_bytes()).unwrap();
+        }
+        let record = r#"{"task_id":"a","status":"completed","failure_kind":""}"#;
+        assert!(journal.commit(0, "a", 1, record, work).is_err());
+        for dir in CANONICAL_DIRS {
+            fs::create_dir_all(stage.join(dir)).unwrap();
+        }
+        for name in CANONICAL_FILES {
+            write_new(&stage.join(name), name.as_bytes()).unwrap();
+        }
+        let digest = sha256(b"dataset");
+        // One dataset digest per canonical journal; none for a legacy one.
+        assert!(journal.finish("", "", 0).is_err());
+        journal.commit(0, "a", 1, record, work).unwrap();
+        let terminal = journal.terminal(0).unwrap().clone();
+        assert_eq!(terminal.artifacts.len(), COMPLETED_CANONICAL.len());
+        let dir = journal.verified_task_dir(&terminal).unwrap();
+        fs::write(dir.join(CANONICAL_FILES[3]), b"changed").unwrap();
+        assert!(journal.verified_task_dir(&terminal).is_err());
+        fs::write(dir.join(CANONICAL_FILES[3]), CANONICAL_FILES[3]).unwrap();
+        drop(journal);
+        let mut journal = Journal::open(&root, &canonical, &TASKS[..1]).unwrap();
+        assert_eq!(journal.run_id(), journal.state.run_id);
+        let mut published = None;
+        journal
+            .finish_with("a\n", "b\n", 0, Some(digest), |d| {
+                published = Some(d);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(published, Some(digest));
+        // Reopening recovers the same commitment, and a legacy plan is refused.
+        drop(journal);
+        let journal = Journal::open(&root, &canonical, &TASKS[..1]).unwrap();
+        let mut adopted = None;
+        assert_eq!(
+            journal
+                .recover_with(|d| {
+                    adopted = Some(d);
+                    Ok(())
+                })
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(adopted, Some(digest));
+        assert!(journal.recover_batch().is_err());
+        drop(journal);
+        assert!(Journal::open(&root, &plan(), &TASKS[..1]).is_err());
+        let header = fs::read_to_string(root.join(JOURNAL)).unwrap();
+        assert!(header.lines().next().unwrap().contains("fd-result-v1"));
     }
 
     #[test]

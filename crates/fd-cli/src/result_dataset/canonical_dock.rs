@@ -213,7 +213,6 @@ struct Shared {
     frame: String,
     ligand_state: String,
     scorer: Scorer,
-    cuda: bool,
     grid_precision: Precision,
     rescored: bool,
     input_ligand_ref: String,
@@ -261,7 +260,6 @@ impl Shared {
                 version: profile_tag.to_owned(),
                 digest: format!("sha256:{}", sha256_hex(profile_tag.as_bytes())),
             },
-            cuda,
             grid_precision: if cuda {
                 Precision::Fp32
             } else {
@@ -355,21 +353,6 @@ impl Shared {
         })?)
     }
 
-    fn execution(&self, run: &RunManifestInput) -> Result<String> {
-        Ok(rs::execution_identity(&rs::ObservedExecution {
-            backend: run.backend.clone(),
-            device_name: run.cuda_execution.as_ref().map(|c| c.device_name.clone()),
-            driver_version: run
-                .cuda_execution
-                .as_ref()
-                .map(|c| c.driver_version.to_string()),
-            kernel_digest: self.cuda.then(fd_cuda::grid_ptx_sha256),
-            binary_version: env!("CARGO_PKG_VERSION").to_owned(),
-            observed_precision: self.grid_precision,
-            rng_policy: run.rng_policy.clone(),
-        })?)
-    }
-
     fn chunk(self, tasks: Vec<TaskRow>, poses: Vec<PoseRow>) -> Chunk {
         Chunk {
             molecules: vec![self.receptor_row, self.ligand_row],
@@ -380,7 +363,56 @@ impl Shared {
     }
 }
 
-/// Terminal task and final poses of one finalized run record.
+/// Shared observed identity for the writer and sealed screen readback. CPU
+/// screen readback supplies its supported host RNG policy and no CUDA facts.
+pub(super) fn execution_identity(
+    backend: &str,
+    cuda: Option<&crate::manifest::CudaExecutionSummary>,
+    rng_policy: &str,
+) -> Result<String> {
+    let is_cuda = backend == "cuda";
+    Ok(rs::execution_identity(&rs::ObservedExecution {
+        backend: backend.to_owned(),
+        device_name: cuda.map(|c| c.device_name.clone()),
+        driver_version: cuda.map(|c| c.driver_version.to_string()),
+        kernel_digest: is_cuda.then(fd_cuda::grid_ptx_sha256),
+        binary_version: env!("CARGO_PKG_VERSION").to_owned(),
+        observed_precision: if is_cuda {
+            Precision::Fp32
+        } else {
+            Precision::Fp64
+        },
+        rng_policy: rng_policy.to_owned(),
+    })?)
+}
+
+/// Attempts that preceded the final one, from the journal. Each was
+/// interrupted before a terminal commit, so it is recorded as failed; its
+/// effort is known only when the journal saw both counters complete.
+pub(super) fn prior_attempts(task_id: &str, prior: &[Option<u64>]) -> Vec<AttemptRecord> {
+    prior
+        .iter()
+        .enumerate()
+        .map(|(i, spent)| AttemptRecord {
+            attempt_id: rs::attempt_id(task_id, i as u64),
+            retry_ordinal: i as u64,
+            status: AttemptStatus::Failed,
+            spent_evaluations: *spent,
+            execution_identity_id: None,
+        })
+        .collect()
+}
+
+/// Task effort: the checked sum of attempts, unknown if any is unknown.
+pub(super) fn attempts_work(attempts: &[AttemptRecord]) -> Option<u64> {
+    attempts.iter().try_fold(0u64, |sum, a| {
+        a.spent_evaluations.and_then(|n| sum.checked_add(n))
+    })
+}
+
+/// Terminal task and final poses of one finalized run record. `prior` holds
+/// the effort of earlier interrupted attempts; the final attempt follows them.
+#[allow(clippy::too_many_arguments)]
 fn run_task(
     sh: &Shared,
     inputs: &RequestInputs,
@@ -389,6 +421,7 @@ fn run_task(
     task_id: &str,
     ordinal: u64,
     operation: Operation,
+    prior: &[Option<u64>],
 ) -> Result<(TaskRow, Vec<PoseRow>)> {
     if run.refine_profile.is_some()
         || (sh.rescored && run.pose_refinements.len() != run.poses.len())
@@ -411,9 +444,9 @@ fn run_task(
         )
         .into());
     }
-    let execution = sh.execution(run)?;
+    let execution = execution_identity(&run.backend, run.cuda_execution.as_ref(), &run.rng_policy)?;
 
-    let attempt = rs::attempt_id(task_id, 0);
+    let attempt = rs::attempt_id(task_id, prior.len() as u64);
     let scope_id = format!("{task_id}/final");
     let mut poses = Vec::with_capacity(run.poses.len());
     let mut direction = None;
@@ -513,25 +546,27 @@ fn run_task(
         }
         _ => Vec::new(),
     };
+    let mut attempts = prior_attempts(task_id, prior);
+    attempts.push(AttemptRecord {
+        attempt_id: attempt,
+        retry_ordinal: prior.len() as u64,
+        status: AttemptStatus::Succeeded,
+        spent_evaluations: Some(work),
+        execution_identity_id: Some(execution.clone()),
+    });
     let mut task = TaskRow::new(TaskRecord {
         task_id: task_id.into(),
         run_id: run_id.into(),
         logical_ordinal: ordinal,
         operation,
         request_digest,
-        execution_identity_id: Some(execution.clone()),
+        execution_identity_id: Some(execution),
         status,
         error_code: None,
         requested_modes: run.effort.num_modes_requested as u64,
         retained_count: poses.len() as u64,
-        work_evaluations: Some(work),
-        attempts: vec![AttemptRecord {
-            attempt_id: attempt,
-            retry_ordinal: 0,
-            status: AttemptStatus::Succeeded,
-            spent_evaluations: Some(work),
-            execution_identity_id: Some(execution),
-        }],
+        work_evaluations: attempts_work(&attempts),
+        attempts,
         rank_scopes,
     });
     task.input_ligand_ref = Some(sh.input_ligand_ref.clone());
@@ -549,7 +584,7 @@ pub(super) fn write(
     let run_id = publication::random_id()?;
     let inputs = RequestInputs::from_run(run);
     let sh = Shared::new(&inputs, profile_tag, rec, lig)?;
-    let (task, poses) = run_task(&sh, &inputs, run, &run_id, TASK, 0, Operation::Dock)?;
+    let (task, poses) = run_task(&sh, &inputs, run, &run_id, TASK, 0, Operation::Dock, &[])?;
     let chunk = sh.chunk(vec![task], poses);
     canonical::write(path, &run_id, &chunk)
 }
@@ -557,10 +592,12 @@ pub(super) fn write(
 /// Rows of one finalized screen task: the shared per-task path of a dock run
 /// with the caller's task id and ordinal. Molecule and conformer rows repeat
 /// across tasks; the screen collector deduplicates them by content identity.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn task_chunk(
     run_id: &str,
     task_id: &str,
     ordinal: u64,
+    prior: &[Option<u64>],
     run: &RunManifestInput,
     profile_tag: &str,
     rec: CanonicalSource<'_>,
@@ -576,6 +613,7 @@ pub(super) fn task_chunk(
         task_id,
         ordinal,
         Operation::Screen,
+        prior,
     )?;
     Ok(sh.chunk(vec![task], poses))
 }
@@ -631,6 +669,7 @@ pub(super) fn write_multiseed(
                     &task_id,
                     ordinal,
                     Operation::Dock,
+                    &[],
                 )?;
                 tasks.push(task);
                 poses.extend(task_poses);
@@ -676,7 +715,7 @@ pub(super) fn write_multiseed(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn inputs() -> RequestInputs {
@@ -712,7 +751,7 @@ mod tests {
         })
     }
 
-    fn load_fixture_pair() -> (
+    pub(in crate::result_dataset) fn load_fixture_pair() -> (
         (PreparedSnapshot, VerifiedInput),
         (PreparedSnapshot, VerifiedInput),
     ) {
@@ -802,7 +841,11 @@ mod tests {
         assert_eq!(first.conformers.len(), 2);
     }
 
-    fn run_record(seed: u64, atoms: usize, poses: usize) -> RunManifestInput {
+    pub(in crate::result_dataset) fn run_record(
+        seed: u64,
+        atoms: usize,
+        poses: usize,
+    ) -> RunManifestInput {
         use crate::manifest::{
             EffortSummary, MoleculeInputSummary, SearchOptInSummary, TimingSummaryMs,
         };
@@ -1148,6 +1191,16 @@ mod tests {
 
         let mut drifted = run_record(7, lig.molecule.atoms.len(), 1);
         drifted.ligand.pdbqt_sha256 = "0".repeat(64);
-        assert!(run_task(&base_sh, &req, &drifted, "run-0", "t-0", 0, Operation::Dock).is_err());
+        assert!(run_task(
+            &base_sh,
+            &req,
+            &drifted,
+            "run-0",
+            "t-0",
+            0,
+            Operation::Dock,
+            &[]
+        )
+        .is_err());
     }
 }

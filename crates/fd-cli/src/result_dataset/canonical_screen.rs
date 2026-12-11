@@ -5,6 +5,7 @@
 //! A task without a run record gets a terminal row built only from facts the
 //! screen observed. Rows leave in manifest order, whatever order tasks finish.
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use super::canonical_codec::{Chunk, ConformerRow, MoleculeRow, PoseRow, TaskRow};
 use super::screen::{Capacity, InputSize};
@@ -20,6 +21,9 @@ const UNRESOLVED_DOMAIN: &str = "fd-screen/unresolved-request-v3";
 const BOX_DOMAIN: &str = "fd-screen/box-v1";
 /// A box file larger than this is unavailable evidence, never read.
 const MAX_BOX_FILE_BYTES: u64 = 64 * 1024;
+/// Directory of a sealed task's single-task dataset inside its journal task
+/// directory; the journal's artifact names must list exactly its files.
+pub(crate) const TASK_DATASET_DIR: &str = "canonical";
 /// Marker of request evidence preflight could not verify.
 const UNAVAILABLE: &str = "unavailable";
 
@@ -27,8 +31,9 @@ const UNAVAILABLE: &str = "unavailable";
 /// only look up evidence; no path is stored in the dataset.
 #[derive(Default)]
 pub(crate) struct Admitted {
-    /// Digest of each prepared input, `None` when it did not load.
-    pub prepared: BTreeMap<String, Option<String>>,
+    /// Measurement of each prepared input as loaded and digest-verified at
+    /// preflight, `None` when it did not load. Metadata only, never bodies.
+    pub prepared: BTreeMap<String, Option<InputSize>>,
     /// Identity of each box file's values, `None` when unreadable or invalid.
     pub boxes: BTreeMap<String, Option<String>>,
 }
@@ -68,6 +73,8 @@ pub(crate) struct Terminal<'a> {
     pub search_evaluations: usize,
     pub direct_evaluations: usize,
     pub evaluations_complete: bool,
+    /// Journal effort of the attempts before the final one (`None` = unknown).
+    pub prior_attempts: Vec<Option<u64>>,
     pub receptor_path: &'a str,
     pub ligand_path: &'a str,
     pub requested_box: RequestedBox<'a>,
@@ -85,13 +92,46 @@ fn loaded_size((mol, manifest, verified): CanonicalSource<'_>) -> Result<InputSi
     verified.verified_size(mol, manifest)
 }
 
+/// Rows of one finalized task waiting to be sealed in the journal.
+struct Captured {
+    chunk: Chunk,
+    prior: Vec<Option<u64>>,
+    status: RunStatus,
+    sizes: (InputSize, InputSize),
+}
+
+/// One task read back from its sealed single-task dataset.
+pub(crate) struct Adopted {
+    chunk: Chunk,
+    sizes: Option<(InputSize, InputSize)>,
+}
+
+/// Facts of the journal's legacy terminal record a sealed task must agree with.
+pub(crate) struct Expected<'a> {
+    pub id: &'a str,
+    pub ordinal: usize,
+    pub completed: bool,
+    pub cancelled: bool,
+    pub kind: &'a str,
+    pub modes_written: usize,
+    /// Effort of every journal attempt of the task, final one included.
+    pub attempts: Vec<Option<u64>>,
+    /// Receptor and ligand as measured at preflight, `None` for an input that
+    /// did not load. A task with catalog rows requires both.
+    pub preflight: (Option<InputSize>, Option<InputSize>),
+}
+
 pub(crate) struct Collector {
     admitted: Admitted,
     capacity: Capacity,
     molecules: BTreeMap<String, (Order, MoleculeRow)>,
     conformers: BTreeMap<String, (Order, ConformerRow)>,
-    tasks: BTreeMap<usize, (TaskRow, RunStatus)>,
+    tasks: BTreeMap<usize, (TaskRow, Option<RunStatus>)>,
     poses: BTreeMap<usize, Vec<PoseRow>>,
+    /// Durable mode: finalized tasks wait here until the journal seals them,
+    /// so memory never holds more than the tasks in flight.
+    durable: bool,
+    pending: BTreeMap<usize, Captured>,
 }
 
 impl Collector {
@@ -103,7 +143,32 @@ impl Collector {
             conformers: BTreeMap::new(),
             tasks: BTreeMap::new(),
             poses: BTreeMap::new(),
+            durable: false,
+            pending: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn preflight_size(&self, path: &str) -> Option<InputSize> {
+        self.admitted.prepared.get(path).cloned().flatten()
+    }
+
+    /// The inputs a finalized task actually loaded must be the very files
+    /// measured at preflight, by role: digest, frame, bytes and every count.
+    fn bind_preflight(&self, t: &Terminal<'_>, sizes: &(InputSize, InputSize)) -> Result<()> {
+        let measured = |path: &str| self.admitted.prepared.get(path).and_then(Option::as_ref);
+        if measured(t.receptor_path) != Some(&sizes.0) || measured(t.ligand_path) != Some(&sizes.1)
+        {
+            return Err(format!(
+                "task '{}': loaded inputs disagree with the inputs measured at preflight",
+                t.id
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn make_durable(&mut self) {
+        self.durable = true;
     }
 
     /// Recheck the retained catalog and pose limits against the sources and run
@@ -130,22 +195,30 @@ impl Collector {
         run_id: &str,
         task_id: &str,
         ordinal: usize,
+        prior: &[Option<u64>],
         run: &RunManifestInput,
         profile_tag: &str,
         rec: CanonicalSource<'_>,
         lig: CanonicalSource<'_>,
     ) -> Result<()> {
-        if self.tasks.contains_key(&ordinal) {
+        if self.tasks.contains_key(&ordinal) || self.pending.contains_key(&ordinal) {
             return Err("duplicate canonical screen task".into());
         }
         let rec_size = loaded_size(rec)?;
         let lig_size = loaded_size(lig)?;
         let saved = self.capacity.clone();
-        self.admit(&rec_size, &lig_size, run.poses.len())?;
+        if self.durable {
+            // The task alone must fit; the whole batch is charged, in manifest
+            // order, when the sealed tasks are assembled.
+            Capacity::default().add_pair(&rec_size, &lig_size, run.poses.len(), false)?;
+        } else {
+            self.admit(&rec_size, &lig_size, run.poses.len())?;
+        }
         let chunk = match canonical_dock::task_chunk(
             run_id,
             task_id,
             ordinal as u64,
+            prior,
             run,
             profile_tag,
             rec,
@@ -168,6 +241,22 @@ impl Collector {
                 }));
             }
         };
+        if self.durable {
+            self.pending.insert(
+                ordinal,
+                Captured {
+                    chunk,
+                    prior: prior.to_vec(),
+                    status: run.status,
+                    sizes: (rec_size, lig_size),
+                },
+            );
+            return Ok(());
+        }
+        self.retain(ordinal, chunk, Some(run.status))
+    }
+
+    fn retain(&mut self, ordinal: usize, chunk: Chunk, status: Option<RunStatus>) -> Result<()> {
         let Chunk {
             molecules,
             conformers,
@@ -191,20 +280,125 @@ impl Collector {
             entry.0 = entry.0.min(order);
         }
         let task = tasks.pop().ok_or("canonical screen task row is missing")?;
-        self.tasks.insert(ordinal, (task, run.status));
+        self.tasks.insert(ordinal, (task, status));
         self.poses.insert(ordinal, poses);
         Ok(())
+    }
+
+    /// Write the task's single-task dataset into `stage/canonical`, ahead of
+    /// the journal seal. A task without a captured run gets a terminal row built
+    /// only from facts the screen observed. Returns the loaded input sizes
+    /// that must be persisted with the seal for the captured case.
+    pub(crate) fn seal_task(
+        &mut self,
+        run_id: &str,
+        stage: &Path,
+        t: &Terminal<'_>,
+    ) -> Result<Option<(InputSize, InputSize)>> {
+        let captured = self.pending.remove(&t.ordinal);
+        if let Some(c) = &captured {
+            if c.prior != t.prior_attempts {
+                return Err(format!(
+                    "task '{}': journal attempt history changed between capture and seal",
+                    t.id
+                )
+                .into());
+            }
+        }
+        let (chunk, sizes) = match (captured, t.completed, t.kind) {
+            (Some(c), true, _) if c.status == RunStatus::Completed => (c.chunk, Some(c.sizes)),
+            (Some(c), false, "no_valid_pose") if c.status == RunStatus::NoValidPose => {
+                (c.chunk, Some(c.sizes))
+            }
+            (Some(_), ..) => {
+                return Err(format!(
+                    "task '{}': screen terminal record disagrees with its captured run",
+                    t.id
+                )
+                .into())
+            }
+            (None, true, _) | (None, false, "no_valid_pose") => {
+                return Err(format!(
+                    "task '{}': canonical publication invariant violated: no captured run record",
+                    t.id
+                )
+                .into())
+            }
+            (None, ..) => (
+                Chunk {
+                    tasks: vec![self.unresolved(run_id, t)?],
+                    ..Chunk::default()
+                },
+                None,
+            ),
+        };
+        if let Some(sizes) = &sizes {
+            self.bind_preflight(t, sizes)?;
+        }
+        canonical::write(&stage.join(TASK_DATASET_DIR), run_id, &chunk)?;
+        Ok(sizes)
+    }
+
+    /// Charge and keep one task read back from the journal.
+    pub(crate) fn adopt(&mut self, ordinal: usize, task: Adopted) -> Result<()> {
+        if self.tasks.contains_key(&ordinal) {
+            return Err("duplicate canonical screen task".into());
+        }
+        if let Some((rec, lig)) = &task.sizes {
+            self.admit(rec, lig, task.chunk.poses.len())?;
+        }
+        self.retain(ordinal, task.chunk, None)
+    }
+
+    /// The assembled chunk of exactly `expected` adopted tasks in manifest order.
+    pub(crate) fn assemble(self, expected: usize) -> Result<Chunk> {
+        if self.tasks.len() != expected || self.tasks.keys().copied().ne(0..expected) {
+            return Err("sealed canonical tasks do not cover the manifest".into());
+        }
+        let mut tasks = Vec::with_capacity(expected);
+        let mut poses = Vec::new();
+        let mut rows = self.tasks;
+        let mut by_task = self.poses;
+        for index in 0..expected {
+            tasks.push(rows.remove(&index).expect("covered task").0);
+            poses.extend(by_task.remove(&index).unwrap_or_default());
+        }
+        Ok(Self::chunk(self.molecules, self.conformers, tasks, poses))
+    }
+
+    fn chunk(
+        molecules: BTreeMap<String, (Order, MoleculeRow)>,
+        conformers: BTreeMap<String, (Order, ConformerRow)>,
+        tasks: Vec<TaskRow>,
+        poses: Vec<PoseRow>,
+    ) -> Chunk {
+        let mut molecules: Vec<_> = molecules.into_values().collect();
+        molecules.sort_by(|a, b| (a.0, &a.1.molecule_id).cmp(&(b.0, &b.1.molecule_id)));
+        let mut conformers: Vec<_> = conformers.into_values().collect();
+        conformers.sort_by(|a, b| (a.0, &a.1.conformer_id).cmp(&(b.0, &b.1.conformer_id)));
+        Chunk {
+            molecules: molecules.into_iter().map(|(_, row)| row).collect(),
+            conformers: conformers.into_iter().map(|(_, row)| row).collect(),
+            tasks,
+            poses,
+        }
     }
 
     /// Terminal row of a task that has no captured run record.
     fn unresolved(&self, run_id: &str, t: &Terminal<'_>) -> Result<TaskRow> {
         use TaskStatus::{Cancelled, ExecutionFailed, Rejected};
+        // Effort is known (possibly zero) only when the run reported it complete.
+        let spent = t
+            .evaluations_complete
+            .then(|| (t.search_evaluations as u64).checked_add(t.direct_evaluations as u64))
+            .flatten();
+        let rejection = rejection_attempt(t.prior_attempts.len(), spent);
         let (status, code, attempt) = if t.cancelled {
             (Cancelled, None, Some(AttemptStatus::Cancelled))
         } else {
             match t.kind {
-                "preparation" => (Rejected, Some("preparation_failed"), None),
-                "admission" => (Rejected, Some("admission_rejected"), None),
+                "preparation" => (Rejected, Some("preparation_failed"), rejection),
+                "admission" => (Rejected, Some("admission_rejected"), rejection),
                 // The schema needs an attempt for every task that is not a
                 // preparation rejection, so the shared grid build is one.
                 "receptor-grid" => (
@@ -231,21 +425,23 @@ impl Collector {
                 }
             }
         };
-        // Effort is known (possibly zero) only when the run reported it complete.
-        let spent = t
-            .evaluations_complete
-            .then(|| (t.search_evaluations as u64).checked_add(t.direct_evaluations as u64))
-            .flatten();
-        let attempts: Vec<_> = attempt
-            .map(|status| AttemptRecord {
-                attempt_id: rs::attempt_id(t.id, 0),
-                retry_ordinal: 0,
+        // Interrupted attempts come first, each with the effort the journal
+        // saw; the terminal attempt (when the schema needs one) follows.
+        let mut attempts = canonical_dock::prior_attempts(t.id, &t.prior_attempts);
+        if let Some(status) = attempt {
+            attempts.push(AttemptRecord {
+                attempt_id: rs::attempt_id(t.id, attempts.len() as u64),
+                retry_ordinal: attempts.len() as u64,
                 status,
                 spent_evaluations: spent,
                 execution_identity_id: None,
-            })
-            .into_iter()
-            .collect();
+            });
+        }
+        let work = if attempts.is_empty() {
+            spent
+        } else {
+            canonical_dock::attempts_work(&attempts)
+        };
         // Legacy diagnostics may quote local paths; the dataset keeps only a
         // stable category.
         let message = match (t.cancelled, t.kind) {
@@ -267,7 +463,7 @@ impl Collector {
             error_code: code.map(str::to_owned),
             requested_modes: t.requested_modes as u64,
             retained_count: 0,
-            work_evaluations: spent,
+            work_evaluations: work,
             attempts,
             rank_scopes: Vec::new(),
         });
@@ -285,7 +481,7 @@ impl Collector {
     /// not verify is marked `unavailable`. No path is hashed.
     fn unresolved_request_digest(&self, t: &Terminal<'_>) -> String {
         let prepared = |path: &str| match self.admitted.prepared.get(path) {
-            Some(Some(d)) => Some(format!("prepared:{d}")),
+            Some(Some(size)) => Some(format!("prepared:{}", size.digest())),
             _ => None,
         };
         let requested_box = match &t.requested_box {
@@ -331,8 +527,10 @@ impl Collector {
                 return Err("screen terminal rows must cover the manifest in order".into());
             }
             match (self.tasks.remove(&index), t.completed, t.kind) {
-                (Some((row, RunStatus::Completed)), true, _)
-                | (Some((row, RunStatus::NoValidPose)), false, "no_valid_pose") => tasks.push(row),
+                (Some((row, Some(RunStatus::Completed))), true, _)
+                | (Some((row, Some(RunStatus::NoValidPose))), false, "no_valid_pose") => {
+                    tasks.push(row)
+                }
                 (Some(_), ..) => {
                     return Err(format!(
                         "task '{}': screen terminal record disagrees with its captured run",
@@ -354,23 +552,773 @@ impl Collector {
         if !self.tasks.is_empty() {
             return Err("canonical screen captured a task outside the manifest".into());
         }
-        let mut molecules: Vec<_> = self.molecules.into_values().collect();
-        molecules.sort_by(|a, b| (a.0, &a.1.molecule_id).cmp(&(b.0, &b.1.molecule_id)));
-        let mut conformers: Vec<_> = self.conformers.into_values().collect();
-        conformers.sort_by(|a, b| (a.0, &a.1.conformer_id).cmp(&(b.0, &b.1.conformer_id)));
-        let chunk = Chunk {
-            molecules: molecules.into_iter().map(|(_, row)| row).collect(),
-            conformers: conformers.into_iter().map(|(_, row)| row).collect(),
-            tasks,
-            poses,
-        };
+        let chunk = Self::chunk(self.molecules, self.conformers, tasks, poses);
         canonical::write(path, run_id, &chunk)
     }
+}
+
+/// Assemble the manifest-ordered chunk from `count` sealed tasks, loading and
+/// charging them one at a time against the shared caps.
+pub(crate) fn assemble_sealed(
+    count: usize,
+    mut load: impl FnMut(usize) -> Result<Adopted>,
+) -> Result<Chunk> {
+    let mut collector = Collector::new(Admitted::default());
+    for ordinal in 0..count {
+        collector.adopt(ordinal, load(ordinal)?)?;
+    }
+    collector.assemble(count)
+}
+
+/// Read one sealed single-task dataset back through the strict reader and
+/// check that it describes exactly the task the journal terminal committed.
+pub(crate) fn read_task(
+    dir: &Path,
+    run_id: &str,
+    expected: &Expected<'_>,
+    sizes: Option<(InputSize, InputSize)>,
+) -> Result<Adopted> {
+    let dataset = super::reader::open(&dir.join(TASK_DATASET_DIR))?;
+    if !dataset.is_canonical() || dataset.run_id != run_id {
+        return Err("sealed task dataset belongs to another run or schema".into());
+    }
+    let chunk = canonical::read(dataset)?;
+    let [row] = chunk.tasks.as_slice() else {
+        return Err("sealed task dataset must hold exactly one task".into());
+    };
+    let record = &row.record;
+    if record.task_id != expected.id
+        || record.run_id != run_id
+        || record.logical_ordinal != expected.ordinal as u64
+        || record.operation != Operation::Screen
+        || chunk.poses.iter().any(|p| p.record.task_id != expected.id)
+    {
+        return Err("sealed task dataset identity disagrees with the journal terminal".into());
+    }
+    let (status, _) = outcome(expected)?;
+    let status_ok = record.status == status
+        && match status {
+            TaskStatus::Completed => {
+                record.retained_count == expected.modes_written as u64
+                    && chunk.poses.len() == expected.modes_written
+            }
+            TaskStatus::NoValidPose => chunk.poses.is_empty(),
+            _ => {
+                chunk.poses.is_empty() && chunk.molecules.is_empty() && chunk.conformers.is_empty()
+            }
+        };
+    let captured = expected.completed || expected.kind == "no_valid_pose";
+    if captured && sizes.is_none() {
+        return Err(
+            "sealed task has no measured input sizes (journal record predates them)".into(),
+        );
+    }
+    if !status_ok || captured != sizes.is_some() {
+        return Err("sealed task dataset status disagrees with the journal terminal".into());
+    }
+    check_attempts(record, &chunk, expected)?;
+    if let Some(sizes) = &sizes {
+        check_sizes(&chunk, sizes, expected)?;
+    }
+    Ok(Adopted { chunk, sizes })
+}
+
+/// Final attempt of a preparation or admission rejection, shared by the
+/// writer and the reader. With no interrupted attempt before it the rejection
+/// is task-level only. After interrupted attempts its own effort is real
+/// spent work: only a proven zero may be omitted; unknown or positive effort
+/// keeps a failed attempt so the task total cannot drop or invent it.
+fn rejection_attempt(prior: usize, current: Option<u64>) -> Option<AttemptStatus> {
+    (prior > 0 && current != Some(0)).then_some(AttemptStatus::Failed)
+}
+
+/// Terminal status and final attempt the journal's terminal record implies.
+/// A preparation or admission rejection has a final attempt only per
+/// `rejection_attempt`.
+fn outcome(expected: &Expected<'_>) -> Result<(TaskStatus, Option<AttemptStatus>)> {
+    use AttemptStatus::{Cancelled as AttemptCancelled, Failed, Succeeded};
+    Ok(match (expected.completed, expected.kind) {
+        (true, _) => (TaskStatus::Completed, Some(Succeeded)),
+        (false, "no_valid_pose") => (TaskStatus::NoValidPose, Some(Succeeded)),
+        _ if expected.cancelled => (TaskStatus::Cancelled, Some(AttemptCancelled)),
+        (false, "preparation" | "admission") => {
+            let (current, prior) = expected
+                .attempts
+                .split_last()
+                .ok_or("sealed task attempts disagree with the journal")?;
+            (
+                TaskStatus::Rejected,
+                rejection_attempt(prior.len(), *current),
+            )
+        }
+        (false, "receptor-grid" | "search" | "write") => {
+            (TaskStatus::ExecutionFailed, Some(Failed))
+        }
+        (false, other) => {
+            return Err(format!(
+                "task '{}': failure kind '{other}' has no canonical terminal status",
+                expected.id
+            )
+            .into())
+        }
+    })
+}
+
+/// The sealed attempts must be exactly the journal's: same order and IDs, the
+/// same effort (unknown stays distinct from zero) for every attempt, the final
+/// status the terminal implies, writer-equivalent execution identities, and
+/// poses owned by the final attempt. A preparation or admission rejection
+/// records an attempt for the journal's last one only per `rejection_attempt`.
+fn check_attempts(record: &TaskRecord, chunk: &Chunk, expected: &Expected<'_>) -> Result<()> {
+    const MISMATCH: &str = "sealed task attempts disagree with the journal";
+    let journal = &expected.attempts;
+    let (status, final_status) = outcome(expected)?;
+    let sealed = journal
+        .len()
+        .saturating_sub(usize::from(final_status.is_none()));
+    if journal.is_empty() || record.status != status || record.attempts.len() != sealed {
+        return Err(MISMATCH.into());
+    }
+    // Unexecuted tasks record no observed execution; captured `Completed` and
+    // `NoValidPose` tasks carry the writer's observed execution on the task row
+    // and final attempt only, never on prior interrupted attempts.
+    let expected_execution = match status {
+        TaskStatus::Completed | TaskStatus::NoValidPose => Some(
+            canonical_dock::execution_identity("cpu", None, "pcg64-host-v1")?,
+        ),
+        TaskStatus::Rejected | TaskStatus::ExecutionFailed | TaskStatus::Cancelled => None,
+    };
+    if record.execution_identity_id != expected_execution {
+        return Err(MISMATCH.into());
+    }
+    let last = journal.len() - 1;
+    for (i, attempt) in record.attempts.iter().enumerate() {
+        let (status_ok, exec_ok, spent_ok) = if i < last {
+            (
+                attempt.status == AttemptStatus::Failed,
+                attempt.execution_identity_id.is_none(),
+                attempt.spent_evaluations == journal[i],
+            )
+        } else {
+            (
+                Some(attempt.status) == final_status,
+                attempt.execution_identity_id == expected_execution,
+                attempt.spent_evaluations == journal[i]
+                    && (expected_execution.is_none() || attempt.spent_evaluations.is_some()),
+            )
+        };
+        if attempt.retry_ordinal != i as u64
+            || attempt.attempt_id != rs::attempt_id(expected.id, i as u64)
+            || !status_ok
+            || !exec_ok
+            || !spent_ok
+        {
+            return Err(MISMATCH.into());
+        }
+    }
+    // Task effort is the checked sum of its attempts; with none sealed it is
+    // exactly the rejecting journal attempt's own effort (known zero stays
+    // distinct from unknown).
+    let work_ok = if record.attempts.is_empty() {
+        record.work_evaluations == journal[last]
+    } else {
+        record.work_evaluations == canonical_dock::attempts_work(&record.attempts)
+    };
+    let final_id = rs::attempt_id(expected.id, last as u64);
+    if !work_ok || chunk.poses.iter().any(|p| p.record.attempt_id != final_id) {
+        return Err(MISMATCH.into());
+    }
+    Ok(())
+}
+
+/// Verify prepared branch topology over the authoritative covalent graph:
+/// every torsion axis is a distinct single bond in `bonds`, cuts a bridge
+/// separating `child_atom` from `parent_atom`, follows parent-before-child
+/// laminar tree orientation, and moves the exact connected child-side component
+/// in strictly ascending atom-index order. Rigid fragments are built once;
+/// each later walk is bounded by that torsion's recorded moving-atom count.
+fn check_prepared_torsions(
+    atoms: usize,
+    bonds: &[rs::BondIdentity],
+    torsions: &[rs::TorsionIdentity],
+    expected_subtree: usize,
+) -> bool {
+    if atoms == 0 {
+        return false;
+    }
+    let total = torsions.iter().try_fold(0usize, |sum, t| {
+        (!t.moving_atoms.is_empty())
+            .then_some(t.moving_atoms.len())
+            .and_then(|len| sum.checked_add(len))
+    });
+    if total != Some(expected_subtree) {
+        return false;
+    }
+    let edge_of = |a: u64, b: u64| -> Option<(usize, usize)> {
+        let a = usize::try_from(a).ok().filter(|&i| i < atoms)?;
+        let b = usize::try_from(b).ok().filter(|&i| i < atoms)?;
+        (a != b).then(|| (a.min(b), a.max(b)))
+    };
+    let mut all_edges = Vec::with_capacity(bonds.len());
+    for b in bonds {
+        if !matches!(
+            b.order.as_str(),
+            "single" | "double" | "triple" | "aromatic"
+        ) {
+            return false;
+        }
+        let Some(edge) = edge_of(b.atom_a, b.atom_b) else {
+            return false;
+        };
+        all_edges.push((edge, b.order.as_str()));
+    }
+    all_edges.sort_unstable_by_key(|&(edge, _)| edge);
+    if all_edges.windows(2).any(|w| w[0].0 == w[1].0) {
+        return false;
+    }
+    if torsions.is_empty() {
+        return true;
+    }
+
+    let mut is_axis = vec![false; all_edges.len()];
+    let mut endpoints = Vec::with_capacity(torsions.len());
+    for t in torsions {
+        let (Ok(parent), Ok(child)) = (
+            usize::try_from(t.parent_atom),
+            usize::try_from(t.child_atom),
+        ) else {
+            return false;
+        };
+        let Some(axis) = edge_of(t.parent_atom, t.child_atom) else {
+            return false;
+        };
+        let Ok(pos) = all_edges.binary_search_by_key(&axis, |&(edge, _)| edge) else {
+            return false;
+        };
+        if all_edges[pos].1 != "single" || is_axis[pos] {
+            return false;
+        }
+        is_axis[pos] = true;
+        endpoints.push((parent, child));
+    }
+
+    let mut non_axis_adj = vec![Vec::new(); atoms];
+    for (&((a, b), _), &axis) in all_edges.iter().zip(&is_axis) {
+        if !axis {
+            non_axis_adj[a].push(b);
+            non_axis_adj[b].push(a);
+        }
+    }
+    let mut frag_of = vec![usize::MAX; atoms];
+    let mut frag_size = Vec::new();
+    let mut stack = Vec::new();
+    for start in 0..atoms {
+        if frag_of[start] != usize::MAX {
+            continue;
+        }
+        let frag = frag_size.len();
+        frag_of[start] = frag;
+        stack.push(start);
+        let mut count = 0usize;
+        while let Some(u) = stack.pop() {
+            count += 1;
+            for &v in &non_axis_adj[u] {
+                if frag_of[v] == usize::MAX {
+                    frag_of[v] = frag;
+                    stack.push(v);
+                }
+            }
+        }
+        frag_size.push(count);
+    }
+
+    let num_frags = frag_size.len();
+    let mut frag_adj = vec![Vec::new(); num_frags];
+    let mut incoming = vec![None; num_frags];
+    for (idx, &(parent, child)) in endpoints.iter().enumerate() {
+        let (pf, cf) = (frag_of[parent], frag_of[child]);
+        if pf == cf || incoming[cf].is_some() {
+            return false;
+        }
+        incoming[cf] = Some(idx);
+        frag_adj[pf].push((cf, idx));
+        frag_adj[cf].push((pf, idx));
+    }
+    for (idx, &(parent, _)) in endpoints.iter().enumerate() {
+        if incoming[frag_of[parent]].is_some_and(|enclosing| enclosing >= idx) {
+            return false;
+        }
+    }
+
+    let mut seen_frag = vec![0u32; num_frags];
+    for (idx, (t, &(parent, child))) in torsions.iter().zip(&endpoints).enumerate() {
+        let Ok(stamp) = u32::try_from(idx + 1) else {
+            return false;
+        };
+        let (pf, cf) = (frag_of[parent], frag_of[child]);
+        seen_frag[cf] = stamp;
+        stack.clear();
+        stack.push(cf);
+        let mut expected_atoms = 0usize;
+        while let Some(f) = stack.pop() {
+            expected_atoms = match expected_atoms.checked_add(frag_size[f]) {
+                Some(n) if n <= t.moving_atoms.len() => n,
+                _ => return false,
+            };
+            for &(nf, edge_idx) in &frag_adj[f] {
+                if edge_idx == idx {
+                    continue;
+                }
+                if nf == pf {
+                    return false;
+                }
+                if seen_frag[nf] != stamp {
+                    seen_frag[nf] = stamp;
+                    stack.push(nf);
+                }
+            }
+        }
+        if expected_atoms != t.moving_atoms.len() {
+            return false;
+        }
+        let mut prev = None;
+        for &raw in &t.moving_atoms {
+            let Some(a) = usize::try_from(raw).ok().filter(|&i| i < atoms) else {
+                return false;
+            };
+            if prev.is_some_and(|p| p >= a) || seen_frag[frag_of[a]] != stamp {
+                return false;
+            }
+            prev = Some(a);
+        }
+    }
+    true
+}
+
+/// Reconcile the sealed input evidence with the exact preflight measurement of
+/// the same two inputs and with the validated rows of the same dataset, by
+/// role. Both inputs of a task with catalog rows must have been measured at
+/// preflight; absence is never evidence and no count floor can stand in for it.
+fn check_sizes(
+    chunk: &Chunk,
+    sizes: &(InputSize, InputSize),
+    expected: &Expected<'_>,
+) -> Result<()> {
+    const MISMATCH: &str = "sealed input evidence disagrees with the dataset rows";
+    let (Some(receptor), Some(ligand)) = (&expected.preflight.0, &expected.preflight.1) else {
+        return Err("sealed task inputs were not measured at preflight".into());
+    };
+    if receptor != &sizes.0 || ligand != &sizes.1 {
+        return Err("sealed input evidence disagrees with the preflight measurement".into());
+    };
+    if chunk.molecules.len() != 2 || chunk.conformers.len() != 2 {
+        return Err(MISMATCH.into());
+    }
+    let mut receptor_source = None;
+    for (role, size) in [("receptor", &sizes.0), ("ligand", &sizes.1)] {
+        let mut rows = chunk.molecules.iter().filter(|m| m.identity.role == role);
+        let (Some(row), None) = (rows.next(), rows.next()) else {
+            return Err(MISMATCH.into());
+        };
+        let m = &row.identity;
+        let (_, frame, [_, atoms, bonds, _, subtree]) = size.parts();
+        // The measured frame is the one of this catalog row's own source.
+        if row.source_sha256.is_empty()
+            || frame != identity("fd-preview/frame", &[row.source_sha256.as_bytes()])
+        {
+            return Err(MISMATCH.into());
+        }
+        if role == "receptor" {
+            receptor_source = Some(row.source_sha256.as_str());
+        }
+        // Captured inputs come from the prepared lane, whose rows always carry
+        // the authoritative graph and a validated prepared torsion topology.
+        let graph_ok = atoms > 0
+            && m.atoms.len() == atoms
+            && m.bond_source == "authoritative-graph"
+            && m.bonds.as_deref().zip(m.torsions.as_deref()).is_some_and(
+                |(bond_list, torsion_list)| {
+                    bond_list.len() == bonds
+                        && check_prepared_torsions(atoms, bond_list, torsion_list, subtree)
+                },
+            );
+        let mut owned = chunk
+            .conformers
+            .iter()
+            .filter(|c| c.molecule_id == row.molecule_id);
+        let conformer_ok = matches!(
+            (owned.next(), owned.next()),
+            (Some(c), None) if c.atom_count as usize == atoms
+                && c.source_digest == row.source_sha256
+        );
+        if !graph_ok || !conformer_ok {
+            return Err(MISMATCH.into());
+        }
+    }
+    // Both conformers live in the receptor's frame.
+    let frame = format!("receptor-frame:{}", receptor_source.unwrap_or_default());
+    if chunk.conformers.iter().any(|c| c.frame_id != frame) {
+        return Err(MISMATCH.into());
+    }
+    Ok(())
+}
+
+/// Stage the final dataset next to `path`, replacing only an abandoned
+/// staging directory of this same run. Returns the staged manifest digest.
+pub(crate) fn stage_final(path: &Path, run_id: &str, chunk: &Chunk) -> Result<String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    publication::Staging::discard_stale(parent, run_id)?;
+    let staged = canonical::stage(path, run_id, chunk)?.persist();
+    super::reader::manifest_sha256(&staged)
+}
+
+/// Make the dataset at `path` the one committed by `commitment` (the SHA-256
+/// of its manifest) and return. An existing destination must already be that
+/// exact validated dataset; otherwise the staged copy is verified and renamed
+/// without replacement, or `rebuild` reproduces it from the sealed tasks.
+pub(crate) fn adopt_final(
+    path: &Path,
+    run_id: &str,
+    commitment: &str,
+    rebuild: impl FnOnce() -> Result<Chunk>,
+) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err("committed dataset destination is not a real directory".into());
+            }
+            if super::reader::manifest_sha256(path)? != commitment {
+                return Err(
+                    "existing dataset does not match the durable commitment; refusing to adopt it"
+                        .into(),
+                );
+            }
+            validate(path)?;
+            return Ok(());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staged: PathBuf = parent.join(publication::Staging::dir_name(run_id));
+    let usable = match fs::symlink_metadata(&staged) {
+        Ok(meta) => {
+            meta.is_dir()
+                && super::reader::manifest_sha256(&staged).is_ok_and(|d| d == commitment)
+                && validate(&staged).is_ok()
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    if usable {
+        publication::Staging::adopt(staged).publish(path)?;
+        return Ok(());
+    }
+    let chunk = rebuild()?;
+    if stage_final(path, run_id, &chunk)? != commitment {
+        publication::Staging::discard_stale(parent, run_id)?;
+        return Err("rebuilt dataset does not match the durable commitment".into());
+    }
+    publication::Staging::adopt(staged).publish(path)?;
+    Ok(())
+}
+
+/// Attempt history of one task read back from a published dataset.
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+pub(crate) struct TaskHistory {
+    pub task_id: String,
+    pub status: String,
+    pub work: Option<u64>,
+    /// `(attempt id, retry ordinal, status, spent evaluations)` in order.
+    pub attempts: Vec<(String, u64, String, Option<u64>)>,
+    /// `(pose id, attempt id)` of every retained pose.
+    pub poses: Vec<(String, String)>,
+}
+
+/// Read a published canonical dataset through the strict reader.
+#[cfg(test)]
+pub(crate) fn read_histories(path: &Path) -> Vec<TaskHistory> {
+    let chunk = canonical::read(super::reader::open(path).unwrap()).unwrap();
+    chunk
+        .tasks
+        .iter()
+        .map(|t| TaskHistory {
+            task_id: t.record.task_id.clone(),
+            status: format!("{:?}", t.record.status),
+            work: t.record.work_evaluations,
+            attempts: t
+                .record
+                .attempts
+                .iter()
+                .map(|a| {
+                    (
+                        a.attempt_id.clone(),
+                        a.retry_ordinal,
+                        format!("{:?}", a.status),
+                        a.spent_evaluations,
+                    )
+                })
+                .collect(),
+            poses: chunk
+                .poses
+                .iter()
+                .filter(|p| p.record.task_id == t.record.task_id)
+                .map(|p| (p.record.pose_id.clone(), p.record.attempt_id.clone()))
+                .collect(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fd_core::result_schema::TorsionIdentity;
+
+    fn rejected(prior: &[Option<u64>]) -> TaskRecord {
+        TaskRecord {
+            task_id: "t".into(),
+            run_id: "r".into(),
+            logical_ordinal: 0,
+            operation: Operation::Screen,
+            request_digest: "d".into(),
+            execution_identity_id: None,
+            status: TaskStatus::Rejected,
+            error_code: Some("preparation_failed".into()),
+            requested_modes: 1,
+            retained_count: 0,
+            work_evaluations: canonical_dock::attempts_work(&canonical_dock::prior_attempts(
+                "t", prior,
+            )),
+            attempts: canonical_dock::prior_attempts("t", prior),
+            rank_scopes: Vec::new(),
+        }
+    }
+
+    fn expected(attempts: Vec<Option<u64>>) -> Expected<'static> {
+        Expected {
+            id: "t",
+            ordinal: 0,
+            completed: false,
+            cancelled: false,
+            kind: "preparation",
+            modes_written: 0,
+            attempts,
+            preflight: (None, None),
+        }
+    }
+
+    #[test]
+    fn sealed_attempts_must_equal_the_journal_attempts() {
+        let chunk = Chunk::default();
+        // A rejection after a real interrupted attempt that itself proved no
+        // work keeps the interrupted attempt only.
+        let record = rejected(&[Some(5)]);
+        assert!(check_attempts(&record, &chunk, &expected(vec![Some(5), Some(0)])).is_ok());
+        assert_eq!(record.work_evaluations, Some(5));
+        for journal in [
+            vec![Some(5), None],             // unknown rejecting effort needs its own row
+            vec![Some(5), Some(7)],          // positive rejecting effort needs its own row
+            vec![Some(6), Some(0)],          // earlier effort changed
+            vec![None, Some(0)],             // unknown journal effort recorded as known
+            vec![Some(5)],                   // journal lost the rejecting attempt
+            vec![Some(5), Some(0), Some(0)], // journal has an attempt the dataset lost
+        ] {
+            assert!(check_attempts(&record, &chunk, &expected(journal)).is_err());
+        }
+        // Unknown prior effort stays unknown, and the task total with it.
+        let unknown = rejected(&[None]);
+        assert_eq!(unknown.work_evaluations, None);
+        assert!(check_attempts(&unknown, &chunk, &expected(vec![None, Some(0)])).is_ok());
+        assert!(check_attempts(&unknown, &chunk, &expected(vec![Some(0), Some(0)])).is_err());
+    }
+
+    /// Seal the rejection a screen would write for `prior` + `current` effort
+    /// and read it back against the journal those efforts form.
+    fn rejection_roundtrip(
+        kind: &'static str,
+        prior: &[Option<u64>],
+        current: Option<u64>,
+    ) -> (TaskRecord, Expected<'static>) {
+        let c = Collector::new(admitted(&[]));
+        let mut t = terminal("/r", "/l", RequestedBox::Explicit([0.0; 6]));
+        t.kind = kind;
+        t.prior_attempts = prior.to_vec();
+        t.evaluations_complete = current.is_some();
+        t.search_evaluations = current.unwrap_or(0) as usize;
+        let record = c.unresolved("run", &t).unwrap().record;
+        let mut journal = prior.to_vec();
+        journal.push(current);
+        let mut e = expected(journal);
+        e.id = "same";
+        e.kind = kind;
+        (record, e)
+    }
+
+    #[test]
+    fn rejection_after_interrupted_attempts_keeps_exact_spent_work() {
+        let chunk = Chunk::default();
+        let ok = |kind, prior: &[Option<u64>], current, rows: usize, work: Option<u64>| {
+            let (r, e) = rejection_roundtrip(kind, prior, current);
+            assert_eq!(r.status, TaskStatus::Rejected);
+            assert_eq!(r.attempts.len(), rows, "{prior:?}+{current:?}");
+            assert_eq!(r.work_evaluations, work, "{prior:?}+{current:?}");
+            assert!(
+                check_attempts(&r, &chunk, &e).is_ok(),
+                "{prior:?}+{current:?}"
+            );
+            (r, e)
+        };
+        for kind in ["preparation", "admission"] {
+            // No prior attempt: task-level work only, as before.
+            ok(kind, &[], None, 0, None);
+            ok(kind, &[], Some(0), 0, Some(0));
+            ok(kind, &[], Some(9), 0, Some(9));
+            // Prior attempts: proven zero is omitted; anything else is a row.
+            ok(kind, &[Some(5)], Some(0), 1, Some(5));
+            let (r, _) = ok(kind, &[Some(5)], None, 2, None);
+            assert_eq!(r.attempts[1].status, AttemptStatus::Failed);
+            assert_eq!(r.attempts[1].retry_ordinal, 1);
+            assert_eq!(r.attempts[1].attempt_id, rs::attempt_id("same", 1));
+            assert_eq!(r.attempts[1].execution_identity_id, None);
+            ok(kind, &[Some(5)], Some(7), 2, Some(12));
+            // Unknown earlier effort absorbs the sum, even with a known row.
+            ok(kind, &[None], Some(7), 2, None);
+            ok(kind, &[Some(2), Some(3)], Some(4), 3, Some(9));
+            // A checked-sum overflow is unknown, never wrapped or saturated.
+            ok(kind, &[Some(u64::MAX)], Some(1), 2, None);
+        }
+        // Corruption is rejected by readback: attempt count, id and effort.
+        let (r, e) = rejection_roundtrip("admission", &[Some(5)], Some(7));
+        let bad = |f: &dyn Fn(&mut TaskRecord)| {
+            let mut r = r.clone();
+            f(&mut r);
+            check_attempts(&r, &chunk, &e).is_err()
+        };
+        assert!(bad(&|r| {
+            r.attempts.pop();
+        }));
+        assert!(bad(
+            &|r| r.attempts[1].attempt_id = rs::attempt_id("same", 7)
+        ));
+        assert!(bad(&|r| r.attempts[1].spent_evaluations = Some(8)));
+        assert!(bad(&|r| r.attempts[1].spent_evaluations = None));
+        assert!(bad(&|r| r.attempts[0].spent_evaluations = Some(4)));
+        assert!(bad(&|r| r.attempts[1].status = AttemptStatus::Succeeded));
+        assert!(bad(&|r| r.work_evaluations = Some(5)));
+        assert!(bad(&|r| r.work_evaluations = None));
+        // A rejection never executed: no task or attempt execution identity.
+        assert!(bad(
+            &|r| r.execution_identity_id = Some("sha256:exec".into())
+        ));
+        assert!(bad(
+            &|r| r.attempts[0].execution_identity_id = Some("sha256:exec".into())
+        ));
+        assert!(bad(
+            &|r| r.attempts[1].execution_identity_id = Some("sha256:exec".into())
+        ));
+        let (r_task, e_task) = rejection_roundtrip("preparation", &[], Some(0));
+        let mut fabricated = r_task;
+        fabricated.execution_identity_id = Some("sha256:exec".into());
+        assert!(check_attempts(&fabricated, &chunk, &e_task).is_err());
+        // A dropped zero-effort journal tail still reads back as known work.
+        let (r0, e0) = rejection_roundtrip("admission", &[Some(5)], Some(0));
+        let mut extra = r0.clone();
+        extra.attempts.push(r.attempts[1].clone());
+        assert!(check_attempts(&extra, &chunk, &e0).is_err());
+    }
+
+    fn sealed(
+        status: TaskStatus,
+        attempts: &[(AttemptStatus, Option<u64>)],
+        work: Option<u64>,
+    ) -> TaskRecord {
+        let mut r = rejected(&[]);
+        r.status = status;
+        r.work_evaluations = work;
+        r.attempts = attempts
+            .iter()
+            .enumerate()
+            .map(|(i, (status, spent))| AttemptRecord {
+                attempt_id: rs::attempt_id("t", i as u64),
+                retry_ordinal: i as u64,
+                status: *status,
+                spent_evaluations: *spent,
+                execution_identity_id: None,
+            })
+            .collect();
+        r
+    }
+
+    #[test]
+    fn terminal_status_and_final_effort_are_bound_to_the_journal_kind() {
+        use AttemptStatus::{Cancelled as AC, Failed, Succeeded};
+        let chunk = Chunk::default();
+        let check = |r: &TaskRecord, kind: &'static str, cancelled: bool, j: Vec<Option<u64>>| {
+            let mut e = expected(j);
+            e.kind = kind;
+            e.cancelled = cancelled;
+            check_attempts(r, &chunk, &e).is_ok()
+        };
+        // Valid terminals, with a known final effort and an unknown one.
+        let failed = sealed(TaskStatus::ExecutionFailed, &[(Failed, Some(3))], Some(3));
+        assert!(check(&failed, "search", false, vec![Some(3)]));
+        let unknown = sealed(TaskStatus::ExecutionFailed, &[(Failed, None)], None);
+        assert!(check(&unknown, "write", false, vec![None]));
+        let cancel = sealed(TaskStatus::Cancelled, &[(AC, Some(0))], Some(0));
+        assert!(check(&cancel, "search", true, vec![Some(0)]));
+        let mut nvp = sealed(TaskStatus::NoValidPose, &[(Succeeded, Some(9))], Some(9));
+        nvp.execution_identity_id =
+            Some(canonical_dock::execution_identity("cpu", None, "pcg64-host-v1").unwrap());
+        nvp.attempts[0].execution_identity_id = nvp.execution_identity_id.clone();
+        assert!(check(&nvp, "no_valid_pose", false, vec![Some(9)]));
+        // A rejection with no sealed attempt keeps truthful work only.
+        let none = sealed(TaskStatus::Rejected, &[], None);
+        assert!(check(&none, "admission", false, vec![None]));
+        let zero = sealed(TaskStatus::Rejected, &[], Some(0));
+        assert!(check(&zero, "preparation", false, vec![Some(0)]));
+        assert!(!check(&zero, "admission", false, vec![None]));
+        assert!(!check(&none, "admission", false, vec![Some(0)]));
+        assert!(!check(&zero, "admission", false, vec![Some(4)]));
+        assert!(!check(
+            &sealed(TaskStatus::Rejected, &[], Some(4)),
+            "admission",
+            false,
+            vec![None]
+        ));
+        // Unknown final effort must not become zero or any known value.
+        let forged = sealed(TaskStatus::ExecutionFailed, &[(Failed, Some(0))], Some(0));
+        assert!(!check(&forged, "write", false, vec![None]));
+        // Known effort must not become unknown.
+        assert!(!check(&unknown, "write", false, vec![Some(0)]));
+        // Swapped or unsupported status for the journal's failure kind.
+        let as_rejected = sealed(TaskStatus::Rejected, &[], Some(3));
+        assert!(!check(&as_rejected, "search", false, vec![Some(3)]));
+        let as_failed = sealed(TaskStatus::ExecutionFailed, &[(Failed, None)], None);
+        assert!(!check(&as_failed, "preparation", false, vec![None]));
+        assert!(!check(&failed, "search", true, vec![Some(3)]));
+        assert!(!check(&failed, "mystery", false, vec![Some(3)]));
+        // Wrong final attempt status.
+        let wrong = sealed(
+            TaskStatus::ExecutionFailed,
+            &[(Succeeded, Some(3))],
+            Some(3),
+        );
+        assert!(!check(&wrong, "search", false, vec![Some(3)]));
+        // Wrong task total.
+        let total = sealed(
+            TaskStatus::ExecutionFailed,
+            &[(Failed, Some(2)), (Failed, Some(3))],
+            Some(4),
+        );
+        assert!(!check(&total, "search", false, vec![Some(2), Some(3)]));
+    }
 
     #[test]
     fn actual_capacity_is_all_or_nothing() {
@@ -559,7 +1507,7 @@ mod tests {
             let run = prep.search(&grid, None, grid.charge).unwrap();
             let evals = run.total_evaluations();
             let mut spend = RefinementSpend::default();
-            let res = super::screen::with_task(&preview, id, ordinal, || {
+            let res = super::screen::with_task(&preview, id, ordinal, &[], || {
                 prep.finish_nodes_with_refinement_spend(
                     grid.nodes(),
                     run,
@@ -626,6 +1574,7 @@ mod tests {
                     search_evaluations: *search_ev,
                     direct_evaluations: *direct_ev,
                     evaluations_complete: true,
+                    prior_attempts: Vec::new(),
                     receptor_path: &rec_str,
                     ligand_path: lig_s,
                     requested_box: RequestedBox::Json(&box_str),
@@ -865,7 +1814,7 @@ mod tests {
             let run = prep.search(&grid, None, grid.charge).unwrap();
             let evals = run.total_evaluations();
             let mut spend = RefinementSpend::default();
-            super::screen::with_task(&preview, "same-task", 0, || {
+            super::screen::with_task(&preview, "same-task", 0, &[], || {
                 prep.finish_nodes_with_refinement_spend(
                     grid.nodes(),
                     run,
@@ -890,6 +1839,7 @@ mod tests {
                 search_evaluations: evals,
                 direct_evaluations: spend.direct_evaluations,
                 evaluations_complete: true,
+                prior_attempts: Vec::new(),
                 receptor_path: &rec_s,
                 ligand_path: &lig_s,
                 requested_box: RequestedBox::Json(&box_s),
@@ -955,6 +1905,7 @@ mod tests {
             search_evaluations: 0,
             direct_evaluations: 0,
             evaluations_complete: false,
+            prior_attempts: Vec::new(),
             receptor_path: receptor,
             ligand_path: ligand,
             requested_box,
@@ -964,10 +1915,20 @@ mod tests {
         }
     }
 
+    fn measured(digest: &str, atoms: usize, bonds: usize, subtree: usize) -> InputSize {
+        InputSize::from_parts(
+            digest.to_owned(),
+            identity("fd-preview/frame", &[digest.as_bytes()]),
+            [atoms * 64, atoms, bonds, bonds + 1, subtree],
+        )
+    }
+
     fn admitted(boxes: &[(&str, &str)]) -> Admitted {
         let mut a = Admitted::default();
-        a.prepared.insert("/r".into(), Some("sha256:rec".into()));
-        a.prepared.insert("/l".into(), Some("sha256:lig".into()));
+        a.prepared
+            .insert("/r".into(), Some(measured("sha256:rec", 40, 3, 2)));
+        a.prepared
+            .insert("/l".into(), Some(measured("sha256:lig", 12, 1, 0)));
         for (path, id) in boxes {
             a.boxes.insert((*path).into(), Some((*id).into()));
         }
@@ -999,7 +1960,7 @@ mod tests {
     fn unresolved_digest_binds_verified_identities_never_paths() {
         let mut a = admitted(&[("/b1", "sha256:b1")]);
         a.prepared
-            .insert("/moved/r".into(), Some("sha256:rec".into()));
+            .insert("/moved/r".into(), Some(measured("sha256:rec", 40, 3, 2)));
         a.boxes.insert("/moved/b".into(), Some("sha256:b1".into()));
         let c = Collector::new(a);
         let here = c.unresolved_request_digest(&terminal("/r", "/l", RequestedBox::Json("/b1")));
@@ -1018,5 +1979,675 @@ mod tests {
             box_identity([0.0, 0.0, 0.0, 1.0, 1.0, 2.0])
         );
         assert!(json_box_identity("/nonexistent/box.json").is_none());
+    }
+
+    fn atom() -> fd_core::result_schema::AtomIdentity {
+        fd_core::result_schema::AtomIdentity {
+            element: "C".into(),
+            atom_name: None,
+            serial: None,
+            formal_charge: None,
+            partial_charge: Some(0.0),
+            raw_type: "C".into(),
+            isotope: None,
+            h_state: "explicit".into(),
+        }
+    }
+
+    /// Molecule row of `role` with `atoms` atoms, `bonds` known bonds (`None`
+    /// is an unknown graph) and one torsion moving `subtree` atoms.
+    fn molecule(
+        role: &str,
+        source: &str,
+        atoms: usize,
+        bonds: Option<usize>,
+        subtree: usize,
+    ) -> MoleculeRow {
+        use fd_core::result_schema::{BondIdentity, MoleculeIdentity, TorsionIdentity};
+        let bonds = bonds.map(|n| {
+            let rigid: Vec<_> = (0..atoms as u64)
+                .filter(|&i| i == 0 || i > subtree as u64)
+                .collect();
+            // The moving component connects to the rigid graph only at 0--1.
+            let moving = (subtree > 0)
+                .then_some((0, 1))
+                .into_iter()
+                .chain((2..=subtree as u64).map(|i| (1, i)));
+            let rigid_edges = rigid
+                .iter()
+                .enumerate()
+                .flat_map(|(i, &a)| rigid[i + 1..].iter().map(move |&b| (a, b)));
+            moving
+                .chain(rigid_edges)
+                .take(n)
+                .map(|(a, b)| BondIdentity {
+                    atom_a: a,
+                    atom_b: b,
+                    order: "single".into(),
+                    stereo: None,
+                })
+                .collect()
+        });
+        let torsions = Some(if subtree == 0 {
+            Vec::new()
+        } else {
+            vec![TorsionIdentity {
+                parent_atom: 0,
+                child_atom: 1,
+                moving_atoms: (1..=subtree as u64).collect(),
+            }]
+        });
+        MoleculeRow::new(
+            MoleculeIdentity {
+                role: role.into(),
+                prepared_schema: "fdmol-v1".into(),
+                chemical_state_id: format!("state-{role}-{atoms}"),
+                net_charge: None,
+                hydrogen_policy: "explicit".into(),
+                bond_source: if bonds.is_some() {
+                    "authoritative-graph"
+                } else {
+                    "unknown"
+                }
+                .into(),
+                atoms: vec![atom(); atoms],
+                bonds,
+                torsions,
+            },
+            source,
+            "test",
+        )
+        .unwrap()
+    }
+
+    fn pair_chunk(rec: (usize, Option<usize>, usize), lig: (usize, Option<usize>, usize)) -> Chunk {
+        pair_chunk_from(("sha256:rec", "sha256:lig"), rec, lig)
+    }
+
+    /// Rows whose catalog sources are `sources` and whose conformers sit in
+    /// the receptor frame, as the writer builds them.
+    fn pair_chunk_from(
+        sources: (&str, &str),
+        rec: (usize, Option<usize>, usize),
+        lig: (usize, Option<usize>, usize),
+    ) -> Chunk {
+        let molecules = vec![
+            molecule("receptor", sources.0, rec.0, rec.1, rec.2),
+            molecule("ligand", sources.1, lig.0, lig.1, lig.2),
+        ];
+        let frame = format!("receptor-frame:{}", sources.0);
+        let conformers = molecules
+            .iter()
+            .map(|m| {
+                ConformerRow::new(
+                    &m.molecule_id,
+                    &frame,
+                    vec![0.0; 3 * m.identity.atoms.len()],
+                    &m.source_sha256,
+                )
+                .unwrap()
+            })
+            .collect();
+        Chunk {
+            molecules,
+            conformers,
+            ..Chunk::default()
+        }
+    }
+
+    fn captured_expected(pre: &(InputSize, InputSize)) -> Expected<'static> {
+        let mut e = expected(vec![Some(1)]);
+        e.completed = true;
+        e.preflight = (Some(pre.0.clone()), Some(pre.1.clone()));
+        e
+    }
+
+    fn with_count(size: &InputSize, index: usize, value: usize) -> InputSize {
+        let (digest, frame, mut counts) = size.parts();
+        counts[index] = value;
+        InputSize::from_parts(digest.to_owned(), frame.to_owned(), counts)
+    }
+
+    #[test]
+    fn sealed_sizes_must_equal_the_preflight_measurement_by_role() {
+        let rec = measured("sha256:rec", 5, 4, 2);
+        let lig = measured("sha256:lig", 3, 2, 1);
+        let pre = (rec.clone(), lig.clone());
+        let chunk = pair_chunk((5, Some(4), 2), (3, Some(2), 1));
+        let e = captured_expected(&pre);
+        check_sizes(&chunk, &pre, &e).unwrap();
+
+        // Any forged field of either role differs from the measurement.
+        for index in 0..5 {
+            let (_, _, counts) = rec.parts();
+            for forged in [
+                (with_count(&rec, index, counts[index] + 1), lig.clone()),
+                (rec.clone(), with_count(&lig, index, 0)),
+            ] {
+                assert!(check_sizes(&chunk, &forged, &e).is_err(), "count {index}");
+            }
+        }
+        let (digest, frame, counts) = rec.parts();
+        let other_digest = InputSize::from_parts("sha256:x".into(), frame.into(), counts);
+        let other_frame = InputSize::from_parts(digest.into(), "frame:x".into(), counts);
+        for forged in [other_digest, other_frame] {
+            assert!(check_sizes(&chunk, &(forged, lig.clone()), &e).is_err());
+        }
+
+        // A measurement that agrees with a forged seal but not the rows.
+        for rows in [
+            pair_chunk((6, Some(4), 2), (3, Some(2), 1)),
+            pair_chunk((5, Some(5), 2), (3, Some(2), 1)),
+            pair_chunk((5, Some(4), 3), (3, Some(2), 1)),
+            pair_chunk((5, Some(4), 2), (3, Some(2), 0)),
+        ] {
+            assert!(check_sizes(&rows, &pre, &e).is_err());
+        }
+        let mut rows = pair_chunk((5, Some(4), 2), (3, Some(2), 1));
+        rows.conformers[1].atom_count = 4;
+        assert!(check_sizes(&rows, &pre, &e).is_err());
+        rows.conformers.pop();
+        assert!(check_sizes(&rows, &pre, &e).is_err());
+    }
+
+    #[test]
+    fn same_count_foreign_sources_and_frames_are_rejected() {
+        let rec = measured("sha256:rec", 5, 4, 2);
+        let lig = measured("sha256:lig", 3, 2, 1);
+        let pre = (rec, lig);
+        let e = captured_expected(&pre);
+        let (r, l) = ((5, Some(4), 2), (3, Some(2), 1));
+        check_sizes(&pair_chunk(r, l), &pre, &e).unwrap();
+        // A self-consistent row set of the same counts from foreign sources.
+        for sources in [
+            ("sha256:foreign", "sha256:lig"),
+            ("sha256:rec", "sha256:foreign"),
+        ] {
+            assert!(check_sizes(&pair_chunk_from(sources, r, l), &pre, &e).is_err());
+        }
+        // Conformer provenance and frame bindings.
+        let mut rows = pair_chunk(r, l);
+        rows.conformers[1].source_digest = "sha256:rec".into();
+        assert!(check_sizes(&rows, &pre, &e).is_err());
+        for index in 0..2 {
+            let mut rows = pair_chunk(r, l);
+            let c = &rows.conformers[index];
+            rows.conformers[index] = ConformerRow::new(
+                &c.molecule_id,
+                "receptor-frame:sha256:foreign",
+                c.coordinates_xyz.clone(),
+                &c.source_digest,
+            )
+            .unwrap();
+            assert!(check_sizes(&rows, &pre, &e).is_err(), "frame {index}");
+        }
+    }
+
+    #[test]
+    fn unknown_graphs_and_equal_sized_graphs_are_valid_but_role_swaps_are_not() {
+        // Equal atom counts never make the roles interchangeable.
+        let rec = measured("sha256:rec", 4, 4, 1);
+        let lig = measured("sha256:lig", 4, 2, 1);
+        let pre = (rec.clone(), lig.clone());
+        let chunk = pair_chunk((4, Some(4), 1), (4, Some(2), 1));
+        check_sizes(&chunk, &pre, &captured_expected(&pre)).unwrap();
+        // Honest equal counts with different graphs.
+        let same = (measured("sha256:a", 4, 2, 1), measured("sha256:b", 4, 2, 1));
+        check_sizes(
+            &pair_chunk_from(("sha256:a", "sha256:b"), (4, Some(2), 1), (4, Some(2), 1)),
+            &same,
+            &captured_expected(&same),
+        )
+        .unwrap();
+        // Swapped roles fail both against the preflight and the rows.
+        let swapped = (lig.clone(), rec.clone());
+        assert!(check_sizes(&chunk, &swapped, &captured_expected(&pre)).is_err());
+        assert!(check_sizes(&chunk, &swapped, &captured_expected(&swapped)).is_err());
+        assert!(check_sizes(&chunk, &swapped, &captured_expected(&swapped)).is_err());
+    }
+
+    #[test]
+    fn captured_rows_need_the_authoritative_bond_and_torsion_catalog() {
+        let rec = measured("sha256:rec", 4, 4, 1);
+        let lig = measured("sha256:lig", 4, 2, 0);
+        let pre = (rec, lig);
+        let e = captured_expected(&pre);
+        let good = || pair_chunk((4, Some(4), 1), (4, Some(2), 0));
+        check_sizes(&good(), &pre, &e).unwrap();
+        // An honest torsion-free ligand has exactly empty torsions.
+        let mut rows = good();
+        rows.molecules[1].identity.torsions = Some(Vec::new());
+        check_sizes(&rows, &pre, &e).unwrap();
+
+        // Erased or changed catalogs of either role are not evidence.
+        type Mutation = (&'static str, fn(&mut MoleculeRow));
+        let mutations: [Mutation; 6] = [
+            ("bonds erased", |m| m.identity.bonds = None),
+            ("torsions erased", |m| m.identity.torsions = None),
+            ("unknown source", |m| {
+                m.identity.bond_source = "unknown".into()
+            }),
+            ("foreign source", |m| m.identity.bond_source = "test".into()),
+            ("bond dropped", |m| {
+                m.identity.bonds.as_mut().unwrap().pop();
+            }),
+            ("torsion changed", |m| {
+                m.identity.torsions.as_mut().unwrap().clear()
+            }),
+        ];
+        for (name, mutate) in mutations {
+            for index in 0..2 {
+                let mut rows = good();
+                mutate(&mut rows.molecules[index]);
+                let ligand_empty = index == 1 && name == "torsion changed";
+                // A ligand measured with subtree 0 stays honest when emptied.
+                if ligand_empty {
+                    continue;
+                }
+                assert!(check_sizes(&rows, &pre, &e).is_err(), "{name} role {index}");
+            }
+        }
+        // A torsion list summing past the measured subtree total is rejected.
+        let mut rows = good();
+        let t = rows.molecules[0].identity.torsions.as_mut().unwrap();
+        t[0].moving_atoms = vec![0];
+        t.push(t[0].clone());
+        assert!(check_sizes(&rows, &pre, &e).is_err());
+
+        // Torsions must be real prepared branches: a zero-member torsion can
+        // not hide beside the true one, nor swap the child for the parent.
+        type Torsions = fn(&mut Vec<TorsionIdentity>);
+        let bad: [(&str, Torsions); 4] = [
+            ("empty extra torsion", |t| {
+                t.push(TorsionIdentity {
+                    parent_atom: 0,
+                    child_atom: 2,
+                    moving_atoms: Vec::new(),
+                })
+            }),
+            ("child missing", |t| t[0].moving_atoms = vec![2]),
+            ("parent moves", |t| t[0].moving_atoms = vec![0]),
+            ("empty only", |t| t[0].moving_atoms.clear()),
+        ];
+        for (name, mutate) in bad {
+            let mut rows = good();
+            mutate(rows.molecules[0].identity.torsions.as_mut().unwrap());
+            assert!(check_sizes(&rows, &pre, &e).is_err(), "{name}");
+        }
+        // A zero-subtree ligand with a degenerate torsion is not Some(empty).
+        let mut rows = good();
+        rows.molecules[1].identity.torsions = Some(vec![TorsionIdentity {
+            parent_atom: 0,
+            child_atom: 1,
+            moving_atoms: Vec::new(),
+        }]);
+        assert!(check_sizes(&rows, &pre, &e).is_err());
+    }
+
+    #[test]
+    fn prepared_topology_checks_nested_components_without_rescanning_rigid_atoms() {
+        let bond = |a, b| rs::BondIdentity {
+            atom_a: a,
+            atom_b: b,
+            order: "single".into(),
+            stereo: None,
+        };
+        let joint = |parent, child, moving| TorsionIdentity {
+            parent_atom: parent,
+            child_atom: child,
+            moving_atoms: moving,
+        };
+        let bonds = vec![bond(0, 1), bond(1, 2), bond(2, 3), bond(1, 4)];
+        let good = vec![joint(0, 1, vec![1, 2, 3, 4]), joint(1, 2, vec![2, 3])];
+        assert!(check_prepared_torsions(5, &bonds, &good, 6));
+        let mut reversed = good.clone();
+        reversed.reverse();
+        assert!(!check_prepared_torsions(5, &bonds, &reversed, 6));
+        let mut wrong = good.clone();
+        wrong[1].moving_atoms = vec![2, 4]; // Same count, wrong connected component.
+        assert!(!check_prepared_torsions(5, &bonds, &wrong, 6));
+        let mut cycle = bonds;
+        cycle.push(bond(0, 3));
+        assert!(!check_prepared_torsions(5, &cycle, &good, 6));
+
+        // Many tiny child components on one large rigid component: only one
+        // rigid-graph pass is needed, with 256 moving members in total.
+        let rigid = 20_000u64;
+        let leaves = 256u64;
+        let bonds: Vec<_> = (1..rigid)
+            .map(|a| bond(a - 1, a))
+            .chain((rigid..rigid + leaves).map(|a| bond(0, a)))
+            .collect();
+        let torsions: Vec<_> = (rigid..rigid + leaves)
+            .map(|a| joint(0, a, vec![a]))
+            .collect();
+        assert!(check_prepared_torsions(
+            (rigid + leaves) as usize,
+            &bonds,
+            &torsions,
+            leaves as usize,
+        ));
+    }
+
+    #[test]
+    fn captured_tasks_need_both_measured_preflight_inputs() {
+        let rec = measured("sha256:rec", 5, 4, 2);
+        let lig = measured("sha256:lig", 3, 2, 1);
+        let pre = (rec.clone(), lig.clone());
+        let chunk = pair_chunk((5, Some(4), 2), (3, Some(2), 1));
+        for absent in [
+            (None, None),
+            (Some(rec.clone()), None),
+            (None, Some(lig.clone())),
+        ] {
+            let mut e = captured_expected(&pre);
+            e.preflight = absent;
+            assert!(check_sizes(&chunk, &pre, &e).is_err());
+        }
+    }
+
+    #[test]
+    fn finalized_inputs_must_be_the_measured_preflight_inputs() {
+        let c = Collector::new(admitted(&[]));
+        let t = terminal("/r", "/l", RequestedBox::Explicit([0.0; 6]));
+        let rec = measured("sha256:rec", 40, 3, 2);
+        let lig = measured("sha256:lig", 12, 1, 0);
+        c.bind_preflight(&t, &(rec.clone(), lig.clone())).unwrap();
+        // Swapped roles, a changed byte count or an unmeasured path all fail.
+        assert!(c.bind_preflight(&t, &(lig.clone(), rec.clone())).is_err());
+        assert!(c
+            .bind_preflight(&t, &(with_count(&rec, 0, 1), lig.clone()))
+            .is_err());
+        let t = terminal("/r", "/unmeasured", RequestedBox::Explicit([0.0; 6]));
+        assert!(c.bind_preflight(&t, &(rec, lig)).is_err());
+    }
+
+    fn real_sealed_task(
+        poses: usize,
+        prior: &[Option<u64>],
+    ) -> (Scratch, Expected<'static>, (InputSize, InputSize)) {
+        use super::canonical_dock::tests::{load_fixture_pair, run_record};
+        let kind = if poses > 0 { "" } else { "no_valid_pose" };
+        let scratch = Scratch::new(&format!("real-readback-{poses}"));
+        let ((rec, rec_ver), (lig, lig_ver)) = load_fixture_pair();
+        let sizes = (
+            loaded_size((&rec.molecule, &rec.manifest_bytes, &rec_ver)).unwrap(),
+            loaded_size((&lig.molecule, &lig.manifest_bytes, &lig_ver)).unwrap(),
+        );
+        let mut admitted = Admitted::default();
+        admitted.prepared.insert("/r".into(), Some(sizes.0.clone()));
+        admitted.prepared.insert("/l".into(), Some(sizes.1.clone()));
+        let run = run_record(7, lig.molecule.atoms.len(), poses);
+        let mut collector = Collector::new(admitted);
+        collector.make_durable();
+        collector
+            .capture(
+                "run",
+                "task",
+                0,
+                prior,
+                &run,
+                "vina",
+                (&rec.molecule, &rec.manifest_bytes, &rec_ver),
+                (&lig.molecule, &lig.manifest_bytes, &lig_ver),
+            )
+            .unwrap();
+        let mut t = terminal("/r", "/l", RequestedBox::Explicit([0.0; 6]));
+        t.id = "task";
+        t.completed = poses > 0;
+        t.kind = kind;
+        t.prior_attempts = prior.to_vec();
+        let sealed_sizes = collector
+            .seal_task("run", &scratch.0, &t)
+            .unwrap()
+            .expect("captured task carries measured sizes");
+        let mut e = captured_expected(&sizes);
+        e.id = "task";
+        e.completed = poses > 0;
+        e.kind = kind;
+        e.modes_written = poses;
+        e.attempts = prior.iter().copied().chain([Some(107)]).collect();
+        assert_eq!(sealed_sizes, sizes);
+        read_task(&scratch.0, "run", &e, Some(sealed_sizes)).unwrap();
+        (scratch, e, sizes)
+    }
+
+    fn read_sealed(dir: &Path) -> Chunk {
+        canonical::read(reader::open(&dir.join(TASK_DATASET_DIR)).unwrap()).unwrap()
+    }
+
+    /// Write a fresh dataset with content IDs and file digests intact, and
+    /// prove the rejection belongs to journal reconciliation after decoding.
+    fn assert_sealed_rejection(
+        chunk: &Chunk,
+        expected: &Expected<'_>,
+        sizes: &(InputSize, InputSize),
+        message: &str,
+    ) {
+        let scratch = Scratch::new("forged-seal");
+        let dataset = scratch.0.join(TASK_DATASET_DIR);
+        canonical::write(&dataset, "run", chunk).unwrap();
+        assert_eq!(
+            reader::manifest_sha256(&dataset).unwrap(),
+            sha256_hex(&fs::read(dataset.join("manifest.json")).unwrap())
+        );
+        // The strict generic reader checks identities, FKs and file digests.
+        read_sealed(&scratch.0);
+        let error = read_task(&scratch.0, "run", expected, Some(sizes.clone()))
+            .err()
+            .expect("schema-valid forgery must fail journal reconciliation");
+        assert_eq!(error.to_string(), message);
+    }
+
+    /// Refresh the content identities affected by a catalog forgery, including
+    /// pose references, so generic integrity checks cannot mask the regression.
+    fn reidentify_ligand(chunk: &mut Chunk) {
+        let row = chunk
+            .molecules
+            .iter_mut()
+            .find(|m| m.identity.role == "ligand")
+            .unwrap();
+        let old_molecule = row.molecule_id.clone();
+        row.molecule_id = rs::molecule_id(&row.identity).unwrap();
+        assert_ne!(old_molecule, row.molecule_id);
+        for c in &mut chunk.conformers {
+            if c.molecule_id != old_molecule {
+                continue;
+            }
+            c.molecule_id = row.molecule_id.clone();
+            let old_conformer = c.conformer_id.clone();
+            c.conformer_id = rs::conformer_id(
+                &c.molecule_id,
+                &c.frame_id,
+                c.atom_count,
+                &c.coordinates_xyz,
+            )
+            .unwrap();
+            for p in &mut chunk.poses {
+                if p.record.ligand_conformer_id == old_conformer {
+                    p.record.ligand_conformer_id = c.conformer_id.clone();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sealed_real_fixture_rejects_nonbonded_axis_and_same_count_wrong_component() {
+        for poses in [2, 0] {
+            let (original, e, sizes) = real_sealed_task(poses, &[]);
+            for wrong_axis in [true, false] {
+                let mut forged = read_sealed(&original.0);
+                let ligand = forged
+                    .molecules
+                    .iter_mut()
+                    .find(|m| m.identity.role == "ligand")
+                    .unwrap();
+                let index = |serial| {
+                    ligand
+                        .identity
+                        .atoms
+                        .iter()
+                        .position(|a| a.serial == Some(serial))
+                        .unwrap() as u64
+                };
+                let (parent, child, nonbonded, outside) = (index(1), index(7), index(2), index(6));
+                let t = &mut ligand.identity.torsions.as_mut().unwrap()[0];
+                assert_eq!((t.parent_atom, t.child_atom), (parent, child));
+                let moving = t.moving_atoms.clone();
+                if wrong_axis {
+                    assert!(!ligand
+                        .identity
+                        .bonds
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .any(|b| (b.atom_a == nonbonded && b.atom_b == child)
+                            || (b.atom_a == child && b.atom_b == nonbonded)));
+                    // Serial 1 -> 2, keeping child 7 and its exact moving list.
+                    t.parent_atom = nonbonded;
+                    assert_eq!(t.moving_atoms, moving);
+                } else {
+                    assert!(!moving.contains(&outside));
+                    *t.moving_atoms.last_mut().unwrap() = outside;
+                    t.moving_atoms.sort_unstable();
+                    assert_ne!(t.moving_atoms, moving);
+                }
+                assert_eq!(t.child_atom, child);
+                assert_eq!(t.moving_atoms.len(), moving.len());
+                assert!(t.moving_atoms.contains(&child));
+                reidentify_ligand(&mut forged);
+                assert_sealed_rejection(
+                    &forged,
+                    &e,
+                    &sizes,
+                    "sealed input evidence disagrees with the dataset rows",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sealed_real_fixture_rejects_execution_on_every_prior_interrupted_attempt() {
+        let fake = rs::execution_identity(&rs::ObservedExecution {
+            backend: "cpu".into(),
+            device_name: None,
+            driver_version: None,
+            kernel_digest: None,
+            binary_version: env!("CARGO_PKG_VERSION").into(),
+            observed_precision: rs::Precision::Fp64,
+            rng_policy: "fabricated-policy".into(),
+        })
+        .unwrap();
+        let prior = [Some(5), None, Some(0)];
+        for poses in [2, 0] {
+            let (original, e, sizes) = real_sealed_task(poses, &prior);
+            let honest = read_sealed(&original.0);
+            let task = &honest.tasks[0].record;
+            let observed =
+                canonical_dock::execution_identity("cpu", None, "pcg64-host-v1").unwrap();
+            assert_eq!(
+                task.execution_identity_id.as_deref(),
+                Some(observed.as_str())
+            );
+            assert_eq!(
+                task.attempts.last().unwrap().execution_identity_id,
+                task.execution_identity_id
+            );
+            assert_eq!(task.work_evaluations, None); // Unknown prior work stays unknown.
+            assert_ne!(observed, fake);
+            for (index, spent) in prior.iter().enumerate() {
+                assert!(task.attempts[index].execution_identity_id.is_none());
+                assert_eq!(&task.attempts[index].spent_evaluations, spent);
+                let mut forged = read_sealed(&original.0);
+                forged.tasks[0].record.attempts[index].execution_identity_id = Some(fake.clone());
+                assert_sealed_rejection(
+                    &forged,
+                    &e,
+                    &sizes,
+                    "sealed task attempts disagree with the journal",
+                );
+            }
+            // Even a matching task/final pair must be the writer's identity.
+            for (task_fake, final_fake) in [(true, false), (false, true), (true, true)] {
+                let mut forged = read_sealed(&original.0);
+                let record = &mut forged.tasks[0].record;
+                if task_fake {
+                    record.execution_identity_id = Some(fake.clone());
+                }
+                if final_fake {
+                    record.attempts.last_mut().unwrap().execution_identity_id = Some(fake.clone());
+                }
+                assert_sealed_rejection(
+                    &forged,
+                    &e,
+                    &sizes,
+                    "sealed task attempts disagree with the journal",
+                );
+            }
+        }
+    }
+
+    /// Capture, seal and read back a real 3ptb run through the production
+    /// helpers, then forge the sealed catalog: honest rows pass, any erased or
+    /// swapped graph or torsion evidence fails the same readback gate.
+    #[test]
+    fn real_fixture_captured_tasks_seal_read_back_and_reject_forged_catalogs() {
+        for poses in [2, 0] {
+            let (scratch, e, sizes) = real_sealed_task(poses, &[]);
+            let adopted = read_task(&scratch.0, "run", &e, Some(sizes.clone())).unwrap();
+            let chunk = adopted.chunk;
+            assert_eq!(chunk.poses.len(), poses);
+            for row in &chunk.molecules {
+                // The real prepared lane records the full catalog.
+                assert_eq!(row.identity.bond_source, "authoritative-graph");
+            }
+            check_sizes(&chunk, &sizes, &e).unwrap();
+            let reload = || {
+                canonical::read(reader::open(&scratch.0.join(TASK_DATASET_DIR)).unwrap()).unwrap()
+            };
+
+            type Forge = (&'static str, fn(&mut MoleculeRow));
+            let forges: [Forge; 4] = [
+                ("bonds erased", |m| m.identity.bonds = None),
+                ("torsions erased", |m| m.identity.torsions = None),
+                ("source unknown", |m| {
+                    m.identity.bond_source = "unknown".into()
+                }),
+                ("bond dropped", |m| {
+                    m.identity.bonds.as_mut().unwrap().pop();
+                }),
+            ];
+            for (name, forge) in forges {
+                for role in ["receptor", "ligand"] {
+                    let mut forged = reload();
+                    let row = forged
+                        .molecules
+                        .iter_mut()
+                        .find(|m| m.identity.role == role)
+                        .unwrap();
+                    forge(row);
+                    assert!(
+                        check_sizes(&forged, &sizes, &e).is_err(),
+                        "{name} {role} poses={poses}"
+                    );
+                }
+            }
+            // A torsion of the real ligand losing its moving subtree is caught.
+            let mut forged = reload();
+            let ligand = forged
+                .molecules
+                .iter_mut()
+                .find(|m| m.identity.role == "ligand")
+                .unwrap();
+            if let Some(torsion) = ligand
+                .identity
+                .torsions
+                .as_mut()
+                .and_then(|t| t.first_mut())
+            {
+                torsion.moving_atoms.clear();
+                assert!(check_sizes(&forged, &sizes, &e).is_err(), "emptied torsion");
+            }
+        }
     }
 }
