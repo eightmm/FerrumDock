@@ -5,6 +5,7 @@ import importlib.util
 import json
 import lzma
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,46 @@ HELP_ZN = HELP_NEW + " [--drop-hetero | --allow-fixed-zinc]"
 HELP_DIV = HELP_NEW + " [--drop-hetero | --allow-fixed-zinc | --allow-fixed-divalent-ions]"
 HELP_OLD = "prepare-complex-native ... [--termini charged|neutral-n] [--cache-dir DIR]"
 COORDS = [(1.0, 2.0, 3.0), (4.5, -1.0, 7.25), (0.0, 0.5, 2.0)]
+STEREO_POLICY = "native-stereo-v2000-observed-carbon-parity-3d-v1"
+STEREO_COORDS = "source-atom-block-3d-angstrom-v1"
+
+
+def solvent_group(code="EDO", observed=True, legacy=False, seq=401, base=10, **over):
+    """One retained EDO/GOL group shaped exactly like the CLI report (united-atom H policy)."""
+    heavy, pairs = PREP.SOLVENT_CCD[code]
+    n = len(heavy)
+    polar = [p for p in pairs if p[1].startswith("O")]
+    out = list(range(base, base + n + len(polar)))
+    parent_out = {name: out[i] for i, name in enumerate(heavy)}
+    g = {
+        "model": None, "chain": "A", "residue_name": code, "residue_seq": seq, "insertion_code": None,
+        "atom_names": list(heavy), "source_serials": [base * 10 + i for i in range(n)],
+        "source_lines": [base * 10 + 100 + i for i in range(n)], "output_serials": out,
+    }
+    if not legacy:
+        hs = []
+        for i, (h, parent) in enumerate(pairs):
+            rec = {"atom_name": h, "parent_atom_name": parent, "source_serial": base * 10 + 50 + i,
+                   "source_line": base * 10 + 150 + i, "source_ordinal": base * 10 + 50 + i,
+                   "source_formal_charge": None}
+            if parent.startswith("O"):
+                rec.update(output_identity="retained", output_serial=out[n + polar.index((h, parent))],
+                           merged_parent_output_serial=None, transferred_charge_e=None)
+            else:
+                rec.update(output_identity="merged-into-parent", output_serial=None,
+                           merged_parent_output_serial=parent_out[parent], transferred_charge_e=0.05)
+            hs.append(rec)
+        g["hydrogen_source"] = "observed-source" if observed else "modeled-heavy-only"
+        g["source_hydrogens"] = hs if observed else []
+    g.update(over)
+    return g
+
+
+def solvent_report(groups, **over):
+    rec = {"options": "pdb x retain-solvent=edo-gol-ccd-v1", "retained_solvent_policy": "edo-gol-ccd-v1",
+           "retained_solvent_group_count": len(groups), "retained_solvent_groups": groups}
+    rec.update(over)
+    return {"receptor": rec, "ligand": {"options": "y"}}
 
 
 class FakeAtom:
@@ -337,7 +378,7 @@ class TestNativePolicy(unittest.TestCase):
         def run(cmd, **_kw):
             self.cmds.append(list(cmd))
             if "--help" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, HELP_NEW + " [--observed-v2000-carbon-stereo] [--retain-edo-gol]", "")
+                return subprocess.CompletedProcess(cmd, 0, HELP_NEW + " [--observed-v2000-carbon-stereo] [--retain-edo-gol] [--retain-sulfate]", "")
             out = Path(cmd[cmd.index("--out-dir") + 1])
             out.mkdir(parents=True)
             for fn in ("receptor.pdbqt", "receptor.fdmol", "ligand.fdmol"):
@@ -379,25 +420,18 @@ class TestNativePolicy(unittest.TestCase):
             True, True, True, allow_fixed_divalent_ions=True,
             observed_v2000_carbon_stereo=True, retain_edo_gol=True,
         )
-        report = {
-            "receptor": {
-                "options": "pdb x retain-solvent=edo-gol-ccd-v1",
-                "retained_solvent_policy": "edo-gol-ccd-v1",
-                "retained_solvent_groups": [{"residue_name": "EDO", "source_serials": [5, 6, 7]}],
-            },
-            "ligand": {
-                "options": "native 3d sdf v2000 stereo=y",
-                "stereo_policy": "native-stereo-v2000-observed-carbon-parity-3d-v1",
-                "stereo_coordinates": "source-atom-block-3d-angstrom-v1",
-                "observed_parity_source_atoms": [3],
-            },
-        }
+        report = solvent_report([solvent_group("EDO")])
+        report["ligand"].update({
+            "options": "native 3d sdf v2000 stereo=y", "stereo_policy": STEREO_POLICY,
+            "stereo_coordinates": STEREO_COORDS, "observed_parity_source_atoms": [3],
+        })
         with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
             res = self.one(h, policy)
         self.assertEqual(res["prep_status"], "prepared")
         rec = res["native_preparation_receipt"]
         self.assertEqual(rec["ligand_observed_parity_source_atoms"], [3])
-        self.assertEqual(rec["retained_solvent_groups"][0]["source_serials"], [5, 6, 7])
+        self.assertEqual(rec["retained_solvent_groups"][0]["source_serials"], [100, 101, 102, 103])
+        self.assertEqual(rec["retained_solvent_hydrogen_provenance"], "observed-source")
         self.assertEqual(rec["retained_solvent_policy"], "edo-gol-ccd-v1")
         build = self.cmds[0]
         self.assertEqual(build.count("--retain-edo-gol"), 1)
@@ -413,6 +447,308 @@ class TestNativePolicy(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "retained_solvent_groups"):
                 self.one(h, policy)
         self.assertFalse((self.targets / "1ABC_LIG").exists())
+
+    def _sulfate_group(self, **over):
+        g = {
+            "model": None, "chain": "A", "residue_name": "SO4", "residue_seq": 301,
+            "insertion_code": None, "policy": "so4-ccd-v1",
+            "charge_domain": "native-gasteiger12-sulfate-approx-v1",
+            "atom_names": ["S", "O1", "O2", "O3", "O4"],
+            "source_serials": [30, 31, 32, 33, 34], "source_lines": [40, 41, 42, 43, 44],
+            "source_ordinals": [30, 31, 32, 33, 34],
+            "source_formal_charges": [None, None, None, None, None],
+            "formal_charges": [0, 0, 0, -1, -1],
+            "partial_charges_e": [0.0, -0.5, -0.5, -0.5, -0.5],
+            "formal_total_e": -2, "partial_total_e": -2.0, "output_serials": [20, 21, 22, 23, 24],
+        }
+        g.update(over)
+        return g
+
+    def _sulfate_report(self, groups=None, **over):
+        groups = [self._sulfate_group()] if groups is None else groups
+        rec = {
+            "options": "pdb x retain-sulfate=so4-ccd-v1",
+            "retained_sulfate_policy": "so4-ccd-v1",
+            "retained_sulfate_charge_domain": "native-gasteiger12-sulfate-approx-v1",
+            "retained_sulfate_group_count": len(groups),
+            "retained_sulfate_groups": groups,
+        }
+        rec.update(over)
+        return {"receptor": rec, "ligand": {"options": "y"}}
+
+    def test_sulfate_policy_is_independent_distinct_and_default_unchanged(self):
+        base = PREP.resolve_native_policy(True)
+        sulf = PREP.resolve_native_policy(True, retain_sulfate=True)
+        solv = PREP.resolve_native_policy(True, retain_edo_gol=True)
+        both = PREP.resolve_native_policy(True, retain_edo_gol=True, retain_sulfate=True)
+        zn = PREP.resolve_native_policy(True, allow_fixed_zinc=True, retain_sulfate=True)
+        self.assertEqual(base, PREP.DEFAULT_NATIVE_POLICY)
+        self.assertEqual(len({p["name"] for p in (base, sulf, solv, both, zn)}), 5)
+        self.assertIn("sulfate=retain-so4-ccd", sulf["name"])
+        self.assertNotIn("solvent", sulf["name"])
+        self.assertEqual(sulf["hetero"], "reject")
+        self.assertEqual(zn["hetero"], "fixed-zinc-pdb")
+        self.assertFalse(sulf["omit_incomplete_outside_box"])
+        self.assertEqual(PREP._native_policy_switches(sulf), ["--retain-sulfate"])
+        self.assertEqual(
+            PREP._native_policy_switches(both), ["--retain-edo-gol", "--retain-sulfate"]
+        )
+        with self.assertRaises(ValueError):
+            PREP.resolve_native_policy(False, retain_sulfate=True)
+
+    def test_sulfate_flag_passed_once_and_receipt_recorded_alone_and_combined(self):
+        for kw, want_solvent in (({}, False), ({"retain_edo_gol": True}, True)):
+            policy = PREP.resolve_native_policy(True, retain_sulfate=True, **kw)
+            report = self._sulfate_report()
+            if want_solvent:
+                report["receptor"].update(solvent_report([solvent_group("EDO", legacy=True)])["receptor"])
+            with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
+                res = self.one(h, policy)
+            build = self.cmds[0]
+            self.assertEqual(build.count("--retain-sulfate"), 1)
+            self.assertEqual(build.count("--retain-edo-gol"), int(want_solvent))
+            self.assertNotIn("--drop-hetero", build)
+            rec = res["native_preparation_receipt"]
+            self.assertEqual(rec["retained_sulfate_policy"], "so4-ccd-v1")
+            self.assertEqual(rec["retained_sulfate_group_count"], 1)
+            self.assertEqual(rec["retained_sulfate_groups"][0]["source_serials"], [30, 31, 32, 33, 34])
+            self.assertEqual("retained_solvent_policy" in rec, want_solvent)
+            if want_solvent:
+                # Older CLI report without source-H fields: provenance is unknown, not observed.
+                self.assertEqual(rec["retained_solvent_hydrogen_provenance"], "unknown")
+            shutil.rmtree(self.targets / "1ABC_LIG")
+
+    def test_sulfate_requested_with_zero_groups_is_explicit(self):
+        policy = PREP.resolve_native_policy(True, retain_sulfate=True)
+        with Harness(self) as h, mock.patch.object(
+            PREP.subprocess, "run", self._report_run(self._sulfate_report(groups=[]))
+        ):
+            res = self.one(h, policy)
+        rec = res["native_preparation_receipt"]
+        self.assertEqual(rec["retained_sulfate_group_count"], 0)
+        self.assertEqual(rec["retained_sulfate_groups"], [])
+
+    def test_sulfate_requested_receipt_is_strictly_typed_and_never_unknown(self):
+        policy = PREP.resolve_native_policy(True, retain_sulfate=True)
+        bad_reports = {
+            "absent keys (older CLI)": {"receptor": {"options": "x"}, "ligand": {"options": "y"}},
+            "wrong policy": self._sulfate_report(retained_sulfate_policy="so4-ccd-v0"),
+            "wrong domain": self._sulfate_report(retained_sulfate_charge_domain="other"),
+            "count mismatch": self._sulfate_report(retained_sulfate_group_count=2),
+            "bool count": self._sulfate_report(groups=[], retained_sulfate_group_count=False),
+            "short serial array": self._sulfate_report(
+                groups=[self._sulfate_group(source_serials=[30, 31, 32, 33])]),
+            "string serial": self._sulfate_report(
+                groups=[self._sulfate_group(source_lines=[40, 41, "42", 43, 44])]),
+            "bad names": self._sulfate_report(
+                groups=[self._sulfate_group(atom_names=["S", "O1", "O2", "O3", "O5"])]),
+            "short charges": self._sulfate_report(
+                groups=[self._sulfate_group(partial_charges_e=[0.1, -0.5])]),
+            "bool charge": self._sulfate_report(
+                groups=[self._sulfate_group(partial_charges_e=[0.1, True, -0.5, -0.5, -0.5])]),
+            "bad declared charge": self._sulfate_report(
+                groups=[self._sulfate_group(source_formal_charges=[None, None, None, "x", None])]),
+            "group not object": self._sulfate_report(groups=["x"]),
+            "wrong residue": self._sulfate_report(groups=[self._sulfate_group(residue_name="GOL")]),
+            "bad chain": self._sulfate_report(groups=[self._sulfate_group(chain="")]),
+            "bool residue_seq": self._sulfate_report(groups=[self._sulfate_group(residue_seq=True)]),
+            "bad model": self._sulfate_report(groups=[self._sulfate_group(model="1")]),
+            "bad insertion code": self._sulfate_report(groups=[self._sulfate_group(insertion_code="AB")]),
+            "formal charges contradict CCD": self._sulfate_report(
+                groups=[self._sulfate_group(formal_charges=[0, -1, 0, -1, 0])]),
+            "formal total not -2": self._sulfate_report(groups=[self._sulfate_group(formal_total_e=-1)]),
+            "declared charge contradicts": self._sulfate_report(
+                groups=[self._sulfate_group(source_formal_charges=[None, None, None, 0, -1])]),
+            "partial total not conserved": self._sulfate_report(
+                groups=[self._sulfate_group(partial_charges_e=[0.0, -0.4, -0.5, -0.5, -0.5], partial_total_e=-1.9)]),
+            "partial total not the sum": self._sulfate_report(
+                groups=[self._sulfate_group(partial_total_e=-2.5)]),
+            "nan partial": self._sulfate_report(groups=[self._sulfate_group(
+                partial_charges_e=[float("nan"), -0.5, -0.5, -0.5, -0.5])]),
+            "nan total": self._sulfate_report(groups=[self._sulfate_group(partial_total_e=float("nan"))]),
+            "huge partial": self._sulfate_report(groups=[self._sulfate_group(
+                partial_charges_e=[10 ** 400, -0.5, -0.5, -0.5, -0.5])]),
+            "repeated serial": self._sulfate_report(groups=[self._sulfate_group(source_serials=[30, 30, 32, 33, 34])]),
+            "zero line": self._sulfate_report(groups=[self._sulfate_group(source_lines=[0, 41, 42, 43, 44])]),
+            "repeated ordinal": self._sulfate_report(
+                groups=[self._sulfate_group(source_ordinals=[30, 31, 31, 33, 34])]),
+            "repeated output serial": self._sulfate_report(
+                groups=[self._sulfate_group(output_serials=[20, 21, 22, 23, 23])]),
+            "repeated residue identity": self._sulfate_report(
+                groups=[self._sulfate_group(), self._sulfate_group(
+                    source_lines=[50, 51, 52, 53, 54], source_ordinals=[40, 41, 42, 43, 44],
+                    output_serials=[30, 31, 32, 33, 34])]),
+            "groups share output serials": self._sulfate_report(
+                groups=[self._sulfate_group(), self._sulfate_group(
+                    residue_seq=302, source_lines=[50, 51, 52, 53, 54],
+                    source_ordinals=[40, 41, 42, 43, 44])]),
+            "group policy": self._sulfate_report(groups=[self._sulfate_group(policy="x")]),
+        }
+        for label, report in bad_reports.items():
+            with self.subTest(label), Harness(self) as h, mock.patch.object(
+                PREP.subprocess, "run", self._report_run(report)
+            ):
+                with self.assertRaises(ValueError):
+                    self.one(h, policy)
+            self.assertFalse((self.targets / "1ABC_LIG").exists(), label)
+
+    def test_sulfate_not_requested_keeps_older_artifacts_and_adds_no_sulfate_receipt(self):
+        policy = PREP.resolve_native_policy(True, retain_edo_gol=True)
+        report = solvent_report([solvent_group("EDO", legacy=True)])
+        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
+            res = self.one(h, policy)
+        rec = res["native_preparation_receipt"]
+        self.assertFalse(any(k.startswith("retained_sulfate") for k in rec))
+        self.assertNotIn("--retain-sulfate", self.cmds[0])
+        self.assertEqual(rec["retained_solvent_hydrogen_provenance"], "unknown")
+
+    def _solvent_row(self, groups, **over):
+        policy = PREP.resolve_native_policy(True, retain_edo_gol=True)
+        with Harness(self) as h, mock.patch.object(
+            PREP.subprocess, "run", self._report_run(solvent_report(groups, **over))
+        ):
+            return self.one(h, policy)
+
+    def test_solvent_source_hydrogen_receipt_classes_are_exact(self):
+        cases = (
+            ([], "none"),
+            ([solvent_group("EDO", legacy=True), solvent_group("GOL", legacy=True, seq=402, base=30)], "unknown"),
+            ([solvent_group("EDO")], "observed-source"),
+            ([solvent_group("GOL", observed=False)], "modeled-heavy-only"),
+            ([solvent_group("EDO"), solvent_group("GOL", observed=False, seq=402, base=30)], "mixed"),
+            ([solvent_group("GOL"), solvent_group("EDO", seq=402, base=30)], "observed-source"),
+        )
+        for groups, want in cases:
+            with self.subTest(want=want, n=len(groups)):
+                res = self._solvent_row(groups)
+                self.assertEqual(res["native_preparation_receipt"]["retained_solvent_hydrogen_provenance"], want)
+                self.assertEqual(res["native_preparation_receipt"]["retained_solvent_group_count"], len(groups))
+                shutil.rmtree(self.targets / "1ABC_LIG")
+
+    def test_solvent_receipt_rejects_malformed_mixed_and_contradictory_groups(self):
+        def with_h(g, i, **kw):
+            hs = [dict(h) for h in g["source_hydrogens"]]
+            hs[i].update(kw)
+            return {**g, "source_hydrogens": hs}
+        e, gol = solvent_group("EDO"), solvent_group("GOL", seq=402, base=30)
+        legacy = solvent_group("EDO", legacy=True, seq=403, base=50)
+        bad = {
+            "malformed group after legacy group": [legacy, "x"],
+            "malformed group after legacy group (dict)": [legacy, {**e, "residue_seq": None}],
+            "legacy mixed with current": [legacy, e],
+            "current mixed with legacy": [e, legacy],
+            "half-present provenance": [{k: v for k, v in e.items() if k != "source_hydrogens"}],
+            "observed with empty list": [{**e, "source_hydrogens": []}],
+            "modeled with hydrogens": [{**e, "hydrogen_source": "modeled-heavy-only"}],
+            "unknown source class": [{**e, "hydrogen_source": "invented"}],
+            "partial observed set": [{**e, "source_hydrogens": e["source_hydrogens"][:2]}],
+            "duplicate hydrogen": [{**e, "source_hydrogens": e["source_hydrogens"][:5] + [e["source_hydrogens"][0]]}],
+            "wrong CCD parent": [with_h(e, 0, parent_atom_name="O1")],
+            "carbon H reported retained": [with_h(e, 0, output_identity="retained", output_serial=10,
+                                                  merged_parent_output_serial=None, transferred_charge_e=None)],
+            "oxygen H reported merged": [with_h(e, 2, output_identity="merged-into-parent", output_serial=None,
+                                                merged_parent_output_serial=11, transferred_charge_e=0.1)],
+            "retained carries merge fields": [with_h(e, 2, transferred_charge_e=0.1)],
+            "merged carries output serial": [with_h(e, 0, output_serial=14)],
+            "merged parent not an output atom": [with_h(e, 0, merged_parent_output_serial=99)],
+            "retained serial not an output atom": [with_h(e, 2, output_serial=99)],
+            "inconsistent parent serial": [with_h(e, 1, merged_parent_output_serial=11)],
+            "nan charge": [with_h(e, 0, transferred_charge_e=float("nan"))],
+            "inf charge": [with_h(e, 0, transferred_charge_e=float("inf"))],
+            "huge int charge": [with_h(e, 0, transferred_charge_e=10 ** 400)],
+            "bool charge": [with_h(e, 0, transferred_charge_e=True)],
+            "nonzero source charge": [with_h(e, 0, source_formal_charge=1)],
+            "string ordinal": [with_h(e, 0, source_ordinal="1")],
+            "zero line": [with_h(e, 0, source_line=0)],
+            "repeated ordinal": [with_h(e, 1, source_ordinal=e["source_hydrogens"][0]["source_ordinal"])],
+            "hydrogen reuses heavy line": [with_h(e, 0, source_line=e["source_lines"][0])],
+            "missing hydrogen field": [{**e, "source_hydrogens": [
+                {k: v for k, v in e["source_hydrogens"][0].items() if k != "source_formal_charge"}
+            ] + e["source_hydrogens"][1:]}],
+            "wrong heavy atoms": [{**e, "atom_names": ["C1", "O1", "C2"]}],
+            "unknown residue": [{**e, "residue_name": "SO4"}],
+            "bad chain": [{**e, "chain": "AB"}],
+            "bool residue_seq": [{**e, "residue_seq": True}],
+            "repeated heavy serial": [{**e, "source_serials": [100, 100, 102, 103]}],
+            "short heavy lines": [{**e, "source_lines": [200, 201]}],
+            "zero output serial": [{**e, "output_serials": [0, 11, 12, 13, 14, 15]}],
+            "output fewer than atoms": [{**e, "output_serials": [10, 11]}],
+            "repeated residue identity": [e, {**gol, "residue_seq": e["residue_seq"]}],
+            "groups share output serials": [e, {**gol, "output_serials": list(range(14, 14 + 9))}],
+        }
+        for label, groups in bad.items():
+            with self.subTest(label):
+                with self.assertRaises(ValueError):
+                    self._solvent_row(groups)
+                self.assertFalse((self.targets / "1ABC_LIG").exists(), label)
+        for label, over in (
+            ("wrong policy", {"retained_solvent_policy": "edo-gol-ccd-v0"}),
+            ("count mismatch", {"retained_solvent_group_count": 2}),
+            ("bool count", {"retained_solvent_group_count": True}),
+            ("groups not list", {"retained_solvent_groups": {}}),
+        ):
+            with self.subTest(label), self.assertRaises(ValueError):
+                self._solvent_row([e], **over)
+
+    def test_strict_envelope_and_ligand_stereo_types_fail_the_row(self):
+        policy = PREP.resolve_native_policy(True, observed_v2000_carbon_stereo=True)
+        good = {"options": "y", "stereo_policy": STEREO_POLICY, "stereo_coordinates": STEREO_COORDS,
+                "observed_parity_source_atoms": [1, 3]}
+        reports = {
+            "report not object": [],
+            "receptor not object": {"receptor": "x", "ligand": good},
+            "ligand missing": {"receptor": {"options": "x"}},
+            "options not string": {"receptor": {"options": 5}, "ligand": good},
+            "ligand options not string": {"receptor": {"options": "x"}, "ligand": {**good, "options": None}},
+            "wrong stereo policy": {"receptor": {"options": "x"}, "ligand": {**good, "stereo_policy": "native-stereo-chiral-flag-v1"}},
+            "wrong coordinates": {"receptor": {"options": "x"}, "ligand": {**good, "stereo_coordinates": "c"}},
+            "atoms not list": {"receptor": {"options": "x"}, "ligand": {**good, "observed_parity_source_atoms": "1"}},
+            "zero atom": {"receptor": {"options": "x"}, "ligand": {**good, "observed_parity_source_atoms": [0]}},
+            "duplicate atom": {"receptor": {"options": "x"}, "ligand": {**good, "observed_parity_source_atoms": [2, 2]}},
+            "bool atom": {"receptor": {"options": "x"}, "ligand": {**good, "observed_parity_source_atoms": [True]}},
+        }
+        for label, report in reports.items():
+            with self.subTest(label), Harness(self) as h, mock.patch.object(
+                PREP.subprocess, "run", self._report_run(report)
+            ):
+                with self.assertRaises(ValueError):
+                    self.one(h, policy)
+            self.assertFalse((self.targets / "1ABC_LIG").exists(), label)
+        with Harness(self) as h, mock.patch.object(
+            PREP.subprocess, "run", self._report_run({"receptor": {"options": "x"}, "ligand": {**good, "observed_parity_source_atoms": []}})
+        ):
+            res = self.one(h, policy)
+        self.assertEqual(res["native_preparation_receipt"]["ligand_observed_parity_source_atoms"], [])
+
+    def test_is_num_is_finite_and_never_overflows(self):
+        for v in (0, 1, -2.5, 10 ** 300):
+            self.assertTrue(PREP._is_num(v), v)
+        for v in (True, float("nan"), float("inf"), -float("inf"), 10 ** 400, "1", None):
+            self.assertFalse(PREP._is_num(v), v)
+
+    def test_sulfate_requested_with_solvent_rejects_shared_output_serials(self):
+        policy = PREP.resolve_native_policy(True, retain_edo_gol=True, retain_sulfate=True)
+        report = self._sulfate_report()
+        report["receptor"].update(solvent_report([solvent_group("EDO", base=20)])["receptor"])
+        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
+            with self.assertRaises(ValueError):
+                self.one(h, policy)
+
+    def test_sulfate_unsupported_binary_fails_before_any_target_and_cli_exposes_flag(self):
+        with Harness(self, HELP_DIV) as h, mock.patch.object(PREP, "_extract_raw_target") as extract:
+            with self.assertRaisesRegex(ValueError, "--retain-sulfate"):
+                self._cohort(h, retain_sulfate=True)
+        extract.assert_not_called()
+        argv = ["prepare", "--ferrumdock", str(self.fd), "--native-prep", "--retain-sulfate"]
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(PREP, "prepare_cohort", return_value={"summary": {}}) as cohort:
+            PREP.main()
+        self.assertTrue(cohort.call_args.kwargs["retain_sulfate"])
+        self.assertFalse(cohort.call_args.kwargs["retain_edo_gol"])
+        with mock.patch.object(sys, "argv", ["prepare", "--ferrumdock", str(self.fd), "--retain-sulfate"]), \
+                mock.patch.object(PREP, "prepare_cohort") as cohort, self.assertRaises(SystemExit):
+            PREP.main()
+        cohort.assert_not_called()
 
     def _omit_receipt(self, receptor_extra, policy=None):
         policy = policy or PREP.resolve_native_policy(True, omit_incomplete_outside_box=True)
@@ -446,7 +782,7 @@ class TestNativePolicy(unittest.TestCase):
             res["native_preparation_receipt"]["incomplete_residue_omission"]["status"], "unknown")
         # Stereo-only policy: omission was not requested, so no omission observation.
         report = {"receptor": {"options": "x", "omitted_incomplete_residues": []},
-                  "ligand": {"options": "y", "stereo_policy": "p", "stereo_coordinates": "c",
+                  "ligand": {"options": "y", "stereo_policy": STEREO_POLICY, "stereo_coordinates": STEREO_COORDS,
                              "observed_parity_source_atoms": []}}
         with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
             res = self.one(h, PREP.resolve_native_policy(True, observed_v2000_carbon_stereo=True))

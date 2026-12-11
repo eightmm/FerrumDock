@@ -1,11 +1,16 @@
 use super::graph::{source_id, Graph, Hybrid};
 use super::{NativeAtomId, NativeLigandError as Error, NativeStereoPolicy};
-use crate::gateway::{BondStereo as SdfBondStereo, Isotope, SdfRecord, SdfVersion};
+use crate::gateway::{
+    BondStereo as SdfBondStereo, DeclaredBondOrder, Isotope, SdfRecord, SdfVersion,
+};
 use crate::stereo::{
     BondStereo, ChiralParity, DoubleBondStereo, StereoMetadata, TetrahedralCenter,
 };
 use crate::{BondOrder, Element};
 use fd_core::Vec3;
+
+const MAX_MONOCYCLE_RING_SIZE: usize = 8;
+const MAX_EXOCYCLIC_SUBTREE_ATOMS: usize = 16;
 
 pub(super) fn validate(
     graph: &Graph,
@@ -67,7 +72,7 @@ pub(super) fn validate(
             && graph.adj[i].len() == 4;
         let mut neighbors: Vec<_> = graph.adj[i].iter().map(|&(j, _)| j).collect();
         let chiral = ordinary_center
-            && distinct_substituents(graph, &neighbors, &labels)
+            && distinct_substituents(graph, source, Some(i), &neighbors, &labels)
                 .ok_or(error("unresolved stereogenic substituent equivalence"))?;
         if graph.atoms[i].element == Element::P
             && graph.adj[i].len() == 4
@@ -171,7 +176,7 @@ pub(super) fn validate(
         for (k, (side, &atom)) in sides.iter().zip(&[a, b]).enumerate() {
             oriented[k] = match side.as_slice() {
                 [x, y] => {
-                    let distinct = distinct_substituents(graph, side, &labels);
+                    let distinct = distinct_substituents(graph, source, None, side, &labels);
                     if distinct.is_none() {
                         return Err(error("unresolved alkene substituent equivalence"));
                     }
@@ -314,15 +319,22 @@ fn preferred(graph: &Graph, labels: &[usize], a: usize, b: usize) -> ([usize; 2]
     (ordered, pa != pb)
 }
 
-fn distinct_substituents(graph: &Graph, refs: &[usize], labels: &[usize]) -> Option<bool> {
+fn distinct_substituents(
+    graph: &Graph,
+    source: &SdfRecord,
+    center: Option<usize>,
+    refs: &[usize],
+    labels: &[usize],
+) -> Option<bool> {
     let mut uncertain = false;
     for (i, &a) in refs.iter().enumerate() {
         for &b in &refs[..i] {
             if labels[a] != labels[b] {
                 continue;
             }
-            // Only certify equal constitution locally for terminal atoms or
-            // branches consisting entirely of equivalent terminal neighbors.
+            // Only certify equal constitution locally for terminal atoms,
+            // branches consisting entirely of equivalent terminal neighbors,
+            // or a proven neutral saturated simple monocycle symmetry.
             let terminal = |j: usize| {
                 graph.atoms[j].element == Element::C
                     && graph.adj[j]
@@ -332,7 +344,10 @@ fn distinct_substituents(graph: &Graph, refs: &[usize], labels: &[usize]) -> Opt
                         + 1
                         == graph.adj[j].len()
             };
-            if graph.adj[a].len() == 1 || (terminal(a) && terminal(b)) {
+            if graph.adj[a].len() == 1
+                || (terminal(a) && terminal(b))
+                || center.is_some_and(|c| certified_monocycle_equivalence(graph, source, c, a, b))
+            {
                 return Some(false);
             }
             uncertain = true;
@@ -342,6 +357,338 @@ fn distinct_substituents(graph: &Graph, refs: &[usize], labels: &[usize]) -> Opt
         None
     } else {
         Some(true)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CheckedAtomLabel {
+    atomic_number: u8,
+    isotope_mass: i32,
+    raw_isotope: (u8, i32),
+    formal_charge: i8,
+    hybrid: Hybrid,
+    degree: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CheckedSubtree {
+    label: CheckedAtomLabel,
+    children: Vec<CheckedSubtree>,
+}
+
+fn raw_isotope_key(isotope: Isotope) -> (u8, i32) {
+    match isotope {
+        Isotope::Default => (0, 0),
+        Isotope::MassNumber(mass) => (1, i32::from(mass)),
+        Isotope::MassDifference(diff) => (2, i32::from(diff)),
+    }
+}
+
+fn checked_neutral_unmarked_atom(
+    graph: &Graph,
+    source: &SdfRecord,
+    u: usize,
+) -> Option<CheckedAtomLabel> {
+    let atom = graph.atoms.get(u)?;
+    if atom.formal_charge != 0 {
+        return None;
+    }
+    if let Some(src) = source.atoms.get(u) {
+        if src.number != u + 1
+            || src.stereo_parity != 0
+            || src.formal_charge != 0
+            || src.isotope != atom.isotope
+        {
+            return None;
+        }
+    } else if !matches!(atom.id, NativeAtomId::GeneratedHydrogen { .. })
+        || atom.element != Element::H
+        || atom.isotope != Isotope::Default
+    {
+        return None;
+    }
+    Some(CheckedAtomLabel {
+        atomic_number: super::scoring::atomic_number(atom.element),
+        isotope_mass: isotope_key(atom.element, atom.isotope),
+        raw_isotope: raw_isotope_key(atom.isotope),
+        formal_charge: atom.formal_charge,
+        hybrid: graph.hybrid[u],
+        degree: graph.adj[u].len(),
+    })
+}
+
+fn is_unmarked_single_edge(
+    graph: &Graph,
+    source: &SdfRecord,
+    u: usize,
+    v: usize,
+    edge: usize,
+) -> bool {
+    let Some(bond) = graph.bonds.get(edge) else {
+        return false;
+    };
+    if !((bond.atom_a == u && bond.atom_b == v) || (bond.atom_a == v && bond.atom_b == u))
+        || bond.aromatic
+        || bond.order != BondOrder::Single
+    {
+        return false;
+    }
+    if let Some(sb) = source.bonds.get(edge) {
+        ((sb.first == u + 1 && sb.second == v + 1) || (sb.first == v + 1 && sb.second == u + 1))
+            && sb.order == DeclaredBondOrder::Single
+            && sb.stereo == SdfBondStereo::None
+    } else {
+        (u >= source.atoms.len()) ^ (v >= source.atoms.len())
+    }
+}
+
+fn is_center_exocyclic_single_edge(
+    graph: &Graph,
+    source: &SdfRecord,
+    center: usize,
+    exo: usize,
+    edge: usize,
+) -> bool {
+    let Some(bond) = graph.bonds.get(edge) else {
+        return false;
+    };
+    if !((bond.atom_a == center && bond.atom_b == exo)
+        || (bond.atom_a == exo && bond.atom_b == center))
+        || bond.aromatic
+        || bond.order != BondOrder::Single
+    {
+        return false;
+    }
+    if let Some(sb) = source.bonds.get(edge) {
+        if !((sb.first == center + 1 && sb.second == exo + 1)
+            || (sb.first == exo + 1 && sb.second == center + 1))
+            || sb.order != DeclaredBondOrder::Single
+        {
+            return false;
+        }
+        sb.stereo == SdfBondStereo::None
+            || (sb.first == exo + 1
+                && source
+                    .atoms
+                    .get(exo)
+                    .is_some_and(|a| matches!(a.stereo_parity, 1 | 2)))
+    } else {
+        (center >= source.atoms.len()) ^ (exo >= source.atoms.len())
+    }
+}
+
+/// Extract an isolated chordless neutral saturated simple monocycle of size
+/// `3..=MAX_MONOCYCLE_RING_SIZE` through `center`. Every cycle vertex must
+/// have exactly two non-bridge incident edges in `graph`, which rules out
+/// chords, fused rings, bridged polycycles, spiro junctions and alternate
+/// paths rejoining the cycle.
+fn extract_isolated_monocycle(
+    graph: &Graph,
+    source: &SdfRecord,
+    center: usize,
+) -> Option<([usize; 2], [usize; 2], Vec<usize>)> {
+    if center >= source.atoms.len()
+        || graph.atoms.get(center)?.element != Element::C
+        || graph.hybrid[center] != Hybrid::Tetrahedral
+        || graph.adj[center].len() != 4
+    {
+        return None;
+    }
+    checked_neutral_unmarked_atom(graph, source, center)?;
+
+    let mut ring_neighbors = Vec::with_capacity(2);
+    let mut exo_neighbors = Vec::with_capacity(2);
+    for &(nbr, edge) in &graph.adj[center] {
+        if bond_in_ring(graph, center, nbr) {
+            if !is_unmarked_single_edge(graph, source, center, nbr, edge) {
+                return None;
+            }
+            ring_neighbors.push(nbr);
+        } else {
+            if !is_center_exocyclic_single_edge(graph, source, center, nbr, edge) {
+                return None;
+            }
+            exo_neighbors.push(nbr);
+        }
+    }
+    let ([r_l, r_r], [x_1, x_2]) = (
+        <[usize; 2]>::try_from(ring_neighbors).ok()?,
+        <[usize; 2]>::try_from(exo_neighbors).ok()?,
+    );
+
+    let mut path = Vec::with_capacity(MAX_MONOCYCLE_RING_SIZE - 1);
+    let (mut prev, mut curr) = (center, r_l);
+    loop {
+        if path.len() >= MAX_MONOCYCLE_RING_SIZE - 1 || curr >= source.atoms.len() {
+            return None;
+        }
+        checked_neutral_unmarked_atom(graph, source, curr)?;
+        let allowed_ring_atom = match graph.atoms[curr].element {
+            Element::O | Element::S => graph.adj[curr].len() == 2,
+            Element::C => graph.hybrid[curr] == Hybrid::Tetrahedral && graph.adj[curr].len() == 4,
+            _ => false,
+        };
+        if !allowed_ring_atom {
+            return None;
+        }
+        let mut curr_ring_neighbors = Vec::with_capacity(2);
+        for &(nbr, edge) in &graph.adj[curr] {
+            if !is_unmarked_single_edge(graph, source, curr, nbr, edge) {
+                return None;
+            }
+            if bond_in_ring(graph, curr, nbr) {
+                curr_ring_neighbors.push(nbr);
+            }
+        }
+        let [n1, n2] = <[usize; 2]>::try_from(curr_ring_neighbors).ok()?;
+        let next = if n1 == prev {
+            n2
+        } else if n2 == prev {
+            n1
+        } else {
+            return None;
+        };
+        path.push(curr);
+        if next == center {
+            if curr != r_r || path.len() < 2 {
+                return None;
+            }
+            break;
+        }
+        if path.contains(&next) {
+            return None;
+        }
+        prev = curr;
+        curr = next;
+    }
+    Some(([r_l, r_r], [x_1, x_2], path))
+}
+
+fn build_exocyclic_tree(
+    graph: &Graph,
+    source: &SdfRecord,
+    parent: usize,
+    root: usize,
+    seen: &mut [bool],
+) -> Option<CheckedSubtree> {
+    fn visit(
+        graph: &Graph,
+        source: &SdfRecord,
+        parent: usize,
+        u: usize,
+        seen: &mut [bool],
+        count: &mut usize,
+    ) -> Option<CheckedSubtree> {
+        if *seen.get(u)? {
+            return None;
+        }
+        *count += 1;
+        if *count > MAX_EXOCYCLIC_SUBTREE_ATOMS {
+            return None;
+        }
+        seen[u] = true;
+        let label = checked_neutral_unmarked_atom(graph, source, u)?;
+        let allowed = match graph.atoms[u].element {
+            Element::H | Element::F | Element::Cl | Element::Br | Element::I => {
+                graph.adj[u].len() == 1
+            }
+            Element::O | Element::S => graph.adj[u].len() == 2,
+            Element::C => graph.hybrid[u] == Hybrid::Tetrahedral && graph.adj[u].len() == 4,
+            _ => false,
+        };
+        if !allowed {
+            return None;
+        }
+        let mut children = Vec::with_capacity(graph.adj[u].len().saturating_sub(1));
+        let mut saw_parent = false;
+        for &(nbr, edge) in &graph.adj[u] {
+            if !is_unmarked_single_edge(graph, source, u, nbr, edge) {
+                return None;
+            }
+            if nbr == parent && !saw_parent {
+                saw_parent = true;
+                continue;
+            }
+            children.push(visit(graph, source, u, nbr, seen, count)?);
+        }
+        if !saw_parent {
+            return None;
+        }
+        children.sort_unstable();
+        // Reject internal tetrahedral stereocenters (dependent stereo) inside
+        // an exocyclic branch even if parity was omitted.
+        if children.len() == 3 && children[0] != children[1] && children[1] != children[2] {
+            return None;
+        }
+        Some(CheckedSubtree { label, children })
+    }
+
+    let mut count = 0;
+    visit(graph, source, parent, root, seen, &mut count)
+}
+
+fn certified_monocycle_equivalence(
+    graph: &Graph,
+    source: &SdfRecord,
+    center: usize,
+    a: usize,
+    b: usize,
+) -> bool {
+    let Some(([r_l, r_r], [x_1, x_2], path)) = extract_isolated_monocycle(graph, source, center)
+    else {
+        return false;
+    };
+    let mut seen = vec![false; graph.atoms.len()];
+    seen[center] = true;
+    for &v in &path {
+        seen[v] = true;
+    }
+
+    if (a == r_l && b == r_r) || (a == r_r && b == r_l) {
+        seen[x_1] = true;
+        seen[x_2] = true;
+        let m = path.len();
+        let mut descriptors = Vec::with_capacity(m);
+        for (idx, &v) in path.iter().enumerate() {
+            let prev = if idx == 0 { center } else { path[idx - 1] };
+            let next = if idx + 1 == m { center } else { path[idx + 1] };
+            let Some(label) = checked_neutral_unmarked_atom(graph, source, v) else {
+                return false;
+            };
+            let exo: Vec<_> = graph.adj[v]
+                .iter()
+                .filter_map(|&(nbr, _)| (nbr != prev && nbr != next).then_some(nbr))
+                .collect();
+            let balanced_exo = match exo.as_slice() {
+                [] => None,
+                [e1, e2] => {
+                    let Some(t1) = build_exocyclic_tree(graph, source, v, *e1, &mut seen) else {
+                        return false;
+                    };
+                    let Some(t2) = build_exocyclic_tree(graph, source, v, *e2, &mut seen) else {
+                        return false;
+                    };
+                    if t1 != t2 {
+                        return false;
+                    }
+                    Some(t1)
+                }
+                _ => return false,
+            };
+            descriptors.push((label, balanced_exo));
+        }
+        let half = m / 2;
+        (0..half).all(|d| descriptors[d] == descriptors[m - 1 - d])
+    } else if (a == x_1 && b == x_2) || (a == x_2 && b == x_1) {
+        let Some(t_a) = build_exocyclic_tree(graph, source, center, a, &mut seen) else {
+            return false;
+        };
+        let Some(t_b) = build_exocyclic_tree(graph, source, center, b, &mut seen) else {
+            return false;
+        };
+        t_a == t_b
+    } else {
+        false
     }
 }
 

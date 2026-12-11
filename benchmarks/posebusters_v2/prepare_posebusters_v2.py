@@ -94,6 +94,7 @@ def resolve_native_policy(
     allow_fixed_divalent_ions: bool = False,
     observed_v2000_carbon_stereo: bool = False,
     retain_edo_gol: bool = False,
+    retain_sulfate: bool = False,
 ) -> dict:
     """Resolve the named native receptor policy; unsupported HETATM always fails closed.
 
@@ -106,7 +107,10 @@ def resolve_native_policy(
 
     observed_v2000_carbon_stereo (ligand) and retain_edo_gol (receptor) are independent
     opt-ins that never alias omission; each adds a name segment only when requested, so
-    the default policy name and bytes are unchanged.
+    the default policy name and bytes are unchanged. retain_sulfate (receptor, PDB SO4 kept
+    as fixed atoms) is a third independent opt-in: it does not alias or imply EDO/GOL
+    retention, fixed ions or omission, and PB2 never passes --drop-hetero, so the CLI's
+    mutual exclusion with it cannot trigger.
 
     Incomplete residues are rejected unless outside-box omission is requested; even
     then the CLI keeps rejecting incomplete residues within its interaction shell.
@@ -118,10 +122,11 @@ def resolve_native_policy(
     if (
         infer_disulfides or omit_incomplete_outside_box or allow_fixed_zinc
         or allow_fixed_divalent_ions or observed_v2000_carbon_stereo or retain_edo_gol
+        or retain_sulfate
     ) and not native_prep:
         raise ValueError(
             "--infer-disulfides/--omit-incomplete-outside-box/--allow-fixed-zinc/"
-            "--allow-fixed-divalent-ions/--observed-v2000-carbon-stereo/--retain-edo-gol "
+            "--allow-fixed-divalent-ions/--observed-v2000-carbon-stereo/--retain-edo-gol/--retain-sulfate "
             "require --native-prep"
         )
     hetero = (
@@ -144,6 +149,9 @@ def resolve_native_policy(
     if retain_edo_gol:
         policy["solvent"] = "retain-edo-gol-ccd"
         keys.append("solvent")
+    if retain_sulfate:
+        policy["sulfate"] = "retain-so4-ccd"
+        keys.append("sulfate")
     policy["name"] = "native-receptor-v1/" + "/".join(f"{k}={policy[k]}" for k in keys)
     return policy
 
@@ -165,6 +173,8 @@ def _native_policy_switches(policy: dict) -> list[str]:
         needed.append("--observed-v2000-carbon-stereo")
     if policy.get("solvent"):
         needed.append("--retain-edo-gol")
+    if policy.get("sulfate"):
+        needed.append("--retain-sulfate")
     return needed
 
 
@@ -222,9 +232,272 @@ def _omission_receipt(report: dict) -> dict:
     }
 
 
+SULFATE_POLICY = "so4-ccd-v1"
+SULFATE_CHARGE_DOMAIN = "native-gasteiger12-sulfate-approx-v1"
+SULFATE_ATOM_NAMES = ["S", "O1", "O2", "O3", "O4"]
+SULFATE_FORMAL_CHARGES = [0, 0, 0, -1, -1]
+SULFATE_FORMAL_TOTAL = -2
+# Partial charges are printed with 6 decimals: the sum of five rounded values may differ from
+# the printed total by <= 3e-6, and the unrounded total is -2 to < 1e-8 (Rust test).
+SULFATE_CHARGE_TOLERANCE = 1e-5
+SOLVENT_POLICY = "edo-gol-ccd-v1"
+LIGAND_STEREO_POLICY = "native-stereo-v2000-observed-carbon-parity-3d-v1"
+LIGAND_STEREO_COORDINATES = "source-atom-block-3d-angstrom-v1"
+# CCD heavy atoms and (hydrogen, parent) pairs, from fd-chem native_receptor/source.rs EDO_SPEC/GOL_SPEC.
+SOLVENT_CCD = {
+    "EDO": (
+        ["C1", "O1", "C2", "O2"],
+        [("H11", "C1"), ("H12", "C1"), ("HO1", "O1"), ("H21", "C2"), ("H22", "C2"), ("HO2", "O2")],
+    ),
+    "GOL": (
+        ["C1", "O1", "C2", "O2", "C3", "O3"],
+        [("H11", "C1"), ("H12", "C1"), ("HO1", "O1"), ("H2", "C2"), ("HO2", "O2"),
+         ("H31", "C3"), ("H32", "C3"), ("HO3", "O3")],
+    ),
+}
+SOURCE_HYDROGEN_FIELDS = (
+    "atom_name", "parent_atom_name", "source_serial", "source_line", "source_ordinal",
+    "source_formal_charge", "output_identity", "output_serial", "merged_parent_output_serial",
+    "transferred_charge_e",
+)
+
+
+def _is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_pos_int(v) -> bool:
+    return _is_int(v) and v >= 1
+
+
+def _is_num(v) -> bool:
+    """Finite real number (never bool); an int too large for a float is not finite-representable."""
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, float):
+        return math.isfinite(v)
+    if isinstance(v, int):
+        try:
+            return math.isfinite(float(v))
+        except OverflowError:
+            return False
+    return False
+
+
+def _is_char(v) -> bool:
+    return isinstance(v, str) and len(v) == 1
+
+
+def _int_list(v, n: int | None, positive: bool = False, distinct: bool = False) -> bool:
+    check = _is_pos_int if positive else _is_int
+    return (
+        isinstance(v, list) and (n is None or len(v) == n) and all(check(x) for x in v)
+        and (not distinct or len(set(v)) == len(v))
+    )
+
+
+def _residue_key(g: dict, what: str) -> tuple:
+    """Typed residue identity exactly as the CLI emits it (model/insertion code may be null)."""
+    model, chain, seq, icode = g.get("model"), g.get("chain"), g.get("residue_seq"), g.get("insertion_code")
+    if (
+        not (model is None or _is_int(model)) or not _is_char(chain) or not _is_int(seq)
+        or not (icode is None or _is_char(icode))
+    ):
+        raise ValueError(f"receptor report {what} residue identity is malformed")
+    return (model, chain, seq, icode)
+
+
+def _sulfate_group(g, what: str) -> tuple:
+    if not isinstance(g, dict):
+        raise ValueError(f"receptor report {what} is not an object")
+    key = _residue_key(g, what)
+    if g.get("residue_name") != "SO4":
+        raise ValueError(f"receptor report {what} residue_name is not SO4")
+    if g.get("policy") != SULFATE_POLICY or g.get("charge_domain") != SULFATE_CHARGE_DOMAIN:
+        raise ValueError(f"receptor report {what} policy/domain is unexpected")
+    if g.get("atom_names") != SULFATE_ATOM_NAMES:
+        raise ValueError(f"receptor report {what} atom_names are not S,O1-O4")
+    if not _int_list(g.get("source_serials"), 5, distinct=True):
+        raise ValueError(f"receptor report {what} source_serials is malformed")
+    for name in ("source_lines", "source_ordinals", "output_serials"):
+        if not _int_list(g.get(name), 5, positive=True, distinct=True):
+            raise ValueError(f"receptor report {what} {name} is malformed")
+    formal = g.get("formal_charges")
+    if not _int_list(formal, 5) or formal != SULFATE_FORMAL_CHARGES:
+        raise ValueError(f"receptor report {what} formal_charges are not the CCD SO4 charges")
+    declared = g.get("source_formal_charges")
+    if (
+        not isinstance(declared, list) or len(declared) != 5
+        or not all(d is None or (_is_int(d) and d == f) for d, f in zip(declared, formal))
+    ):
+        raise ValueError(f"receptor report {what} source_formal_charges conflict with CCD SO4")
+    if not _is_int(g.get("formal_total_e")) or g["formal_total_e"] != SULFATE_FORMAL_TOTAL:
+        raise ValueError(f"receptor report {what} formal_total_e is not -2")
+    pc, total = g.get("partial_charges_e"), g.get("partial_total_e")
+    if not isinstance(pc, list) or len(pc) != 5 or not all(_is_num(v) for v in pc) or not _is_num(total):
+        raise ValueError(f"receptor report {what} partial charges are malformed")
+    if abs(sum(pc) - total) > SULFATE_CHARGE_TOLERANCE:
+        raise ValueError(f"receptor report {what} partial_total_e is not the sum of partial_charges_e")
+    if abs(total - SULFATE_FORMAL_TOTAL) > SULFATE_CHARGE_TOLERANCE:
+        raise ValueError(f"receptor report {what} partial charge is not conserved at -2")
+    return key
+
+
+def _sulfate_receipt(rec: dict) -> dict:
+    """Strictly typed copy of the CLI's retained-sulfate receipt; any gap raises.
+
+    Called only when --retain-sulfate was requested, so a report from an older CLI that
+    lacks the keys fails the row instead of being read as "zero sulfate groups".
+    """
+    for key in ("retained_sulfate_policy", "retained_sulfate_charge_domain",
+                "retained_sulfate_group_count", "retained_sulfate_groups"):
+        if key not in rec:
+            raise ValueError(f"receptor report lacks {key}; sulfate retention was not applied")
+    if rec["retained_sulfate_policy"] != SULFATE_POLICY:
+        raise ValueError("receptor report retained_sulfate_policy is not " + SULFATE_POLICY)
+    if rec["retained_sulfate_charge_domain"] != SULFATE_CHARGE_DOMAIN:
+        raise ValueError("receptor report retained_sulfate_charge_domain is unexpected")
+    count, groups = rec["retained_sulfate_group_count"], rec["retained_sulfate_groups"]
+    if not _is_int(count) or count < 0 or not isinstance(groups, list) or len(groups) != count:
+        raise ValueError("receptor report retained_sulfate group count does not match its groups")
+    keys, seen = set(), {"source_lines": set(), "source_ordinals": set(), "output_serials": set()}
+    for i, g in enumerate(groups):
+        keys.add(_sulfate_group(g, f"retained_sulfate group {i}"))
+        for name, used in seen.items():
+            if used & set(g[name]):
+                raise ValueError(f"receptor report retained_sulfate groups share {name}")
+            used.update(g[name])
+    if len(keys) != len(groups):
+        raise ValueError("receptor report retained_sulfate groups repeat a residue identity")
+    return {
+        "retained_sulfate_policy": rec["retained_sulfate_policy"],
+        "retained_sulfate_charge_domain": rec["retained_sulfate_charge_domain"],
+        "retained_sulfate_group_count": count,
+        "retained_sulfate_groups": groups,
+    }
+
+
+def _source_hydrogens(g: dict, what: str, heavy_serials: list, heavy_lines: list) -> None:
+    """Complete CCD observed-H identity with the CLI's fixed united-atom disposition.
+
+    The CLI always prepares with UnitedNonpolarPolarRetained: a hydrogen on a carbon is
+    merged into that carbon (no output atom, charge transferred); one on an oxygen stays an
+    explicit output atom at its source coordinates.
+    """
+    heavy, pairs = SOLVENT_CCD[g["residue_name"]]
+    hs = g["source_hydrogens"]
+    if not isinstance(hs, list):
+        raise ValueError(f"receptor report {what} source_hydrogens is not a list")
+    for h in hs:
+        if not isinstance(h, dict) or any(k not in h for k in SOURCE_HYDROGEN_FIELDS):
+            raise ValueError(f"receptor report {what} source hydrogen is malformed")
+    if sorted((h["atom_name"], h["parent_atom_name"]) for h in hs if isinstance(h["atom_name"], str)
+              and isinstance(h["parent_atom_name"], str)) != sorted(pairs) or len(hs) != len(pairs):
+        raise ValueError(f"receptor report {what} observed hydrogens are not the complete CCD set")
+    serials, lines, ordinals = [], [], []
+    retained_out, merged_parent = [], {}
+    for h in hs:
+        if (
+            not _is_int(h["source_serial"]) or not _is_pos_int(h["source_line"])
+            or not _is_pos_int(h["source_ordinal"])
+            or not (h["source_formal_charge"] is None or (_is_int(h["source_formal_charge"]) and h["source_formal_charge"] == 0))
+        ):
+            raise ValueError(f"receptor report {what} source hydrogen identity is malformed")
+        serials.append(h["source_serial"]); lines.append(h["source_line"]); ordinals.append(h["source_ordinal"])
+        parent_is_carbon = h["parent_atom_name"].startswith("C")
+        want = "merged-into-parent" if parent_is_carbon else "retained"
+        if h["output_identity"] != want:
+            raise ValueError(f"receptor report {what} source hydrogen output identity contradicts its parent")
+        if want == "retained":
+            if (
+                not _is_pos_int(h["output_serial"]) or h["output_serial"] not in g["output_serials"]
+                or h["merged_parent_output_serial"] is not None or h["transferred_charge_e"] is not None
+            ):
+                raise ValueError(f"receptor report {what} retained source hydrogen is malformed")
+            retained_out.append(h["output_serial"])
+        else:
+            parent_serial = h["merged_parent_output_serial"]
+            if (
+                h["output_serial"] is not None or not _is_pos_int(parent_serial)
+                or parent_serial not in g["output_serials"] or not _is_num(h["transferred_charge_e"])
+                or merged_parent.setdefault(h["parent_atom_name"], parent_serial) != parent_serial
+            ):
+                raise ValueError(f"receptor report {what} merged source hydrogen is malformed")
+    if (
+        len(set(serials + heavy_serials)) != len(serials) + len(heavy_serials)
+        or len(set(lines + heavy_lines)) != len(lines) + len(heavy_lines)
+        or len(set(ordinals)) != len(ordinals)
+        or len(set(retained_out)) != len(retained_out)
+        or len(set(merged_parent.values())) != len(merged_parent)
+        or set(retained_out) & set(merged_parent.values())
+    ):
+        raise ValueError(f"receptor report {what} source hydrogen identities are not distinct")
+
+
+def _solvent_group(g, what: str) -> tuple:
+    """Validate one retained EDO/GOL group; returns (residue key, provenance class or None)."""
+    if not isinstance(g, dict):
+        raise ValueError(f"receptor report {what} is not an object")
+    key = _residue_key(g, what)
+    if g.get("residue_name") not in SOLVENT_CCD:
+        raise ValueError(f"receptor report {what} residue_name is not EDO/GOL")
+    heavy = SOLVENT_CCD[g["residue_name"]][0]
+    if g.get("atom_names") != heavy:
+        raise ValueError(f"receptor report {what} atom_names are not the CCD heavy atoms")
+    if not _int_list(g.get("source_serials"), len(heavy), distinct=True):
+        raise ValueError(f"receptor report {what} source_serials is malformed")
+    if not _int_list(g.get("source_lines"), len(heavy), positive=True, distinct=True):
+        raise ValueError(f"receptor report {what} source_lines is malformed")
+    out = g.get("output_serials")
+    if not _int_list(out, None, positive=True, distinct=True) or len(out) < len(heavy):
+        raise ValueError(f"receptor report {what} output_serials is malformed")
+    has_src, has_hs = "hydrogen_source" in g, "source_hydrogens" in g
+    if has_src != has_hs:
+        raise ValueError(f"receptor report {what} hydrogen provenance is half-present")
+    if not has_src:
+        return key, None
+    src, hs = g["hydrogen_source"], g["source_hydrogens"]
+    if src not in ("observed-source", "modeled-heavy-only") or not isinstance(hs, list):
+        raise ValueError(f"receptor report {what} hydrogen provenance is malformed")
+    if (src == "observed-source") != bool(hs):
+        raise ValueError(f"receptor report {what} hydrogen_source contradicts source_hydrogens")
+    if hs:
+        _source_hydrogens(g, what, g["source_serials"], g["source_lines"])
+    return key, src
+
+
+def _solvent_hydrogen_receipt(groups: list) -> str:
+    """Validate every retained group; return the source-hydrogen provenance class.
+
+    "none" = no retained groups (a true zero); "unknown" = groups from an older CLI that
+    emitted no hydrogen provenance on any group; "observed-source", "modeled-heavy-only" or
+    "mixed" otherwise. Any malformed group, half-present provenance, or a mix of legacy and
+    current groups raises (the CLI never emits it), regardless of group order.
+    """
+    if not isinstance(groups, list):
+        raise ValueError("receptor report retained_solvent_groups is not a list")
+    keys, classes, used = set(), [], set()
+    for i, g in enumerate(groups):
+        key, cls = _solvent_group(g, f"retained_solvent group {i}")
+        keys.add(key)
+        classes.append(cls)
+        if used & set(g["output_serials"]):
+            raise ValueError("receptor report retained_solvent groups share output_serials")
+        used.update(g["output_serials"])
+    if len(keys) != len(groups):
+        raise ValueError("receptor report retained_solvent groups repeat a residue identity")
+    if not groups:
+        return "none"
+    if all(c is None for c in classes):
+        return "unknown"
+    if any(c is None for c in classes):
+        raise ValueError("receptor report retained_solvent groups mix legacy and current provenance")
+    return classes[0] if len(set(classes)) == 1 else "mixed"
+
+
 def _native_receipt(stage_dir: Path, policy: dict) -> dict | None:
     """Per-target source identities of the opt-in decisions, from the CLI's own report."""
-    strict = bool(policy.get("ligand_stereo") or policy.get("solvent"))
+    strict = bool(policy.get("ligand_stereo") or policy.get("solvent") or policy.get("sulfate"))
     omit = bool(policy["omit_incomplete_outside_box"])
     if not (strict or omit):
         return None
@@ -235,23 +508,43 @@ def _native_receipt(stage_dir: Path, policy: dict) -> dict | None:
     report = json.loads(report_path.read_text(encoding="utf-8"))
     receipt: dict = {}
     if strict:
-        receipt = {
-            "receptor_options": report["receptor"]["options"],
-            "ligand_options": report["ligand"]["options"],
-        }
+        if not isinstance(report, dict):
+            raise ValueError("preparation report is not an object")
+        rec, lig = report.get("receptor"), report.get("ligand")
+        if not isinstance(rec, dict) or not isinstance(lig, dict):
+            raise ValueError("preparation report lacks its receptor/ligand objects")
+        if not isinstance(rec.get("options"), str) or not isinstance(lig.get("options"), str):
+            raise ValueError("preparation report receptor/ligand options are not strings")
+        receipt = {"receptor_options": rec["options"], "ligand_options": lig["options"]}
     if policy.get("ligand_stereo"):
-        lig = report["ligand"]
         for key in ("stereo_policy", "stereo_coordinates", "observed_parity_source_atoms"):
             if key not in lig:
                 raise ValueError(f"ligand report lacks {key}; opt-in stereo policy was not applied")
+        if lig["stereo_policy"] != LIGAND_STEREO_POLICY or lig["stereo_coordinates"] != LIGAND_STEREO_COORDINATES:
+            raise ValueError("ligand report stereo policy/coordinates are unexpected")
+        if not _int_list(lig["observed_parity_source_atoms"], None, positive=True, distinct=True):
+            raise ValueError("ligand report observed_parity_source_atoms is malformed")
         receipt["ligand_stereo_policy"] = lig["stereo_policy"]
         receipt["ligand_observed_parity_source_atoms"] = lig["observed_parity_source_atoms"]
     if policy.get("solvent"):
-        rec = report["receptor"]
-        if "retained_solvent_groups" not in rec:
-            raise ValueError("receptor report lacks retained_solvent_groups; retention was not applied")
+        for key in ("retained_solvent_groups", "retained_solvent_policy", "retained_solvent_group_count"):
+            if key not in rec:
+                raise ValueError(f"receptor report lacks {key}; retention was not applied")
+        if rec["retained_solvent_policy"] != SOLVENT_POLICY:
+            raise ValueError("receptor report retained_solvent_policy is not " + SOLVENT_POLICY)
+        groups, count = rec["retained_solvent_groups"], rec["retained_solvent_group_count"]
+        if not _is_int(count) or not isinstance(groups, list) or count != len(groups):
+            raise ValueError("receptor report retained_solvent group count does not match its groups")
         receipt["retained_solvent_policy"] = rec["retained_solvent_policy"]
-        receipt["retained_solvent_groups"] = rec["retained_solvent_groups"]
+        receipt["retained_solvent_group_count"] = count
+        receipt["retained_solvent_groups"] = groups
+        receipt["retained_solvent_hydrogen_provenance"] = _solvent_hydrogen_receipt(groups)
+    if policy.get("sulfate"):
+        receipt.update(_sulfate_receipt(rec))
+        if policy.get("solvent"):
+            solvent_out = {s for g in rec["retained_solvent_groups"] for s in g["output_serials"]}
+            if any(s in solvent_out for g in rec["retained_sulfate_groups"] for s in g["output_serials"]):
+                raise ValueError("receptor report solvent and sulfate groups share output_serials")
     if omit:
         receipt["incomplete_residue_omission"] = _omission_receipt(report)
     return receipt
@@ -741,6 +1034,8 @@ def _prepare_one_native(
             cmd.append("--observed-v2000-carbon-stereo")
         if policy.get("solvent"):
             cmd.append("--retain-edo-gol")
+        if policy.get("sulfate"):
+            cmd.append("--retain-sulfate")
         if cache_dir is not None:
             cmd.extend(["--cache-dir", str(cache_dir)])
         # The box lives in private temp storage, never in the stage directory, so the
@@ -810,11 +1105,13 @@ def prepare_cohort(
     allow_fixed_divalent_ions: bool = False,
     observed_v2000_carbon_stereo: bool = False,
     retain_edo_gol: bool = False,
+    retain_sulfate: bool = False,
 ) -> dict:
     """Prepare PoseBusters v2 targets cleanly and emit a 308-row manifest retaining failures."""
     policy = resolve_native_policy(
         native_prep, infer_disulfides, omit_incomplete_outside_box, allow_fixed_zinc,
         allow_fixed_divalent_ions, observed_v2000_carbon_stereo, retain_edo_gol,
+        retain_sulfate,
     )
     preflight = preflight_native_cli(ferrumdock_bin, policy) if native_prep else None
     pi.load_backend()
@@ -934,6 +1231,9 @@ def main() -> None:
     parser.add_argument("--retain-edo-gol", action="store_true",
                         help="native-only: pass --retain-edo-gol (complete neutral unlinked EDO/GOL "
                              "kept as fixed receptor atoms; never omitted)")
+    parser.add_argument("--retain-sulfate", action="store_true",
+                        help="native-only: pass --retain-sulfate (complete standalone SO4 kept as fixed "
+                             "receptor atoms; independent of --retain-edo-gol and the fixed-ion options)")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
@@ -941,7 +1241,7 @@ def main() -> None:
         resolve_native_policy(
             args.native_prep, args.infer_disulfides, args.omit_incomplete_outside_box,
             args.allow_fixed_zinc, args.allow_fixed_divalent_ions,
-            args.observed_v2000_carbon_stereo, args.retain_edo_gol,
+            args.observed_v2000_carbon_stereo, args.retain_edo_gol, args.retain_sulfate,
         )
     except ValueError as exc:
         parser.error(str(exc))
@@ -964,6 +1264,7 @@ def main() -> None:
         allow_fixed_divalent_ions=args.allow_fixed_divalent_ions,
         observed_v2000_carbon_stereo=args.observed_v2000_carbon_stereo,
         retain_edo_gol=args.retain_edo_gol,
+        retain_sulfate=args.retain_sulfate,
     )
     print(json.dumps(manifest["summary"], indent=2, sort_keys=True))
 

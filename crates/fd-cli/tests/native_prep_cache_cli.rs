@@ -656,3 +656,85 @@ fn stereo_and_solvent_opt_ins_isolate_cache_keys_and_replay_with_receipts() {
             .contains("\"cache_hit\": true")
     );
 }
+
+#[test]
+fn sulfate_policy_isolates_cache_keys_and_replays_with_receipts() {
+    let scratch = Scratch::new("sulfate-keys");
+    let pdb = setup(&scratch);
+    let so4_pdb = scratch.path("so4.pdb");
+    let sites = [
+        ("S", [10.0, -6.0, 1.0]),
+        ("O1", [10.849, -5.151, 1.849]),
+        ("O2", [10.849, -6.849, 0.151]),
+        ("O3", [9.151, -5.151, 0.151]),
+        ("O4", [9.151, -6.849, 1.849]),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, (n, p))| {
+        format!(
+            "HETATM{:>5}  {n:<3} SO4 A 301    {:8.3}{:8.3}{:8.3}  1.00 20.00          {:>2}\n",
+            30 + i,
+            p[0],
+            p[1],
+            p[2],
+            &n[..1]
+        )
+    })
+    .collect::<Vec<_>>()
+    .concat();
+    fs::write(
+        &so4_pdb,
+        MINI_RECEPTOR_PDB.replace("TER\nEND\n", &format!("TER\n{sites}END\n")),
+    )
+    .unwrap();
+    let cache = scratch.path("cache");
+    let rec = |tag: &str, src: &str, extra: &[&str]| {
+        let out = scratch.path(tag);
+        let mut args = vec![
+            "prepare-receptor-native",
+            "--pdb",
+            src,
+            "--out-dir",
+            &out,
+            "--cache-dir",
+            &cache,
+        ];
+        args.extend_from_slice(extra);
+        let res = bin(&args);
+        (out, res)
+    };
+
+    // Absence of the policy never shares an entry with a requested policy, and a
+    // rejected (policy-off) preparation is not rescued by a cached policy-on entry.
+    let (_, base) = rec("r0", &pdb, &[]);
+    let base = ok(&base);
+    let (on_dir, on) = rec("r1", &so4_pdb, &["--retain-sulfate"]);
+    let on = ok(&on);
+    assert!(on.contains("cache_hit = false"), "{on}");
+    let (_, off) = rec("r2", &so4_pdb, &[]);
+    assert!(!off.status.success());
+    let (_, empty) = rec("r3", &pdb, &["--retain-sulfate"]);
+    let empty = ok(&empty);
+    assert_ne!(key_of(&base), key_of(&empty));
+    assert_ne!(key_of(&base), key_of(&on));
+    let (_, both) = rec("r4", &pdb, &["--retain-sulfate", "--retain-edo-gol"]);
+    let both = ok(&both);
+    let (_, edo) = rec("r5", &pdb, &["--retain-edo-gol"]);
+    let edo = ok(&edo);
+    assert_ne!(key_of(&both), key_of(&edo));
+    assert_ne!(key_of(&both), key_of(&empty));
+
+    // Replay is byte-identical and keeps the sulfate receipts.
+    let (replay_dir, replay) = rec("r6", &so4_pdb, &["--retain-sulfate"]);
+    let replay = ok(&replay);
+    assert!(replay.contains("cache_hit = true"), "{replay}");
+    assert_eq!(key_of(&on), key_of(&replay));
+    for name in ["receptor.pdbqt", "receptor.fdmol", "preparation.json"] {
+        assert_eq!(read(&on_dir, name), read(&replay_dir, name), "{name}");
+    }
+    assert!(
+        String::from_utf8_lossy(&read(&replay_dir, "preparation.json"))
+            .contains("\"retained_sulfate_group_count\": 1")
+    );
+}

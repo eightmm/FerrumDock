@@ -417,6 +417,7 @@ fn observed_v2000_carbon_stereo_is_an_explicit_recorded_opt_in() {
     assert!(report.contains("\"stereo_coordinates\": \"source-atom-block-3d-angstrom-v1\""));
     assert!(report.contains("\"observed_parity_source_atoms\": [1]"));
     assert!(report.contains("stereo=native-stereo-v2000-observed-carbon-parity-3d-v1"));
+    assert!(report.contains("validation=monocycle-proof-v1"), "{report}");
     assert!(report.ends_with("]\n}\n"));
 
     // A flagged record needs no relaxation: identical molecule files, default
