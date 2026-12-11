@@ -3,10 +3,12 @@ use fd_chem::gateway::{
     NativeLigandRejection, SdfVersion, ValidatedChemicalState,
 };
 use fd_chem::native_ligand::{
-    prepare_sdf_ligand, prepare_sdf_ligand_with_stereo_policy, HydrogenAddition, NativeAtomId,
-    NativeLigandError, NativeLigandOptions, NativeLigandPreparation, NativeProfile,
+    prepare_sdf_ligand, prepare_sdf_ligand_with_observed_phosphorus,
+    prepare_sdf_ligand_with_stereo_policy, HydrogenAddition, NativeAtomId, NativeLigandError,
+    NativeLigandOptions, NativeLigandPreparation, NativePhosphorusPreparation, NativeProfile,
     NativeStereoPolicy, PartialChargeModel, MAX_SDF_BYTES, MAX_SOURCE_ATOMS, STEREO_COORDINATES,
-    STEREO_POLICY_OBSERVED_CARBON, STEREO_POLICY_STRICT,
+    STEREO_POLICY_OBSERVED_CARBON, STEREO_POLICY_OBSERVED_CARBON_AND_PHOSPHORUS,
+    STEREO_POLICY_OBSERVED_PHOSPHORUS, STEREO_POLICY_STRICT,
 };
 use fd_chem::stereo::{BondStereo, ChiralParity};
 use fd_chem::{
@@ -2353,4 +2355,404 @@ fn ring_symmetry_enforces_caps_and_keeps_unsupported_and_existing_gates_closed()
             "unresolved alkene substituent equivalence"
         ))
     ));
+}
+
+// ---- observed neutral oxo-P(V) parity (explicit additive entry point) ----
+
+/// Logical atoms: 1 P, 2 P=O, 3 P-OH, 4 and 5 bridging O (4-methyl, 5-ethyl),
+/// 6 hydroxyl H, then the carbon/H substituents. `order[l - 1]` is the 0-based
+/// source row of logical atom `l`; `rotate` rigidly rotates every coordinate.
+fn p_motif(
+    order: &[usize],
+    rotate: bool,
+    parity: u8,
+    ethyl: bool,
+) -> (Vec<Atom<'static>>, Vec<Connection>) {
+    let dirs: [[f64; 3]; 4] = [[1., 1., 1.], [1., -1., -1.], [-1., 1., -1.], [-1., -1., 1.]];
+    let unit = |v: [f64; 3]| {
+        let n = v.iter().map(|c| c * c).sum::<f64>().sqrt();
+        [v[0] / n, v[1] / n, v[2] / n]
+    };
+    let add =
+        |a: [f64; 3], b: [f64; 3], k: f64| [a[0] + k * b[0], a[1] + k * b[1], a[2] + k * b[2]];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    // Three hydrogens (or fewer) around `c`, pointing away along `u`.
+    let fan = |c: [f64; 3], u: [f64; 3], n: usize| -> Vec<[f64; 3]> {
+        let e1 = unit(cross(u, [0.3, 0.5, 0.8]));
+        let e2 = cross(u, e1);
+        (0..n)
+            .map(|k| {
+                let phi = 2.0 * std::f64::consts::PI * k as f64 / n as f64 + 0.4;
+                let radial = add([0.; 3], e1, phi.cos());
+                let radial = add(radial, e2, phi.sin());
+                add(add(c, u, 0.36), radial, 1.03)
+            })
+            .collect()
+    };
+    let mut atoms: Vec<([f64; 3], &'static str)> = vec![([0.; 3], "P")];
+    let mut bonds: Vec<Connection> = vec![(1, 2, 2), (1, 3, 1), (1, 4, 1), (1, 5, 1)];
+    let mut oxygen = [[0.; 3]; 4];
+    for (k, d) in dirs.iter().enumerate() {
+        oxygen[k] = add([0.; 3], unit(*d), if k == 0 { 1.48 } else { 1.60 });
+        atoms.push((oxygen[k], "O"));
+    }
+    let u = |k: usize| unit(dirs[k]);
+    atoms.push((add(oxygen[1], u(1), 0.96), "H"));
+    bonds.push((3, 6, 1));
+    let carbon = |from: usize,
+                  k: usize,
+                  hydrogens: usize,
+                  atoms: &mut Vec<_>,
+                  bonds: &mut Vec<Connection>| {
+        let c = add(oxygen[k], u(k), 1.43);
+        atoms.push((c, "C"));
+        let ci = atoms.len();
+        bonds.push((from, ci, 1));
+        for h in fan(c, u(k), hydrogens) {
+            atoms.push((h, "H"));
+            bonds.push((ci, atoms.len(), 1));
+        }
+        (ci, c)
+    };
+    carbon(4, 2, 3, &mut atoms, &mut bonds);
+    if ethyl {
+        let (ci, c) = carbon(5, 3, 2, &mut atoms, &mut bonds);
+        let methyl = add(c, u(3), 1.52);
+        atoms.push((methyl, "C"));
+        let mi = atoms.len();
+        bonds.push((ci, mi, 1));
+        for h in fan(methyl, u(3), 3) {
+            atoms.push((h, "H"));
+            bonds.push((mi, atoms.len(), 1));
+        }
+    } else {
+        carbon(5, 3, 3, &mut atoms, &mut bonds);
+    }
+    let rotate_point = |p: [f64; 3]| {
+        if rotate {
+            // 90 degrees about z, then 90 degrees about x.
+            let q = [-p[1], p[0], p[2]];
+            [q[0], -q[2], q[1]]
+        } else {
+            p
+        }
+    };
+    let total = atoms.len();
+    let mut placed: Vec<Option<Atom<'static>>> = vec![None; total];
+    for (l, (position, symbol)) in atoms.into_iter().enumerate() {
+        let row = if l < order.len() { order[l] } else { l };
+        let [x, y, z] = rotate_point(position);
+        placed[row] = Some(Atom {
+            symbol,
+            position: [x, y, z],
+            options: "",
+            parity: if l == 0 { parity } else { 0 },
+        });
+    }
+    let remap = |l: usize| {
+        if l <= order.len() {
+            order[l - 1] + 1
+        } else {
+            l
+        }
+    };
+    (
+        placed.into_iter().map(Option::unwrap).collect(),
+        bonds
+            .into_iter()
+            .map(|(a, b, o)| (remap(a), remap(b), o))
+            .collect(),
+    )
+}
+
+const IDENTITY: [usize; 6] = [0, 1, 2, 3, 4, 5];
+
+fn p_prepare(
+    text: &str,
+    version: SdfVersion,
+    profile: NativeProfile,
+    addition: HydrogenAddition,
+    carbon: NativeStereoPolicy,
+) -> Result<NativePhosphorusPreparation, NativeLigandError> {
+    prepare_sdf_ligand_with_observed_phosphorus(
+        text.as_bytes(),
+        version,
+        options(profile, addition),
+        carbon,
+    )
+}
+
+fn p_ok(text: &str) -> Result<NativePhosphorusPreparation, NativeLigandError> {
+    p_prepare(
+        text,
+        SdfVersion::V2000,
+        NativeProfile::Vina,
+        HydrogenAddition::ExplicitOnly,
+        NativeStereoPolicy::Strict,
+    )
+}
+
+/// The one parity mark in {1, 2} that agrees with the fixture geometry.
+fn p_agreeing(order: &[usize], rotate: bool) -> u8 {
+    let agreeing: Vec<u8> = [1u8, 2]
+        .into_iter()
+        .filter(|&parity| {
+            let (atoms, bonds) = p_motif(order, rotate, parity, true);
+            p_ok(&v2000(&atoms, &bonds, false)).is_ok()
+        })
+        .collect();
+    assert_eq!(agreeing.len(), 1, "exactly one mark can match the geometry");
+    agreeing[0]
+}
+
+fn p_text(parity: u8) -> String {
+    let (atoms, bonds) = p_motif(&IDENTITY, false, parity, true);
+    v2000(&atoms, &bonds, false)
+}
+
+fn p_err(result: Result<NativePhosphorusPreparation, NativeLigandError>) -> String {
+    format!("{:?}", result.expect_err("must fail closed"))
+}
+
+const P_UNSUPPORTED: &str = "stereogenic phosphorus center is unsupported";
+
+#[test]
+fn observed_phosphorus_parity_is_additive_and_maps_prepared_atoms() {
+    let parity = p_agreeing(&IDENTITY, false);
+    let text = p_text(parity);
+    // Legacy entry points keep their historical rejection and bytes.
+    for legacy in [
+        prepare_sdf_ligand(
+            text.as_bytes(),
+            SdfVersion::V2000,
+            options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+        ),
+        prepare_sdf_ligand_with_stereo_policy(
+            text.as_bytes(),
+            SdfVersion::V2000,
+            options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+            NativeStereoPolicy::ObservedV2000CarbonParity3d,
+        ),
+    ] {
+        assert!(matches!(
+            legacy,
+            Err(NativeLigandError::Atom(AtomId(1), P_UNSUPPORTED))
+        ));
+    }
+    for profile in [NativeProfile::Vina, NativeProfile::Vinardo] {
+        let admitted = p_prepare(
+            &text,
+            SdfVersion::V2000,
+            profile,
+            HydrogenAddition::ExplicitOnly,
+            NativeStereoPolicy::Strict,
+        )
+        .unwrap();
+        assert_eq!(
+            admitted.policy_identifier(),
+            STEREO_POLICY_OBSERVED_PHOSPHORUS
+        );
+        let prep = admitted.preparation();
+        assert_eq!(prep.charges().model, PartialChargeModel::ApproximateSigmaV1);
+        exact_source_coords(prep);
+        // The old provenance is untouched by the additive option.
+        let provenance = prep.stereo_provenance();
+        assert_eq!(provenance.policy, NativeStereoPolicy::Strict);
+        assert_eq!(provenance.policy_identifier, STEREO_POLICY_STRICT);
+        assert!(provenance.observed_parity_centers.is_empty());
+        let [center] = admitted.observed_phosphorus_centers() else {
+            panic!("exactly one admitted center");
+        };
+        assert_eq!(center.center, AtomId(1));
+        assert_eq!(
+            center.ordered_neighbors,
+            [AtomId(2), AtomId(3), AtomId(4), AtomId(5)]
+        );
+        assert_eq!(center.terminal_oxo, AtomId(2));
+        assert_eq!(center.hydroxyl_oxygen, AtomId(3));
+        assert_eq!(center.hydroxyl_hydrogen, AtomId(6));
+        assert_eq!(center.bridging_oxygens, [AtomId(4), AtomId(5)]);
+        assert_eq!(center.source_parity, parity);
+        let expected = if parity == 1 {
+            ChiralParity::Cw
+        } else {
+            ChiralParity::Ccw
+        };
+        assert_eq!(center.parity, expected);
+        let recorded = &prep.stereo().tetrahedral_centers[0];
+        assert_eq!((recorded.center_atom, recorded.parity), (0, expected));
+        // Prepared indices are distinct, verified atoms bonded to the center.
+        let atoms = prep.prepared().atoms();
+        assert_eq!(
+            atoms[center.prepared_center].id,
+            NativeAtomId::Source(AtomId(1))
+        );
+        let mut seen = vec![center.prepared_center];
+        for (id, &prepared) in center
+            .ordered_neighbors
+            .iter()
+            .zip(&center.prepared_ordered_neighbors)
+        {
+            assert_eq!(atoms[prepared].id, NativeAtomId::Source(*id));
+            assert!(!seen.contains(&prepared));
+            seen.push(prepared);
+            assert!(prep.prepared().bonds().iter().any(|b| {
+                (b.atom_a, b.atom_b) == (center.prepared_center, prepared)
+                    || (b.atom_b, b.atom_a) == (center.prepared_center, prepared)
+            }));
+        }
+    }
+}
+
+#[test]
+fn observed_phosphorus_parity_tracks_reordering_and_rigid_rotation() {
+    let base = p_agreeing(&IDENTITY, false);
+    // A rigid rotation keeps both the geometry's handedness and the mark.
+    assert_eq!(p_agreeing(&IDENTITY, true), base);
+    // Swapping two neighbor rows flips the mark that matches the same geometry.
+    let swapped = [0, 2, 1, 3, 4, 5];
+    assert_eq!(p_agreeing(&swapped, false), 3 - base);
+    let (atoms, bonds) = p_motif(&swapped, false, 3 - base, true);
+    let admitted = p_ok(&v2000(&atoms, &bonds, false)).unwrap();
+    let [center] = admitted.observed_phosphorus_centers() else {
+        panic!("exactly one admitted center");
+    };
+    // Receipts follow the moved rows: logical P=O now sits in source row 3.
+    assert_eq!(center.terminal_oxo, AtomId(3));
+    assert_eq!(center.hydroxyl_oxygen, AtomId(2));
+    assert_eq!(
+        center.ordered_neighbors,
+        [AtomId(2), AtomId(3), AtomId(4), AtomId(5)]
+    );
+    // The wrong mark for the reordered rows is rejected against the geometry.
+    let (atoms, bonds) = p_motif(&swapped, false, base, true);
+    assert!(p_err(p_ok(&v2000(&atoms, &bonds, false))).contains("disagrees with the 3D conformer"));
+}
+
+#[test]
+fn observed_phosphorus_option_composes_with_carbon_and_keeps_ordinary_phosphorus() {
+    let parity = p_agreeing(&IDENTITY, false);
+    let text = p_text(parity);
+    let composed = p_prepare(
+        &text,
+        SdfVersion::V2000,
+        NativeProfile::Vina,
+        HydrogenAddition::ExplicitOnly,
+        NativeStereoPolicy::ObservedV2000CarbonParity3d,
+    )
+    .unwrap();
+    assert_eq!(
+        composed.policy_identifier(),
+        STEREO_POLICY_OBSERVED_CARBON_AND_PHOSPHORUS
+    );
+    assert_eq!(
+        composed.preparation().stereo_provenance().policy_identifier,
+        STEREO_POLICY_OBSERVED_CARBON
+    );
+    // The phosphorus option does not relax carbon; the carbon policy still does.
+    let (atoms, bonds) = tetrahedron();
+    let flag_clear = v2000(&atoms, &bonds, false);
+    assert!(p_ok(&flag_clear).is_err());
+    assert!(p_prepare(
+        &flag_clear,
+        SdfVersion::V2000,
+        NativeProfile::Vina,
+        HydrogenAddition::ExplicitOnly,
+        NativeStereoPolicy::ObservedV2000CarbonParity3d,
+    )
+    .is_ok());
+    // A nonstereogenic phosphate still prepares identically with no receipt.
+    let (atoms, bonds) = methyl_phosphate();
+    let ordinary = v3000(&atoms, &bonds, false);
+    let legacy = prepare(&ordinary, NativeProfile::Vina);
+    let via_option = p_prepare(
+        &ordinary,
+        SdfVersion::V3000,
+        NativeProfile::Vina,
+        HydrogenAddition::CompleteValence,
+        NativeStereoPolicy::Strict,
+    )
+    .unwrap();
+    assert!(via_option.observed_phosphorus_centers().is_empty());
+    assert_eq!(
+        format!("{:?}", via_option.preparation().prepared().atoms()),
+        format!("{:?}", legacy.prepared().atoms())
+    );
+}
+
+#[test]
+fn observed_phosphorus_parity_fails_closed_outside_its_scope() {
+    let parity = p_agreeing(&IDENTITY, false);
+    let (atoms, bonds) = p_motif(&IDENTITY, false, parity, true);
+    let good = v2000(&atoms, &bonds, false);
+    // Missing, unsupported and conflicting parity marks.
+    for bad in [0, 3, 3 - parity] {
+        let (atoms, bonds) = p_motif(&IDENTITY, false, bad, true);
+        let text = v2000(&atoms, &bonds, false);
+        assert!(p_ok(&text).is_err(), "parity {bad}");
+    }
+    // A set chiral flag, V3000 and every other profile or hydrogen policy.
+    assert!(p_ok(&v2000(&atoms, &bonds, true)).is_err());
+    for profile in [NativeProfile::Ad4, NativeProfile::FerrumS0] {
+        assert!(p_prepare(
+            &good,
+            SdfVersion::V2000,
+            profile,
+            HydrogenAddition::ExplicitOnly,
+            NativeStereoPolicy::Strict
+        )
+        .is_err());
+    }
+    assert!(p_prepare(
+        &good,
+        SdfVersion::V2000,
+        NativeProfile::Vina,
+        HydrogenAddition::CompleteValence,
+        NativeStereoPolicy::Strict
+    )
+    .is_err());
+    // Unobserved hydroxyl H (implicit under CompleteValence) never passes.
+    let (mut no_h_atoms, mut no_h_bonds) = p_motif(&IDENTITY, false, parity, true);
+    no_h_atoms.remove(5);
+    no_h_bonds = no_h_bonds
+        .into_iter()
+        .filter(|&(a, b, _)| a != 6 && b != 6)
+        .map(|(a, b, o)| (a - usize::from(a > 6), b - usize::from(b > 6), o))
+        .collect();
+    assert!(p_prepare(
+        &v2000(&no_h_atoms, &no_h_bonds, false),
+        SdfVersion::V2000,
+        NativeProfile::Vina,
+        HydrogenAddition::CompleteValence,
+        NativeStereoPolicy::Strict
+    )
+    .is_err());
+    // Charge, isotope on P or O and tied bridging substituents (no stereocenter).
+    for (record, label) in [
+        ("M  CHG  1   2   1\n", "charged oxo"),
+        ("M  CHG  1   3  -1\n", "charged hydroxyl"),
+        ("M  ISO  1   1  32\n", "isotopic P"),
+        ("M  ISO  1   2  18\n", "isotopic O"),
+    ] {
+        let text = good.replace("M  END\n", &format!("{record}M  END\n"));
+        assert!(p_ok(&text).is_err(), "{label}");
+    }
+    let (tied_atoms, tied_bonds) = p_motif(&IDENTITY, false, parity, false);
+    assert!(p_ok(&v2000(&tied_atoms, &tied_bonds, false)).is_err());
+    // Wrong shape: a second P=O in place of the hydroxyl.
+    let mut wrong_bonds = bonds.clone();
+    wrong_bonds[1] = (1, 3, 2);
+    assert!(p_ok(&v2000(&atoms, &wrong_bonds, false)).is_err());
+    // Collapsed geometry cannot satisfy the robust tetrahedron requirement.
+    let mut flat = atoms.clone();
+    for a in flat.iter_mut().take(5) {
+        a.position[2] = 0.;
+    }
+    assert!(p_ok(&v2000(&flat, &bonds, false)).is_err());
 }

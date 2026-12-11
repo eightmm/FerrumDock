@@ -336,3 +336,36 @@ rejected; parity-marked centers still fail closed. Failed preparations are never
 cached (`native_prep_cache::resolve` stores only successful bundles) and the strict
 option text keeps its keys, so no stale replay or stale validation result exists.
 This is read from source, not measured on a corpus.
+
+## Observed neutral oxo-P(V) parity (additive API)
+
+`prepare_sdf_ligand_with_observed_phosphorus(bytes, version, options,
+carbon_policy)` is a separate library entry point; `NativeStereoPolicy`,
+`StereoProvenance`, `prepare_sdf_ligand` and
+`prepare_sdf_ligand_with_stereo_policy` are unchanged, and `carbon_policy` is
+applied independently exactly as there. It privately reuses the same source
+admission, geometry and stereo path and returns a `NativePhosphorusPreparation`
+(the ordinary `NativeLigandPreparation` plus `observed_phosphorus_centers()` and
+`policy_identifier()`:
+`native-stereo-v2000-observed-neutral-oxo-pv-parity-3d-v1`, or
+`native-stereo-v2000-observed-carbon-and-neutral-oxo-pv-parity-3d-v1` when the
+carbon policy is also set).
+
+Scope (everything else keeps the historical "stereogenic phosphorus center is
+unsupported" or parity error): V2000 3D only, Vina/Vinardo,
+`HydrogenAddition::ExplicitOnly`, chiral flag clear; an exact neutral
+nonisotopic P(V) with four neutral nonisotopic oxygen neighbors: one terminal
+`P=O`, one terminal single-bond `P-OH` with an explicit source hydrogen, and two
+singly bonded bridging oxygens (`P-O-C` or `P-O-P` to a phosphate P) whose
+substituents are constitutionally distinct. The explicit atom parity must be 1
+or 2, agree with the unmodified source geometry and form a robust tetrahedron
+(same 0.25 sub-volume rule as carbon). Missing/0/3/conflicting parity, charge,
+isotopes, alternative attachments, unobserved H, resonance and other profiles
+fail closed; no stereoisomer or resonance form is inferred. Approximate charge
+provenance is unchanged (`ApproximateSigmaV1`). Each receipt
+(`ObservedPhosphorusCenter`) carries the 1-based source P, ordered O neighbors,
+oxo/hydroxyl/bridging roles, raw and validated parity, and verified indices of
+the P and its four O neighbors in `prepared().atoms()`. Legacy `StereoMetadata`
+is not projected onto prepared atoms. Evidence is fixture-level (CCD-style
+motif, reorder/rotation, composition, negatives); no corpus recovery is
+measured.
