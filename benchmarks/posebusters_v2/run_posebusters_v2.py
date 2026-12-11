@@ -42,6 +42,7 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 from freeze_sources import ID_RE as ROSTER_ID_RE, parse_roster  # noqa: E402
+import run_journal as RJ  # noqa: E402
 
 RMSD_THRESHOLD = 2.0
 DEFAULT_SEEDS = (42, 43, 44, 45, 46)
@@ -485,6 +486,7 @@ def _optional_lock(lock_path: Path | None):
 DOCK_RUN_SCHEMA = "fd-dock-run-v1"
 AD4_DOCK_SCHEMA = "fd-ad4-dock-v1"
 MEASURED_SYMMETRY_METHOD = "rdkit_chiral_substruct"
+METRICS_VERSION = "fd-posebusters-v2-metrics-v2"
 
 
 def _resolve_resident_mc(backend: str, scoring: str, requested: bool) -> dict:
@@ -812,6 +814,207 @@ def _require_symmetry_evaluator() -> None:
                            "invoke the runner with the pinned chemistry interpreter (separate from --pb-python)") from exc
 
 
+def _new_row(row: dict, tid: str, seed: int, args, resident: dict, prepared_hashes: dict, input_hashes: dict) -> dict:
+    return {
+        "target_id": tid,
+        "pdb_id": row.get("pdb_id"),
+        "ccd_id": row.get("ccd_id"),
+        "seed": seed,
+        "exact_pdb_overlap": bool(row.get("exact_pdb_overlap", False)),
+        "active_torsions": row.get("active_torsions"),
+        "torsion_stratum": _torsion_stratum(row),
+        "prep_status": row["prep_status"],
+        "backend": args.backend,
+        "scoring": args.scoring,
+        "optimizer": args.optimizer,
+        "resident_mc": resident["resolved"],
+        "prepared_sha256": dict(prepared_hashes),
+        "input_sha256": dict(input_hashes),
+    }
+
+
+def _declared_prepared_hashes(row: dict) -> dict:
+    declared = row.get("prepared_sha256")
+    declared = declared if isinstance(declared, dict) else {}
+    return {name: value for name in PREPARED_FILES
+            if isinstance(value := declared.get(name), str) and re.fullmatch(r"[0-9a-f]{64}", value)}
+
+
+def _journal_identity(args, manifest_sha256: str, binary_sha256: str, roster_receipt, resident: dict,
+                      targets: list[dict], scope: str) -> dict:
+    """Everything that fixes the scientific work of a run; a resumed run must reproduce it exactly."""
+    try:
+        import rdkit
+        rdkit_version = rdkit.__version__
+    except Exception:
+        rdkit_version = None
+    plan = [[t["target_id"], t["prep_status"], _declared_prepared_hashes(t)] for t in targets]
+    code = {name: _sha256(Path(__file__).resolve().parent / name)
+            for name in ("run_posebusters_v2.py", "run_journal.py")}
+    identity = {
+        "journal_schema": RJ.SCHEMA,
+        "manifest_sha256": manifest_sha256,
+        "plan_sha256": RJ.digest_of(plan),
+        "expected_roster": roster_receipt,
+        "ferrumdock_bin_sha256": binary_sha256,
+        "backend": args.backend,
+        "scoring": args.scoring,
+        "optimizer": args.optimizer,
+        "resident_mc_policy": resident,
+        "seeds": list(args.seeds),
+        "num_modes": args.num_modes,
+        "requested_exhaustiveness": args.exhaustiveness,
+        "requested_mc_steps": args.mc_steps,
+        "requested_local_evals": args.local_evals,
+        "timeout_s": args.timeout_s,
+        "skip_pb": bool(args.skip_pb),
+        "run_scope": scope,
+        "metrics_version": METRICS_VERSION,
+        "rdkit_version": rdkit_version,
+        "code_sha256": code,
+    }
+    return json.loads(json.dumps(identity, allow_nan=False))
+
+
+def _check_replayed_rows(replayed: dict, targets: list[dict], args, resident: dict) -> None:
+    """Journaled rows must carry exactly the planned static identity fields (no foreign/edited rows)."""
+    by_id = {t["target_id"]: t for t in targets}
+    for (tid, seed), got in replayed.items():
+        expected = _new_row(by_id[tid], tid, seed, args, resident, _declared_prepared_hashes(by_id[tid]), {})
+        expected.pop("input_sha256")
+        if {k: got.get(k) for k in expected} != json.loads(json.dumps(expected)):
+            raise RJ.JournalError("foreign_row", f"{tid} seed {seed} differs from its planned identity")
+        planned_status = by_id[tid]["prep_status"]
+        if planned_status != "prepared" and got.get("status") != planned_status:
+            raise RJ.JournalError("foreign_row", f"{tid} seed {seed} status differs from its preparation status")
+        if planned_status == "prepared" and got.get("status") in ("prep_failed", "missing_source"):
+            raise RJ.JournalError("foreign_row", f"{tid} seed {seed} status differs from its preparation status")
+
+
+def _records_text(records: list[dict]) -> str:
+    return "".join(json.dumps(row, sort_keys=True, allow_nan=False) + "\n" for row in records)
+
+
+def _fsync_path(path: Path, directory: bool = False) -> None:
+    fd = os.open(path, os.O_RDONLY | (os.O_DIRECTORY if directory else 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _stage_records(path: Path, text: str) -> None:
+    with lzma.open(path, "xt", encoding="utf-8") as rows_stream:
+        rows_stream.write(text)
+    _fsync_path(path)
+
+
+def _summary_body(args, manifest: dict, manifest_sha256: str, binary_sha256: str, roster_receipt,
+                  scope: str, targets: list[dict], resident: dict, coverage: dict, records: list[dict],
+                  pb_version, helper_restarts: int, generated_utc: str) -> dict:
+    """The summary except records_sha256, which is bound only when the records file is final."""
+    return {
+        "schema": "fd-posebusters-v2-summary-v1",
+        "metrics_version": METRICS_VERSION,
+        "generated_utc": generated_utc,
+        "manifest_path": args.manifest.name,
+        "manifest_sha256": manifest_sha256,
+        "ferrumdock_bin": args.ferrumdock.name,
+        "ferrumdock_bin_sha256": binary_sha256,
+        "records_sha256": None,
+        "expected_roster": roster_receipt,
+        "run_scope": scope,
+        "full_cohort_target_count": FULL_COHORT_TARGETS,
+        "selected_target_count": len(targets),
+        "prep_arm": manifest.get("prep_arm"),
+        "backend": args.backend,
+        "scoring": args.scoring,
+        "optimizer": args.optimizer,
+        "requested_exhaustiveness": args.exhaustiveness,
+        "requested_mc_steps": args.mc_steps,
+        "requested_local_evals": args.local_evals,
+        "num_modes": args.num_modes,
+        "timeout_s": args.timeout_s,
+        "resident_mc": resident["resolved"],
+        "resident_mc_policy": resident,
+        "seeds": list(args.seeds),
+        "plan_coverage": {**coverage, "records": len(records)},
+        "posebusters_version": pb_version,
+        "posebusters_helper_restarts": helper_restarts,
+        "aggregates": aggregate_all(records, expected_pb=not args.skip_pb),
+    }
+
+
+def _publish(staging: Path, summary: dict, jsonl_path: Path, summary_path: Path, link_records: bool) -> None:
+    """No-replace links: records first, summary (the completion marker) last.
+
+    Each file is fsynced before it is linked and the directory entry is fsynced before the next
+    step, so a visible completion marker implies durable records after power loss.
+    """
+    staged_summary = staging / summary_path.name
+    with open(staged_summary, "x", encoding="utf-8") as stream:
+        stream.write(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    out_dir = summary_path.parent
+    if link_records:
+        os.link(staging / jsonl_path.name, jsonl_path)
+    else:
+        _fsync_path(jsonl_path)  # adopted records may have been linked but never flushed
+    _fsync_path(out_dir, directory=True)
+    # summary.json is the completion marker and is never visible partially written.
+    os.link(staged_summary, summary_path)
+    _fsync_path(out_dir, directory=True)
+
+
+def _xz_equals(path: Path, expected: bytes) -> bool:
+    """Stream-decode a single xz stream under memory and output bounds; True only for exact equality."""
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > len(expected) + (1 << 20):
+        return False
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=1 << 28)
+    produced = 0
+    with open(path, "rb") as stream:
+        while not decoder.eof:
+            data = stream.read(1 << 20) if decoder.needs_input else b""
+            if decoder.needs_input and not data:
+                return False
+            out = decoder.decompress(data, max_length=min(1 << 20, len(expected) - produced + 1))
+            if out != expected[produced:produced + len(out)] or produced + len(out) > len(expected):
+                return False
+            produced += len(out)
+        return produced == len(expected) and not decoder.unused_data and not stream.read(1)
+
+
+def _recover_publication(final: dict, replay_rows: list[dict], build, staging: Path,
+                         jsonl_path: Path, summary_path: Path) -> dict:
+    """Finish a publication that crashed after the journal's final marker, only with exact proof.
+
+    The journaled marker fixes the rows' content digest, the summary digest and the run-level
+    values. The summary is rebuilt from journaled rows and the records file, when present, must
+    decode to exactly those rows. Anything else fails closed.
+    """
+    text = _records_text(replay_rows)
+    if hashlib.sha256(text.encode("utf-8")).hexdigest() != final.get("records_content_sha256"):
+        raise RJ.JournalError("unproven_publication", "journaled rows differ from the final marker")
+    summary = build(final.get("generated_utc"), final.get("posebusters_helper_restarts"))
+    if RJ.digest_of(summary) != final.get("summary_body_sha256"):
+        raise RJ.JournalError("unproven_publication", "rebuilt summary differs from the final marker")
+    present = os.path.lexists(jsonl_path)
+    if present:
+        try:
+            matches = _xz_equals(jsonl_path, text.encode("utf-8"))
+        except (OSError, EOFError, lzma.LZMAError, ValueError):
+            raise RJ.JournalError("unproven_publication", "existing records are unreadable") from None
+        if not matches:
+            raise RJ.JournalError("unproven_publication", "existing records differ from the journaled rows")
+        summary["records_sha256"] = _sha256(jsonl_path)
+    else:
+        _stage_records(staging / jsonl_path.name, text)
+        summary["records_sha256"] = _sha256(staging / jsonl_path.name)
+    _publish(staging, summary, jsonl_path, summary_path, link_records=not present)
+    return summary
+
+
 def run_benchmark(args: argparse.Namespace) -> dict:
     manifest_bytes = args.manifest.read_bytes()
     manifest = json.loads(manifest_bytes)
@@ -825,34 +1028,92 @@ def run_benchmark(args: argparse.Namespace) -> dict:
     resident = _resolve_resident_mc(args.backend, args.scoring, args.resident_mc)
     pb_python = None if args.skip_pb else _lexical_abspath(args.pb_python)
     records: list[dict] = []
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+    resume = bool(getattr(args, "resume", False))
+    journaling = resume or bool(getattr(args, "journal", False))
     jsonl_path = args.out_dir / "runs.jsonl.xz"
     summary_path = args.out_dir / "summary.json"
-    if os.path.lexists(jsonl_path) or os.path.lexists(summary_path):
-        raise FileExistsError("benchmark receipts already exist; choose a fresh output directory")
+    journal_path = args.out_dir / RJ.JOURNAL_NAME
+    if resume:
+        if not args.out_dir.is_dir():
+            raise RJ.JournalError("journal_missing", "no output directory to resume")
+        if os.path.lexists(summary_path):
+            raise RJ.JournalError("committed_summary", "a committed summary exists; nothing to resume")
+    else:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(jsonl_path) or os.path.lexists(summary_path):
+            raise FileExistsError("benchmark receipts already exist; choose a fresh output directory")
+        if os.path.lexists(journal_path):
+            raise RJ.JournalError("journal_exists", "a run journal exists; use --resume or a fresh output directory")
+
+    plan = [(row["target_id"], seed) for row in targets for seed in args.seeds]
+    journal = None
+    replayed: dict = {}
+    replay = None
+    if journaling:
+        identity = _journal_identity(args, manifest_sha256, binary_sha256, roster_receipt, resident, targets, scope)
+        if resume:
+            journal, replay = RJ.RunJournal.reopen(journal_path, identity, plan)
+        else:
+            journal, replay = RJ.RunJournal.create(journal_path, identity, plan), RJ.Replay()
+        replayed = replay.rows
+        try:
+            _check_replayed_rows(replayed, targets, args, resident)
+            if resume and replay.final is None and os.path.lexists(jsonl_path):
+                raise RJ.JournalError("unproven_publication", "records exist without a journaled final marker")
+        except BaseException:
+            journal.close()
+            raise
+    all_replayed = journaling and len(replayed) == len(plan)
+
+    def build_summary(generated_utc: str, restarts: int, pb_version) -> dict:
+        return _summary_body(args, manifest, manifest_sha256, binary_sha256, roster_receipt, scope, targets,
+                             resident, coverage, records, pb_version, restarts, generated_utc)
+
+    def commit(row: dict) -> None:
+        if journal is not None:
+            journal.append_row((row["target_id"], row["seed"]), row)
+        records.append(row)
 
     # Publish complete files with no-replace hard links on the same filesystem.
     # Only private staging is removed on failure: final paths may belong to competitors.
-    with tempfile.TemporaryDirectory(prefix=".fd-pb-receipts-", dir=args.out_dir) as staging:
+    with tempfile.TemporaryDirectory(prefix=".fd-pb-receipts-", dir=args.out_dir) as staging, \
+            (journal if journal is not None else contextlib.nullcontext()):
+        if replay is not None and replay.final is not None:
+            records.extend(replayed[key] for key in plan)
+            _validate_records(records, targets, args.seeds)
+            return _recover_publication(
+                replay.final, records,
+                lambda generated, restarts: build_summary(generated, restarts, replay.pb_version),
+                Path(staging), jsonl_path, summary_path)
         staged_records = Path(staging) / jsonl_path.name
-        staged_summary = Path(staging) / summary_path.name
-        pb_worker = PoseBustersWorker(pb_python, timeout_s=args.timeout_s)
-        helper_restarts = 0
+        pb_worker = PoseBustersWorker(None if all_replayed else pb_python, timeout_s=args.timeout_s)
+        helper_restarts = replay.restarts if replay is not None else 0
         helper_failed = False
         try:
+            if journal is not None and not all_replayed:
+                if replay.has_pb and replay.pb_version != pb_worker.pb_version:
+                    raise RJ.JournalError("identity_mismatch", "PoseBusters version differs from the journaled run")
+                if not replay.has_pb:
+                    journal.append_pb(pb_worker.pb_version)
+            elif journal is not None and not replay.has_pb:
+                raise RJ.JournalError("corrupt", "complete journal lacks its pb frame")
             with tempfile.TemporaryDirectory(prefix="fd-pb-run-") as tmp_root:
                 tmp_dir = Path(tmp_root)
+                def progress(idx: int) -> None:
+                    if idx % 20 == 0 or idx == len(targets):
+                        done_ok = sum(1 for r in records if r["status"] == "completed")
+                        print(f"[{idx}/{len(targets)}] rows={len(records)} completed={done_ok}", flush=True)
+
                 for idx, row in enumerate(targets, 1):
                     tid = row["target_id"]
                     prep_status = row["prep_status"]
+                    if journal is not None and all((tid, s) in replayed for s in args.seeds):
+                        records.extend(replayed[(tid, s)] for s in args.seeds)
+                        progress(idx)
+                        continue
                     input_error = None
                     input_hashes = {}
-                    declared = row.get("prepared_sha256")
-                    declared = declared if isinstance(declared, dict) else {}
-                    prepared_hashes = {
-                        name: value for name in PREPARED_FILES
-                        if isinstance(value := declared.get(name), str) and re.fullmatch(r"[0-9a-f]{64}", value)
-                    }
+                    prepared_hashes = _declared_prepared_hashes(row)
                     if prep_status == "prepared":
                         try:
                             tdir = Path(row["target_dir"])
@@ -870,31 +1131,21 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                             input_error = f"target artifact validation: {type(exc).__name__}"
 
                     for seed in args.seeds:
-                        base = {
-                            "target_id": tid,
-                            "pdb_id": row.get("pdb_id"),
-                            "ccd_id": row.get("ccd_id"),
-                            "seed": seed,
-                            "exact_pdb_overlap": bool(row.get("exact_pdb_overlap", False)),
-                            "active_torsions": row.get("active_torsions"),
-                            "torsion_stratum": _torsion_stratum(row),
-                            "prep_status": prep_status,
-                            "backend": args.backend,
-                            "scoring": args.scoring,
-                            "optimizer": args.optimizer,
-                            "resident_mc": resident["resolved"],
-                            "prepared_sha256": dict(prepared_hashes),
-                            "input_sha256": dict(input_hashes),
-                        }
+                        if (tid, seed) in replayed:
+                            if replayed[(tid, seed)].get("input_sha256") != input_hashes:
+                                raise RJ.JournalError("identity_mismatch", f"{tid} inputs differ from the journaled rows")
+                            records.append(replayed[(tid, seed)])
+                            continue
+                        base = _new_row(row, tid, seed, args, resident, prepared_hashes, input_hashes)
                         if prep_status != "prepared":
                             base["status"] = prep_status
                             base["failure_reason"] = "see rejection_reason in hashed prepared manifest"
-                            records.append(base)
+                            commit(base)
                             continue
                         if input_error is not None:
                             base["status"] = "input_failed"
                             base["failure_reason"] = input_error
-                            records.append(base)
+                            commit(base)
                             continue
                         base["symmetry_status"] = sym_method
                         if helper_failed:
@@ -904,9 +1155,13 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                             pb_worker.close()
                             pb_worker = PoseBustersWorker(pb_python, timeout_s=args.timeout_s)
                             helper_restarts += 1
+                            if journal is not None:
+                                journal.append_restart()
                             helper_failed = False
                         # Release scratch artifacts after every attempt, including timeouts and failures.
                         with tempfile.TemporaryDirectory(prefix=f"{tid}_s{seed}_", dir=tmp_dir) as attempt:
+                            if journal is not None:
+                                journal.append_start((tid, seed))
                             run_dir = Path(attempt) / "dock"
                             tmp_sdf = Path(attempt) / "pred.sdf"
                             cmd = build_dock_command(args, tdir, run_dir, seed, resident["resolved"])
@@ -920,7 +1175,7 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                                 base["status"] = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "dock_failed"
                                 base["wall_seconds"] = round(time.monotonic() - t0, 5)
                                 base["failure_reason"] = f"dock execution: {type(exc).__name__}"
-                                records.append(base)
+                                commit(base)
                                 continue
                             base["wall_seconds"] = round(time.monotonic() - t0, 5)
                             base["exit_code"] = proc.returncode
@@ -928,7 +1183,7 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                                 base["status"] = "dock_failed"
                                 base.update(_failure_receipt(run_dir / "manifest.json", proc.returncode))
                                 base["failure_reason"] = "nonzero exit or missing poses.pdbqt"
-                                records.append(base)
+                                commit(base)
                                 continue
                             try:
                                 base["poses_sha256"] = _sha256(run_dir / "poses.pdbqt")
@@ -948,51 +1203,24 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                                 # Reap before TemporaryDirectory can remove the helper's inputs.
                                 pb_worker.close()
                                 raise
-                            records.append(base)
-                    if idx % 20 == 0 or idx == len(targets):
-                        done_ok = sum(1 for r in records if r["status"] == "completed")
-                        print(f"[{idx}/{len(targets)}] rows={len(records)} completed={done_ok}", flush=True)
+                            commit(base)
+                    progress(idx)
         finally:
-            pb_version = pb_worker.pb_version
+            pb_version = replay.pb_version if all_replayed else pb_worker.pb_version
             pb_worker.close()
         _validate_records(records, targets, args.seeds)
-        with lzma.open(staged_records, "xt", encoding="utf-8") as rows_stream:
-            for row in records:
-                rows_stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
-        summary = {
-            "schema": "fd-posebusters-v2-summary-v1",
-            "metrics_version": "fd-posebusters-v2-metrics-v2",
-            "generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "manifest_path": args.manifest.name,
-            "manifest_sha256": manifest_sha256,
-            "ferrumdock_bin": args.ferrumdock.name,
-            "ferrumdock_bin_sha256": binary_sha256,
-            "records_sha256": _sha256(staged_records),
-            "expected_roster": roster_receipt,
-            "run_scope": scope,
-            "full_cohort_target_count": FULL_COHORT_TARGETS,
-            "selected_target_count": len(targets),
-            "prep_arm": manifest.get("prep_arm"),
-            "backend": args.backend,
-            "scoring": args.scoring,
-            "optimizer": args.optimizer,
-            "requested_exhaustiveness": args.exhaustiveness,
-            "requested_mc_steps": args.mc_steps,
-            "requested_local_evals": args.local_evals,
-            "num_modes": args.num_modes,
-            "timeout_s": args.timeout_s,
-            "resident_mc": resident["resolved"],
-            "resident_mc_policy": resident,
-            "seeds": list(args.seeds),
-            "plan_coverage": {**coverage, "records": len(records)},
-            "posebusters_version": pb_version,
-            "posebusters_helper_restarts": helper_restarts,
-            "aggregates": aggregate_all(records, expected_pb=(pb_python is not None)),
-        }
-        staged_summary.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-        os.link(staged_records, jsonl_path)
-        # summary.json is the completion marker and is never visible partially written.
-        os.link(staged_summary, summary_path)
+        text = _records_text(records)
+        _stage_records(staged_records, text)
+        generated = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        summary = build_summary(generated, helper_restarts, pb_version)
+        if journal is not None:
+            # Durable before any publication, so a crash between the links is provably recoverable.
+            journal.append_final(rows=len(records), generated_utc=generated,
+                                 posebusters_helper_restarts=helper_restarts,
+                                 records_content_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                                 summary_body_sha256=RJ.digest_of(summary))
+        summary["records_sha256"] = _sha256(staged_records)
+        _publish(Path(staging), summary, jsonl_path, summary_path, link_records=True)
     return summary
 
 
@@ -1022,6 +1250,11 @@ def main() -> None:
     parser.add_argument("--timeout-s", type=int, default=180)
     parser.add_argument("--pb-python", type=Path, default=REPO_ROOT / "data/local/pb-venv/bin/python")
     parser.add_argument("--skip-pb", action="store_true")
+    journal_mode = parser.add_mutually_exclusive_group()
+    journal_mode.add_argument("--journal", action="store_true",
+                              help="durably journal each terminal row in a private file beside the receipts")
+    journal_mode.add_argument("--resume", action="store_true",
+                              help="reopen the exact terminal-row prefix of an existing private journal")
     parser.add_argument("--gpu-lock", type=Path, default=Path("/tmp/fd-gpu-bench.lock"))
     args = parser.parse_args()
     args.resident_mc = not args.no_resident_mc

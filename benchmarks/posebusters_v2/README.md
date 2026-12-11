@@ -187,6 +187,45 @@ a failure between the two links may leave complete records without a summary.
 Such a run is incomplete and requires a fresh output location. Final paths are
 never deleted for rollback because they may have been replaced by another writer.
 
+### Opt-in durable resume
+
+By default nothing changes: no journal is written and existing receipts are never
+overwritten. `--journal` (new run) or `--resume` (reopen) adds a private
+append-only `.runs.journal` (mode 0600) beside the receipts. It is not a result
+artifact and the summary/records schemas are unchanged. `--journal` refuses an
+existing journal; `--resume` refuses a missing one and any committed
+`summary.json`. A run without either flag refuses a directory that holds a journal.
+
+- Each frame is `sha256 body` on one line with sequence number and previous
+  checksum, fsynced before the runner makes progress. The header binds the
+  normalized policy digest: manifest, roster, binary, backend, scorer, optimizer,
+  seeds, modes, budgets, timeout, scope, PB version, RDKit version, plan and the
+  runner/journal source digests. Any difference is `identity_mismatch`.
+- A dock attempt journals `start` before launch and its exact terminal row
+  (including failed-work receipts) after it. Reopening accepts only an exact,
+  in-order prefix of the planned target x seed identities; replayed rows are
+  never re-docked or re-evaluated, and prepared inputs of a partly finished
+  target must still match their journaled hashes.
+- Typed refusals (`run_journal.JournalError.reason`) replace guessing: `locked`
+  (one exclusive `flock` writer), `corrupt`, `duplicate_row`, `foreign_row`,
+  `non_prefix_row`, `unresolved_attempt` (a started attempt without a terminal
+  row, whose work is unknown), `identity_mismatch`, `committed_summary`,
+  `journal_exists`, `journal_missing`, `unproven_publication`, `too_large`, `io_error`.
+  Frames are capped at 1 MiB and the journal at 3 x planned rows + 3 frames
+  (256 MiB), checked by writer and reader before any decode; non-finite or
+  over-nested JSON and mistyped fields are `corrupt`/`foreign_row`.
+  Only an unterminated, syntactically plausible final frame is a torn write; it
+  is truncated, and any other damage fails closed. A hard crash during an
+  attempt therefore leaves an `unresolved_attempt`; use a fresh output directory.
+- A `final` frame (row count, rows digest, summary digest, timestamp, helper
+  restarts) is made durable before the records/summary links. After a crash
+  between the links, `--resume` rebuilds the summary from journaled rows and
+  publishes only if the digests, and any existing `runs.jsonl.xz` content, match
+  exactly; otherwise it fails closed. Existing records are checked by bounded streaming xz decode. Files are fsynced
+  before linking and the directory is fsynced before the `summary.json` marker
+  link and after it. A complete journal resumes with zero
+  replay and starts no PoseBusters helper.
+
 The helper interpreter keeps its lexical venv path rather than resolving its
 executable symlink. Helper responses have a timeout and 4 MiB limit; cleanup
 waits ten seconds for EOF, then kills and waits at most five seconds. Transport
