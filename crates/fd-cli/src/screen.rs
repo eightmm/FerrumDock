@@ -579,9 +579,12 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         None => (None, DEFAULT_SCREEN_SCIENCE),
         Some(LEGACY_PRESET_ID) => (Some(LEGACY_PRESET_ID), &LEGACY_V1_SCIENCE),
         Some(RESIDENT_WIDE_PRESET_ID) => (Some(RESIDENT_WIDE_PRESET_ID), &LEGACY_V1_SCIENCE),
-        Some(other) => return Err(usage_err(format!(
-            "unsupported --preset '{other}'; choose {LEGACY_PRESET_ID}, {RESIDENT_WIDE_PRESET_ID}"
-        ))),
+        Some(other) => {
+            let message = format!(
+                "unsupported --preset '{other}'; choose legacy@1, resident-wide@1"
+            );
+            return Err(usage_err(message));
+        }
     };
     let backend = match values.get("--backend").map(String::as_str) {
         None => defaults.backend,
