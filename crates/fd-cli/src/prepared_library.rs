@@ -923,29 +923,117 @@ impl Library {
         Ok(rows.swap_remove((ordinal - self.first_row[shard] - 1) as usize))
     }
 
+    /// Ordered row walk over the whole library, one shard resident at a time.
+    fn walk(&self) -> RowWalk<'_> {
+        RowWalk {
+            lib: self,
+            next_shard: 0,
+            rows: Vec::new().into_iter(),
+            counts: [0; REASONS.len()],
+            chain: chain_start(),
+            seen: 0,
+            offset: 0,
+            state: WalkState::Running,
+        }
+    }
+
     /// Read every shard and reproduce the manifest's totals and row chain.
     fn verify(&self) -> Result<Verified, String> {
-        let mut counts = [0u64; REASONS.len()];
-        let mut chain = chain_start();
-        let (mut rows, mut offset) = (0u64, 0u64);
-        for index in 0..self.manifest.shards.len() {
-            for row in self.read_shard(index)? {
-                if row.byte_offset != offset {
-                    return Err(format!("row {} byte offset is not contiguous", row.ordinal));
-                }
-                offset = offset
-                    .checked_add(row.source_bytes)
-                    .ok_or_else(|| format!("row {} byte span overflows", row.ordinal))?;
-                chain = chain_step(&chain, &row.source_sha256);
-                counts[row.reason.code()] += 1;
-                rows += 1;
+        let mut walk = self.walk();
+        for row in &mut walk {
+            row?;
+        }
+        walk.finish()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalkState {
+    Running,
+    Complete,
+    Failed,
+}
+
+/// Verified rows in source order. Rows from earlier shards are yielded before
+/// a later shard is read, so a late error follows already-yielded rows; the
+/// first `Err` ends the walk and `finish` never reports success after it. The
+/// manifest totals are checked when the last shard is exhausted.
+struct RowWalk<'a> {
+    lib: &'a Library,
+    next_shard: usize,
+    rows: std::vec::IntoIter<Row>,
+    counts: [u64; REASONS.len()],
+    chain: String,
+    seen: u64,
+    offset: u64,
+    state: WalkState,
+}
+
+impl RowWalk<'_> {
+    fn step(&mut self) -> Result<Option<Row>, String> {
+        let row = loop {
+            if let Some(row) = self.rows.next() {
+                break row;
+            }
+            if self.next_shard < self.lib.manifest.shards.len() {
+                self.rows = self.lib.read_shard(self.next_shard)?.into_iter();
+                self.next_shard += 1;
+                continue;
+            }
+            let m = &self.lib.manifest;
+            if self.seen != m.rows
+                || self.offset != m.bytes
+                || self.chain != m.chain_sha256
+                || self.counts != m.counts
+            {
+                return Err("shard contents disagree with the manifest totals".into());
+            }
+            return Ok(None);
+        };
+        if row.byte_offset != self.offset {
+            return Err(format!("row {} byte offset is not contiguous", row.ordinal));
+        }
+        self.offset = self
+            .offset
+            .checked_add(row.source_bytes)
+            .ok_or_else(|| format!("row {} byte span overflows", row.ordinal))?;
+        self.chain = chain_step(&self.chain, &row.source_sha256);
+        self.counts[row.reason.code()] += 1;
+        self.seen += 1;
+        Ok(Some(row))
+    }
+
+    /// Totals of a walk that reached its end without error.
+    fn finish(self) -> Result<Verified, String> {
+        match self.state {
+            WalkState::Complete => Ok(Verified {
+                rows: self.seen,
+                counts: self.counts,
+            }),
+            WalkState::Failed => Err("row walk ended with an error".into()),
+            WalkState::Running => Err("row walk was not run to completion".into()),
+        }
+    }
+}
+
+impl Iterator for RowWalk<'_> {
+    type Item = Result<Row, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.state != WalkState::Running {
+            return None;
+        }
+        match self.step() {
+            Ok(Some(row)) => Some(Ok(row)),
+            Ok(None) => {
+                self.state = WalkState::Complete;
+                None
+            }
+            Err(e) => {
+                self.state = WalkState::Failed;
+                Some(Err(e))
             }
         }
-        let m = &self.manifest;
-        if rows != m.rows || offset != m.bytes || chain != m.chain_sha256 || counts != m.counts {
-            return Err("shard contents disagree with the manifest totals".into());
-        }
-        Ok(Verified { rows, counts })
     }
 }
 
@@ -1570,6 +1658,66 @@ mod tests {
         let err = build(&five, &tmp.0.join("over"), opts).err().unwrap();
         assert!(err.message.contains("hard input failure"), "{err:?}");
         assert!(!tmp.0.join("over").exists());
+    }
+
+    #[test]
+    fn row_walk_is_ordered_across_shards_and_stops_at_a_late_shard_error() {
+        let tmp = Tmp::new();
+        let smi = tmp.0.join("in.smi");
+        fs::write(&smi, "CCO\n\nCCN\n\nCCC\n").unwrap();
+        let out = tmp.0.join("lib");
+        let opts = BuildOptions {
+            seed: 0,
+            rows_per_shard: 2,
+            shard_bytes: 1 << 20,
+            max_shards: MAX_SHARDS,
+        };
+        assert_eq!(build(&smi, &out, opts).unwrap().manifest.shards.len(), 3);
+        let lib = Library::open(&out).unwrap();
+        let summary = |walk: &mut RowWalk<'_>| -> Vec<(u64, u64, u64, Reason, bool)> {
+            walk.map(|r| r.unwrap())
+                .map(|r| {
+                    (
+                        r.ordinal,
+                        r.byte_offset,
+                        r.source_bytes,
+                        r.reason,
+                        r.member.is_some(),
+                    )
+                })
+                .collect()
+        };
+        let mut walk = lib.walk();
+        let expected = vec![
+            (1, 0, 4, Reason::Prepared, true),
+            (2, 4, 1, Reason::BlankLine, false),
+            (3, 5, 4, Reason::Prepared, true),
+            (4, 9, 1, Reason::BlankLine, false),
+            (5, 10, 4, Reason::Prepared, true),
+        ];
+        assert_eq!(summary(&mut walk), expected);
+        assert!(walk.next().is_none());
+        assert_eq!(walk.finish().unwrap(), lib.verify().unwrap());
+
+        // Corrupt the last shard: earlier shards still yield, then one error,
+        // then nothing, and the walk never reports success.
+        let path = out.join(shard_name(2));
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, bytes).unwrap();
+        let mut walk = lib.walk();
+        let items: Vec<_> = walk.by_ref().collect();
+        assert_eq!(items.len(), 5);
+        let ok: Vec<_> = items[..4].iter().map(|r| r.as_ref().unwrap()).collect();
+        assert_eq!(
+            ok.iter().map(|r| r.ordinal).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        let err = items[4].as_ref().unwrap_err();
+        assert!(err.contains(&shard_name(2)), "{err}");
+        assert!(walk.next().is_none());
+        assert!(walk.finish().is_err());
+        assert_eq!(lib.verify().unwrap_err(), *err);
     }
 
     #[cfg(unix)]
