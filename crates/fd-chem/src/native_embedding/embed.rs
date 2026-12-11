@@ -39,6 +39,62 @@ pub struct Conformer {
     pub coordinates: Vec<Vec3>,
     pub refinement_steps: usize,
 }
+/// Seed of logical candidate `member_id` under run seed `seed`; the same rule
+/// [`embed`] applies, so a stored label can be checked against its run.
+pub fn derive_member_seed(seed: u64, member_id: u64) -> u64 {
+    metric::mix(seed ^ metric::mix(member_id))
+}
+
+fn explicit_atom_ids(graph: &Graph) -> Vec<NativeAtomId> {
+    let mut ordinals = vec![0u8; graph.topology.atoms.len()];
+    graph
+        .atoms()
+        .iter()
+        .map(|atom| match atom.origin {
+            Origin::Source(i) => NativeAtomId::Source(graph.topology.atoms[i].id),
+            Origin::AddedHydrogen { parent } => {
+                ordinals[parent] += 1;
+                NativeAtomId::GeneratedHydrogen {
+                    parent: graph.topology.atoms[parent].id,
+                    ordinal: ordinals[parent],
+                }
+            }
+        })
+        .collect()
+}
+
+/// Re-derive a persisted Vina member from its own explicit-atom coordinates
+/// through the same preparation path as [`Conformer::prepared_molecule`].
+/// Equality with `stored` proves every derived field (typing, torsion tree,
+/// charges, ledgers, provenance) is what the preparation policy produces. The
+/// member label is copied, not attested.
+pub fn rederive_member(
+    graph: &Graph,
+    stored: &EmbeddedPreparedMember,
+) -> Result<EmbeddedPreparedMember, Error> {
+    let ids = explicit_atom_ids(graph);
+    let mut at: std::collections::BTreeMap<NativeAtomId, Vec3> = Default::default();
+    for h in &stored.hydrogens {
+        at.insert(h.atom, h.position_angstrom);
+    }
+    for a in &stored.molecule.atoms {
+        at.entry(a.raw.id).or_insert(a.raw.position_angstrom);
+    }
+    let coordinates = ids
+        .iter()
+        .map(|id| at.get(id).copied())
+        .collect::<Option<Vec<_>>>()
+        .ok_or(Error::Input("stored member lacks a graph atom coordinate"))?;
+    Conformer {
+        source_state_id: graph.source().state_id().to_owned(),
+        member_id: stored.member_id,
+        member_seed: stored.member_seed,
+        coordinates,
+        refinement_steps: 0,
+    }
+    .prepared_molecule(graph, NativeProfile::Vina)
+}
+
 impl Conformer {
     pub fn source_state_id(&self) -> &str {
         &self.source_state_id
@@ -123,21 +179,7 @@ impl Conformer {
             return Err(Error::Input("SMILES source state disagrees with its text"));
         }
         let preparation = self.prepare(graph, profile)?;
-        let mut ordinals = vec![0u8; graph.topology.atoms.len()];
-        let stereo_atom_ids: Vec<NativeAtomId> = graph
-            .atoms()
-            .iter()
-            .map(|atom| match atom.origin {
-                Origin::Source(i) => NativeAtomId::Source(graph.topology.atoms[i].id),
-                Origin::AddedHydrogen { parent } => {
-                    ordinals[parent] += 1;
-                    NativeAtomId::GeneratedHydrogen {
-                        parent: graph.topology.atoms[parent].id,
-                        ordinal: ordinals[parent],
-                    }
-                }
-            })
-            .collect();
+        let stereo_atom_ids = explicit_atom_ids(graph);
         let molecule = crate::native_ligand::prepared::adapt_parts(
             crate::native_ligand::prepared::LigandParts {
                 molecule_id: &state.state_id,
@@ -426,7 +468,7 @@ pub fn embed(g: &Graph, options: EmbedOptions) -> Result<Ensemble, Error> {
     let mut retained: Vec<Vec<Vec3>> = Vec::new();
     for k in 0..options.max_attempts {
         let member_id = options.first_member + k as u64;
-        let member_seed = metric::mix(options.seed ^ metric::mix(member_id));
+        let member_seed = derive_member_seed(options.seed, member_id);
         result.attempted += 1;
         let Ok(mut coords) = metric::initial(&bounds, member_seed) else {
             result.rejected.metric += 1;
