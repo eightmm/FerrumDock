@@ -225,7 +225,7 @@ fn joint_refinement_lowers_the_joint_objective_within_budget() {
     let rows = list(field(&report, "candidates"));
     assert!(!rows.is_empty());
     let cap = num(field(&report, "max_evaluations_per_candidate"));
-    let mut spent = 0.0;
+    let (mut spent, mut oracle) = (0.0, 0.0);
     let mut improved = false;
     for row in rows {
         assert_eq!(text(field(row, "status")), "refined", "{row:?}");
@@ -255,6 +255,10 @@ fn joint_refinement_lowers_the_joint_objective_within_budget() {
         let used = num(field(row, "optimizer_evaluations"));
         assert!(used >= 1.0 && used <= cap, "{used}");
         spent += used;
+        // One pre- and one post-optimization oracle evaluation, never
+        // counted as optimizer work.
+        assert_eq!(num(field(row, "oracle_evaluations")), 2.0);
+        oracle += 2.0;
         let chi = num(field(row, "chi_after_radians"));
         assert!(chi.abs() <= std::f64::consts::PI);
         // Only OG (prepared index 6) moves; HG has no XS site.
@@ -262,6 +266,7 @@ fn joint_refinement_lowers_the_joint_objective_within_budget() {
     }
     assert!(improved, "no candidate improved the joint objective");
     assert_eq!(num(field(&report, "optimizer_evaluations")), spent);
+    assert_eq!(num(field(&report, "oracle_evaluations")), oracle);
     // Refinement reports coordinates only; the published receptor is the input.
     assert_eq!(
         fs::read(out.join("receptor-0001").join("rec.pdbqt")).unwrap(),
