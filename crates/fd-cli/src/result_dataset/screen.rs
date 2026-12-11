@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+/// Atomic no-replace staging shared with the prepared-library snapshot writer.
+pub(crate) use super::publication::{random_id, Staging};
+
 pub(crate) const MAX_TASKS: usize = 1024;
 pub(super) const MAX_POSES: usize = 16_384;
 const MAX_RECEIPT_BYTES: usize = 32 * 1024 * 1024;

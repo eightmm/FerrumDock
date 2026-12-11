@@ -17,6 +17,11 @@
 //!   has credit; it never reads ahead more than one held record. Credit is
 //!   returned by releasing the batch ticket.
 //!
+//! [`SmilesRows`] reads `.smi` libraries with an explicit convention: one
+//! physical line per row, `SMILES` or `SMILES<TAB>label`. Syntactic and UTF-8
+//! row errors are yielded as rejected rows and reading continues; hard
+//! byte/count/line/I/O failures end the stream with a terminal boundary.
+//!
 //! Task ids must be 1..=64 of `[A-Za-z0-9._-]`, not `.` or `..`, and are
 //! compared ASCII-case-insensitively because they become directory names that
 //! collide on case-insensitive filesystems.
@@ -172,6 +177,9 @@ struct LineSource<R: BufRead> {
     line_no: u64,
     bytes: u64,
     fingerprint: u64,
+    /// Whether the last line ended in `\n`, and whether a `\r` was stripped.
+    terminated: bool,
+    cr_stripped: bool,
 }
 
 impl<R: BufRead> LineSource<R> {
@@ -184,6 +192,8 @@ impl<R: BufRead> LineSource<R> {
             line_no: 0,
             bytes: 0,
             fingerprint: FNV_OFFSET,
+            terminated: false,
+            cr_stripped: false,
         })
     }
 
@@ -192,6 +202,8 @@ impl<R: BufRead> LineSource<R> {
     /// `max_line_bytes` of line content.
     fn advance(&mut self) -> Result<bool, IntakeError> {
         self.buf.clear();
+        self.terminated = false;
+        self.cr_stripped = false;
         let next_line = self.line_no + 1;
         let mut saw_any = false;
         loop {
@@ -227,6 +239,7 @@ impl<R: BufRead> LineSource<R> {
             self.bytes += take as u64;
             let mut consume = take;
             if newline.is_some() {
+                self.terminated = true;
                 fp = (fp ^ u64::from(b'\n')).wrapping_mul(FNV_PRIME);
                 self.bytes += 1;
                 consume += 1;
@@ -251,6 +264,7 @@ impl<R: BufRead> LineSource<R> {
         self.line_no = next_line;
         if self.buf.last() == Some(&b'\r') {
             self.buf.pop();
+            self.cr_stripped = true;
         }
         Ok(true)
     }
@@ -1063,6 +1077,200 @@ pub fn preflight_sdf<R: BufRead>(
     })
 }
 
+// ------------------------------------------------------------------ SMILES
+
+/// Line terminator of a physical row exactly as it appeared in the source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineEnd {
+    Lf,
+    CrLf,
+    /// Final row without a terminator.
+    Eof,
+}
+
+/// Why one row was rejected. The stream continues after any of these.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SmilesRejection {
+    InvalidUtf8,
+    BlankLine,
+    EmptySmiles,
+    /// SMILES field has a non-printable, whitespace or non-ASCII byte.
+    InvalidSmilesByte,
+    EmptyLabel,
+    /// Label has a control character.
+    InvalidLabel,
+    /// More than one TAB separator.
+    TooManyFields,
+}
+
+/// Syntactically accepted row content. Chemistry validity is not checked here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmilesRecord {
+    pub smiles: String,
+    /// Optional second TAB-separated field, kept verbatim as metadata. It is
+    /// not required to be unique.
+    pub label: Option<String>,
+}
+
+/// One physical input row with its exact source identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmilesRow {
+    /// 1-based physical line number; blank and rejected rows count.
+    pub ordinal: u64,
+    /// Byte offset of the row's first byte in the source.
+    pub byte_offset: u64,
+    /// Length of the physical row including its terminator.
+    pub source_bytes: usize,
+    pub line_end: LineEnd,
+    /// Lowercase SHA-256 of the exact physical row bytes, terminator included.
+    pub source_sha256: String,
+    pub record: Result<SmilesRecord, SmilesRejection>,
+}
+
+/// Position after the last fully read row; a resume can start here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SmilesBoundary {
+    pub rows: u64,
+    pub bytes: u64,
+}
+
+fn parse_smiles_line(buf: &[u8]) -> Result<SmilesRecord, SmilesRejection> {
+    let line = std::str::from_utf8(buf).map_err(|_| SmilesRejection::InvalidUtf8)?;
+    if line.trim().is_empty() {
+        return Err(SmilesRejection::BlankLine);
+    }
+    let (smiles, label) = match line.split_once('\t') {
+        Some((s, l)) => (s, Some(l)),
+        None => (line, None),
+    };
+    if smiles.is_empty() {
+        return Err(SmilesRejection::EmptySmiles);
+    }
+    if !smiles.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(SmilesRejection::InvalidSmilesByte);
+    }
+    if let Some(l) = label {
+        if l.contains('\t') {
+            return Err(SmilesRejection::TooManyFields);
+        }
+        if l.is_empty() {
+            return Err(SmilesRejection::EmptyLabel);
+        }
+        if l.chars().any(char::is_control) {
+            return Err(SmilesRejection::InvalidLabel);
+        }
+    }
+    Ok(SmilesRecord {
+        smiles: smiles.to_string(),
+        label: label.map(str::to_string),
+    })
+}
+
+/// Streaming `.smi` reader. Memory is bounded by `max_line_bytes`; there is
+/// no id set, so duplicate SMILES/labels are separate rows. After an `Err`
+/// (line/total-byte/row-count limit or I/O) the iterator yields nothing more
+/// and [`SmilesRows::boundary`] reports the last complete row.
+///
+/// `boundary()` is only the *decoded* position: rows already returned by the
+/// iterator. It is not a persisted or emitted checkpoint. Under
+/// [`BoundedIntake`], rows buffered in an aborted partial batch (or held but
+/// not yet delivered) are already counted in the boundary yet were never
+/// handed to a consumer, so a resume must start from the consumer's durable
+/// terminal-row record, not from this value.
+pub struct SmilesRows<R: BufRead> {
+    src: LineSource<R>,
+    scratch: Vec<u8>,
+    rows: u64,
+    boundary: SmilesBoundary,
+    done: bool,
+}
+
+impl<R: BufRead> SmilesRows<R> {
+    pub fn new(reader: R, limits: IntakeLimits) -> Result<Self, IntakeError> {
+        Ok(Self {
+            src: LineSource::new(reader, limits)?,
+            scratch: Vec::new(),
+            rows: 0,
+            boundary: SmilesBoundary::default(),
+            done: false,
+        })
+    }
+
+    pub fn boundary(&self) -> SmilesBoundary {
+        self.boundary
+    }
+
+    fn step(&mut self) -> Result<Option<SmilesRow>, IntakeError> {
+        let byte_offset = self.src.bytes;
+        if !self.src.advance()? {
+            return Ok(None);
+        }
+        let ordinal = self.src.line_no;
+        if self.rows >= self.src.limits.max_records {
+            return Err(IntakeError::at(
+                IntakeErrorKind::TooManyRecords {
+                    limit: self.src.limits.max_records,
+                },
+                ordinal,
+            ));
+        }
+        self.scratch.clear();
+        self.scratch.extend_from_slice(&self.src.buf);
+        if self.src.cr_stripped {
+            self.scratch.push(b'\r');
+        }
+        let line_end = match (self.src.terminated, self.src.cr_stripped) {
+            (false, _) => LineEnd::Eof, // any stripped CR stays in `scratch`
+            (true, false) => LineEnd::Lf,
+            (true, true) => LineEnd::CrLf,
+        };
+        if self.src.terminated {
+            self.scratch.push(b'\n');
+        }
+        let row = SmilesRow {
+            ordinal,
+            byte_offset,
+            source_bytes: self.scratch.len(),
+            line_end,
+            source_sha256: fd_chem::sha256_hex(&self.scratch),
+            // `LineSource` strips a CR even at an unterminated EOF; for SMILES
+            // that CR is row content (a bare terminal CR is not a CRLF), so
+            // parse the exact bytes in that case.
+            record: parse_smiles_line(if self.src.terminated {
+                &self.src.buf
+            } else {
+                &self.scratch
+            }),
+        };
+        self.rows += 1;
+        self.boundary = SmilesBoundary {
+            rows: self.rows,
+            bytes: self.src.bytes,
+        };
+        Ok(Some(row))
+    }
+}
+
+impl<R: BufRead> Iterator for SmilesRows<R> {
+    type Item = Result<SmilesRow, IntakeError>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        match self.step() {
+            Ok(Some(r)) => Some(Ok(r)),
+            Ok(None) => {
+                self.done = true;
+                None
+            }
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------ backpressure
 
 pub trait IntakeItem {
@@ -1079,6 +1287,18 @@ impl IntakeItem for TaskRecord {
 impl IntakeItem for SdfRecord {
     fn intake_bytes(&self) -> usize {
         self.text.len()
+    }
+}
+
+/// Charges owned memory, not the source length: the fixed record, the digest
+/// string and the retained SMILES/label heap. `source_bytes` stays the exact
+/// source identity and is not used for credit.
+impl IntakeItem for SmilesRow {
+    fn intake_bytes(&self) -> usize {
+        let record_heap = self.record.as_ref().map_or(0, |r| {
+            r.smiles.capacity() + r.label.as_ref().map_or(0, String::capacity)
+        });
+        std::mem::size_of::<Self>() + self.source_sha256.capacity() + record_heap
     }
 }
 

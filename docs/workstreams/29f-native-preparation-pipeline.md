@@ -175,6 +175,88 @@ fabrication. Physical batch shrink cannot reduce conformer/scientific
 budget. Track wall/CPU/queue/cache hit/miss, generated/accepted/rejected
 and actual evaluation work, GPU idle and peak RSS/VRAM.
 
+### F03 ingress: `.smi` rows (#214 I2)
+
+`screen_intake::SmilesRows` streams `.smi` with an explicit convention: one
+physical line per row, `SMILES` or `SMILES<TAB>label` (no CSV guessing, no
+header or comment handling). Each row carries a 1-based physical ordinal,
+byte offset, line ending and the SHA-256 of its exact bytes including the
+terminator; the label is metadata only. Duplicates stay separate rows (no
+in-memory id set). Blank, UTF-8 and syntactic row errors are yielded as
+rejected rows and the next row is still read; line/total-byte/row-count/I/O
+failures end the stream with an error and `boundary()` (last complete row
+count and byte offset). `boundary()` is the *decoded* position only, not a
+persisted/emitted checkpoint: rows buffered in an aborted partial
+`BoundedIntake` batch are already counted but were never delivered, so resume
+must use the consumer's durable terminal-row record. A bare CR at unterminated
+EOF is row content (hashed, and rejected as an invalid SMILES/label byte), not
+a CRLF. It implements `IntakeItem` for `BoundedIntake` credit, charging owned
+bytes (record + digest + retained strings), not `source_bytes`. Chemistry validity, persistence schema, checkpoint/resume and screen
+integration remain open; no throughput is claimed.
+
+### F03 snapshot: prepared SMILES library (`prepared-library`)
+
+Opt-in experimental CLI (`ferrumdock prepared-library build|inspect|verify`)
+over `SmilesRows` and `Conformer::prepared_molecule`. It is a separate
+`fd-prepared-library-v1` root, not an `fd-result-v1` dataset: the canonical
+result codec is bound to result tables, task/pose identity and Parquet, so only
+the atomic no-replace `Staging` publication is shared (re-exported from
+`result_dataset/screen.rs` because `result_dataset.rs` is outside this slice's
+paths; an owner may move that one line).
+
+- Scope: Vina profile, one deterministic fd-dg-v1 conformer per row (the first
+  of `embed`'s 8 attempts that succeeds, so `member_id` is 0..=7; its
+  `member_seed` must equal `derive_member_seed(run seed, member_id)`), complete-valence polar H, per-row Gasteiger
+  charge model recorded in the stored ledger. No dedupe set: duplicate SMILES
+  are separate rows with identical members.
+- Layout: `prepared-library.manifest` (written last, ends in its own SHA-256)
+  and `shard-NNNNNN.fdpl`. Shard names derive from the index. Shards close at the
+  row cap or byte cap (defaults 1024 rows / 8 MiB). A prepared entry larger than
+  the byte cap becomes a terminal `entry_too_large` row.
+- Entries: exactly one per physical row with ordinal, byte offset, source bytes,
+  line ending, row digest, terminal reason (`prepared`, the seven syntactic
+  reasons, `unsupported_smiles`, `embedding_failed`, `prepare_failed`,
+  `entry_too_large`) and, for prepared rows, the SMILES/label, the full
+  `PreparedMolecule<NativeAtom>`, hydrogen and charge ledgers, explicit-H atom
+  ids and `StereoMetadata`. Floats are raw bits; the encoding is canonical and
+  every entry is decode-compared (and re-encoded identically) before commit.
+- Capacity: input totals are derived, not the generic `SmilesRows` 1M-row /
+  1 GiB cap: `max_records = rows_per_shard x 100000 shards` (default
+  102,400,000 rows) and `max_total_bytes = max_records x (64 KiB line + CRLF)`,
+  by checked arithmetic over the existing `IntakeLimits`; impossible products
+  are rejected. Nothing counts the input first and memory stays bounded by the
+  line, row-cap and shard-byte limits. Exceeding the shard ceiling is a hard
+  framing abort that publishes nothing. The manifest parser enforces the same
+  envelope and a canonical byte form. Tested through a scaled boundary
+  (2 shards x 2 rows: 4 rows pass, 5 abort); no million-row preparation or
+  benchmark was run.
+- Publication: an `IntakeError` aborts and publishes nothing. Files and the
+  staging directory are fsynced, then one no-replace rename. The output path
+  must not exist, contain `..` or have a non-canonical parent.
+- Reopen: `open` reads only the checked manifest (final digest, strict line
+  order, totals) and the exact root file list; a root without a valid manifest
+  is not a library. A shard is read lazily, size- and SHA-256-checked, then each
+  entry is revalidated: the reconstructed row is re-run through `SmilesRows`
+  (canonical syntax, line end, byte length, digest); the member is re-derived
+  from its stored coordinates with `rederive_member` (the same
+  `Conformer::prepared_molecule` path, and stereo against the parsed SMILES)
+  and must equal the stored member exactly, which covers typing, torsion tree
+  and active count, charges and ledgers; attempt id/seed are range- and
+  seed-checked. `build` runs this same check before publication. Frame
+  checks (offset 0 for row 1, contiguity, span within the manifest total,
+  `Eof` only on the last row, exact entry count with no trailing bytes) run per
+  shard. Manifest and shard files open `O_NOFOLLOW|O_NONBLOCK` with an
+  inode check; the root, trailing-slash links and non-regular entries are refused.
+  `verify` reads all shards and reproduces counts, byte offsets and the row-digest chain.
+- Verified in tests: mixed duplicate/blank/UTF-8/unsupported/CRLF/final-row
+  input, row- and byte-cap shard tails, second-shard corruption (open and shard
+  1 pass, shard 2 fails), no clobber, missing/truncated manifest, hard framing
+  abort, and bit-identical coordinates/charges/XS types with identical direct
+  Vina evaluation after reopen.
+- Not implemented: resume of a partial build, multi-process or sharded build
+  integration, `screen` coupling, multi-member ensembles, profiles other than
+  Vina, throughput measurement.
+
 ## F04: Canonical result integration
 Record topology/conformer, original and actual used member, generator
 name/version/parameter digest, policy/seed/energy/unit/model/availability,
