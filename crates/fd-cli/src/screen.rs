@@ -580,9 +580,8 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         Some(LEGACY_PRESET_ID) => (Some(LEGACY_PRESET_ID), &LEGACY_V1_SCIENCE),
         Some(RESIDENT_WIDE_PRESET_ID) => (Some(RESIDENT_WIDE_PRESET_ID), &LEGACY_V1_SCIENCE),
         Some(other) => {
-            let message = format!(
-                "unsupported --preset '{other}'; choose legacy@1, resident-wide@1"
-            );
+            let message =
+                format!("unsupported --preset '{other}'; choose legacy@1, resident-wide@1");
             return Err(usage_err(message));
         }
     };
