@@ -741,3 +741,164 @@ fn isotope_stereo_uses_native_default_mass_equivalence() {
     assert_eq!(graph.stereo().tetrahedral_centers.len(), 1);
     assert!(parse_smiles("[2H]C(F)Cl").is_err());
 }
+
+#[test]
+fn embedded_smiles_adapts_directly_to_prepared_vina_molecule() {
+    use fd_chem::gateway::AtomId;
+    use fd_chem::native_ligand::{NativeAtomId, NativeProfile};
+    use fd_chem::{sha256_hex, Element};
+
+    let text = "N[C@@H](C)C(=O)O";
+    let graph = parse_smiles(text).unwrap();
+    let options = EmbedOptions {
+        seed: 11,
+        first_member: 3,
+        ..Default::default()
+    };
+    let ensemble = embed(&graph, options).unwrap();
+    let conformer = &ensemble.conformers[0];
+    let member = conformer
+        .prepared_molecule(&graph, NativeProfile::Vina)
+        .unwrap();
+    let molecule = &member.molecule;
+
+    // Deterministic replay with an independently constructed graph.
+    let replay = embed(&parse_smiles(text).unwrap(), options).unwrap();
+    assert_eq!(replay.conformers[0], *conformer);
+    assert_eq!(
+        member,
+        replay.conformers[0]
+            .prepared_molecule(&graph, NativeProfile::Vina)
+            .unwrap()
+    );
+
+    // Raw SMILES digest, source state, member identity and graph authority.
+    let provenance = &molecule.provenance;
+    assert_eq!(provenance.input_sha256, sha256_hex(text.as_bytes()));
+    assert_eq!(provenance.molecule_id, graph.source().state_id());
+    assert_eq!(provenance.schema_version, EMBEDDED_SMILES_SCHEMA);
+    assert_ne!(provenance.schema_version, "native-sdf-graph-v1");
+    assert!(provenance
+        .preparation_options
+        .contains(&format!("graph={EMBEDDED_SMILES_SCHEMA}")));
+    assert_eq!(
+        (member.member_id, member.member_seed),
+        (3, conformer.member_seed)
+    );
+    assert_eq!(
+        provenance.bond_source,
+        fd_chem::BondSource::AuthoritativeGraph
+    );
+    assert!(provenance.preparation_options.contains(&format!(
+        "member_id={} member_seed={}",
+        conformer.member_id, conformer.member_seed
+    )));
+    assert!(provenance
+        .preparation_options
+        .contains(&format!("hydrogen_geometry={PROFILE_ID} ")));
+    assert!(!provenance.preparation_options.contains("native-local-h-v1"));
+    assert_eq!(conformer.member_id, 3);
+    assert_eq!(molecule.reported_torsdof, None);
+
+    // Source heavy atoms keep order and ids; only polar H are retained.
+    let heavy = graph.atoms().iter().filter(|a| a.element != "H").count();
+    for (i, atom) in molecule.atoms[..heavy].iter().enumerate() {
+        assert_eq!(atom.raw.id, NativeAtomId::Source(AtomId(i + 1)));
+        assert!(atom.raw.position_angstrom == conformer.coordinates[i]);
+    }
+    let polar: Vec<_> = molecule.atoms[heavy..].iter().collect();
+    assert_eq!(polar.len(), 3, "NH2 and OH hydrogens only");
+    for atom in polar {
+        assert_eq!(atom.element, Element::H);
+        let NativeAtomId::GeneratedHydrogen { parent, ordinal } = atom.raw.id else {
+            panic!("embedded hydrogen must be generated")
+        };
+        assert!(ordinal >= 1);
+        assert_eq!(atom.retained_parent_serial, Some(parent.0 as u32));
+        assert!(matches!(
+            molecule.atoms[parent.0 - 1].element,
+            Element::N | Element::O
+        ));
+    }
+
+    // Authoritative stereo still indexes the explicit-H graph and resolves to
+    // retained source atoms.
+    let [center] = graph.stereo().tetrahedral_centers.as_slice() else {
+        panic!("expected one stereocenter")
+    };
+    assert_eq!(
+        molecule.atoms[center.center_atom].raw.id,
+        NativeAtomId::Source(AtomId(center.center_atom + 1))
+    );
+
+    // Full H/charge ledgers and the explicit-H id map travel with the member.
+    assert_eq!(member.stereo_atom_ids.len(), graph.atoms().len());
+    assert_eq!(
+        member.stereo_atom_ids[center.center_atom],
+        molecule.atoms[center.center_atom].raw.id
+    );
+    assert_eq!(member.hydrogens.len(), graph.atoms().len() - heavy);
+    assert_eq!(
+        member
+            .hydrogens
+            .iter()
+            .filter(|h| h.prepared_index.is_some())
+            .count(),
+        3
+    );
+    assert!(member.hydrogens.iter().any(|h| h.prepared_index.is_none()));
+    assert_eq!(
+        member.charges.model,
+        fd_chem::native_ligand::PartialChargeModel::RdkitGasteiger12V1
+    );
+    molecule.to_kinematics().unwrap();
+    assert_eq!(molecule.active_torsion_count, molecule.branches.len());
+}
+
+#[test]
+fn embedded_adapter_rejects_foreign_unsupported_and_invalid_inputs() {
+    use fd_chem::native_ligand::NativeProfile;
+
+    let original = parse_smiles("F[C@H](Cl)Br").unwrap();
+    let opposite = parse_smiles("F[C@@H](Cl)Br").unwrap();
+    let mut ensemble = embed(&original, EmbedOptions::default()).unwrap();
+    let conformer = &mut ensemble.conformers[0];
+    conformer
+        .prepared_molecule(&original, NativeProfile::Vina)
+        .unwrap();
+    for profile in [
+        NativeProfile::Vinardo,
+        NativeProfile::Ad4,
+        NativeProfile::FerrumS0,
+    ] {
+        assert!(matches!(
+            conformer.prepared_molecule(&original, profile),
+            Err(Error::Input(_))
+        ));
+    }
+    assert!(matches!(
+        conformer.prepared_molecule(&opposite, NativeProfile::Vina),
+        Err(Error::Input(_))
+    ));
+    let sdf = parse_sdf_2d(ETHANOL.as_bytes()).unwrap();
+    let sdf_conformer = embed(&sdf, EmbedOptions::default())
+        .unwrap()
+        .conformers
+        .remove(0);
+    assert!(matches!(
+        sdf_conformer.prepared_molecule(&sdf, NativeProfile::Vina),
+        Err(Error::Input(_))
+    ));
+    for atom in &mut conformer.coordinates {
+        atom.x = -atom.x;
+    }
+    assert!(matches!(
+        conformer.prepared_molecule(&original, NativeProfile::Vina),
+        Err(Error::Geometry(_))
+    ));
+    conformer.coordinates.pop();
+    assert!(matches!(
+        conformer.prepared_molecule(&original, NativeProfile::Vina),
+        Err(Error::Geometry(_))
+    ));
+}

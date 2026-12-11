@@ -11,7 +11,10 @@ mod smiles;
 mod stereo_guard;
 
 pub use bounds::{distance_bounds, DistanceBounds};
-pub use embed::{embed, Conformer, EmbedOptions, Ensemble, Rejections};
+pub use embed::{
+    embed, Conformer, EmbedOptions, EmbeddedPreparedMember, Ensemble, Rejections,
+    EMBEDDED_SMILES_SCHEMA,
+};
 pub use graph::{Atom, Edge, EmbeddingSource, Graph, Origin};
 pub use metric::aligned_rmsd;
 pub use sdf::parse_sdf_2d;
