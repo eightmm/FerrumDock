@@ -157,3 +157,27 @@ qualification separate from CPU acceptance; do not claim scaling if unavailable.
 
 This lane intentionally does not change main, create benchmark data, run GPU
 jobs or activate deferred FerrumScore fitting/bulk data generation.
+
+## R3b: single-profile CPU multi-seed canonical dock (scope)
+
+`dock --result-schema v1 --parquet-dir NEW_DIR --seeds A,B,…` (CPU, Vina or
+Vinardo, `--refine-direct none|rescore`) publishes one `fd-result-v1` dataset
+with one task and one attempt per declared seed in input order, built from the
+in-memory run records. Success rows carry hard-refined valid coordinates;
+`no_valid_pose` and `execution_failed` seeds carry none. Failed-seed effort is
+exact when the failed run reports it complete, otherwise unknown, and no
+execution identity is recorded for it. Every seed's request digest comes from
+the same resolved request inputs plus its seed, independent of outcome, and
+equals the single-seed digest. Single-seed and preview defaults are unchanged.
+Boundaries are enforced at argument parsing, before any allocation or work:
+the 4096-seed cap applies to `--num-seeds` and `--seeds` before expansion, and
+the scope requires `--search-strategy mc` without `--refine-top-k`,
+`--restraints-json` or `--precondition`, because the shared request digest does
+not carry a refinement selection. A shared CPU grid-build failure after request
+and chemistry admission publishes zero-work `execution_failed` tasks in seed
+order; other setup failures (parse, chemistry preparation, output checks) occur
+before any task exists and publish no dataset, so not every setup failure is
+captured.
+Not covered: CUDA multi-seed, LGA/CSA or other searches, minimize, Ferrum
+refinement, screen, and any schema change. Qualification of large seed counts
+and hardware remains open.

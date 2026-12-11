@@ -65,6 +65,54 @@ pub(super) fn write_canonical_dock(
     canonical_dock::write(path, run, profile_tag, rec, lig)
 }
 
+pub(super) use canonical_dock::{FailedSeed, RequestInputs, SeedTerminal};
+
+/// Opt-in canonical publication of a fresh CPU multi-seed dock: one terminal
+/// task per requested seed in the original order.
+pub(super) fn write_canonical_multiseed(
+    path: &Path,
+    inputs: &RequestInputs,
+    profile_tag: &str,
+    rec: (&PreparedMolecule, &[u8]),
+    lig: (&PreparedMolecule, &[u8]),
+    terminals: &[SeedTerminal],
+) -> Result<()> {
+    canonical_dock::write_multiseed(path, inputs, profile_tag, rec, lig, terminals)
+}
+
+/// Canonical task-row cap, i.e. the largest declarable seed count.
+pub(super) fn canonical_max_seeds() -> usize {
+    canonical_codec::MAX_TASKS
+}
+
+/// Canonical row caps for a multi-seed request, with checked arithmetic and
+/// before any docking work. Molecule and conformer rows are shared (2 each).
+pub(super) fn check_canonical_multiseed(
+    seeds: usize,
+    modes: usize,
+    ligand_atoms: Option<usize>,
+) -> std::result::Result<(), String> {
+    use canonical_codec::{MAX_POSES, MAX_TASKS};
+    let capacity = || {
+        format!(
+            "canonical multi-seed capacity exceeded (at most {MAX_TASKS} seeds, {MAX_POSES} poses and {MAX_POSE_ATOMS} retained pose atoms)"
+        )
+    };
+    if seeds > MAX_TASKS {
+        return Err(capacity());
+    }
+    let poses = seeds.checked_mul(modes).filter(|&n| n <= MAX_POSES);
+    let Some(poses) = poses else {
+        return Err(capacity());
+    };
+    if let Some(atoms) = ligand_atoms {
+        if atoms.checked_mul(poses).is_none_or(|n| n > MAX_POSE_ATOMS) {
+            return Err(capacity());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn check_size(
     r: &PreparedSnapshot,
     l: &PreparedSnapshot,

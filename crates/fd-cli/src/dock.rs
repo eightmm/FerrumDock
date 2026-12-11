@@ -3510,6 +3510,9 @@ pub(crate) struct PreparedDock {
     receptor_bytes: Vec<u8>,
     ligand_bytes: Vec<u8>,
     parquet_sources: Option<[Vec<u8>; 2]>,
+    /// Canonical multi-seed capture: the finalized run record is kept in memory
+    /// instead of publishing a per-seed dataset.
+    manifest_capture: Option<std::sync::Mutex<Option<RunManifestInput>>>,
     ferrum_refine: Option<std::sync::Arc<ferrum_refine::Prepared>>,
     search_box: SearchBox,
     box_source: String,
@@ -3975,6 +3978,7 @@ impl PreparedDock {
             receptor_bytes,
             ligand_bytes,
             parquet_sources: None,
+            manifest_capture: None,
             ferrum_refine,
             search_box,
             box_source: box_source.as_str().to_owned(),
@@ -4000,6 +4004,10 @@ impl PreparedDock {
         let text = format_manifest_json(run).map_err(exec_err)?;
         let manifest = write_atomic_artifact(out, "manifest.json", "json", text.as_bytes())
             .map_err(exec_err)?;
+        if let Some(capture) = &self.manifest_capture {
+            *capture.lock().unwrap_or_else(|e| e.into_inner()) = Some(run.clone());
+            return Ok(());
+        }
         if let (Some(path), Some([rec, lig])) =
             (&self.cfg.opt_ins.parquet_dir, &self.parquet_sources)
         {
@@ -4032,6 +4040,44 @@ impl PreparedDock {
         Ok(())
     }
 
+    /// Request inputs of this task before any run is finalized.
+    fn canonical_request_inputs(
+        &self,
+        refine_direct: RefineDirectMode,
+    ) -> crate::result_dataset::RequestInputs {
+        let cfg = &self.cfg;
+        crate::result_dataset::RequestInputs {
+            backend: cfg.backend.as_str().to_owned(),
+            scoring_profile: cfg.scoring.as_str().to_owned(),
+            optimizer: cfg.optimizer.as_str().to_owned(),
+            search_strategy: cfg.search_strategy.strategy_id_str().to_owned(),
+            search_execution: cfg.search_execution().to_owned(),
+            refine_direct: refine_direct.as_str().to_owned(),
+            rmsd_metric: cfg.rmsd_metric.as_str().to_owned(),
+            rmsd_cutoff_angstrom: DEFAULT_RMSD_CUTOFF_ANGSTROM,
+            mc_temperature_kcal_mol: DEFAULT_MC_TEMP_KCAL_MOL,
+            resolved_mc_steps: self.resolved_mc_steps,
+            local_max_evaluations: self.resolved_local_evals,
+            num_modes: cfg.num_modes,
+            chains_requested: strategy_initial_pose_count(
+                cfg.search_strategy,
+                cfg.exhaustiveness,
+                self.resolved_mc_steps,
+            ),
+            spacing_angstrom: cfg.spacing,
+            search_box: self.search_box,
+            opt_ins: cfg.opt_ins.summary(),
+        }
+    }
+
+    fn parquet_dataset_path(&self) -> &Path {
+        self.cfg
+            .opt_ins
+            .parquet_dir
+            .as_deref()
+            .expect("canonical results require --parquet-dir")
+    }
+
     pub(crate) fn resolved_mc_steps(&self) -> usize {
         self.resolved_mc_steps
     }
@@ -4052,6 +4098,7 @@ impl PreparedDock {
             receptor_bytes: self.receptor_bytes.clone(),
             ligand_bytes: self.ligand_bytes.clone(),
             parquet_sources: None,
+            manifest_capture: None,
             ferrum_refine: self.ferrum_refine.clone(),
             search_box: self.search_box,
             box_source: self.box_source.clone(),
@@ -7431,6 +7478,16 @@ fn run_multiseed_dock(
     refine_selection: Option<RefinementSelection>,
 ) -> Result<(), (u8, String)> {
     let out_dir = Path::new(&cfg.out_dir);
+    let canonical = cfg.opt_ins.canonical_results;
+    if canonical {
+        if cfg.backend != BackendKind::Cpu {
+            return Err(usage_err(
+                "--result-schema v1 multi-seed supports only --backend cpu",
+            ));
+        }
+        crate::result_dataset::check_canonical_multiseed(seeds.len(), cfg.num_modes, None)
+            .map_err(usage_err)?;
+    }
     check_output_dir_writable(out_dir, &MULTISEED_ARTIFACTS, cfg.overwrite)
         .map_err(|e| usage_err(e.to_string()))?;
     for &seed in &seeds {
@@ -7466,6 +7523,14 @@ fn run_multiseed_dock(
         .to_string_lossy()
         .into_owned();
     let base_prepared = PreparedDock::prepare(&first_cfg)?;
+    if canonical {
+        crate::result_dataset::check_canonical_multiseed(
+            seeds.len(),
+            cfg.num_modes,
+            Some(base_prepared.ligand_atom_count()),
+        )
+        .map_err(usage_err)?;
+    }
     prepared_seeds.push(base_prepared);
     for &seed in &seeds[1..] {
         let seed_out_dir = out_dir
@@ -7475,27 +7540,56 @@ fn run_multiseed_dock(
             .into_owned();
         prepared_seeds.push(prepared_seeds[0].clone_for_seed(seed, seed_out_dir));
     }
+    if canonical {
+        for prepared in &mut prepared_seeds {
+            prepared.manifest_capture = Some(std::sync::Mutex::new(None));
+        }
+    }
 
-    let grid = DockGrid::build_for_dock(&prepared_seeds[0], session.as_ref())?;
+    // After request and chemistry admission, a failed shared CPU grid build is
+    // a zero-work failure of every declared seed in canonical mode; legacy
+    // multi-seed keeps its immediate error.
+    let (grid, grid_failure) = match DockGrid::build_for_dock(&prepared_seeds[0], session.as_ref())
+    {
+        Ok(grid) => (Some(grid), None),
+        Err(error) if canonical => (None, Some(error)),
+        Err(error) => return Err(error),
+    };
+    let grid_build_ms = grid.as_ref().map_or(0.0, |g| g.charge.build_ms);
     let prep_refs: Vec<&PreparedDock> = prepared_seeds.iter().collect();
-    let (run_outcomes, packed_launches) = match (&grid.data, session.as_ref()) {
-        (GridData::Cpu(cpu_grid), None) => {
-            PreparedDock::search_homogeneous_batch_cpu(&prep_refs, cpu_grid, grid.charge)
-        }
-        (GridData::Gpu(gpu_grid), Some(cuda_session)) => {
-            PreparedDock::search_homogeneous_batch_cuda(
-                &prep_refs,
-                gpu_grid,
-                cuda_session,
-                grid.charge,
-                MULTISEED_DEVICE_BUDGET_BYTES,
-            )
-        }
-        _ => {
-            return Err(exec_err(
-                "grid backend does not match the requested backend",
-            ))
-        }
+    let (run_outcomes, packed_launches) = match (&grid, grid_failure) {
+        (Some(grid), _) => match (&grid.data, session.as_ref()) {
+            (GridData::Cpu(cpu_grid), None) => {
+                PreparedDock::search_homogeneous_batch_cpu(&prep_refs, cpu_grid, grid.charge)
+            }
+            (GridData::Gpu(gpu_grid), Some(cuda_session)) => {
+                PreparedDock::search_homogeneous_batch_cuda(
+                    &prep_refs,
+                    gpu_grid,
+                    cuda_session,
+                    grid.charge,
+                    MULTISEED_DEVICE_BUDGET_BYTES,
+                )
+            }
+            _ => {
+                return Err(exec_err(
+                    "grid backend does not match the requested backend",
+                ))
+            }
+        },
+        (None, Some((exit_code, message))) => (
+            per_task_batch_failures(
+                exit_code,
+                message,
+                vec![0; prep_refs.len()],
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ),
+            0,
+        ),
+        (None, None) => unreachable!("grid absent only after a recorded build failure"),
     };
 
     enum SeedRunOutcome {
@@ -7525,7 +7619,9 @@ fn run_multiseed_dock(
                 let fallback_kernel_ms = search_run.cuda_kernel_ms();
                 let mut spend = RefinementSpend::default();
                 match prepared.finish_nodes_with_refinement_spend(
-                    grid.nodes(),
+                    grid.as_ref()
+                        .expect("a completed search implies a built grid")
+                        .nodes(),
                     search_run,
                     grid_cache,
                     TotalClock::Phases,
@@ -7546,7 +7642,7 @@ fn run_multiseed_dock(
                 }
             }
             Err(failure) => {
-                let charge_ms = if idx == 0 { grid.charge.build_ms } else { 0.0 };
+                let charge_ms = if idx == 0 { grid_build_ms } else { 0.0 };
                 SeedRunOutcome::Failed {
                     message: failure.message,
                     total_evaluations: failure.total_evaluations,
@@ -7779,10 +7875,7 @@ fn run_multiseed_dock(
         Some(mean) => json.push_str(&format!("  \"mean_best_score\": {mean:.6},\n")),
         None => json.push_str("  \"mean_best_score\": null,\n"),
     }
-    json.push_str(&format!(
-        "  \"grid_build_ms\": {:.3},\n",
-        grid.charge.build_ms
-    ));
+    json.push_str(&format!("  \"grid_build_ms\": {:.3},\n", grid_build_ms));
     json.push_str(&format!("  \"gpu_kernel_ms\": {gpu_kernel_ms:.3},\n"));
     json.push_str(&format!("  \"total_evaluations\": {total_evals},\n"));
     if cfg.resident_population() {
@@ -7902,8 +7995,81 @@ fn run_multiseed_dock(
         }
     }
     json.push_str("  ]\n}\n");
-    write_atomic_artifact(out_dir, "multi_seed_manifest.json", "json", json.as_bytes())
-        .map_err(exec_err)?;
+    let legacy_manifest =
+        write_atomic_artifact(out_dir, "multi_seed_manifest.json", "json", json.as_bytes())
+            .map_err(exec_err)?;
+    if canonical {
+        // Terminal rows come from the in-memory run records, in seed order. A
+        // seed whose finish stopped after a final record keeps that record
+        // (no_valid_pose); otherwise it is an execution failure whose effort
+        // is known only when the failed run reports it complete. A completed
+        // seed without a captured record is a publication invariant violation,
+        // not a scientific failure.
+        let mut terminals = Vec::with_capacity(seeds.len());
+        for ((prepared, outcome), &seed) in prepared_seeds.iter().zip(&outcomes).zip(&seeds) {
+            let captured = prepared
+                .manifest_capture
+                .as_ref()
+                .and_then(|c| c.lock().unwrap_or_else(|e| e.into_inner()).take());
+            terminals.push(match (captured, outcome) {
+                (Some(run), _) => crate::result_dataset::SeedTerminal::Run(Box::new(run)),
+                (
+                    None,
+                    SeedRunOutcome::Failed {
+                        message,
+                        total_evaluations,
+                        direct_evaluations,
+                        evaluations_complete,
+                        ..
+                    },
+                ) => crate::result_dataset::SeedTerminal::Failed(
+                    crate::result_dataset::FailedSeed {
+                        seed,
+                        message: message.clone(),
+                        spent_evaluations: evaluations_complete
+                            .then(|| {
+                                (*total_evaluations as u64)
+                                    .checked_add(*direct_evaluations as u64)
+                            })
+                            .flatten(),
+                    },
+                ),
+                (None, SeedRunOutcome::Completed(_)) => {
+                    return Err(exec_err(format!(
+                        "canonical publication invariant violated: completed seed {seed} has no captured run record (native multi-seed manifest published at {})",
+                        out_dir.join(&legacy_manifest.path).display()
+                    )));
+                }
+            });
+        }
+        let request_inputs = prepared_seeds[0].canonical_request_inputs(refine_direct);
+        let dataset = prepared_seeds[0].parquet_dataset_path();
+        let rec_lig = (
+            (
+                &prepared_seeds[0].receptor,
+                &prepared_seeds[0].receptor_bytes[..],
+            ),
+            (
+                &prepared_seeds[0].ligand,
+                &prepared_seeds[0].ligand_bytes[..],
+            ),
+        );
+        crate::result_dataset::write_canonical_multiseed(
+            dataset,
+            &request_inputs,
+            profile_for(cfg.scoring.profile()).tag(),
+            rec_lig.0,
+            rec_lig.1,
+            &terminals,
+        )
+        .map_err(|error| {
+            exec_err(format!(
+                "native multi-seed manifest published at {}. Could not complete Parquet dataset publication at {} ({error})",
+                out_dir.join(legacy_manifest.path).display(),
+                dataset.display()
+            ))
+        })?;
+    }
 
     println!(
         "FerrumDock {} multi-seed docking {} (analytic {} pair terms, not full Vina/GNINA parity)",
@@ -7951,7 +8117,7 @@ fn run_multiseed_dock(
     if let Some(mean) = mean_score {
         println!("mean_best_score_kcal_mol = {mean:.6}");
     }
-    println!("grid_build_ms = {:.3}", grid.charge.build_ms);
+    println!("grid_build_ms = {grid_build_ms:.3}");
     if cfg.backend == BackendKind::Cuda {
         println!("gpu_kernel_ms = {gpu_kernel_ms:.3}");
     }
@@ -7979,7 +8145,14 @@ fn parse_dock_args_with_refine(
     Ok((cfg, refine_direct, refine_selection))
 }
 
-fn parse_seed_list(raw: &str) -> Result<Vec<u64>, (u8, String)> {
+fn canonical_seed_cap_message() -> String {
+    format!(
+        "--result-schema v1 supports at most {} seeds",
+        crate::result_dataset::canonical_max_seeds()
+    )
+}
+
+fn parse_seed_list(raw: &str, cap: Option<usize>) -> Result<Vec<u64>, (u8, String)> {
     if raw.is_empty() {
         return Err(usage_err(
             "--seeds requires at least one comma-separated unsigned integer",
@@ -7988,6 +8161,9 @@ fn parse_seed_list(raw: &str) -> Result<Vec<u64>, (u8, String)> {
     let mut seeds = Vec::new();
     let mut seen = BTreeSet::new();
     for part in raw.split(',') {
+        if cap.is_some_and(|cap| seeds.len() >= cap) {
+            return Err(usage_err(canonical_seed_cap_message()));
+        }
         let trimmed = part.trim();
         let val = trimmed
             .parse::<u64>()
@@ -8427,10 +8603,16 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             .map_err(|_| usage_err("--seed requires an unsigned integer"))?,
         None => DEFAULT_SEED,
     };
+    // Canonical results cap the seed count; check it before any expansion.
+    let canonical_v1 = values.get("--result-schema").map(String::as_str) == Some("v1");
+    let seed_cap = canonical_v1.then_some(crate::result_dataset::canonical_max_seeds());
     let seeds = if let Some(raw) = values.get("--seeds") {
-        parse_seed_list(raw)?
+        parse_seed_list(raw, seed_cap)?
     } else if let Some(raw) = values.get("--num-seeds") {
         let count = parse_pos_usize(Some(raw), "--num-seeds", 1)?;
+        if seed_cap.is_some_and(|cap| count > cap) {
+            return Err(usage_err(canonical_seed_cap_message()));
+        }
         let mut out = Vec::with_capacity(count);
         for offset in 0..count {
             let s = base_seed
@@ -8444,8 +8626,28 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     };
     opt_ins.parquet_dir = values.get("--parquet-dir").map(PathBuf::from);
     if let Some(path) = &opt_ins.parquet_dir {
-        if seeds.len() != 1 {
-            return Err(usage_err("--parquet-dir currently requires a single seed"));
+        let canonical_multiseed = seeds.len() > 1 && backend == BackendKind::Cpu && canonical_v1;
+        if canonical_multiseed
+            && (search_strategy != SearchStrategyKind::Mc
+                || refine_selection.is_some()
+                || opt_ins.restraints.is_some()
+                || opt_ins.precondition != PreconditionKind::None)
+        {
+            return Err(usage_err(
+                "--result-schema v1 multi-seed supports only independent MC search (--search-strategy mc) with the Vina/Vinardo profile, without --refine-top-k, --restraints-json or --precondition",
+            ));
+        }
+        if seeds.len() != 1 && !canonical_multiseed {
+            return Err(usage_err(
+                if seeds.len() > 1
+                    && backend == BackendKind::Cuda
+                    && values.get("--result-schema").map(String::as_str) == Some("v1")
+                {
+                    "--result-schema v1 multi-seed supports only --backend cpu"
+                } else {
+                    "--parquet-dir currently requires a single seed"
+                },
+            ));
         }
         crate::result_dataset::check_destination(path, Path::new(&out_dir)).map_err(usage_err)?;
     }

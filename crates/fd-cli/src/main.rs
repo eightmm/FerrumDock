@@ -156,8 +156,9 @@ prepared-complex dock accepts --refine-scoring ferrum-s0, ferrum-s1, or ferrum-s
 S1 requires --ferrum-features (fd-ferrum-features-v1). S2 requires
 --ferrum-features (fd-ferrum-features-v2) and --ferrum-s2-parameters.
 Ferrum refinement uses CPU FP64 and ranks by its physical energy.
---result-schema v1 writes canonical fd-result-v1 (single seed, --refine-direct
-none or rescore, Vina/Vinardo); the default preview schema is unchanged.
+--result-schema v1 writes canonical fd-result-v1 (--refine-direct none or
+rescore, Vina/Vinardo; single seed, or CPU multi-seed with one task per seed
+and per-seed ranks); the default preview schema is unchanged.
 --parquet-dir supports mixed-profile results for single-seed CPU grid search
 with Ferrum S0 rescore, without --refine-top-k or --restraints-json.
 --refine-top-k limits refinement to that many diverse poses.

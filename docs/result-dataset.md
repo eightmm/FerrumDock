@@ -73,6 +73,60 @@ and minimize adapters, normalized topology identity, cross-chunk recovery and
 large-run memory and throughput qualification remain open. CUDA
 numerical and hardware qualification remains a separate workstream.
 
+## Canonical `fd-result-v1` for dock (`--result-schema v1`)
+
+`dock --parquet-dir NEW_DIR --result-schema v1` publishes canonical
+`fd-result-v1` instead of the preview. It supports the Vina/Vinardo profile with
+`--refine-direct none` or `rescore`; minimize and Ferrum refinement are
+rejected before work. `validate-results` and `inspect-results` read it.
+
+**Multi-seed (CPU, independent MC only).** Strict scope: `--backend cpu`,
+`--search-strategy mc` with the Vina/Vinardo profile, `--refine-direct none` or
+`rescore`, and none of `--refine-top-k`, `--restraints-json` or
+`--precondition` (the shared request digest does not carry a refinement
+selection). LGA/CSA, CUDA, minimize and Ferrum refinement are rejected before
+work. With `--seeds` or `--num-seeds` (two or more seeds)
+the same flags publish one dataset with exactly one terminal task per requested
+seed, in the original seed order. The rows come from the in-memory finalized
+run records; no legacy file is parsed and nothing is rescored. The legacy
+per-seed directories, `multi_seed_summary.tsv`, `multi_seed_manifest.json` and
+the pooled ensemble are written as before and are not part of the dataset.
+
+- Task ids are `task-<ordinal>-seed-<seed>`; attempts are `<task>#attempt-0`;
+  pose ids derive from run, task, attempt, candidate and stage, so they are
+  unique across seeds. The request digest includes the seed; the execution
+  identity records the observed CPU execution.
+- Ranks are per task (`<task>/final`, primary scope). Poses of different seeds
+  are never ranked against each other; pooled ranks stay in the legacy
+  ensemble output.
+- Terminal statuses: `completed`, `no_valid_pose` (no pose rows, effort from
+  the run record) and `execution_failed` (`error_code = seed_execution_failed`,
+  a bounded `error_message`, one failed attempt, no poses). Failed-seed effort
+  is the evaluations spent when the run reports it complete, otherwise unknown
+  (null), never inferred as zero. A failed seed has no observed execution, so
+  its task and attempt carry no execution identity. Its request digest is built
+  from the common resolved request inputs plus its seed. Finalized seeds use
+  that same path, so the digest of a seed does not depend on its scientific
+  outcome and equals that of a single-seed run with the same seed and
+  configuration; a finalized run record that disagrees with the resolved
+  request is a publication invariant error. A shared failure that leaves no
+  finalized record still publishes one `execution_failed` task per seed.
+  A completed seed without a captured run record is a publication invariant
+  error, not a scientific failure.
+- The receptor and ligand molecule/conformer rows are shared by all tasks.
+- The dataset manifest status `completed` means the dataset publication
+  finished. Scientific outcomes live in the task rows, so a run with failed or
+  empty seeds still publishes once (the command exits non-zero as before).
+- A shared CPU grid-build failure after request and chemistry admission
+  publishes one zero-work `execution_failed` task per seed in seed order.
+  Other setup failures (input parsing, chemistry preparation, output-directory
+  checks) happen before any task exists and publish no dataset.
+- Caps are checked before any work or seed-list expansion (including
+  `--num-seeds` and `--seeds`) with checked arithmetic: at most 4096 seeds,
+  32768 poses (`seeds x --num-modes`) and 262144 retained pose atoms.
+- CUDA multi-seed with `--result-schema v1`, and preview multi-seed, are
+  rejected.
+
 ## Mixed-profile CPU rescore preview
 
 Single-seed CPU Vina or Vinardo grid search followed by
