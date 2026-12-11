@@ -548,3 +548,315 @@ ATOM      6  CB  ALA A   1       1.950  -0.750   1.250  1.00 10.00           C
     ));
     assert_eq!(DisulfidePolicy::default(), DisulfidePolicy::DeclaredSsbond);
 }
+
+mod spectator_ion_cleanup {
+    use fd_chem::native_receptor::cleanup::{
+        clean_isolated_spectator_ions, IonRetention, SpectatorIonCleanupScope, CLEANUP_SCOPE_ID,
+    };
+    use fd_chem::sha256_hex;
+    use fd_core::Vec3;
+    use fd_scoring::{ScorerProfileId, SearchBox};
+
+    fn scope() -> SpectatorIonCleanupScope {
+        SpectatorIonCleanupScope {
+            search_box: SearchBox::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0))
+                .unwrap(),
+            max_grid_spacing_angstrom: 1.0,
+            profiles: vec![ScorerProfileId::Vina, ScorerProfileId::Vinardo],
+        }
+    }
+
+    fn het(serial: i64, name: &str, res: &str, seq: i32, x: f64, elem: &str, chg: &str) -> String {
+        format!(
+            "HETATM{serial:>5} {name:<4} {res:>3} A{seq:>4}    {x:8.3}{:8.3}{:8.3}  1.00 20.00          {elem:>2}{chg:>2}",
+            0.0, 0.0
+        )
+    }
+
+    fn protein() -> String {
+        "ATOM      1  CA  GLY A   1       0.000   0.000   0.000  1.00 10.00           C".to_owned()
+    }
+
+    fn file(lines: &[String], eol: &str) -> Vec<u8> {
+        (lines.join(eol) + eol).into_bytes()
+    }
+
+    #[test]
+    fn removes_far_ion_preserving_bytes_crlf_and_receipt() {
+        let lines = [
+            protein(),
+            "REMARK keep me".to_owned(),
+            het(2, "CL", "CL", 301, 40.0, "Cl", "1-"),
+            het(3, "ZN", "ZN", 302, 40.0, "Zn", "2+"),
+            "END".to_owned(),
+        ];
+        let src = file(&lines, "\r\n");
+        let mut requested = scope();
+        requested.search_box.penalty_stiffness = 42.0;
+        requested.profiles.reverse();
+        let out = clean_isolated_spectator_ions(&src, &requested).unwrap();
+        let expected = file(
+            &[
+                lines[0].clone(),
+                lines[1].clone(),
+                lines[3].clone(),
+                lines[4].clone(),
+            ],
+            "\r\n",
+        );
+        assert_eq!(out.cleaned_bytes, expected);
+        assert_eq!(out.scope_id, CLEANUP_SCOPE_ID);
+        assert_eq!(out.search_box, requested.search_box);
+        assert_eq!(out.profiles, requested.profiles);
+        assert_eq!(
+            out.max_grid_spacing_angstrom,
+            requested.max_grid_spacing_angstrom
+        );
+        assert_eq!(out.original_sha256, sha256_hex(&src));
+        assert_eq!(out.derived_sha256, sha256_hex(&expected));
+        assert_eq!(out.removed.len(), 1);
+        let r = &out.removed[0];
+        assert_eq!((r.serial, r.line, r.residue_seq), (2, 3, 301));
+        assert!((r.box_distance_angstrom - 35.0).abs() < 1e-9);
+        assert_eq!(out.cutoff_angstrom, 8.0);
+        assert!(out.required_clearance_angstrom > 8.0 + 3f64.sqrt());
+    }
+
+    #[test]
+    fn near_or_padded_boundary_ions_are_unchanged_with_same_sha() {
+        // Box edge at 5; padded clearance 8 + sqrt(3) = 9.7320508...
+        for x in [6.0, 14.0, 14.732] {
+            let src = file(&[protein(), het(2, "NA", "NA", 301, x, "Na", "1+")], "\n");
+            let out = clean_isolated_spectator_ions(&src, &scope()).unwrap();
+            assert!(out.removed.is_empty(), "x={x}");
+            assert_eq!(out.cleaned_bytes, src);
+            assert_eq!(out.derived_sha256, out.original_sha256);
+            assert_eq!(out.retained[0].reason, IonRetention::WithinPaddedCutoff);
+        }
+        let src = file(&[protein(), het(2, "K", "K", 301, 14.733, "K", "")], "\n");
+        let out = clean_isolated_spectator_ions(&src, &scope()).unwrap();
+        assert_eq!(out.removed.len(), 1);
+    }
+
+    #[test]
+    fn comparisons_keep_large_finite_distances_and_bounds_in_range() {
+        let src = file(
+            &[protein(), het(2, "CL", "CL", 301, 40.0, "Cl", "1-")],
+            "\n",
+        );
+        let mut requested = scope();
+        requested.search_box.center.x = 1e200;
+        requested.max_grid_spacing_angstrom = 1e199;
+        let out = clean_isolated_spectator_ions(&src, &requested).unwrap();
+        assert_eq!(out.removed[0].box_distance_angstrom, 1e200);
+        assert!(out.required_clearance_angstrom.is_finite());
+
+        requested.max_grid_spacing_angstrom = 1e200;
+        let out = clean_isolated_spectator_ions(&src, &requested).unwrap();
+        assert_eq!(out.cleaned_bytes, src);
+        assert_eq!(out.retained[0].reason, IonRetention::WithinPaddedCutoff);
+    }
+
+    #[test]
+    fn bonded_and_cross_record_ions_are_retained() {
+        let ion = het(2, "CL", "CL", 301, 40.0, "Cl", "1-");
+        let anisou = "ANISOU    2  CL    CL A 301     1000   1000   1000      0      0      0";
+        let cases: Vec<Vec<String>> = vec![
+            vec![protein(), ion.clone(), "CONECT    2    1".to_owned()],
+            vec![protein(), ion.clone(), "CONECT    1    2".to_owned()],
+            vec![protein(), ion.clone(), anisou.to_owned()],
+            vec![
+                "HET     CL  A 301       1".to_owned(),
+                protein(),
+                ion.clone(),
+            ],
+            vec![
+                "LINK         CA  GLY A   1                CL    CL A 301".to_owned(),
+                protein(),
+                ion.clone(),
+            ],
+            vec![
+                protein(),
+                ion.clone(),
+                "MASTER        0    0    1".to_owned(),
+            ],
+        ];
+        for lines in cases {
+            let src = file(&lines, "\n");
+            let out = clean_isolated_spectator_ions(&src, &scope()).unwrap();
+            assert!(out.removed.is_empty(), "{lines:?}");
+            assert_eq!(out.cleaned_bytes, src);
+            assert_eq!(out.retained.len(), 1);
+        }
+        // Unrelated ANISOU for another atom does not protect the ion.
+        let other = "ANISOU    1  CA  GLY A   1     1000   1000   1000      0      0      0";
+        let src = file(&[protein(), other.to_owned(), ion], "\n");
+        assert_eq!(
+            clean_isolated_spectator_ions(&src, &scope())
+                .unwrap()
+                .removed
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn fixed_column_link_protects_only_the_referenced_site() {
+        let link = format!(
+            "LINK        {:4}{}{:3} A{:>4}{:16}{:4} {} A{:>4}",
+            "  CL", 'A', "CL", 301, "", " CA ", "GLY", 1
+        );
+        assert_eq!(&link[12..20], "  CLACL ");
+        assert!(!link.split_whitespace().any(|word| word == "CL"));
+        let linked = het(2, "CL", "CL", 301, 40.0, "Cl", "1-");
+        let unrelated = het(3, "CL", "CL", 302, 41.0, "Cl", "1-");
+        let expected = [link, protein(), linked];
+        let src = file(&[expected.as_slice(), &[unrelated]].concat(), "\r\n");
+        let out = clean_isolated_spectator_ions(&src, &scope()).unwrap();
+        assert_eq!(out.cleaned_bytes, file(&expected, "\r\n"));
+        assert_eq!(out.removed[0].serial, 3);
+        assert!(matches!(
+            out.retained[0].reason,
+            IonRetention::CrossRecordReference(_)
+        ));
+    }
+
+    #[test]
+    fn malformed_named_record_protects_ions_and_preserves_annotation_bytes() {
+        for record in ["LINK  unparsed", "SITE  unparsed", "HETNAM"] {
+            let src = file(
+                &[
+                    record.to_owned(),
+                    protein(),
+                    het(2, "CL", "CL", 301, 40.0, "Cl", "1-"),
+                ],
+                "\r\n",
+            );
+            let out = clean_isolated_spectator_ions(&src, &scope()).unwrap();
+            assert_eq!(out.cleaned_bytes, src, "{record}");
+            assert!(out.removed.is_empty());
+            assert!(matches!(
+                out.retained[0].reason,
+                IonRetention::CrossRecordReference(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn seqres_protects_declared_ions_and_holds_malformed_references() {
+        let ion = het(2, "CL", "CL", 301, 40.0, "Cl", "1-");
+        for (record, protects) in [
+            ("SEQRES   1 A    2  GLY CL ", true),
+            ("SEQRES   1 A    2  GLY", true),
+            ("SEQRES   1 A    1  GLY", false),
+        ] {
+            let kept = [record.to_owned(), protein()];
+            let src = file(&[kept.as_slice(), &[ion.clone()]].concat(), "\r\n");
+            let out = clean_isolated_spectator_ions(&src, &scope()).unwrap();
+            if protects {
+                assert_eq!(out.cleaned_bytes, src, "{record}");
+                assert!(matches!(
+                    out.retained[0].reason,
+                    IonRetention::CrossRecordReference(_)
+                ));
+            } else {
+                assert_eq!(out.cleaned_bytes, file(&kept, "\r\n"));
+            }
+        }
+    }
+
+    #[test]
+    fn ter_protects_logical_predecessor_and_explicit_residue() {
+        let ion = het(2, "CL", "CL", 301, 40.0, "Cl", "1-");
+        let ter = "TER       3       CL A 301";
+        for lines in [
+            vec![
+                protein(),
+                ion.clone(),
+                "REMARK separator".into(),
+                ter.into(),
+            ],
+            vec![protein(), ion.clone(), String::new(), "TER".into()],
+            vec![ion.clone(), protein(), ter.into()],
+            vec!["TER       3       CL A bad".into(), protein(), ion.clone()],
+        ] {
+            let src = file(&lines, "\r\n");
+            let out = clean_isolated_spectator_ions(&src, &scope()).unwrap();
+            assert_eq!(out.cleaned_bytes, src, "{lines:?}");
+            assert_eq!(out.retained[0].reason, IonRetention::TerFollows);
+        }
+        let kept = [protein(), "TER       3      GLY A   1".into()];
+        let src = file(&[kept.as_slice(), &[ion]].concat(), "\n");
+        let out = clean_isolated_spectator_ions(&src, &scope()).unwrap();
+        assert_eq!(out.cleaned_bytes, file(&kept, "\n"));
+    }
+
+    #[test]
+    fn unqualified_ions_and_other_chemistry_are_retained() {
+        let cases = [
+            het(2, "CL", "CL", 301, 40.0, "Cl", "1+"),
+            het(2, "CL", "CL", 301, 40.0, "Cl", "2-"),
+            het(2, "CL", "CL", 301, 40.0, "Na", "1-"),
+            het(2, "FE", "FE", 301, 40.0, "Fe", "3+"),
+            het(2, "O", "HOH", 301, 40.0, "O", ""),
+            het(2, "CL", "CL", 301, 40.0, "Cl", "1-").replace("  1.00", "  0.50"),
+            het(2, "CL", "CL", 301, 40.0, "Cl", "1-").replace("CL    CL", "CL  A CL"),
+        ];
+        assert_ne!(cases[6], het(2, "CL", "CL", 301, 40.0, "Cl", "1-"));
+        for ion in cases {
+            let src = file(&[protein(), ion.clone()], "\n");
+            let out = clean_isolated_spectator_ions(&src, &scope()).unwrap();
+            assert!(out.removed.is_empty(), "{ion}");
+            assert_eq!(out.cleaned_bytes, src);
+        }
+        // Residue shared with a second atom is not isolated.
+        let src = file(
+            &[
+                protein(),
+                het(2, "CL", "CL", 301, 40.0, "Cl", "1-"),
+                het(3, "CL", "CL", 301, 41.0, "Cl", "1-"),
+            ],
+            "\n",
+        );
+        let out = clean_isolated_spectator_ions(&src, &scope()).unwrap();
+        assert!(out.removed.is_empty());
+        assert!(out
+            .retained
+            .iter()
+            .all(|r| r.reason == IonRetention::NotMonatomicResidue));
+    }
+
+    #[test]
+    fn invalid_source_scope_and_models_are_rejected() {
+        let ion = het(2, "CL", "CL", 301, 40.0, "Cl", "1-");
+        let bad = file(&[protein(), "BOGUS   record".to_owned(), ion.clone()], "\n");
+        assert!(clean_isolated_spectator_ions(&bad, &scope()).is_err());
+        let dup = file(
+            &[protein(), het(1, "CL", "CL", 301, 40.0, "Cl", "1-")],
+            "\n",
+        );
+        assert!(clean_isolated_spectator_ions(&dup, &scope()).is_err());
+        let models = file(
+            &[
+                "MODEL        1".to_owned(),
+                protein(),
+                ion.clone(),
+                "ENDMDL".to_owned(),
+            ],
+            "\n",
+        );
+        assert!(clean_isolated_spectator_ions(&models, &scope()).is_err());
+        let src = file(&[protein(), ion], "\n");
+        for spacing in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::MAX] {
+            let mut s = scope();
+            s.max_grid_spacing_angstrom = spacing;
+            assert!(clean_isolated_spectator_ions(&src, &s).is_err());
+        }
+        let mut s = scope();
+        s.search_box.center = Vec3::new(f64::MAX, f64::MAX, 0.0);
+        assert!(clean_isolated_spectator_ions(&src, &s).is_err());
+        let mut s = scope();
+        s.profiles.clear();
+        assert!(clean_isolated_spectator_ions(&src, &s).is_err());
+    }
+}
