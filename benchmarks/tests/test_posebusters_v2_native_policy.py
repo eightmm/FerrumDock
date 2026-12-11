@@ -383,7 +383,13 @@ class TestNativePolicy(unittest.TestCase):
             "receptor": {
                 "options": "pdb x retain-solvent=edo-gol-ccd-v1",
                 "retained_solvent_policy": "edo-gol-ccd-v1",
-                "retained_solvent_groups": [{"residue_name": "EDO", "source_serials": [5, 6, 7]}],
+                "retained_solvent_group_count": 1,
+                "retained_solvent_groups": [{
+                    "model": None, "chain": "A", "residue_name": "EDO", "residue_seq": 301,
+                    "insertion_code": None, "atom_names": ["C1", "O1", "C2", "O2"],
+                    "source_serials": [5, 6, 7, 8], "source_lines": [5, 6, 7, 8],
+                    "output_serials": [5, 6, 7, 8],
+                }],
             },
             "ligand": {
                 "options": "native 3d sdf v2000 stereo=y",
@@ -397,7 +403,7 @@ class TestNativePolicy(unittest.TestCase):
         self.assertEqual(res["prep_status"], "prepared")
         rec = res["native_preparation_receipt"]
         self.assertEqual(rec["ligand_observed_parity_source_atoms"], [3])
-        self.assertEqual(rec["retained_solvent_groups"][0]["source_serials"], [5, 6, 7])
+        self.assertEqual(rec["retained_solvent_groups"][0]["source_serials"], [5, 6, 7, 8])
         self.assertEqual(rec["retained_solvent_policy"], "edo-gol-ccd-v1")
         build = self.cmds[0]
         self.assertEqual(build.count("--retain-edo-gol"), 1)
@@ -446,7 +452,8 @@ class TestNativePolicy(unittest.TestCase):
             res["native_preparation_receipt"]["incomplete_residue_omission"]["status"], "unknown")
         # Stereo-only policy: omission was not requested, so no omission observation.
         report = {"receptor": {"options": "x", "omitted_incomplete_residues": []},
-                  "ligand": {"options": "y", "stereo_policy": "p", "stereo_coordinates": "c",
+                  "ligand": {"options": "y", "stereo_policy": "native-stereo-v2000-observed-carbon-parity-3d-v1",
+                             "stereo_coordinates": "source-atom-block-3d-angstrom-v1",
                              "observed_parity_source_atoms": []}}
         with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
             res = self.one(h, PREP.resolve_native_policy(True, observed_v2000_carbon_stereo=True))

@@ -52,6 +52,11 @@ pub fn validate_prepared_charge_domain(molecule: &PreparedMolecule) -> Result<()
                 "AD4 scoring does not support native fixed-ion receptors (explicit formal-charge ions)",
             ));
         }
+        if crate::native_receptor::export::is_native_sulfate_receptor(molecule) {
+            return Err(EvalError::InvalidInput(
+                "AD4 scoring does not support native fixed-sulfate receptors (approximate sulfate charge domain)",
+            ));
+        }
         return Ok(());
     }
     if molecule.provenance.role != MoleculeRole::Ligand {
