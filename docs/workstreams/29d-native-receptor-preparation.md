@@ -333,3 +333,47 @@ retention compose, each with its own receipt and provenance token.
   geometry, graph from the CCD file, charges from the independent script), and
   AD4/FerrumScore refusal of loaded, remark-stripped and relabelled artifacts.
   Unmeasured: real PDB recovery counts, CLI/flag/receipt integration, GPU.
+
+## D10: Opt-in retention of standalone neutral DMS (library API, experimental)
+`prepare_pdb_receptor_retaining_dms(bytes, options, DmsComposition)` retains
+complete PDB CCD `DMS` (dimethyl sulfoxide, neutral C2H6OS, heavy atoms
+`S`,`O`,`C1`,`C2`, S=O double plus two S-C single, no stereogenic atom)
+`HETATM` groups as fixed components for Vina/Vinardo. `DmsComposition`
+(`solvent`, `sulfate`) adds the D08 EDO/GOL and D09 SO4 retention; fixed ions
+compose through `FixedIonPolicy`. The older entry points, defaults and
+`NativeReceptorOptions` are unchanged and still refuse DMS; no DMS input is
+byte-identical to the corresponding older call.
+- Admission (shared EDO/GOL group code plus DMS rules): exactly the four heavy
+  atoms, or four plus the complete six named methyl H (`H11-H13`, `H21-H23`);
+  any partial/duplicate/unknown/misbound H rejects. Declared elements, charge
+  blank or 0, no altloc (also under `AltlocPolicy::Select`), occupancy 1.00,
+  contiguous records, no LINK/SLTBRG, CONECT absent or exactly the CCD bonds
+  (plus all six C-H with observed H) listed from both atoms.
+- Geometry (policy windows, not fitted to any dataset): S=O 1.35-1.65 A and S-C
+  1.65-1.95 A (inclusive windows that meet at exactly 1.65 A; the O and C atom
+  identities are still checked separately, so swapped labels reject; ideals
+  1.50/1.78), O-S-C 92-122 deg, C-S-C 82-113 deg. Reference values are measured
+  in the 100 K DMSO X-ray study (Reuter 2017, Acta Cryst. E 73,
+  https://journals.iucr.org/e/issues/2017/10/00/wm5409/): mean O-S-C 106.57 deg,
+  C-S-C 97.73 deg, S-O 1.5040 A, mean S-C 1.783 A. The policy tolerances
+  (+/-0.15 A, +/-15 deg half-widths, SO4 pattern) are estimates, not measured. Other-residue heavy atoms closer than S 2.4, O 2.0,
+  C 2.0 A reject; a metal or undeclared-element `HETATM` within 3.2 A of either
+  O or S (both possible coordinating sites) rejects, including admitted fixed
+  ions. Unknown neighbouring `HETATM` keeps the existing refusal.
+- Output: source heavy-atom coordinates and identity; existing `S`/`OA`/`C`
+  AD labels and generic XS types; C-H merged by the united-atom policy. Absent
+  source H are generated (`source_hydrogens` empty in `retained_dms_groups`);
+  observed H keep source coordinates and are receipted with serial/line/
+  ordinal, declared charge and the actual retain or merge disposition with the
+  transferred Gasteiger charge.
+- Charges are approximate generic native Gasteiger (12 iterations; sp2 O row
+  for the CCD double-bonded O, sp3 S and C rows); `native-gasteiger12-dms-approx-v1`
+  with option token `retain-dms=dms-ccd-v1` (`dms-hydrogens=observed-complete-v1`
+  with observed H) is refused by AD4 and FerrumScore via remark or token. No
+  electrostatic, solvation or calibrated-DMS claim.
+- Evidence (synthetic pinned fixtures only): independent charge script values,
+  Vina/Vinardo direct and grid 0.5 A bit-equality against a hand-written
+  PDBQT/fdmol fixture for heavy-only and observed-H input, rejection cases,
+  composition with EDO/GOL, SO4 and zinc, byte identity without DMS.
+  Unmeasured: real PDB acceptance on the 13 first-reject sources, CLI
+  integration, recovery rate or docking quality.

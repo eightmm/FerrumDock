@@ -5,10 +5,12 @@ use fd_chem::gateway::{Declared, PdbModelSelection};
 use fd_chem::native_ligand::NativeProfile;
 use fd_chem::native_receptor::{
     prepare_mmcif_receptor, prepare_pdb_receptor, prepare_pdb_receptor_omitting_solvent,
-    prepare_pdb_receptor_retaining_solvent, prepare_pdb_receptor_retaining_solvent_and_sulfate,
-    prepare_pdb_receptor_retaining_sulfate, prepare_pdb_receptor_typed, AltlocPolicy,
-    DisulfidePolicy, FixedIonPolicy, HeteroPolicy, HistidineState, NativeReceptorAtomOrigin,
-    NativeReceptorError, NativeReceptorOptions, TerminiPolicy, TYPED_RECEPTOR_POLICY,
+    prepare_pdb_receptor_retaining_dms, prepare_pdb_receptor_retaining_solvent,
+    prepare_pdb_receptor_retaining_solvent_and_sulfate, prepare_pdb_receptor_retaining_sulfate,
+    prepare_pdb_receptor_typed, AltlocPolicy, DisulfidePolicy, DmsComposition, FixedIonPolicy,
+    HeteroPolicy, HistidineState, NativeReceptorAtomOrigin, NativeReceptorError,
+    NativeReceptorOptions, SolventSourceHydrogenDisposition as DmsDisposition, TerminiPolicy,
+    TYPED_RECEPTOR_POLICY,
 };
 use fd_chem::{load_prepared_molecule, sha256_hex, HydrogenPolicy};
 use std::fmt::Write as _;
@@ -4425,4 +4427,790 @@ fn retained_sulfate_artifacts_are_refused_by_ad4_and_ferrum_even_when_markers_ar
     fd_chem::ad4::validate_prepared_charge_domain(&plain.prepared).unwrap();
     let edo = retain(&pocket_solvent()).unwrap();
     fd_chem::ad4::validate_prepared_charge_domain(&edo.prepared).unwrap();
+}
+
+// ---- opt-in retention of standalone neutral DMS (CCD `DMS`, library API) ----
+
+/// CCD-order DMS: S=O 1.50 A, S-C 1.80 A, O-S-C 107 deg, C-S-C 97 deg, staggered
+/// tetrahedral methyl H (C-H 1.09 A); 3-decimal values so PDB text is exact.
+const DMS_ROWS: [(&str, Xyz); 10] = [
+    ("S", [11.000, 0.500, 1.000]),
+    ("O", [12.500, 0.500, 1.000]),
+    ("C1", [10.474, 1.570, 2.348]),
+    ("C2", [10.474, 1.570, -0.348]),
+    ("H11", [9.399, 1.739, 2.280]),
+    ("H12", [10.996, 2.524, 2.280]),
+    ("H13", [10.707, 1.096, 3.301]),
+    ("H21", [9.739, 1.048, -0.961]),
+    ("H22", [11.336, 1.834, -0.961]),
+    ("H23", [10.028, 2.477, 0.061]),
+];
+
+type DmsRows = Vec<(String, Xyz)>;
+
+fn dms_rows(n: usize, shift: Xyz) -> DmsRows {
+    DMS_ROWS[..n]
+        .iter()
+        .map(|&(name, p)| (name.to_owned(), [0, 1, 2].map(|i| p[i] + shift[i])))
+        .collect()
+}
+
+fn dms_from(rows: &[(String, Xyz)], serial: u32, seq: i32) -> String {
+    rows.iter()
+        .enumerate()
+        .map(|(i, (n, p))| {
+            hetatm(
+                serial + i as u32,
+                n,
+                ' ',
+                "DMS",
+                'A',
+                seq,
+                *p,
+                1.0,
+                &n[..1],
+                "",
+            )
+        })
+        .collect()
+}
+
+/// Heavy-only (`n == 4`) or complete observed-H (`n == 10`) group at the origin shift.
+fn dms_text(serial: u32, seq: i32, n: usize) -> String {
+    dms_from(&dms_rows(n, [0.0; 3]), serial, seq)
+}
+
+fn dms_with(
+    body: &str,
+    options: &NativeReceptorOptions,
+    composition: DmsComposition,
+) -> Result<fd_chem::native_receptor::PreparedReceptor, NativeReceptorError> {
+    prepare_pdb_receptor_retaining_dms(with_ions(body).as_bytes(), options, composition)
+}
+
+fn dms_ok(body: &str) -> fd_chem::native_receptor::PreparedReceptor {
+    dms_with(
+        body,
+        &NativeReceptorOptions::default(),
+        DmsComposition::default(),
+    )
+    .unwrap()
+}
+
+fn dms_policy(body: &str, needle: &str) {
+    dms_policy_with(
+        body,
+        needle,
+        &NativeReceptorOptions::default(),
+        DmsComposition::default(),
+    );
+}
+
+fn dms_policy_with(body: &str, needle: &str, options: &NativeReceptorOptions, c: DmsComposition) {
+    match dms_with(body, options, c) {
+        Err(NativeReceptorError::Policy(m)) => {
+            assert!(m.contains(needle), "{m:?} lacks {needle:?}")
+        }
+        other => panic!("expected Policy error containing {needle:?}, got {other:?}"),
+    }
+}
+
+/// Independent re-derivation: a separate 12-iteration Gasteiger-Marsili script
+/// (double-bonded sp2 O row, sp3 S row, sp3 C rows, six methyl H merged into C).
+const DMS_S_CHARGE: f64 = 0.014_804_214_088_221_84;
+const DMS_O_CHARGE: f64 = -0.260_157_962_657_737_7;
+const DMS_C_CHARGE: f64 = 0.122_676_874_284_757_94;
+const DMS_H_CHARGE: f64 = 0.037_010_837_088_717_274;
+
+fn pdbqt_charge(pdbqt: &str, serial: usize) -> f64 {
+    let line = pdbqt_atom_line(pdbqt, serial);
+    line.split_whitespace()
+        .rev()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn retained_dms_heavy_only_keeps_ccd_graph_types_modeled_h_and_default_bytes() {
+    let plain_pdb = with_ions("");
+    for native in [NativeProfile::Vina, NativeProfile::Vinardo] {
+        let options = NativeReceptorOptions {
+            profile: native,
+            ..Default::default()
+        };
+        let plain = prepare_pdb_receptor(plain_pdb.as_bytes(), &options).unwrap();
+        for composition in [
+            DmsComposition::default(),
+            DmsComposition {
+                solvent: true,
+                sulfate: true,
+            },
+        ] {
+            let free =
+                prepare_pdb_receptor_retaining_dms(plain_pdb.as_bytes(), &options, composition)
+                    .unwrap();
+            assert_eq!((&free.pdbqt, &free.fdmol), (&plain.pdbqt, &plain.fdmol));
+        }
+        let r = dms_with(&dms_text(20, 401, 4), &options, DmsComposition::default()).unwrap();
+        assert!(r.retained_solvent_groups.is_empty() && r.retained_sulfate_groups.is_empty());
+        let [g] = r.retained_dms_groups.as_slice() else {
+            panic!("one DMS group")
+        };
+        assert_eq!(g.atom_names, ["S", "O", "C1", "C2"]);
+        assert_eq!(g.source_serials, [20, 21, 22, 23]);
+        assert!(
+            g.source_hydrogens.is_empty(),
+            "modeled H are never source H"
+        );
+        assert_eq!(g.output_serials, [18, 19, 20, 21]);
+        // Source coordinates, CCD names and atom types; united-atom C-H merged.
+        for (i, (name, ad)) in [("S", "S"), ("O", "OA"), ("C1", "C"), ("C2", "C")]
+            .into_iter()
+            .enumerate()
+        {
+            let line = pdbqt_atom_line(&r.pdbqt, 18 + i);
+            assert!(
+                line.starts_with("HETATM") && line.contains(" DMS A 401"),
+                "{line}"
+            );
+            assert_eq!(line[12..16].trim(), name);
+            assert_eq!(line[77..].trim(), ad, "{line}");
+            assert_eq!(pdbqt_xyz(line), DMS_ROWS[i].1);
+        }
+        assert_eq!(r.prepared.atoms.len(), plain.prepared.atoms.len() + 4);
+        assert_eq!(r.nonpolar_h_merged_count, plain.nonpolar_h_merged_count + 6);
+        for (serial, want) in [
+            (18, DMS_S_CHARGE),
+            (19, DMS_O_CHARGE),
+            (20, DMS_C_CHARGE),
+            (21, DMS_C_CHARGE),
+        ] {
+            assert!(
+                (pdbqt_charge(&r.pdbqt, serial) - want).abs() < 6e-4,
+                "{serial}"
+            );
+        }
+        assert!(
+            (r.nonpolar_h_transferred_charge_e
+                - plain.nonpolar_h_transferred_charge_e
+                - 6.0 * DMS_H_CHARGE)
+                .abs()
+                < 1e-9
+        );
+        // CCD graph: S=O double, two S-C single; provenance and charge domain.
+        assert!(r
+            .fdmol
+            .contains("bond 18 19 double aromatic=false rotatable=false"));
+        assert!(r.fdmol.contains("bond 18 20 single") && r.fdmol.contains("bond 18 21 single"));
+        assert!(r.fdmol.contains("retain-dms=dms-ccd-v1"));
+        assert!(!r.fdmol.contains("dms-hydrogens="));
+        assert!(r
+            .pdbqt
+            .contains("REMARK FerrumDock charge-domain native-gasteiger12-dms-approx-v1"));
+        assert!(!r.pdbqt.contains("rdkit-gasteiger12-v1"));
+        // Without an explicit DMS API the same bytes refuse (old policies).
+        assert!(
+            prepare_pdb_receptor(with_ions(&dms_text(20, 401, 4)).as_bytes(), &options).is_err()
+        );
+    }
+    // ExplicitAll keeps the six modeled H as generated atoms (no source record).
+    let explicit = dms_with(
+        &dms_text(20, 401, 4),
+        &NativeReceptorOptions {
+            hydrogen_policy: HydrogenPolicy::ExplicitAll,
+            ..Default::default()
+        },
+        DmsComposition::default(),
+    )
+    .unwrap();
+    let g = &explicit.retained_dms_groups[0];
+    assert_eq!(g.output_serials.len(), 10);
+    assert!(g.source_hydrogens.is_empty());
+}
+
+#[test]
+fn retained_dms_observed_hydrogens_are_receipted_with_actual_merge_and_charge() {
+    let body = dms_text(20, 401, 10);
+    let united = dms_ok(&body);
+    let heavy = dms_ok(&dms_text(20, 401, 4));
+    let g = &united.retained_dms_groups[0];
+    assert_eq!(g.source_hydrogens.len(), 6);
+    assert_eq!(g.output_serials, [18, 19, 20, 21]);
+    for (k, h) in g.source_hydrogens.iter().enumerate() {
+        assert_eq!(h.atom_name, DMS_ROWS[4 + k].0);
+        assert_eq!(h.parent_atom_name, if k < 3 { "C1" } else { "C2" });
+        assert_eq!(h.source_serial, 24 + k as i64);
+        assert_eq!(h.source_formal_charge, None);
+        let DmsDisposition::MergedIntoParent {
+            parent_output_serial,
+            transferred_charge_e,
+        } = h.disposition
+        else {
+            panic!("united-atom policy merges every methyl H")
+        };
+        assert_eq!(parent_output_serial, if k < 3 { 20 } else { 21 });
+        assert!((transferred_charge_e - DMS_H_CHARGE).abs() < 1e-12);
+    }
+    assert!(united.fdmol.contains("dms-hydrogens=observed-complete-v1"));
+    // Heavy-atom output is the same whether the C-H were observed or modeled
+    // under this symmetric geometry, but the receipts differ in provenance.
+    assert_eq!(united.pdbqt.lines().count(), heavy.pdbqt.lines().count());
+    // ExplicitAll retains observed H at their source coordinates, never regenerated.
+    let explicit = dms_with(
+        &body,
+        &NativeReceptorOptions {
+            hydrogen_policy: HydrogenPolicy::ExplicitAll,
+            ..Default::default()
+        },
+        DmsComposition::default(),
+    )
+    .unwrap();
+    let g = &explicit.retained_dms_groups[0];
+    assert_eq!(g.output_serials.len(), 10);
+    for h in &g.source_hydrogens {
+        let DmsDisposition::Retained { output_serial } = h.disposition else {
+            panic!("explicit-all retains H")
+        };
+        let i = DMS_ROWS
+            .iter()
+            .position(|(n, _)| *n == h.atom_name)
+            .unwrap();
+        assert_eq!(
+            pdbqt_xyz(pdbqt_atom_line(&explicit.pdbqt, output_serial)),
+            DMS_ROWS[i].1
+        );
+    }
+    // Declared zero H charges are recorded; a nonzero one rejects.
+    let zero = dms_text(20, 401, 10).replace(" H  \n", " H0+\n");
+    assert!(zero.contains(" H0+\n"));
+    let r = dms_ok(&zero);
+    assert_eq!(
+        r.retained_dms_groups[0].source_hydrogens[0].source_formal_charge,
+        Some(0)
+    );
+    dms_policy(
+        &dms_text(20, 401, 10).replace(" H  \n", " H1+\n"),
+        "nonzero formal charge",
+    );
+}
+
+#[test]
+fn retained_dms_rejects_wrong_fields_partial_misbound_and_disordered_groups() {
+    let swap_h = {
+        let mut rows = dms_rows(10, [0.0; 3]);
+        let (a, b) = (rows[4].1, rows[7].1);
+        rows[4].1 = b;
+        rows[7].1 = a;
+        dms_from(&rows, 20, 401)
+    };
+    let edited = |n: usize, f: &dyn Fn(&mut DmsRows)| {
+        let mut rows = dms_rows(n, [0.0; 3]);
+        f(&mut rows);
+        dms_from(&rows, 20, 401)
+    };
+    let heavy = dms_text(20, 401, 4);
+    let dms_alt = || {
+        let rows = dms_rows(4, [0.0; 3]);
+        let mut text = hetatm(20, "S", 'A', "DMS", 'A', 401, rows[0].1, 1.0, "S", "");
+        text.push_str(&dms_from(&rows[1..], 21, 401));
+        text
+    };
+    let cases: Vec<(String, &str)> = vec![
+        (dms_text(20, 401, 9), "no partial hydrogen set"),
+        (dms_text(20, 401, 5), "no partial hydrogen set"),
+        (dms_text(20, 401, 3), "residue key has 3 atom"),
+        (swap_h, "outside the plausible"),
+        (edited(10, &|r| r[9].0 = "H11".to_owned()), "duplicate atom"),
+        (
+            edited(10, &|r| r[9].0 = "HX".to_owned()),
+            "unexpected atom name",
+        ),
+        (
+            edited(10, &|r| r[4].1 = [20.0, 20.0, 20.0]),
+            "outside the plausible",
+        ),
+        (
+            edited(4, &|r| r[0].0 = "SD".to_owned()),
+            "unexpected atom name",
+        ),
+        (
+            heavy.replacen(" S  \n", " O  \n", 1),
+            "must declare element S",
+        ),
+        (
+            heavy.replacen(" O  \n", "    \n", 1),
+            "must declare element O",
+        ),
+        (
+            heavy.replacen(" O  \n", " O1+\n", 1),
+            "nonzero formal charge",
+        ),
+        (
+            heavy.replacen(" S  \n", " S1-\n", 1),
+            "nonzero formal charge",
+        ),
+        (
+            heavy.replacen("  1.00 20.00", "  0.50 20.00", 1),
+            "occupancy",
+        ),
+        (dms_alt(), "alternate locations"),
+        (
+            format!(
+                "{heavy}{}",
+                hetatm(
+                    40,
+                    "O",
+                    ' ',
+                    "DMS",
+                    'A',
+                    401,
+                    [30.0, 0.0, 0.0],
+                    1.0,
+                    "O",
+                    ""
+                )
+            ),
+            "atom record(s)",
+        ),
+    ];
+    for (body, needle) in &cases {
+        dms_policy(body, needle);
+    }
+    // Altloc stays ambiguous even when the polymer altloc is selected.
+    dms_policy_with(
+        &dms_alt(),
+        "alternate locations",
+        &NativeReceptorOptions {
+            altloc: AltlocPolicy::Select('A'),
+            ..Default::default()
+        },
+        DmsComposition::default(),
+    );
+}
+
+#[test]
+fn retained_dms_geometry_windows_and_contacts_fail_closed() {
+    let moved = |name: &str, p: Xyz| {
+        let mut rows = dms_rows(4, [0.0; 3]);
+        rows.iter_mut().find(|(n, _)| n == name).unwrap().1 = p;
+        dms_from(&rows, 20, 401)
+    };
+    dms_policy(&moved("O", [12.800, 0.500, 1.000]), "S-O distance");
+    dms_policy(&moved("C1", [10.4, 1.2, 2.0]), "S-C1 distance");
+    // Swapped O/C labels (long S=O, short S-C) reject on bond length.
+    let mut swapped = dms_rows(4, [0.0; 3]);
+    swapped[1].1 = DMS_ROWS[2].1;
+    swapped[2].1 = DMS_ROWS[1].1;
+    dms_policy(&dms_from(&swapped, 20, 401), "distance");
+    // Planar sulfur (both C and O in one plane at 120 deg) rejects on angle.
+    let mut flat = dms_rows(4, [0.0; 3]);
+    flat[2].1 = [11.0 - 0.9, 0.5 + 1.5588, 1.0];
+    flat[3].1 = [11.0 - 0.9, 0.5 - 1.5588, 1.0];
+    dms_policy(&dms_from(&flat, 20, 401), "angle");
+    // A second DMS overlapping the first is a covalent-range contact.
+    let overlap = format!(
+        "{}{}",
+        dms_text(20, 401, 4),
+        dms_from(&dms_rows(4, [0.0, 0.0, 1.0]), 30, 402)
+    );
+    dms_policy(&overlap, "covalent-range contact");
+    // Polymer heavy atom within covalent range of S.
+    let clash = format!(
+        "{}HETATM   99  O   HOH A 999      11.000   0.500   3.000  1.00 20.00           O\n",
+        dms_text(20, 401, 4)
+    );
+    dms_policy(&clash, "covalent-range contact");
+    // Metal near O, and near S (both possible coordinating sites), by distance
+    // only and also when the metal is an admitted fixed ion.
+    let zn = |p: Xyz| hetatm(60, "ZN", ' ', "ZN", 'A', 501, p, 1.0, "ZN", "2+");
+    for (label, site) in [("O", [15.1, 0.5, 1.0]), ("S", [11.0, -2.4, 1.0])] {
+        let body = format!("{}{}", dms_text(20, 401, 4), zn(site));
+        dms_policy(&body, "metal coordination");
+        let ions = NativeReceptorOptions {
+            fixed_ions: FixedIonPolicy::ZincPdbHetatm,
+            ..Default::default()
+        };
+        dms_policy_with(
+            &body,
+            "metal coordination",
+            &ions,
+            DmsComposition::default(),
+        );
+        let msg = match dms_with(&body, &ions, DmsComposition::default()) {
+            Err(NativeReceptorError::Policy(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        assert!(msg.contains(&format!("{label} lies")), "{label}: {msg}");
+    }
+    // A distant admitted fixed zinc composes.
+    let far_zn = format!("{}{}", dms_text(20, 401, 4), zn([11.0, -9.0, 1.0]));
+    let r = dms_with(
+        &far_zn,
+        &NativeReceptorOptions {
+            fixed_ions: FixedIonPolicy::ZincPdbHetatm,
+            ..Default::default()
+        },
+        DmsComposition::default(),
+    )
+    .unwrap();
+    assert_eq!((r.fixed_ions.len(), r.retained_dms_groups.len()), (1, 1));
+    // Unknown neighbouring HETATM keeps the existing refusal.
+    let hem = format!(
+        "{}{}",
+        dms_text(20, 401, 4),
+        hetatm(
+            60,
+            "FE",
+            ' ',
+            "HEM",
+            'A',
+            600,
+            [11.0, 8.0, 1.0],
+            1.0,
+            "FE",
+            ""
+        )
+    );
+    dms_policy(&hem, "unsupported HETATM HEM");
+}
+
+#[test]
+fn retained_dms_conect_and_link_must_be_exact_internal_and_reciprocal() {
+    let heavy = dms_text(20, 401, 4);
+    let both = [
+        conect_line(20, &[21, 22, 23]),
+        conect_line(21, &[20]),
+        conect_line(22, &[20]),
+        conect_line(23, &[20]),
+    ]
+    .concat();
+    // Exact reciprocal CONECT is accepted (heavy-only and observed-H).
+    dms_ok(&format!("{heavy}{both}"));
+    let all = dms_text(20, 401, 10);
+    let all_conect = [
+        conect_line(20, &[21, 22, 23]),
+        conect_line(21, &[20]),
+        conect_line(22, &[20, 24, 25, 26]),
+        conect_line(23, &[20, 27, 28, 29]),
+        conect_line(24, &[22]),
+        conect_line(25, &[22]),
+        conect_line(26, &[22]),
+        conect_line(27, &[23]),
+        conect_line(28, &[23]),
+        conect_line(29, &[23]),
+    ]
+    .concat();
+    dms_ok(&format!("{all}{all_conect}"));
+    let cases = [
+        // One-directional declaration.
+        (
+            format!("{heavy}{}", conect_line(20, &[21, 22, 23])),
+            "from both atoms",
+        ),
+        // Partial bond set.
+        (
+            format!(
+                "{heavy}{}{}",
+                conect_line(20, &[21]),
+                conect_line(21, &[20])
+            ),
+            "part of the CCD bond set",
+        ),
+        // Non-CCD pair (O-C1) and an external partner.
+        (
+            format!(
+                "{heavy}{}{}",
+                conect_line(21, &[22]),
+                conect_line(22, &[21])
+            ),
+            "not a DMS CCD bond",
+        ),
+        (
+            format!("{heavy}{}", conect_line(20, &[1])),
+            "links this group to another atom",
+        ),
+        // Partial hydrogen bond set.
+        (
+            format!(
+                "{all}{both}{}{}",
+                conect_line(22, &[24]),
+                conect_line(24, &[22])
+            ),
+            "part of the CCD hydrogen bond set",
+        ),
+    ];
+    for (body, needle) in &cases {
+        dms_policy(body, needle);
+    }
+    for link in [
+        link_record("LINK", ("ZN", "ZN", 'A', 501), ("O", "DMS", 'A', 401)),
+        link_record("LINK", ("O", "DMS", 'A', 401), ("OG", "SER", 'A', 2)),
+        link_record("SLTBRG", ("S", "DMS", 'A', 401), ("OG", "SER", 'A', 2)),
+    ] {
+        dms_policy(&format!("{link}{heavy}"), "LINK/SLTBRG");
+    }
+}
+
+#[test]
+fn retained_dms_scope_is_vina_vinardo_pdb_retention_only() {
+    let body = dms_text(20, 401, 4);
+    for (profile, n) in [
+        (NativeProfile::Ad4, "vina and vinardo"),
+        (NativeProfile::FerrumS0, "vina and vinardo"),
+    ] {
+        dms_policy_with(
+            &body,
+            n,
+            &NativeReceptorOptions {
+                profile,
+                ..Default::default()
+            },
+            DmsComposition::default(),
+        );
+    }
+    dms_policy_with(
+        &body,
+        "--drop-hetero",
+        &NativeReceptorOptions {
+            hetero: HeteroPolicy::DropSelected,
+            ..Default::default()
+        },
+        DmsComposition::default(),
+    );
+    // Older APIs and the typed lane keep refusing DMS.
+    let pdb = with_ions(&body);
+    let options = NativeReceptorOptions::default();
+    for result in [
+        prepare_pdb_receptor(pdb.as_bytes(), &options).map(|_| ()),
+        prepare_pdb_receptor_retaining_solvent(pdb.as_bytes(), &options).map(|_| ()),
+        prepare_pdb_receptor_retaining_sulfate(pdb.as_bytes(), &options).map(|_| ()),
+        prepare_pdb_receptor_retaining_solvent_and_sulfate(pdb.as_bytes(), &options).map(|_| ()),
+        prepare_pdb_receptor_typed(pdb.as_bytes(), &options).map(|_| ()),
+    ] {
+        assert!(
+            matches!(result, Err(NativeReceptorError::Policy(m)) if m.contains("unsupported HETATM DMS")),
+        );
+    }
+    // Sulfate and chloride are not mapped to DMS.
+    dms_policy(&sulfate_text(20, 301, SULFATE_AT), "unsupported HETATM SO4");
+}
+
+#[test]
+fn retained_dms_composes_with_edo_gol_sulfate_and_fixed_ions_without_moving_old_bytes() {
+    let shift = [0.0, 8.0, 0.0];
+    let dms = dms_from(&dms_rows(10, shift), 70, 401);
+    let body = format!(
+        "{}{}{dms}{}",
+        pocket_solvent(),
+        sulfate_text(50, 301, [11.0, -6.0, 1.0]),
+        hetatm(
+            90,
+            "ZN",
+            ' ',
+            "ZN",
+            'A',
+            501,
+            [20.0, -9.0, 1.0],
+            1.0,
+            "ZN",
+            "2+"
+        )
+    );
+    let options = NativeReceptorOptions {
+        fixed_ions: FixedIonPolicy::ZincPdbHetatm,
+        ..Default::default()
+    };
+    let all = DmsComposition {
+        solvent: true,
+        sulfate: true,
+    };
+    let r = dms_with(&body, &options, all).unwrap();
+    assert_eq!(r.retained_solvent_groups.len(), 2);
+    assert_eq!(r.retained_sulfate_groups.len(), 1);
+    assert_eq!(r.retained_dms_groups.len(), 1);
+    assert_eq!(r.fixed_ions.len(), 1);
+    assert_eq!(r.retained_dms_groups[0].source_hydrogens.len(), 6);
+    for token in [
+        "retain-solvent=edo-gol-ccd-v1",
+        "retain-sulfate=so4-ccd-v1",
+        "retain-dms=dms-ccd-v1",
+        "dms-hydrogens=observed-complete-v1",
+        "fixed-ions=zn-pdb-hetatm-v1",
+    ] {
+        assert!(r.fdmol.contains(token), "{token}");
+    }
+    assert!(!r.fdmol.contains("solvent-hydrogens="));
+    // Each family only when enabled: EDO/GOL and SO4 still refuse without it.
+    dms_policy_with(
+        &body,
+        "unsupported HETATM",
+        &options,
+        DmsComposition::default(),
+    );
+    dms_policy_with(
+        &body,
+        "unsupported HETATM",
+        &options,
+        DmsComposition {
+            solvent: true,
+            sulfate: false,
+        },
+    );
+    // Old entry points are unchanged: no DMS, identical bytes through the DMS API.
+    let no_dms = format!(
+        "{}{}",
+        pocket_solvent(),
+        sulfate_text(50, 301, [11.0, -6.0, 1.0])
+    );
+    let old = prepare_pdb_receptor_retaining_solvent_and_sulfate(
+        with_ions(&no_dms).as_bytes(),
+        &NativeReceptorOptions::default(),
+    )
+    .unwrap();
+    let via_dms = dms_with(&no_dms, &NativeReceptorOptions::default(), all).unwrap();
+    assert_eq!((&old.pdbqt, &old.fdmol), (&via_dms.pdbqt, &via_dms.fdmol));
+}
+
+const EXPLICIT_DMS_PDBQT: &str = "\
+HETATM   18  S   DMS A 401      11.000   0.500   1.000  1.00  0.00    +0.015 S\x20
+HETATM   19  O   DMS A 401      12.500   0.500   1.000  1.00  0.00    -0.260 OA
+HETATM   20  C1  DMS A 401      10.474   1.570   2.348  1.00  0.00    +0.123 C\x20
+HETATM   21  C2  DMS A 401      10.474   1.570  -0.348  1.00  0.00    +0.123 C\x20
+";
+const EXPLICIT_DMS_FDMOL: &str = "\
+bond 18 19 double aromatic=false rotatable=false
+bond 18 20 single aromatic=false rotatable=false
+bond 18 21 single aromatic=false rotatable=false
+";
+
+fn explicit_dms_receptor(
+    plain: &fd_chem::native_receptor::PreparedReceptor,
+) -> fd_chem::PreparedMolecule {
+    let pdbqt = format!("{}{EXPLICIT_DMS_PDBQT}", plain.pdbqt);
+    let mut fdmol: Vec<String> = plain
+        .fdmol
+        .lines()
+        .map(|l| {
+            if l.starts_with("input_sha256 ") {
+                format!("input_sha256 {}", sha256_hex(pdbqt.as_bytes()))
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect();
+    fdmol.extend(EXPLICIT_DMS_FDMOL.lines().map(str::to_owned));
+    fd_chem::prepare_molecule(&(fdmol.join("\n") + "\n"), &pdbqt).unwrap()
+}
+
+#[test]
+fn retained_dms_scores_identically_to_explicit_fixture_direct_and_grid_for_vina_and_vinardo() {
+    use fd_scoring::{ReceptorGrid, ScoringProfileId, SearchBox, VinaPairScorer};
+    let ligand = probe_ligand();
+    let search_box = SearchBox::new(
+        fd_core::Vec3::new(9.0, 0.0, 1.0),
+        fd_core::Vec3::new(14.0, 14.0, 14.0),
+    )
+    .unwrap();
+    for (native, profile) in [
+        (NativeProfile::Vina, ScoringProfileId::Vina),
+        (NativeProfile::Vinardo, ScoringProfileId::Vinardo),
+    ] {
+        let options = NativeReceptorOptions {
+            profile: native,
+            ..Default::default()
+        };
+        let plain = prepare_pdb_receptor(with_ions("").as_bytes(), &options).unwrap();
+        let fixture = explicit_dms_receptor(&plain);
+        let eval = |receptor: &fd_chem::PreparedMolecule| {
+            let system = fd_chem::build_molecular_system_with_profile(
+                receptor,
+                &ligand,
+                search_box,
+                VinaPairScorer::for_profile(profile),
+                profile,
+            )
+            .unwrap();
+            let pose = fd_core::Pose::identity(ligand.active_torsion_count);
+            let grid = ReceptorGrid::build(
+                &system,
+                &receptor.provenance.input_sha256,
+                &receptor.provenance.typing_policy,
+                0.5,
+            )
+            .unwrap();
+            let direct = system
+                .evaluate_direct(&pose)
+                .unwrap()
+                .breakdown
+                .intermolecular;
+            let gridded = system
+                .evaluate_grid(&grid, &pose)
+                .unwrap()
+                .breakdown
+                .intermolecular;
+            (direct, gridded)
+        };
+        let (fd, fg) = eval(&fixture);
+        let (pd, pg) = eval(&plain.prepared);
+        // Heavy-only and observed-hydrogen retention type identically.
+        for n in [4, 10] {
+            let r = dms_with(&dms_text(20, 401, n), &options, DmsComposition::default()).unwrap();
+            let (rd, rg) = eval(&r.prepared);
+            assert!([fd, fg, rd, rg, pd, pg].iter().all(|v| v.is_finite()));
+            assert_eq!(fd.to_bits(), rd.to_bits(), "{profile:?} direct n={n}");
+            assert_eq!(fg.to_bits(), rg.to_bits(), "{profile:?} grid n={n}");
+            assert!((rd - pd).abs() > 1e-3, "{profile:?}: {rd} vs {pd}");
+            assert!((rd - rg).abs() < 0.05, "{profile:?}: {rd} vs {rg}");
+        }
+    }
+}
+
+#[test]
+fn retained_dms_artifacts_are_refused_by_ad4_and_ferrum_even_when_markers_are_stripped() {
+    let lig = load_prepared_molecule(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/pdb_complexes/3ptb/ligand.fdmol"),
+    )
+    .unwrap();
+    let rec = dms_ok(&dms_text(20, 401, 4));
+    let dir = std::env::temp_dir().join(format!("fd-ws29d-dms-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("receptor.pdbqt"), &rec.pdbqt).unwrap();
+    fs::write(dir.join("receptor.fdmol"), &rec.fdmol).unwrap();
+    let loaded = load_prepared_molecule(&dir.join("receptor.fdmol")).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let mut stripped = loaded.clone();
+    stripped.remarks.retain(|r| !r.contains("charge-domain"));
+    let mut marker_only = loaded.clone();
+    marker_only.provenance.preparation_tool = "external".to_owned();
+    marker_only.provenance.preparation_options.clear();
+    for molecule in [&rec.prepared, &loaded, &stripped, &marker_only] {
+        assert!(
+            matches!(
+                fd_chem::ad4::validate_prepared_charge_domain(molecule),
+                Err(fd_core::EvalError::InvalidInput(m)) if m.contains("fixed-DMS")
+            ),
+            "{:?}",
+            molecule.provenance
+        );
+        assert!(fd_chem::ad4::PreparedAd4::new(molecule, &lig).is_err());
+        assert!(matches!(
+            fd_chem::ferrum::PreparedFerrum::new(molecule, &lig),
+            Err(fd_core::EvalError::InvalidInput(m)) if m.contains("fixed-DMS")
+        ));
+    }
+    // Ordinary, EDO/GOL and sulfate artifacts keep their own verdicts.
+    let plain =
+        prepare_pdb_receptor(with_ions("").as_bytes(), &NativeReceptorOptions::default()).unwrap();
+    fd_chem::ad4::validate_prepared_charge_domain(&plain.prepared).unwrap();
+    let edo = retain(&pocket_solvent()).unwrap();
+    fd_chem::ad4::validate_prepared_charge_domain(&edo.prepared).unwrap();
+    let so4 = sulfate_ok(&sulfate_text(20, 301, SULFATE_AT));
+    assert!(matches!(
+        fd_chem::ad4::validate_prepared_charge_domain(&so4.prepared),
+        Err(fd_core::EvalError::InvalidInput(m)) if m.contains("fixed-sulfate")
+    ));
 }

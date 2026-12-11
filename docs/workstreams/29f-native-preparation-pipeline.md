@@ -128,3 +128,9 @@ Fixed standalone sulfate retention for Vina/Vinardo is a library-only
 experimental API specified in
 [29d D09](29d-native-receptor-preparation.md#d09-opt-in-retention-of-a-standalone-sulfate-dianion-library-api-experimental);
 the CLI and receipts do not expose it, and AD4/FerrumScore refuse its artifacts.
+
+Fixed standalone neutral DMS retention (Vina/Vinardo, optionally composed with
+EDO/GOL and SO4) is likewise library-only
+(`prepare_pdb_receptor_retaining_dms`; no CLI flag, defaults unchanged; see
+[29d D10](29d-native-receptor-preparation.md#d10-opt-in-retention-of-standalone-neutral-dms-library-api-experimental)).
+Its approximate charge domain is refused by AD4 and FerrumScore.
