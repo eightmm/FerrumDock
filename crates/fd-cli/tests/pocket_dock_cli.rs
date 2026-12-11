@@ -509,3 +509,201 @@ fn single_box_scientific_artifacts_match_pinned_pre_pocket_binary() {
         );
     }
 }
+
+/// Hollow cubes of unbonded carbons (3 Å lattice, half-width 6 Å) centred at
+/// `(x, 0, 0)`: each encloses one probe-accessible cavity.
+fn cavity_receptor(root: &Path, centers: &[f64]) -> PathBuf {
+    let mut pdbqt = String::from("REMARK  synthetic hollow receptor; not a protein\n");
+    let mut serial = 0;
+    for &cx in centers {
+        for i in -2..=2i32 {
+            for j in -2..=2i32 {
+                for k in -2..=2i32 {
+                    if [i, j, k].iter().any(|v| v.abs() == 2) {
+                        serial += 1;
+                        pdbqt.push_str(&format!(
+                            "ATOM  {serial:>5}  C   ALA A{serial:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00  0.00     0.000 C\n",
+                            cx + 3.0 * f64::from(i),
+                            3.0 * f64::from(j),
+                            3.0 * f64::from(k),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    fs::write(root.join("cavity.pdbqt"), &pdbqt).unwrap();
+    let source = fs::read_to_string(fixtures().join("mini_receptor.fdmol")).unwrap();
+    let header: String = source
+        .lines()
+        .take_while(|l| !l.starts_with("bond "))
+        .filter(|l| !l.starts_with("# The "))
+        .map(|l| {
+            if l.starts_with("pdbqt ") {
+                "pdbqt cavity.pdbqt".to_owned()
+            } else if l.starts_with("input_sha256 ") {
+                format!("input_sha256 {}", sha256_hex(pdbqt.as_bytes()))
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let out = root.join("cavity.fdmol");
+    fs::write(&out, format!("{header}\n")).unwrap();
+    out
+}
+
+fn auto(
+    root: &Path,
+    name: &str,
+    receptor: &Path,
+    ligand: &Path,
+    extra: &[&str],
+) -> (Output, PathBuf) {
+    let out = root.join(name);
+    let mut args = vec![
+        "dock",
+        "--pocket",
+        "auto",
+        "--receptor",
+        receptor.to_str().unwrap(),
+        "--ligand",
+        ligand.to_str().unwrap(),
+        "--out-dir",
+        out.to_str().unwrap(),
+        "--mc-steps",
+        "2",
+        "--local-evals",
+        "8",
+        "--spacing",
+        "1",
+    ];
+    if !extra.contains(&"--exhaustiveness") {
+        args.extend(["--exhaustiveness", "3"]);
+    }
+    args.extend(extra);
+    let output = Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+        .args(args)
+        .env("SLURM_CPUS_PER_TASK", "1")
+        .output()
+        .unwrap();
+    (output, out)
+}
+
+#[test]
+fn auto_pocket_routes_one_cavity_through_the_existing_budget() {
+    let root = RunDir::new("auto-one");
+    let lig = one_atom(&root.0);
+    let rec = cavity_receptor(&root.0, &[0.0]);
+    let (r, out) = auto(&root.0, "run", &rec, &lig, &[]);
+    require_code(r, 0);
+    let plan = text(&out, "plan.json");
+    for expected in [
+        r#""pocket_source":"auto""#,
+        r#""detector":"fd-scoring-enclosed-voxel-cavity""#,
+        r#""frame":"receptor-pdbqt-sha256:"#,
+        r#""grid_spacing_angstrom":1"#,
+        r#""max_candidates":3"#,
+        r#""truncated":0"#,
+        r#""pocket_id":"cavity-000""#,
+        r#""starts":3"#,
+        r#""reserved_direct_rank":3"#,
+    ] {
+        assert!(plan.contains(expected), "{expected} missing from {plan}");
+    }
+    assert_eq!(plan.matches(r#""pocket_id":"cavity-000""#).count(), 2);
+    let ledger = text(&out, "work-ledger.jsonl");
+    assert_eq!(ledger.matches(r#""event":"terminal""#).count(), 3);
+    assert!(text(&out, "manifest.json").contains(r#""schema":"fd-dock-pockets-v1""#));
+}
+
+#[test]
+fn auto_pocket_caps_proposals_by_starts_and_keeps_total_budget() {
+    let root = RunDir::new("auto-cap");
+    let lig = one_atom(&root.0);
+    let rec = cavity_receptor(&root.0, &[0.0, 30.0]);
+    let (r, out) = auto(&root.0, "two", &rec, &lig, &["--exhaustiveness", "5"]);
+    require_code(r, 0);
+    let plan = text(&out, "plan.json");
+    assert!(plan.contains(r#""truncated":0"#) && plan.contains(r#""starts":5,"mc_steps""#));
+    assert!(plan.contains(r#""pocket_id":"cavity-001""#));
+    let ledger = text(&out, "work-ledger.jsonl");
+    assert_eq!(ledger.matches(r#""event":"terminal""#).count(), 5);
+
+    let (r, out) = auto(&root.0, "one", &rec, &lig, &["--exhaustiveness", "1"]);
+    assert!(String::from_utf8_lossy(&r.stderr).contains("kept 1 of 2 enclosed cavities"));
+    require_code(r, 0);
+    let plan = text(&out, "plan.json");
+    assert!(plan.contains(r#""truncated":1"#) && plan.contains(r#""max_candidates":1"#));
+    assert!(!plan.contains("cavity-001"));
+    assert_eq!(
+        text(&out, "work-ledger.jsonl")
+            .matches(r#""event":"terminal""#)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn auto_pocket_without_cavity_or_with_conflicting_sources_reserves_nothing() {
+    let root = RunDir::new("auto-none");
+    let lig = one_atom(&root.0);
+    let (r, out) = auto(
+        &root.0,
+        "none",
+        &fixtures().join("mini_receptor.fdmol"),
+        &lig,
+        &[],
+    );
+    assert!(String::from_utf8_lossy(&r.stderr).contains("no enclosed receptor cavity"));
+    require_code(r, 2);
+    assert!(!out.exists());
+
+    let rec = cavity_receptor(&root.0, &[0.0]);
+    let set = root.0.join("auto");
+    fs::write(&set, "fd-pockets-v1\npocket A 0,0,0 2,2,2\n").unwrap();
+    let (r, out) = auto(
+        &root.0,
+        "both",
+        &rec,
+        &lig,
+        &["--pocket-set", set.to_str().unwrap()],
+    );
+    assert!(String::from_utf8_lossy(&r.stderr).contains("mutually exclusive"));
+    require_code(r, 2);
+    assert!(!out.exists());
+    let (r, out) = auto(
+        &root.0,
+        "bad",
+        &rec,
+        &lig,
+        &["--pocket-start-allocation", "primary-weighted:zzz"],
+    );
+    assert!(String::from_utf8_lossy(&r.stderr).contains("unknown primary pocket ID"));
+    require_code(r, 2);
+    assert!(!out.exists());
+
+    // A manual set file literally named `auto` keeps the 2–8 box contract.
+    let out = root.0.join("manual");
+    let r = run(&[
+        "dock",
+        "--pocket-set",
+        set.to_str().unwrap(),
+        "--receptor",
+        rec.to_str().unwrap(),
+        "--ligand",
+        lig.to_str().unwrap(),
+        "--out-dir",
+        out.to_str().unwrap(),
+        "--mc-steps",
+        "2",
+        "--local-evals",
+        "8",
+        "--exhaustiveness",
+        "3",
+    ]);
+    assert!(String::from_utf8_lossy(&r.stderr).contains("expected 2–8 pockets"));
+    require_code(r, 2);
+    assert!(!out.exists());
+}
