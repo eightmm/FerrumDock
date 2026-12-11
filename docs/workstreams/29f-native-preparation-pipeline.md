@@ -95,6 +95,25 @@ fabrication. Physical batch shrink cannot reduce conformer/scientific
 budget. Track wall/CPU/queue/cache hit/miss, generated/accepted/rejected
 and actual evaluation work, GPU idle and peak RSS/VRAM.
 
+### F03 ingress: `.smi` rows (#214 I2)
+
+`screen_intake::SmilesRows` streams `.smi` with an explicit convention: one
+physical line per row, `SMILES` or `SMILES<TAB>label` (no CSV guessing, no
+header or comment handling). Each row carries a 1-based physical ordinal,
+byte offset, line ending and the SHA-256 of its exact bytes including the
+terminator; the label is metadata only. Duplicates stay separate rows (no
+in-memory id set). Blank, UTF-8 and syntactic row errors are yielded as
+rejected rows and the next row is still read; line/total-byte/row-count/I/O
+failures end the stream with an error and `boundary()` (last complete row
+count and byte offset). `boundary()` is the *decoded* position only, not a
+persisted/emitted checkpoint: rows buffered in an aborted partial
+`BoundedIntake` batch are already counted but were never delivered, so resume
+must use the consumer's durable terminal-row record. A bare CR at unterminated
+EOF is row content (hashed, and rejected as an invalid SMILES/label byte), not
+a CRLF. It implements `IntakeItem` for `BoundedIntake` credit, charging owned
+bytes (record + digest + retained strings), not `source_bytes`. Chemistry validity, persistence schema, checkpoint/resume and screen
+integration remain open; no throughput is claimed.
+
 ## F04: Canonical result integration
 Record topology/conformer, original and actual used member, generator
 name/version/parameter digest, policy/seed/energy/unit/model/availability,
