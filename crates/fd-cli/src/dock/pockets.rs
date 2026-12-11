@@ -1,11 +1,12 @@
 //! Independent, fixed-budget CPU MC searches over an explicit pocket set.
 use super::*;
 use crate::ensemble_output::{check_destination, write_artifact, WorkLedger};
-use fd_chem::MoleculeRole;
+use fd_chem::{MoleculeRole, PreparedAtomCoordinates};
 use fd_optim::rmsd::rmsd_is_below;
 
 type CliResult<T> = Result<T, (u8, String)>;
 const MAX_STARTS: usize = 4096;
+const MAX_POCKETS: usize = 8;
 const MIB: usize = 1024 * 1024;
 const RNG_DOMAIN: &[u8] = b"fd-pocket-start-v1";
 
@@ -64,6 +65,30 @@ impl StartAllocation {
     }
 }
 
+fn push_pocket(pockets: &mut Vec<Pocket>, id: &str, region: SearchBox) -> CliResult<()> {
+    let (lo, hi) = (region.min_corner(), region.max_corner());
+    if lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z {
+        return Err(usage_err("pocket bounds collapse at this precision"));
+    }
+    if pockets
+        .iter()
+        .any(|p| p.id == id || (lo == p.region.min_corner() && hi == p.region.max_corner()))
+    {
+        return Err(usage_err(format!(
+            "duplicate pocket ID or identical resolved box: {id}"
+        )));
+    }
+    pockets.push(Pocket {
+        id: id.to_string(),
+        region,
+        starts: 0,
+    });
+    if pockets.len() > 8 {
+        return Err(usage_err("expected 2–8 pockets"));
+    }
+    Ok(())
+}
+
 fn parse_pockets(
     bytes: &[u8],
     starts: usize,
@@ -90,32 +115,28 @@ fn parse_pockets(
             parse_triple(size, "pocket size")?,
         )
         .map_err(usage_box)?;
-        let (lo, hi) = (region.min_corner(), region.max_corner());
-        if lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z {
-            return Err(usage_err("pocket bounds collapse at this precision"));
-        }
-        if pockets
-            .iter()
-            .any(|p| p.id == *id || (lo == p.region.min_corner() && hi == p.region.max_corner()))
-        {
-            return Err(usage_err(format!(
-                "duplicate pocket ID or identical resolved box: {id}"
-            )));
-        }
-        pockets.push(Pocket {
-            id: id.to_string(),
-            region,
-            starts: 0,
-        });
-        if pockets.len() > 8 {
-            return Err(usage_err("expected 2–8 pockets"));
-        }
+        push_pocket(&mut pockets, id, region)?;
     }
+    allocate_starts(pockets, starts, allocation, 2)
+}
+
+/// Shared by manual and auto pockets: one start each, the rest by largest
+/// remainder, so the total always equals `starts`.
+fn allocate_starts(
+    mut pockets: Vec<Pocket>,
+    starts: usize,
+    allocation: &StartAllocation,
+    min_count: usize,
+) -> CliResult<Vec<Pocket>> {
     let count = pockets.len();
-    if count < 2 || !(count..=MAX_STARTS).contains(&starts) {
-        return Err(usage_err(format!(
-            "expected 2–8 pockets and at least one start per pocket, at most {MAX_STARTS} starts"
-        )));
+    if count < min_count || !(count..=MAX_STARTS).contains(&starts) {
+        return Err(usage_err(if min_count == 1 {
+            format!("expected at least one start per pocket, at most {MAX_STARTS} starts")
+        } else {
+            format!(
+                "expected 2–8 pockets and at least one start per pocket, at most {MAX_STARTS} starts"
+            )
+        }));
     }
     pockets.sort_by(|a, b| a.id.cmp(&b.id));
     let primary = match allocation {
@@ -165,6 +186,10 @@ struct Request {
     pockets: Vec<Pocket>,
     digest: String,
     allocation: StartAllocation,
+    /// `--pocket auto`: `pockets` and `digest` are filled from the receptor
+    /// snapshot by [`Request::detect`] before any artifact is reserved.
+    auto: bool,
+    detection: String,
 }
 
 fn input_location(path: &Path) -> CliResult<(PathBuf, &Path)> {
@@ -199,6 +224,7 @@ impl Request {
                 "--ligand",
                 "--out-dir",
                 "--pocket-set",
+                "--pocket",
                 "--pocket-start-allocation",
                 "--backend",
                 "--scoring",
@@ -265,12 +291,37 @@ impl Request {
             required("--out-dir")?.clone(),
         );
         let allocation = StartAllocation::parse(opts.value("--pocket-start-allocation", "equal"))?;
-        let path = required("--pocket-set")?;
-        let (root, name) = input_location(Path::new(path))?;
-        let bytes = fd_chem::molecule::read_snapshot_file(&root, name, 16 * 1024)
-            .map_err(|e| usage_err(format!("pocket set {path}: {e}")))?;
-        let pockets = parse_pockets(&bytes, starts, &allocation)?;
-        let first = pockets[0].region;
+        let auto = match (opts.values.get("--pocket"), opts.values.get("--pocket-set")) {
+            (Some(mode), None) if mode == "auto" => true,
+            (Some(_), None) => return Err(usage_err("expected --pocket auto")),
+            (Some(_), Some(_)) => {
+                return Err(usage_err(
+                    "--pocket and --pocket-set are mutually exclusive",
+                ))
+            }
+            (None, _) => false,
+        };
+        let (pockets, digest) = if auto {
+            if starts > MAX_STARTS {
+                return Err(usage_err(format!("at most {MAX_STARTS} starts")));
+            }
+            // Placeholder until detection resolves the first proposal.
+            (Vec::new(), String::new())
+        } else {
+            let path = required("--pocket-set")?;
+            let (root, name) = input_location(Path::new(path))?;
+            let bytes = fd_chem::molecule::read_snapshot_file(&root, name, 16 * 1024)
+                .map_err(|e| usage_err(format!("pocket set {path}: {e}")))?;
+            (
+                parse_pockets(&bytes, starts, &allocation)?,
+                sha256_hex(&bytes),
+            )
+        };
+        let first = pockets.first().map_or_else(
+            || SearchBox::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)),
+            |p| Ok(p.region),
+        );
+        let first = first.map_err(usage_box)?;
         let cfg = DockArgs {
             receptor_path,
             ligand_path,
@@ -301,9 +352,94 @@ impl Request {
         Ok(Self {
             cfg,
             pockets,
-            digest: sha256_hex(&bytes),
+            digest,
             allocation,
+            auto,
+            detection: String::new(),
         })
+    }
+
+    /// Receptor-only proposals from the already loaded prepared snapshot:
+    /// profile-radius XS-typed heavy atoms in the receptor frame. Ligand and
+    /// poses play no part. Fails before any artifact is reserved.
+    fn detect(&mut self, receptor: &PreparedMolecule, receptor_sha256: &str) -> CliResult<()> {
+        let profile = self.cfg.scoring.profile();
+        let atoms = receptor
+            .to_scoring_sites()
+            .into_iter()
+            .map(|(index, kind)| {
+                Ok(fd_scoring::pocket_detection::ReceptorAtom {
+                    center: receptor.atoms[index].raw.position_angstrom(),
+                    radius: fd_scoring::xs_probe_radius(profile, usize::from(kind as u8))
+                        .ok_or_else(|| usage_err("receptor XS type has no profile radius"))?,
+                })
+            })
+            .collect::<CliResult<Vec<_>>>()?;
+        let config = fd_scoring::pocket_detection::PocketDetectionConfig {
+            max_candidates: self.cfg.exhaustiveness.min(MAX_POCKETS),
+            ..Default::default()
+        };
+        let frame = format!("receptor-pdbqt-sha256:{receptor_sha256}");
+        let outcome =
+            fd_scoring::pocket_detection::detect_enclosed_cavities(&frame, &atoms, &config)
+                .map_err(|e| usage_err(format!("--pocket auto: {e}")))?;
+        let fd_scoring::pocket_detection::PocketDetectionOutcome::Candidates {
+            candidates,
+            truncated,
+            ..
+        } = outcome
+        else {
+            return Err(usage_err(
+                "--pocket auto found no enclosed receptor cavity (open-surface pockets are not detected); supply --pocket-set",
+            ));
+        };
+        if truncated > 0 {
+            eprintln!(
+                "warning: --pocket auto kept {} of {} enclosed cavities (limit min(starts, {MAX_POCKETS}))",
+                candidates.len(),
+                candidates.len() + truncated
+            );
+        }
+        let mut pockets = Vec::with_capacity(candidates.len());
+        let mut text = String::from("fd-pockets-v1\n");
+        let mut rows = Vec::with_capacity(candidates.len());
+        for c in &candidates {
+            push_pocket(&mut pockets, &c.id, c.search_box)?;
+            let b = c.search_box;
+            text.push_str(&format!(
+                "pocket {} {},{},{} {},{},{}\n",
+                c.id, b.center.x, b.center.y, b.center.z, b.size.x, b.size.y, b.size.z
+            ));
+            rows.push(format!(
+                r#"{{"pocket_id":{},"min":{},"max":{},"volume_angstrom3":{},"voxel_count":{}}}"#,
+                json_escape(&c.id),
+                vector(b.min_corner()),
+                vector(b.max_corner()),
+                c.volume,
+                c.voxel_count
+            ));
+        }
+        self.pockets = allocate_starts(pockets, self.cfg.exhaustiveness, &self.allocation, 1)?;
+        self.digest = sha256_hex(text.as_bytes());
+        self.detection = format!(
+            r#""pocket_source":"auto","pocket_detection":{{"detector":"fd-scoring-enclosed-voxel-cavity","frame":{},"radii":"profile_xs_heavy_atoms","profile":{},"grid_spacing_angstrom":{},"probe_radius_angstrom":{},"min_volume_angstrom3":{},"max_candidates":{},"max_voxels":{},"max_stamp_visits":{},"atoms":{},"truncated":{truncated},"candidates":[{}]}},"#,
+            json_escape(&frame),
+            json_escape(&format!("{profile:?}")),
+            config.grid_spacing,
+            config.probe_radius,
+            config.min_volume,
+            config.max_candidates,
+            config.max_voxels,
+            config.max_stamp_visits,
+            atoms.len(),
+            rows.join(",")
+        );
+        let first = self.pockets[0].region;
+        self.cfg.box_spec = BoxSpec::Explicit {
+            center: first.center,
+            size: first.size,
+        };
+        Ok(())
     }
 }
 
@@ -849,7 +985,7 @@ fn plan_json(
     Ok(format!(
         concat!(
             r#"{{"schema":"fd-pocket-plan-v1","pocket_set_sha256":{},"receptor_manifest_sha256":{},"receptor_pdbqt_sha256":{},"ligand_manifest_sha256":{},"ligand_pdbqt_sha256":{},"#,
-            r#""backend":"cpu","precision":"f64","search":"mc","scoring":"vina","optimizer":"opt00","policy":"{}","start_allocation":{},"rng_domain":"fd-pocket-start-v1","master_seed":{},"starts":{},"mc_steps":{},"local_evals":{},"max_init_attempts":{},"#,
+            r#"{detection}"backend":"cpu","precision":"f64","search":"mc","scoring":"vina","optimizer":"opt00","policy":"{}","start_allocation":{},"rng_domain":"fd-pocket-start-v1","master_seed":{},"starts":{},"mc_steps":{},"local_evals":{},"max_init_attempts":{},"#,
             r#""spacing_angstrom":{},"feasibility_tolerance_angstrom":{},"box_penalty_stiffness":{},"rmsd_metric":{},"rmsd_cutoff_angstrom":{},"num_modes":{},{cpu_budget}"estimated_output_bytes":{},"overlap_pairs":[{}],"pockets":[{}]}}"#
         ),
         json_escape(&request.digest),
@@ -873,7 +1009,8 @@ fn plan_json(
         output_cap,
         overlaps.join(","),
         plans.join(","),
-        cpu_budget = cpu_budget
+        cpu_budget = cpu_budget,
+        detection = request.detection
     ))
 }
 
@@ -1122,12 +1259,20 @@ fn publish_pose(
     ))
 }
 
+pub(super) fn requested(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--pocket-set" || a == "--pocket")
+}
+
 pub(super) fn run(args: &[String]) -> CliResult<()> {
-    let request = Request::parse(args)?;
-    let root = Path::new(&request.cfg.out_dir);
-    check_destination(root)?;
+    let mut request = Request::parse(args)?;
+    check_destination(Path::new(&request.cfg.out_dir))?;
     let prepare_start = Instant::now();
     let receptor = prepared_input(&request.cfg.receptor_path, MoleculeRole::Receptor)?;
+    if request.auto {
+        let sha = receptor.molecule.provenance.input_sha256.clone();
+        request.detect(&receptor.molecule, &sha)?;
+    }
+    let root = Path::new(&request.cfg.out_dir);
     let ligand = prepared_input(&request.cfg.ligand_path, MoleculeRole::Ligand)?;
     let mut task = PreparedDock::prepare_loaded(
         &request.cfg,
@@ -1268,6 +1413,37 @@ mod tests {
             let plan = counts(&set, starts);
             assert!(plan.iter().all(|(_, count)| *count >= 1));
             assert_eq!(plan.iter().map(|(_, count)| *count).sum::<usize>(), starts);
+        }
+    }
+
+    #[test]
+    fn single_auto_pocket_takes_every_start_while_manual_still_needs_two() {
+        let one = "fd-pockets-v1\npocket cavity-000 0,0,0 2,2,2\n";
+        assert!(parse_pockets(one.as_bytes(), 3, &StartAllocation::Equal).is_err());
+        let mut pockets = Vec::new();
+        push_pocket(
+            &mut pockets,
+            "cavity-000",
+            SearchBox::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 2.0, 2.0)).unwrap(),
+        )
+        .unwrap();
+        let weighted = StartAllocation::parse("primary-weighted:cavity-000").unwrap();
+        for policy in [StartAllocation::Equal, weighted] {
+            let pockets = allocate_starts(
+                pockets
+                    .iter()
+                    .map(|p| Pocket {
+                        id: p.id.clone(),
+                        region: p.region,
+                        starts: 0,
+                    })
+                    .collect(),
+                7,
+                &policy,
+                1,
+            )
+            .unwrap();
+            assert_eq!(pockets[0].starts, 7);
         }
     }
 

@@ -527,6 +527,20 @@ Representatives record their originating and contributing pocket IDs.
   Grid value bytes describe the array payload. Linux RSS samples describe
   process memory before and after building a grid. Neither is peak RSS.
 
+Opt-in `--pocket auto` replaces `--pocket-set` (the two are mutually
+exclusive; a set file named `auto` is still a manual set). It routes the
+receptor-only enclosed-cavity detector (`fd-scoring::pocket_detection`,
+default configuration) into the same allocator: input is the XS-typed
+heavy atoms of the loaded prepared receptor at profile radii in the exact
+receptor frame, with no ligand or pose use. One to `min(--exhaustiveness, 8)`
+proposals, ordered by volume, share the unchanged `--exhaustiveness`
+total; the rest are counted as `truncated` (also warned on stderr). Only
+closed cavities are found. No cavity or a detector bound failure returns 2
+before any artifact is reserved. The plan adds `pocket_source` and
+`pocket_detection` (configuration, frame, atom count, truncation and each
+cavity's bounds and volume), and `pocket_set_sha256` hashes the equivalent
+`fd-pockets-v1` text. Manual plans are unchanged.
+
 Success returns 0. A complete all-miss writes its ledger and manifest,
 returns 1, and emits no pose files. An execution or output failure returns
 1 and marks the manifest incomplete when publication remains possible.
