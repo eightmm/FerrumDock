@@ -323,8 +323,38 @@ pub(crate) fn ensure_free(
 }
 
 #[cfg(test)]
+#[allow(dead_code, clippy::all)]
+#[path = "../build.rs"]
+mod build_script;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rustflag_identity_ignores_only_path_remapping() {
+        let id = super::build_script::identity_flags;
+        let package = |root: &str, target: &str| {
+            [
+                "-C",
+                "opt-level=3",
+                "--remap-path-prefix",
+                &format!("{root}=/ferrumdock"),
+                "--remap-path-prefix",
+                &format!("{target}=/ferrumdock-target"),
+            ]
+            .join("\x1f")
+        };
+        assert_eq!(id(&package("/a", "/t1")), id(&package("/b/c", "/t2")));
+        assert_eq!(id(&package("/a", "/t1")), "-C\x1fopt-level=3");
+        assert_eq!(id(""), id("--remap-path-prefix=/x=/y"));
+        assert_eq!(
+            id("--remap-path-prefix=/x=/y\x1f-Copt-level=1"),
+            "-Copt-level=1"
+        );
+        assert_ne!(id("-C\x1fopt-level=1"), id(&package("/a", "/t1")));
+        assert_ne!(id("-Ctarget-cpu=native"), id(""));
+    }
 
     #[test]
     fn build_id_is_in_the_cache_identity() {

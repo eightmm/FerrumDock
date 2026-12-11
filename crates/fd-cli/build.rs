@@ -13,6 +13,28 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Drops diagnostic/debug path remapping (`--remap-path-prefix[=| ]FROM=TO` and
+/// `--remap-path-scope`) from Cargo's 0x1f-separated rustc flags, so packaging
+/// that only relocates checkout/target paths keeps one identity. Codegen, cfg
+/// and every other flag are kept verbatim; empty and unset are equivalent.
+#[allow(dead_code)] // also compiled by the unit test in native_prep_cache.rs
+pub(crate) fn identity_flags(encoded: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut skip_value = false;
+    for arg in encoded.split('\x1f') {
+        if std::mem::take(&mut skip_value) || arg.is_empty() {
+            continue;
+        }
+        let name = arg.split('=').next().unwrap_or(arg);
+        if name == "--remap-path-prefix" || name == "--remap-path-scope" {
+            skip_value = !arg.contains('=');
+            continue;
+        }
+        kept.push(arg);
+    }
+    kept.join("\x1f")
+}
+
 fn collect(path: &Path, files: &mut Vec<PathBuf>) {
     println!("cargo:rerun-if-changed={}", path.display());
     let meta = fs::symlink_metadata(path).expect("read preparation fingerprint input metadata");
@@ -74,6 +96,15 @@ fn main() {
     for name in ["TARGET", "PROFILE", "OPT_LEVEL", "CARGO_CFG_TARGET_FEATURE"] {
         material.push_str(&format!("{name}={}\n", env::var(name).unwrap_or_default()));
     }
+    // Effective Cargo-provided rustc flags change generated numerics (e.g. opt-level,
+    // target-cpu) without altering the settings above. Only a digest is recorded;
+    // the raw flags are never emitted. Path remapping is ignored (see
+    // `identity_flags`); other path-bearing flags remain literal configuration.
+    let flags = identity_flags(&env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default());
+    material.push_str(&format!(
+        "rustflags_sha256={}\n",
+        sha256::sha256_hex(flags.as_bytes())
+    ));
     let compiler = Command::new(env::var_os("RUSTC").expect("rustc path"))
         .arg("-vV")
         .output()
