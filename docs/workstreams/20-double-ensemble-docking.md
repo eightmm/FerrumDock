@@ -198,6 +198,8 @@ mobile–mobile receptor nonbonded terms that can vary with multiple χ rotation
 The standalone `SidechainOracle` still accepts multi-χ inputs for its
 side-chain-only objective.
 
+I6/P0 failure accounting (#214): `joint-refinement.json` counts each optimizer objective invocation before the call, so evaluation errors count, and counts pre/post oracle evaluations separately as `oracle_evaluations`. Rejected rows keep the work actually spent (zero only for setup failures before any evaluation); report totals sum all candidate rows.
+
 Ensemble CLI integration depends on validating joint geometry, stereochemistry
 and clashes, reporting refinement status and preserving the input candidate on
 failure. Refined output must record the matching receptor coordinates and
