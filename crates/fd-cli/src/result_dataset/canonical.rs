@@ -88,11 +88,26 @@ mod tests {
         // No clobber, and no staging directory is left behind.
         assert!(write(&dest, codec::fixture::RUN, &chunk).is_err());
         assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
-        // The preview exporter refuses canonical data explicitly.
-        assert!(super::super::export(&dest, &parent.join("out.tsv"), 1)
+        // The fixture is a valid canonical dock dataset: TSV exports through
+        // the validated reader, one header plus one row per primary pose.
+        let tsv = parent.join("out.tsv");
+        super::super::export(&dest, &tsv, usize::MAX).unwrap();
+        let text = fs::read_to_string(&tsv).unwrap();
+        let rows: Vec<_> = text.lines().skip(1).collect();
+        assert_eq!(
+            rows.len(),
+            chunk
+                .poses
+                .iter()
+                .filter(|p| p.record.rank.is_some())
+                .count()
+        );
+        // Canonical SDF export stays explicitly unsupported and no-clobber.
+        assert!(super::super::export(&dest, &parent.join("out.sdf"), 1)
             .unwrap_err()
             .to_string()
             .contains("not implemented"));
+        assert!(super::super::export(&dest, &tsv, 1).is_err());
         fs::remove_dir_all(parent).unwrap();
     }
 

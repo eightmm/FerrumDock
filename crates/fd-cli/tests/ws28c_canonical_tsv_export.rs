@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 //! `export` of a canonical `fd-result-v1` single-dock dataset to TSV.
+//! Multi-task ordering, per-task top-k and mixed operations are covered by the
+//! pure seam tests in `result_dataset/export.rs`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
