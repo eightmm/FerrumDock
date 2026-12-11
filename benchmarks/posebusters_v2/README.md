@@ -57,6 +57,21 @@ qualification separate; benchmark-only RDKit/Meeko and PoseBusters are allowed.
 Pin actual package versions, input and prepared SHA-256, reference map, CLI
 revision and PTX hash before running.
 
+Native receptor policies are opt-in and recorded in the manifest
+`native_preparation_policy` (`hetero`, name, CLI preflight). The default
+rejects every receptor HETATM. `--allow-fixed-zinc` (`hetero=fixed-zinc-pdb`)
+and `--allow-fixed-divalent-ions` (`hetero=fixed-divalent-pdb`, Zn/Mg/Ca/Mn,
+CLI #227) are native-only and mutually exclusive; the builder scores with
+Vina, matching the CLI's Vina/Vinardo-only restriction. A binary lacking the
+requested switch fails the run before any target.
+`--observed-v2000-carbon-stereo` (ligand) and `--retain-edo-gol` (complete
+neutral unlinked EDO/GOL kept as fixed receptor atoms, never omitted) are
+independent native-only opt-ins; each adds a policy-name segment and, per
+prepared row, a `native_preparation_receipt` with the CLI-reported options,
+observed-parity source atoms and retained-group source/output serials. Results prepared under
+different policies are separate and must not be pooled; every planned row,
+including failures with their `failure_stage`, stays in the denominator.
+
 ## Frozen evaluation (defer execution until search is implemented)
 
 - Two initial arms only: current standard MC/opt00 and selected

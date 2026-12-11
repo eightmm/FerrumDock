@@ -3,8 +3,10 @@ use fd_chem::gateway::{
     NativeLigandRejection, SdfVersion, ValidatedChemicalState,
 };
 use fd_chem::native_ligand::{
-    prepare_sdf_ligand, HydrogenAddition, NativeAtomId, NativeLigandError, NativeLigandOptions,
-    NativeLigandPreparation, NativeProfile, PartialChargeModel, MAX_SDF_BYTES, MAX_SOURCE_ATOMS,
+    prepare_sdf_ligand, prepare_sdf_ligand_with_stereo_policy, HydrogenAddition, NativeAtomId,
+    NativeLigandError, NativeLigandOptions, NativeLigandPreparation, NativeProfile,
+    NativeStereoPolicy, PartialChargeModel, MAX_SDF_BYTES, MAX_SOURCE_ATOMS, STEREO_COORDINATES,
+    STEREO_POLICY_OBSERVED_CARBON, STEREO_POLICY_STRICT,
 };
 use fd_chem::stereo::{BondStereo, ChiralParity};
 use fd_chem::{
@@ -1221,4 +1223,458 @@ fn nested_acyclic_torsions_keep_rigid_bonds_and_exclude_exact_graph_distances() 
             1e-12,
         );
     }
+}
+
+/// Rewrite the V2000 stereo column (bond-block field 4) of one bond line.
+fn v2000_with_bond_stereo(text: &str, bond: usize, code: u8) -> String {
+    let count: usize = text.lines().nth(3).unwrap()[..3].trim().parse().unwrap();
+    let first_bond = 4 + count;
+    text.lines()
+        .enumerate()
+        .map(|(i, line)| {
+            if i == first_bond + bond {
+                format!("{}{code:3}{}", &line[..9], &line[12..])
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+#[test]
+fn perceived_3d_sdf_accepts_wedges_but_never_undefined_bond_stereo() {
+    let (atoms, bonds) = tetrahedron();
+    let plain = v2000(&atoms, &bonds, true);
+    let prepare_v2000 = |text: &str| {
+        prepare_sdf_ligand(
+            text.as_bytes(),
+            SdfVersion::V2000,
+            options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+        )
+    };
+    let reference = prepare_v2000(&plain).unwrap();
+    for code in [1, 6] {
+        let wedged = prepare_v2000(&v2000_with_bond_stereo(&plain, 0, code)).unwrap();
+        // Parity comes from the 3D coordinates and the atom-block parity.
+        assert_eq!(
+            wedged.stereo().tetrahedral_centers,
+            reference.stereo().tetrahedral_centers
+        );
+        assert_eq!(
+            wedged.stereo().tetrahedral_centers[0].parity,
+            ChiralParity::Ccw
+        );
+    }
+    for code in [3, 4] {
+        let error = prepare_v2000(&v2000_with_bond_stereo(&plain, 0, code)).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("BondStereo"),
+            "code {code}: {error:?}"
+        );
+    }
+    // The strict explicit gateway still refuses wedges.
+    assert!(ValidatedChemicalState::from_sdf(
+        v2000_with_bond_stereo(&plain, 0, 1).as_bytes(),
+        SdfVersion::V2000,
+        0
+    )
+    .is_err());
+}
+
+fn methyl_phosphate() -> ([Atom<'static>; 6], [Connection; 5]) {
+    (
+        [
+            atom("C", 0., 0., 0.),
+            atom("O", 1.43, 0., 0.),
+            atom("P", 2.2, 1.2, 0.),
+            atom("O", 3.4, 1.2, 0.6),
+            atom("O", 1.7, 2.3, 1.2),
+            atom("O", 1.7, 2.3, -1.2),
+        ],
+        [(1, 2, 1), (2, 3, 1), (3, 4, 2), (3, 5, 1), (3, 6, 1)],
+    )
+}
+
+#[test]
+fn phosphate_and_phosphine_are_admitted_with_approximate_charges() {
+    let (atoms, bonds) = methyl_phosphate();
+    for profile in [
+        NativeProfile::Vina,
+        NativeProfile::Vinardo,
+        NativeProfile::Ad4,
+    ] {
+        let prep = prepare(&v3000(&atoms, &bonds, false), profile);
+        // Gasteiger parameters for P were not compared with RDKit.
+        assert_eq!(prep.charges().model, PartialChargeModel::ApproximateSigmaV1);
+        let p = prep
+            .prepared()
+            .atoms()
+            .iter()
+            .position(|a| a.id == NativeAtomId::Source(AtomId(3)))
+            .unwrap();
+        // Two P-OH hydrogens are generated; the P is sp3 and the
+        // charge model stays approximate.
+        assert_eq!(prep.hydrogens().len(), 5);
+        match profile {
+            NativeProfile::Ad4 => {
+                assert_eq!(prep.prepared().ad4_atom_type(p), Some(Ad4AtomType::P));
+                assert!(prep.prepared().ad4_sites().is_none());
+            }
+            _ => assert_eq!(
+                prep.prepared().xs_types().unwrap().1[p],
+                Some(XsAtomType::PP)
+            ),
+        }
+    }
+    // Trivalent phosphine: trimethylphosphine.
+    let phosphine = [
+        atom("P", 0., 0., 0.),
+        atom("C", 1.4, 1.0, 0.8),
+        atom("C", -1.4, 1.0, 0.8),
+        atom("C", 0., -1.6, 0.8),
+    ];
+    let prep = prepare(
+        &v3000(&phosphine, &[(1, 2, 1), (1, 3, 1), (1, 4, 1)], false),
+        NativeProfile::Vina,
+    );
+    assert_eq!(prep.charges().model, PartialChargeModel::ApproximateSigmaV1);
+    // Pentavalent phosphorus needs a P=X bond: four single bonds are rejected.
+    let mut four = phosphine.to_vec();
+    four.push(atom("C", 0., 0., -1.8));
+    let rejected = prepare_sdf_ligand(
+        v3000(&four, &[(1, 2, 1), (1, 3, 1), (1, 4, 1), (1, 5, 1)], false).as_bytes(),
+        SdfVersion::V3000,
+        options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+    );
+    assert!(rejected.is_err());
+}
+
+fn oxime(oxygen_y: f64) -> String {
+    let atoms = [
+        atom("C", -0.7, 1.2, 0.),
+        atom("C", 0., 0., 0.),
+        atom("N", 1.28, 0., 0.),
+        atom("O", 1.98, oxygen_y, 0.),
+        atom("H", 2.9, 1.0, 0.),
+    ];
+    v3000(&atoms, &[(1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 1)], false)
+}
+
+#[test]
+fn acyclic_imine_stereo_is_perceived_from_3d_and_fails_closed_when_ambiguous() {
+    let stereo = |text: &str| {
+        prepare_sdf_ligand(
+            text.as_bytes(),
+            SdfVersion::V3000,
+            options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+        )
+    };
+    let z = stereo(&oxime(1.1)).unwrap();
+    assert_eq!(z.stereo().double_bonds[0].stereo, BondStereo::Z);
+    assert_eq!(z.stereo().double_bonds[0].ref_a, Some(0));
+    assert_eq!(z.stereo().double_bonds[0].ref_b, Some(3));
+    let e = stereo(&oxime(-1.1)).unwrap();
+    assert_eq!(e.stereo().double_bonds[0].stereo, BondStereo::E);
+    // Collinear N substituent: no cis/trans can be read from the geometry.
+    assert!(stereo(&oxime(0.0)).is_err());
+    // Equivalent carbon substituents carry no stereo.
+    let acetone_oxime = v3000(
+        &[
+            atom("C", -0.7, 1.2, 0.),
+            atom("C", 0., 0., 0.),
+            atom("C", -0.7, -1.2, 0.),
+            atom("N", 1.28, 0., 0.),
+            atom("O", 1.98, 1.1, 0.),
+            atom("H", 2.9, 1.0, 0.),
+        ],
+        &[(1, 2, 1), (2, 3, 1), (2, 4, 2), (4, 5, 1), (5, 6, 1)],
+        false,
+    );
+    assert!(stereo(&acetone_oxime)
+        .unwrap()
+        .stereo()
+        .double_bonds
+        .is_empty());
+    // Azo N=N stays unsupported rather than guessed.
+    let azo = v3000(
+        &[
+            atom("C", -0.7, 1.0, 0.),
+            atom("N", 0., 0., 0.),
+            atom("N", 1.25, 0., 0.),
+            atom("C", 1.95, 1.0, 0.),
+        ],
+        &[(1, 2, 1), (2, 3, 2), (3, 4, 1)],
+        false,
+    );
+    assert!(stereo(&azo).is_err());
+}
+
+const OBSERVED: NativeStereoPolicy = NativeStereoPolicy::ObservedV2000CarbonParity3d;
+
+fn observed(
+    text: &str,
+    version: SdfVersion,
+    addition: HydrogenAddition,
+    policy: NativeStereoPolicy,
+) -> Result<NativeLigandPreparation, NativeLigandError> {
+    prepare_sdf_ligand_with_stereo_policy(
+        text.as_bytes(),
+        version,
+        options(NativeProfile::Vina, addition),
+        policy,
+    )
+}
+
+fn observed_v2000(text: &str) -> Result<NativeLigandPreparation, NativeLigandError> {
+    observed(
+        text,
+        SdfVersion::V2000,
+        HydrogenAddition::ExplicitOnly,
+        OBSERVED,
+    )
+}
+
+#[test]
+fn observed_v2000_carbon_parity_is_opt_in_and_recorded() {
+    let (atoms, bonds) = tetrahedron();
+    let flag_clear = v2000(&atoms, &bonds, false);
+    // The strict default and an explicit Strict policy reject the same bytes.
+    for strict in [
+        prepare_sdf_ligand(
+            flag_clear.as_bytes(),
+            SdfVersion::V2000,
+            options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+        ),
+        observed(
+            &flag_clear,
+            SdfVersion::V2000,
+            HydrogenAddition::ExplicitOnly,
+            NativeStereoPolicy::Strict,
+        ),
+    ] {
+        assert!(matches!(
+            strict,
+            Err(NativeLigandError::Atom(
+                AtomId(1),
+                "tetrahedral center requires consistent absolute CTfile parity"
+            ))
+        ));
+    }
+    let admitted = observed_v2000(&flag_clear).unwrap();
+    assert_eq!(
+        admitted.stereo().tetrahedral_centers[0].parity,
+        ChiralParity::Ccw
+    );
+    let provenance = admitted.stereo_provenance();
+    assert_eq!(provenance.policy, OBSERVED);
+    assert_eq!(provenance.policy_identifier, STEREO_POLICY_OBSERVED_CARBON);
+    assert_eq!(provenance.coordinates, STEREO_COORDINATES);
+    assert_eq!(
+        provenance.observed_parity_centers,
+        [NativeAtomId::Source(AtomId(1))]
+    );
+    // The source record is carried unchanged; nothing was rewritten to chiral.
+    assert!(!admitted.source().chiral_flag);
+    assert_eq!(admitted.source().atoms[0].stereo_parity, 2);
+    exact_source_coords(&admitted);
+    // Options (and thus option-derived identities) are untouched.
+    assert_eq!(
+        admitted.options(),
+        options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly)
+    );
+
+    // A flagged record is the unchanged absolute rule; it relied on no relaxation.
+    let flagged = v2000(&atoms, &bonds, true);
+    let strict = prepare_sdf_ligand(
+        flagged.as_bytes(),
+        SdfVersion::V2000,
+        options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+    )
+    .unwrap();
+    assert_eq!(
+        strict.stereo_provenance().policy_identifier,
+        STEREO_POLICY_STRICT
+    );
+    assert!(strict
+        .stereo_provenance()
+        .observed_parity_centers
+        .is_empty());
+    let flagged_opt_in = observed_v2000(&flagged).unwrap();
+    assert!(flagged_opt_in
+        .stereo_provenance()
+        .observed_parity_centers
+        .is_empty());
+    assert_eq!(flagged_opt_in.stereo(), strict.stereo());
+    assert_eq!(flagged_opt_in.stereo(), admitted.stereo());
+}
+
+#[test]
+fn observed_v2000_carbon_parity_rejects_contradiction_and_missing_or_unknown_marks() {
+    let (mut atoms, bonds) = tetrahedron();
+    // Inverted parity, and the mirror-image geometry, both contradict the mark.
+    atoms[0].parity = 1;
+    assert!(matches!(
+        observed_v2000(&v2000(&atoms, &bonds, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "tetrahedral parity disagrees with the 3D conformer"
+        ))
+    ));
+    atoms[0].parity = 2;
+    let mut mirror = atoms;
+    for atom in &mut mirror {
+        atom.position[0] = -atom.position[0];
+    }
+    assert!(matches!(
+        observed_v2000(&v2000(&mirror, &bonds, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "tetrahedral parity disagrees with the 3D conformer"
+        ))
+    ));
+    // Absent (0), "either" (3) and undefined marks are never promoted.
+    for parity in [0, 3] {
+        atoms[0].parity = parity;
+        assert!(matches!(
+            observed_v2000(&v2000(&atoms, &bonds, false)),
+            Err(NativeLigandError::Atom(AtomId(1), _))
+        ));
+    }
+}
+
+#[test]
+fn observed_v2000_carbon_parity_is_limited_to_distinct_neutral_carbon() {
+    let (atoms, bonds) = tetrahedron();
+    // Quaternary N+ (with a methyl so the record still contains carbon).
+    let nitrogen = v2000(&atoms, &bonds, false)
+        .replacen(" C   0  0  2", " N   0  3  2", 1)
+        .replacen(" Cl  0  0  0", " C   0  0  0", 1);
+    assert!(nitrogen.contains(" N   0  3  2") && !nitrogen.contains(" Cl "));
+    let outcome = observed(
+        &nitrogen,
+        SdfVersion::V2000,
+        HydrogenAddition::CompleteValence,
+        OBSERVED,
+    );
+    assert!(matches!(
+        outcome,
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "tetrahedral center requires consistent absolute CTfile parity"
+        ))
+    ));
+    // Two interchangeable fluorines: not a stereocenter, so the mark is spurious.
+    let (mut tied, bonds) = tetrahedron();
+    tied[3] = atom("F", -1.1, 1.1, -1.1);
+    assert!(matches!(
+        observed_v2000(&v2000(&tied, &bonds, false)),
+        Err(NativeLigandError::Atom(AtomId(1), _))
+    ));
+}
+
+#[test]
+fn observed_v2000_carbon_parity_requires_robust_source_tetrahedron() {
+    let (mut atoms, bonds) = tetrahedron();
+    // Planar substituents give no 3D parity at all.
+    for atom in &mut atoms[1..] {
+        atom.position[2] = 0.;
+    }
+    atoms[1].position = [1., 0., 0.];
+    atoms[2].position = [-0.5, 0.87, 0.];
+    atoms[3].position = [-0.5, -0.87, 0.];
+    atoms[4].position = [0.0, 1.0, 0.];
+    assert!(observed_v2000(&v2000(&atoms, &bonds, false)).is_err());
+    // All substituents on one side: a nonzero signed volume, but the carbon
+    // is outside its neighbors, so the observed reading is refused.
+    atoms[1].position = [1., 0., 0.3];
+    atoms[2].position = [-0.5, 0.87, 0.3];
+    atoms[3].position = [-0.5, -0.87, 0.3];
+    atoms[4].position = [0., 0., 1.];
+    let mut messages = Vec::new();
+    for parity in [1, 2] {
+        atoms[0].parity = parity;
+        match observed_v2000(&v2000(&atoms, &bonds, false)) {
+            Err(NativeLigandError::Atom(AtomId(1), why)) => messages.push(why),
+            other => panic!("{other:?}"),
+        }
+    }
+    // Whichever mark agrees with the sign is still refused as non-robust.
+    assert!(
+        messages.contains(&"observed carbon parity requires robust source tetrahedral geometry")
+    );
+}
+
+#[test]
+fn observed_v2000_carbon_parity_implicit_hydrogen_follows_the_hydrogen_policy() {
+    let (atoms, bonds) = tetrahedron();
+    // Same stereocenter with the H left implicit.
+    let implicit = v2000(&atoms[..4], &bonds[..3], false);
+    let admitted = observed(
+        &implicit,
+        SdfVersion::V2000,
+        HydrogenAddition::CompleteValence,
+        OBSERVED,
+    )
+    .unwrap();
+    assert_eq!(
+        admitted.stereo().tetrahedral_centers[0].parity,
+        ChiralParity::Ccw
+    );
+    assert_eq!(
+        admitted.stereo_provenance().observed_parity_centers,
+        [NativeAtomId::Source(AtomId(1))]
+    );
+    assert!(matches!(
+        admitted.stereo_atom_ids()[4],
+        NativeAtomId::GeneratedHydrogen { .. }
+    ));
+    // Denied: no hydrogen addition requested, or no opt-in.
+    assert!(observed(
+        &implicit,
+        SdfVersion::V2000,
+        HydrogenAddition::ExplicitOnly,
+        OBSERVED
+    )
+    .is_err());
+    assert!(observed(
+        &implicit,
+        SdfVersion::V2000,
+        HydrogenAddition::CompleteValence,
+        NativeStereoPolicy::Strict
+    )
+    .is_err());
+}
+
+#[test]
+fn observed_carbon_parity_never_applies_to_v3000() {
+    let (atoms, bonds) = tetrahedron();
+    let flag_clear = v3000(&atoms, &bonds, false);
+    for policy in [NativeStereoPolicy::Strict, OBSERVED] {
+        assert!(matches!(
+            observed(
+                &flag_clear,
+                SdfVersion::V3000,
+                HydrogenAddition::ExplicitOnly,
+                policy
+            ),
+            Err(NativeLigandError::Atom(
+                AtomId(1),
+                "tetrahedral center requires consistent absolute CTfile parity"
+            ))
+        ));
+    }
+    // The flagged V3000 parent behavior is unchanged under the opt-in policy.
+    let flagged = v3000(&atoms, &bonds, true);
+    let parent = prepare(&flagged, NativeProfile::Vina);
+    let opted = observed(
+        &flagged,
+        SdfVersion::V3000,
+        HydrogenAddition::CompleteValence,
+        OBSERVED,
+    )
+    .unwrap();
+    assert_eq!(parent.stereo(), opted.stereo());
+    assert!(opted.stereo_provenance().observed_parity_centers.is_empty());
 }
