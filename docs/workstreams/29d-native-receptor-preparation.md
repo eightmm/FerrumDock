@@ -377,3 +377,50 @@ byte-identical to the corresponding older call.
   composition with EDO/GOL, SO4 and zinc, byte identity without DMS.
   Unmeasured: real PDB acceptance on the 13 first-reject sources, CLI
   integration, recovery rate or docking quality.
+
+## D11: Opt-in modelled single GOL hydroxyl hydrogen (library API, experimental)
+
+`prepare_pdb_receptor_retaining_solvent_modeling_gol_oh` is
+`prepare_pdb_receptor_retaining_solvent` (D08/D08a) plus one extra admitted
+shape (#214 P1): a standalone standard `GOL` group with the complete CCD heavy
+set and exactly seven of the eight CCD hydrogens, the absent one being a
+hydroxyl H (`HO1`/`HO2`/`HO3`). Shape evidence only (six heavy plus seven
+named source H, one OH H missing); no independent numerical data exists for
+the modelled direction.
+
+- Observed heavy atoms and the seven observed H keep their source
+  coordinates and `source_hydrogens` receipts (retain or united-atom merge,
+  transferred charge). The missing H is placed by the existing deterministic
+  normal-hydrogen geometry (identical to the heavy-only lane's position), has
+  no source record, and is returned in the dedicated result
+  `ModeledGolOhReceptor { receptor, modeled_hydrogens }`
+  (`ModeledSolventHydrogen`: name, parent, output serials, coordinate, policy
+  `gol-missing-oh-modeled-v1`). `PreparedReceptor` keeps its previous public
+  field set unchanged (an exhaustive-destructure test guards this); the ordinary
+  lanes never carry modelled-hydrogen state. Its direction is modelled geometry, not a
+  crystal hydrogen and not affinity evidence.
+- Admission reuses the D08a rules (occupancy 1.00, no altloc, declared
+  elements, CCD names, no duplicate, observed-H geometry against their parents
+  with the modelled H excluded, no LINK/SLTBRG). CONECT is accepted in exactly three
+  variants: (1) absent; (2) exactly the five CCD heavy bonds, each listed from
+  both atoms (legacy heavy-only evidence); (3) those five plus exactly the seven
+  observed parent-H bonds, each listed from both atoms. Rejected: one-direction
+  edges, a partial heavy or partial observed-H subset, H-only sets, a bond that
+  is not a GOL CCD bond (including to the absent H), repeated edges, and any edge
+  to an atom outside the group.
+  Refused: a missing C-bound H, more than one missing H, missing/duplicate/
+  unknown heavy atoms, EDO partials, any heavy atom of another residue within
+  2.0 A of the group, a metal or undeclared-element `HETATM` within 3.2 A of the
+  modelled hydroxyl O, and a generated H closer than 1.5 A to any non-parent
+  heavy atom or 1.0 A to any hydrogen of the receptor.
+- Provenance token `solvent-hydrogens=observed-with-modeled-gol-oh-v1`
+  replaces `observed-complete-v1` and is emitted only when a hydrogen was
+  modelled; without such a group every artifact is byte-identical to the base
+  retention API (checked for an ordinary PDB, heavy-only and complete observed
+  GOL). AD4 and FerrumScore refuse a receptor carrying the token.
+- Vina/Vinardo PDB only; fixed ions compose through the options. Not composed
+  with sulfate, DMS or omission; no CLI surface, no mmCIF, typed or AD4/Ferrum
+  fallback, no alternate-location or other partial-H policy.
+- Limits: synthetic tests only (no real PDB or scoring-accuracy evidence); the
+  O-H torsion is one deterministic choice; the 1.5/1.0/2.0/3.2 A floors are the
+  existing solvent-hydrogen and contact policy values, not fitted to data.
