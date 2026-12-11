@@ -1,7 +1,9 @@
 # WS29-F [P1] — Integrated native preparation and conformer cache
 
 Parent [#60](https://github.com/eightmm/FerrumDock/pull/60). C1 has a
-restricted CPU direct prototype. The wider pipeline below is design-only.
+restricted CPU direct prototype and I2a adapts standard native 3D SDF Vina
+ligands directly into `PreparedMolecule` in `fd-chem`. The wider end-to-end
+pipeline below remains design-only.
 Baseline 1b5f07a9. Extends #30 M01–M04, #22/#46 typed runtime,
 #25/#53 worker/credit scheduling, #44 ensemble and #54–59 Parquet.
 A/D native preparation, B/C/E providers qualify separately. No new
@@ -62,6 +64,44 @@ for both supported profiles with a cleared environment. The prototype does
 not establish toolkit typing parity, receptor polymer or mmCIF preparation,
 conformer generation, native minimization/docking/screening, cache integration
 or release qualification.
+
+### I2a native 3D SDF Vina ligand adapter
+
+`fd_chem::native_ligand::prepared` (`adapt_vina_ligand`,
+`NativeLigandPreparation::to_vina_prepared_molecule`) adapts a validated
+single-record 3D V2000/V3000 SDF `NativeLigandPreparation` directly into
+`PreparedMolecule<NativeAtom>` in memory without formatting or reparsing
+intermediate PDBQT records or computing an artificial PDBQT digest.
+
+- Admission is strictly `NativeProfile::Vina` on declared-3D SDF V2000/V3000
+  states; `Vinardo`, `Ad4` and `FerrumS0` requests, non-3D or non-SDF states,
+  and relative V2000 isotope mass differences (`Isotope::MassDifference`, which
+  have no absolute `u16` mass number for `PreparedAtom::isotope`) fail closed
+  with typed `NativePreparedLigandError` variants.
+- `NativeAtom` implements `PreparedAtomCoordinates` directly, and each retained
+  `PreparedAtom<NativeAtom>` keeps the exact `NativeAtom` (`NativeAtomId::Source`
+  for 1-based SDF source atoms or `NativeAtomId::GeneratedHydrogen` for
+  valence-completed polar hydrogens, unquantized FP64 `position_angstrom` and
+  `partial_charge_e`, `formal_charge`, `isotope`, `rigid_fragment`). The
+  original `NativeLigandPreparation` remains the authoritative owner of source
+  records/bonds (`source()`, `state()`, `perception()`), `ChargeProvenance`,
+  explicit-H `StereoMetadata` (`stereo()`, `stereo_atom_ids()`), and
+  `HydrogenProvenance` rows (`prepared_index == Some(idx)` for retained polar H,
+  `None` for nonpolar carbon-bound H merged into `parent`).
+- Topology, Vina XS site assignments, `retained_parent_serial`,
+  `root_atom_indices`, `active_torsion_count`, `vina_effective_torsions` and
+  1–2/1–3/1–4 `bonded_exclusions` reuse `PreparedLigandSystem`, rebuilding only
+  the `PdbqtBranch` index view validated by `check_torsion_tree`. The returned
+  `PreparedMolecule<NativeAtom>` works directly with generic
+  `PreparedMolecule::to_kinematics` and `build_molecular_system`.
+- `provenance.schema_version` uses `GRAPH_POLICY` (`native-sdf-graph-v1`, not
+  `fdmol-v1`) so `provenance.input_sha256` is unambiguously the raw SDF byte
+  digest (`state.provenance.source_sha256`) rather than a PDBQT file digest;
+  `reported_torsdof` stays `None` because SDF carries no PDBQT `TORSDOF` record.
+- Scope boundary: the C1 `fd_chem::native_preparation` (`NativeAtomRecord`)
+  prototype remains unchanged for `score-complex --native` replay,
+  `fd_chem::native_ligand::export` remains unchanged, and no CLI flags are
+  added ahead of the native receptor boundary and R3a/I1 result provenance.
 
 ## F02: Shared immutable state and cache
 Reuse #30 DiskCache/CacheKeyBuilder and bounded memory cache.
