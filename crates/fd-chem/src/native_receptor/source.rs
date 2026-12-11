@@ -8,8 +8,8 @@ use super::{
     MAX_RECEPTOR_BYTES, OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM,
 };
 use crate::gateway::{
-    parse_mmcif_atom_sites, parse_pdb_raw_records, AtomRecordKind, PdbAtomRecord, PdbDialect,
-    PdbModelSelection, PdbRecords,
+    parse_mmcif_atom_sites, parse_pdb_raw_records, AtomRecordKind, Declared, PdbAtomInfo,
+    PdbAtomRecord, PdbDialect, PdbModelSelection, PdbRecords,
 };
 use crate::{Bond, BondOrder, Element};
 use fd_core::Vec3;
@@ -40,6 +40,30 @@ pub(super) struct IonSource {
     pub model: Option<i64>,
 }
 
+/// Where an atom came from: the exact source record, or none when the
+/// hydrogen was constructed from heavy-atom geometry.
+#[derive(Clone, Debug)]
+pub(super) enum AtomSource {
+    Record {
+        info: PdbAtomInfo,
+        line: usize,
+        ordinal: usize,
+        declared_formal_charge: Declared<i8>,
+    },
+    Generated,
+}
+
+impl AtomSource {
+    fn of(rec: &PdbAtomRecord) -> Self {
+        Self::Record {
+            info: rec.info.clone(),
+            line: rec.line,
+            ordinal: rec.ordinal,
+            declared_formal_charge: rec.formal_charge,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ReceptorAtom {
     pub atom_name: String,
@@ -56,6 +80,7 @@ pub(super) struct ReceptorAtom {
     pub partial_charge_e: f64,
     pub is_cys_disulfide: bool,
     pub ion_source: Option<IonSource>,
+    pub source: AtomSource,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -665,6 +690,7 @@ fn build_from_records(
                 partial_charge_e: f64::NAN,
                 is_cys_disulfide: canonical == "CYX",
                 ion_source: None,
+                source: AtomSource::of(rec),
             });
             atom_idx_map.insert(spec.name.to_owned(), idx);
         }
@@ -747,26 +773,35 @@ fn build_from_records(
             // Reuse exact source hydrogens only if all expected names for this parent are present and sane.
             let mut matched_src = Vec::with_capacity(missing_count);
             for &hname in hspec.hydrogens {
-                if let Some(rec) = src_h.get(hname) {
+                if let Some(&rec) = src_h.get(hname) {
                     let d = (rec.position - atoms[parent_idx].position_angstrom).norm();
                     if (0.70..=1.40).contains(&d) {
-                        matched_src.push(rec.position);
+                        matched_src.push(rec);
                     }
                 }
             }
 
-            let h_positions = if matched_src.len() == missing_count {
+            // All-or-nothing per parent: a partial match regenerates every
+            // hydrogen of that parent, so none of them claims a source record.
+            let h_placed: Vec<(Vec3, AtomSource)> = if matched_src.len() == missing_count {
                 matched_src
+                    .into_iter()
+                    .map(|rec| (rec.position, AtomSource::of(rec)))
+                    .collect()
             } else {
-                place_hydrogens(&atoms, &heavy_adj, parent_idx, missing_count).ok_or_else(|| {
-                    Error::Geometry(format!(
-                        "cannot construct hydrogen geometry for {}.{}:{}",
-                        res.key, res.resname, hspec.parent
-                    ))
-                })?
+                place_hydrogens(&atoms, &heavy_adj, parent_idx, missing_count)
+                    .ok_or_else(|| {
+                        Error::Geometry(format!(
+                            "cannot construct hydrogen geometry for {}.{}:{}",
+                            res.key, res.resname, hspec.parent
+                        ))
+                    })?
+                    .into_iter()
+                    .map(|pos| (pos, AtomSource::Generated))
+                    .collect()
             };
 
-            for (&hname, pos) in hspec.hydrogens.iter().zip(h_positions) {
+            for (&hname, (pos, source)) in hspec.hydrogens.iter().zip(h_placed) {
                 if atoms.len() >= MAX_RECEPTOR_ATOMS {
                     return Err(Error::Limit(format!(
                         "receptor atom count exceeds {MAX_RECEPTOR_ATOMS}"
@@ -794,6 +829,7 @@ fn build_from_records(
                     partial_charge_e: f64::NAN,
                     is_cys_disulfide: false,
                     ion_source: None,
+                    source,
                 });
                 bonds.push(Bond {
                     atom_a: parent_idx,
@@ -833,6 +869,7 @@ fn build_from_records(
                 line: rec.line,
                 model: rec.info.model,
             }),
+            source: AtomSource::of(rec),
         });
     }
 

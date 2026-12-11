@@ -91,3 +91,47 @@ on handoff. Native charge-domain protection requires explicitly sourced native
 metadata (`REMARK FerrumDock charge-domain ...` or `ferrumdock-native`
 provenance options), leaving ion-free inputs and unannotated external prepared
 receptors unaffected.
+
+## D06: Typed receptor lane (I2, no PDBQT text)
+`fd_chem::native_receptor::prepare_pdb_receptor_typed` runs the same source
+parse, residue templates, hydrogen placement, Gasteiger-Marsili charges and
+XS typing as `prepare_pdb_receptor` and returns `NativeTypedReceptor`: a
+`PreparedMolecule<NativeReceptorAtomRecord>` with no PDBQT/fdmol text or file.
+There is no second perception, scorer or runtime; the exported PDBQT/fdmol
+bytes are unchanged (pinned by hash in `ws29d_native_receptor_prep.rs`).
+
+- Scope: ordinary standard-protein PDB with the generic `vina` profile and
+  either hydrogen policy. mmCIF has no typed entry point; Vinardo, AD4,
+  FerrumScore, fixed ions and an `Unknown` hydrogen policy fail closed with
+  `NativeReceptorError::Policy`. Admission matches the legacy lane for
+  malformed input (same errors), except coordinates: the typed lane checks
+  only finiteness and keeps full FP64 (e.g. a generated hydrogen beyond
+  9999.999 Å is admitted); the PDBQT 8.3-column range check lives solely in the
+  export (tested).
+- Identity: `NativeReceptorAtomRecord.serial` is the 1-based prepared serial
+  (the `serial_to_index`/`retained_parent_serial` key space, equal to the export
+  serial). `origin` keeps the original source record (`PdbAtomInfo`: serial,
+  residue, chain, insertion code, altloc, model, plus source line) for heavy
+  atoms and reused source hydrogens, plus the raw-file ATOM/HETATM `ordinal`
+  and the declared formal charge (`Declared::Known`, or `Unknown` for a blank
+  field, which is not zero; distinct from the perceived `formal_charge`), or
+  `GeneratedHydrogen` with its parent serial. A parent with only some matching source hydrogens regenerates all of
+  its hydrogens. United-atom merged C–H keep only the aggregate
+  `nonpolar_h_merged_count` and `nonpolar_h_transferred_charge_e`: the identity
+  of each removed nonpolar source hydrogen (and its per-atom charge) is NOT
+  carried, so lossless removed-H ancestry is pending (use `ExplicitAll` when
+  it is required).
+- Numerics: coordinates and partial charges are unrounded FP64; the export
+  rounds both to three decimals, so typed and legacy values differ by at most
+  5e-4 per component (tested). Charge conservation holds to 1e-8.
+- Provenance: `schema_version` is `fd-native-receptor-pdb-vina-v1`
+  (distinct from `fdmol-v1` and the glycine prototype policy), `input_sha256`
+  is the SHA-256 of the raw PDB bytes, and `preparation_options` is the
+  export's string plus ` model=<none|N> altloc=<reject-ambiguous|select:X>`, so
+  two model/altloc selections of the same raw bytes are distinguishable
+  (`molecule_id` stays source-derived; the legacy export identity is unchanged).
+- Bridge: `fd-cli` still aliases `PreparedMolecule<NativeAtomRecord>`
+  (`native_preparation`, glycine prototype), which has neither a partial
+  charge nor a generated-hydrogen origin. The I2 CLI unit must either accept
+  `PreparedMolecule<impl PreparedAtomCoordinates>` or map this record; no CLI
+  code changed here.
