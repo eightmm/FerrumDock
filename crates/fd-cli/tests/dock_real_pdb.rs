@@ -3076,3 +3076,276 @@ fn live_ferrum_s0_dock_writes_direct_host_mc_results() {
     assert_eq!(sdf.matches("$$$$").count(), count);
     fs::remove_dir_all(dir).unwrap();
 }
+
+const LEGACY_3PTB_RUN_ID: &str = "fd-c385f86c5e3f7069";
+
+fn run_3ptb_search_budget(
+    label: &str,
+    exhaustiveness: &str,
+    extra: &[&str],
+) -> (PathBuf, Output, String) {
+    let dir = temp_dir(label);
+    let receptor = complex_file("3ptb", "receptor.fdmol");
+    let ligand = complex_file("3ptb", "ligand.fdmol");
+    let box_json = complex_file("3ptb", "box.json");
+    let mut args = vec![
+        "dock",
+        "--receptor",
+        receptor.to_str().unwrap(),
+        "--ligand",
+        ligand.to_str().unwrap(),
+        "--box-json",
+        box_json.to_str().unwrap(),
+        "--out-dir",
+        dir.to_str().unwrap(),
+        "--seed",
+        "42",
+        "--exhaustiveness",
+        exhaustiveness,
+        "--mc-steps",
+        "6",
+        "--local-evals",
+        "96",
+        "--num-modes",
+        "5",
+        "--optimizer",
+        "opt00",
+        "--backend",
+        "cpu",
+        "--spacing",
+        "0.5",
+    ];
+    args.extend_from_slice(extra);
+    let output = bin(&args);
+    let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap_or_default();
+    (dir, output, manifest)
+}
+
+fn manifest_effort(manifest: &str, key: &str) -> usize {
+    let line = manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with(&format!("\"{key}\":")))
+        .unwrap_or_else(|| panic!("manifest lacks {key}"));
+    line.split(':')
+        .nth(1)
+        .unwrap()
+        .trim()
+        .trim_end_matches(',')
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn search_evaluation_budget_cpu_mc_is_opt_in_counted_and_identified() {
+    let (legacy_dir, legacy, legacy_manifest) = run_3ptb_search_budget("seb-legacy", "4", &[]);
+    assert!(legacy.status.success());
+    assert!(legacy_manifest.contains(&format!("\"run_id\": \"{LEGACY_3PTB_RUN_ID}\"")));
+    assert!(!legacy_manifest.contains("search_evaluation_budget"));
+    assert!(!String::from_utf8_lossy(&legacy.stdout).contains("search_evaluation_budget"));
+    let legacy_total = manifest_effort(&legacy_manifest, "total_evaluations");
+
+    let (dir, output, manifest) =
+        run_3ptb_search_budget("seb-low", "4", &["--search-evaluation-budget", "1000"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(manifest.contains("\"search_evaluation_budget\": 1000"));
+    assert!(!manifest.contains(LEGACY_3PTB_RUN_ID));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("search_evaluation_budget = 1000"));
+    let total = manifest_effort(&manifest, "total_evaluations");
+    assert!(
+        total <= 1000 && total < legacy_total,
+        "{total} vs {legacy_total}"
+    );
+
+    // One evaluation per chain: exact work equals the budget and truncation is recorded.
+    let (tiny_dir, tiny, tiny_manifest) =
+        run_3ptb_search_budget("seb-tiny", "4", &["--search-evaluation-budget", "4"]);
+    assert!(
+        tiny.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tiny.stderr)
+    );
+    assert_eq!(manifest_effort(&tiny_manifest, "total_evaluations"), 4);
+    assert!(tiny_manifest.contains("\"diagnostics\": \"search evaluation budget exhausted\""));
+    assert_eq!(manifest_effort(&tiny_manifest, "chains_completed"), 4);
+    assert_eq!(
+        fs::read_to_string(tiny_dir.join("poses.pdbqt"))
+            .unwrap()
+            .matches("ENDMDL")
+            .count(),
+        manifest_effort(&tiny_manifest, "num_modes_written")
+    );
+
+    // Direct refinement stays outside the search cap.
+    let (refine_dir, refine, refine_manifest) = run_3ptb_search_budget(
+        "seb-refine",
+        "4",
+        &[
+            "--search-evaluation-budget",
+            "40",
+            "--refine-direct",
+            "rescore",
+        ],
+    );
+    assert!(
+        refine.status.success(),
+        "{}",
+        String::from_utf8_lossy(&refine.stderr)
+    );
+    assert!(manifest_effort(&refine_manifest, "total_evaluations") <= 40);
+    assert!(manifest_effort(&refine_manifest, "direct_refine_evaluations") > 0);
+
+    for d in [legacy_dir, dir, tiny_dir, refine_dir] {
+        fs::remove_dir_all(d).unwrap();
+    }
+}
+
+#[test]
+fn search_evaluation_budget_no_pose_publishes_work_without_rows() {
+    let dir = temp_dir("seb-nopose-box");
+    let receptor = complex_file("3ptb", "receptor.fdmol");
+    let ligand = complex_file("3ptb", "ligand.fdmol");
+    let output = bin(&[
+        "dock",
+        "--receptor",
+        receptor.to_str().unwrap(),
+        "--ligand",
+        ligand.to_str().unwrap(),
+        "--center",
+        "0,0,0",
+        "--size",
+        "2,2,2",
+        "--out-dir",
+        dir.to_str().unwrap(),
+        "--seed",
+        "42",
+        "--exhaustiveness",
+        "1",
+        "--mc-steps",
+        "6",
+        "--local-evals",
+        "96",
+        "--backend",
+        "cpu",
+        "--spacing",
+        "0.5",
+        "--search-evaluation-budget",
+        "1",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no_valid_pose"));
+    let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    assert!(manifest.contains("\"status\": \"no_valid_pose\""));
+    assert!(manifest.contains("\"search_evaluation_budget\": 1"));
+    assert_eq!(manifest_effort(&manifest, "total_evaluations"), 1);
+    assert_eq!(manifest_effort(&manifest, "num_modes_written"), 0);
+    assert_eq!(
+        fs::read_to_string(dir.join("scores.tsv"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert!(!dir.join("poses.pdbqt").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn search_evaluation_budget_rejects_invalid_and_incompatible_requests() {
+    let receptor = complex_file("3ptb", "receptor.fdmol");
+    let ligand = complex_file("3ptb", "ligand.fdmol");
+    let box_json = complex_file("3ptb", "box.json");
+    let cases: &[(&[&str], &str)] = &[
+        (&["--search-evaluation-budget", "0"], "greater than zero"),
+        (&["--search-evaluation-budget", "-3"], "positive integer"),
+        (&["--search-evaluation-budget", "1.5"], "positive integer"),
+        (
+            &["--search-evaluation-budget", "7"],
+            "below --exhaustiveness",
+        ),
+        (
+            &[
+                "--search-evaluation-budget",
+                "9",
+                "--search-evaluation-budget",
+                "9",
+            ],
+            "duplicate option",
+        ),
+        (
+            &["--search-evaluation-budget", "99", "--seeds", "1,2"],
+            "requires a single seed",
+        ),
+        (
+            &[
+                "--search-evaluation-budget",
+                "99",
+                "--search-strategy",
+                "lga",
+            ],
+            "--search-strategy mc",
+        ),
+        (
+            &["--search-evaluation-budget", "99", "--scoring", "ad4"],
+            "single-pair Vina or Vinardo",
+        ),
+        (
+            &["--search-evaluation-budget", "99", "--pocket-set", "x.json"],
+            "single-pair Vina or Vinardo",
+        ),
+        (
+            &[
+                "--search-evaluation-budget",
+                "99",
+                "--init-sampler",
+                "halton",
+            ],
+            "--init-sampler",
+        ),
+    ];
+    for (extra, needle) in cases {
+        let dir = temp_dir("seb-invalid");
+        let mut args = vec![
+            "dock",
+            "--receptor",
+            receptor.to_str().unwrap(),
+            "--ligand",
+            ligand.to_str().unwrap(),
+            "--box-json",
+            box_json.to_str().unwrap(),
+            "--out-dir",
+            dir.to_str().unwrap(),
+            "--exhaustiveness",
+            "8",
+        ];
+        args.extend_from_slice(extra);
+        let output = bin(&args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{extra:?}: {stderr}");
+        assert!(stderr.contains(needle), "{extra:?}: {stderr}");
+        assert!(!dir.exists(), "{extra:?} wrote output");
+    }
+    // CUDA is rejected at parse time, before device discovery.
+    let dir = temp_dir("seb-cuda");
+    let output = bin(&[
+        "dock",
+        "--receptor",
+        receptor.to_str().unwrap(),
+        "--ligand",
+        ligand.to_str().unwrap(),
+        "--box-json",
+        box_json.to_str().unwrap(),
+        "--out-dir",
+        dir.to_str().unwrap(),
+        "--backend",
+        "cuda",
+        "--search-evaluation-budget",
+        "99",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires --backend cpu"));
+    assert!(!dir.exists());
+}

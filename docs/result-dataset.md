@@ -196,3 +196,11 @@ python3 -m venv /tmp/fd-parquet-test
 For disconnected builds provision the same locked Cargo cache first, or use
 `cargo vendor --locked` with its generated source-replacement configuration.
 Project release licensing and dependency notice review remain separate gates.
+
+## Search evaluation budget
+
+`--search-evaluation-budget` (CPU Independent MC counted search cap, see
+[WS04](workstreams/04-search-effort-accounting.md)) is rejected together with
+`--parquet-dir`: neither the preview nor the `fd-result-v1` writer yet records
+or identifies the requested budget. Do not combine them until the schema
+carries it.
