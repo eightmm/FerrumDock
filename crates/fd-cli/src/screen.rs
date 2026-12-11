@@ -782,9 +782,11 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
     let canonical_requested = values.get("--result-schema").map(String::as_str) == Some("v1");
     if let Some(path) = &parquet_dir {
         if backend != BackendKind::Cpu || sharded || (resume && !canonical_requested) {
-            return Err(usage_err(
-                "screen --parquet-dir requires CPU and does not support shards; resume requires --result-schema v1",
-            ));
+            return Err(usage_err(if canonical_requested {
+                "screen --parquet-dir requires CPU and does not support shards; resume requires --result-schema v1"
+            } else {
+                "screen --parquet-dir requires CPU and does not support resume or shards; resume requires --result-schema v1"
+            }));
         }
         if resume {
             // The journal decides whether an existing dataset is its own commitment.
