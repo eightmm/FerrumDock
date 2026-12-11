@@ -198,6 +198,60 @@ fn cache_keys_isolate_options() {
     assert_eq!(key_of(&hit), rbase);
 }
 
+/// Builds fd-cli's build script twice in private target dirs; slow, so opt-in
+/// (`-- --ignored`). Reads only the digest the script emitted, never raw flags.
+fn build_id_with_rustflags(target: &Path, flags: Option<&str>) -> String {
+    let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cmd.current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "check",
+            "--locked",
+            "--offline",
+            "-p",
+            "fd-cli",
+            "--bin",
+            "ferrumdock",
+        ])
+        .env("CARGO_TARGET_DIR", target)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_BUILD_RUSTFLAGS");
+    if let Some(flags) = flags {
+        cmd.env("RUSTFLAGS", flags);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(target.join("debug/build")).unwrap() {
+        let output = entry.unwrap().path().join("output");
+        if let Ok(text) = fs::read_to_string(output) {
+            ids.extend(
+                text.lines()
+                    .filter_map(|l| l.strip_prefix("cargo:rustc-env=FD_NATIVE_PREP_BUILD_ID="))
+                    .map(str::to_owned),
+            );
+        }
+    }
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    ids.remove(0)
+}
+
+#[test]
+#[ignore = "slow: runs cargo check with different RUSTFLAGS"]
+fn build_fingerprint_binds_effective_rustflags() {
+    let scratch = Scratch::new("rustflags");
+    let id = |name: &str, flags| build_id_with_rustflags(&scratch.0.join(name), flags);
+    let unset = id("unset", None);
+    assert_eq!(unset, id("empty", Some("")));
+    let remap = format!("--remap-path-prefix={}=/ferrumdock", scratch.0.display());
+    assert_eq!(unset, id("remap", Some(&remap)));
+    assert_ne!(unset, id("opt1", Some("-C opt-level=1")));
+}
+
 #[test]
 fn corrupt_or_symlinked_cache_fails_closed() {
     let s = Scratch::new("corrupt");
@@ -361,58 +415,4 @@ fn complex_fails_closed_without_partial_output() {
     ok(&good(&[]));
     assert_eq!(good(&[]).status.code(), Some(2));
     ok(&good(&["--overwrite"]));
-}
-
-/// Builds fd-cli's build script twice in private target dirs; slow, so opt-in
-/// (`-- --ignored`). Reads only the digest the script emitted, never raw flags.
-fn build_id_with_rustflags(target: &Path, flags: Option<&str>) -> String {
-    let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    cmd.current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "check",
-            "--locked",
-            "--offline",
-            "-p",
-            "fd-cli",
-            "--bin",
-            "ferrumdock",
-        ])
-        .env("CARGO_TARGET_DIR", target)
-        .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env_remove("CARGO_BUILD_RUSTFLAGS");
-    if let Some(flags) = flags {
-        cmd.env("RUSTFLAGS", flags);
-    }
-    let out = cmd.output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let mut ids = Vec::new();
-    for entry in fs::read_dir(target.join("debug/build")).unwrap() {
-        let output = entry.unwrap().path().join("output");
-        if let Ok(text) = fs::read_to_string(output) {
-            ids.extend(
-                text.lines()
-                    .filter_map(|l| l.strip_prefix("cargo:rustc-env=FD_NATIVE_PREP_BUILD_ID="))
-                    .map(str::to_owned),
-            );
-        }
-    }
-    assert_eq!(ids.len(), 1, "{ids:?}");
-    ids.remove(0)
-}
-
-#[test]
-#[ignore = "slow: runs cargo check with different RUSTFLAGS"]
-fn build_fingerprint_binds_effective_rustflags() {
-    let scratch = Scratch::new("rustflags");
-    let id = |name: &str, flags| build_id_with_rustflags(&scratch.0.join(name), flags);
-    let unset = id("unset", None);
-    assert_eq!(unset, id("empty", Some("")));
-    let remap = format!("--remap-path-prefix={}=/ferrumdock", scratch.0.display());
-    assert_eq!(unset, id("remap", Some(&remap)));
-    assert_ne!(unset, id("opt1", Some("-C opt-level=1")));
 }
