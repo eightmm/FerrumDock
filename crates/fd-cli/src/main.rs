@@ -177,9 +177,9 @@ Equal allocation uses --ensemble-starts. Adaptive allocation requires all
 four stage quotas and selects which pairs advance after the broad stage.
 Ensemble --backend selects grid search. Matched direct ranking runs on CPU.
 --ensemble-joint-refine (CPU only, default off) refines the best rigid poses with
-a bounded FP64 BFGS over the ligand and one mobile single-chi SER, CYS, THR or
-VAL side chain. It writes joint-refinement.json and leaves the rigid output
-unchanged; failed checks keep the rigid result.
+a bounded FP64 BFGS over the ligand and one or two qualified independent
+single-chi SER, CYS, THR or VAL side chains. It writes joint-refinement.json
+and leaves the rigid output unchanged; failed checks keep the rigid result.
 ";
 
 const SCREEN_DESCRIPTION: &str =

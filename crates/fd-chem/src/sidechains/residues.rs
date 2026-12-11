@@ -41,7 +41,7 @@ fn template(name: &str) -> Option<Template> {
 }
 
 pub(super) struct Chi {
-    quad: [usize; 4],
+    pub quad: [usize; 4],
     pub moving: Vec<usize>,
 }
 impl Chi {
@@ -76,6 +76,7 @@ pub(super) struct Residue {
     pub name: String,
     pub chis: Vec<Chi>,
     pub original: Vec<f64>,
+    pub members: Vec<usize>,
 }
 
 pub(super) fn metals(mol: &PreparedMolecule) -> Vec<usize> {
@@ -116,7 +117,7 @@ pub(super) fn metal_contact(
 
 type Adj<'a> = Vec<Vec<(usize, &'a Bond)>>;
 
-#[derive(Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Eq, PartialEq, Ord, PartialOrd, Clone)]
 struct Key {
     chain: u8,
     number: Option<i32>,
@@ -308,6 +309,7 @@ fn build(
         name: key.name.clone(),
         chis,
         original,
+        members: atoms.to_vec(),
     })
 }
 
@@ -366,12 +368,20 @@ fn template_for_partner(record: &str) -> bool {
     matches!(name, "ALA" | "PRO" | "GLY") || template(name).is_some()
 }
 
-pub(super) fn eligible(
-    mol: &PreparedMolecule,
-    xyz: &[Vec3],
-    region: &SearchBox,
-    sites: &[usize],
-) -> (Vec<Residue>, Vec<(String, String)>) {
+type Identity = (u8, String, u8);
+
+struct Index<'a> {
+    adj: Adj<'a>,
+    groups: BTreeMap<Key, Vec<usize>>,
+    /// Residue names seen per normalized chain/number/insertion.
+    identities: BTreeMap<Identity, BTreeSet<String>>,
+}
+
+fn identity(key: &Key) -> Identity {
+    (key.chain, key.raw_number.clone(), key.insertion)
+}
+
+fn index(mol: &PreparedMolecule) -> Index<'_> {
     let mut adj = vec![Vec::new(); mol.atoms.len()];
     for b in &mol.bonds {
         adj[b.atom_a].push((b.atom_b, b));
@@ -383,11 +393,29 @@ pub(super) fn eligible(
         debug_assert_eq!(serial, mol.atoms[i].raw.serial);
         let key = Key::new(&mol.atoms[i].raw.raw_record);
         identities
-            .entry((key.chain, key.raw_number.clone(), key.insertion))
+            .entry(identity(&key))
             .or_insert_with(BTreeSet::new)
             .insert(key.name.clone());
         groups.entry(key).or_default().push(i);
     }
+    Index {
+        adj,
+        groups,
+        identities,
+    }
+}
+
+pub(super) fn eligible(
+    mol: &PreparedMolecule,
+    xyz: &[Vec3],
+    region: &SearchBox,
+    sites: &[usize],
+) -> (Vec<Residue>, Vec<(String, String)>) {
+    let Index {
+        adj,
+        groups,
+        identities,
+    } = index(mol);
     let mut ordered: Vec<_> = groups
         .into_iter()
         .map(|(key, atoms)| {
@@ -410,7 +438,7 @@ pub(super) fn eligible(
     let mut eligible = Vec::new();
     let mut skipped = Vec::new();
     for (d, key, atoms) in ordered {
-        let result = if identities[&(key.chain, key.raw_number.clone(), key.insertion)].len() > 1 {
+        let result = if identities[&identity(&key)].len() > 1 {
             Err("ambiguous-residue-identity".into())
         } else if !d.is_finite() {
             Err("no-side-chain-heavy-atom".into())
@@ -425,4 +453,99 @@ pub(super) fn eligible(
         }
     }
     (eligible, skipped)
+}
+
+/// Exact single-chi residues for explicitly declared mobile atoms, in
+/// chain/number/insertion order. Every declared atom must belong to a residue
+/// that passes the SC-0 eligibility checks, and the declaration must equal the
+/// atoms the CA-CB cut moves (the CB axis atom itself may also be declared).
+pub(super) fn declared(
+    mol: &PreparedMolecule,
+    xyz: &[Vec3],
+    declared: &BTreeSet<usize>,
+    supported: &[&str],
+) -> Result<Vec<Residue>, String> {
+    let Index {
+        adj,
+        groups,
+        identities,
+    } = index(mol);
+    let metals = metals(mol);
+    let keys: BTreeSet<Key> = declared
+        .iter()
+        .map(|&i| Key::new(&mol.atoms[i].raw.raw_record))
+        .collect();
+    let mut residues = Vec::with_capacity(keys.len());
+    for key in keys {
+        let describe = |reason: String| format!("residue {}: {reason}", key.id());
+        if !supported.contains(&key.name.as_str()) {
+            let (last, rest) = supported.split_last().ok_or("no supported residues")?;
+            return Err(format!(
+                "joint refinement supports single-chi {} and {last}, not {}",
+                rest.join(", "),
+                key.name
+            ));
+        }
+        if identities[&identity(&key)].len() > 1 {
+            return Err(describe("ambiguous-residue-identity".into()));
+        }
+        let residue = build(mol, xyz, &adj, &key, &groups[&key], &metals).map_err(describe)?;
+        let [chi] = residue.chis.as_slice() else {
+            return Err(describe("not a single-chi residue".into()));
+        };
+        let moving: BTreeSet<usize> = chi.moving.iter().copied().collect();
+        let axis = chi.quad[2];
+        let own: BTreeSet<usize> = declared
+            .iter()
+            .copied()
+            .filter(|i| residue.members.contains(i))
+            .collect();
+        let serial = |i: &usize| mol.atoms[*i].raw.serial.to_string();
+        // The shared template edge set drops bond order; the saturated CB
+        // side chain must be all single, non-aromatic bonds.
+        if let Some(b) = mol.bonds.iter().find(|b| {
+            let touches = |i: usize| i == axis || moving.contains(&i);
+            (touches(b.atom_a) || touches(b.atom_b)) && (b.order != BondOrder::Single || b.aromatic)
+        }) {
+            return Err(describe(format!(
+                "bond {}-{} on the mobile side chain is not a saturated single bond",
+                serial(&b.atom_a),
+                serial(&b.atom_b)
+            )));
+        }
+        if let Some(missing) = moving.difference(&own).next() {
+            return Err(describe(format!(
+                "declared mobile atoms omit moved atom {} (every atom beyond the CA-CB cut, including hydrogens, must be declared)",
+                serial(missing)
+            )));
+        }
+        if let Some(extra) = own.iter().find(|i| !moving.contains(i) && **i != axis) {
+            return Err(describe(format!(
+                "declared mobile atom {} does not move with the CA-CB chi",
+                serial(extra)
+            )));
+        }
+        residues.push(residue);
+    }
+    Ok(residues)
+}
+
+/// Qualified metal-contact and covalent-geometry checks for `xyz` after the
+/// residue's chi motion.
+pub(super) fn verify(
+    mol: &PreparedMolecule,
+    xyz: &[Vec3],
+    residue: &Residue,
+) -> Result<(), String> {
+    let mut adj = vec![Vec::new(); mol.atoms.len()];
+    for b in &mol.bonds {
+        adj[b.atom_a].push((b.atom_b, b));
+        adj[b.atom_b].push((b.atom_a, b));
+    }
+    let moving = &residue.chis[0].moving;
+    if let Some(reason) = metal_contact(mol, xyz, moving, &metals(mol)) {
+        return Err(reason);
+    }
+    let members = residue.members.iter().copied().collect();
+    check_mobile_geometry(mol, xyz, &adj, &members, moving)
 }

@@ -10,15 +10,18 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use fd_chem::ensemble::{EnsembleMember, LigandEnsemble, ReceptorEnsemble};
-use fd_chem::sidechains::{rotamer_modes, sidechain_strain_pairs};
-use fd_chem::{build_molecular_system_with_profile, MoleculeRole};
+use fd_chem::sidechains::{
+    rotamer_modes, sidechain_strain_pairs, single_chi_groups, SingleChiGroup,
+};
+use fd_chem::{build_molecular_system_with_profile, MoleculeRole, PreparedMolecule};
 use fd_core::{EvalError, MolecularKinematics, Objective, Pose, UnitQuaternion, Vec3};
 use fd_optim::conformer::kabsch_align;
 use fd_optim::{minimize, BfgsOptions};
 use fd_scoring::profiles::TypedSite;
 use fd_scoring::sidechain::{
-    JointLigandSite, JointSidechainChart, JointSidechainEvaluation, JointSidechainInput,
-    JointSidechainOracle, JointSidechainTerms, RotamerMode,
+    JointLigandSite, JointSidechainChart, JointSidechainEvaluation, JointSidechainGroup,
+    JointSidechainGroupsInput, JointSidechainInput, JointSidechainOracle, JointSidechainTerms,
+    RotamerMode,
 };
 use fd_scoring::{ScoringProfileId, SearchBox, VinaPairScorer};
 
@@ -39,28 +42,29 @@ const POSE_RECOVERY_TOLERANCE: f64 = 1e-4;
 /// Å. Internal geometry and fixed receptor atoms must not move.
 const GEOMETRY_TOLERANCE: f64 = 1e-6;
 const ENERGY_SLACK: f64 = 1e-9;
+/// Mobile single-chi residues the joint oracle can couple.
+const MAX_GROUPS: usize = 2;
 pub(crate) const ARTIFACT: &str = "joint-refinement.json";
 
-/// The single-chi residues the joint oracle supports and their gamma atom.
-fn gamma_atom(residue: &str) -> Option<&'static str> {
-    match residue {
-        "SER" => Some("OG"),
-        "CYS" => Some("SG"),
-        "THR" => Some("OG1"),
-        "VAL" => Some("CG1"),
-        _ => None,
-    }
+/// One mobile single-chi residue. Site offsets index [`Setup::sites`].
+struct Group {
+    /// Exact residue eligibility and chi motion shared with SC-0.
+    motion: SingleChiGroup,
+    /// Heavy moving atoms that have an XS site (the oracle's mobile set).
+    mobile: Vec<usize>,
+    strain: Vec<(usize, usize)>,
+    path: Vec<usize>,
+    modes: Vec<RotamerMode>,
 }
 
 /// Everything the oracle borrows for one receptor member and ligand member.
+/// `groups` follow chain/number/insertion order and fix the chi order everywhere.
 struct Setup {
-    residue: String,
+    groups: Vec<Group>,
+    /// Prepared receptor coordinates the chi motion starts from.
+    source: Vec<Vec3>,
     sites: Vec<TypedSite>,
-    mobile: Vec<usize>,
-    strain: Vec<(usize, usize)>,
     bonds: Vec<(usize, usize)>,
-    path: Vec<usize>,
-    modes: Vec<RotamerMode>,
     kinematics: MolecularKinematics,
     ligand_sites: Vec<JointLigandSite>,
     intra: Vec<(usize, usize)>,
@@ -87,25 +91,12 @@ impl Setup {
                     .ok_or_else(|| format!("mobile atom {id} is missing from the member map"))?,
             );
         }
-        let label = |i: usize| mol.atoms[i].raw.raw_record.get(17..27).map(str::to_owned);
-        let mut labels = BTreeSet::new();
-        for &i in &mobile_atoms {
-            labels.insert(label(i).ok_or("mobile atom record is too short")?);
-        }
-        if labels.len() != 1 {
+        let motions = single_chi_groups(mol, &mobile_atoms)?;
+        if motions.len() > MAX_GROUPS {
             return Err(format!(
-                "joint refinement supports one mobile side chain, found {}",
-                labels.len()
+                "joint refinement supports at most {MAX_GROUPS} mobile side chains, found {}",
+                motions.len()
             ));
-        }
-        let residue_label = labels.pop_first().unwrap();
-        let residue = residue_label[..3].trim().to_owned();
-        let gamma = gamma_atom(&residue).ok_or_else(|| {
-            format!("joint refinement supports single-chi SER, CYS, THR and VAL, not {residue}")
-        })?;
-        let modes = rotamer_modes(&residue)?;
-        if modes.iter().any(|m| m.center_radians.len() != 1) {
-            return Err(format!("{residue} rotamer table is not single-chi"));
         }
         let all_sites = mol.to_scoring_sites();
         let mut offset = vec![None; mol.atoms.len()];
@@ -118,18 +109,14 @@ impl Setup {
                 position: mol.atoms[atom].raw.position_angstrom,
             });
         }
-        let named = |name: &str| -> Result<usize, String> {
-            (0..mol.atoms.len())
-                .filter(|&i| label(i).as_deref() == Some(residue_label.as_str()))
-                .find(|&i| mol.atoms[i].raw.atom_name.trim() == name)
-                .and_then(|i| offset[i])
-                .ok_or_else(|| format!("{residue} atom {name} is missing or has no XS site"))
-        };
-        let path = vec![named("N")?, named("CA")?, named("CB")?, named(gamma)?];
+        let moved: BTreeSet<usize> = motions
+            .iter()
+            .flat_map(|m| m.moving_atoms().iter().copied())
+            .collect();
         let mobile: Vec<usize> = sites
             .iter()
             .enumerate()
-            .filter(|(_, s)| mobile_atoms.contains(&s.atom_index))
+            .filter(|(_, s)| moved.contains(&s.atom_index))
             .map(|(k, _)| k)
             .collect();
         let bonds: Vec<(usize, usize)> = mol
@@ -137,7 +124,44 @@ impl Setup {
             .iter()
             .filter_map(|b| Some((offset[b.atom_a]?, offset[b.atom_b]?)))
             .collect();
+        // One call over the union keeps cross-residue partners out of every
+        // group's strain list; the oracle scores those pairs itself.
         let strain = sidechain_strain_pairs(mol, &sites, &mobile).map_err(|e| e.to_string())?;
+        let mut groups = Vec::with_capacity(motions.len());
+        for motion in motions {
+            let residue = motion.residue_name();
+            let modes = rotamer_modes(residue)?;
+            if modes.iter().any(|m| m.center_radians.len() != 1) {
+                return Err(format!("{residue} rotamer table is not single-chi"));
+            }
+            let site = |atom: usize| {
+                offset[atom].ok_or_else(|| format!("{residue} chi atom has no XS site"))
+            };
+            let path = motion
+                .chi_atoms()
+                .into_iter()
+                .map(site)
+                .collect::<Result<Vec<_>, _>>()?;
+            let group_mobile: Vec<usize> = mobile
+                .iter()
+                .copied()
+                .filter(|&k| motion.moving_atoms().contains(&sites[k].atom_index))
+                .collect();
+            if group_mobile.is_empty() {
+                return Err(format!("{residue} has no mobile atom with an XS site"));
+            }
+            groups.push(Group {
+                strain: strain
+                    .iter()
+                    .copied()
+                    .filter(|(i, _)| group_mobile.contains(i))
+                    .collect(),
+                mobile: group_mobile,
+                path,
+                modes,
+                motion,
+            });
+        }
 
         let profile = ScoringProfileId::Vina;
         let system = build_molecular_system_with_profile(
@@ -158,13 +182,10 @@ impl Setup {
             })
             .collect();
         Ok(Self {
-            residue,
+            groups,
+            source: mol.atoms.iter().map(|a| a.raw.position_angstrom).collect(),
             sites,
-            mobile,
-            strain,
             bonds,
-            path,
-            modes,
             kinematics: system.kinematics,
             ligand_sites,
             intra: system.intra_pairs,
@@ -172,24 +193,55 @@ impl Setup {
         })
     }
 
-    fn oracle(&self) -> Result<JointSidechainOracle<'_>, String> {
-        JointSidechainOracle::new(
-            "vina",
-            JointSidechainInput {
-                receptor: &self.sites,
-                mobile_atoms: &self.mobile,
-                strain_pairs: &self.strain,
-                receptor_bonds: &self.bonds,
-                chi_path: &self.path,
-                ligand_kinematics: &self.kinematics,
-                ligand_sites: &self.ligand_sites,
-                ligand_intra_pairs: &self.intra,
-                search_box: Some(self.search_box),
-            },
-            &self.modes,
-            KT,
-        )
-        .map_err(|e| e.to_string())
+    /// Build the oracle for one group, or for two with chi order `groups`,
+    /// and run `f` on it. The group views must outlive the oracle.
+    fn with_oracle<R>(
+        &self,
+        f: impl FnOnce(&JointSidechainOracle<'_>) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let views: Vec<JointSidechainGroup<'_>> = self
+            .groups
+            .iter()
+            .map(|g| JointSidechainGroup {
+                mobile_atoms: &g.mobile,
+                strain_pairs: &g.strain,
+                chi_path: &g.path,
+                modes: &g.modes,
+            })
+            .collect();
+        let oracle = match self.groups.as_slice() {
+            [g] => JointSidechainOracle::new(
+                "vina",
+                JointSidechainInput {
+                    receptor: &self.sites,
+                    mobile_atoms: &g.mobile,
+                    strain_pairs: &g.strain,
+                    receptor_bonds: &self.bonds,
+                    chi_path: &g.path,
+                    ligand_kinematics: &self.kinematics,
+                    ligand_sites: &self.ligand_sites,
+                    ligand_intra_pairs: &self.intra,
+                    search_box: Some(self.search_box),
+                },
+                &g.modes,
+                KT,
+            ),
+            _ => JointSidechainOracle::new_groups(
+                "vina",
+                JointSidechainGroupsInput {
+                    receptor: &self.sites,
+                    receptor_bonds: &self.bonds,
+                    groups: &views,
+                    ligand_kinematics: &self.kinematics,
+                    ligand_sites: &self.ligand_sites,
+                    ligand_intra_pairs: &self.intra,
+                    search_box: Some(self.search_box),
+                },
+                KT,
+            ),
+        }
+        .map_err(|e| e.to_string())?;
+        f(&oracle)
     }
 }
 
@@ -211,7 +263,7 @@ pub(crate) fn validate(receptors: &ReceptorEnsemble, ligands: &LigandEnsemble) -
             &receptors.mobile_atom_ids,
             receptors.search_box,
         )
-        .and_then(|setup| setup.oracle().map(drop))
+        .and_then(|setup| setup.with_oracle(|_| Ok(())))
         .map_err(|e| {
             usage_err(format!(
                 "--ensemble-joint-refine rejects receptor member {:?}: {e}",
@@ -408,30 +460,67 @@ fn check_ligand(
     Ok(())
 }
 
-fn check_receptor(
+/// Full receptor coordinates from exactly the decoded chis, moved by the
+/// shared SC-0 rotation. Heavy coordinates must match the oracle's, every fixed
+/// atom and covalent distance must be preserved, and the metal and bond/angle
+/// checks must pass before the result is accepted.
+fn receptor_after(
     setup: &Setup,
+    mol: &PreparedMolecule,
     evaluation: &JointSidechainEvaluation,
-    chi: f64,
-) -> Result<(), &'static str> {
-    if !chi.is_finite() || !(-std::f64::consts::PI..=std::f64::consts::PI).contains(&chi) {
-        return Err("chi outside the periodic interval");
+    chis: &[f64],
+) -> Result<Vec<Vec3>, String> {
+    if chis.len() != setup.groups.len()
+        || chis.iter().any(|chi| {
+            !chi.is_finite() || !(-std::f64::consts::PI..=std::f64::consts::PI).contains(chi)
+        })
+    {
+        return Err("chi outside the periodic interval".into());
     }
-    let after = &evaluation.receptor_coords;
-    if after.len() != setup.sites.len() || !after.iter().all(|p| p.is_finite()) {
-        return Err("invalid receptor coordinates");
+    let mut after = setup.source.clone();
+    for (group, &chi) in setup.groups.iter().zip(chis) {
+        group.motion.rotate(&mut after, chi)?;
     }
-    for (k, (site, &now)) in setup.sites.iter().zip(after).enumerate() {
-        if !setup.mobile.contains(&k) && (site.position - now).norm() > 0.0 {
-            return Err("fixed receptor atom moved");
+    let scored = &evaluation.receptor_coords;
+    if scored.len() != setup.sites.len() || !scored.iter().all(|p| p.is_finite()) {
+        return Err("invalid receptor coordinates".into());
+    }
+    for (site, &now) in setup.sites.iter().zip(scored) {
+        if (after[site.atom_index] - now).norm() > GEOMETRY_TOLERANCE {
+            return Err("scored receptor coordinates differ from the chi rotation".into());
         }
     }
-    for &(a, b) in &setup.bonds {
-        let d0 = (setup.sites[a].position - setup.sites[b].position).norm();
-        if ((after[a] - after[b]).norm() - d0).abs() > GEOMETRY_TOLERANCE {
-            return Err("receptor bond length changed");
+    let moved: BTreeSet<usize> = setup
+        .groups
+        .iter()
+        .flat_map(|g| g.motion.moving_atoms().iter().copied())
+        .collect();
+    if (0..after.len()).any(|i| !moved.contains(&i) && after[i] != setup.source[i]) {
+        return Err("fixed receptor atom moved".into());
+    }
+    let mut neighbors = vec![Vec::new(); after.len()];
+    for b in &mol.bonds {
+        neighbors[b.atom_a].push(b.atom_b);
+        neighbors[b.atom_b].push(b.atom_a);
+    }
+    let changed = |i: usize, j: usize| {
+        ((setup.source[i] - setup.source[j]).norm() - (after[i] - after[j]).norm()).abs()
+            > GEOMETRY_TOLERANCE
+    };
+    for (c, n) in neighbors.iter().enumerate() {
+        if n.iter().any(|&i| changed(c, i)) {
+            return Err("receptor bond length changed".into());
+        }
+        for (k, &i) in n.iter().enumerate() {
+            if n[k + 1..].iter().any(|&j| changed(i, j)) {
+                return Err("receptor bond angle changed".into());
+            }
         }
     }
-    Ok(())
+    for group in &setup.groups {
+        group.motion.verify(mol, &after)?;
+    }
+    Ok(after)
 }
 
 struct Outcome {
@@ -466,6 +555,7 @@ impl<O: Objective> Objective for Counted<'_, O> {
 
 fn refine_one(
     setup: &Setup,
+    receptor: &EnsembleMember,
     oracle: &JointSidechainOracle<'_>,
     ligand: &EnsembleMember,
     candidate: &PairCandidate,
@@ -498,7 +588,7 @@ fn refine_one(
         .evaluate(&pose_after, &chis_after)
         .map_err(|e| e.to_string())?;
     check_ligand(ligand, &pre.ligand_coords, &post.ligand_coords)?;
-    check_receptor(setup, &post, chis_after[0])?;
+    let receptor_xyz = receptor_after(setup, &receptor.molecule, &post, &chis_after)?;
     let (pre_e, post_e) = (&pre.energy, &post.energy);
     if post_e.total > pre_e.total + ENERGY_SLACK {
         return Err(format!(
@@ -511,12 +601,42 @@ fn refine_one(
         return Err("refinement increased the search-box penalty".into());
     }
     let rigid = candidate.direct.intermolecular + candidate.direct.intramolecular;
-    let mobile_coords = setup.mobile.iter().map(|&k| post.receptor_coords[k]);
-    let mobile_sites: Vec<_> = setup
+    // `sidechain_groups` lists every group in chi order.
+    let group_json = |k: usize| {
+        let moving = setup.groups[k].motion.moving_atoms();
+        let indices: Vec<_> = moving.iter().map(usize::to_string).collect();
+        let coords = coords_json(moving.iter().map(|&i| receptor_xyz[i]));
+        (indices.join(","), coords)
+    };
+    // Legacy fields keep the XS-only projection of the first group; the
+    // grouped arrays carry every moving atom, including hydrogens.
+    let xs_atoms: Vec<usize> = setup.groups[0]
         .mobile
         .iter()
-        .map(|&k| setup.sites[k].atom_index.to_string())
+        .map(|&k| setup.sites[k].atom_index)
         .collect();
+    let first_indices = xs_atoms
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let first_coords = coords_json(xs_atoms.iter().map(|&i| receptor_xyz[i]));
+    let groups_json: Vec<_> = (0..setup.groups.len())
+        .map(|k| {
+            let (indices, _) = group_json(k);
+            format!(
+                r#"{{"residue_label":{},"residue":{},"chi_before_radians":{},"chi_after_radians":{},"mobile_prepared_atom_indices":[{}]}}"#,
+                json_escape(setup.groups[k].motion.label()),
+                json_escape(setup.groups[k].motion.residue_name()),
+                number(chis[k]),
+                number(chis_after[k]),
+                indices
+            )
+        })
+        .collect();
+    // Parallel to `sidechain_groups`; kept flat to stay within the report
+    // parser's nesting limit.
+    let group_coords: Vec<_> = (0..setup.groups.len()).map(|k| group_json(k).1).collect();
     let json = format!(
         concat!(
             r#""residue":{},"chi_before_radians":{},"chi_after_radians":{},"#,
@@ -524,9 +644,10 @@ fn refine_one(
             r#""rigid_direct_energy":{},"pre_pairwise_minus_rigid_direct":{},"#,
             r#""termination":"{:?}","optimizer_evaluations":{},"oracle_evaluations":{},"optimizer_iterations":{},"#,
             r#""mobile_prepared_atom_indices":[{}],"mobile_coords_angstrom":{},"#,
+            r#""sidechain_groups":[{}],"sidechain_group_coords_angstrom":[{}],"#,
             r#""ligand_coords_angstrom":{}"#
         ),
-        json_escape(&setup.residue),
+        json_escape(setup.groups[0].motion.residue_name()),
         number(chis[0]),
         number(chis_after[0]),
         terms_json(pre_e),
@@ -537,8 +658,10 @@ fn refine_one(
         work.optimizer,
         work.oracle,
         result.iterations,
-        mobile_sites.join(","),
-        coords_json(mobile_coords),
+        first_indices,
+        first_coords,
+        groups_json.join(","),
+        group_coords.join(","),
         coords_json(post.ligand_coords.iter().copied()),
     );
     Ok(json)
@@ -564,6 +687,7 @@ pub(crate) fn run(
     });
     order.truncate(limit.min(MAX_CANDIDATES));
     let mut rows = Vec::new();
+    let mut group_counts = BTreeSet::new();
     for &index in &order {
         let candidate = &candidates[index];
         let receptor = &receptors.members[candidate.receptor_index];
@@ -576,8 +700,10 @@ pub(crate) fn run(
             receptors.search_box,
         )
         .and_then(|setup| {
-            let oracle = setup.oracle()?;
-            refine_one(&setup, &oracle, ligand, candidate, &mut work)
+            group_counts.insert(setup.groups.len());
+            setup.with_oracle(|oracle| {
+                refine_one(&setup, receptor, oracle, ligand, candidate, &mut work)
+            })
         });
         let head = format!(
             r#"{{"start_ordinal":{},"receptor_member_id":{},"ligand_member_id":{},"#,
@@ -587,7 +713,7 @@ pub(crate) fn run(
         );
         rows.push(finish_row(&head, outcome, work));
     }
-    render_report(&rows)
+    render_report(&rows, &group_counts)
 }
 
 /// Row for one candidate; a rejection keeps the work it actually spent.
@@ -612,24 +738,31 @@ fn finish_row(head: &str, outcome: Result<String, String>, work: Work) -> Outcom
 }
 
 /// Report totals are the sums over every candidate row, rejected included.
-fn render_report(rows: &[Outcome]) -> CliResult<String> {
+fn render_report(rows: &[Outcome], groups: &BTreeSet<usize>) -> CliResult<String> {
     let spent: usize = rows.iter().map(|o| o.work.optimizer).sum();
     let oracle_spent: usize = rows.iter().map(|o| o.work.oracle).sum();
     let refined = rows.iter().filter(|o| o.refined).count();
+    // The label follows the groups actually set up, never a default.
+    let scope = match groups.iter().copied().collect::<Vec<_>>().as_slice() {
+        [] => "ligand SE(3)+torsions with receptor side-chain motion; no side-chain group was set up (no feasible rigid candidate or every setup was rejected); the rigid ensemble output is unchanged",
+        [1] => "ligand SE(3)+torsions and one single-chi receptor side chain; mobile-mobile pair energy is constant for one chi and omitted; the rigid ensemble output is unchanged",
+        [2] => "ligand SE(3)+torsions and two independent single-chi receptor side chains; same-side-chain mobile-mobile pair energy is constant and omitted, cross-side-chain pairs outside three bonds are scored as strain; the rigid ensemble output is unchanged",
+        _ => "ligand SE(3)+torsions and one or two single-chi receptor side chains, varying by receptor member; the rigid ensemble output is unchanged",
+    };
     let mut text = String::new();
     write!(
         text,
         concat!(
             r#"{{"schema":"fd-ensemble-joint-refinement-v1","backend":"cpu","precision":"fp64","#,
             r#""scoring_profile":"vina","optimizer":"opt00-bfgs-armijo","kt_kcal_per_mol":{},"#,
-            r#""scope":"ligand SE(3)+torsions and one single-chi receptor side chain; "#,
-            r#"mobile-mobile pair energy is constant for one chi and omitted; the rigid ensemble output is unchanged","#,
+            r#""scope":{},"#,
             r#""max_candidates":{},"max_evaluations_per_candidate":{},"#,
             r#""candidates_considered":{},"refined":{},"rejected":{},"optimizer_evaluations":{},"oracle_evaluations":{},"#,
             r#""candidates":[{}]}}"#,
             "\n"
         ),
         number(KT),
+        json_escape(scope),
         MAX_CANDIDATES,
         MAX_EVALUATIONS,
         rows.len(),
@@ -692,7 +825,7 @@ mod tests {
         assert!(setup_failure
             .json
             .contains(r#""optimizer_evaluations":0,"oracle_evaluations":0,"#));
-        let report = render_report(&[spent, setup_failure, refined]).unwrap();
+        let report = render_report(&[spent, setup_failure, refined], &BTreeSet::from([1])).unwrap();
         assert!(report.contains(r#""candidates_considered":3,"refined":1,"rejected":2,"optimizer_evaluations":8,"oracle_evaluations":3,"#));
         assert!(report.contains(&format!(
             r#""max_evaluations_per_candidate":{MAX_EVALUATIONS},"#
