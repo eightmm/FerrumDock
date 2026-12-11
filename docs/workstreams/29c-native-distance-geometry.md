@@ -23,6 +23,18 @@ SDF state retains the declared 2D positions and original CTfile bond orders.
 order. The geometry view appends generated H atoms in parent order. For a 2D
 wedge, an explicit H keeps its source index in the parity frame.
 
+`Graph::chemical_graph_id()` is a coordinate-free `sha256:` identity of the
+finalized explicit-H graph, encoded with `fd_core::result_schema::CanonicalEncoder`
+under `fd-native-chemical-graph-v1`. It covers ordered atoms (element, isotope,
+formal charge, aromaticity), undirected bond orders, tetrahedral centers and
+keyed double-bond references. Tetrahedral neighbors are sorted with parity
+flipped for an odd permutation; double bonds use sorted endpoints. Source
+bytes, paths, `Origin`, the SDF/SMILES declaration, member IDs and coordinates
+are excluded, so two geometries of one ordered chemistry share it while
+`state_id` and conformer identities are unchanged. Atom order is significant;
+there is no isomorphism, tautomer/protomer equivalence or pH policy, and
+E/Z, cis/trans and reference choices are never converted into one another.
+
 `embed` uses the bounded `fd-dg-v1` host geometry profile with at most 256
 explicit atoms (`MAX_DG_ATOMS`) and 64 candidate attempts (`MAX_DG_CANDIDATES`).
 Each retained member carries its source state ID. `Conformer::prepare(&graph, profile)`
