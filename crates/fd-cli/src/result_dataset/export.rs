@@ -1,11 +1,13 @@
 //! Rebuild selected molecular exports from verified embedded inputs and stored
 //! Cartesian poses. No external preparation files or rescoring are needed.
+use super::canonical_codec;
 use super::reader::Dataset;
 use super::*;
 use crate::writer::{
     format_dataset_pdbqt, format_dataset_sdf, DatasetPoseTag, DatasetSdfTag, OutputMetadata,
 };
 use fd_chem::molecule::prepare_molecule_bounded;
+use fd_core::result_schema::EvaluationRecord;
 use fd_core::ScoreDirection;
 use fd_scoring::ReportedScore;
 use std::collections::BTreeMap;
@@ -280,10 +282,14 @@ fn valid_task_id(id: &str) -> bool {
 fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) -> Result<usize> {
     let mut d = reader::open(path)?;
     if d.is_canonical() {
-        if format.is_some() {
-            return Err("export of fd-result-v1 datasets is not implemented (WS28-C)".into());
-        }
-        return canonical::validate(d);
+        return match format {
+            None => canonical::validate(d),
+            Some(Format::Tsv) => canonical_tsv(&canonical::read(d)?, top, out),
+            Some(_) => Err(
+                "export of fd-result-v1 datasets is not implemented (WS28-C) for .sdf/.pdbqt; only .tsv is supported"
+                    .into(),
+            ),
+        };
     }
     let topology = catalog_index(d.catalog_rows("molecules")?, "prepared_id")?;
     let conformers = catalog_index(d.catalog_rows("conformers")?, "conformer_id")?;
@@ -456,6 +462,131 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
     }
     if count == 0 && matches!(format, Some(Format::Sdf | Format::Pdbqt)) {
         return Err("no retained structures to export".into());
+    }
+    Ok(count)
+}
+
+const CANONICAL_TSV_HEADER: &str = "pose_id\ttask_id\trank_scope_id\trank\tcandidate_id\tstage\tscoring_profile\tprofile_version\tevaluation_mode\tprecision\tscore_direction\tunit\trank_score\treported_score\tsearch_objective";
+
+/// Metadata is written verbatim, so a value that could start a new row or
+/// column (any control character, including TAB/CR/LF, or a Unicode line
+/// separator) is rejected rather than escaped. A string whose first
+/// non-whitespace character is `=`, `+`, `-` or `@` is also rejected because
+/// spreadsheets evaluate it as a formula. This applies to metadata strings
+/// only; stored numeric scores go through `score_cell` and may be negative.
+fn safe_cell(value: &str) -> Result<&str> {
+    if value
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(
+            "stored metadata contains a control character that cannot be exported to TSV".into(),
+        );
+    }
+    if value.trim_start().starts_with(['=', '+', '-', '@']) {
+        return Err(
+            "stored metadata starts with a spreadsheet formula character and cannot be exported to TSV"
+                .into(),
+        );
+    }
+    Ok(value)
+}
+
+fn score_cell(value: Option<f64>) -> Result<String> {
+    match value {
+        None => Ok("unavailable".into()),
+        Some(v) if v.is_finite() => Ok(v.to_string()),
+        Some(_) => Err("non-finite stored score".into()),
+    }
+}
+
+/// Export the final retained rows of every task of a fully validated canonical
+/// dock chunk. Tasks follow `logical_ordinal`; rows within a task follow the
+/// stored rank of its primary `task_final` scope, and `top` bounds each task
+/// separately. Scores of different tasks are never compared. Failed and
+/// no-pose tasks have no primary scope and contribute no row. Stored values are
+/// copied; nothing is rescored.
+fn canonical_tsv(chunk: &canonical_codec::Chunk, top: usize, out: &mut dyn Write) -> Result<usize> {
+    use fd_core::result_schema::{Operation, RankScopeKind};
+    if chunk
+        .tasks
+        .iter()
+        .any(|t| t.record.operation != Operation::Dock)
+    {
+        return Err(
+            "fd-result-v1 export of non-dock operations is not implemented (WS28-C)".into(),
+        );
+    }
+    let mut order: Vec<&canonical_codec::TaskRow> = chunk.tasks.iter().collect();
+    order.sort_by(|a, b| {
+        (a.record.logical_ordinal, &a.record.task_id)
+            .cmp(&(b.record.logical_ordinal, &b.record.task_id))
+    });
+    // One pass over the poses: `slot` maps a task to its position and primary
+    // scope, so grouping is O(tasks + poses) rather than O(tasks * poses).
+    let mut slot: BTreeMap<&str, (usize, Option<&str>)> = BTreeMap::new();
+    for (i, t) in order.iter().enumerate() {
+        let primary = t.record.rank_scopes.iter().find(|s| s.primary);
+        if primary.is_some_and(|s| s.kind != RankScopeKind::TaskFinal) {
+            return Err("unsupported primary rank scope kind for TSV export".into());
+        }
+        slot.insert(
+            t.record.task_id.as_str(),
+            (i, primary.map(|s| s.scope_id.as_str())),
+        );
+    }
+    let mut groups: Vec<Vec<(u64, &canonical_codec::PoseRow, &EvaluationRecord)>> =
+        vec![Vec::new(); order.len()];
+    for pose in &chunk.poses {
+        let p = &pose.record;
+        let Some(&(i, Some(scope))) = slot.get(p.task_id.as_str()) else {
+            continue;
+        };
+        if p.rank_scope_id.as_deref() != Some(scope) {
+            continue;
+        }
+        let (Some(rank), true, Some(e)) = (
+            p.rank,
+            p.valid,
+            p.designated_evaluation.and_then(|i| p.evaluations.get(i)),
+        ) else {
+            return Err(
+                "primary-scope pose lacks a rank, validity or designated evaluation".into(),
+            );
+        };
+        groups[i].push((rank, pose, e));
+    }
+    let mut rows = Vec::new();
+    for mut group in groups {
+        group.sort_by_key(|(rank, ..)| *rank);
+        group.truncate(top);
+        rows.extend(group);
+    }
+    writeln!(out, "{CANONICAL_TSV_HEADER}")?;
+    let mut count = 0;
+    for (rank, pose, e) in rows {
+        let p = &pose.record;
+        let scope = p.rank_scope_id.as_deref().unwrap_or_default();
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            safe_cell(&p.pose_id)?,
+            safe_cell(&p.task_id)?,
+            safe_cell(scope)?,
+            rank,
+            p.candidate_id,
+            e.stage.as_str(),
+            safe_cell(&e.profile_id)?,
+            safe_cell(&e.profile_version)?,
+            e.evaluation_mode.as_str(),
+            e.precision.as_str(),
+            fd_core::result_schema::score_direction_label(e.direction),
+            safe_cell(&e.unit)?,
+            score_cell(e.rank_score)?,
+            score_cell(e.reported_score)?,
+            score_cell(e.search_objective)?,
+        )?;
+        count += 1;
     }
     Ok(count)
 }
@@ -657,4 +788,167 @@ pub(crate) fn export(root: &Path, path: &Path, top: usize) -> Result<()> {
     fs::hard_link(&staged, path)?;
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod canonical_tsv_tests {
+    use super::*;
+
+    #[test]
+    fn metadata_that_could_inject_cells_or_rows_is_rejected() {
+        assert_eq!(safe_cell("vina-1.2").unwrap(), "vina-1.2");
+        for bad in ["a\tb", "a\nb", "a\rb", "a\u{85}b", "a\u{2028}b", "a\0b"] {
+            assert!(safe_cell(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn formula_capable_metadata_is_rejected_but_regular_text_is_verbatim() {
+        for bad in [
+            "=1+1",
+            "+x",
+            "-x",
+            "@sum",
+            "  =x",
+            " \u{a0}-x",
+            "\u{3000}@x",
+        ] {
+            assert!(safe_cell(bad).is_err(), "{bad:?}");
+        }
+        for ok in ["vina-1.2", "kcal/mol", "a=b", "x+y", "u@h", "1.0", ""] {
+            assert_eq!(safe_cell(ok).unwrap(), ok);
+        }
+    }
+
+    #[test]
+    fn negative_and_signed_zero_scores_are_not_treated_as_formulas() {
+        assert_eq!(score_cell(Some(-7.1)).unwrap(), "-7.1");
+        assert_eq!(score_cell(Some(-0.0)).unwrap(), "-0");
+        assert_eq!(score_cell(Some(-1e-9)).unwrap(), "-0.000000001");
+    }
+
+    #[test]
+    fn scores_are_shortest_round_trip_or_explicitly_unavailable() {
+        assert_eq!(score_cell(None).unwrap(), "unavailable");
+        assert_eq!(score_cell(Some(-0.0)).unwrap(), "-0");
+        assert_eq!(score_cell(Some(-7.1)).unwrap(), "-7.1");
+        assert!(score_cell(Some(f64::NAN)).is_err());
+        assert!(score_cell(Some(f64::INFINITY)).is_err());
+    }
+
+    use crate::result_dataset::canonical_codec::{fixture, Chunk};
+    use fd_core::result_schema::{
+        AttemptStatus, Operation, RankScope, RankScopeKind, ScoreStage, TaskStatus, TiePolicy,
+    };
+
+    /// Fixture plus a second ranked task `task-3` (ordinal 0, scores worse than
+    /// `task-0`) whose poses are interleaved out of rank order.
+    fn two_ranked_chunk() -> Chunk {
+        let mut chunk = fixture::chunk();
+        chunk.tasks[0].record.logical_ordinal = 2;
+        let mut t = fixture::task("task-3", 0, TaskStatus::Completed, AttemptStatus::Succeeded);
+        t.record.requested_modes = 3;
+        t.record.retained_count = 3;
+        let poses = [(2, -4.0), (3, -3.0), (1, -5.0)]
+            .map(|(rank, score)| fixture::pose(&chunk, "task-3", rank - 1, rank, score));
+        t.record.rank_scopes.push(RankScope {
+            scope_id: "task-3/final".into(),
+            kind: RankScopeKind::TaskFinal,
+            comparison_group_id: poses[0].comparison_group_id.clone().unwrap(),
+            final_stage: ScoreStage::Final,
+            direction: fd_core::ScoreDirection::LowerIsBetter,
+            tie_policy: TiePolicy::StableOrdinal,
+            primary: true,
+        });
+        chunk.tasks.push(t);
+        let [a, b, c] = poses;
+        let first = chunk.poses.remove(0);
+        chunk.poses.extend([a, first, b, c]);
+        chunk.validate(fixture::RUN).unwrap();
+        chunk
+    }
+
+    fn export_rows(chunk: &Chunk, top: usize) -> Result<Vec<Vec<String>>> {
+        let mut buf = Vec::new();
+        canonical_tsv(chunk, top, &mut buf)?;
+        Ok(String::from_utf8(buf)?
+            .lines()
+            .skip(1)
+            .map(|l| l.split('\t').map(str::to_owned).collect())
+            .collect())
+    }
+
+    #[test]
+    fn multi_task_rows_follow_ordinal_then_rank_and_skip_failures() {
+        let chunk = two_ranked_chunk();
+        let rows = export_rows(&chunk, usize::MAX).unwrap();
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| (r[1].as_str(), r[3].as_str(), r[13].as_str()))
+            .collect();
+        // Ordinal order beats score order: task-3 (-5) precedes task-0 (-7).
+        assert_eq!(
+            got,
+            [
+                ("task-3", "1", "-5"),
+                ("task-3", "2", "-4"),
+                ("task-3", "3", "-3"),
+                ("task-0", "1", "-7"),
+                ("task-0", "2", "-6.5"),
+            ]
+        );
+        assert!(rows.iter().all(|r| r[5] == "final" && r.len() == 15));
+    }
+
+    #[test]
+    fn top_k_is_per_task_and_keeps_original_ranks() {
+        let chunk = two_ranked_chunk();
+        let rows = export_rows(&chunk, 2).unwrap();
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| (r[1].as_str(), r[3].as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("task-3", "1"),
+                ("task-3", "2"),
+                ("task-0", "1"),
+                ("task-0", "2")
+            ]
+        );
+        assert_eq!(export_rows(&chunk, 1).unwrap().len(), 2);
+        assert!(export_rows(&chunk, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn hidden_row_beyond_top_k_still_fails() {
+        let mut chunk = two_ranked_chunk();
+        // A duplicate rank on the hidden third pose is a dataset-level error.
+        let hidden = chunk
+            .poses
+            .iter_mut()
+            .find(|p| p.record.rank == Some(3))
+            .unwrap();
+        hidden.record.rank = Some(1);
+        assert!(chunk.validate(fixture::RUN).is_err());
+        // A primary-scope row without a valid designated evaluation fails the
+        // exporter itself even when `--top-k` would hide it.
+        let mut chunk = two_ranked_chunk();
+        let hidden = chunk
+            .poses
+            .iter_mut()
+            .find(|p| p.record.rank == Some(3))
+            .unwrap();
+        hidden.record.designated_evaluation = None;
+        assert!(export_rows(&chunk, 1).is_err());
+    }
+
+    #[test]
+    fn non_dock_tasks_are_unsupported_even_beside_dock_tasks() {
+        let mut chunk = two_ranked_chunk();
+        chunk.tasks[2].record.operation = Operation::ScoreOnly;
+        let err = export_rows(&chunk, 1).unwrap_err().to_string();
+        assert!(err.contains("not implemented"), "{err}");
+    }
 }

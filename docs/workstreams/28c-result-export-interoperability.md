@@ -31,6 +31,36 @@ not renumber on filtered export. Unsupported selectors, invalid K and ambiguous
 PDBQT multi-ligand output fail before publish. A small user-facing command
 summary may include counts/skipped failures, not a second canonical result.
 
+### Canonical `fd-result-v1` TSV slice (2026-12-11)
+
+`export DATASET_DIR --out NEW.tsv [--top-k N]` now accepts a canonical
+`fd-result-v1` dataset produced by `dock --result-schema v1`. The slice is
+bounded to one chunk of `dock` tasks (single- or multi-seed); a chunk
+containing any other operation, `.sdf` and `.pdbqt` fail explicitly ("not implemented") before publication.
+The whole dataset is read and validated through `canonical::read` before any
+row is filtered or written, and publication reuses the existing staged,
+no-clobber hard-link path.
+
+Rows are each task's primary `task_final` rank scope, tasks in
+`logical_ordinal` order and rows in stored rank order, with the original
+`pose_id`, `task_id`, `rank` and `candidate_id`. Poses are grouped by task and
+scope in one pass over the validated rows (no tasks x poses scan). `--top-k`
+selects per task after validation and never renumbers; scores of different
+tasks are never compared or merged into a global ranking. Columns copy the designated stored evaluation
+(`stage`, `scoring_profile`, `profile_version`, `evaluation_mode`, `precision`,
+`score_direction`, `unit`) and its `rank_score`, `reported_score` and
+`search_objective`. Nothing is recomputed. Finite scores use Rust's shortest
+round-trip decimal (signed zero kept); a null score is the literal
+`unavailable`. Any stored identifier, profile or unit containing a control
+character (TAB, CR, LF, C1, U+2028/2029) is rejected rather than escaped. A
+string that begins, after leading whitespace, with `=`, `+`, `-` or `@` is
+also rejected as a spreadsheet-formula risk; regular metadata is written
+verbatim, and this rule never applies to stored numeric scores (negative and
+signed-zero values are valid). A failed or `no_valid_pose` task has no primary scope and contributes no row
+(no score is invented); a dataset with no ranked task yields the header only. Score components,
+multi-stage evaluations and structure formats remain open for later slices.
+Preview export is unchanged. Tests: `ws28c_canonical_tsv_export.rs`.
+
 ## C02: SDF fidelity and metadata
 
 The SDF writer uses V2000 and requires `AuthoritativeGraph`. It supports up to
