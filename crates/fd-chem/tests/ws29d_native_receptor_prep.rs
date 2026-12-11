@@ -1,13 +1,14 @@
 //! Integration tests for WS29-D pure-Rust Gasteiger-Marsili standard-protein
 //! receptor preparation (`fd_chem::native_receptor`).
 
-use fd_chem::gateway::PdbModelSelection;
+use fd_chem::gateway::{Declared, PdbModelSelection};
 use fd_chem::native_ligand::NativeProfile;
 use fd_chem::native_receptor::{
-    prepare_mmcif_receptor, prepare_pdb_receptor, AltlocPolicy, DisulfidePolicy, FixedIonPolicy,
-    HeteroPolicy, HistidineState, NativeReceptorError, NativeReceptorOptions, TerminiPolicy,
+    prepare_mmcif_receptor, prepare_pdb_receptor, prepare_pdb_receptor_typed, AltlocPolicy,
+    DisulfidePolicy, FixedIonPolicy, HeteroPolicy, HistidineState, NativeReceptorAtomOrigin,
+    NativeReceptorError, NativeReceptorOptions, TerminiPolicy, TYPED_RECEPTOR_POLICY,
 };
-use fd_chem::{load_prepared_molecule, HydrogenPolicy};
+use fd_chem::{load_prepared_molecule, sha256_hex, HydrogenPolicy};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
@@ -1339,4 +1340,441 @@ TER
     )
     .unwrap();
     assert_eq!(with_ion.fixed_ions.len(), 1);
+}
+
+// ---- Typed receptor lane (PreparedMolecule with native atom records) --------
+
+const GLYCINE: &[u8] = include_bytes!("fixtures/native_score/glycine.pdb");
+
+/// PDB coordinates and the PDBQT export use three decimals.
+const EXPORT_ROUNDING_ANGSTROM: f64 = 0.5e-3 + 1e-12;
+
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
+#[test]
+fn typed_lane_matches_legacy_export_within_stated_rounding_and_keeps_fp64() {
+    let twenty = twenty_residue_pdb();
+    let cases: [(&str, &[u8], HydrogenPolicy); 4] = [
+        (
+            "twenty/united",
+            twenty.as_bytes(),
+            HydrogenPolicy::UnitedNonpolarPolarRetained,
+        ),
+        (
+            "twenty/explicit",
+            twenty.as_bytes(),
+            HydrogenPolicy::ExplicitAll,
+        ),
+        (
+            "gly/united",
+            GLYCINE,
+            HydrogenPolicy::UnitedNonpolarPolarRetained,
+        ),
+        ("gly/explicit", GLYCINE, HydrogenPolicy::ExplicitAll),
+    ];
+    for (label, bytes, hydrogen_policy) in cases {
+        let options = NativeReceptorOptions {
+            hydrogen_policy,
+            ..Default::default()
+        };
+        let legacy = prepare_pdb_receptor(bytes, &options).unwrap();
+        let typed = prepare_pdb_receptor_typed(bytes, &options).unwrap();
+        let (a, b) = (&legacy.prepared, &typed.prepared);
+
+        assert_eq!(a.atoms.len(), b.atoms.len(), "{label}");
+        assert_eq!(a.bonds, b.bonds, "{label}: normalized bond list");
+        assert_eq!(a.bonded_exclusions, b.bonded_exclusions, "{label}");
+        assert_eq!(a.serial_to_index.len(), b.serial_to_index.len(), "{label}");
+        assert_eq!(
+            a.vina_effective_torsions, b.vina_effective_torsions,
+            "{label}"
+        );
+        assert_eq!(a.active_torsion_count, 0);
+        assert!(b.branches.is_empty() && b.root_atom_indices.is_empty());
+        assert_eq!(a.reported_torsdof, b.reported_torsdof);
+        let mut partial_sum = 0.0;
+        for (i, (x, y)) in a.atoms.iter().zip(&b.atoms).enumerate() {
+            let at = format!("{label} atom {}", i + 1);
+            assert_eq!(x.element, y.element, "{at}");
+            assert_eq!(x.xs_type, y.xs_type, "{at}: one typing path");
+            assert_eq!(x.rigid_fragment, y.rigid_fragment, "{at}");
+            assert_eq!(
+                x.retained_parent_serial.is_some(),
+                y.retained_parent_serial.is_some()
+            );
+            if y.element == fd_chem::Element::H {
+                assert_eq!(x.retained_parent_serial, y.retained_parent_serial, "{at}");
+            }
+            // Legacy manifests omit a zero formal charge on heavy atoms.
+            assert_eq!(
+                x.formal_charge.unwrap_or(0),
+                y.formal_charge.unwrap(),
+                "{at}"
+            );
+            assert_eq!(x.raw.serial, y.raw.serial, "{at}: prepared serial");
+            assert_eq!(x.raw.ad_type, y.raw.ad_type, "{at}");
+            for (legacy_value, typed_value) in [
+                (x.raw.position_angstrom.x, y.raw.position_angstrom.x),
+                (x.raw.position_angstrom.y, y.raw.position_angstrom.y),
+                (x.raw.position_angstrom.z, y.raw.position_angstrom.z),
+                (x.raw.partial_charge, y.raw.partial_charge_e),
+            ] {
+                assert!(
+                    (legacy_value - typed_value).abs() <= EXPORT_ROUNDING_ANGSTROM,
+                    "{at}: {legacy_value} vs {typed_value}"
+                );
+                assert_eq!(
+                    legacy_value,
+                    round3(typed_value),
+                    "{at}: legacy is the 8.3 rounding"
+                );
+            }
+            partial_sum += y.raw.partial_charge_e;
+        }
+        assert!(
+            (partial_sum - f64::from(typed.charges.formal_total_e)).abs() < 1e-8,
+            "{label}"
+        );
+        assert_eq!(typed.charges, legacy.charges);
+        assert_eq!(
+            typed.nonpolar_h_merged_count,
+            legacy.nonpolar_h_merged_count
+        );
+        assert_eq!(typed.residue_count, legacy.residue_count);
+        assert_eq!(typed.disulfide_count, legacy.disulfide_count);
+
+        // Raw-input identity and a policy distinct from fdmol-v1 / the prototype.
+        assert_eq!(typed.source_sha256, sha256_hex(bytes), "{label}");
+        assert_eq!(b.provenance.input_sha256, sha256_hex(bytes));
+        assert_eq!(b.provenance.schema_version, TYPED_RECEPTOR_POLICY);
+        assert_ne!(b.provenance.schema_version, a.provenance.schema_version);
+        // Typed lane appends its explicit model/altloc selection identity.
+        assert_eq!(
+            b.provenance.preparation_options,
+            format!(
+                "{} model=none altloc=reject-ambiguous",
+                a.provenance.preparation_options
+            )
+        );
+        assert_eq!(b.provenance.hydrogen_policy, hydrogen_policy);
+        assert!(b.remarks.is_empty());
+
+        // Deterministic.
+        assert_eq!(
+            typed.prepared,
+            prepare_pdb_receptor_typed(bytes, &options)
+                .unwrap()
+                .prepared
+        );
+    }
+
+    // FP64 preservation: some generated hydrogen is not on the 8.3 grid.
+    let explicit = NativeReceptorOptions {
+        hydrogen_policy: HydrogenPolicy::ExplicitAll,
+        ..Default::default()
+    };
+    let typed = prepare_pdb_receptor_typed(twenty.as_bytes(), &explicit).unwrap();
+    assert!(typed.generated_hydrogen_count > 0 && typed.source_hydrogen_count == 0);
+    assert!(typed.prepared.atoms.iter().any(|atom| {
+        matches!(
+            atom.raw.origin,
+            NativeReceptorAtomOrigin::GeneratedHydrogen { .. }
+        ) && round3(atom.raw.position_angstrom.x) != atom.raw.position_angstrom.x
+    }));
+}
+
+#[test]
+fn typed_lane_records_source_and_hydrogen_origin_and_parents() {
+    let options = NativeReceptorOptions {
+        hydrogen_policy: HydrogenPolicy::ExplicitAll,
+        altloc: AltlocPolicy::Select('A'),
+        ..Default::default()
+    };
+    // Altloc 'A' (column 17) on every record, source serials offset by 100.
+    let source = std::str::from_utf8(GLYCINE)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            if let Some(rest) = line.strip_prefix("ATOM  ") {
+                let serial: u32 = rest[..5].trim().parse().unwrap();
+                format!("ATOM  {:>5}{}A{}", serial + 100, &rest[5..10], &rest[11..])
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let typed = prepare_pdb_receptor_typed(source.as_bytes(), &options).unwrap();
+    let atoms = &typed.prepared.atoms;
+    assert_eq!(typed.source_hydrogen_count, 5);
+    assert_eq!(typed.generated_hydrogen_count, 0);
+    for (index, atom) in atoms.iter().enumerate() {
+        assert_eq!(atom.raw.serial as usize, index + 1);
+        assert_eq!(typed.prepared.serial_to_index[&atom.raw.serial], index);
+        match &atom.raw.origin {
+            NativeReceptorAtomOrigin::Source { info, line, .. }
+            | NativeReceptorAtomOrigin::SourceHydrogen { info, line, .. } => {
+                assert_eq!(info.serial, 101 + index as i64, "original PDB serial kept");
+                assert_eq!(*line, index + 1);
+                assert_eq!(info.altloc, Some('A'));
+                assert_eq!(
+                    (
+                        info.chain,
+                        info.residue_seq,
+                        info.name.as_str() == atom.raw.atom_name
+                    ),
+                    ('A', 1, true)
+                );
+            }
+            NativeReceptorAtomOrigin::GeneratedHydrogen { .. } => panic!("all H are in the source"),
+        }
+        if let NativeReceptorAtomOrigin::SourceHydrogen { parent_serial, .. } = atom.raw.origin {
+            assert_eq!(atom.retained_parent_serial, Some(parent_serial));
+            let parent = &atoms[typed.prepared.serial_to_index[&parent_serial]];
+            assert_ne!(parent.element, fd_chem::Element::H);
+        }
+    }
+
+    // Without the source hydrogens every retained H is generated, and each
+    // records its parent heavy atom.
+    let heavy_only = std::str::from_utf8(GLYCINE)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with("ATOM") || !line[12..16].trim().starts_with('H'))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let generated = prepare_pdb_receptor_typed(heavy_only.as_bytes(), &options.clone()).unwrap();
+    assert_eq!(generated.source_hydrogen_count, 0);
+    assert_eq!(generated.generated_hydrogen_count, 5);
+    for atom in &generated.prepared.atoms {
+        if let NativeReceptorAtomOrigin::GeneratedHydrogen { parent_serial } = atom.raw.origin {
+            assert_eq!(atom.retained_parent_serial, Some(parent_serial));
+            assert_eq!(atom.element, fd_chem::Element::H);
+        }
+    }
+
+    // United-atom policy: merged C-H leave no atom, charge moves to the parent,
+    // and the bookkeeping matches the legacy lane.
+    let united = prepare_pdb_receptor_typed(GLYCINE, &NativeReceptorOptions::default()).unwrap();
+    assert_eq!(united.nonpolar_h_merged_count, 2);
+    assert_eq!(united.prepared.atoms.len(), 8);
+    assert!(united.nonpolar_h_transferred_charge_e.is_finite());
+}
+
+#[test]
+fn typed_lane_fails_closed_and_matches_legacy_rejections() {
+    let reject = |options: &NativeReceptorOptions| {
+        let err = prepare_pdb_receptor_typed(GLYCINE, options).unwrap_err();
+        assert!(matches!(err, NativeReceptorError::Policy(_)), "{err}");
+    };
+    for profile in [
+        NativeProfile::Vinardo,
+        NativeProfile::Ad4,
+        NativeProfile::FerrumS0,
+    ] {
+        reject(&NativeReceptorOptions {
+            profile,
+            ..Default::default()
+        });
+    }
+    reject(&NativeReceptorOptions {
+        fixed_ions: FixedIonPolicy::ZincPdbHetatm,
+        ..Default::default()
+    });
+    reject(&NativeReceptorOptions {
+        hydrogen_policy: HydrogenPolicy::Unknown,
+        ..Default::default()
+    });
+
+    let text = std::str::from_utf8(GLYCINE).unwrap();
+    let malformed = [
+        // Missing heavy atom.
+        text.replace("ATOM      3    C GLY A   1       1.150  -1.200  -0.140  1.00 20.00           C  \n", ""),
+        // Unsupported residue.
+        text.replace("GLY", "XYZ"),
+        // Unparseable coordinate field (rejected by the shared source parser).
+        text.replace("1.150  -1.200", "99999.000  -1.200"),
+        // Hetero atom without an explicit policy.
+        format!("{text}HETATM   11  O   HOH A   2       5.000   5.000   5.000  1.00 20.00           O  \n"),
+        // No atoms.
+        "END\n".to_owned(),
+    ];
+    let options = NativeReceptorOptions::default();
+    for (i, input) in malformed.iter().enumerate() {
+        let legacy = prepare_pdb_receptor(input.as_bytes(), &options).unwrap_err();
+        let typed = prepare_pdb_receptor_typed(input.as_bytes(), &options).unwrap_err();
+        assert_eq!(legacy, typed, "malformed case {i}");
+    }
+}
+
+#[test]
+fn typed_lane_keeps_full_fp64_range_beyond_the_pdbqt_column() {
+    // Heavy atoms are mirrored in x so the generated N hydrogens land beyond
+    // the PDBQT 8.3 column (9999.999): only the export is range-limited.
+    let heavy: String = std::str::from_utf8(GLYCINE).unwrap().lines().take(5).fold(
+        String::new(),
+        |mut out, line| {
+            let x: f64 = line[30..38].trim().parse().unwrap();
+            out.push_str(&format!(
+                "{}{:8.3}{}\n",
+                &line[..30],
+                9998.5 - x,
+                &line[38..]
+            ));
+            out
+        },
+    );
+    let options = NativeReceptorOptions {
+        hydrogen_policy: HydrogenPolicy::ExplicitAll,
+        ..Default::default()
+    };
+    let legacy = prepare_pdb_receptor(heavy.as_bytes(), &options).unwrap_err();
+    assert!(matches!(legacy, NativeReceptorError::Export(_)), "{legacy}");
+    let typed = prepare_pdb_receptor_typed(heavy.as_bytes(), &options).unwrap();
+    assert!(typed
+        .prepared
+        .atoms
+        .iter()
+        .any(|atom| atom.raw.position_angstrom.x > 9999.999));
+}
+
+#[test]
+fn typed_lane_leaves_legacy_export_bytes_unchanged() {
+    // Recorded at d3a0c3a before the typed lane existed.
+    let gly = |hydrogen_policy| {
+        let r = prepare_pdb_receptor(
+            GLYCINE,
+            &NativeReceptorOptions {
+                hydrogen_policy,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (r.pdbqt_sha256, r.fdmol_sha256)
+    };
+    assert_eq!(
+        gly(HydrogenPolicy::ExplicitAll),
+        (
+            "a54442fc20e5a36a5b031fd1f9deffa9f1f7cfabcc94af23e49247aa210b113d".to_owned(),
+            "70e8976c2bd86a427896486ba844a31c603c077159c2e674982ae3e289d8bc97".to_owned(),
+        )
+    );
+    assert_eq!(
+        gly(HydrogenPolicy::UnitedNonpolarPolarRetained),
+        (
+            "23489c2c8d5d6ffa8cc01be885a04c622550cd0725deca81af029f6e0bb0b857".to_owned(),
+            "23f925fa251aa01c167cc7a6f4039cdb3d36cc51828a6fb661c7f1d75fd89895".to_owned(),
+        )
+    );
+    let twenty = prepare_pdb_receptor(
+        twenty_residue_pdb().as_bytes(),
+        &NativeReceptorOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        (twenty.pdbqt_sha256.as_str(), twenty.fdmol_sha256.as_str()),
+        (
+            "8e319a7b2c0c626f8d072943a8ba72bbb8f244845592ba42a6af7a092dffdc27",
+            "b6d31c5890fb8f07b886fc96b10d305c3ed59ca0c95ec6f42ab070ded1989cd8",
+        )
+    );
+}
+
+fn atom_lines() -> Vec<String> {
+    std::str::from_utf8(GLYCINE)
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("ATOM"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn typed_lane_preserves_source_ordinal_and_declared_charge() {
+    let options = NativeReceptorOptions {
+        hydrogen_policy: HydrogenPolicy::ExplicitAll,
+        ..Default::default()
+    };
+    let typed = prepare_pdb_receptor_typed(GLYCINE, &options).unwrap();
+    let mut saw = (false, false);
+    for atom in &typed.prepared.atoms {
+        let (info, ordinal, declared) = match &atom.raw.origin {
+            NativeReceptorAtomOrigin::Source {
+                info,
+                ordinal,
+                declared_formal_charge,
+                ..
+            }
+            | NativeReceptorAtomOrigin::SourceHydrogen {
+                info,
+                ordinal,
+                declared_formal_charge,
+                ..
+            } => (info, *ordinal, declared_formal_charge),
+            NativeReceptorAtomOrigin::GeneratedHydrogen { .. } => continue,
+        };
+        assert_eq!(ordinal as i64, info.serial, "ordinal is file position");
+        match info.name.as_str() {
+            // Declared "1+" in the source stays known and distinct from blank.
+            "N" => {
+                assert_eq!(*declared, Declared::Known(1));
+                saw.0 = true;
+            }
+            "CA" => {
+                assert_eq!(*declared, Declared::Unknown, "blank is not zero");
+                saw.1 = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw.0 && saw.1);
+}
+
+#[test]
+fn typed_lane_distinguishes_model_and_altloc_selection_of_one_source() {
+    let atoms = atom_lines();
+    let shift = |line: &str| line.replacen("  -1.220", "  -2.220", 1);
+    // Two models; model 2 has every atom duplicated as altloc A and B.
+    let mut text = String::from("MODEL        1\n");
+    atoms.iter().for_each(|l| writeln!(text, "{l}").unwrap());
+    text.push_str("ENDMDL\nMODEL        2\n");
+    for (i, l) in atoms.iter().enumerate() {
+        let a = format!("{}A{}", &l[..16], &l[17..]);
+        let b = shift(&format!("{}B{}", &l[..16], &l[17..]));
+        let b = format!("ATOM  {:>5}{}", 100 + i, &b[11..]);
+        writeln!(text, "{a}\n{b}").unwrap();
+    }
+    text.push_str("ENDMDL\n");
+    let make = |model, altloc| {
+        prepare_pdb_receptor_typed(
+            text.as_bytes(),
+            &NativeReceptorOptions {
+                model: PdbModelSelection::Model(model),
+                altloc,
+                hydrogen_policy: HydrogenPolicy::ExplicitAll,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let m1 = make(1, AltlocPolicy::RejectAmbiguous);
+    let m2a = make(2, AltlocPolicy::Select('A'));
+    let m2b = make(2, AltlocPolicy::Select('B'));
+    let opts = |t: &fd_chem::native_receptor::NativeTypedReceptor| {
+        t.prepared.provenance.preparation_options.clone()
+    };
+    assert_eq!(m1.source_sha256, m2a.source_sha256);
+    assert_eq!(m2a.source_sha256, m2b.source_sha256);
+    assert_ne!(opts(&m1), opts(&m2a));
+    assert_ne!(opts(&m2a), opts(&m2b));
+    assert!(opts(&m2b).contains("model=2 altloc=select:B"));
+    assert_eq!(
+        m2a.prepared.provenance.molecule_id, m2b.prepared.provenance.molecule_id,
+        "molecule_id stays source-derived; selection lives in options"
+    );
+    assert_eq!(m2a.prepared.atoms.len(), m2b.prepared.atoms.len());
 }

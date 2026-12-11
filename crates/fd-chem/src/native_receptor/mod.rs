@@ -5,8 +5,12 @@ mod charges;
 pub mod export;
 mod source;
 mod templates;
+mod typed;
 
 pub use source::ResidueKey;
+pub use typed::{
+    NativeReceptorAtomOrigin, NativeReceptorAtomRecord, NativeTypedReceptor, TYPED_RECEPTOR_POLICY,
+};
 
 /// Interaction-shell cutoff (A) from the docking box beyond which an
 /// incomplete residue may be omitted by `omit_incomplete_outside_box`.
@@ -278,12 +282,60 @@ pub fn prepare_mmcif_receptor(
     finalize_receptor(graph, "mmcif", options)
 }
 
+/// Typed-graph receptor for ordinary standard-protein PDB with the generic
+/// Vina profile: the same perception, charges and XS typing as
+/// [`prepare_pdb_receptor`], returned as a `PreparedMolecule` with native atom
+/// records and without PDBQT/fdmol text. mmCIF, fixed ions and every other
+/// scoring profile fail closed; use the PDBQT-exporting entry points for
+/// those.
+pub fn prepare_pdb_receptor_typed(
+    bytes: &[u8],
+    options: &NativeReceptorOptions,
+) -> Result<NativeTypedReceptor, NativeReceptorError> {
+    if options.profile != NativeProfile::Vina {
+        return Err(NativeReceptorError::Policy(
+            "typed receptor lane supports only the generic vina profile".to_owned(),
+        ));
+    }
+    if options.fixed_ions != FixedIonPolicy::None {
+        return Err(NativeReceptorError::Policy(
+            "typed receptor lane does not admit fixed ions".to_owned(),
+        ));
+    }
+    let graph = source::parse_and_build_pdb(bytes, options)?;
+    let typed = charges::assign_charges_and_types(graph, options.profile, options.hydrogen_policy)?;
+    let (molecule_id, mut prep_opts) = identity_and_options(&typed, "pdb", options);
+    // Selection identity: the same raw bytes can yield different model/altloc
+    // selections. Typed lane only; the legacy export identity is unchanged.
+    prep_opts.push_str(&format!(
+        " model={} altloc={}",
+        match options.model {
+            PdbModelSelection::NoModelRecords => "none".to_owned(),
+            PdbModelSelection::Model(m) => m.to_string(),
+        },
+        match options.altloc {
+            AltlocPolicy::RejectAmbiguous => "reject-ambiguous".to_owned(),
+            AltlocPolicy::Select(c) => format!("select:{c}"),
+        }
+    ));
+    typed::build_typed_receptor(typed, &molecule_id, &prep_opts, options.hydrogen_policy)
+}
+
 fn finalize_receptor(
     graph: source::ReceptorGraph,
     format_tag: &str,
     options: &NativeReceptorOptions,
 ) -> Result<PreparedReceptor, NativeReceptorError> {
     let typed = charges::assign_charges_and_types(graph, options.profile, options.hydrogen_policy)?;
+    let (molecule_id, prep_opts) = identity_and_options(&typed, format_tag, options);
+    export::serialize_and_validate(typed, &molecule_id, &prep_opts, options.hydrogen_policy)
+}
+
+fn identity_and_options(
+    typed: &charges::TypedReceptorGraph,
+    format_tag: &str,
+    options: &NativeReceptorOptions,
+) -> (String, String) {
     let has_fixed_ions = typed.graph.atoms.iter().any(|a| a.ion_source.is_some());
     let short = &typed.graph.source_sha256[..12.min(typed.graph.source_sha256.len())];
     let molecule_id = options
@@ -326,5 +378,5 @@ fn finalize_receptor(
         prep_opts.push(' ');
         prep_opts.push_str(token);
     }
-    export::serialize_and_validate(typed, &molecule_id, &prep_opts, options.hydrogen_policy)
+    (molecule_id, prep_opts)
 }
