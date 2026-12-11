@@ -27,6 +27,7 @@ pub mod grid_binning;
 pub mod molecular;
 pub mod oracle;
 pub mod plugin_registry;
+pub mod pocket_detection;
 pub mod profiles;
 pub mod reporting;
 pub mod restraints;
