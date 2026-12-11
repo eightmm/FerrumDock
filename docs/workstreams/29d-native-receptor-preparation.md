@@ -269,3 +269,67 @@ rejects them; the typed lane, ordinary default, AD4/FerrumScore, mmCIF and
   observed torsion; coordinates do), and the rejection grades above.
   Unmeasured: PB2 dataset recovery (deeper geometry/linkage stages can still
   reject), CLI/combined path, GPU.
+
+## D09: Opt-in retention of a standalone sulfate dianion (library API, experimental)
+`prepare_pdb_receptor_retaining_sulfate(bytes, options)` and, together with the
+D08 EDO/GOL retention, `prepare_pdb_receptor_retaining_solvent_and_sulfate`
+keep each standalone `SO4` `HETATM` group as a fixed receptor component. They
+are separate library entry points (no CLI, no `NativeReceptorOptions` field, no
+`FixedIonPolicy` variant); every pre-existing API, including EDO/GOL retention
+and omission, still rejects `SO4`, and a source without `SO4` yields bytes
+identical to `prepare_pdb_receptor`. Vina/Vinardo and ordinary PDB only:
+AD4, FerrumScore, `ferrum-s0`, mmCIF, the typed lane and `--drop-hetero` fail
+closed. The omission API does not compose. Fixed-ion policies and EDO/GOL
+retention compose, each with its own receipt and provenance token.
+
+- Identity: the RCSB chemical-component `SO4` graph (formal charge -2): atoms `S`,
+  `O1`..`O4`; S=O1, S=O2 (double), S-O3, S-O4 (single); formal charge -1 on
+  `O3`/`O4`. Each group is admitted on its own (several sulfates may coexist);
+  "single group" means exactly the five CCD atoms of one residue key.
+- Admission (`Policy` on any failure): contiguous `HETATM` records of code `SO4`
+  with literal names, declared element `S`/`O`, no source hydrogen, extra or
+  duplicate atom, no altloc, occupancy exactly 1.00, key not shared with
+  another residue, no `TER` inside, no `LINK`/`SLTBRG`, `CONECT` absent or
+  exactly the four S-O bonds listed once from both atoms. Declared formal
+  charges (columns 79-80) are blank or equal to the CCD charge per atom
+  (mixed blank/declared is accepted and recorded; any conflicting value, e.g.
+  `1-` on `O1` or `0+` on `O3`, rejects).
+- Geometry and context (new sulfate-only constants; EDO/GOL ranges unchanged):
+  S-O 1.30-1.70 A, every O-S-O 95-125 degrees; no other heavy atom of the
+  selected model (any chain) within 2.0 A of an O or 2.4 A of S; no metal or
+  undeclared-element `HETATM` within 3.2 A of an O (a possible coordination
+  context the model does not represent, including a fixed ion admitted by the
+  fixed-ion policy); exact 8.3 PDBQT co-location with another atom rejects.
+  These are conservative screens, not a claim that all real sulfate
+  environments are modelled; `CL`, linked or coordinated metals, incomplete
+  residues and experimental omission behave as before.
+- Scoring semantics: existing AD labels `S` and `OA` map to generic XS `S_P` and
+  four `O_A`; no new XS parameter and no electrostatics. Vina/Vinardo ignore
+  partial charges, so energy parity proves graph, types and coordinates only.
+- Charges (approximate, versioned `native-gasteiger12-sulfate-approx-v1`):
+  the standard 12-iteration Gasteiger-Marsili loop seeded with -0.5 on each
+  oxygen (the carboxylate seed, so the four oxygens are symmetric) and 0 on S,
+  using the delocalized-oxygen and sp3-sulfur parameter rows. Result
+  S +0.0132, O -0.5033 (re-derived by an independent script). These are not
+  reference sulfate charges and carry no physical ion-energy claim. Polymer
+  charges are bitwise unchanged and formal/partial totals shift by exactly -2.
+- Provenance: `PreparedReceptor.retained_sulfate_groups`
+  (`RetainedSulfateGroup`: key, model, versioned policy `so4-ccd-v1` and charge
+  domain, CCD atom names, source serial/line/ordinal, declared source formal
+  charge or `None`, written formal charge, native FP64 partial charges,
+  totals, output serials); `preparation_options` gains
+  `retain-sulfate=so4-ccd-v1`, the PDBQT carries
+  `REMARK FerrumDock charge-domain native-gasteiger12-sulfate-approx-v1`, and
+  fixed ions add their own marker (both remarks may appear).
+- Downstream boundary: `ad4::validate_prepared_charge_domain` (hence
+  `PreparedAd4::new`) and `ferrum::PreparedFerrum::new` reject a receptor that
+  carries either the remark or the native option token, so a stripped remark or
+  a relabelled tool does not pass. An artifact with both removed is
+  indistinguishable from an external preparation and is not detected.
+- Verified (synthetic, `ws29d_native_receptor_prep.rs` `retained_sulfate_*`): graph,
+  types, charges, receipts, byte identity without `SO4`, the rejection grades
+  above, bit-identical Vina and Vinardo CPU direct and grid (0.5 A) energy
+  against a hand-written explicit PDBQT/fdmol fixture (coordinates from ideal
+  geometry, graph from the CCD file, charges from the independent script), and
+  AD4/FerrumScore refusal of loaded, remark-stripped and relabelled artifacts.
+  Unmeasured: real PDB recovery counts, CLI/flag/receipt integration, GPU.

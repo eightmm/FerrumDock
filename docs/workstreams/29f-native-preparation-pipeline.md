@@ -123,3 +123,8 @@ Typed standard-protein receptor (`prepare_pdb_receptor_typed`, Vina PDB only, no
 PDBQT text) is specified in
 [29d D06](29d-native-receptor-preparation.md#d06-typed-receptor-lane-i2-no-pdbqt-text);
 the I2 CLI consumes it together with the typed ligand and I1 identity work.
+
+Fixed standalone sulfate retention for Vina/Vinardo is a library-only
+experimental API specified in
+[29d D09](29d-native-receptor-preparation.md#d09-opt-in-retention-of-a-standalone-sulfate-dianion-library-api-experimental);
+the CLI and receipts do not expose it, and AD4/FerrumScore refuse its artifacts.

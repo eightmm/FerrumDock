@@ -124,6 +124,11 @@ impl PreparedFerrum {
                 "FerrumScore requires receptor/ligand roles and authoritative ligand graph",
             ));
         }
+        if crate::native_receptor::export::is_native_sulfate_receptor(receptor) {
+            return Err(EvalError::InvalidInput(
+                "FerrumScore does not support native fixed-sulfate receptors (approximate sulfate charge domain)",
+            ));
+        }
         let receptor_molecule = receptor;
         let (receptor, receptor_indices) = heavy(receptor)?;
         let (ligand_atoms, indices) = heavy(ligand)?;

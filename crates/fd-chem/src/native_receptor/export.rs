@@ -5,7 +5,8 @@ use super::charges::{MergedSolventHydrogen, TypedReceptorGraph};
 use super::source::{AtomSource, ReceptorAtom, SolventSourceHydrogenDecl};
 use super::{
     FixedIonSite, NativeReceptorError as Error, PreparedReceptor, RetainedSolventGroup,
-    RetainedSolventSourceHydrogen, SolventSourceHydrogenDisposition,
+    RetainedSolventSourceHydrogen, RetainedSulfateGroup, SolventSourceHydrogenDisposition,
+    RETAINED_SULFATE_POLICY,
 };
 use crate::{prepare_molecule, sha256_hex, BondOrder, Element, HydrogenPolicy};
 use std::collections::{hash_map::Entry, HashMap};
@@ -22,6 +23,25 @@ pub(crate) const CHARGE_DOMAIN_REMARK: &str =
 pub const FIXED_ION_CHARGE_DOMAIN: &str = "native-gasteiger12-fixed-formal-ion-v1";
 pub(crate) const FIXED_ION_OPTION_TOKEN: &str = "fixed-ions=zn-pdb-hetatm-v1";
 pub(crate) const FIXED_DIVALENT_ION_OPTION_TOKEN: &str = "fixed-ions=divalent-pdb-hetatm-v1";
+
+/// Polymer Gasteiger-Marsili charges plus an approximate, symmetry-seeded
+/// Gasteiger charge set on retained sulfate dianions. Not an AD4 charge model.
+pub const SULFATE_CHARGE_DOMAIN: &str = "native-gasteiger12-sulfate-approx-v1";
+pub(crate) const SULFATE_OPTION_TOKEN: &str = "retain-sulfate=so4-ccd-v1";
+
+/// True when a prepared receptor carries the native fixed-sulfate marker
+/// (charge-domain remark) or option provenance. Either alone suffices, so a
+/// stripped remark or an externally relabelled tool cannot hide the artifact.
+pub(crate) fn is_native_sulfate_receptor(molecule: &crate::PreparedMolecule) -> bool {
+    let domain = format!("REMARK FerrumDock charge-domain {SULFATE_CHARGE_DOMAIN}");
+    molecule.remarks.iter().any(|line| *line == domain)
+        || (molecule.provenance.preparation_tool == PREPARATION_TOOL
+            && molecule
+                .provenance
+                .preparation_options
+                .split_whitespace()
+                .any(|t| t == SULFATE_OPTION_TOKEN))
+}
 
 pub(crate) fn is_fixed_ion_option_token(token: &str) -> bool {
     matches!(
@@ -233,6 +253,71 @@ fn retained_solvent_groups(
     Ok(groups)
 }
 
+fn retained_sulfate_groups(atoms: &[ReceptorAtom]) -> Result<Vec<RetainedSulfateGroup>, Error> {
+    let mut groups: Vec<RetainedSulfateGroup> = Vec::new();
+    for (idx, atom) in atoms.iter().enumerate().filter(|(_, a)| a.retained_sulfate) {
+        let AtomSource::Record {
+            info,
+            line,
+            ordinal,
+            declared_formal_charge,
+        } = &atom.source
+        else {
+            return Err(Error::Export(format!(
+                "retained sulfate atom {} has no source record",
+                atom.atom_name
+            )));
+        };
+        let new_group = groups.last().is_none_or(|g| {
+            (g.chain, g.residue_seq, g.insertion_code)
+                != (atom.chain, atom.residue_seq, atom.insertion_code)
+        });
+        if new_group {
+            groups.push(RetainedSulfateGroup {
+                chain: atom.chain,
+                residue_seq: atom.residue_seq,
+                insertion_code: atom.insertion_code,
+                residue_name: atom.residue_name.clone(),
+                model: info.model,
+                policy: RETAINED_SULFATE_POLICY,
+                charge_domain: SULFATE_CHARGE_DOMAIN,
+                atom_names: Vec::new(),
+                source_serials: Vec::new(),
+                source_lines: Vec::new(),
+                source_ordinals: Vec::new(),
+                source_formal_charges: Vec::new(),
+                formal_charges: Vec::new(),
+                partial_charges_e: Vec::new(),
+                formal_total_e: 0,
+                partial_total_e: 0.0,
+                output_serials: Vec::new(),
+            });
+        }
+        let group = groups.last_mut().expect("group pushed above");
+        group.atom_names.push(atom.atom_name.clone());
+        group.source_serials.push(info.serial);
+        group.source_lines.push(*line);
+        group.source_ordinals.push(*ordinal);
+        group
+            .source_formal_charges
+            .push(declared_formal_charge.known().copied());
+        group.formal_charges.push(atom.formal_charge);
+        group.partial_charges_e.push(atom.partial_charge_e);
+        group.formal_total_e += i32::from(atom.formal_charge);
+        group.partial_total_e += atom.partial_charge_e;
+        group.output_serials.push(idx + 1);
+    }
+    for g in &groups {
+        if g.atom_names != ["S", "O1", "O2", "O3", "O4"] || g.formal_total_e != -2 {
+            return Err(Error::Export(format!(
+                "retained sulfate {}{}: expected CCD atoms S,O1..O4 with total formal charge -2",
+                g.chain, g.residue_seq
+            )));
+        }
+    }
+    Ok(groups)
+}
+
 pub(super) fn serialize_and_validate(
     typed: TypedReceptorGraph,
     molecule_id: &str,
@@ -282,17 +367,28 @@ pub(super) fn serialize_and_validate(
         &typed.graph.solvent_source_hydrogens,
         &typed.merged_solvent_hydrogens,
     )?;
-    if fixed_ions.is_empty() {
+    let retained_sulfate_groups = retained_sulfate_groups(&typed.graph.atoms)?;
+    if fixed_ions.is_empty() && retained_sulfate_groups.is_empty() {
         writeln!(pdbqt, "{CHARGE_DOMAIN_REMARK}").expect("String write");
-    } else {
+    }
+    if !fixed_ions.is_empty() {
         writeln!(
             pdbqt,
             "REMARK FerrumDock charge-domain {FIXED_ION_CHARGE_DOMAIN}"
         )
         .expect("String write");
     }
+    if !retained_sulfate_groups.is_empty() {
+        writeln!(
+            pdbqt,
+            "REMARK FerrumDock charge-domain {SULFATE_CHARGE_DOMAIN}"
+        )
+        .expect("String write");
+    }
 
-    let check_colocation = !fixed_ions.is_empty() || !retained_solvent_groups.is_empty();
+    let check_colocation = !fixed_ions.is_empty()
+        || !retained_solvent_groups.is_empty()
+        || !retained_sulfate_groups.is_empty();
     let mut seen_coords: HashMap<CoordKey, usize> = if !check_colocation {
         HashMap::new()
     } else {
@@ -318,7 +414,8 @@ pub(super) fn serialize_and_validate(
                 canonical_coord_bytes(&y),
                 canonical_coord_bytes(&z),
             ];
-            let is_ion = atom.ion_source.is_some() || atom.retained_solvent;
+            let is_ion =
+                atom.ion_source.is_some() || atom.retained_solvent || atom.retained_sulfate;
             match seen_coords.entry(key) {
                 Entry::Vacant(slot) => {
                     slot.insert(idx);
@@ -326,7 +423,11 @@ pub(super) fn serialize_and_validate(
                 Entry::Occupied(slot) => {
                     let prev_idx = *slot.get();
                     let prev_atom = &typed.graph.atoms[prev_idx];
-                    if is_ion || prev_atom.ion_source.is_some() || prev_atom.retained_solvent {
+                    if is_ion
+                        || prev_atom.ion_source.is_some()
+                        || prev_atom.retained_solvent
+                        || prev_atom.retained_sulfate
+                    {
                         let (ion_idx, other_idx) = if is_ion {
                             (idx, prev_idx)
                         } else {
@@ -354,7 +455,8 @@ pub(super) fn serialize_and_validate(
             )));
         }
         let ad = typed.ad_types[idx].code();
-        let record = if atom.ion_source.is_some() || atom.retained_solvent {
+        let record = if atom.ion_source.is_some() || atom.retained_solvent || atom.retained_sulfate
+        {
             "HETATM"
         } else {
             "ATOM  "
@@ -462,6 +564,7 @@ pub(super) fn serialize_and_validate(
         omitted_solvent_groups: typed.graph.omitted_solvent_groups,
         solvent_omission_scope: None,
         retained_solvent_groups,
+        retained_sulfate_groups,
         peptide_bond_count: typed.graph.peptide_bond_count,
         chain_breaks: typed.graph.chain_breaks,
         dropped_hetero_count: typed.graph.dropped_hetero_count,
