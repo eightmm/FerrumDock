@@ -973,4 +973,215 @@ $$$$
             }
         ));
     }
+    fn v3000_fixture(
+        atoms: &[(&str, [f64; 3], &str)],
+        bonds: &[(u8, usize, usize)],
+        chiral: bool,
+    ) -> String {
+        let mut text = format!(
+            "typed adapter fixture\n     FerrumDock     3D\n\n  0  0  0  0  0  0            999 V3000\nM  V30 BEGIN CTAB\nM  V30 COUNTS {} {} 0 0 {}\nM  V30 BEGIN ATOM\n",
+            atoms.len(),
+            bonds.len(),
+            u8::from(chiral)
+        );
+        for (i, (symbol, [x, y, z], options)) in atoms.iter().enumerate() {
+            text.push_str(&format!(
+                "M  V30 {} {symbol} {x} {y} {z} 0{options}\n",
+                i + 1
+            ));
+        }
+        text.push_str("M  V30 END ATOM\nM  V30 BEGIN BOND\n");
+        for (i, (order, a, b)) in bonds.iter().enumerate() {
+            text.push_str(&format!("M  V30 {} {order} {a} {b}\n", i + 1));
+        }
+        text.push_str("M  V30 END BOND\nM  V30 END CTAB\nM  END\n$$$$\n");
+        text
+    }
+
+    fn bits(p: Vec3) -> [u64; 3] {
+        [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
+    }
+
+    #[test]
+    fn complete_valence_generated_polar_h_and_merged_nonpolar_lineage_are_exact() {
+        // Heavy-only propan-1-ol: H5 on O is retained, seven C-H are merged.
+        let heavy = [
+            ("C", [0.012345678912, 0.0, 0.0], ""),
+            ("C", [1.53, 0.0, 0.0], ""),
+            ("C", [2.04, 1.44, 0.0], ""),
+            ("O", [3.47, 1.43, 0.0], ""),
+        ];
+        let text = v3000_fixture(&heavy, &[(1, 1, 2), (1, 2, 3), (1, 3, 4)], false);
+        let prep = prepare_sdf_ligand(
+            text.as_bytes(),
+            SdfVersion::V3000,
+            NativeLigandOptions {
+                profile: NativeProfile::Vina,
+                hydrogen_addition: HydrogenAddition::CompleteValence,
+            },
+        )
+        .unwrap();
+        let mol = adapt_vina_ligand(&prep).unwrap();
+        assert_eq!(mol.provenance.input_sha256, sha256_hex(text.as_bytes()));
+
+        // Source heavy atoms keep SDF ids and exact FP64 source coordinates.
+        let source_ids: Vec<_> = mol.atoms.iter().map(|a| a.raw.id).collect();
+        assert_eq!(mol.atoms.len(), 5);
+        for (i, id) in (1..=4).map(|n| NativeAtomId::Source(AtomId(n))).enumerate() {
+            assert_eq!(source_ids[i], id);
+            assert_eq!(
+                bits(mol.atoms[i].raw.position_angstrom),
+                bits(prep.state().atoms[i].position)
+            );
+        }
+        assert_eq!(
+            mol.atoms[0].raw.position_angstrom.x.to_bits(),
+            0.012345678912_f64.to_bits()
+        );
+
+        // Exactly one retained generated polar H, attached to the O parent.
+        let polar_id = NativeAtomId::GeneratedHydrogen {
+            parent: AtomId(4),
+            ordinal: 1,
+        };
+        assert_eq!(source_ids[4], polar_id);
+        let polar = &mol.atoms[4];
+        assert_eq!(polar.element, Element::H);
+        assert_eq!(polar.retained_parent_serial, Some(4));
+        assert_eq!(polar.xs_type, None);
+        let rows = prep.hydrogens();
+        let retained: Vec<_> = rows.iter().filter(|r| r.prepared_index.is_some()).collect();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].atom, polar_id);
+        assert_eq!(retained[0].parent, AtomId(4));
+        assert_eq!(retained[0].prepared_index, Some(4));
+        assert_eq!(
+            bits(retained[0].position_angstrom),
+            bits(polar.raw.position_angstrom)
+        );
+        assert_eq!(retained[0].transferred_charge_e, 0.0);
+        assert_eq!(
+            polar.raw.partial_charge_e.to_bits(),
+            prep.prepared().atoms()[4].partial_charge_e.to_bits()
+        );
+        assert!(polar.raw.partial_charge_e > 0.0);
+
+        // Seven nonpolar C-H are merged: lineage rows only, with charge moved onto the parent
+        // and no retained atom or XS site.
+        let merged: Vec<_> = rows.iter().filter(|r| r.prepared_index.is_none()).collect();
+        assert_eq!(merged.len(), 7);
+        let mut per_parent = BTreeMap::new();
+        for row in &merged {
+            assert!(
+                matches!(row.atom, NativeAtomId::GeneratedHydrogen { parent, .. } if parent == row.parent)
+            );
+            assert!(row.parent.0 <= 3);
+            *per_parent.entry(row.parent).or_insert(0usize) += 1;
+        }
+        assert_eq!(
+            per_parent,
+            BTreeMap::from([(AtomId(1), 3), (AtomId(2), 2), (AtomId(3), 2)])
+        );
+        let transferred: f64 = merged.iter().map(|r| r.transferred_charge_e).sum();
+        assert!(transferred > 0.0);
+        let unmerged_total: f64 = prep
+            .charges()
+            .unmerged_charges_e
+            .iter()
+            .map(|(_, q)| q)
+            .sum();
+        let retained_total: f64 = mol.atoms.iter().map(|a| a.raw.partial_charge_e).sum();
+        assert!((unmerged_total - retained_total).abs() <= 1e-12);
+        assert!((prep.charges().partial_total_e - retained_total).abs() <= 1e-12);
+
+        // The stereo atom list still addresses merged and generated hydrogens.
+        assert_eq!(prep.stereo_atom_ids().len(), 4 + rows.len());
+        assert_eq!(mol.active_torsion_count, prep.prepared().torsions().active);
+    }
+
+    #[test]
+    fn charged_and_chiral_topologies_keep_formal_charge_and_stereo_scope() {
+        // Methylammonium: formal +1 on N survives; all C-H and N-H are generated H.
+        let ammonium = v3000_fixture(
+            &[
+                ("C", [-0.715, -0.0066, -0.0525], ""),
+                ("N", [0.7177, -0.0326, 0.0017], " CHG=1"),
+            ],
+            &[(1, 1, 2)],
+            false,
+        );
+        let prep = prepare_sdf_ligand(
+            ammonium.as_bytes(),
+            SdfVersion::V3000,
+            NativeLigandOptions {
+                profile: NativeProfile::Vina,
+                hydrogen_addition: HydrogenAddition::CompleteValence,
+            },
+        )
+        .unwrap();
+        let mol = adapt_vina_ligand(&prep).unwrap();
+        assert_eq!(mol.atoms[1].element, Element::N);
+        assert_eq!(mol.atoms[1].formal_charge, Some(1));
+        assert_eq!(mol.atoms[1].raw.formal_charge, 1);
+        assert_eq!(prep.charges().formal_total_e, 1);
+        assert!(mol.atoms.iter().filter(|a| a.element == Element::H).count() == 3);
+        assert!(mol
+            .atoms
+            .iter()
+            .filter(|a| a.element == Element::H)
+            .all(|a| a.retained_parent_serial == Some(2)
+                && matches!(a.raw.id, NativeAtomId::GeneratedHydrogen { parent, .. } if parent == AtomId(2))));
+        let retained_total: f64 = mol.atoms.iter().map(|a| a.raw.partial_charge_e).sum();
+        assert!((retained_total - prep.charges().partial_total_e).abs() <= 1e-12);
+
+        // Explicit-H absolute tetrahedral CHFClBr: parity and neighbor order stay attached to
+        // source identities; the adapter neither reorders nor drops atoms.
+        let chiral = v3000_fixture(
+            &[
+                ("C", [0.0, 0.0, 0.0], " CFG=2"),
+                ("F", [0.8, 0.8, 0.8], ""),
+                ("Cl", [1.0, -1.0, -1.0], ""),
+                ("Br", [-1.1, 1.1, -1.1], ""),
+                ("H", [-0.63, -0.63, 0.63], ""),
+            ],
+            &[(1, 1, 2), (1, 1, 3), (1, 1, 4), (1, 1, 5)],
+            true,
+        );
+        let prep = prepare_sdf_ligand(
+            chiral.as_bytes(),
+            SdfVersion::V3000,
+            NativeLigandOptions {
+                profile: NativeProfile::Vina,
+                hydrogen_addition: HydrogenAddition::ExplicitOnly,
+            },
+        )
+        .unwrap();
+        let mol = adapt_vina_ligand(&prep).unwrap();
+        assert_eq!(prep.stereo().tetrahedral_centers.len(), 1);
+        let center = &prep.stereo().tetrahedral_centers[0];
+        assert_eq!(center.parity, crate::stereo::ChiralParity::Ccw);
+        assert_eq!(center.neighbors, vec![1, 2, 3, 4]);
+        let ids = prep.stereo_atom_ids();
+        assert_eq!(ids[center.center_atom], NativeAtomId::Source(AtomId(1)));
+        assert_eq!(
+            center.neighbors.iter().map(|&n| ids[n]).collect::<Vec<_>>(),
+            (2..=5)
+                .map(|n| NativeAtomId::Source(AtomId(n)))
+                .collect::<Vec<_>>()
+        );
+        // Stereo covers the full source graph; the united-atom H is merged out of the molecule.
+        assert_eq!(ids.len(), 5);
+        assert_eq!(
+            mol.atoms.iter().map(|a| a.raw.id).collect::<Vec<_>>(),
+            vec![
+                NativeAtomId::Source(AtomId(1)),
+                NativeAtomId::Source(AtomId(2)),
+                NativeAtomId::Source(AtomId(3)),
+                NativeAtomId::Source(AtomId(4)),
+            ]
+        );
+        assert_eq!(prep.hydrogens().len(), 1);
+        assert_eq!(prep.hydrogens()[0].prepared_index, None);
+        assert_eq!(prep.hydrogens()[0].parent, AtomId(1));
+    }
 }

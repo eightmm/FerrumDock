@@ -98,6 +98,13 @@ intermediate PDBQT records or computing an artificial PDBQT digest.
   `fdmol-v1`) so `provenance.input_sha256` is unambiguously the raw SDF byte
   digest (`state.provenance.source_sha256`) rather than a PDBQT file digest;
   `reported_torsdof` stays `None` because SDF carries no PDBQT `TORSDOF` record.
+- Direct regressions through the public adapter cover heavy-only
+  `CompleteValence` (generated polar H `GeneratedHydrogen{parent, ordinal}`
+  with 1-based ordinals, exact FP64 coordinate/charge versus
+  `HydrogenProvenance`, seven merged nonpolar rows with `prepared_index == None`
+  and conserved partial-charge total), a formal +1 ammonium and an explicit-H
+  absolute tetrahedral center whose stereo indices resolve to source ids.
+  Native-vs-exported tolerance is checked only for the pinned Vina butanol case.
 - Scope boundary: the C1 `fd_chem::native_preparation` (`NativeAtomRecord`)
   prototype remains unchanged for `score-complex --native` replay,
   `fd_chem::native_ligand::export` remains unchanged, and no CLI flags are
