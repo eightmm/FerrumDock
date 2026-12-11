@@ -3079,18 +3079,7 @@ fn canonical_screen_rejects_unsupported_requests_before_any_work() {
                 "cuda",
             ],
         ),
-        (
-            "resume",
-            &[
-                "--parquet-dir",
-                "P",
-                "--result-schema",
-                "v1",
-                "--refine-direct",
-                "rescore",
-                "--resume",
-            ],
-        ),
+        ("preview-resume", &["--parquet-dir", "P", "--resume"]),
         (
             "shards",
             &[
