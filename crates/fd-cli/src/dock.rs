@@ -3502,6 +3502,11 @@ fn max_tasks_for_device_budget(
     Ok(cap)
 }
 
+enum ParquetSources {
+    Preview([Vec<u8>; 2]),
+    Canonical([crate::result_dataset::VerifiedInput; 2]),
+}
+
 /// Everything one docking task needs before a receptor grid exists.
 pub(crate) struct PreparedDock {
     pub(crate) cfg: DockArgs,
@@ -3509,7 +3514,7 @@ pub(crate) struct PreparedDock {
     ligand: PreparedMolecule,
     receptor_bytes: Vec<u8>,
     ligand_bytes: Vec<u8>,
-    parquet_sources: Option<[Vec<u8>; 2]>,
+    parquet_sources: Option<ParquetSources>,
     /// Canonical multi-seed capture: the finalized run record is kept in memory
     /// instead of publishing a per-seed dataset.
     manifest_capture: Option<std::sync::Mutex<Option<RunManifestInput>>>,
@@ -3800,7 +3805,14 @@ impl PreparedDock {
                     cfg.num_modes,
                     cfg.opt_ins.ferrum_refine.is_some(),
                 )?;
-                Some([receptor.pdbqt_bytes, ligand.pdbqt_bytes])
+                Some(if cfg.opt_ins.canonical_results {
+                    ParquetSources::Canonical([
+                        crate::result_dataset::VerifiedInput::from_snapshot(&receptor),
+                        crate::result_dataset::VerifiedInput::from_snapshot(&ligand),
+                    ])
+                } else {
+                    ParquetSources::Preview([receptor.pdbqt_bytes, ligand.pdbqt_bytes])
+                })
             }
             None => None,
         };
@@ -4008,26 +4020,33 @@ impl PreparedDock {
             *capture.lock().unwrap_or_else(|e| e.into_inner()) = Some(run.clone());
             return Ok(());
         }
-        if let (Some(path), Some([rec, lig])) =
-            (&self.cfg.opt_ins.parquet_dir, &self.parquet_sources)
+        if let (Some(path), Some(sources)) = (&self.cfg.opt_ins.parquet_dir, &self.parquet_sources)
         {
-            let published = if self.cfg.opt_ins.canonical_results {
-                crate::result_dataset::write_canonical_dock(
-                    path,
-                    run,
-                    profile_for(self.cfg.scoring.profile()).tag(),
-                    (&self.receptor, &self.receptor_bytes),
-                    (&self.ligand, &self.ligand_bytes),
-                )
-            } else {
-                crate::result_dataset::write_dataset(
-                    path,
-                    run,
-                    &text,
-                    (&self.receptor, &self.receptor_bytes, rec),
-                    (&self.ligand, &self.ligand_bytes, lig),
-                    searched,
-                )
+            let published = match (self.cfg.opt_ins.canonical_results, sources) {
+                (true, ParquetSources::Canonical([rec, lig])) => {
+                    crate::result_dataset::write_canonical_dock(
+                        path,
+                        run,
+                        profile_for(self.cfg.scoring.profile()).tag(),
+                        (&self.receptor, &self.receptor_bytes, rec),
+                        (&self.ligand, &self.ligand_bytes, lig),
+                    )
+                }
+                (false, ParquetSources::Preview([rec, lig])) => {
+                    crate::result_dataset::write_dataset(
+                        path,
+                        run,
+                        &text,
+                        (&self.receptor, &self.receptor_bytes, rec),
+                        (&self.ligand, &self.ligand_bytes, lig),
+                        searched,
+                    )
+                }
+                _ => {
+                    return Err(exec_err(
+                        "Parquet source state does not match --result-schema",
+                    ))
+                }
             };
             published.map_err(|error| {
                 exec_err(format!(
@@ -8044,14 +8063,23 @@ fn run_multiseed_dock(
         }
         let request_inputs = prepared_seeds[0].canonical_request_inputs(refine_direct);
         let dataset = prepared_seeds[0].parquet_dataset_path();
+        let Some(ParquetSources::Canonical([rec_verified, lig_verified])) =
+            &prepared_seeds[0].parquet_sources
+        else {
+            return Err(exec_err(
+                "Parquet source state does not match --result-schema",
+            ));
+        };
         let rec_lig = (
             (
                 &prepared_seeds[0].receptor,
                 &prepared_seeds[0].receptor_bytes[..],
+                rec_verified,
             ),
             (
                 &prepared_seeds[0].ligand,
                 &prepared_seeds[0].ligand_bytes[..],
+                lig_verified,
             ),
         );
         crate::result_dataset::write_canonical_multiseed(

@@ -372,6 +372,8 @@ struct ScreenArgs {
     out_dir: String,
     parquet_dir: Option<PathBuf>,
     parquet_preview: Option<parquet::Shared>,
+    /// `--result-schema v1`: canonical `fd-result-v1` instead of the preview.
+    canonical_results: bool,
     ferrum_s0_rescore: bool,
     preset: Option<&'static str>,
     backend: BackendKind,
@@ -484,6 +486,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--shard-count",
         "--out-dir",
         "--parquet-dir",
+        "--result-schema",
         "--preset",
         "--policy-preset",
         "--backend",
@@ -781,6 +784,33 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         }
         result_dataset::check_destination(path, Path::new(&out_dir)).map_err(usage_err)?;
     }
+    let canonical_results = match values.get("--result-schema").map(String::as_str) {
+        None => false,
+        Some(schema @ ("preview" | "v1")) => {
+            if parquet_dir.is_none() {
+                return Err(usage_err("--result-schema requires --parquet-dir"));
+            }
+            // Only the fresh CPU independent-MC hard-grid path is canonical so far.
+            // Canonical rows come from the strict hard-reference finalizer, so
+            // only `--refine-direct rescore` is qualified in this slice.
+            if schema == "v1"
+                && (refine_direct != RefineDirectMode::Rescore
+                    || search_strategy != SearchStrategyKind::Mc
+                    || refine_selection.is_some()
+                    || values.contains_key("--refine-scoring"))
+            {
+                return Err(usage_err(
+                    "screen --result-schema v1 supports only independent MC search (--search-strategy mc) with --refine-direct rescore and no --refine-scoring or --refine-top-k",
+                ));
+            }
+            schema == "v1"
+        }
+        Some(other) => {
+            return Err(usage_err(format!(
+                "unsupported --result-schema '{other}'; choose preview or v1"
+            )))
+        }
+    };
     let ferrum_s0_rescore = match values.get("--refine-scoring").map(String::as_str) {
         None => false,
         Some("ferrum-s0")
@@ -798,6 +828,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         out_dir,
         parquet_dir,
         parquet_preview: None,
+        canonical_results,
         ferrum_s0_rescore,
         preset,
         backend,
@@ -1054,6 +1085,7 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             opt_ins: SearchOptIns {
                 device_diversity: cfg.device_diversity,
                 parquet_dir: cfg.parquet_dir.clone(),
+                canonical_results: cfg.canonical_results,
                 ..SearchOptIns::default()
             },
         };
@@ -3923,7 +3955,13 @@ fn recovered_result(failed: usize, total: usize) -> Result<(), (u8, String)> {
     Ok(())
 }
 
-fn parquet_preflight(tasks: &[TaskDef], mixed: bool) -> Result<(), (u8, String)> {
+/// Admit the batch against the shared Parquet caps. Returns the digest of each
+/// input's prepared files and the identity of each box file, `None` for one
+/// that did not load (its task terminates as a preparation failure).
+fn parquet_preflight(
+    tasks: &[TaskDef],
+    mixed: bool,
+) -> Result<result_dataset::screen::Admitted, (u8, String)> {
     if tasks.len() > parquet::MAX_TASKS {
         return Err(usage_err(format!(
             "screen --parquet-dir supports at most {} tasks",
@@ -3931,10 +3969,16 @@ fn parquet_preflight(tasks: &[TaskDef], mixed: bool) -> Result<(), (u8, String)>
         )));
     }
 
-    let mut inputs = BTreeMap::new();
+    let mut inputs: BTreeMap<&String, Option<parquet::InputSize>> = BTreeMap::new();
     let mut capacity = parquet::Capacity::default();
+    let mut boxes: BTreeMap<String, Option<String>> = BTreeMap::new();
     for task in tasks {
         let dock = &task.dock;
+        if let BoxSpec::JsonFile(path) = &dock.box_spec {
+            boxes
+                .entry(path.clone())
+                .or_insert_with(|| result_dataset::screen::json_box_identity(path));
+        }
         for path in [&dock.receptor_path, &dock.ligand_path] {
             inputs.entry(path).or_insert_with(|| {
                 // The usual screen preparation reports unreadable or invalid
@@ -3953,7 +3997,80 @@ fn parquet_preflight(tasks: &[TaskDef], mixed: bool) -> Result<(), (u8, String)>
                 .map_err(|err| usage_err(format!("task '{}': {err}", task.id)))?;
         }
     }
-    Ok(())
+    Ok(result_dataset::screen::Admitted {
+        prepared: inputs
+            .into_iter()
+            .map(|(path, size)| (path.clone(), size.map(|size| size.digest().to_owned())))
+            .collect(),
+        boxes,
+    })
+}
+
+/// Terminal facts of every manifest task, in manifest order, for the canonical
+/// writer. Completed tasks and `no_valid_pose` runs are matched with the run
+/// record captured at their finalization.
+fn canonical_terminals<'a>(
+    cfg: &ScreenArgs,
+    tasks: &'a [TaskDef],
+    records: &'a [TaskRecord],
+) -> Result<Vec<result_dataset::screen::Terminal<'a>>, Box<dyn std::error::Error>> {
+    if tasks.len() != records.len() {
+        return Err("screen terminal records do not cover the manifest".into());
+    }
+    let budget = |value: BudgetValue| match value {
+        BudgetValue::Auto => "auto".to_owned(),
+        BudgetValue::Explicit(n) => n.to_string(),
+    };
+    let mut terminals = Vec::with_capacity(tasks.len());
+    for (task, record) in tasks.iter().zip(records) {
+        if task.id != record.id {
+            return Err("screen terminal record does not match its manifest task".into());
+        }
+        let dock = &task.dock;
+        let mut policy = BTreeMap::new();
+        for (key, value) in [
+            ("backend", dock.backend.as_str().to_owned()),
+            ("scoring_profile", dock.scoring.as_str().to_owned()),
+            ("optimizer", cfg.requested_optimizer().to_owned()),
+            (
+                "search_strategy",
+                dock.search_strategy.strategy_id_str().to_owned(),
+            ),
+            ("refine_direct", cfg.refine_direct.as_str().to_owned()),
+            ("rmsd_metric", dock.rmsd_metric.as_str().to_owned()),
+            ("spacing_angstrom", dock.spacing.to_string()),
+            ("num_modes", dock.num_modes.to_string()),
+            ("chains_requested", dock.exhaustiveness.to_string()),
+            ("mc_steps", budget(dock.mc_steps)),
+            ("local_evals", budget(dock.local_evals)),
+        ] {
+            policy.insert(key.to_owned(), value);
+        }
+        terminals.push(result_dataset::screen::Terminal {
+            id: &task.id,
+            ordinal: task.ordinal,
+            completed: record.status == "completed",
+            cancelled: record.status == "cancelled",
+            kind: record.failure_kind,
+            search_evaluations: record.total_evaluations,
+            direct_evaluations: record.direct_refine_evaluations,
+            evaluations_complete: record.evaluations_complete,
+            receptor_path: &dock.receptor_path,
+            ligand_path: &dock.ligand_path,
+            requested_box: match &dock.box_spec {
+                BoxSpec::JsonFile(path) => result_dataset::screen::RequestedBox::Json(path),
+                BoxSpec::Explicit { center, size } => {
+                    result_dataset::screen::RequestedBox::Explicit([
+                        center.x, center.y, center.z, size.x, size.y, size.z,
+                    ])
+                }
+            },
+            seed: dock.seed,
+            requested_modes: dock.num_modes,
+            policy,
+        });
+    }
+    Ok(terminals)
 }
 
 fn publish_parquet(
@@ -3967,6 +4084,10 @@ fn publish_parquet(
         .ok_or("screen Parquet collector still has active writers")?
         .into_inner()
         .map_err(|_| "screen Parquet collector failed")?;
+    if preview.is_canonical() {
+        let terminals = canonical_terminals(cfg, tasks, records)?;
+        return preview.publish_canonical(&terminals);
+    }
     for (task, record) in tasks.iter().zip(records) {
         if task.id != record.id {
             return Err("screen terminal record does not match its manifest task".into());
@@ -4026,9 +4147,15 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let mut tasks = parse_manifest(&text, &base, &cfg)?;
     if let Some(path) = &cfg.parquet_dir {
-        parquet_preflight(&tasks, cfg.ferrum_s0_rescore)?;
-        cfg.parquet_preview =
-            Some(parquet::Preview::new(path.clone(), cfg.ferrum_s0_rescore).map_err(exec_err)?);
+        let admitted = parquet_preflight(&tasks, cfg.ferrum_s0_rescore)?;
+        cfg.parquet_preview = Some(
+            if cfg.canonical_results {
+                parquet::Preview::new_canonical(path.clone(), admitted)
+            } else {
+                parquet::Preview::new(path.clone(), cfg.ferrum_s0_rescore)
+            }
+            .map_err(exec_err)?,
+        );
     }
     let available_cores = std::thread::available_parallelism().map_or(1, usize::from);
     cfg.configure_output_worker(tasks.len(), available_cores);
