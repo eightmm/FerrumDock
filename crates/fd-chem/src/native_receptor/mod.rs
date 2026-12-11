@@ -14,7 +14,7 @@ pub const OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM: f64 = 8.0;
 
 use crate::gateway::PdbModelSelection;
 use crate::native_ligand::NativeProfile;
-use crate::{HydrogenPolicy, PreparedMolecule, XsAtomType};
+use crate::{Element, HydrogenPolicy, PreparedMolecule, XsAtomType};
 use fd_scoring::{ScoringProfileId, SearchBox};
 use std::fmt;
 
@@ -65,6 +65,43 @@ pub enum TerminiPolicy {
     NeutralN,
 }
 
+/// Explicit opt-in for fixed, bond-free divalent ions kept from source PDB
+/// `HETATM` records (`ZincPdbHetatm`: Zn only; `DivalentPdbHetatm`: Zn, Mg,
+/// Ca, Mn). Every other `HETATM` still fails closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FixedIonPolicy {
+    #[default]
+    None,
+    ZincPdbHetatm,
+    DivalentPdbHetatm,
+}
+
+impl FixedIonPolicy {
+    pub const fn policy_id(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::ZincPdbHetatm => Some("zn-pdb-hetatm-v1"),
+            Self::DivalentPdbHetatm => Some("divalent-pdb-hetatm-v1"),
+        }
+    }
+
+    pub(crate) const fn option_token(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::ZincPdbHetatm => Some(export::FIXED_ION_OPTION_TOKEN),
+            Self::DivalentPdbHetatm => Some(export::FIXED_DIVALENT_ION_OPTION_TOKEN),
+        }
+    }
+
+    pub(crate) const fn description(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::ZincPdbHetatm => Some("fixed PDB zinc"),
+            Self::DivalentPdbHetatm => Some("fixed PDB divalent ions"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct NativeReceptorOptions {
     pub model: PdbModelSelection,
@@ -80,6 +117,7 @@ pub struct NativeReceptorOptions {
     /// Opt-in: omit standard residues missing heavy atoms only when every
     /// present atom is farther than 8 A from this box; otherwise fail closed.
     pub omit_incomplete_outside_box: Option<SearchBox>,
+    pub fixed_ions: FixedIonPolicy,
 }
 
 impl Default for NativeReceptorOptions {
@@ -96,6 +134,7 @@ impl Default for NativeReceptorOptions {
             hydrogen_policy: HydrogenPolicy::UnitedNonpolarPolarRetained,
             molecule_id: None,
             omit_incomplete_outside_box: None,
+            fixed_ions: FixedIonPolicy::None,
         }
     }
 }
@@ -125,6 +164,24 @@ pub struct InferredDisulfide {
     pub sg_distance_angstrom: f64,
 }
 
+/// One admitted fixed ion: the source record identity and where it landed in
+/// the prepared artifact (`output_serial` is the 1-based PDBQT/fdmol serial).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FixedIonSite {
+    pub source_serial: i64,
+    pub source_line: usize,
+    pub model: Option<i64>,
+    pub chain: char,
+    pub residue_name: String,
+    pub residue_seq: i32,
+    pub insertion_code: Option<char>,
+    pub atom_name: String,
+    pub element: Element,
+    pub formal_charge: i8,
+    pub position_angstrom: fd_core::Vec3,
+    pub output_serial: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct PreparedReceptor {
     pub prepared: PreparedMolecule,
@@ -147,6 +204,8 @@ pub struct PreparedReceptor {
     pub c_termini_count: usize,
     pub nonpolar_h_merged_count: usize,
     pub nonpolar_h_transferred_charge_e: f64,
+    /// Empty unless an explicit [`FixedIonPolicy`] opt-in retained source ions.
+    pub fixed_ions: Vec<FixedIonSite>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,10 +235,31 @@ impl fmt::Display for NativeReceptorError {
 
 impl std::error::Error for NativeReceptorError {}
 
+fn check_fixed_ion_options(options: &NativeReceptorOptions) -> Result<(), NativeReceptorError> {
+    let Some(label) = options.fixed_ions.description() else {
+        return Ok(());
+    };
+    if options.hetero != HeteroPolicy::Reject {
+        return Err(NativeReceptorError::Policy(format!(
+            "{label} is incompatible with --drop-hetero"
+        )));
+    }
+    if !matches!(
+        options.profile,
+        NativeProfile::Vina | NativeProfile::Vinardo
+    ) {
+        return Err(NativeReceptorError::Policy(format!(
+            "{label} supports only the generic vina and vinardo scoring profiles"
+        )));
+    }
+    Ok(())
+}
+
 pub fn prepare_pdb_receptor(
     bytes: &[u8],
     options: &NativeReceptorOptions,
 ) -> Result<PreparedReceptor, NativeReceptorError> {
+    check_fixed_ion_options(options)?;
     let graph = source::parse_and_build_pdb(bytes, options)?;
     finalize_receptor(graph, "pdb", options)
 }
@@ -188,6 +268,12 @@ pub fn prepare_mmcif_receptor(
     bytes: &[u8],
     options: &NativeReceptorOptions,
 ) -> Result<PreparedReceptor, NativeReceptorError> {
+    check_fixed_ion_options(options)?;
+    if let Some(label) = options.fixed_ions.description() {
+        return Err(NativeReceptorError::Policy(format!(
+            "{label} requires a PDB source; mmCIF struct_conn is not handled"
+        )));
+    }
     let graph = source::parse_and_build_mmcif(bytes, options)?;
     finalize_receptor(graph, "mmcif", options)
 }
@@ -198,6 +284,7 @@ fn finalize_receptor(
     options: &NativeReceptorOptions,
 ) -> Result<PreparedReceptor, NativeReceptorError> {
     let typed = charges::assign_charges_and_types(graph, options.profile, options.hydrogen_policy)?;
+    let has_fixed_ions = typed.graph.atoms.iter().any(|a| a.ion_source.is_some());
     let short = &typed.graph.source_sha256[..12.min(typed.graph.source_sha256.len())];
     let molecule_id = options
         .molecule_id
@@ -234,6 +321,10 @@ fn finalize_receptor(
             b.center.x, b.center.y, b.center.z, b.size.x, b.size.y, b.size.z,
             OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM
         ));
+    }
+    if let (Some(token), true) = (options.fixed_ions.option_token(), has_fixed_ions) {
+        prep_opts.push(' ');
+        prep_opts.push_str(token);
     }
     export::serialize_and_validate(typed, &molecule_id, &prep_opts, options.hydrogen_policy)
 }

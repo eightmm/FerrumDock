@@ -403,3 +403,489 @@ fn omit_incomplete_outside_box_requires_distance_beyond_shell() {
         .join("receptor.pdbqt")
         .exists());
 }
+
+const ZN_SITE: &str =
+    "HETATM   13 ZN    ZN A 101       3.000   6.000   2.000  1.00 20.00          ZN2+\n";
+
+const MIXED_DIVALENT_SITES: &str = "\
+HETATM   13 ZN    ZN A 101       3.000   6.000   2.000  1.00 20.00          ZN2+
+HETATM   14 MG    MG A 102       6.000   6.000   2.000  1.00 20.00          MG2+
+HETATM   15 CA    CA A 103       3.000   6.000   5.000  1.00 20.00          CA2+
+HETATM   16 MN    MN A 104       6.000   6.000   5.000  1.00 20.00          MN2+
+";
+
+fn with_sites(sites: &str) -> String {
+    MINI_RECEPTOR_PDB.replace("TER\nEND\n", &format!("TER\n{sites}END\n"))
+}
+
+fn field(report: &str, key: &str) -> f64 {
+    report
+        .lines()
+        .find_map(|l| l.trim().strip_prefix(&format!("{key} = ")))
+        .unwrap_or_else(|| panic!("{key} missing in {report}"))
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn fixed_ion_policies_cli_prepare_score_and_dock_while_closing_ad4_and_ferrum() {
+    let scratch = Scratch::new("fixed-ions-e2e");
+    let zn_pdb = scratch.path("zn.pdb");
+    let mixed_pdb = scratch.path("mixed.pdb");
+    let plain_pdb = scratch.path("plain.pdb");
+    fs::write(&zn_pdb, with_sites(ZN_SITE)).unwrap();
+    fs::write(&mixed_pdb, with_sites(MIXED_DIVALENT_SITES)).unwrap();
+    fs::write(&plain_pdb, MINI_RECEPTOR_PDB).unwrap();
+
+    // Strict default rejects Zn and mixed divalent HETATM; --allow-fixed-zinc rejects MG/CA/MN.
+    for (tag, pdb, extra) in [
+        ("strict_zn", &zn_pdb, &[][..]),
+        ("strict_mix", &mixed_pdb, &[][..]),
+        ("zn_on_mix", &mixed_pdb, &["--allow-fixed-zinc"][..]),
+    ] {
+        let out = scratch.path(tag);
+        let res = prepare(pdb, &out, extra);
+        assert!(!res.status.success(), "{tag}");
+        assert!(
+            stderr(&res).contains("unsupported HETATM"),
+            "{tag}: {}",
+            stderr(&res)
+        );
+        assert!(!Path::new(&out).join("receptor.pdbqt").exists());
+    }
+
+    let (zn_dir, div_dir, plain_dir) = (
+        scratch.path("zn"),
+        scratch.path("divalent"),
+        scratch.path("plain"),
+    );
+    assert_ok(&prepare(&zn_pdb, &zn_dir, &["--allow-fixed-zinc"]));
+    assert_ok(&prepare(
+        &mixed_pdb,
+        &div_dir,
+        &["--allow-fixed-divalent-ions"],
+    ));
+    assert_ok(&prepare(&plain_pdb, &plain_dir, &[]));
+
+    let zn_report = fs::read_to_string(Path::new(&zn_dir).join("preparation.json")).unwrap();
+    for needle in [
+        "\"fixed_ion_policy\": \"zn-pdb-hetatm-v1\"",
+        "\"charge_domain\": \"native-gasteiger12-fixed-formal-ion-v1\"",
+        "\"ad4_compatible\": false",
+        "\"fixed_ion_count\": 1",
+        "\"source_serial\": 13",
+        "\"source_line\": 14",
+        "\"output_serial\": 18",
+        "\"formal_charge_sum\": 2",
+        "fixed-ions=zn-pdb-hetatm-v1",
+    ] {
+        assert!(zn_report.contains(needle), "{needle}\n{zn_report}");
+    }
+    let div_report = fs::read_to_string(Path::new(&div_dir).join("preparation.json")).unwrap();
+    for needle in [
+        "\"fixed_ion_policy\": \"divalent-pdb-hetatm-v1\"",
+        "\"fixed_ion_count\": 4",
+        "\"formal_charge_sum\": 8",
+        "fixed-ions=divalent-pdb-hetatm-v1",
+        "\"element\": \"Zn\"",
+        "\"element\": \"Mg\"",
+        "\"element\": \"Ca\"",
+        "\"element\": \"Mn\"",
+    ] {
+        assert!(div_report.contains(needle), "{needle}\n{div_report}");
+    }
+    let div_pdbqt = fs::read_to_string(Path::new(&div_dir).join("receptor.pdbqt")).unwrap();
+    for line in [
+        "HETATM   18 ZN    ZN A 101       3.000   6.000   2.000  1.00  0.00    +2.000 Zn",
+        "HETATM   19 MG    MG A 102       6.000   6.000   2.000  1.00  0.00    +2.000 Mg",
+        "HETATM   20 CA    CA A 103       3.000   6.000   5.000  1.00  0.00    +2.000 Ca",
+        "HETATM   21 MN    MN A 104       6.000   6.000   5.000  1.00  0.00    +2.000 Mn",
+    ] {
+        assert!(div_pdbqt.contains(line), "{line}\n{div_pdbqt}");
+    }
+
+    // Requested policy is recorded on Zn-only under divalent; ion-free opt-ins match plain bytes.
+    let zn_under_div = scratch.path("zn_under_div");
+    assert_ok(&prepare(
+        &zn_pdb,
+        &zn_under_div,
+        &["--allow-fixed-divalent-ions"],
+    ));
+    assert!(
+        fs::read_to_string(Path::new(&zn_under_div).join("preparation.json"))
+            .unwrap()
+            .contains("\"fixed_ion_policy\": \"divalent-pdb-hetatm-v1\"")
+    );
+    for (tag, flag) in [
+        ("no_ion_zn", "--allow-fixed-zinc"),
+        ("no_ion_div", "--allow-fixed-divalent-ions"),
+    ] {
+        let dir = scratch.path(tag);
+        assert_ok(&prepare(&plain_pdb, &dir, &[flag]));
+        for name in ["receptor.pdbqt", "receptor.fdmol", "preparation.json"] {
+            assert_eq!(
+                fs::read(Path::new(&dir).join(name)).unwrap(),
+                fs::read(Path::new(&plain_dir).join(name)).unwrap(),
+                "{tag}/{name}"
+            );
+        }
+    }
+
+    let (zn_fdmol, div_fdmol, plain_fdmol) = (
+        format!("{zn_dir}/receptor.fdmol"),
+        format!("{div_dir}/receptor.fdmol"),
+        format!("{plain_dir}/receptor.fdmol"),
+    );
+    assert_ok(&bin(&["inspect-prepared", &zn_fdmol]));
+    assert_ok(&bin(&["inspect-prepared", &div_fdmol]));
+
+    let (lig_dir, lig_ad4_dir) = (scratch.path("lig"), scratch.path("lig_ad4"));
+    assert_ok(&bin(&[
+        "prepare-ligand-native",
+        "--smiles",
+        "OCCO",
+        "--out-dir",
+        &lig_dir,
+        "--seed",
+        "1",
+    ]));
+    assert_ok(&bin(&[
+        "prepare-ligand-native",
+        "--smiles",
+        "OCCO",
+        "--scoring",
+        "ad4",
+        "--out-dir",
+        &lig_ad4_dir,
+        "--seed",
+        "1",
+    ]));
+    let (lig, lig_ad4) = (
+        format!("{lig_dir}/ligand.fdmol"),
+        format!("{lig_ad4_dir}/ligand.fdmol"),
+    );
+
+    for scoring in ["vina", "vinardo"] {
+        for mode in ["direct", "grid"] {
+            let score = |rec: &str| {
+                let out = bin(&[
+                    "score-complex",
+                    "--receptor",
+                    rec,
+                    "--ligand",
+                    &lig,
+                    "--scoring",
+                    scoring,
+                    "--mode",
+                    mode,
+                ]);
+                assert_ok(&out);
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            let (s_plain, s_zn, s_div) = (score(&plain_fdmol), score(&zn_fdmol), score(&div_fdmol));
+            assert_eq!(
+                field(&s_zn, "receptor_xs_sites"),
+                field(&s_plain, "receptor_xs_sites") + 1.0
+            );
+            assert_eq!(
+                field(&s_div, "receptor_xs_sites"),
+                field(&s_plain, "receptor_xs_sites") + 4.0
+            );
+            assert!(
+                (field(&s_zn, "intermolecular") - field(&s_plain, "intermolecular")).abs() > 1e-9
+            );
+        }
+    }
+
+    // Tiny CPU dock succeeds on the fixed-ion receptor.
+    let box_json = scratch.path("box.json");
+    fs::write(
+        &box_json,
+        "{\"center\": [2.0, 2.0, 5.0], \"size\": [16.0, 16.0, 16.0]}\n",
+    )
+    .unwrap();
+    let dock_dir = scratch.path("dock");
+    assert_ok(&bin(&[
+        "dock",
+        "--receptor",
+        &zn_fdmol,
+        "--ligand",
+        &lig,
+        "--box-json",
+        &box_json,
+        "--out-dir",
+        &dock_dir,
+        "--backend",
+        "cpu",
+        "--exhaustiveness",
+        "2",
+        "--mc-steps",
+        "4",
+        "--local-evals",
+        "16",
+        "--seed",
+        "1",
+    ]));
+    assert!(
+        fs::metadata(Path::new(&dock_dir).join("poses.pdbqt"))
+            .unwrap()
+            .len()
+            > 0
+    );
+
+    // Reloaded fixed-ion receptors fail closed for AD4 and FerrumScore; plain native and pinned
+    // external metal fixtures (3ptb Ca, mini_receptor Zn) keep AD4 open.
+    for rec in [&zn_fdmol, &div_fdmol] {
+        let ad4 = bin(&[
+            "score-complex",
+            "--receptor",
+            rec,
+            "--ligand",
+            &lig_ad4,
+            "--scoring",
+            "ad4",
+        ]);
+        assert!(!ad4.status.success());
+        assert!(stderr(&ad4).contains("fixed-ion"), "{}", stderr(&ad4));
+        let ferrum = bin(&[
+            "score-complex",
+            "--receptor",
+            rec,
+            "--ligand",
+            &lig,
+            "--scoring",
+            "ferrum-s0",
+        ]);
+        assert!(!ferrum.status.success());
+    }
+    assert_ok(&bin(&[
+        "score-complex",
+        "--receptor",
+        &plain_fdmol,
+        "--ligand",
+        &lig_ad4,
+        "--scoring",
+        "ad4",
+    ]));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let lig_3ptb = root.join("fixtures/pdb_complexes/3ptb/ligand.fdmol");
+    for rec_rel in [
+        "fixtures/pdb_complexes/3ptb/receptor.fdmol",
+        "fixtures/mini_receptor.fdmol",
+    ] {
+        assert_ok(&bin(&[
+            "score-complex",
+            "--receptor",
+            root.join(rec_rel).to_str().unwrap(),
+            "--ligand",
+            lig_3ptb.to_str().unwrap(),
+            "--scoring",
+            "ad4",
+        ]));
+    }
+}
+
+#[test]
+fn fixed_ion_cli_conflicts_bad_records_and_composable_receptor_policies() {
+    let scratch = Scratch::new("fixed-ions-guards");
+    let zn_pdb = scratch.path("zn.pdb");
+    let mixed_pdb = scratch.path("mixed.pdb");
+    let mmcif = scratch.path("x.cif");
+    fs::write(&zn_pdb, with_sites(ZN_SITE)).unwrap();
+    fs::write(&mixed_pdb, with_sites(MIXED_DIVALENT_SITES)).unwrap();
+    fs::write(&mmcif, "data_x\n").unwrap();
+
+    // Charge mismatch (MG1+), unsupported species (FE2+), and exact 8.3 coordinate
+    // co-location (ion-ion and ion-polymer incl signed zero) fail closed with no partial output.
+    for (tag, site, expect) in [
+        (
+            "bad_charge",
+            "HETATM   13 MG    MG A 102       6.000   6.000   2.000  1.00 20.00          MG1+\n",
+            "2+ formal charge",
+        ),
+        (
+            "fe_closed",
+            "HETATM   13 FE    FE A 105       6.000   6.000   2.000  1.00 20.00          FE2+\n",
+            "unsupported HETATM FE",
+        ),
+        (
+            "ion_ion_colocated",
+            "HETATM   13 ZN    ZN A 101      3.0001  -0.000   2.000  1.00 20.00          ZN2+\n\
+             HETATM   14 MG    MG A 102      3.0004   0.000   2.000  1.00 20.00          MG2+\n",
+            "shares exact 8.3 PDBQT coordinate (3.000, 0.000, 2.000)",
+        ),
+        (
+            "ion_polymer_colocated",
+            "HETATM   13 ZN    ZN A 101     -0.0004   1.400  -0.000  1.00 20.00          ZN2+\n",
+            "shares exact 8.3 PDBQT coordinate (0.000, 1.400, 0.000)",
+        ),
+    ] {
+        let pdb = scratch.path(&format!("{tag}.pdb"));
+        let out = scratch.path(&format!("{tag}_out"));
+        fs::write(&pdb, with_sites(site)).unwrap();
+        let res = prepare(&pdb, &out, &["--allow-fixed-divalent-ions"]);
+        assert!(!res.status.success(), "{tag}");
+        assert!(stderr(&res).contains(expect), "{tag}: {}", stderr(&res));
+        assert!(!Path::new(&out).join("receptor.pdbqt").exists());
+    }
+
+    // Option conflicts return exit code 2 across both CLI entrypoints.
+    for flag in ["--allow-fixed-zinc", "--allow-fixed-divalent-ions"] {
+        for bad in [
+            vec![
+                "prepare-receptor-native",
+                "--pdb",
+                &mixed_pdb,
+                flag,
+                "--drop-hetero",
+            ],
+            vec!["prepare-receptor-native", "--mmcif", &mmcif, flag],
+            vec![
+                "prepare-receptor-native",
+                "--pdb",
+                &mixed_pdb,
+                flag,
+                "--scoring",
+                "ad4",
+            ],
+            vec![
+                "prepare-complex-native",
+                "--pdb",
+                &mixed_pdb,
+                flag,
+                "--drop-hetero",
+                "--smiles",
+                "OCCO",
+            ],
+            vec![
+                "prepare-complex-native",
+                "--mmcif",
+                &mmcif,
+                flag,
+                "--smiles",
+                "OCCO",
+            ],
+            vec![
+                "prepare-complex-native",
+                "--pdb",
+                &mixed_pdb,
+                flag,
+                "--scoring",
+                "ad4",
+                "--smiles",
+                "OCCO",
+            ],
+        ] {
+            let out = scratch.path("conflict");
+            let mut args = bad;
+            args.extend(["--out-dir", &out]);
+            let r = bin(&args);
+            assert_eq!(r.status.code(), Some(2), "{args:?}: {}", stderr(&r));
+            assert!(!Path::new(&out).join("receptor.pdbqt").exists());
+        }
+    }
+    for cmd in [
+        vec![
+            "prepare-receptor-native",
+            "--pdb",
+            &mixed_pdb,
+            "--allow-fixed-zinc",
+            "--allow-fixed-divalent-ions",
+        ],
+        vec![
+            "prepare-complex-native",
+            "--pdb",
+            &mixed_pdb,
+            "--allow-fixed-zinc",
+            "--allow-fixed-divalent-ions",
+            "--smiles",
+            "OCCO",
+        ],
+    ] {
+        let out = scratch.path("mutex");
+        let mut args = cmd;
+        args.extend(["--out-dir", &out]);
+        assert_eq!(bin(&args).status.code(), Some(2));
+    }
+
+    // prepare-complex-native succeeds for both opt-in policies.
+    for (tag, pdb, flag, policy_id, count) in [
+        ("c_zn", &zn_pdb, "--allow-fixed-zinc", "zn-pdb-hetatm-v1", 1),
+        (
+            "c_div",
+            &mixed_pdb,
+            "--allow-fixed-divalent-ions",
+            "divalent-pdb-hetatm-v1",
+            4,
+        ),
+    ] {
+        let dir = scratch.path(tag);
+        assert_ok(&bin(&[
+            "prepare-complex-native",
+            "--pdb",
+            pdb,
+            flag,
+            "--smiles",
+            "OCCO",
+            "--seed",
+            "1",
+            "--out-dir",
+            &dir,
+        ]));
+        let rep = fs::read_to_string(Path::new(&dir).join("complex-preparation.json")).unwrap();
+        assert!(rep.contains(&format!("\"fixed_ion_policy\": \"{policy_id}\"")));
+        assert!(rep.contains(&format!("\"fixed_ion_count\": {count}")));
+    }
+
+    // Composes cleanly with #207 --omit-incomplete-outside-box and --disulfides infer.
+    let box_json = scratch.path("box.json");
+    fs::write(
+        &box_json,
+        "{\"center\": [3.0, 1.0, 0.0], \"size\": [10.0, 10.0, 10.0]}\n",
+    )
+    .unwrap();
+    let omit_pdb = scratch.path("omit.pdb");
+    fs::write(
+        &omit_pdb,
+        incomplete_far_pdb(60.0)
+            .replace("TER\nEND\n", &format!("TER\n{MIXED_DIVALENT_SITES}END\n")),
+    )
+    .unwrap();
+    let omit_dir = scratch.path("omit_out");
+    assert_ok(&prepare(
+        &omit_pdb,
+        &omit_dir,
+        &[
+            "--allow-fixed-divalent-ions",
+            "--omit-incomplete-outside-box",
+            &box_json,
+        ],
+    ));
+    let omit_rep = fs::read_to_string(format!("{omit_dir}/preparation.json")).unwrap();
+    assert!(
+        omit_rep.contains("\"fixed_ion_count\": 4")
+            && omit_rep.contains("\"omitted_incomplete_residues\": [{")
+    );
+
+    let cys_pdb = scratch.path("cys.pdb");
+    fs::write(
+        &cys_pdb,
+        cys_chain_pdb(&[[1.0, 0.0, 0.0]], 2.05)
+            .replace("END\n", &format!("{MIXED_DIVALENT_SITES}END\n")),
+    )
+    .unwrap();
+    let cys_dir = scratch.path("cys_out");
+    assert_ok(&prepare(
+        &cys_pdb,
+        &cys_dir,
+        &["--allow-fixed-divalent-ions", "--disulfides", "infer"],
+    ));
+    let cys_rep = fs::read_to_string(format!("{cys_dir}/preparation.json")).unwrap();
+    assert!(
+        cys_rep.contains("\"fixed_ion_count\": 4") && cys_rep.contains("\"disulfide_count\": 1")
+    );
+    assert_ok(&bin(&[
+        "inspect-prepared",
+        &format!("{cys_dir}/receptor.fdmol"),
+    ]));
+}

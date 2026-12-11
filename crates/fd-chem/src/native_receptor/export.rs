@@ -2,8 +2,10 @@
 //! strict `fd_chem::prepare_molecule` round-trip validation.
 
 use super::charges::TypedReceptorGraph;
-use super::{NativeReceptorError as Error, PreparedReceptor};
+use super::source::ReceptorAtom;
+use super::{FixedIonSite, NativeReceptorError as Error, PreparedReceptor};
 use crate::{prepare_molecule, sha256_hex, BondOrder, Element, HydrogenPolicy};
+use std::collections::{hash_map::Entry, HashMap};
 use std::fmt::Write as _;
 
 pub const PDBQT_NAME: &str = "receptor.pdbqt";
@@ -12,6 +14,18 @@ pub const PREPARATION_TOOL: &str = "ferrumdock-native";
 pub(crate) const TYPING_POLICY: &str = "vina-xs-bb64e5e-v1";
 pub(crate) const CHARGE_DOMAIN_REMARK: &str =
     "REMARK FerrumDock charge-domain rdkit-gasteiger12-v1";
+/// Polymer Gasteiger-Marsili charges plus explicit source formal charges on
+/// bond-free fixed ions. Not an AD4 charge model.
+pub const FIXED_ION_CHARGE_DOMAIN: &str = "native-gasteiger12-fixed-formal-ion-v1";
+pub(crate) const FIXED_ION_OPTION_TOKEN: &str = "fixed-ions=zn-pdb-hetatm-v1";
+pub(crate) const FIXED_DIVALENT_ION_OPTION_TOKEN: &str = "fixed-ions=divalent-pdb-hetatm-v1";
+
+pub(crate) fn is_fixed_ion_option_token(token: &str) -> bool {
+    matches!(
+        token,
+        FIXED_ION_OPTION_TOKEN | FIXED_DIVALENT_ION_OPTION_TOKEN
+    )
+}
 
 fn format_pdb_atom_name(name: &str, element: Element) -> String {
     let trimmed = name.trim();
@@ -39,6 +53,63 @@ fn coord_field(value: f64, serial: usize) -> Result<String, Error> {
     Ok(formatted)
 }
 
+type CoordKey = [[u8; 8]; 3];
+
+fn canonical_coord_bytes(field: &str) -> [u8; 8] {
+    let bytes: [u8; 8] = field
+        .as_bytes()
+        .try_into()
+        .expect("coord_field validated 8 ASCII bytes");
+    if &bytes == b"  -0.000" {
+        *b"   0.000"
+    } else {
+        bytes
+    }
+}
+
+fn atom_colocation_label(atom: &ReceptorAtom, serial: usize) -> String {
+    let ic = atom.insertion_code.map_or(String::new(), |c| c.to_string());
+    if let Some(src) = &atom.ion_source {
+        format!(
+            "fixed ion {} {}{}{ic} (source line {}, output serial {serial})",
+            atom.residue_name.trim(),
+            atom.chain,
+            atom.residue_seq,
+            src.line,
+        )
+    } else {
+        format!(
+            "atom {} {} {}{}{ic} (output serial {serial})",
+            atom.atom_name.trim(),
+            atom.residue_name.trim(),
+            atom.chain,
+            atom.residue_seq,
+        )
+    }
+}
+
+fn colocated_ion_error(
+    ion: &ReceptorAtom,
+    ion_serial: usize,
+    other: &ReceptorAtom,
+    other_serial: usize,
+    key: &CoordKey,
+) -> Error {
+    fn axis(bytes: &[u8; 8]) -> &str {
+        std::str::from_utf8(bytes)
+            .expect("coord_field validated ASCII")
+            .trim()
+    }
+    Error::Geometry(format!(
+        "{} shares exact 8.3 PDBQT coordinate ({}, {}, {}) with {}",
+        atom_colocation_label(ion, ion_serial),
+        axis(&key[0]),
+        axis(&key[1]),
+        axis(&key[2]),
+        atom_colocation_label(other, other_serial),
+    ))
+}
+
 pub(super) fn serialize_and_validate(
     typed: TypedReceptorGraph,
     molecule_id: &str,
@@ -61,7 +132,43 @@ pub(super) fn serialize_and_validate(
         "REMARK FerrumDock native receptor preparation {molecule_id}"
     )
     .expect("String write");
-    writeln!(pdbqt, "{CHARGE_DOMAIN_REMARK}").expect("String write");
+    let fixed_ions: Vec<FixedIonSite> = typed
+        .graph
+        .atoms
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, atom)| {
+            atom.ion_source.as_ref().map(|src| FixedIonSite {
+                source_serial: src.serial,
+                source_line: src.line,
+                model: src.model,
+                chain: atom.chain,
+                residue_name: atom.residue_name.clone(),
+                residue_seq: atom.residue_seq,
+                insertion_code: atom.insertion_code,
+                atom_name: atom.atom_name.clone(),
+                element: atom.element,
+                formal_charge: atom.formal_charge,
+                position_angstrom: atom.position_angstrom,
+                output_serial: idx + 1,
+            })
+        })
+        .collect();
+    if fixed_ions.is_empty() {
+        writeln!(pdbqt, "{CHARGE_DOMAIN_REMARK}").expect("String write");
+    } else {
+        writeln!(
+            pdbqt,
+            "REMARK FerrumDock charge-domain {FIXED_ION_CHARGE_DOMAIN}"
+        )
+        .expect("String write");
+    }
+
+    let mut seen_coords: HashMap<CoordKey, usize> = if fixed_ions.is_empty() {
+        HashMap::new()
+    } else {
+        HashMap::with_capacity(typed.graph.atoms.len())
+    };
 
     for (idx, atom) in typed.graph.atoms.iter().enumerate() {
         let serial = idx + 1;
@@ -76,6 +183,37 @@ pub(super) fn serialize_and_validate(
         let x = coord_field(atom.position_angstrom.x, serial)?;
         let y = coord_field(atom.position_angstrom.y, serial)?;
         let z = coord_field(atom.position_angstrom.z, serial)?;
+        if !fixed_ions.is_empty() {
+            let key = [
+                canonical_coord_bytes(&x),
+                canonical_coord_bytes(&y),
+                canonical_coord_bytes(&z),
+            ];
+            let is_ion = atom.ion_source.is_some();
+            match seen_coords.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(idx);
+                }
+                Entry::Occupied(slot) => {
+                    let prev_idx = *slot.get();
+                    let prev_atom = &typed.graph.atoms[prev_idx];
+                    if is_ion || prev_atom.ion_source.is_some() {
+                        let (ion_idx, other_idx) = if is_ion {
+                            (idx, prev_idx)
+                        } else {
+                            (prev_idx, idx)
+                        };
+                        return Err(colocated_ion_error(
+                            &typed.graph.atoms[ion_idx],
+                            ion_idx + 1,
+                            &typed.graph.atoms[other_idx],
+                            other_idx + 1,
+                            &key,
+                        ));
+                    }
+                }
+            }
+        }
         if !atom.partial_charge_e.is_finite() {
             return Err(Error::Export(format!("atom {serial}: non-finite charge")));
         }
@@ -87,9 +225,14 @@ pub(super) fn serialize_and_validate(
             )));
         }
         let ad = typed.ad_types[idx].code();
+        let record = if atom.ion_source.is_some() {
+            "HETATM"
+        } else {
+            "ATOM  "
+        };
         writeln!(
             pdbqt,
-            "ATOM  {serial:>5} {name} {resname} {chain}{res:>4}{ic}   {x}{y}{z}  1.00  0.00  {charge:>8} {ad:<2}",
+            "{record}{serial:>5} {name} {resname} {chain}{res:>4}{ic}   {x}{y}{z}  1.00  0.00  {charge:>8} {ad:<2}",
             chain = atom.chain,
             res = atom.residue_seq,
         )
@@ -194,5 +337,6 @@ pub(super) fn serialize_and_validate(
         c_termini_count: typed.graph.c_termini_count,
         nonpolar_h_merged_count: typed.nonpolar_h_merged_count,
         nonpolar_h_transferred_charge_e: typed.nonpolar_h_transferred_charge_e,
+        fixed_ions,
     })
 }

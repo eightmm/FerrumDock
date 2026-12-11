@@ -140,6 +140,132 @@ fn ligand_miss_then_hit_is_byte_identical() {
 }
 
 #[test]
+fn fixed_ion_cache_keys_isolate_policies_and_share_complex_entrypoint() {
+    let s = Scratch::new("fixed-ion-cache");
+    let zn_pdb = s.path("zn.pdb");
+    let mixed_pdb = s.path("mixed.pdb");
+    fs::write(
+        &zn_pdb,
+        MINI_RECEPTOR_PDB.replace(
+            "TER\nEND\n",
+            "TER\nHETATM   13 ZN    ZN A 101       3.000   6.000   2.000  1.00 20.00          ZN2+\nEND\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &mixed_pdb,
+        MINI_RECEPTOR_PDB.replace(
+            "TER\nEND\n",
+            "TER\n\
+HETATM   13 ZN    ZN A 101       3.000   6.000   2.000  1.00 20.00          ZN2+\n\
+HETATM   14 MG    MG A 102       6.000   6.000   2.000  1.00 20.00          MG2+\n\
+HETATM   15 CA    CA A 103       3.000   6.000   5.000  1.00 20.00          CA2+\n\
+HETATM   16 MN    MN A 104       6.000   6.000   5.000  1.00 20.00          MN2+\n\
+END\n",
+        ),
+    )
+    .unwrap();
+    let plain_pdb = setup(&s);
+    let cache = s.path("cache");
+    let run_rec = |pdb: &str, extra: &[&str], out: &str| {
+        let mut args = vec![
+            "prepare-receptor-native",
+            "--pdb",
+            pdb,
+            "--out-dir",
+            out,
+            "--cache-dir",
+            &cache,
+        ];
+        args.extend_from_slice(extra);
+        bin(&args)
+    };
+
+    // Identical Zn-only PDB gets distinct cache keys and policy metadata per policy;
+    // strict default fails closed without hitting or polluting cache entries.
+    let zn_old = ok(&run_rec(
+        &zn_pdb,
+        &["--allow-fixed-zinc"],
+        &s.path("zn_old"),
+    ));
+    let zn_hit = ok(&run_rec(
+        &zn_pdb,
+        &["--allow-fixed-zinc"],
+        &s.path("zn_old_hit"),
+    ));
+    let zn_div = ok(&run_rec(
+        &zn_pdb,
+        &["--allow-fixed-divalent-ions"],
+        &s.path("zn_div"),
+    ));
+    assert!(zn_old.contains("cache_hit = false") && zn_hit.contains("cache_hit = true"));
+    assert!(zn_div.contains("cache_hit = false"));
+    assert_eq!(key_of(&zn_old), key_of(&zn_hit));
+    assert_ne!(key_of(&zn_old), key_of(&zn_div));
+    assert!(
+        String::from_utf8(read(&s.path("zn_old"), "preparation.json"))
+            .unwrap()
+            .contains("\"fixed_ion_policy\": \"zn-pdb-hetatm-v1\"")
+    );
+    assert!(
+        String::from_utf8(read(&s.path("zn_div"), "preparation.json"))
+            .unwrap()
+            .contains("\"fixed_ion_policy\": \"divalent-pdb-hetatm-v1\"")
+    );
+    assert!(!run_rec(&zn_pdb, &[], &s.path("zn_strict")).status.success());
+    assert!(!Path::new(&s.path("zn_strict"))
+        .join("receptor.pdbqt")
+        .exists());
+
+    // Identical ion-free PDB stays isolated across default, zinc, and divalent policies.
+    let mut plain_keys = std::collections::BTreeSet::new();
+    for (tag, extra) in [
+        ("p_none", &[][..]),
+        ("p_zn", &["--allow-fixed-zinc"][..]),
+        ("p_div", &["--allow-fixed-divalent-ions"][..]),
+    ] {
+        let out = ok(&run_rec(&plain_pdb, extra, &s.path(tag)));
+        assert!(out.contains("cache_hit = false"), "{tag}: {out}");
+        assert!(plain_keys.insert(key_of(&out)), "duplicate key for {tag}");
+    }
+
+    // Shared cache hit across prepare-receptor-native and prepare-complex-native.
+    let (m_a, m_b) = (s.path("mix_a"), s.path("mix_b"));
+    let mix_miss = ok(&run_rec(&mixed_pdb, &["--allow-fixed-divalent-ions"], &m_a));
+    let mix_hit = ok(&run_rec(&mixed_pdb, &["--allow-fixed-divalent-ions"], &m_b));
+    let mix_key = key_of(&mix_miss);
+    assert!(mix_miss.contains("cache_hit = false") && mix_hit.contains("cache_hit = true"));
+    assert_eq!(mix_key, key_of(&mix_hit));
+    for name in ["receptor.pdbqt", "receptor.fdmol", "preparation.json"] {
+        assert_eq!(read(&m_a, name), read(&m_b, name), "{name}");
+    }
+    let complex_out = s.path("complex_hit");
+    let complex_stdout = ok(&bin(&[
+        "prepare-complex-native",
+        "--pdb",
+        &mixed_pdb,
+        "--allow-fixed-divalent-ions",
+        "--smiles",
+        "OCCO",
+        "--seed",
+        "1",
+        "--out-dir",
+        &complex_out,
+        "--cache-dir",
+        &cache,
+    ]));
+    assert!(
+        complex_stdout.contains(&format!("receptor cache_hit = true, cache_key = {mix_key}")),
+        "{complex_stdout}"
+    );
+    assert!(
+        !run_rec(&mixed_pdb, &["--allow-fixed-zinc"], &s.path("mix_zn"))
+            .status
+            .success()
+    );
+}
+
+#[test]
 fn cache_keys_isolate_options() {
     let s = Scratch::new("keys");
     let pdb = setup(&s);

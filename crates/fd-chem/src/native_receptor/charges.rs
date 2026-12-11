@@ -81,7 +81,20 @@ pub(super) fn assign_charges_and_types(
         .atoms
         .iter()
         .enumerate()
-        .map(|(i, atom)| coefficients(atom, delocalized_oxy[i]))
+        .map(|(i, atom)| {
+            if atom.ion_source.is_some() {
+                // Bond-free fixed ion: keeps its explicit source formal charge
+                // and takes no part in the polymer charge exchange.
+                if !graph.adj[i].is_empty() {
+                    return Err(Error::Chemistry(format!(
+                        "fixed ion {} must be bond-free",
+                        atom.atom_name
+                    )));
+                }
+                return Ok([0.0; 3]);
+            }
+            coefficients(atom, delocalized_oxy[i])
+        })
         .collect::<Result<_, _>>()?;
     let ionized: Vec<f64> = graph
         .atoms
@@ -237,6 +250,10 @@ fn compute_ad_labels(graph: &ReceptorGraph) -> Vec<AdAtomType> {
         .map(|(i, atom)| {
             let aromatic = graph.adj[i].iter().any(|&(_, e)| graph.bonds[e].aromatic);
             match atom.element {
+                Element::Zn if atom.ion_source.is_some() => AdAtomType::Zn,
+                Element::Mg if atom.ion_source.is_some() => AdAtomType::Mg,
+                Element::Ca if atom.ion_source.is_some() => AdAtomType::Ca,
+                Element::Mn if atom.ion_source.is_some() => AdAtomType::Mn,
                 Element::H => {
                     let parent = graph.adj[i][0].0;
                     match graph.atoms[parent].element {

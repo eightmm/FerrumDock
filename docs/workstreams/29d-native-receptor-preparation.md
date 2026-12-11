@@ -61,3 +61,33 @@ fail-closed unknown state, no silent fallback. Receptor input from
 apo/holo separately; no use of target ligand/holo side chain to repair
 apo for evaluation. Verify prepared-only regression, source-independent
 export where supported and #55 atom mapping. G owns native promotion.
+
+## D05: Opt-in fixed divalent PDB ions (#214)
+Default native receptor preparation rejects every `HETATM` unless
+`--drop-hetero` is requested. `prepare-receptor-native` and
+`prepare-complex-native` expose two mutually exclusive PDB-only opt-in policies:
+`--allow-fixed-zinc` (`FixedIonPolicy::ZincPdbHetatm`, `zn-pdb-hetatm-v1`, `Zn`
+only) and `--allow-fixed-divalent-ions` (`FixedIonPolicy::DivalentPdbHetatm`,
+`divalent-pdb-hetatm-v1`, `Zn`/`Mg`/`Ca`/`Mn`), both incompatible with
+`--drop-hetero`, `--mmcif`, AD4 and FerrumScore.
+
+Each admitted site must be a monatomic PDB `HETATM` with exact columns 77–78
+element (`Zn`, `Mg`, `Ca`, `Mn`), matching residue and atom names (`ZN`, `MG`,
+`CA`, `MN`), explicit `2+` formal charge in columns 79–80, occupancy `1.00`, no
+alternate location, a unique residue key in the selected model, no exact 8.3
+PDBQT coordinate co-location with another retained ion or emitted receptor atom
+(including `-0.000`/`0.000`, with no inferred coordination or real-distance
+clash tolerance and no change to ordinary receptor geometry behavior), and no
+`CONECT`, `LINK` or `SLTBRG` involvement (clipped/unreadable `LINK`/`SLTBRG`
+records and altloc-tagged unsupported `HETATM` records in selected chains also
+fail closed). Retained sites stay bond-free at `+2.000 e` without perturbing
+polymer Gasteiger-Marsili charges, map through existing AD labels
+(`Zn`/`Mg`/`Ca`/`Mn`) to generic Vina/Vinardo `Met_D` without claiming
+idealized coordination chemistry, record exact upstream source identity
+(`FixedIonSite` and `preparation.json`), and emit the distinct
+`native-gasteiger12-fixed-formal-ion-v1` charge domain (`fixed-ions=...`
+provenance token) that `fd_chem::ad4::validate_prepared_charge_domain` rejects
+on handoff. Native charge-domain protection requires explicitly sourced native
+metadata (`REMARK FerrumDock charge-domain ...` or `ferrumdock-native`
+provenance options), leaving ion-free inputs and unannotated external prepared
+receptors unaffected.
