@@ -113,35 +113,46 @@ intermediate PDBQT records or computing an artificial PDBQT digest.
 ### I2b embedded SMILES conformer adapter
 
 `fd_chem::native_embedding::Conformer::prepared_molecule(graph, NativeProfile::Vina)`
-runs the existing `Conformer::prepare` (source identity, atom count, distance
-and stereo validation) and then reuses the I2a adapter core
-(`native_ligand::prepared::adapt_parts`, shared with `adapt_vina_ligand`) to
-return an `EmbeddedPreparedMember` directly, with no PDBQT and no extra
-chemistry or embedder. It holds the `PreparedMolecule<NativeAtom>` plus the
-single `prepare` call's full `HydrogenProvenance` rows (merged nonpolar H have
-`prepared_index == None`), `ChargeProvenance` and `stereo_atom_ids`, so a
-store need not re-prepare or lose those histories.
+and `PreparedMember::prepared_molecule(graph)` run or verify `Conformer::prepare`
+(source and chemical-graph identities, atom count, distance, planarity and
+stereo validation, plus preparation-coordinate and explicit-H retained/merged
+hydrogen parent and identity agreement on `PreparedMember`)
+and reuse the I2a adapter core (`native_ligand::prepared::adapt_parts`, shared
+with `adapt_vina_ligand`) to return an `EmbeddedPreparedMember` directly, with
+no PDBQT and no extra chemistry or embedder. It holds the
+`PreparedMolecule<NativeAtom>` plus the single `prepare` call's full
+`HydrogenProvenance` rows (merged nonpolar H have `prepared_index == None`),
+`ChargeProvenance`, `stereo_atom_ids`, coordinate-free `chemical_graph_id()`
+and `source_state_id()`, so a store need not re-prepare or lose those histories.
 
 - Admission is `NativeProfile::Vina` on SMILES-sourced graphs only. Other
   profiles, SDF-sourced graphs, a source state whose digest or atom origin
-  disagrees with the SMILES text, foreign graph/conformer pairs and
-  coordinates violating bounds or stereo fail closed with `Error::Input` or
-  `Error::Geometry`; adapter-core failures surface as `Error::Chemistry`.
+  disagrees with the SMILES text, foreign graph/conformer pairs (including
+  distinct SMILES declarations with the same `chemical_graph_id()`), coordinates
+  violating bounds or stereo, and desynchronized `PreparedMember` coordinates
+  or retained/merged hydrogen provenance fail closed with `Error::Input`,
+  `Error::Geometry` or `Error::Chemistry`.
 - `provenance.input_sha256` is the raw SMILES text digest (not a `.smi`
-  source-row digest), `molecule_id` the source state ID, and
-  `schema_version` is `native-smiles-graph-v1` (`EMBEDDED_SMILES_SCHEMA`),
-  distinct from the SDF `native-sdf-graph-v1`; `preparation_options` records
+  source-row digest), `molecule_id` (`source_state_id()`) the source state ID,
+  `chemical_graph_id()` the coordinate-independent `fd-native-chemical-graph-v1`
+  explicit-H graph digest, and `schema_version` is `native-smiles-graph-v1`
+  (`EMBEDDED_SMILES_SCHEMA`), distinct from the SDF `native-sdf-graph-v1`;
+  `preparation_options` records
   `reader=smiles-dg profile=fd-dg-v1 member_id=… member_seed=… graph=native-smiles-graph-v1 … hydrogen_geometry=fd-dg-v1 …`
   (generated H reuse the distance-geometry embedding; `native-local-h-v1` stays the 3D SDF policy).
-  `member_id`/`member_seed` are copied from the caller-supplied `Conformer`
-  and label the member; they do not attest that the seed was executed. Atoms keep
-  `NativeAtomId::Source` (SMILES ordinal) and `GeneratedHydrogen{parent,
-  ordinal}` identities; `graph.stereo()` remains the authoritative stereo owner,
-  validated against the explicit-H id order (source atoms, then generated
-  hydrogens by parent); `stereo_atom_ids` exposes that association.
-- Single member only. Multi-member ensembles and coordinate-independent
-  chemical graph identity (#223/#226) and any CLI/library store remain future
-  work.
+  `member_id`/`member_seed` are copied from the caller-supplied `Conformer` or
+  `PreparedMember` and label the member; they do not attest that the seed was
+  executed. Atoms keep `NativeAtomId::Source` (SMILES ordinal) and
+  `GeneratedHydrogen{parent, ordinal}` identities with unrounded FP64
+  coordinates and partial charges; `graph.stereo()` remains the authoritative
+  stereo owner, validated against the explicit-H id order (source atoms, then
+  generated hydrogens by parent); `stereo_atom_ids` exposes that association.
+- Single and non-first conformers across bounded in-memory `Ensemble` and
+  `PreparedEnsemble` batches ([WS29-C](29c-native-distance-geometry.md)) share
+  the exact provider chemistry, `chemical_graph_id()` and `source_state_id()`
+  while preserving distinct ascending `member_id` / `member_seed` lineage
+  without renumbering. Any CLI/library conformer store and persistent cache
+  integration remain future work.
 
 ## F02: Shared immutable state and cache
 Reuse #30 DiskCache/CacheKeyBuilder and bounded memory cache.

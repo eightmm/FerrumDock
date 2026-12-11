@@ -43,7 +43,9 @@ use super::{
     PreparedLigandSystem, GRAPH_POLICY,
 };
 use crate::document::PdbqtBranch;
-use crate::gateway::{AtomId, AtomOrigin, Dimensionality, Isotope, SourceReader};
+use crate::gateway::{
+    AtomId, AtomOrigin, ChemicalState, DeclaredBondOrder, Dimensionality, Isotope, SourceReader,
+};
 use crate::manifest::PreparationProvenance;
 use crate::molecule::{
     bonded_exclusions, check_torsion_tree, effective_torsions, ordered, rigid_fragments,
@@ -173,12 +175,18 @@ pub fn adapt_vina_ligand(
             "expected SDF AtomOrigin on source atom",
         ));
     }
+    let explicit_hydrogens = explicit_hydrogens_from_sdf_state(
+        state,
+        preparation.stereo_atom_ids(),
+        options.hydrogen_addition,
+    )?;
     adapt_parts(LigandParts {
         molecule_id: &state.state_id,
         source_sha256: &state.provenance.source_sha256,
         source_tag: reader_tag.to_owned(),
         schema_version: GRAPH_POLICY,
         source_atom_ids: state.atoms.iter().map(|atom| atom.id).collect(),
+        explicit_hydrogens,
         stereo: preparation.stereo(),
         stereo_atom_ids: preparation.stereo_atom_ids(),
         hydrogens: preparation.hydrogens(),
@@ -188,6 +196,163 @@ pub fn adapt_vina_ligand(
         hydrogen_geometry_policy: preparation.hydrogen_geometry_policy(),
         torsion_policy: preparation.torsion_policy(),
     })
+}
+
+/// Authoritative parent edge, isotope and profile retention role of one hydrogen
+/// in the pre-merge explicit-H topology.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExplicitHydrogen {
+    pub parent: AtomId,
+    pub isotope: Isotope,
+    pub merged: bool,
+}
+
+fn explicit_hydrogens_from_sdf_state(
+    state: &ChemicalState,
+    stereo_atom_ids: &[NativeAtomId],
+    addition: HydrogenAddition,
+) -> Result<BTreeMap<NativeAtomId, ExplicitHydrogen>, NativePreparedLigandError> {
+    let mut atoms_by_id = BTreeMap::new();
+    for atom in &state.atoms {
+        if atoms_by_id.insert(atom.id, atom).is_some() {
+            return Err(NativePreparedLigandError::InconsistentPreparation(
+                "duplicate AtomId in ChemicalState",
+            ));
+        }
+    }
+    let mut neighbors: BTreeMap<AtomId, Vec<(AtomId, Option<DeclaredBondOrder>)>> = BTreeMap::new();
+    for bond in &state.bonds {
+        let order = bond.order.known().copied();
+        neighbors
+            .entry(bond.first)
+            .or_default()
+            .push((bond.second, order));
+        neighbors
+            .entry(bond.second)
+            .or_default()
+            .push((bond.first, order));
+    }
+    let mut explicit_hydrogens = BTreeMap::new();
+    let mut generated_ordinals: BTreeMap<AtomId, u8> = BTreeMap::new();
+    for &atom_id in stereo_atom_ids {
+        match atom_id {
+            NativeAtomId::Source(source_id) => {
+                let atom = atoms_by_id.get(&source_id).copied().ok_or(
+                    NativePreparedLigandError::InconsistentPreparation(
+                        "stereo source atom missing from ChemicalState",
+                    ),
+                )?;
+                let symbol = atom.element.known().map(String::as_str).ok_or(
+                    NativePreparedLigandError::InconsistentPreparation(
+                        "unknown source atom element in ChemicalState",
+                    ),
+                )?;
+                if symbol != "H" {
+                    continue;
+                }
+                let Some(&[(parent_id, Some(DeclaredBondOrder::Single))]) =
+                    neighbors.get(&source_id).map(Vec::as_slice)
+                else {
+                    return Err(NativePreparedLigandError::InconsistentPreparation(
+                        "source hydrogen must have one single-bonded parent in ChemicalState",
+                    ));
+                };
+                let parent_atom = atoms_by_id.get(&parent_id).copied().ok_or(
+                    NativePreparedLigandError::InconsistentPreparation(
+                        "source hydrogen parent missing from ChemicalState",
+                    ),
+                )?;
+                let parent_symbol = parent_atom.element.known().map(String::as_str).ok_or(
+                    NativePreparedLigandError::InconsistentPreparation(
+                        "unknown source hydrogen parent element in ChemicalState",
+                    ),
+                )?;
+                if parent_symbol == "H" {
+                    return Err(NativePreparedLigandError::InconsistentPreparation(
+                        "source hydrogen parent cannot be hydrogen",
+                    ));
+                }
+                let isotope = *atom.isotope.known().ok_or(
+                    NativePreparedLigandError::InconsistentPreparation(
+                        "unknown source hydrogen isotope in ChemicalState",
+                    ),
+                )?;
+                if explicit_hydrogens
+                    .insert(
+                        atom_id,
+                        ExplicitHydrogen {
+                            parent: parent_id,
+                            isotope,
+                            merged: parent_symbol == "C",
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(NativePreparedLigandError::InconsistentPreparation(
+                        "duplicate NativeAtomId in stereo_atom_ids",
+                    ));
+                }
+            }
+            NativeAtomId::GeneratedHydrogen { parent, ordinal } => {
+                if addition == HydrogenAddition::ExplicitOnly {
+                    return Err(NativePreparedLigandError::InconsistentPreparation(
+                        "generated hydrogen present under explicit-only policy",
+                    ));
+                }
+                let parent_atom = atoms_by_id.get(&parent).copied().ok_or(
+                    NativePreparedLigandError::InconsistentPreparation(
+                        "generated hydrogen parent missing from ChemicalState",
+                    ),
+                )?;
+                let parent_symbol = parent_atom.element.known().map(String::as_str).ok_or(
+                    NativePreparedLigandError::InconsistentPreparation(
+                        "unknown generated hydrogen parent element in ChemicalState",
+                    ),
+                )?;
+                if parent_symbol == "H" {
+                    return Err(NativePreparedLigandError::InconsistentPreparation(
+                        "generated hydrogen parent cannot be hydrogen",
+                    ));
+                }
+                let next_ordinal = generated_ordinals.entry(parent).or_insert(0);
+                *next_ordinal = next_ordinal.checked_add(1).ok_or(
+                    NativePreparedLigandError::InconsistentPreparation(
+                        "generated hydrogen ordinal overflow",
+                    ),
+                )?;
+                if ordinal != *next_ordinal {
+                    return Err(NativePreparedLigandError::InconsistentPreparation(
+                        "non-consecutive generated hydrogen ordinal in stereo_atom_ids",
+                    ));
+                }
+                if explicit_hydrogens
+                    .insert(
+                        atom_id,
+                        ExplicitHydrogen {
+                            parent,
+                            isotope: Isotope::Default,
+                            merged: parent_symbol == "C",
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(NativePreparedLigandError::InconsistentPreparation(
+                        "duplicate NativeAtomId in stereo_atom_ids",
+                    ));
+                }
+            }
+        }
+    }
+    for atom in &state.atoms {
+        if atom.element.known().map(String::as_str) == Some("H")
+            && !explicit_hydrogens.contains_key(&NativeAtomId::Source(atom.id))
+        {
+            return Err(NativePreparedLigandError::InconsistentPreparation(
+                "source hydrogen missing from stereo_atom_ids",
+            ));
+        }
+    }
+    Ok(explicit_hydrogens)
 }
 
 /// Validated pieces of one native Vina ligand, independent of how its
@@ -200,6 +365,7 @@ pub(crate) struct LigandParts<'a> {
     /// `PreparationProvenance::schema_version`; also written as `graph=` in the options.
     pub schema_version: &'a str,
     pub source_atom_ids: Vec<AtomId>,
+    pub explicit_hydrogens: BTreeMap<NativeAtomId, ExplicitHydrogen>,
     pub stereo: &'a StereoMetadata,
     pub stereo_atom_ids: &'a [NativeAtomId],
     pub hydrogens: &'a [HydrogenProvenance],
@@ -219,6 +385,7 @@ pub(crate) fn adapt_parts(
         source_tag,
         schema_version,
         source_atom_ids,
+        explicit_hydrogens,
         stereo,
         stereo_atom_ids: stereo_ids,
         hydrogens,
@@ -253,6 +420,14 @@ pub(crate) fn adapt_parts(
                 "duplicate NativeAtomId in stereo_atom_ids",
             ));
         }
+    }
+    if explicit_hydrogens
+        .keys()
+        .any(|atom_id| !stereo_id_set.contains(atom_id))
+    {
+        return Err(NativePreparedLigandError::InconsistentPreparation(
+            "explicit-H hydrogen topology contains unindexed atom identity",
+        ));
     }
 
     let atoms = system.atoms();
@@ -289,6 +464,13 @@ pub(crate) fn adapt_parts(
             ));
         }
     }
+    if unmerged_by_id.len() != stereo_id_set.len()
+        || unmerged_by_id.keys().any(|id| !stereo_id_set.contains(id))
+    {
+        return Err(NativePreparedLigandError::InconsistentPreparation(
+            "unmerged charge provenance does not match explicit-H atom identities",
+        ));
+    }
 
     let mut source_to_prepared = BTreeMap::new();
     let mut serials = Vec::with_capacity(atoms.len());
@@ -302,6 +484,11 @@ pub(crate) fn adapt_parts(
         if !stereo_id_set.contains(&atom.id) {
             return Err(NativePreparedLigandError::InconsistentPreparation(
                 "retained atom missing from stereo_atom_ids",
+            ));
+        }
+        if (atom.element == Element::H) != explicit_hydrogens.contains_key(&atom.id) {
+            return Err(NativePreparedLigandError::InconsistentPreparation(
+                "retained atom element disagrees with explicit-H hydrogen topology",
             ));
         }
         match (atom.element == Element::H, xs_types[i]) {
@@ -403,11 +590,43 @@ pub(crate) fn adapt_parts(
     let mut merged_count = 0_usize;
     let mut merged_source_ids = BTreeSet::new();
     let mut seen_hydrogens = BTreeSet::new();
+    if hydrogens.len() != explicit_hydrogens.len() {
+        return Err(NativePreparedLigandError::InconsistentPreparation(
+            "hydrogen provenance count disagrees with explicit-H topology",
+        ));
+    }
     for row in hydrogens {
         let _ = convert_isotope(row.atom, row.isotope)?;
         if !seen_hydrogens.insert(row.atom) || !stereo_id_set.contains(&row.atom) {
             return Err(NativePreparedLigandError::InconsistentPreparation(
                 "duplicate or unindexed hydrogen provenance row",
+            ));
+        }
+        let expected_h = explicit_hydrogens.get(&row.atom).ok_or(
+            NativePreparedLigandError::InconsistentPreparation(
+                "hydrogen provenance atom identity disagrees with explicit-H topology",
+            ),
+        )?;
+        if row.parent != expected_h.parent {
+            return Err(NativePreparedLigandError::InconsistentPreparation(
+                "hydrogen provenance parent disagrees with explicit-H topology",
+            ));
+        }
+        if let NativeAtomId::GeneratedHydrogen { parent, ordinal } = row.atom {
+            if parent != row.parent || ordinal == 0 {
+                return Err(NativePreparedLigandError::InconsistentPreparation(
+                    "generated hydrogen identity disagrees with hydrogen provenance parent",
+                ));
+            }
+        }
+        if row.isotope != expected_h.isotope {
+            return Err(NativePreparedLigandError::InconsistentPreparation(
+                "hydrogen provenance isotope disagrees with explicit-H topology",
+            ));
+        }
+        if !row.position_angstrom.is_finite() || !row.transferred_charge_e.is_finite() {
+            return Err(NativePreparedLigandError::InconsistentPreparation(
+                "non-finite hydrogen provenance coordinate or transferred charge",
             ));
         }
         let parent_idx = *source_to_prepared.get(&row.parent).ok_or(
@@ -445,6 +664,15 @@ pub(crate) fn adapt_parts(
                         },
                     ));
                 }
+                if expected_h.merged
+                    || atoms[h_idx].isotope != row.isotope
+                    || atoms[h_idx].formal_charge != 0
+                    || vec3_bits(atoms[h_idx].position_angstrom) != vec3_bits(row.position_angstrom)
+                {
+                    return Err(NativePreparedLigandError::InconsistentPreparation(
+                        "retained hydrogen atom disagrees with hydrogen provenance",
+                    ));
+                }
                 if row.transferred_charge_e != 0.0
                     || retained_parent_serials[h_idx]
                         .replace(serials[parent_idx])
@@ -456,7 +684,7 @@ pub(crate) fn adapt_parts(
                 }
             }
             None => {
-                if parent_element != Element::C {
+                if parent_element != Element::C || !expected_h.merged {
                     return Err(NativePreparedLigandError::InconsistentPreparation(
                         "polar hydrogen unexpectedly merged under united-nonpolar policy",
                     ));
@@ -470,6 +698,16 @@ pub(crate) fn adapt_parts(
                             "merged source hydrogen conflicts with source state mapping",
                         ));
                     }
+                }
+                let unmerged_h_q = *unmerged_by_id.get(&row.atom).ok_or(
+                    NativePreparedLigandError::InconsistentPreparation(
+                        "merged hydrogen missing from unmerged charge provenance",
+                    ),
+                )?;
+                if (row.transferred_charge_e - unmerged_h_q).abs() > 1e-12 {
+                    return Err(NativePreparedLigandError::InconsistentPreparation(
+                        "merged hydrogen transferred charge disagrees with unmerged charge provenance",
+                    ));
                 }
                 merged_charge_by_parent[parent_idx] += row.transferred_charge_e;
                 merged_count += 1;
@@ -619,6 +857,10 @@ pub(crate) fn adapt_parts(
     }
 
     Ok(molecule)
+}
+
+fn vec3_bits(v: Vec3) -> [u64; 3] {
+    [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]
 }
 
 fn is_lowercase_sha256_hex(value: &str) -> bool {
@@ -1240,5 +1482,41 @@ $$$$
         assert_eq!(prep.hydrogens().len(), 1);
         assert_eq!(prep.hydrogens()[0].prepared_index, None);
         assert_eq!(prep.hydrogens()[0].parent, AtomId(1));
+    }
+
+    #[test]
+    fn rejects_coherently_relabeled_merged_hydrogen_parent() {
+        let prep = prepare_sdf_ligand(
+            BUTANOL_V3000.as_bytes(),
+            SdfVersion::V3000,
+            NativeLigandOptions {
+                profile: NativeProfile::Vina,
+                hydrogen_addition: HydrogenAddition::ExplicitOnly,
+            },
+        )
+        .unwrap();
+        let mut relabeled = prep.clone();
+        let row = &mut relabeled.hydrogens[0];
+        assert_eq!(row.atom, NativeAtomId::Source(AtomId(6)));
+        assert_eq!(row.parent, AtomId(1));
+        assert_eq!(row.prepared_index, None);
+        let transfer = row.transferred_charge_e;
+        row.parent = AtomId(2);
+        for (id, q) in &mut relabeled.charges.unmerged_charges_e {
+            if *id == NativeAtomId::Source(AtomId(1)) {
+                *q += transfer;
+            } else if *id == NativeAtomId::Source(AtomId(2)) {
+                *q -= transfer;
+            }
+        }
+        let err = adapt_vina_ligand(&relabeled).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                NativePreparedLigandError::InconsistentPreparation(msg)
+                    if msg.contains("explicit-H topology")
+            ),
+            "expected explicit-H topology mismatch, got {err:?}"
+        );
     }
 }

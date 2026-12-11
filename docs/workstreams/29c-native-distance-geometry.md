@@ -23,18 +23,66 @@ SDF state retains the declared 2D positions and original CTfile bond orders.
 order. The geometry view appends generated H atoms in parent order. For a 2D
 wedge, an explicit H keeps its source index in the parity frame.
 
+`Graph::chemical_graph_id()` is a coordinate-free `sha256:` identity of the
+finalized explicit-H graph, encoded with `fd_core::result_schema::CanonicalEncoder`
+under `fd-native-chemical-graph-v1`. It covers ordered atoms (element, isotope,
+formal charge, aromaticity), undirected bond orders, tetrahedral centers and
+keyed double-bond references. Tetrahedral neighbors are sorted with parity
+flipped for an odd permutation; double bonds use sorted endpoints. Source
+bytes, paths, `Origin`, the SDF/SMILES declaration, member IDs and coordinates
+are excluded, so two geometries of one ordered chemistry share it while
+`state_id` and conformer identities are unchanged. Atom order is significant;
+there is no isomorphism, tautomer/protomer equivalence or pH policy, and
+E/Z, cis/trans and reference choices are never converted into one another.
+
 `embed` uses the bounded `fd-dg-v1` host geometry profile with at most 256
-explicit atoms and 64 candidate attempts. Each retained member carries its
-source state ID. `Conformer::prepare(&graph, profile)` verifies this identity,
-atom count, distances, planarity and specified stereo against the current
-coordinates. It preserves the supplied rows for generated H and applies
-WS29-A's charges, profile-specific H retention and typing, exclusions and
-native rotor selection. AD4 requires the supported Gasteiger charge model.
+explicit atoms (`MAX_DG_ATOMS`) and 64 candidate attempts (`MAX_DG_CANDIDATES`).
+Each retained member carries its source state ID. `Conformer::prepare(&graph, profile)`
+verifies this identity, atom count, distances, planarity and specified stereo
+against the current coordinates. It preserves the supplied rows for generated H
+and applies WS29-A's charges, profile-specific H retention and typing,
+exclusions and native rotor selection. AD4 scoring sites require the supported
+Gasteiger charge model.
+
+`Ensemble::prepare(&graph, profile)` and `embed_and_prepare(&graph, options, profile)`
+extend this in-memory preparation across a bounded embedded ensemble by reusing
+`embed` and `Conformer::prepare` without PDBQT serialization or fixed-column
+coordinate quantization. Each retained `PreparedMember` preserves the exact
+`source_state_id()`, coordinate-free `chemical_graph_id()`, ascending logical
+`member_id`, `member_seed`, full explicit-H coordinates, refinement step count
+and typed `NativeConformerPreparation` receipt without renumbering surviving
+members. For SMILES-sourced `NativeProfile::Vina` conformers,
+`Conformer::prepared_molecule` and `PreparedMember::prepared_molecule` adapt
+single and non-first retained members directly into `EmbeddedPreparedMember`
+(`PreparedMolecule<NativeAtom>`, `EMBEDDED_SMILES_SCHEMA`) carrying
+`chemical_graph_id()`, `source_state_id()`, full H/charge/stereo ledgers,
+unrounded FP64 coordinates and ordered `member_id` / `member_seed` lineage.
+`rederive_member` reconstructs an authoritative `EmbeddedPreparedMember` from an
+admitted SMILES `Graph` and persisted explicit-atom coordinates through
+`Conformer::prepared_molecule` without re-embedding; `derive_member_seed(seed, member_id)`
+checks the deterministic `(seed, member_id)` seed relation, whereas copied
+`(member_id, member_seed)` labels do not prove that a historical `embed` attempt
+was rerun.
+Per-member preparation failures are recorded separately in
+`PreparedEnsemble::preparation_failures` (`MemberPreparationFailure`) alongside
+unchanged distance-geometry `Rejections` (`metric`, `geometry`, `duplicate`) and
+explicit `shortfall` accounting (`accounted_attempts() == attempted`). Zero
+surviving prepared members fails closed with `Error::NoPreparedConformers`, and
+cross-state, empty, over-budget or non-ascending `Ensemble` inputs fail closed
+with `Error::Input`. The single-conformer `prepare-ligand-native` CLI default is
+unchanged.
+
 The integration tests exercise nitrile and alkyne rotors and AD4 sites,
-benzene encodings, source identity, isotope parity and rejection of unresolved
-stereo-dependent centers. Independent conformer-quality comparison and
-symmetry-aware ensemble retention remain C03/C04 gates.
+benzene encodings, source identity, isotope parity, rejection of unresolved
+stereo-dependent centers, deterministic multi-member `PreparedEnsemble`
+retention across profiles (`Vina`, `Vinardo`, `Ad4`, `FerrumS0`), separate
+per-member preparation failure accounting without renumbering, shortfall and
+boundary invariants, and typed SMILES Vina adaptation and coordinate-based
+re-derivation across single and non-first conformers. Physical force-field relaxation, energy windows, strain,
+independent conformer-quality comparison and symmetry-aware ensemble retention
+remain separate WS29-B and C03/C04 gates.
 [Native ligand policies](29a-native-ligand-preparation.md) ·
+[WS29-F I2b adapter](29f-native-preparation-pipeline.md#i2b-embedded-smiles-conformer-adapter) ·
 [Distance-geometry integration tests](../../crates/fd-chem/tests/ws29c_distance_geometry.rs)
 
 ## C01: Evaluate Rust dependency before adoption
