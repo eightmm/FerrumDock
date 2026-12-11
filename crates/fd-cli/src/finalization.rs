@@ -317,19 +317,19 @@ struct Final {
 }
 
 #[derive(Clone)]
-struct Clusterable {
+struct Clusterable<'a> {
     index: usize,
     score: f64,
-    coords: Vec<Vec3>,
+    coords: &'a [Vec3],
     tie: (usize, usize, u64),
 }
 
-impl DiversePoseCandidate for Clusterable {
+impl DiversePoseCandidate for Clusterable<'_> {
     fn sort_energy(&self) -> f64 {
         self.score
     }
     fn heavy_coords(&self) -> &[Vec3] {
-        &self.coords
+        self.coords
     }
     fn tie_break_key(&self) -> (usize, usize, u64) {
         self.tie
@@ -384,6 +384,106 @@ fn resolve_final(input: &CandidateInput, index: usize) -> Result<Option<Final>, 
             "rejected or failed refinement must not carry a post state",
         )),
     }
+}
+
+/// How candidates that fail feasibility join the selection pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InfeasiblePool {
+    /// Feasible poses only; all poses when none is feasible (strict finalizer
+    /// and legacy minimize behavior).
+    FeasibleOnly,
+    /// Feasible poses first, then infeasible ones, in score order. Only
+    /// meaningful without reclustering (legacy `--refine-direct rescore`).
+    FeasibleFirst,
+    /// Feasible poses only, with no all-infeasible fallback: the selection is
+    /// empty when nothing is eligible (strict canonical results).
+    StrictFeasible,
+}
+
+/// One pose offered to [`select_ranked_poses`]. `feasible` is the caller's
+/// qualified eligibility; nothing about geometry is inferred or fabricated.
+#[derive(Clone, Copy, Debug)]
+pub struct RankedPose<'a> {
+    pub score: f64,
+    pub feasible: bool,
+    pub coords: &'a [Vec3],
+    /// Final tie-break key: (chain, proposal, candidate).
+    pub tie: (usize, usize, u64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RankedSelection {
+    /// Indices into the offered slice, in final rank order.
+    pub indices: Vec<usize>,
+    /// No pose was feasible and all were ranked instead.
+    pub infeasible_fallback: bool,
+    pub metric_name: Option<&'static str>,
+    pub metric_exact: Option<bool>,
+}
+
+/// Rank (feasible first, then score, then tie key), apply the pool policy and
+/// optionally recluster. Scores are not checked for finiteness here; callers
+/// that need that guarantee validate before calling.
+pub fn select_ranked_poses(
+    poses: &[RankedPose<'_>],
+    max_modes: usize,
+    recluster: Option<&ArchiveReclusterSpec>,
+    pool_policy: InfeasiblePool,
+) -> Result<RankedSelection, FinalizationError> {
+    let mut order: Vec<usize> = (0..poses.len()).collect();
+    order.sort_by(|&a, &b| {
+        (!poses[a].feasible)
+            .cmp(&!poses[b].feasible)
+            .then_with(|| (poses[a].score + 0.0).total_cmp(&(poses[b].score + 0.0)))
+            .then_with(|| poses[a].tie.cmp(&poses[b].tie))
+    });
+    let any_feasible = poses.iter().any(|p| p.feasible);
+    let strict = pool_policy == InfeasiblePool::StrictFeasible;
+    let infeasible_fallback = !strict && !any_feasible && !poses.is_empty();
+    let pool: Vec<usize> = if infeasible_fallback
+        || (recluster.is_none() && pool_policy == InfeasiblePool::FeasibleFirst)
+    {
+        order
+    } else {
+        order.into_iter().filter(|&i| poses[i].feasible).collect()
+    };
+    let Some(spec) = recluster else {
+        return Ok(RankedSelection {
+            indices: pool.into_iter().take(max_modes).collect(),
+            infeasible_fallback,
+            metric_name: None,
+            metric_exact: None,
+        });
+    };
+    let metric = match &spec.metric {
+        ReclusterMetric::DirectRmsd => RmsdMetric::DirectAtomOrder,
+        ReclusterMetric::SymmetryRmsd(group) => {
+            group.validate().map_err(FinalizationError::Recluster)?;
+            RmsdMetric::SymmetryAware(group.clone())
+        }
+    };
+    let cfg = ClusteringConfig {
+        rmsd_cutoff: spec.rmsd_cutoff_angstrom,
+        max_modes: max_modes.min(spec.max_modes.max(1)),
+        energy_window: spec.energy_window,
+        metric,
+    };
+    let clusterables: Vec<Clusterable<'_>> = pool
+        .iter()
+        .map(|&i| Clusterable {
+            index: i,
+            score: poses[i].score,
+            coords: poses[i].coords,
+            tie: poses[i].tie,
+        })
+        .collect();
+    let kept = cluster_top_k(&clusterables, &cfg).map_err(FinalizationError::Recluster)?;
+    Ok(RankedSelection {
+        indices: kept.iter().map(|c| c.index).collect(),
+        infeasible_fallback,
+        metric_name: Some(cfg.metric.metric_name()),
+        metric_exact: Some(cfg.metric.is_exact()),
+    })
 }
 
 /// Finalize one batch. Returns the returned modes, the archive and a receipt.
@@ -476,71 +576,46 @@ pub fn finalize_candidates(
         post_rank[f.index] = Some(rank + 1);
     }
 
-    // Final-mode pool: feasible candidates first; the legacy fallback to all
-    // candidates is disclosed in the receipt.
-    let feasible: Vec<&Final> = post_order
+    // Shared selection: the legacy fallback to all candidates when none is
+    // feasible is disclosed in the receipt.
+    let ranked: Vec<RankedPose> = post_order
         .iter()
-        .copied()
-        .filter(|f| f.geometry.feasible())
-        .collect();
-    let infeasible_fallback = feasible.is_empty() && !post_order.is_empty();
-    let pool: Vec<&Final> = if infeasible_fallback {
-        post_order.clone()
-    } else {
-        feasible
-    };
-    let clusterables: Vec<Clusterable> = pool
-        .iter()
-        .map(|f| Clusterable {
-            index: f.index,
+        .map(|f| RankedPose {
             score: f.score,
-            coords: f.coords.clone(),
+            feasible: f.geometry.feasible(),
+            coords: &f.coords,
             tie: inputs[f.index].identity.tie_break(),
         })
         .collect();
-
-    let (chosen, metric_name, exact, cutoff) = match recluster {
-        Some(spec) => {
-            let metric = match &spec.metric {
-                ReclusterMetric::DirectRmsd => RmsdMetric::DirectAtomOrder,
-                ReclusterMetric::SymmetryRmsd(group) => {
-                    group.validate().map_err(FinalizationError::Recluster)?;
-                    RmsdMetric::SymmetryAware(group.clone())
-                }
-            };
-            let cfg = ClusteringConfig {
-                rmsd_cutoff: spec.rmsd_cutoff_angstrom,
-                max_modes: max_modes.min(spec.max_modes.max(1)),
-                energy_window: spec.energy_window,
-                metric,
-            };
-            let name = cfg.metric.metric_name();
-            let exact = cfg.metric.is_exact();
-            let kept = cluster_top_k(&clusterables, &cfg).map_err(FinalizationError::Recluster)?;
+    let selection =
+        select_ranked_poses(&ranked, max_modes, recluster, InfeasiblePool::FeasibleOnly)?;
+    let infeasible_fallback = selection.infeasible_fallback;
+    let chosen: Vec<(usize, f64, Vec<Vec3>)> = selection
+        .indices
+        .iter()
+        .map(|&i| {
             (
-                kept,
-                Some(name),
-                Some(exact),
-                Some(spec.rmsd_cutoff_angstrom),
+                post_order[i].index,
+                post_order[i].score,
+                post_order[i].coords.clone(),
             )
-        }
-        None => (
-            clusterables.into_iter().take(max_modes).collect(),
-            None,
-            None,
-            None,
-        ),
-    };
+        })
+        .collect();
+    let (metric_name, exact, cutoff) = (
+        selection.metric_name,
+        selection.metric_exact,
+        recluster.map(|spec| spec.rmsd_cutoff_angstrom),
+    );
 
     let mut final_rank = vec![None; inputs.len()];
     let mut modes = Vec::with_capacity(chosen.len());
-    for (i, c) in chosen.iter().enumerate() {
-        final_rank[c.index] = Some(i + 1);
+    for (i, (index, score, coords)) in chosen.into_iter().enumerate() {
+        final_rank[index] = Some(i + 1);
         modes.push(FinalMode {
             rank: i + 1,
-            candidate_id: inputs[c.index].identity.candidate_id,
-            score: c.score,
-            coords: c.coords.clone(),
+            candidate_id: inputs[index].identity.candidate_id,
+            score,
+            coords,
         });
     }
 
@@ -609,4 +684,129 @@ pub fn finalize_candidates(
         records,
     };
     Ok((modes, summary, receipt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pose(
+        score: f64,
+        feasible: bool,
+        coords: &[Vec3],
+        tie: (usize, usize, u64),
+    ) -> RankedPose<'_> {
+        RankedPose {
+            score,
+            feasible,
+            coords,
+            tie,
+        }
+    }
+
+    #[test]
+    fn pool_policies_differ_only_for_infeasible_poses() {
+        let at = |x: f64| vec![Vec3::new(x, 0.0, 0.0)];
+        let (a, b, c) = (at(0.0), at(5.0), at(10.0));
+        let poses = [
+            pose(-9.0, false, &a, (0, 0, 0)),
+            pose(-1.0, true, &b, (0, 1, 1)),
+            pose(-5.0, false, &c, (0, 2, 2)),
+        ];
+        let pick = |policy| select_ranked_poses(&poses, 3, None, policy).unwrap();
+        assert_eq!(pick(InfeasiblePool::FeasibleFirst).indices, [1, 0, 2]);
+        assert_eq!(pick(InfeasiblePool::FeasibleOnly).indices, [1]);
+        let none_feasible = [poses[0], poses[2]];
+        let sel =
+            select_ranked_poses(&none_feasible, 3, None, InfeasiblePool::FeasibleOnly).unwrap();
+        assert_eq!((sel.indices, sel.infeasible_fallback), (vec![0, 1], true));
+    }
+
+    #[test]
+    fn ties_follow_chain_proposal_candidate_and_negative_zero() {
+        let at = [Vec3::new(0.0, 0.0, 0.0)];
+        let poses = [
+            pose(0.0, true, &at, (1, 0, 0)),
+            pose(-0.0, true, &at, (0, 2, 0)),
+            pose(0.0, true, &at, (0, 1, 7)),
+        ];
+        let sel = select_ranked_poses(&poses, 3, None, InfeasiblePool::FeasibleFirst).unwrap();
+        assert_eq!(sel.indices, [2, 1, 0]);
+    }
+
+    #[test]
+    fn strict_pool_never_falls_back_to_infeasible_poses() {
+        let at = [Vec3::new(0.0, 0.0, 0.0)];
+        let poses = [
+            pose(-9.0, false, &at, (0, 0, 0)),
+            pose(-5.0, false, &at, (0, 1, 1)),
+        ];
+        let sel = select_ranked_poses(&poses, 3, None, InfeasiblePool::StrictFeasible).unwrap();
+        assert!(sel.indices.is_empty() && !sel.infeasible_fallback);
+        let spec = ArchiveReclusterSpec {
+            metric: ReclusterMetric::DirectRmsd,
+            rmsd_cutoff_angstrom: 2.0,
+            max_modes: 5,
+            energy_window: None,
+        };
+        let sel =
+            select_ranked_poses(&poses, 3, Some(&spec), InfeasiblePool::StrictFeasible).unwrap();
+        assert!(sel.indices.is_empty());
+        let empty = select_ranked_poses(&[], 3, None, InfeasiblePool::StrictFeasible).unwrap();
+        assert!(empty.indices.is_empty());
+        let mixed = [poses[0], pose(-1.0, true, &at, (0, 2, 2))];
+        let sel = select_ranked_poses(&mixed, 3, None, InfeasiblePool::StrictFeasible).unwrap();
+        assert_eq!(sel.indices, [1]);
+    }
+
+    #[test]
+    fn recluster_keeps_best_of_close_poses_and_reports_metric() {
+        let at = |x: f64| vec![Vec3::new(x, 0.0, 0.0)];
+        let (a, b, c) = (at(0.0), at(0.5), at(9.0));
+        let poses = [
+            pose(-3.0, true, &b, (0, 1, 1)),
+            pose(-4.0, true, &a, (0, 0, 0)),
+            pose(-2.0, true, &c, (0, 2, 2)),
+        ];
+        let spec = ArchiveReclusterSpec {
+            metric: ReclusterMetric::DirectRmsd,
+            rmsd_cutoff_angstrom: 2.0,
+            max_modes: 5,
+            energy_window: None,
+        };
+        let sel =
+            select_ranked_poses(&poses, 5, Some(&spec), InfeasiblePool::FeasibleOnly).unwrap();
+        assert_eq!(sel.indices, [1, 2]);
+        assert_eq!(sel.metric_exact, Some(true));
+    }
+
+    #[test]
+    fn default_finalizer_still_rejects_duplicate_candidate_ids_across_chains() {
+        let geometry = validate_geometry(
+            &[Vec3::new(0.0, 0.0, 0.0)],
+            None,
+            &[],
+            None,
+            &GeometryCheckConfig::default(),
+        )
+        .unwrap();
+        let input = |chain| {
+            let mut identity = CandidateIdentity::new(1);
+            identity.chain_id = chain;
+            CandidateInput {
+                identity,
+                rank_reference: "ref".into(),
+                pre_score: -1.0,
+                pre_coords: vec![Vec3::new(0.0, 0.0, 0.0)],
+                pre_geometry: geometry.clone(),
+                disposition: RefinementDisposition::NotRequested,
+                work: WorkSpent::default(),
+                post: None,
+            }
+        };
+        assert_eq!(
+            finalize_candidates(&[input(0), input(1)], 2, None).unwrap_err(),
+            FinalizationError::DuplicateCandidate(1)
+        );
+    }
 }
