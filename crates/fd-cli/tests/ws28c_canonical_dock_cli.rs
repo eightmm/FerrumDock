@@ -78,6 +78,17 @@ fn run_dock(root: &Path, dataset: &Path, center: &str, size: &str, extra: &[&str
         "--parquet-dir",
         dataset.to_str().unwrap(),
     ];
+    // Options the caller overrides replace the helper's defaults.
+    for (flag, overridden_by) in [
+        ("--seed", "--seeds"),
+        ("--seed", "--seed"),
+        ("--num-modes", "--num-modes"),
+    ] {
+        if extra.contains(&overridden_by) {
+            let at = args.iter().position(|a| *a == flag).unwrap();
+            args.drain(at..at + 2);
+        }
+    }
     args.extend_from_slice(extra);
     invoke(&args)
 }
@@ -260,4 +271,299 @@ fn invalid_or_unsupported_result_schema_fails_before_docking() {
         "o",
     ]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("requires --parquet-dir"));
+}
+
+fn string_column(dataset: &Path, table: &str, column: &str) -> Vec<String> {
+    let file = fs::File::open(dataset.join(format!("chunks/000000/{table}.parquet"))).unwrap();
+    let mut out = Vec::new();
+    for batch in ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap()
+    {
+        let batch = batch.unwrap();
+        let values = batch
+            .column_by_name(column)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        out.extend((0..values.len()).map(|i| values.value(i).to_owned()));
+    }
+    out
+}
+
+fn unique(values: &[String]) -> bool {
+    values
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        == values.len()
+}
+
+#[test]
+fn canonical_multiseed_publishes_one_terminal_task_per_seed_in_order() {
+    let s = Scratch::new("multi");
+    let dataset = s.0.join("dataset");
+    let out = dock(
+        &s.0,
+        &dataset,
+        &["--result-schema", "v1", "--seeds", "7,3,11"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The legacy per-seed and pooled artifacts are unchanged and still written.
+    assert!(s.0.join("legacy/multi_seed_manifest.json").is_file());
+    assert!(s.0.join("legacy/seeds/seed_3/manifest.json").is_file());
+    assert!(schema_of(&dataset).contains("\"schema\":\"fd-result-v1\""));
+    assert!(schema_of(&dataset).contains("\"status\":\"completed\""));
+    let tasks = string_column(&dataset, "tasks", "task_id");
+    assert_eq!(tasks, ["task-0-seed-7", "task-1-seed-3", "task-2-seed-11"]);
+    assert_eq!(task_statuses(&dataset), ["completed"; 3]);
+    let digests = string_column(&dataset, "tasks", "request_digest");
+    assert!(
+        unique(&digests),
+        "seed must be part of the request identity"
+    );
+    let pose_ids = string_column(&dataset, "poses", "pose_id");
+    assert!(unique(&pose_ids));
+    let pose_tasks = string_column(&dataset, "poses", "task_id");
+    assert_eq!(validated_poses(&dataset), pose_ids.len());
+    // Per-seed ranks: every task owns its own final scope, never a pooled one.
+    for task in &tasks {
+        assert!(pose_tasks.contains(task));
+    }
+    let scopes = string_column(&dataset, "poses", "rank_scope_id");
+    assert!(scopes.iter().all(|s| s.ends_with("/final")));
+    // One shared receptor and ligand row/conformer, not one per seed.
+    assert_eq!(string_column(&dataset, "molecules", "molecule_id").len(), 2);
+    assert_eq!(
+        string_column(&dataset, "conformers", "conformer_id").len(),
+        2
+    );
+}
+
+#[test]
+fn canonical_multiseed_rescore_validates() {
+    let s = Scratch::new("multi-rescore");
+    let dataset = s.0.join("dataset");
+    let out = dock(
+        &s.0,
+        &dataset,
+        &[
+            "--result-schema",
+            "v1",
+            "--num-seeds",
+            "2",
+            "--refine-direct",
+            "rescore",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(validated_poses(&dataset) >= 2);
+    assert!(evaluation_stages(&dataset)
+        .iter()
+        .all(|s| s == &["search", "direct_rescored"]));
+}
+
+#[test]
+fn canonical_multiseed_without_a_pose_publishes_terminal_tasks_once() {
+    let s = Scratch::new("multi-empty");
+    let dataset = s.0.join("dataset");
+    let out = run_dock(
+        &s.0,
+        &dataset,
+        "-1.8555,14.366,16.748",
+        "1,1,1",
+        &["--result-schema", "v1", "--num-seeds", "2"],
+    );
+    assert!(!out.status.success());
+    assert_eq!(task_statuses(&dataset), ["no_valid_pose"; 2]);
+    assert_eq!(
+        string_column(&dataset, "tasks", "task_id"),
+        ["task-0-seed-42", "task-1-seed-43"]
+    );
+    assert_eq!(validated_poses(&dataset), 0);
+    assert!(schema_of(&dataset).contains("\"status\":\"completed\""));
+}
+
+#[test]
+fn canonical_multiseed_unsupported_or_oversized_requests_fail_before_work() {
+    for (extra, message) in [
+        (
+            &["--result-schema", "preview", "--num-seeds", "2"][..],
+            "--parquet-dir currently requires a single seed",
+        ),
+        (
+            &["--num-seeds", "2"][..],
+            "--parquet-dir currently requires a single seed",
+        ),
+        (
+            &[
+                "--result-schema",
+                "v1",
+                "--num-seeds",
+                "2",
+                "--backend",
+                "cuda",
+            ][..],
+            "supports only --backend cpu",
+        ),
+        (
+            &[
+                "--result-schema",
+                "v1",
+                "--num-seeds",
+                "2",
+                "--refine-direct",
+                "minimize",
+            ][..],
+            "not implemented",
+        ),
+        (
+            &["--result-schema", "v1", "--num-seeds", "4097"][..],
+            "at most 4096 seeds",
+        ),
+        (
+            &[
+                "--result-schema",
+                "v1",
+                "--num-seeds",
+                "18446744073709551615",
+            ][..],
+            "at most 4096 seeds",
+        ),
+        (
+            &[
+                "--result-schema",
+                "v1",
+                "--num-seeds",
+                "2",
+                "--search-strategy",
+                "lga",
+            ][..],
+            "independent MC search",
+        ),
+        (
+            &[
+                "--result-schema",
+                "v1",
+                "--num-seeds",
+                "2",
+                "--search-strategy",
+                "csa",
+            ][..],
+            "independent MC search",
+        ),
+        (
+            &[
+                "--result-schema",
+                "v1",
+                "--num-seeds",
+                "2",
+                "--refine-direct",
+                "rescore",
+                "--refine-top-k",
+                "1",
+            ][..],
+            "independent MC search",
+        ),
+        (
+            &[
+                "--result-schema",
+                "v1",
+                "--num-seeds",
+                "2",
+                "--num-modes",
+                "20000",
+            ][..],
+            "capacity exceeded",
+        ),
+        (
+            &[
+                "--result-schema",
+                "v1",
+                "--num-seeds",
+                "2",
+                "--num-modes",
+                "18446744073709551615",
+            ][..],
+            "capacity exceeded",
+        ),
+    ] {
+        let s = Scratch::new("multi-bad");
+        let dataset = s.0.join("dataset");
+        let out = dock(&s.0, &dataset, extra);
+        assert!(!out.status.success(), "{extra:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(message), "{extra:?}: {stderr}");
+        assert!(!dataset.exists());
+        assert!(!s.0.join("legacy").exists());
+    }
+}
+
+#[test]
+fn canonical_multiseed_request_digest_matches_single_seed_for_same_seed() {
+    let single = Scratch::new("digest-single");
+    let single_ds = single.0.join("dataset");
+    let out = dock(
+        &single.0,
+        &single_ds,
+        &["--result-schema", "v1", "--seed", "11"],
+    );
+    assert!(out.status.success());
+    let multi = Scratch::new("digest-multi");
+    let multi_ds = multi.0.join("dataset");
+    let out = dock(
+        &multi.0,
+        &multi_ds,
+        &["--result-schema", "v1", "--seeds", "7,11"],
+    );
+    assert!(out.status.success());
+    let single_digest = string_column(&single_ds, "tasks", "request_digest");
+    let multi_digests = string_column(&multi_ds, "tasks", "request_digest");
+    assert_eq!(multi_digests[1], single_digest[0]);
+    assert_ne!(multi_digests[0], multi_digests[1]);
+}
+
+#[test]
+fn canonical_explicit_seed_list_over_the_cap_is_rejected_before_work() {
+    let list = (0..4097)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let s = Scratch::new("multi-seed-list-cap");
+    let dataset = s.0.join("dataset");
+    let out = dock(&s.0, &dataset, &["--result-schema", "v1", "--seeds", &list]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("at most 4096 seeds"));
+    assert!(!dataset.exists());
+    assert!(!s.0.join("legacy").exists());
+}
+
+#[test]
+fn canonical_multiseed_grid_build_failure_records_zero_work_tasks_in_seed_order() {
+    let s = Scratch::new("multi-grid-fail");
+    let dataset = s.0.join("dataset");
+    let out = run_dock(
+        &s.0,
+        &dataset,
+        "-1.8555,14.366,16.748",
+        "4000,4000,4000",
+        &["--result-schema", "v1", "--seeds", "9,3"],
+    );
+    assert!(!out.status.success());
+    assert_eq!(task_statuses(&dataset), ["execution_failed"; 2]);
+    assert_eq!(
+        string_column(&dataset, "tasks", "task_id"),
+        ["task-0-seed-9", "task-1-seed-3"]
+    );
+    assert_eq!(validated_poses(&dataset), 0);
 }
