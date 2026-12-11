@@ -3,8 +3,10 @@ use fd_chem::gateway::{
     NativeLigandRejection, SdfVersion, ValidatedChemicalState,
 };
 use fd_chem::native_ligand::{
-    prepare_sdf_ligand, HydrogenAddition, NativeAtomId, NativeLigandError, NativeLigandOptions,
-    NativeLigandPreparation, NativeProfile, PartialChargeModel, MAX_SDF_BYTES, MAX_SOURCE_ATOMS,
+    prepare_sdf_ligand, prepare_sdf_ligand_with_stereo_policy, HydrogenAddition, NativeAtomId,
+    NativeLigandError, NativeLigandOptions, NativeLigandPreparation, NativeProfile,
+    NativeStereoPolicy, PartialChargeModel, MAX_SDF_BYTES, MAX_SOURCE_ATOMS, STEREO_COORDINATES,
+    STEREO_POLICY_OBSERVED_CARBON, STEREO_POLICY_STRICT,
 };
 use fd_chem::stereo::{BondStereo, ChiralParity};
 use fd_chem::{
@@ -1407,4 +1409,272 @@ fn acyclic_imine_stereo_is_perceived_from_3d_and_fails_closed_when_ambiguous() {
         false,
     );
     assert!(stereo(&azo).is_err());
+}
+
+const OBSERVED: NativeStereoPolicy = NativeStereoPolicy::ObservedV2000CarbonParity3d;
+
+fn observed(
+    text: &str,
+    version: SdfVersion,
+    addition: HydrogenAddition,
+    policy: NativeStereoPolicy,
+) -> Result<NativeLigandPreparation, NativeLigandError> {
+    prepare_sdf_ligand_with_stereo_policy(
+        text.as_bytes(),
+        version,
+        options(NativeProfile::Vina, addition),
+        policy,
+    )
+}
+
+fn observed_v2000(text: &str) -> Result<NativeLigandPreparation, NativeLigandError> {
+    observed(
+        text,
+        SdfVersion::V2000,
+        HydrogenAddition::ExplicitOnly,
+        OBSERVED,
+    )
+}
+
+#[test]
+fn observed_v2000_carbon_parity_is_opt_in_and_recorded() {
+    let (atoms, bonds) = tetrahedron();
+    let flag_clear = v2000(&atoms, &bonds, false);
+    // The strict default and an explicit Strict policy reject the same bytes.
+    for strict in [
+        prepare_sdf_ligand(
+            flag_clear.as_bytes(),
+            SdfVersion::V2000,
+            options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+        ),
+        observed(
+            &flag_clear,
+            SdfVersion::V2000,
+            HydrogenAddition::ExplicitOnly,
+            NativeStereoPolicy::Strict,
+        ),
+    ] {
+        assert!(matches!(
+            strict,
+            Err(NativeLigandError::Atom(
+                AtomId(1),
+                "tetrahedral center requires consistent absolute CTfile parity"
+            ))
+        ));
+    }
+    let admitted = observed_v2000(&flag_clear).unwrap();
+    assert_eq!(
+        admitted.stereo().tetrahedral_centers[0].parity,
+        ChiralParity::Ccw
+    );
+    let provenance = admitted.stereo_provenance();
+    assert_eq!(provenance.policy, OBSERVED);
+    assert_eq!(provenance.policy_identifier, STEREO_POLICY_OBSERVED_CARBON);
+    assert_eq!(provenance.coordinates, STEREO_COORDINATES);
+    assert_eq!(
+        provenance.observed_parity_centers,
+        [NativeAtomId::Source(AtomId(1))]
+    );
+    // The source record is carried unchanged; nothing was rewritten to chiral.
+    assert!(!admitted.source().chiral_flag);
+    assert_eq!(admitted.source().atoms[0].stereo_parity, 2);
+    exact_source_coords(&admitted);
+    // Options (and thus option-derived identities) are untouched.
+    assert_eq!(
+        admitted.options(),
+        options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly)
+    );
+
+    // A flagged record is the unchanged absolute rule; it relied on no relaxation.
+    let flagged = v2000(&atoms, &bonds, true);
+    let strict = prepare_sdf_ligand(
+        flagged.as_bytes(),
+        SdfVersion::V2000,
+        options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+    )
+    .unwrap();
+    assert_eq!(
+        strict.stereo_provenance().policy_identifier,
+        STEREO_POLICY_STRICT
+    );
+    assert!(strict
+        .stereo_provenance()
+        .observed_parity_centers
+        .is_empty());
+    let flagged_opt_in = observed_v2000(&flagged).unwrap();
+    assert!(flagged_opt_in
+        .stereo_provenance()
+        .observed_parity_centers
+        .is_empty());
+    assert_eq!(flagged_opt_in.stereo(), strict.stereo());
+    assert_eq!(flagged_opt_in.stereo(), admitted.stereo());
+}
+
+#[test]
+fn observed_v2000_carbon_parity_rejects_contradiction_and_missing_or_unknown_marks() {
+    let (mut atoms, bonds) = tetrahedron();
+    // Inverted parity, and the mirror-image geometry, both contradict the mark.
+    atoms[0].parity = 1;
+    assert!(matches!(
+        observed_v2000(&v2000(&atoms, &bonds, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "tetrahedral parity disagrees with the 3D conformer"
+        ))
+    ));
+    atoms[0].parity = 2;
+    let mut mirror = atoms;
+    for atom in &mut mirror {
+        atom.position[0] = -atom.position[0];
+    }
+    assert!(matches!(
+        observed_v2000(&v2000(&mirror, &bonds, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "tetrahedral parity disagrees with the 3D conformer"
+        ))
+    ));
+    // Absent (0), "either" (3) and undefined marks are never promoted.
+    for parity in [0, 3] {
+        atoms[0].parity = parity;
+        assert!(matches!(
+            observed_v2000(&v2000(&atoms, &bonds, false)),
+            Err(NativeLigandError::Atom(AtomId(1), _))
+        ));
+    }
+}
+
+#[test]
+fn observed_v2000_carbon_parity_is_limited_to_distinct_neutral_carbon() {
+    let (atoms, bonds) = tetrahedron();
+    // Quaternary N+ (with a methyl so the record still contains carbon).
+    let nitrogen = v2000(&atoms, &bonds, false)
+        .replacen(" C   0  0  2", " N   0  3  2", 1)
+        .replacen(" Cl  0  0  0", " C   0  0  0", 1);
+    assert!(nitrogen.contains(" N   0  3  2") && !nitrogen.contains(" Cl "));
+    let outcome = observed(
+        &nitrogen,
+        SdfVersion::V2000,
+        HydrogenAddition::CompleteValence,
+        OBSERVED,
+    );
+    assert!(matches!(
+        outcome,
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "tetrahedral center requires consistent absolute CTfile parity"
+        ))
+    ));
+    // Two interchangeable fluorines: not a stereocenter, so the mark is spurious.
+    let (mut tied, bonds) = tetrahedron();
+    tied[3] = atom("F", -1.1, 1.1, -1.1);
+    assert!(matches!(
+        observed_v2000(&v2000(&tied, &bonds, false)),
+        Err(NativeLigandError::Atom(AtomId(1), _))
+    ));
+}
+
+#[test]
+fn observed_v2000_carbon_parity_requires_robust_source_tetrahedron() {
+    let (mut atoms, bonds) = tetrahedron();
+    // Planar substituents give no 3D parity at all.
+    for atom in &mut atoms[1..] {
+        atom.position[2] = 0.;
+    }
+    atoms[1].position = [1., 0., 0.];
+    atoms[2].position = [-0.5, 0.87, 0.];
+    atoms[3].position = [-0.5, -0.87, 0.];
+    atoms[4].position = [0.0, 1.0, 0.];
+    assert!(observed_v2000(&v2000(&atoms, &bonds, false)).is_err());
+    // All substituents on one side: a nonzero signed volume, but the carbon
+    // is outside its neighbors, so the observed reading is refused.
+    atoms[1].position = [1., 0., 0.3];
+    atoms[2].position = [-0.5, 0.87, 0.3];
+    atoms[3].position = [-0.5, -0.87, 0.3];
+    atoms[4].position = [0., 0., 1.];
+    let mut messages = Vec::new();
+    for parity in [1, 2] {
+        atoms[0].parity = parity;
+        match observed_v2000(&v2000(&atoms, &bonds, false)) {
+            Err(NativeLigandError::Atom(AtomId(1), why)) => messages.push(why),
+            other => panic!("{other:?}"),
+        }
+    }
+    // Whichever mark agrees with the sign is still refused as non-robust.
+    assert!(
+        messages.contains(&"observed carbon parity requires robust source tetrahedral geometry")
+    );
+}
+
+#[test]
+fn observed_v2000_carbon_parity_implicit_hydrogen_follows_the_hydrogen_policy() {
+    let (atoms, bonds) = tetrahedron();
+    // Same stereocenter with the H left implicit.
+    let implicit = v2000(&atoms[..4], &bonds[..3], false);
+    let admitted = observed(
+        &implicit,
+        SdfVersion::V2000,
+        HydrogenAddition::CompleteValence,
+        OBSERVED,
+    )
+    .unwrap();
+    assert_eq!(
+        admitted.stereo().tetrahedral_centers[0].parity,
+        ChiralParity::Ccw
+    );
+    assert_eq!(
+        admitted.stereo_provenance().observed_parity_centers,
+        [NativeAtomId::Source(AtomId(1))]
+    );
+    assert!(matches!(
+        admitted.stereo_atom_ids()[4],
+        NativeAtomId::GeneratedHydrogen { .. }
+    ));
+    // Denied: no hydrogen addition requested, or no opt-in.
+    assert!(observed(
+        &implicit,
+        SdfVersion::V2000,
+        HydrogenAddition::ExplicitOnly,
+        OBSERVED
+    )
+    .is_err());
+    assert!(observed(
+        &implicit,
+        SdfVersion::V2000,
+        HydrogenAddition::CompleteValence,
+        NativeStereoPolicy::Strict
+    )
+    .is_err());
+}
+
+#[test]
+fn observed_carbon_parity_never_applies_to_v3000() {
+    let (atoms, bonds) = tetrahedron();
+    let flag_clear = v3000(&atoms, &bonds, false);
+    for policy in [NativeStereoPolicy::Strict, OBSERVED] {
+        assert!(matches!(
+            observed(
+                &flag_clear,
+                SdfVersion::V3000,
+                HydrogenAddition::ExplicitOnly,
+                policy
+            ),
+            Err(NativeLigandError::Atom(
+                AtomId(1),
+                "tetrahedral center requires consistent absolute CTfile parity"
+            ))
+        ));
+    }
+    // The flagged V3000 parent behavior is unchanged under the opt-in policy.
+    let flagged = v3000(&atoms, &bonds, true);
+    let parent = prepare(&flagged, NativeProfile::Vina);
+    let opted = observed(
+        &flagged,
+        SdfVersion::V3000,
+        HydrogenAddition::CompleteValence,
+        OBSERVED,
+    )
+    .unwrap();
+    assert_eq!(parent.stereo(), opted.stereo());
+    assert!(opted.stereo_provenance().observed_parity_centers.is_empty());
 }
