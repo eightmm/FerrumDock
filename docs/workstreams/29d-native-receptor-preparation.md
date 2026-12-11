@@ -214,3 +214,16 @@ and `--drop-hetero` fail closed.
   Vinardo direct intermolecular energy against a hand-written explicit PDBQT
   fixture for a probe atom beside an in-pocket EDO (and that the EDO changes
   the score). Unmeasured: any PB2 dataset recovery count, GPU, grid scoring.
+
+## CLI opt-in: retain complete neutral EDO/GOL
+
+`prepare-receptor-native` and `prepare-complex-native` accept
+`--retain-edo-gol`, calling `prepare_pdb_receptor_retaining_solvent`
+(PDB only, vina/vinardo only, incompatible with `--drop-hetero`; it composes
+with `--allow-fixed-*`, `--disulfides` and `--omit-incomplete-outside-box`).
+Omission of solvent is not exposed. The requested policy is appended to the
+cache option text (`retain-solvent=edo-gol-ccd-v1`) even when the input has no
+group, and `preparation.json` gains `retained_solvent_policy`,
+`retained_solvent_group_count` and `retained_solvent_groups` (model, chain,
+residue, atom names, source serials/lines and output serials). Without the
+switch the report and cache identity are byte-identical to before.

@@ -7,8 +7,9 @@ use fd_chem::gateway::SdfVersion;
 use fd_chem::native_embedding::{embed, parse_sdf_2d, parse_smiles, EmbedOptions};
 use fd_chem::native_ligand::export::{export_ligand, ExportOptions, PDBQT_NAME};
 use fd_chem::native_ligand::{
-    prepare_sdf_ligand, HydrogenAddition, HydrogenProvenance, NativeLigandOptions, NativeProfile,
-    PreparedLigandSystem, MAX_SDF_BYTES,
+    prepare_sdf_ligand_with_stereo_policy, HydrogenAddition, HydrogenProvenance, NativeAtomId,
+    NativeLigandOptions, NativeProfile, NativeStereoPolicy, PreparedLigandSystem, StereoProvenance,
+    MAX_SDF_BYTES,
 };
 use fd_chem::{load_prepared_molecule, sha256_hex, Element};
 use std::fmt::Write as _;
@@ -16,11 +17,12 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub(super) const HELP: &str = "ferrumdock prepare-ligand-native (--sdf PATH [--sdf-version v2000|v3000] [--2d] | --smiles TEXT) --out-dir DIR [--seed N] [--scoring vina|vinardo|ad4] [--hydrogens keep|complete] [--cache-dir DIR] [--overwrite]\n\
+pub(super) const HELP: &str = "ferrumdock prepare-ligand-native (--sdf PATH [--sdf-version v2000|v3000] [--2d] | --smiles TEXT) --out-dir DIR [--seed N] [--scoring vina|vinardo|ad4] [--hydrogens keep|complete] [--observed-v2000-carbon-stereo] [--cache-dir DIR] [--overwrite]\n\
      Prepare one ligand with the built-in native chemistry (no Python/RDKit/Meeko).\n\
      --sdf reads one 3D record (or a declared 2D record with --2d); --smiles embeds one conformer.\n\
      Writes ligand.pdbqt, ligand.fdmol and preparation.json, then reloads and validates them.\n\
      --hydrogens complete adds missing hydrogens to a 3D SDF only. --seed applies to embedding.\n\
+     --observed-v2000-carbon-stereo (3D V2000 --sdf only) admits an ordinary neutral carbon center with explicit atom parity 1/2 and a clear chiral flag only if the source coordinates independently reproduce that parity and are robustly tetrahedral; every other center stays strict. Source atom numbers of such centers are listed in preparation.json.\n\
      --cache-dir reuses a verified content-addressed preparation (key: input digest + options + version).\n\
      Existing outputs are never replaced without --overwrite. Defaults: vina, keep, seed 0.\n";
 
@@ -91,6 +93,7 @@ struct Prepared {
     source_sha256: String,
     smiles: Option<String>,
     options_text: String,
+    stereo: Option<StereoProvenance>,
 }
 
 fn scoring_label(profile: NativeProfile) -> &'static str {
@@ -108,6 +111,7 @@ fn describe(
     profile: NativeProfile,
     hydrogens: HydrogenAddition,
     seed: u64,
+    stereo: NativeStereoPolicy,
 ) -> (&'static str, String, String) {
     let scoring = scoring_label(profile);
     let (kind, digest, text) = match source {
@@ -129,7 +133,15 @@ fn describe(
             (
                 "sdf-3d",
                 sha256_hex(bytes),
-                format!("native 3d sdf {version:?} scoring={scoring} hydrogens={addition}"),
+                match stereo {
+                    NativeStereoPolicy::Strict => {
+                        format!("native 3d sdf {version:?} scoring={scoring} hydrogens={addition}")
+                    }
+                    other => format!(
+                        "native 3d sdf {version:?} scoring={scoring} hydrogens={addition} stereo={}",
+                        other.identifier()
+                    ),
+                },
             )
         }
     };
@@ -141,8 +153,9 @@ fn prepare(
     profile: NativeProfile,
     hydrogens: HydrogenAddition,
     seed: u64,
+    stereo: NativeStereoPolicy,
 ) -> Result<Prepared, CliError> {
-    let (kind, digest, options_text) = describe(&source, profile, hydrogens, seed);
+    let (kind, digest, options_text) = describe(&source, profile, hydrogens, seed, stereo);
     let embed_one = |graph: &fd_chem::native_embedding::Graph| {
         let ensemble = embed(
             graph,
@@ -158,6 +171,7 @@ fn prepare(
             .ok_or_else(|| exec("embedding produced no conformer"))?;
         conformer.prepare(graph, profile).map_err(exec)
     };
+    let mut stereo_provenance = None;
     let (prep, smiles) = match source {
         Source::Smiles(text) => {
             let graph = parse_smiles(&text).map_err(exec)?;
@@ -168,15 +182,19 @@ fn prepare(
             (embed_one(&graph)?, None)
         }
         Source::Sdf3d(bytes, version) => {
-            let prepared = prepare_sdf_ligand(
+            let prepared = prepare_sdf_ligand_with_stereo_policy(
                 &bytes,
                 version,
                 NativeLigandOptions {
                     profile,
                     hydrogen_addition: hydrogens,
                 },
+                stereo,
             )
             .map_err(exec)?;
+            if stereo != NativeStereoPolicy::Strict {
+                stereo_provenance = Some(prepared.stereo_provenance().clone());
+            }
             (
                 fd_chem::native_ligand::NativeConformerPreparation {
                     charges: prepared.charges().clone(),
@@ -195,6 +213,7 @@ fn prepare(
         source_sha256: digest,
         smiles,
         options_text,
+        stereo: stereo_provenance,
     })
 }
 
@@ -205,7 +224,10 @@ pub(crate) struct LigandJob {
     profile: NativeProfile,
     hydrogens: HydrogenAddition,
     seed: u64,
+    stereo: NativeStereoPolicy,
 }
+
+pub(crate) const LIGAND_SWITCHES: [&str; 2] = ["--2d", "--observed-v2000-carbon-stereo"];
 
 pub(crate) const LIGAND_VALUED: [&str; 5] = [
     "--sdf",
@@ -274,22 +296,41 @@ pub(crate) fn job_from(
     if !matches!(source, Source::Smiles(_) | Source::Sdf2d(_)) && has("--seed") {
         return Err(CliError::usage("--seed applies only to embedding input"));
     }
+    let stereo = if opt.switches.contains("--observed-v2000-carbon-stereo") {
+        match &source {
+            Source::Sdf3d(_, SdfVersion::V2000) => NativeStereoPolicy::ObservedV2000CarbonParity3d,
+            _ => {
+                return Err(CliError::usage(
+                    "--observed-v2000-carbon-stereo applies only to a 3D V2000 --sdf input",
+                ))
+            }
+        }
+    } else {
+        NativeStereoPolicy::Strict
+    };
     Ok(LigandJob {
         source,
         profile,
         hydrogens,
         seed,
+        stereo,
     })
 }
 
 /// Cache lookup or fresh preparation; does not touch the output directory.
 pub(crate) fn resolve_job(job: LigandJob, cache: Option<&Cache>) -> Result<Resolved, CliError> {
-    let (_, digest, options_text) = describe(&job.source, job.profile, job.hydrogens, job.seed);
+    let (_, digest, options_text) = describe(
+        &job.source,
+        job.profile,
+        job.hydrogens,
+        job.seed,
+        job.stereo,
+    );
     native_prep_cache::resolve(cache, Kind::Ligand, &digest, &options_text, || build(job))
 }
 
 fn build(job: LigandJob) -> Result<Bundle, CliError> {
-    let prepared = prepare(job.source, job.profile, job.hydrogens, job.seed)?;
+    let prepared = prepare(job.source, job.profile, job.hydrogens, job.seed, job.stereo)?;
     let id = format!("native-ligand-{}", &prepared.source_sha256[..12]);
     let exported = export_ligand(
         &prepared.system,
@@ -349,6 +390,28 @@ fn build(job: LigandJob) -> Result<Bundle, CliError> {
         pdbqt_sha,
         fdmol_sha
     );
+    if let Some(stereo) = &prepared.stereo {
+        // Additive, opt-in only: default reports stay byte-identical.
+        let centers = stereo
+            .observed_parity_centers
+            .iter()
+            .filter_map(|id| match id {
+                NativeAtomId::Source(atom) => Some(atom.0.to_string()),
+                NativeAtomId::GeneratedHydrogen { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tail = format!(
+            ",\n  \"stereo_policy\": {},\n  \"stereo_coordinates\": {},\n  \"observed_parity_source_atoms\": [{centers}]\n}}\n",
+            json_string(stereo.policy_identifier),
+            json_string(stereo.coordinates),
+        );
+        let end = report
+            .rfind("\n}\n")
+            .ok_or_else(|| exec("malformed report"))?;
+        report.truncate(end);
+        report.push_str(&tail);
+    }
     Ok(Bundle {
         pdbqt: exported.pdbqt,
         fdmol: exported.fdmol,
@@ -415,7 +478,7 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
             "--hydrogens",
             "--cache-dir",
         ],
-        &["--2d", "--overwrite"],
+        &["--2d", "--observed-v2000-carbon-stereo", "--overwrite"],
     )?;
     let out_dir = PathBuf::from(
         opt.values
@@ -451,11 +514,12 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-pub(super) const COMPLEX_HELP: &str = "ferrumdock prepare-complex-native (--pdb PATH | --mmcif PATH) [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero | --allow-fixed-zinc | --allow-fixed-divalent-ions] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] (--sdf PATH [--sdf-version v2000|v3000] [--2d] [--hydrogens keep|complete] | --smiles TEXT) [--seed N] [--scoring vina|vinardo|ad4] --out-dir DIR [--cache-dir DIR] [--overwrite] [--json]\n\
+pub(super) const COMPLEX_HELP: &str = "ferrumdock prepare-complex-native (--pdb PATH | --mmcif PATH) [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero | --allow-fixed-zinc | --allow-fixed-divalent-ions] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] [--retain-edo-gol] (--sdf PATH [--sdf-version v2000|v3000] [--2d] [--hydrogens keep|complete] [--observed-v2000-carbon-stereo] | --smiles TEXT) [--seed N] [--scoring vina|vinardo|ad4] --out-dir DIR [--cache-dir DIR] [--overwrite] [--json]\n\
      Prepare a receptor and a ligand natively in one step. Writes receptor.pdbqt, receptor.fdmol,\n\
      ligand.pdbqt, ligand.fdmol and complex-preparation.json (both reports) to --out-dir.\n\
      Both inputs are prepared and validated before any file is written, so a failure leaves no partial output.\n\
      --allow-fixed-zinc / --allow-fixed-divalent-ions keep explicit source PDB Zn or Zn/Mg/Ca/Mn HETATM sites as fixed +2 ions (PDB, vina/vinardo only; see prepare-receptor-native).\n\
+     --retain-edo-gol keeps complete neutral unlinked EDO/GOL HETATM groups as fixed receptor atoms; --observed-v2000-carbon-stereo applies the observed-parity carbon rule to a 3D V2000 --sdf. Both are independent opt-ins recorded in the reports and cache identity.\n\
      --scoring applies to both molecules. --cache-dir reuses verified per-molecule preparations.\n";
 
 const COMPLEX_REPORT_NAME: &str = "complex-preparation.json";
@@ -465,7 +529,8 @@ pub(super) fn run_complex(args: &[String]) -> Result<(), CliError> {
     valued.extend(crate::native_receptor_prepare::RECEPTOR_VALUED);
     valued.extend(LIGAND_VALUED);
     let mut switches = Vec::from(crate::native_receptor_prepare::RECEPTOR_SWITCHES);
-    switches.extend(["--2d", "--overwrite", "--json"]);
+    switches.extend(LIGAND_SWITCHES);
+    switches.extend(["--overwrite", "--json"]);
     let opt = Options::parse(args, &valued, &switches)?;
     let out_dir = PathBuf::from(
         opt.values

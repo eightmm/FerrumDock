@@ -889,3 +889,129 @@ fn fixed_ion_cli_conflicts_bad_records_and_composable_receptor_policies() {
         &format!("{cys_dir}/receptor.fdmol"),
     ]));
 }
+
+const EDO_NEAR: &str = "\
+HETATM   20  C1  EDO A 201       8.000   0.500   1.000  1.00 20.00           C
+HETATM   21  O1  EDO A 201       7.300   1.700   1.300  1.00 20.00           O
+HETATM   22  C2  EDO A 201       9.520   0.500   1.000  1.00 20.00           C
+HETATM   23  O2  EDO A 201      10.220   1.700   0.700  1.00 20.00           O
+";
+
+#[test]
+fn retain_edo_gol_is_an_explicit_recorded_opt_in_with_closed_conflicts() {
+    let scratch = Scratch::new("retain-edo");
+    let edo_pdb = scratch.path("edo.pdb");
+    let plain_pdb = scratch.path("plain.pdb");
+    fs::write(&edo_pdb, with_sites(EDO_NEAR)).unwrap();
+    fs::write(&plain_pdb, MINI_RECEPTOR_PDB).unwrap();
+
+    // Strict default still rejects any HETATM.
+    let strict_dir = scratch.path("strict");
+    let strict = prepare(&edo_pdb, &strict_dir, &[]);
+    assert!(!strict.status.success());
+    assert!(
+        stderr(&strict).contains("unsupported HETATM"),
+        "{}",
+        stderr(&strict)
+    );
+
+    let dir = scratch.path("retained");
+    assert_ok(&prepare(&edo_pdb, &dir, &["--retain-edo-gol"]));
+    let report = fs::read_to_string(Path::new(&dir).join("preparation.json")).unwrap();
+    assert!(
+        report.contains("\"retained_solvent_policy\": \"edo-gol-ccd-v1\""),
+        "{report}"
+    );
+    assert!(report.contains("\"retained_solvent_group_count\": 1"));
+    assert!(report.contains("\"residue_name\": \"EDO\""));
+    assert!(report.contains("\"source_serials\": [20, 21, 22, 23]"));
+    assert!(report.contains("\"atom_names\": [\"C1\", \"O1\", \"C2\", \"O2\"]"));
+    assert!(report.contains("\"output_serials\": ["));
+    assert!(report.contains("retain-solvent=edo-gol-ccd-v1"));
+    assert!(fs::read_to_string(Path::new(&dir).join("receptor.pdbqt"))
+        .unwrap()
+        .contains("HETATM"));
+
+    // No solvent in the input: same molecule files as the default, empty receipt;
+    // default reports carry no retention keys.
+    let (default_dir, empty_dir) = (scratch.path("default"), scratch.path("empty"));
+    assert_ok(&prepare(&plain_pdb, &default_dir, &[]));
+    assert_ok(&prepare(&plain_pdb, &empty_dir, &["--retain-edo-gol"]));
+    for name in ["receptor.pdbqt", "receptor.fdmol"] {
+        assert_eq!(
+            fs::read(Path::new(&default_dir).join(name)).unwrap(),
+            fs::read(Path::new(&empty_dir).join(name)).unwrap()
+        );
+    }
+    let default_report =
+        fs::read_to_string(Path::new(&default_dir).join("preparation.json")).unwrap();
+    assert!(!default_report.contains("retained_solvent"));
+    let empty_report = fs::read_to_string(Path::new(&empty_dir).join("preparation.json")).unwrap();
+    assert!(empty_report.contains("\"retained_solvent_groups\": []"));
+
+    // Composes with an already-qualified fixed-ion policy and disulfide inference.
+    let mixed_pdb = scratch.path("mixed.pdb");
+    fs::write(&mixed_pdb, with_sites(&format!("{EDO_NEAR}{ZN_SITE}"))).unwrap();
+    let both = scratch.path("both");
+    assert_ok(&prepare(
+        &mixed_pdb,
+        &both,
+        &[
+            "--retain-edo-gol",
+            "--allow-fixed-zinc",
+            "--disulfides",
+            "infer",
+        ],
+    ));
+    let both_report = fs::read_to_string(Path::new(&both).join("preparation.json")).unwrap();
+    assert!(both_report.contains("\"fixed_ion_count\": 1"));
+    assert!(both_report.contains("\"retained_solvent_group_count\": 1"));
+    // Without retention the same Zn-only run still rejects the EDO group.
+    assert!(!prepare(
+        &mixed_pdb,
+        &scratch.path("zn_only"),
+        &["--allow-fixed-zinc"]
+    )
+    .status
+    .success());
+
+    // Unsupported configurations fail closed with explicit usage errors.
+    for (tag, extra) in [
+        ("drop", vec!["--retain-edo-gol", "--drop-hetero"]),
+        ("ad4", vec!["--retain-edo-gol", "--scoring", "ad4"]),
+    ] {
+        let out = scratch.path(tag);
+        let res = prepare(&edo_pdb, &out, &extra);
+        assert!(!res.status.success(), "{tag}");
+        assert!(
+            stderr(&res).contains("--retain-edo-gol"),
+            "{tag}: {}",
+            stderr(&res)
+        );
+        assert!(!Path::new(&out).join("receptor.pdbqt").exists());
+    }
+    let cif = scratch.path("x.cif");
+    fs::write(&cif, "data_x\n").unwrap();
+    let res = bin(&[
+        "prepare-receptor-native",
+        "--mmcif",
+        &cif,
+        "--out-dir",
+        &scratch.path("cif"),
+        "--retain-edo-gol",
+    ]);
+    assert!(!res.status.success());
+    assert!(
+        stderr(&res).contains("--retain-edo-gol requires --pdb"),
+        "{}",
+        stderr(&res)
+    );
+
+    for sub in ["prepare-receptor-native", "prepare-complex-native"] {
+        let help = bin(&[sub, "--help"]);
+        assert!(
+            String::from_utf8_lossy(&help.stdout).contains("--retain-edo-gol"),
+            "{sub}"
+        );
+    }
+}

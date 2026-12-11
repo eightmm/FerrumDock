@@ -7,8 +7,9 @@ use fd_chem::gateway::PdbModelSelection;
 use fd_chem::native_ligand::NativeProfile;
 use fd_chem::native_receptor::export::{FDMOL_NAME, PDBQT_NAME};
 use fd_chem::native_receptor::{
-    prepare_mmcif_receptor, prepare_pdb_receptor, AltlocPolicy, DisulfidePolicy, FixedIonPolicy,
-    HeteroPolicy, HistidineState, NativeReceptorOptions, TerminiPolicy, MAX_RECEPTOR_BYTES,
+    prepare_mmcif_receptor, prepare_pdb_receptor, prepare_pdb_receptor_retaining_solvent,
+    AltlocPolicy, DisulfidePolicy, FixedIonPolicy, HeteroPolicy, HistidineState,
+    NativeReceptorOptions, TerminiPolicy, MAX_RECEPTOR_BYTES,
 };
 use fd_chem::{load_prepared_molecule, sha256_hex, HydrogenPolicy};
 use std::fmt::Write as _;
@@ -16,11 +17,12 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub(super) const HELP: &str = "ferrumdock prepare-receptor-native (--pdb PATH | --mmcif PATH) --out-dir DIR [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero | --allow-fixed-zinc | --allow-fixed-divalent-ions] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] [--scoring vina|vinardo|ad4] [--cache-dir DIR] [--overwrite]\n\
+pub(super) const HELP: &str = "ferrumdock prepare-receptor-native (--pdb PATH | --mmcif PATH) --out-dir DIR [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero | --allow-fixed-zinc | --allow-fixed-divalent-ions] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] [--retain-edo-gol] [--scoring vina|vinardo|ad4] [--cache-dir DIR] [--overwrite]\n\
      Prepare one standard-protein receptor with built-in Gasteiger-Marsili partial charges (no Python/RDKit/Meeko/AmberTools).\n\
      --allow-fixed-zinc and --allow-fixed-divalent-ions (mutually exclusive, PDB only, vina/vinardo only, incompatible with --drop-hetero) keep explicit source HETATM records as bond-free fixed +2 ions (--allow-fixed-zinc: Zn only; --allow-fixed-divalent-ions: Zn, Mg, Ca, Mn; an ion-free PDB prepares as usual);\n\
      each needs exact PDB element and matching atom/residue name (ZN, MG, CA, MN), a 2+ charge, occupancy 1.00, no altloc/residue/coordinate collision and no CONECT/LINK/SLTBRG. Not usable with AD4 or FerrumScore.\n\
      --chains accepts single-character chain IDs (e.g. A or AB). Without --drop-hetero or a fixed-ion opt-in, any HETATM fails closed (the fixed-ion opt-ins admit only their declared species above and still reject every other HETATM).\n\
+     --retain-edo-gol (PDB only, vina/vinardo only, incompatible with --drop-hetero) keeps every complete, neutral, unlinked standard EDO/GOL HETATM group as fixed receptor atoms with the exact CCD C/O graph; any partial, altloc, charged, linked or other HETATM fails closed. Source and output atom identity of each group is listed in preparation.json. It composes with --allow-fixed-*, --disulfides and --omit-incomplete-outside-box.\n\
      --disulfides infer also bonds mutual-nearest undeclared CYS SG pairs < 2.5 A (3-way contacts fail closed).
      --omit-incomplete-outside-box omits residues with missing heavy atoms only if > 8 A from the box ({center,size}); closer ones fail closed.
      Writes receptor.pdbqt, receptor.fdmol and preparation.json, then reloads and validates them.\n\
@@ -84,6 +86,7 @@ pub(crate) enum InputKind {
 pub(crate) struct ReceptorJob {
     input: InputKind,
     options: NativeReceptorOptions,
+    retain_solvent: bool,
 }
 
 pub(crate) const RECEPTOR_VALUED: [&str; 8] = [
@@ -97,7 +100,8 @@ pub(crate) const RECEPTOR_VALUED: [&str; 8] = [
     "--omit-incomplete-outside-box",
 ];
 
-pub(crate) const RECEPTOR_SWITCHES: [&str; 3] = [
+pub(crate) const RECEPTOR_SWITCHES: [&str; 4] = [
+    "--retain-edo-gol",
     "--drop-hetero",
     "--allow-fixed-zinc",
     "--allow-fixed-divalent-ions",
@@ -233,7 +237,29 @@ pub(crate) fn job_from(
         omit_incomplete_outside_box,
         fixed_ions,
     };
-    Ok(ReceptorJob { input, options })
+    let retain_solvent = opt.switches.contains("--retain-edo-gol");
+    if retain_solvent {
+        if opt.switches.contains("--drop-hetero") {
+            return Err(CliError::usage(
+                "--retain-edo-gol is incompatible with --drop-hetero",
+            ));
+        }
+        if matches!(input, InputKind::Mmcif(_)) {
+            return Err(CliError::usage(
+                "--retain-edo-gol requires --pdb; mmCIF linkage is not handled",
+            ));
+        }
+        if !matches!(profile, NativeProfile::Vina | NativeProfile::Vinardo) {
+            return Err(CliError::usage(
+                "--retain-edo-gol supports only --scoring vina or vinardo",
+            ));
+        }
+    }
+    Ok(ReceptorJob {
+        input,
+        options,
+        retain_solvent,
+    })
 }
 
 pub(crate) fn resolve_job(job: ReceptorJob, cache: Option<&Cache>) -> Result<Resolved, CliError> {
@@ -256,6 +282,12 @@ pub(crate) fn resolve_job(job: ReceptorJob, cache: Option<&Cache>) -> Result<Res
             ),
         fd_chem::native_receptor::OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM
     );
+    // Requested policy is part of the cache identity even if no group exists.
+    let options_text = if job.retain_solvent {
+        format!("{options_text} retain-solvent=edo-gol-ccd-v1")
+    } else {
+        options_text
+    };
     native_prep_cache::resolve(
         cache,
         Kind::Receptor,
@@ -268,6 +300,9 @@ pub(crate) fn resolve_job(job: ReceptorJob, cache: Option<&Cache>) -> Result<Res
 fn build(job: &ReceptorJob, source_kind: &str, bytes: &[u8]) -> Result<Bundle, CliError> {
     let options = &job.options;
     let receptor = match job.input {
+        InputKind::Pdb(_) if job.retain_solvent => {
+            prepare_pdb_receptor_retaining_solvent(bytes, options)
+        }
         InputKind::Pdb(_) => prepare_pdb_receptor(bytes, options),
         InputKind::Mmcif(_) => prepare_mmcif_receptor(bytes, options),
     }
@@ -322,7 +357,7 @@ fn build(job: &ReceptorJob, source_kind: &str, bytes: &[u8]) -> Result<Bundle, C
             .join(", ")
     );
     // Additive metadata: absent (byte-identical report) unless ions were retained.
-    let extra = if receptor.fixed_ions.is_empty() {
+    let mut extra = if receptor.fixed_ions.is_empty() {
         String::new()
     } else {
         let policy_id = options
@@ -361,6 +396,39 @@ fn build(job: &ReceptorJob, source_kind: &str, bytes: &[u8]) -> Result<Bundle, C
             sites.join(",\n"),
         )
     };
+    if job.retain_solvent {
+        let groups: Vec<String> = receptor
+            .retained_solvent_groups
+            .iter()
+            .map(|g| {
+                let join = |v: &mut dyn Iterator<Item = String>| v.collect::<Vec<_>>().join(", ");
+                format!(
+                    "    {{\"model\": {}, \"chain\": {}, \"residue_name\": {}, \"residue_seq\": {}, \"insertion_code\": {}, \"atom_names\": [{}], \"source_serials\": [{}], \"source_lines\": [{}], \"output_serials\": [{}]}}",
+                    g.model.map_or("null".to_owned(), |m| m.to_string()),
+                    json_string(&g.chain.to_string()),
+                    json_string(&g.residue_name),
+                    g.residue_seq,
+                    g.insertion_code
+                        .map_or("null".to_owned(), |c| json_string(&c.to_string())),
+                    join(&mut g.atom_names.iter().map(|n| json_string(n))),
+                    join(&mut g.source_serials.iter().map(|n| n.to_string())),
+                    join(&mut g.source_lines.iter().map(|n| n.to_string())),
+                    join(&mut g.output_serials.iter().map(|n| n.to_string())),
+                )
+            })
+            .collect();
+        let _ = write!(
+            extra,
+            ",\n  \"retained_solvent_policy\": \"edo-gol-ccd-v1\",\n  \"retained_solvent_group_count\": {},\n  \"retained_solvent_groups\": [{}{}]",
+            groups.len(),
+            if groups.is_empty() { "" } else { "\n" },
+            if groups.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n  ", groups.join(",\n"))
+            },
+        );
+    }
     let mut report = String::new();
     let _ = write!(
         report,

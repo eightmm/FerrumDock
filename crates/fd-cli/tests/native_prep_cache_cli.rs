@@ -526,3 +526,133 @@ fn receptor_cache_keys_isolate_disulfide_and_omit_box_policies() {
     let unique: std::collections::BTreeSet<_> = keys.iter().collect();
     assert_eq!(unique.len(), keys.len(), "{keys:?}");
 }
+
+fn parity_sdf(chiral: bool) -> String {
+    let atom = |x: f64, y: f64, z: f64, symbol: &str, parity: u8| {
+        format!("{x:10.4}{y:10.4}{z:10.4} {symbol:3} 0  0{parity:3}  0  0  0  0  0  0  0  0  0\n")
+    };
+    format!(
+        "parity\n     FerrumDock     3D\n\n  5  4  0  0{:>3}  0            999 V2000\n{}{}{}{}{}  1  2  1  0  0  0  0\n  1  3  1  0  0  0  0\n  1  4  1  0  0  0  0\n  1  5  1  0  0  0  0\nM  END\n$$$$\n",
+        u8::from(chiral),
+        atom(0., 0., 0., "C", 2),
+        atom(0.8, 0.8, 0.8, "F", 0),
+        atom(1., -1., -1., "Cl", 0),
+        atom(-1.1, 1.1, -1.1, "Br", 0),
+        atom(-0.63, -0.63, 0.63, "H", 0),
+    )
+}
+
+#[test]
+fn stereo_and_solvent_opt_ins_isolate_cache_keys_and_replay_with_receipts() {
+    let scratch = Scratch::new("opt-in-keys");
+    let pdb = setup(&scratch);
+    let sdf = scratch.path("lig.sdf");
+    fs::write(&sdf, parity_sdf(false)).unwrap();
+    let flagged = scratch.path("flagged.sdf");
+    fs::write(&flagged, parity_sdf(true)).unwrap();
+    let cache = scratch.path("cache");
+
+    // Receptor: same bytes, distinct identities for the requested policy.
+    let rec = |tag: &str, extra: &[&str]| {
+        let out = scratch.path(tag);
+        let mut args = vec![
+            "prepare-receptor-native",
+            "--pdb",
+            &pdb,
+            "--out-dir",
+            &out,
+            "--cache-dir",
+            &cache,
+        ];
+        args.extend_from_slice(extra);
+        let text = ok(&bin(&args));
+        (out, text)
+    };
+    let (_, base) = rec("r0", &[]);
+    let (ret_dir, retained) = rec("r1", &["--retain-edo-gol"]);
+    assert!(retained.contains("cache_hit = false"), "{retained}");
+    assert_ne!(key_of(&base), key_of(&retained));
+    let (replay_dir, replay) = rec("r2", &["--retain-edo-gol"]);
+    assert!(replay.contains("cache_hit = true"), "{replay}");
+    assert_eq!(key_of(&retained), key_of(&replay));
+    for name in ["receptor.pdbqt", "receptor.fdmol", "preparation.json"] {
+        assert_eq!(read(&ret_dir, name), read(&replay_dir, name), "{name}");
+    }
+
+    // Ligand: strict and observed policies never share an entry.
+    let lig = |tag: &str, src: &str, extra: &[&str]| {
+        let out = scratch.path(tag);
+        let mut args = vec![
+            "prepare-ligand-native",
+            "--sdf",
+            src,
+            "--out-dir",
+            &out,
+            "--cache-dir",
+            &cache,
+        ];
+        args.extend_from_slice(extra);
+        let text = ok(&bin(&args));
+        (out, text)
+    };
+    let (_, strict) = lig("l0", &flagged, &[]);
+    let (obs_dir, observed) = lig("l1", &flagged, &["--observed-v2000-carbon-stereo"]);
+    assert!(observed.contains("cache_hit = false"), "{observed}");
+    assert_ne!(key_of(&strict), key_of(&observed));
+    let (obs_replay, hit) = lig("l2", &flagged, &["--observed-v2000-carbon-stereo"]);
+    assert!(hit.contains("cache_hit = true"), "{hit}");
+    assert_eq!(key_of(&observed), key_of(&hit));
+    assert_eq!(
+        read(&obs_dir, "preparation.json"),
+        read(&obs_replay, "preparation.json")
+    );
+    // A strict miss on the flag-clear source is not rescued by the cache.
+    let bad = scratch.path("l3");
+    let rejected = bin(&[
+        "prepare-ligand-native",
+        "--sdf",
+        &sdf,
+        "--out-dir",
+        &bad,
+        "--cache-dir",
+        &cache,
+    ]);
+    assert!(!rejected.status.success());
+
+    // One complex pass with both opt-ins, replayed from the cache.
+    let run = |tag: &str| {
+        let out = scratch.path(tag);
+        let text = ok(&bin(&[
+            "prepare-complex-native",
+            "--pdb",
+            &pdb,
+            "--sdf",
+            &sdf,
+            "--hydrogens",
+            "keep",
+            "--retain-edo-gol",
+            "--observed-v2000-carbon-stereo",
+            "--cache-dir",
+            &cache,
+            "--out-dir",
+            &out,
+            "--json",
+        ]));
+        (out, text)
+    };
+    let (_, first) = run("c1");
+    assert!(
+        first.contains("\"retained_solvent_policy\": \"edo-gol-ccd-v1\""),
+        "{first}"
+    );
+    assert!(
+        first.contains("\"observed_parity_source_atoms\": [1]"),
+        "{first}"
+    );
+    let (second_dir, _) = run("c2");
+    assert!(first.contains("\"cache_hit\": false"), "{first}");
+    assert!(
+        String::from_utf8_lossy(&read(&second_dir, "complex-preparation.json"))
+            .contains("\"cache_hit\": true")
+    );
+}
