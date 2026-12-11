@@ -19,9 +19,12 @@ import fcntl
 import hashlib
 import json
 import lzma
+import math
+import os
 from numbers import Integral, Real
 from pathlib import Path
-import shutil
+import re
+import selectors
 import statistics
 import subprocess
 import sys
@@ -35,8 +38,149 @@ if str(BENCH_DIR) not in sys.path:
 import compare_engines as ce  # noqa: E402
 import run_external_panel as rep  # noqa: E402
 
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from freeze_sources import ID_RE as ROSTER_ID_RE, parse_roster  # noqa: E402
+
 RMSD_THRESHOLD = 2.0
 DEFAULT_SEEDS = (42, 43, 44, 45, 46)
+FULL_COHORT_TARGETS = 308
+PREPARED_FILES = ("receptor.pdbqt", "receptor.fdmol", "ligand.pdbqt", "ligand.fdmol", "box.json")
+# Statuses of rows whose preparation succeeded (legacy rows without prep_status).
+_PREPARED_ROW_STATUSES = frozenset({"completed", "dock_failed", "timeout", "eval_failed", "input_failed"})
+
+
+# Smoke fixtures may use any id that is safe as a single scratch-file path component.
+_SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", re.ASCII)
+
+
+def _safe_target_id(value) -> bool:
+    return isinstance(value, str) and bool(_SAFE_ID_RE.fullmatch(value)) and ".." not in value
+
+
+def _is_prepared_row(row: dict) -> bool:
+    prep = row.get("prep_status")
+    if prep is not None:
+        return prep == "prepared"
+    return row.get("status") in _PREPARED_ROW_STATUSES
+
+
+def plan_coverage(all_targets: list[dict], seeds: list[int], max_targets: int = 0) -> dict:
+    """Describe the planned row set. Row-count coverage only; says nothing about the published source."""
+    selected = all_targets[:max_targets] if max_targets > 0 else all_targets
+    ids = [t.get("target_id") if isinstance(t, dict) else None for t in selected]
+    # Full runs use the frozen roster grammar on the raw value (no coercion/strip/case-fold).
+    roster_ids = [i for i in ids if isinstance(i, str) and ROSTER_ID_RE.fullmatch(i)]
+    unique_ids = set(roster_ids)
+    unsafe = sum(1 for i in ids if not _safe_target_id(i))
+    seed_list = list(seeds)
+    truncated = len(selected) < len(all_targets)
+    planned_rows = len(selected) * len(seed_list)
+    full_size = (
+        not truncated
+        and len(selected) == FULL_COHORT_TARGETS
+        and len(unique_ids) == FULL_COHORT_TARGETS
+        and len(roster_ids) == len(ids)
+        and len(ids) == len(unique_ids)
+        and bool(seed_list)
+        and len(set(seed_list)) == len(seed_list)
+        and planned_rows == FULL_COHORT_TARGETS * len(seed_list)
+    )
+    return {
+        "coverage": "full-size" if full_size else "partial",
+        "full_size": full_size,
+        "expected_full_targets": FULL_COHORT_TARGETS,
+        "manifest_targets": len(all_targets),
+        "selected_targets": len(selected),
+        "unique_target_ids": len(unique_ids),
+        "empty_target_ids": sum(1 for i in ids if not (isinstance(i, str) and i.strip())),
+        "invalid_target_ids": len(ids) - len(roster_ids),
+        "unsafe_target_ids": unsafe,
+        "truncated": truncated,
+        "max_targets": max_targets,
+        "n_seeds": len(seed_list),
+        "unique_seeds": len(set(seed_list)),
+        "planned_rows": planned_rows,
+    }
+
+
+def validate_full_cohort(cov: dict) -> None:
+    """Raise ValueError if the plan is not a full-size row set; call before any side effect."""
+    problems = []
+    if cov["truncated"]:
+        problems.append(f"truncated by --max-targets {cov['max_targets']} ({cov['selected_targets']}/{cov['manifest_targets']})")
+    if cov["selected_targets"] != FULL_COHORT_TARGETS:
+        problems.append(f"{cov['selected_targets']} targets, expected {FULL_COHORT_TARGETS}")
+    if cov["empty_target_ids"]:
+        problems.append(f"{cov['empty_target_ids']} empty target_id values")
+    if cov["invalid_target_ids"]:
+        problems.append(f"{cov['invalid_target_ids']} target_id values not matching the roster ID grammar")
+    if cov["unique_target_ids"] != cov["selected_targets"] - cov["invalid_target_ids"]:
+        problems.append("duplicate target_id values")
+    elif cov["unique_target_ids"] != FULL_COHORT_TARGETS:
+        problems.append(f"{cov['unique_target_ids']} unique nonempty target_ids, expected {FULL_COHORT_TARGETS}")
+    if cov["n_seeds"] == 0:
+        problems.append("empty seed set")
+    elif cov["unique_seeds"] != cov["n_seeds"]:
+        problems.append("duplicate seeds")
+    if cov["planned_rows"] != FULL_COHORT_TARGETS * cov["unique_seeds"]:
+        problems.append(f"planned rows {cov['planned_rows']} != {FULL_COHORT_TARGETS} x {cov['unique_seeds']} unique seeds")
+    if problems:
+        raise ValueError("not a full-size PoseBusters v2 plan: " + "; ".join(problems))
+
+
+def _validate_plan(args, manifest: dict) -> tuple[list[dict], dict, str, dict | None]:
+    all_targets = manifest["targets"]
+    if not isinstance(all_targets, list) or not all_targets:
+        raise ValueError("prepared manifest requires a nonempty target list")
+    coverage = plan_coverage(all_targets, list(args.seeds), args.max_targets)
+    ids = [row.get("target_id") for row in all_targets if isinstance(row, dict)]
+    if (len(ids) != len(all_targets) or any(not _safe_target_id(tid) for tid in ids)
+            or len(set(ids)) != len(ids)):
+        raise ValueError("target IDs must be unique safe filename components")
+    if any(row.get("prep_status") not in ("prepared", "prep_failed", "missing_source") for row in all_targets):
+        raise ValueError("unsupported prepared-manifest prep_status")
+    if (not args.seeds or any(isinstance(s, bool) or not isinstance(s, int) for s in args.seeds)
+            or len(set(args.seeds)) != len(args.seeds)):
+        raise ValueError("seeds must be nonempty unique integers")
+    smoke = bool(getattr(args, "smoke", False) or args.max_targets > 0)
+    if getattr(args, "require_full_cohort", False) and smoke:
+        raise ValueError("--require-full-cohort conflicts with --smoke and --max-targets")
+    if not 1 <= args.num_modes <= 9 or args.max_targets < 0 or args.timeout_s <= 0:
+        raise ValueError("require 1..9 modes, nonnegative max-targets and positive timeout")
+    if any(getattr(args, key) < 0 for key in ("exhaustiveness", "mc_steps", "local_evals")):
+        raise ValueError("requested search budgets must be nonnegative (zero uses engine defaults)")
+    coverage["enforced"] = not smoke
+    if not smoke:
+        validate_full_cohort(coverage)
+        if tuple(args.seeds) != DEFAULT_SEEDS or args.skip_pb or args.num_modes != 9:
+            raise ValueError("full cohort requires seeds 42..46, nine modes and PB; use --smoke for diagnostics")
+    roster_receipt = None
+    roster = getattr(args, "expected_roster", None)
+    targets = all_targets[:args.max_targets] if args.max_targets > 0 else all_targets
+    exact_roster = False
+    if roster is not None:
+        roster_bytes = roster.read_bytes()
+        expected = set(parse_roster(roster_bytes))
+        if (not smoke and set(ids) != expected) or not set(ids) <= expected:
+            raise ValueError("prepared manifest target IDs differ from expected roster")
+        exact_roster = {row["target_id"] for row in targets} == expected
+        roster_receipt = {"name": roster.name, "sha256": hashlib.sha256(roster_bytes).hexdigest(),
+                          "count": len(expected)}
+    elif not smoke:
+        raise ValueError("full cohort requires --expected-roster with the frozen author roster")
+    coverage["roster_membership_checked"] = roster_receipt is not None
+    coverage["exact_roster_checked"] = exact_roster
+    return targets, coverage, "smoke" if smoke else "full_cohort", roster_receipt
+
+
+def _validate_records(records: list[dict], targets: list[dict], seeds: list[int]) -> None:
+    expected = Counter((row["target_id"], seed) for row in targets for seed in seeds)
+    actual = Counter((row["target_id"], row["seed"]) for row in records)
+    terminals = {"completed", "prep_failed", "missing_source", "input_failed", "dock_failed", "timeout", "eval_failed"}
+    if actual != expected or any(row.get("status") not in terminals for row in records):
+        raise RuntimeError("terminal records differ from the exact planned target/seed set")
 
 
 def _torsion_stratum(row: dict) -> str:
@@ -144,7 +288,8 @@ def _evaluate_pb_df(pb, pred_sdf: Path, ref_sdf: Path, rec_pdb: Path) -> list[di
         raise ValueError("duplicate PoseBusters output columns")
     indexed = {}
     for index, ser in df.iterrows():
-        if not isinstance(index, tuple) or not isinstance(index[-1], Integral):
+        if (not isinstance(index, tuple) or not index or isinstance(index[-1], bool)
+                or not isinstance(index[-1], Integral)):
             raise ValueError("PoseBusters output must identify the SDF pose position")
         position = int(index[-1])
         if position < 0 or position in indexed:
@@ -155,6 +300,7 @@ def _evaluate_pb_df(pb, pred_sdf: Path, ref_sdf: Path, rec_pdb: Path) -> list[di
         indexed[position] = {
             "pb_valid": not failed,
             "pb_rmsd_le_2": checks.get(rmsd_column),
+            "pb_checks": {key: checks.get(key) for key in required},
             "pb_failed_checks": failed,
             "pb_missing_checks": missing,
         }
@@ -163,17 +309,29 @@ def _evaluate_pb_df(pb, pred_sdf: Path, ref_sdf: Path, rec_pdb: Path) -> list[di
     return [indexed[i] for i in range(len(indexed))]
 
 
+def _lexical_abspath(path: str | os.PathLike) -> Path:
+    """Absolute path without following symlinks: a venv's python symlink must keep its venv."""
+    return Path(os.path.abspath(os.fspath(path)))
+
+
+class PoseBustersTransportError(RuntimeError):
+    """The helper was reaped; another attempt requires a new helper."""
+
+
 class PoseBustersWorker:
     """Persistent PoseBusters(config='redock') evaluator (in-process or isolated pb-venv subprocess)."""
 
-    def __init__(self, pb_python: Path | None):
+    def __init__(self, pb_python: Path | None, timeout_s: float = 180):
         self.pb = None
         self.proc: subprocess.Popen | None = None
         self.pb_version: str | None = None
+        self.enabled = pb_python is not None
+        self.timeout_s = timeout_s
+        self._response_buffer = b""
         if pb_python is None:
             return
         try:
-            if pb_python.resolve() == Path(sys.executable).resolve():
+            if _lexical_abspath(pb_python) == _lexical_abspath(sys.executable):
                 import posebusters
                 from posebusters import PoseBusters
                 self.pb = PoseBusters(config="redock")
@@ -182,40 +340,110 @@ class PoseBustersWorker:
         except ImportError:
             pass
         self.proc = subprocess.Popen(
-            [str(pb_python), str(Path(__file__).resolve()), "--pb-worker"],
+            [str(_lexical_abspath(pb_python)), str(Path(__file__).resolve()), "--pb-worker"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
         )
-        hello = json.loads(self.proc.stdout.readline())
-        self.pb_version = hello["posebusters_version"]
+        try:
+            line = self._readline()
+            if not line:
+                raise RuntimeError("PoseBusters worker failed to start")
+            hello = json.loads(line)
+            if not isinstance(hello, dict) or not isinstance(hello.get("posebusters_version"), str):
+                raise ValueError("malformed PoseBusters worker hello")
+            self.pb_version = hello["posebusters_version"]
+        except BaseException:
+            self._kill()
+            raise
+
+    def _readline(self) -> str:
+        assert self.proc is not None and self.proc.stdout is not None
+        deadline = time.monotonic() + self.timeout_s
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.proc.stdout, selectors.EVENT_READ)
+            while b"\n" not in self._response_buffer:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise TimeoutError("PoseBusters worker response timed out")
+                chunk = os.read(self.proc.stdout.fileno(), 65536)
+                if not chunk:
+                    raise RuntimeError("PoseBusters worker closed its response pipe")
+                self._response_buffer += chunk
+                if len(self._response_buffer) > 4 * 1024 * 1024:
+                    raise ValueError("PoseBusters worker response exceeds 4 MiB")
+        line, self._response_buffer = self._response_buffer.split(b"\n", 1)
+        return line.decode("utf-8")
+
+    def _kill(self) -> None:
+        proc = self.proc
+        self._response_buffer = b""
+        if proc is None:
+            return
+        try:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            finally:
+                # Also reap if kill failed (for example, the child already exited).
+                proc.wait(timeout=5)
+                self.proc = None
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream:
+                    with contextlib.suppress(OSError, ValueError):
+                        stream.close()
 
     def bust(self, poses_pdbqt: Path, graph_map: dict, tmp_sdf: Path) -> list[dict] | None:
         if self.pb is None and self.proc is None:
+            if self.enabled:
+                raise PoseBustersTransportError("requested PoseBusters worker is unavailable")
             return None
         if self.pb is not None:
             _build_pred_sdf(poses_pdbqt, graph_map, tmp_sdf)
             return _evaluate_pb_df(self.pb, tmp_sdf, Path(graph_map["ref_sdf"]), Path(graph_map["rec_pdb"]))
         assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
         req = {"poses_pdbqt": str(poses_pdbqt), "graph_map": graph_map, "tmp_sdf": str(tmp_sdf)}
-        self.proc.stdin.write(json.dumps(req) + "\n")
-        self.proc.stdin.flush()
-        line = self.proc.stdout.readline()
-        if not line:
-            err = self.proc.stderr.read() if self.proc.stderr else ""
-            raise RuntimeError(f"PoseBusters worker exited unexpectedly: {err[:300]}")
-        resp = json.loads(line)
+        try:
+            self.proc.stdin.write(json.dumps(req) + "\n")
+            self.proc.stdin.flush()
+            resp = json.loads(self._readline())
+            if (not isinstance(resp, dict) or type(resp.get("ok")) is not bool
+                    or (resp["ok"] and (not isinstance(resp.get("rows"), list)
+                                        or any(not isinstance(row, dict) for row in resp["rows"])))
+                    or (not resp["ok"] and not isinstance(resp.get("error"), str))):
+                raise ValueError("malformed PoseBusters worker response")
+        except BaseException as exc:
+            self._kill()
+            if isinstance(exc, Exception):
+                raise PoseBustersTransportError("PoseBusters worker transport failed") from exc
+            raise
         if not resp["ok"]:
             raise RuntimeError(resp["error"])
         return resp["rows"]
 
     def close(self) -> None:
         if self.proc is not None:
-            if self.proc.stdin:
-                self.proc.stdin.close()
-            self.proc.wait(timeout=10)
-            self.proc = None
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.close()
+                self.proc.wait(timeout=10)
+            except BaseException as exc:
+                self._kill()
+                if not isinstance(exc, (subprocess.TimeoutExpired, OSError)):
+                    raise
+            finally:
+                if self.proc is not None:
+                    for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                        if stream:
+                            with contextlib.suppress(OSError, ValueError):
+                                stream.close()
+                # A failed reap retains the process handle for the caller's cleanup retry.
+            if self.proc is not None:
+                self.proc = None
+            self._response_buffer = b""
 
 
 def _run_pb_worker_loop() -> None:
@@ -254,18 +482,127 @@ def _optional_lock(lock_path: Path | None):
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+DOCK_RUN_SCHEMA = "fd-dock-run-v1"
+AD4_DOCK_SCHEMA = "fd-ad4-dock-v1"
+MEASURED_SYMMETRY_METHOD = "rdkit_chiral_substruct"
+
+
+def _resolve_resident_mc(backend: str, scoring: str, requested: bool) -> dict:
+    """Resolve the --resident-mc flag; `dock --scoring ad4` rejects it on every backend."""
+    if not requested:
+        resolved, reason = False, "not-requested"
+    elif backend != "cuda":
+        resolved, reason = False, "cpu-backend"
+    elif scoring == "ad4":
+        resolved, reason = False, "unsupported-by-ad4-dock"
+    else:
+        resolved, reason = True, "requested"
+    return {"requested": bool(requested), "resolved": resolved, "reason": reason}
+
+
+def build_dock_command(args: argparse.Namespace, tdir: Path, run_dir: Path, seed: int,
+                       resident_mc: bool) -> list[str]:
+    cmd = [
+        str(args.ferrumdock.resolve()), "dock",
+        "--backend", args.backend,
+        "--scoring", args.scoring,
+        "--optimizer", args.optimizer,
+        "--receptor", str(tdir / "receptor.fdmol"),
+        "--ligand", str(tdir / "ligand.fdmol"),
+        "--box-json", str(tdir / "box.json"),
+        "--out-dir", str(run_dir),
+        "--seed", str(seed),
+        "--num-modes", str(args.num_modes),
+    ]
+    if resident_mc:
+        cmd.append("--resident-mc")
+    if args.exhaustiveness:
+        cmd.extend(["--exhaustiveness", str(args.exhaustiveness)])
+    if args.mc_steps:
+        cmd.extend(["--mc-steps", str(args.mc_steps)])
+    if args.local_evals:
+        cmd.extend(["--local-evals", str(args.local_evals)])
+    return cmd
+
+
+def _field(obj, *path):
+    """Return the value at `path`, or None when any level is absent or JSON null."""
+    for key in path:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(key)
+    return obj
+
+
+def _opt_number(value, label: str):
+    if value is None:
+        return None
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value < 0):
+        raise ValueError(f"engine manifest {label} is not a finite nonnegative number")
+    return value
+
+
+def _opt_count(value, label: str):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"engine manifest {label} is not a nonnegative integer")
+    return value
+
+
+def _opt_str(value, label: str):
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"engine manifest {label} is not a string")
+    return value
+
+
 def _read_manifest_metrics(manifest_path: Path) -> dict:
-    if not manifest_path.is_file():
-        return {}
+    """Map an engine manifest onto row metrics; a quantity the schema does not report stays None."""
     doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-    timing = doc.get("timing_ms") or {}
-    search_ms = timing.get("search_ms")
+    if not isinstance(doc, dict):
+        raise ValueError("engine manifest is not a JSON object")
+    schema = doc.get("schema_version")
+    for key in ("timing_ms", "configuration", "effort"):
+        if doc.get(key) is not None and not isinstance(doc[key], dict):
+            raise ValueError(f"engine manifest {key} is neither an object nor null")
+    cuda = doc.get("cuda_execution")
+    if cuda is not None and not isinstance(cuda, dict):
+        raise ValueError("engine manifest cuda_execution is neither an object nor null")
+    if schema == DOCK_RUN_SCHEMA:
+        search_ms = _opt_number(_field(doc, "timing_ms", "search_ms"), "timing_ms.search_ms")
+        out = {
+            "search_execution": _opt_str(_field(doc, "configuration", "search_execution"),
+                                         "configuration.search_execution"),
+            "search_label": None,
+            # fd-dock-run-v1 records refine_precision only; search precision is not serialized.
+            "search_precision": None,
+            "total_evaluations": _opt_count(_field(doc, "effort", "total_evaluations"),
+                                            "effort.total_evaluations"),
+            "joint_evaluations": None,
+            "energy_only_evaluations": _opt_count(_field(doc, "effort", "energy_only_evaluations"),
+                                                  "effort.energy_only_evaluations"),
+        }
+    elif schema == AD4_DOCK_SCHEMA:
+        search_ms = _opt_number(_field(doc, "timing_ms", "search"), "timing_ms.search")
+        out = {
+            # Execution is serialized only inside cuda_execution; the CPU path names no execution.
+            "search_execution": _opt_str(_field(cuda, "execution"), "cuda_execution.execution"),
+            "search_label": _opt_str(doc.get("search"), "search"),
+            "search_precision": _opt_str(doc.get("search_precision"), "search_precision"),
+            # AD4 reports joint (energy+gradient) and energy-only counts separately and no total.
+            "total_evaluations": None,
+            "joint_evaluations": _opt_count(doc.get("joint_evaluations"), "joint_evaluations"),
+            "energy_only_evaluations": _opt_count(doc.get("energy_only_evaluations"),
+                                                  "energy_only_evaluations"),
+        }
+    else:
+        raise ValueError(f"unsupported engine manifest schema_version {schema!r}")
     return {
-        "search_seconds": round(float(search_ms) / 1000.0, 5) if isinstance(search_ms, (int, float)) else None,
-        "execution": doc.get("execution"),
-        "ptx_sha256": doc.get("ptx_sha256") or doc.get("kernel_sha256"),
-        "search_precision": doc.get("search_precision"),
-        "evaluations": doc.get("evaluations"),
+        "engine_schema": schema,
+        "search_seconds": round(float(search_ms) / 1000.0, 5) if search_ms is not None else None,
+        "ptx_sha256": _opt_str(_field(cuda, "ptx_sha256"), "cuda_execution.ptx_sha256"),
+        **out,
     }
 
 
@@ -277,15 +614,25 @@ def summarize_records(records: list[dict], expected_pb: bool = True) -> dict:
     for r in records:
         by_target[r["target_id"]].append(r)
 
-    def rate_stats(pred_fn) -> dict:
-        hits = sum(1 for r in records if r["status"] == "completed" and pred_fn(r))
-        target_rates = [
-            (sum(1 for rr in trows if rr["status"] == "completed" and pred_fn(rr)), len(trows))
-            for trows in by_target.values()
-        ]
+    def rate_stats(pred_fn, measured_fn=None) -> dict:
+        def hit(r):
+            return r["status"] == "completed" and (measured_fn is None or measured_fn(r)) and pred_fn(r)
+        hits = sum(1 for r in records if hit(r))
+        target_rates = [(sum(1 for rr in trows if hit(rr)), len(trows)) for trows in by_target.values()]
         ci = rep.bootstrap_target_cluster_ci(target_rates)
         pct = round(100.0 * hits / n_planned, 2) if n_planned else None
-        return {"hits": hits, "planned": n_planned, "pct": pct, "ci95_pct": list(ci) if ci else None}
+        out = {"hits": hits, "planned": n_planned, "pct": pct, "ci95_pct": list(ci) if ci else None}
+        if measured_fn is not None:
+            # Completed rows whose endpoint could not be measured: non-hits, not measured failures.
+            out["unavailable"] = sum(1 for r in completed if not measured_fn(r))
+        return out
+
+    def sym_measured(r) -> bool:
+        # Legacy rows without a recorded method predate the label and are taken as measured.
+        return r.get("symmetry_method", MEASURED_SYMMETRY_METHOD) == MEASURED_SYMMETRY_METHOD
+
+    def joint_measured(r) -> bool:
+        return sym_measured(r) and r.get("top1_pb_valid") is not None
 
     walls = [float(r["wall_seconds"]) for r in records if isinstance(r.get("wall_seconds"), (int, float))]
     searches = [float(r["search_seconds"]) for r in completed if isinstance(r.get("search_seconds"), (int, float))]
@@ -300,33 +647,43 @@ def summarize_records(records: list[dict], expected_pb: bool = True) -> dict:
         "n_completed": len(completed),
         "n_failed": n_planned - len(completed),
         "status_counts": dict(Counter(r["status"] for r in records)),
-        "top1_sym_le_2": rate_stats(lambda r: isinstance(r.get("top1_sym_rmsd"), (int, float)) and r["top1_sym_rmsd"] <= RMSD_THRESHOLD),
-        "top9_sym_le_2": rate_stats(lambda r: isinstance(r.get("top9_sym_rmsd"), (int, float)) and r["top9_sym_rmsd"] <= RMSD_THRESHOLD),
+        "top1_sym_le_2": rate_stats(
+            lambda r: isinstance(r.get("top1_sym_rmsd"), (int, float)) and r["top1_sym_rmsd"] <= RMSD_THRESHOLD,
+            sym_measured),
+        "top9_sym_le_2": rate_stats(
+            lambda r: isinstance(r.get("top9_sym_rmsd"), (int, float)) and r["top9_sym_rmsd"] <= RMSD_THRESHOLD,
+            sym_measured),
         "top1_direct_le_2": rate_stats(lambda r: isinstance(r.get("top1_direct_rmsd"), (int, float)) and r["top1_direct_rmsd"] <= RMSD_THRESHOLD),
-        "top1_pb_valid": rate_stats(lambda r: r.get("top1_pb_valid") is True) if expected_pb else None,
+        "top1_pb_valid": rate_stats(lambda r: r.get("top1_pb_valid") is True,
+                                    lambda r: r.get("top1_pb_valid") is not None) if expected_pb else None,
         "top1_joint": rate_stats(
             lambda r: isinstance(r.get("top1_sym_rmsd"), (int, float))
             and r["top1_sym_rmsd"] <= RMSD_THRESHOLD
-            and r.get("top1_pb_valid") is True
+            and r.get("top1_pb_valid") is True,
+            joint_measured,
         ) if expected_pb else None,
-        "top9_joint": rate_stats(lambda r: r.get("top9_joint") is True) if expected_pb else None,
+        "top9_joint": rate_stats(lambda r: r.get("top9_joint") is True,
+                                 lambda r: sym_measured(r) and r.get("top9_joint") is not None) if expected_pb else None,
+        "symmetry_methods": dict(Counter(str(r.get("symmetry_method", "unrecorded")) for r in completed)),
         "wall_median_s": round(statistics.median(walls), 4) if walls else None,
         "wall_p90_s": round(rep.percentile(walls, 0.90), 4) if walls else None,
         "search_median_s": round(statistics.median(searches), 4) if searches else None,
+        "search_timed": len(searches),
+        "search_unavailable": len(completed) - len(searches),
         "top1_pb_failed_checks": dict(pb_fail_counts.most_common()),
     }
     return out
 
 
 def aggregate_all(records: list[dict], expected_pb: bool = True) -> dict:
-    """Compute overall, non-overlap subset, completed-only subset, and torsion strata summaries."""
+    """Compute overall, non-overlap, preparation-success and torsion-stratum summaries."""
     return {
         "overall": summarize_records(records, expected_pb=expected_pb),
         "exact_pdb_nonoverlap": summarize_records(
             [r for r in records if not r.get("exact_pdb_overlap", False)], expected_pb=expected_pb
         ),
         "prepared_only": summarize_records(
-            [r for r in records if r["status"] in ("completed", "dock_failed")], expected_pb=expected_pb
+            [r for r in records if _is_prepared_row(r)], expected_pb=expected_pb
         ),
         "by_torsion_stratum": {
             st: summarize_records([r for r in records if r.get("torsion_stratum") == st], expected_pb=expected_pb)
@@ -345,21 +702,29 @@ def _evaluate_run_result(
     graph_map: dict,
     pb_worker: PoseBustersWorker,
     tmp_sdf: Path,
+    symmetry_method: str | None = MEASURED_SYMMETRY_METHOD,
 ) -> dict:
-    """Evaluate RMSD + PoseBusters redock validity across Top-1..Top-9 without RMSD oracle reranking."""
+    """Evaluate RMSD + PoseBusters redock validity across Top-1..Top-9 without RMSD oracle reranking.
+
+    Without a measured symmetry method the direct endpoints are kept, while symmetry RMSD and
+    joint endpoints are recorded as unknown (None) rather than computed from the identity only.
+    """
     measured = rep.evaluate_pdbqt_poses(poses_path, template, heavy, reference, sym_perms)
-    # Also compute per-pose symmetry RMSD so Top-9 joint checks require the SAME pose to pass both.
+    measured["symmetry_method"] = symmetry_method
+    sym_known = symmetry_method == MEASURED_SYMMETRY_METHOD
+    if not sym_known:
+        measured["top1_sym_rmsd"] = None
+        measured["top9_sym_rmsd"] = None
     poses = ce.parse_poses(poses_path)[:9]
-    ref_xyz = [reference[s] for s in heavy]
-    expected_heavy_set = set(heavy)
     pb_rows = pb_worker.bust(poses_path, graph_map, tmp_sdf)
     if pb_rows is not None and len(pb_rows) != len(poses):
         raise ValueError("PoseBusters row count differs from evaluated pose count")
 
     top9_joint = False
-    top1_pb_valid = pb_rows[0]["pb_valid"] if pb_rows else None
-    top1_pb_failed = pb_rows[0]["pb_failed_checks"] if pb_rows else None
-    if pb_rows:
+    if pb_rows and sym_known:
+        # Per-pose symmetry RMSD so Top-9 joint checks require the SAME pose to pass both.
+        ref_xyz = [reference[s] for s in heavy]
+        expected_heavy_set = set(heavy)
         for idx, (atoms, _score) in enumerate(poses):
             if idx >= len(pb_rows):
                 break
@@ -376,197 +741,206 @@ def _evaluate_run_result(
                 top9_joint = True
                 break
 
-    measured["top1_pb_valid"] = top1_pb_valid
-    measured["top1_pb_failed_checks"] = top1_pb_failed
+    measured["top1_pb_valid"] = pb_rows[0]["pb_valid"] if pb_rows else None
+    measured["top1_pb_failed_checks"] = pb_rows[0]["pb_failed_checks"] if pb_rows else None
     measured["pb_pose_checks"] = pb_rows
-    measured["top9_joint"] = top9_joint if pb_rows is not None else None
+    measured["top9_joint"] = top9_joint if pb_rows is not None and sym_known else None
     return measured
 
 
+def _require_symmetry_evaluator() -> None:
+    """Full receipts need RDKit in the outer interpreter, independently of the PB helper."""
+    try:
+        from rdkit import Chem
+
+        mol = Chem.MolFromSmiles("C")
+        if mol is None or not mol.GetSubstructMatches(mol, uniquify=False, useChirality=True, maxMatches=4096):
+            raise ValueError("symmetry matching unavailable")
+    except Exception as exc:
+        raise RuntimeError("full cohort requires working RDKit symmetry evaluation in the outer Python; "
+                           "invoke the runner with the pinned chemistry interpreter (separate from --pb-python)") from exc
+
+
 def run_benchmark(args: argparse.Namespace) -> dict:
-    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    manifest_bytes = args.manifest.read_bytes()
+    manifest = json.loads(manifest_bytes)
     if manifest.get("schema") != "fd-posebusters-v2-prepared-v1":
         raise ValueError(f"unexpected prepared manifest schema: {manifest.get('schema')!r}")
-
-    targets = manifest["targets"]
-    ids = [row["target_id"] for row in targets]
-    if len(set(ids)) != len(ids):
-        raise ValueError("duplicate target IDs in prepared manifest")
-    if not args.seeds or len(set(args.seeds)) != len(args.seeds):
-        raise ValueError("seeds must be nonempty and unique")
-    if not 1 <= args.num_modes <= 9 or args.max_targets < 0:
-        raise ValueError("require 1..9 output modes and nonnegative max-targets")
-    scope = "smoke" if args.smoke or args.max_targets > 0 else "full_cohort"
-    if scope == "full_cohort" and (
-        len(targets) != 308 or tuple(args.seeds) != DEFAULT_SEEDS
-        or args.skip_pb or args.num_modes != 9
-    ):
-        raise ValueError("full cohort requires 308 targets, seeds 42..46, nine modes and PB; use --smoke for diagnostics")
-    if args.max_targets > 0:
-        targets = targets[:args.max_targets]
-    if not targets:
-        raise ValueError("no selected targets")
+    targets, coverage, scope, roster_receipt = _validate_plan(args, manifest)
+    if scope == "full_cohort":
+        _require_symmetry_evaluator()
     binary_sha256 = _sha256(args.ferrumdock)
-    manifest_sha256 = _sha256(args.manifest)
-
-    pb_python = None if args.skip_pb else args.pb_python.resolve()
+    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+    resident = _resolve_resident_mc(args.backend, args.scoring, args.resident_mc)
+    pb_python = None if args.skip_pb else _lexical_abspath(args.pb_python)
     records: list[dict] = []
     args.out_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = args.out_dir / "runs.jsonl.xz"
     summary_path = args.out_dir / "summary.json"
-    if jsonl_path.exists() or summary_path.exists():
+    if os.path.lexists(jsonl_path) or os.path.lexists(summary_path):
         raise FileExistsError("benchmark receipts already exist; choose a fresh output directory")
-    pb_worker = PoseBustersWorker(pb_python)
 
-    try:
-        with tempfile.TemporaryDirectory(prefix="fd-pb-run-") as tmp_root:
-            tmp_dir = Path(tmp_root)
-            for idx, row in enumerate(targets, 1):
-                tid = row["target_id"]
-                stratum = _torsion_stratum(row)
-                prep_status = row["prep_status"]
-                input_error = None
-                if prep_status == "prepared":
-                    try:
-                        tdir = Path(row["target_dir"])
-                        for name in ("receptor.pdbqt", "receptor.fdmol", "ligand.pdbqt",
-                                     "ligand.fdmol", "box.json"):
-                            if _sha256(tdir / name) != row["prepared_sha256"][name]:
-                                raise ValueError(f"prepared SHA-256 mismatch: {name}")
-                        template, heavy, reference, graph_map = _load_target_geometry(tdir)
-                        sym_perms, symmetry_status = rep.rdkit_symmetry_permutations(tdir, heavy, reference)
-                    except Exception as exc:
-                        input_error = str(exc)
-
-                for seed in args.seeds:
-                    base = {
-                        "target_id": tid,
-                        "pdb_id": row["pdb_id"],
-                        "ccd_id": row["ccd_id"],
-                        "seed": seed,
-                        "exact_pdb_overlap": bool(row.get("exact_pdb_overlap", False)),
-                        "active_torsions": row.get("active_torsions"),
-                        "torsion_stratum": stratum,
-                        "prep_status": prep_status,
-                        "backend": args.backend,
-                        "scoring": args.scoring,
-                        "optimizer": args.optimizer,
-                        "prepared_sha256": row.get("prepared_sha256"),
+    # Publish complete files with no-replace hard links on the same filesystem.
+    # Only private staging is removed on failure: final paths may belong to competitors.
+    with tempfile.TemporaryDirectory(prefix=".fd-pb-receipts-", dir=args.out_dir) as staging:
+        staged_records = Path(staging) / jsonl_path.name
+        staged_summary = Path(staging) / summary_path.name
+        pb_worker = PoseBustersWorker(pb_python, timeout_s=args.timeout_s)
+        helper_restarts = 0
+        helper_failed = False
+        try:
+            with tempfile.TemporaryDirectory(prefix="fd-pb-run-") as tmp_root:
+                tmp_dir = Path(tmp_root)
+                for idx, row in enumerate(targets, 1):
+                    tid = row["target_id"]
+                    prep_status = row["prep_status"]
+                    input_error = None
+                    input_hashes = {}
+                    declared = row.get("prepared_sha256")
+                    declared = declared if isinstance(declared, dict) else {}
+                    prepared_hashes = {
+                        name: value for name in PREPARED_FILES
+                        if isinstance(value := declared.get(name), str) and re.fullmatch(r"[0-9a-f]{64}", value)
                     }
-                    if prep_status != "prepared":
-                        base["status"] = prep_status
-                        base["failure_reason"] = row.get("rejection_reason")
-                        records.append(base)
-                        continue
+                    if prep_status == "prepared":
+                        try:
+                            tdir = Path(row["target_dir"])
+                            for name in PREPARED_FILES:
+                                input_hashes[name] = _sha256(tdir / name)
+                                if input_hashes[name] != row["prepared_sha256"][name]:
+                                    raise ValueError("prepared SHA-256 mismatch: " + name)
+                            for name in ("ligand_graph_map.json", "crystal_ligand_heavy.json"):
+                                input_hashes[name] = _sha256(tdir / name)
+                            template, heavy, reference, graph_map = _load_target_geometry(tdir)
+                            for key in ("ref_sdf", "rec_pdb"):
+                                input_hashes[key] = _sha256(Path(graph_map[key]))
+                            sym_perms, sym_method = rep.rdkit_symmetry_permutations(tdir, heavy, reference)
+                        except Exception as exc:
+                            input_error = f"target artifact validation: {type(exc).__name__}"
 
-                    if input_error is not None:
-                        base["status"] = "input_failed"
-                        base["failure_reason"] = input_error
-                        records.append(base)
-                        continue
-                    base["symmetry_status"] = symmetry_status
-                    run_dir = tmp_dir / f"{tid}_s{seed}"
-                    if run_dir.exists():
-                        shutil.rmtree(run_dir)
-                    cmd = [
-                        str(args.ferrumdock.resolve()), "dock",
-                        "--backend", args.backend,
-                        "--scoring", args.scoring,
-                        "--optimizer", args.optimizer,
-                        "--receptor", str(tdir / "receptor.fdmol"),
-                        "--ligand", str(tdir / "ligand.fdmol"),
-                        "--box-json", str(tdir / "box.json"),
-                        "--out-dir", str(run_dir),
-                        "--seed", str(seed),
-                        "--num-modes", str(args.num_modes),
-                    ]
-                    if args.backend == "cuda" and args.resident_mc:
-                        cmd.append("--resident-mc")
-                    if args.exhaustiveness:
-                        cmd.extend(["--exhaustiveness", str(args.exhaustiveness)])
-                    if args.mc_steps:
-                        cmd.extend(["--mc-steps", str(args.mc_steps)])
-                    if args.local_evals:
-                        cmd.extend(["--local-evals", str(args.local_evals)])
-
-                    lock = args.gpu_lock if args.backend == "cuda" else None
-                    t0 = time.monotonic()
-                    try:
-                        with _optional_lock(lock):
-                            proc = subprocess.run(
-                                cmd, capture_output=True, text=True, timeout=args.timeout_s
-                            )
-                        wall_s = round(time.monotonic() - t0, 5)
-                    except subprocess.TimeoutExpired:
-                        base["status"] = "timeout"
-                        base["wall_seconds"] = round(time.monotonic() - t0, 5)
-                        base["failure_reason"] = f"timeout after {args.timeout_s}s"
-                        records.append(base)
-                        continue
-
-                    base["wall_seconds"] = wall_s
-                    if proc.returncode != 0 or not (run_dir / "poses.pdbqt").is_file():
-                        base["status"] = "dock_failed"
-                        base["failure_reason"] = (proc.stderr or proc.stdout).strip()[-240:] or f"rc={proc.returncode}"
-                        records.append(base)
-                        continue
-
-                    try:
-                        run_manifest = run_dir / "manifest.json"
-                        base["run_manifest_sha256"] = _sha256(run_manifest)
-                        base.update(_read_manifest_metrics(run_manifest))
-                        tmp_sdf = tmp_dir / f"{tid}_s{seed}_pred.sdf"
-                        measured = _evaluate_run_result(
-                            run_dir / "poses.pdbqt", template, heavy, reference,
-                            sym_perms, graph_map, pb_worker, tmp_sdf,
-                        )
-                        if tmp_sdf.exists():
-                            tmp_sdf.unlink()
-                        base.update(measured)
-                        base["status"] = "completed"
-                    except Exception as exc:
-                        base["status"] = "eval_failed"
-                        base["failure_reason"] = str(exc)
-                    shutil.rmtree(run_dir, ignore_errors=True)
-                    records.append(base)
-                if idx % 20 == 0 or idx == len(targets):
-                    done_ok = sum(1 for r in records if r["status"] == "completed")
-                    print(f"[{idx}/{len(targets)}] rows={len(records)} completed={done_ok}", flush=True)
-    finally:
-        pb_version = pb_worker.pb_version
-        pb_worker.close()
-
-    with lzma.open(jsonl_path, "xt", encoding="utf-8") as fh:
-        for r in records:
-            fh.write(json.dumps(r, sort_keys=True) + "\n")
-
-    agg = aggregate_all(records, expected_pb=(pb_python is not None))
-    summary = {
-        "schema": "fd-posebusters-v2-summary-v1",
-        "generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "manifest_path": str(args.manifest),
-        "manifest_sha256": manifest_sha256,
-        "ferrumdock_bin_sha256": binary_sha256,
-        "run_scope": scope,
-        "selected_target_count": len(targets),
-        "full_cohort_target_count": 308,
-        "requested_exhaustiveness": args.exhaustiveness,
-        "requested_mc_steps": args.mc_steps,
-        "requested_local_evals": args.local_evals,
-        "num_modes": args.num_modes,
-        "timeout_s": args.timeout_s,
-        "prep_arm": manifest.get("prep_arm"),
-        "ferrumdock_bin": str(args.ferrumdock.resolve()),
-        "backend": args.backend,
-        "scoring": args.scoring,
-        "optimizer": args.optimizer,
-        "resident_mc": bool(args.backend == "cuda" and args.resident_mc),
-        "seeds": list(args.seeds),
-        "posebusters_version": pb_version,
-        "aggregates": agg,
-    }
-    with summary_path.open("x", encoding="utf-8") as stream:
-        stream.write(json.dumps(summary, indent=2) + "\n")
+                    for seed in args.seeds:
+                        base = {
+                            "target_id": tid,
+                            "pdb_id": row.get("pdb_id"),
+                            "ccd_id": row.get("ccd_id"),
+                            "seed": seed,
+                            "exact_pdb_overlap": bool(row.get("exact_pdb_overlap", False)),
+                            "active_torsions": row.get("active_torsions"),
+                            "torsion_stratum": _torsion_stratum(row),
+                            "prep_status": prep_status,
+                            "backend": args.backend,
+                            "scoring": args.scoring,
+                            "optimizer": args.optimizer,
+                            "resident_mc": resident["resolved"],
+                            "prepared_sha256": dict(prepared_hashes),
+                            "input_sha256": dict(input_hashes),
+                        }
+                        if prep_status != "prepared":
+                            base["status"] = prep_status
+                            base["failure_reason"] = "see rejection_reason in hashed prepared manifest"
+                            records.append(base)
+                            continue
+                        if input_error is not None:
+                            base["status"] = "input_failed"
+                            base["failure_reason"] = input_error
+                            records.append(base)
+                            continue
+                        base["symmetry_status"] = sym_method
+                        if helper_failed:
+                            if helper_restarts >= 1:
+                                raise RuntimeError("PoseBusters helper recovery exhausted; run aborted without summary")
+                            # Recovery never repeats docking for the failed/completed seed.
+                            pb_worker.close()
+                            pb_worker = PoseBustersWorker(pb_python, timeout_s=args.timeout_s)
+                            helper_restarts += 1
+                            helper_failed = False
+                        # Release scratch artifacts after every attempt, including timeouts and failures.
+                        with tempfile.TemporaryDirectory(prefix=f"{tid}_s{seed}_", dir=tmp_dir) as attempt:
+                            run_dir = Path(attempt) / "dock"
+                            tmp_sdf = Path(attempt) / "pred.sdf"
+                            cmd = build_dock_command(args, tdir, run_dir, seed, resident["resolved"])
+                            lock = args.gpu_lock if args.backend == "cuda" else None
+                            t0 = time.monotonic()
+                            try:
+                                with _optional_lock(lock):
+                                    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                                          timeout=args.timeout_s)
+                            except (subprocess.TimeoutExpired, OSError) as exc:
+                                base["status"] = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "dock_failed"
+                                base["wall_seconds"] = round(time.monotonic() - t0, 5)
+                                base["failure_reason"] = f"dock execution: {type(exc).__name__}"
+                                records.append(base)
+                                continue
+                            base["wall_seconds"] = round(time.monotonic() - t0, 5)
+                            base["exit_code"] = proc.returncode
+                            if proc.returncode != 0 or not (run_dir / "poses.pdbqt").is_file():
+                                base["status"] = "dock_failed"
+                                base["failure_reason"] = "nonzero exit or missing poses.pdbqt"
+                                records.append(base)
+                                continue
+                            try:
+                                base["poses_sha256"] = _sha256(run_dir / "poses.pdbqt")
+                                base["run_manifest_sha256"] = _sha256(run_dir / "manifest.json")
+                                base.update(_read_manifest_metrics(run_dir / "manifest.json"))
+                                measured = _evaluate_run_result(
+                                    run_dir / "poses.pdbqt", template, heavy, reference,
+                                    sym_perms, graph_map, pb_worker, tmp_sdf, symmetry_method=sym_method,
+                                )
+                                base.update(measured)
+                                base["status"] = "completed"
+                            except Exception as exc:
+                                base["status"] = "eval_failed"
+                                base["failure_reason"] = f"result evaluation: {type(exc).__name__}"
+                                helper_failed = isinstance(exc, PoseBustersTransportError)
+                            except BaseException:
+                                # Reap before TemporaryDirectory can remove the helper's inputs.
+                                pb_worker.close()
+                                raise
+                            records.append(base)
+                    if idx % 20 == 0 or idx == len(targets):
+                        done_ok = sum(1 for r in records if r["status"] == "completed")
+                        print(f"[{idx}/{len(targets)}] rows={len(records)} completed={done_ok}", flush=True)
+        finally:
+            pb_version = pb_worker.pb_version
+            pb_worker.close()
+        _validate_records(records, targets, args.seeds)
+        with lzma.open(staged_records, "xt", encoding="utf-8") as rows_stream:
+            for row in records:
+                rows_stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
+        summary = {
+            "schema": "fd-posebusters-v2-summary-v1",
+            "metrics_version": "fd-posebusters-v2-metrics-v2",
+            "generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "manifest_path": args.manifest.name,
+            "manifest_sha256": manifest_sha256,
+            "ferrumdock_bin": args.ferrumdock.name,
+            "ferrumdock_bin_sha256": binary_sha256,
+            "records_sha256": _sha256(staged_records),
+            "expected_roster": roster_receipt,
+            "run_scope": scope,
+            "full_cohort_target_count": FULL_COHORT_TARGETS,
+            "selected_target_count": len(targets),
+            "prep_arm": manifest.get("prep_arm"),
+            "backend": args.backend,
+            "scoring": args.scoring,
+            "optimizer": args.optimizer,
+            "requested_exhaustiveness": args.exhaustiveness,
+            "requested_mc_steps": args.mc_steps,
+            "requested_local_evals": args.local_evals,
+            "num_modes": args.num_modes,
+            "timeout_s": args.timeout_s,
+            "resident_mc": resident["resolved"],
+            "resident_mc_policy": resident,
+            "seeds": list(args.seeds),
+            "plan_coverage": {**coverage, "records": len(records)},
+            "posebusters_version": pb_version,
+            "posebusters_helper_restarts": helper_restarts,
+            "aggregates": aggregate_all(records, expected_pb=(pb_python is not None)),
+        }
+        staged_summary.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        os.link(staged_records, jsonl_path)
+        # summary.json is the completion marker and is never visible partially written.
+        os.link(staged_summary, summary_path)
     return summary
 
 
@@ -589,7 +963,10 @@ def main() -> None:
     parser.add_argument("--num-modes", type=int, default=9)
     parser.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS))
     parser.add_argument("--max-targets", type=int, default=0, help="limit targets; implies smoke scope")
-    parser.add_argument("--smoke", action="store_true", help="label partial/diagnostic runs explicitly")
+    parser.add_argument("--smoke", action="store_true", help="label diagnostic runs explicitly")
+    parser.add_argument("--expected-roster", type=Path, help="frozen author roster; required for full-cohort runs")
+    parser.add_argument("--require-full-cohort", action="store_true",
+                        help="require full scope (the default); conflicts with --smoke/--max-targets")
     parser.add_argument("--timeout-s", type=int, default=180)
     parser.add_argument("--pb-python", type=Path, default=REPO_ROOT / "data/local/pb-venv/bin/python")
     parser.add_argument("--skip-pb", action="store_true")

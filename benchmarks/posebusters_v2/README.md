@@ -2,9 +2,9 @@
 
 **Decision:** use only the final published 308-complex PoseBusters v2 cohort for
 the next representative search evaluation. Keep existing panel_v1/v2 for
-development/regression; do not add another new dataset now. This PR adds an
-offline source manifest importer, not benchmark results or a completed
-preparation pipeline.
+development/regression; do not add another new dataset now. The Python tooling
+imports frozen sources, prepares inputs and records docking/evaluation attempts.
+Its implementation is not evidence of benchmark results or scientific qualification.
 
 ## Source and freeze
 
@@ -40,7 +40,7 @@ during authoring; operator must verify roster authenticity and member layout,
 then freeze the generated digest and review missing entries before execution.
 No synthetic roster or invented overlap counts.
 
-## Preparation contract (next implementation step)
+## Preparation contract
 
 Reuse existing FerrumDock pinned preparation and metric helpers rather than
 a new chemistry engine. Use supplied protein PDB (preserve relevant cofactors
@@ -90,6 +90,110 @@ Scope: one benchmark, no additional cohort, no benchmark runs or large
 data commits in this PR. Existing search policy handoff #190 remains
 responsible for algorithm implementation.
 
-## Runner receipt integrity
+## Runner receipts and offline checks
 
-A full-cohort run requires 308 distinct prepared-manifest target IDs (including failed preparation rows), the five frozen seeds, PB checks and nine requested modes. Use `--smoke` for diagnostics, including a partial prepared manifest; `--max-targets` also implies smoke scope. Summaries identify scope and preserve executable/manifest hashes and requested budgets. Required PB binary checks come from the installed redock configuration: missing, NaN and nonbinary outputs fail closed, PB RMSD is separate, and pose positions must map exactly to the ranked returned poses. Prepared file digest failures become explicit terminal rows. Use fresh output directories. This does not yet implement matched-budget comparison to the cooperative policy or independently verify the official roster; no docking benchmark was run in this change.
+`run_posebusters_v2.py` defaults to full-cohort scope: exactly the frozen author
+roster's 308 distinct target IDs, seeds 42–46 in order, nine requested modes and
+PB evaluation. Supply `--expected-roster` with the reviewed author roster file;
+the runner checks exact membership, not just count or identifier grammar, and
+records its SHA-256. The operator still owns roster authenticity. Failed
+preparation and missing-source rows must remain in the prepared manifest.
+Roster and prepared-manifest receipts hash the same byte snapshots that are
+parsed and validated. `exact_roster_checked` describes the selected target set;
+a smoke subset can pass `roster_membership_checked` without being the full roster.
+
+Use `--smoke` for diagnostic runs, including partial manifests, alternate seeds,
+fewer requested modes or `--skip-pb`. A positive `--max-targets N` implies smoke scope,
+even if N does not truncate the manifest. The retained `--require-full-cohort`
+flag explicitly requires full scope and conflicts with either smoke option.
+Existing budget, backend, scorer, optimizer and `--no-resident-mc` flags retain
+their names. Zero budget overrides leave the engine default in effect; no
+budget or seed is silently reduced. Resident MC is omitted for CPU and AD4,
+with requested/resolved policy and reason recorded. This runner uses the legacy
+`dock` CLI and its JSON manifests; it does not request canonical dataset output.
+
+For example, after separate source/preparation validation:
+
+```sh
+data/local/chem-venv/bin/python benchmarks/posebusters_v2/run_posebusters_v2.py \
+  --manifest data/local/posebusters_v2/prepared_manifest.json \
+  --expected-roster data/local/posebusters_v2/posebusters_pdb_ccd_ids.txt \
+  --ferrumdock target/release/ferrumdock \
+  --pb-python data/local/pb-venv/bin/python \
+  --out-dir data/local/posebusters_v2/run_receipts
+```
+
+Here `data/local/chem-venv/bin/python` denotes the pinned chemistry interpreter
+with RDKit 2026.9.3 (the preparation environment also pins Meeko 0.8.0); adapt
+the relative environment location to the reviewed installation. The outer
+interpreter computes symmetry RMSD, while `--pb-python` independently selects
+the PoseBusters environment and reconstructs predicted SDFs there. Full runs
+require a successful outer RDKit import and symmetry-capability probe before
+creating output or starting helpers/docking. A healthy PB helper alone is
+insufficient. `--smoke` permits direct-only evaluation if outer RDKit is absent;
+its symmetry/joint endpoints remain unavailable. Per-target unavailable
+symmetry remains distinct from a missing run-wide evaluation environment.
+
+Each selected target × seed must have exactly one terminal record. Prepared
+artifact or digest failures are `input_failed`; docking failures, timeouts and
+result/manifest/PB evaluation failures are `dock_failed`, `timeout` and
+`eval_failed`. Every terminal remains in the overall, nonoverlap and stratum
+denominators to which its target belongs. `prepared_only` uses preparation
+status, so it includes every failure after successful preparation. A terminal
+identity check detects missing, duplicate, substituted or nonterminal records.
+
+The summary keeps schema `fd-posebusters-v2-summary-v1` and declares endpoint
+semantics as `fd-posebusters-v2-metrics-v2`. It records scope, requested options,
+resolved resident policy, PB version, plan coverage, executable/prepared-manifest
+hashes, roster receipt and the compressed records' hash. Per-run receipts hash
+validated inputs (including reference/map artifacts), poses and engine manifest
+before scratch cleanup. Receipts contain basenames and digests, with no absolute
+machine paths or raw subprocess/exception messages; failure details remain in
+the hashed prepared manifest where applicable.
+
+Engine metric dispatch accepts only `fd-dock-run-v1` and `fd-ad4-dock-v1`.
+Their search timings, execution labels, precision and evaluation counters have
+different locations and meanings. Missing quantities stay JSON null, including
+Vina search precision and AD4 total evaluations; joint and energy-only counts
+are separate. Invalid manifests become evaluation errors. An unavailable
+symmetry method leaves symmetry/joint endpoints null and cannot count as a hit;
+the available direct RMSD and PB-only endpoints remain separate. Aggregate
+unavailable/timing counts accompany planned denominators.
+
+Required PB binary columns come from the installed redock configuration.
+Missing, NaN and nonbinary values fail closed. PB RMSD is separate from
+geometry validity. Per-pose check maps and failed/missing check names are
+retained; unique contiguous PB positions and exact returned-pose cardinality
+preserve rank. Top-9 joint success requires the same pose to satisfy both tests.
+
+Use fresh output locations. Existing receipts, including dangling symlinks,
+are rejected before work. Completed files are staged privately under the output
+directory, then published with atomic no-replace hard links: compressed records
+first, `summary.json` last as the completion marker, bound to those records by
+SHA-256. No partial or empty summary is exposed. Competing outputs and unrelated
+files are preserved. Exceptions and interruptions remove only private staging;
+a failure between the two links may leave complete records without a summary.
+Such a run is incomplete and requires a fresh output location. Final paths are
+never deleted for rollback because they may have been replaced by another writer.
+
+The helper interpreter keeps its lexical venv path rather than resolving its
+executable symlink. Helper responses have a timeout and 4 MiB limit; cleanup
+waits ten seconds for EOF, then kills and waits at most five seconds. Transport
+faults (including write/flush failures) kill and reap the helper and clear its
+response buffer before attempt cleanup. The affected row is `eval_failed`;
+before another prepared attempt the runner permits one helper restart per run,
+recorded as `posebusters_helper_restarts`. It never repeats a docked seed.
+Unavailable recovery or a second fault requiring recovery aborts without a
+summary. A helper-reported evaluation error stays a per-row failure without
+restarting a healthy helper. Interruptions propagate after helper cleanup.
+Attempt scratch is removed after each terminal, and dock stdout/stderr are
+discarded to avoid accumulating captured logs.
+
+```sh
+git diff --check
+python3 -m unittest discover -s benchmarks/tests -v
+```
+
+These offline synthetic checks establish Python accounting and receipt
+contracts only. No real cohort, helper-environment qualification, matched-budget
+cooperative-policy comparison or docking performance was measured here.
