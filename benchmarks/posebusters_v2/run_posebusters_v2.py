@@ -16,8 +16,10 @@ from collections import Counter, defaultdict
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import json
 import lzma
+from numbers import Integral, Real
 from pathlib import Path
 import shutil
 import statistics
@@ -98,19 +100,67 @@ def _build_pred_sdf(
     return written
 
 
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _binary_check(value) -> bool | None:
+    """Never treat a missing/NaN/string result as a successful binary check."""
+    if isinstance(value, bool):
+        return value
+    cls = type(value)
+    if cls.__module__ == "numpy" and cls.__name__ in ("bool_", "bool"):
+        return bool(value)
+    if isinstance(value, Real) and value in (0, 1):
+        return bool(value)
+    return None
+
+
+def _required_pb_columns(pb) -> tuple[list[str], str]:
+    # The installed redock config declares chosen binary outputs. Use its
+    # rename/suffix contract rather than a stale hand-maintained column list.
+    # See upstream PoseBusters._make_table and _collect_in_table.
+    checks = []
+    rmsd = []
+    for module in pb.config["modules"]:
+        for key in module.get("chosen_binary_test_output", []):
+            name = module.get("rename_outputs", {}).get(
+                key, key + module.get("rename_suffix", "")
+            ).lower().replace(" ", "_")
+            (rmsd if module["function"] == "rmsd" else checks).append(name)
+    if not checks or len(set(checks)) != len(checks) or len(rmsd) != 1 or rmsd[0] in checks:
+        raise ValueError("unexpected PoseBusters redock binary-check contract")
+    return checks, rmsd[0]
+
+
 def _evaluate_pb_df(pb, pred_sdf: Path, ref_sdf: Path, rec_pdb: Path) -> list[dict]:
+    required, rmsd_column = _required_pb_columns(pb)
     df = pb.bust(str(pred_sdf), str(ref_sdf), str(rec_pdb))
-    rows = []
-    for _, ser in df.iterrows():
-        checks = {str(col): bool(val) for col, val in ser.items()}
-        geom_checks = {k: v for k, v in checks.items() if k != "rmsd_≤_2å"}
-        failed = sorted(k for k, v in geom_checks.items() if not v)
-        rows.append({
-            "pb_valid": len(failed) == 0,
-            "pb_rmsd_le_2": checks.get("rmsd_≤_2å"),
+    if len(set(df.columns)) != len(df.columns):
+        raise ValueError("duplicate PoseBusters output columns")
+    indexed = {}
+    for index, ser in df.iterrows():
+        if not isinstance(index, tuple) or not isinstance(index[-1], Integral):
+            raise ValueError("PoseBusters output must identify the SDF pose position")
+        position = int(index[-1])
+        if position < 0 or position in indexed:
+            raise ValueError("invalid or duplicate PoseBusters pose position")
+        checks = {str(col): _binary_check(val) for col, val in ser.items()}
+        failed = sorted(k for k in required if checks.get(k) is not True)
+        missing = sorted(k for k in required if checks.get(k) is None)
+        indexed[position] = {
+            "pb_valid": not failed,
+            "pb_rmsd_le_2": checks.get(rmsd_column),
             "pb_failed_checks": failed,
-        })
-    return rows
+            "pb_missing_checks": missing,
+        }
+    if sorted(indexed) != list(range(len(indexed))):
+        raise ValueError("non-contiguous PoseBusters pose positions")
+    return [indexed[i] for i in range(len(indexed))]
 
 
 class PoseBustersWorker:
@@ -299,10 +349,12 @@ def _evaluate_run_result(
     """Evaluate RMSD + PoseBusters redock validity across Top-1..Top-9 without RMSD oracle reranking."""
     measured = rep.evaluate_pdbqt_poses(poses_path, template, heavy, reference, sym_perms)
     # Also compute per-pose symmetry RMSD so Top-9 joint checks require the SAME pose to pass both.
-    poses = ce.parse_poses(poses_path)
+    poses = ce.parse_poses(poses_path)[:9]
     ref_xyz = [reference[s] for s in heavy]
     expected_heavy_set = set(heavy)
     pb_rows = pb_worker.bust(poses_path, graph_map, tmp_sdf)
+    if pb_rows is not None and len(pb_rows) != len(poses):
+        raise ValueError("PoseBusters row count differs from evaluated pose count")
 
     top9_joint = False
     top1_pb_valid = pb_rows[0]["pb_valid"] if pb_rows else None
@@ -326,6 +378,7 @@ def _evaluate_run_result(
 
     measured["top1_pb_valid"] = top1_pb_valid
     measured["top1_pb_failed_checks"] = top1_pb_failed
+    measured["pb_pose_checks"] = pb_rows
     measured["top9_joint"] = top9_joint if pb_rows is not None else None
     return measured
 
@@ -336,14 +389,34 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         raise ValueError(f"unexpected prepared manifest schema: {manifest.get('schema')!r}")
 
     targets = manifest["targets"]
+    ids = [row["target_id"] for row in targets]
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate target IDs in prepared manifest")
+    if not args.seeds or len(set(args.seeds)) != len(args.seeds):
+        raise ValueError("seeds must be nonempty and unique")
+    if not 1 <= args.num_modes <= 9 or args.max_targets < 0:
+        raise ValueError("require 1..9 output modes and nonnegative max-targets")
+    scope = "smoke" if args.smoke or args.max_targets > 0 else "full_cohort"
+    if scope == "full_cohort" and (
+        len(targets) != 308 or tuple(args.seeds) != DEFAULT_SEEDS
+        or args.skip_pb or args.num_modes != 9
+    ):
+        raise ValueError("full cohort requires 308 targets, seeds 42..46, nine modes and PB; use --smoke for diagnostics")
     if args.max_targets > 0:
         targets = targets[:args.max_targets]
+    if not targets:
+        raise ValueError("no selected targets")
+    binary_sha256 = _sha256(args.ferrumdock)
+    manifest_sha256 = _sha256(args.manifest)
 
     pb_python = None if args.skip_pb else args.pb_python.resolve()
-    pb_worker = PoseBustersWorker(pb_python)
     records: list[dict] = []
     args.out_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = args.out_dir / "runs.jsonl.xz"
+    summary_path = args.out_dir / "summary.json"
+    if jsonl_path.exists() or summary_path.exists():
+        raise FileExistsError("benchmark receipts already exist; choose a fresh output directory")
+    pb_worker = PoseBustersWorker(pb_python)
 
     try:
         with tempfile.TemporaryDirectory(prefix="fd-pb-run-") as tmp_root:
@@ -352,10 +425,18 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                 tid = row["target_id"]
                 stratum = _torsion_stratum(row)
                 prep_status = row["prep_status"]
+                input_error = None
                 if prep_status == "prepared":
-                    tdir = Path(row["target_dir"])
-                    template, heavy, reference, graph_map = _load_target_geometry(tdir)
-                    sym_perms, _ = rep.rdkit_symmetry_permutations(tdir, heavy, reference)
+                    try:
+                        tdir = Path(row["target_dir"])
+                        for name in ("receptor.pdbqt", "receptor.fdmol", "ligand.pdbqt",
+                                     "ligand.fdmol", "box.json"):
+                            if _sha256(tdir / name) != row["prepared_sha256"][name]:
+                                raise ValueError(f"prepared SHA-256 mismatch: {name}")
+                        template, heavy, reference, graph_map = _load_target_geometry(tdir)
+                        sym_perms, symmetry_status = rep.rdkit_symmetry_permutations(tdir, heavy, reference)
+                    except Exception as exc:
+                        input_error = str(exc)
 
                 for seed in args.seeds:
                     base = {
@@ -370,6 +451,7 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                         "backend": args.backend,
                         "scoring": args.scoring,
                         "optimizer": args.optimizer,
+                        "prepared_sha256": row.get("prepared_sha256"),
                     }
                     if prep_status != "prepared":
                         base["status"] = prep_status
@@ -377,6 +459,12 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                         records.append(base)
                         continue
 
+                    if input_error is not None:
+                        base["status"] = "input_failed"
+                        base["failure_reason"] = input_error
+                        records.append(base)
+                        continue
+                    base["symmetry_status"] = symmetry_status
                     run_dir = tmp_dir / f"{tid}_s{seed}"
                     if run_dir.exists():
                         shutil.rmtree(run_dir)
@@ -423,8 +511,10 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                         records.append(base)
                         continue
 
-                    base.update(_read_manifest_metrics(run_dir / "manifest.json"))
                     try:
+                        run_manifest = run_dir / "manifest.json"
+                        base["run_manifest_sha256"] = _sha256(run_manifest)
+                        base.update(_read_manifest_metrics(run_manifest))
                         tmp_sdf = tmp_dir / f"{tid}_s{seed}_pred.sdf"
                         measured = _evaluate_run_result(
                             run_dir / "poses.pdbqt", template, heavy, reference,
@@ -446,7 +536,7 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         pb_version = pb_worker.pb_version
         pb_worker.close()
 
-    with lzma.open(jsonl_path, "wt", encoding="utf-8") as fh:
+    with lzma.open(jsonl_path, "xt", encoding="utf-8") as fh:
         for r in records:
             fh.write(json.dumps(r, sort_keys=True) + "\n")
 
@@ -455,6 +545,16 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         "schema": "fd-posebusters-v2-summary-v1",
         "generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "manifest_path": str(args.manifest),
+        "manifest_sha256": manifest_sha256,
+        "ferrumdock_bin_sha256": binary_sha256,
+        "run_scope": scope,
+        "selected_target_count": len(targets),
+        "full_cohort_target_count": 308,
+        "requested_exhaustiveness": args.exhaustiveness,
+        "requested_mc_steps": args.mc_steps,
+        "requested_local_evals": args.local_evals,
+        "num_modes": args.num_modes,
+        "timeout_s": args.timeout_s,
         "prep_arm": manifest.get("prep_arm"),
         "ferrumdock_bin": str(args.ferrumdock.resolve()),
         "backend": args.backend,
@@ -465,7 +565,8 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         "posebusters_version": pb_version,
         "aggregates": agg,
     }
-    (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    with summary_path.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(summary, indent=2) + "\n")
     return summary
 
 
@@ -487,7 +588,8 @@ def main() -> None:
     parser.add_argument("--local-evals", type=int, default=0)
     parser.add_argument("--num-modes", type=int, default=9)
     parser.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS))
-    parser.add_argument("--max-targets", type=int, default=0)
+    parser.add_argument("--max-targets", type=int, default=0, help="limit targets; implies smoke scope")
+    parser.add_argument("--smoke", action="store_true", help="label partial/diagnostic runs explicitly")
     parser.add_argument("--timeout-s", type=int, default=180)
     parser.add_argument("--pb-python", type=Path, default=REPO_ROOT / "data/local/pb-venv/bin/python")
     parser.add_argument("--skip-pb", action="store_true")

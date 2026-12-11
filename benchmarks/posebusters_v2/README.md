@@ -89,3 +89,7 @@ revision and PTX hash before running.
 Scope: one benchmark, no additional cohort, no benchmark runs or large
 data commits in this PR. Existing search policy handoff #190 remains
 responsible for algorithm implementation.
+
+## Runner receipt integrity
+
+A full-cohort run requires 308 distinct prepared-manifest target IDs (including failed preparation rows), the five frozen seeds, PB checks and nine requested modes. Use `--smoke` for diagnostics, including a partial prepared manifest; `--max-targets` also implies smoke scope. Summaries identify scope and preserve executable/manifest hashes and requested budgets. Required PB binary checks come from the installed redock configuration: missing, NaN and nonbinary outputs fail closed, PB RMSD is separate, and pose positions must map exactly to the ranked returned poses. Prepared file digest failures become explicit terminal rows. Use fresh output directories. This does not yet implement matched-budget comparison to the cooperative policy or independently verify the official roster; no docking benchmark was run in this change.

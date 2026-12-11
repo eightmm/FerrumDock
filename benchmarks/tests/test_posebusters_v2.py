@@ -123,6 +123,45 @@ class TestPoseBustersSources(unittest.TestCase):
         self.assertEqual(agg["exact_pdb_nonoverlap"]["n_planned"], 3)
         self.assertEqual(agg["exact_pdb_nonoverlap"]["top1_joint"]["hits"], 1)
 
+    def test_pb_missing_or_nonbinary_checks_fail_closed_and_positions_are_sorted(self):
+        class Frame:
+            columns = ["sanity", "clash", "rmsd_≤_2å"]
+
+            def iterrows(self):
+                return iter([
+                    (("pose.sdf", "", 1), {"sanity": True, "clash": True, "rmsd_≤_2å": False}),
+                    (("pose.sdf", "", 0), {"sanity": float("nan"), "clash": "False", "rmsd_≤_2å": True}),
+                ])
+
+        class PB:
+            config = {"modules": [
+                {"function": "rdkit_sanity", "chosen_binary_test_output": ["sanity", "clash", "missing"]},
+                {"function": "rmsd", "chosen_binary_test_output": ["r"],
+                 "rename_outputs": {"r": "RMSD ≤ 2Å"}},
+            ]}
+
+            def bust(self, *_args):
+                return Frame()
+
+        rows = RUN._evaluate_pb_df(PB(), Path("pred"), Path("ref"), Path("rec"))
+        self.assertFalse(rows[0]["pb_valid"])
+        self.assertEqual(rows[0]["pb_failed_checks"], ["clash", "missing", "sanity"])
+        self.assertTrue(rows[0]["pb_rmsd_le_2"])
+        self.assertFalse(rows[1]["pb_valid"])
+        self.assertEqual(rows[1]["pb_missing_checks"], ["missing"])
+        PB.config["modules"][0]["chosen_binary_test_output"].remove("missing")
+        rows = RUN._evaluate_pb_df(PB(), Path("pred"), Path("ref"), Path("rec"))
+        self.assertTrue(rows[1]["pb_valid"])
+        self.assertFalse(rows[1]["pb_rmsd_le_2"])
+
+    def test_pb_binary_values_are_strict(self):
+        for value in (None, float("nan"), float("inf"), "", "true", 2):
+            self.assertIsNone(RUN._binary_check(value))
+        self.assertTrue(RUN._binary_check(True))
+        self.assertFalse(RUN._binary_check(False))
+        self.assertTrue(RUN._binary_check(1))
+        self.assertFalse(RUN._binary_check(0))
+
     def test_load_target_geometry_allows_start_conf_different_from_crystal(self):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
