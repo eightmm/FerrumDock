@@ -3079,18 +3079,7 @@ fn canonical_screen_rejects_unsupported_requests_before_any_work() {
                 "cuda",
             ],
         ),
-        (
-            "resume",
-            &[
-                "--parquet-dir",
-                "P",
-                "--result-schema",
-                "v1",
-                "--refine-direct",
-                "rescore",
-                "--resume",
-            ],
-        ),
+        ("preview-resume", &["--parquet-dir", "P", "--resume"]),
         (
             "shards",
             &[
@@ -3369,5 +3358,311 @@ fn canonical_screen_failed_task_request_binds_box_values_never_paths() {
     let j = digests("j20", boxed("same", "one", 20.0));
     assert_eq!(j, digests("j20-moved", boxed("same", "two", 20.0)));
     assert_ne!(j, digests("j24", boxed("same", "three", 24.0)));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// ---- `screen --resume --result-schema v1`: canonical results through the journal.
+
+/// Cells of every canonical row without the columns derived from the run id.
+fn canonical_projection(dataset: &Path) -> Vec<String> {
+    let mut rows = Vec::new();
+    for table in ["molecules", "conformers", "tasks", "poses"] {
+        for batch in canonical_batches(dataset, table) {
+            for row in 0..batch.num_rows() {
+                let cells: Vec<_> = batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .zip(batch.columns())
+                    .filter(|(field, _)| {
+                        !matches!(
+                            field.name().as_str(),
+                            "run_id" | "pose_id" | "parent_pose_id" | "evaluations"
+                        )
+                    })
+                    .map(|(field, column)| format!("{}={:?}", field.name(), column.slice(row, 1)))
+                    .collect();
+                rows.push(format!("{table}:{}", cells.join("|")));
+            }
+        }
+    }
+    rows
+}
+
+#[cfg(target_os = "linux")]
+fn resume_args<'a>(dataset: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
+        "--parquet-dir",
+        dataset,
+        "--result-schema",
+        "v1",
+        "--refine-direct",
+        "rescore",
+        "--resume",
+    ];
+    if !extra.contains(&"--seed") {
+        args.extend(["--seed", "3"]);
+    }
+    // Options the caller overrides replace the default.
+    let mut fast = CANONICAL_FAST.to_vec();
+    if extra.contains(&"--num-modes") {
+        let at = fast.iter().position(|a| *a == "--num-modes").unwrap();
+        fast.drain(at..at + 2);
+    }
+    args.extend_from_slice(&fast);
+    args.extend_from_slice(extra);
+    args
+}
+
+#[cfg(target_os = "linux")]
+fn tree(root: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                out.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn canonical_resume_screen_matches_the_fresh_dataset_and_seals_each_task_once() {
+    let ferrumdock = PinnedScreen::new();
+    let dir = scratch("canonical-resume");
+    let manifest = mixed_canonical_manifest(&dir);
+    let (fresh, fresh_dataset) = canonical_screen(&manifest, &dir, "fresh", &[]);
+    assert_eq!(fresh.status.code(), Some(1));
+
+    let dataset = dir.join("resumed");
+    let out = dir.join("resumed-out");
+    let args = resume_args(dataset.to_str().unwrap(), &[]);
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("2 of 4 tasks did not complete"));
+    assert_eq!(validated_poses(&dataset), 4);
+    // Terminal rows, work and final coordinates equal the fresh route's.
+    assert_eq!(
+        canonical_projection(&dataset),
+        canonical_projection(&fresh_dataset)
+    );
+    assert_eq!(
+        canonical_ids(&dataset, "tasks", "task_id"),
+        ["good-1", "tiny", "missing", "good-2"]
+    );
+    assert_eq!(
+        canonical_ids(&dataset, "tasks", "status"),
+        ["completed", "no_valid_pose", "rejected", "completed"]
+    );
+    let work = canonical_counts(&dataset, "tasks", "work_evaluations");
+    assert!(work[0].is_some_and(|spent| spent > 0), "{work:?}");
+
+    // The journal binds the canonical schema and seals exactly one single-task
+    // dataset next to the legacy files of every terminal, failures included.
+    let journal = fs::read_to_string(out.join("journal.jsonl")).unwrap();
+    assert!(journal
+        .lines()
+        .next()
+        .unwrap()
+        .contains(r#""result_schema":"fd-result-v1""#));
+    assert_eq!(journal.matches(r#""kind":"committed""#).count(), 4);
+    assert!(journal.contains(r#""dataset_sha256":"#));
+    let sealed = [
+        "canonical/chunks/000000/conformers.parquet",
+        "canonical/chunks/000000/molecules.parquet",
+        "canonical/chunks/000000/poses.parquet",
+        "canonical/chunks/000000/tasks.parquet",
+        "canonical/manifest.json",
+    ];
+    assert_eq!(tree(&out.join("tasks/missing")), sealed);
+    let mut completed = vec!["manifest.json", "poses.pdbqt", "poses.sdf", "scores.tsv"];
+    completed.extend(sealed);
+    completed.sort();
+    assert_eq!(tree(&out.join("tasks/good-1")), completed);
+    let first_pose_ids = canonical_ids(&dataset, "poses", "pose_id");
+
+    // A finished journal verifies and neither rewrites nor republishes anything.
+    let before = (
+        fs::read(out.join("journal.jsonl")).unwrap(),
+        fs::read(dataset.join("manifest.json")).unwrap(),
+    );
+    let again = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(again.status.code(), Some(1), "{again:?}");
+    assert!(String::from_utf8_lossy(&again.stdout).contains("Verified finalized"));
+    assert_eq!(fs::read(out.join("journal.jsonl")).unwrap(), before.0);
+    assert_eq!(fs::read(dataset.join("manifest.json")).unwrap(), before.1);
+    assert_eq!(canonical_ids(&dataset, "poses", "pose_id"), first_pose_ids);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn canonical_resume_adopts_only_the_exactly_committed_dataset() {
+    let ferrumdock = PinnedScreen::new();
+    let dir = scratch("canonical-adopt");
+    let manifest = mixed_canonical_manifest(&dir);
+    let dataset = dir.join("ds");
+    let out = dir.join("out");
+    let args = resume_args(dataset.to_str().unwrap(), &[]);
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    let committed = fs::read(dataset.join("manifest.json")).unwrap();
+    let batch = |name: &str| out.join(name);
+    // Return the published batch files to the journal's staging directory,
+    // the state of a finalized journal whose publication was interrupted.
+    let drop_batch = || {
+        let private = out.join(".screen-journal");
+        let stage = fs::read_dir(&private)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("batch-")
+            })
+            .unwrap();
+        for name in ["batch_summary.tsv", "batch_manifest.json"] {
+            if out.join(name).exists() {
+                fs::rename(out.join(name), stage.join(name)).unwrap();
+            }
+        }
+    };
+    let summary = fs::read(batch("batch_summary.tsv")).unwrap();
+
+    // Interrupted after the dataset, before the batch completion marker.
+    drop_batch();
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert_eq!(fs::read(batch("batch_summary.tsv")).unwrap(), summary);
+    assert_eq!(fs::read(dataset.join("manifest.json")).unwrap(), committed);
+
+    // Dataset and marker both missing: rebuilt only from the sealed tasks and
+    // accepted only because its digest equals the durable commitment.
+    drop_batch();
+    fs::rename(&dataset, dir.join("moved-away")).unwrap();
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert_eq!(fs::read(dataset.join("manifest.json")).unwrap(), committed);
+    assert_eq!(validated_poses(&dataset), 4);
+    assert!(batch("batch_manifest.json").exists());
+
+    // A different dataset at the destination is never adopted or replaced.
+    drop_batch();
+    fs::create_dir(dir.join("foreign-in")).unwrap();
+    let foreign_manifest = write_manifest(&dir.join("foreign-in"), &[task("only", "3ptb", "")]);
+    let (foreign, foreign_dataset) = canonical_screen(&foreign_manifest, &dir, "foreign", &[]);
+    assert_eq!(foreign.status.code(), Some(0), "{foreign:?}");
+    let foreign_bytes = fs::read(foreign_dataset.join("manifest.json")).unwrap();
+    fs::rename(&dataset, dir.join("original")).unwrap();
+    fs::rename(&foreign_dataset, &dataset).unwrap();
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("durable commitment"),
+        "{run:?}"
+    );
+    assert_eq!(
+        fs::read(dataset.join("manifest.json")).unwrap(),
+        foreign_bytes
+    );
+    assert!(!batch("batch_manifest.json").exists());
+    fs::remove_dir_all(&dataset).unwrap();
+    fs::rename(dir.join("original"), &dataset).unwrap();
+
+    // A sealed artifact changed after the commit is refused, not reparsed.
+    let pose_file = out.join("tasks/good-1/canonical/chunks/000000/poses.parquet");
+    let genuine = fs::read(&pose_file).unwrap();
+    let mut tampered = genuine.clone();
+    tampered[genuine.len() / 2] ^= 1;
+    fs::write(&pose_file, tampered).unwrap();
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("SHA-256 mismatch"));
+    fs::write(&pose_file, genuine).unwrap();
+
+    // So is a directory swapped for a link.
+    let sealed_dir = out.join("tasks/good-1/canonical");
+    fs::rename(&sealed_dir, dir.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(dir.join("elsewhere"), &sealed_dir).unwrap();
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("real directory"));
+    assert!(!batch("batch_manifest.json").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn canonical_resume_never_adopts_an_uncommitted_dataset_and_rejects_incompatible_requests() {
+    let ferrumdock = PinnedScreen::new();
+    let dir = scratch("canonical-compat");
+    let manifest = write_manifest(&dir, &[task("one", "3ptb", "")]);
+
+    // No journal and an existing destination: refused before any output.
+    let occupied = dir.join("occupied");
+    fs::create_dir(&occupied).unwrap();
+    let out = dir.join("out");
+    let args = resume_args(occupied.to_str().unwrap(), &[]);
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(2), "{run:?}");
+    assert!(!out.exists());
+    assert_eq!(fs::read_dir(&occupied).unwrap().count(), 0);
+    fs::remove_dir(&occupied).unwrap();
+
+    let dataset = dir.join("ds");
+    let args = resume_args(dataset.to_str().unwrap(), &[]);
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let journal = fs::read(out.join("journal.jsonl")).unwrap();
+    // Changed policy or a legacy request cannot resume a canonical journal.
+    for extra in [vec!["--num-modes", "1"], vec!["--seed", "4"]] {
+        let changed = resume_args(dataset.to_str().unwrap(), &extra);
+        let run = ferrumdock.run(&manifest, &out, &changed);
+        assert_eq!(run.status.code(), Some(1), "{run:?}");
+        assert!(String::from_utf8_lossy(&run.stderr).contains("digest mismatch"));
+    }
+    let mut legacy = vec!["--resume", "--seed", "3"];
+    legacy.extend(CANONICAL_FAST);
+    let run = ferrumdock.run(&manifest, &out, &legacy);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("digest mismatch"));
+    let preview = ferrumdock.run(
+        &manifest,
+        &out,
+        &["--resume", "--parquet-dir", dataset.to_str().unwrap()],
+    );
+    assert_eq!(preview.status.code(), Some(2), "{preview:?}");
+    // And a legacy flat journal rejects a canonical request.
+    let legacy_out = dir.join("legacy-out");
+    let mut flat = vec!["--resume", "--seed", "3"];
+    flat.extend(CANONICAL_FAST);
+    let run = ferrumdock.run(&manifest, &legacy_out, &flat);
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let header = fs::read_to_string(legacy_out.join("journal.jsonl")).unwrap();
+    assert!(!header.lines().next().unwrap().contains("result_schema"));
+    let other = dir.join("other-ds");
+    let canonical = resume_args(other.to_str().unwrap(), &[]);
+    let run = ferrumdock.run(&manifest, &legacy_out, &canonical);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("digest mismatch"));
+    assert!(!other.exists());
+    assert_eq!(fs::read(out.join("journal.jsonl")).unwrap(), journal);
     fs::remove_dir_all(dir).unwrap();
 }

@@ -149,6 +149,9 @@ pub(super) fn plan(cfg: &ScreenArgs, tasks: &mut [TaskDef]) -> Result<journal::P
         .u64("output_worker", cfg.output_worker.into())
         .u64("pipeline_seed", cfg.seed)
         .u64("task_count", tasks.len() as u64);
+    if cfg.canonical_results {
+        key = key.str("result_schema", journal::CANONICAL_SCHEMA);
+    }
     if let Some(selection) = cfg.refine_selection {
         key = key.u64("refine_top_k", selection.top_k as u64).u64(
             "refine_rmsd_cutoff",
@@ -195,6 +198,7 @@ pub(super) fn plan(cfg: &ScreenArgs, tasks: &mut [TaskDef]) -> Result<journal::P
         total: tasks.len(),
         index: cfg.shard_index,
         count: cfg.shard_count,
+        canonical: cfg.canonical_results,
     })
 }
 
@@ -205,6 +209,33 @@ pub(super) fn intent(cfg: &ScreenArgs, def: &TaskDef) -> Result<(), (u8, String)
             .map_err(exec_err)?;
     }
     Ok(())
+}
+
+/// Effort of the attempts before the current one, for the canonical rows of a
+/// task finishing now. Empty outside a canonical journal.
+pub(super) fn prior_attempts(
+    cfg: &ScreenArgs,
+    def: &TaskDef,
+) -> Result<Vec<Option<u64>>, (u8, String)> {
+    match &cfg.journal {
+        Some(shared) => {
+            let journal = lock(shared)?;
+            prior_of(&journal, def)
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+fn prior_of(journal: &journal::Journal, def: &TaskDef) -> Result<Vec<Option<u64>>, (u8, String)> {
+    if !journal.is_canonical() {
+        return Ok(Vec::new());
+    }
+    Ok(journal
+        .prior_work(def.ordinal, def.journal_attempt)
+        .map_err(exec_err)?
+        .into_iter()
+        .map(|work| work.and_then(journal::Work::spent))
+        .collect())
 }
 
 pub(super) fn observe(
@@ -245,12 +276,19 @@ pub(super) fn commit(
                 refinement_evaluations: row.direct_refine_evaluations,
                 refinement_complete: true,
             };
+            // The single-task dataset is complete and valid on disk before the
+            // journal seals it, so a terminal never commits without its rows.
+            let sizes = if journal.is_canonical() {
+                seal_canonical(cfg, &journal, def, &row)?
+            } else {
+                None
+            };
             journal
                 .commit(
                     def.ordinal,
                     &def.id,
                     def.journal_attempt,
-                    &encode(&row, device),
+                    &encode(&row, device, sizes.as_ref()),
                     work,
                 )
                 .map_err(exec_err)?;
@@ -259,11 +297,206 @@ pub(super) fn commit(
     Ok(row)
 }
 
-fn encode(row: &TaskRecord, device: Option<i32>) -> String {
+type Sizes = (parquet::InputSize, parquet::InputSize);
+
+/// Receptor and ligand of one manifest task as measured at preflight.
+pub(super) type Measured = (Option<parquet::InputSize>, Option<parquet::InputSize>);
+
+fn seal_canonical(
+    cfg: &ScreenArgs,
+    journal: &journal::Journal,
+    def: &TaskDef,
+    row: &TaskRecord,
+) -> Result<Option<Sizes>, (u8, String)> {
+    let preview = cfg
+        .parquet_preview
+        .as_ref()
+        .ok_or_else(|| exec_err("canonical journal has no result collector"))?;
+    let stage = journal
+        .ensure_stage(def.ordinal, def.journal_attempt)
+        .map_err(exec_err)?;
+    if row.status != "completed" && row.failure_kind != "no_valid_pose" {
+        journal.discard_unsealed_files(&stage).map_err(exec_err)?;
+    }
+    let prior = prior_of(journal, def)?;
+    let terminal = canonical_terminal(cfg, def, row, prior)
+        .map_err(|e| exec_err(format!("task {}: {e}", def.id)))?;
+    parquet::Preview::seal_task(preview, &stage, &terminal).map_err(|e| {
+        exec_err(format!(
+            "task {}: cannot seal canonical result ({e})",
+            def.id
+        ))
+    })
+}
+
+fn encode_sizes(sizes: &Sizes) -> String {
+    let one = |size: &parquet::InputSize| {
+        let (prepared, frame, [bytes, atoms, bonds, exclusions, subtree]) = size.parts();
+        format!(
+            "{{\"prepared\":{},\"frame\":{},\"bytes\":{bytes},\"atoms\":{atoms},\"bonds\":{bonds},\"exclusions\":{exclusions},\"subtree_members\":{subtree}}}",
+            json_escape(prepared),
+            json_escape(frame)
+        )
+    };
+    format!("[{},{}]", one(&sizes.0), one(&sizes.1))
+}
+
+fn decode_sizes(record: &journal::Object) -> Result<Option<Sizes>, String> {
+    let Some(value) = record.optional("canonical_inputs") else {
+        return Ok(None);
+    };
+    let Json::Arr(items) = value else {
+        return Err("invalid canonical input evidence in journal".into());
+    };
+    let one = |item: &Json| {
+        let obj = journal::Object::from_json(item.clone())?;
+        Ok::<_, String>(parquet::InputSize::from_parts(
+            obj.string("prepared")?.to_owned(),
+            obj.string("frame")?.to_owned(),
+            [
+                obj.usize("bytes")?,
+                obj.usize("atoms")?,
+                obj.usize("bonds")?,
+                obj.usize("exclusions")?,
+                obj.usize("subtree_members")?,
+            ],
+        ))
+    };
+    match items.as_slice() {
+        [receptor, ligand] => Ok(Some((one(receptor)?, one(ligand)?))),
+        _ => Err("invalid canonical input evidence in journal".into()),
+    }
+}
+
+/// Read one committed task's sealed dataset after re-verifying its digests.
+fn sealed_task(
+    journal: &journal::Journal,
+    ordinal: usize,
+    preflight: Measured,
+) -> Result<parquet::Adopted, Box<dyn std::error::Error>> {
+    let terminal = journal
+        .terminal(ordinal)
+        .ok_or("sealed canonical task has no committed terminal")?;
+    let dir = journal.verified_task_dir(terminal)?;
+    let record = &terminal.record;
+    let status = record.string("status")?;
+    parquet::read_task(
+        &dir,
+        journal.run_id(),
+        &parquet::Expected {
+            id: &terminal.id,
+            ordinal,
+            completed: status == "completed",
+            cancelled: status == "cancelled",
+            kind: record.string("failure_kind")?,
+            modes_written: record.usize("modes_written")?,
+            attempts: journal
+                .attempt_work(ordinal)
+                .into_iter()
+                .map(|work| work.and_then(journal::Work::spent))
+                .collect(),
+            preflight,
+        },
+        decode_sizes(record)?,
+    )
+}
+
+/// Stage the final dataset from the sealed tasks, in manifest order. Returns
+/// the digest to commit durably before publication.
+pub(super) fn stage_dataset(
+    destination: &Path,
+    journal: &journal::Journal,
+    tasks: usize,
+    preflight: &[Measured],
+) -> Result<Digest256, String> {
+    let chunk = assemble(journal, tasks, preflight)
+        .map_err(|e| format!("cannot assemble the sealed canonical results: {e}"))?;
+    let digest = parquet::stage_final(destination, journal.run_id(), &chunk)
+        .map_err(|e| format!("cannot stage the canonical dataset: {e}"))?;
+    Digest256::from_hex(&digest).ok_or_else(|| "invalid staged dataset digest".to_owned())
+}
+
+/// Assemble the dataset from the sealed tasks. The preflight measurement must
+/// cover every task: a missing entry is never read as "unmeasured".
+fn assemble(
+    journal: &journal::Journal,
+    tasks: usize,
+    preflight: &[Measured],
+) -> Result<parquet::Chunk, Box<dyn std::error::Error>> {
+    if preflight.len() != tasks {
+        return Err("preflight measurements do not cover every manifest task".into());
+    }
+    parquet::assemble_sealed(tasks, |ordinal| {
+        sealed_task(journal, ordinal, preflight[ordinal].clone())
+    })
+}
+
+/// Publish or adopt the dataset committed by the journal's finalization.
+/// `rebuild` allows reproducing it from the sealed tasks, re-verified against
+/// the preflight measurement, when the staged copy is gone; the digest still
+/// has to match the commitment exactly.
+pub(super) fn adopt_dataset(
+    destination: &Path,
+    run_id: &str,
+    commitment: Digest256,
+    rebuild: Option<(&journal::Journal, usize, &[Measured])>,
+) -> Result<(), String> {
+    parquet::adopt_final(destination, run_id, &commitment.to_string(), || {
+        let (journal, tasks, preflight) =
+            rebuild.ok_or("the staged dataset vanished before publication")?;
+        assemble(journal, tasks, preflight)
+    })
+    .map_err(|e| format!("{}: {e}", destination.display()))
+}
+
+/// Complete an interrupted finalization of a finalized journal, if any.
+pub(super) fn recover(
+    cfg: &ScreenArgs,
+    journal: &journal::Journal,
+    tasks: &[TaskDef],
+) -> Result<Option<usize>, String> {
+    if !journal.is_canonical() {
+        return journal.recover_batch();
+    }
+    let preflight = measured_preflight(cfg, tasks)?;
+    let destination = cfg
+        .parquet_dir
+        .as_deref()
+        .ok_or("canonical journal requires --parquet-dir")?;
+    journal.recover_with(|digest| {
+        adopt_dataset(
+            destination,
+            journal.run_id(),
+            digest,
+            Some((journal, tasks.len(), &preflight)),
+        )
+    })
+}
+
+/// The preflight measurement of every manifest task, from the collector that
+/// verified the inputs of this very process.
+pub(super) fn measured_preflight(
+    cfg: &ScreenArgs,
+    tasks: &[TaskDef],
+) -> Result<Vec<Measured>, String> {
+    let preview = cfg
+        .parquet_preview
+        .as_ref()
+        .ok_or("canonical journal has no result collector")?;
+    parquet::Preview::preflight(
+        preview,
+        tasks
+            .iter()
+            .map(|t| (t.dock.receptor_path.as_str(), t.dock.ligand_path.as_str())),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn encode(row: &TaskRecord, device: Option<i32>, sizes: Option<&Sizes>) -> String {
     let opt_float =
         |value: Option<f64>| value.map_or_else(|| "null".to_owned(), |n| finite(n).to_string());
     let cuda = row.cuda_timings.unwrap_or_default();
-    format!(
+    let mut record = format!(
         concat!(
             "{{\"task_id\":{},\"status\":{},\"failure_kind\":{},\"message\":{},\"best_score\":{},",
             "\"modes_written\":{},\"total_evaluations\":{},\"evaluations_complete\":{},",
@@ -279,7 +512,12 @@ fn encode(row: &TaskRecord, device: Option<i32>) -> String {
         finite(row.refine_direct_ms), row.cuda_timings.is_some(),
         finite(cuda.kernel_ms), finite(cuda.htod_ms), finite(cuda.dtoh_ms), finite(cuda.grid_kernel_ms),
         finite(row.total_ms), row.attempts, device.map_or_else(|| "null".to_owned(), |n| n.to_string())
-    )
+    );
+    if let Some(sizes) = sizes {
+        record.pop();
+        record.push_str(&format!(",\"canonical_inputs\":{}}}", encode_sizes(sizes)));
+    }
+    record
 }
 
 pub(super) fn decode(terminal: &journal::Terminal) -> Result<(TaskRecord, Option<i32>), String> {

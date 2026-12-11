@@ -145,8 +145,8 @@ unchanged.
   task (`<task>/final`); exact post-finalization coordinates and attempts come
   from the finalized run record.
 - Every parsed task gets one terminal row: `completed`, `no_valid_pose` (no
-  poses), `rejected` (preparation or admission failure, no attempt, no
-  execution identity), `execution_failed` (grid/search/write failure, one
+  poses), `rejected` (preparation or admission failure, no execution identity; an
+  attempt only for unknown or positive effort after interrupted attempts), `execution_failed` (grid/search/write failure, one
   failed attempt) or `cancelled`. Effort is known only when the run reported it
   complete, otherwise unknown. Observed execution is recorded only for tasks
   that ran. `error_message` is a fixed category per failure kind ("an input
@@ -177,10 +177,51 @@ unchanged.
   snapshot becomes that task's write failure), and the canonical writer checks
   the single chunk's row caps.
 - Rejected at argument parsing: `--result-schema` without `--parquet-dir`,
-  CUDA, `--resume` and shards, `--refine-direct none|minimize` (including the
-  default), `--refine-top-k`, `--refine-scoring` (mixed profile) and non-MC
-  search strategies.
-- The canonical screen journal is not part of this slice.
+  CUDA, shards, a preview `--resume`, `--refine-direct none|minimize`
+  (including the default), `--refine-top-k`, `--refine-scoring` (mixed profile)
+  and non-MC search strategies.
+
+### Canonical screen with `--resume`
+
+`screen --resume --result-schema v1 --parquet-dir NEW_DIR` routes the same CPU
+Vina/Vinardo Independent MC direct-rescore results through the existing screen
+journal (no second runtime or database):
+
+- The journal header gains `"result_schema":"fd-result-v1"` and the request
+  digest binds it, so a legacy flat journal and a canonical journal never
+  resume each other, and a changed request, policy, input or build is rejected
+  exactly as before. Legacy headers and batches are unchanged byte for byte.
+- The dataset `run_id` is the journal's `run_id`, so it survives the process.
+- Each terminal task first writes one single-task `fd-result-v1` dataset
+  (`tasks/<id>/canonical/manifest.json` and
+  `canonical/chunks/000000/{molecules,conformers,tasks,poses}.parquet`) into its
+  private attempt stage through the existing canonical writer. Completed and
+  `no_valid_pose` tasks carry their final typed coordinates and pose/work
+  identities; every other terminal (rejected, failed, cancelled) carries its
+  unresolved-request row (requested work is `unknown`, never zero, unless the
+  run reported it complete). The journal then seals those five fixed names by
+  SHA-256 together with the legacy files and only afterwards renames the stage
+  and commits the terminal, so a terminal is never committed without its rows.
+  The loaded input sizes charged to the caps are sealed in the terminal record.
+  A failed attempt's partial legacy files are discarded, never published.
+- Resume does not re-run committed terminals and never reparses loose PDBQT,
+  SDF, TSV or JSON. It re-verifies each sealed digest, rejects a linked
+  directory, reads the single-task dataset through the strict reader, checks
+  its run, task id, ordinal, status and pose count against the terminal and
+  composes the final chunk in manifest order, charging the same caps with the
+  sealed input sizes. Memory holds one task chunk at a time plus the capped
+  final chunk (at most 4096 tasks, 32768 poses).
+- Finalization stages the final dataset in a private sibling of `NEW_DIR`,
+  writes its `manifest.json` SHA-256 into the `finalized` journal event, renames
+  it without replacement, and only then publishes the batch files. An existing
+  destination is adopted only when its manifest digest equals that durable
+  commitment and it validates; a destination without a commitment, or with a
+  different digest, is refused and left untouched. If both the destination and
+  the staged copy are gone, the dataset is rebuilt from the sealed tasks and
+  accepted only if its digest equals the commitment.
+- Known gap: a task whose earlier attempts were interrupted records only its
+  committed attempt; earlier attempts appear in the journal's attempt work but
+  not as extra attempt rows of the dataset.
 
 ## Mixed-profile CPU rescore preview
 
