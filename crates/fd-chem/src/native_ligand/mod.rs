@@ -6,8 +6,10 @@ pub(crate) use graph::{Graph as NativeGraph, Hybrid, TopologyAtom};
 pub mod export;
 mod graph;
 mod hydrogens;
+pub mod prepared;
 mod scoring;
 mod stereochemistry;
+pub use prepared::{adapt_vina_ligand, NativePreparedLigandError};
 pub(crate) use stereochemistry::constitutional_classes;
 
 use crate::gateway::{
