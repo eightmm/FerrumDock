@@ -4,7 +4,8 @@
 use fd_chem::gateway::{Declared, PdbModelSelection};
 use fd_chem::native_ligand::NativeProfile;
 use fd_chem::native_receptor::{
-    prepare_mmcif_receptor, prepare_pdb_receptor, prepare_pdb_receptor_typed, AltlocPolicy,
+    prepare_mmcif_receptor, prepare_pdb_receptor, prepare_pdb_receptor_omitting_solvent,
+    prepare_pdb_receptor_retaining_solvent, prepare_pdb_receptor_typed, AltlocPolicy,
     DisulfidePolicy, FixedIonPolicy, HeteroPolicy, HistidineState, NativeReceptorAtomOrigin,
     NativeReceptorError, NativeReceptorOptions, TerminiPolicy, TYPED_RECEPTOR_POLICY,
 };
@@ -1777,4 +1778,1039 @@ fn typed_lane_distinguishes_model_and_altloc_selection_of_one_source() {
         "molecule_id stays source-derived; selection lives in options"
     );
     assert_eq!(m2a.prepared.atoms.len(), m2b.prepared.atoms.len());
+}
+
+// ---- opt-in omission of complete unlinked far EDO/GOL (#232 follow-up) -------
+
+const SOLVENT_GRID_SPACING: f64 = 0.375;
+
+fn solvent_box() -> fd_scoring::SearchBox {
+    fd_scoring::SearchBox {
+        center: fd_core::Vec3::new(0.0, 0.0, 0.0),
+        size: fd_core::Vec3::new(10.0, 10.0, 10.0),
+        penalty_stiffness: 1000.0,
+    }
+}
+
+struct SolventAtom {
+    name: &'static str,
+    altloc: char,
+    occ: f64,
+    element: &'static str,
+    charge: &'static str,
+    x: f64,
+}
+
+fn solvent_atoms(code: &str, dx: f64) -> Vec<SolventAtom> {
+    let names: &[&'static str] = if code == "EDO" {
+        &["C1", "O1", "C2", "O2"]
+    } else {
+        &["C1", "O1", "C2", "O2", "C3", "O3"]
+    };
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| SolventAtom {
+            name,
+            altloc: ' ',
+            occ: 1.0,
+            element: &name[..1],
+            charge: "",
+            x: dx + 1.4 * i as f64,
+        })
+        .collect()
+}
+
+fn solvent_text(code: &str, serial: u32, seq: i32, atoms: &[SolventAtom]) -> String {
+    atoms
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            hetatm(
+                serial + i as u32,
+                a.name,
+                a.altloc,
+                code,
+                'A',
+                seq,
+                [a.x, 0.0, 0.0],
+                a.occ,
+                a.element,
+                a.charge,
+            )
+        })
+        .collect()
+}
+
+/// Complete group `dx` A along x from the origin; serials start at 20.
+fn solvent_group(code: &str, serial: u32, seq: i32, dx: f64) -> String {
+    solvent_text(code, serial, seq, &solvent_atoms(code, dx))
+}
+
+fn omit(
+    body: &str,
+    options: &NativeReceptorOptions,
+) -> Result<fd_chem::native_receptor::PreparedReceptor, NativeReceptorError> {
+    prepare_pdb_receptor_omitting_solvent(
+        with_ions(body).as_bytes(),
+        options,
+        &solvent_box(),
+        SOLVENT_GRID_SPACING,
+    )
+}
+
+fn expect_policy(body: &str, needle: &str) {
+    match omit(body, &NativeReceptorOptions::default()) {
+        Err(NativeReceptorError::Policy(m)) => {
+            assert!(m.contains(needle), "{m:?} lacks {needle:?}")
+        }
+        other => panic!("expected Policy error containing {needle:?}, got {other:?}"),
+    }
+}
+
+fn edited(code: &str, f: impl FnOnce(&mut Vec<SolventAtom>)) -> String {
+    let mut atoms = solvent_atoms(code, 30.0);
+    f(&mut atoms);
+    solvent_text(code, 20, 201, &atoms)
+}
+
+#[test]
+fn far_complete_edo_gol_are_omitted_with_records_and_strict_default_unchanged() {
+    let body = [
+        solvent_group("EDO", 20, 201, 30.0),
+        solvent_group("GOL", 30, 202, -40.0),
+    ]
+    .concat();
+    let pdb = with_ions(&body);
+    assert!(matches!(
+        prepare_pdb_receptor(pdb.as_bytes(), &NativeReceptorOptions::default()),
+        Err(NativeReceptorError::Policy(_))
+    ));
+    let plain =
+        prepare_pdb_receptor(with_ions("").as_bytes(), &NativeReceptorOptions::default()).unwrap();
+    let omitted = omit(&body, &NativeReceptorOptions::default()).unwrap();
+    // Only the source-derived molecule id in the REMARK line differs.
+    assert_eq!(
+        omitted.pdbqt.lines().skip(1).collect::<Vec<_>>(),
+        plain.pdbqt.lines().skip(1).collect::<Vec<_>>()
+    );
+    assert_eq!(omitted.prepared.atoms.len(), plain.prepared.atoms.len());
+    assert!(plain.omitted_solvent_groups.is_empty());
+    assert_eq!(omitted.source_sha256, sha256_hex(pdb.as_bytes()));
+    assert_ne!(omitted.source_sha256, plain.source_sha256);
+    let g = &omitted.omitted_solvent_groups;
+    assert_eq!(g.len(), 2);
+    assert_eq!((g[0].residue_name.as_str(), g[0].residue_seq), ("EDO", 201));
+    assert_eq!(g[0].atom_names, ["C1", "O1", "C2", "O2"]);
+    assert_eq!(g[0].source_serials, [20, 21, 22, 23]);
+    // 12 ATOM lines + TER precede the first solvent line.
+    assert_eq!(g[0].source_lines, [14, 15, 16, 17]);
+    assert!((g[0].min_distance_to_box_angstrom - 25.0).abs() < 1e-9);
+    assert_eq!(
+        (g[1].residue_name.as_str(), g[1].atom_names.len()),
+        ("GOL", 6)
+    );
+    assert!(omitted
+        .prepared
+        .provenance
+        .preparation_options
+        .contains("omit-solvent-outside-box=EDO,GOL"));
+    assert!(!plain
+        .prepared
+        .provenance
+        .preparation_options
+        .contains("omit-solvent"));
+}
+
+#[test]
+fn solvent_omission_composes_with_fixed_ions_and_still_rejects_other_hetero() {
+    let ion = good_divalent(13, "ZN", 101, [3.0, 6.0, 2.0]);
+    let solvent = solvent_group("EDO", 20, 201, 30.0);
+    let options = ion_options(FixedIonPolicy::ZincPdbHetatm);
+    let rec = omit(&format!("{ion}{solvent}"), &options).unwrap();
+    assert_eq!(rec.fixed_ions.len(), 1);
+    assert_eq!(rec.omitted_solvent_groups.len(), 1);
+    let ion_only = prepare_pdb_receptor(with_ions(&ion).as_bytes(), &options).unwrap();
+    // Only the source-derived molecule id in the REMARK line differs.
+    assert_eq!(
+        rec.pdbqt.lines().skip(1).collect::<Vec<_>>(),
+        ion_only.pdbqt.lines().skip(1).collect::<Vec<_>>()
+    );
+    // Water, un-opted ions and other ligands stay rejected.
+    let hoh = hetatm(
+        40,
+        "O",
+        ' ',
+        "HOH",
+        'A',
+        300,
+        [50.0, 0.0, 0.0],
+        1.0,
+        "O",
+        "",
+    );
+    expect_policy(&format!("{solvent}{hoh}"), "unsupported HETATM");
+    expect_policy(&format!("{solvent}{ion}"), "unsupported HETATM");
+}
+
+#[test]
+fn solvent_omission_rejects_in_pocket_partial_and_shared_key_groups() {
+    // In-pocket EDO is never omitted, even beside an omittable far group.
+    expect_policy(
+        &format!(
+            "{}{}",
+            solvent_group("EDO", 20, 201, 3.0),
+            solvent_group("GOL", 30, 202, 30.0)
+        ),
+        "in-pocket solvent",
+    );
+    // The guard is cutoff (8 A) + sqrt(3) x grid spacing (3-axis diagonal of
+    // the lattice overshoot) beyond the box face: an atom at exactly x = 5 + 8
+    // and one inside the lattice overshoot are refused, the first one strictly
+    // beyond the clearance is admitted.
+    expect_policy(&solvent_group("EDO", 20, 201, 13.0), "in-pocket solvent");
+    expect_policy(
+        &solvent_group("EDO", 20, 201, 13.5),
+        "cutoff+grid clearance",
+    );
+    assert!(omit(
+        &solvent_group("EDO", 20, 201, 13.7),
+        &NativeReceptorOptions::default()
+    )
+    .is_ok());
+    // A single atom of an otherwise far group inside the shell.
+    expect_policy(&edited("GOL", |a| a[5].x = 6.0), "in-pocket solvent");
+    // Partial and extended groups, duplicate/unknown names, hydrogens.
+    expect_policy(
+        &edited("EDO", |a| {
+            a.pop();
+        }),
+        "expected the complete 4-atom set",
+    );
+    expect_policy(
+        &edited("GOL", |a| {
+            a.push(SolventAtom {
+                name: "O4",
+                ..solvent_atoms("EDO", 40.0).remove(1)
+            })
+        }),
+        "expected the complete 6-atom set",
+    );
+    expect_policy(&edited("EDO", |a| a[3].name = "O1"), "duplicate atom");
+    expect_policy(&edited("EDO", |a| a[2].name = "CX"), "unexpected atom name");
+    expect_policy(
+        &edited("EDO", |a| {
+            a.push(SolventAtom {
+                name: "H11",
+                element: "H",
+                ..solvent_atoms("EDO", 40.0).remove(0)
+            })
+        }),
+        "expected the complete 4-atom set",
+    );
+    // Residue key shared with a polymer residue or another HETATM name.
+    expect_policy(
+        &solvent_text("EDO", 20, 1, &solvent_atoms("EDO", 30.0)),
+        "residue key",
+    );
+    let hoh_same_key = hetatm(
+        40,
+        "O",
+        ' ',
+        "HOH",
+        'A',
+        201,
+        [50.0, 0.0, 0.0],
+        1.0,
+        "O",
+        "",
+    );
+    expect_policy(
+        &format!("{}{hoh_same_key}", solvent_group("EDO", 20, 201, 30.0)),
+        "residue key",
+    );
+    // Non-contiguous records of one residue key.
+    let hoh = hetatm(
+        40,
+        "O",
+        ' ',
+        "HOH",
+        'A',
+        300,
+        [50.0, 0.0, 0.0],
+        1.0,
+        "O",
+        "",
+    );
+    let edo = solvent_group("EDO", 20, 201, 30.0);
+    let mut lines: Vec<String> = edo.lines().map(|l| format!("{l}\n")).collect();
+    lines.insert(2, hoh);
+    expect_policy(&lines.concat(), "not contiguous");
+}
+
+#[test]
+fn solvent_omission_rejects_contrary_metadata_and_topology() {
+    expect_policy(&edited("EDO", |a| a[1].altloc = 'A'), "alternate locations");
+    expect_policy(&edited("EDO", |a| a[1].occ = 0.5), "occupancy");
+    expect_policy(
+        &edited("EDO", |a| a[1].charge = "1-"),
+        "nonzero formal charge",
+    );
+    expect_policy(
+        &edited("EDO", |a| a[1].element = ""),
+        "must declare element O",
+    );
+    expect_policy(
+        &edited("EDO", |a| a[1].element = "N"),
+        "must declare element O",
+    );
+    // An explicit zero charge is ordinary neutral metadata.
+    assert!(omit(
+        &edited("EDO", |a| a[1].charge = "0+"),
+        &NativeReceptorOptions::default()
+    )
+    .is_ok());
+
+    let edo = solvent_group("EDO", 20, 201, 30.0);
+    // Standard intra-residue CONECT (all three CCD bonds, both directions) is
+    // admitted; partial, non-CCD, repeated or external records are not.
+    let full = "CONECT   20   21   22\nCONECT   21   20\nCONECT   22   20   23\nCONECT   23   22\n";
+    assert!(omit(&format!("{edo}{full}"), &NativeReceptorOptions::default()).is_ok());
+    expect_policy(&format!("{edo}CONECT   20   21\n"), "only part of the CCD");
+    expect_policy(&format!("{edo}CONECT   20   23\n"), "not a EDO CCD bond");
+    expect_policy(&format!("{edo}{full}CONECT   21   20\n"), "repeated");
+    expect_policy(&format!("{edo}CONECT   99   21\n"), "another atom");
+    expect_policy(&format!("{edo}CONECT   21   99\n"), "another atom");
+    for kind in ["LINK  ", "SLTBRG"] {
+        let link = link_record(kind, ("O1", "EDO", 'A', 201), ("OG", "SER", 'A', 2));
+        expect_policy(&format!("{edo}{link}"), "LINK/SLTBRG");
+    }
+    // A link naming the key under another residue spelling is still ambiguous.
+    let link = link_record("LINK  ", ("O1", "XXX", 'A', 201), ("OG", "SER", 'A', 2));
+    expect_policy(&format!("{edo}{link}"), "LINK/SLTBRG");
+    // An unrelated link elsewhere does not block omission.
+    let other = link_record("LINK  ", ("OG", "SER", 'A', 2), ("O", "ALA", 'A', 1));
+    assert!(omit(&format!("{edo}{other}"), &NativeReceptorOptions::default()).is_ok());
+}
+
+#[test]
+fn solvent_omission_api_scope_is_vina_vinardo_pdb_only() {
+    let edo = solvent_group("EDO", 20, 201, 30.0);
+    for profile in [NativeProfile::Vina, NativeProfile::Vinardo] {
+        let options = NativeReceptorOptions {
+            profile,
+            ..Default::default()
+        };
+        assert_eq!(
+            omit(&edo, &options).unwrap().omitted_solvent_groups.len(),
+            1
+        );
+    }
+    for profile in [NativeProfile::Ad4, NativeProfile::FerrumS0] {
+        let options = NativeReceptorOptions {
+            profile,
+            ..Default::default()
+        };
+        assert!(matches!(
+            omit(&edo, &options),
+            Err(NativeReceptorError::Policy(_))
+        ));
+    }
+    let drop = NativeReceptorOptions {
+        hetero: HeteroPolicy::DropSelected,
+        ..Default::default()
+    };
+    assert!(
+        matches!(omit(&edo, &drop), Err(NativeReceptorError::Policy(m)) if m.contains("drop-hetero"))
+    );
+    let bad_box = fd_scoring::SearchBox {
+        size: fd_core::Vec3::new(0.0, 1.0, 1.0),
+        ..solvent_box()
+    };
+    assert!(matches!(
+        prepare_pdb_receptor_omitting_solvent(
+            with_ions(&edo).as_bytes(),
+            &NativeReceptorOptions::default(),
+            &bad_box,
+            SOLVENT_GRID_SPACING
+        ),
+        Err(NativeReceptorError::Policy(m)) if m.contains("search box")
+    ));
+}
+
+#[test]
+fn solvent_omission_rejects_unsupported_hetatm_before_altloc_selection() {
+    // Without fixed ions, an altloc-filtered unsupported HETATM must still fail.
+    let hoh = hetatm(
+        40,
+        "O",
+        'B',
+        "HOH",
+        'A',
+        300,
+        [50.0, 0.0, 0.0],
+        1.0,
+        "O",
+        "",
+    );
+    let options = NativeReceptorOptions {
+        altloc: fd_chem::native_receptor::AltlocPolicy::Select('A'),
+        ..Default::default()
+    };
+    let body = format!("{}{hoh}", solvent_group("EDO", 20, 201, 30.0));
+    match omit(&body, &options) {
+        Err(NativeReceptorError::Policy(m)) => assert!(m.contains("unsupported HETATM"), "{m}"),
+        other => panic!("expected unsupported HETATM, got {other:?}"),
+    }
+}
+
+#[test]
+fn solvent_omission_rejects_ter_inside_group_and_dual_boxes() {
+    let edo = solvent_group("EDO", 20, 201, 30.0);
+    let mut lines: Vec<String> = edo.lines().map(|l| format!("{l}\n")).collect();
+    lines.insert(2, "TER\n".to_owned());
+    expect_policy(&lines.concat(), "TER inside the group");
+
+    let other = fd_scoring::SearchBox {
+        center: fd_core::Vec3::new(1.0, 0.0, 0.0),
+        ..solvent_box()
+    };
+    let options = NativeReceptorOptions {
+        omit_incomplete_outside_box: Some(other),
+        ..Default::default()
+    };
+    match omit(&edo, &options) {
+        Err(NativeReceptorError::Policy(m)) => assert!(m.contains("identical"), "{m}"),
+        other => panic!("expected dual-box rejection, got {other:?}"),
+    }
+    let same = NativeReceptorOptions {
+        omit_incomplete_outside_box: Some(solvent_box()),
+        ..Default::default()
+    };
+    assert!(omit(&edo, &same).is_ok());
+}
+
+#[test]
+fn solvent_omission_handles_extreme_coordinates_and_spacing() {
+    // Squaring a ~1e308 axis excess overflows; the scaled distance stays
+    // finite and the reported value is a real, finite number.
+    let edo = solvent_group("EDO", 20, 201, 30.0);
+    let far = fd_scoring::SearchBox {
+        center: fd_core::Vec3::new(1.0e308, 1.0e308, 1.0e308),
+        size: fd_core::Vec3::new(10.0, 10.0, 10.0),
+        penalty_stiffness: 1000.0,
+    };
+    let r = prepare_pdb_receptor_omitting_solvent(
+        with_ions(&edo).as_bytes(),
+        &NativeReceptorOptions::default(),
+        &far,
+        SOLVENT_GRID_SPACING,
+    )
+    .unwrap();
+    let d = r.omitted_solvent_groups[0].min_distance_to_box_angstrom;
+    assert!(d.is_finite() && d > 1.0e308, "{d}");
+    // A box that is huge but finite and contains the group rejects it.
+    let wide = fd_scoring::SearchBox {
+        size: fd_core::Vec3::new(1.0e308, 1.0e308, 1.0e308),
+        ..solvent_box()
+    };
+    assert!(matches!(
+        prepare_pdb_receptor_omitting_solvent(
+            with_ions(&edo).as_bytes(),
+            &NativeReceptorOptions::default(),
+            &wide,
+            SOLVENT_GRID_SPACING
+        ),
+        Err(NativeReceptorError::Policy(m)) if m.contains("in-pocket")
+    ));
+    for spacing in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::MAX] {
+        assert!(
+            matches!(
+                prepare_pdb_receptor_omitting_solvent(
+                    with_ions(&edo).as_bytes(),
+                    &NativeReceptorOptions::default(),
+                    &solvent_box(),
+                    spacing
+                ),
+                Err(NativeReceptorError::Policy(_))
+            ),
+            "spacing {spacing}"
+        );
+    }
+}
+
+/// EDO whose first atom sits `corner` A beyond the box face on all three axes
+/// (Euclidean distance `sqrt(3) * corner`), the remaining atoms moving outward.
+fn corner_edo(corner: f64) -> String {
+    let u = 1.0 / 3.0_f64.sqrt();
+    ["C1", "O1", "C2", "O2"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let c = 5.0 + corner + 1.4 * u * i as f64;
+            hetatm(
+                20 + i as u32,
+                name,
+                ' ',
+                "EDO",
+                'A',
+                201,
+                [c, c, c],
+                1.0,
+                &name[..1],
+                "",
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn solvent_omission_clearance_covers_the_lattice_corner_diagonal() {
+    // Euclidean distance 8.5 A: beyond cutoff + one spacing (8.375) but a
+    // corner lattice node overshooting the box by one spacing on every axis
+    // (sqrt(3) x 0.375 = 0.65 A) is only 7.85 A away, inside the 8 A cutoff.
+    let corner = 8.5 / 3.0_f64.sqrt();
+    assert!(8.5 > 8.0 + SOLVENT_GRID_SPACING && 8.5 - 3.0_f64.sqrt() * SOLVENT_GRID_SPACING < 8.0);
+    expect_policy(&corner_edo(corner), "cutoff+grid clearance");
+    let admitted = omit(
+        &corner_edo(8.8 / 3.0_f64.sqrt()),
+        &NativeReceptorOptions::default(),
+    );
+    assert!(admitted.is_ok(), "{admitted:?}");
+}
+
+#[test]
+fn solvent_omission_scope_is_recorded_and_bound_to_identity() {
+    let edo = solvent_group("EDO", 20, 201, 30.0);
+    let r = omit(&edo, &NativeReceptorOptions::default()).unwrap();
+    let scope = r.solvent_omission_scope.as_ref().unwrap();
+    assert_eq!(scope.profile, "vina");
+    assert_eq!(scope.cutoff_angstrom, 8.0);
+    assert_eq!(scope.grid_spacing_angstrom, SOLVENT_GRID_SPACING);
+    assert_eq!(
+        scope.required_clearance_angstrom,
+        8.0 + 3.0_f64.sqrt() * SOLVENT_GRID_SPACING
+    );
+    assert_eq!(scope.query_domain, "ligand-sites-inside-search-box");
+    let opts = &r.prepared.provenance.preparation_options;
+    assert!(opts.contains("grid-spacing:0.375") && opts.contains("query:ligand-sites-inside"));
+    // A different spacing yields a different preparation identity.
+    let wide = prepare_pdb_receptor_omitting_solvent(
+        with_ions(&edo).as_bytes(),
+        &NativeReceptorOptions::default(),
+        &solvent_box(),
+        1.0,
+    )
+    .unwrap();
+    assert_ne!(r.fdmol_sha256, wide.fdmol_sha256);
+    let plain =
+        prepare_pdb_receptor(with_ions("").as_bytes(), &NativeReceptorOptions::default()).unwrap();
+    assert!(plain.solvent_omission_scope.is_none());
+}
+
+// ---- opt-in retention of complete neutral unlinked EDO/GOL (#232 follow-up) --
+
+type Xyz = [f64; 3];
+
+fn shifted(base: &[(&'static str, Xyz)], off: Xyz) -> Vec<(&'static str, Xyz)> {
+    base.iter()
+        .map(|(n, p)| (*n, [p[0] + off[0], p[1] + off[1], p[2] + off[2]]))
+        .collect()
+}
+
+const EDO_XYZ: [(&str, Xyz); 4] = [
+    ("C1", [0.0, 0.0, 0.0]),
+    ("O1", [-0.7, 1.2, 0.3]),
+    ("C2", [1.52, 0.0, 0.0]),
+    ("O2", [2.22, 1.2, -0.3]),
+];
+const GOL_XYZ: [(&str, Xyz); 6] = [
+    ("C1", [0.0, 0.0, 0.0]),
+    ("O1", [-0.7, 1.2, 0.3]),
+    ("C2", [1.52, 0.0, 0.0]),
+    ("O2", [2.0, -1.0, 0.8]),
+    ("C3", [2.28, 1.3, 0.0]),
+    ("O3", [3.4, 1.9, -0.6]),
+];
+
+fn retained_text(code: &str, serial: u32, seq: i32, atoms: &[(&str, Xyz)]) -> String {
+    atoms
+        .iter()
+        .enumerate()
+        .map(|(i, (n, p))| {
+            hetatm(
+                serial + i as u32,
+                n,
+                ' ',
+                code,
+                'A',
+                seq,
+                *p,
+                1.0,
+                &n[..1],
+                "",
+            )
+        })
+        .collect()
+}
+
+/// In-pocket EDO (201) and GOL (202), 3-5 A from the mini protein.
+fn pocket_solvent() -> String {
+    [
+        retained_text("EDO", 20, 201, &shifted(&EDO_XYZ, [8.0, 0.5, 1.0])),
+        retained_text("GOL", 30, 202, &shifted(&GOL_XYZ, [2.0, -4.5, 0.5])),
+    ]
+    .concat()
+}
+
+fn retain(body: &str) -> Result<fd_chem::native_receptor::PreparedReceptor, NativeReceptorError> {
+    retain_with(body, &NativeReceptorOptions::default())
+}
+
+fn retain_with(
+    body: &str,
+    options: &NativeReceptorOptions,
+) -> Result<fd_chem::native_receptor::PreparedReceptor, NativeReceptorError> {
+    prepare_pdb_receptor_retaining_solvent(with_ions(body).as_bytes(), options)
+}
+
+fn retain_policy(body: &str, needle: &str) {
+    match retain(body) {
+        Err(NativeReceptorError::Policy(m)) => {
+            assert!(m.contains(needle), "{m:?} lacks {needle:?}")
+        }
+        other => panic!("expected Policy error containing {needle:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn retained_edo_gol_keep_source_coordinates_graph_and_identity() {
+    let body = pocket_solvent();
+    let pdb = with_ions(&body);
+    // The strict default and the ordinary API are unchanged.
+    assert!(matches!(
+        prepare_pdb_receptor(pdb.as_bytes(), &NativeReceptorOptions::default()),
+        Err(NativeReceptorError::Policy(_))
+    ));
+    let plain =
+        prepare_pdb_receptor(with_ions("").as_bytes(), &NativeReceptorOptions::default()).unwrap();
+    let same = retain("").unwrap();
+    assert_eq!((&same.pdbqt, &same.fdmol), (&plain.pdbqt, &plain.fdmol));
+    assert!(same.retained_solvent_groups.is_empty());
+
+    let r = retain(&body).unwrap();
+    assert_eq!(r.source_sha256, sha256_hex(pdb.as_bytes()));
+    let n_plain = plain.prepared.atoms.len();
+    // Polymer prefix is byte-identical; EDO then GOL follow.
+    let lines: Vec<&str> = r.pdbqt.lines().collect();
+    let plain_lines: Vec<&str> = plain.pdbqt.lines().collect();
+    assert_eq!(&lines[2..2 + n_plain], &plain_lines[2..2 + n_plain]);
+    let solvent: Vec<&str> = lines[2 + n_plain..].to_vec();
+    // United-atom policy: CH2/CH merge into C, hydroxyl H retained as HD.
+    // EDO: C O C O HO1 HO2 (6); GOL: C O C O C O + 3 HO (9).
+    assert_eq!(solvent.len(), 15);
+    assert!(solvent.iter().all(|l| l.starts_with("HETATM")));
+    let types: Vec<&str> = solvent.iter().map(|l| l[77..].trim()).collect();
+    assert_eq!(
+        types,
+        ["C", "OA", "C", "OA", "HD", "HD", "C", "OA", "C", "OA", "C", "OA", "HD", "HD", "HD"]
+    );
+    // Heavy-atom coordinates are the original ones, to PDBQT precision.
+    assert_eq!(&solvent[0][30..54], "   8.000   0.500   1.000");
+    assert_eq!(&solvent[1][30..54], "   7.300   1.700   1.300");
+    assert_eq!(&solvent[8][30..54], "   3.520  -4.500   0.500");
+    assert!(solvent[0].contains(" EDO A 201") && solvent[6].contains(" GOL A 202"));
+    // Neutral, charge-conserving, explicit CCD graph with parent hydrogens.
+    assert_eq!(r.charges.formal_total_e, 0);
+    assert!(r.charges.partial_total_e.abs() < 1e-8);
+    let groups = &r.retained_solvent_groups;
+    assert_eq!(groups.len(), 2);
+    assert_eq!(
+        (groups[0].residue_name.as_str(), groups[0].residue_seq),
+        ("EDO", 201)
+    );
+    assert_eq!(groups[0].atom_names, ["C1", "O1", "C2", "O2"]);
+    assert_eq!(groups[0].source_serials, [20, 21, 22, 23]);
+    assert_eq!(groups[0].source_lines, [14, 15, 16, 17]);
+    let first = n_plain + 1;
+    assert_eq!(
+        groups[0].output_serials,
+        (first..first + 6).collect::<Vec<_>>()
+    );
+    assert_eq!(groups[1].atom_names.len(), 6);
+    assert_eq!(groups[1].output_serials.len(), 9);
+    let bonds: Vec<&str> = r.fdmol.lines().filter(|l| l.starts_with("bond ")).collect();
+    let plain_bonds = plain
+        .fdmol
+        .lines()
+        .filter(|l| l.starts_with("bond "))
+        .count();
+    // EDO 3 CCD + 2 O-H; GOL 5 CCD + 3 O-H.
+    assert_eq!(bonds.len(), plain_bonds + 5 + 8);
+    let e = first;
+    for want in [
+        format!("bond {} {} single", e, e + 1),
+        format!("bond {} {} single", e, e + 2),
+        format!("bond {} {} single", e + 2, e + 3),
+        format!("bond {} {} single", e + 1, e + 4),
+        format!("bond {} {} single", e + 3, e + 5),
+    ] {
+        assert!(bonds.iter().any(|b| b.starts_with(&want)), "{want}");
+    }
+    let opts = &r.prepared.provenance.preparation_options;
+    assert!(opts.contains("retain-solvent=edo-gol-ccd-v1"));
+    assert!(!plain
+        .prepared
+        .provenance
+        .preparation_options
+        .contains("retain-solvent"));
+    assert_eq!(r.prepared.atoms.len(), n_plain + 15);
+    // Prepared molecule round-trips from the exported text.
+    let reloaded = fd_chem::prepare_molecule(&r.fdmol, &r.pdbqt).unwrap();
+    assert_eq!(reloaded.atoms.len(), r.prepared.atoms.len());
+}
+
+#[test]
+fn retained_solvent_explicit_hydrogen_policy_and_profiles() {
+    let body = retained_text("EDO", 20, 201, &shifted(&EDO_XYZ, [8.0, 0.5, 1.0]));
+    let explicit = retain_with(
+        &body,
+        &NativeReceptorOptions {
+            hydrogen_policy: HydrogenPolicy::ExplicitAll,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let united = retain(&body).unwrap();
+    // ExplicitAll keeps the six C-H hydrogens a united-atom export merges.
+    assert_eq!(
+        explicit.retained_solvent_groups[0].output_serials.len(),
+        4 + 6
+    );
+    assert!(
+        explicit
+            .pdbqt
+            .lines()
+            .filter(|l| l.contains(" EDO A 201"))
+            .count()
+            == 10
+    );
+    assert_eq!(united.retained_solvent_groups[0].output_serials.len(), 6);
+    let vinardo = retain_with(
+        &body,
+        &NativeReceptorOptions {
+            profile: NativeProfile::Vinardo,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(vinardo.retained_solvent_groups.len(), 1);
+    for profile in [NativeProfile::Ad4, NativeProfile::FerrumS0] {
+        let r = retain_with(
+            &body,
+            &NativeReceptorOptions {
+                profile,
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(r, Err(NativeReceptorError::Policy(_))),
+            "{profile:?}"
+        );
+    }
+    let drop = retain_with(
+        &body,
+        &NativeReceptorOptions {
+            hetero: HeteroPolicy::DropSelected,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(drop, Err(NativeReceptorError::Policy(m)) if m.contains("drop-hetero")));
+}
+
+#[test]
+fn retained_solvent_rejects_malformed_incomplete_and_conflated_groups() {
+    let edo = shifted(&EDO_XYZ, [8.0, 0.5, 1.0]);
+    let text = |atoms: &[(&str, Xyz)]| retained_text("EDO", 20, 201, atoms);
+    // Partial, extra, duplicate, unknown atoms.
+    retain_policy(&text(&edo[..3]), "expected the complete 4-atom");
+    retain_policy(
+        &text(&[edo.clone(), vec![("C3", [0.0, 0.0, 9.0])]].concat()),
+        "expected the complete 4-atom",
+    );
+    let mut dup = edo.clone();
+    dup[3].0 = "O1";
+    retain_policy(&text(&dup), "duplicate atom");
+    let mut unk = edo.clone();
+    unk[3].0 = "OX";
+    retain_policy(&text(&unk), "unexpected atom name");
+    // GOL residue holding the EDO atom set (conflated class) and vice versa.
+    retain_policy(
+        &retained_text("GOL", 20, 201, &edo),
+        "expected the complete 6-atom",
+    );
+    // Implausible bond lengths (collapsed or stretched).
+    let mut stretched = edo.clone();
+    stretched[3].1[0] += 3.0;
+    retain_policy(&text(&stretched), "plausible");
+    // Non-C/O element, charge, altloc, partial occupancy.
+    let line = |i: usize, f: &dyn Fn(&mut String)| {
+        let mut t = text(&edo).lines().map(str::to_owned).collect::<Vec<_>>();
+        f(&mut t[i]);
+        t.join("\n") + "\n"
+    };
+    retain_policy(
+        &line(0, &|l| l.replace_range(76..78, " N")),
+        "must declare element C",
+    );
+    retain_policy(
+        &line(1, &|l| l.replace_range(78..80, "1-")),
+        "nonzero formal charge",
+    );
+    retain_policy(
+        &line(2, &|l| l.replace_range(16..17, "A")),
+        "alternate locations",
+    );
+    retain_policy(
+        &line(3, &|l| l.replace_range(54..60, "  0.50")),
+        "occupancy",
+    );
+    // Shared residue key with another residue or a protein atom.
+    let hoh = hetatm(
+        40,
+        "O",
+        ' ',
+        "HOH",
+        'A',
+        201,
+        [20.0, 0.0, 0.0],
+        1.0,
+        "O",
+        "",
+    );
+    retain_policy(&format!("{}{hoh}", text(&edo)), "complete 4-atom");
+    retain_policy(&format!("{hoh}{}", text(&edo)), "unsupported HETATM");
+    // Source hydrogens are not admitted.
+    let h = hetatm(
+        24,
+        "H11",
+        ' ',
+        "EDO",
+        'A',
+        201,
+        [9.0, 0.0, 1.0],
+        1.0,
+        "H",
+        "",
+    );
+    retain_policy(
+        &format!("{}{h}", text(&edo)),
+        "source hydrogens are not admitted",
+    );
+    // Other hetero classes are never silently accepted beside retained EDO.
+    let hem = hetatm(
+        50,
+        "FE",
+        ' ',
+        "HEM",
+        'A',
+        300,
+        [20.0, 0.0, 0.0],
+        1.0,
+        "FE",
+        "2+",
+    );
+    retain_policy(&format!("{}{hem}", text(&edo)), "unsupported HETATM");
+    retain_policy(&format!("{hem}{}", text(&edo)), "unsupported HETATM");
+    let zn = good_divalent(51, "ZN", 301, [20.0, 0.0, 0.0]);
+    retain_policy(&format!("{}{zn}", text(&edo)), "unsupported HETATM");
+    // TER inside the group.
+    let mut split = text(&edo).lines().map(str::to_owned).collect::<Vec<_>>();
+    split.insert(2, "TER".to_owned());
+    retain_policy(&(split.join("\n") + "\n"), "TER inside");
+    // Duplicate residue key as two separate groups.
+    retain_policy(
+        &format!(
+            "{}{}",
+            text(&edo),
+            retained_text("EDO", 30, 201, &shifted(&EDO_XYZ, [0.0, 9.0, 0.0]))
+        ),
+        "complete 4-atom",
+    );
+}
+
+#[test]
+fn retained_solvent_rejects_external_and_malformed_links() {
+    let edo = shifted(&EDO_XYZ, [8.0, 0.5, 1.0]);
+    let body = retained_text("EDO", 20, 201, &edo);
+    let conect = |a: u32, bs: &[u32]| {
+        format!(
+            "CONECT{a:>5}{}\n",
+            bs.iter().fold(String::new(), |mut acc, b| {
+                use std::fmt::Write as _;
+                write!(acc, "{b:>5}").unwrap();
+                acc
+            })
+        )
+    };
+    // External CONECT to a protein atom, unknown pair, partial and exact sets.
+    retain_policy(&format!("{body}{}", conect(21, &[2])), "another atom");
+    retain_policy(
+        &format!("{body}{}", conect(20, &[23])),
+        "not a EDO CCD bond",
+    );
+    retain_policy(&format!("{body}{}", conect(20, &[21])), "only part of");
+    let exact = format!(
+        "{body}{}{}{}{}",
+        conect(20, &[21, 22]),
+        conect(21, &[20]),
+        conect(22, &[20, 23]),
+        conect(23, &[22])
+    );
+    assert!(retain(&exact).is_ok());
+    // LINK / SLTBRG to the residue (covalent substituent or ion linkage).
+    let link = link_record(
+        "LINK        ",
+        ("O1", "EDO", 'A', 201),
+        ("OG", "SER", 'A', 2),
+    );
+    retain_policy(&format!("{link}{body}"), "LINK/SLTBRG");
+}
+
+#[test]
+fn retained_solvent_composes_with_fixed_ions_and_rejects_coincident_atoms() {
+    let edo = retained_text("EDO", 20, 201, &shifted(&EDO_XYZ, [8.0, 0.5, 1.0]));
+    let zn = good_divalent(40, "ZN", 301, [14.0, 0.0, 0.0]);
+    let r = retain_with(
+        &format!("{edo}{zn}"),
+        &NativeReceptorOptions {
+            fixed_ions: FixedIonPolicy::ZincPdbHetatm,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.fixed_ions.len(), 1);
+    assert_eq!(r.retained_solvent_groups.len(), 1);
+    assert_eq!(r.charges.formal_total_e, 2);
+    // A retained atom on the exact 8.3 coordinate of a polymer atom is refused.
+    let clash = retained_text("EDO", 20, 201, &shifted(&EDO_XYZ, [4.330, 1.400, 0.000]));
+    assert!(matches!(
+        retain(&clash),
+        Err(NativeReceptorError::Geometry(m)) if m.contains("shares exact")
+    ));
+}
+
+/// Hand-written explicit fixture of the retained EDO (united-atom H policy,
+/// PDBQT 3-decimal coordinates, Gasteiger charges as pinned by the polymer
+/// SER CB/OG/HG analogue): appended to the polymer-only export it must score
+/// bit-identically to the retained-solvent receptor.
+const EXPLICIT_EDO_PDBQT: &str = "\
+HETATM   18  C1  EDO A 201       8.000   0.500   1.000  1.00  0.00    +0.184 C
+HETATM   19  O1  EDO A 201       7.300   1.700   1.300  1.00  0.00    -0.394 OA
+HETATM   20  C2  EDO A 201       9.520   0.500   1.000  1.00  0.00    +0.184 C
+HETATM   21  O2  EDO A 201      10.220   1.700   0.700  1.00  0.00    -0.394 OA
+HETATM   22  HO1 EDO A 201       6.355   1.538   1.259  1.00  0.00    +0.210 HD
+HETATM   23  HO2 EDO A 201      11.165   1.538   0.741  1.00  0.00    +0.210 HD
+";
+const EXPLICIT_EDO_FDMOL: &str = "\
+atom 22 retained_parent=19 formal_charge=0
+atom 23 retained_parent=21 formal_charge=0
+bond 18 19 single aromatic=false rotatable=false
+bond 18 20 single aromatic=false rotatable=false
+bond 20 21 single aromatic=false rotatable=false
+bond 19 22 single aromatic=false rotatable=false
+bond 21 23 single aromatic=false rotatable=false
+";
+
+fn explicit_edo_receptor(
+    plain: &fd_chem::native_receptor::PreparedReceptor,
+) -> fd_chem::PreparedMolecule {
+    let pdbqt = format!("{}{EXPLICIT_EDO_PDBQT}", plain.pdbqt);
+    let mut fdmol: Vec<String> = plain
+        .fdmol
+        .lines()
+        .map(|l| {
+            if l.starts_with("input_sha256 ") {
+                format!("input_sha256 {}", sha256_hex(pdbqt.as_bytes()))
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect();
+    let first_bond = fdmol.iter().position(|l| l.starts_with("bond ")).unwrap();
+    let (atoms, bonds) = EXPLICIT_EDO_FDMOL
+        .lines()
+        .partition::<Vec<_>, _>(|l| l.starts_with("atom"));
+    fdmol.splice(
+        first_bond..first_bond,
+        atoms.iter().map(|l| (*l).to_owned()),
+    );
+    fdmol.extend(bonds.iter().map(|l| (*l).to_owned()));
+    fd_chem::prepare_molecule(&(fdmol.join("\n") + "\n"), &pdbqt).unwrap()
+}
+
+fn probe_ligand() -> fd_chem::PreparedMolecule {
+    let pdbqt = "\
+ROOT
+ATOM      1  C   UNL     1       9.500  -2.500   1.000  1.00  0.00    +0.000 C
+ENDROOT
+TORSDOF 0
+";
+    let fdmol = format!(
+        "schema_version fdmol-v1\nmolecule_id probe\nrole ligand\npdbqt ligand.pdbqt\ninput_sha256 {}\ncoordinate_unit angstrom\ncharge_unit elementary_charge\npreparation_tool test\npreparation_version 1\npreparation_options probe\ntyping_policy vina-xs-bb64e5e-v1\nhydrogen_policy united-nonpolar-polar-retained\nbond_source authoritative-graph\n",
+        sha256_hex(pdbqt.as_bytes())
+    );
+    fd_chem::prepare_molecule(&fdmol, pdbqt).unwrap()
+}
+
+#[test]
+fn retained_edo_scores_identically_to_explicit_fixture_for_vina_and_vinardo() {
+    use fd_scoring::{ScoringProfileId, SearchBox, VinaPairScorer};
+    let body = retained_text("EDO", 20, 201, &shifted(&EDO_XYZ, [8.0, 0.5, 1.0]));
+    let ligand = probe_ligand();
+    let search_box = SearchBox::new(
+        fd_core::Vec3::new(9.0, 0.0, 1.0),
+        fd_core::Vec3::new(14.0, 14.0, 14.0),
+    )
+    .unwrap();
+    for (native, profile) in [
+        (NativeProfile::Vina, ScoringProfileId::Vina),
+        (NativeProfile::Vinardo, ScoringProfileId::Vinardo),
+    ] {
+        let options = NativeReceptorOptions {
+            profile: native,
+            ..Default::default()
+        };
+        let plain = prepare_pdb_receptor(with_ions("").as_bytes(), &options).unwrap();
+        let retained = retain_with(&body, &options).unwrap();
+        let energy = |receptor: &fd_chem::PreparedMolecule| {
+            let system = fd_chem::build_molecular_system_with_profile(
+                receptor,
+                &ligand,
+                search_box,
+                VinaPairScorer::for_profile(profile),
+                profile,
+            )
+            .unwrap();
+            let pose = fd_core::Pose::identity(ligand.active_torsion_count);
+            system
+                .evaluate_direct(&pose)
+                .unwrap()
+                .breakdown
+                .intermolecular
+        };
+        let explicit = energy(&explicit_edo_receptor(&plain));
+        let from_retained = energy(&retained.prepared);
+        assert!(explicit.is_finite() && from_retained.is_finite());
+        assert_eq!(explicit.to_bits(), from_retained.to_bits(), "{profile:?}");
+        // The EDO is a real, in-pocket contributor: ordinary scoring without it differs.
+        let without = energy(&plain.prepared);
+        assert!(
+            (from_retained - without).abs() > 1e-3,
+            "{profile:?}: {from_retained} vs {without}"
+        );
+        // Ordinary receptors score unchanged through the retaining API.
+        let same = retain_with("", &options).unwrap();
+        assert_eq!(energy(&same.prepared).to_bits(), without.to_bits());
+    }
 }

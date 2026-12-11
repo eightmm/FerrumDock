@@ -135,3 +135,82 @@ bytes are unchanged (pinned by hash in `ws29d_native_receptor_prep.rs`).
   charge nor a generated-hydrogen origin. The I2 CLI unit must either accept
   `PreparedMolecule<impl PreparedAtomCoordinates>` or map this record; no CLI
   code changed here.
+
+## D07: Opt-in omission of complete far EDO/GOL (library API, experimental)
+`prepare_pdb_receptor_omitting_solvent(bytes, options, &SearchBox,
+grid_spacing_angstrom)` is a separate entry point (no `NativeReceptorOptions`
+field). The CLI is untouched and stays held: no CLI/PB2 wiring or publication
+until downstream consumers enforce the recorded scope below. Ordinary PDB with
+the `vina` or `vinardo` profile only; mmCIF, the typed lane, `--drop-hetero`,
+AD4 and FerrumScore fail closed, as does an `omit_incomplete_outside_box` that
+differs from the solvent box. Strict `prepare_pdb_receptor` still rejects every
+`HETATM`.
+
+- Eligible group (else a `Policy` error naming line and reason): every record
+  of the residue key (selected model/chains) is a `HETATM` of one code, exactly
+  the CCD heavy-atom set once each (EDO `C1 O1 C2 O2`; GOL `C1 O1 C2 O2 C3 O3`,
+  RCSB CCD `EDO`/`GOL`), contiguous records with no `TER` inside, declared C/O
+  element, no altloc, occupancy exactly 1.00, formal charge blank or `0+`, no
+  `LINK`/`SLTBRG` naming the residue key under any spelling (unreadable link
+  records reject). `CONECT` is inspected separately: the standard
+  intra-residue set (every CCD single bond, once per direction) or no `CONECT`
+  is accepted; a partial set, a non-CCD pair, a repeated bond, or any record
+  reaching an atom outside the group rejects. Hydrogens, partial groups and
+  keys shared with polymer or another residue name reject. A mixed file is
+  rejected whole if any EDO/GOL group fails; any other `HETATM` rejects before
+  altloc selection, with or without fixed ions.
+- Scope (`PreparedReceptor.solvent_omission_scope`, also in
+  `preparation_options` and so in the identity): every omitted atom lies
+  strictly farther than `cutoff (8 A) + sqrt(3) * grid_spacing` (Euclidean)
+  from the box (`required_clearance_angstrom`; a `ceil(size/spacing)+1`
+  lattice overshoots the box by < one spacing on each axis, so a corner node
+  is up to the 3-axis diagonal `sqrt(3) * spacing` outside the hull and sees
+  atoms within the cutoff; regression `solvent_omission_clearance_covers_the_lattice_corner_diagonal`). The
+  equivalence holds only for ligand score queries inside the box hull and
+  lattices of at most that spacing; direct evaluation at out-of-box
+  coordinates is not covered, and the receptor must not be reused as a generic
+  receptor under another box, profile or spacing. Box distance is scaled
+  against overflow; a non-finite value rejects.
+- Bookkeeping: `omitted_solvent_groups` lists `OmittedSolventGroup` (key,
+  code, model, atom names, source serials and lines, box distance);
+  `source_sha256` hashes the full input.
+- Independence: fixed-ion policies compose unchanged; water, SO4, CL, HEM and
+  all other `HETATM` fail closed.
+- Measured: only synthetic fixtures (`ws29d_native_receptor_prep.rs`
+  `solvent_omission_*`); no dataset or PB2 run. The number of recoverable PB2
+  receptors is unmeasured (the 10-case figure is an eligibility upper bound
+  before links, composition and later failures; the larger clearance can only
+  lower it).
+
+## D08: Opt-in retention of complete EDO/GOL as a fixed component (library API)
+`prepare_pdb_receptor_retaining_solvent(bytes, options)` keeps every complete,
+neutral, unlinked standard `EDO`/`GOL` `HETATM` group as fixed receptor atoms
+at any position, including inside the pocket, with the original heavy-atom
+coordinates. It is a separate library entry point (no CLI, no
+`NativeReceptorOptions` field); strict `prepare_pdb_receptor` and the omission
+API (D07, experimental, API-only, not a qualified public path) are unchanged.
+`vina`/`vinardo` and ordinary PDB only: AD4, FerrumScore, mmCIF, the typed lane
+and `--drop-hetero` fail closed.
+
+- Admission is the D07 group test (complete CCD heavy-atom set once each,
+  contiguous, declared C/O, no altloc, occupancy 1.00, charge blank/`0+`, no
+  `LINK`/`SLTBRG`, CONECT exactly the CCD set or absent, no shared key) plus
+  CCD-plausible bond lengths (C-C 1.30-1.75 A, C-O 1.15-1.65 A). Source
+  hydrogens, ions as substituents, HEM, water and all other `HETATM` reject
+  the whole file (fixed-ion policies compose independently).
+- The graph is the CCD C/O single-bond graph; the shared receptor processing
+  then supplies hydrogens (`EDO` `HO1 HO2` plus `H11 H12 H21 H22`; `GOL` `HO1
+  HO2 HO3` plus `H11 H12 H2 H31 H32`, constructed like Ser OG/CB hydrogens),
+  Gasteiger charges, AD/XS typing and hydrogen merging. Heavy atoms keep source
+  record identity; atoms are appended after polymer and ions as `HETATM` lines.
+  An exact 8.3-column coincidence with another atom rejects.
+- Bookkeeping: `PreparedReceptor.retained_solvent_groups`
+  (`RetainedSolventGroup`: key, code, model, heavy-atom names, source serials
+  and lines, output serials); `preparation_options` gains
+  `retain-solvent=edo-gol-ccd-v1`. A receptor without such groups is
+  byte-identical to the ordinary export.
+- Verified (synthetic, `ws29d_native_receptor_prep.rs` `retained_*`): exact
+  graph/types/charges/coordinates, rejection grades, and bit-identical Vina and
+  Vinardo direct intermolecular energy against a hand-written explicit PDBQT
+  fixture for a probe atom beside an in-pocket EDO (and that the EDO changes
+  the score). Unmeasured: any PB2 dataset recovery count, GPU, grid scoring.
