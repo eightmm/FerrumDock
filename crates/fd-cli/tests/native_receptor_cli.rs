@@ -1293,3 +1293,264 @@ fn retain_edo_gol_reports_observed_source_hydrogens_and_rejects_partial_sets() {
     );
     assert_eq!(report_of(&observed), report);
 }
+
+const DMS_ROWS: [(&str, [f64; 3]); 10] = [
+    ("S", [11.000, 0.500, 1.000]),
+    ("O", [12.500, 0.500, 1.000]),
+    ("C1", [10.474, 1.570, 2.348]),
+    ("C2", [10.474, 1.570, -0.348]),
+    ("H11", [9.399, 1.739, 2.280]),
+    ("H12", [10.996, 2.524, 2.280]),
+    ("H13", [10.707, 1.096, 3.301]),
+    ("H21", [9.739, 1.048, -0.961]),
+    ("H22", [11.336, 1.834, -0.961]),
+    ("H23", [10.028, 2.477, 0.061]),
+];
+
+/// CCD DMS (4 heavy atoms, or 10 with the complete observed hydrogens), shifted in y.
+fn dms_at(serial: usize, seq: i32, n: usize, dy: f64) -> String {
+    let mut out = String::new();
+    for (i, (name, p)) in DMS_ROWS[..n].iter().enumerate() {
+        out.push_str(&format!(
+            "HETATM{:>5} {name:<4} DMS A{seq:>4}    {:8.3}{:8.3}{:8.3}  1.00 20.00          {:>2}\n",
+            serial + i,
+            p[0],
+            p[1] + dy,
+            p[2],
+            &name[..1]
+        ));
+    }
+    out
+}
+
+#[test]
+fn retain_dms_is_an_explicit_recorded_opt_in_composing_with_other_retention() {
+    let scratch = Scratch::new("retain-dms");
+    let dms4 = dms_at(40, 401, 4, -14.0);
+    let dms10 = dms_at(40, 401, 10, -14.0);
+    let (heavy_pdb, obs_pdb, plain_pdb, all_pdb) = (
+        scratch.path("heavy.pdb"),
+        scratch.path("obs.pdb"),
+        scratch.path("plain.pdb"),
+        scratch.path("all.pdb"),
+    );
+    fs::write(&heavy_pdb, with_sites(&dms4)).unwrap();
+    fs::write(&obs_pdb, with_sites(&dms10)).unwrap();
+    fs::write(&plain_pdb, MINI_RECEPTOR_PDB).unwrap();
+    let so4 = so4_at(30, 301, [10.0, -6.0, 1.0]);
+    fs::write(
+        &all_pdb,
+        with_sites(&format!("{ZN_SITE}{EDO_NEAR}{so4}{dms10}")),
+    )
+    .unwrap();
+
+    // Off: DMS fails closed like any other HETATM; nothing is written.
+    let off = scratch.path("off");
+    let res = prepare(&heavy_pdb, &off, &[]);
+    assert!(!res.status.success());
+    assert!(
+        stderr(&res).contains("unsupported HETATM"),
+        "{}",
+        stderr(&res)
+    );
+    assert!(!Path::new(&off).join("receptor.pdbqt").exists());
+
+    // Heavy-only: four output atoms, modeled-heavy-only marker, empty H receipts.
+    let heavy = scratch.path("heavy");
+    assert_ok(&prepare(&heavy_pdb, &heavy, &["--retain-dms"]));
+    let report = report_of(&heavy);
+    for needle in [
+        "\"retained_dms_policy\": \"dms-ccd-v1\"",
+        "\"retained_dms_charge_domain\": \"native-gasteiger12-dms-approx-v1\"",
+        "\"retained_dms_group_count\": 1",
+        "\"residue_name\": \"DMS\"",
+        "\"atom_names\": [\"S\", \"O\", \"C1\", \"C2\"]",
+        "\"source_serials\": [40, 41, 42, 43]",
+        "\"hydrogen_source\": \"modeled-heavy-only\", \"source_hydrogens\": []",
+        "retain-dms=dms-ccd-v1",
+    ] {
+        assert!(report.contains(needle), "{needle}\n{report}");
+    }
+    assert!(!report.contains("retained_solvent") && !report.contains("retained_sulfate"));
+    let pdbqt = fs::read_to_string(Path::new(&heavy).join("receptor.pdbqt")).unwrap();
+    assert_eq!(pdbqt.lines().filter(|l| l.contains(" DMS ")).count(), 4);
+    assert!(pdbqt.contains("native-gasteiger12-dms-approx-v1"));
+
+    // Observed complete six H: true merged parent and transferred charge per hydrogen.
+    let obs = scratch.path("obs");
+    assert_ok(&prepare(&obs_pdb, &obs, &["--retain-dms"]));
+    let report = report_of(&obs);
+    assert!(
+        report.contains("\"hydrogen_source\": \"observed-source\""),
+        "{report}"
+    );
+    assert_eq!(
+        report
+            .matches("\"output_identity\": \"merged-into-parent\"")
+            .count(),
+        6
+    );
+    assert_eq!(report.matches("\"transferred_charge_e\": null").count(), 0);
+    assert!(report.contains("\"atom_name\": \"H13\", \"parent_atom_name\": \"C1\""));
+    assert!(report.contains("\"atom_name\": \"H23\", \"parent_atom_name\": \"C2\""));
+    let pdbqt = fs::read_to_string(Path::new(&obs).join("receptor.pdbqt")).unwrap();
+    assert_eq!(pdbqt.lines().filter(|l| l.contains(" DMS ")).count(), 4);
+
+    // Requested with zero groups: explicit true-zero receipt; molecule bytes equal default.
+    let (default_dir, empty_dir) = (scratch.path("default"), scratch.path("empty"));
+    assert_ok(&prepare(&plain_pdb, &default_dir, &[]));
+    assert_ok(&prepare(&plain_pdb, &empty_dir, &["--retain-dms"]));
+    for name in ["receptor.pdbqt", "receptor.fdmol"] {
+        assert_eq!(
+            fs::read(Path::new(&default_dir).join(name)).unwrap(),
+            fs::read(Path::new(&empty_dir).join(name)).unwrap(),
+            "{name}"
+        );
+    }
+    let empty_report = report_of(&empty_dir);
+    assert!(empty_report.contains("\"retained_dms_policy\": \"dms-ccd-v1\""));
+    assert!(empty_report.contains("\"retained_dms_group_count\": 0"));
+    assert!(empty_report.contains("\"retained_dms_groups\": []"));
+    assert!(!report_of(&default_dir).contains("dms"));
+
+    // Every other opt-in is independent: DMS never admits EDO/SO4 and vice versa.
+    for flag in ["--retain-edo-gol", "--retain-sulfate"] {
+        assert!(
+            !prepare(&heavy_pdb, &scratch.path("other"), &[flag])
+                .status
+                .success(),
+            "{flag}"
+        );
+    }
+    let all = scratch.path("all");
+    assert!(
+        !prepare(&all_pdb, &all, &["--retain-dms", "--allow-fixed-zinc"])
+            .status
+            .success()
+    );
+    assert_ok(&prepare(
+        &all_pdb,
+        &all,
+        &[
+            "--retain-dms",
+            "--retain-edo-gol",
+            "--retain-sulfate",
+            "--allow-fixed-zinc",
+        ],
+    ));
+    let report = report_of(&all);
+    for needle in [
+        "\"retained_dms_group_count\": 1",
+        "\"retained_solvent_group_count\": 1",
+        "\"retained_sulfate_group_count\": 1",
+        "\"fixed_ion_count\": 1",
+    ] {
+        assert!(report.contains(needle), "{needle}\n{report}");
+    }
+    // Disjoint output identity across the retained families.
+    let serials = |key: &str| -> Vec<usize> {
+        let tail = &report[report.find(key).unwrap()..];
+        let tail = &tail[tail.find("\"output_serials\": [").unwrap() + 19..];
+        tail[..tail.find(']').unwrap()]
+            .split(", ")
+            .map(|n| n.parse().unwrap())
+            .collect()
+    };
+    let (dms, edo, so) = (
+        serials("\"retained_dms_groups\""),
+        serials("\"retained_solvent_groups\""),
+        serials("\"retained_sulfate_groups\""),
+    );
+    assert_eq!(dms.len(), 4);
+    let total = dms.len() + edo.len() + so.len();
+    let mut union: Vec<usize> = [dms, edo, so].concat();
+    union.sort_unstable();
+    union.dedup();
+    assert_eq!(union.len(), total);
+
+    // Closed conflicts fail before any output with a usage error naming the flag.
+    let ad4 = ["--retain-dms", "--scoring", "ad4"];
+    let drop = ["--retain-dms", "--drop-hetero"];
+    for (tag, extra) in [("drop", &drop[..]), ("ad4", &ad4[..])] {
+        let out = scratch.path(tag);
+        let res = prepare(&heavy_pdb, &out, extra);
+        assert!(!res.status.success(), "{tag}");
+        assert!(stderr(&res).contains("--retain-dms"), "{}", stderr(&res));
+        assert!(!Path::new(&out).join("receptor.pdbqt").exists());
+    }
+    let cif = scratch.path("x.cif");
+    fs::write(&cif, "data_x\n").unwrap();
+    let res = bin(&[
+        "prepare-receptor-native",
+        "--mmcif",
+        &cif,
+        "--out-dir",
+        &scratch.path("cif"),
+        "--retain-dms",
+    ]);
+    assert!(!res.status.success());
+    assert!(
+        stderr(&res).contains("--retain-dms requires --pdb"),
+        "{}",
+        stderr(&res)
+    );
+
+    // Disordered, partial and linked groups fail closed and never clobber output.
+    let altloc = dms4.replacen("S    DMS", "S   ADMS", 1);
+    let partial_heavy = dms_at(40, 401, 3, -14.0);
+    let partial_h = dms_at(40, 401, 7, -14.0);
+    let linked = format!(
+        "LINK         S   DMS A 401                 OG  SER A   2     1555   1555  1.80\n{dms4}"
+    );
+    let before = fs::read(Path::new(&heavy).join("receptor.pdbqt")).unwrap();
+    for (tag, text) in [
+        ("altloc", altloc.clone()),
+        ("partial-heavy", partial_heavy),
+        ("partial-h", partial_h),
+    ] {
+        let bad = scratch.path(&format!("{tag}.pdb"));
+        fs::write(&bad, with_sites(&text)).unwrap();
+        let res = prepare(&bad, &heavy, &["--retain-dms", "--overwrite"]);
+        assert!(!res.status.success(), "{tag}");
+        assert_eq!(
+            fs::read(Path::new(&heavy).join("receptor.pdbqt")).unwrap(),
+            before,
+            "{tag}"
+        );
+    }
+    let bad = scratch.path("linked.pdb");
+    fs::write(
+        &bad,
+        MINI_RECEPTOR_PDB.replace("ATOM      1", &format!("{linked}ATOM      1")),
+    )
+    .unwrap();
+    assert!(!prepare(&bad, &scratch.path("linked"), &["--retain-dms"])
+        .status
+        .success());
+
+    for sub in ["prepare-receptor-native", "prepare-complex-native"] {
+        let help = bin(&[sub, "--help"]);
+        assert!(
+            String::from_utf8_lossy(&help.stdout).contains("--retain-dms"),
+            "{sub}"
+        );
+    }
+
+    // Complex command: the same flag reaches the receptor report.
+    let complex = scratch.path("complex");
+    assert_ok(&bin(&[
+        "prepare-complex-native",
+        "--pdb",
+        &obs_pdb,
+        "--smiles",
+        "CCO",
+        "--retain-dms",
+        "--out-dir",
+        &complex,
+    ]));
+    let creport = fs::read_to_string(Path::new(&complex).join("complex-preparation.json")).unwrap();
+    assert!(
+        creport.contains("\"retained_dms_group_count\": 1"),
+        "{creport}"
+    );
+}

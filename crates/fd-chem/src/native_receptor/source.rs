@@ -95,6 +95,8 @@ pub(super) struct ReceptorAtom {
     pub retained_solvent: bool,
     /// Atom of a retained complete SO4 group (see [`SulfateSpec`]).
     pub retained_sulfate: bool,
+    /// Atom of a retained complete DMS group (CCD `DMS`; see [`DMS_SPEC`]).
+    pub retained_dms: bool,
     pub source: AtomSource,
 }
 
@@ -137,6 +139,8 @@ pub(super) struct ReceptorGraph {
     pub omitted_solvent_groups: Vec<OmittedSolventGroup>,
     /// Observed EDO/GOL hydrogens, recorded before united-atom merging.
     pub solvent_source_hydrogens: Vec<SolventSourceHydrogenDecl>,
+    /// Observed DMS hydrogens (own receipts; never mixed with EDO/GOL).
+    pub dms_source_hydrogens: Vec<SolventSourceHydrogenDecl>,
     pub peptide_bond_count: usize,
     pub chain_breaks: usize,
     pub dropped_hetero_count: usize,
@@ -155,6 +159,7 @@ pub(super) fn parse_and_build_pdb(
     options: &NativeReceptorOptions,
     solvent: SolventMode<'_>,
     sulfate: bool,
+    dms: bool,
 ) -> Result<ReceptorGraph, Error> {
     if bytes.len() > MAX_RECEPTOR_BYTES {
         return Err(Error::Limit(format!(
@@ -164,7 +169,7 @@ pub(super) fn parse_and_build_pdb(
     let records =
         parse_pdb_raw_records(bytes, PdbDialect::Pdb).map_err(|e| Error::Parse(e.to_string()))?;
     let ssbonds = parse_ssbonds(&records)?;
-    build_from_records(&records, &ssbonds, options, solvent, sulfate)
+    build_from_records(&records, &ssbonds, options, solvent, sulfate, dms)
 }
 
 pub(super) fn parse_and_build_mmcif(
@@ -177,7 +182,7 @@ pub(super) fn parse_and_build_mmcif(
         )));
     }
     let records = parse_mmcif_atom_sites(bytes).map_err(|e| Error::Parse(e.to_string()))?;
-    build_from_records(&records, &[], options, SolventMode::Off, false)
+    build_from_records(&records, &[], options, SolventMode::Off, false, false)
 }
 
 fn parse_ssbonds(records: &PdbRecords) -> Result<Vec<SsbondDecl>, Error> {
@@ -235,6 +240,7 @@ fn build_from_records(
     options: &NativeReceptorOptions,
     solvent: SolventMode<'_>,
     sulfate: bool,
+    dms: bool,
 ) -> Result<ReceptorGraph, Error> {
     let target_model: Option<i64> = match options.model {
         PdbModelSelection::NoModelRecords => {
@@ -288,6 +294,7 @@ fn build_from_records(
     let mut solvent_ctx: Option<SolventContext<'_>> = None;
     let mut sulfate_groups: Vec<(ResKey, Vec<&PdbAtomRecord>)> = Vec::new();
     let mut sulfate_ctx: Option<SolventContext<'_>> = None;
+    let mut dms_ctx: Option<SolventContext<'_>> = None;
     let mut dropped_hetero_count = 0usize;
     let mut polymer_records: Vec<&PdbAtomRecord> = Vec::new();
     let mut ion_records: Vec<(&PdbAtomRecord, Element)> = Vec::new();
@@ -337,6 +344,23 @@ fn build_from_records(
                 }
                 continue;
             }
+            if dms && rec.info.residue_name.trim() == DMS_SPEC.code {
+                if dms_ctx.is_none() {
+                    dms_ctx = Some(SolventContext::build(records, target_model, "DMS")?);
+                }
+                if let Some(ctx) = &dms_ctx {
+                    let key = (
+                        rec.info.chain,
+                        rec.info.residue_seq,
+                        rec.info.insertion_code,
+                    );
+                    if !retained_solvent.iter().any(|(k, _, _)| *k == key) {
+                        let group = admit_dms_group(rec, ctx)?.to_vec();
+                        retained_solvent.push((key, DMS_SPEC, group));
+                    }
+                }
+                continue;
+            }
             if let (true, Some(spec)) = (!matches!(solvent, SolventMode::Off), solvent_spec(rec)) {
                 if solvent_ctx.is_none() {
                     solvent_ctx = Some(SolventContext::build(
@@ -375,7 +399,8 @@ fn build_from_records(
             // Altloc filtering must not hide a hetero record the opt-in rejects.
             if (options.fixed_ions != FixedIonPolicy::None
                 || !matches!(solvent, SolventMode::Off)
-                || sulfate)
+                || sulfate
+                || dms)
                 && options.hetero == HeteroPolicy::Reject
             {
                 return Err(Error::Policy(format!(
@@ -796,6 +821,7 @@ fn build_from_records(
                 ion_source: None,
                 retained_solvent: false,
                 retained_sulfate: false,
+                retained_dms: false,
                 source: AtomSource::of(rec),
             });
             atom_idx_map.insert(spec.name.to_owned(), idx);
@@ -937,6 +963,7 @@ fn build_from_records(
                     ion_source: None,
                     retained_solvent: false,
                     retained_sulfate: false,
+                    retained_dms: false,
                     source,
                 });
                 bonds.push(Bond {
@@ -979,13 +1006,17 @@ fn build_from_records(
             }),
             retained_solvent: false,
             retained_sulfate: false,
+            retained_dms: false,
             source: AtomSource::of(rec),
         });
     }
 
-    // Retained EDO/GOL: actual source heavy-atom coordinates in CCD order,
-    // CCD single bonds, constructed hydrogens; no bond to any other residue.
+    // Retained EDO/GOL (and DMS): actual source heavy-atom coordinates in CCD
+    // order, CCD bonds, constructed or observed hydrogens; no bond to any other
+    // residue. DMS atoms carry `retained_dms`, never `retained_solvent`.
+    let mut dms_source_hydrogens: Vec<SolventSourceHydrogenDecl> = Vec::new();
     for (key, spec, group) in &retained_solvent {
+        let is_dms = spec.code == DMS_SPEC.code;
         let mut idx_by_name: BTreeMap<&str, usize> = BTreeMap::new();
         for name in spec.atoms {
             let rec = group
@@ -1004,21 +1035,27 @@ fn build_from_records(
                 chain: key.0,
                 residue_seq: key.1,
                 insertion_code: key.2,
-                element: if name.starts_with('C') {
-                    Element::C
-                } else {
-                    Element::O
+                element: match name.as_bytes()[0] {
+                    b'C' => Element::C,
+                    b'S' => Element::S,
+                    _ => Element::O,
                 },
                 position_angstrom: rec.position,
                 formal_charge: 0,
-                hybrid: Hybrid::Tetrahedral,
+                // CCD S=O is a double bond: use the double-bonded (sp2) O row.
+                hybrid: if is_dms && *name == "O" {
+                    Hybrid::Planar
+                } else {
+                    Hybrid::Tetrahedral
+                },
                 aromatic_donor: false,
                 delocalized_nitrogen: false,
                 partial_charge_e: f64::NAN,
                 is_cys_disulfide: false,
                 ion_source: None,
-                retained_solvent: true,
+                retained_solvent: !is_dms,
                 retained_sulfate: false,
+                retained_dms: is_dms,
                 source: AtomSource::of(rec),
             });
         }
@@ -1026,7 +1063,11 @@ fn build_from_records(
             bonds.push(Bond {
                 atom_a: idx_by_name[p],
                 atom_b: idx_by_name[q],
-                order: BondOrder::Single,
+                order: if spec.double_bonds.contains(&(p, q)) {
+                    BondOrder::Double
+                } else {
+                    BondOrder::Single
+                },
                 aromatic: false,
                 rotatable: false,
             });
@@ -1046,7 +1087,12 @@ fn build_from_records(
                             .ok_or_else(|| {
                                 Error::Chemistry(format!("solvent hydrogen {hname} missing"))
                             })?;
-                        solvent_source_hydrogens.push(SolventSourceHydrogenDecl {
+                        let sink = if is_dms {
+                            &mut dms_source_hydrogens
+                        } else {
+                            &mut solvent_source_hydrogens
+                        };
+                        sink.push(SolventSourceHydrogenDecl {
                             chain: key.0,
                             residue_seq: key.1,
                             insertion_code: key.2,
@@ -1100,8 +1146,9 @@ fn build_from_records(
                     partial_charge_e: f64::NAN,
                     is_cys_disulfide: false,
                     ion_source: None,
-                    retained_solvent: true,
+                    retained_solvent: !is_dms,
                     retained_sulfate: false,
+                    retained_dms: is_dms,
                     source,
                 });
                 bonds.push(Bond {
@@ -1147,6 +1194,7 @@ fn build_from_records(
                 ion_source: None,
                 retained_solvent: false,
                 retained_sulfate: true,
+                retained_dms: false,
                 source: AtomSource::of(rec),
             });
         }
@@ -1181,6 +1229,7 @@ fn build_from_records(
         omitted_incomplete_residues,
         omitted_solvent_groups,
         solvent_source_hydrogens,
+        dms_source_hydrogens,
         peptide_bond_count: peptide_links.len(),
         chain_breaks,
         dropped_hetero_count,
@@ -1453,6 +1502,11 @@ struct SolventSpec {
     bonds: &'static [(&'static str, &'static str)],
     /// CCD hydrogen names per heavy parent, in CCD order (retention only).
     hydrogens: &'static [(&'static str, &'static [&'static str])],
+    /// Subset of `bonds` that are CCD double bonds (all others are single).
+    double_bonds: &'static [(&'static str, &'static str)],
+    /// Require every declared CONECT pair from both atoms even without
+    /// observed hydrogens (EDO/GOL keep their historical directed-set rule).
+    strict_conect: bool,
 }
 
 const EDO_SPEC: SolventSpec = SolventSpec {
@@ -1465,6 +1519,8 @@ const EDO_SPEC: SolventSpec = SolventSpec {
         ("C2", &["H21", "H22"]),
         ("O2", &["HO2"]),
     ],
+    double_bonds: &[],
+    strict_conect: false,
 };
 const GOL_SPEC: SolventSpec = SolventSpec {
     code: "GOL",
@@ -1484,7 +1540,43 @@ const GOL_SPEC: SolventSpec = SolventSpec {
         ("C3", &["H31", "H32"]),
         ("O3", &["HO3"]),
     ],
+    double_bonds: &[],
+    strict_conect: false,
 };
+
+/// RCSB chemical-component-dictionary `DMS` (dimethyl sulfoxide, neutral
+/// C2H6OS): heavy atoms `S`, `O`, `C1`, `C2`; bonds S=O (double), S-C1, S-C2
+/// (single); hydrogens H11-H13 on C1 and H21-H23 on C2. No stereogenic atom
+/// (the two methyls are constitutionally identical).
+const DMS_SPEC: SolventSpec = SolventSpec {
+    code: "DMS",
+    atoms: &["S", "O", "C1", "C2"],
+    bonds: &[("S", "O"), ("S", "C1"), ("S", "C2")],
+    hydrogens: &[
+        ("C1", &["H11", "H12", "H13"]),
+        ("C2", &["H21", "H22", "H23"]),
+    ],
+    double_bonds: &[("S", "O")],
+    strict_conect: true,
+};
+
+impl SolventSpec {
+    /// Plausible heavy-atom bond length window (A) for retained groups.
+    fn bond_range(&self, p: &str, q: &str) -> (f64, f64) {
+        if self.code == DMS_SPEC.code {
+            return if p == "O" || q == "O" {
+                DMS_S_O_RANGE_ANGSTROM
+            } else {
+                DMS_S_C_RANGE_ANGSTROM
+            };
+        }
+        if p.starts_with('C') && q.starts_with('C') {
+            (1.30, 1.75)
+        } else {
+            (1.15, 1.65)
+        }
+    }
+}
 
 fn solvent_spec(rec: &PdbAtomRecord) -> Option<&'static SolventSpec> {
     match rec.info.residue_name.trim() {
@@ -1656,11 +1748,7 @@ fn admit_solvent_group<'c, 'a>(
             return reject("a CCD bond atom is missing");
         };
         let d = (pp - qp).norm();
-        let (lo, hi) = if p.starts_with('C') && q.starts_with('C') {
-            (1.30, 1.75)
-        } else {
-            (1.15, 1.65)
-        };
+        let (lo, hi) = spec.bond_range(p, q);
         if !(lo..=hi).contains(&d) {
             return reject(&format!(
                 "{p}-{q} distance {d:.3} A is outside the plausible [{lo}, {hi}] A range"
@@ -1696,7 +1784,14 @@ fn admit_solvent_group<'c, 'a>(
         let (Some(f), Some(t)) = (f, t) else {
             return reject("a CONECT record links this group to another atom");
         };
-        let edge = if f < t { (*f, *t) } else { (*t, *f) };
+        // Heavy bonds keep their CCD orientation; other pairs stay name-sorted.
+        let edge = if spec.bonds.contains(&(*f, *t)) {
+            (*f, *t)
+        } else if spec.bonds.contains(&(*t, *f)) || f >= t {
+            (*t, *f)
+        } else {
+            (*f, *t)
+        };
         let heavy_bond = spec.bonds.contains(&edge);
         // Parent-H CCD bond in either spelling of the pair.
         let h_bond = h_bonds.contains(&(*f, *t)) || h_bonds.contains(&(*t, *f));
@@ -1711,7 +1806,7 @@ fn admit_solvent_group<'c, 'a>(
     // Complete observed-hydrogen lane: every declared covalent pair must be
     // listed from both atoms (wwPDB CONECT is directed), exactly once each.
     // Heavy-only groups keep their historical directed-set acceptance.
-    if with_h {
+    if with_h || spec.strict_conect {
         let serial_of = |n: &str| {
             group
                 .iter()
@@ -1961,8 +2056,32 @@ fn admit_sulfate_group<'c, 'a>(
     if ctx.links.linked_keys.contains(&key) {
         return reject("a LINK/SLTBRG record involves this residue key");
     }
-    // Bounded contact context against every other atom of the selected model
-    // (any chain, even when not selected).
+    if let Err(why) = check_component_contacts(group, ctx, key, "fixed-sulfate", |n| {
+        (
+            if n == "S" {
+                SULFATE_S_CONTACT_MIN_ANGSTROM
+            } else {
+                SULFATE_O_CONTACT_MIN_ANGSTROM
+            },
+            n != "S",
+        )
+    }) {
+        return reject(&why);
+    }
+    Ok(group)
+}
+
+/// Bounded contact context of one retained component against every other atom
+/// of the selected model (any chain, even when not selected). `site(name)`
+/// gives the covalent-range floor (A) of a heavy atom and whether it is a
+/// possible metal-coordinating site. Hydrogens of either side are ignored.
+fn check_component_contacts(
+    group: &[&PdbAtomRecord],
+    ctx: &SolventContext<'_>,
+    key: ResKey,
+    model_label: &str,
+    site: impl Fn(&str) -> (f64, bool),
+) -> Result<(), String> {
     let mut others: Vec<&&PdbAtomRecord> = ctx
         .groups
         .iter()
@@ -1977,33 +2096,110 @@ fn admit_sulfate_group<'c, 'a>(
             Some(sym) => !is_nonmetal_symbol(sym),
             None => other.info.kind == AtomRecordKind::Hetatm,
         };
-        for (name, p) in group.iter().map(|a| (a.info.name.trim(), a.position)) {
-            let d = (other.position - p).norm();
+        for a in group
+            .iter()
+            .filter(|a| !matches!(a.element.known().map(String::as_str), Some("H")))
+        {
+            let name = a.info.name.trim();
+            let d = (other.position - a.position).norm();
             if !d.is_finite() {
-                return reject("non-finite contact distance");
+                return Err("non-finite contact distance".to_owned());
             }
-            let covalent_min = if name == "S" {
-                SULFATE_S_CONTACT_MIN_ANGSTROM
-            } else {
-                SULFATE_O_CONTACT_MIN_ANGSTROM
-            };
+            let (covalent_min, coordinating) = site(name);
             if !is_h && d < covalent_min {
-                return reject(&format!(
+                return Err(format!(
                     "{name} lies {d:.3} A from {} {} (line {}), a covalent-range contact",
                     other.info.name.trim(),
                     other.info.residue_name.trim(),
                     other.line
                 ));
             }
-            if name != "S" && metal_like && d <= SULFATE_METAL_CONTACT_MAX_ANGSTROM {
-                return reject(&format!(
-                    "{name} lies {d:.3} A from {} {} (line {}), a possible metal coordination context that the fixed-sulfate model does not represent",
+            if coordinating && metal_like && d <= SULFATE_METAL_CONTACT_MAX_ANGSTROM {
+                return Err(format!(
+                    "{name} lies {d:.3} A from {} {} (line {}), a possible metal coordination context that the {model_label} model does not represent",
                     other.info.name.trim(),
                     other.info.residue_name.trim(),
                     other.line
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// DMS heavy-atom geometry windows. Reference values: Reuter 2017, "Structural
+/// parameters of dimethyl sulfoxide, DMSO, at 100 K" (Acta Cryst. E 73,
+/// https://journals.iucr.org/e/issues/2017/10/00/wm5409/): mean O-S-C
+/// 106.57 deg, C-S-C 97.73 deg, S-O 1.5040 A, mean S-C 1.783 A. The half-widths
+/// (0.15 A, 15 deg) follow the existing SO4 margin pattern and are policy
+/// tolerances, not fitted to any dataset. The inclusive S=O and S-C windows
+/// meet at 1.65 A; the O/C atom identities are still enforced separately.
+const DMS_S_O_RANGE_ANGSTROM: (f64, f64) = (1.35, 1.65);
+const DMS_S_C_RANGE_ANGSTROM: (f64, f64) = (1.65, 1.95);
+const DMS_C_S_C_DEGREES: std::ops::RangeInclusive<f64> = 82.0..=113.0;
+const DMS_O_S_C_DEGREES: std::ops::RangeInclusive<f64> = 92.0..=122.0;
+/// Covalent-range floors (A) of other-residue heavy atoms to DMS atoms; the S
+/// and O floors equal the SO4 ones, C uses the O floor.
+const DMS_C_CONTACT_MIN_ANGSTROM: f64 = 2.0;
+
+/// Admission of one standalone neutral DMS group: the shared EDO/GOL-style
+/// group admission (4 heavy atoms or 4 + the complete 6 named methyl H, exact
+/// names/elements, no altloc, occupancy 1.00, neutral or blank charge, no
+/// LINK/SLTBRG, CONECT absent or exactly the CCD bonds reciprocally) with
+/// sulfoxide bond lengths, then pyramidal S angles and the contact context
+/// (covalent-range overlap, and a metal or undeclared-element `HETATM` within
+/// coordination distance of either O or S).
+fn admit_dms_group<'c, 'a>(
+    rec: &PdbAtomRecord,
+    ctx: &'c SolventContext<'a>,
+) -> Result<&'c [&'a PdbAtomRecord], Error> {
+    let group = admit_solvent_group(rec, &DMS_SPEC, ctx, true)?;
+    let info = &rec.info;
+    let key = (info.chain, info.residue_seq, info.insertion_code);
+    let reject = |why: &str| {
+        Err(Error::Policy(format!(
+            "line {}: DMS {}{}{} rejected: {why}",
+            rec.line,
+            info.chain,
+            info.residue_seq,
+            info.insertion_code.unwrap_or(' ')
+        )))
+    };
+    let at = |n: &str| {
+        group
+            .iter()
+            .find(|a| a.info.name.trim() == n)
+            .map(|a| a.position)
+    };
+    let (Some(s), Some(o), Some(c1), Some(c2)) = (at("S"), at("O"), at("C1"), at("C2")) else {
+        return reject("the CCD heavy-atom set is incomplete");
+    };
+    let angle = |a: Vec3, b: Vec3| {
+        let (u, v) = (a - s, b - s);
+        (u.dot(v) / (u.norm() * v.norm()))
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees()
+    };
+    for (label, deg, window) in [
+        ("O-S-C1", angle(o, c1), &DMS_O_S_C_DEGREES),
+        ("O-S-C2", angle(o, c2), &DMS_O_S_C_DEGREES),
+        ("C1-S-C2", angle(c1, c2), &DMS_C_S_C_DEGREES),
+    ] {
+        if !window.contains(&deg) {
+            return reject(&format!(
+                "{label} angle {deg:.1} degrees is outside the sulfoxide [{}, {}] range",
+                window.start(),
+                window.end()
+            ));
+        }
+    }
+    if let Err(why) = check_component_contacts(group, ctx, key, "fixed-DMS", |n| match n {
+        "S" => (SULFATE_S_CONTACT_MIN_ANGSTROM, true),
+        "O" => (SULFATE_O_CONTACT_MIN_ANGSTROM, true),
+        _ => (DMS_C_CONTACT_MIN_ANGSTROM, false),
+    }) {
+        return reject(&why);
     }
     Ok(group)
 }

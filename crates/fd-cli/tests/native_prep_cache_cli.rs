@@ -738,3 +738,102 @@ fn sulfate_policy_isolates_cache_keys_and_replays_with_receipts() {
             .contains("\"retained_sulfate_group_count\": 1")
     );
 }
+
+#[test]
+fn retain_dms_cache_segregates_namespace_and_round_trips_report() {
+    let s = Scratch::new("dms-cache");
+    let mut dms = String::new();
+    for (i, (n, p)) in [
+        ("S", [11.000, -13.500, 1.000]),
+        ("O", [12.500, -13.500, 1.000]),
+        ("C1", [10.474, -12.430, 2.348]),
+        ("C2", [10.474, -12.430, -0.348]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        dms.push_str(&format!(
+            "HETATM{:>5} {n:<4} DMS A 401    {:8.3}{:8.3}{:8.3}  1.00 20.00          {:>2}\n",
+            40 + i,
+            p[0],
+            p[1],
+            p[2],
+            &n[..1]
+        ));
+    }
+    let pdb = s.path("dms.pdb");
+    fs::write(
+        &pdb,
+        MINI_RECEPTOR_PDB.replace("TER\nEND\n", &format!("TER\n{dms}END\n")),
+    )
+    .unwrap();
+    let plain = setup(&s);
+    let cache = s.path("cache");
+    let run = |pdb: &str, extra: &[&str], out: &str| {
+        let mut args = vec![
+            "prepare-receptor-native",
+            "--pdb",
+            pdb,
+            "--out-dir",
+            out,
+            "--cache-dir",
+            &cache,
+        ];
+        args.extend_from_slice(extra);
+        bin(&args)
+    };
+
+    // Unrequested DMS fails closed and leaves the cache untouched.
+    assert!(!run(&pdb, &[], &s.path("off")).status.success());
+    let miss = ok(&run(&pdb, &["--retain-dms"], &s.path("miss")));
+    let hit = ok(&run(&pdb, &["--retain-dms"], &s.path("hit")));
+    assert!(miss.contains("cache_hit = false"), "{miss}");
+    assert!(hit.contains("cache_hit = true"), "{hit}");
+    assert_eq!(key_of(&miss), key_of(&hit));
+    for name in ["receptor.pdbqt", "receptor.fdmol", "preparation.json"] {
+        assert_eq!(
+            read(&s.path("miss"), name),
+            read(&s.path("hit"), name),
+            "{name}"
+        );
+    }
+    let report = String::from_utf8(read(&s.path("hit"), "preparation.json")).unwrap();
+    assert!(
+        report.contains("\"retained_dms_group_count\": 1"),
+        "{report}"
+    );
+
+    // The selected flag owns a distinct namespace even when no DMS group exists.
+    let default_run = ok(&run(&plain, &[], &s.path("plain_default")));
+    let requested = ok(&run(&plain, &["--retain-dms"], &s.path("plain_dms")));
+    assert_ne!(key_of(&default_run), key_of(&requested));
+    let default_hit = ok(&run(&plain, &[], &s.path("plain_default_hit")));
+    assert!(default_hit.contains("cache_hit = true"), "{default_hit}");
+    assert_eq!(key_of(&default_run), key_of(&default_hit));
+    assert!(
+        !String::from_utf8(read(&s.path("plain_default_hit"), "preparation.json"))
+            .unwrap()
+            .contains("dms")
+    );
+
+    // Shared entry between receptor and complex entry points.
+    let complex = ok(&bin(&[
+        "prepare-complex-native",
+        "--pdb",
+        &pdb,
+        "--smiles",
+        "CCO",
+        "--retain-dms",
+        "--out-dir",
+        &s.path("complex"),
+        "--cache-dir",
+        &cache,
+    ]));
+    assert!(
+        complex.contains(&format!(
+            "receptor cache_hit = true, cache_key = {}",
+            key_of(&miss)
+        )),
+        "{complex}"
+    );
+}
