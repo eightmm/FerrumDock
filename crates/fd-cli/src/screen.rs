@@ -579,11 +579,9 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         None => (None, DEFAULT_SCREEN_SCIENCE),
         Some(LEGACY_PRESET_ID) => (Some(LEGACY_PRESET_ID), &LEGACY_V1_SCIENCE),
         Some(RESIDENT_WIDE_PRESET_ID) => (Some(RESIDENT_WIDE_PRESET_ID), &LEGACY_V1_SCIENCE),
-        Some(other) => {
-            return Err(usage_err(format!(
-                "unsupported --preset '{other}'; choose {LEGACY_PRESET_ID}, {RESIDENT_WIDE_PRESET_ID}"
-            )))
-        }
+        Some(other) => return Err(usage_err(format!(
+            "unsupported --preset '{other}'; choose {LEGACY_PRESET_ID}, {RESIDENT_WIDE_PRESET_ID}"
+        ))),
     };
     let backend = match values.get("--backend").map(String::as_str) {
         None => defaults.backend,
@@ -1149,9 +1147,10 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
                 "exhaustiveness" => {
                     dock.exhaustiveness = get_usize(&value, &key, index, false)?;
                     if cfg.preset == Some(RESIDENT_WIDE_PRESET_ID) {
-                        dock.opt_ins.auto_budget = crate::dock::AutoBudgetPolicy::CudaResidentWideV1 {
-                            auto_exhaustiveness: false,
-                        };
+                        dock.opt_ins.auto_budget =
+                            crate::dock::AutoBudgetPolicy::CudaResidentWideV1 {
+                                auto_exhaustiveness: false,
+                            };
                     }
                 }
                 "mc_steps" => dock.mc_steps = parse_budget_json(&value, &key, index)?,
@@ -5335,10 +5334,21 @@ mod tests {
 
     #[test]
     fn screen_wide_preset_is_opt_in_and_preserves_task_overrides() {
-        let base = ["--manifest", "m.json", "--out-dir", "out", "--backend", "cuda"];
+        let base = [
+            "--manifest",
+            "m.json",
+            "--out-dir",
+            "out",
+            "--backend",
+            "cuda",
+        ];
         let parse = |extra: &[&str]| {
             parse_args(
-                &base.iter().chain(extra).map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+                &base
+                    .iter()
+                    .chain(extra)
+                    .map(|s| (*s).to_owned())
+                    .collect::<Vec<_>>(),
             )
         };
         let legacy = parse(&["--resident-mc"]).unwrap();
@@ -5373,8 +5383,21 @@ mod tests {
                 auto_exhaustiveness: false,
             }
         );
-        assert!(parse(&["--policy-preset", "resident-wide@1", "--search-strategy", "csa"]).is_err());
-        let cpu = ["--manifest", "m.json", "--out-dir", "out", "--policy-preset", "resident-wide@1"];
+        assert!(parse(&[
+            "--policy-preset",
+            "resident-wide@1",
+            "--search-strategy",
+            "csa"
+        ])
+        .is_err());
+        let cpu = [
+            "--manifest",
+            "m.json",
+            "--out-dir",
+            "out",
+            "--policy-preset",
+            "resident-wide@1",
+        ];
         assert!(parse_args(&cpu.map(str::to_owned)).is_err());
     }
 
