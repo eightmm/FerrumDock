@@ -837,3 +837,133 @@ fn retain_dms_cache_segregates_namespace_and_round_trips_report() {
         "{complex}"
     );
 }
+
+// ---- --model-gol-oh / --retain-peg cache namespaces -------------------------
+
+const GOL_NO_HO3: &str = "\
+HETATM   40 C1   GOL A 202       2.000  -7.000   0.500  1.00 20.00           C
+HETATM   41 O1   GOL A 202       1.300  -5.800   0.800  1.00 20.00           O
+HETATM   42 C2   GOL A 202       3.520  -7.000   0.500  1.00 20.00           C
+HETATM   43 O2   GOL A 202       4.000  -8.000   1.300  1.00 20.00           O
+HETATM   44 C3   GOL A 202       4.280  -5.700   0.500  1.00 20.00           C
+HETATM   45 O3   GOL A 202       5.400  -5.100  -0.100  1.00 20.00           O
+HETATM   46 H11  GOL A 202       1.683  -7.312  -0.495  1.00 20.00           H
+HETATM   47 H12  GOL A 202       1.683  -7.743   1.232  1.00 20.00           H
+HETATM   48 HO1  GOL A 202       1.882  -5.199   1.270  1.00 20.00           H
+HETATM   49 H2   GOL A 202       3.775  -7.233  -0.534  1.00 20.00           H
+HETATM   50 HO2  GOL A 202       3.689  -8.848   0.974  1.00 20.00           H
+HETATM   51 H31  GOL A 202       4.523  -5.595   1.557  1.00 20.00           H
+HETATM   52 H32  GOL A 202       3.493  -4.993   0.237  1.00 20.00           H
+";
+const PEG_HEAVY: &str = "\
+HETATM  120 O1   PEG A 401     -12.000  -9.000   0.500  1.00 20.00           O
+HETATM  121 C1   PEG A 401     -10.570  -9.000   0.500  1.00 20.00           C
+HETATM  122 C2   PEG A 401     -10.050  -7.572   0.500  1.00 20.00           C
+HETATM  123 O2   PEG A 401     -10.422  -6.928   1.722  1.00 20.00           O
+HETATM  124 C3   PEG A 401      -9.958  -5.577   1.778  1.00 20.00           C
+HETATM  125 C4   PEG A 401     -10.488  -4.911   3.038  1.00 20.00           C
+HETATM  126 O4   PEG A 401     -11.913  -4.818   2.966  1.00 20.00           O
+";
+const ZN_FAR: &str =
+    "HETATM  160 ZN    ZN A 601      20.000  -9.000   1.000  1.00 20.00          ZN2+\n";
+
+#[test]
+fn model_gol_oh_and_retain_peg_cache_bits_are_independent_and_replay_the_report() {
+    let s = Scratch::new("gol-oh-peg-cache");
+    let mixed = s.path("mixed.pdb");
+    fs::write(
+        &mixed,
+        MINI_RECEPTOR_PDB.replace(
+            "TER\nEND\n",
+            &format!("TER\n{GOL_NO_HO3}{PEG_HEAVY}{ZN_FAR}END\n"),
+        ),
+    )
+    .unwrap();
+    let plain = setup(&s);
+    let cache = s.path("cache");
+    let run = |pdb: &str, extra: &[&str], out: &str| {
+        let mut args = vec![
+            "prepare-receptor-native",
+            "--pdb",
+            pdb,
+            "--out-dir",
+            out,
+            "--cache-dir",
+            &cache,
+        ];
+        args.extend_from_slice(extra);
+        bin(&args)
+    };
+    let flags = ["--model-gol-oh", "--retain-peg", "--allow-fixed-zinc"];
+
+    // Cold miss, then a hit that replays byte-identical artifacts and report.
+    assert!(!run(&mixed, &[], &s.path("off")).status.success());
+    let miss = ok(&run(&mixed, &flags, &s.path("miss")));
+    let hit = ok(&run(&mixed, &flags, &s.path("hit")));
+    assert!(miss.contains("cache_hit = false"), "{miss}");
+    assert!(hit.contains("cache_hit = true"), "{hit}");
+    assert_eq!(key_of(&miss), key_of(&hit));
+    for name in ["receptor.pdbqt", "receptor.fdmol", "preparation.json"] {
+        assert_eq!(
+            read(&s.path("miss"), name),
+            read(&s.path("hit"), name),
+            "{name}"
+        );
+    }
+    let report = String::from_utf8(read(&s.path("hit"), "preparation.json")).unwrap();
+    for needle in [
+        "\"modeled_gol_oh_count\": 1",
+        "\"retained_peg_group_count\": 1",
+    ] {
+        assert!(report.contains(needle), "{report}");
+    }
+    // The complex entry point shares the receptor cache entry.
+    let complex = ok(&bin(&[
+        "prepare-complex-native",
+        "--pdb",
+        &mixed,
+        "--smiles",
+        "CCO",
+        "--model-gol-oh",
+        "--retain-peg",
+        "--allow-fixed-zinc",
+        "--out-dir",
+        &s.path("complex"),
+        "--cache-dir",
+        &cache,
+    ]));
+    assert!(complex.contains(&key_of(&miss)), "{complex}");
+
+    // Every requested bit, alone and combined with the older solvent bit, owns a
+    // distinct namespace even when no matching group exists in the source.
+    let combos: [&[&str]; 6] = [
+        &[],
+        &["--retain-edo-gol"],
+        &["--model-gol-oh"],
+        &["--retain-peg"],
+        &["--model-gol-oh", "--retain-peg"],
+        &["--retain-edo-gol", "--model-gol-oh", "--retain-peg"],
+    ];
+    let keys: Vec<String> = combos
+        .iter()
+        .enumerate()
+        .map(|(i, extra)| key_of(&ok(&run(&plain, extra, &s.path(&format!("c{i}"))))))
+        .collect();
+    for (i, a) in keys.iter().enumerate() {
+        for b in &keys[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+    // Requested-but-absent replays molecule bytes equal to the default.
+    for name in ["receptor.pdbqt", "receptor.fdmol"] {
+        assert_eq!(
+            read(&s.path("c0"), name),
+            read(&s.path("c4"), name),
+            "{name}"
+        );
+    }
+    // The default namespace is unchanged and still hits.
+    let again = ok(&run(&plain, &[], &s.path("c0_hit")));
+    assert!(again.contains("cache_hit = true"), "{again}");
+    assert_eq!(key_of(&again), keys[0]);
+}

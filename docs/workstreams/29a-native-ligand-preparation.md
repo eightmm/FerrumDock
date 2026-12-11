@@ -49,6 +49,12 @@ formal charges, isotope encodings and source atom/bond declarations. Declared
 3D includes planar coordinates. The raw inspection and `fdmol-v1` import
 surfaces remain available through their existing entry points.
 
+Public explicit-state admission retains its original no-phosphorus envelope:
+`P` is an unsupported element, including parity-zero oxo-P(V). Its terminal-only
+stereo checks cannot certify a center bearing a double bond. Native 3D
+preparation privately uses `Perceive3d` and its separate phosphorus validation;
+the observed P(V) opt-in below does not widen this public constructor.
+
 Both admission policies require a connected, radical-free graph with a heavy
 atom and distinct positions at each bond's endpoints. Neutral H, F, Cl, Br
 and I require bond-order sum 1, O and S require 2, N requires 3 and C
@@ -101,8 +107,9 @@ Validate exact raw AD/XS labels where claiming Meeko parity.
 ### Implemented 3D perception and preparation
 
 `native_ligand::prepare_sdf_ligand` selects a second policy on
-`ValidatedChemicalState`. Both constructors use the same element/charge
-table, valence checks, connected-component and ring classification, and
+`ValidatedChemicalState`. It shares the element/charge table (with phosphorus
+admitted only privately), valence checks, connected-component and ring
+classification, and
 rejections of radicals, coincident bond endpoints, nonzero bond stereo
 and cumulated double bonds. This policy requires a carbon-containing
 single record of at most 256 atoms, 512 bonds and 256 KiB. Source bond
@@ -323,8 +330,10 @@ chiral flag was set) to `preparation.json`.
 Cache identity: the observed-parity option text additionally carries
 `validation=monocycle-proof-v1`, so entries cached before the isolated-monocycle
 equivalence proof above (and its stereochemical validation) are never replayed
-for this opt-in; the strict default option text, and therefore its cache keys and
-report bytes, are unchanged. The proof is consulted inside
+for this opt-in. Strict default reported option text and report bytes are
+unchanged; all 3D SDF cache keys additionally carry the current cache-only
+`admission=trivalent-p-closed-v2` version described below. The proof is consulted
+inside
 `distinct_substituents` (`native_ligand/stereochemistry.rs`) only for a tetrahedral
 center whose two equally labelled neighbours no terminal rule already certified, a
 case that formerly ended as "unresolved stereogenic substituent equivalence". It
@@ -333,8 +342,9 @@ earlier certifications return before it, and a center without equal labels never
 reaches it. It can only admit, under the strict default too, an unmarked
 (`stereo_parity == 0`) achiral center of a proven monocycle that was formerly
 rejected; parity-marked centers still fail closed. Failed preparations are never
-cached (`native_prep_cache::resolve` stores only successful bundles) and the strict
-option text keeps its keys, so no stale replay or stale validation result exists.
+cached (`native_prep_cache::resolve` stores only successful bundles). The
+monocycle proof itself needs no additional strict-key version; the phosphorus
+admission rule below independently versions every 3D SDF cache key.
 This is read from source, not measured on a corpus.
 
 ## Observed neutral oxo-P(V) parity (additive API)
@@ -369,3 +379,70 @@ the P and its four O neighbors in `prepared().atoms()`. Legacy `StereoMetadata`
 is not projected onto prepared atoms. Evidence is fixture-level (CCD-style
 motif, reorder/rotation, composition, negatives); no corpus recovery is
 measured.
+
+This API admits only the P(V) motif above. A neutral three-single-bond P(III)
+(a possible lone-pair stereocenter) is not part of it. Distinct or unresolved
+substituents are rejected on every 3D SDF preparation route; positively symmetric
+unmarked trimethylphosphine remains accepted privately. Public explicit-state
+admission rejects all P. See "CLI opt-in: observed V2000 phosphorus parity" below.
+
+## CLI opt-in: observed V2000 phosphorus parity
+
+`prepare-ligand-native` and `prepare-complex-native` also accept
+`--observed-v2000-phosphorus-stereo`, independent of the carbon option and of
+every receptor switch (`--retain-edo-gol/-sulfate/-dms`, `--model-gol-oh`,
+`--retain-peg`, `--allow-fixed-*`). It requires 3D V2000 `--sdf`,
+`--hydrogens keep` and vina/vinardo; anything else is a usage error (exit 2).
+When the phosphorus flag is set, preparation uses the single library entry
+`prepare_sdf_ligand_with_observed_phosphorus`; the carbon flag is passed as its
+`carbon_policy` argument. Carbon-only runs retain their existing entry point;
+all share the private `Perceive3d` validation. `prepare-complex-native` resolves the receptor job from its own
+switch table, and `prepare-complex-native --help` lists every receptor and
+ligand switch.
+
+`preparation.json` adds `phosphorus_stereo_policy` and
+`observed_phosphorus_centers`: one receipt per center with the explicit 1-based
+source atom indices, the prepared atom indices and the parity (`[]` when
+requested but absent). Default and carbon-only reports and option text are
+unchanged.
+
+Cache identity: the option text carries `phosphorus-stereo=<policy>`; the carbon
+`validation=monocycle-proof-v1` token and the reported option text of every
+route are unchanged. The native 3D SDF cache admission version
+`admission=trivalent-p-closed-v2` is appended to the cache key only, on every
+3D SDF route (strict, carbon, P, both); it is separate from the report options
+and never appears in `preparation.json`. Unversioned and v1 entries are
+unreachable, including stale v1 acceptance from the unsafe P(III) equality
+case with opposite marked carbon substituents. Accepted inputs retain their
+reported options, source digest and molecule/artifact identity. SMILES and 2D
+keys are unchanged.
+
+Boundary rules (`native_ligand/stereochemistry.rs`, with the public guard in
+`gateway/native_ligand.rs`):
+
+- P(III) rejection, all routes (no opt-in, carbon-only, P-only, both): a neutral
+  three-single-bond phosphorus whose substituents are distinct or not certified
+  equal is a possible lone-pair stereocenter and fails with
+  `stereogenic phosphorus center is unsupported`, with or without source
+  parity. A nonzero source parity on any trivalent P is refused as well.
+  Positively symmetric trimethylphosphine still prepares on every route. No
+  phosphine stereo model is added. Constitutionally equal branches with opposite
+  carbon parity are never certified equal; the prior two opposite carbon
+  configurations remain regression controls.
+- Public `ValidatedChemicalState::from_sdf` rejects all P before valence
+  admission. The complete explicit-H methyl/ethyl oxophosphate regression has
+  neutral terminal `P=O`, distinct oxygen bridges, clear chiral flag and raw P
+  parity zero: it was accepted before this guard and is rejected specifically
+  as unsupported P in V2000 and V3000. On the same graph and coordinates, adding
+  the agreeing P parity still succeeds through the private observed-P route
+  with exact source coordinates and its phosphorus receipt.
+- Symmetric alkene rule (strict default): both sides of a double bond are
+  classified before any rejection. If either side is positively resolved
+  symmetric (for example `=CH2`), the bond has no E/Z and is skipped even when
+  the other side (such as a monosubstituted ring) is an unresolved equivalence,
+  regardless of endpoint order. A configurational bond with an unresolved side
+  (for example fluoromethylenecyclohexane) and unsupported coordination still
+  fail closed. This only restores previously accepted inputs, so it changes no
+  cache key.
+
+This is read from source; no corpus measurement is claimed.

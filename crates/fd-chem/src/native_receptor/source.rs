@@ -41,6 +41,9 @@ pub(super) enum SolventMode<'a> {
     Off,
     Omit(&'a SolventOmissionScope),
     Retain,
+    /// [`SolventMode::Retain`] that also admits a GOL with exactly one
+    /// missing hydroxyl hydrogen (the modelled-OH opt-in).
+    RetainModelGolOh,
 }
 
 /// Source record of a fixed ion; `None` for every polymer atom and hydrogen.
@@ -97,6 +100,8 @@ pub(super) struct ReceptorAtom {
     pub retained_sulfate: bool,
     /// Atom of a retained complete DMS group (CCD `DMS`; see [`DMS_SPEC`]).
     pub retained_dms: bool,
+    /// Atom of a retained standalone PEG group (CCD `PEG`; see [`PEG_SPEC`]).
+    pub retained_peg: bool,
     pub source: AtomSource,
 }
 
@@ -125,6 +130,17 @@ pub(super) struct SolventSourceHydrogenDecl {
     pub source_formal_charge: Option<i8>,
 }
 
+/// One hydroxyl hydrogen of a retained GOL that has no source record and was
+/// modelled from heavy-atom geometry in an otherwise observed group.
+#[derive(Clone, Debug)]
+pub(super) struct ModeledSolventHydrogenDecl {
+    pub chain: char,
+    pub residue_seq: i32,
+    pub insertion_code: Option<char>,
+    pub atom_name: String,
+    pub parent_atom_name: String,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ReceptorGraph {
     pub source_sha256: String,
@@ -141,6 +157,10 @@ pub(super) struct ReceptorGraph {
     pub solvent_source_hydrogens: Vec<SolventSourceHydrogenDecl>,
     /// Observed DMS hydrogens (own receipts; never mixed with EDO/GOL).
     pub dms_source_hydrogens: Vec<SolventSourceHydrogenDecl>,
+    /// Observed PEG hydrogens (own receipts; never mixed with EDO/GOL).
+    pub peg_source_hydrogens: Vec<SolventSourceHydrogenDecl>,
+    /// Modelled GOL hydroxyl hydrogens of groups that are otherwise observed.
+    pub modeled_solvent_hydrogens: Vec<ModeledSolventHydrogenDecl>,
     pub peptide_bond_count: usize,
     pub chain_breaks: usize,
     pub dropped_hetero_count: usize,
@@ -160,6 +180,7 @@ pub(super) fn parse_and_build_pdb(
     solvent: SolventMode<'_>,
     sulfate: bool,
     dms: bool,
+    peg: bool,
 ) -> Result<ReceptorGraph, Error> {
     if bytes.len() > MAX_RECEPTOR_BYTES {
         return Err(Error::Limit(format!(
@@ -169,7 +190,7 @@ pub(super) fn parse_and_build_pdb(
     let records =
         parse_pdb_raw_records(bytes, PdbDialect::Pdb).map_err(|e| Error::Parse(e.to_string()))?;
     let ssbonds = parse_ssbonds(&records)?;
-    build_from_records(&records, &ssbonds, options, solvent, sulfate, dms)
+    build_from_records(&records, &ssbonds, options, solvent, sulfate, dms, peg)
 }
 
 pub(super) fn parse_and_build_mmcif(
@@ -182,7 +203,15 @@ pub(super) fn parse_and_build_mmcif(
         )));
     }
     let records = parse_mmcif_atom_sites(bytes).map_err(|e| Error::Parse(e.to_string()))?;
-    build_from_records(&records, &[], options, SolventMode::Off, false, false)
+    build_from_records(
+        &records,
+        &[],
+        options,
+        SolventMode::Off,
+        false,
+        false,
+        false,
+    )
 }
 
 fn parse_ssbonds(records: &PdbRecords) -> Result<Vec<SsbondDecl>, Error> {
@@ -241,6 +270,7 @@ fn build_from_records(
     solvent: SolventMode<'_>,
     sulfate: bool,
     dms: bool,
+    peg: bool,
 ) -> Result<ReceptorGraph, Error> {
     let target_model: Option<i64> = match options.model {
         PdbModelSelection::NoModelRecords => {
@@ -295,6 +325,7 @@ fn build_from_records(
     let mut sulfate_groups: Vec<(ResKey, Vec<&PdbAtomRecord>)> = Vec::new();
     let mut sulfate_ctx: Option<SolventContext<'_>> = None;
     let mut dms_ctx: Option<SolventContext<'_>> = None;
+    let mut peg_ctx: Option<SolventContext<'_>> = None;
     let mut dropped_hetero_count = 0usize;
     let mut polymer_records: Vec<&PdbAtomRecord> = Vec::new();
     let mut ion_records: Vec<(&PdbAtomRecord, Element)> = Vec::new();
@@ -361,6 +392,23 @@ fn build_from_records(
                 }
                 continue;
             }
+            if peg && rec.info.residue_name.trim() == PEG_SPEC.code {
+                if peg_ctx.is_none() {
+                    peg_ctx = Some(SolventContext::build(records, target_model, "PEG")?);
+                }
+                if let Some(ctx) = &peg_ctx {
+                    let key = (
+                        rec.info.chain,
+                        rec.info.residue_seq,
+                        rec.info.insertion_code,
+                    );
+                    if !retained_solvent.iter().any(|(k, _, _)| *k == key) {
+                        let group = admit_peg_group(rec, ctx)?.to_vec();
+                        retained_solvent.push((key, PEG_SPEC, group));
+                    }
+                }
+                continue;
+            }
             if let (true, Some(spec)) = (!matches!(solvent, SolventMode::Off), solvent_spec(rec)) {
                 if solvent_ctx.is_none() {
                     solvent_ctx = Some(SolventContext::build(
@@ -385,9 +433,11 @@ fn build_from_records(
                                     .push(admit_omitted_solvent(rec, spec, ctx, scope)?);
                             }
                         }
-                        SolventMode::Retain => {
+                        SolventMode::Retain | SolventMode::RetainModelGolOh => {
                             if !retained_solvent.iter().any(|(k, _, _)| *k == key) {
-                                let group = admit_solvent_group(rec, spec, ctx, true)?.to_vec();
+                                let model_oh = matches!(solvent, SolventMode::RetainModelGolOh);
+                                let group =
+                                    admit_retained_solvent(rec, spec, ctx, model_oh)?.to_vec();
                                 retained_solvent.push((key, *spec, group));
                             }
                         }
@@ -400,7 +450,8 @@ fn build_from_records(
             if (options.fixed_ions != FixedIonPolicy::None
                 || !matches!(solvent, SolventMode::Off)
                 || sulfate
-                || dms)
+                || dms
+                || peg)
                 && options.hetero == HeteroPolicy::Reject
             {
                 return Err(Error::Policy(format!(
@@ -822,6 +873,7 @@ fn build_from_records(
                 retained_solvent: false,
                 retained_sulfate: false,
                 retained_dms: false,
+                retained_peg: false,
                 source: AtomSource::of(rec),
             });
             atom_idx_map.insert(spec.name.to_owned(), idx);
@@ -964,6 +1016,7 @@ fn build_from_records(
                     retained_solvent: false,
                     retained_sulfate: false,
                     retained_dms: false,
+                    retained_peg: false,
                     source,
                 });
                 bonds.push(Bond {
@@ -1007,6 +1060,7 @@ fn build_from_records(
             retained_solvent: false,
             retained_sulfate: false,
             retained_dms: false,
+            retained_peg: false,
             source: AtomSource::of(rec),
         });
     }
@@ -1015,8 +1069,17 @@ fn build_from_records(
     // order, CCD bonds, constructed or observed hydrogens; no bond to any other
     // residue. DMS atoms carry `retained_dms`, never `retained_solvent`.
     let mut dms_source_hydrogens: Vec<SolventSourceHydrogenDecl> = Vec::new();
+    let mut peg_source_hydrogens: Vec<SolventSourceHydrogenDecl> = Vec::new();
+    let mut modeled_solvent_hydrogens: Vec<ModeledSolventHydrogenDecl> = Vec::new();
+    // Heavy-only PEG groups: every hydrogen is constructed, so each is checked
+    // against the whole receptor once all residues exist (no GOL receipts).
+    let mut generated_peg_groups: Vec<ResKey> = Vec::new();
+    // Complete observed-H PEG groups: their source hydrogens get the same
+    // whole-receptor clash floors against every atom outside the group.
+    let mut observed_peg_groups: Vec<ResKey> = Vec::new();
     for (key, spec, group) in &retained_solvent {
         let is_dms = spec.code == DMS_SPEC.code;
+        let is_peg = spec.code == PEG_SPEC.code;
         let mut idx_by_name: BTreeMap<&str, usize> = BTreeMap::new();
         for name in spec.atoms {
             let rec = group
@@ -1053,9 +1116,10 @@ fn build_from_records(
                 partial_charge_e: f64::NAN,
                 is_cys_disulfide: false,
                 ion_source: None,
-                retained_solvent: !is_dms,
+                retained_solvent: !is_dms && !is_peg,
                 retained_sulfate: false,
                 retained_dms: is_dms,
+                retained_peg: is_peg,
                 source: AtomSource::of(rec),
             });
         }
@@ -1073,11 +1137,58 @@ fn build_from_records(
             });
         }
         let group_adj = build_adj(atoms.len(), &bonds);
-        // Admission guarantees either heavy atoms only or every CCD hydrogen.
+        // Admission guarantees heavy atoms only, every CCD hydrogen, or (modelled-OH
+        // opt-in) every CCD hydrogen but one GOL hydroxyl hydrogen.
         let observed = group.len() > spec.atoms.len();
+        if is_peg {
+            if observed {
+                observed_peg_groups.push(*key);
+            } else {
+                generated_peg_groups.push(*key);
+            }
+        }
         for &(parent, hnames) in spec.hydrogens {
             let parent_idx = idx_by_name[parent];
-            let placed: Vec<(Vec3, AtomSource)> = if observed {
+            // Observed groups reuse every source hydrogen; the single hydroxyl H
+            // an admitted partial GOL lacks is modelled from heavy-atom geometry.
+            let absent: Vec<&str> = if observed {
+                hnames
+                    .iter()
+                    .copied()
+                    .filter(|h| !group.iter().any(|r| r.info.name.trim() == *h))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let placed: Vec<(Vec3, AtomSource)> = if !absent.is_empty() {
+                if spec.code != GOL_SPEC.code
+                    || !GOL_OH_HYDROGENS.contains(&absent[0])
+                    || absent.len() != 1
+                    || hnames.len() != 1
+                {
+                    return Err(Error::Chemistry(format!(
+                        "solvent hydrogen {} missing",
+                        absent[0]
+                    )));
+                }
+                modeled_solvent_hydrogens.push(ModeledSolventHydrogenDecl {
+                    chain: key.0,
+                    residue_seq: key.1,
+                    insertion_code: key.2,
+                    atom_name: absent[0].to_owned(),
+                    parent_atom_name: parent.to_owned(),
+                });
+                place_hydrogens(&atoms, &group_adj, parent_idx, 1)
+                    .ok_or_else(|| {
+                        Error::Geometry(format!(
+                            "cannot construct hydrogen geometry for solvent {}{}.{}:{parent}",
+                            key.0, key.1, spec.code
+                        ))
+                    })?
+                    .into_iter()
+                    .map(|pos| (pos, AtomSource::Generated))
+                    .collect()
+            } else if observed {
                 hnames
                     .iter()
                     .map(|&hname| {
@@ -1089,6 +1200,8 @@ fn build_from_records(
                             })?;
                         let sink = if is_dms {
                             &mut dms_source_hydrogens
+                        } else if is_peg {
+                            &mut peg_source_hydrogens
                         } else {
                             &mut solvent_source_hydrogens
                         };
@@ -1146,9 +1259,10 @@ fn build_from_records(
                     partial_charge_e: f64::NAN,
                     is_cys_disulfide: false,
                     ion_source: None,
-                    retained_solvent: !is_dms,
+                    retained_solvent: !is_dms && !is_peg,
                     retained_sulfate: false,
                     retained_dms: is_dms,
+                    retained_peg: is_peg,
                     source,
                 });
                 bonds.push(Bond {
@@ -1195,6 +1309,7 @@ fn build_from_records(
                 retained_solvent: false,
                 retained_sulfate: true,
                 retained_dms: false,
+                retained_peg: false,
                 source: AtomSource::of(rec),
             });
         }
@@ -1216,6 +1331,9 @@ fn build_from_records(
     }
 
     let adj = build_adj(atoms.len(), &bonds);
+    check_modeled_hydrogens(&atoms, &adj, &modeled_solvent_hydrogens)?;
+    check_generated_peg_hydrogens(&atoms, &adj, &generated_peg_groups)?;
+    check_observed_peg_hydrogen_clashes(&atoms, &observed_peg_groups)?;
 
     Ok(ReceptorGraph {
         source_sha256: records.source_sha256.clone(),
@@ -1230,6 +1348,8 @@ fn build_from_records(
         omitted_solvent_groups,
         solvent_source_hydrogens,
         dms_source_hydrogens,
+        peg_source_hydrogens,
+        modeled_solvent_hydrogens,
         peptide_bond_count: peptide_links.len(),
         chain_breaks,
         dropped_hetero_count,
@@ -1522,6 +1642,11 @@ const EDO_SPEC: SolventSpec = SolventSpec {
     double_bonds: &[],
     strict_conect: false,
 };
+/// Covalent-range floor (A) of other-residue heavy atoms to a partial GOL.
+const GOL_CONTACT_MIN_ANGSTROM: f64 = 2.0;
+/// Hydroxyl hydrogens of CCD `GOL`; only one of these may be modelled.
+const GOL_OH_HYDROGENS: [&str; 3] = ["HO1", "HO2", "HO3"];
+
 const GOL_SPEC: SolventSpec = SolventSpec {
     code: "GOL",
     atoms: &["C1", "O1", "C2", "O2", "C3", "O3"],
@@ -1557,6 +1682,33 @@ const DMS_SPEC: SolventSpec = SolventSpec {
         ("C2", &["H21", "H22", "H23"]),
     ],
     double_bonds: &[("S", "O")],
+    strict_conect: true,
+};
+
+/// RCSB chemical-component-dictionary `PEG` (di(hydroxyethyl)ether, neutral
+/// C4H10O3, CC0): the standalone chain O1-C1-C2-O2-C3-C4-O4, all single
+/// bonds; O1/O4 are terminal hydroxyls (`HO1`/`HO4`), O2 is the ether oxygen.
+/// Hydrogens are H11/H12, H21/H22, H31/H32, H41/H42 on C1-C4. No stereocentre.
+const PEG_SPEC: SolventSpec = SolventSpec {
+    code: "PEG",
+    atoms: &["O1", "C1", "C2", "O2", "C3", "C4", "O4"],
+    bonds: &[
+        ("O1", "C1"),
+        ("C1", "C2"),
+        ("C2", "O2"),
+        ("O2", "C3"),
+        ("C3", "C4"),
+        ("C4", "O4"),
+    ],
+    hydrogens: &[
+        ("O1", &["HO1"]),
+        ("C1", &["H11", "H12"]),
+        ("C2", &["H21", "H22"]),
+        ("C3", &["H31", "H32"]),
+        ("C4", &["H41", "H42"]),
+        ("O4", &["HO4"]),
+    ],
+    double_bonds: &[],
     strict_conect: true,
 };
 
@@ -1641,13 +1793,17 @@ impl<'a> SolventContext<'a> {
 /// as close as the parent, a plausible H-parent-neighbour angle and no
 /// coincident atoms; any partial, duplicate or unknown hydrogen rejects. A
 /// CONECT set is either absent, the heavy CCD bonds, or the heavy bonds plus
-/// every CCD parent-H bond (the latter only with observed hydrogens). Returns
+/// every CCD parent-H bond (the latter only with observed hydrogens); in the
+/// observed-hydrogen and modelled-OH lanes every declared pair must be listed
+/// from both atoms, and the modelled-OH lane declares exactly the seven observed
+/// parent-H bonds. Returns
 /// the group records in source order.
 fn admit_solvent_group<'c, 'a>(
     rec: &PdbAtomRecord,
     spec: &SolventSpec,
     ctx: &'c SolventContext<'a>,
     retain: bool,
+    model_oh: bool,
 ) -> Result<&'c [&'a PdbAtomRecord], Error> {
     let info = &rec.info;
     let key = (info.chain, info.residue_seq, info.insertion_code);
@@ -1665,7 +1821,10 @@ fn admit_solvent_group<'c, 'a>(
     let h_n: usize = spec.hydrogens.iter().map(|(_, h)| h.len()).sum();
     let group = ctx.groups.get(&key).map(Vec::as_slice).unwrap_or_default();
     let with_h = retain && group.len() == heavy_n + h_n;
-    if group.len() != heavy_n && !with_h {
+    // Modelled-OH opt-in: GOL with all heavy atoms and 7 of its 8 CCD H.
+    let partial_oh =
+        retain && model_oh && spec.code == GOL_SPEC.code && group.len() + 1 == heavy_n + h_n;
+    if group.len() != heavy_n && !with_h && !partial_oh {
         return reject(&if retain {
             format!(
                 "residue key has {} atom record(s), expected the complete {heavy_n}-atom heavy set or the complete {}-atom set with every CCD hydrogen (no partial hydrogen set)",
@@ -1737,6 +1896,26 @@ fn admit_solvent_group<'c, 'a>(
     if !spec.atoms.iter().all(|n| names.contains(n)) {
         return reject("the CCD heavy-atom set is incomplete");
     }
+    // The one absent hydrogen of a partial GOL must be a hydroxyl hydrogen;
+    // a missing C-bound hydrogen is never modelled.
+    let absent_h: Option<&str> = if partial_oh {
+        let absent: Vec<&str> = h_names
+            .iter()
+            .copied()
+            .filter(|n| !names.contains(n))
+            .collect();
+        match absent.as_slice() {
+            [n] if GOL_OH_HYDROGENS.contains(n) => Some(*n),
+            [n] => {
+                return reject(&format!(
+                    "the missing hydrogen {n} is C-bound; only one missing hydroxyl hydrogen may be modelled"
+                ))
+            }
+            _ => return reject("exactly one hydroxyl hydrogen may be missing"),
+        }
+    } else {
+        None
+    };
     let position = |n: &str| {
         group
             .iter()
@@ -1755,8 +1934,8 @@ fn admit_solvent_group<'c, 'a>(
             ));
         }
     }
-    if with_h {
-        if let Err(why) = check_observed_hydrogens(spec, group) {
+    if with_h || partial_oh {
+        if let Err(why) = check_observed_hydrogens(spec, group, absent_h) {
             return reject(&why);
         }
     }
@@ -1806,7 +1985,7 @@ fn admit_solvent_group<'c, 'a>(
     // Complete observed-hydrogen lane: every declared covalent pair must be
     // listed from both atoms (wwPDB CONECT is directed), exactly once each.
     // Heavy-only groups keep their historical directed-set acceptance.
-    if with_h || spec.strict_conect {
+    if with_h || partial_oh || spec.strict_conect {
         let serial_of = |n: &str| {
             group
                 .iter()
@@ -1829,7 +2008,8 @@ fn admit_solvent_group<'c, 'a>(
     if !declared.is_empty() && declared_heavy != spec.bonds.len() {
         return reject("CONECT declares only part of the CCD bond set");
     }
-    if declared_h != 0 && declared_h != h_bonds.len() {
+    // A partial GOL can only declare the bonds of its observed hydrogens.
+    if declared_h != 0 && declared_h != h_bonds.len() - usize::from(partial_oh) {
         return reject("CONECT declares only part of the CCD hydrogen bond set");
     }
     if ctx.links.linked_keys.contains(&key) {
@@ -2153,7 +2333,7 @@ fn admit_dms_group<'c, 'a>(
     rec: &PdbAtomRecord,
     ctx: &'c SolventContext<'a>,
 ) -> Result<&'c [&'a PdbAtomRecord], Error> {
-    let group = admit_solvent_group(rec, &DMS_SPEC, ctx, true)?;
+    let group = admit_solvent_group(rec, &DMS_SPEC, ctx, true, false)?;
     let info = &rec.info;
     let key = (info.chain, info.residue_seq, info.insertion_code);
     let reject = |why: &str| {
@@ -2204,8 +2384,42 @@ fn admit_dms_group<'c, 'a>(
     Ok(group)
 }
 
+/// Covalent-range floor (A) of other-residue heavy atoms to any PEG heavy atom.
+const PEG_CONTACT_MIN_ANGSTROM: f64 = 2.0;
+
+/// Admission of one standalone neutral PEG group: the shared group admission
+/// (7 heavy atoms or 7 + the complete 10 CCD hydrogens, exact names/elements,
+/// no altloc, occupancy 1.00, neutral or blank charge, no LINK/SLTBRG, CONECT
+/// absent or exactly the reciprocal CCD bonds) followed by the contact context:
+/// no covalent-range other-residue heavy atom, and no metal or
+/// undeclared-element `HETATM` within coordination distance of an oxygen.
+fn admit_peg_group<'c, 'a>(
+    rec: &PdbAtomRecord,
+    ctx: &'c SolventContext<'a>,
+) -> Result<&'c [&'a PdbAtomRecord], Error> {
+    let group = admit_solvent_group(rec, &PEG_SPEC, ctx, true, false)?;
+    let info = &rec.info;
+    let key = (info.chain, info.residue_seq, info.insertion_code);
+    if let Err(why) = check_component_contacts(group, ctx, key, "fixed-PEG", |n| {
+        (PEG_CONTACT_MIN_ANGSTROM, n.starts_with('O'))
+    }) {
+        return Err(Error::Policy(format!(
+            "line {}: PEG {}{}{} rejected: {why}",
+            rec.line,
+            info.chain,
+            info.residue_seq,
+            info.insertion_code.unwrap_or(' ')
+        )));
+    }
+    Ok(group)
+}
+
 /// Geometry of a complete observed hydrogen set against the CCD parents.
-fn check_observed_hydrogens(spec: &SolventSpec, group: &[&PdbAtomRecord]) -> Result<(), String> {
+fn check_observed_hydrogens(
+    spec: &SolventSpec,
+    group: &[&PdbAtomRecord],
+    absent: Option<&str>,
+) -> Result<(), String> {
     let at = |n: &str| {
         group
             .iter()
@@ -2227,6 +2441,9 @@ fn check_observed_hydrogens(spec: &SolventSpec, group: &[&PdbAtomRecord]) -> Res
             })
             .collect();
         for &h in hnames {
+            if absent == Some(h) {
+                continue;
+            }
             let Some(hp) = at(h) else {
                 return missing();
             };
@@ -2316,6 +2533,45 @@ fn check_observed_hydrogens(spec: &SolventSpec, group: &[&PdbAtomRecord]) -> Res
     Ok(())
 }
 
+/// Retention admission of one EDO/GOL group. With `model_oh`, a GOL missing
+/// exactly one hydroxyl hydrogen is additionally admitted when no covalent-range
+/// atom or metal/undeclared-element `HETATM` lies near it; every other group is
+/// admitted exactly as before.
+fn admit_retained_solvent<'c, 'a>(
+    rec: &PdbAtomRecord,
+    spec: &SolventSpec,
+    ctx: &'c SolventContext<'a>,
+    model_oh: bool,
+) -> Result<&'c [&'a PdbAtomRecord], Error> {
+    let group = admit_solvent_group(rec, spec, ctx, true, model_oh)?;
+    let full = spec.atoms.len() + spec.hydrogens.iter().map(|(_, h)| h.len()).sum::<usize>();
+    if group.len() + 1 != full || !model_oh || spec.code != GOL_SPEC.code {
+        return Ok(group);
+    }
+    let info = &rec.info;
+    let key = (info.chain, info.residue_seq, info.insertion_code);
+    let absent = GOL_SPEC
+        .hydrogens
+        .iter()
+        .find(|(_, hs)| {
+            hs.iter()
+                .all(|h| !group.iter().any(|a| a.info.name.trim() == *h))
+        })
+        .map(|(parent, _)| *parent);
+    if let Err(why) = check_component_contacts(group, ctx, key, "modelled-GOL-OH", |n| {
+        (GOL_CONTACT_MIN_ANGSTROM, Some(n) == absent)
+    }) {
+        return Err(Error::Policy(format!(
+            "line {}: solvent GOL {}{}{} rejected: {why}",
+            rec.line,
+            info.chain,
+            info.residue_seq,
+            info.insertion_code.unwrap_or(' ')
+        )));
+    }
+    Ok(group)
+}
+
 /// Admission of one complete solvent group for box-scoped omission: the common
 /// group admission plus strict clearance from the search box.
 fn admit_omitted_solvent(
@@ -2326,7 +2582,7 @@ fn admit_omitted_solvent(
 ) -> Result<OmittedSolventGroup, Error> {
     let info = &rec.info;
     let key = (info.chain, info.residue_seq, info.insertion_code);
-    let group = admit_solvent_group(rec, spec, ctx, false)?;
+    let group = admit_solvent_group(rec, spec, ctx, false, false)?;
     let mut min_distance = f64::INFINITY;
     for a in group {
         let d = box_shell_distance(a.position, &scope.search_box);
@@ -2393,6 +2649,181 @@ fn spatial_order(a: Vec3, b: Vec3) -> std::cmp::Ordering {
     a.x.total_cmp(&b.x)
         .then_with(|| a.y.total_cmp(&b.y))
         .then_with(|| a.z.total_cmp(&b.z))
+}
+
+/// Local geometry of one generated solvent hydrogen `h` on `parent`: plausible
+/// X-H length, plausible angle to every other neighbour of the parent, and the
+/// existing solvent-hydrogen floors (non-parent heavy atom 1.5 A, other
+/// hydrogen 1.0 A) to every other atom of the whole receptor.
+fn check_generated_hydrogen_geometry(
+    label: &str,
+    parent_name: &str,
+    atoms: &[ReceptorAtom],
+    adj: &[Vec<(usize, usize)>],
+    h: usize,
+    parent: usize,
+) -> Result<(), Error> {
+    let (ha, pa) = (&atoms[h], &atoms[parent]);
+    let (hp, pp) = (ha.position_angstrom, pa.position_angstrom);
+    let length = (hp - pp).norm();
+    if !hp.is_finite() || !SOURCE_H_BOND_RANGE_ANGSTROM.contains(&length) {
+        return Err(Error::Geometry(format!(
+            "{label} has an implausible O-H length {length:.3} A"
+        )));
+    }
+    for &(n, _) in &adj[parent] {
+        if n == h {
+            continue;
+        }
+        let (u, v) = (hp - pp, atoms[n].position_angstrom - pp);
+        let angle = (u.dot(v) / (u.norm() * v.norm()))
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees();
+        if !SOLVENT_H_ANGLE_DEGREES.contains(&angle) {
+            return Err(Error::Geometry(format!(
+                "{label} makes an implausible {angle:.1} degree angle at {}",
+                parent_name
+            )));
+        }
+    }
+    for (i, other) in atoms.iter().enumerate() {
+        if i == h || i == parent {
+            continue;
+        }
+        let dist = (other.position_angstrom - hp).norm();
+        let floor = if other.element == Element::H {
+            SOLVENT_H_H_MIN_ANGSTROM
+        } else {
+            SOLVENT_H_NON_PARENT_MIN_ANGSTROM
+        };
+        if dist.is_nan() || dist < floor {
+            return Err(Error::Geometry(format!(
+                "{label} would lie {dist:.3} A from {} {}{} (< {floor} A)",
+                other.atom_name, other.residue_name, other.residue_seq
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Each modelled hydroxyl H must be unique, finite, bonded only to its named O
+/// parent at a plausible length and angle, and clear of every other atom of the
+/// whole receptor by the existing solvent-hydrogen floors (non-parent heavy
+/// atom 1.5 A, other hydrogen 1.0 A).
+fn check_modeled_hydrogens(
+    atoms: &[ReceptorAtom],
+    adj: &[Vec<(usize, usize)>],
+    decls: &[ModeledSolventHydrogenDecl],
+) -> Result<(), Error> {
+    for d in decls {
+        let label = format!(
+            "modelled hydrogen {} of GOL {}{}{}",
+            d.atom_name,
+            d.chain,
+            d.residue_seq,
+            d.insertion_code.unwrap_or(' ')
+        );
+        let same = |a: &ReceptorAtom| {
+            (a.chain, a.residue_seq, a.insertion_code) == (d.chain, d.residue_seq, d.insertion_code)
+                && a.retained_solvent
+        };
+        let mut found = atoms
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| same(a) && a.atom_name == d.atom_name);
+        let (Some((h, ha)), None) = (found.next(), found.next()) else {
+            return Err(Error::Geometry(format!("{label} is not unique")));
+        };
+        let &[(parent, _)] = adj[h].as_slice() else {
+            return Err(Error::Geometry(format!("{label} is not singly bonded")));
+        };
+        let pa = &atoms[parent];
+        if ha.element != Element::H
+            || !matches!(ha.source, AtomSource::Generated)
+            || pa.element != Element::O
+            || pa.atom_name != d.parent_atom_name
+            || !same(pa)
+        {
+            return Err(Error::Geometry(format!(
+                "{label} does not sit on its CCD hydroxyl parent {}",
+                d.parent_atom_name
+            )));
+        }
+        check_generated_hydrogen_geometry(&label, &d.parent_atom_name, atoms, adj, h, parent)?;
+    }
+    Ok(())
+}
+
+/// Every hydrogen constructed for a heavy-only PEG group gets the modelled-H
+/// local geometry and whole-receptor clash checks (existing 1.5 A heavy / 1.0 A
+/// hydrogen floors), so a placement that collides with another residue fails
+/// closed even though all heavy-atom contacts passed admission.
+fn check_generated_peg_hydrogens(
+    atoms: &[ReceptorAtom],
+    adj: &[Vec<(usize, usize)>],
+    groups: &[ResKey],
+) -> Result<(), Error> {
+    for (h, ha) in atoms.iter().enumerate() {
+        if !(ha.retained_peg
+            && ha.element == Element::H
+            && matches!(ha.source, AtomSource::Generated)
+            && groups.contains(&(ha.chain, ha.residue_seq, ha.insertion_code)))
+        {
+            continue;
+        }
+        let label = format!(
+            "modelled hydrogen {} of PEG {}{}{}",
+            ha.atom_name,
+            ha.chain,
+            ha.residue_seq,
+            ha.insertion_code.unwrap_or(' ')
+        );
+        let &[(parent, _)] = adj[h].as_slice() else {
+            return Err(Error::Geometry(format!("{label} is not singly bonded")));
+        };
+        check_generated_hydrogen_geometry(&label, &atoms[parent].atom_name, atoms, adj, h, parent)?;
+    }
+    Ok(())
+}
+
+/// Every source hydrogen of a complete observed PEG gets the same whole-receptor
+/// floors as a constructed one (non-parent heavy atom 1.5 A, other hydrogen
+/// 1.0 A) against every atom outside its own group. Bonded and within-group
+/// pairs are already justified by `check_observed_hydrogens`.
+fn check_observed_peg_hydrogen_clashes(
+    atoms: &[ReceptorAtom],
+    groups: &[ResKey],
+) -> Result<(), Error> {
+    let key = |a: &ReceptorAtom| (a.chain, a.residue_seq, a.insertion_code);
+    for ha in atoms.iter().filter(|a| {
+        a.retained_peg
+            && a.element == Element::H
+            && !matches!(a.source, AtomSource::Generated)
+            && groups.contains(&key(a))
+    }) {
+        for other in atoms.iter().filter(|o| key(o) != key(ha)) {
+            let dist = (other.position_angstrom - ha.position_angstrom).norm();
+            let floor = if other.element == Element::H {
+                SOLVENT_H_H_MIN_ANGSTROM
+            } else {
+                SOLVENT_H_NON_PARENT_MIN_ANGSTROM
+            };
+            if dist.is_nan() || dist < floor {
+                return Err(Error::Geometry(format!(
+                    "observed hydrogen {} of PEG {}{}{} lies {dist:.3} A from {} {}{} (< {floor} A)",
+                    ha.atom_name,
+                    ha.chain,
+                    ha.residue_seq,
+                    ha.insertion_code.unwrap_or(' '),
+                    other.atom_name,
+                    other.residue_name,
+                    other.residue_seq
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn place_hydrogens(
