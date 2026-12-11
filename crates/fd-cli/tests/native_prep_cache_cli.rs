@@ -358,3 +358,45 @@ fn complex_fails_closed_without_partial_output() {
     assert_eq!(good(&[]).status.code(), Some(2));
     ok(&good(&["--overwrite"]));
 }
+
+#[test]
+fn receptor_cache_keys_isolate_disulfide_and_omit_box_policies() {
+    let scratch = Scratch::new("receptor-policy-keys");
+    let pdb = setup(&scratch);
+    let cache = scratch.path("cache");
+    let box_a = scratch.path("box_a.json");
+    let box_b = scratch.path("box_b.json");
+    fs::write(&box_a, "{\"center\": [0, 0, 0], \"size\": [10, 10, 10]}\n").unwrap();
+    fs::write(&box_b, "{\"center\": [0, 0, 0], \"size\": [12, 10, 10]}\n").unwrap();
+    let variants: [&[&str]; 4] = [
+        &[],
+        &["--disulfides", "infer"],
+        &["--omit-incomplete-outside-box", &box_a],
+        &["--omit-incomplete-outside-box", &box_b],
+    ];
+    let mut keys = Vec::new();
+    for (i, extra) in variants.iter().enumerate() {
+        let run = |tag: &str| {
+            let out = scratch.path(&format!("out{i}{tag}"));
+            let mut args = vec![
+                "prepare-receptor-native",
+                "--pdb",
+                &pdb,
+                "--out-dir",
+                &out,
+                "--cache-dir",
+                &cache,
+            ];
+            args.extend_from_slice(extra);
+            ok(&bin(&args))
+        };
+        let miss = run("a");
+        assert!(miss.contains("cache_hit = false"), "{miss}");
+        let hit = run("b");
+        assert!(hit.contains("cache_hit = true"), "{hit}");
+        assert_eq!(key_of(&miss), key_of(&hit));
+        keys.push(key_of(&miss));
+    }
+    let unique: std::collections::BTreeSet<_> = keys.iter().collect();
+    assert_eq!(unique.len(), keys.len(), "{keys:?}");
+}

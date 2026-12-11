@@ -16,9 +16,11 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub(super) const HELP: &str = "ferrumdock prepare-receptor-native (--pdb PATH | --mmcif PATH) --out-dir DIR [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--scoring vina|vinardo|ad4] [--cache-dir DIR] [--overwrite]\n\
+pub(super) const HELP: &str = "ferrumdock prepare-receptor-native (--pdb PATH | --mmcif PATH) --out-dir DIR [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] [--scoring vina|vinardo|ad4] [--cache-dir DIR] [--overwrite]\n\
      Prepare one standard-protein receptor with built-in Gasteiger-Marsili partial charges (no Python/RDKit/Meeko/AmberTools).\n\
      --chains accepts single-character chain IDs (e.g. A or AB). Without --drop-hetero, any HETATM fails closed.\n\
+     --disulfides infer also bonds mutual-nearest undeclared CYS SG pairs < 2.5 A (3-way contacts fail closed).
+     --omit-incomplete-outside-box omits residues with missing heavy atoms only if > 8 A from the box ({center,size}); closer ones fail closed.
      Writes receptor.pdbqt, receptor.fdmol and preparation.json, then reloads and validates them.\n\
      --cache-dir reuses a verified content-addressed preparation (key: input digest + options + version).\n\
      Existing outputs are never replaced without --overwrite. Defaults: his=hie, termini=charged, scoring=vina.\n";
@@ -82,13 +84,15 @@ pub(crate) struct ReceptorJob {
     options: NativeReceptorOptions,
 }
 
-pub(crate) const RECEPTOR_VALUED: [&str; 6] = [
+pub(crate) const RECEPTOR_VALUED: [&str; 8] = [
     "--pdb",
     "--mmcif",
     "--chains",
     "--model",
     "--altloc",
     "--his-state",
+    "--disulfides",
+    "--omit-incomplete-outside-box",
 ];
 
 pub(crate) fn job_from(
@@ -159,17 +163,31 @@ pub(crate) fn job_from(
         _ => TerminiPolicy::NeutralN,
     };
 
+    let disulfides = match opt.choice("--disulfides", "declared", &["declared", "infer"])? {
+        "declared" => DisulfidePolicy::Declared,
+        _ => DisulfidePolicy::Infer,
+    };
+
+    let omit_incomplete_outside_box = opt
+        .values
+        .get("--omit-incomplete-outside-box")
+        .map(|path| {
+            crate::dock::load_box_json(path).map_err(|(code, message)| CliError { message, code })
+        })
+        .transpose()?;
+
     let options = NativeReceptorOptions {
         model,
         chains,
         altloc,
         hetero,
         his_default,
-        disulfides: DisulfidePolicy::DeclaredSsbond,
+        disulfides,
         termini,
         profile,
         hydrogen_policy: HydrogenPolicy::UnitedNonpolarPolarRetained,
         molecule_id: None,
+        omit_incomplete_outside_box,
     };
     Ok(ReceptorJob { input, options })
 }
@@ -181,7 +199,19 @@ pub(crate) fn resolve_job(job: ReceptorJob, cache: Option<&Cache>) -> Result<Res
     };
     let bytes = read_input(path_str)?;
     // Every option that affects the output, via Debug of the typed values.
-    let options_text = format!("{source_kind} {:?}", job.options);
+    let options_text = format!(
+        "{source_kind} {:?} disulfide_policy={:?} omit_incomplete_outside_box={} min_distance={:?}",
+        job.options,
+        job.options.disulfides,
+        job.options
+            .omit_incomplete_outside_box
+            .as_ref()
+            .map_or_else(
+                || "none".to_owned(),
+                |b| format!("center={:?},size={:?}", b.center, b.size)
+            ),
+        fd_chem::native_receptor::OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM
+    );
     native_prep_cache::resolve(
         cache,
         Kind::Receptor,
@@ -206,10 +236,51 @@ fn build(job: &ReceptorJob, source_kind: &str, bytes: &[u8]) -> Result<Bundle, C
         .map(|a| a.raw.partial_charge)
         .sum();
     let mol_id = receptor.prepared.provenance.molecule_id.clone();
+    let inferred_json = format!(
+        "[{}]",
+        receptor
+            .inferred_disulfides
+            .iter()
+            .map(|d| {
+                format!(
+                    "{{\"first\": {}, \"second\": {}, \"sg_distance_angstrom\": {:.3}}}",
+                    json_string(&d.first.to_string()),
+                    json_string(&d.second.to_string()),
+                    d.sg_distance_angstrom
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let omitted_json = format!(
+        "[{}]",
+        receptor
+            .omitted_incomplete_residues
+            .iter()
+            .map(|r| {
+                let atoms = r
+                    .missing_atoms
+                    .iter()
+                    .map(|a| json_string(a))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "{{\"chain\": {}, \"resseq\": {}, \"insertion_code\": {}, \"resname\": {}, \"missing_atoms\": [{atoms}], \"min_distance_to_box_angstrom\": {:.3}}}",
+                    json_string(&r.chain.to_string()),
+                    r.residue_seq,
+                    r.insertion_code
+                        .map_or_else(|| "null".to_owned(), |c| json_string(&c.to_string())),
+                    json_string(&r.residue_name),
+                    r.min_distance_to_box_angstrom
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     let mut report = String::new();
     let _ = write!(
         report,
-        "{{\n  \"schema\": \"ferrumdock-native-receptor-preparation-v1\",\n  \"tool\": \"ferrumdock prepare-receptor-native\",\n  \"molecule_id\": {},\n  \"source_kind\": \"{}\",\n  \"source_sha256\": \"{}\",\n  \"options\": {},\n  \"charge_model\": \"{}\",\n  \"residue_count\": {},\n  \"atom_count\": {},\n  \"bond_count\": {},\n  \"disulfide_count\": {},\n  \"peptide_bond_count\": {},\n  \"chain_breaks\": {},\n  \"dropped_hetero_count\": {},\n  \"formal_charge_sum\": {},\n  \"partial_charge_sum_native\": {:.6},\n  \"partial_charge_sum_written\": {:.6},\n  \"receptor_pdbqt_sha256\": \"{}\",\n  \"receptor_fdmol_sha256\": \"{}\"\n}}\n",
+        "{{\n  \"schema\": \"ferrumdock-native-receptor-preparation-v1\",\n  \"tool\": \"ferrumdock prepare-receptor-native\",\n  \"molecule_id\": {},\n  \"source_kind\": \"{}\",\n  \"source_sha256\": \"{}\",\n  \"options\": {},\n  \"charge_model\": \"{}\",\n  \"residue_count\": {},\n  \"atom_count\": {},\n  \"bond_count\": {},\n  \"disulfide_count\": {},\n  \"peptide_bond_count\": {},\n  \"chain_breaks\": {},\n  \"dropped_hetero_count\": {},\n  \"inferred_disulfides\": {},\n  \"omitted_incomplete_residues\": {},\n  \"formal_charge_sum\": {},\n  \"partial_charge_sum_native\": {:.6},\n  \"partial_charge_sum_written\": {:.6},\n  \"receptor_pdbqt_sha256\": \"{}\",\n  \"receptor_fdmol_sha256\": \"{}\"\n}}\n",
         json_string(&mol_id),
         source_kind,
         receptor.source_sha256,
@@ -222,6 +293,8 @@ fn build(job: &ReceptorJob, source_kind: &str, bytes: &[u8]) -> Result<Bundle, C
         receptor.peptide_bond_count,
         receptor.chain_breaks,
         receptor.dropped_hetero_count,
+        inferred_json,
+        omitted_json,
         receptor.charges.formal_total_e,
         receptor.charges.partial_total_e,
         written_sum,
@@ -298,6 +371,8 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
             "--model",
             "--altloc",
             "--his-state",
+            "--disulfides",
+            "--omit-incomplete-outside-box",
             "--termini",
             "--scoring",
             "--cache-dir",

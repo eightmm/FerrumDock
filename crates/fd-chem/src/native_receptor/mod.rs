@@ -8,10 +8,14 @@ mod templates;
 
 pub use source::ResidueKey;
 
+/// Interaction-shell cutoff (A) from the docking box beyond which an
+/// incomplete residue may be omitted by `omit_incomplete_outside_box`.
+pub const OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM: f64 = 8.0;
+
 use crate::gateway::PdbModelSelection;
 use crate::native_ligand::NativeProfile;
 use crate::{HydrogenPolicy, PreparedMolecule, XsAtomType};
-use fd_scoring::ScoringProfileId;
+use fd_scoring::{ScoringProfileId, SearchBox};
 use std::fmt;
 
 pub const MAX_RECEPTOR_BYTES: usize = 32 * 1024 * 1024;
@@ -42,7 +46,16 @@ pub enum HistidineState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DisulfidePolicy {
     #[default]
-    DeclaredSsbond,
+    Declared,
+    /// Declared SSBOND records plus mutual-nearest unbonded CYS SG pairs
+    /// closer than 2.5 A; ambiguous (3-way) contacts fail closed.
+    Infer,
+}
+
+impl DisulfidePolicy {
+    /// Pre-`Infer` name of [`DisulfidePolicy::Declared`].
+    #[allow(non_upper_case_globals)]
+    pub const DeclaredSsbond: Self = Self::Declared;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,6 +77,9 @@ pub struct NativeReceptorOptions {
     pub profile: NativeProfile,
     pub hydrogen_policy: HydrogenPolicy,
     pub molecule_id: Option<String>,
+    /// Opt-in: omit standard residues missing heavy atoms only when every
+    /// present atom is farther than 8 A from this box; otherwise fail closed.
+    pub omit_incomplete_outside_box: Option<SearchBox>,
 }
 
 impl Default for NativeReceptorOptions {
@@ -74,11 +90,12 @@ impl Default for NativeReceptorOptions {
             altloc: AltlocPolicy::RejectAmbiguous,
             hetero: HeteroPolicy::Reject,
             his_default: HistidineState::Hie,
-            disulfides: DisulfidePolicy::DeclaredSsbond,
+            disulfides: DisulfidePolicy::Declared,
             termini: TerminiPolicy::Charged,
             profile: NativeProfile::Vina,
             hydrogen_policy: HydrogenPolicy::UnitedNonpolarPolarRetained,
             molecule_id: None,
+            omit_incomplete_outside_box: None,
         }
     }
 }
@@ -89,6 +106,23 @@ pub struct PartialChargeProvenance {
     pub formal_total_e: i32,
     pub partial_total_e: f64,
     pub iterations: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OmittedResidue {
+    pub chain: char,
+    pub residue_seq: i32,
+    pub insertion_code: Option<char>,
+    pub residue_name: String,
+    pub missing_atoms: Vec<String>,
+    pub min_distance_to_box_angstrom: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InferredDisulfide {
+    pub first: ResidueKey,
+    pub second: ResidueKey,
+    pub sg_distance_angstrom: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +138,8 @@ pub struct PreparedReceptor {
     pub xs_types: Vec<Option<XsAtomType>>,
     pub residue_count: usize,
     pub disulfide_count: usize,
+    pub inferred_disulfides: Vec<InferredDisulfide>,
+    pub omitted_incomplete_residues: Vec<OmittedResidue>,
     pub peptide_bond_count: usize,
     pub chain_breaks: usize,
     pub dropped_hetero_count: usize,
@@ -186,8 +222,18 @@ fn finalize_receptor(
         TerminiPolicy::Charged => "charged",
         TerminiPolicy::NeutralN => "neutral-n",
     };
-    let prep_opts = format!(
+    let mut prep_opts = format!(
         "native {format_tag} gasteiger12-v1 chains={chains_str} his={his_str} termini={term_str} scoring={scoring_str}"
     );
+    if options.disulfides == DisulfidePolicy::Infer {
+        prep_opts.push_str(" disulfides=infer");
+    }
+    if let Some(b) = &options.omit_incomplete_outside_box {
+        prep_opts.push_str(&format!(
+            " omit-incomplete-outside-box=center:{:?},{:?},{:?};size:{:?},{:?},{:?};min-distance:{:?}",
+            b.center.x, b.center.y, b.center.z, b.size.x, b.size.y, b.size.z,
+            OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM
+        ));
+    }
     export::serialize_and_validate(typed, &molecule_id, &prep_opts, options.hydrogen_policy)
 }
