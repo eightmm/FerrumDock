@@ -507,8 +507,8 @@ pub struct GeometryModel {
     pairs: Vec<Pair>,
 }
 
-/// Distances below this make a bond, a pair, a normal or an axis singular.
-const SINGULAR: f64 = 1e-8;
+/// Distances below this make a non-bonded pair singular.
+const SINGULAR: f64 = bonded::SINGULAR_DISTANCE;
 
 fn finite_positive(value: f64, what: &str) -> Result<(), ConformerError> {
     if value.is_finite() && value > 0.0 {
@@ -609,7 +609,7 @@ impl GeometryModel {
             if !ok {
                 return invalid("a torsion term must follow three bonds over four distinct atoms");
             }
-            if t.periodicity == 0 || t.periodicity > 12 {
+            if t.periodicity == 0 || t.periodicity > bonded::MAX_TORSION_PERIODICITY {
                 return invalid("torsion periodicity must be in 1..=12");
             }
             if !t.phase.is_finite() || !t.v.is_finite() {
@@ -715,8 +715,13 @@ impl GeometryModel {
             if [a, b, c, d].iter().any(|&i| i >= reference.len()) {
                 return invalid("torsion atom out of range");
             }
-            let phi = dihedral(reference[a], reference[b], reference[c], reference[d])
-                .map_err(|_| ConformerError::Invalid("singular reference dihedral".into()))?;
+            let phi =
+                dihedral(reference[a], reference[b], reference[c], reference[d]).map_err(|e| {
+                    match e {
+                        EvalError::NonFinite(w) => ConformerError::NonFinite(w),
+                        _ => ConformerError::Invalid("singular reference dihedral".into()),
+                    }
+                })?;
             torsions.push(TorsionTerm {
                 a,
                 b,
@@ -801,33 +806,27 @@ impl GeometryModel {
             add(&mut g.angle, t.b, e.grad_vertex());
         }
         for t in &self.torsions {
-            let (phi, grads) = dihedral_with_gradient(x(t.a), x(t.b), x(t.c), x(t.d))?;
-            let arg = f64::from(t.periodicity) * phi - t.phase;
-            terms.torsion += 0.5 * t.v * (1.0 + arg.cos());
-            let de_dphi = -0.5 * t.v * f64::from(t.periodicity) * arg.sin();
-            for (atom, gp) in [t.a, t.b, t.c, t.d].into_iter().zip(grads) {
-                add(&mut g.torsion, atom, gp * de_dphi);
+            let e = bonded::periodic_torsion(
+                x(t.a),
+                x(t.b),
+                x(t.c),
+                x(t.d),
+                t.periodicity,
+                t.phase,
+                t.v,
+            )?;
+            terms.torsion += e.energy;
+            for (atom, gp) in [t.a, t.b, t.c, t.d].into_iter().zip(e.grads) {
+                add(&mut g.torsion, atom, gp);
             }
         }
         for t in &self.planarity {
-            let (xa, xb, xc, xp) = (x(t.a), x(t.b), x(t.c), x(t.center));
-            let (u, w, s) = (xb - xa, xc - xa, xp - xa);
-            let nrm = u.cross(w);
-            let len = nrm.norm();
-            if len < SINGULAR {
-                return Err(EvalError::SingularGeometry("degenerate planarity plane"));
-            }
-            let h = nrm.dot(s) / len;
-            terms.planarity += 0.5 * t.k * h * h;
-            let dh_dn = (s - nrm * (h / len)) * (1.0 / len);
-            let dh_ds = nrm * (1.0 / len);
-            let dh_du = w.cross(dh_dn);
-            let dh_dw = dh_dn.cross(u);
-            let k = t.k * h;
-            add(&mut g.planarity, t.center, dh_ds * k);
-            add(&mut g.planarity, t.b, dh_du * k);
-            add(&mut g.planarity, t.c, dh_dw * k);
-            add(&mut g.planarity, t.a, -((dh_du + dh_dw + dh_ds) * k));
+            let e = bonded::plane_height(x(t.center), x(t.a), x(t.b), x(t.c), t.k)?;
+            terms.planarity += e.energy;
+            add(&mut g.planarity, t.center, e.grad_center);
+            add(&mut g.planarity, t.b, e.grad_b);
+            add(&mut g.planarity, t.c, e.grad_c);
+            add(&mut g.planarity, t.a, e.grad_a);
         }
         for p in &self.pairs {
             let (ai, bi) = (&self.atoms[p.a], &self.atoms[p.b]);
@@ -889,32 +888,7 @@ fn add(target: &mut [f64], atom: usize, v: Vec3) {
 
 /// Signed dihedral of `a-b-c-d` in `(-pi, pi]` (IUPAC sign).
 pub fn dihedral(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Result<f64, EvalError> {
-    dihedral_with_gradient(a, b, c, d).map(|(phi, _)| phi)
-}
-
-/// Dihedral and its gradient with respect to the four positions
-/// (Blondel and Karplus, J. Comput. Chem. 17, 1132 (1996)).
-fn dihedral_with_gradient(
-    a: Vec3,
-    b: Vec3,
-    c: Vec3,
-    d: Vec3,
-) -> Result<(f64, [Vec3; 4]), EvalError> {
-    let (f, g, h) = (a - b, b - c, d - c);
-    let (va, vb) = (f.cross(g), h.cross(g));
-    let (a2, b2, gn) = (va.norm_sq(), vb.norm_sq(), g.norm());
-    if gn < SINGULAR || a2 < SINGULAR * SINGULAR || b2 < SINGULAR * SINGULAR {
-        return Err(EvalError::SingularGeometry("collinear dihedral atoms"));
-    }
-    // The sign is chosen so that dihedral and gradient are those of the IUPAC
-    // angle (verified against finite differences and a known geometry).
-    let phi = (-(va.cross(vb)).dot(g) / gn).atan2(va.dot(vb));
-    let (fg, hg) = (f.dot(g), h.dot(g));
-    let da = va * (-gn / a2);
-    let dd = vb * (gn / b2);
-    let db = va * (gn / a2 + fg / (a2 * gn)) - vb * (hg / (b2 * gn));
-    let dc = -(da + dd + db);
-    Ok((phi, [da, db, dc, dd]))
+    bonded::dihedral(a, b, c, d)
 }
 
 /// Net force and net torque (about the origin) of a Cartesian gradient: both
