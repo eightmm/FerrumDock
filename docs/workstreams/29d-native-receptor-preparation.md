@@ -333,7 +333,9 @@ retention compose, each with its own receipt and provenance token.
   against a hand-written explicit PDBQT/fdmol fixture (coordinates from ideal
   geometry, graph from the CCD file, charges from the independent script), and
   AD4/FerrumScore refusal of loaded, remark-stripped and relabelled artifacts.
-  Unmeasured: real PDB recovery counts, GPU. CLI, flag and receipt integration is described in the next section.
+  Unmeasured: real PDB recovery counts and GPU. See the
+  [retention CLI](#cli-opt-ins-retain-complete-neutral-edogol-and-standalone-sulfate)
+  for flags and receipts.
 
 ## D10: Opt-in retention of standalone neutral DMS (library API, experimental)
 `prepare_pdb_receptor_retaining_dms(bytes, options, DmsComposition)` retains
@@ -376,15 +378,128 @@ byte-identical to the corresponding older call.
   Vina/Vinardo direct and grid 0.5 A bit-equality against a hand-written
   PDBQT/fdmol fixture for heavy-only and observed-H input, rejection cases,
   composition with EDO/GOL, SO4 and zinc, byte identity without DMS.
-  CLI/flag/receipt integration is the next section. Unmeasured beyond the
-  scoped run recorded there: broader real PDB acceptance, recovery rate or
-  docking quality.
+  The [DMS CLI section](#cli-opt-in---retain-dms-fixed-standalone-dms) records
+  the scoped run. Broader real PDB acceptance, recovery rate and docking
+  quality remain unmeasured.
+
+## D11: Opt-in modelled single GOL hydroxyl hydrogen (library API, experimental)
+
+`prepare_pdb_receptor_retaining_solvent_modeling_gol_oh` is
+`prepare_pdb_receptor_retaining_solvent` (D08/D08a) plus one extra admitted
+shape (#214 P1): a standalone standard `GOL` group with the complete CCD heavy
+set and exactly seven of the eight CCD hydrogens, the absent one being a
+hydroxyl H (`HO1`/`HO2`/`HO3`). Shape evidence only (six heavy plus seven
+named source H, one OH H missing); no independent numerical data exists for
+the modelled direction.
+
+- Observed heavy atoms and the seven observed H keep their source
+  coordinates and `source_hydrogens` receipts (retain or united-atom merge,
+  transferred charge). The missing H is placed by the existing deterministic
+  normal-hydrogen geometry (identical to the heavy-only lane's position), has
+  no source record, and is returned in the dedicated result
+  `ModeledGolOhReceptor { receptor, modeled_hydrogens }`
+  (`ModeledSolventHydrogen`: name, parent, output serials, coordinate, policy
+  `gol-missing-oh-modeled-v1`). `PreparedReceptor` keeps its previous public
+  field set unchanged (an exhaustive-destructure test guards this); the ordinary
+  lanes never carry modelled-hydrogen state. Its direction is modelled geometry, not a
+  crystal hydrogen and not affinity evidence.
+- Admission reuses the D08a rules (occupancy 1.00, no altloc, declared
+  elements, CCD names, no duplicate, observed-H geometry against their parents
+  with the modelled H excluded, no LINK/SLTBRG). CONECT is accepted in exactly three
+  variants: (1) absent; (2) exactly the five CCD heavy bonds, each listed from
+  both atoms (legacy heavy-only evidence); (3) those five plus exactly the seven
+  observed parent-H bonds, each listed from both atoms. Rejected: one-direction
+  edges, a partial heavy or partial observed-H subset, H-only sets, a bond that
+  is not a GOL CCD bond (including to the absent H), repeated edges, and any edge
+  to an atom outside the group.
+  Refused: a missing C-bound H, more than one missing H, missing/duplicate/
+  unknown heavy atoms, EDO partials, any heavy atom of another residue within
+  2.0 A of the group, a metal or undeclared-element `HETATM` within 3.2 A of the
+  modelled hydroxyl O, and a generated H closer than 1.5 A to any non-parent
+  heavy atom or 1.0 A to any hydrogen of the receptor.
+- Provenance token `solvent-hydrogens=observed-with-modeled-gol-oh-v1`
+  replaces `observed-complete-v1` and is emitted only when a hydrogen was
+  modelled; without such a group every artifact is byte-identical to the base
+  retention API (checked for an ordinary PDB, heavy-only and complete observed
+  GOL). AD4 and FerrumScore refuse a receptor carrying the token.
+- Vina/Vinardo PDB only. This library entry point composes with fixed ions
+  through the options and excludes sulfate, DMS and omission. The CLI uses
+  the composed entry point described below. This policy excludes mmCIF,
+  typed and AD4/FerrumScore fallback, alternate locations and other partial-H
+  shapes.
+- Limits: synthetic tests only (no real PDB or scoring-accuracy evidence); the
+  O-H torsion is one deterministic choice; the 1.5/1.0/2.0/3.2 A floors are the
+  existing solvent-hydrogen and contact policy values, not fitted to data.
+
+## D12: Opt-in retention of standalone neutral PEG (library API, experimental)
+`prepare_pdb_receptor_retaining_peg(bytes, options) -> PegReceptor` retains
+complete PDB CCD `PEG` (di(hydroxyethyl)ether, neutral C4H10O3) `HETATM` groups
+as fixed components for Vina/Vinardo. It also retains EDO/GOL using the same
+admission as `prepare_pdb_receptor_retaining_solvent`. The omission, sulfate,
+DMS, modelled GOL and typed entry points still refuse PEG (`unsupported
+HETATM PEG`).
+`PegReceptor { receptor, retained_peg_groups }` wraps the unchanged
+`PreparedReceptor` shape (the exhaustive-destructure test still holds). The
+CCD graph is CC0 under the RCSB/wwPDB terms.
+[RCSB component PEG](https://www.rcsb.org/ligand/PEG) ·
+[PEG.cif](https://files.rcsb.org/ligands/view/PEG.cif) ·
+[THIRD_PARTY_NOTICES](../../THIRD_PARTY_NOTICES)
+
+- CCD graph: heavy atoms `O1 C1 C2 O2 C3 C4 O4`, six single bonds
+  `O1-C1-C2-O2-C3-C4-O4`; terminal hydroxyls `O1/HO1` and `O4/HO4`, ether `O2`;
+  hydrogens `H11 H12`, `H21 H22`, `H31 H32`, `H41 H42`. Output order is the
+  heavy atoms, then hydrogens in CCD order; no stereocentre.
+- Shapes: heavy-only (the ten hydrogens are modelled from heavy-atom geometry by
+  the existing placement, `source_hydrogens` empty; no experimental-position
+  claim) or the complete observed ten (source coordinates used as given,
+  receipted with retain/merge disposition and transferred Gasteiger charge).
+  Any partial, duplicate, unknown or geometrically invalid hydrogen set rejects.
+- Admission reuses the D08a/DMS group code with reciprocal CONECT required:
+  occupancy 1.00, no altloc, declared elements, neutral-or-blank charge, exact
+  names, plausible C-C/C-O lengths, no LINK/SLTBRG, CONECT absent, exactly the
+  six reciprocal heavy bonds, or those plus every parent-H bond (all listed
+  from both atoms; one-way, partial, non-CCD, dangling or external edges
+  reject), no other-residue heavy atom within 2.0 A of any PEG heavy atom, and
+  no metal or undeclared-element `HETATM` within 3.2 A of an oxygen.
+- Charges are the generic 12-iteration Gasteiger set with the existing sp3 rows;
+  no new type or force-field alias. Regression references (independent RDKit
+  2026.09.3, isolated unmerged PEG): O1/O4 -0.39398, C1/C4 +0.06650, C2/C3
+  +0.06984, O2 -0.37669, hydroxyl H +0.21016, C1/C4 H +0.05881, C2/C3 H
+  +0.05910. Roles: O1/O4 donor-acceptor, O2 acceptor, C polar (`CP`).
+- Provenance: `retain-peg=peg-ccd-v1` (plus `peg-hydrogens=observed-complete-v1`
+  for observed hydrogens) only when a PEG group is present; otherwise the
+  artifact is byte-identical to the base retention API. The charge-domain remark
+  stays generic, so the option token is the marker: `validate_prepared_charge_domain`
+  (AD4) and `PreparedFerrum::new` refuse it.
+- Tests (`ws29d_native_receptor_prep`, `retained_peg_*`): both shapes with
+  charges/types/roles/receipts, byte identity and old-entry-point refusals,
+  negative selection and contact/CONECT/LINK gates, same direct and grid score
+  as an independently composed explicit fixture for Vina and Vinardo, AD4/Ferrum
+  refusal. Synthetic geometry; no corpus or real-structure scoring evidence.
+- Heavy-only groups construct every hydrogen; after all residues exist each is
+  checked with the modelled-H geometry (O-H/C-H length, angle at the parent,
+  1.5 A non-parent heavy and 1.0 A hydrogen floors against the whole receptor),
+  so a constructed HO1 landing 1.15 A from a neighbouring SER OG fails closed
+  (`Geometry`) although all heavy separations exceed 2 A. This guard is PEG-only,
+  adds no GOL receipt, and leaves EDO/GOL output untouched. For complete
+  observed-H groups, every source H must also be at least 1.5 A from heavy
+  atoms and 1.0 A from H outside its group. The within-group geometry is
+  checked separately. The regression
+  `observed_peg_hydrogens_are_clash_checked_against_other_groups` rejects
+  clashing PEG groups whose heavy atoms are more than 2.0 A apart and
+  admits a separated pair.
+  Coverage limit: the two geminal hydrogens of a CH2 are chemically equivalent
+  in PEG, so no wrong-branch (swapped H11/H12) case is chemically
+  discriminating; no angle-valid swap test is claimed.
+- This library entry point excludes sulfate, DMS, modelled GOL and omission.
+  The CLI uses the composed entry point described below. This policy is
+  PDB-only and stays outside the typed lane.
 
 ## CLI opt-ins: retain complete neutral EDO/GOL and standalone sulfate
 
 `prepare-receptor-native` and `prepare-complex-native` accept two independent,
 PDB-only, vina/vinardo-only switches, each listed in both subcommand `--help`
-texts (the root usage line is unchanged). Both are parsed and validated (usage
+texts and in the root receptor usage line. Both are parsed and validated (usage
 errors naming the flag for `--drop-hetero`, mmCIF and `--scoring ad4`; a box or
 input file is never read first) before any input file, cache or output is
 touched; `--drop-hetero` is mutually exclusive with both. Neither implies the
@@ -459,9 +574,11 @@ cache keys, exported bytes and report bytes are unchanged. Verified by
 `retain_dms_is_an_explicit_recorded_opt_in_composing_with_other_retention`
 (native_receptor_cli) and `retain_dms_cache_segregates_namespace_and_round_trips_report`
 (native_prep_cache_cli). The CLI and the D10 library API above are the same
-admission; the CLI adds no chemistry. The PB2 receipt additionally requires every
-DMS source line (heavy and observed-H) and output serial to be disjoint from the
-admitted EDO/GOL and SO4 groups (`test_dms_observed_h_source_line_may_not_collide_with_other_family`).
+admission. The parent PB2 receipt validator (`6cecdda`) additionally required
+every DMS source line (heavy and observed-H) and output serial to be disjoint
+from the admitted EDO/GOL and SO4 groups. Its regression is
+`test_dms_observed_h_source_line_may_not_collide_with_other_family` in that
+revision.
 
 Targeted evidence (scoped, owner-recorded; raw data and hashes are not
 reproduced here): one hash-linked targeted run of 13 DMS-bearing PB2 targets plus
@@ -470,3 +587,37 @@ byte-identical to their default-command artifacts; the 4 prepared targets were
 4/4 CPU- and PoseBusters-valid, with 1/4 joint RMSD success. This is a
 preparation/plumbing check on 4 targets, not a recovery-rate, docking-quality or
 corpus-wide claim.
+
+## CLI opt-ins for GOL hydroxyl modelling and PEG retention
+
+`prepare-receptor-native` and `prepare-complex-native` add independent
+switches `--model-gol-oh` and `--retain-peg`. `--model-gol-oh` admits a
+standard GOL missing exactly one hydroxyl H, models that H and enables EDO/GOL
+retention. `--retain-peg` keeps complete standalone PEG groups. With PEG
+retention, `--retain-edo-gol` or `--model-gol-oh` enables EDO/GOL retention.
+The GOL modelling and PEG switches route through
+`prepare_pdb_receptor_composed` (#259/#260) with every other requested
+policy (`--retain-edo-gol`, `--retain-sulfate`, `--retain-dms` from #257, and
+`--allow-fixed-*`). PDB only, vina/vinardo only, no `--drop-hetero`; everything
+else fails closed with no fallback, and AD4/FerrumScore refuse the artifact.
+
+`preparation.json` adds `modeled_gol_oh_{policy,count,hydrogens}` (the modelled
+H has `source_serial: null` and records the parent source/output serials; the
+observed seven stay in `retained_solvent_groups[].source_hydrogens` and are
+never double counted) and `retained_peg_{policy,group_count,groups}`
+(`hydrogen_source` is `modeled-heavy-only` or `observed-source`). Both are
+0/empty when requested but absent. Cache text appends the versioned
+`model-gol-oh=… report=modeled-gol-oh-v1` and `retain-peg=… report=peg-v1`
+tokens only when requested, so default and legacy-flag text, cache keys and
+report bytes are unchanged.
+
+The cross-group clash checks in [D12](#d12-opt-in-retention-of-standalone-neutral-peg-library-api-experimental)
+also apply through the composed CLI.
+
+`prepare-complex-native` composes these receptor switches with the ligand
+`--observed-v2000-carbon-stereo` / `--observed-v2000-phosphorus-stereo` options
+(see [WS29-A](29a-native-ligand-preparation.md#cli-opt-in-observed-v2000-phosphorus-parity)).
+Requested policies report zero counts when the corresponding groups are
+absent. The `native_receptor_cli`, `native_prep_cache_cli` and
+`native_ligand_cli` suites check the composed routes. Real-target PB2
+re-validation and older-artifact re-validation remain with the owner.

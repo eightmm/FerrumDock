@@ -20,6 +20,8 @@ pub(super) struct TypedReceptorGraph {
     pub merged_solvent_hydrogens: Vec<MergedSolventHydrogen>,
     /// Same for retained DMS (kept apart from EDO/GOL receipts).
     pub merged_dms_hydrogens: Vec<MergedSolventHydrogen>,
+    /// Same for retained PEG.
+    pub merged_peg_hydrogens: Vec<MergedSolventHydrogen>,
 }
 
 /// One retained-solvent hydrogen merged into its parent carbon, recorded from
@@ -177,6 +179,7 @@ pub(super) fn assign_charges_and_types(
     let mut nonpolar_h_transferred_charge_e = 0.0_f64;
     let mut merged_solvent_hydrogens = Vec::new();
     let mut merged_dms_hydrogens = Vec::new();
+    let mut merged_peg_hydrogens = Vec::new();
     if hydrogen_policy == HydrogenPolicy::UnitedNonpolarPolarRetained {
         let mut keep = vec![true; graph.atoms.len()];
         for (i, atom) in graph.atoms.iter().enumerate() {
@@ -193,9 +196,11 @@ pub(super) fn assign_charges_and_types(
                 keep[i] = false;
                 nonpolar_h_merged_count += 1;
                 nonpolar_h_transferred_charge_e += atom.partial_charge_e;
-                if atom.retained_solvent || atom.retained_dms {
+                if atom.retained_solvent || atom.retained_dms || atom.retained_peg {
                     let sink = if atom.retained_dms {
                         &mut merged_dms_hydrogens
+                    } else if atom.retained_peg {
+                        &mut merged_peg_hydrogens
                     } else {
                         &mut merged_solvent_hydrogens
                     };
@@ -283,6 +288,7 @@ pub(super) fn assign_charges_and_types(
         nonpolar_h_transferred_charge_e,
         merged_solvent_hydrogens,
         merged_dms_hydrogens,
+        merged_peg_hydrogens,
     })
 }
 

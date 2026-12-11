@@ -92,6 +92,22 @@ pub(super) fn validate(
         let chiral = ordinary_center
             && distinct_substituents(graph, source, Some(i), &neighbors, &labels)
                 .ok_or(error("unresolved stereogenic substituent equivalence"))?;
+        // A neutral three-single-bond P can be a lone-pair stereocenter. On every
+        // route (strict, carbon, phosphorus, combined) it is unsupported unless
+        // two substituents are certified equal (there is no phosphine stereo
+        // model); a source parity on a trivalent P is never meaningful.
+        if graph.atoms[i].element == Element::P
+            && graph.adj[i].len() == 3
+            && (atom.stereo_parity != 0
+                || (atom.formal_charge == 0
+                    && graph.adj[i].iter().all(|&(_, e)| {
+                        !graph.bonds[e].aromatic && graph.bonds[e].order == BondOrder::Single
+                    })
+                    && distinct_substituents(graph, source, None, &neighbors, &labels)
+                        != Some(false)))
+        {
+            return Err(error("stereogenic phosphorus center is unsupported"));
+        }
         if graph.atoms[i].element == Element::P
             && graph.adj[i].len() == 4
             && (0..4)
@@ -259,25 +275,34 @@ pub(super) fn validate(
                 .collect::<Vec<_>>()
         };
         let sides = [substituents(a, b), substituents(b, a)];
-        let mut oriented = [([0; 2], true); 2];
-        let mut symmetric = false;
+        // Coordination is validated on both sides first, then symmetry: a side
+        // positively resolved as symmetric means the bond has no E/Z, whatever
+        // the other side's (possibly unresolved) equivalence, exactly as the
+        // strict default has always behaved.
+        let mut distinct = [Some(true); 2];
         for (k, (side, &atom)) in sides.iter().zip(&[a, b]).enumerate() {
-            oriented[k] = match side.as_slice() {
+            match side.as_slice() {
                 [x, y] => {
-                    let distinct = distinct_substituents(graph, source, None, side, &labels);
-                    if distinct.is_none() {
-                        return Err(error("unresolved alkene substituent equivalence"));
-                    }
-                    symmetric |= distinct == Some(false);
-                    preferred(graph, &labels, *x, *y)
+                    distinct[k] = distinct_substituents(graph, source, None, &[*x, *y], &labels)
                 }
                 // Imine nitrogen: the lone pair is the lowest-priority partner.
-                [x] if graph.atoms[atom].element == Element::N => ([*x, *x], true),
+                [_] if graph.atoms[atom].element == Element::N => {}
                 _ => return Err(error("unsupported alkene coordination")),
-            };
+            }
         }
-        if symmetric {
+        if distinct.contains(&Some(false)) {
             continue;
+        }
+        if distinct.contains(&None) {
+            return Err(error("unresolved alkene substituent equivalence"));
+        }
+        let mut oriented = [([0; 2], true); 2];
+        for (k, side) in sides.iter().enumerate() {
+            oriented[k] = match side.as_slice() {
+                [x, y] => preferred(graph, &labels, *x, *y),
+                [x] => ([*x, *x], true),
+                _ => unreachable!("coordination validated above"),
+            };
         }
         let [(left, cip_a), (right, cip_b)] = oriented;
         if [left[0], right[0]]
@@ -407,6 +432,13 @@ fn preferred(graph: &Graph, labels: &[usize], a: usize, b: usize) -> ([usize; 2]
     (ordered, pa != pb)
 }
 
+/// A P(III) branch is certified only when its own carbon cannot carry a
+/// configuration (two constitutionally equal neighbors, e.g. methyl).
+fn stereo_inert_group(graph: &Graph, labels: &[usize], j: usize) -> bool {
+    let n = &graph.adj[j];
+    (0..n.len()).any(|x| (0..x).any(|y| labels[n[x].0] == labels[n[y].0]))
+}
+
 fn distinct_substituents(
     graph: &Graph,
     source: &SdfRecord,
@@ -433,7 +465,11 @@ fn distinct_substituents(
                         == graph.adj[j].len()
             };
             if graph.adj[a].len() == 1
-                || (terminal(a) && terminal(b))
+                || (terminal(a)
+                    && terminal(b)
+                    && (center.is_some()
+                        || stereo_inert_group(graph, labels, a)
+                            && stereo_inert_group(graph, labels, b)))
                 || center.is_some_and(|c| certified_monocycle_equivalence(graph, source, c, a, b))
             {
                 return Some(false);

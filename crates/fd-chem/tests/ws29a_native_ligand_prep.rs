@@ -2756,3 +2756,294 @@ fn observed_phosphorus_parity_fails_closed_outside_its_scope() {
     }
     assert!(p_ok(&v2000(&flat, &bonds, false)).is_err());
 }
+
+// ---- strict-default alkene boundary and trivalent-P closure ----
+
+fn exocyclic_alkene(bond: (usize, usize, u8), terminal: &'static str) -> String {
+    let (mut ring, mut bonds) = chair_ring(["C"; 6]);
+    ring[0].position[2] = 0.;
+    ring.push(atom("C", 2.79, 0., 0.));
+    bonds.push(bond);
+    if terminal == "F" {
+        ring.push(atom("F", 3.47, 1.15, 0.));
+        bonds.push((7, 8, 1));
+    }
+    v3000(&ring, &bonds, false)
+}
+
+#[test]
+fn a_symmetric_alkene_side_is_accepted_whichever_end_has_the_unresolved_ring() {
+    let complete = HydrogenAddition::CompleteValence;
+    // Methylenecyclohexane: the =CH2 side is positively symmetric, so there is
+    // no E/Z whatever the (unresolved) ring side is, for either endpoint order
+    // and under every stereo policy.
+    for bond in [(1, 7, 2), (7, 1, 2)] {
+        let text = exocyclic_alkene(bond, "H");
+        let strict = prepare_sdf_ligand(
+            text.as_bytes(),
+            SdfVersion::V3000,
+            options(NativeProfile::Vina, complete),
+        )
+        .unwrap_or_else(|e| panic!("{bond:?}: {e:?}"));
+        assert!(strict.stereo().double_bonds.is_empty());
+        for policy in [NativeStereoPolicy::Strict, OBSERVED] {
+            observed(&text, SdfVersion::V3000, complete, policy)
+                .unwrap_or_else(|e| panic!("{bond:?} {policy:?}: {e:?}"));
+            p_prepare(
+                &text,
+                SdfVersion::V3000,
+                NativeProfile::Vina,
+                complete,
+                policy,
+            )
+            .unwrap_or_else(|e| panic!("{bond:?} {policy:?} +P: {e:?}"));
+        }
+        // Genuinely configurational: an asymmetric =CHF side with the same
+        // unresolved ring side stays rejected for the unresolved equivalence.
+        let fluoro = exocyclic_alkene(bond, "F");
+        assert!(matches!(
+            prepare_sdf_ligand(
+                fluoro.as_bytes(),
+                SdfVersion::V3000,
+                options(NativeProfile::Vina, complete)
+            ),
+            Err(NativeLigandError::Bond(
+                _,
+                _,
+                "unresolved alkene substituent equivalence"
+            ))
+        ));
+    }
+}
+
+fn phosphine(parity: u8, substituents: &[&str]) -> (Vec<Atom<'static>>, Vec<Connection>) {
+    // P with an ethyl-or-methyl/hydroxyl fan; `substituents` is any of
+    // "Me", "Et", "OH" in source order.
+    let mut atoms = vec![atom("P", 0., 0., 0.)];
+    atoms[0].parity = parity;
+    let mut bonds = Vec::new();
+    for (k, kind) in substituents.iter().enumerate() {
+        let angle = k as f64 * std::f64::consts::TAU / 3.;
+        let (x, y) = (1.8 * angle.cos(), 1.8 * angle.sin());
+        let first = atoms.len() + 1;
+        atoms.push(atom(if *kind == "OH" { "O" } else { "C" }, x, y, 0.8));
+        bonds.push((1, first, 1));
+        if *kind == "Et" {
+            atoms.push(atom("C", 2.9 * angle.cos(), 2.9 * angle.sin(), 1.3));
+            bonds.push((first, first + 1, 1));
+        }
+    }
+    (atoms, bonds)
+}
+
+#[test]
+fn trivalent_phosphorus_with_distinct_or_unresolved_substituents_fails_closed_on_every_route() {
+    let complete = HydrogenAddition::CompleteValence;
+    // Routes: no opt-in, carbon-only, P-only, and both options.
+    let route = |parity: u8, subs: &[&str], version: SdfVersion, route: usize| {
+        let (atoms, bonds) = phosphine(parity, subs);
+        let text = match version {
+            SdfVersion::V2000 => v2000(&atoms, &bonds, false),
+            _ => v3000(&atoms, &bonds, false),
+        };
+        match route {
+            0 => prepare_sdf_ligand(
+                text.as_bytes(),
+                version,
+                options(NativeProfile::Vina, complete),
+            )
+            .map(|_| ()),
+            1 => observed(&text, version, complete, OBSERVED).map(|_| ()),
+            2 => p_prepare(
+                &text,
+                version,
+                NativeProfile::Vina,
+                complete,
+                NativeStereoPolicy::Strict,
+            )
+            .map(|_| ()),
+            _ => p_prepare(&text, version, NativeProfile::Vina, complete, OBSERVED).map(|_| ()),
+        }
+    };
+    for version in [SdfVersion::V2000, SdfVersion::V3000] {
+        for r in 0..4 {
+            // Positively symmetric trimethyl control stays accepted.
+            route(0, &["Me", "Me", "Me"], version, r)
+                .unwrap_or_else(|e| panic!("trimethyl {version:?} route {r}: {e:?}"));
+            // Distinct (Me/Et/OH) and unresolved (Et/Et/Me) branches, with absent
+            // and nonzero source parity alike, are unsupported.
+            for subs in [&["Me", "Et", "OH"][..], &["Et", "Et", "Me"][..]] {
+                for parity in [0, 1, 2] {
+                    let result = route(parity, subs, version, r);
+                    if r == 0 && parity != 0 {
+                        // The explicit-policy gateway refuses the mark first.
+                        assert!(result.is_err(), "{subs:?} {parity} route {r}");
+                        continue;
+                    }
+                    let message = format!("{:?}", result.expect_err("must fail closed"));
+                    assert!(
+                        message.contains(P_UNSUPPORTED),
+                        "{subs:?} {parity} {version:?} route {r}: {message}"
+                    );
+                }
+            }
+        }
+    }
+    // Nonzero parity on a trivalent P is refused even for the symmetric control.
+    for r in 1..4 {
+        let result = route(1, &["Me", "Me", "Me"], SdfVersion::V2000, r);
+        let message = format!("{:?}", result.expect_err("parity on trivalent P"));
+        assert!(message.contains(P_UNSUPPORTED), "route {r}: {message}");
+    }
+}
+
+#[test]
+fn trivalent_phosphorus_with_opposite_marked_halomethyl_groups_is_never_certified_equal() {
+    let complete = HydrogenAddition::CompleteValence;
+    // P(CFClBr)(CFClBr)(CH3): the two carbons are constitutionally equal but
+    // configurationally distinct; the carbons' own marks never make P inert.
+    let build = |mirror: bool, marks: (u8, u8)| {
+        let mut atoms = vec![atom("P", 0., 0., 0.)];
+        atoms[0].parity = 0;
+        let mut bonds = Vec::new();
+        for (k, mark) in [marks.0, marks.1].into_iter().enumerate() {
+            let sign: f64 = if k == 1 && mirror { -1.0 } else { 1.0 };
+            let x: f64 = if k == 0 { 1.8 } else { -1.8 };
+            let c = atoms.len() + 1;
+            let mut carbon = atom("C", x, 0., 0.);
+            carbon.parity = mark;
+            atoms.push(carbon);
+            bonds.push((1, c, 1));
+            for (e, dx, dy, dz) in [
+                ("F", 0.6, 1.2, 0.5),
+                ("Cl", 0.6, -1.0, 1.1),
+                ("Br", 0.9, -0.5, -1.6),
+            ] {
+                atoms.push(atom(e, x + dx * x.signum() * sign.abs(), dy * sign, dz));
+                bonds.push((c, atoms.len(), 1));
+            }
+        }
+        atoms.push(atom("C", 0., 1.8, -0.8));
+        bonds.push((1, atoms.len(), 1));
+        v2000(&atoms, &bonds, false)
+    };
+    for text in [
+        build(true, (1, 2)),
+        build(true, (2, 1)),
+        build(false, (1, 2)),
+        build(false, (1, 1)),
+    ] {
+        for r in 0..4 {
+            let result = match r {
+                0 => prepare_sdf_ligand(
+                    text.as_bytes(),
+                    SdfVersion::V2000,
+                    options(NativeProfile::Vina, complete),
+                )
+                .map(|_| ()),
+                1 => observed(&text, SdfVersion::V2000, complete, OBSERVED).map(|_| ()),
+                2 => p_prepare(
+                    &text,
+                    SdfVersion::V2000,
+                    NativeProfile::Vina,
+                    complete,
+                    NativeStereoPolicy::Strict,
+                )
+                .map(|_| ()),
+                _ => p_prepare(
+                    &text,
+                    SdfVersion::V2000,
+                    NativeProfile::Vina,
+                    complete,
+                    OBSERVED,
+                )
+                .map(|_| ()),
+            };
+            let message = format!("{:?}", result.expect_err("never accepted"));
+            assert!(message.contains(P_UNSUPPORTED), "route {r}: {message}");
+        }
+    }
+}
+
+#[test]
+fn public_validated_state_refuses_parity_zero_oxophosphate_but_private_observed_p_is_exact() {
+    // The complete methyl/ethyl oxophosphate has two distinct oxygen bridges,
+    // a neutral terminal P=O, and a hydroxyl: no missing-H or unrelated error.
+    let (atoms, bonds) = p_motif(&IDENTITY, false, 0, true);
+    for version in [SdfVersion::V2000, SdfVersion::V3000] {
+        let text = match version {
+            SdfVersion::V2000 => v2000(&atoms, &bonds, false),
+            SdfVersion::V3000 => v3000(&atoms, &bonds, false),
+        };
+        let document = match version {
+            SdfVersion::V2000 => fd_chem::gateway::parse_sdf_v2000(text.as_bytes()),
+            SdfVersion::V3000 => fd_chem::gateway::parse_sdf_v3000(text.as_bytes()),
+        }
+        .unwrap();
+        let record = document.single().unwrap();
+        assert!(!record.chiral_flag);
+        assert_eq!(record.atoms[0].stereo_parity, 0);
+        assert_eq!(record.atoms[1].formal_charge, 0);
+        let public = ValidatedChemicalState::from_sdf(text.as_bytes(), version, 1);
+        assert!(
+            public.is_err(),
+            "public {version:?} unexpectedly accepted the complete parity-zero P(V) fixture"
+        );
+        assert!(
+            matches!(
+                public,
+                Err(AdmissionError::Rejected {
+                    reason: NativeLigandRejection::UnsupportedElement { atom: AtomId(1), symbol },
+                    ..
+                }) if symbol == "P"
+            ),
+            "public {version:?} must reject phosphorus"
+        );
+        assert!(matches!(
+            prepare_sdf_ligand(
+                text.as_bytes(),
+                version,
+                options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly)
+            ),
+            Err(NativeLigandError::Atom(AtomId(1), P_UNSUPPORTED))
+        ));
+    }
+    // Only add the observed source parity; graph, coordinates and explicit H
+    // are identical to the public parity-zero counterexample above.
+    let parity = p_agreeing(&IDENTITY, false);
+    let text = p_text(parity);
+    let admitted = p_ok(&text).unwrap();
+    let prep = admitted.preparation();
+    exact_source_coords(prep);
+    assert_eq!(prep.source().atoms.len(), atoms.len());
+    assert!(prep
+        .hydrogens()
+        .iter()
+        .all(|h| matches!(h.atom, NativeAtomId::Source(_))));
+    let unmarked = fd_chem::gateway::parse_sdf_v2000(p_text(0).as_bytes()).unwrap();
+    let mut unmarked = unmarked.single().unwrap().clone();
+    unmarked.atoms[0].stereo_parity = parity;
+    assert_eq!(prep.source(), &unmarked);
+    assert_eq!(admitted.observed_phosphorus_centers().len(), 1);
+    let center = &admitted.observed_phosphorus_centers()[0];
+    assert_eq!(center.center, AtomId(1));
+    assert_eq!(center.source_parity, parity);
+    assert_eq!(center.terminal_oxo, AtomId(2));
+    assert_eq!(center.bridging_oxygens, [AtomId(4), AtomId(5)]);
+}
+
+#[test]
+fn public_validated_state_entry_refuses_unresolved_trivalent_phosphorus() {
+    use fd_chem::gateway::ValidatedChemicalState;
+    for subs in [&["Me", "Et", "OH"][..], &["Et", "Et", "Me"][..]] {
+        for parity in [0, 1] {
+            let (atoms, bonds) = phosphine(parity, subs);
+            let text = v3000(&atoms, &bonds, false);
+            // The public entry has no partial output: it is an error.
+            assert!(
+                ValidatedChemicalState::from_sdf(text.as_bytes(), SdfVersion::V3000, 1).is_err(),
+                "{subs:?} {parity}"
+            );
+        }
+    }
+}
