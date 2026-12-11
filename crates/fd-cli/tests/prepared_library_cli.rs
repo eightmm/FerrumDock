@@ -320,3 +320,105 @@ fn help_is_available_and_listed() {
         .unwrap();
     assert!(text(&top).contains("prepared-library"));
 }
+
+/// Whole-root bytes keyed by file name.
+fn snapshot(root: &str) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fs::read_dir(root)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Accepted rows of unequal cost (a macrocycle retries embedding), rejected and
+/// malformed rows, spanning several shards with a short tail.
+fn unequal() -> Vec<u8> {
+    let mut v = Vec::new();
+    for i in 0..4 {
+        v.extend_from_slice(b"C1CCCCCCC1\tring\n[Xx]\nCCO\n\nCC(=O)NCCN\n");
+        v.extend_from_slice(format!("C{}\tlbl{i}\n", "C".repeat(i)).as_bytes());
+        v.extend_from_slice(b"C\xffC\nOCC\r\n");
+    }
+    v.extend_from_slice(b"NCC(=O)O");
+    v
+}
+
+#[test]
+fn prepare_workers_build_byte_identical_roots() {
+    let s = Scratch::new("workers");
+    let serial = s.p("serial");
+    let base = ["--rows-per-shard", "5", "--seed", "2"];
+    let b = build(&s, &unequal(), &serial, &base);
+    assert!(b.status.success(), "{}", err(&b));
+    let want = snapshot(&serial);
+    assert!(want.len() > 3, "expected several shards plus the manifest");
+    for n in ["2", "3", "8"] {
+        let out = s.p(&format!("w{n}"));
+        let mut args = base.to_vec();
+        args.extend(["--prepare-workers", n]);
+        let p = build(&s, &unequal(), &out, &args);
+        assert!(p.status.success(), "{}", err(&p));
+        assert_eq!(text(&p).replace(&out, "R"), text(&b).replace(&serial, "R"));
+        assert_eq!(snapshot(&out), want, "workers {n}");
+        let v = bin(&["verify", &out]);
+        assert!(v.status.success(), "{}", err(&v));
+        assert_eq!(field(&text(&v), "verified_rows").as_deref(), Some("33"));
+    }
+    // Fewer rows than workers still publishes the same bytes.
+    let tiny = s.p("tiny");
+    assert!(build(&s, b"CCO\n", &tiny, &["--prepare-workers", "8"])
+        .status
+        .success());
+    let one = s.p("one");
+    assert!(build(&s, b"CCO\n", &one, &[]).status.success());
+    assert_eq!(snapshot(&tiny), snapshot(&one));
+}
+
+#[test]
+fn prepare_workers_validate_range_before_creating_output() {
+    let s = Scratch::new("workers-range");
+    for bad in ["0", "65", "-1", "x", "1e3"] {
+        let out = s.p(&format!("o{bad}"));
+        let b = build(&s, b"CCO\n", &out, &["--prepare-workers", bad]);
+        assert!(!b.status.success(), "{bad}");
+        assert!(!Path::new(&out).exists(), "{bad}");
+        assert_eq!(fs::read_dir(&s.0).unwrap().count(), 1, "only in.smi: {bad}");
+    }
+    let out = s.p("lib");
+    assert!(build(&s, b"CCO\n", &out, &[]).status.success());
+    let again = build(&s, b"CCN\n", &out, &["--prepare-workers", "4"]);
+    assert!(err(&again).contains("never overwritten"), "{}", err(&again));
+}
+
+#[test]
+fn prepare_workers_keep_hard_input_failure_semantics() {
+    let s = Scratch::new("workers-framing");
+    let mut smi = unequal();
+    smi.extend(std::iter::repeat_n(b'C', 70_000));
+    smi.push(b'\n');
+    smi.extend_from_slice(b"CCO\n");
+    for w in ["1", "4"] {
+        let out = s.p(&format!("lib{w}"));
+        let b = build(
+            &s,
+            &smi,
+            &out,
+            &["--prepare-workers", w, "--rows-per-shard", "5"],
+        );
+        assert!(!b.status.success());
+        assert!(err(&b).contains("hard input failure"), "{}", err(&b));
+        assert!(!Path::new(&out).exists());
+    }
+    let b = build(
+        &s,
+        b"CCO\n",
+        &s.p("missing/lib"),
+        &["--prepare-workers", "4"],
+    );
+    assert!(!b.status.success());
+}

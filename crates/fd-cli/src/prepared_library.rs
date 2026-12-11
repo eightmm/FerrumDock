@@ -27,22 +27,30 @@ use fd_chem::native_embedding::{
 };
 use fd_chem::native_ligand::NativeProfile;
 use fd_chem::sha256_hex;
-use fd_cli::screen_intake::{IntakeLimits, LineEnd, SmilesRejection, SmilesRow, SmilesRows};
+use fd_cli::screen_intake::{
+    BackpressureLimits, BatchTicket, BoundedIntake, IntakeLimits, LineEnd, Poll, SmilesRejection,
+    SmilesRow, SmilesRows,
+};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{mpsc, Mutex};
 
 mod codec;
 use codec::{Reader, StoredMember, Writer};
 
-pub(super) const HELP: &str = "ferrumdock prepared-library build --smiles-file PATH --out DIR [--seed N] [--rows-per-shard N] [--shard-bytes N]\n\
+pub(super) const HELP: &str = "ferrumdock prepared-library build --smiles-file PATH --out DIR [--seed N] [--rows-per-shard N] [--shard-bytes N] [--prepare-workers N]\n\
      ferrumdock prepared-library inspect DIR [--row ORDINAL]\n\
      ferrumdock prepared-library verify DIR\n\
      Experimental opt-in native snapshot of a .smi library (one row per line: SMILES or SMILES<TAB>label).\n\
      build prepares each row as one deterministic Vina conformer (fd-dg-v1, complete-valence polar H) and\n\
      records exactly one terminal entry per physical row: prepared, or a rejection reason. Duplicates are\n\
      separate rows. A hard framing failure (line/byte/row limit, I/O) aborts and publishes nothing.\n\
+     --prepare-workers N (1..=64, default 1 = serial) prepares rows on N CPU threads; one ordered writer assigns\n\
+     positions by source ordinal, so the shards, manifest and chain are byte-identical to the serial build.\n\
+     Work in flight is bounded to 2N rows (at most 128 KiB of intake credit each) plus their encoded entries.\n\
      DIR must not exist; it is published atomically with its manifest last and never overwritten.\n\
      inspect opens the manifest only (--row loads and validates just that row's shard); verify reads every shard.\n\
      Defaults: seed 0, 1024 rows and 8 MiB per shard; capacity is derived from the shard envelope (100000 shards x rows per shard rows, 64 KiB lines) and is not the generic 1M-row screen limit. Resume and screen coupling are not implemented.\n";
@@ -460,7 +468,14 @@ struct BuildOptions {
     shard_bytes: usize,
     /// Shard-count ceiling the input row/byte totals derive from.
     max_shards: usize,
+    /// CPU preparation threads; 1 runs the serial loop.
+    workers: usize,
 }
+
+const MAX_PREPARE_WORKERS: u64 = 64;
+/// Per-row intake credit: twice the longest physical row covers the SMILES and
+/// label heap plus the fixed record and digest.
+const WORKER_ROW_CREDIT_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ShardInfo {
@@ -1129,6 +1144,153 @@ fn finalize(mut row: Row, shard_bytes: usize, seed: u64) -> Result<(Row, Vec<u8>
     Err(exec(format!("row {} cannot be stored", row.ordinal)))
 }
 
+/// One finalized row: only what the ordered writer needs.
+struct Entry {
+    reason: Reason,
+    source_sha256: String,
+    source_bytes: u64,
+    body: Vec<u8>,
+}
+
+fn prepare_entry(src: &SmilesRow, opts: BuildOptions) -> Result<Entry, CliError> {
+    let (row, body) = finalize(classify(src, opts.seed), opts.shard_bytes, opts.seed)?;
+    Ok(Entry {
+        reason: row.reason,
+        source_sha256: row.source_sha256,
+        source_bytes: row.source_bytes,
+        body,
+    })
+}
+
+/// The only place rows reach shards, the chain and the counters, always in
+/// source order.
+struct Sink<'a> {
+    writer: ShardWriter<'a>,
+    chain: String,
+    counts: [u64; REASONS.len()],
+    total_rows: u64,
+    total_bytes: u64,
+}
+
+impl Sink<'_> {
+    fn accept(&mut self, e: Entry) -> Result<(), CliError> {
+        self.writer.push(&e.body)?;
+        self.counts[e.reason.code()] += 1;
+        self.chain = chain_step(&self.chain, &e.source_sha256);
+        self.total_rows += 1;
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(e.source_bytes)
+            .ok_or_else(|| exec("source byte total overflows"))?;
+        Ok(())
+    }
+}
+
+/// Ordered parallel preparation. Rows enter only through [`BoundedIntake`]
+/// credit (2N rows, released when the row is written), workers only run
+/// `classify`/`finalize`, and this thread alone writes. Because a row's credit
+/// is held until every earlier row is written, the reorder map and the result
+/// channel never hold more than 2N entries.
+fn build_parallel<I>(rows: I, opts: BuildOptions, sink: &mut Sink<'_>) -> Result<(), CliError>
+where
+    I: Iterator<Item = Result<SmilesRow, fd_cli::screen_intake::IntakeError>>,
+{
+    let window = opts.workers * 2;
+    let mut intake = BoundedIntake::new(
+        rows,
+        BackpressureLimits {
+            max_batch_items: 1,
+            max_batch_bytes: WORKER_ROW_CREDIT_BYTES,
+            max_inflight_items: window,
+            max_inflight_bytes: window * WORKER_ROW_CREDIT_BYTES,
+        },
+    )
+    .map_err(|e| exec(format!("hard input failure: {e}")))?;
+    type Job = (u64, SmilesRow);
+    type Done = (u64, Result<Entry, CliError>);
+    let (job_tx, job_rx) = mpsc::channel::<Job>();
+    let job_rx = Mutex::new(job_rx);
+    let (done_tx, done_rx) = mpsc::channel::<Done>();
+
+    // `done_rx` moves into the scope so an early return drops it: workers then
+    // fail their next send and exit instead of draining queued jobs.
+    std::thread::scope(|scope| -> Result<(), CliError> {
+        for _ in 0..opts.workers {
+            let done_tx = done_tx.clone();
+            let job_rx = &job_rx;
+            std::thread::Builder::new()
+                .name("fd-prepare".into())
+                .spawn_scoped(scope, move || loop {
+                    let job = job_rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
+                    let Ok((seq, src)) = job else { break };
+                    // A panic must become a result, or the writer would wait
+                    // forever for this position.
+                    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        prepare_entry(&src, opts)
+                    }))
+                    .unwrap_or_else(|_| Err(exec("prepare worker panicked")));
+                    if done_tx.send((seq, out)).is_err() {
+                        break;
+                    }
+                })
+                .map_err(exec)?;
+        }
+        drop(done_tx);
+        let done_rx = done_rx;
+
+        let mut tickets: VecDeque<BatchTicket> = VecDeque::new();
+        let mut pending: BTreeMap<u64, Result<Entry, CliError>> = BTreeMap::new();
+        let (mut submitted, mut written) = (0u64, 0u64);
+        let mut exhausted = false;
+        // A source failure is reported only after every earlier row is
+        // handled, matching the serial loop.
+        let mut source_error: Option<CliError> = None;
+        // Dropping `job_tx` (also on early return) stops the workers.
+        let job_tx = job_tx;
+        loop {
+            while !exhausted && source_error.is_none() {
+                match intake.poll_batch() {
+                    Ok(Poll::Ready(batch)) => {
+                        let mut items = batch.items;
+                        tickets.push_back(batch.ticket);
+                        let src = items.pop().ok_or_else(|| exec("empty intake batch"))?;
+                        job_tx
+                            .send((submitted, src))
+                            .map_err(|_| exec("prepare workers stopped"))?;
+                        submitted += 1;
+                    }
+                    Ok(Poll::Saturated { .. }) => break,
+                    Ok(Poll::Exhausted) => exhausted = true,
+                    Err(e) => source_error = Some(exec(format!("hard input failure: {e}"))),
+                }
+            }
+            if written == submitted {
+                if let Some(e) = source_error {
+                    return Err(e);
+                }
+                if exhausted {
+                    return Ok(());
+                }
+                return Err(exec("intake made no progress with no row in flight"));
+            }
+            let (seq, out) = done_rx
+                .recv()
+                .map_err(|_| exec("prepare workers stopped"))?;
+            pending.insert(seq, out);
+            while let Some(out) = pending.remove(&written) {
+                sink.accept(out?)?;
+                let ticket = tickets
+                    .pop_front()
+                    .ok_or_else(|| exec("intake credit underflow"))?;
+                intake
+                    .release(ticket)
+                    .map_err(|e| exec(format!("intake credit: {e}")))?;
+                written += 1;
+            }
+        }
+    })
+}
+
 struct Built {
     dest: PathBuf,
     manifest: Manifest,
@@ -1144,27 +1306,34 @@ fn build(src: &Path, out: &Path, opts: BuildOptions) -> Result<Built, CliError> 
     let rows = SmilesRows::new(BufReader::new(file), limits)
         .map_err(|e| exec(format!("hard input failure: {e}")))?;
     let stage = Staging::new(&parent, &random_id().map_err(exec)?).map_err(exec)?;
-    let mut writer = ShardWriter {
-        dir: &stage.path,
-        opts,
-        entries: Vec::new(),
-        rows: 0,
-        shards: Vec::new(),
+    let mut sink = Sink {
+        writer: ShardWriter {
+            dir: &stage.path,
+            opts,
+            entries: Vec::new(),
+            rows: 0,
+            shards: Vec::new(),
+        },
+        chain: chain_start(),
+        counts: [0u64; REASONS.len()],
+        total_rows: 0,
+        total_bytes: 0,
     };
-    let mut chain = chain_start();
-    let mut counts = [0u64; REASONS.len()];
-    let (mut total_rows, mut total_bytes) = (0u64, 0u64);
-    for item in rows {
-        let src_row = item.map_err(|e| exec(format!("hard input failure: {e}")))?;
-        let (row, body) = finalize(classify(&src_row, opts.seed), opts.shard_bytes, opts.seed)?;
-        writer.push(&body)?;
-        counts[row.reason.code()] += 1;
-        chain = chain_step(&chain, &row.source_sha256);
-        total_rows += 1;
-        total_bytes = total_bytes
-            .checked_add(row.source_bytes)
-            .ok_or_else(|| exec("source byte total overflows"))?;
+    if opts.workers <= 1 {
+        for item in rows {
+            let src_row = item.map_err(|e| exec(format!("hard input failure: {e}")))?;
+            sink.accept(prepare_entry(&src_row, opts)?)?;
+        }
+    } else {
+        build_parallel(rows, opts, &mut sink)?;
     }
+    let Sink {
+        mut writer,
+        chain,
+        counts,
+        total_rows,
+        total_bytes,
+    } = sink;
     if total_rows == 0 {
         return Err(exec("the .smi input has no rows"));
     }
@@ -1261,6 +1430,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
                     "--seed",
                     "--rows-per-shard",
                     "--shard-bytes",
+                    "--prepare-workers",
                 ],
                 &[],
             )?;
@@ -1291,6 +1461,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
                     MAX_SHARD_BYTES,
                 )?,
                 max_shards: MAX_SHARDS,
+                workers: bounded("--prepare-workers", 1, 1, MAX_PREPARE_WORKERS)?,
             };
             let built = build(
                 Path::new(need("--smiles-file")?),
@@ -1368,6 +1539,7 @@ mod tests {
             rows_per_shard: 2,
             shard_bytes: 1 << 20,
             max_shards: MAX_SHARDS,
+            workers: 1,
         };
         let built = build(&smi, &out, opts).unwrap();
         assert_eq!(built.manifest.shards.len(), 2);
@@ -1494,6 +1666,7 @@ mod tests {
             rows_per_shard: 4,
             shard_bytes: 1 << 20,
             max_shards: MAX_SHARDS,
+            workers: 1,
         };
         type Edit = Box<dyn Fn(&mut Row)>;
         let cases: [(&str, Edit); 11] = [
@@ -1574,6 +1747,7 @@ mod tests {
             rows_per_shard: 4,
             shard_bytes: 1 << 20,
             max_shards: MAX_SHARDS,
+            workers: 1,
         };
         type Case = (&'static str, fn(&mut Vec<Row>), &'static [u8]);
         let cases: [Case; 4] = [
@@ -1613,6 +1787,7 @@ mod tests {
             rows_per_shard: 4,
             shard_bytes: 1 << 20,
             max_shards: MAX_SHARDS,
+            workers: 1,
         };
         assert_eq!(build(&smi, &out, opts).unwrap().manifest.counts[0], 1);
         let lib = Library::open(&out).unwrap();
@@ -1640,6 +1815,7 @@ mod tests {
             rows_per_shard: 2,
             shard_bytes: 1 << 20,
             max_shards: 2,
+            workers: 1,
         };
         let four = tmp.0.join("four.smi");
         fs::write(&four, "C\nCC\nCCC\nCCCC\n").unwrap();
@@ -1671,6 +1847,7 @@ mod tests {
             rows_per_shard: 2,
             shard_bytes: 1 << 20,
             max_shards: MAX_SHARDS,
+            workers: 1,
         };
         assert_eq!(build(&smi, &out, opts).unwrap().manifest.shards.len(), 3);
         let lib = Library::open(&out).unwrap();
@@ -1732,6 +1909,7 @@ mod tests {
             rows_per_shard: 4,
             shard_bytes: 1 << 20,
             max_shards: MAX_SHARDS,
+            workers: 1,
         };
         build(&smi, &out, opts).unwrap();
         let link = tmp.0.join("link");

@@ -253,6 +253,26 @@ paths; an owner may move that one line).
   1 pass, shard 2 fails), no clobber, missing/truncated manifest, hard framing
   abort, and bit-identical coordinates/charges/XS types with identical direct
   Vina evaluation after reopen.
+- Parallel preparation: `build --prepare-workers N` (1..=64, default 1 = the
+  unchanged serial loop; range checked before any output is created) runs
+  `classify`/`finalize` on N scoped CPU threads. Rows enter only through
+  `BoundedIntake<_, SmilesRow>` with one row per batch and a window of 2N rows
+  (128 KiB of byte credit each, covering the 64 KiB line cap); a row's credit is
+  returned only after the single coordinating thread has written it. That
+  thread alone writes shards, counts and the chain and takes results strictly by
+  source sequence (a `BTreeMap` reorder buffer, never arrival order), so the
+  reorder buffer and result channel hold at most 2N finalized entries. Seeds and
+  attempt ids derive from the run seed and row content only, so shards, manifest
+  and chain are byte-identical to the serial build. A worker error or panic
+  becomes that row's result; the first failing position in source order is
+  reported, dropping the job channel stops the other workers, and a source
+  failure is reported after all earlier rows, as in the serial loop. Memory
+  bound (by construction, not measured RSS): 2N intake rows plus at most 2N
+  encoded entries, each at most `--shard-bytes`, plus the current shard buffer;
+  embedding work per row stays bounded by the fixed 8 attempts. Tested on a
+  33-row mixed input (macrocycle retries, rejects, malformed bytes, CRLF, an
+  unterminated last row) across 7 shards with 2/3/8 workers: all files equal
+  the serial bytes and reopen-verify. No speedup was measured.
 - Not implemented: resume of a partial build, multi-process or sharded build
   integration, `screen` coupling, multi-member ensembles, profiles other than
   Vina, throughput measurement.
