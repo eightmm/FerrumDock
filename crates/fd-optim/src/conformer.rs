@@ -1316,10 +1316,35 @@ impl ConformerReport {
     }
 }
 
+/// The lowest model energy observed among the valid candidates of one call:
+/// a sample-relative anchor, not a global optimum. Ties go to the lowest
+/// candidate `index`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConformerReference {
+    pub index: u64,
+    /// Absolute [`MODEL_ID`] energy in kcal/mol.
+    pub energy: f64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConformerSet {
     pub conformers: Vec<Candidate>,
     pub report: ConformerReport,
+    /// Present only when a model was supplied and at least one valid candidate
+    /// was evaluated. It may name a candidate that was not retained.
+    pub reference: Option<ConformerReference>,
+}
+
+impl ConformerSet {
+    /// Energy of the retained candidate `index` above [`Self::reference`], in
+    /// kcal/mol. `None` without a reference, for a candidate that was not
+    /// retained, or when the difference is not finite.
+    pub fn relative_energy(&self, index: u64) -> Option<f64> {
+        let reference = self.reference?;
+        let energy = self.conformers.iter().find(|c| c.index == index)?.energy?;
+        let relative = energy - reference.energy;
+        relative.is_finite().then_some(relative)
+    }
 }
 
 /// Every torsion joint must be a rotatable acyclic bridge of `topology`: the
@@ -1548,10 +1573,20 @@ pub fn retain_diverse(
         }
         valid.push(c);
     }
-    let best = valid
-        .iter()
-        .filter_map(|c| c.energy)
-        .fold(f64::INFINITY, f64::min);
+    // `valid` is in ascending index order, so a strict `<` keeps the lowest
+    // index on an exact tie.
+    let mut reference: Option<ConformerReference> = None;
+    for c in &valid {
+        if let Some(energy) = c.energy {
+            if reference.is_none_or(|r| energy < r.energy) {
+                reference = Some(ConformerReference {
+                    index: c.index,
+                    energy,
+                });
+            }
+        }
+    }
+    let best = reference.map_or(f64::INFINITY, |r| r.energy);
     let mut retained: Vec<Candidate> = Vec::new();
     let mut retained_points: Vec<Vec<Vec3>> = Vec::new();
     let valid_count = valid.len();
@@ -1593,5 +1628,6 @@ pub fn retain_diverse(
     Ok(ConformerSet {
         conformers: retained,
         report,
+        reference,
     })
 }
