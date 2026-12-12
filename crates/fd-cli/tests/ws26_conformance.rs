@@ -1651,7 +1651,7 @@ fn advertised_capabilities_match_dispatch() {
         )));
     assert!(status
         .lines()
-        .any(|s| s.contains("live 2+ GPU execution unverified")));
+        .any(|s| s.contains("historical two-GPU static-shard validation recorded")));
     let s0_dock_row = "dock cuda direct — ferrum-s0 (single-seed host MC with opt00)";
     assert_eq!(
         status

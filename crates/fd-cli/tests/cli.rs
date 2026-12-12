@@ -338,14 +338,14 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "Raw input gateway inspection (inspect-input): available",
         "Receptor-cached streaming screening CLI (screen): available",
         "CUDA hardware probed by status: false",
-        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)",
+        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)",
         "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ",
         "Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available",
         "Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available",
         "CPU dock/screen evaluators reuse validated systems and receptor grids (prepared evaluators): available",
         "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference and CUDA direct evaluator",
         "AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)",
-        "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; live 2+ GPU execution unverified)",
+        "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; historical two-GPU static-shard validation recorded; hardware not probed)",
         "Screen scheduler: bounded prepared-input and output workers with nominal memory budgets",
     ] {
         assert!(text.lines().any(|found| found == line), "{line}");
