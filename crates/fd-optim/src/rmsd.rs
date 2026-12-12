@@ -2290,22 +2290,20 @@ mod tests {
                 Err(RmsdError::NonFiniteCoordinates)
             );
         }
-        assert!(
-            validate_pose_geometry(None, &coords, Some(&coords), &[], None, &config)
-                .unwrap()
-                .valid
-        );
+        let report =
+            validate_pose_geometry(None, &coords, Some(&coords), &[], None, &config).unwrap();
+        assert!(report.valid);
     }
 
     #[test]
     fn geometry_validation_rejects_non_finite_derived_distances() {
-        let coords = [
-            Vec3::new(-f64::MAX, 0.0, 0.0),
-            Vec3::new(f64::MAX, 0.0, 0.0),
-        ];
-        let normal = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.5, 0.0, 0.0)];
+        let negative = Vec3::new(-f64::MAX, 0.0, 0.0);
+        let positive = Vec3::new(f64::MAX, 0.0, 0.0);
+        let coords = [negative, positive];
+        let normal = [Vec3::ZERO, Vec3::new(1.5, 0.0, 0.0)];
         let config = GeometryCheckConfig::default();
-        for (pose, reference) in [(&coords, &coords), (&normal, &coords), (&coords, &normal)] {
+        let pairs = [(&coords, &coords), (&normal, &coords), (&coords, &normal)];
+        for (pose, reference) in pairs {
             assert_eq!(
                 validate_pose_geometry(None, pose, Some(reference), &[(0, 1)], None, &config),
                 Err(RmsdError::InvalidInput(
@@ -2325,7 +2323,9 @@ mod tests {
     fn geometry_validation_rejects_overflowing_box_bounds_and_violation() {
         let config = GeometryCheckConfig::default();
         let origin = Vec3::new(0.0, 0.0, 0.0);
-        let extreme = Vec3::new(f64::MAX, 0.0, 0.0);
+        // Vec3::norm uses hypot: one large finite component is not enough
+        // to overflow a distance. Two near-MAX components are.
+        let extreme = Vec3::new(f64::MAX, f64::MAX, 0.0);
         assert_eq!(
             validate_pose_geometry(
                 None,
