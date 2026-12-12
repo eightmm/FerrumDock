@@ -1,0 +1,18 @@
+# Carry same-model conformer reference and strain diagnostics into docking
+
+Parent #192/#214 I4b/I6. Snapshot b64559ef. #250 defines sample-relative isolated geometry energy; #247/#262 typed conformer identity, #226 coordinate-free ordered graph identity, #231 Cartesian fixed atoms, #263 actual joint-refined receptor/ligand positions. Draft execution handoff, not a calibrated force field.
+
+## Implement
+1. Retain #250 ConformerSet reference index and energy (minimum among valid successfully evaluated attempts, even if non-retained), model/parameter digest, source state and generation/seed/attempt, exact conformer coordinates. Carry into prepared ensemble/request/cache identity with existing #226/#247/#262 typed lineage. Do not recompute embedding on replay; do not invent a reference for a single externally prepared conformer.
+2. Expose opt-in isolated geometry diagnostic for retained conformers via same GeometryModel. Bound sample, conformer/pocket/member products and total docking start budget. Keep aligned symmetry-aware conformer diversity separate from receptor-frame pose clustering. Different protomer/tautomer/stereoisomer graphs remain distinct states and must not share reference.
+3. If evaluating bound-geometry strain, evaluate exact final ligand coordinates with the same model, topology, parameter/charge/exclusion policy and mapping as reference. All required atoms including reconstructed/retained H must be mapped under a qualified rule; if impossible, record unavailable instead of assuming zero. Use E_bound - E_ref (signed); preserve reference search scope and model version. Reference is a sampled minimum, not thermodynamic ground state. Count every model evaluation incl failed trials separately from docking search/refinement.
+4. Canonical result stores relative isolated energy and bound diagnostic separately from Vina/AD4/FerrumScore affinity and ranking. Actual joint-refined positions from #263 must be the source of final diagnostic; do not mix raw grid and internal terms or add double-counted penalties. Default ranks and scores unchanged. Only consider opt-in ranking combination in a later matched-quality scientific qualification.
+5. Reuse fixed-atom Cartesian optimizer #231 for an explicitly requested preparation/refinement stage only within qualified parameter domains; do not label current reference-derived geometry model UFF/MMFF or claim physical strain/free energy. Report missing parameters, failed optimization and stereo errors with exact work.
+
+## Acceptance
+- Same-state two conformers, reference candidate omitted by diversity retention, ties by ordinal, negative bound-minus-sampled-reference, unavailable model and mapping mismatch, different graph/parameter identities, tampered cache and deterministic replays. Independent term/gradient validation using tiny analytic fixtures.
+- Compare final moved vs pre coordinates to ensure diagnostic updates, unchanged default rank/score, preserve actual receptor/ligand lineage and terminal work. Test small ensemble with total start budget not multiplied across conformers.
+- Pinned fd-optim/fd-scoring/fd-chem/fd-cli tests + canonical independent reader; no full benchmark, no scoring weight tuning or force-field parity claim.
+
+## Agent delivery
+Read AGENTS.md and PROJECT.md, the parent handoff and exact dependency diffs/checks. Implement in small code/test commits on an appropriate reviewed integration base, coordinate conflicting runtime files, and link this PR. Do not mark ready or merge this document-only draft as a completed feature. Record validation on exact code and remaining blocked cases.
