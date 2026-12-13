@@ -181,21 +181,33 @@ jobs or activate deferred FerrumScore fitting/bulk data generation.
 `dock --result-schema v1 --parquet-dir NEW_DIR --seeds A,B,…` (CPU, Vina or
 Vinardo, `--refine-direct none|rescore`) publishes one `fd-result-v1` dataset
 with one task and one attempt per declared seed in input order, built from the
-in-memory run records. Success rows carry hard-refined valid coordinates;
-`no_valid_pose` and `execution_failed` seeds carry none. Failed-seed effort is
+in-memory run records. The writer treats a pose not marked feasible as a
+publication error. Only `rescore` adds the final box and geometry check of R3a,
+so `none` rows have no final geometry qualification. `no_valid_pose` and `execution_failed` seeds carry no
+pose rows. Failed-seed effort is
 exact when the failed run reports it complete, otherwise unknown, and no
 execution identity is recorded for it. Every seed's request digest comes from
 the same resolved request inputs plus its seed, independent of outcome, and
 equals the single-seed digest. Single-seed and preview defaults are unchanged.
-Boundaries are enforced at argument parsing, before any allocation or work:
-the 4096-seed cap applies to `--num-seeds` and `--seeds` before expansion, and
-the scope requires `--search-strategy mc` without `--refine-top-k`,
-`--restraints-json` or `--precondition`, because the shared request digest does
-not carry a refinement selection. A shared CPU grid-build failure after request
-and chemistry admission publishes zero-work `execution_failed` tasks in seed
-order; other setup failures (parse, chemistry preparation, output checks) occur
-before any task exists and publish no dataset, so not every setup failure is
-captured.
+Admission runs in this order, all before search. The 4096-seed cap applies
+during parsing, before `--num-seeds` or `--seeds` expands. The scope check
+(`--search-strategy mc` without `--refine-top-k`, `--restraints-json` or
+`--precondition`, because the shared request digest does not carry a refinement
+selection) also runs during parsing. The pose cap applies after expansion. The
+retained pose atom bound applies after chemistry preparation. A request rejected
+by any of these steps leaves previous `--overwrite` outputs in place and creates
+no dataset. A shared CPU grid-build failure after admission publishes zero-work
+`execution_failed` tasks in seed order. Other setup failures (parse, chemistry
+preparation, output checks) occur before any task exists and publish no dataset,
+so not every setup failure is captured.
 Not covered: CUDA multi-seed, LGA/CSA or other searches, minimize, Ferrum
 refinement, screen, and any schema change. Qualification of large seed counts
 and hardware remains open.
+
+CPU evidence for R3b on Rust 1.85.1 comes from `ws28c_canonical_dock_cli.rs`,
+the `canonical_dock.rs` unit tests, the `strict_canonical` tests and
+`ws28c_canonical_tsv_export.rs`. The CLI tests check per-task `final` scopes and
+rank restart, zero work and absent execution identity after a grid-build
+failure, preserved outputs after atom-bound and box rejection, and stale
+artifact removal after an accepted overwrite. No GPU run is part of this
+evidence.

@@ -3,20 +3,38 @@
 //! production writer and accepted by the independent `validate-results`.
 
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use arrow_array::{Array, ListArray, StringArray, StructArray};
+use arrow_array::{Array, ArrayRef, ListArray, StringArray, StructArray, UInt64Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("fd-ws28c-dock-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        Self(root)
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // A successful non-recursive create proves this invocation owns the path.
+        for _ in 0..64 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "fd-ws28c-dock-{tag}-{}-{nanos}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::DirBuilder::new().mode(0o700).create(&root) {
+                Ok(()) => return Self(root),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("cannot create scratch directory: {e}"),
+            }
+        }
+        panic!("no unused scratch directory name");
     }
 }
 
@@ -293,6 +311,24 @@ fn string_column(dataset: &Path, table: &str, column: &str) -> Vec<String> {
     out
 }
 
+/// A column of the first chunk with its nulls preserved.
+fn column(dataset: &Path, table: &str, column: &str) -> ArrayRef {
+    let file = fs::File::open(dataset.join(format!("chunks/000000/{table}.parquet"))).unwrap();
+    let batches: Vec<_> = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(batches.len(), 1, "{table}");
+    batches[0].column_by_name(column).unwrap().clone()
+}
+
+fn u64_values(array: &ArrayRef) -> Vec<Option<u64>> {
+    let values = array.as_any().downcast_ref::<UInt64Array>().unwrap();
+    values.iter().collect()
+}
+
 fn unique(values: &[String]) -> bool {
     values
         .iter()
@@ -338,6 +374,20 @@ fn canonical_multiseed_publishes_one_terminal_task_per_seed_in_order() {
     }
     let scopes = string_column(&dataset, "poses", "rank_scope_id");
     assert!(scopes.iter().all(|s| s.ends_with("/final")));
+    for (scope, task) in scopes.iter().zip(&pose_tasks) {
+        assert_eq!(scope, &format!("{task}/final"));
+    }
+    let ranks = u64_values(&column(&dataset, "poses", "rank"));
+    for task in &tasks {
+        let own: Vec<_> = pose_tasks
+            .iter()
+            .zip(&ranks)
+            .filter(|(owner, _)| *owner == task)
+            .map(|(_, rank)| *rank)
+            .collect();
+        let restarted: Vec<_> = (1..=own.len() as u64).map(Some).collect();
+        assert_eq!(own, restarted, "{task}");
+    }
     // One shared receptor and ligand row/conformer, not one per seed.
     assert_eq!(string_column(&dataset, "molecules", "molecule_id").len(), 2);
     assert_eq!(
@@ -566,4 +616,163 @@ fn canonical_multiseed_grid_build_failure_records_zero_work_tasks_in_seed_order(
         ["task-0-seed-9", "task-1-seed-3"]
     );
     assert_eq!(validated_poses(&dataset), 0);
+    assert_eq!(
+        u64_values(&column(&dataset, "tasks", "logical_ordinal")),
+        [Some(0), Some(1)]
+    );
+    for name in ["work_evaluations", "retained_count"] {
+        assert_eq!(
+            u64_values(&column(&dataset, "tasks", name)),
+            [Some(0); 2],
+            "{name}"
+        );
+    }
+    assert_eq!(
+        column(&dataset, "tasks", "execution_identity_id").null_count(),
+        2
+    );
+    assert_eq!(
+        string_column(&dataset, "tasks", "error_code"),
+        ["seed_execution_failed"; 2]
+    );
+    let attempts = column(&dataset, "tasks", "attempts");
+    let attempts = attempts.as_any().downcast_ref::<ListArray>().unwrap();
+    for task in 0..2 {
+        let attempt = attempts.value(task);
+        let attempt = attempt.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(attempt.len(), 1);
+        let status = attempt.column_by_name("status").unwrap();
+        let status = status.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(status.value(0), "failed");
+        let spent = attempt.column_by_name("spent_evaluations").unwrap();
+        assert_eq!(u64_values(spent), [Some(0)]);
+        let identity = attempt.column_by_name("execution_identity_id").unwrap();
+        assert_eq!(identity.null_count(), 1);
+    }
+    let published = schema_of(&dataset);
+    for expected in [
+        "\"status\":\"completed\"",
+        "\"table\":\"tasks\",\"rows\":2,",
+        "\"table\":\"poses\",\"rows\":0,",
+    ] {
+        assert!(published.contains(expected), "{expected}: {published}");
+    }
+    let legacy = fs::read_to_string(s.0.join("legacy/multi_seed_manifest.json")).unwrap();
+    for expected in [
+        "\"seeds_total\": 2,",
+        "\"seeds_completed\": 0,",
+        "\"seeds_failed\": 2,",
+        "\"total_evaluations\": 0,",
+    ] {
+        assert!(legacy.contains(expected), "{expected}: {legacy}");
+    }
+    let row = |seed| {
+        legacy
+            .find(&format!(
+                "{{\"seed\": {seed}, \"status\": \"failed\", \"best_reported_score\": null, \"modes_written\": 0, \"total_evaluations\": 0,"
+            ))
+            .unwrap_or_else(|| panic!("seed {seed}: {legacy}"))
+    };
+    assert!(row(9) < row(3));
+}
+
+/// Every file below `root` with its bytes, keyed by path.
+fn tree_bytes(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.insert(path.clone(), fs::read(path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+#[test]
+fn canonical_multiseed_rejected_overwrite_keeps_previous_outputs() {
+    let per_seed = ["manifest.json", "poses.pdbqt", "poses.sdf", "scores.tsv"];
+    let parent = ["multi_seed_manifest.json", "multi_seed_summary.tsv"];
+    // 2 x 16000 poses passes the pose cap, so only the ligand atom count overflows.
+    for (size, modes, message) in [
+        (
+            "20,20,20",
+            "16000",
+            "canonical multi-seed capacity exceeded",
+        ),
+        ("0,0,0", "2", "invalid box"),
+    ] {
+        let s = Scratch::new("multi-keep");
+        let dataset = s.0.join("dataset");
+        let legacy = s.0.join("legacy");
+        let mut targets: Vec<_> = parent
+            .iter()
+            .chain(&per_seed)
+            .map(|name| legacy.join(name))
+            .collect();
+        for seed in ["7", "3"] {
+            let dir = legacy.join(format!("seeds/seed_{seed}"));
+            fs::create_dir_all(&dir).unwrap();
+            targets.extend(per_seed.iter().map(|name| dir.join(name)));
+        }
+        for target in &targets {
+            fs::write(target, format!("previous {}", target.display())).unwrap();
+        }
+        let before = tree_bytes(&legacy);
+        assert_eq!(before.len(), 14);
+
+        let out = run_dock(
+            &s.0,
+            &dataset,
+            "-1.8555,14.366,16.748",
+            size,
+            &[
+                "--result-schema",
+                "v1",
+                "--seeds",
+                "7,3",
+                "--num-modes",
+                modes,
+                "--overwrite",
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains(message), "{stderr}");
+        assert_eq!(tree_bytes(&legacy), before, "{message}");
+        assert!(!dataset.exists());
+    }
+}
+
+#[test]
+fn canonical_multiseed_accepted_overwrite_removes_stale_artifacts() {
+    let s = Scratch::new("multi-replace");
+    let dataset = s.0.join("dataset");
+    let legacy = s.0.join("legacy");
+    let seed_dir = legacy.join("seeds/seed_7");
+    fs::create_dir_all(&seed_dir).unwrap();
+    let stale = [legacy.join("poses.sdf"), seed_dir.join("poses.sdf")];
+    let unrelated = legacy.join("notes.txt");
+    for target in stale.iter().chain([&unrelated]) {
+        fs::write(target, "previous").unwrap();
+    }
+    let out = dock(
+        &s.0,
+        &dataset,
+        &["--result-schema", "v1", "--seeds", "7,3", "--overwrite"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The parent pose file is a stale name that multi-seed does not rewrite.
+    assert!(!stale[0].exists());
+    assert_ne!(fs::read(&stale[1]).unwrap(), b"previous");
+    assert_eq!(fs::read(&unrelated).unwrap(), b"previous");
+    assert_eq!(task_statuses(&dataset), ["completed"; 2]);
 }

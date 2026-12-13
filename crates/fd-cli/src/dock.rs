@@ -7526,12 +7526,17 @@ fn run_multiseed_dock(
         })?),
     };
 
-    if cfg.overwrite {
+    let remove_previous_outputs = || -> Result<(), (u8, String)> {
         remove_stale_artifacts(out_dir, &MULTISEED_ARTIFACTS)?;
         for &seed in &seeds {
             let seed_dir = out_dir.join("seeds").join(format!("seed_{seed}"));
             remove_stale_artifacts(&seed_dir, &RUN_ARTIFACTS)?;
         }
+        Ok(())
+    };
+    // Canonical runs keep previous outputs until the atom bound has passed.
+    if cfg.overwrite && !canonical {
+        remove_previous_outputs()?;
     }
 
     let mut prepared_seeds = Vec::with_capacity(seeds.len());
@@ -7550,6 +7555,9 @@ fn run_multiseed_dock(
             Some(base_prepared.ligand_atom_count()),
         )
         .map_err(usage_err)?;
+        if cfg.overwrite {
+            remove_previous_outputs()?;
+        }
     }
     prepared_seeds.push(base_prepared);
     for &seed in &seeds[1..] {

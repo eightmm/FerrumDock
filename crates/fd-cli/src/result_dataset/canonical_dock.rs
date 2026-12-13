@@ -608,6 +608,41 @@ pub(super) fn write_multiseed(
 mod tests {
     use super::*;
 
+    /// Removes only the directory this invocation created, also on panic.
+    struct OwnedScratch(std::path::PathBuf);
+
+    impl OwnedScratch {
+        fn new(tag: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            for _ in 0..64 {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let root = std::env::temp_dir().join(format!(
+                    "fd-canon-{tag}-{}-{nanos}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ));
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                match builder.create(&root) {
+                    Ok(()) => return Self(root),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => panic!("cannot create scratch directory: {e}"),
+                }
+            }
+            panic!("no unused scratch directory name");
+        }
+    }
+
+    impl Drop for OwnedScratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn inputs() -> RequestInputs {
         RequestInputs {
             backend: "cpu".into(),
@@ -667,13 +702,11 @@ mod tests {
 
     #[test]
     fn all_failed_seeds_publish_one_terminal_task_each_without_poses() {
-        let root = std::env::temp_dir().join(format!("fd-canon-multi-fail-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
+        let scratch = OwnedScratch::new("multi-fail");
+        let root = &scratch.0;
         let terminals = [failed(9, Some(0)), failed(2, None), failed(5, Some(7))];
         let first = publish(&root.join("a"), &terminals);
         let second = publish(&root.join("b"), &terminals);
-        fs::remove_dir_all(&root).unwrap();
 
         assert!(first.poses.is_empty());
         let ids: Vec<_> = first
@@ -854,10 +887,8 @@ mod tests {
     #[test]
     fn mixed_completed_empty_and_failed_seeds_keep_order_ranks_and_one_identity_path() {
         let atoms = ligand_atoms();
-        let root =
-            std::env::temp_dir().join(format!("fd-canon-multi-mixed-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
+        let scratch = OwnedScratch::new("multi-mixed");
+        let root = &scratch.0;
         let mixed = [
             SeedTerminal::Run(Box::new(run_record(7, atoms, 2))),
             failed(3, Some(0)),
@@ -869,7 +900,6 @@ mod tests {
         // The same seeds and configuration with every outcome failed.
         let all_failed: Vec<_> = [7, 3, 11, 5, 13].map(|s| failed(s, None)).into();
         let failed_out = publish(&root.join("failed"), &all_failed);
-        fs::remove_dir_all(&root).unwrap();
 
         let t = &mixed_out.tasks;
         let ids: Vec<_> = t.iter().map(|t| t.record.task_id.as_str()).collect();
