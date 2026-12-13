@@ -123,9 +123,22 @@ the pooled ensemble are written as before and are not part of the dataset.
   publishes one zero-work `execution_failed` task per seed in seed order.
   Other setup failures (input parsing, chemistry preparation, output-directory
   checks) happen before any task exists and publish no dataset.
-- Caps are checked before any work or seed-list expansion (including
-  `--num-seeds` and `--seeds`) with checked arithmetic: at most 4096 seeds,
-  32768 poses (`seeds x --num-modes`) and 262144 retained pose atoms.
+- Admission uses checked arithmetic and finishes before search. The 4096-seed
+  cap is checked during argument parsing, before `--num-seeds` or `--seeds`
+  expands into a list. The 32768-pose cap (`seeds x --num-modes`) is checked
+  after expansion and before the molecules are loaded. The 262144 retained pose
+  atom bound needs the ligand atom count, so it is checked after chemistry
+  preparation and before grid construction.
+- With `--overwrite`, a canonical multi-seed request rejected by setup,
+  chemistry preparation or these caps leaves previous outputs in place and
+  creates no dataset. Previous outputs are removed after the atom bound passes,
+  so a later grid-build or search failure does not restore them.
+- Pose eligibility depends on `--refine-direct`. The writer treats a pose not
+  marked feasible as a publication error. With `none`, rows come from grid
+  search candidates and no final geometry check runs. With `rescore`, a pose
+  must also pass box feasibility and `validate_geometry` on its final
+  coordinates. Neither mode qualifies bond lengths, valence or protein-ligand
+  contacts, so publication does not establish physical validity.
 - CUDA multi-seed with `--result-schema v1`, and preview multi-seed, are
   rejected.
 
@@ -305,3 +318,11 @@ python3 -m venv /tmp/fd-parquet-test
 For disconnected builds provision the same locked Cargo cache first, or use
 `cargo vendor --locked` with its generated source-replacement configuration.
 Project release licensing and dependency notice review remain separate gates.
+
+## Search evaluation budget
+
+`--search-evaluation-budget` (CPU Independent MC counted search cap, see
+[WS04](workstreams/04-search-effort-accounting.md)) is rejected together with
+`--parquet-dir`: neither the preview nor the `fd-result-v1` writer yet records
+or identifies the requested budget. Do not combine them until the schema
+carries it.

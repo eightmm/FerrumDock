@@ -45,13 +45,20 @@ feasible, no recluster, no truncation); legacy `minimize` reclusters feasible
 poses (all poses when none is feasible) on post-minimization heavy
 coordinates with the configured RMSD metric.
 
-Strict canonical (`--result-schema v1`, `StrictFeasible`): a pose is eligible
-only if its final box feasibility holds and its final all-atom coordinates
-pass the shared `validate_geometry` (finite, no steric clash). Ineligible
-poses are never selected and there is no all-invalid fallback. Per-pose
-evaluations stay counted. With zero eligible poses the dock caller publishes
-the existing `no_valid_pose` manifest with zero poses and returns the
-`no_valid_pose` error, so no `Completed` manifest or fabricated pose exists.
+Strict canonical eligibility (`StrictFeasible`) applies to the direct rescore
+path, `--result-schema v1` with `--refine-direct rescore`. A pose is eligible
+only if its final heavy atoms satisfy box feasibility and its final all-atom
+coordinates pass the shared `validate_geometry`. That call rejects non-finite
+coordinates and ligand atom pairs without a direct bond that sit closer than
+0.5 Å. Invalid geometry inputs, such as an out-of-range bond index, remain
+hard errors. Ineligible poses are never selected and there is no all-invalid
+fallback. Per-pose evaluations stay counted. With zero eligible poses the dock
+caller publishes the existing `no_valid_pose` manifest with zero poses and
+returns the `no_valid_pose` error, so no `Completed` manifest or fabricated
+pose exists.
+
+The plain v1 path (`--refine-direct none`) builds its pose records from the
+grid search candidates and does not run this final geometry check.
 
 Scope: no new schema, no multi-seed (R3b), no screen/research API wiring, no
 physics/default change.
@@ -61,12 +68,23 @@ strict), tie/-0.0 order and recluster; `dock.rs`
 `strict_canonical_rescore_excludes_rejected_poses_and_never_fabricates`
 covers mixed, all-rejected and legacy replay on 3ptb through the real
 `refine_candidates_direct`; `dock_real_pdb` exercises the CPU modes.
-Limits: no hardware (GPU) run; the all-rejected caller publication reuses the
-existing no-valid-pose path but is not exercised end to end; strict geometry
-checks only finite/clash, not bond-length, valence or protein–ligand
-criteria, and `--result-schema v1` still rejects `minimize`/Ferrum
-refinement, so strict reclustering is unit-tested only; search-time and final
-geometry stay separate; selection is not bit-compared with pre-R3a output.
+`dock.rs` `strict_canonical_no_valid_pose_keeps_search_effort_and_direct_work`
+covers the all-rejected caller publication through
+`finish_nodes_with_refinement_spend`. It checks the `no_valid_pose` manifest
+with no ranked pose, the absent `poses.pdbqt`, the `tasks.parquet` status with
+zero retained poses, and counted work equal to the search evaluations plus the
+direct evaluations. The test drives the real Rust caller with constructed
+search results.
+
+This evidence has limits. It includes no new end-to-end CLI run and no live
+GPU result. Both `dock.rs` tests reject poses through a box exit. The
+no-valid-pose candidate is flagged feasible by search while its final direct
+coordinates leave the box. Clash rejection at this caller has no test here,
+and `ws17_finalization.rs` covers the clash rule of `validate_geometry`.
+Strict geometry has no bond-length, valence or intermolecular (protein–ligand)
+qualification. `--result-schema v1` still rejects `minimize` and Ferrum
+refinement, so strict reclustering is unit-tested only. Search-time and final
+geometry stay separate. Selection is not bit-compared with pre-R3a output.
 
 ## E02: Scientific and integrity acceptance matrix
 
@@ -163,25 +181,37 @@ jobs or activate deferred FerrumScore fitting/bulk data generation.
 `dock --result-schema v1 --parquet-dir NEW_DIR --seeds A,B,…` (CPU, Vina or
 Vinardo, `--refine-direct none|rescore`) publishes one `fd-result-v1` dataset
 with one task and one attempt per declared seed in input order, built from the
-in-memory run records. Success rows carry hard-refined valid coordinates;
-`no_valid_pose` and `execution_failed` seeds carry none. Failed-seed effort is
+in-memory run records. The writer treats a pose not marked feasible as a
+publication error. Only `rescore` adds the final box and geometry check of R3a,
+so `none` rows have no final geometry qualification. `no_valid_pose` and `execution_failed` seeds carry no
+pose rows. Failed-seed effort is
 exact when the failed run reports it complete, otherwise unknown, and no
 execution identity is recorded for it. Every seed's request digest comes from
 the same resolved request inputs (including actual starting receptor/ligand
 conformer identities and verified prepared input digests) plus its seed,
 independent of outcome, and equals the single-seed digest. Single-seed and preview defaults are unchanged.
-Boundaries are enforced at argument parsing, before any allocation or work:
-the 4096-seed cap applies to `--num-seeds` and `--seeds` before expansion, and
-the scope requires `--search-strategy mc` without `--refine-top-k`,
-`--restraints-json` or `--precondition`, because the shared request digest does
-not carry a refinement selection. A shared CPU grid-build failure after request
-and chemistry admission publishes zero-work `execution_failed` tasks in seed
-order; other setup failures (parse, chemistry preparation, output checks) occur
-before any task exists and publish no dataset, so not every setup failure is
-captured.
+Admission runs in this order, all before search. The 4096-seed cap applies
+during parsing, before `--num-seeds` or `--seeds` expands. The scope check
+(`--search-strategy mc` without `--refine-top-k`, `--restraints-json` or
+`--precondition`, because the shared request digest does not carry a refinement
+selection) also runs during parsing. The pose cap applies after expansion. The
+retained pose atom bound applies after chemistry preparation. A request rejected
+by any of these steps leaves previous `--overwrite` outputs in place and creates
+no dataset. A shared CPU grid-build failure after admission publishes zero-work
+`execution_failed` tasks in seed order. Other setup failures (parse, chemistry
+preparation, output checks) occur before any task exists and publish no dataset,
+so not every setup failure is captured.
 Not covered: CUDA multi-seed, LGA/CSA or other searches, minimize, Ferrum
 refinement, screen, and any schema change. Qualification of large seed counts
 and hardware remains open.
+
+CPU evidence for R3b on Rust 1.85.1 comes from `ws28c_canonical_dock_cli.rs`,
+the `canonical_dock.rs` unit tests, the `strict_canonical` tests and
+`ws28c_canonical_tsv_export.rs`. The CLI tests check per-task `final` scopes and
+rank restart, zero work and absent execution identity after a grid-build
+failure, preserved outputs after atom-bound and box rejection, and stale
+artifact removal after an accepted overwrite. No GPU run is part of this
+evidence.
 
 ## R3c: fresh CPU screen canonical rows (scope)
 
@@ -200,4 +230,4 @@ invented molecule identity (see `docs/result-dataset.md`). Resume/shards, CUDA,
 `none`/minimize/top-k, mixed and non-MC searches are rejected at parsing. Retained
 screen-journal state is untouched; the canonical journal is the next increment. Evidence: `screen_cli`, `ws28c_canonical_dock_cli`, `canonical_dock` and `canonical_screen` canonical tests (mixed completed,
 no_valid_pose, failed preparation and duplicate inputs on 3ptb, determinism,
-coordinate parity with the legacy pose file, task/pose and loaded 16 MiB input-byte caps with rollback, checksum-free same-manifest conformer retention and distinct starting-conformer/provenance request digests, box-bound failed-task digests and early rejection).
+coordinate parity with the legacy pose file, task/pose and loaded 16 MiB input-byte caps with rollback, checksum-free same-manifest conformer retention and distinct starting-conformer/provenance request digests, box-bound failed-task digests and early rejection). Unit tests in `canonical_screen` and `screen` also cover cancelled-task effort accounting and confirm that legacy preview preflight skips JSON box reads.
