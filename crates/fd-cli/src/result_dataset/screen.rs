@@ -1,7 +1,13 @@
 //! Bounded batch collection through the native task publication hook.
 
+pub(crate) use super::canonical_codec::Chunk;
+#[cfg(test)]
+pub(crate) use super::canonical_screen::read_histories;
 use super::canonical_screen::Collector;
-pub(crate) use super::canonical_screen::{json_box_identity, Admitted, RequestedBox, Terminal};
+pub(crate) use super::canonical_screen::{
+    adopt_final, assemble_sealed, json_box_identity, read_task, stage_final, Admitted, Adopted,
+    Expected, RequestedBox, Terminal,
+};
 use super::*;
 use arrow_array::new_null_array;
 use fd_optim::mc_search::CandidatePose;
@@ -75,7 +81,9 @@ impl VerifiedInput {
     }
 }
 
-#[derive(Clone)]
+/// Measured identity and size of one verified prepared input. Equality is over
+/// every field, so a forged digest, frame, byte count or graph count differs.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InputSize {
     prepared: String,
     frame: String,
@@ -113,6 +121,35 @@ impl InputSize {
             identity("fd-preview/prepared", &[manifest, pdbqt]),
             manifest.len().saturating_add(pdbqt.len()),
         )
+    }
+
+    /// Persisted form of the measured size evidence: identity, frame and
+    /// bytes, atoms, bonds, exclusions, subtree members.
+    pub(crate) fn parts(&self) -> (&str, &str, [usize; 5]) {
+        (
+            &self.prepared,
+            &self.frame,
+            [
+                self.bytes,
+                self.atoms,
+                self.bonds,
+                self.exclusions,
+                self.subtree_members,
+            ],
+        )
+    }
+
+    pub(crate) fn from_parts(prepared: String, frame: String, counts: [usize; 5]) -> Self {
+        let [bytes, atoms, bonds, exclusions, subtree_members] = counts;
+        Self {
+            prepared,
+            frame,
+            bytes,
+            atoms,
+            bonds,
+            exclusions,
+            subtree_members,
+        }
     }
 
     /// Digest of the exact prepared files this input was verified from.
@@ -259,6 +296,7 @@ struct Capture {
     preview: Shared,
     task_id: String,
     ordinal: usize,
+    prior: Vec<Option<u64>>,
 }
 
 thread_local! {
@@ -271,6 +309,7 @@ pub(crate) fn with_task<T>(
     preview: &Shared,
     task_id: &str,
     ordinal: usize,
+    prior: &[Option<u64>],
     finish: impl FnOnce() -> T,
 ) -> T {
     struct Reset;
@@ -286,6 +325,7 @@ pub(crate) fn with_task<T>(
             preview: Arc::clone(preview),
             task_id: task_id.to_owned(),
             ordinal,
+            prior: prior.to_vec(),
         }));
     });
     let _reset = Reset;
@@ -350,6 +390,7 @@ pub(super) fn capture_canonical(
             &preview.run_id,
             &active.task_id,
             active.ordinal,
+            &active.prior,
             run,
             profile_tag,
             receptor,
@@ -396,6 +437,68 @@ impl Preview {
 
     pub(crate) fn is_canonical(&self) -> bool {
         self.canonical.is_some()
+    }
+
+    /// Bind a canonical collector to a journal: its run id outlives this
+    /// process and tasks wait only until the journal seals them.
+    pub(crate) fn bind_journal(shared: &Shared, run_id: &str) -> Result<()> {
+        if !canonical::valid_run_id(run_id) {
+            return Err("journal run id is not a valid canonical run id".into());
+        }
+        let mut preview = shared
+            .lock()
+            .map_err(|_| "screen result collector failed")?;
+        let preview = &mut *preview;
+        preview
+            .canonical
+            .as_mut()
+            .ok_or("screen collector is not canonical")?
+            .make_durable();
+        preview.run_id = run_id.to_owned();
+        Ok(())
+    }
+
+    /// Inputs measured at preflight for each task's receptor and ligand path,
+    /// `None` for an input that did not load.
+    pub(crate) fn preflight<'a>(
+        shared: &Shared,
+        pairs: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Vec<(Option<InputSize>, Option<InputSize>)>> {
+        let preview = shared
+            .lock()
+            .map_err(|_| "screen result collector failed")?;
+        let collector = preview
+            .canonical
+            .as_ref()
+            .ok_or("screen collector is not canonical")?;
+        Ok(pairs
+            .map(|(receptor, ligand)| {
+                (
+                    collector.preflight_size(receptor),
+                    collector.preflight_size(ligand),
+                )
+            })
+            .collect())
+    }
+
+    /// Write the single-task dataset of one terminal task into `stage`.
+    pub(crate) fn seal_task(
+        shared: &Shared,
+        stage: &Path,
+        terminal: &Terminal<'_>,
+    ) -> Result<Option<(InputSize, InputSize)>> {
+        let mut preview = shared
+            .lock()
+            .map_err(|_| "screen result collector failed")?;
+        let preview = &mut *preview;
+        if let Some(error) = &preview.capture_error {
+            return Err(error.clone().into());
+        }
+        preview
+            .canonical
+            .as_mut()
+            .ok_or("screen collector is not canonical")?
+            .seal_task(&preview.run_id, stage, terminal)
     }
 
     /// Publish the canonical dataset with one terminal row per manifest task.

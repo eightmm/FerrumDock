@@ -742,6 +742,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
                 .ok_or_else(|| usage_err(format!("{flag} requires positive MiB without overflow"))),
         }
     };
+    let mut sharded = false;
     let (shard_index, shard_count) =
         match (values.get("--shard-index"), values.get("--shard-count")) {
             (None, None) => (0, 1),
@@ -758,6 +759,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
                     )));
                 }
                 resume = true;
+                sharded = true;
                 (index, count)
             }
             _ => {
@@ -776,13 +778,23 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         .cloned()
         .ok_or_else(|| usage_err("screen requires --out-dir DIR"))?;
     let parquet_dir = values.get("--parquet-dir").map(PathBuf::from);
+    // Only the canonical CPU path resumes through the journal; shards stay out.
+    let canonical_requested = values.get("--result-schema").map(String::as_str) == Some("v1");
     if let Some(path) = &parquet_dir {
-        if backend != BackendKind::Cpu || resume {
-            return Err(usage_err(
-                "screen --parquet-dir requires CPU and does not support resume or shards",
-            ));
+        if backend != BackendKind::Cpu || sharded || (resume && !canonical_requested) {
+            return Err(usage_err(if canonical_requested {
+                "screen --parquet-dir requires CPU and does not support shards; resume requires --result-schema v1"
+            } else {
+                "screen --parquet-dir requires CPU and does not support resume or shards; resume requires --result-schema v1"
+            }));
         }
-        result_dataset::check_destination(path, Path::new(&out_dir)).map_err(usage_err)?;
+        if resume {
+            // The journal decides whether an existing dataset is its own commitment.
+            result_dataset::check_destination_separate(path, Path::new(&out_dir))
+                .map_err(usage_err)?;
+        } else {
+            result_dataset::check_destination(path, Path::new(&out_dir)).map_err(usage_err)?;
+        }
     }
     let canonical_results = match values.get("--result-schema").map(String::as_str) {
         None => false,
@@ -1733,7 +1745,7 @@ fn drive_cached(
 }
 
 struct WriteJob {
-    parquet: Option<(parquet::Shared, usize)>,
+    parquet: Option<(parquet::Shared, usize, Vec<Option<u64>>)>,
     attempt: TaskAttempt,
     id: String,
     prepared: PreparedDock,
@@ -1812,7 +1824,9 @@ fn finish_job(job: WriteJob) -> WriteAck {
         )
     };
     let outcome = claim.and_then(|()| match &parquet {
-        Some((preview, ordinal)) => parquet::with_task(preview, &id, *ordinal, finish),
+        Some((preview, ordinal, prior)) => {
+            parquet::with_task(preview, &id, *ordinal, prior, finish)
+        }
         None => finish(),
     });
     let (record, status) = match outcome {
@@ -2797,11 +2811,12 @@ fn drive_loop(
                         .remove(&index)
                         .ok_or_else(|| exec_err("missing prepared payload for output ticket"))?;
                     screen_journal::observe(cfg, &tasks[index], run.total_evaluations())?;
+                    let prior = screen_journal::prior_attempts(cfg, &tasks[index])?;
                     writer.submit(WriteJob {
                         parquet: cfg
                             .parquet_preview
                             .as_ref()
-                            .map(|preview| (Arc::clone(preview), tasks[index].ordinal)),
+                            .map(|preview| (Arc::clone(preview), tasks[index].ordinal, prior)),
                         attempt,
                         id: tasks[index].id.clone(),
                         prepared: entry.prepared,
@@ -4071,7 +4086,7 @@ fn parquet_preflight(
     Ok(result_dataset::screen::Admitted {
         prepared: inputs
             .into_iter()
-            .map(|(path, size)| (path.clone(), size.map(|size| size.digest().to_owned())))
+            .map(|(path, size)| (path.clone(), size))
             .collect(),
         boxes,
     })
@@ -4088,12 +4103,25 @@ fn canonical_terminals<'a>(
     if tasks.len() != records.len() {
         return Err("screen terminal records do not cover the manifest".into());
     }
+    tasks
+        .iter()
+        .zip(records)
+        .map(|(task, record)| canonical_terminal(cfg, task, record, Vec::new()))
+        .collect()
+}
+
+/// Terminal facts of one task for the canonical writer.
+fn canonical_terminal<'a>(
+    cfg: &ScreenArgs,
+    task: &'a TaskDef,
+    record: &'a TaskRecord,
+    prior_attempts: Vec<Option<u64>>,
+) -> Result<result_dataset::screen::Terminal<'a>, Box<dyn std::error::Error>> {
     let budget = |value: BudgetValue| match value {
         BudgetValue::Auto => "auto".to_owned(),
         BudgetValue::Explicit(n) => n.to_string(),
     };
-    let mut terminals = Vec::with_capacity(tasks.len());
-    for (task, record) in tasks.iter().zip(records) {
+    {
         if task.id != record.id {
             return Err("screen terminal record does not match its manifest task".into());
         }
@@ -4117,7 +4145,7 @@ fn canonical_terminals<'a>(
         ] {
             policy.insert(key.to_owned(), value);
         }
-        terminals.push(result_dataset::screen::Terminal {
+        Ok(result_dataset::screen::Terminal {
             id: &task.id,
             ordinal: task.ordinal,
             completed: record.status == "completed",
@@ -4126,6 +4154,7 @@ fn canonical_terminals<'a>(
             search_evaluations: record.total_evaluations,
             direct_evaluations: record.direct_refine_evaluations,
             evaluations_complete: record.evaluations_complete,
+            prior_attempts,
             receptor_path: &dock.receptor_path,
             ligand_path: &dock.ligand_path,
             requested_box: match &dock.box_spec {
@@ -4139,9 +4168,8 @@ fn canonical_terminals<'a>(
             seed: dock.seed,
             requested_modes: dock.num_modes,
             policy,
-        });
+        })
     }
-    Ok(terminals)
 }
 
 fn publish_parquet(
@@ -4256,9 +4284,34 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             .iter()
             .map(|task| (task.ordinal, task.id.as_str()))
             .collect();
+        if let Some(path) = cfg.parquet_dir.as_deref().filter(|_| cfg.canonical_results) {
+            // A new journal never adopts an existing dataset: refuse before
+            // creating any output. A root without a journal log (even with a
+            // private directory left by an interrupted header) starts a new
+            // journal; an existing journal decides below.
+            if !journal::has_journal_log(&out_dir).map_err(exec_err)? {
+                result_dataset::check_destination(path, &out_dir).map_err(usage_err)?;
+            }
+        }
         let journal = journal::Journal::open(&out_dir, &plan, &expected).map_err(exec_err)?;
-        if let Some(failed) = journal.recover_batch().map_err(exec_err)? {
+        if let Some(preview) = &cfg.parquet_preview {
+            if journal.is_canonical() {
+                parquet::Preview::bind_journal(preview, journal.run_id()).map_err(|e| {
+                    exec_err(format!("cannot bind the canonical result collector ({e})"))
+                })?;
+            }
+        }
+        if let Some(failed) = screen_journal::recover(&cfg, &journal, &tasks).map_err(exec_err)? {
             return recovered_result(failed, tasks.len());
+        }
+        if let Some(path) = cfg
+            .parquet_dir
+            .as_deref()
+            .filter(|_| journal.is_canonical())
+        {
+            // Not yet finalized: a dataset already at the destination has no
+            // durable commitment and is never adopted or replaced.
+            result_dataset::check_destination(path, &out_dir).map_err(usage_err)?;
         }
         let mut pending = Vec::new();
         for task in &tasks {
@@ -4411,7 +4464,24 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
                 journal.batch_binding()
             ),
         );
-        journal.finish(&summary, &batch, failed).map_err(exec_err)?;
+        if journal.is_canonical() {
+            let destination = cfg
+                .parquet_dir
+                .as_deref()
+                .ok_or_else(|| exec_err("canonical journal requires --parquet-dir"))?;
+            let run_id = journal.run_id().to_owned();
+            let preflight = screen_journal::measured_preflight(&cfg, &tasks).map_err(exec_err)?;
+            let digest =
+                screen_journal::stage_dataset(destination, &journal, tasks.len(), &preflight)
+                    .map_err(exec_err)?;
+            journal
+                .finish_with(&summary, &batch, failed, Some(digest), |digest| {
+                    screen_journal::adopt_dataset(destination, &run_id, digest, None)
+                })
+                .map_err(exec_err)?;
+        } else {
+            journal.finish(&summary, &batch, failed).map_err(exec_err)?;
+        }
     } else {
         write_atomic_artifact(&out_dir, "batch_summary.tsv", "tsv", summary.as_bytes())
             .map_err(exec_err)?;
@@ -4425,7 +4495,10 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .filter(|r| r.status == "completed")
         .count();
     let not_completed = outcome.records.len() - completed;
-    if let Some(preview) = cfg.parquet_preview.take() {
+    // A journaled canonical run already published its dataset ahead of the
+    // batch completion marker.
+    let journaled_dataset = cfg.journal.is_some() && cfg.canonical_results;
+    if let Some(preview) = cfg.parquet_preview.take().filter(|_| !journaled_dataset) {
         publish_parquet(preview, &cfg, &tasks, &outcome.records, not_completed == 0)
             .map_err(|error| exec_err(format!(
                 "native screen batch manifest published at {}. Could not complete Parquet dataset publication at {} ({error})",
@@ -4607,6 +4680,805 @@ mod tests {
         let report = fs::read_to_string(output.join("batch_manifest.json")).unwrap();
         assert!(report.contains(r#""verified_tasks_reused": 1"#));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Cells of every canonical row, ignoring the columns derived from the
+    /// run id, so two runs of one request compare equal.
+    #[cfg(target_os = "linux")]
+    fn canonical_projection(dataset: &Path) -> Vec<String> {
+        use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use arrow_array::Array;
+        let mut rows = Vec::new();
+        for table in ["molecules", "conformers", "tasks", "poses"] {
+            let file =
+                fs::File::open(dataset.join(format!("chunks/000000/{table}.parquet"))).unwrap();
+            for batch in ParquetRecordBatchReaderBuilder::try_new(file)
+                .unwrap()
+                .build()
+                .unwrap()
+            {
+                let batch = batch.unwrap();
+                for row in 0..batch.num_rows() {
+                    let cells: Vec<_> = batch
+                        .schema()
+                        .fields()
+                        .iter()
+                        .zip(batch.columns())
+                        .filter(|(field, _)| {
+                            !matches!(
+                                field.name().as_str(),
+                                "run_id" | "pose_id" | "parent_pose_id" | "evaluations"
+                            )
+                        })
+                        .map(|(field, column)| {
+                            format!("{}={:?}", field.name(), column.slice(row, 1))
+                        })
+                        .collect();
+                    rows.push(format!("{table}:{}", cells.join("|")));
+                }
+            }
+        }
+        rows
+    }
+
+    /// Effort of each attempt of `id` as the journal recorded it: known only
+    /// when both the search and refinement counters were complete.
+    #[cfg(target_os = "linux")]
+    fn journal_attempt_spent(ledger: &str, id: &str) -> Vec<Option<u64>> {
+        fn number(line: &str, key: &str) -> u64 {
+            let at = line.find(key).unwrap() + key.len();
+            line[at..]
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        }
+        let mut attempts: Vec<Option<u64>> = Vec::new();
+        for line in ledger
+            .lines()
+            .filter(|l| l.contains(&format!(r#""task_id":"{id}""#)) && l.contains(r#""kind":""#))
+        {
+            let attempt = number(line, r#""attempt":"#) as usize;
+            if line.contains(r#""kind":"intent""#) {
+                attempts.push(None);
+            } else if line.contains(r#""work":{"#) {
+                let done = line.contains(r#""search_complete":true"#)
+                    && line.contains(r#""refinement_complete":true"#);
+                attempts[attempt - 1] = done.then(|| {
+                    number(line, r#""search_evaluations":"#)
+                        + number(line, r#""refinement_evaluations":"#)
+                });
+            }
+        }
+        attempts
+    }
+
+    #[cfg(target_os = "linux")]
+    fn canonical_resume_args(dir: &Path, name: &str) -> Vec<String> {
+        let fixture = format!(
+            "{}/../../fixtures/pdb_complexes/3ptb",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let manifest = dir.join("request.json");
+        if !manifest.exists() {
+            let tiny = format!(
+                r#"{{"task_id":"tiny","receptor":"{fixture}/receptor.fdmol","ligand":"{fixture}/ligand.fdmol","box":{{"center":[-1.8555,14.366,16.748],"size":[0.5,0.5,0.5]}}}}"#
+            );
+            let missing = format!(
+                r#"{{"task_id":"missing","receptor":"{fixture}/absent.fdmol","ligand":"{fixture}/ligand.fdmol","box_json":"{fixture}/box.json"}}"#
+            );
+            let good = |id: &str, seed: u32| {
+                format!(
+                    r#"{{"task_id":"{id}","seed":{seed},"receptor":"{fixture}/receptor.fdmol","ligand":"{fixture}/ligand.fdmol","box_json":"{fixture}/box.json"}}"#
+                )
+            };
+            fs::write(
+                &manifest,
+                format!(
+                    "[{},{tiny},{missing},{}]",
+                    good("good-1", 3),
+                    good("good-2", 9)
+                ),
+            )
+            .unwrap();
+        }
+        [
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--out-dir",
+            dir.join(format!("{name}-out")).to_str().unwrap(),
+            "--parquet-dir",
+            dir.join(format!("{name}-ds")).to_str().unwrap(),
+            "--result-schema",
+            "v1",
+            "--refine-direct",
+            "rescore",
+            "--resume",
+            "--exhaustiveness",
+            "2",
+            "--mc-steps",
+            "2",
+            "--local-evals",
+            "48",
+            "--num-modes",
+            "2",
+            "--spacing",
+            "1",
+            "--cpu-threads",
+            "1",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    /// Entry of the interrupted process: runs the screen until the journal
+    /// boundary named by the environment exits it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonical_resume_child() {
+        if let Some(args) = std::env::var_os("FD_TEST_SCREEN_ARGS") {
+            let args: Vec<String> = args
+                .to_str()
+                .unwrap()
+                .split('\n')
+                .map(str::to_owned)
+                .collect();
+            let _ = run(&args);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct OwnedResumeScratch(PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl OwnedResumeScratch {
+        fn new(tag: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let pid = std::process::id();
+            Self::create_in(&std::env::temp_dir(), |_| {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                format!("fd-screen-canonical-{tag}-{pid}-{nanos}-{seq}")
+            })
+        }
+
+        fn create_in(base: &Path, mut next_name: impl FnMut(u32) -> String) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            for attempt in 0..64 {
+                let path = base.join(next_name(attempt));
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("cannot create scratch directory ({e})"),
+                }
+            }
+            panic!("no unused scratch directory name");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for OwnedResumeScratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_receipt_counts(
+        out: &Path,
+        dataset: &Path,
+        expected_total: usize,
+        expected_not_completed: usize,
+        context: &str,
+    ) {
+        let summary = fs::read_to_string(out.join("batch_summary.tsv")).unwrap();
+        let mut summary_lines = summary.lines();
+        let header = summary_lines.next().unwrap();
+        assert!(
+            header.starts_with("task_id\tstatus\t"),
+            "{context}: {header}"
+        );
+        let mut summary_total = 0usize;
+        let mut summary_not_completed = 0usize;
+        for row in summary_lines {
+            let mut cols = row.split('\t');
+            let _id = cols.next().unwrap();
+            let status = cols.next().unwrap();
+            summary_total += 1;
+            if status != "completed" {
+                summary_not_completed += 1;
+            }
+        }
+        assert_eq!(
+            (summary_total, summary_not_completed),
+            (expected_total, expected_not_completed),
+            "{context}: batch_summary.tsv"
+        );
+
+        let batch_raw = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
+        let batch_obj = journal::Object::from_json(parse_json(&batch_raw).unwrap()).unwrap();
+        let accounting =
+            journal::Object::from_json(batch_obj.get("accounting").unwrap().clone()).unwrap();
+        let manifest_total = accounting.usize("tasks_total").unwrap();
+        let manifest_completed = accounting.usize("completed").unwrap();
+        let manifest_failed = accounting.usize("failed").unwrap();
+        let manifest_cancelled = accounting.usize("cancelled").unwrap();
+        assert_eq!(
+            manifest_completed + manifest_failed + manifest_cancelled,
+            manifest_total,
+            "{context}: batch_manifest.json accounting"
+        );
+        assert_eq!(
+            (manifest_total, manifest_failed + manifest_cancelled),
+            (expected_total, expected_not_completed),
+            "{context}: batch_manifest.json"
+        );
+
+        let journal_raw = fs::read_to_string(out.join("journal.jsonl")).unwrap();
+        let mut sealed_not_completed = BTreeMap::new();
+        let mut committed_not_completed = 0usize;
+        let mut committed_total = 0usize;
+        let mut finalized_failed = None;
+        for line in journal_raw.lines() {
+            let obj = journal::Object::from_json(parse_json(line).unwrap()).unwrap();
+            let event = journal::Object::from_json(obj.get("event").unwrap().clone()).unwrap();
+            match event.string("kind").unwrap() {
+                "sealed" => {
+                    let ord = event.usize("ordinal").unwrap();
+                    let att = event.usize("attempt").unwrap();
+                    let rec =
+                        journal::Object::from_json(event.get("record").unwrap().clone()).unwrap();
+                    sealed_not_completed
+                        .insert((ord, att), rec.string("status").unwrap() != "completed");
+                }
+                "committed" => {
+                    let ord = event.usize("ordinal").unwrap();
+                    let att = event.usize("attempt").unwrap();
+                    committed_total += 1;
+                    if *sealed_not_completed
+                        .get(&(ord, att))
+                        .expect("committed seal")
+                    {
+                        committed_not_completed += 1;
+                    }
+                }
+                "finalized" => {
+                    finalized_failed = Some(event.usize("failed").unwrap());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            (committed_total, committed_not_completed, finalized_failed),
+            (
+                expected_total,
+                expected_not_completed,
+                Some(expected_not_completed)
+            ),
+            "{context}: journal.jsonl"
+        );
+
+        let histories = parquet::read_histories(dataset);
+        let ds_not_completed = histories.iter().filter(|h| h.status != "Completed").count();
+        assert_eq!(
+            (histories.len(), ds_not_completed),
+            (expected_total, expected_not_completed),
+            "{context}: canonical dataset"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonical_resume_survives_exit_at_every_journal_boundary() {
+        let _guard = journal::JOURNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch = OwnedResumeScratch::new("boundaries");
+        let dir = &scratch.0;
+        let existing = dir.join("collide");
+        fs::create_dir(&existing).unwrap();
+        let sentinel = existing.join("keep.txt");
+        fs::write(&sentinel, b"intact").unwrap();
+        let owned_inner = {
+            let inner = OwnedResumeScratch::create_in(dir, |attempt| {
+                if attempt == 0 {
+                    "collide".to_owned()
+                } else {
+                    format!("fresh-{attempt}")
+                }
+            });
+            assert_eq!(inner.0, dir.join("fresh-1"));
+            inner.0.clone()
+        };
+        assert!(!owned_inner.exists());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"intact");
+        fs::remove_file(&sentinel).unwrap();
+        fs::remove_dir(&existing).unwrap();
+
+        let reference = canonical_resume_args(dir, "reference");
+        let failed = run(&reference).unwrap_err();
+        let baseline = parquet::read_histories(&dir.join("reference-ds"));
+        let expected_total = baseline.len();
+        let expected_not_completed = baseline.iter().filter(|t| t.status != "Completed").count();
+        assert_eq!((expected_total, expected_not_completed), (4, 2));
+        let expected_err = format!(
+            "{expected_not_completed} of {expected_total} tasks did not complete; see batch_summary.tsv"
+        );
+        assert_eq!(failed, (1, expected_err.clone()));
+        assert_receipt_counts(
+            &dir.join("reference-out"),
+            &dir.join("reference-ds"),
+            expected_total,
+            expected_not_completed,
+            "reference",
+        );
+        let expected = canonical_projection(&dir.join("reference-ds"));
+        assert!(!expected.is_empty());
+        let events = fs::read_to_string(dir.join("reference-out/journal.jsonl")).unwrap();
+        assert_eq!(events.matches(r#""kind":"committed""#).count(), 4);
+
+        // Journal-wide windows before the first task result are covered by the
+        // journal's own boundary test; these are the windows that involve a
+        // sealed canonical record, the final dataset or the batch marker.
+        let points = [
+            "after_observed",
+            "before_seal",
+            "after_seal",
+            "after_task_publication",
+            "before_finalized",
+            "after_finalized",
+            "after_dataset",
+            "after_manifest",
+        ];
+        for point in points {
+            let args = canonical_resume_args(dir, point);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "screen::tests::canonical_resume_child",
+                    "--nocapture",
+                ])
+                .env("FD_TEST_SCREEN_ARGS", args.join("\n"))
+                .env("FD_TEST_SCREEN_JOURNAL_CRASH", point)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(91), "{point}: {output:?}");
+            let out = dir.join(format!("{point}-out"));
+            let dataset = dir.join(format!("{point}-ds"));
+            // The batch completion marker never precedes a finished dataset.
+            if out.join("batch_manifest.json").exists() {
+                assert!(dataset.join("manifest.json").exists(), "{point}");
+            }
+            if matches!(point, "before_finalized" | "after_finalized") {
+                assert!(!dataset.exists(), "{point}: published before commitment");
+                // The staged copy survives the crash and is reused or replaced.
+                assert!(
+                    fs::read_dir(dir).unwrap().any(|entry| entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".fd-stage-")),
+                    "{point}: no staged dataset"
+                );
+            }
+            let prefix = fs::read(out.join("journal.jsonl")).unwrap_or_default();
+            let failed = run(&args).unwrap_err();
+            assert_eq!(failed, (1, expected_err.clone()), "{point}");
+            assert_receipt_counts(
+                &out,
+                &dataset,
+                expected_total,
+                expected_not_completed,
+                point,
+            );
+            let ledger = fs::read(out.join("journal.jsonl")).unwrap();
+            assert!(ledger.starts_with(&prefix), "{point}");
+            let events = String::from_utf8(ledger).unwrap();
+            // One terminal per task, whatever was interrupted.
+            for id in ["good-1", "tiny", "missing", "good-2"] {
+                let committed = r#""kind":"committed","ordinal":"#;
+                let count = events
+                    .lines()
+                    .filter(|line| {
+                        line.contains(committed) && line.contains(&format!(r#""task_id":"{id}""#))
+                    })
+                    .count();
+                assert_eq!(count, 1, "{point}: {id}");
+            }
+            let actual = canonical_projection(&dataset);
+            assert_eq!(actual.len(), expected.len(), "{point}");
+            // Attempt history and work legitimately differ for a task whose
+            // earlier attempt was interrupted; they are checked below.
+            let history = |cell: &&str| {
+                !["work_evaluations=", "attempts=", "attempt_id="]
+                    .iter()
+                    .any(|name| cell.starts_with(name))
+            };
+            for (left, right) in actual.iter().zip(&expected) {
+                for (a, b) in left
+                    .split('|')
+                    .filter(history)
+                    .zip(right.split('|').filter(history))
+                {
+                    assert_eq!(a, b, "{point}");
+                }
+            }
+            let resumed = parquet::read_histories(&dataset);
+            let baseline = parquet::read_histories(&dir.join("reference-ds"));
+            let ledger = fs::read_to_string(out.join("journal.jsonl")).unwrap();
+            let mut interrupted = 0;
+            for (got, want) in resumed.iter().zip(&baseline) {
+                assert_eq!((&got.task_id, &got.status), (&want.task_id, &want.status));
+                let journal = journal_attempt_spent(&ledger, &got.task_id);
+                // A preparation rejection records no attempt for the journal's
+                // last one; every other task records one per journal attempt.
+                let recorded = journal.len() - usize::from(got.status == "Rejected");
+                assert_eq!(got.attempts.len(), recorded, "{point}: {got:?}");
+                for (i, (id, ordinal, status, spent)) in got.attempts.iter().enumerate() {
+                    assert_eq!(id, &format!("{}#attempt-{i}", got.task_id), "{point}");
+                    assert_eq!(*ordinal, i as u64, "{point}");
+                    if i + 1 < journal.len() {
+                        assert_eq!(status, "Failed", "{point}");
+                        assert_eq!(*spent, journal[i], "{point}: {got:?}");
+                    }
+                }
+                // Task effort is the checked sum, unknown if any part is.
+                let sum = got
+                    .attempts
+                    .iter()
+                    .try_fold(0u64, |sum, a| a.3.and_then(|n| sum.checked_add(n)));
+                if !got.attempts.is_empty() {
+                    assert_eq!(got.work, sum, "{point}: {got:?}");
+                }
+                // Poses belong to the final attempt of their task.
+                let last = format!("{}#attempt-{}", got.task_id, journal.len() - 1);
+                assert!(got.poses.iter().all(|(_, attempt)| *attempt == last));
+                assert_eq!(got.poses.len(), want.poses.len(), "{point}");
+                if journal.len() > 1 {
+                    interrupted += 1;
+                    if got.status == "Completed" {
+                        // The same seed repeats the same final work.
+                        assert_eq!(
+                            got.attempts.last().map(|a| a.3),
+                            want.attempts.last().map(|a| a.3),
+                            "{point}"
+                        );
+                    }
+                }
+            }
+            // Tasks in flight at the crash resume as a later attempt; tasks
+            // committed before it are never re-run.
+            let in_flight = !matches!(
+                point,
+                "before_finalized" | "after_finalized" | "after_dataset" | "after_manifest"
+            );
+            assert_eq!(interrupted > 0, in_flight, "{point}");
+            if matches!(point, "after_observed" | "before_seal") {
+                // Observed search work without refinement is unknown, not zero.
+                for task in resumed.iter().filter(|t| t.attempts.len() > 1) {
+                    assert_eq!(task.attempts[0].3, None, "{point}");
+                    assert_eq!(task.work, None, "{point}");
+                }
+            }
+            assert!(out.join("batch_manifest.json").exists(), "{point}");
+            let stale: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".fd-stage-"))
+                .collect();
+            assert!(stale.is_empty(), "{point}: {stale:?}");
+        }
+        // A lone completed task sealed but not committed: the interrupted
+        // attempt is fully observed, so its effort is known and repeats.
+        let single = dir.join("single.json");
+        let request = fs::read_to_string(dir.join("request.json")).unwrap();
+        let first = &request[1..request.find(r#"},{"task_id":"tiny""#).unwrap() + 1];
+        fs::write(&single, format!("[{first}]")).unwrap();
+        let mut args = canonical_resume_args(dir, "known");
+        let at = args.iter().position(|a| a == "--manifest").unwrap() + 1;
+        args[at] = single.to_str().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "screen::tests::canonical_resume_child",
+                "--nocapture",
+            ])
+            .env("FD_TEST_SCREEN_ARGS", args.join("\n"))
+            .env("FD_TEST_SCREEN_JOURNAL_CRASH", "after_task_publication")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(91), "{output:?}");
+        run(&args).unwrap();
+        let known = &parquet::read_histories(&dir.join("known-ds"))[0];
+        assert_eq!(known.attempts.len(), 2, "{known:?}");
+        let (_, _, status, spent) = &known.attempts[0];
+        assert_eq!((status.as_str(), spent.is_some()), ("Failed", true));
+        assert_eq!(known.attempts[1].3, *spent, "{known:?}");
+        assert_eq!(known.work, spent.map(|n| 2 * n));
+        assert!(known
+            .poses
+            .iter()
+            .all(|(_, a)| a == &format!("{}#attempt-1", known.task_id)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonical_resume_without_journal_log_refuses_existing_dataset_before_any_output() {
+        let _guard = journal::JOURNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch = OwnedResumeScratch::new("headerless");
+        let dir = &scratch.0;
+        let out = dir.join("headerless-out");
+        let dataset = dir.join("headerless-ds");
+        // An interrupted header publication leaves only the private directory.
+        let private = out.join(".screen-journal");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("header-stale"), b"partial").unwrap();
+        fs::create_dir(&dataset).unwrap();
+        fs::write(dataset.join("keep.txt"), b"prior").unwrap();
+        let names = |path: &Path| {
+            let mut names: Vec<String> = fs::read_dir(path)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let args = canonical_resume_args(dir, "headerless");
+        let (code, message) = run(&args).unwrap_err();
+        assert_eq!(code, 2, "{message}");
+        assert!(
+            message.contains("--parquet-dir must name a new directory"),
+            "{message}"
+        );
+        assert_eq!(names(&out), [".screen-journal"]);
+        assert_eq!(names(&private), ["header-stale"]);
+        assert_eq!(fs::read(private.join("header-stale")).unwrap(), b"partial");
+        assert_eq!(names(&dataset), ["keep.txt"]);
+        assert_eq!(fs::read(dataset.join("keep.txt")).unwrap(), b"prior");
+
+        // The same root with an unused destination starts a new journal.
+        let mut args = args;
+        let at = args.iter().position(|a| a == "--parquet-dir").unwrap() + 1;
+        let fresh = dir.join("headerless-fresh-ds");
+        args[at] = fresh.to_str().unwrap().to_owned();
+        let (code, message) = run(&args).unwrap_err();
+        assert_eq!(code, 1, "{message}");
+        assert!(out.join("journal.jsonl").is_file());
+        assert!(fresh.join("manifest.json").is_file());
+        assert_eq!(parquet::read_histories(&fresh).len(), 4);
+        assert_eq!(fs::read(dataset.join("keep.txt")).unwrap(), b"prior");
+        assert_eq!(names(&dataset), ["keep.txt"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonical_resume_rejects_inconsistent_staged_terminal_before_journal_commit() {
+        use crate::dock::{DockGrid, EnsemblePoses, PreparedDock, RefinementSpend, TotalClock};
+
+        let _guard = journal::JOURNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch = OwnedResumeScratch::new("precommit-seal");
+        let dir = &scratch.0;
+        let fixture = format!(
+            "{}/../../fixtures/pdb_complexes/3ptb",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let manifest_path = dir.join("two.json");
+        let entry = |id: &str, seed: u32| {
+            format!(
+                r#"{{"task_id":"{id}","seed":{seed},"receptor":"{fixture}/receptor.fdmol","ligand":"{fixture}/ligand.fdmol","box_json":"{fixture}/box.json"}}"#
+            )
+        };
+        let manifest_text = format!("[{},{}]", entry("t0", 3), entry("t1", 9));
+        fs::write(&manifest_path, &manifest_text).unwrap();
+
+        let out_dir = dir.join("out");
+        let dataset = dir.join("ds");
+        let cli_args = [
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--parquet-dir",
+            dataset.to_str().unwrap(),
+            "--result-schema",
+            "v1",
+            "--refine-direct",
+            "rescore",
+            "--resume",
+            "--exhaustiveness",
+            "2",
+            "--mc-steps",
+            "2",
+            "--local-evals",
+            "48",
+            "--num-modes",
+            "2",
+            "--spacing",
+            "1",
+            "--cpu-threads",
+            "1",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+
+        {
+            let mut cfg = parse_args(&cli_args).unwrap();
+            let mut tasks = parse_manifest(&manifest_text, dir, &cfg).unwrap();
+            let admitted = parquet_preflight(&tasks, false, true).unwrap();
+            let preview = parquet::Preview::new_canonical(dataset.clone(), admitted).unwrap();
+            let plan = screen_journal::plan(&cfg, &mut tasks).unwrap();
+            let expected: Vec<_> = tasks
+                .iter()
+                .map(|task| (task.ordinal, task.id.as_str()))
+                .collect();
+            let journal = journal::Journal::open(&out_dir, &plan, &expected).unwrap();
+            parquet::Preview::bind_journal(&preview, journal.run_id()).unwrap();
+            cfg.parquet_preview = Some(preview.clone());
+            cfg.journal = Some(std::sync::Arc::new(std::sync::Mutex::new(journal)));
+
+            let stage_and_capture = |cfg: &ScreenArgs,
+                                     base_def: &TaskDef,
+                                     attempt: usize,
+                                     capture_id: &str|
+             -> (TaskDef, TaskRecord) {
+                let mut def = base_def.clone();
+                def.journal_attempt = attempt;
+                let stage = cfg
+                    .journal
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .stage_path(def.ordinal, attempt);
+                def.dock.out_dir = stage.to_string_lossy().into_owned();
+                screen_journal::intent(cfg, &def).unwrap();
+                let prep = PreparedDock::prepare(&def.dock).unwrap();
+                let grid = DockGrid::build_for_dock(&prep, None).unwrap();
+                let search_run = prep.search(&grid, None, grid.charge).unwrap();
+                let search_evals = search_run.total_evaluations();
+                screen_journal::observe(cfg, &def, search_evals).unwrap();
+                let prior = screen_journal::prior_attempts(cfg, &def).unwrap();
+                let mut spend = RefinementSpend::default();
+                let summary = parquet::with_task(&preview, capture_id, def.ordinal, &prior, || {
+                    prep.finish_nodes_with_refinement_spend(
+                        grid.nodes(),
+                        search_run,
+                        "miss",
+                        TotalClock::Phases,
+                        RefineDirectMode::Rescore,
+                        None,
+                        EnsemblePoses::Omit,
+                        &mut spend,
+                    )
+                })
+                .unwrap();
+                let row = TaskRecord {
+                    id: def.id.clone(),
+                    status: "completed",
+                    failure_kind: "",
+                    message: String::new(),
+                    best_score: Some(summary.best_reported_score),
+                    modes_written: summary.modes_written,
+                    total_evaluations: summary.total_evaluations,
+                    evaluations_complete: true,
+                    direct_refine_evaluations: summary.direct_refine_evaluations,
+                    cache: Cache::Miss,
+                    ligand_atoms: Some(prep.ligand_atom_count()),
+                    torsions: Some(prep.torsion_count()),
+                    ligand_bucket: ligand_bucket_name(
+                        prep.ligand_atom_count(),
+                        prep.torsion_count(),
+                    ),
+                    prepare_ms: 1.0,
+                    grid_build_ms: 1.0,
+                    search_ms: 1.0,
+                    write_ms: 1.0,
+                    refine_direct_ms: spend.ms,
+                    cuda_timings: None,
+                    total_ms: 4.0 + spend.ms,
+                    attempts: attempt,
+                };
+                (def, row)
+            };
+
+            let (t0_def, t0_row) = stage_and_capture(&cfg, &tasks[0], 1, "t0");
+            screen_journal::commit(&cfg, &t0_def, t0_row, None).unwrap();
+            assert!(out_dir.join("tasks/t0/canonical/manifest.json").exists());
+
+            // Attempt 1 has modes_written disagreeing with the staged canonical pose rows.
+            let (t1_a1, mut bad_modes) = stage_and_capture(&cfg, &tasks[1], 1, "t1");
+            bad_modes.modes_written += 1;
+            let err = screen_journal::commit(&cfg, &t1_a1, bad_modes, None)
+                .err()
+                .expect("inconsistent modes_written must fail before journal commit");
+            assert_eq!(err.0, 1);
+            assert!(
+                err.1
+                    .contains("staged canonical result disagrees with journal terminal"),
+                "{err:?}"
+            );
+
+            // Attempt 2 has incomplete effort accounting disagreeing with the staged attempt row.
+            let (t1_a2, mut bad_spent) = stage_and_capture(&cfg, &tasks[1], 2, "t1");
+            bad_spent.evaluations_complete = false;
+            let err = screen_journal::commit(&cfg, &t1_a2, bad_spent, None)
+                .err()
+                .expect("inconsistent spent work must fail before journal commit");
+            assert_eq!(err.0, 1);
+            assert!(
+                err.1
+                    .contains("staged canonical result disagrees with journal terminal"),
+                "{err:?}"
+            );
+
+            // Attempt 3 captured rows under another task id at the same ordinal.
+            let (t1_a3, honest_row) = stage_and_capture(&cfg, &tasks[1], 3, "t0");
+            let err = screen_journal::commit(&cfg, &t1_a3, honest_row, None)
+                .err()
+                .expect("mismatched captured task_id must fail before journal commit");
+            assert_eq!(err.0, 1);
+            assert!(
+                err.1
+                    .contains("staged canonical result disagrees with journal terminal"),
+                "{err:?}"
+            );
+
+            assert!(!out_dir.join("tasks/t1").exists());
+            let locked = cfg.journal.as_ref().unwrap().lock().unwrap();
+            assert!(locked.terminal(0).is_some());
+            assert!(locked.terminal(1).is_none());
+            let raw = fs::read_to_string(out_dir.join("journal.jsonl")).unwrap();
+            assert_eq!(
+                raw.lines()
+                    .filter(|l| {
+                        l.contains(r#""task_id":"t1""#)
+                            && (l.contains(r#""kind":"sealed""#)
+                                || l.contains(r#""kind":"committed""#))
+                    })
+                    .count(),
+                0
+            );
+        }
+
+        // Resuming recovers committed t0 without rerunning it and completes t1 on attempt 4.
+        run(&cli_args).unwrap();
+        assert_eq!(result_dataset::validate(&dataset).unwrap(), 4);
+        let histories = parquet::read_histories(&dataset);
+        assert_eq!(histories.len(), 2);
+        assert_eq!(histories[0].task_id, "t0");
+        assert_eq!(histories[0].attempts.len(), 1);
+        assert_eq!(histories[0].attempts[0].2, "Succeeded");
+        assert_eq!(histories[1].task_id, "t1");
+        assert_eq!(histories[1].attempts.len(), 4);
+        for retry in 0..3 {
+            assert_eq!(
+                histories[1].attempts[retry],
+                (
+                    format!("t1#attempt-{retry}"),
+                    retry as u64,
+                    "Failed".into(),
+                    None
+                )
+            );
+        }
+        assert_eq!(histories[1].attempts[3].0, "t1#attempt-3");
+        assert_eq!(histories[1].attempts[3].1, 3);
+        assert_eq!(histories[1].attempts[3].2, "Succeeded");
+        assert!(histories[1].attempts[3].3.is_some_and(|n| n > 0));
+        assert_eq!(histories[1].work, None);
+        assert!(histories[1]
+            .poses
+            .iter()
+            .all(|(_, attempt)| attempt == "t1#attempt-3"));
     }
 
     #[test]
