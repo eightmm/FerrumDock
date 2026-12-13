@@ -7350,7 +7350,7 @@ impl DockGrid {
 /// Entry point for `ferrumdock dock`.
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     if args.iter().any(|arg| arg == SEARCH_EVALUATION_BUDGET_FLAG)
-        && (args.iter().any(|arg| arg == "--pocket-set")
+        && (pockets::requested(args)
             || crate::ensemble_dock::requested(args)
             || args
                 .windows(2)
@@ -7381,13 +7381,13 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
                 | candidate_audit::FINAL_BANK_FLAG
         )
     }) {
-        if args.iter().any(|arg| arg == "--pocket-set") || crate::ensemble_dock::requested(args) {
+        if pockets::requested(args) || crate::ensemble_dock::requested(args) {
             return Err(usage_err(format!(
                 "{mode} requires one prepared receptor and ligand"
             )));
         }
     }
-    if args.iter().any(|arg| arg == "--pocket-set") {
+    if pockets::requested(args) {
         return pockets::run(args);
     }
     if crate::ensemble_dock::requested(args) {
