@@ -26,9 +26,13 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::rmsd::{automorphism_rmsd, RmsdError};
-use crate::{minimize_lbfgs, LbfgsOptions, OptimizeError, Termination};
+use crate::{
+    minimize, minimize_lbfgs, BfgsOptions, LbfgsOptions, OptimizeError, Termination,
+    MAX_BFGS_DIMENSION,
+};
 use fd_core::{EvalError, MolecularKinematics, Objective, Pose, Vec3};
 use fd_scoring::bonded;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -951,6 +955,190 @@ pub fn minimize_geometry(
         evaluations: result.evaluations,
         centroid_drift: (centroid(&end) - centroid(start)).norm(),
         coordinates: result.point,
+    })
+}
+
+/// Result of [`minimize_geometry_fixed`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct FixedAtomMinimum {
+    /// All `3 * N` coordinates; fixed atoms are bit-identical to the input.
+    pub coordinates: Vec<f64>,
+    pub energy: f64,
+    /// Term replay at `coordinates`; see `replay_evaluations`.
+    pub terms: ModelTerms,
+    pub termination: Termination,
+    /// Accepted BFGS updates.
+    pub iterations: usize,
+    /// Objective callbacks made by the solver, including rejected trials and
+    /// callbacks that returned an error.
+    pub objective_calls: usize,
+    /// Subset of `objective_calls` that returned an error.
+    pub failed_calls: usize,
+    /// Extra model evaluations for `terms`, not counted in `objective_calls`.
+    pub replay_evaluations: usize,
+    /// Norm of the gradient over the free coordinates only.
+    pub projected_gradient_norm: f64,
+}
+
+/// A failed [`minimize_geometry_fixed`] with the work done before the failure.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FixedMinimizeFailure {
+    pub error: ConformerError,
+    pub objective_calls: usize,
+    pub failed_calls: usize,
+    /// Final term replays attempted before the failure (0 or 1).
+    pub replay_evaluations: usize,
+}
+
+impl fmt::Display for FixedMinimizeFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} (after {} objective calls, {} failed, {} replays)",
+            self.error, self.objective_calls, self.failed_calls, self.replay_evaluations
+        )
+    }
+}
+
+impl std::error::Error for FixedMinimizeFailure {}
+
+/// [`GeometryModel`] restricted to the coordinates of the free atoms. Fixed
+/// atoms stay in the full-model evaluation, so every coupling term is kept;
+/// only their gradient components are dropped.
+struct FixedProjection<'a> {
+    model: &'a GeometryModel,
+    base: Vec<f64>,
+    free: Vec<usize>,
+    calls: Cell<usize>,
+    failed: Cell<usize>,
+}
+
+impl Objective for FixedProjection<'_> {
+    fn dimension(&self) -> usize {
+        3 * self.free.len()
+    }
+
+    fn evaluate(&self, point: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
+        self.calls.set(self.calls.get() + 1);
+        let result = (|| {
+            fd_core::validate_buffers(point, gradient, self.dimension())?;
+            let mut full = self.base.clone();
+            for (slot, &atom) in self.free.iter().enumerate() {
+                full[3 * atom..3 * atom + 3].copy_from_slice(&point[3 * slot..3 * slot + 3]);
+            }
+            let mut parts = ComponentGradients::default();
+            let terms = self.model.evaluate_terms(&full, Some(&mut parts));
+            // The shared solver backtracks on NonFinite/OutOfDomain only. A
+            // singular Armijo trial is a rejected step, not a failed run; the
+            // initial point (call 1) keeps its explicit singular error.
+            let terms = match terms {
+                Err(EvalError::SingularGeometry(_)) if self.calls.get() > 1 => {
+                    return Err(EvalError::OutOfDomain("singular trial geometry"));
+                }
+                other => other?,
+            };
+            let total = parts.total();
+            for (slot, &atom) in self.free.iter().enumerate() {
+                gradient[3 * slot..3 * slot + 3].copy_from_slice(&total[3 * atom..3 * atom + 3]);
+            }
+            Ok(terms.total())
+        })();
+        if result.is_err() {
+            self.failed.set(self.failed.get() + 1);
+        }
+        result
+    }
+}
+
+/// Relax `start` with the `opt00` BFGS+Armijo reference over the Cartesian
+/// coordinates of every atom not listed in `fixed`. The objective is the full
+/// [`GeometryModel`] (fixed atoms still contribute to every term); only the
+/// free atoms' analytic gradient components are optimized. `fixed` must be
+/// unique, in range and leave at least one atom free; the free coordinates must
+/// fit [`MAX_BFGS_DIMENSION`] (at most 85 free atoms). Fixed coordinates are
+/// returned bit-identical. Unlike [`minimize_geometry`], rigid-body null modes
+/// are not preserved implicitly: fix atoms to remove them if required.
+pub fn minimize_geometry_fixed(
+    model: &GeometryModel,
+    start: &[Vec3],
+    fixed: &[usize],
+    options: &BfgsOptions,
+) -> Result<FixedAtomMinimum, FixedMinimizeFailure> {
+    let early = |error: ConformerError| FixedMinimizeFailure {
+        error,
+        objective_calls: 0,
+        failed_calls: 0,
+        replay_evaluations: 0,
+    };
+    let n = model.atom_count();
+    if start.len() != n {
+        return Err(early(ConformerError::Invalid(
+            "start geometry length differs from the atom count".into(),
+        )));
+    }
+    let mut is_fixed = vec![false; n];
+    for &atom in fixed {
+        if atom >= n {
+            return Err(early(ConformerError::Invalid(format!(
+                "fixed atom {atom} is outside 0..{n}"
+            ))));
+        }
+        if std::mem::replace(&mut is_fixed[atom], true) {
+            return Err(early(ConformerError::Invalid(format!(
+                "fixed atom {atom} is listed more than once"
+            ))));
+        }
+    }
+    let free: Vec<usize> = (0..n).filter(|&i| !is_fixed[i]).collect();
+    if free.is_empty() || 3 * free.len() > MAX_BFGS_DIMENSION {
+        return Err(early(ConformerError::Invalid(format!(
+            "{} free coordinates are outside 1..={MAX_BFGS_DIMENSION}",
+            3 * free.len()
+        ))));
+    }
+    let base: Vec<f64> = start.iter().flat_map(|p| [p.x, p.y, p.z]).collect();
+    if !base.iter().all(|c| c.is_finite()) {
+        return Err(early(ConformerError::NonFinite("start geometry")));
+    }
+    let initial: Vec<f64> = free
+        .iter()
+        .flat_map(|&i| [base[3 * i], base[3 * i + 1], base[3 * i + 2]])
+        .collect();
+    let objective = FixedProjection {
+        model,
+        base,
+        free,
+        calls: Cell::new(0),
+        failed: Cell::new(0),
+    };
+    let fail = |error: ConformerError, replay_evaluations: usize| FixedMinimizeFailure {
+        error,
+        objective_calls: objective.calls.get(),
+        failed_calls: objective.failed.get(),
+        replay_evaluations,
+    };
+    let result = minimize(&objective, &initial, options)
+        .map_err(|e: OptimizeError| fail(ConformerError::Optimize(format!("{e}")), 0))?;
+    let mut coordinates = objective.base.clone();
+    for (slot, &atom) in objective.free.iter().enumerate() {
+        coordinates[3 * atom..3 * atom + 3].copy_from_slice(&result.point[3 * slot..3 * slot + 3]);
+    }
+    let terms = model.evaluate_terms(&coordinates, None).map_err(|e| {
+        fail(
+            ConformerError::Optimize(format!("final term replay: {e}")),
+            1,
+        )
+    })?;
+    Ok(FixedAtomMinimum {
+        coordinates,
+        energy: result.energy,
+        terms,
+        termination: result.termination,
+        iterations: result.iterations,
+        objective_calls: objective.calls.get(),
+        failed_calls: objective.failed.get(),
+        replay_evaluations: 1,
+        projected_gradient_norm: result.gradient_norm,
     })
 }
 
