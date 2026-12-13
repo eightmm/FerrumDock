@@ -1649,9 +1649,13 @@ fn advertised_capabilities_match_dispatch() {
             "CUDA backend build status: implemented={}, reason=\"{}\"",
             capability.implemented, capability.reason
         )));
-    assert!(status
-        .lines()
-        .any(|s| s.contains("historical two-GPU static-shard validation recorded")));
+    assert!(status.lines().any(|s| {
+        s.starts_with("Device list validation and multi-device shard runtime (screen --devices): ")
+            && s.contains("historical two-GPU static-shard validation recorded")
+            && s.contains("hardware not probed")
+    }));
+    assert!(status.lines().any(|s| s.starts_with("Open gaps: ")
+        && s.contains("sustained/dynamic and four-GPU runtime qualification")));
     let s0_dock_row = "dock cuda direct — ferrum-s0 (single-seed host MC with opt00)";
     assert_eq!(
         status
@@ -1715,6 +1719,16 @@ fn advertised_capabilities_match_dispatch() {
     assert!(!help
         .lines()
         .any(|l| l.split_whitespace().take(2).eq(["ferrumdock", "rescore"])));
+    let prose = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for claim in [
+        "Historical two-GPU static-shard validation of screen --devices",
+        "Broader workloads, other GPU types, sustained and dynamic-schedule throughput and four-GPU scaling remain unqualified.",
+        "CR-06 cooperative optimizer check on RTX 4070 Ti SUPER failed and is unresolved.",
+        "Help and status do not probe hardware.",
+    ] {
+        assert!(prose.contains(claim), "{claim}");
+    }
+    assert!(!prose.contains("unverified on physical multi-GPU hardware"));
     assert!(run(2, &["rescore"]).contains("rescore"));
     evidence("status", 0.0, None);
 }

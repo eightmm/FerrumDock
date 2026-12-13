@@ -271,8 +271,13 @@ screen      Dock a manifest of prepared tasks. See ferrumdock screen --help.
 Prepared import requires externally declared chemistry; nothing is perceived.
 inspect-pdbqt reads atom records only and does not infer connectivity or XS types.
 dock and screen use analytic Vina/Vinardo-form pair terms (not upstream spline tables) and
-do not claim full Vina/GNINA parity or measured multi-GPU scaling (multi-device screen is
-unverified on physical multi-GPU hardware). External AI rescoring is out of scope;
+do not claim full Vina/GNINA parity. Historical two-GPU static-shard validation of
+screen --devices was recorded on 2026-12-10. Its limited paired results cover
+one prepared Vina resident-MC workload, with two paired 32-task repeats on one node each of
+2x RTX 5070 Ti and 2x RTX 4070 Ti SUPER. Broader workloads, other GPU types, sustained and
+dynamic-schedule throughput and four-GPU scaling remain unqualified.
+A separate single-GPU CR-06 cooperative optimizer check on RTX 4070 Ti SUPER failed and
+is unresolved. Help and status do not probe hardware. External AI rescoring is out of scope;
 classical direct rescoring and refinement remain available.
 See docs/release-checklist.md for the verified support matrix.
 ";

@@ -1571,6 +1571,27 @@ mod external {
 }
 
 #[test]
+fn help_scopes_historical_two_gpu_evidence() {
+    let output = run(&["--help"]);
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for claim in [
+        "Historical two-GPU static-shard validation of screen --devices was recorded on 2026-12-10",
+        "one prepared Vina resident-MC workload",
+        "two paired 32-task repeats on one node each of 2x RTX 5070 Ti and 2x RTX 4070 Ti SUPER",
+        "Broader workloads, other GPU types, sustained and dynamic-schedule throughput and four-GPU scaling remain unqualified.",
+        "A separate single-GPU CR-06 cooperative optimizer check on RTX 4070 Ti SUPER failed and is unresolved.",
+        "Help and status do not probe hardware.",
+        "do not claim full Vina/GNINA parity",
+    ] {
+        assert!(help.contains(claim), "{claim}");
+    }
+    assert!(!help.contains("unverified on physical multi-GPU hardware"));
+    assert!(!help.contains("measured multi-GPU scaling"));
+}
+
+#[test]
 fn removed_external_rescore_command_is_rejected() {
     let output = run(&["rescore", "--run-dir", "missing"]);
     assert_eq!(output.status.code(), Some(2));
