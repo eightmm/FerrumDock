@@ -25,7 +25,7 @@ Semantics (inherited from `fd-optim` MC):
 
 ## Provenance and identity
 
-When present, the request appears as `config.search_evaluation_budget` and in
+When present, the request appears as `configuration.search_evaluation_budget` and in
 the `config_sha256`/`run_id` canonical string (`|search_eval_budget=N`), so two
 budgets never share an identity. A run that spent the whole pool on initialized
 chains and stopped for that reason records `diagnostics:

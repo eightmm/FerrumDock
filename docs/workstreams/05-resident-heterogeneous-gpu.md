@@ -54,10 +54,39 @@ At main 25590a9f, multi-seed dock and screen already use exact-parity homogeneou
 
 When the whole ticket cannot pack (an ineligible task, or the summed estimate
 exceeds the existing dispatch reservation or the u32 offset ceiling),
-`cuda_batch_groups` keeps one input-order subset of eligible tasks that fits
-both caps as a single ragged launch. It is used only if the planned launch
-count (subset plus remaining homogeneous groups) is lower than the legacy
-homogeneous grouping; otherwise the legacy groups are unchanged. No credit,
-task ID, budget or mapping policy changes. Explicit ragged/resident and
-multi-GPU routes are untouched. Verified by deterministic CPU-only fixture
-tests (mixed, tight, zero cap, tail, no-reduction); no live GPU claim.
+`cuda_batch_groups` selects one input-order subset of eligible tasks that fits
+both caps. It plans that subset as one mixed group only when this lowers the
+group count (the mixed group plus the remaining homogeneous groups) below the
+legacy homogeneous grouping. Otherwise the legacy groups stay unchanged. The
+planner counts groups. Launch and packing counters are measured separately.
+No credit, task ID, budget or mapping policy changes. Explicit ragged/resident
+and multi-GPU routes are untouched. Deterministic CPU-only fixture tests cover
+the mixed, tight, zero cap, tail and no-reduction cases.
+
+### Scoped integration check on GPU 0
+
+This result was supplied for this record and was not rerun by this document
+edit. The check used approved GPU 0 (Blackwell, 188 SM) and Rust 1.85.1
+release builds. The older build was `1459c77e`, merged as `d6f15188`. The newer
+build was `6e362068`, merged as `d6b427c9`.
+
+Both builds ran the same three repository synthetic ligands (`rigid`,
+`one_torsion`, `two_torsion`) against `mini_receptor` with the same cube of
+side 24 centered at the origin. The ligands used seeds 0, 1 and 2 and explicit
+per-task chains 189, 1 and 256 respectively, with one MC step, `local-evals` 8,
+spacing 1 and automatic host MC packing. Each build ran at `max-inflight` 1
+and 3.
+
+Only the newer width-3 run packed tasks. It packed two tasks within the
+three-task ticket, the first and last together, while the middle warp task ran
+solo. It recorded `packed_tasks=2` and `ragged_packed_launches=2`. For each
+ligand the four runs matched exactly on task ID, full config digest, evaluation
+count, `scores.tsv`, `poses.sdf` and `poses.pdbqt`. The evaluation counts were
+2109, 2 and 2441 respectively.
+
+In the negative control, chains 256, 1 and 256 left only one task eligible, so
+nothing packed. Outputs matched across widths and versions within that control.
+
+This is integration evidence for this input on this device. It measures no
+speed and covers no other GPU, benchmark or multi-GPU run. Presets and defaults
+are unchanged.
