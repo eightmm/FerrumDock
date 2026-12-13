@@ -31,6 +31,48 @@ not renumber on filtered export. Unsupported selectors, invalid K and ambiguous
 PDBQT multi-ligand output fail before publish. A small user-facing command
 summary may include counts/skipped failures, not a second canonical result.
 
+### Canonical `fd-result-v1` TSV slice (2026-12-11)
+
+`export DATASET_DIR --out NEW.tsv [--top-k N]` now accepts a canonical
+`fd-result-v1` dataset. The current producer is single-seed
+`dock --parquet-dir NEW_DIR --result-schema v1`, and `dock` rejects
+`--parquet-dir` with multiple seeds. Separately, the exporter accepts a
+validated one-chunk dataset of `dock` tasks and reads the primary rank scope of
+each task. Its multi-task ordering and per-task `--top-k` are covered by
+synthetic chunks in the `canonical_tsv_tests` unit tests. A chunk containing
+any other operation fails explicitly ("not implemented") before publication,
+as do `.sdf` and `.pdbqt` outputs.
+The whole dataset is read and validated through `canonical::read` before any
+row is filtered or written, and publication reuses the existing staged,
+no-clobber hard-link path.
+
+Rows are each task's primary `task_final` rank scope, tasks in
+`logical_ordinal` order and rows in stored rank order, with the original
+`pose_id`, `task_id`, `rank` and `candidate_id`. Poses are grouped by task and
+scope in one pass over the validated rows (no tasks x poses scan). `--top-k`
+selects per task after validation and never renumbers; scores of different
+tasks are never compared or merged into a global ranking. Columns copy the designated stored evaluation
+(`stage`, `scoring_profile`, `profile_version`, `evaluation_mode`, `precision`,
+`score_direction`, `unit`) and its `rank_score`, `reported_score` and
+`search_objective`. Nothing is recomputed. Finite scores use Rust's shortest
+round-trip decimal (signed zero kept); a null score is the literal
+`unavailable`.
+
+The entire canonical dataset is validated before filtering. Separate TSV checks
+then apply to the metadata string cells that are emitted (`pose_id`, `task_id`,
+`rank_scope_id`, `scoring_profile`, `profile_version` and `unit`). Metadata of
+unselected rows does not go through these TSV checks. The export fails if an
+emitted cell contains a control character (including TAB, CR, LF and C1) or a
+U+2028/2029 separator. It also fails if an emitted cell begins, after leading
+whitespace, with `=`, `+`, `-` or `@`, because a spreadsheet may read it as a
+formula. Accepted metadata is written verbatim. These string checks do not apply
+to stored numeric scores, so negative and signed-zero values are valid.
+
+A failed or `no_valid_pose` task has no primary scope and contributes no row
+(no score is invented); a dataset with no ranked task yields the header only. Score components,
+multi-stage evaluations and structure formats remain open for later slices.
+Preview export is unchanged. Tests: `ws28c_canonical_tsv_export.rs`.
+
 ## C02: SDF fidelity and metadata
 
 The SDF writer uses V2000 and requires `AuthoritativeGraph`. It supports up to
