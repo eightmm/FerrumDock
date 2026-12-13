@@ -164,6 +164,41 @@ Use `ferrumdock --help` and command help for the current options. Use
   reference local-solve reserve. The Panel v2 results below predate R2.
   [R2 evaluation protocol](docs/cli-and-artifacts.md#steric-replica-exchange-benchmark)
 
+## Wave 0 checks, 2026-12-13
+
+The coordinating session reported that five revisions from `b64559ef` through
+#281 merged main `29facd4` passed the pinned Rust 1.85.1 CPU commands, the
+Python checks and both single-device commands on an assigned Blackwell GPU.
+CR-06 on RTX 4070 Ti SUPER and a new multi-device run are BLOCKED. The ledger
+lists the revisions, counts and the timing of the Python recheck.
+[Wave 0 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-0-main-evidence-2026-12-13)
+
+## Wave 1 results, 2026-12-13
+
+Eight PRs merged, ending at `1c72538` (#218). The coordinating session reported that each
+candidate and merged revision passed the Wave 0 command list, with CR-06 run on the assigned
+Blackwell GPU only.
+
+- Status and help evidence is corrected (#280), pose geometry references are validated (#272)
+  and CR-06 has more diagnostics (#215).
+- A bounded contact check (#267) and a heavy-atom contact fingerprint (#228) are available as
+  library code.
+- `--search-evaluation-budget` applies to single-pair, single-seed CPU Vina/Vinardo MC `dock`
+  only. It limits search work, counts direct work separately and rejects `--parquet-dir` (#239,
+  [WS04](docs/workstreams/04-search-effort-accounting.md)).
+- Partial automatic ragged packing applies to single-device CUDA `screen` with host-controlled MC
+  and the default local solver. It packs an eligible mixed subset only when the planned group
+  count drops (#235,
+  [WS05](docs/workstreams/05-resident-heterogeneous-gpu.md#mixed-compatible-subset-in-automatic-host-ragged-packing)).
+- Canonical one-chunk `dock` datasets export to TSV (#218).
+
+Gaps remain. The canonical dataset producer is single-seed, and canonical datasets have no
+screen, SDF or PDBQT export. The quota excludes direct refinement work. CR-06 on RTX 4070 Ti
+SUPER and a new multi-GPU run are BLOCKED. No throughput, physical validation or release claim
+follows from these checks. The ledger records holds on #237 until #209 lands, on #217 and on
+#211.
+[Wave 1 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-1-main-evidence-2026-12-13)
+
 ## Measured search and pose recovery
 
 The consolidated results cover optimizer and batch performance, screening

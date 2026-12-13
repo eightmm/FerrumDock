@@ -24,6 +24,7 @@ pub mod ferrum_pose;
 pub mod ferrum_s2;
 pub mod grid;
 pub mod grid_binning;
+pub mod interaction_fingerprint;
 pub mod molecular;
 pub mod oracle;
 pub mod plugin_registry;
