@@ -271,8 +271,13 @@ screen      Dock a manifest of prepared tasks. See ferrumdock screen --help.
 Prepared import requires externally declared chemistry; nothing is perceived.
 inspect-pdbqt reads atom records only and does not infer connectivity or XS types.
 dock and screen use analytic Vina/Vinardo-form pair terms (not upstream spline tables) and
-do not claim full Vina/GNINA parity or measured multi-GPU scaling (multi-device screen is
-unverified on physical multi-GPU hardware). External AI rescoring is out of scope;
+do not claim full Vina/GNINA parity. Historical two-GPU static-shard validation of
+screen --devices was recorded on 2026-12-10. Its limited paired results cover
+one prepared Vina resident-MC workload, with two paired 32-task repeats on one node each of
+2x RTX 5070 Ti and 2x RTX 4070 Ti SUPER. Broader workloads, other GPU types, sustained and
+dynamic-schedule throughput and four-GPU scaling remain unqualified.
+A separate single-GPU CR-06 cooperative optimizer check on RTX 4070 Ti SUPER failed and
+is unresolved. Help and status do not probe hardware. External AI rescoring is out of scope;
 classical direct rescoring and refinement remain available.
 See docs/release-checklist.md for the verified support matrix.
 ";
@@ -537,7 +542,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)");
     println!("CUDA AD4 analytic grids and opt00 grid minimization (minimize --backend cuda --mode grid --scoring ad4): experimental");
     println!(
-        "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; live 2+ GPU execution unverified)"
+        "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; historical two-GPU static-shard validation recorded; hardware not probed)"
     );
     println!(
         "Screen scheduler: bounded prepared-input and output workers with nominal memory budgets"
@@ -559,7 +564,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
     println!("Project license (D-015): {}", env!("CARGO_PKG_LICENSE"));
     println!(
-        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)"
+        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)"
     );
     println!(
         "Analytic pair potential (not upstream spline tables); full Vina/GNINA parity not claimed"
