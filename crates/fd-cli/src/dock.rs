@@ -2031,6 +2031,8 @@ pub(crate) struct SearchOptIns {
     pub(crate) init_sampler: InitSamplerKind,
     pub(crate) precondition: PreconditionKind,
     pub(crate) auto_budget: AutoBudgetPolicy,
+    /// `--search-evaluation-budget`: counted CPU Independent MC search cap.
+    pub(crate) search_evaluation_budget: Option<usize>,
 }
 
 impl SearchOptIns {
@@ -2042,6 +2044,7 @@ impl SearchOptIns {
             restraints_sha256: self.restraints.as_ref().map(|r| r.sha256.clone()),
             init_sampler: self.init_sampler.as_str().to_owned(),
             precondition: self.precondition.as_str().to_owned(),
+            search_evaluation_budget: self.search_evaluation_budget,
         }
     }
 }
@@ -3950,6 +3953,7 @@ impl PreparedDock {
             cfg.num_modes,
         );
         search_cfg.rmsd_metric = rmsd_info.metric.clone();
+        search_cfg.max_total_evaluations = cfg.opt_ins.search_evaluation_budget;
         configure_local_opt(&mut search_cfg, cfg.optimizer, resolved_local_evals);
         if cfg.opt_ins.resident_lga {
             resident_lga::validate_layout(
@@ -6590,7 +6594,9 @@ impl PreparedDock {
                     pose_records,
                     pose_refinements,
                     vec![art_pdbqt, art_sdf, art_tsv],
-                    None,
+                    (cfg.opt_ins.search_evaluation_budget.is_some()
+                        && search.stop_reason == SearchStopReason::EvaluationBudgetExhausted)
+                        .then(|| "search evaluation budget exhausted".to_owned()),
                 );
                 self.publish_manifest(out_dir, &manifest, &search.candidates)?;
                 Ok::<_, (u8, String)>(manifest)
@@ -7186,6 +7192,17 @@ impl DockGrid {
 
 /// Entry point for `ferrumdock dock`.
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
+    if args.iter().any(|arg| arg == SEARCH_EVALUATION_BUDGET_FLAG)
+        && (args.iter().any(|arg| arg == "--pocket-set")
+            || crate::ensemble_dock::requested(args)
+            || args
+                .windows(2)
+                .any(|w| w[0] == "--scoring" && matches!(w[1].as_str(), "ferrum-s0" | "ad4")))
+    {
+        return Err(usage_err(format!(
+            "{SEARCH_EVALUATION_BUDGET_FLAG} supports only single-pair Vina or Vinardo dock"
+        )));
+    }
     if args
         .windows(2)
         .any(|w| w[0] == "--scoring" && w[1] == "ferrum-s0")
@@ -7302,6 +7319,9 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     println!("budget_policy = {}", cfg.budget_policy());
     println!("mc_steps = {}", prepared.resolved_mc_steps());
     println!("local_evals = {}", prepared.resolved_local_evals());
+    if let Some(budget) = cfg.opt_ins.search_evaluation_budget {
+        println!("search_evaluation_budget = {budget}");
+    }
     if cfg.backend == BackendKind::Cpu {
         println!("cpu_threads = {}", cfg.cpu_budget.threads);
     }
@@ -7974,6 +7994,7 @@ fn parse_search_opt_ins(
         init_sampler,
         precondition,
         auto_budget: AutoBudgetPolicy::DofScaledV1,
+        search_evaluation_budget: None,
     })
 }
 
@@ -7983,6 +8004,8 @@ type ParsedDockArgs = (
     RefineDirectMode,
     Option<RefinementSelection>,
 );
+
+pub(crate) const SEARCH_EVALUATION_BUDGET_FLAG: &str = "--search-evaluation-budget";
 
 pub(crate) const REMOVED_DOCK_OPTIONS: &[(&str, &str)] =
     &[("--cpu", "--cpu-threads"), ("--out", "--out-dir")];
@@ -8022,6 +8045,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--device-ordinal",
         "--spacing",
         "--policy-preset",
+        SEARCH_EVALUATION_BUDGET_FLAG,
     ];
     let switches = [
         candidate_audit::FLAG,
@@ -8415,6 +8439,26 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         },
     )?;
     let num_modes = parse_pos_usize(values.get("--num-modes"), "--num-modes", DEFAULT_NUM_MODES)?;
+    opt_ins.search_evaluation_budget = parse_search_evaluation_budget(
+        values.get(SEARCH_EVALUATION_BUDGET_FLAG),
+        exhaustiveness,
+        &SearchEvaluationBudgetContext {
+            backend,
+            search_strategy,
+            seeds: seeds.len(),
+            resident: resident_mc || resident_csa || resident_lga,
+            policy_preset: policy_preset.is_some(),
+            canonical_output: opt_ins.parquet_dir.is_some(),
+            mixed_profile: opt_ins.ferrum_refine.is_some(),
+            restraints: opt_ins.restraints.is_some(),
+            init_sampler,
+            precondition: opt_ins.precondition,
+            device_diversity: opt_ins.device_diversity,
+            candidate_tracing: opt_ins.audit_resident_candidates
+                || opt_ins.audit_every_step
+                || opt_ins.admit_final_current,
+        },
+    )?;
     let mc_steps =
         BudgetValue::parse_cli(values.get("--mc-steps"), "--mc-steps", BudgetValue::Auto)?;
     let local_evals = BudgetValue::parse_cli(
@@ -8524,6 +8568,67 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         refine_direct,
         refine_selection,
     ))
+}
+
+struct SearchEvaluationBudgetContext {
+    backend: BackendKind,
+    search_strategy: SearchStrategyKind,
+    seeds: usize,
+    resident: bool,
+    policy_preset: bool,
+    canonical_output: bool,
+    mixed_profile: bool,
+    restraints: bool,
+    init_sampler: InitSamplerKind,
+    precondition: PreconditionKind,
+    device_diversity: bool,
+    candidate_tracing: bool,
+}
+
+/// Parses the opt-in counted CPU Independent MC search cap. It is the whole
+/// search pool partitioned across chains and excludes direct refinement. The
+/// first slice fails closed outside single-seed CPU Vina/Vinardo MC.
+fn parse_search_evaluation_budget(
+    raw: Option<&String>,
+    exhaustiveness: usize,
+    ctx: &SearchEvaluationBudgetContext,
+) -> Result<Option<usize>, (u8, String)> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let flag = SEARCH_EVALUATION_BUDGET_FLAG;
+    let budget = parse_pos_usize(Some(raw), flag, 0)?;
+    let reason = if ctx.backend != BackendKind::Cpu {
+        Some("requires --backend cpu")
+    } else if ctx.search_strategy != SearchStrategyKind::Mc {
+        Some("requires --search-strategy mc")
+    } else if ctx.seeds != 1 {
+        Some("requires a single seed")
+    } else if ctx.resident || ctx.device_diversity || ctx.candidate_tracing {
+        Some("cannot be combined with resident or CUDA population options")
+    } else if ctx.mixed_profile {
+        Some("cannot be combined with --refine-scoring")
+    } else if ctx.policy_preset {
+        Some("cannot be combined with --policy-preset")
+    } else if ctx.canonical_output {
+        Some("cannot be combined with --parquet-dir")
+    } else if ctx.restraints
+        || ctx.init_sampler != InitSamplerKind::Random
+        || ctx.precondition != PreconditionKind::None
+    {
+        Some("cannot be combined with --restraints-json, --init-sampler or --precondition")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        return Err(usage_err(format!("{flag} {reason}")));
+    }
+    if budget < exhaustiveness {
+        return Err(usage_err(format!(
+            "{flag} {budget} is below --exhaustiveness {exhaustiveness}; each chain needs at least one evaluation"
+        )));
+    }
+    Ok(Some(budget))
 }
 
 pub(crate) fn parse_pos_usize(
