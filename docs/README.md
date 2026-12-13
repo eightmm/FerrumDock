@@ -69,6 +69,7 @@ checklist records the measured hardware and software boundaries.
 | [Bootstrap validation](bootstrap-validation.md) | Historical checks for the implemented bootstrap, not future milestone completion |
 | [CLI handoff](cli-handoff.md) | Next-session instructions in Korean |
 | [AGENTS.md](../AGENTS.md) and [contributor guide](../CONTRIBUTING.md) | Repository work conventions and change evidence |
+| [Handoff index](handoffs/README.md) | Historical specifications |
 
 Code, tests and observed results establish runtime capabilities. When they
 contradict a document, investigate and fix the discrepancy; do not claim support
