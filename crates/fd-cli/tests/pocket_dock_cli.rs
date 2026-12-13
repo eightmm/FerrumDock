@@ -603,6 +603,7 @@ fn auto_pocket_routes_one_cavity_through_the_existing_budget() {
         r#""pocket_source":"auto""#,
         r#""detector":"fd-scoring-enclosed-voxel-cavity""#,
         r#""frame":"receptor-pdbqt-sha256:"#,
+        r#""profile":"Vina""#,
         r#""grid_spacing_angstrom":1"#,
         r#""max_candidates":3"#,
         r#""truncated":0"#,
@@ -706,4 +707,130 @@ fn auto_pocket_without_cavity_or_with_conflicting_sources_reserves_nothing() {
     assert!(String::from_utf8_lossy(&r.stderr).contains("expected 2–8 pockets"));
     require_code(r, 2);
     assert!(!out.exists());
+}
+
+#[test]
+fn auto_pocket_rejects_invalid_requests_before_publication() {
+    let root = RunDir::new("auto-reject");
+    let lig = one_atom(&root.0);
+    let rec = fixtures().join("mini_receptor.fdmol");
+
+    let out = root.0.join("mode");
+    let r = run(&[
+        "dock",
+        "--pocket",
+        "manual",
+        "--receptor",
+        rec.to_str().unwrap(),
+        "--ligand",
+        lig.to_str().unwrap(),
+        "--out-dir",
+        out.to_str().unwrap(),
+        "--mc-steps",
+        "2",
+        "--local-evals",
+        "8",
+        "--exhaustiveness",
+        "3",
+    ]);
+    let stderr = String::from_utf8_lossy(&r.stderr).into_owned();
+    assert!(stderr.contains("expected --pocket auto"), "{stderr}");
+    require_code(r, 2);
+    assert!(!out.exists());
+
+    let (r, out) = auto(&root.0, "cuda", &rec, &lig, &["--backend", "cuda"]);
+    let stderr = String::from_utf8_lossy(&r.stderr).into_owned();
+    assert!(
+        stderr.contains("multi-pocket dock requires --backend cpu"),
+        "{stderr}"
+    );
+    require_code(r, 2);
+    assert!(!out.exists());
+
+    // Two distant shells span more than the default `max_voxels`; the detector
+    // rejects the extent before allocating its grid.
+    let wide = cavity_receptor(&root.0, &[-900.0, 9900.0]);
+    let (r, out) = auto(&root.0, "grid", &wide, &lig, &[]);
+    let stderr = String::from_utf8_lossy(&r.stderr).into_owned();
+    assert!(
+        stderr.contains("--pocket auto: voxel grid exceeds max_voxels or is unrepresentable"),
+        "{stderr}"
+    );
+    require_code(r, 2);
+    assert!(!out.exists());
+}
+
+#[test]
+fn pocket_modes_reject_search_evaluation_budget_before_inputs() {
+    let help = run(&["dock", "--help"]);
+    let usage = String::from_utf8_lossy(&help.stdout).into_owned();
+    assert!(
+        usage.contains("(--pocket-set PATH | --pocket auto)"),
+        "{usage}"
+    );
+    require_code(help, 0);
+
+    let root = RunDir::new("pocket-budget");
+    let missing = root.0.join("missing");
+    let (rec, lig) = (missing.join("r.fdmol"), missing.join("l.fdmol"));
+    let set = missing.join("sites.pockets");
+    let kept = root.0.join("kept");
+    fs::create_dir(&kept).unwrap();
+    fs::write(kept.join("sentinel"), "keep").unwrap();
+    let fresh = root.0.join("fresh");
+    let single = "--search-evaluation-budget supports only single-pair Vina or Vinardo dock";
+    let invoke = |source: &[&str], scoring: &[&str], budget: bool, out: &Path| {
+        let mut args = vec!["dock"];
+        args.extend(scoring);
+        args.extend(source);
+        args.extend([
+            "--receptor",
+            rec.to_str().unwrap(),
+            "--ligand",
+            lig.to_str().unwrap(),
+            "--out-dir",
+            out.to_str().unwrap(),
+            "--mc-steps",
+            "2",
+            "--local-evals",
+            "8",
+            "--exhaustiveness",
+            "3",
+        ]);
+        if budget {
+            args.extend(["--search-evaluation-budget", "10"]);
+        }
+        let r = run(&args);
+        let stderr = String::from_utf8_lossy(&r.stderr).into_owned();
+        require_code(r, 2);
+        stderr
+    };
+    let unchanged = || {
+        assert!(!fresh.exists());
+        let entries: Vec<_> = fs::read_dir(&kept).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(text(&kept, "sentinel"), "keep");
+    };
+
+    let auto = ["--pocket", "auto"];
+    let manual = ["--pocket-set", set.to_str().unwrap()];
+    for source in [&auto, &manual] {
+        for out in [&fresh, &kept] {
+            let stderr = invoke(source, &[], true, out);
+            assert!(stderr.contains(single), "{source:?}: {stderr}");
+            unchanged();
+        }
+    }
+
+    // Fixed-parameter scorers keep their own option handling and refuse
+    // `--pocket auto` before opening the missing inputs.
+    for scoring in ["ad4", "ferrum-s0"] {
+        for budget in [false, true] {
+            let stderr = invoke(&auto, &["--scoring", scoring], budget, &fresh);
+            let expected = if budget { single } else { "'--pocket'" };
+            assert!(stderr.contains(expected), "{scoring}: {stderr}");
+            assert!(!stderr.contains("r.fdmol"), "{scoring}: {stderr}");
+            unchanged();
+        }
+    }
 }
