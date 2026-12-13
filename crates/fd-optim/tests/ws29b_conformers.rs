@@ -1733,3 +1733,165 @@ fn every_attempted_candidate_is_accounted_for_exactly_once() {
     assert!(one.report.skipped_after_target > 0);
     assert_eq!(one.report.termination, SamplingTermination::TargetReached);
 }
+
+#[test]
+fn torsion_and_planarity_delegate_to_shared_bonded_analytics() {
+    use fd_scoring::bonded;
+
+    let topo = MolecularTopology::new(5, &[(0, 1), (1, 2), (2, 3), (1, 4)]).unwrap();
+    // Skewed near-trans chain with an out-of-plane branch atom 4.
+    let pts = [
+        v(1.15, 0.35, -1e-7),
+        v(0.0, 0.0, 0.0),
+        v(0.05, 1.48, 0.0),
+        v(-1.12, 1.9, 2e-7),
+        v(-1.05, -0.45, 0.55),
+    ];
+    assert_eq!(
+        dihedral(pts[0], pts[1], pts[2], pts[3]),
+        bonded::dihedral(pts[0], pts[1], pts[2], pts[3])
+    );
+    assert_eq!(
+        dihedral(pts[0], pts[1], pts[1], pts[3]),
+        bonded::dihedral(pts[0], pts[1], pts[1], pts[3])
+    );
+    assert_eq!(
+        dihedral(v(1e200, 0.0, 0.0), pts[1], pts[2], v(0.0, 1e200, 1e200)),
+        bonded::dihedral(v(1e200, 0.0, 0.0), pts[1], pts[2], v(0.0, 1e200, 1e200))
+    );
+
+    let carbon = NonbondedAtom {
+        rmin_half: 1.9,
+        epsilon: 0.0,
+        charge: 0.0,
+    };
+    let bonds = topo
+        .bonds()
+        .iter()
+        .map(|&(a, b)| BondTerm {
+            a,
+            b,
+            r0: 1.4,
+            k: 90.0,
+        })
+        .collect();
+    let angles = topo
+        .angles()
+        .into_iter()
+        .map(|(a, b, c)| AngleTerm {
+            a,
+            b,
+            c,
+            theta0: 2.0,
+            k: 25.0,
+        })
+        .collect();
+    // Includes signed Fourier amplitude (v < 0), zero barrier (v == 0),
+    // multi-periodicity, and a large finite phase across the +/-pi seam.
+    let torsions = vec![
+        TorsionTerm {
+            a: 0,
+            b: 1,
+            c: 2,
+            d: 3,
+            periodicity: 1,
+            phase: 0.6,
+            v: -1.4,
+        },
+        TorsionTerm {
+            a: 0,
+            b: 1,
+            c: 2,
+            d: 3,
+            periodicity: 2,
+            phase: 0.0,
+            v: 0.0,
+        },
+        TorsionTerm {
+            a: 0,
+            b: 1,
+            c: 2,
+            d: 3,
+            periodicity: 6,
+            phase: 1e16,
+            v: 1.7,
+        },
+        TorsionTerm {
+            a: 4,
+            b: 1,
+            c: 2,
+            d: 3,
+            periodicity: 3,
+            phase: -0.45,
+            v: 2.3,
+        },
+    ];
+    let planarity = vec![PlanarityTerm {
+        center: 1,
+        a: 0,
+        b: 2,
+        c: 4,
+        k: 4.5,
+    }];
+    let m = GeometryModel::new(
+        topo,
+        vec![carbon; 5],
+        NonbondedPolicy {
+            vdw_14_scale: 1.0,
+            electrostatic_14_scale: 1.0,
+            dielectric: 1.0,
+        },
+        bonds,
+        angles,
+        torsions.clone(),
+        planarity.clone(),
+    )
+    .unwrap();
+
+    let point = flat(&pts);
+    let mut g = ComponentGradients::default();
+    let terms = m.evaluate_terms(&point, Some(&mut g)).unwrap();
+
+    let mut expected_torsion = 0.0;
+    let mut expected_g_torsion = vec![0.0; 15];
+    for t in &torsions {
+        let e = bonded::periodic_torsion(
+            pts[t.a],
+            pts[t.b],
+            pts[t.c],
+            pts[t.d],
+            t.periodicity,
+            t.phase,
+            t.v,
+        )
+        .unwrap();
+        expected_torsion += e.energy;
+        for (atom, gp) in [t.a, t.b, t.c, t.d].into_iter().zip(e.grads) {
+            expected_g_torsion[3 * atom] += gp.x;
+            expected_g_torsion[3 * atom + 1] += gp.y;
+            expected_g_torsion[3 * atom + 2] += gp.z;
+        }
+    }
+    assert_eq!(terms.torsion, expected_torsion);
+    assert_eq!(g.torsion, expected_g_torsion);
+
+    let p = &planarity[0];
+    let ep = bonded::plane_height(pts[p.center], pts[p.a], pts[p.b], pts[p.c], p.k).unwrap();
+    let mut expected_g_planarity = vec![0.0; 15];
+    for (atom, gp) in [
+        (p.center, ep.grad_center),
+        (p.b, ep.grad_b),
+        (p.c, ep.grad_c),
+        (p.a, ep.grad_a),
+    ] {
+        expected_g_planarity[3 * atom] += gp.x;
+        expected_g_planarity[3 * atom + 1] += gp.y;
+        expected_g_planarity[3 * atom + 2] += gp.z;
+    }
+    assert_eq!(terms.planarity, ep.energy);
+    assert_eq!(g.planarity, expected_g_planarity);
+
+    // Central finite differences straddling the +/-pi seam on the composite model.
+    let torsion_energy = |pt: &[f64]| m.evaluate_terms(pt, None).unwrap().torsion;
+    fd_check(&g.torsion, &torsion_energy, &point, "seam torsion");
+}
