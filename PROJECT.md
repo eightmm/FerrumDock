@@ -1,6 +1,6 @@
 # FerrumDock project charter and execution roadmap
 
-Updated 2026-12-13 UTC against merged `main` (`eb1022badb`, PR `#266`, Wave 2). The Wave 1
+Updated 2026-12-13 UTC against merged `main` at the end of Wave 2, `c2ff54cbf4` (the PR `#211` merge, 19:31:27 UTC). The Wave 2 snapshot at 18:31 UTC used `eb1022badb` (PR `#266`). The Wave 1
 snapshot is `1c72538` (PR `#218`), and the earlier December 13 Wave 0 snapshot is `29facd4` (PR `#281`). The December 10 snapshot covers
 `1b3a029` and PRs `#162`–`#184`. FerrumDock remains
 experimental for prepared-input CPU and NVIDIA CUDA docking and screening.
@@ -15,7 +15,32 @@ Read the repository rules and check the current revision before using this
 snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan.md),
 [Detailed backlog](docs/implementation-backlog.md), [Decision register](docs/open-decisions.md)
 
+## Verified state — 2026-12-13, end of Wave 2
+
+- At 19:50:46 UTC on 2026-12-13, after main CI run `49153744986` passed, Wave 2 had merged six
+  PRs, ending at `c2ff54cbf4`. They were #217, #273, #221, #240, #266 and #211, and none was
+  closed as superseded. These counts are historical. 50 implementation PRs were open after #211.
+  #237 stayed held until #209 lands.
+- #211 adds the opt-in `screen --policy-preset resident-wide@1` CUDA preset. Its original tip
+  `fac43ba8d7` was reconciled with `eb1022badb` by an ordinary ancestry-preserving merge. The
+  checked head `56f372506b` merged to `c2ff54cbf4` at 19:31:27 UTC. The merge tree and checked
+  tree are both `14b5ba2637`. No rebase or force push was used.
+- For the candidate and merged main, the pinned Rust 1.85.1 CPU commands, the Python gates and the
+  assigned GPU 0 lanes passed with zero failures. Workspace tests went from 1338 to 1342 passed,
+  with 104 ignored. The single-device GPU counts were 239 `fd-cuda` and 20 `fd-cli` tests, CR-06
+  included. Python tools passed 45 tests. The benchmark suite passed 122 tests with 4 optional
+  skips, and those 4 passed separately with NumPy.
+- GitHub CI passed for the pre-merge PR run `49151016488`, the push runs `49151012659` and
+  `49151012682`, and main run `49153744986`.
+- The opt-in behavior and the `opt00` and `opt01` limits are unchanged. No default changed.
+- CR-06 on RTX 4070 Ti SUPER and the multi-GPU rerun remained BLOCKED. These checks support no
+  claim about release, throughput, qualification of a Rust upgrade, general GPU support or PB2.
+- [End-of-wave ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#end-of-wave-main-evidence-at-195046-utc)
+
 ## Verified state — 2026-12-13, Wave 2
+
+The bullets below are the historical snapshot at 18:31 UTC, before #211 merged. Their counts are
+superseded by the end-of-Wave-2 state above.
 
 - This snapshot was taken at 2026-12-13 18:31 UTC, after the #266 post-merge run, with 51
   implementation PRs open. The merged baseline was `eb1022badb`, through
@@ -49,7 +74,7 @@ snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan
 
 ## Verified state — 2026-12-13, Wave 1
 
-This is the historical Wave 1 snapshot. The current merged baseline is Wave 2 above.
+This is the historical Wave 1 snapshot. The later Wave 2 records above supersede it as the baseline.
 
 - The production snapshot was `1c72538086231f7fcb578c78b5a7268ddd699ac2`, merged through
   [#218](https://github.com/eightmm/FerrumDock/pull/218). Wave 1 merged eight PRs. #237 is held

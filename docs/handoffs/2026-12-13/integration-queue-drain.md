@@ -346,6 +346,63 @@ The full gate and scope rules recorded above stay in force.
 
 ## Wave 2 main evidence, 2026-12-13
 
+### End-of-wave main evidence at 19:50:46 UTC
+
+This is the historical end-of-Wave-2 record. Times are UTC on 2026-12-13. The counts describe
+the state at this point and are not the current tip.
+
+**Scope.** Wave 2 had merged six PRs at 19:50:46 UTC, in the order #217, #273, #221, #240, #266
+and #211. None was closed as superseded in this wave. 50 implementation PRs were open after #211.
+#237 stayed held until its producer #209 lands.
+
+**#211 merge.**
+
+| PR | Branch | Original tip | Checked head | Merged main | Merged at |
+| --- | --- | --- | --- | --- | --- |
+| #211 | `feat/screen-resident-wide-preset` | `fac43ba8d7` | `56f372506b` | `c2ff54cbf4` | 19:31:27 |
+
+The branch was reconciled with `eb1022badb` by an ordinary ancestry-preserving merge. The merge
+commit `c2ff54cbf4` has parents `eb1022badb` and `56f372506b`. Its tree and the checked head tree
+are both `14b5ba2637`. No rebase or force push was used.
+
+**Counts and CI runs.** Historical counts, read before → after. Workspace counts exclude the 3
+FD-009 example tests. Single-device counts are `fd-cuda` + `fd-cli`.
+
+| PR | Workspace passed | Single-device passed | Main CI run | PR CI run |
+| --- | --- | --- | --- | --- |
+| #211 | 1338 → 1342 | 239 + 20 → 239 + 20 | 49153744986 | 49151016488 |
+
+Push runs `49151012659` and `49151012682` also passed. Main run `49153744986` passed at
+19:50:46 UTC.
+
+**Checks.** The pinned Rust 1.85.1 [CPU commands](#cpu-commands), the Python gates and both
+single-device [GPU commands](#gpu-commands) passed for the candidate and the merged main, with zero
+failures.
+
+| Lane | Status | Result |
+| --- | --- | --- |
+| Workspace tests | PASS | 1342 passed, 104 ignored |
+| FD-009 example | PASS | 3 tests passed |
+| Python tools suite | PASS | 45 passed |
+| Benchmark suite | PASS | 122 passed, 4 optional skips. Those 4 passed separately with NumPy |
+| `fd-cuda` and `fd-cli` on assigned GPU 0 (Blackwell) | PASS | 239 and 20 passed, CR-06 included |
+| CR-06 on RTX 4070 Ti SUPER | BLOCKED | Unresolved |
+| Multi-GPU rerun | BLOCKED | Not run |
+
+**Scope and limits.**
+
+- `screen --policy-preset resident-wide@1` requires `--backend cuda`, independent MC and Vina or
+  Vinardo. It uses 256 implicit chains. Explicit flags override the preset, and the preset is part
+  of the replay identity.
+- `opt00` stays pinned up to 256 ligand DOF. A larger ligand needs an explicit `--optimizer opt01`.
+- No default changed. Canonical `fd-result-v1` stays opt-in with `--result-schema v1`, and preview
+  stays the default.
+- This record adds no new targeted fixture runs. The 18:31 observations on `cfbbe58a` keep their
+  limits and claim no runtime parity or speedup.
+- No claim about release, throughput, qualification of a Rust upgrade, general GPU support or PB2.
+
+The sections below record the 18:31 UTC snapshot. They are kept as history.
+
 The coordinating session supplied these records. The snapshot was taken at 2026-12-13 18:31 UTC,
 after the #266 post-merge run, with 51 implementation PRs open. Five PRs
 merged in the order #217, #273, #221, #240 and #266, and none was closed as superseded. Current

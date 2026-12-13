@@ -210,7 +210,14 @@ multi-GPU run were BLOCKED. The ledger recorded holds on #237 until #209 landed,
 
 ## Wave 2 results, 2026-12-13
 
-At the 2026-12-13 18:31 UTC snapshot, after the #266 post-merge run, 51 implementation PRs were
+At the end of Wave 2, 19:50:46 UTC, after main CI run `49153744986` passed, six PRs had merged,
+ending at `c2ff54cbf4` (#211). The counts here are historical. 50 implementation PRs were open
+after #211. #211 adds the opt-in `screen --policy-preset resident-wide@1` CUDA preset and changes
+no default. The pinned CPU, Python and assigned GPU 0 gates passed for the candidate and the merged
+main with zero failures. CR-06 on RTX 4070 Ti SUPER and the multi-GPU rerun remain BLOCKED.
+[End-of-wave ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#end-of-wave-main-evidence-at-195046-utc)
+
+Earlier, at the 2026-12-13 18:31 UTC snapshot, after the #266 post-merge run, 51 implementation PRs were
 open. Wave 2 had merged #217, #273, #221, #240 and #266, ending at `eb1022badb`.
 [Wave 2 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-2-main-evidence-2026-12-13)
 
@@ -227,7 +234,7 @@ open. Wave 2 had merged #217, #273, #221, #240 and #266, ending at `eb1022badb`.
   refinement, so `dock --refine-direct none` has no final geometry check, as `status` and
   [Result dataset](docs/result-dataset.md) state.
 - `screen --backend cuda --policy-preset resident-wide@1` uses 256 implicit chains and explicit
-  flags override it (#211). `dock` already accepted this preset. `opt00` stays pinned up to 256 ligand DOF, and a larger ligand needs an
+  flags override it (#211, merged at 19:31:27 UTC). `dock` already accepted this preset. `opt00` stays pinned up to 256 ligand DOF, and a larger ligand needs an
   explicit `--optimizer opt01`. No default changes.
 
 The ledger records the Rust 1.85.1 CPU, Python and single-device GPU results and their limits.
