@@ -79,6 +79,10 @@ numerical and hardware qualification remains a separate workstream.
 `fd-result-v1` instead of the preview. It supports the Vina/Vinardo profile with
 `--refine-direct none` or `rescore`; minimize and Ferrum refinement are
 rejected before work. `validate-results` and `inspect-results` read it.
+Canonical `dock` request digests for single-seed and multi-seed runs (#240) now
+bind the actual starting receptor and ligand conformer identities and the
+verified prepared-file digests (`fdmol` and `pdbqt`) under the unchanged
+`fd-result-v1` version, so existing older `v1` requests may hash differently.
 
 **Multi-seed (CPU, independent MC only).** Strict scope: `--backend cpu`,
 `--search-strategy mc` with the Vina/Vinardo profile, `--refine-direct none` or

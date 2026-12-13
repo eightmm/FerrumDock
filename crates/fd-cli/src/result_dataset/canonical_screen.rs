@@ -391,15 +391,30 @@ mod tests {
     struct Scratch(std::path::PathBuf);
     impl Scratch {
         fn new(tag: &str) -> Self {
-            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "fd-canon-screen-{tag}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let pid = std::process::id();
+            Self::create_in(&std::env::temp_dir(), |_| {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                format!("fd-canon-screen-{tag}-{pid}-{nanos}-{seq}")
+            })
+        }
+
+        fn create_in(base: &Path, mut next_name: impl FnMut(u32) -> String) -> Self {
+            for attempt in 0..64 {
+                let path = base.join(next_name(attempt));
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                match builder.create(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("cannot create scratch directory ({e})"),
+                }
+            }
+            panic!("no unused scratch directory name");
         }
     }
     impl Drop for Scratch {
@@ -1018,5 +1033,103 @@ mod tests {
             box_identity([0.0, 0.0, 0.0, 1.0, 1.0, 2.0])
         );
         assert!(json_box_identity("/nonexistent/box.json").is_none());
+    }
+
+    #[test]
+    fn cancelled_task_retains_one_cancelled_attempt_and_honors_effort_evidence() {
+        let scratch = Scratch::new("cancelled-effort");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&scratch.0).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let existing = scratch.0.join("collide");
+        std::fs::create_dir(&existing).unwrap();
+        let sentinel = existing.join("keep.txt");
+        std::fs::write(&sentinel, b"intact").unwrap();
+        let owned_path = {
+            let inner = Scratch::create_in(&scratch.0, |attempt| {
+                if attempt == 0 {
+                    "collide".to_owned()
+                } else {
+                    format!("fresh-{attempt}")
+                }
+            });
+            assert_eq!(inner.0, scratch.0.join("fresh-1"));
+            inner.0.clone()
+        };
+        assert!(!owned_path.exists());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"intact");
+
+        // Complete zero-work evidence publishes zero while incomplete accounting stays unknown.
+        let mut known_zero = terminal("/r", "/l", RequestedBox::Json("/b1"));
+        known_zero.id = "cancel-known-zero";
+        known_zero.ordinal = 0;
+        known_zero.cancelled = true;
+        known_zero.kind = "";
+        known_zero.search_evaluations = 0;
+        known_zero.direct_evaluations = 0;
+        known_zero.evaluations_complete = true;
+
+        let mut unknown_zero = terminal("/r", "/l", RequestedBox::Json("/b1"));
+        unknown_zero.id = "cancel-unknown-zero";
+        unknown_zero.ordinal = 1;
+        unknown_zero.cancelled = true;
+        unknown_zero.kind = "search";
+        unknown_zero.search_evaluations = 0;
+        unknown_zero.direct_evaluations = 0;
+        unknown_zero.evaluations_complete = false;
+
+        let mut unknown_partial = terminal("/r", "/l", RequestedBox::Json("/b1"));
+        unknown_partial.id = "cancel-unknown-partial";
+        unknown_partial.ordinal = 2;
+        unknown_partial.cancelled = true;
+        unknown_partial.kind = "search";
+        unknown_partial.search_evaluations = 19;
+        unknown_partial.direct_evaluations = 2;
+        unknown_partial.evaluations_complete = false;
+
+        let dataset = scratch.0.join("dataset");
+        Collector::new(admitted(&[("/b1", "sha256:b1")]))
+            .publish(
+                &dataset,
+                "run-cancelled",
+                &[known_zero, unknown_zero, unknown_partial],
+            )
+            .unwrap();
+        super::validate(&dataset).unwrap();
+        let chunk = super::canonical::read(super::reader::open(&dataset).unwrap()).unwrap();
+
+        assert!(chunk.molecules.is_empty());
+        assert!(chunk.conformers.is_empty());
+        assert!(chunk.poses.is_empty());
+        assert_eq!(chunk.tasks.len(), 3);
+
+        for (task, expected_id, expected_work) in [
+            (&chunk.tasks[0], "cancel-known-zero", Some(0)),
+            (&chunk.tasks[1], "cancel-unknown-zero", None),
+            (&chunk.tasks[2], "cancel-unknown-partial", None),
+        ] {
+            let rec = &task.record;
+            assert_eq!(rec.task_id, expected_id);
+            assert_eq!(rec.status, TaskStatus::Cancelled);
+            assert_eq!(rec.error_code, None);
+            assert_eq!(rec.retained_count, 0);
+            assert_eq!(rec.execution_identity_id, None);
+            assert_eq!(rec.work_evaluations, expected_work);
+            assert!(rec.rank_scopes.is_empty());
+            assert_eq!(rec.attempts.len(), 1);
+            let attempt = &rec.attempts[0];
+            assert_eq!(attempt.attempt_id, rs::attempt_id(expected_id, 0));
+            assert_eq!(attempt.retry_ordinal, 0);
+            assert_eq!(attempt.status, AttemptStatus::Cancelled);
+            assert_eq!(attempt.spent_evaluations, expected_work);
+            assert_eq!(attempt.execution_identity_id, None);
+            assert_eq!(
+                task.error_message.as_deref(),
+                Some("task cancelled before a result was produced")
+            );
+        }
     }
 }

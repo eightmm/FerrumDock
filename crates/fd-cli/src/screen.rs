@@ -4023,12 +4023,13 @@ fn recovered_result(failed: usize, total: usize) -> Result<(), (u8, String)> {
     Ok(())
 }
 
-/// Admit the batch against the shared Parquet caps. Returns the digest of each
-/// input's prepared files and the identity of each box file, `None` for one
-/// that did not load (its task terminates as a preparation failure).
+/// Admit the batch against the shared Parquet caps. Canonical runs also record
+/// each JSON box identity, using `None` when a box cannot load so the task
+/// terminates through normal preparation.
 fn parquet_preflight(
     tasks: &[TaskDef],
     mixed: bool,
+    canonical: bool,
 ) -> Result<result_dataset::screen::Admitted, (u8, String)> {
     if tasks.len() > parquet::MAX_TASKS {
         return Err(usage_err(format!(
@@ -4042,10 +4043,12 @@ fn parquet_preflight(
     let mut boxes: BTreeMap<String, Option<String>> = BTreeMap::new();
     for task in tasks {
         let dock = &task.dock;
-        if let BoxSpec::JsonFile(path) = &dock.box_spec {
-            boxes
-                .entry(path.clone())
-                .or_insert_with(|| result_dataset::screen::json_box_identity(path));
+        if canonical {
+            if let BoxSpec::JsonFile(path) = &dock.box_spec {
+                boxes
+                    .entry(path.clone())
+                    .or_insert_with(|| result_dataset::screen::json_box_identity(path));
+            }
         }
         for path in [&dock.receptor_path, &dock.ligand_path] {
             inputs.entry(path).or_insert_with(|| {
@@ -4215,7 +4218,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let mut tasks = parse_manifest(&text, &base, &cfg)?;
     if let Some(path) = &cfg.parquet_dir {
-        let admitted = parquet_preflight(&tasks, cfg.ferrum_s0_rescore)?;
+        let admitted = parquet_preflight(&tasks, cfg.ferrum_s0_rescore, cfg.canonical_results)?;
         cfg.parquet_preview = Some(
             if cfg.canonical_results {
                 parquet::Preview::new_canonical(path.clone(), admitted)
@@ -5751,5 +5754,63 @@ mod tests {
         // `write_ms` is the finish time left after refinement, never negative.
         assert!(ack.record.write_ms >= 0.0);
         let _ = fs::remove_dir_all(scratch);
+    }
+
+    #[test]
+    fn preview_preflight_skips_box_identity() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/3ptb");
+        let rec = fixture
+            .join("receptor.fdmol")
+            .to_string_lossy()
+            .into_owned();
+        let lig = fixture.join("ligand.fdmol").to_string_lossy().into_owned();
+        let valid_box = fixture.join("box.json").to_string_lossy().into_owned();
+        let missing_box = fixture
+            .join("missing-box-for-preflight-test.json")
+            .to_string_lossy()
+            .into_owned();
+        assert!(!Path::new(&missing_box).exists());
+
+        let cfg = parse_args(
+            &[
+                "--manifest",
+                "unused",
+                "--out-dir",
+                "unused",
+                "--refine-direct",
+                "rescore",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let manifest = format!(
+            r#"{{"tasks":[
+                {{"task_id":"ok","receptor":"{rec}","ligand":"{lig}","box_json":"{valid_box}"}},
+                {{"task_id":"missing","receptor":"{rec}","ligand":"{lig}","box_json":"{missing_box}"}}
+            ]}}"#
+        );
+        let tasks = parse_manifest(&manifest, Path::new("."), &cfg).unwrap();
+
+        let preview = parquet_preflight(&tasks, false, false).unwrap();
+        assert!(preview.boxes.is_empty());
+
+        let canonical = parquet_preflight(&tasks, false, true).unwrap();
+        assert_eq!(preview.prepared, canonical.prepared);
+        assert_eq!(canonical.boxes.len(), 2);
+        let expected_box = result_dataset::screen::json_box_identity(&valid_box);
+        assert!(expected_box.is_some());
+        assert_eq!(canonical.boxes.get(&valid_box), Some(&expected_box));
+        assert_eq!(canonical.boxes.get(&missing_box), Some(&None));
+
+        let over_max = vec![tasks[0].clone(); parquet::MAX_TASKS + 1];
+        assert!(parquet_preflight(&over_max, false, false).is_err());
+
+        let mut missing_only = tasks[1].clone();
+        missing_only.ordinal = 0;
+        let outcome = drive(&cfg, &[missing_only], None).unwrap();
+        assert_eq!(outcome.records.len(), 1);
+        assert_eq!(outcome.records[0].status, "failed");
+        assert_eq!(outcome.records[0].failure_kind, "preparation");
     }
 }
