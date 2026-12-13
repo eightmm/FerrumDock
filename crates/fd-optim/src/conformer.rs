@@ -886,7 +886,7 @@ fn add(target: &mut [f64], atom: usize, v: Vec3) {
     target[3 * atom + 2] += v.z;
 }
 
-/// Signed dihedral of `a-b-c-d` in `(-pi, pi]` (IUPAC sign).
+/// Signed dihedral of `a-b-c-d` in `[-pi, pi]` (IUPAC sign).
 pub fn dihedral(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Result<f64, EvalError> {
     bonded::dihedral(a, b, c, d)
 }
