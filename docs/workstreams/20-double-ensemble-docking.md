@@ -195,6 +195,19 @@ pairs, an optional search-box penalty, mobile–fixed receptor strain and a scal
 rotamer prior. It returns both coordinate sets and analytic derivatives.
 Joint optimization rejects multi-χ side chains because the objective lacks
 mobile–mobile receptor nonbonded terms that can vary with multiple χ rotations.
+`JointSidechainOracle::new_groups` adds one qualified two-group route through
+the same evaluator and fixed chart: exactly two disjoint single-χ groups on the
+fixed backbone, validated against the shared complete heavy-atom bond graph.
+Mobile sets must be disjoint and no χ path atom may be mobile in the other
+group. Mobile–fixed strain partners must be globally fixed. An exact graph cut
+per group rejects any bond that would couple the two motions. Chart order is
+`[ligand SE(3)+torsions, χ_group0, χ_group1]`, the prior applies per group and
+ligand pairs with every mobile atom once. Cross-group mobile–mobile pairs not
+within three bonds are scored once as strain with both endpoint derivatives.
+Same-group pairs stay constant and omitted. No parameter is fitted. The single-group
+`new` and the standalone `SidechainOracle` are unchanged. Cross-group atoms of
+accepted inputs are at least four bonds apart, so the 1–2/1–3/1–4 filter is
+defensive and not separately testable.
 The standalone `SidechainOracle` still accepts multi-χ inputs for its
 side-chain-only objective.
 
@@ -243,7 +256,7 @@ No default promotion without reproducible quality/time Pareto benefit and no reg
 | E20-03 rank/output | #32/#34/#36 existing archive/report/finalization. Per-run intra-reference rank inversion regression, equal-score ties, two receptor states with same pose, valid mapping, actual matched receptor output and partial failures. |
 | E20-04 generators | Prepared bundling and optional pinned RDKit/Meeko ETKDGv3/MMFF94 ligand conformers are implemented. Automatic receptor generation remains open. |
 | E20-05 adaptive | Opt-in bounded equal/adaptive staged policy and terminal pair ledger outcomes are implemented. Quality/performance comparison remains open. |
-| E20-06 refinement | Experimental CPU objective and optimizer chart for ligand plus one receptor χ. CLI candidate validation and matching receptor output remain open. |
+| E20-06 refinement | Experimental CPU objective and optimizer chart for ligand plus one receptor χ, or two independent single-χ groups. CLI candidate validation and matching receptor output remain open. |
 | E20-07 grid performance | #24/#25/#27/#42. Independent/full/delta energies and gradients, cache key changes and active lease lifetime, measured VRAM/lookup/builder evidence. |
 | E20-08 evidence | #31. Pinned fixtures, matched work/time, honest failure denominator and quality/throughput frontier. |
 
