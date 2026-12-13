@@ -168,6 +168,7 @@ pub struct PostRefinement {
     pub score: f64,
     /// `None` keeps the pre-refinement coordinates (pure rescoring).
     pub coords: Option<Vec<Vec3>>,
+    /// Required whenever `coords` supplies a replacement coordinate set.
     pub geometry: Option<GeometryValidation>,
 }
 
@@ -522,6 +523,12 @@ pub fn finalize_candidates(
                 what: "pre-refinement score",
             });
         }
+        if input.pre_coords.is_empty() {
+            return Err(FinalizationError::InconsistentDisposition {
+                candidate_id: id,
+                message: "pre-refinement coordinates must not be empty",
+            });
+        }
         if !finite_coords(&input.pre_coords) {
             return Err(FinalizationError::NonFiniteCoordinates { candidate_id: id });
         }
@@ -532,8 +539,22 @@ pub fn finalize_candidates(
                     what: "post-refinement score",
                 });
             }
-            if post.coords.as_deref().is_some_and(|c| !finite_coords(c)) {
-                return Err(FinalizationError::NonFiniteCoordinates { candidate_id: id });
+            if let Some(coords) = &post.coords {
+                if !finite_coords(coords) {
+                    return Err(FinalizationError::NonFiniteCoordinates { candidate_id: id });
+                }
+                if coords.len() != input.pre_coords.len() {
+                    return Err(FinalizationError::InconsistentDisposition {
+                        candidate_id: id,
+                        message: "post-refinement atom count differs from pre-refinement count",
+                    });
+                }
+                if post.geometry.is_none() {
+                    return Err(FinalizationError::InconsistentDisposition {
+                        candidate_id: id,
+                        message: "replacement coordinates require post-refinement geometry",
+                    });
+                }
             }
         }
     }
@@ -778,6 +799,94 @@ mod tests {
             select_ranked_poses(&poses, 5, Some(&spec), InfeasiblePool::FeasibleOnly).unwrap();
         assert_eq!(sel.indices, [1, 2]);
         assert_eq!(sel.metric_exact, Some(true));
+    }
+
+    #[test]
+    fn finalizer_requires_geometry_for_replacement_coordinates() {
+        let pre_coords = vec![Vec3::ZERO, Vec3::new(1.5, 0.0, 0.0)];
+        let geometry = validate_geometry(
+            &pre_coords,
+            None,
+            &[(0, 1)],
+            None,
+            &GeometryCheckConfig::default(),
+        )
+        .unwrap();
+        let mut input = CandidateInput {
+            identity: CandidateIdentity::new(1),
+            rank_reference: "ref".into(),
+            pre_score: -1.0,
+            pre_coords: pre_coords.clone(),
+            pre_geometry: geometry.clone(),
+            disposition: RefinementDisposition::Minimized,
+            work: WorkSpent::default(),
+            post: None,
+        };
+        let moved = vec![Vec3::new(1.0, 0.0, 0.0), Vec3::new(2.5, 0.0, 0.0)];
+        for disposition in [
+            RefinementDisposition::Minimized,
+            RefinementDisposition::Truncated {
+                reason: "budget".into(),
+                fallback: FallbackPolicy::None,
+            },
+        ] {
+            input.disposition = disposition;
+            input.post = Some(PostRefinement {
+                score: -2.0,
+                coords: Some(moved.clone()),
+                geometry: None,
+            });
+            assert!(matches!(
+                finalize_candidates(&[input.clone()], 1, None),
+                Err(FinalizationError::InconsistentDisposition {
+                    candidate_id: 1,
+                    ..
+                })
+            ));
+            input.post = Some(PostRefinement {
+                score: -2.0,
+                coords: Some(vec![Vec3::ZERO]),
+                geometry: Some(geometry.clone()),
+            });
+            assert!(matches!(
+                finalize_candidates(&[input.clone()], 1, None),
+                Err(FinalizationError::InconsistentDisposition {
+                    candidate_id: 1,
+                    ..
+                })
+            ));
+            let post_geometry = validate_geometry(
+                &moved,
+                Some(&pre_coords),
+                &[(0, 1)],
+                None,
+                &GeometryCheckConfig::default(),
+            )
+            .unwrap();
+            input.post = Some(PostRefinement {
+                score: -2.0,
+                coords: Some(moved.clone()),
+                geometry: Some(post_geometry),
+            });
+            let (modes, _, _) = finalize_candidates(&[input.clone()], 1, None).unwrap();
+            assert_eq!(modes[0].coords, moved);
+        }
+        input.disposition = RefinementDisposition::Rescored;
+        input.post = Some(PostRefinement {
+            score: -3.0,
+            coords: None,
+            geometry: None,
+        });
+        let (modes, _, _) = finalize_candidates(&[input.clone()], 1, None).unwrap();
+        assert_eq!(modes[0].coords, pre_coords);
+        input.pre_coords.clear();
+        assert!(matches!(
+            finalize_candidates(&[input], 1, None),
+            Err(FinalizationError::InconsistentDisposition {
+                candidate_id: 1,
+                ..
+            })
+        ));
     }
 
     #[test]

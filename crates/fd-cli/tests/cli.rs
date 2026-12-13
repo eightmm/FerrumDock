@@ -338,15 +338,20 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "Raw input gateway inspection (inspect-input): available",
         "Receptor-cached streaming screening CLI (screen): available",
         "CUDA hardware probed by status: false",
-        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)",
+        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)",
         "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ",
         "Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available",
         "Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available",
         "CPU dock/screen evaluators reuse validated systems and receptor grids (prepared evaluators): available",
         "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference and CUDA direct evaluator",
         "AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)",
-        "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; live 2+ GPU execution unverified)",
+        "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; historical two-GPU static-shard validation recorded; hardware not probed)",
         "Screen scheduler: bounded prepared-input and output workers with nominal memory budgets",
+        "CPU Independent MC search budget (dock --search-evaluation-budget N): available for a single-pair, single-seed CPU Vina/Vinardo MC dock. N is a positive search-only quota of at least --exhaustiveness. Direct refinement is counted separately. Not combined with --parquet-dir",
+        "CUDA screen grouping: single-device host-controlled MC with the default local solver automatically packs an eligible mixed subset when the planned group count falls",
+        "Unresolved historical check: CR-06 1hsg batch=16 aggregate mean-energy gate failed in a recorded run on RTX 4070 Ti SUPER at 3ff0aa7 and remains unresolved on that device",
+        #[cfg(target_os = "linux")]
+        "Canonical fd-result-v1 TSV export (export DATASET_DIR --out NEW.tsv [--top-k N]): available for one chunk of dock tasks with primary ranked results per task (N is positive and applies per task). Canonical datasets have no SDF, PDBQT or screen export",
     ] {
         assert!(text.lines().any(|found| found == line), "{line}");
     }
@@ -1568,6 +1573,67 @@ mod external {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn help_scopes_historical_two_gpu_evidence() {
+    let output = run(&["--help"]);
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for claim in [
+        "Historical two-GPU static-shard validation of screen --devices was recorded on 2026-12-10",
+        "one prepared Vina resident-MC workload",
+        "two paired 32-task repeats on one node each of 2x RTX 5070 Ti and 2x RTX 4070 Ti SUPER",
+        "Broader workloads, other GPU types, sustained and dynamic-schedule throughput and four-GPU scaling remain unqualified.",
+        "A separate single-GPU CR-06 cooperative optimizer check on RTX 4070 Ti SUPER failed and is unresolved.",
+        "Help and status do not probe hardware.",
+        "do not claim full Vina/GNINA parity",
+    ] {
+        assert!(help.contains(claim), "{claim}");
+    }
+    assert!(!help.contains("unverified on physical multi-GPU hardware"));
+    assert!(!help.contains("measured multi-GPU scaling"));
+}
+
+#[test]
+fn help_scopes_export_search_budget_and_screen_grouping() {
+    let help = |args: &[&str]| {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let export = "Preview datasets export .sdf, .pdbqt or .tsv. Canonical fd-result-v1 datasets from dock --result-schema v1 export .tsv only. That path covers one chunk of dock tasks and writes the primary ranked results of each task. --top-k applies to each task separately. Canonical datasets have no SDF, PDBQT or screen export.";
+    for args in [&["--help"][..], &["export", "--help"]] {
+        let text = help(args);
+        assert!(text.contains("--top-k N must be positive."), "{args:?}");
+        assert!(text.contains(export), "{args:?}");
+    }
+
+    let usage = "[--search-evaluation-budget N] (search budget is for single-pair, single-seed CPU Vina or Vinardo MC only. N is a positive search-only quota of at least --exhaustiveness)";
+    for args in [&["--help"][..], &["dock", "--help"], &["help", "dock"]] {
+        assert!(help(args).contains(usage), "{args:?}");
+    }
+    let dock = help(&["dock", "--help"]);
+    for claim in [
+        "It requires --backend cpu, --search-strategy mc, one seed and Vina or Vinardo.",
+        "Direct refinement is counted separately and is outside N.",
+        "Dock rejects the flag with several incompatible options.",
+        "These include --parquet-dir, --pocket-set, ensemble inputs, resident search, --refine-scoring, --policy-preset, --restraints-json and --init-sampler halton.",
+        "Search preconditioning is also incompatible. This list is not exhaustive.",
+        "Screen does not accept the flag.",
+    ] {
+        assert!(dock.contains(claim), "{claim}");
+    }
+
+    let grouping = "Single-device host-controlled CUDA MC with the default local solver automatically packs an eligible mixed subset when that lowers the planned group count.";
+    for args in [&["screen", "--help"][..], &["help", "screen"]] {
+        let text = help(args);
+        assert!(text.contains(grouping), "{args:?}");
+        assert!(!text.contains("--search-evaluation-budget"), "{args:?}");
+    }
+    assert!(!help(&["minimize", "--help"]).contains("--search-evaluation-budget"));
 }
 
 #[test]
