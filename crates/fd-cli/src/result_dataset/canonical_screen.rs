@@ -994,14 +994,117 @@ fn check_sizes(
     Ok(())
 }
 
-/// Stage the final dataset next to `path`, replacing only an abandoned
-/// staging directory of this same run. Returns the staged manifest digest.
-pub(crate) fn stage_final(path: &Path, run_id: &str, chunk: &Chunk) -> Result<String> {
+/// Private staging path of the final dataset of `run_id` next to `path`. The
+/// run id is checked before any filesystem operation.
+fn final_stage_path(path: &Path, run_id: &str) -> Result<PathBuf> {
+    if !canonical::valid_run_id(run_id) {
+        return Err("run_id must be 1-64 characters of [A-Za-z0-9._-]".into());
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    publication::Staging::discard_stale(parent, run_id)?;
+    Ok(publication::Staging::path_of(parent, run_id)?)
+}
+
+/// `dir` is a real directory holding exactly `names`, nothing else.
+fn exact_entries(dir: &Path, names: &[&str]) -> Result<()> {
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(format!("{} is not a real directory", dir.display()).into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        match name.to_str().filter(|name| names.contains(name)) {
+            Some(name) => seen.insert(name.to_owned()),
+            None => return Err(format!("unexpected entry {name:?} in {}", dir.display()).into()),
+        };
+    }
+    if seen.len() != names.len() {
+        return Err(format!("incomplete staged dataset in {}", dir.display()).into());
+    }
+    Ok(())
+}
+
+/// A stage file that another name also reaches (symbolic or hard link) is not
+/// private to the stage.
+fn require_unlinked_file(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    let shared = std::os::unix::fs::MetadataExt::nlink(&meta) != 1;
+    #[cfg(not(unix))]
+    let shared = false;
+    if !meta.is_file() || shared {
+        return Err(format!("{} is not a regular single-link file", path.display()).into());
+    }
+    Ok(())
+}
+
+/// Prove that `stage` is a complete canonical dataset staged for `run_id`: a
+/// real directory holding only `manifest.json` and the `chunks/000000` tables,
+/// each a regular single-link file, whose strict read names this run and whose
+/// rows pass canonical validation. The name alone proves nothing, and a partial
+/// stage cannot be attributed to any run.
+fn prove_own_stage(stage: &Path, run_id: &str) -> Result<()> {
+    let tables: Vec<String> = rs::TableKind::ALL
+        .iter()
+        .map(|kind| format!("{}.parquet", kind.as_str()))
+        .collect();
+    let chunks = stage.join("chunks");
+    exact_entries(stage, &["manifest.json", "chunks"])?;
+    exact_entries(&chunks, &[CHUNK])?;
+    exact_entries(
+        &chunks.join(CHUNK),
+        &tables.iter().map(String::as_str).collect::<Vec<_>>(),
+    )?;
+    require_unlinked_file(&stage.join("manifest.json"))?;
+    for table in &tables {
+        require_unlinked_file(&chunks.join(CHUNK).join(table))?;
+    }
+    let dataset = super::reader::open(stage)?;
+    if !dataset.is_canonical() || dataset.run_id != run_id {
+        return Err("staged dataset belongs to another run".into());
+    }
+    super::canonical::validate(dataset)?;
+    Ok(())
+}
+
+fn require_own_stage(stage: &Path, run_id: &str) -> Result<()> {
+    prove_own_stage(stage, run_id).map_err(|e| {
+        format!(
+            "{}: cannot prove this private staging directory belongs to run {run_id}; it was left untouched, inspect and remove it to continue ({e})",
+            stage.display()
+        )
+        .into()
+    })
+}
+
+/// Remove an abandoned stage of this run only once it is proven complete and
+/// owned. Removal is by the proven names and non-recursive, so anything that
+/// appears after the proof makes it fail instead of disappearing.
+fn discard_own_stage(stage: &Path, run_id: &str) -> Result<()> {
+    require_own_stage(stage, run_id)?;
+    let chunks = stage.join("chunks");
+    let chunk = chunks.join(CHUNK);
+    fs::remove_file(stage.join("manifest.json"))?;
+    for kind in rs::TableKind::ALL {
+        fs::remove_file(chunk.join(format!("{}.parquet", kind.as_str())))?;
+    }
+    fs::remove_dir(&chunk)?;
+    fs::remove_dir(&chunks)?;
+    fs::remove_dir(stage)?;
+    Ok(())
+}
+
+/// Stage the final dataset next to `path`, replacing only a proven complete
+/// staging directory of this same run. Returns the staged manifest digest.
+pub(crate) fn stage_final(path: &Path, run_id: &str, chunk: &Chunk) -> Result<String> {
+    let stage = final_stage_path(path, run_id)?;
+    match fs::symlink_metadata(&stage) {
+        Ok(_) => discard_own_stage(&stage, run_id)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     let staged = canonical::stage(path, run_id, chunk)?.persist();
     super::reader::manifest_sha256(&staged)
 }
@@ -1009,13 +1112,17 @@ pub(crate) fn stage_final(path: &Path, run_id: &str, chunk: &Chunk) -> Result<St
 /// Make the dataset at `path` the one committed by `commitment` (the SHA-256
 /// of its manifest) and return. An existing destination must already be that
 /// exact validated dataset; otherwise the staged copy is verified and renamed
-/// without replacement, or `rebuild` reproduces it from the sealed tasks.
+/// without replacement, or, only when no stage exists, `rebuild` reproduces it
+/// from the sealed tasks. A staging entry not proven to be this run's complete
+/// stage, or a proven stage whose digest differs from `commitment`, is refused
+/// untouched without calling `rebuild`.
 pub(crate) fn adopt_final(
     path: &Path,
     run_id: &str,
     commitment: &str,
     rebuild: impl FnOnce() -> Result<Chunk>,
 ) -> Result<()> {
+    let staged = final_stage_path(path, run_id)?;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if !meta.is_dir() {
@@ -1033,30 +1140,34 @@ pub(crate) fn adopt_final(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let staged: PathBuf = parent.join(publication::Staging::dir_name(run_id));
-    let usable = match fs::symlink_metadata(&staged) {
-        Ok(meta) => {
-            meta.is_dir()
-                && super::reader::manifest_sha256(&staged).is_ok_and(|d| d == commitment)
-                && validate(&staged).is_ok()
+    match fs::symlink_metadata(&staged) {
+        Ok(_) => {
+            require_own_stage(&staged, run_id)?;
+            let digest = super::reader::manifest_sha256(&staged)?;
+            // Rebuilding would first discard this stage, which may be the only
+            // intact copy of the run's results.
+            if digest != commitment {
+                return Err(format!(
+                    "{}: commitment mismatch: the staged dataset of run {run_id} has manifest digest {digest} but the durable commitment is {commitment}; it was left untouched and not rebuilt, inspect and remove it to continue",
+                    staged.display()
+                )
+                .into());
+            }
+            publication::Staging::adopt(staged).publish(path)?;
+            return Ok(());
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
-    };
-    if usable {
-        publication::Staging::adopt(staged).publish(path)?;
-        return Ok(());
     }
     let chunk = rebuild()?;
-    if stage_final(path, run_id, &chunk)? != commitment {
-        publication::Staging::discard_stale(parent, run_id)?;
+    let digest = stage_final(path, run_id, &chunk)?;
+    // This process just created the stage, so dropping it removes only that.
+    let stage = publication::Staging::adopt(staged);
+    if digest != commitment {
+        drop(stage);
         return Err("rebuilt dataset does not match the durable commitment".into());
     }
-    publication::Staging::adopt(staged).publish(path)?;
+    stage.publish(path)?;
     Ok(())
 }
 
@@ -2902,5 +3013,302 @@ mod tests {
             exp.modes_written = 1;
             assert!(read_task(&stage, "run", &exp, None).is_err());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(target_os = "linux")]
+    fn no_rebuild() -> Result<Chunk> {
+        panic!("an unproven stage must be refused before any rebuild")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn final_stage_rejects_unsafe_run_ids_before_any_filesystem_operation() {
+        let scratch = Scratch::new("unsafe-id");
+        let parent = &scratch.0;
+        let nested = parent.join(".fd-stage-a").join("b");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("keep"), b"unrelated").unwrap();
+        let chunk = super::super::canonical_codec::fixture::chunk();
+        let dest = parent.join("ds");
+        for bad in ["a/b", "", "../x", "a/../../b"] {
+            assert!(stage_final(&dest, bad, &chunk).is_err(), "{bad}");
+            assert!(adopt_final(&dest, bad, &"0".repeat(64), no_rebuild).is_err());
+        }
+        assert_eq!(std::fs::read(nested.join("keep")).unwrap(), b"unrelated");
+        assert_eq!(listing(parent), [".fd-stage-a"]);
+        assert_eq!(listing(&nested), ["keep"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn final_stage_refuses_unproven_entries_untouched_and_keeps_same_run_recovery() {
+        use super::super::canonical_codec::fixture::{chunk as fixture, RUN};
+        let scratch = Scratch::new("ownership");
+        let root = &scratch.0;
+        let chunk = fixture();
+        let stage_name = format!(".fd-stage-{RUN}");
+        let case = |name: &str| {
+            let parent = root.join(name);
+            std::fs::create_dir(&parent).unwrap();
+            parent
+        };
+        let refused = |parent: &Path| {
+            let before = listing(parent);
+            let dest = parent.join("ds");
+            let err = stage_final(&dest, RUN, &chunk).unwrap_err().to_string();
+            assert!(err.contains("left untouched"), "{err}");
+            let err = adopt_final(&dest, RUN, &"0".repeat(64), no_rebuild)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("left untouched"), "{err}");
+            assert_eq!(listing(parent), before);
+        };
+
+        // An unrelated directory that merely has the stage name.
+        let foreign = case("foreign");
+        std::fs::create_dir(foreign.join(&stage_name)).unwrap();
+        std::fs::write(foreign.join(&stage_name).join("keep.txt"), b"mine").unwrap();
+        refused(&foreign);
+        assert_eq!(
+            std::fs::read(foreign.join(&stage_name).join("keep.txt")).unwrap(),
+            b"mine"
+        );
+
+        // A link to a genuine stage of this run is never followed or claimed.
+        let target = case("target");
+        let digest = stage_final(&target.join("ds"), RUN, &chunk).unwrap();
+        let linked = case("linked");
+        std::os::unix::fs::symlink(target.join(&stage_name), linked.join(&stage_name)).unwrap();
+        refused(&linked);
+        assert!(std::fs::symlink_metadata(linked.join(&stage_name))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            super::super::reader::manifest_sha256(&target.join(&stage_name)).unwrap(),
+            digest
+        );
+
+        // A genuine stage with unexpected extra content is not removed.
+        let extra = case("extra");
+        stage_final(&extra.join("ds"), RUN, &chunk).unwrap();
+        std::fs::write(extra.join(&stage_name).join("notes.txt"), b"keep").unwrap();
+        refused(&extra);
+        assert_eq!(
+            std::fs::read(extra.join(&stage_name).join("notes.txt")).unwrap(),
+            b"keep"
+        );
+
+        // A partial stage without its manifest cannot be attributed to a run.
+        let partial = case("partial");
+        stage_final(&partial.join("ds"), RUN, &chunk).unwrap();
+        std::fs::remove_file(partial.join(&stage_name).join("manifest.json")).unwrap();
+        let tables = listing(&partial.join(&stage_name).join("chunks").join(CHUNK));
+        refused(&partial);
+        assert_eq!(
+            listing(&partial.join(&stage_name).join("chunks").join(CHUNK)),
+            tables
+        );
+
+        // A complete stage that another run id staged is not this run's.
+        let other = case("other");
+        stage_final(&other.join("ds"), RUN, &chunk).unwrap();
+        std::fs::rename(other.join(&stage_name), other.join(".fd-stage-run-x")).unwrap();
+        let err = stage_final(&other.join("ds"), "run-x", &chunk)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("another run"), "{err}");
+        assert_eq!(listing(&other), [".fd-stage-run-x"]);
+
+        // A proven same-run stage is replaced deterministically, then adopted.
+        let same = case("same");
+        let dest = same.join("ds");
+        assert_eq!(stage_final(&dest, RUN, &chunk).unwrap(), digest);
+        assert_eq!(stage_final(&dest, RUN, &chunk).unwrap(), digest);
+        adopt_final(&dest, RUN, &digest, no_rebuild).unwrap();
+        assert_eq!(listing(&same), ["ds"]);
+        adopt_final(&dest, RUN, &digest, no_rebuild).unwrap();
+        assert_eq!(super::super::validate(&dest).unwrap(), chunk.poses.len());
+
+        // Without any stage the sealed rebuild must match the commitment.
+        let rebuilt = case("rebuilt");
+        adopt_final(&rebuilt.join("ds"), RUN, &digest, || Ok(fixture())).unwrap();
+        assert_eq!(listing(&rebuilt), ["ds"]);
+        // A stage beside another destination is never inspected or removed.
+        assert_eq!(listing(&target), [stage_name.as_str()]);
+        let mismatch = case("mismatch");
+        assert!(adopt_final(&mismatch.join("ds"), RUN, &"0".repeat(64), || Ok(fixture())).is_err());
+        assert!(listing(&mismatch).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn adopt_final_preserves_mismatched_commitment() {
+        use super::super::canonical_codec::fixture::{chunk as fixture, RUN};
+        let scratch = Scratch::new("mismatched-commitment");
+        // A structurally valid dataset of the same run whose coordinates, and
+        // therefore manifest digest, differ from the committed one.
+        let committed = || {
+            let mut chunk = fixture();
+            chunk.poses[1].record.coordinates_xyz[5] = 2.5;
+            chunk
+        };
+        let elsewhere = scratch.0.join("committed");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let commitment = stage_final(&elsewhere.join("ds"), RUN, &committed()).unwrap();
+
+        let parent = scratch.0.join("recovery");
+        std::fs::create_dir(&parent).unwrap();
+        let dest = parent.join("ds");
+        let staged = stage_final(&dest, RUN, &fixture()).unwrap();
+        assert_ne!(staged, commitment);
+        let before = snapshot(&parent);
+
+        // A rebuild would succeed and match, yet it is never invoked.
+        let rebuilt = std::cell::Cell::new(false);
+        let err = adopt_final(&dest, RUN, &commitment, || {
+            rebuilt.set(true);
+            Ok(committed())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("commitment mismatch"), "{err}");
+        assert!(err.contains("left untouched"), "{err}");
+        assert!(!rebuilt.get());
+        assert_eq!(snapshot(&parent), before);
+        assert!(!dest.exists());
+
+        // The preserved stage is still adopted under its own commitment.
+        adopt_final(&dest, RUN, &staged, no_rebuild).unwrap();
+        assert_eq!(listing(&parent), ["ds"]);
+        assert_eq!(
+            super::super::reader::manifest_sha256(&dest).unwrap(),
+            staged
+        );
+        assert_eq!(
+            super::super::validate(&dest).unwrap(),
+            fixture().poses.len()
+        );
+    }
+
+    /// Every entry under `dir` without following links: relative path, link
+    /// target or file bytes, and hard-link count.
+    #[cfg(target_os = "linux")]
+    fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>, u64)> {
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+        let mut entries = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(current) = pending.pop() {
+            for entry in std::fs::read_dir(current).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                let content = if meta.is_dir() {
+                    pending.push(path.clone());
+                    Vec::new()
+                } else if meta.is_file() {
+                    std::fs::read(&path).unwrap()
+                } else {
+                    std::fs::read_link(&path)
+                        .unwrap()
+                        .as_os_str()
+                        .as_bytes()
+                        .to_vec()
+                };
+                let name = path.strip_prefix(dir).unwrap().to_path_buf();
+                entries.push((name, content, meta.nlink()));
+            }
+        }
+        entries.sort();
+        entries
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn final_stage_rejects_linked_or_invalid_tables() {
+        use super::super::canonical_codec::{self as codec, fixture};
+        use super::super::{canonical, reader};
+        let scratch = Scratch::new("linked-invalid");
+        let chunk = fixture::chunk();
+        let run = fixture::RUN;
+        let stage_name = format!(".fd-stage-{run}");
+        let table = format!("chunks/{CHUNK}/poses.parquet");
+        let staged = |name: &str| {
+            let parent = scratch.0.join(name);
+            std::fs::create_dir(&parent).unwrap();
+            let digest = stage_final(&parent.join("ds"), run, &chunk).unwrap();
+            let stage = parent.join(&stage_name);
+            (parent, stage, digest)
+        };
+        // The commitment is the stage's own manifest digest, so only the
+        // ownership proof stands between the stage and adoption.
+        let refused = |parent: &Path, commitment: &str| {
+            let before = snapshot(parent);
+            let dest = parent.join("ds");
+            let err = stage_final(&dest, run, &chunk).unwrap_err().to_string();
+            assert!(err.contains("left untouched"), "{err}");
+            assert_eq!(snapshot(parent), before);
+            let err = adopt_final(&dest, run, commitment, no_rebuild)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("left untouched"), "{err}");
+            assert_eq!(snapshot(parent), before);
+            assert!(!dest.exists());
+        };
+
+        for (tag, file) in [("manifest", "manifest.json"), ("table", table.as_str())] {
+            // A second hard link outside the stage leaves its content valid.
+            let (parent, stage, digest) = staged(&format!("hard-{tag}"));
+            std::fs::hard_link(stage.join(file), parent.join("alias")).unwrap();
+            assert!(reader::open(&stage).is_ok());
+            refused(&parent, &digest);
+
+            let (parent, stage, digest) = staged(&format!("soft-{tag}"));
+            std::fs::rename(stage.join(file), parent.join("target")).unwrap();
+            std::os::unix::fs::symlink(parent.join("target"), stage.join(file)).unwrap();
+            refused(&parent, &digest);
+        }
+
+        // Matching footers, lengths and digests around rows that break the
+        // rank invariant. The writer refuses such rows, so assemble the stage
+        // from its table writer directly.
+        let parent = scratch.0.join("rows");
+        let stage = parent.join(&stage_name);
+        let tables = stage.join("chunks").join(CHUNK);
+        std::fs::create_dir_all(&tables).unwrap();
+        let mut bad = fixture::chunk();
+        bad.poses[0].record.rank = Some(3);
+        let descriptors: Vec<String> = rs::TableKind::ALL
+            .iter()
+            .map(|kind| {
+                let rows = bad.table_rows(*kind, CHUNK);
+                let batches = codec::table_batches(*kind, &rows, run, CHUNK).unwrap();
+                let path = tables.join(format!("{}.parquet", kind.as_str()));
+                super::super::write_table(&path, kind.as_str(), &batches).unwrap()
+            })
+            .collect();
+        std::fs::write(
+            stage.join("manifest.json"),
+            format!(
+                "{{\"schema\":\"{}\",\"run_id\":\"{run}\",\"chunk_id\":\"{CHUNK}\",\
+                 \"status\":\"completed\",\"tables\":[{}]}}\n",
+                canonical::SCHEMA_ID,
+                descriptors.join(",")
+            ),
+        )
+        .unwrap();
+        let opened = reader::open(&stage).unwrap();
+        assert!(canonical::validate(opened).is_err());
+        let digest = reader::manifest_sha256(&stage).unwrap();
+        refused(&parent, &digest);
     }
 }

@@ -15,26 +15,20 @@ pub(super) struct Staging {
 }
 
 impl Staging {
-    pub(super) fn dir_name(id: &str) -> String {
-        format!(".fd-stage-{id}")
-    }
-
-    /// Remove a staging directory an interrupted process of this run left.
-    pub(super) fn discard_stale(parent: &Path, id: &str) -> io::Result<()> {
-        let path = parent.join(Self::dir_name(id));
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
-            Ok(_) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "staging path is not a real directory",
-            )),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
+    /// Private staging directory of `id` under `parent`. The id is checked
+    /// before any filesystem use, so it always names a single child entry.
+    pub(super) fn path_of(parent: &Path, id: &str) -> io::Result<PathBuf> {
+        if !super::canonical::valid_run_id(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staging id must be 1-64 characters of [A-Za-z0-9._-]",
+            ));
         }
+        Ok(parent.join(format!(".fd-stage-{id}")))
     }
 
     pub(super) fn new(parent: &Path, id: &str) -> io::Result<Self> {
-        let path = parent.join(Self::dir_name(id));
+        let path = Self::path_of(parent, id)?;
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -144,6 +138,27 @@ mod tests {
         );
         assert_eq!(fs::read_dir(dest).unwrap().count(), 0);
         assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn canonical_staging_ids_are_checked_before_any_filesystem_use() {
+        let parent = std::env::temp_dir().join(random_id().unwrap());
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(parent.join(".fd-stage-a")).unwrap();
+        for bad in ["a/b", "", "../x", &"x".repeat(65)] {
+            assert_eq!(
+                Staging::path_of(&parent, bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(Staging::new(&parent, bad).is_err());
+        }
+        assert_eq!(fs::read_dir(parent.join(".fd-stage-a")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(
+            Staging::path_of(&parent, "run-0.x_1").unwrap(),
+            parent.join(".fd-stage-run-0.x_1")
+        );
         fs::remove_dir_all(parent).unwrap();
     }
 }

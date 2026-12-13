@@ -4286,8 +4286,10 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             .collect();
         if let Some(path) = cfg.parquet_dir.as_deref().filter(|_| cfg.canonical_results) {
             // A new journal never adopts an existing dataset: refuse before
-            // creating any output. An existing journal decides below.
-            if !journal::is_journal_root(&out_dir).map_err(exec_err)? {
+            // creating any output. A root without a journal log (even with a
+            // private directory left by an interrupted header) starts a new
+            // journal; an existing journal decides below.
+            if !journal::has_journal_log(&out_dir).map_err(exec_err)? {
                 result_dataset::check_destination(path, &out_dir).map_err(usage_err)?;
             }
         }
@@ -5202,6 +5204,57 @@ mod tests {
             .poses
             .iter()
             .all(|(_, a)| a == &format!("{}#attempt-1", known.task_id)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonical_resume_without_journal_log_refuses_existing_dataset_before_any_output() {
+        let _guard = journal::JOURNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch = OwnedResumeScratch::new("headerless");
+        let dir = &scratch.0;
+        let out = dir.join("headerless-out");
+        let dataset = dir.join("headerless-ds");
+        // An interrupted header publication leaves only the private directory.
+        let private = out.join(".screen-journal");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("header-stale"), b"partial").unwrap();
+        fs::create_dir(&dataset).unwrap();
+        fs::write(dataset.join("keep.txt"), b"prior").unwrap();
+        let names = |path: &Path| {
+            let mut names: Vec<String> = fs::read_dir(path)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let args = canonical_resume_args(dir, "headerless");
+        let (code, message) = run(&args).unwrap_err();
+        assert_eq!(code, 2, "{message}");
+        assert!(
+            message.contains("--parquet-dir must name a new directory"),
+            "{message}"
+        );
+        assert_eq!(names(&out), [".screen-journal"]);
+        assert_eq!(names(&private), ["header-stale"]);
+        assert_eq!(fs::read(private.join("header-stale")).unwrap(), b"partial");
+        assert_eq!(names(&dataset), ["keep.txt"]);
+        assert_eq!(fs::read(dataset.join("keep.txt")).unwrap(), b"prior");
+
+        // The same root with an unused destination starts a new journal.
+        let mut args = args;
+        let at = args.iter().position(|a| a == "--parquet-dir").unwrap() + 1;
+        let fresh = dir.join("headerless-fresh-ds");
+        args[at] = fresh.to_str().unwrap().to_owned();
+        let (code, message) = run(&args).unwrap_err();
+        assert_eq!(code, 1, "{message}");
+        assert!(out.join("journal.jsonl").is_file());
+        assert!(fresh.join("manifest.json").is_file());
+        assert_eq!(parquet::read_histories(&fresh).len(), 4);
+        assert_eq!(fs::read(dataset.join("keep.txt")).unwrap(), b"prior");
+        assert_eq!(names(&dataset), ["keep.txt"]);
     }
 
     #[cfg(target_os = "linux")]

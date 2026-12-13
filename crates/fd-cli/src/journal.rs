@@ -114,6 +114,12 @@ pub(super) fn is_journal_root(root: &Path) -> Result<bool> {
     Ok(exists(&root.join(JOURNAL))? || exists(&root.join(PRIVATE))?)
 }
 
+/// Whether `root` holds a journal log. A private directory alone (an
+/// interrupted header publication) carries no committed run.
+pub(super) fn has_journal_log(root: &Path) -> Result<bool> {
+    exists(&root.join(JOURNAL))
+}
+
 pub(super) fn read_input(path: &Path, cap: u64) -> Result<Option<Vec<u8>>> {
     let file = match open_regular(path, OpenOptions::new().read(true)) {
         Ok(file) => file,

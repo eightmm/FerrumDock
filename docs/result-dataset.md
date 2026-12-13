@@ -235,15 +235,40 @@ journal (no second runtime or database):
   directory, runs the same strict `read_task` check against the committed
   terminal and preflight input measurements, and composes the final chunk in
   manifest order within the shared byte and row caps. Memory holds one task
-  chunk at a time plus the capped final chunk (at most 4096 tasks, 32768 poses).
+  chunk at a time plus the final chunk, which the screen preflight caps at 1024
+  tasks and 16384 poses.
 - Finalization stages the final dataset in a private sibling of `NEW_DIR`,
   writes its `manifest.json` SHA-256 into the `finalized` journal event, renames
   it without replacement, and only then publishes the batch files. An existing
   destination is adopted only when its manifest digest equals that durable
   commitment and it validates. Any uncommitted or mismatched destination is
-  refused and left untouched. If both the destination and the staged copy are
-  gone, the dataset is rebuilt from the sealed tasks and accepted only if its
-  digest equals the commitment.
+  refused and left untouched. If the destination is gone but the stage is
+  proven to be this run's complete stage with a manifest digest different from
+  the commitment, recovery fails with a commitment mismatch error, leaves the
+  stage byte-identical, publishes nothing and does not rebuild. A stage that
+  fails the proof is refused untouched with its cause, and an I/O error while
+  reading a proven stage's manifest is returned unchanged; neither rebuilds.
+  Only when both the destination
+  and the staged copy are gone is the dataset rebuilt from the sealed tasks and
+  accepted only if its digest equals the commitment.
+- The private stage is `.fd-stage-<run_id>` in the parent of `NEW_DIR`. Its
+  name proves nothing: the run id is validated before any filesystem
+  operation, and an existing stage is replaced, adopted or removed only after
+  it is proven to be this run's complete stage (a real directory holding
+  exactly `manifest.json` and the four `chunks/000000` tables, each of the five
+  a regular file with a single hard link and not a symbolic link, whose strict
+  read names this run and whose rows pass canonical validation). Replacing such
+  an abandoned stage removes only
+  those proven names, without recursion. A stage that this process just created
+  or proved is removed recursively if its publication fails or a rebuilt
+  digest mismatches. An unrelated, linked, partial, invalid or otherwise unexpected
+  entry under that name is refused and left untouched. A stage interrupted before its
+  `manifest.json` was written cannot be attributed to any run, so resume stops
+  until it is inspected and removed manually.
+- In canonical mode, an output root that has only `.screen-journal` and no
+  `journal.jsonl` (an interrupted header publication) starts a new journal, so
+  an existing `NEW_DIR` is refused before any header, task directory or other
+  file is created.
 - Attempt history retains every prior interrupted attempt in order as a
   `failed` row (`<task>#attempt-<n>` starting from `0`). Each prior attempt
   records known spent effort when the journal observed both search and
@@ -272,7 +297,11 @@ journal (no second runtime or database):
   a different unused `--parquet-dir` publishes to the newly supplied path, and
   resuming a finalized journal when `--parquet-dir` is absent rebuilds the
   committed dataset at that path once its manifest digest matches the journal
-  commitment.
+  commitment. When the new `--parquet-dir` has a different parent, staging and
+  any rebuild happen beside the new path. A stage left in the previous parent
+  is never inspected, reused or removed and remains there until removed
+  manually. The destination parent is not locked, so a concurrent process that
+  replaces a stage between its ownership check and removal is not excluded.
 
 ## Mixed-profile CPU rescore preview
 
