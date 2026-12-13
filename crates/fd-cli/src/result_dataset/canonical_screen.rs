@@ -305,9 +305,11 @@ impl Collector {
                 .into());
             }
         }
-        let (chunk, sizes) = match (captured, t.completed, t.kind) {
-            (Some(c), true, _) if c.status == RunStatus::Completed => (c.chunk, Some(c.sizes)),
-            (Some(c), false, "no_valid_pose") if c.status == RunStatus::NoValidPose => {
+        let (chunk, sizes) = match (captured, t.completed, t.cancelled, t.kind) {
+            (Some(c), true, false, "") if c.status == RunStatus::Completed => {
+                (c.chunk, Some(c.sizes))
+            }
+            (Some(c), false, false, "no_valid_pose") if c.status == RunStatus::NoValidPose => {
                 (c.chunk, Some(c.sizes))
             }
             (Some(_), ..) => {
@@ -317,7 +319,7 @@ impl Collector {
                 )
                 .into())
             }
-            (None, true, _) | (None, false, "no_valid_pose") => {
+            (None, true, ..) | (None, false, false, "no_valid_pose") => {
                 return Err(format!(
                     "task '{}': canonical publication invariant violated: no captured run record",
                     t.id
@@ -595,19 +597,26 @@ pub(crate) fn read_task(
     {
         return Err("sealed task dataset identity disagrees with the journal terminal".into());
     }
-    let (status, _) = outcome(expected)?;
+    let (status, expected_code, _) = outcome(expected)?;
     let status_ok = record.status == status
+        && record.error_code.as_deref() == expected_code
         && match status {
             TaskStatus::Completed => {
                 record.retained_count == expected.modes_written as u64
                     && chunk.poses.len() == expected.modes_written
             }
-            TaskStatus::NoValidPose => chunk.poses.is_empty(),
+            TaskStatus::NoValidPose => {
+                expected.modes_written == 0 && record.retained_count == 0 && chunk.poses.is_empty()
+            }
             _ => {
-                chunk.poses.is_empty() && chunk.molecules.is_empty() && chunk.conformers.is_empty()
+                expected.modes_written == 0
+                    && record.retained_count == 0
+                    && chunk.poses.is_empty()
+                    && chunk.molecules.is_empty()
+                    && chunk.conformers.is_empty()
             }
         };
-    let captured = expected.completed || expected.kind == "no_valid_pose";
+    let captured = !expected.cancelled && (expected.completed || expected.kind == "no_valid_pose");
     if captured && sizes.is_none() {
         return Err(
             "sealed task has no measured input sizes (journal record predates them)".into(),
@@ -635,33 +644,55 @@ fn rejection_attempt(prior: usize, current: Option<u64>) -> Option<AttemptStatus
 /// Terminal status and final attempt the journal's terminal record implies.
 /// A preparation or admission rejection has a final attempt only per
 /// `rejection_attempt`.
-fn outcome(expected: &Expected<'_>) -> Result<(TaskStatus, Option<AttemptStatus>)> {
+fn outcome(
+    expected: &Expected<'_>,
+) -> Result<(TaskStatus, Option<&'static str>, Option<AttemptStatus>)> {
     use AttemptStatus::{Cancelled as AttemptCancelled, Failed, Succeeded};
-    Ok(match (expected.completed, expected.kind) {
-        (true, _) => (TaskStatus::Completed, Some(Succeeded)),
-        (false, "no_valid_pose") => (TaskStatus::NoValidPose, Some(Succeeded)),
-        _ if expected.cancelled => (TaskStatus::Cancelled, Some(AttemptCancelled)),
-        (false, "preparation" | "admission") => {
-            let (current, prior) = expected
-                .attempts
-                .split_last()
-                .ok_or("sealed task attempts disagree with the journal")?;
-            (
-                TaskStatus::Rejected,
-                rejection_attempt(prior.len(), *current),
-            )
-        }
-        (false, "receptor-grid" | "search" | "write") => {
-            (TaskStatus::ExecutionFailed, Some(Failed))
-        }
-        (false, other) => {
-            return Err(format!(
-                "task '{}': failure kind '{other}' has no canonical terminal status",
-                expected.id
-            )
-            .into())
-        }
-    })
+    if expected.completed && expected.cancelled {
+        return Err("sealed task dataset status disagrees with the journal terminal".into());
+    }
+    Ok(
+        match (expected.completed, expected.cancelled, expected.kind) {
+            (true, false, "") => (TaskStatus::Completed, None, Some(Succeeded)),
+            (true, false, _) => {
+                return Err("sealed task dataset status disagrees with the journal terminal".into())
+            }
+            (false, true, _) => (TaskStatus::Cancelled, None, Some(AttemptCancelled)),
+            (false, false, "no_valid_pose") => (TaskStatus::NoValidPose, None, Some(Succeeded)),
+            (false, false, kind @ ("preparation" | "admission")) => {
+                let (current, prior) = expected
+                    .attempts
+                    .split_last()
+                    .ok_or("sealed task attempts disagree with the journal")?;
+                let code = if kind == "preparation" {
+                    "preparation_failed"
+                } else {
+                    "admission_rejected"
+                };
+                (
+                    TaskStatus::Rejected,
+                    Some(code),
+                    rejection_attempt(prior.len(), *current),
+                )
+            }
+            (false, false, kind @ ("receptor-grid" | "search" | "write")) => {
+                let code = match kind {
+                    "receptor-grid" => "receptor_grid_failed",
+                    "search" => "search_failed",
+                    _ => "result_write_failed",
+                };
+                (TaskStatus::ExecutionFailed, Some(code), Some(Failed))
+            }
+            (false, false, other) => {
+                return Err(format!(
+                    "task '{}': failure kind '{other}' has no canonical terminal status",
+                    expected.id
+                )
+                .into())
+            }
+            (true, true, _) => unreachable!(),
+        },
+    )
 }
 
 /// The sealed attempts must be exactly the journal's: same order and IDs, the
@@ -672,7 +703,7 @@ fn outcome(expected: &Expected<'_>) -> Result<(TaskStatus, Option<AttemptStatus>
 fn check_attempts(record: &TaskRecord, chunk: &Chunk, expected: &Expected<'_>) -> Result<()> {
     const MISMATCH: &str = "sealed task attempts disagree with the journal";
     let journal = &expected.attempts;
-    let (status, final_status) = outcome(expected)?;
+    let (status, _, final_status) = outcome(expected)?;
     let sealed = journal
         .len()
         .saturating_sub(usize::from(final_status.is_none()));
@@ -1339,15 +1370,30 @@ mod tests {
     struct Scratch(std::path::PathBuf);
     impl Scratch {
         fn new(tag: &str) -> Self {
-            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "fd-canon-screen-{tag}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let pid = std::process::id();
+            Self::create_in(&std::env::temp_dir(), |_| {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                format!("fd-canon-screen-{tag}-{pid}-{nanos}-{seq}")
+            })
+        }
+
+        fn create_in(base: &Path, mut next_name: impl FnMut(u32) -> String) -> Self {
+            for attempt in 0..64 {
+                let path = base.join(next_name(attempt));
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                match builder.create(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("cannot create scratch directory ({e})"),
+                }
+            }
+            panic!("no unused scratch directory name");
         }
     }
     impl Drop for Scratch {
@@ -1979,6 +2025,179 @@ mod tests {
             box_identity([0.0, 0.0, 0.0, 1.0, 1.0, 2.0])
         );
         assert!(json_box_identity("/nonexistent/box.json").is_none());
+    }
+
+    #[test]
+    fn cancelled_task_retains_one_cancelled_attempt_and_honors_effort_evidence() {
+        let scratch = Scratch::new("cancelled-effort");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&scratch.0).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let existing = scratch.0.join("collide");
+        std::fs::create_dir(&existing).unwrap();
+        let sentinel = existing.join("keep.txt");
+        std::fs::write(&sentinel, b"intact").unwrap();
+        let owned_path = {
+            let inner = Scratch::create_in(&scratch.0, |attempt| {
+                if attempt == 0 {
+                    "collide".to_owned()
+                } else {
+                    format!("fresh-{attempt}")
+                }
+            });
+            assert_eq!(inner.0, scratch.0.join("fresh-1"));
+            inner.0.clone()
+        };
+        assert!(!owned_path.exists());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"intact");
+
+        // Complete zero-work evidence publishes zero while incomplete accounting stays unknown.
+        let mut known_zero = terminal("/r", "/l", RequestedBox::Json("/b1"));
+        known_zero.id = "cancel-known-zero";
+        known_zero.ordinal = 0;
+        known_zero.cancelled = true;
+        known_zero.kind = "";
+        known_zero.search_evaluations = 0;
+        known_zero.direct_evaluations = 0;
+        known_zero.evaluations_complete = true;
+
+        let mut unknown_zero = terminal("/r", "/l", RequestedBox::Json("/b1"));
+        unknown_zero.id = "cancel-unknown-zero";
+        unknown_zero.ordinal = 1;
+        unknown_zero.cancelled = true;
+        unknown_zero.kind = "search";
+        unknown_zero.search_evaluations = 0;
+        unknown_zero.direct_evaluations = 0;
+        unknown_zero.evaluations_complete = false;
+
+        let mut unknown_partial = terminal("/r", "/l", RequestedBox::Json("/b1"));
+        unknown_partial.id = "cancel-unknown-partial";
+        unknown_partial.ordinal = 2;
+        unknown_partial.cancelled = true;
+        unknown_partial.kind = "search";
+        unknown_partial.search_evaluations = 19;
+        unknown_partial.direct_evaluations = 2;
+        unknown_partial.evaluations_complete = false;
+
+        let dataset = scratch.0.join("dataset");
+        Collector::new(admitted(&[("/b1", "sha256:b1")]))
+            .publish(
+                &dataset,
+                "run-cancelled",
+                &[known_zero, unknown_zero, unknown_partial],
+            )
+            .unwrap();
+        super::validate(&dataset).unwrap();
+        let chunk = super::canonical::read(super::reader::open(&dataset).unwrap()).unwrap();
+
+        assert!(chunk.molecules.is_empty());
+        assert!(chunk.conformers.is_empty());
+        assert!(chunk.poses.is_empty());
+        assert_eq!(chunk.tasks.len(), 3);
+
+        for (task, expected_id, expected_work) in [
+            (&chunk.tasks[0], "cancel-known-zero", Some(0)),
+            (&chunk.tasks[1], "cancel-unknown-zero", None),
+            (&chunk.tasks[2], "cancel-unknown-partial", None),
+        ] {
+            let rec = &task.record;
+            assert_eq!(rec.task_id, expected_id);
+            assert_eq!(rec.status, TaskStatus::Cancelled);
+            assert_eq!(rec.error_code, None);
+            assert_eq!(rec.retained_count, 0);
+            assert_eq!(rec.execution_identity_id, None);
+            assert_eq!(rec.work_evaluations, expected_work);
+            assert!(rec.rank_scopes.is_empty());
+            assert_eq!(rec.attempts.len(), 1);
+            let attempt = &rec.attempts[0];
+            assert_eq!(attempt.attempt_id, rs::attempt_id(expected_id, 0));
+            assert_eq!(attempt.retry_ordinal, 0);
+            assert_eq!(attempt.status, AttemptStatus::Cancelled);
+            assert_eq!(attempt.spent_evaluations, expected_work);
+            assert_eq!(attempt.execution_identity_id, None);
+            assert_eq!(
+                task.error_message.as_deref(),
+                Some("task cancelled before a result was produced")
+            );
+        }
+
+        let mut collector = Collector::new(admitted(&[("/b1", "sha256:b1")]));
+        collector.make_durable();
+        let preflight = (
+            collector.preflight_size("/r"),
+            collector.preflight_size("/l"),
+        );
+        for (tag, id, ordinal, complete, search_ev, direct_ev, final_spent, total_work) in [
+            (
+                "seal-known",
+                "cancel-resumed-known",
+                0,
+                true,
+                0,
+                0,
+                Some(0),
+                Some(5),
+            ),
+            (
+                "seal-unknown",
+                "cancel-resumed-unknown",
+                1,
+                false,
+                19,
+                2,
+                None,
+                None,
+            ),
+        ] {
+            let mut resumed = terminal("/r", "/l", RequestedBox::Json("/b1"));
+            resumed.id = id;
+            resumed.ordinal = ordinal;
+            resumed.cancelled = true;
+            resumed.kind = "cancelled";
+            resumed.search_evaluations = search_ev;
+            resumed.direct_evaluations = direct_ev;
+            resumed.evaluations_complete = complete;
+            resumed.prior_attempts = vec![Some(5)];
+            let stage = scratch.0.join(tag);
+            std::fs::create_dir(&stage).unwrap();
+            assert_eq!(
+                collector
+                    .seal_task("run-cancelled", &stage, &resumed)
+                    .unwrap(),
+                None
+            );
+            let exp = Expected {
+                id,
+                ordinal,
+                completed: false,
+                cancelled: true,
+                kind: "cancelled",
+                modes_written: 0,
+                attempts: vec![Some(5), final_spent],
+                preflight: preflight.clone(),
+            };
+            let adopted = read_task(&stage, "run-cancelled", &exp, None).unwrap();
+            let rec = &adopted.chunk.tasks[0].record;
+            assert_eq!(rec.status, TaskStatus::Cancelled);
+            assert_eq!(rec.work_evaluations, total_work);
+            assert_eq!(rec.attempts.len(), 2);
+            assert_eq!(rec.attempts[0].status, AttemptStatus::Failed);
+            assert_eq!(rec.attempts[0].spent_evaluations, Some(5));
+            assert_eq!(rec.attempts[1].status, AttemptStatus::Cancelled);
+            assert_eq!(rec.attempts[1].spent_evaluations, final_spent);
+            if !complete {
+                let mut forged_exp = Expected {
+                    attempts: vec![Some(5), Some(21)],
+                    ..exp
+                };
+                assert!(read_task(&stage, "run-cancelled", &forged_exp, None).is_err());
+                forged_exp.attempts = vec![Some(5), Some(0)];
+                assert!(read_task(&stage, "run-cancelled", &forged_exp, None).is_err());
+            }
+        }
     }
 
     fn atom() -> fd_core::result_schema::AtomIdentity {
@@ -2648,6 +2867,40 @@ mod tests {
                 torsion.moving_atoms.clear();
                 assert!(check_sizes(&forged, &sizes, &e).is_err(), "emptied torsion");
             }
+        }
+    }
+
+    #[test]
+    fn read_task_binds_error_code_and_zero_modes_on_non_completed_terminals() {
+        let (nvp_dir, mut nvp_exp, nvp_sizes) = real_sealed_task(0, &[]);
+        nvp_exp.modes_written = 1;
+        assert!(read_task(&nvp_dir.0, "run", &nvp_exp, Some(nvp_sizes)).is_err());
+
+        let scratch = Scratch::new("unresolved-bind");
+        let mut collector = Collector::new(admitted(&[]));
+        collector.make_durable();
+        for (tag, kind, wrong_kind) in [
+            ("prep", "preparation", "admission"),
+            ("search", "search", "write"),
+        ] {
+            let stage = scratch.0.join(tag);
+            std::fs::create_dir(&stage).unwrap();
+            let mut t = terminal("/r", "/l", RequestedBox::Explicit([0.0; 6]));
+            t.kind = kind;
+            t.evaluations_complete = true;
+            assert_eq!(collector.seal_task("run", &stage, &t).unwrap(), None);
+
+            let mut exp = expected(vec![Some(0)]);
+            exp.id = "same";
+            exp.kind = kind;
+            read_task(&stage, "run", &exp, None).unwrap();
+
+            exp.kind = wrong_kind;
+            assert!(read_task(&stage, "run", &exp, None).is_err());
+
+            exp.kind = kind;
+            exp.modes_written = 1;
+            assert!(read_task(&stage, "run", &exp, None).is_err());
         }
     }
 }

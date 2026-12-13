@@ -23,11 +23,39 @@ fn complex_file(id: &str, name: &str) -> String {
 }
 
 fn scratch(label: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("ferrumdock-screen-{label}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::io::ErrorKind;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    // Exclusive create_dir rejects existing paths so callers clean up only owned directories.
+    for attempt in 0..256_u32 {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(pid);
+        hasher.write_usize(seq);
+        hasher.write_u32(attempt);
+        hasher.write_u128(nanos);
+        let nonce = hasher.finish();
+        let name = format!("ferrumdock-screen-{label}-{pid}-{seq}-{nonce:016x}");
+        let dir = base.join(name);
+        match fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => panic!("create scratch {} ({err})", dir.display()),
+        }
+    }
+    panic!(
+        "exhausted exclusive scratch directory attempts for {label} in {}",
+        base.display()
+    );
 }
 
 /// One manifest entry docking the ligand of `complex` into its own box.

@@ -45,13 +45,20 @@ feasible, no recluster, no truncation); legacy `minimize` reclusters feasible
 poses (all poses when none is feasible) on post-minimization heavy
 coordinates with the configured RMSD metric.
 
-Strict canonical (`--result-schema v1`, `StrictFeasible`): a pose is eligible
-only if its final box feasibility holds and its final all-atom coordinates
-pass the shared `validate_geometry` (finite, no steric clash). Ineligible
-poses are never selected and there is no all-invalid fallback. Per-pose
-evaluations stay counted. With zero eligible poses the dock caller publishes
-the existing `no_valid_pose` manifest with zero poses and returns the
-`no_valid_pose` error, so no `Completed` manifest or fabricated pose exists.
+Strict canonical eligibility (`StrictFeasible`) applies to the direct rescore
+path, `--result-schema v1` with `--refine-direct rescore`. A pose is eligible
+only if its final heavy atoms satisfy box feasibility and its final all-atom
+coordinates pass the shared `validate_geometry`. That call rejects non-finite
+coordinates and ligand atom pairs without a direct bond that sit closer than
+0.5 Å. Invalid geometry inputs, such as an out-of-range bond index, remain
+hard errors. Ineligible poses are never selected and there is no all-invalid
+fallback. Per-pose evaluations stay counted. With zero eligible poses the dock
+caller publishes the existing `no_valid_pose` manifest with zero poses and
+returns the `no_valid_pose` error, so no `Completed` manifest or fabricated
+pose exists.
+
+The plain v1 path (`--refine-direct none`) builds its pose records from the
+grid search candidates and does not run this final geometry check.
 
 Scope: no new schema, no multi-seed (R3b), no screen/research API wiring, no
 physics/default change.
@@ -61,12 +68,23 @@ strict), tie/-0.0 order and recluster; `dock.rs`
 `strict_canonical_rescore_excludes_rejected_poses_and_never_fabricates`
 covers mixed, all-rejected and legacy replay on 3ptb through the real
 `refine_candidates_direct`; `dock_real_pdb` exercises the CPU modes.
-Limits: no hardware (GPU) run; the all-rejected caller publication reuses the
-existing no-valid-pose path but is not exercised end to end; strict geometry
-checks only finite/clash, not bond-length, valence or protein–ligand
-criteria, and `--result-schema v1` still rejects `minimize`/Ferrum
-refinement, so strict reclustering is unit-tested only; search-time and final
-geometry stay separate; selection is not bit-compared with pre-R3a output.
+`dock.rs` `strict_canonical_no_valid_pose_keeps_search_effort_and_direct_work`
+covers the all-rejected caller publication through
+`finish_nodes_with_refinement_spend`. It checks the `no_valid_pose` manifest
+with no ranked pose, the absent `poses.pdbqt`, the `tasks.parquet` status with
+zero retained poses, and counted work equal to the search evaluations plus the
+direct evaluations. The test drives the real Rust caller with constructed
+search results.
+
+This evidence has limits. It includes no new end-to-end CLI run and no live
+GPU result. Both `dock.rs` tests reject poses through a box exit. The
+no-valid-pose candidate is flagged feasible by search while its final direct
+coordinates leave the box. Clash rejection at this caller has no test here,
+and `ws17_finalization.rs` covers the clash rule of `validate_geometry`.
+Strict geometry has no bond-length, valence or intermolecular (protein–ligand)
+qualification. `--result-schema v1` still rejects `minimize` and Ferrum
+refinement, so strict reclustering is unit-tested only. Search-time and final
+geometry stay separate. Selection is not bit-compared with pre-R3a output.
 
 ## E02: Scientific and integrity acceptance matrix
 
@@ -163,25 +181,37 @@ jobs or activate deferred FerrumScore fitting/bulk data generation.
 `dock --result-schema v1 --parquet-dir NEW_DIR --seeds A,B,…` (CPU, Vina or
 Vinardo, `--refine-direct none|rescore`) publishes one `fd-result-v1` dataset
 with one task and one attempt per declared seed in input order, built from the
-in-memory run records. Success rows carry hard-refined valid coordinates;
-`no_valid_pose` and `execution_failed` seeds carry none. Failed-seed effort is
+in-memory run records. The writer treats a pose not marked feasible as a
+publication error. Only `rescore` adds the final box and geometry check of R3a,
+so `none` rows have no final geometry qualification. `no_valid_pose` and `execution_failed` seeds carry no
+pose rows. Failed-seed effort is
 exact when the failed run reports it complete, otherwise unknown, and no
 execution identity is recorded for it. Every seed's request digest comes from
 the same resolved request inputs (including actual starting receptor/ligand
 conformer identities and verified prepared input digests) plus its seed,
 independent of outcome, and equals the single-seed digest. Single-seed and preview defaults are unchanged.
-Boundaries are enforced at argument parsing, before any allocation or work:
-the 4096-seed cap applies to `--num-seeds` and `--seeds` before expansion, and
-the scope requires `--search-strategy mc` without `--refine-top-k`,
-`--restraints-json` or `--precondition`, because the shared request digest does
-not carry a refinement selection. A shared CPU grid-build failure after request
-and chemistry admission publishes zero-work `execution_failed` tasks in seed
-order; other setup failures (parse, chemistry preparation, output checks) occur
-before any task exists and publish no dataset, so not every setup failure is
-captured.
+Admission runs in this order, all before search. The 4096-seed cap applies
+during parsing, before `--num-seeds` or `--seeds` expands. The scope check
+(`--search-strategy mc` without `--refine-top-k`, `--restraints-json` or
+`--precondition`, because the shared request digest does not carry a refinement
+selection) also runs during parsing. The pose cap applies after expansion. The
+retained pose atom bound applies after chemistry preparation. A request rejected
+by any of these steps leaves previous `--overwrite` outputs in place and creates
+no dataset. A shared CPU grid-build failure after admission publishes zero-work
+`execution_failed` tasks in seed order. Other setup failures (parse, chemistry
+preparation, output checks) occur before any task exists and publish no dataset,
+so not every setup failure is captured.
 Not covered: CUDA multi-seed, LGA/CSA or other searches, minimize, Ferrum
 refinement, screen, and any schema change. Qualification of large seed counts
 and hardware remains open.
+
+CPU evidence for R3b on Rust 1.85.1 comes from `ws28c_canonical_dock_cli.rs`,
+the `canonical_dock.rs` unit tests, the `strict_canonical` tests and
+`ws28c_canonical_tsv_export.rs`. The CLI tests check per-task `final` scopes and
+rank restart, zero work and absent execution identity after a grid-build
+failure, preserved outputs after atom-bound and box rejection, and stale
+artifact removal after an accepted overwrite. No GPU run is part of this
+evidence.
 
 ## R3c: fresh CPU screen canonical rows (scope)
 
@@ -204,39 +234,49 @@ commit), binds the schema in the plan, composes the final dataset in manifest
 order from those sealed records and commits its manifest digest in the
 `finalized` event before the no-replace rename and before the batch completion
 marker (see `docs/result-dataset.md`). The legacy flat journal and preview resume
-rejection are unchanged. Interruption evidence: `screen::tests::canonical_resume_*`
-(process exit at `after_observed`, `before_seal`, `after_seal`,
-`after_task_publication`, `before_finalized`, `after_finalized`, `after_dataset`,
-`after_manifest`, dataset equal to the uninterrupted run after excluding run-id
-derived columns), `screen_cli` `canonical_resume_*` (real CLI fresh/idempotent,
+rejection are unchanged. Interruption evidence comes from
+`screen::tests::canonical_resume_*` (injected process exit at the named
+`after_observed`, `before_seal`, `after_seal`, `after_task_publication`,
+`before_finalized`, `after_finalized`, `after_dataset` and `after_manifest`
+journal checkpoints, non-history cells equal to the uninterrupted run after
+excluding run-id-derived and attempt-history columns, attempt rows matched to
+the journal, and precommit staged-dataset rejection before any journal seal or
+commit), `screen_cli` `canonical_resume_*` (real CLI fresh/idempotent,
 exact-commitment adoption, rebuild, foreign/tampered/linked refusal, incompatible
-requests) and `journal::tests::canonical_journal_*`. Not covered: shards,
-CUDA, multi-attempt rows, kill of a live process at an arbitrary instruction. Evidence: `screen_cli`, `ws28c_canonical_dock_cli`, `canonical_dock` and `canonical_screen` canonical tests (mixed completed,
+requests) and `journal::tests::canonical_journal_*`. Shards, CUDA, arbitrary-instruction
+process kills, mid-syscall termination and storage faults remain outside this
+coverage. Canonical test evidence covers `screen_cli`, `ws28c_canonical_dock_cli`, `canonical_dock` and `canonical_screen` canonical tests (mixed completed,
 no_valid_pose, failed preparation and duplicate inputs on 3ptb, determinism,
-coordinate parity with the legacy pose file, task/pose and loaded 16 MiB input-byte caps with rollback, checksum-free same-manifest conformer retention and distinct starting-conformer/provenance request digests, box-bound failed-task digests and early rejection).
+coordinate parity with the legacy pose file, task/pose and loaded 16 MiB input-byte caps with rollback, checksum-free same-manifest conformer retention and distinct starting-conformer/provenance request digests, box-bound failed-task digests and early rejection). Unit tests in `canonical_screen` and `screen` also cover cancelled-task effort accounting and confirm that legacy preview preflight skips JSON box reads.
 
 ## R4 attempt history and input evidence (review repair)
 
-A resumed canonical screen records every journal attempt of a task, in
-order, with IDs `<task>#attempt-<n>` from 0. Earlier attempts are `failed`
-(interrupted before a terminal commit); their effort is known only when the
-journal saw both the search and refinement counters complete, otherwise it is
-unknown. Task `work_evaluations` is the checked sum or unknown. Poses belong
-to the final attempt. A preparation or admission rejection after an interrupted attempt is spent
-work too: with no earlier attempt it stays task-level only; with earlier
-attempts a proven-zero rejection is omitted, while unknown or positive effort
-keeps a `failed` attempt (next journal ordinal, no execution identity) under
-task status `rejected`. The writer and reader share `rejection_attempt`. Reading a sealed task rejects attempts, IDs, effort
-or pose ownership that disagree with the journal. The terminal status and
-final attempt come from the journal's terminal record, never from the sealed
-row: completed and no-valid-pose are `succeeded`, a preparation or admission
-rejection has a final attempt only per that rule, search/grid/write failures are `failed`, and
-cancellation is `cancelled`. Every attempt's effort must equal the journal's
-exactly (unknown is never accepted as, or replaced by, a known value, zero
-included). With no sealed attempt (a rejection that has none), the task
-total must equal the rejecting journal attempt's own effort exactly: known zero
-only for known zero, unknown only for unknown. Otherwise it must equal the
-checked sum of the sealed attempts.
+A resumed canonical screen retains prior interrupted attempts in order with IDs
+`<task>#attempt-<n>` starting from 0. Prior attempts are `failed` because each
+stopped before a terminal commit. Each prior attempt records known spent effort
+when the journal observed both search and refinement counters complete, and
+otherwise records unknown effort. Task `work_evaluations` is the checked sum
+when every recorded attempt has known effort, and otherwise stays unknown.
+Retained poses belong to the final attempt. Preparation and admission rejections
+follow `rejection_attempt` in both writer and reader. An initial rejection with
+zero prior interrupted attempts writes zero attempt rows and records its known
+or unknown spent effort directly on the task row. After prior interrupted
+attempts, a rejection includes the last `failed` attempt row at the next retry
+ordinal with no execution identity under task status `rejected` only if final
+spent effort is unknown or positive, and omits that last row when final spent
+effort is proven zero. Before writing a journal `sealed` or `committed` event or
+renaming the private attempt stage, `seal_canonical` runs strict `read_task`
+readback against the pending journal terminal so any mismatch fails closed prior
+to durable commit (`screen::tests::canonical_resume_rejects_inconsistent_staged_terminal_before_journal_commit`).
+Resume assembly and lost-stage rebuild run `read_task` again on each committed
+task. Validation rejects any mismatch in task ID, ordinal, status, error code,
+retained pose count, attempt order, attempt IDs, spent effort, execution
+identity, pose ownership or measured input sizes. Terminal status and final
+attempt come from the journal terminal record. Completed and no-valid-pose tasks
+end with a `succeeded` attempt, preparation and admission rejections follow
+`rejection_attempt`, search or grid or write failures end with `failed`, and
+cancellation ends with `cancelled`. Unknown effort stays distinct from zero on
+every attempt and on task totals.
 
 Input evidence is measured, not estimated. `parquet_preflight` already loads
 every prepared input and verifies it against the plan digest; it now keeps the
@@ -276,11 +316,18 @@ message. Tests: `canonical_screen::tests::sealed_sizes_*`,
 `unknown_graphs_and_equal_sized_graphs_*`, `captured_tasks_need_both_*`,
 `finalized_inputs_must_be_*` and the real-CLI `canonical_resume_*` rebuild.
 
-Limits that remain: preflight still reads each prepared input fully before any
-work, so source memory is bounded only by the existing input caps; a task's
-attempt depth is bounded by the journal, not by a new cap; and finalization
-still assembles all sealed tasks in memory (bounded by the canonical row and
-byte caps) rather than streaming them. These are not addressed here.
+Remaining limits stay explicit. Preflight reads each prepared input fully before
+work within the existing input caps, attempt depth follows the journal log size,
+and finalization assembles all sealed tasks in memory within the canonical row
+and byte caps. Interruption tests exit only at named `FD_TEST_SCREEN_JOURNAL_CRASH`
+and `FAIL_AT` journal checkpoints and establish no broad crash guarantee for
+arbitrary-instruction kills, mid-syscall termination or storage faults. Each
+task row's scientific `request_digest` and the journal header `request_sha256`
+both omit `--out-dir` and `--parquet-dir`. Destination safety relies on
+`check_destination` before finalization and on the committed `manifest.json`
+SHA-256 during recovery, so resuming an unfinalized journal with a different
+unused `--parquet-dir` publishes to the new path and resuming a finalized
+journal when `--parquet-dir` is absent rebuilds the committed dataset there once
+its manifest digest matches the commitment.
 
-Pending: this section does not claim full R4; the independent R4 gate and
-publication belong to Main.
+Full R4 qualification and publication remain owned by Main.

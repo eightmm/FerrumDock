@@ -1424,6 +1424,18 @@ fn ragged_descriptor_bytes(chains: usize) -> Option<u64> {
         .checked_add(std::mem::size_of::<fd_cuda::FdLocalOptConfigF32>() as u64)
 }
 
+/// Packed bytes of one task, or `None` when it cannot join a ragged launch.
+fn ragged_task_bytes(task: &PreparedDock, launch_profile: DeviceLaunchProfile) -> Option<u64> {
+    if !task.supports_ragged_host_mc(launch_profile) {
+        return None;
+    }
+    task.cuda_workspace_device_bytes()?
+        .checked_add(ragged_descriptor_bytes(task.cfg.exhaustiveness)?)
+}
+
+/// All packed offsets address arrays of elements at least four bytes wide.
+const RAGGED_PACK_BYTE_CAP: u64 = (u32::MAX as u64) * 4;
+
 /// The existing reservation must already cover the extra packed descriptors.
 /// A task that fits solo remains admissible even at a tight device budget.
 fn can_pack_ragged<'a>(
@@ -1436,33 +1448,21 @@ fn can_pack_ragged<'a>(
     };
     let mut bytes = 0_u64;
     for task in tasks {
-        if !task.supports_ragged_host_mc(launch_profile) {
-            return false;
-        }
-        let Some(required) = task
-            .cuda_workspace_device_bytes()
-            .and_then(|ws| ws.checked_add(ragged_descriptor_bytes(task.cfg.exhaustiveness)?))
-            .and_then(|ws| ws.checked_add(bytes))
+        let Some(required) =
+            ragged_task_bytes(task, launch_profile).and_then(|b| b.checked_add(bytes))
         else {
             return false;
         };
         bytes = required;
     }
-    // All packed offsets address arrays of elements at least four bytes wide.
-    bytes <= reserved_bytes && bytes <= u64::from(u32::MAX) * 4
+    bytes <= reserved_bytes && bytes <= RAGGED_PACK_BYTE_CAP
 }
 
-fn cuda_batch_groups<'a>(
-    cfg: &ScreenArgs,
-    attempts: &'a [TaskAttempt],
+/// Group attempts by homogeneous key, preserving first-occurrence order.
+fn homogeneous_groups<'a>(
+    attempts: impl Iterator<Item = &'a TaskAttempt>,
     live: &BTreeMap<usize, Live>,
-    launch_profile: Option<DeviceLaunchProfile>,
-    reserved_bytes: u64,
 ) -> Vec<(bool, Vec<&'a TaskAttempt>)> {
-    if cfg.ragged_mc {
-        return vec![(true, attempts.iter().collect())];
-    }
-    // Preserve the order of the first occurrence of each homogeneous key.
     let mut indices = BTreeMap::new();
     let mut groups: Vec<(bool, Vec<_>)> = Vec::new();
     for attempt in attempts {
@@ -1475,17 +1475,85 @@ fn cuda_batch_groups<'a>(
         });
         groups[index].1.push(attempt);
     }
-    if cfg.auto_ragged
-        && groups.len() > 1
-        && can_pack_ragged(
-            attempts.iter().map(|a| &live[&(a.id.0 as usize)].prepared),
-            launch_profile,
-            reserved_bytes,
-        )
-    {
+    groups
+}
+
+/// Pick, in input order, the eligible tasks whose summed packed bytes fit the
+/// existing reservation and the u32 offset ceiling. Ineligible or oversize
+/// tasks are skipped, not fatal.
+fn ragged_subset<'a>(
+    attempts: &'a [TaskAttempt],
+    live: &BTreeMap<usize, Live>,
+    launch_profile: DeviceLaunchProfile,
+    reserved_bytes: u64,
+) -> Vec<&'a TaskAttempt> {
+    let limit = reserved_bytes.min(RAGGED_PACK_BYTE_CAP);
+    let mut bytes = 0_u64;
+    let mut subset = Vec::new();
+    for attempt in attempts {
+        let Some(required) =
+            ragged_task_bytes(&live[&(attempt.id.0 as usize)].prepared, launch_profile)
+                .and_then(|b| b.checked_add(bytes))
+                .filter(|&b| b <= limit)
+        else {
+            continue;
+        };
+        bytes = required;
+        subset.push(attempt);
+    }
+    subset
+}
+
+fn cuda_batch_groups<'a>(
+    cfg: &ScreenArgs,
+    attempts: &'a [TaskAttempt],
+    live: &BTreeMap<usize, Live>,
+    launch_profile: Option<DeviceLaunchProfile>,
+    reserved_bytes: u64,
+) -> Vec<(bool, Vec<&'a TaskAttempt>)> {
+    if cfg.ragged_mc {
         return vec![(true, attempts.iter().collect())];
     }
-    groups
+    let groups = homogeneous_groups(attempts.iter(), live);
+    if !cfg.auto_ragged || groups.len() <= 1 {
+        return groups;
+    }
+    let Some(launch_profile) = launch_profile else {
+        return groups;
+    };
+    if can_pack_ragged(
+        attempts.iter().map(|a| &live[&(a.id.0 as usize)].prepared),
+        Some(launch_profile),
+        reserved_bytes,
+    ) {
+        return vec![(true, attempts.iter().collect())];
+    }
+    // One mixed subset, kept only when it plans fewer launches than the
+    // homogeneous grouping; the remainder keeps legacy homogeneous groups.
+    let subset = ragged_subset(attempts, live, launch_profile, reserved_bytes);
+    if subset.len() < 2 {
+        return groups;
+    }
+    // `subset` is a subsequence of `attempts` in input order, so one cursor
+    // identifies membership in a single pass.
+    let mut chosen = subset.iter().peekable();
+    let remainder = homogeneous_groups(
+        attempts.iter().filter(|a| {
+            if chosen.peek().is_some_and(|s| std::ptr::eq(**s, *a)) {
+                chosen.next();
+                false
+            } else {
+                true
+            }
+        }),
+        live,
+    );
+    if 1 + remainder.len() >= groups.len() {
+        return groups;
+    }
+    let mut planned = vec![(true, subset)];
+    planned.extend(remainder);
+    planned
 }
 
 pub(super) fn task_spec(
@@ -3970,12 +4038,13 @@ fn recovered_result(failed: usize, total: usize) -> Result<(), (u8, String)> {
     Ok(())
 }
 
-/// Admit the batch against the shared Parquet caps. Returns the digest of each
-/// input's prepared files and the identity of each box file, `None` for one
-/// that did not load (its task terminates as a preparation failure).
+/// Admit the batch against the shared Parquet caps. Canonical runs also record
+/// each JSON box identity, using `None` when a box cannot load so the task
+/// terminates through normal preparation.
 fn parquet_preflight(
     tasks: &[TaskDef],
     mixed: bool,
+    canonical: bool,
 ) -> Result<result_dataset::screen::Admitted, (u8, String)> {
     if tasks.len() > parquet::MAX_TASKS {
         return Err(usage_err(format!(
@@ -3989,10 +4058,12 @@ fn parquet_preflight(
     let mut boxes: BTreeMap<String, Option<String>> = BTreeMap::new();
     for task in tasks {
         let dock = &task.dock;
-        if let BoxSpec::JsonFile(path) = &dock.box_spec {
-            boxes
-                .entry(path.clone())
-                .or_insert_with(|| result_dataset::screen::json_box_identity(path));
+        if canonical {
+            if let BoxSpec::JsonFile(path) = &dock.box_spec {
+                boxes
+                    .entry(path.clone())
+                    .or_insert_with(|| result_dataset::screen::json_box_identity(path));
+            }
         }
         for path in [&dock.receptor_path, &dock.ligand_path] {
             inputs.entry(path).or_insert_with(|| {
@@ -4175,7 +4246,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let mut tasks = parse_manifest(&text, &base, &cfg)?;
     if let Some(path) = &cfg.parquet_dir {
-        let admitted = parquet_preflight(&tasks, cfg.ferrum_s0_rescore)?;
+        let admitted = parquet_preflight(&tasks, cfg.ferrum_s0_rescore, cfg.canonical_results)?;
         cfg.parquet_preview = Some(
             if cfg.canonical_results {
                 parquet::Preview::new_canonical(path.clone(), admitted)
@@ -5787,6 +5858,107 @@ mod tests {
     }
 
     #[test]
+    fn auto_packing_keeps_one_mixed_subset_only_when_it_reduces_launches() {
+        let base = [
+            "--manifest",
+            "m",
+            "--out-dir",
+            "o",
+            "--backend",
+            "cuda",
+            "--exhaustiveness",
+            "72",
+        ]
+        .map(str::to_owned);
+        let cfg = parse_args(&base).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let build = |names: &[&str]| {
+            let rows = names.iter().enumerate().map(|(i, name)| {
+                format!(r#"{{"task_id":"t{i}","seed":{i},"ligand":"{name}_ligand.fdmol","receptor":"mini_receptor.fdmol","box":{{"center":[0,0,0],"size":[24,24,24]}}}}"#)
+            }).collect::<Vec<_>>().join(",");
+            let tasks = parse_manifest(&format!("[{rows}]"), &fixtures, &cfg).unwrap();
+            let mut live = BTreeMap::new();
+            let mut attempts = Vec::new();
+            for (index, task) in tasks.iter().enumerate() {
+                let (prepared, key, grid_bytes, spec) = prepare_one(index, task, false).0.unwrap();
+                live.insert(
+                    index,
+                    Live {
+                        ligand_atoms: prepared.ligand_atom_count(),
+                        torsions: prepared.torsion_count(),
+                        ligand_bucket: String::new(),
+                        prepared,
+                        key,
+                        grid_bytes,
+                    },
+                );
+                attempts.push(TaskAttempt {
+                    id: spec.id,
+                    attempt: fd_optim::streaming::AttemptId(0),
+                    rng_key: index as u64,
+                    budget: spec.budget,
+                });
+            }
+            (live, attempts)
+        };
+        let profile = DeviceLaunchProfile::default();
+        let plan = |live: &BTreeMap<usize, Live>, attempts: &[TaskAttempt], reserved| {
+            let groups = cuda_batch_groups(&cfg, attempts, live, Some(profile), reserved);
+            // Every attempt is dispatched exactly once.
+            let mut ids: Vec<u64> = groups
+                .iter()
+                .flat_map(|(_, rows)| rows.iter().map(|a| a.id.0))
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, (0..attempts.len() as u64).collect::<Vec<_>>());
+            groups
+                .into_iter()
+                .map(|(ragged, rows)| (ragged, rows.iter().map(|a| a.id.0).collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        };
+        let bytes = |live: &BTreeMap<usize, Live>, i: usize| {
+            ragged_task_bytes(&live[&i].prepared, profile).unwrap()
+        };
+
+        // Mixed: the middle task is ineligible (warp mapping), the rest pack.
+        let (mut live, attempts) = build(&["rigid", "one_torsion", "two_torsion"]);
+        live.get_mut(&1).unwrap().prepared.cfg.exhaustiveness = 1;
+        let eligible = bytes(&live, 0) + bytes(&live, 2);
+        assert_eq!(
+            plan(&live, &attempts, eligible),
+            [(true, vec![0, 2]), (false, vec![1])]
+        );
+        // Tight: the reservation fits only the first eligible task, so no
+        // mixed subset forms and the legacy homogeneous groups remain.
+        assert_eq!(
+            plan(&live, &attempts, bytes(&live, 0)),
+            [(false, vec![0]), (false, vec![1]), (false, vec![2])]
+        );
+        // Zero cap behaves like the legacy path.
+        assert_eq!(
+            plan(&live, &attempts, 0),
+            [(false, vec![0]), (false, vec![1]), (false, vec![2])]
+        );
+        // Tail: input order wins and an oversize third task is skipped.
+        let (live, attempts) = build(&["rigid", "one_torsion", "two_torsion"]);
+        let two = bytes(&live, 0) + bytes(&live, 1);
+        assert_eq!(
+            plan(&live, &attempts, two),
+            [(true, vec![0, 1]), (false, vec![2])]
+        );
+        // All compatible and everything fits: the existing single pack.
+        let all = two + bytes(&live, 2);
+        assert_eq!(plan(&live, &attempts, all), [(true, vec![0, 1, 2])]);
+        // No launch reduction (two groups, subset leaves one): legacy groups.
+        let (mut live, attempts) = build(&["rigid", "rigid", "one_torsion"]);
+        live.get_mut(&2).unwrap().prepared.cfg.exhaustiveness = 1;
+        assert_eq!(
+            plan(&live, &attempts, bytes(&live, 0) * 2),
+            [(false, vec![0, 1]), (false, vec![2])]
+        );
+    }
+
+    #[test]
     fn ragged_search_modes_preserve_the_requested_global_controller() {
         let args = [
             "--manifest",
@@ -6002,5 +6174,63 @@ mod tests {
         // `write_ms` is the finish time left after refinement, never negative.
         assert!(ack.record.write_ms >= 0.0);
         let _ = fs::remove_dir_all(scratch);
+    }
+
+    #[test]
+    fn preview_preflight_skips_box_identity() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/3ptb");
+        let rec = fixture
+            .join("receptor.fdmol")
+            .to_string_lossy()
+            .into_owned();
+        let lig = fixture.join("ligand.fdmol").to_string_lossy().into_owned();
+        let valid_box = fixture.join("box.json").to_string_lossy().into_owned();
+        let missing_box = fixture
+            .join("missing-box-for-preflight-test.json")
+            .to_string_lossy()
+            .into_owned();
+        assert!(!Path::new(&missing_box).exists());
+
+        let cfg = parse_args(
+            &[
+                "--manifest",
+                "unused",
+                "--out-dir",
+                "unused",
+                "--refine-direct",
+                "rescore",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let manifest = format!(
+            r#"{{"tasks":[
+                {{"task_id":"ok","receptor":"{rec}","ligand":"{lig}","box_json":"{valid_box}"}},
+                {{"task_id":"missing","receptor":"{rec}","ligand":"{lig}","box_json":"{missing_box}"}}
+            ]}}"#
+        );
+        let tasks = parse_manifest(&manifest, Path::new("."), &cfg).unwrap();
+
+        let preview = parquet_preflight(&tasks, false, false).unwrap();
+        assert!(preview.boxes.is_empty());
+
+        let canonical = parquet_preflight(&tasks, false, true).unwrap();
+        assert_eq!(preview.prepared, canonical.prepared);
+        assert_eq!(canonical.boxes.len(), 2);
+        let expected_box = result_dataset::screen::json_box_identity(&valid_box);
+        assert!(expected_box.is_some());
+        assert_eq!(canonical.boxes.get(&valid_box), Some(&expected_box));
+        assert_eq!(canonical.boxes.get(&missing_box), Some(&None));
+
+        let over_max = vec![tasks[0].clone(); parquet::MAX_TASKS + 1];
+        assert!(parquet_preflight(&over_max, false, false).is_err());
+
+        let mut missing_only = tasks[1].clone();
+        missing_only.ordinal = 0;
+        let outcome = drive(&cfg, &[missing_only], None).unwrap();
+        assert_eq!(outcome.records.len(), 1);
+        assert_eq!(outcome.records[0].status, "failed");
+        assert_eq!(outcome.records[0].failure_kind, "preparation");
     }
 }
