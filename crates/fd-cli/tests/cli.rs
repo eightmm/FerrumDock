@@ -338,14 +338,14 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "Raw input gateway inspection (inspect-input): available",
         "Receptor-cached streaming screening CLI (screen): available",
         "CUDA hardware probed by status: false",
-        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)",
+        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)",
         "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ",
         "Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available",
         "Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available",
         "CPU dock/screen evaluators reuse validated systems and receptor grids (prepared evaluators): available",
         "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference and CUDA direct evaluator",
         "AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)",
-        "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; live 2+ GPU execution unverified)",
+        "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; historical two-GPU static-shard validation recorded; hardware not probed)",
         "Screen scheduler: bounded prepared-input and output workers with nominal memory budgets",
     ] {
         assert!(text.lines().any(|found| found == line), "{line}");
@@ -1568,6 +1568,27 @@ mod external {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn help_scopes_historical_two_gpu_evidence() {
+    let output = run(&["--help"]);
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for claim in [
+        "Historical two-GPU static-shard validation of screen --devices was recorded on 2026-12-10",
+        "one prepared Vina resident-MC workload",
+        "two paired 32-task repeats on one node each of 2x RTX 5070 Ti and 2x RTX 4070 Ti SUPER",
+        "Broader workloads, other GPU types, sustained and dynamic-schedule throughput and four-GPU scaling remain unqualified.",
+        "A separate single-GPU CR-06 cooperative optimizer check on RTX 4070 Ti SUPER failed and is unresolved.",
+        "Help and status do not probe hardware.",
+        "do not claim full Vina/GNINA parity",
+    ] {
+        assert!(help.contains(claim), "{claim}");
+    }
+    assert!(!help.contains("unverified on physical multi-GPU hardware"));
+    assert!(!help.contains("measured multi-GPU scaling"));
 }
 
 #[test]
