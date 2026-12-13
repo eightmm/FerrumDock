@@ -4,6 +4,7 @@
 mod canonical;
 mod canonical_codec;
 mod canonical_dock;
+mod canonical_screen;
 mod export;
 mod limits;
 mod mixed;
@@ -50,8 +51,10 @@ const MAX_POSE_ATOMS: usize = 256 * 1024;
 const MAX_CATALOG_ATOMS: usize = 100_000;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_GRAPH_ENTRIES: usize = 2_000_000;
+pub(crate) use screen::VerifiedInput;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Source<'a> = (&'a PreparedMolecule, &'a [u8], &'a [u8]);
+type CanonicalSource<'a> = (&'a PreparedMolecule, &'a [u8], &'a VerifiedInput);
 type Column = (FieldRef, ArrayRef);
 
 /// Opt-in canonical `fd-result-v1` publication of one single-seed dock run.
@@ -59,9 +62,14 @@ pub(super) fn write_canonical_dock(
     path: &Path,
     run: &RunManifestInput,
     profile_tag: &str,
-    rec: (&PreparedMolecule, &[u8]),
-    lig: (&PreparedMolecule, &[u8]),
+    rec: CanonicalSource<'_>,
+    lig: CanonicalSource<'_>,
 ) -> Result<()> {
+    // A canonical screen task finishes through the same sink; its collector
+    // keeps the rows and publishes one dataset for the whole batch.
+    if let Some(captured) = screen::capture_canonical(path, run, profile_tag, rec, lig) {
+        return captured;
+    }
     canonical_dock::write(path, run, profile_tag, rec, lig)
 }
 
@@ -73,8 +81,8 @@ pub(super) fn write_canonical_multiseed(
     path: &Path,
     inputs: &RequestInputs,
     profile_tag: &str,
-    rec: (&PreparedMolecule, &[u8]),
-    lig: (&PreparedMolecule, &[u8]),
+    rec: CanonicalSource<'_>,
+    lig: CanonicalSource<'_>,
     terminals: &[SeedTerminal],
 ) -> Result<()> {
     canonical_dock::write_multiseed(path, inputs, profile_tag, rec, lig, terminals)
