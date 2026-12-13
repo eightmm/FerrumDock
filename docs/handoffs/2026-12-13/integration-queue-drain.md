@@ -3,7 +3,7 @@
 Dated 2026-12-13. Status is **specification, not implemented**. The sections from
 Snapshot through How the TSV fields were derived form an immutable historical
 snapshot taken at 08:23:47 UTC. Later facts appear under Follow-up outside the
-snapshot, Wave 0 main evidence and Wave 1 main evidence. The operative order holds #237 until #209
+snapshot, Wave 0 main evidence, Wave 1 main evidence and Wave 2 main evidence. The operative order holds #237 until #209
 lands. Recheck live base, CI, ancestry and gates before any action. The full
 per-PR record is in
 [integration-queue.tsv](integration-queue.tsv).
@@ -312,9 +312,9 @@ No broad benchmark or hardware claim follows.
 The merges add the status evidence correction (#280), finite geometry reference
 validation (#272) and CR-06 diagnostics (#215). Bounded contact (#267) and the
 heavy-atom contact fingerprint (#228) are library capabilities. The merges also
-add TSV export of validated one-chunk `dock` datasets (#218). The CLI producer
-is still single-seed, `top-k` applies per task, and there is no screen, SDF or
-PDBQT export of canonical datasets.
+add TSV export of validated one-chunk `dock` datasets (#218). At this snapshot,
+the CLI producer was single-seed, `top-k` applied per task, and there was no
+screen, SDF or PDBQT export of canonical datasets.
 
 `--search-evaluation-budget` (#239) applies to single-pair, single-seed CPU
 Vina/Vinardo MC `dock` only. The quota limits search work, direct work is counted
@@ -343,3 +343,130 @@ validation, Rust upgrade or release claim.
   and no closure of #186–#192.
 
 The full gate and scope rules recorded above stay in force.
+
+## Wave 2 main evidence, 2026-12-13
+
+The coordinating session supplied these records. The snapshot was taken at 2026-12-13 18:31 UTC,
+after the #266 post-merge run, with 51 implementation PRs open. Five PRs
+merged in the order #217, #273, #221, #240 and #266, and none was closed as superseded. Current
+main was merged into each PR branch. PR heads advanced by normal forward commits, with no force
+push or rebase. The #266 candidate passed all gates, including GitHub checks and independent
+review, and its tree `e4340c21` equals the merged tree. Its post-merge CPU, Python and GPU
+results matched the candidate.
+
+### Merged revisions
+
+Times are UTC on 2026-12-13.
+
+| PR | Branch | Original tip | Checked head | Merged main | Merged at |
+| --- | --- | --- | --- | --- | --- |
+| #217 | `fix/shared-direct-finalization` | `37cd5fd482` | `c6ad25c679` | `7962e7fb00` | 14:41:00 |
+| #273 | `fix/finalizer-post-geometry-contract` | `84eef3838c` | `882d837639` | `4ee60c1a9b` | 15:14:23 |
+| #221 | `feat/canonical-cpu-multiseed` | `42102d2f05` | `0c8223684f` | `936fb4cb20` | 16:14:22 |
+| #240 | `feat/canonical-cpu-screen-v1` | `0e6c3e75ac` | `7b89ba567b` | `6fc83f5f4a` | 16:51:50 |
+| #266 | `feat/canonical-screen-seal-replay` | `75674a718d` | `8c44ead5bd` | `eb1022badb` | 18:17:26 |
+
+### Counts and CI runs
+
+Counts read before → after. Workspace counts exclude the 3 FD-009 example tests. Single-device
+counts are `fd-cuda` + `fd-cli`. The #266 after values come from its candidate, and
+its post-merge results matched them.
+
+| PR | Workspace passed | Single-device passed | Main CI run | PR CI run |
+| --- | --- | --- | --- | --- |
+| #217 | 1273 → 1280 | 239 + 20 → 239 + 20 | 49122937080 | 49121115862 |
+| #273 | 1280 → 1281 | 239 + 20 → 239 + 20 | 49126416270 | 49123189975 |
+| #221 | 1281 → 1292 | 239 + 20 → 239 + 20 | 49132743129 | 49128278727 |
+| #240 | 1292 → 1311 | 239 + 20 → 239 + 20 | 49136745827 | 49134570415 |
+| #266 | 1311 → 1338 | 239 + 20 → 239 + 20 | 49145850817 | 49143133613 |
+
+The #266 post-merge main CI run `49145850817` succeeded at 18:31:24 UTC.
+
+### Checks
+
+The candidate and merged revisions of #217, #273, #221, #240 and #266 passed
+the pinned Rust 1.85.1 [Wave 0 CPU commands](#cpu-commands), including `status` and `--help`,
+and both single-device [Wave 0 GPU commands](#gpu-commands). The #266 post-merge CPU, Python and
+GPU results matched its candidate, including the separate run of 4 NumPy tests.
+
+| Lane | Status | Result |
+| --- | --- | --- |
+| Workspace tests | PASS | Counts above, 104 ignored throughout |
+| FD-009 example | PASS | 3 tests passed |
+| Python tools suite | PASS | 45 passed |
+| Benchmark suite | PASS | 126 discovered, 122 passed, 4 optional skips. Those 4 passed separately with NumPy |
+| `fd-cuda` and `fd-cli` on assigned GPU 0 (Blackwell) | PASS | 239 and 20 passed, CR-06 included |
+| CR-06 on RTX 4070 Ti SUPER | BLOCKED | Unresolved |
+| Multi-GPU rerun | BLOCKED | Not run |
+
+There were zero failures and no kernel or PTX changes.
+
+### Scoped run evidence
+
+These results apply to the named inputs only.
+
+- #217 and #273 share direct finalization. The geometry check runs only after a performed
+  refinement. `dock --refine-direct none` has no final geometry check, as `status` and
+  [result-dataset.md](../../result-dataset.md) state.
+- #221 adds CPU independent MC multi-seed `dock` with canonical results. It uses
+  `--result-schema v1` with `--seeds` or `--num-seeds`, and `--refine-direct none`
+  or `rescore`. Ranks stay per task.
+- #240 adds an unsharded CPU Vina or Vinardo independent MC `screen` with canonical
+  results. It requires an explicit `--refine-direct rescore`, and it rejects
+  `--refine-scoring` and `--refine-top-k`.
+- #266 adds sealed canonical screen journal resume with `--resume --result-schema v1`.
+  Crash tests use named `FD_TEST_SCREEN_JOURNAL_CRASH` checkpoints. They do not cover
+  arbitrary-instruction kills, mid-syscall termination or storage faults.
+
+### #211 included candidate, not merged
+
+At the 2026-12-13 18:31 UTC snapshot, #211 was the included candidate. This record claims no merge, promotion or new
+performance data. Its earlier CI failed formatting, fixed on `fac43ba8`. Merging current main kept
+both the automatic budget policy and `canonical_results`, and no default changes.
+
+- Scope. #211 adds the preset to `screen`, as `dock` already accepted it. `screen --policy-preset
+  resident-wide@1` requires `--backend cuda`, independent MC and
+  Vina or Vinardo. It uses 256 implicit chains. Explicit flags override the preset, and the
+  preset is part of the replay identity.
+- Optimizer. `opt00` stays pinned up to 256 ligand DOF. A ligand above that needs an explicit
+  `--optimizer opt01`.
+- Pre-merge observations from a local regression on `cfbbe58a`, which is not a GitHub commit. With Rust 1.85.1 the
+  workspace had 1342 tests passed and 104 ignored, and the FD-009 example passed 3 tests. `fmt`,
+  Clippy, the release build, `status`, `--help` and 45 Python tools tests passed. The benchmark
+  suite discovered 126 tests, with 122 passed and 4 skipped.
+- Pre-merge observations from a targeted check on assigned GPU 0, separate from the per-merge
+  lanes, on `cfbbe58a`. It used
+  fixed prepared fixtures `3ptb` (seed 42) and `1stp` (seed 43), CUDA Vina `opt00`,
+  `resident-wide@1`, five modes and spacing 0.5.
+  - A single `3ptb` `dock` and a one-task `screen` at width 1 gave the same top-five candidate IDs,
+    chain and proposal IDs, reported score text and effort. Resume verified that finalized
+    one-task journal with its four artifacts unchanged.
+  - A mixed two-task `screen` at `--max-inflight 1` and `2` changed packed tasks from 0 to 2 in one
+    packed launch. Top-five candidate and reported score columns and effort matched across widths.
+  - The mixed width 2 run also matched one with `--resident-mc --optimizer opt00
+    --exhaustiveness 256 --mc-steps 30 --local-evals 128`.
+  - For `3ptb` and `1stp`, 252 of 256 chains initialized and 7560 of 7680 proposals ran for each,
+    with 980675 and 980865 total evaluations respectively.
+- Limits. The record does not claim that all chains completed or converged. It claims no runtime
+  parity or speedup outside these fixtures and no GPU canonical result.
+
+### Capabilities and limits
+
+- Canonical `fd-result-v1` is opt-in on Linux with `--result-schema v1`, which requires
+  `--parquet-dir`. Preview remains the default.
+- Wave 2 added CPU independent MC multi-seed `dock` (#221), unsharded CPU Vina or Vinardo
+  `screen` with explicit rescore (#240) and sealed screen resume (#266). CUDA, LGA, CSA and
+  non-MC search remain outside canonical multi-seed `dock` and `screen`, as do screen shards.
+  Minimize and Ferrum refinement are outside v1.
+- `inspect-results` and `validate-results` read canonical `dock` and `screen` datasets. Canonical
+  screen datasets cannot be exported, and canonical `dock` export stays one-chunk TSV (#218).
+- This record supports no claim about scientific validation, throughput, a Rust upgrade, broad
+  GPU support, release readiness or PB2.
+
+### Open items at this snapshot
+
+- 51 implementation PRs were open after #266.
+- #237 stayed held until its producer #209 lands.
+- #211 was the included candidate at this snapshot and was not merged.
+- #214, a documentation-only merge (`a2c8b6a0d3`), preserved all handoffs and follow-ups. Docs-only
+  PRs #186–192, #212–213, #274–279 and #282–285 (19 PRs) were closed.

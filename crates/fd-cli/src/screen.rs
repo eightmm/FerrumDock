@@ -6574,6 +6574,105 @@ mod tests {
         assert!(parse_args(&cpu.map(str::to_owned)).is_err());
     }
 
+    fn prepared_wide_tasks(extra: &[&str], overrides: &str) -> (ScreenArgs, Vec<TaskDef>) {
+        let args = [
+            "--manifest",
+            "m.json",
+            "--out-dir",
+            "out",
+            "--backend",
+            "cuda",
+        ];
+        let cfg = parse_args(
+            &args
+                .iter()
+                .chain(extra)
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let text = format!(
+            r#"{{"tasks":[{{"task_id":"a","receptor":"receptor.fdmol","ligand":"ligand.fdmol","box":{{"center":[0,0,0],"size":[9,9,9]}}{overrides}}}]}}"#
+        );
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/3ptb");
+        let tasks = parse_manifest(&text, &base, &cfg).unwrap();
+        (cfg, tasks)
+    }
+
+    #[test]
+    fn resident_wide_opt00_boundary() {
+        // 250 torsions are 256 DOF, the dense BFGS limit.
+        let resolve = |extra: &[&str], torsions| {
+            let (_, tasks) = prepared_wide_tasks(extra, "");
+            tasks[0].dock.optimizer_for_ligand(torsions)
+        };
+        const WIDE: [&str; 2] = ["--policy-preset", "resident-wide@1"];
+        let with = |optimizer| [WIDE[0], WIDE[1], "--optimizer", optimizer];
+
+        assert_eq!(resolve(&WIDE, 250).unwrap(), OptimizerVariant::Opt00Bfgs);
+        let (code, message) = resolve(&WIDE, 251).unwrap_err();
+        assert_eq!(code, 2);
+        assert!(message.contains("ligand DOF 257"), "{message}");
+        assert!(message.contains("--optimizer opt01"), "{message}");
+        assert!(!message.contains("opt02"), "{message}");
+        assert!(!message.contains("opt03"), "{message}");
+
+        for torsions in [250, 251] {
+            assert_eq!(
+                resolve(&with("opt01"), torsions).unwrap(),
+                OptimizerVariant::Opt01Lbfgs
+            );
+        }
+        assert_eq!(
+            resolve(&with("opt00"), 250).unwrap(),
+            OptimizerVariant::Opt00Bfgs
+        );
+        assert!(resolve(&with("opt00"), 251).is_err());
+        let (_, message) = resolve(&with("opt00"), 251).unwrap_err();
+        assert!(!message.contains("opt02"), "{message}");
+        assert!(!message.contains("opt03"), "{message}");
+
+        for control in [
+            &[][..],
+            &["--resident-mc"],
+            &["--policy-preset", "legacy@1"],
+        ] {
+            assert_eq!(
+                resolve(control, 250).unwrap(),
+                OptimizerVariant::Opt00Bfgs,
+                "{control:?}"
+            );
+            assert_eq!(
+                resolve(control, 251).unwrap(),
+                OptimizerVariant::Opt01Lbfgs,
+                "{control:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_wide_replay_identity() {
+        let digest = |global: &[&str], overrides: &str| {
+            let mut extra = vec!["--policy-preset", "resident-wide@1"];
+            extra.extend_from_slice(global);
+            let (cfg, mut tasks) = prepared_wide_tasks(&extra, overrides);
+            screen_journal::plan(&cfg, &mut tasks).unwrap().digest
+        };
+        let global = ["--exhaustiveness", "256"];
+        let task = r#","exhaustiveness":256"#;
+        let auto = digest(&[], "");
+        let explicit_global = digest(&global, "");
+        let explicit_task = digest(&[], task);
+
+        assert_ne!(auto, explicit_global);
+        assert_ne!(auto, explicit_task);
+        // Same effective task policy, whichever level spelled it.
+        assert_eq!(explicit_global, explicit_task);
+        assert_eq!(auto, digest(&[], ""));
+        assert_eq!(explicit_global, digest(&global, ""));
+    }
+
     #[test]
     fn screen_parses_and_propagates_cuda_mapping() {
         let args = parse_args(&[

@@ -309,9 +309,10 @@ input's frame identity, a different namespace from the canonical pose frame
 and is never compared with it. The rebuild path of a lost staged dataset takes
 the measurement from the collector of the resumed process and refuses a
 measurement that does not cover every manifest task; it is no longer replaced
-by an empty default. A staged dataset that still exists is adopted on its exact
-journal commitment alone, because that digest already commits to every row. A
-journal record that predates `canonical_inputs` fails closed with its own
+by an empty default. An existing stage is adopted only when its manifest matches
+the exact journal commitment, its files are regular files owned by this run and
+its decoded rows are valid. Adoption does not re-measure prepared sizes, but a
+rebuild requires those measurements. A journal record that predates `canonical_inputs` fails closed with its own
 message. Tests: `canonical_screen::tests::sealed_sizes_*`,
 `unknown_graphs_and_equal_sized_graphs_*`, `captured_tasks_need_both_*`,
 `finalized_inputs_must_be_*` and the real-CLI `canonical_resume_*` rebuild.
