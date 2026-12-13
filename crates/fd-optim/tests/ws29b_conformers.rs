@@ -2149,3 +2149,119 @@ fn fixed_atom_bfgs_enforces_the_active_dimension_limit() {
     assert_eq!(min.termination, Termination::GradientConverged);
     assert_eq!(min.objective_calls, 1);
 }
+
+// ------------------------------------------- isolated same-model reference
+
+fn flat_energy(m: &GeometryModel, c: &Candidate) -> f64 {
+    m.evaluate_terms(&flat(&c.coordinates), None)
+        .unwrap()
+        .total()
+}
+
+#[test]
+fn reference_is_the_minimum_model_energy_with_a_stable_tie_break() {
+    let (topo, m) = (topology(), model());
+    let cfg = ConformerConfig {
+        max_attempts: 80,
+        target_count: 80,
+        rmsd_cutoff: 1e-9,
+        ..config()
+    };
+    let mut cands = candidates_for(&cfg);
+    let base = retain_diverse(cands.clone(), &topo, Some(&m), &cfg).unwrap();
+    let min = cands
+        .iter()
+        .map(|c| flat_energy(&m, c))
+        .fold(f64::INFINITY, f64::min);
+    let r = base.reference.expect("a model and valid candidates");
+    assert_eq!(r.energy, min);
+    let at = cands.iter().find(|c| c.index == r.index).unwrap();
+    assert_eq!(flat_energy(&m, at), r.energy);
+    // The energy is recomputed: forged inputs and arrival order do not matter.
+    for c in &mut cands {
+        c.energy = Some(-1e9);
+    }
+    cands.reverse();
+    assert_eq!(
+        retain_diverse(cands.clone(), &topo, Some(&m), &cfg)
+            .unwrap()
+            .reference,
+        base.reference
+    );
+    // An exact tie goes to the lowest index, whatever the arrival order.
+    let winner = cands.iter().position(|c| c.index == r.index).unwrap();
+    let mut tied = cands.remove(winner);
+    for index in [5000, 4000] {
+        tied.index = index;
+        cands.push(tied.clone());
+    }
+    let r2 = retain_diverse(cands, &topo, Some(&m), &cfg)
+        .unwrap()
+        .reference
+        .unwrap();
+    assert_eq!((r2.index, r2.energy), (4000, r.energy));
+}
+
+#[test]
+fn reference_may_lie_outside_the_retained_set_and_relative_energy_is_checked() {
+    let (kin, topo, m) = (kinematics(), topology(), model());
+    // Only the input conformer is kept, so the minimum is usually elsewhere.
+    let cfg = ConformerConfig {
+        target_count: 1,
+        ..config()
+    };
+    let set = sample_conformers(&kin, &topo, Some(&m), &cfg).unwrap();
+    let all = sample_conformers(
+        &kin,
+        &topo,
+        Some(&m),
+        &ConformerConfig {
+            target_count: 300,
+            rmsd_cutoff: 1e-9,
+            ..cfg.clone()
+        },
+    )
+    .unwrap();
+    // Same calls, same counters: the reference does not depend on retention.
+    assert_eq!(set.reference, all.reference);
+    assert_eq!(set.report.accounted(), set.report.attempted);
+    assert_eq!(set.conformers.len(), 1);
+    let r = set.reference.unwrap();
+    assert_ne!(r.index, set.conformers[0].index, "minimum is not retained");
+    assert_eq!(set.relative_energy(r.index), None);
+    assert_eq!(set.relative_energy(u64::MAX), None);
+    // Distortion of the retained input is a positive relative energy.
+    let kept = &set.conformers[0];
+    let rel = set.relative_energy(kept.index).unwrap();
+    assert!(rel > 0.0);
+    assert_eq!(rel, kept.energy.unwrap() - r.energy);
+    // The reference itself is exactly zero when retained.
+    assert_eq!(all.relative_energy(r.index), Some(0.0));
+    assert!(all
+        .conformers
+        .iter()
+        .all(|c| all.relative_energy(c.index).unwrap() >= 0.0));
+}
+
+#[test]
+fn reference_is_absent_without_a_model_or_a_valid_evaluated_candidate() {
+    let (kin, topo, m) = (kinematics(), topology(), model());
+    let none = sample_conformers(&kin, &topo, None, &config()).unwrap();
+    assert_eq!(none.reference, None);
+    assert!(none
+        .conformers
+        .iter()
+        .all(|c| none.relative_energy(c.index).is_none()));
+    let all_invalid = ConformerConfig {
+        min_nonbonded_distance: 50.0,
+        ..config()
+    };
+    let s = sample_conformers(&kin, &topo, Some(&m), &all_invalid).unwrap();
+    assert_eq!((s.reference, s.report.retained), (None, 0));
+    // A singular geometry is a counted model failure and gives no reference.
+    let mut c = candidates_for(&config()).remove(0);
+    c.coordinates[1] = (c.coordinates[0] + c.coordinates[2]) * 0.5;
+    let s = retain_diverse(vec![c], &topo, Some(&m), &config()).unwrap();
+    assert_eq!((s.report.model_failures, s.reference), (1, None));
+    assert_eq!(s.report.accounted(), s.report.attempted);
+}
