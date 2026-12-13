@@ -1,7 +1,7 @@
 # FerrumDock project charter and execution roadmap
 
-Updated 2026-12-13 UTC against merged `main` (`1c72538`, PR `#218`). The earlier December 13
-Wave 0 snapshot is `29facd4` (PR `#281`). The December 10 snapshot covers
+Updated 2026-12-13 UTC against merged `main` (`eb1022badb`, PR `#266`, Wave 2). The Wave 1
+snapshot is `1c72538` (PR `#218`), and the earlier December 13 Wave 0 snapshot is `29facd4` (PR `#281`). The December 10 snapshot covers
 `1b3a029` and PRs `#162`–`#184`. FerrumDock remains
 experimental for prepared-input CPU and NVIDIA CUDA docking and screening.
 The December 3 CPU/CUDA verification below describes the earlier `53b663e`
@@ -15,9 +15,43 @@ Read the repository rules and check the current revision before using this
 snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan.md),
 [Detailed backlog](docs/implementation-backlog.md), [Decision register](docs/open-decisions.md)
 
+## Verified state — 2026-12-13, Wave 2
+
+- This snapshot was taken at 2026-12-13 18:31 UTC, after the #266 post-merge run, with 51
+  implementation PRs open. The merged baseline was `eb1022badb`, through
+  [#266](https://github.com/eightmm/FerrumDock/pull/266). Wave 2 merged #217, #273, #221, #240
+  and #266 in that order. #237 stayed held pending #209.
+- #217 and #273 shared direct finalization. The geometry check ran only after a
+  performed refinement, so `dock --refine-direct none` had no final geometry check, as `status`
+  and [Result dataset](docs/result-dataset.md) state.
+- #221 added canonical CPU independent MC multi-seed `dock`. #240 added canonical unsharded CPU
+  Vina or Vinardo independent MC `screen` with an explicit `--refine-direct rescore`. #266 added
+  resume from sealed canonical screen journals, tested at named checkpoints.
+- Canonical `fd-result-v1` stayed opt-in on Linux with `--result-schema v1`, and preview stayed
+  the default. No scoring or search default, kernel or PTX changed.
+- Pinned Rust 1.85.1 CPU checks and both single-device GPU commands passed with zero failures for
+  #217, #273, #221, #240 and #266 before and after merge. The #266 post-merge results matched
+  its candidate. The #266
+  candidate had 1338 workspace tests passed and 104 ignored. The GPU lane on assigned GPU 0
+  (Blackwell) passed 239 `fd-cuda` and 20 `fd-cli` tests, CR-06 included. CR-06 on RTX 4070 Ti
+  SUPER and a multi-GPU rerun were BLOCKED.
+- For the same revisions, 45 Python tools tests passed. The benchmark suite discovered 126 tests,
+  with 122 passed and 4 optional skips, and those 4 passed separately with NumPy.
+- The #266 post-merge main CI run `49145850817` succeeded at 18:31:24 UTC.
+- #211 adds an opt-in `screen --policy-preset resident-wide@1` CUDA preset, which `dock` already
+  accepted. Its pre-merge local regression and limited GPU check are observations on
+  `cfbbe58a`, recorded separately in the ledger.
+- #214, a documentation-only merge (`a2c8b6a0d3`), preserved all handoffs and follow-ups. Docs-only
+  PRs #186–192, #212–213, #274–279 and #282–285 (19 PRs) were closed.
+- These checks supported no claim about scientific validation, throughput, a Rust upgrade, broad
+  GPU support, release readiness or PB2.
+  [Wave 2 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-2-main-evidence-2026-12-13)
+
 ## Verified state — 2026-12-13, Wave 1
 
-- The production snapshot is `1c72538086231f7fcb578c78b5a7268ddd699ac2`, merged through
+This is the historical Wave 1 snapshot. The current merged baseline is Wave 2 above.
+
+- The production snapshot was `1c72538086231f7fcb578c78b5a7268ddd699ac2`, merged through
   [#218](https://github.com/eightmm/FerrumDock/pull/218). Wave 1 merged eight PRs. #237 is held
   until its producer #209 lands.
 - #280 corrects the capability evidence in help and status. #272 validates that pose geometry
@@ -32,7 +66,8 @@ snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan
   the planned group count drops.
   [WS05](docs/workstreams/05-resident-heterogeneous-gpu.md#mixed-compatible-subset-in-automatic-host-ragged-packing)
 - #218 exports TSV from validated one-chunk `dock` datasets, with `--top-k` applied per task.
-  The CLI producer is still single-seed. Canonical datasets have no screen, SDF or PDBQT export.
+  At the Wave 1 snapshot, the CLI producer was single-seed and canonical datasets had no screen,
+  SDF or PDBQT export.
 - The coordinating session reported 1273 workspace tests passed with 104 ignored on the final
   merged revision, and 239 `fd-cuda` plus 20 `fd-cli` tests on assigned GPU 0 (Blackwell). CR-06
   passed on this device only. CR-06 on RTX 4070 Ti SUPER and a new multi-GPU run are BLOCKED.

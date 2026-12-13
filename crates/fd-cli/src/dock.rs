@@ -185,9 +185,10 @@ pub(crate) fn resolve_resident_mc_auto_local_evals() -> usize {
     128
 }
 
-/// Automatic effort policy for omitted budget flags. Only `dock` argument
-/// parsing selects the resident policy, so `screen`, ensemble and pocket
-/// configurations keep `dof-scaled-v1`.
+/// Automatic effort policy for omitted budget flags. `dock --resident-mc` and
+/// the explicit `screen` preset `resident-wide@1` select the resident policy.
+/// Screen without that preset, ensemble and pocket configurations keep
+/// `dof-scaled-v1`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum AutoBudgetPolicy {
     #[default]
@@ -2498,7 +2499,7 @@ impl DockArgs {
         }
     }
 
-    fn optimizer_for_ligand(
+    pub(crate) fn optimizer_for_ligand(
         &self,
         active_torsions: usize,
     ) -> Result<OptimizerVariant, (u8, String)> {
@@ -2514,8 +2515,14 @@ impl DockArgs {
         if self.auto_optimizer {
             return Ok(OptimizerVariant::Opt01Lbfgs);
         }
+        // Resident MC accepts no optimizer other than opt00 and opt01.
+        let alternatives = if self.resident_mc {
+            "opt01"
+        } else {
+            "opt01|opt02|opt03"
+        };
         Err(usage_err(format!(
-            "ligand DOF {} exceeds opt00 full-BFGS limit {MAX_BFGS_DIMENSION}; use --optimizer opt01|opt02|opt03",
+            "ligand DOF {} exceeds opt00 full-BFGS limit {MAX_BFGS_DIMENSION}; use --optimizer {alternatives}",
             active_torsions.saturating_add(6)
         )))
     }

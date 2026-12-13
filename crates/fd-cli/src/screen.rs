@@ -332,6 +332,7 @@ pub(crate) fn parse_json(text: &str) -> Result<Json, String> {
 // --------------------------------------------------------------- arguments
 
 const LEGACY_PRESET_ID: &str = "legacy@1";
+const RESIDENT_WIDE_PRESET_ID: &str = "resident-wide@1";
 
 struct ScreenScientificDefaults {
     backend: BackendKind,
@@ -376,6 +377,7 @@ struct ScreenArgs {
     canonical_results: bool,
     ferrum_s0_rescore: bool,
     preset: Option<&'static str>,
+    preset_auto_exhaustiveness: bool,
     backend: BackendKind,
     cuda_mapping: CudaMappingKind,
     resident_mc: bool,
@@ -579,10 +581,11 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
     let (preset, defaults) = match preset_raw.map(String::as_str) {
         None => (None, DEFAULT_SCREEN_SCIENCE),
         Some(LEGACY_PRESET_ID) => (Some(LEGACY_PRESET_ID), &LEGACY_V1_SCIENCE),
+        Some(RESIDENT_WIDE_PRESET_ID) => (Some(RESIDENT_WIDE_PRESET_ID), &LEGACY_V1_SCIENCE),
         Some(other) => {
-            return Err(usage_err(format!(
-                "unsupported --preset '{other}'; choose {LEGACY_PRESET_ID}"
-            )))
+            let message =
+                format!("unsupported --preset '{other}'; choose legacy@1, resident-wide@1");
+            return Err(usage_err(message));
         }
     };
     let backend = match values.get("--backend").map(String::as_str) {
@@ -595,6 +598,13 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             )))
         }
     };
+    let resident_wide = preset == Some(RESIDENT_WIDE_PRESET_ID);
+    if resident_wide {
+        if backend != BackendKind::Cuda {
+            return Err(usage_err("resident-wide@1 requires --backend cuda"));
+        }
+        resident_mc = true;
+    }
     let devices = match values.get("--devices") {
         Some(_) if values.contains_key("--device-ordinal") => {
             return Err(usage_err(
@@ -681,7 +691,15 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         defaults.local_evals,
     )?;
     let cpu_budget = parse_cpu_thread_budget(values.get("--cpu-threads"))?;
-    validate_resident_budget_value(resident_mc, mc_steps, local_evals)?;
+    validate_resident_budget_value(
+        resident_mc,
+        if resident_wide && mc_steps == BudgetValue::Auto {
+            BudgetValue::Explicit(crate::dock::resolve_resident_mc_auto_steps(13))
+        } else {
+            mc_steps
+        },
+        local_evals,
+    )?;
     let scoring = ScoringKind::parse(
         values
             .get("--scoring")
@@ -690,6 +708,15 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         fd_cli::capability::Operation::Screen,
         backend,
     )?;
+    if resident_wide {
+        fd_cli::scientific_policy::PolicyPreset::ResidentWideV1
+            .check_compatible(
+                fd_cli::capability::Backend::Cuda,
+                search_strategy.as_str(),
+                scoring.profile(),
+            )
+            .map_err(usage_err)?;
+    }
     let refine_direct = RefineDirectMode::parse(
         values
             .get("--refine-direct")
@@ -843,6 +870,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         canonical_results,
         ferrum_s0_rescore,
         preset,
+        preset_auto_exhaustiveness: resident_wide && !values.contains_key("--exhaustiveness"),
         backend,
         cuda_mapping,
         resident_mc,
@@ -855,7 +883,9 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             && !ragged_mc
             && !values.contains_key("--cuda-mapping"),
         // The explicit host-ragged kernel requires full BFGS.
-        auto_optimizer: !values.contains_key("--optimizer") && (!ragged_mc || resident_mc),
+        auto_optimizer: !resident_wide
+            && !values.contains_key("--optimizer")
+            && (!ragged_mc || resident_mc),
         search_strategy,
         rmsd_metric,
         device_ordinal,
@@ -868,7 +898,11 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         exhaustiveness: parse_pos_usize(
             values.get("--exhaustiveness"),
             "--exhaustiveness",
-            defaults.exhaustiveness,
+            if resident_wide {
+                crate::dock::DEFAULT_RESIDENT_MC_EXHAUSTIVENESS
+            } else {
+                defaults.exhaustiveness
+            },
         )?,
         num_modes: parse_pos_usize(values.get("--num-modes"), "--num-modes", defaults.num_modes)?,
         mc_steps,
@@ -1098,6 +1132,13 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
                 device_diversity: cfg.device_diversity,
                 parquet_dir: cfg.parquet_dir.clone(),
                 canonical_results: cfg.canonical_results,
+                auto_budget: if cfg.preset == Some(RESIDENT_WIDE_PRESET_ID) {
+                    crate::dock::AutoBudgetPolicy::CudaResidentWideV1 {
+                        auto_exhaustiveness: cfg.preset_auto_exhaustiveness,
+                    }
+                } else {
+                    crate::dock::AutoBudgetPolicy::DofScaledV1
+                },
                 ..SearchOptIns::default()
             },
         };
@@ -1149,7 +1190,15 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
                         other => get_u64(other, "seed", index, true)?,
                     }
                 }
-                "exhaustiveness" => dock.exhaustiveness = get_usize(&value, &key, index, false)?,
+                "exhaustiveness" => {
+                    dock.exhaustiveness = get_usize(&value, &key, index, false)?;
+                    if cfg.preset == Some(RESIDENT_WIDE_PRESET_ID) {
+                        dock.opt_ins.auto_budget =
+                            crate::dock::AutoBudgetPolicy::CudaResidentWideV1 {
+                                auto_exhaustiveness: false,
+                            };
+                    }
+                }
                 "mc_steps" => dock.mc_steps = parse_budget_json(&value, &key, index)?,
                 "local_evals" => dock.local_evals = parse_budget_json(&value, &key, index)?,
                 "num_modes" => dock.num_modes = get_usize(&value, &key, index, false)?,
@@ -1188,12 +1237,19 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             .join(&id)
             .to_string_lossy()
             .into_owned();
-        validate_resident_budget_value(dock.resident_mc, dock.mc_steps, dock.local_evals)
-            .map_err(|(code, message)| (code, format!("task '{id}': {message}")))?;
         let check_steps = match dock.mc_steps {
             BudgetValue::Explicit(n) => n,
+            BudgetValue::Auto if cfg.preset == Some(RESIDENT_WIDE_PRESET_ID) => {
+                crate::dock::resolve_resident_mc_auto_steps(13)
+            }
             BudgetValue::Auto => 32,
         };
+        validate_resident_budget_value(
+            dock.resident_mc,
+            BudgetValue::Explicit(check_steps),
+            dock.local_evals,
+        )
+        .map_err(|(code, message)| (code, format!("task '{id}': {message}")))?;
         let check_evals = match dock.local_evals {
             BudgetValue::Explicit(n) => n,
             BudgetValue::Auto => 128,
@@ -6447,6 +6503,174 @@ mod tests {
             assert!(parsed.ragged_mc);
             assert_eq!(parsed.resident_mc, resident);
         }
+    }
+
+    #[test]
+    fn screen_wide_preset_is_opt_in_and_preserves_task_overrides() {
+        let base = [
+            "--manifest",
+            "m.json",
+            "--out-dir",
+            "out",
+            "--backend",
+            "cuda",
+        ];
+        let parse = |extra: &[&str]| {
+            parse_args(
+                &base
+                    .iter()
+                    .chain(extra)
+                    .map(|s| (*s).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let legacy = parse(&["--resident-mc"]).unwrap();
+        assert_eq!(legacy.exhaustiveness, 8);
+        assert_eq!(legacy.preset, None);
+
+        let wide = parse(&["--policy-preset", "resident-wide@1"]).unwrap();
+        assert!(wide.resident_mc);
+        assert_eq!(wide.exhaustiveness, 256);
+        assert!(!wide.auto_optimizer);
+        assert!(wide.preset_auto_exhaustiveness);
+        assert_eq!(wide.mc_steps, BudgetValue::Auto);
+        assert_eq!(wide.local_evals, BudgetValue::Auto);
+
+        let text = r#"{"tasks":[
+            {"task_id":"a","receptor":"r","ligand":"l","box":{"center":[0,0,0],"size":[9,9,9]}},
+            {"task_id":"b","receptor":"r","ligand":"l","box":{"center":[0,0,0],"size":[9,9,9]},"exhaustiveness":11,"mc_steps":7,"local_evals":40}
+        ]}"#;
+        let tasks = parse_manifest(text, Path::new("."), &wide).unwrap();
+        assert_eq!(
+            tasks[0].dock.opt_ins.auto_budget,
+            crate::dock::AutoBudgetPolicy::CudaResidentWideV1 {
+                auto_exhaustiveness: true,
+            }
+        );
+        assert_eq!(tasks[1].dock.exhaustiveness, 11);
+        assert_eq!(tasks[1].dock.mc_steps, BudgetValue::Explicit(7));
+        assert_eq!(tasks[1].dock.local_evals, BudgetValue::Explicit(40));
+        assert_eq!(
+            tasks[1].dock.opt_ins.auto_budget,
+            crate::dock::AutoBudgetPolicy::CudaResidentWideV1 {
+                auto_exhaustiveness: false,
+            }
+        );
+        assert!(parse(&[
+            "--policy-preset",
+            "resident-wide@1",
+            "--search-strategy",
+            "csa"
+        ])
+        .is_err());
+        let cpu = [
+            "--manifest",
+            "m.json",
+            "--out-dir",
+            "out",
+            "--policy-preset",
+            "resident-wide@1",
+        ];
+        assert!(parse_args(&cpu.map(str::to_owned)).is_err());
+    }
+
+    fn prepared_wide_tasks(extra: &[&str], overrides: &str) -> (ScreenArgs, Vec<TaskDef>) {
+        let args = [
+            "--manifest",
+            "m.json",
+            "--out-dir",
+            "out",
+            "--backend",
+            "cuda",
+        ];
+        let cfg = parse_args(
+            &args
+                .iter()
+                .chain(extra)
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let text = format!(
+            r#"{{"tasks":[{{"task_id":"a","receptor":"receptor.fdmol","ligand":"ligand.fdmol","box":{{"center":[0,0,0],"size":[9,9,9]}}{overrides}}}]}}"#
+        );
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/3ptb");
+        let tasks = parse_manifest(&text, &base, &cfg).unwrap();
+        (cfg, tasks)
+    }
+
+    #[test]
+    fn resident_wide_opt00_boundary() {
+        // 250 torsions are 256 DOF, the dense BFGS limit.
+        let resolve = |extra: &[&str], torsions| {
+            let (_, tasks) = prepared_wide_tasks(extra, "");
+            tasks[0].dock.optimizer_for_ligand(torsions)
+        };
+        const WIDE: [&str; 2] = ["--policy-preset", "resident-wide@1"];
+        let with = |optimizer| [WIDE[0], WIDE[1], "--optimizer", optimizer];
+
+        assert_eq!(resolve(&WIDE, 250).unwrap(), OptimizerVariant::Opt00Bfgs);
+        let (code, message) = resolve(&WIDE, 251).unwrap_err();
+        assert_eq!(code, 2);
+        assert!(message.contains("ligand DOF 257"), "{message}");
+        assert!(message.contains("--optimizer opt01"), "{message}");
+        assert!(!message.contains("opt02"), "{message}");
+        assert!(!message.contains("opt03"), "{message}");
+
+        for torsions in [250, 251] {
+            assert_eq!(
+                resolve(&with("opt01"), torsions).unwrap(),
+                OptimizerVariant::Opt01Lbfgs
+            );
+        }
+        assert_eq!(
+            resolve(&with("opt00"), 250).unwrap(),
+            OptimizerVariant::Opt00Bfgs
+        );
+        assert!(resolve(&with("opt00"), 251).is_err());
+        let (_, message) = resolve(&with("opt00"), 251).unwrap_err();
+        assert!(!message.contains("opt02"), "{message}");
+        assert!(!message.contains("opt03"), "{message}");
+
+        for control in [
+            &[][..],
+            &["--resident-mc"],
+            &["--policy-preset", "legacy@1"],
+        ] {
+            assert_eq!(
+                resolve(control, 250).unwrap(),
+                OptimizerVariant::Opt00Bfgs,
+                "{control:?}"
+            );
+            assert_eq!(
+                resolve(control, 251).unwrap(),
+                OptimizerVariant::Opt01Lbfgs,
+                "{control:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_wide_replay_identity() {
+        let digest = |global: &[&str], overrides: &str| {
+            let mut extra = vec!["--policy-preset", "resident-wide@1"];
+            extra.extend_from_slice(global);
+            let (cfg, mut tasks) = prepared_wide_tasks(&extra, overrides);
+            screen_journal::plan(&cfg, &mut tasks).unwrap().digest
+        };
+        let global = ["--exhaustiveness", "256"];
+        let task = r#","exhaustiveness":256"#;
+        let auto = digest(&[], "");
+        let explicit_global = digest(&global, "");
+        let explicit_task = digest(&[], task);
+
+        assert_ne!(auto, explicit_global);
+        assert_ne!(auto, explicit_task);
+        // Same effective task policy, whichever level spelled it.
+        assert_eq!(explicit_global, explicit_task);
+        assert_eq!(auto, digest(&[], ""));
+        assert_eq!(explicit_global, digest(&global, ""));
     }
 
     #[test]

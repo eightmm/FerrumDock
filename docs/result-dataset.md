@@ -68,9 +68,11 @@ the verified immutable file bytes. Each input permits up to two million
 derived bonded exclusions and torsion subtree memberships.
 
 Single-seed dock includes no-valid-pose runs. Multi-task CPU screen has its own
-preview described below. Canonical cutover, multi-seed dock, ensemble, score
+preview described below. At the Wave 1 snapshot, canonical cutover, multi-seed dock, ensemble, score
 and minimize adapters, normalized topology identity, cross-chunk recovery and
-large-run memory and throughput qualification remain open. CUDA
+large-run memory and throughput qualification remained open. Wave 2 added
+CPU independent MC multi-seed dock (#221) and unsharded CPU Vina or Vinardo
+screen (#240), and left the other items open. CUDA
 numerical and hardware qualification remains a separate workstream.
 
 ## Canonical `fd-result-v1` for dock (`--result-schema v1`)
@@ -264,7 +266,11 @@ journal (no second runtime or database):
   digest mismatches. An unrelated, linked, partial, invalid or otherwise unexpected
   entry under that name is refused and left untouched. A stage interrupted before its
   `manifest.json` was written cannot be attributed to any run, so resume stops
-  until it is inspected and removed manually.
+  until it is inspected and removed manually. Partial stages are left for that
+  inspection. A read error after a stage persists can leave a valid stage for
+  recovery on resume, which adopts it only when its manifest matches the
+  commitment and the ownership proof passes. Deliberate concurrent replacement of
+  a stage is not supported.
 - In canonical mode, an output root that has only `.screen-journal` and no
   `journal.jsonl` (an interrupted header publication) starts a new journal, so
   an existing `NEW_DIR` is refused before any header, task directory or other

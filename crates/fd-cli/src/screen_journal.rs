@@ -124,6 +124,7 @@ pub(super) fn plan(cfg: &ScreenArgs, tasks: &mut [TaskDef]) -> Result<journal::P
         .str("backend", cfg.backend.as_str())
         .str("mapping", cfg.cuda_mapping.as_str())
         .u64("resident", cfg.resident_mc.into())
+        .str("policy_preset", cfg.preset.unwrap_or("none"))
         .u64("ragged", cfg.ragged_mc.into())
         .u64("automatic_ragged", cfg.auto_ragged.into())
         .str("strategy", cfg.search_strategy.as_str())
@@ -184,6 +185,13 @@ pub(super) fn plan(cfg: &ScreenArgs, tasks: &mut [TaskDef]) -> Result<journal::P
             .u64("task_seed", task.dock.seed)
             .u64("task_starts", task.dock.exhaustiveness as u64)
             .u64("task_modes", task.dock.num_modes as u64);
+        // Auto and explicit chain counts resolve to different budget policies.
+        if let crate::dock::AutoBudgetPolicy::CudaResidentWideV1 {
+            auto_exhaustiveness,
+        } = task.dock.opt_ins.auto_budget
+        {
+            key = key.u64("task_auto_exhaustiveness", auto_exhaustiveness.into());
+        }
         for budget in [task.dock.mc_steps, task.dock.local_evals] {
             key = match budget {
                 BudgetValue::Auto => key.str("task_budget", "auto"),

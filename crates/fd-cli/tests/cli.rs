@@ -2170,3 +2170,55 @@ fn score_imported_autogrid_channels_from_a_prefix() {
     assert!(!run(&args).status.success());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn canonical_wave_two_help_and_status() {
+    let stdout = |args: &[&str]| {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let status = stdout(&["status"]);
+    for line in [
+        "Canonical fd-result-v1 dock (dock --parquet-dir NEW_DIR --result-schema v1): available for single-seed Vina/Vinardo dock and CPU multi-seed independent MC (--seeds or --num-seeds), with --refine-direct none|rescore. Multi-seed excludes --refine-top-k, --restraints-json and search preconditioning. Preview remains the default",
+        "Canonical fd-result-v1 screen (screen --parquet-dir NEW_DIR --result-schema v1): available for unsharded CPU Vina/Vinardo independent MC (--search-strategy mc) with explicit --refine-direct rescore, without --refine-scoring or --refine-top-k. With --parquet-dir, --resume requires v1. Preview remains the default and needs a fresh run",
+        "Canonical fd-result-v1 gaps: CUDA screen and CUDA multi-seed dock; LGA/CSA multi-seed dock and non-MC screen; sharded screen; screen --refine-direct none|minimize, --refine-top-k and --refine-scoring; minimize and Ferrum refinement; ensemble, score and minimize result adapters; multi-chunk datasets; SDF, PDBQT and screen export; default-schema cutover. Supported paths stay limited: dock with --refine-direct none has no final geometry check, and screen resume recovery is tested only at named journal checkpoints",
+    ] {
+        assert!(status.lines().any(|found| found == line), "{line}");
+    }
+
+    let help = |args: &[&str]| {
+        stdout(args)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let usage = "[--parquet-dir NEW_DIR [--result-schema preview|v1]] [--refine-scoring ferrum-s0]";
+    assert!(help(&["--help"]).contains(usage));
+    for args in [&["screen", "--help"][..], &["help", "screen"]] {
+        let text = help(args);
+        for claim in [
+            usage,
+            "Parquet preview is available for fresh, unsharded runs.",
+            "--result-schema requires --parquet-dir; preview is the default.",
+            "On Linux, v1 writes canonical fd-result-v1 for unsharded CPU Vina or Vinardo independent MC (--search-strategy mc).",
+            "It requires an explicit --refine-direct rescore and accepts neither --refine-scoring nor --refine-top-k.",
+            "With --parquet-dir, --resume requires --result-schema v1; preview needs a fresh run.",
+            "CUDA, shards, --refine-direct none or minimize and non-MC search are unsupported with v1.",
+            "Canonical screen datasets cannot be exported.",
+        ] {
+            assert!(text.contains(claim), "{args:?}: {claim}");
+        }
+    }
+    for args in [&["dock", "--help"][..], &["help", "dock"]] {
+        let text = help(args);
+        for claim in [
+            "single seed, or CPU multi-seed with one task per seed and per-seed ranks); the default preview schema is unchanged.",
+            "Multi-seed v1 requires --search-strategy mc and excludes --refine-top-k, --restraints-json and search preconditioning.",
+        ] {
+            assert!(text.contains(claim), "{args:?}: {claim}");
+        }
+    }
+}

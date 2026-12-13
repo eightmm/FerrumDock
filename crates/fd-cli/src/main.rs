@@ -136,7 +136,7 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
 ";
 
 const SCREEN_USAGE: &str = "  ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda]
-                  [--preset|--policy-preset legacy@1]
+                  [--preset|--policy-preset legacy@1|resident-wide@1]
                   [--scoring vina|vinardo] [--search-strategy mc|lga|csa]
                   [--rmsd-metric direct|symmetry] [--seed N] [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N]
@@ -144,7 +144,7 @@ const SCREEN_USAGE: &str = "  ferrumdock screen --manifest PATH --out-dir DIR [-
                   [--device-ordinal N | --devices N[,N...]]
                   [--host-budget-mib N] [--device-budget-mib N] [--profile-stages]
                   [--shard-index N --shard-count N] [--resume | --overwrite]
-                  [--parquet-dir NEW_DIR] [--refine-scoring ferrum-s0]
+                  [--parquet-dir NEW_DIR [--result-schema preview|v1]] [--refine-scoring ferrum-s0]
   ferrumdock screen --merge-shards ROOT[,ROOT...] --out-dir DIR
 ";
 
@@ -162,6 +162,8 @@ Ferrum refinement uses CPU FP64 and ranks by its physical energy.
 --result-schema v1 writes canonical fd-result-v1 (--refine-direct none or
 rescore, Vina/Vinardo; single seed, or CPU multi-seed with one task per seed
 and per-seed ranks); the default preview schema is unchanged.
+Multi-seed v1 requires --search-strategy mc and excludes --refine-top-k,
+--restraints-json and search preconditioning.
 --parquet-dir supports mixed-profile results for single-seed CPU grid search
 with Ferrum S0 rescore, without --refine-top-k or --restraints-json.
 --refine-top-k limits refinement to that many diverse poses.
@@ -215,7 +217,14 @@ journaled run or recover a matching run. --merge-shards combines completed
 journaled shards in manifest order. On Linux, --parquet-dir writes a bounded
 CPU result preview to a separate new directory. Use --refine-direct rescore
 --refine-scoring ferrum-s0 for mixed-profile preview-2 with the full archive.
-Parquet preview is available for fresh, unsharded runs. Exit 0 means all tasks completed,
+Parquet preview is available for fresh, unsharded runs.
+--result-schema requires --parquet-dir; preview is the default. On Linux, v1
+writes canonical fd-result-v1 for unsharded CPU Vina or Vinardo independent MC
+(--search-strategy mc). It requires an explicit --refine-direct rescore and
+accepts neither --refine-scoring nor --refine-top-k. With --parquet-dir,
+--resume requires --result-schema v1; preview needs a fresh run. CUDA, shards,
+--refine-direct none or minimize and non-MC search are unsupported with v1.
+Canonical screen datasets cannot be exported. Exit 0 means all tasks completed,
 exit 1 indicates an execution failure and exit 2 indicates a usage error.
 ";
 
@@ -516,6 +525,10 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Multi-task screen Parquet preview (screen --parquet-dir): available");
     #[cfg(target_os = "linux")]
     println!("Canonical fd-result-v1 TSV export (export DATASET_DIR --out NEW.tsv [--top-k N]): available for one chunk of dock tasks with primary ranked results per task (N is positive and applies per task). Canonical datasets have no SDF, PDBQT or screen export");
+    #[cfg(target_os = "linux")]
+    println!("Canonical fd-result-v1 dock (dock --parquet-dir NEW_DIR --result-schema v1): available for single-seed Vina/Vinardo dock and CPU multi-seed independent MC (--seeds or --num-seeds), with --refine-direct none|rescore. Multi-seed excludes --refine-top-k, --restraints-json and search preconditioning. Preview remains the default");
+    #[cfg(target_os = "linux")]
+    println!("Canonical fd-result-v1 screen (screen --parquet-dir NEW_DIR --result-schema v1): available for unsharded CPU Vina/Vinardo independent MC (--search-strategy mc) with explicit --refine-direct rescore, without --refine-scoring or --refine-top-k. With --parquet-dir, --resume requires v1. Preview remains the default and needs a fresh run");
     println!("CPU Independent MC search budget (dock --search-evaluation-budget N): available for a single-pair, single-seed CPU Vina/Vinardo MC dock. N is a positive search-only quota of at least --exhaustiveness. Direct refinement is counted separately. Not combined with --parquet-dir");
     println!(
         "CUDA grid build and batched local solvers (--backend cuda): {} ({})",
@@ -590,6 +603,8 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!(
         "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)"
     );
+    #[cfg(target_os = "linux")]
+    println!("Canonical fd-result-v1 gaps: CUDA screen and CUDA multi-seed dock; LGA/CSA multi-seed dock and non-MC screen; sharded screen; screen --refine-direct none|minimize, --refine-top-k and --refine-scoring; minimize and Ferrum refinement; ensemble, score and minimize result adapters; multi-chunk datasets; SDF, PDBQT and screen export; default-schema cutover. Supported paths stay limited: dock with --refine-direct none has no final geometry check, and screen resume recovery is tested only at named journal checkpoints");
     println!(
         "Unresolved historical check: CR-06 1hsg batch=16 aggregate mean-energy gate failed in a recorded run on RTX 4070 Ti SUPER at 3ff0aa7 and remains unresolved on that device"
     );
