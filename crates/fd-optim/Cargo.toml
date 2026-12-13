@@ -9,8 +9,6 @@ description = "Bounded CPU BFGS reference for numerical fixtures"
 
 [dependencies]
 fd-core = { path = "../fd-core" }
-
-[dev-dependencies]
 fd-scoring = { path = "../fd-scoring" }
 
 [lints.rust]

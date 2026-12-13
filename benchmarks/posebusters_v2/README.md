@@ -145,9 +145,22 @@ identity check detects missing, duplicate, substituted or nonterminal records.
 The summary keeps schema `fd-posebusters-v2-summary-v1` and declares endpoint
 semantics as `fd-posebusters-v2-metrics-v2`. It records scope, requested options,
 resolved resident policy, PB version, plan coverage, executable/prepared-manifest
-hashes, roster receipt and the compressed records' hash. Per-run receipts hash
-validated inputs (including reference/map artifacts), poses and engine manifest
-before scratch cleanup. Receipts contain basenames and digests, with no absolute
+hashes, roster receipt and the compressed records' hash. The `ferrumdock`
+executable is hashed once before any run, has no expected digest and is not
+rechecked. For each prepared target, the runner verifies `receptor.pdbqt`,
+`receptor.fdmol`, `ligand.pdbqt`, `ligand.fdmol` and `box.json` against the
+digests in `prepared_sha256`. A row's `prepared_sha256` field copies those
+declared digests, which are verified only when input validation passes. The
+computed values are in `input_sha256`. The runner also hashes
+`ligand_graph_map.json`, `crystal_ligand_heavy.json` and the `ref_sdf` and
+`rec_pdb` files named by the graph map. These four have no expected digest for
+comparison. Input hashes are taken once before the target's seeds run, and later
+reads are not rechecked. Rows that fail input validation may hold only some of
+these hashes. An attempt that reaches result evaluation hashes its poses and
+engine manifest before scratch cleanup when those files can be read. These two
+hashes are records with no expected value. `wall_seconds`, `wall_median_s` and
+`wall_p90_s` include any wait for the `--gpu-lock` file and do not support a
+per-device throughput claim. Receipts contain basenames and digests, with no absolute
 machine paths or raw subprocess/exception messages; failure details remain in
 the hashed prepared manifest where applicable.
 

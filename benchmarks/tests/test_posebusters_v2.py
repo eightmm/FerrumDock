@@ -611,14 +611,19 @@ class TestPoseBustersSources(unittest.TestCase):
             missing = {"target_id": "0003_CCC", "prep_status": "missing_source"}
             args = self._prepared_args(tmp, [good, corrupt, missing], list(range(1, 7)))
             args.exhaustiveness, args.mc_steps, args.local_evals = 8, 30, 128
-            attempts = []
+            attempts = {}
+            evaluated = []
+            # The seed-like parent name checks that only the issued attempt identity selects seed 6.
+            scratch = Path(tmp) / "s6_scratch"
+            scratch.mkdir()
             payload = self._dock_run_payload(cuda=False)
 
             def fake_run(cmd, **kwargs):
-                self.assertTrue(all(not p.exists() for p in attempts))
+                self.assertTrue(all(not p.exists() for p in attempts.values()))
                 run_dir = Path(cmd[cmd.index("--out-dir") + 1])
-                attempts.append(run_dir.parent)
                 seed = int(cmd[cmd.index("--seed") + 1])
+                self.assertTrue(run_dir.parent.name.startswith(f"0001_AAA_s{seed}_"))
+                attempts[seed] = run_dir.parent
                 self.assertEqual([cmd[cmd.index(flag) + 1] for flag in
                                   ("--exhaustiveness", "--mc-steps", "--local-evals")], ["8", "30", "128"])
                 if seed == 2:
@@ -631,7 +636,9 @@ class TestPoseBustersSources(unittest.TestCase):
                 return mock.Mock(returncode=1 if seed == 3 else 0)
 
             def evaluate(poses, *args, **kwargs):
-                if "s6_" in str(poses):
+                seed = next(s for s, attempt in attempts.items() if attempt == poses.parents[1])
+                evaluated.append(seed)
+                if seed == 6:
                     raise ValueError(str(Path(tmp) / "private-evaluation-input"))
                 return {"top1_direct_rmsd": 1.0, "top1_sym_rmsd": 1.0, "top9_sym_rmsd": 1.0,
                         "symmetry_method": RUN.MEASURED_SYMMETRY_METHOD}
@@ -640,7 +647,8 @@ class TestPoseBustersSources(unittest.TestCase):
                     mock.patch.object(RUN.rep, "rdkit_symmetry_permutations",
                                       return_value=([(0,)], RUN.MEASURED_SYMMETRY_METHOD)), \
                     mock.patch.object(RUN, "_evaluate_run_result", evaluate), \
-                    mock.patch.object(RUN.subprocess, "run", fake_run):
+                    mock.patch.object(RUN.subprocess, "run", fake_run), \
+                    mock.patch.object(RUN.tempfile, "tempdir", str(scratch)):
                 summary = RUN.run_benchmark(args)
             with RUN.lzma.open(args.out_dir / "runs.jsonl.xz", "rt") as stream:
                 rows = [json.loads(line) for line in stream]
@@ -657,7 +665,10 @@ class TestPoseBustersSources(unittest.TestCase):
             self.assertEqual(summary["aggregates"]["prepared_only"]["n_planned"], 12)
             self.assertEqual(summary["aggregates"]["overall"]["top1_sym_le_2"]["planned"], 18)
             self.assertNotIn(tmp, json.dumps(rows) + json.dumps(summary))
-            self.assertTrue(all(not p.exists() for p in attempts))
+            self.assertEqual(list(attempts), list(range(1, 7)))
+            self.assertEqual(evaluated, [1, 6])
+            self.assertTrue(all(scratch in p.parents for p in attempts.values()))
+            self.assertTrue(all(not p.exists() for p in attempts.values()))
 
     # Payloads transcribed from the Rust serializers at the base revision:
     # fd-dock-run-v1 from crates/fd-cli/src/manifest.rs (configuration/effort/timing_ms/cuda_execution blocks),
