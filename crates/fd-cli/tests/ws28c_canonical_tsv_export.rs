@@ -4,20 +4,29 @@
 //! pure seam tests in `result_dataset/export.rs`.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use arrow_array::{Array, Float64Array, UInt64Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
+/// A root that this instance created, so `Drop` removes only its own files.
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("fd-ws28c-tsv-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        Self(root)
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for suffix in 0..1024 {
+            let root = base.join(format!("fd-ws28c-tsv-{tag}-{pid}-{suffix}"));
+            match fs::create_dir(&root) {
+                Ok(()) => return Self(root),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("cannot create {}: {e}", root.display()),
+            }
+        }
+        panic!("no free scratch directory for {tag}");
     }
 }
 
@@ -25,6 +34,20 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn same_tag_scratch_keeps_the_other_owners_content() {
+    let first = Scratch::new("owner");
+    let marker = first.0.join("marker");
+    fs::write(&marker, "first").unwrap();
+    let second = Scratch::new("owner");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "first");
+    assert_ne!(first.0, second.0);
+    let second_root = second.0.clone();
+    drop(second);
+    assert!(!second_root.exists());
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "first");
 }
 
 fn invoke(args: &[&str]) -> Output {
@@ -168,7 +191,7 @@ fn top_k_keeps_original_ranks_and_validates_everything_first() {
     let rank = one[0].iter().position(|h| h == "rank").unwrap();
     assert_eq!(one[1][rank], "1");
 
-    // Damage a row beyond k: the whole dataset must be rejected, with no output.
+    // A corrupt pose file must fail even with `--top-k 1` and publish nothing.
     let poses = dataset.join("chunks/000000/poses.parquet");
     let mut bytes = fs::read(&poses).unwrap();
     let mid = bytes.len() / 2;
