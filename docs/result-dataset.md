@@ -162,8 +162,10 @@ unchanged.
   task (`<task>/final`); exact post-finalization coordinates and attempts come
   from the finalized run record.
 - Every parsed task gets one terminal row: `completed`, `no_valid_pose` (no
-  poses), `rejected` (preparation or admission failure, no execution identity; an
-  attempt only for unknown or positive effort after interrupted attempts), `execution_failed` (grid/search/write failure, one
+  poses), `rejected` (preparation or admission failure with no execution
+  identity, zero attempt rows on an initial rejection, and a final `failed`
+  attempt row after interrupted attempts only when final spent effort is unknown
+  or positive), `execution_failed` (grid/search/write failure, one
   failed attempt) or `cancelled`. Effort is known only when the run reported it
   complete, otherwise unknown. Observed execution is recorded only for tasks
   that ran. `error_message` is a fixed category per failure kind ("an input
@@ -204,41 +206,73 @@ unchanged.
 Vina/Vinardo Independent MC direct-rescore results through the existing screen
 journal (no second runtime or database):
 
-- The journal header gains `"result_schema":"fd-result-v1"` and the request
-  digest binds it, so a legacy flat journal and a canonical journal never
-  resume each other, and a changed request, policy, input or build is rejected
-  exactly as before. Legacy headers and batches are unchanged byte for byte.
+- The journal header gains `"result_schema":"fd-result-v1"` and the journal
+  header `request_sha256` binds that schema together with the build digest,
+  execution options, task policies and verified input digests. Legacy flat
+  journals and canonical journals stay mutually incompatible, and any changed
+  policy, input or build is rejected on resume. Legacy headers and batches stay
+  unchanged byte for byte. Each task row keeps its own scientific
+  `request_digest`, and both digests omit `--out-dir` and `--parquet-dir`.
 - The dataset `run_id` is the journal's `run_id`, so it survives the process.
 - Each terminal task first writes one single-task `fd-result-v1` dataset
   (`tasks/<id>/canonical/manifest.json` and
   `canonical/chunks/000000/{molecules,conformers,tasks,poses}.parquet`) into its
   private attempt stage through the existing canonical writer. Completed and
   `no_valid_pose` tasks carry their final typed coordinates and pose/work
-  identities; every other terminal (rejected, failed, cancelled) carries its
-  unresolved-request row (requested work is `unknown`, never zero, unless the
-  run reported it complete). The journal then seals those five fixed names by
-  SHA-256 together with the legacy files and only afterwards renames the stage
-  and commits the terminal, so a terminal is never committed without its rows.
-  The loaded input sizes charged to the caps are sealed in the terminal record.
-  A failed attempt's partial legacy files are discarded, never published.
-- Resume does not re-run committed terminals and never reparses loose PDBQT,
-  SDF, TSV or JSON. It re-verifies each sealed digest, rejects a linked
-  directory, reads the single-task dataset through the strict reader, checks
-  its run, task id, ordinal, status and pose count against the terminal and
-  composes the final chunk in manifest order, charging the same caps with the
-  sealed input sizes. Memory holds one task chunk at a time plus the capped
-  final chunk (at most 4096 tasks, 32768 poses).
+  identities, and every other terminal (rejected, failed, cancelled) carries its
+  unresolved-request row with unknown work unless the run reported counters
+  complete. Before the journal writes a task seal or commit event, `read_task`
+  strictly reads back the staged single-task dataset and checks its task
+  identity, ordinal, status, error code, pose count, attempt rows, spent effort,
+  execution identity, pose ownership and measured input sizes against the
+  pending journal terminal. The journal then seals those five fixed names by
+  SHA-256 together with the legacy files, renames the stage into `tasks/<id>`,
+  and commits the terminal together with the sealed input sizes. Any partial
+  legacy files from a failed attempt stay excluded and are removed from the
+  stage before sealing.
+- Resume skips committed terminals and avoids reparsing loose PDBQT, SDF, TSV
+  or JSON files. It re-verifies each sealed digest, rejects any linked
+  directory, runs the same strict `read_task` check against the committed
+  terminal and preflight input measurements, and composes the final chunk in
+  manifest order within the shared byte and row caps. Memory holds one task
+  chunk at a time plus the capped final chunk (at most 4096 tasks, 32768 poses).
 - Finalization stages the final dataset in a private sibling of `NEW_DIR`,
   writes its `manifest.json` SHA-256 into the `finalized` journal event, renames
   it without replacement, and only then publishes the batch files. An existing
   destination is adopted only when its manifest digest equals that durable
-  commitment and it validates; a destination without a commitment, or with a
-  different digest, is refused and left untouched. If both the destination and
-  the staged copy are gone, the dataset is rebuilt from the sealed tasks and
-  accepted only if its digest equals the commitment.
-- Known gap: a task whose earlier attempts were interrupted records only its
-  committed attempt; earlier attempts appear in the journal's attempt work but
-  not as extra attempt rows of the dataset.
+  commitment and it validates. Any uncommitted or mismatched destination is
+  refused and left untouched. If both the destination and the staged copy are
+  gone, the dataset is rebuilt from the sealed tasks and accepted only if its
+  digest equals the commitment.
+- Attempt history retains every prior interrupted attempt in order as a
+  `failed` row (`<task>#attempt-<n>` starting from `0`). Each prior attempt
+  records known spent effort when the journal observed both search and
+  refinement counters complete, and unknown effort otherwise. Task
+  `work_evaluations` is the checked sum when every recorded attempt has known
+  effort, and stays unknown when any attempt is unknown. Retained poses belong
+  to the final attempt. Completed and `no_valid_pose` tasks end with a
+  `succeeded` attempt, grid or search or write failures end with `failed`, and
+  cancellations end with `cancelled`. Preparation and admission rejections
+  follow `rejection_attempt` in both writer and reader. An initial rejection
+  with zero prior interrupted attempts writes zero attempt rows and keeps spent
+  effort on the task row. After prior interrupted attempts, a rejection appends
+  a final `failed` attempt row without an execution identity only if its spent
+  effort is unknown or positive, and omits that final row if its spent effort
+  is proven zero.
+- Recovery and destination checks have explicit boundaries. Crash recovery
+  tests inject process exits only at named `FD_TEST_SCREEN_JOURNAL_CRASH`
+  journal checkpoints (`after_observed`, `before_seal`, `after_seal`,
+  `after_task_publication`, `before_finalized`, `after_finalized`,
+  `after_dataset`, `after_manifest` and journal header or intent checkpoints),
+  leaving arbitrary-instruction kills, mid-syscall termination and storage
+  faults untested. Because `--parquet-dir` lies outside both the scientific
+  task `request_digest` and the journal header `request_sha256`, destination
+  safety relies on `check_destination` before finalization and on the committed
+  `manifest.json` SHA-256 during recovery. Resuming an unfinalized journal with
+  a different unused `--parquet-dir` publishes to the newly supplied path, and
+  resuming a finalized journal when `--parquet-dir` is absent rebuilds the
+  committed dataset at that path once its manifest digest matches the journal
+  commitment.
 
 ## Mixed-profile CPU rescore preview
 

@@ -279,7 +279,7 @@ pub(super) fn commit(
             // The single-task dataset is complete and valid on disk before the
             // journal seals it, so a terminal never commits without its rows.
             let sizes = if journal.is_canonical() {
-                seal_canonical(cfg, &journal, def, &row)?
+                seal_canonical(cfg, &journal, def, &row, work)?
             } else {
                 None
             };
@@ -307,7 +307,18 @@ fn seal_canonical(
     journal: &journal::Journal,
     def: &TaskDef,
     row: &TaskRecord,
+    work: journal::Work,
 ) -> Result<Option<Sizes>, (u8, String)> {
+    let valid_terminal = matches!(
+        (row.status, row.failure_kind),
+        ("completed", "") | ("cancelled", "cancelled")
+    ) || (row.status == "failed" && !row.failure_kind.is_empty());
+    if !valid_terminal {
+        return Err(exec_err(format!(
+            "task {}: invalid journal terminal task status",
+            def.id
+        )));
+    }
     let preview = cfg
         .parquet_preview
         .as_ref()
@@ -319,14 +330,49 @@ fn seal_canonical(
         journal.discard_unsealed_files(&stage).map_err(exec_err)?;
     }
     let prior = prior_of(journal, def)?;
+    let mut attempts = prior.clone();
+    attempts.push(work.spent());
     let terminal = canonical_terminal(cfg, def, row, prior)
         .map_err(|e| exec_err(format!("task {}: {e}", def.id)))?;
-    parquet::Preview::seal_task(preview, &stage, &terminal).map_err(|e| {
+    let sizes = parquet::Preview::seal_task(preview, &stage, &terminal).map_err(|e| {
         exec_err(format!(
             "task {}: cannot seal canonical result ({e})",
             def.id
         ))
-    })
+    })?;
+    let preflight = parquet::Preview::preflight(
+        preview,
+        std::iter::once((
+            def.dock.receptor_path.as_str(),
+            def.dock.ligand_path.as_str(),
+        )),
+    )
+    .map_err(|e| exec_err(format!("task {}: {e}", def.id)))?
+    .pop()
+    .ok_or_else(|| exec_err(format!("task {}: missing preflight measurement", def.id)))?;
+    // Verify the staged single-task dataset against the pending journal terminal before commit.
+    parquet::read_task(
+        &stage,
+        journal.run_id(),
+        &parquet::Expected {
+            id: &row.id,
+            ordinal: def.ordinal,
+            completed: row.status == "completed",
+            cancelled: row.status == "cancelled",
+            kind: row.failure_kind,
+            modes_written: row.modes_written,
+            attempts,
+            preflight,
+        },
+        sizes.clone(),
+    )
+    .map_err(|e| {
+        exec_err(format!(
+            "task {}: staged canonical result disagrees with journal terminal ({e})",
+            def.id
+        ))
+    })?;
+    Ok(sizes)
 }
 
 fn encode_sizes(sizes: &Sizes) -> String {
