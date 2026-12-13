@@ -45,13 +45,20 @@ feasible, no recluster, no truncation); legacy `minimize` reclusters feasible
 poses (all poses when none is feasible) on post-minimization heavy
 coordinates with the configured RMSD metric.
 
-Strict canonical (`--result-schema v1`, `StrictFeasible`): a pose is eligible
-only if its final box feasibility holds and its final all-atom coordinates
-pass the shared `validate_geometry` (finite, no steric clash). Ineligible
-poses are never selected and there is no all-invalid fallback. Per-pose
-evaluations stay counted. With zero eligible poses the dock caller publishes
-the existing `no_valid_pose` manifest with zero poses and returns the
-`no_valid_pose` error, so no `Completed` manifest or fabricated pose exists.
+Strict canonical eligibility (`StrictFeasible`) applies to the direct rescore
+path, `--result-schema v1` with `--refine-direct rescore`. A pose is eligible
+only if its final heavy atoms satisfy box feasibility and its final all-atom
+coordinates pass the shared `validate_geometry`. That call rejects non-finite
+coordinates and ligand atom pairs without a direct bond that sit closer than
+0.5 Å. Invalid geometry inputs, such as an out-of-range bond index, remain
+hard errors. Ineligible poses are never selected and there is no all-invalid
+fallback. Per-pose evaluations stay counted. With zero eligible poses the dock
+caller publishes the existing `no_valid_pose` manifest with zero poses and
+returns the `no_valid_pose` error, so no `Completed` manifest or fabricated
+pose exists.
+
+The plain v1 path (`--refine-direct none`) builds its pose records from the
+grid search candidates and does not run this final geometry check.
 
 Scope: no new schema, no multi-seed (R3b), no screen/research API wiring, no
 physics/default change.
@@ -61,12 +68,23 @@ strict), tie/-0.0 order and recluster; `dock.rs`
 `strict_canonical_rescore_excludes_rejected_poses_and_never_fabricates`
 covers mixed, all-rejected and legacy replay on 3ptb through the real
 `refine_candidates_direct`; `dock_real_pdb` exercises the CPU modes.
-Limits: no hardware (GPU) run; the all-rejected caller publication reuses the
-existing no-valid-pose path but is not exercised end to end; strict geometry
-checks only finite/clash, not bond-length, valence or protein–ligand
-criteria, and `--result-schema v1` still rejects `minimize`/Ferrum
-refinement, so strict reclustering is unit-tested only; search-time and final
-geometry stay separate; selection is not bit-compared with pre-R3a output.
+`dock.rs` `strict_canonical_no_valid_pose_keeps_search_effort_and_direct_work`
+covers the all-rejected caller publication through
+`finish_nodes_with_refinement_spend`. It checks the `no_valid_pose` manifest
+with no ranked pose, the absent `poses.pdbqt`, the `tasks.parquet` status with
+zero retained poses, and counted work equal to the search evaluations plus the
+direct evaluations. The test drives the real Rust caller with constructed
+search results.
+
+This evidence has limits. It includes no new end-to-end CLI run and no live
+GPU result. Both `dock.rs` tests reject poses through a box exit. The
+no-valid-pose candidate is flagged feasible by search while its final direct
+coordinates leave the box. Clash rejection at this caller has no test here,
+and `ws17_finalization.rs` covers the clash rule of `validate_geometry`.
+Strict geometry has no bond-length, valence or intermolecular (protein–ligand)
+qualification. `--result-schema v1` still rejects `minimize` and Ferrum
+refinement, so strict reclustering is unit-tested only. Search-time and final
+geometry stay separate. Selection is not bit-compared with pre-R3a output.
 
 ## E02: Scientific and integrity acceptance matrix
 

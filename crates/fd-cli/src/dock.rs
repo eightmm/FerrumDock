@@ -11277,8 +11277,21 @@ mod tests {
         use arrow_array::{Array, StringArray, UInt64Array};
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-        let root = std::env::temp_dir().join(format!("fd-cli-strict-nvp-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        struct OwnedRoot(std::path::PathBuf);
+        impl Drop for OwnedRoot {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("fd-cli-strict-nvp-{}-{stamp}", std::process::id()));
+        // `create_dir` rejects an existing path, so the guard removes only what this run made.
+        fs::create_dir(&root).unwrap();
+        let _cleanup = OwnedRoot(root.clone());
         let (out_dir, dataset) = (root.join("native"), root.join("dataset"));
         fs::create_dir_all(&out_dir).unwrap();
         let fixture_path = |name: &str| fixture(&format!("pdb_complexes/3ptb/{name}"));
@@ -11417,8 +11430,6 @@ mod tests {
             .downcast_ref::<UInt64Array>()
             .unwrap();
         assert_eq!(work.value(0), 9 + spend.direct_evaluations as u64);
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
