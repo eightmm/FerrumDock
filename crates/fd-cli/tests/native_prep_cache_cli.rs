@@ -373,28 +373,29 @@ fn is_rustflags_var(name: &str) -> bool {
     ) || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))
 }
 
-/// Runs one `cargo check` of fd-cli in a private target dir. The test below makes
-/// four such builds. Inherited flag variables are dropped by name so `None` sets no
-/// flag variable. Given flags travel as whole arguments in `CARGO_ENCODED_RUSTFLAGS`,
-/// since `RUSTFLAGS` splits on spaces; Cargo then ignores config-file rustflags.
+/// Runs one `cargo check` in `dir` of the `select`ed target in a private target dir.
+/// The test below checks the real CLI once and, for the flag cases, the test-only
+/// `tools/build-id-probe` package, which runs the unchanged fd-cli build script from
+/// the same workspace depth without compiling the CLI dependency graph. Inherited
+/// flag variables are dropped by name so `None` sets no flag variable. Given flags
+/// travel as whole arguments in `CARGO_ENCODED_RUSTFLAGS`, since `RUSTFLAGS` splits
+/// on spaces; Cargo then ignores config-file rustflags.
 /// For `None`, `[build]`/`[target.*]` rustflags from Cargo config still apply, and
 /// stable Cargo cannot clear them without that variable: `--config` and
 /// `CARGO_BUILD_RUSTFLAGS` lists join config lists rather than replace them.
 /// Reads only the digest the build script emitted, never raw flags,
 /// from Cargo's JSON messages rather than its private build directory layout.
-fn build_id_with_rustflags(target: &Path, flags: Option<&[&str]>) -> String {
+fn build_id_with_rustflags(
+    dir: &Path,
+    select: &[&str],
+    target: &Path,
+    flags: Option<&[&str]>,
+) -> String {
     let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    cmd.current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "check",
-            "--message-format=json-render-diagnostics",
-            "--locked",
-            "--offline",
-            "-p",
-            "fd-cli",
-            "--bin",
-            "ferrumdock",
-        ])
+    cmd.current_dir(dir)
+        .args(["check", "--message-format=json-render-diagnostics"])
+        .args(["--locked", "--offline"])
+        .args(select)
         .env("CARGO_TARGET_DIR", target);
     for (name, _) in std::env::vars_os() {
         if name.to_str().is_some_and(is_rustflags_var) {
@@ -434,9 +435,13 @@ fn build_fingerprint_binds_effective_rustflags() {
     assert!(!is_rustflags_var("CARGO_TARGET_DIR"));
     // The space puts whitespace in the remap argument and target dirs on every host.
     let scratch = Scratch::new("rust flags");
-    let id =
-        |name: &str, flags: Option<&[&str]>| build_id_with_rustflags(&scratch.0.join(name), flags);
-    let unset = id("unset", None);
+    let cli = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let select = ["-p", "fd-cli", "--bin", "ferrumdock"];
+    let unset = build_id_with_rustflags(cli, &select, &scratch.0.join("unset"), None);
+    let probe = cli.join("../../tools/build-id-probe");
+    let id = |name: &str, flags: Option<&[&str]>| {
+        build_id_with_rustflags(&probe, &["--lib"], &scratch.0.join(name), flags)
+    };
     assert_eq!(
         unset,
         id("empty", Some(&[])),

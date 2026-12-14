@@ -1,4 +1,5 @@
 """Offline tests for the opt-in PoseBusters v2 run journal (synthetic subprocesses only)."""
+import contextlib
 import copy
 import hashlib
 import io
@@ -86,7 +87,9 @@ class JournalTestCase(unittest.TestCase):
                 mock.patch.object(RUN.rep, "rdkit_symmetry_permutations", **outcome), \
                 mock.patch.object(RUN, "_evaluate_run_result", evaluate), \
                 mock.patch.object(RUN.subprocess, "run", self.fake_run):
-            with contextlib_ExitStack(patches) as _:
+            with contextlib.ExitStack() as stack:
+                for name, value in patches.items():
+                    stack.enter_context(mock.patch.object(RUN, name, value))
                 return RUN.run_benchmark(args)
 
     @staticmethod
@@ -148,22 +151,6 @@ class JournalTestCase(unittest.TestCase):
             prev = hashlib.sha256(body).hexdigest()
             lines.append(prev.encode() + b" " + body + b"\n")
         path.write_bytes(b"".join(lines))
-
-
-class contextlib_ExitStack:
-    """Apply a dict of name -> replacement on the RUN module for one call."""
-
-    def __init__(self, patches):
-        self.patches = [mock.patch.object(RUN, name, value) for name, value in patches.items()]
-
-    def __enter__(self):
-        for p in self.patches:
-            p.start()
-        return self
-
-    def __exit__(self, *exc):
-        for p in reversed(self.patches):
-            p.stop()
 
 
 class TestJournalResume(JournalTestCase):
