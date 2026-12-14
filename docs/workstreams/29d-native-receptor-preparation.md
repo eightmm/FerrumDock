@@ -107,7 +107,18 @@ bytes are unchanged (pinned by hash in `ws29d_native_receptor_prep.rs`).
   malformed input (same errors), except coordinates: the typed lane checks
   only finiteness and keeps full FP64 (e.g. a generated hydrogen beyond
   9999.999 Å is admitted); the PDBQT 8.3-column range check lives solely in the
-  export (tested).
+  export (tested); hetero precedence differs as described below.
+- Hetero records (#232): under `HeteroPolicy::Reject` the typed lane checks
+  each `HETATM` record of the selected model/chains before its
+  alternate-location selection, so an unselected alternate
+  (`AltlocPolicy::Select` of another altloc) cannot hide it, and an
+  altloc-tagged `HETATM` reports `unsupported HETATM` rather than the
+  ambiguous-altloc error (an earlier ambiguous `ATOM` record still fails first).
+  Under `DropSelected`, `dropped_hetero_count` also counts `HETATM` records
+  skipped as unselected alternates; an altloc-tagged `HETATM` still requires
+  `AltlocPolicy::Select` (no relaxation). The export lane (`prepare_pdb_receptor`, mmCIF, fixed-ion
+  paths) keeps its original order, errors and count (tested). Records outside
+  the selected model/chains are not counted on either lane.
 - Identity: `NativeReceptorAtomRecord.serial` is the 1-based prepared serial
   (the `serial_to_index`/`retained_parent_serial` key space, equal to the export
   serial). `origin` keeps the original source record (`PdbAtomInfo`: serial,
@@ -127,8 +138,9 @@ bytes are unchanged (pinned by hash in `ws29d_native_receptor_prep.rs`).
 - Provenance: `schema_version` is `fd-native-receptor-pdb-vina-v1`
   (distinct from `fdmol-v1` and the glycine prototype policy), `input_sha256`
   is the SHA-256 of the raw PDB bytes, and `preparation_options` is the
-  export's string plus ` model=<none|N> altloc=<reject-ambiguous|select:X>`, so
-  two model/altloc selections of the same raw bytes are distinguishable
+  export's string plus ` model=<none|N> altloc=<reject-ambiguous|select:X>`
+  and, for `DropSelected` only, ` hetero=drop-selected`, so two model, altloc
+  or hetero selections of the same raw bytes are distinguishable
   (`molecule_id` stays source-derived; the legacy export identity is unchanged).
 - Bridge: `fd-cli` still aliases `PreparedMolecule<NativeAtomRecord>`
   (`native_preparation`, glycine prototype), which has neither a partial
@@ -154,8 +166,9 @@ differs from the solvent box. Strict `prepare_pdb_receptor` still rejects every
   `LINK`/`SLTBRG` naming the residue key under any spelling (unreadable link
   records reject). `CONECT` is inspected separately: the standard
   intra-residue set (every CCD single bond, once per direction) or no `CONECT`
-  is accepted; a partial set, a non-CCD pair, a repeated bond, or any record
-  reaching an atom outside the group rejects. Hydrogens, partial groups and
+  is accepted; a partial set, a non-CCD pair, a repeated bond, a supplied bond
+  declared in only one direction (one-way or mixed-direction sets), or any
+  record reaching an atom outside the group rejects. Hydrogens, partial groups and
   keys shared with polymer or another residue name reject. A mixed file is
   rejected whole if any EDO/GOL group fails; any other `HETATM` rejects before
   altloc selection, with or without fixed ions.
@@ -194,7 +207,10 @@ and `--drop-hetero` fail closed.
 
 - Admission is the D07 group test (complete CCD heavy-atom set once each,
   contiguous, declared C/O, no altloc, occupancy 1.00, charge blank/`0+`, no
-  `LINK`/`SLTBRG`, CONECT exactly the CCD set or absent, no shared key) plus
+  `LINK`/`SLTBRG`, CONECT exactly the CCD set or absent, no shared key; unlike
+  D07, a heavy-only group's complete CCD CONECT set declared in one direction
+  is still accepted, while the D08a observed-hydrogen lane requires reciprocal
+  CONECT) plus
   CCD-plausible bond lengths (C-C 1.30-1.75 A, C-O 1.15-1.65 A). Partial or
   extra source hydrogens (see D08a), ions as substituents, HEM, water and all
   other `HETATM` reject the whole file (fixed-ion policies compose
@@ -268,7 +284,8 @@ rejects them; the typed lane, ordinary default, AD4/FerrumScore, mmCIF and
   explicit fixture (polar H carry no pair term, so energy cannot show the
   observed torsion; coordinates do), and the rejection grades above.
   Unmeasured: PB2 dataset recovery (deeper geometry/linkage stages can still
-  reject), CLI/combined path, GPU.
+  reject), combined complex/sulfate CLI path, GPU; the `prepare-receptor-native`
+  receipt is synthetic-only (`retain_edo_gol_reports_observed_source_hydrogens_and_rejects_partial_sets`).
 
 ## D09: Opt-in retention of a standalone sulfate dianion (library API, experimental)
 `prepare_pdb_receptor_retaining_sulfate(bytes, options)` and, together with the
@@ -379,6 +396,107 @@ byte-identical to the corresponding older call.
   CLI/flag/receipt integration is the next section. Unmeasured beyond the
   scoped run recorded there: broader real PDB acceptance, recovery rate or
   docking quality.
+
+## D11: Opt-in modelled single GOL hydroxyl hydrogen (library API, experimental)
+
+`prepare_pdb_receptor_retaining_solvent_modeling_gol_oh` is
+`prepare_pdb_receptor_retaining_solvent` (D08/D08a) plus one extra admitted
+shape (#214 P1): a standalone standard `GOL` group with the complete CCD heavy
+set and exactly seven of the eight CCD hydrogens, the absent one being a
+hydroxyl H (`HO1`/`HO2`/`HO3`). Shape evidence only (six heavy plus seven
+named source H, one OH H missing); no independent numerical data exists for
+the modelled direction.
+
+- Observed heavy atoms and the seven observed H keep their source
+  coordinates and `source_hydrogens` receipts (retain or united-atom merge,
+  transferred charge). The missing H is placed by the existing deterministic
+  normal-hydrogen geometry (identical to the heavy-only lane's position), has
+  no source record, and is returned in the dedicated result
+  `ModeledGolOhReceptor { receptor, modeled_hydrogens }`
+  (`ModeledSolventHydrogen`: name, parent, output serials, coordinate, policy
+  `gol-missing-oh-modeled-v1`). `PreparedReceptor` keeps its previous public
+  field set unchanged (an exhaustive-destructure test guards this); the ordinary
+  lanes never carry modelled-hydrogen state. Its direction is modelled geometry, not a
+  crystal hydrogen and not affinity evidence.
+- Admission reuses the D08a rules (occupancy 1.00, no altloc, declared
+  elements, CCD names, no duplicate, observed-H geometry against their parents
+  with the modelled H excluded, no LINK/SLTBRG). CONECT is accepted in exactly three
+  variants: (1) absent; (2) exactly the five CCD heavy bonds, each listed from
+  both atoms (legacy heavy-only evidence); (3) those five plus exactly the seven
+  observed parent-H bonds, each listed from both atoms. Rejected: one-direction
+  edges, a partial heavy or partial observed-H subset, H-only sets, a bond that
+  is not a GOL CCD bond (including to the absent H), repeated edges, and any edge
+  to an atom outside the group.
+  Refused: a missing C-bound H, more than one missing H, missing/duplicate/
+  unknown heavy atoms, EDO partials, any heavy atom of another residue within
+  2.0 A of the group, a metal or undeclared-element `HETATM` within 3.2 A of the
+  modelled hydroxyl O, and a generated H closer than 1.5 A to any non-parent
+  heavy atom or 1.0 A to any hydrogen of the receptor.
+- Provenance token `solvent-hydrogens=observed-with-modeled-gol-oh-v1`
+  replaces `observed-complete-v1` and is emitted only when a hydrogen was
+  modelled; without such a group every artifact is byte-identical to the base
+  retention API (checked for an ordinary PDB, heavy-only and complete observed
+  GOL). AD4 and FerrumScore refuse a receptor carrying the token.
+- Vina/Vinardo PDB only; fixed ions compose through the options. Not composed
+  with sulfate, DMS or omission; no CLI surface, no mmCIF, typed or AD4/Ferrum
+  fallback, no alternate-location or other partial-H policy.
+- Limits: synthetic tests only (no real PDB or scoring-accuracy evidence); the
+  O-H torsion is one deterministic choice; the 1.5/1.0/2.0/3.2 A floors are the
+  existing solvent-hydrogen and contact policy values, not fitted to data.
+
+## D12: Opt-in retention of standalone neutral PEG (library API, experimental)
+`prepare_pdb_receptor_retaining_peg(bytes, options) -> PegReceptor` retains
+complete PDB CCD `PEG` (di(hydroxyethyl)ether, neutral C4H10O3; RCSB
+`ligand/PEG` and `files.rcsb.org/ligands/view/PEG.cif`, CC0, covered by
+`THIRD_PARTY_NOTICES`) `HETATM` groups as fixed components for Vina/Vinardo,
+together with ordinary EDO/GOL retention (same admission as
+`prepare_pdb_receptor_retaining_solvent`). Existing entry points, including
+omission, sulfate, DMS, modelled GOL and typed, are unchanged and still refuse
+PEG (`unsupported HETATM PEG`); no PEG input is admitted implicitly.
+`PegReceptor { receptor, retained_peg_groups }` wraps the unchanged
+`PreparedReceptor` shape (the exhaustive-destructure test still holds).
+- CCD graph: heavy atoms `O1 C1 C2 O2 C3 C4 O4`, six single bonds
+  `O1-C1-C2-O2-C3-C4-O4`; terminal hydroxyls `O1/HO1` and `O4/HO4`, ether `O2`;
+  hydrogens `H11 H12`, `H21 H22`, `H31 H32`, `H41 H42`. Output order is the
+  heavy atoms, then hydrogens in CCD order; no stereocentre.
+- Shapes: heavy-only (the ten hydrogens are modelled from heavy-atom geometry by
+  the existing placement, `source_hydrogens` empty; no experimental-position
+  claim) or the complete observed ten (source coordinates used as given,
+  receipted with retain/merge disposition and transferred Gasteiger charge).
+  Any partial, duplicate, unknown or geometrically invalid hydrogen set rejects.
+- Admission reuses the D08a/DMS group code with reciprocal CONECT required:
+  occupancy 1.00, no altloc, declared elements, neutral-or-blank charge, exact
+  names, plausible C-C/C-O lengths, no LINK/SLTBRG, CONECT absent, exactly the
+  six reciprocal heavy bonds, or those plus every parent-H bond (all listed
+  from both atoms; one-way, partial, non-CCD, dangling or external edges
+  reject), no other-residue heavy atom within 2.0 A of any PEG heavy atom, and
+  no metal or undeclared-element `HETATM` within 3.2 A of an oxygen.
+- Charges are the generic 12-iteration Gasteiger set with the existing sp3 rows;
+  no new type or force-field alias. Regression references (independent RDKit
+  2026.09.3, isolated unmerged PEG): O1/O4 -0.39398, C1/C4 +0.06650, C2/C3
+  +0.06984, O2 -0.37669, hydroxyl H +0.21016, C1/C4 H +0.05881, C2/C3 H
+  +0.05910. Roles: O1/O4 donor-acceptor, O2 acceptor, C polar (`CP`).
+- Provenance: `retain-peg=peg-ccd-v1` (plus `peg-hydrogens=observed-complete-v1`
+  for observed hydrogens) only when a PEG group is present; otherwise the
+  artifact is byte-identical to the base retention API. The charge-domain remark
+  stays generic, so the option token is the marker: `validate_prepared_charge_domain`
+  (AD4) and `PreparedFerrum::new` refuse it.
+- Tests (`ws29d_native_receptor_prep`, `retained_peg_*`): both shapes with
+  charges/types/roles/receipts, byte identity and old-entry-point refusals,
+  negative selection and contact/CONECT/LINK gates, same direct and grid score
+  as an independently composed explicit fixture for Vina and Vinardo, AD4/Ferrum
+  refusal. Synthetic geometry; no corpus or real-structure scoring evidence.
+- Heavy-only groups construct every hydrogen; after all residues exist each is
+  checked with the modelled-H geometry (O-H/C-H length, angle at the parent,
+  1.5 A non-parent heavy and 1.0 A hydrogen floors against the whole receptor),
+  so a constructed HO1 landing 1.15 A from a neighbouring SER OG fails closed
+  (`Geometry`) although all heavy separations exceed 2 A. This guard is PEG-only,
+  adds no GOL receipt, and leaves EDO/GOL output untouched.
+  Coverage limit: the two geminal hydrogens of a CH2 are chemically equivalent
+  in PEG, so no wrong-branch (swapped H11/H12) case is chemically
+  discriminating; no angle-valid swap test is claimed.
+- Not composed with sulfate, DMS, modelled GOL or omission; no CLI surface, no
+  mmCIF or typed lane.
 
 ## CLI opt-ins: retain complete neutral EDO/GOL and standalone sulfate
 

@@ -21,3 +21,17 @@ publish = false
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# These host crates run repeated numerical work in integration tests.
+# Debug assertions and overflow checks stay at their Cargo defaults.
+[profile.test]
+debug = 0
+
+[profile.test.package.fd-core]
+opt-level = 2
+
+[profile.test.package.fd-scoring]
+opt-level = 2
+
+[profile.test.package.fd-optim]
+opt-level = 1

@@ -401,7 +401,9 @@ def _source_hydrogens(
 
     The CLI always prepares with UnitedNonpolarPolarRetained: a hydrogen on a carbon is
     merged into that carbon (no output atom, charge transferred); one on an oxygen stays an
-    explicit output atom at its source coordinates.
+    explicit output atom at its source coordinates. The CLI emits output_serials as the
+    heavy atoms in CCD order, then the retained hydrogens in CCD order, so each merged
+    hydrogen must name its parent's heavy position and each retained one its own position.
     """
     heavy, pairs = ccd or SOLVENT_CCD[g["residue_name"]]
     hs = g["source_hydrogens"]
@@ -415,6 +417,12 @@ def _source_hydrogens(
         raise ValueError(f"receptor report {what} observed hydrogens are not the complete CCD set")
     if ordered and [(h["atom_name"], h["parent_atom_name"]) for h in hs] != pairs:
         raise ValueError(f"receptor report {what} observed hydrogens are not in CCD order")
+    out = g["output_serials"]
+    retained_names = [name for name, parent in pairs if not parent.startswith("C")]
+    if len(out) != len(heavy) + len(retained_names):
+        raise ValueError(f"receptor report {what} output_serials do not match its heavy and retained hydrogen atoms")
+    heavy_pos = dict(zip(heavy, out))
+    retained_pos = dict(zip(retained_names, out[len(heavy):]))
     serials, lines, ordinals = [], [], []
     retained_out, merged_parent = [], {}
     for h in hs:
@@ -431,7 +439,7 @@ def _source_hydrogens(
             raise ValueError(f"receptor report {what} source hydrogen output identity contradicts its parent")
         if want == "retained":
             if (
-                not _is_pos_int(h["output_serial"]) or h["output_serial"] not in g["output_serials"]
+                not _is_pos_int(h["output_serial"]) or h["output_serial"] != retained_pos[h["atom_name"]]
                 or h["merged_parent_output_serial"] is not None or h["transferred_charge_e"] is not None
             ):
                 raise ValueError(f"receptor report {what} retained source hydrogen is malformed")
@@ -440,7 +448,7 @@ def _source_hydrogens(
             parent_serial = h["merged_parent_output_serial"]
             if (
                 h["output_serial"] is not None or not _is_pos_int(parent_serial)
-                or parent_serial not in g["output_serials"] or not _is_num(h["transferred_charge_e"])
+                or parent_serial != heavy_pos[h["parent_atom_name"]] or not _is_num(h["transferred_charge_e"])
                 or merged_parent.setdefault(h["parent_atom_name"], parent_serial) != parent_serial
             ):
                 raise ValueError(f"receptor report {what} merged source hydrogen is malformed")
