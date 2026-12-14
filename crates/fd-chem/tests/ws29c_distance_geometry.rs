@@ -1274,3 +1274,56 @@ fn prepared_ensemble_shortfall_and_contract_invariants() {
         Error::Input("embedded ensemble exceeds candidate budget")
     );
 }
+
+#[test]
+fn chemical_graph_id_is_coordinate_free_and_separate_from_source_identity() {
+    let id = |g: &Graph| g.chemical_graph_id().unwrap();
+    // Same ordered chemistry, two declarations and two 2D geometries.
+    let first = parse_sdf_2d(ETHANOL.as_bytes()).unwrap();
+    let moved = ETHANOL.replace("2.0000    1.0000", "2.0000   -1.0000");
+    let second = parse_sdf_2d(moved.as_bytes()).unwrap();
+    let smiles = parse_smiles("CCO").unwrap();
+    assert_ne!(first.source().state_id(), second.source().state_id());
+    assert_ne!(first.source().state_id(), smiles.source().state_id());
+    assert_eq!(id(&first), id(&second));
+    assert_eq!(id(&first), id(&smiles));
+    assert!(id(&first).starts_with("sha256:"));
+    // Embedded conformers keep their own member identities under one graph ID.
+    let before = id(&smiles);
+    let ensemble = embed(&smiles, EmbedOptions::default()).unwrap();
+    assert_eq!(
+        ensemble.conformers[0].source_state_id(),
+        smiles.source().state_id()
+    );
+    assert_eq!(id(&smiles), before);
+
+    let alkene = parse_sdf_2d(ALKENE.as_bytes()).unwrap();
+    assert_eq!(id(&alkene), id(&parse_smiles("F/[13CH]=C/F").unwrap()));
+
+    let distinct = [
+        "CCO",
+        "CC[O-]",
+        "C=CO",
+        "CC=O",
+        "OCC",
+        "[2H]CCO",
+        "F[C@H](Cl)Br",
+        "F[C@@H](Cl)Br",
+        "F/C=C/F",
+        "F/C=C\\F",
+        "c1ccccc1",
+        "C1=CC=CC=C1",
+    ];
+    let ids: Vec<_> = distinct
+        .iter()
+        .map(|s| id(&parse_smiles(s).unwrap()))
+        .collect();
+    // Kekulé and aromatic benzene are the same normalized aromatic graph.
+    assert_eq!(ids[10], ids[11]);
+    for i in 0..ids.len() - 1 {
+        for j in 0..i {
+            assert_ne!(ids[i], ids[j], "{} vs {}", distinct[i], distinct[j]);
+        }
+    }
+    assert_ne!(ids[0], ids[4], "atom order is significant");
+}
