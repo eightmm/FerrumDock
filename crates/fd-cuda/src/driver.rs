@@ -2310,7 +2310,7 @@ mod linux {
             .map_err(|_| CudaError::InvalidInput("row count exceeds u32"))?;
         if count == 0
             || atoms == 0
-            || ligand.len() % atoms != 0
+            || !ligand.len().is_multiple_of(atoms)
             || atoms.checked_add(1) != Some(offsets.len())
             || offsets.first() != Some(&0)
             || offsets.last().map(|&v| v as usize) != Some(edges.len())
@@ -3999,7 +3999,10 @@ mod linux {
                 .checked_mul(mem::size_of::<T>())
                 .filter(|&bytes| bytes <= isize::MAX as usize)
                 .ok_or(SPAN_ERROR)?;
-            if self.len < end || self.ptr == 0 || self.ptr % mem::align_of::<T>() as u64 != 0 {
+            if self.len < end
+                || self.ptr == 0
+                || !self.ptr.is_multiple_of(mem::align_of::<T>() as u64)
+            {
                 return Err(SPAN_ERROR);
             }
             let end = self.ptr.checked_add(end_bytes as u64).ok_or(SPAN_ERROR)?;

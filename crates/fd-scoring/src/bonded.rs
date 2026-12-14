@@ -559,8 +559,8 @@ mod tests {
             for i in 0..4 {
                 assert!((rev.grads[i] - e.grads[3 - i]).norm() < 1e-12);
             }
-            for atom in 0..4 {
-                let g = [e.grads[atom].x, e.grads[atom].y, e.grads[atom].z];
+            for (atom, grad) in e.grads.iter().enumerate() {
+                let g = [grad.x, grad.y, grad.z];
                 for (axis, gi) in g.iter().enumerate() {
                     let p_plus = step_point(pts, atom, axis, h);
                     let p_minus = step_point(pts, atom, axis, -h);
@@ -649,8 +649,8 @@ mod tests {
                     assert!((ep.grads[i] - em.grads[i]).norm() < 1e-6);
                 }
 
-                for atom in 0..4 {
-                    let g = [e.grads[atom].x, e.grads[atom].y, e.grads[atom].z];
+                for (atom, grad) in e.grads.iter().enumerate() {
+                    let g = [grad.x, grad.y, grad.z];
                     for (axis, gi) in g.iter().enumerate() {
                         let p_plus = step_point(base, atom, axis, h);
                         let p_minus = step_point(base, atom, axis, -h);
@@ -783,8 +783,8 @@ mod tests {
                 for i in 0..4 {
                     assert!((r.grads[i] - rot3_vec(e.grads[i])).norm() < 1e-12);
                 }
-                for atom in 0..4 {
-                    let g = [e.grads[atom].x, e.grads[atom].y, e.grads[atom].z];
+                for (atom, grad) in e.grads.iter().enumerate() {
+                    let g = [grad.x, grad.y, grad.z];
                     for (axis, gi) in g.iter().enumerate() {
                         let p_plus = step_point(base, atom, axis, h);
                         let p_minus = step_point(base, atom, axis, -h);

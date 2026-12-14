@@ -3282,8 +3282,10 @@ fn canonical_screen_retains_distinct_checksum_free_conformers_and_enforces_input
         .collect();
     assert_ne!(conformer_coords[1], conformer_coords[2]);
     for (a_xyz, b_xyz) in conformer_coords[1]
-        .chunks_exact(3)
-        .zip(conformer_coords[2].chunks_exact(3))
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(conformer_coords[2].as_chunks::<3>().0)
     {
         assert!((b_xyz[0] - a_xyz[0] - 0.75).abs() < 1e-6);
         assert!((b_xyz[1] - a_xyz[1]).abs() < 1e-6);

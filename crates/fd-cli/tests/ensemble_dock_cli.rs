@@ -592,7 +592,7 @@ fn ensemble_equal_multistart_preserves_order_and_filters_candidates() {
     assert_eq!(rows.len(), STARTS);
     assert_eq!(entries.len(), 1 + 2 * STARTS);
     let mut seeds = BTreeSet::new();
-    for (ordinal, (row, events)) in rows.iter().zip(entries[1..].chunks_exact(2)).enumerate() {
+    for (ordinal, (row, events)) in rows.iter().zip(entries[1..].as_chunks::<2>().0).enumerate() {
         let (pair, index, stage, observed_ordinal, seed, attempt) = start_identity(row);
         assert_eq!(
             pair.0,

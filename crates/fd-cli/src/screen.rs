@@ -5495,9 +5495,9 @@ mod tests {
         assert_eq!(histories[0].attempts[0].2, "Succeeded");
         assert_eq!(histories[1].task_id, "t1");
         assert_eq!(histories[1].attempts.len(), 4);
-        for retry in 0..3 {
+        for (retry, attempt) in histories[1].attempts.iter().take(3).enumerate() {
             assert_eq!(
-                histories[1].attempts[retry],
+                *attempt,
                 (
                     format!("t1#attempt-{retry}"),
                     retry as u64,

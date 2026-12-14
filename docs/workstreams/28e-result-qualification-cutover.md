@@ -100,7 +100,7 @@ Require:
 - A schema cross-reader/golden IDs, all field and null semantics, local FK
   closure and cross-group duplicate content equivalence.
 - B storage finite/FP64 exact, projection, bounded resource and corrupt input
-  rejection; Rust 1.85.1 locked/offline clean build, strict Clippy/test.
+  rejection, and a Rust 1.100.1 locked/offline clean build, strict Clippy/test.
 - C SDF/PDBQT/TSV correct supported chemistry and all representable scores,
   paired receptor and top-k semantics, source-independent export, explicit
   unsupported, no-clobber.
@@ -205,7 +205,8 @@ Not covered: CUDA multi-seed, LGA/CSA or other searches, minimize,
 screen, and any schema change. Qualification of large seed counts
 and hardware remains open.
 
-CPU evidence for R3b on Rust 1.85.1 comes from `ws28c_canonical_dock_cli.rs`,
+CPU evidence for R3b, recorded on Rust 1.85.1, comes from
+`ws28c_canonical_dock_cli.rs`,
 the `canonical_dock.rs` unit tests, the `strict_canonical` tests and
 `ws28c_canonical_tsv_export.rs`. The CLI tests check per-task `final` scopes and
 rank restart, zero work and absent execution identity after a grid-build

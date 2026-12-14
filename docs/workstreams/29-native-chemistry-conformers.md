@@ -100,7 +100,7 @@ or implement small missing primitives; no adoption by assertion. sci-form
 (https://github.com/jigonzalez930209/sci-form) advertises Rust embedding/FF,
 and dunbrack (https://docs.rs/dunbrack/) offers backbone-dependent rotamer
 queries. Both are candidates, not validated dependencies. Pin actual revision,
-audit code/data/parameter redistribution licenses, MSRV 1.85.1, dependency
+audit code/data/parameter redistribution licenses, root MSRV 1.100.1, dependency
 and build footprint, determinism, failure behavior, independent scientific
 tests, and locked offline provisioning; no silent toolchain upgrade. No
 mandatory C++/Python binding in final native path. Use small feature set and

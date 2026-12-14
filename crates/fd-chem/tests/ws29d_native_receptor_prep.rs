@@ -7652,7 +7652,10 @@ mod spectator_ion_cleanup {
             ("SEQRES   1 A    1  GLY", false),
         ] {
             let kept = [record.to_owned(), protein()];
-            let src = file(&[kept.as_slice(), &[ion.clone()]].concat(), "\r\n");
+            let src = file(
+                &[kept.as_slice(), std::slice::from_ref(&ion)].concat(),
+                "\r\n",
+            );
             let out = clean_isolated_spectator_ions(&src, &scope()).unwrap();
             if protects {
                 assert_eq!(out.cleaned_bytes, src, "{record}");

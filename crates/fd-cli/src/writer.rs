@@ -1132,7 +1132,7 @@ mod tests {
             max_box_violation: 0.0,
             feasible: true,
         };
-        let sdf = format_poses_sdf(&ligand, &[pose.clone()], &meta(&ligand)).unwrap();
+        let sdf = format_poses_sdf(&ligand, std::slice::from_ref(&pose), &meta(&ligand)).unwrap();
         assert!(sdf.contains("3ptb-ligand-BEN_mode_1\n"));
         assert!(sdf.contains(" 12 12  0  0  0  0  0  0  0  0999 V2000\n"));
         assert!(sdf.contains(">  <FERRUMDOCK_ATOM_SERIAL_MAP>\n1:1,2:2,3:3,4:4,5:5,6:6,7:7,8:8,9:9,10:10,11:11,12:12\n"));

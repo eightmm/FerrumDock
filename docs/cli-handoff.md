@@ -25,8 +25,9 @@ cargo run --release -p fd-cli --locked --offline -- dock \
   --out-dir /tmp/fd-dock-3ptb --backend cpu --refine-direct rescore
 ```
 
-고정 Rust 1.85.1 toolchain을 설치한 뒤에는 외부 Cargo crate 없이 offline 빌드가
-가능하다. `plan`은 설정 검사용이며 `demo`는 CPU 수치 예제다. 실제 도킹은
+고정 host toolchain은 Rust 1.100.1이며 모든 host 검사에 이 compiler만 사용한다.
+toolchain을 설치한 뒤 `cargo fetch --locked`를
+먼저 실행해야 offline 명령을 사용할 수 있다. `plan`은 설정 검사용이며 `demo`는 CPU 수치 예제다. 실제 도킹은
 `dock`으로 실행한다. `--backend cuda`는 실제 장치에서 실행하며 driver 또는
 장치 오류를 반환한다. Python 브리지·비교 도구는 각각 `tools/tests`,
 `benchmarks/tests`를 `python3 -m unittest discover -s`로 검증한다.

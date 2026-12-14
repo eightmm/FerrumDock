@@ -35,7 +35,8 @@ accounting, and CPU references. AI rescoring remains deferred.
   only, with Rust pinned to 1.85.1. The host embeds checked-in PTX.
   `FD_CUDA_COMPILE_NVCC=1` lets developers generate build-local PTX with
   `nvcc`. The ordinary CPU build and tests require neither a GPU nor a CUDA
-  toolkit. [Build script](../crates/fd-cuda/build.rs)
+  toolkit. The 1.85.1 pin above is the historical baseline. The current pinned
+  host is Rust 1.100.1, the only host compiler. [Build script](../crates/fd-cuda/build.rs)
 - Recorded CUDA validation covers pair and grid scoring, four local optimizers
   and single-complex docking on one RTX PRO 6000 Blackwell Max-Q (CC 12.0).
   The default CLI still uses host-controlled MC. The candidate library also
@@ -131,7 +132,9 @@ CUDA execution must not acquire a dependency on cuda-oxide, rustc-dev, clang,
 LLVM or a toolkit at runtime. A CUDA-Rust artifact build may require these
 tools and a network-enabled dependency setup; record that as a separate
 developer workflow. Do not upgrade the root MSRV or switch driver libraries
-as part of the language experiment. Adopt cuda-core/cuda-async only through
+as part of the language experiment. This bars incidental host toolchain
+changes during kernel work. A host pin change needs its own reviewed host
+change. Adopt cuda-core/cuda-async only through
 an independent host-runtime change if evidence warrants it.
 
 The root `Cargo.toml` already excludes the standalone edition 2024 device
@@ -143,9 +146,11 @@ exclude = ["device/fd-cuda-kernels"]
 ```
 
 Keep the device package's toolchain and lockfile separate. Verify
-that `cargo test --workspace --locked --offline` on Rust 1.85.1 runs without
-`cuda-oxide`, `rustc-dev` or a newer toolchain. [Root manifest](../Cargo.toml),
-[Root toolchain](../rust-toolchain.toml)
+that `cargo test --workspace --locked --offline` on the pinned Rust 1.100.1
+host runs without `cuda-oxide`, `rustc-dev` or the device toolchain. The host
+version named in the device `Cargo.toml` comment is part
+of the pinned PTX source provenance and stays unchanged.
+[Root manifest](../Cargo.toml), [Root toolchain](../rust-toolchain.toml)
 
 Use `core` and explicit bounded slices/checked spans in shared code. Share
 pure scalar equations, constants, type/flag meanings, vector/quaternion
@@ -207,7 +212,7 @@ explicitly to refresh the bundle.
 The current bundle has 35 entry points built from 27 source files, targets
 `sm_75` with PTX ISA 7.0 and records its hashes in the
 [manifest](../kernels/rust-ptx/manifest.json). It contains no FerrumScore
-kernels. The host stays on Rust 1.85.1 and the device toolchain on 1.99.1. The
+kernels. The host is pinned to Rust 1.100.1 and the device toolchain to 1.99.1. The
 Linux maintainer [builder](../tools/build-kernels/build_rust_ptx.sh) holds an
 `flock` lock on the kernel crate, so a concurrent build in the same checkout
 exits with an error. The Wave H

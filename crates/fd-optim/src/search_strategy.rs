@@ -82,17 +82,12 @@ impl fmt::Display for StrategyError {
 impl std::error::Error for StrategyError {}
 
 /// A fully specified strategy. The default is `mc-chains` v1.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum StrategyConfig {
+    #[default]
     McChains,
     Csa(CsaConfig),
     Lga(LgaConfig),
-}
-
-impl Default for StrategyConfig {
-    fn default() -> Self {
-        Self::McChains
-    }
 }
 
 impl StrategyConfig {

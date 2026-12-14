@@ -89,7 +89,7 @@ remain separate WS29-B and C03/C04 gates.
 sci-form (https://github.com/jigonzalez930209/sci-form) advertises pure
 Rust ETKDG-inspired embedding, SMILES, UFF/MMFF and charges. Treat these
 as upstream claims, not FerrumDock validation or ETKDGv3 equivalence.
-Pin actual source/crate revision and inspect API, Rust 1.85.1 MSRV,
+Pin actual source/crate revision and inspect API, root Rust 1.100.1 MSRV,
 dependency size/features, code/parameter/data licenses, no hidden C++/
 Python/GPU/download dependency, deterministic seed behavior and bounded
 error handling. Isolate trial in host-only adapter, compare small

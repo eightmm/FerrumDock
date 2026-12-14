@@ -902,7 +902,12 @@ pub fn dihedral(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Result<f64, EvalError> {
 pub fn gauge_residual(coords: &[f64], gradient: &[f64]) -> (f64, f64) {
     let mut force = Vec3::ZERO;
     let mut torque = Vec3::ZERO;
-    for (p, g) in coords.chunks_exact(3).zip(gradient.chunks_exact(3)) {
+    for (p, g) in coords
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(gradient.as_chunks::<3>().0)
+    {
         let (p, g) = (Vec3::new(p[0], p[1], p[2]), Vec3::new(g[0], g[1], g[2]));
         force = force + g;
         torque = torque + p.cross(g);
@@ -945,7 +950,9 @@ pub fn minimize_geometry(
         .map_err(|e| ConformerError::Optimize(format!("{e}")))?;
     let end: Vec<Vec3> = result
         .point
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|c| Vec3::new(c[0], c[1], c[2]))
         .collect();
     Ok(GeometryMinimum {
@@ -1151,7 +1158,7 @@ fn primes(count: usize) -> Vec<u64> {
     let mut out = Vec::with_capacity(count);
     let mut candidate = 2u64;
     while out.len() < count {
-        if out.iter().all(|p| candidate % p != 0) {
+        if out.iter().all(|p| !candidate.is_multiple_of(*p)) {
             out.push(candidate);
         }
         candidate += 1;

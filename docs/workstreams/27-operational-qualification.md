@@ -17,7 +17,10 @@ Existing screen supports thread-owned per-device sessions (`--devices`), compati
 
 ## O27-01 — Reproducible launch and preflight
 
-Build a small documented shell/Python orchestration harness only outside the Rust compute core, reusing existing Slurm and comparator helpers where applicable. No AI scoring, no CUDA C++ backend, no runtime Python requirement for prepared-only docking. Use pinned Rust 1.85.1, locked offline release build, bundled Rust PTX identity and explicit binary path. Validate checksums, CLI capabilities, prepared input identities, output filesystem space, CPU affinity/thread budget and actual visible devices before work.
+Build a small documented shell/Python orchestration harness only outside the Rust compute core, reusing existing Slurm and comparator helpers where applicable. No AI scoring, no CUDA C++ backend, no runtime Python requirement for prepared-only docking. Use the root host pin Rust 1.100.1, locked offline release build, bundled Rust PTX identity and explicit binary path. Validate checksums, CLI capabilities, prepared input identities, output filesystem space, CPU affinity/thread budget and actual visible devices before work.
+This protocol uses no separate compatibility compiler. Results recorded with
+the earlier 1.85.1 pin keep their original scope and do not qualify a 1.100.1
+binary.
 
 - Supply an example Slurm script with configurable account/partition/time/cpus/memory/gres, requiring user-specified settings; do not assume cluster account names, privileged access, or submit jobs automatically. One node, one allocation, one process with visible local ordinals 0..N-1 for built-in multi-device screen. Respect CUDA_VISIBLE_DEVICES; record physical GPU UUID mapping, no hardcoded physical ordinal. Separate multi-process/shard comparator is explicit; no accidental oversubscription. Node-spanning distributed execution is not required.
 - Operator run directory includes binary/source/PTX digests, driver, exact argv/env allowlist, resource allocation, input manifest hashes, output schema, timestamps and per-device telemetry. No secrets or raw environment dump. Immutable input list and stable task IDs. Existing output no-clobber/overwrite policies respected.
@@ -85,15 +88,16 @@ WS26 consumes hardware evidence for capability gates. WS27 owns deployment/quali
 
 ## Operator runbook
 
-Build on the pinned Rust toolchain. Use a fresh run directory on a filesystem
-with adequate free space and retain the binary digest and version output.
+Build on the pinned Rust 1.100.1 host toolchain. Use a fresh run directory on
+a filesystem with adequate free space and retain the binary digest and version
+output.
 Select an explicit CPU thread budget within the process affinity. Prepare
 inputs separately with the [optional bridge](../raw-preparation-bridge.md) or
 use the [pinned prepared fixtures](../../fixtures/pdb_complexes/manifest.json).
 Keep input manifests and their referenced files unchanged during collection.
 
 ```sh
-cargo build --release --locked --offline -p fd-cli
+cargo +1.100.1 build --release --locked --offline -p fd-cli
 fd="$(pwd)/target/release/ferrumdock"
 "$fd" status
 "$fd" screen --help

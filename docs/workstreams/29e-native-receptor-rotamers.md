@@ -12,7 +12,7 @@ Review pinned Dunbrack backbone-dependent tables or supplied library;
 candidate Rust crate dunbrack (https://docs.rs/dunbrack/) exposes
 backbone-conditioned probabilities/chi statistics. Validate actual
 data/version/license/attribution and redistribution terms, interpolation
-and circular angles, Rust 1.85.1 and build/binary footprint. No dependency
+and circular angles, root Rust 1.100.1 and build/binary footprint. No dependency
 adoption before evidence; allow validated user-supplied table, no auto
 download. Determine flexible residues by explicit pocket/box and proximity
 policy independent of holo ligand. Bound count (pilot 4–16 residues),

@@ -8,9 +8,11 @@ behavior. Keep feature proposals tied to that scope.
 
 ## Development environment
 
-The CPU build uses the pinned Rust 1.85.1 toolchain, rustfmt, Clippy, a
-native linker and the dependencies resolved by `Cargo.lock`. The Linux CLI
-build includes Arrow, Parquet and Zstandard dependencies. At runtime, the
+The CPU build and the checks below use the pinned Rust 1.100.1 host
+toolchain, rustfmt, Clippy, a
+native linker, a C compiler and the dependencies resolved by `Cargo.lock`.
+The Linux CLI build includes Arrow, Parquet and Zstandard dependencies, and
+the C compiler builds the Zstandard C library. At runtime, the
 CUDA backend loads the driver and bundled PTX.
 [Verified environments](docs/release-checklist.md)
 
@@ -19,6 +21,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline
 cargo test -p fd-cuda --example fd009_optimizer_bench --locked --offline
+cargo test -p fd-cli --example search_policy_bench --locked --offline
 cargo build --release --locked --offline -p fd-cli
 cargo run -p fd-cli --locked --offline -- status
 cargo run -p fd-cli --locked --offline -- --help

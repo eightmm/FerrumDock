@@ -48,7 +48,8 @@ code on 2026-12-07. [D-015](../open-decisions.md#d-015--q-019-resolution)
 No automatic tag/release, install or deployment action in design PR.
 
 ## D03: Clean-room acceptance
-Build on clean pinned Rust 1.85.1 + ordinary linker, no GPU/Toolkit,
+Build on clean pinned Rust 1.100.1 + ordinary linker + C compiler to build
+Zstandard, no GPU/Toolkit,
 locked offline after provisioning; verify artifact identity and no
 unapproved runtime linkage. Extract as non-root into writable user
 directory on minimal supported Linux with no Rust/Cargo/Python/Conda/

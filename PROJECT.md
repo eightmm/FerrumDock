@@ -486,7 +486,9 @@ Compute Sanitizer or broader CUDA validation. The CLI also supports explicit
 ## Workspace and implementation evidence
 
 The six workspace crates include a CLI with locked Arrow, Parquet and compression dependencies for result datasets. Fetch the locked dependencies before building offline. `rust-toolchain.toml`
-pins Rust **1.85.1**. All five CPU crates use `#![forbid(unsafe_code)]`.
+pins the host to Rust **1.100.1**, the only host compiler. All six crates
+inherit the workspace `rust-version = "1.100.1"` and use edition 2021. The CUDA device
+generator keeps its separate Rust 1.99.1 pin. All five CPU crates use `#![forbid(unsafe_code)]`.
 `fd-cuda` uses `#![deny(unsafe_code)]` with its sole allowance on
 `crates/fd-cuda/src/driver.rs`. CPU builds need no CUDA toolkit. CUDA
 execution loads the driver and JITs bundled PTX.
@@ -594,7 +596,7 @@ single-device CR-06 cooperative optimizer check failed.
 
 | Lane | Checks and boundary |
 | --- | --- |
-| [Rust CI](.github/workflows/ci.yml) | Ubuntu CPU formatting, strict Clippy, locked offline workspace tests, FD-009 example tests, release build and smoke checks on Rust 1.85.1, installed into an isolated `RUSTUP_HOME` under `RUNNER_TEMP` so image-preinstalled toolchains are never modified |
+| [Rust CI](.github/workflows/ci.yml) | One Ubuntu CPU job with a 30-minute limit. Pinned host Rust 1.100.1, the only host compiler, fetches locked dependencies and runs formatting, strict Clippy, locked offline workspace tests, the FD-009 and search-policy example tests, the internal release archive, its driver-free smoke, the PyArrow cross-read and CLI smoke checks. The toolchain is installed into a job-unique `RUSTUP_HOME` under `RUNNER_TEMP` so image-preinstalled toolchains are never modified |
 | [Preparation policy](.github/workflows/preparation-policy.yml) | Path-filtered Python syntax and unittest checks. Live RDKit/Meeko execution has a separate gate |
 | [Benchmark policy](.github/workflows/benchmark-policy.yml) | Path-filtered Python syntax and metric unit checks. Live pinned GNINA/Uni-Dock execution has a separate gate |
 | [Explicit live GPU lane](docs/release-checklist.md#4-cpu-vs-gpu-validation) | Recorded one RTX PRO 6000 Blackwell Max-Q (CC 12.0), driver 580.178.04, CUDA Driver API 13000 (13.0). Runs ignored device tests on assigned hardware outside CPU CI. Current counts and revision-specific results are in the [release checklist](docs/release-checklist.md#3-recorded-verification-2026-12-02) |

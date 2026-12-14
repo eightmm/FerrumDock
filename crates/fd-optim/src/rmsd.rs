@@ -993,7 +993,7 @@ fn induced_perm_sign(mapped: &[usize], target: &[usize]) -> Option<i8> {
             }
         }
     }
-    Some(if inversions % 2 == 0 { 1 } else { -1 })
+    Some(if inversions.is_multiple_of(2) { 1 } else { -1 })
 }
 
 fn check_chiral_when_ready(

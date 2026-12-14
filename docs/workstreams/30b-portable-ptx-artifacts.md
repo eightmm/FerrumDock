@@ -7,15 +7,19 @@ and #21/#51 qualification. Reuse current isolated Rust device workspace
 and tools/build-kernels/build_rust_ptx.sh; no alternate compiler pipeline.
 
 ## B01: One baseline artifact
-Current fd-cuda embeds checked-in PTX; build.rs tracks files, ordinary
-host build does not invoke compiler or discover GPU. Current manifest
-records sm_75, PTX 7.0, 19 exports and pinned cuda-rust commit/Rust
-1.99.1. Preserve this generic target as initial qualification candidate.
+Current fd-cuda embeds checked-in PTX and build.rs tracks those files.
+The ordinary host build compiles Rust and Zstandard sources on the CPU.
+It never invokes the device compiler or discovers a GPU during
+compilation. Current manifest records sm_75, PTX 7.0, 35 distinct entry
+names and the pinned cuda-rust commit/Rust 1.99.1 device generator. The
+bundled PTX contains the same 35 entry names. The manifest is the
+reference for the current inventory. Preserve this generic target as
+initial qualification candidate.
 Verify manifest/source/artifact hashes, ABI layouts and required symbols
 in CI; use actual compiler output, never patch target/ISA strings to
 force load. Maintainer-only artifact generation remains separate from
-host Rust 1.85.1. Release binaries consume verified embedded artifacts;
-users need compatible driver, no nvcc/Toolkit or JIT compiler install.
+host Rust 1.100.1. Release binaries consume verified embedded artifacts,
+and users need compatible driver, no nvcc/Toolkit or JIT compiler install.
 Driver JIT is still runtime compilation, not a guarantee that all
 architectures or drivers work. Generic PTX forward compatibility is
 conditional on target, ISA, device features and driver.
