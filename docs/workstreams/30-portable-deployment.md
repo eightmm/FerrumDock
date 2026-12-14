@@ -36,15 +36,20 @@ Never substitute fake parameters to preserve a one-file claim.
 
 ## 2. What already exists
 
-- The host workspace builds offline with Rust 1.85.1 after provisioning its
+- The pinned host is Rust 1.100.1, the only host compiler. The workspace
+  builds offline after provisioning its
   locked dependencies. Host release builds use checked-in PTX. A normal CPU
-  build requires no CUDA Toolkit.
+  build requires no CUDA Toolkit. The ordinary host build compiles Rust and
+  Zstandard sources on the CPU. It never invokes the device compiler or
+  discovers a GPU during compilation.
 - fd-cuda/src/lib.rs embeds Rust-authored PTX; driver.rs loads libcuda.so.1
   with dlopen on 64-bit Linux. CUDA Driver API JIT compiles the embedded
   module for the device, not via a user-installed compiler.
 - kernels/rust-ptx/manifest.json records PTX ISA 7.0, target sm_75,
-  19 entrypoints, source/compiler/ABI/artifact identity and a separate
-  pinned Rust 1.99.1 device generator.
+  35 distinct entry names, source/compiler/ABI/artifact identity and a
+  separate pinned Rust 1.99.1 device generator. The bundled PTX contains
+  the same 35 entry names. The manifest is the reference for the current
+  inventory.
 - NVIDIA documents generic PTX forward compatibility for equal or higher
   compute capability, subject to compatible driver/JIT and actual features:
   https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/cuda-platform.html
@@ -59,6 +64,30 @@ Never substitute fake parameters to preserve a one-file claim.
   Inspect actual current release checklist, workflow and kernel manifest before
   support claims. Initial CUDA loader scope is Linux 64-bit; release matrix
   initially Linux x86_64. No AMD/Intel/Apple GPU backend is implied.
+
+### Host toolchain pin
+
+The host pin is Rust 1.100.1 for developer builds, internal staging, CI and
+the release workflow. All six host crates inherit the workspace
+`rust-version = "1.100.1"` and use edition 2021. No compatibility compiler is
+checked. The device generator stays on Rust 1.99.1. Kernel sources, lockfiles
+and bundled PTX are unchanged by this pin. Users of the packaged executable
+need no compiler.
+
+[Rust CI](../../.github/workflows/ci.yml) runs one host job with a 30-minute
+limit. It installs Rust 1.100.1 into a job-unique Rustup home and runs
+formatting, strict Clippy, locked offline tests, the FD-009 and search-policy
+example tests, the internal release archive, its driver-free smoke and the PyArrow cross-read.
+
+For an offline check, fetch the locked dependencies once, then run the
+repository checks with `cargo +1.100.1`.
+`tools/stage_linux.py` and `tools/release/package.py` require Rust 1.100.1.
+Staging also requires a clean checkout.
+
+Evidence still needed includes a hosted run of the single-compiler job, its
+duration against the 30-minute limit, and clean-machine and reproducibility results for a
+1.100.1 package. Results recorded with 1.85.1 keep their original scope and do
+not qualify the 1.100.1 binary.
 
 ## 3. GPU architecture and runtime policy
 

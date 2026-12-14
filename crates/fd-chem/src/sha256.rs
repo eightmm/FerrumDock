@@ -18,19 +18,18 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    let mut blocks = data.chunks_exact(64);
-    for block in &mut blocks {
+    let (blocks, remainder) = data.as_chunks::<64>();
+    for block in blocks {
         compress(&mut state, block);
     }
     // Final padding: 0x80, zeros, then the 64-bit big-endian bit length.
-    let remainder = blocks.remainder();
     let mut tail = [0_u8; 128];
     tail[..remainder.len()].copy_from_slice(remainder);
     tail[remainder.len()] = 0x80;
     let tail_length = if remainder.len() < 56 { 64 } else { 128 };
     let bit_length = (data.len() as u64).wrapping_mul(8);
     tail[tail_length - 8..tail_length].copy_from_slice(&bit_length.to_be_bytes());
-    for block in tail[..tail_length].chunks_exact(64) {
+    for block in tail[..tail_length].as_chunks::<64>().0 {
         compress(&mut state, block);
     }
     let mut digest = String::with_capacity(64);
@@ -44,7 +43,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 fn compress(state: &mut [u32; 8], block: &[u8]) {
     let mut schedule = [0_u32; 64];
-    for (word, bytes) in schedule.iter_mut().zip(block.chunks_exact(4)) {
+    for (word, bytes) in schedule.iter_mut().zip(block.as_chunks::<4>().0) {
         *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     }
     for i in 16..64 {

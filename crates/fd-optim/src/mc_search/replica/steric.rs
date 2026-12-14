@@ -190,7 +190,7 @@ impl ReplicaController<'_> {
             return Ok(true);
         };
         let slot = candidate.chain_id;
-        if slot % WIDTH == 0 {
+        if slot.is_multiple_of(WIDTH) {
             return Ok(candidate.feasible && (steric.geometry_valid)(candidate));
         }
         if candidate.feasible {

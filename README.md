@@ -31,8 +31,10 @@ embedded CC BY 4.0 Richardson Lab rotamer data.
 
 ## Quick start
 
-Build from the repository root using Rust **1.85.1**, a linker and a C compiler
-for Zstandard. Provision the pinned host dependencies once on the build host.
+Build from the repository root using Rust **1.100.1**, a linker and a C compiler
+for Zstandard. These compilers are for developer builds. The
+packaged executable needs none. Provision the pinned host dependencies once on
+the build host.
 
 ```bash
 cargo fetch --locked --target x86_64-unknown-linux-gnu

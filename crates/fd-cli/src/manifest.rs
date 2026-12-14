@@ -1306,7 +1306,7 @@ mod tests {
     #[test]
     fn tsv_and_manifest_reject_nonfinite_and_format_deterministically() {
         let pose = sample_pose();
-        let tsv = format_scores_tsv(&[pose.clone()], "opt00").unwrap();
+        let tsv = format_scores_tsv(std::slice::from_ref(&pose), "opt00").unwrap();
         assert!(tsv.starts_with("rank\tcandidate_id\t"));
         assert!(tsv.contains("\tgrid\topt00\n"));
 

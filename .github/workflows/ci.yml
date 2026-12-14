@@ -32,13 +32,17 @@ jobs:
           # Keep the image's preinstalled toolchains untouched: they may carry
           # clippy-preview/cargo-clippy files that conflict with a reinstall.
           # CARGO_HOME and its rustup proxies are unchanged.
-          export RUSTUP_HOME="$RUNNER_TEMP/rustup-home"
-          mkdir -p "$RUSTUP_HOME"
+          RUSTUP_HOME="$(mktemp -d "$RUNNER_TEMP/rustup-home.XXXXXX")"
+          export RUSTUP_HOME
           {
             echo "RUSTUP_HOME=$RUSTUP_HOME"
-            echo "RUSTUP_TOOLCHAIN=1.85.1"
+            echo "RUSTUP_TOOLCHAIN=1.100.1"
           } >> "$GITHUB_ENV"
-          rustup toolchain install 1.85.1 --profile minimal --component rustfmt,clippy
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy --no-self-update
+      - name: Verify the pinned host compiler
+        run: |
+          grep -xF 'channel = "1.100.1"' rust-toolchain.toml
+          rustc -vV | grep -xF 'release: 1.100.1'
       - name: Provision locked host dependencies
         run: cargo fetch --locked --target x86_64-unknown-linux-gnu
       - name: Formatting
@@ -60,6 +64,7 @@ jobs:
       - name: Reference smoke checks
         run: |
           ./target/release/ferrumdock status
+          ./target/release/ferrumdock --help >/dev/null
           ./target/release/ferrumdock atom-types
           ./target/release/ferrumdock inspect-pdbqt examples/atom-records.pdbqt
           ./target/release/ferrumdock plan --backend cuda --optimizer bfgs

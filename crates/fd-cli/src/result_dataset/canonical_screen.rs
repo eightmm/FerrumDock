@@ -1778,8 +1778,10 @@ mod tests {
         );
         for (a_xyz, c_xyz) in lig_conformers[0]
             .coordinates_xyz
-            .chunks_exact(3)
-            .zip(lig_conformers[1].coordinates_xyz.chunks_exact(3))
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(lig_conformers[1].coordinates_xyz.as_chunks::<3>().0)
         {
             assert!((c_xyz[0] - a_xyz[0] - 1.0).abs() < 1e-6);
             assert!((c_xyz[1] - a_xyz[1]).abs() < 1e-6);

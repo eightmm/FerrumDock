@@ -2415,7 +2415,7 @@ fn chair_ring(symbols: [&'static str; 6]) -> (Vec<Atom<'static>>, Vec<Connection
 
 fn chair_site(index: usize, axial: bool, length: f64) -> [f64; 3] {
     let angle = index as f64 * std::f64::consts::TAU / 6.;
-    let sign = if index % 2 == 0 { 1. } else { -1. };
+    let sign = if index.is_multiple_of(2) { 1. } else { -1. };
     let base = [1.45 * angle.cos(), 1.45 * angle.sin(), 0.25 * sign];
     let dir = if axial {
         [0., 0., sign]

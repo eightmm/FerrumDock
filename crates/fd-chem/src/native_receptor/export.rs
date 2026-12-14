@@ -75,7 +75,7 @@ pub(crate) fn is_native_peg_receptor(molecule: &crate::PreparedMolecule) -> bool
 
 fn has_native_marker(molecule: &crate::PreparedMolecule, domain: &str, token: &str) -> bool {
     let domain = format!("REMARK FerrumDock charge-domain {domain}");
-    molecule.remarks.iter().any(|line| *line == domain)
+    molecule.remarks.contains(&domain)
         || (molecule.provenance.preparation_tool == PREPARATION_TOOL
             && molecule
                 .provenance

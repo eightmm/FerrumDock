@@ -109,7 +109,7 @@ fn all_strategies_receive_the_same_ordered_raw_starts() {
     for strategy in strategies() {
         let e = RecordingEvaluator::default();
         let r = run_strategy(&e, &c, &strategy, None).unwrap();
-        assert_eq!(&*e.batches.borrow(), &[expected.clone()]);
+        assert_eq!(&*e.batches.borrow(), std::slice::from_ref(expected));
         assert_eq!(r.accounting.init_attempts, expected.len());
         assert_eq!(r.accounting.total_joint_evaluations, expected.len());
         assert_eq!(r.accounting.chains_initialized, expected.len());

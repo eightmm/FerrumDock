@@ -583,8 +583,8 @@ pub fn verify_intra_exclusions(
     for a in 0..site_count {
         let atom_a = system.ligand_sites[a].atom_index;
         let slot_a = index_to_slot[&atom_a];
-        for b in (a + 1)..site_count {
-            let atom_b = system.ligand_sites[b].atom_index;
+        for (b, site_b) in system.ligand_sites.iter().enumerate().skip(a + 1) {
+            let atom_b = site_b.atom_index;
             let slot_b = index_to_slot[&atom_b];
             let shortest_path = dist[slot_a][slot_b];
             let within_14 = shortest_path.is_some_and(|d| d <= 3);

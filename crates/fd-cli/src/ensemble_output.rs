@@ -2225,7 +2225,7 @@ mod tests {
             81.0
         );
         assert_eq!(rows.len(), 9);
-        for (plan, events) in planned.iter().zip(rows[1..].chunks_exact(2)) {
+        for (plan, events) in planned.iter().zip(rows[1..].as_chunks::<2>().0) {
             assert_eq!(text(field(&events[0], "event")), "dispatch");
             assert_eq!(text(field(&events[1], "event")), "terminal");
             let terminal = field(&events[1], "start");
@@ -2334,7 +2334,7 @@ mod tests {
         assert_eq!(text(field(&rows[0], "event")), "reservation");
         let mut known_proposals = 0.0;
         let mut known_evaluations = 0.0;
-        for (ordinal, events) in rows[1..9].chunks_exact(2).enumerate() {
+        for (ordinal, events) in rows[1..9].as_chunks::<2>().0.iter().enumerate() {
             assert_eq!(text(field(&events[0], "event")), "dispatch");
             assert_eq!(text(field(&events[1], "event")), "terminal");
             let terminal = field(&events[1], "start");

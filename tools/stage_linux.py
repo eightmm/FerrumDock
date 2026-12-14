@@ -21,6 +21,7 @@ from ops_qualification import file_digest, kernel_identity  # noqa: E402
 from release.notices import json_bytes, third_party  # noqa: E402
 
 TARGET = "x86_64-unknown-linux-gnu"
+TOOLCHAIN = "1.100.1"
 # Baseline GNU system libraries only. In particular, a driver/toolkit or
 # compression library MUST NOT become an ELF startup dependency.
 SYSTEM_LIBS = {
@@ -78,8 +79,8 @@ def stage(path):
     if path.exists():
         raise ValueError(f"output already exists: {path}")
     rustc = output("rustc", "-vV")
-    if "release: 1.85.1" not in rustc.splitlines() or f"host: {TARGET}" not in rustc.splitlines():
-        raise ValueError(f"expected pinned 1.85.1 {TARGET} compiler")
+    if f"release: {TOOLCHAIN}" not in rustc.splitlines() or f"host: {TARGET}" not in rustc.splitlines():
+        raise ValueError(f"expected pinned {TOOLCHAIN} {TARGET} compiler")
     revision = output("git", "rev-parse", "HEAD")
     if output("git", "status", "--porcelain", "--untracked-files=normal"):
         raise ValueError("stage from a clean source checkout to identify the binary revision")

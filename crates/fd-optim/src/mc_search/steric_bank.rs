@@ -470,8 +470,8 @@ fn run_factorial_inner(
             evaluators[0]
         }
     };
-    let is_hard_donor_slot = |slot: usize| slot % WIDTH == 0;
-    let is_soft_slot = |slot: usize| cell.is_steric() && slot % WIDTH != 0;
+    let is_hard_donor_slot = |slot: usize| slot.is_multiple_of(WIDTH);
+    let is_soft_slot = |slot: usize| cell.is_steric() && !slot.is_multiple_of(WIDTH);
 
     let mut slots: Vec<SlotWalker> = (0..SLOTS)
         .map(|slot| {
@@ -1218,10 +1218,10 @@ mod tests {
         for cell in [StericBankCell::HardFresh, StericBankCell::HardBank] {
             let cancel = AtomicBool::new(false);
             let geometry = |cand: &CandidatePose| {
-                if cand.proposal_index > 0 && cand.chain_id % WIDTH != 0 {
+                if cand.proposal_index > 0 && !cand.chain_id.is_multiple_of(WIDTH) {
                     cancel.store(true, Ordering::Relaxed);
                 }
-                cand.chain_id % WIDTH != 0
+                !cand.chain_id.is_multiple_of(WIDTH)
             };
             let (result, diag) = run_steric_bank_factorial(
                 [&reference; WIDTH],
@@ -1452,7 +1452,7 @@ mod tests {
         let search = base_search(42, 4096);
         // Only promoted soft-slot candidates may qualify. The original
         // hard-only prefix cannot seed the bank under this test predicate.
-        let geometry = |c: &CandidatePose| c.chain_id % WIDTH != 0;
+        let geometry = |c: &CandidatePose| !c.chain_id.is_multiple_of(WIDTH);
         let (legacy, old) = run_steric_bank_factorial(
             handles,
             &evals[0],

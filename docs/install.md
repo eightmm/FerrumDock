@@ -54,12 +54,13 @@ have separate optional dependencies. [Portable deployment contract](workstreams/
 
 ## Install or package from source
 
-With the repository's pinned Rust 1.85.1 toolchain, a native linker and
-the locked dependencies provisioned, install directly from the source
-checkout with Cargo.
+With the repository's pinned Rust 1.100.1 toolchain, a native linker, a
+C compiler to build Zstandard and the locked dependencies
+provisioned, install directly from the source checkout with Cargo. This
+developer build needs compilers. The packaged executable needs none.
 
 ```sh
-cargo +1.85.1 install --locked --path crates/fd-cli
+cargo +1.100.1 install --locked --path crates/fd-cli
 ```
 
 Add `--offline` if the locked dependencies are already cached and the

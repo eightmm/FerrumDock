@@ -95,9 +95,9 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         message.push(0);
     }
     message.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
-    for block in message.chunks_exact(64) {
+    for block in message.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, word) in block.chunks_exact(4).enumerate() {
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
         }
         for i in 16..64 {
@@ -136,7 +136,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         }
     }
     let mut out = [0u8; 32];
-    for (chunk, word) in out.chunks_exact_mut(4).zip(h) {
+    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
         chunk.copy_from_slice(&word.to_be_bytes());
     }
     out
@@ -1987,10 +1987,10 @@ impl TaskRecord {
             Operation::ScoreOnly | Operation::Minimize if !self.rank_scopes.is_empty() => {
                 return invalid("score-only and minimize tasks have no dock rank scope")
             }
-            Operation::Dock | Operation::Screen => {
-                if primary > 1 || (primary == 0 && self.retained_count > 0) {
-                    return invalid("a ranked task has exactly one primary rank scope");
-                }
+            Operation::Dock | Operation::Screen
+                if primary > 1 || (primary == 0 && self.retained_count > 0) =>
+            {
+                return invalid("a ranked task has exactly one primary rank scope")
             }
             _ => {}
         }

@@ -605,7 +605,7 @@ fn local_induced_perm_sign(mapped: &[usize], target: &[usize]) -> Option<i8> {
             }
         }
     }
-    Some(if inversions % 2 == 0 { 1 } else { -1 })
+    Some(if inversions.is_multiple_of(2) { 1 } else { -1 })
 }
 
 fn local_chiral_ready(
@@ -11299,7 +11299,7 @@ mod tests {
         assert_eq!(mixed.pose_refinements.len(), 1);
         assert!(evals >= 2);
         // All rejected: empty outcome, no fallback pose.
-        let (none, evals) = run(&strict, &[outside.clone()]);
+        let (none, evals) = run(&strict, std::slice::from_ref(&outside));
         assert!(none.pose_records.is_empty() && none.pose_refinements.is_empty());
         assert!(evals >= 1);
         // Legacy replay keeps the rejected pose after the feasible one.

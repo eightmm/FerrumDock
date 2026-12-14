@@ -37,10 +37,7 @@ pub fn validate_prepared_charge_domain(molecule: &PreparedMolecule) -> Result<()
         // Native fixed-ion receptors carry source formal charges that no AD4
         // charge model covers. Ordinary and external receptors are unaffected.
         let fixed_ion_domain = format!("{CHARGE_DOMAIN_PREFIX} {FIXED_ION_CHARGE_DOMAIN}");
-        let marked = molecule
-            .remarks
-            .iter()
-            .any(|line| *line == fixed_ion_domain);
+        let marked = molecule.remarks.contains(&fixed_ion_domain);
         let optioned = molecule.provenance.preparation_tool == PREPARATION_TOOL
             && molecule
                 .provenance

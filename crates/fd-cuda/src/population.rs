@@ -442,7 +442,7 @@ mod tests {
                     *dest = src.to_bits();
                 }
             }
-            for (logical, row) in order.iter().zip(xyz.chunks_exact(3)) {
+            for (logical, row) in order.iter().zip(xyz.as_chunks::<3>().0) {
                 let start = *logical as usize * 3;
                 assert!(physical[start..start + 3]
                     .iter()

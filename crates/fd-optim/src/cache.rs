@@ -59,7 +59,7 @@ impl Digest256 {
             return None;
         }
         let mut out = [0u8; 32];
-        for (i, pair) in b.chunks_exact(2).enumerate() {
+        for (i, pair) in b.as_chunks::<2>().0.iter().enumerate() {
             let hi = hex_val(pair[0])?;
             let lo = hex_val(pair[1])?;
             out[i] = (hi << 4) | lo;
@@ -126,13 +126,12 @@ impl Sha256 {
             self.compress(&block);
             self.buf_len = 0;
         }
-        let mut chunks = data.chunks_exact(64);
-        for block in &mut chunks {
+        let (blocks, rest) = data.as_chunks::<64>();
+        for block in blocks {
             let mut b = [0u8; 64];
             b.copy_from_slice(block);
             self.compress(&b);
         }
-        let rest = chunks.remainder();
         self.buf[..rest.len()].copy_from_slice(rest);
         self.buf_len = rest.len();
     }
@@ -142,7 +141,7 @@ impl Sha256 {
         let mut pad = vec![0x80u8];
         let used = (self.buf_len + 1) % 64;
         let zeros = if used <= 56 { 56 - used } else { 120 - used };
-        pad.extend(std::iter::repeat(0u8).take(zeros));
+        pad.extend(std::iter::repeat_n(0u8, zeros));
         pad.extend_from_slice(&bit_len.to_be_bytes());
         let total = self.total;
         self.update(&pad);
