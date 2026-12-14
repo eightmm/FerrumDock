@@ -16,6 +16,20 @@ pub(super) struct TypedReceptorGraph {
     pub charges: PartialChargeProvenance,
     pub nonpolar_h_merged_count: usize,
     pub nonpolar_h_transferred_charge_e: f64,
+    /// Retained-solvent hydrogens actually removed by the united-atom merge.
+    pub merged_solvent_hydrogens: Vec<MergedSolventHydrogen>,
+}
+
+/// One retained-solvent hydrogen merged into its parent carbon, recorded from
+/// the merge loop itself (identity is by residue key and atom names, since
+/// indices shift when atoms are removed).
+pub(super) struct MergedSolventHydrogen {
+    pub chain: char,
+    pub residue_seq: i32,
+    pub insertion_code: Option<char>,
+    pub atom_name: String,
+    pub parent_atom_name: String,
+    pub transferred_charge_e: f64,
 }
 
 fn coefficients(atom: &ReceptorAtom, delocalized_oxy: bool) -> Result<[f64; 3], Error> {
@@ -73,6 +87,15 @@ pub(super) fn assign_charges_and_types(
             ResonanceTarget::Imidazolium(a, b) => {
                 q[a] = 0.5;
                 q[b] = 0.5;
+            }
+            ResonanceTarget::Sulfate(a, b, c, d) => {
+                // The -2 formal charge is delocalized evenly over the four O
+                // (-0.5 each, CCD O3/O4 carry the formal -1 only for the
+                // graph); S starts at 0, so the seed sums to -2.
+                for o in [a, b, c, d] {
+                    q[o] = -0.5;
+                    delocalized_oxy[o] = true;
+                }
             }
         }
     }
@@ -150,6 +173,7 @@ pub(super) fn assign_charges_and_types(
     // Apply UnitedNonpolarPolarRetained merging of C-bound hydrogens into parent C.
     let mut nonpolar_h_merged_count = 0usize;
     let mut nonpolar_h_transferred_charge_e = 0.0_f64;
+    let mut merged_solvent_hydrogens = Vec::new();
     if hydrogen_policy == HydrogenPolicy::UnitedNonpolarPolarRetained {
         let mut keep = vec![true; graph.atoms.len()];
         for (i, atom) in graph.atoms.iter().enumerate() {
@@ -166,6 +190,16 @@ pub(super) fn assign_charges_and_types(
                 keep[i] = false;
                 nonpolar_h_merged_count += 1;
                 nonpolar_h_transferred_charge_e += atom.partial_charge_e;
+                if atom.retained_solvent {
+                    merged_solvent_hydrogens.push(MergedSolventHydrogen {
+                        chain: atom.chain,
+                        residue_seq: atom.residue_seq,
+                        insertion_code: atom.insertion_code,
+                        atom_name: atom.atom_name.clone(),
+                        parent_atom_name: graph.atoms[parent].atom_name.clone(),
+                        transferred_charge_e: atom.partial_charge_e,
+                    });
+                }
             }
         }
         // Apply accumulated H charge to parent heavy atoms cleanly.
@@ -239,6 +273,7 @@ pub(super) fn assign_charges_and_types(
         },
         nonpolar_h_merged_count,
         nonpolar_h_transferred_charge_e,
+        merged_solvent_hydrogens,
     })
 }
 

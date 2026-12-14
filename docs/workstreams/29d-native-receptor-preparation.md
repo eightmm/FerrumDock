@@ -107,7 +107,18 @@ bytes are unchanged (pinned by hash in `ws29d_native_receptor_prep.rs`).
   malformed input (same errors), except coordinates: the typed lane checks
   only finiteness and keeps full FP64 (e.g. a generated hydrogen beyond
   9999.999 Å is admitted); the PDBQT 8.3-column range check lives solely in the
-  export (tested).
+  export (tested); hetero precedence differs as described below.
+- Hetero records (#232): under `HeteroPolicy::Reject` the typed lane checks
+  each `HETATM` record of the selected model/chains before its
+  alternate-location selection, so an unselected alternate
+  (`AltlocPolicy::Select` of another altloc) cannot hide it, and an
+  altloc-tagged `HETATM` reports `unsupported HETATM` rather than the
+  ambiguous-altloc error (an earlier ambiguous `ATOM` record still fails first).
+  Under `DropSelected`, `dropped_hetero_count` also counts `HETATM` records
+  skipped as unselected alternates; an altloc-tagged `HETATM` still requires
+  `AltlocPolicy::Select` (no relaxation). The export lane (`prepare_pdb_receptor`, mmCIF, fixed-ion
+  paths) keeps its original order, errors and count (tested). Records outside
+  the selected model/chains are not counted on either lane.
 - Identity: `NativeReceptorAtomRecord.serial` is the 1-based prepared serial
   (the `serial_to_index`/`retained_parent_serial` key space, equal to the export
   serial). `origin` keeps the original source record (`PdbAtomInfo`: serial,
@@ -127,8 +138,9 @@ bytes are unchanged (pinned by hash in `ws29d_native_receptor_prep.rs`).
 - Provenance: `schema_version` is `fd-native-receptor-pdb-vina-v1`
   (distinct from `fdmol-v1` and the glycine prototype policy), `input_sha256`
   is the SHA-256 of the raw PDB bytes, and `preparation_options` is the
-  export's string plus ` model=<none|N> altloc=<reject-ambiguous|select:X>`, so
-  two model/altloc selections of the same raw bytes are distinguishable
+  export's string plus ` model=<none|N> altloc=<reject-ambiguous|select:X>`
+  and, for `DropSelected` only, ` hetero=drop-selected`, so two model, altloc
+  or hetero selections of the same raw bytes are distinguishable
   (`molecule_id` stays source-derived; the legacy export identity is unchanged).
 - Bridge: `fd-cli` still aliases `PreparedMolecule<NativeAtomRecord>`
   (`native_preparation`, glycine prototype), which has neither a partial
@@ -154,8 +166,9 @@ differs from the solvent box. Strict `prepare_pdb_receptor` still rejects every
   `LINK`/`SLTBRG` naming the residue key under any spelling (unreadable link
   records reject). `CONECT` is inspected separately: the standard
   intra-residue set (every CCD single bond, once per direction) or no `CONECT`
-  is accepted; a partial set, a non-CCD pair, a repeated bond, or any record
-  reaching an atom outside the group rejects. Hydrogens, partial groups and
+  is accepted; a partial set, a non-CCD pair, a repeated bond, a supplied bond
+  declared in only one direction (one-way or mixed-direction sets), or any
+  record reaching an atom outside the group rejects. Hydrogens, partial groups and
   keys shared with polymer or another residue name reject. A mixed file is
   rejected whole if any EDO/GOL group fails; any other `HETATM` rejects before
   altloc selection, with or without fixed ions.
@@ -194,10 +207,14 @@ and `--drop-hetero` fail closed.
 
 - Admission is the D07 group test (complete CCD heavy-atom set once each,
   contiguous, declared C/O, no altloc, occupancy 1.00, charge blank/`0+`, no
-  `LINK`/`SLTBRG`, CONECT exactly the CCD set or absent, no shared key) plus
-  CCD-plausible bond lengths (C-C 1.30-1.75 A, C-O 1.15-1.65 A). Source
-  hydrogens, ions as substituents, HEM, water and all other `HETATM` reject
-  the whole file (fixed-ion policies compose independently).
+  `LINK`/`SLTBRG`, CONECT exactly the CCD set or absent, no shared key; unlike
+  D07, a heavy-only group's complete CCD CONECT set declared in one direction
+  is still accepted, while the D08a observed-hydrogen lane requires reciprocal
+  CONECT) plus
+  CCD-plausible bond lengths (C-C 1.30-1.75 A, C-O 1.15-1.65 A). Partial or
+  extra source hydrogens (see D08a), ions as substituents, HEM, water and all
+  other `HETATM` reject the whole file (fixed-ion policies compose
+  independently).
 - The graph is the CCD C/O single-bond graph; the shared receptor processing
   then supplies hydrogens (`EDO` `HO1 HO2` plus `H11 H12 H21 H22`; `GOL` `HO1
   HO2 HO3` plus `H11 H12 H2 H31 H32`, constructed like Ser OG/CB hydrogens),
@@ -215,6 +232,60 @@ and `--drop-hetero` fail closed.
   fixture for a probe atom beside an in-pocket EDO (and that the EDO changes
   the score). Unmeasured: any PB2 dataset recovery count, GPU, grid scoring.
 
+### D08a: Complete observed EDO/GOL hydrogens (retention only)
+A retained group may carry its complete observed CCD hydrogen set on top of the
+heavy atoms (`EDO` `H11 H12 HO1 H21 H22 HO2`; `GOL` `H11 H12 HO1 H2 HO2 H31 H32
+HO3`; parents per the D08 CCD map) instead of having them constructed.
+Heavy-only groups keep the exact D08 generated-hydrogen bytes (pinned by
+`heavy_only_retention_bytes_match_the_244_seed_goldens`, measured on the #244
+seed); the omission API (D07) stays unaware of observed hydrogens and still
+rejects them; the typed lane, ordinary default, AD4/FerrumScore, mmCIF and
+`--drop-hetero` are unchanged.
+
+- Admission (all or nothing, one selected model): every atom once with literal
+  CCD names and declared element `H` (heavy `C`/`O`), occupancy exactly 1.00,
+  no altloc (so no altloc mixing), charge blank or `0+`, contiguous records in
+  any order. A hydrogen sits 0.70-1.40 A from its named parent (the polymer
+  source-hydrogen range), is the nearest heavy atom there and at least 1.5 A
+  from every other heavy atom, makes 85-135 degrees with each parent heavy
+  neighbour, no two group atoms are within 0.5 A (H-H within 1.0 A), and the
+  two hydrogens of a CH2 parent sit in opposite hemispheres (>= 0.3 A offset)
+  of the plane of its two heavy neighbours whenever that plane is defined.
+  Partial, duplicate, unknown/extra names, wrong element and wrong-parent or
+  coincident geometry reject with `Policy`. Source coordinates are used
+  unchanged (3-decimal PDBQT rounding); no hydrogen is regenerated or replaced.
+- Linkage: the D08 `LINK`/`SLTBRG`, shared-key and external-CONECT gates apply
+  to all group atoms. A CONECT set is absent, the heavy CCD bonds only
+  (heavy-only declaration), or the heavy bonds plus every CCD parent-H bond
+  (full declaration). In the observed lane every declared covalent pair must
+  be listed from both atoms (wwPDB CONECT is directed), each directed edge once;
+  one-way or missing-reverse edges reject. Heavy-only groups keep the D08
+  directed-set acceptance. H-only, partial, unknown pair,
+  H-H, different parent, repeated or external edges reject.
+- Hydrogen policy and provenance: the established policy runs unchanged. Under
+  united-atom, C-H merge into the parent carbon (charge added to it, counted in
+  `nonpolar_h_merged_count`/`nonpolar_h_transferred_charge_e`, group charge
+  stays neutral) and polar H stay explicit `HD` atoms at observed coordinates;
+  `ExplicitAll` keeps all. `RetainedSolventGroup.source_hydrogens` (additive)
+  gives, per observed hydrogen in CCD order, name, parent, source
+  serial/line/record ordinal, declared source formal charge (`None` if blank)
+  and `Retained { output_serial }` or `MergedIntoParent { parent_output_serial,
+  transferred_charge_e }`. The merge disposition and charge are recorded by the
+  charge-merge loop itself (not inferred from atom absence); export fails
+  explicitly if a declaration is neither exactly one retained source atom nor
+  exactly one recorded merge into the declared parent;
+  heavy-atom fields stay heavy-only, and observed hydrogens are never reported
+  as generated. `preparation_options` gains `solvent-hydrogens=observed-complete-v1`
+  only when some group was observed.
+- Verified (synthetic, `observed_*` tests): reordered EDO/GOL records, source
+  identity/receipts, merge/charge provenance, exact artifact round trip,
+  byte-equality with heavy-only output when observed H equal the generated
+  ones, bit-identical Vina/Vinardo energy against an independently written
+  explicit fixture (polar H carry no pair term, so energy cannot show the
+  observed torsion; coordinates do), and the rejection grades above.
+  Unmeasured: PB2 dataset recovery (deeper geometry/linkage stages can still
+  reject), CLI/combined path, GPU.
+
 ## CLI opt-in: retain complete neutral EDO/GOL
 
 `prepare-receptor-native` and `prepare-complex-native` accept
@@ -227,3 +298,67 @@ group, and `preparation.json` gains `retained_solvent_policy`,
 `retained_solvent_group_count` and `retained_solvent_groups` (model, chain,
 residue, atom names, source serials/lines and output serials). Without the
 switch the report and cache identity are byte-identical to before.
+
+## D09: Opt-in retention of a standalone sulfate dianion (library API, experimental)
+`prepare_pdb_receptor_retaining_sulfate(bytes, options)` and, together with the
+D08 EDO/GOL retention, `prepare_pdb_receptor_retaining_solvent_and_sulfate`
+keep each standalone `SO4` `HETATM` group as a fixed receptor component. They
+are separate library entry points (no CLI, no `NativeReceptorOptions` field, no
+`FixedIonPolicy` variant); every pre-existing API, including EDO/GOL retention
+and omission, still rejects `SO4`, and a source without `SO4` yields bytes
+identical to `prepare_pdb_receptor`. Vina/Vinardo and ordinary PDB only:
+AD4, FerrumScore, `ferrum-s0`, mmCIF, the typed lane and `--drop-hetero` fail
+closed. The omission API does not compose. Fixed-ion policies and EDO/GOL
+retention compose, each with its own receipt and provenance token.
+
+- Identity: the RCSB chemical-component `SO4` graph (formal charge -2): atoms `S`,
+  `O1`..`O4`; S=O1, S=O2 (double), S-O3, S-O4 (single); formal charge -1 on
+  `O3`/`O4`. Each group is admitted on its own (several sulfates may coexist);
+  "single group" means exactly the five CCD atoms of one residue key.
+- Admission (`Policy` on any failure): contiguous `HETATM` records of code `SO4`
+  with literal names, declared element `S`/`O`, no source hydrogen, extra or
+  duplicate atom, no altloc, occupancy exactly 1.00, key not shared with
+  another residue, no `TER` inside, no `LINK`/`SLTBRG`, `CONECT` absent or
+  exactly the four S-O bonds listed once from both atoms. Declared formal
+  charges (columns 79-80) are blank or equal to the CCD charge per atom
+  (mixed blank/declared is accepted and recorded; any conflicting value, e.g.
+  `1-` on `O1` or `0+` on `O3`, rejects).
+- Geometry and context (new sulfate-only constants; EDO/GOL ranges unchanged):
+  S-O 1.30-1.70 A, every O-S-O 95-125 degrees; no other heavy atom of the
+  selected model (any chain) within 2.0 A of an O or 2.4 A of S; no metal or
+  undeclared-element `HETATM` within 3.2 A of an O (a possible coordination
+  context the model does not represent, including a fixed ion admitted by the
+  fixed-ion policy); exact 8.3 PDBQT co-location with another atom rejects.
+  These are conservative screens, not a claim that all real sulfate
+  environments are modelled; `CL`, linked or coordinated metals, incomplete
+  residues and experimental omission behave as before.
+- Scoring semantics: existing AD labels `S` and `OA` map to generic XS `S_P` and
+  four `O_A`; no new XS parameter and no electrostatics. Vina/Vinardo ignore
+  partial charges, so energy parity proves graph, types and coordinates only.
+- Charges (approximate, versioned `native-gasteiger12-sulfate-approx-v1`):
+  the standard 12-iteration Gasteiger-Marsili loop seeded with -0.5 on each
+  oxygen (the carboxylate seed, so the four oxygens are symmetric) and 0 on S,
+  using the delocalized-oxygen and sp3-sulfur parameter rows. Result
+  S +0.0132, O -0.5033 (re-derived by an independent script). These are not
+  reference sulfate charges and carry no physical ion-energy claim. Polymer
+  charges are bitwise unchanged and formal/partial totals shift by exactly -2.
+- Provenance: `PreparedReceptor.retained_sulfate_groups`
+  (`RetainedSulfateGroup`: key, model, versioned policy `so4-ccd-v1` and charge
+  domain, CCD atom names, source serial/line/ordinal, declared source formal
+  charge or `None`, written formal charge, native FP64 partial charges,
+  totals, output serials); `preparation_options` gains
+  `retain-sulfate=so4-ccd-v1`, the PDBQT carries
+  `REMARK FerrumDock charge-domain native-gasteiger12-sulfate-approx-v1`, and
+  fixed ions add their own marker (both remarks may appear).
+- Downstream boundary: `ad4::validate_prepared_charge_domain` (hence
+  `PreparedAd4::new`) and `ferrum::PreparedFerrum::new` reject a receptor that
+  carries either the remark or the native option token, so a stripped remark or
+  a relabelled tool does not pass. An artifact with both removed is
+  indistinguishable from an external preparation and is not detected.
+- Verified (synthetic, `ws29d_native_receptor_prep.rs` `retained_sulfate_*`): graph,
+  types, charges, receipts, byte identity without `SO4`, the rejection grades
+  above, bit-identical Vina and Vinardo CPU direct and grid (0.5 A) energy
+  against a hand-written explicit PDBQT/fdmol fixture (coordinates from ideal
+  geometry, graph from the CCD file, charges from the independent script), and
+  AD4/FerrumScore refusal of loaded, remark-stripped and relabelled artifacts.
+  Unmeasured: real PDB recovery counts, CLI/flag/receipt integration, GPU.
