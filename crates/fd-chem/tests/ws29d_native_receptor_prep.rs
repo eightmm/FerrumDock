@@ -4,14 +4,15 @@
 use fd_chem::gateway::{Declared, PdbModelSelection};
 use fd_chem::native_ligand::NativeProfile;
 use fd_chem::native_receptor::{
-    prepare_mmcif_receptor, prepare_pdb_receptor, prepare_pdb_receptor_omitting_solvent,
-    prepare_pdb_receptor_retaining_dms, prepare_pdb_receptor_retaining_peg,
-    prepare_pdb_receptor_retaining_solvent, prepare_pdb_receptor_retaining_solvent_and_sulfate,
+    prepare_mmcif_receptor, prepare_pdb_receptor, prepare_pdb_receptor_composed,
+    prepare_pdb_receptor_omitting_solvent, prepare_pdb_receptor_retaining_dms,
+    prepare_pdb_receptor_retaining_peg, prepare_pdb_receptor_retaining_solvent,
+    prepare_pdb_receptor_retaining_solvent_and_sulfate,
     prepare_pdb_receptor_retaining_solvent_modeling_gol_oh, prepare_pdb_receptor_retaining_sulfate,
     prepare_pdb_receptor_typed, AltlocPolicy, DisulfidePolicy, DmsComposition, FixedIonPolicy,
     HeteroPolicy, HistidineState, NativeReceptorAtomOrigin, NativeReceptorError,
-    NativeReceptorOptions, SolventSourceHydrogenDisposition as DmsDisposition, TerminiPolicy,
-    TYPED_RECEPTOR_POLICY,
+    NativeReceptorOptions, ReceptorComposition, SolventSourceHydrogenDisposition as DmsDisposition,
+    TerminiPolicy, TYPED_RECEPTOR_POLICY,
 };
 use fd_chem::{load_prepared_molecule, sha256_hex, HydrogenPolicy};
 use std::fmt::Write as _;
@@ -6859,4 +6860,329 @@ fn retained_peg_artifacts_are_refused_by_ad4_and_ferrum() {
     fd_chem::ad4::validate_prepared_charge_domain(&edo.prepared).unwrap();
     let via_peg_api = peg_ok(&pocket_solvent()).receptor;
     fd_chem::ad4::validate_prepared_charge_domain(&via_peg_api.prepared).unwrap();
+}
+
+// ---- composed GOL-OH + PEG + SO4/DMS + fixed ions (one build path) ---------
+
+fn composed(
+    body: &str,
+    options: &NativeReceptorOptions,
+    c: ReceptorComposition,
+) -> Result<fd_chem::native_receptor::ComposedReceptor, NativeReceptorError> {
+    prepare_pdb_receptor_composed(with_ions(body).as_bytes(), options, c)
+}
+
+const ALL_COMPONENTS: ReceptorComposition = ReceptorComposition {
+    solvent: true,
+    model_gol_oh: true,
+    peg: true,
+    sulfate: true,
+    dms: true,
+};
+
+/// GOL 202 missing HO3, PEG 401 (heavy-only), SO4 301, DMS 501 (observed H) and
+/// a fixed zinc, all in one roster and mutually clear.
+fn mixed_roster(peg_shift: Xyz) -> String {
+    let (gol, _) = gol_without(&["HO3"], |_| {});
+    format!(
+        "{gol}{}{}{}{}",
+        sulfate_text(100, 301, [11.0, -6.0, 1.0]),
+        peg_from(&peg_rows(7, peg_shift), 120, 401),
+        dms_from(&dms_rows(10, [0.0, 8.0, 0.0]), 140, 501),
+        good_divalent(160, "ZN", 601, [20.0, -9.0, 1.0]),
+    )
+}
+
+#[test]
+fn composed_mixed_roster_returns_typed_gol_oh_and_peg_receipts() {
+    let body = mixed_roster([-12.0, -9.0, 0.5]);
+    let options = ion_options(FixedIonPolicy::ZincPdbHetatm);
+    let out = composed(&body, &options, ALL_COMPONENTS).unwrap();
+    let r = &out.receptor;
+    assert_eq!(out.modeled_gol_oh_hydrogens.len(), 1);
+    assert_eq!(out.modeled_gol_oh_hydrogens[0].atom_name, "HO3");
+    assert_eq!(out.retained_peg_groups.len(), 1);
+    assert!(out.retained_peg_groups[0].source_hydrogens.is_empty());
+    assert_eq!(r.retained_solvent_groups.len(), 1);
+    assert_eq!(r.retained_sulfate_groups.len(), 1);
+    assert_eq!(r.retained_dms_groups.len(), 1);
+    assert_eq!(r.fixed_ions.len(), 1);
+    for token in [
+        "retain-solvent=edo-gol-ccd-v1",
+        "solvent-hydrogens=observed-with-modeled-gol-oh-v1",
+        "retain-peg=peg-ccd-v1",
+        "retain-sulfate=so4-ccd-v1",
+        "retain-dms=dms-ccd-v1",
+        "fixed-ions=zn-pdb-hetatm-v1",
+    ] {
+        assert!(r.fdmol.contains(token), "{token}");
+    }
+    // The same roster without the GOL/PEG components still refuses them, and
+    // `model_gol_oh` alone implies EDO/GOL retention.
+    let no_gol_peg = ReceptorComposition {
+        model_gol_oh: false,
+        peg: false,
+        ..ALL_COMPONENTS
+    };
+    for c in [
+        no_gol_peg,
+        ReceptorComposition {
+            solvent: false,
+            peg: false,
+            ..ALL_COMPONENTS
+        },
+    ] {
+        match composed(&body, &options, c) {
+            Err(NativeReceptorError::Policy(m) | NativeReceptorError::Geometry(m)) => {
+                assert!(
+                    m.contains("unsupported HETATM") || m.contains("partial"),
+                    "{m}"
+                )
+            }
+            other => panic!("expected refusal, got {:?}", other.map(|_| ())),
+        }
+    }
+    let implied = ReceptorComposition {
+        solvent: false,
+        ..ALL_COMPONENTS
+    };
+    let via_implied = composed(&body, &options, implied).unwrap();
+    assert_eq!(
+        (&via_implied.receptor.pdbqt, &via_implied.receptor.fdmol),
+        (&r.pdbqt, &r.fdmol)
+    );
+    // Same receipts as each dedicated entry point on its own sub-roster.
+    let (gol, _) = gol_without(&["HO3"], |_| {});
+    let old_gol = gol_model(&gol).unwrap();
+    let new_gol = composed(
+        &gol,
+        &NativeReceptorOptions::default(),
+        ReceptorComposition {
+            model_gol_oh: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(new_gol.modeled_gol_oh_hydrogens, old_gol.modeled_hydrogens);
+    assert_eq!(
+        (&new_gol.receptor.pdbqt, &new_gol.receptor.fdmol),
+        (&old_gol.receptor.pdbqt, &old_gol.receptor.fdmol)
+    );
+}
+
+#[test]
+fn composed_with_new_components_off_matches_every_old_entry_point_bytes() {
+    let o = NativeReceptorOptions::default();
+    let so4 = sulfate_text(50, 301, [11.0, -6.0, 1.0]);
+    let dms = dms_from(&dms_rows(10, [0.0, 8.0, 0.0]), 70, 401);
+    let same = |a: &fd_chem::native_receptor::PreparedReceptor,
+                b: &fd_chem::native_receptor::PreparedReceptor,
+                what: &str| {
+        assert_eq!((&a.pdbqt, &a.fdmol), (&b.pdbqt, &b.fdmol), "{what}");
+        assert_eq!(
+            a.retained_solvent_groups, b.retained_solvent_groups,
+            "{what}"
+        );
+        assert_eq!(
+            a.retained_sulfate_groups, b.retained_sulfate_groups,
+            "{what}"
+        );
+        assert_eq!(a.retained_dms_groups, b.retained_dms_groups, "{what}");
+        assert_eq!(a.fixed_ions, b.fixed_ions, "{what}");
+    };
+    let with = |body: &str, c| composed(body, &o, c).unwrap();
+    let old = |f: fn(
+        &[u8],
+        &NativeReceptorOptions,
+    )
+        -> Result<fd_chem::native_receptor::PreparedReceptor, NativeReceptorError>,
+               body: &str| f(with_ions(body).as_bytes(), &o).unwrap();
+    // Plain, EDO/GOL (with and without the GOL-OH option), SO4, EDO/GOL + SO4.
+    let plain = with("", ReceptorComposition::default());
+    same(&plain.receptor, &old(prepare_pdb_receptor, ""), "plain");
+    let pocket = pocket_solvent();
+    for c in [
+        ReceptorComposition {
+            solvent: true,
+            ..Default::default()
+        },
+        ReceptorComposition {
+            model_gol_oh: true,
+            ..Default::default()
+        },
+    ] {
+        let n = with(&pocket, c);
+        same(
+            &n.receptor,
+            &old(prepare_pdb_receptor_retaining_solvent, &pocket),
+            "solvent",
+        );
+        assert!(n.modeled_gol_oh_hydrogens.is_empty() && n.retained_peg_groups.is_empty());
+    }
+    let so4_only = ReceptorComposition {
+        sulfate: true,
+        ..Default::default()
+    };
+    same(
+        &with(&so4, so4_only).receptor,
+        &old(prepare_pdb_receptor_retaining_sulfate, &so4),
+        "sulfate",
+    );
+    let both = format!("{pocket}{so4}");
+    for solvent in [(true, false), (false, true)] {
+        let c = ReceptorComposition {
+            solvent: solvent.0,
+            model_gol_oh: solvent.1,
+            sulfate: true,
+            ..Default::default()
+        };
+        same(
+            &with(&both, c).receptor,
+            &old(prepare_pdb_receptor_retaining_solvent_and_sulfate, &both),
+            "solvent+sulfate",
+        );
+    }
+    // DMS with every old composition.
+    for (solvent, sulfate, body) in [
+        (false, false, dms.clone()),
+        (true, false, format!("{pocket}{dms}")),
+        (false, true, format!("{so4}{dms}")),
+        (true, true, format!("{pocket}{so4}{dms}")),
+    ] {
+        let want = dms_with(&body, &o, DmsComposition { solvent, sulfate }).unwrap();
+        let c = ReceptorComposition {
+            solvent,
+            sulfate,
+            dms: true,
+            ..Default::default()
+        };
+        same(&with(&body, c).receptor, &want, "dms");
+    }
+    // PEG: old API implies EDO/GOL; receipts and bytes match with PEG on.
+    for n in [7, 17] {
+        let body = format!(
+            "{pocket}{}",
+            peg_text_shift(120, 401, n, [-12.0, -9.0, 0.5])
+        );
+        let want = peg_ok(&body);
+        let got = with(
+            &body,
+            ReceptorComposition {
+                solvent: true,
+                peg: true,
+                ..Default::default()
+            },
+        );
+        same(&got.receptor, &want.receptor, "peg");
+        assert_eq!(got.retained_peg_groups, want.retained_peg_groups);
+        assert!(got.modeled_gol_oh_hydrogens.is_empty());
+    }
+    // PEG enabled on a source without PEG, and GOL-OH on a source without a
+    // partial GOL, leave the bytes of the corresponding base entry untouched.
+    let c = ReceptorComposition {
+        peg: true,
+        model_gol_oh: true,
+        ..Default::default()
+    };
+    same(
+        &with(&pocket, c).receptor,
+        &old(prepare_pdb_receptor_retaining_solvent, &pocket),
+        "no-op flags",
+    );
+}
+
+#[test]
+fn composed_controls_refuse_wrong_species_profile_drop_hetero_and_partial_gol() {
+    let policy = |r: Result<fd_chem::native_receptor::ComposedReceptor, _>, needle: &str| match r {
+        Err(NativeReceptorError::Policy(m)) => {
+            assert!(m.contains(needle), "{m:?} lacks {needle:?}")
+        }
+        other => panic!("expected Policy {needle:?}, got {:?}", other.map(|_| ())),
+    };
+    let o = ion_options(FixedIonPolicy::ZincPdbHetatm);
+    let body = mixed_roster([-12.0, -9.0, 0.5]);
+    // Profile / drop-hetero are refused as soon as any component is enabled.
+    for profile in [NativeProfile::Ad4, NativeProfile::FerrumS0] {
+        let bad = NativeReceptorOptions {
+            profile,
+            ..o.clone()
+        };
+        policy(
+            composed(&body, &bad, ALL_COMPONENTS),
+            "generic vina and vinardo",
+        );
+    }
+    let drop = NativeReceptorOptions {
+        hetero: HeteroPolicy::DropSelected,
+        ..o.clone()
+    };
+    policy(composed(&body, &drop, ALL_COMPONENTS), "--drop-hetero");
+    // Wrong species stays refused with every component on.
+    let pge = retained_text("PGE", 200, 700, &shifted(&EDO_XYZ, [-12.0, 12.0, 0.5]));
+    policy(
+        composed(&format!("{body}{pge}"), &o, ALL_COMPONENTS),
+        "unsupported HETATM PGE",
+    );
+    // Partial GOL missing two hydrogens is not broadened by the GOL-OH option.
+    let (two_missing, _) = gol_without(&["HO2", "HO3"], |_| {});
+    match composed(&two_missing, &o, ALL_COMPONENTS) {
+        Err(NativeReceptorError::Policy(m)) => assert!(m.contains("partial"), "{m}"),
+        other => panic!("expected partial refusal, got {:?}", other.map(|_| ())),
+    }
+}
+
+#[test]
+fn composed_pair_clash_guard_spans_gol_oh_and_peg_and_far_control_passes() {
+    let (gol, _) = gol_without(&["HO3"], |_| {});
+    let base = gol_model(&gol).unwrap();
+    let ho3 = pdbqt_xyz(pdbqt_atom_line(
+        &base.receptor.pdbqt,
+        base.modeled_hydrogens[0].output_serial,
+    ));
+    let o3 = at(&model_gol(), "O3");
+    let u = {
+        let d = [0, 1, 2].map(|i| ho3[i] - o3[i]);
+        let n = d.iter().map(|v| v * v).sum::<f64>().sqrt();
+        d.map(|v| v / n)
+    };
+    let o = NativeReceptorOptions::default();
+    let c = ReceptorComposition {
+        model_gol_oh: true,
+        peg: true,
+        ..Default::default()
+    };
+    // Control: PEG far from the GOL composes.
+    let ok = composed(
+        &format!(
+            "{gol}{}",
+            peg_from(&peg_rows(7, [-12.0, -9.0, 0.5]), 120, 401)
+        ),
+        &o,
+        c,
+    )
+    .unwrap();
+    assert_eq!(ok.modeled_gol_oh_hydrogens.len(), 1);
+    assert_eq!(ok.retained_peg_groups.len(), 1);
+    // Rigid PEG with one heavy atom 1.2 A beyond the modelled H (2.2 A from
+    // O3, so no covalent-range hit): scan anchors/orientations for the guard.
+    let mut seen = Vec::new();
+    for &(_, pivot) in &PEG_ROWS[..7] {
+        for k in 0..12 {
+            let ang = k as f64 * std::f64::consts::PI / 6.0;
+            let target = [0, 1, 2].map(|i| ho3[i] + u[i] * 1.2);
+            let rows: Vec<(String, Xyz)> = PEG_ROWS[..7]
+                .iter()
+                .map(|&(n, p)| {
+                    let rel = [0, 1, 2].map(|i| p[i] - pivot[i]);
+                    let r = rot_about(rel, [0.3, 1.0, 0.6], ang);
+                    (n.to_owned(), [0, 1, 2].map(|i| target[i] + r[i]))
+                })
+                .collect();
+            match composed(&format!("{gol}{}", peg_from(&rows, 120, 401)), &o, c) {
+                Err(NativeReceptorError::Geometry(m)) if m.contains("would lie") => return,
+                other => seen.push(format!("{:?}", other.map(|_| ()))),
+            }
+        }
+    }
+    panic!("no placement hit the pair clash guard: {seen:#?}");
 }

@@ -856,6 +856,121 @@ pub fn prepare_pdb_receptor_retaining_peg(
     })
 }
 
+/// Opt-in receptor components retained by [`prepare_pdb_receptor_composed`].
+/// All `false` (the default) is exactly [`prepare_pdb_receptor`]. Each family
+/// keeps its own admission, receipts and provenance token; fixed ions and
+/// `omit_incomplete_outside_box` compose through [`NativeReceptorOptions`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReceptorComposition {
+    /// Retain complete EDO/GOL groups
+    /// ([`prepare_pdb_receptor_retaining_solvent`] semantics).
+    pub solvent: bool,
+    /// Also admit a standard GOL missing exactly one hydroxyl hydrogen and
+    /// model it ([`prepare_pdb_receptor_retaining_solvent_modeling_gol_oh`]).
+    /// Implies `solvent`: EDO/GOL retention is on whether or not `solvent` is set.
+    pub model_gol_oh: bool,
+    /// Retain qualified PEG groups ([`prepare_pdb_receptor_retaining_peg`]).
+    /// Independent of `solvent`: EDO/GOL stay rejected unless requested.
+    pub peg: bool,
+    /// Retain standalone SO4 groups.
+    pub sulfate: bool,
+    /// Retain standalone DMS groups.
+    pub dms: bool,
+}
+
+impl ReceptorComposition {
+    fn label(self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.solvent || self.model_gol_oh {
+            parts.push("EDO/GOL");
+        }
+        if self.peg {
+            parts.push("PEG");
+        }
+        if self.sulfate {
+            parts.push("sulfate");
+        }
+        if self.dms {
+            parts.push("DMS");
+        }
+        (!parts.is_empty()).then(|| format!("{} retention", parts.join("+")))
+    }
+}
+
+/// Result of [`prepare_pdb_receptor_composed`]: the ordinary
+/// [`PreparedReceptor`] (unchanged shape) plus the typed receipts of the
+/// modelled GOL hydroxyl hydrogens and the retained PEG groups. Both are empty
+/// when the corresponding component is disabled or absent from the source.
+#[derive(Clone, Debug)]
+pub struct ComposedReceptor {
+    pub receptor: PreparedReceptor,
+    /// One entry per modelled hydroxyl hydrogen ([`ModeledGolOhReceptor`]).
+    pub modeled_gol_oh_hydrogens: Vec<ModeledSolventHydrogen>,
+    /// Retained PEG receipts ([`PegReceptor::retained_peg_groups`]).
+    pub retained_peg_groups: Vec<RetainedSolventGroup>,
+}
+
+/// One source parse and build for the PDB retention families selected by
+/// `composition`, with the Vina/Vinardo-only, no `--drop-hetero`, PDB-only
+/// constraints of those families whenever any component is enabled. Without
+/// the components a source does not contain, and with the corresponding flags
+/// off, the artifacts equal those of the dedicated entry points
+/// ([`prepare_pdb_receptor`], `..._retaining_solvent`, `..._modeling_gol_oh`,
+/// `..._retaining_sulfate`, `..._solvent_and_sulfate`, `..._retaining_dms`,
+/// `..._retaining_peg` with `solvent` set). The omission API does not compose.
+pub fn prepare_pdb_receptor_composed(
+    bytes: &[u8],
+    options: &NativeReceptorOptions,
+    composition: ReceptorComposition,
+) -> Result<ComposedReceptor, NativeReceptorError> {
+    check_fixed_ion_options(options)?;
+    if let Some(label) = composition.label() {
+        if options.hetero != HeteroPolicy::Reject {
+            return Err(NativeReceptorError::Policy(format!(
+                "{label} is incompatible with --drop-hetero"
+            )));
+        }
+        if !matches!(
+            options.profile,
+            NativeProfile::Vina | NativeProfile::Vinardo
+        ) {
+            return Err(NativeReceptorError::Policy(format!(
+                "{label} supports only the generic vina and vinardo scoring profiles"
+            )));
+        }
+    }
+    let solvent = if composition.model_gol_oh {
+        source::SolventMode::RetainModelGolOh
+    } else if composition.solvent {
+        source::SolventMode::Retain
+    } else {
+        source::SolventMode::Off
+    };
+    let graph = source::parse_and_build_pdb(
+        bytes,
+        options,
+        solvent,
+        composition.sulfate,
+        composition.dms,
+        composition.peg,
+        source::SourceLane::Export,
+    )?;
+    let typed = charges::assign_charges_and_types(graph, options.profile, options.hydrogen_policy)?;
+    let (molecule_id, prep_opts) = identity_and_options(&typed, "pdb", options, None);
+    let (receptor, modeled_gol_oh_hydrogens, retained_peg_groups) =
+        export::serialize_and_validate_all(
+            typed,
+            &molecule_id,
+            &prep_opts,
+            options.hydrogen_policy,
+        )?;
+    Ok(ComposedReceptor {
+        receptor,
+        modeled_gol_oh_hydrogens,
+        retained_peg_groups,
+    })
+}
+
 pub fn prepare_mmcif_receptor(
     bytes: &[u8],
     options: &NativeReceptorOptions,
