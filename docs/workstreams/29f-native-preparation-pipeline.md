@@ -277,6 +277,11 @@ paths; an owner may move that one line).
   shard. Manifest and shard files open `O_NOFOLLOW|O_NONBLOCK` with an
   inode check; the root, trailing-slash links and non-regular entries are refused.
   `verify` reads all shards and reproduces counts, byte offsets and the row-digest chain.
+  The ordered row walk yields individually validated rows; only `finish` after
+  the end-of-walk manifest check reports success. Unit tests show `finish`
+  failing for an unstarted walk and for one stopped after its last row, and an
+  in-memory manifest with a wrong chain yielding every row, then one terminal
+  error, then nothing, with `finish` failing and `verify` returning that error.
 - Verified in tests: mixed duplicate/blank/UTF-8/unsupported/CRLF/final-row
   input, row- and byte-cap shard tails, second-shard corruption (open and shard
   1 pass, shard 2 fails), no clobber, missing/truncated manifest, hard framing
@@ -286,6 +291,42 @@ paths; an owner may move that one line).
   `transferred_charge_e` passes `Library::open`, which does not decode row
   bodies, but fails loading that row (`inspect --row`) and `verify` as
   non-canonical, because re-encoding must reproduce the stored bytes.
+- Parallel preparation: `build --prepare-workers N` (1..=64, default 1 = the
+  unchanged serial loop; range checked before any output is created) runs
+  `classify`/`finalize` on N scoped CPU threads. Rows enter only through
+  `BoundedIntake<_, SmilesRow>` with one row per batch and a window of 2N rows
+  (128 KiB of byte credit each, covering the 64 KiB line cap); a row's credit is
+  returned only after the single coordinating thread has written it. That
+  thread alone writes shards, counts and the chain and takes results strictly by
+  source sequence (a `BTreeMap` reorder buffer, never arrival order), so the
+  reorder buffer and result channel hold at most 2N finalized entries. Seeds and
+  attempt ids derive from the run seed and row content only, so shards, manifest
+  and chain are byte-identical to the serial build. Accepted row failures
+  (rows stored with a rejection reason such as `unsupported_smiles`,
+  `embedding_failed`, `prepare_failed` or `entry_too_large`) are ordinary
+  terminal rows: the build succeeds and the manifest counts them. A worker
+  error is different: an `Err` from finalizing a row (for example a rejection
+  that still cannot be stored within `--shard-bytes`) aborts the build and
+  publishes nothing. Panic catching applies only to the parallel workers:
+  each `fd-prepare` thread turns a panic into that row's worker error so the
+  writer never waits on a missing position. The serial loop
+  (`--prepare-workers 1`) is unchanged and does not catch panics. In the
+  parallel path the first failing position in source order is reported,
+  dropping the job channel stops the other workers, and a source failure is
+  reported after all earlier rows, as in the serial loop. Memory
+  bound (by construction, not measured RSS): 2N intake rows plus at most 2N
+  encoded entries, each at most `--shard-bytes`, plus the current shard buffer;
+  embedding work per row stays bounded by the fixed 8 attempts. Tested on a
+  33-row mixed input (macrocycle retries, rejects, malformed bytes, CRLF, an
+  unterminated last row) across 7 shards with 2/3/8 workers: all files equal
+  the serial bytes and reopen-verify. Appending a long suffix to that input
+  extends its unterminated 33rd row past the 64 KiB line cap. With
+  workers the intake may read and reject that line before the 32 earlier rows
+  are written; by construction the source failure is returned only once every
+  submitted row has been written, and staging is removed after the abort. The
+  test observes the same exit status, stdout and stderr for 1 and 4 workers and
+  no output root or `.fd-stage-*` staging directory afterwards; it does not
+  observe how many shards were staged. No speedup was measured.
 - Not implemented: resume of a partial build, multi-process or sharded build
   integration, `screen` coupling, multi-member ensembles, profiles other than
   Vina, throughput measurement.
