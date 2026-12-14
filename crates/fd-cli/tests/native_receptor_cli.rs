@@ -1836,7 +1836,17 @@ fn model_gol_oh_and_retain_peg_compose_with_ions_and_stay_independent_and_closed
     for sub in ["prepare-receptor-native", "prepare-complex-native"] {
         let help = String::from_utf8_lossy(&bin(&[sub, "--help"]).stdout).into_owned();
         assert!(
-            help.contains("--model-gol-oh") && help.contains("--retain-peg"),
+            help.contains("--model-gol-oh")
+                && help.contains("--retain-peg")
+                && (sub != "prepare-receptor-native"
+                    || (help.contains("By default HETATM input fails closed.")
+                        && help.contains("--drop-hetero is a separate path that drops HETATM records and retains none.")
+                        && help.contains("The --retain-* switches and --model-gol-oh are independent opt-ins that may be combined with each other and with at most one --allow-fixed-* flag, but not with --drop-hetero.")
+                        && help.contains("With any retention or fixed-ion opt-in, a HETATM that no selected option admits still fails closed, and each selected class keeps its own requirements.")))
+                && !help.contains("Without --drop-hetero or a fixed-ion opt-in, any HETATM fails closed")
+                && !help.contains("still reject every other HETATM")
+                && !help.contains("every other HETATM still fails closed")
+                && !help.contains("or other HETATM fails closed"),
             "{sub}"
         );
     }
