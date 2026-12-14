@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::Arc;
 
 use arrow_array::{Array, BinaryArray, Float64Array, ListArray, RecordBatch, UInt64Array};
@@ -13,12 +13,8 @@ use parquet::file::properties::WriterProperties;
 mod scratch;
 use scratch::Scratch;
 
-fn invoke(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+mod support;
+use support::{assert_success, run as invoke};
 
 fn dock(root: &Path, size: &str, preview: &Path) -> Output {
     let fixture =
@@ -99,11 +95,7 @@ fn native_parquet_preserves_geometry_sources_ranks_and_rejects_corruption() {
     let root = &scratch.0;
     let preview = root.join("preview");
     let run = dock(root, "20,20,20", &preview);
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
+    assert_success(&run);
     let chunk = preview.join("chunks/000000");
     let poses = open(&chunk.join("poses.parquet"));
     assert!(preview_1_accepts_pose_metadata(poses.schema()));
@@ -179,11 +171,7 @@ fn native_parquet_preserves_geometry_sources_ranks_and_rejects_corruption() {
     assert!(String::from_utf8_lossy(&inspected.stdout).contains("fd-single-dock-parquet-preview-1"));
     assert!(!chunk.join("scientific.parquet").exists());
     let valid = invoke(&["validate-results", preview.to_str().unwrap()]);
-    assert!(
-        valid.status.success(),
-        "{}",
-        String::from_utf8_lossy(&valid.stderr)
-    );
+    assert_success(&valid);
     for (suffix, signature) in [
         ("pdbqt", "REMARK FERRUMDOCK POSE_ID="),
         ("sdf", "<FERRUMDOCK_POSE_ID>"),
@@ -201,11 +189,7 @@ fn native_parquet_preserves_geometry_sources_ranks_and_rejects_corruption() {
             ])
         };
         let out = export();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert_success(&out);
         let exported = fs::read_to_string(&dest).unwrap();
         assert!(exported.contains(signature));
         assert!(!exported.contains("REMARK VINA RESULT:"));
@@ -329,11 +313,7 @@ fn no_pose_task_has_schema_correct_empty_pose_file() {
         String::from_utf8_lossy(&run.stderr)
     );
     let result = invoke(&["inspect-results", preview.to_str().unwrap()]);
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    assert_success(&result);
     assert!(String::from_utf8_lossy(&result.stdout).contains("status = no_valid_pose"));
     let poses = open(&preview.join("chunks/000000/poses.parquet"));
     assert!(poses.schema().index_of("coordinates_xyz").is_ok());

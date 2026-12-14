@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use arrow_array::{Array, ArrayRef, ListArray, StringArray, StructArray, UInt64Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -13,12 +13,8 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 mod scratch;
 use scratch::Scratch;
 
-fn invoke(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+mod support;
+use support::{assert_success, run as invoke};
 
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/3ptb")
@@ -140,11 +136,7 @@ fn task_statuses(dataset: &Path) -> Vec<String> {
 
 fn validated_poses(dataset: &Path) -> usize {
     let out = invoke(&["validate-results", dataset.to_str().unwrap()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     String::from_utf8_lossy(&out.stdout)
         .trim()
         .strip_prefix("validated_poses = ")
@@ -158,11 +150,7 @@ fn canonical_cpu_dock_validates() {
     let s = Scratch::new("fd-ws28c-dock-v1");
     let dataset = s.0.join("dataset");
     let out = dock(&s.0, &dataset, &["--result-schema", "v1"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     assert!(schema_of(&dataset).contains("\"schema\":\"fd-result-v1\""));
     assert!(validated_poses(&dataset) >= 1);
     let inspect = invoke(&["inspect-results", dataset.to_str().unwrap()]);
@@ -182,11 +170,7 @@ fn canonical_rescore_records_search_and_direct_stages() {
         &dataset,
         &["--result-schema", "v1", "--refine-direct", "rescore"],
     );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     assert!(validated_poses(&dataset) >= 1);
     let stages = evaluation_stages(&dataset);
     assert!(!stages.is_empty());
@@ -213,11 +197,7 @@ fn preview_stays_the_default_and_explicit_preview_matches() {
         let s = Scratch::new(&format!("fd-ws28c-dock-{tag}"));
         let dataset = s.0.join("dataset");
         let out = dock(&s.0, &dataset, extra);
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert_success(&out);
         assert!(schema_of(&dataset).contains("fd-single-dock-parquet-preview-1"));
     }
 }
@@ -315,11 +295,7 @@ fn canonical_multiseed_publishes_one_terminal_task_per_seed_in_order() {
         &dataset,
         &["--result-schema", "v1", "--seeds", "7,3,11"],
     );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     // The legacy per-seed and pooled artifacts are unchanged and still written.
     assert!(s.0.join("legacy/multi_seed_manifest.json").is_file());
     assert!(s.0.join("legacy/seeds/seed_3/manifest.json").is_file());
@@ -381,11 +357,7 @@ fn canonical_multiseed_rescore_validates() {
             "rescore",
         ],
     );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     assert!(validated_poses(&dataset) >= 2);
     assert!(evaluation_stages(&dataset)
         .iter()
@@ -734,11 +706,7 @@ fn canonical_multiseed_accepted_overwrite_removes_stale_artifacts() {
         &dataset,
         &["--result-schema", "v1", "--seeds", "7,3", "--overwrite"],
     );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     // The parent pose file is a stale name that multi-seed does not rewrite.
     assert!(!stale[0].exists());
     assert_ne!(fs::read(&stale[1]).unwrap(), b"previous");

@@ -12,12 +12,8 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 mod scratch;
 use scratch::Scratch;
 
-fn bin(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+mod support;
+use support::{assert_success, run as bin};
 
 fn complex_file(id: &str, name: &str) -> String {
     format!(
@@ -112,11 +108,7 @@ fn cpu_screen_records_resolved_thread_budget_without_changing_task_identity() {
             .env("SLURM_CPUS_ON_NODE", "32")
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         let batch = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
         let task = fs::read_to_string(out_dir.join("tasks/a/manifest.json")).unwrap();
         for artifact in [&batch, &task] {
@@ -179,11 +171,7 @@ fn screen_legacy_preset_preserves_default_science_and_pose_artifacts() {
         (&preset_dir, &["--cpu-threads", "1", "--preset", "legacy@1"]),
     ] {
         let output = screen(&manifest, out_dir, options);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         assert_eq!(stdout_count(&output, "tasks_completed"), 1);
         assert_task_artifacts(out_dir, "sample");
 
@@ -271,11 +259,7 @@ fn screen_legacy_preset_respects_cli_and_task_overrides() {
         ]
         .concat(),
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     assert_eq!(stdout_count(&output, "tasks_completed"), 2);
     let report = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
     assert!(report.contains("\"optimizer\": \"opt01\""));
@@ -355,11 +339,7 @@ fn cpu_screen_builds_each_receptor_grid_once_and_isolates_task_outputs() {
         &out_dir,
         &[&FAST[..], &["--optimizer", "opt01"]].concat(),
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     assert_eq!(stdout_count(&output, "tasks_total"), 3);
     assert_eq!(stdout_count(&output, "tasks_completed"), 3);
     assert_eq!(stdout_count(&output, "grid_cache_misses"), 1);
@@ -569,11 +549,7 @@ fn cpu_screen_overwrite_never_leaves_stale_completion_artifacts() {
         ],
     );
     let output = screen(&first, &out_dir, &FAST);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     assert_task_artifacts(&out_dir, "t1");
     assert_task_artifacts(&out_dir, "t1_small");
 
@@ -618,11 +594,7 @@ fn cpu_screen_evicts_grids_cleanly_under_a_bounded_cache() {
         ]
         .concat(),
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     assert_eq!(stdout_count(&output, "tasks_completed"), 3);
     // One resident grid and one task in flight: every task rebuilds its grid.
     assert_eq!(stdout_count(&output, "grid_cache_misses"), 3);
@@ -837,11 +809,7 @@ fn cpu_screen_multi_complex_buckets_preserve_scientific_effort() {
     );
     let out_dir = dir.0.join("out");
     let output = screen(&manifest, &out_dir, &FAST);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let batch = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
     for bucket in ["le16_t0-2", "17-32_t3-7", "33-64_t8-15", "33-64_t16+"] {
         assert!(
@@ -1143,11 +1111,7 @@ fn live_two_device_screen_preserves_task_identity() {
         ]
         .concat(),
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     assert_eq!(stdout_count(&output, "tasks_completed"), 4);
     let batch = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
     assert!(batch.contains("\"device_ordinals\": [0, 1]"));
@@ -1176,11 +1140,7 @@ fn live_two_device_screen_preserves_task_identity() {
         ]
         .concat(),
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let batch = fs::read_to_string(dynamic.join("batch_manifest.json")).unwrap();
     assert!(batch.contains(r#""routing": "dynamic-work-queue""#));
     let rows = summary_rows(&dynamic);
@@ -1205,11 +1165,7 @@ fn live_two_device_screen_preserves_task_identity() {
             ]
             .concat(),
         );
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         for (row, id) in rows.iter().zip(["a", "b", "c", "d"]) {
             assert_eq!(row["task_id"], id);
             let task_dir = Path::new("tasks").join(id);
@@ -1254,11 +1210,7 @@ fn output_worker_drains_before_batch_publication() {
         ]
         .concat(),
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let batch = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
     assert!(batch.contains("\"output_worker\": true"));
     assert!(batch.contains("\"pipeline_drained\": true"));
@@ -1323,11 +1275,7 @@ fn cpu_manifest_reports_no_cuda_devices() {
     let manifest = write_manifest(&dir.0, &[task("a", "3ptb", "")]);
     let out = dir.0.join("out");
     let output = screen(&manifest, &out, &FAST);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let batch = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
     assert!(batch.contains("\"devices\": 0,"), "{batch}");
     assert!(batch.contains("\"device_ordinals\": [],"), "{batch}");
@@ -1460,11 +1408,7 @@ fn live_gpu_screen_four_complexes_resident_mc_with_cached_device_grids() {
             "0.5",
         ],
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     assert_eq!(stdout_count(&output, "tasks_completed"), 5);
     assert_eq!(stdout_count(&output, "grid_cache_misses"), 4);
     assert!(stdout_count(&output, "grid_cache_hits") >= 1);
@@ -1587,11 +1531,7 @@ fn screen_auto_budget_scales_per_ligand_in_manifest() {
             "0.5",
         ],
     );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     assert_eq!(stdout_count(&out, "tasks_completed"), 2);
 
     let m_3ptb = fs::read_to_string(out_dir.join("tasks/t_3ptb/manifest.json")).unwrap();
@@ -1703,11 +1643,7 @@ fn cpu_screen_records_search_strategy_and_symmetry_rmsd() {
         ]
         .concat(),
     );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("search_strategy = lga@1"));
     assert!(stdout.contains("rmsd_metric = symmetry"));
@@ -1733,11 +1669,7 @@ fn screen_refine_direct_applies_and_validates_flags() {
         ]
         .concat(),
     );
-    assert!(
-        refined.status.success(),
-        "{}",
-        String::from_utf8_lossy(&refined.stderr)
-    );
+    assert_success(&refined);
     let task_manifest = fs::read_to_string(out.join("tasks/a/manifest.json")).unwrap();
     assert!(task_manifest.contains("\"refine_direct\": \"rescore\""));
     assert!(task_manifest.contains("\"refine_top_k\": 2"));
@@ -1871,21 +1803,13 @@ fn live_gpu_screen_ragged_mc_matches_solo_thread_bfgs() {
             &solo,
             &[&common[..], &["--max-inflight", "1"]].concat(),
         );
-        assert!(
-            baseline.status.success(),
-            "{}",
-            String::from_utf8_lossy(&baseline.stderr)
-        );
+        assert_success(&baseline);
         let mixed = screen(
             &manifest,
             &batch,
             &[&common[..], &["--max-inflight", "2", "--ragged-mc"]].concat(),
         );
-        assert!(
-            mixed.status.success(),
-            "{}",
-            String::from_utf8_lossy(&mixed.stderr)
-        );
+        assert_success(&mixed);
         assert_eq!(stdout_count(&mixed, "grid_cache_misses"), 1);
         assert!(stdout_count(&mixed, "packed_launches") >= 2);
         assert_eq!(stdout_count(&mixed, "packed_tasks"), 2);
@@ -2312,11 +2236,7 @@ fn live_auto_mixed_screen_preserves_solo_identity_and_outputs() {
             &dir.0.join(width),
             &[&opts[..], &["--max-inflight", width]].concat(),
         );
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        assert_success(&result);
     }
     for id in ["rigid", "one_torsion"] {
         let relative = Path::new("tasks").join(id);
@@ -2415,11 +2335,7 @@ fn live_population_diversity_matches_host_for_both_strategies() {
             (&device, [&common[..], &["--device-diversity"]].concat()),
         ] {
             let output = screen(&manifest, out, &flags);
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert_success(&output);
         }
         let actual = summary_rows(&device);
         let expected = summary_rows(&reference);
@@ -2702,11 +2618,7 @@ fn canonical_coordinates(dataset: &Path) -> Vec<Vec<f64>> {
 
 fn validated_poses(dataset: &Path) -> usize {
     let out = bin(&["validate-results", dataset.to_str().unwrap()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     String::from_utf8_lossy(&out.stdout)
         .trim()
         .strip_prefix("validated_poses = ")

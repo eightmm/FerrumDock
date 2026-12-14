@@ -1,24 +1,16 @@
-use std::process::{Command, Output};
+use std::process::Output;
 
 #[path = "../../test-support/scratch.rs"]
 mod scratch;
 use scratch::Scratch;
 
-fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+mod support;
+use support::{assert_success, run};
 
 #[test]
 fn default_demo_converges_and_identifies_its_scope() {
     let output = run(&["demo"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("Synthetic CPU quadratic"));
     let norm: f64 = text
@@ -290,11 +282,7 @@ fn atom_record_inspection_preserves_type_distinctions_without_claiming_import() 
         "/../../examples/atom-records.pdbqt"
     );
     let output = run(&["inspect-pdbqt", fixture]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("atom_records = 4"));
     assert!(text.contains("raw_ad_type.Cl = 1"));
@@ -517,11 +505,7 @@ fn score(ligand: &str, extra: &[&str]) -> Output {
 }
 
 fn check_report(output: Output, mode: &str) -> String {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains(&format!("evaluation_mode = {mode}\n")));
     assert!(text.contains("reporting_mode = ScoreOnly\n"));
@@ -825,11 +809,7 @@ fn inspect_input_selects_models_and_chains_explicitly() {
     assert!(text.contains("status = policy-not-satisfied"));
     assert!(text.contains("issues[0].choice = Chains"));
     let output = run(&["inspect-input", &path, "--model", "2", "--chains", "A"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("retained.atoms = 1"));
     assert!(text.contains("retained.atoms_removed = 1"));
@@ -1037,11 +1017,7 @@ fn inspect_input_reads_sdf_v3000_mmcif_and_xyz() {
     let dir = &scratch.0;
     let sdf = write(dir, "eth.sdf", V3000_ETHANOL);
     let output = run(&["inspect-input", &sdf]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(field_text(&text, "format"), "sdf-v3000");
     assert_eq!(field_text(&text, "parse_support"), "raw-record-reader");
@@ -1062,11 +1038,7 @@ fn inspect_input_reads_sdf_v3000_mmcif_and_xyz() {
 
     let cif = write(dir, "x.cif", MMCIF_MINIMAL);
     let output = run(&["inspect-input", &cif, "--format", "mmcif", "--model", "1"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(field_text(&text, "format"), "mmcif");
     assert_eq!(field_text(&text, "input.atom_records"), "2");
@@ -1086,11 +1058,7 @@ fn inspect_input_reads_sdf_v3000_mmcif_and_xyz() {
         &MMCIF_MINIMAL.replacen("data_", "DATA_", 1),
     );
     let output = run(&["inspect-input", &upper, "--model", "1"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(field_text(&text, "format"), "mmcif");
     assert_eq!(
@@ -1102,11 +1070,7 @@ fn inspect_input_reads_sdf_v3000_mmcif_and_xyz() {
 
     let xyz = write(dir, "water.xyz", XYZ_WATER);
     let output = run(&["inspect-input", &xyz, "--format", "xyz"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(field_text(&text, "format"), "xyz");
     assert_eq!(field_text(&text, "input.atom_count"), "3");
@@ -1145,11 +1109,7 @@ fn score_pair_ad4_reports_terms_gradient_and_rejects_vina_options() {
         "--charge-b",
         "-0.4",
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     let sum = ["vdw", "hbond", "elec", "desolv"]
         .iter()
@@ -1350,11 +1310,7 @@ mod external {
             "--out-dir",
             out_dir.to_str().unwrap(),
         ]);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         assert!(out_dir.join("molecule.fdmol").is_file());
         assert!(out_dir.join("sub/rigid_ligand.pdbqt").is_file());
         let names = |folder: std::path::PathBuf| {
@@ -1410,11 +1366,7 @@ mod external {
             run(&args)
         };
         let output = base(&out_dir, &good, &[]);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         let text = String::from_utf8(output.stdout).unwrap();
         assert_eq!(field_text(&text, "cache_key").len(), 64);
         assert_eq!(field_text(&text, "adapter_version"), "mock-1");
@@ -1465,11 +1417,7 @@ mod external {
         // Nested nonexistent --out-dir is created; a symlinked ancestor is refused.
         let nested = dir.join("a").join("b").join("c");
         let output = base(&nested, &good, &[]);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         assert!(nested.join("molecule.fdmol").is_file());
         assert_eq!(
             std::fs::read_dir(&nested).unwrap().count(),
@@ -1863,11 +1811,7 @@ fn score_complex_ad4_direct_and_grid_on_3ptb() {
         "--mode",
         "direct",
     ]);
-    assert!(
-        direct_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&direct_out.stderr)
-    );
+    assert_success(&direct_out);
     let direct_text = String::from_utf8(direct_out.stdout).unwrap();
     assert!(direct_text.contains("scoring = ad4\n"));
     assert!(direct_text.contains("evaluation_mode = direct\n"));
@@ -2159,11 +2103,7 @@ fn score_imported_autogrid_channels_from_a_prefix() {
         map(kind, value, header);
     }
     let okay = run(&args);
-    assert!(
-        okay.status.success(),
-        "{}",
-        String::from_utf8_lossy(&okay.stderr)
-    );
+    assert_success(&okay);
     let text = String::from_utf8(okay.stdout).unwrap();
     assert!(text.contains("evaluation_mode = imported-autogrid4"));
     for channel in ["C", "OA", "HD", "e", "d"] {
