@@ -205,6 +205,91 @@ class TestPairedReceipts(Base):
         self.assertIsNone(arm["effort"]["cap_enforced"])
         self.assertEqual(arm["per_arm_summary"]["n_planned"], 8)
 
+    def test_observed_failed_work_counts_and_unavailable_is_not_zero(self):
+        def failed_row(tid, seed, manifest, **kw):
+            path = self.root / "engine_manifest.json"
+            path.unlink(missing_ok=True)
+            if manifest is not None:
+                path.write_text(manifest)
+            return rec(tid, seed, status="dock_failed", exit_code=1,
+                       failure_reason="nonzero exit or missing poses.pdbqt",
+                       symmetry_status=CMP.MEASURED_SYMMETRY_METHOD,
+                       **CMP.RUN._failure_receipt(path, 1), **kw)
+
+        def work(evals, search_ms=60000):
+            return json.dumps({
+                "schema_version": "fd-dock-run-v1", "status": "no_valid_pose", "exit_code": 1,
+                "configuration": {"search_execution": "host-mc"}, "timing_ms": {"search_ms": search_ms},
+                "effort": {"total_evaluations": evals, "energy_only_evaluations": 0},
+            })
+
+        def arm(name, failed, evals=100):
+            def fn(recs):
+                for i, r in enumerate(recs):
+                    key = (r["target_id"], r["seed"])
+                    if key in failed:
+                        recs[i] = failed_row(*key, failed[key], wall=90.0)
+                    else:
+                        r.update(wall_seconds=10.0 + i, search_seconds=float(i), total_evaluations=evals)
+            return self.mutate(name, fn, hits={(t, s) for t, _, _ in TARGETS for s in SEEDS})
+
+        keys = [(t, s) for t, _, _ in TARGETS for s in SEEDS]
+        a = self.env.receipt("a", set(keys))
+
+        # One valid receipt: a miss in every planned denominator, but its work is observed.
+        path = arm("valid", {keys[0]: work(100)})
+        with lzma.open(path.parent / "runs.jsonl.xz", "rt") as fh:
+            row = json.loads(fh.readline())
+        self.assertEqual((row["engine_receipt"], row["engine_status"], row["engine_inconsistency"]),
+                         ("valid", "no_valid_pose", []))
+        out = self.env.cmp(a, path)
+        b = out["arms"]["b"]
+        self.assertEqual(out["cohort"]["n_rows_per_arm"], 8)
+        self.assertEqual(b["status_counts"], {"completed": 7, "dock_failed": 1})
+        self.assertEqual(out["seed_level_top1_joint_discordance"]["a_only"], 1)
+        summary = b["per_arm_summary"]
+        self.assertEqual((summary["top1_joint"]["hits"], summary["top1_joint"]["planned"]), (7, 8))
+        self.assertEqual(out["endpoints"]["top1_joint"]["mean_rate_b_pct"], 87.5)
+        self.assertEqual((b["effort"]["rows_with_evaluations"], b["effort"]["raw_evaluations_sum_known"]), (8, 800))
+        match = out["pairing"]["work_match"]
+        self.assertEqual((match["status"], match["rows_both_known"], match["rows_equal"]), ("observed_equal", 8, 8))
+        self.assertIsNone(match["cap_enforced"])
+        self.assertIsNone(b["effort"]["cap_enforced"])
+        self.assertEqual(out["pairing"]["work_cap"]["status"], "unavailable")
+        self.assertEqual(out["pairing"]["arm_identity"]["status"], "unavailable")
+        # search_seconds 1..7 for completed rows plus the failed row's 60 s
+        self.assertEqual(b["time"]["search_median_s"], 4.5)
+        self.assertEqual((summary["search_median_s"], summary["search_timed"]), (4.0, 7))
+        # walls 11..17 plus the failed row's 90 s: both populations include it
+        self.assertEqual((b["time"]["rows_with_wall"], b["time"]["wall_median_s"], summary["wall_median_s"]),
+                         (8, 14.5, 14.5))
+
+        out = self.env.cmp(a, arm("differs", {keys[0]: work(101)}))
+        self.assertEqual(out["pairing"]["work_match"]["status"], "observed_different")
+
+        # Absent and invalid receipts: 7/7 known pairs agree, which is still not agreement.
+        for name, manifest, receipt in (("absent", None, "absent"), ("invalid", "{", "invalid")):
+            path = arm(name, {keys[0]: manifest})
+            with lzma.open(path.parent / "runs.jsonl.xz", "rt") as fh:
+                self.assertEqual(json.loads(fh.readline())["engine_receipt"], receipt)
+            out = self.env.cmp(a, path)
+            b = out["arms"]["b"]
+            match = out["pairing"]["work_match"]
+            self.assertEqual((match["status"], match["rows_both_known"], match["rows_equal"]), ("unknown", 7, 7), name)
+            self.assertEqual((b["effort"]["rows_with_evaluations"], b["effort"]["rows_effort_unknown"],
+                              b["effort"]["raw_evaluations_sum_known"]), (7, 1, 700), name)
+            self.assertEqual(b["time"]["search_median_s"], 4.0, name)  # None is not a 0 s measurement
+            self.assertEqual((b["time"]["wall_median_s"], b["per_arm_summary"]["wall_median_s"]), (14.5, 14.5), name)
+            self.assertEqual(b["per_arm_summary"]["top1_joint"]["planned"], 8, name)
+
+        # A reported zero is a known value; it never matches an unavailable one.
+        zero = arm("zero", {keys[0]: work(0)}, evals=0)
+        gone = arm("gone", {keys[0]: None}, evals=0)
+        out = self.env.cmp(zero, gone)
+        self.assertEqual(out["arms"]["a"]["effort"]["rows_with_evaluations"], 8)
+        match = out["pairing"]["work_match"]
+        self.assertEqual((match["status"], match["rows_both_known"], match["rows_equal"]), ("unknown", 7, 7))
+
     def test_no_winner_and_labels_are_claimed_only(self):
         a = self.env.receipt("a", {(T1, 42)})
         b = self.env.receipt("b", over={"algorithm_label": "fancy"})
@@ -351,7 +436,7 @@ class TestModernRunnerContract(Base):
         pair = out["pairing"]
         self.assertTrue(pair["observational"])
         self.assertFalse(pair["legacy_receipt_present"])
-        self.assertEqual(pair["work_match"]["status"], "unknown")  # non-completed rows have no evaluations
+        self.assertEqual(pair["work_match"]["status"], "unknown")  # this fixture's input_failed/prep_failed rows have no evaluations
         self.assertEqual(pair["prepared_artifacts"]["status"], "observed_equal_partial")
         self.assertEqual(pair["input_artifacts"]["rows_both_available"], 4)
         self.assertEqual(pair["work_cap"]["status"], "unavailable")

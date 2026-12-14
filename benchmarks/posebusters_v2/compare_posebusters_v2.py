@@ -25,6 +25,16 @@ and are reported as such. The pairing is observational; no winner is declared. T
 legitimately different runs may share endpoint metrics; only an exact content replay is
 refused.
 
+``arms.*.time.search_median_s`` is the median over every reported ``search_seconds``,
+including failed rows with a valid work receipt; the separate runner summary
+(``arms.*.per_arm_summary.search_median_s``) uses completed rows only. Wall timing
+(``wall_median_s``, ``wall_p90_s``) covers every row reporting ``wall_seconds``, failed
+rows included, in both. ``work_match`` compares, per target x seed row of any status,
+``total_evaluations``, else ``joint_evaluations + energy_only_evaluations``, else
+historical ``evaluations``. A row with none of these is unknown, never zero, and either
+``observed_*`` status needs a value for every row in both arms. Such a status neither
+validates a work cap nor certifies the process.
+
 Historical #209 summaries lack ``records_sha256``; they are accepted only with
 ``allow_historical=True`` and are flagged ``legacy`` / ``records_sha256_verified: false``.
 """
