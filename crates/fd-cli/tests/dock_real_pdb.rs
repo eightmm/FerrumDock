@@ -22,12 +22,8 @@ use json_min::{into_object, take, take_number, Parser, Value};
 mod scratch;
 use scratch::Scratch;
 
-fn bin(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+mod support;
+use support::{assert_success, run as bin};
 
 fn complex_file(id: &str, name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -540,11 +536,7 @@ fn live_gpu_dock_3ptb_rust_kernels_reports_rust_bundled_provenance() {
             "cuda",
         ],
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     verify_complex_outputs(
         &dir,
         "3ptb",
@@ -641,11 +633,7 @@ fn live_gpu_dock_3ptb_resident_mc_produces_feasible_poses() {
             "--resident-mc",
         ],
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     verify_complex_outputs(
         &dir,
         "3ptb",
@@ -686,11 +674,7 @@ fn live_gpu_dock_3ptb_resident_mc_produces_feasible_poses() {
             "--resident-mc",
         ],
     );
-    assert!(
-        single.status.success(),
-        "{}",
-        String::from_utf8_lossy(&single.stderr)
-    );
+    assert_success(&single);
     let single_rows = tsv_rows(&dir_single);
     assert!(
         single_rows.len() > 1,
@@ -1287,11 +1271,7 @@ fn dock_3ptb_prefilters_diverse_top_k_before_direct_refinement() {
         (&minimize, Some(("minimize", "3"))),
     ] {
         let output = run(dir, selection);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
     }
 
     let grid_rows = tsv_rows(&grid);
@@ -1400,11 +1380,7 @@ fn grid_spacing_converges_to_direct_3ptb_crystal_pose() {
         let mut args = vec!["--scoring", "vinardo", "--size", "10,5,5"];
         args.extend_from_slice(extra);
         let output = run_complex("3ptb", "score-complex", &args);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         String::from_utf8(output.stdout).unwrap()
     };
     let objective = |stdout: &str| {
@@ -1879,11 +1855,7 @@ fn dock_3ptb_auto_budget_resolves_dof_scaled_effort() {
         "--spacing",
         "0.5",
     ]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("budget_policy = dof-scaled-v1"), "{stdout}");
     assert!(stdout.contains("mc_steps = 45"), "{stdout}");
@@ -2303,11 +2275,7 @@ fn multi_seed_manifest_pools_a_diverse_ensemble_and_keeps_per_seed_runs() {
             "cpu",
         ],
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = fs::read_to_string(out.join("multi_seed_manifest.json")).unwrap();
     // Existing fields are untouched.
     for key in ["\"runs\": [", "\"seeds_total\": 3", "\"best_seed\":"] {
@@ -2388,11 +2356,7 @@ fn search_evaluation_budget_cpu_mc_is_opt_in_counted_and_identified() {
 
     let (_dir_owner, _, output, manifest) =
         run_3ptb_search_budget("seb-low", "4", &["--search-evaluation-budget", "1000"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     assert!(manifest.contains("\"search_evaluation_budget\": 1000"));
     assert!(!manifest.contains(LEGACY_3PTB_RUN_ID));
     assert!(String::from_utf8_lossy(&output.stdout).contains("search_evaluation_budget = 1000"));
@@ -2405,11 +2369,7 @@ fn search_evaluation_budget_cpu_mc_is_opt_in_counted_and_identified() {
     // One evaluation per chain: exact work equals the budget and truncation is recorded.
     let (_tiny_owner, tiny_dir, tiny, tiny_manifest) =
         run_3ptb_search_budget("seb-tiny", "4", &["--search-evaluation-budget", "4"]);
-    assert!(
-        tiny.status.success(),
-        "{}",
-        String::from_utf8_lossy(&tiny.stderr)
-    );
+    assert_success(&tiny);
     assert_eq!(manifest_effort(&tiny_manifest, "total_evaluations"), 4);
     assert!(tiny_manifest.contains("\"diagnostics\": \"search evaluation budget exhausted\""));
     assert_eq!(manifest_effort(&tiny_manifest, "chains_completed"), 4);
@@ -2432,11 +2392,7 @@ fn search_evaluation_budget_cpu_mc_is_opt_in_counted_and_identified() {
             "rescore",
         ],
     );
-    assert!(
-        refine.status.success(),
-        "{}",
-        String::from_utf8_lossy(&refine.stderr)
-    );
+    assert_success(&refine);
     assert!(manifest_effort(&refine_manifest, "total_evaluations") <= 40);
     assert!(manifest_effort(&refine_manifest, "direct_refine_evaluations") > 0);
 }
