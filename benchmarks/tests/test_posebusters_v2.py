@@ -611,14 +611,19 @@ class TestPoseBustersSources(unittest.TestCase):
             missing = {"target_id": "0003_CCC", "prep_status": "missing_source"}
             args = self._prepared_args(tmp, [good, corrupt, missing], list(range(1, 7)))
             args.exhaustiveness, args.mc_steps, args.local_evals = 8, 30, 128
-            attempts = []
+            attempts = {}
+            evaluated = []
+            # The seed-like parent name checks that only the issued attempt identity selects seed 6.
+            scratch = Path(tmp) / "s6_scratch"
+            scratch.mkdir()
             payload = self._dock_run_payload(cuda=False)
 
             def fake_run(cmd, **kwargs):
-                self.assertTrue(all(not p.exists() for p in attempts))
+                self.assertTrue(all(not p.exists() for p in attempts.values()))
                 run_dir = Path(cmd[cmd.index("--out-dir") + 1])
-                attempts.append(run_dir.parent)
                 seed = int(cmd[cmd.index("--seed") + 1])
+                self.assertTrue(run_dir.parent.name.startswith(f"0001_AAA_s{seed}_"))
+                attempts[seed] = run_dir.parent
                 self.assertEqual([cmd[cmd.index(flag) + 1] for flag in
                                   ("--exhaustiveness", "--mc-steps", "--local-evals")], ["8", "30", "128"])
                 if seed == 2:
@@ -631,7 +636,9 @@ class TestPoseBustersSources(unittest.TestCase):
                 return mock.Mock(returncode=1 if seed == 3 else 0)
 
             def evaluate(poses, *args, **kwargs):
-                if "s6_" in str(poses):
+                seed = next(s for s, attempt in attempts.items() if attempt == poses.parents[1])
+                evaluated.append(seed)
+                if seed == 6:
                     raise ValueError(str(Path(tmp) / "private-evaluation-input"))
                 return {"top1_direct_rmsd": 1.0, "top1_sym_rmsd": 1.0, "top9_sym_rmsd": 1.0,
                         "symmetry_method": RUN.MEASURED_SYMMETRY_METHOD}
@@ -640,7 +647,8 @@ class TestPoseBustersSources(unittest.TestCase):
                     mock.patch.object(RUN.rep, "rdkit_symmetry_permutations",
                                       return_value=([(0,)], RUN.MEASURED_SYMMETRY_METHOD)), \
                     mock.patch.object(RUN, "_evaluate_run_result", evaluate), \
-                    mock.patch.object(RUN.subprocess, "run", fake_run):
+                    mock.patch.object(RUN.subprocess, "run", fake_run), \
+                    mock.patch.object(RUN.tempfile, "tempdir", str(scratch)):
                 summary = RUN.run_benchmark(args)
             with RUN.lzma.open(args.out_dir / "runs.jsonl.xz", "rt") as stream:
                 rows = [json.loads(line) for line in stream]
@@ -657,7 +665,10 @@ class TestPoseBustersSources(unittest.TestCase):
             self.assertEqual(summary["aggregates"]["prepared_only"]["n_planned"], 12)
             self.assertEqual(summary["aggregates"]["overall"]["top1_sym_le_2"]["planned"], 18)
             self.assertNotIn(tmp, json.dumps(rows) + json.dumps(summary))
-            self.assertTrue(all(not p.exists() for p in attempts))
+            self.assertEqual(list(attempts), list(range(1, 7)))
+            self.assertEqual(evaluated, [1, 6])
+            self.assertTrue(all(scratch in p.parents for p in attempts.values()))
+            self.assertTrue(all(not p.exists() for p in attempts.values()))
 
     # Payloads transcribed from the Rust serializers at the base revision:
     # fd-dock-run-v1 from crates/fd-cli/src/manifest.rs (configuration/effort/timing_ms/cuda_execution blocks),
@@ -784,6 +795,98 @@ class TestPoseBustersSources(unittest.TestCase):
             unknown = [v for k, v in r.items() if k not in ("engine_receipt", "engine_inconsistency")]
             self.assertEqual(unknown, [None] * len(unknown), name)
             self.assertEqual(r["engine_inconsistency"], [], name)
+
+    DEEP_JSON = "[" * 100_000 + "]" * 100_000
+
+    def _assert_invalid_receipt(self, r):
+        self.assertEqual((r["engine_receipt"], r["engine_inconsistency"]), ("invalid", []))
+        unknown = [v for k, v in r.items() if k not in ("engine_receipt", "engine_inconsistency")]
+        self.assertEqual(unknown, [None] * len(unknown))
+
+    def test_failure_receipt_invalid_limits_unrepresentable_manifest(self):
+        huge = int("9" * 400)
+        ad4 = json.loads(self._ad4_payload(cuda=False))
+        ad4["timing_ms"]["search"] = huge
+        # A decoder may refuse this depth or decode it as an array; inject each legal outcome
+        # at the parser boundary, then also run the real decoder below.
+        refused = mock.Mock(side_effect=RecursionError("injected"))
+        with self.assertRaises(RecursionError):
+            with mock.patch.object(RUN.json, "loads", refused):
+                RUN._manifest_doc(self.DEEP_JSON.encode())
+        array = mock.Mock(return_value=[[]])
+        with mock.patch.object(RUN.json, "loads", array), \
+                self.assertRaisesRegex(ValueError, "not a JSON object"):
+            RUN._manifest_doc(self.DEEP_JSON.encode())
+        for decoder in (refused, array):
+            with mock.patch.object(RUN.json, "loads", decoder):
+                self._assert_invalid_receipt(self._receipt(self.DEEP_JSON))
+            self.assertEqual(decoder.call_args_list, [mock.call(self.DEEP_JSON)] * 2)
+        for name, text in (("dock_run_timing", self._nvp_payload(timing_ms={"search_ms": huge})),
+                           ("ad4_timing", json.dumps(ad4)),
+                           ("deep_nesting", self.DEEP_JSON)):
+            with self.subTest(name):
+                self._assert_invalid_receipt(self._receipt(text))
+
+    def test_failure_receipt_invalid_limits_stat_error(self):
+        with mock.patch.object(Path, "is_file", side_effect=PermissionError("denied")):
+            self._assert_invalid_receipt(RUN._failure_receipt(Path("manifest.json"), 1))
+
+    def test_failure_receipt_invalid_limits_unexpected_errors_propagate(self):
+        for exc in (RuntimeError, KeyboardInterrupt):
+            for method in ("is_file", "read_bytes"):
+                with self.subTest(exc=exc.__name__, method=method), \
+                        mock.patch.object(Path, "is_file", return_value=True), \
+                        mock.patch.object(Path, method, side_effect=exc), self.assertRaises(exc):
+                    RUN._failure_receipt(Path("manifest.json"), 1)
+
+    def test_failure_receipt_invalid_limits_keep_rows_and_denominator(self):
+        secret = "MOLECULE-DEPENDENT-OUTPUT"
+        with tempfile.TemporaryDirectory() as tmp:
+            manifests = {"0001_BIG": self._nvp_payload(timing_ms={"search_ms": int("9" * 400)}),
+                         "0002_DEEP": self.DEEP_JSON, "0003_STAT": self._nvp_payload(),
+                         "0004_NON": None}
+            targets = [self._prepared_target(tmp, tid) for tid in manifests]
+            args = self._prepared_args(tmp, targets, [1])
+            real_is_file = Path.is_file
+
+            def fake_run(cmd, **kwargs):
+                run_dir = Path(cmd[cmd.index("--out-dir") + 1])
+                text = manifests[Path(cmd[cmd.index("--receptor") + 1]).parent.name]
+                run_dir.mkdir()
+                if text is not None:
+                    (run_dir / "manifest.json").write_text(text)
+                return mock.Mock(returncode=1, stdout=secret, stderr=secret)
+
+            def is_file(path):
+                if (path.name, path.parent.name) == ("manifest.json", "dock") \
+                        and path.parent.parent.name.startswith("0003_STAT_"):
+                    raise PermissionError(secret)
+                return real_is_file(path)
+
+            with mock.patch.object(RUN, "_load_target_geometry", self._fake_geometry), \
+                    mock.patch.object(RUN.rep, "rdkit_symmetry_permutations",
+                                      return_value=([(0,)], RUN.MEASURED_SYMMETRY_METHOD)), \
+                    mock.patch.object(Path, "is_file", is_file), \
+                    mock.patch.object(RUN.subprocess, "run", fake_run):
+                summary = RUN.run_benchmark(args)
+            with RUN.lzma.open(args.out_dir / "runs.jsonl.xz", "rt") as stream:
+                rows = {r["target_id"]: r for r in map(json.loads, stream)}
+        self.assertEqual({t: (r["status"], r["engine_receipt"]) for t, r in rows.items()},
+                         {t: ("dock_failed", "absent" if t == "0004_NON" else "invalid") for t in manifests})
+        for r in rows.values():
+            self.assertIsNone(r["total_evaluations"])
+            self.assertIsNone(r["search_seconds"])
+        self.assertNotIn(secret, json.dumps(rows))
+        overall = summary["aggregates"]["overall"]
+        self.assertEqual((overall["n_planned"], overall["n_completed"], overall["n_failed"]), (4, 0, 4))
+
+    def test_failure_receipt_keeps_ad4_work_on_nonzero_exit(self):
+        r = self._receipt(self._ad4_payload(cuda=False), 1)
+        self.assertEqual((r["engine_receipt"], r["engine_status"], r["engine_exit_code"]),
+                         ("valid", "completed", None))
+        self.assertEqual((r["total_evaluations"], r["joint_evaluations"], r["energy_only_evaluations"]),
+                         (None, 321, 17))
+        self.assertEqual(r["engine_inconsistency"], ["completed_manifest_on_failed_row"])
 
     def test_failure_receipt_uses_one_byte_snapshot(self):
         first, second = self._nvp_payload(), self._nvp_payload(status="completed", exit_code=0)

@@ -627,14 +627,15 @@ _UNAVAILABLE_METRICS = {
 def _failure_receipt(manifest_path: Path, returncode: int) -> dict:
     """Engine status, digest and stored work for a failed dock row; unavailable (None) is never zero.
 
-    Never raises and keeps no subprocess output. The row status stays the caller's `dock_failed`.
+    Expected manifest faults (unreadable, malformed, unrepresentable) do not raise; no subprocess output
+    is kept. The row status stays the caller's `dock_failed`.
     Digest, parse and metrics all derive from one read of the manifest bytes.
     """
     unavailable = {"engine_receipt": "absent", "engine_status": None, "engine_exit_code": None,
                    "run_manifest_sha256": None, "engine_inconsistency": [], **_UNAVAILABLE_METRICS}
-    if not manifest_path.is_file():
-        return unavailable
     try:
+        if not manifest_path.is_file():
+            return unavailable
         data = manifest_path.read_bytes()
         digest = hashlib.sha256(data).hexdigest()
         doc = _manifest_doc(data)
@@ -646,7 +647,8 @@ def _failure_receipt(manifest_path: Path, returncode: int) -> dict:
             raise ValueError("engine manifest exit_code is not an integer")
         if metrics["engine_schema"] != DOCK_RUN_SCHEMA:
             code = None  # fd-ad4-dock-v1 declares no exit code
-    except (OSError, ValueError):  # JSON and UTF-8 decode errors are ValueErrors
+    # ValueError covers JSON/UTF-8 decode; deep nesting recurses and a huge integer overflows float().
+    except (OSError, ValueError, OverflowError, RecursionError):
         return {**unavailable, "engine_receipt": "invalid"}
     problems = []
     if code is not None and _ENGINE_EXIT_BY_STATUS[status] != code:

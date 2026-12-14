@@ -1854,6 +1854,9 @@ pub struct PoseGeometryReport {
 
 /// Validate pose coordinates, quaternion normalization, bond lengths, steric
 /// collapse, and optional search-box feasibility `(center, size)`.
+/// A supplied reference must have the same atom count and finite coordinates,
+/// even when no bonds are supplied. Non-finite derived distances or box bounds
+/// are input errors rather than successful geometry reports.
 pub fn validate_pose_geometry(
     pose: Option<&Pose>,
     coords: &[Vec3],
@@ -1864,6 +1867,17 @@ pub fn validate_pose_geometry(
 ) -> Result<PoseGeometryReport, RmsdError> {
     if coords.is_empty() {
         return Err(RmsdError::EmptyCoordinates);
+    }
+    if let Some(reference) = reference_coords {
+        if reference.len() != coords.len() {
+            return Err(RmsdError::LengthMismatch {
+                expected: coords.len(),
+                actual: reference.len(),
+            });
+        }
+        if !reference.iter().all(|pos| pos.is_finite()) {
+            return Err(RmsdError::NonFiniteCoordinates);
+        }
     }
     if !config.bond_length_tolerance.is_finite() || config.bond_length_tolerance < 0.0 {
         return Err(RmsdError::InvalidInput(
@@ -1918,19 +1932,14 @@ pub fn validate_pose_geometry(
         let pair = (a.min(b), a.max(b));
         bonded.insert(pair);
         if let Some(ref_coords) = reference_coords {
-            if ref_coords.len() != coords.len() {
-                return Err(RmsdError::LengthMismatch {
-                    expected: coords.len(),
-                    actual: ref_coords.len(),
-                });
-            }
-            if coords[a].is_finite()
-                && coords[b].is_finite()
-                && ref_coords[a].is_finite()
-                && ref_coords[b].is_finite()
-            {
+            if coords[a].is_finite() && coords[b].is_finite() {
                 let actual = (coords[a] - coords[b]).norm();
                 let reference = (ref_coords[a] - ref_coords[b]).norm();
+                if !actual.is_finite() || !reference.is_finite() {
+                    return Err(RmsdError::InvalidInput(
+                        "non-finite bond distance in pose geometry",
+                    ));
+                }
                 let dev = (actual - reference).abs();
                 max_bond_deviation = Some(max_bond_deviation.map_or(dev, |prev| prev.max(dev)));
                 if dev > config.bond_length_tolerance {
@@ -1951,6 +1960,11 @@ pub fn validate_pose_geometry(
         for i in 0..coords.len() {
             for j in i + 1..coords.len() {
                 let d = (coords[i] - coords[j]).norm();
+                if !d.is_finite() {
+                    return Err(RmsdError::InvalidInput(
+                        "non-finite atom-pair distance in pose geometry",
+                    ));
+                }
                 min_dist = Some(min_dist.map_or(d, |prev| prev.min(d)));
                 if !bonded.contains(&(i, j)) {
                     if let Some(min_allowed) = config.min_interatomic_distance {
@@ -1982,6 +1996,9 @@ pub fn validate_pose_geometry(
         }
         let min_c = center - size * 0.5;
         let max_c = center + size * 0.5;
+        if !min_c.is_finite() || !max_c.is_finite() {
+            return Err(RmsdError::InvalidInput("search box bounds must be finite"));
+        }
         for &x in coords {
             if !x.is_finite() {
                 max_box_violation = f64::INFINITY;
@@ -1993,6 +2010,11 @@ pub fn validate_pose_geometry(
                 x.z.max(min_c.z).min(max_c.z),
             );
             let violation = (x - clamped).norm();
+            if !violation.is_finite() {
+                return Err(RmsdError::InvalidInput(
+                    "non-finite search box violation in pose geometry",
+                ));
+            }
             if violation > max_box_violation {
                 max_box_violation = violation;
             }
@@ -2247,6 +2269,107 @@ mod tests {
         assert_eq!(
             shortlist.iter().map(|p| p.id).collect::<Vec<_>>(),
             vec![1, 2, 4]
+        );
+    }
+
+    #[test]
+    fn geometry_validation_rejects_bad_reference_even_without_bonds() {
+        let coords = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.5, 0.0, 0.0)];
+        let config = GeometryCheckConfig::default();
+        assert_eq!(
+            validate_pose_geometry(None, &coords, Some(&coords[..1]), &[], None, &config),
+            Err(RmsdError::LengthMismatch {
+                expected: 2,
+                actual: 1,
+            })
+        );
+        let bad_reference = [coords[0], Vec3::new(f64::NAN, 0.0, 0.0)];
+        for bonds in [&[][..], &[(0, 1)][..]] {
+            assert_eq!(
+                validate_pose_geometry(None, &coords, Some(&bad_reference), bonds, None, &config),
+                Err(RmsdError::NonFiniteCoordinates)
+            );
+        }
+        let report =
+            validate_pose_geometry(None, &coords, Some(&coords), &[], None, &config).unwrap();
+        assert!(report.valid);
+    }
+
+    #[test]
+    fn geometry_validation_rejects_non_finite_derived_distances() {
+        let negative = Vec3::new(-f64::MAX, 0.0, 0.0);
+        let positive = Vec3::new(f64::MAX, 0.0, 0.0);
+        let coords = [negative, positive];
+        let normal = [Vec3::ZERO, Vec3::new(1.5, 0.0, 0.0)];
+        let config = GeometryCheckConfig::default();
+        let pairs = [(&coords, &coords), (&normal, &coords), (&coords, &normal)];
+        for (pose, reference) in pairs {
+            assert_eq!(
+                validate_pose_geometry(None, pose, Some(reference), &[(0, 1)], None, &config),
+                Err(RmsdError::InvalidInput(
+                    "non-finite bond distance in pose geometry"
+                ))
+            );
+        }
+        assert_eq!(
+            validate_pose_geometry(None, &coords, None, &[], None, &config),
+            Err(RmsdError::InvalidInput(
+                "non-finite atom-pair distance in pose geometry"
+            ))
+        );
+    }
+
+    #[test]
+    fn geometry_validation_rejects_overflowing_box_bounds_and_violation() {
+        let config = GeometryCheckConfig::default();
+        let origin = Vec3::new(0.0, 0.0, 0.0);
+        // Vec3::norm uses hypot: one large finite component is not enough
+        // to overflow a distance. Two near-MAX components are.
+        let extreme = Vec3::new(f64::MAX, f64::MAX, 0.0);
+        assert_eq!(
+            validate_pose_geometry(
+                None,
+                &[origin],
+                None,
+                &[],
+                Some((extreme, Vec3::new(f64::MAX, 2.0, 2.0))),
+                &config,
+            ),
+            Err(RmsdError::InvalidInput("search box bounds must be finite"))
+        );
+        assert_eq!(
+            validate_pose_geometry(
+                None,
+                &[extreme],
+                None,
+                &[],
+                Some((origin, Vec3::new(2.0, 2.0, 2.0))),
+                &config,
+            ),
+            Err(RmsdError::InvalidInput(
+                "non-finite search box violation in pose geometry"
+            ))
+        );
+    }
+
+    #[test]
+    fn geometry_validation_preserves_non_finite_pose_diagnostics() {
+        let reference = [Vec3::new(0.0, 0.0, 0.0)];
+        let coords = [Vec3::new(f64::NAN, 0.0, 0.0)];
+        let report = validate_pose_geometry(
+            None,
+            &coords,
+            Some(&reference),
+            &[],
+            None,
+            &GeometryCheckConfig::default(),
+        )
+        .unwrap();
+        assert!(!report.valid);
+        assert!(!report.all_finite);
+        assert_eq!(
+            report.violations,
+            vec![GeometryViolation::NonFiniteCoordinate { atom_index: 0 }]
         );
     }
 
