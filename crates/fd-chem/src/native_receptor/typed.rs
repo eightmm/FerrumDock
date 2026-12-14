@@ -58,8 +58,10 @@ pub struct NativeReceptorAtomRecord {
     /// 1-based prepared serial; equals the PDBQT/fdmol serial of the export.
     pub serial: u32,
     pub atom_name: String,
-    /// Template residue name (`CYX`, `HIE`, ...); the source name is in
-    /// `origin` for source-backed atoms.
+    /// Histidines keep the source residue name (a source `HIS` stays `HIS`
+    /// under any protonation template); other polymer residues carry the
+    /// template name (a disulfide-bonded source `CYS` becomes `CYX`). The
+    /// source record is in `origin` for source-backed atoms.
     pub residue_name: String,
     pub chain: char,
     pub residue_seq: i32,
@@ -89,6 +91,9 @@ pub struct NativeTypedReceptor {
     pub omitted_incomplete_residues: Vec<OmittedResidue>,
     pub peptide_bond_count: usize,
     pub chain_breaks: usize,
+    /// `DropSelected` only: every selected-model/chain `HETATM` excluded,
+    /// including records skipped as unselected alternate locations (the
+    /// export lane's count omits those).
     pub dropped_hetero_count: usize,
     pub n_termini_count: usize,
     pub c_termini_count: usize,

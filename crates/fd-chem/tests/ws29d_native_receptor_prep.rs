@@ -2679,6 +2679,52 @@ fn retained_solvent_rejects_external_and_malformed_links() {
 }
 
 #[test]
+fn solvent_omission_requires_reciprocal_supplied_conect_while_retention_is_unchanged() {
+    // D07: supplied CONECT must declare every CCD bond in both directions to
+    // allow omission; absent CONECT stays accepted and retention keeps its rule.
+    let one_way = [
+        // Ascending only.
+        "CONECT   20   21   22\nCONECT   22   23\n",
+        // Descending only.
+        "CONECT   21   20\nCONECT   22   20\nCONECT   23   22\n",
+        // Mixed directions, each bond once.
+        "CONECT   20   21\nCONECT   22   20   23\n",
+        // Two bonds reciprocal, C2-O2 declared only from C2.
+        "CONECT   20   21   22\nCONECT   21   20\nCONECT   22   20   23\n",
+        // Two bonds reciprocal, C2-O2 declared only from O2.
+        "CONECT   20   21   22\nCONECT   21   20\nCONECT   22   20\nCONECT   23   22\n",
+    ];
+    let reciprocal =
+        "CONECT   20   21   22\nCONECT   21   20\nCONECT   22   20   23\nCONECT   23   22\n";
+
+    let edo = solvent_group("EDO", 20, 201, 30.0);
+    for conect in one_way {
+        expect_policy(&format!("{edo}{conect}"), "both directions");
+    }
+    let omitted = omit(
+        &format!("{edo}{reciprocal}"),
+        &NativeReceptorOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(omitted.omitted_solvent_groups.len(), 1);
+    let omitted = omit(&edo, &NativeReceptorOptions::default()).unwrap();
+    assert_eq!(omitted.omitted_solvent_groups.len(), 1);
+    // A one-way GOL set rejects too.
+    let gol = solvent_group("GOL", 20, 201, 30.0);
+    expect_policy(
+        &format!("{gol}CONECT   20   21   22\nCONECT   22   23   24\nCONECT   24   25\n"),
+        "both directions",
+    );
+
+    let body = retained_text("EDO", 20, 201, &shifted(&EDO_XYZ, [8.0, 0.5, 1.0]));
+    for conect in one_way.iter().chain([&reciprocal]) {
+        let r = retain(&format!("{body}{conect}")).unwrap();
+        assert_eq!(r.retained_solvent_groups.len(), 1);
+    }
+    assert_eq!(retain(&body).unwrap().retained_solvent_groups.len(), 1);
+}
+
+#[test]
 fn retained_solvent_composes_with_fixed_ions_and_rejects_coincident_atoms() {
     let edo = retained_text("EDO", 20, 201, &shifted(&EDO_XYZ, [8.0, 0.5, 1.0]));
     let zn = good_divalent(40, "ZN", 301, [14.0, 0.0, 0.0]);
@@ -4427,6 +4473,94 @@ fn retained_sulfate_artifacts_are_refused_by_ad4_and_ferrum_even_when_markers_ar
     fd_chem::ad4::validate_prepared_charge_domain(&plain.prepared).unwrap();
     let edo = retain(&pocket_solvent()).unwrap();
     fd_chem::ad4::validate_prepared_charge_domain(&edo.prepared).unwrap();
+}
+
+#[test]
+fn typed_lane_rejects_hetero_before_altloc_selection_and_counts_hidden_drops() {
+    // #232: an unselected alternate must not hide a HETATM from typed Reject,
+    // nor drop it from the typed DropSelected count.
+    let body = std::str::from_utf8(GLYCINE).unwrap().replace("END\n", "");
+    let with_het = |het: &[String]| format!("{body}{}END\n", het.concat());
+    let water = |serial, altloc, seq| {
+        hetatm(
+            serial,
+            "O",
+            altloc,
+            "HOH",
+            'A',
+            seq,
+            [5., 5., 5.],
+            0.5,
+            "O",
+            "",
+        )
+    };
+    let only_b = with_het(&[water(11, 'B', 2)]);
+    let mixed = with_het(&[water(11, 'A', 2), water(12, 'B', 2), water(13, ' ', 3)]);
+    let select_a = |hetero| NativeReceptorOptions {
+        altloc: AltlocPolicy::Select('A'),
+        hetero,
+        ..Default::default()
+    };
+
+    // Reject: unselected-only and mixed alternates fail closed on the typed lane.
+    for input in [&only_b, &mixed] {
+        let err = prepare_pdb_receptor_typed(input.as_bytes(), &select_a(HeteroPolicy::Reject))
+            .unwrap_err();
+        assert!(
+            matches!(&err, NativeReceptorError::Policy(m) if m.contains("unsupported HETATM HOH")),
+            "{err}"
+        );
+    }
+    // Reject precedence also holds against an ambiguous-altloc rejection.
+    let err = prepare_pdb_receptor_typed(only_b.as_bytes(), &NativeReceptorOptions::default())
+        .unwrap_err();
+    assert!(err.to_string().contains("unsupported HETATM HOH"), "{err}");
+
+    // DropSelected: unselected alternates are counted and the policy is recorded.
+    for (input, expected) in [(&only_b, 1), (&mixed, 3)] {
+        let typed =
+            prepare_pdb_receptor_typed(input.as_bytes(), &select_a(HeteroPolicy::DropSelected))
+                .unwrap();
+        assert_eq!(typed.dropped_hetero_count, expected);
+        assert!(typed
+            .prepared
+            .provenance
+            .preparation_options
+            .ends_with(" model=none altloc=select:A hetero=drop-selected"));
+    }
+    // DropSelected is not an altloc relaxation: an altloc-tagged HETATM still
+    // needs an explicit selection.
+    let err = prepare_pdb_receptor_typed(
+        only_b.as_bytes(),
+        &NativeReceptorOptions {
+            hetero: HeteroPolicy::DropSelected,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("ambiguous alternate location"),
+        "{err}"
+    );
+
+    // The original export lane keeps its admission order and counts.
+    let legacy = prepare_pdb_receptor(only_b.as_bytes(), &select_a(HeteroPolicy::Reject)).unwrap();
+    assert_eq!(legacy.dropped_hetero_count, 0);
+    let legacy =
+        prepare_pdb_receptor(mixed.as_bytes(), &select_a(HeteroPolicy::DropSelected)).unwrap();
+    assert_eq!(legacy.dropped_hetero_count, 2);
+    assert!(!legacy
+        .prepared
+        .provenance
+        .preparation_options
+        .contains("hetero="));
+    let err =
+        prepare_pdb_receptor(only_b.as_bytes(), &NativeReceptorOptions::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("ambiguous alternate location"),
+        "{err}"
+    );
 }
 
 // ---- opt-in retention of standalone neutral DMS (CCD `DMS`, library API) ----
