@@ -2,14 +2,15 @@
 
 use fd_core::{Pose, UnitQuaternion, Vec3};
 use fd_optim::cache::{
-    sha256, CacheEntry, CacheKeyBuilder, CacheLevel, CacheLookup, CacheOutcome, CacheStore,
-    CorruptReason, Digest256, DiskCache, EvictionPolicy, GridPayloadError, GridPayloadV1,
-    CACHE_SCHEMA_VERSION,
+    sha256, sha256_reader, CacheEntry, CacheKeyBuilder, CacheLevel, CacheLookup, CacheOutcome,
+    CacheStore, CorruptReason, Digest256, DiskCache, EvictionPolicy, GridPayloadError,
+    GridPayloadV1, CACHE_SCHEMA_VERSION,
 };
 use fd_optim::checkpoint::{
     read_checkpoint, write_checkpoint, ChainState, CheckpointError, SearchCheckpoint,
 };
 use fd_optim::mc_search::{CandidatePose, LocalTermination, PoseEnergy, SearchAccounting};
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -57,6 +58,75 @@ fn sha256_known_vectors() {
     );
 }
 
+/// Serves `data` at most 5 bytes per read, each preceded by one `Interrupted`,
+/// then reports EOF or the `end` error.
+struct Choppy<'a> {
+    data: &'a [u8],
+    interrupts: usize,
+    reads: usize,
+    end: Option<io::ErrorKind>,
+}
+
+impl Read for Choppy<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.interrupts == self.reads {
+            self.interrupts += 1;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.reads += 1;
+        match (self.data.is_empty(), self.end) {
+            (true, Some(kind)) => Err(kind.into()),
+            _ => {
+                let n = self.data.len().min(buf.len()).min(5);
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                Ok(n)
+            }
+        }
+    }
+}
+
+#[test]
+fn sha256_reader_retries_short_reads_and_propagates_errors() {
+    let hex_of = |r: io::Result<Digest256>| hex(r.unwrap());
+    // `printf '' | sha256sum` and `head -c N /dev/zero | tr '\0' a | sha256sum`.
+    assert_eq!(
+        hex_of(sha256_reader(io::empty())),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        hex_of(sha256_reader(io::repeat(b'a').take(65_536))),
+        "bf718b6f653bebc184e1479f1935b8da974d701b893afcf49e701f3e2f9f9c5a"
+    );
+    assert_eq!(
+        hex_of(sha256_reader(io::repeat(b'a').take(65_537))),
+        "008ffc88d3c96a9f307524eb361e47c5222a887fc45fa0c1fb8d429c5c23b430"
+    );
+    // FIPS 180-2 two-block vector, delivered in 5-byte reads with retries.
+    let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    let mut choppy = Choppy {
+        data: msg,
+        interrupts: 0,
+        reads: 0,
+        end: None,
+    };
+    assert_eq!(
+        hex_of(sha256_reader(&mut choppy)),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    assert!(choppy.data.is_empty() && choppy.reads > msg.len() / 5);
+    assert_eq!(choppy.interrupts, choppy.reads);
+    let mut failing = Choppy {
+        data: msg,
+        interrupts: 0,
+        reads: 0,
+        end: Some(io::ErrorKind::InvalidData),
+    };
+    let error = sha256_reader(&mut failing).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(failing.data.is_empty() && failing.interrupts > 1);
+}
+
 fn digest_hex_roundtrip_and_rejection() {
     let d = sha256(b"x");
     assert_eq!(Digest256::from_hex(&d.to_string()), Some(d));
@@ -86,6 +156,11 @@ fn key_golden_pins_encoding() {
         "deterministic"
     );
     assert_eq!(hex(k).len(), 64);
+    // sha256sum of the 127-byte wire preimage of `base(CacheLevel::Grid)`.
+    assert_eq!(
+        hex(k),
+        "1ae7f23bf30dee6376e0197cdd59d7d5d28f09f5347f0c8f1d5f4861d999adc1"
+    );
 }
 
 fn key_changes_with_every_field_and_level() {

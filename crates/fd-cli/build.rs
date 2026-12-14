@@ -5,7 +5,7 @@
 //! and same-package-version chemistry changes invalidate the cache as well.
 #![forbid(unsafe_code)]
 
-#[path = "../fd-chem/src/sha256.rs"]
+#[path = "../fd-core/src/sha256.rs"]
 mod sha256;
 
 use std::env;
