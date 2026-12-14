@@ -1,6 +1,7 @@
 # FerrumDock project charter and execution roadmap
 
-Updated 2026-12-14 UTC against merged `main` at the Wave 3 checkpoint, `59d571c6c4` (the PR `#194` merge, 2026-12-14T02:14:25Z), with the checkpoint ending at 2026-12-14T02:37:13Z.
+Updated 2026-12-14 UTC against accepted `main` at the Wave 4 checkpoint, `acd814a6` (the PR `#270` merge, 2026-12-14T13:24:32Z), with all checks finished by 2026-12-14T13:33:35Z.
+The Wave 3 checkpoint was `59d571c6c4` (the PR `#194` merge, 2026-12-14T02:14:25Z), ending at 2026-12-14T02:37:13Z.
 The end of Wave 2 on 2026-12-13 was `c2ff54cbf4` (the PR `#211` merge, 19:31:27 UTC). The Wave 2 snapshot at 18:31 UTC used `eb1022badb` (PR `#266`). The Wave 1
 snapshot is `1c72538` (PR `#218`), and the earlier December 13 Wave 0 snapshot is `29facd4` (PR `#281`). The December 10 snapshot covers
 `1b3a029` and PRs `#162`–`#184`. FerrumDock remains
@@ -16,7 +17,43 @@ Read the repository rules and check the current revision before using this
 snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan.md),
 [Detailed backlog](docs/implementation-backlog.md), [Decision register](docs/open-decisions.md)
 
+## Verified state — 2026-12-14, Wave 4
+
+- Wave 4 merged 26 PRs on top of the Wave 3 main, ending at accepted main `acd814a6` (#270, merged
+  2026-12-14T13:24:32Z). All checks finished by 2026-12-14T13:33:35Z. Prepared heads were
+  reconciled with main by ordinary merges where needed, with no force push or rebase.
+- Across the 26 merges the workspace tests, run at each merge with Rust 1.85.1 locked offline, went
+  from 1387 to 1541 passed, with 104 ignored throughout and 3 FD-009 optimizer example tests passed
+  separately. Python tools passed 45 tests. Benchmark totals went from 262 to 376, and the 4
+  environment skips passed when rerun individually with NumPy. Both single-device lanes passed 259
+  tests in total at each merge, CUDA ignored tests included. CPU CI alone is insufficient for GPU claims.
+- Pre-merge and post-merge CPU, GPU and hosted CI checks all PASS. The #245 CR-07 timing issue under
+  contention passed on an isolated rerun. CR-06 reproduction on RTX 4070 Ti SUPER and the two-device
+  integration test remain BLOCKED and are not counted. #286 is an interim CI improvement and its
+  timing below stays scoped as written.
+- No default changed except the approved PB2 `--native-prep` change, which now rejects hetero records
+  by default with explicit bounded policies only. Spectator cleanup remains disabled. The public P
+  rejection stays, typed `Reject` comes before altloc, bidirectional CONECT applies only when
+  omitting with records, and explicit preservation is unchanged. This record claims no AD4
+  compatibility or metal qualification.
+- Raw PB2 preparation on CPU at #270 over 308 IDs gave strict stage counts of 303 identity, 276
+  ligand, 49 receptor and 44/308 for all stages. Opt-in selected omission gave 303, 276, 56 and
+  51/308. This is not docking success. Strict has 10 accepted rows with 27 ions and opt-in has 12
+  with 30 ions. Five aggregate ion metadata fields are missing in each of those 22 rows, although the
+  actual preparation retained them. A follow-up is pending.
+- [#234](https://github.com/eightmm/FerrumDock/pull/234) was closed as superseded by
+  [#245](https://github.com/eightmm/FerrumDock/pull/245) and
+  [#269](https://github.com/eightmm/FerrumDock/pull/269), with its original 25 tests retained
+  among 67. It is not counted as merged.
+- 10 implementation drafts were open as of the snapshot. #263 is blocked by an unchecked index panic
+  in `single_chi_groups`. #222, #223, #226, #233, #243, #246, #247, #253 and #262 are deferred to
+  Wave 5, with no update for their unmerged Rust changes. The candidate CLI `status` and `--help`
+  update is the next pending step and is not part of #270.
+  [Wave 4 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-4-main-evidence-2026-12-14)
+
 ## Verified state — 2026-12-14, Wave 3
+
+This Wave 3 record is historical. The Wave 4 checkpoint above supersedes its counts.
 
 - At the checkpoint ending 2026-12-14T02:37:13Z, Wave 3 had merged 13 PRs on top of the #211
   baseline, ending at `59d571c6c4` (#194). Workspace tests went from 1342 to 1387 passed, with 104

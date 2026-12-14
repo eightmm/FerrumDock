@@ -173,7 +173,30 @@ Use `ferrumdock --help` and command help for the current options. Use
   reference local-solve reserve. The Panel v2 results below predate R2.
   [R2 evaluation protocol](docs/cli-and-artifacts.md#steric-replica-exchange-benchmark)
 
+## Wave 4 results, 2026-12-14
+
+Wave 4 merged 26 PRs, ending at accepted main `acd814a6` (#270, merged at 2026-12-14T13:24:32Z),
+with all checks finished by 2026-12-14T13:33:35Z. Across the 26 merges the workspace tests went
+from 1387 to 1541 passed with 104 ignored, and the 3 FD-009 optimizer example tests passed
+separately at each merge. Python tools passed 45 tests. Benchmark totals went from 262 to 376,
+including 4 environment skips that passed when rerun individually with NumPy. Both single-device
+lanes passed 259 tests in total at each merge. Pre-merge and post-merge CPU, GPU and hosted CI
+checks passed. CPU CI alone is insufficient for GPU claims.
+
+- No default changed except the approved PB2 `--native-prep` change, which now rejects hetero
+  records by default with explicit bounded policies only. Spectator cleanup remains disabled.
+- Raw PB2 preparation on CPU at #270 over 308 IDs passed all stages for 44/308 in strict mode and
+  51/308 with opt-in selected omission. This is not docking success.
+- These results make no claim of AD4 compatibility, metal qualification, performance, GPU
+  portability or release. CR-06 reproduction on RTX 4070 Ti SUPER and the two-device integration
+  test remain BLOCKED. #263 is blocked and 9 other drafts are deferred to Wave 5. The candidate CLI
+  `status` and `--help` update is pending and is not part of #270.
+
+[Wave 4 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-4-main-evidence-2026-12-14)
+
 ## Wave 3 results, 2026-12-14
+
+This Wave 3 record is historical. The Wave 4 results above supersede its counts.
 
 At the checkpoint ending 2026-12-14T02:37:13Z, Wave 3 had merged 13 PRs on top of the #211
 baseline, ending at `59d571c6c4` (#194, merged at 2026-12-14T02:14:25Z). Workspace tests went from
