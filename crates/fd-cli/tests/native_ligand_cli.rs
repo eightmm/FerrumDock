@@ -1112,12 +1112,14 @@ fn phosphine_sdf(methyl_hydroxy: bool) -> String {
 }
 
 /// Cache key of a 3D-SDF ligand job, mirroring `native_prep_cache::cache_key`.
+/// The build fingerprint is the build-script input, not a reported key.
 fn ligand_cache_key(sdf: &str, options: &str) -> String {
     let digest = fd_chem::sha256_hex(&fs::read(sdf).unwrap());
     fd_chem::sha256_hex(
         format!(
-            "native-prep-cache-v1\0{}\0ligand\0{digest}\0{options}",
-            env!("CARGO_PKG_VERSION")
+            "native-prep-cache-v2\0{}\0{}\0ligand\0{digest}\0{options}",
+            env!("CARGO_PKG_VERSION"),
+            env!("FD_NATIVE_PREP_BUILD_ID")
         )
         .as_bytes(),
     )

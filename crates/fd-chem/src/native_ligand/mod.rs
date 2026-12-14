@@ -101,13 +101,14 @@ pub struct ObservedPhosphorusCenter {
 }
 
 /// Result of [`prepare_sdf_ligand_with_observed_phosphorus`]. The wrapped
-/// preparation is exactly what the ordinary entry points produce, except that
-/// its source `stereo()` also carries the admitted phosphorus centers.
+/// preparation is what the ordinary entry points produce, except that its
+/// source `stereo()` also carries the admitted phosphorus centers and it
+/// records the phosphorus option itself (see
+/// [`NativeLigandPreparation::phosphorus_policy_identifier`]), so the receipt
+/// survives [`Self::preparation`] and [`Self::into_preparation`].
 #[derive(Clone, Debug)]
 pub struct NativePhosphorusPreparation {
     preparation: NativeLigandPreparation,
-    policy_identifier: &'static str,
-    observed_phosphorus_centers: Vec<ObservedPhosphorusCenter>,
 }
 
 impl NativePhosphorusPreparation {
@@ -119,11 +120,25 @@ impl NativePhosphorusPreparation {
     }
     /// Identifier of the phosphorus option (and any composed carbon option).
     pub fn policy_identifier(&self) -> &'static str {
-        self.policy_identifier
+        self.phosphorus().policy_identifier
     }
     pub fn observed_phosphorus_centers(&self) -> &[ObservedPhosphorusCenter] {
-        &self.observed_phosphorus_centers
+        &self.phosphorus().centers
     }
+    fn phosphorus(&self) -> &PhosphorusProvenance {
+        self.preparation
+            .observed_phosphorus
+            .as_ref()
+            .expect("constructed only with the phosphorus option")
+    }
+}
+
+/// The phosphorus option's identifier and its full receipt, recorded only when
+/// the option was requested.
+#[derive(Clone, Debug)]
+struct PhosphorusProvenance {
+    policy_identifier: &'static str,
+    centers: Vec<ObservedPhosphorusCenter>,
 }
 
 /// Resolved stereo policy and what it actually relied on. Strict records stay
@@ -246,6 +261,7 @@ pub struct NativeLigandPreparation {
     perception: Vec<SourceBondPerception>,
     stereo: StereoMetadata,
     stereo_provenance: StereoProvenance,
+    observed_phosphorus: Option<PhosphorusProvenance>,
     stereo_atom_ids: Vec<NativeAtomId>,
     hydrogens: Vec<HydrogenProvenance>,
     charges: ChargeProvenance,
@@ -270,8 +286,25 @@ impl NativeLigandPreparation {
     pub fn stereo(&self) -> &StereoMetadata {
         &self.stereo
     }
+    /// Carbon policy only; independent of the phosphorus option below.
     pub fn stereo_provenance(&self) -> &StereoProvenance {
         &self.stereo_provenance
+    }
+    /// `None` when prepared without the phosphorus option (every ordinary
+    /// entry point); otherwise [`STEREO_POLICY_OBSERVED_PHOSPHORUS`] or
+    /// [`STEREO_POLICY_OBSERVED_CARBON_AND_PHOSPHORUS`], even when no
+    /// phosphorus center was admitted.
+    pub fn phosphorus_policy_identifier(&self) -> Option<&'static str> {
+        self.observed_phosphorus
+            .as_ref()
+            .map(|receipt| receipt.policy_identifier)
+    }
+    /// `None` when prepared without the phosphorus option; `Some(&[])` when it
+    /// was requested and admitted no center.
+    pub fn observed_phosphorus_centers(&self) -> Option<&[ObservedPhosphorusCenter]> {
+        self.observed_phosphorus
+            .as_ref()
+            .map(|receipt| receipt.centers.as_slice())
     }
     pub fn stereo_atom_ids(&self) -> &[NativeAtomId] {
         &self.stereo_atom_ids
@@ -402,7 +435,7 @@ pub fn prepare_sdf_ligand_with_stereo_policy(
     options: NativeLigandOptions,
     stereo_policy: NativeStereoPolicy,
 ) -> Result<NativeLigandPreparation, NativeLigandError> {
-    prepare_inner(bytes, version, options, stereo_policy, false).map(|(prep, _)| prep)
+    prepare_inner(bytes, version, options, stereo_policy, false)
 }
 
 /// Opt-in admission of neutral nonisotopic P(V) centers bonded to four neutral
@@ -419,18 +452,8 @@ pub fn prepare_sdf_ligand_with_observed_phosphorus(
     options: NativeLigandOptions,
     carbon_policy: NativeStereoPolicy,
 ) -> Result<NativePhosphorusPreparation, NativeLigandError> {
-    let (preparation, observed_phosphorus_centers) =
-        prepare_inner(bytes, version, options, carbon_policy, true)?;
-    let policy_identifier = if carbon_policy == NativeStereoPolicy::ObservedV2000CarbonParity3d {
-        STEREO_POLICY_OBSERVED_CARBON_AND_PHOSPHORUS
-    } else {
-        STEREO_POLICY_OBSERVED_PHOSPHORUS
-    };
-    Ok(NativePhosphorusPreparation {
-        preparation,
-        policy_identifier,
-        observed_phosphorus_centers,
-    })
+    let preparation = prepare_inner(bytes, version, options, carbon_policy, true)?;
+    Ok(NativePhosphorusPreparation { preparation })
 }
 
 fn prepare_inner(
@@ -439,7 +462,7 @@ fn prepare_inner(
     options: NativeLigandOptions,
     stereo_policy: NativeStereoPolicy,
     observed_phosphorus: bool,
-) -> Result<(NativeLigandPreparation, Vec<ObservedPhosphorusCenter>), NativeLigandError> {
+) -> Result<NativeLigandPreparation, NativeLigandError> {
     if bytes.len() > MAX_SDF_BYTES {
         return Err(NativeLigandError::Limit("native SDF byte limit exceeded"));
     }
@@ -490,12 +513,22 @@ fn prepare_inner(
         .into_iter()
         .map(|c| map_phosphorus_center(c, &prepared))
         .collect::<Result<Vec<_>, _>>()?;
+    // Presence follows the request, not the center count: zero is a receipt.
+    let observed_phosphorus = observed_phosphorus.then(|| PhosphorusProvenance {
+        policy_identifier: if stereo_policy == NativeStereoPolicy::ObservedV2000CarbonParity3d {
+            STEREO_POLICY_OBSERVED_CARBON_AND_PHOSPHORUS
+        } else {
+            STEREO_POLICY_OBSERVED_PHOSPHORUS
+        },
+        centers: phosphorus_centers,
+    });
     let preparation = NativeLigandPreparation {
         source,
         state,
         perception,
         stereo,
         stereo_provenance,
+        observed_phosphorus,
         stereo_atom_ids,
         hydrogens,
         charges,
@@ -504,7 +537,7 @@ fn prepare_inner(
         hydrogen_geometry_policy: HYDROGEN_GEOMETRY,
         torsion_policy: TORSION_POLICY,
     };
-    Ok((preparation, phosphorus_centers))
+    Ok(preparation)
 }
 
 /// Resolve source-indexed phosphorus/oxygen IDs to prepared atoms and verify

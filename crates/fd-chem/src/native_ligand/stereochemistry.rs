@@ -90,7 +90,7 @@ pub(super) fn validate(
             && graph.adj[i].len() == 4;
         let mut neighbors: Vec<_> = graph.adj[i].iter().map(|&(j, _)| j).collect();
         let chiral = ordinary_center
-            && distinct_substituents(graph, source, Some(i), &neighbors, &labels)
+            && distinct_substituents(graph, source, Equivalence::Center(i), &neighbors, &labels)
                 .ok_or(error("unresolved stereogenic substituent equivalence"))?;
         // A neutral three-single-bond P can be a lone-pair stereocenter. On every
         // route (strict, carbon, phosphorus, combined) it is unsupported unless
@@ -103,8 +103,13 @@ pub(super) fn validate(
                     && graph.adj[i].iter().all(|&(_, e)| {
                         !graph.bonds[e].aromatic && graph.bonds[e].order == BondOrder::Single
                     })
-                    && distinct_substituents(graph, source, None, &neighbors, &labels)
-                        != Some(false)))
+                    && distinct_substituents(
+                        graph,
+                        source,
+                        Equivalence::TrivalentPhosphorus,
+                        &neighbors,
+                        &labels,
+                    ) != Some(false)))
         {
             return Err(error("stereogenic phosphorus center is unsupported"));
         }
@@ -344,7 +349,13 @@ pub(super) fn validate(
         for (k, (side, &atom)) in sides.iter().zip(&[a, b]).enumerate() {
             match side.as_slice() {
                 [x, y] => {
-                    distinct[k] = distinct_substituents(graph, source, None, &[*x, *y], &labels)
+                    distinct[k] = distinct_substituents(
+                        graph,
+                        source,
+                        Equivalence::Alkene,
+                        &[*x, *y],
+                        &labels,
+                    )
                 }
                 // Imine nitrogen: the lone pair is the lowest-priority partner.
                 [_] if graph.atoms[atom].element == Element::N => {}
@@ -493,8 +504,20 @@ fn preferred(graph: &Graph, labels: &[usize], a: usize, b: usize) -> ([usize; 2]
     (ordered, pa != pb)
 }
 
+/// Which caller asks for substituent equivalence; each keeps its own rules.
+#[derive(Clone, Copy)]
+enum Equivalence {
+    /// Ordinary tetrahedral center: terminal rules plus the monocycle proof.
+    Center(usize),
+    /// One side of a double bond: terminal rules only.
+    Alkene,
+    /// Neutral trivalent P: terminal branches must also be stereo-inert.
+    TrivalentPhosphorus,
+}
+
 /// A P(III) branch is certified only when its own carbon cannot carry a
-/// configuration (two constitutionally equal neighbors, e.g. methyl).
+/// configuration (two constitutionally equal neighbors, e.g. methyl). Alkene
+/// sides and ordinary centers do not apply this requirement.
 fn stereo_inert_group(graph: &Graph, labels: &[usize], j: usize) -> bool {
     let n = &graph.adj[j];
     (0..n.len()).any(|x| (0..x).any(|y| labels[n[x].0] == labels[n[y].0]))
@@ -503,7 +526,7 @@ fn stereo_inert_group(graph: &Graph, labels: &[usize], j: usize) -> bool {
 fn distinct_substituents(
     graph: &Graph,
     source: &SdfRecord,
-    center: Option<usize>,
+    caller: Equivalence,
     refs: &[usize],
     labels: &[usize],
 ) -> Option<bool> {
@@ -514,8 +537,9 @@ fn distinct_substituents(
                 continue;
             }
             // Only certify equal constitution locally for terminal atoms,
-            // branches consisting entirely of equivalent terminal neighbors,
-            // or a proven neutral saturated simple monocycle symmetry.
+            // branches consisting entirely of equivalent terminal neighbors
+            // (stereo-inert ones for trivalent P), or, for an ordinary center,
+            // a proven neutral saturated simple monocycle symmetry.
             let terminal = |j: usize| {
                 graph.atoms[j].element == Element::C
                     && graph.adj[j]
@@ -528,10 +552,11 @@ fn distinct_substituents(
             if graph.adj[a].len() == 1
                 || (terminal(a)
                     && terminal(b)
-                    && (center.is_some()
+                    && (!matches!(caller, Equivalence::TrivalentPhosphorus)
                         || stereo_inert_group(graph, labels, a)
                             && stereo_inert_group(graph, labels, b)))
-                || center.is_some_and(|c| certified_monocycle_equivalence(graph, source, c, a, b))
+                || matches!(caller, Equivalence::Center(c)
+                    if certified_monocycle_equivalence(graph, source, c, a, b))
             {
                 return Some(false);
             }
