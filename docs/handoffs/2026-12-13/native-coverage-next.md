@@ -1,0 +1,31 @@
+# Native preparation coverage closure by independent blocker cohorts
+
+Baseline b64559ef8835d40b3d7cf5ae7fe0234901d08c04. Scope: #187 C4, #214 I2/I4c and #274 vertical slice. Existing #207/#208/#227/#232/#241/#244/#248/#249/#251/#252/#255/#256/#257/#259/#260/#261/#268/#270/#271 own their specific chemistry changes; do not implement those again.
+
+## Observed evidence and next decision
+
+#264 independently audited identity (303/308), ligand (235/308), receptor (46/308), joined strict preparation 35/308 on its historical exact binary. #269/#271 later record strict composed 44/308, opt-in omission 51/308, ligand 276/308. Do not combine stage counts from different binaries or infer current receptor success from ligand and joined success. Recompute full independent audit on the exact reviewed integrated tree. No hidden crystal-ligand-derived chemistry/state choice. The roster is frozen and all stages must report independently even after an earlier-stage failure.
+
+### C5a — Promote the audit to an actionable blocker matrix
+
+Extend the existing #236/#264 diagnostic and #269 receipt verification (not a new collector) with deterministic normalized categories keyed to actual parser/perception error plus stage and source group. Record exact raw failure reason, first blocker and co-blockers, number of unique target IDs, box-distance domain if verifiable, residue/atom identity where available, exact candidate binary and flags. Distinguish unsupported input, malformed input, missing heavy atoms, alternate conformations, disulfide ambiguity, solvent/cofactor/metal, unresolved bond/state/stereo, and genuinely unknown failures only when supported by evidence. No guessed classification; retain unknown. Separate the source cohort and derived-input diagnostics. Report recoverable candidate cohorts by observed reruns rather than summing overlapping failure counts. No private input paths/structures in git.
+
+Tests: same first failure with different independent co-blocker, multi-stage successes, duplicate/unknown target, changed source digest, changed flags, path redaction, unknown category, unsupported vs invalid. Re-run all 308 preparation stages (not docking) with exact binary, strict and explicit opt-in modes separately, compare exact paired transition table with prior receipt.
+
+### C5b — Choose the next receptor chemistry rule from C5a
+
+Only one high-impact supported chemistry rule per code PR. Follow existing typed PDB receptor graph and preparation receipt; preserve source atom/record identities, charges, connectivity and coordinates. Prioritize observed receptor blockers with independently justified exact topology and scoring type; do not simply delete all HETATM or missing-residue records. Current distant omission and spectator clearance guarantees apply only within their proved runtime box/grid/interaction envelope, enforced by #274. Receptor residues missing heavy atoms in the interaction envelope must remain explicit unsupported unless an independently reviewed reconstruction/rotamer policy is introduced; do not fabricate coordinates. For alternate locations require explicit consistent group/model selection and record excluded alternatives; do not splice incompatible conformers. For cofactors/metals/waters require declared bonding/state, scorer applicability, geometry and explicit retention/omission policy. Do not treat a metal as generic steric atom. Use existing explicit histidine/terminal/disulfide policies, no implicit pH inference. Preserve exact H lineage and atom mapping; for pKa/protomer changes wait for C5d.
+
+Tests per rule: positive pinned fixture with mapped reference, adjacent unsupported negative cases, identity and retained byte/coordinate checks, malformed connectivity, actual box containment, charge/type/scoring parity, rollback and cache fingerprint. Run independent audit on same source inputs with old/new exact binaries and identical flags. Show pass→fail, fail→pass, changed identities, changed chemistry, stage co-blockers. No default change, threshold loosening or coverage target obtained by unsafe stripping.
+
+### C5c — Qualify the actual vertical slice
+
+After #274 and #275, use representative small stratified successes and known rejected inputs, compare native vs pinned external-prepared graph on matched source/state/geometry, search under matched seeds/work, canonical final coordinates and PB checks where applicable. Keep all rejection rows; record unsupported domain separately from preparation failures. Include CPU Vina first, then assigned CUDA; actual GPU tests required. Use native prepared-library #276 for bounded intake, not an alternative path. Measure preparation/cache separately from search. Docking success/physical validity must not be inferred from preparation success. Full PB2 docking later only on owner-approved frozen protocol.
+
+### C5d — Explicit chemical-state expansion
+
+Extend #214 I4c after graph identity and conformer lineage (#226/#247/#262/#279). Preserve declared input by default. Implement deterministic, opt-in bounded protomer/tautomer transformations only for documented atom-mapped rules with charge/bond/stereo validation, max-state and total work limits; provenance includes rule version, assumptions, parent ID and state ID. Do not claim pH prediction without an independent pKa model or rank incompatible states by raw score as free energies. Separate state generation from conformer generation and receptor protonation. Test explicit H/charge conservation appropriate to each transformation, equivalent state dedup, atom-map/stereo preservation, unsupported transforms and exact state→conformer→result linkage. Macrocycles and near-pocket missing-heavy reconstruction remain separate reviewed scopes; no generic repair.
+
+## Delivery and acceptance
+
+Start with C5a on the exact integrated preparation tree, choose C5b based on observed marginal coverage and scientific legitimacy, then C5c/C5d. Pinned workspace checks and focused chemistry/CLI/benchmark tests; explicit source/parameter provenance, independent mapped parity and receipts. No claim of universal chemistry support, no duplicate parser, no new default, no large docking run or automatic merge. This handoff supplies acceptance criteria, not implementation or measured new coverage.

@@ -26,12 +26,25 @@ use std::collections::BTreeMap;
 
 pub(super) type Result<T> = std::result::Result<T, String>;
 
-/// One persisted member: the prepared molecule with its H/charge ledgers plus
-/// the authoritative explicit-H stereo metadata, which
-/// [`EmbeddedPreparedMember`] does not carry.
+/// One verified member: the authoritative prepared molecule with its
+/// chemical-graph/source-state identities and H/charge ledgers plus the
+/// explicit-H stereo metadata, which [`EmbeddedPreparedMember`] does not carry.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct StoredMember {
     pub member: EmbeddedPreparedMember,
+    pub stereo: StereoMetadata,
+}
+
+/// Raw v1 persisted member fields decoded from shard bytes before SMILES graph
+/// admission and [`fd_chem::native_embedding::rederive_member`] reconstruction.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct DecodedMember {
+    pub member_id: u64,
+    pub member_seed: u64,
+    pub molecule: PreparedMolecule<NativeAtom>,
+    pub hydrogens: Vec<HydrogenProvenance>,
+    pub charges: ChargeProvenance,
+    pub stereo_atom_ids: Vec<NativeAtomId>,
     pub stereo: StereoMetadata,
 }
 
@@ -642,7 +655,7 @@ pub(super) fn put_member(w: &mut Writer, m: &StoredMember) -> Result<()> {
     put_stereo(w, &m.stereo)
 }
 
-pub(super) fn get_member(r: &mut Reader) -> Result<StoredMember> {
+pub(super) fn get_member(r: &mut Reader) -> Result<DecodedMember> {
     let member_id = r.u64()?;
     let member_seed = r.u64()?;
     let molecule = get_molecule(r)?;
@@ -670,21 +683,19 @@ pub(super) fn get_member(r: &mut Reader) -> Result<StoredMember> {
     let n = r.count(9)?;
     let stereo_atom_ids = (0..n).map(|_| get_atom_id(r)).collect::<Result<Vec<_>>>()?;
     let stereo = get_stereo(r)?;
-    Ok(StoredMember {
-        member: EmbeddedPreparedMember {
-            molecule,
-            hydrogens,
-            charges: ChargeProvenance {
-                model,
-                formal_total_e,
-                partial_total_e,
-                iterations,
-                unmerged_charges_e: unmerged,
-            },
-            stereo_atom_ids,
-            member_id,
-            member_seed,
+    Ok(DecodedMember {
+        member_id,
+        member_seed,
+        molecule,
+        hydrogens,
+        charges: ChargeProvenance {
+            model,
+            formal_total_e,
+            partial_total_e,
+            iterations,
+            unmerged_charges_e: unmerged,
         },
+        stereo_atom_ids,
         stereo,
     })
 }

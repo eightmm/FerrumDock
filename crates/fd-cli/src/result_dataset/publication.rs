@@ -15,8 +15,20 @@ pub(crate) struct Staging {
 }
 
 impl Staging {
+    /// Private staging directory of `id` under `parent`. The id is checked
+    /// before any filesystem use, so it always names a single child entry.
+    pub(super) fn path_of(parent: &Path, id: &str) -> io::Result<PathBuf> {
+        if !super::canonical::valid_run_id(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staging id must be 1-64 characters of [A-Za-z0-9._-]",
+            ));
+        }
+        Ok(parent.join(format!(".fd-stage-{id}")))
+    }
+
     pub(crate) fn new(parent: &Path, id: &str) -> io::Result<Self> {
-        let path = parent.join(format!(".fd-stage-{id}"));
+        let path = Self::path_of(parent, id)?;
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -28,6 +40,20 @@ impl Staging {
             path,
             published: false,
         })
+    }
+
+    /// Take ownership of a staged directory a previous process left behind.
+    pub(super) fn adopt(path: PathBuf) -> Self {
+        Self {
+            path,
+            published: false,
+        }
+    }
+
+    /// Keep the staged directory on disk and return its path.
+    pub(super) fn persist(mut self) -> PathBuf {
+        self.published = true;
+        self.path.clone()
     }
 
     #[cfg(target_os = "linux")]
@@ -112,6 +138,27 @@ mod tests {
         );
         assert_eq!(fs::read_dir(dest).unwrap().count(), 0);
         assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn canonical_staging_ids_are_checked_before_any_filesystem_use() {
+        let parent = std::env::temp_dir().join(random_id().unwrap());
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(parent.join(".fd-stage-a")).unwrap();
+        for bad in ["a/b", "", "../x", &"x".repeat(65)] {
+            assert_eq!(
+                Staging::path_of(&parent, bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(Staging::new(&parent, bad).is_err());
+        }
+        assert_eq!(fs::read_dir(parent.join(".fd-stage-a")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(
+            Staging::path_of(&parent, "run-0.x_1").unwrap(),
+            parent.join(".fd-stage-run-0.x_1")
+        );
         fs::remove_dir_all(parent).unwrap();
     }
 }

@@ -3,6 +3,7 @@
 //! scoring equality are covered by the module's unit tests.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -25,12 +26,30 @@ fn err(o: &Output) -> String {
 
 struct Scratch(PathBuf);
 
+const SCRATCH_ATTEMPTS: u32 = 16;
+
+fn scratch_candidate(base: &Path, label: &str, attempt: u32) -> PathBuf {
+    base.join(format!("fd-plib-{label}-{}-{attempt}", std::process::id()))
+}
+
 impl Scratch {
     fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("fd-plib-{label}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self::new_in(&std::env::temp_dir(), label)
+    }
+    /// Owns only a directory this call created; existing paths are left alone.
+    fn new_in(base: &Path, label: &str) -> Self {
+        for attempt in 0..SCRATCH_ATTEMPTS {
+            let dir = scratch_candidate(base, label, attempt);
+            match fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("cannot create test workspace {}: {e}", dir.display()),
+            }
+        }
+        panic!(
+            "all {SCRATCH_ATTEMPTS} test workspace names for {label} exist under {}",
+            base.display()
+        );
     }
     fn p(&self, name: &str) -> String {
         self.0.join(name).to_str().unwrap().to_owned()
@@ -63,6 +82,25 @@ fn mixed() -> Vec<u8> {
     let mut v = b"CCO\nCCO\tdup\n\n[Xx]\n".to_vec();
     v.extend_from_slice(b"C\xffC\nC C\nOCC\tlbl\r\nNCC(=O)O");
     v
+}
+
+#[test]
+fn scratch_skips_a_colliding_directory_and_never_removes_it() {
+    let parent = Scratch::new("collide");
+    let taken = scratch_candidate(&parent.0, "x", 0);
+    fs::create_dir(&taken).unwrap();
+    let sentinel = taken.join("sentinel");
+    fs::write(&sentinel, b"keep").unwrap();
+
+    let owned = Scratch::new_in(&parent.0, "x");
+    let owned_path = owned.0.clone();
+    assert_eq!(owned_path, scratch_candidate(&parent.0, "x", 1));
+    assert!(owned_path.is_dir());
+    drop(owned);
+
+    assert!(!owned_path.exists());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(&taken).unwrap().count(), 1);
 }
 
 #[test]

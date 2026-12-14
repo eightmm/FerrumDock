@@ -38,7 +38,6 @@ const GRID_SPACING: f64 = 0.375;
 const BOX_PENALTY_STIFFNESS: f64 = 1000.0;
 const VINA_CUTOFF: f64 = 8.0;
 const OPT_REPEATS: usize = 3;
-const PROFILES: [CudaScoringProfile; 2] = [CudaScoringProfile::Vina, CudaScoringProfile::Vinardo];
 
 // ---------------------------------------------------------------------------
 // Fixture parsing helpers (same logic as `fd005_profile.rs`).
@@ -183,14 +182,6 @@ impl Vec3 {
 
     fn dot(self, o: Self) -> f64 {
         self.x * o.x + self.y * o.y + self.z * o.z
-    }
-
-    fn cross(self, o: Self) -> Self {
-        Self::new(
-            self.y * o.z - self.z * o.y,
-            self.z * o.x - self.x * o.z,
-            self.x * o.y - self.y * o.x,
-        )
     }
 
     fn norm_sq(self) -> f64 {
@@ -524,37 +515,6 @@ fn parse_ligand(dir: &Path) -> ParsedLigand {
     }
 }
 
-struct DistStats {
-    median: f64,
-    p95: f64,
-    mean: f64,
-    min: f64,
-    max: f64,
-    sum: f64,
-}
-
-fn summarize(samples: &[f64]) -> DistStats {
-    let mut sorted = samples.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let n = sorted.len();
-    let median = if n % 2 == 1 {
-        sorted[n / 2]
-    } else {
-        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
-    };
-    let p95_idx = ((n as f64) * 0.95).ceil() as usize;
-    let p95 = sorted[p95_idx.saturating_sub(1).min(n - 1)];
-    let sum: f64 = sorted.iter().sum();
-    DistStats {
-        median,
-        p95,
-        mean: sum / n as f64,
-        min: sorted[0],
-        max: sorted[n - 1],
-        sum,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Profile-aware FP64 CPU reference grid (mirrors `fd_vina_build_grid_f32`).
 // ---------------------------------------------------------------------------
@@ -637,6 +597,36 @@ fn pair_energy_f64(
     e
 }
 
+/// Profile-independent lattice: device header plus the FP64 origin and node
+/// counts that the CPU reference values are evaluated on.
+fn grid_layout(center: Vec3, size: Vec3) -> (FdGridHeaderF32, Vec3, [usize; 3]) {
+    let origin = center.sub(size.scale(0.5));
+    let nx = (size.x / GRID_SPACING).ceil().max(1.0) as usize + 1;
+    let ny = (size.y / GRID_SPACING).ceil().max(1.0) as usize + 1;
+    let nz = (size.z / GRID_SPACING).ceil().max(1.0) as usize + 1;
+    let (ox, oy, oz) = (origin.x as f32, origin.y as f32, origin.z as f32);
+    let sp = GRID_SPACING as f32;
+    let max_corner = center.add(size.scale(0.5));
+    let header = FdGridHeaderF32 {
+        origin_x: ox,
+        origin_y: oy,
+        origin_z: oz,
+        spacing: sp,
+        nx: nx as u32,
+        ny: ny as u32,
+        nz: nz as u32,
+        num_types: 19,
+        box_min_x: ox,
+        box_min_y: oy,
+        box_min_z: oz,
+        box_max_x: (max_corner.x as f32).min(sp.mul_add((nx - 1) as f32, ox)),
+        box_max_y: (max_corner.y as f32).min(sp.mul_add((ny - 1) as f32, oy)),
+        box_max_z: (max_corner.z as f32).min(sp.mul_add((nz - 1) as f32, oz)),
+        penalty_stiffness: BOX_PENALTY_STIFFNESS as f32,
+    };
+    (header, origin, [nx, ny, nz])
+}
+
 fn build_cpu_grid(
     receptor_sites: &[(Vec3, u32)],
     center: Vec3,
@@ -645,10 +635,7 @@ fn build_cpu_grid(
 ) -> (FdGridHeaderF32, Vec<f32>) {
     let w = profile.default_weights();
     let tt = TypeTable::new(profile);
-    let origin = center.sub(size.scale(0.5));
-    let nx = (size.x / GRID_SPACING).ceil().max(1.0) as usize + 1;
-    let ny = (size.y / GRID_SPACING).ceil().max(1.0) as usize + 1;
-    let nz = (size.z / GRID_SPACING).ceil().max(1.0) as usize + 1;
+    let (header, origin, [nx, ny, nz]) = grid_layout(center, size);
     let node_count = nx * ny * nz;
     let grid_upper = Vec3::new(
         origin.x + (nx - 1) as f64 * GRID_SPACING,
@@ -715,28 +702,7 @@ fn build_cpu_grid(
             }
         }
     }
-    let values_f32: Vec<f32> = values.into_iter().map(|v| v as f32).collect();
-    let (ox, oy, oz) = (origin.x as f32, origin.y as f32, origin.z as f32);
-    let sp = GRID_SPACING as f32;
-    let max_corner = center.add(size.scale(0.5));
-    let header = FdGridHeaderF32 {
-        origin_x: ox,
-        origin_y: oy,
-        origin_z: oz,
-        spacing: sp,
-        nx: nx as u32,
-        ny: ny as u32,
-        nz: nz as u32,
-        num_types: 19,
-        box_min_x: ox,
-        box_min_y: oy,
-        box_min_z: oz,
-        box_max_x: (max_corner.x as f32).min(sp.mul_add((nx - 1) as f32, ox)),
-        box_max_y: (max_corner.y as f32).min(sp.mul_add((ny - 1) as f32, oy)),
-        box_max_z: (max_corner.z as f32).min(sp.mul_add((nz - 1) as f32, oz)),
-        penalty_stiffness: BOX_PENALTY_STIFFNESS as f32,
-    };
-    (header, values_f32)
+    (header, values.into_iter().map(|v| v as f32).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -832,37 +798,6 @@ fn build_ligand_desc(fx: &Fixture, profile: CudaScoringProfile) -> LocalOptLigan
     };
     desc.validate().expect("ligand descriptor");
     desc
-}
-
-/// Deterministic starts: pivot uniformly inside the box shrunk by 4 A, Haar
-/// (Shoemake) orientation, torsions uniform in `[-pi, pi)`.
-fn generate_start_poses(fx: &Fixture, n: usize, seed: u64) -> Vec<LocalOptPoseF32> {
-    let mut rng = SplitMix64::new(seed);
-    let margin = 4.0;
-    let mut poses = Vec::with_capacity(n);
-    for _ in 0..n {
-        let torsions = (0..fx.ligand.branches.len())
-            .map(|_| rng.uniform(-PI, PI) as f32)
-            .collect();
-        let u1 = rng.next_f64();
-        let u2 = rng.uniform(0.0, TAU);
-        let u3 = rng.uniform(0.0, TAU);
-        let (s1, s2) = ((1.0 - u1).sqrt(), u1.sqrt());
-        let q = [s2 * u3.cos(), s1 * u2.sin(), s1 * u2.cos(), s2 * u3.sin()];
-        let mut pick = |c: f64, s: f64| rng.uniform(c - s * 0.5 + margin, c + s * 0.5 - margin);
-        let pivot = Vec3::new(
-            pick(fx.box_center.x, fx.box_size.x),
-            pick(fx.box_center.y, fx.box_size.y),
-            pick(fx.box_center.z, fx.box_size.z),
-        );
-        let t = pivot.sub(fx.pivot_ref);
-        poses.push(LocalOptPoseF32 {
-            translation: [t.x as f32, t.y as f32, t.z as f32],
-            orientation: [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32],
-            torsions,
-        });
-    }
-    poses
 }
 
 // ---------------------------------------------------------------------------
@@ -1351,12 +1286,7 @@ fn affinity_validates_budgets_and_key_sizes_before_starting_workers() {
 }
 
 fn spec_bytes(fx: &Fixture) -> (FdGridHeaderF32, u64) {
-    let (h, _) = build_cpu_grid(
-        &fx.receptor_sites,
-        fx.box_center,
-        fx.box_size,
-        CudaScoringProfile::Vina,
-    );
+    let (h, ..) = grid_layout(fx.box_center, fx.box_size);
     (h, CudaDeviceWorker::grid_bytes(&h).unwrap())
 }
 
