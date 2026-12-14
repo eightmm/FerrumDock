@@ -163,7 +163,33 @@ Use `ferrumdock --help` and command help for the current options. Use
   reference local-solve reserve. The Panel v2 results below predate R2.
   [R2 evaluation protocol](docs/cli-and-artifacts.md#steric-replica-exchange-benchmark)
 
+## Results through #298, 2026-12-14
+
+After Wave 4, main took 21 merges through `fb1cb16d` (#298, merged at 2026-12-14T21:54:08Z),
+including the nine Wave 5 features. At #298 the workspace tests gave 1521 passed, 0 failed and 86
+ignored on the pinned host Rust 1.100.1. Python tools passed 45 tests, benchmark totals were 395
+including 4 environment skips that passed when rerun individually, and the two standard
+single-device lanes passed 222 tests. Pre-merge and post-merge CPU, GPU and hosted CI checks passed.
+
+- FerrumScore S0, S1 and S2 code was retired in #289, and the counts fell only for that deleted
+  behavior. #293 restored the missing PB2 aggregate ion metadata without changing preparation
+  results. No default changed.
+- `prepared-library build|inspect|verify` is experimental. `build` runs bounded
+  `--prepare-workers N` CPU threads, one by default, and writes rows in source order. Plain
+  `inspect` opens the directory and manifest, `inspect --row` checks one shard and `verify` checks
+  all shards. It has no resume or screen intake.
+- A same-source replay observation gave different results under Rust 1.85.1 and 1.100.1. Use matched
+  compilers for replay.
+- These results make no claim of all PB2 targets, AD4 screening, dual-device coverage, GPU speedup
+  or release. CR-06 reproduction on RTX 4070 Ti SUPER and the two-device integration test remain
+  BLOCKED. Draft #263 is blocked by unchecked indexing.
+
+[Ledger through #298 at `fb1cb16d`](docs/handoffs/2026-12-13/integration-queue-drain.md#post-wave-4-main-evidence-2026-12-14)
+
 ## Wave 4 results, 2026-12-14
+
+This Wave 4 record is historical. The results through #298 above supersede its counts and open
+items.
 
 Wave 4 merged 26 PRs, ending at accepted main `acd814a6` (#270, merged at 2026-12-14T13:24:32Z),
 with all checks finished by 2026-12-14T13:33:35Z. Across the 26 merges the workspace tests went

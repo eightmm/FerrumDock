@@ -1,6 +1,7 @@
 # FerrumDock project charter and execution roadmap
 
-Updated 2026-12-14 UTC against accepted `main` at the Wave 4 checkpoint, `acd814a6` (the PR `#270` merge, 2026-12-14T13:24:32Z), with all checks finished by 2026-12-14T13:33:35Z.
+Updated 2026-12-14 UTC against accepted `main` at `fb1cb16d` (the PR `#298` merge, 2026-12-14T21:54:08Z), with its reference run updated at 2026-12-14T22:00:27Z.
+The Wave 4 checkpoint was `acd814a6` (the PR `#270` merge, 2026-12-14T13:24:32Z), with all checks finished by 2026-12-14T13:33:35Z.
 The Wave 3 checkpoint was `59d571c6c4` (the PR `#194` merge, 2026-12-14T02:14:25Z), ending at 2026-12-14T02:37:13Z.
 The end of Wave 2 on 2026-12-13 was `c2ff54cbf4` (the PR `#211` merge, 19:31:27 UTC). The Wave 2 snapshot at 18:31 UTC used `eb1022badb` (PR `#266`). The Wave 1
 snapshot is `1c72538` (PR `#218`), and the earlier December 13 Wave 0 snapshot is `29facd4` (PR `#281`). The December 10 snapshot covers
@@ -17,7 +18,43 @@ Read the repository rules and check the current revision before using this
 snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan.md),
 [Detailed backlog](docs/implementation-backlog.md), [Decision register](docs/open-decisions.md)
 
+## Verified state — 2026-12-14, through #298
+
+- After the Wave 4 checkpoint, main took 21 merges from #287 to #298, ending at `fb1cb16d` (#298,
+  merged 2026-12-14T21:54:08Z). They include the nine Wave 5 features #223, #226, #222, #233,
+  #247, #243, #246, #253 and #262, in that order. The others include the #289 FerrumScore
+  retirement, the #296 shared host SHA-256 refactor, and documentation, status, test, CI, host
+  toolchain and PB2 metadata work. Prepared heads were reconciled with main by ordinary merges
+  where needed, with no force push or history rewrite.
+- At #298 the locked offline workspace tests gave 1521 passed, 0 failed and 86 ignored. The FD-009
+  optimizer example passed 3 and the `search_policy_bench` example passed 14, outside that count.
+  Python tools passed 45 tests and benchmark totals were 395, with 4 environment skips that passed
+  when rerun individually. The two standard single-device lanes passed 222 tests in total.
+  Pre-merge and post-merge CPU, GPU and hosted CI checks passed at every merge. CPU CI alone is
+  insufficient for GPU claims.
+- #289 retired FerrumScore S0, S1 and S2 code across CPU, CUDA, CLI and kernels at the owner's
+  direction. Counts fell only for that deleted behavior, from 1593 to 1518 passed workspace tests,
+  104 to 86 ignored and 259 to 222 single-device tests. Historical records and attribution remain.
+- The pinned host Rust is 1.100.1 from #290, hosted Rust CI included, and was 1.85.1 through #289.
+  The device build stays isolated. A same-source replay on 1stp produced different evaluation
+  counts and top candidates under the two compilers. Use matched compilers for replay. No default
+  changed in this sequence.
+- #293 restored the five missing PB2 aggregate ion metadata fields with unchanged stage counts and
+  artifact hashes. This measures preparation only.
+- `prepared-library build|inspect|verify` is experimental. `build` uses bounded
+  `--prepare-workers N` CPU threads, one by default, and writes rows in source order. Plain
+  `inspect` opens the directory and manifest, `inspect --row` checks one shard and `verify` checks
+  all shards. It has no resume or screen intake.
+- Draft #263 at `260cf29b` is the only unmerged draft, blocked by unchecked public
+  `single_chi_groups` indexing and stale WS20 text. CR-06 reproduction on RTX 4070 Ti SUPER and the
+  two-device integration test remain BLOCKED. These records make no claim of all PB2 targets, AD4
+  screening, dual-device coverage or release.
+  [Ledger through #298 at `fb1cb16d`](docs/handoffs/2026-12-13/integration-queue-drain.md#post-wave-4-main-evidence-2026-12-14)
+
 ## Verified state — 2026-12-14, Wave 4
+
+This Wave 4 record is historical. The checkpoint through #298 above supersedes its counts and open
+items.
 
 - Wave 4 merged 26 PRs on top of the Wave 3 main, ending at accepted main `acd814a6` (#270, merged
   2026-12-14T13:24:32Z). All checks finished by 2026-12-14T13:33:35Z. Prepared heads were
@@ -40,7 +77,7 @@ snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan
   ligand, 49 receptor and 44/308 for all stages. Opt-in selected omission gave 303, 276, 56 and
   51/308. This is not docking success. Strict has 10 accepted rows with 27 ions and opt-in has 12
   with 30 ions. Five aggregate ion metadata fields are missing in each of those 22 rows, although the
-  actual preparation retained them. A follow-up is pending.
+  actual preparation retained them. A follow-up was pending at this checkpoint and landed in #293.
 - [#234](https://github.com/eightmm/FerrumDock/pull/234) was closed as superseded by
   [#245](https://github.com/eightmm/FerrumDock/pull/245) and
   [#269](https://github.com/eightmm/FerrumDock/pull/269), with its original 25 tests retained
@@ -612,16 +649,60 @@ duration is 1113 s in push run 49210305363 on head `b3961be5` and 1106 s in
 durations are pre-change observations and make no claim about hosted timing after the
 change.
 
-The workspace `Cargo.toml` adds test-profile overrides only (`debug = 0`,
-`opt-level` 2 for `fd-core` and `fd-scoring` and 1 for `fd-optim`). Debug
-assertions, overflow checks, the release and `dev` profiles, scientific
-defaults and budgets keep their existing behavior. One local cold comparison on
+The workspace `Cargo.toml` adds test-profile overrides only. Since #298 they are
+`debug = 0`, `opt-level` 2 for `fd-core` and `fd-scoring`, and 1 for `fd-optim`
+and `fd-cuda`, the small `fd-cuda` host build script included. Debug
+assertions, overflow checks, the release and `dev` profiles, CUDA kernels,
+scientific defaults and budgets keep their existing behavior. One local cold comparison on
 2026-12-14 at `b3961be5` with Rust 1.85.1, 3 build jobs, 3 test threads and a
 fresh target directory per run timed `cargo test --workspace --locked --offline`
-at 547.811 s with default settings and 223.425 s with the overrides. Both runs
+at 547.811 s with default settings and 223.425 s with the overrides then in place. Both runs
 reported 1400 passed and 104 ignored with matching test identities. This single
 local CPU test-suite measurement makes no docking, GPU or hosted CI performance
 claim.
+
+**Test timing after Wave 4, 2026-12-14.** #288 shrank repeated test setup and
+uses a focused build identity probe. Later PRs shared fixtures and host code, and
+#298 added the `fd-cuda` test override. The observed GitHub `reference` job on
+main took the durations below. Host Rust was 1.85.1 for #287 and #288 and 1.100.1
+for the rest. Runner variability and several overlapping changes allow no causal
+speedup claim.
+
+| Main merge | Run | Job | CPU step |
+| --- | --- | --- | --- |
+| #287 | 49308469317 | 687 s | 427 s |
+| #288 | 49313604139 | 498 s | 283 s |
+| #294 | 49378762249 | 406 s | 215 s |
+| #297 | 49394096604 | 480 s | 246 s |
+| #298 | 49402344227 | 374 s | 193 s |
+
+For #298 a local CPU-only `fd-cuda --lib` trial gave 89 passed and 21 ignored
+with an identical inventory in both settings. Warm runs took 9.68 and 9.69 s with
+the previous profile and 3.39 and 3.37 s with the `fd-cuda` override given on the
+command line. From an empty target, the cold `cargo test` wall time, compilation and
+execution included, was 21.90 s with the previous profile, 16.81 s with the override and
+16.49 s for the candidate itself. Compilation alone took 12.22, 13.43 and 13.11 s in the same
+order, so compile time rose slightly with the override and the candidate.
+
+A local equal CPU comparison on one host used Rust 1.100.1, locked offline, 3
+build jobs and 3 test threads. Each timed run covered `cargo test --workspace`
+and the 395 Python `benchmarks/tests` cases with the usual 4 environment skips.
+Other local builds were paused, and each tree had its own empty target and two
+warm totals. All baseline test names and outcomes were retained. #297 and #298
+each have three more passing Rust cases than #293, and leftover temporary directories went from 12 to
+zero.
+
+| Main merge | Cold total | Warm totals | Warm mean |
+| --- | --- | --- | --- |
+| #293 | 178.66 s | 124.99 s, 125.34 s | 125.165 s |
+| #297 | 171.45 s | 118.32 s, 118.13 s | 118.225 s |
+| #298 | 172.68 s | 111.53 s, 112.16 s | 111.845 s |
+
+An earlier #293 and #297 comparison overlapped other integration builds. Its warm
+means were 128.65 and 130.315 s, so #297 was 1.29% slower there, with Rust user
+CPU at 255.215 and 241.80 s. Its single empty-target comparison under load took
+178.78 and 198.39 s. These local timings support no docking, GPU, hosted CI or
+deployment performance claim.
 
 On clean `main` baseline `53b663e` with Rust 1.85.1, the release workspace run
 passed **499 passed, 0 failed, 33 ignored**, the separate `fd009_optimizer_bench`
