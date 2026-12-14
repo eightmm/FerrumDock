@@ -5,13 +5,14 @@
 //! with its pre/post objective breakdown, work spent and checks. A candidate
 //! that fails any check keeps its rigid result and is reported as rejected.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use fd_chem::ensemble::{EnsembleMember, LigandEnsemble, ReceptorEnsemble};
 use fd_chem::sidechains::{rotamer_modes, sidechain_strain_pairs};
 use fd_chem::{build_molecular_system_with_profile, MoleculeRole};
-use fd_core::{MolecularKinematics, Objective, Pose, UnitQuaternion, Vec3};
+use fd_core::{EvalError, MolecularKinematics, Objective, Pose, UnitQuaternion, Vec3};
 use fd_optim::conformer::kabsch_align;
 use fd_optim::{minimize, BfgsOptions};
 use fd_scoring::profiles::TypedSite;
@@ -436,7 +437,31 @@ fn check_receptor(
 struct Outcome {
     json: String,
     refined: bool,
-    evaluations: usize,
+    work: Work,
+}
+
+/// Objective work attempted for one candidate. Counted before each call, so
+/// failed evaluations and rejected candidates keep the work they spent.
+#[derive(Clone, Copy, Default)]
+struct Work {
+    optimizer: usize,
+    oracle: usize,
+}
+
+struct Counted<'a, O> {
+    inner: &'a O,
+    calls: &'a Cell<usize>,
+}
+
+impl<O: Objective> Objective for Counted<'_, O> {
+    fn dimension(&self) -> usize {
+        self.inner.dimension()
+    }
+
+    fn evaluate(&self, point: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
+        self.calls.set(self.calls.get() + 1);
+        self.inner.evaluate(point, gradient)
+    }
 }
 
 fn refine_one(
@@ -444,10 +469,12 @@ fn refine_one(
     oracle: &JointSidechainOracle<'_>,
     ligand: &EnsembleMember,
     candidate: &PairCandidate,
-) -> Result<(String, usize), String> {
+    work: &mut Work,
+) -> Result<String, String> {
     let target = &candidate.original.coords;
     let pose = recover_pose(&setup.kinematics, ligand, target)?;
     let chis = oracle.reference_chis().to_vec();
+    work.oracle += 1;
     let pre = oracle.evaluate(&pose, &chis).map_err(|e| e.to_string())?;
     let chart =
         JointSidechainChart::new(oracle, pose.clone(), chis.clone()).map_err(|e| e.to_string())?;
@@ -457,8 +484,16 @@ fn refine_one(
         max_iterations: MAX_EVALUATIONS,
         ..Default::default()
     };
-    let result = minimize(&chart, &x0, &options).map_err(|e| e.to_string())?;
+    let calls = Cell::new(0);
+    let counted = Counted {
+        inner: &chart,
+        calls: &calls,
+    };
+    let result = minimize(&counted, &x0, &options);
+    work.optimizer = calls.get();
+    let result = result.map_err(|e| e.to_string())?;
     let (pose_after, chis_after) = chart.decode(&result.point).map_err(|e| e.to_string())?;
+    work.oracle += 1;
     let post = oracle
         .evaluate(&pose_after, &chis_after)
         .map_err(|e| e.to_string())?;
@@ -487,7 +522,7 @@ fn refine_one(
             r#""residue":{},"chi_before_radians":{},"chi_after_radians":{},"#,
             r#""pre":{},"post":{},"#,
             r#""rigid_direct_energy":{},"pre_pairwise_minus_rigid_direct":{},"#,
-            r#""termination":"{:?}","optimizer_evaluations":{},"optimizer_iterations":{},"#,
+            r#""termination":"{:?}","optimizer_evaluations":{},"oracle_evaluations":{},"optimizer_iterations":{},"#,
             r#""mobile_prepared_atom_indices":[{}],"mobile_coords_angstrom":{},"#,
             r#""ligand_coords_angstrom":{}"#
         ),
@@ -499,13 +534,14 @@ fn refine_one(
         number(rigid),
         number(pre_e.ligand_fixed_inter + pre_e.ligand_mobile_inter + pre_e.ligand_intra - rigid),
         result.termination,
-        result.evaluations,
+        work.optimizer,
+        work.oracle,
         result.iterations,
         mobile_sites.join(","),
         coords_json(mobile_coords),
         coords_json(post.ligand_coords.iter().copied()),
     );
-    Ok((json, result.evaluations))
+    Ok(json)
 }
 
 /// Refine the best rigid candidates and return the report artifact bytes.
@@ -528,11 +564,11 @@ pub(crate) fn run(
     });
     order.truncate(limit.min(MAX_CANDIDATES));
     let mut rows = Vec::new();
-    let (mut spent, mut refined) = (0, 0);
     for &index in &order {
         let candidate = &candidates[index];
         let receptor = &receptors.members[candidate.receptor_index];
         let ligand = &ligands.members[candidate.ligand_index];
+        let mut work = Work::default();
         let outcome = Setup::new(
             receptor,
             ligand,
@@ -541,7 +577,7 @@ pub(crate) fn run(
         )
         .and_then(|setup| {
             let oracle = setup.oracle()?;
-            refine_one(&setup, &oracle, ligand, candidate)
+            refine_one(&setup, &oracle, ligand, candidate, &mut work)
         });
         let head = format!(
             r#"{{"start_ordinal":{},"receptor_member_id":{},"ligand_member_id":{},"#,
@@ -549,25 +585,37 @@ pub(crate) fn run(
             json_escape(&receptor.member_id),
             json_escape(&ligand.member_id)
         );
-        let o = match outcome {
-            Ok((body, evaluations)) => Outcome {
-                json: format!(r#"{head}"status":"refined",{body}}}"#),
-                refined: true,
-                evaluations,
-            },
-            Err(reason) => Outcome {
-                json: format!(
-                    r#"{head}"status":"rejected","reason":{},"fallback":"rigid-result-retained"}}"#,
-                    json_escape(&reason)
-                ),
-                refined: false,
-                evaluations: 0,
-            },
-        };
-        spent += o.evaluations;
-        refined += usize::from(o.refined);
-        rows.push(o.json);
+        rows.push(finish_row(&head, outcome, work));
     }
+    render_report(&rows)
+}
+
+/// Row for one candidate; a rejection keeps the work it actually spent.
+fn finish_row(head: &str, outcome: Result<String, String>, work: Work) -> Outcome {
+    match outcome {
+        Ok(body) => Outcome {
+            json: format!(r#"{head}"status":"refined",{body}}}"#),
+            refined: true,
+            work,
+        },
+        Err(reason) => Outcome {
+            json: format!(
+                r#"{head}"status":"rejected","reason":{},"optimizer_evaluations":{},"oracle_evaluations":{},"fallback":"rigid-result-retained"}}"#,
+                json_escape(&reason),
+                work.optimizer,
+                work.oracle
+            ),
+            refined: false,
+            work,
+        },
+    }
+}
+
+/// Report totals are the sums over every candidate row, rejected included.
+fn render_report(rows: &[Outcome]) -> CliResult<String> {
+    let spent: usize = rows.iter().map(|o| o.work.optimizer).sum();
+    let oracle_spent: usize = rows.iter().map(|o| o.work.oracle).sum();
+    let refined = rows.iter().filter(|o| o.refined).count();
     let mut text = String::new();
     write!(
         text,
@@ -577,19 +625,77 @@ pub(crate) fn run(
             r#""scope":"ligand SE(3)+torsions and one single-chi receptor side chain; "#,
             r#"mobile-mobile pair energy is constant for one chi and omitted; the rigid ensemble output is unchanged","#,
             r#""max_candidates":{},"max_evaluations_per_candidate":{},"#,
-            r#""candidates_considered":{},"refined":{},"rejected":{},"optimizer_evaluations":{},"#,
+            r#""candidates_considered":{},"refined":{},"rejected":{},"optimizer_evaluations":{},"oracle_evaluations":{},"#,
             r#""candidates":[{}]}}"#,
             "\n"
         ),
         number(KT),
         MAX_CANDIDATES,
         MAX_EVALUATIONS,
-        order.len(),
+        rows.len(),
         refined,
-        order.len() - refined,
+        rows.len() - refined,
         spent,
-        rows.join(",")
+        oracle_spent,
+        rows.iter().map(|o| o.json.as_str()).collect::<Vec<_>>().join(",")
     )
     .map_err(exec_err)?;
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fails on the first call: the initial BFGS evaluation propagates (line-search trials are absorbed).
+    struct FailsFirst<'a>(&'a Cell<usize>);
+
+    impl Objective for FailsFirst<'_> {
+        fn dimension(&self) -> usize {
+            1
+        }
+
+        fn evaluate(&self, p: &[f64], g: &mut [f64]) -> Result<f64, EvalError> {
+            if self.0.get() == 1 {
+                return Err(EvalError::NonFinite("test objective"));
+            }
+            g[0] = 2.0 * (p[0] - 3.0);
+            Ok((p[0] - 3.0).powi(2))
+        }
+    }
+
+    #[test]
+    fn rejected_rows_and_totals_keep_attempted_work() {
+        // Real counted Objective error: the first invocation fails.
+        let calls = Cell::new(0);
+        let stub = FailsFirst(&calls);
+        let counted = Counted {
+            inner: &stub,
+            calls: &calls,
+        };
+        let err = minimize(&counted, &[0.0], &BfgsOptions::default()).unwrap_err();
+        let attempted = Work {
+            optimizer: calls.get(),
+            oracle: 1,
+        };
+        assert_eq!((attempted.optimizer, attempted.oracle), (1, 1));
+        let spent = finish_row("{\"k\":1,", Err(err.to_string()), attempted);
+        let setup_failure = finish_row("{\"k\":2,", Err("setup".into()), Work::default());
+        let done = Work {
+            optimizer: 7,
+            oracle: 2,
+        };
+        let refined = finish_row("{\"k\":3,", Ok("\"x\":0".into()), done);
+        assert!(spent
+            .json
+            .contains(r#""optimizer_evaluations":1,"oracle_evaluations":1,"#));
+        assert!(setup_failure
+            .json
+            .contains(r#""optimizer_evaluations":0,"oracle_evaluations":0,"#));
+        let report = render_report(&[spent, setup_failure, refined]).unwrap();
+        assert!(report.contains(r#""candidates_considered":3,"refined":1,"rejected":2,"optimizer_evaluations":8,"oracle_evaluations":3,"#));
+        assert!(report.contains(&format!(
+            r#""max_evaluations_per_candidate":{MAX_EVALUATIONS},"#
+        )));
+    }
 }
