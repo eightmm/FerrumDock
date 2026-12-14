@@ -12,8 +12,9 @@ mod stereo_guard;
 
 pub use bounds::{distance_bounds, DistanceBounds};
 pub use embed::{
-    embed, embed_and_prepare, Conformer, EmbedOptions, EmbeddedPreparedMember, Ensemble,
-    MemberPreparationFailure, PreparedEnsemble, PreparedMember, Rejections, EMBEDDED_SMILES_SCHEMA,
+    derive_member_seed, embed, embed_and_prepare, rederive_member, Conformer, EmbedOptions,
+    EmbeddedPreparedMember, Ensemble, MemberPreparationFailure, PreparedEnsemble, PreparedMember,
+    Rejections, EMBEDDED_SMILES_SCHEMA,
 };
 pub use graph::{Atom, Edge, EmbeddingSource, Graph, Origin};
 pub use metric::aligned_rmsd;

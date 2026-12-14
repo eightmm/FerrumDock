@@ -10,7 +10,7 @@ use crate::native_ligand::{
 use crate::stereo::{BondStereo, ChiralParity};
 use crate::PreparedMolecule;
 use fd_core::Vec3;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug)]
 pub struct EmbedOptions {
@@ -40,6 +40,13 @@ pub struct Conformer {
     pub coordinates: Vec<Vec3>,
     pub refinement_steps: usize,
 }
+/// Seed of logical candidate `member_id` under run seed `seed`; the same rule
+/// [`embed`] applies, so a stored label's deterministic relation to `seed` can
+/// be checked without claiming [`embed`] was rerun.
+pub fn derive_member_seed(seed: u64, member_id: u64) -> u64 {
+    metric::mix(seed ^ metric::mix(member_id))
+}
+
 impl Conformer {
     pub fn source_state_id(&self) -> &str {
         &self.source_state_id
@@ -112,6 +119,83 @@ fn explicit_atom_ids(graph: &Graph) -> Vec<NativeAtomId> {
             }
         })
         .collect()
+}
+
+/// Reconstruct an authoritative Vina [`EmbeddedPreparedMember`] from an
+/// admitted SMILES [`Graph`] and the explicit-atom coordinates persisted on a
+/// stored molecule and hydrogen ledger, through the same native validation and
+/// preparation path as [`Conformer::prepared_molecule`].
+///
+/// Equality with the persisted molecule, ledgers and explicit-H atom map proves
+/// every derived field (typing, torsion tree, charges, ledgers, provenance) is
+/// what the preparation policy produces without re-embedding. The member label
+/// is copied, not attested.
+pub fn rederive_member(
+    graph: &Graph,
+    molecule: &PreparedMolecule<NativeAtom>,
+    hydrogens: &[HydrogenProvenance],
+    member_id: u64,
+    member_seed: u64,
+) -> Result<EmbeddedPreparedMember, Error> {
+    let state = admitted_smiles_state(graph)?;
+    if molecule.provenance.schema_version != EMBEDDED_SMILES_SCHEMA
+        || molecule.provenance.molecule_id != state.state_id
+        || molecule.provenance.input_sha256 != state.provenance.source_sha256
+    {
+        return Err(Error::Input(
+            "stored molecule provenance disagrees with SMILES source state",
+        ));
+    }
+    let vec3_bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+    let ids = explicit_atom_ids(graph);
+    let mut seen_hydrogens = BTreeSet::new();
+    let mut at: BTreeMap<NativeAtomId, Vec3> = BTreeMap::new();
+    for h in hydrogens {
+        if !seen_hydrogens.insert(h.atom) {
+            return Err(Error::Input(
+                "stored member contains duplicate hydrogen coordinates",
+            ));
+        }
+        at.insert(h.atom, h.position_angstrom);
+    }
+    let mut seen_retained = BTreeSet::new();
+    for a in &molecule.atoms {
+        if !seen_retained.insert(a.raw.id) {
+            return Err(Error::Input(
+                "stored member contains duplicate retained atom coordinates",
+            ));
+        }
+        if let Some(&h_pos) = at.get(&a.raw.id) {
+            if a.element != crate::Element::H
+                || a.raw.element != crate::Element::H
+                || vec3_bits(h_pos) != vec3_bits(a.raw.position_angstrom)
+            {
+                return Err(Error::Input(
+                    "stored retained atom coordinate disagrees with hydrogen ledger",
+                ));
+            }
+        } else {
+            at.insert(a.raw.id, a.raw.position_angstrom);
+        }
+    }
+    if at.len() != ids.len() {
+        return Err(Error::Input(
+            "stored member explicit atom coordinates disagree with graph",
+        ));
+    }
+    let coordinates = ids
+        .iter()
+        .map(|id| at.get(id).copied())
+        .collect::<Option<Vec<_>>>()
+        .ok_or(Error::Input("stored member lacks a graph atom coordinate"))?;
+    Conformer {
+        source_state_id: state.state_id.clone(),
+        member_id,
+        member_seed,
+        coordinates,
+        refinement_steps: 0,
+    }
+    .prepared_molecule(graph, NativeProfile::Vina)
 }
 
 fn explicit_hydrogens_from_graph(
@@ -848,7 +932,7 @@ pub fn embed(g: &Graph, options: EmbedOptions) -> Result<Ensemble, Error> {
     let mut retained: Vec<Vec<Vec3>> = Vec::new();
     for k in 0..options.max_attempts {
         let member_id = options.first_member + k as u64;
-        let member_seed = metric::mix(options.seed ^ metric::mix(member_id));
+        let member_seed = derive_member_seed(options.seed, member_id);
         result.attempted += 1;
         let Ok(mut coords) = metric::initial(&bounds, member_seed) else {
             result.rejected.metric += 1;

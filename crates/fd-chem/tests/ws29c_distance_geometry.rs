@@ -2061,6 +2061,179 @@ fn prepared_member_typed_adapter_rejects_relabeled_merged_and_retained_hydrogen_
 }
 
 #[test]
+fn rederive_member_reconstructs_typed_member_and_rejects_mapping_tamper() {
+    use fd_chem::native_ligand::NativeProfile;
+
+    let aromatic = parse_smiles("c1ccccc1[C@H](O)CCN").unwrap();
+    let kekule = parse_smiles("C1=CC=CC=C1[C@H](O)CCN").unwrap();
+    let embedded = embed(
+        &aromatic,
+        EmbedOptions {
+            seed: 42,
+            first_member: 7,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let conformer = &embedded.conformers[0];
+    assert_eq!(
+        conformer.member_seed,
+        derive_member_seed(42, conformer.member_id)
+    );
+    let original = conformer
+        .prepared_molecule(&aromatic, NativeProfile::Vina)
+        .unwrap();
+    let reconstructed = rederive_member(
+        &aromatic,
+        &original.molecule,
+        &original.hydrogens,
+        original.member_id,
+        original.member_seed,
+    )
+    .unwrap();
+    assert_eq!(reconstructed, original);
+
+    // `rederive_member` copies caller-supplied `(member_id, member_seed)` labels
+    // without re-running `embed`, while recomputing authoritative charges.
+    let alt_seed = derive_member_seed(42, 11);
+    let relabeled = rederive_member(
+        &aromatic,
+        &original.molecule,
+        &original.hydrogens,
+        11,
+        alt_seed,
+    )
+    .unwrap();
+    assert_eq!((relabeled.member_id, relabeled.member_seed), (11, alt_seed));
+    assert_eq!(relabeled.chemical_graph_id(), original.chemical_graph_id());
+    assert_eq!(relabeled.source_state_id(), original.source_state_id());
+    assert_eq!(relabeled.charges, original.charges);
+    assert_eq!(relabeled.hydrogens, original.hydrogens);
+    assert_eq!(relabeled.stereo_atom_ids, original.stereo_atom_ids);
+    assert_ne!(
+        relabeled.molecule.provenance.preparation_options,
+        original.molecule.provenance.preparation_options
+    );
+
+    let mut charge_tampered = original.molecule.clone();
+    charge_tampered.atoms[0].raw.partial_charge_e += 0.05;
+    charge_tampered.atoms[1].raw.partial_charge_e -= 0.05;
+    let from_charge_tampered = rederive_member(
+        &aromatic,
+        &charge_tampered,
+        &original.hydrogens,
+        original.member_id,
+        original.member_seed,
+    )
+    .unwrap();
+    assert_eq!(from_charge_tampered, original);
+    assert_ne!(from_charge_tampered.molecule, charge_tampered);
+
+    // Foreign graphs (even with matching chemical_graph_id) and mapping tamper fail closed.
+    assert!(matches!(
+        rederive_member(
+            &kekule,
+            &original.molecule,
+            &original.hydrogens,
+            original.member_id,
+            original.member_seed
+        ),
+        Err(Error::Input(_))
+    ));
+    let sdf = parse_sdf_2d(ETHANOL.as_bytes()).unwrap();
+    assert!(matches!(
+        rederive_member(
+            &sdf,
+            &original.molecule,
+            &original.hydrogens,
+            original.member_id,
+            original.member_seed
+        ),
+        Err(Error::Input(_))
+    ));
+
+    let mut dup_h = original.hydrogens.clone();
+    dup_h.push(original.hydrogens[0].clone());
+    assert!(matches!(
+        rederive_member(
+            &aromatic,
+            &original.molecule,
+            &dup_h,
+            original.member_id,
+            original.member_seed
+        ),
+        Err(Error::Input(_))
+    ));
+
+    let mut dup_retained = original.molecule.clone();
+    dup_retained.atoms[1].raw.id = dup_retained.atoms[0].raw.id;
+    assert!(matches!(
+        rederive_member(
+            &aromatic,
+            &dup_retained,
+            &original.hydrogens,
+            original.member_id,
+            original.member_seed
+        ),
+        Err(Error::Input(_))
+    ));
+
+    let mut polar_mismatch = original.molecule.clone();
+    let polar_idx = original
+        .hydrogens
+        .iter()
+        .find_map(|h| h.prepared_index)
+        .unwrap();
+    polar_mismatch.atoms[polar_idx].raw.position_angstrom.x += 0.01;
+    assert!(matches!(
+        rederive_member(
+            &aromatic,
+            &polar_mismatch,
+            &original.hydrogens,
+            original.member_id,
+            original.member_seed
+        ),
+        Err(Error::Input(_))
+    ));
+
+    let mut missing_h = original.hydrogens.clone();
+    let merged_pos = missing_h
+        .iter()
+        .position(|h| h.prepared_index.is_none())
+        .unwrap();
+    missing_h.remove(merged_pos);
+    assert!(matches!(
+        rederive_member(
+            &aromatic,
+            &original.molecule,
+            &missing_h,
+            original.member_id,
+            original.member_seed
+        ),
+        Err(Error::Input(_))
+    ));
+
+    let mut inverted_mol = original.molecule.clone();
+    for atom in &mut inverted_mol.atoms {
+        atom.raw.position_angstrom.x = -atom.raw.position_angstrom.x;
+    }
+    let mut inverted_h = original.hydrogens.clone();
+    for h in &mut inverted_h {
+        h.position_angstrom.x = -h.position_angstrom.x;
+    }
+    assert!(matches!(
+        rederive_member(
+            &aromatic,
+            &inverted_mol,
+            &inverted_h,
+            original.member_id,
+            original.member_seed
+        ),
+        Err(Error::Geometry(_))
+    ));
+}
+
+#[test]
 fn prepared_member_typed_adapter_rejects_foreign_isotope_and_inconsistent_charge_receipts() {
     use fd_chem::native_ligand::{NativeProfile, PartialChargeModel};
 

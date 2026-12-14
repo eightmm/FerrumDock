@@ -3,14 +3,14 @@
 use super::*;
 use std::path::PathBuf;
 
-pub(super) fn random_id() -> io::Result<String> {
+pub(crate) fn random_id() -> io::Result<String> {
     let mut nonce = [0u8; 32];
     File::open("/dev/urandom")?.read_exact(&mut nonce)?;
     Ok(sha256_hex(&nonce))
 }
 
-pub(super) struct Staging {
-    pub(super) path: PathBuf,
+pub(crate) struct Staging {
+    pub(crate) path: PathBuf,
     published: bool,
 }
 
@@ -27,7 +27,7 @@ impl Staging {
         Ok(parent.join(format!(".fd-stage-{id}")))
     }
 
-    pub(super) fn new(parent: &Path, id: &str) -> io::Result<Self> {
+    pub(crate) fn new(parent: &Path, id: &str) -> io::Result<Self> {
         let path = Self::path_of(parent, id)?;
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -57,7 +57,7 @@ impl Staging {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn publish(mut self, dest: &Path) -> io::Result<()> {
+    pub(crate) fn publish(mut self, dest: &Path) -> io::Result<()> {
         use rustix::fs::{renameat_with, RenameFlags, CWD};
         renameat_with(CWD, &self.path, CWD, dest, RenameFlags::NOREPLACE)?;
         self.published = true;
@@ -69,7 +69,7 @@ impl Staging {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn publish(self, _dest: &Path) -> io::Result<()> {
+    pub(crate) fn publish(self, _dest: &Path) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Parquet preview publication requires Linux no-replace rename",
