@@ -1,0 +1,1724 @@
+[
+  {
+    "number": 186,
+    "title": "[P0] Consolidate product modes, shared execution policy and evidence-gated pruning (WS03/04/19/25/26)",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "plan/2026-12-10-product-scope-pruning",
+      "sha": "d94fefe6af87f19c0156e9afac17144f1b7652f8",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "9d717d3aedc275575076f6f3c838021384b02e7e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "coordination"
+  },
+  {
+    "number": 187,
+    "title": "[P0] Close native receptor and raw-to-dock chemistry with verified conformer preparation (WS29)",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "plan/2026-12-10-native-chemistry-closure",
+      "sha": "87108d1c73cb19d75c64587a99df03cc2fdf33cc",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "9d717d3aedc275575076f6f3c838021384b02e7e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "coordination"
+  },
+  {
+    "number": 188,
+    "title": "[P0] Wire fd-result-v1 to all result sinks and unify candidate finalization (WS13/15/17/28)",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "plan/2026-12-10-canonical-result-finalization",
+      "sha": "db5c8d2a4654a1cfd478775340c6cbc279878b69",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "9d717d3aedc275575076f6f3c838021384b02e7e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "coordination"
+  },
+  {
+    "number": 189,
+    "title": "[P0/P1] Resolve CUDA numerical regression and qualify sustained paired-batch runtime (WS02/05/06/08/14/16/27/30)",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "plan/2026-12-10-gpu-runtime-qualification",
+      "sha": "b455f7f61d5ce83981000811b1a9072381f3f0ec",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "9d717d3aedc275575076f6f3c838021384b02e7e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "coordination"
+  },
+  {
+    "number": 190,
+    "title": "[P1] Narrow resident MC research to soft-core and cooperative high-torsion search (WS04/10/15/19/25)",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "plan/2026-12-10-search-policy-selection",
+      "sha": "916d70b305fd987fce635f9da13a589a0cc07183",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "9d717d3aedc275575076f6f3c838021384b02e7e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "coordination"
+  },
+  {
+    "number": 191,
+    "title": "[P1] Complete classical AD4 and qualify FerrumScore interaction profiles (WS07/09/10/21–23)",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "plan/2026-12-10-scoring-closure",
+      "sha": "9867d6449d7cd310e4df391dfb3f143302ca8df1",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "9d717d3aedc275575076f6f3c838021384b02e7e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "coordination"
+  },
+  {
+    "number": 192,
+    "title": "[P1] Qualify pocket/conformer ensembles, joint side-chain refinement and explicit restraints (WS13/18/20/24/29E)",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "plan/2026-12-10-ensemble-flexible-docking",
+      "sha": "7197f5232af4775854c49a8636b9b86b789b4e13",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "9d717d3aedc275575076f6f3c838021384b02e7e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "coordination"
+  },
+  {
+    "number": 194,
+    "title": "feat(optim): select steric-cooperative-v1 with checkpoint hard-bank promotion",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/steric-cooperative-v1",
+      "sha": "338fcb73294a2f7e2a707be185b99b9d60767d2f",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "ec4c87ed85eec478651d80624399b6d0b1742497",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "cuda_search"
+  },
+  {
+    "number": 207,
+    "title": "feat(chem,cli): add opt-in native disulfide inference and outside-box incomplete residue omission",
+    "state": "open",
+    "draft": false,
+    "head": {
+      "ref": "feat/ws29-native-receptor-disulfides-and-distant-box",
+      "sha": "f9253afda6247c49c900d2657690fa80617f5359",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "foundation"
+  },
+  {
+    "number": 208,
+    "title": "feat(chem): support 3D SDF wedges, phosphorus, and acyclic C=N E/Z stereo in native ligand prep",
+    "state": "open",
+    "draft": false,
+    "head": {
+      "ref": "feat/ws29-native-ligand-sdf-p-cn",
+      "sha": "eecb342d75b865325d80f928cbb3efc3a3f68c60",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "foundation"
+  },
+  {
+    "number": 209,
+    "title": "fix(bench): fail closed on PoseBusters validity and seal full-cohort receipts",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "fix/pb-v2-validity-and-provenance",
+      "sha": "96c93a3bf92f5a49a7281dba9f793473f107f821",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "benchmark"
+  },
+  {
+    "number": 210,
+    "title": "fix(chem): invalidate stale preparation caches across same-version builds",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "fix/native-prep-cache-build-identity",
+      "sha": "7094ffe64aea4a3a1e13b135a73bb406461cc063",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "foundation"
+  },
+  {
+    "number": 211,
+    "title": "feat(cli): opt-in resident-wide screen preset and replay identity (#186 S2)",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/screen-resident-wide-preset",
+      "sha": "fac43ba8d73a5c8beaffbc3a1b48666dbfc940ed",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "screening"
+  },
+  {
+    "number": 212,
+    "title": "[P0] Implement selected Steric Cooperative MC in shared CPU/CUDA docking runtime",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "plan/steric-cooperative-resident-closure",
+      "sha": "baa34b67d3cf269095cc82f4cdc5eddd4e098844",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "coordination"
+  },
+  {
+    "number": 213,
+    "title": "[P0] Finish canonical sink and single finalization path after #206",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "plan/canonical-sink-finalization-closure",
+      "sha": "9b9fa64b2adb23c0a9ca096bc51ecbf42f1f6490",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "coordination"
+  },
+  {
+    "number": 214,
+    "title": "[P0/P1] Full native docking engine — coordinated implementation and agent execution spec",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "plan/full-native-engine-agent-spec-2026-12-11",
+      "sha": "b1d4d274f4231353d21f4cd4bf96b6e01c22bece",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "coordination"
+  },
+  {
+    "number": 215,
+    "title": "test: capture per-pose CR-06 cooperative optimizer mismatch evidence",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "test/cr06-cooperative-gate-diagnostics",
+      "sha": "41f42b6afc47d8513cdc7da99b355a13c4aa6767",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "cuda_search"
+  },
+  {
+    "number": 216,
+    "title": "refactor: share FP64 Cartesian bond and angle terms",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "refactor/shared-fp64-bonded-analytics",
+      "sha": "08e3210eecdee8ded8b031446836ba941fcb5b60",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "optimization"
+  },
+  {
+    "number": 217,
+    "title": "fix: qualify canonical direct-rescored docking results",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "fix/shared-direct-finalization",
+      "sha": "37cd5fd4825e3f4da89a415c0c03b7526ef4f55c",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "canonical"
+  },
+  {
+    "number": 218,
+    "title": "feat: export canonical dock results as TSV",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/canonical-single-dock-tsv",
+      "sha": "ce52a1243c5a9558cd1db2e7d163b3d1cf9a5e48",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "canonical"
+  },
+  {
+    "number": 219,
+    "title": "ci: isolate pinned Rust toolchain state per reference job",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "ci/job-local-rustup",
+      "sha": "4545f710c9f2fda72ec9af4b41812c17be0935b8",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "foundation"
+  },
+  {
+    "number": 220,
+    "title": "feat: detect bounded receptor-only voxel cavities",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/bounded-receptor-cavities",
+      "sha": "f88b93b5a0b95a42a0395d3fd7853d6a0e3033f8",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "pockets"
+  },
+  {
+    "number": 221,
+    "title": "feat: publish canonical terminal results per CPU docking seed",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/canonical-cpu-multiseed",
+      "sha": "42102d2f05e763cc6c402bb7c1e4730b65f1548e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "fix/shared-direct-finalization",
+      "sha": "37cd5fd4825e3f4da89a415c0c03b7526ef4f55c",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "canonical"
+  },
+  {
+    "number": 222,
+    "title": "feat: adapt prepared native 3D SDF ligands to the Vina docking graph",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/typed-native-sdf-docking-graph",
+      "sha": "b00eb2675623548cbe912087988798ad33274a6f",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 223,
+    "title": "feat: retain prepared native conformer ensembles in memory",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/prepared-native-conformer-ensemble",
+      "sha": "473b9ae19479307f229b1b1c7412f5cd9c6c687e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 224,
+    "title": "fix: preserve rejected joint-refinement work in ensemble reports",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "fix/joint-refinement-rejected-work",
+      "sha": "230fe102c151ffd09894df919d5836f83e591ce3",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "geometry"
+  },
+  {
+    "number": 225,
+    "title": "feat: route automatic cavities into native CPU pocket docking",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/auto-pocket-cpu-routing",
+      "sha": "bd2f3eb7a944f0ca7c7442403460cc5801ff22c2",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/bounded-receptor-cavities",
+      "sha": "f88b93b5a0b95a42a0395d3fd7853d6a0e3033f8",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "pockets"
+  },
+  {
+    "number": 226,
+    "title": "feat: distinguish ordered chemical identity from conformer lineage",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/native-chemical-graph-identity",
+      "sha": "6afeb21b92ce32c48b63dc497aa5f8693f867d84",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/prepared-native-conformer-ensemble",
+      "sha": "473b9ae19479307f229b1b1c7412f5cd9c6c687e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 227,
+    "title": "feat: prepare explicitly declared isolated receptor divalent ions",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/native-receptor-fixed-divalent-ions",
+      "sha": "d3a0c3a1ceb2136dc9c252bab85139ed4dc57ac6",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/ws29-native-receptor-disulfides-and-distant-box",
+      "sha": "f9253afda6247c49c900d2657690fa80617f5359",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 228,
+    "title": "feat: compute bounded FP64 heavy-atom contact fingerprints",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/heavy-atom-contact-fingerprint",
+      "sha": "a19f65d7462fdcb88c6b6e08e2ef45d58e08186d",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "geometry"
+  },
+  {
+    "number": 229,
+    "title": "refactor: share analytic Cartesian torsion and planar gradients",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "refactor/shared-fp64-torsion-planarity",
+      "sha": "7cea7be7820cb1f2316f7bb7e53d2b2eaf22cc46",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "refactor/shared-fp64-bonded-analytics",
+      "sha": "08e3210eecdee8ded8b031446836ba941fcb5b60",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "optimization"
+  },
+  {
+    "number": 230,
+    "title": "feat: stream bounded SMILES library records",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/stream-smiles-library-rows",
+      "sha": "f04a68a986d25d99967c3f9c46737cd8003e960f",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "screening"
+  },
+  {
+    "number": 231,
+    "title": "feat: relax Cartesian coordinates with optional fixed atoms",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/cartesian-fixed-atom-opt00",
+      "sha": "a6f28739b048381bd3b11e0cd4b20edc4bea039d",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "refactor/shared-fp64-torsion-planarity",
+      "sha": "7cea7be7820cb1f2316f7bb7e53d2b2eaf22cc46",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "optimization"
+  },
+  {
+    "number": 232,
+    "title": "feat: adapt native PDB receptors to the typed Vina graph",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/typed-native-pdb-receptor",
+      "sha": "babdff1510563de52656031442867cbd8dfc83e2",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/native-receptor-fixed-divalent-ions",
+      "sha": "d3a0c3a1ceb2136dc9c252bab85139ed4dc57ac6",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 233,
+    "title": "feat: prepare typed Vina ligands from embedded SMILES",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/typed-native-smiles-embedding",
+      "sha": "bdcb3c38e800fd68fad8c80ec9b9c599b1368e85",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/typed-native-sdf-docking-graph",
+      "sha": "b00eb2675623548cbe912087988798ad33274a6f",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 234,
+    "title": "feat: qualify explicit native receptor policies in PB2 preparation",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/pb2-native-receptor-prep-policies",
+      "sha": "bbc44b6c4832d5cf1fa739aaa8014a2943cbb5e2",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 235,
+    "title": "Pack compatible subsets of automatic CUDA screen tickets",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/partial-auto-ragged-screen",
+      "sha": "916fc4833e3238b21d162da0d84c32ee7494edd4",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "screening"
+  },
+  {
+    "number": 236,
+    "title": "Audit independent PoseBusters v2 preparation blockers",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/pb2-prep-stage-audit",
+      "sha": "d04795a3d311a2325fd14fe6fbc1e5f24fc7787b",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 237,
+    "title": "Compare exact paired PoseBusters v2 result receipts",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/pb2-paired-receipt-analysis",
+      "sha": "8fab9a4440974465b25ee9be4d977ad37fe803ae",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "benchmark"
+  },
+  {
+    "number": 238,
+    "title": "Keep known work on failed PoseBusters docking rows",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/pb2-failure-engine-effort",
+      "sha": "17fd26a32227100415ed8e77a5300912f9840fe3",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "fix/pb-v2-validity-and-provenance",
+      "sha": "96c93a3bf92f5a49a7281dba9f793473f107f821",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "benchmark"
+  },
+  {
+    "number": 239,
+    "title": "Expose counted CPU Independent MC search evaluations",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/cpu-mc-search-evaluation-budget",
+      "sha": "b05b7906198c5268fc0dc9f37ac862aab2850f2c",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "benchmark"
+  },
+  {
+    "number": 240,
+    "title": "Publish hard-rescored canonical CPU screening results",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/canonical-cpu-screen-v1",
+      "sha": "0e6c3e75ac2596446aebf147762a3a88ae4d5de0",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/canonical-cpu-multiseed",
+      "sha": "42102d2f05e763cc6c402bb7c1e4730b65f1548e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "canonical"
+  },
+  {
+    "number": 241,
+    "title": "Read explicit V2000 carbon parity with validated 3D geometry",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/native-v2000-observed-carbon-stereo",
+      "sha": "6699d45bc7bd6aa051638ff4d21ee3ea2cf3481c",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/ws29-native-ligand-sdf-p-cn",
+      "sha": "eecb342d75b865325d80f928cbb3efc3a3f68c60",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 242,
+    "title": "Resume verified PoseBusters v2 terminal records",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/pb2-durable-journal-resume",
+      "sha": "1ba7a46986f29cf5888e3eb463c48e0126e09e06",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/pb2-failure-engine-effort",
+      "sha": "17fd26a32227100415ed8e77a5300912f9840fe3",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "benchmark"
+  },
+  {
+    "number": 243,
+    "title": "Build bounded native prepared SMILES library snapshots",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/prepared-smiles-library-snapshot",
+      "sha": "f689614938fee3edcdd801744eab5368d0808276",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/typed-native-smiles-embedding",
+      "sha": "bdcb3c38e800fd68fad8c80ec9b9c599b1368e85",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "screening"
+  },
+  {
+    "number": 244,
+    "title": "feat(chem): retain validated neutral EDO and GOL receptor groups",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/native-fixed-edo-gol-receptor",
+      "sha": "4a57f414af14d49655ebc15212bcefd2068b995e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/typed-native-pdb-receptor",
+      "sha": "babdff1510563de52656031442867cbd8dfc83e2",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 245,
+    "title": "feat(cli): wire observed native stereo and retained solvent into PB2 preparation",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/native-prep-observed-stereo-retained-solvent",
+      "sha": "fecd2aee15ac241a984f26f6046234f94427b5aa",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/native-fixed-edo-gol-receptor",
+      "sha": "4a57f414af14d49655ebc15212bcefd2068b995e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 246,
+    "title": "refactor(cli): verify prepared library rows through a bounded walk",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "refactor/prepared-library-checked-row-walk",
+      "sha": "d938ddb0cf55a366f46e59d3a5dcde6fa43d4f3d",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/prepared-smiles-library-snapshot",
+      "sha": "f689614938fee3edcdd801744eab5368d0808276",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "screening"
+  },
+  {
+    "number": 247,
+    "title": "feat(chem): integrate typed native conformers and explicit hydrogen lineage",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/native-typed-conformer-ensemble",
+      "sha": "c5288418e92e6668ae2d3084ad0c1488984d161f",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/typed-native-smiles-embedding",
+      "sha": "bdcb3c38e800fd68fad8c80ec9b9c599b1368e85",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "screening"
+  },
+  {
+    "number": 248,
+    "title": "feat(chem): preserve complete observed EDO/GOL hydrogen provenance",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/native-observed-solvent-hydrogens",
+      "sha": "f5b8ad5ac2754f313794aa4fbbbfb8c324ba652f",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/native-fixed-edo-gol-receptor",
+      "sha": "4a57f414af14d49655ebc15212bcefd2068b995e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 249,
+    "title": "feat(bench): expose verified receptor omission evidence in PB2 preparation",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/pb2-native-receptor-omission-receipts",
+      "sha": "081041c42d52cf576b4c9faa50ad6f290eace446",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/native-prep-observed-stereo-retained-solvent",
+      "sha": "fecd2aee15ac241a984f26f6046234f94427b5aa",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 250,
+    "title": "feat(optim): record same-model relative native conformer energy",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/native-conformer-relative-geometry-energy",
+      "sha": "3f9f8ca5292c044cb2ed7273edc39303404e5048",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/cartesian-fixed-atom-opt00",
+      "sha": "a6f28739b048381bd3b11e0cd4b20edc4bea039d",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "optimization"
+  },
+  {
+    "number": 251,
+    "title": "fix(chem): prove bounded saturated-ring substituent equivalence",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "fix/native-simple-ring-stereo-equivalence",
+      "sha": "c4e32fd12776f88ef1ad87bb18adc45789b06c32",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/native-v2000-observed-carbon-stereo",
+      "sha": "6699d45bc7bd6aa051638ff4d21ee3ea2cf3481c",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 252,
+    "title": "feat(chem): retain validated fixed sulfate for Vina and Vinardo",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/native-fixed-sulfate-receptor",
+      "sha": "a891e49c4df2eefc435aae54fff2f89d0d4c6e3e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/native-observed-solvent-hydrogens",
+      "sha": "f5b8ad5ac2754f313794aa4fbbbfb8c324ba652f",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 253,
+    "title": "feat(cli): prepare sharded ligand libraries with bounded workers",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/bounded-parallel-smiles-library-preparation",
+      "sha": "04e7babe792499a5c3e7d9d86a977a708501037a",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "refactor/prepared-library-checked-row-walk",
+      "sha": "d938ddb0cf55a366f46e59d3a5dcde6fa43d4f3d",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "screening"
+  },
+  {
+    "number": 254,
+    "title": "ci: isolate pinned Rust toolchain provisioning",
+    "state": "open",
+    "draft": false,
+    "head": {
+      "ref": "ci/isolated-pinned-rustup-home",
+      "sha": "3344073685ad9e520255c4d0a5a7688f337746f4",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "foundation"
+  },
+  {
+    "number": 255,
+    "title": "feat: integrate strict native preparation and PB2 sulfate evidence",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/pb2-strict-native-sulfate-preparation",
+      "sha": "2bbb99b05211f07c9ba4c6659a81c9e0c8b923d1",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/pb2-native-receptor-omission-receipts",
+      "sha": "081041c42d52cf576b4c9faa50ad6f290eace446",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 256,
+    "title": "Retain qualified standalone DMSO in native receptor preparation",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/native-fixed-dmso-receptor",
+      "sha": "efd2d2d8942426e6b3fea8e4758f772d515e76c5",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/native-fixed-sulfate-receptor",
+      "sha": "a891e49c4df2eefc435aae54fff2f89d0d4c6e3e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 257,
+    "title": "Wire fixed DMSO preparation into the native CLI and PoseBusters v2",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/pb2-native-fixed-dms-preparation",
+      "sha": "6cecdda7f6f5f8332a4407bf3c62def9d6576719",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/pb2-strict-native-sulfate-preparation",
+      "sha": "2bbb99b05211f07c9ba4c6659a81c9e0c8b923d1",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 258,
+    "title": "Couple two receptor side chains in FP64 joint refinement",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/joint-fp64-two-sidechains",
+      "sha": "fff10e0fe1af4f4241eb16d9c2a38a9e20c8972e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "geometry"
+  },
+  {
+    "number": 259,
+    "title": "Preserve observed GOL hydrogens while modeling one missing hydroxyl",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/native-fixed-gol-hydroxyl",
+      "sha": "ee0ce6690bd669f1e50ed7e5e3b7f67ff2e5c3ec",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/native-fixed-dmso-receptor",
+      "sha": "efd2d2d8942426e6b3fea8e4758f772d515e76c5",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 260,
+    "title": "Retain qualified standalone PEG in native receptor preparation",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/native-fixed-peg-receptor",
+      "sha": "e1a1adf17fbda10322de561708ebe9888116017d",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/native-fixed-gol-hydroxyl",
+      "sha": "ee0ce6690bd669f1e50ed7e5e3b7f67ff2e5c3ec",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 261,
+    "title": "Prepare observed neutral phosphorus stereo in native V2000 inputs",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/native-observed-phosphorus-stereo",
+      "sha": "8ec2a389034644a26dff71d39e116131c05019b0",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/pb2-native-fixed-dms-preparation",
+      "sha": "6cecdda7f6f5f8332a4407bf3c62def9d6576719",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 262,
+    "title": "Preserve sharded ligand library compatibility with typed conformers",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/typed-sharded-library-compatibility",
+      "sha": "747f045acb53110fba26405f73945ffd8a15119a",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/bounded-parallel-smiles-library-preparation",
+      "sha": "04e7babe792499a5c3e7d9d86a977a708501037a",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "screening"
+  },
+  {
+    "number": 263,
+    "title": "Refine two receptor side chains in ensemble docking",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/joint-two-sidechain-refinement",
+      "sha": "260cf29bda44e7b2c26a3fe781d1c89b9ea66811",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "fix/joint-refinement-rejected-work",
+      "sha": "230fe102c151ffd09894df919d5836f83e591ce3",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "geometry"
+  },
+  {
+    "number": 264,
+    "title": "Collect independent preparation failures for all PoseBusters targets",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/pb2-independent-preparation-evidence",
+      "sha": "3944856aecc684338dd648b7e0fee43d84636146",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/pb2-native-fixed-dms-preparation",
+      "sha": "6cecdda7f6f5f8332a4407bf3c62def9d6576719",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 265,
+    "title": "Validate severe undeclared contacts in prepared receptors",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/check-prepared-receptor-geometry",
+      "sha": "53fdc470b8e84344d9570cc4d5f8bb4b84e1135b",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "geometry"
+  },
+  {
+    "number": 266,
+    "title": "Validate canonical screen journal reuse against the expected execution",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/canonical-screen-seal-replay",
+      "sha": "75674a718dc3fb0a019abad1bf5f31300f7b884b",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/canonical-cpu-screen-v1",
+      "sha": "0e6c3e75ac2596446aebf147762a3a88ae4d5de0",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "canonical"
+  },
+  {
+    "number": 267,
+    "title": "Add a bounded reference for receptor–ligand heavy-atom contacts",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/bounded-receptor-ligand-contact",
+      "sha": "eb4c7676169996ac7f7e15abc3b40516cefbc37c",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "geometry"
+  },
+  {
+    "number": 268,
+    "title": "Compose native GOL and PEG preparation with observed phosphorus stereochemistry",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/native-composed-cofactor-phosphorus",
+      "sha": "70d725c67d12d7a138f1ec0f6ac9524ceba527b5",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/native-observed-phosphorus-stereo",
+      "sha": "8ec2a389034644a26dff71d39e116131c05019b0",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 269,
+    "title": "Validate composed native preparation receipts in PoseBusters v2",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/pb2-native-composed-receipts",
+      "sha": "2323a4210e50c12445839d352d983bc0871bd783",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/pb2-independent-preparation-evidence",
+      "sha": "3944856aecc684338dd648b7e0fee43d84636146",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 270,
+    "title": "Audit and clean isolated distant spectator ions from PDB inputs",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/audit-distant-pdb-spectator-cleanup",
+      "sha": "30eea23df1130500ed79b9e58e53882dd705e6a2",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 271,
+    "title": "fix: preserve terminal nitro groups in native ligand preparation",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "feat/native-terminal-nitro-stereo",
+      "sha": "910779024a4b5a7f7275bcaa55df25ce8fdb9c74",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "feat/native-composed-cofactor-phosphorus",
+      "sha": "70d725c67d12d7a138f1ec0f6ac9524ceba527b5",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "chemistry"
+  },
+  {
+    "number": 272,
+    "title": "fix(optim): fail closed on malformed pose geometry references and numeric overflow",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "fix/pose-geometry-reference-validation",
+      "sha": "345d33312226bfa793ee62f28cd976ca4fca2a41",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "foundation"
+  },
+  {
+    "number": 273,
+    "title": "fix(cli): require matching geometry receipts for post-refinement coordinates",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "fix/finalizer-post-geometry-contract",
+      "sha": "84eef3838c3480c53258f4269089ee7175208aeb",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "fix/shared-direct-finalization",
+      "sha": "37cd5fd4825e3f4da89a415c0c03b7526ef4f55c",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "canonical"
+  },
+  {
+    "number": 274,
+    "title": "[P0][I2] Complete native raw-to-dock CPU integration and preparation admission",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "plan/native-raw-dock-vertical-slice",
+      "sha": "a32e75f299fe1409b5ded70169cacab9788509d7",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "coordination"
+  },
+  {
+    "number": 275,
+    "title": "[P0][WS17] Integrate receptor, ligand and intermolecular physical admission",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "plan/strict-physical-pose-admission",
+      "sha": "74efef335a1c5ef5e60c52a95fbc0f8c42aa6dc6",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "coordination"
+  },
+  {
+    "number": 276,
+    "title": "[P1][I2] Connect verified typed prepared-library rows to bounded screening",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "plan/prepared-library-screen-intake",
+      "sha": "db380b442678d6b27b0d0ee4909d3f988f0fee99",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "coordination"
+  },
+  {
+    "number": 277,
+    "title": "[P0][WS28] Close canonical mixed-profile refinement and ensemble output",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "plan/canonical-ensemble-mixed-refine",
+      "sha": "c03712f091a059e6593a062d4bbc60eaf4185d2f",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "coordination"
+  },
+  {
+    "number": 278,
+    "title": "[P0][WS28/27] Extend canonical screening to verified shards and resident CUDA",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "plan/canonical-cuda-screen-shard-cutover",
+      "sha": "f333e177e98ddba0f844aab94b27d2e7b976bd0e",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "coordination"
+  },
+  {
+    "number": 279,
+    "title": "[P1][WS29/20] Integrate conformer energy lineage and bound geometry diagnostics",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "plan/conformer-energy-docking-provenance",
+      "sha": "811485fedc4b52394287de5d55bd07ab42459898",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "coordination"
+  },
+  {
+    "number": 280,
+    "title": "fix(cli): distinguish historical two-GPU evidence from open runtime qualification",
+    "state": "open",
+    "draft": true,
+    "head": {
+      "ref": "fix/status-capability-evidence-drift",
+      "sha": "a09ae99e03db046c879e88754c4298b88492d5e6",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "b64559ef8835d40b3d7cf5ae7fe0234901d08c04",
+      "repo": {
+        "full_name": "eightmm/FerrumDock"
+      }
+    },
+    "lane": "foundation"
+  }
+]
