@@ -265,7 +265,7 @@ pub fn prepare_pdb_receptor(
     options: &NativeReceptorOptions,
 ) -> Result<PreparedReceptor, NativeReceptorError> {
     check_fixed_ion_options(options)?;
-    let graph = source::parse_and_build_pdb(bytes, options)?;
+    let graph = source::parse_and_build_pdb(bytes, options, source::SourceLane::Export)?;
     finalize_receptor(graph, "pdb", options)
 }
 
@@ -288,7 +288,11 @@ pub fn prepare_mmcif_receptor(
 /// [`prepare_pdb_receptor`], returned as a `PreparedMolecule` with native atom
 /// records and without PDBQT/fdmol text. mmCIF, fixed ions and every other
 /// scoring profile fail closed; use the PDBQT-exporting entry points for
-/// those.
+/// those. Unlike the export lane, `HeteroPolicy::Reject` rejects any selected
+/// model/chain `HETATM` before alternate-location selection, and
+/// `DropSelected` counts unselected-alternate `HETATM` records in
+/// `dropped_hetero_count` and records ` hetero=drop-selected` in the
+/// preparation options.
 pub fn prepare_pdb_receptor_typed(
     bytes: &[u8],
     options: &NativeReceptorOptions,
@@ -303,7 +307,7 @@ pub fn prepare_pdb_receptor_typed(
             "typed receptor lane does not admit fixed ions".to_owned(),
         ));
     }
-    let graph = source::parse_and_build_pdb(bytes, options)?;
+    let graph = source::parse_and_build_pdb(bytes, options, source::SourceLane::Typed)?;
     let typed = charges::assign_charges_and_types(graph, options.profile, options.hydrogen_policy)?;
     let (molecule_id, mut prep_opts) = identity_and_options(&typed, "pdb", options);
     // Selection identity: the same raw bytes can yield different model/altloc
@@ -319,6 +323,9 @@ pub fn prepare_pdb_receptor_typed(
             AltlocPolicy::Select(c) => format!("select:{c}"),
         }
     ));
+    if options.hetero == HeteroPolicy::DropSelected {
+        prep_opts.push_str(" hetero=drop-selected");
+    }
     typed::build_typed_receptor(typed, &molecule_id, &prep_opts, options.hydrogen_policy)
 }
 

@@ -1778,3 +1778,91 @@ fn typed_lane_distinguishes_model_and_altloc_selection_of_one_source() {
     );
     assert_eq!(m2a.prepared.atoms.len(), m2b.prepared.atoms.len());
 }
+
+#[test]
+fn typed_lane_rejects_hetero_before_altloc_selection_and_counts_hidden_drops() {
+    // #232: an unselected alternate must not hide a HETATM from typed Reject,
+    // nor drop it from the typed DropSelected count.
+    let body = std::str::from_utf8(GLYCINE).unwrap().replace("END\n", "");
+    let with_het = |het: &[String]| format!("{body}{}END\n", het.concat());
+    let water = |serial, altloc, seq| {
+        hetatm(
+            serial,
+            "O",
+            altloc,
+            "HOH",
+            'A',
+            seq,
+            [5., 5., 5.],
+            0.5,
+            "O",
+            "",
+        )
+    };
+    let only_b = with_het(&[water(11, 'B', 2)]);
+    let mixed = with_het(&[water(11, 'A', 2), water(12, 'B', 2), water(13, ' ', 3)]);
+    let select_a = |hetero| NativeReceptorOptions {
+        altloc: AltlocPolicy::Select('A'),
+        hetero,
+        ..Default::default()
+    };
+
+    // Reject: unselected-only and mixed alternates fail closed on the typed lane.
+    for input in [&only_b, &mixed] {
+        let err = prepare_pdb_receptor_typed(input.as_bytes(), &select_a(HeteroPolicy::Reject))
+            .unwrap_err();
+        assert!(
+            matches!(&err, NativeReceptorError::Policy(m) if m.contains("unsupported HETATM HOH")),
+            "{err}"
+        );
+    }
+    // Reject precedence also holds against an ambiguous-altloc rejection.
+    let err = prepare_pdb_receptor_typed(only_b.as_bytes(), &NativeReceptorOptions::default())
+        .unwrap_err();
+    assert!(err.to_string().contains("unsupported HETATM HOH"), "{err}");
+
+    // DropSelected: unselected alternates are counted and the policy is recorded.
+    for (input, expected) in [(&only_b, 1), (&mixed, 3)] {
+        let typed =
+            prepare_pdb_receptor_typed(input.as_bytes(), &select_a(HeteroPolicy::DropSelected))
+                .unwrap();
+        assert_eq!(typed.dropped_hetero_count, expected);
+        assert!(typed
+            .prepared
+            .provenance
+            .preparation_options
+            .ends_with(" model=none altloc=select:A hetero=drop-selected"));
+    }
+    // DropSelected is not an altloc relaxation: an altloc-tagged HETATM still
+    // needs an explicit selection.
+    let err = prepare_pdb_receptor_typed(
+        only_b.as_bytes(),
+        &NativeReceptorOptions {
+            hetero: HeteroPolicy::DropSelected,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("ambiguous alternate location"),
+        "{err}"
+    );
+
+    // The original export lane keeps its admission order and counts.
+    let legacy = prepare_pdb_receptor(only_b.as_bytes(), &select_a(HeteroPolicy::Reject)).unwrap();
+    assert_eq!(legacy.dropped_hetero_count, 0);
+    let legacy =
+        prepare_pdb_receptor(mixed.as_bytes(), &select_a(HeteroPolicy::DropSelected)).unwrap();
+    assert_eq!(legacy.dropped_hetero_count, 2);
+    assert!(!legacy
+        .prepared
+        .provenance
+        .preparation_options
+        .contains("hetero="));
+    let err =
+        prepare_pdb_receptor(only_b.as_bytes(), &NativeReceptorOptions::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("ambiguous alternate location"),
+        "{err}"
+    );
+}

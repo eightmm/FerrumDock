@@ -114,9 +114,20 @@ struct SsbondDecl {
     second: ResidueKey,
 }
 
+/// Source-admission lane. `Typed` (#232) applies `HeteroPolicy::Reject`
+/// before alternate-location selection and counts `DropSelected` hetero
+/// records skipped as unselected alternates; `Export` keeps the original
+/// order and counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SourceLane {
+    Export,
+    Typed,
+}
+
 pub(super) fn parse_and_build_pdb(
     bytes: &[u8],
     options: &NativeReceptorOptions,
+    lane: SourceLane,
 ) -> Result<ReceptorGraph, Error> {
     if bytes.len() > MAX_RECEPTOR_BYTES {
         return Err(Error::Limit(format!(
@@ -126,7 +137,7 @@ pub(super) fn parse_and_build_pdb(
     let records =
         parse_pdb_raw_records(bytes, PdbDialect::Pdb).map_err(|e| Error::Parse(e.to_string()))?;
     let ssbonds = parse_ssbonds(&records)?;
-    build_from_records(&records, &ssbonds, options)
+    build_from_records(&records, &ssbonds, options, lane)
 }
 
 pub(super) fn parse_and_build_mmcif(
@@ -139,7 +150,7 @@ pub(super) fn parse_and_build_mmcif(
         )));
     }
     let records = parse_mmcif_atom_sites(bytes).map_err(|e| Error::Parse(e.to_string()))?;
-    build_from_records(&records, &[], options)
+    build_from_records(&records, &[], options, SourceLane::Export)
 }
 
 fn parse_ssbonds(records: &PdbRecords) -> Result<Vec<SsbondDecl>, Error> {
@@ -195,6 +206,7 @@ fn build_from_records(
     records: &PdbRecords,
     ssbonds: &[SsbondDecl],
     options: &NativeReceptorOptions,
+    lane: SourceLane,
 ) -> Result<ReceptorGraph, Error> {
     let target_model: Option<i64> = match options.model {
         PdbModelSelection::NoModelRecords => {
@@ -264,8 +276,10 @@ fn build_from_records(
                 ion_records.push((rec, spec.element));
                 continue;
             }
-            // Altloc filtering must not hide a hetero record the opt-in rejects.
-            if options.fixed_ions != FixedIonPolicy::None && options.hetero == HeteroPolicy::Reject
+            // Altloc filtering must not hide a hetero record the opt-in or the
+            // typed lane rejects.
+            if (options.fixed_ions != FixedIonPolicy::None || lane == SourceLane::Typed)
+                && options.hetero == HeteroPolicy::Reject
             {
                 return Err(Error::Policy(format!(
                     "line {}: unsupported HETATM {} ({}{}) without --drop-hetero",
@@ -281,7 +295,17 @@ fn build_from_records(
                         rec.line, rec.info.residue_name, rec.info.residue_seq
                     )));
                 }
-                AltlocPolicy::Select(chosen) if alt != chosen => continue,
+                AltlocPolicy::Select(chosen) if alt != chosen => {
+                    // Typed DropSelected keeps a count of hetero records that
+                    // the alternate selection would otherwise hide.
+                    if lane == SourceLane::Typed
+                        && rec.info.kind == AtomRecordKind::Hetatm
+                        && options.hetero == HeteroPolicy::DropSelected
+                    {
+                        dropped_hetero_count += 1;
+                    }
+                    continue;
+                }
                 AltlocPolicy::Select(_) => {}
             }
         }
