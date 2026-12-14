@@ -88,8 +88,9 @@ class TestPoseBustersSources(unittest.TestCase):
         self.assertEqual(PREP.torsion_stratum(12), "7-12")
         self.assertEqual(PREP.torsion_stratum(13), "13+")
 
-    def test_summary_keeps_prep_and_missing_failures_in_planned_denominator(self):
-        rows = [
+    @staticmethod
+    def _summary_rows():
+        return [
             {
                 "target_id": "5AAA_L1", "status": "completed", "exact_pdb_overlap": False,
                 "torsion_stratum": "3-6", "top1_sym_rmsd": 1.2, "top9_sym_rmsd": 1.2,
@@ -111,7 +112,9 @@ class TestPoseBustersSources(unittest.TestCase):
                 "torsion_stratum": "unknown",
             },
         ]
-        agg = RUN.aggregate_all(rows, expected_pb=True)
+
+    def test_summary_keeps_prep_and_missing_failures_in_planned_denominator(self):
+        agg = RUN.aggregate_all(self._summary_rows(), expected_pb=True)
         overall = agg["overall"]
         self.assertEqual(overall["n_planned"], 4)
         self.assertEqual(overall["n_completed"], 2)
@@ -125,6 +128,40 @@ class TestPoseBustersSources(unittest.TestCase):
         # Non-overlap excludes 5BBB_L2 (1 joint / 3 planned)
         self.assertEqual(agg["exact_pdb_nonoverlap"]["n_planned"], 3)
         self.assertEqual(agg["exact_pdb_nonoverlap"]["top1_joint"]["hits"], 1)
+
+    def test_summary_ci_reuses_exact_bootstrap_only_for_equal_ordered_pairs(self):
+        rows = self._summary_rows()
+        metrics = ("top1_sym_le_2", "top9_sym_le_2", "top1_direct_le_2", "top1_pb_valid", "top1_joint", "top9_joint")
+        RUN._cached_cluster_ci.cache_clear()
+        self.addCleanup(RUN._cached_cluster_ci.cache_clear)
+        original = RUN.rep.bootstrap_target_cluster_ci
+        with mock.patch.object(RUN.rep, "bootstrap_target_cluster_ci", wraps=original) as helper:
+            cached = RUN.summarize_records(rows)
+            self.assertEqual(helper.call_count, 2)  # six metrics share two ordered pair tuples
+            rmsd, pb = [(1, 1), (1, 1), (0, 1), (0, 1)], [(1, 1), (0, 1), (0, 1), (0, 1)]
+            for key in metrics:
+                self.assertEqual(cached[key]["ci95_pct"], list(original(rmsd if key.endswith("_2") else pb)), key)
+            cached["top1_sym_le_2"]["ci95_pct"].append("mutated")
+            again = RUN.summarize_records(rows)
+            self.assertEqual(helper.call_count, 2)
+            self.assertEqual(again["top1_sym_le_2"]["ci95_pct"], list(original(rmsd)))
+            with mock.patch.object(RUN, "_CI_CACHE_MAX_PAIRS", 3):  # oversized: every call bypasses the cache
+                size = RUN._cached_cluster_ci.cache_info().currsize
+                self.assertEqual(RUN.summarize_records(rows), again)
+                self.assertEqual(RUN.summarize_records(rows), again)
+                self.assertEqual(helper.call_count, 2 + 12)
+                self.assertEqual(RUN._cached_cluster_ci.cache_info().currsize, size)
+            reordered = RUN.summarize_records(rows[::-1])
+            self.assertEqual(helper.call_count, 14 + 2)
+            self.assertEqual(reordered["top1_sym_le_2"]["ci95_pct"], list(original(rmsd[::-1])))
+            changed = [{**rows[0], "top1_sym_rmsd": 3.0}, *rows[1:]]
+            self.assertEqual(RUN.summarize_records(changed)["top1_sym_le_2"]["ci95_pct"],
+                             list(original([(0, 1), (1, 1), (0, 1), (0, 1)])))
+            self.assertEqual(helper.call_count, 16 + 2)  # top1_sym and top1_joint keys change; the rest hit
+            size = RUN._cached_cluster_ci.cache_info().currsize
+            empty = RUN.summarize_records([])
+            self.assertEqual([empty[key]["ci95_pct"] for key in metrics], [None] * 6)
+            self.assertEqual(RUN._cached_cluster_ci.cache_info().currsize, size)
 
     def test_prepared_only_uses_prep_status_and_keeps_timeout_eval_failed(self):
         def row(status, prep="prepared"):

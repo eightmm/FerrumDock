@@ -16,6 +16,7 @@ from collections import Counter, defaultdict
 import contextlib
 import datetime
 import fcntl
+import functools
 import hashlib
 import json
 import lzma
@@ -671,6 +672,24 @@ def _engine_inconsistency(status: str, code: int | None, returncode: int) -> lis
     return problems
 
 
+# Summaries repeat identical bootstrap inputs (equal groupings, metrics and resumed runs). The helper is a
+# pure function of its ordered (hits, total) pairs and its own defaults, so equal keys reuse the exact result.
+_CI_CACHE_ENTRIES = 128
+_CI_CACHE_MAX_PAIRS = 1024
+
+
+@functools.lru_cache(maxsize=_CI_CACHE_ENTRIES)
+def _cached_cluster_ci(helper, target_rates: tuple[tuple[int, int], ...]):
+    return helper(list(target_rates))
+
+
+def _target_cluster_ci(target_rates: list[tuple[int, int]]):
+    helper = rep.bootstrap_target_cluster_ci
+    if not target_rates or len(target_rates) > _CI_CACHE_MAX_PAIRS:
+        return helper(target_rates)
+    return _cached_cluster_ci(helper, tuple(target_rates))
+
+
 def summarize_records(records: list[dict], expected_pb: bool = True) -> dict:
     """Aggregate planned-denominator endpoints (joint Top-1/Top-9 RMSD+PB-valid, RMSD-only, PB-only, timing)."""
     n_planned = len(records)
@@ -684,7 +703,7 @@ def summarize_records(records: list[dict], expected_pb: bool = True) -> dict:
             return r["status"] == "completed" and (measured_fn is None or measured_fn(r)) and pred_fn(r)
         hits = sum(1 for r in records if hit(r))
         target_rates = [(sum(1 for rr in trows if hit(rr)), len(trows)) for trows in by_target.values()]
-        ci = rep.bootstrap_target_cluster_ci(target_rates)
+        ci = _target_cluster_ci(target_rates)
         pct = round(100.0 * hits / n_planned, 2) if n_planned else None
         out = {"hits": hits, "planned": n_planned, "pct": pct, "ci95_pct": list(ci) if ci else None}
         if measured_fn is not None:
