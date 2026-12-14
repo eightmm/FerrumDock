@@ -4,9 +4,9 @@
 use super::charges::{MergedSolventHydrogen, TypedReceptorGraph};
 use super::source::{AtomSource, ReceptorAtom, SolventSourceHydrogenDecl};
 use super::{
-    FixedIonSite, NativeReceptorError as Error, PreparedReceptor, RetainedSolventGroup,
-    RetainedSolventSourceHydrogen, RetainedSulfateGroup, SolventSourceHydrogenDisposition,
-    RETAINED_SULFATE_POLICY,
+    FixedIonSite, ModeledSolventHydrogen, NativeReceptorError as Error, PreparedReceptor,
+    RetainedSolventGroup, RetainedSolventSourceHydrogen, RetainedSulfateGroup,
+    SolventSourceHydrogenDisposition, MODELED_GOL_OH_POLICY, RETAINED_SULFATE_POLICY,
 };
 use crate::{prepare_molecule, sha256_hex, BondOrder, Element, HydrogenPolicy};
 use std::collections::{hash_map::Entry, HashMap};
@@ -39,6 +39,20 @@ pub(crate) fn is_native_sulfate_receptor(molecule: &crate::PreparedMolecule) -> 
 /// Polymer Gasteiger-Marsili charges plus an approximate Gasteiger charge set
 /// on retained neutral DMS. Not an AD4 charge model.
 pub const DMS_CHARGE_DOMAIN: &str = "native-gasteiger12-dms-approx-v1";
+/// Mixed observed/modelled GOL hydrogens; replaces `observed-complete-v1`.
+pub(crate) const MODELED_GOL_OH_OPTION_TOKEN: &str =
+    "solvent-hydrogens=observed-with-modeled-gol-oh-v1";
+
+/// True when option provenance records a modelled GOL hydroxyl hydrogen.
+pub(crate) fn is_native_modeled_gol_oh_receptor(molecule: &crate::PreparedMolecule) -> bool {
+    molecule.provenance.preparation_tool == PREPARATION_TOOL
+        && molecule
+            .provenance
+            .preparation_options
+            .split_whitespace()
+            .any(|t| t == MODELED_GOL_OH_OPTION_TOKEN)
+}
+
 pub(crate) const DMS_OPTION_TOKEN: &str = "retain-dms=dms-ccd-v1";
 
 /// Same remark-or-option gate as sulfate, for native fixed-DMS receptors.
@@ -276,6 +290,71 @@ fn receipt_groups(
     Ok(groups)
 }
 
+/// Receipts of modelled GOL hydroxyl hydrogens, resolved against the final
+/// (post-merge) atom list: each must be exactly one retained generated H bonded
+/// to exactly its named O parent.
+fn modeled_hydrogen_receipts(
+    typed: &TypedReceptorGraph,
+) -> Result<Vec<ModeledSolventHydrogen>, Error> {
+    let atoms = &typed.graph.atoms;
+    let mut out = Vec::new();
+    for d in &typed.graph.modeled_solvent_hydrogens {
+        let key = (d.chain, d.residue_seq, d.insertion_code);
+        let fail = |why: &str| {
+            Err(Error::Export(format!(
+                "modelled hydrogen {} of GOL {}{}{}: {why}",
+                d.atom_name,
+                d.chain,
+                d.residue_seq,
+                d.insertion_code.unwrap_or(' ')
+            )))
+        };
+        let find = |name: &str| {
+            atoms
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| {
+                    a.retained_solvent
+                        && (a.chain, a.residue_seq, a.insertion_code) == key
+                        && a.atom_name == name
+                })
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>()
+        };
+        let (&[h], &[parent]) = (
+            find(&d.atom_name).as_slice(),
+            find(&d.parent_atom_name).as_slice(),
+        ) else {
+            return fail("the atom or its parent is not unique in the artifact");
+        };
+        let bonded = typed.graph.adj[h].as_slice();
+        if atoms[h].element != Element::H
+            || !matches!(atoms[h].source, AtomSource::Generated)
+            || atoms[parent].element != Element::O
+            || bonded.len() != 1
+            || bonded[0].0 != parent
+        {
+            return fail("it is not a generated hydrogen bonded only to its CCD oxygen");
+        }
+        if !atoms[h].position_angstrom.is_finite() {
+            return fail("its coordinate is not finite");
+        }
+        out.push(ModeledSolventHydrogen {
+            chain: d.chain,
+            residue_seq: d.residue_seq,
+            insertion_code: d.insertion_code,
+            residue_name: atoms[h].residue_name.clone(),
+            atom_name: d.atom_name.clone(),
+            parent_atom_name: d.parent_atom_name.clone(),
+            output_serial: h + 1,
+            parent_output_serial: parent + 1,
+            position_angstrom: atoms[h].position_angstrom,
+            policy: MODELED_GOL_OH_POLICY,
+        });
+    }
+    Ok(out)
+}
+
 fn retained_sulfate_groups(atoms: &[ReceptorAtom]) -> Result<Vec<RetainedSulfateGroup>, Error> {
     let mut groups: Vec<RetainedSulfateGroup> = Vec::new();
     for (idx, atom) in atoms.iter().enumerate().filter(|(_, a)| a.retained_sulfate) {
@@ -347,6 +426,18 @@ pub(super) fn serialize_and_validate(
     preparation_options: &str,
     hydrogen_policy: HydrogenPolicy,
 ) -> Result<PreparedReceptor, Error> {
+    serialize_and_validate_with_modeled(typed, molecule_id, preparation_options, hydrogen_policy)
+        .map(|(receptor, _)| receptor)
+}
+
+/// [`serialize_and_validate`] that also returns the modelled-hydrogen receipts
+/// (empty for every ordinary lane), kept out of [`PreparedReceptor`].
+pub(super) fn serialize_and_validate_with_modeled(
+    typed: TypedReceptorGraph,
+    molecule_id: &str,
+    preparation_options: &str,
+    hydrogen_policy: HydrogenPolicy,
+) -> Result<(PreparedReceptor, Vec<ModeledSolventHydrogen>), Error> {
     if molecule_id.is_empty()
         || molecule_id
             .chars()
@@ -398,6 +489,7 @@ pub(super) fn serialize_and_validate(
         true,
     )?;
     let retained_sulfate_groups = retained_sulfate_groups(&typed.graph.atoms)?;
+    let modeled_solvent_hydrogens = modeled_hydrogen_receipts(&typed)?;
     if fixed_ions.is_empty() && retained_sulfate_groups.is_empty() && retained_dms_groups.is_empty()
     {
         writeln!(pdbqt, "{CHARGE_DOMAIN_REMARK}").expect("String write");
@@ -590,32 +682,35 @@ pub(super) fn serialize_and_validate(
     let prepared = prepare_molecule(&fdmol, &pdbqt)
         .map_err(|e| Error::Export(format!("round-trip fdmol validation failed: {e}")))?;
 
-    Ok(PreparedReceptor {
-        prepared,
-        pdbqt,
-        fdmol,
-        pdbqt_sha256,
-        fdmol_sha256,
-        source_sha256: typed.graph.source_sha256,
-        charges: typed.charges,
-        xs_profile: typed.xs_profile,
-        xs_types: typed.xs_types,
-        residue_count: typed.graph.residue_count,
-        disulfide_count: typed.graph.disulfide_count,
-        inferred_disulfides: typed.graph.inferred_disulfides,
-        omitted_incomplete_residues: typed.graph.omitted_incomplete_residues,
-        omitted_solvent_groups: typed.graph.omitted_solvent_groups,
-        solvent_omission_scope: None,
-        retained_solvent_groups,
-        retained_sulfate_groups,
-        retained_dms_groups,
-        peptide_bond_count: typed.graph.peptide_bond_count,
-        chain_breaks: typed.graph.chain_breaks,
-        dropped_hetero_count: typed.graph.dropped_hetero_count,
-        n_termini_count: typed.graph.n_termini_count,
-        c_termini_count: typed.graph.c_termini_count,
-        nonpolar_h_merged_count: typed.nonpolar_h_merged_count,
-        nonpolar_h_transferred_charge_e: typed.nonpolar_h_transferred_charge_e,
-        fixed_ions,
-    })
+    Ok((
+        PreparedReceptor {
+            prepared,
+            pdbqt,
+            fdmol,
+            pdbqt_sha256,
+            fdmol_sha256,
+            source_sha256: typed.graph.source_sha256,
+            charges: typed.charges,
+            xs_profile: typed.xs_profile,
+            xs_types: typed.xs_types,
+            residue_count: typed.graph.residue_count,
+            disulfide_count: typed.graph.disulfide_count,
+            inferred_disulfides: typed.graph.inferred_disulfides,
+            omitted_incomplete_residues: typed.graph.omitted_incomplete_residues,
+            omitted_solvent_groups: typed.graph.omitted_solvent_groups,
+            solvent_omission_scope: None,
+            retained_solvent_groups,
+            retained_sulfate_groups,
+            retained_dms_groups,
+            peptide_bond_count: typed.graph.peptide_bond_count,
+            chain_breaks: typed.graph.chain_breaks,
+            dropped_hetero_count: typed.graph.dropped_hetero_count,
+            n_termini_count: typed.graph.n_termini_count,
+            c_termini_count: typed.graph.c_termini_count,
+            nonpolar_h_merged_count: typed.nonpolar_h_merged_count,
+            nonpolar_h_transferred_charge_e: typed.nonpolar_h_transferred_charge_e,
+            fixed_ions,
+        },
+        modeled_solvent_hydrogens,
+    ))
 }
