@@ -807,8 +807,20 @@ class TestPoseBustersSources(unittest.TestCase):
         huge = int("9" * 400)
         ad4 = json.loads(self._ad4_payload(cuda=False))
         ad4["timing_ms"]["search"] = huge
+        # A decoder may refuse this depth or decode it as an array; inject each legal outcome
+        # at the parser boundary, then also run the real decoder below.
+        refused = mock.Mock(side_effect=RecursionError("injected"))
         with self.assertRaises(RecursionError):
-            json.loads(self.DEEP_JSON)
+            with mock.patch.object(RUN.json, "loads", refused):
+                RUN._manifest_doc(self.DEEP_JSON.encode())
+        array = mock.Mock(return_value=[[]])
+        with mock.patch.object(RUN.json, "loads", array), \
+                self.assertRaisesRegex(ValueError, "not a JSON object"):
+            RUN._manifest_doc(self.DEEP_JSON.encode())
+        for decoder in (refused, array):
+            with mock.patch.object(RUN.json, "loads", decoder):
+                self._assert_invalid_receipt(self._receipt(self.DEEP_JSON))
+            self.assertEqual(decoder.call_args_list, [mock.call(self.DEEP_JSON)] * 2)
         for name, text in (("dock_run_timing", self._nvp_payload(timing_ms={"search_ms": huge})),
                            ("ad4_timing", json.dumps(ad4)),
                            ("deep_nesting", self.DEEP_JSON)):
