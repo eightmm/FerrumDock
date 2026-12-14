@@ -26,8 +26,13 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::rmsd::{automorphism_rmsd, RmsdError};
-use crate::{minimize_lbfgs, LbfgsOptions, OptimizeError, Termination};
+use crate::{
+    minimize, minimize_lbfgs, BfgsOptions, LbfgsOptions, OptimizeError, Termination,
+    MAX_BFGS_DIMENSION,
+};
 use fd_core::{EvalError, MolecularKinematics, Objective, Pose, Vec3};
+use fd_scoring::bonded;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -506,10 +511,8 @@ pub struct GeometryModel {
     pairs: Vec<Pair>,
 }
 
-/// Distances below this make a bond, a pair, a normal or an axis singular.
-const SINGULAR: f64 = 1e-8;
-/// `sin(theta)` below this is a linear angle: the angle gradient is singular.
-const LINEAR_SIN: f64 = 1e-6;
+/// Distances below this make a non-bonded pair singular.
+const SINGULAR: f64 = bonded::SINGULAR_DISTANCE;
 
 fn finite_positive(value: f64, what: &str) -> Result<(), ConformerError> {
     if value.is_finite() && value > 0.0 {
@@ -610,7 +613,7 @@ impl GeometryModel {
             if !ok {
                 return invalid("a torsion term must follow three bonds over four distinct atoms");
             }
-            if t.periodicity == 0 || t.periodicity > 12 {
+            if t.periodicity == 0 || t.periodicity > bonded::MAX_TORSION_PERIODICITY {
                 return invalid("torsion periodicity must be in 1..=12");
             }
             if !t.phase.is_finite() || !t.v.is_finite() {
@@ -716,8 +719,13 @@ impl GeometryModel {
             if [a, b, c, d].iter().any(|&i| i >= reference.len()) {
                 return invalid("torsion atom out of range");
             }
-            let phi = dihedral(reference[a], reference[b], reference[c], reference[d])
-                .map_err(|_| ConformerError::Invalid("singular reference dihedral".into()))?;
+            let phi =
+                dihedral(reference[a], reference[b], reference[c], reference[d]).map_err(|e| {
+                    match e {
+                        EvalError::NonFinite(w) => ConformerError::NonFinite(w),
+                        _ => ConformerError::Invalid("singular reference dihedral".into()),
+                    }
+                })?;
             torsions.push(TorsionTerm {
                 a,
                 b,
@@ -789,65 +797,40 @@ impl GeometryModel {
         g.reset(3 * n);
         let mut terms = ModelTerms::default();
         for t in &self.bonds {
-            let d = x(t.a) - x(t.b);
-            let r = d.norm();
-            if r < SINGULAR {
-                return Err(EvalError::SingularGeometry("coincident bonded atoms"));
-            }
-            terms.bond += 0.5 * t.k * (r - t.r0) * (r - t.r0);
-            let f = d * (t.k * (r - t.r0) / r);
-            add(&mut g.bond, t.a, f);
-            add(&mut g.bond, t.b, -f);
+            let e = bonded::bond_stretch(x(t.a), x(t.b), t.r0, t.k)?;
+            terms.bond += e.energy;
+            add(&mut g.bond, t.a, e.grad_a);
+            add(&mut g.bond, t.b, -e.grad_a);
         }
         for t in &self.angles {
-            let (u, w) = (x(t.a) - x(t.b), x(t.c) - x(t.b));
-            let (nu, nw) = (u.norm(), w.norm());
-            if nu < SINGULAR || nw < SINGULAR {
-                return Err(EvalError::SingularGeometry("coincident angle atoms"));
-            }
-            let cos = (u.dot(w) / (nu * nw)).clamp(-1.0, 1.0);
-            let sin = (1.0 - cos * cos).sqrt();
-            if sin < LINEAR_SIN {
-                return Err(EvalError::SingularGeometry("linear angle"));
-            }
-            let theta = cos.acos();
-            terms.angle += 0.5 * t.k * (theta - t.theta0) * (theta - t.theta0);
-            let dcos_du = w * (1.0 / (nu * nw)) - u * (cos / (nu * nu));
-            let dcos_dw = u * (1.0 / (nu * nw)) - w * (cos / (nw * nw));
-            let scale = -t.k * (theta - t.theta0) / sin;
-            let (ga, gc) = (dcos_du * scale, dcos_dw * scale);
-            add(&mut g.angle, t.a, ga);
-            add(&mut g.angle, t.c, gc);
-            add(&mut g.angle, t.b, -(ga + gc));
+            let e = bonded::angle_bend(x(t.a), x(t.b), x(t.c), t.theta0, t.k)?;
+            terms.angle += e.energy;
+            add(&mut g.angle, t.a, e.grad_a);
+            add(&mut g.angle, t.c, e.grad_c);
+            add(&mut g.angle, t.b, e.grad_vertex());
         }
         for t in &self.torsions {
-            let (phi, grads) = dihedral_with_gradient(x(t.a), x(t.b), x(t.c), x(t.d))?;
-            let arg = f64::from(t.periodicity) * phi - t.phase;
-            terms.torsion += 0.5 * t.v * (1.0 + arg.cos());
-            let de_dphi = -0.5 * t.v * f64::from(t.periodicity) * arg.sin();
-            for (atom, gp) in [t.a, t.b, t.c, t.d].into_iter().zip(grads) {
-                add(&mut g.torsion, atom, gp * de_dphi);
+            let e = bonded::periodic_torsion(
+                x(t.a),
+                x(t.b),
+                x(t.c),
+                x(t.d),
+                t.periodicity,
+                t.phase,
+                t.v,
+            )?;
+            terms.torsion += e.energy;
+            for (atom, gp) in [t.a, t.b, t.c, t.d].into_iter().zip(e.grads) {
+                add(&mut g.torsion, atom, gp);
             }
         }
         for t in &self.planarity {
-            let (xa, xb, xc, xp) = (x(t.a), x(t.b), x(t.c), x(t.center));
-            let (u, w, s) = (xb - xa, xc - xa, xp - xa);
-            let nrm = u.cross(w);
-            let len = nrm.norm();
-            if len < SINGULAR {
-                return Err(EvalError::SingularGeometry("degenerate planarity plane"));
-            }
-            let h = nrm.dot(s) / len;
-            terms.planarity += 0.5 * t.k * h * h;
-            let dh_dn = (s - nrm * (h / len)) * (1.0 / len);
-            let dh_ds = nrm * (1.0 / len);
-            let dh_du = w.cross(dh_dn);
-            let dh_dw = dh_dn.cross(u);
-            let k = t.k * h;
-            add(&mut g.planarity, t.center, dh_ds * k);
-            add(&mut g.planarity, t.b, dh_du * k);
-            add(&mut g.planarity, t.c, dh_dw * k);
-            add(&mut g.planarity, t.a, -((dh_du + dh_dw + dh_ds) * k));
+            let e = bonded::plane_height(x(t.center), x(t.a), x(t.b), x(t.c), t.k)?;
+            terms.planarity += e.energy;
+            add(&mut g.planarity, t.center, e.grad_center);
+            add(&mut g.planarity, t.b, e.grad_b);
+            add(&mut g.planarity, t.c, e.grad_c);
+            add(&mut g.planarity, t.a, e.grad_a);
         }
         for p in &self.pairs {
             let (ai, bi) = (&self.atoms[p.a], &self.atoms[p.b]);
@@ -907,34 +890,9 @@ fn add(target: &mut [f64], atom: usize, v: Vec3) {
     target[3 * atom + 2] += v.z;
 }
 
-/// Signed dihedral of `a-b-c-d` in `(-pi, pi]` (IUPAC sign).
+/// Signed dihedral of `a-b-c-d` in `[-pi, pi]` (IUPAC sign).
 pub fn dihedral(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Result<f64, EvalError> {
-    dihedral_with_gradient(a, b, c, d).map(|(phi, _)| phi)
-}
-
-/// Dihedral and its gradient with respect to the four positions
-/// (Blondel and Karplus, J. Comput. Chem. 17, 1132 (1996)).
-fn dihedral_with_gradient(
-    a: Vec3,
-    b: Vec3,
-    c: Vec3,
-    d: Vec3,
-) -> Result<(f64, [Vec3; 4]), EvalError> {
-    let (f, g, h) = (a - b, b - c, d - c);
-    let (va, vb) = (f.cross(g), h.cross(g));
-    let (a2, b2, gn) = (va.norm_sq(), vb.norm_sq(), g.norm());
-    if gn < SINGULAR || a2 < SINGULAR * SINGULAR || b2 < SINGULAR * SINGULAR {
-        return Err(EvalError::SingularGeometry("collinear dihedral atoms"));
-    }
-    // The sign is chosen so that dihedral and gradient are those of the IUPAC
-    // angle (verified against finite differences and a known geometry).
-    let phi = (-(va.cross(vb)).dot(g) / gn).atan2(va.dot(vb));
-    let (fg, hg) = (f.dot(g), h.dot(g));
-    let da = va * (-gn / a2);
-    let dd = vb * (gn / b2);
-    let db = va * (gn / a2 + fg / (a2 * gn)) - vb * (hg / (b2 * gn));
-    let dc = -(da + dd + db);
-    Ok((phi, [da, db, dc, dd]))
+    bonded::dihedral(a, b, c, d)
 }
 
 /// Net force and net torque (about the origin) of a Cartesian gradient: both
@@ -997,6 +955,190 @@ pub fn minimize_geometry(
         evaluations: result.evaluations,
         centroid_drift: (centroid(&end) - centroid(start)).norm(),
         coordinates: result.point,
+    })
+}
+
+/// Result of [`minimize_geometry_fixed`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct FixedAtomMinimum {
+    /// All `3 * N` coordinates; fixed atoms are bit-identical to the input.
+    pub coordinates: Vec<f64>,
+    pub energy: f64,
+    /// Term replay at `coordinates`; see `replay_evaluations`.
+    pub terms: ModelTerms,
+    pub termination: Termination,
+    /// Accepted BFGS updates.
+    pub iterations: usize,
+    /// Objective callbacks made by the solver, including rejected trials and
+    /// callbacks that returned an error.
+    pub objective_calls: usize,
+    /// Subset of `objective_calls` that returned an error.
+    pub failed_calls: usize,
+    /// Extra model evaluations for `terms`, not counted in `objective_calls`.
+    pub replay_evaluations: usize,
+    /// Norm of the gradient over the free coordinates only.
+    pub projected_gradient_norm: f64,
+}
+
+/// A failed [`minimize_geometry_fixed`] with the work done before the failure.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FixedMinimizeFailure {
+    pub error: ConformerError,
+    pub objective_calls: usize,
+    pub failed_calls: usize,
+    /// Final term replays attempted before the failure (0 or 1).
+    pub replay_evaluations: usize,
+}
+
+impl fmt::Display for FixedMinimizeFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} (after {} objective calls, {} failed, {} replays)",
+            self.error, self.objective_calls, self.failed_calls, self.replay_evaluations
+        )
+    }
+}
+
+impl std::error::Error for FixedMinimizeFailure {}
+
+/// [`GeometryModel`] restricted to the coordinates of the free atoms. Fixed
+/// atoms stay in the full-model evaluation, so every coupling term is kept;
+/// only their gradient components are dropped.
+struct FixedProjection<'a> {
+    model: &'a GeometryModel,
+    base: Vec<f64>,
+    free: Vec<usize>,
+    calls: Cell<usize>,
+    failed: Cell<usize>,
+}
+
+impl Objective for FixedProjection<'_> {
+    fn dimension(&self) -> usize {
+        3 * self.free.len()
+    }
+
+    fn evaluate(&self, point: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
+        self.calls.set(self.calls.get() + 1);
+        let result = (|| {
+            fd_core::validate_buffers(point, gradient, self.dimension())?;
+            let mut full = self.base.clone();
+            for (slot, &atom) in self.free.iter().enumerate() {
+                full[3 * atom..3 * atom + 3].copy_from_slice(&point[3 * slot..3 * slot + 3]);
+            }
+            let mut parts = ComponentGradients::default();
+            let terms = self.model.evaluate_terms(&full, Some(&mut parts));
+            // The shared solver backtracks on NonFinite/OutOfDomain only. A
+            // singular Armijo trial is a rejected step, not a failed run; the
+            // initial point (call 1) keeps its explicit singular error.
+            let terms = match terms {
+                Err(EvalError::SingularGeometry(_)) if self.calls.get() > 1 => {
+                    return Err(EvalError::OutOfDomain("singular trial geometry"));
+                }
+                other => other?,
+            };
+            let total = parts.total();
+            for (slot, &atom) in self.free.iter().enumerate() {
+                gradient[3 * slot..3 * slot + 3].copy_from_slice(&total[3 * atom..3 * atom + 3]);
+            }
+            Ok(terms.total())
+        })();
+        if result.is_err() {
+            self.failed.set(self.failed.get() + 1);
+        }
+        result
+    }
+}
+
+/// Relax `start` with the `opt00` BFGS+Armijo reference over the Cartesian
+/// coordinates of every atom not listed in `fixed`. The objective is the full
+/// [`GeometryModel`] (fixed atoms still contribute to every term); only the
+/// free atoms' analytic gradient components are optimized. `fixed` must be
+/// unique, in range and leave at least one atom free; the free coordinates must
+/// fit [`MAX_BFGS_DIMENSION`] (at most 85 free atoms). Fixed coordinates are
+/// returned bit-identical. Unlike [`minimize_geometry`], rigid-body null modes
+/// are not preserved implicitly: fix atoms to remove them if required.
+pub fn minimize_geometry_fixed(
+    model: &GeometryModel,
+    start: &[Vec3],
+    fixed: &[usize],
+    options: &BfgsOptions,
+) -> Result<FixedAtomMinimum, FixedMinimizeFailure> {
+    let early = |error: ConformerError| FixedMinimizeFailure {
+        error,
+        objective_calls: 0,
+        failed_calls: 0,
+        replay_evaluations: 0,
+    };
+    let n = model.atom_count();
+    if start.len() != n {
+        return Err(early(ConformerError::Invalid(
+            "start geometry length differs from the atom count".into(),
+        )));
+    }
+    let mut is_fixed = vec![false; n];
+    for &atom in fixed {
+        if atom >= n {
+            return Err(early(ConformerError::Invalid(format!(
+                "fixed atom {atom} is outside 0..{n}"
+            ))));
+        }
+        if std::mem::replace(&mut is_fixed[atom], true) {
+            return Err(early(ConformerError::Invalid(format!(
+                "fixed atom {atom} is listed more than once"
+            ))));
+        }
+    }
+    let free: Vec<usize> = (0..n).filter(|&i| !is_fixed[i]).collect();
+    if free.is_empty() || 3 * free.len() > MAX_BFGS_DIMENSION {
+        return Err(early(ConformerError::Invalid(format!(
+            "{} free coordinates are outside 1..={MAX_BFGS_DIMENSION}",
+            3 * free.len()
+        ))));
+    }
+    let base: Vec<f64> = start.iter().flat_map(|p| [p.x, p.y, p.z]).collect();
+    if !base.iter().all(|c| c.is_finite()) {
+        return Err(early(ConformerError::NonFinite("start geometry")));
+    }
+    let initial: Vec<f64> = free
+        .iter()
+        .flat_map(|&i| [base[3 * i], base[3 * i + 1], base[3 * i + 2]])
+        .collect();
+    let objective = FixedProjection {
+        model,
+        base,
+        free,
+        calls: Cell::new(0),
+        failed: Cell::new(0),
+    };
+    let fail = |error: ConformerError, replay_evaluations: usize| FixedMinimizeFailure {
+        error,
+        objective_calls: objective.calls.get(),
+        failed_calls: objective.failed.get(),
+        replay_evaluations,
+    };
+    let result = minimize(&objective, &initial, options)
+        .map_err(|e: OptimizeError| fail(ConformerError::Optimize(format!("{e}")), 0))?;
+    let mut coordinates = objective.base.clone();
+    for (slot, &atom) in objective.free.iter().enumerate() {
+        coordinates[3 * atom..3 * atom + 3].copy_from_slice(&result.point[3 * slot..3 * slot + 3]);
+    }
+    let terms = model.evaluate_terms(&coordinates, None).map_err(|e| {
+        fail(
+            ConformerError::Optimize(format!("final term replay: {e}")),
+            1,
+        )
+    })?;
+    Ok(FixedAtomMinimum {
+        coordinates,
+        energy: result.energy,
+        terms,
+        termination: result.termination,
+        iterations: result.iterations,
+        objective_calls: objective.calls.get(),
+        failed_calls: objective.failed.get(),
+        replay_evaluations: 1,
+        projected_gradient_norm: result.gradient_norm,
     })
 }
 
@@ -1174,10 +1316,35 @@ impl ConformerReport {
     }
 }
 
+/// The lowest model energy observed among the valid candidates of one call:
+/// a sample-relative anchor, not a global optimum. Ties go to the lowest
+/// candidate `index`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConformerReference {
+    pub index: u64,
+    /// Absolute [`MODEL_ID`] energy in kcal/mol.
+    pub energy: f64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConformerSet {
     pub conformers: Vec<Candidate>,
     pub report: ConformerReport,
+    /// Present only when a model was supplied and at least one valid candidate
+    /// was evaluated. It may name a candidate that was not retained.
+    pub reference: Option<ConformerReference>,
+}
+
+impl ConformerSet {
+    /// Energy of the retained candidate `index` above [`Self::reference`], in
+    /// kcal/mol. `None` without a reference, for a candidate that was not
+    /// retained, or when the difference is not finite.
+    pub fn relative_energy(&self, index: u64) -> Option<f64> {
+        let reference = self.reference?;
+        let energy = self.conformers.iter().find(|c| c.index == index)?.energy?;
+        let relative = energy - reference.energy;
+        relative.is_finite().then_some(relative)
+    }
 }
 
 /// Every torsion joint must be a rotatable acyclic bridge of `topology`: the
@@ -1406,10 +1573,20 @@ pub fn retain_diverse(
         }
         valid.push(c);
     }
-    let best = valid
-        .iter()
-        .filter_map(|c| c.energy)
-        .fold(f64::INFINITY, f64::min);
+    // `valid` is in ascending index order, so a strict `<` keeps the lowest
+    // index on an exact tie.
+    let mut reference: Option<ConformerReference> = None;
+    for c in &valid {
+        if let Some(energy) = c.energy {
+            if reference.is_none_or(|r| energy < r.energy) {
+                reference = Some(ConformerReference {
+                    index: c.index,
+                    energy,
+                });
+            }
+        }
+    }
+    let best = reference.map_or(f64::INFINITY, |r| r.energy);
     let mut retained: Vec<Candidate> = Vec::new();
     let mut retained_points: Vec<Vec<Vec3>> = Vec::new();
     let valid_count = valid.len();
@@ -1451,5 +1628,6 @@ pub fn retain_diverse(
     Ok(ConformerSet {
         conformers: retained,
         report,
+        reference,
     })
 }

@@ -89,6 +89,9 @@ pub struct NativeTypedReceptor {
     pub omitted_incomplete_residues: Vec<OmittedResidue>,
     pub peptide_bond_count: usize,
     pub chain_breaks: usize,
+    /// `DropSelected` only: every selected-model/chain `HETATM` excluded,
+    /// including records skipped as unselected alternate locations (the
+    /// export lane's count omits those).
     pub dropped_hetero_count: usize,
     pub n_termini_count: usize,
     pub c_termini_count: usize,

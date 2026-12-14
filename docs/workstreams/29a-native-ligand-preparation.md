@@ -126,6 +126,54 @@ in the pinned RDKit implementation. For supported C=C bonds, projected
 substituent geometry must resolve the configuration. Wedge/either codes,
 unresolved substituent equivalence, enhanced stereo collections and the
 detected ortho-substituted axial cases are rejected.
+
+`prepare_sdf_ligand_with_stereo_policy` adds an API-only, opt-in
+`NativeStereoPolicy::ObservedV2000CarbonParity3d`; `prepare_sdf_ligand` and
+`NativeLigandOptions` stay strict. With the chiral flag clear, a V2000 neutral
+carbon with distinct substituents and explicit parity 1/2 is admitted only if
+the unmodified source atom-block coordinates reproduce that parity and are
+robustly tetrahedral (the carbon lies inside its four neighbors, every three
+unit directions span at least 0.25 against 0.77 ideal, at most one generated H).
+N⁺, other elements, parity 0/3, tied substituents, planar or one-sided
+geometry, mirror/inverted marks and all V3000 records keep the strict errors.
+`stereo_provenance()` records the policy identifier
+(`native-stereo-v2000-observed-carbon-parity-3d-v1` versus
+`native-stereo-chiral-flag-v1`), the coordinate frame
+(`source-atom-block-3d-angstrom-v1`: unmodified source rows, never
+re-embedded; a permitted single implicit H is a locally derived fourth
+neighbor, so such centers are three-plus-one geometry rather than four source
+rows) and the atoms admitted only by observed parity; the source record is not rewritten and no flag is invented. CLI and
+manifest wiring is separate.
+
+For unmarked neutral tetrahedral ring carbons in 3D SDF preparation,
+`certified_monocycle_equivalence` certifies bounded constitutional and
+stereochemical equivalence across an isolated, chordless, neutral, saturated
+simple monocycle of 3–8 atoms (`MAX_MONOCYCLE_RING_SIZE = 8`). Every ring bond
+must be an unmarked non-aromatic single bond, and every ring vertex must have
+exactly two ring bonds and be neutral unmarked tetrahedral `C` (degree 4) or
+divalent `O`/`S` (degree 2). Equivalence holds either between the center's two
+ring arms—when every non-center ring carbon carries two identical exocyclic
+subtrees and the ring path is palindromic by element, isotope mass and raw
+encoding, formal charge, hybridization, degree and balanced exocyclic tree
+(leaving the center's own exocyclic substituents unrestricted, including a
+neighboring declared stereocenter whose wedge originates at that neighbor)—or
+between the center's two exocyclic branches when they are isomorphic subtrees.
+Checked exocyclic subtrees are acyclic, unmarked, single-bonded, stereocenter-free
+trees of at most 16 atoms (`MAX_EXOCYCLIC_SUBTREE_ATOMS = 16`) over neutral
+monovalent `H`/`F`/`Cl`/`Br`/`I`, divalent `O`/`S` and tetrahedral `C`.
+Declared parity or a center-originating wedge on such an achiral ring carbon
+still fails closed; `ValidatedChemicalState::from_sdf` keeps its terminal-only
+gate, `C=C`/`C=N` substituent checks keep exocyclic alkylidene rings closed,
+and non-aromatic rings retain `ApproximateSigmaV1` charges (`Vina`, `Vinardo`
+and `FerrumS0` prepare scoring systems while AD4 sites remain withheld).
+Remaining uncertainty and unsupported cases (all failing closed): rings larger
+than 8 atoms, checked exocyclic subtrees above 16 atoms, fused/bridged/spiro
+polycycles, ring `N`/`P`, charged or unsaturated ring atoms, `1,k`-disubstituted
+cis/trans or meso/pseudoasymmetric ring stereochemistry, `R`/`S` or `E`/`Z`
+1-WL false ties, mixed raw isotope encodings, acyclic centers bearing two
+cyclic groups, and 2D/SMILES embedding ring-symmetry perception; empirical
+corpus admission uplift and AD4 non-aromatic ring charge parity remain separate
+unmeasured gates.
 [RDKit 2026.09.3 atom parity](https://github.com/rdkit/rdkit/blob/Release_2026_09_3/Code/GraphMol/Chirality.cpp#L3351-L3409) ·
 [Native stereo checks](../../crates/fd-chem/src/native_ligand/stereochemistry.rs)
 
