@@ -124,6 +124,26 @@ impl PreparedFerrum {
                 "FerrumScore requires receptor/ligand roles and authoritative ligand graph",
             ));
         }
+        if crate::native_receptor::export::is_native_sulfate_receptor(receptor) {
+            return Err(EvalError::InvalidInput(
+                "FerrumScore does not support native fixed-sulfate receptors (approximate sulfate charge domain)",
+            ));
+        }
+        if crate::native_receptor::export::is_native_dms_receptor(receptor) {
+            return Err(EvalError::InvalidInput(
+                "FerrumScore does not support native fixed-DMS receptors (approximate DMS charge domain)",
+            ));
+        }
+        if crate::native_receptor::export::is_native_peg_receptor(receptor) {
+            return Err(EvalError::InvalidInput(
+                "FerrumScore does not support native fixed-PEG receptors (generic Gasteiger charges, unqualified for FerrumScore)",
+            ));
+        }
+        if crate::native_receptor::export::is_native_modeled_gol_oh_receptor(receptor) {
+            return Err(EvalError::InvalidInput(
+                "FerrumScore does not support native receptors with a modelled GOL hydroxyl hydrogen",
+            ));
+        }
         let receptor_molecule = receptor;
         let (receptor, receptor_indices) = heavy(receptor)?;
         let (ligand_atoms, indices) = heavy(ligand)?;

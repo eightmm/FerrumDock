@@ -75,7 +75,10 @@ CUDA requires a compatible NVIDIA GPU and driver. The driver JIT-compiles
 the bundled `sm_75` PTX at runtime. An unavailable CUDA backend fails
 explicitly. On an assigned GPU, use `ferrumdock doctor --backend cuda --smoke`
 to check module loading and run a numerical smoke test. Single-seed docking
-can also write a Parquet dataset with `--parquet-dir NEW_DIR`. On Linux,
+can also write a preview Parquet dataset with `--parquet-dir NEW_DIR`. Canonical
+`fd-result-v1` is opt-in on Linux with `--result-schema v1`. Single-seed canonical `dock`
+accepts CPU or CUDA, while canonical multi-seed `dock` and `screen` are CPU only. See
+[Wave 2 results](#wave-2-results-2026-12-13). On Linux,
 preview-2 covers CPU Vina or Vinardo grid search followed by full-archive
 `--refine-direct rescore --refine-scoring ferrum-s0`. It retains separate
 search and final score identities and independently replays S0 in FP64.
@@ -91,11 +94,17 @@ Use the full retained archive without `--refine-top-k` or `--restraints-json`.
 | `prepare-input`, `conformers`, `receptor-sidechains` | Validate preparation adapter outputs, sample prepared ligand torsions, or generate fixed-backbone receptor members. |
 | `score-complex`, `score-pair`, `minimize` | Score a molecular pose or typed atom pair, or run local minimization. The opt-in `score-complex --native` prototype accepts a restricted raw input pair. |
 | `dock`, `screen` | Dock prepared complexes or screen a JSON task manifest. |
-| `inspect-results`, `validate-results`, `export` | Inspect, validate, or export single-seed Parquet results. |
+| `inspect-results`, `validate-results`, `export` | Inspect, validate, or export stored preview or canonical results. See the table below. |
 | `plan`, `demo` | Print a dry-run docking configuration or run a synthetic optimizer demonstration. |
 
 Use `ferrumdock --help` and command help for the current options. Use
 `--cpu-threads` to set the host thread budget.
+
+| Command | Preview dataset | Canonical `fd-result-v1` dataset |
+| --- | --- | --- |
+| `inspect-results DATASET_DIR` | Summarizes the stored dataset. | Summarizes canonical `dock` and `screen` datasets. |
+| `validate-results DATASET_DIR` | Validates the stored dataset. | Validates canonical `dock` and `screen` datasets. |
+| `export DATASET_DIR --out NEW_PATH [--top-k N]` | Writes `.sdf`, `.pdbqt` or `.tsv`. | Writes `.tsv` only, for one chunk of `dock` tasks. `--top-k` applies per task. Canonical screen datasets cannot be exported. |
 
 ## Docking and screening
 
@@ -163,6 +172,119 @@ Use `ferrumdock --help` and command help for the current options. Use
   RE-BH R2 steric Hamiltonian exchange and a no-swap control, with a shared
   reference local-solve reserve. The Panel v2 results below predate R2.
   [R2 evaluation protocol](docs/cli-and-artifacts.md#steric-replica-exchange-benchmark)
+
+## Wave 4 results, 2026-12-14
+
+Wave 4 merged 26 PRs, ending at accepted main `acd814a6` (#270, merged at 2026-12-14T13:24:32Z),
+with all checks finished by 2026-12-14T13:33:35Z. Across the 26 merges the workspace tests went
+from 1387 to 1541 passed with 104 ignored, and the 3 FD-009 optimizer example tests passed
+separately at each merge. Python tools passed 45 tests. Benchmark totals went from 262 to 376,
+including 4 environment skips that passed when rerun individually with NumPy. Both single-device
+lanes passed 259 tests in total at each merge. Pre-merge and post-merge CPU, GPU and hosted CI
+checks passed. CPU CI alone is insufficient for GPU claims.
+
+- No default changed except the approved PB2 `--native-prep` change, which now rejects hetero
+  records by default with explicit bounded policies only. Spectator cleanup remains disabled.
+- Raw PB2 preparation on CPU at #270 over 308 IDs passed all stages for 44/308 in strict mode and
+  51/308 with opt-in selected omission. This is not docking success.
+- These results make no claim of AD4 compatibility, metal qualification, performance, GPU
+  portability or release. CR-06 reproduction on RTX 4070 Ti SUPER and the two-device integration
+  test remain BLOCKED. #263 is blocked and 9 other drafts are deferred to Wave 5. The candidate CLI
+  `status` and `--help` update is pending and is not part of #270.
+
+[Wave 4 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-4-main-evidence-2026-12-14)
+
+## Wave 3 results, 2026-12-14
+
+This Wave 3 record is historical. The Wave 4 results above supersede its counts.
+
+At the checkpoint ending 2026-12-14T02:37:13Z, Wave 3 had merged 13 PRs on top of the #211
+baseline, ending at `59d571c6c4` (#194, merged at 2026-12-14T02:14:25Z). Workspace tests went from
+1342 to 1387 passed, and 37 PRs were open. The coordinating session reported that each updated head
+and its identical merge tree passed the pinned CPU, Python and single-device GPU gates with zero
+failures.
+
+- FP64 shared bonded, torsion and planarity analytics, fixed-atom `opt00`, the conformer-relative
+  `GeometryModel` and the FP64 two-sidechain joint oracle are library code. The one-sidechain CLI
+  records rejected work.
+- CPU Vina automatic pockets are explicit. `steric-cooperative-v1` is a CPU library reference only.
+  `opt00` stays the default and no default changed.
+- PB2 validity, paired receipt analysis, failure and engine effort, and opt-in durable journal
+  resume landed. [PB2 runner](benchmarks/posebusters_v2/README.md#opt-in-durable-resume)
+- CR-06 reproduction on RTX 4070 Ti SUPER and the multi-device run remain BLOCKED. These results
+  make no claim about performance, GPU portability, all PB2 targets, real corpus validation, a Rust
+  upgrade or release.
+
+[Wave 3 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-3-main-evidence-2026-12-14)
+
+## Wave 0 checks, 2026-12-13
+
+The coordinating session reported that five revisions from `b64559ef` through
+#281 merged main `29facd4` passed the pinned Rust 1.85.1 CPU commands, the
+Python checks and both single-device commands on an assigned Blackwell GPU.
+CR-06 on RTX 4070 Ti SUPER and a new multi-device run are BLOCKED. The ledger
+lists the revisions, counts and the timing of the Python recheck.
+[Wave 0 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-0-main-evidence-2026-12-13)
+
+## Wave 1 results, 2026-12-13
+
+Eight PRs merged, ending at `1c72538` (#218). The coordinating session reported that each
+candidate and merged revision passed the Wave 0 command list, with CR-06 run on the assigned
+Blackwell GPU only.
+
+- Status and help evidence is corrected (#280), pose geometry references are validated (#272)
+  and CR-06 has more diagnostics (#215).
+- A bounded contact check (#267) and a heavy-atom contact fingerprint (#228) are available as
+  library code.
+- `--search-evaluation-budget` applies to single-pair, single-seed CPU Vina/Vinardo MC `dock`
+  only. It limits search work, counts direct work separately and rejects `--parquet-dir` (#239,
+  [WS04](docs/workstreams/04-search-effort-accounting.md)).
+- Partial automatic ragged packing applies to single-device CUDA `screen` with host-controlled MC
+  and the default local solver. It packs an eligible mixed subset only when the planned group
+  count drops (#235,
+  [WS05](docs/workstreams/05-resident-heterogeneous-gpu.md#mixed-compatible-subset-in-automatic-host-ragged-packing)).
+- Canonical one-chunk `dock` datasets export to TSV (#218).
+
+At the Wave 1 snapshot, the canonical producer was single-seed `dock` only, canonical datasets
+had no screen, SDF or PDBQT export, and the search quota excluded direct refinement work. Wave 2
+later added multi-seed `dock` and `screen` producers. CR-06 on RTX 4070 Ti SUPER and a new
+multi-GPU run were BLOCKED. The ledger recorded holds on #237 until #209 landed, on #217 and on
+#211. No throughput, physical validation or release claim followed from these checks.
+[Wave 1 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-1-main-evidence-2026-12-13)
+
+## Wave 2 results, 2026-12-13
+
+At the end of Wave 2, 19:50:46 UTC, after main CI run `49153744986` passed, six PRs had merged,
+ending at `c2ff54cbf4` (#211). The counts here are historical. 50 implementation PRs were open
+after #211. #211 adds the opt-in `screen --policy-preset resident-wide@1` CUDA preset and changes
+no default. The pinned CPU, Python and assigned GPU 0 gates passed for the candidate and the merged
+main with zero failures. CR-06 on RTX 4070 Ti SUPER and the multi-GPU rerun remain BLOCKED.
+[End-of-wave ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#end-of-wave-main-evidence-at-195046-utc)
+
+Earlier, at the 2026-12-13 18:31 UTC snapshot, after the #266 post-merge run, 51 implementation PRs were
+open. Wave 2 had merged #217, #273, #221, #240 and #266, ending at `eb1022badb`.
+[Wave 2 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-2-main-evidence-2026-12-13)
+
+- `--result-schema v1` requires `--parquet-dir` and is opt-in on Linux. Preview stays the default.
+  v1 rejects minimize and Ferrum refinement.
+- `dock --result-schema v1` covers single-seed runs and CPU independent MC multi-seed runs
+  (`--seeds` or `--num-seeds`) with Vina or Vinardo and `--refine-direct none` or `rescore`
+  (#221). Multi-seed runs exclude `--refine-top-k`, `--restraints-json` and `--precondition`.
+- `screen --result-schema v1` covers unsharded CPU Vina or Vinardo independent MC with an explicit
+  `--refine-direct rescore` (#240). It rejects `--refine-scoring` and `--refine-top-k`.
+- `screen --resume --result-schema v1 --parquet-dir NEW_DIR` resumes from a sealed canonical
+  journal (#266). Crash tests cover named checkpoints only.
+- Direct finalization is shared (#217, #273). The geometry check runs only after a performed
+  refinement, so `dock --refine-direct none` has no final geometry check, as `status` and
+  [Result dataset](docs/result-dataset.md) state.
+- `screen --backend cuda --policy-preset resident-wide@1` uses 256 implicit chains and explicit
+  flags override it (#211, merged at 19:31:27 UTC). `dock` already accepted this preset. `opt00` stays pinned up to 256 ligand DOF, and a larger ligand needs an
+  explicit `--optimizer opt01`. No default changes.
+
+The ledger records the Rust 1.85.1 CPU, Python and single-device GPU results and their limits.
+The #266 post-merge results matched its candidate, including the 4 separate NumPy tests, and main
+CI run `49145850817` succeeded at 18:31:24 UTC.
+CR-06 on RTX 4070 Ti SUPER and a multi-GPU rerun were BLOCKED.
 
 ## Measured search and pose recovery
 

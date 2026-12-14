@@ -34,7 +34,7 @@ use std::io::{BufReader, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 mod codec;
-use codec::{Reader, StoredMember, Writer};
+use codec::{DecodedMember, Reader, StoredMember, Writer};
 
 pub(super) const HELP: &str = "ferrumdock prepared-library build --smiles-file PATH --out DIR [--seed N] [--rows-per-shard N] [--shard-bytes N]\n\
      ferrumdock prepared-library inspect DIR [--row ORDINAL]\n\
@@ -43,6 +43,10 @@ pub(super) const HELP: &str = "ferrumdock prepared-library build --smiles-file P
      build prepares each row as one deterministic Vina conformer (fd-dg-v1, complete-valence polar H) and\n\
      records exactly one terminal entry per physical row: prepared, or a rejection reason. Duplicates are\n\
      separate rows. A hard framing failure (line/byte/row limit, I/O) aborts and publishes nothing.\n\
+     An entry is limited to --shard-bytes minus 20 bytes of shard header and frame. A prepared entry over\n\
+     that limit is kept as an entry_too_large row; if even that member-less row does not fit (for example a\n\
+     long label), build aborts with \"row N cannot be stored: ...; raise --shard-bytes\" and publishes\n\
+     nothing. Rerun with a larger --shard-bytes.\n\
      DIR must not exist; it is published atomically with its manifest last and never overwritten.\n\
      inspect opens the manifest only (--row loads and validates just that row's shard); verify reads every shard.\n\
      Defaults: seed 0, 1024 rows and 8 MiB per shard; capacity is derived from the shard envelope (100000 shards x rows per shard rows, 64 KiB lines) and is not the generic 1M-row screen limit. Resume and screen coupling are not implemented.\n";
@@ -247,7 +251,7 @@ fn decode_row(body: &[u8], seed: u64) -> Result<Row, String> {
         }
         _ => return Err("non-canonical record tag".into()),
     };
-    let member = match r.u8()? {
+    let decoded_member = match r.u8()? {
         0 => None,
         1 => Some(codec::get_member(&mut r)?),
         _ => return Err("non-canonical member tag".into()),
@@ -255,7 +259,7 @@ fn decode_row(body: &[u8], seed: u64) -> Result<Row, String> {
     if r.remaining() != 0 {
         return Err("trailing bytes in entry".into());
     }
-    let row = Row {
+    let mut row = Row {
         ordinal,
         byte_offset,
         source_bytes,
@@ -264,9 +268,16 @@ fn decode_row(body: &[u8], seed: u64) -> Result<Row, String> {
         record,
         reason,
         detail,
-        member,
+        member: None,
     };
-    validate_row(&row, seed)?;
+    validate_row_envelope(&row, decoded_member.is_some())?;
+    if let Some(persisted) = decoded_member {
+        let (smiles, _) = row
+            .record
+            .as_ref()
+            .ok_or("prepared member lacks a source SMILES record")?;
+        row.member = Some(reconstruct_member(persisted, smiles, seed)?);
+    }
     // Canonical form: re-encoding must reproduce the stored bytes exactly
     // (this also pins every float to its stored bit pattern).
     if encode_row(&row)? != body {
@@ -275,7 +286,7 @@ fn decode_row(body: &[u8], seed: u64) -> Result<Row, String> {
     Ok(row)
 }
 
-fn validate_row(row: &Row, seed: u64) -> Result<(), String> {
+fn validate_row_envelope(row: &Row, has_member: bool) -> Result<(), String> {
     if !is_hex64(&row.source_sha256) {
         return Err("row digest is not lowercase SHA-256 hex".into());
     }
@@ -283,7 +294,7 @@ fn validate_row(row: &Row, seed: u64) -> Result<(), String> {
         return Err("detail exceeds its bound or contains control characters".into());
     }
     let prepared = row.reason == Reason::Prepared;
-    if prepared != row.member.is_some() {
+    if prepared != has_member {
         return Err("terminal reason disagrees with member presence".into());
     }
     let syntactic = matches!(
@@ -341,9 +352,6 @@ fn validate_row(row: &Row, seed: u64) -> Result<(), String> {
             }
         }
     }
-    if let (Some(m), Some((smiles, _))) = (&row.member, &row.record) {
-        validate_member(m, smiles, seed)?;
-    }
     Ok(())
 }
 
@@ -353,35 +361,58 @@ fn max_member_attempts() -> u64 {
     EmbedOptions::default().max_attempts as u64
 }
 
-fn validate_member(m: &StoredMember, smiles: &str, seed: u64) -> Result<(), String> {
+fn reconstruct_member(
+    persisted: DecodedMember,
+    smiles: &str,
+    seed: u64,
+) -> Result<StoredMember, String> {
     use fd_chem::MoleculeRole;
-    let member = &m.member;
-    let p = &member.molecule.provenance;
+    let p = &persisted.molecule.provenance;
     if p.input_sha256 != sha256_hex(smiles.as_bytes()) {
         return Err("member input digest differs from the stored SMILES".into());
     }
     if p.schema_version != EMBEDDED_SMILES_SCHEMA || p.role != MoleculeRole::Ligand {
         return Err("member provenance is not an embedded SMILES ligand".into());
     }
-    // The supported attempt id is whichever `embed` attempt succeeded; its seed
-    // is a pure function of the run seed, so label and seed are both checked.
-    if member.member_id >= max_member_attempts()
-        || member.member_seed != derive_member_seed(seed, member.member_id)
+    // Check the deterministic (seed, member_id) -> member_seed relation within
+    // the attempt budget; reopen does not rerun `embed` to prove which
+    // historical attempt generated the stored coordinates.
+    if persisted.member_id >= max_member_attempts()
+        || persisted.member_seed != derive_member_seed(seed, persisted.member_id)
     {
         return Err("member attempt id or seed is not from this build's seed".into());
     }
     let graph = parse_smiles(smiles).map_err(|e| format!("stored SMILES: {e}"))?;
-    if m.stereo != *graph.stereo() {
+    if persisted.stereo != *graph.stereo() {
         return Err("stored stereo differs from the SMILES graph".into());
     }
-    // Every other field (typing, torsion tree and active count, charges,
-    // hydrogen/charge ledgers, atom order, provenance, finiteness) must equal
-    // what the native preparation derives from the stored coordinates.
-    let again = rederive_member(&graph, member).map_err(|e| format!("re-derivation: {e}"))?;
-    if again != *member {
-        return Err("stored member differs from its re-derived preparation".into());
+    // Reconstruct the authoritative typed member from the admitted source graph
+    // and verified stored coordinates without re-embedding, then compare every
+    // persisted component against its re-derived preparation.
+    let reconstructed = rederive_member(
+        &graph,
+        &persisted.molecule,
+        &persisted.hydrogens,
+        persisted.member_id,
+        persisted.member_seed,
+    )
+    .map_err(|e| format!("re-derivation: {e}"))?;
+    if persisted.stereo_atom_ids != reconstructed.stereo_atom_ids {
+        return Err("stored explicit-H atom order differs from the SMILES graph".into());
     }
-    Ok(())
+    if persisted.molecule != reconstructed.molecule {
+        return Err("stored molecule differs from its re-derived preparation".into());
+    }
+    if persisted.hydrogens != reconstructed.hydrogens {
+        return Err("stored hydrogen ledger differs from its re-derived preparation".into());
+    }
+    if persisted.charges != reconstructed.charges {
+        return Err("stored charge ledger differs from its re-derived preparation".into());
+    }
+    Ok(StoredMember {
+        member: reconstructed,
+        stereo: persisted.stereo,
+    })
 }
 
 fn detail_text(e: impl std::fmt::Display) -> String {
@@ -1408,7 +1439,7 @@ mod tests {
             max_shards: MAX_SHARDS,
         };
         type Edit = Box<dyn Fn(&mut Row)>;
-        let cases: [(&str, Edit); 11] = [
+        let cases: [(&str, Edit); 20] = [
             ("offset overflow", Box::new(|r| r.byte_offset = u64::MAX)),
             ("offset beyond source", Box::new(|r| r.byte_offset = 1)),
             (
@@ -1459,10 +1490,90 @@ mod tests {
                 Box::new(|r| r.member.as_mut().unwrap().member.member_seed ^= 1),
             ),
             (
+                "in-budget wrong attempt for seed",
+                Box::new(|r| r.member.as_mut().unwrap().member.member_id = 1),
+            ),
+            (
+                "provenance attempt label mismatch",
+                Box::new(|r| {
+                    let m = &mut r.member.as_mut().unwrap().member;
+                    m.member_id = 1;
+                    m.member_seed = derive_member_seed(0, 1);
+                }),
+            ),
+            (
+                "swapped stereo atom ids",
+                Box::new(|r| r.member.as_mut().unwrap().member.stereo_atom_ids.swap(0, 1)),
+            ),
+            (
+                "relabeled merged hydrogen parent",
+                Box::new(|r| {
+                    let h = r
+                        .member
+                        .as_mut()
+                        .unwrap()
+                        .member
+                        .hydrogens
+                        .iter_mut()
+                        .find(|h| h.prepared_index.is_none() && h.parent.0 == 1)
+                        .unwrap();
+                    h.parent.0 = 2;
+                }),
+            ),
+            (
+                "retained polar hydrogen ledger coordinate mismatch",
+                Box::new(|r| {
+                    let m = &mut r.member.as_mut().unwrap().member;
+                    let idx = m.hydrogens.iter().find_map(|h| h.prepared_index).unwrap();
+                    m.molecule.atoms[idx].raw.position_angstrom.x += 0.01;
+                }),
+            ),
+            (
+                "swapped retained atom ids",
+                Box::new(|r| {
+                    let atoms = &mut r.member.as_mut().unwrap().member.molecule.atoms;
+                    let id0 = atoms[0].raw.id;
+                    atoms[0].raw.id = atoms[1].raw.id;
+                    atoms[1].raw.id = id0;
+                }),
+            ),
+            (
                 "non-finite charge",
                 Box::new(|r| {
                     let m = r.member.as_mut().unwrap();
                     m.member.charges.partial_total_e = f64::INFINITY;
+                }),
+            ),
+            (
+                "balanced finite retained charge tamper",
+                Box::new(|r| {
+                    let atoms = &mut r.member.as_mut().unwrap().member.molecule.atoms;
+                    atoms[0].raw.partial_charge_e += 0.05;
+                    atoms[1].raw.partial_charge_e -= 0.05;
+                }),
+            ),
+            (
+                "balanced finite unmerged charge tamper",
+                Box::new(|r| {
+                    let unmerged =
+                        &mut r.member.as_mut().unwrap().member.charges.unmerged_charges_e;
+                    unmerged[0].1 += 0.05;
+                    unmerged[1].1 -= 0.05;
+                }),
+            ),
+            (
+                "finite hydrogen transferred charge tamper",
+                Box::new(|r| {
+                    let h = r
+                        .member
+                        .as_mut()
+                        .unwrap()
+                        .member
+                        .hydrogens
+                        .iter_mut()
+                        .find(|h| h.prepared_index.is_none())
+                        .unwrap();
+                    h.transferred_charge_e += 0.05;
                 }),
             ),
         ];
@@ -1526,12 +1637,166 @@ mod tests {
             shard_bytes: 1 << 20,
             max_shards: MAX_SHARDS,
         };
+        let graph = parse_smiles("C1CCCCCCC1").unwrap();
+        assert!(
+            embed(
+                &graph,
+                EmbedOptions {
+                    seed: 2,
+                    max_attempts: 1,
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+            "historical attempt 0 fails at seed 2"
+        );
         assert_eq!(build(&smi, &out, opts).unwrap().manifest.counts[0], 1);
         let lib = Library::open(&out).unwrap();
         let m = lib.row(1).unwrap().member.unwrap().member;
         assert!(m.member_id > 0 && m.member_id < max_member_attempts());
         assert_eq!(m.member_seed, derive_member_seed(2, m.member_id));
+        assert_eq!(m.chemical_graph_id(), graph.chemical_graph_id().unwrap());
+        assert_eq!(m.source_state_id(), graph.source().state_id());
         assert_eq!(lib.verify().unwrap().rows, 1);
+
+        // Reopen checks the deterministic (seed, member_id) -> member_seed
+        // relation and provenance agreement on verified stored coordinates; it
+        // does not rerun historical `embed` attempt 0.
+        let seed0 = derive_member_seed(2, 0);
+        let old_tag = format!("member_id={} member_seed={}", m.member_id, m.member_seed);
+        let new_tag = format!("member_id=0 member_seed={seed0}");
+        rewrite_single_row(&out, |r| {
+            let member = &mut r.member.as_mut().unwrap().member;
+            member.member_id = 0;
+            member.member_seed = seed0;
+            member.molecule.provenance.preparation_options = member
+                .molecule
+                .provenance
+                .preparation_options
+                .replace(&old_tag, &new_tag);
+        });
+        let relabeled = Library::open(&out).unwrap();
+        let reopened = relabeled.row(1).unwrap().member.unwrap().member;
+        assert_eq!((reopened.member_id, reopened.member_seed), (0, seed0));
+        assert_eq!(relabeled.verify().unwrap().rows, 1);
+
+        // Changing the manifest run seed breaks the deterministic seed relation.
+        let mut wrong_manifest = relabeled.manifest.clone();
+        wrong_manifest.seed = 3;
+        fs::write(out.join(MANIFEST_NAME), wrong_manifest.encode()).unwrap();
+        let mismatched = Library::open(&out).unwrap();
+        assert!(mismatched.row(1).is_err());
+        assert!(mismatched.verify().is_err());
+    }
+
+    #[test]
+    fn rehashed_negative_zero_in_a_recomputed_field_is_not_canonical() {
+        // `-0.0 == +0.0` passes every semantic comparison, so only the
+        // re-encoding of the reconstructed member can reject the stored sign.
+        let tmp = Tmp::new();
+        let opts = BuildOptions {
+            seed: 0,
+            rows_per_shard: 4,
+            shard_bytes: 1 << 20,
+            max_shards: MAX_SHARDS,
+        };
+        type Case = (&'static str, &'static str, fn(&mut Row));
+        let cases: [Case; 2] = [
+            ("C\n", "rigid effective torsions", |r| {
+                let m = &mut r.member.as_mut().unwrap().member.molecule;
+                assert_eq!(m.vina_effective_torsions.to_bits(), 0.0f64.to_bits());
+                m.vina_effective_torsions = -0.0;
+            }),
+            ("CCO\n", "retained polar hydrogen transfer", |r| {
+                let h = r
+                    .member
+                    .as_mut()
+                    .unwrap()
+                    .member
+                    .hydrogens
+                    .iter_mut()
+                    .find(|h| h.prepared_index.is_some())
+                    .unwrap();
+                assert_eq!(h.transferred_charge_e.to_bits(), 0.0f64.to_bits());
+                h.transferred_charge_e = -0.0;
+            }),
+        ];
+        for (i, (input, name, edit)) in cases.into_iter().enumerate() {
+            let smi = tmp.0.join(format!("{i}.smi"));
+            fs::write(&smi, input).unwrap();
+            let out = tmp.0.join(i.to_string());
+            build(&smi, &out, opts).unwrap();
+            rewrite_single_row(&out, |_| {});
+            assert_eq!(Library::open(&out).unwrap().verify().unwrap().rows, 1);
+            rewrite_single_row(&out, edit);
+            let lib = Library::open(&out).unwrap();
+            for err in [lib.row(1).err(), lib.verify().err()] {
+                let e = err.unwrap_or_else(|| panic!("{name}: -0.0 accepted"));
+                assert!(e.contains("entry is not in canonical form"), "{name}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn undersized_shard_demotes_with_identity_or_aborts_unpublished() {
+        let tmp = Tmp::new();
+        let cap = MIN_SHARD_BYTES as usize;
+        assert_eq!(SHARD_HEADER + ENTRY_FRAME, 20, "HELP states this overhead");
+        let wide = BuildOptions {
+            seed: 0,
+            rows_per_shard: 4,
+            shard_bytes: 1 << 20,
+            max_shards: MAX_SHARDS,
+        };
+        let tight = BuildOptions {
+            shard_bytes: cap,
+            ..wide
+        };
+        let run = |name: &str, label_len: usize, opts: BuildOptions| {
+            let smi = tmp.0.join(format!("{name}.smi"));
+            fs::write(&smi, format!("C\t{}\n", "x".repeat(label_len))).unwrap();
+            let out = tmp.0.join(name);
+            build(&smi, &out, opts).map(|built| {
+                let lib = Library::open(&out).unwrap();
+                assert_eq!(lib.verify().unwrap().rows, 1, "{name}");
+                (built.manifest, lib.row(1).unwrap())
+            })
+        };
+        // Body length is linear in the label, so one probe yields the exact fit.
+        let (_, probe) = run("probe", 1, wide).unwrap();
+        let probe_body = encode_row(&probe).unwrap().len();
+        let fit = 1 + (cap - SHARD_HEADER - ENTRY_FRAME) - probe_body;
+
+        let (m, row) = run("fit", fit, tight).unwrap();
+        assert_eq!(m.counts[Reason::Prepared.code()], 1);
+        assert_eq!(m.shards[0].bytes, cap as u64);
+        assert!(row.member.is_some());
+
+        let (wide_m, wide_row) = run("over-wide", fit + 1, wide).unwrap();
+        assert_eq!(wide_row.reason, Reason::Prepared);
+        let (m, demoted) = run("over", fit + 1, tight).unwrap();
+        assert_eq!(m.counts[Reason::EntryTooLarge.code()], 1);
+        assert!(demoted.detail.contains("exceeds the shard byte cap"));
+        let mut expected = wide_row;
+        expected.reason = Reason::EntryTooLarge;
+        expected.member = None;
+        expected.detail = demoted.detail.clone();
+        assert_eq!(demoted, expected);
+        assert_eq!(
+            (m.rows, m.bytes, &m.chain_sha256),
+            (wide_m.rows, wide_m.bytes, &wide_m.chain_sha256)
+        );
+
+        // A label as long as the cap cannot fit even without a member.
+        let err = run("abort", cap, tight).err().unwrap();
+        assert!(err.message.contains("row 1 cannot be stored"), "{err:?}");
+        assert!(err.message.contains("raise --shard-bytes"), "{err:?}");
+        assert!(!tmp.0.join("abort").exists());
+        assert!(fs::read_dir(&tmp.0).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".fd-stage-")));
     }
 
     #[test]

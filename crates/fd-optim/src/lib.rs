@@ -21,7 +21,8 @@ pub mod geom_precond;
 pub mod lga;
 pub mod mc_search;
 pub use mc_search::steric_bank::{
-    run_steric_bank_factorial, StericBankCell, StericBankDiagnostics,
+    run_steric_bank_factorial, run_steric_cooperative, StericBankCell, StericBankDiagnostics,
+    STERIC_COOPERATIVE_V1,
 };
 pub mod rmsd;
 pub mod scheduler;
