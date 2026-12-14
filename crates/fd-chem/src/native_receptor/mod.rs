@@ -294,6 +294,18 @@ pub struct ModeledGolOhReceptor {
     pub modeled_hydrogens: Vec<ModeledSolventHydrogen>,
 }
 
+/// Result of [`prepare_pdb_receptor_retaining_peg`]: the ordinary
+/// [`PreparedReceptor`] (unchanged shape) plus the receipts of the retained PEG
+/// groups (same type and semantics as `retained_dms_groups`: heavy atoms keep
+/// source identity; `source_hydrogens` is empty when the ten CCD hydrogens were
+/// modelled and lists every observed hydrogen with its retain/merge disposition
+/// otherwise).
+#[derive(Clone, Debug)]
+pub struct PegReceptor {
+    pub receptor: PreparedReceptor,
+    pub retained_peg_groups: Vec<RetainedSolventGroup>,
+}
+
 /// Versioned policy id of the fixed-sulfate retention (CCD `SO4`).
 pub const RETAINED_SULFATE_POLICY: &str = "so4-ccd-v1";
 
@@ -457,6 +469,7 @@ pub fn prepare_pdb_receptor(
         source::SolventMode::Off,
         false,
         false,
+        false,
         source::SourceLane::Export,
     )?;
     finalize_receptor(graph, "pdb", options, None)
@@ -531,6 +544,7 @@ pub fn prepare_pdb_receptor_omitting_solvent(
         source::SolventMode::Omit(&scope),
         false,
         false,
+        false,
         source::SourceLane::Export,
     )?;
     let mut receptor = finalize_receptor(graph, "pdb", options, Some(&scope))?;
@@ -575,6 +589,7 @@ pub fn prepare_pdb_receptor_retaining_solvent(
         bytes,
         options,
         source::SolventMode::Retain,
+        false,
         false,
         false,
         source::SourceLane::Export,
@@ -625,6 +640,7 @@ pub fn prepare_pdb_receptor_retaining_solvent_modeling_gol_oh(
         bytes,
         options,
         source::SolventMode::RetainModelGolOh,
+        false,
         false,
         false,
         source::SourceLane::Export,
@@ -680,6 +696,7 @@ pub fn prepare_pdb_receptor_retaining_sulfate(
         source::SolventMode::Off,
         true,
         false,
+        false,
         source::SourceLane::Export,
     )?;
     finalize_receptor(graph, "pdb", options, None)
@@ -698,6 +715,7 @@ pub fn prepare_pdb_receptor_retaining_solvent_and_sulfate(
         options,
         source::SolventMode::Retain,
         true,
+        false,
         false,
         source::SourceLane::Export,
     )?;
@@ -769,9 +787,73 @@ pub fn prepare_pdb_receptor_retaining_dms(
         solvent,
         composition.sulfate,
         true,
+        false,
         source::SourceLane::Export,
     )?;
     finalize_receptor(graph, "pdb", options, None)
+}
+
+/// Versioned policy id of the fixed-PEG retention (CCD `PEG`).
+pub const RETAINED_PEG_POLICY: &str = "peg-ccd-v1";
+
+/// Ordinary PDB receptor (Vina/Vinardo only) that retains every complete
+/// standalone neutral `PEG` (di(hydroxyethyl)ether, C4H10O3) `HETATM` group as
+/// a fixed component, together with the ordinary EDO/GOL retention of
+/// [`prepare_pdb_receptor_retaining_solvent`]. A group is exactly the seven CCD
+/// heavy atoms (`O1 C1 C2 O2 C3 C4 O4`, single-bond chain), either alone (the
+/// ten CCD hydrogens are modelled from heavy-atom geometry and never reported
+/// as source) or with the complete ten observed CCD hydrogens (used as given and
+/// receipted in [`PegReceptor::retained_peg_groups`]; the modelled ones claim no experimental
+/// position). Declared element, neutral-or-blank charge, occupancy 1.00, no
+/// altloc, no LINK/SLTBRG, CONECT absent or exactly the CCD bonds (heavy-only,
+/// or heavy plus every parent-H bond) listed from both atoms, no
+/// covalent-range other-residue atom and no metal or undeclared-element
+/// `HETATM` within coordination distance of an oxygen; anything else, and every
+/// other `HETATM`, fails closed. Charges are the generic Gasteiger set. The
+/// artifact carries `retain-peg=peg-ccd-v1` only when a PEG group is present,
+/// which AD4 and FerrumScore refuse. Without PEG the output is byte-identical
+/// to [`prepare_pdb_receptor_retaining_solvent`]. Fixed ions compose through
+/// `options`; no sulfate/DMS/omission composition. Incompatible with
+/// `--drop-hetero`, mmCIF and the typed lane; no CLI surface.
+pub fn prepare_pdb_receptor_retaining_peg(
+    bytes: &[u8],
+    options: &NativeReceptorOptions,
+) -> Result<PegReceptor, NativeReceptorError> {
+    check_fixed_ion_options(options)?;
+    if options.hetero != HeteroPolicy::Reject {
+        return Err(NativeReceptorError::Policy(
+            "PEG retention is incompatible with --drop-hetero".to_owned(),
+        ));
+    }
+    if !matches!(
+        options.profile,
+        NativeProfile::Vina | NativeProfile::Vinardo
+    ) {
+        return Err(NativeReceptorError::Policy(
+            "PEG retention supports only the generic vina and vinardo scoring profiles".to_owned(),
+        ));
+    }
+    let graph = source::parse_and_build_pdb(
+        bytes,
+        options,
+        source::SolventMode::Retain,
+        false,
+        false,
+        true,
+        source::SourceLane::Export,
+    )?;
+    let typed = charges::assign_charges_and_types(graph, options.profile, options.hydrogen_policy)?;
+    let (molecule_id, prep_opts) = identity_and_options(&typed, "pdb", options, None);
+    let (receptor, _, retained_peg_groups) = export::serialize_and_validate_all(
+        typed,
+        &molecule_id,
+        &prep_opts,
+        options.hydrogen_policy,
+    )?;
+    Ok(PegReceptor {
+        receptor,
+        retained_peg_groups,
+    })
 }
 
 pub fn prepare_mmcif_receptor(
@@ -816,6 +898,7 @@ pub fn prepare_pdb_receptor_typed(
         bytes,
         options,
         source::SolventMode::Off,
+        false,
         false,
         false,
         source::SourceLane::Typed,
@@ -942,6 +1025,13 @@ fn identity_and_options(
         prep_opts.push_str(export::DMS_OPTION_TOKEN);
         if !typed.graph.dms_source_hydrogens.is_empty() {
             prep_opts.push_str(" dms-hydrogens=observed-complete-v1");
+        }
+    }
+    if typed.graph.atoms.iter().any(|a| a.retained_peg) {
+        prep_opts.push(' ');
+        prep_opts.push_str(export::PEG_OPTION_TOKEN);
+        if !typed.graph.peg_source_hydrogens.is_empty() {
+            prep_opts.push_str(" peg-hydrogens=observed-complete-v1");
         }
     }
     if let (Some(token), true) = (options.fixed_ions.option_token(), has_fixed_ions) {

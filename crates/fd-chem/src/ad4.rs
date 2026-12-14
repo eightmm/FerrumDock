@@ -62,6 +62,11 @@ pub fn validate_prepared_charge_domain(molecule: &PreparedMolecule) -> Result<()
                 "AD4 scoring does not support native fixed-DMS receptors (approximate DMS charge domain)",
             ));
         }
+        if crate::native_receptor::export::is_native_peg_receptor(molecule) {
+            return Err(EvalError::InvalidInput(
+                "AD4 scoring does not support native fixed-PEG receptors (generic Gasteiger charges, unqualified for AD4)",
+            ));
+        }
         if crate::native_receptor::export::is_native_modeled_gol_oh_receptor(molecule) {
             return Err(EvalError::InvalidInput(
                 "AD4 scoring does not support native receptors with a modelled GOL hydroxyl hydrogen",
