@@ -21,7 +21,8 @@ use std::collections::{HashMap, HashSet};
 pub const MAX_SEVERE_CONTACT_COORDINATE_ANGSTROM: f64 = 1.0e6;
 /// Cap on bonds in the checked graph.
 pub const MAX_SEVERE_CONTACT_BONDS: usize = 4 * MAX_RECEPTOR_ATOMS;
-/// Aggregate cap on candidate pairs examined plus graph nodes expanded.
+/// Aggregate cap on candidate pairs examined plus adjacency (neighbor) entries
+/// visited by the bounded bond search; each visit counts, not each atom expanded.
 pub const MAX_SEVERE_CONTACT_VISITS: usize = 16_000_000;
 
 /// First severe undeclared contact; `atom_a < atom_b` are prepared atom indices.
