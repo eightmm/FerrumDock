@@ -6,8 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use arrow_array::{Array, ArrayRef, ListArray, StringArray, StructArray, UInt64Array};
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, StringArray, StructArray, UInt64Array};
 
 #[path = "../../test-support/scratch.rs"]
 mod scratch;
@@ -15,6 +14,10 @@ use scratch::Scratch;
 
 mod support;
 use support::{assert_success, run as invoke};
+
+#[path = "support/canonical.rs"]
+mod canonical;
+use canonical::{required_strings as string_column, validated_poses};
 
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/3ptb")
@@ -81,20 +84,9 @@ fn schema_of(dataset: &Path) -> String {
 }
 
 fn evaluation_stages(dataset: &Path) -> Vec<Vec<String>> {
-    let file = fs::File::open(dataset.join("chunks/000000/poses.parquet")).unwrap();
     let mut out = Vec::new();
-    for batch in ParquetRecordBatchReaderBuilder::try_new(file)
-        .unwrap()
-        .build()
-        .unwrap()
-    {
-        let batch = batch.unwrap();
-        let list = batch
-            .column_by_name("evaluations")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<ListArray>()
-            .unwrap();
+    for batch in canonical::batches(dataset, "poses") {
+        let list = canonical::column::<ListArray>(&batch, "evaluations");
         for row in 0..list.len() {
             let items = list.value(row);
             let items = items.as_any().downcast_ref::<StructArray>().unwrap();
@@ -112,37 +104,6 @@ fn evaluation_stages(dataset: &Path) -> Vec<Vec<String>> {
         }
     }
     out
-}
-
-fn task_statuses(dataset: &Path) -> Vec<String> {
-    let file = fs::File::open(dataset.join("chunks/000000/tasks.parquet")).unwrap();
-    let mut out = Vec::new();
-    for batch in ParquetRecordBatchReaderBuilder::try_new(file)
-        .unwrap()
-        .build()
-        .unwrap()
-    {
-        let batch = batch.unwrap();
-        let status = batch
-            .column_by_name("status")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        out.extend((0..status.len()).map(|i| status.value(i).to_owned()));
-    }
-    out
-}
-
-fn validated_poses(dataset: &Path) -> usize {
-    let out = invoke(&["validate-results", dataset.to_str().unwrap()]);
-    assert_success(&out);
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .strip_prefix("validated_poses = ")
-        .unwrap()
-        .parse()
-        .unwrap()
 }
 
 #[test]
@@ -184,7 +145,8 @@ fn canonical_no_valid_pose_publishes_a_terminal_task_without_poses() {
     let out = dock_with_box(&s.0, &dataset, "-1.8555,14.366,16.748", "1,1,1");
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("no_valid_pose"));
-    assert_eq!(task_statuses(&dataset), ["no_valid_pose"]);
+    let tasks = canonical::batches(&dataset, "tasks");
+    assert_eq!(string_column(&tasks, "status"), ["no_valid_pose"]);
     assert_eq!(validated_poses(&dataset), 0);
 }
 
@@ -240,37 +202,16 @@ fn invalid_or_unsupported_result_schema_fails_before_docking() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("requires --parquet-dir"));
 }
 
-fn string_column(dataset: &Path, table: &str, column: &str) -> Vec<String> {
-    let file = fs::File::open(dataset.join(format!("chunks/000000/{table}.parquet"))).unwrap();
-    let mut out = Vec::new();
-    for batch in ParquetRecordBatchReaderBuilder::try_new(file)
-        .unwrap()
-        .build()
-        .unwrap()
-    {
-        let batch = batch.unwrap();
-        let values = batch
-            .column_by_name(column)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        out.extend((0..values.len()).map(|i| values.value(i).to_owned()));
-    }
-    out
+#[track_caller]
+fn request_digests(dataset: &Path) -> Vec<String> {
+    string_column(&canonical::batches(dataset, "tasks"), "request_digest")
 }
 
-/// A column of the first chunk with its nulls preserved.
-fn column(dataset: &Path, table: &str, column: &str) -> ArrayRef {
-    let file = fs::File::open(dataset.join(format!("chunks/000000/{table}.parquet"))).unwrap();
-    let batches: Vec<_> = ParquetRecordBatchReaderBuilder::try_new(file)
-        .unwrap()
-        .build()
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
+/// A column of the table's single batch with its nulls preserved.
+#[track_caller]
+fn column<'a>(batches: &'a [RecordBatch], table: &str, column: &str) -> &'a ArrayRef {
     assert_eq!(batches.len(), 1, "{table}");
-    batches[0].column_by_name(column).unwrap().clone()
+    batches[0].column_by_name(column).unwrap()
 }
 
 fn u64_values(array: &ArrayRef) -> Vec<Option<u64>> {
@@ -301,28 +242,33 @@ fn canonical_multiseed_publishes_one_terminal_task_per_seed_in_order() {
     assert!(s.0.join("legacy/seeds/seed_3/manifest.json").is_file());
     assert!(schema_of(&dataset).contains("\"schema\":\"fd-result-v1\""));
     assert!(schema_of(&dataset).contains("\"status\":\"completed\""));
-    let tasks = string_column(&dataset, "tasks", "task_id");
+    let task_batches = canonical::batches(&dataset, "tasks");
+    let tasks = string_column(&task_batches, "task_id");
     assert_eq!(tasks, ["task-0-seed-7", "task-1-seed-3", "task-2-seed-11"]);
-    assert_eq!(task_statuses(&dataset), ["completed"; 3]);
-    let digests = string_column(&dataset, "tasks", "request_digest");
+    assert_eq!(string_column(&task_batches, "status"), ["completed"; 3]);
+    let digests = string_column(&task_batches, "request_digest");
     assert!(
         unique(&digests),
         "seed must be part of the request identity"
     );
-    let pose_ids = string_column(&dataset, "poses", "pose_id");
+    let pose_batches = canonical::batches(&dataset, "poses");
+    let pose_ids = string_column(&pose_batches, "pose_id");
     assert!(unique(&pose_ids));
-    let pose_tasks = string_column(&dataset, "poses", "task_id");
+    let pose_tasks = string_column(&pose_batches, "task_id");
     assert_eq!(validated_poses(&dataset), pose_ids.len());
     // Per-seed ranks: every task owns its own final scope, never a pooled one.
     for task in &tasks {
         assert!(pose_tasks.contains(task));
     }
-    let scopes = string_column(&dataset, "poses", "rank_scope_id");
+    let pose_batches = canonical::batches(&dataset, "poses");
+    let scopes = string_column(&pose_batches, "rank_scope_id");
     assert!(scopes.iter().all(|s| s.ends_with("/final")));
+    assert_eq!(scopes.len(), pose_tasks.len());
     for (scope, task) in scopes.iter().zip(&pose_tasks) {
         assert_eq!(scope, &format!("{task}/final"));
     }
-    let ranks = u64_values(&column(&dataset, "poses", "rank"));
+    let ranks = u64_values(column(&pose_batches, "poses", "rank"));
+    assert_eq!(ranks.len(), pose_tasks.len());
     for task in &tasks {
         let own: Vec<_> = pose_tasks
             .iter()
@@ -334,11 +280,10 @@ fn canonical_multiseed_publishes_one_terminal_task_per_seed_in_order() {
         assert_eq!(own, restarted, "{task}");
     }
     // One shared receptor and ligand row/conformer, not one per seed.
-    assert_eq!(string_column(&dataset, "molecules", "molecule_id").len(), 2);
-    assert_eq!(
-        string_column(&dataset, "conformers", "conformer_id").len(),
-        2
-    );
+    let molecules = canonical::batches(&dataset, "molecules");
+    assert_eq!(string_column(&molecules, "molecule_id").len(), 2);
+    let conformers = canonical::batches(&dataset, "conformers");
+    assert_eq!(string_column(&conformers, "conformer_id").len(), 2);
 }
 
 #[test]
@@ -376,9 +321,10 @@ fn canonical_multiseed_without_a_pose_publishes_terminal_tasks_once() {
         &["--result-schema", "v1", "--num-seeds", "2"],
     );
     assert!(!out.status.success());
-    assert_eq!(task_statuses(&dataset), ["no_valid_pose"; 2]);
+    let tasks = canonical::batches(&dataset, "tasks");
+    assert_eq!(string_column(&tasks, "status"), ["no_valid_pose"; 2]);
     assert_eq!(
-        string_column(&dataset, "tasks", "task_id"),
+        string_column(&tasks, "task_id"),
         ["task-0-seed-42", "task-1-seed-43"]
     );
     assert_eq!(validated_poses(&dataset), 0);
@@ -518,8 +464,8 @@ fn canonical_multiseed_request_digest_matches_single_seed_for_same_seed() {
         &["--result-schema", "v1", "--seeds", "7,11"],
     );
     assert!(out.status.success());
-    let single_digest = string_column(&single_ds, "tasks", "request_digest");
-    let multi_digests = string_column(&multi_ds, "tasks", "request_digest");
+    let single_digest = request_digests(&single_ds);
+    let multi_digests = request_digests(&multi_ds);
     assert_eq!(multi_digests[1], single_digest[0]);
     assert_ne!(multi_digests[0], multi_digests[1]);
 }
@@ -551,32 +497,34 @@ fn canonical_multiseed_grid_build_failure_records_zero_work_tasks_in_seed_order(
         &["--result-schema", "v1", "--seeds", "9,3"],
     );
     assert!(!out.status.success());
-    assert_eq!(task_statuses(&dataset), ["execution_failed"; 2]);
+    let tasks = canonical::batches(&dataset, "tasks");
+    assert_eq!(string_column(&tasks, "status"), ["execution_failed"; 2]);
     assert_eq!(
-        string_column(&dataset, "tasks", "task_id"),
+        string_column(&tasks, "task_id"),
         ["task-0-seed-9", "task-1-seed-3"]
     );
     assert_eq!(validated_poses(&dataset), 0);
+    let tasks = canonical::batches(&dataset, "tasks");
     assert_eq!(
-        u64_values(&column(&dataset, "tasks", "logical_ordinal")),
+        u64_values(column(&tasks, "tasks", "logical_ordinal")),
         [Some(0), Some(1)]
     );
     for name in ["work_evaluations", "retained_count"] {
         assert_eq!(
-            u64_values(&column(&dataset, "tasks", name)),
+            u64_values(column(&tasks, "tasks", name)),
             [Some(0); 2],
             "{name}"
         );
     }
     assert_eq!(
-        column(&dataset, "tasks", "execution_identity_id").null_count(),
+        column(&tasks, "tasks", "execution_identity_id").null_count(),
         2
     );
     assert_eq!(
-        string_column(&dataset, "tasks", "error_code"),
+        string_column(&tasks, "error_code"),
         ["seed_execution_failed"; 2]
     );
-    let attempts = column(&dataset, "tasks", "attempts");
+    let attempts = column(&tasks, "tasks", "attempts");
     let attempts = attempts.as_any().downcast_ref::<ListArray>().unwrap();
     for task in 0..2 {
         let attempt = attempts.value(task);
@@ -711,7 +659,8 @@ fn canonical_multiseed_accepted_overwrite_removes_stale_artifacts() {
     assert!(!stale[0].exists());
     assert_ne!(fs::read(&stale[1]).unwrap(), b"previous");
     assert_eq!(fs::read(&unrelated).unwrap(), b"previous");
-    assert_eq!(task_statuses(&dataset), ["completed"; 2]);
+    let tasks = canonical::batches(&dataset, "tasks");
+    assert_eq!(string_column(&tasks, "status"), ["completed"; 2]);
 }
 
 fn write_checksum_free_dock_member(
@@ -835,11 +784,11 @@ fn canonical_dock_request_digest_distinguishes_checksum_free_coordinates_and_rep
     let ds_moved = run_pair("moved", &rec_a_moved, &lig_a_moved, &["--seed", "11"]);
     let ds_multi_lig_b = run_pair("multi-lig-b", &rec_a, &lig_b, &["--seeds", "7,11"]);
 
-    let d_base = &string_column(&ds_base, "tasks", "request_digest")[0];
-    let d_lig_b = &string_column(&ds_lig_b, "tasks", "request_digest")[0];
-    let d_rec_b = &string_column(&ds_rec_b, "tasks", "request_digest")[0];
-    let d_moved = &string_column(&ds_moved, "tasks", "request_digest")[0];
-    let d_multi_lig_b = string_column(&ds_multi_lig_b, "tasks", "request_digest");
+    let d_base = &request_digests(&ds_base)[0];
+    let d_lig_b = &request_digests(&ds_lig_b)[0];
+    let d_rec_b = &request_digests(&ds_rec_b)[0];
+    let d_moved = &request_digests(&ds_moved)[0];
+    let d_multi_lig_b = request_digests(&ds_multi_lig_b);
 
     assert_ne!(d_base, d_lig_b);
     assert_ne!(d_base, d_rec_b);

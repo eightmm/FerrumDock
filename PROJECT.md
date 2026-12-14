@@ -704,6 +704,19 @@ CPU at 255.215 and 241.80 s. Its single empty-target comparison under load took
 178.78 and 198.39 s. These local timings support no docking, GPU, hosted CI or
 deployment performance claim.
 
+**CI incremental state, 2026-12-15 KST.** The `reference` job now sets
+`CARGO_INCREMENTAL=0` to avoid generating incremental intermediate files in its
+ephemeral runs. Developer local defaults are unchanged. A controlled local comparison
+at `92d87c7d` used Rust 1.100.1 on a Linux x86_64 CPU, 3 build jobs, 3 test threads
+and a fresh private target and isolated ext4 tmp for each run of
+`cargo +1.100.1 test --workspace --locked --offline`. Runs alternated in the order
+default, disabled, disabled, default and took 143.30, 138.03, 133.51 and 156.94 s.
+The default mean was 150.12 s and the disabled mean was 135.77 s. With no other tasks
+in the target, `du -sb` put the target directory at about 2.53 decimal GB by default
+and 1.08 decimal GB when disabled. All runs reported identical named results with
+1521 passed and 86 ignored. This measures only the workspace test command and
+makes no hosted speedup, warm-build, release or causal claim.
+
 On clean `main` baseline `53b663e` with Rust 1.85.1, the release workspace run
 passed **499 passed, 0 failed, 33 ignored**, the separate `fd009_optimizer_bench`
 example passed **3/3**, Python policy suites passed **19** (`tools/tests`) and
