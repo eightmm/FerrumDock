@@ -1,40 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        let parent = std::env::temp_dir();
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        for attempt in 0..32 {
-            let path = parent.join(format!(
-                "ws30c-cpu-no-cuda-{}-{nonce}-{attempt}",
-                std::process::id()
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("cannot create isolated scratch directory: {error}"),
-            }
-        }
-        panic!("could not allocate unique scratch directory")
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_ferrumdock")
@@ -106,8 +75,8 @@ fn cpu_operations_do_not_load_cuda_under_glibc_loader_trace() {
         "positive control did not observe lookup: {trace}"
     );
 
-    let scratch = Scratch::new();
-    let directory = scratch.path();
+    let scratch = Scratch::new("ws30c-cpu-no-cuda");
+    let directory = scratch.0.as_path();
     let receptor = fixture("receptor.fdmol");
     let ligand = fixture("ligand.fdmol");
     let box_json = fixture("box.json");

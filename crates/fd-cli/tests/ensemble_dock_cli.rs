@@ -3,7 +3,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fd_chem::{load_prepared_molecule, parse_atom_record, sha256_hex};
 use fd_core::Vec3;
@@ -26,33 +25,13 @@ const EVALUATION_CAP_PER_PAIR: usize = (1 + MC_STEPS) * LOCAL_EVALS + 1;
 const CENTER: &str = "3.5,-0.5,2";
 const SIZE: &str = "10,10,10";
 
-struct Scratch(PathBuf);
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 impl Scratch {
-    fn new() -> Self {
-        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-        loop {
-            let path = std::env::temp_dir().join(format!(
-                "ferrumdock-ensemble-{}-{}",
-                std::process::id(),
-                NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            ));
-            match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("create {}: {error}", path.display()),
-            }
-        }
-    }
-
     fn path(&self, name: &str) -> PathBuf {
         self.0.join(name)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -263,7 +242,7 @@ fn assert_usage(output: &Output, flag: &str) {
 
 #[test]
 fn ensemble_rejects_incompatible_flags_before_cuda_dispatch() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-ensemble");
     let out = dir.path("invalid-out");
     let mut base = ensemble_args(
         "cuda",
@@ -363,7 +342,7 @@ fn grid_probe(dir: &Scratch, receptor: &str) -> f64 {
 
 #[test]
 fn ensemble_fixture_geometry_changes_the_receptor_grid_and_ligand_shape() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-ensemble");
     create_members(&dir);
     let reference_score = grid_probe(&dir, RECEPTORS[0]);
     let rotated_score = grid_probe(&dir, RECEPTORS[1]);
@@ -411,7 +390,7 @@ fn write_full_ensembles(dir: &Scratch, reversed: bool) -> (PathBuf, PathBuf) {
 
 #[test]
 fn ensemble_rejects_request_caps_below_planned_work() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-ensemble");
     create_members(&dir);
     let (receptor, ligand) = write_full_ensembles(&dir, false);
     let out = dir.path("budget-out");
@@ -437,7 +416,7 @@ fn ensemble_rejects_request_caps_below_planned_work() {
 
 #[test]
 fn ensemble_rejects_frame_and_box_mismatches_before_reserving_output() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-ensemble");
     create_members(&dir);
     let (receptor, ligand) = write_full_ensembles(&dir, false);
     let valid = fs::read_to_string(&ligand).unwrap();
@@ -564,7 +543,7 @@ fn start_identity(row: &Value) -> (Pair, usize, &str, usize, f64, usize) {
 fn ensemble_equal_multistart_preserves_order_and_filters_candidates() {
     const STARTS_PER_PAIR: usize = 8;
     const STARTS: usize = RECEPTORS.len() * LIGANDS.len() * STARTS_PER_PAIR;
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-ensemble");
     create_members(&dir);
     // Input order must not become dispatch order.
     let (receptor, ligand) = write_full_ensembles(&dir, true);
@@ -680,7 +659,7 @@ fn ensemble_equal_multistart_preserves_order_and_filters_candidates() {
 
 #[test]
 fn ensemble_rank_policy_discloses_omitted_receptor_conformational_energy() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-ensemble");
     create_members(&dir);
     let (receptor, ligand) = write_full_ensembles(&dir, false);
     let out = dir.path("rank-policy");
@@ -736,7 +715,7 @@ fn adaptive_args(backend: &str, receptor: &Path, ligand: &Path, out: &Path) -> V
 
 #[test]
 fn ensemble_adaptive_rejects_invalid_quotas_and_caps_before_reservation() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-ensemble");
     create_members(&dir);
     let (receptor, ligand) = write_full_ensembles(&dir, false);
     let out = dir.path("invalid-adaptive");
@@ -802,7 +781,7 @@ fn ensemble_cpu_adaptive_stages_conserve_effort_and_replay() {
 
 #[test]
 fn ensemble_adaptive_recovers_a_receptor_with_no_valid_broad_rank() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-ensemble");
     create_members(&dir);
     let (receptor, ligand) = write_full_ensembles(&dir, false);
     // This seed and bounded broad search miss both ligands on rec-b. The
@@ -909,7 +888,7 @@ fn ensemble_cuda_adaptive_stages_conserve_effort_and_replay() {
 #[test]
 #[ignore = "requires two physical NVIDIA CUDA devices"]
 fn adaptive_ensemble_preserves_device_and_ledger_identity_across_stages() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-ensemble");
     create_members(&dir);
     let (receptor, ligand) = write_full_ensembles(&dir, true);
     for resident in [false, true] {
@@ -950,7 +929,7 @@ fn adaptive_ensemble_preserves_device_and_ledger_identity_across_stages() {
 }
 
 fn check_adaptive_run(backend: &str) {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-ensemble");
     create_members(&dir);
     let (receptor, ligand) = write_full_ensembles(&dir, true);
     let out = dir.path("adaptive");
@@ -1607,7 +1586,7 @@ fn ensemble_cuda_2x2_matches_independent_pairs() {
 }
 
 fn check_pair_parity(backend: &str) {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-ensemble");
     create_members(&dir);
     let (receptor, ligand) = write_full_ensembles(&dir, false);
     let combined = dir.path("combined");
@@ -1798,7 +1777,7 @@ fn check_single_pair_matched_budget(dir: &Scratch, combined: &Path) {
 
 #[test]
 fn ensemble_accounts_for_every_start_when_no_pose_fits_the_box() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-ensemble");
     create_members(&dir);
     let (receptor, ligand) = write_full_ensembles(&dir, false);
     // The box diagonal is below the rigid ligands' heavy-atom diameter.
@@ -1902,7 +1881,7 @@ fn read_checked_ledger(path: &Path, starts: usize) -> Vec<Value> {
 
 #[test]
 fn cpu_ensemble_workers_preserve_pose_bytes_and_accounting_across_ligands_and_starts() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-ensemble");
     create_members(&dir);
     let (receptors, ligands) = write_full_ensembles(&dir, false);
     let mut snapshots = Vec::new();
@@ -1968,7 +1947,7 @@ fn cpu_ensemble_workers_preserve_pose_bytes_and_accounting_across_ligands_and_st
 #[test]
 #[ignore = "requires two physical NVIDIA CUDA devices"]
 fn ensemble_two_device_receptor_groups_match_single_device() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-ensemble");
     create_members(&dir);
     let (receptors, ligands) = write_full_ensembles(&dir, false);
     let mut outputs = Vec::new();
@@ -2005,7 +1984,7 @@ fn ensemble_two_device_receptor_groups_match_single_device() {
 #[test]
 #[ignore = "requires a physical NVIDIA CUDA device"]
 fn resident_ensemble_packs_explicit_starts_within_each_request_cap() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-ensemble");
     create_members(&dir);
     let receptor = write_ensemble(
         &dir,
@@ -2079,7 +2058,7 @@ fn resident_ensemble_packs_explicit_starts_within_each_request_cap() {
 #[test]
 fn native_conformers_replay_preserve_identity_and_report_rigid_shortfall() {
     use fd_chem::ensemble::load_ligand_ensemble;
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-ensemble");
     for (stem, name) in [
         ("pdb_complexes/1stp/ligand", "flex"),
         ("rigid_ligand", "rigid"),

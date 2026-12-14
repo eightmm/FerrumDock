@@ -5,6 +5,10 @@ use std::process::{Command, Output};
 use arrow_array::{Array, Float64Array, StringArray, UInt64Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
+
 fn invoke(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
         .args(args)
@@ -52,7 +56,8 @@ fn property<'a>(sdf: &'a str, name: &str) -> &'a str {
 
 #[test]
 fn dataset_sdf_roundtrips_parquet_metadata_without_source_files() {
-    let root = std::env::temp_dir().join(format!("fd-ws28c-sdf-{}", std::process::id()));
+    let scratch = Scratch::new("fd-ws28c-sdf");
+    let root = &scratch.0;
     let source = root.join("source");
     let dataset = root.join("dataset");
     fs::create_dir_all(&source).unwrap();
@@ -66,7 +71,7 @@ fn dataset_sdf_roundtrips_parquet_metadata_without_source_files() {
     ] {
         fs::copy(fixture.join(name), source.join(name)).unwrap();
     }
-    let dock = run_dock(&root, &source, &dataset);
+    let dock = run_dock(root, &source, &dataset);
     assert!(
         dock.status.success(),
         "{}",
@@ -260,5 +265,4 @@ fn dataset_sdf_roundtrips_parquet_metadata_without_source_files() {
     ]);
     assert!(!second.status.success());
     assert_eq!(fs::read_to_string(&out).unwrap(), sdf);
-    fs::remove_dir_all(root).unwrap();
 }

@@ -3,7 +3,6 @@
 //! scoring equality are covered by the module's unit tests.
 
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -24,41 +23,17 @@ fn err(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
-struct Scratch(PathBuf);
-
-const SCRATCH_ATTEMPTS: u32 = 16;
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 fn scratch_candidate(base: &Path, label: &str, attempt: u32) -> PathBuf {
     base.join(format!("fd-plib-{label}-{}-{attempt}", std::process::id()))
 }
 
 impl Scratch {
-    fn new(label: &str) -> Self {
-        Self::new_in(&std::env::temp_dir(), label)
-    }
-    /// Owns only a directory this call created; existing paths are left alone.
-    fn new_in(base: &Path, label: &str) -> Self {
-        for attempt in 0..SCRATCH_ATTEMPTS {
-            let dir = scratch_candidate(base, label, attempt);
-            match fs::create_dir(&dir) {
-                Ok(()) => return Self(dir),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                Err(e) => panic!("cannot create test workspace {}: {e}", dir.display()),
-            }
-        }
-        panic!(
-            "all {SCRATCH_ATTEMPTS} test workspace names for {label} exist under {}",
-            base.display()
-        );
-    }
     fn p(&self, name: &str) -> String {
         self.0.join(name).to_str().unwrap().to_owned()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -86,13 +61,13 @@ fn mixed() -> Vec<u8> {
 
 #[test]
 fn scratch_skips_a_colliding_directory_and_never_removes_it() {
-    let parent = Scratch::new("collide");
+    let parent = Scratch::new("fd-plib-collide");
     let taken = scratch_candidate(&parent.0, "x", 0);
     fs::create_dir(&taken).unwrap();
     let sentinel = taken.join("sentinel");
     fs::write(&sentinel, b"keep").unwrap();
 
-    let owned = Scratch::new_in(&parent.0, "x");
+    let owned = Scratch::new_in(&parent.0, "fd-plib-x");
     let owned_path = owned.0.clone();
     assert_eq!(owned_path, scratch_candidate(&parent.0, "x", 1));
     assert!(owned_path.is_dir());
@@ -105,7 +80,7 @@ fn scratch_skips_a_colliding_directory_and_never_removes_it() {
 
 #[test]
 fn mixed_rows_get_one_terminal_entry_each_across_a_short_tail_shard() {
-    let s = Scratch::new("mixed");
+    let s = Scratch::new("fd-plib-mixed");
     let out = s.p("lib");
     let b = build(
         &s,
@@ -171,7 +146,7 @@ fn mixed_rows_get_one_terminal_entry_each_across_a_short_tail_shard() {
 
 #[test]
 fn two_full_shards_and_a_tail_follow_the_row_cap() {
-    let s = Scratch::new("tail");
+    let s = Scratch::new("fd-plib-tail");
     let out = s.p("lib");
     let b = build(
         &s,
@@ -189,7 +164,7 @@ fn two_full_shards_and_a_tail_follow_the_row_cap() {
 
 #[test]
 fn byte_cap_closes_shards_before_the_row_cap() {
-    let s = Scratch::new("bytes");
+    let s = Scratch::new("fd-plib-bytes");
     let out = s.p("lib");
     let b = build(
         &s,
@@ -205,7 +180,7 @@ fn byte_cap_closes_shards_before_the_row_cap() {
 
 #[test]
 fn corrupt_second_shard_fails_only_when_that_shard_is_read() {
-    let s = Scratch::new("corrupt");
+    let s = Scratch::new("fd-plib-corrupt");
     let out = s.p("lib");
     assert!(build(
         &s,
@@ -238,7 +213,7 @@ fn corrupt_second_shard_fails_only_when_that_shard_is_read() {
 
 #[test]
 fn root_without_a_valid_final_manifest_is_never_complete() {
-    let s = Scratch::new("incomplete");
+    let s = Scratch::new("fd-plib-incomplete");
     let out = s.p("lib");
     assert!(build(&s, b"CCO\nCCN\n", &out, &[]).status.success());
     let manifest = Path::new(&out).join("prepared-library.manifest");
@@ -261,7 +236,7 @@ fn root_without_a_valid_final_manifest_is_never_complete() {
 
 #[test]
 fn existing_output_is_never_overwritten_and_paths_are_checked() {
-    let s = Scratch::new("clobber");
+    let s = Scratch::new("fd-plib-clobber");
     let out = s.p("lib");
     assert!(build(&s, b"CCO\n", &out, &[]).status.success());
     let before = fs::read(Path::new(&out).join("prepared-library.manifest")).unwrap();
@@ -290,7 +265,7 @@ fn existing_output_is_never_overwritten_and_paths_are_checked() {
 #[cfg(unix)]
 #[test]
 fn symlinked_library_root_is_refused() {
-    let s = Scratch::new("symlink");
+    let s = Scratch::new("fd-plib-symlink");
     let out = s.p("lib");
     assert!(build(&s, b"CCO\n", &out, &[]).status.success());
     let link = s.p("link");
@@ -311,7 +286,7 @@ fn symlinked_library_root_is_refused() {
 fn retry_attempt_member_is_persisted_and_reopens() {
     // Cyclooctane at seed 2 fails distance-geometry attempt 0 and succeeds on
     // a retry, so the persisted member id is not 0.
-    let s = Scratch::new("seed2");
+    let s = Scratch::new("fd-plib-seed2");
     let out = s.p("lib");
     let b = build(&s, b"C1CCCCCCC1\n", &out, &["--seed", "2"]);
     assert!(b.status.success(), "{}", err(&b));
@@ -348,7 +323,7 @@ fn retry_attempt_member_is_persisted_and_reopens() {
 
 #[test]
 fn hard_framing_failure_aborts_without_publishing_anything() {
-    let s = Scratch::new("framing");
+    let s = Scratch::new("fd-plib-framing");
     let out = s.p("lib");
     let mut smi = b"CCO\n".to_vec();
     smi.extend(std::iter::repeat_n(b'C', 70_000));
@@ -411,7 +386,7 @@ fn unequal() -> Vec<u8> {
 
 #[test]
 fn prepare_workers_build_byte_identical_roots() {
-    let s = Scratch::new("workers");
+    let s = Scratch::new("fd-plib-workers");
     let serial = s.p("serial");
     let base = ["--rows-per-shard", "5", "--seed", "2"];
     let b = build(&s, &unequal(), &serial, &base);
@@ -442,7 +417,7 @@ fn prepare_workers_build_byte_identical_roots() {
 
 #[test]
 fn prepare_workers_validate_range_before_creating_output() {
-    let s = Scratch::new("workers-range");
+    let s = Scratch::new("fd-plib-workers-range");
     for bad in ["0", "65", "-1", "x", "1e3"] {
         let out = s.p(&format!("o{bad}"));
         let b = build(&s, b"CCO\n", &out, &["--prepare-workers", bad]);
@@ -458,7 +433,7 @@ fn prepare_workers_validate_range_before_creating_output() {
 
 #[test]
 fn prepare_workers_keep_hard_input_failure_semantics() {
-    let s = Scratch::new("workers-framing");
+    let s = Scratch::new("fd-plib-workers-framing");
     let mut smi = unequal();
     smi.extend(std::iter::repeat_n(b'C', 70_000));
     smi.push(b'\n');

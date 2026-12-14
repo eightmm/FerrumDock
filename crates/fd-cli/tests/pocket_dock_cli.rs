@@ -3,19 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-struct RunDir(PathBuf);
-impl RunDir {
-    fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("fd-mp1-{label}-{}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for RunDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
@@ -98,7 +88,7 @@ fn one_atom(root: &Path) -> PathBuf {
 
 #[test]
 fn overlapping_synthetic_boxes_pool_by_direct_score_and_survive_reordering() {
-    let root = RunDir::new("overlap");
+    let root = Scratch::new("fd-mp1-overlap");
     let lig = one_atom(&root.0);
     let rec = fixtures().join("mini_receptor.fdmol");
     let a = "pocket A 30,30,30 0.5,0.5,0.5";
@@ -140,7 +130,7 @@ fn overlapping_synthetic_boxes_pool_by_direct_score_and_survive_reordering() {
 
 #[test]
 fn pocket_start_allocation_preserves_effort_and_shared_start_identity() {
-    let root = RunDir::new("start-allocation");
+    let root = Scratch::new("fd-mp1-start-allocation");
     let ligand = one_atom(&root.0);
     let receptor = fixtures().join("mini_receptor.fdmol");
     let a = "pocket A 30,30,30 1,1,1";
@@ -239,7 +229,7 @@ fn pocket_start_allocation_preserves_effort_and_shared_start_identity() {
 
 #[test]
 fn invalid_pocket_start_allocation_fails_before_creating_output() {
-    let root = RunDir::new("invalid-start-allocation");
+    let root = Scratch::new("fd-mp1-invalid-start-allocation");
     let ligand = one_atom(&root.0);
     let receptor = fixtures().join("mini_receptor.fdmol");
     let rows = "pocket A 30,30,30 1,1,1\npocket B 40,40,40 1,1,1";
@@ -275,7 +265,7 @@ fn invalid_pocket_start_allocation_fails_before_creating_output() {
 
 #[test]
 fn bounded_misses_impossible_boxes_and_grid_failures_settle_admitted_starts() {
-    let root = RunDir::new("failures");
+    let root = Scratch::new("fd-mp1-failures");
     let f = fixtures();
     let rec = f.join("mini_receptor.fdmol");
     let boxes = "pocket A 0,0,0 0.01,0.01,0.01\npocket B 1,0,0 0.01,0.01,0.01";
@@ -369,7 +359,7 @@ fn unsupported_flags_fail_before_opening_inputs_and_3ptb_runs_with_a_decoy() {
         assert!(String::from_utf8_lossy(&output.stderr).contains(flag[0]));
         require_code(output, 2);
     }
-    let root = RunDir::new("3ptb");
+    let root = Scratch::new("fd-mp1-3ptb");
     let f = fixtures().join("pdb_complexes/3ptb");
     let (r, out) = pocket(
         &root.0,
@@ -392,7 +382,7 @@ fn unsupported_flags_fail_before_opening_inputs_and_3ptb_runs_with_a_decoy() {
 
 #[test]
 fn source_limits_and_retained_atom_tail_bytes_apply_before_dispatch() {
-    let root = RunDir::new("bounded-input");
+    let root = Scratch::new("fd-mp1-bounded-input");
     let ligand = one_atom(&root.0);
     let receptor = fixtures().join("mini_receptor.fdmol");
     let boxes = "pocket A 30,30,30 1,1,1\npocket B 50,50,50 1,1,1";
@@ -456,7 +446,7 @@ fn source_limits_and_retained_atom_tail_bytes_apply_before_dispatch() {
 
 #[test]
 fn single_box_scientific_artifacts_match_pinned_pre_pocket_binary() {
-    let root = RunDir::new("legacy");
+    let root = Scratch::new("fd-mp1-legacy");
     let f = fixtures().join("pdb_complexes/3ptb");
     let out = root.0.join("single");
     require_code(
@@ -593,7 +583,7 @@ fn auto(
 
 #[test]
 fn auto_pocket_routes_one_cavity_through_the_existing_budget() {
-    let root = RunDir::new("auto-one");
+    let root = Scratch::new("fd-mp1-auto-one");
     let lig = one_atom(&root.0);
     let rec = cavity_receptor(&root.0, &[0.0]);
     let (r, out) = auto(&root.0, "run", &rec, &lig, &[]);
@@ -621,7 +611,7 @@ fn auto_pocket_routes_one_cavity_through_the_existing_budget() {
 
 #[test]
 fn auto_pocket_caps_proposals_by_starts_and_keeps_total_budget() {
-    let root = RunDir::new("auto-cap");
+    let root = Scratch::new("fd-mp1-auto-cap");
     let lig = one_atom(&root.0);
     let rec = cavity_receptor(&root.0, &[0.0, 30.0]);
     let (r, out) = auto(&root.0, "two", &rec, &lig, &["--exhaustiveness", "5"]);
@@ -648,7 +638,7 @@ fn auto_pocket_caps_proposals_by_starts_and_keeps_total_budget() {
 
 #[test]
 fn auto_pocket_without_cavity_or_with_conflicting_sources_reserves_nothing() {
-    let root = RunDir::new("auto-none");
+    let root = Scratch::new("fd-mp1-auto-none");
     let lig = one_atom(&root.0);
     let (r, out) = auto(
         &root.0,
@@ -711,7 +701,7 @@ fn auto_pocket_without_cavity_or_with_conflicting_sources_reserves_nothing() {
 
 #[test]
 fn auto_pocket_rejects_invalid_requests_before_publication() {
-    let root = RunDir::new("auto-reject");
+    let root = Scratch::new("fd-mp1-auto-reject");
     let lig = one_atom(&root.0);
     let rec = fixtures().join("mini_receptor.fdmol");
 
@@ -770,7 +760,7 @@ fn pocket_modes_reject_search_evaluation_budget_before_inputs() {
     );
     require_code(help, 0);
 
-    let root = RunDir::new("pocket-budget");
+    let root = Scratch::new("fd-mp1-pocket-budget");
     let missing = root.0.join("missing");
     let (rec, lig) = (missing.join("r.fdmol"), missing.join("l.fdmol"));
     let set = missing.join("sites.pockets");

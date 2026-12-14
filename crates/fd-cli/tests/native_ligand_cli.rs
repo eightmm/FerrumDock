@@ -2,7 +2,7 @@
 //! feeds the existing prepared-input commands without Python or RDKit.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
 const BUTANOL_V3000: &str = include_str!("../../fd-chem/tests/fixtures/native_score/butanol.sdf");
@@ -24,27 +24,13 @@ fn fixture(name: &str) -> String {
         .to_owned()
 }
 
-struct Scratch(PathBuf);
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 impl Scratch {
-    fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "ferrumdock-native-ligand-{label}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
     fn path(&self, name: &str) -> String {
         self.0.join(name).to_str().unwrap().to_owned()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -58,7 +44,7 @@ fn assert_ok(output: &Output) {
 
 #[test]
 fn smiles_prepares_inspects_and_docks_on_cpu() {
-    let scratch = Scratch::new("smiles");
+    let scratch = Scratch::new("ferrumdock-native-ligand-smiles");
     let out = scratch.path("ligand");
     // Native embedding rejects unspecified C=N stereo (benzamidine), so use a
     // flexible aromatic amide with two nested active torsions.
@@ -118,7 +104,7 @@ fn smiles_prepares_inspects_and_docks_on_cpu() {
 
 #[test]
 fn sdf_prepares_inspects_and_scores() {
-    let scratch = Scratch::new("sdf");
+    let scratch = Scratch::new("ferrumdock-native-ligand-sdf");
     let sdf = scratch.path("butanol.sdf");
     fs::write(&sdf, BUTANOL_V3000).unwrap();
     let out = scratch.path("ligand");
@@ -173,7 +159,7 @@ fn sdf_prepares_inspects_and_scores() {
 
 #[test]
 fn invalid_input_fails_closed_without_outputs() {
-    let scratch = Scratch::new("invalid");
+    let scratch = Scratch::new("ferrumdock-native-ligand-invalid");
     let out = scratch.path("ligand");
     let sdf = scratch.path("bad.sdf");
     fs::write(&sdf, "not an sdf\n").unwrap();
@@ -198,7 +184,7 @@ fn invalid_input_fails_closed_without_outputs() {
 
 #[test]
 fn overwrite_guard_blocks_until_requested() {
-    let scratch = Scratch::new("overwrite");
+    let scratch = Scratch::new("ferrumdock-native-ligand-overwrite");
     let out = scratch.path("ligand");
     let args = |smiles: &'static str| ["prepare-ligand-native", "--smiles", smiles, "--out-dir"];
     let run = |smiles, extra: &[&str]| {
@@ -219,7 +205,7 @@ fn overwrite_guard_blocks_until_requested() {
 
 #[test]
 fn approximate_charges_remain_restricted_after_export() {
-    let scratch = Scratch::new("charge-domain");
+    let scratch = Scratch::new("ferrumdock-native-ligand-charge-domain");
     for profile in ["vina", "vinardo", "ad4"] {
         let out = scratch.path(profile);
         let prepared = bin(&[
@@ -275,7 +261,7 @@ M  V30 4 1 3 5\nM  V30 5 1 3 6\nM  V30 END BOND\nM  V30 END CTAB\nM  END\n$$$$\n
 
 #[test]
 fn phosphate_ligand_prepares_for_vina_and_keeps_ad4_closed() {
-    let scratch = Scratch::new("phosphate");
+    let scratch = Scratch::new("ferrumdock-native-ligand-phosphate");
     let sdf = scratch.path("phosphate.sdf");
     fs::write(&sdf, METHYL_PHOSPHATE_V3000).unwrap();
     let out = scratch.path("vina");
@@ -322,7 +308,7 @@ fn phosphate_ligand_prepares_for_vina_and_keeps_ad4_closed() {
 
 #[test]
 fn v2000_wedge_bonds_are_accepted_in_3d_and_rejected_for_2d_input() {
-    let scratch = Scratch::new("wedge");
+    let scratch = Scratch::new("ferrumdock-native-ligand-wedge");
     let atom = |x: f64, y: f64, z: f64, symbol: &str| {
         format!("{x:10.4}{y:10.4}{z:10.4} {symbol:3} 0  0  0  0  0  0  0  0  0  0  0  0\n")
     };
@@ -381,7 +367,7 @@ fn parity_sdf(chiral: bool, version_tag: &str) -> String {
 
 #[test]
 fn observed_v2000_carbon_stereo_is_an_explicit_recorded_opt_in() {
-    let scratch = Scratch::new("observed-stereo");
+    let scratch = Scratch::new("ferrumdock-native-ligand-observed-stereo");
     let clear = scratch.path("clear.sdf");
     let flagged = scratch.path("flagged.sdf");
     fs::write(&clear, parity_sdf(false, "V2000")).unwrap();
@@ -627,7 +613,7 @@ fn phosphorus_opt_in_receipts_and_cache() {
     use fd_chem::native_ligand::{
         prepare_sdf_ligand_with_observed_phosphorus, NativeLigandOptions, NativeStereoPolicy,
     };
-    let scratch = Scratch::new("phosphorus");
+    let scratch = Scratch::new("ferrumdock-native-ligand-phosphorus");
     // Move a nonpolar H before phosphorus to exercise source/prepared offsets.
     let mut order: Vec<usize> = (0..16).collect();
     order.swap(0, 7);
@@ -853,7 +839,7 @@ END
 
 #[test]
 fn phosphorus_request_without_phosphorus_has_distinct_cache_identity() {
-    let scratch = Scratch::new("phosphorus-absent");
+    let scratch = Scratch::new("ferrumdock-native-ligand-phosphorus-absent");
     let input = scratch.path("carbon.sdf");
     fs::write(&input, parity_sdf(true, "V2000")).unwrap();
     let cache = scratch.path("cache");
@@ -918,7 +904,7 @@ HETATM  126 O4   PEG A 401     -11.913  -4.818   2.966  1.00 20.00           O
 
 #[test]
 fn complex_composes_phosphorus_stereo_with_gol_and_peg_receptor_policies() {
-    let scratch = Scratch::new("p-gol-peg");
+    let scratch = Scratch::new("ferrumdock-native-ligand-p-gol-peg");
     // Same parity-agreeing P(V) fixture as the phosphorus receipts test.
     let mut order: Vec<usize> = (0..16).collect();
     order.swap(0, 7);
@@ -1127,7 +1113,7 @@ fn ligand_cache_key(sdf: &str, options: &str) -> String {
 
 #[test]
 fn trivalent_phosphorus_is_closed_on_every_route_with_a_versioned_cache_identity() {
-    let scratch = Scratch::new("phosphine");
+    let scratch = Scratch::new("ferrumdock-native-ligand-phosphine");
     let cache = scratch.path("cache");
     let run = |name: &str, sdf: &str, flags: &[&str]| {
         let out = scratch.path(name);

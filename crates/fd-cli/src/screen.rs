@@ -4635,6 +4635,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
 mod tests {
     use super::*;
     use crate::dock::checked_effort;
+    use crate::scratch::Scratch;
 
     #[test]
     fn profile_stages_is_opt_in_and_rejects_duplicates() {
@@ -4657,9 +4658,8 @@ mod tests {
         let _guard = journal::JOURNAL_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let dir =
-            std::env::temp_dir().join(format!("fd-screen-journal-replay-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        let scratch = Scratch::new("fd-screen-journal-replay");
+        let dir = &scratch.0;
         let fixture = format!(
             "{}/../../fixtures/pdb_complexes/3ptb",
             env!("CARGO_MANIFEST_DIR")
@@ -4715,7 +4715,6 @@ mod tests {
         assert_eq!(events.matches(r#""kind":"committed""#).count(), 2);
         let report = fs::read_to_string(output.join("batch_manifest.json")).unwrap();
         assert!(report.contains(r#""verified_tasks_reused": 1"#));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Cells of every canonical row, ignoring the columns derived from the
@@ -4865,46 +4864,6 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    struct OwnedResumeScratch(PathBuf);
-
-    #[cfg(target_os = "linux")]
-    impl OwnedResumeScratch {
-        fn new(tag: &str) -> Self {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let pid = std::process::id();
-            Self::create_in(&std::env::temp_dir(), |_| {
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos());
-                let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                format!("fd-screen-canonical-{tag}-{pid}-{nanos}-{seq}")
-            })
-        }
-
-        fn create_in(base: &Path, mut next_name: impl FnMut(u32) -> String) -> Self {
-            use std::os::unix::fs::DirBuilderExt;
-            for attempt in 0..64 {
-                let path = base.join(next_name(attempt));
-                let mut builder = fs::DirBuilder::new();
-                builder.mode(0o700);
-                match builder.create(&path) {
-                    Ok(()) => return Self(path),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => panic!("cannot create scratch directory ({e})"),
-                }
-            }
-            panic!("no unused scratch directory name");
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    impl Drop for OwnedResumeScratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
     fn assert_receipt_counts<'a>(
         out: &Path,
         ledger: &str,
@@ -5015,21 +4974,21 @@ mod tests {
         let _guard = journal::JOURNAL_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let scratch = OwnedResumeScratch::new("boundaries");
+        let scratch = Scratch::new("fd-screen-canonical-boundaries");
         let dir = &scratch.0;
-        let existing = dir.join("collide");
+        let pid = std::process::id();
+        let candidate = |n: u32| dir.join(format!("collide-{pid}-{n}"));
+        let existing = candidate(0);
         fs::create_dir(&existing).unwrap();
         let sentinel = existing.join("keep.txt");
         fs::write(&sentinel, b"intact").unwrap();
         let owned_inner = {
-            let inner = OwnedResumeScratch::create_in(dir, |attempt| {
-                if attempt == 0 {
-                    "collide".to_owned()
-                } else {
-                    format!("fresh-{attempt}")
-                }
-            });
-            assert_eq!(inner.0, dir.join("fresh-1"));
+            use std::os::unix::fs::PermissionsExt;
+            let inner = Scratch::new_in(dir, "collide");
+            assert_eq!(inner.0, candidate(1));
+            assert!(inner.0.is_dir());
+            let mode = fs::metadata(&inner.0).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
             inner.0.clone()
         };
         assert!(!owned_inner.exists());
@@ -5245,7 +5204,7 @@ mod tests {
         let _guard = journal::JOURNAL_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let scratch = OwnedResumeScratch::new("headerless");
+        let scratch = Scratch::new("fd-screen-canonical-headerless");
         let dir = &scratch.0;
         let out = dir.join("headerless-out");
         let dataset = dir.join("headerless-ds");
@@ -5298,7 +5257,7 @@ mod tests {
         let _guard = journal::JOURNAL_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let scratch = OwnedResumeScratch::new("precommit-seal");
+        let scratch = Scratch::new("fd-screen-canonical-precommit-seal");
         let dir = &scratch.0;
         let fixture = format!(
             "{}/../../fixtures/pdb_complexes/3ptb",
@@ -5516,8 +5475,8 @@ mod tests {
 
     #[test]
     fn dynamic_windows_keep_manifest_identity_and_worker_cache_after_device_init_failure() {
-        let dir = std::env::temp_dir().join(format!("fd-window-cache-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let scratch = Scratch::new("fd-window-cache");
+        let dir = scratch.0.join("out");
         let fixture = format!(
             "{}/../../fixtures/pdb_complexes/3ptb",
             env!("CARGO_MANIFEST_DIR")
@@ -5645,9 +5604,8 @@ mod tests {
             "{}/../../fixtures/pdb_complexes/3ptb",
             env!("CARGO_MANIFEST_DIR")
         );
-        let out = std::env::temp_dir().join(format!("fd-screen-bp-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&out);
-        fs::create_dir_all(&out).unwrap();
+        let scratch = Scratch::new("fd-screen-bp");
+        let out = &scratch.0;
         let task = |id: &str| {
             format!(
                 r#"{{"task_id": "{id}", "receptor": "{fixtures}/receptor.fdmol", "ligand": "{fixtures}/ligand.fdmol", "box_json": "{fixtures}/box.json"}}"#
@@ -5741,7 +5699,7 @@ mod tests {
             outcome
         })
         .unwrap();
-        let _ = fs::remove_dir_all(&out);
+        drop(scratch);
 
         assert!(outcome.stats.prep_backpressure_deferrals >= 1);
         assert!(outcome.credits_released && outcome.drained);
@@ -6111,9 +6069,8 @@ mod tests {
     #[test]
     fn two_output_workers_drain_with_identical_scientific_outputs() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
-        let root =
-            std::env::temp_dir().join(format!("fd-screen-parallel-writers-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
+        let scratch = Scratch::new("fd-screen-parallel-writers");
+        let root = &scratch.0;
         let rows = ["a", "b", "raced", "c"].map(|id| {
             format!(r#"{{"task_id":"{id}","ligand":"rigid_ligand.fdmol","receptor":"mini_receptor.fdmol","box":{{"center":[0,0,0],"size":[24,24,24]}}}}"#)
         }).join(",");
@@ -6190,15 +6147,13 @@ mod tests {
                 assert!(right_manifest.contains(&hash));
             }
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn two_output_workers_require_a_fresh_legacy_cuda_task_root() {
-        let root =
-            std::env::temp_dir().join(format!("fd-screen-fresh-writers-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
+        let scratch = Scratch::new("fd-screen-fresh-writers");
+        let root = &scratch.0;
         let base = [
             "--manifest",
             "m",
@@ -6246,7 +6201,6 @@ mod tests {
         cfg.configure_parallel_output(3, 3);
         assert_eq!(cfg.output_worker_count(), 1);
         assert_eq!(fs::read(root.join("tasks/unrelated")).unwrap(), b"keep");
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -6744,10 +6698,8 @@ mod tests {
             "{}/../../fixtures/pdb_complexes/1stp",
             env!("CARGO_MANIFEST_DIR")
         );
-        let scratch =
-            std::env::temp_dir().join(format!("fd-screen-refine-fail-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&scratch);
-        fs::create_dir_all(&scratch).unwrap();
+        let scratch = Scratch::new("fd-screen-refine-fail");
+        let scratch = &scratch.0;
         // A file where the task directory's parent should be makes every
         // artifact write fail, after the refinement stage has already run.
         let blocker = scratch.join("blocker");
@@ -6826,7 +6778,6 @@ mod tests {
         assert!((ack.record.total_ms - expected_total).abs() < 1e-6);
         // `write_ms` is the finish time left after refinement, never negative.
         assert!(ack.record.write_ms >= 0.0);
-        let _ = fs::remove_dir_all(scratch);
     }
 
     #[test]

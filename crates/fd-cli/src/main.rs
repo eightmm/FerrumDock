@@ -20,6 +20,9 @@ mod prepared_library;
 mod receptor_sidechains;
 mod restraints_json;
 mod result_dataset;
+#[cfg(test)]
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
 mod screen;
 mod writer;
 

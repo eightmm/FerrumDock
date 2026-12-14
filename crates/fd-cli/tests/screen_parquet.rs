@@ -3,31 +3,13 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow_array::{Array, BooleanArray, RecordBatch, StringArray, UInt64Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "fd-screen-parquet-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 fn fixture(complex: &str, file: &str) -> String {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -139,7 +121,7 @@ fn numbers<'a>(batch: &'a RecordBatch, name: &str) -> &'a UInt64Array {
 
 #[test]
 fn cpu_screen_round_trips_multiple_ligands_and_task_local_ranks() {
-    let root = Scratch::new();
+    let root = Scratch::new("fd-screen-parquet");
     let manifest = write_manifest(
         &root.0,
         &[
@@ -246,7 +228,7 @@ fn cpu_screen_round_trips_multiple_ligands_and_task_local_ranks() {
 
 #[test]
 fn terminal_failures_and_no_pose_rows_survive_without_structures() {
-    let root = Scratch::new();
+    let root = Scratch::new("fd-screen-parquet");
     let tiny = task(
         "tiny",
         "3ptb",
@@ -326,7 +308,7 @@ fn terminal_failures_and_no_pose_rows_survive_without_structures() {
 
 #[test]
 fn screen_parquet_usage_errors_precede_native_output() {
-    let root = Scratch::new();
+    let root = Scratch::new("fd-screen-parquet");
     let manifest = write_manifest(&root.0, &[task_with_box("valid", "3ptb")]);
     let native = root.0.join("native");
     let existing = root.0.join("exists");

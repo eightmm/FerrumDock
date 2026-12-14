@@ -3,46 +3,15 @@
 //! production writer and accepted by the independent `validate-results`.
 
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use arrow_array::{Array, ArrayRef, ListArray, StringArray, StructArray, UInt64Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(tag: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        // A successful non-recursive create proves this invocation owns the path.
-        for _ in 0..64 {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let root = std::env::temp_dir().join(format!(
-                "fd-ws28c-dock-{tag}-{}-{nanos}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match fs::DirBuilder::new().mode(0o700).create(&root) {
-                Ok(()) => return Self(root),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => panic!("cannot create scratch directory: {e}"),
-            }
-        }
-        panic!("no unused scratch directory name");
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 fn invoke(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
@@ -186,7 +155,7 @@ fn validated_poses(dataset: &Path) -> usize {
 
 #[test]
 fn canonical_cpu_dock_validates() {
-    let s = Scratch::new("v1");
+    let s = Scratch::new("fd-ws28c-dock-v1");
     let dataset = s.0.join("dataset");
     let out = dock(&s.0, &dataset, &["--result-schema", "v1"]);
     assert!(
@@ -206,7 +175,7 @@ fn canonical_cpu_dock_validates() {
 
 #[test]
 fn canonical_rescore_records_search_and_direct_stages() {
-    let s = Scratch::new("rescore");
+    let s = Scratch::new("fd-ws28c-dock-rescore");
     let dataset = s.0.join("dataset");
     let out = dock(
         &s.0,
@@ -226,7 +195,7 @@ fn canonical_rescore_records_search_and_direct_stages() {
 
 #[test]
 fn canonical_no_valid_pose_publishes_a_terminal_task_without_poses() {
-    let s = Scratch::new("empty");
+    let s = Scratch::new("fd-ws28c-dock-empty");
     let dataset = s.0.join("dataset");
     let out = dock_with_box(&s.0, &dataset, "-1.8555,14.366,16.748", "1,1,1");
     assert!(!out.status.success());
@@ -241,7 +210,7 @@ fn preview_stays_the_default_and_explicit_preview_matches() {
         ("default", &[][..]),
         ("preview", &["--result-schema", "preview"][..]),
     ] {
-        let s = Scratch::new(tag);
+        let s = Scratch::new(&format!("fd-ws28c-dock-{tag}"));
         let dataset = s.0.join("dataset");
         let out = dock(&s.0, &dataset, extra);
         assert!(
@@ -265,7 +234,7 @@ fn invalid_or_unsupported_result_schema_fails_before_docking() {
             "not implemented",
         ),
     ] {
-        let s = Scratch::new("bad");
+        let s = Scratch::new("fd-ws28c-dock-bad");
         let dataset = s.0.join("dataset");
         let out = dock(&s.0, &dataset, extra);
         assert!(!out.status.success());
@@ -339,7 +308,7 @@ fn unique(values: &[String]) -> bool {
 
 #[test]
 fn canonical_multiseed_publishes_one_terminal_task_per_seed_in_order() {
-    let s = Scratch::new("multi");
+    let s = Scratch::new("fd-ws28c-dock-multi");
     let dataset = s.0.join("dataset");
     let out = dock(
         &s.0,
@@ -398,7 +367,7 @@ fn canonical_multiseed_publishes_one_terminal_task_per_seed_in_order() {
 
 #[test]
 fn canonical_multiseed_rescore_validates() {
-    let s = Scratch::new("multi-rescore");
+    let s = Scratch::new("fd-ws28c-dock-multi-rescore");
     let dataset = s.0.join("dataset");
     let out = dock(
         &s.0,
@@ -425,7 +394,7 @@ fn canonical_multiseed_rescore_validates() {
 
 #[test]
 fn canonical_multiseed_without_a_pose_publishes_terminal_tasks_once() {
-    let s = Scratch::new("multi-empty");
+    let s = Scratch::new("fd-ws28c-dock-multi-empty");
     let dataset = s.0.join("dataset");
     let out = run_dock(
         &s.0,
@@ -548,7 +517,7 @@ fn canonical_multiseed_unsupported_or_oversized_requests_fail_before_work() {
             "capacity exceeded",
         ),
     ] {
-        let s = Scratch::new("multi-bad");
+        let s = Scratch::new("fd-ws28c-dock-multi-bad");
         let dataset = s.0.join("dataset");
         let out = dock(&s.0, &dataset, extra);
         assert!(!out.status.success(), "{extra:?}");
@@ -561,7 +530,7 @@ fn canonical_multiseed_unsupported_or_oversized_requests_fail_before_work() {
 
 #[test]
 fn canonical_multiseed_request_digest_matches_single_seed_for_same_seed() {
-    let single = Scratch::new("digest-single");
+    let single = Scratch::new("fd-ws28c-dock-digest-single");
     let single_ds = single.0.join("dataset");
     let out = dock(
         &single.0,
@@ -569,7 +538,7 @@ fn canonical_multiseed_request_digest_matches_single_seed_for_same_seed() {
         &["--result-schema", "v1", "--seed", "11"],
     );
     assert!(out.status.success());
-    let multi = Scratch::new("digest-multi");
+    let multi = Scratch::new("fd-ws28c-dock-digest-multi");
     let multi_ds = multi.0.join("dataset");
     let out = dock(
         &multi.0,
@@ -589,7 +558,7 @@ fn canonical_explicit_seed_list_over_the_cap_is_rejected_before_work() {
         .map(|n| n.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    let s = Scratch::new("multi-seed-list-cap");
+    let s = Scratch::new("fd-ws28c-dock-multi-seed-list-cap");
     let dataset = s.0.join("dataset");
     let out = dock(&s.0, &dataset, &["--result-schema", "v1", "--seeds", &list]);
     assert!(!out.status.success());
@@ -600,7 +569,7 @@ fn canonical_explicit_seed_list_over_the_cap_is_rejected_before_work() {
 
 #[test]
 fn canonical_multiseed_grid_build_failure_records_zero_work_tasks_in_seed_order() {
-    let s = Scratch::new("multi-grid-fail");
+    let s = Scratch::new("fd-ws28c-dock-multi-grid-fail");
     let dataset = s.0.join("dataset");
     let out = run_dock(
         &s.0,
@@ -706,7 +675,7 @@ fn canonical_multiseed_rejected_overwrite_keeps_previous_outputs() {
         ),
         ("0,0,0", "2", "invalid box"),
     ] {
-        let s = Scratch::new("multi-keep");
+        let s = Scratch::new("fd-ws28c-dock-multi-keep");
         let dataset = s.0.join("dataset");
         let legacy = s.0.join("legacy");
         let mut targets: Vec<_> = parent
@@ -750,7 +719,7 @@ fn canonical_multiseed_rejected_overwrite_keeps_previous_outputs() {
 
 #[test]
 fn canonical_multiseed_accepted_overwrite_removes_stale_artifacts() {
-    let s = Scratch::new("multi-replace");
+    let s = Scratch::new("fd-ws28c-dock-multi-replace");
     let dataset = s.0.join("dataset");
     let legacy = s.0.join("legacy");
     let seed_dir = legacy.join("seeds/seed_7");
@@ -817,7 +786,7 @@ fn write_checksum_free_dock_member(
 #[test]
 fn canonical_dock_request_digest_distinguishes_checksum_free_coordinates_and_replays_across_paths()
 {
-    let s = Scratch::new("checksum-free-dock");
+    let s = Scratch::new("fd-ws28c-dock-checksum-free-dock");
     let rec_a = write_checksum_free_dock_member(
         &s.0.join("rec-a"),
         "receptor.fdmol",
