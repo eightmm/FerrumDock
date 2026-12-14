@@ -4,7 +4,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
-import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2040,6 +2040,7 @@ class TestJournalFrameAdmission(JournalTestCase):
         super().setUp()
         self.spawned = []
         self.changes = None  # (frame index, fields) the helper corrupts for MALFORMED
+        self.attempts = {}  # dock --out-dir -> (target, seed), from the recorded dock command
 
     def pb_args(self, out, **flags):
         args = self.args(out, **flags)
@@ -2049,7 +2050,9 @@ class TestJournalFrameAdmission(JournalTestCase):
     def dock(self, cmd, **kwargs):
         run_dir = Path(cmd[cmd.index("--out-dir") + 1])
         target = Path(cmd[cmd.index("--receptor") + 1]).parent.name
-        self.docked.append((target, int(cmd[cmd.index("--seed") + 1])))
+        key = target, int(cmd[cmd.index("--seed") + 1])
+        self.docked.append(key)
+        self.attempts[run_dir] = key
         run_dir.mkdir()
         (run_dir / "poses.pdbqt").write_text(TWO_POSES)
         (run_dir / "manifest.json").write_text(self.payload)
@@ -2066,11 +2069,13 @@ class TestJournalFrameAdmission(JournalTestCase):
         def readline():
             req = json.loads(stdin.getvalue().splitlines()[-1])
             poses = Path(req["poses_pdbqt"])
-            tid, seed = re.fullmatch(r"(.+)_s(\d+)_.*", poses.parts[-3]).groups()
+            # The attempt directory's random suffix may itself contain "_s<digit>_", so the
+            # identity comes from the dock command that produced these poses, not its name.
+            tid, seed = self.attempts[poses.parent]
             fake = FakePoseBusters(len(RUN.ce.parse_poses(poses)), tid == "0003_BBB")
             rows = RUN._evaluate_pb_df(fake, Path(req["tmp_sdf"]), Path(req["graph_map"]["ref_sdf"]),
                                        Path(req["graph_map"]["rec_pdb"]))
-            if self.changes is not None and (tid, int(seed)) == self.MALFORMED:
+            if self.changes is not None and (tid, seed) == self.MALFORMED:
                 frame, fields = self.changes
                 rows[frame].update(copy.deepcopy(fields))
             return json.dumps({"ok": True, "rows": rows})
@@ -2111,6 +2116,29 @@ class TestJournalFrameAdmission(JournalTestCase):
     def fresh(self):
         self.docked, self.spawned = [], []
 
+    def ambiguous_attempts(self, suffixes, used):
+        """Give the named attempts a fixed 8-character suffix drawn from tempfile's own alphabet."""
+        real = tempfile.TemporaryDirectory
+
+        class Attempt:
+            def __init__(self, name):
+                self.name = name
+                Path(name).mkdir(mode=0o700)
+
+            def __enter__(self):
+                return self.name
+
+            def __exit__(self, *exc):
+                shutil.rmtree(self.name)
+
+        def make(*a, prefix=None, dir=None, **kw):
+            if prefix in suffixes:
+                used.append(prefix + suffixes[prefix])
+                return Attempt(str(Path(dir) / used[-1]))
+            return real(*a, prefix=prefix, dir=dir, **kw)
+
+        return mock.patch.object(RUN.tempfile, "TemporaryDirectory", make)
+
     def test_frame_admission_healthy_frames_complete_and_match_unjournaled(self):
         self.run_pb(self.pb_args("plain"))
         expected_calls = list(self.docked)
@@ -2136,6 +2164,24 @@ class TestJournalFrameAdmission(JournalTestCase):
                 self.assertEqual(first + self.docked, expected_calls)
                 self.assertEqual(self.spawned, [self.PB] if stop == "row" else [None])
                 self.assertSameResults(out)
+
+    def test_frame_admission_ambiguous_attempt_suffix_keeps_the_dock_identity(self):
+        # Valid random suffixes that read as another seed of the same target ("_s3_") or that,
+        # after the prefix's trailing "_", name another seed ("s2_").
+        suffixes = {"0002_AAA_s2_": "q_s3_zzz", "0003_BBB_s1_": "s2_q0zzz"}
+        self.assertTrue(all(len(v) == 8 and set(v) <= set("abcdefghijklmnopqrstuvwxyz0123456789_")
+                            for v in suffixes.values()))
+        self.changes = self.VARIANTS[0][1:]
+        self.run_pb(self.pb_args("full", journal=True))
+        expected_calls = list(self.docked)
+        self.fresh()
+        used = []
+        with self.ambiguous_attempts(suffixes, used):
+            self.run_pb(self.pb_args("ambiguous", journal=True))
+        self.assertEqual(sorted(used), sorted(k + v for k, v in suffixes.items()))
+        self.assertEqual(self.docked, expected_calls)
+        self.assertEqual(self.journal_rows("ambiguous")[self.MALFORMED]["status"], "eval_failed")
+        self.assertEqual(self.records("ambiguous"), self.records("full"))
 
     def test_frame_admission_rejected_frame_fails_evaluation_and_resumes_without_rework(self):
         stages = ("poses_sha256", "run_manifest_sha256", *RUN._METRIC_CHECKS)

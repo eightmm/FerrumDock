@@ -173,6 +173,27 @@ Use `ferrumdock --help` and command help for the current options. Use
   reference local-solve reserve. The Panel v2 results below predate R2.
   [R2 evaluation protocol](docs/cli-and-artifacts.md#steric-replica-exchange-benchmark)
 
+## Wave 3 results, 2026-12-14
+
+At the checkpoint ending 2026-12-14T02:37:13Z, Wave 3 had merged 13 PRs on top of the #211
+baseline, ending at `59d571c6c4` (#194, merged at 2026-12-14T02:14:25Z). Workspace tests went from
+1342 to 1387 passed, and 37 PRs were open. The coordinating session reported that each updated head
+and its identical merge tree passed the pinned CPU, Python and single-device GPU gates with zero
+failures.
+
+- FP64 shared bonded, torsion and planarity analytics, fixed-atom `opt00`, the conformer-relative
+  `GeometryModel` and the FP64 two-sidechain joint oracle are library code. The one-sidechain CLI
+  records rejected work.
+- CPU Vina automatic pockets are explicit. `steric-cooperative-v1` is a CPU library reference only.
+  `opt00` stays the default and no default changed.
+- PB2 validity, paired receipt analysis, failure and engine effort, and opt-in durable journal
+  resume landed. [PB2 runner](benchmarks/posebusters_v2/README.md#opt-in-durable-resume)
+- CR-06 reproduction on RTX 4070 Ti SUPER and the multi-device run remain BLOCKED. These results
+  make no claim about performance, GPU portability, all PB2 targets, real corpus validation, a Rust
+  upgrade or release.
+
+[Wave 3 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-3-main-evidence-2026-12-14)
+
 ## Wave 0 checks, 2026-12-13
 
 The coordinating session reported that five revisions from `b64559ef` through

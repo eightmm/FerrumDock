@@ -269,6 +269,14 @@ flag refuses a directory that holds a journal.
   A restart inside an open attempt, without a preceding unrecovered fault, or
   beyond one per run, a docked attempt after an unrecovered fault, and a `final`
   restart count that differs from the journaled restarts are all `corrupt`.
+- On the journaled path a replacement helper must report the journaled
+  PoseBusters version, consistent with `--skip-pb`. A mismatch, including a
+  missing version, raises `identity_mismatch` before the restart is counted or
+  journaled and before the next attempt journals `start`. The rejected helper is
+  closed and the journal keeps its committed rows. The restart allowance stays
+  unspent, so a later `--resume` with a matching helper recovers. The
+  unjournaled path binds no version. It accepts the replacement helper and the
+  summary records the replacement version.
 - Typed refusals (`run_journal.JournalError.reason`) replace guessing: `locked`
   (one exclusive `flock` writer), `corrupt`, `duplicate_row`, `foreign_row`,
   `non_prefix_row`, `unresolved_attempt` (a started attempt without a terminal
@@ -285,7 +293,11 @@ flag refuses a directory that holds a journal.
   run's first append, after every replay check. Any other damage, or torn bytes
   after the `final` marker, fails closed without modifying the file. A hard
   crash during an attempt therefore leaves an `unresolved_attempt`; use a fresh
-  output directory.
+  output directory. A dock attempt's terminal row whose frame would exceed 1 MiB
+  is refused as `too_large` after its `start` frame is durable, and the writer
+  then refuses every later append. That run stops without a summary and can
+  leave an `unresolved_attempt` for `--resume`. Use a fresh output directory for
+  it too. The frame cap applies only to the journaled path.
 - A `final` frame (row count, rows digest, summary digest, timestamp, helper
   restarts) is made durable before the records/summary links. After a crash
   between the links, `--resume` rebuilds the summary from journaled rows and
@@ -310,7 +322,10 @@ before another prepared attempt the runner permits one helper restart per run,
 recorded as `posebusters_helper_restarts`. It never repeats a docked seed.
 Unavailable recovery or a second fault requiring recovery aborts without a
 summary. A helper-reported evaluation error stays a per-row failure without
-restarting a healthy helper. Interruptions propagate after helper cleanup.
+restarting a healthy helper. An evaluation response that parses as JSON of a
+non-object type, or as an object without the expected fields, is a transport
+fault and follows the same recovery on the journaled and unjournaled paths.
+Interruptions propagate after helper cleanup.
 Attempt scratch is removed after each terminal, and dock stdout/stderr are
 discarded to avoid accumulating captured logs.
 

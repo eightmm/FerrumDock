@@ -584,6 +584,10 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!(
         "Screen scheduler: bounded prepared-input and output workers with nominal memory budgets"
     );
+    println!("CPU FP64 fixed-atom opt00 conformer minimization and sample-relative GeometryModel energies (minimize_geometry_fixed, relative_energy): library-only");
+    println!("CPU FP64 joint two-sidechain oracle (JointSidechainOracle new_groups): library-only. The dock --ensemble-joint-refine CLI stays CPU one-sidechain and counts attempted optimizer and oracle evaluations on rejected rows");
+    println!("Automatic pocket proposal (dock --pocket auto): opt-in CPU Vina for 1 to 8 bounded enclosed receptor cavities with explicit MC start allocation");
+    println!("CPU reference steric-cooperative-v1 search (run_steric_cooperative): library-only 16-slot soft-to-hard bank promotion within the bank cap");
     println!(
         "CUDA backend build status: implemented={}, reason=\"{}\"",
         cuda.implemented, cuda.reason
@@ -601,7 +605,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
     println!("Project license (D-015): {}", env!("CARGO_PKG_LICENSE"));
     println!(
-        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)"
+        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013), plus CUDA-resident cooperative policy and two-sidechain CLI"
     );
     #[cfg(target_os = "linux")]
     println!("Canonical fd-result-v1 gaps: CUDA screen and CUDA multi-seed dock; LGA/CSA multi-seed dock and non-MC screen; sharded screen; screen --refine-direct none|minimize, --refine-top-k and --refine-scoring; minimize and Ferrum refinement; ensemble, score and minimize result adapters; multi-chunk datasets; SDF, PDBQT and screen export; default-schema cutover. Supported paths stay limited: dock with --refine-direct none has no final geometry check, and screen resume recovery is tested only at named journal checkpoints");

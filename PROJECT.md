@@ -1,6 +1,7 @@
 # FerrumDock project charter and execution roadmap
 
-Updated 2026-12-13 UTC against merged `main` at the end of Wave 2, `c2ff54cbf4` (the PR `#211` merge, 19:31:27 UTC). The Wave 2 snapshot at 18:31 UTC used `eb1022badb` (PR `#266`). The Wave 1
+Updated 2026-12-14 UTC against merged `main` at the Wave 3 checkpoint, `59d571c6c4` (the PR `#194` merge, 2026-12-14T02:14:25Z), with the checkpoint ending at 2026-12-14T02:37:13Z.
+The end of Wave 2 on 2026-12-13 was `c2ff54cbf4` (the PR `#211` merge, 19:31:27 UTC). The Wave 2 snapshot at 18:31 UTC used `eb1022badb` (PR `#266`). The Wave 1
 snapshot is `1c72538` (PR `#218`), and the earlier December 13 Wave 0 snapshot is `29facd4` (PR `#281`). The December 10 snapshot covers
 `1b3a029` and PRs `#162`–`#184`. FerrumDock remains
 experimental for prepared-input CPU and NVIDIA CUDA docking and screening.
@@ -15,7 +16,33 @@ Read the repository rules and check the current revision before using this
 snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan.md),
 [Detailed backlog](docs/implementation-backlog.md), [Decision register](docs/open-decisions.md)
 
+## Verified state — 2026-12-14, Wave 3
+
+- At the checkpoint ending 2026-12-14T02:37:13Z, Wave 3 had merged 13 PRs on top of the #211
+  baseline, ending at `59d571c6c4` (#194). Workspace tests went from 1342 to 1387 passed, with 104
+  ignored throughout. None was closed as superseded. 37 PRs were open at the checkpoint.
+- Each head was updated by merging current main into it, with ancestry preserved and no force push
+  or history rewrite. #194 was reconciled in the same way and kept the exact delta of its original
+  tip. #237, held since Wave 1, merged after #209.
+- The coordinating session reported that each updated head and its identical merge tree passed
+  `fmt`, Clippy, the workspace tests, the separate FD-009 example (3 tests), the release build,
+  `status`, `--help`, `py_compile` and 45 Python tools tests. The benchmark totals include 4
+  optional skips that passed separately with NumPy. The single-device GPU lane passed 239 `fd-cuda`
+  and 20 `fd-cli` tests, CR-06 regression included. GitHub pre-PR, push and main checks passed.
+- FP64 shared bonded, torsion and planarity analytics, fixed-atom `opt00`, the conformer-relative
+  `GeometryModel` and the FP64 two-sidechain joint oracle are library code. The one-sidechain CLI
+  records rejected work. CPU Vina automatic pockets are explicit. `steric-cooperative-v1` is a CPU
+  library reference only and `opt00` stays the default.
+- PB2 validity, paired receipt analysis, failure and engine effort, and opt-in durable journal
+  resume landed. #263 is held as a draft for unchecked indexing and stale WS20 text.
+- CR-06 reproduction on RTX 4070 Ti SUPER and the multi-device run remain BLOCKED. No default
+  changed. These records make no claim about performance, GPU portability, all PB2 targets, real
+  corpus validation, a Rust upgrade or release.
+  [Wave 3 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-3-main-evidence-2026-12-14)
+
 ## Verified state — 2026-12-13, end of Wave 2
+
+This end-of-Wave-2 record is historical. The Wave 3 checkpoint above supersedes its counts.
 
 - At 19:50:46 UTC on 2026-12-13, after main CI run `49153744986` passed, Wave 2 had merged six
   PRs, ending at `c2ff54cbf4`. They were #217, #273, #221, #240, #266 and #211, and none was

@@ -527,3 +527,78 @@ both the automatic budget policy and `canonical_results`, and no default changes
 - #211 was the included candidate at this snapshot and was not merged.
 - #214, a documentation-only merge (`a2c8b6a0d3`), preserved all handoffs and follow-ups. Docs-only
   PRs #186–192, #212–213, #274–279 and #282–285 (19 PRs) were closed.
+
+## Wave 3 main evidence, 2026-12-14
+
+This is a dated checkpoint. It is complete through main `59d571c6c45c385bae814391a60e2260df4f22ad`
+(tree `634f03a7d5`) and ends at 2026-12-14T02:37:13Z. All times are UTC. The counts describe the
+state at this checkpoint.
+
+**Scope.** The coordinating session supplied these records. Wave 3 merged 13 PRs on top of the #211
+baseline `c2ff54cbf4`, which had 1342 workspace tests passed. None was closed as superseded. Each
+head was brought up to date by merging current main into it, with ancestry preserved. No force push
+or history rewrite was used.
+
+- #194 started behind main and was reconciled in the same way. Its reconciled head `2ba9bf5b70`
+  carries exactly the delta of its original tip `338fcb7329`.
+- #237, held since Wave 1, merged after its producer #209.
+- 37 PRs were open at the checkpoint.
+
+**Merged revisions and counts.** Workspace counts exclude the 3 FD-009 example tests. The benchmark
+column is the total including 4 optional skips, so 126 means 122 passed and 4 skipped. Merge times
+are the supplied GitHub merge times.
+
+| PR | Branch | Original tip | Verified head | Merged main | Workspace passed | Benchmark tests incl. 4 skips | Main CI run | Merged at |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| #216 | `refactor/shared-fp64-bonded-analytics` | `08e3210eec` | `addc274850` | `526a86f851` | 1348 | 126 | 49156437938 | 2026-12-13T19:57:10Z |
+| #229 | `refactor/shared-fp64-torsion-planarity` | `7cea7be782` | `933de339cc` | `a002220a8e` | 1354 | 126 | 49159143544 | 2026-12-13T20:22:18Z |
+| #231 | `feat/cartesian-fixed-atom-opt00` | `a6f28739b0` | `0cafe9415a` | `c415b61af7` | 1360 | 126 | 49161991153 | 2026-12-13T20:48:58Z |
+| #250 | `feat/native-conformer-relative-geometry-energy` | `3f9f8ca529` | `3a314e3910` | `06eecd1209` | 1363 | 126 | 49164631935 | 2026-12-13T21:13:34Z |
+| #258 | `feat/joint-fp64-two-sidechains` | `fff10e0fe1` | `1669562489` | `8b4ff4d947` | 1367 | 126 | 49167372527 | 2026-12-13T21:39:03Z |
+| #224 | `fix/joint-refinement-rejected-work` | `230fe102c1` | `a3ed04f09c` | `616cc7190e` | 1368 | 126 | 49169967032 | 2026-12-13T22:03:46Z |
+| #220 | `feat/bounded-receptor-cavities` | `f88b93b5a0` | `384b009329` | `c709137da9` | 1379 | 126 | 49172409182 | 2026-12-13T22:26:24Z |
+| #225 | `feat/auto-pocket-cpu-routing` | `bd2f3eb7a9` | `fa869c12e3` | `d31553a045` | 1385 | 126 | 49175982253 | 2026-12-13T23:00:38Z |
+| #209 | `fix/pb-v2-validity-and-provenance` | `96c93a3bf9` | `b00448da8c` | `cdb79274a3` | 1385 | 168 | 49178857420 | 2026-12-13T23:27:50Z |
+| #237 | `feat/pb2-paired-receipt-analysis` | `8fab9a4440` | `5a10b7b5ec` | `e7d4bc596c` | 1385 | 193 | 49181491175 | 2026-12-13T23:53:47Z |
+| #238 | `feat/pb2-failure-engine-effort` | `17fd26a322` | `82246c11d3` | `6aa3c09086` | 1385 | 204 | 49187429638 | 2026-12-14T00:48:10Z |
+| #242 | `feat/pb2-durable-journal-resume` | `1ba7a46986` | `fc3c0608ed` | `2d6f496846` | 1385 | 262 | 49192494535 | 2026-12-14T01:33:31Z |
+| #194 | `feat/steric-cooperative-v1` | `338fcb7329` | `2ba9bf5b70` | `59d571c6c4` | 1387 | 262 | 49197048843 | 2026-12-14T02:14:25Z |
+
+Local git at the checkpoint shows each merged main with the previous main and the verified head as
+its parents, the original tip as an ancestor of the verified head, and the merge tree equal to the
+verified head tree.
+
+**Checks.** The coordinating session reported that each updated head and its identical merge tree
+passed the gates below with zero failures. GitHub pre-PR, push and main checks passed.
+
+| Lane | Status | Result |
+| --- | --- | --- |
+| `cargo fmt` and Clippy | PASS | [CPU command list](#cpu-commands) |
+| Workspace tests | PASS | Counts above, 104 ignored throughout |
+| FD-009 example | PASS | 3 tests passed, run separately |
+| Release build, `status` and `--help` | PASS | Passed |
+| `py_compile` and Python tools suite | PASS | 45 passed |
+| Benchmark suite | PASS | Counts above include 4 optional skips. Those 4 passed separately with NumPy |
+| Single-device `fd-cuda` and `fd-cli` | PASS | 239 and 20 passed, CR-06 regression included |
+| CR-06 reproduction on RTX 4070 Ti SUPER | BLOCKED | Unresolved |
+| Multi-device run | BLOCKED | Blocked |
+
+**Capabilities and limits.**
+
+- FP64 shared bonded, torsion and planarity analytics (#216, #229), fixed-atom `opt00` (#231), the
+  conformer-relative `GeometryModel` (#250) and the FP64 two-sidechain joint oracle (#258) are
+  library code. The one-sidechain CLI records rejected work (#224).
+- CPU Vina automatic pockets are explicit (#225). `steric-cooperative-v1` is a CPU library
+  reference only (#194). `opt00` stays the default.
+- PB2 validity and provenance (#209), paired receipt analysis (#237), failure and engine effort
+  (#238) and opt-in durable journal resume (#242) landed. The journal failure boundaries
+  are in the [PB2 runner README](../../../benchmarks/posebusters_v2/README.md#opt-in-durable-resume).
+- No default changed. This record makes no claim about performance, GPU portability, all PB2
+  targets, real corpus validation, a Rust upgrade or release.
+
+**Open items at this checkpoint.**
+
+- 37 PRs were open.
+- #263 is held as a draft for unchecked indexing and stale WS20 text. This record claims no
+  two-group CLI capability from it.
+- CR-06 reproduction on RTX 4070 Ti SUPER and the multi-device run remain BLOCKED.
