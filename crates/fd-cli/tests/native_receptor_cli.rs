@@ -1554,3 +1554,309 @@ fn retain_dms_is_an_explicit_recorded_opt_in_composing_with_other_retention() {
         "{creport}"
     );
 }
+
+// ---- --model-gol-oh / --retain-peg (one composed typed preparation) ---------
+
+/// GOL 202 with seven observed hydrogens (HO3 absent), PEG 401 and a fixed zinc,
+/// mutually clear of each other and of the mini protein.
+const GOL_NO_HO3: &str = "\
+HETATM   40 C1   GOL A 202       2.000  -7.000   0.500  1.00 20.00           C
+HETATM   41 O1   GOL A 202       1.300  -5.800   0.800  1.00 20.00           O
+HETATM   42 C2   GOL A 202       3.520  -7.000   0.500  1.00 20.00           C
+HETATM   43 O2   GOL A 202       4.000  -8.000   1.300  1.00 20.00           O
+HETATM   44 C3   GOL A 202       4.280  -5.700   0.500  1.00 20.00           C
+HETATM   45 O3   GOL A 202       5.400  -5.100  -0.100  1.00 20.00           O
+HETATM   46 H11  GOL A 202       1.683  -7.312  -0.495  1.00 20.00           H
+HETATM   47 H12  GOL A 202       1.683  -7.743   1.232  1.00 20.00           H
+HETATM   48 HO1  GOL A 202       1.882  -5.199   1.270  1.00 20.00           H
+HETATM   49 H2   GOL A 202       3.775  -7.233  -0.534  1.00 20.00           H
+HETATM   50 HO2  GOL A 202       3.689  -8.848   0.974  1.00 20.00           H
+HETATM   51 H31  GOL A 202       4.523  -5.595   1.557  1.00 20.00           H
+HETATM   52 H32  GOL A 202       3.493  -4.993   0.237  1.00 20.00           H
+";
+const GOL_HO3_ROW: &str =
+    "HETATM   53 HO3  GOL A 202       5.499  -4.204   0.231  1.00 20.00           H\n";
+const PEG_HEAVY: &str = "\
+HETATM  120 O1   PEG A 401     -12.000  -9.000   0.500  1.00 20.00           O
+HETATM  121 C1   PEG A 401     -10.570  -9.000   0.500  1.00 20.00           C
+HETATM  122 C2   PEG A 401     -10.050  -7.572   0.500  1.00 20.00           C
+HETATM  123 O2   PEG A 401     -10.422  -6.928   1.722  1.00 20.00           O
+HETATM  124 C3   PEG A 401      -9.958  -5.577   1.778  1.00 20.00           C
+HETATM  125 C4   PEG A 401     -10.488  -4.911   3.038  1.00 20.00           C
+HETATM  126 O4   PEG A 401     -11.913  -4.818   2.966  1.00 20.00           O
+";
+const PEG_H: &str = "\
+HETATM  127 HO1  PEG A 401     -12.305  -9.910   0.500  1.00 20.00           H
+HETATM  128 H11  PEG A 401     -10.209  -9.516  -0.390  1.00 20.00           H
+HETATM  129 H12  PEG A 401     -10.209  -9.516   1.390  1.00 20.00           H
+HETATM  130 H21  PEG A 401     -10.480  -7.029  -0.342  1.00 20.00           H
+HETATM  131 H22  PEG A 401      -8.964  -7.581   0.410  1.00 20.00           H
+HETATM  132 H31  PEG A 401     -10.315  -5.034   0.903  1.00 20.00           H
+HETATM  133 H32  PEG A 401      -8.868  -5.567   1.793  1.00 20.00           H
+HETATM  134 H41  PEG A 401     -10.063  -3.911   3.126  1.00 20.00           H
+HETATM  135 H42  PEG A 401     -10.206  -5.504   3.908  1.00 20.00           H
+HETATM  136 HO4  PEG A 401     -12.232  -4.396   3.767  1.00 20.00           H
+";
+const ZN_FAR: &str =
+    "HETATM  160 ZN    ZN A 601      20.000  -9.000   1.000  1.00 20.00          ZN2+\n";
+
+fn top_level_keys(report: &str) -> Vec<String> {
+    report
+        .lines()
+        .filter_map(|l| l.strip_prefix("  \""))
+        .filter_map(|l| l.split('"').next())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn pdbqt_of(dir: &str) -> String {
+    fs::read_to_string(Path::new(dir).join("receptor.pdbqt")).unwrap()
+}
+
+fn same_molecule_bytes(a: &str, b: &str) {
+    for name in ["receptor.pdbqt", "receptor.fdmol"] {
+        assert_eq!(
+            fs::read(Path::new(a).join(name)).unwrap(),
+            fs::read(Path::new(b).join(name)).unwrap(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn model_gol_oh_and_retain_peg_compose_with_ions_and_stay_independent_and_closed() {
+    let s = Scratch::new("gol-oh-peg");
+    let write = |name: &str, sites: &str| {
+        let p = s.path(name);
+        fs::write(&p, with_sites(sites)).unwrap();
+        p
+    };
+    let mixed = write("mixed.pdb", &format!("{GOL_NO_HO3}{PEG_HEAVY}{ZN_FAR}"));
+
+    // Default and every older flag combination still fail closed.
+    for (tag, extra) in [
+        ("default", vec![]),
+        ("zn", vec!["--allow-fixed-zinc"]),
+        (
+            "edo-peg",
+            vec!["--retain-edo-gol", "--retain-peg", "--allow-fixed-zinc"],
+        ),
+        ("gol-only", vec!["--model-gol-oh", "--allow-fixed-zinc"]),
+        ("peg-only", vec!["--retain-peg", "--allow-fixed-zinc"]),
+    ] {
+        let out = s.path(tag);
+        let res = prepare(&mixed, &out, &extra);
+        assert!(!res.status.success(), "{tag}");
+        assert!(!Path::new(&out).join("receptor.pdbqt").exists(), "{tag}");
+    }
+    let default = prepare(&mixed, &s.path("default2"), &[]);
+    assert!(
+        stderr(&default).contains("unsupported HETATM") || stderr(&default).contains("partial"),
+        "{}",
+        stderr(&default)
+    );
+
+    // Both bits plus the old qualified ion: one typed preparation.
+    let both = s.path("both");
+    assert_ok(&prepare(
+        &mixed,
+        &both,
+        &["--model-gol-oh", "--retain-peg", "--allow-fixed-zinc"],
+    ));
+    let report = report_of(&both);
+    for needle in [
+        "\"modeled_gol_oh_policy\": \"gol-missing-oh-modeled-v1\"",
+        "\"modeled_gol_oh_count\": 1",
+        "\"atom_name\": \"HO3\", \"parent_atom_name\": \"O3\", \"parent_source_serial\": 45",
+        "\"source_serial\": null, \"hydrogen_source\": \"modeled\"",
+        "\"retained_peg_policy\": \"peg-ccd-v1\"",
+        "\"retained_peg_group_count\": 1",
+        "\"retained_solvent_policy\": \"edo-gol-ccd-v1\"",
+        "\"retained_solvent_group_count\": 1",
+        "\"fixed_ion_count\": 1",
+        "solvent-hydrogens=observed-with-modeled-gol-oh-v1",
+        "retain-peg=peg-ccd-v1",
+        "fixed-ions=zn-pdb-hetatm-v1",
+    ] {
+        assert!(report.contains(needle), "{needle}\n{report}");
+    }
+    // Exactly seven observed GOL hydrogens are receipted; the modelled HO3 and the
+    // heavy-only PEG add none, so nothing is double counted.
+    assert_eq!(report.matches("\"output_identity\"").count(), 7);
+    assert!(!report
+        .contains("\"atom_name\": \"HO3\", \"parent_atom_name\": \"O3\", \"source_serial\": 5"));
+    assert_eq!(
+        report
+            .matches("\"hydrogen_source\": \"modeled-heavy-only\"")
+            .count(),
+        1
+    );
+    let keys = top_level_keys(&report);
+    let mut unique = keys.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(
+        keys.len(),
+        unique.len(),
+        "duplicate top-level keys: {keys:?}"
+    );
+    assert_eq!(report.matches("\"charge_domain\"").count(), 1);
+    let pdbqt = pdbqt_of(&both);
+    assert!(pdbqt
+        .lines()
+        .any(|l| l.contains(" HO3 ") && l.contains(" GOL ")));
+    assert_eq!(pdbqt.lines().filter(|l| l.contains(" PEG ")).count(), 9);
+
+    // Each bit stands alone: GOL-OH implies EDO/GOL retention, PEG does not.
+    let gol = write("gol.pdb", GOL_NO_HO3);
+    let gol_out = s.path("gol_out");
+    assert_ok(&prepare(&gol, &gol_out, &["--model-gol-oh"]));
+    let r = report_of(&gol_out);
+    assert!(
+        r.contains("\"modeled_gol_oh_count\": 1")
+            && r.contains("\"retained_solvent_group_count\": 1")
+    );
+    assert!(!r.contains("retained_peg") && !r.contains("fixed_ion"));
+    assert!(!prepare(&gol, &s.path("gol_edo"), &["--retain-edo-gol"])
+        .status
+        .success());
+    for peg_text in [PEG_HEAVY.to_owned(), format!("{PEG_HEAVY}{PEG_H}")] {
+        let peg = write("peg.pdb", &peg_text);
+        let out = s.path(&format!("peg_{}", peg_text.len()));
+        assert_ok(&prepare(&peg, &out, &["--retain-peg"]));
+        let r = report_of(&out);
+        assert!(r.contains("\"retained_peg_group_count\": 1"), "{r}");
+        assert!(!r.contains("modeled_gol_oh") && !r.contains("retained_solvent"));
+        let observed = peg_text.len() > PEG_HEAVY.len();
+        assert_eq!(
+            r.contains("\"hydrogen_source\": \"observed-source\""),
+            observed
+        );
+        assert_eq!(
+            r.matches("\"output_identity\"").count(),
+            if observed { 10 } else { 0 }
+        );
+        assert!(!prepare(&peg, &s.path("peg_gol"), &["--model-gol-oh"])
+            .status
+            .success());
+        assert!(!prepare(&peg, &s.path("peg_edo"), &["--retain-edo-gol"])
+            .status
+            .success());
+    }
+
+    // A GOL that already has all eight hydrogens: no modelled hydrogen, and the
+    // molecule bytes equal the ordinary EDO/GOL retention (prior observed H kept).
+    let full = write("full.pdb", &format!("{GOL_NO_HO3}{GOL_HO3_ROW}"));
+    let (full_old, full_new) = (s.path("full_old"), s.path("full_new"));
+    assert_ok(&prepare(&full, &full_old, &["--retain-edo-gol"]));
+    assert_ok(&prepare(&full, &full_new, &["--model-gol-oh"]));
+    same_molecule_bytes(&full_old, &full_new);
+    let r = report_of(&full_new);
+    assert!(
+        r.contains("\"modeled_gol_oh_count\": 0") && r.contains("\"modeled_gol_oh_hydrogens\": []")
+    );
+    assert_eq!(r.matches("\"output_identity\"").count(), 8);
+
+    // Strictly compatible control: an input the older policies accept keeps its
+    // molecule bytes, and its provenance has no new token, with the new bits on.
+    let control = write("control.pdb", &format!("{ZN_SITE}{EDO_OBSERVED_H}"));
+    let (old, new) = (s.path("control_old"), s.path("control_new"));
+    let old_flags = ["--retain-edo-gol", "--allow-fixed-zinc"];
+    assert_ok(&prepare(&control, &old, &old_flags));
+    assert_ok(&prepare(
+        &control,
+        &new,
+        &[
+            "--retain-edo-gol",
+            "--allow-fixed-zinc",
+            "--model-gol-oh",
+            "--retain-peg",
+        ],
+    ));
+    same_molecule_bytes(&old, &new);
+    let r = report_of(&new);
+    assert!(
+        r.contains("\"modeled_gol_oh_count\": 0") && r.contains("\"retained_peg_group_count\": 0")
+    );
+    assert!(!r.contains("solvent-hydrogens=observed-with-modeled"));
+
+    // Requested but absent: molecule bytes equal the default, report has true zeros.
+    let plain = write("plain.pdb", "");
+    let (d, e) = (s.path("plain_default"), s.path("plain_new"));
+    assert_ok(&prepare(&plain, &d, &[]));
+    assert_ok(&prepare(&plain, &e, &["--model-gol-oh", "--retain-peg"]));
+    same_molecule_bytes(&d, &e);
+    let default_report = report_of(&d);
+    assert!(!default_report.contains("gol_oh") && !default_report.contains("peg"));
+
+    // PDB only, vina/vinardo only, no --drop-hetero: usage errors naming the flag.
+    let cif = s.path("x.cif");
+    fs::write(&cif, "data_x\n").unwrap();
+    for flag in ["--model-gol-oh", "--retain-peg"] {
+        let res = bin(&[
+            "prepare-receptor-native",
+            "--mmcif",
+            &cif,
+            "--out-dir",
+            &s.path("cif"),
+            flag,
+        ]);
+        assert!(!res.status.success());
+        assert!(
+            stderr(&res).contains(&format!("{flag} requires --pdb")),
+            "{}",
+            stderr(&res)
+        );
+        for extra in [["--scoring", "ad4"], ["--drop-hetero", ""]] {
+            let extra: Vec<&str> = [flag]
+                .into_iter()
+                .chain(extra.into_iter().filter(|e| !e.is_empty()))
+                .collect();
+            let out = s.path("closed");
+            let res = prepare(&mixed, &out, &extra);
+            assert!(!res.status.success(), "{flag} {extra:?}");
+            assert!(stderr(&res).contains(flag), "{}", stderr(&res));
+            assert!(!Path::new(&out).join("receptor.pdbqt").exists());
+        }
+    }
+    // Fixed-ion switches keep their mutual exclusion alongside the new bits.
+    assert!(!prepare(
+        &mixed,
+        &s.path("ions"),
+        &[
+            "--model-gol-oh",
+            "--allow-fixed-zinc",
+            "--allow-fixed-divalent-ions"
+        ]
+    )
+    .status
+    .success());
+
+    // Help and the complex command.
+    for sub in ["prepare-receptor-native", "prepare-complex-native"] {
+        let help = String::from_utf8_lossy(&bin(&[sub, "--help"]).stdout).into_owned();
+        assert!(
+            help.contains("--model-gol-oh") && help.contains("--retain-peg"),
+            "{sub}"
+        );
+    }
+    let complex = s.path("complex");
+    assert_ok(&bin(&[
+        "prepare-complex-native",
+        "--pdb",
+        &mixed,
+        "--smiles",
+        "CCO",
+        "--model-gol-oh",
+        "--retain-peg",
+        "--allow-fixed-zinc",
+        "--out-dir",
+        &complex,
+    ]));
+    let creport = fs::read_to_string(Path::new(&complex).join("complex-preparation.json")).unwrap();
+    assert!(creport.contains("\"modeled_gol_oh_count\": 1"), "{creport}");
+    assert!(
+        creport.contains("\"retained_peg_group_count\": 1"),
+        "{creport}"
+    );
+}

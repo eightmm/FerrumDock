@@ -1,8 +1,16 @@
 //! `--cache-dir` content-addressed native preparation and `prepare-complex-native`.
 
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[allow(dead_code)]
+#[path = "../src/json_min.rs"]
+mod json_min;
+use json_min::{into_object, take, take_string, Parser, Value};
 
 fn bin(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
@@ -16,12 +24,18 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(label: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "ferrumdock-prep-cache-{label}-{}",
-            std::process::id()
+            "ferrumdock-prep-cache-{label}-{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        // Non-recursive create fails on any existing path, so Drop only removes our own.
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         Self(dir)
     }
 
@@ -105,6 +119,10 @@ fn ligand_miss_then_hit_is_byte_identical() {
     let second = ok(&run(&b));
     assert!(second.contains("cache_hit = true"), "{second}");
     assert_eq!(key_of(&first), key_of(&second));
+    let sidecar =
+        fs::read_to_string(Path::new(&cache).join(key_of(&first)).join("entry.json")).unwrap();
+    assert!(sidecar.contains("\"schema\": \"native-prep-cache-v2\""));
+    assert!(sidecar.contains("\"preparation_build_id\": \""));
     for name in ["ligand.pdbqt", "ligand.fdmol", "preparation.json"] {
         assert_eq!(read(&a, name), read(&b, name), "{name}");
     }
@@ -318,6 +336,116 @@ fn cache_keys_isolate_options() {
     ]));
     assert!(hit.contains("cache_hit = true"), "{hit}");
     assert_eq!(key_of(&hit), rbase);
+}
+
+/// Collects the build ID from one `build-script-executed` Cargo message. Only that
+/// variable is read, and panics never echo the message or its environment.
+fn build_ids_in_message(line: &str) -> Vec<String> {
+    let value = Parser::new(line).parse_document().unwrap();
+    let mut message = into_object(value, "cargo message").unwrap();
+    if take_string(&mut message, "reason").unwrap() != "build-script-executed" {
+        return Vec::new();
+    }
+    let Value::Array(env) = take(&mut message, "env").unwrap() else {
+        panic!("build script env must be an array");
+    };
+    let mut ids = Vec::new();
+    for pair in env {
+        let Value::Array(pair) = pair else {
+            panic!("build script env entry must be an array");
+        };
+        let Ok([Value::String(key), Value::String(value)]) = <[Value; 2]>::try_from(pair) else {
+            panic!("build script env entry must be a pair of strings");
+        };
+        if key == "FD_NATIVE_PREP_BUILD_ID" {
+            ids.push(value);
+        }
+    }
+    ids
+}
+
+/// Environment variables through which Cargo would add rustc flags to a build that
+/// sets none, including per-target `CARGO_TARGET_<triple>_RUSTFLAGS`.
+fn is_rustflags_var(name: &str) -> bool {
+    matches!(
+        name,
+        "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
+    ) || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))
+}
+
+/// Runs one `cargo check` of fd-cli in a private target dir. The test below makes
+/// four such builds. Inherited flag variables are dropped by name so `None` sets no
+/// flag variable. Given flags travel as whole arguments in `CARGO_ENCODED_RUSTFLAGS`,
+/// since `RUSTFLAGS` splits on spaces; Cargo then ignores config-file rustflags.
+/// For `None`, `[build]`/`[target.*]` rustflags from Cargo config still apply, and
+/// stable Cargo cannot clear them without that variable: `--config` and
+/// `CARGO_BUILD_RUSTFLAGS` lists join config lists rather than replace them.
+/// Reads only the digest the build script emitted, never raw flags,
+/// from Cargo's JSON messages rather than its private build directory layout.
+fn build_id_with_rustflags(target: &Path, flags: Option<&[&str]>) -> String {
+    let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cmd.current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "check",
+            "--message-format=json-render-diagnostics",
+            "--locked",
+            "--offline",
+            "-p",
+            "fd-cli",
+            "--bin",
+            "ferrumdock",
+        ])
+        .env("CARGO_TARGET_DIR", target);
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(is_rustflags_var) {
+            cmd.env_remove(name);
+        }
+    }
+    if let Some(flags) = flags {
+        cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Select first: other message kinds nest deeper than `json_min` accepts.
+    let mut ids: Vec<String> = std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("\"build-script-executed\""))
+        .flat_map(build_ids_in_message)
+        .collect();
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let id = ids.remove(0);
+    assert!(
+        id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "build ID is not a lowercase SHA-256 digest"
+    );
+    id
+}
+
+#[test]
+fn build_fingerprint_binds_effective_rustflags() {
+    assert!(is_rustflags_var(
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
+    ));
+    assert!(!is_rustflags_var("CARGO_TARGET_DIR"));
+    // The space puts whitespace in the remap argument and target dirs on every host.
+    let scratch = Scratch::new("rust flags");
+    let id =
+        |name: &str, flags: Option<&[&str]>| build_id_with_rustflags(&scratch.0.join(name), flags);
+    let unset = id("unset", None);
+    assert_eq!(
+        unset,
+        id("empty", Some(&[])),
+        "unset and explicitly empty rustflags gave different build IDs; this test \
+         requires that no Cargo config file sets [build] or [target.*] rustflags"
+    );
+    let remap = format!("--remap-path-prefix={}=/ferrumdock", scratch.0.display());
+    assert_eq!(unset, id("remap", Some(&[remap.as_str()])));
+    assert_ne!(unset, id("opt1", Some(&["-C", "opt-level=1"])));
 }
 
 #[test]
@@ -836,4 +964,134 @@ fn retain_dms_cache_segregates_namespace_and_round_trips_report() {
         )),
         "{complex}"
     );
+}
+
+// ---- --model-gol-oh / --retain-peg cache namespaces -------------------------
+
+const GOL_NO_HO3: &str = "\
+HETATM   40 C1   GOL A 202       2.000  -7.000   0.500  1.00 20.00           C
+HETATM   41 O1   GOL A 202       1.300  -5.800   0.800  1.00 20.00           O
+HETATM   42 C2   GOL A 202       3.520  -7.000   0.500  1.00 20.00           C
+HETATM   43 O2   GOL A 202       4.000  -8.000   1.300  1.00 20.00           O
+HETATM   44 C3   GOL A 202       4.280  -5.700   0.500  1.00 20.00           C
+HETATM   45 O3   GOL A 202       5.400  -5.100  -0.100  1.00 20.00           O
+HETATM   46 H11  GOL A 202       1.683  -7.312  -0.495  1.00 20.00           H
+HETATM   47 H12  GOL A 202       1.683  -7.743   1.232  1.00 20.00           H
+HETATM   48 HO1  GOL A 202       1.882  -5.199   1.270  1.00 20.00           H
+HETATM   49 H2   GOL A 202       3.775  -7.233  -0.534  1.00 20.00           H
+HETATM   50 HO2  GOL A 202       3.689  -8.848   0.974  1.00 20.00           H
+HETATM   51 H31  GOL A 202       4.523  -5.595   1.557  1.00 20.00           H
+HETATM   52 H32  GOL A 202       3.493  -4.993   0.237  1.00 20.00           H
+";
+const PEG_HEAVY: &str = "\
+HETATM  120 O1   PEG A 401     -12.000  -9.000   0.500  1.00 20.00           O
+HETATM  121 C1   PEG A 401     -10.570  -9.000   0.500  1.00 20.00           C
+HETATM  122 C2   PEG A 401     -10.050  -7.572   0.500  1.00 20.00           C
+HETATM  123 O2   PEG A 401     -10.422  -6.928   1.722  1.00 20.00           O
+HETATM  124 C3   PEG A 401      -9.958  -5.577   1.778  1.00 20.00           C
+HETATM  125 C4   PEG A 401     -10.488  -4.911   3.038  1.00 20.00           C
+HETATM  126 O4   PEG A 401     -11.913  -4.818   2.966  1.00 20.00           O
+";
+const ZN_FAR: &str =
+    "HETATM  160 ZN    ZN A 601      20.000  -9.000   1.000  1.00 20.00          ZN2+\n";
+
+#[test]
+fn model_gol_oh_and_retain_peg_cache_bits_are_independent_and_replay_the_report() {
+    let s = Scratch::new("gol-oh-peg-cache");
+    let mixed = s.path("mixed.pdb");
+    fs::write(
+        &mixed,
+        MINI_RECEPTOR_PDB.replace(
+            "TER\nEND\n",
+            &format!("TER\n{GOL_NO_HO3}{PEG_HEAVY}{ZN_FAR}END\n"),
+        ),
+    )
+    .unwrap();
+    let plain = setup(&s);
+    let cache = s.path("cache");
+    let run = |pdb: &str, extra: &[&str], out: &str| {
+        let mut args = vec![
+            "prepare-receptor-native",
+            "--pdb",
+            pdb,
+            "--out-dir",
+            out,
+            "--cache-dir",
+            &cache,
+        ];
+        args.extend_from_slice(extra);
+        bin(&args)
+    };
+    let flags = ["--model-gol-oh", "--retain-peg", "--allow-fixed-zinc"];
+
+    // Cold miss, then a hit that replays byte-identical artifacts and report.
+    assert!(!run(&mixed, &[], &s.path("off")).status.success());
+    let miss = ok(&run(&mixed, &flags, &s.path("miss")));
+    let hit = ok(&run(&mixed, &flags, &s.path("hit")));
+    assert!(miss.contains("cache_hit = false"), "{miss}");
+    assert!(hit.contains("cache_hit = true"), "{hit}");
+    assert_eq!(key_of(&miss), key_of(&hit));
+    for name in ["receptor.pdbqt", "receptor.fdmol", "preparation.json"] {
+        assert_eq!(
+            read(&s.path("miss"), name),
+            read(&s.path("hit"), name),
+            "{name}"
+        );
+    }
+    let report = String::from_utf8(read(&s.path("hit"), "preparation.json")).unwrap();
+    for needle in [
+        "\"modeled_gol_oh_count\": 1",
+        "\"retained_peg_group_count\": 1",
+    ] {
+        assert!(report.contains(needle), "{report}");
+    }
+    // The complex entry point shares the receptor cache entry.
+    let complex = ok(&bin(&[
+        "prepare-complex-native",
+        "--pdb",
+        &mixed,
+        "--smiles",
+        "CCO",
+        "--model-gol-oh",
+        "--retain-peg",
+        "--allow-fixed-zinc",
+        "--out-dir",
+        &s.path("complex"),
+        "--cache-dir",
+        &cache,
+    ]));
+    assert!(complex.contains(&key_of(&miss)), "{complex}");
+
+    // Every requested bit, alone and combined with the older solvent bit, owns a
+    // distinct namespace even when no matching group exists in the source.
+    let combos: [&[&str]; 6] = [
+        &[],
+        &["--retain-edo-gol"],
+        &["--model-gol-oh"],
+        &["--retain-peg"],
+        &["--model-gol-oh", "--retain-peg"],
+        &["--retain-edo-gol", "--model-gol-oh", "--retain-peg"],
+    ];
+    let keys: Vec<String> = combos
+        .iter()
+        .enumerate()
+        .map(|(i, extra)| key_of(&ok(&run(&plain, extra, &s.path(&format!("c{i}"))))))
+        .collect();
+    for (i, a) in keys.iter().enumerate() {
+        for b in &keys[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+    // Requested-but-absent replays molecule bytes equal to the default.
+    for name in ["receptor.pdbqt", "receptor.fdmol"] {
+        assert_eq!(
+            read(&s.path("c0"), name),
+            read(&s.path("c4"), name),
+            "{name}"
+        );
+    }
+    // The default namespace is unchanged and still hits.
+    let again = ok(&run(&plain, &[], &s.path("c0_hit")));
+    assert!(again.contains("cache_hit = true"), "{again}");
+    assert_eq!(key_of(&again), keys[0]);
 }
