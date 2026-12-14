@@ -11,28 +11,11 @@ use fd_optim::checkpoint::{
 };
 use fd_optim::mc_search::{CandidatePose, LocalTermination, PoseEnergy, SearchAccounting};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
-static DIR_N: AtomicU32 = AtomicU32::new(0);
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new() -> Self {
-        let n = DIR_N.fetch_add(1, Ordering::Relaxed);
-        let p =
-            std::env::temp_dir().join(format!("fd-optim-cache-test-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 fn hex(d: Digest256) -> String {
     d.to_string()
@@ -263,7 +246,7 @@ fn entry_schema_mismatch_is_reported() {
 // -------------------------------------------------------------------- disk
 
 fn disk_put_get_miss_and_levels_are_separate() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let c = DiskCache::open(&t.0).unwrap();
     let e = entry(CacheLevel::Chemistry, b"k", vec![7; 100]);
     assert_eq!(c.get(e.level, &e.key).unwrap(), CacheLookup::Miss);
@@ -273,7 +256,7 @@ fn disk_put_get_miss_and_levels_are_separate() {
 }
 
 fn disk_corrupt_is_reported_not_miss_and_rebuilt() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let c = DiskCache::open(&t.0).unwrap();
     let e = entry(CacheLevel::Grid, b"c", vec![9; 64]);
     c.put(&e).unwrap();
@@ -321,7 +304,7 @@ fn find_entry(root: &std::path::Path) -> PathBuf {
 }
 
 fn disk_wrong_key_content_is_key_mismatch() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let c = DiskCache::open(&t.0).unwrap();
     let a = entry(CacheLevel::Grid, b"a", vec![1]);
     let b = entry(CacheLevel::Grid, b"b", vec![2]);
@@ -340,7 +323,7 @@ fn disk_wrong_key_content_is_key_mismatch() {
 }
 
 fn get_or_build_hit_miss_and_build_error_leaves_no_entry() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let c = DiskCache::open(&t.0).unwrap();
     let e = entry(CacheLevel::Input, b"gb", vec![]);
     let mut builds = 0;
@@ -369,7 +352,7 @@ fn get_or_build_hit_miss_and_build_error_leaves_no_entry() {
 }
 
 fn stray_temp_file_is_ignored_by_get() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let c = DiskCache::open(&t.0).unwrap();
     let e = entry(CacheLevel::Grid, b"tmp", vec![3; 10]);
     let hexk = e.key.to_string();
@@ -386,16 +369,16 @@ fn stray_temp_file_is_ignored_by_get() {
 
 #[test]
 fn concurrent_put_get_same_key_never_torn() {
-    let t = TempDir::new();
-    let c = Arc::new(DiskCache::open(&t.0).unwrap());
-    let e = Arc::new(entry(CacheLevel::Grid, b"race", vec![0xAB; 200_000]));
-    let handles: Vec<_> = (0..8)
-        .map(|i| {
-            let (c, e) = (c.clone(), e.clone());
-            std::thread::spawn(move || {
+    let t = Scratch::new("fd-optim-cache-test");
+    let c = DiskCache::open(&t.0).unwrap();
+    let e = entry(CacheLevel::Grid, b"race", vec![0xAB; 200_000]);
+    std::thread::scope(|s| {
+        for i in 0..8 {
+            let (c, e) = (&c, &e);
+            s.spawn(move || {
                 for _ in 0..20 {
                     if i % 2 == 0 {
-                        c.put(&e).unwrap();
+                        c.put(e).unwrap();
                     } else {
                         match c.get(e.level, &e.key).unwrap() {
                             CacheLookup::Hit(got) => assert_eq!(got, *e),
@@ -404,12 +387,9 @@ fn concurrent_put_get_same_key_never_torn() {
                         }
                     }
                 }
-            })
-        })
-        .collect();
-    for h in handles {
-        h.join().unwrap();
-    }
+            });
+        }
+    });
     assert!(matches!(
         c.get(e.level, &e.key).unwrap(),
         CacheLookup::Hit(_)
@@ -417,7 +397,7 @@ fn concurrent_put_get_same_key_never_torn() {
 }
 
 fn eviction_oldest_first_and_respects_budget() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let c = DiskCache::open(&t.0).unwrap();
     let mut keys = Vec::new();
     for i in 0..4u8 {
@@ -477,7 +457,7 @@ fn eviction_oldest_first_and_respects_budget() {
 }
 
 fn hit_refreshes_recency_for_lru() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let c = DiskCache::open(&t.0).unwrap();
     let old = entry(CacheLevel::Grid, b"old", vec![1; 500]);
     let new = entry(CacheLevel::Grid, b"new", vec![2; 500]);
@@ -514,7 +494,7 @@ fn hit_refreshes_recency_for_lru() {
 
 #[test]
 fn cached_payload_equals_uncached_payload() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let c = DiskCache::open(&t.0).unwrap();
     let build = || {
         GridPayloadV1 {
@@ -825,7 +805,7 @@ fn checkpoint_rejects_non_unit_quaternion_on_decode() {
 
 #[test]
 fn checkpoint_file_write_read_atomic_and_overwrite() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let path = t.0.join("search.fdckpt");
     let cp = checkpoint();
     write_checkpoint(&path, &cp).unwrap();
@@ -852,23 +832,20 @@ fn checkpoint_file_write_read_atomic_and_overwrite() {
 
 #[test]
 fn concurrent_checkpoint_writers_never_collide_or_corrupt() {
-    let t = TempDir::new();
-    let path = Arc::new(t.0.join("concurrent.fdckpt"));
+    let t = Scratch::new("fd-optim-cache-test");
+    let path = t.0.join("concurrent.fdckpt");
     let base = checkpoint();
-    let handles: Vec<_> = (0..6u64)
-        .map(|tid| {
-            let (path, mut cp) = (path.clone(), base.clone());
-            std::thread::spawn(move || {
+    std::thread::scope(|s| {
+        for tid in 0..6u64 {
+            let (path, mut cp) = (&path, base.clone());
+            s.spawn(move || {
                 for step in 0..8u64 {
                     cp.seed = tid * 100 + step;
-                    write_checkpoint(&path, &cp).unwrap();
+                    write_checkpoint(path, &cp).unwrap();
                 }
-            })
-        })
-        .collect();
-    for h in handles {
-        h.join().unwrap();
-    }
+            });
+        }
+    });
     let decoded = read_checkpoint(&path, &base.run_digest).unwrap();
     assert!(decoded.seed < 600);
     let entries: Vec<_> = std::fs::read_dir(&t.0)

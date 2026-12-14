@@ -239,10 +239,7 @@ class TestNativePolicy(unittest.TestCase):
         block = ComposedReceiptForgeryTests._ion_block()
         report = {"receptor": {"options": "pdb x fixed-ions=zn-pdb-hetatm-v1", **block},
                   "ligand": {"options": "y"}}
-        with Harness(self) as h, mock.patch.object(
-            PREP.subprocess, "run", self._report_run(report)
-        ):
-            res = self.one(h, policy)
+        res = self._report_row(policy, report)
         self.assertEqual(res["native_preparation_receipt"], block)
         self.assertNotIn(str(self.root), json.dumps(res["native_preparation_receipt"]))
 
@@ -256,19 +253,9 @@ class TestNativePolicy(unittest.TestCase):
                 self.assertEqual("--model-gol-oh" in cmd, gol)
                 self.assertEqual("--retain-peg" in cmd, peg)
         for flag, key in (("--model-gol-oh", "model_gol_oh"), ("--retain-peg", "retain_peg")):
-            with mock.patch.object(sys, "argv", ["prepare", "--ferrumdock", str(self.fd), flag]), \
-                    mock.patch.object(PREP, "prepare_cohort") as cohort, self.assertRaises(SystemExit):
-                PREP.main()
-            cohort.assert_not_called()
-            with Harness(self, HELP_OLD) as h, mock.patch.object(PREP, "_extract_raw_target") as extract:
-                with self.assertRaisesRegex(ValueError, flag):
-                    self._cohort(h, **{key: True})
-            extract.assert_not_called()
-            with mock.patch.object(sys, "argv", ["prepare", "--ferrumdock", str(self.fd),
-                                                 "--native-prep", flag]), \
-                    mock.patch.object(PREP, "prepare_cohort", return_value={"summary": {}}) as cohort:
-                PREP.main()
-            self.assertTrue(cohort.call_args.kwargs[key])
+            self._assert_main_rejects(flag)
+            self._assert_preflight_rejects(HELP_OLD, flag, **{key: True})
+            self.assertTrue(self._main_kwargs("--native-prep", flag)[key])
 
     def test_defaults_emit_no_policy_flags(self):
         with Harness(self) as h:
@@ -346,11 +333,7 @@ class TestNativePolicy(unittest.TestCase):
             PREP.resolve_native_policy(False, allow_fixed_zinc=True)
 
     def test_fixed_zinc_unsupported_binary_fails_before_any_target(self):
-        with Harness(self, HELP_OLD) as h, \
-                mock.patch.object(PREP, "_extract_raw_target") as extract:
-            with self.assertRaisesRegex(ValueError, "--allow-fixed-zinc"):
-                self._cohort(h, allow_fixed_zinc=True)
-        extract.assert_not_called()
+        h = self._assert_preflight_rejects(HELP_OLD, "--allow-fixed-zinc", allow_fixed_zinc=True)
         self.assertEqual(len(h.calls), 1)
         self.assertIn("--help", h.calls[0])
         self.assertFalse((self.root / "out.json").exists())
@@ -403,30 +386,17 @@ class TestNativePolicy(unittest.TestCase):
             PREP.resolve_native_policy(True, allow_fixed_zinc=True, allow_fixed_divalent_ions=True)
         with self.assertRaises(ValueError):
             PREP.resolve_native_policy(False, allow_fixed_divalent_ions=True)
-        argv = ["prepare", "--ferrumdock", str(self.fd), "--native-prep",
-                "--allow-fixed-zinc", "--allow-fixed-divalent-ions"]
-        with mock.patch.object(sys, "argv", argv), \
-                mock.patch.object(PREP, "prepare_cohort") as cohort, \
-                self.assertRaises(SystemExit):
-            PREP.main()
-        cohort.assert_not_called()
+        self._assert_main_rejects("--native-prep", "--allow-fixed-zinc", "--allow-fixed-divalent-ions")
 
     def test_fixed_divalent_unavailable_binary_fails_before_any_target(self):
         # A Zn-only binary must not satisfy the divalent switch.
-        with Harness(self, HELP_ZN) as h, \
-                mock.patch.object(PREP, "_extract_raw_target") as extract:
-            with self.assertRaisesRegex(ValueError, "--allow-fixed-divalent-ions"):
-                self._cohort(h, allow_fixed_divalent_ions=True)
-        extract.assert_not_called()
+        self._assert_preflight_rejects(HELP_ZN, "--allow-fixed-divalent-ions", allow_fixed_divalent_ions=True)
         self.assertFalse((self.root / "out.json").exists())
 
     def test_fixed_divalent_cli_flag_and_failed_row_receipt(self):
-        argv = ["prepare", "--ferrumdock", str(self.fd), "--native-prep", "--allow-fixed-divalent-ions"]
-        with mock.patch.object(sys, "argv", argv), \
-                mock.patch.object(PREP, "prepare_cohort", return_value={"summary": {}}) as cohort:
-            PREP.main()
-        self.assertTrue(cohort.call_args.kwargs["allow_fixed_divalent_ions"])
-        self.assertFalse(cohort.call_args.kwargs["allow_fixed_zinc"])
+        kwargs = self._main_kwargs("--native-prep", "--allow-fixed-divalent-ions")
+        self.assertTrue(kwargs["allow_fixed_divalent_ions"])
+        self.assertFalse(kwargs["allow_fixed_zinc"])
 
         calls = []
 
@@ -468,6 +438,10 @@ class TestNativePolicy(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, "", "")
         return run
 
+    def _report_row(self, policy, report):
+        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
+            return self.one(h, policy)
+
     def test_stereo_and_solvent_opt_ins_are_independent_and_compose(self):
         base = PREP.resolve_native_policy(True)
         stereo = PREP.resolve_native_policy(True, observed_v2000_carbon_stereo=True)
@@ -502,8 +476,7 @@ class TestNativePolicy(unittest.TestCase):
             "options": "native 3d sdf v2000 stereo=y", "stereo_policy": STEREO_POLICY,
             "stereo_coordinates": STEREO_COORDS, "observed_parity_source_atoms": [3],
         })
-        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
-            res = self.one(h, policy)
+        res = self._report_row(policy, report)
         self.assertEqual(res["prep_status"], "prepared")
         rec = res["native_preparation_receipt"]
         self.assertEqual(rec["ligand_observed_parity_source_atoms"], [3])
@@ -579,8 +552,7 @@ class TestNativePolicy(unittest.TestCase):
             report = self._sulfate_report()
             if want_solvent:
                 report["receptor"].update(solvent_report([solvent_group("EDO", legacy=True)])["receptor"])
-            with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
-                res = self.one(h, policy)
+            res = self._report_row(policy, report)
             build = self.cmds[0]
             self.assertEqual(build.count("--retain-sulfate"), 1)
             self.assertEqual(build.count("--retain-edo-gol"), int(want_solvent))
@@ -597,10 +569,7 @@ class TestNativePolicy(unittest.TestCase):
 
     def test_sulfate_requested_with_zero_groups_is_explicit(self):
         policy = PREP.resolve_native_policy(True, retain_sulfate=True)
-        with Harness(self) as h, mock.patch.object(
-            PREP.subprocess, "run", self._report_run(self._sulfate_report(groups=[]))
-        ):
-            res = self.one(h, policy)
+        res = self._report_row(policy, self._sulfate_report(groups=[]))
         rec = res["native_preparation_receipt"]
         self.assertEqual(rec["retained_sulfate_group_count"], 0)
         self.assertEqual(rec["retained_sulfate_groups"], [])
@@ -767,8 +736,7 @@ class TestNativePolicy(unittest.TestCase):
         report["receptor"].update(solvent_report([solvent_group("EDO"), solvent_group("GOL", seq=402, base=30)])["receptor"]
                                   | {"options": report["receptor"]["options"] + " retain-solvent=edo-gol-ccd-v1"})
         report["receptor"].update(self._sulfate_report()["receptor"] | {"options": report["receptor"]["options"]})
-        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
-            res = self.one(h, policy)
+        res = self._report_row(policy, report)
         rec = res["native_preparation_receipt"]
         self.assertEqual(rec["retained_dms_group_count"], 1)
         self.assertEqual(rec["retained_solvent_group_count"], 2)
@@ -896,10 +864,7 @@ class TestNativePolicy(unittest.TestCase):
 
     def test_dms_not_requested_keeps_older_receipts_without_dms_keys(self):
         policy = PREP.resolve_native_policy(True, retain_sulfate=True)
-        with Harness(self) as h, mock.patch.object(
-            PREP.subprocess, "run", self._report_run(self._sulfate_report())
-        ):
-            res = self.one(h, policy)
+        res = self._report_row(policy, self._sulfate_report())
         rec = res["native_preparation_receipt"]
         self.assertFalse([k for k in rec if "dms" in k])
         self.assertNotIn("--retain-dms", self.cmds[0])
@@ -907,8 +872,7 @@ class TestNativePolicy(unittest.TestCase):
     def test_sulfate_not_requested_keeps_older_artifacts_and_adds_no_sulfate_receipt(self):
         policy = PREP.resolve_native_policy(True, retain_edo_gol=True)
         report = solvent_report([solvent_group("EDO", legacy=True)])
-        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
-            res = self.one(h, policy)
+        res = self._report_row(policy, report)
         rec = res["native_preparation_receipt"]
         self.assertFalse(any(k.startswith("retained_sulfate") for k in rec))
         self.assertNotIn("--retain-sulfate", self.cmds[0])
@@ -916,10 +880,7 @@ class TestNativePolicy(unittest.TestCase):
 
     def _solvent_row(self, groups, **over):
         policy = PREP.resolve_native_policy(True, retain_edo_gol=True)
-        with Harness(self) as h, mock.patch.object(
-            PREP.subprocess, "run", self._report_run(solvent_report(groups, **over))
-        ):
-            return self.one(h, policy)
+        return self._report_row(policy, solvent_report(groups, **over))
 
     def test_solvent_source_hydrogen_receipt_classes_are_exact(self):
         cases = (
@@ -1032,10 +993,8 @@ class TestNativePolicy(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.one(h, policy)
             self.assertFalse((self.targets / "1ABC_LIG").exists(), label)
-        with Harness(self) as h, mock.patch.object(
-            PREP.subprocess, "run", self._report_run({"receptor": {"options": "x"}, "ligand": {**good, "observed_parity_source_atoms": []}})
-        ):
-            res = self.one(h, policy)
+        res = self._report_row(
+            policy, {"receptor": {"options": "x"}, "ligand": {**good, "observed_parity_source_atoms": []}})
         self.assertEqual(res["native_preparation_receipt"]["ligand_observed_parity_source_atoms"], [])
 
     def test_is_num_is_finite_and_never_overflows(self):
@@ -1053,26 +1012,16 @@ class TestNativePolicy(unittest.TestCase):
                 self.one(h, policy)
 
     def test_sulfate_unsupported_binary_fails_before_any_target_and_cli_exposes_flag(self):
-        with Harness(self, HELP_DIV) as h, mock.patch.object(PREP, "_extract_raw_target") as extract:
-            with self.assertRaisesRegex(ValueError, "--retain-sulfate"):
-                self._cohort(h, retain_sulfate=True)
-        extract.assert_not_called()
-        argv = ["prepare", "--ferrumdock", str(self.fd), "--native-prep", "--retain-sulfate"]
-        with mock.patch.object(sys, "argv", argv), \
-                mock.patch.object(PREP, "prepare_cohort", return_value={"summary": {}}) as cohort:
-            PREP.main()
-        self.assertTrue(cohort.call_args.kwargs["retain_sulfate"])
-        self.assertFalse(cohort.call_args.kwargs["retain_edo_gol"])
-        with mock.patch.object(sys, "argv", ["prepare", "--ferrumdock", str(self.fd), "--retain-sulfate"]), \
-                mock.patch.object(PREP, "prepare_cohort") as cohort, self.assertRaises(SystemExit):
-            PREP.main()
-        cohort.assert_not_called()
+        self._assert_preflight_rejects(HELP_DIV, "--retain-sulfate", retain_sulfate=True)
+        kwargs = self._main_kwargs("--native-prep", "--retain-sulfate")
+        self.assertTrue(kwargs["retain_sulfate"])
+        self.assertFalse(kwargs["retain_edo_gol"])
+        self._assert_main_rejects("--retain-sulfate")
 
     def _omit_receipt(self, receptor_extra, policy=None):
         policy = policy or PREP.resolve_native_policy(True, omit_incomplete_outside_box=True)
         report = {"receptor": {"options": "x", **receptor_extra}, "ligand": {"options": "y"}}
-        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
-            return self.one(h, policy)
+        return self._report_row(policy, report)
 
     def test_omission_receipt_distinguishes_zero_nonzero_and_unknown(self):
         res = self._omit_receipt({"omitted_incomplete_residues": []})
@@ -1102,8 +1051,7 @@ class TestNativePolicy(unittest.TestCase):
         report = {"receptor": {"options": "x", "omitted_incomplete_residues": []},
                   "ligand": {"options": "y", "stereo_policy": STEREO_POLICY, "stereo_coordinates": STEREO_COORDS,
                              "observed_parity_source_atoms": []}}
-        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
-            res = self.one(h, PREP.resolve_native_policy(True, observed_v2000_carbon_stereo=True))
+        res = self._report_row(PREP.resolve_native_policy(True, observed_v2000_carbon_stereo=True), report)
         self.assertNotIn("incomplete_residue_omission", res["native_preparation_receipt"])
 
     def test_omission_receipt_is_bounded_and_malformed_source_fails_row(self):
@@ -1154,8 +1102,7 @@ class TestNativePolicy(unittest.TestCase):
 
     def _omit_receipt_report(self, report):
         policy = PREP.resolve_native_policy(True, omit_incomplete_outside_box=True)
-        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
-            return self.one(h, policy)
+        return self._report_row(policy, report)
 
     def test_unsupported_binary_for_new_switches_fails_before_any_target(self):
         for kw, flag in (
@@ -1163,25 +1110,13 @@ class TestNativePolicy(unittest.TestCase):
             ({"observed_v2000_carbon_stereo": True}, "--observed-v2000-carbon-stereo"),
             ({"observed_v2000_phosphorus_stereo": True}, "--observed-v2000-phosphorus-stereo"),
         ):
-            with Harness(self, HELP_DIV) as h, \
-                    mock.patch.object(PREP, "_extract_raw_target") as extract:
-                with self.assertRaisesRegex(ValueError, flag):
-                    self._cohort(h, **kw)
-            extract.assert_not_called()
+            self._assert_preflight_rejects(HELP_DIV, flag, **kw)
 
     def test_cli_exposes_new_opt_ins(self):
-        argv = ["prepare", "--ferrumdock", str(self.fd), "--native-prep",
-                "--retain-edo-gol", "--observed-v2000-carbon-stereo"]
-        with mock.patch.object(sys, "argv", argv), \
-                mock.patch.object(PREP, "prepare_cohort", return_value={"summary": {}}) as cohort:
-            PREP.main()
-        self.assertTrue(cohort.call_args.kwargs["retain_edo_gol"])
-        self.assertTrue(cohort.call_args.kwargs["observed_v2000_carbon_stereo"])
-        with mock.patch.object(sys, "argv", ["prepare", "--ferrumdock", str(self.fd), "--retain-edo-gol"]), \
-                mock.patch.object(PREP, "prepare_cohort") as cohort, \
-                self.assertRaises(SystemExit):
-            PREP.main()
-        cohort.assert_not_called()
+        kwargs = self._main_kwargs("--native-prep", "--retain-edo-gol", "--observed-v2000-carbon-stereo")
+        self.assertTrue(kwargs["retain_edo_gol"])
+        self.assertTrue(kwargs["observed_v2000_carbon_stereo"])
+        self._assert_main_rejects("--retain-edo-gol")
 
     def test_cli_exposes_flag_and_rejects_without_native_prep(self):
         argv = ["prepare", "--ferrumdock", str(self.fd), "--allow-fixed-zinc"]
@@ -1201,6 +1136,25 @@ class TestNativePolicy(unittest.TestCase):
             with self.assertRaises(ValueError):
                 PREP.resolve_native_policy(False, **kwargs)
         self.assertEqual(PREP.resolve_native_policy(False), PREP.DEFAULT_NATIVE_POLICY)
+
+    def _main_kwargs(self, *flags):
+        with mock.patch.object(sys, "argv", ["prepare", "--ferrumdock", str(self.fd), *flags]), \
+                mock.patch.object(PREP, "prepare_cohort", return_value={"summary": {}}) as cohort:
+            PREP.main()
+        return cohort.call_args.kwargs
+
+    def _assert_main_rejects(self, *flags):
+        with mock.patch.object(sys, "argv", ["prepare", "--ferrumdock", str(self.fd), *flags]), \
+                mock.patch.object(PREP, "prepare_cohort") as cohort, self.assertRaises(SystemExit):
+            PREP.main()
+        cohort.assert_not_called()
+
+    def _assert_preflight_rejects(self, help_text, pattern, **kw):
+        with Harness(self, help_text) as h, mock.patch.object(PREP, "_extract_raw_target") as extract:
+            with self.assertRaisesRegex(ValueError, pattern):
+                self._cohort(h, **kw)
+        extract.assert_not_called()
+        return h
 
     def _cohort(self, h, **kw):
         src = self.root / "source.json"
@@ -1223,11 +1177,7 @@ class TestNativePolicy(unittest.TestCase):
         )
 
     def test_unsupported_cli_preflight_once_before_any_target(self):
-        with Harness(self, HELP_OLD) as h, \
-                mock.patch.object(PREP, "_extract_raw_target") as extract:
-            with self.assertRaisesRegex(ValueError, "does not support"):
-                self._cohort(h, infer_disulfides=True)
-        extract.assert_not_called()
+        h = self._assert_preflight_rejects(HELP_OLD, "does not support", infer_disulfides=True)
         self.assertEqual(len(h.calls), 1)
         self.assertIn("--help", h.calls[0])
         self.assertFalse((self.root / "out.json").exists())

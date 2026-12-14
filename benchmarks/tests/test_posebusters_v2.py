@@ -1,4 +1,5 @@
 """Dependency-free tests for PoseBusters v2 source indexing, prep contracts, and aggregation."""
+import contextlib
 import importlib.util
 import io
 import json
@@ -550,8 +551,18 @@ class TestPoseBustersSources(unittest.TestCase):
                 with mock.patch.object(RUN.os, "link", fail_summary), self.assertRaises(type(failure)):
                     RUN.run_benchmark(args)
                 self.assertEqual([p.name for p in args.out_dir.iterdir()], ["runs.jsonl.xz"])
-                with RUN.lzma.open(args.out_dir / "runs.jsonl.xz", "rt") as stream:
-                    self.assertEqual(len([json.loads(line) for line in stream]), 1)
+                self.assertEqual(len(self._records(args)), 1)
+
+    def _records(self, args):
+        with RUN.lzma.open(args.out_dir / "runs.jsonl.xz", "rt") as stream:
+            return [json.loads(line) for line in stream]
+
+    @contextlib.contextmanager
+    def _measured_geometry(self):
+        with mock.patch.object(RUN, "_load_target_geometry", self._fake_geometry), \
+                mock.patch.object(RUN.rep, "rdkit_symmetry_permutations",
+                                  return_value=([(0,)], RUN.MEASURED_SYMMETRY_METHOD)):
+            yield
 
     def _write_dock_result(self, cmd, **kwargs):
         run_dir = Path(cmd[cmd.index("--out-dir") + 1])
@@ -571,17 +582,14 @@ class TestPoseBustersSources(unittest.TestCase):
             first, second = mock.Mock(pb_version="1"), mock.Mock(pb_version="1")
             first.bust.side_effect = RUN.PoseBustersTransportError("dead helper")
             with mock.patch.object(RUN, "PoseBustersWorker", side_effect=[first, second]) as factory, \
-                    mock.patch.object(RUN, "_load_target_geometry", self._fake_geometry), \
-                    mock.patch.object(RUN.rep, "rdkit_symmetry_permutations",
-                                      return_value=([(0,)], RUN.MEASURED_SYMMETRY_METHOD)), \
+                    self._measured_geometry(), \
                     mock.patch.object(RUN, "_evaluate_run_result", self._evaluate_with_helper), \
                     mock.patch.object(RUN.subprocess, "run", side_effect=self._write_dock_result) as dock:
                 summary = RUN.run_benchmark(args)
             self.assertEqual(factory.call_count, 2)
             self.assertEqual([call.args[0][call.args[0].index("--seed") + 1] for call in dock.call_args_list],
                              ["1", "2", "3"])
-            with RUN.lzma.open(args.out_dir / "runs.jsonl.xz", "rt") as stream:
-                rows = [json.loads(line) for line in stream]
+            rows = self._records(args)
             self.assertEqual([r["status"] for r in rows], ["eval_failed", "completed", "completed"])
             self.assertEqual(summary["posebusters_helper_restarts"], 1)
             self.assertEqual(summary["aggregates"]["overall"]["n_planned"], 3)
@@ -599,9 +607,7 @@ class TestPoseBustersSources(unittest.TestCase):
                 first.bust.side_effect = second.bust.side_effect = RUN.PoseBustersTransportError("dead helper")
                 replacement = RuntimeError("helper unavailable") if restart_fails else second
                 with mock.patch.object(RUN, "PoseBustersWorker", side_effect=[first, replacement]), \
-                        mock.patch.object(RUN, "_load_target_geometry", self._fake_geometry), \
-                        mock.patch.object(RUN.rep, "rdkit_symmetry_permutations",
-                                          return_value=([(0,)], RUN.MEASURED_SYMMETRY_METHOD)), \
+                        self._measured_geometry(), \
                         mock.patch.object(RUN, "_evaluate_run_result", self._evaluate_with_helper), \
                         mock.patch.object(RUN.subprocess, "run", side_effect=self._write_dock_result) as dock, \
                         self.assertRaises(RuntimeError):
@@ -628,9 +634,7 @@ class TestPoseBustersSources(unittest.TestCase):
 
             worker.close.side_effect = close
             with mock.patch.object(RUN, "PoseBustersWorker", return_value=worker), \
-                    mock.patch.object(RUN, "_load_target_geometry", self._fake_geometry), \
-                    mock.patch.object(RUN.rep, "rdkit_symmetry_permutations",
-                                      return_value=([(0,)], RUN.MEASURED_SYMMETRY_METHOD)), \
+                    self._measured_geometry(), \
                     mock.patch.object(RUN, "_evaluate_run_result", interrupt), \
                     mock.patch.object(RUN.subprocess, "run", side_effect=self._write_dock_result) as dock, \
                     self.assertRaises(KeyboardInterrupt):
@@ -680,15 +684,12 @@ class TestPoseBustersSources(unittest.TestCase):
                 return {"top1_direct_rmsd": 1.0, "top1_sym_rmsd": 1.0, "top9_sym_rmsd": 1.0,
                         "symmetry_method": RUN.MEASURED_SYMMETRY_METHOD}
 
-            with mock.patch.object(RUN, "_load_target_geometry", self._fake_geometry), \
-                    mock.patch.object(RUN.rep, "rdkit_symmetry_permutations",
-                                      return_value=([(0,)], RUN.MEASURED_SYMMETRY_METHOD)), \
+            with self._measured_geometry(), \
                     mock.patch.object(RUN, "_evaluate_run_result", evaluate), \
                     mock.patch.object(RUN.subprocess, "run", fake_run), \
                     mock.patch.object(RUN.tempfile, "tempdir", str(scratch)):
                 summary = RUN.run_benchmark(args)
-            with RUN.lzma.open(args.out_dir / "runs.jsonl.xz", "rt") as stream:
-                rows = [json.loads(line) for line in stream]
+            rows = self._records(args)
             self.assertEqual([r["status"] for r in rows[:6]],
                              ["completed", "timeout", "dock_failed", "dock_failed", "eval_failed", "eval_failed"])
             self.assertEqual([r["status"] for r in rows[6:12]], ["input_failed"] * 6)
@@ -802,10 +803,7 @@ class TestPoseBustersSources(unittest.TestCase):
                          ("valid", "no_valid_pose", 1))
         self.assertEqual(r["run_manifest_sha256"], RUN.hashlib.sha256(text.encode()).hexdigest())
         self.assertEqual(r["engine_inconsistency"], [])
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "manifest.json"
-            path.write_text(text, encoding="utf-8")
-            paired = RUN._read_manifest_metrics(path)
+        paired = self._metrics(text)
         self.assertEqual({k: r[k] for k in paired}, paired)
         self.assertEqual((r["total_evaluations"], r["search_seconds"]), (1234, 0.654))
 
@@ -900,14 +898,11 @@ class TestPoseBustersSources(unittest.TestCase):
                     raise PermissionError(secret)
                 return real_is_file(path)
 
-            with mock.patch.object(RUN, "_load_target_geometry", self._fake_geometry), \
-                    mock.patch.object(RUN.rep, "rdkit_symmetry_permutations",
-                                      return_value=([(0,)], RUN.MEASURED_SYMMETRY_METHOD)), \
+            with self._measured_geometry(), \
                     mock.patch.object(Path, "is_file", is_file), \
                     mock.patch.object(RUN.subprocess, "run", fake_run):
                 summary = RUN.run_benchmark(args)
-            with RUN.lzma.open(args.out_dir / "runs.jsonl.xz", "rt") as stream:
-                rows = {r["target_id"]: r for r in map(json.loads, stream)}
+            rows = {r["target_id"]: r for r in self._records(args)}
         self.assertEqual({t: (r["status"], r["engine_receipt"]) for t, r in rows.items()},
                          {t: ("dock_failed", "absent" if t == "0004_NON" else "invalid") for t in manifests})
         for r in rows.values():
@@ -965,14 +960,11 @@ class TestPoseBustersSources(unittest.TestCase):
                 return {"top1_direct_rmsd": 1.0, "top1_sym_rmsd": 1.0, "top9_sym_rmsd": 1.0,
                         "symmetry_method": RUN.MEASURED_SYMMETRY_METHOD}
 
-            with mock.patch.object(RUN, "_load_target_geometry", self._fake_geometry), \
-                    mock.patch.object(RUN.rep, "rdkit_symmetry_permutations",
-                                      return_value=([(0,)], RUN.MEASURED_SYMMETRY_METHOD)), \
+            with self._measured_geometry(), \
                     mock.patch.object(RUN, "_evaluate_run_result", evaluate), \
                     mock.patch.object(RUN.subprocess, "run", fake_run):
                 summary = RUN.run_benchmark(args)
-            with RUN.lzma.open(args.out_dir / "runs.jsonl.xz", "rt") as stream:
-                rows = {r["target_id"]: r for r in map(json.loads, stream)}
+            rows = {r["target_id"]: r for r in self._records(args)}
         self.assertEqual([rows[t]["status"] for t in kinds], ["dock_failed"] * 3 + ["completed"])
         nvp = rows["0001_NVP"]
         self.assertEqual((nvp["engine_status"], nvp["total_evaluations"], nvp["exit_code"]), ("no_valid_pose", 1234, 1))

@@ -330,6 +330,7 @@ mod build_script;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
 
     #[test]
     fn rustflag_identity_ignores_only_path_remapping() {
@@ -367,30 +368,15 @@ mod tests {
 
     #[test]
     fn publish_rollback_preserves_existing_file_on_create_new_failure() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "fd-native-publish-rollback-{}-{nanos}",
-            std::process::id()
-        ));
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        // Non-recursive creation fails on a colliding path, leaving it untouched.
-        builder.create(&root).unwrap();
+        let scratch = Scratch::new("fd-native-publish-rollback");
+        let root = &scratch.0;
         fs::write(root.join("existing"), b"another writer").unwrap();
         let files = [
             ("new".to_owned(), b"ours".as_slice()),
             ("existing".to_owned(), b"not ours".as_slice()),
         ];
-        assert!(publish(&root, &files, false, || Ok(())).is_err());
+        assert!(publish(root, &files, false, || Ok(())).is_err());
         assert!(!root.join("new").exists());
         assert_eq!(fs::read(root.join("existing")).unwrap(), b"another writer");
-        fs::remove_dir_all(root).unwrap();
     }
 }

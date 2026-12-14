@@ -45,6 +45,7 @@ class JournalTestCase(unittest.TestCase):
     _prepared_target = base.TestPoseBustersSources._prepared_target
     _fake_geometry = base.TestPoseBustersSources._fake_geometry
     _prepared_args = base.TestPoseBustersSources._prepared_args
+    PB = Path("/nonexistent/pb-python")
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -140,6 +141,38 @@ class JournalTestCase(unittest.TestCase):
         with mock.patch.object(RJ.RunJournal, "append_start", patch), self.assertRaises(Crash):
             self.run_bench(self.args(out, journal=True))
 
+    def interrupted(self, out="i"):
+        self.crash_at(out, "0003_BBB", 2)
+        self.docked = []
+        return self.journal_path(out)
+
+    def resume_reason(self, out="i", **flags):
+        with self.assertRaises(RJ.JournalError) as ctx:
+            self.run_bench(self.args(out, resume=True, **flags))
+        self.assertEqual(self.docked, [], "known or unknown work must not be rerun")
+        return ctx.exception.reason
+
+    def pb_args(self, out, **flags):
+        args = self.args(out, **flags)
+        args.skip_pb, args.pb_python = False, self.PB
+        return args
+
+    @staticmethod
+    def crash_at_link(victim):
+        """Patch os.link so that publishing `victim` dies; every other link is real."""
+        real_link = RUN.os.link
+
+        def die(src, dst):
+            if Path(dst).name == victim:
+                raise Crash
+            return real_link(src, dst)
+
+        return mock.patch.object(RUN.os, "link", die)
+
+    @staticmethod
+    def crash_before_final():
+        return mock.patch.object(RJ.RunJournal, "append_final", side_effect=Crash)
+
     def rewrite(self, out, mutate):
         """Re-emit the journal after `mutate(frames)` with a valid checksum chain."""
         path = self.journal_path(out)
@@ -200,17 +233,11 @@ class TestJournalResume(JournalTestCase):
                 worker.pb_version = "1"  # an enabled helper has always reported its version
             return worker
 
-        def args(**flags):
-            a = self.args("z", **flags)
-            a.skip_pb, a.pb_python = False, Path("/nonexistent/pb-python")
-            return a
-
-        with mock.patch.object(RUN, "PoseBustersWorker", spy), \
-                mock.patch.object(RJ.RunJournal, "append_final", side_effect=Crash), self.assertRaises(Crash):
-            self.run_bench(args(journal=True))
+        with mock.patch.object(RUN, "PoseBustersWorker", spy), self.crash_before_final(), self.assertRaises(Crash):
+            self.run_bench(self.pb_args("z", journal=True))
         self.docked = []
         with mock.patch.object(RUN, "PoseBustersWorker", spy):
-            self.run_bench(args(resume=True))
+            self.run_bench(self.pb_args("z", resume=True))
         self.assertEqual(self.docked, [])
         self.assertEqual(started, [Path("/nonexistent/pb-python"), None])
         self.assertEqual(len(self.records("z")), 9)
@@ -226,15 +253,9 @@ class TestJournalResume(JournalTestCase):
 
     def test_crash_between_records_and_completion_marker_is_classified(self):
         self.baseline()
-        real_link = RUN.os.link
         for name, victim in (("no-links", "runs.jsonl.xz"), ("records-only", "summary.json")):
             with self.subTest(case=name):
-                def die(src, dst, victim=victim):
-                    if Path(dst).name == victim:
-                        raise Crash
-                    return real_link(src, dst)
-
-                with mock.patch.object(RUN.os, "link", die), self.assertRaises(Crash):
+                with self.crash_at_link(victim), self.assertRaises(Crash):
                     self.run_bench(self.args(name, journal=True))
                 out = Path(self.tmp) / name
                 self.assertEqual((out / "runs.jsonl.xz").exists(), name == "records-only")
@@ -247,14 +268,7 @@ class TestJournalResume(JournalTestCase):
                                  RUN._sha256(out / "runs.jsonl.xz"))
 
     def test_unprovable_publication_state_fails_closed(self):
-        real_link = RUN.os.link
-
-        def die(src, dst):
-            if Path(dst).name == "summary.json":
-                raise Crash
-            return real_link(src, dst)
-
-        with mock.patch.object(RUN.os, "link", die), self.assertRaises(Crash):
+        with self.crash_at_link("summary.json"), self.assertRaises(Crash):
             self.run_bench(self.args("t", journal=True))
         records = Path(self.tmp) / "t" / "runs.jsonl.xz"
         good = records.read_bytes()
@@ -337,17 +351,6 @@ class TestJournalResume(JournalTestCase):
 
 
 class TestJournalIntegrity(JournalTestCase):
-    def interrupted(self, out="i"):
-        self.crash_at(out, "0003_BBB", 2)
-        self.docked = []
-        return self.journal_path(out)
-
-    def resume_reason(self, out="i", **flags):
-        with self.assertRaises(RJ.JournalError) as ctx:
-            self.run_bench(self.args(out, resume=True, **flags))
-        self.assertEqual(self.docked, [], "known or unknown work must not be rerun")
-        return ctx.exception.reason
-
     def test_torn_final_frame_is_dropped_only_when_checked(self):
         self.baseline()
         for n, tail in enumerate((b"", b"3f", b"0" * 64 + b' {"kind":"row","ke', b"0" * 64 + b" ")):
@@ -496,17 +499,6 @@ class TestJournalIntegrity(JournalTestCase):
         self.assertEqual(self.resume_reason(), "identity_mismatch")
 
 class TestJournalBounds(JournalTestCase):
-    def interrupted(self, out="i"):
-        self.crash_at(out, "0003_BBB", 2)
-        self.docked = []
-        return self.journal_path(out)
-
-    def resume_reason(self, out="i"):
-        with self.assertRaises(RJ.JournalError) as ctx:
-            self.run_bench(self.args(out, resume=True))
-        self.assertEqual(self.docked, [])
-        return ctx.exception.reason
-
     @staticmethod
     def line(body: bytes) -> bytes:
         return hashlib.sha256(body).hexdigest().encode() + b" " + body + b"\n"
@@ -659,11 +651,6 @@ class TestJournalRecoveryContinuity(JournalTestCase):
         self.reported = set()  # (target, seed) whose evaluation fails inside a healthy helper
         self.versions = {}  # 1-based spawn index -> reported version of an enabled helper (default "1")
         self.closed = []  # spawn index of every helper close
-
-    def pb_args(self, out, **flags):
-        args = self.args(out, **flags)
-        args.skip_pb, args.pb_python = False, self.PB
-        return args
 
     def worker(self, python, **kw):
         self.spawned.append(python)
@@ -894,7 +881,7 @@ class TestJournalRecoveryContinuity(JournalTestCase):
     def test_recovery_continuity_complete_journal_with_restart_replays_zero_and_starts_no_helper(self):
         self.transport = {("0002_AAA", 1)}
         self.pb_baseline()
-        with mock.patch.object(RJ.RunJournal, "append_final", side_effect=Crash), self.assertRaises(Crash):
+        with self.crash_before_final(), self.assertRaises(Crash):
             self.run_pb(self.pb_args("z", journal=True))
         self.docked, self.spawned = [], []
         self.run_pb(self.pb_args("z", resume=True))
@@ -909,15 +896,7 @@ class TestJournalRecoveryContinuity(JournalTestCase):
         self.transport = {("0002_AAA", 1), ("0003_BBB", 3)}
         self.pb_baseline()
         self.assertEqual(self.summary("plain")["posebusters_helper_restarts"], 1)
-        real_link = RUN.os.link
-
-        def die_at_records_link(src, dst):
-            if Path(dst).name == "runs.jsonl.xz":
-                raise Crash
-            return real_link(src, dst)
-
-        for out, crash in (("complete", mock.patch.object(RJ.RunJournal, "append_final", side_effect=Crash)),
-                           ("final", mock.patch.object(RUN.os, "link", die_at_records_link))):
+        for out, crash in (("complete", self.crash_before_final()), ("final", self.crash_at_link("runs.jsonl.xz"))):
             with self.subTest(crash=out):
                 with crash, self.assertRaises(Crash):
                     self.run_pb(self.pb_args(out, journal=True))
@@ -985,14 +964,7 @@ class TestJournalRecoveryContinuity(JournalTestCase):
 
     def test_recovery_continuity_final_marker_binds_the_replayed_restarts(self):
         self.transport = {("0002_AAA", 1)}
-        real_link = RUN.os.link
-
-        def die(src, dst):
-            if Path(dst).name == "runs.jsonl.xz":
-                raise Crash
-            return real_link(src, dst)
-
-        with mock.patch.object(RUN.os, "link", die), self.assertRaises(Crash):
+        with self.crash_at_link("runs.jsonl.xz"), self.assertRaises(Crash):
             self.run_pb(self.pb_args("f", journal=True))
         self.docked, self.spawned = [], []
         original = self.journal_path("f").read_bytes()
@@ -1068,14 +1040,7 @@ class TestJournalRecoveryContinuity(JournalTestCase):
         self.assertTrue((Path(self.tmp) / "k" / "summary.json").is_file())
 
     def test_recovery_continuity_adopted_records_digest_is_of_the_verified_bytes(self):
-        real_link = RUN.os.link
-
-        def die(src, dst):
-            if Path(dst).name == "summary.json":
-                raise Crash
-            return real_link(src, dst)
-
-        with mock.patch.object(RUN.os, "link", die), self.assertRaises(Crash):
+        with self.crash_at_link("summary.json"), self.assertRaises(Crash):
             self.run_pb(self.pb_args("p", journal=True))
         records = Path(self.tmp) / "p" / "runs.jsonl.xz"
         rehashed = []
@@ -1196,6 +1161,12 @@ def pose_atoms(*atoms):
     return f"MODEL 1\nREMARK VINA RESULT:    -7.100      0.000      0.000\n{lines}ENDMDL\n"
 
 
+def geometry(tdir):
+    """One heavy carbon at the origin, in the shape RUN._load_target_geometry returns."""
+    return ({1: (("C1", "C"), (0.0, 0.0, 0.0))}, [1], {1: (0.0, 0.0, 0.0)},
+            {"ref_sdf": str(tdir / "ref.sdf"), "rec_pdb": str(tdir / "rec.pdb")})
+
+
 POSE_TEXT = pose_model(1, 0.5)
 TWO_POSES = pose_model(1, 2.5) + pose_model(2, 0.2)
 SOURCES = types.SimpleNamespace(PTX="ab" * 32)
@@ -1219,11 +1190,6 @@ class FakePoseBusters:
 
 class TestJournalReplayIntegrity(JournalTestCase):
     """Persisted rows and frames are checked against their writers before resume mutates anything."""
-
-    def interrupted(self, out):
-        self.crash_at(out, "0003_BBB", 2)
-        self.docked = []
-        return self.journal_path(out)
 
     def refuse(self, out, reason, args=None, run=None):
         """Two reopen attempts give the same typed refusal: no work, truncation or file change."""
@@ -1376,7 +1342,7 @@ class TestJournalReplayIntegrity(JournalTestCase):
         self.assertEqual(frames[-1]["key"], ["0003_BBB", 2])
 
     def test_replay_integrity_dynamic_row_values_are_strict_before_any_work(self):
-        with mock.patch.object(RJ.RunJournal, "append_final", side_effect=Crash), self.assertRaises(Crash):
+        with self.crash_before_final(), self.assertRaises(Crash):
             self.run_bench(self.args("v", journal=True))
         original = self.journal_path("v").read_bytes()
         rows = {tuple(f["key"]): f["row"] for f in RJ._scan(original)[0] if f["kind"] == "row"}
@@ -1444,14 +1410,7 @@ class TestJournalReplayIntegrity(JournalTestCase):
         self.assertEqual(self.docked, [])
 
     def test_replay_integrity_frame_fields_and_final_marker_are_typed(self):
-        real_link = RUN.os.link
-
-        def die(src, dst):
-            if Path(dst).name == "runs.jsonl.xz":
-                raise Crash
-            return real_link(src, dst)
-
-        with mock.patch.object(RUN.os, "link", die), self.assertRaises(Crash):
+        with self.crash_at_link("runs.jsonl.xz"), self.assertRaises(Crash):
             self.run_bench(self.args("f", journal=True))
         path = self.journal_path("f")
         original = path.read_bytes()
@@ -1598,10 +1557,6 @@ class TestJournalReplayIntegrity(JournalTestCase):
                 return real(None, **kw)
             return types.SimpleNamespace(pb_version=self.zoo_pb_version, close=lambda: None, bust=bust)
 
-        def geometry(tdir):
-            return ({1: (("C1", "C"), (0.0, 0.0, 0.0))}, [1], {1: (0.0, 0.0, 0.0)},
-                    {"ref_sdf": str(tdir / "ref.sdf"), "rec_pdb": str(tdir / "rec.pdb")})
-
         def symmetry(tdir, heavy, reference):
             shape = Path(tdir).name[-3:]
             if shape == "IN9":
@@ -1622,9 +1577,7 @@ class TestJournalReplayIntegrity(JournalTestCase):
         self.targets = self.zoo_targets()
         for skip_pb in (True, False):
             def args(out, **flags):
-                a = self.args(f"{out}-{skip_pb}", **flags)
-                a.seeds, a.skip_pb, a.pb_python = [1, 2], skip_pb, Path("/nonexistent/pb-python")
-                return a
+                return self.zoo_args(f"{out}-{skip_pb}", skip_pb, **flags)
 
             with self.subTest(skip_pb=skip_pb):
                 self.docked = []
@@ -1660,8 +1613,7 @@ class TestJournalReplayIntegrity(JournalTestCase):
                 self.assertEqual(self.records(f"chain-{skip_pb}"), rows)
                 self.assertEqual(self.summary(f"chain-{skip_pb}"), self.summary(plain))
 
-                with mock.patch.object(RJ.RunJournal, "append_final", side_effect=Crash), \
-                        self.assertRaises(Crash):
+                with self.crash_before_final(), self.assertRaises(Crash):
                     self.run_zoo(args("full", journal=True))
                 self.docked = []
                 self.run_zoo(args("full", resume=True))
@@ -1673,14 +1625,8 @@ class TestJournalReplayIntegrity(JournalTestCase):
     def test_replay_integrity_zoo_mutations_name_the_failed_check(self):
         self.zoo_spawned = []
         self.targets = self.zoo_targets()
-
-        def args(**flags):
-            a = self.args("m", **flags)
-            a.seeds, a.skip_pb, a.pb_python = [1, 2], False, Path("/nonexistent/pb-python")
-            return a
-
-        with mock.patch.object(RJ.RunJournal, "append_final", side_effect=Crash), self.assertRaises(Crash):
-            self.run_zoo(args(journal=True))
+        with self.crash_before_final(), self.assertRaises(Crash):
+            self.run_zoo(self.zoo_args("m", False, journal=True))
         original = self.journal_path("m").read_bytes()
         rows = {(f["key"][0][-3:], f["key"][1]): f["row"] for f in RJ._scan(original)[0] if f["kind"] == "row"}
         delete = object()
@@ -1750,12 +1696,9 @@ class TestJournalReplayIntegrity(JournalTestCase):
             with self.subTest(name):
                 self.restore("m", original)
                 self.rewrite("m", mutate)
-                self.zoo_spawned = []
-                error = self.refuse("m", "foreign_row", args=lambda: args(resume=True), run=self.run_zoo)
-                self.assertIn(problem, str(error))
-                self.assertEqual(self.zoo_spawned, [], "a refused replay starts no helper")
+                self.zoo_refuse("m", False, "foreign_row", problem)
         self.restore("m", original)
-        self.run_zoo(args(resume=True))
+        self.run_zoo(self.zoo_args("m", False, resume=True))
         self.assertEqual(self.docked, [])
         self.assertEqual(self.zoo_spawned, [None])
 
@@ -1775,15 +1718,7 @@ class TestJournalReplayIntegrity(JournalTestCase):
         if stop == "rows":
             self.crash_after_row(out, (self.targets[12]["target_id"], 1), self.run_zoo, args)
         else:
-            real_link = RUN.os.link
-
-            def die_at_records(src, dst):
-                if Path(dst).name == "runs.jsonl.xz":
-                    raise Crash
-                return real_link(src, dst)
-
-            crash = (mock.patch.object(RJ.RunJournal, "append_final", side_effect=Crash) if stop == "complete"
-                     else mock.patch.object(RUN.os, "link", die_at_records))
+            crash = self.crash_before_final() if stop == "complete" else self.crash_at_link("runs.jsonl.xz")
             with crash, self.assertRaises(Crash):
                 self.run_zoo(args)
         self.docked, self.zoo_spawned = [], []
@@ -2029,11 +1964,6 @@ class TestJournalFrameAdmission(JournalTestCase):
         self.changes = None  # (frame index, fields) the helper corrupts for MALFORMED
         self.attempts = {}  # dock --out-dir -> (target, seed), from the recorded dock command
 
-    def pb_args(self, out, **flags):
-        args = self.args(out, **flags)
-        args.skip_pb, args.pb_python = False, self.PB
-        return args
-
     def dock(self, cmd, **kwargs):
         run_dir = Path(cmd[cmd.index("--out-dir") + 1])
         target = Path(cmd[cmd.index("--receptor") + 1]).parent.name
@@ -2073,10 +2003,6 @@ class TestJournalFrameAdmission(JournalTestCase):
         return helper
 
     def run_pb(self, args):
-        def geometry(tdir):
-            return ({1: (("C1", "C"), (0.0, 0.0, 0.0))}, [1], {1: (0.0, 0.0, 0.0)},
-                    {"ref_sdf": str(tdir / "ref.sdf"), "rec_pdb": str(tdir / "rec.pdb")})
-
         self.real_worker = RUN.PoseBustersWorker
         with mock.patch.object(RUN, "_load_target_geometry", geometry), \
                 mock.patch.object(RUN.rep, "rdkit_symmetry_permutations",
@@ -2142,8 +2068,7 @@ class TestJournalFrameAdmission(JournalTestCase):
                 if stop == "row":
                     self.crash_after_row(out, self.MALFORMED)
                 else:
-                    with mock.patch.object(RJ.RunJournal, "append_final", side_effect=Crash), \
-                            self.assertRaises(Crash):
+                    with self.crash_before_final(), self.assertRaises(Crash):
                         self.run_pb(self.pb_args(out, journal=True))
                 first = list(self.docked)
                 self.fresh()
@@ -2216,8 +2141,7 @@ class TestJournalFrameAdmission(JournalTestCase):
                 self.assertEqual(self.records(crashed), self.records(full))
 
                 self.fresh()
-                with mock.patch.object(RJ.RunJournal, "append_final", side_effect=Crash), \
-                        self.assertRaises(Crash):
+                with self.crash_before_final(), self.assertRaises(Crash):
                     self.run_pb(self.pb_args(final, journal=True))
                 journal = self.journal_path(final).read_bytes()
                 self.fresh()

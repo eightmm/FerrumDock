@@ -472,6 +472,7 @@ pub fn decode(kind: TableKind, batch: &RecordBatch) -> Result<Vec<Vec<V>>> {
 
 // --------------------------------------------------------------- row types
 
+#[cfg_attr(test, derive(Clone))]
 pub struct MoleculeRow {
     pub identity: MoleculeIdentity,
     pub molecule_id: String,
@@ -659,6 +660,7 @@ impl MoleculeRow {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub struct ConformerRow {
     pub conformer_id: String,
     pub molecule_id: String,
@@ -752,6 +754,7 @@ fn expect_chunk(c: &mut Cells, chunk: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub struct TaskRow {
     pub record: TaskRecord,
     pub error_message: Option<String>,
@@ -892,6 +895,7 @@ impl TaskRow {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub struct PoseRow {
     pub record: PoseRecord,
     /// Flat copy of the primary scope's comparison group (null when unranked).
@@ -1117,6 +1121,7 @@ impl PoseRow {
 
 /// One decoded chunk with all four tables.
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub struct Chunk {
     pub molecules: Vec<MoleculeRow>,
     pub conformers: Vec<ConformerRow>,

@@ -1271,6 +1271,7 @@ pub fn write_atomic_artifact(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
     use fd_core::ScoreDirection;
     use fd_scoring::ReportedScore;
 
@@ -1350,15 +1351,15 @@ mod tests {
 
     #[test]
     fn overwrite_protection_blocks_existing_manifest() {
-        let dir = std::env::temp_dir().join(format!("fd-manifest-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let scratch = Scratch::new("fd-manifest-test");
+        let dir = &scratch.0;
         let path = dir.join("manifest.json");
         fs::write(&path, b"{}\n").unwrap();
-        let err = check_output_dir_writable(&dir, &["manifest.json", "scores.tsv"], false);
+        let err = check_output_dir_writable(dir, &["manifest.json", "scores.tsv"], false);
         assert!(matches!(err, Err(ManifestWriteError::OutputExists(_))));
-        assert!(check_output_dir_writable(&dir, &["manifest.json"], true).is_ok());
+        assert!(check_output_dir_writable(dir, &["manifest.json"], true).is_ok());
         fs::remove_file(path).unwrap();
-        fs::remove_dir(dir).unwrap();
+        assert!(fs::read_dir(dir).unwrap().next().is_none());
     }
 
     #[test]
