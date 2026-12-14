@@ -48,26 +48,35 @@ Gasteiger charge model.
 extend this in-memory preparation across a bounded embedded ensemble by reusing
 `embed` and `Conformer::prepare` without PDBQT serialization or fixed-column
 coordinate quantization. Each retained `PreparedMember` preserves the exact
-`source_state_id`, ascending logical `member_id`, `member_seed`, full explicit-H
-coordinates, refinement step count and typed `NativeConformerPreparation`
-receipt without renumbering surviving members. Per-member preparation failures
-are recorded separately in `PreparedEnsemble::preparation_failures`
-(`MemberPreparationFailure`) alongside unchanged distance-geometry `Rejections`
-(`metric`, `geometry`, `duplicate`) and explicit `shortfall` accounting
-(`accounted_attempts() == attempted`). Zero surviving prepared members fails
-closed with `Error::NoPreparedConformers`, and cross-state, empty, over-budget
-or non-ascending `Ensemble` inputs fail closed with `Error::Input`. The
-single-conformer `prepare-ligand-native` CLI default is unchanged.
+`source_state_id()`, coordinate-free `chemical_graph_id()`, ascending logical
+`member_id`, `member_seed`, full explicit-H coordinates, refinement step count
+and typed `NativeConformerPreparation` receipt without renumbering surviving
+members. For SMILES-sourced `NativeProfile::Vina` conformers,
+`Conformer::prepared_molecule` and `PreparedMember::prepared_molecule` adapt
+single and non-first retained members directly into `EmbeddedPreparedMember`
+(`PreparedMolecule<NativeAtom>`, `EMBEDDED_SMILES_SCHEMA`) carrying
+`chemical_graph_id()`, `source_state_id()`, full H/charge/stereo ledgers,
+unrounded FP64 coordinates and ordered `member_id` / `member_seed` lineage.
+Per-member preparation failures are recorded separately in
+`PreparedEnsemble::preparation_failures` (`MemberPreparationFailure`) alongside
+unchanged distance-geometry `Rejections` (`metric`, `geometry`, `duplicate`) and
+explicit `shortfall` accounting (`accounted_attempts() == attempted`). Zero
+surviving prepared members fails closed with `Error::NoPreparedConformers`, and
+cross-state, empty, over-budget or non-ascending `Ensemble` inputs fail closed
+with `Error::Input`. The single-conformer `prepare-ligand-native` CLI default is
+unchanged.
 
 The integration tests exercise nitrile and alkyne rotors and AD4 sites,
 benzene encodings, source identity, isotope parity, rejection of unresolved
 stereo-dependent centers, deterministic multi-member `PreparedEnsemble`
 retention across profiles (`Vina`, `Vinardo`, `Ad4`, `FerrumS0`), separate
-per-member preparation failure accounting without renumbering, and shortfall
-and boundary invariants. Physical force-field relaxation, energy windows,
-strain, independent conformer-quality comparison and symmetry-aware ensemble
-retention remain separate WS29-B and C03/C04 gates.
+per-member preparation failure accounting without renumbering, shortfall and
+boundary invariants, and typed SMILES Vina adaptation across single and
+non-first conformers. Physical force-field relaxation, energy windows, strain,
+independent conformer-quality comparison and symmetry-aware ensemble retention
+remain separate WS29-B and C03/C04 gates.
 [Native ligand policies](29a-native-ligand-preparation.md) ·
+[WS29-F I2b adapter](29f-native-preparation-pipeline.md#i2b-embedded-smiles-conformer-adapter) ·
 [Distance-geometry integration tests](../../crates/fd-chem/tests/ws29c_distance_geometry.rs)
 
 ## C01: Evaluate Rust dependency before adoption
