@@ -22,14 +22,38 @@ fn identity(molecule: &PreparedMolecule) -> String {
     sha256_hex(format!("ad4-molecule-identity-v1\n{molecule:#?}").as_bytes())
 }
 
-/// Require a validated charge domain for native ligand artifacts used by AD4.
-/// External preparations without the native charge-domain marker retain their
-/// existing type and charge validation.
+/// Require a validated charge domain for native ligand and receptor artifacts
+/// used by AD4. Native charge-domain protection relies on explicitly sourced
+/// native metadata (`REMARK FerrumDock charge-domain ...` or
+/// `preparation_tool == "ferrumdock-native"` provenance); unannotated external
+/// preparations retain their existing type and charge validation.
 pub fn validate_prepared_charge_domain(molecule: &PreparedMolecule) -> Result<(), EvalError> {
     use crate::native_ligand::export::{
         APPROXIMATE_AD4_ERROR, APPROXIMATE_DOMAIN, CHARGE_DOMAIN_PREFIX, GASTEIGER_DOMAIN,
         PREPARATION_TOOL,
     };
+    use crate::native_receptor::export::{is_fixed_ion_option_token, FIXED_ION_CHARGE_DOMAIN};
+    if molecule.provenance.role == MoleculeRole::Receptor {
+        // Native fixed-ion receptors carry source formal charges that no AD4
+        // charge model covers. Ordinary and external receptors are unaffected.
+        let fixed_ion_domain = format!("{CHARGE_DOMAIN_PREFIX} {FIXED_ION_CHARGE_DOMAIN}");
+        let marked = molecule
+            .remarks
+            .iter()
+            .any(|line| *line == fixed_ion_domain);
+        let optioned = molecule.provenance.preparation_tool == PREPARATION_TOOL
+            && molecule
+                .provenance
+                .preparation_options
+                .split_whitespace()
+                .any(is_fixed_ion_option_token);
+        if marked || optioned {
+            return Err(EvalError::InvalidInput(
+                "AD4 scoring does not support native fixed-ion receptors (explicit formal-charge ions)",
+            ));
+        }
+        return Ok(());
+    }
     if molecule.provenance.role != MoleculeRole::Ligand {
         return Ok(());
     }
@@ -490,5 +514,35 @@ mod tests {
             Ad4ReceptorGrid::new(&other_rec_sites, &box_spec, 0.5, &profile, &types).unwrap();
         assert!(!other_grid.matches_receptor_sites(&prepared.receptor_sites));
         assert!(prepared.grid_evaluator(&lig, other_grid, box_spec).is_err());
+    }
+
+    #[test]
+    fn native_fixed_ion_receptor_charge_domain_marker_alone_is_rejected() {
+        let lig = ligand();
+        let plain_rec = receptor();
+        validate_prepared_charge_domain(&plain_rec).unwrap();
+
+        let marked_pdbqt = format!(
+            "REMARK FerrumDock charge-domain {}\n{}",
+            crate::native_receptor::export::FIXED_ION_CHARGE_DOMAIN,
+            RECEPTOR.1
+        );
+        let marked_only = prepare_molecule(&unhashed(RECEPTOR.0), &marked_pdbqt).unwrap();
+        assert_ne!(
+            marked_only.provenance.preparation_tool,
+            crate::native_ligand::export::PREPARATION_TOOL
+        );
+        assert_eq!(
+            validate_prepared_charge_domain(&marked_only),
+            Err(EvalError::InvalidInput(
+                "AD4 scoring does not support native fixed-ion receptors (explicit formal-charge ions)"
+            ))
+        );
+        assert_eq!(
+            PreparedAd4::new(&marked_only, &lig).unwrap_err(),
+            EvalError::InvalidInput(
+                "AD4 scoring does not support native fixed-ion receptors (explicit formal-charge ions)"
+            )
+        );
     }
 }

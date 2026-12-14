@@ -4,8 +4,8 @@
 use fd_chem::gateway::PdbModelSelection;
 use fd_chem::native_ligand::NativeProfile;
 use fd_chem::native_receptor::{
-    prepare_mmcif_receptor, prepare_pdb_receptor, AltlocPolicy, DisulfidePolicy, HeteroPolicy,
-    HistidineState, NativeReceptorError, NativeReceptorOptions, TerminiPolicy,
+    prepare_mmcif_receptor, prepare_pdb_receptor, AltlocPolicy, DisulfidePolicy, FixedIonPolicy,
+    HeteroPolicy, HistidineState, NativeReceptorError, NativeReceptorOptions, TerminiPolicy,
 };
 use fd_chem::{load_prepared_molecule, HydrogenPolicy};
 use std::fmt::Write as _;
@@ -600,4 +600,743 @@ ATOM      6  CB  ALA A   1       1.950  -0.750   1.250  1.00 10.00           C
         Err(NativeReceptorError::Policy(_))
     ));
     assert_eq!(DisulfidePolicy::default(), DisulfidePolicy::DeclaredSsbond);
+}
+
+// ---- opt-in fixed divalent PDB ions (#214: Zn and Zn/Mg/Ca/Mn) --------------
+
+const ZN_MINI_PROTEIN: &str = "\
+ATOM      1  N   ALA A   1      -1.500   0.000   0.000  1.00 10.00           N
+ATOM      2  CA  ALA A   1       0.000   1.400   0.000  1.00 10.00           C
+ATOM      3  C   ALA A   1       1.500   0.000   0.000  1.00 10.00           C
+ATOM      4  O   ALA A   1       1.500  -1.200   0.000  1.00 10.00           O
+ATOM      5  CB  ALA A   1       0.000   2.900   0.000  1.00 10.00           C
+ATOM      6  N   SER A   2       2.830   0.000   0.000  1.00 10.00           N
+ATOM      7  CA  SER A   2       4.330   1.400   0.000  1.00 10.00           C
+ATOM      8  C   SER A   2       5.830   0.000   0.000  1.00 10.00           C
+ATOM      9  O   SER A   2       5.830  -1.200   0.000  1.00 10.00           O
+ATOM     10  CB  SER A   2       4.330   2.900   0.000  1.00 10.00           C
+ATOM     11  OG  SER A   2       4.330   4.300   0.000  1.00 10.00           O
+ATOM     12  OXT SER A   2       6.930   0.600   0.000  1.00 10.00           O
+TER
+";
+
+#[allow(clippy::too_many_arguments)]
+fn hetatm(
+    serial: u32,
+    name: &str,
+    altloc: char,
+    resname: &str,
+    chain: char,
+    seq: i32,
+    xyz: [f64; 3],
+    occ: f64,
+    element: &str,
+    charge: &str,
+) -> String {
+    format!(
+        "HETATM{serial:>5} {name:<4}{altloc}{resname:>3} {chain}{seq:>4}    {:>8.3}{:>8.3}{:>8.3}{occ:>6.2}{:>6.2}          {element:>2}{charge:>2}\n",
+        xyz[0], xyz[1], xyz[2], 20.0
+    )
+}
+
+fn good_divalent(serial: u32, code: &str, seq: i32, xyz: [f64; 3]) -> String {
+    hetatm(serial, code, ' ', code, 'A', seq, xyz, 1.0, code, "2+")
+}
+
+fn with_ions(body: &str) -> String {
+    format!("{ZN_MINI_PROTEIN}{body}END\n")
+}
+
+fn ion_options(fixed_ions: FixedIonPolicy) -> NativeReceptorOptions {
+    NativeReceptorOptions {
+        fixed_ions,
+        ..Default::default()
+    }
+}
+
+fn link_record(kind: &str, a: (&str, &str, char, i32), b: (&str, &str, char, i32)) -> String {
+    let mut line = vec![b' '; 78];
+    let mut put =
+        |at: usize, text: &str| line[at..at + text.len()].copy_from_slice(text.as_bytes());
+    put(0, kind);
+    for (base, (name, res, chain, seq)) in [(12, a), (42, b)] {
+        put(base, &format!("{name:<4}"));
+        put(base + 5, &format!("{res:>3}"));
+        put(base + 9, &chain.to_string());
+        put(base + 10, &format!("{seq:>4}"));
+    }
+    format!("{}\n", String::from_utf8(line).unwrap())
+}
+
+#[test]
+fn fixed_ion_policies_retain_explicit_divalent_sites_preserve_polymer_charges_and_close_ad4_and_ferrum(
+) {
+    let plain_pdb = format!("{ZN_MINI_PROTEIN}END\n");
+    let plain =
+        prepare_pdb_receptor(plain_pdb.as_bytes(), &NativeReceptorOptions::default()).unwrap();
+    let zn_body = good_divalent(13, "ZN", 101, [3.0, 6.0, 2.0]);
+    let mixed_body = [
+        good_divalent(13, "ZN", 101, [3.0, 6.0, 2.0]),
+        good_divalent(14, "MG", 102, [6.0, 6.0, 2.0]),
+        good_divalent(15, "CA", 103, [9.0, 6.0, 2.0]),
+        good_divalent(16, "MN", 104, [12.0, 6.0, 2.0]),
+    ]
+    .concat();
+
+    let lig_3ptb = load_prepared_molecule(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/pdb_complexes/3ptb/ligand.fdmol"),
+    )
+    .unwrap();
+    let rec_3ptb = load_prepared_molecule(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/pdb_complexes/3ptb/receptor.fdmol"),
+    )
+    .unwrap();
+    let mini_rec = load_prepared_molecule(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mini_receptor.fdmol"),
+    )
+    .unwrap();
+    // External metal-bearing fixtures and ordinary native receptors stay open to AD4.
+    fd_chem::ad4::validate_prepared_charge_domain(&rec_3ptb).unwrap();
+    fd_chem::ad4::validate_prepared_charge_domain(&mini_rec).unwrap();
+    fd_chem::ad4::validate_prepared_charge_domain(&plain.prepared).unwrap();
+
+    for (policy, token, body, expected) in [
+        (
+            FixedIonPolicy::ZincPdbHetatm,
+            "fixed-ions=zn-pdb-hetatm-v1",
+            zn_body.as_str(),
+            &[(
+                13_i64,
+                14_usize,
+                101,
+                "ZN",
+                fd_chem::Element::Zn,
+                "Zn",
+                [3.0, 6.0, 2.0],
+            )][..],
+        ),
+        (
+            FixedIonPolicy::DivalentPdbHetatm,
+            "fixed-ions=divalent-pdb-hetatm-v1",
+            mixed_body.as_str(),
+            &[
+                (
+                    13,
+                    14,
+                    101,
+                    "ZN",
+                    fd_chem::Element::Zn,
+                    "Zn",
+                    [3.0, 6.0, 2.0],
+                ),
+                (
+                    14,
+                    15,
+                    102,
+                    "MG",
+                    fd_chem::Element::Mg,
+                    "Mg",
+                    [6.0, 6.0, 2.0],
+                ),
+                (
+                    15,
+                    16,
+                    103,
+                    "CA",
+                    fd_chem::Element::Ca,
+                    "Ca",
+                    [9.0, 6.0, 2.0],
+                ),
+                (
+                    16,
+                    17,
+                    104,
+                    "MN",
+                    fd_chem::Element::Mn,
+                    "Mn",
+                    [12.0, 6.0, 2.0],
+                ),
+            ][..],
+        ),
+    ] {
+        let pdb = with_ions(body);
+        for profile in [NativeProfile::Vina, NativeProfile::Vinardo] {
+            let rec = prepare_pdb_receptor(
+                pdb.as_bytes(),
+                &NativeReceptorOptions {
+                    profile,
+                    ..ion_options(policy)
+                },
+            )
+            .unwrap();
+            let count = expected.len();
+            assert_eq!(rec.residue_count, 2);
+            assert_eq!(rec.prepared.atoms.len(), plain.prepared.atoms.len() + count);
+            assert_eq!(rec.prepared.bonds.len(), plain.prepared.bonds.len());
+            assert_eq!(rec.dropped_hetero_count, 0);
+            assert_eq!(rec.fixed_ions.len(), count);
+
+            for (k, &(serial, line, seq, code, element, ad_code, xyz)) in
+                expected.iter().enumerate()
+            {
+                let ion = &rec.fixed_ions[k];
+                let out_idx = plain.prepared.atoms.len() + k;
+                assert_eq!(
+                    (ion.source_serial, ion.source_line, ion.model),
+                    (serial, line, None)
+                );
+                assert_eq!(
+                    (ion.chain, ion.residue_seq, ion.insertion_code),
+                    ('A', seq, None)
+                );
+                assert_eq!(
+                    (ion.residue_name.as_str(), ion.atom_name.as_str()),
+                    (code, code)
+                );
+                assert_eq!((ion.element, ion.formal_charge), (element, 2));
+                assert_eq!(
+                    (
+                        ion.position_angstrom.x,
+                        ion.position_angstrom.y,
+                        ion.position_angstrom.z
+                    ),
+                    (xyz[0], xyz[1], xyz[2])
+                );
+                assert_eq!(ion.output_serial, out_idx + 1);
+
+                let atom = &rec.prepared.atoms[out_idx];
+                assert_eq!(atom.element, element);
+                assert_eq!(atom.raw.raw_ad_type, ad_code);
+                assert_eq!(atom.raw.serial as usize, ion.output_serial);
+                assert_eq!(atom.raw.partial_charge, 2.0);
+                assert_eq!(rec.xs_types[out_idx], Some(fd_chem::XsAtomType::MetD));
+                assert_eq!(atom.xs_type, Some(fd_chem::XsAtomType::MetD));
+                assert!(rec
+                    .pdbqt
+                    .lines()
+                    .any(|l| l.starts_with("HETATM") && l.contains(&format!(" {code} A {seq}"))));
+                assert!(rec
+                    .fdmol
+                    .contains(&format!("atom {} formal_charge=2", ion.output_serial)));
+            }
+
+            let charge_delta = (2 * count) as i32;
+            assert_eq!(
+                rec.charges.formal_total_e,
+                plain.charges.formal_total_e + charge_delta
+            );
+            assert!(
+                (rec.charges.partial_total_e
+                    - plain.charges.partial_total_e
+                    - f64::from(charge_delta))
+                .abs()
+                    < 1e-8
+            );
+            for (a, b) in rec.prepared.atoms.iter().zip(&plain.prepared.atoms) {
+                assert_eq!(a.raw.partial_charge, b.raw.partial_charge);
+            }
+            assert!(rec.pdbqt.contains(
+                "REMARK FerrumDock charge-domain native-gasteiger12-fixed-formal-ion-v1"
+            ));
+            assert!(rec.prepared.provenance.preparation_options.contains(token));
+        }
+
+        // Reload check: AD4 rejects both remark-marked and remark-stripped fixed-ion artifacts,
+        // and FerrumScore rejects fixed-ion receptors.
+        let rec = prepare_pdb_receptor(pdb.as_bytes(), &ion_options(policy)).unwrap();
+        assert!(fd_chem::ad4::validate_prepared_charge_domain(&rec.prepared).is_err());
+        let dir = std::env::temp_dir().join(format!(
+            "fd-ws29d-ions-{}-{:?}",
+            std::process::id(),
+            policy.policy_id().unwrap()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("receptor.pdbqt"), &rec.pdbqt).unwrap();
+        fs::write(dir.join("receptor.fdmol"), &rec.fdmol).unwrap();
+        let loaded = load_prepared_molecule(&dir.join("receptor.fdmol")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let mut stripped = loaded.clone();
+        stripped.remarks.retain(|r| !r.contains("charge-domain"));
+        let mut marker_only = loaded.clone();
+        marker_only.provenance.preparation_tool = "external".to_owned();
+        marker_only.provenance.preparation_options.clear();
+        assert!(fd_chem::ad4::validate_prepared_charge_domain(&loaded).is_err());
+        assert!(fd_chem::ad4::validate_prepared_charge_domain(&stripped).is_err());
+        assert!(fd_chem::ad4::validate_prepared_charge_domain(&marker_only).is_err());
+        assert!(fd_chem::ad4::PreparedAd4::new(&marker_only, &lig_3ptb).is_err());
+        assert!(fd_chem::ferrum::PreparedFerrum::new(&loaded, &lig_3ptb).is_err());
+
+        // Ion-free input under the opt-in produces byte-identical ordinary outputs without markers.
+        let free = prepare_pdb_receptor(plain_pdb.as_bytes(), &ion_options(policy)).unwrap();
+        assert!(free.fixed_ions.is_empty());
+        assert_eq!(free.pdbqt, plain.pdbqt);
+        assert_eq!(free.fdmol, plain.fdmol);
+        assert!(!free
+            .prepared
+            .provenance
+            .preparation_options
+            .contains("fixed-ions"));
+        fd_chem::ad4::validate_prepared_charge_domain(&free.prepared).unwrap();
+    }
+}
+
+#[test]
+fn fixed_ion_policies_fail_closed_on_chemistry_identity_link_and_policy_violations() {
+    let zn = good_divalent(13, "ZN", 101, [3.0, 6.0, 2.0]);
+    let zn_pdb = with_ions(&zn);
+
+    // Strict default rejects HETATM ions; DropSelected drops without retaining fixed ions.
+    assert!(prepare_pdb_receptor(zn_pdb.as_bytes(), &NativeReceptorOptions::default()).is_err());
+    let dropped = prepare_pdb_receptor(
+        zn_pdb.as_bytes(),
+        &NativeReceptorOptions {
+            hetero: HeteroPolicy::DropSelected,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (dropped.dropped_hetero_count, dropped.fixed_ions.len()),
+        (1, 0)
+    );
+
+    // Legacy zinc-only policy rejects Mg, Ca, and Mn (alone or mixed with Zn).
+    for (code, seq) in [("MG", 102), ("CA", 103), ("MN", 104)] {
+        let ion = good_divalent(14, code, seq, [6.0, 6.0, 2.0]);
+        for body in [ion.clone(), format!("{zn}{ion}")] {
+            let err = prepare_pdb_receptor(
+                with_ions(&body).as_bytes(),
+                &ion_options(FixedIonPolicy::ZincPdbHetatm),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, NativeReceptorError::Policy(_))
+                    && err
+                        .to_string()
+                        .contains(&format!("unsupported HETATM {code}")),
+                "{code}: {err}"
+            );
+        }
+    }
+
+    let mk = |name, alt, res, seq, occ, el, q| {
+        hetatm(13, name, alt, res, 'A', seq, [3., 6., 2.], occ, el, q)
+    };
+    let zn_link = link_record("LINK", ("ZN", "ZN", 'A', 101), ("OG", "SER", 'A', 2));
+    let mg_sltbrg = link_record("SLTBRG", ("MG", "MG", 'A', 102), ("OG", "SER", 'A', 2));
+    let clipped_mg = link_record("LINK", ("OG", "SER", 'A', 2), ("MG", "MG", 'A', 102));
+    let cases: Vec<(&str, FixedIonPolicy, String, &str)> = vec![
+        (
+            "zn blank element",
+            FixedIonPolicy::ZincPdbHetatm,
+            mk("ZN", ' ', "ZN", 101, 1.0, "", "2+"),
+            "element Zn",
+        ),
+        (
+            "zn wrong element",
+            FixedIonPolicy::ZincPdbHetatm,
+            mk("ZN", ' ', "ZN", 101, 1.0, "CU", "2+"),
+            "element Zn",
+        ),
+        (
+            "zn wrong residue",
+            FixedIonPolicy::ZincPdbHetatm,
+            mk("ZN", ' ', "HOH", 101, 1.0, "ZN", "2+"),
+            "both be ZN",
+        ),
+        (
+            "zn atom alias",
+            FixedIonPolicy::ZincPdbHetatm,
+            mk("ZN1", ' ', "ZN", 101, 1.0, "ZN", "2+"),
+            "both be ZN",
+        ),
+        (
+            "zn missing charge",
+            FixedIonPolicy::ZincPdbHetatm,
+            mk("ZN", ' ', "ZN", 101, 1.0, "ZN", ""),
+            "2+ formal charge",
+        ),
+        (
+            "zn charge 1+",
+            FixedIonPolicy::ZincPdbHetatm,
+            mk("ZN", ' ', "ZN", 101, 1.0, "ZN", "1+"),
+            "2+ formal charge",
+        ),
+        (
+            "zn charge 2-",
+            FixedIonPolicy::ZincPdbHetatm,
+            mk("ZN", ' ', "ZN", 101, 1.0, "ZN", "2-"),
+            "2+ formal charge",
+        ),
+        (
+            "zn partial occ",
+            FixedIonPolicy::ZincPdbHetatm,
+            mk("ZN", ' ', "ZN", 101, 0.5, "ZN", "2+"),
+            "occupancy",
+        ),
+        (
+            "zn altloc",
+            FixedIonPolicy::ZincPdbHetatm,
+            mk("ZN", 'A', "ZN", 101, 1.0, "ZN", "2+"),
+            "alternate locations",
+        ),
+        (
+            "zn polymer key collision",
+            FixedIonPolicy::ZincPdbHetatm,
+            mk("ZN", ' ', "ZN", 2, 1.0, "ZN", "2+"),
+            "shared with another",
+        ),
+        (
+            "duplicate zn key",
+            FixedIonPolicy::ZincPdbHetatm,
+            format!(
+                "{zn}{}",
+                hetatm(14, "ZN", ' ', "ZN", 'A', 101, [9., 6., 2.], 1.0, "ZN", "2+")
+            ),
+            "shared with another",
+        ),
+        (
+            "CONECT on zn",
+            FixedIonPolicy::ZincPdbHetatm,
+            format!("{zn}CONECT   13    3\n"),
+            "CONECT",
+        ),
+        (
+            "CONECT partner zn",
+            FixedIonPolicy::ZincPdbHetatm,
+            format!("{zn}CONECT    3   13\n"),
+            "CONECT",
+        ),
+        (
+            "LINK to zn",
+            FixedIonPolicy::ZincPdbHetatm,
+            format!("{zn_link}{zn}"),
+            "LINK/SLTBRG record involves",
+        ),
+        (
+            "LINK conflicting residue spelling",
+            FixedIonPolicy::ZincPdbHetatm,
+            format!(
+                "{}{zn}",
+                link_record("LINK", ("ZN", "HOH", 'A', 101), ("OG", "SER", 'A', 2))
+            ),
+            "LINK/SLTBRG record involves",
+        ),
+        (
+            "unreadable LINK",
+            FixedIonPolicy::ZincPdbHetatm,
+            format!("LINK   garbage\n{zn}"),
+            "LINK/SLTBRG",
+        ),
+        (
+            "mg missing charge",
+            FixedIonPolicy::DivalentPdbHetatm,
+            mk("MG", ' ', "MG", 102, 1.0, "MG", ""),
+            "2+ formal charge",
+        ),
+        (
+            "ca charge 3+",
+            FixedIonPolicy::DivalentPdbHetatm,
+            mk("CA", ' ', "CA", 103, 1.0, "CA", "3+"),
+            "2+ formal charge",
+        ),
+        (
+            "mn charge 2-",
+            FixedIonPolicy::DivalentPdbHetatm,
+            mk("MN", ' ', "MN", 104, 1.0, "MN", "2-"),
+            "2+ formal charge",
+        ),
+        (
+            "mg blank element",
+            FixedIonPolicy::DivalentPdbHetatm,
+            mk("MG", ' ', "MG", 102, 1.0, "", "2+"),
+            "element Mg",
+        ),
+        (
+            "ca element mismatch",
+            FixedIonPolicy::DivalentPdbHetatm,
+            mk("CA", ' ', "CA", 103, 1.0, "CU", "2+"),
+            "element Ca",
+        ),
+        (
+            "ca atom alias",
+            FixedIonPolicy::DivalentPdbHetatm,
+            mk("CA2", ' ', "CA", 103, 1.0, "CA", "2+"),
+            "both be CA",
+        ),
+        (
+            "mn residue mismatch",
+            FixedIonPolicy::DivalentPdbHetatm,
+            mk("MN", ' ', "HOH", 104, 1.0, "MN", "2+"),
+            "both be MN",
+        ),
+        (
+            "mg SLTBRG",
+            FixedIonPolicy::DivalentPdbHetatm,
+            format!("{mg_sltbrg}{}", good_divalent(13, "MG", 102, [3., 6., 2.])),
+            "LINK/SLTBRG record involves",
+        ),
+        (
+            "clipped LINK <56 cols",
+            FixedIonPolicy::DivalentPdbHetatm,
+            format!(
+                "{}\n{}",
+                &clipped_mg[..55],
+                good_divalent(13, "MG", 102, [3., 6., 2.])
+            ),
+            "not column-readable",
+        ),
+        (
+            "fe2+ stays closed",
+            FixedIonPolicy::DivalentPdbHetatm,
+            mk("FE", ' ', "FE", 105, 1.0, "FE", "2+"),
+            "unsupported HETATM FE",
+        ),
+        (
+            "fe3+ stays closed",
+            FixedIonPolicy::DivalentPdbHetatm,
+            mk("FE", ' ', "FE", 105, 1.0, "FE", "3+"),
+            "unsupported HETATM FE",
+        ),
+        (
+            "na+ stays closed",
+            FixedIonPolicy::DivalentPdbHetatm,
+            mk("NA", ' ', "NA", 106, 1.0, "NA", "1+"),
+            "unsupported HETATM NA",
+        ),
+        (
+            "k+ stays closed",
+            FixedIonPolicy::DivalentPdbHetatm,
+            mk("K", ' ', "K", 107, 1.0, "K", "1+"),
+            "unsupported HETATM K",
+        ),
+        (
+            "cl- stays closed",
+            FixedIonPolicy::DivalentPdbHetatm,
+            mk("CL", ' ', "CL", 108, 1.0, "CL", "1-"),
+            "unsupported HETATM CL",
+        ),
+        (
+            "unknown HETATM",
+            FixedIonPolicy::DivalentPdbHetatm,
+            mk("O", ' ', "SO4", 112, 1.0, "O", ""),
+            "unsupported HETATM SO4",
+        ),
+    ];
+    for (label, policy, body, expect) in cases {
+        let err = prepare_pdb_receptor(with_ions(&body).as_bytes(), &ion_options(policy))
+            .map(|_| ())
+            .expect_err(label);
+        assert!(
+            matches!(err, NativeReceptorError::Policy(_)) && err.to_string().contains(expect),
+            "{label}: {err}"
+        );
+    }
+
+    // Trimmed 57-col LINK still keys the ion; unrelated complete LINK and malformed LINK without ion candidate pass.
+    let zn_57 = format!("{}\n{zn}", &zn_link[..57]);
+    assert!(prepare_pdb_receptor(
+        with_ions(&zn_57).as_bytes(),
+        &ion_options(FixedIonPolicy::ZincPdbHetatm)
+    )
+    .is_err());
+    let unrelated = link_record("LINK", ("OG", "SER", 'A', 2), ("CB", "ALA", 'A', 1));
+    assert!(prepare_pdb_receptor(
+        with_ions(&format!("{}{zn}", unrelated.trim_end()))
+            .replace(&zn, &format!("\n{zn}"))
+            .as_bytes(),
+        &ion_options(FixedIonPolicy::ZincPdbHetatm)
+    )
+    .is_ok());
+    assert!(prepare_pdb_receptor(
+        format!("LINK   garbage\n{ZN_MINI_PROTEIN}END\n").as_bytes(),
+        &ion_options(FixedIonPolicy::ZincPdbHetatm)
+    )
+    .is_ok());
+
+    // ATOM-record ZN is not a HETATM ion site; selected altloc neither rescues an altloc ion
+    // nor hides an altloc-B unsupported HETATM in a selected chain.
+    let atom_zn = zn.replacen("HETATM", "ATOM  ", 1);
+    assert!(prepare_pdb_receptor(
+        with_ions(&atom_zn).as_bytes(),
+        &ion_options(FixedIonPolicy::ZincPdbHetatm)
+    )
+    .is_err());
+    let mut select_a = ion_options(FixedIonPolicy::DivalentPdbHetatm);
+    select_a.altloc = AltlocPolicy::Select('A');
+    assert!(prepare_pdb_receptor(
+        with_ions(&mk("MG", 'A', "MG", 102, 1.0, "MG", "2+")).as_bytes(),
+        &select_a
+    )
+    .is_err());
+    let fe_alt_b = hetatm(20, "FE", 'B', "FE", 'A', 205, [9., 6., 2.], 0.5, "FE", "2+");
+    let err = prepare_pdb_receptor(
+        with_ions(&format!(
+            "{}{fe_alt_b}",
+            good_divalent(13, "MG", 102, [3., 6., 2.])
+        ))
+        .as_bytes(),
+        &select_a,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("unsupported HETATM FE"), "{err}");
+
+    // Incompatible options (DropSelected, AD4, FerrumS0) and mmCIF fail closed for both policies.
+    let mmcif = "data_x\nloop_\n_atom_site.group_PDB\n_atom_site.id\n";
+    for policy in [
+        FixedIonPolicy::ZincPdbHetatm,
+        FixedIonPolicy::DivalentPdbHetatm,
+    ] {
+        for bad in [
+            NativeReceptorOptions {
+                hetero: HeteroPolicy::DropSelected,
+                ..ion_options(policy)
+            },
+            NativeReceptorOptions {
+                profile: NativeProfile::Ad4,
+                ..ion_options(policy)
+            },
+            NativeReceptorOptions {
+                profile: NativeProfile::FerrumS0,
+                ..ion_options(policy)
+            },
+        ] {
+            assert!(prepare_pdb_receptor(zn_pdb.as_bytes(), &bad).is_err());
+        }
+        let err = prepare_mmcif_receptor(mmcif.as_bytes(), &ion_options(policy)).unwrap_err();
+        assert!(err.to_string().contains("mmCIF"), "{err}");
+    }
+}
+
+#[test]
+fn fixed_ion_exact_pdbqt_colocation_guard_covers_ion_ion_and_ion_ordinary_without_altering_normal_geometry(
+) {
+    let raw_ion = |serial: u32, code: &str, seq: i32, xyz: [&str; 3]| -> String {
+        for axis in xyz {
+            assert_eq!(axis.len(), 8, "{axis:?}");
+        }
+        format!(
+            "HETATM{serial:>5} {code:<4} {code:>3} A{seq:>4}    {}{}{}  1.00 20.00          {code:>2}2+\n",
+            xyz[0], xyz[1], xyz[2]
+        )
+    };
+
+    let plain_pdb = format!("{ZN_MINI_PROTEIN}END\n");
+    let plain =
+        prepare_pdb_receptor(plain_pdb.as_bytes(), &NativeReceptorOptions::default()).unwrap();
+    let polar_h = plain
+        .prepared
+        .atoms
+        .iter()
+        .find(|a| a.element == fd_chem::Element::H)
+        .expect("retained polar H");
+    let [hx, hy, hz] = [
+        format!("{:>8.3}", polar_h.raw.position_angstrom.x),
+        format!("{:>8.3}", polar_h.raw.position_angstrom.y),
+        format!("{:>8.3}", polar_h.raw.position_angstrom.z),
+    ];
+
+    // Exact emitted 8.3 PDBQT co-location fails closed across ion-ion and ion-ordinary
+    // pairs, including sub-milli-angstrom rounding and signed zero (-0.000 vs 0.000).
+    let overlap_cases: Vec<(&str, FixedIonPolicy, String, &str)> = vec![
+        (
+            "ion-ion exact",
+            FixedIonPolicy::DivalentPdbHetatm,
+            format!(
+                "{}{}",
+                raw_ion(13, "ZN", 101, ["   3.000", "   6.000", "   2.000"]),
+                raw_ion(14, "MG", 102, ["   3.000", "   6.000", "   2.000"]),
+            ),
+            "(3.000, 6.000, 2.000)",
+        ),
+        (
+            "ion-ion sub-milli rounding",
+            FixedIonPolicy::ZincPdbHetatm,
+            format!(
+                "{}{}",
+                raw_ion(13, "ZN", 101, ["  3.0001", "   6.000", "   2.000"]),
+                raw_ion(14, "ZN", 102, ["  3.0004", "   6.000", "   2.000"]),
+            ),
+            "(3.000, 6.000, 2.000)",
+        ),
+        (
+            "ion-ion signed zero",
+            FixedIonPolicy::DivalentPdbHetatm,
+            format!(
+                "{}{}",
+                raw_ion(13, "ZN", 101, ["  -0.000", "   6.000", " -0.0004"]),
+                raw_ion(14, "MG", 102, ["   0.000", "   6.000", "  0.0004"]),
+            ),
+            "(0.000, 6.000, 0.000)",
+        ),
+        (
+            "ion-polymer heavy atom signed zero",
+            FixedIonPolicy::ZincPdbHetatm,
+            // ALA A 1 CA is at (0.000, 1.400, 0.000).
+            raw_ion(13, "ZN", 101, [" -0.0004", "  1.4002", "  -0.000"]),
+            "CA ALA A1",
+        ),
+        (
+            "ion-retained polar hydrogen",
+            FixedIonPolicy::DivalentPdbHetatm,
+            raw_ion(13, "CA", 103, [&hx, &hy, &hz]),
+            "shares exact 8.3 PDBQT coordinate",
+        ),
+    ];
+    for (label, policy, body, expect) in overlap_cases {
+        let err = prepare_pdb_receptor(with_ions(&body).as_bytes(), &ion_options(policy))
+            .map(|_| ())
+            .expect_err(label);
+        assert!(
+            matches!(&err, NativeReceptorError::Geometry(m) if m.contains(expect)),
+            "{label}: {err:?}"
+        );
+    }
+
+    // Distinct emitted 8.3 coordinates (even 0.001 A apart) stay admitted: no inferred
+    // coordination or real-distance tolerance is applied.
+    let near_valid = format!(
+        "{}{}{}{}",
+        raw_ion(13, "ZN", 101, ["   0.001", "   1.400", "   0.000"]),
+        raw_ion(14, "MG", 102, ["  -0.001", "   1.400", "   0.000"]),
+        raw_ion(15, "CA", 103, ["  3.0004", "   6.000", "   2.000"]),
+        raw_ion(16, "MN", 104, ["  3.0006", "   6.000", "   2.000"]),
+    );
+    let kept = prepare_pdb_receptor(
+        with_ions(&near_valid).as_bytes(),
+        &ion_options(FixedIonPolicy::DivalentPdbHetatm),
+    )
+    .unwrap();
+    assert_eq!(kept.fixed_ions.len(), 4);
+
+    // Ordinary polymer-polymer geometry policy stays unchanged both without ions and
+    // when a retained fixed ion sits at a distinct coordinate.
+    let dup_polymer_chain_b = "\
+ATOM     21  N   ALA B   1      -1.500   0.000   0.000  1.00 10.00           N
+ATOM     22  CA  ALA B   1       0.000   1.400   0.000  1.00 10.00           C
+ATOM     23  C   ALA B   1       1.500   0.000   0.000  1.00 10.00           C
+ATOM     24  O   ALA B   1       1.500  -1.200   0.000  1.00 10.00           O
+ATOM     25  CB  ALA B   1       0.000   2.900   0.000  1.00 10.00           C
+ATOM     26  OXT ALA B   1       2.400   0.700   0.000  1.00 10.00           O
+TER
+";
+    let ordinary_overlap = format!("{ZN_MINI_PROTEIN}{dup_polymer_chain_b}END\n");
+    assert!(prepare_pdb_receptor(
+        ordinary_overlap.as_bytes(),
+        &NativeReceptorOptions::default()
+    )
+    .is_ok());
+    let ordinary_overlap_with_ion = format!(
+        "{ZN_MINI_PROTEIN}{dup_polymer_chain_b}{}END\n",
+        good_divalent(27, "ZN", 101, [3.0, 6.0, 2.0])
+    );
+    let with_ion = prepare_pdb_receptor(
+        ordinary_overlap_with_ion.as_bytes(),
+        &ion_options(FixedIonPolicy::ZincPdbHetatm),
+    )
+    .unwrap();
+    assert_eq!(with_ion.fixed_ions.len(), 1);
 }

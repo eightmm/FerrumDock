@@ -3,9 +3,9 @@
 
 use super::templates::{build_residue_template, resolve_residue_name, Hybrid, ResidueTemplate};
 use super::{
-    AltlocPolicy, DisulfidePolicy, HeteroPolicy, InferredDisulfide, NativeReceptorError as Error,
-    NativeReceptorOptions, OmittedResidue, MAX_RECEPTOR_ATOMS, MAX_RECEPTOR_BYTES,
-    OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM,
+    AltlocPolicy, DisulfidePolicy, FixedIonPolicy, HeteroPolicy, InferredDisulfide,
+    NativeReceptorError as Error, NativeReceptorOptions, OmittedResidue, MAX_RECEPTOR_ATOMS,
+    MAX_RECEPTOR_BYTES, OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM,
 };
 use crate::gateway::{
     parse_mmcif_atom_sites, parse_pdb_raw_records, AtomRecordKind, PdbAtomRecord, PdbDialect,
@@ -32,6 +32,14 @@ impl std::fmt::Display for ResidueKey {
     }
 }
 
+/// Source record of a fixed ion; `None` for every polymer atom and hydrogen.
+#[derive(Clone, Debug)]
+pub(super) struct IonSource {
+    pub serial: i64,
+    pub line: usize,
+    pub model: Option<i64>,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ReceptorAtom {
     pub atom_name: String,
@@ -47,6 +55,7 @@ pub(super) struct ReceptorAtom {
     pub delocalized_nitrogen: bool,
     pub partial_charge_e: f64,
     pub is_cys_disulfide: bool,
+    pub ion_source: Option<IonSource>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -204,6 +213,8 @@ fn build_from_records(
 
     let mut dropped_hetero_count = 0usize;
     let mut polymer_records: Vec<&PdbAtomRecord> = Vec::new();
+    let mut ion_records: Vec<(&PdbAtomRecord, Element)> = Vec::new();
+    let mut ion_context: Option<FixedIonContext> = None;
     for rec in &records.atoms {
         if rec.info.model != target_model {
             continue;
@@ -211,6 +222,30 @@ fn build_from_records(
         if let Some(chains) = &selected_chains {
             if !chains.contains(&rec.info.chain) {
                 continue;
+            }
+        }
+        if rec.info.kind == AtomRecordKind::Hetatm {
+            if let Some(spec) = candidate_ion_spec(options.fixed_ions, rec) {
+                if ion_context.is_none() {
+                    ion_context = Some(FixedIonContext::build(
+                        records,
+                        target_model,
+                        options.fixed_ions,
+                    )?);
+                }
+                if let Some(ctx) = &ion_context {
+                    admit_fixed_ion(rec, spec, ctx)?;
+                }
+                ion_records.push((rec, spec.element));
+                continue;
+            }
+            // Altloc filtering must not hide a hetero record the opt-in rejects.
+            if options.fixed_ions != FixedIonPolicy::None && options.hetero == HeteroPolicy::Reject
+            {
+                return Err(Error::Policy(format!(
+                    "line {}: unsupported HETATM {} ({}{}) without --drop-hetero",
+                    rec.line, rec.info.residue_name, rec.info.chain, rec.info.residue_seq
+                )));
             }
         }
         if let Some(alt) = rec.info.altloc {
@@ -629,6 +664,7 @@ fn build_from_records(
                 delocalized_nitrogen: spec.delocalized_nitrogen,
                 partial_charge_e: f64::NAN,
                 is_cys_disulfide: canonical == "CYX",
+                ion_source: None,
             });
             atom_idx_map.insert(spec.name.to_owned(), idx);
         }
@@ -757,6 +793,7 @@ fn build_from_records(
                     delocalized_nitrogen: false,
                     partial_charge_e: f64::NAN,
                     is_cys_disulfide: false,
+                    ion_source: None,
                 });
                 bonds.push(Bond {
                     atom_a: parent_idx,
@@ -767,6 +804,36 @@ fn build_from_records(
                 });
             }
         }
+    }
+
+    // Fixed ions are appended after the polymer and stay bond-free: no bond,
+    // hydrogen or charge exchange is ever inferred for them.
+    for &(rec, element) in &ion_records {
+        if atoms.len() >= MAX_RECEPTOR_ATOMS {
+            return Err(Error::Limit(format!(
+                "receptor atom count exceeds {MAX_RECEPTOR_ATOMS}"
+            )));
+        }
+        atoms.push(ReceptorAtom {
+            atom_name: rec.info.name.clone(),
+            residue_name: rec.info.residue_name.clone(),
+            chain: rec.info.chain,
+            residue_seq: rec.info.residue_seq,
+            insertion_code: rec.info.insertion_code,
+            element,
+            position_angstrom: rec.position,
+            formal_charge: 2,
+            hybrid: Hybrid::Tetrahedral,
+            aromatic_donor: false,
+            delocalized_nitrogen: false,
+            partial_charge_e: f64::NAN,
+            is_cys_disulfide: false,
+            ion_source: Some(IonSource {
+                serial: rec.info.serial,
+                line: rec.line,
+                model: rec.info.model,
+            }),
+        });
     }
 
     let adj = build_adj(atoms.len(), &bonds);
@@ -806,6 +873,207 @@ fn incomplete_heavy_atoms(
         .filter(|spec| !records.iter().any(|r| r.info.name == spec.name))
         .map(|spec| spec.name.to_owned())
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DivalentIonSpec {
+    element: Element,
+    pdb_code: &'static str,
+    label: &'static str,
+}
+
+const ZN_SPEC: DivalentIonSpec = DivalentIonSpec {
+    element: Element::Zn,
+    pdb_code: "ZN",
+    label: "zinc",
+};
+
+const DIVALENT_SPECS: [DivalentIonSpec; 4] = [
+    ZN_SPEC,
+    DivalentIonSpec {
+        element: Element::Mg,
+        pdb_code: "MG",
+        label: "magnesium",
+    },
+    DivalentIonSpec {
+        element: Element::Ca,
+        pdb_code: "CA",
+        label: "calcium",
+    },
+    DivalentIonSpec {
+        element: Element::Mn,
+        pdb_code: "MN",
+        label: "manganese",
+    },
+];
+
+fn allowed_ion_specs(policy: FixedIonPolicy) -> &'static [DivalentIonSpec] {
+    match policy {
+        FixedIonPolicy::None => &[],
+        FixedIonPolicy::ZincPdbHetatm => std::slice::from_ref(&ZN_SPEC),
+        FixedIonPolicy::DivalentPdbHetatm => &DIVALENT_SPECS,
+    }
+}
+
+fn candidate_ion_spec(policy: FixedIonPolicy, rec: &PdbAtomRecord) -> Option<DivalentIonSpec> {
+    let specs = allowed_ion_specs(policy);
+    if specs.is_empty() {
+        return None;
+    }
+    if let Some(el) = rec.element.known() {
+        if let Some(&spec) = specs.iter().find(|s| s.element.symbol() == el) {
+            return Some(spec);
+        }
+    }
+    let res = rec.info.residue_name.trim();
+    if let Some(&spec) = specs.iter().find(|s| res.eq_ignore_ascii_case(s.pdb_code)) {
+        return Some(spec);
+    }
+    let name = rec.info.name.trim();
+    specs.iter().copied().find(|s| {
+        (rec.element.is_unknown() || s.pdb_code == "ZN") && name.eq_ignore_ascii_case(s.pdb_code)
+    })
+}
+
+type ResKey = (char, i32, Option<char>);
+
+/// Selected-model facts shared by every ion: built once per receptor.
+struct FixedIonContext {
+    residue_counts: std::collections::HashMap<ResKey, usize>,
+    conect_global: std::collections::HashSet<i64>,
+    conect_model: std::collections::HashSet<(Option<i64>, i64)>,
+    linked_keys: std::collections::HashSet<ResKey>,
+}
+
+impl FixedIonContext {
+    fn build(
+        records: &PdbRecords,
+        target_model: Option<i64>,
+        policy: FixedIonPolicy,
+    ) -> Result<Self, Error> {
+        let prefix = match policy {
+            FixedIonPolicy::ZincPdbHetatm => "fixed zinc",
+            _ => "fixed divalent ion",
+        };
+        let mut residue_counts = std::collections::HashMap::new();
+        for a in records
+            .atoms
+            .iter()
+            .filter(|a| a.info.model == target_model)
+        {
+            let key = (a.info.chain, a.info.residue_seq, a.info.insertion_code);
+            *residue_counts.entry(key).or_insert(0usize) += 1;
+        }
+        let mut conect_global = std::collections::HashSet::new();
+        let mut conect_model = std::collections::HashSet::new();
+        for c in &records.conect {
+            for s in std::iter::once(c.serial).chain(c.bonded.iter().copied()) {
+                match c.model {
+                    None => {
+                        conect_global.insert(s);
+                    }
+                    Some(_) => {
+                        conect_model.insert((c.model, s));
+                    }
+                }
+            }
+        }
+        let mut linked_keys = std::collections::HashSet::new();
+        for other in &records.other {
+            if !matches!(other.name.as_str(), "LINK" | "SLTBRG") {
+                continue;
+            }
+            // Both sequence-number fields must be present in the original
+            // bytes; only the optional trailing insertion code may be blank.
+            if other.text.len() < 56 {
+                return Err(Error::Policy(format!(
+                    "{prefix}: a LINK/SLTBRG record is not column-readable"
+                )));
+            }
+            let line = format!("{:<57}", other.text);
+            let field = |a: usize, b: usize| line.get(a..b).map(str::trim);
+            for (chain, seq, ic) in [(21, 22, 26), (51, 52, 56)] {
+                let (Some(ch), Some(sq)) = (field(chain, chain + 1), field(seq, seq + 4)) else {
+                    return Err(Error::Policy(format!(
+                        "{prefix}: a LINK/SLTBRG record is not column-readable"
+                    )));
+                };
+                let Ok(sq) = sq.parse::<i32>() else {
+                    return Err(Error::Policy(format!(
+                        "{prefix}: a LINK/SLTBRG record has an unreadable residue number"
+                    )));
+                };
+                let ic = field(ic, ic + 1).and_then(|t| t.chars().next());
+                linked_keys.insert((ch.chars().next().unwrap_or(' '), sq, ic));
+            }
+        }
+        Ok(Self {
+            residue_counts,
+            conect_global,
+            conect_model,
+            linked_keys,
+        })
+    }
+}
+
+/// Strict admission of one source `HETATM` as a fixed, bond-free divalent ion.
+/// Nothing is inferred: element, charge, occupancy and identity must be
+/// declared, and no `CONECT`/`LINK`/`SLTBRG` or residue key may involve it.
+/// A LINK/SLTBRG naming the ion's residue key under any spelling is ambiguous
+/// and rejected.
+fn admit_fixed_ion(
+    rec: &PdbAtomRecord,
+    spec: DivalentIonSpec,
+    ctx: &FixedIonContext,
+) -> Result<(), Error> {
+    let info = &rec.info;
+    let reject = |why: &str| {
+        Err(Error::Policy(format!(
+            "line {}: fixed {} HETATM {}{}{} rejected: {why}",
+            rec.line,
+            spec.label,
+            info.chain,
+            info.residue_seq,
+            info.insertion_code.unwrap_or(' ')
+        )))
+    };
+    let expected_symbol = spec.element.symbol();
+    if rec.element.known().map(String::as_str) != Some(expected_symbol) {
+        return reject(&format!(
+            "columns 77-78 must declare element {expected_symbol}"
+        ));
+    }
+    if info.residue_name.trim() != spec.pdb_code || info.name.trim() != spec.pdb_code {
+        return reject(&format!(
+            "residue and atom name must both be {}",
+            spec.pdb_code
+        ));
+    }
+    if rec.formal_charge.known() != Some(&2) {
+        return reject("columns 79-80 must declare an explicit 2+ formal charge");
+    }
+    if info.occupancy != Some(1.0) {
+        return reject("occupancy must be exactly 1.00");
+    }
+    if info.altloc.is_some() {
+        return reject("alternate locations are ambiguous");
+    }
+    if !rec.position.is_finite() {
+        return reject("non-finite coordinate");
+    }
+    let key = (info.chain, info.residue_seq, info.insertion_code);
+    if ctx.residue_counts.get(&key).copied() != Some(1) {
+        return reject("residue identifier is shared with another atom record");
+    }
+    if ctx.conect_global.contains(&info.serial)
+        || ctx.conect_model.contains(&(info.model, info.serial))
+    {
+        return reject("a CONECT record involves this atom");
+    }
+    if ctx.linked_keys.contains(&key) {
+        return reject("a LINK/SLTBRG record involves this residue key");
+    }
+    Ok(())
 }
 
 pub(super) fn build_adj(n: usize, bonds: &[Bond]) -> Vec<Vec<(usize, usize)>> {

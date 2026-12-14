@@ -451,10 +451,11 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-pub(super) const COMPLEX_HELP: &str = "ferrumdock prepare-complex-native (--pdb PATH | --mmcif PATH) [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] (--sdf PATH [--sdf-version v2000|v3000] [--2d] [--hydrogens keep|complete] | --smiles TEXT) [--seed N] [--scoring vina|vinardo|ad4] --out-dir DIR [--cache-dir DIR] [--overwrite] [--json]\n\
+pub(super) const COMPLEX_HELP: &str = "ferrumdock prepare-complex-native (--pdb PATH | --mmcif PATH) [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero | --allow-fixed-zinc | --allow-fixed-divalent-ions] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] (--sdf PATH [--sdf-version v2000|v3000] [--2d] [--hydrogens keep|complete] | --smiles TEXT) [--seed N] [--scoring vina|vinardo|ad4] --out-dir DIR [--cache-dir DIR] [--overwrite] [--json]\n\
      Prepare a receptor and a ligand natively in one step. Writes receptor.pdbqt, receptor.fdmol,\n\
      ligand.pdbqt, ligand.fdmol and complex-preparation.json (both reports) to --out-dir.\n\
      Both inputs are prepared and validated before any file is written, so a failure leaves no partial output.\n\
+     --allow-fixed-zinc / --allow-fixed-divalent-ions keep explicit source PDB Zn or Zn/Mg/Ca/Mn HETATM sites as fixed +2 ions (PDB, vina/vinardo only; see prepare-receptor-native).\n\
      --scoring applies to both molecules. --cache-dir reuses verified per-molecule preparations.\n";
 
 const COMPLEX_REPORT_NAME: &str = "complex-preparation.json";
@@ -463,11 +464,9 @@ pub(super) fn run_complex(args: &[String]) -> Result<(), CliError> {
     let mut valued = vec!["--out-dir", "--termini", "--scoring", "--cache-dir"];
     valued.extend(crate::native_receptor_prepare::RECEPTOR_VALUED);
     valued.extend(LIGAND_VALUED);
-    let opt = Options::parse(
-        args,
-        &valued,
-        &["--drop-hetero", "--2d", "--overwrite", "--json"],
-    )?;
+    let mut switches = Vec::from(crate::native_receptor_prepare::RECEPTOR_SWITCHES);
+    switches.extend(["--2d", "--overwrite", "--json"]);
+    let opt = Options::parse(args, &valued, &switches)?;
     let out_dir = PathBuf::from(
         opt.values
             .get("--out-dir")
