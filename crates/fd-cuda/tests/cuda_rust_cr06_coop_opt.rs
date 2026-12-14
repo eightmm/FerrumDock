@@ -4,11 +4,138 @@ use cr_support::{assert_pose_energy, cpu_grid_for, load_complex, to_core_pose};
 use fd_core::{UnitQuaternion, Vec3};
 use fd_cuda::{
     probe_cuda_devices, CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession,
-    GpuLocalOptWorkspace, GridKernelMapping, LocalOptOptions, LocalOptPoseF32, LocalOptTermination,
-    LocalOptVariantParams,
+    GpuLocalOptWorkspace, GridKernelMapping, LocalOptOptions, LocalOptPoseF32, LocalOptPoseResult,
+    LocalOptTermination, LocalOptVariantParams,
 };
 use fd_optim::rmsd::direct_rmsd;
 use fd_scoring::{GridEvalScratch, MolecularSystem, PreparedGridEvaluator};
+use std::fmt::Write;
+
+const MAX_MISMATCH_DIAGNOSTIC_POSES: usize = 16;
+
+struct MismatchDiagnosticInput<'a> {
+    complex_name: &'a str,
+    variant: CudaLocalOptimizerVariant,
+    mean_thread: f64,
+    mean_warp: f64,
+    thread_results: &'a [LocalOptPoseResult],
+    warp_results: &'a [LocalOptPoseResult],
+    pose_rmsds: &'a [f64],
+    cpu_oracle_passed: bool,
+}
+
+struct PoseMismatchRow {
+    pose_idx: usize,
+    thread_energy: f64,
+    warp_energy: f64,
+    energy_delta: f64,
+    abs_energy_delta: f64,
+    rmsd_angstrom: f64,
+    thread_evaluations: u32,
+    warp_evaluations: u32,
+    thread_iterations: u32,
+    warp_iterations: u32,
+    thread_termination: LocalOptTermination,
+    warp_termination: LocalOptTermination,
+}
+
+fn format_mean_energy_mismatch_diagnostic(input: MismatchDiagnosticInput<'_>) -> String {
+    let batch = input.thread_results.len();
+    assert_eq!(input.warp_results.len(), batch);
+    assert_eq!(input.pose_rmsds.len(), batch);
+
+    let mut rows: Vec<PoseMismatchRow> = (0..batch)
+        .map(|pose_idx| {
+            let t = &input.thread_results[pose_idx];
+            let w = &input.warp_results[pose_idx];
+            let thread_energy = f64::from(t.total_energy);
+            let warp_energy = f64::from(w.total_energy);
+            let energy_delta = warp_energy - thread_energy;
+            PoseMismatchRow {
+                pose_idx,
+                thread_energy,
+                warp_energy,
+                energy_delta,
+                abs_energy_delta: energy_delta.abs(),
+                rmsd_angstrom: input.pose_rmsds[pose_idx],
+                thread_evaluations: t.evaluations,
+                warp_evaluations: w.evaluations,
+                thread_iterations: t.iterations,
+                warp_iterations: w.iterations,
+                thread_termination: t.termination,
+                warp_termination: w.termination,
+            }
+        })
+        .collect();
+
+    rows.sort_by(|a, b| {
+        b.abs_energy_delta
+            .total_cmp(&a.abs_energy_delta)
+            .then_with(|| b.rmsd_angstrom.total_cmp(&a.rmsd_angstrom))
+            .then_with(|| a.pose_idx.cmp(&b.pose_idx))
+    });
+
+    let max_abs_de = rows.first().map_or(0.0, |r| r.abs_energy_delta);
+    let max_rmsd = rows
+        .iter()
+        .map(|r| r.rmsd_angstrom)
+        .max_by(f64::total_cmp)
+        .unwrap_or(0.0);
+    let shown = rows.len().min(MAX_MISMATCH_DIAGNOSTIC_POSES);
+    let mean_delta = input.mean_warp - input.mean_thread;
+    let abs_mean_gap = (input.mean_thread - input.mean_warp).abs();
+    let oracle_status = if input.cpu_oracle_passed {
+        "passed (all thread and warp returned poses matched CPU FP64 <=1e-2 kcal/mol)"
+    } else {
+        "not-verified"
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}/{:?} batch={batch} mean energy mismatch: thread={} vs warp={}",
+        input.complex_name, input.variant, input.mean_thread, input.mean_warp
+    );
+    let _ = writeln!(
+        out,
+        "  aggregate: delta_mean(warp-thread)={mean_delta:+.7} abs_mean_gap={abs_mean_gap:.7} max|delta_e|={max_abs_de:.7} max_rmsd={max_rmsd:.6}A cpu_fp64_endpoint_oracle={oracle_status}"
+    );
+    let _ = writeln!(
+        out,
+        "  per_pose (showing {shown}/{batch}, ordered by |delta_e| desc, rmsd desc, pose asc):"
+    );
+    for row in &rows[..shown] {
+        let _ = writeln!(
+            out,
+            "    pose={} thread_e={:.7} warp_e={:.7} delta_e={:+.7} rmsd={:.6}A thread_evals={} warp_evals={} thread_iters={} warp_iters={} thread_term={} warp_term={}",
+            row.pose_idx,
+            row.thread_energy,
+            row.warp_energy,
+            row.energy_delta,
+            row.rmsd_angstrom,
+            row.thread_evaluations,
+            row.warp_evaluations,
+            row.thread_iterations,
+            row.warp_iterations,
+            row.thread_termination,
+            row.warp_termination,
+        );
+    }
+    if batch > shown {
+        let omitted = batch - shown;
+        let omitted_max_abs_de = rows[shown].abs_energy_delta;
+        let omitted_max_rmsd = rows[shown..]
+            .iter()
+            .map(|r| r.rmsd_angstrom)
+            .max_by(f64::total_cmp)
+            .unwrap_or(0.0);
+        let _ = writeln!(
+            out,
+            "    ... omitted {omitted} lower-|delta_e| poses (omitted_max|delta_e|={omitted_max_abs_de:.7} omitted_max_rmsd={omitted_max_rmsd:.6}A)"
+        );
+    }
+    out.trim_end().to_owned()
+}
 
 fn heavy_atom_rmsd(system: &MolecularSystem, a: &LocalOptPoseF32, b: &LocalOptPoseF32) -> f64 {
     let heavy_coords = |pose| {
@@ -287,8 +414,25 @@ fn live_cuda_cooperative_local_opt_matches_cpu_and_thread() {
                 mean_rw /= batch as f64;
                 assert!(
                     mean_rw <= mean_rt + 0.1 && (mean_rt - mean_rw).abs() < 0.2,
-                    "{}/{variant:?} batch={batch} mean energy mismatch: thread={mean_rt} vs warp={mean_rw}",
-                    fx.name
+                    "{}",
+                    {
+                        let pose_rmsds: Vec<f64> = rt
+                            .results
+                            .iter()
+                            .zip(&rw.results)
+                            .map(|(a, b)| heavy_atom_rmsd(&system, &a.pose, &b.pose))
+                            .collect();
+                        format_mean_energy_mismatch_diagnostic(MismatchDiagnosticInput {
+                            complex_name: fx.name,
+                            variant,
+                            mean_thread: mean_rt,
+                            mean_warp: mean_rw,
+                            thread_results: &rt.results,
+                            warp_results: &rw.results,
+                            pose_rmsds: &pose_rmsds,
+                            cpu_oracle_passed: true,
+                        })
+                    }
                 );
 
                 let med_rt = median(rt_ms);
@@ -311,4 +455,150 @@ fn live_cuda_cooperative_local_opt_matches_cpu_and_thread() {
             }
         }
     }
+}
+
+#[test]
+fn aggregate_mismatch_diagnostic_preserves_header_bounds_and_deterministic_order() {
+    let synthetic_result =
+        |total_energy: f32, evaluations: u32, iterations: u32, termination: LocalOptTermination| {
+            LocalOptPoseResult {
+                pose: LocalOptPoseF32 {
+                    translation: [0.0, 0.0, 0.0],
+                    orientation: [1.0, 0.0, 0.0, 0.0],
+                    torsions: vec![0.0; 2],
+                },
+                inter_energy: total_energy,
+                intra_energy: 0.0,
+                box_penalty: 0.0,
+                total_energy,
+                gradient_norm: 1e-5,
+                max_box_violation: 0.0,
+                iterations,
+                evaluations,
+                line_search_steps: iterations,
+                termination,
+            }
+        };
+
+    let batch = 20usize;
+    let mut thread_results =
+        vec![synthetic_result(-16.0, 90, 30, LocalOptTermination::GradientConverged); batch];
+    let mut warp_results = thread_results.clone();
+    let mut pose_rmsds = vec![0.0_f64; batch];
+
+    // Primary sort: largest |delta_e|.
+    thread_results[11] =
+        synthetic_result(-16.014_292, 142, 41, LocalOptTermination::LineSearchFailed);
+    warp_results[11] =
+        synthetic_result(-19.751_31, 168, 49, LocalOptTermination::GradientConverged);
+    pose_rmsds[11] = 2.415;
+
+    // Secondary sort on equal |delta_e| = 0.5: higher receptor-frame RMSD first (pose 17 before 4).
+    thread_results[4] = synthetic_result(-15.5, 100, 34, LocalOptTermination::GradientConverged);
+    warp_results[4] = synthetic_result(-16.0, 104, 35, LocalOptTermination::GradientConverged);
+    pose_rmsds[4] = 0.25;
+
+    thread_results[17] = synthetic_result(-15.5, 110, 36, LocalOptTermination::GradientConverged);
+    warp_results[17] = synthetic_result(-15.0, 95, 31, LocalOptTermination::LineSearchFailed);
+    pose_rmsds[17] = 0.85;
+
+    // Tertiary sort on equal (|delta_e| = 0.125, rmsd = 0.1): ascending stable pose index (2 before 9).
+    thread_results[9] = synthetic_result(-16.0, 150, 150, LocalOptTermination::MaximumIterations);
+    warp_results[9] = synthetic_result(-16.125, 2000, 140, LocalOptTermination::MaximumEvaluations);
+    pose_rmsds[9] = 0.1;
+
+    thread_results[2] = synthetic_result(-16.0, 150, 150, LocalOptTermination::MaximumIterations);
+    warp_results[2] = synthetic_result(-15.875, 2000, 140, LocalOptTermination::MaximumEvaluations);
+    pose_rmsds[2] = 0.1;
+
+    let mean_thread = thread_results
+        .iter()
+        .map(|r| f64::from(r.total_energy))
+        .sum::<f64>()
+        / batch as f64;
+    let mean_warp = warp_results
+        .iter()
+        .map(|r| f64::from(r.total_energy))
+        .sum::<f64>()
+        / batch as f64;
+
+    let rendered = format_mean_energy_mismatch_diagnostic(MismatchDiagnosticInput {
+        complex_name: "1hsg",
+        variant: CudaLocalOptimizerVariant::Opt00Bfgs,
+        mean_thread,
+        mean_warp,
+        thread_results: &thread_results,
+        warp_results: &warp_results,
+        pose_rmsds: &pose_rmsds,
+        cpu_oracle_passed: true,
+    });
+    let rendered_repeat = format_mean_energy_mismatch_diagnostic(MismatchDiagnosticInput {
+        complex_name: "1hsg",
+        variant: CudaLocalOptimizerVariant::Opt00Bfgs,
+        mean_thread,
+        mean_warp,
+        thread_results: &thread_results,
+        warp_results: &warp_results,
+        pose_rmsds: &pose_rmsds,
+        cpu_oracle_passed: true,
+    });
+    assert_eq!(rendered, rendered_repeat);
+
+    let lines: Vec<&str> = rendered.lines().collect();
+    assert_eq!(
+        lines[0],
+        format!("1hsg/Opt00Bfgs batch=20 mean energy mismatch: thread={mean_thread} vs warp={mean_warp}")
+    );
+    assert!(lines[1].contains(
+        "cpu_fp64_endpoint_oracle=passed (all thread and warp returned poses matched CPU FP64 <=1e-2 kcal/mol)"
+    ));
+    assert_eq!(
+        lines[2],
+        "  per_pose (showing 16/20, ordered by |delta_e| desc, rmsd desc, pose asc):"
+    );
+
+    let pose_lines: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with("    pose="))
+        .collect();
+    assert_eq!(pose_lines.len(), MAX_MISMATCH_DIAGNOSTIC_POSES);
+
+    let ordered_indices: Vec<usize> = pose_lines
+        .iter()
+        .map(|line| {
+            line.split_whitespace()
+                .next()
+                .and_then(|tok| tok.strip_prefix("pose="))
+                .expect("pose token")
+                .parse()
+                .expect("pose index")
+        })
+        .collect();
+    assert_eq!(
+        ordered_indices,
+        vec![11, 17, 4, 2, 9, 0, 1, 3, 5, 6, 7, 8, 10, 12, 13, 14]
+    );
+    assert_eq!(
+        pose_lines[0],
+        "    pose=11 thread_e=-16.0142918 warp_e=-19.7513103 delta_e=-3.7370186 rmsd=2.415000A thread_evals=142 warp_evals=168 thread_iters=41 warp_iters=49 thread_term=line-search-failed warp_term=gradient-converged"
+    );
+    assert_eq!(
+        *lines.last().expect("footer"),
+        "    ... omitted 4 lower-|delta_e| poses (omitted_max|delta_e|=0.0000000 omitted_max_rmsd=0.000000A)"
+    );
+
+    // A 16-pose batch emits every pose with no omitted-tail footer.
+    let batch16 = format_mean_energy_mismatch_diagnostic(MismatchDiagnosticInput {
+        complex_name: "1hsg",
+        variant: CudaLocalOptimizerVariant::Opt00Bfgs,
+        mean_thread: -16.0,
+        mean_warp: -16.25,
+        thread_results: &thread_results[..16],
+        warp_results: &warp_results[..16],
+        pose_rmsds: &pose_rmsds[..16],
+        cpu_oracle_passed: true,
+    });
+    assert!(batch16.contains("showing 16/16"));
+    assert!(!batch16.contains("omitted"));
 }
