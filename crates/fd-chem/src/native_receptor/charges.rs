@@ -88,6 +88,15 @@ pub(super) fn assign_charges_and_types(
                 q[a] = 0.5;
                 q[b] = 0.5;
             }
+            ResonanceTarget::Sulfate(a, b, c, d) => {
+                // The -2 formal charge is delocalized evenly over the four O
+                // (-0.5 each, CCD O3/O4 carry the formal -1 only for the
+                // graph); S starts at 0, so the seed sums to -2.
+                for o in [a, b, c, d] {
+                    q[o] = -0.5;
+                    delocalized_oxy[o] = true;
+                }
+            }
         }
     }
 

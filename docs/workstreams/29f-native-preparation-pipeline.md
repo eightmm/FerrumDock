@@ -129,3 +129,8 @@ The PB2 helper (`benchmarks/posebusters_v2/prepare_posebusters_v2.py`) exposes
 native-only opt-ins in one `prepare-complex-native` pass. Each adds a policy
 name segment and a per-row `native_preparation_receipt` read from the CLI's own
 report; a binary without the switch fails the run in the preflight.
+
+Fixed standalone sulfate retention for Vina/Vinardo is a library-only
+experimental API specified in
+[29d D09](29d-native-receptor-preparation.md#d09-opt-in-retention-of-a-standalone-sulfate-dianion-library-api-experimental);
+the CLI and receipts do not expose it, and AD4/FerrumScore refuse its artifacts.
