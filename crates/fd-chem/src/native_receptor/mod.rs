@@ -2,6 +2,7 @@
 //! Gasteiger-Marsili partial charges (zero external AmberTools/Meeko data).
 
 mod charges;
+pub mod cleanup;
 pub mod export;
 pub mod geometry;
 mod source;
