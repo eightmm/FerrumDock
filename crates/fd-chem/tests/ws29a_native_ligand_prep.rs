@@ -3,8 +3,10 @@ use fd_chem::gateway::{
     NativeLigandRejection, SdfVersion, ValidatedChemicalState,
 };
 use fd_chem::native_ligand::{
-    prepare_sdf_ligand, HydrogenAddition, NativeAtomId, NativeLigandError, NativeLigandOptions,
-    NativeLigandPreparation, NativeProfile, PartialChargeModel, MAX_SDF_BYTES, MAX_SOURCE_ATOMS,
+    prepare_sdf_ligand, prepare_sdf_ligand_with_stereo_policy, HydrogenAddition, NativeAtomId,
+    NativeLigandError, NativeLigandOptions, NativeLigandPreparation, NativeProfile,
+    NativeStereoPolicy, PartialChargeModel, MAX_SDF_BYTES, MAX_SOURCE_ATOMS, STEREO_COORDINATES,
+    STEREO_POLICY_OBSERVED_CARBON, STEREO_POLICY_STRICT,
 };
 use fd_chem::stereo::{BondStereo, ChiralParity};
 use fd_chem::{
@@ -1221,4 +1223,1254 @@ fn nested_acyclic_torsions_keep_rigid_bonds_and_exclude_exact_graph_distances() 
             1e-12,
         );
     }
+}
+
+/// Rewrite the V2000 stereo column (bond-block field 4) of one bond line.
+fn v2000_with_bond_stereo(text: &str, bond: usize, code: u8) -> String {
+    let count: usize = text.lines().nth(3).unwrap()[..3].trim().parse().unwrap();
+    let first_bond = 4 + count;
+    text.lines()
+        .enumerate()
+        .map(|(i, line)| {
+            if i == first_bond + bond {
+                format!("{}{code:3}{}", &line[..9], &line[12..])
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+#[test]
+fn perceived_3d_sdf_accepts_wedges_but_never_undefined_bond_stereo() {
+    let (atoms, bonds) = tetrahedron();
+    let plain = v2000(&atoms, &bonds, true);
+    let prepare_v2000 = |text: &str| {
+        prepare_sdf_ligand(
+            text.as_bytes(),
+            SdfVersion::V2000,
+            options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+        )
+    };
+    let reference = prepare_v2000(&plain).unwrap();
+    for code in [1, 6] {
+        let wedged = prepare_v2000(&v2000_with_bond_stereo(&plain, 0, code)).unwrap();
+        // Parity comes from the 3D coordinates and the atom-block parity.
+        assert_eq!(
+            wedged.stereo().tetrahedral_centers,
+            reference.stereo().tetrahedral_centers
+        );
+        assert_eq!(
+            wedged.stereo().tetrahedral_centers[0].parity,
+            ChiralParity::Ccw
+        );
+    }
+    for code in [3, 4] {
+        let error = prepare_v2000(&v2000_with_bond_stereo(&plain, 0, code)).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("BondStereo"),
+            "code {code}: {error:?}"
+        );
+    }
+    // The strict explicit gateway still refuses wedges.
+    assert!(ValidatedChemicalState::from_sdf(
+        v2000_with_bond_stereo(&plain, 0, 1).as_bytes(),
+        SdfVersion::V2000,
+        0
+    )
+    .is_err());
+}
+
+fn methyl_phosphate() -> ([Atom<'static>; 6], [Connection; 5]) {
+    (
+        [
+            atom("C", 0., 0., 0.),
+            atom("O", 1.43, 0., 0.),
+            atom("P", 2.2, 1.2, 0.),
+            atom("O", 3.4, 1.2, 0.6),
+            atom("O", 1.7, 2.3, 1.2),
+            atom("O", 1.7, 2.3, -1.2),
+        ],
+        [(1, 2, 1), (2, 3, 1), (3, 4, 2), (3, 5, 1), (3, 6, 1)],
+    )
+}
+
+#[test]
+fn phosphate_and_phosphine_are_admitted_with_approximate_charges() {
+    let (atoms, bonds) = methyl_phosphate();
+    for profile in [
+        NativeProfile::Vina,
+        NativeProfile::Vinardo,
+        NativeProfile::Ad4,
+    ] {
+        let prep = prepare(&v3000(&atoms, &bonds, false), profile);
+        // Gasteiger parameters for P were not compared with RDKit.
+        assert_eq!(prep.charges().model, PartialChargeModel::ApproximateSigmaV1);
+        let p = prep
+            .prepared()
+            .atoms()
+            .iter()
+            .position(|a| a.id == NativeAtomId::Source(AtomId(3)))
+            .unwrap();
+        // Two P-OH hydrogens are generated; the P is sp3 and the
+        // charge model stays approximate.
+        assert_eq!(prep.hydrogens().len(), 5);
+        match profile {
+            NativeProfile::Ad4 => {
+                assert_eq!(prep.prepared().ad4_atom_type(p), Some(Ad4AtomType::P));
+                assert!(prep.prepared().ad4_sites().is_none());
+            }
+            _ => assert_eq!(
+                prep.prepared().xs_types().unwrap().1[p],
+                Some(XsAtomType::PP)
+            ),
+        }
+    }
+    // Trivalent phosphine: trimethylphosphine.
+    let phosphine = [
+        atom("P", 0., 0., 0.),
+        atom("C", 1.4, 1.0, 0.8),
+        atom("C", -1.4, 1.0, 0.8),
+        atom("C", 0., -1.6, 0.8),
+    ];
+    let prep = prepare(
+        &v3000(&phosphine, &[(1, 2, 1), (1, 3, 1), (1, 4, 1)], false),
+        NativeProfile::Vina,
+    );
+    assert_eq!(prep.charges().model, PartialChargeModel::ApproximateSigmaV1);
+    // Pentavalent phosphorus needs a P=X bond: four single bonds are rejected.
+    let mut four = phosphine.to_vec();
+    four.push(atom("C", 0., 0., -1.8));
+    let rejected = prepare_sdf_ligand(
+        v3000(&four, &[(1, 2, 1), (1, 3, 1), (1, 4, 1), (1, 5, 1)], false).as_bytes(),
+        SdfVersion::V3000,
+        options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+    );
+    assert!(rejected.is_err());
+}
+
+/// Explicit-H, parity-zero neutral methyl phosphate with P first, so no
+/// missing-H or unrelated rejection precedes the phosphorus decision.
+fn explicit_h_methyl_phosphate() -> (Vec<Atom<'static>>, Vec<Connection>) {
+    (
+        vec![
+            atom("P", 0., 0., 0.),
+            atom("O", 0.854, 0.854, 0.854),
+            atom("O", 0.912, -0.912, -0.912),
+            atom("O", -0.912, 0.912, -0.912),
+            atom("O", -0.912, -0.912, 0.912),
+            atom("C", -2.342, -0.912, 0.912),
+            atom("H", 0.912, -1.882, -0.912),
+            atom("H", -0.912, 0.912, -1.882),
+            atom("H", -2.705, 0.116, 0.912),
+            atom("H", -2.705, -1.425, 1.801),
+            atom("H", -2.705, -1.425, 0.023),
+        ],
+        vec![
+            (1, 2, 2),
+            (1, 3, 1),
+            (1, 4, 1),
+            (1, 5, 1),
+            (5, 6, 1),
+            (3, 7, 1),
+            (4, 8, 1),
+            (6, 9, 1),
+            (6, 10, 1),
+            (6, 11, 1),
+        ],
+    )
+}
+
+/// Explicit-H, parity-zero methylphosphine: trivalent P first.
+fn explicit_h_methylphosphine() -> (Vec<Atom<'static>>, Vec<Connection>) {
+    (
+        vec![
+            atom("P", 0., 0., 0.),
+            atom("C", 1.85, 0., 0.),
+            atom("H", -0.17, 1.41, 0.),
+            atom("H", -0.17, -0.70, 1.22),
+            atom("H", 2.213, 1.028, 0.),
+            atom("H", 2.213, -0.513, 0.889),
+            atom("H", 2.213, -0.513, -0.889),
+        ],
+        vec![
+            (1, 2, 1),
+            (1, 3, 1),
+            (1, 4, 1),
+            (2, 5, 1),
+            (2, 6, 1),
+            (2, 7, 1),
+        ],
+    )
+}
+
+#[test]
+fn public_validated_state_refuses_phosphorus_but_3d_preparation_admits_it() {
+    for (name, (atoms, bonds)) in [
+        ("oxophosphate", explicit_h_methyl_phosphate()),
+        ("phosphine", explicit_h_methylphosphine()),
+    ] {
+        for version in [SdfVersion::V2000, SdfVersion::V3000] {
+            let text = match version {
+                SdfVersion::V2000 => v2000(&atoms, &bonds, false),
+                SdfVersion::V3000 => v3000(&atoms, &bonds, false),
+            };
+            let document = match version {
+                SdfVersion::V2000 => fd_chem::gateway::parse_sdf_v2000(text.as_bytes()),
+                SdfVersion::V3000 => fd_chem::gateway::parse_sdf_v3000(text.as_bytes()),
+            }
+            .unwrap();
+            let record = document.single().unwrap();
+            assert!(!record.chiral_flag);
+            assert_eq!(record.atoms[0].symbol, "P");
+            assert_eq!(record.atoms[0].stereo_parity, 0);
+            assert_eq!(record.atoms[0].formal_charge, 0);
+            // Public source admission has no phosphorus stereo model.
+            let public = ValidatedChemicalState::from_sdf(text.as_bytes(), version, 1);
+            assert!(
+                public.is_err(),
+                "public {name} {version:?} unexpectedly accepted the complete parity-zero P fixture"
+            );
+            assert!(
+                matches!(
+                    public,
+                    Err(AdmissionError::Rejected {
+                        reason: NativeLigandRejection::UnsupportedElement { atom: AtomId(1), ref symbol },
+                        ..
+                    }) if symbol == "P"
+                ),
+                "public {name} {version:?} must reject phosphorus: {public:?}"
+            );
+            // The same bytes pass only through the separate 3D preparation route.
+            let prep = prepare_sdf_ligand(
+                text.as_bytes(),
+                version,
+                options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+            )
+            .unwrap_or_else(|e| panic!("3D {name} {version:?}: {e:?}"));
+            exact_source_coords(&prep);
+            assert_eq!(prep.source().atoms.len(), atoms.len());
+            assert!(prep
+                .hydrogens()
+                .iter()
+                .all(|h| matches!(h.atom, NativeAtomId::Source(_))));
+            assert_eq!(prep.charges().model, PartialChargeModel::ApproximateSigmaV1);
+            let p = prep
+                .prepared()
+                .atoms()
+                .iter()
+                .position(|a| a.id == NativeAtomId::Source(AtomId(1)))
+                .unwrap();
+            assert_eq!(
+                prep.prepared().xs_types().unwrap().1[p],
+                Some(XsAtomType::PP)
+            );
+        }
+    }
+}
+
+fn oxime(oxygen_y: f64) -> String {
+    let atoms = [
+        atom("C", -0.7, 1.2, 0.),
+        atom("C", 0., 0., 0.),
+        atom("N", 1.28, 0., 0.),
+        atom("O", 1.98, oxygen_y, 0.),
+        atom("H", 2.9, 1.0, 0.),
+    ];
+    v3000(&atoms, &[(1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 1)], false)
+}
+
+#[test]
+fn acyclic_imine_stereo_is_perceived_from_3d_and_fails_closed_when_ambiguous() {
+    let stereo = |text: &str| {
+        prepare_sdf_ligand(
+            text.as_bytes(),
+            SdfVersion::V3000,
+            options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+        )
+    };
+    let z = stereo(&oxime(1.1)).unwrap();
+    assert_eq!(z.stereo().double_bonds[0].stereo, BondStereo::Z);
+    assert_eq!(z.stereo().double_bonds[0].ref_a, Some(0));
+    assert_eq!(z.stereo().double_bonds[0].ref_b, Some(3));
+    let e = stereo(&oxime(-1.1)).unwrap();
+    assert_eq!(e.stereo().double_bonds[0].stereo, BondStereo::E);
+    // Collinear N substituent: no cis/trans can be read from the geometry.
+    assert!(stereo(&oxime(0.0)).is_err());
+    // Equivalent carbon substituents carry no stereo.
+    let acetone_oxime = v3000(
+        &[
+            atom("C", -0.7, 1.2, 0.),
+            atom("C", 0., 0., 0.),
+            atom("C", -0.7, -1.2, 0.),
+            atom("N", 1.28, 0., 0.),
+            atom("O", 1.98, 1.1, 0.),
+            atom("H", 2.9, 1.0, 0.),
+        ],
+        &[(1, 2, 1), (2, 3, 1), (2, 4, 2), (4, 5, 1), (5, 6, 1)],
+        false,
+    );
+    assert!(stereo(&acetone_oxime)
+        .unwrap()
+        .stereo()
+        .double_bonds
+        .is_empty());
+    // Azo N=N stays unsupported rather than guessed.
+    let azo = v3000(
+        &[
+            atom("C", -0.7, 1.0, 0.),
+            atom("N", 0., 0., 0.),
+            atom("N", 1.25, 0., 0.),
+            atom("C", 1.95, 1.0, 0.),
+        ],
+        &[(1, 2, 1), (2, 3, 2), (3, 4, 1)],
+        false,
+    );
+    assert!(stereo(&azo).is_err());
+}
+
+const OBSERVED: NativeStereoPolicy = NativeStereoPolicy::ObservedV2000CarbonParity3d;
+
+fn observed(
+    text: &str,
+    version: SdfVersion,
+    addition: HydrogenAddition,
+    policy: NativeStereoPolicy,
+) -> Result<NativeLigandPreparation, NativeLigandError> {
+    prepare_sdf_ligand_with_stereo_policy(
+        text.as_bytes(),
+        version,
+        options(NativeProfile::Vina, addition),
+        policy,
+    )
+}
+
+fn observed_v2000(text: &str) -> Result<NativeLigandPreparation, NativeLigandError> {
+    observed(
+        text,
+        SdfVersion::V2000,
+        HydrogenAddition::ExplicitOnly,
+        OBSERVED,
+    )
+}
+
+#[test]
+fn observed_v2000_carbon_parity_is_opt_in_and_recorded() {
+    let (atoms, bonds) = tetrahedron();
+    let flag_clear = v2000(&atoms, &bonds, false);
+    // The strict default and an explicit Strict policy reject the same bytes.
+    for strict in [
+        prepare_sdf_ligand(
+            flag_clear.as_bytes(),
+            SdfVersion::V2000,
+            options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+        ),
+        observed(
+            &flag_clear,
+            SdfVersion::V2000,
+            HydrogenAddition::ExplicitOnly,
+            NativeStereoPolicy::Strict,
+        ),
+    ] {
+        assert!(matches!(
+            strict,
+            Err(NativeLigandError::Atom(
+                AtomId(1),
+                "tetrahedral center requires consistent absolute CTfile parity"
+            ))
+        ));
+    }
+    let admitted = observed_v2000(&flag_clear).unwrap();
+    assert_eq!(
+        admitted.stereo().tetrahedral_centers[0].parity,
+        ChiralParity::Ccw
+    );
+    let provenance = admitted.stereo_provenance();
+    assert_eq!(provenance.policy, OBSERVED);
+    assert_eq!(provenance.policy_identifier, STEREO_POLICY_OBSERVED_CARBON);
+    assert_eq!(provenance.coordinates, STEREO_COORDINATES);
+    assert_eq!(
+        provenance.observed_parity_centers,
+        [NativeAtomId::Source(AtomId(1))]
+    );
+    // The source record is carried unchanged; nothing was rewritten to chiral.
+    assert!(!admitted.source().chiral_flag);
+    assert_eq!(admitted.source().atoms[0].stereo_parity, 2);
+    exact_source_coords(&admitted);
+    // Options (and thus option-derived identities) are untouched.
+    assert_eq!(
+        admitted.options(),
+        options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly)
+    );
+
+    // A flagged record is the unchanged absolute rule; it relied on no relaxation.
+    let flagged = v2000(&atoms, &bonds, true);
+    let strict = prepare_sdf_ligand(
+        flagged.as_bytes(),
+        SdfVersion::V2000,
+        options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+    )
+    .unwrap();
+    assert_eq!(
+        strict.stereo_provenance().policy_identifier,
+        STEREO_POLICY_STRICT
+    );
+    assert!(strict
+        .stereo_provenance()
+        .observed_parity_centers
+        .is_empty());
+    let flagged_opt_in = observed_v2000(&flagged).unwrap();
+    assert!(flagged_opt_in
+        .stereo_provenance()
+        .observed_parity_centers
+        .is_empty());
+    assert_eq!(flagged_opt_in.stereo(), strict.stereo());
+    assert_eq!(flagged_opt_in.stereo(), admitted.stereo());
+}
+
+#[test]
+fn observed_v2000_carbon_parity_rejects_contradiction_and_missing_or_unknown_marks() {
+    let (mut atoms, bonds) = tetrahedron();
+    // Inverted parity, and the mirror-image geometry, both contradict the mark.
+    atoms[0].parity = 1;
+    assert!(matches!(
+        observed_v2000(&v2000(&atoms, &bonds, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "tetrahedral parity disagrees with the 3D conformer"
+        ))
+    ));
+    atoms[0].parity = 2;
+    let mut mirror = atoms;
+    for atom in &mut mirror {
+        atom.position[0] = -atom.position[0];
+    }
+    assert!(matches!(
+        observed_v2000(&v2000(&mirror, &bonds, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "tetrahedral parity disagrees with the 3D conformer"
+        ))
+    ));
+    // Absent (0), "either" (3) and undefined marks are never promoted.
+    for parity in [0, 3] {
+        atoms[0].parity = parity;
+        assert!(matches!(
+            observed_v2000(&v2000(&atoms, &bonds, false)),
+            Err(NativeLigandError::Atom(AtomId(1), _))
+        ));
+    }
+}
+
+#[test]
+fn observed_v2000_carbon_parity_is_limited_to_distinct_neutral_carbon() {
+    let (atoms, bonds) = tetrahedron();
+    // Quaternary N+ (with a methyl so the record still contains carbon).
+    let nitrogen = v2000(&atoms, &bonds, false)
+        .replacen(" C   0  0  2", " N   0  3  2", 1)
+        .replacen(" Cl  0  0  0", " C   0  0  0", 1);
+    assert!(nitrogen.contains(" N   0  3  2") && !nitrogen.contains(" Cl "));
+    let outcome = observed(
+        &nitrogen,
+        SdfVersion::V2000,
+        HydrogenAddition::CompleteValence,
+        OBSERVED,
+    );
+    assert!(matches!(
+        outcome,
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "tetrahedral center requires consistent absolute CTfile parity"
+        ))
+    ));
+    // Two interchangeable fluorines: not a stereocenter, so the mark is spurious.
+    let (mut tied, bonds) = tetrahedron();
+    tied[3] = atom("F", -1.1, 1.1, -1.1);
+    assert!(matches!(
+        observed_v2000(&v2000(&tied, &bonds, false)),
+        Err(NativeLigandError::Atom(AtomId(1), _))
+    ));
+}
+
+#[test]
+fn observed_v2000_carbon_parity_requires_robust_source_tetrahedron() {
+    let (mut atoms, bonds) = tetrahedron();
+    // Planar substituents give no 3D parity at all.
+    for atom in &mut atoms[1..] {
+        atom.position[2] = 0.;
+    }
+    atoms[1].position = [1., 0., 0.];
+    atoms[2].position = [-0.5, 0.87, 0.];
+    atoms[3].position = [-0.5, -0.87, 0.];
+    atoms[4].position = [0.0, 1.0, 0.];
+    assert!(observed_v2000(&v2000(&atoms, &bonds, false)).is_err());
+    // All substituents on one side: a nonzero signed volume, but the carbon
+    // is outside its neighbors, so the observed reading is refused.
+    atoms[1].position = [1., 0., 0.3];
+    atoms[2].position = [-0.5, 0.87, 0.3];
+    atoms[3].position = [-0.5, -0.87, 0.3];
+    atoms[4].position = [0., 0., 1.];
+    let mut messages = Vec::new();
+    for parity in [1, 2] {
+        atoms[0].parity = parity;
+        match observed_v2000(&v2000(&atoms, &bonds, false)) {
+            Err(NativeLigandError::Atom(AtomId(1), why)) => messages.push(why),
+            other => panic!("{other:?}"),
+        }
+    }
+    // Whichever mark agrees with the sign is still refused as non-robust.
+    assert!(
+        messages.contains(&"observed carbon parity requires robust source tetrahedral geometry")
+    );
+}
+
+#[test]
+fn observed_v2000_carbon_parity_implicit_hydrogen_follows_the_hydrogen_policy() {
+    let (atoms, bonds) = tetrahedron();
+    // Same stereocenter with the H left implicit.
+    let implicit = v2000(&atoms[..4], &bonds[..3], false);
+    let admitted = observed(
+        &implicit,
+        SdfVersion::V2000,
+        HydrogenAddition::CompleteValence,
+        OBSERVED,
+    )
+    .unwrap();
+    assert_eq!(
+        admitted.stereo().tetrahedral_centers[0].parity,
+        ChiralParity::Ccw
+    );
+    assert_eq!(
+        admitted.stereo_provenance().observed_parity_centers,
+        [NativeAtomId::Source(AtomId(1))]
+    );
+    assert!(matches!(
+        admitted.stereo_atom_ids()[4],
+        NativeAtomId::GeneratedHydrogen { .. }
+    ));
+    // Denied: no hydrogen addition requested, or no opt-in.
+    assert!(observed(
+        &implicit,
+        SdfVersion::V2000,
+        HydrogenAddition::ExplicitOnly,
+        OBSERVED
+    )
+    .is_err());
+    assert!(observed(
+        &implicit,
+        SdfVersion::V2000,
+        HydrogenAddition::CompleteValence,
+        NativeStereoPolicy::Strict
+    )
+    .is_err());
+}
+
+#[test]
+fn observed_carbon_parity_never_applies_to_v3000() {
+    let (atoms, bonds) = tetrahedron();
+    let flag_clear = v3000(&atoms, &bonds, false);
+    for policy in [NativeStereoPolicy::Strict, OBSERVED] {
+        assert!(matches!(
+            observed(
+                &flag_clear,
+                SdfVersion::V3000,
+                HydrogenAddition::ExplicitOnly,
+                policy
+            ),
+            Err(NativeLigandError::Atom(
+                AtomId(1),
+                "tetrahedral center requires consistent absolute CTfile parity"
+            ))
+        ));
+    }
+    // The flagged V3000 parent behavior is unchanged under the opt-in policy.
+    let flagged = v3000(&atoms, &bonds, true);
+    let parent = prepare(&flagged, NativeProfile::Vina);
+    let opted = observed(
+        &flagged,
+        SdfVersion::V3000,
+        HydrogenAddition::CompleteValence,
+        OBSERVED,
+    )
+    .unwrap();
+    assert_eq!(parent.stereo(), opted.stereo());
+    assert!(opted.stereo_provenance().observed_parity_centers.is_empty());
+}
+
+fn chair_ring(symbols: [&'static str; 6]) -> (Vec<Atom<'static>>, Vec<Connection>) {
+    let atoms = (0..6)
+        .map(|i| {
+            let angle = i as f64 * std::f64::consts::TAU / 6.;
+            let z = if i % 2 == 0 { 0.25 } else { -0.25 };
+            atom(symbols[i], 1.45 * angle.cos(), 1.45 * angle.sin(), z)
+        })
+        .collect();
+    let bonds = (0..6).map(|i| (i + 1, (i + 1) % 6 + 1, 1)).collect();
+    (atoms, bonds)
+}
+
+fn chair_site(index: usize, axial: bool, length: f64) -> [f64; 3] {
+    let angle = index as f64 * std::f64::consts::TAU / 6.;
+    let sign = if index % 2 == 0 { 1. } else { -1. };
+    let base = [1.45 * angle.cos(), 1.45 * angle.sin(), 0.25 * sign];
+    let dir = if axial {
+        [0., 0., sign]
+    } else {
+        let radial = (8_f64 / 9.).sqrt();
+        [radial * angle.cos(), radial * angle.sin(), -sign / 3.]
+    };
+    std::array::from_fn(|k| base[k] + length * dir[k])
+}
+
+fn monosubstituted_cycloalkane(ring_size: usize) -> (Vec<Atom<'static>>, Vec<Connection>) {
+    let chord = 1.50;
+    let radius = chord / (2. * (std::f64::consts::PI / ring_size as f64).sin());
+    let mut atoms: Vec<_> = (0..ring_size)
+        .map(|i| {
+            let angle = i as f64 * std::f64::consts::TAU / ring_size as f64;
+            let z = if i % 2 == 0 { 0.18 } else { -0.18 };
+            atom("C", radius * angle.cos(), radius * angle.sin(), z)
+        })
+        .collect();
+    let mut bonds: Vec<_> = (0..ring_size)
+        .map(|i| (i + 1, (i + 1) % ring_size + 1, 1))
+        .collect();
+    atoms.push(atom("C", radius + 1.48, 0., 0.58));
+    bonds.push((1, ring_size + 1, 1));
+    (atoms, bonds)
+}
+
+fn explicit_sdf_from_prepared(
+    prep: &NativeLigandPreparation,
+) -> (Vec<Atom<'static>>, Vec<Connection>) {
+    let mut atoms: Vec<_> = prep
+        .source()
+        .atoms
+        .iter()
+        .map(|a| {
+            let symbol = match a.symbol.as_str() {
+                "C" => "C",
+                "H" => "H",
+                "O" => "O",
+                "N" => "N",
+                "S" => "S",
+                "F" => "F",
+                "Cl" => "Cl",
+                "Br" => "Br",
+                "I" => "I",
+                _ => unreachable!("test element"),
+            };
+            atom(symbol, a.position.x, a.position.y, a.position.z)
+        })
+        .collect();
+    let mut bonds: Vec<_> = prep
+        .source()
+        .bonds
+        .iter()
+        .map(|b| {
+            let order = match b.order {
+                DeclaredBondOrder::Single => 1,
+                DeclaredBondOrder::Double => 2,
+                DeclaredBondOrder::Triple => 3,
+                DeclaredBondOrder::Aromatic => 4,
+            };
+            (b.first, b.second, order)
+        })
+        .collect();
+    for h in prep.hydrogens() {
+        if matches!(h.atom, NativeAtomId::GeneratedHydrogen { .. }) {
+            atoms.push(atom(
+                "H",
+                h.position_angstrom.x,
+                h.position_angstrom.y,
+                h.position_angstrom.z,
+            ));
+            bonds.push((h.parent.0, atoms.len(), 1));
+        }
+    }
+    (atoms, bonds)
+}
+
+#[test]
+fn monosubstituted_and_gem_symmetric_saturated_monocycles_prepare_without_false_stereo() {
+    for ring_size in 3..=8 {
+        let (atoms, bonds) = monosubstituted_cycloalkane(ring_size);
+        let prep = prepare(&v3000(&atoms, &bonds, false), NativeProfile::Vina);
+        assert!(
+            prep.stereo().tetrahedral_centers.is_empty(),
+            "ring size {ring_size}"
+        );
+        assert_eq!(
+            prep.prepared().torsions().active,
+            0,
+            "ring size {ring_size}"
+        );
+    }
+
+    // Chair ethylcyclohexane exercises V2000/V3000, all scoring profiles,
+    // explicit-only H admission, and preserves the strict explicit gateway gate.
+    let (mut atoms, mut bonds) = chair_ring(["C"; 6]);
+    let c7 = chair_site(0, false, 1.53);
+    atoms.push(atom("C", c7[0], c7[1], c7[2]));
+    atoms.push(atom("C", c7[0] + 0.85, c7[1] + 1.22, c7[2] + 0.35));
+    bonds.extend([(1, 7, 1), (7, 8, 1)]);
+    for profile in [
+        NativeProfile::Vina,
+        NativeProfile::Vinardo,
+        NativeProfile::Ad4,
+        NativeProfile::FerrumS0,
+    ] {
+        let prep = prepare(&v3000(&atoms, &bonds, false), profile);
+        exact_source_coords(&prep);
+        assert!(prep.stereo().tetrahedral_centers.is_empty());
+        assert!(prep.perception()[..6].iter().all(|b| b.ring && !b.aromatic));
+        assert!(prep.perception()[6..].iter().all(|b| !b.ring));
+        assert_eq!(prep.charges().model, PartialChargeModel::ApproximateSigmaV1);
+        assert_eq!(prep.prepared().torsions().active, 1);
+        if profile == NativeProfile::Ad4 {
+            assert!(prep.prepared().ad4_sites().is_none());
+            assert_eq!(prep.prepared().ad4_atom_type(0), Some(Ad4AtomType::C));
+        }
+    }
+    let v2 = prepare_sdf_ligand(
+        v2000(&atoms, &bonds, false).as_bytes(),
+        SdfVersion::V2000,
+        options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+    )
+    .unwrap();
+    assert!(v2.stereo().tetrahedral_centers.is_empty());
+
+    let completed = prepare(&v3000(&atoms, &bonds, false), NativeProfile::FerrumS0);
+    let (explicit_atoms, explicit_bonds) = explicit_sdf_from_prepared(&completed);
+    let explicit_v3000 = v3000(&explicit_atoms, &explicit_bonds, false);
+    let explicit_prep = prepare_sdf_ligand(
+        explicit_v3000.as_bytes(),
+        SdfVersion::V3000,
+        options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+    )
+    .unwrap();
+    assert!(explicit_prep.stereo().tetrahedral_centers.is_empty());
+    // The strict explicit-state gateway keeps its local terminal-only boundary.
+    assert!(matches!(
+        ValidatedChemicalState::from_sdf(explicit_v3000.as_bytes(), SdfVersion::V3000, 1),
+        Err(AdmissionError::Rejected {
+            reason: NativeLigandRejection::PotentialTetrahedralStereo { atom: AtomId(1) },
+            ..
+        })
+    ));
+
+    // Gem-symmetric substituents and divalent neutral O/S heterocycles stay achiral.
+    let (mut gem_f, mut gem_f_bonds) = chair_ring(["C"; 6]);
+    let m1 = chair_site(0, false, 1.53);
+    let f_eq = chair_site(3, false, 1.38);
+    let f_ax = chair_site(3, true, 1.38);
+    gem_f.extend([
+        atom("C", m1[0], m1[1], m1[2]),
+        atom("F", f_eq[0], f_eq[1], f_eq[2]),
+        atom("F", f_ax[0], f_ax[1], f_ax[2]),
+    ]);
+    gem_f_bonds.extend([(1, 7, 1), (4, 8, 1), (4, 9, 1)]);
+    assert!(
+        prepare(&v3000(&gem_f, &gem_f_bonds, false), NativeProfile::Ad4)
+            .stereo()
+            .tetrahedral_centers
+            .is_empty()
+    );
+
+    let mut gem_et = gem_f[..7].to_vec();
+    let mut gem_et_bonds = gem_f_bonds[..7].to_vec();
+    let e1 = chair_site(3, false, 1.53);
+    let e2 = chair_site(3, true, 1.53);
+    gem_et.extend([
+        atom("C", e1[0], e1[1], e1[2]),
+        atom("C", e1[0] - 0.9, e1[1] + 1.2, e1[2] - 0.3),
+        atom("C", e2[0], e2[1], e2[2]),
+        atom("C", e2[0] - 0.9, e2[1] - 1.2, e2[2] + 0.3),
+    ]);
+    gem_et_bonds.extend([(4, 8, 1), (8, 9, 1), (4, 10, 1), (10, 11, 1)]);
+    assert!(
+        prepare(&v3000(&gem_et, &gem_et_bonds, false), NativeProfile::Vina)
+            .stereo()
+            .tetrahedral_centers
+            .is_empty()
+    );
+
+    for heteroatom in ["O", "S"] {
+        let (mut hetero, mut hetero_bonds) = chair_ring(["C", "C", "C", heteroatom, "C", "C"]);
+        hetero.push(atom("C", m1[0], m1[1], m1[2]));
+        hetero_bonds.push((1, 7, 1));
+        assert!(
+            prepare(&v3000(&hetero, &hetero_bonds, false), NativeProfile::Vina)
+                .stereo()
+                .tetrahedral_centers
+                .is_empty(),
+            "heteroatom {heteroatom}"
+        );
+    }
+
+    // A genuine declared chiral center on the exocyclic substituent stays enforced
+    // while the attached monosubstituted cyclohexyl carbon remains non-stereogenic.
+    let (mut chiral_sub, mut chiral_bonds) = chair_ring(["C"; 6]);
+    let center = Vec3::new(c7[0], c7[1], c7[2]);
+    let mut c_star = atom("C", center.x, center.y, center.z);
+    c_star.options = " CFG=1";
+    chiral_sub.extend([
+        c_star,
+        atom("F", center.x + 0.85, center.y + 0.95, center.z + 0.55),
+        atom("Cl", center.x + 0.95, center.y - 1.35, center.z + 0.55),
+        atom("H", center.x + 0.45, center.y + 0.10, center.z - 0.98),
+    ]);
+    chiral_bonds.extend([(1, 7, 1), (7, 8, 1), (7, 9, 1), (7, 10, 1)]);
+    let text = v3000(&chiral_sub, &chiral_bonds, true);
+    let result = prepare_sdf_ligand(
+        text.as_bytes(),
+        SdfVersion::V3000,
+        options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+    );
+    let prep = match result {
+        Ok(prep) => prep,
+        Err(NativeLigandError::Atom(
+            AtomId(7),
+            "tetrahedral parity disagrees with the 3D conformer",
+        )) => {
+            chiral_sub[6].options = " CFG=2";
+            prepare(
+                &v3000(&chiral_sub, &chiral_bonds, true),
+                NativeProfile::Vina,
+            )
+        }
+        Err(other) => panic!("unexpected error on chiral substituent + cyclohexyl: {other}"),
+    };
+    assert_eq!(prep.stereo().tetrahedral_centers.len(), 1);
+    assert_eq!(prep.stereo().tetrahedral_centers[0].center_atom, 6);
+}
+
+#[test]
+fn ring_symmetry_rejects_false_ties_and_asymmetric_isotopes() {
+    let attempt = |text: &str| {
+        prepare_sdf_ligand(
+            text.as_bytes(),
+            SdfVersion::V3000,
+            options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+        )
+    };
+    let m1 = chair_site(0, false, 1.53);
+
+    // 1-WL false tie without any declared atom parity: C4 carries (E)- and (Z)-2-fluorovinyl.
+    let (mut ez_tie, mut ez_bonds) = chair_ring(["C"; 6]);
+    let [ex, ey, ez] = chair_site(3, false, 1.52);
+    let eq4 = Vec3::new(ex, ey, ez);
+    let [ax, ay, az] = chair_site(3, true, 1.52);
+    let ax4 = Vec3::new(ax, ay, az);
+    ez_tie.extend([
+        atom("C", m1[0], m1[1], m1[2]),
+        // (E)-CH=CHF along -x in the x-y plane.
+        atom("C", eq4.x, eq4.y, eq4.z),
+        atom("H", eq4.x - 0.54, eq4.y + 0.94, eq4.z),
+        atom("C", eq4.x - 1.34, eq4.y, eq4.z),
+        atom("H", eq4.x - 1.88, eq4.y - 0.94, eq4.z),
+        atom("F", eq4.x - 2.02, eq4.y + 1.15, eq4.z),
+        // (Z)-CH=CHF along -z in the y-z plane (away from C4).
+        atom("C", ax4.x, ax4.y, ax4.z),
+        atom("H", ax4.x, ax4.y + 0.94, ax4.z - 0.54),
+        atom("C", ax4.x, ax4.y, ax4.z - 1.34),
+        atom("H", ax4.x, ax4.y + 0.94, ax4.z - 1.88),
+        atom("F", ax4.x, ax4.y - 1.15, ax4.z - 2.02),
+    ]);
+    ez_bonds.extend([
+        (1, 7, 1),
+        (4, 8, 1),
+        (8, 9, 1),
+        (8, 10, 2),
+        (10, 11, 1),
+        (10, 12, 1),
+        (4, 13, 1),
+        (13, 14, 1),
+        (13, 15, 2),
+        (15, 16, 1),
+        (15, 17, 1),
+    ]);
+    assert!(matches!(
+        attempt(&v3000(&ez_tie, &ez_bonds, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "unresolved stereogenic substituent equivalence"
+        ))
+    ));
+
+    // 1-WL false tie from (R)- vs (S)-chlorofluoromethyl substituents at C4.
+    let (mut rs_tie, mut rs_bonds) = chair_ring(["C"; 6]);
+    let mut r_arm = atom("C", eq4.x, eq4.y, eq4.z);
+    r_arm.options = " CFG=1";
+    let mut s_arm = atom("C", ax4.x, ax4.y, ax4.z);
+    s_arm.options = " CFG=2";
+    rs_tie.extend([
+        atom("C", m1[0], m1[1], m1[2]),
+        r_arm,
+        atom("F", eq4.x - 0.85, eq4.y + 0.95, eq4.z + 0.55),
+        atom("Cl", eq4.x - 0.95, eq4.y - 1.35, eq4.z + 0.55),
+        atom("H", eq4.x - 0.55, eq4.y + 0.10, eq4.z - 0.92),
+        s_arm,
+        atom("F", ax4.x - 0.85, ax4.y + 0.95, ax4.z - 0.55),
+        atom("Cl", ax4.x + 0.95, ax4.y - 1.35, ax4.z - 0.55),
+        atom("H", ax4.x + 0.10, ax4.y + 0.55, ax4.z - 0.92),
+    ]);
+    rs_bonds.extend([
+        (1, 7, 1),
+        (4, 8, 1),
+        (8, 9, 1),
+        (8, 10, 1),
+        (8, 11, 1),
+        (4, 12, 1),
+        (12, 13, 1),
+        (12, 14, 1),
+        (12, 15, 1),
+    ]);
+    assert!(matches!(
+        attempt(&v3000(&rs_tie, &rs_bonds, true)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "unresolved stereogenic substituent equivalence"
+        ))
+    ));
+
+    // Asymmetric apex H/D isotope keeps C2 and C6 tied in 1-WL labels yet creates cis/trans stereo.
+    let (mut apex_hd, mut apex_hd_bonds) = chair_ring(["C"; 6]);
+    let h4_eq = chair_site(3, false, 1.09);
+    let h4_ax = chair_site(3, true, 1.09);
+    let mut deuterium = atom("H", h4_ax[0], h4_ax[1], h4_ax[2]);
+    deuterium.options = " MASS=2";
+    apex_hd.extend([
+        atom("C", m1[0], m1[1], m1[2]),
+        atom("H", h4_eq[0], h4_eq[1], h4_eq[2]),
+        deuterium,
+    ]);
+    apex_hd_bonds.extend([(1, 7, 1), (4, 8, 1), (4, 9, 1)]);
+    assert!(matches!(
+        attempt(&v3000(&apex_hd, &apex_hd_bonds, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "unresolved stereogenic substituent equivalence"
+        ))
+    ));
+    // Positive symmetric-isotope control: C4(D)(D) restores exact arm/apex equivalence.
+    apex_hd[7].options = " MASS=2";
+    assert!(attempt(&v3000(&apex_hd, &apex_hd_bonds, false))
+        .unwrap()
+        .stereo()
+        .tetrahedral_centers
+        .is_empty());
+
+    // Paired C2(H)(D) and C6(H)(D) also tie C2 and C6 constitutionally while creating ring stereo.
+    let (mut paired_hd, mut paired_hd_bonds) = chair_ring(["C"; 6]);
+    let h2_eq = chair_site(1, false, 1.09);
+    let h2_ax = chair_site(1, true, 1.09);
+    let h6_eq = chair_site(5, false, 1.09);
+    let h6_ax = chair_site(5, true, 1.09);
+    let mut d2 = atom("H", h2_ax[0], h2_ax[1], h2_ax[2]);
+    d2.options = " MASS=2";
+    let mut d6 = atom("H", h6_ax[0], h6_ax[1], h6_ax[2]);
+    d6.options = " MASS=2";
+    paired_hd.extend([
+        atom("C", m1[0], m1[1], m1[2]),
+        atom("H", h2_eq[0], h2_eq[1], h2_eq[2]),
+        d2,
+        atom("H", h6_eq[0], h6_eq[1], h6_eq[2]),
+        d6,
+    ]);
+    paired_hd_bonds.extend([(1, 7, 1), (2, 8, 1), (2, 9, 1), (6, 10, 1), (6, 11, 1)]);
+    assert!(matches!(
+        attempt(&v3000(&paired_hd, &paired_hd_bonds, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "unresolved stereogenic substituent equivalence"
+        ))
+    ));
+
+    // Single-arm 13C breaks arm equivalence so C1 becomes a true unassigned stereocenter.
+    let (mut arm_13c, mut arm_13c_bonds) = chair_ring(["C"; 6]);
+    arm_13c[1].options = " MASS=13";
+    arm_13c.push(atom("C", m1[0], m1[1], m1[2]));
+    arm_13c_bonds.push((1, 7, 1));
+    assert!(matches!(
+        attempt(&v3000(&arm_13c, &arm_13c_bonds, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "tetrahedral center requires consistent absolute CTfile parity"
+        ))
+    ));
+}
+
+#[test]
+fn ring_symmetry_rejects_para_and_ring_relative_stereochemistry() {
+    let attempt = |text: &str| {
+        prepare_sdf_ligand(
+            text.as_bytes(),
+            SdfVersion::V3000,
+            options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+        )
+    };
+    let m1 = chair_site(0, false, 1.53);
+
+    // Both cis- and trans-1,4-disubstituted cyclohexanes carry para ring-relative stereo.
+    for (axial, substituent) in [(false, "C"), (true, "C"), (false, "O")] {
+        let (mut para, mut para_bonds) = chair_ring(["C"; 6]);
+        let m4 = chair_site(3, axial, 1.50);
+        para.extend([
+            atom("C", m1[0], m1[1], m1[2]),
+            atom(substituent, m4[0], m4[1], m4[2]),
+        ]);
+        para_bonds.extend([(1, 7, 1), (4, 8, 1)]);
+        assert!(
+            matches!(
+                attempt(&v3000(&para, &para_bonds, false)),
+                Err(NativeLigandError::Atom(
+                    AtomId(1),
+                    "unresolved stereogenic substituent equivalence"
+                ))
+            ),
+            "axial={axial}, substituent={substituent}"
+        );
+    }
+
+    // 1,3-dimethylcyclobutane (k = 4 apex ring-relative stereo).
+    let (mut cyclobutane, mut cb_bonds) = monosubstituted_cycloalkane(4);
+    cyclobutane.push(atom("C", cyclobutane[2].position[0] - 1.48, 0., -0.58));
+    cb_bonds.push((3, 6, 1));
+    assert!(matches!(
+        attempt(&v3000(&cyclobutane, &cb_bonds, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "unresolved stereogenic substituent equivalence"
+        ))
+    ));
+
+    // Meso 1,3,5-trimethylcyclohexane: even with declared C3/C5 parities, C1 is pseudoasymmetric.
+    for (cfg3, cfg5) in [(" CFG=1", " CFG=2"), (" CFG=2", " CFG=1")] {
+        let (mut meso, mut meso_bonds) = chair_ring(["C"; 6]);
+        meso[2].options = cfg3;
+        meso[4].options = cfg5;
+        let m3 = chair_site(2, false, 1.53);
+        let m5 = chair_site(4, false, 1.53);
+        meso.extend([
+            atom("C", m1[0], m1[1], m1[2]),
+            atom("C", m3[0], m3[1], m3[2]),
+            atom("C", m5[0], m5[1], m5[2]),
+        ]);
+        meso_bonds.extend([(1, 7, 1), (3, 8, 1), (5, 9, 1)]);
+        assert!(attempt(&v3000(&meso, &meso_bonds, true)).is_err());
+    }
+}
+
+#[test]
+fn ring_symmetry_enforces_caps_and_keeps_unsupported_and_existing_gates_closed() {
+    let attempt = |text: &str| {
+        prepare_sdf_ligand(
+            text.as_bytes(),
+            SdfVersion::V3000,
+            options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+        )
+    };
+    let m1 = chair_site(0, false, 1.53);
+
+    // Ring-size cap: 9-membered monosubstituted monocycle fails closed.
+    let (ring9, bonds9) = monosubstituted_cycloalkane(9);
+    assert!(matches!(
+        attempt(&v3000(&ring9, &bonds9, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "unresolved stereogenic substituent equivalence"
+        ))
+    ));
+
+    // Exocyclic subtree atom cap on gem-disubstituted C4: two heptyl chains (22 atoms each > 16) fail closed.
+    let (mut long_gem, mut long_bonds) = chair_ring(["C"; 6]);
+    long_gem.push(atom("C", m1[0], m1[1], m1[2]));
+    long_bonds.push((1, 7, 1));
+    for (branch, sign) in [(false, -1.0_f64), (true, 1.0_f64)] {
+        let mut prev = 4;
+        let start = chair_site(3, branch, 1.53);
+        for step in 0..7 {
+            let idx = long_gem.len() + 1;
+            long_gem.push(atom(
+                "C",
+                start[0] - step as f64 * 1.25,
+                start[1] + sign * (0.4 + (step % 2) as f64 * 0.75),
+                start[2] + sign * step as f64 * 0.45,
+            ));
+            long_bonds.push((prev, idx, 1));
+            prev = idx;
+        }
+    }
+    assert!(matches!(
+        attempt(&v3000(&long_gem, &long_bonds, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "unresolved stereogenic substituent equivalence"
+        ))
+    ));
+
+    // Bridged polycycle (1-methylbicyclo[2.2.2]octane) and spiro polycycle (2-methylspiro[3.5]nonane).
+    let bicyclo = [
+        atom("C", 0., 0., 1.28),
+        atom("C", 1.22, 0., 0.65),
+        atom("C", 1.22, 0., -0.65),
+        atom("C", 0., 0., -1.28),
+        atom("C", -0.61, 1.06, 0.65),
+        atom("C", -0.61, 1.06, -0.65),
+        atom("C", -0.61, -1.06, 0.65),
+        atom("C", -0.61, -1.06, -0.65),
+        atom("C", 0., 0., 2.80),
+    ];
+    let bicyclo_bonds = [
+        (1, 2, 1),
+        (2, 3, 1),
+        (3, 4, 1),
+        (1, 5, 1),
+        (5, 6, 1),
+        (6, 4, 1),
+        (1, 7, 1),
+        (7, 8, 1),
+        (8, 4, 1),
+        (1, 9, 1),
+    ];
+    assert!(matches!(
+        attempt(&v3000(&bicyclo, &bicyclo_bonds, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "unresolved stereogenic substituent equivalence"
+        ))
+    ));
+
+    let (mut spiro, mut spiro_bonds) = chair_ring(["C"; 6]);
+    let s1 = chair_site(3, false, 1.52);
+    let s3 = chair_site(3, true, 1.52);
+    spiro.extend([
+        atom("C", m1[0], m1[1], m1[2]),
+        atom("C", s1[0], s1[1], s1[2]),
+        atom("C", (s1[0] + s3[0]) * 0.5 - 1.05, 0., (s1[2] + s3[2]) * 0.5),
+        atom("C", s3[0], s3[1], s3[2]),
+    ]);
+    spiro_bonds.extend([(1, 7, 1), (4, 8, 1), (8, 9, 1), (9, 10, 1), (10, 4, 1)]);
+    assert!(matches!(
+        attempt(&v3000(&spiro, &spiro_bonds, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "unresolved stereogenic substituent equivalence"
+        ))
+    ));
+
+    // Trivalent ring N/P, charged N+, and unsaturated apex C4=O remain rejected.
+    for apex in ["N", "P"] {
+        let (mut hetero, mut hetero_bonds) = chair_ring(["C", "C", "C", apex, "C", "C"]);
+        hetero.push(atom("C", m1[0], m1[1], m1[2]));
+        hetero_bonds.push((1, 7, 1));
+        assert!(
+            matches!(
+                attempt(&v3000(&hetero, &hetero_bonds, false)),
+                Err(NativeLigandError::Atom(
+                    AtomId(1),
+                    "unresolved stereogenic substituent equivalence"
+                ))
+            ),
+            "apex {apex}"
+        );
+    }
+    let (mut piperidinium, mut pip_bonds) = chair_ring(["C", "C", "C", "N", "C", "C"]);
+    piperidinium[3].options = " CHG=1";
+    piperidinium.push(atom("C", m1[0], m1[1], m1[2]));
+    pip_bonds.push((1, 7, 1));
+    assert!(matches!(
+        attempt(&v3000(&piperidinium, &pip_bonds, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "unresolved stereogenic substituent equivalence"
+        ))
+    ));
+
+    let (mut ketone, mut ketone_bonds) = chair_ring(["C"; 6]);
+    let o4 = chair_site(3, false, 1.22);
+    ketone.extend([
+        atom("C", m1[0], m1[1], m1[2]),
+        atom("O", o4[0], o4[1], o4[2]),
+    ]);
+    ketone_bonds.extend([(1, 7, 1), (4, 8, 2)]);
+    assert!(matches!(
+        attempt(&v3000(&ketone, &ketone_bonds, false)),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "unresolved stereogenic substituent equivalence"
+        ))
+    ));
+
+    // Declared CTfile parity (including V2000 observed-parity opt-in and wedges)
+    // on an achiral monosubstituted ring stays fail-closed.
+    for (cfg, chiral) in [
+        (" CFG=1", true),
+        (" CFG=2", true),
+        (" CFG=3", true),
+        (" CFG=1", false),
+    ] {
+        let (mut marked, mut marked_bonds) = chair_ring(["C"; 6]);
+        marked[0].options = cfg;
+        marked.push(atom("C", m1[0], m1[1], m1[2]));
+        marked_bonds.push((1, 7, 1));
+        assert!(
+            matches!(
+                attempt(&v3000(&marked, &marked_bonds, chiral)),
+                Err(NativeLigandError::Atom(
+                    AtomId(1),
+                    "unresolved stereogenic substituent equivalence"
+                ))
+            ),
+            "{cfg} chiral={chiral}"
+        );
+    }
+    let (mut v2_ring, mut v2_bonds) = chair_ring(["C"; 6]);
+    v2_ring.push(atom("C", m1[0], m1[1], m1[2]));
+    v2_bonds.push((1, 7, 1));
+    let wedged_v2 = v2000_with_bond_stereo(&v2000(&v2_ring, &v2_bonds, false), 6, 1);
+    assert!(matches!(
+        observed(
+            &wedged_v2,
+            SdfVersion::V2000,
+            HydrogenAddition::CompleteValence,
+            OBSERVED
+        ),
+        Err(NativeLigandError::Atom(
+            AtomId(1),
+            "unresolved stereogenic substituent equivalence"
+        ))
+    ));
+    for parity in [1, 2] {
+        v2_ring[0].parity = parity;
+        assert!(matches!(
+            observed(
+                &v2000(&v2_ring, &v2_bonds, false),
+                SdfVersion::V2000,
+                HydrogenAddition::CompleteValence,
+                OBSERVED
+            ),
+            Err(NativeLigandError::Atom(
+                AtomId(1),
+                "unresolved stereogenic substituent equivalence"
+            ))
+        ));
+    }
+
+    // Existing alkene E/Z gate stays fail-closed on (fluoromethylene)cyclohexane.
+    let (mut alkene_ring, mut alkene_bonds) = chair_ring(["C"; 6]);
+    alkene_ring[0].position[2] = 0.;
+    alkene_ring.extend([atom("C", 2.79, 0., 0.), atom("F", 3.47, 1.15, 0.)]);
+    alkene_bonds.extend([(1, 7, 2), (7, 8, 1)]);
+    assert!(matches!(
+        attempt(&v3000(&alkene_ring, &alkene_bonds, false)),
+        Err(NativeLigandError::Bond(
+            AtomId(1),
+            AtomId(7),
+            "unresolved alkene substituent equivalence"
+        ))
+    ));
 }

@@ -51,8 +51,9 @@ pub enum HistidineState {
 pub enum DisulfidePolicy {
     #[default]
     Declared,
-    /// Declared SSBOND records plus mutual-nearest unbonded CYS SG pairs
-    /// closer than 2.5 A; ambiguous (3-way) contacts fail closed.
+    /// Declared SSBOND records plus unbonded CYS SG pairs closer than 2.5 A
+    /// where each SG has exactly one such contact; an SG with two or more
+    /// contacts fails closed, as does a pair closer than 1.6 A.
     Infer,
 }
 
@@ -161,8 +162,6 @@ pub struct OmittedResidue {
     pub min_distance_to_box_angstrom: f64,
 }
 
-/// One complete neutral EDO/GOL source group omitted from a receptor because
-/// it lies wholly beyond the 8 A box shell (source identity and records).
 /// Query domain over which an EDO/GOL omission leaves every score unchanged.
 /// Outside it (ligand coordinates beyond the box hull, direct evaluation at
 /// out-of-box sites, grid nodes beyond `grid_spacing_angstrom`) the receptor
@@ -185,6 +184,10 @@ pub struct SolventOmissionScope {
     pub query_domain: &'static str,
 }
 
+/// One complete neutral EDO/GOL source group omitted from a receptor because
+/// every atom lies strictly farther than the scope's
+/// `required_clearance_angstrom` from the search box hull (source identity and
+/// records).
 #[derive(Clone, Debug, PartialEq)]
 pub struct OmittedSolventGroup {
     pub chain: char,
@@ -448,8 +451,14 @@ pub fn prepare_pdb_receptor(
     options: &NativeReceptorOptions,
 ) -> Result<PreparedReceptor, NativeReceptorError> {
     check_fixed_ion_options(options)?;
-    let graph =
-        source::parse_and_build_pdb(bytes, options, source::SolventMode::Off, false, false)?;
+    let graph = source::parse_and_build_pdb(
+        bytes,
+        options,
+        source::SolventMode::Off,
+        false,
+        false,
+        source::SourceLane::Export,
+    )?;
     finalize_receptor(graph, "pdb", options, None)
 }
 
@@ -460,10 +469,10 @@ pub fn prepare_pdb_receptor(
 /// `solvent_omission_scope`. The result is valid only for ligand score queries
 /// inside the box hull and lattices of at most that spacing; it is not a
 /// generic receptor. Anything else about those groups (partial, altloc,
-/// charged, external CONECT/LINK/SLTBRG, inside the clearance) and every other
-/// `HETATM` fails closed; fixed ions compose independently. Incompatible with
-/// `--drop-hetero`, with a different `omit_incomplete_outside_box`, mmCIF and
-/// the typed lane.
+/// charged, external or one-way CONECT, LINK/SLTBRG, inside the clearance) and
+/// every other `HETATM` fails closed; fixed ions compose independently.
+/// Incompatible with `--drop-hetero`, with a different
+/// `omit_incomplete_outside_box`, mmCIF and the typed lane.
 pub fn prepare_pdb_receptor_omitting_solvent(
     bytes: &[u8],
     options: &NativeReceptorOptions,
@@ -522,6 +531,7 @@ pub fn prepare_pdb_receptor_omitting_solvent(
         source::SolventMode::Omit(&scope),
         false,
         false,
+        source::SourceLane::Export,
     )?;
     let mut receptor = finalize_receptor(graph, "pdb", options, Some(&scope))?;
     receptor.solvent_omission_scope = Some(scope);
@@ -561,8 +571,14 @@ pub fn prepare_pdb_receptor_retaining_solvent(
                 .to_owned(),
         ));
     }
-    let graph =
-        source::parse_and_build_pdb(bytes, options, source::SolventMode::Retain, false, false)?;
+    let graph = source::parse_and_build_pdb(
+        bytes,
+        options,
+        source::SolventMode::Retain,
+        false,
+        false,
+        source::SourceLane::Export,
+    )?;
     finalize_receptor(graph, "pdb", options, None)
 }
 
@@ -611,6 +627,7 @@ pub fn prepare_pdb_receptor_retaining_solvent_modeling_gol_oh(
         source::SolventMode::RetainModelGolOh,
         false,
         false,
+        source::SourceLane::Export,
     )?;
     finalize_receptor_with_modeled(graph, options)
 }
@@ -657,7 +674,14 @@ pub fn prepare_pdb_receptor_retaining_sulfate(
     options: &NativeReceptorOptions,
 ) -> Result<PreparedReceptor, NativeReceptorError> {
     check_sulfate_options(options)?;
-    let graph = source::parse_and_build_pdb(bytes, options, source::SolventMode::Off, true, false)?;
+    let graph = source::parse_and_build_pdb(
+        bytes,
+        options,
+        source::SolventMode::Off,
+        true,
+        false,
+        source::SourceLane::Export,
+    )?;
     finalize_receptor(graph, "pdb", options, None)
 }
 
@@ -669,8 +693,14 @@ pub fn prepare_pdb_receptor_retaining_solvent_and_sulfate(
     options: &NativeReceptorOptions,
 ) -> Result<PreparedReceptor, NativeReceptorError> {
     check_sulfate_options(options)?;
-    let graph =
-        source::parse_and_build_pdb(bytes, options, source::SolventMode::Retain, true, false)?;
+    let graph = source::parse_and_build_pdb(
+        bytes,
+        options,
+        source::SolventMode::Retain,
+        true,
+        false,
+        source::SourceLane::Export,
+    )?;
     finalize_receptor(graph, "pdb", options, None)
 }
 
@@ -733,7 +763,14 @@ pub fn prepare_pdb_receptor_retaining_dms(
     } else {
         source::SolventMode::Off
     };
-    let graph = source::parse_and_build_pdb(bytes, options, solvent, composition.sulfate, true)?;
+    let graph = source::parse_and_build_pdb(
+        bytes,
+        options,
+        solvent,
+        composition.sulfate,
+        true,
+        source::SourceLane::Export,
+    )?;
     finalize_receptor(graph, "pdb", options, None)
 }
 
@@ -756,7 +793,11 @@ pub fn prepare_mmcif_receptor(
 /// [`prepare_pdb_receptor`], returned as a `PreparedMolecule` with native atom
 /// records and without PDBQT/fdmol text. mmCIF, fixed ions and every other
 /// scoring profile fail closed; use the PDBQT-exporting entry points for
-/// those.
+/// those. Unlike the export lane, `HeteroPolicy::Reject` rejects any selected
+/// model/chain `HETATM` before alternate-location selection, and
+/// `DropSelected` counts unselected-alternate `HETATM` records in
+/// `dropped_hetero_count` and records ` hetero=drop-selected` in the
+/// preparation options.
 pub fn prepare_pdb_receptor_typed(
     bytes: &[u8],
     options: &NativeReceptorOptions,
@@ -771,8 +812,14 @@ pub fn prepare_pdb_receptor_typed(
             "typed receptor lane does not admit fixed ions".to_owned(),
         ));
     }
-    let graph =
-        source::parse_and_build_pdb(bytes, options, source::SolventMode::Off, false, false)?;
+    let graph = source::parse_and_build_pdb(
+        bytes,
+        options,
+        source::SolventMode::Off,
+        false,
+        false,
+        source::SourceLane::Typed,
+    )?;
     let typed = charges::assign_charges_and_types(graph, options.profile, options.hydrogen_policy)?;
     let (molecule_id, mut prep_opts) = identity_and_options(&typed, "pdb", options, None);
     // Selection identity: the same raw bytes can yield different model/altloc
@@ -788,6 +835,9 @@ pub fn prepare_pdb_receptor_typed(
             AltlocPolicy::Select(c) => format!("select:{c}"),
         }
     ));
+    if options.hetero == HeteroPolicy::DropSelected {
+        prep_opts.push_str(" hetero=drop-selected");
+    }
     typed::build_typed_receptor(typed, &molecule_id, &prep_opts, options.hydrogen_policy)
 }
 
