@@ -264,3 +264,101 @@ fn approximate_charges_remain_restricted_after_export() {
         );
     }
 }
+
+const METHYL_PHOSPHATE_V3000: &str =
+    "methyl phosphate\n     FerrumDock     3D\n\n  0  0  0  0  0  0            999 V3000\n\
+M  V30 BEGIN CTAB\nM  V30 COUNTS 6 5 0 0 0\nM  V30 BEGIN ATOM\n\
+M  V30 1 C 0 0 0 0\nM  V30 2 O 1.43 0 0 0\nM  V30 3 P 2.2 1.2 0 0\n\
+M  V30 4 O 3.4 1.2 0.6 0\nM  V30 5 O 1.7 2.3 1.2 0\nM  V30 6 O 1.7 2.3 -1.2 0\n\
+M  V30 END ATOM\nM  V30 BEGIN BOND\nM  V30 1 1 1 2\nM  V30 2 1 2 3\nM  V30 3 2 3 4\n\
+M  V30 4 1 3 5\nM  V30 5 1 3 6\nM  V30 END BOND\nM  V30 END CTAB\nM  END\n$$$$\n";
+
+#[test]
+fn phosphate_ligand_prepares_for_vina_and_keeps_ad4_closed() {
+    let scratch = Scratch::new("phosphate");
+    let sdf = scratch.path("phosphate.sdf");
+    fs::write(&sdf, METHYL_PHOSPHATE_V3000).unwrap();
+    let out = scratch.path("vina");
+    assert_ok(&bin(&[
+        "prepare-ligand-native",
+        "--sdf",
+        &sdf,
+        "--sdf-version",
+        "v3000",
+        "--hydrogens",
+        "complete",
+        "--out-dir",
+        &out,
+    ]));
+    assert_ok(&bin(&["inspect-prepared", &format!("{out}/ligand.fdmol")]));
+    let scored = bin(&[
+        "score-complex",
+        "--scoring",
+        "vina",
+        "--receptor",
+        &fixture("receptor.fdmol"),
+        "--ligand",
+        &format!("{out}/ligand.fdmol"),
+    ]);
+    assert_ok(&scored);
+    assert!(String::from_utf8_lossy(&scored.stdout).contains("reported_score = "));
+    // P charges are approximate, so AD4 stays closed instead of overclaiming.
+    let ad4 = bin(&[
+        "prepare-ligand-native",
+        "--sdf",
+        &sdf,
+        "--sdf-version",
+        "v3000",
+        "--hydrogens",
+        "complete",
+        "--scoring",
+        "ad4",
+        "--out-dir",
+        &scratch.path("ad4"),
+    ]);
+    assert!(!ad4.status.success());
+    assert!(stderr(&ad4).contains("charge"), "{}", stderr(&ad4));
+}
+
+#[test]
+fn v2000_wedge_bonds_are_accepted_in_3d_and_rejected_for_2d_input() {
+    let scratch = Scratch::new("wedge");
+    let atom = |x: f64, y: f64, z: f64, symbol: &str| {
+        format!("{x:10.4}{y:10.4}{z:10.4} {symbol:3} 0  0  0  0  0  0  0  0  0  0  0  0\n")
+    };
+    let sdf3d = format!(
+        "wedge ethanol\n     FerrumDock     3D\n\n  3  2  0  0  0  0            999 V2000\n{}{}{}  1  2  1  1\n  2  3  1  0\nM  END\n$$$$\n",
+        atom(0., 0., 0., "C"),
+        atom(1.53, 0., 0., "C"),
+        atom(2.04, 1.44, 0., "O"),
+    );
+    let path = scratch.path("wedge3d.sdf");
+    fs::write(&path, &sdf3d).unwrap();
+    let args = |sdf: &str, out: &str, two_d: bool| {
+        let mut args = vec!["prepare-ligand-native", "--sdf", sdf, "--out-dir", out];
+        if two_d {
+            args.push("--2d");
+        } else {
+            args.extend(["--hydrogens", "complete"]);
+        }
+        bin(&args)
+    };
+    assert_ok(&args(&path, &scratch.path("out3d"), false));
+    let either = scratch.path("either.sdf");
+    fs::write(&either, sdf3d.replace("  1  2  1  1\n", "  1  2  1  4\n")).unwrap();
+    assert!(!args(&either, &scratch.path("either"), false)
+        .status
+        .success());
+    let sdf2d = sdf3d.replace("     3D", "     2D");
+    let path2d = scratch.path("wedge2d.sdf");
+    fs::write(&path2d, &sdf2d).unwrap();
+    // Control: the same 2D record without the wedge embeds.
+    let plain2d = scratch.path("plain2d.sdf");
+    fs::write(&plain2d, sdf2d.replace("  1  2  1  1\n", "  1  2  1  0\n")).unwrap();
+    assert_ok(&args(&plain2d, &scratch.path("plain-out"), true));
+    let rejected = args(&path2d, &scratch.path("out2d"), true);
+    assert!(!rejected.status.success());
+    assert!(!Path::new(&scratch.path("out2d"))
+        .join("ligand.fdmol")
+        .exists());
+}

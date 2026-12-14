@@ -1222,3 +1222,309 @@ fn nested_acyclic_torsions_keep_rigid_bonds_and_exclude_exact_graph_distances() 
         );
     }
 }
+
+/// Rewrite the V2000 stereo column (bond-block field 4) of one bond line.
+fn v2000_with_bond_stereo(text: &str, bond: usize, code: u8) -> String {
+    let count: usize = text.lines().nth(3).unwrap()[..3].trim().parse().unwrap();
+    let first_bond = 4 + count;
+    text.lines()
+        .enumerate()
+        .map(|(i, line)| {
+            if i == first_bond + bond {
+                format!("{}{code:3}{}", &line[..9], &line[12..])
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+#[test]
+fn perceived_3d_sdf_accepts_wedges_but_never_undefined_bond_stereo() {
+    let (atoms, bonds) = tetrahedron();
+    let plain = v2000(&atoms, &bonds, true);
+    let prepare_v2000 = |text: &str| {
+        prepare_sdf_ligand(
+            text.as_bytes(),
+            SdfVersion::V2000,
+            options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+        )
+    };
+    let reference = prepare_v2000(&plain).unwrap();
+    for code in [1, 6] {
+        let wedged = prepare_v2000(&v2000_with_bond_stereo(&plain, 0, code)).unwrap();
+        // Parity comes from the 3D coordinates and the atom-block parity.
+        assert_eq!(
+            wedged.stereo().tetrahedral_centers,
+            reference.stereo().tetrahedral_centers
+        );
+        assert_eq!(
+            wedged.stereo().tetrahedral_centers[0].parity,
+            ChiralParity::Ccw
+        );
+    }
+    for code in [3, 4] {
+        let error = prepare_v2000(&v2000_with_bond_stereo(&plain, 0, code)).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("BondStereo"),
+            "code {code}: {error:?}"
+        );
+    }
+    // The strict explicit gateway still refuses wedges.
+    assert!(ValidatedChemicalState::from_sdf(
+        v2000_with_bond_stereo(&plain, 0, 1).as_bytes(),
+        SdfVersion::V2000,
+        0
+    )
+    .is_err());
+}
+
+fn methyl_phosphate() -> ([Atom<'static>; 6], [Connection; 5]) {
+    (
+        [
+            atom("C", 0., 0., 0.),
+            atom("O", 1.43, 0., 0.),
+            atom("P", 2.2, 1.2, 0.),
+            atom("O", 3.4, 1.2, 0.6),
+            atom("O", 1.7, 2.3, 1.2),
+            atom("O", 1.7, 2.3, -1.2),
+        ],
+        [(1, 2, 1), (2, 3, 1), (3, 4, 2), (3, 5, 1), (3, 6, 1)],
+    )
+}
+
+#[test]
+fn phosphate_and_phosphine_are_admitted_with_approximate_charges() {
+    let (atoms, bonds) = methyl_phosphate();
+    for profile in [
+        NativeProfile::Vina,
+        NativeProfile::Vinardo,
+        NativeProfile::Ad4,
+    ] {
+        let prep = prepare(&v3000(&atoms, &bonds, false), profile);
+        // Gasteiger parameters for P were not compared with RDKit.
+        assert_eq!(prep.charges().model, PartialChargeModel::ApproximateSigmaV1);
+        let p = prep
+            .prepared()
+            .atoms()
+            .iter()
+            .position(|a| a.id == NativeAtomId::Source(AtomId(3)))
+            .unwrap();
+        // Two P-OH hydrogens are generated; the P is sp3 and the
+        // charge model stays approximate.
+        assert_eq!(prep.hydrogens().len(), 5);
+        match profile {
+            NativeProfile::Ad4 => {
+                assert_eq!(prep.prepared().ad4_atom_type(p), Some(Ad4AtomType::P));
+                assert!(prep.prepared().ad4_sites().is_none());
+            }
+            _ => assert_eq!(
+                prep.prepared().xs_types().unwrap().1[p],
+                Some(XsAtomType::PP)
+            ),
+        }
+    }
+    // Trivalent phosphine: trimethylphosphine.
+    let phosphine = [
+        atom("P", 0., 0., 0.),
+        atom("C", 1.4, 1.0, 0.8),
+        atom("C", -1.4, 1.0, 0.8),
+        atom("C", 0., -1.6, 0.8),
+    ];
+    let prep = prepare(
+        &v3000(&phosphine, &[(1, 2, 1), (1, 3, 1), (1, 4, 1)], false),
+        NativeProfile::Vina,
+    );
+    assert_eq!(prep.charges().model, PartialChargeModel::ApproximateSigmaV1);
+    // Pentavalent phosphorus needs a P=X bond: four single bonds are rejected.
+    let mut four = phosphine.to_vec();
+    four.push(atom("C", 0., 0., -1.8));
+    let rejected = prepare_sdf_ligand(
+        v3000(&four, &[(1, 2, 1), (1, 3, 1), (1, 4, 1), (1, 5, 1)], false).as_bytes(),
+        SdfVersion::V3000,
+        options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+    );
+    assert!(rejected.is_err());
+}
+
+/// Explicit-H, parity-zero neutral methyl phosphate with P first, so no
+/// missing-H or unrelated rejection precedes the phosphorus decision.
+fn explicit_h_methyl_phosphate() -> (Vec<Atom<'static>>, Vec<Connection>) {
+    (
+        vec![
+            atom("P", 0., 0., 0.),
+            atom("O", 0.854, 0.854, 0.854),
+            atom("O", 0.912, -0.912, -0.912),
+            atom("O", -0.912, 0.912, -0.912),
+            atom("O", -0.912, -0.912, 0.912),
+            atom("C", -2.342, -0.912, 0.912),
+            atom("H", 0.912, -1.882, -0.912),
+            atom("H", -0.912, 0.912, -1.882),
+            atom("H", -2.705, 0.116, 0.912),
+            atom("H", -2.705, -1.425, 1.801),
+            atom("H", -2.705, -1.425, 0.023),
+        ],
+        vec![
+            (1, 2, 2),
+            (1, 3, 1),
+            (1, 4, 1),
+            (1, 5, 1),
+            (5, 6, 1),
+            (3, 7, 1),
+            (4, 8, 1),
+            (6, 9, 1),
+            (6, 10, 1),
+            (6, 11, 1),
+        ],
+    )
+}
+
+/// Explicit-H, parity-zero methylphosphine: trivalent P first.
+fn explicit_h_methylphosphine() -> (Vec<Atom<'static>>, Vec<Connection>) {
+    (
+        vec![
+            atom("P", 0., 0., 0.),
+            atom("C", 1.85, 0., 0.),
+            atom("H", -0.17, 1.41, 0.),
+            atom("H", -0.17, -0.70, 1.22),
+            atom("H", 2.213, 1.028, 0.),
+            atom("H", 2.213, -0.513, 0.889),
+            atom("H", 2.213, -0.513, -0.889),
+        ],
+        vec![
+            (1, 2, 1),
+            (1, 3, 1),
+            (1, 4, 1),
+            (2, 5, 1),
+            (2, 6, 1),
+            (2, 7, 1),
+        ],
+    )
+}
+
+#[test]
+fn public_validated_state_refuses_phosphorus_but_3d_preparation_admits_it() {
+    for (name, (atoms, bonds)) in [
+        ("oxophosphate", explicit_h_methyl_phosphate()),
+        ("phosphine", explicit_h_methylphosphine()),
+    ] {
+        for version in [SdfVersion::V2000, SdfVersion::V3000] {
+            let text = match version {
+                SdfVersion::V2000 => v2000(&atoms, &bonds, false),
+                SdfVersion::V3000 => v3000(&atoms, &bonds, false),
+            };
+            let document = match version {
+                SdfVersion::V2000 => fd_chem::gateway::parse_sdf_v2000(text.as_bytes()),
+                SdfVersion::V3000 => fd_chem::gateway::parse_sdf_v3000(text.as_bytes()),
+            }
+            .unwrap();
+            let record = document.single().unwrap();
+            assert!(!record.chiral_flag);
+            assert_eq!(record.atoms[0].symbol, "P");
+            assert_eq!(record.atoms[0].stereo_parity, 0);
+            assert_eq!(record.atoms[0].formal_charge, 0);
+            // Public source admission has no phosphorus stereo model.
+            let public = ValidatedChemicalState::from_sdf(text.as_bytes(), version, 1);
+            assert!(
+                public.is_err(),
+                "public {name} {version:?} unexpectedly accepted the complete parity-zero P fixture"
+            );
+            assert!(
+                matches!(
+                    public,
+                    Err(AdmissionError::Rejected {
+                        reason: NativeLigandRejection::UnsupportedElement { atom: AtomId(1), ref symbol },
+                        ..
+                    }) if symbol == "P"
+                ),
+                "public {name} {version:?} must reject phosphorus: {public:?}"
+            );
+            // The same bytes pass only through the separate 3D preparation route.
+            let prep = prepare_sdf_ligand(
+                text.as_bytes(),
+                version,
+                options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+            )
+            .unwrap_or_else(|e| panic!("3D {name} {version:?}: {e:?}"));
+            exact_source_coords(&prep);
+            assert_eq!(prep.source().atoms.len(), atoms.len());
+            assert!(prep
+                .hydrogens()
+                .iter()
+                .all(|h| matches!(h.atom, NativeAtomId::Source(_))));
+            assert_eq!(prep.charges().model, PartialChargeModel::ApproximateSigmaV1);
+            let p = prep
+                .prepared()
+                .atoms()
+                .iter()
+                .position(|a| a.id == NativeAtomId::Source(AtomId(1)))
+                .unwrap();
+            assert_eq!(
+                prep.prepared().xs_types().unwrap().1[p],
+                Some(XsAtomType::PP)
+            );
+        }
+    }
+}
+
+fn oxime(oxygen_y: f64) -> String {
+    let atoms = [
+        atom("C", -0.7, 1.2, 0.),
+        atom("C", 0., 0., 0.),
+        atom("N", 1.28, 0., 0.),
+        atom("O", 1.98, oxygen_y, 0.),
+        atom("H", 2.9, 1.0, 0.),
+    ];
+    v3000(&atoms, &[(1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 1)], false)
+}
+
+#[test]
+fn acyclic_imine_stereo_is_perceived_from_3d_and_fails_closed_when_ambiguous() {
+    let stereo = |text: &str| {
+        prepare_sdf_ligand(
+            text.as_bytes(),
+            SdfVersion::V3000,
+            options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+        )
+    };
+    let z = stereo(&oxime(1.1)).unwrap();
+    assert_eq!(z.stereo().double_bonds[0].stereo, BondStereo::Z);
+    assert_eq!(z.stereo().double_bonds[0].ref_a, Some(0));
+    assert_eq!(z.stereo().double_bonds[0].ref_b, Some(3));
+    let e = stereo(&oxime(-1.1)).unwrap();
+    assert_eq!(e.stereo().double_bonds[0].stereo, BondStereo::E);
+    // Collinear N substituent: no cis/trans can be read from the geometry.
+    assert!(stereo(&oxime(0.0)).is_err());
+    // Equivalent carbon substituents carry no stereo.
+    let acetone_oxime = v3000(
+        &[
+            atom("C", -0.7, 1.2, 0.),
+            atom("C", 0., 0., 0.),
+            atom("C", -0.7, -1.2, 0.),
+            atom("N", 1.28, 0., 0.),
+            atom("O", 1.98, 1.1, 0.),
+            atom("H", 2.9, 1.0, 0.),
+        ],
+        &[(1, 2, 1), (2, 3, 1), (2, 4, 2), (4, 5, 1), (5, 6, 1)],
+        false,
+    );
+    assert!(stereo(&acetone_oxime)
+        .unwrap()
+        .stereo()
+        .double_bonds
+        .is_empty());
+    // Azo N=N stays unsupported rather than guessed.
+    let azo = v3000(
+        &[
+            atom("C", -0.7, 1.0, 0.),
+            atom("N", 0., 0., 0.),
+            atom("N", 1.25, 0., 0.),
+            atom("C", 1.95, 1.0, 0.),
+        ],
+        &[(1, 2, 1), (2, 3, 2), (3, 4, 1)],
+        false,
+    );
+    assert!(stereo(&azo).is_err());
+}
