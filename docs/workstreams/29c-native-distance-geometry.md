@@ -57,6 +57,12 @@ single and non-first retained members directly into `EmbeddedPreparedMember`
 (`PreparedMolecule<NativeAtom>`, `EMBEDDED_SMILES_SCHEMA`) carrying
 `chemical_graph_id()`, `source_state_id()`, full H/charge/stereo ledgers,
 unrounded FP64 coordinates and ordered `member_id` / `member_seed` lineage.
+`rederive_member` reconstructs an authoritative `EmbeddedPreparedMember` from an
+admitted SMILES `Graph` and persisted explicit-atom coordinates through
+`Conformer::prepared_molecule` without re-embedding; `derive_member_seed(seed, member_id)`
+checks the deterministic `(seed, member_id)` seed relation, whereas copied
+`(member_id, member_seed)` labels do not prove that a historical `embed` attempt
+was rerun.
 Per-member preparation failures are recorded separately in
 `PreparedEnsemble::preparation_failures` (`MemberPreparationFailure`) alongside
 unchanged distance-geometry `Rejections` (`metric`, `geometry`, `duplicate`) and
@@ -71,8 +77,8 @@ benzene encodings, source identity, isotope parity, rejection of unresolved
 stereo-dependent centers, deterministic multi-member `PreparedEnsemble`
 retention across profiles (`Vina`, `Vinardo`, `Ad4`, `FerrumS0`), separate
 per-member preparation failure accounting without renumbering, shortfall and
-boundary invariants, and typed SMILES Vina adaptation across single and
-non-first conformers. Physical force-field relaxation, energy windows, strain,
+boundary invariants, and typed SMILES Vina adaptation and coordinate-based
+re-derivation across single and non-first conformers. Physical force-field relaxation, energy windows, strain,
 independent conformer-quality comparison and symmetry-aware ensemble retention
 remain separate WS29-B and C03/C04 gates.
 [Native ligand policies](29a-native-ligand-preparation.md) ·

@@ -328,6 +328,22 @@ fn retry_attempt_member_is_persisted_and_reopens() {
         "{}",
         text(&i)
     );
+    // Expected identities come from fd-chem's parse of the same SMILES fixture,
+    // not from the inspect output or the persisted bytes.
+    let graph = fd_chem::native_embedding::parse_smiles("C1CCCCCCC1").unwrap();
+    let graph_id = graph.chemical_graph_id().unwrap();
+    assert_eq!(
+        field(&text(&i), "chemical_graph_id").as_deref(),
+        Some(graph_id.as_str()),
+        "{}",
+        text(&i)
+    );
+    assert_eq!(
+        field(&text(&i), "source_state_id").as_deref(),
+        Some(graph.source().state_id()),
+        "{}",
+        text(&i)
+    );
 }
 
 #[test]

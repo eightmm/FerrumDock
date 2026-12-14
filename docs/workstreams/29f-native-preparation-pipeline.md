@@ -126,8 +126,11 @@ with `adapt_vina_ligand`) to return an `EmbeddedPreparedMember` directly, with
 no PDBQT and no extra chemistry or embedder. It holds the
 `PreparedMolecule<NativeAtom>` plus the single `prepare` call's full
 `HydrogenProvenance` rows (merged nonpolar H have `prepared_index == None`),
-`ChargeProvenance`, `stereo_atom_ids`, coordinate-free `chemical_graph_id()`
-and `source_state_id()`, so a store need not re-prepare or lose those histories.
+`ChargeProvenance`, `stereo_atom_ids` and the coordinate-free
+`chemical_graph_id()` and `source_state_id()` accessors, so code holding the
+in-memory member need not re-prepare it or lose those histories. (The later
+F03 `prepared-library` snapshot persists the member but re-derives it on
+reopen; see below.)
 
 - Admission is `NativeProfile::Vina` on SMILES-sourced graphs only. Other
   profiles, SDF-sourced graphs, a source state whose digest or atom origin
@@ -145,13 +148,15 @@ and `source_state_id()`, so a store need not re-prepare or lose those histories.
   compared with the graph, and per-atom unmerged charge values are still
   checked only through the existing I2a accounting.
 - `provenance.input_sha256` is the raw SMILES text digest (not a `.smi`
-  source-row digest), `molecule_id` (`source_state_id()`) the source state ID,
-  `chemical_graph_id()` the coordinate-independent `fd-native-chemical-graph-v1`
-  explicit-H graph digest, and `schema_version` is `native-smiles-graph-v1`
+  source-row digest), `molecule_id` the source state ID (returned by the
+  `source_state_id()` accessor), and `schema_version` is `native-smiles-graph-v1`
   (`EMBEDDED_SMILES_SCHEMA`), distinct from the SDF `native-sdf-graph-v1`;
   `preparation_options` records
   `reader=smiles-dg profile=fd-dg-v1 member_id=… member_seed=… graph=native-smiles-graph-v1 … hydrogen_geometry=fd-dg-v1 …`
   (generated H reuse the distance-geometry embedding; `native-local-h-v1` stays the 3D SDF policy).
+  `chemical_graph_id()`, the coordinate-independent `fd-native-chemical-graph-v1`
+  explicit-H graph digest, is an `EmbeddedPreparedMember` accessor computed
+  from the graph at preparation; it is not a `PreparationProvenance` field.
   `member_id`/`member_seed` are copied from the caller-supplied `Conformer` or
   `PreparedMember` and label the member; they do not attest that the seed was
   executed. Atoms keep `NativeAtomId::Source` (SMILES ordinal) and
@@ -163,7 +168,9 @@ and `source_state_id()`, so a store need not re-prepare or lose those histories.
   `PreparedEnsemble` batches ([WS29-C](29c-native-distance-geometry.md)) share
   the exact provider chemistry, `chemical_graph_id()` and `source_state_id()`
   while preserving distinct ascending `member_id` / `member_seed` lineage
-  without renumbering. Any CLI/library conformer store and persistent cache
+  without renumbering. When I2b landed no CLI/library conformer store existed.
+  The later experimental F03 `prepared-library` snapshot (below) stores one
+  member per `.smi` row; a multi-member conformer store and persistent cache
   integration remain future work.
 
 ## F02: Shared immutable state and cache
@@ -271,7 +278,12 @@ paths; an owner may move that one line).
   `Conformer::prepared_molecule` path, and stereo against the parsed SMILES)
   and must equal the stored member exactly, which covers typing, torsion tree
   and active count, charges and ledgers; attempt id/seed are range- and
-  seed-checked. `build` runs this same check before publication. Frame
+  seed-checked. `build` runs this same check before publication.
+  `inspect --row` prints `chemical_graph_id` and `source_state_id` for a
+  prepared row from that re-derived member. `source_state_id` is the persisted
+  `provenance.molecule_id`, which re-derivation requires to equal the parsed
+  SMILES source state; `chemical_graph_id` is not stored in the v1 entry and
+  is recomputed from the parsed stored SMILES on each load. Frame
   checks (offset 0 for row 1, contiguity, span within the manifest total,
   `Eof` only on the last row, exact entry count with no trailing bytes) run per
   shard. Manifest and shard files open `O_NOFOLLOW|O_NONBLOCK` with an

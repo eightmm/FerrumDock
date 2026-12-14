@@ -452,7 +452,7 @@ fn prepare_member(smiles: &str, seed: u64) -> Result<StoredMember, (Reason, Stri
     let conformer = ensemble
         .conformers
         .first()
-        .ok_or((Reason::EmbeddingFailed, "no conformer produced".to_string()))?;
+        .ok_or_else(|| (Reason::EmbeddingFailed, "no conformer produced".to_string()))?;
     let member = conformer
         .prepared_molecule(&graph, NativeProfile::Vina)
         .map_err(|e| (Reason::PrepareFailed, detail_text(e)))?;
@@ -1443,12 +1443,14 @@ fn describe_row(row: &Row) -> String {
             .collect();
         let _ = writeln!(
             s,
-            "atoms = {}\nactive_torsions = {}\nxs_types = {}\nmember_id = {}\nmember_seed = {}",
+            "atoms = {}\nactive_torsions = {}\nxs_types = {}\nmember_id = {}\nmember_seed = {}\nchemical_graph_id = {}\nsource_state_id = {}",
             mol.atoms.len(),
             mol.active_torsion_count,
             types.join(","),
             m.member.member_id,
-            m.member.member_seed
+            m.member.member_seed,
+            m.member.chemical_graph_id(),
+            m.member.source_state_id()
         );
     }
     s
