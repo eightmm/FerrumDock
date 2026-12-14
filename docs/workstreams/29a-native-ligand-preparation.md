@@ -126,6 +126,24 @@ in the pinned RDKit implementation. For supported C=C bonds, projected
 substituent geometry must resolve the configuration. Wedge/either codes,
 unresolved substituent equivalence, enhanced stereo collections and the
 detected ortho-substituted axial cases are rejected.
+
+`prepare_sdf_ligand_with_stereo_policy` adds an API-only, opt-in
+`NativeStereoPolicy::ObservedV2000CarbonParity3d`; `prepare_sdf_ligand` and
+`NativeLigandOptions` stay strict. With the chiral flag clear, a V2000 neutral
+carbon with distinct substituents and explicit parity 1/2 is admitted only if
+the unmodified source atom-block coordinates reproduce that parity and are
+robustly tetrahedral (the carbon lies inside its four neighbors, every three
+unit directions span at least 0.25 against 0.77 ideal, at most one generated H).
+N⁺, other elements, parity 0/3, tied substituents, planar or one-sided
+geometry, mirror/inverted marks and all V3000 records keep the strict errors.
+`stereo_provenance()` records the policy identifier
+(`native-stereo-v2000-observed-carbon-parity-3d-v1` versus
+`native-stereo-chiral-flag-v1`), the coordinate frame
+(`source-atom-block-3d-angstrom-v1`: unmodified source rows, never
+re-embedded; a permitted single implicit H is a locally derived fourth
+neighbor, so such centers are three-plus-one geometry rather than four source
+rows) and the atoms admitted only by observed parity; the source record is not rewritten and no flag is invented. CLI and
+manifest wiring is separate.
 [RDKit 2026.09.3 atom parity](https://github.com/rdkit/rdkit/blob/Release_2026_09_3/Code/GraphMol/Chirality.cpp#L3351-L3409) ·
 [Native stereo checks](../../crates/fd-chem/src/native_ligand/stereochemistry.rs)
 

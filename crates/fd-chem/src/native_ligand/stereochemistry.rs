@@ -1,5 +1,5 @@
 use super::graph::{source_id, Graph, Hybrid};
-use super::{NativeAtomId, NativeLigandError as Error};
+use super::{NativeAtomId, NativeLigandError as Error, NativeStereoPolicy};
 use crate::gateway::{BondStereo as SdfBondStereo, Isotope, SdfRecord, SdfVersion};
 use crate::stereo::{
     BondStereo, ChiralParity, DoubleBondStereo, StereoMetadata, TetrahedralCenter,
@@ -11,7 +11,8 @@ pub(super) fn validate(
     graph: &Graph,
     source: &SdfRecord,
     version: SdfVersion,
-) -> Result<StereoMetadata, Error> {
+    policy: NativeStereoPolicy,
+) -> Result<(StereoMetadata, Vec<usize>), Error> {
     for bond in &source.bonds {
         // 3D coordinates alone define parity; wedges are redundant there.
         if !matches!(
@@ -55,6 +56,7 @@ pub(super) fn validate(
     {
         return Err(Error::Limit("source and prepared atom ordering differ"));
     }
+    let mut observed = Vec::new();
     for (i, atom) in source.atoms.iter().enumerate() {
         let error = |why| Error::Atom(source_id(&graph.atoms[i]), why);
         let ordinary_center = graph.hybrid[i] == Hybrid::Tetrahedral
@@ -77,7 +79,17 @@ pub(super) fn validate(
         if !chiral && atom.stereo_parity == 0 {
             continue;
         }
-        if !chiral || !source.chiral_flag || !matches!(atom.stereo_parity, 1 | 2) {
+        // Opt-in: V2000 neutral carbon with explicit parity and a clear chiral
+        // flag is read as observed 3D parity, never as an absolute declaration.
+        let observed_carbon = !source.chiral_flag
+            && policy == NativeStereoPolicy::ObservedV2000CarbonParity3d
+            && version == SdfVersion::V2000
+            && graph.atoms[i].element == Element::C
+            && atom.formal_charge == 0;
+        if !chiral
+            || !(source.chiral_flag || observed_carbon)
+            || !matches!(atom.stereo_parity, 1 | 2)
+        {
             return Err(error(
                 "tetrahedral center requires consistent absolute CTfile parity",
             ));
@@ -104,6 +116,14 @@ pub(super) fn validate(
         }
         if tetrahedral_parity(graph, i, &neighbors) != Some(parity) {
             return Err(error("tetrahedral parity disagrees with the 3D conformer"));
+        }
+        if observed_carbon {
+            if !robust_tetrahedron(graph, i, &neighbors) {
+                return Err(error(
+                    "observed carbon parity requires robust source tetrahedral geometry",
+                ));
+            }
+            observed.push(i);
         }
         stereo.tetrahedral_centers.push(TetrahedralCenter {
             center_atom: i,
@@ -193,7 +213,41 @@ pub(super) fn validate(
         });
     }
     stereo.validate().map_err(Error::Stereo)?;
-    Ok(stereo)
+    Ok((stereo, observed))
+}
+
+/// The center lies strictly inside its four neighbors: every three unit
+/// directions span at least `OBSERVED_PARITY_MIN_SUBVOLUME` with one common
+/// orientation. Rejects planar, collapsed and one-sided (inverted-umbrella)
+/// geometry, and at most one neighbor may be a generated hydrogen.
+fn robust_tetrahedron(graph: &Graph, i: usize, neighbors: &[usize]) -> bool {
+    let generated = neighbors
+        .iter()
+        .filter(|&&j| matches!(graph.atoms[j].id, NativeAtomId::GeneratedHydrogen { .. }))
+        .count();
+    if neighbors.len() != 4 || generated > 1 {
+        return false;
+    }
+    let mut d = [Vec3::ZERO; 4];
+    for (direction, &j) in d.iter_mut().zip(neighbors) {
+        match (graph.atoms[j].position_angstrom - graph.atoms[i].position_angstrom)
+            .try_normalize(1e-6)
+        {
+            Ok(unit) => *direction = unit,
+            Err(_) => return false,
+        }
+    }
+    let det = |a: Vec3, b: Vec3, c: Vec3| a.cross(b).dot(c);
+    let volumes = [
+        det(d[1], d[2], d[3]),
+        -det(d[0], d[2], d[3]),
+        det(d[0], d[1], d[3]),
+        -det(d[0], d[1], d[2]),
+    ];
+    let sign = volumes[0].signum();
+    volumes
+        .iter()
+        .all(|v| v.signum() == sign && v.abs() >= super::OBSERVED_PARITY_MIN_SUBVOLUME)
 }
 
 fn tetrahedral_parity(graph: &Graph, i: usize, neighbors: &[usize]) -> Option<ChiralParity> {

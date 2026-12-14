@@ -47,6 +47,7 @@ impl ValidatedChemicalState {
     pub(crate) fn from_preparation_document(
         document: &SdfDocument,
         addition: HydrogenAddition,
+        stereo_policy: native_ligand::NativeStereoPolicy,
     ) -> Result<(Self, AdmittedGeometry), native_ligand::NativeLigandError> {
         let record = document
             .single()
@@ -68,6 +69,7 @@ impl ValidatedChemicalState {
             document.version,
             addition,
             state.bond_in_ring(),
+            stereo_policy,
         )?;
         Ok((state, geometry))
     }
