@@ -234,6 +234,18 @@ class TestNativePolicy(unittest.TestCase):
             {"target_id": "1ABC_LIG"}, raw_paths(self.root), self.targets, self.fd, None, policy
         )
 
+    def test_fixed_ion_records_reach_target_metadata_without_paths(self):
+        policy = PREP.resolve_native_policy(True, allow_fixed_zinc=True)
+        block = ComposedReceiptForgeryTests._ion_block()
+        report = {"receptor": {"options": "pdb x fixed-ions=zn-pdb-hetatm-v1", **block},
+                  "ligand": {"options": "y"}}
+        with Harness(self) as h, mock.patch.object(
+            PREP.subprocess, "run", self._report_run(report)
+        ):
+            res = self.one(h, policy)
+        self.assertEqual(res["native_preparation_receipt"], block)
+        self.assertNotIn(str(self.root), json.dumps(res["native_preparation_receipt"]))
+
     def test_gol_peg_joined_argv_and_cli(self):
         for gol, peg in ((False, False), (True, False), (False, True), (True, True)):
             with self.subTest(gol=gol, peg=peg), Harness(self) as h:
@@ -2513,6 +2525,546 @@ class ComposedReceiptForgeryTests(unittest.TestCase):
         self.assertEqual(out["retained_dms_group_count"], 0)
         self.assertEqual(out["retained_dms_hydrogen_provenance"], "none")
         self.assertEqual([c["source_center"] for c in out["ligand_observed_phosphorus_centers"]], [34, 35])
+
+
+class FixedIonReceiptForwardingTests(unittest.TestCase):
+    """Validated fixed-ion records reach the per-target receipt and nothing is inferred."""
+
+    ION_KINDS = (
+        ("allow_fixed_zinc", "zn-pdb-hetatm-v1", "ZN", "Zn"),
+        ("allow_fixed_divalent_ions", "divalent-pdb-hetatm-v1", "MG", "Mg"),
+    )
+    ZINC = {"allow_fixed_zinc": True}
+    TOKEN = "fixed-ions=zn-pdb-hetatm-v1"
+
+    def _run(self, report, raw=None, **flags):
+        with tempfile.TemporaryDirectory() as tmp:
+            text = json.dumps(report) if raw is None else raw
+            if text != "":
+                (Path(tmp) / "complex-preparation.json").write_text(text, encoding="utf-8")
+            return PREP._native_receipt(Path(tmp), PREP.resolve_native_policy(True, **flags))
+
+    @staticmethod
+    def _entry(**over):
+        return {**ComposedReceiptForgeryTests._ion_entry(), **over}
+
+    @staticmethod
+    def _block(rows=None, policy_id="zn-pdb-hetatm-v1"):
+        return ComposedReceiptForgeryTests._ion_block(policy_id, rows)
+
+    @classmethod
+    def _with_ions(cls, report, block=None, token=None):
+        rec = dict(report["receptor"])
+        rec["options"] = rec["options"] + " " + (cls.TOKEN if token is None else token)
+        rec.update(cls._block() if block is None else block)
+        return {**report, "receptor": rec}
+
+    @staticmethod
+    def _plain():
+        return {"receptor": {"options": "pdb x"}, "ligand": {"options": "y"}}
+
+    def _families(self):
+        fx = TestNativePolicy()
+        sulfate, dms = fx._sulfate_report(), fx._dms_report()
+        both = {**sulfate["receptor"], **dms["receptor"]}
+        both["options"] = "pdb x retain-sulfate=so4-ccd-v1 retain-dms=dms-ccd-v1"
+        peg = ComposedReceiptForgeryTests._peg_one_rec()
+        return {
+            "standalone": (self._plain(), {}),
+            "stereo": (
+                {"receptor": {"options": "pdb x"}, "ligand": {
+                    "options": "y", "stereo_policy": PREP.LIGAND_STEREO_POLICY,
+                    "stereo_coordinates": PREP.LIGAND_STEREO_COORDINATES,
+                    "observed_parity_source_atoms": [1],
+                }},
+                {"observed_v2000_carbon_stereo": True},
+            ),
+            "solvent": (
+                {"receptor": {
+                    "options": "pdb x", "retained_solvent_policy": PREP.SOLVENT_POLICY,
+                    "retained_solvent_group_count": 0, "retained_solvent_groups": [],
+                }, "ligand": {"options": "y"}},
+                {"retain_edo_gol": True},
+            ),
+            "sulfate": (sulfate, {"retain_sulfate": True}),
+            "dms": (dms, {"retain_dms": True}),
+            "sulfate+dms": (
+                {"receptor": both, "ligand": {"options": "y"}},
+                {"retain_sulfate": True, "retain_dms": True},
+            ),
+            "peg": ({"receptor": peg, "ligand": {"options": "y"}}, {"retain_peg": True}),
+            "gol_oh": (
+                {"receptor": {
+                    "options": "pdb x", "retained_solvent_policy": PREP.SOLVENT_POLICY,
+                    "retained_solvent_group_count": 0, "retained_solvent_groups": [],
+                    "modeled_gol_oh_policy": PREP.GOL_OH_POLICY, "modeled_gol_oh_count": 0,
+                    "modeled_gol_oh_hydrogens": [],
+                }, "ligand": {"options": "y"}},
+                {"model_gol_oh": True},
+            ),
+            "phosphorus": (
+                {"receptor": {"options": "pdb x"}, "ligand": {
+                    "options": "y", "atom_count": 5, "observed_phosphorus_centers": [],
+                    "phosphorus_stereo_policy":
+                        "native-stereo-v2000-observed-neutral-oxo-pv-parity-3d-v1",
+                }},
+                {"observed_v2000_phosphorus_stereo": True},
+            ),
+            "omission": (self._plain(), {"omit_incomplete_outside_box": True}),
+        }
+
+    def test_forwards_exact_records_for_both_policies_standalone_and_composed(self):
+        for flag, policy_id, code, element in self.ION_KINDS:
+            rows = [self._entry(residue_name=code, atom_name=code, element=element)]
+            block = self._block(rows, policy_id)
+            for label, (report, flags) in self._families().items():
+                with self.subTest(policy=policy_id, label=label):
+                    flags = {**flags, flag: True}
+                    before = self._run(report, **flags)
+                    got = self._run(
+                        self._with_ions(report, block, "fixed-ions=" + policy_id), **flags
+                    )
+                    self.assertEqual({k: got[k] for k in PREP.FIXED_ION_RECEIPT_KEYS}, block)
+                    others = {k for k in got if k not in PREP.FIXED_ION_RECEIPT_KEYS}
+                    self.assertEqual(others, set(before or {}))
+                    if label == "standalone":
+                        self.assertEqual(got, block)
+
+    def test_absent_and_enabled_zero_claims_keep_existing_output(self):
+        for flag, *_ in self.ION_KINDS:
+            flags = {flag: True}
+            self.assertIsNone(self._run(None, raw="", **flags))
+            self.assertIsNone(self._run(None, raw='{"receptor": {}}', **flags))
+            for raw in ("{", "null", "[]", '{"receptor": null}'):
+                with self.subTest(flag=flag, raw=raw), self.assertRaises(ValueError):
+                    self._run(None, raw=raw, **flags)
+            self.assertIsNone(self._run(self._plain(), **flags))
+            for label, (report, family) in self._families().items():
+                with self.subTest(flag=flag, label=label):
+                    got = self._run(report, **family, **flags)
+                    self.assertEqual(got, self._run(report, **family))
+        omit = {"omit_incomplete_outside_box": True, **self.ZINC}
+        self.assertEqual(
+            self._run(None, raw="", **omit),
+            {"incomplete_residue_omission": PREP._omission_receipt({})},
+        )
+        with self.assertRaises(ValueError):
+            self._run(None, raw="{", **omit)
+
+    def test_default_policy_rejects_present_invalid_reports(self):
+        self.assertIsNone(self._run(None, raw=""))
+        self.assertIsNone(self._run(self._plain()))
+        with self.assertRaisesRegex(ValueError, "unrequested fixed_ion receipt"):
+            self._run(self._with_ions(self._plain()))
+        with self.assertRaises(ValueError):
+            self._run(None, raw="{")
+
+    def _assert_rejected_everywhere(self, block, token=None, pattern="receptor report"):
+        for label, (report, family) in self._families().items():
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    self._run(self._with_ions(report, block, token), **family, **self.ZINC)
+
+    def test_rejects_partial_and_malformed_blocks(self):
+        good = self._block()
+        cases = [{k: v} for k, v in good.items()]
+        cases += [{k: v for k, v in good.items() if k != key} for key in good]
+        cases += [
+            {**good, **over} for over in (
+                {"fixed_ion_policy": "divalent-pdb-hetatm-v1"},
+                {"charge_domain": "other"}, {"ad4_compatible": True}, {"ad4_compatible": 0},
+                {"fixed_ion_count": 2}, {"fixed_ion_count": True},
+                {"fixed_ion_count": 0, "fixed_ions": []},
+                {"fixed_ions": {}}, {"fixed_ions": [None]},
+            )
+        ]
+        entry = self._entry()
+        cases += [self._block([{k: v for k, v in entry.items() if k != key}]) for key in entry]
+        cases += [self._block([self._entry(**over)]) for over in (
+            {"element": []}, {"element": "Mg"}, {"atom_name": {}}, {"residue_name": None},
+            {"formal_charge": 2.0}, {"model": "1"}, {"chain": 1}, {"residue_seq": "901"},
+            {"insertion_code": 1}, {"source_serial": None}, {"source_line": 0},
+            {"output_serial": "900"}, {"output_serial": None},
+            {"position_angstrom": [0.0, float("nan"), 0.0]}, {"position_angstrom": [0.0, 0.0]},
+            {"output_serials": 5}, {"source_hydrogens": 5}, {"source_hydrogens": [5]},
+        )]
+        for i, block in enumerate(cases):
+            with self.subTest(case=i):
+                self._assert_rejected_everywhere(block)
+
+    def test_rejects_contradictory_policy_tokens(self):
+        for token in (
+            "", "fixed-ions=divalent-pdb-hetatm-v1", self.TOKEN + " " + self.TOKEN,
+            self.TOKEN + " fixed-ions=divalent-pdb-hetatm-v1",
+            self.TOKEN + " fixed-ions=ca-pdb-hetatm-v1",
+        ):
+            with self.subTest(token=token):
+                self._assert_rejected_everywhere(self._block(), token, "selection provenance")
+        self._assert_rejected_everywhere({}, self.TOKEN, "selection provenance")
+        for options in (None, 7):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self._run({"receptor": {**self._block(), "options": options}}, **self.ZINC)
+
+    def test_rejects_ion_claims_when_the_ion_option_is_off(self):
+        for label, (report, family) in self._families().items():
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                self._run(self._with_ions(report), **family)
+
+    def test_rejects_duplicate_identities_between_ions(self):
+        second = self._entry(residue_seq=902, source_serial=9002, source_line=9011,
+                             output_serial=901)
+        self.assertEqual(
+            self._run(self._with_ions(self._plain(), self._block([self._entry(), second])),
+                      **self.ZINC)["fixed_ion_count"], 2)
+        for name in ("residue_seq", "source_serial", "source_line", "output_serial"):
+            with self.subTest(name=name):
+                block = self._block([self._entry(), {**second, name: self._entry()[name]}])
+                self._assert_rejected_everywhere(block, pattern="share")
+
+    def test_rejects_collisions_with_retained_family_records(self):
+        families = self._families()
+        fx = TestNativePolicy()
+        observed = fx._dms_report([fx._dms_group(observed=True)])
+        for report, flags, overrides in (
+            (*families["sulfate"], (
+                {"output_serial": 20}, {"source_serial": 30}, {"source_line": 40},
+                {"residue_seq": 301},
+            )),
+            (observed, {"retain_dms": True}, (
+                {"output_serial": 60}, {"source_serial": 650}, {"source_line": 750},
+                {"residue_seq": 501},
+            )),
+        ):
+            for over in overrides:
+                with self.subTest(flags=flags, over=over):
+                    bad = self._with_ions(report, self._block([self._entry(**over)]))
+                    with self.assertRaisesRegex(ValueError, "share"):
+                        self._run(bad, **flags, **self.ZINC)
+
+    def test_unvalidated_family_values_do_not_break_ion_identity_checks(self):
+        report, flags = self._families()["sulfate"]
+        for extra in ({"source_ordinals": [[1]]}, {"output_serial": {}}):
+            with self.subTest(extra=extra):
+                group = {**report["receptor"]["retained_sulfate_groups"][0], **extra}
+                families = [group]
+                got = PREP._fixed_ion_receipt(
+                    self._with_ions(report)["receptor"],
+                    PREP.resolve_native_policy(True, **flags, **self.ZINC), families,
+                )
+                self.assertEqual(got, self._block())
+
+    def test_unknown_entry_fields_are_not_forwarded(self):
+        block = self._block([self._entry(source_path="/tmp/x", extra=float("nan"))])
+        for label, (report, family) in self._families().items():
+            with self.subTest(label=label):
+                got = self._run(self._with_ions(report, block), **family, **self.ZINC)
+                self.assertEqual(got["fixed_ions"], [self._entry()])
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+class NativeReportBindingTests(unittest.TestCase):
+    """A v1 report must describe the hashed sources and the published artifacts."""
+
+    setUp = TestNativePolicy.setUp
+    _report_run = TestNativePolicy._report_run
+    SCHEMA = "ferrumdock-native-complex-preparation-v1"
+    ROW = {"target_id": "1ABC_LIG", "files": {
+        role: {"sha256": _sha(role)} for role in ("receptor", "reference", "start")
+    }}
+    DIGESTS = (
+        ("receptor", "source_sha256", _sha("receptor")),
+        ("ligand", "source_sha256", _sha("start")),
+        ("receptor", "receptor_pdbqt_sha256", _sha("receptor.pdbqt")),
+        ("receptor", "receptor_fdmol_sha256", _sha("receptor.fdmol")),
+        ("ligand", "ligand_pdbqt_sha256", _sha(PDBQT)),
+        ("ligand", "ligand_fdmol_sha256", _sha("ligand.fdmol")),
+    )
+    ION_FLAGS = {"allow_fixed_zinc": True}
+
+    def _v1(self, report):
+        out = {**report, "schema": self.SCHEMA}
+        for block in ("receptor", "ligand"):
+            out[block] = dict(report[block])
+        for block, field, value in self.DIGESTS:
+            out[block][field] = value
+        out["receptor"]["dropped_hetero_count"] = 0
+        return out
+
+    def _prepare(self, report, flags, row=None, raw=None):
+        shutil.rmtree(self.targets / "1ABC_LIG", ignore_errors=True)
+        with Harness(self) as h, mock.patch.object(
+            PREP.subprocess, "run", self._report_run(report, raw)
+        ):
+            return PREP._prepare_one_native(
+                row or self.ROW, raw_paths(self.root), self.targets, self.fd, None,
+                PREP.resolve_native_policy(True, **flags),
+            )
+
+    def _assert_rejected(self, report, flags, pattern="report", row=None, raw=None, error=ValueError):
+        with self.assertRaisesRegex(error, pattern) as caught:
+            self._prepare(report, flags, row, raw)
+        self.assertEqual(caught.exception.failure_stage, PREP.STAGE_OUTPUT_VERIFICATION)
+        self.assertEqual(list(self.targets.iterdir()), [])
+
+    def _consumers(self):
+        ions = FixedIonReceiptForwardingTests
+        families = ions()._families()
+        plain, sulfate, peg = (families[k][0] for k in ("standalone", "sulfate", "peg"))
+        return {
+            "standalone ion": (ions._with_ions(plain), self.ION_FLAGS),
+            "stereo": families["stereo"],
+            "sulfate": families["sulfate"],
+            "sulfate+ion": (ions._with_ions(sulfate), {"retain_sulfate": True, **self.ION_FLAGS}),
+            "peg": (peg, {"retain_peg": True}),
+            "peg+ion": (ions._with_ions(peg), {"retain_peg": True, **self.ION_FLAGS}),
+            "gol_oh": families["gol_oh"],
+            "phosphorus": families["phosphorus"],
+            "omission": families["omission"],
+        }
+
+    def test_bound_v1_report_publishes_the_same_receipt_as_the_legacy_report(self):
+        for label, (report, flags) in self._consumers().items():
+            with self.subTest(label=label):
+                legacy = self._prepare(report, flags)
+                bound = self._prepare(self._v1(report), flags)
+                self.assertEqual(bound, legacy)
+                self.assertTrue((self.targets / "1ABC_LIG" / "receptor.pdbqt").is_file())
+
+    def test_every_digest_is_required_exact_and_lower_case(self):
+        consumers = self._consumers()
+        for label in ("standalone ion", "sulfate", "peg", "omission"):
+            report, flags = consumers[label]
+            for block, field, value in self.DIGESTS:
+                for bad in ("0" * 64, value.upper(), value[:-1], value + "\n", 7, None):
+                    with self.subTest(label=label, field=(block, field), bad=bad):
+                        forged = self._v1(report)
+                        forged[block][field] = bad
+                        self._assert_rejected(forged, flags)
+                with self.subTest(label=label, missing=(block, field)):
+                    forged = self._v1(report)
+                    del forged[block][field]
+                    self._assert_rejected(forged, flags)
+
+    def test_source_digests_bind_receptor_and_start_and_never_the_reference(self):
+        report, flags = self._consumers()["standalone ion"]
+        for block, other in (("receptor", "start"), ("ligand", "reference"), ("ligand", "receptor")):
+            with self.subTest(block=block, other=other):
+                forged = self._v1(report)
+                forged[block]["source_sha256"] = _sha(other)
+                self._assert_rejected(forged, flags, "source_sha256")
+        for row in ({"target_id": "1ABC_LIG"}, {"target_id": "1ABC_LIG", "files": {}}):
+            with self.subTest(row=row):
+                self._assert_rejected(self._v1(report), flags, "source_sha256", row)
+                self.assertIn("native_preparation_receipt", self._prepare(report, flags, row))
+
+    def test_digest_claims_need_the_v1_schema_and_the_complete_group(self):
+        for label, (report, flags) in self._consumers().items():
+            for schema in (None, "ferrumdock-native-complex-preparation-v2", 1):
+                with self.subTest(label=label, schema=schema):
+                    forged = self._v1(report)
+                    forged["schema"] = schema
+                    self._assert_rejected(forged, flags, "schema")
+            with self.subTest(label=label, schema="omitted"):
+                forged = self._v1(report)
+                del forged["schema"]
+                self._assert_rejected(forged, flags, "schema")
+            for block, field, value in self.DIGESTS:
+                with self.subTest(label=label, only=(block, field)):
+                    partial = {**report, block: {**report[block], field: value}}
+                    self._assert_rejected(partial, flags, "schema")
+            with self.subTest(label=label, dropped="absent"):
+                forged = self._v1(report)
+                del forged["receptor"]["dropped_hetero_count"]
+                self._assert_rejected(forged, flags, "dropped_hetero_count")
+
+    def test_artifacts_changed_after_the_report_are_rejected(self):
+        report, flags = self._consumers()["standalone ion"]
+        writer = self._report_run(self._v1(report))
+        for name in ("receptor.pdbqt", "receptor.fdmol", "ligand.pdbqt", "ligand.fdmol"):
+            def tamper(cmd, _name=name, **kwargs):
+                result = writer(cmd, **kwargs)
+                path = Path(cmd[cmd.index("--out-dir") + 1]) / _name
+                path.write_text(path.read_text() + "\n")
+                return result
+
+            with self.subTest(name=name), mock.patch.object(self, "_report_run", lambda *_a: tamper):
+                self._assert_rejected(self._v1(report), flags, "does not match " + name)
+
+    def test_cohort_binds_the_indexed_source_hashes(self):
+        src, archive = _build_archive_and_manifest(
+            self.root, [{"target_id": "1ABC_LIG", "roles": _standard_roles("1ABC_LIG")}])
+        files = json.loads(src.read_text())["targets"][0]["files"]
+        sulfate = ({"retain_sulfate": True}, TestNativePolicy()._sulfate_report())
+        default = ({}, FixedIonReceiptForwardingTests._plain())
+        for label, (flags, base), role, raw, reason in (
+            ("start", sulfate, "start", None, None),
+            ("reference", sulfate, "reference", None, "ligand.source_sha256"),
+            ("default start", default, "start", None, None),
+            ("default reference", default, "reference", None, "ligand.source_sha256"),
+            ("default bad json", default, "start", "{", "Expecting property name"),
+        ):
+            report = self._v1(base)
+            report["receptor"]["source_sha256"] = files["receptor"]["sha256"]
+            report["ligand"]["source_sha256"] = files[role]["sha256"]
+            data = self.root / label.replace(" ", "-")
+            with self.subTest(label=label), Harness(self), mock.patch.object(
+                PREP.subprocess, "run", self._report_run(report, raw)
+            ):
+                row = PREP.prepare_cohort(
+                    src, archive, data, self.fd, data.with_suffix(".json"),
+                    native_prep=True, **flags,
+                )["targets"][0]
+            status = "prep_failed" if reason else "prepared"
+            self.assertEqual(row["prep_status"], status, row.get("rejection_reason"))
+            published = data / "targets_native" / "1ABC_LIG"
+            self.assertEqual(published.exists(), status == "prepared")
+            self.assertEqual("native_preparation_receipt" in row, label == "start")
+            if reason:
+                self.assertEqual(row["failure_stage"], PREP.STAGE_OUTPUT_VERIFICATION)
+                self.assertIn(reason, row["rejection_reason"])
+
+    def test_dropped_hetero_count_must_be_integer_zero_when_declared(self):
+        for label, (report, flags) in self._consumers().items():
+            for count in (1, -1, False, True, 0.0, "0", None):
+                for version, base in (("legacy", report), ("v1", self._v1(report))):
+                    with self.subTest(label=label, count=count, version=version):
+                        forged = {**base, "receptor": {**base["receptor"], "dropped_hetero_count": count}}
+                        self._assert_rejected(forged, flags, "dropped_hetero_count")
+
+    def test_ion_records_are_not_forwarded_with_drop_hetero_tokens(self):
+        consumers = self._consumers()
+        for label in ("standalone ion", "sulfate+ion", "peg+ion"):
+            report, flags = consumers[label]
+            for token in ("drop-hetero", "--drop-hetero", "drop-hetero=true", "--drop-hetero=1"):
+                with self.subTest(label=label, token=token):
+                    rec = report["receptor"]
+                    forged = {**report, "receptor": {**rec, "options": rec["options"] + " " + token}}
+                    for version in (forged, self._v1(forged)):
+                        self._assert_rejected(version, flags, "selection provenance")
+
+    # Modes whose valid report yields no receipt: a present report is still checked.
+    NO_RECEIPT_MODES = {
+        "default": {}, "infer-disulfides": {"infer_disulfides": True},
+        "zinc zero-ion": {"allow_fixed_zinc": True},
+        "divalent zero-ion": {"allow_fixed_divalent_ions": True},
+    }
+
+    def _invalid_reports(self, flags):
+        """label -> (report, raw, expected message) that must fail the row under flags."""
+        ions = FixedIonReceiptForwardingTests
+        plain = ions._plain()
+        v1 = self._v1(plain)
+        cases = {f"raw {raw}": (None, raw, pattern) for raw, pattern in (
+            ("{", "Expecting property name"), ("null", "parent is not an object"),
+            ("[]", "parent is not an object"), ('{"receptor": null}', "receptor is not an object"),
+            ('{"receptor": [], "ligand": {}}', "receptor is not an object"),
+            ('{"receptor": {}, "ligand": "y"}', "ligand is not an object"),
+            ('{"receptor": {}, "receptor": {}}', "repeats a key"),
+        )}
+        for block, field, value in self.DIGESTS:
+            for label, bad, pattern in (
+                ("mismatched", "0" * 64, "does not match"), ("missing", None, "missing or malformed"),
+            ):
+                forged = self._v1(plain)
+                forged[block][field] = bad
+                if bad is None:
+                    del forged[block][field]
+                cases[f"{label} {block}.{field}"] = (forged, None, pattern)
+            unbound = {**plain, block: {**plain[block], field: value}}
+            cases[f"schema-less {block}.{field}"] = (unbound, None, "schema")
+        cases["schema v2"] = ({**v1, "schema": self.SCHEMA[:-1] + "2"}, None, "schema")
+        cases["v1 without dropped count"] = (
+            {**v1, "receptor": {k: v for k, v in v1["receptor"].items() if k != "dropped_hetero_count"}},
+            None, "lacks dropped_hetero_count")
+        forged = self._v1(plain)
+        forged["receptor"].update(source_sha256="bad", dropped_hetero_count=3)
+        cases["bad source and dropped count"] = (forged, None, "dropped_hetero_count")
+        if flags.get("allow_fixed_zinc"):
+            opposite = ions._with_ions(plain, ions._block(
+                [ions._entry(residue_name="MG", atom_name="MG", element="Mg")],
+                "divalent-pdb-hetatm-v1"), "fixed-ions=divalent-pdb-hetatm-v1")
+        else:
+            opposite = ions._with_ions(plain)
+        for version, base in (("legacy", plain), ("v1", v1)):
+            rec = base["receptor"]
+            receptors = {
+                "dropped 3": ({**rec, "dropped_hetero_count": 3}, "dropped_hetero_count"),
+                "stray fixed_ion key": ({**rec, "fixed_ion_note": "x"}, "unrequested selection field"),
+                "partial ion block": ({**rec, "fixed_ion_policy": "zn-pdb-hetatm-v1"}, "fixed.ion"),
+                "empty ion block": ({**rec, **ions._block([])}, "fixed.ion"),
+                "opposite ion block": (
+                    {**opposite["receptor"], **{k: rec[k] for k in rec if k != "options"}}, "fixed.ion"),
+                "options 7": ({**rec, "options": 7}, "options are not a string"),
+            }
+            for token in ("hetero=drop-selected", "drop-hetero", "--drop-hetero",
+                          "fixed-ions=zn-pdb-hetatm-v1", "fixed-ions=divalent-pdb-hetatm-v1",
+                          "fixed-ions=zn-pdb-hetatm-v1 fixed-ions=zn-pdb-hetatm-v1",
+                          "fixed-ion=zn-pdb-hetatm-v1"):
+                receptors[f"options {token}"] = (
+                    {**rec, "options": "pdb x " + token}, "selection provenance")
+            for label, (receptor, pattern) in receptors.items():
+                cases[f"{version} {label}"] = ({**base, "receptor": receptor}, None, pattern)
+        return cases
+
+    def test_every_present_report_is_checked_in_every_mode_and_read_once(self):
+        plain = FixedIonReceiptForwardingTests._plain()
+        writer = self._report_run(None)
+
+        def unreadable(make):
+            def run(cmd, **kwargs):
+                result = writer(cmd, **kwargs)
+                make(Path(cmd[cmd.index("--out-dir") + 1]) / "complex-preparation.json")
+                return result
+            return lambda *_a: run
+
+        for mode, flags in self.NO_RECEIPT_MODES.items():
+            for report, raw in ((None, None), (plain, None), (self._v1(plain), None),
+                                (None, '{"receptor": {}}'), (None, '{"ligand": {"options": "y"}}')):
+                with self.subTest(mode=mode, valid=raw or report):
+                    shutil.rmtree(self.targets / "1ABC_LIG", ignore_errors=True)
+                    self.assertNotIn("native_preparation_receipt", self._prepare(report, flags, raw=raw))
+                    self.assertTrue((self.targets / "1ABC_LIG" / "receptor.pdbqt").is_file())
+            shutil.rmtree(self.targets / "1ABC_LIG", ignore_errors=True)
+            for label, (report, raw, pattern) in self._invalid_reports(flags).items():
+                with self.subTest(mode=mode, invalid=label):
+                    self._assert_rejected(report, flags, pattern, raw=raw)
+            for label, make, error in (
+                ("directory", Path.mkdir, OSError),
+                ("not utf-8", lambda path: path.write_bytes(b'{"receptor": "\xff"}'), ValueError),
+            ):
+                with self.subTest(mode=mode, unreadable=label), \
+                        mock.patch.object(self, "_report_run", unreadable(make)):
+                    self._assert_rejected(None, flags, "", error=error)
+
+        report, flags = self._consumers()["standalone ion"]
+        reads = []
+        for name in ("read_text", "read_bytes"):
+            original = getattr(Path, name)
+
+            def spy(path, *args, _original=original, **kwargs):
+                if path.parent == self.targets / "1ABC_LIG":
+                    reads.append(path.name)
+                return _original(path, *args, **kwargs)
+
+            patcher = mock.patch.object(Path, name, spy)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self._prepare(self._v1(report), flags)
+        self.assertEqual(reads.count("complex-preparation.json"), 1)
+        for name in ("receptor.pdbqt", "receptor.fdmol", "ligand.fdmol"):
+            self.assertEqual(reads.count(name), 1, name)
+
+    def test_isolated_receipt_checks_v1_structure_without_artifact_context(self):
+        report = self._v1(FixedIonReceiptForwardingTests._with_ions(
+            {"receptor": {"options": "pdb x"}, "ligand": {"options": "y"}}))
+        run = FixedIonReceiptForwardingTests()._run
+        self.assertIn("fixed_ions", run(report, **self.ION_FLAGS))
+        report["ligand"]["source_sha256"] = "bad"
+        with self.assertRaisesRegex(ValueError, "source_sha256"):
+            run(report, **self.ION_FLAGS)
 
 
 if __name__ == "__main__":
