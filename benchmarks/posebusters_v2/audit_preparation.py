@@ -15,6 +15,8 @@ import re
 
 SCHEMA = "fd-pb2-stage-diagnostics-v1"
 REPORT_SCHEMA = "fd-pb2-stage-audit-v2"
+SOURCE_SCHEMA = "fd-posebusters-v2-source-v1"
+SOURCE_STATUSES = ("indexed", "missing_source")
 STAGES = ("identity", "ligand", "receptor")
 STATUSES = ("pass", "fail", "blocked", "timeout")
 JOINED_STATUSES = ("prepared", "prep_failed", "missing_source")
@@ -34,8 +36,17 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def _nonempty_str(value):
+    return isinstance(value, str) and bool(value)
+
+
 def _reasons(cell, target, name):
-    """Reason labels from `reason` (string) or a `reasons` mapping/list."""
+    """Distinct reason labels from `reason` (string) or a `reasons` mapping/list.
+
+    A mapping value is either the flag `True` (label = key) or a non-empty
+    string (label = "key: value"); anything else is malformed, not a reason.
+    Identical labels are counted once per stage and target, first-seen order.
+    """
     out = []
     reason = cell.get("reason")
     if reason is not None:
@@ -47,21 +58,37 @@ def _reasons(cell, target, name):
     if isinstance(extra, dict):
         for key in sorted(extra):
             val = extra[key]
-            out.append(f"{key}: {val}" if isinstance(val, str) and val else str(key))
+            if not _nonempty_str(key):
+                raise ValueError(f"{target}: {name} reasons key must be a "
+                                 "non-empty string")
+            if val is True:
+                out.append(key)
+            elif _nonempty_str(val):
+                out.append(f"{key}: {val}")
+            else:
+                raise ValueError(f"{target}: {name} reasons[{key!r}] must be "
+                                 "true or a non-empty string")
     elif isinstance(extra, list):
-        out.extend(str(v) for v in extra)
+        for val in extra:
+            if not _nonempty_str(val):
+                raise ValueError(f"{target}: {name} reasons list labels must "
+                                 "be non-empty strings")
+            out.append(val)
     elif extra is not None:
         raise ValueError(f"{target}: {name} reasons must be a mapping or list")
-    return out or ["unspecified"]
+    return list(dict.fromkeys(out))
 
 
 def _stage(row, name, target):
     cell = row.get(name)
     if not isinstance(cell, dict) or cell.get("status") not in STATUSES:
         raise ValueError(f"{target}: invalid {name} stage status")
+    why = _reasons(cell, target, name)
     if cell["status"] == "pass":
+        if why:
+            raise ValueError(f"{target}: {name} pass carries failure reasons")
         return "pass", []
-    return cell["status"], _reasons(cell, target, name)
+    return cell["status"], why or ["unspecified"]
 
 
 def _hetero(row, target):
@@ -71,45 +98,139 @@ def _hetero(row, target):
     out = {}
     for code in sorted(cell):
         item = cell[code]
-        if not isinstance(item, dict):
+        if not _nonempty_str(code) or not isinstance(item, dict):
             raise ValueError(f"{target}: invalid hetero entry {code!r}")
         entry = {}
         for field in HETERO_FIELDS:
             count = item.get(field)
-            if type(count) is not int or count < 0:
+            low = 1 if field == "groups" else 0
+            if type(count) is not int or count < low:
                 raise ValueError(f"{target}: invalid hetero {field} for {code!r}")
             entry[field] = count
-        if entry["in_shell"] + entry["outside_shell"] + entry["unknown_box"] \
-                > entry["groups"]:
+        shell = entry["in_shell"] + entry["outside_shell"] + entry["unknown_box"]
+        if shell > entry["groups"]:
             raise ValueError(f"{target}: hetero {code!r} shell counts exceed groups")
+        if shell != entry["groups"]:
+            raise ValueError(
+                f"{target}: hetero {code!r} shell counts do not partition groups")
         out[code] = entry
     return out
 
 
-def _check_pins(diag, source_path, expected):
+def _is_sha(value):
+    return isinstance(value, str) and SHA_RE.fullmatch(value) is not None
+
+
+def _unique_object(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"source manifest has duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def load_source(path):
+    """Return (sha256, parsed object) computed from one read of the bytes."""
+    raw = Path(path).read_bytes()
+    return (hashlib.sha256(raw).hexdigest(),
+            json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object))
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, allow_nan=False)
+
+
+def _check_pins(diag, source_path, expected, manifest):
     for key in PINS:
-        if not SHA_RE.fullmatch(str(diag.get(key, ""))):
+        if not _is_sha(diag.get(key)):
             raise ValueError(f"missing or malformed {key}")
-    if diag["source_manifest_sha256"] != sha256_file(source_path):
+    digest, parsed = load_source(source_path)
+    if diag["source_manifest_sha256"] != digest:
         raise ValueError("source manifest digest does not match diagnostics pin")
+    try:
+        same = _canonical(manifest) == _canonical(parsed)
+    except (TypeError, ValueError):
+        same = False
+    if not same:
+        raise ValueError("source manifest contents do not match the pinned bytes")
+    if not isinstance(expected, dict):
+        raise ValueError("expected digests must be a mapping")
     for key, value in expected.items():
-        if value is not None and diag[key] != value:
+        if key not in PINS:
+            raise ValueError(f"unknown expected digest {key!r}")
+        if value is None:
+            continue
+        if not _is_sha(value):
+            raise ValueError(f"malformed expected {key}")
+        if diag[key] != value:
             raise ValueError(f"{key} does not match the expected digest")
+    return parsed
+
+
+def _strict_count(value):
+    return type(value) is int and value >= 0
+
+
+def _source_ids(manifest):
+    """Target IDs plus per-target `source_status` when supplied.
+
+    Only fields actually present are checked: schema, row source_status,
+    roster.count, summary.planned and summary.indexed (indexed only when every
+    row supplies source_status). A target-only manifest stays valid.
+    """
+    if not isinstance(manifest, dict):
+        raise ValueError("source manifest must be a JSON object")
+    if "schema" in manifest and manifest["schema"] != SOURCE_SCHEMA:
+        raise ValueError(f"source manifest schema must be {SOURCE_SCHEMA}")
+    rows = manifest.get("targets")
+    if not isinstance(rows, list):
+        raise ValueError("source manifest targets must be a list")
+    ids, status = [], {}
+    for row in rows:
+        tid = row.get("target_id") if isinstance(row, dict) else None
+        if not _nonempty_str(tid):
+            raise ValueError("source manifest target_id must be a non-empty string")
+        ids.append(tid)
+        if "source_status" in row:
+            if row["source_status"] not in SOURCE_STATUSES:
+                raise ValueError(f"{tid}: invalid source_status")
+            status[tid] = row["source_status"]
+    if len(set(ids)) != len(ids):
+        raise ValueError("source manifest has duplicate targets")
+    checks = []
+    for section, key in (("roster", "count"), ("summary", "planned")):
+        if section in manifest:
+            checks.append((section, key, len(ids)))
+    if "summary" in manifest and len(status) == len(ids):
+        checks.append(("summary", "indexed",
+                       sum(v == "indexed" for v in status.values())))
+    for section, key, want in checks:
+        block = manifest.get(section)
+        if not isinstance(block, dict):
+            raise ValueError(f"source manifest {section} must be an object")
+        if key not in block:
+            continue
+        if not _strict_count(block[key]) or block[key] != want:
+            raise ValueError(
+                f"source manifest {section}.{key} does not match target rows")
+    return ids, status
 
 
 def build_report(diag, manifest, source_path, expected=None):
-    if diag.get("schema") != SCHEMA:
+    if not isinstance(diag, dict) or diag.get("schema") != SCHEMA:
         raise ValueError(f"expected schema {SCHEMA}")
-    _check_pins(diag, source_path, expected or {})
-    ids = [row["target_id"] for row in manifest["targets"]]
-    if len(set(ids)) != len(ids):
-        raise ValueError("source manifest has duplicate targets")
+    manifest = _check_pins(diag, source_path,
+                           {} if expected is None else expected, manifest)
+    ids, source_status = _source_ids(manifest)
     rows = diag.get("targets")
     if not isinstance(rows, list):
         raise ValueError("diagnostics targets must be a list")
     seen, dup = {}, set()
     for row in rows:
         tid = row.get("target_id") if isinstance(row, dict) else None
+        if not _nonempty_str(tid):
+            raise ValueError("diagnostics target_id must be a non-empty string")
         if tid in seen:
             dup.add(tid)
         seen[tid] = row
@@ -121,7 +242,8 @@ def build_report(diag, manifest, source_path, expected=None):
             "target rows do not match the frozen source manifest: "
             f"duplicate={sorted(map(str, dup))} unknown={unknown} absent={absent}")
 
-    if diag.get("count") != len(rows):
+    count = diag.get("count")
+    if type(count) is not int or count != len(rows):
         raise ValueError("diagnostics count does not match target rows")
     targets = []
     stage_status = {s: Counter() for s in STAGES}
@@ -150,6 +272,13 @@ def build_report(diag, manifest, source_path, expected=None):
         stage_of = row.get("joined_stage")
         if stage_of is not None and not isinstance(stage_of, str):
             raise ValueError(f"{tid}: joined_stage must be a string or null")
+        if joined == "prepared" and stage_of is not None:
+            raise ValueError(f"{tid}: prepared joined_status has a failure stage")
+        if tid in source_status and \
+                (source_status[tid] == "missing_source") != (joined == "missing_source"):
+            raise ValueError(
+                f"{tid}: source_status {source_status[tid]} contradicts "
+                f"joined_status {joined}")
         if stage_of is not None:
             joined_stage[stage_of] += 1
         hetero = _hetero(row, tid)
@@ -216,7 +345,7 @@ def main():
                         help="exclusive-create JSON path; default stdout")
     args = parser.parse_args()
     diag = json.loads(args.diagnostics.read_text(encoding="utf-8"))
-    manifest = json.loads(args.source_manifest.read_text(encoding="utf-8"))
+    _, manifest = load_source(args.source_manifest)
     report = build_report(diag, manifest, args.source_manifest, {
         "joint_prep_manifest_sha256": args.joint_prep_manifest_sha256,
         "binary_sha256": args.binary_sha256})

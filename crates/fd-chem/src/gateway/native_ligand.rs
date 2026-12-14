@@ -48,6 +48,7 @@ impl ValidatedChemicalState {
         document: &SdfDocument,
         addition: HydrogenAddition,
         stereo_policy: native_ligand::NativeStereoPolicy,
+        observed_phosphorus: Option<native_ligand::NativeProfile>,
     ) -> Result<(Self, AdmittedGeometry), native_ligand::NativeLigandError> {
         let record = document
             .single()
@@ -70,6 +71,7 @@ impl ValidatedChemicalState {
             addition,
             state.bond_in_ring(),
             stereo_policy,
+            observed_phosphorus,
         )?;
         Ok((state, geometry))
     }
@@ -381,12 +383,21 @@ fn validate_source(
                 == 2
             && neighbors.iter().filter(|n| n.order == 1).count() == 2;
         if policy == AdmissionPolicy::Explicit {
+            // Public source admission has no phosphorus stereo model. Native
+            // preparation resolves its supported P states in Perceive3d.
+            if atom.symbol == "P" {
+                return Err(reject(
+                    atom.line,
+                    Reject::UnsupportedElement {
+                        atom: AtomId(atom.number),
+                        symbol: atom.symbol.clone(),
+                    },
+                ));
+            }
             let mut valence = atom_valence(AtomId(atom.number), &atom.symbol, atom.formal_charge)
                 .map_err(|reason| reject(atom.line, reason))?;
             if sulfonyl {
                 valence = valence.hexavalent();
-            } else if atom.symbol == "P" && neighbors.iter().any(|n| n.order == 2) {
-                valence = valence.pentavalent();
             }
             let used = neighbors.iter().map(|neighbor| neighbor.order).sum();
             valence

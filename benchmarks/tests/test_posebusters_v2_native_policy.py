@@ -73,6 +73,47 @@ def solvent_group(code="EDO", observed=True, legacy=False, seq=401, base=10, **o
     return g
 
 
+def reordered_hydrogens(g):
+    """Same CLI group with source_hydrogens and heavy source_serials listed in reverse."""
+    return {**g, "source_serials": g["source_serials"][::-1], "source_hydrogens": g["source_hydrogens"][::-1]}
+
+
+def output_position_corruptions(g):
+    """Observed group whose hydrogen output serials keep membership/distinctness but not position."""
+    heavy, _ = PREP.SOLVENT_CCD[g["residue_name"]]
+    pos = dict(zip(heavy, g["output_serials"]))
+    retained = {h["atom_name"]: h["output_serial"] for h in g["source_hydrogens"] if h["output_serial"] is not None}
+
+    def patched(fn):
+        hs = [dict(h) for h in g["source_hydrogens"]]
+        for h in hs:
+            fn(h)
+        return {**g, "source_hydrogens": hs}
+
+    def swap_c1_c2(h):
+        swap = {"C1": "C2", "C2": "C1"}
+        if h["parent_atom_name"] in swap:
+            h["merged_parent_output_serial"] = pos[swap[h["parent_atom_name"]]]
+
+    def retained_on_heavy(h):
+        if h["atom_name"] == "HO1":
+            h["output_serial"] = pos["O1"]
+
+    def swap_retained(h):
+        swap = {"HO1": "HO2", "HO2": "HO1"}
+        if h["atom_name"] in swap:
+            h["output_serial"] = retained[swap[h["atom_name"]]]
+
+    code, out = g["residue_name"], g["output_serials"]
+    return {
+        f"{code} C1/C2 merged parents swapped": patched(swap_c1_c2),
+        f"{code} retained H on unused heavy position": patched(retained_on_heavy),
+        f"{code} retained H serials swapped": patched(swap_retained),
+        f"{code} extra output serial": {**g, "output_serials": out + [max(out) + 100]},
+        f"{code} missing output serial": {**g, "output_serials": out[:-1]},
+    }
+
+
 def solvent_report(groups, **over):
     rec = {"options": "pdb x retain-solvent=edo-gol-ccd-v1", "retained_solvent_policy": "edo-gol-ccd-v1",
            "retained_solvent_group_count": len(groups), "retained_solvent_groups": groups}
@@ -876,6 +917,9 @@ class TestNativePolicy(unittest.TestCase):
             ([solvent_group("GOL", observed=False)], "modeled-heavy-only"),
             ([solvent_group("EDO"), solvent_group("GOL", observed=False, seq=402, base=30)], "mixed"),
             ([solvent_group("GOL"), solvent_group("EDO", seq=402, base=30)], "observed-source"),
+            # Position binding assumes no order of source_hydrogens/source_serials and no numbering.
+            ([reordered_hydrogens(solvent_group("EDO", base=77)),
+              reordered_hydrogens(solvent_group("GOL", seq=402, base=3))], "observed-source"),
         )
         for groups, want in cases:
             with self.subTest(want=want, n=len(groups)):
@@ -935,6 +979,9 @@ class TestNativePolicy(unittest.TestCase):
             "repeated residue identity": [e, {**gol, "residue_seq": e["residue_seq"]}],
             "groups share output serials": [e, {**gol, "output_serials": list(range(14, 14 + 9))}],
         }
+        for group in (e, gol, reordered_hydrogens(e), reordered_hydrogens(gol)):
+            for label, corrupt in output_position_corruptions(group).items():
+                bad[f"{label} (hydrogens {'reversed' if group['source_hydrogens'][0]['atom_name'] != 'H11' else 'CCD'})"] = [corrupt]
         for label, groups in bad.items():
             with self.subTest(label):
                 with self.assertRaises(ValueError):
@@ -1857,6 +1904,18 @@ class NewReceiptTests(unittest.TestCase):
         rec.update(modeled_gol_oh_policy=PREP.GOL_OH_POLICY, modeled_gol_oh_count=1,
                    modeled_gol_oh_hydrogens=[h])
         self.assertEqual(self.receipt(rec, model_gol_oh=True)["retained_solvent_hydrogen_provenance"], "mixed")
+        # A modeled outer hydroxyl H keeps its full-layout slot; observed ones keep theirs.
+        for name in ("HO1", "HO3"):
+            outer = copy.deepcopy(rec)
+            g = outer["retained_solvent_groups"][0]
+            g["source_hydrogens"] = [x for x in solvent_group("GOL")["source_hydrogens"] if x["atom_name"] != name]
+            idx = g["atom_names"].index(name[1:])
+            outer["modeled_gol_oh_hydrogens"][0].update(
+                atom_name=name, parent_atom_name=name[1:], parent_source_serial=g["source_serials"][idx],
+                parent_source_line=g["source_lines"][idx], parent_output_serial=g["output_serials"][idx],
+                output_serial=g["output_serials"][6 + int(name[-1]) - 1])
+            with self.subTest(modeled=name):
+                self.assertEqual(self.receipt(outer, model_gol_oh=True)["retained_solvent_hydrogen_provenance"], "mixed")
         for mutation in ("missing_identity", "missing_provenance", "swapped_output", "stale_token"):
             bad = copy.deepcopy(rec)
             g = bad["retained_solvent_groups"][0]
