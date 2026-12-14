@@ -68,6 +68,8 @@ executable digest equal to the joined manifest's, `rust_native` arm and identica
 target ids; any mismatch or duplicate is rejected. Statuses are `pass`, `fail`, `blocked`
 (source role gap, unsupported CLI switch, or the box-scoped `--omit-incomplete-outside-box`
 policy without a valid reference box) and `timeout`; joined decisions are copied unchanged.
+A stage killed by a signal (negative exit code) or that could not be executed (exit
+126/127) is `blocked` as `cli_unrunnable`, never a scientific `fail`.
 `hetero` counts HETATM groups per residue name by the named method
 `any-hetatm-atom-inside-reference-box-v1` (any atom in the closed reference box, no
 padding), with `unknown_box` when the box is unavailable. Output is exactly the

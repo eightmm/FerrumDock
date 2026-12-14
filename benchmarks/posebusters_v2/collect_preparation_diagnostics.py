@@ -71,14 +71,30 @@ def known_path_strings(known):
 
 
 SURROGATE_RE = re.compile("[\ud800-\udfff]")
+RAW_BYTE_RE = re.compile("[\udc80-\udcff]")  # surrogateescape stand-ins for raw bytes
+NON_RAW_SURROGATE_RE = re.compile("[\ud800-\udc7f\udd00-\udfff]")
+
+
+def _escaped(text):
+    """Backslash, quote and common control escapes, as Rust Debug prints them."""
+    return (text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+            .replace("\r", "\\r").replace("\t", "\\t"))
 
 
 def _spellings(path):
-    """Raw, whitespace-normalized and escaped (Rust Debug / Python repr / JSON) forms."""
-    forms = {path, " ".join(path.split()), repr(path)[1:-1], json.dumps(path)[1:-1]}
-    forms.add(_lossy(path))  # Rust Path::display() spells invalid UTF-8 as U+FFFD
-    forms.add(path.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-              .replace("\r", "\\r").replace("\t", "\\t"))
+    """Raw, lossy, escaped (Rust Debug / Python repr / JSON) and collapsed forms.
+
+    The product is bounded: whitespace {as is, collapsed} x rendering. Rust
+    Path::display() spells invalid UTF-8 as U+FFFD and Path Debug as \\xHH; hex
+    escapes are inserted after the other escapes so they are not re-escaped.
+    """
+    forms = set()
+    for text in (path, " ".join(path.split())):
+        lossy = _lossy(text)
+        forms.update((text, lossy, repr(text)[1:-1], json.dumps(text)[1:-1],
+                      json.dumps(lossy)[1:-1], _escaped(text), _escaped(lossy)))
+        forms.update(RAW_BYTE_RE.sub(lambda m, f=fmt: f % (ord(m.group()) - 0xDC00),
+                                     _escaped(text)) for fmt in ("\\x%02X", "\\x%02x"))
     return forms
 
 
@@ -91,20 +107,26 @@ def _lossy(text):
     return SURROGATE_RE.sub("\ufffd", text)
 
 
+def _utf8(text):
+    """UTF-8 bytes with raw-byte escapes restored; any other surrogate as U+FFFD."""
+    return NON_RAW_SURROGATE_RE.sub("\ufffd", text).encode("utf-8", "surrogateescape")
+
+
 def _byte_spellings(path):
     """Spellings of a known path as the native child can emit them, as bytes.
 
-    The raw form is os.fsencode(path), the real filesystem bytes whatever
-    charset this process decodes names with; the lossy form is what Rust's
-    Path::display() prints for the same bytes.
+    Raw candidates are os.fsencode(path), the real filesystem bytes whatever
+    charset this process decodes names with, and the UTF-8 bytes of the text,
+    so a literal Unicode path is still matched under an ASCII filesystem charset.
     """
+    raws = {_utf8(path)}
     try:
-        raw = os.fsencode(path)
+        raws.add(os.fsencode(path))
     except UnicodeEncodeError:
-        return set()
-    text = raw.decode("utf-8", "surrogateescape")
-    forms = {raw, raw.decode("utf-8", "replace").encode("utf-8")}
-    forms.update(f.encode("utf-8", "surrogateescape") for f in _spellings(text))
+        pass
+    forms = set(raws)
+    for raw in raws:
+        forms.update(_utf8(f) for f in _spellings(raw.decode("utf-8", "surrogateescape")))
     return forms
 
 
@@ -135,7 +157,7 @@ def redact_stream(data, known=()):
     U+FFFD).
     """
     if isinstance(data, str):
-        data = data.encode("utf-8", "replace")
+        data = _utf8(data)
     forms = {f for p in known_path_strings(known) for f in _byte_spellings(p) if f}
     if forms:
         data = _pattern(forms).sub(b"<path>", data)
@@ -312,8 +334,10 @@ def _run_stage(side, cmd, out_dir, timeout, known=(), cwd=None):
     except OSError as exc:
         return _cell("blocked", f"cli_unrunnable: {SUBCOMMAND[side]}: {type(exc).__name__}")
     if res.returncode != 0:
-        # Redact the full untranslated stream before any strip, split or line cut.
-        raw = redact_stream(res.stderr or res.stdout or b"", known).strip()
+        # Redact the full untranslated stream before any strip, split or line cut;
+        # whitespace-only stderr falls back to stdout.
+        err = res.stderr or b""
+        raw = redact_stream(err if err.strip() else res.stdout or b"", known).strip()
         text = " ".join(raw.splitlines()[:3])
         if res.returncode in (126, 127) or res.returncode < 0:
             return _cell("blocked", f"cli_unrunnable: {SUBCOMMAND[side]} exit {res.returncode}")

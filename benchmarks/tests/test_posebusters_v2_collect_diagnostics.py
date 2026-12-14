@@ -312,6 +312,24 @@ class TestCollector(Env):
         # an ordinary scientific failure stays a fail even with a usage-like keyword
         with run(return_value=subprocess.CompletedProcess(cmd, 1, "", "error: unknown option X")):
             self.assertEqual(MOD._run_stage("ligand", cmd, self.root, 5)["status"], "fail")
+        # a signal (negative code), exec failure or timeout is never a scientific
+        # result and never carries child text, on either side or stream
+        known = os.fsdecode(b"/fdq/SECRET\xff dir")
+        secret = b"error: contact 1.998 A bad /fdq/SECRET\xff dir/s.sdf\n"
+        for side, sub in MOD.SUBCOMMAND.items():
+            for code in (-11, -6, 126, 127):
+                for out, err in ((b"", secret), (secret, b" \n")):
+                    with self.subTest(side=side, code=code, stdout=bool(out)), \
+                            run(return_value=subprocess.CompletedProcess(cmd, code, out, err)):
+                        self.assertEqual(MOD._run_stage(side, cmd, self.root, 5, (known,)), {
+                            "status": "blocked", "reason": f"cli_unrunnable: {sub} exit {code}"})
+            with run(side_effect=subprocess.TimeoutExpired(cmd, 5, output=secret, stderr=secret)):
+                self.assertEqual(MOD._run_stage(side, cmd, self.root, 5, (known,)),
+                                 {"status": "timeout", "reason": f"{sub} exceeded 5s"})
+        # whitespace-only stderr keeps the informative, redacted stdout reason
+        with run(return_value=subprocess.CompletedProcess(cmd, 1, secret, b" \r\n\t\n")):
+            self.assertEqual(MOD._run_stage("ligand", cmd, self.root, 5, (known,)),
+                             {"status": "fail", "reason": "error: contact 1.998 A bad <path><path>"})
 
     def test_scrub_redacts_known_paths_with_spaces(self):
         known = ["/home/a b/work dir/src;1", "/tmp/x  y"]
@@ -347,6 +365,51 @@ class TestCollector(Env):
         # filesystem exceptions give a typed cause, never the raw repr with a name
         exc = FileNotFoundError(2, "No such file", "/tmp/secret name/x.sdf")
         self.assertEqual(MOD._reason(exc), "FileNotFoundError: ENOENT")
+        # Interior whitespace defeats the generic absolute-path fallback, so only
+        # whole known-path matching redacts these. Every spelling the native child
+        # can print is matched on the full stream before the line cut, whatever
+        # this process's filesystem charset (the suite runs under C and UTF-8).
+        spaced = b"/fdq/SECRETA  SECRETB\xff   SECRETC/work"
+        quoted = b'/fdq/SECRETA "SECRETB\xff SECRETC/work'
+        crlf = b"/fdq/\xc3\xa9SECRETA \r\nSECRETB\r\nSECRETC\r\nSECRETD/work"
+
+        def lossy(b):
+            return b.replace(b"\xff", b"\xef\xbf\xbd")
+
+        def escaped(b):
+            return (b.replace(b"\\", b"\\\\").replace(b'"', b'\\"').replace(b"\r", b"\\r")
+                    .replace(b"\n", b"\\n"))
+
+        def debug(b, hexed):
+            return escaped(b).replace(b"\xff", hexed)
+
+        cases = []  # (name, known str, emitted path bytes, Debug-quoted)
+        for name, raw in (("spaced", spaced), ("quoted", quoted)):
+            known = os.fsdecode(raw)
+            cases += [(f"{name} raw", known, raw, False),
+                      (f"{name} collapsed", known, b" ".join(raw.split()), False),
+                      (f"{name} lossy", known, lossy(raw), False),
+                      (f"{name} collapsed lossy", known, b" ".join(lossy(raw).split()), False),
+                      (f"{name} escaped lossy", known, escaped(lossy(raw)), True),
+                      (f"{name} debug upper hex", known, debug(raw, b"\\xFF"), True),
+                      (f"{name} debug lower hex", known, debug(raw, b"\\xff"), True)]
+        for name, known in (("crlf", os.fsdecode(crlf)), ("crlf literal", crlf.decode("utf-8"))):
+            cases += [(f"{name} raw", known, crlf, False),
+                      (f"{name} debug", known, debug(crlf, b""), True)]
+        for name, known, emitted, debug_quoted in cases:
+            token = b'"' + emitted + b'/s.sdf"' if debug_quoted else emitted + b"/s.sdf"
+            msg = b"error: contact 1.998 A\r\nbad " + token + b"\r\nl3\r\nl4 " + token + b"\r\n"
+            want = ("error: contact 1.998 A bad "
+                    + ('"<path><path>"' if debug_quoted else "<path><path>") + " l3")
+            streams = {"stderr": (b"", msg), "stdout": (msg, b" \r\n\t \n"),
+                       "surrogate text": ("", msg.decode("utf-8", "surrogateescape"))}
+            for stream, (out, err) in streams.items():
+                for code, status, prefix in ((1, "fail", ""), (2, "blocked", "cli_usage: ")):
+                    with self.subTest(case=name, stream=stream, code=code):
+                        with mock.patch.object(MOD.subprocess, "run", mock.Mock(
+                                return_value=subprocess.CompletedProcess(cmd, code, out, err))):
+                            cell = MOD._run_stage("ligand", cmd, self.root, 5, (known,))
+                        self.assertEqual(cell, {"status": status, "reason": prefix + want})
 
     def test_real_subprocess_crlf_path_is_redacted_before_line_cut(self):
         # A real child emits a filename with CRLF inside an error. Text-mode capture
@@ -469,6 +532,10 @@ class TestCollector(Env):
             out = MOD.scrub(f"bad {ch} /tmp/zzzz/x", known=["/tmp/zzzz"])
             self.assertEqual(out, "bad \ufffd <path><path>")
             out.encode("utf-8")
+        # any stray surrogate in child text or a known path is replaced, never raised
+        for ch in ("\ud800", "\udbff", "\udc00", "\udc7f", "\udd00", "\udfff"):
+            out = MOD.redact_stream(f"bad {ch} /tmp/zzzz/x", (f"/tmp/zz{ch}z", "/tmp/zzzz"))
+            self.assertEqual(out, "bad \ufffd <path>/x")
         info = self.src["targets"][1]["files"]["start"]
         info["sha256"] = "\\ud800"
         text = json.dumps(self.src).replace('"\\\\ud800"', '"\\ud800"')
