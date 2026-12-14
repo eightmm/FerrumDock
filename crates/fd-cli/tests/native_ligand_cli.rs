@@ -362,3 +362,118 @@ fn v2000_wedge_bonds_are_accepted_in_3d_and_rejected_for_2d_input() {
         .join("ligand.fdmol")
         .exists());
 }
+
+/// CHFClBr with explicit H and atom parity 2; the chiral flag is a parameter.
+fn parity_sdf(chiral: bool, version_tag: &str) -> String {
+    let atom = |x: f64, y: f64, z: f64, symbol: &str, parity: u8| {
+        format!("{x:10.4}{y:10.4}{z:10.4} {symbol:3} 0  0{parity:3}  0  0  0  0  0  0  0  0  0\n")
+    };
+    format!(
+        "parity\n     FerrumDock     3D\n\n  5  4  0  0{:>3}  0            999 {version_tag}\n{}{}{}{}{}  1  2  1  0  0  0  0\n  1  3  1  0  0  0  0\n  1  4  1  0  0  0  0\n  1  5  1  0  0  0  0\nM  END\n$$$$\n",
+        u8::from(chiral),
+        atom(0., 0., 0., "C", 2),
+        atom(0.8, 0.8, 0.8, "F", 0),
+        atom(1., -1., -1., "Cl", 0),
+        atom(-1.1, 1.1, -1.1, "Br", 0),
+        atom(-0.63, -0.63, 0.63, "H", 0),
+    )
+}
+
+#[test]
+fn observed_v2000_carbon_stereo_is_an_explicit_recorded_opt_in() {
+    let scratch = Scratch::new("observed-stereo");
+    let clear = scratch.path("clear.sdf");
+    let flagged = scratch.path("flagged.sdf");
+    fs::write(&clear, parity_sdf(false, "V2000")).unwrap();
+    fs::write(&flagged, parity_sdf(true, "V2000")).unwrap();
+    let prep = |sdf: &str, dir: &str, extra: &[&str]| {
+        let mut args = vec!["prepare-ligand-native", "--sdf", sdf, "--out-dir", dir];
+        args.extend_from_slice(extra);
+        bin(&args)
+    };
+
+    // Strict default is unchanged: the clear chiral flag with parity fails closed.
+    let strict_dir = scratch.path("strict");
+    let strict = prep(&clear, &strict_dir, &[]);
+    assert!(!strict.status.success());
+    assert!(
+        stderr(&strict).contains("absolute CTfile parity"),
+        "{}",
+        stderr(&strict)
+    );
+    assert!(!Path::new(&strict_dir).join("ligand.pdbqt").exists());
+
+    let observed_dir = scratch.path("observed");
+    assert_ok(&prep(
+        &clear,
+        &observed_dir,
+        &["--observed-v2000-carbon-stereo"],
+    ));
+    let report = fs::read_to_string(Path::new(&observed_dir).join("preparation.json")).unwrap();
+    assert!(
+        report.contains("\"stereo_policy\": \"native-stereo-v2000-observed-carbon-parity-3d-v1\""),
+        "{report}"
+    );
+    assert!(report.contains("\"stereo_coordinates\": \"source-atom-block-3d-angstrom-v1\""));
+    assert!(report.contains("\"observed_parity_source_atoms\": [1]"));
+    assert!(report.contains("stereo=native-stereo-v2000-observed-carbon-parity-3d-v1"));
+    assert!(report.ends_with("]\n}\n"));
+
+    // A flagged record needs no relaxation: identical molecule files, default
+    // report bytes unchanged (no stereo keys), opt-in only adds the receipt.
+    let default_dir = scratch.path("flagged-default");
+    let opt_dir = scratch.path("flagged-opt");
+    assert_ok(&prep(&flagged, &default_dir, &[]));
+    assert_ok(&prep(
+        &flagged,
+        &opt_dir,
+        &["--observed-v2000-carbon-stereo"],
+    ));
+    let default_report =
+        fs::read_to_string(Path::new(&default_dir).join("preparation.json")).unwrap();
+    assert!(!default_report.contains("stereo"));
+    let opt_report = fs::read_to_string(Path::new(&opt_dir).join("preparation.json")).unwrap();
+    assert!(opt_report.contains("\"observed_parity_source_atoms\": []"));
+    assert_eq!(
+        fs::read(Path::new(&default_dir).join("ligand.pdbqt")).unwrap(),
+        fs::read(Path::new(&opt_dir).join("ligand.pdbqt")).unwrap()
+    );
+
+    // Unsupported configurations are explicit usage errors, not silent no-ops.
+    let v3000 = scratch.path("v3000.sdf");
+    fs::write(&v3000, BUTANOL_V3000).unwrap();
+    for (tag, args) in [
+        (
+            "smiles",
+            vec!["--smiles", "CCO", "--observed-v2000-carbon-stereo"],
+        ),
+        (
+            "v3000",
+            vec!["--sdf", v3000.as_str(), "--observed-v2000-carbon-stereo"],
+        ),
+        (
+            "2d",
+            vec![
+                "--sdf",
+                clear.as_str(),
+                "--2d",
+                "--observed-v2000-carbon-stereo",
+            ],
+        ),
+    ] {
+        let out = scratch.path(tag);
+        let mut full = vec!["prepare-ligand-native", "--out-dir", out.as_str()];
+        full.extend(args);
+        let res = bin(&full);
+        assert!(!res.status.success(), "{tag}");
+        assert!(
+            stderr(&res).contains("--observed-v2000-carbon-stereo"),
+            "{tag}: {}",
+            stderr(&res)
+        );
+        assert!(!Path::new(&out).join("ligand.pdbqt").exists());
+    }
+
+    let help = bin(&["prepare-ligand-native", "--help"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--observed-v2000-carbon-stereo"));
+}

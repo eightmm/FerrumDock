@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import contextlib
 import datetime
 import hashlib
 from importlib.metadata import version
@@ -22,6 +23,7 @@ from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +36,179 @@ SCHEMA = "fd-posebusters-v2-prepared-v1"
 FACE_PADDING_ANGSTROM = 5.0
 MIN_BOX_SIZE_ANGSTROM = 20.0
 ALLOWED_ROLES = ("receptor", "reference", "references", "start")
+REQUIRED_PREP_ROLES = ("receptor", "reference", "start")
+NATIVE_TERMINI = "neutral-n"
+
+STAGE_MISSING_SOURCE = "missing_source"
+STAGE_SOURCE_EXTRACTION = "source_extraction"
+STAGE_LIGAND_PARSING = "ligand_parsing"
+STAGE_REFERENCE_IDENTITY = "reference_identity"
+STAGE_MEEKO_LIGAND_PREP = "meeko_ligand_prep"
+STAGE_MEEKO_RECEPTOR_PREP = "meeko_receptor_prep"
+STAGE_NATIVE_COMPLEX_PREP = "native_complex_prep"
+STAGE_OUTPUT_VERIFICATION = "output_verification"
+STAGE_UNKNOWN = "unknown"
+FAILURE_STAGES = (
+    STAGE_MISSING_SOURCE,
+    STAGE_SOURCE_EXTRACTION,
+    STAGE_LIGAND_PARSING,
+    STAGE_REFERENCE_IDENTITY,
+    STAGE_MEEKO_LIGAND_PREP,
+    STAGE_MEEKO_RECEPTOR_PREP,
+    STAGE_NATIVE_COMPLEX_PREP,
+    STAGE_OUTPUT_VERIFICATION,
+    STAGE_UNKNOWN,
+)
+
+
+@contextlib.contextmanager
+def _failure_stage(stage: str):
+    """Attach a machine-readable failure stage at the failing operation without altering the reason."""
+    try:
+        yield
+    except Exception as exc:
+        if getattr(exc, "failure_stage", None) is None:
+            exc.failure_stage = stage
+        raise
+
+
+def summarize_failure_stages(targets: list[dict]) -> dict[str, int]:
+    """Partition unsuccessful cohort rows (prep_failed + missing_source) by failure_stage."""
+    counts: Counter[str] = Counter()
+    for row in targets:
+        status = row["prep_status"]
+        if status == "prepared":
+            continue
+        stage = row.get("failure_stage")
+        if not isinstance(stage, str) or stage not in FAILURE_STAGES:
+            stage = STAGE_MISSING_SOURCE if status == "missing_source" else STAGE_UNKNOWN
+        counts[stage] += 1
+    return dict(sorted(counts.items()))
+
+
+def resolve_native_policy(
+    native_prep: bool,
+    infer_disulfides: bool = False,
+    omit_incomplete_outside_box: bool = False,
+    allow_fixed_zinc: bool = False,
+    allow_fixed_divalent_ions: bool = False,
+    observed_v2000_carbon_stereo: bool = False,
+    retain_edo_gol: bool = False,
+) -> dict:
+    """Resolve the named native receptor policy; unsupported HETATM always fails closed.
+
+    allow_fixed_zinc admits only the CLI's strictly validated PDB Zn(II) sites (Vina scoring);
+    every other HETATM is still rejected, and Zn-free structures prepare as before.
+    allow_fixed_divalent_ions is the separate Zn/Mg/Ca/Mn policy (CLI #227, Vina/Vinardo
+    only; the builder always scores with vina). It is mutually exclusive with
+    allow_fixed_zinc and recorded under its own hetero value, so results prepared under
+    the Zn-only or default policy are never mixed with it.
+
+    observed_v2000_carbon_stereo (ligand) and retain_edo_gol (receptor) are independent
+    opt-ins that never alias omission; each adds a name segment only when requested, so
+    the default policy name and bytes are unchanged.
+
+    Incomplete residues are rejected unless outside-box omission is requested; even
+    then the CLI keeps rejecting incomplete residues within its interaction shell.
+    """
+    if allow_fixed_zinc and allow_fixed_divalent_ions:
+        raise ValueError(
+            "--allow-fixed-zinc and --allow-fixed-divalent-ions are mutually exclusive"
+        )
+    if (
+        infer_disulfides or omit_incomplete_outside_box or allow_fixed_zinc
+        or allow_fixed_divalent_ions or observed_v2000_carbon_stereo or retain_edo_gol
+    ) and not native_prep:
+        raise ValueError(
+            "--infer-disulfides/--omit-incomplete-outside-box/--allow-fixed-zinc/"
+            "--allow-fixed-divalent-ions/--observed-v2000-carbon-stereo/--retain-edo-gol "
+            "require --native-prep"
+        )
+    hetero = (
+        "fixed-divalent-pdb" if allow_fixed_divalent_ions
+        else "fixed-zinc-pdb" if allow_fixed_zinc else "reject"
+    )
+    policy = {
+        "hetero": hetero,
+        "termini": NATIVE_TERMINI,
+        "disulfides": "infer" if infer_disulfides else "declared",
+        "omit_incomplete_outside_box": bool(omit_incomplete_outside_box),
+        "incomplete_residues": (
+            "omit-outside-box-reject-in-pocket" if omit_incomplete_outside_box else "reject"
+        ),
+    }
+    keys = ["hetero", "termini", "disulfides", "incomplete_residues"]
+    if observed_v2000_carbon_stereo:
+        policy["ligand_stereo"] = "observed-v2000-carbon-parity-3d"
+        keys.append("ligand_stereo")
+    if retain_edo_gol:
+        policy["solvent"] = "retain-edo-gol-ccd"
+        keys.append("solvent")
+    policy["name"] = "native-receptor-v1/" + "/".join(f"{k}={policy[k]}" for k in keys)
+    return policy
+
+
+DEFAULT_NATIVE_POLICY = resolve_native_policy(True)
+
+
+def _native_policy_switches(policy: dict) -> list[str]:
+    needed = []
+    if policy["disulfides"] != "declared":
+        needed.append("--disulfides")
+    if policy["omit_incomplete_outside_box"]:
+        needed.append("--omit-incomplete-outside-box")
+    if policy["hetero"] == "fixed-zinc-pdb":
+        needed.append("--allow-fixed-zinc")
+    if policy["hetero"] == "fixed-divalent-pdb":
+        needed.append("--allow-fixed-divalent-ions")
+    if policy.get("ligand_stereo"):
+        needed.append("--observed-v2000-carbon-stereo")
+    if policy.get("solvent"):
+        needed.append("--retain-edo-gol")
+    return needed
+
+
+def _native_receipt(stage_dir: Path, policy: dict) -> dict | None:
+    """Per-target source identities of the opt-in decisions, from the CLI's own report."""
+    if not (policy.get("ligand_stereo") or policy.get("solvent")):
+        return None
+    report = json.loads((stage_dir / "complex-preparation.json").read_text(encoding="utf-8"))
+    receipt: dict = {
+        "receptor_options": report["receptor"]["options"],
+        "ligand_options": report["ligand"]["options"],
+    }
+    if policy.get("ligand_stereo"):
+        lig = report["ligand"]
+        for key in ("stereo_policy", "stereo_coordinates", "observed_parity_source_atoms"):
+            if key not in lig:
+                raise ValueError(f"ligand report lacks {key}; opt-in stereo policy was not applied")
+        receipt["ligand_stereo_policy"] = lig["stereo_policy"]
+        receipt["ligand_observed_parity_source_atoms"] = lig["observed_parity_source_atoms"]
+    if policy.get("solvent"):
+        rec = report["receptor"]
+        if "retained_solvent_groups" not in rec:
+            raise ValueError("receptor report lacks retained_solvent_groups; retention was not applied")
+        receipt["retained_solvent_policy"] = rec["retained_solvent_policy"]
+        receipt["retained_solvent_groups"] = rec["retained_solvent_groups"]
+    return receipt
+
+
+def preflight_native_cli(ferrumdock_bin: Path, policy: dict) -> str:
+    """Once per run: fail closed when an opted-in switch is absent from the CLI help."""
+    needed = _native_policy_switches(policy)
+    if not needed:
+        return "not_required"
+    res = subprocess.run(
+        [str(ferrumdock_bin), "prepare-complex-native", "--help"],
+        capture_output=True, text=True, timeout=60,
+    )
+    help_text = (res.stdout or "") + (res.stderr or "")
+    missing = [f for f in needed if f not in help_text]
+    if res.returncode != 0 or missing:
+        raise ValueError(
+            f"ferrumdock binary does not support native policy switch(es): {', '.join(missing) or 'help failed'}"
+        )
+    return "supported"
 
 
 def torsion_stratum(active_torsions: int) -> str:
@@ -71,6 +246,7 @@ def compute_reference_box(heavy_coords: list[tuple[float, float, float]]) -> dic
     }
 
 
+@_failure_stage(STAGE_SOURCE_EXTRACTION)
 def _safe_extract_member(
     archive: zipfile.ZipFile, info: dict, dst_path: Path
 ) -> bytes:
@@ -88,14 +264,19 @@ def _safe_extract_member(
     return data
 
 
+@_failure_stage(STAGE_SOURCE_EXTRACTION)
 def _extract_raw_target(
     archive: zipfile.ZipFile, target_row: dict, raw_dir: Path
 ) -> dict[str, Path]:
     tid = target_row["target_id"]
     out_paths: dict[str, Path] = {}
     t_raw = raw_dir / tid
+    files = target_row.get("files") or {}
+    missing_roles = [r for r in REQUIRED_PREP_ROLES if not files.get(r)]
+    if missing_roles:
+        raise ValueError(f"missing indexed source role(s): {', '.join(missing_roles)}")
     for role in ALLOWED_ROLES:
-        info = target_row["files"].get(role)
+        info = files.get(role)
         if not info:
             continue
         filename = PurePosixPath(info["member"]).name
@@ -108,9 +289,15 @@ def _extract_raw_target(
     return out_paths
 
 
+@_failure_stage(STAGE_LIGAND_PARSING)
 def _parse_single_sdf(path: Path, role: str):
     Chem = pi.Chem
-    sup = Chem.SDMolSupplier(str(path), sanitize=True, removeHs=False, strictParsing=True)
+    try:
+        sup = Chem.SDMolSupplier(str(path), sanitize=True, removeHs=False, strictParsing=True)
+    except OSError as exc:
+        if not Path(path).is_file():
+            exc.failure_stage = STAGE_SOURCE_EXTRACTION
+        raise
     mols = [m for m in sup if m is not None]
     if len(sup) != 1 or len(mols) != 1:
         raise ValueError(f"expected single valid molecule in {role} ({path.name})")
@@ -120,6 +307,7 @@ def _parse_single_sdf(path: Path, role: str):
     return mol
 
 
+@_failure_stage(STAGE_REFERENCE_IDENTITY)
 def _match_start_to_ref_heavy(mol_start, mol_ref) -> tuple[dict[int, int], list[int], list[int]]:
     """Map heavy atom indices in mol_start -> mol_ref, verifying identity and chirality."""
     Chem = pi.Chem
@@ -176,6 +364,7 @@ def _match_start_to_ref_heavy(mol_start, mol_ref) -> tuple[dict[int, int], list[
     )
 
 
+@_failure_stage(STAGE_MEEKO_RECEPTOR_PREP)
 def _prepare_meeko_receptor(pdb_bytes: bytes) -> tuple[str, dict, dict, dict, dict]:
     """Strictly convert supplied _protein.pdb via Meeko Polymer, failing closed on missing/untemplated atoms."""
     pdb_text = pdb_bytes.decode("utf-8", errors="replace")
@@ -252,6 +441,7 @@ def _prepare_meeko_receptor(pdb_bytes: bytes) -> tuple[str, dict, dict, dict, di
     }
 
 
+@_failure_stage(STAGE_OUTPUT_VERIFICATION)
 def _run_fd_validation(ferrumdock_bin: Path, target_dir: Path) -> None:
     for role in ("receptor.fdmol", "ligand.fdmol"):
         res = subprocess.run(
@@ -273,6 +463,7 @@ def _run_fd_validation(ferrumdock_bin: Path, target_dir: Path) -> None:
         raise ValueError(f"score-complex vina failed: {(res.stderr or res.stdout).strip()[:240]}")
 
 
+@_failure_stage(STAGE_OUTPUT_VERIFICATION)
 def _write_reference_and_box(
     target_dir: Path,
     tid: str,
@@ -280,6 +471,7 @@ def _write_reference_and_box(
     serial_to_ref_idx: dict[int, int],
     ref_sdf_path: Path,
     rec_pdb_path: Path,
+    shared_box: dict | None = None,
 ) -> dict:
     ref_conf = mol_ref.GetConformer()
     heavy_rows = []
@@ -310,6 +502,8 @@ def _write_reference_and_box(
         json.dumps(graph_map, indent=2) + "\n", encoding="utf-8"
     )
     box = compute_reference_box(heavy_coords)
+    if shared_box is not None and box != shared_box:
+        raise ValueError("final box differs from the shared pre-preparation reference box")
     box["target_id"] = tid
     (target_dir / "box.json").write_text(json.dumps(box, indent=2) + "\n", encoding="utf-8")
     return box
@@ -322,62 +516,75 @@ def _prepare_one_meeko(
     ferrumdock_bin: Path,
 ) -> dict:
     tid = row["target_id"]
-    mol_ref = _parse_single_sdf(raw_paths["reference"], "reference")
-    mol_start = _parse_single_sdf(raw_paths["start"], "start")
-    start_to_ref, _, _ = _match_start_to_ref_heavy(mol_start, mol_ref)
+    with _failure_stage(STAGE_SOURCE_EXTRACTION):
+        ref_path = raw_paths["reference"]
+        start_path = raw_paths["start"]
+        rec_path = raw_paths["receptor"]
+    with _failure_stage(STAGE_LIGAND_PARSING):
+        mol_ref = _parse_single_sdf(ref_path, "reference")
+        mol_start = _parse_single_sdf(start_path, "start")
+    with _failure_stage(STAGE_REFERENCE_IDENTITY):
+        start_to_ref, _, _ = _match_start_to_ref_heavy(mol_start, mol_ref)
 
-    Chem = pi.Chem
-    mol_start_h = Chem.AddHs(mol_start, addCoords=True)
-    # AddHs preserves existing indices 0..mol_start.GetNumAtoms()-1.
-    lig_text, lig_bonds, lig_parents, lig_serial_of, active_torsions = pi.prepare_ligand(mol_start_h)
-    lig_meta = {
-        serial: (mol_start_h.GetAtomWithIdx(i).GetFormalCharge(), mol_start_h.GetAtomWithIdx(i).GetIsotope())
-        for i, serial in lig_serial_of.items()
-    }
-    serial_to_ref = {
-        lig_serial_of[start_idx]: ref_idx
-        for start_idx, ref_idx in start_to_ref.items()
-    }
-    if len(serial_to_ref) != len(start_to_ref):
-        raise ValueError("ligand heavy serial bijection incomplete")
+    with _failure_stage(STAGE_MEEKO_LIGAND_PREP):
+        Chem = pi.Chem
+        mol_start_h = Chem.AddHs(mol_start, addCoords=True)
+        # AddHs preserves existing indices 0..mol_start.GetNumAtoms()-1.
+        lig_text, lig_bonds, lig_parents, lig_serial_of, active_torsions = pi.prepare_ligand(mol_start_h)
+        lig_meta = {
+            serial: (mol_start_h.GetAtomWithIdx(i).GetFormalCharge(), mol_start_h.GetAtomWithIdx(i).GetIsotope())
+            for i, serial in lig_serial_of.items()
+        }
+        serial_to_ref = {
+            lig_serial_of[start_idx]: ref_idx
+            for start_idx, ref_idx in start_to_ref.items()
+        }
+        if len(serial_to_ref) != len(start_to_ref):
+            raise ValueError("ligand heavy serial bijection incomplete")
 
-    rec_text, rec_bonds, rec_parents, rec_meta, rec_info = _prepare_meeko_receptor(
-        raw_paths["receptor"].read_bytes()
-    )
+    with _failure_stage(STAGE_SOURCE_EXTRACTION):
+        rec_bytes = rec_path.read_bytes()
+    with _failure_stage(STAGE_MEEKO_RECEPTOR_PREP):
+        rec_text, rec_bonds, rec_parents, rec_meta, rec_info = _prepare_meeko_receptor(rec_bytes)
 
-    stage_dir = targets_dir / tid
-    if stage_dir.exists():
-        shutil.rmtree(stage_dir)
-    stage_dir.mkdir(parents=True)
-    try:
-        rec_bytes = rec_text.encode("ascii")
-        lig_bytes = lig_text.encode("ascii")
-        (stage_dir / "receptor.pdbqt").write_bytes(rec_bytes)
-        (stage_dir / "ligand.pdbqt").write_bytes(lig_bytes)
-        (stage_dir / "receptor.fdmol").write_text(
-            pi.manifest_text(
-                f"{tid}-receptor", "receptor", rec_bytes,
-                "posebusters-v2 protein PDB as supplied; Meeko rigid templates",
-                rec_parents, rec_bonds, rec_meta,
-            ),
-            encoding="ascii",
-        )
-        (stage_dir / "ligand.fdmol").write_text(
-            pi.manifest_text(
-                f"{tid}-ligand", "ligand", lig_bytes,
-                "posebusters-v2 ligand_start_conf.sdf; RDKit AddHs; Meeko defaults",
-                lig_parents, lig_bonds, lig_meta,
-            ),
-            encoding="ascii",
-        )
-        box = _write_reference_and_box(
-            stage_dir, tid, mol_ref, serial_to_ref,
-            raw_paths["reference"], raw_paths["receptor"],
-        )
-        _run_fd_validation(ferrumdock_bin, stage_dir)
-    except Exception:
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        raise
+    with _failure_stage(STAGE_OUTPUT_VERIFICATION):
+        stage_dir = targets_dir / tid
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
+        stage_dir.mkdir(parents=True)
+        try:
+            rec_bytes_out = rec_text.encode("ascii")
+            lig_bytes_out = lig_text.encode("ascii")
+            (stage_dir / "receptor.pdbqt").write_bytes(rec_bytes_out)
+            (stage_dir / "ligand.pdbqt").write_bytes(lig_bytes_out)
+            (stage_dir / "receptor.fdmol").write_text(
+                pi.manifest_text(
+                    f"{tid}-receptor", "receptor", rec_bytes_out,
+                    "posebusters-v2 protein PDB as supplied; Meeko rigid templates",
+                    rec_parents, rec_bonds, rec_meta,
+                ),
+                encoding="ascii",
+            )
+            (stage_dir / "ligand.fdmol").write_text(
+                pi.manifest_text(
+                    f"{tid}-ligand", "ligand", lig_bytes_out,
+                    "posebusters-v2 ligand_start_conf.sdf; RDKit AddHs; Meeko defaults",
+                    lig_parents, lig_bonds, lig_meta,
+                ),
+                encoding="ascii",
+            )
+            box = _write_reference_and_box(
+                stage_dir, tid, mol_ref, serial_to_ref,
+                ref_path, rec_path,
+            )
+            _run_fd_validation(ferrumdock_bin, stage_dir)
+            prepared_sha256 = {
+                fn: pi.sha256((stage_dir / fn).read_bytes())
+                for fn in ("receptor.pdbqt", "receptor.fdmol", "ligand.pdbqt", "ligand.fdmol", "box.json")
+            }
+        except Exception:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
 
     return {
         "prep_status": "prepared",
@@ -387,13 +594,11 @@ def _prepare_one_meeko(
         "box": box,
         "receptor_info": rec_info,
         "target_dir": str(stage_dir),
-        "prepared_sha256": {
-            fn: pi.sha256((stage_dir / fn).read_bytes())
-            for fn in ("receptor.pdbqt", "receptor.fdmol", "ligand.pdbqt", "ligand.fdmol", "box.json")
-        },
+        "prepared_sha256": prepared_sha256,
     }
 
 
+@_failure_stage(STAGE_OUTPUT_VERIFICATION)
 def _map_pdbqt_heavy_to_start(lig_pdbqt: str, mol_start) -> dict[int, int]:
     """Match prepared heavy PDBQT serials to start_conf atom indices by exact coordinates."""
     conf = mol_start.GetConformer()
@@ -421,60 +626,109 @@ def _prepare_one_native(
     targets_dir: Path,
     ferrumdock_bin: Path,
     cache_dir: Path | None,
+    policy: dict | None = None,
 ) -> dict:
     """Prepare a target using pure-Rust ferrumdock prepare-complex-native (separate WS29 arm)."""
     tid = row["target_id"]
-    mol_ref = _parse_single_sdf(raw_paths["reference"], "reference")
-    mol_start = _parse_single_sdf(raw_paths["start"], "start")
-    start_to_ref, _, _ = _match_start_to_ref_heavy(mol_start, mol_ref)
+    with _failure_stage(STAGE_SOURCE_EXTRACTION):
+        ref_path = raw_paths["reference"]
+        start_path = raw_paths["start"]
+        rec_path = raw_paths["receptor"]
+    with _failure_stage(STAGE_LIGAND_PARSING):
+        mol_ref = _parse_single_sdf(ref_path, "reference")
+        mol_start = _parse_single_sdf(start_path, "start")
+    with _failure_stage(STAGE_REFERENCE_IDENTITY):
+        start_to_ref, _, _ = _match_start_to_ref_heavy(mol_start, mol_ref)
+        # One box, fixed by the reference ligand before preparation, feeds both the
+        # omission switch and box.json; _write_reference_and_box rejects any drift.
+        ref_conf = mol_ref.GetConformer()
+        shared_box = compute_reference_box([
+            tuple(round(float(v), 6) for v in (pt.x, pt.y, pt.z))
+            for pt in (
+                ref_conf.GetAtomPosition(a.GetIdx())
+                for a in mol_ref.GetAtoms() if a.GetAtomicNum() > 1
+            )
+        ])
 
-    stage_dir = targets_dir / tid
-    if stage_dir.exists():
-        shutil.rmtree(stage_dir)
-    cmd = [
-        str(ferrumdock_bin), "prepare-complex-native",
-        "--pdb", str(raw_paths["receptor"]),
-        "--drop-hetero",
-        "--termini", "neutral-n",
-        "--sdf", str(raw_paths["start"]),
-        "--hydrogens", "keep",
-        "--scoring", "vina",
-        "--out-dir", str(stage_dir),
-    ]
-    if cache_dir is not None:
-        cmd.extend(["--cache-dir", str(cache_dir)])
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if res.returncode != 0:
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        msg = " ".join((res.stderr or res.stdout).strip().splitlines()[:3])
-        raise ValueError(msg[:240] or "prepare-complex-native failed")
+    policy = policy or DEFAULT_NATIVE_POLICY
+    with _failure_stage(STAGE_NATIVE_COMPLEX_PREP):
+        stage_dir = targets_dir / tid
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
+        # No --drop-hetero: the CLI rejects any receptor HETATM instead of stripping it;
+        # --allow-fixed-zinc / --allow-fixed-divalent-ions (opt-in, mutually exclusive)
+        # admit only their validated fixed-ion sites.
+        cmd = [
+            str(ferrumdock_bin), "prepare-complex-native",
+            "--pdb", str(rec_path),
+            "--termini", policy["termini"],
+            "--sdf", str(start_path),
+            "--hydrogens", "keep",
+            "--scoring", "vina",
+            "--out-dir", str(stage_dir),
+        ]
+        if policy["disulfides"] != "declared":
+            cmd.extend(["--disulfides", policy["disulfides"]])
+        if policy["hetero"] == "fixed-zinc-pdb":
+            cmd.append("--allow-fixed-zinc")
+        elif policy["hetero"] == "fixed-divalent-pdb":
+            cmd.append("--allow-fixed-divalent-ions")
+        if policy.get("ligand_stereo"):
+            cmd.append("--observed-v2000-carbon-stereo")
+        if policy.get("solvent"):
+            cmd.append("--retain-edo-gol")
+        if cache_dir is not None:
+            cmd.extend(["--cache-dir", str(cache_dir)])
+        # The box lives in private temp storage, never in the stage directory, so the
+        # omission box is the exact final box without leaking an extra published file.
+        with tempfile.TemporaryDirectory(prefix="fd-pb2-box-") as box_tmp:
+            if policy["omit_incomplete_outside_box"]:
+                box_path = Path(box_tmp) / "omit_box.json"
+                box_path.write_text(
+                    json.dumps({"center": shared_box["center"], "size": shared_box["size"]}) + "\n",
+                    encoding="utf-8",
+                )
+                cmd.extend(["--omit-incomplete-outside-box", str(box_path)])
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if res.returncode != 0:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            msg = " ".join((res.stderr or res.stdout).strip().splitlines()[:3])
+            raise ValueError(msg[:240] or "prepare-complex-native failed")
 
-    try:
-        lig_pdbqt = (stage_dir / "ligand.pdbqt").read_text(encoding="ascii")
-        serial_to_start = _map_pdbqt_heavy_to_start(lig_pdbqt, mol_start)
-        serial_to_ref = {s: start_to_ref[si] for s, si in serial_to_start.items()}
-        active_torsions = sum(1 for l in lig_pdbqt.splitlines() if l.startswith("BRANCH"))
-        box = _write_reference_and_box(
-            stage_dir, tid, mol_ref, serial_to_ref,
-            raw_paths["reference"], raw_paths["receptor"],
-        )
-        _run_fd_validation(ferrumdock_bin, stage_dir)
-    except Exception:
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        raise
+    with _failure_stage(STAGE_OUTPUT_VERIFICATION):
+        try:
+            lig_pdbqt = (stage_dir / "ligand.pdbqt").read_text(encoding="ascii")
+            serial_to_start = _map_pdbqt_heavy_to_start(lig_pdbqt, mol_start)
+            serial_to_ref = {s: start_to_ref[si] for s, si in serial_to_start.items()}
+            if len(serial_to_ref) != len(start_to_ref):
+                raise ValueError("native ligand heavy-atom bijection failed")
+            active_torsions = sum(1 for l in lig_pdbqt.splitlines() if l.startswith("BRANCH"))
+            box = _write_reference_and_box(
+                stage_dir, tid, mol_ref, serial_to_ref,
+                ref_path, rec_path, shared_box,
+            )
+            _run_fd_validation(ferrumdock_bin, stage_dir)
+            receipt = _native_receipt(stage_dir, policy)
+            prepared_sha256 = {
+                fn: pi.sha256((stage_dir / fn).read_bytes())
+                for fn in ("receptor.pdbqt", "receptor.fdmol", "ligand.pdbqt", "ligand.fdmol", "box.json")
+            }
+        except Exception:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
 
-    return {
+    meta = {
         "prep_status": "prepared",
         "prep_arm": "rust_native",
         "active_torsions": active_torsions,
         "torsion_stratum": torsion_stratum(active_torsions),
         "box": box,
         "target_dir": str(stage_dir),
-        "prepared_sha256": {
-            fn: pi.sha256((stage_dir / fn).read_bytes())
-            for fn in ("receptor.pdbqt", "receptor.fdmol", "ligand.pdbqt", "ligand.fdmol", "box.json")
-        },
+        "prepared_sha256": prepared_sha256,
     }
+    if receipt is not None:
+        meta["native_preparation_receipt"] = receipt
+    return meta
 
 
 def prepare_cohort(
@@ -486,8 +740,19 @@ def prepare_cohort(
     native_prep: bool = False,
     limit: int = 0,
     cache_dir: Path | None = None,
+    infer_disulfides: bool = False,
+    omit_incomplete_outside_box: bool = False,
+    allow_fixed_zinc: bool = False,
+    allow_fixed_divalent_ions: bool = False,
+    observed_v2000_carbon_stereo: bool = False,
+    retain_edo_gol: bool = False,
 ) -> dict:
     """Prepare PoseBusters v2 targets cleanly and emit a 308-row manifest retaining failures."""
+    policy = resolve_native_policy(
+        native_prep, infer_disulfides, omit_incomplete_outside_box, allow_fixed_zinc,
+        allow_fixed_divalent_ions, observed_v2000_carbon_stereo, retain_edo_gol,
+    )
+    preflight = preflight_native_cli(ferrumdock_bin, policy) if native_prep else None
     pi.load_backend()
     src = json.loads(source_manifest_path.read_text(encoding="utf-8"))
     if src.get("schema") != "fd-posebusters-v2-source-v1":
@@ -512,18 +777,26 @@ def prepare_cohort(
             }
             if row["source_status"] != "indexed":
                 base["prep_status"] = "missing_source"
+                base["failure_stage"] = STAGE_MISSING_SOURCE
                 base["rejection_reason"] = f"missing roles: {row.get('missing_roles')}"
                 out_targets.append(base)
                 continue
             try:
-                raw_paths = _extract_raw_target(archive, row, raw_dir)
+                with _failure_stage(STAGE_SOURCE_EXTRACTION):
+                    raw_paths = _extract_raw_target(archive, row, raw_dir)
                 if native_prep:
-                    prep_meta = _prepare_one_native(row, raw_paths, targets_dir, ferrumdock_bin, cache_dir)
+                    prep_meta = _prepare_one_native(
+                        row, raw_paths, targets_dir, ferrumdock_bin, cache_dir, policy
+                    )
                 else:
                     prep_meta = _prepare_one_meeko(row, raw_paths, targets_dir, ferrumdock_bin)
                 base.update(prep_meta)
             except Exception as exc:
+                stage = getattr(exc, "failure_stage", None)
                 base["prep_status"] = "prep_failed"
+                base["failure_stage"] = (
+                    stage if isinstance(stage, str) and stage in FAILURE_STAGES else STAGE_UNKNOWN
+                )
                 base["rejection_reason"] = str(exc)
             out_targets.append(base)
             if idx % 25 == 0 or idx == len(rows):
@@ -534,6 +807,7 @@ def prepare_cohort(
     strata_counts = dict(
         Counter(r["torsion_stratum"] for r in out_targets if r["prep_status"] == "prepared")
     )
+    failure_stages = summarize_failure_stages(out_targets)
     manifest = {
         "schema": SCHEMA,
         "generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -541,6 +815,10 @@ def prepare_cohort(
         "source_manifest_sha256": pi.sha256(source_manifest_path.read_bytes()),
         "ferrumdock_bin_sha256": pi.sha256(ferrumdock_bin.read_bytes()),
         "tools": {p: version(p) for p in ("rdkit", "meeko")},
+        **(
+            {"native_preparation_policy": {**policy, "cli_preflight": preflight}}
+            if native_prep else {}
+        ),
         "box_contract": {
             "policy": "known-pocket-holo-redocking",
             "face_padding_angstrom": FACE_PADDING_ANGSTROM,
@@ -552,6 +830,7 @@ def prepare_cohort(
             "prep_failed": status_counts.get("prep_failed", 0),
             "missing_source": status_counts.get("missing_source", 0),
             "prepared_torsion_strata": dict(sorted(strata_counts.items())),
+            "failure_stages": failure_stages,
         },
         "targets": out_targets,
     }
@@ -576,9 +855,32 @@ def main() -> None:
     parser.add_argument("--ferrumdock", type=Path, required=True)
     parser.add_argument("--native-prep", action="store_true")
     parser.add_argument("--cache-dir", type=Path)
+    parser.add_argument("--infer-disulfides", action="store_true",
+                        help="native-only: pass --disulfides infer")
+    parser.add_argument("--omit-incomplete-outside-box", action="store_true",
+                        help="native-only: omit incomplete residues far from the final reference box")
+    parser.add_argument("--allow-fixed-zinc", action="store_true",
+                        help="native-only: pass --allow-fixed-zinc (validated PDB Zn(II) kept as fixed ions)")
+    parser.add_argument("--allow-fixed-divalent-ions", action="store_true",
+                        help="native-only: pass --allow-fixed-divalent-ions (validated PDB Zn/Mg/Ca/Mn "
+                             "kept as fixed ions; mutually exclusive with --allow-fixed-zinc)")
+    parser.add_argument("--observed-v2000-carbon-stereo", action="store_true",
+                        help="native-only: pass --observed-v2000-carbon-stereo (observed-parity neutral "
+                             "carbon centers of a V2000 start SDF)")
+    parser.add_argument("--retain-edo-gol", action="store_true",
+                        help="native-only: pass --retain-edo-gol (complete neutral unlinked EDO/GOL "
+                             "kept as fixed receptor atoms; never omitted)")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
+    try:
+        resolve_native_policy(
+            args.native_prep, args.infer_disulfides, args.omit_incomplete_outside_box,
+            args.allow_fixed_zinc, args.allow_fixed_divalent_ions,
+            args.observed_v2000_carbon_stereo, args.retain_edo_gol,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     out_path = args.out or (
         args.data_dir / ("prepared_native_manifest.json" if args.native_prep else "prepared_manifest.json")
@@ -592,6 +894,12 @@ def main() -> None:
         native_prep=args.native_prep,
         limit=args.limit,
         cache_dir=args.cache_dir.resolve() if args.cache_dir else None,
+        infer_disulfides=args.infer_disulfides,
+        omit_incomplete_outside_box=args.omit_incomplete_outside_box,
+        allow_fixed_zinc=args.allow_fixed_zinc,
+        allow_fixed_divalent_ions=args.allow_fixed_divalent_ions,
+        observed_v2000_carbon_stereo=args.observed_v2000_carbon_stereo,
+        retain_edo_gol=args.retain_edo_gol,
     )
     print(json.dumps(manifest["summary"], indent=2, sort_keys=True))
 

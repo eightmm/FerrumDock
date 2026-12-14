@@ -307,3 +307,15 @@ or synthetic PDBQT, native export roundtrip where supported, existing
 prepared-only regression. Test with/without external tool installed,
 no automatic invocation on unsupported input. Report coverage by stratum,
 not just accuracy on accepted easy molecules. Native default gated by G.
+
+## CLI opt-in: observed V2000 carbon parity
+
+`prepare-ligand-native` and `prepare-complex-native` accept
+`--observed-v2000-carbon-stereo` (3D V2000 `--sdf` only; SMILES, `--2d` and
+V3000 fail with a usage error). It selects
+`NativeStereoPolicy::ObservedV2000CarbonParity3d`; the default stays strict.
+The option is independent of the receptor retention switch, is appended to the
+cache option text only when set (default option text, IDs and report bytes are
+unchanged), and adds `stereo_policy`, `stereo_coordinates` and
+`observed_parity_source_atoms` (1-based source atom numbers; `[]` when the
+chiral flag was set) to `preparation.json`.
