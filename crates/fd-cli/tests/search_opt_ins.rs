@@ -5,6 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::LazyLock;
 
 use fd_chem::sha256_hex;
 
@@ -32,8 +33,13 @@ fn scratch(label: &str) -> PathBuf {
     dir
 }
 
-/// Fast 3ptb CPU dock with extra flags; returns the process output.
+/// Fast 3ptb CPU dock with seed 11 and extra flags; returns the process output.
 fn dock(out: &Path, extra: &[&str]) -> Output {
+    dock_seeded(out, &[&["--seed", "11"], extra].concat())
+}
+
+/// Fast 3ptb CPU dock whose seeding flags lead `tail`.
+fn dock_seeded(out: &Path, tail: &[&str]) -> Output {
     let (receptor, ligand, boxj) = (
         fixture("receptor.fdmol"),
         fixture("ligand.fdmol"),
@@ -54,15 +60,28 @@ fn dock(out: &Path, extra: &[&str]) -> Output {
         "4",
         "--mc-steps",
         "40",
-        "--seed",
-        "11",
     ];
-    args.extend_from_slice(extra);
+    args.extend_from_slice(tail);
     bin(&args)
 }
 
+/// Default-flag run, written once per test process and only read afterwards.
+static BASE: LazyLock<PathBuf> = LazyLock::new(|| {
+    let out = scratch("shared-base").join("run");
+    let output = dock(&out, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    out
+});
+
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Requires a usage error (exit 2) whose stderr names `needle`.
+fn assert_usage_error(output: &Output, needle: &str, context: &str) {
+    let err = stderr(output);
+    assert_eq!(output.status.code(), Some(2), "{context}: {err}");
+    assert!(err.contains(needle), "{context}: {err}");
 }
 
 fn manifest(dir: &Path) -> String {
@@ -143,11 +162,7 @@ const FAR_TARGET: [f64; 3] = [3.807, 13.627, 15.496];
 
 #[test]
 fn defaults_leave_the_manifest_free_of_opt_in_keys() {
-    let dir = scratch("defaults");
-    let out = dir.join("run");
-    let output = dock(&out, &[]);
-    assert!(output.status.success(), "{}", stderr(&output));
-    let text = manifest(&out);
+    let text = manifest(&BASE);
     for key in [
         "restraint_count",
         "restraints_sha256",
@@ -156,7 +171,7 @@ fn defaults_leave_the_manifest_free_of_opt_in_keys() {
     ] {
         assert!(!text.contains(key), "default manifest must not carry {key}");
     }
-    assert_finite_scores(&out);
+    assert_finite_scores(&BASE);
 }
 
 #[test]
@@ -203,17 +218,7 @@ fn incompatible_combinations_are_usage_errors_before_any_work() {
     ];
     for (n, (extra, needle)) in cases.iter().enumerate() {
         let output = dock(&dir.join(format!("case{n}")), extra);
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "{extra:?}: {}",
-            stderr(&output)
-        );
-        assert!(
-            stderr(&output).contains(needle),
-            "{extra:?}: {}",
-            stderr(&output)
-        );
+        assert_usage_error(&output, needle, &format!("{extra:?}"));
         assert!(
             !dir.join(format!("case{n}")).join("manifest.json").exists(),
             "{extra:?} wrote a manifest"
@@ -249,12 +254,7 @@ fn malformed_and_unresolvable_restraint_files_are_usage_errors() {
     for (n, (text, needle)) in bad.iter().enumerate() {
         let path = write_restraints(&dir, &format!("bad{n}.json"), text);
         let output = dock(&dir.join(format!("run{n}")), &["--restraints-json", &path]);
-        assert_eq!(output.status.code(), Some(2), "{text}: {}", stderr(&output));
-        assert!(
-            stderr(&output).contains(needle),
-            "{text}: {}",
-            stderr(&output)
-        );
+        assert_usage_error(&output, needle, text);
     }
 }
 
@@ -262,8 +262,7 @@ fn malformed_and_unresolvable_restraint_files_are_usage_errors() {
 fn restraints_are_recorded_and_steer_the_search() {
     let dir = scratch("restrain");
     let file = write_restraints(&dir, "restraints.json", FAR_RESTRAINT);
-    let (base, held) = (dir.join("base"), dir.join("held"));
-    assert!(dock(&base, &[]).status.success());
+    let (base, held) = (&*BASE, dir.join("held"));
     let output = dock(&held, &["--restraints-json", &file]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_finite_scores(&held);
@@ -277,7 +276,7 @@ fn restraints_are_recorded_and_steer_the_search() {
     assert!(text.contains("\"restraint_count\": 1"));
     assert_ne!(
         json_string(&text, "config_sha256"),
-        json_string(&manifest(&base), "config_sha256"),
+        json_string(&manifest(base), "config_sha256"),
         "restraints change the configuration hash"
     );
 
@@ -312,7 +311,7 @@ fn restraints_are_recorded_and_steer_the_search() {
         assert!((objective - column(r, "search_objective")).abs() < 1e-5);
     }
 
-    let free = distance(first_model_atom(&base, 1), FAR_TARGET);
+    let free = distance(first_model_atom(base, 1), FAR_TARGET);
     let pulled = distance(first_model_atom(&held, 1), FAR_TARGET);
     assert!(
         pulled < free - 1.0,
@@ -330,8 +329,7 @@ fn an_inactive_zero_force_restraint_changes_only_provenance() {
   {"ligand_serial":1,"point":[3.807,13.627,15.496],
    "lower_angstrom":0.0,"upper_angstrom":0.5,"force_constant":0.0}]}"#,
     );
-    let (base, held) = (dir.join("base"), dir.join("held"));
-    assert!(dock(&base, &[]).status.success());
+    let (base, held) = (&*BASE, dir.join("held"));
     assert!(dock(&held, &["--restraints-json", &file]).status.success());
     for name in ["scores.tsv", "poses.pdbqt", "poses.sdf"] {
         assert_eq!(
@@ -346,8 +344,7 @@ fn an_inactive_zero_force_restraint_changes_only_provenance() {
 #[test]
 fn halton_starts_are_deterministic_recorded_and_work_for_every_strategy() {
     let dir = scratch("halton");
-    let (a, b, base) = (dir.join("a"), dir.join("b"), dir.join("base"));
-    assert!(dock(&base, &[]).status.success());
+    let (a, b) = (dir.join("a"), dir.join("b"));
     for out in [&a, &b] {
         let output = dock(out, &["--init-sampler", "halton"]);
         assert!(output.status.success(), "{}", stderr(&output));
@@ -365,7 +362,7 @@ fn halton_starts_are_deterministic_recorded_and_work_for_every_strategy() {
     );
     assert_ne!(
         json_string(&text, "config_sha256"),
-        json_string(&manifest(&base), "config_sha256")
+        json_string(&manifest(&BASE), "config_sha256")
     );
     for strategy in ["lga", "csa"] {
         let out = dir.join(strategy);
@@ -412,8 +409,6 @@ fn live_resident_halton_replays_the_explicit_cohort() {
 #[test]
 fn diagonal_preconditioning_runs_with_opt00_and_opt01_and_is_recorded() {
     let dir = scratch("precond");
-    let base = dir.join("base");
-    assert!(dock(&base, &[]).status.success());
     for optimizer in ["opt00", "opt01"] {
         let out = dir.join(optimizer);
         let output = dock(
@@ -429,7 +424,7 @@ fn diagonal_preconditioning_runs_with_opt00_and_opt01_and_is_recorded() {
         );
         assert!(text.contains("\"mc_proposals_completed\""));
     }
-    assert!(!manifest(&base).contains("precondition"));
+    assert!(!manifest(&BASE).contains("precondition"));
 }
 
 #[test]
@@ -477,35 +472,19 @@ fn all_opt_ins_work_together_across_seeds() {
     let dir = scratch("seeds");
     let file = write_restraints(&dir, "restraints.json", FAR_RESTRAINT);
     let out = dir.join("multi");
-    let (receptor, ligand, boxj) = (
-        fixture("receptor.fdmol"),
-        fixture("ligand.fdmol"),
-        fixture("box.json"),
+    let output = dock_seeded(
+        &out,
+        &[
+            "--seeds",
+            "3,4",
+            "--restraints-json",
+            &file,
+            "--init-sampler",
+            "halton",
+            "--precondition",
+            "diagonal",
+        ],
     );
-    let output = bin(&[
-        "dock",
-        "--receptor",
-        &receptor,
-        "--ligand",
-        &ligand,
-        "--box-json",
-        &boxj,
-        "--out-dir",
-        out.to_str().unwrap(),
-        "--overwrite",
-        "--exhaustiveness",
-        "4",
-        "--mc-steps",
-        "40",
-        "--seeds",
-        "3,4",
-        "--restraints-json",
-        &file,
-        "--init-sampler",
-        "halton",
-        "--precondition",
-        "diagonal",
-    ]);
     assert!(output.status.success(), "{}", stderr(&output));
     for seed in ["3", "4"] {
         let run = out.join("seeds").join(format!("seed_{seed}"));
@@ -559,6 +538,5 @@ fn endless_special_files_are_rejected_without_exhausting_memory() {
     }
     let dir = scratch("devzero");
     let output = dock(&dir.join("run"), &["--restraints-json", "/dev/zero"]);
-    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-    assert!(stderr(&output).contains("exceeds"), "{}", stderr(&output));
+    assert_usage_error(&output, "exceeds", "/dev/zero");
 }
