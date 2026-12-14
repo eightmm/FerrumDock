@@ -1,7 +1,10 @@
 use super::graph::{source_id, Graph, Hybrid};
-use super::{NativeAtomId, NativeLigandError as Error, NativeStereoPolicy};
+use super::{
+    HydrogenAddition, NativeAtomId, NativeLigandError as Error, NativeProfile, NativeStereoPolicy,
+    ObservedPhosphorusCenter,
+};
 use crate::gateway::{
-    BondStereo as SdfBondStereo, DeclaredBondOrder, Isotope, SdfRecord, SdfVersion,
+    AtomId, BondStereo as SdfBondStereo, DeclaredBondOrder, Isotope, SdfRecord, SdfVersion,
 };
 use crate::stereo::{
     BondStereo, ChiralParity, DoubleBondStereo, StereoMetadata, TetrahedralCenter,
@@ -12,12 +15,25 @@ use fd_core::Vec3;
 const MAX_MONOCYCLE_RING_SIZE: usize = 8;
 const MAX_EXOCYCLIC_SUBTREE_ATOMS: usize = 16;
 
+/// Explicit opt-in for observed neutral oxo-P(V) parity.
+#[derive(Clone, Copy)]
+pub(super) struct PhosphorusAdmission {
+    pub(super) profile: NativeProfile,
+    pub(super) addition: HydrogenAddition,
+}
+
+/// A phosphorus center admitted by observed parity, before prepared-atom mapping.
+pub(super) struct ObservedPhosphorus {
+    pub(super) receipt: ObservedPhosphorusCenter,
+}
+
 pub(super) fn validate(
     graph: &Graph,
     source: &SdfRecord,
     version: SdfVersion,
     policy: NativeStereoPolicy,
-) -> Result<(StereoMetadata, Vec<usize>), Error> {
+    phosphorus: Option<PhosphorusAdmission>,
+) -> Result<(StereoMetadata, Vec<usize>, Vec<ObservedPhosphorus>), Error> {
     for bond in &source.bonds {
         // 3D coordinates alone define parity; wedges are redundant there.
         if !matches!(
@@ -32,6 +48,8 @@ pub(super) fn validate(
         }
     }
     let labels = refine_labels(graph);
+    let connectivity_labels = phosphorus.map(|_| refine_connectivity_labels(graph));
+    let mut observed_phosphorus = Vec::new();
     let mut stereo = StereoMetadata {
         atom_count: graph.atoms.len(),
         formal_charges: graph.atoms.iter().map(|a| Some(a.formal_charge)).collect(),
@@ -79,7 +97,77 @@ pub(super) fn validate(
             && (0..4)
                 .all(|a| (0..a).all(|b| labels[graph.adj[i][a].0] != labels[graph.adj[i][b].0]))
         {
-            return Err(error("stereogenic phosphorus center is unsupported"));
+            let Some(request) = phosphorus else {
+                return Err(error("stereogenic phosphorus center is unsupported"));
+            };
+            if version != SdfVersion::V2000 || source.chiral_flag {
+                return Err(error("stereogenic phosphorus center is unsupported"));
+            }
+            let conn = connectivity_labels
+                .as_deref()
+                .expect("connectivity labels computed for phosphorus policy");
+            let motif = match_neutral_all_oxygen_pv_motif(graph, source, i, conn).map_err(error)?;
+            if request.addition != HydrogenAddition::ExplicitOnly
+                || graph.atoms.len() != source.atoms.len()
+            {
+                return Err(error(
+                    "observed phosphorus parity requires explicit source hydrogens",
+                ));
+            }
+            if !matches!(
+                request.profile,
+                NativeProfile::Vina | NativeProfile::Vinardo
+            ) {
+                return Err(error(
+                    "observed phosphorus parity is limited to Vina and Vinardo profiles",
+                ));
+            }
+            if !matches!(atom.stereo_parity, 1 | 2) {
+                return Err(error(
+                    "tetrahedral center requires consistent absolute CTfile parity",
+                ));
+            }
+            let parity = if atom.stereo_parity == 1 {
+                ChiralParity::Cw
+            } else {
+                ChiralParity::Ccw
+            };
+            neighbors.sort_unstable();
+            if tetrahedral_parity(graph, i, &neighbors) != Some(parity) {
+                return Err(error("tetrahedral parity disagrees with the 3D conformer"));
+            }
+            if !robust_tetrahedron(graph, i, &neighbors) {
+                return Err(error(
+                    "observed phosphorus parity requires robust source tetrahedral geometry",
+                ));
+            }
+            let ordered_neighbors = [
+                AtomId(neighbors[0] + 1),
+                AtomId(neighbors[1] + 1),
+                AtomId(neighbors[2] + 1),
+                AtomId(neighbors[3] + 1),
+            ];
+            observed_phosphorus.push(ObservedPhosphorus {
+                receipt: ObservedPhosphorusCenter {
+                    center: AtomId(i + 1),
+                    ordered_neighbors,
+                    terminal_oxo: motif.terminal_oxo,
+                    hydroxyl_oxygen: motif.hydroxyl_oxygen,
+                    hydroxyl_hydrogen: motif.hydroxyl_hydrogen,
+                    bridging_oxygens: motif.bridging_oxygens,
+                    source_parity: atom.stereo_parity,
+                    parity,
+                    prepared_center: 0,
+                    prepared_ordered_neighbors: [0; 4],
+                },
+            });
+            stereo.tetrahedral_centers.push(TetrahedralCenter {
+                center_atom: i,
+                neighbors,
+                parity,
+                implicit_hydrogen: false,
+            });
+            continue;
         }
         if !chiral && atom.stereo_parity == 0 {
             continue;
@@ -218,7 +306,7 @@ pub(super) fn validate(
         });
     }
     stereo.validate().map_err(Error::Stereo)?;
-    Ok((stereo, observed))
+    Ok((stereo, observed, observed_phosphorus))
 }
 
 /// The center lies strictly inside its four neighbors: every three unit
@@ -713,11 +801,248 @@ fn isotope_key(element: Element, isotope: Isotope) -> i32 {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct NeutralOxoPhosphorusMotif {
+    terminal_oxo: AtomId,
+    hydroxyl_oxygen: AtomId,
+    hydroxyl_hydrogen: AtomId,
+    bridging_oxygens: [AtomId; 2],
+}
+
+fn is_phosphate_phosphorus(graph: &Graph, p: usize) -> bool {
+    let Some(atom) = graph.atoms.get(p) else {
+        return false;
+    };
+    atom.element == Element::P
+        && atom.formal_charge == 0
+        && graph.hybrid[p] == Hybrid::Tetrahedral
+        && graph.adj[p].len() == 4
+        && graph.adj[p]
+            .iter()
+            .all(|&(o, e)| !graph.bonds[e].aromatic && graph.atoms[o].element == Element::O)
+        && graph.adj[p]
+            .iter()
+            .filter(|&&(o, e)| {
+                graph.bonds[e].order == BondOrder::Double
+                    && graph.atoms[o].formal_charge == 0
+                    && graph.adj[o].len() == 1
+            })
+            .count()
+            == 1
+        && graph.adj[p]
+            .iter()
+            .filter(|&&(_, e)| graph.bonds[e].order == BondOrder::Single)
+            .count()
+            == 3
+}
+
+fn match_neutral_all_oxygen_pv_motif(
+    graph: &Graph,
+    source: &SdfRecord,
+    center: usize,
+    connectivity_labels: &[usize],
+) -> Result<NeutralOxoPhosphorusMotif, &'static str> {
+    const UNSUPPORTED: &str = "stereogenic phosphorus center is unsupported";
+    const NEEDS_EXPLICIT_H: &str = "observed phosphorus parity requires explicit source hydrogens";
+
+    if center >= source.atoms.len() {
+        return Err(UNSUPPORTED);
+    }
+    let p_atom = &graph.atoms[center];
+    let p_src = &source.atoms[center];
+    if p_atom.element != Element::P
+        || p_src.symbol != "P"
+        || graph.hybrid[center] != Hybrid::Tetrahedral
+        || p_atom.formal_charge != 0
+        || p_src.formal_charge != 0
+        || p_atom.isotope != Isotope::Default
+        || p_src.isotope != Isotope::Default
+        || p_atom.id != NativeAtomId::Source(AtomId(center + 1))
+        || p_src.number != center + 1
+        || graph.adj[center].len() != 4
+    {
+        return Err(UNSUPPORTED);
+    }
+
+    let mut terminal_oxo = None;
+    let mut hydroxyl = None;
+    let mut generated_hydroxyl = false;
+    let mut bridges = Vec::with_capacity(2);
+
+    for &(o, edge) in &graph.adj[center] {
+        if o >= source.atoms.len() {
+            return Err(UNSUPPORTED);
+        }
+        let o_atom = &graph.atoms[o];
+        let o_src = &source.atoms[o];
+        if o_atom.element != Element::O
+            || o_src.symbol != "O"
+            || o_atom.formal_charge != 0
+            || o_src.formal_charge != 0
+            || o_atom.isotope != Isotope::Default
+            || o_src.isotope != Isotope::Default
+            || o_atom.id != NativeAtomId::Source(AtomId(o + 1))
+            || o_src.number != o + 1
+        {
+            return Err(UNSUPPORTED);
+        }
+        let (Some(bond), Some(src_bond)) = (graph.bonds.get(edge), source.bonds.get(edge)) else {
+            return Err(UNSUPPORTED);
+        };
+        let endpoints_ok = ((bond.atom_a == center && bond.atom_b == o)
+            || (bond.atom_a == o && bond.atom_b == center))
+            && ((src_bond.first == center + 1 && src_bond.second == o + 1)
+                || (src_bond.first == o + 1 && src_bond.second == center + 1));
+        if !endpoints_ok || bond.aromatic {
+            return Err(UNSUPPORTED);
+        }
+
+        match (bond.order, src_bond.order) {
+            (BondOrder::Double, DeclaredBondOrder::Double) => {
+                if graph.adj[o].len() != 1 || terminal_oxo.replace(AtomId(o + 1)).is_some() {
+                    return Err(UNSUPPORTED);
+                }
+            }
+            (BondOrder::Single, DeclaredBondOrder::Single) => {
+                if graph.adj[o].len() != 2 {
+                    return Err(UNSUPPORTED);
+                }
+                let Some(&(other, other_edge)) =
+                    graph.adj[o].iter().find(|&&(nbr, _)| nbr != center)
+                else {
+                    return Err(UNSUPPORTED);
+                };
+                let Some(other_bond) = graph.bonds.get(other_edge) else {
+                    return Err(UNSUPPORTED);
+                };
+                if other_bond.aromatic
+                    || other_bond.order != BondOrder::Single
+                    || !((other_bond.atom_a == o && other_bond.atom_b == other)
+                        || (other_bond.atom_a == other && other_bond.atom_b == o))
+                {
+                    return Err(UNSUPPORTED);
+                }
+                let other_atom = &graph.atoms[other];
+                if other >= source.atoms.len() {
+                    if other_atom.element == Element::H
+                        && matches!(other_atom.id, NativeAtomId::GeneratedHydrogen { .. })
+                        && !generated_hydroxyl
+                        && hydroxyl.is_none()
+                    {
+                        generated_hydroxyl = true;
+                        continue;
+                    }
+                    return Err(UNSUPPORTED);
+                }
+                let Some(other_src_bond) = source.bonds.get(other_edge) else {
+                    return Err(UNSUPPORTED);
+                };
+                if other_src_bond.order != DeclaredBondOrder::Single
+                    || !((other_src_bond.first == o + 1 && other_src_bond.second == other + 1)
+                        || (other_src_bond.first == other + 1 && other_src_bond.second == o + 1))
+                {
+                    return Err(UNSUPPORTED);
+                }
+                let other_src = &source.atoms[other];
+                if other_atom.id != NativeAtomId::Source(AtomId(other + 1))
+                    || other_src.number != other + 1
+                {
+                    return Err(UNSUPPORTED);
+                }
+                match other_atom.element {
+                    Element::H => {
+                        if other_src.symbol != "H"
+                            || other_atom.formal_charge != 0
+                            || other_src.formal_charge != 0
+                            || other_atom.isotope != Isotope::Default
+                            || other_src.isotope != Isotope::Default
+                            || graph.adj[other].len() != 1
+                            || generated_hydroxyl
+                            || hydroxyl
+                                .replace((AtomId(o + 1), AtomId(other + 1)))
+                                .is_some()
+                        {
+                            return Err(UNSUPPORTED);
+                        }
+                    }
+                    Element::C => {
+                        if other_src.symbol != "C"
+                            || other_atom.formal_charge != 0
+                            || other_src.formal_charge != 0
+                        {
+                            return Err(UNSUPPORTED);
+                        }
+                        bridges.push((o, AtomId(o + 1)));
+                    }
+                    Element::P => {
+                        if other == center
+                            || other_src.symbol != "P"
+                            || !is_phosphate_phosphorus(graph, other)
+                        {
+                            return Err(UNSUPPORTED);
+                        }
+                        bridges.push((o, AtomId(o + 1)));
+                    }
+                    _ => return Err(UNSUPPORTED),
+                }
+            }
+            _ => return Err(UNSUPPORTED),
+        }
+    }
+
+    let Some(terminal_oxo) = terminal_oxo else {
+        return Err(UNSUPPORTED);
+    };
+    let Ok([(b1_idx, b1_id), (b2_idx, b2_id)]) = <[_; 2]>::try_from(bridges) else {
+        return Err(UNSUPPORTED);
+    };
+    if connectivity_labels[b1_idx] == connectivity_labels[b2_idx] {
+        return Err(UNSUPPORTED);
+    }
+    if generated_hydroxyl && hydroxyl.is_none() {
+        return Err(NEEDS_EXPLICIT_H);
+    }
+    let Some((hydroxyl_oxygen, hydroxyl_hydrogen)) = hydroxyl else {
+        return Err(UNSUPPORTED);
+    };
+    let bridging_oxygens = if b1_id <= b2_id {
+        [b1_id, b2_id]
+    } else {
+        [b2_id, b1_id]
+    };
+    Ok(NeutralOxoPhosphorusMotif {
+        terminal_oxo,
+        hydroxyl_oxygen,
+        hydroxyl_hydrogen,
+        bridging_oxygens,
+    })
+}
+
 fn refine_labels(graph: &Graph) -> Vec<usize> {
     let atoms = graph
         .atoms
         .iter()
         .map(|a| (a.element, a.isotope, a.formal_charge));
+    constitutional_classes(atoms, |i| {
+        graph.adj[i]
+            .iter()
+            .map(|&(j, e)| {
+                let bond = graph.bonds[e];
+                (j, if bond.aromatic { 4 } else { bond.order as u8 })
+            })
+            .collect()
+    })
+}
+
+/// Isotope-blind constitutional classes (element, formal charge and perceived
+/// bond order only), used to verify that P(V) bridging oxygens establish
+/// distinct substituent environments through connectivity and bonds rather than
+/// isotopic labeling alone.
+fn refine_connectivity_labels(graph: &Graph) -> Vec<usize> {
+    let atoms = graph
+        .atoms
+        .iter()
+        .map(|a| (a.element, Isotope::Default, a.formal_charge));
     constitutional_classes(atoms, |i| {
         graph.adj[i]
             .iter()

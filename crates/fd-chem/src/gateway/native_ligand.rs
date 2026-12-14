@@ -48,6 +48,7 @@ impl ValidatedChemicalState {
         document: &SdfDocument,
         addition: HydrogenAddition,
         stereo_policy: native_ligand::NativeStereoPolicy,
+        observed_phosphorus: Option<native_ligand::NativeProfile>,
     ) -> Result<(Self, AdmittedGeometry), native_ligand::NativeLigandError> {
         let record = document
             .single()
@@ -70,6 +71,7 @@ impl ValidatedChemicalState {
             addition,
             state.bond_in_ring(),
             stereo_policy,
+            observed_phosphorus,
         )?;
         Ok((state, geometry))
     }
