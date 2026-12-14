@@ -24,16 +24,37 @@ order. The geometry view appends generated H atoms in parent order. For a 2D
 wedge, an explicit H keeps its source index in the parity frame.
 
 `embed` uses the bounded `fd-dg-v1` host geometry profile with at most 256
-explicit atoms and 64 candidate attempts. Each retained member carries its
-source state ID. `Conformer::prepare(&graph, profile)` verifies this identity,
-atom count, distances, planarity and specified stereo against the current
-coordinates. It preserves the supplied rows for generated H and applies
-WS29-A's charges, profile-specific H retention and typing, exclusions and
-native rotor selection. AD4 requires the supported Gasteiger charge model.
+explicit atoms (`MAX_DG_ATOMS`) and 64 candidate attempts (`MAX_DG_CANDIDATES`).
+Each retained member carries its source state ID. `Conformer::prepare(&graph, profile)`
+verifies this identity, atom count, distances, planarity and specified stereo
+against the current coordinates. It preserves the supplied rows for generated H
+and applies WS29-A's charges, profile-specific H retention and typing,
+exclusions and native rotor selection. AD4 scoring sites require the supported
+Gasteiger charge model.
+
+`Ensemble::prepare(&graph, profile)` and `embed_and_prepare(&graph, options, profile)`
+extend this in-memory preparation across a bounded embedded ensemble by reusing
+`embed` and `Conformer::prepare` without PDBQT serialization or fixed-column
+coordinate quantization. Each retained `PreparedMember` preserves the exact
+`source_state_id`, ascending logical `member_id`, `member_seed`, full explicit-H
+coordinates, refinement step count and typed `NativeConformerPreparation`
+receipt without renumbering surviving members. Per-member preparation failures
+are recorded separately in `PreparedEnsemble::preparation_failures`
+(`MemberPreparationFailure`) alongside unchanged distance-geometry `Rejections`
+(`metric`, `geometry`, `duplicate`) and explicit `shortfall` accounting
+(`accounted_attempts() == attempted`). Zero surviving prepared members fails
+closed with `Error::NoPreparedConformers`, and cross-state, empty, over-budget
+or non-ascending `Ensemble` inputs fail closed with `Error::Input`. The
+single-conformer `prepare-ligand-native` CLI default is unchanged.
+
 The integration tests exercise nitrile and alkyne rotors and AD4 sites,
-benzene encodings, source identity, isotope parity and rejection of unresolved
-stereo-dependent centers. Independent conformer-quality comparison and
-symmetry-aware ensemble retention remain C03/C04 gates.
+benzene encodings, source identity, isotope parity, rejection of unresolved
+stereo-dependent centers, deterministic multi-member `PreparedEnsemble`
+retention across profiles (`Vina`, `Vinardo`, `Ad4`, `FerrumS0`), separate
+per-member preparation failure accounting without renumbering, and shortfall
+and boundary invariants. Physical force-field relaxation, energy windows,
+strain, independent conformer-quality comparison and symmetry-aware ensemble
+retention remain separate WS29-B and C03/C04 gates.
 [Native ligand policies](29a-native-ligand-preparation.md) ·
 [Distance-geometry integration tests](../../crates/fd-chem/tests/ws29c_distance_geometry.rs)
 
