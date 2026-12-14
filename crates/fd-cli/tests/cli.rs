@@ -339,6 +339,7 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "Receptor-cached streaming screening CLI (screen): available",
         "CUDA hardware probed by status: false",
         "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; release qualification (FD-013), plus CUDA-resident cooperative policy and two-sidechain CLI, and full PB2 cohort qualification of native preparation",
+        "Native prepared SMILES library (prepared-library build|inspect|verify): experimental. build uses bounded --prepare-workers N CPU threads, one by default, and writes rows in source order. A successful build produces a row result for each physical row and hard failures abort. Plain inspect opens the directory and manifest, inspect --row checks the containing shard and verify checks all shards. Prepared-library has no resume or screen intake",
         "Native complex preparation (prepare-complex-native): one PDB or mmCIF protein receptor and one SDF or SMILES ligand to separate PDBQT and .fdmol files. Report schema ferrumdock-native-complex-preparation-v1",
         "Native preparation coverage: only supported chemistry is accepted and other input is rejected. These prepared inputs are separate from the restricted raw score-complex --native prototype",
         "Native receptor retention options (prepare-receptor-native and prepare-complex-native, off by default): --allow-fixed-zinc or --allow-fixed-divalent-ions, --retain-edo-gol, --retain-sulfate, --retain-dms, --model-gol-oh and --retain-peg. PDB input with vina or vinardo scoring only, and not with --drop-hetero",
@@ -655,6 +656,7 @@ fn help_lists_wave2_commands_and_options() {
         "default to 0.0 e; they affect electrostatics",
         "inspected-only",
         "printed to stdout",
+        "AD4 reports\n            intermolecular + torsional entropy only. Direct CUDA supports AD4.\n            Direct AD4 is not available in dock/screen.\n            dock --scoring ad4 runs experimental single-seed AD4 grid docking.\n            AD4 screening is not available.\n",
     ] {
         assert!(text.contains(needle), "{needle}");
     }
@@ -1848,6 +1850,8 @@ fn dock_multiseed_validation_and_conflicts() {
     }
 }
 
+const AD4_CPU_SCOPE: &str = "No pose was searched or optimized and CUDA is not used. Direct AD4 is not available in dock/screen. dock --scoring ad4 runs experimental single-seed AD4 grid docking. AD4 screening is not available.";
+
 #[test]
 fn score_complex_ad4_direct_and_grid_on_3ptb() {
     let help = run(&["--help"]);
@@ -1882,6 +1886,7 @@ fn score_complex_ad4_direct_and_grid_on_3ptb() {
     assert!(direct_text.contains("intramolecular/unbound corrections"));
     assert!(direct_text.contains("AutoGrid smoothing"));
     assert!(direct_text.contains("AD4 is not available in dock/screen"));
+    assert!(direct_text.lines().any(|line| line == AD4_CPU_SCOPE));
 
     let vdw = field(&direct_text, "vdw");
     let hbond = field(&direct_text, "hbond");
@@ -1931,6 +1936,7 @@ fn score_complex_ad4_direct_and_grid_on_3ptb() {
         assert!(text.contains("ligand_ad4_sites = 12\n"));
         assert!(text.contains("torsdof_used = 1\n"));
         assert!(text.contains("AD4 is not available in dock/screen"));
+        assert!(text.lines().any(|line| line == AD4_CPU_SCOPE));
         let inter = field(&text, "intermolecular_ad4_kcal_mol");
         let tors = field(&text, "torsional_entropy_kcal_mol");
         let total = field(&text, "ad4_inter_plus_tors_kcal_mol");

@@ -195,6 +195,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline
 cargo test -p fd-cuda --example fd009_optimizer_bench --locked --offline
+cargo test -p fd-cli --example search_policy_bench --locked --offline
 cargo build --release --locked --offline -p fd-cli
 cargo run -p fd-cli --locked --offline -- status
 cargo run -p fd-cli --locked --offline -- --help
