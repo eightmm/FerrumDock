@@ -436,10 +436,22 @@ into an isolated Rustup home. No compatibility compiler runs.
 The host gate on 1.100.1 covers formatting, strict Clippy, locked offline
 workspace tests and the FD-009 and search-policy example tests. It also builds
 the internal release archive, runs its driver-free smoke, cross-reads Parquet
-output with PyArrow and runs CLI smoke checks. A hosted run of this
-single-compiler job and its duration against the limit are not yet recorded.
+output with PyArrow and runs CLI smoke checks. Hosted runs of this
+single-compiler job passed on main from #290 through #298 on 2026-12-14, and the
+#298 main `reference` job took 374 s against the 30-minute limit.
+[Post-Wave 4 ledger](handoffs/2026-12-13/integration-queue-drain.md#post-wave-4-main-evidence-2026-12-14)
 Results recorded with Rust 1.85.1 keep their original scope and do not qualify
 the 1.100.1 binary.
+
+**Host compiler replay caveat (2026-12-14).** A controlled observation on the
+same source `6fbdbfc` ran 1stp with seed 42 twice per host compiler. The
+repeats matched within each compiler, time excluded. Rust 1.85.1 gave 420627
+evaluations and top candidate 3802. Rust 1.100.1 gave 418209 evaluations and
+top candidate 3406. 49 of the first 80 matched cube-root inputs differed by one
+or two ULP in output, and no sole cause was established. Replay needs matched
+host compilers. This caveat establishes no portable
+numerical or replay equivalence, changes no default and completes no FD-013
+gate. Release qualification remains open.
 
 The local commands below correspond to the host checks on the pinned
 toolchain.

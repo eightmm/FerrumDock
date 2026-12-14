@@ -3,7 +3,8 @@
 Dated 2026-12-13. Status is **specification, not implemented**. The sections from
 Snapshot through How the TSV fields were derived form an immutable historical
 snapshot taken at 08:23:47 UTC. Later facts appear under Follow-up outside the
-snapshot, Wave 0 main evidence, Wave 1 main evidence and Wave 2 main evidence. The operative order holds #237 until #209
+snapshot, the Wave 0 to Wave 4 main evidence sections and the
+[post-Wave 4 main evidence](#post-wave-4-main-evidence-2026-12-14) through #298. The operative order holds #237 until #209
 lands. Recheck live base, CI, ancestry and gates before any action. The full
 per-PR record is in
 [integration-queue.tsv](integration-queue.tsv).
@@ -710,3 +711,145 @@ preparation retained them. A follow-up is pending.
   Wave 5. This record makes no update for their unmerged Rust changes.
 - The candidate CLI `status` and `--help` update is pending and is not credited to #270.
 - CR-06 reproduction on RTX 4070 Ti SUPER and the two-device integration test remain BLOCKED.
+
+## Post-Wave 4 main evidence, 2026-12-14
+
+This is a dated checkpoint. It is complete through main
+`fb1cb16de8199baf860ae51494c740e492c58052` (#298), merged at 2026-12-14T21:54:08Z. Its reference
+run was updated at 2026-12-14T22:00:27Z. All times are UTC. The Wave 4 record above stays as
+history.
+
+**Scope.** After the Wave 4 checkpoint `acd814a6` (#270), main took the 21 merges below in this
+order. They are not all implementation features. #287 is the Wave 4 documentation and status
+follow-up. #288, #292, #294, #295, #297 and #298 change test work, test fixtures or host test
+settings, and #296 shares host SHA-256 code. #289 retires FerrumScore, #290 moves the host pin, #291 refreshes host checks and the CLI status text,
+and #293 repairs PB2 aggregate metadata. The nine Wave 5 features #223, #226, #222, #233, #247,
+#243, #246, #253 and #262 landed in that sequence. #243 includes the early checked five-argument
+member rederivation. Prepared heads were reconciled with main by ordinary merges where needed. No
+force push or history rewrite was used.
+
+**Merged revisions and counts.** Rust counts are locked offline workspace tests passed, before and
+after each merge, with the ignored count after the merge. They exclude the 3 FD-009 optimizer
+example tests, which passed separately at every merge. Benchmark totals include 4 environment
+skips. The GPU column is the combined count of the two standard single-device lanes. Run lists
+hold the hosted reference run and any path-filtered policy run. Merge times are GitHub merge
+times. Host Rust was 1.85.1 through #289 and 1.100.1 from #290.
+
+| PR | Branch | Original head | Final head | Merged main | Rust passed | Ignored | Benchmark tests incl. 4 skips | Single-device GPU | PR runs | Main runs | Merged at |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| #287 | `fix/wave4-capability-evidence` | `7892c333` | `7892c333` | `4722f1fe` | 1541 → 1541 | 104 | 376 → 376 | 259 → 259 | 49305644834 | 49308469317 | 2026-12-14T14:24:37Z |
+| #288 | `perf/reuse-identical-test-work` | `cbe93e35` | `cbe93e35` | `ee610316` | 1541 → 1541 | 104 | 376 → 377 | 259 → 259 | 49311408652, 49311409080 | 49313604139, 49313604095 | 2026-12-14T14:49:07Z |
+| #223 | `feat/prepared-native-conformer-ensemble` | `473b9ae1` | `aaccc94e` | `93e83493` | 1541 → 1544 | 104 | 377 → 377 | 259 → 259 | 49313922799 | 49316976425 | 2026-12-14T15:05:00Z |
+| #226 | `feat/native-chemical-graph-identity` | `6afeb21b` | `5a1f6eae` | `23061c92` | 1544 → 1546 | 104 | 377 → 377 | 259 → 259 | 49317165279 | 49320083287 | 2026-12-14T15:19:12Z |
+| #222 | `feat/typed-native-sdf-docking-graph` | `b00eb267` | `f8c42be2` | `33e41ce0` | 1546 → 1550 | 104 | 377 → 377 | 259 → 259 | 49320343498 | 49323134272 | 2026-12-14T15:33:11Z |
+| #233 | `feat/typed-native-smiles-embedding` | `bdcb3c38` | `3325816c` | `2287c60c` | 1550 → 1552 | 104 | 377 → 377 | 259 → 259 | 49323648533 | 49326332991 | 2026-12-14T15:47:46Z |
+| #247 | `feat/native-typed-conformer-ensemble` | `c5288418` | `4854f43e` | `f885ad51` | 1552 → 1557 | 104 | 377 → 377 | 259 → 259 | 49327048497 | 49329926267 | 2026-12-14T16:04:22Z |
+| #243 | `feat/prepared-smiles-library-snapshot` | `f6896149` | `03f9bc69` | `b8fcca9b` | 1557 → 1589 | 104 | 377 → 377 | 259 → 259 | 49331460957 | 49333706186 | 2026-12-14T16:21:39Z |
+| #246 | `refactor/prepared-library-checked-row-walk` | `d938ddb0` | `ef687103` | `d1b14e40` | 1589 → 1590 | 104 | 377 → 377 | 259 → 259 | 49333908263 | 49336778801 | 2026-12-14T16:35:41Z |
+| #253 | `feat/bounded-parallel-smiles-library-preparation` | `04e7babe` | `d44d6803` | `d6e59bea` | 1590 → 1593 | 104 | 377 → 377 | 259 → 259 | 49337813849 | 49340120488 | 2026-12-14T16:51:00Z |
+| #262 | `feat/typed-sharded-library-compatibility` | `747f045a` | `8a1653b6` | `8e974ef0` | 1593 → 1593 | 104 | 377 → 377 | 259 → 259 | 49340870227 | 49343437667 | 2026-12-14T17:06:35Z |
+| #289 | `refactor/remove-ferrumscore` | `4d3078cb` | `4d3078cb` | `4989d167` | 1593 → 1518 | 86 | 377 → 374 | 259 → 222 | 49350133414, 49350133192 | 49352759454, 49352759488 | 2026-12-14T17:50:38Z |
+| #290 | `chore/host-rust-1-100-1` | `5880b910` | `5880b910` | `b61a84ae` | 1518 → 1518 | 86 | 374 → 374 | 222 → 222 | 49356605585 | 49358259688 | 2026-12-14T18:17:07Z |
+| #291 | `fix/host-checks-and-library-status` | `f16148d9` | `f16148d9` | `1fdf7b16` | 1518 → 1518 | 86 | 374 → 374 | 222 → 222 | 49361266243 | 49363405137 | 2026-12-14T18:42:04Z |
+| #292 | `perf/reuse-test-fixtures-and-grid-tables` | `16a018ff` | `16a018ff` | `07ef8457` | 1518 → 1518 | 86 | 374 → 374 | 222 → 222 | 49366763757 | 49368344909 | 2026-12-14T19:06:09Z |
+| #293 | `fix/pb2-validate-native-report-metadata` | `fea19888` | `fea19888` | `00b77a88` | 1518 → 1518 | 86 | 374 → 395 | 222 → 222 | 49371359734, 49371359747 | 49373467681, 49373467726 | 2026-12-14T19:30:51Z |
+| #294 | `test/shared-cli-fixture-ownership` | `22107054` | `22107054` | `da129bc4` | 1518 → 1520 | 86 | 395 → 395 | 222 → 222 | 49377001895 | 49378762249 | 2026-12-14T19:57:01Z |
+| #295 | `test/simplify-replay-and-scratch-fixtures` | `4f966eed` | `4f966eed` | `a0a26886` | 1520 → 1520 | 86 | 395 → 395 | 222 → 222 | 49382408837, 49382408802 | 49384198059, 49384197946 | 2026-12-14T20:23:34Z |
+| #296 | `perf/share-host-sha256` | `3ddf5b9f` | `3ddf5b9f` | `da4aa4de` | 1520 → 1521 | 86 | 395 → 395 | 222 → 222 | 49388602228 | 49390063568 | 2026-12-14T20:52:41Z |
+| #297 | `test/share-cli-process-assertions` | `359a6ca1` | `359a6ca1` | `4a930d71` | 1521 → 1521 | 86 | 395 → 395 | 222 → 222 | 49392641112 | 49394096604 | 2026-12-14T21:12:45Z |
+| #298 | `perf/host-regression-test-profile` | `64e7b15f` | `64e7b15f` | `fb1cb16d` | 1521 → 1521 | 86 | 395 → 395 | 222 → 222 | 49400677864 | 49402344227 | 2026-12-14T21:54:08Z |
+
+Local git at `fb1cb16d` shows each merged main with the previous main as first parent and the final
+head as second parent. Each original head is an ancestor of its final head.
+
+- The drop at #289 is the owner-directed full retirement of FerrumScore S0, S1 and S2 code across
+  CPU, CUDA, CLI and kernels, together with its retired tests. Workspace tests went from 1593 to
+  1518 passed and ignored tests from 104 to 86. The counts fell only for deleted behavior. The PR
+  removed a net 20,445 Rust and Python lines, other file types excluded. 12 obsolete CLI
+  selections across four commands are rejected, as rechecked on Rust 1.100.1. Historical records
+  and attribution remain. Archived evidence supports no runtime claim.
+- #294 added 2 Rust tests and #296 added 1, giving the current 1521. No ignored test was added and
+  no coverage was cut.
+
+**Checks.** Every merge ran the standard CPU gates from the [CPU commands](#cpu-commands) and the
+two standard single-device commands from the [GPU commands](#gpu-commands) on the final head before
+merge and on merged main after merge. The CR-06 and two-device checks listed there stay BLOCKED.
+Counts are per revision and duplicate runs are not summed.
+
+| Lane | Pre-merge | Post-merge | Result |
+| --- | --- | --- | --- |
+| `cargo fmt` and locked offline all-target Clippy `-D warnings` | PASS | PASS | Zero failures |
+| Locked offline workspace tests | PASS | PASS | 1541 → 1521 passed, 0 failed. Ignored 104 through #262 and 86 from #289 |
+| FD-009 optimizer example | PASS | PASS | 3 passed at every merge |
+| `search_policy_bench` example at #298 | PASS | PASS | 14 passed, outside the workspace count |
+| Release `fd-cli` build, `status` and `--help` | PASS | PASS | Passed |
+| Python tools suite | PASS | PASS | 45 passed |
+| Benchmark suite | PASS | PASS | 376 → 395 including 4 environment skips. Those 4 were rerun individually and passed |
+| Both standard single-device lanes | PASS | PASS | 259 through #288 and the Wave 5 merges, 222 from #289 |
+| 14 extra affected single-device tests at #294 | PASS | PASS | Outside the lane counts |
+| Hosted GitHub CI | PASS | PASS | PR and main runs in the table above |
+| CR-06 reproduction on RTX 4070 Ti SUPER | BLOCKED | BLOCKED | Not counted |
+| Two-device integration test | BLOCKED | BLOCKED | Not run and not counted |
+
+Unassigned device cases are not combined into these counts. CPU CI alone is insufficient for GPU
+claims. Hosted job durations and local test-suite timings are recorded in the
+[CI matrix](../../../PROJECT.md#ci-and-verification-matrix). They make no causal speedup claim.
+
+**Host compiler and replay.** The pinned host Rust was 1.85.1 through #289 and is 1.100.1 from
+#290, hosted Rust CI included. The device build stays isolated. A separate controlled observation
+on the same source `6fbdbfc` ran 1stp with seed 42 twice per compiler. The two repeats matched
+for each compiler, time excluded. Rust 1.85.1 gave 420627 evaluations and top candidate 3802.
+Rust 1.100.1 gave 418209 evaluations and top candidate 3406. 49 of the first 80 matched cube-root
+inputs differed by one or two ULP in output. No sole cause was established. Replay requires
+matched compilers. This makes no claim of portable numerical or replay equivalence. No default
+changed in this sequence.
+
+**PB2 aggregate repair in #293.** A CPU preparation comparison over 308 inputs kept the same
+identity, ligand, receptor and all-stage counts. Strict mode stayed at 303/276/49/44 and explicit
+selected omission stayed at 303/276/56/51. The five ion metadata fields were restored for 10 rows
+with 27 ions and 12 rows with 30 ions respectively. All 475 previous artifact hashes were
+unchanged. This measures preparation only. It is not docking success and does not qualify metals.
+No chemistry policy changed and no automatic cleanup or removal was added. This closes the
+follow-up that the Wave 4 record lists as pending. The Wave 4 pending items and draft counts are
+historical.
+
+**Test and host code reductions.** #292 saved a net 121 lines across three files. #294 and #295
+are test-only at net -488 and -318 lines. #296 shares five duplicated host SHA-256
+implementations with no new dependency, at -267 implementation and +98 test lines, with byte and
+short-read checks. #297 removed 242 test lines by sharing six launchers and 59 exit checks and
+kept an identical 479-invocation trace. #294 to #297 total net -1217 lines on 52 paths, with test
+source at -950 including tests embedded in source. #298 reduced package override declarations by
+a net 4 lines and set only the test-profile `opt-level = 1` for `fd-cuda`, its small host build
+script included. Debug assertions and overflow checks stay enabled. The `dev` and release profiles
+and CUDA kernels are unchanged. The root manifest bytes and source digest update the native
+preparation build ID as expected.
+
+**Capabilities and limits.**
+
+- Documentation adds no runtime path. #291 refreshed the CLI status text, which lists the open
+  gaps.
+- `prepared-library build|inspect|verify` is experimental. `build` uses bounded
+  `--prepare-workers N` CPU threads, one by default, and writes rows in source order. Plain
+  `inspect` opens the directory and manifest, `inspect --row` checks one shard and `verify` checks
+  all shards. It has no resume or screen intake.
+- These records make no claim of all PB2 targets, AD4 screening, CR-06 reproduction on RTX 4070
+  Ti SUPER, dual-device coverage, GPU speedup, cross-compiler equivalence, deployment or release.
+
+**Counts and open items at this checkpoint.**
+
+- From the Wave 0 snapshot main `b64559ef` through `fb1cb16d`, main took 77 merges, documentation
+  and CI work included. 21 of them follow #270 and are listed above.
+- 22 PRs were closed without merge. 19 were documentation-only, #186 to #192 among them, with
+  their sources preserved through the #214 handoff, which holds specifications only. #230 was
+  superseded by #243 and #234 by #245 and #269. #219 was the alternative CI implementation to
+  #254.
+- Draft #263 on `feat/joint-two-sidechain-refinement` at `260cf29b` stays open as the only
+  unmerged draft. It is blocked by unchecked public `single_chi_groups` indexing and stale WS20
+  text. This record claims no two-group CLI capability from it.
+- Local branches were main only. The remote held main and the retained #263 branch. Open issues
+  were 0 at the snapshot.
+- Current counts are 1521 passed, 0 failed and 86 ignored workspace tests, 395 benchmark tests
+  including 4 environment skips, 45 Python tools tests and 222 tests in the combined standard
+  single-device lanes.
+- CR-06 reproduction on RTX 4070 Ti SUPER and the two-device integration test remain BLOCKED.
+  FD-013 release gates remain open.
