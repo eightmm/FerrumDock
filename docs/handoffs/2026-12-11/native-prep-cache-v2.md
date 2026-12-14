@@ -26,5 +26,13 @@ writer's pre-existing file. This does not claim complete same-UID adversarial
 path safety or crash durability.
 
 Acceptance: same-build cache hit/byte parity, different build identity changes
-key, a unit test that remap-only flag differences keep, and codegen flags change, the flag identity, an opt-in (`--ignored`) cargo test that different `RUSTFLAGS` change the build ID, v2 sidecar, pre-existing file survives a failed create-new, locked offline
-CPU CI and reproducible packaging. No real dataset run.
+the key, a unit test that remap-only flag differences keep and codegen flags
+change the flag identity, a standard-lane cargo test that the build ID follows
+Cargo's effective rustc flags (given whole-argument as `CARGO_ENCODED_RUSTFLAGS`:
+unset equals empty, remap-only keeps and `-C opt-level=1` changes the ID), v2
+sidecar, pre-existing file survives a failed create-new, and locked offline CPU
+CI. The unset case still picks up `[build]`/`[target.*]` rustflags from Cargo
+config files, which stable Cargo cannot clear without a flags variable, so that
+assertion requires a host whose Cargo config sets none. Release and
+reproducible packaging is a separate requirement that this change does not
+claim to satisfy. No real dataset run.

@@ -367,10 +367,22 @@ mod tests {
 
     #[test]
     fn publish_rollback_preserves_existing_file_on_create_new_failure() {
-        let root =
-            std::env::temp_dir().join(format!("fd-native-publish-rollback-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir(&root).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "fd-native-publish-rollback-{}-{nanos}",
+            std::process::id()
+        ));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        // Non-recursive creation fails on a colliding path, leaving it untouched.
+        builder.create(&root).unwrap();
         fs::write(root.join("existing"), b"another writer").unwrap();
         let files = [
             ("new".to_owned(), b"ours".as_slice()),
