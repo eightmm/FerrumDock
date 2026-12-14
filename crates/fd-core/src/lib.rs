@@ -29,6 +29,8 @@ pub use pose::*;
 
 pub mod geometry_metric;
 pub mod result_schema;
+#[doc(hidden)]
+pub mod sha256;
 
 use std::fmt;
 use std::ops::{Add, Mul, Neg, Sub};

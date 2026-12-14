@@ -9,6 +9,6 @@ publish = false
 build = "../../crates/fd-cli/build.rs"
 
 [lib]
-path = "../../crates/fd-chem/src/sha256.rs"
+path = "../../crates/fd-core/src/sha256.rs"
 
 [workspace]
