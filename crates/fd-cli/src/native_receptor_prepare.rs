@@ -21,10 +21,10 @@ pub(super) const HELP: &str = "ferrumdock prepare-receptor-native (--pdb PATH | 
      --allow-fixed-zinc and --allow-fixed-divalent-ions (mutually exclusive, PDB only, vina/vinardo only, incompatible with --drop-hetero) keep explicit source HETATM records as bond-free fixed +2 ions (--allow-fixed-zinc: Zn only; --allow-fixed-divalent-ions: Zn, Mg, Ca, Mn; an ion-free PDB prepares as usual);\n\
      each needs exact PDB element and matching atom/residue name (ZN, MG, CA, MN), a 2+ charge, occupancy 1.00, no altloc/residue/coordinate collision and no CONECT/LINK/SLTBRG. Not usable with AD4 or FerrumScore.\n\
      --chains accepts single-character chain IDs (e.g. A or AB). Without --drop-hetero or a fixed-ion opt-in, any HETATM fails closed (the fixed-ion opt-ins admit only their declared species above and still reject every other HETATM).\n\
-     --disulfides infer also bonds mutual-nearest undeclared CYS SG pairs < 2.5 A (3-way contacts fail closed).
-     --omit-incomplete-outside-box omits residues with missing heavy atoms only if > 8 A from the box ({center,size}); closer ones fail closed.
+     --disulfides infer also bonds undeclared CYS SG pairs < 2.5 A where each SG has exactly one such contact (an SG with 2+ contacts fails closed; pairs < 1.6 A fail closed).\n\
+     --omit-incomplete-outside-box omits residues with missing heavy atoms only if > 8 A from the box ({center,size}); closer ones fail closed.\n\
      Writes receptor.pdbqt, receptor.fdmol and preparation.json, then reloads and validates them.\n\
-     --cache-dir reuses a verified content-addressed preparation (key: input digest + options + version).\n\
+     --cache-dir reuses a verified content-addressed preparation (key: input digest + options + build fingerprint).\n\
      Existing outputs are never replaced without --overwrite. Defaults: his=hie, termini=charged, scoring=vina.\n";
 
 const REPORT_NAME: &str = "preparation.json";
