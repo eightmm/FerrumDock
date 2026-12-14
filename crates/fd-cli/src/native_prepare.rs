@@ -21,7 +21,7 @@ pub(super) const HELP: &str = "ferrumdock prepare-ligand-native (--sdf PATH [--s
      --sdf reads one 3D record (or a declared 2D record with --2d); --smiles embeds one conformer.\n\
      Writes ligand.pdbqt, ligand.fdmol and preparation.json, then reloads and validates them.\n\
      --hydrogens complete adds missing hydrogens to a 3D SDF only. --seed applies to embedding.\n\
-     --cache-dir reuses a verified content-addressed preparation (key: input digest + options + version).\n\
+     --cache-dir reuses a verified content-addressed preparation (key: input digest + options + build fingerprint).\n\
      Existing outputs are never replaced without --overwrite. Defaults: vina, keep, seed 0.\n";
 
 const REPORT_NAME: &str = "preparation.json";

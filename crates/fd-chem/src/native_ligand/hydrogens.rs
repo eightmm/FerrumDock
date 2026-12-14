@@ -146,6 +146,7 @@ fn local_hydrogen_positions(graph: &Graph, i: usize, missing: u8) -> Option<Vec<
         (Element::N, _) => 1.01,
         (Element::O, _) => 0.96,
         (Element::S, _) => 1.34,
+        (Element::P, _) => 1.41,
         _ => return None,
     };
     Some(
@@ -181,6 +182,9 @@ fn coefficients(graph: &Graph, i: usize, delocalized_oxygen: bool) -> Result<[f6
         (Element::Cl, _) => [11.00, 9.69, 1.35],
         (Element::Br, _) => [10.08, 8.47, 1.16],
         (Element::I, _) => [9.90, 7.96, 0.96],
+        // Phosphorus is outside the compared RDKit environments; charges
+        // stay on the approximate model (see `charge_model`).
+        (Element::P, _) => [8.90, 8.24, 0.96],
         (Element::S, Hybrid::Tetrahedral) => [10.14, 9.13, 1.38],
         (Element::S, Hybrid::Planar) => [10.88, 9.49, 1.33],
         _ => {
@@ -193,6 +197,9 @@ fn coefficients(graph: &Graph, i: usize, delocalized_oxygen: bool) -> Result<[f6
 }
 
 fn charge_model(graph: &Graph, perception: &[SourceBondPerception]) -> PartialChargeModel {
+    if graph.atoms.iter().any(|atom| atom.element == Element::P) {
+        return PartialChargeModel::ApproximateSigmaV1;
+    }
     let neutral = graph.atoms.iter().all(|atom| atom.formal_charge == 0);
     if neutral && perception.iter().all(|b| !b.ring && !b.conjugated_single) {
         return PartialChargeModel::RdkitGasteiger12V1;

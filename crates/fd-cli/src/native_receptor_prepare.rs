@@ -22,7 +22,7 @@ pub(super) const HELP: &str = "ferrumdock prepare-receptor-native (--pdb PATH | 
      --disulfides infer also bonds mutual-nearest undeclared CYS SG pairs < 2.5 A (3-way contacts fail closed).
      --omit-incomplete-outside-box omits residues with missing heavy atoms only if > 8 A from the box ({center,size}); closer ones fail closed.
      Writes receptor.pdbqt, receptor.fdmol and preparation.json, then reloads and validates them.\n\
-     --cache-dir reuses a verified content-addressed preparation (key: input digest + options + version).\n\
+     --cache-dir reuses a verified content-addressed preparation (key: input digest + options + build fingerprint).\n\
      Existing outputs are never replaced without --overwrite. Defaults: his=hie, termini=charged, scoring=vina.\n";
 
 const REPORT_NAME: &str = "preparation.json";
