@@ -97,7 +97,22 @@ audit observation (no gate, no changed prep option) read from
 `status` `none` (key present, empty; `count` 0), `omitted` (`count` > 0, with up
 to 64 listed `chain/resseq/insertion_code/resname` and `residues_truncated`) or
 `unknown` (key or report absent, e.g. an older CLI; `count` null, never zero).
-Every entry is validated and counted (only the first 64 are listed). A malformed entry, or a present but wrongly typed report/`receptor` object, fails that row like other receipt errors; only a truly absent report, `receptor` or key is `unknown`. Results prepared under
+`--retain-dms` (standalone neutral DMS kept as fixed receptor atoms with approximate
+charges, CLI `--retain-dms`) is a fourth independent native-only opt-in with a
+`dms=retain-dms-ccd` policy segment; the default policy name and CLI command are
+unchanged. Its receipt (policy `dms-ccd-v1`, charge domain
+`native-gasteiger12-dms-approx-v1`, group count, groups) is validated against the CLI's
+emission: residue `DMS`, atoms `S,O,C1,C2`, exactly four united-atom output serials,
+mandatory `hydrogen_source`/`source_hydrogens` (`modeled-heavy-only` with an empty list, or
+`observed-source` with the six `H11-H13,H21-H23` in CCD order, each `merged-into-parent`
+with the matching carbon's output serial, a finite `transferred_charge_e` and a null or
+zero declared charge), distinct source lines/serials and output serials across groups, and
+disjoint output serials/source lines against any EDO/GOL or SO4 groups. The report options
+must carry `retain-dms=dms-ccd-v1` iff groups exist and `dms-hydrogens=observed-complete-v1`
+iff a group is observed; the receipt adds `retained_dms_hydrogen_provenance`
+(`none` for an opted-in true zero, `modeled-heavy-only`, `observed-source`, `mixed`). A missing,
+malformed or contradictory receipt, including an older CLI, fails the row and is never
+read as zero DMS. Every entry is validated and counted (only the first 64 are listed). A malformed entry, or a present but wrongly typed report/`receptor` object, fails that row like other receipt errors; only a truly absent report, `receptor` or key is `unknown`. Results prepared under
 different policies are separate and must not be pooled; every planned row,
 including failures with their `failure_stage`, stays in the denominator.
 

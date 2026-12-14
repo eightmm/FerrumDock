@@ -130,6 +130,13 @@ and exposed by `--retain-sulfate` on `prepare-receptor-native` and
 `prepare-complex-native` ([29d CLI](29d-native-receptor-preparation.md#cli-opt-ins-retain-complete-neutral-edogol-and-standalone-sulfate));
 AD4/FerrumScore refuse its artifacts.
 
+Fixed standalone neutral DMS retention is exposed by the independent
+`--retain-dms` on `prepare-receptor-native` and `prepare-complex-native`
+([29d D10](29d-native-receptor-preparation.md#d10-opt-in-retention-of-standalone-neutral-dms-library-api-experimental),
+[29d CLI](29d-native-receptor-preparation.md#cli-opt-in---retain-dms-fixed-standalone-dms));
+the PB2 helper passes it only on explicit `--retain-dms`, preflights the binary
+help, and validates the strict `retained_dms_*` report receipt.
+
 The PB2 helper (`benchmarks/posebusters_v2/prepare_posebusters_v2.py`) exposes
 `--observed-v2000-carbon-stereo`, `--retain-edo-gol` and `--retain-sulfate` as
 independent native-only opt-ins in one `prepare-complex-native` pass. Each adds a
@@ -151,9 +158,3 @@ Cache namespaces stay strict: `report=source-h-v1` (EDO/GOL) and
 `validation=monocycle-proof-v1` (observed-parity ligand) keep older bytes from
 replaying; the strict ligand key is unchanged because failures are never cached. The Meeko/RDKit arm accepts none of these and its
 manifests carry no native policy.
-
-Fixed standalone neutral DMS retention (Vina/Vinardo, optionally composed with
-EDO/GOL and SO4) is likewise library-only
-(`prepare_pdb_receptor_retaining_dms`; no CLI flag, defaults unchanged; see
-[29d D10](29d-native-receptor-preparation.md#d10-opt-in-retention-of-standalone-neutral-dms-library-api-experimental)).
-Its approximate charge domain is refused by AD4 and FerrumScore.

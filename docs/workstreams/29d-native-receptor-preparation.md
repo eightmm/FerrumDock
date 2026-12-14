@@ -393,8 +393,9 @@ byte-identical to the corresponding older call.
   Vina/Vinardo direct and grid 0.5 A bit-equality against a hand-written
   PDBQT/fdmol fixture for heavy-only and observed-H input, rejection cases,
   composition with EDO/GOL, SO4 and zinc, byte identity without DMS.
-  Unmeasured: real PDB acceptance on the 13 first-reject sources, CLI
-  integration, recovery rate or docking quality.
+  CLI/flag/receipt integration is the next section. Unmeasured beyond the
+  scoped run recorded there: broader real PDB acceptance, recovery rate or
+  docking quality.
 
 ## CLI opt-ins: retain complete neutral EDO/GOL and standalone sulfate
 
@@ -441,3 +442,48 @@ option text, cache key, report and molecule bytes are unchanged. A cache hit
 replays stored report bytes verbatim. Limitations: reports record what the
 library admitted for the selected model and chains; no timing or recovery-rate
 measurement was made, and no real PDB cohort was run.
+
+### CLI opt-in: `--retain-dms` (fixed standalone DMS)
+
+`prepare-receptor-native` and `prepare-complex-native` accept an independent,
+explicit `--retain-dms`. It routes through
+`prepare_pdb_receptor_retaining_dms` with `DmsComposition { solvent, sulfate }`
+taken from `--retain-edo-gol` / `--retain-sulfate`; fixed ions compose through
+the usual `--allow-fixed-*`. PDB only, Vina/Vinardo only and incompatible with
+`--drop-hetero` (usage errors name `--retain-dms`; mmCIF and AD4/FerrumScore are
+refused); ordinary selection and strict HETATM rejection are unchanged, and the
+library's partial, altloc, linked or otherwise unsupported DMS fails closed
+without touching existing output. No typed-lane fallback, scoring or chemistry
+policy is added.
+
+`preparation.json` gains, only when requested: `retained_dms_policy`
+(`dms-ccd-v1`), `retained_dms_charge_domain`
+(`native-gasteiger12-dms-approx-v1`; not reference charges, AD4/FerrumScore
+refuse it), `retained_dms_group_count` (0 when requested but absent, with an
+empty `retained_dms_groups`) and `retained_dms_groups`. Each group reuses the
+EDO/GOL receipt serializer: CCD heavy atoms `S,O,C1,C2` with source
+serial/line and exactly four united-atom output serials, plus
+`hydrogen_source` = `modeled-heavy-only` (empty `source_hydrogens`; the six
+methyl H are modeled) or `observed-source` (the complete six source H, each
+`merged-into-parent` its methyl carbon with the actual transferred Gasteiger
+charge). The artifact options carry `retain-dms=dms-ccd-v1` (and
+`dms-hydrogens=observed-complete-v1` for observed H) from the library.
+
+Cache identity: ` retain-dms=dms-ccd-v1` is appended after the other retention
+tokens, so the requested policy is segregated even with no group, composes with
+the EDO/GOL and sulfate namespaces without altering them, and the default text,
+cache keys, exported bytes and report bytes are unchanged. Verified by
+`retain_dms_is_an_explicit_recorded_opt_in_composing_with_other_retention`
+(native_receptor_cli) and `retain_dms_cache_segregates_namespace_and_round_trips_report`
+(native_prep_cache_cli). The CLI and the D10 library API above are the same
+admission; the CLI adds no chemistry. The PB2 receipt additionally requires every
+DMS source line (heavy and observed-H) and output serial to be disjoint from the
+admitted EDO/GOL and SO4 groups (`test_dms_observed_h_source_line_may_not_collide_with_other_family`).
+
+Targeted evidence (scoped, owner-recorded; raw data and hashes are not
+reproduced here): one hash-linked targeted run of 13 DMS-bearing PB2 targets plus
+2 controls. 4 of 13 were newly prepared with `--retain-dms`; both controls were
+byte-identical to their default-command artifacts; the 4 prepared targets were
+4/4 CPU- and PoseBusters-valid, with 1/4 joint RMSD success. This is a
+preparation/plumbing check on 4 targets, not a recovery-rate, docking-quality or
+corpus-wide claim.
