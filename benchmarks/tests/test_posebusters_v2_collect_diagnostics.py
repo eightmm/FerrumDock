@@ -248,6 +248,52 @@ class TestCollector(Env):
         self.assertTrue(all(c for c in self.cwds[2:]))
         self.assertNotIn("1aaa", " ".join(lig + rec).lower())
 
+    def test_phosphorus_policy_replays_only_to_ligand(self):
+        self.policy_kw = {"observed_v2000_carbon_stereo": True,
+                          "observed_v2000_phosphorus_stereo": True}
+        self.help_text = HELP + " --observed-v2000-phosphorus-stereo"
+        self.build()
+        self.collect()
+        lig = next(c for c in self.calls if c[1] == "prepare-ligand-native" and "--sdf" in c)
+        rec = next(c for c in self.calls if c[1] == "prepare-receptor-native" and "--pdb" in c)
+        self.assertIn("--observed-v2000-phosphorus-stereo", lig)
+        self.assertIn("--observed-v2000-carbon-stereo", lig)
+        self.assertNotIn("--observed-v2000-phosphorus-stereo", rec)
+
+    def test_phosphorus_missing_capability_blocks_ligand(self):
+        self.policy_kw = {"observed_v2000_phosphorus_stereo": True}
+        self.help_text = HELP
+        self.build()
+        diag, _ = self.collect()
+        self.assertEqual(self.rows(diag)["1AAA_LIG"]["ligand"]["status"], "blocked")
+        self.assertFalse(any("--sdf" in c for c in self.calls))
+
+    def test_gol_peg_policy_roundtrip_and_receptor_only_replay(self):
+        for gol, peg in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(gol=gol, peg=peg):
+                self.policy_kw = {"model_gol_oh": gol, "retain_peg": peg,
+                                  "observed_v2000_carbon_stereo": True}
+                self.help_text = HELP + " --model-gol-oh --retain-peg"
+                self.calls.clear()
+                self.build()
+                self.collect()
+                lig = next(c for c in self.calls if c[1] == "prepare-ligand-native" and "--sdf" in c)
+                rec = next(c for c in self.calls if c[1] == "prepare-receptor-native" and "--pdb" in c)
+                for flag, enabled in (("--model-gol-oh", gol), ("--retain-peg", peg)):
+                    self.assertNotIn(flag, lig)
+                    self.assertEqual(flag in rec, enabled)
+                self.root.joinpath("diag.json").unlink()
+
+    def test_gol_peg_missing_receptor_capability_blocks_replay(self):
+        self.policy_kw = {"model_gol_oh": True, "retain_peg": True}
+        self.help_text = HELP + " --model-gol-oh --retain-peg-extra"
+        self.build()
+        diag, _ = self.collect()
+        row = self.rows(diag)["1AAA_LIG"]
+        self.assertEqual(row["receptor"]["status"], "blocked")
+        self.assertIn("--retain-peg", row["receptor"]["reason"])
+        self.assertEqual(row["ligand"]["status"], "pass")
+
     def test_default_policy_adds_no_switches_but_still_probes_help(self):
         self.policy_kw = {}
         self.build()
