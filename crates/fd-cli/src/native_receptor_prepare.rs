@@ -7,8 +7,12 @@ use fd_chem::gateway::PdbModelSelection;
 use fd_chem::native_ligand::NativeProfile;
 use fd_chem::native_receptor::export::{FDMOL_NAME, PDBQT_NAME};
 use fd_chem::native_receptor::{
-    prepare_mmcif_receptor, prepare_pdb_receptor, AltlocPolicy, DisulfidePolicy, FixedIonPolicy,
-    HeteroPolicy, HistidineState, NativeReceptorOptions, TerminiPolicy, MAX_RECEPTOR_BYTES,
+    prepare_mmcif_receptor, prepare_pdb_receptor, prepare_pdb_receptor_retaining_dms,
+    prepare_pdb_receptor_retaining_solvent, prepare_pdb_receptor_retaining_solvent_and_sulfate,
+    prepare_pdb_receptor_retaining_sulfate, AltlocPolicy, DisulfidePolicy, DmsComposition,
+    FixedIonPolicy, HeteroPolicy, HistidineState, NativeReceptorOptions, RetainedSolventGroup,
+    SolventSourceHydrogenDisposition, TerminiPolicy, MAX_RECEPTOR_BYTES, RETAINED_DMS_POLICY,
+    RETAINED_SULFATE_POLICY,
 };
 use fd_chem::{load_prepared_molecule, sha256_hex, HydrogenPolicy};
 use std::fmt::Write as _;
@@ -16,15 +20,18 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub(super) const HELP: &str = "ferrumdock prepare-receptor-native (--pdb PATH | --mmcif PATH) --out-dir DIR [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero | --allow-fixed-zinc | --allow-fixed-divalent-ions] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] [--scoring vina|vinardo|ad4] [--cache-dir DIR] [--overwrite]\n\
+pub(super) const HELP: &str = "ferrumdock prepare-receptor-native (--pdb PATH | --mmcif PATH) --out-dir DIR [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero | --allow-fixed-zinc | --allow-fixed-divalent-ions] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] [--retain-edo-gol] [--retain-sulfate] [--retain-dms] [--scoring vina|vinardo|ad4] [--cache-dir DIR] [--overwrite]\n\
      Prepare one standard-protein receptor with built-in Gasteiger-Marsili partial charges (no Python/RDKit/Meeko/AmberTools).\n\
      --allow-fixed-zinc and --allow-fixed-divalent-ions (mutually exclusive, PDB only, vina/vinardo only, incompatible with --drop-hetero) keep explicit source HETATM records as bond-free fixed +2 ions (--allow-fixed-zinc: Zn only; --allow-fixed-divalent-ions: Zn, Mg, Ca, Mn; an ion-free PDB prepares as usual);\n\
      each needs exact PDB element and matching atom/residue name (ZN, MG, CA, MN), a 2+ charge, occupancy 1.00, no altloc/residue/coordinate collision and no CONECT/LINK/SLTBRG. Not usable with AD4 or FerrumScore.\n\
      --chains accepts single-character chain IDs (e.g. A or AB). Without --drop-hetero or a fixed-ion opt-in, any HETATM fails closed (the fixed-ion opt-ins admit only their declared species above and still reject every other HETATM).\n\
-     --disulfides infer also bonds mutual-nearest undeclared CYS SG pairs < 2.5 A (3-way contacts fail closed).
-     --omit-incomplete-outside-box omits residues with missing heavy atoms only if > 8 A from the box ({center,size}); closer ones fail closed.
+     --retain-edo-gol (PDB only, vina/vinardo only, incompatible with --drop-hetero) keeps every complete, neutral, unlinked standard EDO/GOL HETATM group as fixed receptor atoms with the exact CCD C/O graph; any partial, altloc, charged, linked or other HETATM fails closed. Source and output atom identity of each group is listed in preparation.json, together with the observed source-hydrogen receipts (named parent, source ordinal, retained or merged output identity, transferred charge) when a group carries its complete CCD hydrogen set, or an explicit modeled-heavy-only marker when hydrogens were generated; a partial or invalid hydrogen set fails closed. It composes with --allow-fixed-*, --disulfides and --omit-incomplete-outside-box.\n\
+     --retain-sulfate (PDB only, vina/vinardo only, incompatible with --drop-hetero; independent of --retain-edo-gol and --allow-fixed-*) keeps every complete standalone SO4 HETATM group (exactly S,O1-O4, no hydrogen/altloc/partial occupancy/link, CCD graph, formal charges O3/O4 -1) as a fixed receptor component with approximate native charges (domain native-gasteiger12-sulfate-approx-v1; AD4/FerrumScore refuse it); every other HETATM still fails closed. preparation.json lists policy so4-ccd-v1, the group count (0 when requested but absent), per-atom source identity (name, serial, line, ordinal), declared and assigned formal charges, native partial charges and output serials.\n\
+     --retain-dms (PDB only, vina/vinardo only, incompatible with --drop-hetero; independent of --retain-edo-gol, --retain-sulfate and --allow-fixed-*) keeps every standalone neutral DMS HETATM group (exactly the four CCD heavy atoms S, O, C1, C2, either alone with the six methyl hydrogens modeled, or with the complete six observed H11-H13/H21-H23; occupancy 1.00, no altloc, no LINK/SLTBRG, CCD S=O/S-C1/S-C2 graph, sulfoxide geometry windows) as a fixed receptor component with approximate native charges (domain native-gasteiger12-dms-approx-v1; AD4/FerrumScore refuse it); every other HETATM still fails closed. preparation.json lists policy dms-ccd-v1, the charge domain, the group count (0 when requested but absent), per-group source identity and output serials, and either hydrogen_source modeled-heavy-only or observed-source with each source hydrogen's retained/merged disposition and transferred charge.\n\
+     --disulfides infer also bonds undeclared CYS SG pairs < 2.5 A where each SG has exactly one such contact (an SG with 2+ contacts fails closed; pairs < 1.6 A fail closed).\n\
+     --omit-incomplete-outside-box omits residues with missing heavy atoms only if > 8 A from the box ({center,size}); closer ones fail closed.\n\
      Writes receptor.pdbqt, receptor.fdmol and preparation.json, then reloads and validates them.\n\
-     --cache-dir reuses a verified content-addressed preparation (key: input digest + options + version).\n\
+     --cache-dir reuses a verified content-addressed preparation (key: input digest + options + build fingerprint).\n\
      Existing outputs are never replaced without --overwrite. Defaults: his=hie, termini=charged, scoring=vina.\n";
 
 const REPORT_NAME: &str = "preparation.json";
@@ -84,6 +91,9 @@ pub(crate) enum InputKind {
 pub(crate) struct ReceptorJob {
     input: InputKind,
     options: NativeReceptorOptions,
+    retain_solvent: bool,
+    retain_sulfate: bool,
+    retain_dms: bool,
 }
 
 pub(crate) const RECEPTOR_VALUED: [&str; 8] = [
@@ -97,7 +107,10 @@ pub(crate) const RECEPTOR_VALUED: [&str; 8] = [
     "--omit-incomplete-outside-box",
 ];
 
-pub(crate) const RECEPTOR_SWITCHES: [&str; 3] = [
+pub(crate) const RECEPTOR_SWITCHES: [&str; 6] = [
+    "--retain-edo-gol",
+    "--retain-sulfate",
+    "--retain-dms",
     "--drop-hetero",
     "--allow-fixed-zinc",
     "--allow-fixed-divalent-ions",
@@ -211,6 +224,34 @@ pub(crate) fn job_from(
         _ => DisulfidePolicy::Infer,
     };
 
+    let retain_solvent = opt.switches.contains("--retain-edo-gol");
+    let retain_sulfate = opt.switches.contains("--retain-sulfate");
+    let retain_dms = opt.switches.contains("--retain-dms");
+    for (enabled, flag) in [
+        (retain_solvent, "--retain-edo-gol"),
+        (retain_sulfate, "--retain-sulfate"),
+        (retain_dms, "--retain-dms"),
+    ] {
+        if !enabled {
+            continue;
+        }
+        if opt.switches.contains("--drop-hetero") {
+            return Err(CliError::usage(format!(
+                "{flag} is incompatible with --drop-hetero"
+            )));
+        }
+        if matches!(input, InputKind::Mmcif(_)) {
+            return Err(CliError::usage(format!(
+                "{flag} requires --pdb; mmCIF linkage is not handled"
+            )));
+        }
+        if !matches!(profile, NativeProfile::Vina | NativeProfile::Vinardo) {
+            return Err(CliError::usage(format!(
+                "{flag} supports only --scoring vina or vinardo"
+            )));
+        }
+    }
+
     let omit_incomplete_outside_box = opt
         .values
         .get("--omit-incomplete-outside-box")
@@ -233,17 +274,18 @@ pub(crate) fn job_from(
         omit_incomplete_outside_box,
         fixed_ions,
     };
-    Ok(ReceptorJob { input, options })
+    Ok(ReceptorJob {
+        input,
+        options,
+        retain_solvent,
+        retain_sulfate,
+        retain_dms,
+    })
 }
 
-pub(crate) fn resolve_job(job: ReceptorJob, cache: Option<&Cache>) -> Result<Resolved, CliError> {
-    let (source_kind, path_str) = match &job.input {
-        InputKind::Pdb(p) => ("pdb", p.as_str()),
-        InputKind::Mmcif(p) => ("mmcif", p.as_str()),
-    };
-    let bytes = read_input(path_str)?;
-    // Every option that affects the output, via Debug of the typed values.
-    let options_text = format!(
+/// Every option that affects the output, via Debug of the typed values.
+fn cache_options_text(job: &ReceptorJob, source_kind: &str) -> String {
+    let mut options_text = format!(
         "{source_kind} {:?} disulfide_policy={:?} omit_incomplete_outside_box={} min_distance={:?}",
         job.options,
         job.options.disulfides,
@@ -256,6 +298,29 @@ pub(crate) fn resolve_job(job: ReceptorJob, cache: Option<&Cache>) -> Result<Res
             ),
         fd_chem::native_receptor::OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM
     );
+    // Requested policy is part of the cache identity even if no group exists.
+    // The solvent token carries the report revision (`report=source-h-v1`:
+    // observed source-hydrogen receipts) so entries cached before those fields
+    // existed are never replayed; the default (unrequested) text is unchanged.
+    if job.retain_solvent {
+        options_text.push_str(" retain-solvent=edo-gol-ccd-v1 report=source-h-v1");
+    }
+    if job.retain_sulfate {
+        let _ = write!(options_text, " retain-sulfate={RETAINED_SULFATE_POLICY}");
+    }
+    if job.retain_dms {
+        let _ = write!(options_text, " retain-dms={RETAINED_DMS_POLICY}");
+    }
+    options_text
+}
+
+pub(crate) fn resolve_job(job: ReceptorJob, cache: Option<&Cache>) -> Result<Resolved, CliError> {
+    let (source_kind, path_str) = match &job.input {
+        InputKind::Pdb(p) => ("pdb", p.as_str()),
+        InputKind::Mmcif(p) => ("mmcif", p.as_str()),
+    };
+    let bytes = read_input(path_str)?;
+    let options_text = cache_options_text(&job, source_kind);
     native_prep_cache::resolve(
         cache,
         Kind::Receptor,
@@ -265,10 +330,100 @@ pub(crate) fn resolve_job(job: ReceptorJob, cache: Option<&Cache>) -> Result<Res
     )
 }
 
+fn json_list<T>(items: &[T], f: impl Fn(&T) -> String) -> String {
+    items.iter().map(f).collect::<Vec<_>>().join(", ")
+}
+
+fn source_hydrogen_json(h: &fd_chem::native_receptor::RetainedSolventSourceHydrogen) -> String {
+    let disposition = match &h.disposition {
+        SolventSourceHydrogenDisposition::Retained { output_serial } => format!(
+            "\"output_identity\": \"retained\", \"output_serial\": {output_serial}, \"merged_parent_output_serial\": null, \"transferred_charge_e\": null"
+        ),
+        SolventSourceHydrogenDisposition::MergedIntoParent {
+            parent_output_serial,
+            transferred_charge_e,
+        } => format!(
+            "\"output_identity\": \"merged-into-parent\", \"output_serial\": null, \"merged_parent_output_serial\": {parent_output_serial}, \"transferred_charge_e\": {transferred_charge_e:.6}"
+        ),
+    };
+    format!(
+        "{{\"atom_name\": {}, \"parent_atom_name\": {}, \"source_serial\": {}, \"source_line\": {}, \"source_ordinal\": {}, \"source_formal_charge\": {}, {disposition}}}",
+        json_string(&h.atom_name),
+        json_string(&h.parent_atom_name),
+        h.source_serial,
+        h.source_line,
+        h.source_ordinal,
+        h.source_formal_charge
+            .map_or_else(|| "null".to_owned(), |c| c.to_string()),
+    )
+}
+
+fn solvent_group_json(g: &RetainedSolventGroup) -> String {
+    let join = |v: &mut dyn Iterator<Item = String>| v.collect::<Vec<_>>().join(", ");
+    format!(
+        "    {{\"model\": {}, \"chain\": {}, \"residue_name\": {}, \"residue_seq\": {}, \"insertion_code\": {}, \"atom_names\": [{}], \"source_serials\": [{}], \"source_lines\": [{}], \"output_serials\": [{}], \"hydrogen_source\": {}, \"source_hydrogens\": [{}]}}",
+        g.model.map_or("null".to_owned(), |m| m.to_string()),
+        json_string(&g.chain.to_string()),
+        json_string(&g.residue_name),
+        g.residue_seq,
+        g.insertion_code
+            .map_or("null".to_owned(), |c| json_string(&c.to_string())),
+        join(&mut g.atom_names.iter().map(|n| json_string(n))),
+        join(&mut g.source_serials.iter().map(|n| n.to_string())),
+        join(&mut g.source_lines.iter().map(|n| n.to_string())),
+        join(&mut g.output_serials.iter().map(|n| n.to_string())),
+        json_string(if g.source_hydrogens.is_empty() {
+            "modeled-heavy-only"
+        } else {
+            "observed-source"
+        }),
+        join(&mut g.source_hydrogens.iter().map(source_hydrogen_json)),
+    )
+}
+
+fn sulfate_group_json(g: &fd_chem::native_receptor::RetainedSulfateGroup) -> String {
+    format!(
+        "    {{\"model\": {}, \"chain\": {}, \"residue_name\": {}, \"residue_seq\": {}, \"insertion_code\": {}, \"policy\": {}, \"charge_domain\": {}, \"atom_names\": [{}], \"source_serials\": [{}], \"source_lines\": [{}], \"source_ordinals\": [{}], \"source_formal_charges\": [{}], \"formal_charges\": [{}], \"partial_charges_e\": [{}], \"formal_total_e\": {}, \"partial_total_e\": {:.6}, \"output_serials\": [{}]}}",
+        g.model.map_or("null".to_owned(), |m| m.to_string()),
+        json_string(&g.chain.to_string()),
+        json_string(&g.residue_name),
+        g.residue_seq,
+        g.insertion_code
+            .map_or("null".to_owned(), |c| json_string(&c.to_string())),
+        json_string(g.policy),
+        json_string(g.charge_domain),
+        json_list(&g.atom_names, |n| json_string(n)),
+        json_list(&g.source_serials, |n| n.to_string()),
+        json_list(&g.source_lines, |n| n.to_string()),
+        json_list(&g.source_ordinals, |n| n.to_string()),
+        json_list(&g.source_formal_charges, |c| {
+            c.map_or_else(|| "null".to_owned(), |c| c.to_string())
+        }),
+        json_list(&g.formal_charges, |c| c.to_string()),
+        json_list(&g.partial_charges_e, |c| format!("{c:.6}")),
+        g.formal_total_e,
+        g.partial_total_e,
+        json_list(&g.output_serials, |n| n.to_string()),
+    )
+}
+
 fn build(job: &ReceptorJob, source_kind: &str, bytes: &[u8]) -> Result<Bundle, CliError> {
     let options = &job.options;
     let receptor = match job.input {
-        InputKind::Pdb(_) => prepare_pdb_receptor(bytes, options),
+        InputKind::Pdb(_) if job.retain_dms => prepare_pdb_receptor_retaining_dms(
+            bytes,
+            options,
+            DmsComposition {
+                solvent: job.retain_solvent,
+                sulfate: job.retain_sulfate,
+            },
+        ),
+        InputKind::Pdb(_) => match (job.retain_solvent, job.retain_sulfate) {
+            (true, true) => prepare_pdb_receptor_retaining_solvent_and_sulfate(bytes, options),
+            (true, false) => prepare_pdb_receptor_retaining_solvent(bytes, options),
+            (false, true) => prepare_pdb_receptor_retaining_sulfate(bytes, options),
+            (false, false) => prepare_pdb_receptor(bytes, options),
+        },
         InputKind::Mmcif(_) => prepare_mmcif_receptor(bytes, options),
     }
     .map_err(exec)?;
@@ -322,7 +477,7 @@ fn build(job: &ReceptorJob, source_kind: &str, bytes: &[u8]) -> Result<Bundle, C
             .join(", ")
     );
     // Additive metadata: absent (byte-identical report) unless ions were retained.
-    let extra = if receptor.fixed_ions.is_empty() {
+    let mut extra = if receptor.fixed_ions.is_empty() {
         String::new()
     } else {
         let policy_id = options
@@ -361,6 +516,64 @@ fn build(job: &ReceptorJob, source_kind: &str, bytes: &[u8]) -> Result<Bundle, C
             sites.join(",\n"),
         )
     };
+    if job.retain_solvent {
+        let groups: Vec<String> = receptor
+            .retained_solvent_groups
+            .iter()
+            .map(solvent_group_json)
+            .collect();
+        let _ = write!(
+            extra,
+            ",\n  \"retained_solvent_policy\": \"edo-gol-ccd-v1\",\n  \"retained_solvent_group_count\": {},\n  \"retained_solvent_groups\": [{}{}]",
+            groups.len(),
+            if groups.is_empty() { "" } else { "\n" },
+            if groups.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n  ", groups.join(",\n"))
+            },
+        );
+    }
+    if job.retain_sulfate {
+        let groups: Vec<String> = receptor
+            .retained_sulfate_groups
+            .iter()
+            .map(sulfate_group_json)
+            .collect();
+        let _ = write!(
+            extra,
+            ",\n  \"retained_sulfate_policy\": {},\n  \"retained_sulfate_charge_domain\": {},\n  \"retained_sulfate_group_count\": {},\n  \"retained_sulfate_groups\": [{}{}]",
+            json_string(RETAINED_SULFATE_POLICY),
+            json_string(fd_chem::native_receptor::export::SULFATE_CHARGE_DOMAIN),
+            groups.len(),
+            if groups.is_empty() { "" } else { "\n" },
+            if groups.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n  ", groups.join(",\n"))
+            },
+        );
+    }
+    if job.retain_dms {
+        let groups: Vec<String> = receptor
+            .retained_dms_groups
+            .iter()
+            .map(solvent_group_json)
+            .collect();
+        let _ = write!(
+            extra,
+            ",\n  \"retained_dms_policy\": {},\n  \"retained_dms_charge_domain\": {},\n  \"retained_dms_group_count\": {},\n  \"retained_dms_groups\": [{}{}]",
+            json_string(RETAINED_DMS_POLICY),
+            json_string(fd_chem::native_receptor::export::DMS_CHARGE_DOMAIN),
+            groups.len(),
+            if groups.is_empty() { "" } else { "\n" },
+            if groups.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n  ", groups.join(",\n"))
+            },
+        );
+    }
     let mut report = String::new();
     let _ = write!(
         report,
@@ -504,6 +717,59 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn job(retain_solvent: bool, retain_sulfate: bool) -> ReceptorJob {
+        job3(retain_solvent, retain_sulfate, false)
+    }
+
+    fn job3(retain_solvent: bool, retain_sulfate: bool, retain_dms: bool) -> ReceptorJob {
+        ReceptorJob {
+            input: InputKind::Pdb("x.pdb".to_owned()),
+            options: NativeReceptorOptions::default(),
+            retain_solvent,
+            retain_sulfate,
+            retain_dms,
+        }
+    }
+
+    #[test]
+    fn retention_policies_version_only_their_cache_namespaces() {
+        let text = |s, o| cache_options_text(&job(s, o), "pdb");
+        let default = text(false, false);
+        assert!(!default.contains("retain-"), "default text must not change");
+        // Solvent text carries the report revision: the pre-source-H identity
+        // (no `report=` token) can never be replayed for a requested policy.
+        let legacy_solvent = format!("{default} retain-solvent=edo-gol-ccd-v1");
+        let key = |t: &str| native_prep_cache::cache_key(Kind::Receptor, "abc", t);
+        assert_ne!(key(&legacy_solvent), key(&text(true, false)));
+        let all = [
+            text(false, false),
+            text(true, false),
+            text(false, true),
+            text(true, true),
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(key(a), key(b));
+            }
+        }
+        // The sulfate token does not alter the EDO/GOL namespace.
+        assert!(text(true, true).starts_with(&text(true, false)));
+    }
+
+    #[test]
+    fn dms_retention_segregates_cache_and_leaves_older_texts_unchanged() {
+        let text = |s, o, d| cache_options_text(&job3(s, o, d), "pdb");
+        let key = |t: &str| native_prep_cache::cache_key(Kind::Receptor, "abc", t);
+        for (s, o) in [(false, false), (true, false), (false, true), (true, true)] {
+            let base = text(s, o, false);
+            let with = text(s, o, true);
+            assert!(with.starts_with(&base), "older namespaces stay a prefix");
+            assert!(with.ends_with(" retain-dms=dms-ccd-v1"));
+            assert_ne!(key(&base), key(&with));
+        }
+        assert!(!text(true, true, false).contains("retain-dms"));
+    }
 
     #[test]
     fn fixed_ion_policies_change_receptor_cache_identity() {

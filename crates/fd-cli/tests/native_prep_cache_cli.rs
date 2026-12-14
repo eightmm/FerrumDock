@@ -1,8 +1,16 @@
 //! `--cache-dir` content-addressed native preparation and `prepare-complex-native`.
 
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[allow(dead_code)]
+#[path = "../src/json_min.rs"]
+mod json_min;
+use json_min::{into_object, take, take_string, Parser, Value};
 
 fn bin(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
@@ -16,12 +24,18 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(label: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "ferrumdock-prep-cache-{label}-{}",
-            std::process::id()
+            "ferrumdock-prep-cache-{label}-{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        // Non-recursive create fails on any existing path, so Drop only removes our own.
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         Self(dir)
     }
 
@@ -105,6 +119,10 @@ fn ligand_miss_then_hit_is_byte_identical() {
     let second = ok(&run(&b));
     assert!(second.contains("cache_hit = true"), "{second}");
     assert_eq!(key_of(&first), key_of(&second));
+    let sidecar =
+        fs::read_to_string(Path::new(&cache).join(key_of(&first)).join("entry.json")).unwrap();
+    assert!(sidecar.contains("\"schema\": \"native-prep-cache-v2\""));
+    assert!(sidecar.contains("\"preparation_build_id\": \""));
     for name in ["ligand.pdbqt", "ligand.fdmol", "preparation.json"] {
         assert_eq!(read(&a, name), read(&b, name), "{name}");
     }
@@ -320,6 +338,116 @@ fn cache_keys_isolate_options() {
     assert_eq!(key_of(&hit), rbase);
 }
 
+/// Collects the build ID from one `build-script-executed` Cargo message. Only that
+/// variable is read, and panics never echo the message or its environment.
+fn build_ids_in_message(line: &str) -> Vec<String> {
+    let value = Parser::new(line).parse_document().unwrap();
+    let mut message = into_object(value, "cargo message").unwrap();
+    if take_string(&mut message, "reason").unwrap() != "build-script-executed" {
+        return Vec::new();
+    }
+    let Value::Array(env) = take(&mut message, "env").unwrap() else {
+        panic!("build script env must be an array");
+    };
+    let mut ids = Vec::new();
+    for pair in env {
+        let Value::Array(pair) = pair else {
+            panic!("build script env entry must be an array");
+        };
+        let Ok([Value::String(key), Value::String(value)]) = <[Value; 2]>::try_from(pair) else {
+            panic!("build script env entry must be a pair of strings");
+        };
+        if key == "FD_NATIVE_PREP_BUILD_ID" {
+            ids.push(value);
+        }
+    }
+    ids
+}
+
+/// Environment variables through which Cargo would add rustc flags to a build that
+/// sets none, including per-target `CARGO_TARGET_<triple>_RUSTFLAGS`.
+fn is_rustflags_var(name: &str) -> bool {
+    matches!(
+        name,
+        "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
+    ) || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))
+}
+
+/// Runs one `cargo check` of fd-cli in a private target dir. The test below makes
+/// four such builds. Inherited flag variables are dropped by name so `None` sets no
+/// flag variable. Given flags travel as whole arguments in `CARGO_ENCODED_RUSTFLAGS`,
+/// since `RUSTFLAGS` splits on spaces; Cargo then ignores config-file rustflags.
+/// For `None`, `[build]`/`[target.*]` rustflags from Cargo config still apply, and
+/// stable Cargo cannot clear them without that variable: `--config` and
+/// `CARGO_BUILD_RUSTFLAGS` lists join config lists rather than replace them.
+/// Reads only the digest the build script emitted, never raw flags,
+/// from Cargo's JSON messages rather than its private build directory layout.
+fn build_id_with_rustflags(target: &Path, flags: Option<&[&str]>) -> String {
+    let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cmd.current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "check",
+            "--message-format=json-render-diagnostics",
+            "--locked",
+            "--offline",
+            "-p",
+            "fd-cli",
+            "--bin",
+            "ferrumdock",
+        ])
+        .env("CARGO_TARGET_DIR", target);
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(is_rustflags_var) {
+            cmd.env_remove(name);
+        }
+    }
+    if let Some(flags) = flags {
+        cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Select first: other message kinds nest deeper than `json_min` accepts.
+    let mut ids: Vec<String> = std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("\"build-script-executed\""))
+        .flat_map(build_ids_in_message)
+        .collect();
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let id = ids.remove(0);
+    assert!(
+        id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "build ID is not a lowercase SHA-256 digest"
+    );
+    id
+}
+
+#[test]
+fn build_fingerprint_binds_effective_rustflags() {
+    assert!(is_rustflags_var(
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
+    ));
+    assert!(!is_rustflags_var("CARGO_TARGET_DIR"));
+    // The space puts whitespace in the remap argument and target dirs on every host.
+    let scratch = Scratch::new("rust flags");
+    let id =
+        |name: &str, flags: Option<&[&str]>| build_id_with_rustflags(&scratch.0.join(name), flags);
+    let unset = id("unset", None);
+    assert_eq!(
+        unset,
+        id("empty", Some(&[])),
+        "unset and explicitly empty rustflags gave different build IDs; this test \
+         requires that no Cargo config file sets [build] or [target.*] rustflags"
+    );
+    let remap = format!("--remap-path-prefix={}=/ferrumdock", scratch.0.display());
+    assert_eq!(unset, id("remap", Some(&[remap.as_str()])));
+    assert_ne!(unset, id("opt1", Some(&["-C", "opt-level=1"])));
+}
+
 #[test]
 fn corrupt_or_symlinked_cache_fails_closed() {
     let s = Scratch::new("corrupt");
@@ -525,4 +653,315 @@ fn receptor_cache_keys_isolate_disulfide_and_omit_box_policies() {
     }
     let unique: std::collections::BTreeSet<_> = keys.iter().collect();
     assert_eq!(unique.len(), keys.len(), "{keys:?}");
+}
+
+fn parity_sdf(chiral: bool) -> String {
+    let atom = |x: f64, y: f64, z: f64, symbol: &str, parity: u8| {
+        format!("{x:10.4}{y:10.4}{z:10.4} {symbol:3} 0  0{parity:3}  0  0  0  0  0  0  0  0  0\n")
+    };
+    format!(
+        "parity\n     FerrumDock     3D\n\n  5  4  0  0{:>3}  0            999 V2000\n{}{}{}{}{}  1  2  1  0  0  0  0\n  1  3  1  0  0  0  0\n  1  4  1  0  0  0  0\n  1  5  1  0  0  0  0\nM  END\n$$$$\n",
+        u8::from(chiral),
+        atom(0., 0., 0., "C", 2),
+        atom(0.8, 0.8, 0.8, "F", 0),
+        atom(1., -1., -1., "Cl", 0),
+        atom(-1.1, 1.1, -1.1, "Br", 0),
+        atom(-0.63, -0.63, 0.63, "H", 0),
+    )
+}
+
+#[test]
+fn stereo_and_solvent_opt_ins_isolate_cache_keys_and_replay_with_receipts() {
+    let scratch = Scratch::new("opt-in-keys");
+    let pdb = setup(&scratch);
+    let sdf = scratch.path("lig.sdf");
+    fs::write(&sdf, parity_sdf(false)).unwrap();
+    let flagged = scratch.path("flagged.sdf");
+    fs::write(&flagged, parity_sdf(true)).unwrap();
+    let cache = scratch.path("cache");
+
+    // Receptor: same bytes, distinct identities for the requested policy.
+    let rec = |tag: &str, extra: &[&str]| {
+        let out = scratch.path(tag);
+        let mut args = vec![
+            "prepare-receptor-native",
+            "--pdb",
+            &pdb,
+            "--out-dir",
+            &out,
+            "--cache-dir",
+            &cache,
+        ];
+        args.extend_from_slice(extra);
+        let text = ok(&bin(&args));
+        (out, text)
+    };
+    let (_, base) = rec("r0", &[]);
+    let (ret_dir, retained) = rec("r1", &["--retain-edo-gol"]);
+    assert!(retained.contains("cache_hit = false"), "{retained}");
+    assert_ne!(key_of(&base), key_of(&retained));
+    let (replay_dir, replay) = rec("r2", &["--retain-edo-gol"]);
+    assert!(replay.contains("cache_hit = true"), "{replay}");
+    assert_eq!(key_of(&retained), key_of(&replay));
+    for name in ["receptor.pdbqt", "receptor.fdmol", "preparation.json"] {
+        assert_eq!(read(&ret_dir, name), read(&replay_dir, name), "{name}");
+    }
+
+    // Ligand: strict and observed policies never share an entry.
+    let lig = |tag: &str, src: &str, extra: &[&str]| {
+        let out = scratch.path(tag);
+        let mut args = vec![
+            "prepare-ligand-native",
+            "--sdf",
+            src,
+            "--out-dir",
+            &out,
+            "--cache-dir",
+            &cache,
+        ];
+        args.extend_from_slice(extra);
+        let text = ok(&bin(&args));
+        (out, text)
+    };
+    let (_, strict) = lig("l0", &flagged, &[]);
+    let (obs_dir, observed) = lig("l1", &flagged, &["--observed-v2000-carbon-stereo"]);
+    assert!(observed.contains("cache_hit = false"), "{observed}");
+    assert_ne!(key_of(&strict), key_of(&observed));
+    let (obs_replay, hit) = lig("l2", &flagged, &["--observed-v2000-carbon-stereo"]);
+    assert!(hit.contains("cache_hit = true"), "{hit}");
+    assert_eq!(key_of(&observed), key_of(&hit));
+    assert_eq!(
+        read(&obs_dir, "preparation.json"),
+        read(&obs_replay, "preparation.json")
+    );
+    // A strict miss on the flag-clear source is not rescued by the cache.
+    let bad = scratch.path("l3");
+    let rejected = bin(&[
+        "prepare-ligand-native",
+        "--sdf",
+        &sdf,
+        "--out-dir",
+        &bad,
+        "--cache-dir",
+        &cache,
+    ]);
+    assert!(!rejected.status.success());
+
+    // One complex pass with both opt-ins, replayed from the cache.
+    let run = |tag: &str| {
+        let out = scratch.path(tag);
+        let text = ok(&bin(&[
+            "prepare-complex-native",
+            "--pdb",
+            &pdb,
+            "--sdf",
+            &sdf,
+            "--hydrogens",
+            "keep",
+            "--retain-edo-gol",
+            "--observed-v2000-carbon-stereo",
+            "--cache-dir",
+            &cache,
+            "--out-dir",
+            &out,
+            "--json",
+        ]));
+        (out, text)
+    };
+    let (_, first) = run("c1");
+    assert!(
+        first.contains("\"retained_solvent_policy\": \"edo-gol-ccd-v1\""),
+        "{first}"
+    );
+    assert!(
+        first.contains("\"observed_parity_source_atoms\": [1]"),
+        "{first}"
+    );
+    let (second_dir, _) = run("c2");
+    assert!(first.contains("\"cache_hit\": false"), "{first}");
+    assert!(
+        String::from_utf8_lossy(&read(&second_dir, "complex-preparation.json"))
+            .contains("\"cache_hit\": true")
+    );
+}
+
+#[test]
+fn sulfate_policy_isolates_cache_keys_and_replays_with_receipts() {
+    let scratch = Scratch::new("sulfate-keys");
+    let pdb = setup(&scratch);
+    let so4_pdb = scratch.path("so4.pdb");
+    let sites = [
+        ("S", [10.0, -6.0, 1.0]),
+        ("O1", [10.849, -5.151, 1.849]),
+        ("O2", [10.849, -6.849, 0.151]),
+        ("O3", [9.151, -5.151, 0.151]),
+        ("O4", [9.151, -6.849, 1.849]),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, (n, p))| {
+        format!(
+            "HETATM{:>5}  {n:<3} SO4 A 301    {:8.3}{:8.3}{:8.3}  1.00 20.00          {:>2}\n",
+            30 + i,
+            p[0],
+            p[1],
+            p[2],
+            &n[..1]
+        )
+    })
+    .collect::<Vec<_>>()
+    .concat();
+    fs::write(
+        &so4_pdb,
+        MINI_RECEPTOR_PDB.replace("TER\nEND\n", &format!("TER\n{sites}END\n")),
+    )
+    .unwrap();
+    let cache = scratch.path("cache");
+    let rec = |tag: &str, src: &str, extra: &[&str]| {
+        let out = scratch.path(tag);
+        let mut args = vec![
+            "prepare-receptor-native",
+            "--pdb",
+            src,
+            "--out-dir",
+            &out,
+            "--cache-dir",
+            &cache,
+        ];
+        args.extend_from_slice(extra);
+        let res = bin(&args);
+        (out, res)
+    };
+
+    // Absence of the policy never shares an entry with a requested policy, and a
+    // rejected (policy-off) preparation is not rescued by a cached policy-on entry.
+    let (_, base) = rec("r0", &pdb, &[]);
+    let base = ok(&base);
+    let (on_dir, on) = rec("r1", &so4_pdb, &["--retain-sulfate"]);
+    let on = ok(&on);
+    assert!(on.contains("cache_hit = false"), "{on}");
+    let (_, off) = rec("r2", &so4_pdb, &[]);
+    assert!(!off.status.success());
+    let (_, empty) = rec("r3", &pdb, &["--retain-sulfate"]);
+    let empty = ok(&empty);
+    assert_ne!(key_of(&base), key_of(&empty));
+    assert_ne!(key_of(&base), key_of(&on));
+    let (_, both) = rec("r4", &pdb, &["--retain-sulfate", "--retain-edo-gol"]);
+    let both = ok(&both);
+    let (_, edo) = rec("r5", &pdb, &["--retain-edo-gol"]);
+    let edo = ok(&edo);
+    assert_ne!(key_of(&both), key_of(&edo));
+    assert_ne!(key_of(&both), key_of(&empty));
+
+    // Replay is byte-identical and keeps the sulfate receipts.
+    let (replay_dir, replay) = rec("r6", &so4_pdb, &["--retain-sulfate"]);
+    let replay = ok(&replay);
+    assert!(replay.contains("cache_hit = true"), "{replay}");
+    assert_eq!(key_of(&on), key_of(&replay));
+    for name in ["receptor.pdbqt", "receptor.fdmol", "preparation.json"] {
+        assert_eq!(read(&on_dir, name), read(&replay_dir, name), "{name}");
+    }
+    assert!(
+        String::from_utf8_lossy(&read(&replay_dir, "preparation.json"))
+            .contains("\"retained_sulfate_group_count\": 1")
+    );
+}
+
+#[test]
+fn retain_dms_cache_segregates_namespace_and_round_trips_report() {
+    let s = Scratch::new("dms-cache");
+    let mut dms = String::new();
+    for (i, (n, p)) in [
+        ("S", [11.000, -13.500, 1.000]),
+        ("O", [12.500, -13.500, 1.000]),
+        ("C1", [10.474, -12.430, 2.348]),
+        ("C2", [10.474, -12.430, -0.348]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        dms.push_str(&format!(
+            "HETATM{:>5} {n:<4} DMS A 401    {:8.3}{:8.3}{:8.3}  1.00 20.00          {:>2}\n",
+            40 + i,
+            p[0],
+            p[1],
+            p[2],
+            &n[..1]
+        ));
+    }
+    let pdb = s.path("dms.pdb");
+    fs::write(
+        &pdb,
+        MINI_RECEPTOR_PDB.replace("TER\nEND\n", &format!("TER\n{dms}END\n")),
+    )
+    .unwrap();
+    let plain = setup(&s);
+    let cache = s.path("cache");
+    let run = |pdb: &str, extra: &[&str], out: &str| {
+        let mut args = vec![
+            "prepare-receptor-native",
+            "--pdb",
+            pdb,
+            "--out-dir",
+            out,
+            "--cache-dir",
+            &cache,
+        ];
+        args.extend_from_slice(extra);
+        bin(&args)
+    };
+
+    // Unrequested DMS fails closed and leaves the cache untouched.
+    assert!(!run(&pdb, &[], &s.path("off")).status.success());
+    let miss = ok(&run(&pdb, &["--retain-dms"], &s.path("miss")));
+    let hit = ok(&run(&pdb, &["--retain-dms"], &s.path("hit")));
+    assert!(miss.contains("cache_hit = false"), "{miss}");
+    assert!(hit.contains("cache_hit = true"), "{hit}");
+    assert_eq!(key_of(&miss), key_of(&hit));
+    for name in ["receptor.pdbqt", "receptor.fdmol", "preparation.json"] {
+        assert_eq!(
+            read(&s.path("miss"), name),
+            read(&s.path("hit"), name),
+            "{name}"
+        );
+    }
+    let report = String::from_utf8(read(&s.path("hit"), "preparation.json")).unwrap();
+    assert!(
+        report.contains("\"retained_dms_group_count\": 1"),
+        "{report}"
+    );
+
+    // The selected flag owns a distinct namespace even when no DMS group exists.
+    let default_run = ok(&run(&plain, &[], &s.path("plain_default")));
+    let requested = ok(&run(&plain, &["--retain-dms"], &s.path("plain_dms")));
+    assert_ne!(key_of(&default_run), key_of(&requested));
+    let default_hit = ok(&run(&plain, &[], &s.path("plain_default_hit")));
+    assert!(default_hit.contains("cache_hit = true"), "{default_hit}");
+    assert_eq!(key_of(&default_run), key_of(&default_hit));
+    assert!(
+        !String::from_utf8(read(&s.path("plain_default_hit"), "preparation.json"))
+            .unwrap()
+            .contains("dms")
+    );
+
+    // Shared entry between receptor and complex entry points.
+    let complex = ok(&bin(&[
+        "prepare-complex-native",
+        "--pdb",
+        &pdb,
+        "--smiles",
+        "CCO",
+        "--retain-dms",
+        "--out-dir",
+        &s.path("complex"),
+        "--cache-dir",
+        &cache,
+    ]));
+    assert!(
+        complex.contains(&format!(
+            "receptor cache_hit = true, cache_key = {}",
+            key_of(&miss)
+        )),
+        "{complex}"
+    );
 }

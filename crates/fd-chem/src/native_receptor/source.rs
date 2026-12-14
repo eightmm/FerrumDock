@@ -174,6 +174,16 @@ struct SsbondDecl {
     second: ResidueKey,
 }
 
+/// Source-admission lane. `Typed` (#232) applies `HeteroPolicy::Reject`
+/// before alternate-location selection and counts `DropSelected` hetero
+/// records skipped as unselected alternates; `Export` keeps the original
+/// order and counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SourceLane {
+    Export,
+    Typed,
+}
+
 pub(super) fn parse_and_build_pdb(
     bytes: &[u8],
     options: &NativeReceptorOptions,
@@ -181,6 +191,7 @@ pub(super) fn parse_and_build_pdb(
     sulfate: bool,
     dms: bool,
     peg: bool,
+    lane: SourceLane,
 ) -> Result<ReceptorGraph, Error> {
     if bytes.len() > MAX_RECEPTOR_BYTES {
         return Err(Error::Limit(format!(
@@ -190,7 +201,9 @@ pub(super) fn parse_and_build_pdb(
     let records =
         parse_pdb_raw_records(bytes, PdbDialect::Pdb).map_err(|e| Error::Parse(e.to_string()))?;
     let ssbonds = parse_ssbonds(&records)?;
-    build_from_records(&records, &ssbonds, options, solvent, sulfate, dms, peg)
+    build_from_records(
+        &records, &ssbonds, options, solvent, sulfate, dms, peg, lane,
+    )
 }
 
 pub(super) fn parse_and_build_mmcif(
@@ -211,6 +224,7 @@ pub(super) fn parse_and_build_mmcif(
         false,
         false,
         false,
+        SourceLane::Export,
     )
 }
 
@@ -263,6 +277,7 @@ fn parse_ssbonds(records: &PdbRecords) -> Result<Vec<SsbondDecl>, Error> {
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_from_records(
     records: &PdbRecords,
     ssbonds: &[SsbondDecl],
@@ -271,6 +286,7 @@ fn build_from_records(
     sulfate: bool,
     dms: bool,
     peg: bool,
+    lane: SourceLane,
 ) -> Result<ReceptorGraph, Error> {
     let target_model: Option<i64> = match options.model {
         PdbModelSelection::NoModelRecords => {
@@ -446,12 +462,14 @@ fn build_from_records(
                 }
                 continue;
             }
-            // Altloc filtering must not hide a hetero record the opt-in rejects.
+            // Altloc filtering must not hide a hetero record the opt-in or the
+            // typed lane rejects.
             if (options.fixed_ions != FixedIonPolicy::None
                 || !matches!(solvent, SolventMode::Off)
                 || sulfate
                 || dms
-                || peg)
+                || peg
+                || lane == SourceLane::Typed)
                 && options.hetero == HeteroPolicy::Reject
             {
                 return Err(Error::Policy(format!(
@@ -468,7 +486,17 @@ fn build_from_records(
                         rec.line, rec.info.residue_name, rec.info.residue_seq
                     )));
                 }
-                AltlocPolicy::Select(chosen) if alt != chosen => continue,
+                AltlocPolicy::Select(chosen) if alt != chosen => {
+                    // Typed DropSelected keeps a count of hetero records that
+                    // the alternate selection would otherwise hide.
+                    if lane == SourceLane::Typed
+                        && rec.info.kind == AtomRecordKind::Hetatm
+                        && options.hetero == HeteroPolicy::DropSelected
+                    {
+                        dropped_hetero_count += 1;
+                    }
+                    continue;
+                }
                 AltlocPolicy::Select(_) => {}
             }
         }
@@ -1796,14 +1824,15 @@ impl<'a> SolventContext<'a> {
 /// every CCD parent-H bond (the latter only with observed hydrogens); in the
 /// observed-hydrogen and modelled-OH lanes every declared pair must be listed
 /// from both atoms, and the modelled-OH lane declares exactly the seven observed
-/// parent-H bonds. Returns
-/// the group records in source order.
+/// parent-H bonds. For omission, a supplied CONECT set must also declare every
+/// bond in both directions. Returns the group records in source order.
 fn admit_solvent_group<'c, 'a>(
     rec: &PdbAtomRecord,
     spec: &SolventSpec,
     ctx: &'c SolventContext<'a>,
     retain: bool,
     model_oh: bool,
+    require_reciprocal_conect: bool,
 ) -> Result<&'c [&'a PdbAtomRecord], Error> {
     let info = &rec.info;
     let key = (info.chain, info.residue_seq, info.insertion_code);
@@ -1939,8 +1968,9 @@ fn admit_solvent_group<'c, 'a>(
             return reject(&why);
         }
     }
-    // Standard intra-residue CONECT (each CCD bond once per direction) is
-    // admitted; any external, unknown, repeated or partial set is not.
+    // Intra-residue CONECT covering every CCD bond (each directed pair at most
+    // once) is admitted; any external, unknown, repeated or partial set is not.
+    // Omission additionally requires each supplied bond in both directions.
     let serial_name: std::collections::HashMap<i64, &str> = group
         .iter()
         .map(|a| (a.info.serial, a.info.name.trim()))
@@ -2011,6 +2041,19 @@ fn admit_solvent_group<'c, 'a>(
     // A partial GOL can only declare the bonds of its observed hydrogens.
     if declared_h != 0 && declared_h != h_bonds.len() - usize::from(partial_oh) {
         return reject("CONECT declares only part of the CCD hydrogen bond set");
+    }
+    if require_reciprocal_conect {
+        let mut one_way: Vec<(&str, &str)> = directed
+            .iter()
+            .filter(|&&(from, to)| !directed.contains(&(to, from)))
+            .map(|(from, to)| (serial_name[from], serial_name[to]))
+            .collect();
+        one_way.sort_unstable();
+        if let Some((f, t)) = one_way.first() {
+            return reject(&format!(
+                "CONECT {f}-{t} is not declared in both directions (omission needs reciprocal CONECT)"
+            ));
+        }
     }
     if ctx.links.linked_keys.contains(&key) {
         return reject("a LINK/SLTBRG record involves this residue key");
@@ -2333,7 +2376,7 @@ fn admit_dms_group<'c, 'a>(
     rec: &PdbAtomRecord,
     ctx: &'c SolventContext<'a>,
 ) -> Result<&'c [&'a PdbAtomRecord], Error> {
-    let group = admit_solvent_group(rec, &DMS_SPEC, ctx, true, false)?;
+    let group = admit_solvent_group(rec, &DMS_SPEC, ctx, true, false, false)?;
     let info = &rec.info;
     let key = (info.chain, info.residue_seq, info.insertion_code);
     let reject = |why: &str| {
@@ -2397,7 +2440,7 @@ fn admit_peg_group<'c, 'a>(
     rec: &PdbAtomRecord,
     ctx: &'c SolventContext<'a>,
 ) -> Result<&'c [&'a PdbAtomRecord], Error> {
-    let group = admit_solvent_group(rec, &PEG_SPEC, ctx, true, false)?;
+    let group = admit_solvent_group(rec, &PEG_SPEC, ctx, true, false, false)?;
     let info = &rec.info;
     let key = (info.chain, info.residue_seq, info.insertion_code);
     if let Err(why) = check_component_contacts(group, ctx, key, "fixed-PEG", |n| {
@@ -2543,7 +2586,7 @@ fn admit_retained_solvent<'c, 'a>(
     ctx: &'c SolventContext<'a>,
     model_oh: bool,
 ) -> Result<&'c [&'a PdbAtomRecord], Error> {
-    let group = admit_solvent_group(rec, spec, ctx, true, model_oh)?;
+    let group = admit_solvent_group(rec, spec, ctx, true, model_oh, false)?;
     let full = spec.atoms.len() + spec.hydrogens.iter().map(|(_, h)| h.len()).sum::<usize>();
     if group.len() + 1 != full || !model_oh || spec.code != GOL_SPEC.code {
         return Ok(group);
@@ -2582,7 +2625,7 @@ fn admit_omitted_solvent(
 ) -> Result<OmittedSolventGroup, Error> {
     let info = &rec.info;
     let key = (info.chain, info.residue_seq, info.insertion_code);
-    let group = admit_solvent_group(rec, spec, ctx, false, false)?;
+    let group = admit_solvent_group(rec, spec, ctx, false, false, true)?;
     let mut min_distance = f64::INFINITY;
     for a in group {
         let d = box_shell_distance(a.position, &scope.search_box);
