@@ -4905,9 +4905,10 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn assert_receipt_counts(
+    fn assert_receipt_counts<'a>(
         out: &Path,
-        dataset: &Path,
+        ledger: &str,
+        statuses: impl Iterator<Item = &'a String>,
         expected_total: usize,
         expected_not_completed: usize,
         context: &str,
@@ -4955,12 +4956,11 @@ mod tests {
             "{context}: batch_manifest.json"
         );
 
-        let journal_raw = fs::read_to_string(out.join("journal.jsonl")).unwrap();
         let mut sealed_not_completed = BTreeMap::new();
         let mut committed_not_completed = 0usize;
         let mut committed_total = 0usize;
         let mut finalized_failed = None;
-        for line in journal_raw.lines() {
+        for line in ledger.lines() {
             let obj = journal::Object::from_json(parse_json(line).unwrap()).unwrap();
             let event = journal::Object::from_json(obj.get("event").unwrap().clone()).unwrap();
             match event.string("kind").unwrap() {
@@ -4999,10 +4999,11 @@ mod tests {
             "{context}: journal.jsonl"
         );
 
-        let histories = parquet::read_histories(dataset);
-        let ds_not_completed = histories.iter().filter(|h| h.status != "Completed").count();
+        let (ds_total, ds_not_completed) = statuses.fold((0, 0), |(n, failed), status| {
+            (n + 1, failed + usize::from(status != "Completed"))
+        });
         assert_eq!(
-            (histories.len(), ds_not_completed),
+            (ds_total, ds_not_completed),
             (expected_total, expected_not_completed),
             "{context}: canonical dataset"
         );
@@ -5038,7 +5039,8 @@ mod tests {
 
         let reference = canonical_resume_args(dir, "reference");
         let failed = run(&reference).unwrap_err();
-        let baseline = parquet::read_histories(&dir.join("reference-ds"));
+        let reference_ds = dir.join("reference-ds");
+        let baseline = parquet::read_histories(&reference_ds);
         let expected_total = baseline.len();
         let expected_not_completed = baseline.iter().filter(|t| t.status != "Completed").count();
         assert_eq!((expected_total, expected_not_completed), (4, 2));
@@ -5046,18 +5048,31 @@ mod tests {
             "{expected_not_completed} of {expected_total} tasks did not complete; see batch_summary.tsv"
         );
         assert_eq!(failed, (1, expected_err.clone()));
+        let events = fs::read_to_string(dir.join("reference-out/journal.jsonl")).unwrap();
         assert_receipt_counts(
             &dir.join("reference-out"),
-            &dir.join("reference-ds"),
+            &events,
+            baseline.iter().map(|h| &h.status),
             expected_total,
             expected_not_completed,
             "reference",
         );
-        let expected = canonical_projection(&dir.join("reference-ds"));
+        let expected = canonical_projection(&reference_ds);
         assert!(!expected.is_empty());
-        let events = fs::read_to_string(dir.join("reference-out/journal.jsonl")).unwrap();
         assert_eq!(events.matches(r#""kind":"committed""#).count(), 4);
 
+        let crash = |args: &[String], point: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "screen::tests::canonical_resume_child",
+                    "--nocapture",
+                ])
+                .env("FD_TEST_SCREEN_ARGS", args.join("\n"))
+                .env("FD_TEST_SCREEN_JOURNAL_CRASH", point)
+                .output()
+                .unwrap()
+        };
         // Journal-wide windows before the first task result are covered by the
         // journal's own boundary test; these are the windows that involve a
         // sealed canonical record, the final dataset or the batch marker.
@@ -5073,16 +5088,7 @@ mod tests {
         ];
         for point in points {
             let args = canonical_resume_args(dir, point);
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "screen::tests::canonical_resume_child",
-                    "--nocapture",
-                ])
-                .env("FD_TEST_SCREEN_ARGS", args.join("\n"))
-                .env("FD_TEST_SCREEN_JOURNAL_CRASH", point)
-                .output()
-                .unwrap();
+            let output = crash(&args, point);
             assert_eq!(output.status.code(), Some(91), "{point}: {output:?}");
             let out = dir.join(format!("{point}-out"));
             let dataset = dir.join(format!("{point}-ds"));
@@ -5105,16 +5111,17 @@ mod tests {
             let prefix = fs::read(out.join("journal.jsonl")).unwrap_or_default();
             let failed = run(&args).unwrap_err();
             assert_eq!(failed, (1, expected_err.clone()), "{point}");
+            let events = fs::read_to_string(out.join("journal.jsonl")).unwrap();
+            assert!(events.as_bytes().starts_with(&prefix), "{point}");
+            let resumed = parquet::read_histories(&dataset);
             assert_receipt_counts(
                 &out,
-                &dataset,
+                &events,
+                resumed.iter().map(|h| &h.status),
                 expected_total,
                 expected_not_completed,
                 point,
             );
-            let ledger = fs::read(out.join("journal.jsonl")).unwrap();
-            assert!(ledger.starts_with(&prefix), "{point}");
-            let events = String::from_utf8(ledger).unwrap();
             // One terminal per task, whatever was interrupted.
             for id in ["good-1", "tiny", "missing", "good-2"] {
                 let committed = r#""kind":"committed","ordinal":"#;
@@ -5144,13 +5151,10 @@ mod tests {
                     assert_eq!(a, b, "{point}");
                 }
             }
-            let resumed = parquet::read_histories(&dataset);
-            let baseline = parquet::read_histories(&dir.join("reference-ds"));
-            let ledger = fs::read_to_string(out.join("journal.jsonl")).unwrap();
             let mut interrupted = 0;
             for (got, want) in resumed.iter().zip(&baseline) {
                 assert_eq!((&got.task_id, &got.status), (&want.task_id, &want.status));
-                let journal = journal_attempt_spent(&ledger, &got.task_id);
+                let journal = journal_attempt_spent(&events, &got.task_id);
                 // A preparation rejection records no attempt for the journal's
                 // last one; every other task records one per journal attempt.
                 let recorded = journal.len() - usize::from(got.status == "Rejected");
@@ -5218,16 +5222,7 @@ mod tests {
         let mut args = canonical_resume_args(dir, "known");
         let at = args.iter().position(|a| a == "--manifest").unwrap() + 1;
         args[at] = single.to_str().unwrap().to_owned();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "screen::tests::canonical_resume_child",
-                "--nocapture",
-            ])
-            .env("FD_TEST_SCREEN_ARGS", args.join("\n"))
-            .env("FD_TEST_SCREEN_JOURNAL_CRASH", "after_task_publication")
-            .output()
-            .unwrap();
+        let output = crash(&args, "after_task_publication");
         assert_eq!(output.status.code(), Some(91), "{output:?}");
         run(&args).unwrap();
         let known = &parquet::read_histories(&dir.join("known-ds"))[0];
@@ -5240,6 +5235,8 @@ mod tests {
             .poses
             .iter()
             .all(|(_, a)| a == &format!("{}#attempt-1", known.task_id)));
+        // No resumed run altered the shared reference dataset.
+        assert_eq!(parquet::read_histories(&reference_ds), baseline);
     }
 
     #[cfg(target_os = "linux")]
