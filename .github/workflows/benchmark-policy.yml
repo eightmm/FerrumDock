@@ -1,6 +1,8 @@
 name: benchmark-policy tests
 on:
   push:
+    branches: [main]
+    tags: ['**']
     paths:
       - 'benchmarks/screen_scaling.py'
       - 'benchmarks/compare_engines.py'

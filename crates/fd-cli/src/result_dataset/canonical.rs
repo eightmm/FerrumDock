@@ -52,6 +52,12 @@ pub(super) fn validate(dataset: Dataset) -> Result<usize> {
 /// Validate, encode and atomically publish one chunk (`chunks/000000`) as a
 /// new `fd-result-v1` directory. Multi-chunk runs belong to WS28-D.
 pub(super) fn write(path: &Path, run_id: &str, chunk: &Chunk) -> Result<()> {
+    stage(path, run_id, chunk)?.publish(path)?;
+    Ok(())
+}
+
+/// Validate and encode one chunk into the private sibling of `path`.
+pub(super) fn stage(path: &Path, run_id: &str, chunk: &Chunk) -> Result<publication::Staging> {
     if !valid_run_id(run_id) {
         return Err("run_id must be 1-64 characters of [A-Za-z0-9._-]".into());
     }
@@ -67,7 +73,7 @@ pub(super) fn write(path: &Path, run_id: &str, chunk: &Chunk) -> Result<()> {
             codec::table_batches(*kind, &rows, run_id, CHUNK)?,
         ));
     }
-    publish_dataset(path, SCHEMA_ID, run_id, "completed", tables)
+    stage_dataset(path, SCHEMA_ID, run_id, "completed", tables)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -88,11 +94,26 @@ mod tests {
         // No clobber, and no staging directory is left behind.
         assert!(write(&dest, codec::fixture::RUN, &chunk).is_err());
         assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
-        // The preview exporter refuses canonical data explicitly.
-        assert!(super::super::export(&dest, &parent.join("out.tsv"), 1)
+        // The fixture is a valid canonical dock dataset: TSV exports through
+        // the validated reader, one header plus one row per primary pose.
+        let tsv = parent.join("out.tsv");
+        super::super::export(&dest, &tsv, usize::MAX).unwrap();
+        let text = fs::read_to_string(&tsv).unwrap();
+        let rows: Vec<_> = text.lines().skip(1).collect();
+        assert_eq!(
+            rows.len(),
+            chunk
+                .poses
+                .iter()
+                .filter(|p| p.record.rank.is_some())
+                .count()
+        );
+        // Canonical SDF export stays explicitly unsupported and no-clobber.
+        assert!(super::super::export(&dest, &parent.join("out.sdf"), 1)
             .unwrap_err()
             .to_string()
             .contains("not implemented"));
+        assert!(super::super::export(&dest, &tsv, 1).is_err());
         fs::remove_dir_all(parent).unwrap();
     }
 
