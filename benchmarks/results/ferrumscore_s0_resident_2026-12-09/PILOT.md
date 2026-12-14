@@ -2,6 +2,8 @@
 
 The pilot uses 10GS and 1STP, seed 42, frozen prepared inputs and crystal-derived boxes from the [CUDA budget sweep](../cuda_budget_sweep_2026-12-09/RESULTS.md). Each target runs host MC and resident MC at 16 chains × 5 steps and 128 × 30. Both use CUDA direct FerrumScore S0, opt00, 128 local joint evaluations per solver call with separately counted replay, and up to nine poses. Both arms use the same sealed executable, including the optimized host path, and the same assigned GPU and pinned host CPU.
 
+Historical note. The original study code, source digests, original checksums, reproduction commands and any study-specific launchers belong to the pinned pre-removal checkout. View the byte-exact original materials in the [original study directory](https://github.com/eightmm/FerrumDock/tree/acd814a656ee1d2f961a9d985ac10661b946b30c/benchmarks/results/ferrumscore_s0_resident_2026-12-09). That commit pins these materials and does not identify the revision that built the measured binaries.
+
 Submit one two-target array per GPU model using the site's GPU selectors. Pass the full NVIDIA model name, sealed release executable and binary checksum, prepared panel root, bundled PTX digest, private output root, and a checksum manifest for the launcher, worker and imported Python helpers.
 
 ```bash

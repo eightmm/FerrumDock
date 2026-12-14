@@ -13,7 +13,7 @@ The [documentation index](README.md) maps the prepared-input, pose and search, C
 | --- | --- | --- |
 | fd-core | Pose/chart, geometry, canonical result identity/schema | Shared finalization and result identity across execution modes |
 | fd-chem | Prepared graph, native restricted ligand/receptor preparation, embedding and rotamers | Broader verified chemistry, typed raw-to-dock integration |
-| fd-scoring | CPU FP64 Vina/Vinardo, AD4 and experimental FerrumScore terms, gradients, grids and side-chain objective | Upstream parity, qualified interaction and bonded terms |
+| fd-scoring | CPU FP64 Vina/Vinardo and AD4 terms, gradients, grids and side-chain objective | Upstream parity, qualified interaction and bonded terms |
 | fd-optim | CPU local optimizers, MC/LGA/CSA and research policies, RMSD, scheduler, telemetry | Controlled policy/optimizer selection and exact work ledger |
 | fd-cuda | Rust PTX, device owner sessions, prepared resident MC, opt-in population search, packed mixed-ligand runtime | CR-06 numerical gate, resident profile coverage, sustained/multi-device qualification |
 | fd-cli | Prepared docking and screening, opt-in pocket/ensemble workflows, native preparation commands, legacy and partial canonical result sinks | One request/configuration, candidate lifecycle, all canonical sinks and recovery |

@@ -3035,7 +3035,7 @@ fn screen_preview_stays_the_default_and_explicit_preview_matches() {
 fn canonical_screen_rejects_unsupported_requests_before_any_work() {
     let dir = scratch("canonical-reject");
     let manifest = write_manifest(&dir, &[task("r", "3ptb", "")]);
-    let cases: [(&str, &[&str]); 11] = [
+    let cases: [(&str, &[&str]); 10] = [
         ("needs-parquet", &["--result-schema", "v1"]),
         (
             "unknown-schema",
@@ -3066,19 +3066,6 @@ fn canonical_screen_rejects_unsupported_requests_before_any_work() {
                 "v1",
                 "--refine-direct",
                 "minimize",
-            ],
-        ),
-        (
-            "mixed",
-            &[
-                "--parquet-dir",
-                "P",
-                "--result-schema",
-                "v1",
-                "--refine-direct",
-                "rescore",
-                "--refine-scoring",
-                "ferrum-s0",
             ],
         ),
         (

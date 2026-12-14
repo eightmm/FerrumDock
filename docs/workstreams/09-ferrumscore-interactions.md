@@ -1,5 +1,7 @@
 # WS09 [P1] — Develop FerrumScore using EFF-Dock physical and PLIP-inspired interactions
 
+> Historical archive, retired 2026-12-14. The CLI, implementation claims and future instructions in this document no longer apply.
+
 Status: Draft implementation plan; no implementation or new test execution. Baseline: [209ee5d6](https://github.com/eightmm/FerrumDock/commit/209ee5d68b2d9070f3c08c3178e1e1556114f59d), inspected 2026-12-02. Scope: J01–J14. Dependencies: 01; 03 common molecular evaluator; 11 feature/topology export; 04 search/ledger; 02 and 05 before device port; 08 shared computation; 12 scoring evaluation.
 
 ## Historical baseline at 209ee5d6 and reference

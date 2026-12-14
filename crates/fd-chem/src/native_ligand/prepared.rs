@@ -1219,11 +1219,7 @@ mod tests {
 
     #[test]
     fn rejects_non_vina_profiles_and_relative_mass_isotopes() {
-        for profile in [
-            NativeProfile::Vinardo,
-            NativeProfile::Ad4,
-            NativeProfile::FerrumS0,
-        ] {
+        for profile in [NativeProfile::Vinardo, NativeProfile::Ad4] {
             let prep = prepare_sdf_ligand(
                 BUTANOL_V3000.as_bytes(),
                 SdfVersion::V3000,

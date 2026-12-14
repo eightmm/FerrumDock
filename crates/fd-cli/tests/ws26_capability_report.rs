@@ -23,14 +23,7 @@ const OPERATIONS: [Operation; 6] = [
 ];
 const MODES: [ObjectiveMode; 2] = [ObjectiveMode::Direct, ObjectiveMode::Grid];
 const BACKENDS: [Backend; 2] = [Backend::Cpu, Backend::Cuda];
-const PROFILES: [Profile; 6] = [
-    Profile::Vina,
-    Profile::Vinardo,
-    Profile::Ad4,
-    Profile::FerrumS0,
-    Profile::FerrumS1,
-    Profile::FerrumS2,
-];
+const PROFILES: [Profile; 3] = [Profile::Vina, Profile::Vinardo, Profile::Ad4];
 
 #[test]
 fn admission_rows_are_unique_and_match_every_resolver_combination() {
@@ -51,13 +44,6 @@ fn admission_rows_are_unique_and_match_every_resolver_combination() {
                         profile,
                     };
                     let resolved = capability::resolve(request);
-                    if operation == Operation::Dock && profile == Profile::FerrumS0 {
-                        assert_eq!(
-                            resolved.as_ref().ok().map(|r| r.scope),
-                            (backend == Backend::Cuda && mode == ObjectiveMode::Direct)
-                                .then_some(Scope::SingleSeedMcOpt00)
-                        );
-                    }
                     if operation == Operation::Dock && profile == Profile::Ad4 {
                         assert_eq!(
                             resolved.as_ref().ok().map(|r| r.scope),
@@ -75,21 +61,6 @@ fn admission_rows_are_unique_and_match_every_resolver_combination() {
                             ),
                             "{request:?}",
                         );
-                    }
-                    if profile == Profile::FerrumS2 {
-                        let expected = matches!(
-                            (operation, mode, backend),
-                            (
-                                Operation::Score | Operation::Minimize,
-                                ObjectiveMode::Direct,
-                                Backend::Cpu
-                            )
-                        )
-                        .then_some(Resolved {
-                            request,
-                            scope: Scope::Full,
-                        });
-                        assert_eq!(resolved.ok(), expected, "{request:?}");
                     }
                     if backend == Backend::Cpu || cuda_compiled {
                         if let Ok(resolved) = resolved {
@@ -145,11 +116,8 @@ fn doctor_cpu_json_projects_build_rows_and_unprobed_states_exactly() {
     );
 
     // Preserve the grouped string projection and the special ensemble scope text.
-    assert!(actual.contains(
-        &"score-complex cpu direct — vina, vinardo, ad4, ferrum-s0, ferrum-s1, ferrum-s2"
-    ));
-    assert!(actual
-        .contains(&"minimize cpu direct — vina, vinardo, ad4, ferrum-s0, ferrum-s1, ferrum-s2"));
+    assert!(actual.contains(&"score-complex cpu direct — vina, vinardo, ad4"));
+    assert!(actual.contains(&"minimize cpu direct — vina, vinardo, ad4"));
     assert!(
         actual.contains(&"ensemble cpu grid — vina (grid search with declared CPU direct ranking)")
     );

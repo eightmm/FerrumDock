@@ -1,5 +1,5 @@
-//! Minimal strict JSON reader shared by the file-input flags
-//! (`--restraints-json`, `--ferrum-features`): no dependencies; duplicate keys,
+//! Minimal strict JSON reader shared by file-input flags such as
+//! `--restraints-json`: no dependencies; duplicate keys,
 //! unknown keys (via [`reject_unknown`]), non-finite numbers and deep nesting
 //! are errors.
 

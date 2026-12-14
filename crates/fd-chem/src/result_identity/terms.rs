@@ -96,7 +96,7 @@ impl ScoreTermDefinition {
     }
 }
 
-use TermAvailability::{MayBeNotApplicable, MayBeNotEvaluated, NotEvaluated, Unsupported};
+use TermAvailability::{MayBeNotApplicable, MayBeNotEvaluated, NotEvaluated};
 
 const VINA: &[ScoreTermDefinition] = &[
     energy("intermolecular"),
@@ -139,41 +139,6 @@ const AD4_INTER: &[ScoreTermDefinition] = &[
     energy("unweighted_desolv").optional(),
 ];
 
-const FERRUM_PHYSICAL: &[ScoreTermDefinition] = &[
-    energy("inter_lj_repulsive"),
-    energy("inter_lj_attractive"),
-    energy("inter_steric_barrier"),
-    energy("intra_lj_repulsive"),
-    energy("intra_lj_attractive"),
-    energy("ferrum_physical_score").optional(),
-    energy("box_penalty").availability(MayBeNotEvaluated),
-    energy("search_objective").availability(MayBeNotEvaluated),
-    energy("reported_score"),
-];
-
-const FERRUM_S1_COMMON: &[ScoreTermDefinition] = &[
-    energy("interaction_hydrophobic"),
-    energy("interaction_hydrogen_bond"),
-    energy("interaction_screened_formal_charge"),
-    energy("ferrum_interaction_score").optional(),
-];
-
-const FERRUM_S1_UNSUPPORTED: &[ScoreTermDefinition] = &[
-    energy("pi_stacking").availability(Unsupported),
-    energy("cation_pi").availability(Unsupported),
-    energy("halogen_bond").availability(Unsupported),
-    energy("metal_coordination").availability(Unsupported),
-    energy("torsion_strain").availability(Unsupported),
-];
-
-const FERRUM_S2_EXTRA: &[ScoreTermDefinition] = &[
-    energy("pi_stacking"),
-    energy("cation_pi"),
-    energy("halogen_bond"),
-    energy("metal_coordination").availability(Unsupported),
-    energy("torsion_strain").availability(Unsupported),
-];
-
 /// Terms for the given molecular scorer and mode in [`SCORE_TERM_REGISTRY_VERSION`].
 /// The scorer's own version and parameters are independent provenance.
 pub fn score_term_registry(
@@ -181,12 +146,9 @@ pub fn score_term_registry(
     mode: EvaluationMode,
 ) -> Result<impl Iterator<Item = ScoreTermDefinition>, IdentityError> {
     use EvaluationMode::{Direct, Grid, ImportedAutoGrid};
-    let (base, extra, ferrum) = match (profile, mode) {
-        ("vina" | "vinardo", Direct | Grid) => (VINA, &[][..], &[][..]),
-        ("ad4", Direct | Grid | ImportedAutoGrid) => (AD4, AD4_INTER, &[][..]),
-        ("ferrum-s0", Direct) => (FERRUM_PHYSICAL, &[][..], &[][..]),
-        ("ferrum-s1", Direct) => (FERRUM_PHYSICAL, FERRUM_S1_COMMON, FERRUM_S1_UNSUPPORTED),
-        ("ferrum-s2", Direct) => (FERRUM_PHYSICAL, FERRUM_S1_COMMON, FERRUM_S2_EXTRA),
+    let (base, extra) = match (profile, mode) {
+        ("vina" | "vinardo", Direct | Grid) => (VINA, &[][..]),
+        ("ad4", Direct | Grid | ImportedAutoGrid) => (AD4, AD4_INTER),
         _ => {
             return Err(IdentityError::Invalid(
                 "unregistered score profile or evaluation mode",
@@ -210,7 +172,7 @@ pub fn score_term_registry(
             term
         }
     });
-    Ok(base.chain(extra).chain(ferrum.iter().copied()))
+    Ok(base.chain(extra))
 }
 
 pub(super) fn validate_scale(

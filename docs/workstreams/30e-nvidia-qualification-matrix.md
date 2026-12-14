@@ -30,7 +30,7 @@ score/gradient and grid/direct references, optimizer and search
 ledger, selected pose geometry/validity, rank and scientific work
 under declared tolerances. Test currently supported operations and
 scorers only, extend rows as native CUDA score/minimize, AD4,
-FerrumScore, ensemble and Parquet land; no unqualified claims.
+ensemble and Parquet land. Make no unqualified claims.
 Compare solo/packed/full/tail and fixed seeds, mixed ligand ragged
 where supported, CPU independent reference; no assumption of bitwise
 agreement across architectures/FP32 vs FP64. Retain full failure

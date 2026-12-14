@@ -7,7 +7,6 @@ mod canonical_dock;
 mod canonical_screen;
 mod export;
 mod limits;
-mod mixed;
 mod publication;
 mod reader;
 mod schema;
@@ -42,9 +41,7 @@ use crate::manifest::{json_escape, PoseRefinementRecord, RunManifestInput};
 use crate::writer::{bond_source_label, hydrogen_policy_label, PoseOutputRecord};
 
 const SCHEMA: &str = "fd-single-dock-parquet-preview-1";
-const MIXED_SCHEMA: &str = "fd-single-dock-parquet-preview-2";
 const SCREEN_SCHEMA: &str = "fd-screen-parquet-preview-1";
-const MIXED_SCREEN_SCHEMA: &str = "fd-screen-parquet-preview-2";
 const CHUNK: &str = "000000";
 const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_POSE_ATOMS: usize = 256 * 1024;
@@ -125,12 +122,7 @@ pub(super) fn check_size(
     r: &PreparedSnapshot,
     l: &PreparedSnapshot,
     modes: usize,
-    mixed_profile: bool,
 ) -> std::result::Result<(), (u8, String)> {
-    if mixed_profile {
-        mixed::check_capacity(&r.molecule, &l.molecule, modes)
-            .map_err(|error| (2, error.to_string()))?;
-    }
     let inputs = [
         r.manifest_bytes.len(),
         r.pdbqt_bytes.len(),
@@ -628,12 +620,7 @@ fn poses(
             p.iter().flat_map(|v| v.coords.iter().copied()),
             vec![3 * n; p.len()],
         )?,
-        repeated(
-            "scoring_profile",
-            run.refine_profile
-                .as_ref()
-                .map_or(run.scoring_profile.as_str(), |p| p.profile_id),
-        ),
+        repeated("scoring_profile", run.scoring_profile.as_str()),
         repeated("score_direction", "lower-is-better"),
         column(
             "evaluation_mode",
@@ -718,9 +705,8 @@ pub(super) fn write_dataset(
     legacy: &str,
     rec: Source<'_>,
     lig: Source<'_>,
-    searched: &[fd_optim::mc_search::CandidatePose],
 ) -> Result<()> {
-    if let Some(result) = screen::capture(path, run, legacy, rec, lig, searched) {
+    if let Some(result) = screen::capture(path, run, legacy, rec, lig) {
         return result;
     }
     let run_id = publication::random_id()?;
@@ -730,13 +716,9 @@ pub(super) fn write_dataset(
     );
     let receptor = Catalog::new(rec, &frame);
     let ligand = Catalog::new(lig, &frame);
-    let dataset_schema = if run.refine_profile.is_some() {
-        MIXED_SCHEMA
-    } else {
-        SCHEMA
-    };
+    let dataset_schema = SCHEMA;
     let key = TaskKey::new("0", 0, "dock");
-    let mut tables = vec![
+    let tables = vec![
         (
             "molecules",
             vec![
@@ -776,18 +758,6 @@ pub(super) fn write_dataset(
             )?],
         ),
     ];
-    if dataset_schema == MIXED_SCHEMA {
-        let batch = mixed::record(
-            dataset_schema,
-            run,
-            searched,
-            &run_id,
-            &frame,
-            (&receptor, &ligand),
-            &key,
-        )?;
-        tables.push((mixed::TABLE, vec![batch]));
-    }
     publish_dataset(path, dataset_schema, &run_id, run.status.as_str(), tables)
 }
 

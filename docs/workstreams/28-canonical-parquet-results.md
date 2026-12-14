@@ -212,7 +212,7 @@ measured zero, unsupported, not evaluated, unknown, and not applicable.
 Do not flatten unvalidated arbitrary score names into schema columns. No
 recalculation of rank or reporting formula by serializer/exporter.
 
-Vina/Vinardo reference convention from reporting.rs, AD4 and FerrumScore
+Vina/Vinardo reference convention from reporting.rs and AD4
 profile-specific semantics from #26/#47/#48 are recorded, including active
 torsions vs TORSDOF vs effective torsions. Grid/direct, pre/post and retained
 rank versus source rank remain separate; do not use independently referenced

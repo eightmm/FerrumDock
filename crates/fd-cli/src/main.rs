@@ -8,8 +8,6 @@ mod ensemble_dock;
 mod ensemble_joint;
 mod ensemble_output;
 mod ensemble_policy;
-mod ferrum_cmd;
-mod ferrum_features;
 mod inspect_input;
 mod json_min;
 mod manifest;
@@ -61,7 +59,7 @@ USAGE:
   ferrumdock export DATASET_DIR --out NEW_PATH [--top-k N]
   ferrumdock atom-types
   ferrumdock inspect-pdbqt PATH
-  ferrumdock inspect-prepared PATH [--ferrum-identity]
+  ferrumdock inspect-prepared PATH
   ferrumdock prepare-ligand-native (--sdf PATH [--sdf-version v2000|v3000] [--2d] | --smiles TEXT) --out-dir DIR [--seed N] [--scoring vina|vinardo|ad4] [--hydrogens keep|complete] [--observed-v2000-carbon-stereo] [--observed-v2000-phosphorus-stereo] [--cache-dir DIR] [--overwrite]
   ferrumdock prepare-receptor-native (--pdb PATH | --mmcif PATH) --out-dir DIR [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero | --allow-fixed-zinc | --allow-fixed-divalent-ions] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] [--retain-edo-gol] [--retain-sulfate] [--retain-dms] [--model-gol-oh] [--retain-peg] [--scoring vina|vinardo|ad4] [--cache-dir DIR] [--overwrite]
   ferrumdock prepared-library build --smiles-file PATH --out DIR [--seed N] [--rows-per-shard N] [--shard-bytes N] [--prepare-workers N] | inspect DIR [--row ORDINAL] | verify DIR
@@ -69,8 +67,8 @@ USAGE:
   ferrumdock inspect-input PATH [--format pdb|pdbqt|sdf|mmcif|xyz] [--policy strict|auto]
                         [--model N] [--chains A,B] [--json]
   ferrumdock score-complex --receptor PATH --ligand PATH [--mode direct|grid]
-                        [--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1|ferrum-s2]
-                        [--backend cpu|cuda] [--device-ordinal N] [--ferrum-features PATH] [--ferrum-s2-parameters PATH]
+                        [--scoring vina|vinardo|ad4]
+                        [--backend cpu|cuda] [--device-ordinal N]
                         [--spacing ANGSTROM] [--center X,Y,Z] [--size X,Y,Z]
   ferrumdock score-complex --native --receptor GLYCINE.pdb --ligand LIGAND.sdf
                         [--scoring vina|vinardo] [--center X,Y,Z] [--size X,Y,Z]
@@ -93,8 +91,8 @@ USAGE:
 ";
 
 const MINIMIZE_USAGE: &str = "  ferrumdock minimize --receptor PATH --ligand PATH --out-dir DIR
-                        [--mode direct|grid] [--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1|ferrum-s2] [--backend cpu|cuda]
-                        [--ferrum-features PATH] [--ferrum-s2-parameters PATH] [--device-ordinal N] [--optimizer opt00|opt01|opt02|opt03] [--local-evals N]
+                        [--mode direct|grid] [--scoring vina|vinardo|ad4] [--backend cpu|cuda]
+                        [--device-ordinal N] [--optimizer opt00|opt01|opt02|opt03] [--local-evals N]
                         [--spacing ANGSTROM] [--box-json PATH | --center X,Y,Z --size X,Y,Z]
 ";
 
@@ -110,18 +108,12 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   [--policy-preset legacy@1|resident-wide@1]
                   [--device-ordinal N] [--spacing ANGSTROM]
                   [--refine-direct none|rescore|minimize] [--refine-top-k N]
-                  [--refine-scoring ferrum-s0|ferrum-s1|ferrum-s2] [--ferrum-features PATH]
-                  [--ferrum-s2-parameters PATH]
                   [--restraints-json PATH] [--init-sampler random|halton] [--overwrite]
                   [--search-evaluation-budget N]
                   (search budget is for single-pair, single-seed CPU Vina or Vinardo MC only.
                    N is a positive search-only quota of at least --exhaustiveness)
   ferrumdock dock --scoring ad4 [--backend cpu|cuda] --receptor PATH --ligand PATH (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir NEW_DIR [--reference-ligand PATH]
                   (single-seed grid MC with opt00; no multi-seed, pocket-set, ensemble, resident or lga/csa)
-  ferrumdock dock --backend cuda --scoring ferrum-s0 --receptor PATH --ligand PATH
-                  (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir PATH
-                  [--seed N] [--device-ordinal N]
-                  [--exhaustiveness N] [--mc-steps N|auto] [--local-evals N|auto] [--num-modes N]
   ferrumdock dock --receptor PATH --ligand PATH (--pocket-set PATH | --pocket auto) --out-dir NEW_DIR
                   --exhaustiveness TOTAL_STARTS --mc-steps N --local-evals N
                   [--pocket-start-allocation equal|primary-weighted:ID]
@@ -146,7 +138,7 @@ const SCREEN_USAGE: &str = "  ferrumdock screen --manifest PATH --out-dir DIR [-
                   [--device-ordinal N | --devices N[,N...]]
                   [--host-budget-mib N] [--device-budget-mib N] [--profile-stages]
                   [--shard-index N --shard-count N] [--resume | --overwrite]
-                  [--parquet-dir NEW_DIR [--result-schema preview|v1]] [--refine-scoring ferrum-s0]
+                  [--parquet-dir NEW_DIR [--result-schema preview|v1]]
   ferrumdock screen --merge-shards ROOT[,ROOT...] --out-dir DIR
 ";
 
@@ -156,25 +148,19 @@ Search defaults to Monte Carlo with random starts and DOF-scaled effort. The
 runtime chooses the local solver and CUDA kernel mapping. Each run records its
 optimizer and execution path in manifest.json. CUDA requires a driver and GPU.
 --refine-direct optionally scores or minimizes retained poses with the declared
-CPU direct objective after search. With --refine-direct rescore or minimize,
-prepared-complex dock accepts --refine-scoring ferrum-s0, ferrum-s1, or ferrum-s2.
-S1 requires --ferrum-features (fd-ferrum-features-v1). S2 requires
---ferrum-features (fd-ferrum-features-v2) and --ferrum-s2-parameters.
-Ferrum refinement uses CPU FP64 and ranks by its physical energy.
+CPU direct objective after search.
 --result-schema v1 writes canonical fd-result-v1 (--refine-direct none or
 rescore, Vina/Vinardo; single seed, or CPU multi-seed with one task per seed
 and per-seed ranks); the default preview schema is unchanged.
 Multi-seed v1 requires --search-strategy mc and excludes --refine-top-k,
 --restraints-json and search preconditioning.
---parquet-dir supports mixed-profile results for single-seed CPU grid search
-with Ferrum S0 rescore, without --refine-top-k or --restraints-json.
 --refine-top-k limits refinement to that many diverse poses.
 --search-evaluation-budget N caps counted search work for one prepared pair.
 It requires --backend cpu, --search-strategy mc, one seed and Vina or Vinardo.
 N must be positive and at least --exhaustiveness. Direct refinement is counted
 separately and is outside N. Dock rejects the flag with several incompatible
 options. These include --parquet-dir, --pocket-set, ensemble inputs, resident
-search, --refine-scoring, --policy-preset, --restraints-json and
+search, --policy-preset, --restraints-json and
 --init-sampler halton. Search preconditioning is also incompatible. This list
 is not exhaustive. Screen does not accept the flag.
 --restraints-json adds CPU search restraints. --init-sampler halton uses a
@@ -217,13 +203,12 @@ Find per-task outputs under tasks/<task_id>/ and batch results in
 batch_summary.tsv and batch_manifest.json. On Linux, use --resume to start a
 journaled run or recover a matching run. --merge-shards combines completed
 journaled shards in manifest order. On Linux, --parquet-dir writes a bounded
-CPU result preview to a separate new directory. Use --refine-direct rescore
---refine-scoring ferrum-s0 for mixed-profile preview-2 with the full archive.
+CPU result preview to a separate new directory.
 Parquet preview is available for fresh, unsharded runs.
 --result-schema requires --parquet-dir; preview is the default. On Linux, v1
 writes canonical fd-result-v1 for unsharded CPU Vina or Vinardo independent MC
 (--search-strategy mc). It requires an explicit --refine-direct rescore and
-accepts neither --refine-scoring nor --refine-top-k. With --parquet-dir,
+does not accept --refine-top-k. With --parquet-dir,
 --resume requires --result-schema v1; preview needs a fresh run. CUDA, shards,
 --refine-direct none or minimize and non-MC search are unsupported with v1.
 Canonical screen datasets cannot be exported. Exit 0 means all tasks completed,
@@ -246,20 +231,14 @@ prepared-library  Experimental: build, lazily reopen and verify a bounded native
 prepare-complex-native  Prepare a native receptor and ligand together (optional --cache-dir content-addressed reuse).
 prepare-receptor-native  Prepare a PDB or mmCIF protein receptor with native Gasteiger charges and write PDBQT, .fdmol and preparation.json.
 score-complex  Score the identity pose (input coordinates) of a prepared receptor
-            and ligand (.fdmol paths) under vina, vinardo, ad4, ferrum-s0, ferrum-s1 or ferrum-s2. Default mode is
+            and ligand (.fdmol paths) under vina, vinardo or ad4. Default mode is
             direct. --spacing applies to grid mode only (default 0.375). Default
             box: centered on the ligand scoring-atom bounding box, with 4 angstrom
             margin on each side. Box penalty stiffness is 1000 kcal/(mol angstrom^2)
             (Vina/Vinardo; AD4 grid rejects out-of-grid queries). Direct mode
             rejects any evaluated pair of coincident atom centers. AD4 reports
             intermolecular + torsional entropy only and is not available in
-            dock/screen. Direct CUDA supports AD4 and experimental FerrumScore
-            S0. FerrumScore S2 runs on CPU with --ferrum-features PATH (v2) and --ferrum-s2-parameters PATH.
-            S2 score-complex writes JSON by default or --format tsv. FerrumScore direct scoring accepts no grid or box options. ferrum-s1 adds hydrophobic,
-            heavy-atom H-bond cone and screened formal-charge terms and requires
-            --ferrum-features PATH (fd-ferrum-features-v1): every feature is declared by
-            PDBQT serial, none is perceived, and pi stacking, cation-pi, halogen, metal
-            and torsion-strain terms are not included.
+            dock/screen. Direct CUDA supports AD4.
             --native opts into prototype CPU direct vina/vinardo scoring for an
             explicit-H zwitterionic glycine PDB and a neutral acyclic 3D SDF with
             explicit H, C/O/H elements, and single bonds (alcohol/ether oxygens).
@@ -528,7 +507,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Molecular scoring / grids: available");
     println!("CPU grid MC + local molecular docking (opt00..opt03): available");
     #[cfg(target_os = "linux")]
-    println!("Single-seed dock Parquet: preview-1 and CPU Vina/Vinardo search with --refine-direct rescore --refine-scoring ferrum-s0 (preview-2)");
+    println!("Single-seed dock Parquet: preview-1");
     #[cfg(target_os = "linux")]
     println!("Multi-task screen Parquet preview (screen --parquet-dir): available");
     #[cfg(target_os = "linux")]
@@ -536,7 +515,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     #[cfg(target_os = "linux")]
     println!("Canonical fd-result-v1 dock (dock --parquet-dir NEW_DIR --result-schema v1): available for single-seed Vina/Vinardo dock and CPU multi-seed independent MC (--seeds or --num-seeds), with --refine-direct none|rescore. Multi-seed excludes --refine-top-k, --restraints-json and search preconditioning. Preview remains the default");
     #[cfg(target_os = "linux")]
-    println!("Canonical fd-result-v1 screen (screen --parquet-dir NEW_DIR --result-schema v1): available for unsharded CPU Vina/Vinardo independent MC (--search-strategy mc) with explicit --refine-direct rescore, without --refine-scoring or --refine-top-k. With --parquet-dir, --resume requires v1. Preview remains the default and needs a fresh run");
+    println!("Canonical fd-result-v1 screen (screen --parquet-dir NEW_DIR --result-schema v1): available for unsharded CPU Vina/Vinardo independent MC (--search-strategy mc) with explicit --refine-direct rescore, without --refine-top-k. With --parquet-dir, --resume requires v1. Preview remains the default and needs a fresh run");
     println!("CPU Independent MC search budget (dock --search-evaluation-budget N): available for a single-pair, single-seed CPU Vina/Vinardo MC dock. N is a positive search-only quota of at least --exhaustiveness. Direct refinement is counted separately. Not combined with --parquet-dir");
     println!(
         "CUDA grid build and batched local solvers (--backend cuda): {} ({})",
@@ -553,16 +532,6 @@ fn status(args: &[String]) -> Result<(), CliError> {
     );
     println!("CUDA local kernel mapping: selected internally and recorded per run");
     println!("Vinardo scoring profile (--scoring vinardo): available");
-    println!(
-        "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference and CUDA direct evaluator"
-    );
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    println!(
-        "Resident CUDA FerrumScore S0 MC (dock --backend cuda --scoring ferrum-s0 --resident-mc): experimental direct docking"
-    );
-    println!(
-        "FerrumScore S1 partial (score-complex --scoring ferrum-s1 --ferrum-features PATH): experimental CPU direct reference; declared features only, no pi/halogen/metal/torsion terms"
-    );
     println!("Raw input gateway inspection (inspect-input): available");
     println!("Receptor-cached streaming screening CLI (screen): available");
     println!(
@@ -618,10 +587,10 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
     println!("Project license (D-015): {}", env!("CARGO_PKG_LICENSE"));
     println!(
-        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013), plus CUDA-resident cooperative policy and two-sidechain CLI, and full PB2 cohort qualification of native preparation"
+        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; release qualification (FD-013), plus CUDA-resident cooperative policy and two-sidechain CLI, and full PB2 cohort qualification of native preparation"
     );
     #[cfg(target_os = "linux")]
-    println!("Canonical fd-result-v1 gaps: CUDA screen and CUDA multi-seed dock; LGA/CSA multi-seed dock and non-MC screen; sharded screen; screen --refine-direct none|minimize, --refine-top-k and --refine-scoring; minimize and Ferrum refinement; ensemble, score and minimize result adapters; multi-chunk datasets; SDF, PDBQT and screen export; default-schema cutover. Supported paths stay limited: dock with --refine-direct none has no final geometry check, and screen resume recovery is tested only at named journal checkpoints");
+    println!("Canonical fd-result-v1 gaps: CUDA screen and CUDA multi-seed dock; LGA/CSA multi-seed dock and non-MC screen; sharded screen; screen --refine-direct none|minimize and --refine-top-k; minimize refinement; ensemble, score and minimize result adapters; multi-chunk datasets; SDF, PDBQT and screen export; default-schema cutover. Supported paths stay limited: dock with --refine-direct none has no final geometry check, and screen resume recovery is tested only at named journal checkpoints");
     println!(
         "Unresolved historical check: CR-06 1hsg batch=16 aggregate mean-energy gate failed in a recorded run on RTX 4070 Ti SUPER at 3ff0aa7 and remains unresolved on that device"
     );
@@ -719,14 +688,11 @@ fn inspect_pdbqt(args: &[String]) -> Result<(), CliError> {
 fn inspect_prepared(args: &[String]) -> Result<(), CliError> {
     let path = match args {
         [path] if !path.starts_with('-') => path,
-        [path, flag] if !path.starts_with('-') && flag == "--ferrum-identity" => {
-            let molecule = load_molecule(path)?;
-            println!("{}", fd_chem::ferrum::molecule_identity(&molecule));
-            return Ok(());
+        _ => {
+            return Err(CliError::usage(
+                "inspect-prepared requires one .fdmol manifest PATH",
+            ))
         }
-        _ => return Err(CliError::usage(
-            "inspect-prepared requires one .fdmol manifest PATH and optionally --ferrum-identity",
-        )),
     };
     let molecule = load_molecule(path)?;
     let round_trip =
@@ -826,9 +792,6 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
             "--spacing",
             "--center",
             "--size",
-            "--ferrum-features",
-            "--ferrum-s2-parameters",
-            "--format",
         ],
         &["--native"],
     )?;
@@ -850,18 +813,7 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     };
     let ligand_path = path("--ligand")?;
     let mode = options.choice("--mode", "direct", &["direct", "grid"])?;
-    let scoring = options.choice(
-        "--scoring",
-        "vina",
-        &[
-            "vina",
-            "vinardo",
-            "ad4",
-            "ferrum-s0",
-            "ferrum-s1",
-            "ferrum-s2",
-        ],
-    )?;
+    let scoring = options.choice("--scoring", "vina", &["vina", "vinardo", "ad4"])?;
     let native = options.switches.contains("--native");
     if native
         && (!matches!(scoring, "vina" | "vinardo")
@@ -875,21 +827,6 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     }
     let profile: Profile = scoring.parse().map_err(CliError::usage)?;
     let (resolved, ordinal) = resolve_pose_operation(&options, Operation::Score, profile)?;
-    let features = options.values.get("--ferrum-features");
-    if features.is_some() && !matches!(scoring, "ferrum-s1" | "ferrum-s2") {
-        return Err(CliError::usage(
-            "--ferrum-features applies only to --scoring ferrum-s1 or ferrum-s2",
-        ));
-    }
-    if scoring != "ferrum-s2"
-        && ["--format", "--ferrum-s2-parameters"]
-            .iter()
-            .any(|k| options.values.contains_key(*k))
-    {
-        return Err(CliError::usage(
-            "--format and --ferrum-s2-parameters apply only to ferrum-s2",
-        ));
-    }
     if let Some(prefix) = options.values.get("--ad4-maps") {
         if scoring != "ad4" || mode != "grid" || resolved.request.backend != Backend::Cpu {
             return Err(CliError::usage("--ad4-maps requires CPU grid AD4 scoring"));
@@ -910,61 +847,6 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
         );
     }
     let receptor_path = path("--receptor")?;
-    if scoring == "ferrum-s2" {
-        if ["--center", "--size", "--spacing"]
-            .iter()
-            .any(|k| options.values.contains_key(*k))
-        {
-            return Err(CliError::usage(
-                "ferrum-s2 direct scoring accepts no box or grid options",
-            ));
-        }
-        let features = path("--ferrum-features")?;
-        let parameters = path("--ferrum-s2-parameters")?;
-        let format = options.choice("--format", "json", &["json", "tsv"])?;
-        return ferrum_cmd::score_s2(
-            &load_molecule(receptor_path)?,
-            &load_molecule(ligand_path)?,
-            features,
-            parameters,
-            format,
-        );
-    }
-    if scoring == "ferrum-s1" {
-        if ["--spacing", "--center", "--size"]
-            .iter()
-            .any(|key| options.values.contains_key(*key))
-        {
-            return Err(CliError::usage(
-                "ferrum-s1 supports direct physical scoring only, without grid or box options",
-            ));
-        }
-        let features = features.ok_or_else(|| {
-            CliError::usage(
-                "ferrum-s1 requires --ferrum-features PATH (declared fd-ferrum-features-v1; no features are perceived)",
-            )
-        })?;
-        let receptor = load_molecule(receptor_path)?;
-        let ligand = load_molecule(ligand_path)?;
-        return ferrum_cmd::score_s1(&receptor, &ligand, features);
-    }
-    if scoring == "ferrum-s0" {
-        if ["--spacing", "--center", "--size"]
-            .iter()
-            .any(|key| options.values.contains_key(*key))
-        {
-            return Err(CliError::usage(
-                "ferrum-s0 supports direct physical scoring only, without grid or box options",
-            ));
-        }
-        let receptor = load_molecule(receptor_path)?;
-        let ligand = load_molecule(ligand_path)?;
-        return ferrum_cmd::score(
-            &receptor,
-            &ligand,
-            (resolved.request.backend == Backend::Cuda).then_some(ordinal),
-        );
-    }
     if mode == "direct" && options.values.contains_key("--spacing") {
         return Err(CliError::usage("--spacing applies only to --mode grid"));
     }

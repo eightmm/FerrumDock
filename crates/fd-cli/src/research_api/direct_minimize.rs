@@ -1,32 +1,26 @@
-//! CPU FP64 minimization of one specified pose with the AD4 or FerrumScore
-//! direct objective. The request uses the kinematics frame of the supplied
+//! CPU FP64 minimization of one specified pose with the AD4 direct
+//! objective. The request uses the kinematics frame of the supplied
 //! ligand; the identity pose leaves its prepared coordinates unchanged.
 
 use fd_chem::ad4::PreparedAd4;
-use fd_chem::ferrum::{FerrumFeaturePlan, PreparedFerrum};
 use fd_chem::PreparedMolecule;
 use fd_core::{EvalError, LocalChart, MolecularKinematics, Objective, Pose, Vec3};
 use fd_optim::{minimize, BfgsOptions, OptimizeError, Termination};
 use fd_scoring::ad4::Ad4Profile;
 use fd_scoring::ad4_pose::{Ad4PoseEvaluation, Ad4Scratch};
-use fd_scoring::ferrum_pose::{FerrumPoseEvaluation, FerrumPoseEvaluator, FerrumScratch};
 use fd_scoring::SearchBox;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug)]
-pub enum DirectMinimizeProfile<'a> {
+pub enum DirectMinimizeProfile {
     Ad4,
-    FerrumS0,
-    /// Explicit declared feature plan for this exact prepared pair.
-    FerrumS1(&'a FerrumFeaturePlan),
 }
 
 /// Each branch retains the profile's native terms, units and reporting rule.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DirectScore {
     Ad4(Ad4PoseEvaluation),
-    Ferrum(FerrumPoseEvaluation),
 }
 
 impl DirectScore {
@@ -34,7 +28,6 @@ impl DirectScore {
     pub fn search_objective(self) -> f64 {
         match self {
             Self::Ad4(e) => e.search_objective(),
-            Self::Ferrum(e) => e.search_objective(),
         }
     }
 }
@@ -87,7 +80,7 @@ where
 pub fn minimize_direct(
     receptor: &PreparedMolecule,
     ligand: &PreparedMolecule,
-    profile: DirectMinimizeProfile<'_>,
+    profile: DirectMinimizeProfile,
     search_box: SearchBox,
     start: &Pose,
     max_evaluations: usize,
@@ -119,50 +112,7 @@ pub fn minimize_direct(
                 },
             )
         }
-        DirectMinimizeProfile::FerrumS0 | DirectMinimizeProfile::FerrumS1(_) => {
-            let prepared = PreparedFerrum::new(receptor, ligand)?;
-            let evaluator = if let DirectMinimizeProfile::FerrumS1(plan) = profile {
-                prepared.pose_evaluator_s1(ligand, plan)?
-            } else {
-                prepared.pose_evaluator_s0(ligand)?
-            }
-            .with_search_box(search_box)?;
-            minimize_ferrum_evaluator(&evaluator, start, max_evaluations)
-        }
     }
-}
-
-/// Minimize the supplied Ferrum evaluator with the same bounded opt00
-/// controller used by the prepared AD4/S0/S1 entry point. The evaluator owns
-/// the ligand kinematics and optional box. Coordinates are in prepared order.
-pub fn minimize_ferrum_evaluator(
-    evaluator: &FerrumPoseEvaluator,
-    start: &Pose,
-    max_evaluations: usize,
-) -> Result<DirectMinimum, OptimizeError> {
-    if max_evaluations == 0 {
-        return Err(OptimizeError::InvalidOptions(
-            "evaluation budget must be positive",
-        ));
-    }
-    if start.dof() != evaluator.dof() {
-        return Err(
-            EvalError::InvalidInput("start torsion count differs from prepared ligand").into(),
-        );
-    }
-    let chart = LocalChart::new(start.clone())?;
-    let mut score_gradient = vec![0.; chart.dimension()];
-    let mut scratch = FerrumScratch::new();
-    run(
-        &chart,
-        evaluator.kinematics(),
-        max_evaluations,
-        |chart, point, gradient| {
-            evaluator
-                .evaluate_chart(chart, point, &mut scratch, &mut score_gradient, gradient)
-                .map(DirectScore::Ferrum)
-        },
-    )
 }
 
 fn run(

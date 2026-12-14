@@ -10,7 +10,6 @@ pub(crate) use super::canonical_screen::{
 };
 use super::*;
 use arrow_array::new_null_array;
-use fd_optim::mc_search::CandidatePose;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -199,7 +198,6 @@ pub(crate) struct Capacity {
     subtree_members: usize,
     pose_atoms: usize,
     poses: usize,
-    replay_pairs: usize,
 }
 
 impl Capacity {
@@ -208,11 +206,10 @@ impl Capacity {
         receptor: &InputSize,
         ligand: &InputSize,
         modes: usize,
-        mixed: bool,
     ) -> std::result::Result<(), String> {
         self.add_source(receptor, &receptor.frame)?;
         self.add_source(ligand, &receptor.frame)?;
-        self.add_poses(receptor, ligand, modes, mixed)
+        self.add_poses(ligand, modes)
     }
 
     pub(super) fn add_source(
@@ -237,28 +234,13 @@ impl Capacity {
 
     pub(super) fn add_poses(
         &mut self,
-        receptor: &InputSize,
         ligand: &InputSize,
         modes: usize,
-        mixed: bool,
     ) -> std::result::Result<(), String> {
-        self.pose_atoms = self.pose_atoms.saturating_add(
-            modes
-                .saturating_mul(ligand.atoms)
-                .saturating_mul(1 + usize::from(mixed)),
-        );
+        self.pose_atoms = self
+            .pose_atoms
+            .saturating_add(modes.saturating_mul(ligand.atoms));
         self.poses = self.poses.saturating_add(modes);
-        if mixed {
-            let intra = ligand.atoms.saturating_mul(ligand.atoms.saturating_sub(1)) / 2;
-            if modes != 0 && intra > 1_000_000 {
-                return Err("mixed Parquet ligand pair capacity exceeded".into());
-            }
-            self.replay_pairs = self.replay_pairs.saturating_add(mixed::replay_pairs(
-                receptor.atoms,
-                ligand.atoms,
-                modes,
-            ));
-        }
         self.check()
     }
 
@@ -270,9 +252,11 @@ impl Capacity {
             || self.bonds > limits::MAX_LEAF_VALUES - 2 * MAX_TASKS
             || self.exclusions > MAX_GRAPH_ENTRIES
             || self.subtree_members > MAX_GRAPH_ENTRIES
-            || self.replay_pairs > mixed::MAX_REPLAY_PAIRS
         {
-            return Err("screen Parquet preview capacity exceeded (inputs, catalog, requested poses or FP64 replay)".into());
+            return Err(
+                "screen Parquet preview capacity exceeded (inputs, catalog or requested poses)"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -290,7 +274,6 @@ pub(crate) struct Preview {
     conformers: BTreeMap<String, RecordBatch>,
     tasks: BTreeMap<usize, RecordBatch>,
     poses: BTreeMap<usize, RecordBatch>,
-    scientific: BTreeMap<usize, RecordBatch>,
     capture_error: Option<String>,
     canonical: Option<Collector>,
 }
@@ -341,7 +324,6 @@ pub(super) fn capture(
     legacy: &str,
     receptor: Source<'_>,
     ligand: Source<'_>,
-    searched: &[CandidatePose],
 ) -> Option<Result<()>> {
     CAPTURE.with(|slot| {
         let active = slot.borrow();
@@ -352,7 +334,7 @@ pub(super) fn capture(
             Err(_) => return Some(Err("screen Parquet collector failed".into())),
         };
         let result = if preview.path == path {
-            preview.capture(&key, run, legacy, receptor, ligand, searched)
+            preview.capture(&key, run, legacy, receptor, ligand)
         } else {
             Err("screen task attempted to publish to an unexpected Parquet destination".into())
         };
@@ -403,22 +385,17 @@ pub(super) fn capture_canonical(
 }
 
 impl Preview {
-    pub(crate) fn new(path: PathBuf, mixed: bool) -> Result<Shared> {
+    pub(crate) fn new(path: PathBuf) -> Result<Shared> {
         Ok(Arc::new(Mutex::new(Self {
             path,
             run_id: publication::random_id()?,
-            version: if mixed {
-                MIXED_SCREEN_SCHEMA
-            } else {
-                SCREEN_SCHEMA
-            },
+            version: SCREEN_SCHEMA,
             capacity: Capacity::default(),
             receipt_bytes: 0,
             molecules: BTreeMap::new(),
             conformers: BTreeMap::new(),
             tasks: BTreeMap::new(),
             poses: BTreeMap::new(),
-            scientific: BTreeMap::new(),
             capture_error: None,
             canonical: None,
         })))
@@ -430,7 +407,7 @@ impl Preview {
         path: PathBuf,
         admitted: super::canonical_screen::Admitted,
     ) -> Result<Shared> {
-        let shared = Self::new(path, false)?;
+        let shared = Self::new(path)?;
         shared
             .lock()
             .map_err(|_| "screen result collector failed")?
@@ -520,22 +497,20 @@ impl Preview {
         legacy: &str,
         rec: Source<'_>,
         lig: Source<'_>,
-        searched: &[CandidatePose],
     ) -> Result<()> {
         if self.canonical.is_some() {
             return Err(
                 "canonical screen results must publish through the canonical writer".into(),
             );
         }
-        let mixed = self.version == MIXED_SCREEN_SCHEMA;
-        if self.tasks.contains_key(&key.ordinal) || mixed != run.refine_profile.is_some() {
-            return Err("duplicate task or inconsistent screen Parquet profile".into());
+        if self.tasks.contains_key(&key.ordinal) {
+            return Err("duplicate screen task ordinal".into());
         }
         self.add_receipt_bytes(legacy.len())?;
         let rec_size = InputSize::new(rec);
         let lig_size = InputSize::new(lig);
         self.capacity
-            .add_pair(&rec_size, &lig_size, run.effort.num_modes_requested, mixed)?;
+            .add_pair(&rec_size, &lig_size, run.effort.num_modes_requested)?;
         let frame = rec_size.frame;
         let receptor = Catalog::with_id(rec, rec_size.prepared, &frame);
         let ligand = Catalog::with_id(lig, lig_size.prepared, &frame);
@@ -577,20 +552,6 @@ impl Preview {
                 key,
             )?,
         );
-        if mixed {
-            self.scientific.insert(
-                key.ordinal,
-                mixed::record(
-                    self.version,
-                    run,
-                    searched,
-                    &self.run_id,
-                    &frame,
-                    (&receptor, &ligand),
-                    key,
-                )?,
-            );
-        }
         Ok(())
     }
 
@@ -640,9 +601,6 @@ impl Preview {
             ("tasks", self.tasks.into_values().collect()),
             ("poses", self.poses.into_values().collect()),
         ];
-        if self.version == MIXED_SCREEN_SCHEMA {
-            tables.push((mixed::TABLE, self.scientific.into_values().collect()));
-        }
         for (name, batches) in &mut tables {
             if batches.is_empty() {
                 let columns = schema::fields(self.version, name)?

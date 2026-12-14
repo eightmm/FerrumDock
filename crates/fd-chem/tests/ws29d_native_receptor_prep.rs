@@ -603,17 +603,6 @@ ATOM      6  CB  ALA A   1       1.950  -0.750   1.250  1.00 10.00           C
     .unwrap();
     assert_eq!(alt_ok.residue_count, 1);
 
-    // Reject ferrum-s0 and unknown histidine/noncanonical residue.
-    assert!(matches!(
-        prepare_mmcif_receptor(
-            mmcif.as_bytes(),
-            &NativeReceptorOptions {
-                profile: NativeProfile::FerrumS0,
-                ..opts
-            }
-        ),
-        Err(NativeReceptorError::Policy(_))
-    ));
     assert_eq!(DisulfidePolicy::default(), DisulfidePolicy::DeclaredSsbond);
 }
 
@@ -684,8 +673,7 @@ fn link_record(kind: &str, a: (&str, &str, char, i32), b: (&str, &str, char, i32
 }
 
 #[test]
-fn fixed_ion_policies_retain_explicit_divalent_sites_preserve_polymer_charges_and_close_ad4_and_ferrum(
-) {
+fn fixed_ion_policies_retain_explicit_divalent_sites_preserve_polymer_charges_and_close_ad4() {
     let plain_pdb = format!("{ZN_MINI_PROTEIN}END\n");
     let plain =
         prepare_pdb_receptor(plain_pdb.as_bytes(), &NativeReceptorOptions::default()).unwrap();
@@ -858,8 +846,7 @@ fn fixed_ion_policies_retain_explicit_divalent_sites_preserve_polymer_charges_an
             assert!(rec.prepared.provenance.preparation_options.contains(token));
         }
 
-        // Reload check: AD4 rejects both remark-marked and remark-stripped fixed-ion artifacts,
-        // and FerrumScore rejects fixed-ion receptors.
+        // Reload check: AD4 rejects both remark-marked and remark-stripped fixed-ion artifacts.
         let rec = prepare_pdb_receptor(pdb.as_bytes(), &ion_options(policy)).unwrap();
         assert!(fd_chem::ad4::validate_prepared_charge_domain(&rec.prepared).is_err());
         let dir = std::env::temp_dir().join(format!(
@@ -882,7 +869,6 @@ fn fixed_ion_policies_retain_explicit_divalent_sites_preserve_polymer_charges_an
         assert!(fd_chem::ad4::validate_prepared_charge_domain(&stripped).is_err());
         assert!(fd_chem::ad4::validate_prepared_charge_domain(&marker_only).is_err());
         assert!(fd_chem::ad4::PreparedAd4::new(&marker_only, &lig_3ptb).is_err());
-        assert!(fd_chem::ferrum::PreparedFerrum::new(&loaded, &lig_3ptb).is_err());
 
         // Ion-free input under the opt-in produces byte-identical ordinary outputs without markers.
         let free = prepare_pdb_receptor(plain_pdb.as_bytes(), &ion_options(policy)).unwrap();
@@ -1199,7 +1185,7 @@ fn fixed_ion_policies_fail_closed_on_chemistry_identity_link_and_policy_violatio
     .unwrap_err();
     assert!(err.to_string().contains("unsupported HETATM FE"), "{err}");
 
-    // Incompatible options (DropSelected, AD4, FerrumS0) and mmCIF fail closed for both policies.
+    // Incompatible options (DropSelected, AD4) and mmCIF fail closed for both policies.
     let mmcif = "data_x\nloop_\n_atom_site.group_PDB\n_atom_site.id\n";
     for policy in [
         FixedIonPolicy::ZincPdbHetatm,
@@ -1212,10 +1198,6 @@ fn fixed_ion_policies_fail_closed_on_chemistry_identity_link_and_policy_violatio
             },
             NativeReceptorOptions {
                 profile: NativeProfile::Ad4,
-                ..ion_options(policy)
-            },
-            NativeReceptorOptions {
-                profile: NativeProfile::FerrumS0,
                 ..ion_options(policy)
             },
         ] {
@@ -1585,11 +1567,7 @@ fn typed_lane_fails_closed_and_matches_legacy_rejections() {
         let err = prepare_pdb_receptor_typed(GLYCINE, options).unwrap_err();
         assert!(matches!(err, NativeReceptorError::Policy(_)), "{err}");
     };
-    for profile in [
-        NativeProfile::Vinardo,
-        NativeProfile::Ad4,
-        NativeProfile::FerrumS0,
-    ] {
+    for profile in [NativeProfile::Vinardo, NativeProfile::Ad4] {
         reject(&NativeReceptorOptions {
             profile,
             ..Default::default()
@@ -2119,7 +2097,8 @@ fn solvent_omission_api_scope_is_vina_vinardo_pdb_only() {
             1
         );
     }
-    for profile in [NativeProfile::Ad4, NativeProfile::FerrumS0] {
+    {
+        let profile = NativeProfile::Ad4;
         let options = NativeReceptorOptions {
             profile,
             ..Default::default()
@@ -2518,7 +2497,8 @@ fn retained_solvent_explicit_hydrogen_policy_and_profiles() {
     )
     .unwrap();
     assert_eq!(vinardo.retained_solvent_groups.len(), 1);
-    for profile in [NativeProfile::Ad4, NativeProfile::FerrumS0] {
+    {
+        let profile = NativeProfile::Ad4;
         let r = retain_with(
             &body,
             &NativeReceptorOptions {
@@ -3645,7 +3625,8 @@ fn observed_hydrogens_are_vina_vinardo_pdb_retention_only() {
     let edo = observed_edo();
     let text = observed_text("EDO", 20, 201, &edo, &(0..edo.len()).collect::<Vec<_>>()).0;
     let pdb = with_ions(&text);
-    for profile in [NativeProfile::Ad4, NativeProfile::FerrumS0] {
+    {
+        let profile = NativeProfile::Ad4;
         let r = retain_with(
             &text,
             &NativeReceptorOptions {
@@ -4272,7 +4253,8 @@ fn retained_sulfate_rejects_bad_conect_link_and_unsafe_contact_context() {
 #[test]
 fn retained_sulfate_scope_is_vina_vinardo_pdb_retention_only_and_composes_with_edo_gol() {
     let body = sulfate_text(20, 301, SULFATE_AT);
-    for profile in [NativeProfile::Ad4, NativeProfile::FerrumS0] {
+    {
+        let profile = NativeProfile::Ad4;
         sulfate_policy_with(
             &body,
             "generic vina and vinardo",
@@ -4442,7 +4424,7 @@ fn retained_sulfate_scores_identically_to_explicit_fixture_direct_and_grid_for_v
 }
 
 #[test]
-fn retained_sulfate_artifacts_are_refused_by_ad4_and_ferrum_even_when_markers_are_stripped() {
+fn retained_sulfate_artifacts_are_refused_by_ad4_even_when_markers_are_stripped() {
     let lig = load_prepared_molecule(
         &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/pdb_complexes/3ptb/ligand.fdmol"),
@@ -4472,10 +4454,6 @@ fn retained_sulfate_artifacts_are_refused_by_ad4_and_ferrum_even_when_markers_ar
             molecule.provenance
         );
         assert!(fd_chem::ad4::PreparedAd4::new(molecule, &lig).is_err());
-        assert!(matches!(
-            fd_chem::ferrum::PreparedFerrum::new(molecule, &lig),
-            Err(fd_core::EvalError::InvalidInput(m)) if m.contains("fixed-sulfate")
-        ));
     }
     // Ordinary receptors and retained EDO/GOL are unaffected by the new check.
     let plain =
@@ -5100,10 +5078,8 @@ fn retained_dms_conect_and_link_must_be_exact_internal_and_reciprocal() {
 #[test]
 fn retained_dms_scope_is_vina_vinardo_pdb_retention_only() {
     let body = dms_text(20, 401, 4);
-    for (profile, n) in [
-        (NativeProfile::Ad4, "vina and vinardo"),
-        (NativeProfile::FerrumS0, "vina and vinardo"),
-    ] {
+    {
+        let (profile, n) = (NativeProfile::Ad4, "vina and vinardo");
         dms_policy_with(
             &body,
             n,
@@ -5312,7 +5288,7 @@ fn retained_dms_scores_identically_to_explicit_fixture_direct_and_grid_for_vina_
 }
 
 #[test]
-fn retained_dms_artifacts_are_refused_by_ad4_and_ferrum_even_when_markers_are_stripped() {
+fn retained_dms_artifacts_are_refused_by_ad4_even_when_markers_are_stripped() {
     let lig = load_prepared_molecule(
         &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/pdb_complexes/3ptb/ligand.fdmol"),
@@ -5341,10 +5317,6 @@ fn retained_dms_artifacts_are_refused_by_ad4_and_ferrum_even_when_markers_are_st
             molecule.provenance
         );
         assert!(fd_chem::ad4::PreparedAd4::new(molecule, &lig).is_err());
-        assert!(matches!(
-            fd_chem::ferrum::PreparedFerrum::new(molecule, &lig),
-            Err(fd_core::EvalError::InvalidInput(m)) if m.contains("fixed-DMS")
-        ));
     }
     // Ordinary, EDO/GOL and sulfate artifacts keep their own verdicts.
     let plain =
@@ -5675,8 +5647,9 @@ fn modeled_gol_oh_refuses_everything_but_one_missing_hydroxyl_hydrogen() {
         ("OG", "SER", 'A', 2),
     );
     gol_model_policy(&format!("{link}{t}"), "LINK/SLTBRG");
-    // Unsupported scope: AD4/Ferrum profiles and --drop-hetero fail closed.
-    for profile in [NativeProfile::Ad4, NativeProfile::FerrumS0] {
+    // Unsupported scope: the AD4 profile and --drop-hetero fail closed.
+    {
+        let profile = NativeProfile::Ad4;
         let opts = NativeReceptorOptions {
             profile,
             ..Default::default()
@@ -5971,12 +5944,7 @@ fn gol_model_policy_with(body: &str, options: &NativeReceptorOptions, needle: &s
 }
 
 #[test]
-fn modeled_gol_oh_composes_with_fixed_ions_and_is_refused_by_ad4_and_ferrum() {
-    let lig = load_prepared_molecule(
-        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/pdb_complexes/3ptb/ligand.fdmol"),
-    )
-    .unwrap();
+fn modeled_gol_oh_composes_with_fixed_ions_and_is_refused_by_ad4() {
     let (text, _) = gol_without(&["HO2"], |_| {});
     let zn = good_divalent(70, "ZN", 300, [30.0, 30.0, 30.0]);
     let opts = ion_options(FixedIonPolicy::ZincPdbHetatm);
@@ -5985,17 +5953,9 @@ fn modeled_gol_oh_composes_with_fixed_ions_and_is_refused_by_ad4_and_ferrum() {
     assert_eq!(r.fixed_ions.len(), 1);
     assert_eq!(out.modeled_hydrogens.len(), 1);
     assert!(fd_chem::ad4::validate_prepared_charge_domain(&r.prepared).is_err());
-    assert!(matches!(
-        fd_chem::ferrum::PreparedFerrum::new(&r.prepared, &lig),
-        Err(fd_core::EvalError::InvalidInput(_))
-    ));
     let m = gol_model(&text).unwrap().receptor;
     assert!(matches!(
         fd_chem::ad4::validate_prepared_charge_domain(&m.prepared),
-        Err(fd_core::EvalError::InvalidInput(e)) if e.contains("modelled GOL hydroxyl")
-    ));
-    assert!(matches!(
-        fd_chem::ferrum::PreparedFerrum::new(&m.prepared, &lig),
         Err(fd_core::EvalError::InvalidInput(e)) if e.contains("modelled GOL hydroxyl")
     ));
     // A complete observed GOL receptor is not affected by the guard.
@@ -6368,7 +6328,8 @@ fn retained_peg_is_additive_and_leaves_every_other_lane_byte_identical() {
         );
     }
     // Scope: PDB Vina/Vinardo only, no --drop-hetero.
-    for profile in [NativeProfile::Ad4, NativeProfile::FerrumS0] {
+    {
+        let profile = NativeProfile::Ad4;
         peg_policy_with(
             &body,
             "PEG retention supports only",
@@ -6829,7 +6790,7 @@ fn peg_text_shift(serial: u32, seq: i32, n: usize, shift: Xyz) -> String {
 }
 
 #[test]
-fn retained_peg_artifacts_are_refused_by_ad4_and_ferrum() {
+fn retained_peg_artifacts_are_refused_by_ad4() {
     let lig = load_prepared_molecule(
         &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/pdb_complexes/3ptb/ligand.fdmol"),
@@ -6857,10 +6818,6 @@ fn retained_peg_artifacts_are_refused_by_ad4_and_ferrum() {
                 molecule.provenance
             );
             assert!(fd_chem::ad4::PreparedAd4::new(molecule, &lig).is_err());
-            assert!(matches!(
-                fd_chem::ferrum::PreparedFerrum::new(molecule, &lig),
-                Err(fd_core::EvalError::InvalidInput(m)) if m.contains("fixed-PEG")
-            ));
         }
     }
     // Artifacts without PEG keep their own verdicts.
@@ -7110,7 +7067,8 @@ fn composed_controls_refuse_wrong_species_profile_drop_hetero_and_partial_gol() 
     let o = ion_options(FixedIonPolicy::ZincPdbHetatm);
     let body = mixed_roster([-12.0, -9.0, 0.5]);
     // Profile / drop-hetero are refused as soon as any component is enabled.
-    for profile in [NativeProfile::Ad4, NativeProfile::FerrumS0] {
+    {
+        let profile = NativeProfile::Ad4;
         let bad = NativeReceptorOptions {
             profile,
             ..o.clone()

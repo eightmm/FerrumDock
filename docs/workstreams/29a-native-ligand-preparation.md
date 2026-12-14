@@ -3,13 +3,13 @@
 The explicit-state scoring prototype and the in-memory ligand library share
 the WS29-A source validator. The prototype uses conservative explicit-state
 admission. The ligand library also supports bounded 3D perception and optional
-hydrogen completion for Vina, Vinardo, AD4 and FerrumScore S0.
+hydrogen completion for Vina, Vinardo and AD4.
 [Source admission](../../crates/fd-chem/src/gateway/native_ligand.rs) ·
 [In-memory preparation](../../crates/fd-chem/src/native_ligand/mod.rs)
 
 Parent [#60 / WS29](https://github.com/eightmm/FerrumDock/pull/60).
 Baseline 1b5f07a9; coordinate #30 L03–L07/L09/L11, #26/#47 AD/XS/AD4
-parity, #28/#48 Ferrum features, #22 shared prepared runtime, #55 schema.
+parity, #28/#48 features of the retired FerrumScore, #22 shared prepared runtime, #55 schema.
 Inspect actual landed code before writing. No second chemistry graph.
 
 ## A01: Separate native chemical state from file encoding
@@ -100,7 +100,7 @@ Record formal vs partial charge, total charge, units/model/version and
 atom identity separately. Gasteiger-Marsili parity only where parameterized;
 reject unsupported/nonconverged cases, no zero-filled charge or ad hoc
 correction. AD4/Gasteiger and MMFF partial charges are not interchangeable.
-Vina/XS/Ferrum typing and directional features use authoritative graph and
+Vina/XS typing and directional features use authoritative graph and
 profile-owned rules (#26/#28/#47/#48), not one universal type mapping.
 Validate exact raw AD/XS labels where claiming Meeko parity.
 
@@ -171,8 +171,8 @@ monovalent `H`/`F`/`Cl`/`Br`/`I`, divalent `O`/`S` and tetrahedral `C`.
 Declared parity or a center-originating wedge on such an achiral ring carbon
 still fails closed; `ValidatedChemicalState::from_sdf` keeps its terminal-only
 gate, `C=C`/`C=N` substituent checks keep exocyclic alkylidene rings closed,
-and non-aromatic rings retain `ApproximateSigmaV1` charges (`Vina`, `Vinardo`
-and `FerrumS0` prepare scoring systems while AD4 sites remain withheld).
+and non-aromatic rings retain `ApproximateSigmaV1` charges (`Vina` and `Vinardo`
+prepare scoring systems while AD4 sites remain withheld).
 Remaining uncertainty and unsupported cases (all failing closed): rings larger
 than 8 atoms, checked exocyclic subtrees above 16 atoms, fused/bridged/spiro
 polycycles, ring `N`/`P`, charged or unsaturated ring atoms, `1,k`-disubstituted

@@ -254,7 +254,6 @@ macro_rules! protocol_buffers {
     };
 }
 protocol_buffers!(crate::local_opt::LocalOptCudaResources);
-protocol_buffers!(crate::driver::S0PopulationWorkspace);
 
 #[cfg(test)]
 mod tests {

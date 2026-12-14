@@ -69,7 +69,7 @@ Default native receptor preparation rejects every `HETATM` unless
 `--allow-fixed-zinc` (`FixedIonPolicy::ZincPdbHetatm`, `zn-pdb-hetatm-v1`, `Zn`
 only) and `--allow-fixed-divalent-ions` (`FixedIonPolicy::DivalentPdbHetatm`,
 `divalent-pdb-hetatm-v1`, `Zn`/`Mg`/`Ca`/`Mn`), both incompatible with
-`--drop-hetero`, `--mmcif`, AD4 and FerrumScore.
+`--drop-hetero`, `--mmcif` and AD4.
 
 Each admitted site must be a monatomic PDB `HETATM` with exact columns 77–78
 element (`Zn`, `Mg`, `Ca`, `Mn`), matching residue and atom names (`ZN`, `MG`,
@@ -102,7 +102,7 @@ bytes are unchanged (pinned by hash in `ws29d_native_receptor_prep.rs`).
 
 - Scope: ordinary standard-protein PDB with the generic `vina` profile and
   either hydrogen policy. mmCIF has no typed entry point; Vinardo, AD4,
-  FerrumScore, fixed ions and an `Unknown` hydrogen policy fail closed with
+  fixed ions and an `Unknown` hydrogen policy fail closed with
   `NativeReceptorError::Policy`. Admission matches the legacy lane for
   malformed input (same errors), except coordinates: the typed lane checks
   only finiteness and keeps full FP64 (e.g. a generated hydrogen beyond
@@ -153,8 +153,8 @@ bytes are unchanged (pinned by hash in `ws29d_native_receptor_prep.rs`).
 grid_spacing_angstrom)` is a separate entry point (no `NativeReceptorOptions`
 field). The CLI is untouched and stays held: no CLI/PB2 wiring or publication
 until downstream consumers enforce the recorded scope below. Ordinary PDB with
-the `vina` or `vinardo` profile only; mmCIF, the typed lane, `--drop-hetero`,
-AD4 and FerrumScore fail closed, as does an `omit_incomplete_outside_box` that
+the `vina` or `vinardo` profile only; mmCIF, the typed lane, `--drop-hetero`
+and AD4 fail closed, as does an `omit_incomplete_outside_box` that
 differs from the solvent box. Strict `prepare_pdb_receptor` still rejects every
 `HETATM`.
 
@@ -202,7 +202,7 @@ at any position, including inside the pocket, with the original heavy-atom
 coordinates. It is a separate library entry point (CLI: see the CLI section below; no
 `NativeReceptorOptions` field); strict `prepare_pdb_receptor` and the omission
 API (D07, experimental, API-only, not a qualified public path) are unchanged.
-`vina`/`vinardo` and ordinary PDB only: AD4, FerrumScore, mmCIF, the typed lane
+`vina`/`vinardo` and ordinary PDB only: AD4, mmCIF, the typed lane
 and `--drop-hetero` fail closed.
 
 - Admission is the D07 group test (complete CCD heavy-atom set once each,
@@ -239,7 +239,7 @@ HO3`; parents per the D08 CCD map) instead of having them constructed.
 Heavy-only groups keep the exact D08 generated-hydrogen bytes (pinned by
 `heavy_only_retention_bytes_match_the_244_seed_goldens`, measured on the #244
 seed); the omission API (D07) stays unaware of observed hydrogens and still
-rejects them; the typed lane, ordinary default, AD4/FerrumScore, mmCIF and
+rejects them; the typed lane, ordinary default, AD4, mmCIF and
 `--drop-hetero` are unchanged.
 
 - Admission (all or nothing, one selected model): every atom once with literal
@@ -296,7 +296,7 @@ are separate library entry points (no `NativeReceptorOptions` field, no
 "CLI opt-ins" below); every pre-existing API, including EDO/GOL retention
 and omission, still rejects `SO4`, and a source without `SO4` yields bytes
 identical to `prepare_pdb_receptor`. Vina/Vinardo and ordinary PDB only:
-AD4, FerrumScore, `ferrum-s0`, mmCIF, the typed lane and `--drop-hetero` fail
+AD4, mmCIF, the typed lane and `--drop-hetero` fail
 closed. The omission API does not compose. Fixed-ion policies and EDO/GOL
 retention compose, each with its own receipt and provenance token.
 
@@ -340,7 +340,7 @@ retention compose, each with its own receipt and provenance token.
   `REMARK FerrumDock charge-domain native-gasteiger12-sulfate-approx-v1`, and
   fixed ions add their own marker (both remarks may appear).
 - Downstream boundary: `ad4::validate_prepared_charge_domain` (hence
-  `PreparedAd4::new`) and `ferrum::PreparedFerrum::new` reject a receptor that
+  `PreparedAd4::new`) rejects a receptor that
   carries either the remark or the native option token, so a stripped remark or
   a relabelled tool does not pass. An artifact with both removed is
   indistinguishable from an external preparation and is not detected.
@@ -349,7 +349,7 @@ retention compose, each with its own receipt and provenance token.
   above, bit-identical Vina and Vinardo CPU direct and grid (0.5 A) energy
   against a hand-written explicit PDBQT/fdmol fixture (coordinates from ideal
   geometry, graph from the CCD file, charges from the independent script), and
-  AD4/FerrumScore refusal of loaded, remark-stripped and relabelled artifacts.
+  AD4 refusal of loaded, remark-stripped and relabelled artifacts.
   Unmeasured: real PDB recovery counts and GPU. See the
   [retention CLI](#cli-opt-ins-retain-complete-neutral-edogol-and-standalone-sulfate)
   for flags and receipts.
@@ -389,7 +389,7 @@ byte-identical to the corresponding older call.
 - Charges are approximate generic native Gasteiger (12 iterations; sp2 O row
   for the CCD double-bonded O, sp3 S and C rows); `native-gasteiger12-dms-approx-v1`
   with option token `retain-dms=dms-ccd-v1` (`dms-hydrogens=observed-complete-v1`
-  with observed H) is refused by AD4 and FerrumScore via remark or token. No
+  with observed H) is refused by AD4 via remark or token. No
   electrostatic, solvation or calibrated-DMS claim.
 - Evidence (synthetic pinned fixtures only): independent charge script values,
   Vina/Vinardo direct and grid 0.5 A bit-equality against a hand-written
@@ -438,11 +438,11 @@ the modelled direction.
   replaces `observed-complete-v1` and is emitted only when a hydrogen was
   modelled; without such a group every artifact is byte-identical to the base
   retention API (checked for an ordinary PDB, heavy-only and complete observed
-  GOL). AD4 and FerrumScore refuse a receptor carrying the token.
+  GOL). AD4 refuses a receptor carrying the token.
 - Vina/Vinardo PDB only. This library entry point composes with fixed ions
   through the options and excludes sulfate, DMS and omission. The CLI uses
   the composed entry point described below. This policy excludes mmCIF,
-  typed and AD4/FerrumScore fallback, alternate locations and other partial-H
+  typed and AD4 fallback, alternate locations and other partial-H
   shapes.
 - Limits: synthetic tests only (no real PDB or scoring-accuracy evidence); the
   O-H torsion is one deterministic choice; the 1.5/1.0/2.0/3.2 A floors are the
@@ -487,11 +487,11 @@ CCD graph is CC0 under the RCSB/wwPDB terms.
   for observed hydrogens) only when a PEG group is present; otherwise the
   artifact is byte-identical to the base retention API. The charge-domain remark
   stays generic, so the option token is the marker: `validate_prepared_charge_domain`
-  (AD4) and `PreparedFerrum::new` refuse it.
+  (AD4) refuses it.
 - Tests (`ws29d_native_receptor_prep`, `retained_peg_*`): both shapes with
   charges/types/roles/receipts, byte identity and old-entry-point refusals,
   negative selection and contact/CONECT/LINK gates, same direct and grid score
-  as an independently composed explicit fixture for Vina and Vinardo, AD4/Ferrum
+  as an independently composed explicit fixture for Vina and Vinardo, AD4
   refusal. Synthetic geometry; no corpus or real-structure scoring evidence.
 - Heavy-only groups construct every hydrogen; after all residues exist each is
   checked with the modelled-H geometry (O-H/C-H length, angle at the parent,
@@ -545,8 +545,8 @@ still rejects EDO/GOL, and `--allow-fixed-*` composes with each.
   residue and, per atom in `S,O1-O4` order, source name/serial/line/ordinal,
   declared and assigned formal charges, native FP64 partial charges (written as
   6 decimals), totals and output serials. The charge domain is the approximate
-  `native-gasteiger12-sulfate-approx-v1` (not reference sulfate charges; AD4 and
-  FerrumScore refuse the artifact).
+  `native-gasteiger12-sulfate-approx-v1` (not reference sulfate charges; AD4
+  refuses the artifact).
 
 Cache identity (requested policy is part of the key even with no group):
 `--retain-edo-gol` appends ` retain-solvent=edo-gol-ccd-v1 report=source-h-v1`
@@ -565,7 +565,7 @@ explicit `--retain-dms`. It routes through
 `prepare_pdb_receptor_retaining_dms` with `DmsComposition { solvent, sulfate }`
 taken from `--retain-edo-gol` / `--retain-sulfate`; fixed ions compose through
 the usual `--allow-fixed-*`. PDB only, Vina/Vinardo only and incompatible with
-`--drop-hetero` (usage errors name `--retain-dms`; mmCIF and AD4/FerrumScore are
+`--drop-hetero` (usage errors name `--retain-dms`; mmCIF and AD4 are
 refused); ordinary selection and strict HETATM rejection are unchanged, and the
 library's partial, altloc, linked or otherwise unsupported DMS fails closed
 without touching existing output. No typed-lane fallback, scoring or chemistry
@@ -573,8 +573,8 @@ policy is added.
 
 `preparation.json` gains, only when requested: `retained_dms_policy`
 (`dms-ccd-v1`), `retained_dms_charge_domain`
-(`native-gasteiger12-dms-approx-v1`; not reference charges, AD4/FerrumScore
-refuse it), `retained_dms_group_count` (0 when requested but absent, with an
+(`native-gasteiger12-dms-approx-v1`; not reference charges, AD4
+refuses it), `retained_dms_group_count` (0 when requested but absent, with an
 empty `retained_dms_groups`) and `retained_dms_groups`. Each group reuses the
 EDO/GOL receipt serializer: CCD heavy atoms `S,O,C1,C2` with source
 serial/line and exactly four united-atom output serials, plus
@@ -616,7 +616,7 @@ The GOL modelling and PEG switches route through
 `prepare_pdb_receptor_composed` (#259/#260) with every other requested
 policy (`--retain-edo-gol`, `--retain-sulfate`, `--retain-dms` from #257, and
 `--allow-fixed-*`). PDB only, vina/vinardo only, no `--drop-hetero`; everything
-else fails closed with no fallback, and AD4/FerrumScore refuse the artifact.
+else fails closed with no fallback, and AD4 refuses the artifact.
 
 `preparation.json` adds `modeled_gol_oh_{policy,count,hydrogens}` (the modelled
 H has `source_serial: null` and records the parent source/output serials; the

@@ -17,7 +17,6 @@ use fd_chem::{
 use fd_core::{LocalChart, Pose, Vec3};
 use fd_scoring::ad4::{Ad4AtomType, Ad4Profile};
 use fd_scoring::ad4_pose::Ad4Scratch;
-use fd_scoring::ferrum_pose::FerrumScratch;
 use fd_scoring::{ScoringProfileId, SearchBox, VinaPairScorer};
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -150,14 +149,12 @@ fn native_conformer_coordinates_are_exact_and_hydrogen_transfer_is_auditable() {
     atoms[4].options = " MASS=2";
     let text = v3000(&atoms, &bonds, false);
     let united = prepare(&text, NativeProfile::Ad4);
-    let explicit = prepare(&text, NativeProfile::FerrumS0);
     assert_eq!(united.state().dimensionality, Dimensionality::Declared3d);
     assert_eq!(
         united.state().provenance.source_sha256,
         fd_chem::sha256_hex(text.as_bytes())
     );
     exact_source_coords(&united);
-    exact_source_coords(&explicit);
     assert_eq!(
         united.prepared().atoms()[0].isotope,
         Isotope::MassNumber(13)
@@ -172,10 +169,6 @@ fn native_conformer_coordinates_are_exact_and_hydrogen_transfer_is_auditable() {
         PartialChargeModel::RdkitGasteiger12V1
     );
     assert_eq!(
-        united.charges().unmerged_charges_e,
-        explicit.charges().unmerged_charges_e
-    );
-    assert_eq!(
         united
             .hydrogens()
             .iter()
@@ -183,21 +176,17 @@ fn native_conformer_coordinates_are_exact_and_hydrogen_transfer_is_auditable() {
             .count(),
         7
     );
-    assert!(explicit
-        .hydrogens()
-        .iter()
-        .all(|h| h.prepared_index.is_some()));
     assert_eq!(united.hydrogens()[0].parent, AtomId(4));
     assert_eq!(united.hydrogens()[0].prepared_index, Some(4));
     assert_eq!(united.hydrogens()[0].transferred_charge_e, 0.);
     for atom in united.prepared().atoms() {
-        let before = explicit
-            .prepared()
-            .atoms()
+        let before = united
+            .charges()
+            .unmerged_charges_e
             .iter()
-            .find(|a| a.id == atom.id)
+            .find(|(id, _)| *id == atom.id)
             .unwrap()
-            .partial_charge_e;
+            .1;
         let transfer: f64 = united
             .hydrogens()
             .iter()
@@ -1142,15 +1131,6 @@ fn achiral_terminal_nitro_is_admitted_without_double_bond_stereo_or_graph_rewrit
                     Some(Ad4AtomType::OA),
                 ]
             );
-
-            let ferrum = prepare_sdf_ligand(
-                text.as_bytes(),
-                SdfVersion::V3000,
-                options(NativeProfile::FerrumS0, HydrogenAddition::ExplicitOnly),
-            )
-            .unwrap();
-            assert_eq!(ferrum.prepared().atoms().len(), 7);
-            assert!(ferrum.stereo().double_bonds.is_empty());
         }
     }
 
@@ -1804,33 +1784,6 @@ fn scoring_kinematics_and_fixed_chart_gradients_match_legacy_on_pinned_geometry(
     );
     finite_difference(&z, &objective, |point| {
         ad4.evaluate(&chart.pose_at(point).unwrap(), &mut scratch)
-            .unwrap()
-            .search_objective()
-    });
-
-    let prepared = prepare(&text, NativeProfile::FerrumS0);
-    let native = prepared.prepared();
-    let receptor = load_prepared_molecule(&fixture("pdb_complexes/1hsg/receptor.fdmol")).unwrap();
-    let reference = fd_chem::ferrum::PreparedFerrum::new(&receptor, &ligand).unwrap();
-    let ferrum = native.ferrum_s0_evaluator(&reference.receptor).unwrap();
-    let ferrum_ref = reference.pose_evaluator_s0(&ligand).unwrap();
-    let z = [26.8, 34.3, 3.7, 0.12, -0.08, 0.11, 0.31];
-    let pose = chart.pose_at(&z).unwrap();
-    let mut scratch = FerrumScratch::new();
-    let scored = ferrum
-        .evaluate_chart(&chart, &z, &mut scratch, &mut analytic, &mut objective)
-        .unwrap();
-    close(
-        scored.energy(),
-        ferrum_ref
-            .evaluate(&pose, &mut FerrumScratch::new())
-            .unwrap()
-            .energy(),
-        1e-12,
-    );
-    finite_difference(&z, &objective, |point| {
-        ferrum
-            .evaluate(&chart.pose_at(point).unwrap(), &mut scratch)
             .unwrap()
             .search_objective()
     });
@@ -2569,7 +2522,6 @@ fn monosubstituted_and_gem_symmetric_saturated_monocycles_prepare_without_false_
         NativeProfile::Vina,
         NativeProfile::Vinardo,
         NativeProfile::Ad4,
-        NativeProfile::FerrumS0,
     ] {
         let prep = prepare(&v3000(&atoms, &bonds, false), profile);
         exact_source_coords(&prep);
@@ -2591,7 +2543,7 @@ fn monosubstituted_and_gem_symmetric_saturated_monocycles_prepare_without_false_
     .unwrap();
     assert!(v2.stereo().tetrahedral_centers.is_empty());
 
-    let completed = prepare(&v3000(&atoms, &bonds, false), NativeProfile::FerrumS0);
+    let completed = prepare(&v3000(&atoms, &bonds, false), NativeProfile::Vina);
     let (explicit_atoms, explicit_bonds) = explicit_sdf_from_prepared(&completed);
     let explicit_v3000 = v3000(&explicit_atoms, &explicit_bonds, false);
     let explicit_prep = prepare_sdf_ligand(
@@ -3545,16 +3497,14 @@ fn observed_phosphorus_parity_fails_closed_outside_its_scope() {
     }
     // A set chiral flag, V3000 and every other profile or hydrogen policy.
     assert!(p_ok(&v2000(&atoms, &bonds, true)).is_err());
-    for profile in [NativeProfile::Ad4, NativeProfile::FerrumS0] {
-        assert!(p_prepare(
-            &good,
-            SdfVersion::V2000,
-            profile,
-            HydrogenAddition::ExplicitOnly,
-            NativeStereoPolicy::Strict
-        )
-        .is_err());
-    }
+    assert!(p_prepare(
+        &good,
+        SdfVersion::V2000,
+        NativeProfile::Ad4,
+        HydrogenAddition::ExplicitOnly,
+        NativeStereoPolicy::Strict
+    )
+    .is_err());
     assert!(p_prepare(
         &good,
         SdfVersion::V2000,

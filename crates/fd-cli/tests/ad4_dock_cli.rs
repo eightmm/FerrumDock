@@ -293,3 +293,100 @@ fn live_cuda_dock_matches_cpu_fp64_replay() {
     );
     fs::remove_dir_all(out).unwrap();
 }
+
+fn value(text: &str, key: &str) -> f64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(&format!("{key} = ")))
+        .unwrap_or_else(|| panic!("missing {key}"))
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn minimize_publishes_native_profile_terms_and_charges_only_the_solver_budget() {
+    #[allow(dead_code)]
+    #[path = "../src/json_min.rs"]
+    mod json_min;
+    use json_min::{into_object, take, take_number, take_string, Parser};
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/1stp");
+    let root = std::env::temp_dir().join(format!("fd-ad4-minimize-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let command = |cmd: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_ferrumdock"));
+        c.arg(cmd)
+            .args(["--scoring", "ad4"])
+            .arg("--receptor")
+            .arg(fixture.join("receptor.fdmol"))
+            .arg("--ligand")
+            .arg(fixture.join("ligand.fdmol"));
+        c
+    };
+    let initial = command("score-complex").output().unwrap();
+    assert!(initial.status.success(), "{}", stderr(&initial));
+    let expected = value(
+        &String::from_utf8(initial.stdout).unwrap(),
+        "ad4_inter_plus_tors_kcal_mol",
+    );
+    let out = root.join("ad4");
+    let output = command("minimize")
+        .arg("--out-dir")
+        .arg(&out)
+        .args(["--local-evals", "1"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let raw = fs::read_to_string(out.join("manifest.json")).unwrap();
+    let mut doc = into_object(Parser::new(&raw).parse_document().unwrap(), "manifest").unwrap();
+    assert_eq!(
+        take_string(&mut doc, "schema_version").unwrap(),
+        "fd-minimize-direct-v1"
+    );
+    assert_eq!(take_string(&mut doc, "scoring").unwrap(), "ad4");
+    assert_eq!(
+        take_number(&mut doc, "local_joint_evaluations").unwrap(),
+        1.
+    );
+    assert_eq!(take_number(&mut doc, "total_evaluations").unwrap(), 1.);
+    for key in ["initial_score", "final_score"] {
+        let mut score = into_object(take(&mut doc, key).unwrap(), key).unwrap();
+        let e = take_number(&mut score, "reported_score").unwrap();
+        assert!((e - expected).abs() < 1e-7, "ad4 {e} {expected}");
+    }
+    assert!(!raw.contains("conformational_divisor"));
+    let pdbqt = fs::read_to_string(out.join("poses.pdbqt")).unwrap();
+    assert!(pdbqt.contains("PROFILE=ad4"));
+    assert!(!pdbqt.contains("VINA RESULT"));
+    let original = fs::read_to_string(fixture.join("ligand.pdbqt")).unwrap();
+    let atoms = |text: &str| {
+        text.lines()
+            .filter(|l| l.starts_with("ATOM") || l.starts_with("HETATM"))
+            .map(|l| fd_chem::parse_atom_record(l).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let original = atoms(&original);
+    let final_atoms = atoms(&pdbqt);
+    assert_eq!(original.len(), final_atoms.len());
+    for (a, b) in original.iter().zip(&final_atoms) {
+        assert_eq!(
+            (a.serial, a.ad_type, a.partial_charge, a.position_angstrom),
+            (b.serial, b.ad_type, b.partial_charge, b.position_angstrom)
+        );
+    }
+    let sdf = fs::read(out.join("poses.sdf")).unwrap();
+    let document = fd_chem::gateway::parse_sdf_v2000(&sdf).unwrap();
+    assert_eq!(document.records[0].atoms.len(), original.len());
+    assert!(document.records[0]
+        .data_items
+        .iter()
+        .any(|p| p.name == "FERRUMDOCK_PROFILE" && p.value_lines == ["ad4"]));
+    let bad = command("minimize")
+        .arg("--out-dir")
+        .arg(root.join("wrong-optimizer"))
+        .args(["--optimizer", "opt01"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(!root.join("wrong-optimizer").exists());
+    fs::remove_dir_all(root).unwrap();
+}

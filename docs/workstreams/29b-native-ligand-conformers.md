@@ -9,7 +9,7 @@ CUDA port are not. Baseline 1b5f07a9. Depends on A where native raw graph needed
 existing validated prepared ligand plus authoritative all-atom data for
 models requiring it. Reuse fd-core pose/kinematics, fd-optim sampling,
 local solvers, RMSD and stereo/roundtrip. #38 owns docking initialization
-policy; #44 owns ensemble pairing; #28/#48 own FerrumScore semantics.
+policy; #44 owns ensemble pairing; #28/#48 owned the retired FerrumScore semantics.
 
 ## B01: Torsion-space baseline (P0)
 Generate deterministic bounded candidates from valid supplied 3D reference.
@@ -37,8 +37,8 @@ translation/rotation null modes or gauge, constraints, finite checks,
 stereo and geometry validation. Establish independent CPU FP64 oracle.
 Model must include compatible bonded stretch, angle, torsion, improper/
 out-of-plane/planarity, vdW, electrostatic terms as required; MMFF also
-stretch-bend and its specific functional forms. Existing FerrumScore S0/S1
-soft-core nonbonded terms do not supply a complete FF. Share mathematical
+stretch-bend and its specific functional forms. Existing docking
+nonbonded terms do not supply a complete FF. Share mathematical
 primitives only when parameters/functional form/exclusions match; separate
 docking energy from conformer strain. No universal UFF/MMFF fallback or
 invented charges. Explicit all-atom requirement; united-atom prepared
@@ -52,7 +52,7 @@ license. Compare energies and gradients term by term against independently
 pinned UFF/MMFF implementation, not self-consistency alone. Use actual
 parameterized FF names only when validated. If incomplete, label limited
 geometry restraint objective and do not claim MMFF/UFF parity. No fitted
-FerrumScore calibration (#40 deferred). Native FF terms may support future
+calibration (#40 deferred). Native FF terms may support future
 receptor relaxation only if protein-specific parameters separately validated;
 small-molecule MMFF is not a protein FF.
 

@@ -617,7 +617,7 @@ pub fn prepare_pdb_receptor_retaining_solvent(
 /// heavy-only) behaves exactly as in the base API, so a receptor without such
 /// a GOL is byte-identical to it. The artifact carries
 /// `solvent-hydrogens=observed-with-modeled-gol-oh-v1` only when a hydrogen
-/// was modelled; AD4 and FerrumScore refuse it. Vina/Vinardo PDB only; fixed
+/// was modelled; AD4 refuses it. Vina/Vinardo PDB only; fixed
 /// ions compose through `options`; no sulfate/DMS/omission composition.
 pub fn prepare_pdb_receptor_retaining_solvent_modeling_gol_oh(
     bytes: &[u8],
@@ -683,8 +683,8 @@ fn check_sulfate_options(options: &NativeReceptorOptions) -> Result<(), NativeRe
 /// every other `HETATM` (EDO/GOL included; see
 /// [`prepare_pdb_receptor_retaining_solvent_and_sulfate`]). Fixed ions compose
 /// independently. The artifact carries `retain-sulfate=so4-ccd-v1` and the
-/// `native-gasteiger12-sulfate-approx-v1` charge domain, which AD4 and
-/// FerrumScore refuse. Without SO4 the output is byte-identical to
+/// `native-gasteiger12-sulfate-approx-v1` charge domain, which AD4
+/// refuses. Without SO4 the output is byte-identical to
 /// [`prepare_pdb_receptor`]. Incompatible with `--drop-hetero`, mmCIF and the
 /// typed lane; no CLI surface. The EDO/GOL omission API does not compose.
 pub fn prepare_pdb_receptor_retaining_sulfate(
@@ -754,8 +754,8 @@ pub struct DmsComposition {
 /// closed. Charges are the approximate generic Gasteiger set (double-bonded O
 /// and sp3 S rows) and make no electrostatic or calibrated-DMS claim: the
 /// artifact carries `retain-dms=dms-ccd-v1` and the
-/// `native-gasteiger12-dms-approx-v1` charge domain, which AD4 and
-/// FerrumScore refuse. Without DMS the output is byte-identical to the
+/// `native-gasteiger12-dms-approx-v1` charge domain, which AD4
+/// refuses. Without DMS the output is byte-identical to the
 /// corresponding existing entry point. Fixed ions compose independently;
 /// `composition` adds EDO/GOL and/or SO4 retention. Incompatible with
 /// `--drop-hetero`, mmCIF and the typed lane; no CLI surface.
@@ -813,7 +813,7 @@ pub const RETAINED_PEG_POLICY: &str = "peg-ccd-v1";
 /// `HETATM` within coordination distance of an oxygen; anything else, and every
 /// other `HETATM`, fails closed. Charges are the generic Gasteiger set. The
 /// artifact carries `retain-peg=peg-ccd-v1` only when a PEG group is present,
-/// which AD4 and FerrumScore refuse. Without PEG the output is byte-identical
+/// which AD4 refuses. Without PEG the output is byte-identical
 /// to [`prepare_pdb_receptor_retaining_solvent`]. Fixed ions compose through
 /// `options`; no sulfate/DMS/omission composition. Incompatible with
 /// `--drop-hetero`, mmCIF and the typed lane; no CLI surface.
@@ -1091,7 +1091,6 @@ fn identity_and_options(
         NativeProfile::Vina => "vina",
         NativeProfile::Vinardo => "vinardo",
         NativeProfile::Ad4 => "ad4",
-        NativeProfile::FerrumS0 => "ferrum-s0",
     };
     let his_str = match options.his_default {
         HistidineState::Hie => "hie",

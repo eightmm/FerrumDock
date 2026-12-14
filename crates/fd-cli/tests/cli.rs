@@ -338,7 +338,7 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "Raw input gateway inspection (inspect-input): available",
         "Receptor-cached streaming screening CLI (screen): available",
         "CUDA hardware probed by status: false",
-        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013), plus CUDA-resident cooperative policy and two-sidechain CLI, and full PB2 cohort qualification of native preparation",
+        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; release qualification (FD-013), plus CUDA-resident cooperative policy and two-sidechain CLI, and full PB2 cohort qualification of native preparation",
         "Native complex preparation (prepare-complex-native): one PDB or mmCIF protein receptor and one SDF or SMILES ligand to separate PDBQT and .fdmol files. Report schema ferrumdock-native-complex-preparation-v1",
         "Native preparation coverage: only supported chemistry is accepted and other input is rejected. These prepared inputs are separate from the restricted raw score-complex --native prototype",
         "Native receptor retention options (prepare-receptor-native and prepare-complex-native, off by default): --allow-fixed-zinc or --allow-fixed-divalent-ions, --retain-edo-gol, --retain-sulfate, --retain-dms, --model-gol-oh and --retain-peg. PDB input with vina or vinardo scoring only, and not with --drop-hetero",
@@ -352,7 +352,6 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available",
         "Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available",
         "CPU dock/screen evaluators reuse validated systems and receptor grids (prepared evaluators): available",
-        "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference and CUDA direct evaluator",
         "AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)",
         "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; historical two-GPU static-shard validation recorded; hardware not probed)",
         "Screen scheduler: bounded prepared-input and output workers with nominal memory budgets",
@@ -1640,7 +1639,7 @@ fn help_scopes_export_search_budget_and_screen_grouping() {
         "It requires --backend cpu, --search-strategy mc, one seed and Vina or Vinardo.",
         "Direct refinement is counted separately and is outside N.",
         "Dock rejects the flag with several incompatible options.",
-        "These include --parquet-dir, --pocket-set, ensemble inputs, resident search, --refine-scoring, --policy-preset, --restraints-json and --init-sampler halton.",
+        "These include --parquet-dir, --pocket-set, ensemble inputs, resident search, --policy-preset, --restraints-json and --init-sampler halton.",
         "Search preconditioning is also incompatible. This list is not exhaustive.",
         "Screen does not accept the flag.",
     ] {
@@ -1853,8 +1852,7 @@ fn dock_multiseed_validation_and_conflicts() {
 fn score_complex_ad4_direct_and_grid_on_3ptb() {
     let help = run(&["--help"]);
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout)
-        .contains("[--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1|ferrum-s2]"));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("[--scoring vina|vinardo|ad4]"));
 
     let receptor = fixture("pdb_complexes/3ptb/receptor.fdmol");
     let ligand = fixture("pdb_complexes/3ptb/ligand.fdmol");
@@ -2203,8 +2201,8 @@ fn canonical_wave_two_help_and_status() {
     let status = stdout(&["status"]);
     for line in [
         "Canonical fd-result-v1 dock (dock --parquet-dir NEW_DIR --result-schema v1): available for single-seed Vina/Vinardo dock and CPU multi-seed independent MC (--seeds or --num-seeds), with --refine-direct none|rescore. Multi-seed excludes --refine-top-k, --restraints-json and search preconditioning. Preview remains the default",
-        "Canonical fd-result-v1 screen (screen --parquet-dir NEW_DIR --result-schema v1): available for unsharded CPU Vina/Vinardo independent MC (--search-strategy mc) with explicit --refine-direct rescore, without --refine-scoring or --refine-top-k. With --parquet-dir, --resume requires v1. Preview remains the default and needs a fresh run",
-        "Canonical fd-result-v1 gaps: CUDA screen and CUDA multi-seed dock; LGA/CSA multi-seed dock and non-MC screen; sharded screen; screen --refine-direct none|minimize, --refine-top-k and --refine-scoring; minimize and Ferrum refinement; ensemble, score and minimize result adapters; multi-chunk datasets; SDF, PDBQT and screen export; default-schema cutover. Supported paths stay limited: dock with --refine-direct none has no final geometry check, and screen resume recovery is tested only at named journal checkpoints",
+        "Canonical fd-result-v1 screen (screen --parquet-dir NEW_DIR --result-schema v1): available for unsharded CPU Vina/Vinardo independent MC (--search-strategy mc) with explicit --refine-direct rescore, without --refine-top-k. With --parquet-dir, --resume requires v1. Preview remains the default and needs a fresh run",
+        "Canonical fd-result-v1 gaps: CUDA screen and CUDA multi-seed dock; LGA/CSA multi-seed dock and non-MC screen; sharded screen; screen --refine-direct none|minimize and --refine-top-k; minimize refinement; ensemble, score and minimize result adapters; multi-chunk datasets; SDF, PDBQT and screen export; default-schema cutover. Supported paths stay limited: dock with --refine-direct none has no final geometry check, and screen resume recovery is tested only at named journal checkpoints",
     ] {
         assert!(status.lines().any(|found| found == line), "{line}");
     }
@@ -2215,7 +2213,7 @@ fn canonical_wave_two_help_and_status() {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let usage = "[--parquet-dir NEW_DIR [--result-schema preview|v1]] [--refine-scoring ferrum-s0]";
+    let usage = "[--parquet-dir NEW_DIR [--result-schema preview|v1]]";
     assert!(help(&["--help"]).contains(usage));
     for args in [&["screen", "--help"][..], &["help", "screen"]] {
         let text = help(args);
@@ -2224,7 +2222,7 @@ fn canonical_wave_two_help_and_status() {
             "Parquet preview is available for fresh, unsharded runs.",
             "--result-schema requires --parquet-dir; preview is the default.",
             "On Linux, v1 writes canonical fd-result-v1 for unsharded CPU Vina or Vinardo independent MC (--search-strategy mc).",
-            "It requires an explicit --refine-direct rescore and accepts neither --refine-scoring nor --refine-top-k.",
+            "It requires an explicit --refine-direct rescore and does not accept --refine-top-k.",
             "With --parquet-dir, --resume requires --result-schema v1; preview needs a fresh run.",
             "CUDA, shards, --refine-direct none or minimize and non-MC search are unsupported with v1.",
             "Canonical screen datasets cannot be exported.",

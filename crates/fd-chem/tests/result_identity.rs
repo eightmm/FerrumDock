@@ -1047,23 +1047,6 @@ fn term_registry_validates_native_profiles_modes_and_availability() {
             ImportedAutoGrid,
             &["vdw", "hbond", "elec", "desolv"][..],
         ),
-        ("ferrum-s0", Direct, &[][..]),
-        (
-            "ferrum-s1",
-            Direct,
-            &[
-                "pi_stacking",
-                "cation_pi",
-                "halogen_bond",
-                "metal_coordination",
-                "torsion_strain",
-            ][..],
-        ),
-        (
-            "ferrum-s2",
-            Direct,
-            &["metal_coordination", "torsion_strain"][..],
-        ),
     ] {
         let mut row: Vec<_> = score_term_registry(profile, mode)
             .unwrap()
@@ -1095,40 +1078,12 @@ fn term_registry_validates_native_profiles_modes_and_availability() {
                 "intra_elec",
                 "intra_desolv",
             ][..],
-            _ => &[
-                "inter_lj_repulsive",
-                "inter_lj_attractive",
-                "inter_steric_barrier",
-                "intra_lj_repulsive",
-                "intra_lj_attractive",
-            ][..],
+            _ => unreachable!("unlisted profile {profile}"),
         } {
             assert!(
                 row.iter().any(|term| &term.name == name),
                 "missing {profile} {name}"
             );
-        }
-        if matches!(profile, "ferrum-s1" | "ferrum-s2") {
-            for name in [
-                "interaction_hydrophobic",
-                "interaction_hydrogen_bond",
-                "interaction_screened_formal_charge",
-            ] {
-                assert!(row.iter().any(
-                    |term| term.name == name && matches!(term.value, Availability::Known(0.0))
-                ));
-            }
-        }
-
-        if profile == "ferrum-s2" {
-            for name in ["pi_stacking", "cation_pi", "halogen_bond"] {
-                let term = row.iter_mut().find(|term| term.name == name).unwrap();
-                assert!(matches!(term.value, Availability::Known(0.0)));
-                term.value = Availability::Unsupported;
-                assert!(validate(profile, mode, &row).is_err());
-                row.iter_mut().find(|term| term.name == name).unwrap().value =
-                    Availability::Known(0.0);
-            }
         }
 
         for name in forced {
@@ -1192,81 +1147,18 @@ fn term_registry_validates_native_profiles_modes_and_availability() {
         assert!(validate(profile, mode, &row).is_err());
     }
 
-    let mut s1_components: Vec<_> = score_term_registry("ferrum-s1", Direct)
-        .unwrap()
-        .filter(|term| term.required)
-        .map(|term| ScoreComponent {
-            name: term.id,
-            unit: term.unit,
-            value: if term.availability == TermAvailability::Unsupported {
-                Availability::Unsupported
-            } else {
-                Availability::Known(0.0)
-            },
-            reason: None,
-        })
-        .collect();
-    let partial_term = s1_components
-        .iter_mut()
-        .find(|term| term.name == "pi_stacking")
-        .unwrap();
-    partial_term.value = Availability::Unsupported;
-    let projection = ScoreProjection {
-        evaluation: 0,
-        component: "pi_stacking",
-        value: None,
-    };
-    let s1_pose = Pose {
-        key,
-        parent: None,
-        actual_receptor: receptor_conf.id(),
-        geometry: ligand_conf.id(),
-        evaluations: &[Evaluation {
-            kind: EvaluationKind {
-                scorer: ScorerIdentity {
-                    profile: "ferrum-s1",
-                    version: "v1",
-                    parameters: &parameters,
-                },
-                mode: Direct,
-                precision: Precision::Fp64,
-                stage: "fixed-pose",
-                direction: ScoreDirection::LowerIsBetter,
-                unit: ScoreUnit::KcalPerMol,
-                reference_policy: "fixed-pose",
-                reference: Availability::NotApplicable,
-            },
-            geometry: EvaluatedGeometry::Known(ligand_conf.id()),
-            components: &s1_components,
-        }],
-        projection: Some(projection),
-    };
-    validate_chunk(&topologies, &conformers, &[task], &[s1_pose], &[], &[]).unwrap();
-    let s1_zero_projection = Pose {
-        projection: Some(ScoreProjection {
-            value: Some(0.0),
-            ..projection
-        }),
-        ..s1_pose
-    };
-    assert!(validate_chunk(
-        &topologies,
-        &conformers,
-        &[task],
-        &[s1_zero_projection],
-        &[],
-        &[]
-    )
-    .is_err());
-
     for (profile, mode) in [
         ("unregistered", Direct),
-        ("ferrum-s0", Grid),
-        ("ferrum-s1", Grid),
+        ("unregistered", Grid),
         ("vina", ImportedAutoGrid),
         ("vinardo", ImportedAutoGrid),
     ] {
-        assert!(score_term_registry(profile, mode).is_err());
+        assert!(matches!(
+            score_term_registry(profile, mode),
+            Err(IdentityError::Invalid(
+                "unregistered score profile or evaluation mode"
+            ))
+        ));
         assert!(validate(profile, mode, &[]).is_err());
     }
 }

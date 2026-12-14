@@ -6,8 +6,6 @@ use crate::{
 use fd_core::EvalError;
 use fd_scoring::ad4::{Ad4AtomType, Ad4Profile, Ad4Site};
 use fd_scoring::ad4_pose::{Ad4DirectPoseEvaluator, Ad4LigandModel};
-use fd_scoring::ferrum::{FerrumAtom, IntraPair, IntraScale};
-use fd_scoring::ferrum_pose::FerrumPoseEvaluator;
 use fd_scoring::{MolecularSystem, ScoringProfileId, SearchBox, VinaPairScorer, XsSiteTemplate};
 
 #[derive(Clone, Debug)]
@@ -15,7 +13,6 @@ pub(super) enum Typing {
     Xs(ScoringProfileId, Vec<Option<XsAtomType>>),
     Ad4(Vec<Ad4Site>),
     Ad4TypesOnly(Vec<Ad4AtomType>),
-    FerrumS0(Vec<(usize, FerrumAtom)>),
 }
 
 pub(super) fn atomic_number(element: Element) -> u8 {
@@ -131,23 +128,6 @@ pub(super) fn type_graph(
                     .collect(),
             ))
         }
-        NativeProfile::FerrumS0 => Ok(Typing::FerrumS0(
-            graph
-                .atoms
-                .iter()
-                .enumerate()
-                .filter(|(_, atom)| atom.element != Element::H)
-                .map(|(i, atom)| {
-                    (
-                        i,
-                        FerrumAtom {
-                            atomic_number: atomic_number(atom.element),
-                            position: atom.position_angstrom,
-                        },
-                    )
-                })
-                .collect(),
-        )),
     }
 }
 
@@ -174,14 +154,6 @@ impl PreparedLigandSystem {
             _ => None,
         }
     }
-    /// `(prepared atom index, heavy site)` in prepared order.
-    pub fn ferrum_sites(&self) -> Option<&[(usize, FerrumAtom)]> {
-        match &self.typing {
-            Typing::FerrumS0(sites) => Some(sites),
-            _ => None,
-        }
-    }
-
     fn variable_distance(&self, a: usize, b: usize) -> bool {
         self.atoms[a].rigid_fragment != self.atoms[b].rigid_fragment
             && self.kinematics.joints().iter().any(|joint| {
@@ -274,31 +246,6 @@ impl PreparedLigandSystem {
         search_box: SearchBox,
     ) -> Result<Ad4DirectPoseEvaluator, EvalError> {
         Ad4DirectPoseEvaluator::new(self.ad4_model(profile, search_box)?, receptor)
-    }
-
-    pub fn ferrum_s0_evaluator(
-        &self,
-        receptor: &[FerrumAtom],
-    ) -> Result<FerrumPoseEvaluator, EvalError> {
-        let sites = self.ferrum_sites().ok_or(EvalError::InvalidInput(
-            "native ligand requires the FerrumScore S0 profile",
-        ))?;
-        let (heavy, ligand): (Vec<_>, Vec<_>) = sites.iter().copied().unzip();
-        let intra: Vec<_> = pairs(ligand.len())
-            .filter_map(|(a, b)| {
-                let (i, j) = (heavy[a], heavy[b]);
-                if !self.variable_distance(i, j) {
-                    return None;
-                }
-                let scale = match self.bonded_exclusions.get(&(i, j)) {
-                    Some(1 | 2) => return None,
-                    Some(3) => IntraScale::OneFour,
-                    _ => IntraScale::Nonbonded,
-                };
-                Some(IntraPair { a, b, scale })
-            })
-            .collect();
-        FerrumPoseEvaluator::new(receptor, &ligand, &heavy, &intra, self.kinematics.clone())
     }
 }
 

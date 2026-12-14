@@ -2,6 +2,8 @@
 
 Status: Draft implementation plan; no implementation or new test execution. Baseline: [209ee5d6](https://github.com/eightmm/FerrumDock/commit/209ee5d68b2d9070f3c08c3178e1e1556114f59d), inspected 2026-12-02. Scope: A01–A04. Dependencies: None; mandatory baseline gate for every implementation PR.
 
+> FerrumScore was retired on 2026-12-14, including S0, S1, S2, the solvent-aware profile and #40 calibration. Remaining references below are historical and assign no work.
+
 ## Baseline and problem
 
 Latest Rust reference job [46970603756](https://github.com/eightmm/FerrumDock/actions/runs/46970603756) at this SHA: formatting/lint succeeded, CPU numerical and CLI tests were cancelled, subsequent benchmark unit, release build and smoke checks skipped. Earlier [46930422190](https://github.com/eightmm/FerrumDock/actions/runs/46930422190) failed the CPU test step at cccda79d. Job metadata does not identify the failing test or prove why cancellation happened. Historical 330-pass/19-ignored results at e684a00 do not certify HEAD. Current ci.yml has 10-minute job timeout and ref-scoped cancel-in-progress.
@@ -29,14 +31,14 @@ All twelve *design* PRs branch independently from this pinned main and add one d
 | 04 search | fd-optim policies/ledger/RMSD; consumes 03, coordinate stereo metadata with 11; CLI changes after 03 |
 | 05 resident/heterogeneous | resident state + packed device execution; depends on 02 verified math, 03/04 contracts; staged before 06 |
 | 06 high-throughput runtime | driver events/copies/leases, scheduler, measured concurrency; establish driver boundary with 05, integrate after 05 stable |
-| 07 traditional scoring | upstream FD-003.04/FD-014.03 scorer semantics and AD4 CPU/device contract; 03 integration; coordinate device kernel changes with 02/05/08/09 |
+| 07 traditional scoring | upstream FD-003.04/FD-014.03 scorer semantics and AD4 CPU/device contract; 03 integration; coordinate device kernel changes with 02/05/08 |
 | 08 scoring acceleration | exact compute optimizations using existing scorer contracts; 02 baseline and 07 per-profile oracle; no altered physics |
-| 09 FerrumScore | independent custom CPU chemistry/features and terms; coordinate 11 feature export and 03 evaluator; GPU port after 02/05 and CPU validation |
+| 09 FerrumScore | retired 2026-12-14 |
 | 10 optimizer | FD-009 molecular scaling and conditional line search; 03/04 accounting, 02 math; energy-only implementation owner 08 |
 | 11 chemistry/research | chemistry and adapter, intake/cache/task journal, decoy/HPC API consumers; common runtime 03 and ledger 04; integrate after 06 where needed |
 | 12 validation/release | benchmark protocol, artifact collection, packaging; can design tests now; final gate depends on advertised capabilities only |
 
-Parallel-safe increments: CPU chemistry/feature fixtures (11), custom CPU terms (09), traditional CPU oracle (07), parity diagnostics (02), and benchmark harness (12) can proceed independently after baseline triage. Shared device/lib.rs, driver.rs, local_opt.rs, grid.rs, scoring dispatch, manifest schema and CLI entry points require serial ownership or agreed API changes, rebasing each consumer on the accepted upstream increment. Do not copy entire implementation branches or repeat closed #16–19. Those designs are already in main via 379a8005, with subsequent partial code in e18ac8ea/05580198 and fixes. 03 owns the common runtime interface, 04 owns work accounting, 11 owns chemistry metadata and task journal, 06 owns resource/event admission, 02 owns parity diagnostics, 07/09 own score semantics, 08 owns computation-only tuning, 12 owns release evidence. No claim that all these features are required for an initial narrower release.
+Parallel-safe increments: CPU chemistry/feature fixtures (11), traditional CPU oracle (07), parity diagnostics (02), and benchmark harness (12) can proceed independently after baseline triage. Shared device/lib.rs, driver.rs, local_opt.rs, grid.rs, scoring dispatch, manifest schema and CLI entry points require serial ownership or agreed API changes, rebasing each consumer on the accepted upstream increment. Do not copy entire implementation branches or repeat closed #16–19. Those designs are already in main via 379a8005, with subsequent partial code in e18ac8ea/05580198 and fixes. 03 owns the common runtime interface, 04 owns work accounting, 11 owns chemistry metadata and task journal, 06 owns resource/event admission, 02 owns parity diagnostics, 07 owns score semantics, 08 owns computation-only tuning, 12 owns release evidence. No claim that all these features are required for an initial narrower release.
 
 ## Draft PR directory (all independent)
 
@@ -94,12 +96,9 @@ not separate competing execution roadmaps.
 matrix export, parameter fitting, hard-negative mining or affinity training
 (CAL-01..08 in #40) now.** Keep #40 for later explicit owner activation.
 Use already available prepared fixtures and synthetic inputs for correctness,
-profiling, small controlled search/quality comparisons and EFF component
-oracle tests. This is not a restriction on ordinary chemistry preparation
+profiling and small controlled search/quality comparisons. This is not a restriction on ordinary chemistry preparation
 needed for a supported classical workload. No new neural inference or ML
-dependencies. Keep fixed, versioned EFF-Dock-derived Physical parameters for
-the FerrumScore lane (#28/#39); changes to runtime computation should not
-silently change its functional form or the reference scoring profiles.
+dependencies.
 
 ### New baseline: reuse, do not rebuild
 
@@ -117,7 +116,7 @@ silently change its functional form or the reference scoring profiles.
   at dock_real_pdb.rs:1314 also fails in #39. Diagnose the fixed-seed
   trajectory/fixture assumption before changing tests. #39 contains a
   proposed CPU direct S0 and partial S1 reference, not a supported
-  CUDA/docking profile. Preserve its experimental isolation.
+  CUDA/docking profile.
 - CR-08 still gates Rust as the default GPU implementation. No new C++
   optimization fork and no cuTile project: cuda-oxide remains the Rust-first
   direction, with validated C++/PTX retained for differential comparison
@@ -132,7 +131,6 @@ silently change its functional form or the reference scoring profiles.
 | P0-2 GPU kernel compute | #21, #27, #33, #29 | Profile existing Rust thread/warp kernels on small, medium and high-DOF fixtures; measure grid build, pair and coordinate/projected gradient, line-search trials, optimizer updates. Reuse cell bins and precomputed pair coefficients; exact sparse cutoffs, coalesced layouts, fragment-tree forward kinematics and postorder torque accumulation, energy-only trial fast path only when it evaluates the identical scalar. Select warp/thread/block mapping from measurements; block is conditional, not an assumed existing variant. |
 | P0-3 GPU resident/throughput | #24, #25, #34 | Validate the new multi-stream path as a baseline; add actual same-grid heterogeneous device ABI/launch using existing checked spans, per-chain scratch and caps. Extend to resident MC with independent RNG, bounded chunks, candidate archives and safe leases. Compare sequential, homogeneous, multi-stream and mixed-layout paths; retain whichever wins for each workload. Multi-grid mixing only after same-grid correctness and demonstrated need. |
 | P0-4 search and local solver | #23, #29, #32, #34, #36, #38 | First make MC + BFGS/L-BFGS work/termination comparable. Test L-BFGS histories, geometry-aware scaling, safeguarded Armijo/energy-only trials, exact gradient projection; preserve distinct current/best and candidates rejected by MC when required by archive policy. Test deterministic initial sampling, DOF-aware and staged budgets under fixed total work/time. Finalize with validity, direct refine and symmetry-aware rerank/cluster. Use host MC/CSA/LGA library comparisons only after baseline; port a winning strategy to GPU conditionally. |
-| P1 fixed-parameter custom SF | #28, #39, #22, #27 | Complete chosen EFF-inspired terms and validated chemistry features/gradient projection in CPU FP64; integrate direct scorer and local solve using common executor, then device implementation. No fitted parameters. Add radial/channel grids only for exactly factorizable terms; direct sparse directional/group/saturated terms and their actual derivatives. Keep Vina/Vinardo/AD4 independent. |
 | P1 scaling/runtime | #25, #30, #35 | Reuse pinned pools, event-owned buffers and workspace, measure free VRAM and hard credit limits, actual overlap, dynamic GPU affinity scheduling and task recovery. Bound CPU threads across workers and use existing exact CPU oracle; no duplicate scheduler. Verify physical 1/2/4 GPU scaling only on assigned hardware. |
 | Continuous evidence | #31 | Tiny reproducible workload and profile captures alongside every hot-path change; independent quality/time checks on fixed existing fixtures. No bulk dataset preparation or weight fitting. |
 
@@ -140,9 +138,7 @@ P0-0/P0-1 unblock the shared integration surfaces. CPU-only reference,
 instrumentation, and isolated math work may proceed concurrently without
 touching the same device/kernel files. P0-2/3/4 are iterative: choose measured
 bottlenecks and scientific quality limits, not a blanket order that stalls
-all useful work. #28/#39 reference work can proceed independently with fixed
-parameters; prioritize only features necessary to evaluate the chosen score
-correctly, not the later CAL pipeline.
+all useful work.
 
 ### Specific safety gate for the new driver path
 
@@ -208,7 +204,7 @@ The following is the owner-directed execution order for fixed-parameter classica
 | 06 | #23, #32, #34, #36, #38 | Shared MC first, bounded CSA/LGA experiments, ensemble preparation, archive/cluster, finalization, initialization and staged effort. Distinct seeds, exact work and quality. |
 | 07 | #24 | Existing homogeneous and multi-stream distinct-ligand resident MC first; true ragged mixed-layout single launch only after #21/#22/#23/#25 safety and archive contract. |
 | 08 | #25 scaling | Measured memory admission, reusable workspace/pinned staging, bounded transfer overlap, cache affinity and authorized multi-device scaling. |
-| 09 | #26, #28, #39 | Independent traditional profile correctness and fixed EFF-derived FerrumScore integration/port, not parameter fitting. CPU reference and feature contract may proceed earlier. |
+| 09 | #26 | Independent traditional profile correctness. |
 | 10 | #30 | Ordinary native preparation, bounded streaming and cache/recovery/research API integration; reuse existing modules, no bulk training data work. |
 | 11 / continuous | #31 | Collect exact-version evidence throughout; paired fixed effort then quality/time, validity, all failures, supported release gates. Existing small prepared/synthetic fixtures only. |
 | Conditional | #37 | Explicit pocket/restraint extension after common runtime and score/pose contracts; not a critical-path optimization requirement. |
@@ -234,18 +230,15 @@ code increment rather than reproducing work already merged.
 
 | Existing PR | Contract added and implementation boundary |
 | --- | --- |
-| [#28 WS09](https://github.com/eightmm/FerrumDock/pull/28) | Canonical solvent-aware profile: consistent direct electrostatics, bound-minus-unbound polar/nonpolar solvation, fixed-reference aqueous ligand strain, correction/double-counting rules, fixed water/ion states, full derivatives and CPU-before-device gates. |
+| [#28 WS09](https://github.com/eightmm/FerrumDock/pull/28) | Retired 2026-12-14. |
 | [#30 WS11](https://github.com/eightmm/FerrumDock/pull/30) | Same graph with explicit polymer links/termini, base/phosphate/H/charge features, compatible solvent parameter coverage, source maps and versioned schema/cache identity. Current raw protein helper is not NA preparation. |
 | [#22 WS03](https://github.com/eightmm/FerrumDock/pull/22) | Composition/profile/environment/reference capability and component ledger, isolated receptor constants versus pose-dependent solvent scratch, preflight and per-operation/backend support. |
 | [#31 WS12](https://github.com/eightmm/FerrumDock/pull/31) | Small chemistry/Born/thermodynamic/gradient/reference fixtures; independent numerical parity separate from biological/model evidence. |
-| [#39 reference implementation](https://github.com/eightmm/FerrumDock/pull/39) | Preserve the current S0/partial S1 increment. Its screened formal-charge term is not solvation; a later solvent implementation needs its own version and the #28/#30 gates. |
+| [#39 reference implementation](https://github.com/eightmm/FerrumDock/pull/39) | Retired 2026-12-14. |
 
 Use existing/synthetic fixtures and fixed documented parameters when these
 increments become eligible. First agree preparation/parameter and reference
-contracts; then a narrow CPU solvent oracle, explicit score-only integration,
-validated minimization/search and finally exact or separately declared
-accelerated/device paths. This sequence fits the existing #28/#39 reference
-lane and shared #22/#30/#31 ownership; it does not require completing the
+contracts. This does not require completing the
 extension before current kernel/search improvements or a narrower release.
 
 Retained waters/site ions have fixed membership in the first prospective
@@ -278,16 +271,16 @@ neural inference. #40 and bulk data/fitting remain explicitly deferred.
 | --- | --- | --- |
 | 0 | #45 + #20 | Retire external score subprocess, CI green; reconcile old already-landed diffs and stale docs with current main. |
 | 1 | #46 WS21 + #22, #23, #25, #36 | Shared typed capability and actual work ledger; native CUDA fixed-pose direct/grid evaluation, independent minimize, GPU finalization and typed API, no hidden CPU scoring. |
-| 2A | #48 WS23 + #28/#39/#30 | Fixed-parameter FerrumScore S0 pose/gradient reference then CUDA; complete directional S1/S2, compatible feature/chemistry preparation, torsion and supported water/ion states. |
+| 2A | #48 WS23 | Retired 2026-12-14. |
 | 2B | #47 WS22 + #26 | AD4 CPU map/objective contract, typed AD4 GPU direct/map value+gradient, score/minimize/dock/screen; native grid generation after map-reference parity. |
 | 3 | #49 WS24 + #23/#24/#25/#29/#34/#38 | Exact interrupted-work ledger, explicit starts, native resident CSA first then LGA and MC coverage, actual ragged screening and bounded resource/lease validation. |
-| 4 | #46/#48/#49 + #30/#44 | Native direct final refinement, reusable API, ensemble search/batching and common-reference ranking; solvent-aware fixed-parameter CPU/GPU profile and rigid protein/RNA/DNA/mixed receptor capability. |
+| 4 | #46/#49 + #30/#44 | Native direct final refinement, reusable API, ensemble search/batching and common-reference ranking; rigid protein/RNA/DNA/mixed receptor capability. |
 | Continuous | #21/#27/#31/#33/#35/#36 | Independent FP64 and Rust PTX term/gradient/trajectory tests; profile-specific capability gates, real single/multi-GPU evidence, representative quality/time and validity, default selection. |
 
 Reference/chemistry and isolated device math may proceed concurrently;
 serialize shared ABI, evaluator, runtime and CLI edits. Use the already
 implemented MC/LGA/CSA CLI, ragged BFGS library, O18 ensemble, prepared CPU
-evaluators, S0/S1 reference and #43 evidence. Do not count open draft PRs
+evaluators and #43 evidence. Do not count open draft PRs
 as unimplemented if equivalent code landed by other commits. GPU computing
 means score/gradient/local minimization and the admitted search path use
 CUDA with explicit backend identity; it does not require file I/O,

@@ -822,9 +822,9 @@ fn pocket_modes_reject_search_evaluation_budget_before_inputs() {
         }
     }
 
-    // Fixed-parameter scorers keep their own option handling and refuse
-    // `--pocket auto` before opening the missing inputs.
-    for scoring in ["ad4", "ferrum-s0"] {
+    // AD4 keeps its own option handling and refuses `--pocket auto` before
+    // opening the missing inputs.
+    for scoring in ["ad4"] {
         for budget in [false, true] {
             let stderr = invoke(&auto, &["--scoring", scoring], budget, &fresh);
             let expected = if budget { single } else { "'--pocket'" };

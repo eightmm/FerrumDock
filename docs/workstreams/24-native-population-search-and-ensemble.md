@@ -360,8 +360,8 @@ The existing 25 draft PRs may contain already-landed increments:
 reconcile actual files and tests rather than merge stale plans wholesale.
 
 Order G01 -> G02 -> G03 -> G04 -> G05 -> G06, while independent
-profile/CPU oracle tests proceed. Coordinate device ABI with WS21/AD4/
-FerrumScore; shared native scorer kernels must support declared profiles
+profile/CPU oracle tests proceed. Coordinate device ABI with WS21/AD4;
+shared native scorer kernels must support declared profiles
 without separate search algorithm copies. The evidence above covers
 resident prepared pairs. G05 and G06 retain the heterogeneous search,
 ensemble and scaling qualification gates.
