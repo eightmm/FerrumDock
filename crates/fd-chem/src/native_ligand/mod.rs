@@ -18,7 +18,7 @@ use crate::gateway::{
     PreparationPolicy, ProtonationPolicy, SdfError, SdfRecord, SdfVersion, StateError,
     ValidatedChemicalState,
 };
-use crate::stereo::{StereoError, StereoMetadata};
+use crate::stereo::{ChiralParity, StereoError, StereoMetadata};
 use crate::{Bond, Element, HydrogenPolicy, TypingError};
 use fd_core::{EvalError, MolecularKinematics, Vec3};
 use std::fmt;
@@ -29,6 +29,130 @@ pub const MAX_SOURCE_BONDS: usize = 512;
 pub const GRAPH_POLICY: &str = "native-sdf-graph-v1";
 pub const HYDROGEN_GEOMETRY: &str = "native-local-h-v1";
 pub const TORSION_POLICY: &str = "native-acyclic-heavy-rotors-v1";
+/// Default: tetrahedral parity requires the CTfile chiral flag.
+pub const STEREO_POLICY_STRICT: &str = "native-stereo-chiral-flag-v1";
+/// Opt-in: see [`NativeStereoPolicy::ObservedV2000CarbonParity3d`].
+pub const STEREO_POLICY_OBSERVED_CARBON: &str = "native-stereo-v2000-observed-carbon-parity-3d-v1";
+/// Explicit phosphorus option of [`prepare_sdf_ligand_with_observed_phosphorus`].
+pub const STEREO_POLICY_OBSERVED_PHOSPHORUS: &str =
+    "native-stereo-v2000-observed-neutral-oxo-pv-parity-3d-v1";
+/// The same option composed with [`NativeStereoPolicy::ObservedV2000CarbonParity3d`].
+pub const STEREO_POLICY_OBSERVED_CARBON_AND_PHOSPHORUS: &str =
+    "native-stereo-v2000-observed-carbon-and-neutral-oxo-pv-parity-3d-v1";
+/// Coordinate frame of every parity comparison: the source atom-block rows,
+/// unmodified, in angstroms, never re-embedded. A center with one implicit H
+/// (three source neighbors plus one locally derived H) is evaluated on the
+/// source heavy-atom rows plus that derived H position; the parity sign comes
+/// from the source rows alone.
+pub const STEREO_COORDINATES: &str = "source-atom-block-3d-angstrom-v1";
+
+/// How explicit atom parity is reconciled with the CTfile chiral flag.
+///
+/// Selected separately from [`NativeLigandOptions`] so existing options values,
+/// struct literals and option-derived identities keep their strict meaning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NativeStereoPolicy {
+    /// Parity is admitted only under a set chiral flag (the historical rule).
+    #[default]
+    Strict,
+    /// V2000 only. With the chiral flag clear, an ordinary neutral carbon
+    /// center whose explicit atom parity is 1 or 2 is admitted when the source
+    /// coordinates independently reproduce that parity and are robustly
+    /// tetrahedral (all four neighbor directions enclose the center, each
+    /// sub-volume at least [`OBSERVED_PARITY_MIN_SUBVOLUME`]). This reads the
+    /// parity as observed from the 3D atom block, not as an absolute
+    /// declaration; every other center, annotation and dialect stays strict.
+    ObservedV2000CarbonParity3d,
+}
+
+impl NativeStereoPolicy {
+    pub const fn identifier(self) -> &'static str {
+        match self {
+            Self::Strict => STEREO_POLICY_STRICT,
+            Self::ObservedV2000CarbonParity3d => STEREO_POLICY_OBSERVED_CARBON,
+        }
+    }
+}
+
+/// Minimum |det| of every three unit neighbor directions (ideal tetrahedron
+/// 0.770; a planar or collapsed center is 0).
+pub const OBSERVED_PARITY_MIN_SUBVOLUME: f64 = 0.25;
+
+/// Receipt for one neutral all-oxygen P(V) tetrahedral center admitted only
+/// through observed 3D V2000 parity (chiral flag clear). Source IDs are 1-based
+/// atom-block rows; `prepared_*` are verified indices into
+/// [`PreparedLigandSystem::atoms`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObservedPhosphorusCenter {
+    pub center: AtomId,
+    /// Four oxygen neighbors in ascending source order (reference frame of `parity`).
+    pub ordered_neighbors: [AtomId; 4],
+    pub terminal_oxo: AtomId,
+    /// Terminal `P-OH` oxygen and its observed source hydrogen.
+    pub hydroxyl_oxygen: AtomId,
+    pub hydroxyl_hydrogen: AtomId,
+    /// Singly bonded bridging oxygens (`P-O-C` or `P-O-P`) in ascending source order.
+    pub bridging_oxygens: [AtomId; 2],
+    /// Raw V2000 atom-block stereo parity (`1` or `2`).
+    pub source_parity: u8,
+    /// Validated 3D handedness in the `ordered_neighbors` frame.
+    pub parity: ChiralParity,
+    pub prepared_center: usize,
+    /// Prepared indices parallel to `ordered_neighbors`.
+    pub prepared_ordered_neighbors: [usize; 4],
+}
+
+/// Result of [`prepare_sdf_ligand_with_observed_phosphorus`]. The wrapped
+/// preparation is what the ordinary entry points produce, except that its
+/// source `stereo()` also carries the admitted phosphorus centers and it
+/// records the phosphorus option itself (see
+/// [`NativeLigandPreparation::phosphorus_policy_identifier`]), so the receipt
+/// survives [`Self::preparation`] and [`Self::into_preparation`].
+#[derive(Clone, Debug)]
+pub struct NativePhosphorusPreparation {
+    preparation: NativeLigandPreparation,
+}
+
+impl NativePhosphorusPreparation {
+    pub fn preparation(&self) -> &NativeLigandPreparation {
+        &self.preparation
+    }
+    pub fn into_preparation(self) -> NativeLigandPreparation {
+        self.preparation
+    }
+    /// Identifier of the phosphorus option (and any composed carbon option).
+    pub fn policy_identifier(&self) -> &'static str {
+        self.phosphorus().policy_identifier
+    }
+    pub fn observed_phosphorus_centers(&self) -> &[ObservedPhosphorusCenter] {
+        &self.phosphorus().centers
+    }
+    fn phosphorus(&self) -> &PhosphorusProvenance {
+        self.preparation
+            .observed_phosphorus
+            .as_ref()
+            .expect("constructed only with the phosphorus option")
+    }
+}
+
+/// The phosphorus option's identifier and its full receipt, recorded only when
+/// the option was requested.
+#[derive(Clone, Debug)]
+struct PhosphorusProvenance {
+    policy_identifier: &'static str,
+    centers: Vec<ObservedPhosphorusCenter>,
+}
+
+/// Resolved stereo policy and what it actually relied on. Strict records stay
+/// distinguishable from opt-in ones even when no center needed the relaxation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StereoProvenance {
+    pub policy: NativeStereoPolicy,
+    pub policy_identifier: &'static str,
+    pub coordinates: &'static str,
+    /// Centers admitted only through observed parity (chiral flag clear).
+    pub observed_parity_centers: Vec<NativeAtomId>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeProfile {
@@ -138,6 +262,8 @@ pub struct NativeLigandPreparation {
     state: ChemicalState,
     perception: Vec<SourceBondPerception>,
     stereo: StereoMetadata,
+    stereo_provenance: StereoProvenance,
+    observed_phosphorus: Option<PhosphorusProvenance>,
     stereo_atom_ids: Vec<NativeAtomId>,
     hydrogens: Vec<HydrogenProvenance>,
     charges: ChargeProvenance,
@@ -161,6 +287,26 @@ impl NativeLigandPreparation {
     /// Indices refer to `stereo_atom_ids`, before nonpolar H merging.
     pub fn stereo(&self) -> &StereoMetadata {
         &self.stereo
+    }
+    /// Carbon policy only; independent of the phosphorus option below.
+    pub fn stereo_provenance(&self) -> &StereoProvenance {
+        &self.stereo_provenance
+    }
+    /// `None` when prepared without the phosphorus option (every ordinary
+    /// entry point); otherwise [`STEREO_POLICY_OBSERVED_PHOSPHORUS`] or
+    /// [`STEREO_POLICY_OBSERVED_CARBON_AND_PHOSPHORUS`], even when no
+    /// phosphorus center was admitted.
+    pub fn phosphorus_policy_identifier(&self) -> Option<&'static str> {
+        self.observed_phosphorus
+            .as_ref()
+            .map(|receipt| receipt.policy_identifier)
+    }
+    /// `None` when prepared without the phosphorus option; `Some(&[])` when it
+    /// was requested and admitted no center.
+    pub fn observed_phosphorus_centers(&self) -> Option<&[ObservedPhosphorusCenter]> {
+        self.observed_phosphorus
+            .as_ref()
+            .map(|receipt| receipt.centers.as_slice())
     }
     pub fn stereo_atom_ids(&self) -> &[NativeAtomId] {
         &self.stereo_atom_ids
@@ -280,6 +426,45 @@ pub fn prepare_sdf_ligand(
     version: SdfVersion,
     options: NativeLigandOptions,
 ) -> Result<NativeLigandPreparation, NativeLigandError> {
+    prepare_sdf_ligand_with_stereo_policy(bytes, version, options, NativeStereoPolicy::Strict)
+}
+
+/// As [`prepare_sdf_ligand`], with an explicit stereo policy. `Strict` is
+/// identical to the default entry point.
+pub fn prepare_sdf_ligand_with_stereo_policy(
+    bytes: &[u8],
+    version: SdfVersion,
+    options: NativeLigandOptions,
+    stereo_policy: NativeStereoPolicy,
+) -> Result<NativeLigandPreparation, NativeLigandError> {
+    prepare_inner(bytes, version, options, stereo_policy, false)
+}
+
+/// Opt-in admission of neutral nonisotopic P(V) centers bonded to four neutral
+/// nonisotopic oxygens (one terminal `P=O`, one explicit source `P-OH`, two
+/// distinct singly bonded bridging oxygens `P-O-C`/`P-O-P`) whose explicit
+/// atom parity (1 or 2) is reproduced by robustly tetrahedral source geometry
+/// with the chiral flag clear. V2000, Vina/Vinardo and
+/// [`HydrogenAddition::ExplicitOnly`] only; every other phosphorus stereocenter
+/// stays rejected. `carbon_policy` is applied independently, exactly as in
+/// [`prepare_sdf_ligand_with_stereo_policy`].
+pub fn prepare_sdf_ligand_with_observed_phosphorus(
+    bytes: &[u8],
+    version: SdfVersion,
+    options: NativeLigandOptions,
+    carbon_policy: NativeStereoPolicy,
+) -> Result<NativePhosphorusPreparation, NativeLigandError> {
+    let preparation = prepare_inner(bytes, version, options, carbon_policy, true)?;
+    Ok(NativePhosphorusPreparation { preparation })
+}
+
+fn prepare_inner(
+    bytes: &[u8],
+    version: SdfVersion,
+    options: NativeLigandOptions,
+    stereo_policy: NativeStereoPolicy,
+    observed_phosphorus: bool,
+) -> Result<NativeLigandPreparation, NativeLigandError> {
     if bytes.len() > MAX_SDF_BYTES {
         return Err(NativeLigandError::Limit("native SDF byte limit exceeded"));
     }
@@ -294,8 +479,15 @@ pub fn prepare_sdf_ligand(
             graph,
             perception,
             stereo,
+            observed_parity_centers,
+            observed_phosphorus: phosphorus_centers,
         },
-    ) = ValidatedChemicalState::from_preparation_document(&document, options.hydrogen_addition)?;
+    ) = ValidatedChemicalState::from_preparation_document(
+        &document,
+        options.hydrogen_addition,
+        stereo_policy,
+        observed_phosphorus.then_some(options.profile),
+    )?;
     let source = document.records.remove(0);
     let mut policy = PreparationPolicy::unspecified(PreparationMode::Strict, GRAPH_POLICY);
     policy.coordinates = CoordinatePolicy::Require3d;
@@ -304,17 +496,41 @@ pub fn prepare_sdf_ligand(
     policy.components = ComponentPolicy::RequireSingle;
     let state = apply_preparation_policy(admitted.as_state(), &policy)
         .map_err(NativeLigandError::Policy)?;
-    let stereo_atom_ids = graph.atoms.iter().map(|atom| atom.id).collect();
+    let stereo_atom_ids: Vec<_> = graph.atoms.iter().map(|atom| atom.id).collect();
+    let stereo_provenance = StereoProvenance {
+        policy: stereo_policy,
+        policy_identifier: stereo_policy.identifier(),
+        coordinates: STEREO_COORDINATES,
+        observed_parity_centers: observed_parity_centers
+            .into_iter()
+            .map(|i| stereo_atom_ids[i])
+            .collect(),
+    };
     let NativeConformerPreparation {
         charges,
         hydrogens,
         prepared,
     } = prepare_conformer(graph, &perception, options.profile)?;
-    Ok(NativeLigandPreparation {
+    let phosphorus_centers = phosphorus_centers
+        .into_iter()
+        .map(|c| map_phosphorus_center(c, &prepared))
+        .collect::<Result<Vec<_>, _>>()?;
+    // Presence follows the request, not the center count: zero is a receipt.
+    let observed_phosphorus = observed_phosphorus.then(|| PhosphorusProvenance {
+        policy_identifier: if stereo_policy == NativeStereoPolicy::ObservedV2000CarbonParity3d {
+            STEREO_POLICY_OBSERVED_CARBON_AND_PHOSPHORUS
+        } else {
+            STEREO_POLICY_OBSERVED_PHOSPHORUS
+        },
+        centers: phosphorus_centers,
+    });
+    let preparation = NativeLigandPreparation {
         source,
         state,
         perception,
         stereo,
+        stereo_provenance,
+        observed_phosphorus,
         stereo_atom_ids,
         hydrogens,
         charges,
@@ -322,6 +538,42 @@ pub fn prepare_sdf_ligand(
         options,
         hydrogen_geometry_policy: HYDROGEN_GEOMETRY,
         torsion_policy: TORSION_POLICY,
+    };
+    Ok(preparation)
+}
+
+/// Resolve source-indexed phosphorus/oxygen IDs to prepared atoms and verify
+/// element, retained identity and the P-O bond in the prepared graph.
+fn map_phosphorus_center(
+    center: stereochemistry::ObservedPhosphorus,
+    prepared: &PreparedLigandSystem,
+) -> Result<ObservedPhosphorusCenter, NativeLigandError> {
+    const BROKEN: NativeLigandError =
+        NativeLigandError::Limit("observed phosphorus atoms are missing from the prepared ligand");
+    let find = |id: AtomId, element: Element| {
+        prepared
+            .atoms()
+            .iter()
+            .position(|a| a.id == NativeAtomId::Source(id) && a.element == element)
+            .ok_or(BROKEN)
+    };
+    let prepared_center = find(center.receipt.center, Element::P)?;
+    let mut mapped = [0usize; 4];
+    for (slot, id) in center.receipt.ordered_neighbors.iter().enumerate() {
+        let o = find(*id, Element::O)?;
+        let bonded = prepared.bonds().iter().any(|b| {
+            (b.atom_a == prepared_center && b.atom_b == o)
+                || (b.atom_a == o && b.atom_b == prepared_center)
+        });
+        if !bonded {
+            return Err(BROKEN);
+        }
+        mapped[slot] = o;
+    }
+    Ok(ObservedPhosphorusCenter {
+        prepared_center,
+        prepared_ordered_neighbors: mapped,
+        ..center.receipt
     })
 }
 
@@ -329,6 +581,9 @@ pub(crate) struct AdmittedGeometry {
     graph: graph::Graph,
     perception: Vec<SourceBondPerception>,
     stereo: StereoMetadata,
+    /// Graph indices of centers admitted only by observed parity.
+    observed_parity_centers: Vec<usize>,
+    observed_phosphorus: Vec<stereochemistry::ObservedPhosphorus>,
 }
 
 pub(crate) fn admit_geometry(
@@ -337,16 +592,23 @@ pub(crate) fn admit_geometry(
     version: SdfVersion,
     addition: HydrogenAddition,
     ring: &[bool],
+    stereo_policy: NativeStereoPolicy,
+    observed_phosphorus: Option<NativeProfile>,
 ) -> Result<AdmittedGeometry, NativeLigandError> {
     let (topology, perception) = graph::Graph::from_state(state, addition, Some(ring))?;
     let positions: Vec<_> = record.atoms.iter().map(|atom| atom.position).collect();
     let mut graph = topology.with_positions(&positions)?;
     hydrogens::complete(&mut graph, None)?;
-    let stereo = stereochemistry::validate(&graph, record, version)?;
+    let phosphorus = observed_phosphorus
+        .map(|profile| stereochemistry::PhosphorusAdmission { profile, addition });
+    let (stereo, observed_parity_centers, observed_phosphorus) =
+        stereochemistry::validate(&graph, record, version, stereo_policy, phosphorus)?;
     Ok(AdmittedGeometry {
         graph,
         perception,
         stereo,
+        observed_parity_centers,
+        observed_phosphorus,
     })
 }
 

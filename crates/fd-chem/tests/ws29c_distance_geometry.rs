@@ -2059,3 +2059,116 @@ fn prepared_member_typed_adapter_rejects_relabeled_merged_and_retained_hydrogen_
         Err(Error::Chemistry(ref msg)) if msg.contains("explicit-H topology")
     ));
 }
+
+#[test]
+fn prepared_member_typed_adapter_rejects_foreign_isotope_and_inconsistent_charge_receipts() {
+    use fd_chem::native_ligand::{NativeProfile, PartialChargeModel};
+
+    // A receipt prepared from the other heavy-isotope declaration, at bit-identical
+    // explicit-H coordinates, must not adapt under the retained graph identity.
+    let plain = parse_smiles("CCO").unwrap();
+    let labeled = parse_smiles("[13CH3]CO").unwrap();
+    assert_ne!(
+        plain.chemical_graph_id().unwrap(),
+        labeled.chemical_graph_id().unwrap()
+    );
+    let plain_ens = embed(&plain, EmbedOptions::default()).unwrap();
+    let mut labeled_ens = embed(&labeled, EmbedOptions::default()).unwrap();
+    labeled_ens.conformers[0].coordinates = plain_ens.conformers[0].coordinates.clone();
+    let plain_prepared = plain_ens.prepare(&plain, NativeProfile::Vina).unwrap();
+    let labeled_prepared = labeled_ens.prepare(&labeled, NativeProfile::Vina).unwrap();
+    let plain_member = &plain_prepared.members[0];
+    let labeled_member = &labeled_prepared.members[0];
+    assert_eq!(
+        plain_member
+            .coordinates
+            .iter()
+            .copied()
+            .map(vec3_bits)
+            .collect::<Vec<_>>(),
+        labeled_member
+            .coordinates
+            .iter()
+            .copied()
+            .map(vec3_bits)
+            .collect::<Vec<_>>()
+    );
+    let plain_adapted = plain_member.prepared_molecule(&plain).unwrap();
+    assert_eq!(
+        plain_adapted,
+        plain_ens.conformers[0]
+            .prepared_molecule(&plain, NativeProfile::Vina)
+            .unwrap()
+    );
+    assert_eq!(
+        plain_member.clone().prepared_molecule(&plain).unwrap(),
+        plain_adapted
+    );
+    assert!(labeled_member.prepared_molecule(&labeled).is_ok());
+    for (member, graph, foreign) in [
+        (plain_member, &plain, labeled_member),
+        (labeled_member, &labeled, plain_member),
+    ] {
+        let mut swapped = member.clone();
+        swapped.preparation = foreign.preparation.clone();
+        assert!(matches!(
+            swapped.prepared_molecule(graph),
+            Err(Error::Chemistry(_))
+        ));
+    }
+
+    // Multi-letter elements, S and a nonzero formal charge keep adapting bit-for-bit.
+    for text in ["ClCCS", "CC[NH3+]"] {
+        let graph = parse_smiles(text).unwrap();
+        let ensemble = embed(&graph, EmbedOptions::default()).unwrap();
+        let prepared = ensemble.prepare(&graph, NativeProfile::Vina).unwrap();
+        assert_eq!(
+            prepared.members[0].prepared_molecule(&graph).unwrap(),
+            ensemble.conformers[0]
+                .prepared_molecule(&graph, NativeProfile::Vina)
+                .unwrap(),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        parse_smiles("CC[NH3+]")
+            .ok()
+            .and_then(|g| embed_and_prepare(&g, EmbedOptions::default(), NativeProfile::Vina).ok())
+            .map(|e| e.members[0].preparation.charges.formal_total_e),
+        Some(1)
+    );
+
+    // Charge receipt scalars and the explicit-H unmerged order are bound to the
+    // retained preparation and graph; values stay untouched where not mutated.
+    type Mutation = fn(&mut PreparedMember);
+    let mutations: [(&str, Mutation); 6] = [
+        ("model", |m| {
+            m.preparation.charges.model = match m.preparation.charges.model {
+                PartialChargeModel::RdkitGasteiger12V1 => PartialChargeModel::ApproximateSigmaV1,
+                PartialChargeModel::ApproximateSigmaV1 => PartialChargeModel::RdkitGasteiger12V1,
+            }
+        }),
+        ("partial_total_e NaN", |m| {
+            m.preparation.charges.partial_total_e = f64::NAN
+        }),
+        ("partial_total_e shifted", |m| {
+            let q = &mut m.preparation.charges.partial_total_e;
+            *q = f64::from_bits(q.to_bits() + 1);
+        }),
+        ("formal_total_e", |m| {
+            m.preparation.charges.formal_total_e += 1
+        }),
+        ("iterations", |m| m.preparation.charges.iterations += 1),
+        ("unmerged order", |m| {
+            m.preparation.charges.unmerged_charges_e.reverse()
+        }),
+    ];
+    for (case, mutate) in mutations {
+        let mut tampered = plain_member.clone();
+        mutate(&mut tampered);
+        assert!(
+            matches!(tampered.prepared_molecule(&plain), Err(Error::Chemistry(_))),
+            "{case} receipt mutation must fail closed"
+        );
+    }
+}

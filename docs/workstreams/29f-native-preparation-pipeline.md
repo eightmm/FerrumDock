@@ -116,7 +116,11 @@ intermediate PDBQT records or computing an artificial PDBQT digest.
 and `PreparedMember::prepared_molecule(graph)` run or verify `Conformer::prepare`
 (source and chemical-graph identities, atom count, distance, planarity and
 stereo validation, plus preparation-coordinate and explicit-H retained/merged
-hydrogen parent and identity agreement on `PreparedMember`)
+hydrogen parent and identity agreement on `PreparedMember`; there, retained
+atoms must also carry the graph atom's element, isotope and formal charge, and
+the `ChargeProvenance` receipt must keep the model and iteration count recorded
+by `Ensemble::prepare`, the graph formal total, the bitwise retained
+partial-charge sum and explicit-H `unmerged_charges_e` order)
 and reuse the I2a adapter core (`native_ligand::prepared::adapt_parts`, shared
 with `adapt_vina_ligand`) to return an `EmbeddedPreparedMember` directly, with
 no PDBQT and no extra chemistry or embedder. It holds the
@@ -129,9 +133,17 @@ and `source_state_id()`, so a store need not re-prepare or lose those histories.
   profiles, SDF-sourced graphs, a source state whose digest or atom origin
   disagrees with the SMILES text, foreign graph/conformer pairs (including
   distinct SMILES declarations with the same `chemical_graph_id()`), coordinates
-  violating bounds or stereo, and desynchronized `PreparedMember` coordinates
-  or retained/merged hydrogen provenance fail closed with `Error::Input`,
-  `Error::Geometry` or `Error::Chemistry`.
+  violating bounds or stereo, and desynchronized `PreparedMember` coordinates,
+  retained/merged hydrogen provenance, retained atoms whose element, isotope
+  or formal charge differs from the graph (for example a preparation of the
+  other heavy isotope of `CCO`/`[13CH3]CO` at identical coordinates) or an
+  inconsistent charge receipt fail closed with `Error::Input`,
+  `Error::Geometry` or `Error::Chemistry`. These are unkeyed in-memory
+  software-consistency checks against the graph and the model/iteration
+  receipt recorded at `Ensemble::prepare`; they are not tamper resistance or
+  scientific validation. Prepared bonds, perception and typing are not
+  compared with the graph, and per-atom unmerged charge values are still
+  checked only through the existing I2a accounting.
 - `provenance.input_sha256` is the raw SMILES text digest (not a `.smi`
   source-row digest), `molecule_id` (`source_state_id()`) the source state ID,
   `chemical_graph_id()` the coordinate-independent `fd-native-chemical-graph-v1`
@@ -209,3 +221,43 @@ device failure and recovery preserve every task row and actual effort.
 Multi-receptor reuse and ensemble matched IDs, source-independent
 Parquet export, no duplicate pairs or oversubscription; measure actual
 RSS, throughput and GPU wait. G owns promotion, actual GPU benchmark.
+
+Typed standard-protein receptor (`prepare_pdb_receptor_typed`, Vina PDB only, no
+PDBQT text) is specified in
+[29d D06](29d-native-receptor-preparation.md#d06-typed-receptor-lane-i2-no-pdbqt-text);
+the I2 CLI consumes it together with the typed ligand and I1 identity work.
+
+Fixed standalone sulfate retention for Vina/Vinardo is specified in
+[29d D09](29d-native-receptor-preparation.md#d09-opt-in-retention-of-a-standalone-sulfate-dianion-library-api-experimental)
+and exposed by `--retain-sulfate` on `prepare-receptor-native` and
+`prepare-complex-native` ([29d CLI](29d-native-receptor-preparation.md#cli-opt-ins-retain-complete-neutral-edogol-and-standalone-sulfate));
+AD4/FerrumScore refuse its artifacts.
+
+Fixed standalone neutral DMS retention is exposed by the independent
+`--retain-dms` on `prepare-receptor-native` and `prepare-complex-native`
+([29d D10](29d-native-receptor-preparation.md#d10-opt-in-retention-of-standalone-neutral-dms-library-api-experimental),
+[29d CLI](29d-native-receptor-preparation.md#cli-opt-in---retain-dms-fixed-standalone-dms));
+the PB2 helper passes it only on explicit `--retain-dms`, preflights the binary
+help, and validates the strict `retained_dms_*` report receipt.
+
+The PB2 helper (`benchmarks/posebusters_v2/prepare_posebusters_v2.py`) exposes
+`--observed-v2000-carbon-stereo`, `--retain-edo-gol` and `--retain-sulfate` as
+independent native-only opt-ins in one `prepare-complex-native` pass. Each adds a
+policy name segment and a per-row `native_preparation_receipt` read from the
+CLI's own report; a binary without the switch fails the run in the preflight.
+A requested sulfate policy requires the validated receipt (policy, charge domain,
+count equal to the groups, residue `SO4`, CCD atoms, formal charges `[0,0,0,-1,-1]`
+totalling -2, finite partial charges conserving -2 within 1e-5, distinct positive
+source lines/ordinals/output serials; count 0 is a valid explicit empty receipt) and
+fails the row otherwise, so an older CLI is never read as "zero sulfate". For
+EDO/GOL the receipt validates the envelope, policy, count and every group's heavy
+and hydrogen identity, and adds `retained_solvent_hydrogen_provenance`: `none` (no
+retained group, a true zero), `observed-source`, `modeled-heavy-only`, `mixed`, or
+`unknown` only when every group is an older-CLI group with neither source-hydrogen
+field. Half-present fields, a mix of older and current groups, a partial or
+contradictory hydrogen set (C-parent hydrogens must be merged, O-parent retained,
+with parent/output serial linkage) and nonfinite or mistyped numbers fail the row.
+Cache namespaces stay strict: `report=source-h-v1` (EDO/GOL) and
+`validation=monocycle-proof-v1` (observed-parity ligand) keep older bytes from
+replaying; the strict ligand key is unchanged because failures are never cached. The Meeko/RDKit arm accepts none of these and its
+manifests carry no native policy.

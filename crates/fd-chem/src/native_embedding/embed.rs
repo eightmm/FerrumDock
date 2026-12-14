@@ -2,10 +2,10 @@ use super::{
     aligned_rmsd, distance_bounds, metric, DistanceBounds, EmbeddingSource, Error, Graph, Origin,
     MAX_DG_CANDIDATES, PROFILE_ID,
 };
-use crate::gateway::{AtomId, AtomOrigin, ChemicalState};
+use crate::gateway::{AtomId, AtomOrigin, ChemicalState, Isotope};
 use crate::native_ligand::{
     ChargeProvenance, HydrogenProvenance, NativeAtom, NativeAtomId, NativeConformerPreparation,
-    NativeLigandOptions, NativeProfile,
+    NativeLigandOptions, NativeProfile, PartialChargeModel,
 };
 use crate::stereo::{BondStereo, ChiralParity};
 use crate::PreparedMolecule;
@@ -368,6 +368,9 @@ pub struct PreparedMember {
     pub refinement_steps: usize,
     pub profile: NativeProfile,
     pub preparation: NativeConformerPreparation,
+    /// `preparation.charges` model and iteration count as produced by
+    /// [`Ensemble::prepare`]; the prepared system does not expose them for re-checking.
+    charge_receipt: (PartialChargeModel, u32),
 }
 impl PreparedMember {
     pub fn source_state_id(&self) -> &str {
@@ -401,11 +404,13 @@ impl PreparedMember {
         validate_conformer_geometry(&self.coordinates, graph)?;
         let stereo_atom_ids = explicit_atom_ids(graph);
         let vec3_bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
-        let coords_by_id: BTreeMap<NativeAtomId, [u64; 3]> = stereo_atom_ids
-            .iter()
-            .copied()
-            .zip(self.coordinates.iter().copied().map(vec3_bits))
-            .collect();
+        let index_by_id: BTreeMap<NativeAtomId, usize> =
+            stereo_atom_ids.iter().copied().zip(0..).collect();
+        let coord_bits = |id| {
+            index_by_id
+                .get(&id)
+                .map(|&i| vec3_bits(self.coordinates[i]))
+        };
         let system = &self.preparation.prepared;
         if system.kinematics().reference_coords().len() != system.atoms().len()
             || system
@@ -414,13 +419,13 @@ impl PreparedMember {
                 .zip(system.kinematics().reference_coords())
                 .any(|(atom, &ref_coord)| {
                     let bits = vec3_bits(atom.position_angstrom);
-                    coords_by_id.get(&atom.id) != Some(&bits) || vec3_bits(ref_coord) != bits
+                    coord_bits(atom.id) != Some(bits) || vec3_bits(ref_coord) != bits
                 })
             || self
                 .preparation
                 .hydrogens
                 .iter()
-                .any(|row| coords_by_id.get(&row.atom) != Some(&vec3_bits(row.position_angstrom)))
+                .any(|row| coord_bits(row.atom) != Some(vec3_bits(row.position_angstrom)))
         {
             return Err(Error::Chemistry(
                 "prepared member coordinates disagree with its preparation".to_owned(),
@@ -434,6 +439,42 @@ impl PreparedMember {
             self.member_seed,
             &self.preparation,
         )?;
+        // #226 graph identity: retained atoms carry the element, isotope and formal
+        // charge of the graph atom at the same explicit-H identity.
+        if system.atoms().iter().any(|atom| {
+            !index_by_id
+                .get(&atom.id)
+                .and_then(|&i| graph.atoms().get(i))
+                .is_some_and(|g| {
+                    g.element == atom.element.symbol()
+                        && g.formal_charge == atom.formal_charge
+                        && g.isotope.map_or(Isotope::Default, Isotope::MassNumber) == atom.isotope
+                })
+        }) {
+            return Err(Error::Chemistry(
+                "prepared member atom identity disagrees with graph".to_owned(),
+            ));
+        }
+        let charges = &self.preparation.charges;
+        let formal_total_e: i32 = graph
+            .atoms()
+            .iter()
+            .map(|a| i32::from(a.formal_charge))
+            .sum();
+        let partial_total_e: f64 = system.atoms().iter().map(|a| a.partial_charge_e).sum();
+        if (charges.model, charges.iterations) != self.charge_receipt
+            || charges.formal_total_e != formal_total_e
+            || charges.partial_total_e.to_bits() != partial_total_e.to_bits()
+            || !charges
+                .unmerged_charges_e
+                .iter()
+                .map(|&(id, _)| id)
+                .eq(stereo_atom_ids.iter().copied())
+        {
+            return Err(Error::Chemistry(
+                "prepared member charge receipt disagrees with its preparation".to_owned(),
+            ));
+        }
         Ok(EmbeddedPreparedMember {
             chemical_graph_id,
             molecule,
@@ -535,6 +576,7 @@ impl Ensemble {
                     coordinates: conformer.coordinates.clone(),
                     refinement_steps: conformer.refinement_steps,
                     profile,
+                    charge_receipt: (preparation.charges.model, preparation.charges.iterations),
                     preparation,
                 }),
                 Err(error) => preparation_failures.push(MemberPreparationFailure {
