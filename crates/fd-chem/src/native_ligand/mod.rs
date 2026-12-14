@@ -27,6 +27,59 @@ pub const MAX_SOURCE_BONDS: usize = 512;
 pub const GRAPH_POLICY: &str = "native-sdf-graph-v1";
 pub const HYDROGEN_GEOMETRY: &str = "native-local-h-v1";
 pub const TORSION_POLICY: &str = "native-acyclic-heavy-rotors-v1";
+/// Default: tetrahedral parity requires the CTfile chiral flag.
+pub const STEREO_POLICY_STRICT: &str = "native-stereo-chiral-flag-v1";
+/// Opt-in: see [`NativeStereoPolicy::ObservedV2000CarbonParity3d`].
+pub const STEREO_POLICY_OBSERVED_CARBON: &str = "native-stereo-v2000-observed-carbon-parity-3d-v1";
+/// Coordinate frame of every parity comparison: the source atom-block rows,
+/// unmodified, in angstroms, never re-embedded. A center with one implicit H
+/// (three source neighbors plus one locally derived H) is evaluated on the
+/// source heavy-atom rows plus that derived H position; the parity sign comes
+/// from the source rows alone.
+pub const STEREO_COORDINATES: &str = "source-atom-block-3d-angstrom-v1";
+
+/// How explicit atom parity is reconciled with the CTfile chiral flag.
+///
+/// Selected separately from [`NativeLigandOptions`] so existing options values,
+/// struct literals and option-derived identities keep their strict meaning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NativeStereoPolicy {
+    /// Parity is admitted only under a set chiral flag (the historical rule).
+    #[default]
+    Strict,
+    /// V2000 only. With the chiral flag clear, an ordinary neutral carbon
+    /// center whose explicit atom parity is 1 or 2 is admitted when the source
+    /// coordinates independently reproduce that parity and are robustly
+    /// tetrahedral (all four neighbor directions enclose the center, each
+    /// sub-volume at least [`OBSERVED_PARITY_MIN_SUBVOLUME`]). This reads the
+    /// parity as observed from the 3D atom block, not as an absolute
+    /// declaration; every other center, annotation and dialect stays strict.
+    ObservedV2000CarbonParity3d,
+}
+
+impl NativeStereoPolicy {
+    pub const fn identifier(self) -> &'static str {
+        match self {
+            Self::Strict => STEREO_POLICY_STRICT,
+            Self::ObservedV2000CarbonParity3d => STEREO_POLICY_OBSERVED_CARBON,
+        }
+    }
+}
+
+/// Minimum |det| of every three unit neighbor directions (ideal tetrahedron
+/// 0.770; a planar or collapsed center is 0).
+pub const OBSERVED_PARITY_MIN_SUBVOLUME: f64 = 0.25;
+
+/// Resolved stereo policy and what it actually relied on. Strict records stay
+/// distinguishable from opt-in ones even when no center needed the relaxation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StereoProvenance {
+    pub policy: NativeStereoPolicy,
+    pub policy_identifier: &'static str,
+    pub coordinates: &'static str,
+    /// Centers admitted only through observed parity (chiral flag clear).
+    pub observed_parity_centers: Vec<NativeAtomId>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeProfile {
@@ -136,6 +189,7 @@ pub struct NativeLigandPreparation {
     state: ChemicalState,
     perception: Vec<SourceBondPerception>,
     stereo: StereoMetadata,
+    stereo_provenance: StereoProvenance,
     stereo_atom_ids: Vec<NativeAtomId>,
     hydrogens: Vec<HydrogenProvenance>,
     charges: ChargeProvenance,
@@ -159,6 +213,9 @@ impl NativeLigandPreparation {
     /// Indices refer to `stereo_atom_ids`, before nonpolar H merging.
     pub fn stereo(&self) -> &StereoMetadata {
         &self.stereo
+    }
+    pub fn stereo_provenance(&self) -> &StereoProvenance {
+        &self.stereo_provenance
     }
     pub fn stereo_atom_ids(&self) -> &[NativeAtomId] {
         &self.stereo_atom_ids
@@ -278,6 +335,17 @@ pub fn prepare_sdf_ligand(
     version: SdfVersion,
     options: NativeLigandOptions,
 ) -> Result<NativeLigandPreparation, NativeLigandError> {
+    prepare_sdf_ligand_with_stereo_policy(bytes, version, options, NativeStereoPolicy::Strict)
+}
+
+/// As [`prepare_sdf_ligand`], with an explicit stereo policy. `Strict` is
+/// identical to the default entry point.
+pub fn prepare_sdf_ligand_with_stereo_policy(
+    bytes: &[u8],
+    version: SdfVersion,
+    options: NativeLigandOptions,
+    stereo_policy: NativeStereoPolicy,
+) -> Result<NativeLigandPreparation, NativeLigandError> {
     if bytes.len() > MAX_SDF_BYTES {
         return Err(NativeLigandError::Limit("native SDF byte limit exceeded"));
     }
@@ -292,8 +360,13 @@ pub fn prepare_sdf_ligand(
             graph,
             perception,
             stereo,
+            observed_parity_centers,
         },
-    ) = ValidatedChemicalState::from_preparation_document(&document, options.hydrogen_addition)?;
+    ) = ValidatedChemicalState::from_preparation_document(
+        &document,
+        options.hydrogen_addition,
+        stereo_policy,
+    )?;
     let source = document.records.remove(0);
     let mut policy = PreparationPolicy::unspecified(PreparationMode::Strict, GRAPH_POLICY);
     policy.coordinates = CoordinatePolicy::Require3d;
@@ -302,7 +375,16 @@ pub fn prepare_sdf_ligand(
     policy.components = ComponentPolicy::RequireSingle;
     let state = apply_preparation_policy(admitted.as_state(), &policy)
         .map_err(NativeLigandError::Policy)?;
-    let stereo_atom_ids = graph.atoms.iter().map(|atom| atom.id).collect();
+    let stereo_atom_ids: Vec<_> = graph.atoms.iter().map(|atom| atom.id).collect();
+    let stereo_provenance = StereoProvenance {
+        policy: stereo_policy,
+        policy_identifier: stereo_policy.identifier(),
+        coordinates: STEREO_COORDINATES,
+        observed_parity_centers: observed_parity_centers
+            .into_iter()
+            .map(|i| stereo_atom_ids[i])
+            .collect(),
+    };
     let NativeConformerPreparation {
         charges,
         hydrogens,
@@ -313,6 +395,7 @@ pub fn prepare_sdf_ligand(
         state,
         perception,
         stereo,
+        stereo_provenance,
         stereo_atom_ids,
         hydrogens,
         charges,
@@ -327,6 +410,8 @@ pub(crate) struct AdmittedGeometry {
     graph: graph::Graph,
     perception: Vec<SourceBondPerception>,
     stereo: StereoMetadata,
+    /// Graph indices of centers admitted only by observed parity.
+    observed_parity_centers: Vec<usize>,
 }
 
 pub(crate) fn admit_geometry(
@@ -335,16 +420,19 @@ pub(crate) fn admit_geometry(
     version: SdfVersion,
     addition: HydrogenAddition,
     ring: &[bool],
+    stereo_policy: NativeStereoPolicy,
 ) -> Result<AdmittedGeometry, NativeLigandError> {
     let (topology, perception) = graph::Graph::from_state(state, addition, Some(ring))?;
     let positions: Vec<_> = record.atoms.iter().map(|atom| atom.position).collect();
     let mut graph = topology.with_positions(&positions)?;
     hydrogens::complete(&mut graph, None)?;
-    let stereo = stereochemistry::validate(&graph, record, version)?;
+    let (stereo, observed_parity_centers) =
+        stereochemistry::validate(&graph, record, version, stereo_policy)?;
     Ok(AdmittedGeometry {
         graph,
         perception,
         stereo,
+        observed_parity_centers,
     })
 }
 
