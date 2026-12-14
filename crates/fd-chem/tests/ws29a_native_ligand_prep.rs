@@ -1353,6 +1353,126 @@ fn phosphate_and_phosphine_are_admitted_with_approximate_charges() {
     assert!(rejected.is_err());
 }
 
+/// Explicit-H, parity-zero neutral methyl phosphate with P first, so no
+/// missing-H or unrelated rejection precedes the phosphorus decision.
+fn explicit_h_methyl_phosphate() -> (Vec<Atom<'static>>, Vec<Connection>) {
+    (
+        vec![
+            atom("P", 0., 0., 0.),
+            atom("O", 0.854, 0.854, 0.854),
+            atom("O", 0.912, -0.912, -0.912),
+            atom("O", -0.912, 0.912, -0.912),
+            atom("O", -0.912, -0.912, 0.912),
+            atom("C", -2.342, -0.912, 0.912),
+            atom("H", 0.912, -1.882, -0.912),
+            atom("H", -0.912, 0.912, -1.882),
+            atom("H", -2.705, 0.116, 0.912),
+            atom("H", -2.705, -1.425, 1.801),
+            atom("H", -2.705, -1.425, 0.023),
+        ],
+        vec![
+            (1, 2, 2),
+            (1, 3, 1),
+            (1, 4, 1),
+            (1, 5, 1),
+            (5, 6, 1),
+            (3, 7, 1),
+            (4, 8, 1),
+            (6, 9, 1),
+            (6, 10, 1),
+            (6, 11, 1),
+        ],
+    )
+}
+
+/// Explicit-H, parity-zero methylphosphine: trivalent P first.
+fn explicit_h_methylphosphine() -> (Vec<Atom<'static>>, Vec<Connection>) {
+    (
+        vec![
+            atom("P", 0., 0., 0.),
+            atom("C", 1.85, 0., 0.),
+            atom("H", -0.17, 1.41, 0.),
+            atom("H", -0.17, -0.70, 1.22),
+            atom("H", 2.213, 1.028, 0.),
+            atom("H", 2.213, -0.513, 0.889),
+            atom("H", 2.213, -0.513, -0.889),
+        ],
+        vec![
+            (1, 2, 1),
+            (1, 3, 1),
+            (1, 4, 1),
+            (2, 5, 1),
+            (2, 6, 1),
+            (2, 7, 1),
+        ],
+    )
+}
+
+#[test]
+fn public_validated_state_refuses_phosphorus_but_3d_preparation_admits_it() {
+    for (name, (atoms, bonds)) in [
+        ("oxophosphate", explicit_h_methyl_phosphate()),
+        ("phosphine", explicit_h_methylphosphine()),
+    ] {
+        for version in [SdfVersion::V2000, SdfVersion::V3000] {
+            let text = match version {
+                SdfVersion::V2000 => v2000(&atoms, &bonds, false),
+                SdfVersion::V3000 => v3000(&atoms, &bonds, false),
+            };
+            let document = match version {
+                SdfVersion::V2000 => fd_chem::gateway::parse_sdf_v2000(text.as_bytes()),
+                SdfVersion::V3000 => fd_chem::gateway::parse_sdf_v3000(text.as_bytes()),
+            }
+            .unwrap();
+            let record = document.single().unwrap();
+            assert!(!record.chiral_flag);
+            assert_eq!(record.atoms[0].symbol, "P");
+            assert_eq!(record.atoms[0].stereo_parity, 0);
+            assert_eq!(record.atoms[0].formal_charge, 0);
+            // Public source admission has no phosphorus stereo model.
+            let public = ValidatedChemicalState::from_sdf(text.as_bytes(), version, 1);
+            assert!(
+                public.is_err(),
+                "public {name} {version:?} unexpectedly accepted the complete parity-zero P fixture"
+            );
+            assert!(
+                matches!(
+                    public,
+                    Err(AdmissionError::Rejected {
+                        reason: NativeLigandRejection::UnsupportedElement { atom: AtomId(1), ref symbol },
+                        ..
+                    }) if symbol == "P"
+                ),
+                "public {name} {version:?} must reject phosphorus: {public:?}"
+            );
+            // The same bytes pass only through the separate 3D preparation route.
+            let prep = prepare_sdf_ligand(
+                text.as_bytes(),
+                version,
+                options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+            )
+            .unwrap_or_else(|e| panic!("3D {name} {version:?}: {e:?}"));
+            exact_source_coords(&prep);
+            assert_eq!(prep.source().atoms.len(), atoms.len());
+            assert!(prep
+                .hydrogens()
+                .iter()
+                .all(|h| matches!(h.atom, NativeAtomId::Source(_))));
+            assert_eq!(prep.charges().model, PartialChargeModel::ApproximateSigmaV1);
+            let p = prep
+                .prepared()
+                .atoms()
+                .iter()
+                .position(|a| a.id == NativeAtomId::Source(AtomId(1)))
+                .unwrap();
+            assert_eq!(
+                prep.prepared().xs_types().unwrap().1[p],
+                Some(XsAtomType::PP)
+            );
+        }
+    }
+}
+
 fn oxime(oxygen_y: f64) -> String {
     let atoms = [
         atom("C", -0.7, 1.2, 0.),
@@ -2607,7 +2727,42 @@ fn observed_phosphorus_parity_is_additive_and_maps_prepared_atoms() {
                     || (b.atom_b, b.atom_a) == (center.prepared_center, prepared)
             }));
         }
+        // The separate receipt survives both borrowed and owned conversions.
+        assert_phosphorus_receipt(
+            admitted,
+            STEREO_POLICY_OBSERVED_PHOSPHORUS,
+            NativeStereoPolicy::Strict,
+            1,
+        );
     }
+}
+
+/// Exact phosphorus receipt on the borrowed and the consumed preparation, with
+/// the independent carbon axis unchanged on both.
+fn assert_phosphorus_receipt(
+    admitted: NativePhosphorusPreparation,
+    identifier: &str,
+    carbon: NativeStereoPolicy,
+    centers: usize,
+) {
+    assert_eq!(admitted.policy_identifier(), identifier);
+    let receipt = admitted.observed_phosphorus_centers().to_vec();
+    assert_eq!(receipt.len(), centers);
+    let carbon_provenance = admitted.preparation().stereo_provenance().clone();
+    assert_eq!(carbon_provenance.policy, carbon);
+    assert_eq!(carbon_provenance.policy_identifier, carbon.identifier());
+    let borrowed = admitted.preparation();
+    assert_eq!(borrowed.phosphorus_policy_identifier(), Some(identifier));
+    assert_eq!(borrowed.observed_phosphorus_centers(), Some(&receipt[..]));
+    let owned = admitted.into_preparation();
+    assert_eq!(owned.phosphorus_policy_identifier(), Some(identifier));
+    assert_eq!(owned.observed_phosphorus_centers(), Some(&receipt[..]));
+    assert_eq!(owned.stereo_provenance(), &carbon_provenance);
+}
+
+fn assert_no_phosphorus_receipt(prep: &NativeLigandPreparation) {
+    assert_eq!(prep.phosphorus_policy_identifier(), None);
+    assert_eq!(prep.observed_phosphorus_centers(), None);
 }
 
 #[test]
@@ -2655,6 +2810,17 @@ fn observed_phosphorus_option_composes_with_carbon_and_keeps_ordinary_phosphorus
         composed.preparation().stereo_provenance().policy_identifier,
         STEREO_POLICY_OBSERVED_CARBON
     );
+    // Composition leaves the phosphorus receipt itself unchanged.
+    assert_eq!(
+        composed.observed_phosphorus_centers(),
+        p_ok(&text).unwrap().observed_phosphorus_centers()
+    );
+    assert_phosphorus_receipt(
+        composed,
+        STEREO_POLICY_OBSERVED_CARBON_AND_PHOSPHORUS,
+        NativeStereoPolicy::ObservedV2000CarbonParity3d,
+        1,
+    );
     // The phosphorus option does not relax carbon; the carbon policy still does.
     let (atoms, bonds) = tetrahedron();
     let flag_clear = v2000(&atoms, &bonds, false);
@@ -2667,6 +2833,31 @@ fn observed_phosphorus_option_composes_with_carbon_and_keeps_ordinary_phosphorus
         NativeStereoPolicy::ObservedV2000CarbonParity3d,
     )
     .is_ok());
+    // Composed opt-in with zero phosphorus centers still records the option;
+    // the carbon-only entry point records none.
+    let composed_zero = p_prepare(
+        &flag_clear,
+        SdfVersion::V2000,
+        NativeProfile::Vina,
+        HydrogenAddition::ExplicitOnly,
+        NativeStereoPolicy::ObservedV2000CarbonParity3d,
+    )
+    .unwrap();
+    assert_phosphorus_receipt(
+        composed_zero,
+        STEREO_POLICY_OBSERVED_CARBON_AND_PHOSPHORUS,
+        NativeStereoPolicy::ObservedV2000CarbonParity3d,
+        0,
+    );
+    assert_no_phosphorus_receipt(
+        &prepare_sdf_ligand_with_stereo_policy(
+            flag_clear.as_bytes(),
+            SdfVersion::V2000,
+            options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+            NativeStereoPolicy::ObservedV2000CarbonParity3d,
+        )
+        .unwrap(),
+    );
     // A nonstereogenic phosphate still prepares identically with no receipt.
     let (atoms, bonds) = methyl_phosphate();
     let ordinary = v3000(&atoms, &bonds, false);
@@ -2683,6 +2874,14 @@ fn observed_phosphorus_option_composes_with_carbon_and_keeps_ordinary_phosphorus
     assert_eq!(
         format!("{:?}", via_option.preparation().prepared().atoms()),
         format!("{:?}", legacy.prepared().atoms())
+    );
+    // Zero admitted centers under the option is a receipt; legacy has none.
+    assert_no_phosphorus_receipt(&legacy);
+    assert_phosphorus_receipt(
+        via_option,
+        STEREO_POLICY_OBSERVED_PHOSPHORUS,
+        NativeStereoPolicy::Strict,
+        0,
     );
 }
 
@@ -2813,6 +3012,46 @@ fn a_symmetric_alkene_side_is_accepted_whichever_end_has_the_unresolved_ring() {
                 "unresolved alkene substituent equivalence"
             ))
         ));
+    }
+}
+
+#[test]
+fn geminal_equal_terminal_alkene_groups_keep_no_e_z_for_either_endpoint_order() {
+    // (NC)2C=C(F)Cl and (OHC)2C=C(F)Cl were accepted without E/Z on #261; the
+    // P(III) stereo-inert requirement must not apply to alkene sides.
+    for (tail, order) in [("N", 3), ("O", 2)] {
+        for double in [(1, 2, 2), (2, 1, 2)] {
+            let mut atoms = vec![
+                atom("C", -0.67, 0., 0.),
+                atom("C", 0.67, 0., 0.),
+                atom("F", 1.37, 1.15, 0.),
+                atom("Cl", 1.53, -1.44, 0.),
+            ];
+            let mut bonds = vec![double, (2, 3, 1), (2, 4, 1)];
+            for sign in [1., -1.] {
+                let c = atoms.len() + 1;
+                atoms.push(atom("C", -1.39, 1.25 * sign, 0.));
+                bonds.push((1, c, 1));
+                let [x, y] = if order == 3 {
+                    [-1.96, 2.25 * sign]
+                } else {
+                    [-0.785, 2.298 * sign]
+                };
+                atoms.push(atom(tail, x, y, 0.));
+                bonds.push((c, c + 1, order));
+                if order == 2 {
+                    atoms.push(atom("H", -2.49, 1.25 * sign, 0.));
+                    bonds.push((c, c + 2, 1));
+                }
+            }
+            let prep = prepare_sdf_ligand(
+                v3000(&atoms, &bonds, false).as_bytes(),
+                SdfVersion::V3000,
+                options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+            )
+            .unwrap_or_else(|e| panic!("{tail} {double:?}: {e:?}"));
+            assert!(prep.stereo().double_bonds.is_empty(), "{tail} {double:?}");
+        }
     }
 }
 

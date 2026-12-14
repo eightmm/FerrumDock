@@ -361,6 +361,16 @@ admission, geometry and stereo path and returns a `NativePhosphorusPreparation`
 `native-stereo-v2000-observed-carbon-and-neutral-oxo-pv-parity-3d-v1` when the
 carbon policy is also set).
 
+The identifier and full receipt are stored once, on the wrapped
+`NativeLigandPreparation`, so they survive `preparation()` and
+`into_preparation()`: its `phosphorus_policy_identifier()` and
+`observed_phosphorus_centers()` return `None` for every ordinary entry point
+(option absent) and `Some` once the option is requested, with `Some(&[])` when
+no center was admitted (option present, zero centers). The two axes are
+independent fields: `stereo_provenance()` records only the carbon policy
+(`Strict` or the observed-carbon option) and its observed carbon centers, and
+never carries the phosphorus identifier.
+
 Scope (everything else keeps the historical "stereogenic phosphorus center is
 unsupported" or parity error): V2000 3D only, Vina/Vinardo,
 `HydrogenAddition::ExplicitOnly`, chiral flag clear; an exact neutral
@@ -442,7 +452,13 @@ Boundary rules (`native_ligand/stereochemistry.rs`, with the public guard in
   the other side (such as a monosubstituted ring) is an unresolved equivalence,
   regardless of endpoint order. A configurational bond with an unresolved side
   (for example fluoromethylenecyclohexane) and unsupported coordination still
-  fail closed. This only restores previously accepted inputs, so it changes no
-  cache key.
+  fail closed. Both methylenecyclohexane endpoint orders failed on #261
+  (8ec2a38), whose loop rejected the first unresolved side; #268 accepts them
+  explicitly under this contract. The stereo-inert branch requirement belongs
+  to the P(III) test only: an alkene side keeps the plain terminal rule, so
+  geminal equal terminal groups such as `=C(C#N)2` or `=C(CHO)2` stay accepted
+  without E/Z, as on #261. Only formerly rejected inputs become accepted and
+  failed preparations are never cached, so no stale entry can be replayed and
+  no cache key changes.
 
 This is read from source; no corpus measurement is claimed.
