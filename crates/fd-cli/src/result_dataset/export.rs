@@ -314,21 +314,9 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
         return Err("invalid task ordinals".into());
     }
     let screen = d.is_screen();
-    let mixed = d.is_mixed();
     let mut poses = rows_by_task(d.take_table("poses")?, true)?;
-    let mut scientific = if mixed {
-        rows_by_task(d.take_table(mixed::TABLE)?, screen)?
-    } else {
-        BTreeMap::new()
-    };
     if matches!(format, Some(Format::Tsv)) {
         write!(out,"pose_id\ttask_id\trank_scope\trank\tcandidate_id\tscoring_profile\tevaluation_mode\treported_score\tintermolecular\tintramolecular\tintramolecular_reference\tbox_penalty\tconstraint_penalty\tsearch_objective\trmsd_from_best")?;
-        if mixed {
-            write!(
-                out,
-                "\tsearch_scoring_profile\tsearch_reported_score\tgrid_search_objective"
-            )?;
-        }
         writeln!(out)?;
     }
     let mut count = 0;
@@ -347,7 +335,6 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
             task.matches("status", &d.status)?;
         }
         let pose_rows = poses.remove(id).unwrap_or_default();
-        let scientific_rows = scientific.remove(id).unwrap_or_default();
         let retained = task.index("retained_count")?;
         let requested = task.index("requested_modes")?;
         if pose_rows.len() != retained
@@ -362,11 +349,8 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
             if !matches!(task.text("scoring_profile")?, "vina" | "vinardo") {
                 return Err("unsupported screen scoring profile".into());
             }
-            if mixed {
-                task.matches("refine_direct", "rescore")?;
-            }
             if matches!(status, "failed" | "cancelled") {
-                if !scientific_rows.is_empty() || task.text("failure_kind")?.is_empty() {
+                if task.text("failure_kind")?.is_empty() {
                     return Err("invalid failed task receipt".into());
                 }
                 task.text("failure_message")?;
@@ -417,45 +401,25 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
         }
         used_conformers.extend([receptor_id, ligand_id]);
         if screen {
-            capacity.add_poses(&rec.size, &lig.size, requested, mixed)?;
+            capacity.add_poses(&lig.size, requested)?;
         }
-        let scientific = if mixed {
-            let mut by_candidate = BTreeMap::new();
-            for (batch, index) in scientific_rows {
-                let candidate = Row(&batch, index).index("candidate_id")?;
-                if by_candidate.insert(candidate, (batch, index)).is_some() {
-                    return Err("duplicate scientific candidate ID".into());
-                }
-            }
-            Some(mixed::Validator::new(
-                by_candidate,
-                (&rec.molecule, &lig.molecule),
-                &task,
-                lig_prepared,
-                &d.run_id,
-                &frame,
-            )?)
-        } else {
-            if retained
-                .checked_mul(lig.molecule.atoms.len())
-                .is_none_or(|n| n > MAX_POSE_ATOMS)
-            {
-                return Err("pose atom limit exceeded".into());
-            }
-            None
-        };
+        if retained
+            .checked_mul(lig.molecule.atoms.len())
+            .is_none_or(|n| n > MAX_POSE_ATOMS)
+        {
+            return Err("pose atom limit exceeded".into());
+        }
         count += visit_poses(
             &d,
             &task,
             &key,
             (&lig.molecule, lig_prepared, &frame),
             pose_rows,
-            scientific,
             (format, top, out),
         )?;
     }
-    if !poses.is_empty() || !scientific.is_empty() || used_conformers.len() != conformers.len() {
-        return Err("unreferenced pose, scientific or conformer rows".into());
+    if !poses.is_empty() || used_conformers.len() != conformers.len() {
+        return Err("unreferenced pose or conformer rows".into());
     }
     if screen && (d.status == "completed") != all_completed {
         return Err("screen manifest disagrees with terminal task statuses".into());
@@ -597,7 +561,6 @@ fn visit_poses(
     key: &TaskKey<'_>,
     (ligand, ligand_prepared, frame): (&PreparedMolecule, &str, &str),
     rows: Vec<IndexedRow>,
-    mut scientific: Option<mixed::Validator<'_>>,
     (format, top, out): (Option<&Format>, usize, &mut dyn Write),
 ) -> Result<usize> {
     let meta = OutputMetadata {
@@ -609,11 +572,7 @@ fn visit_poses(
         optimizer: task.text("optimizer")?.into(),
         seed: task.unsigned("seed")?,
     };
-    let final_profile = if scientific.is_some() {
-        fd_scoring::ferrum::PROFILE_ID
-    } else {
-        task.text("scoring_profile")?
-    };
+    let final_profile = task.text("scoring_profile")?;
     let mut seen = BTreeSet::new();
     let mut count = 0;
     for (batch, i) in rows {
@@ -656,9 +615,6 @@ fn visit_poses(
         if pose.rank != count || !seen.insert(pose.candidate_id) || r.text("pose_id")? != id {
             return Err("invalid final rank or pose identity".into());
         }
-        if let Some(scientific) = &mut scientific {
-            scientific.validate(&pose, &r)?;
-        }
         if count > top {
             continue;
         }
@@ -667,7 +623,6 @@ fn visit_poses(
                 let tag = DatasetPoseTag {
                     pose_id: &id,
                     metric: task.text("rmsd_metric")?,
-                    scoring_profile: scientific.as_ref().map(|_| final_profile),
                 };
                 let model = format_dataset_pdbqt(ligand, &pose, &meta, tag)?;
                 if d.is_screen() {
@@ -730,22 +685,10 @@ fn visit_poses(
                 ] {
                     write!(line, "\t{}", r.number(name)?)?;
                 }
-                if scientific.is_some() {
-                    write!(
-                        line,
-                        "\t{}\t{}\t{}",
-                        task.text("scoring_profile")?,
-                        r.number("grid_reported_score")?,
-                        r.number("search_score")?,
-                    )?;
-                }
                 writeln!(out, "{line}")?;
             }
             None => (),
         }
-    }
-    if let Some(scientific) = scientific {
-        scientific.finish()?;
     }
     Ok(count)
 }

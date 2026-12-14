@@ -141,11 +141,7 @@ impl McChunkMode {
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[allow(clippy::arc_with_non_send_sync)] // Arc is required for resource ownership; handles remain thread-affine.
 mod linux {
-    mod s0_mc;
-    pub(crate) use s0_mc::run_s0_mc;
-    mod s0_population;
     use super::*;
-    pub(crate) use s0_population::S0PopulationWorkspace;
 
     use crate::population::lga::{
         LgaAcceptedDetails, LgaCandidateRef, LgaPrepareConfigF64, LgaPreparePopulation,
@@ -843,106 +839,6 @@ mod linux {
     mod tests {
         use super::*;
 
-        #[test]
-        fn s0_cohort_spans_check_elements_and_bytes() {
-            assert_eq!(cohort_span::<f32>(0, 35).unwrap(), 0);
-            assert_eq!(cohort_span::<f32>(98, 35).unwrap(), 3430);
-            assert!(cohort_span::<f32>(usize::MAX, 2).is_err());
-            assert!(cohort_span::<f32>(isize::MAX as usize / 4 + 1, 1).is_err());
-        }
-
-        #[test]
-        #[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
-        fn live_s0_population_caps_common_frame_and_settle_summaries() {
-            use crate::ferrum::{pack_opt, S0Opt00Request};
-            use crate::{FdLocalOptSummaryF32, FdVec3F32, LocalOptOptions, LocalOptTermination};
-            use fd_core::{MolecularKinematics, Pose, Vec3};
-            use fd_scoring::ferrum::{evaluate_s0, FerrumAtom};
-            use fd_scoring::SearchBox;
-            let session = crate::CudaSession::new(0).unwrap();
-            let ctx = &session.context;
-            let origin = Vec3::new(1e9, -1e9, 5e8);
-            let atom = |position| FerrumAtom {
-                atomic_number: 6,
-                position,
-            };
-            let ligand = [atom(origin)];
-            let receptor = [atom(origin + Vec3::new(4.0, 0.0, 0.0))];
-            let mol = MolecularKinematics::new(vec![origin], origin, vec![]).unwrap();
-            let search_box = SearchBox::new(origin, Vec3::new(1.0, 2.0, 2.0)).unwrap();
-            let pose = Pose::identity(0);
-            let p = pack_opt(&S0Opt00Request {
-                receptor: &receptor,
-                ligand: &ligand,
-                pairs: &[],
-                heavy_atoms: &[0],
-                kinematics: &mol,
-                pose: &pose,
-                search_box: Some(search_box),
-                options: LocalOptOptions {
-                    max_evaluations: 4,
-                    ..Default::default()
-                },
-            })
-            .unwrap();
-            let caps = [0_u32, 1, 3, 4, 5];
-            let xs = [2.0, 1.125, 0.875, 4.0, 2.0];
-            let n = caps.len();
-            let xyz = xs.map(|x| FdVec3F32 {
-                x,
-                ..Default::default()
-            });
-            let mut summaries = [FdLocalOptSummaryF32 {
-                status: u32::MAX,
-                ..Default::default()
-            }; 5];
-            let mut emitted = [FdVec3F32 {
-                x: -99.0,
-                ..Default::default()
-            }; 5];
-            let workspace = S0PopulationWorkspace::new(ctx, &p, n).unwrap();
-            workspace.in_trans.copy_from_slice(&xyz).unwrap();
-            workspace
-                .in_quat
-                .copy_from_slice(&[p.orientation; 5])
-                .unwrap();
-            workspace.out_trans.copy_from_slice(&emitted).unwrap();
-            workspace.out_summary.copy_from_slice(&summaries).unwrap();
-            let budgets = CudaBuffer::from_slice(ctx, &caps).unwrap();
-            workspace.solve(&budgets).unwrap();
-            workspace.stream.synchronize().unwrap();
-            workspace.out_summary.copy_to_slice(&mut summaries).unwrap();
-            workspace.out_trans.copy_to_slice(&mut emitted).unwrap();
-            assert_eq!(
-                (summaries[0].status, summaries[0].evaluations, emitted[0].x),
-                (u32::MAX, 0, -99.0)
-            );
-            assert_eq!(emitted[4].x, -99.0);
-            assert_eq!(emitted[1], xyz[1]);
-            for row in [1, 2] {
-                let s = summaries[row];
-                assert_eq!(
-                    LocalOptTermination::from_status(s.status).unwrap(),
-                    LocalOptTermination::MaximumEvaluations
-                );
-                assert_eq!(s.evaluations, caps[row]);
-                let t = emitted[row];
-                let position = origin + Vec3::new(t.x.into(), t.y.into(), t.z.into());
-                let reference = evaluate_s0(&receptor, &[atom(position)], &[]).unwrap();
-                let expected = reference.terms.total() + search_box.penalty(position).0;
-                assert!(
-                    (f64::from(s.total_energy) - expected).abs() < 5e-5 + 3e-5 * expected.abs()
-                );
-            }
-            for (row, calls) in [(3, 1), (4, 0)] {
-                assert_eq!(
-                    LocalOptTermination::from_status(summaries[row].status).unwrap(),
-                    LocalOptTermination::NumericalFailure
-                );
-                assert_eq!(summaries[row].evaluations, calls);
-            }
-        }
-
         thread_local! {
             static TEST_DRAIN_CODE: Cell<i32> = const { Cell::new(700) };
             static TEST_CONTEXT_DRAINS: Cell<usize> = const { Cell::new(0) };
@@ -1141,31 +1037,6 @@ mod linux {
                 local_opt_launch_shape(opt02.kernel_name(), ThreadPerPose, 129, 64, one_block),
                 Err(CudaError::LaunchLimit(_))
             ));
-        }
-
-        #[test]
-        fn ferrum_s0_opt00_batch_spreads_only_within_device_limits() {
-            use crate::GridKernelMapping::ThreadPerPose;
-
-            let shape = |poses, sms, limits| {
-                local_opt_launch_shape(
-                    CudaFunction::FERRUM_S0_OPT00_BATCH_ENTRY,
-                    ThreadPerPose,
-                    poses,
-                    sms,
-                    limits,
-                )
-                .unwrap()
-            };
-            assert_eq!(shape(2, 64, MOCK_LAUNCH_LIMITS), (2, 1));
-            assert_eq!(shape(35, 64, MOCK_LAUNCH_LIMITS), (35, 1));
-            assert_eq!(shape(35, 32, MOCK_LAUNCH_LIMITS), (2, 32));
-
-            let small_grid = CudaLaunchLimits {
-                max_grid_x: 1,
-                ..MOCK_LAUNCH_LIMITS
-            };
-            assert_eq!(shape(16, 64, small_grid), (1, 32));
         }
 
         #[test]
@@ -2120,18 +1991,15 @@ mod linux {
 
         const BLOCK_THREADS: u32 = 128;
         let (block_threads, poses_per_block) = match mapping {
-            // These thread entries use independent per-pose state. Separate
+            // This thread entry uses independent per-pose state. Separate
             // CTAs let a small cohort run across multiple multiprocessors.
             ThreadPerPose
-                if (entry
-                    == crate::CudaLocalOptimizerVariant::Opt02CautiousLbfgs.kernel_name()
-                    || entry == CudaFunction::FERRUM_S0_OPT00_BATCH_ENTRY)
+                if entry == crate::CudaLocalOptimizerVariant::Opt02CautiousLbfgs.kernel_name()
                     && num_poses <= multiprocessor_count
                     && num_poses <= limits.max_grid_x =>
             {
                 (1, 1)
             }
-            ThreadPerPose if entry == CudaFunction::FERRUM_S0_OPT00_BATCH_ENTRY => (32, 32),
             ThreadPerPose => (BLOCK_THREADS, BLOCK_THREADS),
             WarpPerPose => (BLOCK_THREADS, 4),
             BlockPerPose => (BLOCK_THREADS, 1),
@@ -2147,7 +2015,6 @@ mod linux {
         name: String,
     }
     impl CudaFunction {
-        const FERRUM_S0_OPT00_BATCH_ENTRY: &'static str = "fd_ferrum_s0_opt00_batch_f32";
         pub(crate) const POPULATION_SOLVE_ENTRY: &'static str =
             "fd_vina_population_solve_bfgs_thread_f32";
 
@@ -2206,11 +2073,7 @@ mod linux {
         crate::ad4::abi::GridAtom,
         crate::ad4::abi::PoseGrid,
         crate::ad4::abi::AtomResult,
-        crate::ferrum::abi::Site,
         crate::neighbor_abi::Neighbor,
-        crate::ferrum::abi::AtomResult,
-        crate::ferrum::abi::PoseConfig,
-        crate::ferrum::abi::PoseRow,
         crate::FdGridHeaderF32,
         crate::FdLigandAtomTemplateF32,
         crate::FdIntraPairU32,
@@ -2231,14 +2094,6 @@ mod linux {
         type Row: CudaValue + Default;
         const ENTRY: &'static str;
         fn receptor_count(params: Self::Parameters) -> usize;
-    }
-    impl ScoringSite for crate::ferrum::abi::Site {
-        type Parameters = u32;
-        type Row = crate::ferrum::abi::AtomResult;
-        const ENTRY: &'static str = "fd_ferrum_s0_atoms_f32";
-        fn receptor_count(count: u32) -> usize {
-            count as usize
-        }
     }
     impl ScoringSite for crate::ad4::abi::Site {
         type Parameters = crate::ad4::abi::Params;
@@ -2438,198 +2293,6 @@ mod linux {
             oa.copy_to_slice(&mut angles)?;
         }
         Ok((summary[0], t[0], q[0], angles))
-    }
-
-    pub(crate) fn ferrum_opt00(
-        session: &crate::CudaSession,
-        p: &crate::ferrum::PackedOpt,
-    ) -> Result<ScalarSolveOutput, CudaError> {
-        ferrum_solve(session, p, None)?
-            .pop()
-            .ok_or(CudaError::InvalidInput("missing S0 solve output"))
-    }
-
-    pub(crate) fn ferrum_opt00_batch(
-        session: &crate::CudaSession,
-        p: &crate::ferrum::PackedOpt,
-        batch: &crate::ferrum::S0Opt00BatchRequest<'_>,
-    ) -> Result<Vec<ScalarSolveOutput>, CudaError> {
-        ferrum_solve(session, p, Some(batch))
-    }
-
-    fn cohort_span<T>(stride: usize, lanes: usize) -> Result<usize, CudaError> {
-        stride
-            .checked_mul(lanes)
-            .filter(|&n| n <= isize::MAX as usize / mem::size_of::<T>())
-            .ok_or(CudaError::InvalidInput("S0 optimizer cohort span overflow"))
-    }
-
-    fn ferrum_solve(
-        session: &crate::CudaSession,
-        p: &crate::ferrum::PackedOpt,
-        batch: Option<&crate::ferrum::S0Opt00BatchRequest<'_>>,
-    ) -> Result<Vec<ScalarSolveOutput>, CudaError> {
-        use crate::ferrum::abi::{PoseConfig, Site};
-        let ctx = &session.context;
-        let b = &p.batch;
-        let n = batch.map_or(1, |b| b.poses.len());
-        let count = u32::try_from(n)
-            .map_err(|_| CudaError::InvalidInput("S0 optimizer cohort exceeds u32"))?;
-        let threads = if batch.is_some() {
-            local_opt_launch_shape(
-                CudaFunction::FERRUM_S0_OPT00_BATCH_ENTRY,
-                crate::GridKernelMapping::ThreadPerPose,
-                count,
-                ctx.multiprocessor_count,
-                ctx.launch_limits,
-            )?
-            .1
-        } else {
-            ctx.launch_limits.check(1, 1, 1, 0)?;
-            1
-        };
-        let rec_len = cohort_span::<Site>(b.receptor.len(), n)?;
-        let atom_len = cohort_span::<crate::FdVec3F32>(p.atoms.len(), n)?;
-        let vector_len = cohort_span::<f32>(p.vectors, n)?;
-        let hessian_len = cohort_span::<f32>(p.hessian, n)?;
-        let angle_len = cohort_span::<f32>(p.torsions.len(), n)?;
-        cohort_span::<PoseConfig>(1, n)?;
-        cohort_span::<crate::FdLocalOptSummaryF32>(1, n)?;
-        cohort_span::<crate::FdVec4F32>(1, n)?;
-        let mut recs = Vec::with_capacity(rec_len);
-        recs.extend_from_slice(&b.receptor);
-        let mut configs = vec![b.config];
-        let mut orientations = vec![p.orientation];
-        let mut angles = p.torsions.clone();
-        let mut dims = vec![p.atoms.len() as u32, p.joints.len() as u32];
-        let entry = if let Some(batch) = batch {
-            dims.push(
-                u32::try_from(p.hessian)
-                    .map_err(|_| CudaError::InvalidInput("S0 Hessian stride exceeds u32"))?,
-            );
-            let origin = batch.kinematics.reference_coords()[batch.heavy_atoms[0]];
-            for pose in &batch.poses[1..] {
-                pose.validate()
-                    .map_err(|_| CudaError::InvalidInput("invalid S0 base pose"))?;
-                if pose.torsions.len() != p.joints.len() {
-                    return Err(CudaError::InvalidInput("invalid S0 base torsion count"));
-                }
-                let (receptor, config) = crate::ferrum::pack_frame(
-                    batch.receptor,
-                    batch.ligand.len(),
-                    batch.search_box,
-                    origin + pose.translation,
-                )?;
-                let (q, theta) = crate::local_opt::pack_base(pose)?;
-                recs.extend(receptor);
-                configs.push(config);
-                orientations.push(q);
-                angles.extend(theta);
-            }
-            CudaFunction::FERRUM_S0_OPT00_BATCH_ENTRY
-        } else {
-            "fd_ferrum_s0_opt00_f32"
-        };
-        let stream = CudaStream::create(ctx.clone())?;
-        let function = ctx.function(entry)?;
-        let rec = CudaBuffer::from_slice(ctx, &recs)?;
-        let lig = CudaBuffer::from_slice(ctx, &b.ligand)?;
-        let heavy = CudaBuffer::from_slice(ctx, &p.heavy)?;
-        let offsets = CudaBuffer::from_slice(ctx, &b.offsets)?;
-        let neighbors = CudaBuffer::from_slice(ctx, &b.edges)?;
-        let score = CudaBuffer::from_slice(ctx, &configs)?;
-        let atoms = CudaBuffer::from_slice(ctx, &p.atoms)?;
-        let joints = CudaBuffer::from_slice(ctx, &p.joints)?;
-        let moving = CudaBuffer::from_slice(ctx, &p.moving)?;
-        let config = CudaBuffer::from_slice(ctx, &[p.config])?;
-        let trans = CudaBuffer::from_slice(ctx, &vec![p.translation; n])?;
-        let quat = CudaBuffer::from_slice(ctx, &orientations)?;
-        let torsions = CudaBuffer::from_slice(ctx, &angles)?;
-        let dimensions = CudaBuffer::from_slice(ctx, &dims)?;
-        let out_trans = CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), n)?;
-        let out_quat = CudaBuffer::<crate::FdVec4F32>::alloc(ctx.clone(), n)?;
-        let out_torsions = CudaBuffer::<f32>::alloc(ctx.clone(), angle_len.max(1))?;
-        let summary = CudaBuffer::<crate::FdLocalOptSummaryF32>::alloc(ctx.clone(), n)?;
-        let coords = CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), atom_len)?;
-        let grads = CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), atom_len)?;
-        let vectors = CudaBuffer::<f32>::alloc(ctx.clone(), vector_len)?;
-        let hessian = CudaBuffer::<f32>::alloc(ctx.clone(), hessian_len)?;
-        function.launch_counted(
-            &stream,
-            [
-                rec.kernel_argument(),
-                lig.kernel_argument(),
-                heavy.kernel_argument(),
-                offsets.kernel_argument(),
-                neighbors.kernel_argument(),
-                score.kernel_argument(),
-                atoms.kernel_argument(),
-                joints.kernel_argument(),
-                moving.kernel_argument(),
-                config.kernel_argument(),
-                trans.kernel_argument(),
-                quat.kernel_argument(),
-                torsions.kernel_argument(),
-                out_trans.kernel_argument(),
-                out_quat.kernel_argument(),
-                out_torsions.kernel_argument(),
-                summary.kernel_argument(),
-                coords.kernel_argument(),
-                grads.kernel_argument(),
-                vectors.kernel_argument(),
-                hessian.kernel_argument(),
-                dimensions.kernel_argument(),
-            ],
-            count,
-            threads,
-            threads,
-        )?;
-        stream.synchronize()?;
-        let mut t = vec![crate::FdVec3F32::default(); n];
-        let mut q = vec![crate::FdVec4F32::default(); n];
-        let mut angles = vec![0.0; angle_len];
-        let mut result = vec![crate::FdLocalOptSummaryF32::default(); n];
-        summary.copy_to_slice(&mut result)?;
-        out_trans.copy_to_slice(&mut t)?;
-        out_quat.copy_to_slice(&mut q)?;
-        if !angles.is_empty() {
-            out_torsions.copy_to_slice(&mut angles)?;
-        }
-        Ok((0..n)
-            .map(|i| {
-                let nt = p.joints.len();
-                (result[i], t[i], q[i], angles[i * nt..(i + 1) * nt].to_vec())
-            })
-            .collect())
-    }
-
-    pub(crate) fn ferrum_pose_rows(
-        session: &crate::CudaSession,
-        receptor: &[crate::ferrum::abi::Site],
-        ligand: &[crate::ferrum::abi::Site],
-        offsets: &[u32],
-        edges: &[crate::neighbor_abi::Neighbor],
-        params: crate::ferrum::abi::PoseConfig,
-        gradients: bool,
-    ) -> Result<Vec<crate::ferrum::abi::PoseRow>, CudaError> {
-        if receptor.is_empty() || receptor.len() != params.receptor_count as usize {
-            return Err(CudaError::InvalidInput("invalid pose receptor count"));
-        }
-        let entry = if gradients {
-            "fd_ferrum_s0_pose_gradients_f32"
-        } else {
-            "fd_ferrum_s0_pose_values_f32"
-        };
-        score_rows(
-            session,
-            receptor,
-            ligand,
-            offsets,
-            edges,
-            params,
-            params.atoms as usize,
-            entry,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4951,9 +4614,8 @@ mod linux {
 pub use linux::CudaContext;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) use linux::{
-    ad4_grid_opt00, ad4_grid_pose, build_ad4_grid, evaluate_atom_rows, ferrum_opt00,
-    ferrum_opt00_batch, ferrum_pose_rows, run_s0_mc, CudaBuffer, CudaDriver, CudaEvent,
-    CudaFunction, CudaHostPinned, CudaMcKernel, CudaStream, S0PopulationWorkspace,
+    ad4_grid_opt00, ad4_grid_pose, build_ad4_grid, evaluate_atom_rows, CudaBuffer, CudaDriver,
+    CudaEvent, CudaFunction, CudaHostPinned, CudaMcKernel, CudaStream,
 };
 
 /// Explicitly load the driver, initialize it and enumerate hardware.

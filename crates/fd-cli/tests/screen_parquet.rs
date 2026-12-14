@@ -152,14 +152,12 @@ fn cpu_screen_round_trips_multiple_ligands_and_task_local_ranks() {
     for (name, flags) in [
         ("vina", &[][..]),
         (
-            "mixed",
+            "vinardo-rescore",
             &[
                 "--scoring",
                 "vinardo",
                 "--refine-direct",
                 "rescore",
-                "--refine-scoring",
-                "ferrum-s0",
                 "--output-worker",
             ][..],
         ),
@@ -173,12 +171,11 @@ fn cpu_screen_round_trips_multiple_ligands_and_task_local_ranks() {
         }
         let path = preview.to_str().unwrap();
         let inspection = expect_code(invoke(&["inspect-results", path]), 0);
-        let version = if name == "mixed" { 2 } else { 1 };
-        assert!(inspection.contains(&format!("schema = fd-screen-parquet-preview-{version}")));
+        assert!(inspection.contains("schema = fd-screen-parquet-preview-1"));
         assert!(inspection.contains("tasks = 3 rows"));
         assert!(inspection.contains("molecules = 4 rows"));
         assert!(inspection.contains("conformers = 4 rows"));
-        assert_eq!(inspection.contains("scientific = "), name == "mixed");
+        assert!(!inspection.contains("scientific = "));
         expect_code(invoke(&["validate-results", path]), 0);
 
         let tasks = table(&preview, "tasks");
@@ -235,16 +232,16 @@ fn cpu_screen_round_trips_multiple_ligands_and_task_local_ranks() {
         }
         assert_eq!(rows[0][4], rows[2][4]);
         assert_ne!(rows[0][0], rows[2][0]);
-        if name == "mixed" {
-            assert!(tsv.starts_with("pose_id\ttask_id\t"));
-            assert!(tsv
-                .lines()
-                .next()
-                .unwrap()
-                .contains("search_scoring_profile"));
-            assert!(rows.iter().all(|row| row[15] == "vinardo"));
-        }
     }
+
+    let preview = root.0.join("vina");
+    let header = preview.join("manifest.json");
+    let current = fs::read_to_string(&header).unwrap();
+    let future = current.replace("fd-screen-parquet-preview-1", "fd-screen-parquet-preview-2");
+    assert_ne!(future, current);
+    fs::write(header, future).unwrap();
+    let diagnostic = expect_code(invoke(&["validate-results", preview.to_str().unwrap()]), 1);
+    assert!(diagnostic.contains("unsupported result schema"));
 }
 
 #[test]
@@ -306,18 +303,13 @@ fn terminal_failures_and_no_pose_rows_survive_without_structures() {
             &manifest,
             &root.0.join("empty-native"),
             &empty,
-            &[
-                "--refine-direct",
-                "rescore",
-                "--refine-scoring",
-                "ferrum-s0",
-            ],
+            &["--refine-direct", "rescore"],
         ),
         1,
     );
     let path = empty.to_str().unwrap();
     expect_code(invoke(&["validate-results", path]), 0);
-    for name in ["molecules", "conformers", "poses", "scientific"] {
+    for name in ["molecules", "conformers", "poses"] {
         assert!(table(&empty, name).is_empty());
     }
     let scores = root.0.join("empty.tsv");
@@ -350,38 +342,6 @@ fn screen_parquet_usage_errors_precede_native_output() {
             &preview,
             &["--shard-index", "0", "--shard-count", "1"][..],
             "resume or shards",
-        ),
-        (
-            &preview,
-            &[
-                "--refine-direct",
-                "minimize",
-                "--refine-scoring",
-                "ferrum-s0",
-            ][..],
-            "only ferrum-s0",
-        ),
-        (
-            &preview,
-            &[
-                "--refine-direct",
-                "rescore",
-                "--refine-scoring",
-                "ferrum-s0",
-                "--refine-top-k",
-                "1",
-            ][..],
-            "full archive",
-        ),
-        (
-            &preview,
-            &[
-                "--refine-direct",
-                "rescore",
-                "--refine-scoring",
-                "ferrum-s1",
-            ][..],
-            "only ferrum-s0",
         ),
     ] {
         let diagnostic = expect_code(screen(&manifest, &native, path, flags), 2);

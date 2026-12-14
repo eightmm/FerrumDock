@@ -521,6 +521,16 @@ fn components_keep_measured_zero_apart_from_missing_values() {
 #[test]
 fn evaluations_validate_geometry_terms_and_comparability() {
     evaluation(Some(-7.5)).checked().unwrap();
+    let mut unregistered = evaluation(Some(-7.5));
+    unregistered.profile_id = "vinardo".into();
+    unregistered.validate().unwrap();
+    unregistered.profile_id = "unregistered".into();
+    assert_eq!(
+        unregistered.validate(),
+        Err(SchemaError::Invalid(
+            "unregistered scorer profile_id \"unregistered\"".into()
+        ))
+    );
     let mut dup = evaluation(Some(-7.5));
     dup.components
         .push(ScoreComponent::measured("inter", "kcal/mol", 1.0).unwrap());
@@ -1210,20 +1220,6 @@ fn chunk_foreign_keys_and_counts_are_checked_locally() {
         ScoreComponent::measured("reported_torsdof", "count", 2.0).unwrap(),
     ]);
     vina_eval.validate().unwrap();
-    // 4. FerrumScore S0/S1 PhysicalTerms & S1Terms validate cleanly.
-    let mut ferrum_eval = evaluation(Some(-5.0));
-    ferrum_eval.profile_id = "ferrum-s1".into();
-    ferrum_eval.components = vec![
-        ScoreComponent::measured("inter_lj_repulsive", "kcal/mol", 1.2).unwrap(),
-        ScoreComponent::measured("inter_lj_attractive", "kcal/mol", -4.5).unwrap(),
-        ScoreComponent::measured("inter_steric_barrier", "kcal/mol", 0.0).unwrap(),
-        ScoreComponent::measured("intra_lj_repulsive", "kcal/mol", 0.4).unwrap(),
-        ScoreComponent::measured("intra_lj_attractive", "kcal/mol", -1.1).unwrap(),
-        ScoreComponent::measured("hydrophobic", "kcal/mol", -0.6).unwrap(),
-        ScoreComponent::measured("hydrogen_bond", "kcal/mol", -0.4).unwrap(),
-        ScoreComponent::measured("screened_formal_charge", "kcal/mol", 0.0).unwrap(),
-    ];
-    ferrum_eval.validate().unwrap();
     // 5. Canonical comparison_group_id is required and tracks MoleculeRef.chemical_state_id.
     let mut noncanonical = chunk();
     noncanonical.tasks[0].rank_scopes[0].comparison_group_id = "group".into();

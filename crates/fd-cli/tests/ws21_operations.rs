@@ -180,10 +180,7 @@ fn unsupported_cuda_requests_fail_before_opening_inputs_or_creating_output() {
     let out = scratch.0.join("result");
     for (command_name, scoring, mode) in [
         ("score-complex", "ad4", "grid"),
-        ("score-complex", "ferrum-s0", "grid"),
-        ("score-complex", "ferrum-s1", "direct"),
         ("minimize", "vinardo", "direct"),
-        ("minimize", "ferrum-s0", "grid"),
     ] {
         let mut cmd = prepared(command_name, "missing-receptor", "missing-ligand");
         cmd.args([
@@ -437,31 +434,18 @@ fn live_cuda_score_and_minimize_reuse_fixed_pose_grid() {
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
-fn live_ad4_and_ferrum_fixed_pose_cli_report_the_cpu_component_convention() {
-    let profiles: &[(&str, &[&str])] = &[
-        (
-            "ad4",
-            &[
-                "vdw",
-                "hbond",
-                "elec",
-                "desolv",
-                "intermolecular_ad4_kcal_mol",
-                "ad4_inter_plus_tors_kcal_mol",
-            ],
-        ),
-        (
-            "ferrum-s0",
-            &[
-                "inter_lj_repulsive",
-                "inter_lj_attractive",
-                "inter_steric_barrier",
-                "intra_lj_repulsive",
-                "intra_lj_attractive",
-                "ferrum_physical_score",
-            ],
-        ),
-    ];
+fn live_ad4_fixed_pose_cli_reports_the_cpu_component_convention() {
+    let profiles: &[(&str, &[&str])] = &[(
+        "ad4",
+        &[
+            "vdw",
+            "hbond",
+            "elec",
+            "desolv",
+            "intermolecular_ad4_kcal_mol",
+            "ad4_inter_plus_tors_kcal_mol",
+        ],
+    )];
     for &(profile, fields) in profiles {
         let evaluate = |backend| {
             text(

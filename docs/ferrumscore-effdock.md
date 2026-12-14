@@ -1,5 +1,7 @@
 # FerrumScore — first EFF-Dock-derived physical reference
 
+> Historical archive, retired 2026-12-14. Only the FerrumScore-specific claims, CLI and future work in this document are retired. The unrelated geometric contact fingerprint section (#228) remains live.
+
 This implementation increment follows [WS09 #28](https://github.com/eightmm/FerrumDock/pull/28).
 The default Vina/Vinardo and AD4 paths are unchanged. FerrumScore is an
 experimental pose objective, not a calibrated binding-affinity predictor.
@@ -253,7 +255,7 @@ the geometric motivation. Their classifications alone do not define these
 smooth energies. This repository has no admitted complete parameter mapping,
 independent numerical oracle or distribution-rights review for those S2 values.
 A caller's source/rights declaration records provenance and does not independently
-establish licensing or calibration. The [test parameter file](../crates/fd-cli/tests/data/ferrum_s2_synthetic_parameters.json)
+establish licensing or calibration. The [test parameter file](https://github.com/eightmm/FerrumDock/blob/acd814a656ee1d2f961a9d985ac10661b946b30c/crates/fd-cli/tests/data/ferrum_s2_synthetic_parameters.json)
 contains arbitrary synthetic numerical inputs for software tests only.
 
 ### Analytic definition

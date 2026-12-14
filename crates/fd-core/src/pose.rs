@@ -938,6 +938,22 @@ mod tests {
         }
         MolecularKinematics::new(x, Vec3::new(1.5, 2.0, 3.0), j).unwrap()
     }
+    #[test]
+    fn fragment_tree_indices_cover_ordinary_and_over_cap_molecules() {
+        let k = geometry(2);
+        let expected: (&[u32], &[u32]) = (&[2, 0], &[2, 0, 0, 1, 1]);
+        assert_eq!(k.fragment_tree_indices(), Some(expected));
+        let coords = (0..130).map(|i| Vec3::new(i as f64, 0.0, 0.0)).collect();
+        let joints = (0..65)
+            .map(|j| TorsionJoint {
+                parent_atom: 2 * j,
+                child_atom: 2 * j + 1,
+                moving_atoms: vec![2 * j + 1],
+            })
+            .collect();
+        let wide = MolecularKinematics::new(coords, Vec3::ZERO, joints).unwrap();
+        assert!(wide.fragment_tree_indices().is_none());
+    }
     fn energy(x: &[Vec3]) -> f64 {
         x.iter()
             .enumerate()

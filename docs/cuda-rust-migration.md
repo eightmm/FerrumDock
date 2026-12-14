@@ -204,10 +204,19 @@ explicitly to refresh the bundle.
 
 ## 4. Incremental implementation / CLI-agent work items
 
-Wave H supplies a single candidate module,
+The current bundle has 35 entry points built from 27 source files, targets
+`sm_75` with PTX ISA 7.0 and records its hashes in the
+[manifest](../kernels/rust-ptx/manifest.json). It contains no FerrumScore
+kernels. The host stays on Rust 1.85.1 and the device toolchain on 1.99.1. The
+Linux maintainer [builder](../tools/build-kernels/build_rust_ptx.sh) holds an
+`flock` lock on the kernel crate, so a concurrent build in the same checkout
+exits with an error. The Wave H
+description below and the CUDA test counts in section 8 are historical.
+
+Wave H supplied a single candidate module,
 [`fd_cuda_kernels.ptx`](../kernels/rust-ptx/fd_cuda_kernels.ptx), with PTX
-ISA 7.0 and target `sm_75`. Its [manifest](../kernels/rust-ptx/manifest.json)
-records 11 exports, hashes, cuda-rust revision and Rust 1.99.1. The explicit
+ISA 7.0 and target `sm_75`. Its Wave H manifest
+recorded 11 exports, hashes, cuda-rust revision and Rust 1.99.1. The explicit
 [builder](../tools/build-kernels/build_rust_ptx.sh) checks the target, ISA and
 exports. The [device package](../device/fd-cuda-kernels/Cargo.toml) is excluded
 from the root workspace and pins `cuda-device` in its separate lockfile.

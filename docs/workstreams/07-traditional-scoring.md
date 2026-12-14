@@ -6,7 +6,7 @@ Status: Draft implementation plan; no implementation or new test execution. Base
 
 Vina/Vinardo analytic FP64 direct and CPU grid + CUDA grid/local optimization already work; FD-003.04 has four crystal-pose comparisons, Vinardo convergence and cutoff quantization evidence, but lacks full upstream per-term/gradient/exclusion parity and upstream spline-table mode. fd-scoring/src/oracle.rs exists; extend it instead of creating a second reference framework. The historical comparison against PyPI Vina 1.2.7 is limited to four complexes. AD4 pair evaluator, CPU FP64 Ad4ReceptorGrid and strict AutoGrid map importer (ad4_map.rs) are already implemented; ad4.rs is a radial reference with angular factor 1 and documented omissions. Do not redo pair/grid/map parsing; verify actual upstream semantics and wire the molecular objective.
 
-Preserve two lanes: traditional Vina/Vinardo/AD4 with their pinned type labels/parameters/typing/energy convention, and independent FerrumScore (WS09). Do not replace AD/XS with RDKit feature approximation in traditional modes. RDKit/Meeko preparation remains optional and may supply explicitly validated upstream-compatible types.
+Preserve traditional Vina/Vinardo/AD4 with their pinned type labels/parameters/typing/energy convention. Do not replace AD/XS with RDKit feature approximation in traditional modes. RDKit/Meeko preparation remains optional and may supply explicitly validated upstream-compatible types.
 
 ## Vina/Vinardo increments
 

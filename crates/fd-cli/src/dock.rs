@@ -4,8 +4,6 @@
 
 mod ad4_search;
 mod candidate_audit;
-mod ferrum_refine;
-mod ferrum_search;
 mod pockets;
 mod population;
 mod ragged_mc;
@@ -65,10 +63,10 @@ use crate::ensemble_dock::PairAttempts;
 use crate::ensemble_output::{PairCandidate, SearchEvaluations, StartRecord};
 use crate::manifest::SearchOptInSummary;
 use crate::manifest::{
-    check_output_dir_writable, format_manifest_json, format_scores_tsv_profiled, json_escape,
-    write_atomic_artifact, write_cpu_thread_budget, CudaExecutionSummary, EffortSummary,
-    MoleculeInputSummary, PoseGeometrySummary, PoseRefinementRecord, RefinementSelection,
-    RunManifestInput, RunStatus, SearchStrategyBudget, TimingSummaryMs,
+    check_output_dir_writable, format_manifest_json, format_scores_tsv_with_refinement,
+    json_escape, write_atomic_artifact, write_cpu_thread_budget, CudaExecutionSummary,
+    EffortSummary, MoleculeInputSummary, PoseGeometrySummary, PoseRefinementRecord,
+    RefinementSelection, RunManifestInput, RunStatus, SearchStrategyBudget, TimingSummaryMs,
 };
 use crate::restraints_json::{load_restraints_file, RestraintsFile};
 use crate::writer::{format_poses_pdbqt, format_poses_sdf, OutputMetadata, PoseOutputRecord};
@@ -2025,7 +2023,6 @@ pub(crate) struct SearchOptIns {
     pub(crate) audit_resident_candidates: bool,
     pub(crate) audit_every_step: bool,
     pub(crate) admit_final_current: bool,
-    pub(crate) ferrum_refine: Option<ferrum_refine::Request>,
     pub(crate) parquet_dir: Option<PathBuf>,
     /// `--result-schema v1`: publish canonical `fd-result-v1` instead of the preview.
     pub(crate) canonical_results: bool,
@@ -3528,7 +3525,6 @@ pub(crate) struct PreparedDock {
     /// Canonical multi-seed capture: the finalized run record is kept in memory
     /// instead of publishing a per-seed dataset.
     manifest_capture: Option<std::sync::Mutex<Option<RunManifestInput>>>,
-    ferrum_refine: Option<std::sync::Arc<ferrum_refine::Prepared>>,
     search_box: SearchBox,
     box_source: String,
     system: MolecularSystem,
@@ -3809,12 +3805,7 @@ impl PreparedDock {
         let ligand = inputs(&cfg.ligand_path)?;
         let parquet_sources = match &cfg.opt_ins.parquet_dir {
             Some(_) => {
-                crate::result_dataset::check_size(
-                    &receptor,
-                    &ligand,
-                    cfg.num_modes,
-                    cfg.opt_ins.ferrum_refine.is_some(),
-                )?;
+                crate::result_dataset::check_size(&receptor, &ligand, cfg.num_modes)?;
                 Some(if cfg.opt_ins.canonical_results {
                     ParquetSources::Canonical([
                         crate::result_dataset::VerifiedInput::from_snapshot(&receptor),
@@ -3883,16 +3874,6 @@ impl PreparedDock {
             profile,
         )
         .map_err(|e| usage_err(format!("cannot construct molecular system: {e}")))?;
-        let ferrum_refine = cfg
-            .opt_ins
-            .ferrum_refine
-            .as_ref()
-            .map(|request| {
-                request
-                    .prepare(&receptor, &ligand, search_box)
-                    .map(std::sync::Arc::new)
-            })
-            .transpose()?;
         let restraint_set = match &cfg.opt_ins.restraints {
             Some(file) => Some(
                 file.resolve(&receptor, &ligand, &system)
@@ -4002,7 +3983,6 @@ impl PreparedDock {
             ligand_bytes,
             parquet_sources: None,
             manifest_capture: None,
-            ferrum_refine,
             search_box,
             box_source: box_source.as_str().to_owned(),
             system,
@@ -4018,12 +3998,7 @@ impl PreparedDock {
         })
     }
 
-    fn publish_manifest(
-        &self,
-        out: &Path,
-        run: &RunManifestInput,
-        searched: &[CandidatePose],
-    ) -> Result<(), (u8, String)> {
+    fn publish_manifest(&self, out: &Path, run: &RunManifestInput) -> Result<(), (u8, String)> {
         let text = format_manifest_json(run).map_err(exec_err)?;
         let manifest = write_atomic_artifact(out, "manifest.json", "json", text.as_bytes())
             .map_err(exec_err)?;
@@ -4050,7 +4025,6 @@ impl PreparedDock {
                         &text,
                         (&self.receptor, &self.receptor_bytes, rec),
                         (&self.ligand, &self.ligand_bytes, lig),
-                        searched,
                     )
                 }
                 _ => {
@@ -4129,7 +4103,6 @@ impl PreparedDock {
             ligand_bytes: self.ligand_bytes.clone(),
             parquet_sources: None,
             manifest_capture: None,
-            ferrum_refine: self.ferrum_refine.clone(),
             search_box: self.search_box,
             box_source: self.box_source.clone(),
             system: self.system.clone(),
@@ -6272,19 +6245,6 @@ impl PreparedDock {
             self.system.ligand_sites.len(),
         );
 
-        let refine_profile = self
-            .ferrum_refine
-            .as_ref()
-            .map(|p| crate::manifest::RefineProfile {
-                requested: p.label,
-                profile_id: p.model.profile_id(),
-                features_sha256: p.features_sha256.clone(),
-                parameters_sha256: p.parameters_sha256.clone(),
-            });
-        let profile_labels = refine_profile
-            .as_ref()
-            .map(|p| (cfg.scoring.as_str(), p.profile_id));
-
         let acc = &search.accounting;
         let acc_total_evals = acc
             .total_joint_evaluations
@@ -6372,7 +6332,6 @@ impl PreparedDock {
                 optimizer: cfg.optimizer.as_str().to_owned(),
                 scoring_profile: cfg.scoring.as_str().to_owned(),
                 refine_direct: refine_direct.as_str().to_owned(),
-                refine_profile: refine_profile.clone(),
                 refine_selection,
                 opt_ins: cfg.opt_ins.summary(),
                 grid_cache: grid_cache.to_owned(),
@@ -6419,10 +6378,9 @@ impl PreparedDock {
                 &mut spend.profile,
                 |p| &mut p.artifact_format,
                 || {
-                    format_scores_tsv_profiled(
+                    format_scores_tsv_with_refinement(
                         &empty_poses,
                         (refine_direct != RefineDirectMode::None).then_some(empty_refs),
-                        profile_labels,
                         cfg.optimizer.as_str(),
                     )
                 },
@@ -6472,7 +6430,6 @@ impl PreparedDock {
                             vec![scores_art],
                             Some(diagnostics),
                         ),
-                        &[],
                     )
                 },
             )?;
@@ -6558,7 +6515,7 @@ impl PreparedDock {
                 })();
                 let refine_direct_ms = refine_start.elapsed().as_secs_f64() * 1000.0;
                 spend.ms = refine_direct_ms;
-                let mut outcome = refined?;
+                let outcome = refined?;
                 if outcome.pose_records.is_empty() {
                     publish_no_valid_pose(
                         spend,
@@ -6571,31 +6528,6 @@ impl PreparedDock {
                     return Err(exec_err(
                         "no_valid_pose: no refined pose passed strict canonical feasibility and geometry validation",
                     ));
-                }
-                if self.ferrum_refine.is_some() {
-                    let by_id: BTreeMap<_, _> = search
-                        .candidates
-                        .iter()
-                        .enumerate()
-                        .map(|(i, c)| (c.candidate_id, (i + 1, c)))
-                        .collect();
-                    for (pose, row) in outcome
-                        .pose_records
-                        .iter()
-                        .zip(&mut outcome.pose_refinements)
-                    {
-                        let (rank, candidate) = by_id
-                            .get(&(pose.candidate_id as u64))
-                            .ok_or_else(|| exec_err("missing search candidate for refined pose"))?;
-                        let rmsd = compute_rmsd(
-                            &search.candidates[0].heavy_coords,
-                            &candidate.heavy_coords,
-                            &self.search_cfg.rmsd_metric,
-                        )
-                        .map_err(exec_err)?
-                        .rmsd_angstrom;
-                        row.search_rank_rmsd = Some((*rank, rmsd));
-                    }
                 }
                 (
                     outcome.pose_records,
@@ -6622,28 +6554,14 @@ impl PreparedDock {
             &mut spend.profile,
             |p| &mut p.artifact_format,
             || {
-                let (pdbqt_text, sdf_text) = if let Some(labels) = profile_labels {
-                    crate::writer::ferrum_refined_structures(
-                        &self.ligand,
-                        &pose_records,
-                        &out_meta,
-                        labels,
-                        &pose_refinements,
-                    )
-                    .map_err(exec_err)?
-                } else {
-                    (
-                        format_poses_pdbqt(&self.ligand, &pose_records, &out_meta)
-                            .map_err(exec_err)?,
-                        format_poses_sdf(&self.ligand, &pose_records, &out_meta)
-                            .map_err(exec_err)?,
-                    )
-                };
-                let tsv_text = format_scores_tsv_profiled(
+                let (pdbqt_text, sdf_text) = (
+                    format_poses_pdbqt(&self.ligand, &pose_records, &out_meta).map_err(exec_err)?,
+                    format_poses_sdf(&self.ligand, &pose_records, &out_meta).map_err(exec_err)?,
+                );
+                let tsv_text = format_scores_tsv_with_refinement(
                     &pose_records,
                     (refine_direct != RefineDirectMode::None)
                         .then_some(pose_refinements.as_slice()),
-                    profile_labels,
                     cfg.optimizer.as_str(),
                 )
                 .map_err(exec_err)?;
@@ -6707,7 +6625,7 @@ impl PreparedDock {
                         && search.stop_reason == SearchStopReason::EvaluationBudgetExhausted)
                         .then(|| "search evaluation budget exhausted".to_owned()),
                 );
-                self.publish_manifest(out_dir, &manifest, &search.candidates)?;
+                self.publish_manifest(out_dir, &manifest)?;
                 Ok::<_, (u8, String)>(manifest)
             },
         )?;
@@ -6753,19 +6671,6 @@ impl PreparedDock {
         rotor_weight: f64,
         spend: &mut RefinementSpend,
     ) -> Result<DirectRefineOutcome, (u8, String)> {
-        if let Some(ferrum) = &self.ferrum_refine {
-            let evaluator = ferrum_refine::Evaluator::new(ferrum, &self.system);
-            let outcome = self.refine_candidates_direct_with(
-                &evaluator,
-                &evaluator.calls,
-                candidates,
-                mode,
-                torsion_acc,
-                rotor_weight,
-            );
-            spend.direct_evaluations = evaluator.calls.get();
-            return outcome;
-        }
         let direct_evaluator = CpuDirectEvaluator::new(&self.system, &self.heavy_indices);
         let result = self.refine_candidates_direct_with(
             &direct_evaluator,
@@ -6874,11 +6779,7 @@ impl PreparedDock {
             };
 
             let direct_breakdown = direct_energy_breakdown(&final_state.direct_energy);
-            let rank_energy = if self.ferrum_refine.is_some() {
-                direct_breakdown.intermolecular + direct_breakdown.intramolecular
-            } else {
-                direct_breakdown.search_objective
-            };
+            let rank_energy = direct_breakdown.search_objective;
             let rank_eligible = if strict {
                 final_state.feasible
                     && validate_geometry(
@@ -6976,19 +6877,15 @@ impl PreparedDock {
         let mut pose_records = Vec::with_capacity(refined.len());
         let mut pose_refinements = Vec::with_capacity(refined.len());
         for (idx, item) in refined.iter().enumerate() {
-            let direct_score = if self.ferrum_refine.is_some() {
-                ferrum_refine::reported(&item.direct_breakdown, torsion_acc)
-            } else {
-                report_score(
-                    &item.direct_breakdown,
-                    ReportingMode::Docking {
-                        best_pose_intra_energy: best_direct_intra,
-                    },
-                    torsion_acc,
-                    rotor_weight,
-                )
-                .map_err(exec_err)?
-            };
+            let direct_score = report_score(
+                &item.direct_breakdown,
+                ReportingMode::Docking {
+                    best_pose_intra_energy: best_direct_intra,
+                },
+                torsion_acc,
+                rotor_weight,
+            )
+            .map_err(exec_err)?;
             let rmsd_from_best = if idx == 0 {
                 0.0
             } else {
@@ -7012,7 +6909,6 @@ impl PreparedDock {
                 feasible: item.feasible,
             });
             pose_refinements.push(PoseRefinementRecord {
-                search_rank_rmsd: None,
                 direct_intermolecular: direct_score.intermolecular,
                 direct_intramolecular: direct_score.intramolecular,
                 direct_reported_score: direct_score.reported_score,
@@ -7354,17 +7250,11 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             || crate::ensemble_dock::requested(args)
             || args
                 .windows(2)
-                .any(|w| w[0] == "--scoring" && matches!(w[1].as_str(), "ferrum-s0" | "ad4")))
+                .any(|w| w[0] == "--scoring" && w[1] == "ad4"))
     {
         return Err(usage_err(format!(
             "{SEARCH_EVALUATION_BUDGET_FLAG} supports only single-pair Vina or Vinardo dock"
         )));
-    }
-    if args
-        .windows(2)
-        .any(|w| w[0] == "--scoring" && w[1] == "ferrum-s0")
-    {
-        return ferrum_search::run(args);
     }
     if args
         .windows(2)
@@ -7465,12 +7355,6 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     println!("scoring = {}", cfg.scoring.as_str());
     if summary.refine_direct != RefineDirectMode::None {
         println!("refine_direct = {}", summary.refine_direct.as_str());
-        if let Some(profile) = &prepared.ferrum_refine {
-            println!("refine_scoring = {}", profile.label);
-            println!("search_scoring = {}", cfg.scoring.as_str());
-            println!("refine_profile_id = {}", profile.model.profile_id());
-            println!("reported_score_profile_id = {}", profile.model.profile_id());
-        }
     }
     println!("seed = {}", cfg.seed);
     println!("budget_policy = {}", cfg.budget_policy());
@@ -7754,22 +7638,9 @@ fn run_multiseed_dock(
     let mean_score = (!completed_scores.is_empty())
         .then(|| completed_scores.iter().map(|(_, s)| *s).sum::<f64>() / (completed_count as f64));
 
-    let refine_profile = prepared_seeds[0].ferrum_refine.as_ref();
-    let direct_evaluations = |o: &SeedRunOutcome| match o {
-        SeedRunOutcome::Completed(s) => s.direct_refine_evaluations,
-        SeedRunOutcome::Failed {
-            direct_evaluations, ..
-        } => *direct_evaluations,
-    };
     let mut tsv = String::from(
         "seed\tstatus\tbest_reported_score\tmodes_written\ttotal_evaluations\ttotal_ms\tout_dir\n",
     );
-    if refine_profile.is_some() {
-        tsv.pop();
-        tsv.push_str(
-            "\tsearch_scoring_profile\treported_score_profile_id\tdirect_refine_evaluations\n",
-        );
-    }
     for (&seed, outcome) in seeds.iter().zip(&outcomes) {
         match outcome {
             SeedRunOutcome::Completed(summary) => tsv.push_str(&format!(
@@ -7786,15 +7657,6 @@ fn run_multiseed_dock(
             } => tsv.push_str(&format!(
                 "{seed}\tfailed\t-\t0\t{total_evaluations}\t{total_ms:.3}\tseeds/seed_{seed}\n",
             )),
-        }
-        if let Some(profile) = refine_profile {
-            tsv.pop();
-            tsv.push_str(&format!(
-                "\t{}\t{}\t{}\n",
-                cfg.scoring.as_str(),
-                profile.model.profile_id(),
-                direct_evaluations(outcome)
-            ));
         }
     }
     write_atomic_artifact(out_dir, "multi_seed_summary.tsv", "tsv", tsv.as_bytes())
@@ -7852,20 +7714,6 @@ fn run_multiseed_dock(
         "  \"search_strategy\": {},\n",
         json_escape(cfg.search_strategy.strategy_id_str())
     ));
-    if let Some(profile) = refine_profile {
-        let calls: usize = outcomes.iter().map(direct_evaluations).sum();
-        let profile_id = json_escape(profile.model.profile_id());
-        json.push_str(&format!("  \"search_scoring_profile\": {},\n  \"refine_scoring\": {},\n  \"refine_profile_id\": {profile_id},\n  \"reported_score_profile_id\": {profile_id},\n  \"direct_refine_evaluations\": {calls},\n",
-            json_escape(cfg.scoring.as_str()), json_escape(profile.label)));
-        for (name, hash) in [
-            ("features_sha256", &profile.features_sha256),
-            ("refine_parameters_sha256", &profile.parameters_sha256),
-        ] {
-            if let Some(hash) = hash {
-                json.push_str(&format!("  \"{name}\": {},\n", json_escape(hash)));
-            }
-        }
-    }
     if cfg.opt_ins.resident_lga {
         json.push_str(&format!(
             "  \"rng_policy\": {},\n",
@@ -7992,11 +7840,8 @@ fn run_multiseed_dock(
         };
         let seed = seeds[entry.seed_index];
         let comma = if i + 1 < ensemble.len() { "," } else { "" };
-        let pooled_score = if refine_profile.is_some() {
-            entry.pose.reported_score
-        } else {
-            (entry.pose.interaction_energy - ensemble[0].pose.intramolecular) / entry.pose.divisor
-        };
+        let pooled_score =
+            (entry.pose.interaction_energy - ensemble[0].pose.intramolecular) / entry.pose.divisor;
         json.push_str(&format!(
             "    {{\"ensemble_rank\": {}, \"seed\": {seed}, \"seed_rank\": {}, \"pooled_reported_score\": {:.6}, \"seed_reported_score\": {:.6}, \"rmsd_from_ensemble_best\": {:.6}, \"out_dir\": {}}}{comma}\n",
             i + 1,
@@ -8155,12 +8000,6 @@ fn run_multiseed_dock(
     }
     println!("optimizer = {}", prepared_seeds[0].optimizer().as_str());
     println!("scoring = {}", cfg.scoring.as_str());
-    if let Some(profile) = refine_profile {
-        println!("search_scoring = {}", cfg.scoring.as_str());
-        println!("refine_scoring = {}", profile.label);
-        println!("refine_profile_id = {}", profile.model.profile_id());
-        println!("reported_score_profile_id = {}", profile.model.profile_id());
-    }
     println!("budget_policy = {}", cfg.budget_policy());
     println!("mc_steps = {}", prepared_seeds[0].resolved_mc_steps());
     println!("local_evals = {}", prepared_seeds[0].resolved_local_evals());
@@ -8287,7 +8126,6 @@ fn parse_search_opt_ins(
         audit_resident_candidates: false,
         audit_every_step: false,
         admit_final_current: false,
-        ferrum_refine: None,
         parquet_dir: None,
         canonical_results: false,
         device_diversity: false,
@@ -8337,9 +8175,6 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--scoring",
         "--refine-direct",
         "--refine-top-k",
-        "--refine-scoring",
-        "--ferrum-features",
-        "--ferrum-s2-parameters",
         "--restraints-json",
         "--init-sampler",
         "--precondition",
@@ -8718,18 +8553,15 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         }
         crate::result_dataset::check_destination(path, Path::new(&out_dir)).map_err(usage_err)?;
     }
-    opt_ins.ferrum_refine = ferrum_refine::Request::parse(&values, refine_direct)?;
     opt_ins.canonical_results = match values.get("--result-schema").map(String::as_str) {
         None => false,
         Some(schema @ ("preview" | "v1")) => {
             if opt_ins.parquet_dir.is_none() {
                 return Err(usage_err("--result-schema requires --parquet-dir"));
             }
-            if schema == "v1"
-                && (opt_ins.ferrum_refine.is_some() || refine_direct == RefineDirectMode::Minimize)
-            {
+            if schema == "v1" && refine_direct == RefineDirectMode::Minimize {
                 return Err(usage_err(
-                    "--result-schema v1 supports --refine-direct none or rescore with the Vina/Vinardo profile; minimize and Ferrum refinement are not implemented",
+                    "--result-schema v1 supports --refine-direct none or rescore with the Vina/Vinardo profile; minimize refinement is not implemented",
                 ));
             }
             schema == "v1"
@@ -8740,16 +8572,6 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             )));
         }
     };
-    if opt_ins.parquet_dir.is_some()
-        && opt_ins.ferrum_refine.is_some()
-        && (backend != BackendKind::Cpu
-            || refine_selection.is_some()
-            || opt_ins.restraints.is_some())
-    {
-        return Err(usage_err(
-            "mixed-profile --parquet-dir requires CPU search without --refine-top-k or --restraints-json",
-        ));
-    }
     let seed = seeds[0];
     // Resident MC is CUDA-only (validated above) and never combined with
     // resident CSA/LGA, so this policy cannot reach CPU or host-MC runs.
@@ -8778,7 +8600,6 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             resident: resident_mc || resident_csa || resident_lga,
             policy_preset: policy_preset.is_some(),
             canonical_output: opt_ins.parquet_dir.is_some(),
-            mixed_profile: opt_ins.ferrum_refine.is_some(),
             restraints: opt_ins.restraints.is_some(),
             init_sampler,
             precondition: opt_ins.precondition,
@@ -8906,7 +8727,6 @@ struct SearchEvaluationBudgetContext {
     resident: bool,
     policy_preset: bool,
     canonical_output: bool,
-    mixed_profile: bool,
     restraints: bool,
     init_sampler: InitSamplerKind,
     precondition: PreconditionKind,
@@ -8935,8 +8755,6 @@ fn parse_search_evaluation_budget(
         Some("requires a single seed")
     } else if ctx.resident || ctx.device_diversity || ctx.candidate_tracing {
         Some("cannot be combined with resident or CUDA population options")
-    } else if ctx.mixed_profile {
-        Some("cannot be combined with --refine-scoring")
     } else if ctx.policy_preset {
         Some("cannot be combined with --policy-preset")
     } else if ctx.canonical_output {
@@ -10091,30 +9909,6 @@ mod tests {
         assert_eq!(preset.exhaustiveness, flag.exhaustiveness);
         assert_eq!(preset.opt_ins.auto_budget, flag.opt_ins.auto_budget);
         assert!(parse_dock_args(&base_args(&["--policy-preset", "legacy@1"])).is_ok());
-    }
-
-    #[test]
-    fn ferrum_s0_dock_requires_cuda_mc_and_opt00() {
-        for (args, expected) in [
-            (vec![], "--backend cuda"),
-            (vec!["--backend", "cuda", "--optimizer", "opt01"], "opt00"),
-            (
-                vec![
-                    "--backend",
-                    "cuda",
-                    "--resident-mc",
-                    "--search-strategy",
-                    "lga",
-                ],
-                "--search-strategy mc",
-            ),
-            (vec!["--backend", "cuda", "--spacing", "0.5"], "--spacing"),
-        ] {
-            let mut options = vec!["--scoring", "ferrum-s0"];
-            options.extend(args);
-            let (_, message) = run(&base_args(&options)).unwrap_err();
-            assert!(message.contains(expected), "{message}");
-        }
     }
 
     #[test]

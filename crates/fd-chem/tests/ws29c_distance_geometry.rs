@@ -866,11 +866,7 @@ fn embedded_adapter_rejects_foreign_unsupported_and_invalid_inputs() {
     conformer
         .prepared_molecule(&original, NativeProfile::Vina)
         .unwrap();
-    for profile in [
-        NativeProfile::Vinardo,
-        NativeProfile::Ad4,
-        NativeProfile::FerrumS0,
-    ] {
+    for profile in [NativeProfile::Vinardo, NativeProfile::Ad4] {
         assert!(matches!(
             conformer.prepared_molecule(&original, profile),
             Err(Error::Input(_))
@@ -975,7 +971,6 @@ fn assert_prepared_member_bitwise_eq(left: &PreparedMember, right: &PreparedMemb
     }
     assert_eq!(ls.xs_types(), rs.xs_types());
     assert_eq!(ls.ad4_sites(), rs.ad4_sites());
-    assert_eq!(ls.ferrum_sites(), rs.ferrum_sites());
 }
 
 #[test]
@@ -999,7 +994,6 @@ fn prepared_ensemble_retains_deterministic_multi_member_receipts_without_quantiz
         NativeProfile::Vina,
         NativeProfile::Vinardo,
         NativeProfile::Ad4,
-        NativeProfile::FerrumS0,
     ] {
         let prepared = embed_and_prepare(&pentane, options, profile).unwrap();
         let via_ensemble = embedded.prepare(&pentane, profile).unwrap();
@@ -1813,11 +1807,7 @@ fn prepared_member_typed_adapter_rejects_unsupported_foreign_and_desynchronized_
     let kekule = parse_smiles("C1=CC=CC=C1[C@H](O)CCN").unwrap();
     let opposite = parse_smiles("c1ccccc1[C@@H](O)CCN").unwrap();
 
-    for profile in [
-        NativeProfile::Vinardo,
-        NativeProfile::Ad4,
-        NativeProfile::FerrumS0,
-    ] {
+    for profile in [NativeProfile::Vinardo, NativeProfile::Ad4] {
         let non_vina = embed_and_prepare(&aromatic, EmbedOptions::default(), profile).unwrap();
         assert!(matches!(
             non_vina.members[0].prepared_molecule(&aromatic),

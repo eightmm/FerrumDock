@@ -32,9 +32,6 @@ pub enum Profile {
     Vina,
     Vinardo,
     Ad4,
-    FerrumS0,
-    FerrumS1,
-    FerrumS2,
 }
 
 macro_rules! labels {
@@ -64,7 +61,6 @@ labels!(ObjectiveMode { Direct => "direct", Grid => "grid" });
 labels!(Backend { Cpu => "cpu", Cuda => "cuda" });
 labels!(Profile {
     Vina => "vina", Vinardo => "vinardo", Ad4 => "ad4",
-    FerrumS0 => "ferrum-s0", FerrumS1 => "ferrum-s1", FerrumS2 => "ferrum-s2",
 });
 
 impl From<ScoringProfileId> for Profile {
@@ -152,7 +148,7 @@ const TABLE: &[Row] = &[
         operations: &[Score],
         mode: Direct,
         backend: Cpu,
-        profiles: &[Vina, Vinardo, Ad4, FerrumS0, FerrumS1, FerrumS2],
+        profiles: &[Vina, Vinardo, Ad4],
         scope: Full,
     },
     Row {
@@ -170,7 +166,7 @@ const TABLE: &[Row] = &[
         operations: &[Score],
         mode: Direct,
         backend: Cuda,
-        profiles: &[Vina, Vinardo, Ad4, FerrumS0],
+        profiles: &[Vina, Vinardo, Ad4],
         scope: Full,
     },
     Row {
@@ -188,7 +184,7 @@ const TABLE: &[Row] = &[
         operations: &[Minimize],
         mode: Direct,
         backend: Cpu,
-        profiles: &[Vina, Vinardo, Ad4, FerrumS0, FerrumS1, FerrumS2],
+        profiles: &[Vina, Vinardo, Ad4],
         scope: Full,
     },
     Row {
@@ -208,15 +204,6 @@ const TABLE: &[Row] = &[
         backend: Cuda,
         profiles: &[Vina, Vinardo, Ad4],
         scope: Full,
-    },
-    Row {
-        evidence: Unmeasured,
-        status: Experimental,
-        operations: &[Dock],
-        mode: Direct,
-        backend: Cuda,
-        profiles: &[FerrumS0],
-        scope: SingleSeedMcOpt00,
     },
     Row {
         evidence: CpuCiReference,

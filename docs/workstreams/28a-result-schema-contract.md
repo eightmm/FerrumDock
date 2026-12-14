@@ -210,10 +210,10 @@ the canonical identity digest payloads.
 | --- | --- | --- |
 | `vina`, `vinardo` | Direct, grid | Molecular totals, intramolecular reference, box and constraint penalties, search objective, reporting quantities and reported score. `rank_energy` is optional when a separate rank value exists. Pair-level shape values stay outside molecular rows. |
 | `ad4` | Direct, grid, imported AutoGrid | Weighted `vdw`, `hbond`, `elec` and `desolv` are intermolecular terms. Both map modes require these splits to be `NotEvaluated`. Explicit `intra_*` terms preserve the analytic ligand split. The imported-map pose evaluator always computes these terms, the ligand total, box penalty and search objective. The fixed-pose direct and native-grid producers may omit parts of that breakdown. |
-| `ferrum-s0` | Direct | Five physical terms. Positional search output can carry box penalty and search objective independently of the physical score. |
-| `ferrum-s1` | Direct | Five physical terms and three measured interaction terms with the `interaction_` prefix. Partial S1 requires `Unsupported` for `pi_stacking`, `cation_pi`, `halogen_bond`, `metal_coordination` and `torsion_strain`. |
+| `ferrum-s0` | Direct | Retired historical row. Five physical terms. Positional search output can carry box penalty and search objective independently of the physical score. |
+| `ferrum-s1` | Direct | Retired historical row. Five physical terms and three measured interaction terms with the `interaction_` prefix. Partial S1 requires `Unsupported` for `pi_stacking`, `cation_pi`, `halogen_bond`, `metal_coordination` and `torsion_strain`. |
 
-All five profiles use kcal/mol with lower scores preferred. Torsion counts,
+The three registered profiles and the two retired rows use kcal/mol with lower scores preferred. Torsion counts,
 rotational weight and the conformational divisor are dimensionless. Each
 required term has an explicit availability even when its value is missing.
 A finite known value carries no reason and preserves the sign of zero. For an

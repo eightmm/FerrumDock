@@ -7,7 +7,7 @@
 FerrumDock docks flexible small molecules against rigid protein receptor
 structures. Its Rust CLI scores and minimizes prepared poses, docks individual
 complexes, and screens task manifests. Vina and Vinardo are the standard
-search objectives. CUDA also supports single-seed FerrumScore S0 docking.
+search objectives.
 The CUDA backend uses bundled Rust-authored PTX. Run manifests
 record the resolved search path and, for CUDA, kernel provenance.
 [CLI and artifacts](docs/cli-and-artifacts.md)
@@ -78,11 +78,10 @@ to check module loading and run a numerical smoke test. Single-seed docking
 can also write a preview Parquet dataset with `--parquet-dir NEW_DIR`. Canonical
 `fd-result-v1` is opt-in on Linux with `--result-schema v1`. Single-seed canonical `dock`
 accepts CPU or CUDA, while canonical multi-seed `dock` and `screen` are CPU only. See
-[Wave 2 results](#wave-2-results-2026-12-13). On Linux,
-preview-2 covers CPU Vina or Vinardo grid search followed by full-archive
-`--refine-direct rescore --refine-scoring ferrum-s0`. It retains separate
-search and final score identities and independently replays S0 in FP64.
-Use the full retained archive without `--refine-top-k` or `--restraints-json`.
+[Wave 2 results](#wave-2-results-2026-12-13). FerrumScore was retired on
+2026-12-14 and its code, including S0, S1 and S2, was removed. Reading a
+preview-2 dataset now fails closed. Preview-1 and `fd-result-v1` datasets
+are retained, and the default search is unchanged.
 [Result dataset](docs/result-dataset.md) · [CLI and artifacts](docs/cli-and-artifacts.md) · [CUDA kernels](kernels/README.md)
 
 ## CLI commands
@@ -115,10 +114,6 @@ Use `ferrumdock --help` and command help for the current options. Use
   `--backend cuda --init-sampler halton --rmsd-metric direct` with the matching
   `--search-strategy` and `--resident-csa` or `--resident-lga`. These two paths
   use Vina or Vinardo grids and the `opt00` local optimizer.
-  `dock --backend cuda --scoring ferrum-s0` uses direct S0 with a single-seed
-  host MC controller and CUDA opt00 cohorts. Explicit-start native S0 CSA and
-  LGA are opt-in Rust APIs.
-  [FerrumScore CUDA](docs/workstreams/23-native-ferrumscore-cuda.md) ·
   [CUDA population search](docs/cli-and-artifacts.md#population-diversity-on-cuda)
 - **Pockets and receptor members.** CPU `dock --pocket-set` distributes a
   declared start budget across explicit boxes, searches with Vina Monte Carlo,
@@ -143,16 +138,9 @@ Use `ferrumdock --help` and command help for the current options. Use
   APIs, and native analytic-grid CUDA minimization with opt00. Experimental
   single-seed AD4 docking (`dock --scoring ad4`, grid host MC with opt00, CPU or
   CUDA, CPU FP64 replay) is available; AD4 screening, multi-seed and resident
-  search remain open. Experimental FerrumScore S0 supports direct
-  scoring on both backends. S0 minimization uses CPU direct mode in the CLI,
-  with direct CUDA opt00 available through Rust APIs. The CUDA pose values
-  and gradients were checked against CPU FP64. S1 and S2 direct scoring use the CPU
-  and declared feature files. S2 adds pi stacking, cation–pi, and halogen
-  bonding with an explicit parameter file. After Vina or Vinardo search,
+  search remain open. After Vina or Vinardo search,
   `--refine-direct rescore|minimize` runs CPU direct refinement.
-  Prepared-complex `dock` also accepts `--refine-scoring ferrum-s0|ferrum-s1|ferrum-s2`
-  for this stage. S2 evidence here uses synthetic, uncalibrated weights.
-  [AD4 evidence](docs/workstreams/22-native-ad4-cuda.md) · [FerrumScore](docs/ferrumscore-effdock.md) · [Ferrum refinement](docs/cli-and-artifacts.md#ferrum-refinement-artifacts)
+  [AD4 evidence](docs/workstreams/22-native-ad4-cuda.md)
 - **Native preparation prototype.** `score-complex --native` prepares and
   scores a restricted 3D SDF and explicit-H single-residue glycine PDB in
   memory, using CPU direct Vina or Vinardo. Docking and screening use prepared
@@ -266,12 +254,12 @@ open. Wave 2 had merged #217, #273, #221, #240 and #266, ending at `eb1022badb`.
 [Wave 2 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-2-main-evidence-2026-12-13)
 
 - `--result-schema v1` requires `--parquet-dir` and is opt-in on Linux. Preview stays the default.
-  v1 rejects minimize and Ferrum refinement.
+  v1 rejects minimize.
 - `dock --result-schema v1` covers single-seed runs and CPU independent MC multi-seed runs
   (`--seeds` or `--num-seeds`) with Vina or Vinardo and `--refine-direct none` or `rescore`
   (#221). Multi-seed runs exclude `--refine-top-k`, `--restraints-json` and `--precondition`.
 - `screen --result-schema v1` covers unsharded CPU Vina or Vinardo independent MC with an explicit
-  `--refine-direct rescore` (#240). It rejects `--refine-scoring` and `--refine-top-k`.
+  `--refine-direct rescore` (#240). It rejects `--refine-top-k`.
 - `screen --resume --result-schema v1 --parquet-dir NEW_DIR` resumes from a sealed canonical
   journal (#266). Crash tests cover named checkpoints only.
 - Direct finalization is shared (#217, #273). The geometry check runs only after a performed

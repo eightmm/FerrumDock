@@ -82,8 +82,8 @@ no-valid-pose candidate is flagged feasible by search while its final direct
 coordinates leave the box. Clash rejection at this caller has no test here,
 and `ws17_finalization.rs` covers the clash rule of `validate_geometry`.
 Strict geometry has no bond-length, valence or intermolecular (protein–ligand)
-qualification. `--result-schema v1` still rejects `minimize` and Ferrum
-refinement, so strict reclustering is unit-tested only. Search-time and final
+qualification. `--result-schema v1` still rejects `minimize`,
+so strict reclustering is unit-tested only. Search-time and final
 geometry stay separate. Selection is not bit-compared with pre-R3a output.
 
 ## E02: Scientific and integrity acceptance matrix
@@ -174,7 +174,7 @@ qualification separate from CPU acceptance; do not claim scaling if unavailable.
   cases and dependencies. A doc-only PR is not implementation completion.
 
 This lane intentionally does not change main, create benchmark data, run GPU
-jobs or activate deferred FerrumScore fitting/bulk data generation.
+jobs or activate deferred fitting/bulk data generation.
 
 ## R3b: single-profile CPU multi-seed canonical dock (scope)
 
@@ -201,8 +201,8 @@ no dataset. A shared CPU grid-build failure after admission publishes zero-work
 `execution_failed` tasks in seed order. Other setup failures (parse, chemistry
 preparation, output checks) occur before any task exists and publish no dataset,
 so not every setup failure is captured.
-Not covered: CUDA multi-seed, LGA/CSA or other searches, minimize, Ferrum
-refinement, screen, and any schema change. Qualification of large seed counts
+Not covered: CUDA multi-seed, LGA/CSA or other searches, minimize,
+screen, and any schema change. Qualification of large seed counts
 and hardware remains open.
 
 CPU evidence for R3b on Rust 1.85.1 comes from `ws28c_canonical_dock_cli.rs`,

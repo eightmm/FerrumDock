@@ -24,7 +24,6 @@
 pub mod ad4;
 pub mod document;
 pub mod ensemble;
-pub mod ferrum;
 pub mod gateway;
 pub mod manifest;
 pub mod molecule;

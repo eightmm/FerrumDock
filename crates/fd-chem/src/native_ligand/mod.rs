@@ -159,14 +159,12 @@ pub enum NativeProfile {
     Vina,
     Vinardo,
     Ad4,
-    FerrumS0,
 }
 
 impl NativeProfile {
     pub const fn hydrogen_policy(self) -> HydrogenPolicy {
         match self {
             Self::Vina | Self::Vinardo | Self::Ad4 => HydrogenPolicy::UnitedNonpolarPolarRetained,
-            Self::FerrumS0 => HydrogenPolicy::ExplicitAll,
         }
     }
 
@@ -174,7 +172,6 @@ impl NativeProfile {
         match self {
             Self::Vina | Self::Vinardo => "native-ad-context-xs-v1",
             Self::Ad4 => "native-ad4-v1",
-            Self::FerrumS0 => "ferrum-s0-heavy-elements-v1",
         }
     }
 }

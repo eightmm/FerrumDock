@@ -181,7 +181,7 @@ impl Collector {
         poses: usize,
     ) -> std::result::Result<(), String> {
         let mut next = self.capacity.clone();
-        next.add_pair(rec, lig, poses, false).map_err(|e| {
+        next.add_pair(rec, lig, poses).map_err(|e| {
             format!("canonical screen capacity exceeded by the finalized task ({e})")
         })?;
         self.capacity = next;
@@ -210,7 +210,7 @@ impl Collector {
         if self.durable {
             // The task alone must fit; the whole batch is charged, in manifest
             // order, when the sealed tasks are assembled.
-            Capacity::default().add_pair(&rec_size, &lig_size, run.poses.len(), false)?;
+            Capacity::default().add_pair(&rec_size, &lig_size, run.poses.len())?;
         } else {
             self.admit(&rec_size, &lig_size, run.poses.len())?;
         }

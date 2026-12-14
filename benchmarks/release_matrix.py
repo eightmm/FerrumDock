@@ -24,12 +24,7 @@ VARIANTS = (
     ("score-complex", "imported-autogrid4", "cpu", "grid", "ad4"),
     ("dock", "pocket-set", "cpu", "grid", "vina"),
     ("dock", "prepared-offline-smoke", "cpu", "grid", "vina"),
-    ("ferrum-s0", "fd-cuda-library-local-opt00", "cuda", "direct", "ferrum-s0"),
-    ("ferrum-s0", "fd-cuda-library-resident-csa", "cuda", "direct", "ferrum-s0"),
-    ("ferrum-s0", "fd-cuda-library-resident-lga", "cuda", "direct", "ferrum-s0"),
     ("ad4", "fd-cuda-library-imported-maps", "cuda", "grid", "ad4"),
-    ("dock", "mixed-profile-parquet", "cpu", "grid", "vina"),
-    ("dock", "mixed-profile-parquet", "cpu", "grid", "vinardo"),
     ("screen", "failure-integrity", "cpu", None, None),
     ("dock", "parquet-preview-1", "cpu", "grid", "vina"),
     ("dock", "parquet-preview-1", "cpu", "grid", "vinardo"),
@@ -74,13 +69,6 @@ VARIANTS = (
     *(
         ("dock", scope, "cuda", "grid", profile)
         for scope in ("resident-csa", "resident-lga")
-        for profile in ("vina", "vinardo")
-    ),
-    *(
-        ("dock", f"cpu-{method}-{scorer}-refinement", backend, "grid", profile)
-        for method in ("rescore", "minimize")
-        for scorer in ("ferrum-s0", "ferrum-s1", "ferrum-s2")
-        for backend in ("cpu", "cuda")
         for profile in ("vina", "vinardo")
     ),
 )
@@ -131,8 +119,6 @@ def conformance_identity(case):
         return identity(row("status", "command"))
     if operation == "failure-handling":
         return identity(row("screen", "failure-integrity", "cpu"))
-    if operation == "score-gradient" and profile == "ferrum-s1":
-        operation = "score-complex"
     if mode == "imported-autogrid4":
         return identity(row(operation, mode, backend, "grid", profile))
     if operation == "ensemble":
@@ -216,9 +202,6 @@ def project(doctor, help_text, ws26, checkout_revision, bundle, catalog, case_po
     advertised = {identity(item) for item in rows}
     gaps = [
         row("score-complex", "imported-autogrid4", "cuda", "grid", "ad4"),
-        row("score-complex", "prepared", "cuda", "direct", "ferrum-s1"),
-        row("score-complex", "prepared", "cuda", "direct", "ferrum-s2"),
-        row("minimize", "prepared", "cuda", "direct", "ferrum-s0"),
         row("dock", "prepared", "cuda", "grid", "ad4"),
     ]
     for item in gaps:

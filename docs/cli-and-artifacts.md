@@ -25,12 +25,12 @@ candidate generation, parent selection and the search ledger.
 | `inspect-input PATH` | Inspects PDB, PDBQT, SDF (V2000/V3000), mmCIF (`_atom_site`) or single-frame XYZ. Applies the selected inspection policy where applicable. | Text or `--json` diagnostics on stdout. |
 | `prepare-input` | Runs an explicitly selected external adapter and validates its prepared output for the requested receptor or ligand role. | `molecule.fdmol` (`fdmol-v1`) and its referenced PDBQT in `--out-dir`. Text or `--json` provenance and cache key on stdout. |
 | `prepare-ligand-native` | Prepares one ligand in Rust from a supported 3D SDF record, 2D SDF record or SMILES string. | `ligand.fdmol` (`fdmol-v1`), `ligand.pdbqt` and `preparation.json` (`ferrumdock-native-ligand-preparation-v1`) in `--out-dir`. |
-| `score-complex` | Scores a prepared input pose. [`--native`](workstreams/29f-native-preparation-pipeline.md#c1-cpu-direct-prototype) exposes the narrow native chemistry prototype. Vina and Vinardo support direct and grid evaluation on CPU and CUDA. AD4 supports CPU direct, CPU grid (including imported AutoGrid maps), and CUDA direct. Experimental FerrumScore supports S0 on CPU and CUDA direct, and partial S1 on CPU direct with declared features. S2 adds CPU direct stacking, cation–π and halogen bonding with declared features and a supplied parameter file. | Score components and scoring metadata on stdout. |
-| `minimize` | Locally optimizes the input pose using Vina or Vinardo on CPU direct/grid or CUDA grid with opt00–opt03. CPU direct also supports AD4 and experimental FerrumScore S0/S1/S2 with opt00. | `poses.pdbqt`, `poses.sdf` and `manifest.json` (`fd-minimize-v1` for Vina/Vinardo or `fd-minimize-direct-v1` for AD4/FerrumScore) in a new run directory. |
+| `score-complex` | Scores a prepared input pose. [`--native`](workstreams/29f-native-preparation-pipeline.md#c1-cpu-direct-prototype) exposes the narrow native chemistry prototype. Vina and Vinardo support direct and grid evaluation on CPU and CUDA. AD4 supports CPU direct, CPU grid (including imported AutoGrid maps), and CUDA direct. | Score components and scoring metadata on stdout. |
+| `minimize` | Locally optimizes the input pose using Vina or Vinardo on CPU direct/grid or CUDA grid with opt00–opt03. AD4 supports CPU direct and experimental CUDA grid with opt00. | `poses.pdbqt`, `poses.sdf` and `manifest.json` in a new run directory. CPU direct AD4 writes `fd-minimize-direct-v1`. Other routes write `fd-minimize-v1`. |
 | `plan` | Validates a design-only docking configuration as a dry run. | Plan on stdout. |
 | `score-pair` | Evaluates one CPU reference pair using manual radii/features, explicit XS types, or explicit AD4 types with `--ad4`. | Pair energy and derivatives on stdout. |
 | `demo` | Runs CPU BFGS on a synthetic quadratic. | Solution, evaluation counts and termination on stdout. |
-| `dock` | Runs single- or multi-seed Monte Carlo grid search on CPU or CUDA. Also supports [direct CUDA FerrumScore S0 docking](#direct-cuda-ferrumscore-s0-docking) with one seed and opt00. Experimental external double-ensemble mode accepts receptor and ligand `fdensemble-v1` manifests. | Pose files, score table and versioned manifest for prepared-complex runs. Double-ensemble runs write `fd-dock-ensemble-v1` with selected ligand poses and matched receptor snapshots. |
+| `dock` | Runs single- or multi-seed Monte Carlo grid search on CPU or CUDA. AD4 runs single-seed grid MC with opt00. Experimental external double-ensemble mode accepts receptor and ligand `fdensemble-v1` manifests. | Pose files, score table and versioned manifest for prepared-complex runs. Double-ensemble runs write `fd-dock-ensemble-v1` with selected ligand poses and matched receptor snapshots. |
 | `screen` | Streams a JSON task manifest (`fd-screen-manifest-v1`) through CPU or CUDA docking with receptor-grid caching and optional CUDA sharding. `--resume` enables durable task commits. | Docking artifacts under `--out-dir/tasks/<task_id>/` as available, plus `batch_summary.tsv` and `batch_manifest.json` (`fd-screen-batch-v1`) in `--out-dir`. |
 
 ### Inputs, execution and exit codes
@@ -89,32 +89,11 @@ candidate generation, parent selection and the search ledger.
   refinement option also attempts bounded CPU direct local optimization. The
   default `none` uses grid scoring for the final results. The optional stage
   records grid and direct scores (`direct_refine_evaluations`, `refine_direct_ms`)
-  separately in `manifest.json`.
-  Prepared-complex `dock` accepts `--refine-scoring ferrum-s0|ferrum-s1|ferrum-s2`
-  with `--refine-direct rescore` or `minimize`. All three use CPU FP64 direct
-  evaluation on the retained search poses. S0 uses its fixed physical terms.
-  S1 requires `--ferrum-features PATH` with a `fd-ferrum-features-v1` declaration.
-  S2 requires graph-bound `fd-ferrum-features-v2` features and an explicit
-  `--ferrum-s2-parameters PATH` file. These refinement options apply to Vina
-  or Vinardo grid search.
-  [S2 feature and parameter contracts](ferrumscore-effdock.md#declared-s2-cpu-reference)
-  Feasible refined poses rank by their Ferrum physical energy
-  (`intermolecular + intramolecular`). The direct optimization objective
-  adds the box penalty. Ferrum reporting applies no torsional divisor or
-  intraligand reference subtraction.
-  [Ferrum refinement artifact fields](#ferrum-refinement-artifacts)
-  `search_rank` and `search_rmsd_from_search_best_angstrom` describe the search
-  archive, and `rank` and `rmsd_from_best` describe the written refined poses.
-  Both use the requested receptor-frame heavy-atom RMSD metric.
+  separately in `manifest.json`. `rank` and `rmsd_from_best` describe the
+  written poses with the requested receptor-frame heavy-atom RMSD metric.
   `refinement_rmsd_delta_angstrom` measures the same pose before and after
   refinement in direct atom order. All direct evaluations, including failed
   trials and the final pose check, count toward `direct_refine_evaluations`.
-  Multi-seed docking pools the same Ferrum energy across seeds and records both
-  profile identities. Double-ensemble ranking uses its own comparison
-  contract. Single-seed CPU Vina or Vinardo grid search can publish mixed-profile
-  Parquet with Ferrum S0 rescore, without `--refine-top-k` or
-  `--restraints-json`. Metal-containing inputs are unsupported.
-  [Mixed-profile Parquet preview](result-dataset.md#mixed-profile-cpu-rescore-preview)
   [Direct refinement](open-decisions.md#q-007-resolution)
   CPU `dock` and `screen` evaluate through prepared evaluators that validate
   the system, grid and receptor fingerprint once (byte-identical artifacts).
@@ -248,42 +227,9 @@ removed without notice.
 
 #### Direct CUDA FerrumScore S0 docking
 
-```sh
-ferrumdock dock --backend cuda --scoring ferrum-s0 \
-  --receptor receptor.fdmol --ligand ligand.fdmol --box-json box.json \
-  --out-dir ferrum-docked --seed 42
-```
-
-Use an explicit box with `--box-json PATH` or both `--center X,Y,Z` and
-`--size X,Y,Z`. By default the host runs Monte Carlo from one seed (default `0`) and
-sends same-system cohorts of up to 32 equal-budget poses to CUDA for native
-opt00 (BFGS/Armijo) local optimization. The selected device defaults to
-ordinal `0`. Optional effort controls are `--exhaustiveness` (chains, default
-`8`), `--mc-steps N|auto`, `--local-evals N|auto` and `--num-modes` (default
-`9`). The auto budgets use the formulas above. The route also accepts
-`--search-strategy mc` and `--optimizer opt00`. Other search strategies,
-multi-seed flags and refinement options are rejected with exit `2`. An
-unavailable CUDA driver or device fails with exit `1`.
-
-Add `--resident-mc` to run initialization, proposals, opt00 solves, emitted-pose
-replay, Metropolis acceptance and candidate selection on the selected GPU.
-Both controllers use the same seed and chain identities, local evaluation
-caps, feasibility tolerance and direct heavy-atom RMSD selection. Resident
-MC requires a validated fragment tree (up to 64 torsions) and sufficient free
-device memory for the chains, replay rows and candidate bank. A failed
-resident request returns an error without switching controllers or reducing
-the requested effort. Direct CUDA docking accepts the prepared S0 profile.
-S1/S2 interaction terms and unsupported elements, including retained metals,
-are outside its admitted chemistry.
-
-Direct S0 evaluates intermolecular repulsive and attractive Lennard-Jones
-terms, an intermolecular steric barrier, and intraligand repulsive and
-attractive Lennard-Jones terms. The box penalty contributes to the search
-objective. Each native solve counts its joint value and gradient evaluations
-against `--local-evals`. A separate value-only CUDA replay of the emitted pose, when
-an initial score is available, has its own reserved evaluation and counter.
-[FerrumScore S0 CUDA artifacts](#ferrumscore-s0-cuda-docking-artifacts),
-[CUDA implementation and live checks](workstreams/23-native-ferrumscore-cuda.md#s0-cuda-evidence)
+Historical. The FerrumScore runtime is removed and `dock --scoring` accepts
+`vina`, `vinardo` or `ad4` only. Earlier S0 evidence remains in
+[WS23](workstreams/23-native-ferrumscore-cuda.md#s0-cuda-evidence).
 
 #### Standalone scoring and minimization
 
@@ -305,7 +251,7 @@ ferrumdock minimize --receptor receptor.fdmol --ligand ligand.fdmol \
 CUDA fixed-pose scoring supports direct and grid Vina and Vinardo, including
 variable intramolecular terms. The direct kernel sums receptor and ligand pairs
 in FP32 and returns their contributions and the box penalty for each supplied
-pose. CUDA minimization uses the grid mode for both profiles. CUDA direct AD4 returns four weighted inter- and intramolecular terms and per-site gradients. The CLI reports intermolecular energy plus the torsional entropy correction and lists intramolecular energy separately. CUDA direct FerrumScore S0 reports its five physical components. Both kernels use FP32 pair arithmetic and FP64 host component sums. Unsupported CUDA
+pose. CUDA minimization uses the grid mode for both profiles. CUDA direct AD4 returns four weighted inter- and intramolecular terms and per-site gradients. The CLI reports intermolecular energy plus the torsional entropy correction and lists intramolecular energy separately. The kernel uses FP32 pair arithmetic and FP64 host component sums. Unsupported CUDA
 minimization modes and profiles exit 2. A supported request
 with an unavailable device or driver exits 1. The CUDA ordinal defaults to
 0. CPU minimization supports Vina and Vinardo in both direct and grid mode.
@@ -319,43 +265,17 @@ atom order and graph. The run directory must be new. Each file is published
 atomically and the manifest appears last, with artifact hashes, both scores,
 final pose and work accounting. [Operation details](workstreams/21-native-cuda-operations.md#wave-o23-implementation)
 
-#### CPU direct FerrumScore S2
-
-The experimental `ferrum-s2` profile evaluates S1 plus aromatic stacking,
-cation–π and C–halogen···acceptor interactions on a prepared pose. Supply a
-versioned feature declaration and a fixed parameter file on every invocation.
-
-```sh
-ferrumdock score-complex --receptor receptor.fdmol --ligand ligand.fdmol \
-  --mode direct --backend cpu --scoring ferrum-s2 --ferrum-features features.json \
-  --ferrum-s2-parameters parameters.json
-ferrumdock minimize --receptor receptor.fdmol --ligand ligand.fdmol \
-  --mode direct --backend cpu --scoring ferrum-s2 --ferrum-features features.json \
-  --ferrum-s2-parameters parameters.json --out-dir minimized
-```
-
-`score-complex` emits one JSON object by default. `--format tsv` emits a
-header and one row. Both carry the prepared input hashes, full molecule identities and exact-byte SHA-256
-of each supplied file, profile ID, S1 subtotal, component energies and total.
-Minimization records each component at the initial and final poses in its
-manifest. Output units are empirical kcal/mol and lower is better. The
-profile has no built-in production parameter set. See the [S2 file contracts,
-formulas and parameter provenance](ferrumscore-effdock.md#declared-s2-cpu-reference).
-
-#### Direct AD4 and FerrumScore minimization
+#### Direct AD4 minimization
 
 `ferrumdock minimize --scoring ad4 --receptor receptor.fdmol --ligand ligand.fdmol --out-dir minimized`
-runs CPU FP64 opt00 from the supplied coordinates. The same command accepts
-`ferrum-s0` and `ferrum-s1`; S1 requires the declared feature file used by
-`score-complex --ferrum-features`. The initial joint value and gradient count
+runs CPU FP64 opt00 from the supplied coordinates. The initial joint value and gradient count
 toward `--local-evals`. The result keeps the optimizer's accepted pose and
 records whether it converged, exhausted its budget or stopped its line search.
 
 The output includes `poses.pdbqt`, `poses.sdf` and `manifest.json` with
 schema `fd-minimize-direct-v1`. The manifest distinguishes the optimized
 search objective (with a box penalty) from AD4 intermolecular plus torsional
-energy or the Ferrum physical/interaction score. It records the profile's own
-terms, the initial and final score, the feature-file digest for S1/S2, the parameter-file digest for S2, work
+energy. It records the AD4 terms, the initial and final score, work
 counts and output hashes. The PDBQT header and SDF tags identify the profile.
 The equivalent in-memory Rust operation is `fd_cli::research_api::minimize_direct`.
 
@@ -935,70 +855,14 @@ ligand internal contribution, internal reference, box/constraint penalties,
 conformational correction and reported score. Ranking direction and units travel
 with each score.
 
-### FerrumScore S0 CUDA docking artifacts
-
-The `fd-ferrum-s0-dock-v1` manifest is published last. It records
-`backend: "cuda"`, `execution: "host-mc"` or `"resident-mc"`, `mode: "direct"`,
-`optimizer: "opt00"`, `precision: "fp32"` and
-`rank_by: "search_objective"`. It includes the scoring profile and units,
-device and driver identity, PTX SHA-256, prepared molecule digests, box and
-effective effort settings, initialization attempts and successful chains,
-attempted and accepted proposals, and local optimizer iterations. It also
-records the five physical term names and the FP64 geometry used for replay.
-Fields include `joint_evaluations`, `replay_evaluations`, `search_seconds`, `stop_reason`
-and artifact byte counts and SHA-256 hashes. Resident runs also report
-`device_workspace_bytes` (planned allocation bytes) and `resident_stage_ms`
-with upload, search-kernel, bank-kernel and download durations. The two
-kernel timings use CUDA events on the owner stream. Upload includes allocation
-and buffer initialization, and download covers receipt transfer to the host.
-
-The `scores.tsv` columns in order are `rank`, `candidate_id`, `chain_id`,
-`proposal_index`, `physical_kcal_mol`, `box_penalty` and
-`search_objective`. The reported physical score sums intermolecular and
-intramolecular S0 energy in kcal/mol. Ranking uses the search objective,
-which adds the box penalty to the physical score. Lower is better.
-
-Each `poses.pdbqt` MODEL carries `REMARK FERRUMDOCK` fields `PROFILE`,
-`REPORTED_SCORE_KCAL_MOL`, `RANK`, `CANDIDATE_ID`, `CHAIN_ID`,
-`PROPOSAL_INDEX`, `BOX_PENALTY` and `SEARCH_OBJECTIVE`.
-`poses.sdf` uses the corresponding `FERRUMDOCK_`-prefixed tags and
-`FERRUMDOCK_ATOM_SERIAL_MAP`. If search returns no feasible candidate, the
-command publishes a header-only score table, empty pose files and a manifest
-with the search `stop_reason`, then exits `1`. The S0 schema reports the
-stop reason without the grid docking `status` field.
-[Manifest and table writer](../crates/fd-cli/src/dock/ferrum_search.rs),
-[Pose writer](../crates/fd-cli/src/writer.rs)
-
 ### Ferrum refinement artifacts
 
-With `dock --refine-scoring ferrum-s0|ferrum-s1|ferrum-s2`, each pose in
-`manifest.json` and `scores.tsv` records the `search_scoring_profile`
-(`vina` or `vinardo`) and the canonical Ferrum `refine_profile_id`.
-The manifest's run-level `objective` metadata describes the grid search and
-also records the requested and evaluated refinement profiles, the exact-byte
-SHA-256 of supplied features (`features_sha256`) and, for S2, supplied
-parameters (`refine_parameters_sha256`).
-Both digests contribute to the scientific configuration hash when supplied.
-Pose energy fields use kcal/mol.
-
-| Fields | Scorer and pose |
-| --- | --- |
-| `search_objective_search_stage`, `search_reported_score_search_stage`, `search_intermolecular_search_stage`, `search_intramolecular_search_stage` | Vina or Vinardo grid evaluation at the original search pose. The reported score uses the grid reporting correction. |
-| `refine_objective_at_search_pose` | CPU direct Ferrum optimization objective evaluated at the original search pose. |
-| `refined_reported_score`, `refined_intermolecular`, `refined_intramolecular` | CPU direct Ferrum evaluation of the written pose. The reported score is the sum of the two components. The generic `reported_score`, `intermolecular` and `intramolecular` fields carry these same values. |
-| `refined_objective`, `box_penalty`, `intramolecular_reference`, `constraint_penalty` | The written pose's Ferrum objective is its physical score plus its box penalty. The Ferrum intramolecular reference and constraint penalty are zero. |
-| `refined_objective_delta` | `refined_objective - refine_objective_at_search_pose`, using Ferrum at both poses. |
-
-PDBQT writes separate search and refinement remarks, with
-`SEARCH_OBJECTIVE_SEARCH_STAGE` on the `SEARCH_SCORING_PROFILE` line and
-`REFINED_REPORTED_SCORE`, `INTER`, `INTRA`, `BOX_PENALTY` and
-`REFINED_OBJECTIVE` on the `REFINE_PROFILE_ID` line. SDF uses the score table's
-field names for the phase-specific energies, scorer IDs and
-`refinement_rmsd_delta_angstrom`, uppercased and prefixed with `FERRUMDOCK_`.
-Stdout and multi-seed aggregate files give the profile for their
-best and pooled reported scores as `reported_score_profile_id`.
-The `search_objective`, `SEARCH_OBJ` and `FERRUMDOCK_SEARCH_OBJECTIVE`
-names belong to the existing path without `--refine-scoring`.
+Historical. Ferrum refinement and direct CUDA S0 docking artifacts are no
+longer produced, and `dock` no longer accepts a separate refinement scorer.
+`--refine-direct` keeps its classical direct fields, and classical pose files
+keep `search_objective`, `SEARCH_OBJ` and `FERRUMDOCK_SEARCH_OBJECTIVE`. Earlier
+`fd-single-dock-parquet-preview-2` datasets are not readable
+([migration limits](result-dataset.md#mixed-profile-cpu-rescore-preview)).
 
 ### Mixed-ligand CUDA screening
 

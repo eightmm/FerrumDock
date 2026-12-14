@@ -258,12 +258,6 @@ pub(super) fn assign_charges_and_types(
     let xs_profile = match profile {
         NativeProfile::Vina | NativeProfile::Ad4 => ScoringProfileId::Vina,
         NativeProfile::Vinardo => ScoringProfileId::Vinardo,
-        NativeProfile::FerrumS0 => {
-            return Err(Error::Policy(
-                "ferrum-s0 PDBQT receptor export is unsupported; use vina, vinardo, or ad4"
-                    .to_owned(),
-            ));
-        }
     };
     let xs_types = assign_xs_types(
         &ad_types,

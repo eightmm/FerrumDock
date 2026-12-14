@@ -9,23 +9,16 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
-use fd_chem::{
-    ad4::PreparedAd4,
-    ferrum::{FerrumFeaturePlan, PreparedFerrum, SideFeatures},
-    PreparedMolecule,
-};
+use fd_chem::{ad4::PreparedAd4, PreparedMolecule};
 use fd_chem::{
     build_molecular_system_with_profile, load_prepared_molecule, parse_atom_record, sha256_hex,
 };
 use fd_cli::cpu_runtime::{heavy_atom_indices, FEASIBILITY_BOX_TOLERANCE_ANGSTROM};
-use fd_core::{LocalChart, Objective, Pose, UnitQuaternion, Vec3};
+use fd_core::{Objective, Pose, UnitQuaternion, Vec3};
 use fd_optim::mc_search::SearchBoxBounds;
 use fd_optim::{minimize, BfgsOptions, Termination};
 use fd_scoring::ad4::{Ad4Profile, Ad4Terms};
 use fd_scoring::ad4_pose::Ad4Scratch;
-use fd_scoring::ferrum::S1Terms;
-use fd_scoring::ferrum_interactions::{ChargeGroup, HbondFeatures, HbondSite, InteractionFeatures};
-use fd_scoring::ferrum_pose::{FerrumPoseEvaluator, FerrumScratch};
 use fd_scoring::profiles::profile_for;
 use fd_scoring::{
     EnergyBreakdown, FixedChartObjective, PreparedDirectEvaluator, PreparedGridEvaluator,
@@ -336,106 +329,6 @@ fn score_only_matches_prepared_docking_objective_at_start() {
 
 const ENERGY_TOLERANCE: f64 = 1e-9;
 const MINIMIZE_BUDGET: &str = "16";
-const S1_PROFILE_ID: &str = "ferrum-s1-eff-ff-2.2-int-1.6-partial-v1";
-const S1_FEATURES: &str = r#"{
-  "schema": "fd-ferrum-features-v1",
-  "receptor": {
-    "hydrophobes": [101],
-    "charge_groups": [{"charge": 1, "members": [{"serial": 102, "weight": 1}]}],
-    "hbond_donors": [{"serial": 102, "neighbors": [104], "target_cosine": 0.9}],
-    "hbond_acceptors": []
-  },
-  "ligand": {
-    "hydrophobes": [5],
-    "charge_groups": [{"charge": -1, "members": [{"serial": 11, "weight": 1}]}],
-    "hbond_donors": [],
-    "hbond_acceptors": [{"serial": 11, "neighbors": [8], "target_cosine": 0.9}]
-  }
-}"#;
-const S1_COMPONENTS: &[(&str, f64)] = &[
-    ("inter_lj_repulsive", 13.797_327_598_469_732),
-    ("inter_lj_attractive", -3.469_951_092_055_547_6),
-    ("inter_steric_barrier", 0.546_167_667_721_378_7),
-    ("intra_lj_repulsive", 0.024_086_089_843_726_666),
-    ("intra_lj_attractive", -0.061_834_846_380_884_31),
-    ("ferrum_physical_score", 10.835_795_417_598_405),
-    ("interaction_hydrophobic", -0.110_971_202_452_878_49),
-    ("interaction_hydrogen_bond", -0.103_600_854_088_717_01),
-    ("interaction_screened_formal_charge", -1.146_556_903_988_812),
-    ("ferrum_interaction_score", -1.361_128_960_530_407_6),
-    ("ferrum_s1_score", 9.474_666_457_067_997),
-];
-
-fn s1_fixture(dir: &Path) -> (PathBuf, PathBuf) {
-    let receptor = component_receptor(dir, true);
-    let features = dir.join("features.json");
-    fs::write(&features, S1_FEATURES).unwrap();
-    (receptor, features)
-}
-
-fn s1_provenance(profile_id: &str, features_hash: &str) -> String {
-    assert_eq!(profile_id, S1_PROFILE_ID);
-    assert_eq!(features_hash, sha256_hex(S1_FEATURES.as_bytes()));
-    let profile_hash = sha256_hex(profile_id.as_bytes());
-    format!(
-        r#","profile_id":"{profile_id}","profile_id_sha256":"{profile_hash}","features_sha256":"{features_hash}""#
-    )
-}
-
-fn s1_evaluator(
-    prepared: &PreparedFerrum,
-    rec: &PreparedMolecule,
-    lig: &PreparedMolecule,
-) -> FerrumPoseEvaluator {
-    // Resolve the fixed synthetic declaration independently of the CLI JSON reader.
-    let [rec_serials, lig_serials] = [
-        (rec, &prepared.receptor_atom_indices),
-        (lig, &prepared.ligand_atom_indices),
-    ]
-    .map(|(mol, indices)| {
-        indices
-            .iter()
-            .map(|&i| mol.atoms[i].raw.serial)
-            .collect::<Vec<_>>()
-    });
-    assert_eq!(rec_serials, [101, 102, 104]);
-    assert_eq!(lig_serials, [2, 5, 8, 11]);
-    let site = |atom, neighbor| HbondSite {
-        atom,
-        neighbors: vec![neighbor],
-        target_cosine: 0.9,
-    };
-    let group = |atom, charge| ChargeGroup {
-        charge,
-        members: vec![(atom, 1.0)],
-    };
-    let receptor = InteractionFeatures {
-        hydrophobes: vec![0],
-        charge_groups: vec![group(1, 1)],
-        hbond: HbondFeatures {
-            donors: vec![site(1, 2)],
-            acceptors: vec![],
-        },
-    };
-    let ligand = InteractionFeatures {
-        hydrophobes: vec![1],
-        charge_groups: vec![group(3, -1)],
-        hbond: HbondFeatures {
-            donors: vec![],
-            acceptors: vec![site(3, 2)],
-        },
-    };
-    let plan = FerrumFeaturePlan::new(
-        prepared,
-        rec,
-        lig,
-        SideFeatures::confirmed(&receptor),
-        SideFeatures::confirmed(&ligand),
-    )
-    .unwrap();
-    prepared.pose_evaluator_s1(lig, &plan).unwrap()
-}
-
 fn component_evidence(id: &str, observations: &[(&str, f64, f64)], provenance: &str) {
     let mut details = format!(r#"{provenance},"components":{{"#);
     let mut error: f64 = 0.0;
@@ -454,25 +347,16 @@ fn printed(out: &str, key: &str) -> f64 {
     property(out, key).parse().unwrap()
 }
 
-fn component_receptor(dir: &Path, s1: bool) -> PathBuf {
+fn component_receptor(dir: &Path) -> PathBuf {
     // A single carbon close contact and a separate N–HD donor activate
-    // distinct S0 and AD4 channels with the prepared one-torsion ligand.
+    // distinct AD4 channels with the prepared one-torsion ligand.
     let pdbqt = concat!(
         "ATOM    101  C   SER A   1      -2.500   0.000   0.000  1.00  0.00     0.200 C\n",
         "ATOM    102  N   SER A   1       6.000   1.430   0.000  1.00  0.00    -0.300 N\n",
         "ATOM    103  HN  SER A   1       5.000   1.430   0.000  1.00  0.00     0.150 HD\n",
     );
-    let (extra_atom, extra_bond) = if s1 {
-        (
-            "ATOM    104  CA  SER A   1       7.400   1.430   0.000  1.00  0.00     0.000 C\n",
-            "bond 102 104 single aromatic=false rotatable=false\n",
-        )
-    } else {
-        ("", "")
-    };
-    let pdbqt = format!("{pdbqt}{extra_atom}");
     let input = dir.join("component-receptor.fdmol");
-    fs::write(dir.join("component-receptor.pdbqt"), &pdbqt).unwrap();
+    fs::write(dir.join("component-receptor.pdbqt"), pdbqt).unwrap();
     fs::write(
         &input,
         format!(
@@ -482,10 +366,9 @@ fn component_receptor(dir: &Path, s1: bool) -> PathBuf {
                 "charge_unit elementary_charge\npreparation_tool hand-authored-synthetic\n",
                 "preparation_version 1\npreparation_options hand-authored component oracle\n",
                 "typing_policy vina-xs-bb64e5e-v1\nhydrogen_policy united-nonpolar-polar-retained\n",
-                "bond_source authoritative-graph\nbond 102 103 single aromatic=false rotatable=false\n{}",
+                "bond_source authoritative-graph\nbond 102 103 single aromatic=false rotatable=false\n",
             ),
             sha256_hex(pdbqt.as_bytes()),
-            extra_bond
         ),
     )
     .unwrap();
@@ -515,54 +398,36 @@ fn score_request<'a>(
 #[test]
 fn native_cpu_direct_components_match_independent_synthetic_oracles() {
     let dir = Scratch::new();
-    let receptor = component_receptor(&dir.0, false);
+    let receptor = component_receptor(&dir.0);
     let ligand = fixture("one_torsion_ligand");
-    // Fixed values from scalar substitution of the 5 × 3 AD4 pairs and 4 × 2
-    // heavy S0 pairs; S0 intra contains only the half-weight C1–O1 1–4 pair.
+    // Fixed values from scalar substitution of the 5 × 3 AD4 pairs.
     // See the WS26 workstream for the input and formula conventions.
-    for (profile, expected) in [
-        (
-            "ad4",
-            &[
-                ("vdw", 6.695_783_120_580_528),
-                ("hbond", 9.019_745_587_690_577),
-                ("elec", -0.030_018_490_066_204_894),
-                ("desolv", 0.044_630_784_987_754_14),
-                ("intermolecular_ad4_kcal_mol", 15.730_141_003_192_655),
-                ("torsdof_used", 1.0),
-                ("torsional_entropy_kcal_mol", 0.2983),
-                ("ad4_inter_plus_tors_kcal_mol", 16.028_441_003_192_654),
-            ][..],
-        ),
-        (
-            "ferrum-s0",
-            &[
-                ("inter_lj_repulsive", 13.766_838_276_906_297),
-                ("inter_lj_attractive", -3.334_171_065_144_267_3),
-                ("inter_steric_barrier", 0.546_167_667_721_378_7),
-                ("intra_lj_repulsive", 0.024_086_089_843_726_694),
-                ("intra_lj_attractive", -0.061_834_846_380_884_344),
-                ("ferrum_physical_score", 10.941_086_122_946_25),
-            ][..],
-        ),
-    ] {
-        let mut args = vec!["score-complex"];
-        args.extend(score_request(
-            receptor.to_str().unwrap(),
-            &ligand,
-            profile,
-            "direct",
-        ));
-        let out = run(0, &args);
-        assert_eq!(property(&out, "evaluation_mode"), "direct");
-        assert_eq!(property(&out, "pose"), "identity");
-        assert_eq!(property(&out, "scoring"), profile);
-        let observed: Vec<_> = expected
-            .iter()
-            .map(|&(key, value)| (key, printed(&out, key), value))
-            .collect();
-        component_evidence(&format!("score-{profile}-components"), &observed, "");
-    }
+    let expected = [
+        ("vdw", 6.695_783_120_580_528),
+        ("hbond", 9.019_745_587_690_577),
+        ("elec", -0.030_018_490_066_204_894),
+        ("desolv", 0.044_630_784_987_754_14),
+        ("intermolecular_ad4_kcal_mol", 15.730_141_003_192_655),
+        ("torsdof_used", 1.0),
+        ("torsional_entropy_kcal_mol", 0.2983),
+        ("ad4_inter_plus_tors_kcal_mol", 16.028_441_003_192_654),
+    ];
+    let mut args = vec!["score-complex"];
+    args.extend(score_request(
+        receptor.to_str().unwrap(),
+        &ligand,
+        "ad4",
+        "direct",
+    ));
+    let out = run(0, &args);
+    assert_eq!(property(&out, "evaluation_mode"), "direct");
+    assert_eq!(property(&out, "pose"), "identity");
+    assert_eq!(property(&out, "scoring"), "ad4");
+    let observed: Vec<_> = expected
+        .iter()
+        .map(|&(key, value)| (key, printed(&out, key), value))
+        .collect();
+    component_evidence("score-ad4-components", &observed, "");
 }
 
 #[test]
@@ -626,93 +491,6 @@ fn imported_ad4_maps_isolate_affinity_and_signed_and_absolute_charge() {
     component_evidence("score-ad4-imported-maps", &observations, "");
 }
 
-#[test]
-fn partial_s1_components_and_fixed_chart_gradients_match_independent_references() {
-    const STEP: f64 = 1e-6;
-    const GRADIENT_TOLERANCE: f64 = 1e-6;
-    const CHART: [f64; 7] = [0.02, -0.03, 0.04, 0.02, -0.04, 0.05, -0.06];
-
-    let dir = Scratch::new();
-    let (receptor, features) = s1_fixture(&dir.0);
-    let ligand = fixture("one_torsion_ligand");
-    let mut args = vec!["score-complex"];
-    args.extend(score_request(
-        receptor.to_str().unwrap(),
-        &ligand,
-        "ferrum-s1",
-        "direct",
-    ));
-    args.extend(["--ferrum-features", features.to_str().unwrap()]);
-    let out = run(0, &args);
-    for (key, expected) in [
-        ("evaluation_mode", "direct"),
-        ("pose", "identity"),
-        ("scoring", "ferrum-s1"),
-        ("features_schema", "fd-ferrum-features-v1"),
-        (
-            "not_included",
-            "pi_stacking,cation_pi,halogen_bond,metal_coordination,torsion_strain",
-        ),
-    ] {
-        assert_eq!(property(&out, key), expected);
-    }
-    let provenance = s1_provenance(
-        property(&out, "profile_id"),
-        property(&out, "features_sha256"),
-    );
-    let observed: Vec<_> = S1_COMPONENTS
-        .iter()
-        .map(|&(key, value)| (key, printed(&out, key), value))
-        .collect();
-    component_evidence("score-ferrum-s1-components", &observed, &provenance);
-
-    let rec = load_prepared_molecule(&receptor).unwrap();
-    let lig = load_prepared_molecule(Path::new(&ligand)).unwrap();
-    let prepared = PreparedFerrum::new(&rec, &lig).unwrap();
-    let bounds = SearchBox::new(Vec3::new(1.0, 1.0, 0.0), Vec3::new(4.0, 4.0, 4.0)).unwrap();
-    let s1 = s1_evaluator(&prepared, &rec, &lig)
-        .with_search_box(bounds)
-        .unwrap();
-    let s0 = prepared.pose_evaluator_s0(&lig).unwrap();
-    assert_eq!(s1.profile_id(), S1_PROFILE_ID);
-    let chart = LocalChart::new(Pose::identity(lig.active_torsion_count)).unwrap();
-    let mut scratch = FerrumScratch::new();
-    let mut score = [0.0; 7];
-    let mut objective = [0.0; 7];
-    let eval = s1
-        .evaluate_chart(&chart, &CHART, &mut scratch, &mut score, &mut objective)
-        .unwrap();
-    assert!(eval.box_penalty > 0.0);
-    assert!(eval.terms.hydrophobic.abs() > 1e-3);
-    assert!(eval.terms.hydrogen_bond.abs() > 1e-3);
-    assert!(eval.terms.screened_formal_charge.abs() > 1e-3);
-    let mut physical = [0.0; 7];
-    s0.evaluate_chart(&chart, &CHART, &mut scratch, &mut physical, &mut [0.0; 7])
-        .unwrap();
-    let interaction: Vec<_> = score.iter().zip(physical).map(|(s, p)| s - p).collect();
-    let mut fd_interaction = [0.0; 7];
-    let mut fd_objective = [0.0; 7];
-    let mut error: f64 = 0.0;
-    for i in 0..CHART.len() {
-        let [minus, plus] = [-STEP, STEP].map(|step| {
-            let mut z = CHART;
-            z[i] += step;
-            let pose = chart.pose_at(&z).unwrap();
-            s1.evaluate(&pose, &mut scratch).unwrap()
-        });
-        fd_interaction[i] =
-            (plus.terms.interaction_total() - minus.terms.interaction_total()) / (2.0 * STEP);
-        fd_objective[i] = (plus.search_objective() - minus.search_objective()) / (2.0 * STEP);
-        error = error
-            .max(delta(interaction[i], fd_interaction[i], GRADIENT_TOLERANCE))
-            .max(delta(objective[i], fd_objective[i], GRADIENT_TOLERANCE));
-    }
-    let details = format!(
-        r#"{provenance},"gradient":{{"step":{STEP},"chart":{CHART:?},"interaction":{interaction:?},"interaction_fd":{fd_interaction:?},"objective":{objective:?},"objective_fd":{fd_objective:?}}}"#,
-    );
-    detailed_evidence("gradient-ferrum-s1-direct", error, None, &details);
-}
-
 fn numbers(value: &Value, key: &str) -> Vec<f64> {
     rows(value, key)
         .iter()
@@ -756,20 +534,6 @@ fn vina_terms(e: EnergyBreakdown, divisor: f64) -> ScoreValues {
     ])
 }
 
-fn ferrum_terms(t: S1Terms) -> ScoreValues {
-    let p = t.physical;
-    BTreeMap::from([
-        ("inter_lj_repulsive", p.inter_lj_repulsive),
-        ("inter_lj_attractive", p.inter_lj_attractive),
-        ("inter_steric_barrier", p.inter_steric_barrier),
-        ("intra_lj_repulsive", p.intra_lj_repulsive),
-        ("intra_lj_attractive", p.intra_lj_attractive),
-        ("hydrophobic", t.hydrophobic),
-        ("hydrogen_bond", t.hydrogen_bond),
-        ("screened_formal_charge", t.screened_formal_charge),
-    ])
-}
-
 fn compare_ad4_terms(terms: &Value, expected: Ad4Terms) {
     for (key, value) in [
         ("vdw", expected.vdw),
@@ -792,20 +556,15 @@ fn score_values_json(values: &ScoreValues) -> String {
 #[test]
 fn cpu_minimize_replays_full_precision_pose_and_accounted_work() {
     let scratch = Scratch::new();
-    let synthetic_receptor = component_receptor(&scratch.0, false);
-    let s1_dir = Scratch::new();
-    let (s1_receptor, features) = s1_fixture(&s1_dir.0);
+    let synthetic_receptor = component_receptor(&scratch.0);
     for (profile, mode, analytic) in [
         ("vina", "direct", Some(ScoringProfileId::Vina)),
         ("vina", "grid", Some(ScoringProfileId::Vina)),
         ("vinardo", "direct", Some(ScoringProfileId::Vinardo)),
         ("vinardo", "grid", Some(ScoringProfileId::Vinardo)),
         ("ad4", "direct", None),
-        ("ferrum-s0", "direct", None),
-        ("ferrum-s1", "direct", None),
     ] {
         let id = format!("minimize-{profile}-{mode}");
-        let s1 = profile == "ferrum-s1";
         let (receptor_path, ligand_path, center, size) = if analytic.is_some() {
             (
                 fixture("pdb_complexes/3ptb/receptor"),
@@ -815,14 +574,7 @@ fn cpu_minimize_replays_full_precision_pose_and_accounted_work() {
             )
         } else {
             (
-                (if s1 {
-                    &s1_receptor
-                } else {
-                    &synthetic_receptor
-                })
-                .to_str()
-                .unwrap()
-                .to_owned(),
+                synthetic_receptor.to_str().unwrap().to_owned(),
                 fixture("one_torsion_ligand"),
                 "1,1,0",
                 "4,4,4",
@@ -842,15 +594,10 @@ fn cpu_minimize_replays_full_precision_pose_and_accounted_work() {
         if mode == "grid" {
             request.extend(["--spacing", "0.5"]);
         }
-        if s1 {
-            request.extend(["--ferrum-features", features.to_str().unwrap()]);
-        }
         let box_args = ["--center", center, "--size", size];
         let mut score_args = vec!["score-complex"];
         score_args.extend_from_slice(&request);
-        if !matches!(profile, "ferrum-s0" | "ferrum-s1") {
-            score_args.extend(box_args);
-        }
+        score_args.extend(box_args);
         let score_only = run(0, &score_args);
         let mut args = vec!["minimize"];
         args.extend(request);
@@ -947,7 +694,7 @@ fn cpu_minimize_replays_full_precision_pose_and_accounted_work() {
                 assert!(evaluation.param_gradient.iter().all(|g| g.is_finite()));
                 vina_terms(evaluation.breakdown, divisor)
             })
-        } else if profile == "ad4" {
+        } else {
             let evaluator = PreparedAd4::new(&rec, &lig)
                 .unwrap()
                 .direct_evaluator(&lig, Ad4Profile::default(), bounds)
@@ -972,28 +719,6 @@ fn cpu_minimize_replays_full_precision_pose_and_accounted_work() {
                     ("reported_score", e.inter + 0.2983),
                 ])
             })
-        } else {
-            let prepared = PreparedFerrum::new(&rec, &lig).unwrap();
-            let evaluator = if s1 {
-                s1_evaluator(&prepared, &rec, &lig)
-            } else {
-                prepared.pose_evaluator_s0(&lig).unwrap()
-            }
-            .with_search_box(bounds)
-            .unwrap();
-            [&identity, &final_pose].map(|pose| {
-                let mut scratch = FerrumScratch::new();
-                let e = evaluator.evaluate(pose, &mut scratch).unwrap();
-                assert!(scratch.objective_gradient().iter().all(|g| g.is_finite()));
-                let mut terms = ferrum_terms(e.terms);
-                let energy: f64 = terms.values().sum();
-                terms.extend([
-                    ("reported_score", energy),
-                    ("search_objective", energy + e.box_penalty),
-                    ("box_penalty", e.box_penalty),
-                ]);
-                terms
-            })
         };
         let measured = |score: &Value, reference: &ScoreValues| -> (ScoreValues, f64) {
             let mut error: f64 = 0.0;
@@ -1011,42 +736,18 @@ fn cpu_minimize_replays_full_precision_pose_and_accounted_work() {
         let (final_values, replay_error) = measured(final_score, &replay);
         let score_key = match profile {
             "ad4" => "ad4_inter_plus_tors_kcal_mol",
-            "ferrum-s0" => "ferrum_physical_score",
-            "ferrum-s1" => "ferrum_s1_score",
             _ => "reported_score",
         };
         if analytic_run {
             for (&key, &value) in &initial {
                 delta(printed(&score_only, key), value, ENERGY_TOLERANCE);
             }
-        } else if profile == "ad4" {
+        } else {
             delta(
                 printed(&score_only, "intermolecular_ad4_kcal_mol"),
                 initial["intermolecular"],
                 ENERGY_TOLERANCE,
             );
-        } else {
-            for key in [
-                "inter_lj_repulsive",
-                "inter_lj_attractive",
-                "inter_steric_barrier",
-                "intra_lj_repulsive",
-                "intra_lj_attractive",
-            ] {
-                delta(printed(&score_only, key), initial[key], ENERGY_TOLERANCE);
-            }
-            if s1 {
-                for key in ["hydrophobic", "hydrogen_bond", "screened_formal_charge"] {
-                    delta(
-                        printed(&score_only, &format!("interaction_{key}")),
-                        initial[key],
-                        ENERGY_TOLERANCE,
-                    );
-                }
-                for &(key, expected) in S1_COMPONENTS {
-                    delta(printed(&score_only, key), expected, ENERGY_TOLERANCE);
-                }
-            }
         }
         let score_only_reported = printed(&score_only, score_key);
         let score_only_error = delta(
@@ -1083,28 +784,8 @@ fn cpu_minimize_replays_full_precision_pose_and_accounted_work() {
             bounds,
             &scoring_atoms,
         );
-        let provenance = if s1 {
-            let hash = string(&manifest, "features_sha256");
-            let profile_id = string(start, "profile_id");
-            assert_eq!(string(final_score, "profile_id"), profile_id);
-            assert_eq!(property(&score_only, "profile_id"), profile_id);
-            assert_eq!(property(&score_only, "features_sha256"), hash);
-            let mut provenance = s1_provenance(profile_id, hash);
-            let mut coords = vec![Vec3::ZERO; lig.atoms.len()];
-            kine.apply_pose(&final_pose, &mut coords).unwrap();
-            let moved = coords
-                .iter()
-                .zip(kine.reference_coords())
-                .map(|(a, b)| (*a - *b).norm())
-                .fold(0.0, f64::max);
-            assert!(moved > 0.001, "{id} did not move the ligand");
-            write!(provenance, r#","max_atom_displacement_angstrom":{moved}"#).unwrap();
-            provenance
-        } else {
-            String::new()
-        };
         let mut details = format!(
-            r#"{provenance},"minimum":{{"schema_version":"{schema}","initial":{},"initial_replay":{},"final":{},"replay":{},"score_only_reported_score":{score_only_reported},"termination":"{}","local_limit":{budget},"local_joint_evaluations":{local},"local_iterations":{iterations},"total_evaluations":{total},"initial_evaluation":"{}","initial_joint_evaluations":{},"artifact_sha256":{{"#,
+            r#","minimum":{{"schema_version":"{schema}","initial":{},"initial_replay":{},"final":{},"replay":{},"score_only_reported_score":{score_only_reported},"termination":"{}","local_limit":{budget},"local_joint_evaluations":{local},"local_iterations":{iterations},"total_evaluations":{total},"initial_evaluation":"{}","initial_joint_evaluations":{},"artifact_sha256":{{"#,
             score_values_json(&initial),
             score_values_json(&start_reference),
             score_values_json(&final_values),
@@ -1555,21 +1236,6 @@ fn screen_width_preserves_task_identity_scores_and_effort() {
 
 fn cuda_rejections(dir: &Path) {
     let out = dir.join("reject");
-    for profile in ["ferrum-s1", "ferrum-s2"] {
-        let msg = dock(2, &out, "cuda", "42", false, &["--scoring", profile]);
-        assert!(
-            msg.contains(profile) && msg.contains("unsupported --backend cuda"),
-            "{msg}"
-        );
-        assert!(!out.exists());
-    }
-    // This helper requests grid spacing, which direct S0 must reject before launch.
-    let msg = dock(2, &out, "cuda", "42", false, &["--scoring", "ferrum-s0"]);
-    assert!(
-        msg.contains("--spacing") && msg.contains("direct ferrum-s0"),
-        "{msg}"
-    );
-    assert!(!out.exists());
     let msg = dock(
         1,
         &out,
@@ -1656,14 +1322,6 @@ fn advertised_capabilities_match_dispatch() {
     }));
     assert!(status.lines().any(|s| s.starts_with("Open gaps: ")
         && s.contains("sustained/dynamic and four-GPU runtime qualification")));
-    let s0_dock_row = "dock cuda direct — ferrum-s0 (single-seed host MC with opt00)";
-    assert_eq!(
-        status
-            .lines()
-            .filter(|line| line.trim() == s0_dock_row)
-            .count(),
-        usize::from(capability.implemented)
-    );
     let ad4_dock_row = "dock cuda grid — ad4 (single-seed host MC with opt00)";
     assert_eq!(
         status
@@ -1693,7 +1351,7 @@ fn advertised_capabilities_match_dispatch() {
             words.as_slice(),
             ["minimize" | "dock" | "screen" | "ensemble", "cuda", ..]
                 | ["research", "api", "cuda", ..]
-        ) && ![s0_dock_row, ad4_dock_row, ad4_minimize_row].contains(&line.trim())
+        ) && ![ad4_dock_row, ad4_minimize_row].contains(&line.trim())
         {
             assert!(
                 !lower.contains("ad4") && !lower.contains("ferrum"),
@@ -1710,7 +1368,7 @@ fn advertised_capabilities_match_dispatch() {
         assert_eq!(
             rows,
             [
-                "score-complex cuda direct — vina, vinardo, ad4, ferrum-s0",
+                "score-complex cuda direct — vina, vinardo, ad4",
                 "score-complex cuda grid — vina, vinardo",
             ]
         );
@@ -1867,7 +1525,7 @@ fn live_ensemble_executes_resident_work() {
 #[ignore = "requires one visible NVIDIA GPU"]
 fn live_ad4_grid_minimize_matches_fp64_pose_replay() {
     let dir = Scratch::new();
-    let receptor_path = component_receptor(&dir.0, false);
+    let receptor_path = component_receptor(&dir.0);
     let ligand_path = fixture("one_torsion_ligand");
     let out = dir.0.join("ad4-minimum");
     run(

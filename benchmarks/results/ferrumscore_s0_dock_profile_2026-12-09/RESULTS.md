@@ -157,7 +157,9 @@ existing S0 panel worker on an assigned compatible GPU. The generator consumes s
 receipts. It archives neither raw traces nor molecular coordinates.
 The baseline revision is `81718f002cc1d0d0a16b58a4078baa3eaa2b2774`. The measured driver patch SHA-256 is `4a47cb3379c88b5a93572b33df6236c0b36bd5b59f50db1443fb10b6e4ee94cd`.
 
-[Profile launcher](profile.sbatch) · [Profile worker](profile_worker.py) · [S0 panel worker](../ferrumscore_vs_vina_dev_2026-12-09/s0_worker.py) · [Archived Vina-profile baseline](../cuda_budget_sweep_2026-12-09/RESULTS.md)
+[Profile launcher](https://github.com/eightmm/FerrumDock/blob/acd814a656ee1d2f961a9d985ac10661b946b30c/benchmarks/results/ferrumscore_s0_dock_profile_2026-12-09/profile.sbatch) · [Profile worker](https://github.com/eightmm/FerrumDock/blob/acd814a656ee1d2f961a9d985ac10661b946b30c/benchmarks/results/ferrumscore_s0_dock_profile_2026-12-09/profile_worker.py) · [S0 panel worker](https://github.com/eightmm/FerrumDock/blob/acd814a656ee1d2f961a9d985ac10661b946b30c/benchmarks/results/ferrumscore_vs_vina_dev_2026-12-09/s0_worker.py) · [Archived Vina-profile baseline](../cuda_budget_sweep_2026-12-09/RESULTS.md)
+
+Historical note. The original study code, source digests, original checksums, reproduction commands and study-specific build launcher belong to the pinned pre-removal checkout. View the byte-exact original materials in the [original study directory](https://github.com/eightmm/FerrumDock/tree/acd814a656ee1d2f961a9d985ac10661b946b30c/benchmarks/results/ferrumscore_s0_dock_profile_2026-12-09). That commit pins these materials and does not identify the revision that built the measured binaries.
 
 ## Conclusion
 

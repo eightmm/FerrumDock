@@ -36,8 +36,8 @@ and no pose artifacts.
 ## Fail-closed combinations (exit 2, no output written)
 
 Rejected: `--backend cuda`, non-`mc` strategies, more than one seed,
-resident/`--device-diversity`/candidate-trace options, `--scoring ferrum-s0|ad4`,
-`--pocket-set`, ensemble docking, `--refine-scoring`, `--policy-preset`,
+resident/`--device-diversity`/candidate-trace options, `--scoring ad4`,
+`--pocket-set`, ensemble docking, `--policy-preset`,
 `--parquet-dir` (result-schema identity does not yet carry the budget),
 `--restraints-json`, `--init-sampler` other than `random`, `--precondition`, a
 zero/non-integer value, and `N < --exhaustiveness`.

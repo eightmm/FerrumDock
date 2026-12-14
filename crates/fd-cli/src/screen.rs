@@ -375,7 +375,6 @@ struct ScreenArgs {
     parquet_preview: Option<parquet::Shared>,
     /// `--result-schema v1`: canonical `fd-result-v1` instead of the preview.
     canonical_results: bool,
-    ferrum_s0_rescore: bool,
     preset: Option<&'static str>,
     preset_auto_exhaustiveness: bool,
     backend: BackendKind,
@@ -510,7 +509,6 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--max-inflight",
         "--grid-cache-entries",
         "--refine-direct",
-        "--refine-scoring",
         "--refine-top-k",
         "--host-budget-mib",
         "--device-budget-mib",
@@ -835,11 +833,10 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             if schema == "v1"
                 && (refine_direct != RefineDirectMode::Rescore
                     || search_strategy != SearchStrategyKind::Mc
-                    || refine_selection.is_some()
-                    || values.contains_key("--refine-scoring"))
+                    || refine_selection.is_some())
             {
                 return Err(usage_err(
-                    "screen --result-schema v1 supports only independent MC search (--search-strategy mc) with --refine-direct rescore and no --refine-scoring or --refine-top-k",
+                    "screen --result-schema v1 supports only independent MC search (--search-strategy mc) with --refine-direct rescore and no --refine-top-k",
                 ));
             }
             schema == "v1"
@@ -850,15 +847,6 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             )))
         }
     };
-    let ferrum_s0_rescore = match values.get("--refine-scoring").map(String::as_str) {
-        None => false,
-        Some("ferrum-s0")
-            if parquet_dir.is_some() && refine_direct == RefineDirectMode::Rescore
-                && refine_selection.is_none() => true,
-        Some(_) => return Err(usage_err(
-            "screen --refine-scoring requires --parquet-dir and supports only ferrum-s0 with --refine-direct rescore and the full archive (no --refine-top-k)",
-        )),
-    };
     Ok(ScreenArgs {
         manifest: values
             .get("--manifest")
@@ -868,7 +856,6 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         parquet_dir,
         parquet_preview: None,
         canonical_results,
-        ferrum_s0_rescore,
         preset,
         preset_auto_exhaustiveness: resident_wide && !values.contains_key("--exhaustiveness"),
         backend,
@@ -1142,9 +1129,6 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
                 ..SearchOptIns::default()
             },
         };
-        if cfg.ferrum_s0_rescore {
-            dock.opt_ins.enable_screen_s0_rescore();
-        }
         for (key, value) in fields {
             let text_field = |value: &Json| match value {
                 Json::Str(s) => Ok(s.clone()),
@@ -3754,9 +3738,6 @@ fn format_batch_json(
         "    \"refine_direct\": {},",
         json_escape(cfg.refine_direct.as_str())
     );
-    if cfg.ferrum_s0_rescore {
-        let _ = writeln!(out, "    \"refine_scoring\": \"ferrum-s0\",");
-    }
     match cfg.refine_selection {
         Some(selection) => {
             let _ = writeln!(out, "    \"refine_top_k\": {},", selection.top_k);
@@ -4099,7 +4080,6 @@ fn recovered_result(failed: usize, total: usize) -> Result<(), (u8, String)> {
 /// terminates through normal preparation.
 fn parquet_preflight(
     tasks: &[TaskDef],
-    mixed: bool,
     canonical: bool,
 ) -> Result<result_dataset::screen::Admitted, (u8, String)> {
     if tasks.len() > parquet::MAX_TASKS {
@@ -4135,7 +4115,7 @@ fn parquet_preflight(
             (&inputs[&dock.receptor_path], &inputs[&dock.ligand_path])
         {
             capacity
-                .add_pair(receptor, ligand, dock.num_modes, mixed)
+                .add_pair(receptor, ligand, dock.num_modes)
                 .map_err(|err| usage_err(format!("task '{}': {err}", task.id)))?;
         }
     }
@@ -4302,12 +4282,12 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let mut tasks = parse_manifest(&text, &base, &cfg)?;
     if let Some(path) = &cfg.parquet_dir {
-        let admitted = parquet_preflight(&tasks, cfg.ferrum_s0_rescore, cfg.canonical_results)?;
+        let admitted = parquet_preflight(&tasks, cfg.canonical_results)?;
         cfg.parquet_preview = Some(
             if cfg.canonical_results {
                 parquet::Preview::new_canonical(path.clone(), admitted)
             } else {
-                parquet::Preview::new(path.clone(), cfg.ferrum_s0_rescore)
+                parquet::Preview::new(path.clone())
             }
             .map_err(exec_err)?,
         );
@@ -5369,7 +5349,7 @@ mod tests {
         {
             let mut cfg = parse_args(&cli_args).unwrap();
             let mut tasks = parse_manifest(&manifest_text, dir, &cfg).unwrap();
-            let admitted = parquet_preflight(&tasks, false, true).unwrap();
+            let admitted = parquet_preflight(&tasks, true).unwrap();
             let preview = parquet::Preview::new_canonical(dataset.clone(), admitted).unwrap();
             let plan = screen_journal::plan(&cfg, &mut tasks).unwrap();
             let expected: Vec<_> = tasks
@@ -6888,10 +6868,10 @@ mod tests {
         );
         let tasks = parse_manifest(&manifest, Path::new("."), &cfg).unwrap();
 
-        let preview = parquet_preflight(&tasks, false, false).unwrap();
+        let preview = parquet_preflight(&tasks, false).unwrap();
         assert!(preview.boxes.is_empty());
 
-        let canonical = parquet_preflight(&tasks, false, true).unwrap();
+        let canonical = parquet_preflight(&tasks, true).unwrap();
         assert_eq!(preview.prepared, canonical.prepared);
         assert_eq!(canonical.boxes.len(), 2);
         let expected_box = result_dataset::screen::json_box_identity(&valid_box);
@@ -6900,7 +6880,7 @@ mod tests {
         assert_eq!(canonical.boxes.get(&missing_box), Some(&None));
 
         let over_max = vec![tasks[0].clone(); parquet::MAX_TASKS + 1];
-        assert!(parquet_preflight(&over_max, false, false).is_err());
+        assert!(parquet_preflight(&over_max, false).is_err());
 
         let mut missing_only = tasks[1].clone();
         missing_only.ordinal = 0;

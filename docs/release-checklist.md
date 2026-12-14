@@ -13,7 +13,7 @@ CLI contract and compatibility report define the current support boundaries.
 | --- | --- |
 | Prepared molecular input | Strict `fdmol-v1` + PDBQT with an authoritative graph and explicit hydrogen policy. Bare-PDBQT bond inference, missing-charge defaults, flexible receptors, macrocycle closure and covalent docking are outside the profile |
 | Vina/Vinardo empirical scoring (FD-003.04, FD-014.02) | CPU FP64 analytic pairs, direct scoring and trilinear grids. Four crystal-pose comparisons against Vina/Vinardo 1.2.7 include versioned `vinardo_reference.json` fixtures and release Vinardo grid convergence at 0.375, 0.25 and 0.1875 A. The CUDA grid proof traced the 8 A cutoff residual to FP32 input quantization. Upstream Vina spline tables are unimplemented, and full Vina/GNINA parity remains unclaimed. [Crystal poses and convergence](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison), [cutoff proof](compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
-| Docking and final refinement (FD-008, Q-007) | Wave O12: CPU `dock`/`screen` use prepared evaluators (outputs byte-identical to `e7e27bd`; whole-process CPU wall time 3.5–15.7× lower, [addendum](../benchmarks/unidock_comparison_report.md)); `screen --refine-direct`/`--refine-top-k`; manifest `pose_geometry`; multi-seed `ensemble_poses`; experimental FerrumScore S0 direct scoring and restricted single-seed CUDA host MC docking with opt00. [S0 evidence](workstreams/23-native-ferrumscore-cuda.md#s0-cuda-evidence) Experimental single-complex and multi-seed (`--seeds`/`--num-seeds`) CPU/CUDA grid MC + local search with `opt00`–`opt03`, Vina/Vinardo, default `dof-scaled-v1` budgets (`--mc-steps auto`, `--local-evals auto`), parallel active-type CPU grids/search (`--cpu-threads`), and PDBQT/SDF/TSV/JSON output. CUDA requires a real device and reports backend failure explicitly. `--refine-direct none\|rescore\|minimize` defaults to `none`. The optional CPU final stage reports grid and direct scores separately. `--refine-top-k N` selects a positive number of diverse candidates and requires `rescore` or `minimize`. FD-008.04 records 86 total CUDA and PyPI `vina 1.2.7` runs on four complexes with different search budgets. [Q-007](open-decisions.md#q-007-resolution), [report](../benchmarks/fd008_upstream_comparison.md) |
+| Docking and final refinement (FD-008, Q-007) | Since Wave O12, CPU `dock`/`screen` use prepared evaluators (outputs byte-identical to `e7e27bd`, whole-process CPU wall time 3.5–15.7× lower, [addendum](../benchmarks/unidock_comparison_report.md)), `screen --refine-direct`/`--refine-top-k`, manifest `pose_geometry` and multi-seed `ensemble_poses`. The FerrumScore runtime has been removed from the current source. [Historical S0 evidence](workstreams/23-native-ferrumscore-cuda.md#s0-cuda-evidence) Experimental single-complex and multi-seed (`--seeds`/`--num-seeds`) CPU/CUDA grid MC + local search with `opt00`–`opt03`, Vina/Vinardo, default `dof-scaled-v1` budgets (`--mc-steps auto`, `--local-evals auto`), parallel active-type CPU grids/search (`--cpu-threads`), and PDBQT/SDF/TSV/JSON output. CUDA requires a real device and reports backend failure explicitly. `--refine-direct none\|rescore\|minimize` defaults to `none`. The optional CPU final stage reports grid and direct scores separately. `--refine-top-k N` selects a positive number of diverse candidates and requires `rescore` or `minimize`. FD-008.04 records 86 total CUDA and PyPI `vina 1.2.7` runs on four complexes with different search budgets. [Q-007](open-decisions.md#q-007-resolution), [report](../benchmarks/fd008_upstream_comparison.md) |
 | External double-ensemble docking (WS20, Wave O18 + E20-04/05) | Experimental external `fdensemble-v1` inputs with bounded Vina host MC and `opt00` on CPU/CUDA, common-reference pooling and `fd-dock-ensemble-v1` output. E20-04 supports prepared-member bundling and optional pinned RDKit/Meeko ETKDGv3/MMFF94 ligand conformers; E20-05 adds opt-in bounded adaptive staging with equal allocation default. Receptor conformer generation, E20-06–08 and #40 remain deferred. Scientific quality, throughput and physical multi-GPU validation for external double ensembles remain open. [CLI contract](cli-and-artifacts.md#external-double-ensemble-dock-experimental-wave-o18), [WS20 plan](workstreams/20-double-ensemble-docking.md) |
 | Optimizers (FD-009) | Blackwell comparison with four complexes, seeds 42–44, automorphism-corrected RMSD and `opt01` histories `m = 3, 5, 7`. CUDA rejects `m = 11` at `FD_LBFGS_MAX_HISTORY=7`. `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
 | Screening (FD-010, PRs #7/#11, Wave N, `53b663e`) | `screen` caches receptor grids (keyed with grid kernel/PTX SHA-256 provenance), packs compatible identical-ligand CUDA tasks under `--max-inflight` with exact parity, supports `--mc-steps auto`/`--local-evals auto` (including `"auto"` in JSON manifests) and `--cpu-threads`, and reports size/torsion buckets, stage timings and terminal outcomes. `--resident-mc` opts into device-resident MC on Rust bundled PTX (`opt00`/`opt01`); host-controlled MC remains default; CUDA uses Rust bundled PTX. Opt-in `--prep-prefetch` and `--output-worker` overlap CPU work with search. `--host-budget-mib` and `--device-budget-mib` are nominal credits. [Report](../benchmarks/fd010_screening_report.md), [Prefetch](prepared-prefetch.md), [Output worker](output-worker.md) |
@@ -115,6 +115,15 @@ Clean-machine package and minimum-OS validation, live qualification of the
 same candidate, broader scientific validation and cross-generation NVIDIA checks
 remain open.
 
+**Private candidate record (2026-12-14).** The current WS26 collection has 19
+rows. Main independently measured the same candidate code and test diff. The CPU lane run with
+`--allow-gpu-not-run` passed 15 rows and recorded four CUDA rows as `not_run`.
+On one assigned Blackwell device, `--require-gpu` passed all 19 rows, including
+the AD4 grid minimize row and the Vina dock, ensemble and screen rows. This record is not a release and
+adds no device qualification. Current release-matrix totals were not remeasured,
+so the counts above stay historical and overall qualification remains
+incomplete. [WS26 record](workstreams/26-native-conformance-gates.md)
+
 ### Internal Linux artifact checks
 
 From a clean Linux x86_64 checkout with the pinned host toolchain and offline
@@ -180,14 +189,13 @@ The collector runs and hashes the nominated executable without rebuilding it
 or requiring Cargo on the validation host. Use the identical extracted
 binary across hosts. Public distribution remains subject to license and notice review.
 
-For the new fixed-pose scorers and persistent population bank, run the
+For the AD4 fixed-pose scorer and persistent population bank, run the
 hardware-gated numerical regressions on the same checkout and device. They
-compare profile components, ligand derivatives, flexible pose scores and
+compare AD4 components, ligand derivatives, flexible pose scores and
 diversity decisions against CPU references.
 
 ```sh
 cargo test --release --locked --offline -p fd-cuda --test ad4_direct -- --ignored
-cargo test --release --locked --offline -p fd-cuda --test ferrum_s0 -- --ignored
 cargo test --release --locked --offline -p fd-cuda --lib population::tests::ordered_bank_and_archive_updates_match_reference_boundaries -- --ignored
 cargo test --release --locked --offline -p fd-cli --test ws21_operations -- --ignored
 ```

@@ -428,7 +428,7 @@ fn field(report: &str, key: &str) -> f64 {
 }
 
 #[test]
-fn fixed_ion_policies_cli_prepare_score_and_dock_while_closing_ad4_and_ferrum() {
+fn fixed_ion_policies_cli_prepare_score_and_dock_while_closing_ad4() {
     let scratch = Scratch::new("fixed-ions-e2e");
     let zn_pdb = scratch.path("zn.pdb");
     let mixed_pdb = scratch.path("mixed.pdb");
@@ -633,7 +633,7 @@ fn fixed_ion_policies_cli_prepare_score_and_dock_while_closing_ad4_and_ferrum() 
             > 0
     );
 
-    // Reloaded fixed-ion receptors fail closed for AD4 and FerrumScore; plain native and pinned
+    // Reloaded fixed-ion receptors fail closed for AD4; plain native and pinned
     // external metal fixtures (3ptb Ca, mini_receptor Zn) keep AD4 open.
     for rec in [&zn_fdmol, &div_fdmol] {
         let ad4 = bin(&[
@@ -647,16 +647,6 @@ fn fixed_ion_policies_cli_prepare_score_and_dock_while_closing_ad4_and_ferrum() 
         ]);
         assert!(!ad4.status.success());
         assert!(stderr(&ad4).contains("fixed-ion"), "{}", stderr(&ad4));
-        let ferrum = bin(&[
-            "score-complex",
-            "--receptor",
-            rec,
-            "--ligand",
-            &lig,
-            "--scoring",
-            "ferrum-s0",
-        ]);
-        assert!(!ferrum.status.success());
     }
     assert_ok(&bin(&[
         "score-complex",

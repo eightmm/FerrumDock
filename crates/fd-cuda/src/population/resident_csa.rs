@@ -170,13 +170,6 @@ pub struct ResidentCsaSearch {
     pub elapsed: Duration,
 }
 
-/// Direct S0 candidates carry translations relative to the first input translation.
-#[derive(Debug)]
-pub struct ResidentS0CsaResult {
-    pub translation_origin: fd_core::Vec3,
-    pub search: ResidentCsaSearch,
-}
-
 const INVALID_OPTIONS: CudaError = CudaError::InvalidInput("invalid resident CSA options");
 const BYTE_OVERFLOW: CudaError = CudaError::InvalidInput("resident CSA byte count overflow");
 const INVALID_RECEIPT: CudaError =
@@ -423,88 +416,6 @@ fn run(
     )
 }
 
-/// Run explicit-start native CSA with the direct S0 objective. Search-box
-/// feasibility bounds use receptor-frame coordinates. All emitted poses use
-/// one translated frame; add `translation_origin` to each emitted translation.
-pub fn run_resident_s0_csa(
-    session: &crate::CudaSession,
-    batch: &crate::ferrum::S0Opt00BatchRequest<'_>,
-    options: &ResidentCsaOptions<'_>,
-    cancel: Option<&AtomicBool>,
-) -> Result<ResidentS0CsaResult, ResidentCsaFailure> {
-    let timer = Instant::now();
-    let mut work = ResidentCsaWork {
-        remaining: options.total_evaluations,
-        ..Default::default()
-    };
-    let mut stage_status = None;
-    let result = (|| {
-        let frame = crate::ferrum::PopulationFrame::new(batch, options.local_opt)?;
-        let mut local = *options;
-        frame.translate_bounds(&mut local.search_min, &mut local.search_max);
-        let packed = &frame.packed;
-        let starts = &frame.starts;
-        let config = validate(
-            &local,
-            packed.atoms.len(),
-            packed.joints.len(),
-            starts,
-            &packed.heavy,
-        )?;
-        let shape = CsaResidentShape {
-            atoms: packed.atoms.len(),
-            heavy_atoms: packed.heavy.len(),
-            torsions: packed.joints.len(),
-            moving_atoms: packed.moving.len(),
-            intra_pairs: batch.pairs.len(),
-            bank_size: starts.len(),
-            seeds_per_round: options.seeds_per_round,
-            children_per_seed: options.children_per_seed,
-        };
-        let limits = session.device_info().launch_limits;
-        if limits.max_threads_per_block.min(limits.max_block_x) < 128 {
-            return Err(CudaError::LaunchLimit(
-                "resident CSA requires 128-thread blocks",
-            ));
-        }
-        let layout = CsaResidentLayout::checked_for_solver(
-            shape,
-            limits.max_grid_x.saturating_mul(32),
-            options.max_device_bytes,
-            |rows| crate::driver::S0PopulationWorkspace::bytes(packed, rows),
-        )?;
-        let pivot = [
-            packed.config.pivot_x,
-            packed.config.pivot_y,
-            packed.config.pivot_z,
-        ];
-        let mut search = run_protocol(
-            CsaObjective::Direct(packed),
-            &session.context,
-            shape,
-            layout,
-            config,
-            pivot,
-            starts,
-            &packed.heavy,
-            &local,
-            cancel,
-            &mut work,
-            &mut stage_status,
-        )?;
-        search.elapsed = timer.elapsed();
-        Ok(ResidentS0CsaResult {
-            translation_origin: frame.translation_origin,
-            search,
-        })
-    })();
-    result.map_err(|error| ResidentCsaFailure {
-        error,
-        work,
-        stage_status,
-    })
-}
-
 fn empty_search(work: ResidentCsaWork, stop: ResidentCsaStop) -> ResidentCsaSearch {
     ResidentCsaSearch {
         accounting: ResidentCsaAccounting::default(),
@@ -528,7 +439,6 @@ enum CsaObjective<'a> {
         ligand: &'a LocalOptLigandDesc,
         weights: FdVinaWeightsF32,
     },
-    Direct(&'a crate::ferrum::PackedOpt),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -572,9 +482,7 @@ fn run_protocol(
     let resident_torsions = (layout.best_torsions.offset + layout.best_torsions.count) as usize;
     let grid_solver;
     let grid_entry;
-    let direct_solver;
     let grid_launch;
-    let direct_launch;
     type Launch<'a> = dyn Fn(&CudaBuffer<u32>) -> Result<(), CudaError> + 'a;
     let (cuda, launch): (ProtocolBuffers<'_>, &Launch<'_>) = match objective {
         CsaObjective::Grid {
@@ -589,12 +497,6 @@ fn run_protocol(
                 grid_solver.enqueue_population_solve(&grid_entry, grid, rows, caps)
             };
             (ProtocolBuffers::from(resources), &grid_launch)
-        }
-        CsaObjective::Direct(packed) => {
-            direct_solver =
-                crate::driver::S0PopulationWorkspace::new(context, packed, rows as usize)?;
-            direct_launch = |caps: &CudaBuffer<u32>| direct_solver.solve(caps);
-            (ProtocolBuffers::from(&direct_solver), &direct_launch)
         }
     };
     let stream = cuda.stream;

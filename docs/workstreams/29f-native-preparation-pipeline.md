@@ -33,7 +33,7 @@ Vinardo CPU FP64 objective. It keeps native source records, atom order,
 parsed FP64 coordinates, formal state and hydrogen parents in memory. The
 inputs must be regular files and are each capped at 256 KiB. There is no external preparation process,
 intermediate file or PDBQT export. Native atom records carry no partial charges
-or AutoDock labels. The CLI rejects AD4, FerrumScore, grid and CUDA requests
+or AutoDock labels. The CLI rejects AD4, grid and CUDA requests
 before opening the inputs. Prepared input remains the default.
 
 - The ligand must be one declared 3D V2000 or V3000 record with up to 256
@@ -74,7 +74,7 @@ single-record 3D V2000/V3000 SDF `NativeLigandPreparation` directly into
 intermediate PDBQT records or computing an artificial PDBQT digest.
 
 - Admission is strictly `NativeProfile::Vina` on declared-3D SDF V2000/V3000
-  states; `Vinardo`, `Ad4` and `FerrumS0` requests, non-3D or non-SDF states,
+  states; `Vinardo` and `Ad4` requests, non-3D or non-SDF states,
   and relative V2000 isotope mass differences (`Isotope::MassDifference`, which
   have no absolute `u16` mass number for `PreparedAtom::isotope`) fail closed
   with typed `NativePreparedLigandError` variants.
@@ -376,7 +376,7 @@ Fixed standalone sulfate retention for Vina/Vinardo is specified in
 [29d D09](29d-native-receptor-preparation.md#d09-opt-in-retention-of-a-standalone-sulfate-dianion-library-api-experimental)
 and exposed by `--retain-sulfate` on `prepare-receptor-native` and
 `prepare-complex-native` ([29d CLI](29d-native-receptor-preparation.md#cli-opt-ins-retain-complete-neutral-edogol-and-standalone-sulfate));
-AD4/FerrumScore refuse its artifacts.
+AD4 refuses its artifacts.
 
 Fixed standalone neutral DMS retention is exposed by the independent
 `--retain-dms` on `prepare-receptor-native` and `prepare-complex-native`

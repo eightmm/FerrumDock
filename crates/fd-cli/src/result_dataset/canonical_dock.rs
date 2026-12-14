@@ -423,9 +423,7 @@ fn run_task(
     operation: Operation,
     prior: &[Option<u64>],
 ) -> Result<(TaskRow, Vec<PoseRow>)> {
-    if run.refine_profile.is_some()
-        || (sh.rescored && run.pose_refinements.len() != run.poses.len())
-    {
+    if sh.rescored && run.pose_refinements.len() != run.poses.len() {
         return Err("canonical results need one grid record per rescored pose".into());
     }
     let scorer = &sh.scorer;
@@ -927,7 +925,6 @@ pub(super) mod tests {
         };
         let i = inputs();
         RunManifestInput {
-            refine_profile: None,
             status: if poses == 0 {
                 RunStatus::NoValidPose
             } else {
