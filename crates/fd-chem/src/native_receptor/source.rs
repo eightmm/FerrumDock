@@ -8,8 +8,8 @@ use super::{
     MAX_RECEPTOR_BYTES, OMIT_INCOMPLETE_MIN_DISTANCE_ANGSTROM,
 };
 use crate::gateway::{
-    parse_mmcif_atom_sites, parse_pdb_raw_records, AtomRecordKind, PdbAtomRecord, PdbDialect,
-    PdbModelSelection, PdbRecords,
+    parse_mmcif_atom_sites, parse_pdb_raw_records, AtomRecordKind, Declared, PdbAtomInfo,
+    PdbAtomRecord, PdbDialect, PdbModelSelection, PdbRecords,
 };
 use crate::{Bond, BondOrder, Element};
 use fd_core::Vec3;
@@ -40,6 +40,30 @@ pub(super) struct IonSource {
     pub model: Option<i64>,
 }
 
+/// Where an atom came from: the exact source record, or none when the
+/// hydrogen was constructed from heavy-atom geometry.
+#[derive(Clone, Debug)]
+pub(super) enum AtomSource {
+    Record {
+        info: PdbAtomInfo,
+        line: usize,
+        ordinal: usize,
+        declared_formal_charge: Declared<i8>,
+    },
+    Generated,
+}
+
+impl AtomSource {
+    fn of(rec: &PdbAtomRecord) -> Self {
+        Self::Record {
+            info: rec.info.clone(),
+            line: rec.line,
+            ordinal: rec.ordinal,
+            declared_formal_charge: rec.formal_charge,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ReceptorAtom {
     pub atom_name: String,
@@ -56,6 +80,7 @@ pub(super) struct ReceptorAtom {
     pub partial_charge_e: f64,
     pub is_cys_disulfide: bool,
     pub ion_source: Option<IonSource>,
+    pub source: AtomSource,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -89,9 +114,20 @@ struct SsbondDecl {
     second: ResidueKey,
 }
 
+/// Source-admission lane. `Typed` (#232) applies `HeteroPolicy::Reject`
+/// before alternate-location selection and counts `DropSelected` hetero
+/// records skipped as unselected alternates; `Export` keeps the original
+/// order and counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SourceLane {
+    Export,
+    Typed,
+}
+
 pub(super) fn parse_and_build_pdb(
     bytes: &[u8],
     options: &NativeReceptorOptions,
+    lane: SourceLane,
 ) -> Result<ReceptorGraph, Error> {
     if bytes.len() > MAX_RECEPTOR_BYTES {
         return Err(Error::Limit(format!(
@@ -101,7 +137,7 @@ pub(super) fn parse_and_build_pdb(
     let records =
         parse_pdb_raw_records(bytes, PdbDialect::Pdb).map_err(|e| Error::Parse(e.to_string()))?;
     let ssbonds = parse_ssbonds(&records)?;
-    build_from_records(&records, &ssbonds, options)
+    build_from_records(&records, &ssbonds, options, lane)
 }
 
 pub(super) fn parse_and_build_mmcif(
@@ -114,7 +150,7 @@ pub(super) fn parse_and_build_mmcif(
         )));
     }
     let records = parse_mmcif_atom_sites(bytes).map_err(|e| Error::Parse(e.to_string()))?;
-    build_from_records(&records, &[], options)
+    build_from_records(&records, &[], options, SourceLane::Export)
 }
 
 fn parse_ssbonds(records: &PdbRecords) -> Result<Vec<SsbondDecl>, Error> {
@@ -170,6 +206,7 @@ fn build_from_records(
     records: &PdbRecords,
     ssbonds: &[SsbondDecl],
     options: &NativeReceptorOptions,
+    lane: SourceLane,
 ) -> Result<ReceptorGraph, Error> {
     let target_model: Option<i64> = match options.model {
         PdbModelSelection::NoModelRecords => {
@@ -239,8 +276,10 @@ fn build_from_records(
                 ion_records.push((rec, spec.element));
                 continue;
             }
-            // Altloc filtering must not hide a hetero record the opt-in rejects.
-            if options.fixed_ions != FixedIonPolicy::None && options.hetero == HeteroPolicy::Reject
+            // Altloc filtering must not hide a hetero record the opt-in or the
+            // typed lane rejects.
+            if (options.fixed_ions != FixedIonPolicy::None || lane == SourceLane::Typed)
+                && options.hetero == HeteroPolicy::Reject
             {
                 return Err(Error::Policy(format!(
                     "line {}: unsupported HETATM {} ({}{}) without --drop-hetero",
@@ -256,7 +295,17 @@ fn build_from_records(
                         rec.line, rec.info.residue_name, rec.info.residue_seq
                     )));
                 }
-                AltlocPolicy::Select(chosen) if alt != chosen => continue,
+                AltlocPolicy::Select(chosen) if alt != chosen => {
+                    // Typed DropSelected keeps a count of hetero records that
+                    // the alternate selection would otherwise hide.
+                    if lane == SourceLane::Typed
+                        && rec.info.kind == AtomRecordKind::Hetatm
+                        && options.hetero == HeteroPolicy::DropSelected
+                    {
+                        dropped_hetero_count += 1;
+                    }
+                    continue;
+                }
                 AltlocPolicy::Select(_) => {}
             }
         }
@@ -665,6 +714,7 @@ fn build_from_records(
                 partial_charge_e: f64::NAN,
                 is_cys_disulfide: canonical == "CYX",
                 ion_source: None,
+                source: AtomSource::of(rec),
             });
             atom_idx_map.insert(spec.name.to_owned(), idx);
         }
@@ -747,26 +797,35 @@ fn build_from_records(
             // Reuse exact source hydrogens only if all expected names for this parent are present and sane.
             let mut matched_src = Vec::with_capacity(missing_count);
             for &hname in hspec.hydrogens {
-                if let Some(rec) = src_h.get(hname) {
+                if let Some(&rec) = src_h.get(hname) {
                     let d = (rec.position - atoms[parent_idx].position_angstrom).norm();
                     if (0.70..=1.40).contains(&d) {
-                        matched_src.push(rec.position);
+                        matched_src.push(rec);
                     }
                 }
             }
 
-            let h_positions = if matched_src.len() == missing_count {
+            // All-or-nothing per parent: a partial match regenerates every
+            // hydrogen of that parent, so none of them claims a source record.
+            let h_placed: Vec<(Vec3, AtomSource)> = if matched_src.len() == missing_count {
                 matched_src
+                    .into_iter()
+                    .map(|rec| (rec.position, AtomSource::of(rec)))
+                    .collect()
             } else {
-                place_hydrogens(&atoms, &heavy_adj, parent_idx, missing_count).ok_or_else(|| {
-                    Error::Geometry(format!(
-                        "cannot construct hydrogen geometry for {}.{}:{}",
-                        res.key, res.resname, hspec.parent
-                    ))
-                })?
+                place_hydrogens(&atoms, &heavy_adj, parent_idx, missing_count)
+                    .ok_or_else(|| {
+                        Error::Geometry(format!(
+                            "cannot construct hydrogen geometry for {}.{}:{}",
+                            res.key, res.resname, hspec.parent
+                        ))
+                    })?
+                    .into_iter()
+                    .map(|pos| (pos, AtomSource::Generated))
+                    .collect()
             };
 
-            for (&hname, pos) in hspec.hydrogens.iter().zip(h_positions) {
+            for (&hname, (pos, source)) in hspec.hydrogens.iter().zip(h_placed) {
                 if atoms.len() >= MAX_RECEPTOR_ATOMS {
                     return Err(Error::Limit(format!(
                         "receptor atom count exceeds {MAX_RECEPTOR_ATOMS}"
@@ -794,6 +853,7 @@ fn build_from_records(
                     partial_charge_e: f64::NAN,
                     is_cys_disulfide: false,
                     ion_source: None,
+                    source,
                 });
                 bonds.push(Bond {
                     atom_a: parent_idx,
@@ -833,6 +893,7 @@ fn build_from_records(
                 line: rec.line,
                 model: rec.info.model,
             }),
+            source: AtomSource::of(rec),
         });
     }
 
