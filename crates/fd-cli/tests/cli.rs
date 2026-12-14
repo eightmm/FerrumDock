@@ -338,7 +338,12 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "Raw input gateway inspection (inspect-input): available",
         "Receptor-cached streaming screening CLI (screen): available",
         "CUDA hardware probed by status: false",
-        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013), plus CUDA-resident cooperative policy and two-sidechain CLI",
+        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013), plus CUDA-resident cooperative policy and two-sidechain CLI, and full PB2 cohort qualification of native preparation",
+        "Native complex preparation (prepare-complex-native): one PDB or mmCIF protein receptor and one SDF or SMILES ligand to separate PDBQT and .fdmol files. Report schema ferrumdock-native-complex-preparation-v1",
+        "Native preparation coverage: only supported chemistry is accepted and other input is rejected. These prepared inputs are separate from the restricted raw score-complex --native prototype",
+        "Native receptor retention options (prepare-receptor-native and prepare-complex-native, off by default): --allow-fixed-zinc or --allow-fixed-divalent-ions, --retain-edo-gol, --retain-sulfate, --retain-dms, --model-gol-oh and --retain-peg. PDB input with vina or vinardo scoring only, and not with --drop-hetero",
+        "Native V2000 observed stereo (prepare-ligand-native and prepare-complex-native, off by default): 3D V2000 SDF only. --observed-v2000-carbon-stereo covers coordinate-confirmed neutral carbon parity. --observed-v2000-phosphorus-stereo covers neutral all-oxygen P(V) parity and also requires explicit hydrogens, --hydrogens keep and vina or vinardo scoring",
+        "Native preparation cache (--cache-dir DIR on all three native preparation commands, off by default): verified content-addressed reuse of each prepared molecule",
         "CPU FP64 fixed-atom opt00 conformer minimization and sample-relative GeometryModel energies (minimize_geometry_fixed, relative_energy): library-only",
         "CPU FP64 joint two-sidechain oracle (JointSidechainOracle new_groups): library-only. The dock --ensemble-joint-refine CLI stays CPU one-sidechain and counts attempted optimizer and oracle evaluations on rejected rows",
         "Automatic pocket proposal (dock --pocket auto): opt-in CPU Vina for 1 to 8 bounded enclosed receptor cavities with explicit MC start allocation",
@@ -641,6 +646,7 @@ fn help_lists_wave2_commands_and_options() {
         "ferrumdock screen --manifest PATH --out-dir DIR",
         "[--scoring vina|vinardo]",
         "[--format pdb|pdbqt|sdf|mmcif|xyz]",
+        "[--observed-v2000-phosphorus-stereo]",
         "ferrumdock prepare-input --input PATH --role receptor|ligand",
         "ferrumdock score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM",
         "[--refine-direct none|rescore|minimize]",
@@ -654,6 +660,16 @@ fn help_lists_wave2_commands_and_options() {
         assert!(text.contains(needle), "{needle}");
     }
     assert!(!text.contains("--cuda-kernels"));
+    for command in ["prepare-ligand-native", "prepare-receptor-native"] {
+        let output = run(&[command, "--help"]);
+        assert!(output.status.success(), "{command}");
+        let detail = String::from_utf8(output.stdout).unwrap();
+        let synopsis = detail.lines().next().unwrap();
+        assert!(
+            text.lines().any(|line| line.trim() == synopsis),
+            "{synopsis}"
+        );
+    }
 }
 
 #[test]

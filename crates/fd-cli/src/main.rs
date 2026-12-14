@@ -61,7 +61,7 @@ USAGE:
   ferrumdock atom-types
   ferrumdock inspect-pdbqt PATH
   ferrumdock inspect-prepared PATH [--ferrum-identity]
-  ferrumdock prepare-ligand-native (--sdf PATH [--sdf-version v2000|v3000] [--2d] | --smiles TEXT) --out-dir DIR [--seed N] [--scoring vina|vinardo|ad4] [--hydrogens keep|complete] [--observed-v2000-carbon-stereo] [--cache-dir DIR] [--overwrite]
+  ferrumdock prepare-ligand-native (--sdf PATH [--sdf-version v2000|v3000] [--2d] | --smiles TEXT) --out-dir DIR [--seed N] [--scoring vina|vinardo|ad4] [--hydrogens keep|complete] [--observed-v2000-carbon-stereo] [--observed-v2000-phosphorus-stereo] [--cache-dir DIR] [--overwrite]
   ferrumdock prepare-receptor-native (--pdb PATH | --mmcif PATH) --out-dir DIR [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero | --allow-fixed-zinc | --allow-fixed-divalent-ions] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] [--retain-edo-gol] [--retain-sulfate] [--retain-dms] [--model-gol-oh] [--retain-peg] [--scoring vina|vinardo|ad4] [--cache-dir DIR] [--overwrite]
   ferrumdock prepare-complex-native (--pdb PATH | --mmcif PATH) (--sdf PATH | --smiles TEXT) --out-dir DIR [receptor/ligand options] [--scoring vina|vinardo|ad4] [--cache-dir DIR] [--overwrite] [--json]
   ferrumdock inspect-input PATH [--format pdb|pdbqt|sdf|mmcif|xyz] [--policy strict|auto]
@@ -563,6 +563,11 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("External preparation adapter runner (prepare-input): available (no bundled adapter)");
     println!("Native ligand preparation (prepare-ligand-native): SMILES and SDF to PDBQT and .fdmol; preparation report schema ferrumdock-native-ligand-preparation-v1");
     println!("Native receptor preparation (prepare-receptor-native): PDB and mmCIF standard protein with Gasteiger-Marsili charges to PDBQT and .fdmol; preparation report schema ferrumdock-native-receptor-preparation-v1");
+    println!("Native complex preparation (prepare-complex-native): one PDB or mmCIF protein receptor and one SDF or SMILES ligand to separate PDBQT and .fdmol files. Report schema ferrumdock-native-complex-preparation-v1");
+    println!("Native preparation coverage: only supported chemistry is accepted and other input is rejected. These prepared inputs are separate from the restricted raw score-complex --native prototype");
+    println!("Native receptor retention options (prepare-receptor-native and prepare-complex-native, off by default): --allow-fixed-zinc or --allow-fixed-divalent-ions, --retain-edo-gol, --retain-sulfate, --retain-dms, --model-gol-oh and --retain-peg. PDB input with vina or vinardo scoring only, and not with --drop-hetero");
+    println!("Native V2000 observed stereo (prepare-ligand-native and prepare-complex-native, off by default): 3D V2000 SDF only. --observed-v2000-carbon-stereo covers coordinate-confirmed neutral carbon parity. --observed-v2000-phosphorus-stereo covers neutral all-oxygen P(V) parity and also requires explicit hydrogens, --hydrogens keep and vina or vinardo scoring");
+    println!("Native preparation cache (--cache-dir DIR on all three native preparation commands, off by default): verified content-addressed reuse of each prepared molecule");
     println!("Native preparation prototype (score-complex --native): restricted explicit-H GLY PDB and 3D SDF, CPU direct Vina/Vinardo");
     println!("Native prepared receptor side-chain members (receptor-sidechains): experimental CPU generation");
     println!("Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available");
@@ -605,7 +610,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
     println!("Project license (D-015): {}", env!("CARGO_PKG_LICENSE"));
     println!(
-        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013), plus CUDA-resident cooperative policy and two-sidechain CLI"
+        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013), plus CUDA-resident cooperative policy and two-sidechain CLI, and full PB2 cohort qualification of native preparation"
     );
     #[cfg(target_os = "linux")]
     println!("Canonical fd-result-v1 gaps: CUDA screen and CUDA multi-seed dock; LGA/CSA multi-seed dock and non-MC screen; sharded screen; screen --refine-direct none|minimize, --refine-top-k and --refine-scoring; minimize and Ferrum refinement; ensemble, score and minimize result adapters; multi-chunk datasets; SDF, PDBQT and screen export; default-schema cutover. Supported paths stay limited: dock with --refine-direct none has no final geometry check, and screen resume recovery is tested only at named journal checkpoints");

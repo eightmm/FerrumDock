@@ -602,3 +602,111 @@ passed the gates below with zero failures. GitHub pre-PR, push and main checks p
 - #263 is held as a draft for unchecked indexing and stale WS20 text. This record claims no
   two-group CLI capability from it.
 - CR-06 reproduction on RTX 4070 Ti SUPER and the multi-device run remain BLOCKED.
+
+## Wave 4 main evidence, 2026-12-14
+
+This is a dated checkpoint. It is complete through accepted main `acd814a6` (#270), merged at
+2026-12-14T13:24:32Z, with all checks finished by 2026-12-14T13:33:35Z. All times are UTC. The
+coordinating session verified the counts below on main. The Wave 3 record above stays as history.
+
+**Scope.** Wave 4 merged 26 PRs on top of the Wave 3 main `59d571c6c4`. Each prepared head was
+reconciled with current main by an ordinary merge where needed. #286 needed none, so its original
+tip and prepared head are the same. No force push or rebase was used.
+[#234](https://github.com/eightmm/FerrumDock/pull/234) was closed as superseded by
+[#245](https://github.com/eightmm/FerrumDock/pull/245) and
+[#269](https://github.com/eightmm/FerrumDock/pull/269). Its original 25 tests are retained among 67
+and it is not counted as merged. A later candidate update to the CLI `status` and `--help` text is
+the next pending step and is not part of #270.
+
+**Merged revisions and counts.** Original tip, prepared head and merged main are separate columns.
+Workspace counts are passed tests with Rust 1.85.1 locked offline, with 104 ignored at every merge.
+They exclude the 3 FD-009 optimizer example tests, which passed separately at every merge. Benchmark
+totals include 4 environment skips. The GPU column is the single-device test count. PR check runs
+list every pre-merge run.
+
+| PR | Branch | Original tip | Prepared head | Merged main | Workspace passed | Benchmark tests incl. 4 skips | Single-device GPU | PR check runs | Main check run | Merged at |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| #210 | `fix/native-prep-cache-build-identity` | `7094ffe6` | `6003c7a7` | `3351033f` | 1387 → 1394 | 262 → 263 | 259 | 49207167567, 49207167596 | 49209882938 | 2026-12-14T04:06:06Z |
+| #208 | `feat/ws29-native-ligand-sdf-p-cn` | `eecb342d` | `b3961be5` | `0598e209` | 1394 → 1400 | 263 → 263 | 259 | 49210310786 | 49217613717 | 2026-12-14T05:12:09Z |
+| #286 | `ci/reduce-test-runtime-and-duplicate-runs` | `0e999eb9` | `0e999eb9` | `827712c7` | 1400 → 1400 | 263 → 263 | 259 | 49219801450, 49219801470, 49219801482 | 49221526952 | 2026-12-14T05:43:09Z |
+| #241 | `feat/native-v2000-observed-carbon-stereo` | `6699d45b` | `4c4f6bea` | `ac9ed31c` | 1400 → 1406 | 263 → 263 | 259 | 49221679599 | 49223462916 | 2026-12-14T05:58:50Z |
+| #207 | `feat/ws29-native-receptor-disulfides-and-distant-box` | `f9253afd` | `0d6070c9` | `7c0aecd5` | 1406 → 1409 | 263 → 263 | 259 | 49223987666 | 49225678337 | 2026-12-14T06:16:16Z |
+| #227 | `feat/native-receptor-fixed-divalent-ions` | `d3a0c3a1` | `dd1f9b09` | `6fbdbfcf` | 1409 → 1417 | 263 → 263 | 259 | 49226175279 | 49227993107 | 2026-12-14T06:33:43Z |
+| #251 | `fix/native-simple-ring-stereo-equivalence` | `c4e32fd1` | `e2be40a4` | `8e803162` | 1417 → 1421 | 263 → 263 | 259 | 49228225596 | 49231269698 | 2026-12-14T06:58:10Z |
+| #232 | `feat/typed-native-pdb-receptor` | `babdff15` | `301b6c33` | `99555bdc` | 1421 → 1429 | 263 → 263 | 259 | 49231605360 | 49233412977 | 2026-12-14T07:13:34Z |
+| #244 | `feat/native-fixed-edo-gol-receptor` | `4a57f414` | `c4014b66` | `895075e5` | 1429 → 1446 | 263 → 263 | 259 | 49233692545 | 49235896772 | 2026-12-14T07:31:07Z |
+| #248 | `feat/native-observed-solvent-hydrogens` | `f5b8ad5a` | `1f9cb2e2` | `af1df8d9` | 1446 → 1456 | 263 → 263 | 259 | 49236203417 | 49238361294 | 2026-12-14T07:48:22Z |
+| #245 | `feat/native-prep-observed-stereo-retained-solvent` | `fecd2aee` | `50c3e0fa` | `b6e4869a` | 1456 → 1459 | 263 → 293 | 259 | 49239912269, 49239912114 | 49243858033 | 2026-12-14T08:24:40Z |
+| #252 | `feat/native-fixed-sulfate-receptor` | `a891e49c` | `7344e955` | `d0a94476` | 1459 → 1466 | 293 → 293 | 259 | 49245339410 | 49253214743 | 2026-12-14T09:21:02Z |
+| #249 | `feat/pb2-native-receptor-omission-receipts` | `081041c4` | `1dee5cf0` | `0e516c90` | 1466 → 1466 | 293 → 298 | 259 | 49253450259, 49253450184 | 49255937541 | 2026-12-14T09:36:16Z |
+| #256 | `feat/native-fixed-dmso-receptor` | `efd2d2d8` | `15569586` | `781c8062` | 1466 → 1475 | 298 → 298 | 259 | 49256373011 | 49258615556 | 2026-12-14T09:51:13Z |
+| #255 | `feat/pb2-strict-native-sulfate-preparation` | `2bbb99b0` | `482ccbed` | `b17a9cc8` | 1475 → 1479 | 298 → 309 | 259 | 49259274072, 49259274039 | 49261584951 | 2026-12-14T10:07:40Z |
+| #257 | `feat/pb2-native-fixed-dms-preparation` | `6cecdda7` | `094ab68a` | `16939363` | 1479 → 1482 | 309 → 316 | 259 | 49262024731, 49262024698 | 49264333459 | 2026-12-14T10:23:03Z |
+| #259 | `feat/native-fixed-gol-hydroxyl` | `ee0ce669` | `453fdff6` | `81de2443` | 1482 → 1491 | 316 → 316 | 259 | 49264879130 | 49266922633 | 2026-12-14T10:37:39Z |
+| #260 | `feat/native-fixed-peg-receptor` | `e1a1adf1` | `44cc775d` | `2e3d2566` | 1491 → 1499 | 316 → 316 | 259 | 49267197591 | 49269501320 | 2026-12-14T10:52:25Z |
+| #261 | `feat/native-observed-phosphorus-stereo` | `8ec2a389` | `5773b6ea` | `716c8334` | 1499 → 1503 | 316 → 316 | 259 | 49270144279 | 49272185183 | 2026-12-14T11:07:50Z |
+| #268 | `feat/native-composed-cofactor-phosphorus` | `70d725c6` | `de38f6b8` | `2510e85a` | 1503 → 1520 | 316 → 316 | 259 | 49274185042 | 49276501182 | 2026-12-14T11:32:17Z |
+| #271 | `feat/native-terminal-nitro-stereo` | `91077902` | `657c554b` | `15b0aab0` | 1520 → 1522 | 316 → 316 | 259 | 49276625927 | 49279197346 | 2026-12-14T11:48:09Z |
+| #236 | `feat/pb2-prep-stage-audit` | `d04795a3` | `81624bdd` | `281ca115` | 1522 → 1522 | 316 → 341 | 259 | 49280106774, 49280106174 | 49282383764 | 2026-12-14T12:06:46Z |
+| #264 | `feat/pb2-independent-preparation-evidence` | `3944856a` | `0960d707` | `b82cbf96` | 1522 → 1522 | 341 → 358 | 259 | 49283893675, 49283893890 | 49286711672 | 2026-12-14T12:30:51Z |
+| #269 | `feat/pb2-native-composed-receipts` | `2323a421` | `5d078bcd` | `7ceeac7b` | 1522 → 1522 | 358 → 376 | 259 | 49287134715, 49287134687 | 49289514399 | 2026-12-14T12:46:36Z |
+| #265 | `feat/check-prepared-receptor-geometry` | `53fdc470` | `ed89c195` | `29e6145f` | 1522 → 1531 | 376 → 376 | 259 | 49290959508 | 49293463510 | 2026-12-14T13:08:08Z |
+| #270 | `feat/audit-distant-pdb-spectator-cleanup` | `30eea23d` | `333aa626` | `acd814a6` | 1531 → 1541 | 376 → 376 | 259 | 49294128198 | 49296577167 | 2026-12-14T13:24:32Z |
+
+Local git at `acd814a6` shows each merged main with the previous main as first parent and the
+prepared head as second parent. Each original tip is an ancestor of its prepared head, and each
+merge tree equals its prepared head tree.
+
+**Checks.** Every merge ran the exact [CPU commands](#cpu-commands) and
+[GPU commands](#gpu-commands) recorded in Wave 0, on the prepared head before merge and on merged
+main after merge.
+
+| Lane | Pre-merge | Post-merge | Result |
+| --- | --- | --- | --- |
+| `cargo fmt` and Clippy `-D warnings` on all targets | PASS | PASS | Zero failures |
+| Workspace tests | PASS | PASS | 1387 → 1541 passed, 104 ignored throughout |
+| FD-009 optimizer example | PASS | PASS | 3 passed at every merge |
+| Release `fd-cli` build, `status` and `--help` | PASS | PASS | Passed |
+| `py_compile` and Python tools suite | PASS | PASS | 45 passed |
+| Benchmark suite | PASS | PASS | 262 → 376 including 4 environment skips. Those 4 were rerun individually in a NumPy environment and passed |
+| Both single-device lanes, CUDA ignored tests included | PASS | PASS | 259 passed at every merge |
+| Hosted GitHub CI | PASS | PASS | PR and main runs in the table above |
+| CR-06 reproduction on RTX 4070 Ti SUPER | BLOCKED | BLOCKED | Not counted |
+| Two-device integration test | BLOCKED | BLOCKED | Not run and not counted |
+
+- The #245 CR-07 timing issue appeared under contention and passed on an isolated rerun.
+- CPU CI alone is insufficient for GPU claims. The GPU counts come from the single-device lanes.
+- #286 is an interim CI improvement. Its timing evidence stays limited to the pre-change hosted
+  observations and the single local CPU comparison in the
+  [CI matrix](../../../PROJECT.md#ci-and-verification-matrix). It makes no post-change hosted timing
+  claim.
+
+**PB2 preparation on #270.** This is raw PB2 preparation only, run on CPU at `acd814a6` over 308
+IDs. It is not docking success.
+
+| Mode | Identity | Ligand | Receptor | All stages | Accepted rows with ions | Ions |
+| --- | --- | --- | --- | --- | --- | --- |
+| Strict | 303 | 276 | 49 | 44/308 | 10 | 27 |
+| Opt-in selected omission | 303 | 276 | 56 | 51/308 | 12 | 30 |
+
+Five aggregate ion metadata fields are missing in each of those 22 rows, although the actual
+preparation retained them. A follow-up is pending.
+
+**Capabilities and limits.**
+
+- No default changed except the approved PB2 `--native-prep` change. It now rejects hetero records
+  by default and accepts them only through explicit bounded policies.
+- Spectator cleanup remains disabled. The public P rejection stays. Typed `Reject` comes before
+  altloc handling. Bidirectional CONECT applies only when omitting with records. Explicit
+  preservation is unchanged.
+- This record makes no claim of AD4 compatibility, metal qualification, docking success,
+  performance, GPU portability, real corpus validation, a Rust upgrade or release.
+
+**Open items at this checkpoint.**
+
+- 10 implementation drafts were open as of this snapshot. They are #222, #223, #226, #233, #243,
+  #246, #247, #253, #262 and #263.
+- #263 is blocked by an unchecked index panic in `single_chi_groups`. The other 9 are deferred to
+  Wave 5. This record makes no update for their unmerged Rust changes.
+- The candidate CLI `status` and `--help` update is pending and is not credited to #270.
+- CR-06 reproduction on RTX 4070 Ti SUPER and the two-device integration test remain BLOCKED.
