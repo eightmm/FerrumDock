@@ -51,8 +51,9 @@ pub enum HistidineState {
 pub enum DisulfidePolicy {
     #[default]
     Declared,
-    /// Declared SSBOND records plus mutual-nearest unbonded CYS SG pairs
-    /// closer than 2.5 A; ambiguous (3-way) contacts fail closed.
+    /// Declared SSBOND records plus unbonded CYS SG pairs closer than 2.5 A
+    /// where each SG has exactly one such contact; an SG with two or more
+    /// contacts fails closed, as does a pair closer than 1.6 A.
     Infer,
 }
 

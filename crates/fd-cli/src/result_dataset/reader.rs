@@ -83,6 +83,15 @@ impl Dataset {
     }
 }
 
+/// SHA-256 of a dataset's bounded `manifest.json`, read without following links.
+pub(in crate::result_dataset) fn manifest_sha256(root: &Path) -> Result<String> {
+    if !fs::symlink_metadata(root)?.is_dir() {
+        return Err("dataset root must be a directory".into());
+    }
+    let bytes = read_limited(&mut regular(&root.join("manifest.json"), 8192)?, 8192)?;
+    Ok(sha256_hex(&bytes))
+}
+
 pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
     let chunks = path.join("chunks");
     let chunk = chunks.join(CHUNK);

@@ -1733,3 +1733,535 @@ fn every_attempted_candidate_is_accounted_for_exactly_once() {
     assert!(one.report.skipped_after_target > 0);
     assert_eq!(one.report.termination, SamplingTermination::TargetReached);
 }
+
+#[test]
+fn torsion_and_planarity_delegate_to_shared_bonded_analytics() {
+    use fd_scoring::bonded;
+
+    let topo = MolecularTopology::new(5, &[(0, 1), (1, 2), (2, 3), (1, 4)]).unwrap();
+    // Skewed near-trans chain with an out-of-plane branch atom 4.
+    let pts = [
+        v(1.15, 0.35, -1e-7),
+        v(0.0, 0.0, 0.0),
+        v(0.05, 1.48, 0.0),
+        v(-1.12, 1.9, 2e-7),
+        v(-1.05, -0.45, 0.55),
+    ];
+    assert_eq!(
+        dihedral(pts[0], pts[1], pts[2], pts[3]),
+        bonded::dihedral(pts[0], pts[1], pts[2], pts[3])
+    );
+    assert_eq!(
+        dihedral(pts[0], pts[1], pts[1], pts[3]),
+        bonded::dihedral(pts[0], pts[1], pts[1], pts[3])
+    );
+    assert_eq!(
+        dihedral(v(1e200, 0.0, 0.0), pts[1], pts[2], v(0.0, 1e200, 1e200)),
+        bonded::dihedral(v(1e200, 0.0, 0.0), pts[1], pts[2], v(0.0, 1e200, 1e200))
+    );
+
+    let carbon = NonbondedAtom {
+        rmin_half: 1.9,
+        epsilon: 0.0,
+        charge: 0.0,
+    };
+    let bonds = topo
+        .bonds()
+        .iter()
+        .map(|&(a, b)| BondTerm {
+            a,
+            b,
+            r0: 1.4,
+            k: 90.0,
+        })
+        .collect();
+    let angles = topo
+        .angles()
+        .into_iter()
+        .map(|(a, b, c)| AngleTerm {
+            a,
+            b,
+            c,
+            theta0: 2.0,
+            k: 25.0,
+        })
+        .collect();
+    // Includes signed Fourier amplitude (v < 0), zero barrier (v == 0),
+    // multi-periodicity, and a large finite phase across the +/-pi seam.
+    let torsions = vec![
+        TorsionTerm {
+            a: 0,
+            b: 1,
+            c: 2,
+            d: 3,
+            periodicity: 1,
+            phase: 0.6,
+            v: -1.4,
+        },
+        TorsionTerm {
+            a: 0,
+            b: 1,
+            c: 2,
+            d: 3,
+            periodicity: 2,
+            phase: 0.0,
+            v: 0.0,
+        },
+        TorsionTerm {
+            a: 0,
+            b: 1,
+            c: 2,
+            d: 3,
+            periodicity: 6,
+            phase: 1e16,
+            v: 1.7,
+        },
+        TorsionTerm {
+            a: 4,
+            b: 1,
+            c: 2,
+            d: 3,
+            periodicity: 3,
+            phase: -0.45,
+            v: 2.3,
+        },
+    ];
+    let planarity = vec![PlanarityTerm {
+        center: 1,
+        a: 0,
+        b: 2,
+        c: 4,
+        k: 4.5,
+    }];
+    let m = GeometryModel::new(
+        topo,
+        vec![carbon; 5],
+        NonbondedPolicy {
+            vdw_14_scale: 1.0,
+            electrostatic_14_scale: 1.0,
+            dielectric: 1.0,
+        },
+        bonds,
+        angles,
+        torsions.clone(),
+        planarity.clone(),
+    )
+    .unwrap();
+
+    let point = flat(&pts);
+    let mut g = ComponentGradients::default();
+    let terms = m.evaluate_terms(&point, Some(&mut g)).unwrap();
+
+    let mut expected_torsion = 0.0;
+    let mut expected_g_torsion = vec![0.0; 15];
+    for t in &torsions {
+        let e = bonded::periodic_torsion(
+            pts[t.a],
+            pts[t.b],
+            pts[t.c],
+            pts[t.d],
+            t.periodicity,
+            t.phase,
+            t.v,
+        )
+        .unwrap();
+        expected_torsion += e.energy;
+        for (atom, gp) in [t.a, t.b, t.c, t.d].into_iter().zip(e.grads) {
+            expected_g_torsion[3 * atom] += gp.x;
+            expected_g_torsion[3 * atom + 1] += gp.y;
+            expected_g_torsion[3 * atom + 2] += gp.z;
+        }
+    }
+    assert_eq!(terms.torsion, expected_torsion);
+    assert_eq!(g.torsion, expected_g_torsion);
+
+    let p = &planarity[0];
+    let ep = bonded::plane_height(pts[p.center], pts[p.a], pts[p.b], pts[p.c], p.k).unwrap();
+    let mut expected_g_planarity = vec![0.0; 15];
+    for (atom, gp) in [
+        (p.center, ep.grad_center),
+        (p.b, ep.grad_b),
+        (p.c, ep.grad_c),
+        (p.a, ep.grad_a),
+    ] {
+        expected_g_planarity[3 * atom] += gp.x;
+        expected_g_planarity[3 * atom + 1] += gp.y;
+        expected_g_planarity[3 * atom + 2] += gp.z;
+    }
+    assert_eq!(terms.planarity, ep.energy);
+    assert_eq!(g.planarity, expected_g_planarity);
+
+    // Central finite differences straddling the +/-pi seam on the composite model.
+    let torsion_energy = |pt: &[f64]| m.evaluate_terms(pt, None).unwrap().torsion;
+    fd_check(&g.torsion, &torsion_energy, &point, "seam torsion");
+}
+
+// ------------------------------------------------- fixed-atom Cartesian BFGS
+
+fn fixed_bfgs() -> fd_optim::BfgsOptions {
+    fd_optim::BfgsOptions {
+        max_iterations: 2000,
+        max_evaluations: 40000,
+        gradient_tolerance: 1e-6,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn fixed_atom_bfgs_preserves_fixed_coordinates_and_projects_the_gradient() {
+    let m = model();
+    let start = unflat(&displaced(&reference(), 5, 0.05));
+    let fixed = [0usize, 3, 7, 11];
+    let min = minimize_geometry_fixed(&m, &start, &fixed, &fixed_bfgs()).unwrap();
+    assert_eq!(min.termination, Termination::GradientConverged);
+    for &a in &fixed {
+        for k in 0..3 {
+            assert_eq!(
+                min.coordinates[3 * a + k].to_bits(),
+                flat(&start)[3 * a + k].to_bits(),
+                "fixed atom {a} moved"
+            );
+        }
+    }
+    assert!(min.coordinates != flat(&start));
+    // Converged on the free subspace only: free gradient is small, the fixed
+    // atoms keep a (generally nonzero) force because they still couple in.
+    let mut g = vec![0.0; flat(&start).len()];
+    let energy = m.evaluate(&min.coordinates, &mut g).unwrap();
+    assert!((energy - min.energy).abs() < 1e-12);
+    assert!((min.terms.total() - min.energy).abs() < 1e-12);
+    let free_norm = (0..12)
+        .filter(|a| !fixed.contains(a))
+        .flat_map(|a| g[3 * a..3 * a + 3].to_vec())
+        .map(|x| x * x)
+        .sum::<f64>()
+        .sqrt();
+    assert!((free_norm - min.projected_gradient_norm).abs() < 1e-12);
+    assert!(free_norm <= 1e-6);
+    let fixed_norm = fixed
+        .iter()
+        .flat_map(|&a| g[3 * a..3 * a + 3].to_vec())
+        .map(|x| x * x)
+        .sum::<f64>()
+        .sqrt();
+    assert!(
+        fixed_norm > 1e-4,
+        "fixed atoms must stay coupled: {fixed_norm}"
+    );
+    assert_eq!(min.replay_evaluations, 1);
+    assert_eq!(min.failed_calls, 0);
+    assert!(min.objective_calls > min.iterations);
+    // Fixed solution is no lower than the unconstrained one.
+    let free_all = minimize_geometry_fixed(&m, &start, &[], &fixed_bfgs()).unwrap();
+    assert!(free_all.energy <= min.energy + 1e-9);
+}
+
+#[test]
+fn fixed_atom_projection_matches_finite_differences_of_the_full_energy() {
+    let m = model();
+    let start = unflat(&displaced(&reference(), 9, 0.06));
+    // One-iteration budget exposes the first accepted state and exercises the
+    // projected callbacks without relying on convergence.
+    let options = fd_optim::BfgsOptions {
+        max_iterations: 1,
+        ..fixed_bfgs()
+    };
+    let fixed = [2usize, 6];
+    let min = minimize_geometry_fixed(&m, &start, &fixed, &options).unwrap();
+    assert_eq!(min.termination, Termination::MaximumIterations);
+    let mut g = vec![0.0; 36];
+    m.evaluate(&min.coordinates, &mut g).unwrap();
+    let energy = |c: &[f64]| m.evaluate_terms(c, None).unwrap().total();
+    let free: Vec<usize> = (0..12).filter(|a| !fixed.contains(a)).collect();
+    for &a in &free {
+        for k in 0..3 {
+            let i = 3 * a + k;
+            let h = 1e-6;
+            let (mut p, mut q) = (min.coordinates.clone(), min.coordinates.clone());
+            p[i] += h;
+            q[i] -= h;
+            let numeric = (energy(&p) - energy(&q)) / (2.0 * h);
+            assert!(
+                (g[i] - numeric).abs() <= 1e-6 * (1.0 + numeric.abs()),
+                "coordinate {i}: {} vs {numeric}",
+                g[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn fixed_atom_bfgs_accepted_energy_never_increases_and_exhaustion_is_reported() {
+    let m = model();
+    let start = unflat(&displaced(&reference(), 2, 0.08));
+    let fixed = [1usize, 8];
+    let e0 = m.evaluate_terms(&flat(&start), None).unwrap().total();
+    let mut previous = e0;
+    for iterations in 1..=12 {
+        let options = fd_optim::BfgsOptions {
+            max_iterations: iterations,
+            ..fixed_bfgs()
+        };
+        let min = minimize_geometry_fixed(&m, &start, &fixed, &options).unwrap();
+        assert!(min.energy <= previous + 1e-12, "{iterations}: increased");
+        previous = min.energy;
+    }
+    assert!(previous < e0);
+    let capped = fd_optim::BfgsOptions {
+        max_evaluations: 3,
+        ..fixed_bfgs()
+    };
+    let min = minimize_geometry_fixed(&m, &start, &fixed, &capped).unwrap();
+    assert_eq!(min.termination, Termination::MaximumEvaluations);
+    assert_eq!(min.objective_calls, 3);
+    assert!(min.energy <= e0);
+    let none = fd_optim::BfgsOptions {
+        max_iterations: 0,
+        ..fixed_bfgs()
+    };
+    let min = minimize_geometry_fixed(&m, &start, &fixed, &none).unwrap();
+    assert_eq!(min.termination, Termination::MaximumIterations);
+    assert_eq!(min.objective_calls, 1);
+    assert_eq!(min.coordinates, flat(&start));
+}
+
+#[test]
+fn fixed_atom_bfgs_rejects_invalid_input_and_reports_failed_callbacks() {
+    let m = model();
+    let start = unflat(&displaced(&reference(), 4, 0.02));
+    let opts = fixed_bfgs();
+    let invalid = |r: Result<FixedAtomMinimum, FixedMinimizeFailure>| {
+        let f = r.unwrap_err();
+        assert!(matches!(f.error, ConformerError::Invalid(_)), "{f}");
+        assert_eq!(
+            (f.objective_calls, f.failed_calls, f.replay_evaluations),
+            (0, 0, 0)
+        );
+    };
+    invalid(minimize_geometry_fixed(&m, &start, &[12], &opts));
+    invalid(minimize_geometry_fixed(&m, &start, &[3, 3], &opts));
+    invalid(minimize_geometry_fixed(&m, &start[..11], &[], &opts));
+    let all: Vec<usize> = (0..12).collect();
+    invalid(minimize_geometry_fixed(&m, &start, &all, &opts));
+    let mut nan = start.clone();
+    nan[0] = v(f64::NAN, 0.0, 0.0);
+    let f = minimize_geometry_fixed(&m, &nan, &[], &opts).unwrap_err();
+    assert!(matches!(f.error, ConformerError::NonFinite(_)));
+    let bad = fd_optim::BfgsOptions {
+        gradient_tolerance: 0.0,
+        ..opts.clone()
+    };
+    let f = minimize_geometry_fixed(&m, &start, &[], &bad).unwrap_err();
+    assert!(matches!(f.error, ConformerError::Optimize(_)));
+    // A singular start makes the very first callback fail; the work is carried.
+    let mut coincident = start.clone();
+    coincident[11] = coincident[5];
+    let f = minimize_geometry_fixed(&m, &coincident, &[0], &opts).unwrap_err();
+    assert!(matches!(f.error, ConformerError::Optimize(_)));
+    assert_eq!(
+        (f.objective_calls, f.failed_calls, f.replay_evaluations),
+        (1, 1, 0),
+        "{f}"
+    );
+}
+
+#[test]
+fn fixed_atom_bfgs_recovers_from_a_singular_armijo_trial() {
+    // Bond r0 = 1, k = 2; atom 0 fixed at x = 0, atom 1 free at x = 2. The
+    // first unit step lands on atom 0 (singular); the half step is the minimum.
+    let carbon = NonbondedAtom {
+        rmin_half: 1.9,
+        epsilon: 0.0,
+        charge: 0.0,
+    };
+    let m = GeometryModel::new(
+        MolecularTopology::new(2, &[(0, 1)]).unwrap(),
+        vec![carbon; 2],
+        NonbondedPolicy {
+            vdw_14_scale: 1.0,
+            electrostatic_14_scale: 1.0,
+            dielectric: 1.0,
+        },
+        vec![BondTerm {
+            a: 0,
+            b: 1,
+            r0: 1.0,
+            k: 2.0,
+        }],
+        vec![],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let start = [v(0.0, 0.0, 0.0), v(2.0, 0.0, 0.0)];
+    let min = minimize_geometry_fixed(&m, &start, &[0], &fixed_bfgs()).unwrap();
+    assert_eq!(min.termination, Termination::GradientConverged);
+    assert!(
+        (min.coordinates[3] - 1.0).abs() < 1e-6,
+        "{:?}",
+        min.coordinates
+    );
+    assert_eq!(&min.coordinates[..3], &[0.0, 0.0, 0.0]);
+    assert!(
+        min.failed_calls >= 1,
+        "the singular trial is a failed callback"
+    );
+    assert!(min.failed_calls < min.objective_calls);
+    assert_eq!(min.replay_evaluations, 1);
+    assert!(min.terms.total() < 1e-10);
+
+    // A singular initial geometry is still an explicit error.
+    let coincident = [v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0)];
+    let f = minimize_geometry_fixed(&m, &coincident, &[0], &fixed_bfgs()).unwrap_err();
+    assert!(format!("{f}").contains("coincident bonded atoms"), "{f}");
+    assert_eq!((f.objective_calls, f.failed_calls), (1, 1));
+}
+
+#[test]
+fn fixed_atom_bfgs_enforces_the_active_dimension_limit() {
+    let n = 90usize;
+    let bonds: Vec<(usize, usize)> = (0..n - 1).map(|i| (i, i + 1)).collect();
+    let reference: Vec<Vec3> = (0..n)
+        .map(|i| v(i as f64 * 1.25, if i % 2 == 1 { 0.8 } else { 0.0 }, 0.0))
+        .collect();
+    let atom = NonbondedAtom {
+        rmin_half: 1.7,
+        epsilon: 0.0,
+        charge: 0.0,
+    };
+    let m = GeometryModel::restraints_from_reference(
+        MolecularTopology::new(n, &bonds).unwrap(),
+        &reference,
+        vec![atom; n],
+        policy(),
+        constants(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    let opts = fixed_bfgs();
+    // 90 free atoms = 270 coordinates > 256; 5 fixed leaves 85 (255) which fits.
+    let f = minimize_geometry_fixed(&m, &reference, &[], &opts).unwrap_err();
+    assert!(matches!(f.error, ConformerError::Invalid(_)));
+    assert_eq!(f.objective_calls, 0);
+    let fixed: Vec<usize> = (0..5).collect();
+    let min = minimize_geometry_fixed(&m, &reference, &fixed, &opts).unwrap();
+    assert_eq!(min.termination, Termination::GradientConverged);
+    assert_eq!(min.objective_calls, 1);
+}
+
+// ------------------------------------------- isolated same-model reference
+
+fn flat_energy(m: &GeometryModel, c: &Candidate) -> f64 {
+    m.evaluate_terms(&flat(&c.coordinates), None)
+        .unwrap()
+        .total()
+}
+
+#[test]
+fn reference_is_the_minimum_model_energy_with_a_stable_tie_break() {
+    let (topo, m) = (topology(), model());
+    let cfg = ConformerConfig {
+        max_attempts: 80,
+        target_count: 80,
+        rmsd_cutoff: 1e-9,
+        ..config()
+    };
+    let mut cands = candidates_for(&cfg);
+    let base = retain_diverse(cands.clone(), &topo, Some(&m), &cfg).unwrap();
+    let min = cands
+        .iter()
+        .map(|c| flat_energy(&m, c))
+        .fold(f64::INFINITY, f64::min);
+    let r = base.reference.expect("a model and valid candidates");
+    assert_eq!(r.energy, min);
+    let at = cands.iter().find(|c| c.index == r.index).unwrap();
+    assert_eq!(flat_energy(&m, at), r.energy);
+    // The energy is recomputed: forged inputs and arrival order do not matter.
+    for c in &mut cands {
+        c.energy = Some(-1e9);
+    }
+    cands.reverse();
+    assert_eq!(
+        retain_diverse(cands.clone(), &topo, Some(&m), &cfg)
+            .unwrap()
+            .reference,
+        base.reference
+    );
+    // An exact tie goes to the lowest index, whatever the arrival order.
+    let winner = cands.iter().position(|c| c.index == r.index).unwrap();
+    let mut tied = cands.remove(winner);
+    for index in [5000, 4000] {
+        tied.index = index;
+        cands.push(tied.clone());
+    }
+    let r2 = retain_diverse(cands, &topo, Some(&m), &cfg)
+        .unwrap()
+        .reference
+        .unwrap();
+    assert_eq!((r2.index, r2.energy), (4000, r.energy));
+}
+
+#[test]
+fn reference_may_lie_outside_the_retained_set_and_relative_energy_is_checked() {
+    let (kin, topo, m) = (kinematics(), topology(), model());
+    // Only the input conformer is kept, so the minimum is usually elsewhere.
+    let cfg = ConformerConfig {
+        target_count: 1,
+        ..config()
+    };
+    let set = sample_conformers(&kin, &topo, Some(&m), &cfg).unwrap();
+    let all = sample_conformers(
+        &kin,
+        &topo,
+        Some(&m),
+        &ConformerConfig {
+            target_count: 300,
+            rmsd_cutoff: 1e-9,
+            ..cfg.clone()
+        },
+    )
+    .unwrap();
+    // Same calls, same counters: the reference does not depend on retention.
+    assert_eq!(set.reference, all.reference);
+    assert_eq!(set.report.accounted(), set.report.attempted);
+    assert_eq!(set.conformers.len(), 1);
+    let r = set.reference.unwrap();
+    assert_ne!(r.index, set.conformers[0].index, "minimum is not retained");
+    assert_eq!(set.relative_energy(r.index), None);
+    assert_eq!(set.relative_energy(u64::MAX), None);
+    // Distortion of the retained input is a positive relative energy.
+    let kept = &set.conformers[0];
+    let rel = set.relative_energy(kept.index).unwrap();
+    assert!(rel > 0.0);
+    assert_eq!(rel, kept.energy.unwrap() - r.energy);
+    // The reference itself is exactly zero when retained.
+    assert_eq!(all.relative_energy(r.index), Some(0.0));
+    assert!(all
+        .conformers
+        .iter()
+        .all(|c| all.relative_energy(c.index).unwrap() >= 0.0));
+}
+
+#[test]
+fn reference_is_absent_without_a_model_or_a_valid_evaluated_candidate() {
+    let (kin, topo, m) = (kinematics(), topology(), model());
+    let none = sample_conformers(&kin, &topo, None, &config()).unwrap();
+    assert_eq!(none.reference, None);
+    assert!(none
+        .conformers
+        .iter()
+        .all(|c| none.relative_energy(c.index).is_none()));
+    let all_invalid = ConformerConfig {
+        min_nonbonded_distance: 50.0,
+        ..config()
+    };
+    let s = sample_conformers(&kin, &topo, Some(&m), &all_invalid).unwrap();
+    assert_eq!((s.reference, s.report.retained), (None, 0));
+    // A singular geometry is a counted model failure and gives no reference.
+    let mut c = candidates_for(&config()).remove(0);
+    c.coordinates[1] = (c.coordinates[0] + c.coordinates[2]) * 0.5;
+    let s = retain_diverse(vec![c], &topo, Some(&m), &config()).unwrap();
+    assert_eq!((s.report.model_failures, s.reference), (1, None));
+    assert_eq!(s.report.accounted(), s.report.attempted);
+}

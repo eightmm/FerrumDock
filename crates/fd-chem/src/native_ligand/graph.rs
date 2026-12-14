@@ -123,6 +123,17 @@ impl Graph<TopologyAtom> {
             }
             let valence = gateway::atom_valence(atom.id, symbol, formal_charge)
                 .map_err(|reason| rejected(atom.source_line, reason))?;
+            // Distance-geometry embedding (the only caller without a source
+            // ring table) has no phosphorus bounds; fail closed there.
+            if ring.is_none() && valence.element == Element::P {
+                return Err(rejected(
+                    atom.source_line,
+                    gateway::NativeLigandRejection::UnsupportedElement {
+                        atom: atom.id,
+                        symbol: symbol.to_owned(),
+                    },
+                ));
+            }
             atoms.push(TopologyAtom {
                 id: atom.id,
                 element: valence.element,
@@ -208,6 +219,12 @@ impl Graph<TopologyAtom> {
             let atom = &g.atoms[i];
             let valence = if g.is_sulfonyl(i) {
                 valence.hexavalent()
+            } else if atom.element == Element::P
+                && g.adj[i]
+                    .iter()
+                    .any(|&(_, e)| g.bonds[e].order == BondOrder::Double)
+            {
+                valence.pentavalent()
             } else {
                 valence
             };
@@ -313,7 +330,9 @@ impl Graph<TopologyAtom> {
             .iter()
             .enumerate()
             .map(|(i, edges)| {
+                // Phosphorus is sp3 even with P=O/P=S: no conjugation.
                 !sulfonyl[i]
+                    && self.atoms[i].element != Element::P
                     && edges
                         .iter()
                         .any(|&(_, e)| self.bonds[e].order != BondOrder::Single)
@@ -396,7 +415,7 @@ impl Graph<TopologyAtom> {
                 ));
             }
             self.hybrid[i] = match multiple.as_slice() {
-                _ if sulfonyl => Hybrid::Tetrahedral,
+                _ if sulfonyl || self.atoms[i].element == Element::P => Hybrid::Tetrahedral,
                 [BondOrder::Triple] => Hybrid::Linear,
                 [BondOrder::Double] => Hybrid::Planar,
                 _ if aromatic || self.delocalized_nitrogen[i] => Hybrid::Planar,
