@@ -448,7 +448,10 @@ pocket alternate 26,17,16.5 12,12,14
 
 IDs have 1–64 ASCII characters, begin with a letter, digit or underscore,
 and may also contain dots or hyphens after the first character. IDs and
-resolved boxes must each be unique. Closed boxes may intersect.
+resolved boxes must each be unique. A repeated ID or a box whose resolved
+minimum and maximum corners exactly equal an earlier one returns 2 before
+the prepared inputs are read or any output is reserved. Closed boxes may
+intersect.
 `--exhaustiveness` sets the total starts across all pockets, with at
 least one per pocket and at most 4096 overall. `--pocket-start-allocation equal`
 is the default and grants four starts to `alternate` and three to `primary`
@@ -526,6 +529,26 @@ Representatives record their originating and contributing pocket IDs.
   and its provenance in `cpu_threads_source`.
   Grid value bytes describe the array payload. Linux RSS samples describe
   process memory before and after building a grid. Neither is peak RSS.
+
+Opt-in `--pocket auto` replaces `--pocket-set` (the two are mutually
+exclusive; a set file named `auto` is still a manual set). It routes the
+receptor-only enclosed-cavity detector (`fd-scoring::pocket_detection`,
+default configuration) into the same allocator: input is the XS-typed
+heavy atoms of the loaded prepared receptor at profile radii in the exact
+receptor frame, with no ligand or pose use. One to `min(--exhaustiveness, 8)`
+proposals, ordered by volume, share the unchanged `--exhaustiveness`
+total; the rest are counted as `truncated` (also warned on stderr). Only
+closed cavities are found. No cavity or a detector bound failure returns 2
+before any artifact is reserved. Detected proposals pass the same strict
+uniqueness check as a manual set: two proposals with exactly equal resolved
+corners return 2 after the receptor is loaded and before start allocation or
+any artifact is reserved. A duplicate proposal is not dropped, coalesced or
+retried; the run fails. The plan adds `pocket_source` and
+`pocket_detection` (configuration, frame, atom count, truncation and each
+cavity's bounds and volume), and `pocket_set_sha256` hashes the equivalent
+`fd-pockets-v1` text. `pocket_detection.profile` records the radius profile
+in its emitted spelling, the capitalized `"Vina"` (not the CLI value `vina`),
+because multi-pocket dock requires `--scoring vina`. Manual plans are unchanged.
 
 Success returns 0. A complete all-miss writes its ledger and manifest,
 returns 1, and emits no pose files. An execution or output failure returns

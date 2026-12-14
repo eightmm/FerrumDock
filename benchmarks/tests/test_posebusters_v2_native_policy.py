@@ -1,0 +1,1073 @@
+"""Native-prep disulfide/outside-box policy wiring and preparation failure-stage tests."""
+import argparse
+import hashlib
+import importlib.util
+import json
+import lzma
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+import zipfile
+
+POSEBUSTERS_DIR = Path(__file__).resolve().parents[1] / "posebusters_v2"
+TOOLS_DIR = Path(__file__).resolve().parents[2] / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+_spec = importlib.util.spec_from_file_location(
+    "prepare_posebusters_v2_policy", POSEBUSTERS_DIR / "prepare_posebusters_v2.py"
+)
+PREP = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = PREP
+_spec.loader.exec_module(PREP)
+
+_run_spec = importlib.util.spec_from_file_location(
+    "run_posebusters_v2_policy_compat", POSEBUSTERS_DIR / "run_posebusters_v2.py"
+)
+RUN = importlib.util.module_from_spec(_run_spec)
+sys.modules[_run_spec.name] = RUN
+_run_spec.loader.exec_module(RUN)
+
+HELP_NEW = "prepare-complex-native ... [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON]"
+HELP_ZN = HELP_NEW + " [--drop-hetero | --allow-fixed-zinc]"
+HELP_DIV = HELP_NEW + " [--drop-hetero | --allow-fixed-zinc | --allow-fixed-divalent-ions]"
+HELP_OLD = "prepare-complex-native ... [--termini charged|neutral-n] [--cache-dir DIR]"
+COORDS = [(1.0, 2.0, 3.0), (4.5, -1.0, 7.25), (0.0, 0.5, 2.0)]
+
+
+class FakeAtom:
+    def __init__(self, idx, num, charge=0, isotope=0, chiral=0):
+        self.idx, self.num = idx, num
+        self.charge, self.isotope, self.chiral = charge, isotope, chiral
+
+    def GetIdx(self):
+        return self.idx
+
+    def GetAtomicNum(self):
+        return self.num
+
+    def GetSymbol(self):
+        return "C" if self.num > 1 else "H"
+
+    def GetFormalCharge(self):
+        return self.charge
+
+    def GetIsotope(self):
+        return self.isotope
+
+    def GetChiralTag(self):
+        return self.chiral
+
+
+class FakeMol:
+    """Three heavy atoms plus one hydrogen far away (must not affect the box)."""
+
+    def __init__(self):
+        self.atoms = [FakeAtom(i, 6) for i in range(3)] + [FakeAtom(3, 1)]
+        self.pos = COORDS + [(50.0, 50.0, 50.0)]
+
+    def GetAtoms(self):
+        return self.atoms
+
+    def GetAtomWithIdx(self, i):
+        return self.atoms[i]
+
+    def GetConformer(self):
+        pos = self.pos
+        return SimpleNamespace(
+            GetAtomPosition=lambda i: SimpleNamespace(x=pos[i][0], y=pos[i][1], z=pos[i][2])
+        )
+
+
+PDBQT = "\n".join(["ROOT", "BRANCH 1 2", "ENDBRANCH 1 2", "ENDROOT"]) + "\n"
+
+
+class Harness:
+    """Patches molecule parsing and the subprocess so no chemistry backend is required."""
+
+    def __init__(self, tc, help_text=HELP_NEW):
+        self.tc, self.help_text, self.calls, self.box_text = tc, help_text, [], None
+
+    def run(self, cmd, **_kw):
+        self.calls.append(list(cmd))
+        if "--help" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, self.help_text, "")
+        if "--omit-incomplete-outside-box" in cmd:
+            box_path = Path(cmd[cmd.index("--omit-incomplete-outside-box") + 1])
+            self.box_text = box_path.read_text(encoding="utf-8")
+            self.box_path = box_path
+        out = Path(cmd[cmd.index("--out-dir") + 1])
+        out.mkdir(parents=True)
+        for fn in ("receptor.pdbqt", "receptor.fdmol", "ligand.fdmol"):
+            (out / fn).write_text(fn)
+        (out / "ligand.pdbqt").write_text(PDBQT)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def __enter__(self):
+        mol = FakeMol()
+        self.patches = [
+            mock.patch.object(PREP.subprocess, "run", self.run),
+            mock.patch.object(PREP, "_parse_single_sdf", lambda *_a: mol),
+            mock.patch.object(PREP, "_match_start_to_ref_heavy",
+                              lambda *_a: ({0: 0, 1: 1, 2: 2}, [], [])),
+            mock.patch.object(PREP, "_map_pdbqt_heavy_to_start",
+                              lambda *_a: {1: 0, 2: 1, 3: 2}),
+            mock.patch.object(PREP, "_run_fd_validation", lambda *_a: None),
+            mock.patch.object(PREP.pi, "load_backend", lambda: None),
+            mock.patch.object(PREP, "version", lambda _p: "0"),
+        ]
+        for p in self.patches:
+            p.start()
+        return self
+
+    def __exit__(self, *exc):
+        for p in self.patches:
+            p.stop()
+
+
+def raw_paths(root: Path) -> dict:
+    out = {}
+    for role in ("receptor", "reference", "start"):
+        out[role] = root / f"{role}.dat"
+        out[role].write_text(role)
+    return out
+
+
+class TestNativePolicy(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        self.addCleanup(self._td.cleanup)
+        self.fd = self.root / "ferrumdock"
+        self.fd.write_bytes(b"bin")
+        self.targets = self.root / "targets"
+        self.targets.mkdir()
+
+    def one(self, h, policy):
+        return PREP._prepare_one_native(
+            {"target_id": "1ABC_LIG"}, raw_paths(self.root), self.targets, self.fd, None, policy
+        )
+
+    def test_defaults_emit_no_policy_flags(self):
+        with Harness(self) as h:
+            res = self.one(h, None)
+        cmd = h.calls[0]
+        self.assertNotIn("--drop-hetero", cmd)
+        self.assertNotIn("--disulfides", cmd)
+        self.assertNotIn("--omit-incomplete-outside-box", cmd)
+        self.assertEqual(res["prep_status"], "prepared")
+        self.assertNotIn("failure_stage", res)
+
+    def test_opt_in_command_and_exact_box(self):
+        policy = PREP.resolve_native_policy(True, True, True)
+        with Harness(self) as h:
+            res = self.one(h, policy)
+        cmd = h.calls[0]
+        self.assertEqual(cmd[cmd.index("--disulfides") + 1], "infer")
+        self.assertIn("--omit-incomplete-outside-box", cmd)
+        expected = PREP.compute_reference_box(COORDS)
+        sent = json.loads(h.box_text)
+        self.assertEqual(sent, {"center": expected["center"], "size": expected["size"]})
+        self.assertEqual(res["box"]["center"], sent["center"])
+        self.assertEqual(res["box"]["size"], sent["size"])
+
+    def test_box_file_is_private_and_outside_stage_dir(self):
+        policy = PREP.resolve_native_policy(True, False, True)
+        with Harness(self) as h:
+            self.one(h, policy)
+        self.assertNotIn("--disulfides", h.calls[0])
+        self.assertFalse(h.box_path.is_relative_to(self.targets))
+        self.assertFalse(h.box_path.exists())  # temp storage removed after prep
+        self.assertFalse((self.targets / "1ABC_LIG" / "omit_box.json").exists())
+
+    def test_disulfides_only_does_not_write_box(self):
+        policy = PREP.resolve_native_policy(True, True, False)
+        with Harness(self) as h:
+            self.one(h, policy)
+        self.assertIn("--disulfides", h.calls[0])
+        self.assertNotIn("--omit-incomplete-outside-box", h.calls[0])
+        self.assertIsNone(h.box_text)
+
+    def test_fixed_zinc_flag_passed_once_and_composes_with_other_policy(self):
+        policy = PREP.resolve_native_policy(True, True, True, True)
+        with Harness(self) as h:
+            res = self.one(h, policy)
+        cmd = h.calls[0]
+        self.assertEqual(cmd.count("--allow-fixed-zinc"), 1)
+        self.assertNotIn("--drop-hetero", cmd)
+        self.assertEqual(cmd[cmd.index("--disulfides") + 1], "infer")
+        self.assertIn("--omit-incomplete-outside-box", cmd)
+        self.assertEqual(cmd[cmd.index("--scoring") + 1], "vina")
+        self.assertEqual(res["prep_status"], "prepared")
+
+    def test_fixed_zinc_only_leaves_other_defaults(self):
+        with Harness(self) as h:
+            self.one(h, PREP.resolve_native_policy(True, allow_fixed_zinc=True))
+        cmd = h.calls[0]
+        self.assertEqual(cmd.count("--allow-fixed-zinc"), 1)
+        self.assertNotIn("--disulfides", cmd)
+        self.assertNotIn("--omit-incomplete-outside-box", cmd)
+        self.assertIsNone(h.box_text)
+
+    def test_fixed_zinc_policy_is_distinct_and_default_unchanged(self):
+        zn = PREP.resolve_native_policy(True, allow_fixed_zinc=True)
+        self.assertEqual(zn["hetero"], "fixed-zinc-pdb")
+        self.assertNotEqual(zn["name"], PREP.DEFAULT_NATIVE_POLICY["name"])
+        self.assertIn("hetero=fixed-zinc-pdb", zn["name"])
+        self.assertEqual(PREP.DEFAULT_NATIVE_POLICY["hetero"], "reject")
+        self.assertEqual(PREP.resolve_native_policy(True), PREP.DEFAULT_NATIVE_POLICY)
+        self.assertEqual(PREP._native_policy_switches(PREP.DEFAULT_NATIVE_POLICY), [])
+        self.assertEqual(PREP._native_policy_switches(zn), ["--allow-fixed-zinc"])
+
+    def test_fixed_zinc_requires_native_prep(self):
+        with self.assertRaises(ValueError):
+            PREP.resolve_native_policy(False, allow_fixed_zinc=True)
+
+    def test_fixed_zinc_unsupported_binary_fails_before_any_target(self):
+        with Harness(self, HELP_OLD) as h, \
+                mock.patch.object(PREP, "_extract_raw_target") as extract:
+            with self.assertRaisesRegex(ValueError, "--allow-fixed-zinc"):
+                self._cohort(h, allow_fixed_zinc=True)
+        extract.assert_not_called()
+        self.assertEqual(len(h.calls), 1)
+        self.assertIn("--help", h.calls[0])
+        self.assertFalse((self.root / "out.json").exists())
+
+    def test_fixed_zinc_manifest_records_distinct_policy_and_stage_accounting(self):
+        def reject(cmd, **kw):
+            if "--help" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, HELP_ZN, "")
+            return subprocess.CompletedProcess(cmd, 1, "", "Zn site occupancy is not 1.00")
+
+        with Harness(self, HELP_ZN) as h, mock.patch.object(PREP.subprocess, "run", reject), \
+                mock.patch.object(PREP, "_extract_raw_target", lambda *_a: raw_paths(self.root)):
+            m = self._cohort(h, allow_fixed_zinc=True)
+        pol = m["native_preparation_policy"]
+        self.assertEqual(pol["hetero"], "fixed-zinc-pdb")
+        self.assertEqual(pol["cli_preflight"], "supported")
+        self.assertEqual(pol["disulfides"], "declared")
+        self.assertEqual(pol["incomplete_residues"], "reject")
+        self.assertIn("hetero=fixed-zinc-pdb", pol["name"])
+        # CLI rejection keeps the original reason and the native-prep stage.
+        self.assertEqual(m["targets"][0]["prep_status"], "prep_failed")
+        self.assertEqual(m["targets"][0]["failure_stage"], PREP.STAGE_NATIVE_COMPLEX_PREP)
+        self.assertEqual(m["targets"][0]["rejection_reason"], "Zn site occupancy is not 1.00")
+        self.assertEqual(m["summary"]["planned"], 2)
+
+    def test_fixed_divalent_flag_passed_once_and_is_distinct_policy(self):
+        policy = PREP.resolve_native_policy(True, True, True, allow_fixed_divalent_ions=True)
+        with Harness(self) as h:
+            res = self.one(h, policy)
+        cmd = h.calls[0]
+        self.assertEqual(cmd.count("--allow-fixed-divalent-ions"), 1)
+        self.assertNotIn("--allow-fixed-zinc", cmd)
+        self.assertNotIn("--drop-hetero", cmd)
+        self.assertEqual(cmd[cmd.index("--disulfides") + 1], "infer")
+        self.assertEqual(cmd[cmd.index("--scoring") + 1], "vina")
+        self.assertEqual(res["prep_status"], "prepared")
+        self.assertEqual(policy["hetero"], "fixed-divalent-pdb")
+        zn = PREP.resolve_native_policy(True, allow_fixed_zinc=True)
+        self.assertIn("hetero=fixed-divalent-pdb", policy["name"])
+        self.assertNotEqual(policy["name"], zn["name"])
+        self.assertEqual(PREP.resolve_native_policy(True), PREP.DEFAULT_NATIVE_POLICY)
+        self.assertEqual(PREP.DEFAULT_NATIVE_POLICY["hetero"], "reject")
+        self.assertEqual(
+            PREP._native_policy_switches(PREP.resolve_native_policy(True, allow_fixed_divalent_ions=True)),
+            ["--allow-fixed-divalent-ions"],
+        )
+
+    def test_fixed_divalent_conflicts_and_requires_native_prep(self):
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            PREP.resolve_native_policy(True, allow_fixed_zinc=True, allow_fixed_divalent_ions=True)
+        with self.assertRaises(ValueError):
+            PREP.resolve_native_policy(False, allow_fixed_divalent_ions=True)
+        argv = ["prepare", "--ferrumdock", str(self.fd), "--native-prep",
+                "--allow-fixed-zinc", "--allow-fixed-divalent-ions"]
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(PREP, "prepare_cohort") as cohort, \
+                self.assertRaises(SystemExit):
+            PREP.main()
+        cohort.assert_not_called()
+
+    def test_fixed_divalent_unavailable_binary_fails_before_any_target(self):
+        # A Zn-only binary must not satisfy the divalent switch.
+        with Harness(self, HELP_ZN) as h, \
+                mock.patch.object(PREP, "_extract_raw_target") as extract:
+            with self.assertRaisesRegex(ValueError, "--allow-fixed-divalent-ions"):
+                self._cohort(h, allow_fixed_divalent_ions=True)
+        extract.assert_not_called()
+        self.assertFalse((self.root / "out.json").exists())
+
+    def test_fixed_divalent_cli_flag_and_failed_row_receipt(self):
+        argv = ["prepare", "--ferrumdock", str(self.fd), "--native-prep", "--allow-fixed-divalent-ions"]
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(PREP, "prepare_cohort", return_value={"summary": {}}) as cohort:
+            PREP.main()
+        self.assertTrue(cohort.call_args.kwargs["allow_fixed_divalent_ions"])
+        self.assertFalse(cohort.call_args.kwargs["allow_fixed_zinc"])
+
+        calls = []
+
+        def reject(cmd, **kw):
+            calls.append(cmd)
+            if "--help" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, HELP_DIV, "")
+            return subprocess.CompletedProcess(cmd, 1, "", "Mg site is not isolated")
+
+        with Harness(self, HELP_DIV) as h, mock.patch.object(PREP.subprocess, "run", reject), \
+                mock.patch.object(PREP, "_extract_raw_target", lambda *_a: raw_paths(self.root)):
+            m = self._cohort(h, allow_fixed_divalent_ions=True)
+        pol = m["native_preparation_policy"]
+        self.assertEqual(pol["hetero"], "fixed-divalent-pdb")
+        self.assertEqual(pol["cli_preflight"], "supported")
+        self.assertEqual(m["targets"][0]["prep_status"], "prep_failed")
+        self.assertEqual(m["targets"][0]["failure_stage"], PREP.STAGE_NATIVE_COMPLEX_PREP)
+        self.assertEqual(m["targets"][0]["rejection_reason"], "Mg site is not isolated")
+        self.assertEqual(m["summary"]["planned"], 2)
+        build = [c for c in calls if "--help" not in c][0]
+        self.assertEqual(build.count("--allow-fixed-divalent-ions"), 1)
+
+    def _report_run(self, report):
+        self.cmds = []
+
+        def run(cmd, **_kw):
+            self.cmds.append(list(cmd))
+            if "--help" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, HELP_NEW + " [--observed-v2000-carbon-stereo] [--retain-edo-gol]", "")
+            out = Path(cmd[cmd.index("--out-dir") + 1])
+            out.mkdir(parents=True)
+            for fn in ("receptor.pdbqt", "receptor.fdmol", "ligand.fdmol"):
+                (out / fn).write_text(fn)
+            (out / "ligand.pdbqt").write_text(PDBQT)
+            if report is not None:
+                (out / "complex-preparation.json").write_text(json.dumps(report))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return run
+
+    def test_stereo_and_solvent_opt_ins_are_independent_and_compose(self):
+        base = PREP.resolve_native_policy(True)
+        stereo = PREP.resolve_native_policy(True, observed_v2000_carbon_stereo=True)
+        solvent = PREP.resolve_native_policy(True, retain_edo_gol=True)
+        both = PREP.resolve_native_policy(
+            True, True, False, allow_fixed_divalent_ions=True,
+            observed_v2000_carbon_stereo=True, retain_edo_gol=True,
+        )
+        self.assertEqual(base, PREP.DEFAULT_NATIVE_POLICY)
+        self.assertEqual(len({base["name"], stereo["name"], solvent["name"], both["name"]}), 4)
+        self.assertNotIn("omitted", solvent["name"])
+        self.assertFalse(solvent["omit_incomplete_outside_box"])
+        self.assertEqual(PREP._native_policy_switches(stereo), ["--observed-v2000-carbon-stereo"])
+        self.assertEqual(PREP._native_policy_switches(solvent), ["--retain-edo-gol"])
+        with self.assertRaises(ValueError):
+            PREP.resolve_native_policy(False, retain_edo_gol=True)
+        with self.assertRaises(ValueError):
+            PREP.resolve_native_policy(False, observed_v2000_carbon_stereo=True)
+        with Harness(self) as h:
+            res = self.one(h, None)
+        self.assertNotIn("native_preparation_receipt", res)
+        self.assertNotIn("--retain-edo-gol", h.calls[0])
+        self.assertNotIn("--observed-v2000-carbon-stereo", h.calls[0])
+
+    def test_opt_ins_pass_flags_once_and_record_receipt(self):
+        policy = PREP.resolve_native_policy(
+            True, True, True, allow_fixed_divalent_ions=True,
+            observed_v2000_carbon_stereo=True, retain_edo_gol=True,
+        )
+        report = {
+            "receptor": {
+                "options": "pdb x retain-solvent=edo-gol-ccd-v1",
+                "retained_solvent_policy": "edo-gol-ccd-v1",
+                "retained_solvent_groups": [{"residue_name": "EDO", "source_serials": [5, 6, 7]}],
+            },
+            "ligand": {
+                "options": "native 3d sdf v2000 stereo=y",
+                "stereo_policy": "native-stereo-v2000-observed-carbon-parity-3d-v1",
+                "stereo_coordinates": "source-atom-block-3d-angstrom-v1",
+                "observed_parity_source_atoms": [3],
+            },
+        }
+        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
+            res = self.one(h, policy)
+        self.assertEqual(res["prep_status"], "prepared")
+        rec = res["native_preparation_receipt"]
+        self.assertEqual(rec["ligand_observed_parity_source_atoms"], [3])
+        self.assertEqual(rec["retained_solvent_groups"][0]["source_serials"], [5, 6, 7])
+        self.assertEqual(rec["retained_solvent_policy"], "edo-gol-ccd-v1")
+        build = self.cmds[0]
+        self.assertEqual(build.count("--retain-edo-gol"), 1)
+        self.assertEqual(build.count("--observed-v2000-carbon-stereo"), 1)
+        self.assertEqual(build.count("--allow-fixed-divalent-ions"), 1)
+        self.assertNotIn("--drop-hetero", build)
+
+    def test_opt_in_report_missing_fails_row_without_fallback(self):
+        policy = PREP.resolve_native_policy(True, retain_edo_gol=True)
+        with Harness(self) as h, mock.patch.object(
+            PREP.subprocess, "run", self._report_run({"receptor": {"options": "x"}, "ligand": {"options": "y"}})
+        ):
+            with self.assertRaisesRegex(ValueError, "retained_solvent_groups"):
+                self.one(h, policy)
+        self.assertFalse((self.targets / "1ABC_LIG").exists())
+
+    def test_unsupported_binary_for_new_switches_fails_before_any_target(self):
+        for kw, flag in (
+            ({"retain_edo_gol": True}, "--retain-edo-gol"),
+            ({"observed_v2000_carbon_stereo": True}, "--observed-v2000-carbon-stereo"),
+        ):
+            with Harness(self, HELP_DIV) as h, \
+                    mock.patch.object(PREP, "_extract_raw_target") as extract:
+                with self.assertRaisesRegex(ValueError, flag):
+                    self._cohort(h, **kw)
+            extract.assert_not_called()
+
+    def test_cli_exposes_new_opt_ins(self):
+        argv = ["prepare", "--ferrumdock", str(self.fd), "--native-prep",
+                "--retain-edo-gol", "--observed-v2000-carbon-stereo"]
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(PREP, "prepare_cohort", return_value={"summary": {}}) as cohort:
+            PREP.main()
+        self.assertTrue(cohort.call_args.kwargs["retain_edo_gol"])
+        self.assertTrue(cohort.call_args.kwargs["observed_v2000_carbon_stereo"])
+        with mock.patch.object(sys, "argv", ["prepare", "--ferrumdock", str(self.fd), "--retain-edo-gol"]), \
+                mock.patch.object(PREP, "prepare_cohort") as cohort, \
+                self.assertRaises(SystemExit):
+            PREP.main()
+        cohort.assert_not_called()
+
+    def test_cli_exposes_flag_and_rejects_without_native_prep(self):
+        argv = ["prepare", "--ferrumdock", str(self.fd), "--allow-fixed-zinc"]
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(PREP, "prepare_cohort") as cohort, \
+                self.assertRaises(SystemExit):
+            PREP.main()
+        cohort.assert_not_called()
+        cohort.reset_mock()
+        with mock.patch.object(sys, "argv", argv + ["--native-prep"]), \
+                mock.patch.object(PREP, "prepare_cohort", return_value={"summary": {}}) as cohort:
+            PREP.main()
+        self.assertTrue(cohort.call_args.kwargs["allow_fixed_zinc"])
+
+    def test_policy_requires_native_prep(self):
+        for kwargs in ({"infer_disulfides": True}, {"omit_incomplete_outside_box": True}):
+            with self.assertRaises(ValueError):
+                PREP.resolve_native_policy(False, **kwargs)
+        self.assertEqual(PREP.resolve_native_policy(False), PREP.DEFAULT_NATIVE_POLICY)
+
+    def _cohort(self, h, **kw):
+        src = self.root / "source.json"
+        src.write_text(json.dumps({
+            "schema": "fd-posebusters-v2-source-v1",
+            "targets": [
+                {"target_id": "1ABC_LIG", "pdb_id": "1ABC", "ccd_id": "LIG",
+                 "exact_pdb_overlap": False, "source_status": "indexed"},
+                {"target_id": "2DEF_LIG", "pdb_id": "2DEF", "ccd_id": "LIG",
+                 "exact_pdb_overlap": False, "source_status": "missing_source",
+                 "missing_roles": ["start"]},
+            ],
+        }))
+        archive = self.root / "a.zip"
+        import zipfile
+        zipfile.ZipFile(archive, "w").close()
+        return PREP.prepare_cohort(
+            src, archive, self.root / "data", self.fd, self.root / "out.json",
+            native_prep=kw.pop("native_prep", True), **kw
+        )
+
+    def test_unsupported_cli_preflight_once_before_any_target(self):
+        with Harness(self, HELP_OLD) as h, \
+                mock.patch.object(PREP, "_extract_raw_target") as extract:
+            with self.assertRaisesRegex(ValueError, "does not support"):
+                self._cohort(h, infer_disulfides=True)
+        extract.assert_not_called()
+        self.assertEqual(len(h.calls), 1)
+        self.assertIn("--help", h.calls[0])
+        self.assertFalse((self.root / "out.json").exists())
+
+    def test_manifest_records_policy_and_keeps_all_rows(self):
+        with Harness(self) as h, mock.patch.object(
+            PREP, "_extract_raw_target", lambda *_a: raw_paths(self.root)
+        ):
+            m = self._cohort(h, infer_disulfides=True, omit_incomplete_outside_box=True)
+        self.assertEqual(
+            m["native_preparation_policy"],
+            {
+                "hetero": "reject",
+                "termini": "neutral-n",
+                "disulfides": "infer",
+                "omit_incomplete_outside_box": True,
+                "incomplete_residues": "omit-outside-box-reject-in-pocket",
+                "name": (
+                    "native-receptor-v1/hetero=reject/termini=neutral-n/disulfides=infer/"
+                    "incomplete_residues=omit-outside-box-reject-in-pocket"
+                ),
+                "cli_preflight": "supported",
+            },
+        )
+        self.assertEqual([t["prep_status"] for t in m["targets"]], ["prepared", "missing_source"])
+        self.assertNotIn("failure_stage", m["targets"][0])
+        self.assertEqual(m["targets"][1]["failure_stage"], PREP.STAGE_MISSING_SOURCE)
+        self.assertEqual(m["summary"]["failure_stages"], {PREP.STAGE_MISSING_SOURCE: 1})
+        self.assertEqual(sum("--help" in c for c in h.calls), 1)
+        on_disk = json.loads((self.root / "out.json").read_text())
+        self.assertEqual(on_disk["native_preparation_policy"], m["native_preparation_policy"])
+
+    def test_default_native_manifest_records_strict_policy_without_preflight(self):
+        with Harness(self) as h, mock.patch.object(
+            PREP, "_extract_raw_target", lambda *_a: raw_paths(self.root)
+        ):
+            m = self._cohort(h)
+        self.assertEqual(m["native_preparation_policy"]["cli_preflight"], "not_required")
+        self.assertEqual(m["native_preparation_policy"]["disulfides"], "declared")
+        self.assertEqual(m["native_preparation_policy"]["hetero"], "reject")
+        self.assertFalse(any("--help" in c for c in h.calls))
+
+    def test_unsupported_receptor_record_is_counted_as_preparation_failure(self):
+        def reject_hetero(cmd, **_kw):
+            self.assertNotIn("--drop-hetero", cmd)
+            return subprocess.CompletedProcess(cmd, 1, "", "unsupported HETATM")
+
+        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", reject_hetero), \
+                mock.patch.object(PREP, "_extract_raw_target", lambda *_a: raw_paths(self.root)):
+            m = self._cohort(h)
+        self.assertEqual([t["prep_status"] for t in m["targets"]], ["prep_failed", "missing_source"])
+        self.assertEqual(
+            [t["failure_stage"] for t in m["targets"]],
+            [PREP.STAGE_NATIVE_COMPLEX_PREP, PREP.STAGE_MISSING_SOURCE],
+        )
+        self.assertIn("unsupported HETATM", m["targets"][0]["rejection_reason"])
+        self.assertEqual(m["summary"]["planned"], 2)
+        self.assertEqual(
+            m["summary"]["failure_stages"],
+            {PREP.STAGE_MISSING_SOURCE: 1, PREP.STAGE_NATIVE_COMPLEX_PREP: 1},
+        )
+        self.assertFalse((self.root / "data" / "targets_native" / "1ABC_LIG").exists())
+
+    def test_meeko_manifest_has_no_native_policy(self):
+        with Harness(self) as h, mock.patch.object(PREP, "_extract_raw_target"), \
+                mock.patch.object(PREP, "_prepare_one_meeko",
+                                  side_effect=ValueError("x")):
+            m = self._cohort(h, native_prep=False)
+        self.assertNotIn("native_preparation_policy", m)
+        self.assertEqual(m["summary"]["planned"], 2)
+        self.assertEqual(
+            m["summary"]["failure_stages"],
+            {PREP.STAGE_MISSING_SOURCE: 1, PREP.STAGE_UNKNOWN: 1},
+        )
+
+
+def _pdbqt_atom(serial: int, name: str, xyz: tuple[float, float, float], ad_type: str = "C") -> str:
+    x, y, z = xyz
+    return (
+        f"ATOM  {serial:5d}  {name:<3s} LIG A   1    "
+        f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00    +0.000 {ad_type:<2s}"
+    )
+
+
+SYNTHETIC_LIGAND_PDBQT = "\n".join([
+    "ROOT",
+    _pdbqt_atom(1, "C1", COORDS[0]),
+    _pdbqt_atom(2, "C2", COORDS[1]),
+    "ENDROOT",
+    "BRANCH   2   3",
+    _pdbqt_atom(3, "C3", COORDS[2]),
+    "ENDBRANCH   2   3",
+    "TORSDOF 1",
+]) + "\n"
+
+SYNTHETIC_RECEPTOR_PDB = (
+    "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 10.00           N\n"
+    "TER\nEND\n"
+)
+SYNTHETIC_RECEPTOR_PDBQT = _pdbqt_atom(1, "N", (0.0, 0.0, 0.0), "NA") + "\n"
+
+
+def _archive_entry(member: str, payload: bytes, sha_override: str | None = None) -> dict:
+    return {
+        "member": member,
+        "sha256": sha_override or hashlib.sha256(payload).hexdigest(),
+        "bytes": len(payload),
+    }
+
+
+def _build_archive_and_manifest(
+    root: Path,
+    indexed_specs: list[dict],
+    missing_specs: list[dict] | None = None,
+) -> tuple[Path, Path]:
+    archive_path = root / "cohort.zip"
+    targets = []
+    with zipfile.ZipFile(archive_path, "w") as zf:
+        for spec in indexed_specs:
+            tid = spec["target_id"]
+            pdb, ccd = tid.split("_", 1)
+            files = {}
+            for role, (member, data, sha_override) in spec["roles"].items():
+                if data is not None:
+                    zf.writestr(member, data)
+                files[role] = _archive_entry(member, data or b"", sha_override)
+            targets.append({
+                "target_id": tid,
+                "pdb_id": pdb,
+                "ccd_id": ccd,
+                "exact_pdb_overlap": bool(spec.get("exact_pdb_overlap", False)),
+                "source_status": "indexed",
+                "missing_roles": [],
+                "files": files,
+            })
+    for mspec in missing_specs or []:
+        tid = mspec["target_id"]
+        pdb, ccd = tid.split("_", 1)
+        targets.append({
+            "target_id": tid,
+            "pdb_id": pdb,
+            "ccd_id": ccd,
+            "exact_pdb_overlap": bool(mspec.get("exact_pdb_overlap", False)),
+            "source_status": "missing_source",
+            "missing_roles": mspec.get("missing_roles", ["start"]),
+            "files": {},
+        })
+    src_path = root / "source_manifest.json"
+    src_path.write_text(
+        json.dumps({"schema": "fd-posebusters-v2-source-v1", "targets": targets}),
+        encoding="utf-8",
+    )
+    return src_path, archive_path
+
+
+def _standard_roles(tid: str, rec_bytes: bytes = SYNTHETIC_RECEPTOR_PDB.encode("ascii")) -> dict:
+    return {
+        "receptor": (f"{tid}/{tid}_protein.pdb", rec_bytes, None),
+        "reference": (f"{tid}/{tid}_ligand.sdf", b"ref-sdf", None),
+        "start": (f"{tid}/{tid}_ligand_start_conf.sdf", b"start-sdf", None),
+    }
+
+
+class TestFailureStageTracking(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        self.addCleanup(self._td.cleanup)
+        self.fd = self.root / "ferrumdock"
+        self.fd.write_bytes(b"bin")
+
+    def _assert_partition(self, manifest: dict) -> None:
+        summary = manifest["summary"]
+        targets = manifest["targets"]
+        self.assertEqual(summary["planned"], len(targets))
+        self.assertEqual(
+            summary["prepared"] + summary["prep_failed"] + summary["missing_source"],
+            summary["planned"],
+        )
+        self.assertEqual(
+            sum(summary["failure_stages"].values()),
+            summary["prep_failed"] + summary["missing_source"],
+        )
+        self.assertEqual(
+            summary["failure_stages"].get(PREP.STAGE_MISSING_SOURCE, 0),
+            summary["missing_source"],
+        )
+        for row in targets:
+            if row["prep_status"] == "prepared":
+                self.assertNotIn("failure_stage", row)
+                self.assertNotIn("rejection_reason", row)
+            else:
+                self.assertIn(row["failure_stage"], PREP.FAILURE_STAGES)
+                self.assertTrue(row["rejection_reason"])
+
+    def test_native_arm_distinguishes_stages_without_free_text_substage_claims(self):
+        specs = [
+            {"target_id": "1AAA_OK1", "roles": _standard_roles("1AAA_OK1")},
+            {
+                "target_id": "2BBB_SHA",
+                "roles": {
+                    **_standard_roles("2BBB_SHA"),
+                    "start": ("2BBB_SHA/2BBB_SHA_ligand_start_conf.sdf", b"tampered", "0" * 64),
+                },
+            },
+            {
+                "target_id": "3CCC_ROL",
+                "roles": {
+                    k: v for k, v in _standard_roles("3CCC_ROL").items() if k != "start"
+                },
+            },
+            {"target_id": "4DDD_SDF", "roles": _standard_roles("4DDD_SDF")},
+            {"target_id": "5EEE_IDN", "roles": _standard_roles("5EEE_IDN")},
+            {"target_id": "6FFF_HET", "roles": _standard_roles("6FFF_HET")},
+            {"target_id": "7GGG_LIG", "roles": _standard_roles("7GGG_LIG")},
+            {"target_id": "8HHH_OPQ", "roles": _standard_roles("8HHH_OPQ")},
+            {"target_id": "9III_MAP", "roles": _standard_roles("9III_MAP")},
+            {"target_id": "1JJJ_VAL", "roles": _standard_roles("1JJJ_VAL")},
+        ]
+        missing = [
+            {"target_id": "2KKK_MIS", "missing_roles": ["receptor", "start"]},
+        ]
+        src_path, archive_path = _build_archive_and_manifest(self.root, specs, missing)
+        mol = FakeMol()
+        match_calls: list[str] = []
+        native_cli_targets: list[str] = []
+
+        def parse_sdf(path: Path, role: str):
+            if "4DDD_SDF" in path.name and role == "reference":
+                raise ValueError(f"expected single valid molecule in {role} ({path.name})")
+            if "4DDD_SDF" in path.name and role == "start":
+                raise AssertionError("downstream start parse must not run after reference fails")
+            return mol
+
+        def match_heavy(mol_start, mol_ref):
+            match_calls.append("called")
+            if len(match_calls) == 2:  # 1AAA_OK1 is 1st, 5EEE_IDN is 2nd
+                raise ValueError("formal charge mismatch between reference and start_conf")
+            return ({0: 0, 1: 1, 2: 2}, [0, 1, 2], [0, 1, 2])
+
+        def fake_subprocess(cmd, **_kw):
+            if "prepare-complex-native" in cmd:
+                out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+                tid = out_dir.name
+                native_cli_targets.append(tid)
+                if tid == "6FFF_HET":
+                    return subprocess.CompletedProcess(
+                        cmd, 1, "", "error: unsupported HETATM ZN in chain A"
+                    )
+                if tid == "7GGG_LIG":
+                    return subprocess.CompletedProcess(
+                        cmd, 1, "", "error: ligand source rejected (UnsatisfiedValence)"
+                    )
+                if tid == "8HHH_OPQ":
+                    return subprocess.CompletedProcess(cmd, 1, "", "")
+                out_dir.mkdir(parents=True)
+                for fn in ("receptor.pdbqt", "receptor.fdmol", "ligand.fdmol"):
+                    (out_dir / fn).write_text(fn, encoding="ascii")
+                if tid == "9III_MAP":
+                    # Missing 3rd heavy atom breaks coordinate bijection in _map_pdbqt_heavy_to_start.
+                    bad_pdbqt = "\n".join(["ROOT", _pdbqt_atom(1, "C1", COORDS[0]), "ENDROOT"]) + "\n"
+                    (out_dir / "ligand.pdbqt").write_text(bad_pdbqt, encoding="ascii")
+                else:
+                    (out_dir / "ligand.pdbqt").write_text(SYNTHETIC_LIGAND_PDBQT, encoding="ascii")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if "score-complex" in cmd:
+                rec_arg = cmd[cmd.index("--receptor") + 1]
+                if "1JJJ_VAL" in rec_arg:
+                    return subprocess.CompletedProcess(cmd, 1, "", "grid clash validation error")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        with mock.patch.object(PREP.pi, "load_backend", lambda: None), \
+                mock.patch.object(PREP, "version", lambda _p: "0"), \
+                mock.patch.object(PREP, "_parse_single_sdf", parse_sdf), \
+                mock.patch.object(PREP, "_match_start_to_ref_heavy", match_heavy), \
+                mock.patch.object(PREP.subprocess, "run", fake_subprocess):
+            manifest = PREP.prepare_cohort(
+                src_path, archive_path, self.root / "data_native", self.fd,
+                self.root / "native_manifest.json", native_prep=True,
+            )
+
+        self._assert_partition(manifest)
+        self.assertNotIn("4DDD_SDF", native_cli_targets)
+        self.assertNotIn("5EEE_IDN", native_cli_targets)
+        by_id = {r["target_id"]: r for r in manifest["targets"]}
+        self.assertEqual(by_id["1AAA_OK1"]["prep_status"], "prepared")
+        self.assertEqual(by_id["2BBB_SHA"]["failure_stage"], PREP.STAGE_SOURCE_EXTRACTION)
+        self.assertIn("SHA-256 mismatch", by_id["2BBB_SHA"]["rejection_reason"])
+        self.assertEqual(by_id["3CCC_ROL"]["failure_stage"], PREP.STAGE_SOURCE_EXTRACTION)
+        self.assertIn("start", by_id["3CCC_ROL"]["rejection_reason"])
+        self.assertEqual(by_id["4DDD_SDF"]["failure_stage"], PREP.STAGE_LIGAND_PARSING)
+        self.assertIn("expected single valid molecule", by_id["4DDD_SDF"]["rejection_reason"])
+        self.assertEqual(by_id["5EEE_IDN"]["failure_stage"], PREP.STAGE_REFERENCE_IDENTITY)
+        self.assertEqual(
+            by_id["5EEE_IDN"]["rejection_reason"],
+            "formal charge mismatch between reference and start_conf",
+        )
+        # Receptor-like, ligand-like, and empty CLI errors all stay in combined native_complex_prep.
+        for tid in ("6FFF_HET", "7GGG_LIG", "8HHH_OPQ"):
+            self.assertEqual(by_id[tid]["failure_stage"], PREP.STAGE_NATIVE_COMPLEX_PREP)
+        self.assertIn("unsupported HETATM", by_id["6FFF_HET"]["rejection_reason"])
+        self.assertIn("UnsatisfiedValence", by_id["7GGG_LIG"]["rejection_reason"])
+        self.assertEqual(by_id["8HHH_OPQ"]["rejection_reason"], "prepare-complex-native failed")
+        self.assertEqual(by_id["9III_MAP"]["failure_stage"], PREP.STAGE_OUTPUT_VERIFICATION)
+        self.assertIn("bijection failed", by_id["9III_MAP"]["rejection_reason"])
+        self.assertFalse((self.root / "data_native" / "targets_native" / "9III_MAP").exists())
+        self.assertEqual(by_id["1JJJ_VAL"]["failure_stage"], PREP.STAGE_OUTPUT_VERIFICATION)
+        self.assertIn("score-complex vina failed", by_id["1JJJ_VAL"]["rejection_reason"])
+        self.assertFalse((self.root / "data_native" / "targets_native" / "1JJJ_VAL").exists())
+        self.assertEqual(by_id["2KKK_MIS"]["prep_status"], "missing_source")
+        self.assertEqual(by_id["2KKK_MIS"]["failure_stage"], PREP.STAGE_MISSING_SOURCE)
+        self.assertEqual(
+            manifest["summary"]["failure_stages"],
+            {
+                PREP.STAGE_LIGAND_PARSING: 1,
+                PREP.STAGE_MISSING_SOURCE: 1,
+                PREP.STAGE_NATIVE_COMPLEX_PREP: 3,
+                PREP.STAGE_OUTPUT_VERIFICATION: 2,
+                PREP.STAGE_REFERENCE_IDENTITY: 1,
+                PREP.STAGE_SOURCE_EXTRACTION: 2,
+            },
+        )
+
+    def test_meeko_arm_separates_ligand_and_receptor_stages_and_prevents_masking(self):
+        specs = [
+            {"target_id": "1AAA_MOK", "roles": _standard_roles("1AAA_MOK"), "exact_pdb_overlap": True},
+            {"target_id": "2BBB_EXT", "roles": {
+                **_standard_roles("2BBB_EXT"),
+                "receptor": ("../2BBB_EXT_protein.pdb", SYNTHETIC_RECEPTOR_PDB.encode("ascii"), None),
+            }},
+            {"target_id": "3CCC_PRS", "roles": _standard_roles("3CCC_PRS")},
+            {"target_id": "4DDD_IDN", "roles": _standard_roles("4DDD_IDN")},
+            # Empty receptor PDB would fail receptor prep if reached, but ligand prep fails first.
+            {"target_id": "5EEE_MLG", "roles": _standard_roles("5EEE_MLG", rec_bytes=b"REMARK empty\n")},
+            {"target_id": "6FFF_BIJ", "roles": _standard_roles("6FFF_BIJ", rec_bytes=b"REMARK empty\n")},
+            {"target_id": "7GGG_MRC", "roles": _standard_roles("7GGG_MRC", rec_bytes=b"REMARK empty\n")},
+            {"target_id": "8HHH_OUT", "roles": _standard_roles("8HHH_OUT")},
+        ]
+        missing = [{"target_id": "9III_MIS", "missing_roles": ["reference"]}]
+        src_path, archive_path = _build_archive_and_manifest(self.root, specs, missing)
+        mol = FakeMol()
+        current_tid = {"id": ""}
+        receptor_calls: list[str] = []
+
+        def parse_sdf(path: Path, role: str):
+            current_tid["id"] = path.parent.name
+            if current_tid["id"] == "3CCC_PRS":
+                raise ValueError(f"missing 3D conformer in {role} ({path.name})")
+            return mol
+
+        def match_heavy(mol_start, mol_ref):
+            if current_tid["id"] == "4DDD_IDN":
+                raise ValueError("heavy atom count mismatch between reference and start_conf")
+            return ({0: 0, 1: 1, 2: 2}, [0, 1, 2], [0, 1, 2])
+
+        def fake_prepare_ligand(_mol_h):
+            tid = current_tid["id"]
+            if tid == "5EEE_MLG":
+                raise ValueError("meeko atom typing rejected hypervalent group")
+            bonds = {(1, 2): ("single", False), (2, 3): ("single", True)}
+            if tid == "6FFF_BIJ":
+                # Collapses two heavy atoms onto serial 1 so serial_to_ref bijection fails.
+                return (SYNTHETIC_LIGAND_PDBQT, bonds, {}, {0: 1, 1: 1, 2: 2}, 1)
+            return (
+                SYNTHETIC_LIGAND_PDBQT,
+                bonds,
+                {},
+                {0: 1, 1: 2, 2: 3},
+                1,
+            )
+
+        orig_meeko_rec = PREP._prepare_meeko_receptor
+
+        def tracked_meeko_receptor(pdb_bytes: bytes):
+            tid = current_tid["id"]
+            receptor_calls.append(tid)
+            if tid == "7GGG_MRC":
+                return orig_meeko_rec(pdb_bytes)  # raises ValueError("empty receptor heavy atoms")
+            return (
+                SYNTHETIC_RECEPTOR_PDBQT,
+                {},
+                {},
+                {1: (0, 0)},
+                {"residues": 1, "heavy_atoms": 1, "inter_residue_bonds": 0},
+            )
+
+        def fake_fd_cli(cmd, **_kw):
+            if "inspect-prepared" in cmd and "8HHH_OUT" in cmd[-1]:
+                return subprocess.CompletedProcess(cmd, 1, "", "fdmol digest mismatch")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        fake_chem = SimpleNamespace(AddHs=lambda m, addCoords=True: m)
+        with mock.patch.object(PREP.pi, "load_backend", lambda: None), \
+                mock.patch.object(PREP.pi, "Chem", fake_chem, create=True), \
+                mock.patch.object(PREP.pi, "prepare_ligand", fake_prepare_ligand, create=True), \
+                mock.patch.object(PREP.pi, "version", lambda _p: "0"), \
+                mock.patch.object(PREP, "version", lambda _p: "0"), \
+                mock.patch.object(PREP, "_parse_single_sdf", parse_sdf), \
+                mock.patch.object(PREP, "_match_start_to_ref_heavy", match_heavy), \
+                mock.patch.object(PREP, "_prepare_meeko_receptor", tracked_meeko_receptor), \
+                mock.patch.object(PREP.subprocess, "run", fake_fd_cli):
+            manifest = PREP.prepare_cohort(
+                src_path, archive_path, self.root / "data_meeko", self.fd,
+                self.root / "meeko_manifest.json", native_prep=False,
+            )
+
+        self._assert_partition(manifest)
+        self.assertEqual(manifest["prep_arm"], "meeko_canonical")
+        # Ligand failures must never invoke or blame downstream receptor preparation.
+        self.assertNotIn("5EEE_MLG", receptor_calls)
+        self.assertNotIn("6FFF_BIJ", receptor_calls)
+        by_id = {r["target_id"]: r for r in manifest["targets"]}
+        self.assertEqual(by_id["1AAA_MOK"]["prep_status"], "prepared")
+        self.assertEqual(by_id["2BBB_EXT"]["failure_stage"], PREP.STAGE_SOURCE_EXTRACTION)
+        self.assertIn("unsafe archive member path", by_id["2BBB_EXT"]["rejection_reason"])
+        self.assertEqual(by_id["3CCC_PRS"]["failure_stage"], PREP.STAGE_LIGAND_PARSING)
+        self.assertEqual(by_id["4DDD_IDN"]["failure_stage"], PREP.STAGE_REFERENCE_IDENTITY)
+        self.assertEqual(by_id["5EEE_MLG"]["failure_stage"], PREP.STAGE_MEEKO_LIGAND_PREP)
+        self.assertEqual(
+            by_id["5EEE_MLG"]["rejection_reason"],
+            "meeko atom typing rejected hypervalent group",
+        )
+        self.assertEqual(by_id["6FFF_BIJ"]["failure_stage"], PREP.STAGE_MEEKO_LIGAND_PREP)
+        self.assertEqual(
+            by_id["6FFF_BIJ"]["rejection_reason"], "ligand heavy serial bijection incomplete"
+        )
+        self.assertEqual(by_id["7GGG_MRC"]["failure_stage"], PREP.STAGE_MEEKO_RECEPTOR_PREP)
+        self.assertEqual(by_id["7GGG_MRC"]["rejection_reason"], "empty receptor heavy atoms")
+        self.assertEqual(by_id["8HHH_OUT"]["failure_stage"], PREP.STAGE_OUTPUT_VERIFICATION)
+        self.assertIn("inspect-prepared", by_id["8HHH_OUT"]["rejection_reason"])
+        self.assertEqual(by_id["9III_MIS"]["failure_stage"], PREP.STAGE_MISSING_SOURCE)
+        self.assertEqual(
+            manifest["summary"]["failure_stages"],
+            {
+                PREP.STAGE_LIGAND_PARSING: 1,
+                PREP.STAGE_MEEKO_LIGAND_PREP: 2,
+                PREP.STAGE_MEEKO_RECEPTOR_PREP: 1,
+                PREP.STAGE_MISSING_SOURCE: 1,
+                PREP.STAGE_OUTPUT_VERIFICATION: 1,
+                PREP.STAGE_REFERENCE_IDENTITY: 1,
+                PREP.STAGE_SOURCE_EXTRACTION: 1,
+            },
+        )
+
+        # Verify old-reader compatibility and status denominators in run_posebusters_v2.
+        run_out = self.root / "bench_out"
+
+        def fake_dock(cmd, **_kw):
+            out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "poses.pdbqt").write_text(
+                "MODEL 1\n" + SYNTHETIC_LIGAND_PDBQT + "ENDMDL\n", encoding="ascii"
+            )
+            # Minimal valid engine receipt: the runner hashes and parses manifest.json.
+            (out_dir / "manifest.json").write_text(
+                json.dumps({
+                    "schema_version": "fd-dock-run-v1",
+                    "timing_ms": {"search_ms": 12.5},
+                    "effort": {"total_evaluations": 100},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        args = argparse.Namespace(
+            manifest=self.root / "meeko_manifest.json",
+            ferrumdock=self.fd,
+            out_dir=run_out,
+            backend="cpu",
+            scoring="vina",
+            optimizer="opt00",
+            resident_mc=False,
+            exhaustiveness=0,
+            mc_steps=0,
+            local_evals=0,
+            num_modes=9,
+            seeds=[42, 43],
+            max_targets=0,
+            smoke=True,  # synthetic 9-target cohort; max_targets=0 keeps all nine fixtures
+            timeout_s=30,
+            pb_python=self.root / "unused",
+            skip_pb=True,
+            gpu_lock=None,
+        )
+        with mock.patch.object(
+            RUN.rep, "rdkit_symmetry_permutations", lambda *_a: ([(0, 1, 2)], "rdkit")
+        ), mock.patch.object(RUN.subprocess, "run", fake_dock):
+            bench_summary = RUN.run_benchmark(args)
+
+        overall = bench_summary["aggregates"]["overall"]
+        self.assertEqual(overall["n_targets"], 9)
+        self.assertEqual(overall["n_planned"], 18)
+        self.assertEqual(overall["n_completed"], 2)
+        self.assertEqual(overall["n_failed"], 16)
+        self.assertEqual(
+            overall["status_counts"],
+            {"completed": 2, "prep_failed": 14, "missing_source": 2},
+        )
+        with lzma.open(run_out / "runs.jsonl.xz", "rt", encoding="utf-8") as fh:
+            run_rows = [json.loads(line) for line in fh]
+        by_target_seed = {(r["target_id"], r["seed"]): r for r in run_rows}
+        # Legacy runners copy the prepared-manifest reason into the row; the receipt-hashing
+        # runner points at the hashed prepared manifest instead. The original reason is
+        # always preserved verbatim in the prepared manifest (asserted above).
+        pointer = "see rejection_reason in hashed prepared manifest"
+        self.assertEqual(by_target_seed[("5EEE_MLG", 42)]["status"], "prep_failed")
+        self.assertIn(
+            by_target_seed[("5EEE_MLG", 42)]["failure_reason"],
+            ("meeko atom typing rejected hypervalent group", pointer),
+        )
+        self.assertEqual(by_target_seed[("9III_MIS", 43)]["status"], "missing_source")
+        self.assertIn(
+            by_target_seed[("9III_MIS", 43)]["failure_reason"],
+            ("missing roles: ['reference']", pointer),
+        )
+
+    def test_native_unknown_stage_fallback_and_missing_input_group_preservation(self):
+        specs = [
+            {"target_id": "1AAA_UNK", "roles": _standard_roles("1AAA_UNK")},
+            {"target_id": "2BBB_BAD", "roles": _standard_roles("2BBB_BAD")},
+        ]
+        missing = [
+            {"target_id": "3CCC_MS1", "missing_roles": ["start"]},
+            {"target_id": "4DDD_MS2", "missing_roles": ["receptor"]},
+        ]
+        src_path, archive_path = _build_archive_and_manifest(self.root, specs, missing)
+
+        def unstaged_native(row, *_a, **_kw):
+            if row["target_id"] == "1AAA_UNK":
+                raise RuntimeError("unexpected native wrapper failure")
+            err = ValueError("bogus stage tag")
+            err.failure_stage = "native_receptor_guessed_from_text"
+            raise err
+
+        with mock.patch.object(PREP.pi, "load_backend", lambda: None), \
+                mock.patch.object(PREP, "version", lambda _p: "0"), \
+                mock.patch.object(PREP, "_prepare_one_native", unstaged_native):
+            manifest = PREP.prepare_cohort(
+                src_path, archive_path, self.root / "data_unk", self.fd,
+                self.root / "unk_manifest.json", native_prep=True,
+            )
+
+        self._assert_partition(manifest)
+        by_id = {r["target_id"]: r for r in manifest["targets"]}
+        self.assertEqual(by_id["1AAA_UNK"]["failure_stage"], PREP.STAGE_UNKNOWN)
+        self.assertEqual(
+            by_id["1AAA_UNK"]["rejection_reason"], "unexpected native wrapper failure"
+        )
+        self.assertEqual(by_id["2BBB_BAD"]["failure_stage"], PREP.STAGE_UNKNOWN)
+        self.assertEqual(by_id["2BBB_BAD"]["rejection_reason"], "bogus stage tag")
+        self.assertEqual(by_id["3CCC_MS1"]["failure_stage"], PREP.STAGE_MISSING_SOURCE)
+        self.assertEqual(by_id["4DDD_MS2"]["failure_stage"], PREP.STAGE_MISSING_SOURCE)
+        self.assertEqual(
+            manifest["summary"]["failure_stages"],
+            {PREP.STAGE_MISSING_SOURCE: 2, PREP.STAGE_UNKNOWN: 2},
+        )
+
+        # Legacy pre-stage rows also partition cleanly without losing missing_source.
+        legacy_rows = [
+            {"target_id": "A", "prep_status": "prepared"},
+            {"target_id": "B", "prep_status": "missing_source", "rejection_reason": "missing roles: ['start']"},
+            {"target_id": "C", "prep_status": "prep_failed", "rejection_reason": "old failure"},
+        ]
+        self.assertEqual(
+            PREP.summarize_failure_stages(legacy_rows),
+            {PREP.STAGE_MISSING_SOURCE: 1, PREP.STAGE_UNKNOWN: 1},
+        )
+
+    def test_missing_raw_files_classify_as_source_extraction_not_chemistry(self):
+        missing_sdf = self.root / "absent.sdf"
+        fake_chem = SimpleNamespace(
+            SDMolSupplier=lambda *_a, **_kw: (_ for _ in ()).throw(OSError("Bad input file"))
+        )
+        with mock.patch.object(PREP.pi, "Chem", fake_chem, create=True):
+            with self.assertRaises(OSError) as cm:
+                PREP._parse_single_sdf(missing_sdf, "reference")
+        self.assertEqual(cm.exception.failure_stage, PREP.STAGE_SOURCE_EXTRACTION)
+
+        present_sdf = self.root / "empty.sdf"
+        present_sdf.write_text("", encoding="ascii")
+        fake_empty_chem = SimpleNamespace(SDMolSupplier=lambda *_a, **_kw: [])
+        with mock.patch.object(PREP.pi, "Chem", fake_empty_chem, create=True):
+            with self.assertRaises(ValueError) as cm2:
+                PREP._parse_single_sdf(present_sdf, "reference")
+        self.assertEqual(cm2.exception.failure_stage, PREP.STAGE_LIGAND_PARSING)
+
+
+if __name__ == "__main__":
+    unittest.main()
