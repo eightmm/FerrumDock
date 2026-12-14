@@ -162,8 +162,6 @@ pub struct OmittedResidue {
     pub min_distance_to_box_angstrom: f64,
 }
 
-/// One complete neutral EDO/GOL source group omitted from a receptor because
-/// it lies wholly beyond the 8 A box shell (source identity and records).
 /// Query domain over which an EDO/GOL omission leaves every score unchanged.
 /// Outside it (ligand coordinates beyond the box hull, direct evaluation at
 /// out-of-box sites, grid nodes beyond `grid_spacing_angstrom`) the receptor
@@ -186,6 +184,10 @@ pub struct SolventOmissionScope {
     pub query_domain: &'static str,
 }
 
+/// One complete neutral EDO/GOL source group omitted from a receptor because
+/// every atom lies strictly farther than the scope's
+/// `required_clearance_angstrom` from the search box hull (source identity and
+/// records).
 #[derive(Clone, Debug, PartialEq)]
 pub struct OmittedSolventGroup {
     pub chain: char,
@@ -218,6 +220,42 @@ pub struct RetainedSolventGroup {
     pub source_lines: Vec<usize>,
     /// Output serials of every retained atom of the group (heavy and H).
     pub output_serials: Vec<usize>,
+    /// Empty when hydrogens were generated; otherwise one receipt per observed
+    /// source hydrogen of the complete CCD set, in CCD order. Such hydrogens
+    /// are never regenerated and never reported as generated.
+    pub source_hydrogens: Vec<RetainedSolventSourceHydrogen>,
+}
+
+/// Fate of one observed EDO/GOL source hydrogen in the prepared artifact.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SolventSourceHydrogenDisposition {
+    /// Kept as an explicit atom (polar H, or any H under `ExplicitAll`) at its
+    /// source coordinates; `output_serial` is the 1-based PDBQT/fdmol serial.
+    Retained { output_serial: usize },
+    /// Merged into its parent carbon by the united-atom policy: no output
+    /// atom, its Gasteiger charge was added to `parent_output_serial`.
+    MergedIntoParent {
+        parent_output_serial: usize,
+        /// Gasteiger charge this hydrogen carried into its parent carbon.
+        transferred_charge_e: f64,
+    },
+}
+
+/// Source identity and output disposition of one observed EDO/GOL hydrogen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetainedSolventSourceHydrogen {
+    /// CCD name, equal to the literal source atom name.
+    pub atom_name: String,
+    /// CCD parent heavy-atom name.
+    pub parent_atom_name: String,
+    pub source_serial: i64,
+    /// 1-based source line.
+    pub source_line: usize,
+    /// 1-based atom-record ordinal in the source file.
+    pub source_ordinal: usize,
+    /// Declared source formal charge (columns 79-80); `None` when blank.
+    pub source_formal_charge: Option<i8>,
+    pub disposition: SolventSourceHydrogenDisposition,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -418,10 +456,14 @@ pub fn prepare_pdb_receptor_omitting_solvent(
 /// position including inside the pocket, as a fixed component: actual source
 /// heavy-atom coordinates, the exact PDB-CCD C/O single-bond graph, and
 /// hydrogens/charges/types from the shared receptor processing. Source and
-/// output identity are listed in `retained_solvent_groups`. Anything partial,
-/// altloc, charged, shared with another residue, with source hydrogens, bonded
-/// by CONECT/LINK/SLTBRG beyond the CCD bond set, or any other `HETATM`
-/// (HEM, ions as substituents, ...) fails closed; fixed ions compose
+/// output identity are listed in `retained_solvent_groups`. A group may also
+/// carry its complete observed CCD hydrogen set (EDO 6, GOL 8, literal names,
+/// declared element H, plausible geometry at the named parents); those source
+/// coordinates are used as is, never regenerated, and merged C-H are recorded
+/// in `source_hydrogens`. Anything partial (including a partial hydrogen set),
+/// altloc, charged, shared with another residue, bonded by CONECT/LINK/SLTBRG
+/// beyond the CCD heavy (or heavy plus parent-H) bond set, or any other
+/// `HETATM` (HEM, ions as substituents, ...) fails closed; fixed ions compose
 /// independently. Incompatible with `--drop-hetero`, mmCIF and the typed lane.
 pub fn prepare_pdb_receptor_retaining_solvent(
     bytes: &[u8],
@@ -583,6 +625,9 @@ fn identity_and_options(
     }
     if has_retained_solvent {
         prep_opts.push_str(" retain-solvent=edo-gol-ccd-v1");
+        if !typed.graph.solvent_source_hydrogens.is_empty() {
+            prep_opts.push_str(" solvent-hydrogens=observed-complete-v1");
+        }
     }
     if let (Some(token), true) = (options.fixed_ions.option_token(), has_fixed_ions) {
         prep_opts.push(' ');

@@ -1,9 +1,12 @@
 //! Canonical `receptor.pdbqt` + `receptor.fdmol` serialization and
 //! strict `fd_chem::prepare_molecule` round-trip validation.
 
-use super::charges::TypedReceptorGraph;
-use super::source::{AtomSource, ReceptorAtom};
-use super::{FixedIonSite, NativeReceptorError as Error, PreparedReceptor, RetainedSolventGroup};
+use super::charges::{MergedSolventHydrogen, TypedReceptorGraph};
+use super::source::{AtomSource, ReceptorAtom, SolventSourceHydrogenDecl};
+use super::{
+    FixedIonSite, NativeReceptorError as Error, PreparedReceptor, RetainedSolventGroup,
+    RetainedSolventSourceHydrogen, SolventSourceHydrogenDisposition,
+};
 use crate::{prepare_molecule, sha256_hex, BondOrder, Element, HydrogenPolicy};
 use std::collections::{hash_map::Entry, HashMap};
 use std::fmt::Write as _;
@@ -110,7 +113,11 @@ fn colocated_ion_error(
     ))
 }
 
-fn retained_solvent_groups(atoms: &[ReceptorAtom]) -> Vec<RetainedSolventGroup> {
+fn retained_solvent_groups(
+    atoms: &[ReceptorAtom],
+    source_hydrogens: &[SolventSourceHydrogenDecl],
+    merged: &[MergedSolventHydrogen],
+) -> Result<Vec<RetainedSolventGroup>, Error> {
     let mut groups: Vec<RetainedSolventGroup> = Vec::new();
     for (idx, atom) in atoms.iter().enumerate().filter(|(_, a)| a.retained_solvent) {
         let new_group = groups.last().is_none_or(|g| {
@@ -128,18 +135,102 @@ fn retained_solvent_groups(atoms: &[ReceptorAtom]) -> Vec<RetainedSolventGroup> 
                 source_serials: Vec::new(),
                 source_lines: Vec::new(),
                 output_serials: Vec::new(),
+                source_hydrogens: Vec::new(),
             });
         }
         let group = groups.last_mut().expect("group pushed above");
         group.output_serials.push(idx + 1);
         if let AtomSource::Record { info, line, .. } = &atom.source {
             group.model = info.model;
-            group.atom_names.push(atom.atom_name.clone());
-            group.source_serials.push(info.serial);
-            group.source_lines.push(*line);
+            if atom.element != Element::H {
+                group.atom_names.push(atom.atom_name.clone());
+                group.source_serials.push(info.serial);
+                group.source_lines.push(*line);
+            }
         }
     }
-    groups
+    // Observed hydrogens: each declaration must resolve to exactly one of a
+    // retained atom carrying that very source record, or a recorded
+    // united-atom merge into the declared parent. Anything else is a lost or
+    // contradictory provenance and fails explicitly.
+    for decl in source_hydrogens {
+        let key = (decl.chain, decl.residue_seq, decl.insertion_code);
+        let label = format!(
+            "observed solvent hydrogen {} of {}{}{}",
+            decl.atom_name,
+            decl.chain,
+            decl.residue_seq,
+            decl.insertion_code.unwrap_or(' ')
+        );
+        let fail = |why: &str| Err(Error::Export(format!("{label}: {why}")));
+        let Some(group) = groups
+            .iter_mut()
+            .find(|g| (g.chain, g.residue_seq, g.insertion_code) == key)
+        else {
+            return fail("its retained group is missing from the artifact");
+        };
+        let find = |name: &str| {
+            atoms.iter().position(|a| {
+                a.retained_solvent
+                    && (a.chain, a.residue_seq, a.insertion_code) == key
+                    && a.atom_name == name
+            })
+        };
+        let merges: Vec<&MergedSolventHydrogen> = merged
+            .iter()
+            .filter(|m| {
+                (m.chain, m.residue_seq, m.insertion_code) == key && m.atom_name == decl.atom_name
+            })
+            .collect();
+        let disposition = match (find(&decl.atom_name), merges.as_slice()) {
+            (Some(idx), []) => {
+                let atom = &atoms[idx];
+                let matches_source = matches!(
+                    &atom.source,
+                    AtomSource::Record { info, line, ordinal, .. }
+                        if info.serial == decl.source_serial
+                            && *line == decl.source_line
+                            && *ordinal == decl.source_ordinal
+                );
+                if atom.element != Element::H || !matches_source {
+                    return fail("the retained atom does not carry its source record");
+                }
+                SolventSourceHydrogenDisposition::Retained {
+                    output_serial: idx + 1,
+                }
+            }
+            (None, [m]) => {
+                if m.parent_atom_name != decl.parent_atom_name {
+                    return fail("the merge recorded a different parent than the CCD parent");
+                }
+                let Some(parent) = find(&decl.parent_atom_name) else {
+                    return fail("the merge parent is not in the artifact");
+                };
+                if !m.transferred_charge_e.is_finite() {
+                    return fail("the transferred charge is not finite");
+                }
+                SolventSourceHydrogenDisposition::MergedIntoParent {
+                    parent_output_serial: parent + 1,
+                    transferred_charge_e: m.transferred_charge_e,
+                }
+            }
+            _ => {
+                return fail(
+                    "it is neither exactly one retained atom nor exactly one recorded merge",
+                )
+            }
+        };
+        group.source_hydrogens.push(RetainedSolventSourceHydrogen {
+            atom_name: decl.atom_name.clone(),
+            parent_atom_name: decl.parent_atom_name.clone(),
+            source_serial: decl.source_serial,
+            source_line: decl.source_line,
+            source_ordinal: decl.source_ordinal,
+            source_formal_charge: decl.source_formal_charge,
+            disposition,
+        });
+    }
+    Ok(groups)
 }
 
 pub(super) fn serialize_and_validate(
@@ -186,7 +277,11 @@ pub(super) fn serialize_and_validate(
             })
         })
         .collect();
-    let retained_solvent_groups = retained_solvent_groups(&typed.graph.atoms);
+    let retained_solvent_groups = retained_solvent_groups(
+        &typed.graph.atoms,
+        &typed.graph.solvent_source_hydrogens,
+        &typed.merged_solvent_hydrogens,
+    )?;
     if fixed_ions.is_empty() {
         writeln!(pdbqt, "{CHARGE_DOMAIN_REMARK}").expect("String write");
     } else {
