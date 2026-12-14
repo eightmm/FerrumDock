@@ -2,6 +2,8 @@ name: Rust reference checks
 
 on:
   push:
+    branches: [main]
+    tags: ['**']
   pull_request:
 
 permissions:
