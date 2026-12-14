@@ -56,35 +56,16 @@ fn object<'a>(json: &'a str, key: &str) -> &'a str {
     json.split_once(&key).unwrap().1.split_once('}').unwrap().0
 }
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(label: &str) -> Self {
-        let parent = std::env::temp_dir();
-        for attempt in 0..100 {
-            let path = parent.join(format!("fd-ws21-{label}-{}-{attempt}", std::process::id()));
-            match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("{error}"),
-            }
-        }
-        panic!("no scratch directory");
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 const RECEPTOR: &str = "pdb_complexes/3ptb/receptor.fdmol";
 const LIGAND: &str = "pdb_complexes/3ptb/ligand.fdmol";
 
 #[test]
 fn cpu_minimize_matches_score_start_and_preserves_prepared_identity() {
-    let scratch = Scratch::new("cpu");
+    let scratch = Scratch::new("fd-ws21-cpu");
     let ligand = fd_chem::load_prepared_molecule(&fixture(LIGAND)).unwrap();
     for scoring in ["vina", "vinardo"] {
         for mode in ["direct", "grid"] {
@@ -140,7 +121,7 @@ fn cpu_minimize_matches_score_start_and_preserves_prepared_identity() {
 
 #[test]
 fn exhausted_minimize_budget_keeps_initial_pose_and_reports_work() {
-    let scratch = Scratch::new("one-eval");
+    let scratch = Scratch::new("fd-ws21-one-eval");
     let out = scratch.0.join("result");
     let result = text(
         prepared("minimize", RECEPTOR, LIGAND)
@@ -176,7 +157,7 @@ fn exhausted_minimize_budget_keeps_initial_pose_and_reports_work() {
 
 #[test]
 fn unsupported_cuda_requests_fail_before_opening_inputs_or_creating_output() {
-    let scratch = Scratch::new("unsupported");
+    let scratch = Scratch::new("fd-ws21-unsupported");
     let out = scratch.0.join("result");
     for (command_name, scoring, mode) in [
         ("score-complex", "ad4", "grid"),
@@ -271,7 +252,7 @@ fn unsupported_cuda_requests_fail_before_opening_inputs_or_creating_output() {
 
 #[test]
 fn supported_cuda_requests_report_unavailable_device_without_artifacts() {
-    let scratch = Scratch::new("unavailable");
+    let scratch = Scratch::new("fd-ws21-unavailable");
     let out = scratch.0.join("result");
     for command_name in ["score-complex", "minimize"] {
         let mut cmd = prepared(command_name, RECEPTOR, LIGAND);
@@ -372,7 +353,7 @@ fn live_cuda_direct_scores_flexible_ligand_and_box_against_cpu() {
 #[test]
 #[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
 fn live_cuda_score_and_minimize_reuse_fixed_pose_grid() {
-    let scratch = Scratch::new("cuda");
+    let scratch = Scratch::new("fd-ws21-cuda");
     for (scoring, receptor, ligand) in [("vina", RECEPTOR, LIGAND), ("vinardo", RECEPTOR, LIGAND)] {
         let flags = ["--mode", "grid", "--scoring", scoring, "--spacing", "0.5"];
         let cpu = text(

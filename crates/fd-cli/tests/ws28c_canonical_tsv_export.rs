@@ -4,50 +4,48 @@
 //! pure seam tests in `result_dataset/export.rs`.
 
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use arrow_array::{Array, Float64Array, UInt64Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-/// A root that this instance created, so `Drop` removes only its own files.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(tag: &str) -> Self {
-        let base = std::env::temp_dir();
-        let pid = std::process::id();
-        for suffix in 0..1024 {
-            let root = base.join(format!("fd-ws28c-tsv-{tag}-{pid}-{suffix}"));
-            match fs::create_dir(&root) {
-                Ok(()) => return Self(root),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                Err(e) => panic!("cannot create {}: {e}", root.display()),
-            }
-        }
-        panic!("no free scratch directory for {tag}");
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 #[test]
 fn same_tag_scratch_keeps_the_other_owners_content() {
-    let first = Scratch::new("owner");
+    use std::os::unix::fs::PermissionsExt;
+    let private = |dir: &Path| fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o077;
+    // Every collision entry lives in this owned parent, which removes them
+    // all on drop, including after a setup panic.
+    let outer = Scratch::new("fd-ws28c-tsv-owner");
+    let name = |n: usize| outer.0.join(format!("owner-{}-{n}", std::process::id()));
+    let first = Scratch::new_in(&outer.0, "owner");
+    assert_eq!(first.0, name(0));
     let marker = first.0.join("marker");
     fs::write(&marker, "first").unwrap();
-    let second = Scratch::new("owner");
-    assert_eq!(fs::read_to_string(&marker).unwrap(), "first");
+    // Occupy the next two names with a file and a dangling symlink.
+    let (file, link, target) = (name(1), name(2), first.0.join("absent"));
+    fs::write(&file, "occupied").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let second = Scratch::new_in(&outer.0, "owner");
+    assert_eq!(second.0, name(3));
     assert_ne!(first.0, second.0);
+    assert!(![&first.0, &file, &link].contains(&&second.0));
+    assert_eq!([&outer.0, &first.0, &second.0].map(|d| private(d)), [0; 3]);
     let second_root = second.0.clone();
+    let unchanged = || {
+        assert_eq!(fs::read_to_string(&file).unwrap(), "occupied");
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert!(fs::symlink_metadata(&target).is_err());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "first");
+    };
+    unchanged();
     drop(second);
-    assert!(!second_root.exists());
-    assert_eq!(fs::read_to_string(&marker).unwrap(), "first");
+    assert!(fs::symlink_metadata(&second_root).is_err());
+    unchanged();
 }
 
 fn invoke(args: &[&str]) -> Output {
@@ -148,7 +146,7 @@ fn stored_scores(dataset: &Path) -> Vec<(u64, f64)> {
 
 #[test]
 fn exports_stored_ranks_and_scores_in_rank_order() {
-    let s = Scratch::new("happy");
+    let s = Scratch::new("fd-ws28c-tsv-happy");
     let dataset = published(&s);
     let tsv = s.0.join("out.tsv");
     let out = export(&dataset, &tsv, &[]);
@@ -178,7 +176,7 @@ fn exports_stored_ranks_and_scores_in_rank_order() {
 
 #[test]
 fn top_k_keeps_original_ranks_and_validates_everything_first() {
-    let s = Scratch::new("topk");
+    let s = Scratch::new("fd-ws28c-tsv-topk");
     let dataset = published(&s);
     let all = s.0.join("all.tsv");
     assert!(export(&dataset, &all, &[]).status.success());
@@ -204,7 +202,7 @@ fn top_k_keeps_original_ranks_and_validates_everything_first() {
 
 #[test]
 fn existing_output_is_never_clobbered_and_other_formats_fail_closed() {
-    let s = Scratch::new("clobber");
+    let s = Scratch::new("fd-ws28c-tsv-clobber");
     let dataset = published(&s);
     let tsv = s.0.join("out.tsv");
     fs::write(&tsv, "keep\n").unwrap();
@@ -221,7 +219,7 @@ fn existing_output_is_never_clobbered_and_other_formats_fail_closed() {
 
 #[test]
 fn dataset_without_poses_exports_only_the_header() {
-    let s = Scratch::new("empty");
+    let s = Scratch::new("fd-ws28c-tsv-empty");
     let dataset = s.0.join("dataset");
     let out = dock(&s.0, &dataset, "1,1,1");
     assert!(!out.status.success());

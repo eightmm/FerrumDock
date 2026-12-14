@@ -1221,6 +1221,7 @@ pub(crate) fn read_histories(path: &Path) -> Vec<TaskHistory> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
     use fd_core::result_schema::TorsionIdentity;
 
     fn rejected(prior: &[Option<u64>]) -> TaskRecord {
@@ -1478,44 +1479,9 @@ mod tests {
         assert!(c.admit(&rec, &lig, MAX_POSE_ATOMS / 50).is_err());
     }
 
-    struct Scratch(std::path::PathBuf);
-    impl Scratch {
-        fn new(tag: &str) -> Self {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let pid = std::process::id();
-            Self::create_in(&std::env::temp_dir(), |_| {
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos());
-                let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                format!("fd-canon-screen-{tag}-{pid}-{nanos}-{seq}")
-            })
-        }
-
-        fn create_in(base: &Path, mut next_name: impl FnMut(u32) -> String) -> Self {
-            for attempt in 0..64 {
-                let path = base.join(next_name(attempt));
-                let mut builder = std::fs::DirBuilder::new();
-                #[cfg(unix)]
-                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-                match builder.create(&path) {
-                    Ok(()) => return Self(path),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => panic!("cannot create scratch directory ({e})"),
-                }
-            }
-            panic!("no unused scratch directory name");
-        }
-    }
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn checksum_free_manifest_over_different_coordinates_is_charged_twice() {
-        let scratch = Scratch::new("checksum-free-pair");
+        let scratch = Scratch::new("fd-canon-screen-checksum-free-pair");
         let fixture_dir =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/3ptb");
         let (path_a, expected_a) =
@@ -1578,7 +1544,7 @@ mod tests {
         use fd_optim::mc_search::OptimizerVariant;
         use fd_scoring::{CpuThreadBudget, CpuThreadSource};
 
-        let scratch = Scratch::new("bytecap");
+        let scratch = Scratch::new("fd-canon-screen-bytecap");
         let root = &scratch.0;
 
         let fixture_dir =
@@ -1879,7 +1845,7 @@ mod tests {
         use fd_optim::mc_search::OptimizerVariant;
         use fd_scoring::{CpuThreadBudget, CpuThreadSource};
 
-        let scratch = Scratch::new("resolved-req-digest");
+        let scratch = Scratch::new("fd-canon-screen-resolved-req-digest");
         let root = &scratch.0;
         let fixture_dir =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/3ptb");
@@ -2142,26 +2108,29 @@ mod tests {
 
     #[test]
     fn cancelled_task_retains_one_cancelled_attempt_and_honors_effort_evidence() {
-        let scratch = Scratch::new("cancelled-effort");
+        let scratch = Scratch::new("fd-canon-screen-cancelled-effort");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&scratch.0).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700);
         }
-        let existing = scratch.0.join("collide");
+        let pid = std::process::id();
+        let candidate = |n: u32| scratch.0.join(format!("collide-{pid}-{n}"));
+        let existing = candidate(0);
         std::fs::create_dir(&existing).unwrap();
         let sentinel = existing.join("keep.txt");
         std::fs::write(&sentinel, b"intact").unwrap();
         let owned_path = {
-            let inner = Scratch::create_in(&scratch.0, |attempt| {
-                if attempt == 0 {
-                    "collide".to_owned()
-                } else {
-                    format!("fresh-{attempt}")
-                }
-            });
-            assert_eq!(inner.0, scratch.0.join("fresh-1"));
+            let inner = Scratch::new_in(&scratch.0, "collide");
+            assert_eq!(inner.0, candidate(1));
+            assert!(inner.0.is_dir());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&inner.0).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700);
+            }
             inner.0.clone()
         };
         assert!(!owned_path.exists());
@@ -2700,7 +2669,7 @@ mod tests {
     ) -> (Scratch, Expected<'static>, (InputSize, InputSize)) {
         use super::canonical_dock::tests::{load_fixture_pair, run_record};
         let kind = if poses > 0 { "" } else { "no_valid_pose" };
-        let scratch = Scratch::new(&format!("real-readback-{poses}"));
+        let scratch = Scratch::new(&format!("fd-canon-screen-real-readback-{poses}"));
         let ((rec, rec_ver), (lig, lig_ver)) = load_fixture_pair();
         let sizes = (
             loaded_size((&rec.molecule, &rec.manifest_bytes, &rec_ver)).unwrap(),
@@ -2756,7 +2725,7 @@ mod tests {
         sizes: &(InputSize, InputSize),
         message: &str,
     ) {
-        let scratch = Scratch::new("forged-seal");
+        let scratch = Scratch::new("fd-canon-screen-forged-seal");
         let dataset = scratch.0.join(TASK_DATASET_DIR);
         canonical::write(&dataset, "run", chunk).unwrap();
         assert_eq!(
@@ -2989,7 +2958,7 @@ mod tests {
         nvp_exp.modes_written = 1;
         assert!(read_task(&nvp_dir.0, "run", &nvp_exp, Some(nvp_sizes)).is_err());
 
-        let scratch = Scratch::new("unresolved-bind");
+        let scratch = Scratch::new("fd-canon-screen-unresolved-bind");
         let mut collector = Collector::new(admitted(&[]));
         collector.make_durable();
         for (tag, kind, wrong_kind) in [
@@ -3035,7 +3004,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn final_stage_rejects_unsafe_run_ids_before_any_filesystem_operation() {
-        let scratch = Scratch::new("unsafe-id");
+        let scratch = Scratch::new("fd-canon-screen-unsafe-id");
         let parent = &scratch.0;
         let nested = parent.join(".fd-stage-a").join("b");
         std::fs::create_dir_all(&nested).unwrap();
@@ -3055,7 +3024,7 @@ mod tests {
     #[test]
     fn final_stage_refuses_unproven_entries_untouched_and_keeps_same_run_recovery() {
         use super::super::canonical_codec::fixture::{chunk as fixture, RUN};
-        let scratch = Scratch::new("ownership");
+        let scratch = Scratch::new("fd-canon-screen-ownership");
         let root = &scratch.0;
         let chunk = fixture();
         let stage_name = format!(".fd-stage-{RUN}");
@@ -3157,7 +3126,7 @@ mod tests {
     #[test]
     fn adopt_final_preserves_mismatched_commitment() {
         use super::super::canonical_codec::fixture::{chunk as fixture, RUN};
-        let scratch = Scratch::new("mismatched-commitment");
+        let scratch = Scratch::new("fd-canon-screen-mismatched-commitment");
         // A structurally valid dataset of the same run whose coordinates, and
         // therefore manifest digest, differ from the committed one.
         let committed = || {
@@ -3239,7 +3208,7 @@ mod tests {
     fn final_stage_rejects_linked_or_invalid_tables() {
         use super::super::canonical_codec::{self as codec, fixture};
         use super::super::{canonical, reader};
-        let scratch = Scratch::new("linked-invalid");
+        let scratch = Scratch::new("fd-canon-screen-linked-invalid");
         let chunk = fixture::chunk();
         let run = fixture::RUN;
         let stage_name = format!(".fd-stage-{run}");

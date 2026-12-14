@@ -3,7 +3,7 @@
 //! with zero Python/RDKit/Meeko/AmberTools dependency.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
 fn bin(args: &[&str]) -> Output {
@@ -14,27 +14,13 @@ fn bin(args: &[&str]) -> Output {
         .unwrap()
 }
 
-struct Scratch(PathBuf);
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 impl Scratch {
-    fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "ferrumdock-native-receptor-{label}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
     fn path(&self, name: &str) -> String {
         self.0.join(name).to_str().unwrap().to_owned()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -65,7 +51,7 @@ END
 
 #[test]
 fn pure_rust_receptor_and_ligand_end_to_end_score_and_dock() {
-    let scratch = Scratch::new("e2e");
+    let scratch = Scratch::new("ferrumdock-native-receptor-e2e");
     let pdb = scratch.path("mini.pdb");
     fs::write(&pdb, MINI_RECEPTOR_PDB).unwrap();
     let rec_dir = scratch.path("receptor");
@@ -178,7 +164,7 @@ fn pure_rust_receptor_and_ligand_end_to_end_score_and_dock() {
 
 #[test]
 fn overwrite_and_fail_closed_cli_guards() {
-    let scratch = Scratch::new("guards");
+    let scratch = Scratch::new("ferrumdock-native-receptor-guards");
     let pdb = scratch.path("mini.pdb");
     fs::write(&pdb, MINI_RECEPTOR_PDB).unwrap();
     let rec_dir = scratch.path("receptor");
@@ -282,7 +268,7 @@ fn prepare(pdb: &str, dir: &str, extra: &[&str]) -> Output {
 
 #[test]
 fn disulfides_infer_is_opt_in_and_rejects_ambiguous_clusters() {
-    let scratch = Scratch::new("disulfide-infer");
+    let scratch = Scratch::new("ferrumdock-native-receptor-disulfide-infer");
     let pair = scratch.path("pair.pdb");
     fs::write(&pair, cys_chain_pdb(&[[1.0, 0.0, 0.0]], 2.05)).unwrap();
 
@@ -353,7 +339,7 @@ fn incomplete_far_pdb(offset_x: f64) -> String {
 
 #[test]
 fn omit_incomplete_outside_box_requires_distance_beyond_shell() {
-    let scratch = Scratch::new("omit-incomplete");
+    let scratch = Scratch::new("ferrumdock-native-receptor-omit-incomplete");
     let box_json = scratch.path("box.json");
     fs::write(
         &box_json,
@@ -429,7 +415,7 @@ fn field(report: &str, key: &str) -> f64 {
 
 #[test]
 fn fixed_ion_policies_cli_prepare_score_and_dock_while_closing_ad4() {
-    let scratch = Scratch::new("fixed-ions-e2e");
+    let scratch = Scratch::new("ferrumdock-native-receptor-fixed-ions-e2e");
     let zn_pdb = scratch.path("zn.pdb");
     let mixed_pdb = scratch.path("mixed.pdb");
     let plain_pdb = scratch.path("plain.pdb");
@@ -677,7 +663,7 @@ fn fixed_ion_policies_cli_prepare_score_and_dock_while_closing_ad4() {
 
 #[test]
 fn fixed_ion_cli_conflicts_bad_records_and_composable_receptor_policies() {
-    let scratch = Scratch::new("fixed-ions-guards");
+    let scratch = Scratch::new("ferrumdock-native-receptor-fixed-ions-guards");
     let zn_pdb = scratch.path("zn.pdb");
     let mixed_pdb = scratch.path("mixed.pdb");
     let mmcif = scratch.path("x.cif");
@@ -889,7 +875,7 @@ HETATM   23  O2  EDO A 201      10.220   1.700   0.700  1.00 20.00           O
 
 #[test]
 fn retain_edo_gol_is_an_explicit_recorded_opt_in_with_closed_conflicts() {
-    let scratch = Scratch::new("retain-edo");
+    let scratch = Scratch::new("ferrumdock-native-receptor-retain-edo");
     let edo_pdb = scratch.path("edo.pdb");
     let plain_pdb = scratch.path("plain.pdb");
     fs::write(&edo_pdb, with_sites(EDO_NEAR)).unwrap();
@@ -1039,7 +1025,7 @@ fn report_of(dir: &str) -> String {
 
 #[test]
 fn retain_sulfate_is_an_explicit_recorded_opt_in_independent_of_edo_gol() {
-    let scratch = Scratch::new("retain-sulfate");
+    let scratch = Scratch::new("ferrumdock-native-receptor-retain-sulfate");
     let so4 = so4_at(30, 301, [10.0, -6.0, 1.0]);
     let so4_pdb = scratch.path("so4.pdb");
     let both_pdb = scratch.path("both.pdb");
@@ -1212,7 +1198,7 @@ HETATM   29  HO2 EDO A 201      11.165   1.538   0.741  1.00 20.00           H
 
 #[test]
 fn retain_edo_gol_reports_observed_source_hydrogens_and_rejects_partial_sets() {
-    let scratch = Scratch::new("observed-h");
+    let scratch = Scratch::new("ferrumdock-native-receptor-observed-h");
     let observed_pdb = scratch.path("observed.pdb");
     let modeled_pdb = scratch.path("modeled.pdb");
     let partial_pdb = scratch.path("partial.pdb");
@@ -1315,7 +1301,7 @@ fn dms_at(serial: usize, seq: i32, n: usize, dy: f64) -> String {
 
 #[test]
 fn retain_dms_is_an_explicit_recorded_opt_in_composing_with_other_retention() {
-    let scratch = Scratch::new("retain-dms");
+    let scratch = Scratch::new("ferrumdock-native-receptor-retain-dms");
     let dms4 = dms_at(40, 401, 4, -14.0);
     let dms10 = dms_at(40, 401, 10, -14.0);
     let (heavy_pdb, obs_pdb, plain_pdb, all_pdb) = (
@@ -1615,7 +1601,7 @@ fn same_molecule_bytes(a: &str, b: &str) {
 
 #[test]
 fn model_gol_oh_and_retain_peg_compose_with_ions_and_stay_independent_and_closed() {
-    let s = Scratch::new("gol-oh-peg");
+    let s = Scratch::new("ferrumdock-native-receptor-gol-oh-peg");
     let write = |name: &str, sites: &str| {
         let p = s.path(name);
         fs::write(&p, with_sites(sites)).unwrap();

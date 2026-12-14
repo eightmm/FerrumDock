@@ -6,7 +6,6 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 use fd_chem::{ad4::PreparedAd4, PreparedMolecule};
@@ -66,29 +65,9 @@ const BUDGET: [&str; 8] = [
     "1",
 ];
 
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        loop {
-            let dir = std::env::temp_dir().join(format!(
-                "ws26-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match fs::create_dir(&dir) {
-                Ok(()) => return Self(dir),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => panic!("scratch: {e}"),
-            }
-        }
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 fn run(code: i32, args: &[&str]) -> String {
     let result = Command::new(tested_binary()).args(args).output().unwrap();
@@ -397,7 +376,7 @@ fn score_request<'a>(
 
 #[test]
 fn native_cpu_direct_components_match_independent_synthetic_oracles() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ws26");
     let receptor = component_receptor(&dir.0);
     let ligand = fixture("one_torsion_ligand");
     // Fixed values from scalar substitution of the 5 × 3 AD4 pairs.
@@ -432,7 +411,7 @@ fn native_cpu_direct_components_match_independent_synthetic_oracles() {
 
 #[test]
 fn imported_ad4_maps_isolate_affinity_and_signed_and_absolute_charge() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("ws26");
     let ligand = fixture("one_torsion_ligand");
     let mut observations = Vec::new();
     // Affinity uses the ligand's three carbons, one OA and one HD. Their
@@ -555,7 +534,7 @@ fn score_values_json(values: &ScoreValues) -> String {
 
 #[test]
 fn cpu_minimize_replays_full_precision_pose_and_accounted_work() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("ws26");
     let synthetic_receptor = component_receptor(&scratch.0);
     for (profile, mode, analytic) in [
         ("vina", "direct", Some(ScoringProfileId::Vina)),
@@ -1078,7 +1057,7 @@ fn ensemble(dir: &Path, backend: &str) -> Value {
 
 #[test]
 fn singleton_ensemble_matches_dock_on_same_rigid_start() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ws26");
     let m = ensemble(&dir.0, "cpu");
     let c = only(&m, "candidates");
     let selected = field(c, "selection");
@@ -1230,7 +1209,7 @@ fn widths(dir: &Path, backend: &str) -> PathBuf {
 }
 #[test]
 fn screen_width_preserves_task_identity_scores_and_effort() {
-    widths(&Scratch::new().0, "cpu");
+    widths(&Scratch::new("ws26").0, "cpu");
     evidence("screen-width", 0.0, None);
 }
 
@@ -1250,7 +1229,7 @@ fn cuda_rejections(dir: &Path) {
 
 #[test]
 fn failures_preserve_successful_and_partial_artifacts() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ws26");
     cuda_rejections(&dir.0);
     let manifest = screen_manifest(&dir.0, true);
     let out = dir.0.join("partial");
@@ -1410,7 +1389,7 @@ fn device_work(m: &Value, sha: &str) {
 #[test]
 #[ignore = "requires one visible NVIDIA GPU"]
 fn live_dock_matches_fp64_grid_at_returned_3ptb_pose() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ws26");
     let out = dir.0.join("dock");
     cuda_rejections(&dir.0);
     dock(0, &out, "cuda", "42", true, &[]);
@@ -1481,7 +1460,7 @@ fn live_dock_matches_fp64_grid_at_returned_3ptb_pose() {
 #[test]
 #[ignore = "requires one visible NVIDIA GPU"]
 fn live_screen_executes_packed_device_work() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ws26");
     let wide = widths(&dir.0, "cuda");
     let sha = bundled_sha();
     for id in ["first", "second"] {
@@ -1498,7 +1477,7 @@ fn live_screen_executes_packed_device_work() {
 #[test]
 #[ignore = "requires one visible NVIDIA GPU"]
 fn live_ensemble_executes_resident_work() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ws26");
     let m = ensemble(&dir.0, "cuda");
     let start = only(&m, "starts");
     assert_eq!(
@@ -1524,7 +1503,7 @@ fn live_ensemble_executes_resident_work() {
 #[test]
 #[ignore = "requires one visible NVIDIA GPU"]
 fn live_ad4_grid_minimize_matches_fp64_pose_replay() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ws26");
     let receptor_path = component_receptor(&dir.0);
     let ligand_path = fixture("one_torsion_ligand");
     let out = dir.0.join("ad4-minimum");

@@ -9177,6 +9177,7 @@ fn extract_resident_chunk_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
 
     #[test]
     fn dock_and_research_api_resolve_identical_scientific_config() {
@@ -9961,8 +9962,8 @@ mod tests {
 
     #[test]
     fn screen_finish_omits_ensemble_poses_and_preserves_published_pose_artifacts() {
-        let output =
-            std::env::temp_dir().join(format!("ferrumdock-screen-finish-{}", std::process::id()));
+        let scratch = Scratch::new("ferrumdock-screen-finish");
+        let output = scratch.0.join("out");
         let ligand = fixture("pdb_complexes/3ptb/ligand.fdmol");
         let receptor = fixture("pdb_complexes/3ptb/receptor.fdmol");
         let box_path = fixture("pdb_complexes/3ptb/box.json");
@@ -10458,12 +10459,8 @@ mod tests {
         let pdbqt_text = fs::read_to_string(&ligand_pdbqt).unwrap();
         let alt_pdbqt = format!("REMARK modified\n{pdbqt_text}");
 
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base_dir =
-            std::env::temp_dir().join(format!("ferrumdock-hb-key-{}-{stamp}", std::process::id()));
+        let scratch = Scratch::new("ferrumdock-hb-key");
+        let base_dir = &scratch.0;
         let d1 = base_dir.join("d1");
         let d2 = base_dir.join("d2");
         fs::create_dir_all(&d1).unwrap();
@@ -10506,8 +10503,6 @@ mod tests {
         let p2 = PreparedDock::prepare(&make_cfg(&d2.join("ligand.fdmol"))).unwrap();
         assert_eq!(p1.ligand_bytes, p2.ligand_bytes);
         assert_ne!(p1.homogeneous_batch_key(), p2.homogeneous_batch_key());
-
-        fs::remove_dir_all(&base_dir).unwrap();
     }
 
     #[test]
@@ -11316,21 +11311,8 @@ mod tests {
         use arrow_array::{Array, StringArray, UInt64Array};
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-        struct OwnedRoot(std::path::PathBuf);
-        impl Drop for OwnedRoot {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("fd-cli-strict-nvp-{}-{stamp}", std::process::id()));
-        // `create_dir` rejects an existing path, so the guard removes only what this run made.
-        fs::create_dir(&root).unwrap();
-        let _cleanup = OwnedRoot(root.clone());
+        let scratch = Scratch::new("fd-cli-strict-nvp");
+        let root = &scratch.0;
         let (out_dir, dataset) = (root.join("native"), root.join("dataset"));
         fs::create_dir_all(&out_dir).unwrap();
         let fixture_path = |name: &str| fixture(&format!("pdb_complexes/3ptb/{name}"));
@@ -13177,10 +13159,8 @@ mod tests {
 
     #[test]
     fn lga_effort_summary_separates_energy_only_evaluations_from_local_solves() {
-        let out_dir =
-            std::env::temp_dir().join(format!("fd-cli-lga-effort-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&out_dir);
-        fs::create_dir_all(&out_dir).unwrap();
+        let scratch = Scratch::new("fd-cli-lga-effort");
+        let out_dir = &scratch.0;
 
         let cfg = parse_dock_args(&[
             "--receptor".into(),
@@ -13343,7 +13323,5 @@ mod tests {
         assert!(synth_manifest.contains("\"failed_local_solves\": 0"));
         assert!(synth_manifest.contains("\"converged_local_solves\": 0"));
         assert!(synth_manifest.contains("\"feasible_candidates_observed\": 4"));
-
-        let _ = fs::remove_dir_all(&out_dir);
     }
 }

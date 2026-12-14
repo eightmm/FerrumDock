@@ -1400,25 +1400,10 @@ pub(super) fn merge(roots: &[PathBuf], destination: &Path) -> Result<usize> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
 
     const TASKS: [(usize, &str); 2] = [(0, "a"), (1, "b")];
     const CRASH_CODE: i32 = 91;
-
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new() -> Self {
-            let root = std::env::temp_dir().join(format!("fd-task-journal-{}", nonce()));
-            fs::create_dir(&root).unwrap();
-            Self(root)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
 
     fn plan() -> Plan {
         Plan {
@@ -1479,7 +1464,7 @@ mod tests {
     #[test]
     fn canonical_journal_seals_nested_artifacts_and_commits_one_dataset_digest() {
         let _guard = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let scratch = Scratch::new();
+        let scratch = Scratch::new("fd-task-journal");
         let root = scratch.0.join("canonical");
         let canonical = Plan {
             canonical: true,
@@ -1576,7 +1561,7 @@ mod tests {
     #[test]
     fn journal_survives_process_exit_at_each_commit_boundary() {
         let _guard = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let scratch = Scratch::new();
+        let scratch = Scratch::new("fd-task-journal");
         let points = [
             ("before_header", 1, None),
             ("after_header", 1, None),
@@ -1626,7 +1611,7 @@ mod tests {
     #[test]
     fn journal_rejects_complete_corruption_and_repairs_only_an_unterminated_tail() {
         let _guard = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let scratch = Scratch::new();
+        let scratch = Scratch::new("fd-task-journal");
         let root = scratch.0.join("tail");
         crash_at(&root, "after_intent");
         OpenOptions::new()
@@ -1669,7 +1654,7 @@ mod tests {
     #[test]
     fn journal_publication_preserves_existing_destinations_and_rejects_missing_final_artifacts() {
         let _guard = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let scratch = Scratch::new();
+        let scratch = Scratch::new("fd-task-journal");
         let root = scratch.0.join("clobber");
         crash_at(&root, "after_seal");
         fs::create_dir(root.join("tasks/a")).unwrap();
@@ -1696,7 +1681,7 @@ mod tests {
     #[test]
     fn journal_excludes_a_concurrent_coordinator() {
         let _guard = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let scratch = Scratch::new();
+        let scratch = Scratch::new("fd-task-journal");
         let root = scratch.0.join("locked");
         let journal = Journal::open(&root, &plan(), &TASKS).unwrap();
         assert!(Journal::open(&root, &plan(), &TASKS)

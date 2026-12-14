@@ -1,5 +1,9 @@
 use std::process::{Command, Output};
 
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
+
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
         .args(args)
@@ -43,9 +47,8 @@ fn pair_reference_matches_a_contact_fixture() {
 
 #[test]
 fn removed_options_report_replacements_before_validation_or_io() {
-    let directory =
-        std::env::temp_dir().join(format!("ferrumdock-cli-test-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let scratch = Scratch::new("ferrumdock-cli-test");
+    let directory = &scratch.0;
     let out_dir = directory.join("output");
     let single_file = directory.join("poses.sdf");
     let missing = directory.join("missing");
@@ -128,7 +131,7 @@ fn removed_options_report_replacements_before_validation_or_io() {
             assert!(!single_file.exists());
         }
     }
-    std::fs::remove_dir(directory).unwrap();
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
 }
 
 #[test]
@@ -298,9 +301,8 @@ fn atom_record_inspection_preserves_type_distinctions_without_claiming_import() 
     assert!(text.contains("raw_ad_type.HD = 1"));
     assert!(text.contains("not a molecular importer"));
 
-    let directory =
-        std::env::temp_dir().join(format!("ferrumdock-inspect-test-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let scratch = Scratch::new("ferrumdock-inspect-test");
+    let directory = &scratch.0;
     let bad = directory.join("bad.pdbqt");
     let original = std::fs::read_to_string(fixture).unwrap();
     let first = original
@@ -318,7 +320,7 @@ fn atom_record_inspection_preserves_type_distinctions_without_claiming_import() 
         assert!(output.stdout.is_empty());
     }
     std::fs::remove_file(&bad).unwrap();
-    std::fs::remove_dir(directory).unwrap();
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
 }
 
 #[test]
@@ -452,9 +454,8 @@ fn inspect_prepared_reports_all_golden_fixtures() {
 
 #[test]
 fn inspect_prepared_rejects_malformed_inputs_without_partial_output() {
-    let directory =
-        std::env::temp_dir().join(format!("ferrumdock-prepared-test-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let scratch = Scratch::new("ferrumdock-prepared-test");
+    let directory = &scratch.0;
     let manifest_path = directory.join("case.fdmol");
     let pdbqt_path = directory.join("one_torsion_ligand.pdbqt");
     let manifest = std::fs::read_to_string(fixture("one_torsion_ligand.fdmol")).unwrap();
@@ -497,7 +498,7 @@ fn inspect_prepared_rejects_malformed_inputs_without_partial_output() {
     assert!(missing.stdout.is_empty());
     assert_eq!(run(&["inspect-prepared"]).status.code(), Some(2));
     std::fs::remove_file(&manifest_path).unwrap();
-    std::fs::remove_dir(directory).unwrap();
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
 }
 
 fn field(text: &str, name: &str) -> f64 {
@@ -561,9 +562,8 @@ fn score_complex_direct_mode_reports_the_fixture_overlap_without_output() {
 
 #[test]
 fn score_complex_direct_mode_scores_a_non_overlapping_ligand() {
-    let directory =
-        std::env::temp_dir().join(format!("ferrumdock-score-test-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let scratch = Scratch::new("ferrumdock-score-test");
+    let directory = &scratch.0;
     let manifest_path = directory.join("one_torsion_ligand.fdmol");
     let pdbqt_path = directory.join("one_torsion_ligand.pdbqt");
     let manifest: String = std::fs::read_to_string(fixture("one_torsion_ligand.fdmol"))
@@ -599,7 +599,7 @@ fn score_complex_direct_mode_scores_a_non_overlapping_ligand() {
     assert!((field(&grid, "intermolecular") - field(&text, "intermolecular")).abs() < 0.1);
     std::fs::remove_file(manifest_path).unwrap();
     std::fs::remove_file(pdbqt_path).unwrap();
-    std::fs::remove_dir(directory).unwrap();
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
 }
 
 #[test]
@@ -708,13 +708,6 @@ fn score_complex_vinardo_changes_the_energy_in_both_modes_and_reports_the_profil
     );
 }
 
-fn scratch(label: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("ferrumdock-wave2-{label}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 fn pdb_atom(serial: usize, name: &str, altloc: char, chain: char, seq: usize, x: f64) -> String {
     format!(
         "ATOM  {serial:>5} {name:<4}{altloc}{:>3} {chain}{seq:>4}    {x:>8.3}{:>8.3}{:>8.3}{:>6.2}{:>6.2}          {:>2}  \n",
@@ -751,13 +744,14 @@ fn sdf_text(atoms: usize) -> String {
 
 #[test]
 fn inspect_input_reports_clean_pdb_sdf_and_pdbqt_inputs() {
-    let dir = scratch("inspect-ok");
+    let scratch = Scratch::new("ferrumdock-wave2-inspect-ok");
+    let dir = &scratch.0;
     let pdb = format!(
         "{}{}TER\nEND\n",
         pdb_atom(1, " CA ", ' ', 'A', 1, 1.0),
         pdb_atom(2, " CB ", ' ', 'A', 1, 2.5)
     );
-    let pdb_path = write(&dir, "clean.pdb", &pdb);
+    let pdb_path = write(dir, "clean.pdb", &pdb);
     let output = run(&["inspect-input", &pdb_path]);
     let text = String::from_utf8_lossy(&output.stdout).to_string();
     assert!(
@@ -784,7 +778,7 @@ fn inspect_input_reports_clean_pdb_sdf_and_pdbqt_inputs() {
     assert!(body.contains("\"status\": \"policy-satisfied\""));
     assert!(body.contains("\"atom_records\": 2"));
 
-    let sdf_path = write(&dir, "lig.sdf", &sdf_text(3));
+    let sdf_path = write(dir, "lig.sdf", &sdf_text(3));
     let output = run(&["inspect-input", &sdf_path, "--format", "sdf"]);
     let text = String::from_utf8_lossy(&output.stdout).to_string();
     assert!(
@@ -801,12 +795,12 @@ fn inspect_input_reports_clean_pdb_sdf_and_pdbqt_inputs() {
     let output = run(&["inspect-input", &pdbqt, "--format", "pdbqt"]);
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("input.atom_records = 12"));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn inspect_input_selects_models_and_chains_explicitly() {
-    let dir = scratch("inspect-select");
+    let scratch = Scratch::new("ferrumdock-wave2-inspect-select");
+    let dir = &scratch.0;
     let mut pdb = String::new();
     for model in 1..=2 {
         pdb.push_str(&format!("MODEL     {model:>4}\n"));
@@ -815,7 +809,7 @@ fn inspect_input_selects_models_and_chains_explicitly() {
         pdb.push_str("ENDMDL\n");
     }
     pdb.push_str("END\n");
-    let path = write(&dir, "multi.pdb", &pdb);
+    let path = write(dir, "multi.pdb", &pdb);
 
     // Several models never select implicitly, in either policy.
     for policy in ["strict", "auto"] {
@@ -851,19 +845,19 @@ fn inspect_input_selects_models_and_chains_explicitly() {
             .code(),
         Some(2)
     );
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn inspect_input_rejects_ambiguous_truncated_and_conflicting_inputs() {
-    let dir = scratch("inspect-bad");
+    let scratch = Scratch::new("ferrumdock-wave2-inspect-bad");
+    let dir = &scratch.0;
     // Alternate locations stay unresolved: strict rejects, auto asks to choose.
     let alt = format!(
         "{}{}END\n",
         pdb_atom(1, " CA ", 'A', 'A', 1, 1.0),
         pdb_atom(2, " CA ", 'B', 'A', 1, 1.4)
     );
-    let alt_path = write(&dir, "alt.pdb", &alt);
+    let alt_path = write(dir, "alt.pdb", &alt);
     for policy in ["strict", "auto"] {
         let output = run(&["inspect-input", &alt_path, "--policy", policy]);
         assert_eq!(output.status.code(), Some(2), "{policy}");
@@ -873,19 +867,19 @@ fn inspect_input_rejects_ambiguous_truncated_and_conflicting_inputs() {
     }
     // Truncated records fail before any report.
     let truncated = pdb_atom(1, " CA ", ' ', 'A', 1, 1.0);
-    let truncated_path = write(&dir, "cut.pdb", &truncated[..40]);
+    let truncated_path = write(dir, "cut.pdb", &truncated[..40]);
     let output = run(&["inspect-input", &truncated_path]);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     let short_sdf = sdf_text(3).replace("M  END\n$$$$\n", "");
     let short_sdf = &short_sdf[..short_sdf.len() - 30];
-    let sdf_path = write(&dir, "cut.sdf", short_sdf);
+    let sdf_path = write(dir, "cut.sdf", short_sdf);
     let output = run(&["inspect-input", &sdf_path]);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     // Conflicting or inapplicable flags, unknown formats, missing files.
-    let good_sdf = write(&dir, "ok.sdf", &sdf_text(3));
-    let good_pdb = write(&dir, "ok.pdb", &pdb_atom(1, " CA ", ' ', 'A', 1, 1.0));
+    let good_sdf = write(dir, "ok.sdf", &sdf_text(3));
+    let good_pdb = write(dir, "ok.pdb", &pdb_atom(1, " CA ", ' ', 'A', 1, 1.0));
     for args in [
         vec!["inspect-input", &good_pdb, "--format", "sdf"],
         vec!["inspect-input", &good_sdf, "--format", "pdb"],
@@ -902,11 +896,11 @@ fn inspect_input_rejects_ambiguous_truncated_and_conflicting_inputs() {
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
     }
-    let unsupported = write(&dir, "x.inchi", "InChI=1S/CH4/h1H4\n");
+    let unsupported = write(dir, "x.inchi", "InChI=1S/CH4/h1H4\n");
     assert_eq!(run(&["inspect-input", &unsupported]).status.code(), Some(2));
-    let compressed = write(&dir, "x.gz", "not decompressed\n");
+    let compressed = write(dir, "x.gz", "not decompressed\n");
     assert_eq!(run(&["inspect-input", &compressed]).status.code(), Some(2));
-    let bad_cif = write(&dir, "x.cif", "data_x\n");
+    let bad_cif = write(dir, "x.cif", "data_x\n");
     assert_eq!(run(&["inspect-input", &bad_cif]).status.code(), Some(2));
     let missing = dir.join("missing.pdb");
     assert_eq!(
@@ -915,14 +909,14 @@ fn inspect_input_rejects_ambiguous_truncated_and_conflicting_inputs() {
             .code(),
         Some(1)
     );
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn inspect_input_rejects_oversized_file_before_reading_it() {
-    let path = std::env::temp_dir().join(format!("fd-oversized-{}.pdb", std::process::id()));
+    let scratch = Scratch::new("fd-oversized");
+    let path = scratch.0.join("fd-oversized.pdb");
     // Sparse file one byte over the 512 MiB gateway limit; never read in full.
-    let file = std::fs::File::create(&path).unwrap();
+    let file = std::fs::File::create_new(&path).unwrap();
     file.set_len(512 * 1024 * 1024 + 1).unwrap();
     drop(file);
     let output = run(&["inspect-input", path.to_str().unwrap()]);
@@ -933,13 +927,14 @@ fn inspect_input_rejects_oversized_file_before_reading_it() {
 
 #[test]
 fn inspect_input_selects_blank_chain_id_explicitly_under_strict_policy() {
-    let dir = scratch("inspect-blank-chain");
+    let scratch = Scratch::new("ferrumdock-wave2-inspect-blank-chain");
+    let dir = &scratch.0;
     let pdb = format!(
         "{}{}END\n",
         pdb_atom(1, " CA ", ' ', ' ', 1, 1.0),
         pdb_atom(2, " CA ", ' ', 'A', 2, 3.0)
     );
-    let path = write(&dir, "blank.pdb", &pdb);
+    let path = write(dir, "blank.pdb", &pdb);
 
     let ambiguous = run(&["inspect-input", &path, "--policy", "strict"]);
     assert_eq!(ambiguous.status.code(), Some(2));
@@ -980,7 +975,6 @@ fn inspect_input_selects_blank_chain_id_explicitly_under_strict_policy() {
         " ,A",
     ]);
     assert!(String::from_utf8_lossy(&both.stdout).contains("policy.chains = Only({' ', 'A'})"));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 const V3000_ETHANOL: &str = "ethanol
@@ -1039,8 +1033,9 @@ fn field_text<'a>(text: &'a str, name: &str) -> &'a str {
 
 #[test]
 fn inspect_input_reads_sdf_v3000_mmcif_and_xyz() {
-    let dir = scratch("inspect-wave-f");
-    let sdf = write(&dir, "eth.sdf", V3000_ETHANOL);
+    let scratch = Scratch::new("ferrumdock-wave2-inspect-wave-f");
+    let dir = &scratch.0;
+    let sdf = write(dir, "eth.sdf", V3000_ETHANOL);
     let output = run(&["inspect-input", &sdf]);
     assert!(
         output.status.success(),
@@ -1065,7 +1060,7 @@ fn inspect_input_reads_sdf_v3000_mmcif_and_xyz() {
     let json = String::from_utf8(run(&["inspect-input", &sdf, "--json"]).stdout).unwrap();
     assert!(json.contains("\"format\": \"sdf-v3000\""), "{json}");
 
-    let cif = write(&dir, "x.cif", MMCIF_MINIMAL);
+    let cif = write(dir, "x.cif", MMCIF_MINIMAL);
     let output = run(&["inspect-input", &cif, "--format", "mmcif", "--model", "1"]);
     assert!(
         output.status.success(),
@@ -1086,7 +1081,7 @@ fn inspect_input_reads_sdf_v3000_mmcif_and_xyz() {
 
     // CIF data-block keywords are case-insensitive.
     let upper = write(
-        &dir,
+        dir,
         "upper.cif",
         &MMCIF_MINIMAL.replacen("data_", "DATA_", 1),
     );
@@ -1105,7 +1100,7 @@ fn inspect_input_reads_sdf_v3000_mmcif_and_xyz() {
         Some(2)
     );
 
-    let xyz = write(&dir, "water.xyz", XYZ_WATER);
+    let xyz = write(dir, "water.xyz", XYZ_WATER);
     let output = run(&["inspect-input", &xyz, "--format", "xyz"]);
     assert!(
         output.status.success(),
@@ -1126,9 +1121,8 @@ fn inspect_input_reads_sdf_v3000_mmcif_and_xyz() {
         run(&["inspect-input", &xyz, "--chains", "A"]).status.code(),
         Some(2)
     );
-    let truncated = write(&dir, "bad.xyz", "3\nwater\nO 0 0 0\n");
+    let truncated = write(dir, "bad.xyz", "3\nwater\nO 0 0 0\n");
     assert_eq!(run(&["inspect-input", &truncated]).status.code(), Some(2));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn pair_field(text: &str, name: &str) -> f64 {
@@ -1322,15 +1316,16 @@ mod external {
 
     #[test]
     fn prepare_input_publishes_pinned_files_in_a_nested_subdirectory_without_leftovers() {
-        let dir = scratch("prepare-pinned");
+        let scratch = Scratch::new("ferrumdock-wave2-prepare-pinned");
+        let dir = &scratch.0;
         let input = write(
-            &dir,
+            dir,
             "lig.xyz",
             "9\nsource\nC 0 0 0\nC 1.5 0 0\nO 2 1 0\nN 2 -1 0\nH 1.6 -2 0\nS 3.8 -1 0\nC 4.4 0.5 0\nCl 6 0.5 0\nH -0.3 1 0\n",
         );
         let fdmol = std::fs::read_to_string(complex("rigid_ligand.fdmol")).unwrap();
         let nested = script(
-            &dir,
+            dir,
             "nested.sh",
             &format!(
                 "mkdir -p \"$2/sub\"\ncp '{}' \"$2/sub/rigid_ligand.pdbqt\"\nsed 's#rigid_ligand.pdbqt#sub/rigid_ligand.pdbqt#' '{}' > \"$2/molecule.fdmol\"\n",
@@ -1376,16 +1371,17 @@ mod external {
 
     #[test]
     fn prepare_input_validates_adapter_output_and_never_fabricates_chemistry() {
-        let dir = scratch("prepare");
+        let scratch = Scratch::new("ferrumdock-wave2-prepare");
+        let dir = &scratch.0;
         // Heavy atoms must equal the fixture's C C O N S C Cl; hydrogens are free.
         let input = write(
-            &dir,
+            dir,
             "lig.xyz",
             "9\nsource\nC 0 0 0\nC 1.5 0 0\nO 2 1 0\nN 2 -1 0\nH 1.6 -2 0\nS 3.8 -1 0\nC 4.4 0.5 0\nCl 6 0.5 0\nH -0.3 1 0\n",
         );
-        let mismatched = write(&dir, "water.xyz", XYZ_WATER);
+        let mismatched = write(dir, "water.xyz", XYZ_WATER);
         let good = script(
-            &dir,
+            dir,
             "good.sh",
             &format!(
                 "cp '{}' \"$2/molecule.fdmol\"\ncp '{}' \"$2/rigid_ligand.pdbqt\"\n",
@@ -1528,17 +1524,13 @@ mod external {
         ];
         assert_eq!(run(&args).status.code(), Some(2));
         assert!(!wrong_role.exists());
-        let failing = script(&dir, "fail.sh", "echo boom >&2\nexit 3\n");
+        let failing = script(dir, "fail.sh", "echo boom >&2\nexit 3\n");
         let failed = dir.join("failed");
         let output = base(&failed, &failing, &[]);
         assert_eq!(output.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&output.stderr).contains("boom"));
         assert!(!failed.exists());
-        let garbage = script(
-            &dir,
-            "garbage.sh",
-            "echo nonsense > \"$2/molecule.fdmol\"\n",
-        );
+        let garbage = script(dir, "garbage.sh", "echo nonsense > \"$2/molecule.fdmol\"\n");
         let invalid = dir.join("invalid");
         assert_eq!(base(&invalid, &garbage, &[]).status.code(), Some(2));
         assert!(!invalid.exists());
@@ -1592,7 +1584,6 @@ mod external {
         ] {
             assert_eq!(run(&args).status.code(), Some(2), "{args:?}");
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -1966,7 +1957,8 @@ fn score_complex_ad4_direct_and_grid_on_3ptb() {
 
 #[test]
 fn score_complex_ad4_rejects_unknown_type_and_unsupported_ad4_search_modes() {
-    let dir = scratch("ad4-unknown-type");
+    let scratch = Scratch::new("ferrumdock-wave2-ad4-unknown-type");
+    let dir = &scratch.0;
     let manifest_path = dir.join("si_ligand.fdmol");
     let pdbqt_path = dir.join("one_torsion_ligand.pdbqt");
     let manifest: String = std::fs::read_to_string(fixture("one_torsion_ligand.fdmol"))
@@ -2074,8 +2066,6 @@ fn score_complex_ad4_rejects_unknown_type_and_unsupported_ad4_search_modes() {
     ]);
     assert_eq!(screen_ad4.status.code(), Some(2));
     assert!(screen_ad4.stdout.is_empty());
-
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -2149,7 +2139,8 @@ fn search_strategy_and_rmsd_metric_help_and_invalid_options() {
 
 #[test]
 fn score_imported_autogrid_channels_from_a_prefix() {
-    let dir = scratch("imported-autogrid");
+    let scratch = Scratch::new("ferrumdock-wave2-imported-autogrid");
+    let dir = &scratch.0;
     let prefix = dir.join("target");
     let ligand = fixture("two_torsion_ligand.fdmol");
     let args = [
@@ -2192,7 +2183,6 @@ fn score_imported_autogrid_channels_from_a_prefix() {
     assert!(!run(&args).status.success());
     std::fs::remove_file(dir.join("target.HD.map")).unwrap();
     assert!(!run(&args).status.success());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(target_os = "linux")]

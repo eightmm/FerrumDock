@@ -9,6 +9,10 @@ use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
+
 fn invoke(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
         .args(args)
@@ -91,10 +95,10 @@ fn encode_table(batch: &RecordBatch) -> Vec<u8> {
 
 #[test]
 fn native_parquet_preserves_geometry_sources_ranks_and_rejects_corruption() {
-    let root = std::env::temp_dir().join(format!("fd-parquet-{}-success", std::process::id()));
-    fs::create_dir(&root).unwrap();
+    let scratch = Scratch::new("fd-parquet-success");
+    let root = &scratch.0;
     let preview = root.join("preview");
-    let run = dock(&root, "20,20,20", &preview);
+    let run = dock(root, "20,20,20", &preview);
     assert!(
         run.status.success(),
         "{}",
@@ -208,7 +212,7 @@ fn native_parquet_preserves_geometry_sources_ranks_and_rejects_corruption() {
         assert!(!export().status.success());
         assert_eq!(fs::read_to_string(&dest).unwrap(), exported);
     }
-    assert_eq!(dock(&root, "20,20,20", &preview).status.code(), Some(2));
+    assert_eq!(dock(root, "20,20,20", &preview).status.code(), Some(2));
 
     // The retired preview-2 version fails closed in the manifest and in table metadata.
     let retired = "fd-single-dock-parquet-preview-2";
@@ -270,20 +274,19 @@ fn native_parquet_preserves_geometry_sources_ranks_and_rejects_corruption() {
     let result = inspect();
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("SHA-256 mismatch"));
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn parquet_failure_reports_published_native_manifest() {
-    let root = std::env::temp_dir().join(format!("fd-parquet-{}-failure", std::process::id()));
-    fs::create_dir(&root).unwrap();
+    let scratch = Scratch::new("fd-parquet-failure");
+    let root = &scratch.0;
     // A dangling parent passes the new-destination check but cannot host staging.
     let parent = root.join("dataset-parent");
     std::os::unix::fs::symlink(root.join("missing"), &parent).unwrap();
     let failure = fs::create_dir_all(&parent).unwrap_err();
     let preview = parent.join("preview");
-    let run = dock(&root, "20,20,20", &preview);
+    let run = dock(root, "20,20,20", &preview);
     let stderr = String::from_utf8_lossy(&run.stderr);
 
     let native = root.join("legacy");
@@ -296,7 +299,6 @@ fn parquet_failure_reports_published_native_manifest() {
         assert!(native.join(artifact).is_file());
     }
     assert!(!preview.exists());
-    fs::remove_dir_all(&root).unwrap();
 
     assert!(
         stderr.contains(&format!(
@@ -316,10 +318,10 @@ fn parquet_failure_reports_published_native_manifest() {
 
 #[test]
 fn no_pose_task_has_schema_correct_empty_pose_file() {
-    let root = std::env::temp_dir().join(format!("fd-parquet-{}-empty", std::process::id()));
-    fs::create_dir(&root).unwrap();
+    let scratch = Scratch::new("fd-parquet-empty");
+    let root = &scratch.0;
     let preview = root.join("preview");
-    let run = dock(&root, "0.5,0.5,0.5", &preview);
+    let run = dock(root, "0.5,0.5,0.5", &preview);
     assert_eq!(
         run.status.code(),
         Some(1),
@@ -336,5 +338,4 @@ fn no_pose_task_has_schema_correct_empty_pose_file() {
     let poses = open(&preview.join("chunks/000000/poses.parquet"));
     assert!(poses.schema().index_of("coordinates_xyz").is_ok());
     assert_eq!(poses.metadata().file_metadata().num_rows(), 0);
-    fs::remove_dir_all(root).unwrap();
 }
