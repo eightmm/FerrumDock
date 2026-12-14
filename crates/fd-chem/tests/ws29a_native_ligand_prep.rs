@@ -2727,7 +2727,42 @@ fn observed_phosphorus_parity_is_additive_and_maps_prepared_atoms() {
                     || (b.atom_b, b.atom_a) == (center.prepared_center, prepared)
             }));
         }
+        // The separate receipt survives both borrowed and owned conversions.
+        assert_phosphorus_receipt(
+            admitted,
+            STEREO_POLICY_OBSERVED_PHOSPHORUS,
+            NativeStereoPolicy::Strict,
+            1,
+        );
     }
+}
+
+/// Exact phosphorus receipt on the borrowed and the consumed preparation, with
+/// the independent carbon axis unchanged on both.
+fn assert_phosphorus_receipt(
+    admitted: NativePhosphorusPreparation,
+    identifier: &str,
+    carbon: NativeStereoPolicy,
+    centers: usize,
+) {
+    assert_eq!(admitted.policy_identifier(), identifier);
+    let receipt = admitted.observed_phosphorus_centers().to_vec();
+    assert_eq!(receipt.len(), centers);
+    let carbon_provenance = admitted.preparation().stereo_provenance().clone();
+    assert_eq!(carbon_provenance.policy, carbon);
+    assert_eq!(carbon_provenance.policy_identifier, carbon.identifier());
+    let borrowed = admitted.preparation();
+    assert_eq!(borrowed.phosphorus_policy_identifier(), Some(identifier));
+    assert_eq!(borrowed.observed_phosphorus_centers(), Some(&receipt[..]));
+    let owned = admitted.into_preparation();
+    assert_eq!(owned.phosphorus_policy_identifier(), Some(identifier));
+    assert_eq!(owned.observed_phosphorus_centers(), Some(&receipt[..]));
+    assert_eq!(owned.stereo_provenance(), &carbon_provenance);
+}
+
+fn assert_no_phosphorus_receipt(prep: &NativeLigandPreparation) {
+    assert_eq!(prep.phosphorus_policy_identifier(), None);
+    assert_eq!(prep.observed_phosphorus_centers(), None);
 }
 
 #[test]
@@ -2775,6 +2810,17 @@ fn observed_phosphorus_option_composes_with_carbon_and_keeps_ordinary_phosphorus
         composed.preparation().stereo_provenance().policy_identifier,
         STEREO_POLICY_OBSERVED_CARBON
     );
+    // Composition leaves the phosphorus receipt itself unchanged.
+    assert_eq!(
+        composed.observed_phosphorus_centers(),
+        p_ok(&text).unwrap().observed_phosphorus_centers()
+    );
+    assert_phosphorus_receipt(
+        composed,
+        STEREO_POLICY_OBSERVED_CARBON_AND_PHOSPHORUS,
+        NativeStereoPolicy::ObservedV2000CarbonParity3d,
+        1,
+    );
     // The phosphorus option does not relax carbon; the carbon policy still does.
     let (atoms, bonds) = tetrahedron();
     let flag_clear = v2000(&atoms, &bonds, false);
@@ -2787,6 +2833,31 @@ fn observed_phosphorus_option_composes_with_carbon_and_keeps_ordinary_phosphorus
         NativeStereoPolicy::ObservedV2000CarbonParity3d,
     )
     .is_ok());
+    // Composed opt-in with zero phosphorus centers still records the option;
+    // the carbon-only entry point records none.
+    let composed_zero = p_prepare(
+        &flag_clear,
+        SdfVersion::V2000,
+        NativeProfile::Vina,
+        HydrogenAddition::ExplicitOnly,
+        NativeStereoPolicy::ObservedV2000CarbonParity3d,
+    )
+    .unwrap();
+    assert_phosphorus_receipt(
+        composed_zero,
+        STEREO_POLICY_OBSERVED_CARBON_AND_PHOSPHORUS,
+        NativeStereoPolicy::ObservedV2000CarbonParity3d,
+        0,
+    );
+    assert_no_phosphorus_receipt(
+        &prepare_sdf_ligand_with_stereo_policy(
+            flag_clear.as_bytes(),
+            SdfVersion::V2000,
+            options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+            NativeStereoPolicy::ObservedV2000CarbonParity3d,
+        )
+        .unwrap(),
+    );
     // A nonstereogenic phosphate still prepares identically with no receipt.
     let (atoms, bonds) = methyl_phosphate();
     let ordinary = v3000(&atoms, &bonds, false);
@@ -2803,6 +2874,14 @@ fn observed_phosphorus_option_composes_with_carbon_and_keeps_ordinary_phosphorus
     assert_eq!(
         format!("{:?}", via_option.preparation().prepared().atoms()),
         format!("{:?}", legacy.prepared().atoms())
+    );
+    // Zero admitted centers under the option is a receipt; legacy has none.
+    assert_no_phosphorus_receipt(&legacy);
+    assert_phosphorus_receipt(
+        via_option,
+        STEREO_POLICY_OBSERVED_PHOSPHORUS,
+        NativeStereoPolicy::Strict,
+        0,
     );
 }
 

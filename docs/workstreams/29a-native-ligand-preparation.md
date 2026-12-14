@@ -351,6 +351,16 @@ admission, geometry and stereo path and returns a `NativePhosphorusPreparation`
 `native-stereo-v2000-observed-carbon-and-neutral-oxo-pv-parity-3d-v1` when the
 carbon policy is also set).
 
+The identifier and full receipt are stored once, on the wrapped
+`NativeLigandPreparation`, so they survive `preparation()` and
+`into_preparation()`: its `phosphorus_policy_identifier()` and
+`observed_phosphorus_centers()` return `None` for every ordinary entry point
+(option absent) and `Some` once the option is requested, with `Some(&[])` when
+no center was admitted (option present, zero centers). The two axes are
+independent fields: `stereo_provenance()` records only the carbon policy
+(`Strict` or the observed-carbon option) and its observed carbon centers, and
+never carries the phosphorus identifier.
+
 Scope (everything else keeps the historical "stereogenic phosphorus center is
 unsupported" or parity error): V2000 3D only, Vina/Vinardo,
 `HydrogenAddition::ExplicitOnly`, chiral flag clear; an exact neutral
