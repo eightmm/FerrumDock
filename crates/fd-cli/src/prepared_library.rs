@@ -1542,19 +1542,7 @@ mod tests {
     use fd_core::{Pose, Vec3};
     use fd_scoring::{SearchBox, VinaPairScorer};
 
-    struct Tmp(PathBuf);
-    impl Tmp {
-        fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("fd-pl-{}", random_id().unwrap()));
-            fs::create_dir(&dir).unwrap();
-            Self(dir)
-        }
-    }
-    impl Drop for Tmp {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::scratch::Scratch;
 
     fn bits(m: &fd_chem::PreparedMolecule<fd_chem::native_ligand::NativeAtom>) -> Vec<u64> {
         m.atoms
@@ -1568,7 +1556,7 @@ mod tests {
 
     #[test]
     fn reopened_member_is_bit_identical_and_scores_identically() {
-        let tmp = Tmp::new();
+        let tmp = Scratch::new("fd-pl");
         let smi = tmp.0.join("in.smi");
         let rows = ["N[C@@H](C)C(=O)O\tala", "CCOC(=O)c1ccccc1", "F/C=C/Cl"];
         fs::write(&smi, rows.join("\r\n")).unwrap();
@@ -1697,7 +1685,7 @@ mod tests {
 
     #[test]
     fn rehashed_malformed_snapshots_are_controlled_errors() {
-        let tmp = Tmp::new();
+        let tmp = Scratch::new("fd-pl");
         let smi = tmp.0.join("in.smi");
         fs::write(&smi, "CCO\n").unwrap();
         let opts = BuildOptions {
@@ -1858,7 +1846,7 @@ mod tests {
 
     #[test]
     fn rehashed_framing_and_trailing_records_are_controlled_errors() {
-        let tmp = Tmp::new();
+        let tmp = Scratch::new("fd-pl");
         let smi = tmp.0.join("in.smi");
         fs::write(&smi, "\nCCO\n").unwrap();
         let opts = BuildOptions {
@@ -1897,7 +1885,7 @@ mod tests {
 
     #[test]
     fn retry_attempt_member_is_accepted_and_label_is_validated() {
-        let tmp = Tmp::new();
+        let tmp = Scratch::new("fd-pl");
         let smi = tmp.0.join("in.smi");
         fs::write(&smi, "C1CCCCCCC1\n").unwrap();
         let out = tmp.0.join("lib");
@@ -1964,7 +1952,7 @@ mod tests {
     fn rehashed_negative_zero_in_a_recomputed_field_is_not_canonical() {
         // `-0.0 == +0.0` passes every semantic comparison, so only the
         // re-encoding of the reconstructed member can reject the stored sign.
-        let tmp = Tmp::new();
+        let tmp = Scratch::new("fd-pl");
         let opts = BuildOptions {
             seed: 0,
             rows_per_shard: 4,
@@ -2011,7 +1999,7 @@ mod tests {
 
     #[test]
     fn undersized_shard_demotes_with_identity_or_aborts_unpublished() {
-        let tmp = Tmp::new();
+        let tmp = Scratch::new("fd-pl");
         let cap = MIN_SHARD_BYTES as usize;
         assert_eq!(SHARD_HEADER + ENTRY_FRAME, 20, "HELP states this overhead");
         let wide = BuildOptions {
@@ -2084,7 +2072,7 @@ mod tests {
         assert!(derive_input_limits(u64::MAX, 2).is_err());
         assert!(derive_input_limits(1, 0).is_err());
         // Scaled checked boundary: two shards of two rows hold exactly four rows.
-        let tmp = Tmp::new();
+        let tmp = Scratch::new("fd-pl");
         let opts = BuildOptions {
             seed: 0,
             rows_per_shard: 2,
@@ -2113,7 +2101,7 @@ mod tests {
 
     #[test]
     fn row_walk_is_ordered_across_shards_and_stops_at_a_late_shard_error() {
-        let tmp = Tmp::new();
+        let tmp = Scratch::new("fd-pl");
         let smi = tmp.0.join("in.smi");
         fs::write(&smi, "CCO\n\nCCN\n\nCCC\n").unwrap();
         let out = tmp.0.join("lib");
@@ -2227,7 +2215,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn root_and_shard_path_terms_are_not_followed() {
-        let tmp = Tmp::new();
+        let tmp = Scratch::new("fd-pl");
         let smi = tmp.0.join("in.smi");
         fs::write(&smi, "CCO\n").unwrap();
         let out = tmp.0.join("lib");

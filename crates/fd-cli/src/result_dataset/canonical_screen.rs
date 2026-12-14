@@ -2666,7 +2666,7 @@ mod tests {
     fn real_sealed_task(
         poses: usize,
         prior: &[Option<u64>],
-    ) -> (Scratch, Expected<'static>, (InputSize, InputSize)) {
+    ) -> (Scratch, Expected<'static>, (InputSize, InputSize), Chunk) {
         use super::canonical_dock::tests::{load_fixture_pair, run_record};
         let kind = if poses > 0 { "" } else { "no_valid_pose" };
         let scratch = Scratch::new(&format!("fd-canon-screen-real-readback-{poses}"));
@@ -2709,8 +2709,8 @@ mod tests {
         e.modes_written = poses;
         e.attempts = prior.iter().copied().chain([Some(107)]).collect();
         assert_eq!(sealed_sizes, sizes);
-        read_task(&scratch.0, "run", &e, Some(sealed_sizes)).unwrap();
-        (scratch, e, sizes)
+        let adopted = read_task(&scratch.0, "run", &e, Some(sealed_sizes)).unwrap();
+        (scratch, e, sizes, adopted.chunk)
     }
 
     fn read_sealed(dir: &Path) -> Chunk {
@@ -2775,9 +2775,9 @@ mod tests {
     #[test]
     fn sealed_real_fixture_rejects_nonbonded_axis_and_same_count_wrong_component() {
         for poses in [2, 0] {
-            let (original, e, sizes) = real_sealed_task(poses, &[]);
+            let (_original, e, sizes, honest) = real_sealed_task(poses, &[]);
             for wrong_axis in [true, false] {
-                let mut forged = read_sealed(&original.0);
+                let mut forged = honest.clone();
                 let ligand = forged
                     .molecules
                     .iter_mut()
@@ -2841,8 +2841,7 @@ mod tests {
         .unwrap();
         let prior = [Some(5), None, Some(0)];
         for poses in [2, 0] {
-            let (original, e, sizes) = real_sealed_task(poses, &prior);
-            let honest = read_sealed(&original.0);
+            let (_original, e, sizes, honest) = real_sealed_task(poses, &prior);
             let task = &honest.tasks[0].record;
             let observed =
                 canonical_dock::execution_identity("cpu", None, "pcg64-host-v1").unwrap();
@@ -2859,7 +2858,7 @@ mod tests {
             for (index, spent) in prior.iter().enumerate() {
                 assert!(task.attempts[index].execution_identity_id.is_none());
                 assert_eq!(&task.attempts[index].spent_evaluations, spent);
-                let mut forged = read_sealed(&original.0);
+                let mut forged = honest.clone();
                 forged.tasks[0].record.attempts[index].execution_identity_id = Some(fake.clone());
                 assert_sealed_rejection(
                     &forged,
@@ -2870,7 +2869,7 @@ mod tests {
             }
             // Even a matching task/final pair must be the writer's identity.
             for (task_fake, final_fake) in [(true, false), (false, true), (true, true)] {
-                let mut forged = read_sealed(&original.0);
+                let mut forged = honest.clone();
                 let record = &mut forged.tasks[0].record;
                 if task_fake {
                     record.execution_identity_id = Some(fake.clone());
@@ -2894,19 +2893,13 @@ mod tests {
     #[test]
     fn real_fixture_captured_tasks_seal_read_back_and_reject_forged_catalogs() {
         for poses in [2, 0] {
-            let (scratch, e, sizes) = real_sealed_task(poses, &[]);
-            let adopted = read_task(&scratch.0, "run", &e, Some(sizes.clone())).unwrap();
-            let chunk = adopted.chunk;
+            let (_scratch, e, sizes, chunk) = real_sealed_task(poses, &[]);
             assert_eq!(chunk.poses.len(), poses);
             for row in &chunk.molecules {
                 // The real prepared lane records the full catalog.
                 assert_eq!(row.identity.bond_source, "authoritative-graph");
             }
             check_sizes(&chunk, &sizes, &e).unwrap();
-            let reload = || {
-                canonical::read(reader::open(&scratch.0.join(TASK_DATASET_DIR)).unwrap()).unwrap()
-            };
-
             type Forge = (&'static str, fn(&mut MoleculeRow));
             let forges: [Forge; 4] = [
                 ("bonds erased", |m| m.identity.bonds = None),
@@ -2920,7 +2913,7 @@ mod tests {
             ];
             for (name, forge) in forges {
                 for role in ["receptor", "ligand"] {
-                    let mut forged = reload();
+                    let mut forged = chunk.clone();
                     let row = forged
                         .molecules
                         .iter_mut()
@@ -2934,7 +2927,7 @@ mod tests {
                 }
             }
             // A torsion of the real ligand losing its moving subtree is caught.
-            let mut forged = reload();
+            let mut forged = chunk.clone();
             let ligand = forged
                 .molecules
                 .iter_mut()
@@ -2954,7 +2947,7 @@ mod tests {
 
     #[test]
     fn read_task_binds_error_code_and_zero_modes_on_non_completed_terminals() {
-        let (nvp_dir, mut nvp_exp, nvp_sizes) = real_sealed_task(0, &[]);
+        let (nvp_dir, mut nvp_exp, nvp_sizes, _) = real_sealed_task(0, &[]);
         nvp_exp.modes_written = 1;
         assert!(read_task(&nvp_dir.0, "run", &nvp_exp, Some(nvp_sizes)).is_err());
 

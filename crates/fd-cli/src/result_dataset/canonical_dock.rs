@@ -715,41 +715,7 @@ pub(super) fn write_multiseed(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-
-    /// Removes only the directory this invocation created, also on panic.
-    struct OwnedScratch(std::path::PathBuf);
-
-    impl OwnedScratch {
-        fn new(tag: &str) -> Self {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            for _ in 0..64 {
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos();
-                let root = std::env::temp_dir().join(format!(
-                    "fd-canon-{tag}-{}-{nanos}-{}",
-                    std::process::id(),
-                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                ));
-                let mut builder = fs::DirBuilder::new();
-                #[cfg(unix)]
-                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-                match builder.create(&root) {
-                    Ok(()) => return Self(root),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(e) => panic!("cannot create scratch directory: {e}"),
-                }
-            }
-            panic!("no unused scratch directory name");
-        }
-    }
-
-    impl Drop for OwnedScratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::scratch::Scratch;
 
     fn inputs() -> RequestInputs {
         RequestInputs {
@@ -814,7 +780,7 @@ pub(super) mod tests {
 
     #[test]
     fn all_failed_seeds_publish_one_terminal_task_each_without_poses() {
-        let scratch = OwnedScratch::new("multi-fail");
+        let scratch = Scratch::new("fd-canon-multi-fail");
         let root = &scratch.0;
         let terminals = [failed(9, Some(0)), failed(2, None), failed(5, Some(7))];
         let first = publish(&root.join("a"), &terminals);
@@ -1002,7 +968,7 @@ pub(super) mod tests {
     #[test]
     fn mixed_completed_empty_and_failed_seeds_keep_order_ranks_and_one_identity_path() {
         let atoms = ligand_atoms();
-        let scratch = OwnedScratch::new("multi-mixed");
+        let scratch = Scratch::new("fd-canon-multi-mixed");
         let root = &scratch.0;
         let mixed = [
             SeedTerminal::Run(Box::new(run_record(7, atoms, 2))),

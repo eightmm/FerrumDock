@@ -4717,10 +4717,12 @@ mod tests {
         assert!(report.contains(r#""verified_tasks_reused": 1"#));
     }
 
-    /// Cells of every canonical row, ignoring the columns derived from the
-    /// run id, so two runs of one request compare equal.
+    /// Cells of every canonical row by table, ignoring the columns derived
+    /// from the run id, and the attempt history and work that legitimately
+    /// differ for a task whose earlier attempt was interrupted, so two runs of
+    /// one request compare equal.
     #[cfg(target_os = "linux")]
-    fn canonical_projection(dataset: &Path) -> Vec<String> {
+    fn canonical_projection(dataset: &Path) -> Vec<(&'static str, Vec<String>)> {
         use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         use arrow_array::Array;
         let mut rows = Vec::new();
@@ -4742,14 +4744,20 @@ mod tests {
                         .filter(|(field, _)| {
                             !matches!(
                                 field.name().as_str(),
-                                "run_id" | "pose_id" | "parent_pose_id" | "evaluations"
+                                "run_id"
+                                    | "pose_id"
+                                    | "parent_pose_id"
+                                    | "evaluations"
+                                    | "work_evaluations"
+                                    | "attempts"
+                                    | "attempt_id"
                             )
                         })
                         .map(|(field, column)| {
                             format!("{}={:?}", field.name(), column.slice(row, 1))
                         })
                         .collect();
-                    rows.push(format!("{table}:{}", cells.join("|")));
+                    rows.push((table, cells));
                 }
             }
         }
@@ -4790,41 +4798,52 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn seeded_3ptb_entry(fixture: &str, id: &str, seed: u32) -> String {
+        format!(
+            r#"{{"task_id":"{id}","seed":{seed},"receptor":"{fixture}/receptor.fdmol","ligand":"{fixture}/ligand.fdmol","box_json":"{fixture}/box.json"}}"#
+        )
+    }
+
+    #[cfg(target_os = "linux")]
     fn canonical_resume_args(dir: &Path, name: &str) -> Vec<String> {
-        let fixture = format!(
-            "{}/../../fixtures/pdb_complexes/3ptb",
-            env!("CARGO_MANIFEST_DIR")
-        );
         let manifest = dir.join("request.json");
         if !manifest.exists() {
+            let fixture = format!(
+                "{}/../../fixtures/pdb_complexes/3ptb",
+                env!("CARGO_MANIFEST_DIR")
+            );
             let tiny = format!(
                 r#"{{"task_id":"tiny","receptor":"{fixture}/receptor.fdmol","ligand":"{fixture}/ligand.fdmol","box":{{"center":[-1.8555,14.366,16.748],"size":[0.5,0.5,0.5]}}}}"#
             );
             let missing = format!(
                 r#"{{"task_id":"missing","receptor":"{fixture}/absent.fdmol","ligand":"{fixture}/ligand.fdmol","box_json":"{fixture}/box.json"}}"#
             );
-            let good = |id: &str, seed: u32| {
-                format!(
-                    r#"{{"task_id":"{id}","seed":{seed},"receptor":"{fixture}/receptor.fdmol","ligand":"{fixture}/ligand.fdmol","box_json":"{fixture}/box.json"}}"#
-                )
-            };
             fs::write(
                 &manifest,
                 format!(
                     "[{},{tiny},{missing},{}]",
-                    good("good-1", 3),
-                    good("good-2", 9)
+                    seeded_3ptb_entry(&fixture, "good-1", 3),
+                    seeded_3ptb_entry(&fixture, "good-2", 9)
                 ),
             )
             .unwrap();
         }
+        canonical_cli_args(
+            &manifest,
+            &dir.join(format!("{name}-out")),
+            &dir.join(format!("{name}-ds")),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn canonical_cli_args(manifest: &Path, out: &Path, dataset: &Path) -> Vec<String> {
         [
             "--manifest",
             manifest.to_str().unwrap(),
             "--out-dir",
-            dir.join(format!("{name}-out")).to_str().unwrap(),
+            out.to_str().unwrap(),
             "--parquet-dir",
-            dir.join(format!("{name}-ds")).to_str().unwrap(),
+            dataset.to_str().unwrap(),
             "--result-schema",
             "v1",
             "--refine-direct",
@@ -4896,10 +4915,10 @@ mod tests {
             "{context}: batch_summary.tsv"
         );
 
+        let object = |json: Json| journal::Object::from_json(json).unwrap();
+        let child = |parent: &journal::Object, key| object(parent.get(key).unwrap().clone());
         let batch_raw = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
-        let batch_obj = journal::Object::from_json(parse_json(&batch_raw).unwrap()).unwrap();
-        let accounting =
-            journal::Object::from_json(batch_obj.get("accounting").unwrap().clone()).unwrap();
+        let accounting = child(&object(parse_json(&batch_raw).unwrap()), "accounting");
         let manifest_total = accounting.usize("tasks_total").unwrap();
         let manifest_completed = accounting.usize("completed").unwrap();
         let manifest_failed = accounting.usize("failed").unwrap();
@@ -4920,14 +4939,12 @@ mod tests {
         let mut committed_total = 0usize;
         let mut finalized_failed = None;
         for line in ledger.lines() {
-            let obj = journal::Object::from_json(parse_json(line).unwrap()).unwrap();
-            let event = journal::Object::from_json(obj.get("event").unwrap().clone()).unwrap();
+            let event = child(&object(parse_json(line).unwrap()), "event");
             match event.string("kind").unwrap() {
                 "sealed" => {
                     let ord = event.usize("ordinal").unwrap();
                     let att = event.usize("attempt").unwrap();
-                    let rec =
-                        journal::Object::from_json(event.get("record").unwrap().clone()).unwrap();
+                    let rec = child(&event, "record");
                     sealed_not_completed
                         .insert((ord, att), rec.string("status").unwrap() != "completed");
                 }
@@ -5094,22 +5111,8 @@ mod tests {
             }
             let actual = canonical_projection(&dataset);
             assert_eq!(actual.len(), expected.len(), "{point}");
-            // Attempt history and work legitimately differ for a task whose
-            // earlier attempt was interrupted; they are checked below.
-            let history = |cell: &&str| {
-                !["work_evaluations=", "attempts=", "attempt_id="]
-                    .iter()
-                    .any(|name| cell.starts_with(name))
-            };
-            for (left, right) in actual.iter().zip(&expected) {
-                for (a, b) in left
-                    .split('|')
-                    .filter(history)
-                    .zip(right.split('|').filter(history))
-                {
-                    assert_eq!(a, b, "{point}");
-                }
-            }
+            // Attempt history and work are checked below.
+            assert_eq!(actual, expected, "{point}");
             let mut interrupted = 0;
             for (got, want) in resumed.iter().zip(&baseline) {
                 assert_eq!((&got.task_id, &got.status), (&want.task_id, &want.status));
@@ -5264,43 +5267,16 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         );
         let manifest_path = dir.join("two.json");
-        let entry = |id: &str, seed: u32| {
-            format!(
-                r#"{{"task_id":"{id}","seed":{seed},"receptor":"{fixture}/receptor.fdmol","ligand":"{fixture}/ligand.fdmol","box_json":"{fixture}/box.json"}}"#
-            )
-        };
-        let manifest_text = format!("[{},{}]", entry("t0", 3), entry("t1", 9));
+        let manifest_text = format!(
+            "[{},{}]",
+            seeded_3ptb_entry(&fixture, "t0", 3),
+            seeded_3ptb_entry(&fixture, "t1", 9)
+        );
         fs::write(&manifest_path, &manifest_text).unwrap();
 
         let out_dir = dir.join("out");
         let dataset = dir.join("ds");
-        let cli_args = [
-            "--manifest",
-            manifest_path.to_str().unwrap(),
-            "--out-dir",
-            out_dir.to_str().unwrap(),
-            "--parquet-dir",
-            dataset.to_str().unwrap(),
-            "--result-schema",
-            "v1",
-            "--refine-direct",
-            "rescore",
-            "--resume",
-            "--exhaustiveness",
-            "2",
-            "--mc-steps",
-            "2",
-            "--local-evals",
-            "48",
-            "--num-modes",
-            "2",
-            "--spacing",
-            "1",
-            "--cpu-threads",
-            "1",
-        ]
-        .map(str::to_owned)
-        .to_vec();
+        let cli_args = canonical_cli_args(&manifest_path, &out_dir, &dataset);
 
         {
             let mut cfg = parse_args(&cli_args).unwrap();
@@ -6203,25 +6179,27 @@ mod tests {
         assert_eq!(fs::read(root.join("tasks/unrelated")).unwrap(), b"keep");
     }
 
-    #[test]
-    fn auto_packing_dispatch_uses_real_batch_mapping_budget_and_shape() {
-        let base = [
-            "--manifest",
-            "m",
-            "--out-dir",
-            "o",
-            "--backend",
-            "cuda",
-            "--exhaustiveness",
-            "72",
-        ]
-        .map(str::to_owned);
-        let cfg = parse_args(&base).unwrap();
+    const PACKING_ARGS: [&str; 8] = [
+        "--manifest",
+        "m",
+        "--out-dir",
+        "o",
+        "--backend",
+        "cuda",
+        "--exhaustiveness",
+        "72",
+    ];
+
+    /// The `u64` is the summed device bytes the prepared specs reserve.
+    fn packing_attempts(
+        cfg: &ScreenArgs,
+        names: &[&str],
+    ) -> (BTreeMap<usize, Live>, Vec<TaskAttempt>, u64) {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
-        let rows = ["rigid", "one_torsion", "rigid"].iter().enumerate().map(|(i, name)| {
+        let rows = names.iter().enumerate().map(|(i, name)| {
             format!(r#"{{"task_id":"t{i}","seed":{i},"ligand":"{name}_ligand.fdmol","receptor":"mini_receptor.fdmol","box":{{"center":[0,0,0],"size":[24,24,24]}}}}"#)
         }).collect::<Vec<_>>().join(",");
-        let tasks = parse_manifest(&format!("[{rows}]"), &fixtures, &cfg).unwrap();
+        let tasks = parse_manifest(&format!("[{rows}]"), &fixtures, cfg).unwrap();
         let mut live = BTreeMap::new();
         let mut attempts = Vec::new();
         let mut reserved = 0;
@@ -6246,6 +6224,15 @@ mod tests {
                 budget: spec.budget,
             });
         }
+        (live, attempts, reserved)
+    }
+
+    #[test]
+    fn auto_packing_dispatch_uses_real_batch_mapping_budget_and_shape() {
+        let base = PACKING_ARGS.map(str::to_owned);
+        let cfg = parse_args(&base).unwrap();
+        let (mut live, attempts, reserved) =
+            packing_attempts(&cfg, &["rigid", "one_torsion", "rigid"]);
         let group = |cfg: &ScreenArgs, attempts: &[TaskAttempt], budget| {
             cuda_batch_groups(
                 cfg,
@@ -6298,48 +6285,7 @@ mod tests {
 
     #[test]
     fn auto_packing_keeps_one_mixed_subset_only_when_it_reduces_launches() {
-        let base = [
-            "--manifest",
-            "m",
-            "--out-dir",
-            "o",
-            "--backend",
-            "cuda",
-            "--exhaustiveness",
-            "72",
-        ]
-        .map(str::to_owned);
-        let cfg = parse_args(&base).unwrap();
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
-        let build = |names: &[&str]| {
-            let rows = names.iter().enumerate().map(|(i, name)| {
-                format!(r#"{{"task_id":"t{i}","seed":{i},"ligand":"{name}_ligand.fdmol","receptor":"mini_receptor.fdmol","box":{{"center":[0,0,0],"size":[24,24,24]}}}}"#)
-            }).collect::<Vec<_>>().join(",");
-            let tasks = parse_manifest(&format!("[{rows}]"), &fixtures, &cfg).unwrap();
-            let mut live = BTreeMap::new();
-            let mut attempts = Vec::new();
-            for (index, task) in tasks.iter().enumerate() {
-                let (prepared, key, grid_bytes, spec) = prepare_one(index, task, false).0.unwrap();
-                live.insert(
-                    index,
-                    Live {
-                        ligand_atoms: prepared.ligand_atom_count(),
-                        torsions: prepared.torsion_count(),
-                        ligand_bucket: String::new(),
-                        prepared,
-                        key,
-                        grid_bytes,
-                    },
-                );
-                attempts.push(TaskAttempt {
-                    id: spec.id,
-                    attempt: fd_optim::streaming::AttemptId(0),
-                    rng_key: index as u64,
-                    budget: spec.budget,
-                });
-            }
-            (live, attempts)
-        };
+        let cfg = parse_args(&PACKING_ARGS.map(str::to_owned)).unwrap();
         let profile = DeviceLaunchProfile::default();
         let plan = |live: &BTreeMap<usize, Live>, attempts: &[TaskAttempt], reserved| {
             let groups = cuda_batch_groups(&cfg, attempts, live, Some(profile), reserved);
@@ -6360,7 +6306,8 @@ mod tests {
         };
 
         // Mixed: the middle task is ineligible (warp mapping), the rest pack.
-        let (mut live, attempts) = build(&["rigid", "one_torsion", "two_torsion"]);
+        let (mut live, attempts, _) =
+            packing_attempts(&cfg, &["rigid", "one_torsion", "two_torsion"]);
         live.get_mut(&1).unwrap().prepared.cfg.exhaustiveness = 1;
         let eligible = bytes(&live, 0) + bytes(&live, 2);
         assert_eq!(
@@ -6379,7 +6326,7 @@ mod tests {
             [(false, vec![0]), (false, vec![1]), (false, vec![2])]
         );
         // Tail: input order wins and an oversize third task is skipped.
-        let (live, attempts) = build(&["rigid", "one_torsion", "two_torsion"]);
+        let (live, attempts, _) = packing_attempts(&cfg, &["rigid", "one_torsion", "two_torsion"]);
         let two = bytes(&live, 0) + bytes(&live, 1);
         assert_eq!(
             plan(&live, &attempts, two),
@@ -6389,7 +6336,7 @@ mod tests {
         let all = two + bytes(&live, 2);
         assert_eq!(plan(&live, &attempts, all), [(true, vec![0, 1, 2])]);
         // No launch reduction (two groups, subset leaves one): legacy groups.
-        let (mut live, attempts) = build(&["rigid", "rigid", "one_torsion"]);
+        let (mut live, attempts, _) = packing_attempts(&cfg, &["rigid", "rigid", "one_torsion"]);
         live.get_mut(&2).unwrap().prepared.cfg.exhaustiveness = 1;
         assert_eq!(
             plan(&live, &attempts, bytes(&live, 0) * 2),
