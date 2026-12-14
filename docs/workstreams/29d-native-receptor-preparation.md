@@ -199,7 +199,7 @@ differs from the solvent box. Strict `prepare_pdb_receptor` still rejects every
 `prepare_pdb_receptor_retaining_solvent(bytes, options)` keeps every complete,
 neutral, unlinked standard `EDO`/`GOL` `HETATM` group as fixed receptor atoms
 at any position, including inside the pocket, with the original heavy-atom
-coordinates. It is a separate library entry point (no CLI, no
+coordinates. It is a separate library entry point (CLI: see the CLI section below; no
 `NativeReceptorOptions` field); strict `prepare_pdb_receptor` and the omission
 API (D07, experimental, API-only, not a qualified public path) are unchanged.
 `vina`/`vinardo` and ordinary PDB only: AD4, FerrumScore, mmCIF, the typed lane
@@ -284,27 +284,16 @@ rejects them; the typed lane, ordinary default, AD4/FerrumScore, mmCIF and
   explicit fixture (polar H carry no pair term, so energy cannot show the
   observed torsion; coordinates do), and the rejection grades above.
   Unmeasured: PB2 dataset recovery (deeper geometry/linkage stages can still
-  reject), CLI/combined path, GPU.
-
-## CLI opt-in: retain complete neutral EDO/GOL
-
-`prepare-receptor-native` and `prepare-complex-native` accept
-`--retain-edo-gol`, calling `prepare_pdb_receptor_retaining_solvent`
-(PDB only, vina/vinardo only, incompatible with `--drop-hetero`; it composes
-with `--allow-fixed-*`, `--disulfides` and `--omit-incomplete-outside-box`).
-Omission of solvent is not exposed. The requested policy is appended to the
-cache option text (`retain-solvent=edo-gol-ccd-v1`) even when the input has no
-group, and `preparation.json` gains `retained_solvent_policy`,
-`retained_solvent_group_count` and `retained_solvent_groups` (model, chain,
-residue, atom names, source serials/lines and output serials). Without the
-switch the report and cache identity are byte-identical to before.
+  reject), combined complex/sulfate CLI path, GPU; the `prepare-receptor-native`
+  receipt is synthetic-only (`retain_edo_gol_reports_observed_source_hydrogens_and_rejects_partial_sets`).
 
 ## D09: Opt-in retention of a standalone sulfate dianion (library API, experimental)
 `prepare_pdb_receptor_retaining_sulfate(bytes, options)` and, together with the
 D08 EDO/GOL retention, `prepare_pdb_receptor_retaining_solvent_and_sulfate`
 keep each standalone `SO4` `HETATM` group as a fixed receptor component. They
-are separate library entry points (no CLI, no `NativeReceptorOptions` field, no
-`FixedIonPolicy` variant); every pre-existing API, including EDO/GOL retention
+are separate library entry points (no `NativeReceptorOptions` field, no
+`FixedIonPolicy` variant; the CLI exposes them as `--retain-sulfate`, see
+"CLI opt-ins" below); every pre-existing API, including EDO/GOL retention
 and omission, still rejects `SO4`, and a source without `SO4` yields bytes
 identical to `prepare_pdb_receptor`. Vina/Vinardo and ordinary PDB only:
 AD4, FerrumScore, `ferrum-s0`, mmCIF, the typed lane and `--drop-hetero` fail
@@ -361,7 +350,7 @@ retention compose, each with its own receipt and provenance token.
   against a hand-written explicit PDBQT/fdmol fixture (coordinates from ideal
   geometry, graph from the CCD file, charges from the independent script), and
   AD4/FerrumScore refusal of loaded, remark-stripped and relabelled artifacts.
-  Unmeasured: real PDB recovery counts, CLI/flag/receipt integration, GPU.
+  Unmeasured: real PDB recovery counts, GPU. CLI, flag and receipt integration is described in the next section.
 
 ## D10: Opt-in retention of standalone neutral DMS (library API, experimental)
 `prepare_pdb_receptor_retaining_dms(bytes, options, DmsComposition)` retains
@@ -406,3 +395,49 @@ byte-identical to the corresponding older call.
   composition with EDO/GOL, SO4 and zinc, byte identity without DMS.
   Unmeasured: real PDB acceptance on the 13 first-reject sources, CLI
   integration, recovery rate or docking quality.
+
+## CLI opt-ins: retain complete neutral EDO/GOL and standalone sulfate
+
+`prepare-receptor-native` and `prepare-complex-native` accept two independent,
+PDB-only, vina/vinardo-only switches, each listed in both subcommand `--help`
+texts (the root usage line is unchanged). Both are parsed and validated (usage
+errors naming the flag for `--drop-hetero`, mmCIF and `--scoring ad4`; a box or
+input file is never read first) before any input file, cache or output is
+touched; `--drop-hetero` is mutually exclusive with both. Neither implies the
+other nor the fixed-ion options: EDO/GOL alone still rejects SO4, sulfate alone
+still rejects EDO/GOL, and `--allow-fixed-*` composes with each.
+
+- `--retain-edo-gol` calls `prepare_pdb_receptor_retaining_solvent` (composes
+  with `--disulfides` and `--omit-incomplete-outside-box`; omission of solvent is
+  not exposed). `preparation.json` gains `retained_solvent_policy`,
+  `retained_solvent_group_count` and `retained_solvent_groups` (model, chain,
+  residue, atom names, source serials/lines, output serials) and, per group,
+  `hydrogen_source` plus `source_hydrogens`. `observed-source` groups list every
+  complete-set source hydrogen (CCD name, named `parent_atom_name`, source
+  serial/line/ordinal, declared charge or null) with
+  `output_identity` `retained` (`output_serial`) or `merged-into-parent`
+  (`merged_parent_output_serial`, `transferred_charge_e`); `modeled-heavy-only`
+  groups have `source_hydrogens: []` and their hydrogens are constructed, never
+  claimed as observed. A partial or invalid hydrogen set fails closed in the
+  library. Reports from before this field existed lack both keys, so consumers
+  treat that as unknown.
+- `--retain-sulfate` calls `prepare_pdb_receptor_retaining_sulfate` (or
+  `..._solvent_and_sulfate` together with `--retain-edo-gol`). `preparation.json`
+  gains `retained_sulfate_policy` (`so4-ccd-v1`),
+  `retained_sulfate_charge_domain`, `retained_sulfate_group_count` (0 when
+  requested but absent) and `retained_sulfate_groups`: per group model, chain,
+  residue and, per atom in `S,O1-O4` order, source name/serial/line/ordinal,
+  declared and assigned formal charges, native FP64 partial charges (written as
+  6 decimals), totals and output serials. The charge domain is the approximate
+  `native-gasteiger12-sulfate-approx-v1` (not reference sulfate charges; AD4 and
+  FerrumScore refuse the artifact).
+
+Cache identity (requested policy is part of the key even with no group):
+`--retain-edo-gol` appends ` retain-solvent=edo-gol-ccd-v1 report=source-h-v1`
+and `--retain-sulfate` appends ` retain-sulfate=so4-ccd-v1`. The `report=`
+revision versions only the EDO/GOL namespace, so bytes cached before the
+source-hydrogen receipts existed are not replayed; without either switch the
+option text, cache key, report and molecule bytes are unchanged. A cache hit
+replays stored report bytes verbatim. Limitations: reports record what the
+library admitted for the selected model and chains; no timing or recovery-rate
+measurement was made, and no real PDB cohort was run.

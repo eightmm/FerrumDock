@@ -68,7 +68,29 @@ requested switch fails the run before any target.
 neutral unlinked EDO/GOL kept as fixed receptor atoms, never omitted) are
 independent native-only opt-ins; each adds a policy-name segment and, per
 prepared row, a `native_preparation_receipt` with the CLI-reported options,
-observed-parity source atoms and retained-group source/output serials. When `--omit-incomplete-outside-box` is
+observed-parity source atoms and retained-group source/output serials.
+`--retain-sulfate` (complete standalone SO4 kept as fixed receptor atoms, CLI
+`--retain-sulfate`) is a third independent native-only opt-in: it adds a
+`sulfate=retain-so4-ccd` policy segment, does not imply or require
+`--retain-edo-gol` or a fixed-ion option, and its receipt (policy `so4-ccd-v1`,
+approximate charge domain, group count, five-atom source/charge/output arrays)
+is validated field by field against the CLI's emission (SO4 residue identity,
+CCD atoms `S,O1..O4`, formal charges `[0,0,0,-1,-1]` and total -2, declared charges
+null or equal, finite partial charges whose sum equals the total and conserves -2
+within 1e-5, distinct positive lines/ordinals/output serials); a count of 0 is an
+explicit empty receipt and a missing or malformed receipt fails the row (an older
+CLI is never read as zero sulfate). The EDO/GOL receipt validates the report
+envelope, policy `edo-gol-ccd-v1`, count equal to the groups, the complete CCD
+heavy-atom identity and every group, and records
+`retained_solvent_hydrogen_provenance`: `none` (a true zero: no retained group),
+`observed-source` / `modeled-heavy-only` / `mixed` (the complete CCD hydrogen set per
+observed group: carbon hydrogens `merged-into-parent` with parent output serial and
+finite transferred charge, oxygen hydrogens `retained` with their output serial), or
+`unknown` only when every group is an older-CLI group lacking both source-hydrogen
+fields. A half-present field, a mix of older and current groups (in any order), a
+partial or contradictory hydrogen set or any NaN/inf/bool/non-integer value fails the
+row. A requested stereo receipt must carry the observed-parity policy and
+coordinates ids and positive unique source atoms. When `--omit-incomplete-outside-box` is
 requested, the receipt also carries `incomplete_residue_omission`, a derived
 audit observation (no gate, no changed prep option) read from
 `complex-preparation.json:receptor.omitted_incomplete_residues`:

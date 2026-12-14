@@ -142,8 +142,8 @@ geometry, mirror/inverted marks and all V3000 records keep the strict errors.
 (`source-atom-block-3d-angstrom-v1`: unmodified source rows, never
 re-embedded; a permitted single implicit H is a locally derived fourth
 neighbor, so such centers are three-plus-one geometry rather than four source
-rows) and the atoms admitted only by observed parity; the source record is not rewritten and no flag is invented. CLI and
-manifest wiring is separate.
+rows) and the atoms admitted only by observed parity; the source record is not rewritten and no flag is invented. The CLI opt-in is
+described under "CLI opt-in: observed V2000 carbon parity" below.
 
 For unmarked neutral tetrahedral ring carbons in 3D SDF preparation,
 `certified_monocycle_equivalence` certifies bounded constitutional and
@@ -319,3 +319,20 @@ cache option text only when set (default option text, IDs and report bytes are
 unchanged), and adds `stereo_policy`, `stereo_coordinates` and
 `observed_parity_source_atoms` (1-based source atom numbers; `[]` when the
 chiral flag was set) to `preparation.json`.
+
+Cache identity: the observed-parity option text additionally carries
+`validation=monocycle-proof-v1`, so entries cached before the isolated-monocycle
+equivalence proof above (and its stereochemical validation) are never replayed
+for this opt-in; the strict default option text, and therefore its cache keys and
+report bytes, are unchanged. The proof is consulted inside
+`distinct_substituents` (`native_ligand/stereochemistry.rs`) only for a tetrahedral
+center whose two equally labelled neighbours no terminal rule already certified, a
+case that formerly ended as "unresolved stereogenic substituent equivalence". It
+therefore cannot change any previously accepted preparation (strict or opt-in): the
+earlier certifications return before it, and a center without equal labels never
+reaches it. It can only admit, under the strict default too, an unmarked
+(`stereo_parity == 0`) achiral center of a proven monocycle that was formerly
+rejected; parity-marked centers still fail closed. Failed preparations are never
+cached (`native_prep_cache::resolve` stores only successful bundles) and the strict
+option text keeps its keys, so no stale replay or stale validation result exists.
+This is read from source, not measured on a corpus.

@@ -137,8 +137,11 @@ fn describe(
                     NativeStereoPolicy::Strict => {
                         format!("native 3d sdf {version:?} scoring={scoring} hydrogens={addition}")
                     }
+                    // `validation=monocycle-proof-v1` versions only this opt-in
+                    // namespace: entries cached before the isolated-monocycle
+                    // equivalence proof are never replayed. Strict text is unchanged.
                     other => format!(
-                        "native 3d sdf {version:?} scoring={scoring} hydrogens={addition} stereo={}",
+                        "native 3d sdf {version:?} scoring={scoring} hydrogens={addition} stereo={} validation=monocycle-proof-v1",
                         other.identifier()
                     ),
                 },
@@ -514,12 +517,12 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-pub(super) const COMPLEX_HELP: &str = "ferrumdock prepare-complex-native (--pdb PATH | --mmcif PATH) [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero | --allow-fixed-zinc | --allow-fixed-divalent-ions] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] [--retain-edo-gol] (--sdf PATH [--sdf-version v2000|v3000] [--2d] [--hydrogens keep|complete] [--observed-v2000-carbon-stereo] | --smiles TEXT) [--seed N] [--scoring vina|vinardo|ad4] --out-dir DIR [--cache-dir DIR] [--overwrite] [--json]\n\
+pub(super) const COMPLEX_HELP: &str = "ferrumdock prepare-complex-native (--pdb PATH | --mmcif PATH) [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero | --allow-fixed-zinc | --allow-fixed-divalent-ions] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] [--retain-edo-gol] [--retain-sulfate] (--sdf PATH [--sdf-version v2000|v3000] [--2d] [--hydrogens keep|complete] [--observed-v2000-carbon-stereo] | --smiles TEXT) [--seed N] [--scoring vina|vinardo|ad4] --out-dir DIR [--cache-dir DIR] [--overwrite] [--json]\n\
      Prepare a receptor and a ligand natively in one step. Writes receptor.pdbqt, receptor.fdmol,\n\
      ligand.pdbqt, ligand.fdmol and complex-preparation.json (both reports) to --out-dir.\n\
      Both inputs are prepared and validated before any file is written, so a failure leaves no partial output.\n\
      --allow-fixed-zinc / --allow-fixed-divalent-ions keep explicit source PDB Zn or Zn/Mg/Ca/Mn HETATM sites as fixed +2 ions (PDB, vina/vinardo only; see prepare-receptor-native).\n\
-     --retain-edo-gol keeps complete neutral unlinked EDO/GOL HETATM groups as fixed receptor atoms; --observed-v2000-carbon-stereo applies the observed-parity carbon rule to a 3D V2000 --sdf. Both are independent opt-ins recorded in the reports and cache identity.\n\
+     --retain-edo-gol keeps complete neutral unlinked EDO/GOL HETATM groups as fixed receptor atoms (observed source hydrogens are receipted); --retain-sulfate keeps complete standalone SO4 groups as fixed receptor atoms (PDB, vina/vinardo only, incompatible with --drop-hetero, independent of --retain-edo-gol); --observed-v2000-carbon-stereo applies the observed-parity carbon rule to a 3D V2000 --sdf. All are independent opt-ins recorded in the reports and cache identity.\n\
      --scoring applies to both molecules. --cache-dir reuses verified per-molecule preparations.\n";
 
 const COMPLEX_REPORT_NAME: &str = "complex-preparation.json";
