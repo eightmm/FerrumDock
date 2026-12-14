@@ -265,6 +265,9 @@ pub struct SearchOptInSummary {
     pub init_sampler: String,
     /// `none` or `diagonal`.
     pub precondition: String,
+    /// Requested CPU Independent MC counted search-evaluation cap. It excludes
+    /// direct refinement and is not a whole-run arm cap.
+    pub search_evaluation_budget: Option<usize>,
 }
 
 impl Default for SearchOptInSummary {
@@ -276,6 +279,7 @@ impl Default for SearchOptInSummary {
             restraints_sha256: None,
             init_sampler: "random".to_owned(),
             precondition: "none".to_owned(),
+            search_evaluation_budget: None,
         }
     }
 }
@@ -691,6 +695,9 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
             input.opt_ins.precondition
         );
     }
+    if let Some(budget) = input.opt_ins.search_evaluation_budget {
+        let _ = write!(config_canonical, "|search_eval_budget={budget}");
+    }
     if input.opt_ins.admit_final_current {
         config_canonical.push_str("|resident_mc_admit_final_current=true");
     }
@@ -1027,6 +1034,10 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
                 "    \"precondition\": {}",
                 json_escape(&input.opt_ins.precondition)
             );
+        }
+        if let Some(budget) = input.opt_ins.search_evaluation_budget {
+            let _ = writeln!(out, ",");
+            let _ = write!(out, "    \"search_evaluation_budget\": {budget}");
         }
     }
     let _ = writeln!(out);
@@ -1609,6 +1620,24 @@ mod tests {
         assert!(host_json.contains("\"rng_policy\": \"pcg64-host-v1\""));
         assert!(host_json.contains("\"mc_steps_per_chain\": 4,"));
         assert!(host_json.contains("\"mc_proposals_requested\": 16,"));
+
+        assert!(!host_json.contains("search_evaluation_budget"));
+        let mut budgeted = base.clone();
+        budgeted.opt_ins.search_evaluation_budget = Some(500);
+        let budget_json = format_manifest_json(&budgeted).unwrap();
+        assert!(budget_json.contains("\"search_evaluation_budget\": 500"));
+        let run_id = |json: &str| {
+            json.lines()
+                .find(|l| l.contains("\"run_id\""))
+                .unwrap()
+                .to_owned()
+        };
+        assert_ne!(run_id(&host_json), run_id(&budget_json));
+        budgeted.opt_ins.search_evaluation_budget = Some(501);
+        assert_ne!(
+            run_id(&budget_json),
+            run_id(&format_manifest_json(&budgeted).unwrap())
+        );
 
         base.search_execution = "resident-mc".to_owned();
         base.rng_policy = "pcg32-device-splitmix-v1".to_owned();

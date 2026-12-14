@@ -1,5 +1,13 @@
 //! Bounded batch collection through the native task publication hook.
 
+pub(crate) use super::canonical_codec::Chunk;
+#[cfg(test)]
+pub(crate) use super::canonical_screen::read_histories;
+use super::canonical_screen::Collector;
+pub(crate) use super::canonical_screen::{
+    adopt_final, assemble_sealed, json_box_identity, read_task, stage_final, Admitted, Adopted,
+    Expected, RequestedBox, Terminal,
+};
 use super::*;
 use arrow_array::new_null_array;
 use fd_optim::mc_search::CandidatePose;
@@ -15,7 +23,70 @@ pub(crate) const MAX_TASKS: usize = 1024;
 pub(super) const MAX_POSES: usize = 16_384;
 const MAX_RECEIPT_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Clone)]
+/// Verified content digest and exact byte count (`manifest + pdbqt`) of a
+/// loaded [`PreparedSnapshot`], retained when raw PDBQT sidecar bytes are not
+/// embedded in the output dataset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedInput {
+    prepared: String,
+    manifest_sha256: String,
+    pdbqt_sha256: String,
+    bytes: usize,
+}
+
+impl VerifiedInput {
+    pub(crate) fn from_snapshot(source: &PreparedSnapshot) -> Self {
+        Self {
+            prepared: identity(
+                "fd-preview/prepared",
+                &[&source.manifest_bytes, &source.pdbqt_bytes],
+            ),
+            manifest_sha256: sha256_hex(&source.manifest_bytes),
+            pdbqt_sha256: sha256_hex(&source.pdbqt_bytes),
+            bytes: source
+                .manifest_bytes
+                .len()
+                .saturating_add(source.pdbqt_bytes.len()),
+        }
+    }
+
+    pub(super) fn verify(&self, mol: &PreparedMolecule, manifest: &[u8]) -> Result<&str> {
+        if self.pdbqt_sha256 != mol.provenance.input_sha256
+            || self.manifest_sha256 != sha256_hex(manifest)
+            || self.bytes < manifest.len()
+        {
+            return Err("canonical input metadata disagrees with the loaded molecule".into());
+        }
+        Ok(&self.prepared)
+    }
+
+    pub(super) fn matches_manifest_summary(
+        &self,
+        atom_count: usize,
+        summary: &crate::manifest::MoleculeInputSummary,
+    ) -> bool {
+        summary.fdmol_sha256 == self.manifest_sha256
+            && summary.pdbqt_sha256 == self.pdbqt_sha256
+            && summary.atom_count == atom_count
+    }
+
+    pub(super) fn verified_size(
+        &self,
+        mol: &PreparedMolecule,
+        manifest: &[u8],
+    ) -> Result<InputSize> {
+        let prepared = self.verify(mol, manifest)?;
+        Ok(InputSize::with_identity(
+            mol,
+            prepared.to_owned(),
+            self.bytes,
+        ))
+    }
+}
+
+/// Measured identity and size of one verified prepared input. Equality is over
+/// every field, so a forged digest, frame, byte count or graph count differs.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InputSize {
     prepared: String,
     frame: String,
@@ -27,20 +98,84 @@ pub(crate) struct InputSize {
 }
 
 impl InputSize {
-    pub(super) fn new((mol, manifest, pdbqt): Source<'_>) -> Self {
+    /// Measure a loaded molecule from an explicit content identity and exact
+    /// source byte count (`manifest + pdbqt`), keeping identity separate from
+    /// byte length accounting.
+    pub(crate) fn with_identity(mol: &PreparedMolecule, prepared: String, bytes: usize) -> Self {
         Self {
-            prepared: identity("fd-preview/prepared", &[manifest, pdbqt]),
+            prepared,
             frame: identity(
                 "fd-preview/frame",
                 &[mol.provenance.input_sha256.as_bytes()],
             ),
-            bytes: manifest.len().saturating_add(pdbqt.len()),
+            bytes,
             atoms: mol.atoms.len(),
             bonds: mol.bonds.len(),
             exclusions: mol.bonded_exclusions.len(),
             subtree_members: mol.branches.iter().fold(0usize, |total, b| {
                 total.saturating_add(b.subtree_atom_indices.len())
             }),
+        }
+    }
+
+    pub(super) fn new((mol, manifest, pdbqt): Source<'_>) -> Self {
+        Self::with_identity(
+            mol,
+            identity("fd-preview/prepared", &[manifest, pdbqt]),
+            manifest.len().saturating_add(pdbqt.len()),
+        )
+    }
+
+    /// Persisted form of the measured size evidence: identity, frame and
+    /// bytes, atoms, bonds, exclusions, subtree members.
+    pub(crate) fn parts(&self) -> (&str, &str, [usize; 5]) {
+        (
+            &self.prepared,
+            &self.frame,
+            [
+                self.bytes,
+                self.atoms,
+                self.bonds,
+                self.exclusions,
+                self.subtree_members,
+            ],
+        )
+    }
+
+    pub(crate) fn from_parts(prepared: String, frame: String, counts: [usize; 5]) -> Self {
+        let [bytes, atoms, bonds, exclusions, subtree_members] = counts;
+        Self {
+            prepared,
+            frame,
+            bytes,
+            atoms,
+            bonds,
+            exclusions,
+            subtree_members,
+        }
+    }
+
+    /// Digest of the exact prepared files this input was verified from.
+    pub(crate) fn digest(&self) -> &str {
+        &self.prepared
+    }
+
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Size-only input for capacity tests; `tag` makes its identity unique.
+    #[cfg(test)]
+    pub(super) fn synthetic(tag: &str, atoms: usize, bytes: usize) -> Self {
+        Self {
+            prepared: tag.to_owned(),
+            frame: "frame".to_owned(),
+            bytes,
+            atoms,
+            bonds: 0,
+            exclusions: 0,
+            subtree_members: 0,
         }
     }
 
@@ -53,7 +188,7 @@ impl InputSize {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Capacity {
     molecules: BTreeSet<String>,
     conformers: BTreeSet<String>,
@@ -157,12 +292,14 @@ pub(crate) struct Preview {
     poses: BTreeMap<usize, RecordBatch>,
     scientific: BTreeMap<usize, RecordBatch>,
     capture_error: Option<String>,
+    canonical: Option<Collector>,
 }
 
 struct Capture {
     preview: Shared,
     task_id: String,
     ordinal: usize,
+    prior: Vec<Option<u64>>,
 }
 
 thread_local! {
@@ -175,6 +312,7 @@ pub(crate) fn with_task<T>(
     preview: &Shared,
     task_id: &str,
     ordinal: usize,
+    prior: &[Option<u64>],
     finish: impl FnOnce() -> T,
 ) -> T {
     struct Reset;
@@ -190,6 +328,7 @@ pub(crate) fn with_task<T>(
             preview: Arc::clone(preview),
             task_id: task_id.to_owned(),
             ordinal,
+            prior: prior.to_vec(),
         }));
     });
     let _reset = Reset;
@@ -224,6 +363,45 @@ pub(super) fn capture(
     })
 }
 
+/// Capture of the canonical dock writer inside a canonical screen task.
+pub(super) fn capture_canonical(
+    path: &Path,
+    run: &RunManifestInput,
+    profile_tag: &str,
+    receptor: CanonicalSource<'_>,
+    ligand: CanonicalSource<'_>,
+) -> Option<Result<()>> {
+    CAPTURE.with(|slot| {
+        let active = slot.borrow();
+        let active = active.as_ref()?;
+        let mut preview = match active.preview.lock() {
+            Ok(preview) => preview,
+            Err(_) => return Some(Err("screen result collector failed".into())),
+        };
+        let preview = &mut *preview;
+        if preview.path != path {
+            let error = "screen task attempted to publish to an unexpected result destination";
+            preview.capture_error = Some(error.into());
+            return Some(Err(error.into()));
+        }
+        let Some(collector) = preview.canonical.as_mut() else {
+            return Some(Err("canonical writer reached a preview screen".into()));
+        };
+        // A capacity or row error is this task's write failure; the dataset
+        // still publishes its terminal row.
+        Some(collector.capture(
+            &preview.run_id,
+            &active.task_id,
+            active.ordinal,
+            &active.prior,
+            run,
+            profile_tag,
+            receptor,
+            ligand,
+        ))
+    })
+}
+
 impl Preview {
     pub(crate) fn new(path: PathBuf, mixed: bool) -> Result<Shared> {
         Ok(Arc::new(Mutex::new(Self {
@@ -242,7 +420,97 @@ impl Preview {
             poses: BTreeMap::new(),
             scientific: BTreeMap::new(),
             capture_error: None,
+            canonical: None,
         })))
+    }
+
+    /// Collector of a `--result-schema v1` screen. `admitted` holds the input
+    /// and box identities verified at preflight.
+    pub(crate) fn new_canonical(
+        path: PathBuf,
+        admitted: super::canonical_screen::Admitted,
+    ) -> Result<Shared> {
+        let shared = Self::new(path, false)?;
+        shared
+            .lock()
+            .map_err(|_| "screen result collector failed")?
+            .canonical = Some(Collector::new(admitted));
+        Ok(shared)
+    }
+
+    pub(crate) fn is_canonical(&self) -> bool {
+        self.canonical.is_some()
+    }
+
+    /// Bind a canonical collector to a journal: its run id outlives this
+    /// process and tasks wait only until the journal seals them.
+    pub(crate) fn bind_journal(shared: &Shared, run_id: &str) -> Result<()> {
+        if !canonical::valid_run_id(run_id) {
+            return Err("journal run id is not a valid canonical run id".into());
+        }
+        let mut preview = shared
+            .lock()
+            .map_err(|_| "screen result collector failed")?;
+        let preview = &mut *preview;
+        preview
+            .canonical
+            .as_mut()
+            .ok_or("screen collector is not canonical")?
+            .make_durable();
+        preview.run_id = run_id.to_owned();
+        Ok(())
+    }
+
+    /// Inputs measured at preflight for each task's receptor and ligand path,
+    /// `None` for an input that did not load.
+    pub(crate) fn preflight<'a>(
+        shared: &Shared,
+        pairs: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Vec<(Option<InputSize>, Option<InputSize>)>> {
+        let preview = shared
+            .lock()
+            .map_err(|_| "screen result collector failed")?;
+        let collector = preview
+            .canonical
+            .as_ref()
+            .ok_or("screen collector is not canonical")?;
+        Ok(pairs
+            .map(|(receptor, ligand)| {
+                (
+                    collector.preflight_size(receptor),
+                    collector.preflight_size(ligand),
+                )
+            })
+            .collect())
+    }
+
+    /// Write the single-task dataset of one terminal task into `stage`.
+    pub(crate) fn seal_task(
+        shared: &Shared,
+        stage: &Path,
+        terminal: &Terminal<'_>,
+    ) -> Result<Option<(InputSize, InputSize)>> {
+        let mut preview = shared
+            .lock()
+            .map_err(|_| "screen result collector failed")?;
+        let preview = &mut *preview;
+        if let Some(error) = &preview.capture_error {
+            return Err(error.clone().into());
+        }
+        preview
+            .canonical
+            .as_mut()
+            .ok_or("screen collector is not canonical")?
+            .seal_task(&preview.run_id, stage, terminal)
+    }
+
+    /// Publish the canonical dataset with one terminal row per manifest task.
+    pub(crate) fn publish_canonical(self, terminals: &[Terminal<'_>]) -> Result<()> {
+        if let Some(error) = self.capture_error {
+            return Err(error.into());
+        }
+        let collector = self.canonical.ok_or("screen collector is not canonical")?;
+        collector.publish(&self.path, &self.run_id, terminals)
     }
 
     fn capture(
@@ -254,6 +522,11 @@ impl Preview {
         lig: Source<'_>,
         searched: &[CandidatePose],
     ) -> Result<()> {
+        if self.canonical.is_some() {
+            return Err(
+                "canonical screen results must publish through the canonical writer".into(),
+            );
+        }
         let mixed = self.version == MIXED_SCREEN_SCHEMA;
         if self.tasks.contains_key(&key.ordinal) || mixed != run.refine_profile.is_some() {
             return Err("duplicate task or inconsistent screen Parquet profile".into());

@@ -48,6 +48,10 @@ pub(super) const HELP: &str = "ferrumdock prepared-library build --smiles-file P
      build prepares each row as one deterministic Vina conformer (fd-dg-v1, complete-valence polar H) and\n\
      records exactly one terminal entry per physical row: prepared, or a rejection reason. Duplicates are\n\
      separate rows. A hard framing failure (line/byte/row limit, I/O) aborts and publishes nothing.\n\
+     An entry is limited to --shard-bytes minus 20 bytes of shard header and frame. A prepared entry over\n\
+     that limit is kept as an entry_too_large row; if even that member-less row does not fit (for example a\n\
+     long label), build aborts with \"row N cannot be stored: ...; raise --shard-bytes\" and publishes\n\
+     nothing. Rerun with a larger --shard-bytes.\n\
      --prepare-workers N (1..=64, default 1 = serial) prepares rows on N CPU threads; one ordered writer assigns\n\
      positions by source ordinal, so the shards, manifest and chain are byte-identical to the serial build.\n\
      Work in flight is bounded to 2N rows (at most 128 KiB of intake credit each) plus their encoded entries.\n\
@@ -996,10 +1000,16 @@ enum WalkState {
     Failed,
 }
 
-/// Verified rows in source order. Rows from earlier shards are yielded before
-/// a later shard is read, so a late error follows already-yielded rows; the
-/// first `Err` ends the walk and `finish` never reports success after it. The
-/// manifest totals are checked when the last shard is exhausted.
+/// Verified rows in source order. Validation is two-stage: every yielded row
+/// has already passed its shard's digest and framing checks, per-row
+/// revalidation and byte contiguity with the previous row, but whole-library
+/// verification against the manifest (row and byte totals, reason counts and
+/// the row chain) happens only once the last shard is exhausted. A consumer
+/// may therefore see individually valid rows from a library that later fails;
+/// only `finish` returning `Ok` means the whole library verified. Rows from
+/// earlier shards are yielded before a later shard is read, so a late error
+/// follows already-yielded rows; the first `Err` ends the walk and `finish`
+/// never reports success after it.
 struct RowWalk<'a> {
     lib: &'a Library,
     next_shard: usize,
@@ -1951,6 +1961,118 @@ mod tests {
     }
 
     #[test]
+    fn rehashed_negative_zero_in_a_recomputed_field_is_not_canonical() {
+        // `-0.0 == +0.0` passes every semantic comparison, so only the
+        // re-encoding of the reconstructed member can reject the stored sign.
+        let tmp = Tmp::new();
+        let opts = BuildOptions {
+            seed: 0,
+            rows_per_shard: 4,
+            shard_bytes: 1 << 20,
+            max_shards: MAX_SHARDS,
+            workers: 1,
+        };
+        type Case = (&'static str, &'static str, fn(&mut Row));
+        let cases: [Case; 2] = [
+            ("C\n", "rigid effective torsions", |r| {
+                let m = &mut r.member.as_mut().unwrap().member.molecule;
+                assert_eq!(m.vina_effective_torsions.to_bits(), 0.0f64.to_bits());
+                m.vina_effective_torsions = -0.0;
+            }),
+            ("CCO\n", "retained polar hydrogen transfer", |r| {
+                let h = r
+                    .member
+                    .as_mut()
+                    .unwrap()
+                    .member
+                    .hydrogens
+                    .iter_mut()
+                    .find(|h| h.prepared_index.is_some())
+                    .unwrap();
+                assert_eq!(h.transferred_charge_e.to_bits(), 0.0f64.to_bits());
+                h.transferred_charge_e = -0.0;
+            }),
+        ];
+        for (i, (input, name, edit)) in cases.into_iter().enumerate() {
+            let smi = tmp.0.join(format!("{i}.smi"));
+            fs::write(&smi, input).unwrap();
+            let out = tmp.0.join(i.to_string());
+            build(&smi, &out, opts).unwrap();
+            rewrite_single_row(&out, |_| {});
+            assert_eq!(Library::open(&out).unwrap().verify().unwrap().rows, 1);
+            rewrite_single_row(&out, edit);
+            let lib = Library::open(&out).unwrap();
+            for err in [lib.row(1).err(), lib.verify().err()] {
+                let e = err.unwrap_or_else(|| panic!("{name}: -0.0 accepted"));
+                assert!(e.contains("entry is not in canonical form"), "{name}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn undersized_shard_demotes_with_identity_or_aborts_unpublished() {
+        let tmp = Tmp::new();
+        let cap = MIN_SHARD_BYTES as usize;
+        assert_eq!(SHARD_HEADER + ENTRY_FRAME, 20, "HELP states this overhead");
+        let wide = BuildOptions {
+            seed: 0,
+            rows_per_shard: 4,
+            shard_bytes: 1 << 20,
+            max_shards: MAX_SHARDS,
+            workers: 1,
+        };
+        let tight = BuildOptions {
+            shard_bytes: cap,
+            ..wide
+        };
+        let run = |name: &str, label_len: usize, opts: BuildOptions| {
+            let smi = tmp.0.join(format!("{name}.smi"));
+            fs::write(&smi, format!("C\t{}\n", "x".repeat(label_len))).unwrap();
+            let out = tmp.0.join(name);
+            build(&smi, &out, opts).map(|built| {
+                let lib = Library::open(&out).unwrap();
+                assert_eq!(lib.verify().unwrap().rows, 1, "{name}");
+                (built.manifest, lib.row(1).unwrap())
+            })
+        };
+        // Body length is linear in the label, so one probe yields the exact fit.
+        let (_, probe) = run("probe", 1, wide).unwrap();
+        let probe_body = encode_row(&probe).unwrap().len();
+        let fit = 1 + (cap - SHARD_HEADER - ENTRY_FRAME) - probe_body;
+
+        let (m, row) = run("fit", fit, tight).unwrap();
+        assert_eq!(m.counts[Reason::Prepared.code()], 1);
+        assert_eq!(m.shards[0].bytes, cap as u64);
+        assert!(row.member.is_some());
+
+        let (wide_m, wide_row) = run("over-wide", fit + 1, wide).unwrap();
+        assert_eq!(wide_row.reason, Reason::Prepared);
+        let (m, demoted) = run("over", fit + 1, tight).unwrap();
+        assert_eq!(m.counts[Reason::EntryTooLarge.code()], 1);
+        assert!(demoted.detail.contains("exceeds the shard byte cap"));
+        let mut expected = wide_row;
+        expected.reason = Reason::EntryTooLarge;
+        expected.member = None;
+        expected.detail = demoted.detail.clone();
+        assert_eq!(demoted, expected);
+        assert_eq!(
+            (m.rows, m.bytes, &m.chain_sha256),
+            (wide_m.rows, wide_m.bytes, &wide_m.chain_sha256)
+        );
+
+        // A label as long as the cap cannot fit even without a member.
+        let err = run("abort", cap, tight).err().unwrap();
+        assert!(err.message.contains("row 1 cannot be stored"), "{err:?}");
+        assert!(err.message.contains("raise --shard-bytes"), "{err:?}");
+        assert!(!tmp.0.join("abort").exists());
+        assert!(fs::read_dir(&tmp.0).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".fd-stage-")));
+    }
+
+    #[test]
     fn input_capacity_derives_from_the_shard_envelope() {
         let default = derive_input_limits(DEFAULT_ROWS_PER_SHARD, MAX_SHARDS).unwrap();
         let generic = IntakeLimits::default();
@@ -2028,6 +2150,58 @@ mod tests {
         assert_eq!(summary(&mut walk), expected);
         assert!(walk.next().is_none());
         assert_eq!(walk.finish().unwrap(), lib.verify().unwrap());
+
+        // Completion is the end-of-walk manifest check, not the last row:
+        // an unstarted walk and one stopped after all five rows both fail.
+        assert!(lib.walk().finish().is_err());
+        let mut walk = lib.walk();
+        for want in 1..=5 {
+            assert_eq!(walk.next().unwrap().unwrap().ordinal, want);
+        }
+        assert!(walk.finish().is_err());
+
+        // An in-memory copy with a wrong manifest chain: every row is
+        // individually valid, so all five yield before one terminal error.
+        let mut manifest = lib.manifest.clone();
+        assert_ne!(manifest.chain_sha256, chain_start());
+        manifest.chain_sha256 = chain_start();
+        let wrong = Library {
+            root: lib.root.clone(),
+            manifest,
+            first_row: lib.first_row.clone(),
+        };
+        let mut walk = wrong.walk();
+        let items: Vec<_> = walk.by_ref().collect();
+        assert_eq!(items.len(), 6);
+        let ok: Vec<_> = items[..5]
+            .iter()
+            .map(|r| r.as_ref().unwrap())
+            .map(|r| {
+                (
+                    r.ordinal,
+                    r.byte_offset,
+                    r.source_bytes,
+                    r.reason,
+                    r.member.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(ok, expected);
+        let err = items[5].as_ref().unwrap_err();
+        assert!(err.contains("manifest totals"), "{err}");
+        assert!(walk.next().is_none());
+        assert!(walk.finish().is_err());
+        assert_eq!(wrong.verify().unwrap_err(), *err);
+        let mut walk = wrong.walk();
+        for want in 1..=5 {
+            assert_eq!(walk.next().unwrap().unwrap().ordinal, want);
+        }
+        assert!(walk.finish().is_err());
+        // The on-disk fixture is untouched before the corruption checks.
+        assert_eq!(
+            lib.verify().unwrap(),
+            Library::open(&out).unwrap().verify().unwrap()
+        );
 
         // Corrupt the last shard: earlier shards still yield, then one error,
         // then nothing, and the walk never reports success.
