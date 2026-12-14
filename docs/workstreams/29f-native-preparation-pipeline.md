@@ -151,3 +151,9 @@ Cache namespaces stay strict: `report=source-h-v1` (EDO/GOL) and
 `validation=monocycle-proof-v1` (observed-parity ligand) keep older bytes from
 replaying; the strict ligand key is unchanged because failures are never cached. The Meeko/RDKit arm accepts none of these and its
 manifests carry no native policy.
+
+Fixed standalone neutral DMS retention (Vina/Vinardo, optionally composed with
+EDO/GOL and SO4) is likewise library-only
+(`prepare_pdb_receptor_retaining_dms`; no CLI flag, defaults unchanged; see
+[29d D10](29d-native-receptor-preparation.md#d10-opt-in-retention-of-standalone-neutral-dms-library-api-experimental)).
+Its approximate charge domain is refused by AD4 and FerrumScore.

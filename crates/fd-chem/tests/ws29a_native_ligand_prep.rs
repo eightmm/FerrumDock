@@ -1351,6 +1351,126 @@ fn phosphate_and_phosphine_are_admitted_with_approximate_charges() {
     assert!(rejected.is_err());
 }
 
+/// Explicit-H, parity-zero neutral methyl phosphate with P first, so no
+/// missing-H or unrelated rejection precedes the phosphorus decision.
+fn explicit_h_methyl_phosphate() -> (Vec<Atom<'static>>, Vec<Connection>) {
+    (
+        vec![
+            atom("P", 0., 0., 0.),
+            atom("O", 0.854, 0.854, 0.854),
+            atom("O", 0.912, -0.912, -0.912),
+            atom("O", -0.912, 0.912, -0.912),
+            atom("O", -0.912, -0.912, 0.912),
+            atom("C", -2.342, -0.912, 0.912),
+            atom("H", 0.912, -1.882, -0.912),
+            atom("H", -0.912, 0.912, -1.882),
+            atom("H", -2.705, 0.116, 0.912),
+            atom("H", -2.705, -1.425, 1.801),
+            atom("H", -2.705, -1.425, 0.023),
+        ],
+        vec![
+            (1, 2, 2),
+            (1, 3, 1),
+            (1, 4, 1),
+            (1, 5, 1),
+            (5, 6, 1),
+            (3, 7, 1),
+            (4, 8, 1),
+            (6, 9, 1),
+            (6, 10, 1),
+            (6, 11, 1),
+        ],
+    )
+}
+
+/// Explicit-H, parity-zero methylphosphine: trivalent P first.
+fn explicit_h_methylphosphine() -> (Vec<Atom<'static>>, Vec<Connection>) {
+    (
+        vec![
+            atom("P", 0., 0., 0.),
+            atom("C", 1.85, 0., 0.),
+            atom("H", -0.17, 1.41, 0.),
+            atom("H", -0.17, -0.70, 1.22),
+            atom("H", 2.213, 1.028, 0.),
+            atom("H", 2.213, -0.513, 0.889),
+            atom("H", 2.213, -0.513, -0.889),
+        ],
+        vec![
+            (1, 2, 1),
+            (1, 3, 1),
+            (1, 4, 1),
+            (2, 5, 1),
+            (2, 6, 1),
+            (2, 7, 1),
+        ],
+    )
+}
+
+#[test]
+fn public_validated_state_refuses_phosphorus_but_3d_preparation_admits_it() {
+    for (name, (atoms, bonds)) in [
+        ("oxophosphate", explicit_h_methyl_phosphate()),
+        ("phosphine", explicit_h_methylphosphine()),
+    ] {
+        for version in [SdfVersion::V2000, SdfVersion::V3000] {
+            let text = match version {
+                SdfVersion::V2000 => v2000(&atoms, &bonds, false),
+                SdfVersion::V3000 => v3000(&atoms, &bonds, false),
+            };
+            let document = match version {
+                SdfVersion::V2000 => fd_chem::gateway::parse_sdf_v2000(text.as_bytes()),
+                SdfVersion::V3000 => fd_chem::gateway::parse_sdf_v3000(text.as_bytes()),
+            }
+            .unwrap();
+            let record = document.single().unwrap();
+            assert!(!record.chiral_flag);
+            assert_eq!(record.atoms[0].symbol, "P");
+            assert_eq!(record.atoms[0].stereo_parity, 0);
+            assert_eq!(record.atoms[0].formal_charge, 0);
+            // Public source admission has no phosphorus stereo model.
+            let public = ValidatedChemicalState::from_sdf(text.as_bytes(), version, 1);
+            assert!(
+                public.is_err(),
+                "public {name} {version:?} unexpectedly accepted the complete parity-zero P fixture"
+            );
+            assert!(
+                matches!(
+                    public,
+                    Err(AdmissionError::Rejected {
+                        reason: NativeLigandRejection::UnsupportedElement { atom: AtomId(1), ref symbol },
+                        ..
+                    }) if symbol == "P"
+                ),
+                "public {name} {version:?} must reject phosphorus: {public:?}"
+            );
+            // The same bytes pass only through the separate 3D preparation route.
+            let prep = prepare_sdf_ligand(
+                text.as_bytes(),
+                version,
+                options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+            )
+            .unwrap_or_else(|e| panic!("3D {name} {version:?}: {e:?}"));
+            exact_source_coords(&prep);
+            assert_eq!(prep.source().atoms.len(), atoms.len());
+            assert!(prep
+                .hydrogens()
+                .iter()
+                .all(|h| matches!(h.atom, NativeAtomId::Source(_))));
+            assert_eq!(prep.charges().model, PartialChargeModel::ApproximateSigmaV1);
+            let p = prep
+                .prepared()
+                .atoms()
+                .iter()
+                .position(|a| a.id == NativeAtomId::Source(AtomId(1)))
+                .unwrap();
+            assert_eq!(
+                prep.prepared().xs_types().unwrap().1[p],
+                Some(XsAtomType::PP)
+            );
+        }
+    }
+}
+
 fn oxime(oxygen_y: f64) -> String {
     let atoms = [
         atom("C", -0.7, 1.2, 0.),

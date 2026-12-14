@@ -23,7 +23,7 @@ pub(super) const HELP: &str = "ferrumdock prepare-ligand-native (--sdf PATH [--s
      Writes ligand.pdbqt, ligand.fdmol and preparation.json, then reloads and validates them.\n\
      --hydrogens complete adds missing hydrogens to a 3D SDF only. --seed applies to embedding.\n\
      --observed-v2000-carbon-stereo (3D V2000 --sdf only) admits an ordinary neutral carbon center with explicit atom parity 1/2 and a clear chiral flag only if the source coordinates independently reproduce that parity and are robustly tetrahedral; every other center stays strict. Source atom numbers of such centers are listed in preparation.json.\n\
-     --cache-dir reuses a verified content-addressed preparation (key: input digest + options + version).\n\
+     --cache-dir reuses a verified content-addressed preparation (key: input digest + options + build fingerprint).\n\
      Existing outputs are never replaced without --overwrite. Defaults: vina, keep, seed 0.\n";
 
 const REPORT_NAME: &str = "preparation.json";

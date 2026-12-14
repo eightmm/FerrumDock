@@ -107,7 +107,18 @@ bytes are unchanged (pinned by hash in `ws29d_native_receptor_prep.rs`).
   malformed input (same errors), except coordinates: the typed lane checks
   only finiteness and keeps full FP64 (e.g. a generated hydrogen beyond
   9999.999 Å is admitted); the PDBQT 8.3-column range check lives solely in the
-  export (tested).
+  export (tested); hetero precedence differs as described below.
+- Hetero records (#232): under `HeteroPolicy::Reject` the typed lane checks
+  each `HETATM` record of the selected model/chains before its
+  alternate-location selection, so an unselected alternate
+  (`AltlocPolicy::Select` of another altloc) cannot hide it, and an
+  altloc-tagged `HETATM` reports `unsupported HETATM` rather than the
+  ambiguous-altloc error (an earlier ambiguous `ATOM` record still fails first).
+  Under `DropSelected`, `dropped_hetero_count` also counts `HETATM` records
+  skipped as unselected alternates; an altloc-tagged `HETATM` still requires
+  `AltlocPolicy::Select` (no relaxation). The export lane (`prepare_pdb_receptor`, mmCIF, fixed-ion
+  paths) keeps its original order, errors and count (tested). Records outside
+  the selected model/chains are not counted on either lane.
 - Identity: `NativeReceptorAtomRecord.serial` is the 1-based prepared serial
   (the `serial_to_index`/`retained_parent_serial` key space, equal to the export
   serial). `origin` keeps the original source record (`PdbAtomInfo`: serial,
@@ -127,8 +138,9 @@ bytes are unchanged (pinned by hash in `ws29d_native_receptor_prep.rs`).
 - Provenance: `schema_version` is `fd-native-receptor-pdb-vina-v1`
   (distinct from `fdmol-v1` and the glycine prototype policy), `input_sha256`
   is the SHA-256 of the raw PDB bytes, and `preparation_options` is the
-  export's string plus ` model=<none|N> altloc=<reject-ambiguous|select:X>`, so
-  two model/altloc selections of the same raw bytes are distinguishable
+  export's string plus ` model=<none|N> altloc=<reject-ambiguous|select:X>`
+  and, for `DropSelected` only, ` hetero=drop-selected`, so two model, altloc
+  or hetero selections of the same raw bytes are distinguishable
   (`molecule_id` stays source-derived; the legacy export identity is unchanged).
 - Bridge: `fd-cli` still aliases `PreparedMolecule<NativeAtomRecord>`
   (`native_preparation`, glycine prototype), which has neither a partial
@@ -154,8 +166,9 @@ differs from the solvent box. Strict `prepare_pdb_receptor` still rejects every
   `LINK`/`SLTBRG` naming the residue key under any spelling (unreadable link
   records reject). `CONECT` is inspected separately: the standard
   intra-residue set (every CCD single bond, once per direction) or no `CONECT`
-  is accepted; a partial set, a non-CCD pair, a repeated bond, or any record
-  reaching an atom outside the group rejects. Hydrogens, partial groups and
+  is accepted; a partial set, a non-CCD pair, a repeated bond, a supplied bond
+  declared in only one direction (one-way or mixed-direction sets), or any
+  record reaching an atom outside the group rejects. Hydrogens, partial groups and
   keys shared with polymer or another residue name reject. A mixed file is
   rejected whole if any EDO/GOL group fails; any other `HETATM` rejects before
   altloc selection, with or without fixed ions.
@@ -194,7 +207,10 @@ and `--drop-hetero` fail closed.
 
 - Admission is the D07 group test (complete CCD heavy-atom set once each,
   contiguous, declared C/O, no altloc, occupancy 1.00, charge blank/`0+`, no
-  `LINK`/`SLTBRG`, CONECT exactly the CCD set or absent, no shared key) plus
+  `LINK`/`SLTBRG`, CONECT exactly the CCD set or absent, no shared key; unlike
+  D07, a heavy-only group's complete CCD CONECT set declared in one direction
+  is still accepted, while the D08a observed-hydrogen lane requires reciprocal
+  CONECT) plus
   CCD-plausible bond lengths (C-C 1.30-1.75 A, C-O 1.15-1.65 A). Partial or
   extra source hydrogens (see D08a), ions as substituents, HEM, water and all
   other `HETATM` reject the whole file (fixed-ion policies compose
@@ -268,7 +284,8 @@ rejects them; the typed lane, ordinary default, AD4/FerrumScore, mmCIF and
   explicit fixture (polar H carry no pair term, so energy cannot show the
   observed torsion; coordinates do), and the rejection grades above.
   Unmeasured: PB2 dataset recovery (deeper geometry/linkage stages can still
-  reject), CLI/combined path, GPU.
+  reject), combined complex/sulfate CLI path, GPU; the `prepare-receptor-native`
+  receipt is synthetic-only (`retain_edo_gol_reports_observed_source_hydrogens_and_rejects_partial_sets`).
 
 ## D09: Opt-in retention of a standalone sulfate dianion (library API, experimental)
 `prepare_pdb_receptor_retaining_sulfate(bytes, options)` and, together with the
@@ -334,6 +351,50 @@ retention compose, each with its own receipt and provenance token.
   geometry, graph from the CCD file, charges from the independent script), and
   AD4/FerrumScore refusal of loaded, remark-stripped and relabelled artifacts.
   Unmeasured: real PDB recovery counts, GPU. CLI, flag and receipt integration is described in the next section.
+
+## D10: Opt-in retention of standalone neutral DMS (library API, experimental)
+`prepare_pdb_receptor_retaining_dms(bytes, options, DmsComposition)` retains
+complete PDB CCD `DMS` (dimethyl sulfoxide, neutral C2H6OS, heavy atoms
+`S`,`O`,`C1`,`C2`, S=O double plus two S-C single, no stereogenic atom)
+`HETATM` groups as fixed components for Vina/Vinardo. `DmsComposition`
+(`solvent`, `sulfate`) adds the D08 EDO/GOL and D09 SO4 retention; fixed ions
+compose through `FixedIonPolicy`. The older entry points, defaults and
+`NativeReceptorOptions` are unchanged and still refuse DMS; no DMS input is
+byte-identical to the corresponding older call.
+- Admission (shared EDO/GOL group code plus DMS rules): exactly the four heavy
+  atoms, or four plus the complete six named methyl H (`H11-H13`, `H21-H23`);
+  any partial/duplicate/unknown/misbound H rejects. Declared elements, charge
+  blank or 0, no altloc (also under `AltlocPolicy::Select`), occupancy 1.00,
+  contiguous records, no LINK/SLTBRG, CONECT absent or exactly the CCD bonds
+  (plus all six C-H with observed H) listed from both atoms.
+- Geometry (policy windows, not fitted to any dataset): S=O 1.35-1.65 A and S-C
+  1.65-1.95 A (inclusive windows that meet at exactly 1.65 A; the O and C atom
+  identities are still checked separately, so swapped labels reject; ideals
+  1.50/1.78), O-S-C 92-122 deg, C-S-C 82-113 deg. Reference values are measured
+  in the 100 K DMSO X-ray study (Reuter 2017, Acta Cryst. E 73,
+  https://journals.iucr.org/e/issues/2017/10/00/wm5409/): mean O-S-C 106.57 deg,
+  C-S-C 97.73 deg, S-O 1.5040 A, mean S-C 1.783 A. The policy tolerances
+  (+/-0.15 A, +/-15 deg half-widths, SO4 pattern) are estimates, not measured. Other-residue heavy atoms closer than S 2.4, O 2.0,
+  C 2.0 A reject; a metal or undeclared-element `HETATM` within 3.2 A of either
+  O or S (both possible coordinating sites) rejects, including admitted fixed
+  ions. Unknown neighbouring `HETATM` keeps the existing refusal.
+- Output: source heavy-atom coordinates and identity; existing `S`/`OA`/`C`
+  AD labels and generic XS types; C-H merged by the united-atom policy. Absent
+  source H are generated (`source_hydrogens` empty in `retained_dms_groups`);
+  observed H keep source coordinates and are receipted with serial/line/
+  ordinal, declared charge and the actual retain or merge disposition with the
+  transferred Gasteiger charge.
+- Charges are approximate generic native Gasteiger (12 iterations; sp2 O row
+  for the CCD double-bonded O, sp3 S and C rows); `native-gasteiger12-dms-approx-v1`
+  with option token `retain-dms=dms-ccd-v1` (`dms-hydrogens=observed-complete-v1`
+  with observed H) is refused by AD4 and FerrumScore via remark or token. No
+  electrostatic, solvation or calibrated-DMS claim.
+- Evidence (synthetic pinned fixtures only): independent charge script values,
+  Vina/Vinardo direct and grid 0.5 A bit-equality against a hand-written
+  PDBQT/fdmol fixture for heavy-only and observed-H input, rejection cases,
+  composition with EDO/GOL, SO4 and zinc, byte identity without DMS.
+  Unmeasured: real PDB acceptance on the 13 first-reject sources, CLI
+  integration, recovery rate or docking quality.
 
 ## CLI opt-ins: retain complete neutral EDO/GOL and standalone sulfate
 

@@ -129,6 +129,11 @@ impl PreparedFerrum {
                 "FerrumScore does not support native fixed-sulfate receptors (approximate sulfate charge domain)",
             ));
         }
+        if crate::native_receptor::export::is_native_dms_receptor(receptor) {
+            return Err(EvalError::InvalidInput(
+                "FerrumScore does not support native fixed-DMS receptors (approximate DMS charge domain)",
+            ));
+        }
         let receptor_molecule = receptor;
         let (receptor, receptor_indices) = heavy(receptor)?;
         let (ligand_atoms, indices) = heavy(ligand)?;
