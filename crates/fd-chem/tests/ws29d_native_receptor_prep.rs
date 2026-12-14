@@ -512,6 +512,59 @@ ATOM     12  SG  CYS B   1       2.000  -2.500   3.280  1.00 10.00           S
         Err(NativeReceptorError::Chemistry(_))
     ));
 
+    // Infer rejects a second SG contact (three mutually close SG atoms).
+    let triple_cys = format!(
+        "{close_cys}TER\n\
+ATOM     13  N   CYS C   1       0.000   0.000   2.000  1.00 10.00           N\n\
+ATOM     14  CA  CYS C   1       1.450   0.000   2.000  1.00 10.00           C\n\
+ATOM     15  C   CYS C   1       2.000   1.420   2.000  1.00 10.00           C\n\
+ATOM     16  O   CYS C   1       1.250   2.400   2.000  1.00 10.00           O\n\
+ATOM     17  CB  CYS C   1       1.950  -0.750   2.500  1.00 10.00           C\n\
+ATOM     18  SG  CYS C   1       2.000  -2.500   2.200  1.00 10.00           S\n"
+    );
+    let ambiguous = prepare_pdb_receptor(
+        triple_cys.as_bytes(),
+        &NativeReceptorOptions {
+            disulfides: DisulfidePolicy::Infer,
+            ..Default::default()
+        },
+    );
+    assert!(
+        matches!(&ambiguous, Err(NativeReceptorError::Chemistry(m)) if m.contains("ambiguous CYS SG contacts")),
+        "{ambiguous:?}"
+    );
+
+    // Omission boxes are validated at the library boundary.
+    let missing_cb_pdb = "\
+ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 10.00           N
+ATOM      2  CA  ALA A   1       1.450   0.000   0.000  1.00 10.00           C
+ATOM      3  C   ALA A   1       2.000   1.420   0.000  1.00 10.00           C
+ATOM      4  O   ALA A   1       1.250   2.400   0.000  1.00 10.00           O
+";
+    for (size, stiffness) in [
+        (fd_core::Vec3::new(-1.0, 1.0, 1.0), 1000.0),
+        (fd_core::Vec3::new(0.0, 1.0, 1.0), 1000.0),
+        (fd_core::Vec3::new(f64::NAN, 1.0, 1.0), 1000.0),
+        (fd_core::Vec3::new(f64::INFINITY, 1.0, 1.0), 1000.0),
+        (fd_core::Vec3::new(1.0, 1.0, 1.0), f64::NAN),
+    ] {
+        let opts = NativeReceptorOptions {
+            omit_incomplete_outside_box: Some(fd_scoring::SearchBox {
+                center: fd_core::Vec3::new(100.0, 100.0, 100.0),
+                size,
+                penalty_stiffness: stiffness,
+            }),
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                prepare_pdb_receptor(missing_cb_pdb.as_bytes(), &opts),
+                Err(NativeReceptorError::Policy(ref m)) if m.contains("invalid omit-incomplete search box")
+            ),
+            "size {size:?}"
+        );
+    }
+
     // Reject ambiguous altloc unless explicitly selected.
     let alt_pdb = "\
 ATOM      1  N  AALA A   1       0.000   0.000   0.000  0.50 10.00           N
