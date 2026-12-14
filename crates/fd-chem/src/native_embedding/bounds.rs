@@ -147,7 +147,7 @@ impl Graph {
         } else {
             match self.atoms[i].element {
                 "O" => 104.5,
-                "S" => 96.0,
+                "S" if self.adj[i].len() <= 2 => 96.0,
                 "N" => 107.0,
                 _ => 109.47,
             }

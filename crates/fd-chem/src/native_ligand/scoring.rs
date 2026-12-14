@@ -58,10 +58,12 @@ fn ad_labels(graph: &Graph, profile: NativeProfile) -> Vec<AdAtomType> {
                 Element::N => AdAtomType::N,
                 Element::O if atom.formal_charge <= 0 => AdAtomType::OA,
                 Element::O => AdAtomType::O,
+                // Sulfur with at most two neighbours accepts; sulfonyl S stays `S`.
                 Element::S
-                    if graph.adj[i]
-                        .iter()
-                        .all(|&(j, _)| graph.atoms[j].element != Element::H) =>
+                    if graph.adj[i].len() <= 2
+                        && graph.adj[i]
+                            .iter()
+                            .all(|&(j, _)| graph.atoms[j].element != Element::H) =>
                 {
                     AdAtomType::SA
                 }

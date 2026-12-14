@@ -332,6 +332,7 @@ pub(crate) fn parse_json(text: &str) -> Result<Json, String> {
 // --------------------------------------------------------------- arguments
 
 const LEGACY_PRESET_ID: &str = "legacy@1";
+const RESIDENT_WIDE_PRESET_ID: &str = "resident-wide@1";
 
 struct ScreenScientificDefaults {
     backend: BackendKind,
@@ -372,8 +373,11 @@ struct ScreenArgs {
     out_dir: String,
     parquet_dir: Option<PathBuf>,
     parquet_preview: Option<parquet::Shared>,
+    /// `--result-schema v1`: canonical `fd-result-v1` instead of the preview.
+    canonical_results: bool,
     ferrum_s0_rescore: bool,
     preset: Option<&'static str>,
+    preset_auto_exhaustiveness: bool,
     backend: BackendKind,
     cuda_mapping: CudaMappingKind,
     resident_mc: bool,
@@ -484,7 +488,9 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--shard-count",
         "--out-dir",
         "--parquet-dir",
+        "--result-schema",
         "--preset",
+        "--policy-preset",
         "--backend",
         "--cuda-mapping",
         "--search-strategy",
@@ -566,13 +572,20 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
     }
     // Keep defaults separate from flags so optimizer and CUDA mapping
     // selection can distinguish omitted options from explicit overrides.
-    let (preset, defaults) = match values.get("--preset").map(String::as_str) {
+    if values.contains_key("--preset") && values.contains_key("--policy-preset") {
+        return Err(usage_err(
+            "--preset and --policy-preset are aliases; pass one",
+        ));
+    }
+    let preset_raw = values.get("--preset").or(values.get("--policy-preset"));
+    let (preset, defaults) = match preset_raw.map(String::as_str) {
         None => (None, DEFAULT_SCREEN_SCIENCE),
         Some(LEGACY_PRESET_ID) => (Some(LEGACY_PRESET_ID), &LEGACY_V1_SCIENCE),
+        Some(RESIDENT_WIDE_PRESET_ID) => (Some(RESIDENT_WIDE_PRESET_ID), &LEGACY_V1_SCIENCE),
         Some(other) => {
-            return Err(usage_err(format!(
-                "unsupported --preset '{other}'; choose {LEGACY_PRESET_ID}"
-            )))
+            let message =
+                format!("unsupported --preset '{other}'; choose legacy@1, resident-wide@1");
+            return Err(usage_err(message));
         }
     };
     let backend = match values.get("--backend").map(String::as_str) {
@@ -585,6 +598,13 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             )))
         }
     };
+    let resident_wide = preset == Some(RESIDENT_WIDE_PRESET_ID);
+    if resident_wide {
+        if backend != BackendKind::Cuda {
+            return Err(usage_err("resident-wide@1 requires --backend cuda"));
+        }
+        resident_mc = true;
+    }
     let devices = match values.get("--devices") {
         Some(_) if values.contains_key("--device-ordinal") => {
             return Err(usage_err(
@@ -671,7 +691,15 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         defaults.local_evals,
     )?;
     let cpu_budget = parse_cpu_thread_budget(values.get("--cpu-threads"))?;
-    validate_resident_budget_value(resident_mc, mc_steps, local_evals)?;
+    validate_resident_budget_value(
+        resident_mc,
+        if resident_wide && mc_steps == BudgetValue::Auto {
+            BudgetValue::Explicit(crate::dock::resolve_resident_mc_auto_steps(13))
+        } else {
+            mc_steps
+        },
+        local_evals,
+    )?;
     let scoring = ScoringKind::parse(
         values
             .get("--scoring")
@@ -680,6 +708,15 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         fd_cli::capability::Operation::Screen,
         backend,
     )?;
+    if resident_wide {
+        fd_cli::scientific_policy::PolicyPreset::ResidentWideV1
+            .check_compatible(
+                fd_cli::capability::Backend::Cuda,
+                search_strategy.as_str(),
+                scoring.profile(),
+            )
+            .map_err(usage_err)?;
+    }
     let refine_direct = RefineDirectMode::parse(
         values
             .get("--refine-direct")
@@ -732,6 +769,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
                 .ok_or_else(|| usage_err(format!("{flag} requires positive MiB without overflow"))),
         }
     };
+    let mut sharded = false;
     let (shard_index, shard_count) =
         match (values.get("--shard-index"), values.get("--shard-count")) {
             (None, None) => (0, 1),
@@ -748,6 +786,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
                     )));
                 }
                 resume = true;
+                sharded = true;
                 (index, count)
             }
             _ => {
@@ -766,14 +805,51 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         .cloned()
         .ok_or_else(|| usage_err("screen requires --out-dir DIR"))?;
     let parquet_dir = values.get("--parquet-dir").map(PathBuf::from);
+    // Only the canonical CPU path resumes through the journal; shards stay out.
+    let canonical_requested = values.get("--result-schema").map(String::as_str) == Some("v1");
     if let Some(path) = &parquet_dir {
-        if backend != BackendKind::Cpu || resume {
-            return Err(usage_err(
-                "screen --parquet-dir requires CPU and does not support resume or shards",
-            ));
+        if backend != BackendKind::Cpu || sharded || (resume && !canonical_requested) {
+            return Err(usage_err(if canonical_requested {
+                "screen --parquet-dir requires CPU and does not support shards; resume requires --result-schema v1"
+            } else {
+                "screen --parquet-dir requires CPU and does not support resume or shards; resume requires --result-schema v1"
+            }));
         }
-        result_dataset::check_destination(path, Path::new(&out_dir)).map_err(usage_err)?;
+        if resume {
+            // The journal decides whether an existing dataset is its own commitment.
+            result_dataset::check_destination_separate(path, Path::new(&out_dir))
+                .map_err(usage_err)?;
+        } else {
+            result_dataset::check_destination(path, Path::new(&out_dir)).map_err(usage_err)?;
+        }
     }
+    let canonical_results = match values.get("--result-schema").map(String::as_str) {
+        None => false,
+        Some(schema @ ("preview" | "v1")) => {
+            if parquet_dir.is_none() {
+                return Err(usage_err("--result-schema requires --parquet-dir"));
+            }
+            // Only the fresh CPU independent-MC hard-grid path is canonical so far.
+            // Canonical rows come from the strict hard-reference finalizer, so
+            // only `--refine-direct rescore` is qualified in this slice.
+            if schema == "v1"
+                && (refine_direct != RefineDirectMode::Rescore
+                    || search_strategy != SearchStrategyKind::Mc
+                    || refine_selection.is_some()
+                    || values.contains_key("--refine-scoring"))
+            {
+                return Err(usage_err(
+                    "screen --result-schema v1 supports only independent MC search (--search-strategy mc) with --refine-direct rescore and no --refine-scoring or --refine-top-k",
+                ));
+            }
+            schema == "v1"
+        }
+        Some(other) => {
+            return Err(usage_err(format!(
+                "unsupported --result-schema '{other}'; choose preview or v1"
+            )))
+        }
+    };
     let ferrum_s0_rescore = match values.get("--refine-scoring").map(String::as_str) {
         None => false,
         Some("ferrum-s0")
@@ -791,8 +867,10 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         out_dir,
         parquet_dir,
         parquet_preview: None,
+        canonical_results,
         ferrum_s0_rescore,
         preset,
+        preset_auto_exhaustiveness: resident_wide && !values.contains_key("--exhaustiveness"),
         backend,
         cuda_mapping,
         resident_mc,
@@ -805,7 +883,9 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             && !ragged_mc
             && !values.contains_key("--cuda-mapping"),
         // The explicit host-ragged kernel requires full BFGS.
-        auto_optimizer: !values.contains_key("--optimizer") && (!ragged_mc || resident_mc),
+        auto_optimizer: !resident_wide
+            && !values.contains_key("--optimizer")
+            && (!ragged_mc || resident_mc),
         search_strategy,
         rmsd_metric,
         device_ordinal,
@@ -818,7 +898,11 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         exhaustiveness: parse_pos_usize(
             values.get("--exhaustiveness"),
             "--exhaustiveness",
-            defaults.exhaustiveness,
+            if resident_wide {
+                crate::dock::DEFAULT_RESIDENT_MC_EXHAUSTIVENESS
+            } else {
+                defaults.exhaustiveness
+            },
         )?,
         num_modes: parse_pos_usize(values.get("--num-modes"), "--num-modes", defaults.num_modes)?,
         mc_steps,
@@ -1047,6 +1131,14 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             opt_ins: SearchOptIns {
                 device_diversity: cfg.device_diversity,
                 parquet_dir: cfg.parquet_dir.clone(),
+                canonical_results: cfg.canonical_results,
+                auto_budget: if cfg.preset == Some(RESIDENT_WIDE_PRESET_ID) {
+                    crate::dock::AutoBudgetPolicy::CudaResidentWideV1 {
+                        auto_exhaustiveness: cfg.preset_auto_exhaustiveness,
+                    }
+                } else {
+                    crate::dock::AutoBudgetPolicy::DofScaledV1
+                },
                 ..SearchOptIns::default()
             },
         };
@@ -1098,7 +1190,15 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
                         other => get_u64(other, "seed", index, true)?,
                     }
                 }
-                "exhaustiveness" => dock.exhaustiveness = get_usize(&value, &key, index, false)?,
+                "exhaustiveness" => {
+                    dock.exhaustiveness = get_usize(&value, &key, index, false)?;
+                    if cfg.preset == Some(RESIDENT_WIDE_PRESET_ID) {
+                        dock.opt_ins.auto_budget =
+                            crate::dock::AutoBudgetPolicy::CudaResidentWideV1 {
+                                auto_exhaustiveness: false,
+                            };
+                    }
+                }
                 "mc_steps" => dock.mc_steps = parse_budget_json(&value, &key, index)?,
                 "local_evals" => dock.local_evals = parse_budget_json(&value, &key, index)?,
                 "num_modes" => dock.num_modes = get_usize(&value, &key, index, false)?,
@@ -1137,12 +1237,19 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             .join(&id)
             .to_string_lossy()
             .into_owned();
-        validate_resident_budget_value(dock.resident_mc, dock.mc_steps, dock.local_evals)
-            .map_err(|(code, message)| (code, format!("task '{id}': {message}")))?;
         let check_steps = match dock.mc_steps {
             BudgetValue::Explicit(n) => n,
+            BudgetValue::Auto if cfg.preset == Some(RESIDENT_WIDE_PRESET_ID) => {
+                crate::dock::resolve_resident_mc_auto_steps(13)
+            }
             BudgetValue::Auto => 32,
         };
+        validate_resident_budget_value(
+            dock.resident_mc,
+            BudgetValue::Explicit(check_steps),
+            dock.local_evals,
+        )
+        .map_err(|(code, message)| (code, format!("task '{id}': {message}")))?;
         let check_evals = match dock.local_evals {
             BudgetValue::Explicit(n) => n,
             BudgetValue::Auto => 128,
@@ -1373,6 +1480,18 @@ fn ragged_descriptor_bytes(chains: usize) -> Option<u64> {
         .checked_add(std::mem::size_of::<fd_cuda::FdLocalOptConfigF32>() as u64)
 }
 
+/// Packed bytes of one task, or `None` when it cannot join a ragged launch.
+fn ragged_task_bytes(task: &PreparedDock, launch_profile: DeviceLaunchProfile) -> Option<u64> {
+    if !task.supports_ragged_host_mc(launch_profile) {
+        return None;
+    }
+    task.cuda_workspace_device_bytes()?
+        .checked_add(ragged_descriptor_bytes(task.cfg.exhaustiveness)?)
+}
+
+/// All packed offsets address arrays of elements at least four bytes wide.
+const RAGGED_PACK_BYTE_CAP: u64 = (u32::MAX as u64) * 4;
+
 /// The existing reservation must already cover the extra packed descriptors.
 /// A task that fits solo remains admissible even at a tight device budget.
 fn can_pack_ragged<'a>(
@@ -1385,33 +1504,21 @@ fn can_pack_ragged<'a>(
     };
     let mut bytes = 0_u64;
     for task in tasks {
-        if !task.supports_ragged_host_mc(launch_profile) {
-            return false;
-        }
-        let Some(required) = task
-            .cuda_workspace_device_bytes()
-            .and_then(|ws| ws.checked_add(ragged_descriptor_bytes(task.cfg.exhaustiveness)?))
-            .and_then(|ws| ws.checked_add(bytes))
+        let Some(required) =
+            ragged_task_bytes(task, launch_profile).and_then(|b| b.checked_add(bytes))
         else {
             return false;
         };
         bytes = required;
     }
-    // All packed offsets address arrays of elements at least four bytes wide.
-    bytes <= reserved_bytes && bytes <= u64::from(u32::MAX) * 4
+    bytes <= reserved_bytes && bytes <= RAGGED_PACK_BYTE_CAP
 }
 
-fn cuda_batch_groups<'a>(
-    cfg: &ScreenArgs,
-    attempts: &'a [TaskAttempt],
+/// Group attempts by homogeneous key, preserving first-occurrence order.
+fn homogeneous_groups<'a>(
+    attempts: impl Iterator<Item = &'a TaskAttempt>,
     live: &BTreeMap<usize, Live>,
-    launch_profile: Option<DeviceLaunchProfile>,
-    reserved_bytes: u64,
 ) -> Vec<(bool, Vec<&'a TaskAttempt>)> {
-    if cfg.ragged_mc {
-        return vec![(true, attempts.iter().collect())];
-    }
-    // Preserve the order of the first occurrence of each homogeneous key.
     let mut indices = BTreeMap::new();
     let mut groups: Vec<(bool, Vec<_>)> = Vec::new();
     for attempt in attempts {
@@ -1424,17 +1531,85 @@ fn cuda_batch_groups<'a>(
         });
         groups[index].1.push(attempt);
     }
-    if cfg.auto_ragged
-        && groups.len() > 1
-        && can_pack_ragged(
-            attempts.iter().map(|a| &live[&(a.id.0 as usize)].prepared),
-            launch_profile,
-            reserved_bytes,
-        )
-    {
+    groups
+}
+
+/// Pick, in input order, the eligible tasks whose summed packed bytes fit the
+/// existing reservation and the u32 offset ceiling. Ineligible or oversize
+/// tasks are skipped, not fatal.
+fn ragged_subset<'a>(
+    attempts: &'a [TaskAttempt],
+    live: &BTreeMap<usize, Live>,
+    launch_profile: DeviceLaunchProfile,
+    reserved_bytes: u64,
+) -> Vec<&'a TaskAttempt> {
+    let limit = reserved_bytes.min(RAGGED_PACK_BYTE_CAP);
+    let mut bytes = 0_u64;
+    let mut subset = Vec::new();
+    for attempt in attempts {
+        let Some(required) =
+            ragged_task_bytes(&live[&(attempt.id.0 as usize)].prepared, launch_profile)
+                .and_then(|b| b.checked_add(bytes))
+                .filter(|&b| b <= limit)
+        else {
+            continue;
+        };
+        bytes = required;
+        subset.push(attempt);
+    }
+    subset
+}
+
+fn cuda_batch_groups<'a>(
+    cfg: &ScreenArgs,
+    attempts: &'a [TaskAttempt],
+    live: &BTreeMap<usize, Live>,
+    launch_profile: Option<DeviceLaunchProfile>,
+    reserved_bytes: u64,
+) -> Vec<(bool, Vec<&'a TaskAttempt>)> {
+    if cfg.ragged_mc {
         return vec![(true, attempts.iter().collect())];
     }
-    groups
+    let groups = homogeneous_groups(attempts.iter(), live);
+    if !cfg.auto_ragged || groups.len() <= 1 {
+        return groups;
+    }
+    let Some(launch_profile) = launch_profile else {
+        return groups;
+    };
+    if can_pack_ragged(
+        attempts.iter().map(|a| &live[&(a.id.0 as usize)].prepared),
+        Some(launch_profile),
+        reserved_bytes,
+    ) {
+        return vec![(true, attempts.iter().collect())];
+    }
+    // One mixed subset, kept only when it plans fewer launches than the
+    // homogeneous grouping; the remainder keeps legacy homogeneous groups.
+    let subset = ragged_subset(attempts, live, launch_profile, reserved_bytes);
+    if subset.len() < 2 {
+        return groups;
+    }
+    // `subset` is a subsequence of `attempts` in input order, so one cursor
+    // identifies membership in a single pass.
+    let mut chosen = subset.iter().peekable();
+    let remainder = homogeneous_groups(
+        attempts.iter().filter(|a| {
+            if chosen.peek().is_some_and(|s| std::ptr::eq(**s, *a)) {
+                chosen.next();
+                false
+            } else {
+                true
+            }
+        }),
+        live,
+    );
+    if 1 + remainder.len() >= groups.len() {
+        return groups;
+    }
+    let mut planned = vec![(true, subset)];
+    planned.extend(remainder);
+    planned
 }
 
 pub(super) fn task_spec(
@@ -1626,7 +1801,7 @@ fn drive_cached(
 }
 
 struct WriteJob {
-    parquet: Option<(parquet::Shared, usize)>,
+    parquet: Option<(parquet::Shared, usize, Vec<Option<u64>>)>,
     attempt: TaskAttempt,
     id: String,
     prepared: PreparedDock,
@@ -1705,7 +1880,9 @@ fn finish_job(job: WriteJob) -> WriteAck {
         )
     };
     let outcome = claim.and_then(|()| match &parquet {
-        Some((preview, ordinal)) => parquet::with_task(preview, &id, *ordinal, finish),
+        Some((preview, ordinal, prior)) => {
+            parquet::with_task(preview, &id, *ordinal, prior, finish)
+        }
         None => finish(),
     });
     let (record, status) = match outcome {
@@ -2690,11 +2867,12 @@ fn drive_loop(
                         .remove(&index)
                         .ok_or_else(|| exec_err("missing prepared payload for output ticket"))?;
                     screen_journal::observe(cfg, &tasks[index], run.total_evaluations())?;
+                    let prior = screen_journal::prior_attempts(cfg, &tasks[index])?;
                     writer.submit(WriteJob {
                         parquet: cfg
                             .parquet_preview
                             .as_ref()
-                            .map(|preview| (Arc::clone(preview), tasks[index].ordinal)),
+                            .map(|preview| (Arc::clone(preview), tasks[index].ordinal, prior)),
                         attempt,
                         id: tasks[index].id.clone(),
                         prepared: entry.prepared,
@@ -3916,7 +4094,14 @@ fn recovered_result(failed: usize, total: usize) -> Result<(), (u8, String)> {
     Ok(())
 }
 
-fn parquet_preflight(tasks: &[TaskDef], mixed: bool) -> Result<(), (u8, String)> {
+/// Admit the batch against the shared Parquet caps. Canonical runs also record
+/// each JSON box identity, using `None` when a box cannot load so the task
+/// terminates through normal preparation.
+fn parquet_preflight(
+    tasks: &[TaskDef],
+    mixed: bool,
+    canonical: bool,
+) -> Result<result_dataset::screen::Admitted, (u8, String)> {
     if tasks.len() > parquet::MAX_TASKS {
         return Err(usage_err(format!(
             "screen --parquet-dir supports at most {} tasks",
@@ -3924,10 +4109,18 @@ fn parquet_preflight(tasks: &[TaskDef], mixed: bool) -> Result<(), (u8, String)>
         )));
     }
 
-    let mut inputs = BTreeMap::new();
+    let mut inputs: BTreeMap<&String, Option<parquet::InputSize>> = BTreeMap::new();
     let mut capacity = parquet::Capacity::default();
+    let mut boxes: BTreeMap<String, Option<String>> = BTreeMap::new();
     for task in tasks {
         let dock = &task.dock;
+        if canonical {
+            if let BoxSpec::JsonFile(path) = &dock.box_spec {
+                boxes
+                    .entry(path.clone())
+                    .or_insert_with(|| result_dataset::screen::json_box_identity(path));
+            }
+        }
         for path in [&dock.receptor_path, &dock.ligand_path] {
             inputs.entry(path).or_insert_with(|| {
                 // The usual screen preparation reports unreadable or invalid
@@ -3946,7 +4139,93 @@ fn parquet_preflight(tasks: &[TaskDef], mixed: bool) -> Result<(), (u8, String)>
                 .map_err(|err| usage_err(format!("task '{}': {err}", task.id)))?;
         }
     }
-    Ok(())
+    Ok(result_dataset::screen::Admitted {
+        prepared: inputs
+            .into_iter()
+            .map(|(path, size)| (path.clone(), size))
+            .collect(),
+        boxes,
+    })
+}
+
+/// Terminal facts of every manifest task, in manifest order, for the canonical
+/// writer. Completed tasks and `no_valid_pose` runs are matched with the run
+/// record captured at their finalization.
+fn canonical_terminals<'a>(
+    cfg: &ScreenArgs,
+    tasks: &'a [TaskDef],
+    records: &'a [TaskRecord],
+) -> Result<Vec<result_dataset::screen::Terminal<'a>>, Box<dyn std::error::Error>> {
+    if tasks.len() != records.len() {
+        return Err("screen terminal records do not cover the manifest".into());
+    }
+    tasks
+        .iter()
+        .zip(records)
+        .map(|(task, record)| canonical_terminal(cfg, task, record, Vec::new()))
+        .collect()
+}
+
+/// Terminal facts of one task for the canonical writer.
+fn canonical_terminal<'a>(
+    cfg: &ScreenArgs,
+    task: &'a TaskDef,
+    record: &'a TaskRecord,
+    prior_attempts: Vec<Option<u64>>,
+) -> Result<result_dataset::screen::Terminal<'a>, Box<dyn std::error::Error>> {
+    let budget = |value: BudgetValue| match value {
+        BudgetValue::Auto => "auto".to_owned(),
+        BudgetValue::Explicit(n) => n.to_string(),
+    };
+    {
+        if task.id != record.id {
+            return Err("screen terminal record does not match its manifest task".into());
+        }
+        let dock = &task.dock;
+        let mut policy = BTreeMap::new();
+        for (key, value) in [
+            ("backend", dock.backend.as_str().to_owned()),
+            ("scoring_profile", dock.scoring.as_str().to_owned()),
+            ("optimizer", cfg.requested_optimizer().to_owned()),
+            (
+                "search_strategy",
+                dock.search_strategy.strategy_id_str().to_owned(),
+            ),
+            ("refine_direct", cfg.refine_direct.as_str().to_owned()),
+            ("rmsd_metric", dock.rmsd_metric.as_str().to_owned()),
+            ("spacing_angstrom", dock.spacing.to_string()),
+            ("num_modes", dock.num_modes.to_string()),
+            ("chains_requested", dock.exhaustiveness.to_string()),
+            ("mc_steps", budget(dock.mc_steps)),
+            ("local_evals", budget(dock.local_evals)),
+        ] {
+            policy.insert(key.to_owned(), value);
+        }
+        Ok(result_dataset::screen::Terminal {
+            id: &task.id,
+            ordinal: task.ordinal,
+            completed: record.status == "completed",
+            cancelled: record.status == "cancelled",
+            kind: record.failure_kind,
+            search_evaluations: record.total_evaluations,
+            direct_evaluations: record.direct_refine_evaluations,
+            evaluations_complete: record.evaluations_complete,
+            prior_attempts,
+            receptor_path: &dock.receptor_path,
+            ligand_path: &dock.ligand_path,
+            requested_box: match &dock.box_spec {
+                BoxSpec::JsonFile(path) => result_dataset::screen::RequestedBox::Json(path),
+                BoxSpec::Explicit { center, size } => {
+                    result_dataset::screen::RequestedBox::Explicit([
+                        center.x, center.y, center.z, size.x, size.y, size.z,
+                    ])
+                }
+            },
+            seed: dock.seed,
+            requested_modes: dock.num_modes,
+            policy,
+        })
+    }
 }
 
 fn publish_parquet(
@@ -3960,6 +4239,10 @@ fn publish_parquet(
         .ok_or("screen Parquet collector still has active writers")?
         .into_inner()
         .map_err(|_| "screen Parquet collector failed")?;
+    if preview.is_canonical() {
+        let terminals = canonical_terminals(cfg, tasks, records)?;
+        return preview.publish_canonical(&terminals);
+    }
     for (task, record) in tasks.iter().zip(records) {
         if task.id != record.id {
             return Err("screen terminal record does not match its manifest task".into());
@@ -4019,9 +4302,15 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let mut tasks = parse_manifest(&text, &base, &cfg)?;
     if let Some(path) = &cfg.parquet_dir {
-        parquet_preflight(&tasks, cfg.ferrum_s0_rescore)?;
-        cfg.parquet_preview =
-            Some(parquet::Preview::new(path.clone(), cfg.ferrum_s0_rescore).map_err(exec_err)?);
+        let admitted = parquet_preflight(&tasks, cfg.ferrum_s0_rescore, cfg.canonical_results)?;
+        cfg.parquet_preview = Some(
+            if cfg.canonical_results {
+                parquet::Preview::new_canonical(path.clone(), admitted)
+            } else {
+                parquet::Preview::new(path.clone(), cfg.ferrum_s0_rescore)
+            }
+            .map_err(exec_err)?,
+        );
     }
     let available_cores = std::thread::available_parallelism().map_or(1, usize::from);
     cfg.configure_output_worker(tasks.len(), available_cores);
@@ -4051,9 +4340,34 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             .iter()
             .map(|task| (task.ordinal, task.id.as_str()))
             .collect();
+        if let Some(path) = cfg.parquet_dir.as_deref().filter(|_| cfg.canonical_results) {
+            // A new journal never adopts an existing dataset: refuse before
+            // creating any output. A root without a journal log (even with a
+            // private directory left by an interrupted header) starts a new
+            // journal; an existing journal decides below.
+            if !journal::has_journal_log(&out_dir).map_err(exec_err)? {
+                result_dataset::check_destination(path, &out_dir).map_err(usage_err)?;
+            }
+        }
         let journal = journal::Journal::open(&out_dir, &plan, &expected).map_err(exec_err)?;
-        if let Some(failed) = journal.recover_batch().map_err(exec_err)? {
+        if let Some(preview) = &cfg.parquet_preview {
+            if journal.is_canonical() {
+                parquet::Preview::bind_journal(preview, journal.run_id()).map_err(|e| {
+                    exec_err(format!("cannot bind the canonical result collector ({e})"))
+                })?;
+            }
+        }
+        if let Some(failed) = screen_journal::recover(&cfg, &journal, &tasks).map_err(exec_err)? {
             return recovered_result(failed, tasks.len());
+        }
+        if let Some(path) = cfg
+            .parquet_dir
+            .as_deref()
+            .filter(|_| journal.is_canonical())
+        {
+            // Not yet finalized: a dataset already at the destination has no
+            // durable commitment and is never adopted or replaced.
+            result_dataset::check_destination(path, &out_dir).map_err(usage_err)?;
         }
         let mut pending = Vec::new();
         for task in &tasks {
@@ -4206,7 +4520,24 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
                 journal.batch_binding()
             ),
         );
-        journal.finish(&summary, &batch, failed).map_err(exec_err)?;
+        if journal.is_canonical() {
+            let destination = cfg
+                .parquet_dir
+                .as_deref()
+                .ok_or_else(|| exec_err("canonical journal requires --parquet-dir"))?;
+            let run_id = journal.run_id().to_owned();
+            let preflight = screen_journal::measured_preflight(&cfg, &tasks).map_err(exec_err)?;
+            let digest =
+                screen_journal::stage_dataset(destination, &journal, tasks.len(), &preflight)
+                    .map_err(exec_err)?;
+            journal
+                .finish_with(&summary, &batch, failed, Some(digest), |digest| {
+                    screen_journal::adopt_dataset(destination, &run_id, digest, None)
+                })
+                .map_err(exec_err)?;
+        } else {
+            journal.finish(&summary, &batch, failed).map_err(exec_err)?;
+        }
     } else {
         write_atomic_artifact(&out_dir, "batch_summary.tsv", "tsv", summary.as_bytes())
             .map_err(exec_err)?;
@@ -4220,7 +4551,10 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .filter(|r| r.status == "completed")
         .count();
     let not_completed = outcome.records.len() - completed;
-    if let Some(preview) = cfg.parquet_preview.take() {
+    // A journaled canonical run already published its dataset ahead of the
+    // batch completion marker.
+    let journaled_dataset = cfg.journal.is_some() && cfg.canonical_results;
+    if let Some(preview) = cfg.parquet_preview.take().filter(|_| !journaled_dataset) {
         publish_parquet(preview, &cfg, &tasks, &outcome.records, not_completed == 0)
             .map_err(|error| exec_err(format!(
                 "native screen batch manifest published at {}. Could not complete Parquet dataset publication at {} ({error})",
@@ -4402,6 +4736,805 @@ mod tests {
         let report = fs::read_to_string(output.join("batch_manifest.json")).unwrap();
         assert!(report.contains(r#""verified_tasks_reused": 1"#));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Cells of every canonical row, ignoring the columns derived from the
+    /// run id, so two runs of one request compare equal.
+    #[cfg(target_os = "linux")]
+    fn canonical_projection(dataset: &Path) -> Vec<String> {
+        use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use arrow_array::Array;
+        let mut rows = Vec::new();
+        for table in ["molecules", "conformers", "tasks", "poses"] {
+            let file =
+                fs::File::open(dataset.join(format!("chunks/000000/{table}.parquet"))).unwrap();
+            for batch in ParquetRecordBatchReaderBuilder::try_new(file)
+                .unwrap()
+                .build()
+                .unwrap()
+            {
+                let batch = batch.unwrap();
+                for row in 0..batch.num_rows() {
+                    let cells: Vec<_> = batch
+                        .schema()
+                        .fields()
+                        .iter()
+                        .zip(batch.columns())
+                        .filter(|(field, _)| {
+                            !matches!(
+                                field.name().as_str(),
+                                "run_id" | "pose_id" | "parent_pose_id" | "evaluations"
+                            )
+                        })
+                        .map(|(field, column)| {
+                            format!("{}={:?}", field.name(), column.slice(row, 1))
+                        })
+                        .collect();
+                    rows.push(format!("{table}:{}", cells.join("|")));
+                }
+            }
+        }
+        rows
+    }
+
+    /// Effort of each attempt of `id` as the journal recorded it: known only
+    /// when both the search and refinement counters were complete.
+    #[cfg(target_os = "linux")]
+    fn journal_attempt_spent(ledger: &str, id: &str) -> Vec<Option<u64>> {
+        fn number(line: &str, key: &str) -> u64 {
+            let at = line.find(key).unwrap() + key.len();
+            line[at..]
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        }
+        let mut attempts: Vec<Option<u64>> = Vec::new();
+        for line in ledger
+            .lines()
+            .filter(|l| l.contains(&format!(r#""task_id":"{id}""#)) && l.contains(r#""kind":""#))
+        {
+            let attempt = number(line, r#""attempt":"#) as usize;
+            if line.contains(r#""kind":"intent""#) {
+                attempts.push(None);
+            } else if line.contains(r#""work":{"#) {
+                let done = line.contains(r#""search_complete":true"#)
+                    && line.contains(r#""refinement_complete":true"#);
+                attempts[attempt - 1] = done.then(|| {
+                    number(line, r#""search_evaluations":"#)
+                        + number(line, r#""refinement_evaluations":"#)
+                });
+            }
+        }
+        attempts
+    }
+
+    #[cfg(target_os = "linux")]
+    fn canonical_resume_args(dir: &Path, name: &str) -> Vec<String> {
+        let fixture = format!(
+            "{}/../../fixtures/pdb_complexes/3ptb",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let manifest = dir.join("request.json");
+        if !manifest.exists() {
+            let tiny = format!(
+                r#"{{"task_id":"tiny","receptor":"{fixture}/receptor.fdmol","ligand":"{fixture}/ligand.fdmol","box":{{"center":[-1.8555,14.366,16.748],"size":[0.5,0.5,0.5]}}}}"#
+            );
+            let missing = format!(
+                r#"{{"task_id":"missing","receptor":"{fixture}/absent.fdmol","ligand":"{fixture}/ligand.fdmol","box_json":"{fixture}/box.json"}}"#
+            );
+            let good = |id: &str, seed: u32| {
+                format!(
+                    r#"{{"task_id":"{id}","seed":{seed},"receptor":"{fixture}/receptor.fdmol","ligand":"{fixture}/ligand.fdmol","box_json":"{fixture}/box.json"}}"#
+                )
+            };
+            fs::write(
+                &manifest,
+                format!(
+                    "[{},{tiny},{missing},{}]",
+                    good("good-1", 3),
+                    good("good-2", 9)
+                ),
+            )
+            .unwrap();
+        }
+        [
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--out-dir",
+            dir.join(format!("{name}-out")).to_str().unwrap(),
+            "--parquet-dir",
+            dir.join(format!("{name}-ds")).to_str().unwrap(),
+            "--result-schema",
+            "v1",
+            "--refine-direct",
+            "rescore",
+            "--resume",
+            "--exhaustiveness",
+            "2",
+            "--mc-steps",
+            "2",
+            "--local-evals",
+            "48",
+            "--num-modes",
+            "2",
+            "--spacing",
+            "1",
+            "--cpu-threads",
+            "1",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    /// Entry of the interrupted process: runs the screen until the journal
+    /// boundary named by the environment exits it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonical_resume_child() {
+        if let Some(args) = std::env::var_os("FD_TEST_SCREEN_ARGS") {
+            let args: Vec<String> = args
+                .to_str()
+                .unwrap()
+                .split('\n')
+                .map(str::to_owned)
+                .collect();
+            let _ = run(&args);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct OwnedResumeScratch(PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl OwnedResumeScratch {
+        fn new(tag: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let pid = std::process::id();
+            Self::create_in(&std::env::temp_dir(), |_| {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                format!("fd-screen-canonical-{tag}-{pid}-{nanos}-{seq}")
+            })
+        }
+
+        fn create_in(base: &Path, mut next_name: impl FnMut(u32) -> String) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            for attempt in 0..64 {
+                let path = base.join(next_name(attempt));
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("cannot create scratch directory ({e})"),
+                }
+            }
+            panic!("no unused scratch directory name");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for OwnedResumeScratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_receipt_counts(
+        out: &Path,
+        dataset: &Path,
+        expected_total: usize,
+        expected_not_completed: usize,
+        context: &str,
+    ) {
+        let summary = fs::read_to_string(out.join("batch_summary.tsv")).unwrap();
+        let mut summary_lines = summary.lines();
+        let header = summary_lines.next().unwrap();
+        assert!(
+            header.starts_with("task_id\tstatus\t"),
+            "{context}: {header}"
+        );
+        let mut summary_total = 0usize;
+        let mut summary_not_completed = 0usize;
+        for row in summary_lines {
+            let mut cols = row.split('\t');
+            let _id = cols.next().unwrap();
+            let status = cols.next().unwrap();
+            summary_total += 1;
+            if status != "completed" {
+                summary_not_completed += 1;
+            }
+        }
+        assert_eq!(
+            (summary_total, summary_not_completed),
+            (expected_total, expected_not_completed),
+            "{context}: batch_summary.tsv"
+        );
+
+        let batch_raw = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
+        let batch_obj = journal::Object::from_json(parse_json(&batch_raw).unwrap()).unwrap();
+        let accounting =
+            journal::Object::from_json(batch_obj.get("accounting").unwrap().clone()).unwrap();
+        let manifest_total = accounting.usize("tasks_total").unwrap();
+        let manifest_completed = accounting.usize("completed").unwrap();
+        let manifest_failed = accounting.usize("failed").unwrap();
+        let manifest_cancelled = accounting.usize("cancelled").unwrap();
+        assert_eq!(
+            manifest_completed + manifest_failed + manifest_cancelled,
+            manifest_total,
+            "{context}: batch_manifest.json accounting"
+        );
+        assert_eq!(
+            (manifest_total, manifest_failed + manifest_cancelled),
+            (expected_total, expected_not_completed),
+            "{context}: batch_manifest.json"
+        );
+
+        let journal_raw = fs::read_to_string(out.join("journal.jsonl")).unwrap();
+        let mut sealed_not_completed = BTreeMap::new();
+        let mut committed_not_completed = 0usize;
+        let mut committed_total = 0usize;
+        let mut finalized_failed = None;
+        for line in journal_raw.lines() {
+            let obj = journal::Object::from_json(parse_json(line).unwrap()).unwrap();
+            let event = journal::Object::from_json(obj.get("event").unwrap().clone()).unwrap();
+            match event.string("kind").unwrap() {
+                "sealed" => {
+                    let ord = event.usize("ordinal").unwrap();
+                    let att = event.usize("attempt").unwrap();
+                    let rec =
+                        journal::Object::from_json(event.get("record").unwrap().clone()).unwrap();
+                    sealed_not_completed
+                        .insert((ord, att), rec.string("status").unwrap() != "completed");
+                }
+                "committed" => {
+                    let ord = event.usize("ordinal").unwrap();
+                    let att = event.usize("attempt").unwrap();
+                    committed_total += 1;
+                    if *sealed_not_completed
+                        .get(&(ord, att))
+                        .expect("committed seal")
+                    {
+                        committed_not_completed += 1;
+                    }
+                }
+                "finalized" => {
+                    finalized_failed = Some(event.usize("failed").unwrap());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            (committed_total, committed_not_completed, finalized_failed),
+            (
+                expected_total,
+                expected_not_completed,
+                Some(expected_not_completed)
+            ),
+            "{context}: journal.jsonl"
+        );
+
+        let histories = parquet::read_histories(dataset);
+        let ds_not_completed = histories.iter().filter(|h| h.status != "Completed").count();
+        assert_eq!(
+            (histories.len(), ds_not_completed),
+            (expected_total, expected_not_completed),
+            "{context}: canonical dataset"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonical_resume_survives_exit_at_every_journal_boundary() {
+        let _guard = journal::JOURNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch = OwnedResumeScratch::new("boundaries");
+        let dir = &scratch.0;
+        let existing = dir.join("collide");
+        fs::create_dir(&existing).unwrap();
+        let sentinel = existing.join("keep.txt");
+        fs::write(&sentinel, b"intact").unwrap();
+        let owned_inner = {
+            let inner = OwnedResumeScratch::create_in(dir, |attempt| {
+                if attempt == 0 {
+                    "collide".to_owned()
+                } else {
+                    format!("fresh-{attempt}")
+                }
+            });
+            assert_eq!(inner.0, dir.join("fresh-1"));
+            inner.0.clone()
+        };
+        assert!(!owned_inner.exists());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"intact");
+        fs::remove_file(&sentinel).unwrap();
+        fs::remove_dir(&existing).unwrap();
+
+        let reference = canonical_resume_args(dir, "reference");
+        let failed = run(&reference).unwrap_err();
+        let baseline = parquet::read_histories(&dir.join("reference-ds"));
+        let expected_total = baseline.len();
+        let expected_not_completed = baseline.iter().filter(|t| t.status != "Completed").count();
+        assert_eq!((expected_total, expected_not_completed), (4, 2));
+        let expected_err = format!(
+            "{expected_not_completed} of {expected_total} tasks did not complete; see batch_summary.tsv"
+        );
+        assert_eq!(failed, (1, expected_err.clone()));
+        assert_receipt_counts(
+            &dir.join("reference-out"),
+            &dir.join("reference-ds"),
+            expected_total,
+            expected_not_completed,
+            "reference",
+        );
+        let expected = canonical_projection(&dir.join("reference-ds"));
+        assert!(!expected.is_empty());
+        let events = fs::read_to_string(dir.join("reference-out/journal.jsonl")).unwrap();
+        assert_eq!(events.matches(r#""kind":"committed""#).count(), 4);
+
+        // Journal-wide windows before the first task result are covered by the
+        // journal's own boundary test; these are the windows that involve a
+        // sealed canonical record, the final dataset or the batch marker.
+        let points = [
+            "after_observed",
+            "before_seal",
+            "after_seal",
+            "after_task_publication",
+            "before_finalized",
+            "after_finalized",
+            "after_dataset",
+            "after_manifest",
+        ];
+        for point in points {
+            let args = canonical_resume_args(dir, point);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "screen::tests::canonical_resume_child",
+                    "--nocapture",
+                ])
+                .env("FD_TEST_SCREEN_ARGS", args.join("\n"))
+                .env("FD_TEST_SCREEN_JOURNAL_CRASH", point)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(91), "{point}: {output:?}");
+            let out = dir.join(format!("{point}-out"));
+            let dataset = dir.join(format!("{point}-ds"));
+            // The batch completion marker never precedes a finished dataset.
+            if out.join("batch_manifest.json").exists() {
+                assert!(dataset.join("manifest.json").exists(), "{point}");
+            }
+            if matches!(point, "before_finalized" | "after_finalized") {
+                assert!(!dataset.exists(), "{point}: published before commitment");
+                // The staged copy survives the crash and is reused or replaced.
+                assert!(
+                    fs::read_dir(dir).unwrap().any(|entry| entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".fd-stage-")),
+                    "{point}: no staged dataset"
+                );
+            }
+            let prefix = fs::read(out.join("journal.jsonl")).unwrap_or_default();
+            let failed = run(&args).unwrap_err();
+            assert_eq!(failed, (1, expected_err.clone()), "{point}");
+            assert_receipt_counts(
+                &out,
+                &dataset,
+                expected_total,
+                expected_not_completed,
+                point,
+            );
+            let ledger = fs::read(out.join("journal.jsonl")).unwrap();
+            assert!(ledger.starts_with(&prefix), "{point}");
+            let events = String::from_utf8(ledger).unwrap();
+            // One terminal per task, whatever was interrupted.
+            for id in ["good-1", "tiny", "missing", "good-2"] {
+                let committed = r#""kind":"committed","ordinal":"#;
+                let count = events
+                    .lines()
+                    .filter(|line| {
+                        line.contains(committed) && line.contains(&format!(r#""task_id":"{id}""#))
+                    })
+                    .count();
+                assert_eq!(count, 1, "{point}: {id}");
+            }
+            let actual = canonical_projection(&dataset);
+            assert_eq!(actual.len(), expected.len(), "{point}");
+            // Attempt history and work legitimately differ for a task whose
+            // earlier attempt was interrupted; they are checked below.
+            let history = |cell: &&str| {
+                !["work_evaluations=", "attempts=", "attempt_id="]
+                    .iter()
+                    .any(|name| cell.starts_with(name))
+            };
+            for (left, right) in actual.iter().zip(&expected) {
+                for (a, b) in left
+                    .split('|')
+                    .filter(history)
+                    .zip(right.split('|').filter(history))
+                {
+                    assert_eq!(a, b, "{point}");
+                }
+            }
+            let resumed = parquet::read_histories(&dataset);
+            let baseline = parquet::read_histories(&dir.join("reference-ds"));
+            let ledger = fs::read_to_string(out.join("journal.jsonl")).unwrap();
+            let mut interrupted = 0;
+            for (got, want) in resumed.iter().zip(&baseline) {
+                assert_eq!((&got.task_id, &got.status), (&want.task_id, &want.status));
+                let journal = journal_attempt_spent(&ledger, &got.task_id);
+                // A preparation rejection records no attempt for the journal's
+                // last one; every other task records one per journal attempt.
+                let recorded = journal.len() - usize::from(got.status == "Rejected");
+                assert_eq!(got.attempts.len(), recorded, "{point}: {got:?}");
+                for (i, (id, ordinal, status, spent)) in got.attempts.iter().enumerate() {
+                    assert_eq!(id, &format!("{}#attempt-{i}", got.task_id), "{point}");
+                    assert_eq!(*ordinal, i as u64, "{point}");
+                    if i + 1 < journal.len() {
+                        assert_eq!(status, "Failed", "{point}");
+                        assert_eq!(*spent, journal[i], "{point}: {got:?}");
+                    }
+                }
+                // Task effort is the checked sum, unknown if any part is.
+                let sum = got
+                    .attempts
+                    .iter()
+                    .try_fold(0u64, |sum, a| a.3.and_then(|n| sum.checked_add(n)));
+                if !got.attempts.is_empty() {
+                    assert_eq!(got.work, sum, "{point}: {got:?}");
+                }
+                // Poses belong to the final attempt of their task.
+                let last = format!("{}#attempt-{}", got.task_id, journal.len() - 1);
+                assert!(got.poses.iter().all(|(_, attempt)| *attempt == last));
+                assert_eq!(got.poses.len(), want.poses.len(), "{point}");
+                if journal.len() > 1 {
+                    interrupted += 1;
+                    if got.status == "Completed" {
+                        // The same seed repeats the same final work.
+                        assert_eq!(
+                            got.attempts.last().map(|a| a.3),
+                            want.attempts.last().map(|a| a.3),
+                            "{point}"
+                        );
+                    }
+                }
+            }
+            // Tasks in flight at the crash resume as a later attempt; tasks
+            // committed before it are never re-run.
+            let in_flight = !matches!(
+                point,
+                "before_finalized" | "after_finalized" | "after_dataset" | "after_manifest"
+            );
+            assert_eq!(interrupted > 0, in_flight, "{point}");
+            if matches!(point, "after_observed" | "before_seal") {
+                // Observed search work without refinement is unknown, not zero.
+                for task in resumed.iter().filter(|t| t.attempts.len() > 1) {
+                    assert_eq!(task.attempts[0].3, None, "{point}");
+                    assert_eq!(task.work, None, "{point}");
+                }
+            }
+            assert!(out.join("batch_manifest.json").exists(), "{point}");
+            let stale: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".fd-stage-"))
+                .collect();
+            assert!(stale.is_empty(), "{point}: {stale:?}");
+        }
+        // A lone completed task sealed but not committed: the interrupted
+        // attempt is fully observed, so its effort is known and repeats.
+        let single = dir.join("single.json");
+        let request = fs::read_to_string(dir.join("request.json")).unwrap();
+        let first = &request[1..request.find(r#"},{"task_id":"tiny""#).unwrap() + 1];
+        fs::write(&single, format!("[{first}]")).unwrap();
+        let mut args = canonical_resume_args(dir, "known");
+        let at = args.iter().position(|a| a == "--manifest").unwrap() + 1;
+        args[at] = single.to_str().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "screen::tests::canonical_resume_child",
+                "--nocapture",
+            ])
+            .env("FD_TEST_SCREEN_ARGS", args.join("\n"))
+            .env("FD_TEST_SCREEN_JOURNAL_CRASH", "after_task_publication")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(91), "{output:?}");
+        run(&args).unwrap();
+        let known = &parquet::read_histories(&dir.join("known-ds"))[0];
+        assert_eq!(known.attempts.len(), 2, "{known:?}");
+        let (_, _, status, spent) = &known.attempts[0];
+        assert_eq!((status.as_str(), spent.is_some()), ("Failed", true));
+        assert_eq!(known.attempts[1].3, *spent, "{known:?}");
+        assert_eq!(known.work, spent.map(|n| 2 * n));
+        assert!(known
+            .poses
+            .iter()
+            .all(|(_, a)| a == &format!("{}#attempt-1", known.task_id)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonical_resume_without_journal_log_refuses_existing_dataset_before_any_output() {
+        let _guard = journal::JOURNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch = OwnedResumeScratch::new("headerless");
+        let dir = &scratch.0;
+        let out = dir.join("headerless-out");
+        let dataset = dir.join("headerless-ds");
+        // An interrupted header publication leaves only the private directory.
+        let private = out.join(".screen-journal");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("header-stale"), b"partial").unwrap();
+        fs::create_dir(&dataset).unwrap();
+        fs::write(dataset.join("keep.txt"), b"prior").unwrap();
+        let names = |path: &Path| {
+            let mut names: Vec<String> = fs::read_dir(path)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let args = canonical_resume_args(dir, "headerless");
+        let (code, message) = run(&args).unwrap_err();
+        assert_eq!(code, 2, "{message}");
+        assert!(
+            message.contains("--parquet-dir must name a new directory"),
+            "{message}"
+        );
+        assert_eq!(names(&out), [".screen-journal"]);
+        assert_eq!(names(&private), ["header-stale"]);
+        assert_eq!(fs::read(private.join("header-stale")).unwrap(), b"partial");
+        assert_eq!(names(&dataset), ["keep.txt"]);
+        assert_eq!(fs::read(dataset.join("keep.txt")).unwrap(), b"prior");
+
+        // The same root with an unused destination starts a new journal.
+        let mut args = args;
+        let at = args.iter().position(|a| a == "--parquet-dir").unwrap() + 1;
+        let fresh = dir.join("headerless-fresh-ds");
+        args[at] = fresh.to_str().unwrap().to_owned();
+        let (code, message) = run(&args).unwrap_err();
+        assert_eq!(code, 1, "{message}");
+        assert!(out.join("journal.jsonl").is_file());
+        assert!(fresh.join("manifest.json").is_file());
+        assert_eq!(parquet::read_histories(&fresh).len(), 4);
+        assert_eq!(fs::read(dataset.join("keep.txt")).unwrap(), b"prior");
+        assert_eq!(names(&dataset), ["keep.txt"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonical_resume_rejects_inconsistent_staged_terminal_before_journal_commit() {
+        use crate::dock::{DockGrid, EnsemblePoses, PreparedDock, RefinementSpend, TotalClock};
+
+        let _guard = journal::JOURNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch = OwnedResumeScratch::new("precommit-seal");
+        let dir = &scratch.0;
+        let fixture = format!(
+            "{}/../../fixtures/pdb_complexes/3ptb",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let manifest_path = dir.join("two.json");
+        let entry = |id: &str, seed: u32| {
+            format!(
+                r#"{{"task_id":"{id}","seed":{seed},"receptor":"{fixture}/receptor.fdmol","ligand":"{fixture}/ligand.fdmol","box_json":"{fixture}/box.json"}}"#
+            )
+        };
+        let manifest_text = format!("[{},{}]", entry("t0", 3), entry("t1", 9));
+        fs::write(&manifest_path, &manifest_text).unwrap();
+
+        let out_dir = dir.join("out");
+        let dataset = dir.join("ds");
+        let cli_args = [
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--parquet-dir",
+            dataset.to_str().unwrap(),
+            "--result-schema",
+            "v1",
+            "--refine-direct",
+            "rescore",
+            "--resume",
+            "--exhaustiveness",
+            "2",
+            "--mc-steps",
+            "2",
+            "--local-evals",
+            "48",
+            "--num-modes",
+            "2",
+            "--spacing",
+            "1",
+            "--cpu-threads",
+            "1",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+
+        {
+            let mut cfg = parse_args(&cli_args).unwrap();
+            let mut tasks = parse_manifest(&manifest_text, dir, &cfg).unwrap();
+            let admitted = parquet_preflight(&tasks, false, true).unwrap();
+            let preview = parquet::Preview::new_canonical(dataset.clone(), admitted).unwrap();
+            let plan = screen_journal::plan(&cfg, &mut tasks).unwrap();
+            let expected: Vec<_> = tasks
+                .iter()
+                .map(|task| (task.ordinal, task.id.as_str()))
+                .collect();
+            let journal = journal::Journal::open(&out_dir, &plan, &expected).unwrap();
+            parquet::Preview::bind_journal(&preview, journal.run_id()).unwrap();
+            cfg.parquet_preview = Some(preview.clone());
+            cfg.journal = Some(std::sync::Arc::new(std::sync::Mutex::new(journal)));
+
+            let stage_and_capture = |cfg: &ScreenArgs,
+                                     base_def: &TaskDef,
+                                     attempt: usize,
+                                     capture_id: &str|
+             -> (TaskDef, TaskRecord) {
+                let mut def = base_def.clone();
+                def.journal_attempt = attempt;
+                let stage = cfg
+                    .journal
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .stage_path(def.ordinal, attempt);
+                def.dock.out_dir = stage.to_string_lossy().into_owned();
+                screen_journal::intent(cfg, &def).unwrap();
+                let prep = PreparedDock::prepare(&def.dock).unwrap();
+                let grid = DockGrid::build_for_dock(&prep, None).unwrap();
+                let search_run = prep.search(&grid, None, grid.charge).unwrap();
+                let search_evals = search_run.total_evaluations();
+                screen_journal::observe(cfg, &def, search_evals).unwrap();
+                let prior = screen_journal::prior_attempts(cfg, &def).unwrap();
+                let mut spend = RefinementSpend::default();
+                let summary = parquet::with_task(&preview, capture_id, def.ordinal, &prior, || {
+                    prep.finish_nodes_with_refinement_spend(
+                        grid.nodes(),
+                        search_run,
+                        "miss",
+                        TotalClock::Phases,
+                        RefineDirectMode::Rescore,
+                        None,
+                        EnsemblePoses::Omit,
+                        &mut spend,
+                    )
+                })
+                .unwrap();
+                let row = TaskRecord {
+                    id: def.id.clone(),
+                    status: "completed",
+                    failure_kind: "",
+                    message: String::new(),
+                    best_score: Some(summary.best_reported_score),
+                    modes_written: summary.modes_written,
+                    total_evaluations: summary.total_evaluations,
+                    evaluations_complete: true,
+                    direct_refine_evaluations: summary.direct_refine_evaluations,
+                    cache: Cache::Miss,
+                    ligand_atoms: Some(prep.ligand_atom_count()),
+                    torsions: Some(prep.torsion_count()),
+                    ligand_bucket: ligand_bucket_name(
+                        prep.ligand_atom_count(),
+                        prep.torsion_count(),
+                    ),
+                    prepare_ms: 1.0,
+                    grid_build_ms: 1.0,
+                    search_ms: 1.0,
+                    write_ms: 1.0,
+                    refine_direct_ms: spend.ms,
+                    cuda_timings: None,
+                    total_ms: 4.0 + spend.ms,
+                    attempts: attempt,
+                };
+                (def, row)
+            };
+
+            let (t0_def, t0_row) = stage_and_capture(&cfg, &tasks[0], 1, "t0");
+            screen_journal::commit(&cfg, &t0_def, t0_row, None).unwrap();
+            assert!(out_dir.join("tasks/t0/canonical/manifest.json").exists());
+
+            // Attempt 1 has modes_written disagreeing with the staged canonical pose rows.
+            let (t1_a1, mut bad_modes) = stage_and_capture(&cfg, &tasks[1], 1, "t1");
+            bad_modes.modes_written += 1;
+            let err = screen_journal::commit(&cfg, &t1_a1, bad_modes, None)
+                .err()
+                .expect("inconsistent modes_written must fail before journal commit");
+            assert_eq!(err.0, 1);
+            assert!(
+                err.1
+                    .contains("staged canonical result disagrees with journal terminal"),
+                "{err:?}"
+            );
+
+            // Attempt 2 has incomplete effort accounting disagreeing with the staged attempt row.
+            let (t1_a2, mut bad_spent) = stage_and_capture(&cfg, &tasks[1], 2, "t1");
+            bad_spent.evaluations_complete = false;
+            let err = screen_journal::commit(&cfg, &t1_a2, bad_spent, None)
+                .err()
+                .expect("inconsistent spent work must fail before journal commit");
+            assert_eq!(err.0, 1);
+            assert!(
+                err.1
+                    .contains("staged canonical result disagrees with journal terminal"),
+                "{err:?}"
+            );
+
+            // Attempt 3 captured rows under another task id at the same ordinal.
+            let (t1_a3, honest_row) = stage_and_capture(&cfg, &tasks[1], 3, "t0");
+            let err = screen_journal::commit(&cfg, &t1_a3, honest_row, None)
+                .err()
+                .expect("mismatched captured task_id must fail before journal commit");
+            assert_eq!(err.0, 1);
+            assert!(
+                err.1
+                    .contains("staged canonical result disagrees with journal terminal"),
+                "{err:?}"
+            );
+
+            assert!(!out_dir.join("tasks/t1").exists());
+            let locked = cfg.journal.as_ref().unwrap().lock().unwrap();
+            assert!(locked.terminal(0).is_some());
+            assert!(locked.terminal(1).is_none());
+            let raw = fs::read_to_string(out_dir.join("journal.jsonl")).unwrap();
+            assert_eq!(
+                raw.lines()
+                    .filter(|l| {
+                        l.contains(r#""task_id":"t1""#)
+                            && (l.contains(r#""kind":"sealed""#)
+                                || l.contains(r#""kind":"committed""#))
+                    })
+                    .count(),
+                0
+            );
+        }
+
+        // Resuming recovers committed t0 without rerunning it and completes t1 on attempt 4.
+        run(&cli_args).unwrap();
+        assert_eq!(result_dataset::validate(&dataset).unwrap(), 4);
+        let histories = parquet::read_histories(&dataset);
+        assert_eq!(histories.len(), 2);
+        assert_eq!(histories[0].task_id, "t0");
+        assert_eq!(histories[0].attempts.len(), 1);
+        assert_eq!(histories[0].attempts[0].2, "Succeeded");
+        assert_eq!(histories[1].task_id, "t1");
+        assert_eq!(histories[1].attempts.len(), 4);
+        for retry in 0..3 {
+            assert_eq!(
+                histories[1].attempts[retry],
+                (
+                    format!("t1#attempt-{retry}"),
+                    retry as u64,
+                    "Failed".into(),
+                    None
+                )
+            );
+        }
+        assert_eq!(histories[1].attempts[3].0, "t1#attempt-3");
+        assert_eq!(histories[1].attempts[3].1, 3);
+        assert_eq!(histories[1].attempts[3].2, "Succeeded");
+        assert!(histories[1].attempts[3].3.is_some_and(|n| n > 0));
+        assert_eq!(histories[1].work, None);
+        assert!(histories[1]
+            .poses
+            .iter()
+            .all(|(_, attempt)| attempt == "t1#attempt-3"));
     }
 
     #[test]
@@ -5233,6 +6366,107 @@ mod tests {
     }
 
     #[test]
+    fn auto_packing_keeps_one_mixed_subset_only_when_it_reduces_launches() {
+        let base = [
+            "--manifest",
+            "m",
+            "--out-dir",
+            "o",
+            "--backend",
+            "cuda",
+            "--exhaustiveness",
+            "72",
+        ]
+        .map(str::to_owned);
+        let cfg = parse_args(&base).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let build = |names: &[&str]| {
+            let rows = names.iter().enumerate().map(|(i, name)| {
+                format!(r#"{{"task_id":"t{i}","seed":{i},"ligand":"{name}_ligand.fdmol","receptor":"mini_receptor.fdmol","box":{{"center":[0,0,0],"size":[24,24,24]}}}}"#)
+            }).collect::<Vec<_>>().join(",");
+            let tasks = parse_manifest(&format!("[{rows}]"), &fixtures, &cfg).unwrap();
+            let mut live = BTreeMap::new();
+            let mut attempts = Vec::new();
+            for (index, task) in tasks.iter().enumerate() {
+                let (prepared, key, grid_bytes, spec) = prepare_one(index, task, false).0.unwrap();
+                live.insert(
+                    index,
+                    Live {
+                        ligand_atoms: prepared.ligand_atom_count(),
+                        torsions: prepared.torsion_count(),
+                        ligand_bucket: String::new(),
+                        prepared,
+                        key,
+                        grid_bytes,
+                    },
+                );
+                attempts.push(TaskAttempt {
+                    id: spec.id,
+                    attempt: fd_optim::streaming::AttemptId(0),
+                    rng_key: index as u64,
+                    budget: spec.budget,
+                });
+            }
+            (live, attempts)
+        };
+        let profile = DeviceLaunchProfile::default();
+        let plan = |live: &BTreeMap<usize, Live>, attempts: &[TaskAttempt], reserved| {
+            let groups = cuda_batch_groups(&cfg, attempts, live, Some(profile), reserved);
+            // Every attempt is dispatched exactly once.
+            let mut ids: Vec<u64> = groups
+                .iter()
+                .flat_map(|(_, rows)| rows.iter().map(|a| a.id.0))
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, (0..attempts.len() as u64).collect::<Vec<_>>());
+            groups
+                .into_iter()
+                .map(|(ragged, rows)| (ragged, rows.iter().map(|a| a.id.0).collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        };
+        let bytes = |live: &BTreeMap<usize, Live>, i: usize| {
+            ragged_task_bytes(&live[&i].prepared, profile).unwrap()
+        };
+
+        // Mixed: the middle task is ineligible (warp mapping), the rest pack.
+        let (mut live, attempts) = build(&["rigid", "one_torsion", "two_torsion"]);
+        live.get_mut(&1).unwrap().prepared.cfg.exhaustiveness = 1;
+        let eligible = bytes(&live, 0) + bytes(&live, 2);
+        assert_eq!(
+            plan(&live, &attempts, eligible),
+            [(true, vec![0, 2]), (false, vec![1])]
+        );
+        // Tight: the reservation fits only the first eligible task, so no
+        // mixed subset forms and the legacy homogeneous groups remain.
+        assert_eq!(
+            plan(&live, &attempts, bytes(&live, 0)),
+            [(false, vec![0]), (false, vec![1]), (false, vec![2])]
+        );
+        // Zero cap behaves like the legacy path.
+        assert_eq!(
+            plan(&live, &attempts, 0),
+            [(false, vec![0]), (false, vec![1]), (false, vec![2])]
+        );
+        // Tail: input order wins and an oversize third task is skipped.
+        let (live, attempts) = build(&["rigid", "one_torsion", "two_torsion"]);
+        let two = bytes(&live, 0) + bytes(&live, 1);
+        assert_eq!(
+            plan(&live, &attempts, two),
+            [(true, vec![0, 1]), (false, vec![2])]
+        );
+        // All compatible and everything fits: the existing single pack.
+        let all = two + bytes(&live, 2);
+        assert_eq!(plan(&live, &attempts, all), [(true, vec![0, 1, 2])]);
+        // No launch reduction (two groups, subset leaves one): legacy groups.
+        let (mut live, attempts) = build(&["rigid", "rigid", "one_torsion"]);
+        live.get_mut(&2).unwrap().prepared.cfg.exhaustiveness = 1;
+        assert_eq!(
+            plan(&live, &attempts, bytes(&live, 0) * 2),
+            [(false, vec![0, 1]), (false, vec![2])]
+        );
+    }
+
+    #[test]
     fn ragged_search_modes_preserve_the_requested_global_controller() {
         let args = [
             "--manifest",
@@ -5269,6 +6503,174 @@ mod tests {
             assert!(parsed.ragged_mc);
             assert_eq!(parsed.resident_mc, resident);
         }
+    }
+
+    #[test]
+    fn screen_wide_preset_is_opt_in_and_preserves_task_overrides() {
+        let base = [
+            "--manifest",
+            "m.json",
+            "--out-dir",
+            "out",
+            "--backend",
+            "cuda",
+        ];
+        let parse = |extra: &[&str]| {
+            parse_args(
+                &base
+                    .iter()
+                    .chain(extra)
+                    .map(|s| (*s).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let legacy = parse(&["--resident-mc"]).unwrap();
+        assert_eq!(legacy.exhaustiveness, 8);
+        assert_eq!(legacy.preset, None);
+
+        let wide = parse(&["--policy-preset", "resident-wide@1"]).unwrap();
+        assert!(wide.resident_mc);
+        assert_eq!(wide.exhaustiveness, 256);
+        assert!(!wide.auto_optimizer);
+        assert!(wide.preset_auto_exhaustiveness);
+        assert_eq!(wide.mc_steps, BudgetValue::Auto);
+        assert_eq!(wide.local_evals, BudgetValue::Auto);
+
+        let text = r#"{"tasks":[
+            {"task_id":"a","receptor":"r","ligand":"l","box":{"center":[0,0,0],"size":[9,9,9]}},
+            {"task_id":"b","receptor":"r","ligand":"l","box":{"center":[0,0,0],"size":[9,9,9]},"exhaustiveness":11,"mc_steps":7,"local_evals":40}
+        ]}"#;
+        let tasks = parse_manifest(text, Path::new("."), &wide).unwrap();
+        assert_eq!(
+            tasks[0].dock.opt_ins.auto_budget,
+            crate::dock::AutoBudgetPolicy::CudaResidentWideV1 {
+                auto_exhaustiveness: true,
+            }
+        );
+        assert_eq!(tasks[1].dock.exhaustiveness, 11);
+        assert_eq!(tasks[1].dock.mc_steps, BudgetValue::Explicit(7));
+        assert_eq!(tasks[1].dock.local_evals, BudgetValue::Explicit(40));
+        assert_eq!(
+            tasks[1].dock.opt_ins.auto_budget,
+            crate::dock::AutoBudgetPolicy::CudaResidentWideV1 {
+                auto_exhaustiveness: false,
+            }
+        );
+        assert!(parse(&[
+            "--policy-preset",
+            "resident-wide@1",
+            "--search-strategy",
+            "csa"
+        ])
+        .is_err());
+        let cpu = [
+            "--manifest",
+            "m.json",
+            "--out-dir",
+            "out",
+            "--policy-preset",
+            "resident-wide@1",
+        ];
+        assert!(parse_args(&cpu.map(str::to_owned)).is_err());
+    }
+
+    fn prepared_wide_tasks(extra: &[&str], overrides: &str) -> (ScreenArgs, Vec<TaskDef>) {
+        let args = [
+            "--manifest",
+            "m.json",
+            "--out-dir",
+            "out",
+            "--backend",
+            "cuda",
+        ];
+        let cfg = parse_args(
+            &args
+                .iter()
+                .chain(extra)
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let text = format!(
+            r#"{{"tasks":[{{"task_id":"a","receptor":"receptor.fdmol","ligand":"ligand.fdmol","box":{{"center":[0,0,0],"size":[9,9,9]}}{overrides}}}]}}"#
+        );
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/3ptb");
+        let tasks = parse_manifest(&text, &base, &cfg).unwrap();
+        (cfg, tasks)
+    }
+
+    #[test]
+    fn resident_wide_opt00_boundary() {
+        // 250 torsions are 256 DOF, the dense BFGS limit.
+        let resolve = |extra: &[&str], torsions| {
+            let (_, tasks) = prepared_wide_tasks(extra, "");
+            tasks[0].dock.optimizer_for_ligand(torsions)
+        };
+        const WIDE: [&str; 2] = ["--policy-preset", "resident-wide@1"];
+        let with = |optimizer| [WIDE[0], WIDE[1], "--optimizer", optimizer];
+
+        assert_eq!(resolve(&WIDE, 250).unwrap(), OptimizerVariant::Opt00Bfgs);
+        let (code, message) = resolve(&WIDE, 251).unwrap_err();
+        assert_eq!(code, 2);
+        assert!(message.contains("ligand DOF 257"), "{message}");
+        assert!(message.contains("--optimizer opt01"), "{message}");
+        assert!(!message.contains("opt02"), "{message}");
+        assert!(!message.contains("opt03"), "{message}");
+
+        for torsions in [250, 251] {
+            assert_eq!(
+                resolve(&with("opt01"), torsions).unwrap(),
+                OptimizerVariant::Opt01Lbfgs
+            );
+        }
+        assert_eq!(
+            resolve(&with("opt00"), 250).unwrap(),
+            OptimizerVariant::Opt00Bfgs
+        );
+        assert!(resolve(&with("opt00"), 251).is_err());
+        let (_, message) = resolve(&with("opt00"), 251).unwrap_err();
+        assert!(!message.contains("opt02"), "{message}");
+        assert!(!message.contains("opt03"), "{message}");
+
+        for control in [
+            &[][..],
+            &["--resident-mc"],
+            &["--policy-preset", "legacy@1"],
+        ] {
+            assert_eq!(
+                resolve(control, 250).unwrap(),
+                OptimizerVariant::Opt00Bfgs,
+                "{control:?}"
+            );
+            assert_eq!(
+                resolve(control, 251).unwrap(),
+                OptimizerVariant::Opt01Lbfgs,
+                "{control:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_wide_replay_identity() {
+        let digest = |global: &[&str], overrides: &str| {
+            let mut extra = vec!["--policy-preset", "resident-wide@1"];
+            extra.extend_from_slice(global);
+            let (cfg, mut tasks) = prepared_wide_tasks(&extra, overrides);
+            screen_journal::plan(&cfg, &mut tasks).unwrap().digest
+        };
+        let global = ["--exhaustiveness", "256"];
+        let task = r#","exhaustiveness":256"#;
+        let auto = digest(&[], "");
+        let explicit_global = digest(&global, "");
+        let explicit_task = digest(&[], task);
+
+        assert_ne!(auto, explicit_global);
+        assert_ne!(auto, explicit_task);
+        // Same effective task policy, whichever level spelled it.
+        assert_eq!(explicit_global, explicit_task);
+        assert_eq!(auto, digest(&[], ""));
+        assert_eq!(explicit_global, digest(&global, ""));
     }
 
     #[test]
@@ -5448,5 +6850,63 @@ mod tests {
         // `write_ms` is the finish time left after refinement, never negative.
         assert!(ack.record.write_ms >= 0.0);
         let _ = fs::remove_dir_all(scratch);
+    }
+
+    #[test]
+    fn preview_preflight_skips_box_identity() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/3ptb");
+        let rec = fixture
+            .join("receptor.fdmol")
+            .to_string_lossy()
+            .into_owned();
+        let lig = fixture.join("ligand.fdmol").to_string_lossy().into_owned();
+        let valid_box = fixture.join("box.json").to_string_lossy().into_owned();
+        let missing_box = fixture
+            .join("missing-box-for-preflight-test.json")
+            .to_string_lossy()
+            .into_owned();
+        assert!(!Path::new(&missing_box).exists());
+
+        let cfg = parse_args(
+            &[
+                "--manifest",
+                "unused",
+                "--out-dir",
+                "unused",
+                "--refine-direct",
+                "rescore",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let manifest = format!(
+            r#"{{"tasks":[
+                {{"task_id":"ok","receptor":"{rec}","ligand":"{lig}","box_json":"{valid_box}"}},
+                {{"task_id":"missing","receptor":"{rec}","ligand":"{lig}","box_json":"{missing_box}"}}
+            ]}}"#
+        );
+        let tasks = parse_manifest(&manifest, Path::new("."), &cfg).unwrap();
+
+        let preview = parquet_preflight(&tasks, false, false).unwrap();
+        assert!(preview.boxes.is_empty());
+
+        let canonical = parquet_preflight(&tasks, false, true).unwrap();
+        assert_eq!(preview.prepared, canonical.prepared);
+        assert_eq!(canonical.boxes.len(), 2);
+        let expected_box = result_dataset::screen::json_box_identity(&valid_box);
+        assert!(expected_box.is_some());
+        assert_eq!(canonical.boxes.get(&valid_box), Some(&expected_box));
+        assert_eq!(canonical.boxes.get(&missing_box), Some(&None));
+
+        let over_max = vec![tasks[0].clone(); parquet::MAX_TASKS + 1];
+        assert!(parquet_preflight(&over_max, false, false).is_err());
+
+        let mut missing_only = tasks[1].clone();
+        missing_only.ordinal = 0;
+        let outcome = drive(&cfg, &[missing_only], None).unwrap();
+        assert_eq!(outcome.records.len(), 1);
+        assert_eq!(outcome.records[0].status, "failed");
+        assert_eq!(outcome.records[0].failure_kind, "preparation");
     }
 }

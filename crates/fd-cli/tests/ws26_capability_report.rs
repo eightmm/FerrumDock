@@ -58,6 +58,13 @@ fn admission_rows_are_unique_and_match_every_resolver_combination() {
                                 .then_some(Scope::SingleSeedMcOpt00)
                         );
                     }
+                    if operation == Operation::Dock && profile == Profile::Ad4 {
+                        assert_eq!(
+                            resolved.as_ref().ok().map(|r| r.scope),
+                            (mode == ObjectiveMode::Grid).then_some(Scope::SingleSeedMcOpt00),
+                            "{request:?}",
+                        );
+                    }
                     if operation == Operation::Minimize && profile == Profile::Ad4 {
                         assert_eq!(
                             resolved.is_ok(),

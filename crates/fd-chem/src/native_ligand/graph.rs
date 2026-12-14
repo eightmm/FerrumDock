@@ -22,6 +22,33 @@ pub(crate) struct Graph<A = NativeAtom> {
     pub aromatic_donor: Vec<bool>,
 }
 
+/// Neutral four-coordinate sulfonyl sulfur: two terminal neutral `=O` and two
+/// single bonds. This is the only admitted multiple-bond cumulation.
+pub(super) fn is_sulfonyl(
+    adj: &[Vec<(usize, usize)>],
+    bonds: &[Bond],
+    atom: impl Fn(usize) -> (Element, i8),
+    i: usize,
+) -> bool {
+    let edges = &adj[i];
+    atom(i) == (Element::S, 0)
+        && edges.len() == 4
+        && edges
+            .iter()
+            .filter(|&&(j, e)| {
+                bonds[e].order == BondOrder::Double
+                    && atom(j) == (Element::O, 0)
+                    && adj[j].len() == 1
+            })
+            .count()
+            == 2
+        && edges
+            .iter()
+            .filter(|&&(_, e)| bonds[e].order == BondOrder::Single)
+            .count()
+            == 2
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Hybrid {
     Linear,
@@ -179,6 +206,11 @@ impl Graph<TopologyAtom> {
                 .sum::<usize>()
                 + usize::from(aromatic && !g.aromatic_donor[i]);
             let atom = &g.atoms[i];
+            let valence = if g.is_sulfonyl(i) {
+                valence.hexavalent()
+            } else {
+                valence
+            };
             let deficit = valence
                 .hydrogen_deficit(
                     atom.id,
@@ -274,13 +306,17 @@ impl Graph<TopologyAtom> {
             .map(|edges| edges.iter().any(|&(_, e)| aromatic[e]))
             .collect();
         let mut perception = Vec::with_capacity(self.bonds.len());
+        // Sulfonyl sulfur is sp3 with no lone pair: its S=O bonds do not conjugate.
+        let sulfonyl: Vec<_> = (0..self.atoms.len()).map(|i| self.is_sulfonyl(i)).collect();
         let pi: Vec<_> = self
             .adj
             .iter()
-            .map(|edges| {
-                edges
-                    .iter()
-                    .any(|&(_, e)| self.bonds[e].order != BondOrder::Single)
+            .enumerate()
+            .map(|(i, edges)| {
+                !sulfonyl[i]
+                    && edges
+                        .iter()
+                        .any(|&(_, e)| self.bonds[e].order != BondOrder::Single)
             })
             .collect();
         let heavy_degree: Vec<_> = self
@@ -308,7 +344,8 @@ impl Graph<TopologyAtom> {
                         })
                 });
             let lone_pair = |i: usize| {
-                self.atoms[i].formal_charge <= 0
+                !sulfonyl[i]
+                    && self.atoms[i].formal_charge <= 0
                     && matches!(self.atoms[i].element, Element::N | Element::O | Element::S)
             };
             let conjugated_single = bond.order == BondOrder::Single
@@ -351,20 +388,39 @@ impl Graph<TopologyAtom> {
                     matches!(order, BondOrder::Double | BondOrder::Triple).then_some(order)
                 })
                 .collect();
-            if multiple.len() > 1 || (aromatic && !multiple.is_empty()) {
+            let sulfonyl = sulfonyl[i];
+            if !sulfonyl && (multiple.len() > 1 || (aromatic && !multiple.is_empty())) {
                 return Err(Error::Atom(
                     self.atoms[i].id,
                     "unsupported cumulated or exocyclic aromatic multiple bond",
                 ));
             }
             self.hybrid[i] = match multiple.as_slice() {
+                _ if sulfonyl => Hybrid::Tetrahedral,
                 [BondOrder::Triple] => Hybrid::Linear,
                 [BondOrder::Double] => Hybrid::Planar,
                 _ if aromatic || self.delocalized_nitrogen[i] => Hybrid::Planar,
+                // A neutral hydroxyl/ether oxygen next to a pi system (phenol,
+                // ester, acid) is sp2 in the RDKit Gasteiger assignment.
+                [] if self.atoms[i].element == Element::O
+                    && self.atoms[i].formal_charge == 0
+                    && self.adj[i].iter().any(|&(j, _)| pi[j]) =>
+                {
+                    Hybrid::Planar
+                }
                 _ => Hybrid::Tetrahedral,
             };
         }
         Ok(perception)
+    }
+
+    fn is_sulfonyl(&self, i: usize) -> bool {
+        is_sulfonyl(
+            &self.adj,
+            &self.bonds,
+            |j| (self.atoms[j].element, self.atoms[j].formal_charge),
+            i,
+        )
     }
 
     fn bond_error(&self, bond: &Bond, why: &'static str) -> Error {

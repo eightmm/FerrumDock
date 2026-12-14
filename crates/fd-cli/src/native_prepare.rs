@@ -1,6 +1,7 @@
 //! `prepare-ligand-native`: pure-Rust ligand preparation to `ligand.pdbqt` +
 //! `ligand.fdmol` + `preparation.json`.
 
+use crate::native_prep_cache::{self, Bundle, Cache, Kind, Resolved};
 use crate::{CliError, Options};
 use fd_chem::gateway::SdfVersion;
 use fd_chem::native_embedding::{embed, parse_sdf_2d, parse_smiles, EmbedOptions};
@@ -11,25 +12,25 @@ use fd_chem::native_ligand::{
 };
 use fd_chem::{load_prepared_molecule, sha256_hex, Element};
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write as _};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub(super) const HELP: &str = "ferrumdock prepare-ligand-native (--sdf PATH [--sdf-version v2000|v3000] [--2d] | --smiles TEXT) --out-dir DIR [--seed N] [--scoring vina|vinardo|ad4] [--hydrogens keep|complete] [--overwrite]\n\
+pub(super) const HELP: &str = "ferrumdock prepare-ligand-native (--sdf PATH [--sdf-version v2000|v3000] [--2d] | --smiles TEXT) --out-dir DIR [--seed N] [--scoring vina|vinardo|ad4] [--hydrogens keep|complete] [--cache-dir DIR] [--overwrite]\n\
      Prepare one ligand with the built-in native chemistry (no Python/RDKit/Meeko).\n\
      --sdf reads one 3D record (or a declared 2D record with --2d); --smiles embeds one conformer.\n\
      Writes ligand.pdbqt, ligand.fdmol and preparation.json, then reloads and validates them.\n\
      --hydrogens complete adds missing hydrogens to a 3D SDF only. --seed applies to embedding.\n\
+     --cache-dir reuses a verified content-addressed preparation (key: input digest + options + version).\n\
      Existing outputs are never replaced without --overwrite. Defaults: vina, keep, seed 0.\n";
 
-const FDMOL_NAME: &str = "ligand.fdmol";
 const REPORT_NAME: &str = "preparation.json";
 
 fn exec(error: impl std::fmt::Display) -> CliError {
     CliError::execution(error)
 }
 
-enum Source {
+pub(crate) enum Source {
     Sdf3d(Vec<u8>, SdfVersion),
     Sdf2d(Vec<u8>),
     Smiles(String),
@@ -92,17 +93,56 @@ struct Prepared {
     options_text: String,
 }
 
+fn scoring_label(profile: NativeProfile) -> &'static str {
+    match profile {
+        NativeProfile::Vina => "vina",
+        NativeProfile::Vinardo => "vinardo",
+        _ => "ad4",
+    }
+}
+
+/// Source kind, raw-input digest and normalized option text; the text is both
+/// the report's `options` and the cache-key option component.
+fn describe(
+    source: &Source,
+    profile: NativeProfile,
+    hydrogens: HydrogenAddition,
+    seed: u64,
+) -> (&'static str, String, String) {
+    let scoring = scoring_label(profile);
+    let (kind, digest, text) = match source {
+        Source::Smiles(text) => (
+            "smiles",
+            sha256_hex(text.as_bytes()),
+            format!("native smiles embedding fd-dg-v1 seed={seed} scoring={scoring}"),
+        ),
+        Source::Sdf2d(bytes) => (
+            "sdf-2d",
+            sha256_hex(bytes),
+            format!("native 2d sdf embedding fd-dg-v1 seed={seed} scoring={scoring}"),
+        ),
+        Source::Sdf3d(bytes, version) => {
+            let addition = match hydrogens {
+                HydrogenAddition::ExplicitOnly => "keep",
+                HydrogenAddition::CompleteValence => "complete",
+            };
+            (
+                "sdf-3d",
+                sha256_hex(bytes),
+                format!("native 3d sdf {version:?} scoring={scoring} hydrogens={addition}"),
+            )
+        }
+    };
+    (kind, digest, text.to_ascii_lowercase())
+}
+
 fn prepare(
     source: Source,
     profile: NativeProfile,
     hydrogens: HydrogenAddition,
     seed: u64,
 ) -> Result<Prepared, CliError> {
-    let scoring = match profile {
-        NativeProfile::Vina => "vina",
-        NativeProfile::Vinardo => "vinardo",
-        _ => "ad4",
-    };
+    let (kind, digest, options_text) = describe(&source, profile, hydrogens, seed);
     let embed_one = |graph: &fd_chem::native_embedding::Graph| {
         let ensemble = embed(
             graph,
@@ -118,26 +158,14 @@ fn prepare(
             .ok_or_else(|| exec("embedding produced no conformer"))?;
         conformer.prepare(graph, profile).map_err(exec)
     };
-    let (prep, kind, digest, smiles, options_text) = match source {
+    let (prep, smiles) = match source {
         Source::Smiles(text) => {
             let graph = parse_smiles(&text).map_err(exec)?;
-            (
-                embed_one(&graph)?,
-                "smiles",
-                sha256_hex(text.as_bytes()),
-                Some(text),
-                format!("native smiles embedding fd-dg-v1 seed={seed} scoring={scoring}"),
-            )
+            (embed_one(&graph)?, Some(text))
         }
         Source::Sdf2d(bytes) => {
             let graph = parse_sdf_2d(&bytes).map_err(exec)?;
-            (
-                embed_one(&graph)?,
-                "sdf-2d",
-                sha256_hex(&bytes),
-                None,
-                format!("native 2d sdf embedding fd-dg-v1 seed={seed} scoring={scoring}"),
-            )
+            (embed_one(&graph)?, None)
         }
         Source::Sdf3d(bytes, version) => {
             let prepared = prepare_sdf_ligand(
@@ -149,20 +177,13 @@ fn prepare(
                 },
             )
             .map_err(exec)?;
-            let addition = match hydrogens {
-                HydrogenAddition::ExplicitOnly => "keep",
-                HydrogenAddition::CompleteValence => "complete",
-            };
             (
                 fd_chem::native_ligand::NativeConformerPreparation {
                     charges: prepared.charges().clone(),
                     hydrogens: prepared.hydrogens().to_vec(),
                     prepared: prepared.prepared().clone(),
                 },
-                "sdf-3d",
-                sha256_hex(&bytes),
                 None,
-                format!("native 3d sdf {version:?} scoring={scoring} hydrogens={addition}"),
             )
         }
     };
@@ -173,60 +194,43 @@ fn prepare(
         source_kind: kind,
         source_sha256: digest,
         smiles,
-        options_text: options_text.to_ascii_lowercase(),
+        options_text,
     })
 }
 
-struct Written(Vec<PathBuf>);
-
-impl Written {
-    fn create(&mut self, path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), CliError> {
-        if overwrite && fs::symlink_metadata(path).is_ok() {
-            fs::remove_file(path).map_err(|e| exec(format!("{}: {e}", path.display())))?;
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| exec(format!("{}: {e}", path.display())))?;
-        self.0.push(path.to_owned());
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| exec(format!("{}: {e}", path.display())))
-    }
-
-    fn rollback(&self) {
-        for path in &self.0 {
-            let _ = fs::remove_file(path);
-        }
-    }
+/// Validated ligand request shared by `prepare-ligand-native` and
+/// `prepare-complex-native`.
+pub(crate) struct LigandJob {
+    source: Source,
+    profile: NativeProfile,
+    hydrogens: HydrogenAddition,
+    seed: u64,
 }
 
-pub(super) fn run(args: &[String]) -> Result<(), CliError> {
-    let opt = Options::parse(
-        args,
-        &[
-            "--sdf",
-            "--sdf-version",
-            "--smiles",
-            "--out-dir",
-            "--seed",
-            "--scoring",
-            "--hydrogens",
-        ],
-        &["--2d", "--overwrite"],
-    )?;
+pub(crate) const LIGAND_VALUED: [&str; 5] = [
+    "--sdf",
+    "--sdf-version",
+    "--smiles",
+    "--seed",
+    "--hydrogens",
+];
+
+pub(crate) fn profile_from(opt: &Options) -> Result<NativeProfile, CliError> {
+    Ok(
+        match opt.choice("--scoring", "vina", &["vina", "vinardo", "ad4"])? {
+            "vina" => NativeProfile::Vina,
+            "vinardo" => NativeProfile::Vinardo,
+            _ => NativeProfile::Ad4,
+        },
+    )
+}
+
+pub(crate) fn job_from(
+    opt: &Options,
+    command: &str,
+    profile: NativeProfile,
+) -> Result<LigandJob, CliError> {
     let has = |key: &str| opt.values.contains_key(key);
-    let out_dir = PathBuf::from(
-        opt.values
-            .get("--out-dir")
-            .ok_or_else(|| CliError::usage("prepare-ligand-native requires --out-dir"))?,
-    );
-    let profile = match opt.choice("--scoring", "vina", &["vina", "vinardo", "ad4"])? {
-        "vina" => NativeProfile::Vina,
-        "vinardo" => NativeProfile::Vinardo,
-        _ => NativeProfile::Ad4,
-    };
     let hydrogens = match opt.choice("--hydrogens", "keep", &["keep", "complete"])? {
         "keep" => HydrogenAddition::ExplicitOnly,
         _ => HydrogenAddition::CompleteValence,
@@ -234,9 +238,9 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
     let seed = opt.unsigned("--seed", 0, false)?;
     let source = match (opt.values.get("--sdf"), opt.values.get("--smiles")) {
         (Some(_), Some(_)) | (None, None) => {
-            return Err(CliError::usage(
-                "prepare-ligand-native requires exactly one of --sdf or --smiles",
-            ))
+            return Err(CliError::usage(format!(
+                "{command} requires exactly one of --sdf or --smiles"
+            )))
         }
         (Some(path), None) => {
             let version = match opt.choice("--sdf-version", "auto", &["auto", "v2000", "v3000"])? {
@@ -270,19 +274,22 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
     if !matches!(source, Source::Smiles(_) | Source::Sdf2d(_)) && has("--seed") {
         return Err(CliError::usage("--seed applies only to embedding input"));
     }
-    let overwrite = opt.switches.contains("--overwrite");
+    Ok(LigandJob {
+        source,
+        profile,
+        hydrogens,
+        seed,
+    })
+}
 
-    let targets = [PDBQT_NAME, FDMOL_NAME, REPORT_NAME].map(|name| out_dir.join(name));
-    if !overwrite {
-        if let Some(path) = targets.iter().find(|p| fs::symlink_metadata(p).is_ok()) {
-            return Err(CliError::usage(format!(
-                "{} already exists; pass --overwrite to replace it",
-                path.display()
-            )));
-        }
-    }
+/// Cache lookup or fresh preparation; does not touch the output directory.
+pub(crate) fn resolve_job(job: LigandJob, cache: Option<&Cache>) -> Result<Resolved, CliError> {
+    let (_, digest, options_text) = describe(&job.source, job.profile, job.hydrogens, job.seed);
+    native_prep_cache::resolve(cache, Kind::Ligand, &digest, &options_text, || build(job))
+}
 
-    let prepared = prepare(source, profile, hydrogens, seed)?;
+fn build(job: LigandJob) -> Result<Bundle, CliError> {
+    let prepared = prepare(job.source, job.profile, job.hydrogens, job.seed)?;
     let id = format!("native-ligand-{}", &prepared.source_sha256[..12]);
     let exported = export_ligand(
         &prepared.system,
@@ -294,7 +301,7 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
     )
     .map_err(exec)?;
 
-    // Validate in memory before touching the output directory.
+    // Validate in memory before anything is cached or published.
     let loaded = fd_chem::prepare_molecule(&exported.fdmol, &exported.pdbqt).map_err(exec)?;
     let system = &prepared.system;
     let torsions = system.torsions();
@@ -342,38 +349,205 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
         pdbqt_sha,
         fdmol_sha
     );
+    Ok(Bundle {
+        pdbqt: exported.pdbqt,
+        fdmol: exported.fdmol,
+        report,
+    })
+}
 
-    if fs::symlink_metadata(&out_dir).is_ok_and(|m| !m.is_dir()) {
-        return Err(CliError::usage(format!(
-            "{} exists and is not a directory",
-            out_dir.display()
-        )));
+pub(crate) fn target_names() -> [String; 3] {
+    [
+        PDBQT_NAME.to_owned(),
+        Kind::Ligand.fdmol_name(),
+        REPORT_NAME.to_owned(),
+    ]
+}
+
+/// Atom and active-torsion counts re-derived from the bundle, so hits and
+/// misses report identically.
+pub(crate) struct Summary {
+    pub id: String,
+    pub atoms: usize,
+    pub torsions: usize,
+}
+
+pub(crate) fn summarize(bundle: &Bundle) -> Result<Summary, CliError> {
+    let loaded = fd_chem::prepare_molecule(&bundle.fdmol, &bundle.pdbqt).map_err(exec)?;
+    Ok(Summary {
+        id: loaded.provenance.molecule_id.clone(),
+        atoms: loaded.atoms.len(),
+        torsions: loaded.active_torsion_count,
+    })
+}
+
+/// Post-write check through the loader downstream commands use.
+pub(crate) fn validate_written(dir: &Path, bundle: &Bundle) -> Result<(), CliError> {
+    let reloaded = load_prepared_molecule(&dir.join(Kind::Ligand.fdmol_name())).map_err(exec)?;
+    let expected = summarize(bundle)?;
+    if reloaded.atoms.len() != expected.atoms
+        || reloaded.active_torsion_count != expected.torsions
+        || reloaded.provenance.input_sha256 != sha256_hex(bundle.pdbqt.as_bytes())
+    {
+        return Err(exec("written ligand files failed round-trip validation"));
     }
-    fs::create_dir_all(&out_dir).map_err(|e| exec(format!("{}: {e}", out_dir.display())))?;
-    let mut written = Written(Vec::new());
-    let result = (|| {
-        written.create(&targets[0], exported.pdbqt.as_bytes(), overwrite)?;
-        written.create(&targets[1], exported.fdmol.as_bytes(), overwrite)?;
-        written.create(&targets[2], report.as_bytes(), overwrite)?;
-        // Reload through the same path-based loader that downstream commands use.
-        let reloaded = load_prepared_molecule(&targets[1]).map_err(exec)?;
-        if reloaded.atoms.len() != system.atoms().len()
-            || reloaded.active_torsion_count != torsions.active
-            || reloaded.provenance.input_sha256 != pdbqt_sha
-        {
-            return Err(exec("written ligand files failed round-trip validation"));
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        written.rollback();
-        return Err(error);
-    }
+    Ok(())
+}
+
+pub(crate) fn files(bundle: &Bundle) -> [(String, &[u8]); 3] {
+    [
+        (PDBQT_NAME.to_owned(), bundle.pdbqt.as_bytes()),
+        (Kind::Ligand.fdmol_name(), bundle.fdmol.as_bytes()),
+        (REPORT_NAME.to_owned(), bundle.report.as_bytes()),
+    ]
+}
+
+pub(super) fn run(args: &[String]) -> Result<(), CliError> {
+    let opt = Options::parse(
+        args,
+        &[
+            "--sdf",
+            "--sdf-version",
+            "--smiles",
+            "--out-dir",
+            "--seed",
+            "--scoring",
+            "--hydrogens",
+            "--cache-dir",
+        ],
+        &["--2d", "--overwrite"],
+    )?;
+    let out_dir = PathBuf::from(
+        opt.values
+            .get("--out-dir")
+            .ok_or_else(|| CliError::usage("prepare-ligand-native requires --out-dir"))?,
+    );
+    let profile = profile_from(&opt)?;
+    let job = job_from(&opt, "prepare-ligand-native", profile)?;
+    let overwrite = opt.switches.contains("--overwrite");
+    let cache = opt
+        .values
+        .get("--cache-dir")
+        .map(|dir| Cache::open(dir))
+        .transpose()?;
+    native_prep_cache::ensure_free(&out_dir, &target_names(), overwrite)?;
+
+    let resolved = resolve_job(job, cache.as_ref())?;
+    let summary = summarize(&resolved.bundle)?;
+    native_prep_cache::publish(&out_dir, &files(&resolved.bundle), overwrite, || {
+        validate_written(&out_dir, &resolved.bundle)
+    })?;
+    native_prep_cache::commit(cache.as_ref(), Kind::Ligand, &resolved)?;
+    let cache_note = resolved.cache_key.as_ref().map_or(String::new(), |key| {
+        format!(", cache_hit = {}, cache_key = {key}", resolved.cache_hit)
+    });
     println!(
-        "prepared ligand {id}: atoms = {}, active_torsions = {}, out_dir = {}",
-        system.atoms().len(),
-        torsions.active,
+        "prepared ligand {}: atoms = {}, active_torsions = {}, out_dir = {}{cache_note}",
+        summary.id,
+        summary.atoms,
+        summary.torsions,
         out_dir.display()
     );
+    Ok(())
+}
+
+pub(super) const COMPLEX_HELP: &str = "ferrumdock prepare-complex-native (--pdb PATH | --mmcif PATH) [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero] [--his-state hie|hid|hip] [--termini charged|neutral-n] (--sdf PATH [--sdf-version v2000|v3000] [--2d] [--hydrogens keep|complete] | --smiles TEXT) [--seed N] [--scoring vina|vinardo|ad4] --out-dir DIR [--cache-dir DIR] [--overwrite] [--json]\n\
+     Prepare a receptor and a ligand natively in one step. Writes receptor.pdbqt, receptor.fdmol,\n\
+     ligand.pdbqt, ligand.fdmol and complex-preparation.json (both reports) to --out-dir.\n\
+     Both inputs are prepared and validated before any file is written, so a failure leaves no partial output.\n\
+     --scoring applies to both molecules. --cache-dir reuses verified per-molecule preparations.\n";
+
+const COMPLEX_REPORT_NAME: &str = "complex-preparation.json";
+
+pub(super) fn run_complex(args: &[String]) -> Result<(), CliError> {
+    let mut valued = vec!["--out-dir", "--termini", "--scoring", "--cache-dir"];
+    valued.extend(crate::native_receptor_prepare::RECEPTOR_VALUED);
+    valued.extend(LIGAND_VALUED);
+    let opt = Options::parse(
+        args,
+        &valued,
+        &["--drop-hetero", "--2d", "--overwrite", "--json"],
+    )?;
+    let out_dir = PathBuf::from(
+        opt.values
+            .get("--out-dir")
+            .ok_or_else(|| CliError::usage("prepare-complex-native requires --out-dir"))?,
+    );
+    let profile = profile_from(&opt)?;
+    let receptor_job =
+        crate::native_receptor_prepare::job_from(&opt, "prepare-complex-native", profile)?;
+    let ligand_job = job_from(&opt, "prepare-complex-native", profile)?;
+    let overwrite = opt.switches.contains("--overwrite");
+    let cache = opt
+        .values
+        .get("--cache-dir")
+        .map(|dir| Cache::open(dir))
+        .transpose()?;
+    let names: Vec<String> = [
+        Kind::Receptor.pdbqt_name(),
+        Kind::Receptor.fdmol_name(),
+        Kind::Ligand.pdbqt_name(),
+        Kind::Ligand.fdmol_name(),
+        COMPLEX_REPORT_NAME.to_owned(),
+    ]
+    .into();
+    native_prep_cache::ensure_free(&out_dir, &names, overwrite)?;
+
+    // Nothing is written (output or cache) until both molecules are valid.
+    let receptor = crate::native_receptor_prepare::resolve_job(receptor_job, cache.as_ref())?;
+    let ligand = resolve_job(ligand_job, cache.as_ref())?;
+    let rs = crate::native_receptor_prepare::summarize(&receptor.bundle)?;
+    let ls = summarize(&ligand.bundle)?;
+    let note = |r: &Resolved| match &r.cache_key {
+        Some(key) => format!(
+            "{{\"cache_hit\": {}, \"cache_key\": \"{key}\"}}",
+            r.cache_hit
+        ),
+        None => "null".to_owned(),
+    };
+    let indent = |text: &str| text.trim_end().replace('\n', "\n    ");
+    let report = format!(
+        "{{\n  \"schema\": \"ferrumdock-native-complex-preparation-v1\",\n  \"receptor\": {},\n  \"receptor_cache\": {},\n  \"ligand\": {},\n  \"ligand_cache\": {}\n}}\n",
+        indent(&receptor.bundle.report),
+        note(&receptor),
+        indent(&ligand.bundle.report),
+        note(&ligand),
+    );
+    let files: [(String, &[u8]); 5] = [
+        (
+            Kind::Receptor.pdbqt_name(),
+            receptor.bundle.pdbqt.as_bytes(),
+        ),
+        (
+            Kind::Receptor.fdmol_name(),
+            receptor.bundle.fdmol.as_bytes(),
+        ),
+        (Kind::Ligand.pdbqt_name(), ligand.bundle.pdbqt.as_bytes()),
+        (Kind::Ligand.fdmol_name(), ligand.bundle.fdmol.as_bytes()),
+        (COMPLEX_REPORT_NAME.to_owned(), report.as_bytes()),
+    ];
+    native_prep_cache::publish(&out_dir, &files, overwrite, || {
+        crate::native_receptor_prepare::validate_written(&out_dir, &receptor.bundle)?;
+        validate_written(&out_dir, &ligand.bundle)
+    })?;
+    native_prep_cache::commit(cache.as_ref(), Kind::Receptor, &receptor)?;
+    native_prep_cache::commit(cache.as_ref(), Kind::Ligand, &ligand)?;
+    if opt.switches.contains("--json") {
+        print!("{report}");
+    } else {
+        println!(
+            "prepared complex: receptor {} atoms = {}, ligand {} atoms = {}, out_dir = {}",
+            rs.id,
+            rs.atoms,
+            ls.id,
+            ls.atoms,
+            out_dir.display()
+        );
+        for (label, r) in [("receptor", &receptor), ("ligand", &ligand)] {
+            if let Some(key) = &r.cache_key {
+                println!("{label} cache_hit = {}, cache_key = {key}", r.cache_hit);
+            }
+        }
+    }
     Ok(())
 }

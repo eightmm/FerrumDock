@@ -44,6 +44,11 @@ use crate::cpu_runtime::{
 use crate::cuda_runtime::{
     build_cuda_grid, build_cuda_ligand_desc, cuda_opt_outcome, solve_cuda_batch,
 };
+use crate::finalization::{
+    finalize_candidates, validate_geometry, ArchiveSummary, CandidateIdentity, CandidateInput,
+    FinalizationReceipt, RefinementDisposition, WorkSpent,
+};
+use crate::scientific_policy::{FieldOrigin, ResolvedScientificConfig};
 use fd_chem::{
     build_molecular_system_with_profile, load_prepared_molecule, sha256_hex, BondSource,
     HydrogenPolicy, PrepareError, PreparedMolecule,
@@ -139,6 +144,36 @@ impl DockRequest {
         }
     }
 
+    /// The shared resolved scientific configuration for this request. Equal
+    /// explicit science resolves to the same value and digest as dock/screen.
+    pub fn scientific_config(&self) -> Result<ResolvedScientificConfig, DockError> {
+        let bad = DockError::InvalidRequest;
+        let backend = match self.backend {
+            Backend::Cpu => capability::Backend::Cpu,
+            Backend::Cuda { .. } => capability::Backend::Cuda,
+        };
+        let explicit = FieldOrigin::Explicit;
+        ResolvedScientificConfig::builder(
+            SearchBox::new(self.search_box.center, self.search_box.size)
+                .map_err(|e| bad(format!("invalid search box: {e}")))?,
+        )
+        .backend(backend)
+        .profile(self.profile, explicit)
+        .search_strategy("mc", explicit)
+        .exhaustiveness(self.exhaustiveness, explicit)
+        .mc_steps(self.mc_steps, explicit)
+        .local_evals(self.local_evals, explicit)
+        .optimizer(self.optimizer, explicit)
+        .seed(self.seed, explicit)
+        .rmsd_metric("direct", explicit)
+        .grid_spacing(self.grid_spacing_angstrom, explicit)
+        .refine_direct("none", explicit)
+        .refine_top_k(None, explicit)
+        .num_modes(self.num_modes, explicit)
+        .build()
+        .map_err(bad)
+    }
+
     fn validate(&self) -> Result<SearchBox, DockError> {
         let bad = |m: &str| DockError::InvalidRequest(m.to_string());
         for (v, name) in [
@@ -217,6 +252,10 @@ pub struct DockResult {
     pub accounting: SearchAccounting,
     pub provenance: Provenance,
     pub timings: DockTimings,
+    /// Every searched candidate with its refinement disposition. The CPU/CUDA
+    /// grid search here requests no refinement, so each is `NotRequested`.
+    pub archive: Option<ArchiveSummary>,
+    pub finalization: Option<FinalizationReceipt>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -620,12 +659,16 @@ fn dock_prepared_grid(
             });
         }
     }
+    let (archive, finalization) =
+        finalize_search_archive(&search.candidates, &ligand, profile_for(req.profile).tag())?;
     let result = DockResult {
         poses,
         stop_reason: search.stop_reason,
         accounting: search.accounting,
         provenance,
         timings,
+        archive,
+        finalization,
     };
     match result.stop_reason {
         SearchStopReason::Cancelled => Err(DockError::Cancelled {
@@ -638,6 +681,45 @@ fn dock_prepared_grid(
         }
         _ => Ok(result),
     }
+}
+
+/// Record the searched candidates through the shared finalization stage. No
+/// refinement is requested, so the returned modes equal the search ranking and
+/// the receipt only discloses dispositions, ranks and geometry.
+fn finalize_search_archive(
+    candidates: &[fd_optim::mc_search::CandidatePose],
+    ligand: &PreparedMolecule,
+    profile_tag: &str,
+) -> Result<(Option<ArchiveSummary>, Option<FinalizationReceipt>), DockError> {
+    if candidates.is_empty() {
+        return Ok((None, None));
+    }
+    let bonds: Vec<(usize, usize)> = ligand.bonds.iter().map(|b| (b.atom_a, b.atom_b)).collect();
+    let config = fd_optim::rmsd::GeometryCheckConfig::default();
+    let reference = format!("{profile_tag}:grid-search-objective");
+    let mut inputs = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        let mut geometry = validate_geometry(&c.atom_coords, None, &bonds, None, &config)
+            .map_err(|e| DockError::Report(e.to_string()))?;
+        geometry.box_violation = !c.feasible;
+        geometry.max_box_violation_angstrom = c.max_box_violation_angstrom;
+        let mut identity = CandidateIdentity::new(c.candidate_id);
+        identity.chain_id = c.chain_id;
+        identity.proposal_index = c.proposal_index;
+        inputs.push(CandidateInput {
+            identity,
+            rank_reference: reference.clone(),
+            pre_score: c.energy.search_objective,
+            pre_coords: c.heavy_coords.clone(),
+            pre_geometry: geometry,
+            disposition: RefinementDisposition::NotRequested,
+            work: WorkSpent::default(),
+            post: None,
+        });
+    }
+    let (_, archive, receipt) = finalize_candidates(&inputs, candidates.len(), None)
+        .map_err(|e| DockError::Report(e.to_string()))?;
+    Ok((Some(archive), Some(receipt)))
 }
 
 fn run_cuda_mc(

@@ -233,7 +233,13 @@ fn unsupported_cuda_requests_fail_before_opening_inputs_or_creating_output() {
             .unwrap();
         assert_eq!(output.status.code(), Some(2));
         let err = String::from_utf8(output.stderr).unwrap();
-        assert!(err.contains("unsupported --backend cuda"), "{err}");
+        // AD4 dock has its own single-seed surface and rejects the refinement flag.
+        let expected = if name == "dock" {
+            "'--refine-direct' is not supported"
+        } else {
+            "unsupported --backend cuda"
+        };
+        assert!(err.contains(expected), "{err}");
         assert!(!out.exists());
 
         // With a supported CUDA grid profile, `--refine-direct rescore` is allowed as

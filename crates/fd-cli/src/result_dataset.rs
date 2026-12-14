@@ -1,6 +1,10 @@
 //! Experimental Parquet migration sink. The schema tag deliberately
 //! stays distinct from the proposed canonical v1 until all operation adapters exist.
 
+mod canonical;
+mod canonical_codec;
+mod canonical_dock;
+mod canonical_screen;
 mod export;
 mod limits;
 mod mixed;
@@ -29,7 +33,9 @@ use fd_core::Vec3;
 use fd_scoring::EvaluationMode;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
+#[cfg(test)]
 use parquet::basic::{Compression, ZstdLevel};
+#[cfg(test)]
 use parquet::file::properties::WriterProperties;
 
 use crate::manifest::{json_escape, PoseRefinementRecord, RunManifestInput};
@@ -45,9 +51,75 @@ const MAX_POSE_ATOMS: usize = 256 * 1024;
 const MAX_CATALOG_ATOMS: usize = 100_000;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_GRAPH_ENTRIES: usize = 2_000_000;
+pub(crate) use screen::VerifiedInput;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Source<'a> = (&'a PreparedMolecule, &'a [u8], &'a [u8]);
+type CanonicalSource<'a> = (&'a PreparedMolecule, &'a [u8], &'a VerifiedInput);
 type Column = (FieldRef, ArrayRef);
+
+/// Opt-in canonical `fd-result-v1` publication of one single-seed dock run.
+pub(super) fn write_canonical_dock(
+    path: &Path,
+    run: &RunManifestInput,
+    profile_tag: &str,
+    rec: CanonicalSource<'_>,
+    lig: CanonicalSource<'_>,
+) -> Result<()> {
+    // A canonical screen task finishes through the same sink; its collector
+    // keeps the rows and publishes one dataset for the whole batch.
+    if let Some(captured) = screen::capture_canonical(path, run, profile_tag, rec, lig) {
+        return captured;
+    }
+    canonical_dock::write(path, run, profile_tag, rec, lig)
+}
+
+pub(super) use canonical_dock::{FailedSeed, RequestInputs, SeedTerminal};
+
+/// Opt-in canonical publication of a fresh CPU multi-seed dock: one terminal
+/// task per requested seed in the original order.
+pub(super) fn write_canonical_multiseed(
+    path: &Path,
+    inputs: &RequestInputs,
+    profile_tag: &str,
+    rec: CanonicalSource<'_>,
+    lig: CanonicalSource<'_>,
+    terminals: &[SeedTerminal],
+) -> Result<()> {
+    canonical_dock::write_multiseed(path, inputs, profile_tag, rec, lig, terminals)
+}
+
+/// Canonical task-row cap, i.e. the largest declarable seed count.
+pub(super) fn canonical_max_seeds() -> usize {
+    canonical_codec::MAX_TASKS
+}
+
+/// Canonical row caps for a multi-seed request, with checked arithmetic and
+/// before any docking work. Molecule and conformer rows are shared (2 each).
+pub(super) fn check_canonical_multiseed(
+    seeds: usize,
+    modes: usize,
+    ligand_atoms: Option<usize>,
+) -> std::result::Result<(), String> {
+    use canonical_codec::{MAX_POSES, MAX_TASKS};
+    let capacity = || {
+        format!(
+            "canonical multi-seed capacity exceeded (at most {MAX_TASKS} seeds, {MAX_POSES} poses and {MAX_POSE_ATOMS} retained pose atoms)"
+        )
+    };
+    if seeds > MAX_TASKS {
+        return Err(capacity());
+    }
+    let poses = seeds.checked_mul(modes).filter(|&n| n <= MAX_POSES);
+    let Some(poses) = poses else {
+        return Err(capacity());
+    };
+    if let Some(atoms) = ligand_atoms {
+        if atoms.checked_mul(poses).is_none_or(|n| n > MAX_POSE_ATOMS) {
+            return Err(capacity());
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn check_size(
     r: &PreparedSnapshot,
@@ -98,7 +170,22 @@ pub(super) fn check_size(
     Ok(())
 }
 
+pub(super) fn check_destination_separate(
+    path: &Path,
+    out: &Path,
+) -> std::result::Result<(), String> {
+    check_destination_with(path, out, false)
+}
+
 pub(super) fn check_destination(path: &Path, out: &Path) -> std::result::Result<(), String> {
+    check_destination_with(path, out, true)
+}
+
+fn check_destination_with(
+    path: &Path,
+    out: &Path,
+    must_be_new: bool,
+) -> std::result::Result<(), String> {
     if !cfg!(target_os = "linux") {
         return Err("--parquet-dir requires Linux no-replace directory publication".into());
     }
@@ -123,6 +210,7 @@ pub(super) fn check_destination(path: &Path, out: &Path) -> std::result::Result<
     }
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) if !must_be_new => Ok(()),
         Ok(_) => Err(format!(
             "--parquet-dir must name a new directory: {}",
             path.display()
@@ -592,13 +680,7 @@ fn poses(
 
 fn write_table(path: &Path, kind: &str, batches: &[RecordBatch]) -> Result<String> {
     let file = OpenOptions::new().create_new(true).write(true).open(path)?;
-    let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
-        .set_dictionary_enabled(false)
-        .set_encoding(parquet::basic::Encoding::PLAIN)
-        .set_writer_version(parquet::file::properties::WriterVersion::PARQUET_1_0)
-        .set_max_row_group_row_count(Some(1024))
-        .build();
+    let props = canonical_codec::writer_properties()?;
     let schema = batches[0].schema();
     let mut writer = ArrowWriter::try_new(&file, schema.clone(), Some(props))?;
     for batch in batches {
@@ -716,6 +798,19 @@ fn publish_dataset(
     status: &str,
     batches: Vec<(&str, Vec<RecordBatch>)>,
 ) -> Result<()> {
+    stage_dataset(path, dataset_schema, run_id, status, batches)?.publish(path)?;
+    Ok(())
+}
+
+/// Complete and validate a dataset in a private sibling directory of `path`
+/// without publishing it.
+fn stage_dataset(
+    path: &Path,
+    dataset_schema: &str,
+    run_id: &str,
+    status: &str,
+    batches: Vec<(&str, Vec<RecordBatch>)>,
+) -> Result<publication::Staging> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -744,6 +839,5 @@ fn publish_dataset(
     if dataset_schema != SCHEMA {
         validate(&staging.path)?;
     }
-    staging.publish(path)?;
-    Ok(())
+    Ok(staging)
 }

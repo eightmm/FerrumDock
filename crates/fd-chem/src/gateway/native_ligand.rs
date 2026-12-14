@@ -215,6 +215,14 @@ pub(crate) struct AtomValence {
 }
 
 impl AtomValence {
+    /// Valence of a sulfonyl sulfur, `S(=O)(=O)(-X)-Y`.
+    pub(crate) fn hexavalent(self) -> Self {
+        Self {
+            expected: 6,
+            ..self
+        }
+    }
+
     pub(crate) fn hydrogen_deficit(
         self,
         id: AtomId,
@@ -337,19 +345,40 @@ fn validate_source(
                 },
             ));
         }
+        // Neutral sulfonyl sulfur (`S(=O)(=O)` with a further single bond) is the
+        // only admitted cumulation; other multiple-bond cumulations stay rejected.
+        let sulfonyl = atom.symbol == "S"
+            && atom.formal_charge == 0
+            && neighbors.len() == 4
+            && neighbors.iter().all(|n| n.order == 1 || n.order == 2)
+            && neighbors
+                .iter()
+                .filter(|n| {
+                    n.order == 2
+                        && record.atoms[n.index].symbol == "O"
+                        && record.atoms[n.index].formal_charge == 0
+                        && adjacency[n.index].len() == 1
+                })
+                .count()
+                == 2
+            && neighbors.iter().filter(|n| n.order == 1).count() == 2;
         if policy == AdmissionPolicy::Explicit {
-            let valence = atom_valence(AtomId(atom.number), &atom.symbol, atom.formal_charge)
+            let mut valence = atom_valence(AtomId(atom.number), &atom.symbol, atom.formal_charge)
                 .map_err(|reason| reject(atom.line, reason))?;
+            if sulfonyl {
+                valence = valence.hexavalent();
+            }
             let used = neighbors.iter().map(|neighbor| neighbor.order).sum();
             valence
                 .hydrogen_deficit(AtomId(atom.number), atom.declared_valence, used, false)
                 .map_err(|reason| reject(atom.line, reason))?;
         }
-        if neighbors
-            .iter()
-            .filter(|neighbor| neighbor.order == 2)
-            .count()
-            > 1
+        if !sulfonyl
+            && neighbors
+                .iter()
+                .filter(|neighbor| neighbor.order == 2)
+                .count()
+                > 1
         {
             return Err(reject(
                 atom.line,

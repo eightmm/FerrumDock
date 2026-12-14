@@ -5,6 +5,7 @@ mod conformers;
 mod dock;
 mod doctor;
 mod ensemble_dock;
+mod ensemble_joint;
 mod ensemble_output;
 mod ensemble_policy;
 mod ferrum_cmd;
@@ -13,6 +14,7 @@ mod inspect_input;
 mod json_min;
 mod manifest;
 mod minimize_cmd;
+mod native_prep_cache;
 mod native_prepare;
 mod native_receptor_prepare;
 mod prepare_input;
@@ -51,7 +53,7 @@ const DEFAULT_BOX_MARGIN: f64 = 4.0;
 const GENERAL_USAGE: &str = "FerrumDock 0.1.0 — experimental empirical docking CLI
 
 USAGE:
-  ferrumdock status
+  ferrumdock status [--json]
   ferrumdock doctor [--json] [--backend cpu|cuda] [--device-ordinal N] [--smoke]
   ferrumdock inspect-results DATASET_DIR
   ferrumdock validate-results DATASET_DIR
@@ -59,8 +61,9 @@ USAGE:
   ferrumdock atom-types
   ferrumdock inspect-pdbqt PATH
   ferrumdock inspect-prepared PATH [--ferrum-identity]
-  ferrumdock prepare-ligand-native (--sdf PATH [--sdf-version v2000|v3000] [--2d] | --smiles TEXT) --out-dir DIR [--seed N] [--scoring vina|vinardo|ad4] [--hydrogens keep|complete] [--overwrite]
-  ferrumdock prepare-receptor-native (--pdb PATH | --mmcif PATH) --out-dir DIR [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--scoring vina|vinardo|ad4] [--overwrite]
+  ferrumdock prepare-ligand-native (--sdf PATH [--sdf-version v2000|v3000] [--2d] | --smiles TEXT) --out-dir DIR [--seed N] [--scoring vina|vinardo|ad4] [--hydrogens keep|complete] [--cache-dir DIR] [--overwrite]
+  ferrumdock prepare-receptor-native (--pdb PATH | --mmcif PATH) --out-dir DIR [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--scoring vina|vinardo|ad4] [--cache-dir DIR] [--overwrite]
+  ferrumdock prepare-complex-native (--pdb PATH | --mmcif PATH) (--sdf PATH | --smiles TEXT) --out-dir DIR [receptor/ligand options] [--scoring vina|vinardo|ad4] [--cache-dir DIR] [--overwrite] [--json]
   ferrumdock inspect-input PATH [--format pdb|pdbqt|sdf|mmcif|xyz] [--policy strict|auto]
                         [--model N] [--chains A,B] [--json]
   ferrumdock score-complex --receptor PATH --ligand PATH [--mode direct|grid]
@@ -97,21 +100,27 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir PATH
                   [--backend cpu|cuda] [--scoring vina|vinardo]
                   [--seed N] [--num-seeds N] [--seeds S1,S2,...]
-                  [--parquet-dir NEW_DIR]
+                  [--parquet-dir NEW_DIR [--result-schema preview|v1]]
                   [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N]
                   [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
                   [--resident-csa | --resident-lga]
+                  [--policy-preset legacy@1|resident-wide@1]
                   [--device-ordinal N] [--spacing ANGSTROM]
                   [--refine-direct none|rescore|minimize] [--refine-top-k N]
                   [--refine-scoring ferrum-s0|ferrum-s1|ferrum-s2] [--ferrum-features PATH]
                   [--ferrum-s2-parameters PATH]
                   [--restraints-json PATH] [--init-sampler random|halton] [--overwrite]
+                  [--search-evaluation-budget N]
+                  (search budget is for single-pair, single-seed CPU Vina or Vinardo MC only.
+                   N is a positive search-only quota of at least --exhaustiveness)
+  ferrumdock dock --scoring ad4 [--backend cpu|cuda] --receptor PATH --ligand PATH (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir NEW_DIR [--reference-ligand PATH]
+                  (single-seed grid MC with opt00; no multi-seed, pocket-set, ensemble, resident or lga/csa)
   ferrumdock dock --backend cuda --scoring ferrum-s0 --receptor PATH --ligand PATH
                   (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir PATH
                   [--seed N] [--device-ordinal N]
                   [--exhaustiveness N] [--mc-steps N|auto] [--local-evals N|auto] [--num-modes N]
-  ferrumdock dock --receptor PATH --ligand PATH --pocket-set PATH --out-dir NEW_DIR
+  ferrumdock dock --receptor PATH --ligand PATH (--pocket-set PATH | --pocket auto) --out-dir NEW_DIR
                   --exhaustiveness TOTAL_STARTS --mc-steps N --local-evals N
                   [--pocket-start-allocation equal|primary-weighted:ID]
                   [--seed N] [--num-modes N] [--spacing ANGSTROM] [--cpu-threads N]
@@ -123,10 +132,11 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                    --ensemble-stage2-pairs N --ensemble-exploratory-pairs N]
                   [--backend cpu|cuda] [--device-ordinal N | --devices LIST]
                   [--spacing ANGSTROM] [--num-modes N] [--seed N] [--cpu-threads N]
+                  [--ensemble-joint-refine]
 ";
 
 const SCREEN_USAGE: &str = "  ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda]
-                  [--preset legacy@1]
+                  [--preset|--policy-preset legacy@1|resident-wide@1]
                   [--scoring vina|vinardo] [--search-strategy mc|lga|csa]
                   [--rmsd-metric direct|symmetry] [--seed N] [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N]
@@ -134,7 +144,7 @@ const SCREEN_USAGE: &str = "  ferrumdock screen --manifest PATH --out-dir DIR [-
                   [--device-ordinal N | --devices N[,N...]]
                   [--host-budget-mib N] [--device-budget-mib N] [--profile-stages]
                   [--shard-index N --shard-count N] [--resume | --overwrite]
-                  [--parquet-dir NEW_DIR] [--refine-scoring ferrum-s0]
+                  [--parquet-dir NEW_DIR [--result-schema preview|v1]] [--refine-scoring ferrum-s0]
   ferrumdock screen --merge-shards ROOT[,ROOT...] --out-dir DIR
 ";
 
@@ -149,9 +159,22 @@ prepared-complex dock accepts --refine-scoring ferrum-s0, ferrum-s1, or ferrum-s
 S1 requires --ferrum-features (fd-ferrum-features-v1). S2 requires
 --ferrum-features (fd-ferrum-features-v2) and --ferrum-s2-parameters.
 Ferrum refinement uses CPU FP64 and ranks by its physical energy.
+--result-schema v1 writes canonical fd-result-v1 (--refine-direct none or
+rescore, Vina/Vinardo; single seed, or CPU multi-seed with one task per seed
+and per-seed ranks); the default preview schema is unchanged.
+Multi-seed v1 requires --search-strategy mc and excludes --refine-top-k,
+--restraints-json and search preconditioning.
 --parquet-dir supports mixed-profile results for single-seed CPU grid search
 with Ferrum S0 rescore, without --refine-top-k or --restraints-json.
 --refine-top-k limits refinement to that many diverse poses.
+--search-evaluation-budget N caps counted search work for one prepared pair.
+It requires --backend cpu, --search-strategy mc, one seed and Vina or Vinardo.
+N must be positive and at least --exhaustiveness. Direct refinement is counted
+separately and is outside N. Dock rejects the flag with several incompatible
+options. These include --parquet-dir, --pocket-set, ensemble inputs, resident
+search, --refine-scoring, --policy-preset, --restraints-json and
+--init-sampler halton. Search preconditioning is also incompatible. This list
+is not exhaustive. Screen does not accept the flag.
 --restraints-json adds CPU search restraints. --init-sampler halton uses a
 seeded Halton cohort with one initialization attempt per start.
 --resident-csa runs the native CUDA bank and local solver on 64-bit Linux.
@@ -167,11 +190,18 @@ Supply explicit MC and local budgets and the two request-wide caps.
 Equal allocation uses --ensemble-starts. Adaptive allocation requires all
 four stage quotas and selects which pairs advance after the broad stage.
 Ensemble --backend selects grid search. Matched direct ranking runs on CPU.
+--ensemble-joint-refine (CPU only, default off) refines the best rigid poses with
+a bounded FP64 BFGS over the ligand and one mobile single-chi SER, CYS, THR or
+VAL side chain. It writes joint-refinement.json and leaves the rigid output
+unchanged; failed checks keep the rigid result.
 ";
 
 const SCREEN_DESCRIPTION: &str =
     "Dock tasks from a prepared-input JSON manifest. Tasks reuse compatible receptor
-grids. CUDA groups compatible tasks within the available workspace. Per-task
+grids. CUDA groups compatible tasks within the available workspace.
+Single-device host-controlled CUDA MC with the default local solver
+automatically packs an eligible mixed subset when that lowers the planned group
+count. Per-task
 manifests record the actual execution path. In the host budget, screen charges
 selected resident vector capacities (input, prepared atoms, scoring sites and
 geometry) plus estimated workspace and staging. Deferred and prefetched inputs,
@@ -187,17 +217,30 @@ journaled run or recover a matching run. --merge-shards combines completed
 journaled shards in manifest order. On Linux, --parquet-dir writes a bounded
 CPU result preview to a separate new directory. Use --refine-direct rescore
 --refine-scoring ferrum-s0 for mixed-profile preview-2 with the full archive.
-Parquet preview is available for fresh, unsharded runs. Exit 0 means all tasks completed,
+Parquet preview is available for fresh, unsharded runs.
+--result-schema requires --parquet-dir; preview is the default. On Linux, v1
+writes canonical fd-result-v1 for unsharded CPU Vina or Vinardo independent MC
+(--search-strategy mc). It requires an explicit --refine-direct rescore and
+accepts neither --refine-scoring nor --refine-top-k. With --parquet-dir,
+--resume requires --result-schema v1; preview needs a fresh run. CUDA, shards,
+--refine-direct none or minimize and non-MC search are unsupported with v1.
+Canonical screen datasets cannot be exported. Exit 0 means all tasks completed,
 exit 1 indicates an execution failure and exit 2 indicates a usage error.
 ";
 
 const COMMAND_DESCRIPTIONS: &str = "status      Show implemented capabilities; does not probe CUDA hardware.
 doctor      Inspect visible device capabilities. CPU-only skips the driver; --smoke checks one CUDA pair.
+export      Write stored results from DATASET_DIR to a new file. --top-k N must be positive.
+            Preview datasets export .sdf, .pdbqt or .tsv. Canonical fd-result-v1 datasets
+            from dock --result-schema v1 export .tsv only. That path covers one chunk of
+            dock tasks and writes the primary ranked results of each task. --top-k applies
+            to each task separately. Canonical datasets have no SDF, PDBQT or screen export.
 atom-types  List raw AD labels and explicit Vina XS parameters separately.
 inspect-pdbqt  Inspect atom records only; does not validate molecular topology.
 inspect-prepared  Import a .fdmol manifest with its PDBQT: validate the declared
             graph, torsion tree and provenance, and report assigned Vina XS types.
 prepare-ligand-native  Prepare a SMILES or SDF ligand and write PDBQT, .fdmol and preparation.json.
+prepare-complex-native  Prepare a native receptor and ligand together (optional --cache-dir content-addressed reuse).
 prepare-receptor-native  Prepare a PDB or mmCIF protein receptor with native Gasteiger charges and write PDBQT, .fdmol and preparation.json.
 score-complex  Score the identity pose (input coordinates) of a prepared receptor
             and ligand (.fdmol paths) under vina, vinardo, ad4, ferrum-s0, ferrum-s1 or ferrum-s2. Default mode is
@@ -257,8 +300,13 @@ screen      Dock a manifest of prepared tasks. See ferrumdock screen --help.
 Prepared import requires externally declared chemistry; nothing is perceived.
 inspect-pdbqt reads atom records only and does not infer connectivity or XS types.
 dock and screen use analytic Vina/Vinardo-form pair terms (not upstream spline tables) and
-do not claim full Vina/GNINA parity or measured multi-GPU scaling (multi-device screen is
-unverified on physical multi-GPU hardware). External AI rescoring is out of scope;
+do not claim full Vina/GNINA parity. Historical two-GPU static-shard validation of
+screen --devices was recorded on 2026-12-10. Its limited paired results cover
+one prepared Vina resident-MC workload, with two paired 32-task repeats on one node each of
+2x RTX 5070 Ti and 2x RTX 4070 Ti SUPER. Broader workloads, other GPU types, sustained and
+dynamic-schedule throughput and four-GPU scaling remain unqualified.
+A separate single-GPU CR-06 cooperative optimizer check on RTX 4070 Ti SUPER failed and
+is unresolved. Help and status do not probe hardware. External AI rescoring is out of scope;
 classical direct rescoring and refinement remain available.
 See docs/release-checklist.md for the verified support matrix.
 ";
@@ -309,6 +357,10 @@ fn print_help(command: Option<&str>) {
         }
         Some("prepare-ligand-native") => {
             print!("{}", native_prepare::HELP);
+            return;
+        }
+        Some("prepare-complex-native") => {
+            print!("{}", native_prepare::COMPLEX_HELP);
             return;
         }
         Some("prepare-receptor-native") => {
@@ -382,6 +434,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "conformers" => conformers::run(rest),
         "prepare-ligand-native" => native_prepare::run(rest),
         "prepare-receptor-native" => native_receptor_prepare::run(rest),
+        "prepare-complex-native" => native_prepare::run_complex(rest),
         "receptor-sidechains" => receptor_sidechains::run(rest),
         "status" => status(rest),
         "doctor" => doctor::run(rest),
@@ -447,7 +500,11 @@ fn print_package_identity() {
 }
 
 fn status(args: &[String]) -> Result<(), CliError> {
-    Options::parse(args, &[], &[])?;
+    let options = Options::parse(args, &[], &["--json"])?;
+    if options.switches.contains("--json") {
+        println!("{}", capability::to_json());
+        return Ok(());
+    }
     let cuda = fd_cuda::status();
     println!("FerrumDock: experimental empirical docking CLI");
     if option_env!("FD_PACKAGE_DIRTY").is_some() {
@@ -466,6 +523,13 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Single-seed dock Parquet: preview-1 and CPU Vina/Vinardo search with --refine-direct rescore --refine-scoring ferrum-s0 (preview-2)");
     #[cfg(target_os = "linux")]
     println!("Multi-task screen Parquet preview (screen --parquet-dir): available");
+    #[cfg(target_os = "linux")]
+    println!("Canonical fd-result-v1 TSV export (export DATASET_DIR --out NEW.tsv [--top-k N]): available for one chunk of dock tasks with primary ranked results per task (N is positive and applies per task). Canonical datasets have no SDF, PDBQT or screen export");
+    #[cfg(target_os = "linux")]
+    println!("Canonical fd-result-v1 dock (dock --parquet-dir NEW_DIR --result-schema v1): available for single-seed Vina/Vinardo dock and CPU multi-seed independent MC (--seeds or --num-seeds), with --refine-direct none|rescore. Multi-seed excludes --refine-top-k, --restraints-json and search preconditioning. Preview remains the default");
+    #[cfg(target_os = "linux")]
+    println!("Canonical fd-result-v1 screen (screen --parquet-dir NEW_DIR --result-schema v1): available for unsharded CPU Vina/Vinardo independent MC (--search-strategy mc) with explicit --refine-direct rescore, without --refine-scoring or --refine-top-k. With --parquet-dir, --resume requires v1. Preview remains the default and needs a fresh run");
+    println!("CPU Independent MC search budget (dock --search-evaluation-budget N): available for a single-pair, single-seed CPU Vina/Vinardo MC dock. N is a positive search-only quota of at least --exhaustiveness. Direct refinement is counted separately. Not combined with --parquet-dir");
     println!(
         "CUDA grid build and batched local solvers (--backend cuda): {} ({})",
         if cuda.implemented {
@@ -505,6 +569,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Dock initialization: random or seeded Halton (CPU and CUDA MC); CPU search supports distance restraints and diagonal preconditioning");
     println!("Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available");
     println!("CUDA screen: shared-grid batching for compatible mixed ligands");
+    println!("CUDA screen grouping: single-device host-controlled MC with the default local solver automatically packs an eligible mixed subset when the planned group count falls");
     println!("CUDA population diversity: direct-RMSD CSA bank and LGA archive decisions with host-controlled rounds");
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     println!("Resident CUDA CSA (dock --resident-csa): experimental Vina/Vinardo opt00 with seeded Halton starts and direct RMSD");
@@ -514,7 +579,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)");
     println!("CUDA AD4 analytic grids and opt00 grid minimization (minimize --backend cuda --mode grid --scoring ad4): experimental");
     println!(
-        "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; live 2+ GPU execution unverified)"
+        "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; historical two-GPU static-shard validation recorded; hardware not probed)"
     );
     println!(
         "Screen scheduler: bounded prepared-input and output workers with nominal memory budgets"
@@ -536,7 +601,12 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
     println!("Project license (D-015): {}", env!("CARGO_PKG_LICENSE"));
     println!(
-        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 docking and screening; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)"
+        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)"
+    );
+    #[cfg(target_os = "linux")]
+    println!("Canonical fd-result-v1 gaps: CUDA screen and CUDA multi-seed dock; LGA/CSA multi-seed dock and non-MC screen; sharded screen; screen --refine-direct none|minimize, --refine-top-k and --refine-scoring; minimize and Ferrum refinement; ensemble, score and minimize result adapters; multi-chunk datasets; SDF, PDBQT and screen export; default-schema cutover. Supported paths stay limited: dock with --refine-direct none has no final geometry check, and screen resume recovery is tested only at named journal checkpoints");
+    println!(
+        "Unresolved historical check: CR-06 1hsg batch=16 aggregate mean-energy gate failed in a recorded run on RTX 4070 Ti SUPER at 3ff0aa7 and remains unresolved on that device"
     );
     println!(
         "Analytic pair potential (not upstream spline tables); full Vina/GNINA parity not claimed"

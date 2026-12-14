@@ -1555,7 +1555,7 @@ fn screen_width_preserves_task_identity_scores_and_effort() {
 
 fn cuda_rejections(dir: &Path) {
     let out = dir.join("reject");
-    for profile in ["ad4", "ferrum-s1", "ferrum-s2"] {
+    for profile in ["ferrum-s1", "ferrum-s2"] {
         let msg = dock(2, &out, "cuda", "42", false, &["--scoring", profile]);
         assert!(
             msg.contains(profile) && msg.contains("unsupported --backend cuda"),
@@ -1649,14 +1649,26 @@ fn advertised_capabilities_match_dispatch() {
             "CUDA backend build status: implemented={}, reason=\"{}\"",
             capability.implemented, capability.reason
         )));
-    assert!(status
-        .lines()
-        .any(|s| s.contains("live 2+ GPU execution unverified")));
+    assert!(status.lines().any(|s| {
+        s.starts_with("Device list validation and multi-device shard runtime (screen --devices): ")
+            && s.contains("historical two-GPU static-shard validation recorded")
+            && s.contains("hardware not probed")
+    }));
+    assert!(status.lines().any(|s| s.starts_with("Open gaps: ")
+        && s.contains("sustained/dynamic and four-GPU runtime qualification")));
     let s0_dock_row = "dock cuda direct — ferrum-s0 (single-seed host MC with opt00)";
     assert_eq!(
         status
             .lines()
             .filter(|line| line.trim() == s0_dock_row)
+            .count(),
+        usize::from(capability.implemented)
+    );
+    let ad4_dock_row = "dock cuda grid — ad4 (single-seed host MC with opt00)";
+    assert_eq!(
+        status
+            .lines()
+            .filter(|line| line.trim() == ad4_dock_row)
             .count(),
         usize::from(capability.implemented)
     );
@@ -1681,7 +1693,7 @@ fn advertised_capabilities_match_dispatch() {
             words.as_slice(),
             ["minimize" | "dock" | "screen" | "ensemble", "cuda", ..]
                 | ["research", "api", "cuda", ..]
-        ) && ![s0_dock_row, ad4_minimize_row].contains(&line.trim())
+        ) && ![s0_dock_row, ad4_dock_row, ad4_minimize_row].contains(&line.trim())
         {
             assert!(
                 !lower.contains("ad4") && !lower.contains("ferrum"),
@@ -1707,6 +1719,16 @@ fn advertised_capabilities_match_dispatch() {
     assert!(!help
         .lines()
         .any(|l| l.split_whitespace().take(2).eq(["ferrumdock", "rescore"])));
+    let prose = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for claim in [
+        "Historical two-GPU static-shard validation of screen --devices",
+        "Broader workloads, other GPU types, sustained and dynamic-schedule throughput and four-GPU scaling remain unqualified.",
+        "CR-06 cooperative optimizer check on RTX 4070 Ti SUPER failed and is unresolved.",
+        "Help and status do not probe hardware.",
+    ] {
+        assert!(prose.contains(claim), "{claim}");
+    }
+    assert!(!prose.contains("unverified on physical multi-GPU hardware"));
     assert!(run(2, &["rescore"]).contains("rescore"));
     evidence("status", 0.0, None);
 }

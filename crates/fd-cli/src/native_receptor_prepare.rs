@@ -1,6 +1,7 @@
 //! `prepare-receptor-native`: pure-Rust standard-protein receptor preparation
 //! to `receptor.pdbqt` + `receptor.fdmol` + `preparation.json`.
 
+use crate::native_prep_cache::{self, Bundle, Cache, Kind, Resolved};
 use crate::{CliError, Options};
 use fd_chem::gateway::PdbModelSelection;
 use fd_chem::native_ligand::NativeProfile;
@@ -11,14 +12,15 @@ use fd_chem::native_receptor::{
 };
 use fd_chem::{load_prepared_molecule, sha256_hex, HydrogenPolicy};
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write as _};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub(super) const HELP: &str = "ferrumdock prepare-receptor-native (--pdb PATH | --mmcif PATH) --out-dir DIR [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--scoring vina|vinardo|ad4] [--overwrite]\n\
+pub(super) const HELP: &str = "ferrumdock prepare-receptor-native (--pdb PATH | --mmcif PATH) --out-dir DIR [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--scoring vina|vinardo|ad4] [--cache-dir DIR] [--overwrite]\n\
      Prepare one standard-protein receptor with built-in Gasteiger-Marsili partial charges (no Python/RDKit/Meeko/AmberTools).\n\
      --chains accepts single-character chain IDs (e.g. A or AB). Without --drop-hetero, any HETATM fails closed.\n\
      Writes receptor.pdbqt, receptor.fdmol and preparation.json, then reloads and validates them.\n\
+     --cache-dir reuses a verified content-addressed preparation (key: input digest + options + version).\n\
      Existing outputs are never replaced without --overwrite. Defaults: his=hie, termini=charged, scoring=vina.\n";
 
 const REPORT_NAME: &str = "preparation.json";
@@ -68,63 +70,37 @@ fn json_string(text: &str) -> String {
     out
 }
 
-struct Written(Vec<PathBuf>);
-
-impl Written {
-    fn create(&mut self, path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), CliError> {
-        if overwrite && fs::symlink_metadata(path).is_ok() {
-            fs::remove_file(path).map_err(|e| exec(format!("{}: {e}", path.display())))?;
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| exec(format!("{}: {e}", path.display())))?;
-        self.0.push(path.to_owned());
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| exec(format!("{}: {e}", path.display())))
-    }
-
-    fn rollback(&self) {
-        for path in &self.0 {
-            let _ = fs::remove_file(path);
-        }
-    }
+pub(crate) enum InputKind {
+    Pdb(String),
+    Mmcif(String),
 }
 
-pub(super) fn run(args: &[String]) -> Result<(), CliError> {
-    let opt = Options::parse(
-        args,
-        &[
-            "--pdb",
-            "--mmcif",
-            "--out-dir",
-            "--chains",
-            "--model",
-            "--altloc",
-            "--his-state",
-            "--termini",
-            "--scoring",
-        ],
-        &["--drop-hetero", "--overwrite"],
-    )?;
+/// Validated receptor request shared by `prepare-receptor-native` and
+/// `prepare-complex-native`.
+pub(crate) struct ReceptorJob {
+    input: InputKind,
+    options: NativeReceptorOptions,
+}
 
-    let out_dir = PathBuf::from(
-        opt.values
-            .get("--out-dir")
-            .ok_or_else(|| CliError::usage("prepare-receptor-native requires --out-dir"))?,
-    );
+pub(crate) const RECEPTOR_VALUED: [&str; 6] = [
+    "--pdb",
+    "--mmcif",
+    "--chains",
+    "--model",
+    "--altloc",
+    "--his-state",
+];
 
-    enum InputKind {
-        Pdb(String),
-        Mmcif(String),
-    }
+pub(crate) fn job_from(
+    opt: &Options,
+    command: &str,
+    profile: NativeProfile,
+) -> Result<ReceptorJob, CliError> {
     let input = match (opt.values.get("--pdb"), opt.values.get("--mmcif")) {
         (Some(_), Some(_)) | (None, None) => {
-            return Err(CliError::usage(
-                "prepare-receptor-native requires exactly one of --pdb or --mmcif",
-            ));
+            return Err(CliError::usage(format!(
+                "{command} requires exactly one of --pdb or --mmcif"
+            )));
         }
         (Some(p), None) => InputKind::Pdb(p.clone()),
         (None, Some(p)) => InputKind::Mmcif(p.clone()),
@@ -183,23 +159,6 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
         _ => TerminiPolicy::NeutralN,
     };
 
-    let profile = match opt.choice("--scoring", "vina", &["vina", "vinardo", "ad4"])? {
-        "vina" => NativeProfile::Vina,
-        "vinardo" => NativeProfile::Vinardo,
-        _ => NativeProfile::Ad4,
-    };
-
-    let overwrite = opt.switches.contains("--overwrite");
-    let targets = [PDBQT_NAME, FDMOL_NAME, REPORT_NAME].map(|name| out_dir.join(name));
-    if !overwrite {
-        if let Some(path) = targets.iter().find(|p| fs::symlink_metadata(p).is_ok()) {
-            return Err(CliError::usage(format!(
-                "{} already exists; pass --overwrite to replace it",
-                path.display()
-            )));
-        }
-    }
-
     let options = NativeReceptorOptions {
         model,
         chains,
@@ -212,15 +171,31 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
         hydrogen_policy: HydrogenPolicy::UnitedNonpolarPolarRetained,
         molecule_id: None,
     };
+    Ok(ReceptorJob { input, options })
+}
 
-    let (source_kind, path_str) = match &input {
+pub(crate) fn resolve_job(job: ReceptorJob, cache: Option<&Cache>) -> Result<Resolved, CliError> {
+    let (source_kind, path_str) = match &job.input {
         InputKind::Pdb(p) => ("pdb", p.as_str()),
         InputKind::Mmcif(p) => ("mmcif", p.as_str()),
     };
     let bytes = read_input(path_str)?;
-    let receptor = match input {
-        InputKind::Pdb(_) => prepare_pdb_receptor(&bytes, &options),
-        InputKind::Mmcif(_) => prepare_mmcif_receptor(&bytes, &options),
+    // Every option that affects the output, via Debug of the typed values.
+    let options_text = format!("{source_kind} {:?}", job.options);
+    native_prep_cache::resolve(
+        cache,
+        Kind::Receptor,
+        &sha256_hex(&bytes),
+        &options_text,
+        || build(&job, source_kind, &bytes),
+    )
+}
+
+fn build(job: &ReceptorJob, source_kind: &str, bytes: &[u8]) -> Result<Bundle, CliError> {
+    let options = &job.options;
+    let receptor = match job.input {
+        InputKind::Pdb(_) => prepare_pdb_receptor(bytes, options),
+        InputKind::Mmcif(_) => prepare_mmcif_receptor(bytes, options),
     }
     .map_err(exec)?;
 
@@ -253,40 +228,112 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
         receptor.pdbqt_sha256,
         receptor.fdmol_sha256,
     );
+    Ok(Bundle {
+        pdbqt: receptor.pdbqt,
+        fdmol: receptor.fdmol,
+        report,
+    })
+}
 
-    if fs::symlink_metadata(&out_dir).is_ok_and(|m| !m.is_dir()) {
-        return Err(CliError::usage(format!(
-            "{} exists and is not a directory",
-            out_dir.display()
-        )));
+pub(crate) fn target_names() -> [String; 3] {
+    [
+        PDBQT_NAME.to_owned(),
+        FDMOL_NAME.to_owned(),
+        REPORT_NAME.to_owned(),
+    ]
+}
+
+pub(crate) struct Summary {
+    pub id: String,
+    pub residues: String,
+    pub atoms: usize,
+    pub bonds: usize,
+}
+
+pub(crate) fn summarize(bundle: &Bundle) -> Result<Summary, CliError> {
+    let loaded = fd_chem::prepare_molecule(&bundle.fdmol, &bundle.pdbqt).map_err(exec)?;
+    let count = |key: &str| {
+        bundle
+            .report
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(&format!("\"{key}\": ")))
+            .map_or("?", |v| v.trim_end_matches(','))
+            .to_owned()
+    };
+    Ok(Summary {
+        id: loaded.provenance.molecule_id.clone(),
+        residues: count("residue_count"),
+        atoms: loaded.atoms.len(),
+        bonds: loaded.bonds.len(),
+    })
+}
+
+pub(crate) fn validate_written(dir: &Path, bundle: &Bundle) -> Result<(), CliError> {
+    let reloaded = load_prepared_molecule(&dir.join(FDMOL_NAME)).map_err(exec)?;
+    let expected = summarize(bundle)?;
+    if reloaded.atoms.len() != expected.atoms
+        || reloaded.provenance.input_sha256 != sha256_hex(bundle.pdbqt.as_bytes())
+    {
+        return Err(exec("written receptor files failed round-trip validation"));
     }
-    fs::create_dir_all(&out_dir).map_err(|e| exec(format!("{}: {e}", out_dir.display())))?;
+    Ok(())
+}
 
-    let mut written = Written(Vec::new());
-    let res = (|| {
-        written.create(&targets[0], receptor.pdbqt.as_bytes(), overwrite)?;
-        written.create(&targets[1], receptor.fdmol.as_bytes(), overwrite)?;
-        written.create(&targets[2], report.as_bytes(), overwrite)?;
-        let reloaded = load_prepared_molecule(&targets[1]).map_err(exec)?;
-        let expected_sha = sha256_hex(receptor.pdbqt.as_bytes());
-        if reloaded.atoms.len() != receptor.prepared.atoms.len()
-            || reloaded.provenance.input_sha256 != expected_sha
-        {
-            return Err(exec("written receptor files failed round-trip validation"));
-        }
-        Ok(())
-    })();
-    if let Err(err) = res {
-        written.rollback();
-        return Err(err);
-    }
+pub(crate) fn files(bundle: &Bundle) -> [(String, &[u8]); 3] {
+    [
+        (PDBQT_NAME.to_owned(), bundle.pdbqt.as_bytes()),
+        (FDMOL_NAME.to_owned(), bundle.fdmol.as_bytes()),
+        (REPORT_NAME.to_owned(), bundle.report.as_bytes()),
+    ]
+}
 
+pub(super) fn run(args: &[String]) -> Result<(), CliError> {
+    let opt = Options::parse(
+        args,
+        &[
+            "--pdb",
+            "--mmcif",
+            "--out-dir",
+            "--chains",
+            "--model",
+            "--altloc",
+            "--his-state",
+            "--termini",
+            "--scoring",
+            "--cache-dir",
+        ],
+        &["--drop-hetero", "--overwrite"],
+    )?;
+    let out_dir = PathBuf::from(
+        opt.values
+            .get("--out-dir")
+            .ok_or_else(|| CliError::usage("prepare-receptor-native requires --out-dir"))?,
+    );
+    let profile = crate::native_prepare::profile_from(&opt)?;
+    let job = job_from(&opt, "prepare-receptor-native", profile)?;
+    let overwrite = opt.switches.contains("--overwrite");
+    let cache = opt
+        .values
+        .get("--cache-dir")
+        .map(|dir| Cache::open(dir))
+        .transpose()?;
+    native_prep_cache::ensure_free(&out_dir, &target_names(), overwrite)?;
+
+    let resolved = resolve_job(job, cache.as_ref())?;
+    let summary = summarize(&resolved.bundle)?;
+    native_prep_cache::publish(&out_dir, &files(&resolved.bundle), overwrite, || {
+        validate_written(&out_dir, &resolved.bundle)
+    })?;
+    native_prep_cache::commit(cache.as_ref(), Kind::Receptor, &resolved)?;
+    let cache_note = resolved.cache_key.as_ref().map_or(String::new(), |key| {
+        format!(", cache_hit = {}, cache_key = {key}", resolved.cache_hit)
+    });
     println!(
-        "prepared receptor {mol_id}: residues = {}, atoms = {}, bonds = {}, disulfides = {}, out_dir = {}",
-        receptor.residue_count,
-        receptor.prepared.atoms.len(),
-        receptor.prepared.bonds.len(),
-        receptor.disulfide_count,
+        "prepared receptor {}: residues = {}, atoms = {}, bonds = {}, out_dir = {}{cache_note}",
+        summary.id,
+        summary.residues,
+        summary.atoms,
+        summary.bonds,
         out_dir.display()
     );
     Ok(())

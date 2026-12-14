@@ -16,14 +16,14 @@ Every SMILES case used `--seed 42` for coordinate embedding in both pipelines. `
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `butanol.sdf` (3D SDF) | Yes | Yes | `RdkitGasteiger12V1` | `ok` | 6 / 6 | 5 / 5 | Exact (`3×C/C_H, C/C_P, OA/O_DA, HD/none`) | `0.000` | `2 / 2` (`eff 2.0`) vs `3 / 3` (`eff 2.5`) |
 | 2 | `OCCOCCO` (diethylene glycol) | Yes | Yes | `RdkitGasteiger12V1` | `ok` | 9 / 9 | 8 / 8 | Exact (`4×C/C_P, 2×OA/O_DA, OA/O_A, 2×HD/none`) | `0.000` | `4 / 4` (`eff 4.0`) vs `6 / 6` (`eff 5.0`) |
-| 3 | `OCCc1ccccc1C(N)=O` (amide + OH) | Yes | Yes | `ApproximateSigmaV1` | Rejected (`approx-sigma-v1` blocked for AD4) | 15 / 15 | 15 / 15 | Exact (`6×A/C_H, C/C_H, 2×C/C_P, N/N_D, OA/O_A, OA/O_DA, 3×HD`) | `0.000` | `2 / 2` (`eff 2.0`) vs `4 / 4` (`eff 3.5`) |
-| 4 | `CC(=O)NC` (N-methylacetamide) | Yes | Yes | `ApproximateSigmaV1` | Rejected (`approx-sigma-v1` blocked for AD4) | 6 / 6 | 5 / 5 | Exact (`C/C_H, 2×C/C_P, N/N_D, OA/O_A, HD`) | `0.000` | `0 / 0` (`eff 0.0`) vs `0 / 0` (`eff 0.0`) |
+| 3 | `OCCc1ccccc1C(N)=O` (amide + OH) | Yes | Yes | `RdkitGasteiger12V1` | `ok` (promoted by C2) | 15 / 15 | 15 / 15 | Exact (`6×A/C_H, C/C_H, 2×C/C_P, N/N_D, OA/O_A, OA/O_DA, 3×HD`) | `0.000` | `2 / 2` (`eff 2.0`) vs `4 / 4` (`eff 3.5`) |
+| 4 | `CC(=O)NC` (N-methylacetamide) | Yes | Yes | `RdkitGasteiger12V1` | `ok` (promoted by C2) | 6 / 6 | 5 / 5 | Exact (`C/C_H, 2×C/C_P, N/N_D, OA/O_A, HD`) | `0.000` | `0 / 0` (`eff 0.0`) vs `0 / 0` (`eff 0.0`) |
 | 5 | `OCCCl` (2-chloroethanol) | Yes | Yes | `RdkitGasteiger12V1` | `ok` | 5 / 5 | 4 / 4 | Exact (`2×C/C_P, Cl/Cl_H, OA/O_DA, HD`) | `0.000` | `1 / 1` (`eff 1.0`) vs `2 / 2` (`eff 1.5`) |
-| 6 | `Cc1ccc(Cl)cc1` (4-chlorotoluene) | Yes | Yes | `ApproximateSigmaV1` | Rejected (`approx-sigma-v1` blocked for AD4) | 8 / 8 | 8 / 8 | Exact (`5×A/C_H, A/C_P, C/C_H, Cl/Cl_H`) | `0.000` | `0 / 0` (`eff 0.0`) vs `0 / 0` (`eff 0.0`) |
+| 6 | `Cc1ccc(Cl)cc1` (4-chlorotoluene) | Yes | Yes | `RdkitGasteiger12V1` | `ok` (promoted by C2) | 8 / 8 | 8 / 8 | Exact (`5×A/C_H, A/C_P, C/C_H, Cl/Cl_H`) | `0.000` | `0 / 0` (`eff 0.0`) vs `0 / 0` (`eff 0.0`) |
 | 7 | `c1ccncc1` (pyridine) | Yes | Yes | `RdkitGasteiger12V1` | `ok` | 6 / 6 | 6 / 6 | Exact (`3×A/C_H, 2×A/C_P, NA/N_A`) | `0.000` | `0 / 0` (`eff 0.0`) vs `0 / 0` (`eff 0.0`) |
-| 8 | `CS(=O)(=O)N` (methanesulfonamide) | **No** | Yes | — | Rejected (`unsupported cumulated or exocyclic aromatic multiple bond`) | — / 7 | — / 6 | Meeko only (`C/C_P, S/S_P, 2×OA/O_A, NA/N_DA, 2×HD`) | — | — vs `1 / 1` (`eff 0.5`) |
-| 9a | `CC(=O)[O-]` (acetate anion) | Yes | Yes | `ApproximateSigmaV1` | Rejected (`approx-sigma-v1` blocked for AD4) | 4 / 4 | 3 / 3 | Exact (`C/C_H, C/C_P, 2×OA/O_A`) | `0.000` | `0 / 0` (`eff 0.0`) vs `0 / 0` (`eff 0.0`) |
-| 9b | `C[N+](C)(C)C` (tetramethylammonium) | Yes | Yes | `ApproximateSigmaV1` | Rejected (`approx-sigma-v1` blocked for AD4) | 5 / 5 | 4 / 4 | Exact (`4×C/C_P, N/N_P`) | `0.000` | `0 / 0` (`eff 0.0`) vs `0 / 0` (`eff 0.0`) |
+| 8 | `CS(=O)(=O)N` (methanesulfonamide) | Yes (C2) | Yes | `RdkitGasteiger12V1` | `ok` (C2) | 7 / 7 | 6 / 6 | Exact (`C/C_P, S/S, 2×OA/O_A, NA/N_DA, 2×HD`) | `<1e-13` vs RDKit (atom-mapped) | `0 / 0` (native freezes terminal `-NH2` rotor) vs `1 / 1` |
+| 9a | `CC(=O)[O-]` (acetate anion) | Yes | Yes | `RdkitGasteiger12V1` | `ok` (promoted by C2) | 4 / 4 | 3 / 3 | Exact (`C/C_H, C/C_P, 2×OA/O_A`) | `0.000` | `0 / 0` (`eff 0.0`) vs `0 / 0` (`eff 0.0`) |
+| 9b | `C[N+](C)(C)C` (tetramethylammonium) | Yes | Yes | `RdkitGasteiger12V1` | `ok` (promoted by C2) | 5 / 5 | 4 / 4 | Exact (`4×C/C_P, N/N_P`) | `0.000` | `0 / 0` (`eff 0.0`) vs `0 / 0` (`eff 0.0`) |
 | 10 | `NC(=N)c1ccccc1` (benzamidine, unspecified `C=N`) | **No** | **No** | — | Both fail closed (Native: `internal heteroatom double-bond stereo unsupported`; Meeko: `unassigned potential stereochemistry`) | — | — | Fail-closed parity | — | — |
 
 ---
@@ -45,12 +45,12 @@ On the shared 3D geometry of `butanol.sdf`:
 
 1. **Atom typing, H merging, and charges (`9/9` shared accepted ligands):**
    - Native (`prepare-ligand-native`) matches `tools/prepare_input.py` (`RDKit 2026.9.3` + `Meeko 0.8.0`) on heavy+polar-H atom count, united-atom nonpolar H merging, AD4 atom labels (`A`, `C`, `Cl`, `HD`, `N`, `NA`, `OA`), Vina XS types (`C_H`, `C_P`, `Cl_H`, `N_A`, `N_D`, `N_P`, `O_A`, `O_DA`), and sorted PDBQT partial charges (`max |Δq| = 0.000 e` across all 9 shared ligands).
-2. **AD4 charge-domain fail-closed boundary:**
-   - `--scoring ad4` natively accepts `RdkitGasteiger12V1` molecules (`butanol`, `OCCOCCO`, `OCCCl`, `c1ccncc1`) and intentionally rejects `ApproximateSigmaV1` ligands (`OCCc1ccccc1C(N)=O`, `CC(=O)NC`, `Cc1ccc(Cl)cc1`, `CC(=O)[O-]`, `C[N+](C)(C)C`).
+2. **AD4 charge-domain boundary (superseded by section 5):**
+   - At the audited baseline `--scoring ad4` rejected `ApproximateSigmaV1` ligands (`OCCc1ccccc1C(N)=O`, `CC(=O)NC`, `Cc1ccc(Cl)cc1`, `CC(=O)[O-]`, `C[N+](C)(C)C`). Rows 3, 4, 6, 9a, 9b above were promoted by C2 after atom-mapped verification.
 3. **Intentional policy divergence — terminal polar-H torsions:**
    - Native freezes terminal `-OH` and `-NH2` hydrogen-only rotors, whereas Meeko 0.8.0 rotates them (`+1` per terminal `-OH` / `-NH2`). On shared 3D geometry this leaves intermolecular/intramolecular terms identical while shifting Vina's `conformational_divisor`.
 4. **Remaining functional-group / scope gaps:**
-   - **Hypervalent sulfonyl (`CS(=O)(=O)N`):** rejected natively (`unsupported cumulated or exocyclic aromatic multiple bond`), accepted by Meeko (`S/S_P`).
+   - **Hypervalent sulfonyl (`CS(=O)(=O)N`):** closed by #187 C2 (section 5). Other cumulations (`C=C=C`, `S=O=S`, sulfinyl, charged or non-terminal-O sulfur) still fail closed.
    - **Macrocycles & unassigned imine E/Z:** Fail closed intentionally; unspecified `NC(=N)c1ccccc1` fails closed in both pipelines.
 
 ---
@@ -71,3 +71,32 @@ Compared `ferrumdock prepare-receptor-native --termini neutral-n --drop-hetero` 
 2. **Exact Vina single-point energy parity** to 12 decimal places on all four crystal complexes (`score-complex --scoring vina`).
 3. **Sub-0.005 e internal partial-charge parity** across canonical amino acids (including symmetric carboxylate `-0.5/-0.5`, 3-nitrogen guanidinium `+1/3` seeding, and planar conjugated phenolic `TYR OH`); residual `0.020–0.021 e` differences are confined to polymer termini due to intentional explicit C-terminal carboxylate vs uncapped truncation policy.
 4. **AD4 close-contact note:** Fixed-geometry polar-H (`-OH`, `-SH`) placement angle without crystallographic H-bond optimization can differ near tight pocket contacts (e.g. `10GS` `SER A 65 HG`, `1STP`), shifting static AD4 pair energies while leaving Vina heavy-atom scoring unaffected.
+
+---
+
+## 5. #187 C2: Atom-Mapped RDKit/Meeko Parity, Sulfonyl, and Verified AD4 Promotion
+
+Method: each molecule was embedded once with RDKit (`AddHs`, seed 42) and written as a V2000 SDF. RDKit `ComputeGasteigerCharges` supplied the reference charges in SDF atom order. The native pipeline prepared that same SDF (`prepare_sdf_ligand`) and its `unmerged_charges_e` were compared per atom index (not sorted). Meeko 0.8.0 `MoleculePreparation` + `PDBQTWriterLegacy` on the same SDF supplied AD4 types (coordinate-mapped per atom) and torsion counts. Fixtures and reference charges are checked in at `crates/fd-chem/tests/fixtures/native_parity/` and exercised by `crates/fd-chem/tests/ws29a_native_rdkit_parity.rs`.
+
+| Molecule | Native model (C2) | Atom-mapped `max \|Δq\|` vs RDKit (e) | AD4 types vs Meeko |
+| --- | --- | --- | --- |
+| `CC(=O)NC` | `RdkitGasteiger12V1` | `<1e-13` | exact |
+| `OCCc1ccccc1C(N)=O` | `RdkitGasteiger12V1` | `<1e-13` | exact |
+| `Cc1ccc(Cl)cc1` | `RdkitGasteiger12V1` | `<1e-13` | exact |
+| `CC(=O)[O-]` | `RdkitGasteiger12V1` | `<1e-13` | exact (`-0.5/-0.5` seeding) |
+| `C[N+](C)(C)C` | `RdkitGasteiger12V1` | `<1e-13` | exact |
+| `Cc1ccc(O)cc1` | `RdkitGasteiger12V1` | `<1e-13` | exact (phenol `O` is RDKit `SP2`) |
+| `CS(=O)(=O)N` | `RdkitGasteiger12V1` | `<1e-13` | exact (`S`, `2×OA`, `NA`, `2×HD`) |
+| `CS(C)(=O)=O`, `COS(C)(=O)=O`, `NC(=O)CS(=O)(=O)C`, `CNS(=O)(=O)c1ccccc1` | `RdkitGasteiger12V1` | `<1e-13` | exact |
+| `CC(=O)O`, `CC(=O)OC`, `c1ccccc1C(=O)OC`, `OC(=O)c1ccccc1`, `COc1ccccc1`, `CC(=O)N(C)C`, `CNC(=O)c1ccc(F)cc1`, `c1ccccc1Br`, `CC(=O)c1ccccc1`, `CCSC` | `RdkitGasteiger12V1` | `<1e-13` | exact |
+| `C[N+](C)(C)CC(=O)[O-]`, `c1ccccc1C[N+](C)(C)C`, `[NH3+]CC(=O)[O-]`, `C[NH3+]` | `RdkitGasteiger12V1` | `<1e-13` | exact |
+| `CSc1ccccc1`, `Nc1ccc(S(N)(=O)=O)cc1`, `C=CC(C)=O` | `ApproximateSigmaV1` (fail closed) | `<1e-13` (charges equal RDKit, environment not whitelisted) | exact |
+
+Findings:
+
+1. **Charge algorithm is already RDKit-exact.** The 12-step synchronous iteration, carboxylate seeding and S/N/O/halogen parameters reproduce RDKit to full double precision on every molecule above. The prior `ApproximateSigmaV1` classification was a conservative gate, not a numerical defect.
+2. **Phenol, acid, ester and aryl-ether oxygen are RDKit `SP2`.** Native hybridization had assigned `SP3` (`max |Δq| = 0.147-0.150 e` on `Cc1ccc(O)cc1`, `CC(=O)O`, `c1ccccc1C(=O)OC` before C2). A neutral `O` bonded to a pi atom is now `Hybrid::Planar`. Sulfonamide `N` stays `SP3` in both implementations.
+3. **Sulfonyl sulfur** (neutral `S` with exactly two terminal `=O` and two single bonds) is admitted in the shared admission gate and graph perception as `Hybrid::Tetrahedral` with hexavalent valence. Its `S=O` bonds are excluded from conjugation (`S-N` and `S-C(aryl)` rotate, matching Meeko's `N-methylbenzenesulfonamide` count of 2). Native typed it `SA` before C2; Meeko and now native type sulfonyl `S` as `S` (`SA` is limited to sulfur with at most two neighbors).
+4. **Promotion rule.** `RdkitGasteiger12V1` is granted only when every atom is in a directly compared environment: neutral `C`/halogen/`H`; neutral `N` that is aromatic, amide, or non-conjugated non-planar; quaternary or primary ammonium `N+` with four single bonds to sp3 `C`/`H`; neutral `O` bonded to `C`/`H`/`S`; carboxylate `O-`; neutral sulfonyl or non-conjugated, non-aromatic `S`; no saturated-ring bonds; no `C=C`/`C=N` conjugation outside aromatic rings. Nitro, N-oxides, enones, thioaryl `S`, anilino-sulfonamides, saturated rings and other formal-charge systems remain `ApproximateSigmaV1`, so `--scoring ad4` rejects them.
+5. **Torsion policy is unchanged and intentionally not Meeko parity.** Amide, ester and aryl-carbonyl bonds are rigid and terminal polar-H rotors are frozen natively, whereas Meeko rotates them (e.g. `CC(=O)OC` native `0` vs Meeko `1`; `CS(=O)(=O)N` native `0` vs Meeko `1`). Sulfonamide cases agree where no terminal polar-H rotor is involved (`CNS(=O)(=O)c1ccccc1`: `2` vs `2`; `NC(=O)CS(=O)(=O)C`: `2` vs `2`; `COS(C)(=O)=O`: `1` vs `1`).
+6. **Embedding.** Sulfonyl `S` uses a tetrahedral reference angle in distance-geometry bounds (the 96° divalent-S angle made every conformer fail geometry validation); `CS(=O)(=O)N` from SMILES now embeds, prepares and builds an AD4 model.
