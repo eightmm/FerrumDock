@@ -20,7 +20,7 @@ pub(super) const HELP: &str = "ferrumdock prepare-receptor-native (--pdb PATH | 
      Prepare one standard-protein receptor with built-in Gasteiger-Marsili partial charges (no Python/RDKit/Meeko/AmberTools).\n\
      --chains accepts single-character chain IDs (e.g. A or AB). Without --drop-hetero, any HETATM fails closed.\n\
      Writes receptor.pdbqt, receptor.fdmol and preparation.json, then reloads and validates them.\n\
-     --cache-dir reuses a verified content-addressed preparation (key: input digest + options + version).\n\
+     --cache-dir reuses a verified content-addressed preparation (key: input digest + options + build fingerprint).\n\
      Existing outputs are never replaced without --overwrite. Defaults: his=hie, termini=charged, scoring=vina.\n";
 
 const REPORT_NAME: &str = "preparation.json";
