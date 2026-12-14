@@ -557,6 +557,28 @@ single-device CR-06 cooperative optimizer check failed.
 | [Benchmark policy](.github/workflows/benchmark-policy.yml) | Path-filtered Python syntax and metric unit checks. Live pinned GNINA/Uni-Dock execution has a separate gate |
 | [Explicit live GPU lane](docs/release-checklist.md#4-cpu-vs-gpu-validation) | Recorded one RTX PRO 6000 Blackwell Max-Q (CC 12.0), driver 580.178.04, CUDA Driver API 13000 (13.0). Runs ignored device tests on assigned hardware outside CPU CI. Current counts and revision-specific results are in the [release checklist](docs/release-checklist.md#3-recorded-verification-2026-12-02) |
 
+CI trigger scope on 2026-12-14 covers the three workflows above. Each keeps its original
+`pull_request` events and applicable path filters, so pull requests still test the PR
+merge result. Pushes to `main` and all tag pushes still start these workflows. Pushes to
+other branches do not start them, including when a pull request is open for that branch.
+The release workflow is unchanged. The `reference` job keeps its 30 minute timeout and
+each Python policy job keeps its 5 minute timeout. The pre-change GitHub `reference` job
+duration is 1113 s in push run 49210305363 on head `b3961be5` and 1106 s in
+`pull_request` run 49210310786 on the PR merge result for that head. These hosted
+durations are pre-change observations and make no claim about hosted timing after the
+change.
+
+The workspace `Cargo.toml` adds test-profile overrides only (`debug = 0`,
+`opt-level` 2 for `fd-core` and `fd-scoring` and 1 for `fd-optim`). Debug
+assertions, overflow checks, the release and `dev` profiles, scientific
+defaults and budgets keep their existing behavior. One local cold comparison on
+2026-12-14 at `b3961be5` with Rust 1.85.1, 3 build jobs, 3 test threads and a
+fresh target directory per run timed `cargo test --workspace --locked --offline`
+at 547.811 s with default settings and 223.425 s with the overrides. Both runs
+reported 1400 passed and 104 ignored with matching test identities. This single
+local CPU test-suite measurement makes no docking, GPU or hosted CI performance
+claim.
+
 On clean `main` baseline `53b663e` with Rust 1.85.1, the release workspace run
 passed **499 passed, 0 failed, 33 ignored**, the separate `fd009_optimizer_bench`
 example passed **3/3**, Python policy suites passed **19** (`tools/tests`) and
