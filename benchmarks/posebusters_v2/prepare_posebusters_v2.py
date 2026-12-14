@@ -39,6 +39,16 @@ MIN_BOX_SIZE_ANGSTROM = 20.0
 ALLOWED_ROLES = ("receptor", "reference", "references", "start")
 REQUIRED_PREP_ROLES = ("receptor", "reference", "start")
 NATIVE_TERMINI = "neutral-n"
+NATIVE_REPORT_SCHEMA = "ferrumdock-native-complex-preparation-v1"
+# (report block, digest field, source role or published file it must match)
+NATIVE_REPORT_DIGESTS = (
+    ("receptor", "source_sha256", "receptor"),
+    ("ligand", "source_sha256", "start"),
+    ("receptor", "receptor_pdbqt_sha256", "receptor.pdbqt"),
+    ("receptor", "receptor_fdmol_sha256", "receptor.fdmol"),
+    ("ligand", "ligand_pdbqt_sha256", "ligand.pdbqt"),
+    ("ligand", "ligand_fdmol_sha256", "ligand.fdmol"),
+)
 
 STAGE_MISSING_SOURCE = "missing_source"
 STAGE_SOURCE_EXTRACTION = "source_extraction"
@@ -315,6 +325,14 @@ FIXED_ION_SPECS = {
 }
 FIXED_ION_RECEIPT_KEYS = (
     "fixed_ion_policy", "charge_domain", "ad4_compatible", "fixed_ion_count", "fixed_ions",
+)
+FIXED_ION_ENTRY_KEYS = (
+    "source_serial", "source_line", "model", "chain", "residue_name", "residue_seq",
+    "insertion_code", "atom_name", "element", "formal_charge", "position_angstrom",
+    "output_serial",
+)
+SELECTION_IDENTITY_NAMES = (
+    "residue", "source_serial", "source_line", "source_ordinal", "output_serial",
 )
 SOLVENT_RECEIPT_KEYS = (
     "retained_solvent_policy", "retained_solvent_group_count", "retained_solvent_groups",
@@ -786,6 +804,200 @@ def _peg_receipt(rec):
     return receipt
 
 
+def _fixed_ion_selection(rec, policy) -> list:
+    """Validate the fixed ion block of a receptor report and return its records."""
+    ion_spec = FIXED_ION_SPECS.get(policy["hetero"])
+    present_ion_keys = [k for k in FIXED_ION_RECEIPT_KEYS if k in rec]
+    if ion_spec is None:
+        if present_ion_keys:
+            raise ValueError("receptor report contains unrequested fixed_ion receipt")
+        ions = []
+    elif not present_ion_keys:
+        ions = []
+    else:
+        want_ion_policy, allowed_ion_kinds = ion_spec
+        if len(present_ion_keys) != len(FIXED_ION_RECEIPT_KEYS):
+            raise ValueError("receptor report fixed ion selection is incomplete")
+        if rec["fixed_ion_policy"] != want_ion_policy:
+            raise ValueError("receptor report fixed_ion_policy contradicts requested hetero policy")
+        if rec["charge_domain"] != FIXED_ION_CHARGE_DOMAIN or rec["ad4_compatible"] is not False:
+            raise ValueError("receptor report fixed ion metadata is malformed")
+        ions = rec["fixed_ions"]
+        if (
+            not isinstance(ions, list) or not ions
+            or not _is_int(rec["fixed_ion_count"]) or rec["fixed_ion_count"] != len(ions)
+        ):
+            raise ValueError("receptor report fixed ion selection is malformed")
+        for ion in ions:
+            if not isinstance(ion, dict) or any(k not in ion for k in FIXED_ION_ENTRY_KEYS):
+                raise ValueError("receptor report fixed ion identity is incomplete")
+            pos = ion["position_angstrom"]
+            kind = (ion["residue_name"], ion["atom_name"], ion["element"])
+            if (
+                not all(isinstance(v, str) for v in kind) or kind not in allowed_ion_kinds
+                or not _is_int(ion["formal_charge"]) or ion["formal_charge"] != 2
+                or not isinstance(pos, list) or len(pos) != 3 or not all(_is_num(x) for x in pos)
+            ):
+                raise ValueError("receptor report fixed ion entry is malformed")
+    return ions
+
+
+def _selection_values(g: dict, name: str) -> list:
+    plural, hydrogens = g.get(name + "s", []), g.get("source_hydrogens", [])
+    if not isinstance(plural, list) or not (
+        isinstance(hydrogens, list) and all(isinstance(h, dict) for h in hydrogens)
+    ):
+        raise ValueError(f"receptor report selection {name} is malformed")
+    values = list(plural)
+    if name in g:
+        values.append(g[name])
+    if name != "output_serial":
+        values.extend(h[name] for h in hydrogens if name in h and h[name] is not None)
+    return values
+
+
+def _claim_selection_identities(groups: list, seen: dict) -> None:
+    """Require each group to own residue and record identities absent from seen."""
+    for g in groups:
+        if not isinstance(g, dict) or any(k not in g for k in RESIDUE_IDENTITY_FIELDS):
+            raise ValueError("receptor report selection identity is incomplete")
+        key = _residue_key(g, "selection")
+        if key in seen["residue"]:
+            raise ValueError("receptor report groups share residue identity")
+        seen["residue"].add(key)
+        for name in SELECTION_IDENTITY_NAMES[1:]:
+            values = _selection_values(g, name)
+            if any(not _is_int(v) or (name != "source_serial" and v < 1) for v in values):
+                raise ValueError(f"receptor report selection {name} is malformed")
+            if len(values) != len(set(values)) or seen[name].intersection(values):
+                raise ValueError(f"receptor report groups share {name}")
+            seen[name].update(values)
+
+
+def _fixed_ion_tokens(policy, ions) -> dict:
+    return {
+        "fixed-ions=" + FIXED_ZINC_POLICY: policy["hetero"] == "fixed-zinc-pdb" and bool(ions),
+        "fixed-ions=" + FIXED_DIVALENT_POLICY: policy["hetero"] == "fixed-divalent-pdb" and bool(ions),
+    }
+
+
+def _claims_fixed_ions(rec) -> bool:
+    if not isinstance(rec, dict):
+        return False
+    options = rec.get("options")
+    return any(k in rec for k in FIXED_ION_RECEIPT_KEYS) or (
+        isinstance(options, str) and any(t.startswith("fixed-ion") for t in options.split())
+    )
+
+
+def _fixed_ion_fields(rec, ions: list) -> dict:
+    """Forward only attested ion data, limited to the validated per-ion fields."""
+    if not ions:
+        return {}
+    fields = {k: rec[k] for k in FIXED_ION_RECEIPT_KEYS}
+    fields["fixed_ions"] = [{k: ion[k] for k in FIXED_ION_ENTRY_KEYS} for ion in ions]
+    return fields
+
+
+def _fixed_ion_receipt(rec: dict, policy: dict, families: list) -> dict:
+    """Ion checks for reports outside the GOL/PEG gate.
+
+    families holds retained groups that their own receipt functions already validated.
+    Option provenance was already checked by _check_report_provenance.
+    """
+    ions = _fixed_ion_selection(rec, policy)
+    seen = {k: set() for k in SELECTION_IDENTITY_NAMES}
+    for g in families:
+        seen["residue"].add(_residue_key(g, "selection"))
+        for name in SELECTION_IDENTITY_NAMES[1:]:
+            seen[name].update(v for v in _selection_values(g, name) if _is_int(v))
+    _claim_selection_identities(ions, seen)
+    return _fixed_ion_fields(rec, ions)
+
+
+def _check_dropped_hetero(rec: dict) -> None:
+    if "dropped_hetero_count" in rec and (
+        not _is_int(rec["dropped_hetero_count"]) or rec["dropped_hetero_count"] != 0
+    ):
+        raise ValueError("receptor report dropped_hetero_count contradicts strict hetero policy")
+
+
+def _check_hetero_provenance(rec: dict, policy: dict) -> None:
+    """Fixed-ion claims and hetero option tokens must match the requested hetero policy.
+
+    PB2 never passes --drop-hetero, so any drop or hetero= token contradicts it. Options
+    absent from a legacy report are not required; then no ion claim can be attested.
+    """
+    for k in rec:
+        if k.startswith("fixed_ion") and k not in FIXED_ION_RECEIPT_KEYS:
+            raise ValueError(f"receptor report contains unrequested selection field {k}")
+    ions = _fixed_ion_selection(rec, policy)
+    if "options" in rec and not isinstance(rec["options"], str):
+        raise ValueError("receptor report options are not a string")
+    tokens = rec.get("options", "").split()
+    expected = _fixed_ion_tokens(policy, ions)
+    if any(t.startswith(("drop-hetero", "--drop-hetero", "hetero=")) for t in tokens):
+        raise ValueError("receptor report options contain conflicting selection provenance")
+    if any(t.startswith("fixed-ion") and t not in expected for t in tokens):
+        raise ValueError("receptor report options contain conflicting selection provenance")
+    if any(tokens.count(t) != int(required) for t, required in expected.items()):
+        raise ValueError("receptor report options contradict selection provenance")
+
+
+def _unique_keys(pairs: list) -> dict:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("preparation report repeats a key")
+    return out
+
+
+def _load_native_report(report_path: Path, policy: dict, digests: dict | None,
+                        required: bool) -> dict | None:
+    """The checked report, or None only when an optional report is absent.
+
+    A present report that cannot be read, parsed or checked fails the row in every mode.
+    """
+    try:
+        text = report_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if required or report_path.is_symlink():
+            raise
+        return None
+    report = json.loads(text, object_pairs_hook=_unique_keys)
+    _check_report_provenance(report, digests, policy)
+    return report
+
+
+def _check_report_provenance(report, digests: dict | None, policy: dict) -> None:
+    """Check a present report before anything in it is forwarded or ignored.
+
+    A report with neither a schema nor a digest field predates the binding and stays usable.
+    digests maps source roles and file names to verified hashes. Without it only the form
+    of each claim is checked. Fields a legacy report never recorded are not required.
+    """
+    if not isinstance(report, dict):
+        raise ValueError("preparation report parent is not an object")
+    for name in ("receptor", "ligand"):
+        if name in report and not isinstance(report[name], dict):
+            raise ValueError(f"preparation report {name} is not an object")
+    blocks = {name: report.get(name, {}) for name in ("receptor", "ligand")}
+    _check_dropped_hetero(blocks["receptor"])
+    _check_hetero_provenance(blocks["receptor"], policy)
+    claimed = any(field in blocks[name] for name, field, _ in NATIVE_REPORT_DIGESTS)
+    if "schema" not in report and not claimed:
+        return
+    if report.get("schema") != NATIVE_REPORT_SCHEMA:
+        raise ValueError("preparation report schema is not " + NATIVE_REPORT_SCHEMA)
+    for name, field, source in NATIVE_REPORT_DIGESTS:
+        value = blocks[name].get(field)
+        if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+            raise ValueError(f"preparation report digest {name}.{field} is missing or malformed")
+        if digests is not None and value != digests.get(source):
+            raise ValueError(f"preparation report digest {name}.{field} does not match {source}")
+    if "dropped_hetero_count" not in blocks["receptor"]:
+        raise ValueError("receptor report lacks dropped_hetero_count")
+
+
 def _new_receptor_receipt_checks(rec, policy):
     """Cross-check identities and provenance emitted by the GOL/PEG-capable CLI."""
     solvent_on = bool(policy.get("solvent") or policy.get("gol_oh"))
@@ -805,53 +1017,15 @@ def _new_receptor_receipt_checks(rec, policy):
             allowed_selection_keys.update(keys)
         elif any(k in rec for k in keys):
             raise ValueError(f"receptor report contains unrequested {label} receipt")
-    ion_spec = FIXED_ION_SPECS.get(policy["hetero"])
-    present_ion_keys = [k for k in FIXED_ION_RECEIPT_KEYS if k in rec]
-    if ion_spec is None:
-        if present_ion_keys:
-            raise ValueError("receptor report contains unrequested fixed_ion receipt")
-        ions = []
-    elif not present_ion_keys:
-        ions = []
-    else:
+    ions = _fixed_ion_selection(rec, policy)
+    if ions:
         allowed_selection_keys.update(FIXED_ION_RECEIPT_KEYS)
-        want_ion_policy, allowed_ion_kinds = ion_spec
-        if len(present_ion_keys) != len(FIXED_ION_RECEIPT_KEYS):
-            raise ValueError("receptor report fixed ion selection is incomplete")
-        if rec["fixed_ion_policy"] != want_ion_policy:
-            raise ValueError("receptor report fixed_ion_policy contradicts requested hetero policy")
-        if rec["charge_domain"] != FIXED_ION_CHARGE_DOMAIN or rec["ad4_compatible"] is not False:
-            raise ValueError("receptor report fixed ion metadata is malformed")
-        ions = rec["fixed_ions"]
-        if (
-            not isinstance(ions, list) or not ions
-            or not _is_int(rec["fixed_ion_count"]) or rec["fixed_ion_count"] != len(ions)
-        ):
-            raise ValueError("receptor report fixed ion selection is malformed")
-        for ion in ions:
-            if not isinstance(ion, dict) or any(
-                k not in ion for k in (
-                    *RESIDUE_IDENTITY_FIELDS, "source_serial", "source_line", "output_serial",
-                    "residue_name", "atom_name", "element", "formal_charge", "position_angstrom",
-                )
-            ):
-                raise ValueError("receptor report fixed ion identity is incomplete")
-            pos = ion["position_angstrom"]
-            if (
-                (ion["residue_name"], ion["atom_name"], ion["element"]) not in allowed_ion_kinds
-                or not _is_int(ion["formal_charge"]) or ion["formal_charge"] != 2
-                or not isinstance(pos, list) or len(pos) != 3 or not all(_is_num(x) for x in pos)
-            ):
-                raise ValueError("receptor report fixed ion entry is malformed")
     for k in rec:
         if k not in allowed_selection_keys and k.startswith((
             "retained_", "modeled_", "fixed_ion", "omitted_solvent", "solvent_omission",
         )):
             raise ValueError(f"receptor report contains unrequested selection field {k}")
-    if "dropped_hetero_count" in rec and (
-        not _is_int(rec["dropped_hetero_count"]) or rec["dropped_hetero_count"] != 0
-    ):
-        raise ValueError("receptor report dropped_hetero_count contradicts strict hetero policy")
+    _check_dropped_hetero(rec)
     families = []
     for enabled, key in (
         (solvent_on, "retained_solvent_groups"),
@@ -861,25 +1035,7 @@ def _new_receptor_receipt_checks(rec, policy):
     ):
         if enabled:
             families.extend(rec[key])
-    seen = {k: set() for k in ("residue", "source_serial", "source_line", "source_ordinal", "output_serial")}
-    for g in families + ions:
-        if not isinstance(g, dict) or any(k not in g for k in RESIDUE_IDENTITY_FIELDS):
-            raise ValueError("receptor report selection identity is incomplete")
-        key = _residue_key(g, "selection")
-        if key in seen["residue"]:
-            raise ValueError("receptor report groups share residue identity")
-        seen["residue"].add(key)
-        for name in ("source_serial", "source_line", "source_ordinal", "output_serial"):
-            values = list(g.get(name + "s", []))
-            if name in g:
-                values.append(g[name])
-            if name != "output_serial":
-                values.extend(h[name] for h in g.get("source_hydrogens", []) if name in h and h[name] is not None)
-            if any(not _is_int(v) or (name != "source_serial" and v < 1) for v in values):
-                raise ValueError(f"receptor report selection {name} is malformed")
-            if len(values) != len(set(values)) or seen[name].intersection(values):
-                raise ValueError(f"receptor report groups share {name}")
-            seen[name].update(values)
+    _claim_selection_identities(families + ions, {k: set() for k in SELECTION_IDENTITY_NAMES})
     tokens = rec["options"].split()
     solvent = rec["retained_solvent_groups"] if solvent_on else []
     modeled = rec["modeled_gol_oh_hydrogens"] if gol_on else []
@@ -897,8 +1053,7 @@ def _new_receptor_receipt_checks(rec, policy):
         "retain-sulfate=so4-ccd-v1": sulfate_on and bool(sulfate),
         DMS_OPTION_TOKEN: dms_on and bool(dms),
         DMS_OBSERVED_OPTION_TOKEN: dms_on and any(g["source_hydrogens"] for g in dms),
-        "fixed-ions=" + FIXED_ZINC_POLICY: policy["hetero"] == "fixed-zinc-pdb" and bool(ions),
-        "fixed-ions=" + FIXED_DIVALENT_POLICY: policy["hetero"] == "fixed-divalent-pdb" and bool(ions),
+        **_fixed_ion_tokens(policy, ions),
     }
     known_prefixes = tuple({token.split("=", 1)[0] + "=" for token in expected})
     for t in tokens:
@@ -932,22 +1087,23 @@ def _new_receptor_receipt_checks(rec, policy):
             raise ValueError("receptor report options contain unrequested omission provenance")
     elif any(not t.startswith("omit-incomplete-outside-box=center:") for t in omit_tokens) or len(omit_tokens) > 1:
         raise ValueError("receptor report options contain conflicting omission provenance")
+    return ions
 
 
-def _native_receipt(stage_dir: Path, policy: dict) -> dict | None:
+def _native_receipt(stage_dir: Path, policy: dict, digests: dict | None = None) -> dict | None:
     """Per-target source identities of the opt-in decisions, from the CLI's own report."""
     strict = bool(
         policy.get("ligand_stereo") or policy.get("ligand_phosphorus_stereo") or policy.get("solvent") or policy.get("sulfate")
         or policy.get("dms") or policy.get("gol_oh") or policy.get("peg")
     )
     omit = bool(policy["omit_incomplete_outside_box"])
+    report = _load_native_report(stage_dir / "complex-preparation.json", policy, digests, strict)
+    if report is None:
+        # An older CLI without the report: omission is "unknown", not a failure.
+        return {"incomplete_residue_omission": _omission_receipt({})} if omit else None
     if not (strict or omit):
-        return None
-    report_path = stage_dir / "complex-preparation.json"
-    if not strict and not report_path.exists():
-        # Omission-only audit: an older CLI without the report is "unknown", not a failure.
-        return {"incomplete_residue_omission": _omission_receipt({})}
-    report = json.loads(report_path.read_text(encoding="utf-8"))
+        rec = report.get("receptor", {})
+        return _fixed_ion_receipt(rec, policy, []) if _claims_fixed_ions(rec) else None
     receipt: dict = {}
     if strict:
         if not isinstance(report, dict):
@@ -1064,7 +1220,20 @@ def _native_receipt(stage_dir: Path, policy: dict) -> dict | None:
                 if any(v in used for g in rec["retained_peg_groups"] for v in _group_values(g, name)):
                     raise ValueError(f"receptor report peg and {label} groups share {name}")
     if policy.get("gol_oh") or policy.get("peg"):
-        _new_receptor_receipt_checks(rec, policy)
+        ions = _new_receptor_receipt_checks(rec, policy)
+        receipt.update(_fixed_ion_fields(rec, ions))
+    else:
+        ion_rec = report.get("receptor") if isinstance(report, dict) else None
+        if _claims_fixed_ions(ion_rec):
+            families = []
+            for enabled, key in (
+                (policy.get("solvent"), "retained_solvent_groups"),
+                (policy.get("sulfate"), "retained_sulfate_groups"),
+                (policy.get("dms"), "retained_dms_groups"),
+            ):
+                if enabled:
+                    families.extend(ion_rec[key])
+            receipt.update(_fixed_ion_receipt(ion_rec, policy, families))
     if omit:
         receipt["incomplete_residue_omission"] = _omission_receipt(report)
     return receipt
@@ -1619,11 +1788,15 @@ def _prepare_one_native(
                 ref_path, rec_path, shared_box,
             )
             _run_fd_validation(ferrumdock_bin, stage_dir)
-            receipt = _native_receipt(stage_dir, policy)
             prepared_sha256 = {
                 fn: pi.sha256((stage_dir / fn).read_bytes())
                 for fn in ("receptor.pdbqt", "receptor.fdmol", "ligand.pdbqt", "ligand.fdmol", "box.json")
             }
+            files = row.get("files") or {}
+            receipt = _native_receipt(stage_dir, policy, {
+                **{role: (files.get(role) or {}).get("sha256") for role in ("receptor", "start")},
+                **prepared_sha256,
+            })
         except Exception:
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise
