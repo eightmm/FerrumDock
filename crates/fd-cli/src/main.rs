@@ -237,8 +237,10 @@ score-complex  Score the identity pose (input coordinates) of a prepared recepto
             margin on each side. Box penalty stiffness is 1000 kcal/(mol angstrom^2)
             (Vina/Vinardo; AD4 grid rejects out-of-grid queries). Direct mode
             rejects any evaluated pair of coincident atom centers. AD4 reports
-            intermolecular + torsional entropy only and is not available in
-            dock/screen. Direct CUDA supports AD4.
+            intermolecular + torsional entropy only. Direct CUDA supports AD4.
+            Direct AD4 is not available in dock/screen.
+            dock --scoring ad4 runs experimental single-seed AD4 grid docking.
+            AD4 screening is not available.
             --native opts into prototype CPU direct vina/vinardo scoring for an
             explicit-H zwitterionic glycine PDB and a neutral acyclic 3D SDF with
             explicit H, C/O/H elements, and single bonds (alcohol/ether oxygens).
@@ -547,6 +549,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Native preparation cache (--cache-dir DIR on all three native preparation commands, off by default): verified content-addressed reuse of each prepared molecule");
     println!("Native preparation prototype (score-complex --native): restricted explicit-H GLY PDB and 3D SDF, CPU direct Vina/Vinardo");
     println!("Native prepared receptor side-chain members (receptor-sidechains): experimental CPU generation");
+    println!("Native prepared SMILES library (prepared-library build|inspect|verify): experimental. build uses bounded --prepare-workers N CPU threads, one by default, and writes rows in source order. A successful build produces a row result for each physical row and hard failures abort. Plain inspect opens the directory and manifest, inspect --row checks the containing shard and verify checks all shards. Prepared-library has no resume or screen intake");
     println!("Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available");
     println!("Dock initialization: random or seeded Halton (CPU and CUDA MC); CPU search supports distance restraints and diagonal preconditioning");
     println!("Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available");
@@ -1401,7 +1404,7 @@ fn score_complex_ad4(
         return Ok(());
     }
     println!("Caveat: intermolecular pair sum plus torsional entropy only; intramolecular/unbound corrections and AutoGrid smoothing are not applied.");
-    println!("No pose was searched or optimized. AD4 is not available in dock/screen and CUDA is not used.");
+    println!("No pose was searched or optimized and CUDA is not used. Direct AD4 is not available in dock/screen. dock --scoring ad4 runs experimental single-seed AD4 grid docking. AD4 screening is not available.");
     Ok(())
 }
 

@@ -56,7 +56,7 @@ pub(super) const HELP: &str = "ferrumdock prepared-library build --smiles-file P
      positions by source ordinal, so the shards, manifest and chain are byte-identical to the serial build.\n\
      Work in flight is bounded to 2N rows (at most 128 KiB of intake credit each) plus their encoded entries.\n\
      DIR must not exist; it is published atomically with its manifest last and never overwritten.\n\
-     inspect opens the manifest only (--row loads and validates just that row's shard); verify reads every shard.\n\
+     inspect opens the directory and manifest and reads no shard unless --row loads and validates just that row's shard. verify reads every shard.\n\
      Defaults: seed 0, 1024 rows and 8 MiB per shard; capacity is derived from the shard envelope (100000 shards x rows per shard rows, 64 KiB lines) and is not the generic 1M-row screen limit. Resume and screen coupling are not implemented.\n";
 
 const MANIFEST_NAME: &str = "prepared-library.manifest";
