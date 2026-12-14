@@ -207,18 +207,68 @@ overwritten. `--journal` (new run) or `--resume` (reopen) adds a private
 append-only `.runs.journal` (mode 0600) beside the receipts. It is not a result
 artifact and the summary/records schemas are unchanged. `--journal` refuses an
 existing journal; `--resume` refuses a missing one and any committed
-`summary.json`. A run without either flag refuses a directory that holds a journal.
+`summary.json`, checked again once the journal lock is held. A run without either
+flag refuses a directory that holds a journal.
 
 - Each frame is `sha256 body` on one line with sequence number and previous
   checksum, fsynced before the runner makes progress. The header binds the
-  normalized policy digest: manifest, roster, binary, backend, scorer, optimizer,
-  seeds, modes, budgets, timeout, scope, PB version, RDKit version, plan and the
-  runner/journal source digests. Any difference is `identity_mismatch`.
+  normalized policy digest: manifest digest and published basename, roster,
+  binary digest and published basename, `--max-targets`, backend, scorer,
+  optimizer, seeds, modes, budgets, timeout, scope, RDKit version, plan and the
+  source digests of the files actually imported: runner, journal,
+  `compare_engines.py` and `run_external_panel.py` (which compute row content)
+  and `freeze_sources.py` (plan admission and roster coverage). Identity and
+  static row fields compare as canonical JSON, so `1`, `true` and `1.0` differ.
+  Any difference is `identity_mismatch` (header) or `foreign_row` (row).
+- The PoseBusters version is not part of the header. It is recorded once in a
+  separate `pb` frame and compared with the helper of a resumed run that still
+  has unreplayed rows (`identity_mismatch` on a difference). A complete
+  journal, with every row replayed or a `final` marker, needs no helper and
+  publishes the journaled version. The version must match `--skip-pb`: none
+  without PoseBusters, a nonempty version string with it. A journaled `pb` frame that
+  does not is `corrupt`, refused before any helper starts, also for complete
+  and `final` replays; a helper version that does not is refused
+  (`identity_mismatch`) before it is journaled.
+- Replayed rows must also hold values that the producer for their status could
+  have written, checked before any new work and before the file is modified:
+  input digests (none for `prep_failed`/`missing_source`; the recorded prefix,
+  in validation order, for a partial `input_failed`; all nine for docked rows,
+  with prepared files equal to their declared digests), finite non-negative
+  float timings and RMSDs, integer exit codes and counts, failure receipts,
+  exact failure reasons, evaluation stages, PoseBusters pose-check lists
+  consistent with the top-1/top-9 fields and `--skip-pb`, every evaluated field
+  of a completed row, and no other fields. Engine metrics that a manifest
+  schema does not serialize must be null wherever metrics are present. A
+  valid failed-dock receipt has an exit code exactly for `fd-dock-run-v1`, and
+  its ordered `engine_inconsistency` list is the one the runner derives from
+  the engine status, declared exit code and process exit code. A Top-9 RMSD
+  never exceeds its Top-1 value and equals it for a single pose, a measured
+  symmetry RMSD never exceeds the direct RMSD of the same rank, and a Top-9
+  joint hit needs at least one PoseBusters-valid pose. RMSD cutoffs are not
+  re-derived from the stored rounded values in either direction: the joint test
+  uses the unrounded RMSD of pose atoms looked up by template serial, while the
+  stored RMSDs are rounded and may use the renumbered-serial fallback, so a
+  joint hit beside a stored Top-9 symmetry RMSD above 2.0, and a single valid
+  pose stored at exactly 2.0 without a joint hit, are both valid rows. A helper transport fault on a run with
+  `--skip-pb` is impossible, as is any restart following it. Rows of one target must share their
+  input outcome, and a partly finished target must reproduce it on resume.
+  Violations are `foreign_row`, or `identity_mismatch` for a changed input outcome.
 - A dock attempt journals `start` before launch and its exact terminal row
   (including failed-work receipts) after it. Reopening accepts only an exact,
   in-order prefix of the planned target x seed identities; replayed rows are
   never re-docked or re-evaluated, and prepared inputs of a partly finished
   target must still match their journaled hashes.
+- Helper recovery continues across `--resume`. A `restart` frame is journaled
+  between attempts after each counted restart. Replay recovers the restart count
+  and an unrecovered transport fault from the stored rows: an `eval_failed` row
+  with `failure_reason` `result evaluation: PoseBustersTransportError`. A
+  helper-reported evaluation error (`result evaluation: RuntimeError`) is not a
+  transport fault. The resumed run applies the same rule as an uninterrupted
+  one: the next prepared attempt first uses the one restart, or, if it is spent,
+  aborts without a summary before dispatching or journaling that attempt.
+  A restart inside an open attempt, without a preceding unrecovered fault, or
+  beyond one per run, a docked attempt after an unrecovered fault, and a `final`
+  restart count that differs from the journaled restarts are all `corrupt`.
 - Typed refusals (`run_journal.JournalError.reason`) replace guessing: `locked`
   (one exclusive `flock` writer), `corrupt`, `duplicate_row`, `foreign_row`,
   `non_prefix_row`, `unresolved_attempt` (a started attempt without a terminal
@@ -226,18 +276,30 @@ existing journal; `--resume` refuses a missing one and any committed
   `journal_exists`, `journal_missing`, `unproven_publication`, `too_large`, `io_error`.
   Frames are capped at 1 MiB and the journal at 3 x planned rows + 3 frames
   (256 MiB), checked by writer and reader before any decode; non-finite or
-  over-nested JSON and mistyped fields are `corrupt`/`foreign_row`.
-  Only an unterminated, syntactically plausible final frame is a torn write; it
-  is truncated, and any other damage fails closed. A hard crash during an
-  attempt therefore leaves an `unresolved_attempt`; use a fresh output directory.
+  over-nested JSON and mistyped fields are `corrupt`/`foreign_row`. Each frame
+  kind has an exact field set, and the `final` timestamp and digests are typed.
+  Only unterminated bytes that the writer can leave are a torn write: a prefix
+  of the checksum, or the full checksum, one space and a prefix of a compact
+  JSON object (a complete one must pass its checksum and the chain). Reopening
+  never modifies the file. The torn bytes are truncated only by the resumed
+  run's first append, after every replay check. Any other damage, or torn bytes
+  after the `final` marker, fails closed without modifying the file. A hard
+  crash during an attempt therefore leaves an `unresolved_attempt`; use a fresh
+  output directory.
 - A `final` frame (row count, rows digest, summary digest, timestamp, helper
   restarts) is made durable before the records/summary links. After a crash
   between the links, `--resume` rebuilds the summary from journaled rows and
   publishes only if the digests, and any existing `runs.jsonl.xz` content, match
-  exactly; otherwise it fails closed. Existing records are checked by bounded streaming xz decode. Files are fsynced
-  before linking and the directory is fsynced before the `summary.json` marker
-  link and after it. A complete journal resumes with zero
-  replay and starts no PoseBusters helper.
+  exactly; otherwise it fails closed. Existing records are read once through a
+  no-follow descriptor, checked by bounded streaming xz decode, and the summary's
+  `records_sha256` is the digest of exactly those verified bytes. Concurrent
+  replacement of `runs.jsonl.xz` by another writer during recovery is
+  unsupported: a replacement after that read is not detected by the runner and
+  leaves a summary whose `records_sha256` no longer matches the file. Files are
+  fsynced before linking and the directory is fsynced before the `summary.json`
+  marker link and after it. A complete journal resumes with zero replay and
+  starts no PoseBusters helper. The journal lock is released even if private
+  staging setup fails.
 
 The helper interpreter keeps its lexical venv path rather than resolving its
 executable symlink. Helper responses have a timeout and 4 MiB limit; cleanup

@@ -25,6 +25,7 @@ from numbers import Integral, Real
 from pathlib import Path
 import re
 import selectors
+import stat
 import statistics
 import subprocess
 import sys
@@ -485,6 +486,14 @@ def _optional_lock(lock_path: Path | None):
 
 DOCK_RUN_SCHEMA = "fd-dock-run-v1"
 AD4_DOCK_SCHEMA = "fd-ad4-dock-v1"
+# Row metrics an engine schema does not serialize: always None, written and replayed alike.
+# fd-dock-run-v1 serializes a total count but no search label, search precision (it records
+# refine_precision only) or joint count; AD4 reports joint (energy+gradient) and energy-only
+# counts but no total.
+_SCHEMA_ABSENT_METRICS = {
+    DOCK_RUN_SCHEMA: ("search_label", "search_precision", "joint_evaluations"),
+    AD4_DOCK_SCHEMA: ("total_evaluations",),
+}
 MEASURED_SYMMETRY_METHOD = "rdkit_chiral_substruct"
 METRICS_VERSION = "fd-posebusters-v2-metrics-v2"
 
@@ -584,12 +593,8 @@ def _metrics_from_doc(doc: dict) -> dict:
         out = {
             "search_execution": _opt_str(_field(doc, "configuration", "search_execution"),
                                          "configuration.search_execution"),
-            "search_label": None,
-            # fd-dock-run-v1 records refine_precision only; search precision is not serialized.
-            "search_precision": None,
             "total_evaluations": _opt_count(_field(doc, "effort", "total_evaluations"),
                                             "effort.total_evaluations"),
-            "joint_evaluations": None,
             "energy_only_evaluations": _opt_count(_field(doc, "effort", "energy_only_evaluations"),
                                                   "effort.energy_only_evaluations"),
         }
@@ -600,8 +605,6 @@ def _metrics_from_doc(doc: dict) -> dict:
             "search_execution": _opt_str(_field(cuda, "execution"), "cuda_execution.execution"),
             "search_label": _opt_str(doc.get("search"), "search"),
             "search_precision": _opt_str(doc.get("search_precision"), "search_precision"),
-            # AD4 reports joint (energy+gradient) and energy-only counts separately and no total.
-            "total_evaluations": None,
             "joint_evaluations": _opt_count(doc.get("joint_evaluations"), "joint_evaluations"),
             "energy_only_evaluations": _opt_count(doc.get("energy_only_evaluations"),
                                                   "energy_only_evaluations"),
@@ -613,6 +616,7 @@ def _metrics_from_doc(doc: dict) -> dict:
         "search_seconds": round(float(search_ms) / 1000.0, 5) if search_ms is not None else None,
         "ptx_sha256": _opt_str(_field(cuda, "ptx_sha256"), "cuda_execution.ptx_sha256"),
         **out,
+        **dict.fromkeys(_SCHEMA_ABSENT_METRICS[schema]),
     }
 
 
@@ -650,6 +654,13 @@ def _failure_receipt(manifest_path: Path, returncode: int) -> dict:
     # ValueError covers JSON/UTF-8 decode; deep nesting recurses and a huge integer overflows float().
     except (OSError, ValueError, OverflowError, RecursionError):
         return {**unavailable, "engine_receipt": "invalid"}
+    return {"engine_receipt": "valid", "engine_status": status, "engine_exit_code": code,
+            "run_manifest_sha256": digest,
+            "engine_inconsistency": _engine_inconsistency(status, code, returncode), **metrics}
+
+
+def _engine_inconsistency(status: str, code: int | None, returncode: int) -> list[str]:
+    """Ordered disagreements of a valid failed-row receipt; written and replayed alike."""
     problems = []
     if code is not None and _ENGINE_EXIT_BY_STATUS[status] != code:
         problems.append("declared_status_exit_code_mismatch")
@@ -657,8 +668,7 @@ def _failure_receipt(manifest_path: Path, returncode: int) -> dict:
         problems.append("declared_exit_code_differs_from_process_returncode")
     if status == "completed":
         problems.append("completed_manifest_on_failed_row")
-    return {"engine_receipt": "valid", "engine_status": status, "engine_exit_code": code,
-            "run_manifest_sha256": digest, "engine_inconsistency": problems, **metrics}
+    return problems
 
 
 def summarize_records(records: list[dict], expected_pb: bool = True) -> dict:
@@ -851,10 +861,17 @@ def _journal_identity(args, manifest_sha256: str, binary_sha256: str, roster_rec
     except Exception:
         rdkit_version = None
     plan = [[t["target_id"], t["prep_status"], _declared_prepared_hashes(t)] for t in targets]
-    code = {name: _sha256(Path(__file__).resolve().parent / name)
-            for name in ("run_posebusters_v2.py", "run_journal.py")}
+    # The source files actually imported: compare_engines and run_external_panel compute row
+    # content (pose parsing, RMSD, symmetry); freeze_sources admits the plan and the roster
+    # coverage the summary reports.
+    sources = (__file__, RJ.__file__, ce.__file__, rep.__file__, sys.modules[parse_roster.__module__].__file__)
+    code = {Path(source).name: _sha256(Path(source).resolve()) for source in sources}
     identity = {
         "journal_schema": RJ.SCHEMA,
+        # Basenames and the selection control are published in the summary as given.
+        "manifest_path": args.manifest.name,
+        "ferrumdock_bin": args.ferrumdock.name,
+        "max_targets": args.max_targets,
         "manifest_sha256": manifest_sha256,
         "plan_sha256": RJ.digest_of(plan),
         "expected_roster": roster_receipt,
@@ -878,19 +895,272 @@ def _journal_identity(args, manifest_sha256: str, binary_sha256: str, roster_rec
     return json.loads(json.dumps(identity, allow_nan=False))
 
 
+_INPUT_KEYS = PREPARED_FILES + ("ligand_graph_map.json", "crystal_ligand_heavy.json", "ref_sdf", "rec_pdb")
+_EXC_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+_NO_DOCK_REASON = re.escape("see rejection_reason in hashed prepared manifest")
+_DOCK_EXEC_PREFIX = "dock execution: "
+# failure_reason exactly as run_benchmark writes it for each failed status.
+_FAILURE_REASONS = {
+    "prep_failed": _NO_DOCK_REASON,
+    "missing_source": _NO_DOCK_REASON,
+    "input_failed": "target artifact validation: " + _EXC_NAME,
+    "timeout": re.escape(_DOCK_EXEC_PREFIX + "TimeoutExpired"),
+    "dock_failed": re.escape(_DOCK_EXEC_PREFIX) + _EXC_NAME + "|nonzero exit or missing poses\\.pdbqt",
+    "eval_failed": "result evaluation: " + _EXC_NAME,
+}
+_RECEIPT_KEYS = ("engine_receipt", "engine_status", "engine_exit_code", "run_manifest_sha256",
+                 "engine_inconsistency")
+_ENGINE_INCONSISTENCIES = ("declared_status_exit_code_mismatch",
+                           "declared_exit_code_differs_from_process_returncode",
+                           "completed_manifest_on_failed_row")
+_PB_POSE_KEYS = {"pb_valid", "pb_rmsd_le_2", "pb_checks", "pb_failed_checks", "pb_missing_checks"}
+
+
+def _hex64(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value, re.ASCII) is not None
+
+
+def _finite(value, nonnegative: bool = True) -> bool:
+    """A finite float, as the runner rounds every measured quantity (never a bool or int)."""
+    return type(value) is float and math.isfinite(value) and (not nonnegative or value >= 0)
+
+
+def _count(value) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _opt(check):
+    return lambda value: value is None or check(value)
+
+
+def _strs(value) -> bool:
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
+def _flag(value) -> bool:
+    return type(value) is bool
+
+
+_METRIC_CHECKS = {
+    "engine_schema": lambda v: v in (DOCK_RUN_SCHEMA, AD4_DOCK_SCHEMA),
+    "search_seconds": _opt(_finite),
+    "ptx_sha256": _opt(lambda v: isinstance(v, str)),
+    "search_execution": _opt(lambda v: isinstance(v, str)),
+    "search_label": _opt(lambda v: isinstance(v, str)),
+    "search_precision": _opt(lambda v: isinstance(v, str)),
+    "total_evaluations": _opt(_count),
+    "joint_evaluations": _opt(_count),
+    "energy_only_evaluations": _opt(_count),
+}
+assert set(_METRIC_CHECKS) == set(_UNAVAILABLE_METRICS)
+
+
+def _pb_pose_ok(pose) -> bool:
+    """One _evaluate_pb_df pose: binary checks, and the failed/missing lists derived from them."""
+    if not isinstance(pose, dict) or set(pose) != _PB_POSE_KEYS:
+        return False
+    checks = pose["pb_checks"]
+    if not isinstance(checks, dict) or not checks or any(v is not None and not _flag(v) for v in checks.values()):
+        return False
+    failed = sorted(k for k, v in checks.items() if v is not True)
+    return (_flag(pose["pb_valid"]) and pose["pb_valid"] == (not failed)
+            and (pose["pb_rmsd_le_2"] is None or _flag(pose["pb_rmsd_le_2"]))
+            and _strs(pose["pb_failed_checks"]) and pose["pb_failed_checks"] == failed
+            and _strs(pose["pb_missing_checks"])
+            and pose["pb_missing_checks"] == sorted(k for k, v in checks.items() if v is None))
+
+
+# Every key _evaluate_run_result writes on a completed row.
+_MEASURED_CHECKS = {
+    "pose_count": lambda v: type(v) is int and 1 <= v <= 9,
+    "top1_direct_rmsd": _finite,
+    "top9_direct_rmsd": _finite,
+    "top1_sym_rmsd": _opt(_finite),
+    "top9_sym_rmsd": _opt(_finite),
+    "top1_score": _opt(lambda v: _finite(v, nonnegative=False)),
+    "symmetry_method": lambda v: isinstance(v, str),
+    "top1_pb_valid": _opt(_flag),
+    "top1_pb_failed_checks": _opt(_strs),
+    "pb_pose_checks": _opt(lambda v: isinstance(v, list) and all(_pb_pose_ok(p) for p in v)),
+    "top9_joint": _opt(_flag),
+}
+
+
+def _input_hashes_problem(status: str, hashes, declared: dict) -> bool:
+    """Input digests as the runner records them before it decides each status."""
+    if not isinstance(hashes, dict) or not all(_hex64(v) for v in hashes.values()):
+        return True
+    if status in RJ.NO_DOCK_STATUSES - {"input_failed"}:
+        return hashes != {}
+    if status == "input_failed":
+        # Recorded in _INPUT_KEYS order until validation stopped; only the last recorded
+        # prepared file may differ from its declared digest.
+        if set(hashes) != set(_INPUT_KEYS[:len(hashes)]):
+            return True
+        compared = [name for name in PREPARED_FILES if name in hashes]
+        if len(hashes) <= len(PREPARED_FILES):
+            compared = compared[:-1]
+    else:
+        if set(hashes) != set(_INPUT_KEYS):
+            return True
+        compared = list(PREPARED_FILES)
+    return any(hashes[name] != declared.get(name) for name in compared)
+
+
+def _schema_absent_metric(row: dict) -> str | None:
+    """A metric that the row's (validated) engine schema never serializes but is not None."""
+    return next((k for k in _SCHEMA_ABSENT_METRICS[row["engine_schema"]] if row[k] is not None), None)
+
+
+def _pb_version_consistent(version, skip_pb: bool) -> bool:
+    """A disabled helper reports no version; an enabled one has reported a nonempty version string.
+
+    Journal-only: an unjournaled run keeps publishing whatever version string its helper reports.
+    """
+    return version is None if skip_pb else (isinstance(version, str) and version != "")
+
+
+def _row_value_problem(row: dict, declared: dict, static_keys, skip_pb: bool) -> str | None:
+    """The first field of a replayed row that its status' producer could not have written."""
+    status = row["status"]
+    if _input_hashes_problem(status, row.get("input_sha256"), declared):
+        return "input_sha256"
+    extra = set(row) - set(static_keys) - {"status"}
+    reason = row.get("failure_reason")
+    if status == "completed":
+        if "failure_reason" in row:
+            return "failure_reason"
+    elif (not isinstance(reason, str) or not re.fullmatch(_FAILURE_REASONS[status], reason, re.ASCII)
+          or (status == "dock_failed" and reason == _DOCK_EXEC_PREFIX + "TimeoutExpired")):
+        return "failure_reason"
+    if skip_pb and reason == RJ.HELPER_TRANSPORT_FAULT:
+        return "failure_reason"  # a disabled helper is never started, so it cannot lose its transport
+    extra.discard("failure_reason")
+    if status not in RJ.NO_DOCK_STATUSES:
+        if not isinstance(row.get("symmetry_status"), str):
+            return "symmetry_status"
+        if not _finite(row.get("wall_seconds")):
+            return "wall_seconds"
+        extra -= {"symmetry_status", "wall_seconds"}
+        launched = not (status == "timeout"
+                        or (status == "dock_failed" and reason.startswith(_DOCK_EXEC_PREFIX)))
+        if launched:
+            if type(row.get("exit_code")) is not int or (status != "dock_failed" and row["exit_code"] != 0):
+                return "exit_code"
+            extra.discard("exit_code")
+        if launched and status == "dock_failed":
+            extra -= set(_RECEIPT_KEYS) | set(_METRIC_CHECKS)
+            receipt = row.get("engine_receipt")
+            if receipt in ("absent", "invalid"):
+                if (any(k not in row or row[k] is not None for k in (*_RECEIPT_KEYS[1:4], *_METRIC_CHECKS))
+                        or row.get("engine_inconsistency") != []):
+                    return "engine_receipt"
+            elif receipt == "valid":
+                status_ok = isinstance(row.get("engine_status"), str) and row["engine_status"] in _ENGINE_EXIT_BY_STATUS
+                problems = row.get("engine_inconsistency")
+                if (not status_ok or "engine_exit_code" not in row
+                        or not _opt(lambda v: type(v) is int)(row["engine_exit_code"])
+                        or not _hex64(row.get("run_manifest_sha256"))
+                        or not _strs(problems) or any(p not in _ENGINE_INCONSISTENCIES for p in problems)):
+                    return "engine_receipt"
+                bad = next((k for k, check in _METRIC_CHECKS.items() if k not in row or not check(row[k])), None)
+                if bad or (bad := _schema_absent_metric(row)):
+                    return bad
+                # Only fd-dock-run-v1 declares an exit code; the disagreements derive from these fields.
+                if (row["engine_exit_code"] is None) != (row["engine_schema"] != DOCK_RUN_SCHEMA):
+                    return "engine_exit_code"
+                if problems != _engine_inconsistency(row["engine_status"], row["engine_exit_code"], row["exit_code"]):
+                    return "engine_inconsistency"
+            else:
+                return "engine_receipt"
+        elif launched:
+            # Written in this order until evaluation stopped; a completed row has every stage.
+            stages = (("poses_sha256", _hex64), ("run_manifest_sha256", _hex64), *_METRIC_CHECKS.items())
+            present = [k for k, _ in stages if k in row]
+            if present != [k for k, _ in stages][:len(present)] or (
+                    status == "completed" and len(present) != len(stages)) or (
+                    0 < len(present) - 2 < len(_METRIC_CHECKS)):
+                return "evaluation stages"
+            bad = next((k for k, check in stages if k in row and not check(row[k])), None)
+            if bad or ("engine_schema" in row and (bad := _schema_absent_metric(row))):
+                return bad
+            extra -= set(present)
+            if status == "completed":
+                bad = next((k for k, check in _MEASURED_CHECKS.items() if k not in row or not check(row[k])), None)
+                if bad:
+                    return bad
+                extra -= set(_MEASURED_CHECKS)
+                problem = _measured_consistency_problem(row, skip_pb)
+                if problem:
+                    return problem
+    return f"unexpected fields {sorted(extra)}" if extra else None
+
+
+def _measured_consistency_problem(row: dict, skip_pb: bool) -> str | None:
+    """Cross-field relations _evaluate_run_result guarantees on a completed row."""
+    if row["symmetry_method"] != row["symmetry_status"]:
+        return "symmetry_method"
+    sym_known = row["symmetry_method"] == MEASURED_SYMMETRY_METHOD
+    if any((row[k] is None) == sym_known for k in ("top1_sym_rmsd", "top9_sym_rmsd")):
+        return "symmetry RMSD"
+    # A Top-9 RMSD is the minimum of the identically rounded per-pose values, Top-1 included.
+    for top1, top9 in (("top1_direct_rmsd", "top9_direct_rmsd"), ("top1_sym_rmsd", "top9_sym_rmsd")):
+        if row[top1] is not None and (row[top9] > row[top1] or (row["pose_count"] == 1 and row[top9] != row[top1])):
+            return f"{top9} ordering"
+    # Each pose stores round(min(sym, direct), 5) beside round(direct, 5); rounding is monotone,
+    # so neither symmetry value (nor the minimum over poses) can exceed its direct counterpart.
+    if sym_known and any(row[f"{top}_sym_rmsd"] > row[f"{top}_direct_rmsd"] for top in ("top1", "top9")):
+        return "symmetry RMSD above direct"
+    poses = row["pb_pose_checks"]
+    # A disabled helper evaluates nothing; an enabled one returns one frame per pose or raises.
+    if (poses is None) != bool(skip_pb) or (poses is not None and len(poses) != row["pose_count"]):
+        return "pb_pose_checks"
+    first = poses[0] if poses else None
+    if (RJ.canonical(row["top1_pb_valid"]) != RJ.canonical(first["pb_valid"] if first else None)
+            or RJ.canonical(row["top1_pb_failed_checks"])
+            != RJ.canonical(first["pb_failed_checks"] if first else None)):
+        return "top-1 PoseBusters fields"
+    if (row["top9_joint"] is None) != (poses is None or not sym_known):
+        return "top9_joint"
+    # A Top-9 joint hit is one pose that passes every PoseBusters check. Its RMSD is not compared
+    # with the stored ones in either direction: the joint test uses the unrounded value of a
+    # separately summed RMSD over pose atoms looked up by template serial, while the stored values
+    # are rounded and may come from the renumbered-serial fallback. A joint hit beside a stored
+    # top9_sym_rmsd above 2.0, and a single valid pose stored at 2.0 without a joint hit, are both
+    # producible.
+    if row["top9_joint"] is True and not any(pose["pb_valid"] for pose in poses):
+        return "top9_joint"
+    return None
+
+
 def _check_replayed_rows(replayed: dict, targets: list[dict], args, resident: dict) -> None:
-    """Journaled rows must carry exactly the planned static identity fields (no foreign/edited rows)."""
+    """Journaled rows must carry exactly the planned static identity fields (no foreign/edited rows)
+    and dynamic values their status' producer could have written, consistently per target."""
     by_id = {t["target_id"]: t for t in targets}
+    per_target: dict[str, bytes] = {}
     for (tid, seed), got in replayed.items():
         expected = _new_row(by_id[tid], tid, seed, args, resident, _declared_prepared_hashes(by_id[tid]), {})
         expected.pop("input_sha256")
-        if {k: got.get(k) for k in expected} != json.loads(json.dumps(expected)):
+        if not set(expected) <= set(got):  # a JSON null field is still written
+            raise RJ.JournalError("foreign_row", f"{tid} seed {seed} lacks a static field")
+        # Canonical bytes, not ==: 1, true and 1.0 are different static row values.
+        if RJ.canonical({k: got.get(k) for k in expected}) != RJ.canonical(expected):
             raise RJ.JournalError("foreign_row", f"{tid} seed {seed} differs from its planned identity")
         planned_status = by_id[tid]["prep_status"]
         if planned_status != "prepared" and got.get("status") != planned_status:
             raise RJ.JournalError("foreign_row", f"{tid} seed {seed} status differs from its preparation status")
         if planned_status == "prepared" and got.get("status") in ("prep_failed", "missing_source"):
             raise RJ.JournalError("foreign_row", f"{tid} seed {seed} status differs from its preparation status")
+        problem = _row_value_problem(got, expected["prepared_sha256"], [*expected, "input_sha256"],
+                                     bool(args.skip_pb))
+        if problem:
+            raise RJ.JournalError("foreign_row", f"{tid} seed {seed} has an invalid committed {problem}")
+        # One validation of a target's inputs decides every seed of it.
+        shared = RJ.canonical([got["input_sha256"], got["status"] == "input_failed",
+                               got.get("failure_reason") if got["status"] == "input_failed" else None,
+                               got.get("symmetry_status")])
+        if per_target.setdefault(tid, shared) != shared:
+            raise RJ.JournalError("foreign_row", f"{tid} seed {seed} disagrees with its target's other rows")
 
 
 def _records_text(records: list[dict]) -> str:
@@ -969,22 +1239,40 @@ def _publish(staging: Path, summary: dict, jsonl_path: Path, summary_path: Path,
     _fsync_path(out_dir, directory=True)
 
 
-def _xz_equals(path: Path, expected: bytes) -> bool:
-    """Stream-decode a single xz stream under memory and output bounds; True only for exact equality."""
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > len(expected) + (1 << 20):
-        return False
-    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=1 << 28)
-    produced = 0
-    with open(path, "rb") as stream:
+def _xz_verified_sha256(path: Path, expected: bytes) -> str | None:
+    """SHA-256 of exactly the bytes that stream-decode to `expected`, else None.
+
+    One no-follow descriptor is read once: the same bytes are size-bounded, decoded as a single xz
+    stream under memory and output bounds, compared and hashed, so the digest never comes from a
+    second read of a path that may have been replaced in between.
+    """
+    if path.is_symlink():
+        return None
+    limit = len(expected) + (1 << 20)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            return None
+        digest = hashlib.sha256()
+        consumed = 0
+        decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=1 << 28)
+        produced = 0
         while not decoder.eof:
             data = stream.read(1 << 20) if decoder.needs_input else b""
             if decoder.needs_input and not data:
-                return False
+                return None
+            consumed += len(data)
+            if consumed > limit:
+                return None
+            digest.update(data)
             out = decoder.decompress(data, max_length=min(1 << 20, len(expected) - produced + 1))
             if out != expected[produced:produced + len(out)] or produced + len(out) > len(expected):
-                return False
+                return None
             produced += len(out)
-        return produced == len(expected) and not decoder.unused_data and not stream.read(1)
+        if produced != len(expected) or decoder.unused_data or stream.read(1):
+            return None
+        return digest.hexdigest()
 
 
 def _recover_publication(final: dict, replay_rows: list[dict], build, staging: Path,
@@ -1004,12 +1292,12 @@ def _recover_publication(final: dict, replay_rows: list[dict], build, staging: P
     present = os.path.lexists(jsonl_path)
     if present:
         try:
-            matches = _xz_equals(jsonl_path, text.encode("utf-8"))
+            verified_sha256 = _xz_verified_sha256(jsonl_path, text.encode("utf-8"))
         except (OSError, EOFError, lzma.LZMAError, ValueError):
             raise RJ.JournalError("unproven_publication", "existing records are unreadable") from None
-        if not matches:
+        if verified_sha256 is None:
             raise RJ.JournalError("unproven_publication", "existing records differ from the journaled rows")
-        summary["records_sha256"] = _sha256(jsonl_path)
+        summary["records_sha256"] = verified_sha256
     else:
         _stage_records(staging / jsonl_path.name, text)
         summary["records_sha256"] = _sha256(staging / jsonl_path.name)
@@ -1059,7 +1347,12 @@ def run_benchmark(args: argparse.Namespace) -> dict:
             journal, replay = RJ.RunJournal.create(journal_path, identity, plan), RJ.Replay()
         replayed = replay.rows
         try:
+            if resume and os.path.lexists(summary_path):  # published while the lock was awaited
+                raise RJ.JournalError("committed_summary", "a committed summary exists; nothing to resume")
             _check_replayed_rows(replayed, targets, args, resident)
+            # Before any helper starts, including complete and final-marker replays that start none.
+            if replay.has_pb and not _pb_version_consistent(replay.pb_version, args.skip_pb):
+                raise RJ.JournalError("corrupt", "journaled PoseBusters version is inconsistent with skip_pb")
             if resume and replay.final is None and os.path.lexists(jsonl_path):
                 raise RJ.JournalError("unproven_publication", "records exist without a journaled final marker")
         except BaseException:
@@ -1078,8 +1371,9 @@ def run_benchmark(args: argparse.Namespace) -> dict:
 
     # Publish complete files with no-replace hard links on the same filesystem.
     # Only private staging is removed on failure: final paths may belong to competitors.
-    with tempfile.TemporaryDirectory(prefix=".fd-pb-receipts-", dir=args.out_dir) as staging, \
-            (journal if journal is not None else contextlib.nullcontext()):
+    # The journal is entered first so a failed staging setup still releases its lock.
+    with (journal if journal is not None else contextlib.nullcontext()), \
+            tempfile.TemporaryDirectory(prefix=".fd-pb-receipts-", dir=args.out_dir) as staging:
         if replay is not None and replay.final is not None:
             records.extend(replayed[key] for key in plan)
             _validate_records(records, targets, args.seeds)
@@ -1089,14 +1383,20 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                 Path(staging), jsonl_path, summary_path)
         staged_records = Path(staging) / jsonl_path.name
         pb_worker = PoseBustersWorker(None if all_replayed else pb_python, timeout_s=args.timeout_s)
+        # A resumed run inherits the committed restart allowance and any unrecovered transport fault.
         helper_restarts = replay.restarts if replay is not None else 0
-        helper_failed = False
+        helper_failed = replay.helper_failed if replay is not None else False
+        bound_pb_version = None  # the journal's pb frame, which every replacement helper must reproduce
         try:
             if journal is not None and not all_replayed:
                 if replay.has_pb and replay.pb_version != pb_worker.pb_version:
                     raise RJ.JournalError("identity_mismatch", "PoseBusters version differs from the journaled run")
                 if not replay.has_pb:
+                    if not _pb_version_consistent(pb_worker.pb_version, args.skip_pb):
+                        raise RJ.JournalError("identity_mismatch",
+                                              "PoseBusters helper version is inconsistent with skip_pb")
                     journal.append_pb(pb_worker.pb_version)
+                bound_pb_version = replay.pb_version if replay.has_pb else pb_worker.pb_version
             elif journal is not None and not replay.has_pb:
                 raise RJ.JournalError("corrupt", "complete journal lacks its pb frame")
             with tempfile.TemporaryDirectory(prefix="fd-pb-run-") as tmp_root:
@@ -1134,8 +1434,15 @@ def run_benchmark(args: argparse.Namespace) -> dict:
 
                     for seed in args.seeds:
                         if (tid, seed) in replayed:
-                            if replayed[(tid, seed)].get("input_sha256") != input_hashes:
+                            got = replayed[(tid, seed)]
+                            if got.get("input_sha256") != input_hashes:
                                 raise RJ.JournalError("identity_mismatch", f"{tid} inputs differ from the journaled rows")
+                            if prep_status == "prepared" and (
+                                    (got["status"] == "input_failed") != (input_error is not None)
+                                    or (input_error is not None and got.get("failure_reason") != input_error)
+                                    or (input_error is None and got.get("symmetry_status") != sym_method)):
+                                raise RJ.JournalError("identity_mismatch",
+                                                      f"{tid} input validation differs from the journaled rows")
                             records.append(replayed[(tid, seed)])
                             continue
                         base = _new_row(row, tid, seed, args, resident, prepared_hashes, input_hashes)
@@ -1156,6 +1463,12 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                             # Recovery never repeats docking for the failed/completed seed.
                             pb_worker.close()
                             pb_worker = PoseBustersWorker(pb_python, timeout_s=args.timeout_s)
+                            # Before the restart is counted: the committed rows and allowance stay resumable.
+                            if journal is not None and (
+                                    not _pb_version_consistent(pb_worker.pb_version, args.skip_pb)
+                                    or pb_worker.pb_version != bound_pb_version):
+                                raise RJ.JournalError("identity_mismatch",
+                                                      "replacement PoseBusters version differs from the journaled run")
                             helper_restarts += 1
                             if journal is not None:
                                 journal.append_restart()
@@ -1195,6 +1508,11 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                                     run_dir / "poses.pdbqt", template, heavy, reference,
                                     sym_perms, graph_map, pb_worker, tmp_sdf, symmetry_method=sym_method,
                                 )
+                                # Replay refuses a completed row whose helper frames fail the persisted
+                                # pose checks, so such an evaluation is journaled as failed instead.
+                                if journal is not None and not _MEASURED_CHECKS["pb_pose_checks"](
+                                        measured["pb_pose_checks"]):
+                                    raise ValueError("PoseBusters pose frame fails the persisted checks")
                                 base.update(measured)
                                 base["status"] = "completed"
                             except Exception as exc:
