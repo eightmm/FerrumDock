@@ -32,10 +32,28 @@ as `licenses/cuda-rust/LICENSE`, from the repository file
 Its SHA-256 is
 `dc94465a4d540f776490e4b7a73d717d09fffbb1d5a7a6eaab47a0ca6f6624ab`.
 
+Both Linux archives also carry verbatim copies of the three license files of
+that `bytemuck` crate as `licenses/bytemuck-1.25.2/LICENSE-*`, from
+[tools/release/licenses/bytemuck-1.25.2](../tools/release/licenses/bytemuck-1.25.2).
+The crates.io archive `bytemuck-1.25.2.crate` has SHA-256
+`95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797`, matching the
+device lockfile checksum. File SHA-256 digests:
+
+- `LICENSE-APACHE`: `e3ba223bb1423f0aad8c3dfce0fe3148db48926d41e6fbc3afbbf5ff9e1c89cb`
+- `LICENSE-MIT`: `9df9ba60a11af705f2e451b53762686e615d86f76b169cf075c3237730dbd7e2`
+- `LICENSE-ZLIB`: `84b34dd7608f7fb9b17bd588a6bf392bf7de504e2716f024a77d89f1b145a151`
+
 Open (FD-013): review which further copyright and notice texts from the pinned
 cuda-rust checkout, including cuda-oxide and the crates used for the bundled
 PTX, apply, and the licenses and notices of the isolated device lockfile
-dependencies, and reproduce the applicable texts.
+dependencies, and reproduce the applicable texts. The cuda-rust root LICENSE and
+the `bytemuck` license files are retained verbatim only. Still unreviewed: which
+of the three `bytemuck` license terms applies, any other copyright or notice
+content in that crate, and the other device lockfile packages: `cuda-device`,
+`cuda-macros`, `cuda-repr`, `itoa`, `memchr`, `oxide-tile-export`,
+`proc-macro2`, `quote`, `reserved-oxide-symbols`, `serde`, `serde_core`,
+`serde_derive`, `serde_json`, `syn`, `thiserror`, `thiserror-impl`,
+`unicode-ident` and `zmij`.
 
 ## Richardson Lab Top8000 rotamer data
 
