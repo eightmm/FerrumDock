@@ -120,6 +120,65 @@ impl JsonParser<'_> {
         }
     }
 
+    /// Walk an object whose `{` was just consumed, keeping each key beside what
+    /// `field` returns after consuming its value.
+    fn fields<T>(
+        &mut self,
+        mut field: impl FnMut(&mut Self, &str) -> Result<T, String>,
+    ) -> Result<Vec<(String, T)>, String> {
+        let mut items: Vec<(String, T)> = Vec::new();
+        if self.eat(b'}') {
+            return Ok(items);
+        }
+        loop {
+            self.skip_ws();
+            let key = self.string()?;
+            if items.iter().any(|(k, _)| *k == key) {
+                return self.err(&format!("duplicate key '{key}'"));
+            }
+            if !self.eat(b':') {
+                return self.err("expected ':'");
+            }
+            let value = field(self, &key)?;
+            items.push((key, value));
+            if self.eat(b',') {
+                continue;
+            }
+            if self.eat(b'}') {
+                return Ok(items);
+            }
+            return self.err("expected ',' or '}'");
+        }
+    }
+
+    /// Walk an array whose `[` was just consumed; `element` consumes each item.
+    fn elements(
+        &mut self,
+        mut element: impl FnMut(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.eat(b']') {
+            return Ok(());
+        }
+        loop {
+            element(self)?;
+            if self.eat(b',') {
+                continue;
+            }
+            if self.eat(b']') {
+                return Ok(());
+            }
+            return self.err("expected ',' or ']'");
+        }
+    }
+
+    fn end(&mut self) -> Result<(), String> {
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return self.err("trailing content after the JSON value");
+        }
+        Ok(())
+    }
+
     fn value(&mut self, depth: usize) -> Result<Json, String> {
         if depth > 32 {
             return self.err("nesting too deep");
@@ -129,45 +188,16 @@ impl JsonParser<'_> {
             None => self.err("unexpected end of input"),
             Some(b'{') => {
                 self.pos += 1;
-                let mut items: Vec<(String, Json)> = Vec::new();
-                if self.eat(b'}') {
-                    return Ok(Json::Obj(items));
-                }
-                loop {
-                    self.skip_ws();
-                    let key = self.string()?;
-                    if items.iter().any(|(k, _)| *k == key) {
-                        return self.err(&format!("duplicate key '{key}'"));
-                    }
-                    if !self.eat(b':') {
-                        return self.err("expected ':'");
-                    }
-                    items.push((key, self.value(depth + 1)?));
-                    if self.eat(b',') {
-                        continue;
-                    }
-                    if self.eat(b'}') {
-                        return Ok(Json::Obj(items));
-                    }
-                    return self.err("expected ',' or '}'");
-                }
+                Ok(Json::Obj(self.fields(|parser, _| parser.value(depth + 1))?))
             }
             Some(b'[') => {
                 self.pos += 1;
                 let mut items = Vec::new();
-                if self.eat(b']') {
-                    return Ok(Json::Arr(items));
-                }
-                loop {
-                    items.push(self.value(depth + 1)?);
-                    if self.eat(b',') {
-                        continue;
-                    }
-                    if self.eat(b']') {
-                        return Ok(Json::Arr(items));
-                    }
-                    return self.err("expected ',' or ']'");
-                }
+                self.elements(|parser| {
+                    items.push(parser.value(depth + 1)?);
+                    Ok(())
+                })?;
+                Ok(Json::Arr(items))
             }
             Some(b'"') => Ok(Json::Str(self.string()?)),
             Some(b't') => self.literal("true", Json::Bool(true)),
@@ -322,10 +352,7 @@ pub(crate) fn parse_json(text: &str) -> Result<Json, String> {
         pos: 0,
     };
     let value = parser.value(0)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return parser.err("trailing content after the JSON value");
-    }
+    parser.end()?;
     Ok(value)
 }
 
@@ -1035,56 +1062,88 @@ fn parse_budget_json(value: &Json, field: &str, task: usize) -> Result<BudgetVal
     }
 }
 
-fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskDef>, (u8, String)> {
-    let root =
-        parse_json(text).map_err(|e| usage_err(format!("{}: invalid JSON: {e}", cfg.manifest)))?;
-    let list = match root {
-        Json::Arr(items) => items,
-        Json::Obj(fields) => {
-            let mut tasks = None;
-            for (key, value) in fields {
-                match (key.as_str(), value) {
-                    ("tasks", Json::Arr(items)) => tasks = Some(items),
-                    ("schema_version", Json::Str(s)) if s == MANIFEST_SCHEMA => {}
-                    ("schema_version", _) => {
-                        return Err(usage_err(format!(
-                            "{}: schema_version must be \"{MANIFEST_SCHEMA}\"",
-                            cfg.manifest
-                        )))
-                    }
-                    (other, _) => {
-                        return Err(usage_err(format!(
-                            "{}: unknown manifest key '{other}'",
-                            cfg.manifest
-                        )))
-                    }
+/// Parse the manifest, handing each entry of the task array to `task` as soon
+/// as it is parsed, so only one entry tree exists beside the validated tasks.
+/// Errors keep whole-document precedence: JSON syntax, root keys, task count,
+/// then the first task `task` rejects.
+fn stream_tasks<T>(
+    text: &str,
+    label: &str,
+    mut task: impl FnMut(usize, Json) -> Result<T, (u8, String)>,
+) -> Result<Vec<T>, (u8, String)> {
+    let mut parser = JsonParser {
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    let (mut tasks, mut count, mut task_error) = (Vec::new(), 0, None);
+    let (mut has_tasks, mut root_error) = (false, None);
+    let mut entry = |parser: &mut JsonParser, depth| {
+        let value = parser.value(depth)?;
+        count += 1;
+        if count > MAX_TASKS {
+            tasks = Vec::new();
+        } else if task_error.is_none() {
+            match task(count - 1, value) {
+                Ok(valid) => tasks.push(valid),
+                Err(error) => {
+                    task_error = Some(error);
+                    tasks = Vec::new();
                 }
             }
-            tasks.ok_or_else(|| usage_err(format!("{}: missing 'tasks' array", cfg.manifest)))?
         }
-        _ => {
-            return Err(usage_err(format!(
-                "{}: manifest must be an object with 'tasks' or an array of tasks",
-                cfg.manifest
-            )))
-        }
+        Ok(())
     };
-    if list.is_empty() {
-        return Err(usage_err(format!(
-            "{}: manifest has no tasks",
-            cfg.manifest
-        )));
+    let mut document = || -> Result<(), String> {
+        if parser.eat(b'[') {
+            has_tasks = true;
+            parser.elements(|parser| entry(parser, 1))?;
+        } else if parser.eat(b'{') {
+            parser.fields(|parser, key| {
+                if key == "tasks" && parser.eat(b'[') {
+                    has_tasks = true;
+                    return parser.elements(|parser| entry(parser, 2));
+                }
+                let error = match (key, parser.value(1)?) {
+                    ("schema_version", Json::Str(s)) if s == MANIFEST_SCHEMA => return Ok(()),
+                    ("schema_version", _) => {
+                        format!("{label}: schema_version must be \"{MANIFEST_SCHEMA}\"")
+                    }
+                    (other, _) => format!("{label}: unknown manifest key '{other}'"),
+                };
+                root_error.get_or_insert(error);
+                Ok(())
+            })?;
+        } else {
+            parser.value(0)?;
+            root_error = Some(format!(
+                "{label}: manifest must be an object with 'tasks' or an array of tasks"
+            ));
+        }
+        parser.end()
+    };
+    document().map_err(|e| usage_err(format!("{label}: invalid JSON: {e}")))?;
+    if let Some(error) = root_error {
+        return Err(usage_err(error));
     }
-    if list.len() > MAX_TASKS {
-        return Err(usage_err(format!(
-            "{}: more than {MAX_TASKS} tasks",
-            cfg.manifest
-        )));
+    if !has_tasks {
+        return Err(usage_err(format!("{label}: missing 'tasks' array")));
     }
+    if count == 0 {
+        return Err(usage_err(format!("{label}: manifest has no tasks")));
+    }
+    if count > MAX_TASKS {
+        return Err(usage_err(format!("{label}: more than {MAX_TASKS} tasks")));
+    }
+    if let Some(error) = task_error {
+        return Err(error);
+    }
+    tasks.shrink_to_fit();
+    Ok(tasks)
+}
 
+fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskDef>, (u8, String)> {
     let mut seen = BTreeSet::new();
-    let mut tasks = Vec::with_capacity(list.len());
-    for (index, entry) in list.into_iter().enumerate() {
+    stream_tasks(text, &cfg.manifest, |index, entry| {
         let Json::Obj(fields) = entry else {
             return Err(usage_err(format!("task #{index}: must be an object")));
         };
@@ -1240,15 +1299,14 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
         };
         checked_effort_for_backend(dock.backend, dock.exhaustiveness, check_steps, check_evals)
             .map_err(|(code, message)| (code, format!("task '{id}': {message}")))?;
-        tasks.push(TaskDef {
+        Ok(TaskDef {
             id,
             dock,
             ordinal: index,
             journal_attempt: 0,
             input_identity: None,
-        });
-    }
-    Ok(tasks)
+        })
+    })
 }
 
 // ------------------------------------------------------------------ driver
@@ -4281,6 +4339,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let mut tasks = parse_manifest(&text, &base, &cfg)?;
+    drop(text);
     if let Some(path) = &cfg.parquet_dir {
         let admitted = parquet_preflight(&tasks, cfg.canonical_results)?;
         cfg.parquet_preview = Some(
@@ -5864,6 +5923,116 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    fn manifest_args() -> ScreenArgs {
+        parse_args(&["--manifest", "m.json", "--out-dir", "out"].map(String::from)).unwrap()
+    }
+
+    fn synthetic_task(id: &str, extra: &str) -> String {
+        format!(r#"{{"task_id": "{id}", "receptor": "r", "ligand": "l", "box_json": "b"{extra}}}"#)
+    }
+
+    #[test]
+    fn manifest_forms_keep_identity_order_and_exact_values() {
+        let cfg = manifest_args();
+        // A JSON-escaped accent and surrogate pair beside raw UTF-8.
+        let ligand = format!(r#""{b}u00e9-{b}ud83d{b}ude00-리""#, b = '\\');
+        let rows = format!(
+            "[{}, {}]",
+            synthetic_task("a", r#", "seed": 9007199254740993"#),
+            synthetic_task("b", r#", "seed": 18446744073709551615"#).replace(r#""l""#, &ligand),
+        );
+        let schema = format!(r#""schema_version": "{MANIFEST_SCHEMA}""#);
+        for text in [
+            rows.clone(),
+            format!(r#"{{"tasks": {rows}}}"#),
+            format!(r#"{{{schema}, "tasks": {rows}}}"#),
+            format!(r#" {{"tasks": {rows}, {schema}}} "#),
+        ] {
+            let tasks = parse_manifest(&text, Path::new("."), &cfg).unwrap();
+            let seen: Vec<_> = tasks
+                .iter()
+                .map(|t| (t.id.as_str(), t.ordinal, t.dock.seed))
+                .collect();
+            assert_eq!(seen, [("a", 0, 9_007_199_254_740_993), ("b", 1, u64::MAX)]);
+            assert!(tasks[1].dock.ligand_path.ends_with("é-😀-리"));
+        }
+    }
+
+    #[test]
+    fn manifest_syntax_errors_cover_the_whole_document_first() {
+        let cfg = manifest_args();
+        let good = synthetic_task("a", "");
+        let valid = format!(r#"{{"tasks": [{good}], "schema_version": "{MANIFEST_SCHEMA}"}}"#);
+        let mut documents: Vec<String> = (0..valid.len()).map(|n| valid[..n].to_owned()).collect();
+        // An invalid first task or root key never hides later invalid syntax.
+        for head in ["[0", r#"{"tasks": [0"#, r#"{"x": 0, "tasks": [0"#] {
+            for tail in [
+                "",
+                ",",
+                ",]",
+                ", 01]",
+                "] x",
+                "]} x",
+                r#", {"k": 1, "k": 2}]"#,
+                r#"], "tasks": []}"#,
+                r#"], "x": 1, "x": 2}"#,
+            ] {
+                documents.push(format!("{head}{tail}"));
+            }
+        }
+        // Nesting limits, one level deeper under the object form.
+        for levels in 28..36 {
+            let nest = format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+            documents.push(format!("[{nest}]"));
+            documents.push(format!(r#"{{"tasks": [{nest}]}}"#));
+            documents.push(format!(r#"{{"x": {nest}}}"#));
+            documents.push(nest);
+        }
+        for text in documents {
+            let (code, message) = parse_manifest(&text, Path::new("."), &cfg).err().unwrap();
+            assert_eq!(code, 2, "{text}");
+            match parse_json(&text) {
+                Err(e) => assert_eq!(message, format!("m.json: invalid JSON: {e}"), "{text}"),
+                Ok(_) => assert!(!message.contains("invalid JSON"), "{text}: {message}"),
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_shape_and_count_errors_precede_task_errors() {
+        let cfg = manifest_args();
+        let error = |text: &str| parse_manifest(text, Path::new("."), &cfg).err().unwrap().1;
+        let late = format!("[{}, 0]", synthetic_task("a", ""));
+        assert_eq!(error(&late), "task #1: must be an object");
+        let repeated = synthetic_task("a", "");
+        assert_eq!(
+            error(&format!("[{repeated}, {repeated}, 0]")),
+            "duplicate task_id 'a'"
+        );
+        for (text, expected) in [
+            (
+                r#"{"tasks": [0], "x": 1, "schema_version": 1}"#,
+                "unknown manifest key 'x'",
+            ),
+            (r#"{"schema_version": 1, "x": 1}"#, "schema_version must be"),
+            (r#"{"tasks": 5}"#, "unknown manifest key 'tasks'"),
+            (r#"{"tasks": [0], "x": 1}"#, "unknown manifest key 'x'"),
+            (r#"{}"#, "missing 'tasks' array"),
+            (r#"5"#, "manifest must be an object"),
+            (r#""[]""#, "manifest must be an object"),
+            (r#"[]"#, "manifest has no tasks"),
+            (r#"{"tasks": []}"#, "manifest has no tasks"),
+        ] {
+            assert!(error(text).contains(expected), "{text}: {}", error(text));
+        }
+        let rows = |n: usize| format!("[{}0]", "0,".repeat(n - 1));
+        assert_eq!(error(&rows(MAX_TASKS)), "task #0: must be an object");
+        let excess = rows(MAX_TASKS + 1);
+        let expected = format!("m.json: more than {MAX_TASKS} tasks");
+        assert_eq!(error(&excess), expected);
+        assert_eq!(error(&format!(r#"{{"tasks": {excess}}}"#)), expected);
     }
 
     #[test]
