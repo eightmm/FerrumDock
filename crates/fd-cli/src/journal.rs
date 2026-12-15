@@ -1255,21 +1255,42 @@ impl Journal {
     }
 }
 
-fn json(value: &Json) -> String {
-    match value {
-        Json::Obj(fields) => {
-            let pairs = fields
-                .iter()
-                .map(|(key, value)| format!("{}:{}", json_escape(key), json(value)))
-                .collect::<Vec<_>>();
-            format!("{{{}}}", pairs.join(","))
+fn write_object(out: &mut String, fields: &[(String, Json)]) {
+    out.push('{');
+    for (index, (key, value)) in fields.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
         }
-        Json::Arr(items) => format!("[{}]", items.iter().map(json).collect::<Vec<_>>().join(",")),
-        Json::Str(value) => json_escape(value),
-        Json::Uint(n) => n.to_string(),
-        Json::Num(n) => n.to_string(),
-        Json::Null => "null".into(),
-        Json::Bool(value) => value.to_string(),
+        out.push_str(&json_escape(key));
+        out.push(':');
+        write_json(out, value);
+    }
+    out.push('}');
+}
+
+fn write_json(out: &mut String, value: &Json) {
+    use std::fmt::Write as _;
+    match value {
+        Json::Obj(fields) => write_object(out, fields),
+        Json::Arr(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_json(out, item);
+            }
+            out.push(']');
+        }
+        Json::Str(value) => out.push_str(&json_escape(value)),
+        Json::Uint(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Json::Num(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Json::Null => out.push_str("null"),
+        Json::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
     }
 }
 
@@ -1369,6 +1390,7 @@ pub(super) fn merge(roots: &[PathBuf], destination: &Path) -> Result<usize> {
             plan.digest, plan.total, plan.count
         ).map_err(|e| fs_error(&staged, e))?;
         let mut failed = 0;
+        let mut record = String::new();
         for row in rows {
             let source = &sources[row.payload];
             let entry = &source.state.entries[&row.manifest_index];
@@ -1380,11 +1402,13 @@ pub(super) fn merge(roots: &[PathBuf], destination: &Path) -> Result<usize> {
                 .map(|work| work.map_or_else(|| "null".to_owned(), Work::encode))
                 .collect::<Vec<_>>()
                 .join(",");
+            record.clear();
+            write_object(&mut record, &terminal.record.0);
             writeln!(
                 file, "{{\"ordinal\":{},\"task_id\":{},\"attempt\":{},\"origin_run_id\":{},\"origin_shard_index\":{},\"origin_journal_head_sha256\":\"{}\",\"attempt_work\":[{work}],\"record\":{},\"artifacts\":[{}]}}",
                 terminal.ordinal, json_escape(&terminal.id), terminal.attempt,
                 json_escape(&source.state.run_id), source.state.plan.index, source.head,
-                json(&Json::Obj(terminal.record.0.clone())), Artifact::encode_list(&terminal.artifacts)
+                record, Artifact::encode_list(&terminal.artifacts)
             ).map_err(|e| fs_error(&staged, e))?;
         }
         file.sync_all().map_err(|e| fs_error(&staged, e))?;
@@ -1463,6 +1487,18 @@ mod tests {
         }
         let binding = journal.batch_binding();
         journal.finish("a\nb\n", &binding, 0)
+    }
+
+    #[test]
+    fn record_serializer_preserves_order_types_and_escapes() {
+        let raw = "{\"b\":[1,[true,false,null],{\"k\":\"q\\\"\\\\\\n\\t\\u0001é\"}],\"a\":18446744073709551615,\"f\":1.5,\"g\":-0.25,\"n\":null,\"t\":true}";
+        let object = Object::parse(raw).unwrap();
+        let mut out = String::new();
+        write_object(&mut out, &object.0);
+        assert_eq!(
+            out,
+            "{\"b\":[1,[true,false,null],{\"k\":\"q\\\"\\\\\\n\\t\\u0001é\"}],\"a\":18446744073709551615,\"f\":1.5,\"g\":-0.25,\"n\":null,\"t\":true}"
+        );
     }
 
     #[test]
