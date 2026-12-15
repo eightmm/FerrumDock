@@ -17,6 +17,28 @@ python benchmarks/compare_engines.py \
   --seeds 42 43 44 45 46 --optimizers opt00 opt01 opt02 opt03 --repeats 3
 ```
 
+For a paired CPU comparison of independent MC and `steric-cooperative-v1`,
+use the same FerrumDock executable for both arms.
+
+```bash
+python3 benchmarks/compare_engines.py \
+  --ferrumdock target/release/ferrumdock --out runs/steric-pairs \
+  --cases 3ptb 1stp --seeds 42 43 --fd-steric-comparison-cap 32768
+```
+
+The cap must be at least 37. The promotion reserve rounds 15% down,
+leaving at least 32 search evaluations for exploration, two per walker.
+The runner fixes CPU Vina, opt00, one thread and 16 walkers. It rejects external engines and manual step overrides, and
+alternates which arm runs first across all case, seed and repeat pairs.
+For completed runs and terminal `no_valid_pose` failures, the runner checks
+the manifest against the requested search configuration and records its
+digest, actual effort and stage times. Invalid receipts count as failures
+without measured work. The CPU comparison skips GPU discovery.
+The cooperative receipt includes both promotion phases and unused budget.
+The latency adapter preserves search evaluation counts when present.
+Grid construction and file output contribute to wall time outside that cap.
+Equal caps alone do not establish equal realized work or matched time.
+
 GNU/driver and CLI version compatibility must be checked by actual execution.
 GNINA empirical baseline disables CNN and GPU and requests no added ligand H.
 Uni-Dock uses --gpu_batch with a single ligand here and --search_mode balance

@@ -163,6 +163,16 @@ Use `ferrumdock --help` and command help for the current options. Use
   reference local-solve reserve. The Panel v2 results below predate R2.
   [R2 evaluation protocol](docs/cli-and-artifacts.md#steric-replica-exchange-benchmark)
 
+## Experimental cooperative search on CPU
+
+For one prepared Vina pair, pocket and seed, select
+`--policy-preset steric-cooperative-v1 --search-evaluation-budget 32768`.
+The preset uses 16 opt00 walkers. Candidates from softened objectives
+must pass hard-reference minimization and geometry checks before ranking.
+Independent MC remains the default. See the
+[paired CPU results](benchmarks/results/steric_cooperative_cpu_2026-12-15/RESULTS.md)
+for timing, accuracy and pose diversity on 82 development targets.
+
 ## Results through #298, 2026-12-14
 
 After Wave 4, main took 21 merges through `fb1cb16d` (#298, merged at 2026-12-14T21:54:08Z),
