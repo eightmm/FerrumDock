@@ -22,7 +22,7 @@ use fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM;
 use fd_optim::{BfgsOptions, LbfgsOptions, MAX_BFGS_DIMENSION};
 use fd_scoring::{
     GridEvalScratch, MolecularSystem, PoseEvalView, PreparedDirectEvaluator, PreparedGridEvaluator,
-    ReceptorGrid, RestraintSet, MAX_CPU_THREADS,
+    PreparedStericGridEvaluator, ReceptorGrid, RepulsionGrid, RestraintSet, MAX_CPU_THREADS,
 };
 
 pub fn shift_pose_to_kinematics(system: &MolecularSystem, pose: &Pose) -> Pose {
@@ -133,6 +133,7 @@ pub struct CpuGridEvaluator<'a> {
     /// system or grid fails validation: evaluations then take the checked path
     /// and report that error exactly as before.
     pub prepared: Option<PreparedGridEvaluator<'a>>,
+    steric: Option<(PreparedStericGridEvaluator<'a>, f64)>,
     /// Opt-in distance restraints (WS18); they enter the search objective only.
     restraints: Option<&'a RestraintSet>,
     /// Opt-in diagonal geometric preconditioning of the local solves (WS10).
@@ -254,8 +255,48 @@ pub fn pose_evaluation_from_view(view: PoseEvalView<'_>) -> PoseEvaluation {
 }
 
 impl<'a> CpuGridEvaluator<'a> {
+    /// Bind a fixed cooperative walker to the same reference grid, atom mapping
+    /// and counted optimizer as ordinary MC. Never fall back to a hard solve.
+    pub fn with_steric(
+        mut self,
+        repulsion: &'a RepulsionGrid,
+        lambda: f64,
+    ) -> Result<Self, EvalError> {
+        if !fd_optim::search_strategy::REPLICA_LAMBDAS_V2.contains(&lambda)
+            || self.restraints.is_some()
+            || self.precondition
+            || self.steric.is_some()
+        {
+            return Err(EvalError::InvalidInput("invalid cooperative walker"));
+        }
+        let hard = self.prepared.ok_or(EvalError::InvalidInput(
+            "cooperative search requires a validated reference grid",
+        ))?;
+        self.steric = Some((PreparedStericGridEvaluator::new(hard, repulsion)?, lambda));
+        Ok(self)
+    }
+
+    fn prepared_view<'s>(
+        &self,
+        shifted: &Pose,
+        scratch: &'s mut GridEvalScratch,
+    ) -> Result<PoseEvalView<'s>, EvalError> {
+        if let Some((steric, lambda)) = &self.steric {
+            return steric.evaluate_pose_with_scratch(shifted, *lambda, scratch);
+        }
+        self.prepared
+            .as_ref()
+            .ok_or(EvalError::InvalidInput("missing reference grid"))?
+            .evaluate_pose_with_scratch(shifted, scratch)
+    }
+
     /// Attach validated restraints. Evaluations then include `constraint_penalty`.
     pub fn with_restraints(mut self, restraints: &'a RestraintSet) -> Result<Self, EvalError> {
+        if self.steric.is_some() {
+            return Err(EvalError::InvalidInput(
+                "cooperative search excludes restraints",
+            ));
+        }
         restraints.validate(self.system)?;
         self.prepared = match self.prepared.take() {
             Some(prepared) => Some(prepared.with_restraints(restraints)?),
@@ -301,6 +342,7 @@ impl<'a> CpuGridEvaluator<'a> {
             system,
             grid,
             prepared: PreparedGridEvaluator::new(system, grid).ok(),
+            steric: None,
             restraints: None,
             precondition: false,
             heavy_indices,
@@ -322,22 +364,21 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
 
     fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
         self.observed_evaluations.fetch_add(1, Ordering::Relaxed);
-        match &self.prepared {
-            Some(prepared) => CPU_EVAL_SCRATCH.with(|scratch| {
+        if self.prepared.is_some() || self.steric.is_some() {
+            CPU_EVAL_SCRATCH.with(|scratch| {
                 let mut scratch = scratch.borrow_mut();
                 let CpuEvalScratch { grid, shifted_pose } = &mut *scratch;
                 shift_pose_into(self.system, pose, shifted_pose);
-                let view = prepared.evaluate_pose_with_scratch(shifted_pose, grid)?;
+                let view = self.prepared_view(shifted_pose, grid)?;
                 Ok(pose_evaluation_from_view(view))
-            }),
-            None => {
-                let shifted = shift_pose_to_kinematics(self.system, pose);
-                Ok(to_pose_evaluation(self.system.evaluate_grid_restrained(
-                    self.restraints,
-                    self.grid,
-                    &shifted,
-                )?))
-            }
+            })
+        } else {
+            let shifted = shift_pose_to_kinematics(self.system, pose);
+            Ok(to_pose_evaluation(self.system.evaluate_grid_restrained(
+                self.restraints,
+                self.grid,
+                &shifted,
+            )?))
         }
     }
 
@@ -348,30 +389,29 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
         param_gradient: &mut Vec<f64>,
     ) -> (Result<PoseEnergy, EvalError>, bool) {
         self.observed_evaluations.fetch_add(1, Ordering::Relaxed);
-        let result = match &self.prepared {
-            Some(prepared) => CPU_EVAL_SCRATCH.with(|scratch| {
+        let result = if self.prepared.is_some() || self.steric.is_some() {
+            CPU_EVAL_SCRATCH.with(|scratch| {
                 let mut scratch = scratch.borrow_mut();
                 let CpuEvalScratch { grid, shifted_pose } = &mut *scratch;
                 shift_pose_into(self.system, pose, shifted_pose);
-                let view = prepared.evaluate_pose_with_scratch(shifted_pose, grid)?;
+                let view = self.prepared_view(shifted_pose, grid)?;
                 atom_coords.clear();
                 atom_coords.extend_from_slice(view.atom_coords);
                 param_gradient.clear();
                 param_gradient.extend_from_slice(view.param_gradient);
                 Ok(pose_energy_from_breakdown(view.breakdown))
-            }),
-            None => {
-                let shifted = shift_pose_to_kinematics(self.system, pose);
-                self.system
-                    .evaluate_grid_restrained(self.restraints, self.grid, &shifted)
-                    .map(|eval| {
-                        atom_coords.clear();
-                        atom_coords.extend_from_slice(&eval.atom_coords);
-                        param_gradient.clear();
-                        param_gradient.extend_from_slice(&eval.param_gradient);
-                        pose_energy_from_breakdown(eval.breakdown)
-                    })
-            }
+            })
+        } else {
+            let shifted = shift_pose_to_kinematics(self.system, pose);
+            self.system
+                .evaluate_grid_restrained(self.restraints, self.grid, &shifted)
+                .map(|eval| {
+                    atom_coords.clear();
+                    atom_coords.extend_from_slice(&eval.atom_coords);
+                    param_gradient.clear();
+                    param_gradient.extend_from_slice(&eval.param_gradient);
+                    pose_energy_from_breakdown(eval.breakdown)
+                })
         };
         (result, true)
     }
@@ -412,6 +452,11 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
         config: &LocalOptConfig,
         max_evaluations_per_pose: &[usize],
     ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
+        if self.steric.is_some() && self.precondition {
+            return Err(SearchError::InvalidConfig(
+                "cooperative search does not support diagonal preconditioning",
+            ));
+        }
         if starts.len() != max_evaluations_per_pose.len() {
             return Err(SearchError::InvalidConfig(
                 "starts and max_evaluations_per_pose lengths must match",

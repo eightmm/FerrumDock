@@ -226,6 +226,14 @@ pub struct RefinementSelection {
     pub rmsd_cutoff_angstrom: f64,
 }
 
+/// Measured cooperative work. Only the resolved recipe and cap enter run identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StericSummary {
+    pub diagnostics: fd_optim::StericBankDiagnostics,
+    pub accounting: fd_optim::mc_search::SearchAccounting,
+    pub repulsion_grid_bytes: usize,
+}
+
 /// Opt-in CPU search features recorded in the manifest. All-default values emit
 /// nothing and leave `config_sha256` unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -238,9 +246,10 @@ pub struct SearchOptInSummary {
     pub init_sampler: String,
     /// `none` or `diagonal`.
     pub precondition: String,
-    /// Requested CPU Independent MC counted search-evaluation cap. It excludes
+    /// Requested CPU MC counted search-evaluation cap. It excludes
     /// direct refinement and is not a whole-run arm cap.
     pub search_evaluation_budget: Option<usize>,
+    pub cooperative: Option<Box<StericSummary>>,
 }
 
 impl Default for SearchOptInSummary {
@@ -253,6 +262,7 @@ impl Default for SearchOptInSummary {
             init_sampler: "random".to_owned(),
             precondition: "none".to_owned(),
             search_evaluation_budget: None,
+            cooperative: None,
         }
     }
 }
@@ -319,6 +329,7 @@ pub struct RunManifestInput {
 #[derive(Debug)]
 pub enum ManifestWriteError {
     NonFinite(&'static str),
+    InvalidCooperativeReceipt,
     InvalidRefinementCount { poses: usize, refinements: usize },
     OutputExists(String),
     LaunchInterface(&'static str),
@@ -329,6 +340,7 @@ impl std::fmt::Display for ManifestWriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NonFinite(field) => write!(f, "cannot serialize non-finite {field} to JSON/TSV"),
+            Self::InvalidCooperativeReceipt => write!(f, "inconsistent steric cooperative effort receipt"),
             Self::InvalidRefinementCount { poses, refinements } => write!(
                 f,
                 "pose refinement count {refinements} does not match pose count {poses}"
@@ -480,6 +492,269 @@ pub fn format_scores_tsv_with_refinement(
         out.push('\n');
     }
     Ok(out)
+}
+
+fn validate_cooperative_effort(
+    summary: &StericSummary,
+    effort: &EffortSummary,
+    cap: usize,
+) -> Result<(), ManifestWriteError> {
+    use fd_cli::scientific_policy::STERIC_COOPERATIVE_WALKERS as WALKERS;
+    use fd_optim::mc_search::steric_bank::BANK_CAPACITY;
+    let invalid = || ManifestWriteError::InvalidCooperativeReceipt;
+    let d = &summary.diagnostics;
+    let work = &d.detail;
+    let a = &summary.accounting;
+    let successful = work
+        .solves
+        .checked_sub(work.failed_solves)
+        .ok_or_else(invalid)?;
+    let converged = successful
+        .checked_sub(work.truncated_solves)
+        .ok_or_else(invalid)?;
+    // Every initialization that did not install a chain was a local failure.
+    // A promotion can also fail after a valid solve, e.g. on geometry.
+    let exploration_failures = a
+        .init_attempts
+        .checked_sub(a.chains_initialized)
+        .and_then(|n| n.checked_add(a.proposals_rejected_local_failure))
+        .ok_or_else(invalid)?;
+    let promotion_failures = work
+        .failed_solves
+        .checked_sub(exploration_failures)
+        .ok_or_else(invalid)?;
+    let rejected_promotions = d
+        .soft_promotions_attempted
+        .checked_sub(d.soft_promotions_qualified)
+        .ok_or_else(invalid)?;
+    if a.chains_requested != WALKERS
+        || a.chains_initialized
+            .checked_add(a.chains_failed_initialization)
+            != Some(WALKERS)
+        || (a.chains_initialized == 0
+            && (a.proposals_attempted != 0 || d.soft_promotions_attempted != 0))
+        || promotion_failures > rejected_promotions
+        || work.failed.joint_evaluations > a.total_joint_evaluations
+        || (work.failed_solves == 0 && work.failed.joint_evaluations != 0)
+        || [
+            d.search_work,
+            d.promotion_work,
+            d.checkpoint_promotion_work,
+            work.initialization,
+            work.mutation,
+            work.fresh_restart,
+            work.failed,
+        ]
+        .iter()
+        .any(|w| w.energy_only_evaluations != 0 || w.other_evaluations != 0)
+        || d.bank_size_at_checkpoint > work.bank_insertions
+        || work.bank_insertions > BANK_CAPACITY
+        || d.bank_restarts_applied > d.bank_size_at_checkpoint
+        || work
+            .bank_insertions
+            .checked_add(work.bank_replacements)
+            .is_none_or(|n| n > work.hard_archive_entries)
+        || d.soft_promotions_qualified
+            .checked_add(work.fresh_restarts_installed)
+            .is_none_or(|n| n > work.hard_archive_entries)
+        || work.hard_archive_entries > successful
+    {
+        return Err(invalid());
+    }
+    if effort.chains_requested != a.chains_requested
+        || effort.chains_completed != a.chains_initialized
+        || effort.mc_proposals_requested != cap.div_ceil(WALKERS).saturating_mul(WALKERS)
+        || effort.mc_proposals_completed != a.proposals_attempted
+        || effort.mc_proposals_completed > effort.mc_proposals_requested
+        || effort.total_evaluations != a.total_joint_evaluations
+        || effort.energy_only_evaluations != a.total_energy_only_evaluations
+        || effort.total_local_solves != work.solves
+        || effort.converged_local_solves != converged
+        || effort.truncated_local_solves != work.truncated_solves
+        || effort.failed_local_solves != work.failed_solves
+        || effort.feasible_candidates_observed != work.hard_archive_entries
+        || effort.num_modes_written > effort.num_modes_requested
+        || effort.num_modes_written > work.hard_archive_entries
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn write_cooperative_summary(
+    out: &mut String,
+    summary: &StericSummary,
+    effort: &EffortSummary,
+    cap: Option<usize>,
+) -> Result<(), ManifestWriteError> {
+    use fd_optim::mc_search::steric_bank::{
+        BANK_CAPACITY, BANK_CUTOFF_ANGSTROM, CHECKPOINT_FRACTION, FRESH_PREFIX, RECIPIENT_SLOTS,
+    };
+    use fd_optim::search_strategy::{reference_reserve_v2, REPLICA_LAMBDAS_V2};
+    let invalid = || ManifestWriteError::InvalidCooperativeReceipt;
+    let cap = cap.ok_or_else(invalid)?;
+    validate_cooperative_effort(summary, effort, cap)?;
+    let d = &summary.diagnostics;
+    let a = &summary.accounting;
+    let work = &d.detail;
+    let reserve = reference_reserve_v2(cap);
+    let exploration = d.search_work.joint_evaluations;
+    let promotion = d.promotion_work.joint_evaluations;
+    let checkpoint = d.checkpoint_promotion_work.joint_evaluations;
+    let outcomes =
+        |installed: usize, rejected, failed| installed.checked_add(rejected)?.checked_add(failed);
+    if !d.cooperative
+        || d.cell != fd_optim::StericBankCell::StericBank
+        || d.exchange_attempts != 0
+        || d.exchange_accepts != 0
+        || d.fresh_restarts_applied
+            .checked_add(d.bank_restarts_applied)
+            .is_none_or(|n| n > RECIPIENT_SLOTS.len())
+        || reserve != d.promotion_budget
+        || d.checkpoint_evals > exploration
+        || exploration > cap - reserve
+        || checkpoint > reserve / 2
+        || checkpoint > promotion
+        || promotion > reserve
+        || exploration + promotion != a.total_joint_evaluations
+        || a.total_energy_only_evaluations != 0
+        || outcomes(
+            a.init_attempts,
+            a.proposals_attempted,
+            d.soft_promotions_attempted,
+        ) != Some(work.solves)
+        || work
+            .initialization
+            .joint_evaluations
+            .checked_add(work.mutation.joint_evaluations)
+            .and_then(|n| n.checked_add(work.fresh_restart.joint_evaluations))
+            != Some(exploration)
+        || d.checkpoint_soft_promotions_qualified > d.soft_promotions_qualified
+        || work.checkpoint_promotions_attempted > d.soft_promotions_attempted
+        || d.checkpoint_soft_promotions_qualified > work.checkpoint_promotions_attempted
+        || d.soft_promotions_qualified - d.checkpoint_soft_promotions_qualified
+            > d.soft_promotions_attempted - work.checkpoint_promotions_attempted
+        || a.proposals_attempted < d.fresh_restarts_applied
+        || a.proposals_accepted_mc < work.fresh_restarts_installed
+        || a.proposals_rejected_mc < work.fresh_restarts_rejected
+        || a.proposals_rejected_local_failure < work.fresh_restarts_failed_local
+        || outcomes(
+            work.fresh_restarts_installed,
+            work.fresh_restarts_rejected,
+            work.fresh_restarts_failed_local,
+        ) != Some(d.fresh_restarts_applied)
+        || outcomes(
+            a.proposals_accepted_mc,
+            a.proposals_rejected_mc,
+            a.proposals_rejected_local_failure,
+        ) != Some(a.proposals_attempted)
+    {
+        return Err(invalid());
+    }
+    let _ = writeln!(out, "  \"steric_cooperative\": {{");
+    let _ = writeln!(
+        out,
+        "    \"policy\": \"{}\",",
+        fd_optim::STERIC_COOPERATIVE_V1
+    );
+    let _ = writeln!(
+        out,
+        "    \"slot_lambdas_repeating\": {REPLICA_LAMBDAS_V2:?},"
+    );
+    let (fresh, bank) = RECIPIENT_SLOTS.split_at(FRESH_PREFIX);
+    let _ = writeln!(
+        out,
+        "    \"fresh_slots\": {fresh:?}, \"bank_slots\": {bank:?},"
+    );
+    let _ = writeln!(out, "    \"bank_capacity\": {BANK_CAPACITY}, \"bank_cutoff_angstrom\": {BANK_CUTOFF_ANGSTROM:?},");
+    let _ = writeln!(
+        out,
+        "    \"ranking_lambda\": {:?}, \"checkpoint_fraction\": {CHECKPOINT_FRACTION:?},",
+        REPLICA_LAMBDAS_V2[0]
+    );
+    for (key, value) in [
+        ("repulsion_grid_bytes", summary.repulsion_grid_bytes),
+        ("evaluation_cap", cap),
+        ("promotion_reserve", reserve),
+        ("checkpoint_exploration_evaluations", d.checkpoint_evals),
+        (
+            "initialization_evaluations",
+            work.initialization.joint_evaluations,
+        ),
+        ("mutation_evaluations", work.mutation.joint_evaluations),
+        (
+            "fresh_restart_evaluations",
+            work.fresh_restart.joint_evaluations,
+        ),
+        ("checkpoint_promotion_evaluations", checkpoint),
+        ("terminal_promotion_evaluations", promotion - checkpoint),
+        ("unused_evaluations", cap - exploration - promotion),
+        ("joint_evaluations", a.total_joint_evaluations),
+        (
+            "evaluations_in_failed_solves",
+            work.failed.joint_evaluations,
+        ),
+        ("initialization_attempts", a.init_attempts),
+        (
+            "mutation_attempts",
+            a.proposals_attempted - d.fresh_restarts_applied,
+        ),
+        (
+            "mutations_accepted",
+            a.proposals_accepted_mc - work.fresh_restarts_installed,
+        ),
+        (
+            "mutations_rejected_mc",
+            a.proposals_rejected_mc - work.fresh_restarts_rejected,
+        ),
+        (
+            "mutations_failed_local",
+            a.proposals_rejected_local_failure - work.fresh_restarts_failed_local,
+        ),
+        ("local_iterations", a.total_local_iterations),
+        ("fresh_restarts_attempted", d.fresh_restarts_applied),
+        ("fresh_restarts_installed", work.fresh_restarts_installed),
+        ("fresh_restarts_rejected", work.fresh_restarts_rejected),
+        (
+            "fresh_restarts_failed_local",
+            work.fresh_restarts_failed_local,
+        ),
+        ("bank_restarts_installed", d.bank_restarts_applied),
+        ("bank_underfill", d.bank_underfill),
+        ("checkpoint_bank_size", d.bank_size_at_checkpoint),
+        ("bank_insertions", work.bank_insertions),
+        ("bank_replacements", work.bank_replacements),
+        (
+            "checkpoint_promotions_attempted",
+            work.checkpoint_promotions_attempted,
+        ),
+        (
+            "checkpoint_promotions_qualified",
+            d.checkpoint_soft_promotions_qualified,
+        ),
+        (
+            "terminal_promotions_attempted",
+            d.soft_promotions_attempted - work.checkpoint_promotions_attempted,
+        ),
+        (
+            "terminal_promotions_qualified",
+            d.soft_promotions_qualified - d.checkpoint_soft_promotions_qualified,
+        ),
+        (
+            "promotions_rejected",
+            d.soft_promotions_attempted - d.soft_promotions_qualified,
+        ),
+        ("exchanges", d.exchange_attempts),
+    ] {
+        let _ = writeln!(out, "    \"{key}\": {value},");
+    }
+    let _ = writeln!(
+        out,
+        "    \"hard_archive_entries\": {}",
+        work.hard_archive_entries
+    );
+    out.push_str("  },\n");
+    Ok(())
 }
 
 /// Format run manifest (`manifest.json`) with strict finiteness validation.
@@ -912,6 +1187,14 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     let _ = writeln!(out);
     let _ = writeln!(out, "  }},");
 
+    if let Some(summary) = &input.opt_ins.cooperative {
+        write_cooperative_summary(
+            &mut out,
+            summary,
+            &input.effort,
+            input.opt_ins.search_evaluation_budget,
+        )?;
+    }
     let e = &input.effort;
     let _ = writeln!(out, "  \"effort\": {{");
     let _ = writeln!(out, "    \"chains_requested\": {},", e.chains_requested);
@@ -1383,6 +1666,133 @@ mod tests {
             format_scores_tsv_with_refinement(&[direct_pose], Some(&[bad_ref]), "opt00"),
             Err(ManifestWriteError::NonFinite(_))
         ));
+    }
+
+    #[test]
+    fn cooperative_receipt_reconciles_each_phase_before_writing() {
+        use fd_optim::mc_search::steric_bank::StericWork;
+        use fd_optim::mc_search::{LocalOptWork, SearchAccounting};
+
+        let mut summary = StericSummary {
+            diagnostics: fd_optim::StericBankDiagnostics {
+                cell: fd_optim::StericBankCell::StericBank,
+                cooperative: true,
+                checkpoint_promotion_work: LocalOptWork::joint(7),
+                checkpoint_soft_promotions_qualified: 1,
+                checkpoint_evals: 48,
+                bank_size_at_checkpoint: 2,
+                bank_restarts_applied: 2,
+                bank_underfill: 0,
+                fresh_restarts_applied: 2,
+                soft_promotions_attempted: 2,
+                soft_promotions_qualified: 2,
+                exchange_attempts: 0,
+                exchange_accepts: 0,
+                promotion_budget: 15,
+                search_work: LocalOptWork::joint(85),
+                promotion_work: LocalOptWork::joint(15),
+                detail: StericWork {
+                    initialization: LocalOptWork::joint(48),
+                    mutation: LocalOptWork::joint(30),
+                    fresh_restart: LocalOptWork::joint(7),
+                    fresh_restarts_installed: 1,
+                    fresh_restarts_rejected: 1,
+                    checkpoint_promotions_attempted: 1,
+                    solves: 26,
+                    bank_insertions: 2,
+                    hard_archive_entries: 4,
+                    ..Default::default()
+                },
+            },
+            accounting: SearchAccounting {
+                chains_requested: 16,
+                chains_initialized: 16,
+                init_attempts: 16,
+                total_joint_evaluations: 100,
+                proposals_attempted: 8,
+                proposals_accepted_mc: 5,
+                proposals_rejected_mc: 3,
+                ..Default::default()
+            },
+            repulsion_grid_bytes: 1024,
+        };
+        let mut text = String::new();
+        let effort = EffortSummary {
+            chains_requested: 16,
+            chains_completed: 16,
+            mc_proposals_requested: 112,
+            mc_proposals_completed: 8,
+            total_evaluations: 100,
+            energy_only_evaluations: 0,
+            total_local_solves: 26,
+            converged_local_solves: 26,
+            failed_local_solves: 0,
+            truncated_local_solves: 0,
+            feasible_candidates_observed: 4,
+            num_modes_requested: 9,
+            num_modes_written: 2,
+        };
+        write_cooperative_summary(&mut text, &summary, &effort, Some(100)).unwrap();
+        for field in [
+            "\"fresh_slots\": [0, 4]",
+            "\"bank_slots\": [8, 12]",
+            "\"mutations_rejected_mc\": 2",
+            "\"fresh_restarts_rejected\": 1",
+            "\"terminal_promotions_qualified\": 1",
+        ] {
+            assert!(text.contains(field), "{text}");
+        }
+        let reject = |s: &StericSummary| {
+            let mut out = String::new();
+            assert!(matches!(
+                write_cooperative_summary(&mut out, s, &effort, Some(100)),
+                Err(ManifestWriteError::InvalidCooperativeReceipt)
+            ));
+            assert!(out.is_empty());
+        };
+        let mut wrong = effort.clone();
+        wrong.total_evaluations -= 1;
+        let mut out = String::new();
+        assert!(write_cooperative_summary(&mut out, &summary, &wrong, Some(100)).is_err());
+        assert!(out.is_empty());
+        for corrupt in [
+            (|s: &mut StericSummary| s.accounting.chains_failed_initialization = 1)
+                as fn(&mut StericSummary),
+            |s| s.accounting.chains_requested = usize::MAX,
+            |s| s.diagnostics.detail.failed.joint_evaluations = 1,
+            |s| s.diagnostics.promotion_work.energy_only_evaluations = 1,
+            |s| s.diagnostics.detail.fresh_restart.other_evaluations = 1,
+            |s| s.diagnostics.detail.bank_insertions = 1,
+            |s| s.diagnostics.detail.hard_archive_entries = 2,
+            |s| {
+                s.diagnostics.detail.failed_solves = 1;
+                s.diagnostics.detail.truncated_solves = 26;
+            },
+        ] {
+            let mut inconsistent = summary.clone();
+            corrupt(&mut inconsistent);
+            reject(&inconsistent);
+        }
+        summary.diagnostics.detail.checkpoint_promotions_attempted = 2;
+        reject(&summary);
+        summary.diagnostics.detail.checkpoint_promotions_attempted = 1;
+        summary.diagnostics.detail.fresh_restarts_installed = usize::MAX;
+        reject(&summary);
+        summary.diagnostics.detail.fresh_restarts_installed = 1;
+        summary.diagnostics.detail.solves -= 1;
+        reject(&summary);
+        summary.diagnostics.detail.solves += 1;
+        summary.accounting.init_attempts = usize::MAX;
+        reject(&summary);
+        summary.accounting.init_attempts = 16;
+        summary.diagnostics.detail.failed_solves = 27;
+        reject(&summary);
+        summary.diagnostics.detail.failed_solves = 0;
+        summary.diagnostics.detail.truncated_solves = 27;
+        reject(&summary);
+        summary.diagnostics.detail.truncated_solves = 0;
+        summary.diagnostics.detail.mutation.joint_evaluations += 1;
+        reject(&summary);
     }
 
     #[test]

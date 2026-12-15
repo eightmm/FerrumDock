@@ -76,6 +76,20 @@ fn preset_parse_and_compatibility_fail_closed() {
     assert!(wide.check_compatible(Backend::Cuda, "mc", vina).is_ok());
     assert!(wide.check_compatible(Backend::Cpu, "mc", vina).is_err());
     assert!(wide.check_compatible(Backend::Cuda, "lga", vina).is_err());
+    let coop = PolicyPreset::parse(fd_optim::STERIC_COOPERATIVE_V1).unwrap();
+    let resolved = coop
+        .apply(builder().backend(Backend::Cpu), 7, 20)
+        .build()
+        .unwrap();
+    assert_eq!(resolved.exhaustiveness, 16);
+    assert_eq!(resolved.search_strategy, fd_optim::STERIC_COOPERATIVE_V1);
+    assert_eq!(resolved.origin("exhaustiveness"), Some(FieldOrigin::Preset));
+    assert!(coop.check_compatible(Backend::Cpu, "mc", vina).is_ok());
+    assert!(coop.check_compatible(Backend::Cuda, "mc", vina).is_err());
+    assert!(coop.check_compatible(Backend::Cpu, "csa", vina).is_err());
+    assert!(coop
+        .check_compatible(Backend::Cpu, "mc", ScoringProfileId::Vinardo)
+        .is_err());
 }
 
 fn dock(extra: &[&str]) -> std::process::Output {
@@ -100,6 +114,41 @@ fn dock(extra: &[&str]) -> std::process::Output {
 
 #[test]
 fn cli_rejects_bad_presets_with_usage_exit_before_any_work() {
+    let coop = ["--policy-preset", fd_optim::STERIC_COOPERATIVE_V1];
+    assert_eq!(dock(&coop).status.code(), Some(2));
+    let screen = Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+        .arg("screen")
+        .args(coop)
+        .output()
+        .unwrap();
+    assert_eq!(screen.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&screen.stderr)
+        .contains("unsupported --preset 'steric-cooperative-v1'"));
+    for invalid in [
+        &["--backend", "cuda"][..],
+        &["--scoring", "vinardo"],
+        &["--scoring", "ad4"],
+        &["--search-strategy", "lga"],
+        &["--exhaustiveness", "15"],
+        &["--optimizer", "opt01"],
+        &["--mc-steps", "8"],
+        &["--init-sampler", "halton"],
+        &["--precondition", "diagonal"],
+        &["--rmsd-metric", "symmetry"],
+        &["--refine-direct", "rescore"],
+        &["--seeds", "42,43"],
+        &["--num-seeds", "2"],
+        &["--parquet-dir", "/nonexistent"],
+        &["--device-ordinal", "0"],
+        &["--resident-mc"],
+    ] {
+        let args = [&coop[..], &["--search-evaluation-budget", "4096"], invalid].concat();
+        let out = dock(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+    }
+    let too_small = dock(&[&coop[..], &["--search-evaluation-budget", "36"]].concat());
+    assert_eq!(too_small.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&too_small.stderr).contains("two exploration evaluations"));
     for (extra, needle) in [
         (
             vec!["--policy-preset", "nope@9"],

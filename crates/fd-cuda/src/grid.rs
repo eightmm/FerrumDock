@@ -135,6 +135,24 @@ pub enum GridKernelMapping {
     /// One full 128-thread CTA cooperates on each pose.
     BlockPerPose,
 }
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub(crate) mod steric;
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+impl GridKernelMapping {
+    pub(crate) fn entry(self, steric: bool) -> Result<&'static str, CudaError> {
+        match (self, steric) {
+            (Self::ThreadPerPose, true) => Ok("fd_vina_steric_grid_pose_thread_f32"),
+            (Self::ThreadPerPose, false) => Ok("fd_vina_grid_pose_thread_f32"),
+            (Self::WarpPerPose, false) => Ok("fd_vina_grid_pose_warp_f32"),
+            (Self::BlockPerPose, false) => Ok("fd_vina_grid_pose_block_f32"),
+            (_, true) => Err(CudaError::InvalidInput(
+                "steric grid requires one thread per pose",
+            )),
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub struct PoseGridBatchResult {
     pub outputs: Vec<FdPoseEnergyGradOutF32>,
@@ -639,6 +657,7 @@ pub fn evaluate_poses_grid_gpu(
             num_poses,
             mapping,
             true,
+            None,
         )
     }
     #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
@@ -683,6 +702,7 @@ pub fn evaluate_pose_grid_energies_gpu(
             num_poses,
             mapping,
             false,
+            None,
         )?;
         Ok(PoseGridEnergyBatchResult {
             outputs: result.outputs,
@@ -729,16 +749,16 @@ fn evaluate_on_device(
     num_poses: usize,
     mapping: GridKernelMapping,
     download_gradients: bool,
+    steric: Option<(&GpuReceptorGrid, &[f32])>,
 ) -> Result<PoseGridBatchResult, CudaError> {
     use std::{sync::Arc, time::Instant};
     let start = Instant::now();
     let c = &grid.context;
     let stream = crate::CudaStream::create(Arc::clone(c))?;
-    let function = c.function(match mapping {
-        GridKernelMapping::ThreadPerPose => "fd_vina_grid_pose_thread_f32",
-        GridKernelMapping::WarpPerPose => "fd_vina_grid_pose_warp_f32",
-        GridKernelMapping::BlockPerPose => "fd_vina_grid_pose_block_f32",
-    })?;
+    let function = c.function(mapping.entry(steric.is_some())?)?;
+    let scales = steric
+        .map(|(_, values)| crate::CudaBuffer::alloc(Arc::clone(c), values.len()))
+        .transpose()?;
     let a = crate::CudaBuffer::alloc(Arc::clone(c), atoms.len())?;
     let p = crate::CudaBuffer::alloc(Arc::clone(c), pairs.len().max(1))?;
     let w = crate::CudaBuffer::alloc(Arc::clone(c), 1)?;
@@ -752,6 +772,12 @@ fn evaluate_on_device(
     }
     w.copy_from_slice(&[weights])?;
     x.copy_from_slice(coords)?;
+    let correction = if let (Some((repulsion, values)), Some(buffer)) = (steric, scales.as_ref()) {
+        buffer.copy_from_slice(values)?;
+        Some((repulsion.values(), buffer))
+    } else {
+        None
+    };
     stream.synchronize()?;
     let htod_ms = transfer.elapsed().as_secs_f64() * 1000.0;
     let begin = crate::CudaEvent::create(Arc::clone(c))?;
@@ -772,6 +798,7 @@ fn evaluate_on_device(
         num_poses as u32,
         grid.profile(),
         mapping,
+        correction,
     )?;
     if let Err(e) = end.record(&stream).and_then(|()| end.synchronize()) {
         stream.drain();
@@ -1969,6 +1996,8 @@ mod tests {
     #[test]
     #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
     fn live_gpu_grid_mappings_match_fp64_reference() {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        steric::tests::check_device_against_reference();
         let h = FdGridHeaderF32 {
             spacing: 0.5,
             nx: 3,

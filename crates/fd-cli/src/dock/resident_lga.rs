@@ -451,6 +451,7 @@ impl PreparedDock {
             dtoh_ms: device.timing.dtoh_ms,
         };
         Ok(SearchRun {
+            cooperative: None,
             search: McSearchResult {
                 candidates,
                 best_search_pose,

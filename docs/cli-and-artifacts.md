@@ -710,6 +710,43 @@ types remain unverified. The single-device CR-06 cooperative optimizer test
 failed on the RTX 4070 Ti SUPER and reproduced on the same device.
 [2026-12-10 hardware report](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md)
 
+### Experimental CPU cooperative docking
+
+Use `dock --policy-preset steric-cooperative-v1` on one prepared Vina pair.
+The default independent search stays unchanged. For example, from the
+repository root with a previously unused output directory, run
+
+```sh
+p=fixtures/pdb_complexes/3ptb
+ferrumdock dock --backend cpu --scoring vina --optimizer opt00 \
+  --receptor "$p/receptor.fdmol" --ligand "$p/ligand.fdmol" \
+  --box-json "$p/box.json" --seed 42 --out-dir results/3ptb-cooperative \
+  --policy-preset steric-cooperative-v1 --search-evaluation-budget 4096
+```
+
+The preset fixes 16 walkers, random starts and receptor-frame direct RMSD.
+Use `--seed` for one run. Omit `--mc-steps`. The total evaluation cap must be
+at least 37 to leave two exploration evaluations per walker after reserving
+15% (rounded down) for hard promotion. Each slot starts with two thirds of
+its exploration quota rounded down. The local limit still accepts
+`--local-evals`. CUDA, screening, multi-seed, ensemble, multi-pocket,
+restraints, preconditioning, direct refinement and Parquet output are
+unsupported with this preset.
+
+In `manifest.json`, `configuration.search_strategy` and
+`configuration.search_execution` identify the preset. The
+`mc_steps_per_chain` value is the evaluation cap divided by 16 rounded up.
+It sets the controller's aggregate proposal ceiling. Actual per-slot work
+varies with solver cost. The optional `steric_cooperative` object records
+initialization, mutation, fresh restart and both promotion charges. These
+five counts sum to `effort.total_evaluations`. Each evaluation computes
+energy and gradient jointly. The failed-solve count overlaps these charges.
+Fresh restart attempts count toward `mc_proposals_completed`. The receipt
+separates mutation decisions from fresh restarts. Each group records
+accepted or installed poses, rejections and local failures. Installing a
+bank donor costs no evaluations. The hard archive entry count precedes
+final clustering. See the [search contract](search-and-pose-spec.md#steric-cooperative-v1).
+
 ### Steric replica-exchange benchmark
 
 The CPU FP64 `search_policy_bench` example accepts `rebh_r2_noswap`

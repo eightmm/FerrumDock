@@ -1140,6 +1140,10 @@ mod tests {
             (a.breakdown.intermolecular, b.breakdown.intermolecular),
             (a.breakdown.intramolecular, b.breakdown.intramolecular),
             (a.breakdown.box_penalty, b.breakdown.box_penalty),
+            (
+                a.breakdown.constraint_penalty,
+                b.breakdown.constraint_penalty,
+            ),
             (a.breakdown.search_objective, b.breakdown.search_objective),
         ] {
             assert_eq!(bits(x), bits(y));
@@ -1311,6 +1315,86 @@ mod tests {
         assert!(edge > 0.0);
         assert_eq!(edge.to_bits(), held.to_bits());
         assert_eq!(gradient.x, 0.0);
+
+        // The second atom is outside +x: its repulsion is held at the face, while
+        // the box penalty and other unscaled terms must pass through untouched.
+        let target = RestraintTarget::Point(Vec3::new(2.0, 1.0, 1.0));
+        let restraints = RestraintSet::new(vec![restraint(1, target, 0.0, 0.5, 2.0)]);
+        let reference = PreparedGridEvaluator::new(&system, &grid)
+            .unwrap()
+            .with_restraints(&restraints)
+            .unwrap();
+        let steric = PreparedStericGridEvaluator::new(reference, &rep).unwrap();
+        let mut outside = Pose::identity(0);
+        outside.translation = Vec3::new(0.1, 0.3, 0.2);
+        let base = reference.evaluate_pose(&outside).unwrap();
+        let soft = steric.evaluate_repulsion(&outside).unwrap();
+        let held_coord = system.search_box.clamp(base.atom_coords[1]);
+        assert_ne!(held_coord, base.atom_coords[1]);
+        assert!(base.breakdown.box_penalty > 0.0);
+        assert!(base.breakdown.intramolecular != 0.0);
+        assert!(base.breakdown.constraint_penalty > 0.0);
+        let inside_energy = rep.evaluate_point(0, base.atom_coords[0]).unwrap().0;
+        let held_energy = rep.evaluate_point(0, held_coord).unwrap().0;
+        assert!(inside_energy > 0.0 && held_energy > 0.0);
+        assert!((soft.energy - inside_energy - held_energy).abs() < 1e-12);
+        // Atoms accumulate in ligand-site order, so the sum is exact.
+        assert_eq!(
+            soft.energy.to_bits(),
+            (inside_energy + held_energy).to_bits()
+        );
+        assert_eq!(soft.atom_gradients[1].x, 0.0);
+        // The repulsion grid has no box term, so a clamped axis is exactly +0.
+        assert_eq!(soft.atom_gradients[1].x.to_bits(), 0.0_f64.to_bits());
+        assert!(soft.atom_gradients[1].y != 0.0);
+        assert!(soft.param_gradient.iter().any(|&g| g != 0.0));
+        let mut scratch = GridEvalScratch::new();
+        // Lambda 1 runs last to show that reused scratch keeps no soft terms.
+        for lambda in [0.8, 0.6, 0.4, 1.0] {
+            let view = steric
+                .evaluate_pose_with_scratch(&outside, lambda, &mut scratch)
+                .unwrap();
+            if lambda == 1.0 {
+                assert_bit_equal(&base, view);
+                continue;
+            }
+            let factor = lambda - 1.0;
+            let b = view.breakdown;
+            for (actual, expected) in [
+                (b.intramolecular, base.breakdown.intramolecular),
+                (b.box_penalty, base.breakdown.box_penalty),
+                (b.constraint_penalty, base.breakdown.constraint_penalty),
+                (
+                    b.intermolecular,
+                    base.breakdown.intermolecular + factor * soft.energy,
+                ),
+                (
+                    b.search_objective,
+                    base.breakdown.search_objective + factor * soft.energy,
+                ),
+            ] {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "lambda={lambda}");
+            }
+            for (i, &actual) in view.atom_gradients.iter().enumerate() {
+                let expected = base.atom_gradients[i] + soft.atom_gradients[i] * factor;
+                assert_eq!(actual, expected, "lambda={lambda}, atom={i}");
+            }
+            for (i, &actual) in view.param_gradient.iter().enumerate() {
+                let expected = base.param_gradient[i] + soft.param_gradient[i] * factor;
+                assert_eq!(actual.to_bits(), expected.to_bits(), "lambda={lambda}");
+            }
+            assert_eq!(
+                view.atom_gradients[1].x.to_bits(),
+                base.atom_gradients[1].x.to_bits()
+            );
+        }
+        for lambda in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 1.1] {
+            assert!(matches!(
+                steric.evaluate_pose_with_scratch(&outside, lambda, &mut scratch),
+                Err(EvalError::InvalidInput(_))
+            ));
+        }
+
         let other = ReceptorGrid::build(&system, "hash", "policy", 0.4).unwrap();
         assert!(PreparedStericGridEvaluator::new(
             PreparedGridEvaluator::new(&system, &other).unwrap(),
