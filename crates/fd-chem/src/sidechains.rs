@@ -737,7 +737,7 @@ mod joint_tests {
         assert!(single_chi_groups(&short, &declared).is_err());
         assert!(group.verify(&short, &xyz).is_err());
         let mut wide = mol.clone();
-        wide.atoms[og].raw.raw_record.replace_range(17..20, "é");
+        wide.atoms[og].raw.raw_record.replace_range(19..20, "é");
         assert!(single_chi_groups(&wide, &declared).is_err());
 
         // Only role, graph source or mobility changed on the working fixture.

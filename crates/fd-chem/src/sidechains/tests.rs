@@ -430,9 +430,46 @@ fn generate_rejects_malformed_graphs_without_panicking() {
     let mut short = base.clone();
     short.atoms[og].raw.raw_record.truncate(20);
     cases.push(("short record", short));
+    // A two-byte character occupying bytes 19 and 20 straddles the byte-20 slice end.
     let mut wide = base.clone();
-    wide.atoms[og].raw.raw_record.replace_range(17..20, "é");
-    cases.push(("non-ascii record", wide));
+    wide.atoms[og].raw.raw_record.replace_range(19..20, "é");
+    assert!(!wide.atoms[og].raw.raw_record.is_char_boundary(20));
+    cases.push(("utf-8 straddling byte 20", wide));
+    let mut untyped_zn = base.clone();
+    untyped_zn.atoms[zn].xs_type = None;
+    cases.push(("untyped nearby metal", untyped_zn));
+    let mut no_xs = base.clone();
+    no_xs.atoms[og].xs_type = None;
+    cases.push(("heavy atom without XS type", no_xs));
+    let mut xs_h = base.clone();
+    xs_h.atoms[og + 1].xs_type = Some(crate::XsAtomType::CH);
+    cases.push(("hydrogen with an XS type", xs_h));
+    let mut wrong_element = base.clone();
+    wrong_element.atoms[og].element = crate::Element::N;
+    cases.push(("element disagrees with AD type", wrong_element));
+    let mut nan_h = base.clone();
+    nan_h.atoms[og + 1].raw.position_angstrom = Vec3::new(f64::NAN, 0., 0.);
+    cases.push(("non-finite hydrogen", nan_h));
+    let mut duplicate = base.clone();
+    let edge = duplicate.bonds[0];
+    duplicate.bonds.push(crate::Bond {
+        atom_a: edge.atom_b,
+        atom_b: edge.atom_a,
+        ..edge
+    });
+    cases.push(("duplicate undirected edge", duplicate));
+    let mut self_edge = base.clone();
+    self_edge.bonds[0].atom_b = self_edge.bonds[0].atom_a;
+    cases.push(("self edge", self_edge));
+    let mut unknown_source = base.clone();
+    unknown_source.provenance.bond_source = crate::BondSource::Unknown;
+    cases.push(("unknown connectivity", unknown_source));
+    let mut unknown_h = base.clone();
+    unknown_h.provenance.hydrogen_policy = crate::HydrogenPolicy::Unknown;
+    cases.push(("unknown hydrogen policy", unknown_h));
+    let mut flexible = base.clone();
+    flexible.bonds[0].rotatable = true;
+    cases.push(("flexible receptor", flexible));
     let mut nan_metal = base.clone();
     nan_metal.atoms[zn].raw.position_angstrom = Vec3::new(f64::NAN, 0., 0.);
     cases.push(("non-finite metal", nan_metal));
@@ -444,4 +481,23 @@ fn generate_rejects_malformed_graphs_without_panicking() {
         let outcome = run(mol).unwrap_or_else(|_| panic!("{name}: generate panicked"));
         assert!(outcome.is_err(), "{name}: accepted");
     }
+}
+
+/// A side chain whose squared distance overflows is far away, not absent.
+#[test]
+fn very_large_finite_distance_is_outside_not_an_empty_side_chain() {
+    let mol = mini(MINI, "");
+    let region = SearchBox::new(Vec3::new(3., 0., 1.), box_size()).unwrap();
+    let metals = residues::metals(&mol);
+    let mut xyz: Vec<_> = mol.atoms.iter().map(|a| a.raw.position_angstrom).collect();
+    for serial in [106u32, 107] {
+        xyz[mol.serial_to_index[&serial]] = Vec3::new(1e200, 0., 0.);
+    }
+    let (_, skipped) = residues::eligible(&mol, &xyz, &region, &metals);
+    let reason = skipped
+        .iter()
+        .find(|(id, _)| id.ends_with("/SER"))
+        .map(|(_, r)| r.as_str())
+        .expect("the displaced serine is skipped");
+    assert_eq!(reason, "outside-6-angstrom");
 }
