@@ -62,10 +62,15 @@ as recorded in kernels/rust-ptx/manifest.json.
 The isolated device lockfile also pins bytemuck 1.25.2 (Zlib OR Apache-2.0 OR MIT).
 https://github.com/NVIDIA/cuda-rust/tree/32b93c104dc6e6445a9884f8e16f4862f2da951f
 
-TODO (FD-013). Review and reproduce applicable upstream copyright and notice
-texts from the exact pinned NVIDIA checkout for the bundled PTX, including
-cuda-oxide notices where they apply. The pinned checkout was absent at notice
-assembly. Verify the isolated device dependency notices as part of that review.
+Both Linux archives carry a verbatim copy of the root LICENSE of that revision
+as licenses/cuda-rust/LICENSE (SHA-256
+dc94465a4d540f776490e4b7a73d717d09fffbb1d5a7a6eaab47a0ca6f6624ab).
+https://github.com/NVIDIA/cuda-rust/blob/32b93c104dc6e6445a9884f8e16f4862f2da951f/LICENSE
+
+TODO (FD-013). Review which further copyright and notice texts from the pinned
+cuda-rust checkout, including cuda-oxide and the crates used for the bundled
+PTX, apply and reproduce them. Review the licenses and notices of the isolated
+device lockfile dependencies and reproduce the applicable texts.
 
 Scoring and fixture provenance
 ------------------------------

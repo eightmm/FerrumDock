@@ -24,7 +24,8 @@ def prepare(archive, root):
         if len(names) != len(entries) or any(not member.isfile() for member in entries):
             raise ValueError("archive must contain unique regular-file members")
         required = {"ferrumdock", "provenance.json", "SHA256SUMS", "LICENSE",
-                    "THIRD_PARTY_NOTICES", "third-party-licenses.json"}
+                    "THIRD_PARTY_NOTICES", "third-party-licenses.json",
+                    "licenses/cuda-rust/LICENSE"}
         if required - names:
             raise ValueError(f"missing archive members: {', '.join(sorted(required - names))}")
         checksums = src.extractfile("SHA256SUMS").read().decode("ascii").splitlines()

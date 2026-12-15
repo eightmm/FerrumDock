@@ -25,9 +25,17 @@ pins `bytemuck` 1.25.2 (Zlib OR Apache-2.0 OR MIT). The PTX SHA-256 is
 `2587d7c3f22f189c84c8559f5d1d0efc91e95aff760744126e35bb08f13528b2`, matching
 `kernels/rust-ptx/manifest.json`.
 
-Open (FD-013): the upstream copyright and notice texts from the pinned NVIDIA
-checkout and the device-lockfile licenses are not yet reproduced; the checkout
-was unavailable in this audit.
+Updated 2026-12-15: both Linux archives carry a verbatim copy of the
+[root LICENSE of that revision](https://github.com/NVIDIA/cuda-rust/blob/32b93c104dc6e6445a9884f8e16f4862f2da951f/LICENSE)
+as `licenses/cuda-rust/LICENSE`, from the repository file
+[tools/release/licenses/cuda-rust/LICENSE](../tools/release/licenses/cuda-rust/LICENSE).
+Its SHA-256 is
+`dc94465a4d540f776490e4b7a73d717d09fffbb1d5a7a6eaab47a0ca6f6624ab`.
+
+Open (FD-013): review which further copyright and notice texts from the pinned
+cuda-rust checkout, including cuda-oxide and the crates used for the bundled
+PTX, apply, and the licenses and notices of the isolated device lockfile
+dependencies, and reproduce the applicable texts.
 
 ## Richardson Lab Top8000 rotamer data
 
