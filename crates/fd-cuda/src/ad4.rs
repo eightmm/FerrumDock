@@ -14,7 +14,7 @@ pub struct DirectEvaluation {
     pub gradients: Vec<Vec3>,
 }
 
-fn pack_site(s: &Ad4Site, position: [f32; 3]) -> Result<abi::Site, CudaError> {
+fn pack_site<T>(s: &Ad4Site, position: [T; 3]) -> Result<abi::Site<T>, CudaError> {
     let p = s.atom_type.parameters();
     let q = s.charge as f32;
     if !q.is_finite() {
@@ -176,13 +176,16 @@ pub fn build_analytic_grid(
             .filter(|&c| c <= fd_scoring::ReceptorGrid::MAX_VALUES)
             .ok_or(CudaError::InvalidInput("AD4 grid exceeds value limit"))?;
     }
+    let origin = search_box.min_corner();
     let rec = receptor
         .iter()
         .map(|s| {
-            pack_site(
-                s,
-                crate::atom_rows::local_position(s.position, search_box.min_corner())?,
-            )
+            let local = s.position - origin;
+            let xyz = [local.x, local.y, local.z];
+            if !xyz.iter().all(|v| v.is_finite()) {
+                return Err(CudaError::InvalidInput("nonfinite AD4 grid coordinate"));
+            }
+            pack_site(s, xyz)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let probes = types
@@ -194,7 +197,7 @@ pub fn build_analytic_grid(
                     position: Vec3::ZERO,
                     charge: 0.,
                 },
-                [0.; 3],
+                [0.0_f32; 3],
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -206,8 +209,15 @@ pub fn build_analytic_grid(
     };
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     {
-        let values = crate::driver::build_ad4_grid(session, &rec, &probes, cfg, count as u32)?;
-        let origin = search_box.min_corner();
+        let build_cfg = abi::BuildGridParams {
+            pair: cfg.pair,
+            nodes,
+            types: cfg.types,
+            spacing,
+            cutoff: profile.cutoff_angstrom(),
+        };
+        let values =
+            crate::driver::build_ad4_grid(session, &rec, &probes, build_cfg, count as u32)?;
         let extent = nodes.map(|n| f64::from(n - 1) * spacing);
         let max = origin + Vec3::new(extent[0], extent[1], extent[2]);
         Ok(Grid {

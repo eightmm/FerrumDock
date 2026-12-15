@@ -1425,6 +1425,7 @@ fn score_complex_ad4(
     }
     if let Some((value_count, box_penalty)) = cuda_grid {
         println!("grid_source = native-analytic");
+        println!("grid_geometry_precision = fp64");
         println!("grid_spacing_angstrom = {spacing}");
         println!("grid_value_count = {value_count}");
         println!("box_penalty_kcal_mol = {box_penalty:.12}");

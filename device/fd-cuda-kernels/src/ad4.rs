@@ -27,6 +27,19 @@ fn accumulate_pair<const INTER: bool, const GRAD: bool>(
     if r >= params.cutoff {
         return;
     }
+    accumulate_radial::<INTER, GRAD, f32>(a, b, params, owns, row, r, [dx, dy, dz]);
+}
+
+#[inline(always)]
+fn accumulate_radial<const INTER: bool, const GRAD: bool, T>(
+    a: Site,
+    b: Site<T>,
+    params: Params,
+    owns: bool,
+    row: &mut AtomResult,
+    r: f32,
+    [dx, dy, dz]: [f32; 3],
+) {
     let (min, depth) = if a.donor != 0 {
         (b.acceptor_min, b.acceptor_depth)
     } else if b.donor != 0 {
@@ -158,9 +171,9 @@ pub unsafe fn fd_ad4_direct_atoms_f32(
 /// thread writes each channel sample, with x varying fastest within a map.
 #[kernel]
 pub unsafe fn fd_ad4_analytic_grid_f32(
-    receptor: *const Site,
+    receptor: *const Site<f64>,
     probes: *const Site,
-    config: *const super::ad4_abi::GridParams,
+    config: *const super::ad4_abi::BuildGridParams,
     values: *mut f32,
     count: u32,
 ) {
@@ -173,16 +186,29 @@ pub unsafe fn fd_ad4_analytic_grid_f32(
     let channel = index / (nx * ny * nz);
     let neutral_type = if channel < cfg.types { channel } else { 0 };
     let mut a = unsafe { *probes.add(neutral_type as usize) };
-    a.position = [
-        (index % nx) as f32 * cfg.spacing,
-        ((index / nx) % ny) as f32 * cfg.spacing,
-        ((index / nx / ny) % nz) as f32 * cfg.spacing,
+    let node = [
+        (index % nx) as f64 * cfg.spacing,
+        ((index / nx) % ny) as f64 * cfg.spacing,
+        ((index / nx / ny) % nz) as f64 * cfg.spacing,
     ];
     let mut sum = 0.;
     let mut j = 0;
     let w = cfg.pair.weights;
     while j < cfg.pair.receptor_count {
         let b = unsafe { *receptor.add(j as usize) };
+        let dx = node[0] - b.position[0];
+        let dy = node[1] - b.position[1];
+        let dz = node[2] - b.position[2];
+        let distance = float::sqrt_rn_f64(dx * dx + dy * dy + dz * dz);
+        if !distance.is_finite() || distance == 0.0 {
+            sum = f32::NAN;
+            break;
+        }
+        if distance >= cfg.cutoff {
+            j += 1;
+            continue;
+        }
+        let r = distance as f32;
         let mut row = AtomResult {
             inter: [0.; 4],
             intra: [0.; 4],
@@ -190,11 +216,7 @@ pub unsafe fn fd_ad4_analytic_grid_f32(
             status: 0,
         };
         a.charge = if channel == cfg.types { 1. } else { 0. };
-        accumulate_pair::<true, false>(a, b, cfg.pair, true, &mut row);
-        if row.status != 0 {
-            sum = f32::NAN;
-            break;
-        }
+        accumulate_radial::<true, false, f64>(a, b, cfg.pair, true, &mut row, r, [0.; 3]);
         if channel < cfg.types {
             sum += w[0] * row.inter[0] + w[1] * row.inter[1] + w[3] * row.inter[3];
         } else if channel == cfg.types {
@@ -203,7 +225,7 @@ pub unsafe fn fd_ad4_analytic_grid_f32(
             let neutral = row.inter[3];
             row.inter[3] = 0.;
             a.charge = 1.;
-            accumulate_pair::<true, false>(a, b, cfg.pair, true, &mut row);
+            accumulate_radial::<true, false, f64>(a, b, cfg.pair, true, &mut row, r, [0.; 3]);
             sum += w[3] * (row.inter[3] - neutral);
         }
         j += 1;

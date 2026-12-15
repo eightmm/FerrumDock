@@ -87,6 +87,7 @@ fn live_ad4_cuda_grid_score_matches_cpu_fp64() {
             "pose = identity",
             "evaluation_mode = grid",
             "grid_source = native-analytic",
+            "grid_geometry_precision = fp64",
             "grid_spacing_angstrom = 0.375",
             "energy_only_evaluations = 1",
             "joint_evaluations = 0",

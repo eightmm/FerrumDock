@@ -2068,6 +2068,8 @@ mod linux {
         LgaValueReceiptF32,
         crate::direct::FdDirectConfig,
         crate::ad4::abi::Site,
+        crate::ad4::abi::Site<f64>,
+        crate::ad4::abi::BuildGridParams,
         crate::ad4::abi::Params,
         crate::ad4::abi::GridParams,
         crate::ad4::abi::GridAtom,
@@ -2129,9 +2131,9 @@ mod linux {
 
     pub(crate) fn build_ad4_grid(
         session: &crate::CudaSession,
-        receptor: &[crate::ad4::abi::Site],
+        receptor: &[crate::ad4::abi::Site<f64>],
         probes: &[crate::ad4::abi::Site],
-        cfg: crate::ad4::abi::GridParams,
+        cfg: crate::ad4::abi::BuildGridParams,
         count: u32,
     ) -> Result<Vec<f32>, CudaError> {
         let ctx = &session.context;

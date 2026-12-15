@@ -179,7 +179,7 @@ const TABLE: &[Row] = &[
         scope: Full,
     },
     Row {
-        evidence: Unmeasured,
+        evidence: SingleGpuMeasured,
         status: Experimental,
         operations: &[Score],
         mode: Grid,

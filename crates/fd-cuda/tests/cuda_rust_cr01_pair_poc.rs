@@ -285,6 +285,7 @@ fn rust_ptx_fp64_is_limited_to_grid_build_population_policy_and_cold_angles() {
                 || entry.starts_with("fd_population_lga_prepare_generation_f32(")
                 || entry.starts_with("fd_population_lga_replay_accepted_f32(")
                 || entry.starts_with("fd_population_lga_update_opt00(")
+                || entry.starts_with("fd_ad4_analytic_grid_f32(")
                 || entry.starts_with("fd_vina_build_grid_f32(")
                 || entry.starts_with("fd_vina_build_grid_checked_f32(");
         } else if line.starts_with(".func ") {

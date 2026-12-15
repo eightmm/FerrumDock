@@ -2,12 +2,14 @@
 """Capture pinned AD4 grid score evidence from a Slurm job step."""
 
 import argparse
+import csv
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
 
@@ -47,6 +49,10 @@ def environment(binary, output):
             "manifest_sha256": sha256(PTX_MANIFEST),
             "ptx_isa_version": manifest["ptx_version"],
             "ptx_target": manifest["target"],
+            "source_sha256": manifest["source_sha256"],
+            "kernel_compiler_revision": manifest["cuda_rust_commit"],
+            "kernel_rustc_version": manifest["rustc_version"],
+            "kernel_rustup_toolchain": manifest["rustup_toolchain"],
         },
         "rustc": command("rustc", "+1.100.1", "-Vv"),
         "cargo": command("cargo", "+1.100.1", "-V"),
@@ -72,7 +78,7 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
 
 
-def timed_score(binary, fixture, backend):
+def score_args(binary, fixture, backend):
     box = fixture / "box.json"
     receptor = fixture / "receptor.fdmol"
     ligand = fixture / "ligand.fdmol"
@@ -87,6 +93,14 @@ def timed_score(binary, fixture, backend):
     if backend == "cuda":
         args += ["--device-ordinal", "0"]
 
+    return args
+
+
+def timed_score(binary, fixture, backend):
+    args = score_args(binary, fixture, backend)
+    box = fixture / "box.json"
+    receptor = fixture / "receptor.fdmol"
+    ligand = fixture / "ligand.fdmol"
     start = time.perf_counter_ns()
     process = subprocess.run(args, capture_output=True, text=True, check=False)
     wall_ns = time.perf_counter_ns() - start
@@ -176,14 +190,111 @@ def score(binary, output):
     return int(any(not result.get("within_tolerance") for result in comparisons.values()))
 
 
+SYSTEM_REPORTS = (
+    "cuda_gpu_kern_sum",
+    "cuda_gpu_mem_time_sum",
+    "cuda_gpu_mem_size_sum",
+)
+COMPUTE_SECTIONS = {
+    "LaunchStats": "Launch Statistics",
+    "Occupancy": "Occupancy",
+    "MemoryWorkloadAnalysis": "Memory Workload Analysis",
+}
+KERNEL_PREFIXES = ("fd_ad4_analytic_grid", "fd_ad4_grid_pose")
+
+
+def profile(binary, output):
+    folder = output.parent / "profiles"
+    folder.mkdir()
+    args = score_args(binary, FIXTURES / "3ptb", "cuda")
+
+    def invoke(command_args, stem, csv_output=False):
+        # Keep full diagnostics and unprocessed profiler output in the ignored job directory.
+        process = subprocess.run(command_args, capture_output=True, text=True, check=False)
+        suffix = "csv" if csv_output else "log"
+        (folder / f"{stem}.{suffix}").write_text(process.stdout)
+        (folder / f"{stem}.stderr.log").write_text(process.stderr)
+        if re.search(r"ERR_NVGPUCTRPERM|permission denied|insufficient permissions",
+                     process.stdout + process.stderr, re.IGNORECASE):
+            raise ValueError(f"{stem}: permission denied (exit {process.returncode})")
+        if process.returncode:
+            raise ValueError(f"{stem}: tool exited {process.returncode}")
+        return process.stdout
+
+    statuses = {}
+    for name in ("nsys", "ncu"):
+        tool = shutil.which(name)
+        if tool is None:
+            statuses[name] = {"status": "unavailable", "reason": "tool absent from PATH"}
+            continue
+        record = statuses[name] = {}
+        try:
+            record["version"] = invoke([tool, "--version"], f"{name}-version").strip()
+            if name == "nsys":
+                base = folder / "nsys-3ptb"
+                invoke([
+                    tool, "profile", "--trace=cuda", "--sample=none", "--cpuctxsw=none",
+                    "--output", str(base), *args,
+                ], "nsys-capture")
+                report = base.with_suffix(".nsys-rep")
+                for metric in SYSTEM_REPORTS:
+                    exported = invoke([
+                        tool, "stats", "--report", metric, "--format", "csv",
+                        "--output", "-", str(report),
+                    ], metric, csv_output=True)
+                    if metric == "cuda_gpu_kern_sum":
+                        if any(prefix not in exported for prefix in KERNEL_PREFIXES):
+                            raise ValueError(f"{metric}: expected AD4 kernels absent")
+                    elif "CUDA memcpy" not in exported:
+                        raise ValueError(f"{metric}: CUDA transfer rows absent")
+            else:
+                base = folder / "ncu-3ptb"
+                sections = [option for section in COMPUTE_SECTIONS for option in ("--section", section)]
+                invoke([
+                    tool, "--kernel-name", r"regex:fd_ad4_(analytic_grid|grid_pose).*",
+                    *sections, "--export", str(base), *args,
+                ], "ncu-capture")
+                report = base.with_suffix(".ncu-rep")
+                exported = invoke([
+                    tool, "--import", str(report), "--page", "details", "--csv",
+                ], "ncu-sections", csv_output=True)
+                lines = exported.splitlines()
+                header = next((i for i, line in enumerate(lines) if '"Section Name"' in line), len(lines))
+                rows = list(csv.DictReader(lines[header:]))
+                for prefix in KERNEL_PREFIXES:
+                    available = {
+                        row.get("Section Name", "").split(" (")[0]
+                        for row in rows
+                        if prefix in row.get("Kernel Name", "")
+                        and row.get("Metric Value") not in (None, "", "N/A", "n/a")
+                    }
+                    if not set(COMPUTE_SECTIONS.values()) <= available:
+                        raise ValueError(f"ncu-sections: incomplete metrics for {prefix}")
+            record["status"] = "collected"
+        except (OSError, ValueError) as error:
+            record["status"] = "failed"
+            record["reason"] = str(error).replace(str(folder) + "/", "")
+    write_json(output, {
+        "fixture": "3ptb",
+        "argv": ["ferrumdock", *args[1:]],
+        "cpu_affinity": sorted(os.sched_getaffinity(0)),
+        "profilers": statuses,
+    })
+    for name, status in statuses.items():
+        print(f"profile-{name}\t{status['status']}\t")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("environment", "score"))
+    parser.add_argument("stage", choices=("environment", "score", "profile"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.stage == "environment":
         environment(args.binary.resolve(), args.output)
+        return 0
+    if args.stage == "profile":
+        profile(args.binary.resolve(), args.output)
         return 0
     return score(args.binary.resolve(), args.output)
 

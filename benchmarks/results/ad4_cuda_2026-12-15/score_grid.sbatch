@@ -90,6 +90,13 @@ run cuda-dock "${cargo_test[@]}" -p fd-cli --test ad4_dock_cli "${ignored[@]}"
 run cuda-grid-score "${cargo_test[@]}" -p fd-cli --test ad4_cuda_score "${ignored[@]}"
 run score-complex python3 "$protocol/score_grid.py" score "$binary" "$evidence/score-complex.json"
 
+profile_rc=0
+python3 "$protocol/score_grid.py" profile "$binary" "$evidence/profiling.json" \
+    >>"$evidence/status.tsv" 2>"$evidence/profiling.log" || profile_rc=$?
+if (( profile_rc != 0 )); then
+    printf 'profiling\tfailed\t%s\n' "$profile_rc" >>"$evidence/status.tsv"
+fi
+
 cat "$evidence/status.tsv"
 exit "$failed"
 RUN
