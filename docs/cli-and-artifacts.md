@@ -855,6 +855,41 @@ ligand internal contribution, internal reference, box/constraint penalties,
 conformational correction and reported score. Ranking direction and units travel
 with each score.
 
+### Build receipt
+
+A run manifest (`fd-dock-run-v1`) has a `build` object, `fd-build-receipt-v1`,
+that identifies the host binary. It does not enter `config_sha256`, `run_id` or
+the native preparation cache key. Unknown values are `null`.
+[Receipt writer](../crates/fd-cli/src/manifest/build_receipt.rs),
+[build script](../crates/fd-cli/build.rs)
+
+| Field | Meaning |
+| --- | --- |
+| `executable_sha256` | SHA-256 of the file behind `/proc/self/exe`. This is the authoritative binary identity. |
+| `build_id` | SHA-256 over the source, compiler, target, profile and numeric-flag fields below. It excludes `source_revision`, `source_dirty` and `executable_sha256`. |
+| `source_sha256` | Workspace `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, the six crates' manifests, sources, data and build scripts, the two device ABI modules compiled into the host (`ad4_abi.rs` and `neighbor_abi.rs` in `device/fd-cuda-kernels/src`), and the bundled PTX. No other device source is covered. |
+| `source_revision`, `source_dirty` | Labels the packager supplies through `FD_BUILD_REVISION` and `FD_PACKAGE_DIRTY`. The build checks their form, not their truth, and runs no Git command. |
+| `rustc_vv_sha256` | SHA-256 of the complete `rustc -vV` output. It separates compilers that share a release string. |
+| `rustc_release`, `rustc_commit_hash`, `llvm_version` | Fields copied from that output. The commit hash is `null` when rustc reports none or `unknown`. |
+| `target`, `profile` | Cargo's `TARGET` and `PROFILE` for `fd-cli`. `PROFILE` is `debug` for dev and test builds and `release` for release builds and custom profiles that inherit it. |
+| `numeric_flags_sha256` | SHA-256 of the effective `fd-cli` optimization level, its target features and Cargo's rustc flags without path remapping. |
+
+`numeric_flags_sha256` covers only what Cargo reports to the `fd-cli` build
+script. It includes an optimization-level override on `fd-cli` itself. It does
+not cover LTO, codegen units, overflow checks, debug assertions or the profile
+overrides of other crates, such as `package.fd-scoring.opt-level`.
+`source_sha256` binds the text of the workspace `Cargo.toml`, not which profile
+applied. Dev and test builds of one source can therefore share a `build_id`
+although the test profile optimizes the numerical crates. Profile settings
+supplied through Cargo configuration, `--config` or `CARGO_PROFILE_*` variables
+can also leave it unchanged. Equal build IDs do not prove equal binaries.
+Compare `executable_sha256` for that.
+
+`executable_sha256` is `null` when `/proc/self/exe` cannot be read. It names this
+binary only when Linux executes the file directly. Started through an explicit
+loader, such as `ld-linux-x86-64.so.2 ferrumdock`, the field holds the loader's
+digest.
+
 ### Ferrum refinement artifacts
 
 Historical. Ferrum refinement and direct CUDA S0 docking artifacts are no

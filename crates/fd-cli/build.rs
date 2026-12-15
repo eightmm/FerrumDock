@@ -1,4 +1,5 @@
-//! Stable source fingerprint for native preparation cache identity.
+//! Stable source fingerprint for native preparation cache identity and the
+//! dock manifest build receipt.
 //!
 //! No git command, timestamp, absolute source path or new dependency is needed.
 //! Cargo watches the actual input files and source directories, so dirty-tree
@@ -91,6 +92,74 @@ fn collect(path: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
+/// Checks package-supplied source identity for the manifest build receipt.
+/// Unset stays unknown; a supplied value must be a full lowercase Git object ID
+/// and `true`/`false`, and a dirty flag needs a revision. Errors omit the value.
+pub(crate) fn check_source_identity(
+    revision: Option<&str>,
+    dirty: Option<&str>,
+) -> Result<(), &'static str> {
+    if let Some(revision) = revision {
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(hex) {
+            return Err("FD_BUILD_REVISION must be 40 or 64 lowercase hex characters");
+        }
+    }
+    match dirty {
+        None => Ok(()),
+        Some("true" | "false") if revision.is_some() => Ok(()),
+        Some("true" | "false") => Err("FD_PACKAGE_DIRTY requires FD_BUILD_REVISION"),
+        Some(_) => Err("FD_PACKAGE_DIRTY must be true or false"),
+    }
+}
+
+/// Receipt entries for the compiler that built the binary, from its `rustc -vV`
+/// text. The digest covers that text verbatim, so compilers sharing a release
+/// string stay distinct. Fields rustc omits or calls `unknown` are empty.
+pub(crate) fn compiler_receipt(verbose: &str) -> [(&'static str, String); 4] {
+    let field = |key: &str| {
+        let value = verbose.lines().find_map(|line| line.strip_prefix(key));
+        value
+            .filter(|value| *value != "unknown")
+            .unwrap_or_default()
+            .to_owned()
+    };
+    [
+        ("RUSTC_RELEASE", field("release: ")),
+        ("RUSTC_COMMIT_HASH", field("commit-hash: ")),
+        ("RUSTC_VV_SHA256", sha256::sha256_hex(verbose.as_bytes())),
+        ("LLVM", field("LLVM version: ")),
+    ]
+}
+
+/// Receipt build ID. Revision and dirty are packager labels, so they are left
+/// out: the ID binds the recorded content and settings only.
+pub(crate) fn receipt_build_id(receipt: &[(&str, String)]) -> String {
+    let mut identity = String::from("fd-build-receipt-v1\n");
+    for (name, value) in receipt {
+        if !matches!(*name, "SOURCE_REVISION" | "SOURCE_DIRTY") {
+            identity.push_str(&format!("{name}={value}\n"));
+        }
+    }
+    sha256::sha256_hex(identity.as_bytes())
+}
+
+fn supplied(name: &str) -> Option<String> {
+    println!("cargo:rerun-if-env-changed={name}");
+    match env::var(name) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => panic!("{name} is not valid Unicode"),
+    }
+}
+
+/// Device-crate files that `fd-cuda` compiles into the host binary by `#[path]`.
+/// The receipt covers them; the preparation ID does not.
+const HOST_ABI_MODULES: [&str; 2] = [
+    "device/fd-cuda-kernels/src/ad4_abi.rs",
+    "device/fd-cuda-kernels/src/neighbor_abi.rs",
+];
+
 fn main() {
     let here = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let root = here.join("../..").canonicalize().expect("workspace root");
@@ -117,13 +186,22 @@ fn main() {
         }
     }
     files.sort();
-    let mut material = String::from("fd-native-prep-build-v1\n");
-    for file in files {
+    let digest_line = |file: &Path| {
         let relative = file.strip_prefix(&root).expect("workspace-relative input");
-        let bytes = fs::read(&file).expect("read preparation fingerprint input");
-        let digest = sha256::sha256_hex(&bytes);
-        material.push_str(&format!("{}:{}\n", relative.display(), digest));
+        let bytes = fs::read(file).expect("read preparation fingerprint input");
+        format!("{}:{}\n", relative.display(), sha256::sha256_hex(&bytes))
+    };
+    let mut sources: String = files.iter().map(|file| digest_line(file)).collect();
+    let mut material = format!("fd-native-prep-build-v1\n{sources}");
+    let mut modules = Vec::new();
+    for name in HOST_ABI_MODULES {
+        collect(&root.join(name), &mut modules);
     }
+    sources.extend(modules.iter().map(|file| digest_line(file)));
+    // The receipt also covers the embedded PTX; the preparation ID does not.
+    let ptx = root.join("kernels/rust-ptx/fd_cuda_kernels.ptx");
+    println!("cargo:rerun-if-changed={}", ptx.display());
+    sources.push_str(&digest_line(&ptx));
     // Cargo automatically reruns the script for changes in its target/profile
     // settings. Include them so different numerical builds are not mixed.
     for name in ["TARGET", "PROFILE", "OPT_LEVEL", "CARGO_CFG_TARGET_FEATURE"] {
@@ -143,9 +221,46 @@ fn main() {
         .output()
         .expect("query rustc version");
     assert!(compiler.status.success(), "cannot identify rustc");
-    material.push_str(&String::from_utf8(compiler.stdout).expect("rustc version text"));
+    let compiler = String::from_utf8(compiler.stdout).expect("rustc version text");
+    material.push_str(&compiler);
     println!(
         "cargo:rustc-env=FD_NATIVE_PREP_BUILD_ID={}",
         sha256::sha256_hex(material.as_bytes())
+    );
+
+    // Manifest build receipt. Empty means unknown; no Git is consulted.
+    let revision = supplied("FD_BUILD_REVISION");
+    let dirty = supplied("FD_PACKAGE_DIRTY");
+    if let Err(error) = check_source_identity(revision.as_deref(), dirty.as_deref()) {
+        panic!("{error}");
+    }
+    let cargo = |name: &str| env::var(name).unwrap_or_else(|_| panic!("Cargo sets {name}"));
+    // Only what Cargo tells this package's build script: not LTO, codegen-units or
+    // another crate's profile override.
+    let numeric_flags = format!(
+        "opt_level={}\ntarget_feature={}\nrustflags={flags}",
+        cargo("OPT_LEVEL"),
+        env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default(),
+    );
+    let mut receipt = vec![
+        ("SOURCE_SHA256", sha256::sha256_hex(sources.as_bytes())),
+        ("SOURCE_REVISION", revision.unwrap_or_default()),
+        ("SOURCE_DIRTY", dirty.unwrap_or_default()),
+        ("TARGET", cargo("TARGET")),
+        ("PROFILE", cargo("PROFILE")),
+        (
+            "NUMERIC_FLAGS_SHA256",
+            sha256::sha256_hex(numeric_flags.as_bytes()),
+        ),
+    ];
+    let compiler = compiler_receipt(&compiler);
+    assert!(!compiler[0].1.is_empty(), "rustc release");
+    receipt.extend(compiler);
+    for (name, value) in &receipt {
+        println!("cargo:rustc-env=FD_RECEIPT_{name}={value}");
+    }
+    println!(
+        "cargo:rustc-env=FD_RECEIPT_BUILD_ID={}",
+        receipt_build_id(&receipt)
     );
 }
