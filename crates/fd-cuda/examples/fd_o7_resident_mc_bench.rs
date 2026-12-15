@@ -263,7 +263,7 @@ struct Metrics {
     score_rows: Vec<ChainRow>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone)]
 struct ChainRow {
     seed: u64,
     chain: usize,
@@ -274,6 +274,59 @@ struct ChainRow {
     accepted: u32,
     rejected: u32,
     budget_exhausted: u32,
+    initialized: u32,
+    rejected_local: u32,
+    truncated_local: u32,
+    remaining_evals: u32,
+    translation: [u32; 3],
+    orientation: [u32; 4],
+    torsions: Vec<u32>,
+}
+
+/// Names the first seed/chain whose actual work counters or best-pose bits
+/// differ (scores compared by bit pattern), or `None` when all rows match.
+fn first_row_difference(a: &[ChainRow], b: &[ChainRow]) -> Option<String> {
+    if a.len() != b.len() {
+        return Some(format!("chain_count {} vs {}", a.len(), b.len()));
+    }
+    for (x, y) in a.iter().zip(b) {
+        let fields = [
+            ("identity", (x.seed, x.chain) != (y.seed, y.chain)),
+            (
+                "best_score",
+                x.best_score.to_bits() != y.best_score.to_bits(),
+            ),
+            (
+                "best_origin_proposal",
+                x.best_origin_proposal != y.best_origin_proposal,
+            ),
+            ("evaluations", x.evaluations != y.evaluations),
+            ("proposals", x.proposals != y.proposals),
+            ("accepted", x.accepted != y.accepted),
+            ("rejected", x.rejected != y.rejected),
+            ("budget_exhausted", x.budget_exhausted != y.budget_exhausted),
+            ("initialized", x.initialized != y.initialized),
+            ("rejected_local", x.rejected_local != y.rejected_local),
+            ("truncated_local", x.truncated_local != y.truncated_local),
+            ("remaining_evals", x.remaining_evals != y.remaining_evals),
+            ("translation", x.translation != y.translation),
+            ("orientation", x.orientation != y.orientation),
+            ("torsions", x.torsions != y.torsions),
+        ];
+        let differing: Vec<&str> = fields
+            .iter()
+            .filter_map(|(name, differs)| differs.then_some(*name))
+            .collect();
+        if !differing.is_empty() {
+            return Some(format!(
+                "seed={} chain={} fields={}",
+                x.seed,
+                x.chain,
+                differing.join(",")
+            ));
+        }
+    }
+    None
 }
 
 fn mix(hash: &mut u64, value: u64) {
@@ -343,6 +396,18 @@ fn run(
             accepted: state.proposals_accepted_mc,
             rejected: state.proposals_rejected_mc,
             budget_exhausted: state.budget_exhausted,
+            initialized: state.initialized,
+            rejected_local: state.proposals_rejected_local,
+            truncated_local: state.proposals_truncated_local,
+            remaining_evals: state.remaining_evals,
+            translation: chain.best_pose.translation.map(f32::to_bits),
+            orientation: chain.best_pose.orientation.map(f32::to_bits),
+            torsions: chain
+                .best_pose
+                .torsions
+                .iter()
+                .map(|v| v.to_bits())
+                .collect(),
         });
         mix(&mut metrics.digest, seed);
         mix(&mut metrics.digest, specs[idx].logical_chain_id as u64);
@@ -384,7 +449,7 @@ fn report(label: &str, rep: usize, tasks: usize, m: &Metrics) {
         m.digest,
     );
     for row in &m.score_rows {
-        println!("  seed={} chain={} best_score={:.7} best_origin_proposal={} evaluations={} proposals={} accepted={} rejected={} budget_exhausted={}", row.seed, row.chain, row.best_score, row.best_origin_proposal, row.evaluations, row.proposals, row.accepted, row.rejected, row.budget_exhausted);
+        println!("  seed={} chain={} best_score={:.7} best_origin_proposal={} evaluations={} proposals={} accepted={} rejected={} budget_exhausted={} initialized={} rejected_local={} truncated_local={} remaining_evals={}", row.seed, row.chain, row.best_score, row.best_origin_proposal, row.evaluations, row.proposals, row.accepted, row.rejected, row.budget_exhausted, row.initialized, row.rejected_local, row.truncated_local, row.remaining_evals);
     }
 }
 
@@ -440,15 +505,107 @@ fn main() -> Result<(), String> {
     let override_value = env::var_os("FD_CUDA_MC_WARPS_PER_BLOCK");
     println!("fixture=fixtures/pdb_complexes/1hsg receptor_input_sha256={} ligand_input_sha256={} scoring=vina spacing_angstrom={SPACING} tasks_packed={PACKED_TASKS} fixed_effort=true requested_mc_warps={}", fx.receptor_sha256, fx.ligand_sha256, override_value.as_deref().and_then(|value| value.to_str()).unwrap_or("default"));
     let _warmup = run(&grid, &desc, &fx, &[SEED_BASE])?;
+    let mut first: Option<(Vec<ChainRow>, Vec<ChainRow>)> = None;
     for rep in 1..=reps {
         let one = run(&grid, &desc, &fx, &[SEED_BASE])?;
         report("single", rep, 1, &one);
         let seeds: Vec<u64> = (SEED_BASE..SEED_BASE + PACKED_TASKS as u64).collect();
         let packed = run(&grid, &desc, &fx, &seeds)?;
         report("packed", rep, PACKED_TASKS, &packed);
-        if packed.score_rows[..TASK_CHAINS] != one.score_rows[..] {
-            println!("warning=packed_seed_42_outputs_differ_from_single_run rep={rep}");
+        if let Some(diff) = first_row_difference(&packed.score_rows[..TASK_CHAINS], &one.score_rows)
+        {
+            println!("warning=packed_seed_42_outputs_differ_from_single_run rep={rep} first_difference={diff}");
+        }
+        match &first {
+            None => first = Some((one.score_rows, packed.score_rows)),
+            Some((first_one, first_packed)) => {
+                for (label, first_rows, rows) in [
+                    ("single", first_one, &one.score_rows),
+                    ("packed", first_packed, &packed.score_rows),
+                ] {
+                    if let Some(diff) = first_row_difference(first_rows, rows) {
+                        println!("warning={label}_outputs_differ_from_first_measured_rep rep={rep} first_difference={diff}");
+                    }
+                }
+            }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(seed: u64, chain: usize) -> ChainRow {
+        ChainRow {
+            seed,
+            chain,
+            best_score: -1.5,
+            best_origin_proposal: 3,
+            evaluations: 100,
+            proposals: 16,
+            accepted: 4,
+            rejected: 12,
+            budget_exhausted: 0,
+            initialized: 2,
+            rejected_local: 1,
+            truncated_local: 0,
+            remaining_evals: 28,
+            translation: [1, 2, 3],
+            orientation: [4, 5, 6, 7],
+            torsions: vec![8, 9],
+        }
+    }
+
+    fn rows() -> Vec<ChainRow> {
+        (42..44)
+            .flat_map(|seed| (0..2).map(move |chain| row(seed, chain)))
+            .collect()
+    }
+
+    #[test]
+    fn identical_rows_match() {
+        assert_eq!(first_row_difference(&rows(), &rows()), None);
+    }
+
+    #[test]
+    fn hidden_work_and_pose_differences_name_seed_chain_and_field() {
+        type Edit = fn(&mut ChainRow);
+        let edits: [(&str, Edit); 5] = [
+            ("rejected_local", |r| r.rejected_local += 1),
+            ("truncated_local", |r| r.truncated_local += 1),
+            ("remaining_evals", |r| r.remaining_evals -= 1),
+            ("initialized", |r| r.initialized = 1),
+            ("torsions", |r| r.torsions[1] ^= 1),
+        ];
+        for (field, edit) in edits {
+            let mut changed = rows();
+            edit(&mut changed[3]);
+            assert_eq!(
+                first_row_difference(&rows(), &changed).as_deref(),
+                Some(format!("seed=43 chain=1 fields={field}").as_str())
+            );
+        }
+        let mut pose = rows();
+        pose[1].translation[0] ^= 1;
+        pose[2].orientation[3] ^= 1;
+        assert_eq!(
+            first_row_difference(&rows(), &pose).as_deref(),
+            Some("seed=42 chain=1 fields=translation")
+        );
+    }
+
+    #[test]
+    fn equal_score_and_evaluations_do_not_hide_pose_or_length() {
+        let mut changed = rows();
+        changed[0].orientation[0] ^= 1;
+        assert!(first_row_difference(&rows(), &changed)
+            .unwrap()
+            .ends_with("fields=orientation"));
+        assert_eq!(
+            first_row_difference(&rows(), &rows()[..3]).as_deref(),
+            Some("chain_count 4 vs 3")
+        );
+    }
 }
