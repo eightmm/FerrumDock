@@ -149,6 +149,12 @@ pub fn single_chi_groups(
     mol: &PreparedMolecule,
     declared: &BTreeSet<usize>,
 ) -> Result<Vec<SingleChiGroup>, String> {
+    if let Some(&index) = declared.iter().find(|&&i| i >= mol.atoms.len()) {
+        return Err(format!(
+            "declared atom index {index} is outside the {} prepared atoms",
+            mol.atoms.len()
+        ));
+    }
     let xyz: Vec<_> = mol.atoms.iter().map(|a| a.raw.position_angstrom).collect();
     Ok(residues::declared(mol, &xyz, declared, &JOINT_RESIDUES)?
         .into_iter()
@@ -620,6 +626,14 @@ mod joint_tests {
             .filter(|l| !l.starts_with("input_sha256 "))
             .collect();
         crate::prepare_molecule(&(manifest.join("\n") + "\n"), pdbqt).unwrap()
+    }
+
+    #[test]
+    fn single_chi_groups_rejects_out_of_range_declared_indices() {
+        let mol = mini(MINI);
+        let declared: BTreeSet<usize> = [mol.atoms.len()].into();
+        let error = single_chi_groups(&mol, &declared).err().unwrap();
+        assert!(error.contains("outside"), "{error}");
     }
 
     #[test]
