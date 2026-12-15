@@ -17,20 +17,53 @@ use std::process::Command;
 /// `--remap-path-scope`) from Cargo's 0x1f-separated rustc flags, so packaging
 /// that only relocates checkout/target paths keeps one identity. Codegen, cfg
 /// and every other flag are kept verbatim; empty and unset are equivalent.
+///
+/// An operand of another option is kept even when spelled like a remap flag.
+/// Options not listed as operand-free are assumed to take one, and everything
+/// from `--` or an `@argfile` on is kept: ambiguity must split identities,
+/// never merge them. An `@argfile` and the arguments after it are kept literally;
+/// the file's contents are not read.
 #[allow(dead_code)] // also compiled by the unit test in native_prep_cache.rs
 pub(crate) fn identity_flags(encoded: &str) -> String {
     let mut kept: Vec<&str> = Vec::new();
-    let mut skip_value = false;
-    for arg in encoded.split('\x1f') {
-        if std::mem::take(&mut skip_value) || arg.is_empty() {
-            continue;
+    // rustc expands `@path` in any position, so it is never consumed as an operand.
+    let literal = |value: &&str| !value.starts_with('@');
+    let mut args = encoded.split('\x1f').peekable();
+    while let Some(arg) = args.next() {
+        if arg == "--" || arg.starts_with('@') {
+            kept.push(arg);
+            kept.extend(args.by_ref());
+            break;
         }
         let name = arg.split('=').next().unwrap_or(arg);
         if name == "--remap-path-prefix" || name == "--remap-path-scope" {
-            skip_value = !arg.contains('=');
+            // A split value is dropped with its option, unless it is an argfile.
+            if name != arg || args.next_if(literal).is_some() || args.peek().is_none() {
+                continue;
+            }
+        }
+        if arg.is_empty() {
             continue;
         }
         kept.push(arg);
+        let takes_next = if let Some(long) = arg.strip_prefix("--") {
+            // rustc also accepts its operand-free short flags as `--g`, `--O`, ...
+            let flag = matches!(long, "help" | "test" | "verbose" | "version")
+                || matches!(long, "g" | "h" | "O" | "v" | "V");
+            !long.contains('=') && !flag
+        } else if let Some(short) = arg.strip_prefix('-') {
+            // Short flags cluster; a last-position option takes the next argument.
+            short
+                .trim_start_matches(['g', 'h', 'O', 'v', 'V'])
+                .chars()
+                .count()
+                == 1
+        } else {
+            false
+        };
+        if takes_next {
+            kept.extend(args.next_if(literal));
+        }
     }
     kept.join("\x1f")
 }

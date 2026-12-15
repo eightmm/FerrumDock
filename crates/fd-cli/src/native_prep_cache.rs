@@ -355,6 +355,51 @@ mod tests {
         );
         assert_ne!(id("-C\x1fopt-level=1"), id(&package("/a", "/t1")));
         assert_ne!(id("-Ctarget-cpu=native"), id(""));
+
+        // Operands of other options are kept, however they are spelled.
+        let join = |args: &[&str]| args.join("\x1f");
+        for args in [
+            &["-L", "--remap-path-prefix", "-Copt-level=1"][..],
+            &["-L", "--remap-path-scope", "-Copt-level=2"],
+            &["-L", "--remap-path-prefix=/a=/b", "-Copt-level=1"],
+            &["--cfg", "--remap-path-prefix", "-Copt-level=1"],
+            &["-gL", "--remap-path-scope", "-Copt-level=1"],
+            &["--g", "-L", "--remap-path-prefix", "-Copt-level=1"],
+            &["-L", "-L", "-L", "--remap-path-prefix", "-g"],
+            &["-L", "--", "-L", "--remap-path-scope", "-g"],
+            &["--", "--remap-path-prefix", "/a=/b"],
+            &["@args", "--remap-path-prefix=/a=/b"],
+            &["-L", "@args", "--remap-path-prefix=/a=/b"],
+            &["--remap-path-prefix", "@args", "--remap-path-scope=all"],
+        ] {
+            assert_eq!(id(&join(args)), join(args), "{args:?}");
+        }
+        // Genuine remapping is still dropped after self-contained arguments.
+        for prior in [
+            &["-g"][..],
+            &["-O"],
+            &["--test"],
+            &["-Copt-level=1"],
+            &["--cfg=x"],
+            &["-L", "--remap-path-prefix"],
+            &["-L", "--"],
+            &["-Lv"],
+            &["--g"],
+            &["--O"],
+            &["--v"],
+            &["--h"],
+            &["--V"],
+        ] {
+            for remap in [
+                &["--remap-path-prefix", "/a=/b"][..],
+                &["--remap-path-prefix=/a=/b"],
+                &["--remap-path-scope", "all"],
+                &["--remap-path-scope=all"],
+            ] {
+                let args = [prior, remap].concat();
+                assert_eq!(id(&join(&args)), join(prior), "{args:?}");
+            }
+        }
     }
 
     #[test]
