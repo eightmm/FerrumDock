@@ -11,6 +11,21 @@ ROTAMER_DATA = Path(f"crates/fd-chem/data/rotamers/richardson-top8000-{ROTAMER_C
 # Pins the inventory and digests of all embedded tables and their upstream notices.
 ROTAMER_SUMS_SHA256 = "c28ca14ed8656a574e9c4d98a64df7a61ce8ff99e88a39a218840f0479a35482"
 
+# Verbatim root LICENSE of NVIDIA/cuda-rust at the PTX manifest revision.
+CUDA_RUST_COMMIT = "32b93c104dc6e6445a9884f8e16f4862f2da951f"
+CUDA_RUST_LICENSE = Path("tools/release/licenses/cuda-rust/LICENSE")
+CUDA_RUST_LICENSE_SHA256 = "dc94465a4d540f776490e4b7a73d717d09fffbb1d5a7a6eaab47a0ca6f6624ab"
+
+# Verbatim license files of the crate archive pinned by the isolated device lockfile.
+BYTEMUCK_VERSION = "1.25.2"
+BYTEMUCK_CHECKSUM = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+BYTEMUCK_LICENSE_DIR = Path(f"tools/release/licenses/bytemuck-{BYTEMUCK_VERSION}")
+BYTEMUCK_LICENSE_SHA256 = {
+    "LICENSE-APACHE": "e3ba223bb1423f0aad8c3dfce0fe3148db48926d41e6fbc3afbbf5ff9e1c89cb",
+    "LICENSE-MIT": "9df9ba60a11af705f2e451b53762686e615d86f76b169cf075c3237730dbd7e2",
+    "LICENSE-ZLIB": "84b34dd7608f7fb9b17bd588a6bf392bf7de504e2716f024a77d89f1b145a151",
+}
+
 
 def json_bytes(value):
     return (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode()
@@ -42,12 +57,43 @@ def include_rotamer_notices(root, members):
         members[(ROTAMER_DATA / name).as_posix()] = (data, 0o644)
 
 
+def include_cuda_rust_license(root, members):
+    manifest = json.loads((root / "kernels/rust-ptx/manifest.json").read_bytes())
+    if manifest["cuda_rust_commit"] != CUDA_RUST_COMMIT:
+        raise ValueError("PTX manifest cuda-rust revision differs from the pinned license revision")
+    data = (root / CUDA_RUST_LICENSE).read_bytes()
+    if hashlib.sha256(data).hexdigest() != CUDA_RUST_LICENSE_SHA256:
+        raise ValueError("cuda-rust LICENSE differs from the pinned text")
+    members["licenses/cuda-rust/LICENSE"] = (data, 0o644)
+
+
+def include_bytemuck_licenses(root, members):
+    lock = (root / "device/fd-cuda-kernels/Cargo.lock").read_text(encoding="utf-8")
+    pins = [block.strip().splitlines()[:4] for block in lock.split("[[package]]")
+            if 'name = "bytemuck"' in block.splitlines()]
+    if pins != [['name = "bytemuck"', f'version = "{BYTEMUCK_VERSION}"',
+                 'source = "registry+https://github.com/rust-lang/crates.io-index"',
+                 f'checksum = "{BYTEMUCK_CHECKSUM}"']]:
+        raise ValueError("device lockfile bytemuck differs from the pinned license crate")
+    for name, digest in BYTEMUCK_LICENSE_SHA256.items():
+        data = (root / BYTEMUCK_LICENSE_DIR / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"bytemuck {name} differs from the pinned text")
+        members[f"licenses/bytemuck-{BYTEMUCK_VERSION}/{name}"] = (data, 0o644)
+
+
 def third_party(root, target, metadata):
     members = {name: ((root / name).read_bytes(), 0o644)
                for name in ("LICENSE", "THIRD_PARTY_NOTICES")}
     include_rotamer_notices(root, members)
+    include_cuda_rust_license(root, members)
+    include_bytemuck_licenses(root, members)
     rows = []
-    blockers = ["bundled Rust PTX: review and include notices from the pinned NVIDIA/cuda-rust checkout"]
+    blockers = [
+        "bundled Rust PTX: review and include notices from the pinned NVIDIA/cuda-rust checkout",
+        "isolated device lockfile: review licenses and notices of the packages in "
+        "device/fd-cuda-kernels/Cargo.lock",
+    ]
     packages = sorted(metadata["packages"], key=lambda p: (p["name"], p["version"]))
     for pkg in packages:
         if pkg["id"] in metadata["workspace_members"]:

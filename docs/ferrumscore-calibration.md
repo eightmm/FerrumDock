@@ -1,5 +1,7 @@
 # FerrumScore: data-driven empirical parameter calibration
 
+> Historical archive, retired 2026-12-14. The CLI, implementation claims and future instructions in this document no longer apply.
+
 Status: **deferred by owner, 2026-12-03**. Proposed future implementation
 plan, not trained parameters or measured performance. Do not start CAL-01..08,
 download training data, generate a bulk decoy corpus, implement training-only

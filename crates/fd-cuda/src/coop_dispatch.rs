@@ -555,7 +555,7 @@ pub fn reduce_warp_shuffle_f32(values: &[f32]) -> Result<f32, CudaError> {
 /// Safe Rust reference for a cooperative block tree reduction across `block_dim_x`
 /// threads (strided thread accumulation -> warp butterfly -> shared-memory tree).
 pub fn reduce_block_tree_f32(values: &[f32], block_dim_x: u32) -> Result<f32, CudaError> {
-    if block_dim_x == 0 || block_dim_x % CUDA_WARP_SIZE != 0 || block_dim_x > 1024 {
+    if block_dim_x == 0 || !block_dim_x.is_multiple_of(CUDA_WARP_SIZE) || block_dim_x > 1024 {
         return Err(CudaError::InvalidInput(
             "block_dim_x must be a positive multiple of 32 in 32..=1024",
         ));

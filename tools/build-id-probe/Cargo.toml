@@ -1,0 +1,14 @@
+# Test-only probe: runs the unchanged fd-cli build script under Cargo without
+# compiling the CLI dependency graph. Same depth as crates/fd-cli, so the script
+# hashes the same workspace root. Used by native_prep_cache_cli.rs.
+[package]
+name = "fd-build-id-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+build = "../../crates/fd-cli/build.rs"
+
+[lib]
+path = "../../crates/fd-core/src/sha256.rs"
+
+[workspace]

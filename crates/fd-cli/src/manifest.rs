@@ -14,6 +14,8 @@ use fd_scoring::{
 
 use crate::writer::{bond_source_label, hydrogen_policy_label, PoseOutputRecord};
 
+mod build_receipt;
+
 pub const RUN_MANIFEST_SCHEMA: &str = "fd-dock-run-v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,7 +145,6 @@ pub struct PoseGeometrySummary {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PoseRefinementRecord {
-    pub search_rank_rmsd: Option<(usize, f64)>,
     pub direct_intermolecular: f64,
     pub direct_intramolecular: f64,
     pub direct_reported_score: f64,
@@ -176,34 +177,6 @@ impl PoseRefinementRecord {
         "energy_delta",
         "refinement_rmsd_delta_angstrom",
     ];
-
-    const FERRUM_COLUMNS: [&'static str; 10] = [
-        "refined_intermolecular",
-        "refined_intramolecular",
-        "refined_reported_score",
-        "search_intermolecular_search_stage",
-        "search_intramolecular_search_stage",
-        "search_reported_score_search_stage",
-        "search_objective_search_stage",
-        "refine_objective_at_search_pose",
-        "refined_objective_delta",
-        "refinement_rmsd_delta_angstrom",
-    ];
-
-    pub(crate) fn ferrum_fields(&self) -> impl Iterator<Item = (&'static str, f64)> {
-        Self::FERRUM_COLUMNS.into_iter().zip([
-            self.direct_intermolecular,
-            self.direct_intramolecular,
-            self.direct_reported_score,
-            self.grid_intermolecular,
-            self.grid_intramolecular,
-            self.grid_reported_score,
-            self.search_score,
-            self.direct_pre_score,
-            self.energy_delta,
-            self.refinement_rmsd_delta_angstrom,
-        ])
-    }
 
     fn fields(&self) -> impl Iterator<Item = (&'static str, f64)> + '_ {
         Self::COLUMNS.into_iter().zip(self.values())
@@ -265,6 +238,9 @@ pub struct SearchOptInSummary {
     pub init_sampler: String,
     /// `none` or `diagonal`.
     pub precondition: String,
+    /// Requested CPU Independent MC counted search-evaluation cap. It excludes
+    /// direct refinement and is not a whole-run arm cap.
+    pub search_evaluation_budget: Option<usize>,
 }
 
 impl Default for SearchOptInSummary {
@@ -276,6 +252,7 @@ impl Default for SearchOptInSummary {
             restraints_sha256: None,
             init_sampler: "random".to_owned(),
             precondition: "none".to_owned(),
+            search_evaluation_budget: None,
         }
     }
 }
@@ -287,16 +264,7 @@ impl SearchOptInSummary {
 }
 
 #[derive(Clone, Debug)]
-pub struct RefineProfile {
-    pub requested: &'static str,
-    pub profile_id: &'static str,
-    pub features_sha256: Option<String>,
-    pub parameters_sha256: Option<String>,
-}
-
-#[derive(Clone, Debug)]
 pub struct RunManifestInput {
-    pub refine_profile: Option<RefineProfile>,
     pub status: RunStatus,
     pub exit_code: u8,
     pub backend: String,
@@ -448,15 +416,6 @@ pub fn format_scores_tsv_with_refinement(
     refinements: Option<&[PoseRefinementRecord]>,
     optimizer: &str,
 ) -> Result<String, ManifestWriteError> {
-    format_scores_tsv_profiled(poses, refinements, None, optimizer)
-}
-
-pub(crate) fn format_scores_tsv_profiled(
-    poses: &[PoseOutputRecord],
-    refinements: Option<&[PoseRefinementRecord]>,
-    profiles: Option<(&str, &str)>,
-    optimizer: &str,
-) -> Result<String, ManifestWriteError> {
     if let Some(refs) = refinements {
         if refs.len() != poses.len() {
             return Err(ManifestWriteError::InvalidRefinementCount {
@@ -465,26 +424,14 @@ pub(crate) fn format_scores_tsv_profiled(
             });
         }
     }
-    let objective_field = if profiles.is_some() {
-        "refined_objective"
-    } else {
-        "search_objective"
-    };
+    let objective_field = "search_objective";
     let mut out = format!(
         "rank\tcandidate_id\tchain_id\tproposal_index\treported_score\tintermolecular\t\
          intramolecular\tintramolecular_reference\tbox_penalty\tconstraint_penalty\t\
          {objective_field}\trmsd_from_best\tmax_box_violation\tfeasible\tevaluation_mode\toptimizer",
     );
-    if profiles.is_some() {
-        out.push_str("\tsearch_scoring_profile\trefine_profile_id\tsearch_rank\tsearch_rmsd_from_search_best_angstrom");
-    }
     if refinements.is_some() {
-        let columns: &[&str] = if profiles.is_some() {
-            &PoseRefinementRecord::FERRUM_COLUMNS
-        } else {
-            &PoseRefinementRecord::COLUMNS
-        };
-        for name in columns {
+        for name in PoseRefinementRecord::COLUMNS {
             let _ = write!(out, "\t{name}");
         }
     }
@@ -520,27 +467,10 @@ pub(crate) fn format_scores_tsv_profiled(
             eval_mode_str(s.evaluation_mode),
             optimizer,
         );
-        if let Some((search, refine)) = profiles {
-            let (rank, rmsd) = refinements
-                .and_then(|rows| rows[idx].search_rank_rmsd)
-                .ok_or(ManifestWriteError::InvalidRefinementCount {
-                    poses: poses.len(),
-                    refinements: 0,
-                })?;
-            let rmsd = check_finite(rmsd, "search_rmsd_from_search_best_angstrom")?;
-            let _ = write!(out, "\t{search}\t{refine}\t{rank}\t{rmsd:.6}");
-        }
         if let Some(refs) = refinements {
-            if profiles.is_some() {
-                for (name, value) in refs[idx].ferrum_fields() {
-                    let value = check_finite(value, name)?;
-                    let _ = write!(out, "\t{value:.6}");
-                }
-            } else {
-                for (name, value) in refs[idx].fields() {
-                    let value = check_finite(value, name)?;
-                    let _ = write!(out, "\t{value:.6}");
-                }
+            for (name, value) in refs[idx].fields() {
+                let value = check_finite(value, name)?;
+                let _ = write!(out, "\t{value:.6}");
             }
         }
         out.push('\n');
@@ -550,7 +480,7 @@ pub(crate) fn format_scores_tsv_profiled(
 
 /// Format run manifest (`manifest.json`) with strict finiteness validation.
 pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, ManifestWriteError> {
-    let has_refinement = input.refine_direct != "none" || input.refine_profile.is_some();
+    let has_refinement = input.refine_direct != "none";
     if has_refinement && input.pose_refinements.len() != input.poses.len() {
         return Err(ManifestWriteError::InvalidRefinementCount {
             poses: input.poses.len(),
@@ -643,19 +573,6 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     if has_refinement {
         let _ = write!(config_canonical, "|refine_direct={}", input.refine_direct);
     }
-    if let Some(profile) = &input.refine_profile {
-        let _ = write!(
-            config_canonical,
-            "|refine_scoring={}|refine_profile_id={}|features_sha256={}|receptor_fdmol_sha256={}|ligand_fdmol_sha256={}",
-            profile.requested,
-            profile.profile_id,
-            profile.features_sha256.as_deref().unwrap_or("none"),
-            input.receptor.fdmol_sha256, input.ligand.fdmol_sha256
-        );
-        if let Some(hash) = &profile.parameters_sha256 {
-            let _ = write!(config_canonical, "|refine_parameters_sha256={hash}");
-        }
-    }
     let refine_selection = if let Some(selection) = input.refine_selection {
         let top_k = selection.top_k;
         let cutoff = check_finite(
@@ -690,6 +607,9 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
             "|precondition={}",
             input.opt_ins.precondition
         );
+    }
+    if let Some(budget) = input.opt_ins.search_evaluation_budget {
+        let _ = write!(config_canonical, "|search_eval_budget={budget}");
     }
     if input.opt_ins.admit_final_current {
         config_canonical.push_str("|resident_mc_admit_final_current=true");
@@ -734,6 +654,7 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         json_escape(&eval_mode_label)
     );
     let _ = writeln!(out, "  }},");
+    build_receipt::BuildReceipt::current().write_json(&mut out);
 
     let _ = writeln!(out, "  \"inputs\": {{");
     write_mol_summary(
@@ -790,55 +711,6 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         "    \"rotational_weight\": {:.6},",
         VINA_ROTATIONAL_WEIGHT
     );
-    if let Some(profile) = &input.refine_profile {
-        let _ = writeln!(
-            out,
-            "    \"search_scoring_profile\": {},",
-            json_escape(&input.scoring_profile)
-        );
-        let _ = writeln!(
-            out,
-            "    \"refine_scoring\": {},",
-            json_escape(profile.requested)
-        );
-        let _ = writeln!(
-            out,
-            "    \"refine_profile_id\": {},",
-            json_escape(profile.profile_id)
-        );
-        let evaluated = if input.direct_refine_evaluations > 0 {
-            json_escape(profile.profile_id)
-        } else {
-            "null".to_owned()
-        };
-        let _ = writeln!(out, "    \"evaluated_refine_profile_id\": {evaluated},");
-        let _ = writeln!(
-            out,
-            "    \"features_sha256\": {},",
-            profile
-                .features_sha256
-                .as_deref()
-                .map(json_escape)
-                .unwrap_or_else(|| "null".into())
-        );
-        let _ = writeln!(
-            out,
-            "    \"refine_backend\": \"cpu\",\n    \"refine_precision\": \"fp64\","
-        );
-        let _ = writeln!(out, "    \"refine_reporting_mode\": \"FerrumDirectEnergy\",\n    \"rank_scope\": \"retained-refined-poses\",");
-        if let Some(hash) = &profile.parameters_sha256 {
-            let _ = writeln!(
-                out,
-                "    \"refine_parameters_sha256\": {},",
-                json_escape(hash)
-            );
-        }
-        let _ = writeln!(out, "    \"search_stage_score_coordinates\": \"original-search-pose\",\n    \"reported_score_coordinates\": \"written-refined-pose\",");
-        let _ = writeln!(
-            out,
-            "    \"legacy_objective_metadata_describes\": \"grid-search\","
-        );
-    }
     let _ = writeln!(out, "    \"grid_spacing_angstrom\": {:.6},", spacing);
     let _ = write!(
         out,
@@ -1027,6 +899,10 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
                 "    \"precondition\": {}",
                 json_escape(&input.opt_ins.precondition)
             );
+        }
+        if let Some(budget) = input.opt_ins.search_evaluation_budget {
+            let _ = writeln!(out, ",");
+            let _ = write!(out, "    \"search_evaluation_budget\": {budget}");
         }
     }
     let _ = writeln!(out);
@@ -1218,11 +1094,7 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         let intra_ref = check_finite(s.intramolecular_reference, "pose.intramolecular_reference")?;
         let box_pen = check_finite(s.box_penalty, "pose.box_penalty")?;
         let constraint_pen = check_finite(s.constraint_penalty, "pose.constraint_penalty")?;
-        let objective_field = if input.refine_profile.is_some() {
-            "refined_objective"
-        } else {
-            "search_objective"
-        };
+        let objective_field = "search_objective";
         let objective = check_finite(s.search_objective, objective_field)?;
         let rmsd = check_finite(pose.rmsd_from_best, "pose.rmsd_from_best")?;
         let max_viol = check_finite(pose.max_box_violation, "pose.max_box_violation")?;
@@ -1239,32 +1111,8 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         let _ = writeln!(out, "      \"box_penalty\": {:.6},", box_pen);
         let _ = writeln!(out, "      \"constraint_penalty\": {:.6},", constraint_pen);
         let _ = writeln!(out, "      \"{objective_field}\": {objective:.6},");
-        if let Some(profile) = &input.refine_profile {
-            let _ = writeln!(
-                out,
-                "      \"search_scoring_profile\": {},",
-                json_escape(&input.scoring_profile)
-            );
-            let _ = writeln!(
-                out,
-                "      \"refine_profile_id\": {},",
-                json_escape(profile.profile_id)
-            );
-        }
         let _ = writeln!(out, "      \"rmsd_from_best\": {:.6},", rmsd);
         let _ = writeln!(out, "      \"max_box_violation\": {:.6},", max_viol);
-        if let Some((rank, rmsd)) = input
-            .pose_refinements
-            .get(idx)
-            .and_then(|r| r.search_rank_rmsd)
-        {
-            let rmsd = check_finite(rmsd, "search_rmsd_from_search_best_angstrom")?;
-            let _ = writeln!(out, "      \"search_rank\": {rank},");
-            let _ = writeln!(
-                out,
-                "      \"search_rmsd_from_search_best_angstrom\": {rmsd:.6},"
-            );
-        }
         if has_refinement {
             let _ = writeln!(out, "      \"feasible\": {},", pose.feasible);
             let _ = write!(
@@ -1278,15 +1126,9 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
                 let _ = write!(out, "      \"{name}\": {value:.6}");
                 Ok(())
             };
-            if input.refine_profile.is_some() {
-                input.pose_refinements[idx]
-                    .ferrum_fields()
-                    .try_for_each(write_field)?;
-            } else {
-                input.pose_refinements[idx]
-                    .fields()
-                    .try_for_each(write_field)?;
-            }
+            input.pose_refinements[idx]
+                .fields()
+                .try_for_each(write_field)?;
             let _ = writeln!(out);
         } else {
             let _ = writeln!(out, "      \"feasible\": {}", pose.feasible);
@@ -1432,6 +1274,7 @@ pub fn write_atomic_artifact(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
     use fd_core::ScoreDirection;
     use fd_scoring::ReportedScore;
 
@@ -1467,7 +1310,7 @@ mod tests {
     #[test]
     fn tsv_and_manifest_reject_nonfinite_and_format_deterministically() {
         let pose = sample_pose();
-        let tsv = format_scores_tsv(&[pose.clone()], "opt00").unwrap();
+        let tsv = format_scores_tsv(std::slice::from_ref(&pose), "opt00").unwrap();
         assert!(tsv.starts_with("rank\tcandidate_id\t"));
         assert!(tsv.contains("\tgrid\topt00\n"));
 
@@ -1479,7 +1322,6 @@ mod tests {
         ));
 
         let ref_rec = PoseRefinementRecord {
-            search_rank_rmsd: None,
             direct_intermolecular: -5.9,
             direct_intramolecular: -0.1,
             direct_reported_score: -5.9 / 1.02923,
@@ -1512,15 +1354,15 @@ mod tests {
 
     #[test]
     fn overwrite_protection_blocks_existing_manifest() {
-        let dir = std::env::temp_dir().join(format!("fd-manifest-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let scratch = Scratch::new("fd-manifest-test");
+        let dir = &scratch.0;
         let path = dir.join("manifest.json");
         fs::write(&path, b"{}\n").unwrap();
-        let err = check_output_dir_writable(&dir, &["manifest.json", "scores.tsv"], false);
+        let err = check_output_dir_writable(dir, &["manifest.json", "scores.tsv"], false);
         assert!(matches!(err, Err(ManifestWriteError::OutputExists(_))));
-        assert!(check_output_dir_writable(&dir, &["manifest.json"], true).is_ok());
+        assert!(check_output_dir_writable(dir, &["manifest.json"], true).is_ok());
         fs::remove_file(path).unwrap();
-        fs::remove_dir(dir).unwrap();
+        assert!(fs::read_dir(dir).unwrap().next().is_none());
     }
 
     #[test]
@@ -1540,7 +1382,6 @@ mod tests {
             vina_effective_torsions: 0.5,
         };
         let mut base = RunManifestInput {
-            refine_profile: None,
             status: RunStatus::Completed,
             exit_code: 0,
             backend: "cuda".to_owned(),
@@ -1610,6 +1451,24 @@ mod tests {
         assert!(host_json.contains("\"mc_steps_per_chain\": 4,"));
         assert!(host_json.contains("\"mc_proposals_requested\": 16,"));
 
+        assert!(!host_json.contains("search_evaluation_budget"));
+        let mut budgeted = base.clone();
+        budgeted.opt_ins.search_evaluation_budget = Some(500);
+        let budget_json = format_manifest_json(&budgeted).unwrap();
+        assert!(budget_json.contains("\"search_evaluation_budget\": 500"));
+        let run_id = |json: &str| {
+            json.lines()
+                .find(|l| l.contains("\"run_id\""))
+                .unwrap()
+                .to_owned()
+        };
+        assert_ne!(run_id(&host_json), run_id(&budget_json));
+        budgeted.opt_ins.search_evaluation_budget = Some(501);
+        assert_ne!(
+            run_id(&budget_json),
+            run_id(&format_manifest_json(&budgeted).unwrap())
+        );
+
         base.search_execution = "resident-mc".to_owned();
         base.rng_policy = "pcg32-device-splitmix-v1".to_owned();
         let res_json = format_manifest_json(&base).unwrap();
@@ -1644,32 +1503,6 @@ mod tests {
             extract(&host_json, "\"run_id\""),
             extract(&res_json, "\"run_id\"")
         );
-
-        let mut ferrum = base.clone();
-        ferrum.status = RunStatus::NoValidPose;
-        ferrum.poses.clear();
-        ferrum.refine_direct = "rescore".into();
-        ferrum.refine_profile = Some(RefineProfile {
-            requested: "ferrum-s0",
-            profile_id: fd_scoring::ferrum::PROFILE_ID,
-            features_sha256: None,
-            parameters_sha256: None,
-        });
-        let original = format_manifest_json(&ferrum).unwrap();
-        assert!(original.contains(r#""evaluated_refine_profile_id": null"#));
-        for receptor in [true, false] {
-            let mut updated = ferrum.clone();
-            let mol = if receptor {
-                &mut updated.receptor
-            } else {
-                &mut updated.ligand
-            };
-            mol.fdmol_sha256 = "c".repeat(64);
-            assert_ne!(
-                extract(&original, "config_sha256"),
-                extract(&format_manifest_json(&updated).unwrap(), "config_sha256")
-            );
-        }
 
         let without_kernels_json = {
             let mut without_kernels = base.clone();

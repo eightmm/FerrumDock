@@ -5,16 +5,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
+
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/pdb_complexes/3ptb")
         .join(name)
 }
 
-fn scratch(case: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("fd-ad4-dock-{}-{case}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    dir
+/// An exclusively owned directory and its uncreated `out` destination, which
+/// lives only as long as the owner.
+fn destination(case: &str) -> (Scratch, PathBuf) {
+    let owner = Scratch::new(&format!("fd-ad4-dock-{case}"));
+    let out = owner.0.join("out");
+    (owner, out)
 }
 
 fn dock_with(ligand: &Path, out: &Path, backend: &str, extra: &[&str]) -> Output {
@@ -66,7 +72,7 @@ fn score_rows(out: &Path) -> Vec<Vec<String>> {
 
 #[test]
 fn cpu_dock_publishes_finite_ad4_poses_and_manifest() {
-    let out = scratch("cpu");
+    let (_out_owner, out) = destination("cpu");
     let result = dock(
         &out,
         "cpu",
@@ -119,7 +125,7 @@ fn cpu_dock_publishes_finite_ad4_poses_and_manifest() {
         rows.len()
     );
     // The same seed reproduces the same ranked scores.
-    let again = scratch("cpu-again");
+    let (_again_owner, again) = destination("cpu-again");
     assert!(dock(&again, "cpu", &[]).status.success());
     let strip = |dir: &Path| -> Vec<String> {
         score_rows(dir)
@@ -128,8 +134,6 @@ fn cpu_dock_publishes_finite_ad4_poses_and_manifest() {
             .collect()
     };
     assert_eq!(strip(&out), strip(&again));
-    fs::remove_dir_all(out).unwrap();
-    fs::remove_dir_all(again).unwrap();
 }
 
 #[test]
@@ -192,7 +196,7 @@ fn unsupported_ad4_combinations_fail_before_creating_output() {
         ),
     ] {
         for backend in ["cpu", "cuda"] {
-            let out = scratch(case);
+            let (_out_owner, out) = destination(case);
             let result = dock(&out, backend, extra);
             assert_eq!(
                 result.status.code(),
@@ -212,7 +216,7 @@ fn unsupported_ad4_combinations_fail_before_creating_output() {
 
 #[test]
 fn explicit_cuda_never_falls_back_to_cpu() {
-    let out = scratch("device");
+    let (_out_owner, out) = destination("device");
     let result = dock(&out, "cuda", &["--device-ordinal", "2147483647"]);
     assert_eq!(result.status.code(), Some(1));
     assert!(
@@ -225,7 +229,7 @@ fn explicit_cuda_never_falls_back_to_cpu() {
 
 #[test]
 fn approximate_charge_ligand_is_rejected_before_search() {
-    let prepared = scratch("approximate-ligand");
+    let (_prepared_owner, prepared) = destination("approximate-ligand");
     let result = Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
         .env_clear()
         .args([
@@ -240,7 +244,7 @@ fn approximate_charge_ligand_is_rejected_before_search() {
         .output()
         .unwrap();
     assert!(result.status.success(), "{}", stderr(&result));
-    let out = scratch("approximate");
+    let (_out_owner, out) = destination("approximate");
     let result = dock_with(&prepared.join("ligand.fdmol"), &out, "cpu", &[]);
     assert_eq!(result.status.code(), Some(2), "{}", stderr(&result));
     assert!(
@@ -250,13 +254,12 @@ fn approximate_charge_ligand_is_rejected_before_search() {
         stderr(&result)
     );
     assert!(!out.exists());
-    fs::remove_dir_all(prepared).unwrap();
 }
 
 #[test]
 #[ignore = "requires a live NVIDIA GPU and bundled Rust PTX"]
 fn live_cuda_dock_matches_cpu_fp64_replay() {
-    let out = scratch("cuda");
+    let (_out_owner, out) = destination("cuda");
     let result = dock(&out, "cuda", &[]);
     assert!(result.status.success(), "{}", stderr(&result));
     let manifest = fs::read_to_string(out.join("manifest.json")).unwrap();
@@ -291,5 +294,99 @@ fn live_cuda_dock_matches_cpu_fp64_replay() {
             .count(),
         rows.len()
     );
-    fs::remove_dir_all(out).unwrap();
+}
+
+fn value(text: &str, key: &str) -> f64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(&format!("{key} = ")))
+        .unwrap_or_else(|| panic!("missing {key}"))
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn minimize_publishes_native_profile_terms_and_charges_only_the_solver_budget() {
+    #[allow(dead_code)]
+    #[path = "../src/json_min.rs"]
+    mod json_min;
+    use json_min::{into_object, take, take_number, take_string, Parser};
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/1stp");
+    let root = Scratch::new("fd-ad4-minimize");
+    let command = |cmd: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_ferrumdock"));
+        c.arg(cmd)
+            .args(["--scoring", "ad4"])
+            .arg("--receptor")
+            .arg(fixture.join("receptor.fdmol"))
+            .arg("--ligand")
+            .arg(fixture.join("ligand.fdmol"));
+        c
+    };
+    let initial = command("score-complex").output().unwrap();
+    assert!(initial.status.success(), "{}", stderr(&initial));
+    let expected = value(
+        &String::from_utf8(initial.stdout).unwrap(),
+        "ad4_inter_plus_tors_kcal_mol",
+    );
+    let out = root.0.join("ad4");
+    let output = command("minimize")
+        .arg("--out-dir")
+        .arg(&out)
+        .args(["--local-evals", "1"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let raw = fs::read_to_string(out.join("manifest.json")).unwrap();
+    let mut doc = into_object(Parser::new(&raw).parse_document().unwrap(), "manifest").unwrap();
+    assert_eq!(
+        take_string(&mut doc, "schema_version").unwrap(),
+        "fd-minimize-direct-v1"
+    );
+    assert_eq!(take_string(&mut doc, "scoring").unwrap(), "ad4");
+    assert_eq!(
+        take_number(&mut doc, "local_joint_evaluations").unwrap(),
+        1.
+    );
+    assert_eq!(take_number(&mut doc, "total_evaluations").unwrap(), 1.);
+    for key in ["initial_score", "final_score"] {
+        let mut score = into_object(take(&mut doc, key).unwrap(), key).unwrap();
+        let e = take_number(&mut score, "reported_score").unwrap();
+        assert!((e - expected).abs() < 1e-7, "ad4 {e} {expected}");
+    }
+    assert!(!raw.contains("conformational_divisor"));
+    let pdbqt = fs::read_to_string(out.join("poses.pdbqt")).unwrap();
+    assert!(pdbqt.contains("PROFILE=ad4"));
+    assert!(!pdbqt.contains("VINA RESULT"));
+    let original = fs::read_to_string(fixture.join("ligand.pdbqt")).unwrap();
+    let atoms = |text: &str| {
+        text.lines()
+            .filter(|l| l.starts_with("ATOM") || l.starts_with("HETATM"))
+            .map(|l| fd_chem::parse_atom_record(l).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let original = atoms(&original);
+    let final_atoms = atoms(&pdbqt);
+    assert_eq!(original.len(), final_atoms.len());
+    for (a, b) in original.iter().zip(&final_atoms) {
+        assert_eq!(
+            (a.serial, a.ad_type, a.partial_charge, a.position_angstrom),
+            (b.serial, b.ad_type, b.partial_charge, b.position_angstrom)
+        );
+    }
+    let sdf = fs::read(out.join("poses.sdf")).unwrap();
+    let document = fd_chem::gateway::parse_sdf_v2000(&sdf).unwrap();
+    assert_eq!(document.records[0].atoms.len(), original.len());
+    assert!(document.records[0]
+        .data_items
+        .iter()
+        .any(|p| p.name == "FERRUMDOCK_PROFILE" && p.value_lines == ["ad4"]));
+    let bad = command("minimize")
+        .arg("--out-dir")
+        .arg(root.0.join("wrong-optimizer"))
+        .args(["--optimizer", "opt01"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(!root.0.join("wrong-optimizer").exists());
 }

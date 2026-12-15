@@ -1,5 +1,5 @@
-//! Minimal strict JSON reader shared by the file-input flags
-//! (`--restraints-json`, `--ferrum-features`): no dependencies; duplicate keys,
+//! Minimal strict JSON reader shared by file-input flags such as
+//! `--restraints-json`: no dependencies; duplicate keys,
 //! unknown keys (via [`reject_unknown`]), non-finite numbers and deep nesting
 //! are errors.
 
@@ -287,12 +287,62 @@ impl<'a> Parser<'a> {
 mod tests {
     use super::*;
 
+    /// A directory this run created exclusively. Drop removes only what was
+    /// created through it and never recurses.
+    struct Scratch {
+        dir: std::path::PathBuf,
+        file: Option<std::path::PathBuf>,
+    }
+
+    impl Scratch {
+        fn new() -> Self {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            let mut attempt = 0u64;
+            loop {
+                let dir = std::env::temp_dir()
+                    .join(format!("fd-json-min-{}-{attempt}", std::process::id()));
+                match builder.create(&dir) {
+                    Ok(()) => return Self { dir, file: None },
+                    // Someone else's entry: leave it alone and try the next name.
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+                    Err(e) => panic!("cannot create {}: {e}", dir.display()),
+                }
+            }
+        }
+
+        fn write_new(&mut self, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+            use std::io::Write;
+            let path = self.dir.join(name);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            self.file = Some(path.clone());
+            file.write_all(bytes).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            // Errors are ignored: panicking while unwinding would abort.
+            if let Some(file) = &self.file {
+                let _ = std::fs::remove_file(file);
+            }
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+
     #[test]
     fn bounded_reads_reject_oversized_and_endless_files() {
-        let dir = std::env::temp_dir().join(format!("fd-json-min-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("big.json");
-        std::fs::write(&path, vec![b' '; 11]).unwrap();
+        let mut scratch = Scratch::new();
+        let path = scratch.write_new("big.json", &[b' '; 11]);
         let p = path.to_str().unwrap();
         assert!(read_bounded_bytes(p, 10, "test")
             .unwrap_err()

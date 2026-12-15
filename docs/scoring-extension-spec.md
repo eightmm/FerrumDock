@@ -1,8 +1,8 @@
 # Scoring profiles and future extension contracts
 
 Status: native empirical design specification. Vina/Vinardo have CPU/CUDA
-molecular paths; AD4 and FerrumScore require further native integration. External
-AI rescoring has been removed.
+molecular paths. AD4 requires further native integration. FerrumScore and
+external AI rescoring have been removed.
 
 The purpose of this boundary is to allow another native empirical scorer to be added without rewriting atom identity, candidate storage or search
 accounting. It does not make every scorer interchangeable in every execution

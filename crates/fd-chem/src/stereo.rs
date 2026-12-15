@@ -453,7 +453,7 @@ pub(crate) fn induced_permutation_sign(mapped: &[usize], target: &[usize]) -> Op
             }
         }
     }
-    Some(if inversions % 2 == 0 { 1 } else { -1 })
+    Some(if inversions.is_multiple_of(2) { 1 } else { -1 })
 }
 
 #[cfg(test)]

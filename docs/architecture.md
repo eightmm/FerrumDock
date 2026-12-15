@@ -1,70 +1,51 @@
-# Architecture draft
+# Architecture and implementation boundaries
 
-Status: accepted direction; device execution, search and docking below are planned. Updated 2026-12-02.
+Snapshot: 2026-12-13, main `b64559ef8835d40b3d7cf5ae7fe0234901d08c04` (#206).
+Read [PROJECT.md](../PROJECT.md), [README](../README.md), the [capability registry](../crates/fd-cli/src/capability.rs) and the workstream evidence before making support claims. The registry is an admission contract, not a substitute for exact binary/hardware qualification.
 
-**FerrumDock is starting with empirical docking acceleration.** Rust owns the host runtime; CUDA C++ is the intended implementation language for expensive device operations. Extensible scoring and optimization interfaces support that goal. AI model integration is deferred.
+FerrumDock is an experimental empirical docking engine for Linux x86-64 CPU and NVIDIA CUDA. Rust owns the host and numerical runtime; the sole current CUDA backend uses bundled PTX generated from Rust-authored kernels via cuda-oxide (see [migration](cuda-rust-migration.md)). CUDA C++ is historical, not a second backend. External AI rescoring is retired. Native AI inference and data fitting (#40) are deferred.
 
-현재 목표는 기존 empirical scoring을 사용하는 도킹을 GPU에서 효율적으로 실행하는 것이다. AI 모델을 지금 구현하지 않고, 나중에 scorer를 추가할 수 있는 데이터 및 실행 경계만 확보한다.
+The [documentation index](README.md) maps the prepared-input, pose and search, CUDA, scoring-extension and CLI artifact contracts. This document owns the overall boundaries. Detailed work and evidence live in the [implementation backlog](implementation-backlog.md).
 
-Use the [document index](README.md) for detailed prepared-input, pose/search,
-CUDA, scoring-extension and CLI/output contracts. This document owns the overall
-boundaries; detailed work and evidence live in [the backlog](implementation-backlog.md).
+## 1. Existing component boundaries
 
-## 1. What exists now
-
-The workspace supplies prepared input (`fdmol-v1`, FD-001), pose geometry (`LocalChart`, FD-002), direct/grid molecular scoring (FD-003), CUDA pair/grid evaluation and batched fixed-chart BFGS (`local_opt`, FD-004/005/006), CPU MC search/RMSD/scheduler/streaming (`fd-optim`, FD-007/009/010/011), and single-complex docking CLI + PDBQT/SDF/TSV/JSON writers (`ferrumdock dock --backend cpu|cuda`, FD-008/013).
-
-| Component | Current status | Remaining scope |
+| Component | Current main scope | Remaining integration |
 | --- | --- | --- |
-| `fd-core` | Vectors, errors, `Objective`; poses, torsion kinematics, gradient projection and `LocalChart` | Multi-ligand / flexible-receptor geometry (deferred) |
-| `fd-chem` | Strict PDBQT record/document parsers; AD4/XS registries; `fdmol-v1` prepared import with declared topology, atom maps, typing, provenance and system construction | Further input formats and chemistry profiles |
-| `fd-scoring` | Vina pair terms; direct and trilinear-grid molecular objective, reporting forms, `FixedChartObjective` | Upstream spline-table parity mode; grid persistence |
-| `fd-optim` | CPU BFGS/L-BFGS/cautious-L-BFGS/ADADELTA, MC search (`mc_search`), receptor-frame/automorphism RMSD (`rmsd`), batch scheduler & streaming (`scheduler`, `streaming`) | Controlled equal-time/quality benchmark ablations |
-| `fd-cuda` | Driver wrappers, pair/grid kernels, and batched fixed-chart BFGS (`local_opt`) validated on RTX PRO 6000 Blackwell | CUDA `opt01`–`opt03` kernels; device-resident MC loop |
-| `fd-cli` | Single-complex `dock` (`--backend cpu` `opt00`–`opt03`; `--backend cuda` `opt00`), PDBQT/SDF/TSV/JSON writers, `inspect-prepared`, `score-complex`, `status`, `plan` | Multi-receptor streaming CLI exposure; external rescoring adapter |
+| fd-core | Pose/chart, geometry, canonical result identity/schema | Shared finalization and result identity across execution modes |
+| fd-chem | Prepared graph, native restricted ligand/receptor preparation, embedding and rotamers | Broader verified chemistry, typed raw-to-dock integration |
+| fd-scoring | CPU FP64 Vina/Vinardo and AD4 terms, gradients, grids and side-chain objective | Upstream parity, qualified interaction and bonded terms |
+| fd-optim | CPU local optimizers, MC/LGA/CSA and research policies, RMSD, scheduler, telemetry | Controlled policy/optimizer selection and exact work ledger |
+| fd-cuda | Rust PTX, device owner sessions, prepared resident MC, opt-in population search, packed mixed-ligand runtime | CR-06 numerical gate, resident profile coverage, sustained/multi-device qualification |
+| fd-cli | Prepared docking and screening, opt-in pocket/ensemble workflows, native preparation commands, legacy and partial canonical result sinks | One request/configuration, candidate lifecycle, all canonical sinks and recovery |
 
-There is no chemical perception or preparation, established full Vina/GNINA parity, multi-receptor streaming CLI command, CUDA `opt01`–`opt03` support, or AI model execution. `--backend cuda` fails explicitly if CUDA driver/device initialization fails and never falls back to CPU. Four prepared RCSB complexes (10GS, 3PTB, 1STP, 1HSG) have a [partial crystal-pose comparison](compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison) and end-to-end smoke runs on `3ptb` and `10gs`.
+No general raw-to-dock support, complete Vina/GNINA parity, all-profile CUDA support, or portable hardware qualification is implied. Explicit CUDA never silently falls back to CPU. See the [current CLI contract](cli-and-artifacts.md) and [workstreams](workstreams/README.md).
 
-The six-crate split separates chemistry preparation contracts from numerical computation. Search, batching, and Python bindings need not become separate crates until real code establishes a useful boundary. [chemistry-and-scoring.md](chemistry-and-scoring.md) defines input fields, typing policies, pair formulas, molecular accounting, and reporting requirements.
+Backlog identifiers cover prepared input (FD-001), pose geometry (FD-002), molecular scoring (FD-003), the CUDA prototype, feasibility decision and local optimizer (FD-004 to FD-006), search (FD-007), the docking CLI (FD-008), optimizer experiments (FD-009), screening and multiple GPUs (FD-010, FD-011), the retired external rescoring adapter (FD-012), release (FD-013) and additional empirical profiles (FD-014).
 
-The numerical interface currently consists of `fd_core::Objective` with a dimension and a joint value/gradient evaluation. `fd_scoring::VinaPairScorer` evaluates explicitly typed atom pairs, and `fd_scoring::Quadratic` supports the synthetic optimizer demo. Score metadata records direction, unit, and gradient support; it does not imply a full plugin runtime. `fd_scoring::FixedChartObjective` adapts the molecular search objective to `Objective` through a fixed local chart. Crate dependencies stay acyclic: `fd-core` <- `fd-scoring` <- `fd-chem` <- `fd-cli`.
+Normal [Cargo](../Cargo.toml) dependencies are acyclic. `fd-scoring` and `fd-optim` depend on `fd-core`. `fd-chem` and `fd-cuda` each depend on `fd-core` and `fd-scoring`. `fd-cli` depends on all five other crates.
 
-The pair reference has a hard 8 Å center-distance cutoff and rejects coincident atom centers because their Cartesian derivative is undefined. Piecewise term boundaries have an explicit derivative convention in source. It does not infer atom radii, donors/acceptors, hydrophobicity, or any other chemistry from coordinates.
-
-## 2. Intended execution model
+## 2. Common execution model
 
 ```mermaid
 flowchart TD
-    CLI["CLI or library caller"] --> HOST["Rust validation and scheduling"]
-    HOST --> PREP["Prepared molecular data"]
-    PREP --> GPU["CUDA molecular state"]
-    GPU --> SEARCH["Mutation and acceptance"]
-    SEARCH --> LOCAL["Local optimization"]
-    LOCAL --> SCORE["Energy and derivatives"]
-    SCORE --> LOCAL
-    LOCAL --> SEARCH
-    SEARCH --> POSES["Candidate poses"]
-    POSES --> HOST
-    POSES -. "future batched interface" .-> RESCORE["External rescoring"]
+    IN["Prepared or admitted raw input"] --> GRAPH["Validated typed graph and identity"]
+    GRAPH --> PLAN["Resolved scientific configuration and execution plan"]
+    PLAN --> CPU["CPU reference runtime"]
+    PLAN --> GPU["NVIDIA CUDA owner sessions"]
+    CPU --> CAND["Candidates and counted work"]
+    GPU --> CAND
+    CAND --> FINAL["Common finalization: hard refine, validate, rank, cluster"]
+    FINAL --> SINK["Canonical result sink and terminal accounting"]
+    SINK --> EXPORT["SDF / TSV / interoperability export"]
 ```
 
-The device search loop should retain coordinates, torsion state, random-generator state, scoring data, and optimizer workspace on the GPU. A host decision for every atom interaction, optimizer iteration, or MC trial would defeat that design. Occasional host launches, batch scheduling, and result transfers remain normal.
+This is the convergence target, not a claim that every path is already wired. Main has partial canonical support. Existing prepared input and legacy output remain supported until explicitly qualified cutover. The resident loop retains supported coordinates, torsion state, RNG and local workspace on device. Host orchestration handles bounded admission and safe completion; no per-iteration Python callbacks. Preserve exact scorer, precision, scientific budget, task/attempt identities and failure accounting through heterogeneous packing, device routing and retries.
 
-The initial prototype is **not required to implement this entire loop**. First establish that CUDA energy and gradient evaluation is correct and useful at realistic batch sizes. The implementation plan uses that result to justify the larger search engine.
-
-### Native execution
-
-Choose supported scorer, optimizer, precision, and kernel layout before a kernel launch. Compile-time specialization or a small set of explicit kernel variants can preserve modular source code without introducing dynamic host dispatch inside a device loop. Rust traits describe host orchestration and CPU reference behavior; they do not make arbitrary Rust callbacks callable by CUDA kernels.
-
-A fused or persistent kernel is an optimization candidate, not a mandatory architecture rule. Register pressure, optimizer state, long-running blocks, and variable iteration counts can make several kernels faster. Measure before committing to one layout.
-
-### Later external execution
-
-External rescoring consumes candidate batches after a documented synchronization boundary. It may operate without gradients. A future model used for local refinement must additionally supply a consistent differentiable objective. A model used inside search needs a separate batched/chunked execution strategy; a Python callback at each native search step is not an acceptable default.
+Choose supported scorer, optimizer, precision and kernel layout before launch; specialize explicit kernels where measured and qualified. GPU profiling determines whether persistent or fused layouts are worthwhile; no hidden science change or GPU-name-based dispatch.
 
 ## 3. Molecular state and geometry contract
 
-The first full docking scope is one flexible ligand against a rigid receptor in a specified search box. Flexible receptor residues, covalent docking, macrocycle closure, and simultaneous ligand docking are separate later decisions.
+The baseline docking scope is one flexible ligand against a rigid receptor in a specified search box. Opt-in receptor ensembles and a restricted CPU joint side-chain refinement exist; broader flexible receptor, covalent docking, macrocycle closure and simultaneous ligand docking require separate scientific qualification.
 
 | Quantity | Contract |
 | --- | --- |
@@ -82,7 +63,9 @@ That degrees-of-freedom formula assumes the declared single-ligand scope. A quat
 
 For `X = f(q)`, convert Cartesian derivatives using `g_q = J(q)^T g_X`. Test this transformation against finite differences for translation, tangent rotations, and each torsion. Rotation updates require normalization and a consistent convention; torsions require periodic wrapping. Quasi-Newton history must not treat an angle wrap or a quaternion sign flip as a large physical displacement. Changes of tangent frame need a defined transport or reset policy.
 
-Hydrogen placement, protonation, aromaticity, atom typing, bond order, rotatable-bond selection, intramolecular exclusions, and receptor preparation materially affect results. The first implementation should accept explicitly prepared fixtures and record their provenance. It should not silently guess these properties from coordinates or attempt to replace a chemistry toolkit during the CUDA prototype. `fdmol-v1` import handles `ROOT/BRANCH/TORSDOF` and AD4-to-XS typing from a declared graph; it does not perform that external preparation.
+Hydrogen placement, protonation, aromaticity, atom typing, bond order, rotatable-bond selection, intramolecular exclusions, and receptor preparation materially affect results. Prepared inputs remain the baseline. Optional native chemistry has explicitly limited supported domains and provenance; unsupported or ambiguous states fail closed. `fdmol-v1` import handles `ROOT/BRANCH/TORSDOF` and AD4-to-XS typing from a declared graph. Do not silently guess or repair chemistry.
+
+Docking and screening take prepared inputs. [Chemistry and scoring](chemistry-and-scoring.md) defines input fields, typing policies, pair formulas, molecular accounting and reporting requirements.
 
 ## 4. Scoring contracts
 
@@ -94,7 +77,13 @@ The following are architectural capabilities, not a promise that all named Rust 
 | Local optimization objective | Value and derivatives of the same objective | Coordinates, gradient units, and numerical policy must agree |
 | Pose rescoring | One or more named outputs per pose | Gradients optional; ranking direction declared per output |
 
-A scorer descriptor should identify implementation version, parameter set, atom-typing requirements, supported precision, cutoff treatment, gradient support, batching support, and score units/direction. A neural probability, predicted affinity, and empirical energy must remain separate named quantities unless a calibrated combination is deliberately specified and validated. Changing a label or negating a score does not make it a compatible thermodynamic energy.
+A scorer descriptor should identify implementation version, parameter set, atom-typing requirements, supported precision, cutoff treatment, gradient support, batching support, and score units/direction. Scores with different meanings, units or directions remain separate named quantities. Changing a label or negating a score does not make it a compatible thermodynamic energy.
+
+External AI `rescore` subprocess support is retired. Native empirical `--refine-direct rescore` and `--refine-direct minimize` remain and run CPU direct refinement after Vina or Vinardo search. Native inference and data fitting (#40) are deferred. At this snapshot the evidence is Q-021 on line 129 of [open decisions](open-decisions.md), PR #45 commit `e3b71d6213deb851926b11dfbf5359453cd5cd0f` and lines 19–21 of [AGENTS.md](../AGENTS.md).
+
+`fd_core::Objective` supplies a dimension and a joint value and gradient evaluation. `fd_scoring::FixedChartObjective` adapts the molecular search objective to it through a fixed local chart. Score metadata records direction, unit and gradient support and does not imply a plugin runtime.
+
+The `VinaPairScorer` reference reports lower-is-better values in kcal/mol with Cartesian gradients. It applies a hard, generally discontinuous center-distance cutoff, which is 8 Å in the pinned Vina and Vinardo profiles. Value and gradient evaluation rejects coincident atom centers because the radial Cartesian derivative is undefined. Energy-only evaluation accepts `r = 0` for receptor grid nodes that coincide with an atom. Piecewise term boundaries follow the derivative convention in [source](../crates/fd-scoring/src/lib.rs). The scorer does not infer radii, donor or acceptor roles or hydrophobicity from coordinates.
 
 The native scoring implementation must distinguish:
 
@@ -118,23 +107,27 @@ Start with full BFGS plus a documented Armijo rule as the comparison reference. 
 
 ## 6. GPU data and scheduling
 
-Initial device work should use FP32 only after comparison against the FP64 CPU reference. Do not use mixed precision or relaxed math merely because it compiles faster. Record precision and compiler math flags with each result.
+Keep CPU FP64 references and independently tested device precision. Use checked packed spans, thread-owned CUDA contexts, explicit event/completion and resource leases. Existing prepared mixed-ligand batching, bounded output workers, static sharding and experimental scheduling are foundations to extend rather than replace. Historical two-device static screening measurements are not sustained four-device or dynamic qualification. Record actual selected hardware, PTX hash, driver, work counters, memory and full timing boundaries. See [WS27](workstreams/27-operational-qualification.md) and [WS30](workstreams/30-portable-deployment.md).
 
-Benchmark thread-per-pose, warp-per-pose, and cooperative block layouts on representative atom/torsion counts. Structure-of-arrays, compact pair lists, size/torsion bucketing, and receptor-grid reuse are candidates. They are not performance results.
+Device memory has explicit ownership and lifetime. A buffer cannot outlive its CUDA context or be recycled while outstanding work uses it. A C ABI must specify lengths, layouts, atom order, precision, lifetime and ownership, device and stream, completion and errors. Validate host size arithmetic and device bounds before launch. A returned launch or a host timeout does not prove completion.
 
-Memory must have explicit ownership and lifetime. A device buffer cannot outlive its CUDA context or be recycled while outstanding work uses it. APIs must state device ID, stream, shape, strides, dtype, ownership, and completion semantics. A later DLPack adapter can share compatible storage, but it does not eliminate layout conversions or synchronization requirements automatically.
+Accept FP32 device results only after comparison against the CPU FP64 reference. Grid construction accumulates in FP64 and stores FP32. Record precision and compiler math flags, including FMA contraction, flush-to-zero and approximate math, with each result. Faster compilation alone does not justify mixed precision or relaxed math. See [kernel notes](../kernels/README.md) and [CUDA migration](cuda-rust-migration.md).
 
-Begin with one receptor and one GPU. Heterogeneous receptor batches and multiple GPUs come after correctness and a measured single-GPU bottleneck. Independent work distribution is preferable to cross-GPU synchronization in the inner search loop.
+Prefer independent work distribution over cross-GPU synchronization in the inner search loop.
 
-Heterogeneous receptor batching is a useful workload, not a claimed unique feature: Uni-Dock already documents paired receptor–ligand batch mode. Include that implementation in relevant comparisons [R7](references.md#r7--uni-dock).
+Heterogeneous receptor batching is not a unique feature claim. Uni-Dock documents a paired receptor–ligand batch mode, and relevant comparisons include it ([R7](references.md#r7--uni-dock)).
 
 ## 7. Compatibility and release language
 
-Use capability labels supported by evidence:
+Differentiate implemented, experimental, verified reference, live-qualified, blocked and unsupported operations. Analytic scoring is not full upstream compatibility.
 
-- **Reference component:** isolated calculations with tests and declared assumptions.
-- **Experimental docking:** end-to-end poses exist, with documented unsupported chemistry.
-- **Validated GPU backend:** CPU/GPU numerical tests and real workload benchmarks pass.
-- **Compatible with a named upstream version:** an explicit compatibility report identifies the version, preparation, parameters, tolerances, and behavioral differences.
+| Evidence label | Required evidence |
+| --- | --- |
+| Reference component | Isolated calculations with tests and declared assumptions |
+| Experimental docking | End-to-end poses exist and unsupported chemistry is documented |
+| Validated GPU backend | CPU/GPU numerical tests and real workload benchmarks pass |
+| Compatible with a named upstream version | A compatibility report identifies the version, preparation, parameters, tolerances and behavioral differences |
 
-The current label is **reference component**. No release should describe CUDA, docking, a scorer, or an optimizer as supported solely because an enum or configuration field names it.
+An enum or configuration field that names CUDA, docking, a scorer or an optimizer does not establish support. Four prepared RCSB complexes (10GS, 3PTB, 1STP, 1HSG) have a [partial crystal-pose comparison](compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison) of Vina score terms dated 2026-12-02. It does not establish Vina compatibility.
+
+A green CPU CI or historical device test does not qualify another binary or hardware. Keep public claims aligned with exact main and release evidence. Do not restore retired external AI rescoring, add new backends or introduce a second runtime.

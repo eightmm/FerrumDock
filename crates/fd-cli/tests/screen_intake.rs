@@ -5,6 +5,9 @@ use fd_cli::screen_intake::{
     IntakeErrorKind as K, IntakeItem, IntakeLimits, JsonlTasks, Poll, SdfIdPolicy, SdfRecords,
     TaskRecord,
 };
+use fd_cli::screen_intake::{
+    LineEnd, SmilesBoundary, SmilesRejection as Rej, SmilesRow, SmilesRows,
+};
 use std::cell::Cell;
 use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -913,4 +916,260 @@ fn backpressure_saturation_release_and_limits() {
 fn mid_batch_failure_atomicity_and_ticket_ownership() {
     source_error_mid_batch_aborts_without_delivering_a_partial_batch();
     tickets_cannot_cross_intakes_and_finish_checks_credit();
+}
+
+// ------------------------------------------------------------------ SMILES
+
+fn smi_rows(bytes: &[u8]) -> Vec<Result<SmilesRow, IntakeError>> {
+    SmilesRows::new(Cursor::new(bytes.to_vec()), limits())
+        .unwrap()
+        .collect()
+}
+
+fn smi_ok(bytes: &[u8]) -> Vec<SmilesRow> {
+    smi_rows(bytes).into_iter().map(Result::unwrap).collect()
+}
+
+#[test]
+fn smiles_rows_keep_order_labels_duplicates_and_exact_hashes() {
+    let rows = smi_ok(b"CCO\tethanol\nCCO\tethanol\nc1ccccc1\nCCO\tother\n");
+    assert_eq!(rows.len(), 4);
+    assert_eq!(
+        rows.iter().map(|r| r.ordinal).collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+    let rec = |i: usize| rows[i].record.clone().unwrap();
+    assert_eq!(rec(0).smiles, "CCO");
+    assert_eq!(rec(0).label.as_deref(), Some("ethanol"));
+    assert_eq!(rec(2).label, None);
+    // Duplicate rows are separate rows with identical digests but distinct ordinals.
+    assert_eq!(rows[0].source_sha256, rows[1].source_sha256);
+    assert_ne!(rows[0].source_sha256, rows[3].source_sha256);
+    assert_eq!(
+        rows[0].source_sha256,
+        fd_chem::sha256_hex(b"CCO\tethanol\n")
+    );
+    assert_eq!(
+        (rows[1].byte_offset, rows[1].source_bytes),
+        (12, 12),
+        "offsets are physical byte positions"
+    );
+    assert!(rows.iter().all(|r| r.line_end == LineEnd::Lf));
+}
+
+#[test]
+fn smiles_crlf_and_final_row_without_newline_hash_exact_bytes() {
+    let rows = smi_ok(b"CCO\r\nCCN");
+    assert_eq!(rows[0].line_end, LineEnd::CrLf);
+    assert_eq!(rows[0].record.clone().unwrap().smiles, "CCO");
+    assert_eq!(rows[0].source_sha256, fd_chem::sha256_hex(b"CCO\r\n"));
+    assert_eq!(rows[0].source_bytes, 5);
+    assert_eq!(rows[1].line_end, LineEnd::Eof);
+    assert_eq!(rows[1].source_sha256, fd_chem::sha256_hex(b"CCN"));
+    assert_eq!(rows[1].ordinal, 2);
+    // A trailing newline does not create an extra empty row.
+    assert_eq!(smi_ok(b"CCO\n").len(), 1);
+    assert!(smi_ok(b"").is_empty());
+}
+
+#[test]
+fn smiles_bare_terminal_cr_is_content_not_a_crlf() {
+    let rows = smi_ok(b"CCO\r");
+    assert_eq!(rows[0].line_end, LineEnd::Eof);
+    assert_eq!(rows[0].source_bytes, 4);
+    assert_eq!(rows[0].source_sha256, fd_chem::sha256_hex(b"CCO\r"));
+    assert_eq!(rows[0].record, Err(Rej::InvalidSmilesByte));
+    let rows = smi_ok(b"CCO\tname\r");
+    assert_eq!(rows[0].record, Err(Rej::InvalidLabel));
+    // Terminated CRLF is unchanged.
+    assert_eq!(smi_ok(b"CCO\r\n")[0].line_end, LineEnd::CrLf);
+}
+
+#[test]
+fn smiles_credit_charges_owned_row_bytes_not_source_bytes() {
+    let rows = smi_ok(b"\nCCO\tlabel\n");
+    let fixed = std::mem::size_of::<SmilesRow>() + 64;
+    // A rejected blank row is one source byte but still owns a digest.
+    assert_eq!(rows[0].source_bytes, 1);
+    assert!(rows[0].intake_bytes() >= fixed);
+    assert!(rows[1].intake_bytes() >= fixed + "CCO".len() + "label".len());
+}
+
+#[test]
+fn smiles_row_errors_are_yielded_and_the_next_row_survives() {
+    let rows = smi_ok(b"CCO\n\n   \n\tid\nC C\nCCO\t\nCCO\ta\tb\nCCO\tbad\x01\n\xff\xfe\nCCN\n");
+    let kinds: Vec<_> = rows.iter().map(|r| r.record.clone().err()).collect();
+    assert_eq!(
+        kinds,
+        [
+            None,
+            Some(Rej::BlankLine),
+            Some(Rej::BlankLine),
+            Some(Rej::EmptySmiles),
+            Some(Rej::InvalidSmilesByte),
+            Some(Rej::EmptyLabel),
+            Some(Rej::TooManyFields),
+            Some(Rej::InvalidLabel),
+            Some(Rej::InvalidUtf8),
+            None,
+        ]
+    );
+    assert_eq!(rows[9].ordinal, 10);
+    assert_eq!(rows[8].source_sha256, fd_chem::sha256_hex(b"\xff\xfe\n"));
+    // Non-ASCII SMILES is rejected; non-ASCII label is metadata.
+    let rows = smi_ok("C\u{e9}\nCCO\t\u{b3b5}\n".as_bytes());
+    assert_eq!(rows[0].record, Err(Rej::InvalidSmilesByte));
+    assert_eq!(
+        rows[1].record.clone().unwrap().label.as_deref(),
+        Some("\u{b3b5}")
+    );
+}
+
+#[test]
+fn smiles_hard_limits_are_terminal_with_a_resumable_boundary() {
+    // Over-long line: rows before it are delivered, then one terminal error.
+    let mut data = b"CCO\nCCN\n".to_vec();
+    data.extend(std::iter::repeat_n(b'C', 600));
+    data.extend_from_slice(b"\nCCC\n");
+    let mut it = SmilesRows::new(Cursor::new(data), limits()).unwrap();
+    assert!(it.next().unwrap().is_ok() && it.next().unwrap().is_ok());
+    let e = it.next().unwrap().unwrap_err();
+    assert_eq!((e.kind, e.line), (K::LineTooLong { limit: 512 }, Some(3)));
+    assert!(it.next().is_none());
+    assert_eq!(it.boundary(), SmilesBoundary { rows: 2, bytes: 8 });
+
+    // Row cap counts rejected rows too.
+    let l = IntakeLimits {
+        max_records: 2,
+        ..limits()
+    };
+    let mut it = SmilesRows::new(Cursor::new(b"CCO\n\nCCN\n".to_vec()), l).unwrap();
+    assert!(it.next().unwrap().is_ok() && it.next().unwrap().is_ok());
+    let e = it.next().unwrap().unwrap_err();
+    assert_eq!((e.kind, e.line), (K::TooManyRecords { limit: 2 }, Some(3)));
+    assert_eq!(it.boundary().rows, 2);
+
+    // Total byte cap.
+    let l = IntakeLimits {
+        max_total_bytes: 6,
+        ..limits()
+    };
+    let r: Vec<_> = SmilesRows::new(Cursor::new(b"CCO\nCCN\nCCC\n".to_vec()), l)
+        .unwrap()
+        .collect();
+    assert_eq!(r.len(), 2);
+    assert_eq!(
+        r[1].as_ref().unwrap_err().kind,
+        K::TotalBytesExceeded { limit: 6 }
+    );
+}
+
+struct FailAfter(Cursor<Vec<u8>>);
+impl Read for FailAfter {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.0.read(buf)? {
+            0 => Err(std::io::Error::other("disk gone")),
+            n => Ok(n),
+        }
+    }
+}
+
+#[test]
+fn smiles_io_failure_after_rows_is_terminal_not_a_truncated_success() {
+    let reader = BufReader::with_capacity(4, FailAfter(Cursor::new(b"CCO\nCCN\n".to_vec())));
+    let mut it = SmilesRows::new(reader, limits()).unwrap();
+    assert!(it.next().unwrap().is_ok() && it.next().unwrap().is_ok());
+    let e = it.next().unwrap().unwrap_err();
+    assert!(matches!(e.kind, K::Io(_)));
+    assert!(it.next().is_none());
+    assert_eq!(it.boundary().rows, 2);
+}
+
+#[test]
+fn smiles_unterminated_long_stream_reads_incrementally() {
+    let served = Rc::new(Cell::new(0));
+    let reader = BufReader::with_capacity(
+        16,
+        Counting {
+            inner: std::io::repeat(b'C'),
+            served: served.clone(),
+        },
+    );
+    let e = SmilesRows::new(reader, limits())
+        .unwrap()
+        .find_map(Result::err)
+        .unwrap();
+    assert_eq!(e.kind, K::LineTooLong { limit: 512 });
+    assert!(served.get() <= 512 + 2 * 16, "served {}", served.get());
+
+    // Rows are pulled lazily: one row's worth of reads for one `next`.
+    let served = Rc::new(Cell::new(0));
+    let body: Vec<u8> = b"CCO\n".repeat(10_000);
+    let reader = BufReader::with_capacity(
+        16,
+        Counting {
+            inner: Cursor::new(body),
+            served: served.clone(),
+        },
+    );
+    let mut it = SmilesRows::new(
+        reader,
+        IntakeLimits {
+            max_records: 1 << 20,
+            ..limits()
+        },
+    )
+    .unwrap();
+    it.next().unwrap().unwrap();
+    assert!(served.get() <= 16, "served {}", served.get());
+}
+
+#[test]
+fn smiles_rows_flow_through_credit_without_dropping_rejections() {
+    let mut text = Vec::new();
+    for i in 0..40 {
+        if i % 7 == 3 {
+            text.extend_from_slice(b"\n");
+        } else {
+            text.extend_from_slice(format!("CCO\tm{i}\n").as_bytes());
+        }
+    }
+    let stream = SmilesRows::new(Cursor::new(text), limits()).unwrap();
+    let mut intake = BoundedIntake::new(stream, bp(4, 2048, 8, 4096)).unwrap();
+    let mut ordinals = Vec::new();
+    let mut held = Vec::new();
+    loop {
+        match intake.poll_batch().unwrap() {
+            Poll::Ready(b) => {
+                ordinals.extend(b.items.iter().map(|r| r.ordinal));
+                held.push(b.ticket);
+            }
+            Poll::Saturated { .. } => {
+                for t in held.drain(..) {
+                    intake.release(t).unwrap();
+                }
+            }
+            Poll::Exhausted => break,
+        }
+    }
+    for t in held.drain(..) {
+        intake.release(t).unwrap();
+    }
+    assert_eq!(ordinals, (1..=40).collect::<Vec<u64>>());
+    let s = intake.finish().unwrap();
+    assert!(s.saturated_polls > 0 && s.max_inflight_items <= 8 && s.max_inflight_bytes <= 4096);
+
+    // A hard error aborts the intake after the preceding rows were delivered.
+    let stream = SmilesRows::new(
+        Cursor::new(b"CCO\nCCN\n".to_vec()),
+        IntakeLimits {
+            max_records: 1,
+            ..limits()
+        },
+    )
+    .unwrap();
+    let mut intake = BoundedIntake::new(stream, bp(1, 1024, 4, 2048)).unwrap();
+    assert!(matches!(intake.poll_batch().unwrap(), Poll::Ready(_)));
+    let e = intake.poll_batch().unwrap_err();
+    assert_eq!(e.kind, K::TooManyRecords { limit: 1 });
 }

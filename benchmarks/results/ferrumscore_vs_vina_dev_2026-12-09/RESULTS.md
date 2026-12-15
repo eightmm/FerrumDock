@@ -81,7 +81,9 @@ FerrumScore’s ferrum-s0-eff-ff-2.2-v1 is a fixed-parameter physical profile. T
 
 ## Reproduction
 
-[CPU rerank launcher](rerank.sbatch) · [Rerank worker](rerank_worker.py) · [Analyzer](analyze.py) · [Scalar attempts](attempts.jsonl.xz) · [Environment](environment.json) · [Checksums](SHA256SUMS) · [Feasibility receipts](feasibility.json)
+[CPU rerank launcher](https://github.com/eightmm/FerrumDock/blob/acd814a656ee1d2f961a9d985ac10661b946b30c/benchmarks/results/ferrumscore_vs_vina_dev_2026-12-09/rerank.sbatch) · [Rerank worker](https://github.com/eightmm/FerrumDock/blob/acd814a656ee1d2f961a9d985ac10661b946b30c/benchmarks/results/ferrumscore_vs_vina_dev_2026-12-09/rerank_worker.py) · [Analyzer](https://github.com/eightmm/FerrumDock/blob/acd814a656ee1d2f961a9d985ac10661b946b30c/benchmarks/results/ferrumscore_vs_vina_dev_2026-12-09/analyze.py) · [Scalar attempts](attempts.jsonl.xz) · [Environment](environment.json) · [Checksums](SHA256SUMS) · [Feasibility receipts](feasibility.json)
+
+Historical note. The original study code, source digests, original checksums, reproduction commands and any study-specific launchers belong to the pinned pre-removal checkout. View the byte-exact original materials in the [original study directory](https://github.com/eightmm/FerrumDock/tree/acd814a656ee1d2f961a9d985ac10661b946b30c/benchmarks/results/ferrumscore_vs_vina_dev_2026-12-09). That commit pins these materials and does not identify the revision that built the measured binaries.
 
 ```sh
 SUITE=benchmarks/results/ferrumscore_vs_vina_dev_2026-12-09

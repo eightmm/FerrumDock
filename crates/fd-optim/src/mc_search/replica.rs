@@ -230,11 +230,17 @@ impl ReplicaController<'_> {
         round: usize,
         cancel: Option<&AtomicBool>,
     ) {
-        if !self.enabled || round % REPLICA_EXCHANGE_INTERVAL_V1 != 0 {
+        if !self.enabled || !round.is_multiple_of(REPLICA_EXCHANGE_INTERVAL_V1) {
             return;
         }
         let epoch = round / REPLICA_EXCHANGE_INTERVAL_V1 - 1;
-        for (ladder, chains) in task.chains.chunks_exact_mut(WIDTH).enumerate() {
+        for (ladder, chains) in task
+            .chains
+            .as_chunks_mut::<WIDTH>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             let offset = ladder * WIDTH;
             let statuses = &self.round[offset..offset + WIDTH];
             // Permanently uninitialized slots do not prevent the rest of the

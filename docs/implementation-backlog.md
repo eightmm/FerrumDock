@@ -13,11 +13,11 @@ The historical starting point is the [bootstrap](bootstrap-validation.md).
 
 | Area | Implemented | Remaining acceptance |
 | --- | --- | --- |
-| Fixed-pose evaluation | Vina/Vinardo CUDA direct and flexible grids, AD4 and FerrumScore S0 CUDA direct terms and atom gradients, CPU imported AutoGrid maps | Live CUDA comparisons for the new kernels, AD4 GPU grids and molecular search, extended FerrumScore profiles |
-| Local optimization | CPU direct bounded opt00 on AD4, FerrumScore S0 and declared-feature S1 with profile-specific pose and score output | CUDA minimization for these profiles |
+| Fixed-pose evaluation | Vina/Vinardo CUDA direct and flexible grids, AD4 CUDA direct terms and atom gradients, CPU imported AutoGrid maps | Live CUDA comparisons for the new kernels, AD4 GPU grids and molecular search |
+| Local optimization | CPU direct bounded opt00 on AD4 with profile-specific pose and score output | CUDA minimization for this profile |
 | Population search and devices | LGA and CSA reuse a persistent direct-RMSD coordinate bank on a selected device. Device-specific launch validation and driver-free diagnostics are available. | Resident candidate generation and selection, population-search multi-device equivalence and throughput |
 | Prepared chemistry | Ring membership from declared bonds and reproducible sampling of prepared ligand torsions with symmetry, stereo and RMSD checks | General raw-input chemistry perception and receptor conformer generation |
-| Result datasets | Single-seed `dock --parquet-dir`, bounded independent reader, atomic Linux publication, SDF/PDBQT/TSV export. Preview-2 adds CPU Vina/Vinardo search plus Ferrum S0 rescore with separate rankings and independent S0 FP64 replay. | S1/S2 feature and parameter replay, coordinate-changing refinement lineage, screen/ensemble output, multi-task restart/merge, larger workload qualification |
+| Result datasets | Single-seed `dock --parquet-dir`, bounded independent reader, atomic Linux publication, SDF/PDBQT/TSV export. Preview-2 datasets are no longer written or read | Coordinate-changing refinement lineage, screen/ensemble output, multi-task restart/merge, larger workload qualification |
 
 [AD4 molecular evidence](ad4-scoring-parity.md), [CLI contracts](cli-and-artifacts.md), [Release gates](release-checklist.md)
 
@@ -79,7 +79,7 @@ and downstream docking recovery remain unmeasured.
 | FD-012 | Out of scope | External AI rescoring removed; native direct scoring/refinement remains. Do not reactivate without an explicit new owner decision. |
 | FD-013 | Checklist current | Rust and Python policy CI are implemented. FerrumDock adopted Apache-2.0 for its own code on 2026-12-07. FD-013 still requires a clean-machine rehearsal on a second host, reproducibility CI evidence, final bundled PTX/cuda-oxide notices, and confirmation of the banner rights in `docs/assets`. The embedded Richardson Top8000 rotamer data retain CC BY 4.0 and are excluded from the Apache-2.0 grant. [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES) [D-015](open-decisions.md#d-015--q-019-resolution) [Release checklist](release-checklist.md) |
 | FD-014.01/.02 | Vina/Vinardo CPU and CUDA profiles | CPU reference and profile oracle, CPU/CUDA grids, `score-complex`, `dock`, and `screen` with `--scoring vinardo`. [Crystal-pose comparison](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison) |
-| FD-014.03/.04 | CPU pair, grid, `.map`, F0/F1 implemented | `score-pair --ad4` exposes typed AD4.2 pair energy and Cartesian gradients; `fd_scoring::ad4_grid` provides a binned CPU FP64 trilinear AD4 grid and `ad4_map` parses AutoGrid `.map` files. `fd_scoring::custom` adds seven composable CPU terms plus `ElementRadialProfile` and `ElementFeatureProfile`. AD4 GPU grids/docking remain unimplemented. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
+| FD-014.03/.04 | CPU pair, grid, `.map`, F0/F1 implemented | `score-pair --ad4` exposes typed AD4.2 pair energy and Cartesian gradients; `fd_scoring::ad4_grid` provides a binned CPU FP64 trilinear AD4 grid and `ad4_map` parses AutoGrid `.map` files. `fd_scoring::custom` adds seven composable CPU terms plus `ElementRadialProfile` and `ElementFeatureProfile`. Experimental single-seed AD4 grid docking (`dock --scoring ad4`) runs on CPU or CUDA, without AD4 screening or multi-seed docking. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
 | Raw-input gateway and preparation | Library and CLI implemented | `inspect-input` covers PDB, PDBQT, both SDF versions via `sdf`, mmCIF `_atom_site` and single-frame XYZ. XYZ remains `inspected-only` without policy enforcement because it carries no chain, bond or model state. `prepare-input` runs an external adapter and validates its `fdmol-v1` and PDBQT output. [Gateway](../crates/fd-chem/src/gateway.rs), [preparation runner](../crates/fd-chem/src/prep_adapter.rs) |
 | Heterogeneous CUDA layout (PR #12 and Wave H) | Library candidates | `fd-cuda::heterogeneous` packs independent ligands and chains; `hetero_dispatch` adds host-side planning and `resident_mc` adds library-side contracts for bounded GPU MC chunks. A single launch spanning distinct ligand layouts and CLI integration remain open. [Device search](device-resident-search-next.md) |
 | Geometry scaling (PR #13) | CPU reference | `fd-core::geometry_metric` and `ScaledObjective` have fixed-chart derivative tests. Molecular integration and matched-quality ablations remain open. [Geometry experiment](geometry-aware-optimizer.md) |
@@ -357,14 +357,9 @@ The profile and adapter contracts are in
 | FD-014.03 | .01 | AD4 profile if prioritized | **CPU pair + grid + map reader implemented:** typed AD4.2 radial energies and Cartesian gradients (`ad4`), CPU FP64 trilinear grid (`ad4_grid`) with `ReceptorCellList` binning, and strict AutoGrid `.map` parser/evaluator (`ad4_map`). AD4 GPU grids and `dock`/`screen` integration remain open |
 | FD-014.04 | .01 | Documented custom term/weight extension mechanism | **CPU pair scope + F0/F1 profiles implemented:** validated weighted combinations of Gaussian, repulsion, hydrophobic, H-bond, Lennard-Jones 12–6, electrostatic and desolvation terms plus `ElementRadialProfile` and `ElementFeatureProfile` (`custom`), with Cartesian derivatives. Device and molecular-search integration remain open |
 
-The opt-in CPU Ferrum S0/S1/S2 refinement path records the original Vina/Vinardo
-grid score and objective per retained candidate, and the Ferrum physical score
-and box-inclusive objective for the written pose. S2 uses the shared CPU FP64
-evaluator with graph-bound v2 features and a supplied parameter file. Artifact
-regression tests cover scorer identities, candidate lineage and objective
-arithmetic. The S2 docking case uses declared fixture rings and synthetic
-parameters to check feature schema enforcement and exact-byte provenance.
-[Refinement artifact fields](cli-and-artifacts.md#ferrum-refinement-artifacts)
+The FerrumScore S0/S1/S2 runtime, including its CPU refinement path, is removed.
+No further S0/S1/S2 work is planned.
+[Historical artifact note](cli-and-artifacts.md#ferrum-refinement-artifacts)
 
 ## WS20 — External double-ensemble docking (Wave O18)
 

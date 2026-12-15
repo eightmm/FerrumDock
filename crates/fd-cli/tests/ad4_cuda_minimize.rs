@@ -1,6 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
+
 fn run(out_dir: &Path, extra: &[&str]) -> Output {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/3ptb");
     Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
@@ -24,11 +28,12 @@ fn run(out_dir: &Path, extra: &[&str]) -> Output {
         .unwrap()
 }
 
-fn destination(case: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "fd-ad4-cuda-minimize-{}-{case}",
-        std::process::id()
-    ))
+/// An exclusively owned directory and its uncreated `out` destination, which
+/// lives only as long as the owner.
+fn destination(case: &str) -> (Scratch, PathBuf) {
+    let owner = Scratch::new(&format!("fd-ad4-cuda-minimize-{case}"));
+    let out = owner.0.join("out");
+    (owner, out)
 }
 
 #[test]
@@ -46,7 +51,7 @@ fn cuda_ad4_grid_requires_explicit_opt00_budget_before_creating_output() {
             "",
         ),
     ] {
-        let out_dir = destination(case);
+        let (_out_owner, out_dir) = destination(case);
         let result = run(&out_dir, extra);
         assert!(!result.status.success());
         assert!(String::from_utf8_lossy(&result.stderr).contains(message));
@@ -57,7 +62,7 @@ fn cuda_ad4_grid_requires_explicit_opt00_budget_before_creating_output() {
 #[test]
 #[ignore = "requires a live NVIDIA GPU and bundled Rust PTX"]
 fn live_cuda_ad4_grid_budget_one_publishes_replayed_pose() {
-    let out_dir = destination("live");
+    let (_out_owner, out_dir) = destination("live");
     let result = run(&out_dir, &["--local-evals", "1", "--spacing", "0.5"]);
     assert!(
         result.status.success(),
@@ -80,5 +85,4 @@ fn live_cuda_ad4_grid_budget_one_publishes_replayed_pose() {
     }
     assert!(out_dir.join("poses.pdbqt").is_file());
     assert!(out_dir.join("poses.sdf").is_file());
-    std::fs::remove_dir_all(out_dir).unwrap();
 }

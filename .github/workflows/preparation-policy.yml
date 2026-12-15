@@ -1,13 +1,21 @@
 name: preparation-policy tests
 on:
   push:
+    branches: [main]
+    tags: ['**']
     paths:
       - 'tools/prepare_input.py'
+      - 'tools/stage_linux.py'
+      - 'benchmarks/ops_qualification.py'
+      - 'tools/release/notices.py'
       - 'tools/tests/**'
       - '.github/workflows/preparation-policy.yml'
   pull_request:
     paths:
       - 'tools/prepare_input.py'
+      - 'tools/stage_linux.py'
+      - 'benchmarks/ops_qualification.py'
+      - 'tools/release/notices.py'
       - 'tools/tests/**'
       - '.github/workflows/preparation-policy.yml'
 permissions:

@@ -58,11 +58,33 @@ configuration.
 On an allocated Linux GPU host, build the release CLI and run
 `python3 benchmarks/screen_scaling.py --gpus 4 --out /path/to/new-run`.
 The default runs three fresh processes per condition on four distinct
-prepared complexes and repeated seeds. Strong scaling holds all tasks fixed.
-Weak scaling uses 16 tasks per selected device. Each trial records the
-command and full-process elapsed time. The audit checks physical PCI devices,
-ordinal use, exact task IDs, evaluation counts, configuration and pose/score
-files against the single-device baseline. The report retains failed trials
-and reports medians and ranges after all trials pass. A single-device run
-uses `--gpus 1`. This runner measures offline throughput. It does not sample
-live GPU occupancy or task-completion latency.
+prepared complexes and repeated seeds. Widths are 1, 2 and 4 devices, up to
+`--gpus`. Width 1 runs the static schedule only, and wider runs use static and
+dynamic. With `N` tasks per GPU (`--tasks-per-gpu`, default 16), strong scaling
+runs the same `N` × `--gpus` tasks at every width. Weak scaling runs the first
+`N` × width tasks of that list. Tasks cycle through the four complexes, and the
+seed starts at 100 and increases by one after each cycle. Every trial uses
+resident MC with exhaustiveness 8, 16 MC steps and 128 local evaluations.
+
+Each trial records the command, full-process elapsed time and the child's own
+resource usage:
+
+- `host_peak_rss_bytes` is the child's peak RSS from `wait4`. Earlier children
+  do not count, but on Linux the launcher's own peak RSS can set a floor, so
+  treat the value as an upper bound. It is null when unavailable, including on
+  other platforms.
+- `user_cpu_seconds` and `system_cpu_seconds` are the child's CPU times from
+  the same `wait4` record.
+- `cpu_affinity` lists the CPUs allowed to the child, read just after it
+  starts, or is null when unavailable.
+
+The audit checks physical PCI devices, ordinal use, exact task IDs, evaluation
+counts, configuration and pose/score files against the single-device baseline.
+Every run must also report the `search_execution` that its command requested
+and integer values for all native effort counters. A run that claims another
+mode, such as `resident-lga` with null counters, fails. The runner stops at the
+first failed trial, keeps it in the report, and reports medians and ranges only
+after all trials pass. A single-device run uses `--gpus 1`. If CUDA exposes
+fewer devices than requested, the run fails before any trial starts. This
+runner measures offline throughput. It does not sample live GPU occupancy or
+task-completion latency.

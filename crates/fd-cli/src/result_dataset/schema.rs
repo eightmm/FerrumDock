@@ -68,12 +68,8 @@ pub(super) fn fingerprint(version: &str, table: &str, fields: &Fields) -> Result
 
 fn signature(version: &str, table: &str) -> Result<&'static str> {
     let signatures = match (version, table) {
-        (MIXED_SCHEMA, mixed::TABLE) => include_str!("mixed.schema"),
-        (MIXED_SCREEN_SCHEMA, mixed::TABLE) | (SCREEN_SCHEMA | MIXED_SCREEN_SCHEMA, "tasks") => {
-            include_str!("screen.schema")
-        }
-        (SCHEMA | MIXED_SCHEMA, _)
-        | (SCREEN_SCHEMA | MIXED_SCREEN_SCHEMA, "molecules" | "conformers" | "poses") => {
+        (SCREEN_SCHEMA, "tasks") => include_str!("screen.schema"),
+        (SCHEMA, _) | (SCREEN_SCHEMA, "molecules" | "conformers" | "poses") => {
             include_str!("preview.schema")
         }
         _ => return Err("unsupported result schema".into()),

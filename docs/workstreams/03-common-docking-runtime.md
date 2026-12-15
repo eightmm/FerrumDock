@@ -67,7 +67,7 @@ their original revision, not evidence that this evaluator is missing today.
 | Boundary | Required resolved information |
 | --- | --- |
 | System | Component composition independent of receptor/ligand role; graph/map and chemical-state digest; rigid-receptor geometry; selected water/ion membership; required parameter coverage. |
-| Profile | Distinct scoring and solvent model/version/hash, complete charge/LJ/solvent-radius/H conventions and active component list. The existing S0/S1 definitions and Vina/Vinardo/AD4 retain their identities. |
+| Profile | Distinct scoring and solvent model/version/hash, complete charge/LJ/solvent-radius/H conventions and active component list. Vina/Vinardo/AD4 retain their identities. |
 | Environment | Actual supported dielectric, temperature, salt and boundary conventions, with units; preparation state/pH provenance where relevant. Reject requested conditions that the model cannot evaluate. |
 | Reference | Frozen isolated receptor and ligand-reference identities/energies, microstate, coordinate frame and comparison scope. A per-seed sampled minimum cannot become a shared unbound reference. |
 | Execution | Energy, Cartesian gradient, projected gradient, minimize, search, direct/grid, CPU/CUDA and precision capabilities independently. Evidence is specific to composition, chemistry and model. |

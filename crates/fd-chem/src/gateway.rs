@@ -1401,7 +1401,9 @@ fn property_entries(
         return Err(malformed());
     }
     pairs
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| match pair {
             [atom, value] if *atom >= 1 && *atom as usize <= atom_count => {
                 Ok((*atom as usize, *value))
@@ -1410,7 +1412,6 @@ fn property_entries(
                 line.number,
                 SdfErrorKind::PropertyAtomOutOfRange { atom: *atom },
             )),
-            _ => Err(malformed()),
         })
         .collect()
 }
@@ -3260,7 +3261,7 @@ fn read_atom_site_rows(
         error
     })?;
     let width = tags.len();
-    if values.len() % width != 0 {
+    if !values.len().is_multiple_of(width) {
         return Err(PdbError {
             line: last_line,
             kind: PdbErrorKind::MmcifMalformedLoop {

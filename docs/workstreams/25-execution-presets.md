@@ -9,7 +9,7 @@ This is the policy/product layer above #22/#46, not a new runtime or search fami
 
 - Main currently supports Vina/Vinardo dock/screen, host-controlled MC/LGA/CSA, opt00–03, explicit resident MC for opt00/01, DOF-scaled auto budgets and CPU direct refinement. The CLI already exposes many independent flags.
 - 432-run CPU pilot (benchmarks/search_policy_cpu_report.md) favors LGA top-1 in four prepared complexes at its experimental local-search rate 1.0; this is not the normal LGA policy or GPU evidence. Keep MC/opt00 and existing defaults unchanged.
-- #46 owns the capability resolver and native score/minimize API; #47/#48 own AD4/FerrumScore profile definitions and native compute; #49 owns resident/ragged execution; #29 and #38 own isolated optimizer/initialization studies; #31 owns scientific confirmation. Consume their outputs; do not duplicate.
+- #46 owns the capability resolver and native score/minimize API; #47 owns AD4 profile definitions and native compute; #49 owns resident/ragged execution; #29 and #38 own isolated optimizer/initialization studies; #31 owns scientific confirmation. Consume their outputs; do not duplicate.
 - No external AI rescoring, C++ CUDA fallback, calibration/fitting (#40), learned router, hidden scoring change or new data acquisition.
 
 ## S25-01 — Resolve a versioned preset into an immutable request
@@ -60,7 +60,7 @@ a preset definition digest, per-field provenance, shared resolution with
 
 ## S25-02 — Select candidate recipes without a factorial explosion
 
-Use the existing benchmark engine and frozen protocol in #31. First select local solver L* at equal actual work and time (#29); compare MC/LGA/CSA with shared starts and that solver (#23/#43/#49); then at most one initialization/staged-effort ablation (#38). Only after native CPU/CUDA score and minimization closure test scorer-specific recipes with fixed declared parameters. Do not sweep every combination or treat S0/S1/AD4/Vina objective values as comparable.
+Use the existing benchmark engine and frozen protocol in #31. First select local solver L* at equal actual work and time (#29); compare MC/LGA/CSA with shared starts and that solver (#23/#43/#49); then at most one initialization/staged-effort ablation (#38). Only after native CPU/CUDA score and minimization closure test scorer-specific recipes with fixed declared parameters. Do not sweep every combination or treat AD4/Vina objective values as comparable.
 
 - Candidate workloads: latency-sensitive single ligand, mixed-library throughput, high-DOF difficult ligand, externally prepared ensemble. Keep fixed work and fixed wall time analyses separate; include setup, refinement, I/O and failure rates. For each workload document candidate definitions and comparison invariants before execution.
 - Use existing authorized prepared fixtures first; broader independent confirmation follows #31 only if data use is authorized. Record all planned task/seed outcomes, independent symmetry RMSD and pose validity, top-1/top-K, measured E/G calls, wall time, memory, failures and uncertainty. Never use reference RMSD as an inference feature.

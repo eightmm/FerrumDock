@@ -14,13 +14,12 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from stage_linux import (  # noqa: E402
-    FIXTURE, ROOT, TARGET, archive, check_fixture_score, elf_info, file_digest,
-    kernel_identity, output,
+    FIXTURE, ROOT, TARGET, TOOLCHAIN, archive, check_fixture_score, elf_info,
+    file_digest, kernel_identity, output,
 )
 
 from release.notices import json_bytes, third_party  # noqa: E402
 
-TOOLCHAIN = "1.85.1"
 CARGO = ["cargo", f"+{TOOLCHAIN}"]
 KERNEL_MANIFEST = ROOT / "kernels/rust-ptx/manifest.json"
 NOTICE = Path(__file__).with_name("NOTICE.txt")

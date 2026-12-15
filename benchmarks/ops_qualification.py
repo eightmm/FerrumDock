@@ -24,6 +24,9 @@ SNAPSHOT_SCHEMA = "fd-ops-snapshot-v1"
 SUMMARY_SCHEMA = "fd-ops-summary-v1"
 ARTIFACTS = {"scores.tsv", "poses.pdbqt", "poses.sdf"}
 TERMINAL = ("completed", "failed", "cancelled")
+PHASE_TIMINGS = tuple(f"{name}_ms_total" for name in (
+    "prepare", "grid_build", "grid_build_failed", "search", "refine_direct", "write", "task_phases",
+    "cuda_kernel", "cuda_htod", "cuda_dtoh", "cuda_grid_kernel"))
 
 
 def require(condition, message):
@@ -245,6 +248,42 @@ def check_identity(actual, expected, label):
     require(type(actual) is type(expected) and actual == expected, f"{label} mismatch")
 
 
+def stage_profile(batch, width):
+    """Raw --profile-stages values; summed intervals may overlap and exceed wall time."""
+    peak = "managed_host_charge_peak_bytes"
+    reused = None
+    if "verified_tasks_reused" in batch:
+        reused = integer(batch["verified_tasks_reused"], "verified_tasks_reused")
+        require(reused <= integer(batch["accounting"]["tasks_total"], "tasks_total"),
+                "verified_tasks_reused exceeds tasks_total")
+    if "stage_profile_ms" not in batch:
+        require(peak not in batch, f"{peak} without stage_profile_ms")
+        return None
+    stages = object_value(batch["stage_profile_ms"], "stage_profile_ms")
+    timings = object_value(batch["stage_timing_ms"], "stage_timing_ms")
+    profile = {
+        "total_ms": number(batch["total_ms"], "total_ms"),
+        "stage_profile_ms": {label_text(key, "profile stage"): number(value, f"stage {key}")
+                             for key, value in stages.items()},
+        "stage_timing_ms": {key: number(timings[key], key) for key in PHASE_TIMINGS},
+    }
+    # The producer reports scheduler charges (not process RSS) only for CPU or one device.
+    if width <= 1:
+        profile[peak] = integer(batch[peak], peak)
+    else:
+        require(peak not in batch, f"{peak} reported for multiple devices")
+    if reused is not None:
+        profile["verified_tasks_reused"] = reused
+    if reused:
+        # Restored task records feed stage_timing_ms, except failed grid builds, which are run-local.
+        profile["mixed_timing_scope"] = {
+            **{key: "current_invocation" for key in ("total_ms", "stage_profile_ms", peak) if key in profile},
+            "stage_timing_ms": "reused_and_current_tasks",
+            "stage_timing_ms.grid_build_failed_ms_total": "current_invocation",
+        }
+    return profile
+
+
 def audit_screen(root, row, host, ptx, request, tasks, gpu):
     evidence = object_value(row["screen"], "screen evidence")
     out_dir = local_path(root, evidence["out_dir"], directory=True)
@@ -321,7 +360,7 @@ def audit_screen(root, row, host, ptx, request, tasks, gpu):
         check_identity(accounting[key], expected, f"native screen {key}")
     require(accounting["pipeline_drained"] is True and accounting["credits_released"] is True,
             "native screen pipeline did not drain or release credits")
-    return counts, loads, failures, signatures
+    return counts, loads, failures, signatures, stage_profile(batch, len(gpu))
 
 
 def validate_metrics(row, tasks, counts, gpu):
@@ -417,7 +456,7 @@ def measured_row(root, row, host, ptx):
             number(device[key], key)
         gpu[ordinal] = device.copy()
     require(len(gpu) == width, "per-device telemetry does not match requested width")
-    counts, loads, failures, signatures = audit_screen(root, row, host, ptx, request, tasks, gpu)
+    counts, loads, failures, signatures, profile = audit_screen(root, row, host, ptx, request, tasks, gpu)
     for ordinal, device in gpu.items():
         device["completed"] = loads[ordinal]
     metrics = validate_metrics(row, tasks, counts, gpu)
@@ -428,6 +467,8 @@ def measured_row(root, row, host, ptx):
         "loaded_ptx_sha256": row["loaded_ptx_sha256"], "failures": failures,
         "qualified": not failures and all(loads[ordinal] > 0 for ordinal in gpu),
     }
+    if profile is not None:
+        result["stage_profile"] = profile
     if row["kind"] == "sustained":
         result["sustained"] = validate_sustained(row, tasks, metrics, gpu)
     return result, request, signatures
@@ -698,6 +739,28 @@ def markdown(summary):
                                 "H2D ms", "D2H ms", "Compute ms"),
                                ((run, d["ordinal"], d["completed"], d["high_water_bytes"], d["min_free_bytes"],
                                  d["h2d_ms"], d["d2h_ms"], d["compute_ms"]) for run, d in gpu_metrics)))
+        profiled = [(r, r["stage_profile"]) for r in measured if "stage_profile" in r]
+        if profiled:
+            lines.extend(["", "## Stage profiles", "",
+                          "Stage and phase times are summed intervals that may overlap; "
+                          "they are not a critical-path breakdown. "
+                          "Managed host charge is scheduler accounting, not host RSS."])
+            lines.extend(f"\n**Mixed timing scope in {cell(r['id'])}.** "
+                         f"{p['verified_tasks_reused']} verified task(s) were reused. "
+                         "`stage_timing_ms` covers reused and current tasks, except "
+                         "`grid_build_failed_ms_total`. That field, screen total, `stage_profile_ms` "
+                         "and managed host charge cover the current invocation only."
+                         for r, p in profiled if "mixed_timing_scope" in p)
+            lines.extend(table(("Run", "GPUs", "Evidence wall s", "Screen total ms", "Managed host charge peak B",
+                                "Verified tasks reused"),
+                               ((r["id"], r["gpu_count"], r["metrics"]["wall_seconds"], p["total_ms"],
+                                 p.get("managed_host_charge_peak_bytes"), p.get("verified_tasks_reused"))
+                                for r, p in profiled)))
+            # str() keeps the JSON precision that cell() would round to four digits.
+            lines.extend(table(("Run", "Section", "Field", "Summed ms"),
+                               ((r["id"], section, name, str(value)) for r, p in profiled
+                                for section in ("stage_profile_ms", "stage_timing_ms")
+                                for name, value in p[section].items())))
         failures = [(r["id"], task_id, reason) for r in measured for task_id, reason in r["failures"].items()]
         if failures:
             lines.extend(["", "## Terminal failures"])

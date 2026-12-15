@@ -71,16 +71,21 @@ pub(in crate::result_dataset) struct Dataset {
 
 impl Dataset {
     pub(super) fn is_screen(&self) -> bool {
-        matches!(self.schema.as_str(), SCREEN_SCHEMA | MIXED_SCREEN_SCHEMA)
+        self.schema == SCREEN_SCHEMA
     }
 
     pub(super) fn is_canonical(&self) -> bool {
         self.schema == canonical::SCHEMA_ID
     }
+}
 
-    pub(super) fn is_mixed(&self) -> bool {
-        matches!(self.schema.as_str(), MIXED_SCHEMA | MIXED_SCREEN_SCHEMA)
+/// SHA-256 of a dataset's bounded `manifest.json`, read without following links.
+pub(in crate::result_dataset) fn manifest_sha256(root: &Path) -> Result<String> {
+    if !fs::symlink_metadata(root)?.is_dir() {
+        return Err("dataset root must be a directory".into());
     }
+    let bytes = read_limited(&mut regular(&root.join("manifest.json"), 8192)?, 8192)?;
+    Ok(sha256_hex(&bytes))
 }
 
 pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
@@ -98,18 +103,14 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
     )?;
     let schema = take_string(&mut fields, "schema")?;
     let canonical = schema == canonical::SCHEMA_ID;
-    if !(canonical
-        || matches!(
-            schema.as_str(),
-            SCHEMA | MIXED_SCHEMA | SCREEN_SCHEMA | MIXED_SCREEN_SCHEMA
-        ))
+    if !(canonical || matches!(schema.as_str(), SCHEMA | SCREEN_SCHEMA))
         || take_string(&mut fields, "chunk_id")? != CHUNK
     {
         return Err("unsupported result schema or chunk".into());
     }
     let run_id = take_string(&mut fields, "run_id")?;
     let status = take_string(&mut fields, "status")?;
-    let screen = matches!(schema.as_str(), SCREEN_SCHEMA | MIXED_SCREEN_SCHEMA);
+    let screen = schema == SCREEN_SCHEMA;
     let alternate_status = match (canonical, screen) {
         (true, _) => "completed",
         (false, true) => "failed",
@@ -127,8 +128,7 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
         return Err("tables must be an array".into());
     };
     reject_unknown(&fields, "manifest")?;
-    let mixed = matches!(schema.as_str(), MIXED_SCHEMA | MIXED_SCREEN_SCHEMA);
-    if entries.len() != TABLES.len() + usize::from(mixed) {
+    if entries.len() != TABLES.len() {
         return Err("unexpected result table count".into());
     }
     let mut tables = Vec::new();
@@ -140,7 +140,7 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
         let length = u64::from(take_serial(&mut fields, "bytes")?);
         let hash = take_string(&mut fields, "sha256")?;
         reject_unknown(&fields, "table descriptor")?;
-        if !(TABLES.contains(&kind.as_str()) || (mixed && kind == mixed::TABLE))
+        if !TABLES.contains(&kind.as_str())
             || !kinds.insert(kind.clone())
             || !digest(&hash)
             || !(12..=MAX_FILE_BYTES).contains(&length)
@@ -153,10 +153,10 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
             match (screen, kind.as_str()) {
                 (true, "molecules" | "conformers") => rows <= 2 * screen::MAX_TASKS,
                 (true, "tasks") => (1..=screen::MAX_TASKS).contains(&rows),
-                (true, "poses" | mixed::TABLE) => rows <= screen::MAX_POSES,
+                (true, "poses") => rows <= screen::MAX_POSES,
                 (false, "molecules" | "conformers") => rows == 2,
                 (false, "tasks") => rows == 1,
-                (false, "poses" | mixed::TABLE) => {
+                (false, "poses") => {
                     rows <= MAX_POSE_ATOMS && (rows == 0) == (status == "no_valid_pose")
                 }
                 _ => false,

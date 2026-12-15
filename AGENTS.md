@@ -18,7 +18,7 @@ and final rescoring boundaries. First finish GPU-resident search, heterogeneous
 ligand batching, bounded end-to-end streaming and real multi-GPU validation,
 alongside chemistry and comparator validation. External AI rescoring is out of
 scope: do not restore the removed subprocess/CLI/ML path. Native AI inference
-and data fitting (#40) remain deferred. Complete fixed-parameter FerrumScore,
+and data fitting remain deferred. Complete
 AD4 and native CUDA score/minimize/dock/refinement capabilities; retain CPU
 FP64 references and optional chemistry preparation. Do not introduce a UI, service framework, cluster
 manager, broad plugin ABI, or a new chemistry toolkit without an assigned need.
@@ -70,7 +70,7 @@ rewrite.
 | `fd-chem` | Source identity, prepared graph, parsing, contextual typing, provenance |
 | `fd-scoring` | Profile parameters, direct/grid objective, analytic derivatives, reporting |
 | `fd-optim` | Optimizers, Monte Carlo reference/controller, candidate diversity, scheduler |
-| `fd-cuda`, `kernels/` | CUDA driver/context, checked ABI, packed arrays and the native CUDA kernels that own device inner loops (Rust-authored, bundled PTX). Use the checked Rust ABI and preserve CUDA validation gates in [CUDA Rust migration](docs/cuda-rust-migration.md). Keep the CUDA Rust toolchain isolated outside the root Rust 1.85.1 offline workspace |
+| `fd-cuda`, `kernels/` | CUDA driver/context, checked ABI, packed arrays and the native CUDA kernels that own device inner loops (Rust-authored, bundled PTX). Use the checked Rust ABI and preserve CUDA validation gates in [CUDA Rust migration](docs/cuda-rust-migration.md). Keep the CUDA Rust toolchain isolated outside the root offline workspace (pinned host Rust 1.100.1) |
 | `fd-cli` | Command validation, runtime integration, manifests, output, user diagnostics |
 | `fixtures/`, `benchmarks/` | Pinned scientific fixtures, reproducible comparisons and evidence |
 | Optional preparation tools | Local chemistry preparation and comparator runs. Prepared-only core builds independently |
@@ -195,12 +195,14 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline
 cargo test -p fd-cuda --example fd009_optimizer_bench --locked --offline
+cargo test -p fd-cli --example search_policy_bench --locked --offline
 cargo build --release --locked --offline -p fd-cli
 cargo run -p fd-cli --locked --offline -- status
 cargo run -p fd-cli --locked --offline -- --help
 ```
 
-Use the pinned Rust 1.85.1 toolchain. Run the Python policy checks when changing
+Use the pinned Rust 1.100.1 host toolchain, the only host compiler for these
+checks. Run the Python policy checks when changing
 the optional preparation bridge or comparator.
 
 ```sh

@@ -41,11 +41,11 @@ difficult compounds or silently reducing starts is not success.
   Automatic receptor conformer generation is not established there.
 - fd-core pose/kinematics and fd-optim stratified_init/RMSD/optimizers are
   reusable; acyclic torsion DOFs preserve rigid-fragment geometry and cannot
-  generate ring puckers from scratch. Existing FerrumScore S0/S1 pair terms
+  generate ring puckers from scratch. Existing docking pair terms
   do not constitute an all-atom bonded force field.
 - #30 owns source/prepared/output identity, chemistry policy, cache, streaming
   and recovery infrastructure; #26/#47 traditional profile parity and #28/#48
-  FerrumScore term semantics; #38 initialization selection; #44/#49 ensemble
+  term semantics of the retired FerrumScore; #38 initialization selection; #44/#49 ensemble
   execution and common ranking; #22/#46 common runtime; #25/#53 resource and
   worker coordination; #54–59 result schema/export/commit; #31/#51/#52 evidence.
   Implement extensions within these boundaries, not another graph/scheduler/
@@ -76,14 +76,14 @@ ring flexibility and nonstandard chemistry behind tested capability rows.
 Macrocycle geometry generation is not proof of ring-closure docking.
 RNA/DNA and special chemistry follow existing #30 extensions; not blanket
 native support. Explicit H vs united-atom policy and charge transfer are
-scorer-specific. Gasteiger/MMFF/formal charges and AD/XS/Ferrum types never
+scorer-specific. Gasteiger/MMFF/formal charges and AD/XS types never
 substitute silently. No default state changes for native vs reference.
 
 ## Implementation lanes
 
 | Lane | Scope | Gate |
 | --- | --- | --- |
-| A [P0] | Native ligand 3D SDF graph, aromaticity/valence/stereo, H, charges, AD/XS/Ferrum typing and torsion tree; in-memory prepared boundary | Exact supported graph, mapping and scorer conformance; no fake PDBQT |
+| A [P0] | Native ligand 3D SDF graph, aromaticity/valence/stereo, H, charges, AD/XS typing and torsion tree; in-memory prepared boundary | Exact supported graph, mapping and scorer conformance; no fake PDBQT |
 | B [P0/P1] | Prepared ligand native 3D conformer sampling, constrained relaxation, intramolecular force-field objective and diversity | Reuse kinematics and optimizer; stage validated Cartesian bonded FF; preserve source conformer |
 | C [P1] | SMILES/2D SDF graph to 3D distance geometry/ETKDG-like conformer generation; evaluate sci-form | Matched chemical coverage, independent stereo/energy/geometry and embedding benchmark |
 | D [P0/P1] | Standard protein native receptor preparation and residue template validation | Same heavy coordinates/state, explicit unsupported chemistry |
@@ -100,7 +100,7 @@ or implement small missing primitives; no adoption by assertion. sci-form
 (https://github.com/jigonzalez930209/sci-form) advertises Rust embedding/FF,
 and dunbrack (https://docs.rs/dunbrack/) offers backbone-dependent rotamer
 queries. Both are candidates, not validated dependencies. Pin actual revision,
-audit code/data/parameter redistribution licenses, MSRV 1.85.1, dependency
+audit code/data/parameter redistribution licenses, root MSRV 1.100.1, dependency
 and build footprint, determinism, failure behavior, independent scientific
 tests, and locked offline provisioning; no silent toolchain upgrade. No
 mandatory C++/Python binding in final native path. Use small feature set and

@@ -3,7 +3,8 @@
 //!
 //! An entry is `<cache-dir>/<key>/{<kind>.pdbqt,<kind>.fdmol,preparation.json,
 //! entry.json}`. The key hashes the schema/tool version, operation kind, raw
-//! input digest and normalized options. Hits are re-verified (sidecar, file
+//! input digest, normalized options and a build-time preparation fingerprint.
+//! Hits are re-verified (sidecar, file
 //! digests and an in-memory `prepare_molecule` reload); a damaged entry is an
 //! error, never silently recomputed or trusted.
 
@@ -14,7 +15,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-const SCHEMA: &str = "native-prep-cache-v1";
+const SCHEMA: &str = "native-prep-cache-v2";
+const PREP_BUILD_ID: &str = env!("FD_NATIVE_PREP_BUILD_ID");
 const REPORT_NAME: &str = "preparation.json";
 const SIDECAR_NAME: &str = "entry.json";
 const MAX_ENTRY_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -65,9 +67,18 @@ pub(crate) struct Cache {
 }
 
 pub(crate) fn cache_key(kind: Kind, input_sha256: &str, normalized_options: &str) -> String {
+    cache_key_for_build(kind, input_sha256, normalized_options, PREP_BUILD_ID)
+}
+
+fn cache_key_for_build(
+    kind: Kind,
+    input_sha256: &str,
+    normalized_options: &str,
+    build_id: &str,
+) -> String {
     sha256_hex(
         format!(
-            "{SCHEMA}\0{}\0{}\0{input_sha256}\0{normalized_options}",
+            "{SCHEMA}\0{}\0{build_id}\0{}\0{input_sha256}\0{normalized_options}",
             env!("CARGO_PKG_VERSION"),
             kind.label()
         )
@@ -77,7 +88,7 @@ pub(crate) fn cache_key(kind: Kind, input_sha256: &str, normalized_options: &str
 
 fn sidecar_text(kind: Kind, key: &str, bundle: &Bundle) -> String {
     format!(
-        "{{\n  \"schema\": \"{SCHEMA}\",\n  \"tool_version\": \"{}\",\n  \"kind\": \"{}\",\n  \"key\": \"{key}\",\n  \"{}_sha256\": \"{}\",\n  \"{}_sha256\": \"{}\",\n  \"report_sha256\": \"{}\"\n}}\n",
+        "{{\n  \"schema\": \"{SCHEMA}\",\n  \"tool_version\": \"{}\",\n  \"preparation_build_id\": \"{PREP_BUILD_ID}\",\n  \"kind\": \"{}\",\n  \"key\": \"{key}\",\n  \"{}_sha256\": \"{}\",\n  \"{}_sha256\": \"{}\",\n  \"report_sha256\": \"{}\"\n}}\n",
         env!("CARGO_PKG_VERSION"),
         kind.label(),
         kind.pdbqt_name(),
@@ -268,8 +279,17 @@ pub(crate) fn publish(
             if overwrite && fs::symlink_metadata(&path).is_ok() {
                 fs::remove_file(&path).map_err(|e| exec(format!("{}: {e}", path.display())))?;
             }
+            // Track only files we actually created. In particular, a failed
+            // create_new must never put another writer's file on the rollback list.
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|e| exec(format!("{}: {e}", path.display())))?;
             written.push(path.clone());
-            write_new(&path, bytes)?;
+            file.write_all(bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(|e| exec(format!("{}: {e}", path.display())))?;
         }
         validate()
     })();
@@ -300,4 +320,175 @@ pub(crate) fn ensure_free(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(dead_code, clippy::all)]
+#[path = "../build.rs"]
+mod build_script;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scratch::Scratch;
+
+    #[test]
+    fn rustflag_identity_ignores_only_path_remapping() {
+        let id = super::build_script::identity_flags;
+        let package = |root: &str, target: &str| {
+            [
+                "-C",
+                "opt-level=3",
+                "--remap-path-prefix",
+                &format!("{root}=/ferrumdock"),
+                "--remap-path-prefix",
+                &format!("{target}=/ferrumdock-target"),
+            ]
+            .join("\x1f")
+        };
+        assert_eq!(id(&package("/a", "/t1")), id(&package("/b/c", "/t2")));
+        assert_eq!(id(&package("/a", "/t1")), "-C\x1fopt-level=3");
+        assert_eq!(id(""), id("--remap-path-prefix=/x=/y"));
+        assert_eq!(
+            id("--remap-path-prefix=/x=/y\x1f-Copt-level=1"),
+            "-Copt-level=1"
+        );
+        assert_ne!(id("-C\x1fopt-level=1"), id(&package("/a", "/t1")));
+        assert_ne!(id("-Ctarget-cpu=native"), id(""));
+
+        // Operands of other options are kept, however they are spelled.
+        let join = |args: &[&str]| args.join("\x1f");
+        for args in [
+            &["-L", "--remap-path-prefix", "-Copt-level=1"][..],
+            &["-L", "--remap-path-scope", "-Copt-level=2"],
+            &["-L", "--remap-path-prefix=/a=/b", "-Copt-level=1"],
+            &["--cfg", "--remap-path-prefix", "-Copt-level=1"],
+            &["-gL", "--remap-path-scope", "-Copt-level=1"],
+            &["--g", "-L", "--remap-path-prefix", "-Copt-level=1"],
+            &["-L", "-L", "-L", "--remap-path-prefix", "-g"],
+            &["-L", "--", "-L", "--remap-path-scope", "-g"],
+            &["--", "--remap-path-prefix", "/a=/b"],
+            &["@args", "--remap-path-prefix=/a=/b"],
+            &["-L", "@args", "--remap-path-prefix=/a=/b"],
+            &["--remap-path-prefix", "@args", "--remap-path-scope=all"],
+        ] {
+            assert_eq!(id(&join(args)), join(args), "{args:?}");
+        }
+        // Genuine remapping is still dropped after self-contained arguments.
+        for prior in [
+            &["-g"][..],
+            &["-O"],
+            &["--test"],
+            &["-Copt-level=1"],
+            &["--cfg=x"],
+            &["-L", "--remap-path-prefix"],
+            &["-L", "--"],
+            &["-Lv"],
+            &["--g"],
+            &["--O"],
+            &["--v"],
+            &["--h"],
+            &["--V"],
+        ] {
+            for remap in [
+                &["--remap-path-prefix", "/a=/b"][..],
+                &["--remap-path-prefix=/a=/b"],
+                &["--remap-path-scope", "all"],
+                &["--remap-path-scope=all"],
+            ] {
+                let args = [prior, remap].concat();
+                assert_eq!(id(&join(&args)), join(prior), "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn build_id_is_in_the_cache_identity() {
+        let key = |build_id| cache_key_for_build(Kind::Ligand, "input", "options", build_id);
+        assert_ne!(key("a"), key("b"));
+        assert_eq!(key("a"), key("a"));
+        assert_eq!(PREP_BUILD_ID.len(), 64);
+        assert!(PREP_BUILD_ID.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn only_guarded_listed_test_sources_leave_the_preparation_material() {
+        use super::build_script::{source_digests, test_cfg_possible, TEST_ONLY_SOURCES};
+        let scratch = Scratch::new("fd-prep-test-sources");
+        let root = &scratch.0;
+        let digests = |relative: &str, text: &str, test_cfg: bool| {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            source_digests(root, &[path], test_cfg)
+        };
+        let hashed = |relative: &str, text: &str, test_cfg: bool| {
+            let (receipt, preparation) = digests(relative, text, test_cfg);
+            assert_eq!(receipt, preparation, "{relative} {text:?}");
+            assert!(preparation.starts_with(relative), "{preparation}");
+            preparation
+        };
+        let (before, after) = ("#![cfg(test)]\nfn a() {}\n", "#![cfg(test)]\nfn b() {}\n");
+
+        for relative in TEST_ONLY_SOURCES {
+            let (receipt, preparation) = digests(relative, before, false);
+            let (changed_receipt, changed_preparation) = digests(relative, after, false);
+            assert_ne!(receipt, changed_receipt, "{relative}");
+            assert_eq!(preparation, "", "{relative}");
+            assert_eq!(changed_preparation, "", "{relative}");
+
+            for unguarded in [
+                "fn a() {}\n",
+                "// #![cfg(test)]\n",
+                "#![cfg(any(test, unix))]\n",
+                "#![cfg(test)] fn a() {}\n",
+            ] {
+                hashed(relative, unguarded, false);
+            }
+            assert_ne!(
+                hashed(relative, before, true),
+                hashed(relative, after, true)
+            );
+
+            let real = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(relative);
+            assert!(
+                fs::read(real).unwrap().starts_with(b"#![cfg(test)]\n"),
+                "{relative} lost its guard"
+            );
+        }
+
+        for relative in [
+            "crates/fd-chem/src/lib.rs",
+            "crates/fd-chem/src/unknown_tests.rs",
+            "crates/fd-cli/src/sidechains/tests.rs",
+        ] {
+            assert_ne!(
+                hashed(relative, before, false),
+                hashed(relative, after, false)
+            );
+        }
+
+        assert!(!test_cfg_possible(false, ""));
+        assert!(!test_cfg_possible(false, "-C\x1fopt-level=1"));
+        assert!(test_cfg_possible(true, ""));
+        for flags in ["--cfg\x1ftest", "--cfg=test", "--test", "@args"] {
+            assert!(test_cfg_possible(false, flags), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn publish_rollback_preserves_existing_file_on_create_new_failure() {
+        let scratch = Scratch::new("fd-native-publish-rollback");
+        let root = &scratch.0;
+        fs::write(root.join("existing"), b"another writer").unwrap();
+        let files = [
+            ("new".to_owned(), b"ours".as_slice()),
+            ("existing".to_owned(), b"not ours".as_slice()),
+        ];
+        assert!(publish(root, &files, false, || Ok(())).is_err());
+        assert!(!root.join("new").exists());
+        assert_eq!(fs::read(root.join("existing")).unwrap(), b"another writer");
+    }
 }

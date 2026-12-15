@@ -3025,7 +3025,7 @@ pub(crate) mod tests {
                 let parts: Vec<&str> = rest.split_whitespace().collect();
                 let a = serial_to_idx[&parts[0].parse::<u32>().unwrap()];
                 let b = serial_to_idx[&parts[1].parse::<u32>().unwrap()];
-                let rot = parts.iter().any(|&p| p == "rotatable=true");
+                let rot = parts.contains(&"rotatable=true");
                 bonds.push((a, b, rot));
             }
         }

@@ -4,8 +4,6 @@
 
 mod ad4_search;
 mod candidate_audit;
-mod ferrum_refine;
-mod ferrum_search;
 mod pockets;
 mod population;
 mod ragged_mc;
@@ -65,10 +63,10 @@ use crate::ensemble_dock::PairAttempts;
 use crate::ensemble_output::{PairCandidate, SearchEvaluations, StartRecord};
 use crate::manifest::SearchOptInSummary;
 use crate::manifest::{
-    check_output_dir_writable, format_manifest_json, format_scores_tsv_profiled, json_escape,
-    write_atomic_artifact, write_cpu_thread_budget, CudaExecutionSummary, EffortSummary,
-    MoleculeInputSummary, PoseGeometrySummary, PoseRefinementRecord, RefinementSelection,
-    RunManifestInput, RunStatus, SearchStrategyBudget, TimingSummaryMs,
+    check_output_dir_writable, format_manifest_json, format_scores_tsv_with_refinement,
+    json_escape, write_atomic_artifact, write_cpu_thread_budget, CudaExecutionSummary,
+    EffortSummary, MoleculeInputSummary, PoseGeometrySummary, PoseRefinementRecord,
+    RefinementSelection, RunManifestInput, RunStatus, SearchStrategyBudget, TimingSummaryMs,
 };
 use crate::restraints_json::{load_restraints_file, RestraintsFile};
 use crate::writer::{format_poses_pdbqt, format_poses_sdf, OutputMetadata, PoseOutputRecord};
@@ -78,6 +76,10 @@ pub(crate) use fd_cli::cuda_runtime::grid_node_counts;
 use fd_cli::cuda_runtime::{
     build_cuda_grid, build_cuda_ligand_desc, cuda_opt_options, cuda_opt_outcome, cuda_opt_start,
     cuda_variant, cuda_variant_params,
+};
+use fd_cli::finalization::{
+    select_ranked_poses, validate_geometry, ArchiveReclusterSpec, InfeasiblePool, RankedPose,
+    ReclusterMetric,
 };
 use fd_cli::scientific_policy::{PolicyPreset, ResolvedScientificConfig};
 #[cfg(test)]
@@ -181,9 +183,10 @@ pub(crate) fn resolve_resident_mc_auto_local_evals() -> usize {
     128
 }
 
-/// Automatic effort policy for omitted budget flags. Only `dock` argument
-/// parsing selects the resident policy, so `screen`, ensemble and pocket
-/// configurations keep `dof-scaled-v1`.
+/// Automatic effort policy for omitted budget flags. `dock --resident-mc` and
+/// the explicit `screen` preset `resident-wide@1` select the resident policy.
+/// Screen without that preset, ensemble and pocket configurations keep
+/// `dof-scaled-v1`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum AutoBudgetPolicy {
     #[default]
@@ -602,7 +605,7 @@ fn local_induced_perm_sign(mapped: &[usize], target: &[usize]) -> Option<i8> {
             }
         }
     }
-    Some(if inversions % 2 == 0 { 1 } else { -1 })
+    Some(if inversions.is_multiple_of(2) { 1 } else { -1 })
 }
 
 fn local_chiral_ready(
@@ -2020,7 +2023,6 @@ pub(crate) struct SearchOptIns {
     pub(crate) audit_resident_candidates: bool,
     pub(crate) audit_every_step: bool,
     pub(crate) admit_final_current: bool,
-    pub(crate) ferrum_refine: Option<ferrum_refine::Request>,
     pub(crate) parquet_dir: Option<PathBuf>,
     /// `--result-schema v1`: publish canonical `fd-result-v1` instead of the preview.
     pub(crate) canonical_results: bool,
@@ -2031,6 +2033,8 @@ pub(crate) struct SearchOptIns {
     pub(crate) init_sampler: InitSamplerKind,
     pub(crate) precondition: PreconditionKind,
     pub(crate) auto_budget: AutoBudgetPolicy,
+    /// `--search-evaluation-budget`: counted CPU Independent MC search cap.
+    pub(crate) search_evaluation_budget: Option<usize>,
 }
 
 impl SearchOptIns {
@@ -2042,6 +2046,7 @@ impl SearchOptIns {
             restraints_sha256: self.restraints.as_ref().map(|r| r.sha256.clone()),
             init_sampler: self.init_sampler.as_str().to_owned(),
             precondition: self.precondition.as_str().to_owned(),
+            search_evaluation_budget: self.search_evaluation_budget,
         }
     }
 }
@@ -2491,7 +2496,7 @@ impl DockArgs {
         }
     }
 
-    fn optimizer_for_ligand(
+    pub(crate) fn optimizer_for_ligand(
         &self,
         active_torsions: usize,
     ) -> Result<OptimizerVariant, (u8, String)> {
@@ -2507,8 +2512,14 @@ impl DockArgs {
         if self.auto_optimizer {
             return Ok(OptimizerVariant::Opt01Lbfgs);
         }
+        // Resident MC accepts no optimizer other than opt00 and opt01.
+        let alternatives = if self.resident_mc {
+            "opt01"
+        } else {
+            "opt01|opt02|opt03"
+        };
         Err(usage_err(format!(
-            "ligand DOF {} exceeds opt00 full-BFGS limit {MAX_BFGS_DIMENSION}; use --optimizer opt01|opt02|opt03",
+            "ligand DOF {} exceeds opt00 full-BFGS limit {MAX_BFGS_DIMENSION}; use --optimizer {alternatives}",
             active_torsions.saturating_add(6)
         )))
     }
@@ -3498,6 +3509,11 @@ fn max_tasks_for_device_budget(
     Ok(cap)
 }
 
+enum ParquetSources {
+    Preview([Vec<u8>; 2]),
+    Canonical([crate::result_dataset::VerifiedInput; 2]),
+}
+
 /// Everything one docking task needs before a receptor grid exists.
 pub(crate) struct PreparedDock {
     pub(crate) cfg: DockArgs,
@@ -3505,8 +3521,10 @@ pub(crate) struct PreparedDock {
     ligand: PreparedMolecule,
     receptor_bytes: Vec<u8>,
     ligand_bytes: Vec<u8>,
-    parquet_sources: Option<[Vec<u8>; 2]>,
-    ferrum_refine: Option<std::sync::Arc<ferrum_refine::Prepared>>,
+    parquet_sources: Option<ParquetSources>,
+    /// Canonical multi-seed capture: the finalized run record is kept in memory
+    /// instead of publishing a per-seed dataset.
+    manifest_capture: Option<std::sync::Mutex<Option<RunManifestInput>>>,
     search_box: SearchBox,
     box_source: String,
     system: MolecularSystem,
@@ -3787,13 +3805,15 @@ impl PreparedDock {
         let ligand = inputs(&cfg.ligand_path)?;
         let parquet_sources = match &cfg.opt_ins.parquet_dir {
             Some(_) => {
-                crate::result_dataset::check_size(
-                    &receptor,
-                    &ligand,
-                    cfg.num_modes,
-                    cfg.opt_ins.ferrum_refine.is_some(),
-                )?;
-                Some([receptor.pdbqt_bytes, ligand.pdbqt_bytes])
+                crate::result_dataset::check_size(&receptor, &ligand, cfg.num_modes)?;
+                Some(if cfg.opt_ins.canonical_results {
+                    ParquetSources::Canonical([
+                        crate::result_dataset::VerifiedInput::from_snapshot(&receptor),
+                        crate::result_dataset::VerifiedInput::from_snapshot(&ligand),
+                    ])
+                } else {
+                    ParquetSources::Preview([receptor.pdbqt_bytes, ligand.pdbqt_bytes])
+                })
             }
             None => None,
         };
@@ -3854,16 +3874,6 @@ impl PreparedDock {
             profile,
         )
         .map_err(|e| usage_err(format!("cannot construct molecular system: {e}")))?;
-        let ferrum_refine = cfg
-            .opt_ins
-            .ferrum_refine
-            .as_ref()
-            .map(|request| {
-                request
-                    .prepare(&receptor, &ligand, search_box)
-                    .map(std::sync::Arc::new)
-            })
-            .transpose()?;
         let restraint_set = match &cfg.opt_ins.restraints {
             Some(file) => Some(
                 file.resolve(&receptor, &ligand, &system)
@@ -3950,6 +3960,7 @@ impl PreparedDock {
             cfg.num_modes,
         );
         search_cfg.rmsd_metric = rmsd_info.metric.clone();
+        search_cfg.max_total_evaluations = cfg.opt_ins.search_evaluation_budget;
         configure_local_opt(&mut search_cfg, cfg.optimizer, resolved_local_evals);
         if cfg.opt_ins.resident_lga {
             resident_lga::validate_layout(
@@ -3971,7 +3982,7 @@ impl PreparedDock {
             receptor_bytes,
             ligand_bytes,
             parquet_sources: None,
-            ferrum_refine,
+            manifest_capture: None,
             search_box,
             box_source: box_source.as_str().to_owned(),
             system,
@@ -3987,35 +3998,40 @@ impl PreparedDock {
         })
     }
 
-    fn publish_manifest(
-        &self,
-        out: &Path,
-        run: &RunManifestInput,
-        searched: &[CandidatePose],
-    ) -> Result<(), (u8, String)> {
+    fn publish_manifest(&self, out: &Path, run: &RunManifestInput) -> Result<(), (u8, String)> {
         let text = format_manifest_json(run).map_err(exec_err)?;
         let manifest = write_atomic_artifact(out, "manifest.json", "json", text.as_bytes())
             .map_err(exec_err)?;
-        if let (Some(path), Some([rec, lig])) =
-            (&self.cfg.opt_ins.parquet_dir, &self.parquet_sources)
+        if let Some(capture) = &self.manifest_capture {
+            *capture.lock().unwrap_or_else(|e| e.into_inner()) = Some(run.clone());
+            return Ok(());
+        }
+        if let (Some(path), Some(sources)) = (&self.cfg.opt_ins.parquet_dir, &self.parquet_sources)
         {
-            let published = if self.cfg.opt_ins.canonical_results {
-                crate::result_dataset::write_canonical_dock(
-                    path,
-                    run,
-                    profile_for(self.cfg.scoring.profile()).tag(),
-                    (&self.receptor, &self.receptor_bytes),
-                    (&self.ligand, &self.ligand_bytes),
-                )
-            } else {
-                crate::result_dataset::write_dataset(
-                    path,
-                    run,
-                    &text,
-                    (&self.receptor, &self.receptor_bytes, rec),
-                    (&self.ligand, &self.ligand_bytes, lig),
-                    searched,
-                )
+            let published = match (self.cfg.opt_ins.canonical_results, sources) {
+                (true, ParquetSources::Canonical([rec, lig])) => {
+                    crate::result_dataset::write_canonical_dock(
+                        path,
+                        run,
+                        profile_for(self.cfg.scoring.profile()).tag(),
+                        (&self.receptor, &self.receptor_bytes, rec),
+                        (&self.ligand, &self.ligand_bytes, lig),
+                    )
+                }
+                (false, ParquetSources::Preview([rec, lig])) => {
+                    crate::result_dataset::write_dataset(
+                        path,
+                        run,
+                        &text,
+                        (&self.receptor, &self.receptor_bytes, rec),
+                        (&self.ligand, &self.ligand_bytes, lig),
+                    )
+                }
+                _ => {
+                    return Err(exec_err(
+                        "Parquet source state does not match --result-schema",
+                    ))
+                }
             };
             published.map_err(|error| {
                 exec_err(format!(
@@ -4026,6 +4042,44 @@ impl PreparedDock {
             })?;
         }
         Ok(())
+    }
+
+    /// Request inputs of this task before any run is finalized.
+    fn canonical_request_inputs(
+        &self,
+        refine_direct: RefineDirectMode,
+    ) -> crate::result_dataset::RequestInputs {
+        let cfg = &self.cfg;
+        crate::result_dataset::RequestInputs {
+            backend: cfg.backend.as_str().to_owned(),
+            scoring_profile: cfg.scoring.as_str().to_owned(),
+            optimizer: cfg.optimizer.as_str().to_owned(),
+            search_strategy: cfg.search_strategy.strategy_id_str().to_owned(),
+            search_execution: cfg.search_execution().to_owned(),
+            refine_direct: refine_direct.as_str().to_owned(),
+            rmsd_metric: cfg.rmsd_metric.as_str().to_owned(),
+            rmsd_cutoff_angstrom: DEFAULT_RMSD_CUTOFF_ANGSTROM,
+            mc_temperature_kcal_mol: DEFAULT_MC_TEMP_KCAL_MOL,
+            resolved_mc_steps: self.resolved_mc_steps,
+            local_max_evaluations: self.resolved_local_evals,
+            num_modes: cfg.num_modes,
+            chains_requested: strategy_initial_pose_count(
+                cfg.search_strategy,
+                cfg.exhaustiveness,
+                self.resolved_mc_steps,
+            ),
+            spacing_angstrom: cfg.spacing,
+            search_box: self.search_box,
+            opt_ins: cfg.opt_ins.summary(),
+        }
+    }
+
+    fn parquet_dataset_path(&self) -> &Path {
+        self.cfg
+            .opt_ins
+            .parquet_dir
+            .as_deref()
+            .expect("canonical results require --parquet-dir")
     }
 
     pub(crate) fn resolved_mc_steps(&self) -> usize {
@@ -4048,7 +4102,7 @@ impl PreparedDock {
             receptor_bytes: self.receptor_bytes.clone(),
             ligand_bytes: self.ligand_bytes.clone(),
             parquet_sources: None,
-            ferrum_refine: self.ferrum_refine.clone(),
+            manifest_capture: None,
             search_box: self.search_box,
             box_source: self.box_source.clone(),
             system: self.system.clone(),
@@ -4076,16 +4130,37 @@ impl PreparedDock {
         self.ligand.atoms.len()
     }
 
-    /// Selected retained host allocations owned directly by this prepared task.
-    /// Counts vector storage, excluding nested strings and map nodes.
+    /// Selected retained host bytes of this prepared task: the inline struct
+    /// and, by capacity, directly owned vector storage, raw preview buffers or
+    /// canonical digest text, `box_source` and molecule remarks with their text.
+    ///
+    /// Not charged: per-atom and provenance strings, map nodes, kinematics
+    /// storage other than joint atom lists, and allocations owned by the
+    /// configuration, search configuration, restraints, RMSD metric or manifest
+    /// capture. This is a selected payload, not a bound on process RSS.
     pub(crate) fn prepared_host_payload_bytes(&self) -> Option<u64> {
         fn slab<T>(values: &Vec<T>) -> Option<u64> {
             u64::try_from(values.capacity())
                 .ok()?
                 .checked_mul(std::mem::size_of::<T>() as u64)
         }
+        fn text(value: &String) -> Option<u64> {
+            u64::try_from(value.capacity()).ok()
+        }
 
+        let sources = match &self.parquet_sources {
+            Some(ParquetSources::Preview([receptor, ligand])) => [slab(receptor), slab(ligand)],
+            Some(ParquetSources::Canonical([receptor, ligand])) => [
+                receptor.digest_capacity_bytes(),
+                ligand.digest_capacity_bytes(),
+            ],
+            None => [Some(0), Some(0)],
+        };
         let slabs = [
+            u64::try_from(std::mem::size_of::<Self>()).ok(),
+            text(&self.box_source),
+            slab(&self.receptor.remarks),
+            slab(&self.ligand.remarks),
             slab(&self.receptor_bytes),
             slab(&self.ligand_bytes),
             slab(&self.receptor.atoms),
@@ -4103,6 +4178,14 @@ impl PreparedDock {
         ];
         slabs
             .into_iter()
+            .chain(sources)
+            .chain(
+                self.receptor
+                    .remarks
+                    .iter()
+                    .chain(&self.ligand.remarks)
+                    .map(text),
+            )
             .chain(
                 self.receptor
                     .branches
@@ -6191,19 +6274,6 @@ impl PreparedDock {
             self.system.ligand_sites.len(),
         );
 
-        let refine_profile = self
-            .ferrum_refine
-            .as_ref()
-            .map(|p| crate::manifest::RefineProfile {
-                requested: p.label,
-                profile_id: p.model.profile_id(),
-                features_sha256: p.features_sha256.clone(),
-                parameters_sha256: p.parameters_sha256.clone(),
-            });
-        let profile_labels = refine_profile
-            .as_ref()
-            .map(|p| (cfg.scoring.as_str(), p.profile_id));
-
         let acc = &search.accounting;
         let acc_total_evals = acc
             .total_joint_evaluations
@@ -6232,6 +6302,19 @@ impl PreparedDock {
             total_local_solves.saturating_sub(truncated_local_solves + failed_local_solves)
         };
 
+        // Search-stage feasible work; independent of the final selected count.
+        let search_feasible_observed = if cfg.opt_ins.resident_lga {
+            acc.chains_initialized + acc.proposals_accepted_mc
+        } else {
+            match cfg.search_strategy {
+                SearchStrategyKind::Mc => {
+                    total_attempts.saturating_sub(failed_local_solves + acc.proposals_infeasible)
+                }
+                SearchStrategyKind::Lga | SearchStrategyKind::Csa => total_attempts.saturating_sub(
+                    acc.proposals_rejected_local_failure + acc.proposals_infeasible,
+                ),
+            }
+        };
         let manifest_input =
             |status: RunStatus,
              exit_code: u8,
@@ -6278,7 +6361,6 @@ impl PreparedDock {
                 optimizer: cfg.optimizer.as_str().to_owned(),
                 scoring_profile: cfg.scoring.as_str().to_owned(),
                 refine_direct: refine_direct.as_str().to_owned(),
-                refine_profile: refine_profile.clone(),
                 refine_selection,
                 opt_ins: cfg.opt_ins.summary(),
                 grid_cache: grid_cache.to_owned(),
@@ -6310,12 +6392,14 @@ impl PreparedDock {
                 diagnostics,
             };
 
-        if search.candidates.is_empty()
-            || matches!(
-                search.stop_reason,
-                SearchStopReason::NoFeasiblePoses | SearchStopReason::AllChainsFailedInitialization
-            )
-        {
+        // Publishes the zero-pose `no_valid_pose` manifest. `scores.tsv` is
+        // empty; no pose artifact or canonical pose is fabricated.
+        let publish_no_valid_pose = |spend: &mut RefinementSpend,
+                                     diagnostics: String,
+                                     feasible_candidates_observed: usize,
+                                     direct_refine_evaluations: usize,
+                                     refine_direct_ms: f64|
+         -> Result<(), (u8, String)> {
             let write_start = Instant::now();
             let empty_poses: Vec<PoseOutputRecord> = Vec::new();
             let empty_refs: &[PoseRefinementRecord] = &[];
@@ -6323,10 +6407,9 @@ impl PreparedDock {
                 &mut spend.profile,
                 |p| &mut p.artifact_format,
                 || {
-                    format_scores_tsv_profiled(
+                    format_scores_tsv_with_refinement(
                         &empty_poses,
                         (refine_direct != RefineDirectMode::None).then_some(empty_refs),
-                        profile_labels,
                         cfg.optimizer.as_str(),
                     )
                 },
@@ -6354,7 +6437,7 @@ impl PreparedDock {
                 converged_local_solves,
                 truncated_local_solves,
                 failed_local_solves,
-                feasible_candidates_observed: 0,
+                feasible_candidates_observed,
                 num_modes_requested: cfg.num_modes,
                 num_modes_written: 0,
             };
@@ -6368,20 +6451,35 @@ impl PreparedDock {
                             RunStatus::NoValidPose,
                             1,
                             effort,
-                            0,
-                            0.0,
+                            direct_refine_evaluations,
+                            refine_direct_ms,
                             write_ms,
                             empty_poses,
                             Vec::new(),
                             vec![scores_art],
-                            Some(format!(
-                                "no feasible pose found inside the declared search box ({:?})",
-                                search.stop_reason
-                            )),
+                            Some(diagnostics),
                         ),
-                        &[],
                     )
                 },
+            )?;
+            Ok(())
+        };
+
+        if search.candidates.is_empty()
+            || matches!(
+                search.stop_reason,
+                SearchStopReason::NoFeasiblePoses | SearchStopReason::AllChainsFailedInitialization
+            )
+        {
+            publish_no_valid_pose(
+                spend,
+                format!(
+                    "no feasible pose found inside the declared search box ({:?})",
+                    search.stop_reason
+                ),
+                0,
+                0,
+                0.0,
             )?;
             return Err(exec_err(
                 "no_valid_pose: search completed with zero feasible candidates inside the search box",
@@ -6446,31 +6544,19 @@ impl PreparedDock {
                 })();
                 let refine_direct_ms = refine_start.elapsed().as_secs_f64() * 1000.0;
                 spend.ms = refine_direct_ms;
-                let mut outcome = refined?;
-                if self.ferrum_refine.is_some() {
-                    let by_id: BTreeMap<_, _> = search
-                        .candidates
-                        .iter()
-                        .enumerate()
-                        .map(|(i, c)| (c.candidate_id, (i + 1, c)))
-                        .collect();
-                    for (pose, row) in outcome
-                        .pose_records
-                        .iter()
-                        .zip(&mut outcome.pose_refinements)
-                    {
-                        let (rank, candidate) = by_id
-                            .get(&(pose.candidate_id as u64))
-                            .ok_or_else(|| exec_err("missing search candidate for refined pose"))?;
-                        let rmsd = compute_rmsd(
-                            &search.candidates[0].heavy_coords,
-                            &candidate.heavy_coords,
-                            &self.search_cfg.rmsd_metric,
-                        )
-                        .map_err(exec_err)?
-                        .rmsd_angstrom;
-                        row.search_rank_rmsd = Some((*rank, rmsd));
-                    }
+                let outcome = refined?;
+                if outcome.pose_records.is_empty() {
+                    publish_no_valid_pose(
+                        spend,
+                        "no pose passed final direct-evaluation feasibility and geometry validation"
+                            .to_owned(),
+                        search_feasible_observed,
+                        outcome.direct_evaluations,
+                        refine_direct_ms,
+                    )?;
+                    return Err(exec_err(
+                        "no_valid_pose: no refined pose passed strict canonical feasibility and geometry validation",
+                    ));
                 }
                 (
                     outcome.pose_records,
@@ -6497,28 +6583,14 @@ impl PreparedDock {
             &mut spend.profile,
             |p| &mut p.artifact_format,
             || {
-                let (pdbqt_text, sdf_text) = if let Some(labels) = profile_labels {
-                    crate::writer::ferrum_refined_structures(
-                        &self.ligand,
-                        &pose_records,
-                        &out_meta,
-                        labels,
-                        &pose_refinements,
-                    )
-                    .map_err(exec_err)?
-                } else {
-                    (
-                        format_poses_pdbqt(&self.ligand, &pose_records, &out_meta)
-                            .map_err(exec_err)?,
-                        format_poses_sdf(&self.ligand, &pose_records, &out_meta)
-                            .map_err(exec_err)?,
-                    )
-                };
-                let tsv_text = format_scores_tsv_profiled(
+                let (pdbqt_text, sdf_text) = (
+                    format_poses_pdbqt(&self.ligand, &pose_records, &out_meta).map_err(exec_err)?,
+                    format_poses_sdf(&self.ligand, &pose_records, &out_meta).map_err(exec_err)?,
+                );
+                let tsv_text = format_scores_tsv_with_refinement(
                     &pose_records,
                     (refine_direct != RefineDirectMode::None)
                         .then_some(pose_refinements.as_slice()),
-                    profile_labels,
                     cfg.optimizer.as_str(),
                 )
                 .map_err(exec_err)?;
@@ -6545,18 +6617,6 @@ impl PreparedDock {
         )?;
         let write_ms = write_start.elapsed().as_secs_f64() * 1000.0;
 
-        let feasible_observed = if cfg.opt_ins.resident_lga {
-            acc.chains_initialized + acc.proposals_accepted_mc
-        } else {
-            match cfg.search_strategy {
-                SearchStrategyKind::Mc => {
-                    total_attempts.saturating_sub(failed_local_solves + acc.proposals_infeasible)
-                }
-                SearchStrategyKind::Lga | SearchStrategyKind::Csa => total_attempts.saturating_sub(
-                    acc.proposals_rejected_local_failure + acc.proposals_infeasible,
-                ),
-            }
-        };
         let effort = EffortSummary {
             chains_requested: acc.chains_requested,
             chains_completed: acc.chains_initialized,
@@ -6572,7 +6632,7 @@ impl PreparedDock {
             converged_local_solves,
             truncated_local_solves,
             failed_local_solves,
-            feasible_candidates_observed: feasible_observed,
+            feasible_candidates_observed: search_feasible_observed,
             num_modes_requested: cfg.num_modes,
             num_modes_written: pose_records.len(),
         };
@@ -6590,9 +6650,11 @@ impl PreparedDock {
                     pose_records,
                     pose_refinements,
                     vec![art_pdbqt, art_sdf, art_tsv],
-                    None,
+                    (cfg.opt_ins.search_evaluation_budget.is_some()
+                        && search.stop_reason == SearchStopReason::EvaluationBudgetExhausted)
+                        .then(|| "search evaluation budget exhausted".to_owned()),
                 );
-                self.publish_manifest(out_dir, &manifest, &search.candidates)?;
+                self.publish_manifest(out_dir, &manifest)?;
                 Ok::<_, (u8, String)>(manifest)
             },
         )?;
@@ -6638,19 +6700,6 @@ impl PreparedDock {
         rotor_weight: f64,
         spend: &mut RefinementSpend,
     ) -> Result<DirectRefineOutcome, (u8, String)> {
-        if let Some(ferrum) = &self.ferrum_refine {
-            let evaluator = ferrum_refine::Evaluator::new(ferrum, &self.system);
-            let outcome = self.refine_candidates_direct_with(
-                &evaluator,
-                &evaluator.calls,
-                candidates,
-                mode,
-                torsion_acc,
-                rotor_weight,
-            );
-            spend.direct_evaluations = evaluator.calls.get();
-            return outcome;
-        }
         let direct_evaluator = CpuDirectEvaluator::new(&self.system, &self.heavy_indices);
         let result = self.refine_candidates_direct_with(
             &direct_evaluator,
@@ -6688,6 +6737,19 @@ impl PreparedDock {
             .resolved_local_evals
             .min(MAX_DIRECT_REFINE_EVALS_PER_POSE);
         let mut refined = Vec::with_capacity(candidates.len());
+        // Strict canonical results rank only poses whose final coordinates
+        // also pass the shared geometry validator (finite, no steric clash).
+        let strict = self.cfg.opt_ins.canonical_results;
+        let bonds: Vec<(usize, usize)> = if strict {
+            self.ligand
+                .bonds
+                .iter()
+                .map(|b| (b.atom_a, b.atom_b))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let geometry_config = fd_optim::rmsd::GeometryCheckConfig::default();
 
         for cand in candidates {
             let grid_score = report_score(
@@ -6746,10 +6808,20 @@ impl PreparedDock {
             };
 
             let direct_breakdown = direct_energy_breakdown(&final_state.direct_energy);
-            let rank_energy = if self.ferrum_refine.is_some() {
-                direct_breakdown.intermolecular + direct_breakdown.intramolecular
+            let rank_energy = direct_breakdown.search_objective;
+            let rank_eligible = if strict {
+                final_state.feasible
+                    && validate_geometry(
+                        &final_state.atom_coords,
+                        None,
+                        &bonds,
+                        None,
+                        &geometry_config,
+                    )
+                    .map_err(|e| exec_err(e.to_string()))?
+                    .feasible()
             } else {
-                direct_breakdown.search_objective
+                final_state.feasible
             };
             refined.push(RefinedCandidate {
                 candidate_id: cand.candidate_id as usize,
@@ -6759,6 +6831,7 @@ impl PreparedDock {
                 heavy_coords: final_state.heavy_coords,
                 max_box_violation: final_state.max_box_violation,
                 feasible: final_state.feasible,
+                rank_eligible,
                 grid_score,
                 direct_pre_score,
                 refinement_rmsd_delta_angstrom,
@@ -6767,53 +6840,81 @@ impl PreparedDock {
             });
         }
 
-        // Feasibility precedes the selected direct scorer’s ranking key.
-        refined.sort_by(|a, b| {
-            (!a.feasible)
-                .cmp(&(!b.feasible))
-                .then_with(|| (a.rank_energy + 0.0).total_cmp(&(b.rank_energy + 0.0)))
-                .then_with(|| {
-                    (a.chain_id, a.proposal_index, a.candidate_id).cmp(&(
-                        b.chain_id,
-                        b.proposal_index,
-                        b.candidate_id,
-                    ))
+        // Feasibility precedes the selected direct scorer’s ranking key. Both
+        // modes share the finalization selection; rescore only reorders
+        // (infeasible poses stay, after feasible ones), minimize additionally
+        // reclusters on post-minimization heavy coordinates.
+        if !refined.is_empty() {
+            let poses: Vec<RankedPose<'_>> = refined
+                .iter()
+                .map(|r| RankedPose {
+                    score: r.rank_energy,
+                    feasible: r.rank_eligible,
+                    coords: &r.heavy_coords,
+                    tie: (r.chain_id, r.proposal_index, r.candidate_id as u64),
                 })
-        });
-
-        if mode == RefineDirectMode::Minimize && !refined.is_empty() {
-            let recluster_cfg = ClusteringConfig {
-                rmsd_cutoff: self.search_cfg.archive_rmsd_cutoff,
-                max_modes: self.cfg.num_modes,
-                energy_window: self.search_cfg.energy_window,
-                metric: self.search_cfg.rmsd_metric.clone(),
-            };
-            let feasible_only: Vec<RefinedCandidate> =
-                refined.iter().filter(|r| r.feasible).cloned().collect();
-            refined = if !feasible_only.is_empty() {
-                cluster_top_k(&feasible_only, &recluster_cfg).map_err(exec_err)?
+                .collect();
+            let selection = if mode == RefineDirectMode::Minimize {
+                let recluster = ArchiveReclusterSpec {
+                    metric: match &self.search_cfg.rmsd_metric {
+                        RmsdMetric::DirectAtomOrder => ReclusterMetric::DirectRmsd,
+                        RmsdMetric::SymmetryAware(group) => {
+                            ReclusterMetric::SymmetryRmsd(group.clone())
+                        }
+                    },
+                    rmsd_cutoff_angstrom: self.search_cfg.archive_rmsd_cutoff,
+                    max_modes: self.cfg.num_modes,
+                    energy_window: self.search_cfg.energy_window,
+                };
+                select_ranked_poses(
+                    &poses,
+                    self.cfg.num_modes,
+                    Some(&recluster),
+                    if strict {
+                        InfeasiblePool::StrictFeasible
+                    } else {
+                        InfeasiblePool::FeasibleOnly
+                    },
+                )
             } else {
-                cluster_top_k(&refined, &recluster_cfg).map_err(exec_err)?
-            };
+                let pool = if strict {
+                    InfeasiblePool::StrictFeasible
+                } else {
+                    InfeasiblePool::FeasibleFirst
+                };
+                select_ranked_poses(&poses, poses.len(), None, pool)
+            }
+            .map_err(exec_err)?;
+            refined = selection
+                .indices
+                .iter()
+                .map(|&i| refined[i].clone())
+                .collect();
+        }
+
+        if refined.is_empty() {
+            // Only reachable when strict: no eligible pose is fabricated.
+            return Ok(DirectRefineOutcome {
+                pose_records: Vec::new(),
+                pose_refinements: Vec::new(),
+                direct_evaluations: calls.get(),
+                best_grid_reported_score: best_grid_score.reported_score,
+            });
         }
 
         let best_direct_intra = refined[0].direct_breakdown.intramolecular;
         let mut pose_records = Vec::with_capacity(refined.len());
         let mut pose_refinements = Vec::with_capacity(refined.len());
         for (idx, item) in refined.iter().enumerate() {
-            let direct_score = if self.ferrum_refine.is_some() {
-                ferrum_refine::reported(&item.direct_breakdown, torsion_acc)
-            } else {
-                report_score(
-                    &item.direct_breakdown,
-                    ReportingMode::Docking {
-                        best_pose_intra_energy: best_direct_intra,
-                    },
-                    torsion_acc,
-                    rotor_weight,
-                )
-                .map_err(exec_err)?
-            };
+            let direct_score = report_score(
+                &item.direct_breakdown,
+                ReportingMode::Docking {
+                    best_pose_intra_energy: best_direct_intra,
+                },
+                torsion_acc,
+                rotor_weight,
+            )
+            .map_err(exec_err)?;
             let rmsd_from_best = if idx == 0 {
                 0.0
             } else {
@@ -6837,7 +6938,6 @@ impl PreparedDock {
                 feasible: item.feasible,
             });
             pose_refinements.push(PoseRefinementRecord {
-                search_rank_rmsd: None,
                 direct_intermolecular: direct_score.intermolecular,
                 direct_intramolecular: direct_score.intramolecular,
                 direct_reported_score: direct_score.reported_score,
@@ -6938,20 +7038,8 @@ struct RefinedCandidate {
     refinement_rmsd_delta_angstrom: f64,
     direct_breakdown: EnergyBreakdown,
     rank_energy: f64,
-}
-
-impl DiversePoseCandidate for RefinedCandidate {
-    fn sort_energy(&self) -> f64 {
-        self.rank_energy
-    }
-
-    fn heavy_coords(&self) -> &[Vec3] {
-        &self.heavy_coords
-    }
-
-    fn tie_break_key(&self) -> (usize, usize, u64) {
-        (self.chain_id, self.proposal_index, self.candidate_id as u64)
-    }
+    /// Selection eligibility: `feasible`, plus geometry validity when strict.
+    rank_eligible: bool,
 }
 
 struct DirectRefineOutcome {
@@ -7186,11 +7274,16 @@ impl DockGrid {
 
 /// Entry point for `ferrumdock dock`.
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
-    if args
-        .windows(2)
-        .any(|w| w[0] == "--scoring" && w[1] == "ferrum-s0")
+    if args.iter().any(|arg| arg == SEARCH_EVALUATION_BUDGET_FLAG)
+        && (pockets::requested(args)
+            || crate::ensemble_dock::requested(args)
+            || args
+                .windows(2)
+                .any(|w| w[0] == "--scoring" && w[1] == "ad4"))
     {
-        return ferrum_search::run(args);
+        return Err(usage_err(format!(
+            "{SEARCH_EVALUATION_BUDGET_FLAG} supports only single-pair Vina or Vinardo dock"
+        )));
     }
     if args
         .windows(2)
@@ -7207,13 +7300,13 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
                 | candidate_audit::FINAL_BANK_FLAG
         )
     }) {
-        if args.iter().any(|arg| arg == "--pocket-set") || crate::ensemble_dock::requested(args) {
+        if pockets::requested(args) || crate::ensemble_dock::requested(args) {
             return Err(usage_err(format!(
                 "{mode} requires one prepared receptor and ligand"
             )));
         }
     }
-    if args.iter().any(|arg| arg == "--pocket-set") {
+    if pockets::requested(args) {
         return pockets::run(args);
     }
     if crate::ensemble_dock::requested(args) {
@@ -7291,17 +7384,14 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     println!("scoring = {}", cfg.scoring.as_str());
     if summary.refine_direct != RefineDirectMode::None {
         println!("refine_direct = {}", summary.refine_direct.as_str());
-        if let Some(profile) = &prepared.ferrum_refine {
-            println!("refine_scoring = {}", profile.label);
-            println!("search_scoring = {}", cfg.scoring.as_str());
-            println!("refine_profile_id = {}", profile.model.profile_id());
-            println!("reported_score_profile_id = {}", profile.model.profile_id());
-        }
     }
     println!("seed = {}", cfg.seed);
     println!("budget_policy = {}", cfg.budget_policy());
     println!("mc_steps = {}", prepared.resolved_mc_steps());
     println!("local_evals = {}", prepared.resolved_local_evals());
+    if let Some(budget) = cfg.opt_ins.search_evaluation_budget {
+        println!("search_evaluation_budget = {budget}");
+    }
     if cfg.backend == BackendKind::Cpu {
         println!("cpu_threads = {}", cfg.cpu_budget.threads);
     }
@@ -7347,6 +7437,16 @@ fn run_multiseed_dock(
     refine_selection: Option<RefinementSelection>,
 ) -> Result<(), (u8, String)> {
     let out_dir = Path::new(&cfg.out_dir);
+    let canonical = cfg.opt_ins.canonical_results;
+    if canonical {
+        if cfg.backend != BackendKind::Cpu {
+            return Err(usage_err(
+                "--result-schema v1 multi-seed supports only --backend cpu",
+            ));
+        }
+        crate::result_dataset::check_canonical_multiseed(seeds.len(), cfg.num_modes, None)
+            .map_err(usage_err)?;
+    }
     check_output_dir_writable(out_dir, &MULTISEED_ARTIFACTS, cfg.overwrite)
         .map_err(|e| usage_err(e.to_string()))?;
     for &seed in &seeds {
@@ -7365,12 +7465,17 @@ fn run_multiseed_dock(
         })?),
     };
 
-    if cfg.overwrite {
+    let remove_previous_outputs = || -> Result<(), (u8, String)> {
         remove_stale_artifacts(out_dir, &MULTISEED_ARTIFACTS)?;
         for &seed in &seeds {
             let seed_dir = out_dir.join("seeds").join(format!("seed_{seed}"));
             remove_stale_artifacts(&seed_dir, &RUN_ARTIFACTS)?;
         }
+        Ok(())
+    };
+    // Canonical runs keep previous outputs until the atom bound has passed.
+    if cfg.overwrite && !canonical {
+        remove_previous_outputs()?;
     }
 
     let mut prepared_seeds = Vec::with_capacity(seeds.len());
@@ -7382,6 +7487,17 @@ fn run_multiseed_dock(
         .to_string_lossy()
         .into_owned();
     let base_prepared = PreparedDock::prepare(&first_cfg)?;
+    if canonical {
+        crate::result_dataset::check_canonical_multiseed(
+            seeds.len(),
+            cfg.num_modes,
+            Some(base_prepared.ligand_atom_count()),
+        )
+        .map_err(usage_err)?;
+        if cfg.overwrite {
+            remove_previous_outputs()?;
+        }
+    }
     prepared_seeds.push(base_prepared);
     for &seed in &seeds[1..] {
         let seed_out_dir = out_dir
@@ -7391,27 +7507,56 @@ fn run_multiseed_dock(
             .into_owned();
         prepared_seeds.push(prepared_seeds[0].clone_for_seed(seed, seed_out_dir));
     }
+    if canonical {
+        for prepared in &mut prepared_seeds {
+            prepared.manifest_capture = Some(std::sync::Mutex::new(None));
+        }
+    }
 
-    let grid = DockGrid::build_for_dock(&prepared_seeds[0], session.as_ref())?;
+    // After request and chemistry admission, a failed shared CPU grid build is
+    // a zero-work failure of every declared seed in canonical mode; legacy
+    // multi-seed keeps its immediate error.
+    let (grid, grid_failure) = match DockGrid::build_for_dock(&prepared_seeds[0], session.as_ref())
+    {
+        Ok(grid) => (Some(grid), None),
+        Err(error) if canonical => (None, Some(error)),
+        Err(error) => return Err(error),
+    };
+    let grid_build_ms = grid.as_ref().map_or(0.0, |g| g.charge.build_ms);
     let prep_refs: Vec<&PreparedDock> = prepared_seeds.iter().collect();
-    let (run_outcomes, packed_launches) = match (&grid.data, session.as_ref()) {
-        (GridData::Cpu(cpu_grid), None) => {
-            PreparedDock::search_homogeneous_batch_cpu(&prep_refs, cpu_grid, grid.charge)
-        }
-        (GridData::Gpu(gpu_grid), Some(cuda_session)) => {
-            PreparedDock::search_homogeneous_batch_cuda(
-                &prep_refs,
-                gpu_grid,
-                cuda_session,
-                grid.charge,
-                MULTISEED_DEVICE_BUDGET_BYTES,
-            )
-        }
-        _ => {
-            return Err(exec_err(
-                "grid backend does not match the requested backend",
-            ))
-        }
+    let (run_outcomes, packed_launches) = match (&grid, grid_failure) {
+        (Some(grid), _) => match (&grid.data, session.as_ref()) {
+            (GridData::Cpu(cpu_grid), None) => {
+                PreparedDock::search_homogeneous_batch_cpu(&prep_refs, cpu_grid, grid.charge)
+            }
+            (GridData::Gpu(gpu_grid), Some(cuda_session)) => {
+                PreparedDock::search_homogeneous_batch_cuda(
+                    &prep_refs,
+                    gpu_grid,
+                    cuda_session,
+                    grid.charge,
+                    MULTISEED_DEVICE_BUDGET_BYTES,
+                )
+            }
+            _ => {
+                return Err(exec_err(
+                    "grid backend does not match the requested backend",
+                ))
+            }
+        },
+        (None, Some((exit_code, message))) => (
+            per_task_batch_failures(
+                exit_code,
+                message,
+                vec![0; prep_refs.len()],
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ),
+            0,
+        ),
+        (None, None) => unreachable!("grid absent only after a recorded build failure"),
     };
 
     enum SeedRunOutcome {
@@ -7441,7 +7586,9 @@ fn run_multiseed_dock(
                 let fallback_kernel_ms = search_run.cuda_kernel_ms();
                 let mut spend = RefinementSpend::default();
                 match prepared.finish_nodes_with_refinement_spend(
-                    grid.nodes(),
+                    grid.as_ref()
+                        .expect("a completed search implies a built grid")
+                        .nodes(),
                     search_run,
                     grid_cache,
                     TotalClock::Phases,
@@ -7462,7 +7609,7 @@ fn run_multiseed_dock(
                 }
             }
             Err(failure) => {
-                let charge_ms = if idx == 0 { grid.charge.build_ms } else { 0.0 };
+                let charge_ms = if idx == 0 { grid_build_ms } else { 0.0 };
                 SeedRunOutcome::Failed {
                     message: failure.message,
                     total_evaluations: failure.total_evaluations,
@@ -7520,22 +7667,9 @@ fn run_multiseed_dock(
     let mean_score = (!completed_scores.is_empty())
         .then(|| completed_scores.iter().map(|(_, s)| *s).sum::<f64>() / (completed_count as f64));
 
-    let refine_profile = prepared_seeds[0].ferrum_refine.as_ref();
-    let direct_evaluations = |o: &SeedRunOutcome| match o {
-        SeedRunOutcome::Completed(s) => s.direct_refine_evaluations,
-        SeedRunOutcome::Failed {
-            direct_evaluations, ..
-        } => *direct_evaluations,
-    };
     let mut tsv = String::from(
         "seed\tstatus\tbest_reported_score\tmodes_written\ttotal_evaluations\ttotal_ms\tout_dir\n",
     );
-    if refine_profile.is_some() {
-        tsv.pop();
-        tsv.push_str(
-            "\tsearch_scoring_profile\treported_score_profile_id\tdirect_refine_evaluations\n",
-        );
-    }
     for (&seed, outcome) in seeds.iter().zip(&outcomes) {
         match outcome {
             SeedRunOutcome::Completed(summary) => tsv.push_str(&format!(
@@ -7552,15 +7686,6 @@ fn run_multiseed_dock(
             } => tsv.push_str(&format!(
                 "{seed}\tfailed\t-\t0\t{total_evaluations}\t{total_ms:.3}\tseeds/seed_{seed}\n",
             )),
-        }
-        if let Some(profile) = refine_profile {
-            tsv.pop();
-            tsv.push_str(&format!(
-                "\t{}\t{}\t{}\n",
-                cfg.scoring.as_str(),
-                profile.model.profile_id(),
-                direct_evaluations(outcome)
-            ));
         }
     }
     write_atomic_artifact(out_dir, "multi_seed_summary.tsv", "tsv", tsv.as_bytes())
@@ -7618,20 +7743,6 @@ fn run_multiseed_dock(
         "  \"search_strategy\": {},\n",
         json_escape(cfg.search_strategy.strategy_id_str())
     ));
-    if let Some(profile) = refine_profile {
-        let calls: usize = outcomes.iter().map(direct_evaluations).sum();
-        let profile_id = json_escape(profile.model.profile_id());
-        json.push_str(&format!("  \"search_scoring_profile\": {},\n  \"refine_scoring\": {},\n  \"refine_profile_id\": {profile_id},\n  \"reported_score_profile_id\": {profile_id},\n  \"direct_refine_evaluations\": {calls},\n",
-            json_escape(cfg.scoring.as_str()), json_escape(profile.label)));
-        for (name, hash) in [
-            ("features_sha256", &profile.features_sha256),
-            ("refine_parameters_sha256", &profile.parameters_sha256),
-        ] {
-            if let Some(hash) = hash {
-                json.push_str(&format!("  \"{name}\": {},\n", json_escape(hash)));
-            }
-        }
-    }
     if cfg.opt_ins.resident_lga {
         json.push_str(&format!(
             "  \"rng_policy\": {},\n",
@@ -7695,10 +7806,7 @@ fn run_multiseed_dock(
         Some(mean) => json.push_str(&format!("  \"mean_best_score\": {mean:.6},\n")),
         None => json.push_str("  \"mean_best_score\": null,\n"),
     }
-    json.push_str(&format!(
-        "  \"grid_build_ms\": {:.3},\n",
-        grid.charge.build_ms
-    ));
+    json.push_str(&format!("  \"grid_build_ms\": {:.3},\n", grid_build_ms));
     json.push_str(&format!("  \"gpu_kernel_ms\": {gpu_kernel_ms:.3},\n"));
     json.push_str(&format!("  \"total_evaluations\": {total_evals},\n"));
     if cfg.resident_population() {
@@ -7761,11 +7869,8 @@ fn run_multiseed_dock(
         };
         let seed = seeds[entry.seed_index];
         let comma = if i + 1 < ensemble.len() { "," } else { "" };
-        let pooled_score = if refine_profile.is_some() {
-            entry.pose.reported_score
-        } else {
-            (entry.pose.interaction_energy - ensemble[0].pose.intramolecular) / entry.pose.divisor
-        };
+        let pooled_score =
+            (entry.pose.interaction_energy - ensemble[0].pose.intramolecular) / entry.pose.divisor;
         json.push_str(&format!(
             "    {{\"ensemble_rank\": {}, \"seed\": {seed}, \"seed_rank\": {}, \"pooled_reported_score\": {:.6}, \"seed_reported_score\": {:.6}, \"rmsd_from_ensemble_best\": {:.6}, \"out_dir\": {}}}{comma}\n",
             i + 1,
@@ -7818,8 +7923,90 @@ fn run_multiseed_dock(
         }
     }
     json.push_str("  ]\n}\n");
-    write_atomic_artifact(out_dir, "multi_seed_manifest.json", "json", json.as_bytes())
-        .map_err(exec_err)?;
+    let legacy_manifest =
+        write_atomic_artifact(out_dir, "multi_seed_manifest.json", "json", json.as_bytes())
+            .map_err(exec_err)?;
+    if canonical {
+        // Terminal rows come from the in-memory run records, in seed order. A
+        // seed whose finish stopped after a final record keeps that record
+        // (no_valid_pose); otherwise it is an execution failure whose effort
+        // is known only when the failed run reports it complete. A completed
+        // seed without a captured record is a publication invariant violation,
+        // not a scientific failure.
+        let mut terminals = Vec::with_capacity(seeds.len());
+        for ((prepared, outcome), &seed) in prepared_seeds.iter().zip(&outcomes).zip(&seeds) {
+            let captured = prepared
+                .manifest_capture
+                .as_ref()
+                .and_then(|c| c.lock().unwrap_or_else(|e| e.into_inner()).take());
+            terminals.push(match (captured, outcome) {
+                (Some(run), _) => crate::result_dataset::SeedTerminal::Run(Box::new(run)),
+                (
+                    None,
+                    SeedRunOutcome::Failed {
+                        message,
+                        total_evaluations,
+                        direct_evaluations,
+                        evaluations_complete,
+                        ..
+                    },
+                ) => crate::result_dataset::SeedTerminal::Failed(
+                    crate::result_dataset::FailedSeed {
+                        seed,
+                        message: message.clone(),
+                        spent_evaluations: evaluations_complete
+                            .then(|| {
+                                (*total_evaluations as u64)
+                                    .checked_add(*direct_evaluations as u64)
+                            })
+                            .flatten(),
+                    },
+                ),
+                (None, SeedRunOutcome::Completed(_)) => {
+                    return Err(exec_err(format!(
+                        "canonical publication invariant violated: completed seed {seed} has no captured run record (native multi-seed manifest published at {})",
+                        out_dir.join(&legacy_manifest.path).display()
+                    )));
+                }
+            });
+        }
+        let request_inputs = prepared_seeds[0].canonical_request_inputs(refine_direct);
+        let dataset = prepared_seeds[0].parquet_dataset_path();
+        let Some(ParquetSources::Canonical([rec_verified, lig_verified])) =
+            &prepared_seeds[0].parquet_sources
+        else {
+            return Err(exec_err(
+                "Parquet source state does not match --result-schema",
+            ));
+        };
+        let rec_lig = (
+            (
+                &prepared_seeds[0].receptor,
+                &prepared_seeds[0].receptor_bytes[..],
+                rec_verified,
+            ),
+            (
+                &prepared_seeds[0].ligand,
+                &prepared_seeds[0].ligand_bytes[..],
+                lig_verified,
+            ),
+        );
+        crate::result_dataset::write_canonical_multiseed(
+            dataset,
+            &request_inputs,
+            profile_for(cfg.scoring.profile()).tag(),
+            rec_lig.0,
+            rec_lig.1,
+            &terminals,
+        )
+        .map_err(|error| {
+            exec_err(format!(
+                "native multi-seed manifest published at {}. Could not complete Parquet dataset publication at {} ({error})",
+                out_dir.join(legacy_manifest.path).display(),
+                dataset.display()
+            ))
+        })?;
+    }
 
     println!(
         "FerrumDock {} multi-seed docking {} (analytic {} pair terms, not full Vina/GNINA parity)",
@@ -7842,12 +8029,6 @@ fn run_multiseed_dock(
     }
     println!("optimizer = {}", prepared_seeds[0].optimizer().as_str());
     println!("scoring = {}", cfg.scoring.as_str());
-    if let Some(profile) = refine_profile {
-        println!("search_scoring = {}", cfg.scoring.as_str());
-        println!("refine_scoring = {}", profile.label);
-        println!("refine_profile_id = {}", profile.model.profile_id());
-        println!("reported_score_profile_id = {}", profile.model.profile_id());
-    }
     println!("budget_policy = {}", cfg.budget_policy());
     println!("mc_steps = {}", prepared_seeds[0].resolved_mc_steps());
     println!("local_evals = {}", prepared_seeds[0].resolved_local_evals());
@@ -7867,7 +8048,7 @@ fn run_multiseed_dock(
     if let Some(mean) = mean_score {
         println!("mean_best_score_kcal_mol = {mean:.6}");
     }
-    println!("grid_build_ms = {:.3}", grid.charge.build_ms);
+    println!("grid_build_ms = {grid_build_ms:.3}");
     if cfg.backend == BackendKind::Cuda {
         println!("gpu_kernel_ms = {gpu_kernel_ms:.3}");
     }
@@ -7895,7 +8076,14 @@ fn parse_dock_args_with_refine(
     Ok((cfg, refine_direct, refine_selection))
 }
 
-fn parse_seed_list(raw: &str) -> Result<Vec<u64>, (u8, String)> {
+fn canonical_seed_cap_message() -> String {
+    format!(
+        "--result-schema v1 supports at most {} seeds",
+        crate::result_dataset::canonical_max_seeds()
+    )
+}
+
+fn parse_seed_list(raw: &str, cap: Option<usize>) -> Result<Vec<u64>, (u8, String)> {
     if raw.is_empty() {
         return Err(usage_err(
             "--seeds requires at least one comma-separated unsigned integer",
@@ -7904,6 +8092,9 @@ fn parse_seed_list(raw: &str) -> Result<Vec<u64>, (u8, String)> {
     let mut seeds = Vec::new();
     let mut seen = BTreeSet::new();
     for part in raw.split(',') {
+        if cap.is_some_and(|cap| seeds.len() >= cap) {
+            return Err(usage_err(canonical_seed_cap_message()));
+        }
         let trimmed = part.trim();
         let val = trimmed
             .parse::<u64>()
@@ -7964,7 +8155,6 @@ fn parse_search_opt_ins(
         audit_resident_candidates: false,
         audit_every_step: false,
         admit_final_current: false,
-        ferrum_refine: None,
         parquet_dir: None,
         canonical_results: false,
         device_diversity: false,
@@ -7974,6 +8164,7 @@ fn parse_search_opt_ins(
         init_sampler,
         precondition,
         auto_budget: AutoBudgetPolicy::DofScaledV1,
+        search_evaluation_budget: None,
     })
 }
 
@@ -7983,6 +8174,8 @@ type ParsedDockArgs = (
     RefineDirectMode,
     Option<RefinementSelection>,
 );
+
+pub(crate) const SEARCH_EVALUATION_BUDGET_FLAG: &str = "--search-evaluation-budget";
 
 pub(crate) const REMOVED_DOCK_OPTIONS: &[(&str, &str)] =
     &[("--cpu", "--cpu-threads"), ("--out", "--out-dir")];
@@ -8011,9 +8204,6 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--scoring",
         "--refine-direct",
         "--refine-top-k",
-        "--refine-scoring",
-        "--ferrum-features",
-        "--ferrum-s2-parameters",
         "--restraints-json",
         "--init-sampler",
         "--precondition",
@@ -8022,6 +8212,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--device-ordinal",
         "--spacing",
         "--policy-preset",
+        SEARCH_EVALUATION_BUDGET_FLAG,
     ];
     let switches = [
         candidate_audit::FLAG,
@@ -8343,10 +8534,16 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             .map_err(|_| usage_err("--seed requires an unsigned integer"))?,
         None => DEFAULT_SEED,
     };
+    // Canonical results cap the seed count; check it before any expansion.
+    let canonical_v1 = values.get("--result-schema").map(String::as_str) == Some("v1");
+    let seed_cap = canonical_v1.then_some(crate::result_dataset::canonical_max_seeds());
     let seeds = if let Some(raw) = values.get("--seeds") {
-        parse_seed_list(raw)?
+        parse_seed_list(raw, seed_cap)?
     } else if let Some(raw) = values.get("--num-seeds") {
         let count = parse_pos_usize(Some(raw), "--num-seeds", 1)?;
+        if seed_cap.is_some_and(|cap| count > cap) {
+            return Err(usage_err(canonical_seed_cap_message()));
+        }
         let mut out = Vec::with_capacity(count);
         for offset in 0..count {
             let s = base_seed
@@ -8360,23 +8557,40 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     };
     opt_ins.parquet_dir = values.get("--parquet-dir").map(PathBuf::from);
     if let Some(path) = &opt_ins.parquet_dir {
-        if seeds.len() != 1 {
-            return Err(usage_err("--parquet-dir currently requires a single seed"));
+        let canonical_multiseed = seeds.len() > 1 && backend == BackendKind::Cpu && canonical_v1;
+        if canonical_multiseed
+            && (search_strategy != SearchStrategyKind::Mc
+                || refine_selection.is_some()
+                || opt_ins.restraints.is_some()
+                || opt_ins.precondition != PreconditionKind::None)
+        {
+            return Err(usage_err(
+                "--result-schema v1 multi-seed supports only independent MC search (--search-strategy mc) with the Vina/Vinardo profile, without --refine-top-k, --restraints-json or --precondition",
+            ));
+        }
+        if seeds.len() != 1 && !canonical_multiseed {
+            return Err(usage_err(
+                if seeds.len() > 1
+                    && backend == BackendKind::Cuda
+                    && values.get("--result-schema").map(String::as_str) == Some("v1")
+                {
+                    "--result-schema v1 multi-seed supports only --backend cpu"
+                } else {
+                    "--parquet-dir currently requires a single seed"
+                },
+            ));
         }
         crate::result_dataset::check_destination(path, Path::new(&out_dir)).map_err(usage_err)?;
     }
-    opt_ins.ferrum_refine = ferrum_refine::Request::parse(&values, refine_direct)?;
     opt_ins.canonical_results = match values.get("--result-schema").map(String::as_str) {
         None => false,
         Some(schema @ ("preview" | "v1")) => {
             if opt_ins.parquet_dir.is_none() {
                 return Err(usage_err("--result-schema requires --parquet-dir"));
             }
-            if schema == "v1"
-                && (opt_ins.ferrum_refine.is_some() || refine_direct == RefineDirectMode::Minimize)
-            {
+            if schema == "v1" && refine_direct == RefineDirectMode::Minimize {
                 return Err(usage_err(
-                    "--result-schema v1 supports --refine-direct none or rescore with the Vina/Vinardo profile; minimize and Ferrum refinement are not implemented",
+                    "--result-schema v1 supports --refine-direct none or rescore with the Vina/Vinardo profile; minimize refinement is not implemented",
                 ));
             }
             schema == "v1"
@@ -8387,16 +8601,6 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             )));
         }
     };
-    if opt_ins.parquet_dir.is_some()
-        && opt_ins.ferrum_refine.is_some()
-        && (backend != BackendKind::Cpu
-            || refine_selection.is_some()
-            || opt_ins.restraints.is_some())
-    {
-        return Err(usage_err(
-            "mixed-profile --parquet-dir requires CPU search without --refine-top-k or --restraints-json",
-        ));
-    }
     let seed = seeds[0];
     // Resident MC is CUDA-only (validated above) and never combined with
     // resident CSA/LGA, so this policy cannot reach CPU or host-MC runs.
@@ -8415,6 +8619,25 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         },
     )?;
     let num_modes = parse_pos_usize(values.get("--num-modes"), "--num-modes", DEFAULT_NUM_MODES)?;
+    opt_ins.search_evaluation_budget = parse_search_evaluation_budget(
+        values.get(SEARCH_EVALUATION_BUDGET_FLAG),
+        exhaustiveness,
+        &SearchEvaluationBudgetContext {
+            backend,
+            search_strategy,
+            seeds: seeds.len(),
+            resident: resident_mc || resident_csa || resident_lga,
+            policy_preset: policy_preset.is_some(),
+            canonical_output: opt_ins.parquet_dir.is_some(),
+            restraints: opt_ins.restraints.is_some(),
+            init_sampler,
+            precondition: opt_ins.precondition,
+            device_diversity: opt_ins.device_diversity,
+            candidate_tracing: opt_ins.audit_resident_candidates
+                || opt_ins.audit_every_step
+                || opt_ins.admit_final_current,
+        },
+    )?;
     let mc_steps =
         BudgetValue::parse_cli(values.get("--mc-steps"), "--mc-steps", BudgetValue::Auto)?;
     let local_evals = BudgetValue::parse_cli(
@@ -8524,6 +8747,64 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         refine_direct,
         refine_selection,
     ))
+}
+
+struct SearchEvaluationBudgetContext {
+    backend: BackendKind,
+    search_strategy: SearchStrategyKind,
+    seeds: usize,
+    resident: bool,
+    policy_preset: bool,
+    canonical_output: bool,
+    restraints: bool,
+    init_sampler: InitSamplerKind,
+    precondition: PreconditionKind,
+    device_diversity: bool,
+    candidate_tracing: bool,
+}
+
+/// Parses the opt-in counted CPU Independent MC search cap. It is the whole
+/// search pool partitioned across chains and excludes direct refinement. The
+/// first slice fails closed outside single-seed CPU Vina/Vinardo MC.
+fn parse_search_evaluation_budget(
+    raw: Option<&String>,
+    exhaustiveness: usize,
+    ctx: &SearchEvaluationBudgetContext,
+) -> Result<Option<usize>, (u8, String)> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let flag = SEARCH_EVALUATION_BUDGET_FLAG;
+    let budget = parse_pos_usize(Some(raw), flag, 0)?;
+    let reason = if ctx.backend != BackendKind::Cpu {
+        Some("requires --backend cpu")
+    } else if ctx.search_strategy != SearchStrategyKind::Mc {
+        Some("requires --search-strategy mc")
+    } else if ctx.seeds != 1 {
+        Some("requires a single seed")
+    } else if ctx.resident || ctx.device_diversity || ctx.candidate_tracing {
+        Some("cannot be combined with resident or CUDA population options")
+    } else if ctx.policy_preset {
+        Some("cannot be combined with --policy-preset")
+    } else if ctx.canonical_output {
+        Some("cannot be combined with --parquet-dir")
+    } else if ctx.restraints
+        || ctx.init_sampler != InitSamplerKind::Random
+        || ctx.precondition != PreconditionKind::None
+    {
+        Some("cannot be combined with --restraints-json, --init-sampler or --precondition")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        return Err(usage_err(format!("{flag} {reason}")));
+    }
+    if budget < exhaustiveness {
+        return Err(usage_err(format!(
+            "{flag} {budget} is below --exhaustiveness {exhaustiveness}; each chain needs at least one evaluation"
+        )));
+    }
+    Ok(Some(budget))
 }
 
 pub(crate) fn parse_pos_usize(
@@ -8925,6 +9206,7 @@ fn extract_resident_chunk_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
 
     #[test]
     fn dock_and_research_api_resolve_identical_scientific_config() {
@@ -9016,6 +9298,40 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures")
             .join(rel)
+    }
+
+    fn cpu_3ptb_args(num_modes: usize, local_evals: BudgetValue) -> DockArgs {
+        let path = |name: &str| {
+            let path = fixture(&format!("pdb_complexes/3ptb/{name}"));
+            path.to_str().unwrap().to_owned()
+        };
+        DockArgs {
+            receptor_path: path("receptor.fdmol"),
+            ligand_path: path("ligand.fdmol"),
+            out_dir: "unused".to_owned(),
+            box_spec: BoxSpec::JsonFile(path("box.json")),
+            backend: BackendKind::Cpu,
+            cuda_mapping: CudaMappingKind::Auto,
+            resident_mc: false,
+            search_strategy: SearchStrategyKind::Mc,
+            rmsd_metric: RmsdMetricKind::Direct,
+            device_ordinal: 0,
+            seed: 42,
+            exhaustiveness: 1,
+            num_modes,
+            mc_steps: BudgetValue::Explicit(1),
+            local_evals,
+            cpu_budget: CpuThreadBudget {
+                threads: 1,
+                source: CpuThreadSource::Explicit,
+            },
+            optimizer: OptimizerVariant::Opt00Bfgs,
+            auto_optimizer: false,
+            scoring: ScoringKind::Vina,
+            spacing: 0.5,
+            overwrite: false,
+            opt_ins: SearchOptIns::default(),
+        }
     }
 
     #[test]
@@ -9660,30 +9976,6 @@ mod tests {
     }
 
     #[test]
-    fn ferrum_s0_dock_requires_cuda_mc_and_opt00() {
-        for (args, expected) in [
-            (vec![], "--backend cuda"),
-            (vec!["--backend", "cuda", "--optimizer", "opt01"], "opt00"),
-            (
-                vec![
-                    "--backend",
-                    "cuda",
-                    "--resident-mc",
-                    "--search-strategy",
-                    "lga",
-                ],
-                "--search-strategy mc",
-            ),
-            (vec!["--backend", "cuda", "--spacing", "0.5"], "--spacing"),
-        ] {
-            let mut options = vec!["--scoring", "ferrum-s0"];
-            options.extend(args);
-            let (_, message) = run(&base_args(&options)).unwrap_err();
-            assert!(message.contains(expected), "{message}");
-        }
-    }
-
-    #[test]
     fn screen_admission_charges_spare_prepared_capacity_without_changing_scientific_budget() {
         let ligand = fixture("pdb_complexes/3ptb/ligand.fdmol");
         let receptor = fixture("pdb_complexes/3ptb/receptor.fdmol");
@@ -9732,9 +10024,110 @@ mod tests {
     }
 
     #[test]
+    fn prepared_payload_charges_struct_preview_buffers_box_source_and_remarks() {
+        let ligand = fixture("pdb_complexes/3ptb/ligand.fdmol");
+        let receptor = fixture("pdb_complexes/3ptb/receptor.fdmol");
+        let box_path = fixture("pdb_complexes/3ptb/box.json");
+        let cfg = parse_dock_args(
+            &[
+                "--backend",
+                "cpu",
+                "--receptor",
+                receptor.to_str().unwrap(),
+                "--ligand",
+                ligand.to_str().unwrap(),
+                "--box-json",
+                box_path.to_str().unwrap(),
+                "--out-dir",
+                "unused-payload",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let mut prepared = PreparedDock::prepare(&cfg).unwrap();
+        prepared.box_source = String::new();
+        prepared.receptor.remarks = Vec::new();
+        prepared.ligand.remarks = Vec::new();
+        let bytes = |p: &PreparedDock| p.prepared_host_payload_bytes().unwrap();
+        let empty = bytes(&prepared);
+
+        prepared.parquet_sources = Some(ParquetSources::Preview([Vec::new(), Vec::new()]));
+        assert_eq!(bytes(&prepared), empty);
+        let (first, second) = (Vec::with_capacity(41), Vec::with_capacity(43));
+        let preview = (first.capacity() + second.capacity()) as u64;
+        prepared.parquet_sources = Some(ParquetSources::Preview([first, second]));
+        assert_eq!(bytes(&prepared), empty + preview);
+
+        // Distinct capacities expose a skipped or repeated digest or role.
+        let (receptor, receptor_text) =
+            crate::result_dataset::VerifiedInput::with_digest_capacities([67, 131, 257]);
+        let (ligand, ligand_text) =
+            crate::result_dataset::VerifiedInput::with_digest_capacities([521, 1031, 2053]);
+        prepared.parquet_sources = Some(ParquetSources::Canonical([receptor, ligand]));
+        assert_eq!(bytes(&prepared), empty + receptor_text + ligand_text);
+        prepared.parquet_sources = None;
+
+        prepared.box_source = String::with_capacity(47);
+        assert_eq!(
+            bytes(&prepared),
+            empty + prepared.box_source.capacity() as u64
+        );
+        prepared.box_source = String::new();
+
+        for receptor_side in [true, false] {
+            let mut remarks = Vec::with_capacity(3);
+            remarks.push(String::new());
+            let slab = (remarks.capacity() * std::mem::size_of::<String>()) as u64;
+            let molecule = if receptor_side {
+                &mut prepared.receptor
+            } else {
+                &mut prepared.ligand
+            };
+            molecule.remarks = remarks;
+            assert_eq!(bytes(&prepared), empty + slab);
+            let molecule = if receptor_side {
+                &mut prepared.receptor
+            } else {
+                &mut prepared.ligand
+            };
+            molecule.remarks[0].reserve_exact(53);
+            let text = molecule.remarks[0].capacity() as u64;
+            assert_eq!(bytes(&prepared), empty + slab + text);
+            prepared.receptor.remarks = Vec::new();
+            prepared.ligand.remarks = Vec::new();
+        }
+
+        // With the directly owned vectors empty, only the inline struct (counted
+        // once) and the joint index lists remain.
+        prepared.receptor_bytes = Vec::new();
+        prepared.ligand_bytes = Vec::new();
+        for molecule in [&mut prepared.receptor, &mut prepared.ligand] {
+            molecule.atoms = Vec::new();
+            molecule.bonds = Vec::new();
+            molecule.branches = Vec::new();
+            molecule.root_atom_indices = Vec::new();
+        }
+        prepared.system.receptor_sites = Vec::new();
+        prepared.system.ligand_sites = Vec::new();
+        prepared.system.intra_pairs = Vec::new();
+        prepared.heavy_indices = Vec::new();
+        let joints: usize = prepared
+            .system
+            .kinematics
+            .joints()
+            .iter()
+            .map(|joint| joint.moving_atoms.capacity() * std::mem::size_of::<usize>())
+            .sum();
+        assert_eq!(
+            bytes(&prepared),
+            (std::mem::size_of::<PreparedDock>() + joints) as u64
+        );
+    }
+
+    #[test]
     fn screen_finish_omits_ensemble_poses_and_preserves_published_pose_artifacts() {
-        let output =
-            std::env::temp_dir().join(format!("ferrumdock-screen-finish-{}", std::process::id()));
+        let scratch = Scratch::new("ferrumdock-screen-finish");
+        let output = scratch.0.join("out");
         let ligand = fixture("pdb_complexes/3ptb/ligand.fdmol");
         let receptor = fixture("pdb_complexes/3ptb/receptor.fdmol");
         let box_path = fixture("pdb_complexes/3ptb/box.json");
@@ -10100,36 +10493,7 @@ mod tests {
 
     #[test]
     fn direct_refinement_preserves_valid_pose_when_update_is_rejected() {
-        let receptor_path = fixture("pdb_complexes/3ptb/receptor.fdmol");
-        let ligand_path = fixture("pdb_complexes/3ptb/ligand.fdmol");
-        let box_path = fixture("pdb_complexes/3ptb/box.json");
-        let cfg = DockArgs {
-            receptor_path: receptor_path.to_str().unwrap().to_owned(),
-            ligand_path: ligand_path.to_str().unwrap().to_owned(),
-            out_dir: "unused".to_owned(),
-            box_spec: BoxSpec::JsonFile(box_path.to_str().unwrap().to_owned()),
-            backend: BackendKind::Cpu,
-            cuda_mapping: CudaMappingKind::Auto,
-            resident_mc: false,
-            search_strategy: SearchStrategyKind::Mc,
-            rmsd_metric: RmsdMetricKind::Direct,
-            device_ordinal: 0,
-            seed: 42,
-            exhaustiveness: 1,
-            num_modes: 1,
-            mc_steps: BudgetValue::Explicit(1),
-            local_evals: BudgetValue::Explicit(32),
-            cpu_budget: CpuThreadBudget {
-                threads: 1,
-                source: CpuThreadSource::Explicit,
-            },
-            optimizer: OptimizerVariant::Opt00Bfgs,
-            auto_optimizer: false,
-            scoring: ScoringKind::Vina,
-            spacing: 0.5,
-            overwrite: false,
-            opt_ins: SearchOptIns::default(),
-        };
+        let cfg = cpu_3ptb_args(1, BudgetValue::Explicit(32));
         let prepared = PreparedDock::prepare(&cfg).unwrap();
         let evaluator = CpuDirectEvaluator::new(&prepared.system, &prepared.heavy_indices);
         let crystal_world = Pose {
@@ -10214,10 +10578,8 @@ mod tests {
 
     #[test]
     fn homogeneous_batch_key_distinguishes_pdbqt_content_with_identical_fdmol() {
-        let receptor_fdmol = fixture("pdb_complexes/3ptb/receptor.fdmol");
         let ligand_fdmol = fixture("pdb_complexes/3ptb/ligand.fdmol");
         let ligand_pdbqt = fixture("pdb_complexes/3ptb/ligand.pdbqt");
-        let box_path = fixture("pdb_complexes/3ptb/box.json");
 
         // Strip optional `input_sha256` so the `.fdmol` manifest bytes are identical
         // across both directories and only the referenced PDBQT file differs.
@@ -10230,12 +10592,8 @@ mod tests {
         let pdbqt_text = fs::read_to_string(&ligand_pdbqt).unwrap();
         let alt_pdbqt = format!("REMARK modified\n{pdbqt_text}");
 
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base_dir =
-            std::env::temp_dir().join(format!("ferrumdock-hb-key-{}-{stamp}", std::process::id()));
+        let scratch = Scratch::new("ferrumdock-hb-key");
+        let base_dir = &scratch.0;
         let d1 = base_dir.join("d1");
         let d2 = base_dir.join("d2");
         fs::create_dir_all(&d1).unwrap();
@@ -10247,39 +10605,14 @@ mod tests {
         fs::write(d2.join("ligand.pdbqt"), &alt_pdbqt).unwrap();
 
         let make_cfg = |lig: &Path| DockArgs {
-            receptor_path: receptor_fdmol.to_str().unwrap().to_owned(),
             ligand_path: lig.to_str().unwrap().to_owned(),
-            out_dir: "unused".to_owned(),
-            box_spec: BoxSpec::JsonFile(box_path.to_str().unwrap().to_owned()),
-            backend: BackendKind::Cpu,
-            cuda_mapping: CudaMappingKind::Auto,
-            resident_mc: false,
-            search_strategy: SearchStrategyKind::Mc,
-            rmsd_metric: RmsdMetricKind::Direct,
-            device_ordinal: 0,
-            seed: 42,
-            exhaustiveness: 1,
-            num_modes: 1,
-            mc_steps: BudgetValue::Explicit(1),
-            local_evals: BudgetValue::Explicit(8),
-            cpu_budget: CpuThreadBudget {
-                threads: 1,
-                source: CpuThreadSource::Explicit,
-            },
-            optimizer: OptimizerVariant::Opt00Bfgs,
-            auto_optimizer: false,
-            scoring: ScoringKind::Vina,
-            spacing: 0.5,
-            overwrite: false,
-            opt_ins: SearchOptIns::default(),
+            ..cpu_3ptb_args(1, BudgetValue::Explicit(8))
         };
 
         let p1 = PreparedDock::prepare(&make_cfg(&d1.join("ligand.fdmol"))).unwrap();
         let p2 = PreparedDock::prepare(&make_cfg(&d2.join("ligand.fdmol"))).unwrap();
         assert_eq!(p1.ligand_bytes, p2.ligand_bytes);
         assert_ne!(p1.homogeneous_batch_key(), p2.homogeneous_batch_key());
-
-        fs::remove_dir_all(&base_dir).unwrap();
     }
 
     #[test]
@@ -10872,35 +11205,9 @@ mod tests {
 
     #[test]
     fn symmetry_rmsd_metric_enumerates_3ptb_automorphisms_and_post_minimize_reclusters() {
-        let receptor_path = fixture("pdb_complexes/3ptb/receptor.fdmol");
-        let ligand_path = fixture("pdb_complexes/3ptb/ligand.fdmol");
-        let box_path = fixture("pdb_complexes/3ptb/box.json");
         let cfg = DockArgs {
-            receptor_path: receptor_path.to_str().unwrap().to_owned(),
-            ligand_path: ligand_path.to_str().unwrap().to_owned(),
-            out_dir: "unused".to_owned(),
-            box_spec: BoxSpec::JsonFile(box_path.to_str().unwrap().to_owned()),
-            backend: BackendKind::Cpu,
-            cuda_mapping: CudaMappingKind::Auto,
-            resident_mc: false,
-            search_strategy: SearchStrategyKind::Mc,
             rmsd_metric: RmsdMetricKind::Symmetry,
-            device_ordinal: 0,
-            seed: 42,
-            exhaustiveness: 1,
-            num_modes: 4,
-            mc_steps: BudgetValue::Explicit(1),
-            local_evals: BudgetValue::Explicit(64),
-            cpu_budget: CpuThreadBudget {
-                threads: 1,
-                source: CpuThreadSource::Explicit,
-            },
-            optimizer: OptimizerVariant::Opt00Bfgs,
-            auto_optimizer: false,
-            scoring: ScoringKind::Vina,
-            spacing: 0.5,
-            overwrite: false,
-            opt_ins: SearchOptIns::default(),
+            ..cpu_3ptb_args(4, BudgetValue::Explicit(64))
         };
         let prepared = PreparedDock::prepare(&cfg).unwrap();
         match &prepared.search_cfg.rmsd_metric {
@@ -10972,6 +11279,238 @@ mod tests {
             "converged poses within rmsd_cutoff must collapse cleanly"
         );
         assert_eq!(outcome.pose_refinements.len(), 1);
+    }
+
+    #[test]
+    fn strict_canonical_rescore_excludes_rejected_poses_and_never_fabricates() {
+        let cfg_for = |canonical: bool| DockArgs {
+            opt_ins: SearchOptIns {
+                canonical_results: canonical,
+                ..SearchOptIns::default()
+            },
+            ..cpu_3ptb_args(4, BudgetValue::Explicit(64))
+        };
+        let strict = PreparedDock::prepare(&cfg_for(true)).unwrap();
+        let legacy = PreparedDock::prepare(&cfg_for(false)).unwrap();
+        let direct_eval = CpuDirectEvaluator::new(&strict.system, &strict.heavy_indices);
+        let pivot = strict.system.kinematics.pivot_ref();
+        let candidate = |id: u64, shift: f64| {
+            let pose = Pose {
+                translation: pivot + Vec3::new(shift, 0.0, 0.0),
+                orientation: UnitQuaternion::IDENTITY,
+                torsions: vec![0.0],
+            };
+            let ev = direct_eval.evaluate_pose(&pose).unwrap();
+            let hc = extract_checked_heavy_coords(
+                &ev.atom_coords,
+                &strict.heavy_indices,
+                strict.ligand.atoms.len(),
+            )
+            .unwrap();
+            let viol = strict.search_cfg.search_box.max_violation(&hc);
+            CandidatePose {
+                candidate_id: id,
+                chain_id: id as usize,
+                proposal_index: 0,
+                pose,
+                energy: ev.energy,
+                heavy_coords: hc,
+                atom_coords: ev.atom_coords,
+                local_termination: LocalTermination::GradientConverged,
+                local_truncated: false,
+                local_evaluations: 1,
+                local_iterations: 0,
+                max_box_violation_angstrom: viol,
+                feasible: viol <= strict.search_cfg.search_box.feasibility_tolerance_angstrom,
+            }
+        };
+        let (inside, outside) = (candidate(1, 0.0), candidate(2, 200.0));
+        assert!(inside.feasible && !outside.feasible);
+        let torsion_acc = TorsionAccounting {
+            vina_effective_torsions: strict.ligand.vina_effective_torsions,
+            active_torsion_count: strict.ligand.active_torsion_count,
+            reported_torsdof: strict.ligand.reported_torsdof,
+        };
+        let rotor_weight = profile_for(ScoringProfileId::Vina).rotor_weight();
+        let run = |prepared: &PreparedDock, cands: &[CandidatePose]| {
+            let mut spend = RefinementSpend::default();
+            let outcome = prepared
+                .refine_candidates_direct(
+                    cands,
+                    RefineDirectMode::Rescore,
+                    torsion_acc,
+                    rotor_weight,
+                    &mut spend,
+                )
+                .unwrap();
+            (outcome, spend.direct_evaluations)
+        };
+
+        // Mixed: the rejected pose is excluded; evaluations are still counted.
+        let (mixed, evals) = run(&strict, &[outside.clone(), inside.clone()]);
+        assert_eq!(mixed.pose_records.len(), 1);
+        assert_eq!(mixed.pose_records[0].candidate_id, 1);
+        assert!(mixed.pose_records[0].feasible);
+        assert_eq!(mixed.pose_refinements.len(), 1);
+        assert!(evals >= 2);
+        // All rejected: empty outcome, no fallback pose.
+        let (none, evals) = run(&strict, std::slice::from_ref(&outside));
+        assert!(none.pose_records.is_empty() && none.pose_refinements.is_empty());
+        assert!(evals >= 1);
+        // Legacy replay keeps the rejected pose after the feasible one.
+        let (kept, _) = run(&legacy, &[outside.clone(), inside]);
+        let order: Vec<_> = kept.pose_records.iter().map(|p| p.candidate_id).collect();
+        assert_eq!(order, [1, 2]);
+        let (fallback, _) = run(&legacy, &[outside]);
+        assert_eq!(fallback.pose_records.len(), 1);
+        assert!(!fallback.pose_records[0].feasible);
+    }
+
+    #[test]
+    fn strict_canonical_no_valid_pose_keeps_search_effort_and_direct_work() {
+        use arrow_array::{Array, StringArray, UInt64Array};
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let scratch = Scratch::new("fd-cli-strict-nvp");
+        let root = &scratch.0;
+        let (out_dir, dataset) = (root.join("native"), root.join("dataset"));
+        fs::create_dir_all(&out_dir).unwrap();
+        let fixture_path = |name: &str| fixture(&format!("pdb_complexes/3ptb/{name}"));
+        let cfg = parse_dock_args(&[
+            "--receptor".into(),
+            fixture_path("receptor.fdmol")
+                .to_string_lossy()
+                .into_owned(),
+            "--ligand".into(),
+            fixture_path("ligand.fdmol").to_string_lossy().into_owned(),
+            "--out-dir".into(),
+            out_dir.to_string_lossy().into_owned(),
+            "--box-json".into(),
+            fixture_path("box.json").to_string_lossy().into_owned(),
+            "--parquet-dir".into(),
+            dataset.to_string_lossy().into_owned(),
+            "--result-schema".into(),
+            "v1".into(),
+            "--refine-direct".into(),
+            "rescore".into(),
+            "--exhaustiveness".into(),
+            "1".into(),
+            "--mc-steps".into(),
+            "1".into(),
+            "--local-evals".into(),
+            "8".into(),
+            "--cpu-threads".into(),
+            "1".into(),
+            "--overwrite".into(),
+        ])
+        .unwrap();
+        let prepared = PreparedDock::prepare(&cfg).unwrap();
+        let direct_eval = CpuDirectEvaluator::new(&prepared.system, &prepared.heavy_indices);
+        // A search-feasible archive pose whose final direct state leaves the box.
+        let pose = Pose {
+            translation: prepared.system.kinematics.pivot_ref() + Vec3::new(200.0, 0.0, 0.0),
+            orientation: UnitQuaternion::IDENTITY,
+            torsions: vec![0.0],
+        };
+        let ev = direct_eval.evaluate_pose(&pose).unwrap();
+        let heavy_coords = extract_checked_heavy_coords(
+            &ev.atom_coords,
+            &prepared.heavy_indices,
+            prepared.ligand.atoms.len(),
+        )
+        .unwrap();
+        let candidate = CandidatePose {
+            candidate_id: 1,
+            chain_id: 0,
+            proposal_index: 0,
+            pose,
+            energy: ev.energy,
+            heavy_coords,
+            atom_coords: ev.atom_coords,
+            local_termination: LocalTermination::GradientConverged,
+            local_truncated: false,
+            local_evaluations: 1,
+            local_iterations: 0,
+            max_box_violation_angstrom: 0.0,
+            feasible: true,
+        };
+        let run = SearchRun {
+            search: McSearchResult {
+                best_search_pose: Some(candidate.clone()),
+                candidates: vec![candidate],
+                stop_reason: SearchStopReason::Completed,
+                accounting: SearchAccounting {
+                    chains_requested: 1,
+                    chains_initialized: 1,
+                    init_attempts: 1,
+                    proposals_attempted: 2,
+                    proposals_infeasible: 1,
+                    total_joint_evaluations: 9,
+                    ..SearchAccounting::default()
+                },
+            },
+            failed_energy_only_evaluations: 0,
+            search_ms: 1.0,
+            cuda: None,
+            charge: GridCharge::default(),
+        };
+        let mut spend = RefinementSpend::default();
+        let err = prepared
+            .finish_nodes_with_refinement_spend(
+                [2, 2, 2],
+                run,
+                "not-applicable",
+                TotalClock::Phases,
+                RefineDirectMode::Rescore,
+                None,
+                EnsemblePoses::Omit,
+                &mut spend,
+            )
+            .err()
+            .expect("strict no-valid-pose must be an execution error");
+        assert!(err.1.contains("no_valid_pose"), "{}", err.1);
+        assert!(spend.direct_evaluations > 0);
+
+        // Search had feasible work (1 init + 2 proposals - 1 infeasible = 2),
+        // final validation selected none; direct evaluations are charged.
+        let manifest = fs::read_to_string(out_dir.join("manifest.json")).unwrap();
+        assert!(
+            manifest.contains("\"status\": \"no_valid_pose\""),
+            "{manifest}"
+        );
+        assert!(manifest.contains("\"feasible_candidates_observed\": 2"));
+        assert!(manifest.contains("\"num_modes_written\": 0"));
+        assert!(manifest.contains("\"poses\": ["), "{manifest}");
+        assert!(!manifest.contains("\"rank\""));
+        assert!(manifest.contains(&format!(
+            "\"direct_refine_evaluations\": {}",
+            spend.direct_evaluations
+        )));
+        assert!(!out_dir.join("poses.pdbqt").exists());
+
+        let file = fs::File::open(dataset.join("chunks/000000/tasks.parquet")).unwrap();
+        let batches: Vec<_> = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let column = |name: &str| batches[0].column_by_name(name).unwrap();
+        let status = column("status")
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!((status.len(), status.value(0)), (1, "no_valid_pose"));
+        let retained = column("retained_count")
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(retained.value(0), 0);
+        let work = column("work_evaluations")
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(work.value(0), 9 + spend.direct_evaluations as u64);
     }
 
     #[test]
@@ -12680,10 +13219,8 @@ mod tests {
 
     #[test]
     fn lga_effort_summary_separates_energy_only_evaluations_from_local_solves() {
-        let out_dir =
-            std::env::temp_dir().join(format!("fd-cli-lga-effort-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&out_dir);
-        fs::create_dir_all(&out_dir).unwrap();
+        let scratch = Scratch::new("fd-cli-lga-effort");
+        let out_dir = &scratch.0;
 
         let cfg = parse_dock_args(&[
             "--receptor".into(),
@@ -12846,7 +13383,5 @@ mod tests {
         assert!(synth_manifest.contains("\"failed_local_solves\": 0"));
         assert!(synth_manifest.contains("\"converged_local_solves\": 0"));
         assert!(synth_manifest.contains("\"feasible_candidates_observed\": 4"));
-
-        let _ = fs::remove_dir_all(&out_dir);
     }
 }

@@ -15,34 +15,11 @@ use fd_chem::{sha256_hex, ManifestErrorKind, MoleculeRole, PrepareError};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// Removes its directory on drop.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "fd-prep-test-{label}-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 const INPUT: &[u8] = b"1\nethanol-like\nC 0.0 0.0 0.0\n";
 
@@ -54,12 +31,12 @@ fn fixture_file(name: &str) -> String {
 }
 
 /// Payload directory with the synthetic rigid ligand and the expected input.
-fn payload() -> TempDir {
-    let dir = TempDir::new("payload");
+fn payload() -> Scratch {
+    let dir = Scratch::new("fd-prep-test-payload");
     for name in ["rigid_ligand.fdmol", "rigid_ligand.pdbqt"] {
-        fs::write(dir.path().join(name), fixture_file(name)).unwrap();
+        fs::write(dir.0.join(name), fixture_file(name)).unwrap();
     }
-    fs::write(dir.path().join("expected_input"), INPUT).unwrap();
+    fs::write(dir.0.join("expected_input"), INPUT).unwrap();
     dir
 }
 
@@ -71,8 +48,8 @@ cp "$1/rigid_ligand.pdbqt" "$3/rigid_ligand.pdbqt"
 
 struct Fixture {
     adapter: ExternalPrepAdapter,
-    _script: TempDir,
-    payload: TempDir,
+    _script: Scratch,
+    payload: Scratch,
 }
 
 fn config(script: &Path, payload: &Path) -> PrepAdapterConfig {
@@ -87,11 +64,11 @@ fn config(script: &Path, payload: &Path) -> PrepAdapterConfig {
 }
 
 fn with_script(body: &str) -> Fixture {
-    let script_dir = TempDir::new("script");
-    let script = script_dir.path().join("adapter.sh");
+    let script_dir = Scratch::new("fd-prep-test-script");
+    let script = script_dir.0.join("adapter.sh");
     fs::write(&script, body).unwrap();
     let payload = payload();
-    let adapter = ExternalPrepAdapter::new(config(&script, payload.path())).unwrap();
+    let adapter = ExternalPrepAdapter::new(config(&script, &payload.0)).unwrap();
     Fixture {
         adapter,
         _script: script_dir,
@@ -221,9 +198,9 @@ fn cache_key_is_deterministic_and_covers_every_input() {
     }
 
     // Adapter-side fields.
-    let script = fixture._script.path().join("adapter.sh");
+    let script = fixture._script.0.join("adapter.sh");
     let adapter_with = |edit: &dyn Fn(&mut PrepAdapterConfig)| {
-        let mut config = config(&script, fixture.payload.path());
+        let mut config = config(&script, &fixture.payload.0);
         edit(&mut config);
         ExternalPrepAdapter::new(config).unwrap()
     };
@@ -253,10 +230,10 @@ fn cache_key_is_deterministic_and_covers_every_input() {
     assert_ne!(key(&joined, &base), key(&split, &base));
 
     // Timeout and working directory bound execution, not output content.
-    let work = TempDir::new("work");
+    let work = Scratch::new("fd-prep-test-work");
     let bounded = adapter_with(&|c| {
         c.timeout = Duration::from_secs(1);
-        c.working_dir = Some(work.path().to_path_buf());
+        c.working_dir = Some(work.0.clone());
     });
     assert_eq!(key(&bounded, &base), reference);
 }
@@ -264,7 +241,7 @@ fn cache_key_is_deterministic_and_covers_every_input() {
 #[test]
 fn missing_executable_is_an_explicit_error() {
     let payload = payload();
-    let mut config = config(Path::new("unused"), payload.path());
+    let mut config = config(Path::new("unused"), &payload.0);
     config.executable = PathBuf::from("/nonexistent/fd-prep-adapter");
     let adapter = ExternalPrepAdapter::new(config).unwrap();
     assert!(matches!(
@@ -301,10 +278,10 @@ fn non_zero_exit_reports_code_and_stderr() {
 #[test]
 fn timeout_kills_the_adapter() {
     let payload = payload();
-    let script_dir = TempDir::new("script");
-    let script = script_dir.path().join("adapter.sh");
+    let script_dir = Scratch::new("fd-prep-test-script");
+    let script = script_dir.0.join("adapter.sh");
     fs::write(&script, "echo started >&2\nexec sleep 30\n").unwrap();
-    let mut config = config(&script, payload.path());
+    let mut config = config(&script, &payload.0);
     config.timeout = Duration::from_millis(300);
     let adapter = ExternalPrepAdapter::new(config).unwrap();
     let started = std::time::Instant::now();
@@ -321,11 +298,11 @@ fn timeout_kills_the_adapter() {
 #[test]
 fn background_grandchild_holding_stdio_cannot_stall_exit_or_timeout() {
     let payload = payload();
-    let script_dir = TempDir::new("grandchild");
-    let script = script_dir.path().join("adapter.sh");
+    let script_dir = Scratch::new("fd-prep-test-grandchild");
+    let script = script_dir.0.join("adapter.sh");
     // The background `sleep` inherits stdout/stderr and outlives the adapter.
     fs::write(&script, "sleep 8 &\necho failing >&2\nexit 3\n").unwrap();
-    let adapter = ExternalPrepAdapter::new(config(&script, payload.path())).unwrap();
+    let adapter = ExternalPrepAdapter::new(config(&script, &payload.0)).unwrap();
     let started = std::time::Instant::now();
     match adapter.run(&request(MoleculeRole::Ligand)) {
         Err(PrepAdapterError::NonZeroExit { code, stderr }) => {
@@ -337,7 +314,7 @@ fn background_grandchild_holding_stdio_cannot_stall_exit_or_timeout() {
     assert!(started.elapsed() < Duration::from_secs(4));
 
     fs::write(&script, "sleep 8 &\necho slow >&2\nsleep 30\n").unwrap();
-    let mut slow = config(&script, payload.path());
+    let mut slow = config(&script, &payload.0);
     slow.timeout = Duration::from_millis(300);
     let started = std::time::Instant::now();
     match ExternalPrepAdapter::new(slow)
@@ -353,10 +330,10 @@ fn background_grandchild_holding_stdio_cannot_stall_exit_or_timeout() {
 #[test]
 fn flooding_stdout_is_killed_instead_of_buffered() {
     let payload = payload();
-    let script_dir = TempDir::new("flood");
-    let script = script_dir.path().join("adapter.sh");
+    let script_dir = Scratch::new("fd-prep-test-flood");
+    let script = script_dir.0.join("adapter.sh");
     fs::write(&script, "yes | head -c 20000000\nsleep 30\n").unwrap();
-    let adapter = ExternalPrepAdapter::new(config(&script, payload.path())).unwrap();
+    let adapter = ExternalPrepAdapter::new(config(&script, &payload.0)).unwrap();
     let started = std::time::Instant::now();
     assert!(matches!(
         adapter.run(&request(MoleculeRole::Ligand)),
@@ -442,12 +419,8 @@ fn corrupted_or_reordered_atom_mappings_are_rejected() {
         "f82c7e19f1aa3002e2dc4d0bae47849540f167ea3f5044c356e323cf2e2a6691",
         &sha256_hex(swapped.as_bytes()),
     );
-    fs::write(reordered.payload.path().join("rigid_ligand.pdbqt"), swapped).unwrap();
-    fs::write(
-        reordered.payload.path().join("rigid_ligand.fdmol"),
-        manifest,
-    )
-    .unwrap();
+    fs::write(reordered.payload.0.join("rigid_ligand.pdbqt"), swapped).unwrap();
+    fs::write(reordered.payload.0.join("rigid_ligand.fdmol"), manifest).unwrap();
     assert!(matches!(
         run_error(&reordered, &ligand),
         PrepAdapterError::AtomsReordered {
@@ -522,7 +495,7 @@ fn scratch_files_are_private_to_the_current_user() {
          exit 9\n",
     );
     let _ = run_error(&fixture, &request(MoleculeRole::Ligand));
-    let modes = fs::read_to_string(fixture.payload.path().join("modes")).unwrap();
+    let modes = fs::read_to_string(fixture.payload.0.join("modes")).unwrap();
     assert_eq!(
         modes.split_whitespace().collect::<Vec<_>>(),
         ["600", "700", "700"]
@@ -532,7 +505,7 @@ fn scratch_files_are_private_to_the_current_user() {
 #[test]
 fn config_and_request_are_validated_before_running() {
     let payload = payload();
-    let base = config(Path::new("adapter.sh"), payload.path());
+    let base = config(Path::new("adapter.sh"), &payload.0);
     let invalid = |edit: &dyn Fn(&mut PrepAdapterConfig)| {
         let mut config = base.clone();
         edit(&mut config);
@@ -590,21 +563,20 @@ fn config_and_request_are_validated_before_running() {
 
 #[test]
 fn working_directory_is_honored() {
-    let work = TempDir::new("cwd");
+    let work = Scratch::new("fd-prep-test-cwd");
     let payload = payload();
-    let script_dir = TempDir::new("script");
-    let script = script_dir.path().join("adapter.sh");
-    // Exit 5 unless the process starts inside the configured directory.
+    let script_dir = Scratch::new("fd-prep-test-script");
+    let script = script_dir.0.join("adapter.sh");
+    // Exit 5 unless the process starts inside the directory passed as $1;
+    // `shift` restores the positions COPY_VALID expects.
     fs::write(
         &script,
-        format!(
-            "[ \"$(pwd -P)\" = \"$(cd \"{}\" && pwd -P)\" ] || exit 5\n{COPY_VALID}",
-            work.path().display()
-        ),
+        format!("[ \"$(pwd -P)\" = \"$(cd \"$1\" && pwd -P)\" ] || exit 5\nshift\n{COPY_VALID}"),
     )
     .unwrap();
-    let mut config = config(&script, payload.path());
-    config.working_dir = Some(work.path().to_path_buf());
+    let mut config = config(&script, &payload.0);
+    config.args.insert(1, work.0.display().to_string());
+    config.working_dir = Some(work.0.clone());
     let inside = ExternalPrepAdapter::new(config.clone()).unwrap();
     assert!(inside.run(&request(MoleculeRole::Ligand)).is_ok());
     // Without it the child starts in the scratch directory, so the check fails.

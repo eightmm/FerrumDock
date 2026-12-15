@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 const KT: f64 = 0.596;
 const EPS: f64 = 1e-6;
 const PROFILES: [&str; 2] = ["vina", "vinardo"];
+const RESIDUE_PAIRS: [(&str, &str); 3] = [("SER", "SER"), ("ASP", "SER"), ("ASP", "ASP")];
 
 fn site(id: usize, site_type: ScorerSiteType, x: f64, y: f64, z: f64) -> TypedSite {
     TypedSite {
@@ -112,12 +113,14 @@ fn residue_fixture(residue: &str) -> ResidueFixture {
     }
 }
 
-fn ligand_fixture() -> (
+type LigandFixture = (
     MolecularKinematics,
     Vec<JointLigandSite>,
     Vec<(usize, usize)>,
     SearchBox,
-) {
+);
+
+fn ligand_fixture() -> LigandFixture {
     // Five-atom two-torsion ligand with 1-5 intramolecular pair (0, 4).
     let ref_coords = vec![
         Vec3::new(0.0, 0.0, 0.0),
@@ -167,25 +170,53 @@ fn ligand_fixture() -> (
     (kin, sites, intra, search_box)
 }
 
+fn sidechain_input<'a>(
+    res: &'a ResidueFixture,
+    environment: &'a [TypedSite],
+) -> SidechainInput<'a> {
+    SidechainInput {
+        receptor: &res.receptor,
+        mobile_atoms: &res.mobile,
+        strain_pairs: &res.strain_pairs,
+        bonds: &res.bonds,
+        chi_path: &res.path,
+        environment,
+    }
+}
+
+fn joint_oracle<'a>(
+    profile: &str,
+    res: &'a ResidueFixture,
+    ligand_kinematics: &'a MolecularKinematics,
+    ligand_sites: &'a [JointLigandSite],
+    ligand_intra_pairs: &'a [(usize, usize)],
+    search_box: Option<SearchBox>,
+) -> Result<JointSidechainOracle<'a>, EvalError> {
+    JointSidechainOracle::new(
+        profile,
+        JointSidechainInput {
+            receptor: &res.receptor,
+            mobile_atoms: &res.mobile,
+            strain_pairs: &res.strain_pairs,
+            receptor_bonds: &res.bonds,
+            chi_path: &res.path,
+            ligand_kinematics,
+            ligand_sites,
+            ligand_intra_pairs,
+            search_box,
+        },
+        &res.modes,
+        KT,
+    )
+}
+
 #[test]
 fn joint_sidechain_rejects_multiple_valid_chis() {
     let (lig_kin, lig_sites, lig_intra, _) = ligand_fixture();
     for residue in ["ASP", "LYS"] {
         let res = residue_fixture(residue);
-        let sidechain = SidechainOracle::new(
-            "vina",
-            SidechainInput {
-                receptor: &res.receptor,
-                mobile_atoms: &res.mobile,
-                strain_pairs: &res.strain_pairs,
-                bonds: &res.bonds,
-                chi_path: &res.path,
-                environment: &[],
-            },
-            &res.modes,
-            KT,
-        )
-        .unwrap();
+        let sidechain =
+            SidechainOracle::new("vina", sidechain_input(&res, &[]), &res.modes, KT).unwrap();
         assert_eq!(
             sidechain
                 .evaluate(&res.modes[0].center_radians)
@@ -195,23 +226,7 @@ fn joint_sidechain_rejects_multiple_valid_chis() {
             res.path.len() - 3
         );
         assert_eq!(
-            JointSidechainOracle::new(
-                "vina",
-                JointSidechainInput {
-                    receptor: &res.receptor,
-                    mobile_atoms: &res.mobile,
-                    strain_pairs: &res.strain_pairs,
-                    receptor_bonds: &res.bonds,
-                    chi_path: &res.path,
-                    ligand_kinematics: &lig_kin,
-                    ligand_sites: &lig_sites,
-                    ligand_intra_pairs: &lig_intra,
-                    search_box: None,
-                },
-                &res.modes,
-                KT,
-            )
-            .err(),
+            joint_oracle("vina", &res, &lig_kin, &lig_sites, &lig_intra, None).err(),
             Some(EvalError::InvalidInput(
                 "joint sidechain optimization supports at most one chi"
             )),
@@ -227,23 +242,7 @@ fn joint_ligand_intra_pairs_follow_reordered_site_indices() {
     reordered_sites.swap(1, 4);
     let res = residue_fixture("SER");
     let evaluate = |sites, pairs| {
-        let oracle = JointSidechainOracle::new(
-            "vina",
-            JointSidechainInput {
-                receptor: &res.receptor,
-                mobile_atoms: &res.mobile,
-                strain_pairs: &res.strain_pairs,
-                receptor_bonds: &res.bonds,
-                chi_path: &res.path,
-                ligand_kinematics: &lig_kin,
-                ligand_sites: sites,
-                ligand_intra_pairs: pairs,
-                search_box: None,
-            },
-            &res.modes,
-            KT,
-        )
-        .unwrap();
+        let oracle = joint_oracle("vina", &res, &lig_kin, sites, pairs, None).unwrap();
         let mut pose = Pose::identity(2);
         pose.translation = Vec3::new(1.8, 1.6, 2.3);
         pose.torsions = vec![0.4, -0.65];
@@ -267,24 +266,16 @@ fn joint_sidechain_chart_gradients_match_central_finite_differences_and_sidechai
     let (lig_kin, lig_sites, lig_intra, search_box) = ligand_fixture();
     let res = residue_fixture("SER");
     for profile in PROFILES {
-        let input = JointSidechainInput {
-            receptor: &res.receptor,
-            mobile_atoms: &res.mobile,
-            strain_pairs: &res.strain_pairs,
-            receptor_bonds: &res.bonds,
-            chi_path: &res.path,
-            ligand_kinematics: &lig_kin,
-            ligand_sites: &lig_sites,
-            ligand_intra_pairs: &lig_intra,
-            search_box: Some(search_box),
-        };
-        let oracle = JointSidechainOracle::new(profile, input, &res.modes, KT).unwrap();
-        let base_pose = Pose {
-            translation: Vec3::new(1.8, 1.6, 2.3),
-            orientation: UnitQuaternion::from_rotation_vector(Vec3::new(0.42, -0.31, 0.55))
-                .unwrap(),
-            torsions: vec![0.4, -0.65],
-        };
+        let oracle = joint_oracle(
+            profile,
+            &res,
+            &lig_kin,
+            &lig_sites,
+            &lig_intra,
+            Some(search_box),
+        )
+        .unwrap();
+        let base_pose = base_pose();
         let base_chis: Vec<f64> = oracle
             .reference_chis()
             .iter()
@@ -342,20 +333,8 @@ fn joint_sidechain_chart_gradients_match_central_finite_differences_and_sidechai
                 )
             })
             .collect();
-        let sc_only = SidechainOracle::new(
-            profile,
-            SidechainInput {
-                receptor: &res.receptor,
-                mobile_atoms: &res.mobile,
-                strain_pairs: &res.strain_pairs,
-                bonds: &res.bonds,
-                chi_path: &res.path,
-                environment: &env,
-            },
-            &res.modes,
-            KT,
-        )
-        .unwrap();
+        let sc_only =
+            SidechainOracle::new(profile, sidechain_input(&res, &env), &res.modes, KT).unwrap();
         let sc_eval = sc_only.evaluate(&decoded_chis).unwrap();
         assert!(
             (joint_eval.energy.ligand_mobile_inter - sc_eval.energy.interaction).abs() <= 1e-12
@@ -376,66 +355,20 @@ fn joint_sidechain_validation_rejects_invalid_indices_pairs_and_dimensions() {
     let mut bad_site = lig_sites.clone();
     bad_site[0].atom_index = 99;
     assert_eq!(
-        JointSidechainOracle::new(
-            "vina",
-            JointSidechainInput {
-                receptor: &res.receptor,
-                mobile_atoms: &res.mobile,
-                strain_pairs: &res.strain_pairs,
-                receptor_bonds: &res.bonds,
-                chi_path: &res.path,
-                ligand_kinematics: &lig_kin,
-                ligand_sites: &bad_site,
-                ligand_intra_pairs: &lig_intra,
-                search_box: None,
-            },
-            &res.modes,
-            KT,
-        )
-        .err()
-        .unwrap(),
+        joint_oracle("vina", &res, &lig_kin, &bad_site, &lig_intra, None)
+            .err()
+            .unwrap(),
         EvalError::InvalidInput("joint sidechain ligand site index out of range")
     );
 
     assert_eq!(
-        JointSidechainOracle::new(
-            "vina",
-            JointSidechainInput {
-                receptor: &res.receptor,
-                mobile_atoms: &res.mobile,
-                strain_pairs: &res.strain_pairs,
-                receptor_bonds: &res.bonds,
-                chi_path: &res.path,
-                ligand_kinematics: &lig_kin,
-                ligand_sites: &lig_sites,
-                ligand_intra_pairs: &[(0, 0)],
-                search_box: None,
-            },
-            &res.modes,
-            KT,
-        )
-        .err()
-        .unwrap(),
+        joint_oracle("vina", &res, &lig_kin, &lig_sites, &[(0, 0)], None)
+            .err()
+            .unwrap(),
         EvalError::InvalidInput("invalid or duplicate joint sidechain ligand intra pair")
     );
 
-    let oracle = JointSidechainOracle::new(
-        "vina",
-        JointSidechainInput {
-            receptor: &res.receptor,
-            mobile_atoms: &res.mobile,
-            strain_pairs: &res.strain_pairs,
-            receptor_bonds: &res.bonds,
-            chi_path: &res.path,
-            ligand_kinematics: &lig_kin,
-            ligand_sites: &lig_sites,
-            ligand_intra_pairs: &lig_intra,
-            search_box: None,
-        },
-        &res.modes,
-        KT,
-    )
-    .unwrap();
+    let oracle = joint_oracle("vina", &res, &lig_kin, &lig_sites, &lig_intra, None).unwrap();
     assert!(oracle.evaluate(&Pose::identity(0), &[0.0]).is_err());
     assert!(oracle.evaluate(&Pose::identity(2), &[0.0, 0.0]).is_err());
 }
@@ -532,13 +465,6 @@ fn groups(t: &TwoResidues) -> [JointSidechainGroup<'_>; 2] {
     })
 }
 
-type LigandFixture = (
-    MolecularKinematics,
-    Vec<JointLigandSite>,
-    Vec<(usize, usize)>,
-    SearchBox,
-);
-
 fn two_group_oracle<'a>(
     profile: &str,
     t: &'a TwoResidues,
@@ -576,14 +502,18 @@ fn dihedral(x: &[Vec3], q: &[usize]) -> f64 {
     (-m.dot(n2)).atan2(n1.dot(n2)).abs() * (n1.cross(n2).dot(b1)).signum()
 }
 
-/// Cross-group strain from the actual receptor coordinates, using the profile
-/// pair kernel and the full bond graph.
-fn cross_energy(profile: &str, t: &TwoResidues, coords: &[Vec3]) -> (f64, usize) {
-    let profile = profile_for(if profile == "vina" {
+fn profile_id(name: &str) -> ScoringProfileId {
+    if name == "vina" {
         ScoringProfileId::Vina
     } else {
         ScoringProfileId::Vinardo
-    });
+    }
+}
+
+/// Cross-group strain from the actual receptor coordinates, using the profile
+/// pair kernel and the full bond graph.
+fn cross_energy(profile: &str, t: &TwoResidues, coords: &[Vec3]) -> (f64, usize) {
+    let profile = profile_for(profile_id(profile));
     let (mut energy, mut count) = (0.0, 0);
     for &a in &t.mobile[0] {
         for &b in &t.mobile[1] {
@@ -604,7 +534,7 @@ fn cross_energy(profile: &str, t: &TwoResidues, coords: &[Vec3]) -> (f64, usize)
 #[test]
 fn two_group_energy_terms_match_independent_reconstruction() {
     let lig = ligand_fixture();
-    for (first, second) in [("SER", "SER"), ("ASP", "SER"), ("ASP", "ASP")] {
+    for (first, second) in RESIDUE_PAIRS {
         let t = two_residues(first, second);
         let g = groups(&t);
         for profile_name in PROFILES {
@@ -618,11 +548,7 @@ fn two_group_energy_terms_match_independent_reconstruction() {
                 .map(|(c, d)| c + d)
                 .collect();
             let eval = oracle.evaluate(&base_pose(), &chis).unwrap();
-            let profile = profile_for(if profile_name == "vina" {
-                ScoringProfileId::Vina
-            } else {
-                ScoringProfileId::Vinardo
-            });
+            let profile = profile_for(profile_id(profile_name));
 
             let all_mobile: BTreeSet<usize> = t.mobile.iter().flatten().copied().collect();
             let rec = |i: usize| TypedSite {
@@ -733,7 +659,7 @@ fn two_group_energy_terms_match_independent_reconstruction() {
 #[test]
 fn two_group_chart_gradients_match_central_finite_differences() {
     let lig = ligand_fixture();
-    for (first, second) in [("SER", "SER"), ("ASP", "SER"), ("ASP", "ASP")] {
+    for (first, second) in RESIDUE_PAIRS {
         let t = two_residues(first, second);
         let g = groups(&t);
         for profile in PROFILES {

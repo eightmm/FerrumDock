@@ -13,14 +13,14 @@ CLI contract and compatibility report define the current support boundaries.
 | --- | --- |
 | Prepared molecular input | Strict `fdmol-v1` + PDBQT with an authoritative graph and explicit hydrogen policy. Bare-PDBQT bond inference, missing-charge defaults, flexible receptors, macrocycle closure and covalent docking are outside the profile |
 | Vina/Vinardo empirical scoring (FD-003.04, FD-014.02) | CPU FP64 analytic pairs, direct scoring and trilinear grids. Four crystal-pose comparisons against Vina/Vinardo 1.2.7 include versioned `vinardo_reference.json` fixtures and release Vinardo grid convergence at 0.375, 0.25 and 0.1875 A. The CUDA grid proof traced the 8 A cutoff residual to FP32 input quantization. Upstream Vina spline tables are unimplemented, and full Vina/GNINA parity remains unclaimed. [Crystal poses and convergence](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison), [cutoff proof](compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
-| Docking and final refinement (FD-008, Q-007) | Wave O12: CPU `dock`/`screen` use prepared evaluators (outputs byte-identical to `e7e27bd`; whole-process CPU wall time 3.5–15.7× lower, [addendum](../benchmarks/unidock_comparison_report.md)); `screen --refine-direct`/`--refine-top-k`; manifest `pose_geometry`; multi-seed `ensemble_poses`; experimental FerrumScore S0 direct scoring and restricted single-seed CUDA host MC docking with opt00. [S0 evidence](workstreams/23-native-ferrumscore-cuda.md#s0-cuda-evidence) Experimental single-complex and multi-seed (`--seeds`/`--num-seeds`) CPU/CUDA grid MC + local search with `opt00`–`opt03`, Vina/Vinardo, default `dof-scaled-v1` budgets (`--mc-steps auto`, `--local-evals auto`), parallel active-type CPU grids/search (`--cpu-threads`), and PDBQT/SDF/TSV/JSON output. CUDA requires a real device and reports backend failure explicitly. `--refine-direct none\|rescore\|minimize` defaults to `none`. The optional CPU final stage reports grid and direct scores separately. `--refine-top-k N` selects a positive number of diverse candidates and requires `rescore` or `minimize`. FD-008.04 records 86 total CUDA and PyPI `vina 1.2.7` runs on four complexes with different search budgets. [Q-007](open-decisions.md#q-007-resolution), [report](../benchmarks/fd008_upstream_comparison.md) |
+| Docking and final refinement (FD-008, Q-007) | Since Wave O12, CPU `dock`/`screen` use prepared evaluators (outputs byte-identical to `e7e27bd`, whole-process CPU wall time 3.5–15.7× lower, [addendum](../benchmarks/unidock_comparison_report.md)), `screen --refine-direct`/`--refine-top-k`, manifest `pose_geometry` and multi-seed `ensemble_poses`. The FerrumScore runtime has been removed from the current source. [Historical S0 evidence](workstreams/23-native-ferrumscore-cuda.md#s0-cuda-evidence) Experimental single-complex and multi-seed (`--seeds`/`--num-seeds`) CPU/CUDA grid MC + local search with `opt00`–`opt03`, Vina/Vinardo, default `dof-scaled-v1` budgets (`--mc-steps auto`, `--local-evals auto`), parallel active-type CPU grids/search (`--cpu-threads`), and PDBQT/SDF/TSV/JSON output. CUDA requires a real device and reports backend failure explicitly. `--refine-direct none\|rescore\|minimize` defaults to `none`. The optional CPU final stage reports grid and direct scores separately. `--refine-top-k N` selects a positive number of diverse candidates and requires `rescore` or `minimize`. FD-008.04 records 86 total CUDA and PyPI `vina 1.2.7` runs on four complexes with different search budgets. [Q-007](open-decisions.md#q-007-resolution), [report](../benchmarks/fd008_upstream_comparison.md) |
 | External double-ensemble docking (WS20, Wave O18 + E20-04/05) | Experimental external `fdensemble-v1` inputs with bounded Vina host MC and `opt00` on CPU/CUDA, common-reference pooling and `fd-dock-ensemble-v1` output. E20-04 supports prepared-member bundling and optional pinned RDKit/Meeko ETKDGv3/MMFF94 ligand conformers; E20-05 adds opt-in bounded adaptive staging with equal allocation default. Receptor conformer generation, E20-06–08 and #40 remain deferred. Scientific quality, throughput and physical multi-GPU validation for external double ensembles remain open. [CLI contract](cli-and-artifacts.md#external-double-ensemble-dock-experimental-wave-o18), [WS20 plan](workstreams/20-double-ensemble-docking.md) |
 | Optimizers (FD-009) | Blackwell comparison with four complexes, seeds 42–44, automorphism-corrected RMSD and `opt01` histories `m = 3, 5, 7`. CUDA rejects `m = 11` at `FD_LBFGS_MAX_HISTORY=7`. `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
 | Screening (FD-010, PRs #7/#11, Wave N, `53b663e`) | `screen` caches receptor grids (keyed with grid kernel/PTX SHA-256 provenance), packs compatible identical-ligand CUDA tasks under `--max-inflight` with exact parity, supports `--mc-steps auto`/`--local-evals auto` (including `"auto"` in JSON manifests) and `--cpu-threads`, and reports size/torsion buckets, stage timings and terminal outcomes. `--resident-mc` opts into device-resident MC on Rust bundled PTX (`opt00`/`opt01`); host-controlled MC remains default; CUDA uses Rust bundled PTX. Opt-in `--prep-prefetch` and `--output-worker` overlap CPU work with search. `--host-budget-mib` and `--device-budget-mib` are nominal credits. [Report](../benchmarks/fd010_screening_report.md), [Prefetch](prepared-prefetch.md), [Output worker](output-worker.md) |
 | Device pool and CLI sharding (FD-011, PR #9) | The `multi_gpu` library has bounded device-local caches, one-live-ordinal tests and simulated 2/4-device fault coverage. `screen --devices` selects one device for one ordinal or static thread-owned shards for two or more visible ordinals. Manifest-order task records retain device assignment. The two-device CLI test passed on paired RTX 5070 Ti and RTX 4070 Ti SUPER hardware. On one node per GPU model, the static resident Vina MC workload matched task work and artifacts within each of two paired 32-task repeats. The two-device arm was 1.74× as fast as the one-device arm on RTX 5070 Ti and 1.72× as fast on RTX 4070 Ti SUPER, by median paired wall-time ratio. Four-device scaling, dynamic-schedule throughput and this workload on other GPU types remain unverified. The RTX 4070 Ti SUPER single-device CUDA crate lane failed the CR-06 cooperative optimizer regression. [2026-12-10 hardware report](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md), [Runtime](multi-device-runtime.md), [CLI tests](../crates/fd-cli/tests/screen_cli.rs) |
 | Heterogeneous layout and geometry scaling (PRs #12/#13) | `fd-cuda::heterogeneous` validates host packing for distinct ligands. `fd-core::geometry_metric` supplies a fixed-chart CPU scaling reference. Wave H adds host-side heterogeneous dispatch planning, and Waves M–N wire opt-in `--resident-mc` into `dock` and `screen`. A single launch spanning distinct ligand layouts and molecular scaling remain open. [Device search](device-resident-search-next.md), [Geometry experiment](geometry-aware-optimizer.md) |
 | External AI rescoring (FD-012) | Removed from the supported product and source path. Native classical direct scoring/refinement is retained. |
-| AD4/custom scoring (FD-014.03/.04, Wave M) | `score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM` evaluates CPU AD4.2 pair energies and Cartesian gradients, `fd_scoring::Ad4ReceptorGrid` provides a CPU FP64 trilinear AD4.2 receptor grid (with `grid_binning` receptor cell lists), and `fd_scoring::ad4_map` parses AutoGrid `.map` files. `fd_scoring::custom` adds seven composable CPU terms plus `ElementRadialProfile` and `ElementFeatureProfile`. AD4 GPU grids/docking remain unimplemented. [AD4](../crates/fd-scoring/src/ad4.rs), [AD4 grid](../crates/fd-scoring/src/ad4_grid.rs), [AD4 maps](../crates/fd-scoring/src/ad4_map.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
+| AD4/custom scoring (FD-014.03/.04, Wave M) | `score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM` evaluates CPU AD4.2 pair energies and Cartesian gradients, `fd_scoring::Ad4ReceptorGrid` provides a CPU FP64 trilinear AD4.2 receptor grid (with `grid_binning` receptor cell lists), and `fd_scoring::ad4_map` parses AutoGrid `.map` files. `fd_scoring::custom` adds seven composable CPU terms plus `ElementRadialProfile` and `ElementFeatureProfile`. Experimental single-seed AD4 grid docking (`dock --scoring ad4`) runs on CPU or CUDA, without AD4 screening or multi-seed docking. [AD4](../crates/fd-scoring/src/ad4.rs), [AD4 grid](../crates/fd-scoring/src/ad4_grid.rs), [AD4 maps](../crates/fd-scoring/src/ad4_map.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
 | Raw-input inspection and preparation | `inspect-input` accepts `pdb`, `pdbqt`, `sdf` (V2000/V3000), `mmcif` (single-block `_atom_site`) and single-frame `xyz`. XYZ reports `inspected-only` without preparation policy enforcement because it carries no chain, bond or model state. `prepare-input` uses `fd_chem::prep_adapter` to run an external subprocess and validate its `fdmol-v1` and PDBQT output of the requested role and matching heavy-element sequence. [Parsers](../crates/fd-chem/src/gateway.rs), [preparation runner](../crates/fd-chem/src/prep_adapter.rs) |
 | Standalone Python tools (PRs #8/#10) | `tools/prepare_input.py` targets selected PDB/SDF/SMILES with pinned RDKit/Meeko. `benchmarks/compare_engines.py` covers prepared single-complex latency. Syntax and policy tests run in CI. Live pinned chemistry and GNINA/Uni-Dock tests remain open. [Preparation bridge](raw-preparation-bridge.md), [Engine runner](external-benchmark-runner.md) |
 | Output fidelity | Preserves prepared atom order, PDBQT serials/names/tree, and SDF V2000 authoritative bonds with `FERRUMDOCK_ATOM_SERIAL_MAP`. SDF export rejects unknown bond provenance |
@@ -115,6 +115,15 @@ Clean-machine package and minimum-OS validation, live qualification of the
 same candidate, broader scientific validation and cross-generation NVIDIA checks
 remain open.
 
+**Private candidate record (2026-12-14).** The current WS26 collection has 19
+rows. Main independently measured the same candidate code and test diff. The CPU lane run with
+`--allow-gpu-not-run` passed 15 rows and recorded four CUDA rows as `not_run`.
+On one assigned Blackwell device, `--require-gpu` passed all 19 rows, including
+the AD4 grid minimize row and the Vina dock, ensemble and screen rows. This record is not a release and
+adds no device qualification. Current release-matrix totals were not remeasured,
+so the counts above stay historical and overall qualification remains
+incomplete. [WS26 record](workstreams/26-native-conformance-gates.md)
+
 ### Internal Linux artifact checks
 
 From a clean Linux x86_64 checkout with the pinned host toolchain and offline
@@ -180,14 +189,13 @@ The collector runs and hashes the nominated executable without rebuilding it
 or requiring Cargo on the validation host. Use the identical extracted
 binary across hosts. Public distribution remains subject to license and notice review.
 
-For the new fixed-pose scorers and persistent population bank, run the
+For the AD4 fixed-pose scorer and persistent population bank, run the
 hardware-gated numerical regressions on the same checkout and device. They
-compare profile components, ligand derivatives, flexible pose scores and
+compare AD4 components, ligand derivatives, flexible pose scores and
 diversity decisions against CPU references.
 
 ```sh
 cargo test --release --locked --offline -p fd-cuda --test ad4_direct -- --ignored
-cargo test --release --locked --offline -p fd-cuda --test ferrum_s0 -- --ignored
 cargo test --release --locked --offline -p fd-cuda --lib population::tests::ordered_bank_and_archive_updates_match_reference_boundaries -- --ignored
 cargo test --release --locked --offline -p fd-cli --test ws21_operations -- --ignored
 ```
@@ -196,7 +204,7 @@ cargo test --release --locked --offline -p fd-cli --test ws21_operations -- --ig
 
 | Axis | Baseline / Target | Required Evidence Before Advertising Support | Current Verification Status |
 | --- | --- | --- | --- |
-| Linux x86_64 CPU | Rust `1.85.1`, locked dependencies provisioned with `cargo fetch --locked` before offline checks | `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test --workspace`, real PDB smoke tests (`3ptb`, `10gs`) | Required gate on every PR/commit |
+| Linux x86_64 CPU | Pinned host Rust `1.100.1`, the only host compiler, locked dependencies provisioned with `cargo fetch --locked` before offline checks | `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test --workspace`, real PDB smoke tests (`3ptb`, `10gs`) | Required gate on every PR/commit |
 | NVIDIA GPU hardware | NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition (CC 12.0, 188 SMs, 94.97 GiB) | Live GPU numerical agreement within declared tolerances vs FP64 CPU, OOM/capacity/error tests, warm-up & synchronized kernel/HtoD/DtoH timing, E2E docking smoke | Historical one-GPU evidence includes `fd-cuda` live tests, `fd005_profile`, `dock_real_pdb` GPU E2E and the four-complex `fd009_optimizer_bench`; it does not establish broader post-O17 CUDA validation |
 | CUDA toolkit & driver | Historical C++ PTX evidence: CUDA Driver API 13000 (driver 580.178.04 / CUDA 13.0), `sm_75` | Revalidate the Rust PTX manifest target, module load and non-mocked device execution for the declared matrix | Historical verification on Driver 580.178.04 / CUDA 13.0 is recorded in section 3; it does not establish O17 post-cutover coverage |
 | Rust device compiler | Isolated CUDA Rust toolchain for artifact generation; checked-in PTX used at runtime | Reproducible artifact generation and PTX manifest/hash checks | See CUDA Rust migration; not established by CPU CI |
@@ -420,20 +428,49 @@ available). Relative Markdown links and `#fragment` anchors across all tracked
 
 ## 4. CPU vs GPU validation
 
-The Ubuntu Rust workflow installs Rust 1.85.1 and runs the offline CPU gate
-on push and pull request, with a ten-minute job limit. It covers formatting,
-strict Clippy, workspace tests, the FD-009 harness, release build and CLI
-smoke checks. [Rust CI](../.github/workflows/ci.yml)
+The Ubuntu Rust workflow runs one CPU reference job on push and pull request,
+with a 30-minute job limit. It installs Rust 1.100.1 with rustfmt and Clippy
+into an isolated Rustup home. No compatibility compiler runs.
+[Rust CI](../.github/workflows/ci.yml)
+
+The host gate on 1.100.1 covers formatting, strict Clippy, locked offline
+workspace tests and the FD-009 and search-policy example tests. It also builds
+the internal release archive, runs its driver-free smoke, cross-reads Parquet
+output with PyArrow and runs CLI smoke checks. Hosted runs of this
+single-compiler job passed on main from #290 through #298 on 2026-12-14, and the
+#298 main `reference` job took 374 s against the 30-minute limit.
+[Post-Wave 4 ledger](handoffs/2026-12-13/integration-queue-drain.md#post-wave-4-main-evidence-2026-12-14)
+Results recorded with Rust 1.85.1 keep their original scope and do not qualify
+the 1.100.1 binary.
+
+**Host compiler replay caveat (2026-12-14).** A controlled observation on the
+same source `6fbdbfc` ran 1stp with seed 42 twice per host compiler. The
+repeats matched within each compiler, time excluded. Rust 1.85.1 gave 420627
+evaluations and top candidate 3802. Rust 1.100.1 gave 418209 evaluations and
+top candidate 3406. 49 of the first 80 matched cube-root inputs differed by one
+or two ULP in output, and no sole cause was established. Replay needs matched
+host compilers. This caveat establishes no portable
+numerical or replay equivalence, changes no default and completes no FD-013
+gate. Release qualification remains open.
+
+The local commands below correspond to the host checks on the pinned
+toolchain.
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline
 cargo test -p fd-cuda --example fd009_optimizer_bench --locked --offline
-cargo test -p fd-cuda --example cr08_rust_vs_cpp_bench --locked --offline
+cargo test -p fd-cli --example search_policy_bench --locked --offline
 cargo build --release --locked --offline -p fd-cli
 cargo run -p fd-cli --locked --offline -- status
 cargo run -p fd-cli --locked --offline -- --help
+```
+
+The CR-08 example test is an additional local check outside the CI steps.
+
+```bash
+cargo test -p fd-cuda --example cr08_rust_vs_cpp_bench --locked --offline
 ```
 
 The two Python policy jobs have five-minute limits and trigger for changes to

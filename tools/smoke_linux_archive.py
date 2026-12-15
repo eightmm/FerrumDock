@@ -13,6 +13,7 @@ import tempfile
 import uuid
 
 from stage_linux import FIXTURE, SYSTEM_LIBS, check_fixture_score, file_digest
+from release.notices import BYTEMUCK_LICENSE_SHA256, BYTEMUCK_VERSION
 
 
 def prepare(archive, root):
@@ -23,10 +24,16 @@ def prepare(archive, root):
         names = {member.name for member in entries}
         if len(names) != len(entries) or any(not member.isfile() for member in entries):
             raise ValueError("archive must contain unique regular-file members")
+        bytemuck = {f"licenses/bytemuck-{BYTEMUCK_VERSION}/{name}": digest
+                    for name, digest in BYTEMUCK_LICENSE_SHA256.items()}
         required = {"ferrumdock", "provenance.json", "SHA256SUMS", "LICENSE",
-                    "THIRD_PARTY_NOTICES", "third-party-licenses.json"}
+                    "THIRD_PARTY_NOTICES", "third-party-licenses.json",
+                    "licenses/cuda-rust/LICENSE", *bytemuck}
         if required - names:
             raise ValueError(f"missing archive members: {', '.join(sorted(required - names))}")
+        for name, digest in bytemuck.items():
+            if hashlib.sha256(src.extractfile(name).read()).hexdigest() != digest:
+                raise ValueError(f"archive member differs from the pinned text: {name}")
         checksums = src.extractfile("SHA256SUMS").read().decode("ascii").splitlines()
         expected = []
         for member in entries:

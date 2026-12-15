@@ -1,6 +1,11 @@
 # FerrumDock project charter and execution roadmap
 
-Updated 2026-12-10 against merged `main` (`1b3a029`, PRs `#162`–`#184`). FerrumDock remains
+Updated 2026-12-14 UTC against accepted `main` at `fb1cb16d` (the PR `#298` merge, 2026-12-14T21:54:08Z), with its reference run updated at 2026-12-14T22:00:27Z.
+The Wave 4 checkpoint was `acd814a6` (the PR `#270` merge, 2026-12-14T13:24:32Z), with all checks finished by 2026-12-14T13:33:35Z.
+The Wave 3 checkpoint was `59d571c6c4` (the PR `#194` merge, 2026-12-14T02:14:25Z), ending at 2026-12-14T02:37:13Z.
+The end of Wave 2 on 2026-12-13 was `c2ff54cbf4` (the PR `#211` merge, 19:31:27 UTC). The Wave 2 snapshot at 18:31 UTC used `eb1022badb` (PR `#266`). The Wave 1
+snapshot is `1c72538` (PR `#218`), and the earlier December 13 Wave 0 snapshot is `29facd4` (PR `#281`). The December 10 snapshot covers
+`1b3a029` and PRs `#162`–`#184`. FerrumDock remains
 experimental for prepared-input CPU and NVIDIA CUDA docking and screening.
 The December 3 CPU/CUDA verification below describes the earlier `53b663e`
 baseline. Wave O17 made Rust-authored bundled PTX the sole kernel backend, and
@@ -12,6 +17,223 @@ solvers and bounded ensemble workers.
 Read the repository rules and check the current revision before using this
 snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan.md),
 [Detailed backlog](docs/implementation-backlog.md), [Decision register](docs/open-decisions.md)
+
+## Verified state — 2026-12-14, through #298
+
+- After the Wave 4 checkpoint, main took 21 merges from #287 to #298, ending at `fb1cb16d` (#298,
+  merged 2026-12-14T21:54:08Z). They include the nine Wave 5 features #223, #226, #222, #233,
+  #247, #243, #246, #253 and #262, in that order. The others include the #289 FerrumScore
+  retirement, the #296 shared host SHA-256 refactor, and documentation, status, test, CI, host
+  toolchain and PB2 metadata work. Prepared heads were reconciled with main by ordinary merges
+  where needed, with no force push or history rewrite.
+- At #298 the locked offline workspace tests gave 1521 passed, 0 failed and 86 ignored. The FD-009
+  optimizer example passed 3 and the `search_policy_bench` example passed 14, outside that count.
+  Python tools passed 45 tests and benchmark totals were 395, with 4 environment skips that passed
+  when rerun individually. The two standard single-device lanes passed 222 tests in total.
+  Pre-merge and post-merge CPU, GPU and hosted CI checks passed at every merge. CPU CI alone is
+  insufficient for GPU claims.
+- #289 retired FerrumScore S0, S1 and S2 code across CPU, CUDA, CLI and kernels at the owner's
+  direction. Counts fell only for that deleted behavior, from 1593 to 1518 passed workspace tests,
+  104 to 86 ignored and 259 to 222 single-device tests. Historical records and attribution remain.
+- The pinned host Rust is 1.100.1 from #290, hosted Rust CI included, and was 1.85.1 through #289.
+  The device build stays isolated. A same-source replay on 1stp produced different evaluation
+  counts and top candidates under the two compilers. Use matched compilers for replay. No default
+  changed in this sequence.
+- #293 restored the five missing PB2 aggregate ion metadata fields with unchanged stage counts and
+  artifact hashes. This measures preparation only.
+- `prepared-library build|inspect|verify` is experimental. `build` uses bounded
+  `--prepare-workers N` CPU threads, one by default, and writes rows in source order. Plain
+  `inspect` opens the directory and manifest, `inspect --row` checks one shard and `verify` checks
+  all shards. It has no resume or screen intake.
+- Draft #263 at `260cf29b` is the only unmerged draft, blocked by unchecked public
+  `single_chi_groups` indexing and stale WS20 text. CR-06 reproduction on RTX 4070 Ti SUPER and the
+  two-device integration test remain BLOCKED. These records make no claim of all PB2 targets, AD4
+  screening, dual-device coverage or release.
+  [Ledger through #298 at `fb1cb16d`](docs/handoffs/2026-12-13/integration-queue-drain.md#post-wave-4-main-evidence-2026-12-14)
+
+## Verified state — 2026-12-14, Wave 4
+
+This Wave 4 record is historical. The checkpoint through #298 above supersedes its counts and open
+items.
+
+- Wave 4 merged 26 PRs on top of the Wave 3 main, ending at accepted main `acd814a6` (#270, merged
+  2026-12-14T13:24:32Z). All checks finished by 2026-12-14T13:33:35Z. Prepared heads were
+  reconciled with main by ordinary merges where needed, with no force push or rebase.
+- Across the 26 merges the workspace tests, run at each merge with Rust 1.85.1 locked offline, went
+  from 1387 to 1541 passed, with 104 ignored throughout and 3 FD-009 optimizer example tests passed
+  separately. Python tools passed 45 tests. Benchmark totals went from 262 to 376, and the 4
+  environment skips passed when rerun individually with NumPy. Both single-device lanes passed 259
+  tests in total at each merge, CUDA ignored tests included. CPU CI alone is insufficient for GPU claims.
+- Pre-merge and post-merge CPU, GPU and hosted CI checks all PASS. The #245 CR-07 timing issue under
+  contention passed on an isolated rerun. CR-06 reproduction on RTX 4070 Ti SUPER and the two-device
+  integration test remain BLOCKED and are not counted. #286 is an interim CI improvement and its
+  timing below stays scoped as written.
+- No default changed except the approved PB2 `--native-prep` change, which now rejects hetero records
+  by default with explicit bounded policies only. Spectator cleanup remains disabled. The public P
+  rejection stays, typed `Reject` comes before altloc, bidirectional CONECT applies only when
+  omitting with records, and explicit preservation is unchanged. This record claims no AD4
+  compatibility or metal qualification.
+- Raw PB2 preparation on CPU at #270 over 308 IDs gave strict stage counts of 303 identity, 276
+  ligand, 49 receptor and 44/308 for all stages. Opt-in selected omission gave 303, 276, 56 and
+  51/308. This is not docking success. Strict has 10 accepted rows with 27 ions and opt-in has 12
+  with 30 ions. Five aggregate ion metadata fields are missing in each of those 22 rows, although the
+  actual preparation retained them. A follow-up was pending at this checkpoint and landed in #293.
+- [#234](https://github.com/eightmm/FerrumDock/pull/234) was closed as superseded by
+  [#245](https://github.com/eightmm/FerrumDock/pull/245) and
+  [#269](https://github.com/eightmm/FerrumDock/pull/269), with its original 25 tests retained
+  among 67. It is not counted as merged.
+- 10 implementation drafts were open as of the snapshot. #263 is blocked by an unchecked index panic
+  in `single_chi_groups`. #222, #223, #226, #233, #243, #246, #247, #253 and #262 are deferred to
+  Wave 5, with no update for their unmerged Rust changes. The candidate CLI `status` and `--help`
+  update is the next pending step and is not part of #270.
+  [Wave 4 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-4-main-evidence-2026-12-14)
+
+After the Wave 4 checkpoint, FerrumScore was retired on 2026-12-14 and its code, including S0, S1
+and S2, was removed. Reading a preview-2 dataset now fails closed. Preview-1 and `fd-result-v1`
+datasets are retained, and the default search is unchanged. Earlier records that mention
+FerrumScore or S0 are historical.
+
+## Verified state — 2026-12-14, Wave 3
+
+This Wave 3 record is historical. The Wave 4 checkpoint above supersedes its counts.
+
+- At the checkpoint ending 2026-12-14T02:37:13Z, Wave 3 had merged 13 PRs on top of the #211
+  baseline, ending at `59d571c6c4` (#194). Workspace tests went from 1342 to 1387 passed, with 104
+  ignored throughout. None was closed as superseded. 37 PRs were open at the checkpoint.
+- Each head was updated by merging current main into it, with ancestry preserved and no force push
+  or history rewrite. #194 was reconciled in the same way and kept the exact delta of its original
+  tip. #237, held since Wave 1, merged after #209.
+- The coordinating session reported that each updated head and its identical merge tree passed
+  `fmt`, Clippy, the workspace tests, the separate FD-009 example (3 tests), the release build,
+  `status`, `--help`, `py_compile` and 45 Python tools tests. The benchmark totals include 4
+  optional skips that passed separately with NumPy. The single-device GPU lane passed 239 `fd-cuda`
+  and 20 `fd-cli` tests, CR-06 regression included. GitHub pre-PR, push and main checks passed.
+- FP64 shared bonded, torsion and planarity analytics, fixed-atom `opt00`, the conformer-relative
+  `GeometryModel` and the FP64 two-sidechain joint oracle are library code. The one-sidechain CLI
+  records rejected work. CPU Vina automatic pockets are explicit. `steric-cooperative-v1` is a CPU
+  library reference only and `opt00` stays the default.
+- PB2 validity, paired receipt analysis, failure and engine effort, and opt-in durable journal
+  resume landed. #263 is held as a draft for unchecked indexing and stale WS20 text.
+- CR-06 reproduction on RTX 4070 Ti SUPER and the multi-device run remain BLOCKED. No default
+  changed. These records make no claim about performance, GPU portability, all PB2 targets, real
+  corpus validation, a Rust upgrade or release.
+  [Wave 3 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-3-main-evidence-2026-12-14)
+
+## Verified state — 2026-12-13, end of Wave 2
+
+This end-of-Wave-2 record is historical. The Wave 3 checkpoint above supersedes its counts.
+
+- At 19:50:46 UTC on 2026-12-13, after main CI run `49153744986` passed, Wave 2 had merged six
+  PRs, ending at `c2ff54cbf4`. They were #217, #273, #221, #240, #266 and #211, and none was
+  closed as superseded. These counts are historical. 50 implementation PRs were open after #211.
+  #237 stayed held until #209 lands.
+- #211 adds the opt-in `screen --policy-preset resident-wide@1` CUDA preset. Its original tip
+  `fac43ba8d7` was reconciled with `eb1022badb` by an ordinary ancestry-preserving merge. The
+  checked head `56f372506b` merged to `c2ff54cbf4` at 19:31:27 UTC. The merge tree and checked
+  tree are both `14b5ba2637`. No rebase or force push was used.
+- For the candidate and merged main, the pinned Rust 1.85.1 CPU commands, the Python gates and the
+  assigned GPU 0 lanes passed with zero failures. Workspace tests went from 1338 to 1342 passed,
+  with 104 ignored. The single-device GPU counts were 239 `fd-cuda` and 20 `fd-cli` tests, CR-06
+  included. Python tools passed 45 tests. The benchmark suite passed 122 tests with 4 optional
+  skips, and those 4 passed separately with NumPy.
+- GitHub CI passed for the pre-merge PR run `49151016488`, the push runs `49151012659` and
+  `49151012682`, and main run `49153744986`.
+- The opt-in behavior and the `opt00` and `opt01` limits are unchanged. No default changed.
+- CR-06 on RTX 4070 Ti SUPER and the multi-GPU rerun remained BLOCKED. These checks support no
+  claim about release, throughput, qualification of a Rust upgrade, general GPU support or PB2.
+- [End-of-wave ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#end-of-wave-main-evidence-at-195046-utc)
+
+## Verified state — 2026-12-13, Wave 2
+
+The bullets below are the historical snapshot at 18:31 UTC, before #211 merged. Their counts are
+superseded by the end-of-Wave-2 state above.
+
+- This snapshot was taken at 2026-12-13 18:31 UTC, after the #266 post-merge run, with 51
+  implementation PRs open. The merged baseline was `eb1022badb`, through
+  [#266](https://github.com/eightmm/FerrumDock/pull/266). Wave 2 merged #217, #273, #221, #240
+  and #266 in that order. #237 stayed held pending #209.
+- #217 and #273 shared direct finalization. The geometry check ran only after a
+  performed refinement, so `dock --refine-direct none` had no final geometry check, as `status`
+  and [Result dataset](docs/result-dataset.md) state.
+- #221 added canonical CPU independent MC multi-seed `dock`. #240 added canonical unsharded CPU
+  Vina or Vinardo independent MC `screen` with an explicit `--refine-direct rescore`. #266 added
+  resume from sealed canonical screen journals, tested at named checkpoints.
+- Canonical `fd-result-v1` stayed opt-in on Linux with `--result-schema v1`, and preview stayed
+  the default. No scoring or search default, kernel or PTX changed.
+- Pinned Rust 1.85.1 CPU checks and both single-device GPU commands passed with zero failures for
+  #217, #273, #221, #240 and #266 before and after merge. The #266 post-merge results matched
+  its candidate. The #266
+  candidate had 1338 workspace tests passed and 104 ignored. The GPU lane on assigned GPU 0
+  (Blackwell) passed 239 `fd-cuda` and 20 `fd-cli` tests, CR-06 included. CR-06 on RTX 4070 Ti
+  SUPER and a multi-GPU rerun were BLOCKED.
+- For the same revisions, 45 Python tools tests passed. The benchmark suite discovered 126 tests,
+  with 122 passed and 4 optional skips, and those 4 passed separately with NumPy.
+- The #266 post-merge main CI run `49145850817` succeeded at 18:31:24 UTC.
+- #211 adds an opt-in `screen --policy-preset resident-wide@1` CUDA preset, which `dock` already
+  accepted. Its pre-merge local regression and limited GPU check are observations on
+  `cfbbe58a`, recorded separately in the ledger.
+- #214, a documentation-only merge (`a2c8b6a0d3`), preserved all handoffs and follow-ups. Docs-only
+  PRs #186–192, #212–213, #274–279 and #282–285 (19 PRs) were closed.
+- These checks supported no claim about scientific validation, throughput, a Rust upgrade, broad
+  GPU support, release readiness or PB2.
+  [Wave 2 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-2-main-evidence-2026-12-13)
+
+## Verified state — 2026-12-13, Wave 1
+
+This is the historical Wave 1 snapshot. The later Wave 2 records above supersede it as the baseline.
+
+- The production snapshot was `1c72538086231f7fcb578c78b5a7268ddd699ac2`, merged through
+  [#218](https://github.com/eightmm/FerrumDock/pull/218). Wave 1 merged eight PRs. #237 is held
+  until its producer #209 lands.
+- #280 corrects the capability evidence in help and status. #272 validates that pose geometry
+  references are finite and match in atom count. #215 adds CR-06 diagnostics.
+- #267 (bounded receptor–ligand contact check) and #228 (heavy-atom contact fingerprint) are
+  library capabilities. This snapshot claims no CLI workflow for them.
+- #239 adds `--search-evaluation-budget` for single-pair, single-seed CPU Vina/Vinardo MC `dock`
+  only. The quota limits search work, direct work is counted separately and the flag rejects
+  `--parquet-dir`. [WS04](docs/workstreams/04-search-effort-accounting.md)
+- #235 adds partial automatic ragged packing for single-device CUDA `screen` with
+  host-controlled MC and the default local solver. It packs an eligible mixed subset only when
+  the planned group count drops.
+  [WS05](docs/workstreams/05-resident-heterogeneous-gpu.md#mixed-compatible-subset-in-automatic-host-ragged-packing)
+- #218 exports TSV from validated one-chunk `dock` datasets, with `--top-k` applied per task.
+  At the Wave 1 snapshot, the CLI producer was single-seed and canonical datasets had no screen,
+  SDF or PDBQT export.
+- The coordinating session reported 1273 workspace tests passed with 104 ignored on the final
+  merged revision, and 239 `fd-cuda` plus 20 `fd-cli` tests on assigned GPU 0 (Blackwell). CR-06
+  passed on this device only. CR-06 on RTX 4070 Ti SUPER and a new multi-GPU run are BLOCKED.
+  The status output also records an earlier failed check on RTX 4070 Ti SUPER as unresolved.
+- No scoring or search default, PTX or kernel changed. This snapshot makes no overall
+  throughput, physical validation, Rust upgrade or release claim.
+- After #218, 76 PRs were open (56 implementation, 20 documentation).
+  [Wave 1 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-1-main-evidence-2026-12-13)
+
+## Verified state — 2026-12-13
+
+This is the earlier Wave 0 snapshot.
+
+- Wave 0 is anchored at [#281](https://github.com/eightmm/FerrumDock/pull/281), merged as
+  `29facd4`. It adds a queue audit tool, 6 tests and historical coordination documents.
+  [#254](https://github.com/eightmm/FerrumDock/pull/254) merged earlier as `8bdd79ea` and
+  isolates the pinned CI toolchain. Bundled PTX stayed untouched.
+- The coordinating session verified five revisions on 2026-12-13. In revision order, which
+  records no test timing, they are `b64559ef`, the
+  #254 head `33440736`, #254 merged main `8bdd79ea`, the #281 head `26e7e11e` and #281 merged
+  main `29facd4`. All five passed every listed CPU command on Rust 1.85.1. The workspace run
+  had 1238 passed, 0 failed and 104 ignored, and the separate FD-009 example had 3 passed.
+  Main CI and policy runs passed.
+- Python `py_compile` passed on all five. The tools suite passed 39, 39, 39, 45 and 45 tests
+  in that order. The benchmark suite discovered 126, with 122 passing and 4 optional skips,
+  and those 4 passed in a separate NumPy environment for each of the five revisions. The
+  08:28 UTC recheck was on `b64559ef`. The #254 head Python verification was
+  a later recheck at 10:48 UTC, after the merge.
+- All five passed both single-device AGENTS commands on assigned GPU 0 (Blackwell) with 238
+  `fd-cuda` and 20 `fd-cli` tests and zero failures, CR-06 included. CR-06 remains BLOCKED on
+  RTX 4070 Ti SUPER and a new multi-device run is BLOCKED. Only the earlier two-GPU
+  static-shard evidence applies to multiple devices, within its own scope.
+- After #281, 84 PRs were open (64 implementation, 20 specification). Specification PRs
+  earn no implementation credit.
+  [Wave 0 ledger](docs/handoffs/2026-12-13/integration-queue-drain.md#wave-0-main-evidence-2026-12-13)
 
 ## Verified state — 2026-12-10
 
@@ -129,7 +351,7 @@ snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan
   single-complex `dock --refine-scoring` selects S0, S1 or S2 for CPU FP64
   direct rescoring or minimization after Vina/Vinardo search.
   [S2 contract](docs/ferrumscore-effdock.md#declared-s2-cpu-reference) ·
-  [Refinement](crates/fd-cli/src/dock/ferrum_refine.rs)
+  [Refinement](https://github.com/eightmm/FerrumDock/blob/acd814a656ee1d2f961a9d985ac10661b946b30c/crates/fd-cli/src/dock/ferrum_refine.rs)
 - Host-controlled MC remains the ordinary default. RE-BH R2 adds steric
   Hamiltonian exchange arms to the benchmark and library. Native CUDA
   `dock --resident-csa` and `--resident-lga` are opt-in for prepared Vina/Vinardo
@@ -253,7 +475,7 @@ license, upstream README and input checksums.
 | Experimental baseline | Follow-up gates | Deferred |
 | --- | --- | --- |
 | Rigid protein receptor, ordinary flexible small molecule, explicit box and declared prepared graph | Validate selected raw preparation workflows, source mapping and chemistry profiles with pinned tools | Flexible receptor, covalent docking, generalized protein or pocket prediction |
-| CPU/CUDA Vina/Vinardo-form scoring, host MC and independent local optimizers, AD4 direct and grid references, CUDA AD4 grid opt00 and CUDA direct S0 | Upstream per-term and derivative comparisons, AD4 docking and screening, measured optimizer and geometry-scaling experiments | Neural gradients and learned search |
+| CPU/CUDA Vina/Vinardo-form scoring, host MC and independent local optimizers, AD4 direct and grid references, CUDA AD4 grid opt00 | Upstream per-term and derivative comparisons, AD4 docking and screening, measured optimizer and geometry-scaling experiments | Neural gradients and learned search |
 | Prepared single-complex docking, one/many-receptor screening, optional prefetch and output workers, measured-byte admission, mixed-ligand CUDA MC and static CUDA sharding | Broader multi-GPU, heterogeneous resident MC and pipeline qualification, supported packaging | UI, web service and cluster orchestration |
 | External preparation, restricted native raw scoring and native empirical final refinement, standalone Python preparation and comparison tools | Live chemistry bridge and engine comparator runs, versioned support and reproducible latency/throughput | Trained ML weights and model integration as separate work |
 
@@ -301,7 +523,9 @@ Compute Sanitizer or broader CUDA validation. The CLI also supports explicit
 ## Workspace and implementation evidence
 
 The six workspace crates include a CLI with locked Arrow, Parquet and compression dependencies for result datasets. Fetch the locked dependencies before building offline. `rust-toolchain.toml`
-pins Rust **1.85.1**. All five CPU crates use `#![forbid(unsafe_code)]`.
+pins the host to Rust **1.100.1**, the only host compiler. All six crates
+inherit the workspace `rust-version = "1.100.1"` and use edition 2021. The CUDA device
+generator keeps its separate Rust 1.99.1 pin. All five CPU crates use `#![forbid(unsafe_code)]`.
 `fd-cuda` uses `#![deny(unsafe_code)]` with its sole allowance on
 `crates/fd-cuda/src/driver.rs`. CPU builds need no CUDA toolkit. CUDA
 execution loads the driver and JITs bundled PTX.
@@ -315,10 +539,10 @@ The verified state above records later adoption.
 | --- | --- |
 | `fd-core` | Pose, torsion kinematics and fixed chart; `apply_pose`/`project_gradient` use a stack-only fragment-tree pass (`apply_pose_reference`/`project_gradient_reference` remain the oracle and the fallback for non-finite intermediates or more than 64 torsions). PR #13 adds `geometry_metric` and a scaled-objective CPU reference. Molecular and CUDA optimizer integration remain open. [Geometry experiment](docs/geometry-aware-optimizer.md) |
 | `fd-chem` | Strict `fdmol-v1` + PDBQT import, contextual typing, provenance and `prep_adapter`. The inspection gateway accepts PDB, PDBQT, SDF V2000/V3000, mmCIF `_atom_site` and single-frame XYZ. XYZ reports `inspected-only`. [Input contract](docs/prepared-input-spec.md), [Adapter runner](crates/fd-chem/src/prep_adapter.rs) |
-| `fd-scoring` | Analytic Vina/Vinardo energy and derivatives, `grid_binning` `ReceptorCellList` accelerated, parallel/ligand-type-masked FP64 receptor grids (`grid`, `build_for_ligand_types`, `ad4_grid`), CPU AD4.2 pair scoring, CPU FP64 AD4.2 trilinear grid (`ad4_grid`, FD-014.03) and strict AutoGrid `.map` parser/evaluator (`ad4_map`, Wave M), composable CPU terms plus element radial (`ElementRadialProfile`) and feature (`ElementFeatureProfile`) profiles (`custom`), and fixed-parameter empirical scoring extensions. FD-003.04 records four crystal poses, Vinardo grid convergence and GPU 8 Å cutoff evidence. Experimental FerrumScore S0/S1 (`ferrum`, `ferrum_interactions`), opt-in distance `restraints` (`evaluate_*_restrained`, prepared-evaluator `with_restraints`) and `PreparedGridEvaluator`/`PreparedDirectEvaluator` with `GridEvalScratch`. Per-term and gradient parity, AD4 docking and upstream Vina splines remain open. [FerrumScore](docs/ferrumscore-effdock.md), [Validation](docs/compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison), [Cutoff evidence](docs/compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
+| `fd-scoring` | Analytic Vina/Vinardo energy and derivatives, `grid_binning` `ReceptorCellList` accelerated, parallel/ligand-type-masked FP64 receptor grids (`grid`, `build_for_ligand_types`, `ad4_grid`), CPU AD4.2 pair scoring, CPU FP64 AD4.2 trilinear grid (`ad4_grid`, FD-014.03) and strict AutoGrid `.map` parser/evaluator (`ad4_map`, Wave M), composable CPU terms plus element radial (`ElementRadialProfile`) and feature (`ElementFeatureProfile`) profiles (`custom`), and fixed-parameter empirical scoring extensions. FD-003.04 records four crystal poses, Vinardo grid convergence and GPU 8 Å cutoff evidence. Opt-in distance `restraints` (`evaluate_*_restrained`, prepared-evaluator `with_restraints`) and `PreparedGridEvaluator`/`PreparedDirectEvaluator` with `GridEvalScratch`. Per-term and gradient parity, AD4 docking and upstream Vina splines remain open. [Validation](docs/compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison), [Cutoff evidence](docs/compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
 | `fd-optim` | CPU optimizer reference, host-controlled MC (`run_mc_search` and exact-parity batched `run_mc_search_batch`), experimental library `csa` and Wave N `lga` (`LgaConfig`, `run_lga_search`, `StrategyConfig::Lga`), candidate diversity, scheduling and streaming. FD-009 covers four complexes, seeds 42–44 and L-BFGS histories 3/5/7. BFGS+Armijo (`opt00`) remains the default. Opt-in library additions not wired into the CLI: `stratified_init` (Halton start poses), `geom_precond` (`minimize_preconditioned_bfgs`/`_lbfgs`, zero-allocation scaled objective) and an early-exit symmetry RMSD in `cluster_top_k` (`automorphism_rmsd_below`, identical greedy result). [Optimizer comparison](benchmarks/fd009_optimizer_report.md) |
 | `fd-cuda` and `kernels/` | Rust PTX CUDA driver, device grid build, `opt00`–`opt03` local solvers, shared-grid `cross_ligand` solver with identical-ligand packing, and `multi_gpu` library coverage with one live GPU and simulated 2/4-device tests. PR #12 `heterogeneous` adds checked host ranges for different ligands. Waves H–N+ add `coop_dispatch`, `resident_mc`, `mc` (`GpuMcWorkspace::init_chains_with_specs` + `ChainInitSpec` and `estimate_workspace_device_bytes`), `GridKey` kernel/PTX SHA-256 provenance (`grid_ptx_sha256`), host-only `hetero_dispatch` planning, `resource_mgr`, `async_exec`, and the historical 48-run CR-08 comparison ([report](benchmarks/cr08_rust_vs_cpp_report.md)); Wave O21 adds compatible same-grid launches spanning distinct ligand layouts. [Kernel notes](kernels/README.md), [Device search increment](docs/device-resident-search-next.md) |
-| `fd-cli` | Includes multi-threaded CPU/CUDA `dock` (default `dof-scaled-v1` `--mc-steps auto` / `--local-evals auto`, `--cpu-threads`, `--seeds`/`--num-seeds` with `fd-dock-multiseed-v1` and homogeneous GPU packing) and `screen` (compatible homogeneous and mixed-ligand GPU packing), `dock`/`screen --refine-direct` / `--refine-top-k`, prepared CPU evaluators in `dock`/`screen` (byte-identical outputs; whole-process CPU `dock` 3.5–15.7× faster on the four pinned complexes, [addendum](benchmarks/unidock_comparison_report.md)), manifest `pose_geometry`, multi-seed `ensemble_poses`, `score-complex --scoring ferrum-s0`, CUDA with sole Rust PTX and `rust-bundled` provenance, internal solver/kernel selection, equal and adaptive ensemble search with bounded CPU and multi-device CUDA workers, and automatic resident MC for CUDA Halton docking, explicit manifest provenance (`cuda_kernels`, `search_execution`, `rng_policy`), `prepare-input` and `score-pair --ad4`. PRs #7/#9/#11 introduced `--prep-prefetch`, scheduler memory budgets, `--devices` and `--output-worker`. FD-008.04 records 86 CUDA and PyPI `vina 1.2.7` runs. FD-010 measurements cover the single-device per-ligand path. [CLI inventory](docs/cli-and-artifacts.md#1-current-command-surface), [Docking comparison](benchmarks/fd008_upstream_comparison.md), [Screening report](benchmarks/fd010_screening_report.md) |
+| `fd-cli` | Includes multi-threaded CPU/CUDA `dock` (default `dof-scaled-v1` `--mc-steps auto` / `--local-evals auto`, `--cpu-threads`, `--seeds`/`--num-seeds` with `fd-dock-multiseed-v1` and homogeneous GPU packing) and `screen` (compatible homogeneous and mixed-ligand GPU packing), `dock`/`screen --refine-direct` / `--refine-top-k`, prepared CPU evaluators in `dock`/`screen` (byte-identical outputs; whole-process CPU `dock` 3.5–15.7× faster on the four pinned complexes, [addendum](benchmarks/unidock_comparison_report.md)), manifest `pose_geometry`, multi-seed `ensemble_poses`, CUDA with sole Rust PTX and `rust-bundled` provenance, internal solver/kernel selection, equal and adaptive ensemble search with bounded CPU and multi-device CUDA workers, and automatic resident MC for CUDA Halton docking, explicit manifest provenance (`cuda_kernels`, `search_execution`, `rng_policy`), `prepare-input` and `score-pair --ad4`. PRs #7/#9/#11 introduced `--prep-prefetch`, scheduler memory budgets, `--devices` and `--output-worker`. FD-008.04 records 86 CUDA and PyPI `vina 1.2.7` runs. FD-010 measurements cover the single-device per-ligand path. [CLI inventory](docs/cli-and-artifacts.md#1-current-command-surface), [Docking comparison](benchmarks/fd008_upstream_comparison.md), [Screening report](benchmarks/fd010_screening_report.md) |
 | Optional Python tools | PR #8 `tools/prepare_input.py` uses pinned RDKit/Meeko for selected PDB, SDF and SMILES. Its standalone CLI differs from the Rust adapter protocol. PR #10 `benchmarks/compare_engines.py` records prepared single-complex latency against local FerrumDock and optional GNINA/Uni-Dock binaries. Policy tests run without external packages. Live pinned bridge and representative external comparator qualification remain pending. [Preparation bridge](docs/raw-preparation-bridge.md), [Benchmark runner](docs/external-benchmark-runner.md) |
 
 Wave H–N also integrate tested library and tool components at this revision;
@@ -409,10 +633,89 @@ single-device CR-06 cooperative optimizer check failed.
 
 | Lane | Checks and boundary |
 | --- | --- |
-| [Rust CI](.github/workflows/ci.yml) | Ubuntu CPU formatting, strict Clippy, locked offline workspace tests, FD-009 example tests, release build and smoke checks on Rust 1.85.1 |
+| [Rust CI](.github/workflows/ci.yml) | One Ubuntu CPU job with a 30-minute limit. Pinned host Rust 1.100.1, the only host compiler, fetches locked dependencies and runs formatting, strict Clippy, locked offline workspace tests, the FD-009 and search-policy example tests, the internal release archive, its driver-free smoke, the PyArrow cross-read and CLI smoke checks. The toolchain is installed into a job-unique `RUSTUP_HOME` under `RUNNER_TEMP` so image-preinstalled toolchains are never modified |
 | [Preparation policy](.github/workflows/preparation-policy.yml) | Path-filtered Python syntax and unittest checks. Live RDKit/Meeko execution has a separate gate |
 | [Benchmark policy](.github/workflows/benchmark-policy.yml) | Path-filtered Python syntax and metric unit checks. Live pinned GNINA/Uni-Dock execution has a separate gate |
 | [Explicit live GPU lane](docs/release-checklist.md#4-cpu-vs-gpu-validation) | Recorded one RTX PRO 6000 Blackwell Max-Q (CC 12.0), driver 580.178.04, CUDA Driver API 13000 (13.0). Runs ignored device tests on assigned hardware outside CPU CI. Current counts and revision-specific results are in the [release checklist](docs/release-checklist.md#3-recorded-verification-2026-12-02) |
+
+CI trigger scope on 2026-12-14 covers the three workflows above. Each keeps its original
+`pull_request` events and applicable path filters, so pull requests still test the PR
+merge result. Pushes to `main` and all tag pushes still start these workflows. Pushes to
+other branches do not start them, including when a pull request is open for that branch.
+The release workflow is unchanged. The `reference` job keeps its 30 minute timeout and
+each Python policy job keeps its 5 minute timeout. The pre-change GitHub `reference` job
+duration is 1113 s in push run 49210305363 on head `b3961be5` and 1106 s in
+`pull_request` run 49210310786 on the PR merge result for that head. These hosted
+durations are pre-change observations and make no claim about hosted timing after the
+change.
+
+The workspace `Cargo.toml` adds test-profile overrides only. Since #298 they are
+`debug = 0`, `opt-level` 2 for `fd-core` and `fd-scoring`, and 1 for `fd-optim`
+and `fd-cuda`, the small `fd-cuda` host build script included. Debug
+assertions, overflow checks, the release and `dev` profiles, CUDA kernels,
+scientific defaults and budgets keep their existing behavior. One local cold comparison on
+2026-12-14 at `b3961be5` with Rust 1.85.1, 3 build jobs, 3 test threads and a
+fresh target directory per run timed `cargo test --workspace --locked --offline`
+at 547.811 s with default settings and 223.425 s with the overrides then in place. Both runs
+reported 1400 passed and 104 ignored with matching test identities. This single
+local CPU test-suite measurement makes no docking, GPU or hosted CI performance
+claim.
+
+**Test timing after Wave 4, 2026-12-14.** #288 shrank repeated test setup and
+uses a focused build identity probe. Later PRs shared fixtures and host code, and
+#298 added the `fd-cuda` test override. The observed GitHub `reference` job on
+main took the durations below. Host Rust was 1.85.1 for #287 and #288 and 1.100.1
+for the rest. Runner variability and several overlapping changes allow no causal
+speedup claim.
+
+| Main merge | Run | Job | CPU step |
+| --- | --- | --- | --- |
+| #287 | 49308469317 | 687 s | 427 s |
+| #288 | 49313604139 | 498 s | 283 s |
+| #294 | 49378762249 | 406 s | 215 s |
+| #297 | 49394096604 | 480 s | 246 s |
+| #298 | 49402344227 | 374 s | 193 s |
+
+For #298 a local CPU-only `fd-cuda --lib` trial gave 89 passed and 21 ignored
+with an identical inventory in both settings. Warm runs took 9.68 and 9.69 s with
+the previous profile and 3.39 and 3.37 s with the `fd-cuda` override given on the
+command line. From an empty target, the cold `cargo test` wall time, compilation and
+execution included, was 21.90 s with the previous profile, 16.81 s with the override and
+16.49 s for the candidate itself. Compilation alone took 12.22, 13.43 and 13.11 s in the same
+order, so compile time rose slightly with the override and the candidate.
+
+A local equal CPU comparison on one host used Rust 1.100.1, locked offline, 3
+build jobs and 3 test threads. Each timed run covered `cargo test --workspace`
+and the 395 Python `benchmarks/tests` cases with the usual 4 environment skips.
+Other local builds were paused, and each tree had its own empty target and two
+warm totals. All baseline test names and outcomes were retained. #297 and #298
+each have three more passing Rust cases than #293, and leftover temporary directories went from 12 to
+zero.
+
+| Main merge | Cold total | Warm totals | Warm mean |
+| --- | --- | --- | --- |
+| #293 | 178.66 s | 124.99 s, 125.34 s | 125.165 s |
+| #297 | 171.45 s | 118.32 s, 118.13 s | 118.225 s |
+| #298 | 172.68 s | 111.53 s, 112.16 s | 111.845 s |
+
+An earlier #293 and #297 comparison overlapped other integration builds. Its warm
+means were 128.65 and 130.315 s, so #297 was 1.29% slower there, with Rust user
+CPU at 255.215 and 241.80 s. Its single empty-target comparison under load took
+178.78 and 198.39 s. These local timings support no docking, GPU, hosted CI or
+deployment performance claim.
+
+**CI incremental state, 2026-12-15 KST.** The `reference` job now sets
+`CARGO_INCREMENTAL=0` to avoid generating incremental intermediate files in its
+ephemeral runs. Developer local defaults are unchanged. A controlled local comparison
+at `92d87c7d` used Rust 1.100.1 on a Linux x86_64 CPU, 3 build jobs, 3 test threads
+and a fresh private target and isolated ext4 tmp for each run of
+`cargo +1.100.1 test --workspace --locked --offline`. Runs alternated in the order
+default, disabled, disabled, default and took 143.30, 138.03, 133.51 and 156.94 s.
+The default mean was 150.12 s and the disabled mean was 135.77 s. With no other tasks
+in the target, `du -sb` put the target directory at about 2.53 decimal GB by default
+and 1.08 decimal GB when disabled. All runs reported identical named results with
+1521 passed and 86 ignored. This measures only the workspace test command and
+makes no hosted speedup, warm-build, release or causal claim.
 
 On clean `main` baseline `53b663e` with Rust 1.85.1, the release workspace run
 passed **499 passed, 0 failed, 33 ignored**, the separate `fd009_optimizer_bench`
@@ -450,10 +753,10 @@ Documentation drafts track the following gates against the merged baseline.
 | Draft | Next gate |
 | --- | --- |
 | [#110](https://github.com/eightmm/FerrumDock/pull/110) | Complete the matched R2 exchange ablation with charged cross-objective evaluations and held-out evidence before search-policy promotion. |
-| [#111](https://github.com/eightmm/FerrumDock/pull/111) | Broaden CUDA S0 cohort and population qualification, then qualify S1 and S2. |
+| [#111](https://github.com/eightmm/FerrumDock/pull/111) | Retired with FerrumScore on 2026-12-14. |
 | [#112](https://github.com/eightmm/FerrumDock/pull/112) | Extend AD4 CUDA from analytic-grid opt00 minimization to docking and broaden pinned classical scorer parity. |
 | [#113](https://github.com/eightmm/FerrumDock/pull/113) | Profile registers, occupancy and data movement under matched work, then qualify resident mixed-ligand dispatch and bounded completion. |
-| [#114](https://github.com/eightmm/FerrumDock/pull/114) | Extend mixed-profile Parquet beyond the CPU S0 rescore preview to screen and ensemble outputs and recovery. |
+| [#114](https://github.com/eightmm/FerrumDock/pull/114) | Retired with FerrumScore on 2026-12-14. |
 | [#115](https://github.com/eightmm/FerrumDock/pull/115) | Broaden the restricted raw scoring prototype and qualify native conformer generation and docking with preserved atom identity. |
 | [#116](https://github.com/eightmm/FerrumDock/pull/116) | Qualify pocket allocation beyond the single-target replay and benchmark bounded ensemble allocation with common-reference ranking before joint side-chain refinement. |
 | [#117](https://github.com/eightmm/FerrumDock/pull/117) | Qualify representative docking, pinned external comparisons, capability evidence and clean-machine portable release gates. |

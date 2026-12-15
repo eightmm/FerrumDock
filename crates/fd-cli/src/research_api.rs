@@ -8,8 +8,8 @@
 //! Scope and honesty:
 //! * [`dock_grid`] supports CPU and explicit CUDA grid Monte Carlo. [`dock`]
 //!   preserves its legacy CPU execution and CUDA availability diagnostics.
-//! * [`minimize_direct`] refines a supplied pose using CPU AD4, FerrumScore
-//!   S0, or S1 with an explicit feature plan, under a joint evaluation budget.
+//! * [`minimize_direct`] refines a supplied pose using CPU AD4 under a joint
+//!   evaluation budget.
 //! * Post-search refinement of a docking archive and run-directory artifacts
 //!   are handled by the CLI. Single-start direct minimization returns an
 //!   in-memory result with profile-specific terms.
@@ -26,9 +26,7 @@
 //! * Pairwise analytic agreement with a profile is not full Vina parity.
 
 mod direct_minimize;
-pub use direct_minimize::{
-    minimize_direct, minimize_ferrum_evaluator, DirectMinimizeProfile, DirectMinimum, DirectScore,
-};
+pub use direct_minimize::{minimize_direct, DirectMinimizeProfile, DirectMinimum, DirectScore};
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};

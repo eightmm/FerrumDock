@@ -1,20 +1,16 @@
-use std::process::{Command, Output};
+use std::process::Output;
 
-fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
+
+mod support;
+use support::{assert_success, run};
 
 #[test]
 fn default_demo_converges_and_identifies_its_scope() {
     let output = run(&["demo"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("Synthetic CPU quadratic"));
     let norm: f64 = text
@@ -43,9 +39,8 @@ fn pair_reference_matches_a_contact_fixture() {
 
 #[test]
 fn removed_options_report_replacements_before_validation_or_io() {
-    let directory =
-        std::env::temp_dir().join(format!("ferrumdock-cli-test-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let scratch = Scratch::new("ferrumdock-cli-test");
+    let directory = &scratch.0;
     let out_dir = directory.join("output");
     let single_file = directory.join("poses.sdf");
     let missing = directory.join("missing");
@@ -128,7 +123,7 @@ fn removed_options_report_replacements_before_validation_or_io() {
             assert!(!single_file.exists());
         }
     }
-    std::fs::remove_dir(directory).unwrap();
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
 }
 
 #[test]
@@ -144,16 +139,19 @@ fn valid_plans_never_claim_execution() {
     assert!(default_text.contains("ferrumdock dock"));
     assert!(default_text.contains("ferrumdock screen"));
 
-    for opt in ["opt00", "opt01", "opt02", "opt03"] {
-        let output = run(&[
+    let plan_cuda = |optimizer: &str| {
+        run(&[
             "plan",
             "--backend",
             "cuda",
             "--optimizer",
-            opt,
+            optimizer,
             "--seed",
             "0",
-        ]);
+        ])
+    };
+    for opt in ["opt00", "opt01", "opt02", "opt03"] {
+        let output = plan_cuda(opt);
         assert!(output.status.success(), "{opt}");
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("executable = false"));
@@ -162,15 +160,7 @@ fn valid_plans_never_claim_execution() {
     }
 
     for (alias, canonical) in [("bfgs", "opt00"), ("lbfgs", "opt01"), ("adadelta", "opt03")] {
-        let output = run(&[
-            "plan",
-            "--backend",
-            "cuda",
-            "--optimizer",
-            alias,
-            "--seed",
-            "0",
-        ]);
+        let output = plan_cuda(alias);
         assert!(output.status.success(), "{alias}");
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("executable = false"));
@@ -211,15 +201,9 @@ fn budget_limited_demo_reports_nonconvergence() {
 
 #[test]
 fn explicit_xs_pair_uses_the_same_registered_parameters_as_manual_reference() {
-    let typed = run(&[
-        "score-pair",
-        "--distance",
-        "3.4",
-        "--xs-a",
-        "N_D",
-        "--xs-b",
-        "O_A",
-    ]);
+    let only_a = ["score-pair", "--distance", "3.4", "--xs-a", "N_D"];
+    let xs = [&only_a[..], &["--xs-b", "O_A"]].concat();
+    let typed = run(&xs);
     let manual = run(&[
         "score-pair",
         "--distance",
@@ -244,37 +228,10 @@ fn explicit_xs_pair_uses_the_same_registered_parameters_as_manual_reference() {
     assert!((energy(&typed) - energy(&manual)).abs() < 1e-12);
     assert!(typed.contains("explicit XS types N_D, O_A"));
     for args in [
-        vec!["score-pair", "--distance", "3.4", "--xs-a", "N_D"],
-        vec![
-            "score-pair",
-            "--distance",
-            "3.4",
-            "--xs-a",
-            "N_D",
-            "--xs-b",
-            "OA",
-        ],
-        vec![
-            "score-pair",
-            "--distance",
-            "3.4",
-            "--xs-a",
-            "N_D",
-            "--xs-b",
-            "O_A",
-            "--hbond",
-        ],
-        vec![
-            "score-pair",
-            "--distance",
-            "3.4",
-            "--xs-a",
-            "N_D",
-            "--xs-b",
-            "O_A",
-            "--radius-a",
-            "2.0",
-        ],
+        only_a.to_vec(),
+        [&only_a[..], &["--xs-b", "OA"]].concat(),
+        [&xs[..], &["--hbond"]].concat(),
+        [&xs[..], &["--radius-a", "2.0"]].concat(),
     ] {
         assert_eq!(run(&args).status.code(), Some(2), "{args:?}");
     }
@@ -287,20 +244,15 @@ fn atom_record_inspection_preserves_type_distinctions_without_claiming_import() 
         "/../../examples/atom-records.pdbqt"
     );
     let output = run(&["inspect-pdbqt", fixture]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("atom_records = 4"));
     assert!(text.contains("raw_ad_type.Cl = 1"));
     assert!(text.contains("raw_ad_type.HD = 1"));
     assert!(text.contains("not a molecular importer"));
 
-    let directory =
-        std::env::temp_dir().join(format!("ferrumdock-inspect-test-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let scratch = Scratch::new("ferrumdock-inspect-test");
+    let directory = &scratch.0;
     let bad = directory.join("bad.pdbqt");
     let original = std::fs::read_to_string(fixture).unwrap();
     let first = original
@@ -318,7 +270,7 @@ fn atom_record_inspection_preserves_type_distinctions_without_claiming_import() 
         assert!(output.stdout.is_empty());
     }
     std::fs::remove_file(&bad).unwrap();
-    std::fs::remove_dir(directory).unwrap();
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
 }
 
 #[test]
@@ -338,15 +290,29 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "Raw input gateway inspection (inspect-input): available",
         "Receptor-cached streaming screening CLI (screen): available",
         "CUDA hardware probed by status: false",
-        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)",
+        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; release qualification (FD-013), plus CUDA-resident cooperative policy and two-sidechain CLI, and full PB2 cohort qualification of native preparation",
+        "Native prepared SMILES library (prepared-library build|inspect|verify): experimental. build uses bounded --prepare-workers N CPU threads, one by default, and writes rows in source order. A successful build produces a row result for each physical row and hard failures abort. Plain inspect opens the directory and manifest, inspect --row checks the containing shard and verify checks all shards. Prepared-library has no resume or screen intake",
+        "Native complex preparation (prepare-complex-native): one PDB or mmCIF protein receptor and one SDF or SMILES ligand to separate PDBQT and .fdmol files. Report schema ferrumdock-native-complex-preparation-v1",
+        "Native preparation coverage: only supported chemistry is accepted and other input is rejected. These prepared inputs are separate from the restricted raw score-complex --native prototype",
+        "Native receptor retention options (prepare-receptor-native and prepare-complex-native, off by default): --allow-fixed-zinc or --allow-fixed-divalent-ions, --retain-edo-gol, --retain-sulfate, --retain-dms, --model-gol-oh and --retain-peg. PDB input with vina or vinardo scoring only, and not with --drop-hetero",
+        "Native V2000 observed stereo (prepare-ligand-native and prepare-complex-native, off by default): 3D V2000 SDF only. --observed-v2000-carbon-stereo covers coordinate-confirmed neutral carbon parity. --observed-v2000-phosphorus-stereo covers neutral all-oxygen P(V) parity and also requires explicit hydrogens, --hydrogens keep and vina or vinardo scoring",
+        "Native preparation cache (--cache-dir DIR on all three native preparation commands, off by default): verified content-addressed reuse of each prepared molecule",
+        "CPU FP64 fixed-atom opt00 conformer minimization and sample-relative GeometryModel energies (minimize_geometry_fixed, relative_energy): library-only",
+        "CPU FP64 joint two-sidechain oracle (JointSidechainOracle new_groups): library-only. The dock --ensemble-joint-refine CLI stays CPU one-sidechain and counts attempted optimizer and oracle evaluations on rejected rows",
+        "Automatic pocket proposal (dock --pocket auto): opt-in CPU Vina for 1 to 8 bounded enclosed receptor cavities with explicit MC start allocation",
+        "CPU reference steric-cooperative-v1 search (run_steric_cooperative): library-only 16-slot soft-to-hard bank promotion within the bank cap",
         "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ",
         "Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available",
         "Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available",
         "CPU dock/screen evaluators reuse validated systems and receptor grids (prepared evaluators): available",
-        "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference and CUDA direct evaluator",
         "AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)",
-        "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; live 2+ GPU execution unverified)",
+        "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; historical two-GPU static-shard validation recorded; hardware not probed)",
         "Screen scheduler: bounded prepared-input and output workers with nominal memory budgets",
+        "CPU Independent MC search budget (dock --search-evaluation-budget N): available for a single-pair, single-seed CPU Vina/Vinardo MC dock. N is a positive search-only quota of at least --exhaustiveness. Direct refinement is counted separately. Not combined with --parquet-dir",
+        "CUDA screen grouping: single-device host-controlled MC with the default local solver automatically packs an eligible mixed subset when the planned group count falls",
+        "Unresolved historical check: CR-06 1hsg batch=16 aggregate mean-energy gate failed in a recorded run on RTX 4070 Ti SUPER at 3ff0aa7 and remains unresolved on that device",
+        #[cfg(target_os = "linux")]
+        "Canonical fd-result-v1 TSV export (export DATASET_DIR --out NEW.tsv [--top-k N]): available for one chunk of dock tasks with primary ranked results per task (N is positive and applies per task). Canonical datasets have no SDF, PDBQT or screen export",
     ] {
         assert!(text.lines().any(|found| found == line), "{line}");
     }
@@ -438,9 +404,8 @@ fn inspect_prepared_reports_all_golden_fixtures() {
 
 #[test]
 fn inspect_prepared_rejects_malformed_inputs_without_partial_output() {
-    let directory =
-        std::env::temp_dir().join(format!("ferrumdock-prepared-test-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let scratch = Scratch::new("ferrumdock-prepared-test");
+    let directory = &scratch.0;
     let manifest_path = directory.join("case.fdmol");
     let pdbqt_path = directory.join("one_torsion_ligand.pdbqt");
     let manifest = std::fs::read_to_string(fixture("one_torsion_ligand.fdmol")).unwrap();
@@ -483,7 +448,7 @@ fn inspect_prepared_rejects_malformed_inputs_without_partial_output() {
     assert!(missing.stdout.is_empty());
     assert_eq!(run(&["inspect-prepared"]).status.code(), Some(2));
     std::fs::remove_file(&manifest_path).unwrap();
-    std::fs::remove_dir(directory).unwrap();
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
 }
 
 fn field(text: &str, name: &str) -> f64 {
@@ -502,11 +467,7 @@ fn score(ligand: &str, extra: &[&str]) -> Output {
 }
 
 fn check_report(output: Output, mode: &str) -> String {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains(&format!("evaluation_mode = {mode}\n")));
     assert!(text.contains("reporting_mode = ScoreOnly\n"));
@@ -547,9 +508,8 @@ fn score_complex_direct_mode_reports_the_fixture_overlap_without_output() {
 
 #[test]
 fn score_complex_direct_mode_scores_a_non_overlapping_ligand() {
-    let directory =
-        std::env::temp_dir().join(format!("ferrumdock-score-test-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let scratch = Scratch::new("ferrumdock-score-test");
+    let directory = &scratch.0;
     let manifest_path = directory.join("one_torsion_ligand.fdmol");
     let pdbqt_path = directory.join("one_torsion_ligand.pdbqt");
     let manifest: String = std::fs::read_to_string(fixture("one_torsion_ligand.fdmol"))
@@ -585,7 +545,7 @@ fn score_complex_direct_mode_scores_a_non_overlapping_ligand() {
     assert!((field(&grid, "intermolecular") - field(&text, "intermolecular")).abs() < 0.1);
     std::fs::remove_file(manifest_path).unwrap();
     std::fs::remove_file(pdbqt_path).unwrap();
-    std::fs::remove_dir(directory).unwrap();
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
 }
 
 #[test]
@@ -632,6 +592,7 @@ fn help_lists_wave2_commands_and_options() {
         "ferrumdock screen --manifest PATH --out-dir DIR",
         "[--scoring vina|vinardo]",
         "[--format pdb|pdbqt|sdf|mmcif|xyz]",
+        "[--observed-v2000-phosphorus-stereo]",
         "ferrumdock prepare-input --input PATH --role receptor|ligand",
         "ferrumdock score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM",
         "[--refine-direct none|rescore|minimize]",
@@ -641,10 +602,21 @@ fn help_lists_wave2_commands_and_options() {
         "default to 0.0 e; they affect electrostatics",
         "inspected-only",
         "printed to stdout",
+        "AD4 reports\n            intermolecular + torsional entropy only. Direct CUDA supports AD4.\n            Direct AD4 is not available in dock/screen.\n            dock --scoring ad4 runs experimental single-seed AD4 grid docking.\n            AD4 screening is not available.\n",
     ] {
         assert!(text.contains(needle), "{needle}");
     }
     assert!(!text.contains("--cuda-kernels"));
+    for command in ["prepare-ligand-native", "prepare-receptor-native"] {
+        let output = run(&[command, "--help"]);
+        assert!(output.status.success(), "{command}");
+        let detail = String::from_utf8(output.stdout).unwrap();
+        let synopsis = detail.lines().next().unwrap();
+        assert!(
+            text.lines().any(|line| line.trim() == synopsis),
+            "{synopsis}"
+        );
+    }
 }
 
 #[test]
@@ -680,13 +652,6 @@ fn score_complex_vinardo_changes_the_energy_in_both_modes_and_reports_the_profil
         score(&ligand, &["--scoring", "gnina"]).status.code(),
         Some(2)
     );
-}
-
-fn scratch(label: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("ferrumdock-wave2-{label}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 fn pdb_atom(serial: usize, name: &str, altloc: char, chain: char, seq: usize, x: f64) -> String {
@@ -725,13 +690,14 @@ fn sdf_text(atoms: usize) -> String {
 
 #[test]
 fn inspect_input_reports_clean_pdb_sdf_and_pdbqt_inputs() {
-    let dir = scratch("inspect-ok");
+    let scratch = Scratch::new("ferrumdock-wave2-inspect-ok");
+    let dir = &scratch.0;
     let pdb = format!(
         "{}{}TER\nEND\n",
         pdb_atom(1, " CA ", ' ', 'A', 1, 1.0),
         pdb_atom(2, " CB ", ' ', 'A', 1, 2.5)
     );
-    let pdb_path = write(&dir, "clean.pdb", &pdb);
+    let pdb_path = write(dir, "clean.pdb", &pdb);
     let output = run(&["inspect-input", &pdb_path]);
     let text = String::from_utf8_lossy(&output.stdout).to_string();
     assert!(
@@ -758,7 +724,7 @@ fn inspect_input_reports_clean_pdb_sdf_and_pdbqt_inputs() {
     assert!(body.contains("\"status\": \"policy-satisfied\""));
     assert!(body.contains("\"atom_records\": 2"));
 
-    let sdf_path = write(&dir, "lig.sdf", &sdf_text(3));
+    let sdf_path = write(dir, "lig.sdf", &sdf_text(3));
     let output = run(&["inspect-input", &sdf_path, "--format", "sdf"]);
     let text = String::from_utf8_lossy(&output.stdout).to_string();
     assert!(
@@ -775,12 +741,12 @@ fn inspect_input_reports_clean_pdb_sdf_and_pdbqt_inputs() {
     let output = run(&["inspect-input", &pdbqt, "--format", "pdbqt"]);
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("input.atom_records = 12"));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn inspect_input_selects_models_and_chains_explicitly() {
-    let dir = scratch("inspect-select");
+    let scratch = Scratch::new("ferrumdock-wave2-inspect-select");
+    let dir = &scratch.0;
     let mut pdb = String::new();
     for model in 1..=2 {
         pdb.push_str(&format!("MODEL     {model:>4}\n"));
@@ -789,7 +755,7 @@ fn inspect_input_selects_models_and_chains_explicitly() {
         pdb.push_str("ENDMDL\n");
     }
     pdb.push_str("END\n");
-    let path = write(&dir, "multi.pdb", &pdb);
+    let path = write(dir, "multi.pdb", &pdb);
 
     // Several models never select implicitly, in either policy.
     for policy in ["strict", "auto"] {
@@ -805,11 +771,7 @@ fn inspect_input_selects_models_and_chains_explicitly() {
     assert!(text.contains("status = policy-not-satisfied"));
     assert!(text.contains("issues[0].choice = Chains"));
     let output = run(&["inspect-input", &path, "--model", "2", "--chains", "A"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("retained.atoms = 1"));
     assert!(text.contains("retained.atoms_removed = 1"));
@@ -825,19 +787,19 @@ fn inspect_input_selects_models_and_chains_explicitly() {
             .code(),
         Some(2)
     );
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn inspect_input_rejects_ambiguous_truncated_and_conflicting_inputs() {
-    let dir = scratch("inspect-bad");
+    let scratch = Scratch::new("ferrumdock-wave2-inspect-bad");
+    let dir = &scratch.0;
     // Alternate locations stay unresolved: strict rejects, auto asks to choose.
     let alt = format!(
         "{}{}END\n",
         pdb_atom(1, " CA ", 'A', 'A', 1, 1.0),
         pdb_atom(2, " CA ", 'B', 'A', 1, 1.4)
     );
-    let alt_path = write(&dir, "alt.pdb", &alt);
+    let alt_path = write(dir, "alt.pdb", &alt);
     for policy in ["strict", "auto"] {
         let output = run(&["inspect-input", &alt_path, "--policy", policy]);
         assert_eq!(output.status.code(), Some(2), "{policy}");
@@ -847,19 +809,19 @@ fn inspect_input_rejects_ambiguous_truncated_and_conflicting_inputs() {
     }
     // Truncated records fail before any report.
     let truncated = pdb_atom(1, " CA ", ' ', 'A', 1, 1.0);
-    let truncated_path = write(&dir, "cut.pdb", &truncated[..40]);
+    let truncated_path = write(dir, "cut.pdb", &truncated[..40]);
     let output = run(&["inspect-input", &truncated_path]);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     let short_sdf = sdf_text(3).replace("M  END\n$$$$\n", "");
     let short_sdf = &short_sdf[..short_sdf.len() - 30];
-    let sdf_path = write(&dir, "cut.sdf", short_sdf);
+    let sdf_path = write(dir, "cut.sdf", short_sdf);
     let output = run(&["inspect-input", &sdf_path]);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     // Conflicting or inapplicable flags, unknown formats, missing files.
-    let good_sdf = write(&dir, "ok.sdf", &sdf_text(3));
-    let good_pdb = write(&dir, "ok.pdb", &pdb_atom(1, " CA ", ' ', 'A', 1, 1.0));
+    let good_sdf = write(dir, "ok.sdf", &sdf_text(3));
+    let good_pdb = write(dir, "ok.pdb", &pdb_atom(1, " CA ", ' ', 'A', 1, 1.0));
     for args in [
         vec!["inspect-input", &good_pdb, "--format", "sdf"],
         vec!["inspect-input", &good_sdf, "--format", "pdb"],
@@ -876,11 +838,11 @@ fn inspect_input_rejects_ambiguous_truncated_and_conflicting_inputs() {
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
     }
-    let unsupported = write(&dir, "x.inchi", "InChI=1S/CH4/h1H4\n");
+    let unsupported = write(dir, "x.inchi", "InChI=1S/CH4/h1H4\n");
     assert_eq!(run(&["inspect-input", &unsupported]).status.code(), Some(2));
-    let compressed = write(&dir, "x.gz", "not decompressed\n");
+    let compressed = write(dir, "x.gz", "not decompressed\n");
     assert_eq!(run(&["inspect-input", &compressed]).status.code(), Some(2));
-    let bad_cif = write(&dir, "x.cif", "data_x\n");
+    let bad_cif = write(dir, "x.cif", "data_x\n");
     assert_eq!(run(&["inspect-input", &bad_cif]).status.code(), Some(2));
     let missing = dir.join("missing.pdb");
     assert_eq!(
@@ -889,14 +851,14 @@ fn inspect_input_rejects_ambiguous_truncated_and_conflicting_inputs() {
             .code(),
         Some(1)
     );
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn inspect_input_rejects_oversized_file_before_reading_it() {
-    let path = std::env::temp_dir().join(format!("fd-oversized-{}.pdb", std::process::id()));
+    let scratch = Scratch::new("fd-oversized");
+    let path = scratch.0.join("fd-oversized.pdb");
     // Sparse file one byte over the 512 MiB gateway limit; never read in full.
-    let file = std::fs::File::create(&path).unwrap();
+    let file = std::fs::File::create_new(&path).unwrap();
     file.set_len(512 * 1024 * 1024 + 1).unwrap();
     drop(file);
     let output = run(&["inspect-input", path.to_str().unwrap()]);
@@ -907,27 +869,31 @@ fn inspect_input_rejects_oversized_file_before_reading_it() {
 
 #[test]
 fn inspect_input_selects_blank_chain_id_explicitly_under_strict_policy() {
-    let dir = scratch("inspect-blank-chain");
+    let scratch = Scratch::new("ferrumdock-wave2-inspect-blank-chain");
+    let dir = &scratch.0;
     let pdb = format!(
         "{}{}END\n",
         pdb_atom(1, " CA ", ' ', ' ', 1, 1.0),
         pdb_atom(2, " CA ", ' ', 'A', 2, 3.0)
     );
-    let path = write(&dir, "blank.pdb", &pdb);
+    let path = write(dir, "blank.pdb", &pdb);
 
     let ambiguous = run(&["inspect-input", &path, "--policy", "strict"]);
     assert_eq!(ambiguous.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&ambiguous.stdout).contains("status = policy-not-satisfied"));
 
-    for chains in [" ", " ,A"] {
-        let output = run(&[
+    let strict_chains = |chains: &str| {
+        run(&[
             "inspect-input",
             &path,
             "--policy",
             "strict",
             "--chains",
             chains,
-        ]);
+        ])
+    };
+    for chains in [" ", " ,A"] {
+        let output = strict_chains(chains);
         assert_eq!(
             output.status.code(),
             Some(0),
@@ -935,26 +901,11 @@ fn inspect_input_selects_blank_chain_id_explicitly_under_strict_policy() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let blank_only = run(&[
-        "inspect-input",
-        &path,
-        "--policy",
-        "strict",
-        "--chains",
-        " ",
-    ]);
+    let blank_only = strict_chains(" ");
     let text = String::from_utf8_lossy(&blank_only.stdout);
     assert!(text.contains("policy.chains = Only({' '})"), "{text}");
-    let both = run(&[
-        "inspect-input",
-        &path,
-        "--policy",
-        "strict",
-        "--chains",
-        " ,A",
-    ]);
+    let both = strict_chains(" ,A");
     assert!(String::from_utf8_lossy(&both.stdout).contains("policy.chains = Only({' ', 'A'})"));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 const V3000_ETHANOL: &str = "ethanol
@@ -1013,14 +964,11 @@ fn field_text<'a>(text: &'a str, name: &str) -> &'a str {
 
 #[test]
 fn inspect_input_reads_sdf_v3000_mmcif_and_xyz() {
-    let dir = scratch("inspect-wave-f");
-    let sdf = write(&dir, "eth.sdf", V3000_ETHANOL);
+    let scratch = Scratch::new("ferrumdock-wave2-inspect-wave-f");
+    let dir = &scratch.0;
+    let sdf = write(dir, "eth.sdf", V3000_ETHANOL);
     let output = run(&["inspect-input", &sdf]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(field_text(&text, "format"), "sdf-v3000");
     assert_eq!(field_text(&text, "parse_support"), "raw-record-reader");
@@ -1039,13 +987,9 @@ fn inspect_input_reads_sdf_v3000_mmcif_and_xyz() {
     let json = String::from_utf8(run(&["inspect-input", &sdf, "--json"]).stdout).unwrap();
     assert!(json.contains("\"format\": \"sdf-v3000\""), "{json}");
 
-    let cif = write(&dir, "x.cif", MMCIF_MINIMAL);
+    let cif = write(dir, "x.cif", MMCIF_MINIMAL);
     let output = run(&["inspect-input", &cif, "--format", "mmcif", "--model", "1"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(field_text(&text, "format"), "mmcif");
     assert_eq!(field_text(&text, "input.atom_records"), "2");
@@ -1060,16 +1004,12 @@ fn inspect_input_reads_sdf_v3000_mmcif_and_xyz() {
 
     // CIF data-block keywords are case-insensitive.
     let upper = write(
-        &dir,
+        dir,
         "upper.cif",
         &MMCIF_MINIMAL.replacen("data_", "DATA_", 1),
     );
     let output = run(&["inspect-input", &upper, "--model", "1"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(field_text(&text, "format"), "mmcif");
     assert_eq!(
@@ -1079,13 +1019,9 @@ fn inspect_input_reads_sdf_v3000_mmcif_and_xyz() {
         Some(2)
     );
 
-    let xyz = write(&dir, "water.xyz", XYZ_WATER);
+    let xyz = write(dir, "water.xyz", XYZ_WATER);
     let output = run(&["inspect-input", &xyz, "--format", "xyz"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(field_text(&text, "format"), "xyz");
     assert_eq!(field_text(&text, "input.atom_count"), "3");
@@ -1100,36 +1036,34 @@ fn inspect_input_reads_sdf_v3000_mmcif_and_xyz() {
         run(&["inspect-input", &xyz, "--chains", "A"]).status.code(),
         Some(2)
     );
-    let truncated = write(&dir, "bad.xyz", "3\nwater\nO 0 0 0\n");
+    let truncated = write(dir, "bad.xyz", "3\nwater\nO 0 0 0\n");
     assert_eq!(run(&["inspect-input", &truncated]).status.code(), Some(2));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn pair_field(text: &str, name: &str) -> f64 {
     field_text(text, name).parse().unwrap()
 }
 
-#[test]
-fn score_pair_ad4_reports_terms_gradient_and_rejects_vina_options() {
-    let output = run(&[
+/// `score-pair --ad4` for one typed pair at one distance, then `options`.
+fn ad4_pair<'a>(a: &'a str, b: &'a str, distance: &'a str, options: &[&'a str]) -> Vec<&'a str> {
+    let pair = [
         "score-pair",
         "--ad4",
         "--ad4-a",
-        "C",
+        a,
         "--ad4-b",
-        "OA",
+        b,
         "--distance",
-        "3.6",
-        "--charge-a",
-        "0.2",
-        "--charge-b",
-        "-0.4",
-    ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+        distance,
+    ];
+    [&pair[..], options].concat()
+}
+
+#[test]
+fn score_pair_ad4_reports_terms_gradient_and_rejects_vina_options() {
+    let charged = ["--charge-a", "0.2", "--charge-b", "-0.4"];
+    let output = run(&ad4_pair("C", "OA", "3.6", &charged));
+    assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     let sum = ["vdw", "hbond", "elec", "desolv"]
         .iter()
@@ -1143,20 +1077,8 @@ fn score_pair_ad4_reports_terms_gradient_and_rejects_vina_options() {
         "{text}"
     );
     // Full-precision display: a tiny charge never prints as zero.
-    let tiny = run(&[
-        "score-pair",
-        "--ad4",
-        "--ad4-a",
-        "C",
-        "--ad4-b",
-        "OA",
-        "--distance",
-        "3.6",
-        "--charge-a",
-        "1e-9",
-        "--charge-b",
-        "-1e-9",
-    ]);
+    let charged = ["--charge-a", "1e-9", "--charge-b", "-1e-9"];
+    let tiny = run(&ad4_pair("C", "OA", "3.6", &charged));
     assert!(tiny.status.success());
     let tiny = String::from_utf8(tiny.stdout).unwrap();
     assert!(
@@ -1177,103 +1099,20 @@ fn score_pair_ad4_reports_terms_gradient_and_rejects_vina_options() {
     assert!((pair_field(&text, "gradient_norm") - derivative.abs()).abs() < 1e-9);
 
     // Beyond the AD4 cutoff everything is exactly zero.
-    let far = String::from_utf8(
-        run(&[
-            "score-pair",
-            "--ad4",
-            "--ad4-a",
-            "C",
-            "--ad4-b",
-            "C",
-            "--distance",
-            "9",
-        ])
-        .stdout,
-    )
-    .unwrap();
+    let far = String::from_utf8(run(&ad4_pair("C", "C", "9", &[])).stdout).unwrap();
     assert_eq!(pair_field(&far, "total"), 0.0);
 
+    let carbons = |options: &[&'static str]| ad4_pair("C", "C", "3", options);
     for args in [
-        vec![
-            "score-pair",
-            "--ad4",
-            "--ad4-a",
-            "C",
-            "--ad4-b",
-            "C",
-            "--distance",
-            "3",
-            "--xs-a",
-            "C_H",
-        ],
-        vec![
-            "score-pair",
-            "--ad4",
-            "--ad4-a",
-            "C",
-            "--ad4-b",
-            "C",
-            "--distance",
-            "3",
-            "--hydrophobic",
-        ],
-        vec![
-            "score-pair",
-            "--ad4",
-            "--ad4-a",
-            "C",
-            "--ad4-b",
-            "C",
-            "--distance",
-            "3",
-            "--hbond",
-        ],
-        vec![
-            "score-pair",
-            "--ad4",
-            "--ad4-a",
-            "C",
-            "--ad4-b",
-            "C",
-            "--distance",
-            "3",
-            "--radius-a",
-            "1.9",
-        ],
+        carbons(&["--xs-a", "C_H"]),
+        carbons(&["--hydrophobic"]),
+        carbons(&["--hbond"]),
+        carbons(&["--radius-a", "1.9"]),
         vec!["score-pair", "--ad4", "--ad4-a", "C", "--distance", "3"],
-        vec![
-            "score-pair",
-            "--ad4",
-            "--ad4-a",
-            "C",
-            "--ad4-b",
-            "Xx",
-            "--distance",
-            "3",
-        ],
-        vec![
-            "score-pair",
-            "--ad4",
-            "--ad4-a",
-            "C",
-            "--ad4-b",
-            "C",
-            "--distance",
-            "3",
-            "--charge-a",
-            "nan",
-        ],
+        ad4_pair("C", "Xx", "3", &[]),
+        carbons(&["--charge-a", "nan"]),
         vec!["score-pair", "--ad4-a", "C", "--distance", "3"],
-        vec![
-            "score-pair",
-            "--ad4",
-            "--ad4-a",
-            "C",
-            "--ad4-b",
-            "C",
-            "--distance",
-            "0",
-        ],
+        ad4_pair("C", "C", "0", &[]),
     ] {
         let output = run(&args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -1285,55 +1124,59 @@ fn score_pair_ad4_reports_terms_gradient_and_rejects_vina_options() {
 mod external {
     use super::*;
 
-    fn complex(name: &str) -> String {
-        format!("{}/../../fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
-    }
+    /// Heavy atoms equal the rigid fixture's C C O N S C Cl; hydrogens are free.
+    const SOURCE_XYZ: &str = "9\nsource\nC 0 0 0\nC 1.5 0 0\nO 2 1 0\nN 2 -1 0\nH 1.6 -2 0\nS 3.8 -1 0\nC 4.4 0.5 0\nCl 6 0.5 0\nH -0.3 1 0\n";
 
     /// Mock adapter run as `/bin/sh <script> ...`; no executable bit is needed.
     fn script(dir: &std::path::Path, name: &str, body: &str) -> String {
         write(dir, name, body)
     }
 
-    #[test]
-    fn prepare_input_publishes_pinned_files_in_a_nested_subdirectory_without_leftovers() {
-        let dir = scratch("prepare-pinned");
-        let input = write(
-            &dir,
-            "lig.xyz",
-            "9\nsource\nC 0 0 0\nC 1.5 0 0\nO 2 1 0\nN 2 -1 0\nH 1.6 -2 0\nS 3.8 -1 0\nC 4.4 0.5 0\nCl 6 0.5 0\nH -0.3 1 0\n",
-        );
-        let fdmol = std::fs::read_to_string(complex("rigid_ligand.fdmol")).unwrap();
-        let nested = script(
-            &dir,
-            "nested.sh",
-            &format!(
-                "mkdir -p \"$2/sub\"\ncp '{}' \"$2/sub/rigid_ligand.pdbqt\"\nsed 's#rigid_ligand.pdbqt#sub/rigid_ligand.pdbqt#' '{}' > \"$2/molecule.fdmol\"\n",
-                complex("rigid_ligand.pdbqt"),
-                complex("rigid_ligand.fdmol")
-            ),
-        );
-        assert!(fdmol.contains("rigid_ligand.pdbqt"));
-        let out_dir = dir.join("a").join("b");
-        let output = run(&[
+    /// `prepare-input` through the `/bin/sh` mock adapter, then `extra`.
+    fn prepare(
+        input: &str,
+        role: &str,
+        script: &str,
+        out: &std::path::Path,
+        extra: &[&str],
+    ) -> Output {
+        let mock = [
             "prepare-input",
             "--input",
-            input.as_str(),
+            input,
             "--role",
-            "ligand",
+            role,
             "--adapter-exe",
             "/bin/sh",
             "--adapter-version",
             "mock-1",
             "--adapter-arg",
-            nested.as_str(),
+            script,
             "--out-dir",
-            out_dir.to_str().unwrap(),
-        ]);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+            out.to_str().unwrap(),
+        ];
+        run(&[&mock[..], extra].concat())
+    }
+
+    #[test]
+    fn prepare_input_publishes_pinned_files_in_a_nested_subdirectory_without_leftovers() {
+        let scratch = Scratch::new("ferrumdock-wave2-prepare-pinned");
+        let dir = &scratch.0;
+        let input = write(dir, "lig.xyz", SOURCE_XYZ);
+        let fdmol = std::fs::read_to_string(fixture("rigid_ligand.fdmol")).unwrap();
+        let nested = script(
+            dir,
+            "nested.sh",
+            &format!(
+                "mkdir -p \"$2/sub\"\ncp '{}' \"$2/sub/rigid_ligand.pdbqt\"\nsed 's#rigid_ligand.pdbqt#sub/rigid_ligand.pdbqt#' '{}' > \"$2/molecule.fdmol\"\n",
+                fixture("rigid_ligand.pdbqt"),
+                fixture("rigid_ligand.fdmol")
+            ),
         );
+        assert!(fdmol.contains("rigid_ligand.pdbqt"));
+        let out_dir = dir.join("a").join("b");
+        let output = prepare(&input, "ligand", &nested, &out_dir, &[]);
+        assert_success(&output);
         assert!(out_dir.join("molecule.fdmol").is_file());
         assert!(out_dir.join("sub/rigid_ligand.pdbqt").is_file());
         let names = |folder: std::path::PathBuf| {
@@ -1350,49 +1193,25 @@ mod external {
 
     #[test]
     fn prepare_input_validates_adapter_output_and_never_fabricates_chemistry() {
-        let dir = scratch("prepare");
-        // Heavy atoms must equal the fixture's C C O N S C Cl; hydrogens are free.
-        let input = write(
-            &dir,
-            "lig.xyz",
-            "9\nsource\nC 0 0 0\nC 1.5 0 0\nO 2 1 0\nN 2 -1 0\nH 1.6 -2 0\nS 3.8 -1 0\nC 4.4 0.5 0\nCl 6 0.5 0\nH -0.3 1 0\n",
-        );
-        let mismatched = write(&dir, "water.xyz", XYZ_WATER);
+        let scratch = Scratch::new("ferrumdock-wave2-prepare");
+        let dir = &scratch.0;
+        let input = write(dir, "lig.xyz", SOURCE_XYZ);
+        let mismatched = write(dir, "water.xyz", XYZ_WATER);
         let good = script(
-            &dir,
+            dir,
             "good.sh",
             &format!(
                 "cp '{}' \"$2/molecule.fdmol\"\ncp '{}' \"$2/rigid_ligand.pdbqt\"\n",
-                complex("rigid_ligand.fdmol"),
-                complex("rigid_ligand.pdbqt")
+                fixture("rigid_ligand.fdmol"),
+                fixture("rigid_ligand.pdbqt")
             ),
         );
         let out_dir = dir.join("prepared");
         let base = |out: &std::path::Path, script: &str, extra: &[&str]| {
-            let mut args = vec![
-                "prepare-input",
-                "--input",
-                input.as_str(),
-                "--role",
-                "ligand",
-                "--adapter-exe",
-                "/bin/sh",
-                "--adapter-version",
-                "mock-1",
-                "--adapter-arg",
-                script,
-                "--out-dir",
-                out.to_str().unwrap(),
-            ];
-            args.extend_from_slice(extra);
-            run(&args)
+            prepare(&input, "ligand", script, out, extra)
         };
         let output = base(&out_dir, &good, &[]);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         let text = String::from_utf8(output.stdout).unwrap();
         assert_eq!(field_text(&text, "cache_key").len(), 64);
         assert_eq!(field_text(&text, "adapter_version"), "mock-1");
@@ -1409,21 +1228,7 @@ mod external {
 
         // Source heavy-atom identity: an adapter that returns another molecule fails.
         let mismatch_out = dir.join("mismatch");
-        let output = run(&[
-            "prepare-input",
-            "--input",
-            &mismatched,
-            "--role",
-            "ligand",
-            "--adapter-exe",
-            "/bin/sh",
-            "--adapter-version",
-            "mock-1",
-            "--adapter-arg",
-            &good,
-            "--out-dir",
-            mismatch_out.to_str().unwrap(),
-        ]);
+        let output = prepare(&mismatched, "ligand", &good, &mismatch_out, &[]);
         assert_eq!(output.status.code(), Some(2));
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("AtomMappingMismatch"),
@@ -1443,11 +1248,7 @@ mod external {
         // Nested nonexistent --out-dir is created; a symlinked ancestor is refused.
         let nested = dir.join("a").join("b").join("c");
         let output = base(&nested, &good, &[]);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         assert!(nested.join("molecule.fdmol").is_file());
         assert_eq!(
             std::fs::read_dir(&nested).unwrap().count(),
@@ -1485,34 +1286,16 @@ mod external {
 
         // Wrong role, non-zero exit, garbage output and a missing executable.
         let wrong_role = dir.join("wrong-role");
-        let args = [
-            "prepare-input",
-            "--input",
-            input.as_str(),
-            "--role",
-            "receptor",
-            "--adapter-exe",
-            "/bin/sh",
-            "--adapter-version",
-            "mock-1",
-            "--adapter-arg",
-            good.as_str(),
-            "--out-dir",
-            wrong_role.to_str().unwrap(),
-        ];
-        assert_eq!(run(&args).status.code(), Some(2));
+        let output = prepare(&input, "receptor", &good, &wrong_role, &[]);
+        assert_eq!(output.status.code(), Some(2));
         assert!(!wrong_role.exists());
-        let failing = script(&dir, "fail.sh", "echo boom >&2\nexit 3\n");
+        let failing = script(dir, "fail.sh", "echo boom >&2\nexit 3\n");
         let failed = dir.join("failed");
         let output = base(&failed, &failing, &[]);
         assert_eq!(output.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&output.stderr).contains("boom"));
         assert!(!failed.exists());
-        let garbage = script(
-            &dir,
-            "garbage.sh",
-            "echo nonsense > \"$2/molecule.fdmol\"\n",
-        );
+        let garbage = script(dir, "garbage.sh", "echo nonsense > \"$2/molecule.fdmol\"\n");
         let invalid = dir.join("invalid");
         assert_eq!(base(&invalid, &garbage, &[]).status.code(), Some(2));
         assert!(!invalid.exists());
@@ -1532,42 +1315,91 @@ mod external {
         ]);
         assert_eq!(output.status.code(), Some(1));
         // Usage errors.
+        let usage = |role| {
+            vec![
+                "prepare-input",
+                "--input",
+                &input,
+                "--role",
+                role,
+                "--adapter-exe",
+                "x",
+                "--adapter-version",
+                "1",
+                "--out-dir",
+                "o",
+            ]
+        };
         for args in [
             vec!["prepare-input"],
-            vec![
-                "prepare-input",
-                "--input",
-                &input,
-                "--role",
-                "solvent",
-                "--adapter-exe",
-                "x",
-                "--adapter-version",
-                "1",
-                "--out-dir",
-                "o",
-            ],
-            vec![
-                "prepare-input",
-                "--input",
-                &input,
-                "--role",
-                "ligand",
-                "--adapter-exe",
-                "x",
-                "--adapter-version",
-                "1",
-                "--out-dir",
-                "o",
-                "--timeout-secs",
-                "0",
-            ],
+            usage("solvent"),
+            [usage("ligand"), vec!["--timeout-secs", "0"]].concat(),
             vec!["prepare-input", "--bogus"],
         ] {
             assert_eq!(run(&args).status.code(), Some(2), "{args:?}");
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn help_scopes_historical_two_gpu_evidence() {
+    let output = run(&["--help"]);
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for claim in [
+        "Historical two-GPU static-shard validation of screen --devices was recorded on 2026-12-10",
+        "one prepared Vina resident-MC workload",
+        "two paired 32-task repeats on one node each of 2x RTX 5070 Ti and 2x RTX 4070 Ti SUPER",
+        "Broader workloads, other GPU types, sustained and dynamic-schedule throughput and four-GPU scaling remain unqualified.",
+        "A separate single-GPU CR-06 cooperative optimizer check on RTX 4070 Ti SUPER failed and is unresolved.",
+        "Help and status do not probe hardware.",
+        "do not claim full Vina/GNINA parity",
+    ] {
+        assert!(help.contains(claim), "{claim}");
+    }
+    assert!(!help.contains("unverified on physical multi-GPU hardware"));
+    assert!(!help.contains("measured multi-GPU scaling"));
+}
+
+#[test]
+fn help_scopes_export_search_budget_and_screen_grouping() {
+    let help = |args: &[&str]| {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let export = "Preview datasets export .sdf, .pdbqt or .tsv. Canonical fd-result-v1 datasets from dock --result-schema v1 export .tsv only. That path covers one chunk of dock tasks and writes the primary ranked results of each task. --top-k applies to each task separately. Canonical datasets have no SDF, PDBQT or screen export.";
+    for args in [&["--help"][..], &["export", "--help"]] {
+        let text = help(args);
+        assert!(text.contains("--top-k N must be positive."), "{args:?}");
+        assert!(text.contains(export), "{args:?}");
+    }
+
+    let usage = "[--search-evaluation-budget N] (search budget is for single-pair, single-seed CPU Vina or Vinardo MC only. N is a positive search-only quota of at least --exhaustiveness)";
+    for args in [&["--help"][..], &["dock", "--help"], &["help", "dock"]] {
+        assert!(help(args).contains(usage), "{args:?}");
+    }
+    let dock = help(&["dock", "--help"]);
+    for claim in [
+        "It requires --backend cpu, --search-strategy mc, one seed and Vina or Vinardo.",
+        "Direct refinement is counted separately and is outside N.",
+        "Dock rejects the flag with several incompatible options.",
+        "These include --parquet-dir, --pocket-set, ensemble inputs, resident search, --policy-preset, --restraints-json and --init-sampler halton.",
+        "Search preconditioning is also incompatible. This list is not exhaustive.",
+        "Screen does not accept the flag.",
+    ] {
+        assert!(dock.contains(claim), "{claim}");
+    }
+
+    let grouping = "Single-device host-controlled CUDA MC with the default local solver automatically packs an eligible mixed subset when that lowers the planned group count.";
+    for args in [&["screen", "--help"][..], &["help", "screen"]] {
+        let text = help(args);
+        assert!(text.contains(grouping), "{args:?}");
+        assert!(!text.contains("--search-evaluation-budget"), "{args:?}");
+    }
+    assert!(!help(&["minimize", "--help"]).contains("--search-evaluation-budget"));
 }
 
 #[test]
@@ -1666,6 +1498,16 @@ fn public_help_leaves_execution_tuning_to_the_runtime() {
 
 #[test]
 fn resident_mc_compatibility_override_rejects_incompatible_options() {
+    let with_optimizer = |optimizer| {
+        vec![
+            "dock",
+            "--backend",
+            "cuda",
+            "--optimizer",
+            optimizer,
+            "--resident-mc",
+        ]
+    };
     for (args, expected) in [
         (
             vec!["dock", "--backend", "cpu", "--resident-mc"],
@@ -1683,25 +1525,11 @@ fn resident_mc_compatibility_override_rejects_incompatible_options() {
             "--cuda-mapping thread is unsupported with --resident-mc",
         ),
         (
-            vec![
-                "dock",
-                "--backend",
-                "cuda",
-                "--optimizer",
-                "opt02",
-                "--resident-mc",
-            ],
+            with_optimizer("opt02"),
             "--resident-mc supports only --optimizer opt00 or opt01",
         ),
         (
-            vec![
-                "dock",
-                "--backend",
-                "cuda",
-                "--optimizer",
-                "opt03",
-                "--resident-mc",
-            ],
+            with_optimizer("opt03"),
             "--resident-mc supports only --optimizer opt00 or opt01",
         ),
     ] {
@@ -1763,32 +1591,31 @@ fn dock_multiseed_validation_and_conflicts() {
     }
 }
 
+const AD4_CPU_SCOPE: &str = "No pose was searched or optimized and CUDA is not used. Direct AD4 is not available in dock/screen. dock --scoring ad4 runs experimental single-seed AD4 grid docking. AD4 screening is not available.";
+
 #[test]
 fn score_complex_ad4_direct_and_grid_on_3ptb() {
     let help = run(&["--help"]);
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout)
-        .contains("[--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1|ferrum-s2]"));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("[--scoring vina|vinardo|ad4]"));
 
     let receptor = fixture("pdb_complexes/3ptb/receptor.fdmol");
     let ligand = fixture("pdb_complexes/3ptb/ligand.fdmol");
 
-    let direct_out = run(&[
-        "score-complex",
-        "--receptor",
-        &receptor,
-        "--ligand",
-        &ligand,
-        "--scoring",
-        "ad4",
-        "--mode",
-        "direct",
-    ]);
-    assert!(
-        direct_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&direct_out.stderr)
-    );
+    let ad4 = |mode: &[&str]| {
+        let prefix = [
+            "score-complex",
+            "--receptor",
+            &receptor,
+            "--ligand",
+            &ligand,
+            "--scoring",
+            "ad4",
+        ];
+        run(&[&prefix[..], mode].concat())
+    };
+    let direct_out = ad4(&["--mode", "direct"]);
+    assert_success(&direct_out);
     let direct_text = String::from_utf8(direct_out.stdout).unwrap();
     assert!(direct_text.contains("scoring = ad4\n"));
     assert!(direct_text.contains("evaluation_mode = direct\n"));
@@ -1798,6 +1625,7 @@ fn score_complex_ad4_direct_and_grid_on_3ptb() {
     assert!(direct_text.contains("intramolecular/unbound corrections"));
     assert!(direct_text.contains("AutoGrid smoothing"));
     assert!(direct_text.contains("AD4 is not available in dock/screen"));
+    assert!(direct_text.lines().any(|line| line == AD4_CPU_SCOPE));
 
     let vdw = field(&direct_text, "vdw");
     let hbond = field(&direct_text, "hbond");
@@ -1822,19 +1650,7 @@ fn score_complex_ad4_direct_and_grid_on_3ptb() {
     assert!((direct_total - (direct_inter + direct_tors)).abs() < 1e-9);
 
     let run_grid = |spacing: &str| -> f64 {
-        let out = run(&[
-            "score-complex",
-            "--receptor",
-            &receptor,
-            "--ligand",
-            &ligand,
-            "--scoring",
-            "ad4",
-            "--mode",
-            "grid",
-            "--spacing",
-            spacing,
-        ]);
+        let out = ad4(&["--mode", "grid", "--spacing", spacing]);
         assert!(
             out.status.success(),
             "spacing={spacing}: {}",
@@ -1847,6 +1663,7 @@ fn score_complex_ad4_direct_and_grid_on_3ptb() {
         assert!(text.contains("ligand_ad4_sites = 12\n"));
         assert!(text.contains("torsdof_used = 1\n"));
         assert!(text.contains("AD4 is not available in dock/screen"));
+        assert!(text.lines().any(|line| line == AD4_CPU_SCOPE));
         let inter = field(&text, "intermolecular_ad4_kcal_mol");
         let tors = field(&text, "torsional_entropy_kcal_mol");
         let total = field(&text, "ad4_inter_plus_tors_kcal_mol");
@@ -1876,7 +1693,8 @@ fn score_complex_ad4_direct_and_grid_on_3ptb() {
 
 #[test]
 fn score_complex_ad4_rejects_unknown_type_and_unsupported_ad4_search_modes() {
-    let dir = scratch("ad4-unknown-type");
+    let scratch = Scratch::new("ferrumdock-wave2-ad4-unknown-type");
+    let dir = &scratch.0;
     let manifest_path = dir.join("si_ligand.fdmol");
     let pdbqt_path = dir.join("one_torsion_ligand.pdbqt");
     let manifest: String = std::fs::read_to_string(fixture("one_torsion_ligand.fdmol"))
@@ -1905,15 +1723,7 @@ fn score_complex_ad4_rejects_unknown_type_and_unsupported_ad4_search_modes() {
     std::fs::write(&pdbqt_path, pdbqt).unwrap();
 
     let receptor = fixture("mini_receptor.fdmol");
-    let bad_type = run(&[
-        "score-complex",
-        "--receptor",
-        &receptor,
-        "--ligand",
-        manifest_path.to_str().unwrap(),
-        "--scoring",
-        "ad4",
-    ]);
+    let bad_type = score(manifest_path.to_str().unwrap(), &["--scoring", "ad4"]);
     assert_eq!(bad_type.status.code(), Some(2));
     assert!(bad_type.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&bad_type.stderr);
@@ -1937,17 +1747,7 @@ fn score_complex_ad4_rejects_unknown_type_and_unsupported_ad4_search_modes() {
     assert!(swapped.stdout.is_empty());
 
     // Coincident centers in direct mode propagate SingularGeometry (exit 1, no stdout).
-    let overlap = run(&[
-        "score-complex",
-        "--receptor",
-        &receptor,
-        "--ligand",
-        &ligand,
-        "--scoring",
-        "ad4",
-        "--mode",
-        "direct",
-    ]);
+    let overlap = score(&ligand, &["--scoring", "ad4", "--mode", "direct"]);
     assert_eq!(overlap.status.code(), Some(1));
     assert!(overlap.stdout.is_empty());
     assert!(String::from_utf8_lossy(&overlap.stderr).contains("coincident atom centers"));
@@ -1984,8 +1784,6 @@ fn score_complex_ad4_rejects_unknown_type_and_unsupported_ad4_search_modes() {
     ]);
     assert_eq!(screen_ad4.status.code(), Some(2));
     assert!(screen_ad4.stdout.is_empty());
-
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1996,6 +1794,16 @@ fn search_strategy_and_rmsd_metric_help_and_invalid_options() {
     assert!(help_text.contains("--search-strategy mc|lga|csa"));
     assert!(help_text.contains("--rmsd-metric direct|symmetry"));
 
+    let resident = |command, strategy| {
+        vec![
+            command,
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--search-strategy",
+            strategy,
+        ]
+    };
     for (args, expected) in [
         (
             vec!["dock", "--search-strategy", "bad"],
@@ -2006,25 +1814,11 @@ fn search_strategy_and_rmsd_metric_help_and_invalid_options() {
             "unsupported --rmsd-metric 'bad'",
         ),
         (
-            vec![
-                "dock",
-                "--backend",
-                "cuda",
-                "--resident-mc",
-                "--search-strategy",
-                "lga",
-            ],
+            resident("dock", "lga"),
             "--resident-mc supports only --search-strategy mc",
         ),
         (
-            vec![
-                "dock",
-                "--backend",
-                "cuda",
-                "--resident-mc",
-                "--search-strategy",
-                "csa",
-            ],
+            resident("dock", "csa"),
             "--resident-mc supports only --search-strategy mc",
         ),
         (
@@ -2036,14 +1830,7 @@ fn search_strategy_and_rmsd_metric_help_and_invalid_options() {
             "unsupported --rmsd-metric 'bad'",
         ),
         (
-            vec![
-                "screen",
-                "--backend",
-                "cuda",
-                "--resident-mc",
-                "--search-strategy",
-                "lga",
-            ],
+            resident("screen", "lga"),
             "--resident-mc supports only --search-strategy mc",
         ),
     ] {
@@ -2059,7 +1846,8 @@ fn search_strategy_and_rmsd_metric_help_and_invalid_options() {
 
 #[test]
 fn score_imported_autogrid_channels_from_a_prefix() {
-    let dir = scratch("imported-autogrid");
+    let scratch = Scratch::new("ferrumdock-wave2-imported-autogrid");
+    let dir = &scratch.0;
     let prefix = dir.join("target");
     let ligand = fixture("two_torsion_ligand.fdmol");
     let args = [
@@ -2078,11 +1866,7 @@ fn score_imported_autogrid_channels_from_a_prefix() {
         map(kind, value, header);
     }
     let okay = run(&args);
-    assert!(
-        okay.status.success(),
-        "{}",
-        String::from_utf8_lossy(&okay.stderr)
-    );
+    assert_success(&okay);
     let text = String::from_utf8(okay.stdout).unwrap();
     assert!(text.contains("evaluation_mode = imported-autogrid4"));
     for channel in ["C", "OA", "HD", "e", "d"] {
@@ -2102,5 +1886,56 @@ fn score_imported_autogrid_channels_from_a_prefix() {
     assert!(!run(&args).status.success());
     std::fs::remove_file(dir.join("target.HD.map")).unwrap();
     assert!(!run(&args).status.success());
-    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn canonical_wave_two_help_and_status() {
+    let stdout = |args: &[&str]| {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let status = stdout(&["status"]);
+    for line in [
+        "Canonical fd-result-v1 dock (dock --parquet-dir NEW_DIR --result-schema v1): available for single-seed Vina/Vinardo dock and CPU multi-seed independent MC (--seeds or --num-seeds), with --refine-direct none|rescore. Multi-seed excludes --refine-top-k, --restraints-json and search preconditioning. Preview remains the default",
+        "Canonical fd-result-v1 screen (screen --parquet-dir NEW_DIR --result-schema v1): available for unsharded CPU Vina/Vinardo independent MC (--search-strategy mc) with explicit --refine-direct rescore, without --refine-top-k. With --parquet-dir, --resume requires v1. Preview remains the default and needs a fresh run",
+        "Canonical fd-result-v1 gaps: CUDA screen and CUDA multi-seed dock; LGA/CSA multi-seed dock and non-MC screen; sharded screen; screen --refine-direct none|minimize and --refine-top-k; minimize refinement; ensemble, score and minimize result adapters; multi-chunk datasets; SDF, PDBQT and screen export; default-schema cutover. Supported paths stay limited: dock with --refine-direct none has no final geometry check, and screen resume recovery is tested only at named journal checkpoints",
+    ] {
+        assert!(status.lines().any(|found| found == line), "{line}");
+    }
+
+    let help = |args: &[&str]| {
+        stdout(args)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let usage = "[--parquet-dir NEW_DIR [--result-schema preview|v1]]";
+    assert!(help(&["--help"]).contains(usage));
+    for args in [&["screen", "--help"][..], &["help", "screen"]] {
+        let text = help(args);
+        for claim in [
+            usage,
+            "Parquet preview is available for fresh, unsharded runs.",
+            "--result-schema requires --parquet-dir; preview is the default.",
+            "On Linux, v1 writes canonical fd-result-v1 for unsharded CPU Vina or Vinardo independent MC (--search-strategy mc).",
+            "It requires an explicit --refine-direct rescore and does not accept --refine-top-k.",
+            "With --parquet-dir, --resume requires --result-schema v1; preview needs a fresh run.",
+            "CUDA, shards, --refine-direct none or minimize and non-MC search are unsupported with v1.",
+            "Canonical screen datasets cannot be exported.",
+        ] {
+            assert!(text.contains(claim), "{args:?}: {claim}");
+        }
+    }
+    for args in [&["dock", "--help"][..], &["help", "dock"]] {
+        let text = help(args);
+        for claim in [
+            "single seed, or CPU multi-seed with one task per seed and per-seed ranks); the default preview schema is unchanged.",
+            "Multi-seed v1 requires --search-strategy mc and excludes --refine-top-k, --restraints-json and search preconditioning.",
+        ] {
+            assert!(text.contains(claim), "{args:?}: {claim}");
+        }
+    }
 }

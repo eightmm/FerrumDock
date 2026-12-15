@@ -1727,6 +1727,7 @@ mod tests {
             let (dx, dy, dz) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
             (dx * dx + dy * dy + dz * dz).sqrt()
         };
+        let (radii, xs_flags) = (RADIUS_F64[profile as usize], XS_FLAGS);
         let eval_radii_energy = |r: f64, site_rad: f64, site_flags: u32| -> [f64; 19] {
             let mut out = [0.0f64; 19];
             let g1_width = match profile {
@@ -1752,7 +1753,7 @@ mod tests {
             // Types 0..19 share radii in contiguous runs (e.g. 0..2, 2..6, 6..10),
             // so caching base_e across identical radii cuts exp() calls by >2x.
             for t in 0..19 {
-                let probe_rad = RADIUS_F64[profile as usize][t];
+                let probe_rad = radii[t];
                 if probe_rad != last_rad {
                     last_rad = probe_rad;
                     d = r - probe_rad - site_rad;
@@ -1767,7 +1768,7 @@ mod tests {
                     }
                 }
                 let mut e = base_e;
-                let fa = XS_FLAGS[t];
+                let fa = xs_flags[t];
                 if fa & site_flags & 1 != 0 {
                     e += f64::from(w.hydrophobic) * ramp(d, hyd_full, hyd_zero);
                 }

@@ -1,5 +1,7 @@
 # WS23 — FerrumScore native CUDA closure (EFF-derived fixed parameters)
 
+> Historical archive, retired 2026-12-14. The CLI, implementation claims and future instructions in this document no longer apply.
+
 ## Direct CUDA S0
 
 `score-complex --scoring ferrum-s0 --mode direct --backend cuda` evaluates the
@@ -153,7 +155,7 @@ Controller timings began after shared fixture setup. Native-arm timings
 excluded independent CPU replay and final selection. Host MC included its
 own selection. The arms shared a CUDA context with no warm-up, and the first MC
 run incurred cold PTX JIT compilation. Matched-quality end-to-end speedup
-remains unmeasured. [Pilot test](../../crates/fd-cli/src/dock/ferrum_search/matched_population.rs)
+remains unmeasured. [Pilot test](https://github.com/eightmm/FerrumDock/blob/acd814a656ee1d2f961a9d985ac10661b946b30c/crates/fd-cli/src/dock/ferrum_search/matched_population.rs)
 
 ## F00 — Baseline and product identities
 

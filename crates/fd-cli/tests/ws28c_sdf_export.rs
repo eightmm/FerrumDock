@@ -1,16 +1,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use arrow_array::{Array, Float64Array, StringArray, UInt64Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-fn invoke(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
+
+mod support;
+use support::{assert_success, run as invoke};
 
 fn run_dock(root: &Path, source: &Path, dataset: &Path) -> Output {
     invoke(&[
@@ -52,7 +52,8 @@ fn property<'a>(sdf: &'a str, name: &str) -> &'a str {
 
 #[test]
 fn dataset_sdf_roundtrips_parquet_metadata_without_source_files() {
-    let root = std::env::temp_dir().join(format!("fd-ws28c-sdf-{}", std::process::id()));
+    let scratch = Scratch::new("fd-ws28c-sdf");
+    let root = &scratch.0;
     let source = root.join("source");
     let dataset = root.join("dataset");
     fs::create_dir_all(&source).unwrap();
@@ -66,12 +67,8 @@ fn dataset_sdf_roundtrips_parquet_metadata_without_source_files() {
     ] {
         fs::copy(fixture.join(name), source.join(name)).unwrap();
     }
-    let dock = run_dock(&root, &source, &dataset);
-    assert!(
-        dock.status.success(),
-        "{}",
-        String::from_utf8_lossy(&dock.stderr)
-    );
+    let dock = run_dock(root, &source, &dataset);
+    assert_success(&dock);
     let manifest = fs::read_to_string(dataset.join("manifest.json")).unwrap();
     let run_id = manifest
         .split_once("\"run_id\":\"")
@@ -169,11 +166,7 @@ fn dataset_sdf_roundtrips_parquet_metadata_without_source_files() {
         "--top-k",
         "2",
     ]);
-    assert!(
-        export.status.success(),
-        "{}",
-        String::from_utf8_lossy(&export.stderr)
-    );
+    assert_success(&export);
     let sdf = fs::read_to_string(&out).unwrap();
     let records: Vec<_> = sdf
         .split("$$$$\n")
@@ -240,11 +233,7 @@ fn dataset_sdf_roundtrips_parquet_metadata_without_source_files() {
         "--top-k",
         "1",
     ]);
-    assert!(
-        export_top_one.status.success(),
-        "{}",
-        String::from_utf8_lossy(&export_top_one.stderr)
-    );
+    assert_success(&export_top_one);
     assert_eq!(
         fs::read_to_string(top_one).unwrap(),
         format!("{}$$$$\n", records[0]),
@@ -260,5 +249,4 @@ fn dataset_sdf_roundtrips_parquet_metadata_without_source_files() {
     ]);
     assert!(!second.status.success());
     assert_eq!(fs::read_to_string(&out).unwrap(), sdf);
-    fs::remove_dir_all(root).unwrap();
 }

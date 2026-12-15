@@ -107,7 +107,7 @@ fn prepare_explicit(atoms: &[Atom], bonds: &[Edge]) -> NativeLigandPreparation {
         sdf(atoms, bonds).as_bytes(),
         SdfVersion::V3000,
         NativeLigandOptions {
-            profile: NativeProfile::FerrumS0,
+            profile: NativeProfile::Vina,
             hydrogen_addition: HydrogenAddition::ExplicitOnly,
         },
     )
