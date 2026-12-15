@@ -8,11 +8,15 @@ use std::collections::BTreeMap;
 use fd_chem::sha256_hex;
 use fd_core::Vec3;
 use fd_optim::mc_search::OptimizerVariant;
+use fd_optim::search_strategy::{REPLICA_LADDERS_V1, REPLICA_LAMBDAS_V2};
 use fd_scoring::{profile_for, ScoringProfileId, SearchBox};
 
 use crate::capability::Backend;
 
 const DIGEST_SCHEMA: &str = "fd-resolved-scientific-config/1";
+
+/// Walker layout of the versioned CPU controller, with no replica exchanges.
+pub const STERIC_COOPERATIVE_WALKERS: usize = REPLICA_LADDERS_V1 * REPLICA_LAMBDAS_V2.len();
 
 /// Provenance of a resolved field. Ordering is precedence: `Explicit` wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -227,6 +231,8 @@ pub enum PolicyPreset {
     LegacyV1,
     /// CUDA resident MC with wide populations and shallow chains.
     ResidentWideV1,
+    /// Opt-in single-seed CPU Vina with a fixed cooperative recipe.
+    StericCooperativeV1,
 }
 
 impl PolicyPreset {
@@ -234,6 +240,7 @@ impl PolicyPreset {
         match self {
             Self::LegacyV1 => "legacy@1",
             Self::ResidentWideV1 => "resident-wide@1",
+            Self::StericCooperativeV1 => fd_optim::STERIC_COOPERATIVE_V1,
         }
     }
 
@@ -242,8 +249,10 @@ impl PolicyPreset {
         match raw {
             "legacy@1" => Ok(Self::LegacyV1),
             "resident-wide@1" => Ok(Self::ResidentWideV1),
+            fd_optim::STERIC_COOPERATIVE_V1 => Ok(Self::StericCooperativeV1),
             other => Err(format!(
-                "unsupported policy preset '{other}'; choose legacy@1, resident-wide@1"
+                "unsupported policy preset '{other}'; choose legacy@1, resident-wide@1, {}",
+                fd_optim::STERIC_COOPERATIVE_V1
             )),
         }
     }
@@ -256,6 +265,16 @@ impl PolicyPreset {
         search_strategy: &str,
         profile: ScoringProfileId,
     ) -> Result<(), String> {
+        if self == Self::StericCooperativeV1
+            && (backend != Backend::Cpu
+                || search_strategy != "mc"
+                || profile != ScoringProfileId::Vina)
+        {
+            return Err(format!(
+                "{} requires --backend cpu, --search-strategy mc and --scoring vina",
+                self.id()
+            ));
+        }
         if self == Self::ResidentWideV1 {
             if backend != Backend::Cuda {
                 return Err(format!("{} requires --backend cuda", self.id()));
@@ -284,6 +303,9 @@ impl PolicyPreset {
     ) -> ScientificConfigBuilder {
         match self {
             Self::LegacyV1 => builder,
+            Self::StericCooperativeV1 => builder
+                .search_strategy(self.id(), FieldOrigin::Preset)
+                .exhaustiveness(STERIC_COOPERATIVE_WALKERS, FieldOrigin::Preset),
             Self::ResidentWideV1 => builder
                 .exhaustiveness(256, FieldOrigin::Preset)
                 .mc_steps(

@@ -20,15 +20,19 @@ use super::{
     CountedMcSearchResult, LocalOptWork, McSearchResult, PoseEnergy, PoseSearchEvaluator, RngPhase,
     SearchAccounting, SearchConfig, SearchError, SearchStopReason,
 };
-use crate::csa::CsaBank;
+use crate::csa::{BankDecision, CsaBank};
 use crate::rmsd::{cluster_top_k, rmsd_is_below, ClusteringConfig, DiversePoseCandidate};
 use fd_core::Pose;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const BANK_CAPACITY: usize = 16;
-const BANK_CUTOFF_ANGSTROM: f64 = 2.0;
+/// Fixed search-bank parameters shared with cooperative run receipts.
+pub const BANK_CAPACITY: usize = 16;
+pub const BANK_CUTOFF_ANGSTROM: f64 = 2.0;
 const SOFT_EPOCH_INTERVAL: usize = 8;
-const RECIPIENT_SLOTS: [usize; 4] = [0, 4, 8, 12];
+/// Restart recipients in RNG order. Bank cells try donors after the fresh prefix.
+pub const RECIPIENT_SLOTS: [usize; 4] = [0, 4, 8, 12];
+pub const FRESH_PREFIX: usize = 2;
+pub const CHECKPOINT_FRACTION: [usize; 2] = [2, 3];
 const CHECKPOINT_FRESH_DOMAIN: u64 = u64::from_be_bytes(*b"CHKFRSH1");
 
 /// Fixed, opt-in CPU reference policy; no replica swaps or adaptive lambdas.
@@ -82,6 +86,70 @@ pub struct StericBankDiagnostics {
     pub promotion_budget: usize,
     pub search_work: LocalOptWork,
     pub promotion_work: LocalOptWork,
+    pub detail: StericWork,
+}
+
+/// Non-overlapping exploration charges and outcomes across all local solves.
+/// Failed solves include hard promotions. Their evaluations already count
+/// toward the joint total across exploration and promotion.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StericWork {
+    pub initialization: LocalOptWork,
+    pub mutation: LocalOptWork,
+    pub fresh_restart: LocalOptWork,
+    pub failed: LocalOptWork,
+    pub solves: usize,
+    pub failed_solves: usize,
+    pub truncated_solves: usize,
+    pub fresh_restarts_installed: usize,
+    /// Infeasible or invalid fresh poses counted in the legacy MC rejection total.
+    pub fresh_restarts_rejected: usize,
+    pub fresh_restarts_failed_local: usize,
+    pub checkpoint_promotions_attempted: usize,
+    pub bank_insertions: usize,
+    pub bank_replacements: usize,
+    pub hard_archive_entries: usize,
+}
+
+impl StericWork {
+    /// Every returned local solve has one class, even if its solver status
+    /// indicated a usable truncated result but its coordinates were invalid.
+    fn finish(
+        &mut self,
+        receipt: CountedLocalOptResult,
+        denied: bool,
+        acct: &mut SearchAccounting,
+        next_id: &mut u64,
+        convert: impl FnOnce(super::LocalOptOutcome, u64) -> Option<CandidatePose>,
+    ) -> Option<CandidatePose> {
+        self.solves += 1;
+        acct.cancelled |= denied;
+        if !denied {
+            if let Ok(outcome) = receipt.result {
+                acct.total_local_iterations += outcome.iterations;
+                let cid = *next_id;
+                *next_id += 1;
+                if let Some(cand) = convert(outcome, cid) {
+                    self.truncated_solves += usize::from(cand.local_truncated);
+                    return Some(cand);
+                }
+            }
+        }
+        self.failed_solves += 1;
+        charge_work(&mut self.failed, receipt.work);
+        None
+    }
+
+    fn offer(&mut self, bank: &mut CsaBank, candidate: &CandidatePose) -> Result<(), SearchError> {
+        match bank.offer_borrowed(candidate, BANK_CUTOFF_ANGSTROM)? {
+            BankDecision::Inserted => self.bank_insertions += 1,
+            BankDecision::ReplacedNearest { .. } | BankDecision::ReplacedWorst => {
+                self.bank_replacements += 1;
+            }
+            BankDecision::Rejected => {}
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -382,6 +450,7 @@ fn run_steric_bank_policy(
         promotion_budget,
         search_work: LocalOptWork::default(),
         promotion_work: LocalOptWork::default(),
+        detail: StericWork::default(),
     };
 
     let mut acct = SearchAccounting {
@@ -476,7 +545,7 @@ fn run_factorial_inner(
     let mut slots: Vec<SlotWalker> = (0..SLOTS)
         .map(|slot| {
             let total_slot = base_quota + usize::from(slot < rem_quota);
-            let prefix = total_slot * 2 / 3;
+            let prefix = total_slot * CHECKPOINT_FRACTION[0] / CHECKPOINT_FRACTION[1];
             let suffix = total_slot - prefix;
             SlotWalker {
                 initialized: false,
@@ -535,23 +604,20 @@ fn run_factorial_inner(
                 outstanding,
                 &is_cancelled,
             )?;
+            charge_work(&mut diag.detail.initialization, receipt.work);
             sw.remaining_prefix -= spent;
-            if denied {
-                acct.cancelled = true;
-                break;
-            }
-            let Ok(outcome) = receipt.result else {
+            let Some(cand) =
+                diag.detail
+                    .finish(receipt, denied, acct, &mut next_id, |outcome, cid| {
+                        outcome_to_candidate(outcome, slot, 0, cid, heavy, search)
+                    })
+            else {
+                if denied {
+                    break;
+                }
                 continue;
             };
-            acct.total_local_iterations += outcome.iterations;
-            if outcome.termination.is_truncated() {
-                acct.proposals_truncated_local += 1;
-            }
-            let cid = next_id;
-            next_id += 1;
-            let Some(cand) = outcome_to_candidate(outcome, slot, 0, cid, heavy, search) else {
-                continue;
-            };
+            acct.proposals_truncated_local += usize::from(cand.local_truncated);
             if is_soft_slot(slot) {
                 if cand.feasible {
                     stage_soft_candidate(
@@ -574,7 +640,7 @@ fn run_factorial_inner(
                     update_best_pose(&mut best, &cand);
                     observe_hard(&cand);
                     hard_archive.push(cand.clone());
-                    hard_bank.offer(cand.clone(), BANK_CUTOFF_ANGSTROM)?;
+                    diag.detail.offer(&mut hard_bank, &cand)?;
                 } else if !cell.is_steric() {
                     stage_soft_candidate(
                         &mut hard_refine_pending[slot],
@@ -690,31 +756,25 @@ fn run_factorial_inner(
                     outstanding,
                     &is_cancelled,
                 )?;
+                charge_work(&mut diag.detail.mutation, receipt.work);
                 if prefix_phase {
                     sw.remaining_prefix -= spent;
                 } else {
                     sw.remaining_suffix -= spent;
                 }
-                if denied {
-                    acct.cancelled = true;
-                    break;
-                }
-                let Ok(outcome) = receipt.result else {
-                    acct.proposals_rejected_local_failure += 1;
-                    continue;
-                };
-                acct.total_local_iterations += outcome.iterations;
-                if outcome.termination.is_truncated() {
-                    acct.proposals_truncated_local += 1;
-                }
-                let cid = *next_id;
-                *next_id += 1;
                 let Some(cand) =
-                    outcome_to_candidate(outcome, slot, proposal_idx, cid, heavy, search)
+                    diag.detail
+                        .finish(receipt, denied, acct, next_id, |outcome, cid| {
+                            outcome_to_candidate(outcome, slot, proposal_idx, cid, heavy, search)
+                        })
                 else {
                     acct.proposals_rejected_local_failure += 1;
+                    if denied {
+                        break;
+                    }
                     continue;
                 };
+                acct.proposals_truncated_local += usize::from(cand.local_truncated);
                 let epoch = if diag.cooperative {
                     proposal_idx.saturating_sub(1) / SOFT_EPOCH_INTERVAL
                 } else {
@@ -743,7 +803,7 @@ fn run_factorial_inner(
                         observe_hard(&cand);
                         hard_archive.push(cand.clone());
                         if prefix_phase || diag.cooperative {
-                            hard_bank.offer(cand.clone(), BANK_CUTOFF_ANGSTROM)?;
+                            diag.detail.offer(hard_bank, &cand)?;
                         }
                     } else if !cell.is_steric() {
                         stage_soft_candidate(
@@ -838,6 +898,7 @@ fn run_factorial_inner(
             queue.sort_by(|a, b| a.epoch.cmp(&b.epoch).then_with(|| a.cmp_energy(b)));
         }
         diag.checkpoint_promotion_work = diag.promotion_work;
+        diag.detail.checkpoint_promotions_attempted = diag.soft_promotions_attempted;
         diag.checkpoint_soft_promotions_qualified = diag.soft_promotions_qualified;
     }
     diag.bank_size_at_checkpoint = hard_bank.len();
@@ -870,7 +931,7 @@ fn run_factorial_inner(
                 continue;
             }
             // In H1/S1, slots index 0 and 1 (slots 0, 4) restart fresh; indices 2 and 3 (slots 8, 12) use bank.
-            let try_bank = cell.uses_bank() && idx >= 2;
+            let try_bank = cell.uses_bank() && idx >= FRESH_PREFIX;
             if try_bank {
                 if let Some(donor) = sorted_bank.get(bank_cursor) {
                     bank_cursor += 1;
@@ -900,40 +961,37 @@ fn run_factorial_inner(
                 outstanding,
                 &is_cancelled,
             )?;
+            charge_work(&mut diag.detail.fresh_restart, receipt.work);
             sw.remaining_suffix -= spent;
             diag.fresh_restarts_applied += 1;
-            if denied {
-                acct.cancelled = true;
-                break;
-            }
-            if let Ok(outcome) = receipt.result {
-                acct.total_local_iterations += outcome.iterations;
-                if outcome.termination.is_truncated() {
-                    acct.proposals_truncated_local += 1;
-                }
-                let cid = next_id;
-                next_id += 1;
-                if let Some(cand) =
-                    outcome_to_candidate(outcome, slot, proposal_idx, cid, heavy, search)
-                {
-                    if cand.feasible && geometry_valid(&cand) {
-                        observe_hard(&cand);
-                        update_best_pose(&mut best, &cand);
-                        hard_archive.push(cand.clone());
-                        sw.pose = cand.pose;
-                        sw.energy = cand.energy;
-                        acct.proposals_accepted_mc += 1;
-                    } else {
-                        if !cand.feasible {
-                            acct.proposals_infeasible += 1;
-                        }
-                        acct.proposals_rejected_mc += 1;
-                    }
-                } else {
-                    acct.proposals_rejected_local_failure += 1;
-                }
-            } else {
+            let Some(cand) =
+                diag.detail
+                    .finish(receipt, denied, acct, &mut next_id, |outcome, cid| {
+                        outcome_to_candidate(outcome, slot, proposal_idx, cid, heavy, search)
+                    })
+            else {
+                diag.detail.fresh_restarts_failed_local += 1;
                 acct.proposals_rejected_local_failure += 1;
+                if denied {
+                    break;
+                }
+                continue;
+            };
+            acct.proposals_truncated_local += usize::from(cand.local_truncated);
+            if cand.feasible && geometry_valid(&cand) {
+                observe_hard(&cand);
+                update_best_pose(&mut best, &cand);
+                hard_archive.push(cand.clone());
+                sw.pose = cand.pose;
+                sw.energy = cand.energy;
+                diag.detail.fresh_restarts_installed += 1;
+                acct.proposals_accepted_mc += 1;
+            } else {
+                if !cand.feasible {
+                    acct.proposals_infeasible += 1;
+                }
+                diag.detail.fresh_restarts_rejected += 1;
+                acct.proposals_rejected_mc += 1;
             }
         }
     }
@@ -993,6 +1051,7 @@ fn run_factorial_inner(
         energy_window: search.energy_window,
         metric: search.rmsd_metric.clone(),
     };
+    diag.detail.hard_archive_entries = hard_archive.len();
     let candidates = cluster_top_k(&hard_archive, &final_cfg)?;
     acct.cancelled |= is_cancelled();
     let budget_exhausted = !acct.cancelled
@@ -1068,19 +1127,15 @@ fn promote_pending(
                 is_cancelled,
             )?;
             rem_promo -= spent;
-            if denied {
-                acct.cancelled = true;
-                break;
-            }
-            let Ok(outcome) = receipt.result else {
-                continue;
-            };
-            acct.total_local_iterations += outcome.iterations;
-            let cid = *next_id;
-            *next_id += 1;
-            let Some(cand) =
-                outcome_to_candidate(outcome, slot, src.proposal_index, cid, heavy, search)
+            let Some(cand) = diag
+                .detail
+                .finish(receipt, denied, acct, next_id, |outcome, cid| {
+                    outcome_to_candidate(outcome, slot, src.proposal_index, cid, heavy, search)
+                })
             else {
+                if denied {
+                    break;
+                }
                 continue;
             };
             if cand.feasible && geometry_valid(&cand) {
@@ -1090,7 +1145,7 @@ fn promote_pending(
                 update_best_pose(best, &cand);
                 observe_hard(&cand);
                 if let Some(bank) = bank.as_deref_mut() {
-                    bank.offer(cand.clone(), BANK_CUTOFF_ANGSTROM)?;
+                    diag.detail.offer(bank, &cand)?;
                 }
                 hard_archive.push(cand);
             }
@@ -1164,6 +1219,91 @@ mod tests {
         s.local_opt.max_evaluations = 8;
         s.local_opt.max_iterations = 8;
         s
+    }
+
+    #[test]
+    fn denied_proposals_and_invalid_truncated_solves_have_one_outcome() {
+        use super::super::{LocalOptConfig, LocalTermination};
+        struct Interrupt {
+            reference: LambdaWellsEval,
+            calls: std::cell::Cell<usize>,
+            invalidate: bool,
+        }
+        impl PoseSearchEvaluator for Interrupt {
+            fn active_torsions(&self) -> usize {
+                0
+            }
+            fn heavy_atom_indices(&self) -> &[usize] {
+                &[0]
+            }
+            fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+                self.reference.evaluate_pose(pose)
+            }
+            fn optimize_batch_counted(
+                &self,
+                starts: &[Pose],
+                cfg: &LocalOptConfig,
+                budgets: &[usize],
+            ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
+                let mut receipts = self
+                    .reference
+                    .optimize_batch_counted(starts, cfg, budgets)?;
+                assert_eq!(budgets, [1]);
+                let call = self.calls.get();
+                self.calls.set(call + 1);
+                if self.invalidate {
+                    let result = receipts[0].result.as_mut().unwrap();
+                    result.termination = LocalTermination::MaximumEvaluations;
+                    if call.is_multiple_of(2) {
+                        result.atom_coords.clear();
+                    } else {
+                        result.energy.search_objective = f64::NAN;
+                    }
+                } else if call == SLOTS {
+                    receipts[0].evaluation_denied = true;
+                }
+                Ok(receipts)
+            }
+        }
+        // With 37 evaluations the first 16 calls exhaust every prefix.
+        // With 56 the next exploration call is still a mutation.
+        for (cap, invalidate, fresh) in [(37, false, 1), (56, false, 0), (37, true, 0)] {
+            let mut search = base_search(42, cap);
+            search.local_opt.max_evaluations = 1;
+            let walker = Interrupt {
+                reference: LambdaWellsEval {
+                    lambda: 1.0,
+                    emit_invalid_soft_bait: false,
+                },
+                calls: std::cell::Cell::new(0),
+                invalidate,
+            };
+            let (counted, d) = run_steric_cooperative(
+                [&walker; WIDTH],
+                &walker.reference,
+                &search,
+                &|_| true,
+                None,
+            )
+            .unwrap();
+            let a = &counted.result.accounting;
+            let w = d.detail;
+            let failed = if invalidate { SLOTS } else { 1 };
+            assert_eq!(w.failed_solves, failed);
+            assert_eq!(w.failed, LocalOptWork::joint(failed));
+            assert_eq!(d.fresh_restarts_applied, fresh);
+            assert_eq!(w.fresh_restarts_failed_local, fresh);
+            assert_eq!(a.proposals_attempted, usize::from(!invalidate));
+            assert_eq!(a.proposals_rejected_local_failure, a.proposals_attempted);
+            assert_eq!(a.proposals_accepted_mc + a.proposals_rejected_mc, 0);
+            assert_eq!(a.cancelled, !invalidate);
+            assert_eq!(walker.calls.get(), SLOTS + a.proposals_attempted);
+            assert_eq!(w.solves, counted.work.joint_evaluations);
+            if invalidate {
+                assert_eq!(w.truncated_solves, 0);
+                assert_eq!(a.chains_initialized, 0);
+            }
+        }
     }
 
     #[test]
@@ -1475,6 +1615,22 @@ mod tests {
         assert!(diag.checkpoint_soft_promotions_qualified > 0);
         assert!(diag.bank_size_at_checkpoint > 0);
         assert!(diag.bank_restarts_applied > 0);
+        let d = &diag.detail;
+        assert!(d.bank_insertions > 0);
+        assert!(d.checkpoint_promotions_attempted >= diag.checkpoint_soft_promotions_qualified);
+        assert_eq!(d.hard_archive_entries, diag.soft_promotions_qualified);
+        assert_eq!(d.fresh_restarts_installed, 0);
+        assert_eq!(d.fresh_restarts_rejected, diag.fresh_restarts_applied);
+        assert_eq!(d.fresh_restarts_failed_local, 0);
+        let mut sum = d.initialization;
+        charge_work(&mut sum, d.mutation);
+        charge_work(&mut sum, d.fresh_restart);
+        assert_eq!(sum, diag.search_work);
+        let counts = &result.result.accounting;
+        assert_eq!(
+            d.solves,
+            counts.init_attempts + counts.proposals_attempted + diag.soft_promotions_attempted
+        );
         assert_eq!(diag.exchange_attempts, 0);
         assert_eq!(diag.exchange_accepts, 0);
         assert_eq!(diag.promotion_budget, old.promotion_budget);
