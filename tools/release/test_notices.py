@@ -1,6 +1,7 @@
 """Test notice collection without fetching dependencies or building a binary."""
 
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -10,8 +11,8 @@ import tarfile
 import tempfile
 import unittest
 
-from notices import (CUDA_RUST_COMMIT, CUDA_RUST_LICENSE, CUDA_RUST_LICENSE_SHA256,
-                     ROTAMER_DATA, third_party)
+from notices import (BYTEMUCK_LICENSE_DIR, BYTEMUCK_LICENSE_SHA256, CUDA_RUST_COMMIT,
+                     CUDA_RUST_LICENSE, CUDA_RUST_LICENSE_SHA256, ROTAMER_DATA, third_party)
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = "x86_64-unknown-linux-gnu"
@@ -25,7 +26,8 @@ class NoticesTest(unittest.TestCase):
         self.manifest = self.root / "kernels/rust-ptx/manifest.json"
         self.cuda_license = self.root / CUDA_RUST_LICENSE
         for name in ("LICENSE", "THIRD_PARTY_NOTICES", "kernels/rust-ptx/manifest.json",
-                     CUDA_RUST_LICENSE):
+                     CUDA_RUST_LICENSE, "device/fd-cuda-kernels/Cargo.lock",
+                     *(BYTEMUCK_LICENSE_DIR / text for text in BYTEMUCK_LICENSE_SHA256)):
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             (self.root / name).write_bytes((ROOT / name).read_bytes())
         self.rotamer_data = self.root / ROTAMER_DATA
@@ -64,6 +66,10 @@ class NoticesTest(unittest.TestCase):
         self.assertEqual(hashlib.sha256(data).hexdigest(), CUDA_RUST_LICENSE_SHA256)
         self.assertIn("bundled Rust PTX: review and include notices from the pinned "
                       "NVIDIA/cuda-rust checkout", blockers)
+        self.assertIn("isolated device lockfile: review licenses and notices of the packages in "
+                      "device/fd-cuda-kernels/Cargo.lock", blockers)
+        self.assertEqual(json.loads(members["third-party-licenses.json"][0])["fd013_review_blockers"],
+                         blockers)
 
     def test_cuda_rust_license_rejects_missing_or_changed_text(self):
         self.cuda_license.write_bytes(self.cuda_license.read_bytes() + b"\n")
@@ -100,6 +106,68 @@ class NoticesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,
                                     "missing archive members: licenses/cuda-rust/LICENSE$"):
             prepare(archive, self.root)
+
+    def test_bytemuck_licenses_are_packaged(self):
+        members, _ = third_party(self.root, TARGET, self.metadata)
+        for name, digest in BYTEMUCK_LICENSE_SHA256.items():
+            data, mode = members[f"licenses/bytemuck-1.25.2/{name}"]
+            self.assertEqual((data, mode), ((ROOT / BYTEMUCK_LICENSE_DIR / name).read_bytes(), 0o644))
+            self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+
+    def test_bytemuck_licenses_reject_missing_or_changed_text(self):
+        for name in BYTEMUCK_LICENSE_SHA256:
+            with self.subTest(name=name):
+                path = self.root / BYTEMUCK_LICENSE_DIR / name
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n")
+                with self.assertRaisesRegex(ValueError, f"bytemuck {name} differs"):
+                    third_party(self.root, TARGET, self.metadata)
+                path.unlink()
+                with self.assertRaisesRegex(FileNotFoundError, name):
+                    third_party(self.root, TARGET, self.metadata)
+                path.write_bytes(original)
+
+    def test_bytemuck_licenses_reject_mismatched_device_lock(self):
+        lock = self.root / "device/fd-cuda-kernels/Cargo.lock"
+        original = lock.read_text(encoding="utf-8")
+        block = next(part for part in original.split("[[package]]") if 'name = "bytemuck"' in part)
+        for old, new in (('version = "1.25.2"', 'version = "1.25.3"'),
+                         ("registry+https://github.com/rust-lang/crates.io-index", "registry+other"),
+                         ("95832e849adf", "000000000000"),
+                         ('name = "bytemuck"', 'name = "other"')):
+            with self.subTest(new=new):
+                self.assertIn(old, block)
+                lock.write_text(original.replace(block, block.replace(old, new)), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "device lockfile bytemuck differs"):
+                    third_party(self.root, TARGET, self.metadata)
+        lock.write_text(original + "\n[[package]]" + block, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "device lockfile bytemuck differs"):
+            third_party(self.root, TARGET, self.metadata)
+
+    def test_archive_smoke_requires_exact_bytemuck_licenses(self):
+        sys.path.insert(0, str(ROOT / "tools"))
+        self.addCleanup(sys.path.remove, str(ROOT / "tools"))
+        from smoke_linux_archive import prepare
+
+        members, _ = third_party(self.root, TARGET, self.metadata)
+        archive = self.root / "archive.tar.gz"
+        for name in BYTEMUCK_LICENSE_SHA256:
+            target = f"licenses/bytemuck-1.25.2/{name}"
+            for altered, error in ((False, f"missing archive members: {target}$"),
+                                   (True, f"differs from the pinned text: {target}$")):
+                with self.subTest(name=name, altered=altered):
+                    with tarfile.open(archive, "w:gz") as out:
+                        for member in ("ferrumdock", "provenance.json", "SHA256SUMS", *members):
+                            if member == target and not altered:
+                                continue
+                            data = members.get(member, (b"", 0))[0]
+                            if member == target:
+                                data += b"\n"
+                            info = tarfile.TarInfo(member)
+                            info.size = len(data)
+                            out.addfile(info, io.BytesIO(data))
+                    with self.assertRaisesRegex(ValueError, error):
+                        prepare(archive, self.root)
 
     def test_rotamer_notices_preserve_canonical_files(self):
         members, _ = third_party(self.root, TARGET, self.metadata)
