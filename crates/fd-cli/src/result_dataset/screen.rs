@@ -49,6 +49,32 @@ impl VerifiedInput {
         }
     }
 
+    /// Heap capacity of the retained digest strings. Excludes the inline struct
+    /// and the recorded source length, whose bytes are not retained here.
+    /// `None` on arithmetic overflow.
+    pub(crate) fn digest_capacity_bytes(&self) -> Option<u64> {
+        [&self.prepared, &self.manifest_sha256, &self.pdbqt_sha256]
+            .into_iter()
+            .try_fold(0_u64, |total, digest| {
+                total.checked_add(u64::try_from(digest.capacity()).ok()?)
+            })
+    }
+
+    /// Empty digests with the requested capacities, an unretained source length
+    /// that must never be charged, and the capacity actually allocated.
+    #[cfg(test)]
+    pub(crate) fn with_digest_capacities(requested: [usize; 3]) -> (Self, u64) {
+        let [prepared, manifest_sha256, pdbqt_sha256] = requested.map(String::with_capacity);
+        let allocated = prepared.capacity() + manifest_sha256.capacity() + pdbqt_sha256.capacity();
+        let input = Self {
+            prepared,
+            manifest_sha256,
+            pdbqt_sha256,
+            bytes: usize::MAX,
+        };
+        (input, allocated as u64)
+    }
+
     pub(super) fn verify(&self, mol: &PreparedMolecule, manifest: &[u8]) -> Result<&str> {
         if self.pdbqt_sha256 != mol.provenance.input_sha256
             || self.manifest_sha256 != sha256_hex(manifest)
