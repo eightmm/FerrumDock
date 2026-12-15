@@ -27,6 +27,29 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
+
+/// Writes both artifacts into an exclusively owned directory and reloads by path.
+fn write_and_reload(
+    name: &str,
+    rec: &fd_chem::native_receptor::PreparedReceptor,
+) -> PreparedMolecule {
+    let dir = Scratch::new(name);
+    fs::write(dir.0.join("receptor.pdbqt"), &rec.pdbqt).unwrap();
+    fs::write(dir.0.join("receptor.fdmol"), &rec.fdmol).unwrap();
+    load_prepared_molecule(&dir.0.join("receptor.fdmol")).unwrap()
+}
+
+fn load_3ptb_ligand() -> PreparedMolecule {
+    load_prepared_molecule(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/pdb_complexes/3ptb/ligand.fdmol"),
+    )
+    .unwrap()
+}
+
 /// Generate a valid minimal synthetic multi-residue PDB covering all 20
 /// standard amino acids + disulfide (CYX) + N/C termini + insertion code.
 fn twenty_residue_pdb() -> String {
@@ -395,13 +418,7 @@ fn prepares_all_twenty_residues_disulfides_termini_and_roundtrips() {
     }
 
     // Write files and reload via path-based load_prepared_molecule.
-    let dir = std::env::temp_dir().join(format!("fd-ws29d-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("receptor.pdbqt"), &rec.pdbqt).unwrap();
-    fs::write(dir.join("receptor.fdmol"), &rec.fdmol).unwrap();
-    let loaded = load_prepared_molecule(&PathBuf::from(&dir).join("receptor.fdmol")).unwrap();
-    let _ = fs::remove_dir_all(&dir);
+    let loaded = write_and_reload("fd-ws29d-test", &rec);
     assert_eq!(loaded.atoms.len(), rec.prepared.atoms.len());
     assert_eq!(loaded.bonds.len(), rec.prepared.bonds.len());
 }
@@ -686,11 +703,7 @@ fn fixed_ion_policies_retain_explicit_divalent_sites_preserve_polymer_charges_an
     ]
     .concat();
 
-    let lig_3ptb = load_prepared_molecule(
-        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/pdb_complexes/3ptb/ligand.fdmol"),
-    )
-    .unwrap();
+    let lig_3ptb = load_3ptb_ligand();
     let rec_3ptb = load_prepared_molecule(
         &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/pdb_complexes/3ptb/receptor.fdmol"),
@@ -849,17 +862,8 @@ fn fixed_ion_policies_retain_explicit_divalent_sites_preserve_polymer_charges_an
         // Reload check: AD4 rejects both remark-marked and remark-stripped fixed-ion artifacts.
         let rec = prepare_pdb_receptor(pdb.as_bytes(), &ion_options(policy)).unwrap();
         assert!(fd_chem::ad4::validate_prepared_charge_domain(&rec.prepared).is_err());
-        let dir = std::env::temp_dir().join(format!(
-            "fd-ws29d-ions-{}-{:?}",
-            std::process::id(),
-            policy.policy_id().unwrap()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("receptor.pdbqt"), &rec.pdbqt).unwrap();
-        fs::write(dir.join("receptor.fdmol"), &rec.fdmol).unwrap();
-        let loaded = load_prepared_molecule(&dir.join("receptor.fdmol")).unwrap();
-        let _ = fs::remove_dir_all(&dir);
+        let name = format!("fd-ws29d-ions-{:?}", policy.policy_id().unwrap());
+        let loaded = write_and_reload(&name, &rec);
         let mut stripped = loaded.clone();
         stripped.remarks.retain(|r| !r.contains("charge-domain"));
         let mut marker_only = loaded.clone();
@@ -4425,19 +4429,9 @@ fn retained_sulfate_scores_identically_to_explicit_fixture_direct_and_grid_for_v
 
 #[test]
 fn retained_sulfate_artifacts_are_refused_by_ad4_even_when_markers_are_stripped() {
-    let lig = load_prepared_molecule(
-        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/pdb_complexes/3ptb/ligand.fdmol"),
-    )
-    .unwrap();
+    let lig = load_3ptb_ligand();
     let rec = sulfate_ok(&sulfate_text(20, 301, SULFATE_AT));
-    let dir = std::env::temp_dir().join(format!("fd-ws29d-sulfate-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("receptor.pdbqt"), &rec.pdbqt).unwrap();
-    fs::write(dir.join("receptor.fdmol"), &rec.fdmol).unwrap();
-    let loaded = load_prepared_molecule(&dir.join("receptor.fdmol")).unwrap();
-    let _ = fs::remove_dir_all(&dir);
+    let loaded = write_and_reload("fd-ws29d-sulfate", &rec);
     // Remark stripped (options token remains) and tool relabelled (remark remains).
     let mut stripped = loaded.clone();
     stripped.remarks.retain(|r| !r.contains("charge-domain"));
@@ -5289,19 +5283,9 @@ fn retained_dms_scores_identically_to_explicit_fixture_direct_and_grid_for_vina_
 
 #[test]
 fn retained_dms_artifacts_are_refused_by_ad4_even_when_markers_are_stripped() {
-    let lig = load_prepared_molecule(
-        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/pdb_complexes/3ptb/ligand.fdmol"),
-    )
-    .unwrap();
+    let lig = load_3ptb_ligand();
     let rec = dms_ok(&dms_text(20, 401, 4));
-    let dir = std::env::temp_dir().join(format!("fd-ws29d-dms-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("receptor.pdbqt"), &rec.pdbqt).unwrap();
-    fs::write(dir.join("receptor.fdmol"), &rec.fdmol).unwrap();
-    let loaded = load_prepared_molecule(&dir.join("receptor.fdmol")).unwrap();
-    let _ = fs::remove_dir_all(&dir);
+    let loaded = write_and_reload("fd-ws29d-dms", &rec);
     let mut stripped = loaded.clone();
     stripped.remarks.retain(|r| !r.contains("charge-domain"));
     let mut marker_only = loaded.clone();
@@ -6791,20 +6775,10 @@ fn peg_text_shift(serial: u32, seq: i32, n: usize, shift: Xyz) -> String {
 
 #[test]
 fn retained_peg_artifacts_are_refused_by_ad4() {
-    let lig = load_prepared_molecule(
-        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/pdb_complexes/3ptb/ligand.fdmol"),
-    )
-    .unwrap();
+    let lig = load_3ptb_ligand();
     for n in [7, 17] {
         let rec = peg_ok(&peg_text(20, 401, n)).receptor;
-        let dir = std::env::temp_dir().join(format!("fd-ws29d-peg-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("receptor.pdbqt"), &rec.pdbqt).unwrap();
-        fs::write(dir.join("receptor.fdmol"), &rec.fdmol).unwrap();
-        let loaded = load_prepared_molecule(&dir.join("receptor.fdmol")).unwrap();
-        let _ = fs::remove_dir_all(&dir);
+        let loaded = write_and_reload(&format!("fd-ws29d-peg-{n}"), &rec);
         // PEG keeps the generic charge domain; the option token is the marker.
         let mut stripped = loaded.clone();
         stripped.remarks.retain(|r| !r.contains("charge-domain"));

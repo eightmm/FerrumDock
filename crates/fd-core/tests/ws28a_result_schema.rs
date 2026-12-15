@@ -67,6 +67,10 @@ fn sha256_matches_the_published_vectors() {
 
 // ------------------------------------------------------------------- schema
 
+fn column(kind: TableKind, name: &str) -> &'static Field {
+    table(kind).fields.iter().find(|f| f.name == name).unwrap()
+}
+
 #[test]
 fn registry_is_frozen_unique_and_typed() {
     let counts = [
@@ -94,7 +98,7 @@ fn registry_is_frozen_unique_and_typed() {
         (TableKind::Conformers, "coordinates_xyz"),
         (TableKind::Poses, "coordinates_xyz"),
     ] {
-        let f = table(kind).fields.iter().find(|f| f.name == name).unwrap();
+        let f = column(kind, name);
         assert!(!f.nullable);
         let DataType::List(item) = f.data_type else {
             panic!("not a list")
@@ -105,25 +109,11 @@ fn registry_is_frozen_unique_and_typed() {
         );
     }
     // Unknown graph (null) is distinguishable from an empty authoritative one.
-    let bonds = table(TableKind::Molecules)
-        .fields
-        .iter()
-        .find(|f| f.name == "bonds")
-        .unwrap();
+    let bonds = column(TableKind::Molecules, "bonds");
     assert!(bonds.nullable);
-    let rank = table(TableKind::Poses)
-        .fields
-        .iter()
-        .find(|f| f.name == "rank")
-        .unwrap();
+    let rank = column(TableKind::Poses, "rank");
     assert!(rank.nullable && rank.data_type == DataType::UInt64);
-    let formal = match table(TableKind::Molecules)
-        .fields
-        .iter()
-        .find(|f| f.name == "atoms")
-        .unwrap()
-        .data_type
-    {
+    let formal = match column(TableKind::Molecules, "atoms").data_type {
         DataType::List(item) => match item.data_type {
             DataType::Struct(fields) => fields.iter().find(|f| f.name == "formal_charge").unwrap(),
             _ => panic!(),
@@ -326,10 +316,12 @@ fn molecule_identity_separates_what_changes_the_chemistry() {
     assert!(molecule_id(&torsion).is_err());
 }
 
+const XYZ: [f64; 9] = [0.0, 1.5, -2.25, 3.0, 0.5, 0.125, -1.0, 2.0, 0.75];
+
 #[test]
 fn conformer_identity_treats_signed_zero_as_one_geometry_but_stores_bits() {
     let mid = molecule_id(&molecule()).unwrap();
-    let xyz = [0.0, 1.5, -2.25, 3.0, 0.5, 0.125, -1.0, 2.0, 0.75];
+    let xyz = XYZ;
     let id = conformer_id(&mid, "receptor", 3, &xyz).unwrap();
     let mut negative_zero = xyz;
     negative_zero[0] = -0.0;
@@ -391,6 +383,17 @@ fn execution() -> ObservedExecution {
     }
 }
 
+fn gpu_execution() -> ObservedExecution {
+    ObservedExecution {
+        backend: "cuda".into(),
+        device_name: Some("NVIDIA RTX".into()),
+        driver_version: Some("580".into()),
+        kernel_digest: Some("sha256:ptx".into()),
+        observed_precision: Precision::Fp32,
+        ..execution()
+    }
+}
+
 #[test]
 fn request_digest_covers_the_science_and_nothing_about_storage() {
     let base = request();
@@ -432,12 +435,7 @@ fn request_digest_covers_the_science_and_nothing_about_storage() {
     // digest, and the two domains never coincide.
     let observed = execution_identity(&execution()).unwrap();
     assert_ne!(observed, digest);
-    let mut gpu = execution();
-    gpu.backend = "cuda".into();
-    gpu.device_name = Some("NVIDIA RTX".into());
-    gpu.driver_version = Some("580".into());
-    gpu.kernel_digest = Some("sha256:ptx".into());
-    gpu.observed_precision = Precision::Fp32;
+    let gpu = gpu_execution();
     assert_ne!(execution_identity(&gpu).unwrap(), observed);
     assert_eq!(request_digest(&base).unwrap(), digest);
     let mut unknown = execution();
@@ -613,6 +611,15 @@ fn scope(
     }
 }
 
+fn primary_scope() -> RankScope {
+    scope(
+        RankScopeKind::TaskFinal,
+        true,
+        TiePolicy::StableOrdinal,
+        ScoreDirection::LowerIsBetter,
+    )
+}
+
 fn member(id: &str, rank: Option<u64>, score: Option<f64>) -> ScopedRank {
     ScopedRank {
         pose_id: id.into(),
@@ -623,12 +630,7 @@ fn member(id: &str, rank: Option<u64>, score: Option<f64>) -> ScopedRank {
 
 #[test]
 fn rank_scopes_distinguish_null_from_zero_and_enforce_contiguity() {
-    let primary = scope(
-        RankScopeKind::TaskFinal,
-        true,
-        TiePolicy::StableOrdinal,
-        ScoreDirection::LowerIsBetter,
-    );
+    let primary = primary_scope();
     validate_rank_scope(
         &primary,
         &[
@@ -789,6 +791,35 @@ fn pose(task: &str, attempt: &str, n: u64, rank: Option<u64>, score: f64) -> Pos
     }
 }
 
+/// A candidate-role search pose of task `t1`.
+fn search_pose(attempt: &str, n: u64, score: f64) -> PoseRecord {
+    let mut p = pose("t1", attempt, n, None, score);
+    p.pose_id = pose_id("run", "t1", attempt, n, CoordinateStage::Search).unwrap();
+    p.role = PoseRole::Candidate;
+    p.stage = CoordinateStage::Search;
+    p.evaluations[0].stage = ScoreStage::Search;
+    p.evaluations[0].geometry_id = Some(p.pose_id.clone());
+    p
+}
+
+fn parent_link(pose_id: &str, persisted: bool) -> Option<PoseParent> {
+    Some(PoseParent {
+        pose_id: pose_id.into(),
+        persisted,
+    })
+}
+
+/// An attempt of task `t1` with no recorded execution identity.
+fn t1_attempt(retry: u64, status: AttemptStatus, spent: Option<u64>) -> AttemptRecord {
+    AttemptRecord {
+        attempt_id: attempt_id("t1", retry),
+        retry_ordinal: retry,
+        status,
+        spent_evaluations: spent,
+        execution_identity_id: None,
+    }
+}
+
 fn dock_task(retained: u64) -> TaskRecord {
     TaskRecord {
         task_id: "t1".into(),
@@ -803,27 +834,13 @@ fn dock_task(retained: u64) -> TaskRecord {
         retained_count: retained,
         work_evaluations: Some(150),
         attempts: vec![
+            t1_attempt(0, AttemptStatus::Failed, Some(50)),
             AttemptRecord {
-                attempt_id: attempt_id("t1", 0),
-                retry_ordinal: 0,
-                status: AttemptStatus::Failed,
-                spent_evaluations: Some(50),
-                execution_identity_id: None,
-            },
-            AttemptRecord {
-                attempt_id: attempt_id("t1", 1),
-                retry_ordinal: 1,
-                status: AttemptStatus::Succeeded,
-                spent_evaluations: Some(100),
                 execution_identity_id: Some("sha256:exec".into()),
+                ..t1_attempt(1, AttemptStatus::Succeeded, Some(100))
             },
         ],
-        rank_scopes: vec![scope(
-            RankScopeKind::TaskFinal,
-            true,
-            TiePolicy::StableOrdinal,
-            ScoreDirection::LowerIsBetter,
-        )],
+        rank_scopes: vec![primary_scope()],
     }
 }
 
@@ -939,13 +956,7 @@ fn non_completed_tasks_retain_nothing_and_rejection_may_have_no_attempt() {
         status: TaskStatus::NoValidPose,
         retained_count: 0,
         rank_scopes: vec![],
-        attempts: vec![AttemptRecord {
-            attempt_id: attempt_id("t1", 0),
-            retry_ordinal: 0,
-            status: AttemptStatus::Succeeded,
-            spent_evaluations: Some(10),
-            execution_identity_id: None,
-        }],
+        attempts: vec![t1_attempt(0, AttemptStatus::Succeeded, Some(10))],
         work_evaluations: Some(10),
         ..dock_task(0)
     };
@@ -965,13 +976,7 @@ fn non_completed_tasks_retain_nothing_and_rejection_may_have_no_attempt() {
         status: TaskStatus::ExecutionFailed,
         retained_count: 0,
         rank_scopes: vec![],
-        attempts: vec![AttemptRecord {
-            attempt_id: attempt_id("t1", 0),
-            retry_ordinal: 0,
-            status: AttemptStatus::Failed,
-            spent_evaluations: None,
-            execution_identity_id: None,
-        }],
+        attempts: vec![t1_attempt(0, AttemptStatus::Failed, None)],
         work_evaluations: None,
         ..dock_task(0)
     };
@@ -992,13 +997,7 @@ fn score_only_and_minimize_never_fabricate_a_dock_rank() {
             requested_modes: 1,
             retained_count: 1,
             rank_scopes: vec![],
-            attempts: vec![AttemptRecord {
-                attempt_id: a0.clone(),
-                retry_ordinal: 0,
-                status: AttemptStatus::Succeeded,
-                spent_evaluations: Some(1),
-                execution_identity_id: None,
-            }],
+            attempts: vec![t1_attempt(0, AttemptStatus::Succeeded, Some(1))],
             work_evaluations: Some(1),
             ..dock_task(1)
         };
@@ -1017,12 +1016,7 @@ fn score_only_and_minimize_never_fabricate_a_dock_rank() {
             "{operation:?} rank"
         );
         let mut with_scope = task.clone();
-        with_scope.rank_scopes = vec![scope(
-            RankScopeKind::TaskFinal,
-            true,
-            TiePolicy::StableOrdinal,
-            ScoreDirection::LowerIsBetter,
-        )];
+        with_scope.rank_scopes = vec![primary_scope()];
         assert!(with_scope.validate().is_err(), "{operation:?} scope");
     }
 }
@@ -1056,19 +1050,11 @@ fn pose_records_are_lossless_and_check_lineage() {
     bad(&|q| q.valid = false); // a final pose is valid
     bad(&|q| q.ligand_conformer_id.clear());
     bad(&|q| q.stage = CoordinateStage::Refined); // refinement keeps its parent
-    bad(&|q| {
-        q.parent = Some(PoseParent {
-            pose_id: q.pose_id.clone(),
-            persisted: true,
-        })
-    });
+    bad(&|q| q.parent = parent_link(&q.pose_id, true));
     // A refinement with a lineage-only parent is valid.
     let mut refined = pose("t1", &a, 0, Some(1), -9.0);
     refined.stage = CoordinateStage::Refined;
-    refined.parent = Some(PoseParent {
-        pose_id: "sha256:parent".into(),
-        persisted: false,
-    });
+    refined.parent = parent_link("sha256:parent", false);
     refined.validate().unwrap();
     // An unranked pose without an evaluation is also valid.
     let mut bare = pose("t1", &a, 0, None, 0.0);
@@ -1081,6 +1067,28 @@ fn pose_records_are_lossless_and_check_lineage() {
 
 // ------------------------------------------------------------------- chunks
 
+fn molecule_ref(id: &str, chemical_state_id: &str, atom_count: u64) -> MoleculeRef {
+    MoleculeRef {
+        molecule_id: id.into(),
+        chemical_state_id: chemical_state_id.into(),
+        atom_count,
+    }
+}
+
+fn conformer_ref(id: &str, molecule_id: &str, atom_count: u64) -> ConformerRef {
+    ConformerRef {
+        conformer_id: id.into(),
+        molecule_id: molecule_id.into(),
+        frame_id: "receptor".into(),
+        atom_count,
+    }
+}
+
+fn add_second_ligand(c: &mut ChunkRows) {
+    c.molecules.push(molecule_ref("m-lig-2", "state-lig-2", 2));
+    c.conformers.push(conformer_ref("lc-2", "m-lig-2", 2));
+}
+
 fn chunk() -> ChunkRows {
     let poses = good_poses();
     let mut task = dock_task(2);
@@ -1088,30 +1096,12 @@ fn chunk() -> ChunkRows {
         comparison_group_id(&poses[0].evaluations[0], "state-lig", "receptor").unwrap();
     ChunkRows {
         molecules: vec![
-            MoleculeRef {
-                molecule_id: "m-lig".into(),
-                chemical_state_id: "state-lig".into(),
-                atom_count: 2,
-            },
-            MoleculeRef {
-                molecule_id: "m-rec".into(),
-                chemical_state_id: "state-rec".into(),
-                atom_count: 5,
-            },
+            molecule_ref("m-lig", "state-lig", 2),
+            molecule_ref("m-rec", "state-rec", 5),
         ],
         conformers: vec![
-            ConformerRef {
-                conformer_id: "lc".into(),
-                molecule_id: "m-lig".into(),
-                frame_id: "receptor".into(),
-                atom_count: 2,
-            },
-            ConformerRef {
-                conformer_id: "rc".into(),
-                molecule_id: "m-rec".into(),
-                frame_id: "receptor".into(),
-                atom_count: 5,
-            },
+            conformer_ref("lc", "m-lig", 2),
+            conformer_ref("rc", "m-rec", 5),
         ],
         tasks: vec![task],
         poses,
@@ -1149,10 +1139,7 @@ fn chunk_foreign_keys_and_counts_are_checked_locally() {
     // Codex review regressions: persisted parent FK, canonical pose_id, geometry association,
     // rank-scope comparability, and registered score term/unit validation.
     bad(&|c| {
-        c.poses[0].parent = Some(PoseParent {
-            pose_id: "sha256:missing-persisted-parent".into(),
-            persisted: true,
-        });
+        c.poses[0].parent = parent_link("sha256:missing-persisted-parent", true);
     });
     bad(&|c| {
         c.poses[0].pose_id = "sha256:forged".into();
@@ -1177,52 +1164,16 @@ fn chunk_foreign_keys_and_counts_are_checked_locally() {
     });
     // 1. Cross-ligand ranking inside the same RankScope fails even when atom_count matches.
     bad(&|c| {
-        c.molecules.push(MoleculeRef {
-            molecule_id: "m-lig-2".into(),
-            chemical_state_id: "state-lig-2".into(),
-            atom_count: 2,
-        });
-        c.conformers.push(ConformerRef {
-            conformer_id: "lc-2".into(),
-            molecule_id: "m-lig-2".into(),
-            frame_id: "receptor".into(),
-            atom_count: 2,
-        });
+        add_second_ligand(c);
         c.poses[1].ligand_conformer_id = "lc-2".into();
     });
     // 2. Persisted historical/candidate parent coexists cleanly with requested_modes=1 retained_count=1.
     let a = attempt_id("t1", 1);
-    let parent_id = pose_id("run", "t1", &a, 0, CoordinateStage::Search).unwrap();
-    let mut parent_eval = evaluation(Some(-7.0));
-    parent_eval.stage = ScoreStage::Search;
-    parent_eval.geometry_id = Some(parent_id.clone());
-    let parent_pose = PoseRecord {
-        pose_id: parent_id.clone(),
-        task_id: "t1".into(),
-        attempt_id: a.clone(),
-        candidate_id: 0,
-        parent: None,
-        role: PoseRole::Candidate,
-        stage: CoordinateStage::Search,
-        ligand_conformer_id: "lc".into(),
-        receptor_conformer_id: "rc".into(),
-        frame_id: "receptor".into(),
-        atom_count: 2,
-        coordinates_xyz: vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0],
-        rank: None,
-        rank_scope_id: None,
-        source_rank: None,
-        evaluations: vec![parent_eval],
-        designated_evaluation: Some(0),
-        valid: true,
-        validity_status: "ok".into(),
-    };
+    let parent_pose = search_pose(&a, 0, -7.0);
+    let parent_id = parent_pose.pose_id.clone();
     let mut final_pose = pose("t1", &a, 0, Some(1), -9.0);
     final_pose.stage = CoordinateStage::Final;
-    final_pose.parent = Some(PoseParent {
-        pose_id: parent_id.clone(),
-        persisted: true,
-    });
+    final_pose.parent = parent_link(&parent_id, true);
     let mut stored_parent_eval = evaluation(Some(-7.0));
     stored_parent_eval.stage = ScoreStage::Search;
     stored_parent_eval.geometry_association = GeometryAssociation::StoredParent;
@@ -1254,14 +1205,8 @@ fn chunk_foreign_keys_and_counts_are_checked_locally() {
     bad(&|c| {
         let p0 = c.poses[0].pose_id.clone();
         let p1 = c.poses[1].pose_id.clone();
-        c.poses[0].parent = Some(PoseParent {
-            pose_id: p1,
-            persisted: true,
-        });
-        c.poses[1].parent = Some(PoseParent {
-            pose_id: p0,
-            persisted: true,
-        });
+        c.poses[0].parent = parent_link(&p1, true);
+        c.poses[1].parent = parent_link(&p0, true);
     });
     bad(&|c| {
         let mut t2 = dock_task(1);
@@ -1273,40 +1218,15 @@ fn chunk_foreign_keys_and_counts_are_checked_locally() {
         let mut p_foreign = pose("t2", &foreign_attempt, 0, Some(1), -8.5);
         t2.rank_scopes[0].comparison_group_id =
             comparison_group_id(&p_foreign.evaluations[0], "state-lig", "receptor").unwrap();
-        p_foreign.parent = Some(PoseParent {
-            pose_id: c.poses[0].pose_id.clone(),
-            persisted: true,
-        });
+        p_foreign.parent = parent_link(&c.poses[0].pose_id, true);
         c.tasks.push(t2);
         c.poses.push(p_foreign);
     });
     bad(&|c| {
-        c.molecules.push(MoleculeRef {
-            molecule_id: "m-lig-2".into(),
-            chemical_state_id: "state-lig-2".into(),
-            atom_count: 2,
-        });
-        c.conformers.push(ConformerRef {
-            conformer_id: "lc-2".into(),
-            molecule_id: "m-lig-2".into(),
-            frame_id: "receptor".into(),
-            atom_count: 2,
-        });
-        let a2 = attempt_id("t1", 1);
-        let parent_id = pose_id("run", "t1", &a2, 5, CoordinateStage::Search).unwrap();
-        let mut other_lig_parent = pose("t1", &a2, 5, None, -6.0);
-        other_lig_parent.pose_id = parent_id.clone();
-        other_lig_parent.role = PoseRole::Candidate;
-        other_lig_parent.stage = CoordinateStage::Search;
+        add_second_ligand(c);
+        let mut other_lig_parent = search_pose(&attempt_id("t1", 1), 5, -6.0);
         other_lig_parent.ligand_conformer_id = "lc-2".into();
-        other_lig_parent.rank_scope_id = None;
-        other_lig_parent.source_rank = None;
-        other_lig_parent.evaluations[0].stage = ScoreStage::Search;
-        other_lig_parent.evaluations[0].geometry_id = Some(parent_id.clone());
-        c.poses[0].parent = Some(PoseParent {
-            pose_id: parent_id,
-            persisted: true,
-        });
+        c.poses[0].parent = parent_link(&other_lig_parent.pose_id, true);
         c.poses.push(other_lig_parent);
     });
 }
@@ -1618,7 +1538,7 @@ fn golden_json() -> String {
     out += &format!("\"molecule_vectors\":[\n{}\n],\n", molecules.join(",\n"));
 
     let mid = molecule_id(&base).unwrap();
-    let xyz: [f64; 9] = [0.0, 1.5, -2.25, 3.0, 0.5, 0.125, -1.0, 2.0, 0.75];
+    let xyz = XYZ;
     let mut negative = xyz;
     negative[0] = -0.0;
     let mut nudged = xyz;
@@ -1700,13 +1620,7 @@ fn golden_json() -> String {
             js(&x.rng_policy)
         )
     };
-    let mut gpu = execution();
-    gpu.backend = "cuda".into();
-    gpu.device_name = Some("NVIDIA RTX".into());
-    gpu.driver_version = Some("580".into());
-    gpu.kernel_digest = Some("sha256:ptx".into());
-    gpu.observed_precision = Precision::Fp32;
-    let executions: Vec<String> = [("cpu", execution()), ("gpu", gpu)]
+    let executions: Vec<String> = [("cpu", execution()), ("gpu", gpu_execution())]
         .iter()
         .map(|(name, x)| {
             format!(
