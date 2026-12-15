@@ -1349,6 +1349,7 @@ fn advertised_capabilities_match_dispatch() {
             [
                 "score-complex cuda direct — vina, vinardo, ad4",
                 "score-complex cuda grid — vina, vinardo",
+                "score-complex cuda grid — ad4",
             ]
         );
     }

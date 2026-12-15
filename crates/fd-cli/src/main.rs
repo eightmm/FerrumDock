@@ -242,7 +242,8 @@ score-complex  Score the identity pose (input coordinates) of a prepared recepto
             margin on each side. Box penalty stiffness is 1000 kcal/(mol angstrom^2)
             (Vina/Vinardo; AD4 grid rejects out-of-grid queries). Direct mode
             rejects any evaluated pair of coincident atom centers. AD4 reports
-            intermolecular + torsional entropy only. Direct CUDA supports AD4.
+            intermolecular + torsional entropy only. CUDA AD4 supports direct and
+            experimental native analytic grid scoring. --ad4-maps uses CPU only.
             Direct AD4 is not available in dock/screen.
             dock --scoring ad4 runs experimental single-seed AD4 grid docking.
             AD4 screening is not available.
@@ -567,6 +568,9 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Resident CUDA LGA (dock --resident-lga): experimental Vina/Vinardo opt00 with seeded Halton starts and direct RMSD");
     println!("CPU dock/screen evaluators reuse validated systems and receptor grids (prepared evaluators): available");
     println!("AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)");
+    if cuda.implemented {
+        println!("CUDA AD4 analytic grid score-complex: experimental");
+    }
     println!("CUDA AD4 analytic grids and opt00 grid minimization (minimize --backend cuda --mode grid --scoring ad4): experimental");
     println!(
         "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; historical two-GPU static-shard validation recorded; hardware not probed)"
@@ -1267,7 +1271,62 @@ fn score_complex_ad4(
     let mut grid_nodes = None;
     let mut direct_terms: Option<(Ad4Terms, Ad4Terms)> = None;
     let mut gpu_intra = None;
-    let intermolecular = if let Some(ordinal) = cuda_ordinal {
+    let mut cuda_grid = None;
+    let torsdof_used = ligand
+        .reported_torsdof
+        .unwrap_or(ligand.active_torsion_count);
+    let intermolecular = if mode == "grid" {
+        let mut probe_types = Vec::new();
+        for site in &ligand_sites {
+            if !probe_types.contains(&site.atom_type) {
+                probe_types.push(site.atom_type);
+            }
+        }
+        if let Some(ordinal) = cuda_ordinal {
+            let (intra_pairs, _) = fd_chem::ad4::ligand_topology(ligand);
+            let kinematics = ligand.to_kinematics().map_err(CliError::execution)?;
+            let session = fd_cuda::CudaSession::new(ordinal).map_err(CliError::execution)?;
+            let grid = fd_cuda::ad4::build_analytic_grid(
+                &session,
+                &receptor_sites,
+                &probe_types,
+                &search_box,
+                spacing,
+                &profile,
+            )
+            .map_err(CliError::execution)?;
+            let request = fd_cuda::ad4::GridOptRequest {
+                grid: &grid,
+                ligand: &ligand_sites,
+                pairs: &intra_pairs,
+                kinematics: &kinematics,
+                pose: &fd_core::Pose::identity(ligand.active_torsion_count),
+                search_box: &search_box,
+                torsion_count: torsdof_used,
+                options: fd_cuda::LocalOptOptions::default(),
+            };
+            let evaluated = fd_cuda::ad4::evaluate_grid_pose(&session, &request, false)
+                .map_err(CliError::execution)?;
+            cuda_grid = Some((grid.values().len(), evaluated.box_penalty));
+            gpu_intra = Some((evaluated.intra, intra_pairs.len()));
+            evaluated.inter
+        } else {
+            let grid = Ad4ReceptorGrid::new_parallel(
+                &receptor_sites,
+                &search_box,
+                spacing,
+                &profile,
+                &probe_types,
+                default_cpu_threads(),
+            )
+            .map_err(CliError::execution)?;
+            grid_nodes = Some(grid.nodes());
+            let (total, _gradients) = grid
+                .evaluate_sites(&ligand_sites)
+                .map_err(CliError::execution)?;
+            total
+        }
+    } else if let Some(ordinal) = cuda_ordinal {
         let session = fd_cuda::CudaSession::new(ordinal).map_err(CliError::execution)?;
         let (intra_pairs, _) = fd_chem::ad4::ligand_topology(ligand);
         let evaluated = fd_cuda::ad4::evaluate_direct(
@@ -1289,27 +1348,6 @@ fn score_complex_ad4(
         direct_terms = Some((evaluated.inter, inter));
         gpu_intra = Some((sum(weighted(evaluated.intra)), intra_pairs.len()));
         sum(inter)
-    } else if mode == "grid" {
-        let mut probe_types = Vec::new();
-        for site in &ligand_sites {
-            if !probe_types.contains(&site.atom_type) {
-                probe_types.push(site.atom_type);
-            }
-        }
-        let grid = Ad4ReceptorGrid::new_parallel(
-            &receptor_sites,
-            &search_box,
-            spacing,
-            &profile,
-            &probe_types,
-            default_cpu_threads(),
-        )
-        .map_err(CliError::execution)?;
-        grid_nodes = Some(grid.nodes());
-        let (total, _gradients) = grid
-            .evaluate_sites(&ligand_sites)
-            .map_err(CliError::execution)?;
-        total
     } else {
         let mut unweighted = Ad4Terms::default();
         let mut weighted = Ad4Terms::default();
@@ -1348,21 +1386,27 @@ fn score_complex_ad4(
         total
     };
 
-    let torsdof_used = ligand
-        .reported_torsdof
-        .unwrap_or(ligand.active_torsion_count);
     let reported = profile
         .report_score(intermolecular, torsdof_used)
         .map_err(CliError::execution)?;
 
     if let Some(ordinal) = cuda_ordinal {
-        println!("CUDA analytic radial AD4 direct scoring");
+        println!("CUDA analytic radial AD4 {mode} scoring");
         println!("backend = cuda");
         println!("device_ordinal = {ordinal}");
-        println!("precision = fp32 (fp64 host component sums)");
+        if cuda_grid.is_some() {
+            println!("precision = fp32");
+        } else {
+            println!("precision = fp32 (fp64 host component sums)");
+        }
         println!("ptx_source = {}", dock::CUDA_PTX_SOURCE);
         println!("ptx_sha256 = {}", fd_cuda::grid_ptx_sha256());
-        println!("joint_evaluations = 1");
+        if cuda_grid.is_some() {
+            println!("energy_only_evaluations = 1");
+            println!("joint_evaluations = 0");
+        } else {
+            println!("joint_evaluations = 1");
+        }
         println!("local_optimizer_evaluations = 0");
     } else {
         println!("CPU AutoDock 4.2 molecular scoring reference — not docking or full AutoDock 4.2 parity");
@@ -1378,6 +1422,12 @@ fn score_complex_ad4(
     if let Some([x, y, z]) = grid_nodes {
         println!("grid_spacing_angstrom = {spacing}");
         println!("grid_nodes = {x},{y},{z}");
+    }
+    if let Some((value_count, box_penalty)) = cuda_grid {
+        println!("grid_source = native-analytic");
+        println!("grid_spacing_angstrom = {spacing}");
+        println!("grid_value_count = {value_count}");
+        println!("box_penalty_kcal_mol = {box_penalty:.12}");
     }
     println!("receptor_ad4_sites = {}", receptor_sites.len());
     println!("ligand_ad4_sites = {}", ligand_sites.len());

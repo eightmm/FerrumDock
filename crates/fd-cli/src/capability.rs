@@ -179,6 +179,15 @@ const TABLE: &[Row] = &[
         scope: Full,
     },
     Row {
+        evidence: Unmeasured,
+        status: Experimental,
+        operations: &[Score],
+        mode: Grid,
+        backend: Cuda,
+        profiles: &[Ad4],
+        scope: Full,
+    },
+    Row {
         evidence: CpuCiReference,
         status: SupportedPreview,
         operations: &[Minimize],

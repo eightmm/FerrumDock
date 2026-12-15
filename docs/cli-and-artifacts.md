@@ -25,7 +25,7 @@ candidate generation, parent selection and the search ledger.
 | `inspect-input PATH` | Inspects PDB, PDBQT, SDF (V2000/V3000), mmCIF (`_atom_site`) or single-frame XYZ. Applies the selected inspection policy where applicable. | Text or `--json` diagnostics on stdout. |
 | `prepare-input` | Runs an explicitly selected external adapter and validates its prepared output for the requested receptor or ligand role. | `molecule.fdmol` (`fdmol-v1`) and its referenced PDBQT in `--out-dir`. Text or `--json` provenance and cache key on stdout. |
 | `prepare-ligand-native` | Prepares one ligand in Rust from a supported 3D SDF record, 2D SDF record or SMILES string. | `ligand.fdmol` (`fdmol-v1`), `ligand.pdbqt` and `preparation.json` (`ferrumdock-native-ligand-preparation-v1`) in `--out-dir`. |
-| `score-complex` | Scores a prepared input pose. [`--native`](workstreams/29f-native-preparation-pipeline.md#c1-cpu-direct-prototype) exposes the narrow native chemistry prototype. Vina and Vinardo support direct and grid evaluation on CPU and CUDA. AD4 supports CPU direct, CPU grid (including imported AutoGrid maps), and CUDA direct. | Score components and scoring metadata on stdout. |
+| `score-complex` | Scores a prepared input pose. [`--native`](workstreams/29f-native-preparation-pipeline.md#c1-cpu-direct-prototype) exposes the narrow native chemistry prototype. Vina and Vinardo support direct and grid evaluation on CPU and CUDA. AD4 supports direct and native analytic-grid evaluation on CPU and CUDA. Imported AutoGrid maps use the CPU CLI. | Score components and scoring metadata on stdout. |
 | `minimize` | Locally optimizes the input pose using Vina or Vinardo on CPU direct/grid or CUDA grid with opt00–opt03. AD4 supports CPU direct and experimental CUDA grid with opt00. | `poses.pdbqt`, `poses.sdf` and `manifest.json` in a new run directory. CPU direct AD4 writes `fd-minimize-direct-v1`. Other routes write `fd-minimize-v1`. |
 | `plan` | Validates a design-only docking configuration as a dry run. | Plan on stdout. |
 | `score-pair` | Evaluates one CPU reference pair using manual radii/features, explicit XS types, or explicit AD4 types with `--ad4`. | Pair energy and derivatives on stdout. |
@@ -264,6 +264,27 @@ box penalty. Reported scores use the same score-only convention as
 atom order and graph. The run directory must be new. Each file is published
 atomically and the manifest appears last, with artifact hashes, both scores,
 final pose and work accounting. [Operation details](workstreams/21-native-cuda-operations.md#wave-o23-implementation)
+
+#### CUDA AD4 analytic-grid scoring
+
+```sh
+ferrumdock score-complex --receptor receptor.fdmol --ligand ligand.fdmol \
+  --scoring ad4 --mode grid --backend cuda --device-ordinal 0
+```
+
+This command builds the native typed AD4 grid and evaluates the supplied pose
+with the CUDA FP32 value-only evaluator. Stdout identifies the grid as
+`native-analytic` and records the CUDA ordinal, PTX digest, one energy-only
+evaluation and zero joint or optimizer evaluations. The radial maps use the CPU analytic-grid convention with
+typed affinity, signed-charge electrostatics and absolute-charge desolvation.
+The reported score is intermolecular energy plus the torsional penalty.
+Intramolecular energy and the box penalty are listed separately. The
+intermolecular result is a weighted grid sum.
+
+The analytic grid uses unsmoothed radial terms. For imported AutoGrid maps,
+use `score-complex --ad4-maps PREFIX` on CPU or the validated CUDA Rust library
+constructor. An unavailable CUDA device or driver makes an explicit CUDA
+request fail. [AD4 implementation scope](workstreams/22-native-ad4-cuda.md#implementation-status)
 
 #### Direct AD4 minimization
 

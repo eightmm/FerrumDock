@@ -135,12 +135,12 @@ Use `ferrumdock --help` and command help for the current options. Use
   realized evaluation counts differed. [20-seed replay](benchmarks/results/pocket_start_allocation_2026-12-09/README.md)
   [Pocket allocation audit](https://github.com/eightmm/FerrumDock/pull/141) · [Multi-pocket docking](docs/cli-and-artifacts.md#multi-pocket-dock-on-prepared-inputs) · [Receptor members](crates/fd-cli/src/receptor_sidechains.rs)
 - **Scoring and refinement.** Fixed-pose Vina and Vinardo support direct and
-  grid evaluation on CPU and CUDA. AD4 supports direct scoring on both
-  backends, imported AutoGrid maps via a CPU scoring command and CUDA Rust
-  APIs, and native analytic-grid CUDA minimization with opt00. Experimental
-  single-seed AD4 docking (`dock --scoring ad4`, grid host MC with opt00, CPU or
-  CUDA, CPU FP64 replay) is available; AD4 screening, multi-seed and resident
-  search remain open. After Vina or Vinardo search,
+  grid evaluation on CPU and CUDA. AD4 supports direct and native analytic-grid
+  fixed-pose scoring on both backends and CUDA grid minimization with opt00.
+  Imported AutoGrid maps are available through the CPU CLI and CUDA Rust APIs.
+  Experimental single-seed AD4 docking (`dock --scoring ad4`, grid host MC with
+  opt00, CPU or CUDA, CPU FP64 replay) is available. AD4 screening, multi-seed
+  docking and resident search remain open. After Vina or Vinardo search,
   `--refine-direct rescore|minimize` runs CPU direct refinement.
   [AD4 evidence](docs/workstreams/22-native-ad4-cuda.md)
 - **Native preparation prototype.** `score-complex --native` prepares and

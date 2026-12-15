@@ -602,7 +602,7 @@ fn help_lists_wave2_commands_and_options() {
         "default to 0.0 e; they affect electrostatics",
         "inspected-only",
         "printed to stdout",
-        "AD4 reports\n            intermolecular + torsional entropy only. Direct CUDA supports AD4.\n            Direct AD4 is not available in dock/screen.\n            dock --scoring ad4 runs experimental single-seed AD4 grid docking.\n            AD4 screening is not available.\n",
+        "AD4 reports\n            intermolecular + torsional entropy only. CUDA AD4 supports direct and\n            experimental native analytic grid scoring. --ad4-maps uses CPU only.\n            Direct AD4 is not available in dock/screen.\n            dock --scoring ad4 runs experimental single-seed AD4 grid docking.\n            AD4 screening is not available.\n",
     ] {
         assert!(text.contains(needle), "{needle}");
     }
