@@ -4,7 +4,10 @@ use super::wrap;
 use crate::ensemble::{
     bond_angle_degrees, plausible_receptor_angle, plausible_receptor_bond, residue_label,
 };
-use crate::{Bond, BondOrder, Element, ElementCategory, PreparedMolecule, RecordKind, XsAtomType};
+use crate::{
+    Bond, BondOrder, BondSource, Element, ElementCategory, MoleculeRole, PreparedMolecule,
+    RecordKind, XsAtomType,
+};
 use fd_core::Vec3;
 use fd_scoring::SearchBox;
 use std::collections::{BTreeMap, BTreeSet};
@@ -134,6 +137,19 @@ pub(super) fn joint_metals(mol: &PreparedMolecule) -> Result<Vec<usize>, String>
 /// slicing, bond endpoints and the serial map are public fields, so a
 /// hand-built molecule must be rejected rather than panic.
 pub(super) fn validate_graph(mol: &PreparedMolecule) -> Result<(), String> {
+    if mol.provenance.role != MoleculeRole::Receptor {
+        return Err("joint side-chain refinement requires a receptor".into());
+    }
+    if mol.provenance.bond_source != BondSource::AuthoritativeGraph {
+        return Err("joint side-chain refinement requires an authoritative bond graph".into());
+    }
+    if !mol.branches.is_empty()
+        || mol.active_torsion_count != 0
+        || mol.reported_torsdof.is_some_and(|t| t != 0)
+        || mol.bonds.iter().any(|b| b.rotatable)
+    {
+        return Err("joint side-chain refinement requires a rigid receptor".into());
+    }
     let count = mol.atoms.len();
     if mol.serial_to_index.len() != count {
         return Err("serial map does not cover every prepared atom".into());
@@ -178,7 +194,15 @@ pub(super) fn validate_graph(mol: &PreparedMolecule) -> Result<(), String> {
 /// coordinates), elements, types and bonds, excluding coordinates so rigid
 /// members with the same topology share it.
 pub(super) fn topology_digest(mol: &PreparedMolecule) -> String {
-    let mut text = format!("fd-sidechain-topology-v1\n{}\n", mol.atoms.len());
+    let mut text = format!(
+        "fd-sidechain-topology-v1\n{}\n{:?}|{:?}|{}|{}|{:?}\n",
+        mol.atoms.len(),
+        mol.provenance.role,
+        mol.provenance.bond_source,
+        mol.branches.len(),
+        mol.active_torsion_count,
+        mol.reported_torsdof
+    );
     for atom in &mol.atoms {
         text.push_str(&format!(
             "{}|{}|{:?}|{:?}\n",
@@ -190,8 +214,8 @@ pub(super) fn topology_digest(mol: &PreparedMolecule) -> String {
     }
     for b in &mol.bonds {
         text.push_str(&format!(
-            "{}-{}|{:?}|{}\n",
-            b.atom_a, b.atom_b, b.order, b.aromatic
+            "{}-{}|{:?}|{}|{}\n",
+            b.atom_a, b.atom_b, b.order, b.aromatic, b.rotatable
         ));
     }
     fd_core::sha256::sha256_hex(text.as_bytes())
@@ -237,7 +261,7 @@ pub(super) fn metal_contact(
                 }
             };
             let tolerance = 4. * f64::EPSILON * scale(xyz[i]).max(scale(xyz[m])).max(3.);
-            let distance = (xyz[i] - xyz[m]).norm_sq().sqrt();
+            let distance = (xyz[i] - xyz[m]).norm();
             if distance <= 3. + tolerance {
                 return Some(format!(
                     "metal-proximity atom={} metal={}",
@@ -604,7 +628,6 @@ pub(super) fn declared(
         groups,
         identities,
     } = index(mol);
-    validate_graph(mol)?;
     let metals = joint_metals(mol)?;
     let keys: BTreeSet<Key> = declared
         .iter()
@@ -672,7 +695,6 @@ pub(super) fn verify(
     xyz: &[Vec3],
     residue: &Residue,
 ) -> Result<(), String> {
-    validate_graph(mol)?;
     if xyz.len() != mol.atoms.len() {
         return Err(format!(
             "coordinates have {} atoms but the molecule has {}",

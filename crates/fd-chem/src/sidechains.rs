@@ -739,6 +739,47 @@ mod joint_tests {
         wide.atoms[og].raw.raw_record.replace_range(17..20, "é");
         assert!(single_chi_groups(&wide, &declared).is_err());
 
+        // Only role, graph source or mobility changed on the working fixture.
+        let mut ligand = mol.clone();
+        ligand.provenance.role = crate::MoleculeRole::Ligand;
+        assert!(single_chi_groups(&ligand, &declared)
+            .err()
+            .unwrap()
+            .contains("requires a receptor"));
+        assert!(group.verify(&ligand, &xyz).is_err());
+        let mut unknown = mol.clone();
+        unknown.provenance.bond_source = crate::BondSource::Unknown;
+        assert!(single_chi_groups(&unknown, &declared)
+            .err()
+            .unwrap()
+            .contains("authoritative"));
+        assert!(group.verify(&unknown, &xyz).is_err());
+        let mut rotatable = mol.clone();
+        rotatable.bonds[0].rotatable = true;
+        assert!(single_chi_groups(&rotatable, &declared)
+            .err()
+            .unwrap()
+            .contains("rigid"));
+        assert!(group.verify(&rotatable, &xyz).is_err());
+        let mut torsions = mol.clone();
+        torsions.active_torsion_count = 1;
+        assert!(single_chi_groups(&torsions, &declared).is_err());
+        assert!(group.verify(&torsions, &xyz).is_err());
+        let mut torsdof = mol.clone();
+        torsdof.reported_torsdof = Some(2);
+        assert!(single_chi_groups(&torsdof, &declared).is_err());
+        let mut branched = mol.clone();
+        branched.branches.push(crate::PdbqtBranch {
+            parent_serial: 101,
+            child_serial: 102,
+            parent_atom_index: 0,
+            child_atom_index: 1,
+            parent_branch: None,
+            subtree_atom_indices: vec![1],
+        });
+        assert!(single_chi_groups(&branched, &declared).is_err());
+        assert!(group.verify(&branched, &xyz).is_err());
+
         // Same atom count, different topology: another member cannot reuse the group.
         let mut other = mol.clone();
         other.atoms[og].raw.raw_record.replace_range(12..16, " XX ");
