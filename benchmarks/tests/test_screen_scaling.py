@@ -738,6 +738,35 @@ class Qualification(unittest.TestCase):
                         scaling.audit(root, planned, 1, "hash")
                 scaling.write_json(path, original)
 
+    def test_completed_work_cannot_exceed_requested_or_initialized_capacity(self):
+        planned = scaling.tasks(1)
+        budget = (8, 16, 128)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            emit_screen(root, planned, [0], 0)
+            path = root / "tasks" / planned[0]["task_id"] / "manifest.json"
+            original = scaling.read_json(path)
+            # Real shortfalls and early terminations remain valid.
+            for chains, proposals in ((7, 112), (8, 100), (0, 0), (3, 5)):
+                record = scaling.read_json(path)
+                record["effort"].update(chains_completed=chains, mc_proposals_completed=proposals)
+                scaling.write_json(path, record)
+                scaling.audit(root, planned, 1, "hash", expected_budget=budget)
+            for chains, proposals in ((9, 128), (8, 129), (7, 113), (-1, 0), (True, 8),
+                                      (8.0, 128), (8, "128"), (8, None), (None, 128), (8, -1)):
+                record = scaling.read_json(path)
+                record["effort"].update(chains_completed=chains, mc_proposals_completed=proposals)
+                scaling.write_json(path, record)
+                with self.subTest(chains=chains, proposals=proposals), \
+                        self.assertRaisesRegex(ValueError, "issued budget"):
+                    scaling.audit(root, planned, 1, "hash", expected_budget=budget)
+            record = scaling.read_json(path)
+            record["effort"].update(chains_completed=9, mc_proposals_completed=129)
+            scaling.write_json(path, record)
+            # Legacy callers that pass no budget are unchanged.
+            scaling.audit(root, planned, 1, "hash")
+            scaling.write_json(path, original)
+
     def test_a_boolean_never_stands_in_for_an_expected_one(self):
         planned = scaling.tasks(1)
         budget = (1, 16, 128)
@@ -747,7 +776,8 @@ class Qualification(unittest.TestCase):
             path = root / "tasks" / planned[0]["task_id"] / "manifest.json"
             record = scaling.read_json(path)
             record["configuration"]["exhaustiveness"] = 1
-            record["effort"].update(chains_requested=1, mc_proposals_requested=16)
+            record["effort"].update(chains_requested=1, chains_completed=1, mc_proposals_requested=16,
+                                    mc_proposals_completed=16)
             scaling.write_json(path, record)
             scaling.audit(root, planned, 1, "hash", expected_budget=budget)
             for section, field in (("configuration", "exhaustiveness"), ("effort", "chains_requested")):
