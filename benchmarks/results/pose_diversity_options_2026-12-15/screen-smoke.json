@@ -1,0 +1,104 @@
+{
+  "job_id": 4223,
+  "source_revision": "ebe10b0ee9ed23bebdab8bbe1dddd63bd050fbf0",
+  "seed": 42,
+  "exhaustiveness": 8,
+  "mc_steps_per_chain": 16,
+  "local_evals": 128,
+  "requested_modes": 16,
+  "backend": "cpu",
+  "fixtures": {
+    "3ptb": {
+      "default": {
+        "pose_count": 16,
+        "pose_selection": null,
+        "effort_excluding_pose_count_and_selection": {
+          "chains_requested": 8,
+          "chains_completed": 8,
+          "mc_proposals_requested": 128,
+          "mc_proposals_completed": 128,
+          "total_evaluations": 15060,
+          "energy_only_evaluations": 0,
+          "total_local_solves": 136,
+          "converged_local_solves": 0,
+          "truncated_local_solves": 136,
+          "failed_local_solves": 0,
+          "feasible_candidates_observed": 121,
+          "num_modes_requested": 16
+        },
+        "manifest_sha256": "c26c235bb5ea716239bb42c33031e33a3b23744be02979ccc5a151d477b7cd65",
+        "score_table_sha256": "bf241437bc77db341b869336e40b25debe9ac1f702aff07f5595f83320c9edf8"
+      },
+      "custom": {
+        "pose_count": 1,
+        "pose_selection": {
+          "rmsd_cutoff_angstrom": 3,
+          "energy_window_kcal_mol": 0,
+          "energy_basis": "search_objective"
+        },
+        "effort_excluding_pose_count_and_selection": {
+          "chains_requested": 8,
+          "chains_completed": 8,
+          "mc_proposals_requested": 128,
+          "mc_proposals_completed": 128,
+          "total_evaluations": 15060,
+          "energy_only_evaluations": 0,
+          "total_local_solves": 136,
+          "converged_local_solves": 0,
+          "truncated_local_solves": 136,
+          "failed_local_solves": 0,
+          "feasible_candidates_observed": 121,
+          "num_modes_requested": 16
+        },
+        "manifest_sha256": "28e8ef93cdbe2b29807b6105f02bf6c5200e2882a12ac5e9235fb73eb63b3eca",
+        "score_table_sha256": "6fc25653bedb0f9b77ff2c6458b3af351f32c6dfbef9d8ba94d5ad8a44105787"
+      }
+    },
+    "10gs": {
+      "default": {
+        "pose_count": 16,
+        "pose_selection": null,
+        "effort_excluding_pose_count_and_selection": {
+          "chains_requested": 8,
+          "chains_completed": 8,
+          "mc_proposals_requested": 128,
+          "mc_proposals_completed": 128,
+          "total_evaluations": 13713,
+          "energy_only_evaluations": 0,
+          "total_local_solves": 136,
+          "converged_local_solves": 0,
+          "truncated_local_solves": 136,
+          "failed_local_solves": 0,
+          "feasible_candidates_observed": 129,
+          "num_modes_requested": 16
+        },
+        "manifest_sha256": "a0af98ae7311ca164f45f5bb0d5f337301ae4d8d743d77d7c86ce31be0bd0c12",
+        "score_table_sha256": "f16166de59b4e99dc4189fcead148b901c165a2f1c23127f025257512a68101b"
+      },
+      "custom": {
+        "pose_count": 1,
+        "pose_selection": {
+          "rmsd_cutoff_angstrom": 3,
+          "energy_window_kcal_mol": 0,
+          "energy_basis": "search_objective"
+        },
+        "effort_excluding_pose_count_and_selection": {
+          "chains_requested": 8,
+          "chains_completed": 8,
+          "mc_proposals_requested": 128,
+          "mc_proposals_completed": 128,
+          "total_evaluations": 13713,
+          "energy_only_evaluations": 0,
+          "total_local_solves": 136,
+          "converged_local_solves": 0,
+          "truncated_local_solves": 136,
+          "failed_local_solves": 0,
+          "feasible_candidates_observed": 129,
+          "num_modes_requested": 16
+        },
+        "manifest_sha256": "9f36fa1feee34156c2ef0bac0e889af34c8d265491f2d38183855722a543369a",
+        "score_table_sha256": "0de77efda2c18832eea810d673aa515e5252067c256b8d85b73ec6581822d03e"
+      }
+    }
+  }
+}

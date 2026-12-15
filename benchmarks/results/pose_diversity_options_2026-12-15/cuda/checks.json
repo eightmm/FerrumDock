@@ -1,0 +1,53 @@
+{
+  "checks": {
+    "10gs-e32": {
+      "all_completed": true,
+      "changed_selected_poses": {
+        "cutoff1": false,
+        "cutoff3": true,
+        "window1": true,
+        "window3": false,
+        "window6": false
+      },
+      "default_byte_identical_artifacts": true,
+      "different_scientific_manifest_sections_for_default": [],
+      "fixed_search_effort": {
+        "baseline": true,
+        "cutoff1": true,
+        "cutoff3": true,
+        "default": true,
+        "window1": true,
+        "window3": true,
+        "window6": true
+      },
+      "matched_build_parameters": true
+    },
+    "3ptb-e32": {
+      "all_completed": true,
+      "changed_selected_poses": {
+        "cutoff1": false,
+        "cutoff3": true,
+        "window1": true,
+        "window3": false,
+        "window6": false
+      },
+      "default_byte_identical_artifacts": true,
+      "different_scientific_manifest_sections_for_default": [],
+      "fixed_search_effort": {
+        "baseline": true,
+        "cutoff1": true,
+        "cutoff3": true,
+        "default": true,
+        "window1": true,
+        "window3": true,
+        "window6": true
+      },
+      "matched_build_parameters": true
+    },
+    "visible_effects": {
+      "cutoff": true,
+      "window": true
+    }
+  },
+  "passed": true
+}

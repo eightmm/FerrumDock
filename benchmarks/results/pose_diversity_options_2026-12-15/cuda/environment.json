@@ -1,0 +1,70 @@
+{
+  "backend": "cuda",
+  "baseline_revision": "761f06c6ef203da81cf04cc45f2d68e98c883fbd",
+  "binary_sha256": {
+    "baseline": "6c4c701d0146e60e837290acb8f06ca1f13fcfb6a1d11dba4f55eb34b1b30871",
+    "candidate": "aa19d8f7fad6e785344c680d6a173bfa6a6584b1899fe05f41302e7b24121397"
+  },
+  "cpu_affinity": [
+    15
+  ],
+  "cpu_models": [
+    "Intel(R) Core(TM) Ultra 7 265KF"
+  ],
+  "cuda_visible_devices": "0",
+  "fixtures": {
+    "10gs": {
+      "box.json": {
+        "bytes": 181,
+        "sha256": "6d7e42f79f9aa01edb3f7a3551d01fbfc1c096d8220fb1b9a2fbf0af302f798d"
+      },
+      "ligand.fdmol": {
+        "bytes": 2677,
+        "sha256": "c52bb81610e77dee16866a48902097a27f3f764041d0b2fbd99c98be35007068"
+      },
+      "ligand.pdbqt": {
+        "bytes": 4058,
+        "sha256": "6028cf676a7fe37e14cee8af5df0cec2e37e8c6aa78ce9de2da9803077107ff2"
+      },
+      "receptor.fdmol": {
+        "bytes": 234345,
+        "sha256": "5b7e9d3de1bb2dda3e56cbee46cedd5aed2186131665f2e0fb11aed7217a6cf4"
+      },
+      "receptor.pdbqt": {
+        "bytes": 317760,
+        "sha256": "86d6c3be226b77154e558e65a680bbd5add89a0baae9ae33d8cb24d38ef0a697"
+      }
+    },
+    "3ptb": {
+      "box.json": {
+        "bytes": 180,
+        "sha256": "651902b6cfa523b112b740b491f8c9e4f5aa81a56c57e595e45daa2ab49cc0fb"
+      },
+      "ligand.fdmol": {
+        "bytes": 1233,
+        "sha256": "31f336a8d3458bc766e9d9b3e1a75fcbbe079f101c6022dd471ba308d1c53d86"
+      },
+      "ligand.pdbqt": {
+        "bytes": 1136,
+        "sha256": "f267a051be815192071562817bb3e49659f96d3fed12a1be05e0b7601b7a91de"
+      },
+      "receptor.fdmol": {
+        "bytes": 118276,
+        "sha256": "77a9a716ac5dec41c9d2bb6ba29c422c6188b33d282b1c3ee7afcf2cdb249a6b"
+      },
+      "receptor.pdbqt": {
+        "bytes": 160800,
+        "sha256": "b9d4a18532748c5bf061fb6d01a33a10ece8416636f31a9df0b669d246f1b297"
+      }
+    }
+  },
+  "local_evals": 128,
+  "max_attempt_seconds": 25,
+  "mc_steps": 16,
+  "node": "server3",
+  "num_modes": 16,
+  "protocol_sha256": "80b98ef49a532feb6e71a24e314e82ad2d98fc50a1cfc095f03ee7c37b657d51",
+  "python": "3.14.4",
+  "seed": 42,
+  "slurm_job_id": "4221"
+}

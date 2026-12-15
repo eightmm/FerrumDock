@@ -1,10 +1,10 @@
 # Final pose-selection options, 2026-12-15
 
 The fixture panel varied the final RMSD cutoff or the energy window at a
-fixed search budget. The CPU and CUDA protocol uses Vina, seed 42, opt00, 16 MC steps
+fixed search budget. CPU and CUDA used Vina, seed 42, opt00, 16 MC steps
 per chain, a 128-evaluation cap per solve, a 0.375 Å grid, direct heavy-atom
 RMSD and up to 16 poses. Each invocation used one pinned logical CPU.
-The CUDA arm uses resident MC on one RTX 5070 Ti.
+The CUDA runs used resident MC on one RTX 5070 Ti.
 
 The window is relative to the best candidate's grid search objective. The
 RMSD cutoff is the minimum separation between selected representatives.
@@ -43,10 +43,40 @@ The number of fixture/budget pairs with different selected poses was 6 for cutof
 [Runs and artifact hashes](cpu/runs.jsonl) ·
 [Parity checks](cpu/checks.json) · [Environment](cpu/environment.json)
 
-### CUDA resident MC
+### CUDA
 
-Server3 job 4221 is queued for physical RTX 5070 Ti validation.
-The GPU default-byte comparison and measured pose counts are pending.
+| Fixture / chains | Default | Cutoff 1 Å | Cutoff 3 Å | Window 1 | Window 3 | Window 6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10GS / 32 | 16 / 1.793 | 16 / 1.793 | 16 / 2.193 | 5 / 0.973 | 16 / 1.793 | 16 / 1.793 |
+| 3PTB / 32 | 16 / 2.885 | 16 / 2.885 | 16 / 3.462 | 1 / 0.000 | 16 / 2.885 | 16 / 2.885 |
+
+Slurm 4221 completed all 14 planned attempts.
+All 2 same-backend baseline/default pairs wrote identical PDBQT,
+SDF, and score-table bytes and matched their scientific manifests. The
+manifest comparison excludes elapsed timings and build provenance.
+All explicit comparisons matched baseline search effort for their
+fixture and chain count.
+
+The number of fixture/budget pairs with different selected poses was 0 for cutoff1, 2 for cutoff3, 2 for window1, 0 for window3, 0 for window6.
+
+[Runs and artifact hashes](cuda/runs.jsonl) ·
+[Parity checks](cuda/checks.json) · [Environment](cuda/environment.json)
+
+## Fresh screening and pooled docking
+
+In Slurm 4223, a fresh CPU screen of 3PTB and 10GS forwarded the cutoff
+and window into both task manifests. Applying 3 Å and a zero grid
+objective window changed 16 retained poses to one for each task while
+matching realized search effort.
+
+In Slurm 4225, both 3PTB seeds completed in each arm. The same controls
+reduced the pooled list from eight poses to one with identical search
+effort for each seed. The separate multi-pocket run recorded the 3 Å
+cutoff, returned five poses in both arms, and matched the search and
+direct ranking work ledger. A pocket energy window returned usage
+exit 2 before creating its output directory.
+
+[Fresh screen receipt](screen-smoke.json) · [Pooled docking receipt](pools-smoke.json)
 
 ## Reproduction
 
