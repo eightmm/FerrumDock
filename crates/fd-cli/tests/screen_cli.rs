@@ -5,8 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use arrow_array::{Array, Float64Array, ListArray, StringArray, UInt64Array};
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use arrow_array::{Array, Float64Array, ListArray, RecordBatch, UInt64Array};
 
 #[path = "../../test-support/scratch.rs"]
 mod scratch;
@@ -14,6 +13,10 @@ use scratch::Scratch;
 
 mod support;
 use support::{assert_success, run as bin};
+
+#[path = "support/canonical.rs"]
+mod canonical;
+use canonical::{required_strings as canonical_ids, validated_poses};
 
 fn complex_file(id: &str, name: &str) -> String {
     format!(
@@ -2544,87 +2547,25 @@ const CANONICAL_FAST: [&str; 12] = [
     "1",
 ];
 
-fn canonical_batches(dataset: &Path, table: &str) -> Vec<arrow_array::RecordBatch> {
-    let file = fs::File::open(dataset.join(format!("chunks/000000/{table}.parquet"))).unwrap();
-    ParquetRecordBatchReaderBuilder::try_new(file)
-        .unwrap()
-        .build()
-        .unwrap()
-        .map(Result::unwrap)
+fn canonical_counts(batches: &[RecordBatch], column: &str) -> Vec<Option<u64>> {
+    batches
+        .iter()
+        .flat_map(|batch| canonical::column::<UInt64Array>(batch, column).iter())
         .collect()
 }
 
-fn canonical_strings(dataset: &Path, table: &str, column: &str) -> Vec<Option<String>> {
-    canonical_batches(dataset, table)
+fn canonical_coordinates(batches: &[RecordBatch]) -> Vec<Vec<f64>> {
+    batches
         .iter()
         .flat_map(|batch| {
-            let values = batch
-                .column_by_name(column)
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            (0..values.len())
-                .map(|i| (!values.is_null(i)).then(|| values.value(i).to_owned()))
-                .collect::<Vec<_>>()
+            let list = canonical::column::<ListArray>(batch, "coordinates_xyz");
+            (0..list.len()).map(move |i| list.value(i))
+        })
+        .map(|values| {
+            let values = values.as_any().downcast_ref::<Float64Array>().unwrap();
+            values.values().to_vec()
         })
         .collect()
-}
-
-fn canonical_ids(dataset: &Path, table: &str, column: &str) -> Vec<String> {
-    canonical_strings(dataset, table, column)
-        .into_iter()
-        .map(Option::unwrap)
-        .collect()
-}
-
-fn canonical_counts(dataset: &Path, table: &str, column: &str) -> Vec<Option<u64>> {
-    canonical_batches(dataset, table)
-        .iter()
-        .flat_map(|batch| {
-            let values = batch
-                .column_by_name(column)
-                .unwrap()
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .unwrap();
-            (0..values.len())
-                .map(|i| (!values.is_null(i)).then(|| values.value(i)))
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-fn canonical_coordinates(dataset: &Path) -> Vec<Vec<f64>> {
-    canonical_batches(dataset, "poses")
-        .iter()
-        .flat_map(|batch| {
-            let list = batch
-                .column_by_name("coordinates_xyz")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<ListArray>()
-                .unwrap();
-            (0..list.len())
-                .map(|i| {
-                    let values = list.value(i);
-                    let values = values.as_any().downcast_ref::<Float64Array>().unwrap();
-                    values.values().to_vec()
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-fn validated_poses(dataset: &Path) -> usize {
-    let out = bin(&["validate-results", dataset.to_str().unwrap()]);
-    assert_success(&out);
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .strip_prefix("validated_poses = ")
-        .unwrap()
-        .parse()
-        .unwrap()
 }
 
 fn canonical_screen(manifest: &str, dir: &Path, name: &str, extra: &[&str]) -> (Output, PathBuf) {
@@ -2692,50 +2633,52 @@ fn canonical_screen_publishes_one_terminal_row_per_task_in_manifest_order() {
         .unwrap()
         .contains("\"schema\":\"fd-result-v1\""));
 
-    let ids = canonical_ids(&a, "tasks", "task_id");
+    let tables = |dataset: &Path| {
+        ["tasks", "molecules", "conformers", "poses"]
+            .map(|table| canonical::batches(dataset, table))
+    };
+    let [tasks, molecules, conformers, poses] = tables(&a);
+    let ids = canonical_ids(&tasks, "task_id");
     assert_eq!(ids, ["good-1", "tiny", "missing", "good-2"]);
     assert_eq!(
-        canonical_ids(&a, "tasks", "status"),
+        canonical_ids(&tasks, "status"),
         ["completed", "no_valid_pose", "rejected", "completed"]
     );
     assert_eq!(
-        canonical_counts(&a, "tasks", "logical_ordinal"),
+        canonical_counts(&tasks, "logical_ordinal"),
         [Some(0), Some(1), Some(2), Some(3)]
     );
     assert_eq!(
-        canonical_counts(&a, "tasks", "retained_count"),
+        canonical_counts(&tasks, "retained_count"),
         [Some(2), Some(0), Some(0), Some(2)]
     );
     // Known effort stays known; a preparation rejection never ran anything.
-    let work = canonical_counts(&a, "tasks", "work_evaluations");
+    let work = canonical_counts(&tasks, "work_evaluations");
     assert!(work[0].unwrap() > 0 && work[1].unwrap() > 0);
     assert_eq!(work[2], Some(0));
     // No observed execution is invented for the unresolved input.
-    let execution = canonical_strings(&a, "tasks", "execution_identity_id");
+    let execution = canonical::strings(&tasks, "execution_identity_id");
     assert!(execution[0].is_some() && execution[1].is_some() && execution[3].is_some());
     assert!(execution[2].is_none());
-    let codes = canonical_strings(&a, "tasks", "error_code");
+    let codes = canonical::strings(&tasks, "error_code");
     assert_eq!(codes[2].as_deref(), Some("preparation_failed"));
     assert!(codes[0].is_none() && codes[3].is_none());
-    let operations = canonical_ids(&a, "tasks", "operation");
+    let operations = canonical_ids(&tasks, "operation");
     assert!(operations.iter().all(|o| o == "screen"));
 
     // Duplicate inputs publish one molecule and one conformer per prepared
     // receptor and ligand, shared by both completed tasks.
-    assert_eq!(canonical_ids(&a, "molecules", "molecule_id").len(), 2);
-    assert_eq!(canonical_ids(&a, "conformers", "conformer_id").len(), 2);
-    assert_eq!(
-        canonical_ids(&a, "molecules", "role"),
-        ["receptor", "ligand"]
-    );
+    assert_eq!(canonical_ids(&molecules, "molecule_id").len(), 2);
+    assert_eq!(canonical_ids(&conformers, "conformer_id").len(), 2);
+    assert_eq!(canonical_ids(&molecules, "role"), ["receptor", "ligand"]);
     // Ranks are per task and the seed enters the request identity.
     assert_eq!(
-        canonical_counts(&a, "poses", "rank"),
+        canonical_counts(&poses, "rank"),
         [Some(1), Some(2), Some(1), Some(2)]
     );
-    let task_of_pose = canonical_ids(&a, "poses", "task_id");
+    let task_of_pose = canonical_ids(&poses, "task_id");
     assert_eq!(task_of_pose, ["good-1", "good-1", "good-2", "good-2"]);
-    let digests = canonical_ids(&a, "tasks", "request_digest");
+    let digests = canonical_ids(&tasks, "request_digest");
     assert_eq!(
         digests
             .iter()
@@ -2746,7 +2689,7 @@ fn canonical_screen_publishes_one_terminal_row_per_task_in_manifest_order() {
 
     // Exact post-finalization coordinates: the rank-1 pose equals the legacy
     // pose file of the same task to its printed precision.
-    let coordinates = canonical_coordinates(&a);
+    let coordinates = canonical_coordinates(&poses);
     let legacy = fs::read_to_string(dir.0.join("a-out/tasks/good-1/poses.pdbqt")).unwrap();
     let model: Vec<_> = legacy
         .split("ENDMDL")
@@ -2776,20 +2719,21 @@ fn canonical_screen_publishes_one_terminal_row_per_task_in_manifest_order() {
     assert_eq!(canonical, model);
 
     // The same manifest and options publish the same logical content.
-    for (table, column) in [
-        ("tasks", "task_id"),
-        ("tasks", "request_digest"),
-        ("tasks", "execution_identity_id"),
-        ("molecules", "molecule_id"),
-        ("conformers", "conformer_id"),
+    let [b_tasks, b_molecules, b_conformers, b_poses] = tables(&b);
+    for (table, ours, theirs, column) in [
+        ("tasks", &tasks, &b_tasks, "task_id"),
+        ("tasks", &tasks, &b_tasks, "request_digest"),
+        ("tasks", &tasks, &b_tasks, "execution_identity_id"),
+        ("molecules", &molecules, &b_molecules, "molecule_id"),
+        ("conformers", &conformers, &b_conformers, "conformer_id"),
     ] {
         assert_eq!(
-            canonical_strings(&a, table, column),
-            canonical_strings(&b, table, column),
+            canonical::strings(ours, column),
+            canonical::strings(theirs, column),
             "{table}.{column}"
         );
     }
-    assert_eq!(canonical_coordinates(&a), canonical_coordinates(&b));
+    assert_eq!(coordinates, canonical_coordinates(&b_poses));
 }
 
 #[test]
@@ -2814,8 +2758,10 @@ fn canonical_screen_unresolved_request_digest_is_a_separate_deterministic_domain
     let (run, a) = canonical_screen(&manifest, &dir.0, "a", &[]);
     assert_eq!(run.status.code(), Some(1));
     let (_, b) = canonical_screen(&manifest, &dir.0, "b", &[]);
-    let first = canonical_ids(&a, "tasks", "request_digest");
-    assert_eq!(first, canonical_ids(&b, "tasks", "request_digest"));
+    let digests =
+        |dataset: &Path| canonical_ids(&canonical::batches(dataset, "tasks"), "request_digest");
+    let first = digests(&a);
+    assert_eq!(first, digests(&b));
     // Distinct labels never collide, and neither equals a resolved request.
     assert_eq!(
         first
@@ -2846,8 +2792,9 @@ fn canonical_screen_all_failed_batch_still_publishes_terminal_rows() {
     let (run, dataset) = canonical_screen(&manifest, &dir.0, "ds", &[]);
     assert_eq!(run.status.code(), Some(1));
     assert_eq!(validated_poses(&dataset), 0);
-    assert_eq!(canonical_ids(&dataset, "tasks", "status"), ["rejected"]);
-    assert!(canonical_ids(&dataset, "molecules", "molecule_id").is_empty());
+    let status = canonical_ids(&canonical::batches(&dataset, "tasks"), "status");
+    assert_eq!(status, ["rejected"]);
+    assert!(canonical_ids(&canonical::batches(&dataset, "molecules"), "molecule_id").is_empty());
 }
 
 #[test]
@@ -3093,34 +3040,15 @@ fn canonical_screen_retains_distinct_checksum_free_conformers_and_enforces_input
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(validated_poses(&dataset), 4);
+    let table = |name| canonical::batches(&dataset, name);
     assert_eq!(
-        canonical_ids(&dataset, "molecules", "role"),
+        canonical_ids(&table("molecules"), "role"),
         ["receptor", "ligand"]
     );
-    let conformer_ids = canonical_ids(&dataset, "conformers", "conformer_id");
+    let conformers = table("conformers");
+    let conformer_ids = canonical_ids(&conformers, "conformer_id");
     assert_eq!(conformer_ids.len(), 3);
-    let conformer_coords: Vec<Vec<f64>> = canonical_batches(&dataset, "conformers")
-        .iter()
-        .flat_map(|batch| {
-            let list = batch
-                .column_by_name("coordinates_xyz")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<ListArray>()
-                .unwrap();
-            (0..list.len())
-                .map(|i| {
-                    let values = list.value(i);
-                    values
-                        .as_any()
-                        .downcast_ref::<Float64Array>()
-                        .unwrap()
-                        .values()
-                        .to_vec()
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let conformer_coords = canonical_coordinates(&conformers);
     assert_ne!(conformer_coords[1], conformer_coords[2]);
     for (a_xyz, b_xyz) in conformer_coords[1]
         .as_chunks::<3>()
@@ -3132,7 +3060,7 @@ fn canonical_screen_retains_distinct_checksum_free_conformers_and_enforces_input
         assert!((b_xyz[1] - a_xyz[1]).abs() < 1e-6);
         assert!((b_xyz[2] - a_xyz[2]).abs() < 1e-6);
     }
-    let pose_conformers = canonical_ids(&dataset, "poses", "ligand_conformer_id");
+    let pose_conformers = canonical_ids(&table("poses"), "ligand_conformer_id");
     assert_eq!(
         pose_conformers,
         [
@@ -3142,7 +3070,7 @@ fn canonical_screen_retains_distinct_checksum_free_conformers_and_enforces_input
             conformer_ids[2].clone(),
         ]
     );
-    let request_digests = canonical_ids(&dataset, "tasks", "request_digest");
+    let request_digests = canonical_ids(&table("tasks"), "request_digest");
     assert_eq!(request_digests.len(), 2);
     assert_ne!(
         request_digests[0], request_digests[1],
@@ -3196,11 +3124,12 @@ fn canonical_screen_failed_task_request_binds_box_values_never_paths() {
         let manifest = write_manifest(&dir.0, &[entry]);
         let (run, dataset) = canonical_screen(&manifest, &dir.0, name, &[]);
         assert_eq!(run.status.code(), Some(1));
-        let digest = canonical_ids(&dataset, "tasks", "request_digest")[0].clone();
+        let tasks = canonical::batches(&dataset, "tasks");
+        let digest = canonical_ids(&tasks, "request_digest")[0].clone();
         let raw = fs::read(dataset.join("chunks/000000/tasks.parquet")).unwrap();
         let text = String::from_utf8_lossy(&raw).into_owned();
         assert!(!text.contains("absent-receptor") && !text.contains(dir.0.to_str().unwrap()));
-        let messages = canonical_strings(&dataset, "tasks", "error_message");
+        let messages = canonical::strings(&tasks, "error_message");
         assert_eq!(
             messages[0].as_deref(),
             Some("an input could not be prepared")
@@ -3223,7 +3152,7 @@ fn canonical_screen_failed_task_request_binds_box_values_never_paths() {
 fn canonical_projection(dataset: &Path) -> Vec<String> {
     let mut rows = Vec::new();
     for table in ["molecules", "conformers", "tasks", "poses"] {
-        for batch in canonical_batches(dataset, table) {
+        for batch in canonical::batches(dataset, table) {
             for row in 0..batch.num_rows() {
                 let cells: Vec<_> = batch
                     .schema()
@@ -3318,15 +3247,16 @@ fn canonical_resume_screen_matches_the_fresh_dataset_and_seals_each_task_once() 
         canonical_projection(&dataset),
         canonical_projection(&fresh_dataset)
     );
+    let tasks = canonical::batches(&dataset, "tasks");
     assert_eq!(
-        canonical_ids(&dataset, "tasks", "task_id"),
+        canonical_ids(&tasks, "task_id"),
         ["good-1", "tiny", "missing", "good-2"]
     );
     assert_eq!(
-        canonical_ids(&dataset, "tasks", "status"),
+        canonical_ids(&tasks, "status"),
         ["completed", "no_valid_pose", "rejected", "completed"]
     );
-    let work = canonical_counts(&dataset, "tasks", "work_evaluations");
+    let work = canonical_counts(&tasks, "work_evaluations");
     assert!(work[0].is_some_and(|spent| spent > 0), "{work:?}");
 
     // The journal binds the canonical schema and seals exactly one single-task
@@ -3351,7 +3281,8 @@ fn canonical_resume_screen_matches_the_fresh_dataset_and_seals_each_task_once() 
     completed.extend(sealed);
     completed.sort();
     assert_eq!(tree(&out.join("tasks/good-1")), completed);
-    let first_pose_ids = canonical_ids(&dataset, "poses", "pose_id");
+    let pose_ids = || canonical_ids(&canonical::batches(&dataset, "poses"), "pose_id");
+    let first_pose_ids = pose_ids();
 
     // A finished journal verifies and neither rewrites nor republishes anything.
     let before = (
@@ -3363,7 +3294,7 @@ fn canonical_resume_screen_matches_the_fresh_dataset_and_seals_each_task_once() 
     assert!(String::from_utf8_lossy(&again.stdout).contains("Verified finalized"));
     assert_eq!(fs::read(out.join("journal.jsonl")).unwrap(), before.0);
     assert_eq!(fs::read(dataset.join("manifest.json")).unwrap(), before.1);
-    assert_eq!(canonical_ids(&dataset, "poses", "pose_id"), first_pose_ids);
+    assert_eq!(pose_ids(), first_pose_ids);
 }
 
 #[cfg(target_os = "linux")]

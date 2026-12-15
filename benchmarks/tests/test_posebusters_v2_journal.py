@@ -24,6 +24,9 @@ class Crash(BaseException):
     """Simulated process death: nothing after it may run or be recorded."""
 
 
+DELETE = object()  # row_change value that removes the field
+
+
 # One pose frame shaped exactly as RUN._evaluate_pb_df writes it.
 PB_POSE = {"pb_valid": True, "pb_rmsd_le_2": True, "pb_checks": {"sanity": True},
            "pb_failed_checks": [], "pb_missing_checks": []}
@@ -127,19 +130,38 @@ class JournalTestCase(unittest.TestCase):
         """Run with a journal and die at a precise point; return nothing."""
         original = RJ.RunJournal.append_start
 
-        def die_before_attempt(journal, key):
-            if key == (target, seed):
-                raise Crash
-            return original(journal, key)
-
         def die_after_start(journal, key):
             original(journal, key)
             if key == (target, seed):
                 raise Crash
 
-        patch = die_before_attempt if where == "start" else die_after_start
+        patch = self.die_before_start((target, seed)) if where == "start" else die_after_start
         with mock.patch.object(RJ.RunJournal, "append_start", patch), self.assertRaises(Crash):
             self.run_bench(self.args(out, journal=True))
+
+    @staticmethod
+    def die_before_start(key):
+        """Patch for RunJournal.append_start that dies instead of journaling the attempt `key`."""
+        original = RJ.RunJournal.append_start
+
+        def die(journal, k):
+            if k == key:
+                raise Crash
+            return original(journal, k)
+
+        return die
+
+    def crash_after_row(self, key, run, args):
+        """Die right after the row for the exact (target id, seed) tuple `key` is durably journaled."""
+        original = RJ.RunJournal.append_row
+
+        def die(journal, k, row):
+            original(journal, k, row)
+            if k == key:
+                raise Crash
+
+        with mock.patch.object(RJ.RunJournal, "append_row", die), self.assertRaises(Crash):
+            run(args)
 
     def interrupted(self, out="i"):
         self.crash_at(out, "0003_BBB", 2)
@@ -697,14 +719,15 @@ class TestJournalRecoveryContinuity(JournalTestCase):
             self.run_pb(self.pb_args(out, journal=True))
 
     def crash_before_start(self, out, key):
-        original = RJ.RunJournal.append_start
+        self.crash_journaled(out, "append_start", self.die_before_start(key))
 
-        def die(journal, k):
-            if k == key:
-                raise Crash
-            return original(journal, k)
+    def die_in_restart_spawn(self, index):
+        if index == 2:
+            raise Crash
 
-        self.crash_journaled(out, "append_start", die)
+    @staticmethod
+    def die_in_restart_frame(journal):
+        raise Crash
 
     def test_recovery_continuity_exhausted_allowance_refuses_before_further_dispatch(self):
         # Transport faults at 0002/1 (restarted before 0002/2) and 0002/3 spend the allowance:
@@ -729,24 +752,17 @@ class TestJournalRecoveryContinuity(JournalTestCase):
         self.assertEqual(self.summary("plain")["posebusters_helper_restarts"], 1)
         self.assertEqual(self.records("plain")[3]["failure_reason"], RJ.HELPER_TRANSPORT_FAULT)
 
-        def die_in_restart_spawn(index):
-            if index == 2:
-                raise Crash
-
-        def die_in_restart_frame(journal):
-            raise Crash
-
         for name in ("spawn", "frame"):  # death before the restart frame is durable
             with self.subTest(crash=name):
                 out = "u" + name
                 self.docked, self.spawned = [], []
                 if name == "spawn":
-                    self.on_spawn = die_in_restart_spawn
+                    self.on_spawn = self.die_in_restart_spawn
                     with self.assertRaises(Crash):
                         self.run_pb(self.pb_args(out, journal=True))
                     self.on_spawn = None
                 else:
-                    self.crash_journaled(out, "append_restart", die_in_restart_frame)
+                    self.crash_journaled(out, "append_restart", self.die_in_restart_frame)
                 first = list(self.docked)
                 self.assertEqual(first, [("0002_AAA", 1)])
                 self.assertEqual(self.restart_frames(out), 0)
@@ -837,15 +853,12 @@ class TestJournalRecoveryContinuity(JournalTestCase):
             self.assertEqual(self.records("plain")[3]["failure_reason"], RJ.HELPER_TRANSPORT_FAULT)
             self.assertEqual(self.summary("plain")["posebusters_helper_restarts"], 1)
 
-            def die_in_restart_frame(journal):
-                raise Crash
-
             for out, restarts_before, resumed_spawns in (("n_uncounted", 0, [self.PB, self.PB]),
                                                          ("n_counted", 1, [self.PB])):
                 with self.subTest(out=out):
                     self.docked, self.spawned = [], []
                     if restarts_before == 0:
-                        self.crash_journaled(out, "append_restart", die_in_restart_frame)
+                        self.crash_journaled(out, "append_restart", self.die_in_restart_frame)
                     else:
                         self.crash_before_start(out, ("0002_AAA", 2))
                     first = list(self.docked)
@@ -1103,15 +1116,11 @@ class TestJournalRecoveryContinuity(JournalTestCase):
         self.transport = {("0002_AAA", 1)}
         expected_calls = self.pb_baseline()
 
-        def die_in_restart_spawn(index):
-            if index == 2:
-                raise Crash
-
         for name, version in (("changed", "2"), ("missing", None)):
             with self.subTest(replacement=name):
                 out = "r" + name
                 self.docked, self.spawned, self.closed, self.versions = [], [], [], {}
-                self.on_spawn = die_in_restart_spawn
+                self.on_spawn = self.die_in_restart_spawn
                 with self.assertRaises(Crash):
                     self.run_pb(self.pb_args(out, journal=True))
                 self.on_spawn = None
@@ -1191,6 +1200,10 @@ class FakePoseBusters:
 class TestJournalReplayIntegrity(JournalTestCase):
     """Persisted rows and frames are checked against their writers before resume mutates anything."""
 
+    def setUp(self):
+        super().setUp()
+        self.zoo_spawned = []  # synthetic helper spawns, per test
+
     def refuse(self, out, reason, args=None, run=None):
         """Two reopen attempts give the same typed refusal: no work, truncation or file change."""
         path = self.journal_path(out)
@@ -1218,17 +1231,6 @@ class TestJournalReplayIntegrity(JournalTestCase):
         for name in ("summary.json", "runs.jsonl.xz"):
             (Path(self.tmp) / out / name).unlink(missing_ok=True)
         self.journal_path(out).write_bytes(journal)
-
-    def crash_after_row(self, out, key, run, args):
-        original = RJ.RunJournal.append_row
-
-        def die(journal, k, row):
-            original(journal, k, row)
-            if k == key:
-                raise Crash
-
-        with mock.patch.object(RJ.RunJournal, "append_row", die), self.assertRaises(Crash):
-            run(args)
 
     @staticmethod
     def frame_bytes(frame):
@@ -1348,7 +1350,6 @@ class TestJournalReplayIntegrity(JournalTestCase):
         rows = {tuple(f["key"]): f["row"] for f in RJ._scan(original)[0] if f["kind"] == "row"}
         self.assertEqual([rows[("0002_AAA", s)]["status"] for s in SEEDS], ["completed", "dock_failed", "completed"])
         hashes = rows[("0002_AAA", 1)]["input_sha256"]
-        delete = object()
         done, failed, prep = ("0002_AAA", 1), ("0002_AAA", 2), ("0001_PRP", 1)
         cases = (
             ("wall_seconds bool", done, {"wall_seconds": True}),
@@ -1366,7 +1367,7 @@ class TestJournalReplayIntegrity(JournalTestCase):
             ("top9_joint int", done, {"top9_joint": 1}),
             ("pb frame on a skip_pb run", done, {"pb_pose_checks": [PB_POSE], "top1_pb_valid": True,
                                                  "top1_pb_failed_checks": [], "top9_joint": True}),
-            ("missing measured field", done, {"top1_pb_valid": delete}),
+            ("missing measured field", done, {"top1_pb_valid": DELETE}),
             ("symmetry_method differs from symmetry_status", done, {"symmetry_method": "other"}),
             ("search_seconds bool", done, {"search_seconds": True}),
             ("total_evaluations float", done, {"total_evaluations": 1234.0}),
@@ -1381,8 +1382,8 @@ class TestJournalReplayIntegrity(JournalTestCase):
             ("unknown engine_receipt", failed, {"engine_receipt": "bogus"}),
             ("receipt metric without a receipt", failed, {"search_seconds": 1.0}),
             ("dock_failed with the timeout reason", failed, {"failure_reason": "dock execution: TimeoutExpired"}),
-            ("dock_failed without failure_reason", failed, {"failure_reason": delete}),
-            ("dock_failed without exit_code", failed, {"exit_code": delete}),
+            ("dock_failed without failure_reason", failed, {"failure_reason": DELETE}),
+            ("dock_failed without exit_code", failed, {"exit_code": DELETE}),
             ("prep_failed with input digests", prep, {"input_sha256": {"receptor.pdbqt": "0" * 64}}),
             ("prep_failed failure_reason", prep, {"failure_reason": "x"}),
             ("prep_failed wall time", prep, {"wall_seconds": 1.0}),
@@ -1390,20 +1391,19 @@ class TestJournalReplayIntegrity(JournalTestCase):
                                                     "symmetry_method": "unavailable_direct_only",
                                                     "top1_sym_rmsd": None, "top9_sym_rmsd": None}),
         )
+        with self.subTest("mutation key is the exact (target id, seed)"):
+            fs = [{"kind": "row", "key": list(k), "row": {"a": 0, "b": 0}}
+                  for k in (("0002_AAA", 1), ("9002_AAA", 1), ("0002_AAA", 2))]
+            self.row_change(("0002_AAA", 1), {"a": DELETE, "b": None})(fs)
+            self.assertEqual([f["row"] for f in fs], [{"b": None}, {"a": 0, "b": 0}, {"a": 0, "b": 0}])
+            with self.assertRaises(AssertionError):  # missing
+                self.row_change(("0003_AAA", 1), {"a": 1})(fs)
+            with self.assertRaises(AssertionError):  # ambiguous
+                self.row_change(("9002_AAA", 1), {"a": 1})(fs + [copy.deepcopy(fs[1])])
         for name, key, changes in cases:
-            def mutate(fs, key=key, changes=changes):
-                for f in fs:
-                    if f["kind"] == "row" and tuple(f["key"]) == key:
-                        for field, value in changes.items():
-                            if value is delete:
-                                del f["row"][field]
-                            else:
-                                f["row"][field] = copy.deepcopy(value)
-                return fs
-
             with self.subTest(name):
                 self.restore("v", original)
-                self.rewrite("v", mutate)
+                self.rewrite("v", self.row_change(key, changes))
                 self.refuse("v", "foreign_row")
         self.restore("v", original)
         self.run_bench(self.args("v", resume=True))
@@ -1487,7 +1487,7 @@ class TestJournalReplayIntegrity(JournalTestCase):
         for out, first in (("x1", symmetry_failure), ("x2", unmeasured)):
             with self.subTest(first=first.__name__):
                 self.docked = []
-                self.crash_after_row(out, ("0002_AAA", 1),
+                self.crash_after_row(("0002_AAA", 1),
                                      lambda a, first=first: self.run_bench(a, symmetry=first),
                                      self.args(out, journal=True))
                 row = RJ._scan(self.journal_path(out).read_bytes())[0][-1]["row"]
@@ -1527,20 +1527,25 @@ class TestJournalReplayIntegrity(JournalTestCase):
         if shape == "OSE":
             raise FileNotFoundError("synthetic missing executable")
         run_dir.mkdir()
-        no_pose = self.payload.replace('"status": "completed"', '"status": "no_valid_pose"').replace(
-            '"exit_code": 0', '"exit_code": 1')
-        ad4 = base.TestPoseBustersSources._ad4_payload(SOURCES, cuda=True)
-        cuda = base.TestPoseBustersSources._dock_run_payload(SOURCES, cuda=True)
-        poses = {"EVP": POSE_TEXT, "EVM": POSE_TEXT, "EVE": "garbage\n", "CMP": POSE_TEXT, "CMU": POSE_TEXT,
-                 "CMV": TWO_POSES, "CA4": POSE_TEXT, "CCU": POSE_TEXT}
-        manifests = {"INV": "not json", "VAL": no_pose, "ZER": self.payload, "EVM": "not json",
-                     "EVE": self.payload, "CMP": self.payload, "CMU": self.payload, "CMV": self.payload,
-                     "CA4": ad4, "CCU": cuda,
-                     "VA4": ad4.replace('"status": "completed"', '"status": "no_valid_pose"')}
-        if shape in poses:
-            (run_dir / "poses.pdbqt").write_text(poses[shape])
-        if shape in manifests:
-            (run_dir / "manifest.json").write_text(manifests[shape])
+        if shape in ("EVP", "EVM", "EVE", "CMP", "CMU", "CMV", "CA4", "CCU"):
+            poses = TWO_POSES if shape == "CMV" else "garbage\n" if shape == "EVE" else POSE_TEXT
+            (run_dir / "poses.pdbqt").write_text(poses)
+        manifest = None
+        if shape in ("INV", "EVM"):
+            manifest = "not json"
+        elif shape in ("ZER", "EVE", "CMP", "CMU", "CMV"):
+            manifest = self.payload
+        elif shape == "VAL":
+            manifest = self.payload.replace('"status": "completed"', '"status": "no_valid_pose"').replace(
+                '"exit_code": 0', '"exit_code": 1')
+        elif shape in ("CA4", "VA4"):
+            manifest = base.TestPoseBustersSources._ad4_payload(SOURCES, cuda=True)
+            if shape == "VA4":
+                manifest = manifest.replace('"status": "completed"', '"status": "no_valid_pose"')
+        elif shape == "CCU":
+            manifest = base.TestPoseBustersSources._dock_run_payload(SOURCES, cuda=True)
+        if manifest is not None:
+            (run_dir / "manifest.json").write_text(manifest)
         return mock.Mock(returncode=1 if shape in ("ABS", "INV", "VAL", "VA4") else 0)
 
     def run_zoo(self, args):
@@ -1569,7 +1574,6 @@ class TestJournalReplayIntegrity(JournalTestCase):
                 mock.patch.object(RUN, "PoseBustersWorker", worker):
             return RUN.run_benchmark(args)
 
-    zoo_spawned: list = []
     zoo_pb_version = "1"  # what an enabled synthetic helper reports
 
     def test_replay_integrity_every_producer_shape_round_trips(self):
@@ -1606,7 +1610,7 @@ class TestJournalReplayIntegrity(JournalTestCase):
                 # Crash after every target's first row, resuming each time.
                 self.docked = []
                 for index, target in enumerate(self.targets):
-                    self.crash_after_row("chain", (target["target_id"], 1), self.run_zoo,
+                    self.crash_after_row((target["target_id"], 1), self.run_zoo,
                                          args("chain", journal=index == 0, resume=index > 0))
                 self.run_zoo(args("chain", resume=True))
                 self.assertEqual(self.docked, expected_calls)
@@ -1629,7 +1633,6 @@ class TestJournalReplayIntegrity(JournalTestCase):
             self.run_zoo(self.zoo_args("m", False, journal=True))
         original = self.journal_path("m").read_bytes()
         rows = {(f["key"][0][-3:], f["key"][1]): f["row"] for f in RJ._scan(original)[0] if f["kind"] == "row"}
-        delete = object()
 
         def pose(**changes):
             return [{**rows[("CMP", 1)]["pb_pose_checks"][0], **changes}]
@@ -1653,9 +1656,9 @@ class TestJournalReplayIntegrity(JournalTestCase):
             ("missing symmetry RMSD", "CMP", {"top9_sym_rmsd": None}, "symmetry RMSD"),
             ("pose_count zero", "CMP", {"pose_count": 0}, "pose_count"),
             ("top1_score string", "CMP", {"top1_score": "x"}, "top1_score"),
-            ("evaluation without poses digest", "EVE", {"poses_sha256": delete}, "evaluation stages"),
-            ("partial engine metrics", "EVE", {"engine_schema": delete}, "evaluation stages"),
-            ("completed without one metric", "CMP", {"search_label": delete}, "evaluation stages"),
+            ("evaluation without poses digest", "EVE", {"poses_sha256": DELETE}, "evaluation stages"),
+            ("partial engine metrics", "EVE", {"engine_schema": DELETE}, "evaluation stages"),
+            ("completed without one metric", "CMP", {"search_label": DELETE}, "evaluation stages"),
             ("metrics before the manifest digest", "EVP", {"engine_schema": RUN.DOCK_RUN_SCHEMA},
              "evaluation stages"),
             ("eval_failed nonzero exit", "EVE", {"exit_code": 1}, "exit_code"),
@@ -1673,29 +1676,19 @@ class TestJournalReplayIntegrity(JournalTestCase):
              {"input_sha256": {k: hashes7[k] for k in RUN._INPUT_KEYS[:5]}}, "disagrees"),
             ("timeout with an exit code", "TMO", {"exit_code": 0}, "unexpected fields"),
             ("dock execution error with an exit code", "OSE", {"exit_code": 1}, "unexpected fields"),
-            ("valid receipt without engine_exit_code", "VAL", {"engine_exit_code": delete}, "engine_receipt"),
+            ("valid receipt without engine_exit_code", "VAL", {"engine_exit_code": DELETE}, "engine_receipt"),
             ("valid receipt bool engine_exit_code", "VAL", {"engine_exit_code": True}, "engine_receipt"),
             ("valid receipt manifest digest", "VAL", {"run_manifest_sha256": "x"}, "engine_receipt"),
             ("valid receipt unknown inconsistency", "VAL", {"engine_inconsistency": ["other"]}, "engine_receipt"),
             ("valid receipt unknown engine status", "VAL", {"engine_status": "running"}, "engine_receipt"),
             ("valid receipt negative count", "VA4", {"joint_evaluations": -1}, "joint_evaluations"),
             ("absent receipt with an engine status", "ABS", {"engine_status": "completed"}, "engine_receipt"),
-            ("absent static field", "CMP", {"active_torsions": delete}, "static field"),
+            ("absent static field", "CMP", {"active_torsions": DELETE}, "static field"),
         )
         for name, shape, changes, problem in cases:
-            def mutate(fs, shape=shape, changes=changes):
-                for f in fs:
-                    if f["kind"] == "row" and f["key"][0][-3:] == shape and f["key"][1] == 1:
-                        for field, value in changes.items():
-                            if value is delete:
-                                del f["row"][field]
-                            else:
-                                f["row"][field] = copy.deepcopy(value)
-                return fs
-
             with self.subTest(name):
                 self.restore("m", original)
-                self.rewrite("m", mutate)
+                self.rewrite("m", self.zoo_row_change(shape, changes))
                 self.zoo_refuse("m", False, "foreign_row", problem)
         self.restore("m", original)
         self.run_zoo(self.zoo_args("m", False, resume=True))
@@ -1716,7 +1709,7 @@ class TestJournalReplayIntegrity(JournalTestCase):
             self.targets = self.zoo_targets()
         args = self.zoo_args(out, skip_pb, journal=True)
         if stop == "rows":
-            self.crash_after_row(out, (self.targets[12]["target_id"], 1), self.run_zoo, args)
+            self.crash_after_row((self.targets[12]["target_id"], 1), self.run_zoo, args)
         else:
             crash = self.crash_before_final() if stop == "complete" else self.crash_at_link("runs.jsonl.xz")
             with crash, self.assertRaises(Crash):
@@ -1730,14 +1723,37 @@ class TestJournalReplayIntegrity(JournalTestCase):
         self.assertIn(problem, str(error))
         self.assertEqual(self.zoo_spawned, [], "a refused replay starts no helper")
 
-    @staticmethod
-    def row_change(shape, changes, seed=1):
+    def zoo_refuse_pb_version(self, out, skip_pb, version):
+        self.rewrite(out, lambda fs: [{**f, "version": version} if f["kind"] == "pb" else f for f in fs])
+        self.zoo_refuse(out, skip_pb, "corrupt", "inconsistent with skip_pb")
+
+    def assertCaptureRefused(self, out):
+        """A journaled run refuses the helper version before any work or frame past the header."""
+        with self.assertRaises(RJ.JournalError) as ctx:
+            self.run_zoo(self.zoo_args(out, False, journal=True))
+        self.assertEqual(ctx.exception.reason, "identity_mismatch")
+        self.assertIn("inconsistent with skip_pb", str(ctx.exception))
+        self.assertEqual(self.docked, [])
+        self.assertEqual([f["kind"] for f in RJ._scan(self.journal_path(out).read_bytes())[0]], ["header"])
+        self.assertEqual(sorted(p.name for p in (Path(self.tmp) / out).iterdir()), [RJ.JOURNAL_NAME])
+
+    def row_change(self, key, changes):
+        """Mutate the one row journaled under the exact (target id, seed) `key`; DELETE removes a field."""
         def mutate(fs):
-            for f in fs:
-                if f["kind"] == "row" and f["key"][0][-3:] == shape and f["key"][1] == seed:
-                    f["row"].update(copy.deepcopy(changes))
+            rows = [f["row"] for f in fs if f["kind"] == "row" and tuple(f["key"]) == key]
+            self.assertEqual(len(rows), 1, f"expected exactly one row for {key}")
+            for field, value in changes.items():
+                if value is DELETE:
+                    del rows[0][field]
+                else:
+                    rows[0][field] = copy.deepcopy(value)
             return fs
         return mutate
+
+    def zoo_row_change(self, shape, changes, seed=1):
+        """Zoo adapter: each zoo producer shape names exactly one target by its id suffix."""
+        target, = (t["target_id"] for t in self.targets if t["target_id"].endswith("_" + shape))
+        return self.row_change((target, seed), changes)
 
     def test_replay_producer_rows_hold_receipt_metric_and_rmsd_guarantees(self):
         original = self.zoo_journal("rp", False, "complete")
@@ -1785,7 +1801,7 @@ class TestJournalReplayIntegrity(JournalTestCase):
         for name, shape, changes, problem in cases:
             with self.subTest(name):
                 self.restore("rp", original)
-                self.rewrite("rp", self.row_change(shape, changes))
+                self.rewrite("rp", self.zoo_row_change(shape, changes))
                 self.zoo_refuse("rp", False, "foreign_row", problem)
         self.restore("rp", original)
         self.run_zoo(self.zoo_args("rp", False, resume=True))
@@ -1801,9 +1817,7 @@ class TestJournalReplayIntegrity(JournalTestCase):
                     self.assertEqual(pb["version"], None if skip_pb else self.zoo_pb_version)
                     for forged in ((self.zoo_pb_version,) if skip_pb else (None,)):
                         self.restore(out, original)
-                        self.rewrite(out, lambda fs: [{**f, "version": forged} if f["kind"] == "pb" else f
-                                                      for f in fs])
-                        self.zoo_refuse(out, skip_pb, "corrupt", "inconsistent with skip_pb")
+                        self.zoo_refuse_pb_version(out, skip_pb, forged)
                     self.restore(out, original)
                     self.run_zoo(self.zoo_args(out, skip_pb, resume=True))
                     self.assertTrue((Path(self.tmp) / out / "summary.json").is_file())
@@ -1818,14 +1832,8 @@ class TestJournalReplayIntegrity(JournalTestCase):
             out = f"cap-{version}"
             with self.subTest(version=version):
                 self.docked, self.zoo_spawned = [], []
-                with mock.patch.object(self, "zoo_pb_version", version), \
-                        self.assertRaises(RJ.JournalError) as ctx:
-                    self.run_zoo(self.zoo_args(out, False, journal=True))
-                self.assertEqual(ctx.exception.reason, "identity_mismatch")
-                self.assertIn("inconsistent with skip_pb", str(ctx.exception))
-                self.assertEqual(self.docked, [])
-                self.assertEqual([f["kind"] for f in RJ._scan(self.journal_path(out).read_bytes())[0]], ["header"])
-                self.assertEqual(sorted(p.name for p in (Path(self.tmp) / out).iterdir()), [RJ.JOURNAL_NAME])
+                with mock.patch.object(self, "zoo_pb_version", version):
+                    self.assertCaptureRefused(out)
                 # The lock is released and nothing was journaled: a consistent helper resumes the run.
                 self.run_zoo(self.zoo_args(out, False, resume=True))
                 self.assertEqual(self.summary(out)["posebusters_version"], self.zoo_pb_version)
@@ -1837,7 +1845,7 @@ class TestJournalReplayIntegrity(JournalTestCase):
         fault = {"failure_reason": RJ.HELPER_TRANSPORT_FAULT}
 
         def restarted(fs):
-            fs = self.row_change("EVP", fault, seed=2)(fs)
+            fs = self.zoo_row_change("EVP", fault, seed=2)(fs)
             index = next(i for i, f in enumerate(fs) if f["kind"] == "row" and f["key"][0][-3:] == "EVP"
                          and f["key"][1] == 2)
             fs.insert(index + 1, {"kind": "restart"})
@@ -1854,8 +1862,8 @@ class TestJournalReplayIntegrity(JournalTestCase):
 
         evp = next(t["target_id"] for t in self.targets if t["target_id"].endswith("_EVP"))
         self.zoo_spawned, self.docked = [], []
-        self.crash_after_row("sk-last", (evp, 1), self.run_zoo, self.zoo_args("sk-last", True, journal=True))
-        self.rewrite("sk-last", self.row_change("EVP", fault))  # an unrecovered fault as the last row
+        self.crash_after_row((evp, 1), self.run_zoo, self.zoo_args("sk-last", True, journal=True))
+        self.rewrite("sk-last", self.row_change((evp, 1), fault))  # an unrecovered fault as the last row
         self.zoo_refuse("sk-last", True, "foreign_row", "failure_reason")
 
     def test_replay_boundary_real_producer_rows_at_the_cutoff_are_accepted(self):
@@ -1901,7 +1909,7 @@ class TestJournalReplayIntegrity(JournalTestCase):
         for name, shape, changes in refused:
             with self.subTest(name):
                 self.restore("sd", original)
-                self.rewrite("sd", self.row_change(shape, changes))
+                self.rewrite("sd", self.zoo_row_change(shape, changes))
                 self.zoo_refuse("sd", False, "foreign_row", "symmetry RMSD above direct")
         accepted = (
             ("symmetry below direct", "CMV", {"top1_sym_rmsd": 2.4, "top9_sym_rmsd": 0.1}),
@@ -1913,7 +1921,7 @@ class TestJournalReplayIntegrity(JournalTestCase):
         for name, shape, changes in accepted:
             with self.subTest(name):
                 self.restore("sd", original)
-                self.rewrite("sd", self.row_change(shape, changes))
+                self.rewrite("sd", self.zoo_row_change(shape, changes))
                 self.docked, self.zoo_spawned = [], []
                 self.run_zoo(self.zoo_args("sd", False, resume=True))
                 self.assertEqual((self.docked, self.zoo_spawned), ([], [None]))
@@ -1922,13 +1930,7 @@ class TestJournalReplayIntegrity(JournalTestCase):
     def test_replay_boundary_empty_helper_version_is_refused_only_in_journal_mode(self):
         self.targets = self.zoo_targets()
         with mock.patch.object(self, "zoo_pb_version", ""):
-            with self.assertRaises(RJ.JournalError) as ctx:
-                self.run_zoo(self.zoo_args("ev-cap", False, journal=True))
-            self.assertEqual(ctx.exception.reason, "identity_mismatch")
-            self.assertIn("inconsistent with skip_pb", str(ctx.exception))
-            self.assertEqual(self.docked, [])
-            self.assertEqual([f["kind"] for f in RJ._scan(self.journal_path("ev-cap").read_bytes())[0]], ["header"])
-            self.assertEqual(sorted(p.name for p in (Path(self.tmp) / "ev-cap").iterdir()), [RJ.JOURNAL_NAME])
+            self.assertCaptureRefused("ev-cap")
             self.run_zoo(self.zoo_args("ev-plain", False))  # an unjournaled run is unchanged
             self.assertEqual(self.summary("ev-plain")["posebusters_version"], "")
         self.run_zoo(self.zoo_args("ev-cap", False, resume=True))
@@ -1937,8 +1939,7 @@ class TestJournalReplayIntegrity(JournalTestCase):
             out = f"ev-{stop}"
             with self.subTest(stop=stop):
                 original = self.zoo_journal(out, False, stop)
-                self.rewrite(out, lambda fs: [{**f, "version": ""} if f["kind"] == "pb" else f for f in fs])
-                self.zoo_refuse(out, False, "corrupt", "inconsistent with skip_pb")
+                self.zoo_refuse_pb_version(out, False, "")
                 self.restore(out, original)
                 self.run_zoo(self.zoo_args(out, False, resume=True))
                 self.assertTrue((Path(self.tmp) / out / "summary.json").is_file())
@@ -2015,17 +2016,6 @@ class TestJournalFrameAdmission(JournalTestCase):
         return {tuple(f["key"]): f["row"] for f in RJ._scan(self.journal_path(out).read_bytes())[0]
                 if f["kind"] == "row"}
 
-    def crash_after_row(self, out, key):
-        original = RJ.RunJournal.append_row
-
-        def die(journal, k, row):
-            original(journal, k, row)
-            if tuple(k) == key:
-                raise Crash
-
-        with mock.patch.object(RJ.RunJournal, "append_row", die), self.assertRaises(Crash):
-            self.run_pb(self.pb_args(out, journal=True))
-
     def fresh(self):
         self.docked, self.spawned = [], []
 
@@ -2066,7 +2056,7 @@ class TestJournalFrameAdmission(JournalTestCase):
             with self.subTest(stop=stop):
                 self.fresh()
                 if stop == "row":
-                    self.crash_after_row(out, self.MALFORMED)
+                    self.crash_after_row(self.MALFORMED, self.run_pb, self.pb_args(out, journal=True))
                 else:
                     with self.crash_before_final(), self.assertRaises(Crash):
                         self.run_pb(self.pb_args(out, journal=True))
@@ -2131,7 +2121,7 @@ class TestJournalFrameAdmission(JournalTestCase):
 
                 # Crash right after the failed row, and before the final marker: resume replays both.
                 self.fresh()
-                self.crash_after_row(crashed, self.MALFORMED)
+                self.crash_after_row(self.MALFORMED, self.run_pb, self.pb_args(crashed, journal=True))
                 first = list(self.docked)
                 self.assertEqual(self.journal_rows(crashed)[self.MALFORMED]["status"], "eval_failed")
                 self.fresh()
