@@ -516,9 +516,10 @@ impl AutomorphismGroup {
                 return;
             }
             if depth == ctx.order.len() {
-                ctx.permutations.push(ctx.perm.to_vec());
                 if ctx.permutations.len() >= ctx.max_automorphisms {
                     *ctx.truncated = true;
+                } else {
+                    ctx.permutations.push(ctx.perm.to_vec());
                 }
                 return;
             }
@@ -2848,6 +2849,27 @@ mod ptx_source_tests {
                 assert!(sym <= direct);
             }
         }
+    }
+
+    #[test]
+    fn automorphism_cap_is_exact_until_exceeded() {
+        let label = GraphNodeLabel {
+            element_key: 6,
+            formal_charge: None,
+            isotope: None,
+            aromatic: false,
+            xs_type_id: None,
+            attached_h_count: 0,
+        };
+        // Three interchangeable unbonded nodes: 3! = 6 automorphisms.
+        let full = AutomorphismGroup::compute(&[label; 3], &[], usize::MAX);
+        assert_eq!(full.permutations.len(), 6);
+        let at_limit = AutomorphismGroup::compute(&[label; 3], &[], 6);
+        assert_eq!(at_limit, full);
+        assert_eq!(at_limit.metric_name(), "automorphism-exact-rmsd");
+        let capped = AutomorphismGroup::compute(&[label; 3], &[], 5);
+        assert_eq!(capped.permutations, full.permutations[..5]);
+        assert_eq!(capped.metric_name(), "automorphism-capped-rmsd");
     }
 
     #[test]

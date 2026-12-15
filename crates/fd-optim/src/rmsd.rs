@@ -57,6 +57,16 @@ fn validate_coord_pair(a: &[Vec3], b: &[Vec3]) -> Result<(), RmsdError> {
     Ok(())
 }
 
+/// Both lengths must equal `expected`; reports `a`'s if it differs, else `b`'s.
+fn check_atom_count(a: &[Vec3], b: &[Vec3], expected: usize) -> Result<(), RmsdError> {
+    for actual in [a.len(), b.len()] {
+        if actual != expected {
+            return Err(RmsdError::LengthMismatch { expected, actual });
+        }
+    }
+    Ok(())
+}
+
 /// Compute heavy-atom RMSD in the fixed receptor frame using direct atom order.
 pub fn direct_rmsd(a: &[Vec3], b: &[Vec3]) -> Result<f64, RmsdError> {
     validate_coord_pair(a, b)?;
@@ -363,8 +373,9 @@ pub struct GraphNodeLabel {
 pub struct AutomorphismGroup {
     pub atom_count: usize,
     pub permutations: Vec<Vec<usize>>,
-    /// `true` if all graph automorphisms were enumerated within `max_automorphisms`;
-    /// `false` if the search hit the cap and the metric is approximate.
+    /// `true` if all graph automorphisms were enumerated within `max_automorphisms`
+    /// (including a count exactly equal to it); `false` if more exist than the cap
+    /// and the metric is approximate.
     pub exact: bool,
 }
 
@@ -412,7 +423,9 @@ impl AutomorphismGroup {
     }
 
     /// Enumerate graph automorphisms preserving `labels` and undirected typed `bonds`
-    /// `(atom_a, atom_b, bond_order_tag)`, stopping at `max_automorphisms`.
+    /// `(atom_a, atom_b, bond_order_tag)`. Stores at most the first
+    /// `max_automorphisms` in search order, and stops once one more is found.
+    /// Any non-zero cap up to `usize::MAX` is valid.
     pub fn compute(
         labels: &[GraphNodeLabel],
         bonds: &[(usize, usize, u8)],
@@ -487,10 +500,11 @@ impl AutomorphismGroup {
                 return;
             }
             if depth == ctx.order.len() {
-                ctx.permutations.push(ctx.perm.to_vec());
                 if ctx.permutations.len() >= ctx.max_automorphisms {
                     *ctx.truncated = true;
+                    return;
                 }
+                ctx.permutations.push(ctx.perm.to_vec());
                 return;
             }
             let u = ctx.order[depth];
@@ -1442,12 +1456,7 @@ impl ValidatedAutomorphismGroup {
     }
 
     fn check_coords(&self, a: &[Vec3], b: &[Vec3]) -> Result<(), RmsdError> {
-        if a.len() != self.atom_count || b.len() != self.atom_count {
-            return Err(RmsdError::LengthMismatch {
-                expected: self.atom_count,
-                actual: a.len().min(b.len()),
-            });
-        }
+        check_atom_count(a, b, self.atom_count)?;
         validate_coord_pair(a, b)
     }
 
@@ -1546,12 +1555,7 @@ pub fn rmsd_is_below(
     match metric {
         RmsdMetric::DirectAtomOrder => Ok(direct_rmsd(a, b)? < cutoff),
         RmsdMetric::SymmetryAware(group) => {
-            if a.len() != group.atom_count || b.len() != group.atom_count {
-                return Err(RmsdError::LengthMismatch {
-                    expected: group.atom_count,
-                    actual: a.len().min(b.len()),
-                });
-            }
+            check_atom_count(a, b, group.atom_count)?;
             Ok(automorphism_rmsd_below(a, b, &group.permutations, cutoff)?.is_some())
         }
     }
@@ -1566,12 +1570,7 @@ pub fn compute_rmsd(
     let rmsd_angstrom = match metric {
         RmsdMetric::DirectAtomOrder => direct_rmsd(a, b)?,
         RmsdMetric::SymmetryAware(group) => {
-            if a.len() != group.atom_count || b.len() != group.atom_count {
-                return Err(RmsdError::LengthMismatch {
-                    expected: group.atom_count,
-                    actual: a.len().min(b.len()),
-                });
-            }
+            check_atom_count(a, b, group.atom_count)?;
             automorphism_rmsd(a, b, &group.permutations)?
         }
     };
@@ -2178,6 +2177,56 @@ mod tests {
         let capped = AutomorphismGroup::compute(&labels, &bonds, 1).unwrap();
         assert!(!capped.exact);
         assert_eq!(capped.metric_name(), "automorphism-capped-rmsd");
+    }
+
+    #[test]
+    fn symmetry_length_mismatch_reports_the_first_mismatching_length() {
+        let group = AutomorphismGroup::identity(2).unwrap();
+        let validated = group.to_validated().unwrap();
+        let metric = RmsdMetric::SymmetryAware(group);
+        let coords = [Vec3::ZERO; 3];
+        for (a_len, b_len, actual) in [(3, 2, 3), (2, 3, 3), (3, 1, 3), (1, 3, 1)] {
+            let (a, b) = (&coords[..a_len], &coords[..b_len]);
+            let error = RmsdError::LengthMismatch {
+                expected: 2,
+                actual,
+            };
+            assert_eq!(compute_rmsd(a, b, &metric).unwrap_err(), error);
+            assert_eq!(rmsd_is_below(a, b, &metric, 1.0).unwrap_err(), error);
+            assert_eq!(validated.rmsd(a, b).unwrap_err(), error);
+            assert_eq!(validated.rmsd_below(a, b, 1.0).unwrap_err(), error);
+            assert_eq!(validated.is_below(a, b, 1.0).unwrap_err(), error);
+        }
+    }
+
+    #[test]
+    fn enumeration_is_exact_when_the_cap_equals_the_group_size() {
+        let label = |element_key| GraphNodeLabel {
+            element_key,
+            formal_charge: None,
+            isotope: None,
+            aromatic: false,
+            xs_type_id: None,
+        };
+        // A distinct center with three identical leaves: 3! automorphisms.
+        let labels = [label(7), label(6), label(6), label(6)];
+        let bonds = [(0, 1, 1), (0, 2, 1), (0, 3, 1)];
+        let full = AutomorphismGroup::compute(&labels, &bonds, usize::MAX).unwrap();
+        assert!(full.exact);
+        assert_eq!(full.permutations.len(), 6);
+        for (cap, exact) in [(5, false), (6, true), (7, true)] {
+            let group = AutomorphismGroup::compute(&labels, &bonds, cap).unwrap();
+            assert_eq!(group.exact, exact, "cap {cap}");
+            assert_eq!(group.permutations, full.permutations[..cap.min(6)]);
+        }
+        let (stereo, status) =
+            AutomorphismGroup::compute_stereo(&labels, &bonds, &StereoConstraints::default(), 6)
+                .unwrap();
+        assert_eq!(status, RmsdSymmetryStatus::Exact { count: 6 });
+        assert_eq!(
+            AutomorphismGroup::compute(&labels, &bonds, 6).unwrap(),
+            stereo
+        );
     }
 
     #[test]
