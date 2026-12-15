@@ -459,6 +459,7 @@ pub fn generate(
     {
         return Err("SC-0 requires a bounded prepared receptor".into());
     }
+    residues::validate_indices(mol)?;
     let region = SearchBox::new(center, size).map_err(|e| e.to_string())?;
     let library = library::load()?;
     let original: Vec<_> = mol.atoms.iter().map(|a| a.raw.position_angstrom).collect();

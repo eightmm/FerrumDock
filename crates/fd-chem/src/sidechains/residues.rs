@@ -133,9 +133,8 @@ pub(super) fn joint_metals(mol: &PreparedMolecule) -> Result<Vec<usize>, String>
     Ok(metals(mol))
 }
 
-/// Facts every public joint operation indexes through. Fixed-column record
-/// slicing, bond endpoints and the serial map are public fields, so a
-/// hand-built molecule must be rejected rather than panic.
+/// Joint-only receptor constraints (receptor role, authoritative bond graph,
+/// rigid) followed by the shared index checks. SC-0 uses only the latter.
 pub(super) fn validate_graph(mol: &PreparedMolecule) -> Result<(), String> {
     if mol.provenance.role != MoleculeRole::Receptor {
         return Err("joint side-chain refinement requires a receptor".into());
@@ -150,6 +149,14 @@ pub(super) fn validate_graph(mol: &PreparedMolecule) -> Result<(), String> {
     {
         return Err("joint side-chain refinement requires a rigid receptor".into());
     }
+    validate_indices(mol)
+}
+
+/// Graph facts every residue lookup indexes through, shared by SC-0 and the
+/// joint API: fixed-column records, bond endpoints, the serial map and finite
+/// coordinates are public fields, so a hand-built molecule must fail here
+/// rather than panic or skip a metal contact.
+pub(super) fn validate_indices(mol: &PreparedMolecule) -> Result<(), String> {
     let count = mol.atoms.len();
     if mol.serial_to_index.len() != count {
         return Err("serial map does not cover every prepared atom".into());

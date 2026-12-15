@@ -403,3 +403,45 @@ fn skipped_source_geometry_leaves_all_eight_slots_available() {
         assert_eq!(member.positions[..8], g.members[0].positions[..8]);
     }
 }
+
+/// Hand-built molecules reach `generate` through public fields; each must be
+/// an error, not an out-of-bounds index or an indeterminate metal contact.
+#[test]
+fn generate_rejects_malformed_graphs_without_panicking() {
+    let base = mini(MINI, "");
+    let center = Vec3::new(3., 0., 1.);
+    let og = base.serial_to_index[&107];
+    let zn = base.serial_to_index[&200];
+    let run = |mol: &PreparedMolecule| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            generate(mol, center, box_size(), 15)
+        }))
+    };
+    // Positive control: the valid input still generates.
+    assert!(run(&base).unwrap().is_ok());
+
+    let mut cases: Vec<(&str, PreparedMolecule)> = Vec::new();
+    let mut endpoint = base.clone();
+    endpoint.bonds[0].atom_b = endpoint.atoms.len();
+    cases.push(("bond endpoint", endpoint));
+    let mut serial = base.clone();
+    serial.serial_to_index.insert(107, og + 1);
+    cases.push(("serial map", serial));
+    let mut short = base.clone();
+    short.atoms[og].raw.raw_record.truncate(20);
+    cases.push(("short record", short));
+    let mut wide = base.clone();
+    wide.atoms[og].raw.raw_record.replace_range(17..20, "é");
+    cases.push(("non-ascii record", wide));
+    let mut nan_metal = base.clone();
+    nan_metal.atoms[zn].raw.position_angstrom = Vec3::new(f64::NAN, 0., 0.);
+    cases.push(("non-finite metal", nan_metal));
+    let mut nan_fixed = base.clone();
+    nan_fixed.atoms[0].raw.position_angstrom = Vec3::new(0., f64::INFINITY, 0.);
+    cases.push(("non-finite fixed atom", nan_fixed));
+
+    for (name, mol) in &cases {
+        let outcome = run(mol).unwrap_or_else(|_| panic!("{name}: generate panicked"));
+        assert!(outcome.is_err(), "{name}: accepted");
+    }
+}
