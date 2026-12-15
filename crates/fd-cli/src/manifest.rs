@@ -321,6 +321,7 @@ pub enum ManifestWriteError {
     NonFinite(&'static str),
     InvalidRefinementCount { poses: usize, refinements: usize },
     OutputExists(String),
+    LaunchInterface(&'static str),
     Io(io::Error),
 }
 
@@ -336,6 +337,9 @@ impl std::fmt::Display for ManifestWriteError {
                 f,
                 "output file already exists: {path} (pass --overwrite to replace existing run artifacts)"
             ),
+            Self::LaunchInterface(why) => {
+                write!(f, "cannot identify the bundled PTX launch interface: {why}")
+            }
             Self::Io(err) => write!(f, "I/O error writing run artifacts: {err}"),
         }
     }
@@ -1017,6 +1021,35 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
                 "    \"ptx_source\": {},",
                 json_escape(&cuda.ptx_source)
             );
+            let interface = fd_cuda::bundled_ptx_launch_interface()
+                .map_err(ManifestWriteError::LaunchInterface)?;
+            let _ = writeln!(out, "    \"launch_interface\": {{");
+            let _ = writeln!(
+                out,
+                "      \"schema\": {},",
+                json_escape(fd_cuda::PTX_LAUNCH_INTERFACE_SCHEMA)
+            );
+            let _ = writeln!(
+                out,
+                "      \"bundled_target\": {},",
+                json_escape(&interface.target)
+            );
+            let _ = writeln!(
+                out,
+                "      \"ptx_isa_version\": {},",
+                json_escape(&interface.ptx_version)
+            );
+            let _ = writeln!(
+                out,
+                "      \"exported_entry_count\": {},",
+                interface.entry_count
+            );
+            let _ = writeln!(
+                out,
+                "      \"entry_signature_sha256\": {}",
+                json_escape(&interface.signature_sha256)
+            );
+            let _ = writeln!(out, "    }},");
             let _ = writeln!(
                 out,
                 "    \"kernel_mapping\": {},",
@@ -1450,6 +1483,42 @@ mod tests {
         assert!(host_json.contains("\"rng_policy\": \"pcg64-host-v1\""));
         assert!(host_json.contains("\"mc_steps_per_chain\": 4,"));
         assert!(host_json.contains("\"mc_proposals_requested\": 16,"));
+
+        assert!(host_json.contains("\"cuda_execution\": null"));
+        assert!(!host_json.contains("launch_interface"));
+        let mut executed = base.clone();
+        executed.cuda_execution = Some(CudaExecutionSummary {
+            device_ordinal: 0,
+            device_name: "unprobed".to_owned(),
+            driver_version: 13000,
+            compute_capability: (8, 9),
+            ptx_source: "rust-bundled".to_owned(),
+            kernel_mapping: "thread-per-pose".to_owned(),
+            batches_executed: 1,
+            grid_upload_ms: 0.0,
+            grid_kernel_ms: 0.0,
+            grid_validate_dtoh_ms: 0.0,
+            htod_ms: 0.0,
+            kernel_ms: 0.0,
+            dtoh_ms: 0.0,
+        });
+        let executed_json = format_manifest_json(&executed).unwrap();
+        let interface = fd_cuda::bundled_ptx_launch_interface().unwrap();
+        assert!(executed_json.contains(&format!(
+            "    \"ptx_source\": \"rust-bundled\",\n    \"launch_interface\": {{\n      \
+             \"schema\": \"fd-ptx-entry-signature-v1\",\n      \
+             \"bundled_target\": \"sm_75\",\n      \"ptx_isa_version\": \"7.0\",\n      \
+             \"exported_entry_count\": {},\n      \"entry_signature_sha256\": \"{}\"\n    \
+             }},\n    \"kernel_mapping\": ",
+            interface.entry_count, interface.signature_sha256
+        )));
+        let config = |json: &str| {
+            json.lines()
+                .find(|l| l.contains("\"config_sha256\""))
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(config(&host_json), config(&executed_json));
 
         assert!(!host_json.contains("search_evaluation_budget"));
         let mut budgeted = base.clone();
