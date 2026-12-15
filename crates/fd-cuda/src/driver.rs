@@ -138,6 +138,47 @@ impl McChunkMode {
     }
 }
 
+/// Test-only tally of copy wrapper calls whose driver call returned success.
+/// This counts accepted API submissions on the calling thread, not bytes observed
+/// on the PCIe bus; async copies may still be pending when recorded.
+#[cfg(test)]
+pub(crate) mod copy_trace {
+    use std::cell::Cell;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) struct CopyTrace {
+        pub(crate) async_htod_bytes: u64,
+        pub(crate) async_htod_copies: u32,
+        pub(crate) async_dtoh_bytes: u64,
+        pub(crate) async_dtoh_copies: u32,
+        pub(crate) sync_htod_copies: u32,
+        pub(crate) sync_dtoh_copies: u32,
+    }
+
+    thread_local! {
+        static TRACE: Cell<CopyTrace> = const { Cell::new(CopyTrace {
+            async_htod_bytes: 0,
+            async_htod_copies: 0,
+            async_dtoh_bytes: 0,
+            async_dtoh_copies: 0,
+            sync_htod_copies: 0,
+            sync_dtoh_copies: 0,
+        }) };
+    }
+
+    pub(crate) fn take() -> CopyTrace {
+        TRACE.with(Cell::take)
+    }
+
+    pub(super) fn record(update: impl FnOnce(&mut CopyTrace)) {
+        TRACE.with(|cell| {
+            let mut trace = cell.get();
+            update(&mut trace);
+            cell.set(trace);
+        });
+    }
+}
+
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[allow(clippy::arc_with_non_send_sync)] // Arc is required for resource ownership; handles remain thread-affine.
 mod linux {
@@ -2582,7 +2623,10 @@ mod linux {
                     values.as_ptr().cast(),
                     mem::size_of_val(values),
                 )
-            })
+            })?;
+            #[cfg(test)]
+            copy_trace::record(|t| t.sync_htod_copies += 1);
+            Ok(())
         }
         pub fn copy_to_slice(&self, values: &mut [T]) -> Result<(), CudaError> {
             self.copy_to_slice_at(0, values)
@@ -2612,7 +2656,10 @@ mod linux {
                     source,
                     mem::size_of_val(values),
                 )
-            })
+            })?;
+            #[cfg(test)]
+            copy_trace::record(|t| t.sync_dtoh_copies += 1);
+            Ok(())
         }
         pub fn copy_from_pinned_async(
             &self,
@@ -2643,7 +2690,13 @@ mod linux {
             // device buffer holds at least `len` elements, and stream shares context.
             check("cuMemcpyHtoDAsync_v2", unsafe {
                 (self.context.driver.htod_async)(self.ptr, src.ptr.cast(), bytes, stream.handle)
-            })
+            })?;
+            #[cfg(test)]
+            copy_trace::record(|t| {
+                t.async_htod_bytes += bytes as u64;
+                t.async_htod_copies += 1;
+            });
+            Ok(())
         }
         pub fn copy_to_pinned_async(
             &self,
@@ -2675,7 +2728,13 @@ mod linux {
             // remain leased until completion is confirmed.
             check("cuMemcpyDtoHAsync_v2", unsafe {
                 (self.context.driver.dtoh_async)(dst.ptr.cast(), self.ptr, bytes, stream.handle)
-            })
+            })?;
+            #[cfg(test)]
+            copy_trace::record(|t| {
+                t.async_dtoh_bytes += bytes as u64;
+                t.async_dtoh_copies += 1;
+            });
+            Ok(())
         }
     }
     impl<T: CudaValue> Drop for CudaBuffer<T> {
