@@ -11,6 +11,11 @@ use arrow_array::{Array, Float64Array, ListArray, RecordBatch, UInt64Array};
 mod scratch;
 use scratch::Scratch;
 
+#[allow(dead_code)]
+#[path = "../src/json_min.rs"]
+mod json_min;
+use json_min::{Parser, Value};
+
 mod support;
 use support::{assert_success, run as bin};
 
@@ -1107,6 +1112,64 @@ fn device_list_validation_is_independent_of_cuda_availability() {
     }
 }
 
+/// Checks that `dir` holds exactly the tasks a, b, c, d, completed in order with
+/// nonzero work, seeds 1..4, and an integer `device_ordinal` that agrees between
+/// each batch row and its native task manifest. Returns the ordinals per task.
+#[track_caller]
+fn assert_ordered_task_identity(dir: &Path) -> Vec<u32> {
+    const IDS: [&str; 4] = ["a", "b", "c", "d"];
+    let rows = summary_rows(dir);
+    let body = fs::read_to_string(dir.join("batch_manifest.json")).unwrap();
+    let Value::Object(root) = Parser::new(&body).parse_document().unwrap() else {
+        panic!("batch manifest is not an object");
+    };
+    let Some((_, Value::Array(tasks))) = root.iter().find(|(k, _)| k == "tasks") else {
+        panic!("batch manifest has no tasks array");
+    };
+    assert_eq!((rows.len(), tasks.len()), (4, 4));
+    let mut ordinals = Vec::new();
+    for (index, id) in IDS.iter().enumerate() {
+        let Value::Object(fields) = &tasks[index] else {
+            panic!("task {id} is not an object");
+        };
+        let get = |key: &str| match fields.iter().find(|(k, _)| k == key) {
+            Some((_, value)) => value,
+            None => panic!("task {id}: missing {key}"),
+        };
+        let number = |key: &str| match get(key) {
+            Value::Number(x) if x.fract() == 0.0 && *x >= 0.0 => *x as u64,
+            other => panic!("task {id}: {key} is not a non-negative integer: {other:?}"),
+        };
+        let text = |key: &str| match get(key) {
+            Value::String(s) => s.clone(),
+            other => panic!("task {id}: {key} is not a string: {other:?}"),
+        };
+        let (row, run) = (&rows[index], task_manifest(dir, id));
+        assert_eq!(
+            (row["task_id"].as_str(), text("task_id").as_str()),
+            (*id, *id)
+        );
+        assert_eq!(
+            (row["status"].as_str(), text("status").as_str()),
+            ("completed", "completed")
+        );
+        assert!(number("modes_written") > 0 && number("total_evaluations") > 0);
+        assert_eq!(row["modes_written"], number("modes_written").to_string());
+        assert_eq!(
+            row["total_evaluations"],
+            number("total_evaluations").to_string()
+        );
+        let seed = index as u64 + 1;
+        assert_eq!(number("seed"), seed);
+        assert_eq!(manifest_ms(&run, "seed"), seed as f64);
+        let ordinal = number("device_ordinal");
+        assert!(ordinal < 2, "task {id}: ordinal {ordinal}");
+        assert_eq!(manifest_ms(&run, "device_ordinal"), ordinal as f64);
+        ordinals.push(ordinal as u32);
+    }
+    ordinals
+}
+
 #[test]
 #[ignore = "requires two visible NVIDIA CUDA devices"]
 fn live_two_device_screen_preserves_task_identity() {
@@ -1127,6 +1190,12 @@ fn live_two_device_screen_preserves_task_identity() {
     for id in ["a", "b", "c", "d"] {
         assert_task_artifacts(&out, id);
     }
+    let static_ordinals = assert_ordered_task_identity(&out);
+    // Only the static split must use both devices; dynamic routing with
+    // max-inflight=1 may legitimately favour one.
+    for ordinal in [0, 1] {
+        assert!(static_ordinals.contains(&ordinal), "{static_ordinals:?}");
+    }
     let dynamic = dir.0.join("dynamic");
     let output = screen_fast(
         &manifest,
@@ -1146,11 +1215,11 @@ fn live_two_device_screen_preserves_task_identity() {
     assert_success(&output);
     let batch = fs::read_to_string(dynamic.join("batch_manifest.json")).unwrap();
     assert!(batch.contains(r#""routing": "dynamic-work-queue""#));
-    let rows = summary_rows(&dynamic);
-    assert_eq!(rows.len(), 4);
+    let dynamic_ordinals = assert_ordered_task_identity(&dynamic);
     // Compare on the actual ordinal for each task. Different GPU models can
     // legitimately produce different floating-point trajectories.
-    for ordinal in ["0", "1"] {
+    let mut compared = 0;
+    for ordinal in [0u32, 1] {
         let single = dir.0.join(format!("ordinal-{ordinal}"));
         let output = screen_fast(
             &manifest,
@@ -1159,33 +1228,36 @@ fn live_two_device_screen_preserves_task_identity() {
                 "--backend",
                 "cuda",
                 "--device-ordinal",
-                ordinal,
+                &ordinal.to_string(),
                 "--max-inflight",
                 "1",
             ],
         );
         assert_success(&output);
-        for (row, id) in rows.iter().zip(["a", "b", "c", "d"]) {
-            assert_eq!(row["task_id"], id);
-            let task_dir = Path::new("tasks").join(id);
-            let run = task_manifest(&dynamic, id);
-            let assigned = manifest_ms(&run, "device_ordinal");
-            assert!(
-                assigned == 0.0 || assigned == 1.0,
-                "invalid ordinal {assigned}"
-            );
-            if assigned != ordinal.parse::<f64>().unwrap() {
-                continue;
-            }
-            for name in ["scores.tsv", "poses.pdbqt", "poses.sdf"] {
-                let path = task_dir.join(name);
-                assert_eq!(
-                    fs::read(dynamic.join(&path)).unwrap(),
-                    fs::read(single.join(&path)).unwrap()
-                );
+        assert_eq!(assert_ordered_task_identity(&single), [ordinal; 4]);
+        for (schedule, assigned) in [(&out, &static_ordinals), (&dynamic, &dynamic_ordinals)] {
+            for (id, _) in ["a", "b", "c", "d"]
+                .into_iter()
+                .zip(assigned)
+                .filter(|(_, o)| **o == ordinal)
+            {
+                for name in ["scores.tsv", "poses.pdbqt", "poses.sdf"] {
+                    let path = Path::new("tasks").join(id).join(name);
+                    assert_eq!(
+                        fs::read(schedule.join(&path)).unwrap(),
+                        fs::read(single.join(&path)).unwrap(),
+                        "{} task {id} on ordinal {ordinal}",
+                        schedule.display()
+                    );
+                }
+                compared += 1;
             }
         }
     }
+    assert_eq!(
+        compared, 8,
+        "every task in both schedules has one reference"
+    );
 }
 
 #[test]
