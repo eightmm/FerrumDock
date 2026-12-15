@@ -9271,6 +9271,40 @@ mod tests {
             .join(rel)
     }
 
+    fn cpu_3ptb_args(num_modes: usize, local_evals: BudgetValue) -> DockArgs {
+        let path = |name: &str| {
+            let path = fixture(&format!("pdb_complexes/3ptb/{name}"));
+            path.to_str().unwrap().to_owned()
+        };
+        DockArgs {
+            receptor_path: path("receptor.fdmol"),
+            ligand_path: path("ligand.fdmol"),
+            out_dir: "unused".to_owned(),
+            box_spec: BoxSpec::JsonFile(path("box.json")),
+            backend: BackendKind::Cpu,
+            cuda_mapping: CudaMappingKind::Auto,
+            resident_mc: false,
+            search_strategy: SearchStrategyKind::Mc,
+            rmsd_metric: RmsdMetricKind::Direct,
+            device_ordinal: 0,
+            seed: 42,
+            exhaustiveness: 1,
+            num_modes,
+            mc_steps: BudgetValue::Explicit(1),
+            local_evals,
+            cpu_budget: CpuThreadBudget {
+                threads: 1,
+                source: CpuThreadSource::Explicit,
+            },
+            optimizer: OptimizerVariant::Opt00Bfgs,
+            auto_optimizer: false,
+            scoring: ScoringKind::Vina,
+            spacing: 0.5,
+            overwrite: false,
+            opt_ins: SearchOptIns::default(),
+        }
+    }
+
     #[test]
     fn cpu_mc_batch_reports_indeterminate_evaluations_only_for_the_affected_task() {
         use fd_optim::mc_search::{optimize_pose_local_counted, LocalOptWork};
@@ -10329,36 +10363,7 @@ mod tests {
 
     #[test]
     fn direct_refinement_preserves_valid_pose_when_update_is_rejected() {
-        let receptor_path = fixture("pdb_complexes/3ptb/receptor.fdmol");
-        let ligand_path = fixture("pdb_complexes/3ptb/ligand.fdmol");
-        let box_path = fixture("pdb_complexes/3ptb/box.json");
-        let cfg = DockArgs {
-            receptor_path: receptor_path.to_str().unwrap().to_owned(),
-            ligand_path: ligand_path.to_str().unwrap().to_owned(),
-            out_dir: "unused".to_owned(),
-            box_spec: BoxSpec::JsonFile(box_path.to_str().unwrap().to_owned()),
-            backend: BackendKind::Cpu,
-            cuda_mapping: CudaMappingKind::Auto,
-            resident_mc: false,
-            search_strategy: SearchStrategyKind::Mc,
-            rmsd_metric: RmsdMetricKind::Direct,
-            device_ordinal: 0,
-            seed: 42,
-            exhaustiveness: 1,
-            num_modes: 1,
-            mc_steps: BudgetValue::Explicit(1),
-            local_evals: BudgetValue::Explicit(32),
-            cpu_budget: CpuThreadBudget {
-                threads: 1,
-                source: CpuThreadSource::Explicit,
-            },
-            optimizer: OptimizerVariant::Opt00Bfgs,
-            auto_optimizer: false,
-            scoring: ScoringKind::Vina,
-            spacing: 0.5,
-            overwrite: false,
-            opt_ins: SearchOptIns::default(),
-        };
+        let cfg = cpu_3ptb_args(1, BudgetValue::Explicit(32));
         let prepared = PreparedDock::prepare(&cfg).unwrap();
         let evaluator = CpuDirectEvaluator::new(&prepared.system, &prepared.heavy_indices);
         let crystal_world = Pose {
@@ -10443,10 +10448,8 @@ mod tests {
 
     #[test]
     fn homogeneous_batch_key_distinguishes_pdbqt_content_with_identical_fdmol() {
-        let receptor_fdmol = fixture("pdb_complexes/3ptb/receptor.fdmol");
         let ligand_fdmol = fixture("pdb_complexes/3ptb/ligand.fdmol");
         let ligand_pdbqt = fixture("pdb_complexes/3ptb/ligand.pdbqt");
-        let box_path = fixture("pdb_complexes/3ptb/box.json");
 
         // Strip optional `input_sha256` so the `.fdmol` manifest bytes are identical
         // across both directories and only the referenced PDBQT file differs.
@@ -10472,31 +10475,8 @@ mod tests {
         fs::write(d2.join("ligand.pdbqt"), &alt_pdbqt).unwrap();
 
         let make_cfg = |lig: &Path| DockArgs {
-            receptor_path: receptor_fdmol.to_str().unwrap().to_owned(),
             ligand_path: lig.to_str().unwrap().to_owned(),
-            out_dir: "unused".to_owned(),
-            box_spec: BoxSpec::JsonFile(box_path.to_str().unwrap().to_owned()),
-            backend: BackendKind::Cpu,
-            cuda_mapping: CudaMappingKind::Auto,
-            resident_mc: false,
-            search_strategy: SearchStrategyKind::Mc,
-            rmsd_metric: RmsdMetricKind::Direct,
-            device_ordinal: 0,
-            seed: 42,
-            exhaustiveness: 1,
-            num_modes: 1,
-            mc_steps: BudgetValue::Explicit(1),
-            local_evals: BudgetValue::Explicit(8),
-            cpu_budget: CpuThreadBudget {
-                threads: 1,
-                source: CpuThreadSource::Explicit,
-            },
-            optimizer: OptimizerVariant::Opt00Bfgs,
-            auto_optimizer: false,
-            scoring: ScoringKind::Vina,
-            spacing: 0.5,
-            overwrite: false,
-            opt_ins: SearchOptIns::default(),
+            ..cpu_3ptb_args(1, BudgetValue::Explicit(8))
         };
 
         let p1 = PreparedDock::prepare(&make_cfg(&d1.join("ligand.fdmol"))).unwrap();
@@ -11095,35 +11075,9 @@ mod tests {
 
     #[test]
     fn symmetry_rmsd_metric_enumerates_3ptb_automorphisms_and_post_minimize_reclusters() {
-        let receptor_path = fixture("pdb_complexes/3ptb/receptor.fdmol");
-        let ligand_path = fixture("pdb_complexes/3ptb/ligand.fdmol");
-        let box_path = fixture("pdb_complexes/3ptb/box.json");
         let cfg = DockArgs {
-            receptor_path: receptor_path.to_str().unwrap().to_owned(),
-            ligand_path: ligand_path.to_str().unwrap().to_owned(),
-            out_dir: "unused".to_owned(),
-            box_spec: BoxSpec::JsonFile(box_path.to_str().unwrap().to_owned()),
-            backend: BackendKind::Cpu,
-            cuda_mapping: CudaMappingKind::Auto,
-            resident_mc: false,
-            search_strategy: SearchStrategyKind::Mc,
             rmsd_metric: RmsdMetricKind::Symmetry,
-            device_ordinal: 0,
-            seed: 42,
-            exhaustiveness: 1,
-            num_modes: 4,
-            mc_steps: BudgetValue::Explicit(1),
-            local_evals: BudgetValue::Explicit(64),
-            cpu_budget: CpuThreadBudget {
-                threads: 1,
-                source: CpuThreadSource::Explicit,
-            },
-            optimizer: OptimizerVariant::Opt00Bfgs,
-            auto_optimizer: false,
-            scoring: ScoringKind::Vina,
-            spacing: 0.5,
-            overwrite: false,
-            opt_ins: SearchOptIns::default(),
+            ..cpu_3ptb_args(4, BudgetValue::Explicit(64))
         };
         let prepared = PreparedDock::prepare(&cfg).unwrap();
         match &prepared.search_cfg.rmsd_metric {
@@ -11199,36 +11153,12 @@ mod tests {
 
     #[test]
     fn strict_canonical_rescore_excludes_rejected_poses_and_never_fabricates() {
-        let fixture_path = |name: &str| fixture(&format!("pdb_complexes/3ptb/{name}"));
         let cfg_for = |canonical: bool| DockArgs {
-            receptor_path: fixture_path("receptor.fdmol").to_str().unwrap().to_owned(),
-            ligand_path: fixture_path("ligand.fdmol").to_str().unwrap().to_owned(),
-            out_dir: "unused".to_owned(),
-            box_spec: BoxSpec::JsonFile(fixture_path("box.json").to_str().unwrap().to_owned()),
-            backend: BackendKind::Cpu,
-            cuda_mapping: CudaMappingKind::Auto,
-            resident_mc: false,
-            search_strategy: SearchStrategyKind::Mc,
-            rmsd_metric: RmsdMetricKind::Direct,
-            device_ordinal: 0,
-            seed: 42,
-            exhaustiveness: 1,
-            num_modes: 4,
-            mc_steps: BudgetValue::Explicit(1),
-            local_evals: BudgetValue::Explicit(64),
-            cpu_budget: CpuThreadBudget {
-                threads: 1,
-                source: CpuThreadSource::Explicit,
-            },
-            optimizer: OptimizerVariant::Opt00Bfgs,
-            auto_optimizer: false,
-            scoring: ScoringKind::Vina,
-            spacing: 0.5,
-            overwrite: false,
             opt_ins: SearchOptIns {
                 canonical_results: canonical,
                 ..SearchOptIns::default()
             },
+            ..cpu_3ptb_args(4, BudgetValue::Explicit(64))
         };
         let strict = PreparedDock::prepare(&cfg_for(true)).unwrap();
         let legacy = PreparedDock::prepare(&cfg_for(false)).unwrap();

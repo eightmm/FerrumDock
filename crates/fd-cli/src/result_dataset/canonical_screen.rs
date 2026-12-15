@@ -1534,15 +1534,58 @@ mod tests {
         )
     }
 
-    #[test]
-    fn loaded_byte_cap_rolls_back_and_retains_distinct_checksum_free_conformers() {
+    fn canonical_cpu_args(
+        receptor: &Path,
+        ligand: &Path,
+        out_dir: &Path,
+        box_path: &Path,
+        dataset: &Path,
+    ) -> crate::dock::DockArgs {
         use crate::dock::{
-            BackendKind, BoxSpec, BudgetValue, CudaMappingKind, DockArgs, DockGrid, EnsemblePoses,
-            PreparedDock, RefineDirectMode, RefinementSpend, RmsdMetricKind, ScoringKind,
-            SearchOptIns, SearchStrategyKind, TotalClock,
+            BackendKind, BoxSpec, BudgetValue, CudaMappingKind, DockArgs, RmsdMetricKind,
+            ScoringKind, SearchOptIns, SearchStrategyKind,
         };
         use fd_optim::mc_search::OptimizerVariant;
         use fd_scoring::{CpuThreadBudget, CpuThreadSource};
+
+        DockArgs {
+            receptor_path: receptor.to_string_lossy().into_owned(),
+            ligand_path: ligand.to_string_lossy().into_owned(),
+            out_dir: out_dir.to_string_lossy().into_owned(),
+            box_spec: BoxSpec::JsonFile(box_path.to_string_lossy().into_owned()),
+            backend: BackendKind::Cpu,
+            cuda_mapping: CudaMappingKind::Auto,
+            resident_mc: false,
+            search_strategy: SearchStrategyKind::Mc,
+            rmsd_metric: RmsdMetricKind::Direct,
+            device_ordinal: 0,
+            seed: 7,
+            exhaustiveness: 1,
+            num_modes: 1,
+            mc_steps: BudgetValue::Explicit(1),
+            local_evals: BudgetValue::Explicit(16),
+            cpu_budget: CpuThreadBudget {
+                threads: 1,
+                source: CpuThreadSource::Explicit,
+            },
+            optimizer: OptimizerVariant::Opt00Bfgs,
+            auto_optimizer: false,
+            scoring: ScoringKind::Vina,
+            spacing: 1.0,
+            overwrite: true,
+            opt_ins: SearchOptIns {
+                parquet_dir: Some(dataset.to_path_buf()),
+                canonical_results: true,
+                ..SearchOptIns::default()
+            },
+        }
+    }
+
+    #[test]
+    fn loaded_byte_cap_rolls_back_and_retains_distinct_checksum_free_conformers() {
+        use crate::dock::{
+            DockGrid, EnsemblePoses, PreparedDock, RefineDirectMode, RefinementSpend, TotalClock,
+        };
 
         let scratch = Scratch::new("fd-canon-screen-bytecap");
         let root = &scratch.0;
@@ -1587,37 +1630,7 @@ mod tests {
         let make_cfg = |id: &str, lig: &Path| {
             let out_dir = root.join(format!("out-{id}"));
             std::fs::create_dir_all(&out_dir).unwrap();
-            DockArgs {
-                receptor_path: rec_path.to_string_lossy().into_owned(),
-                ligand_path: lig.to_string_lossy().into_owned(),
-                out_dir: out_dir.to_string_lossy().into_owned(),
-                box_spec: BoxSpec::JsonFile(box_path.to_string_lossy().into_owned()),
-                backend: BackendKind::Cpu,
-                cuda_mapping: CudaMappingKind::Auto,
-                resident_mc: false,
-                search_strategy: SearchStrategyKind::Mc,
-                rmsd_metric: RmsdMetricKind::Direct,
-                device_ordinal: 0,
-                seed: 7,
-                exhaustiveness: 1,
-                num_modes: 1,
-                mc_steps: BudgetValue::Explicit(1),
-                local_evals: BudgetValue::Explicit(16),
-                cpu_budget: CpuThreadBudget {
-                    threads: 1,
-                    source: CpuThreadSource::Explicit,
-                },
-                optimizer: OptimizerVariant::Opt00Bfgs,
-                auto_optimizer: false,
-                scoring: ScoringKind::Vina,
-                spacing: 1.0,
-                overwrite: true,
-                opt_ins: SearchOptIns {
-                    parquet_dir: Some(dataset.clone()),
-                    canonical_results: true,
-                    ..SearchOptIns::default()
-                },
-            }
+            canonical_cpu_args(&rec_path, lig, &out_dir, &box_path, &dataset)
         };
 
         let prep_a = PreparedDock::prepare(&make_cfg("a", &lig_a)).unwrap();
@@ -1838,12 +1851,8 @@ mod tests {
     #[test]
     fn resolved_request_digest_distinguishes_checksum_free_coordinates_and_pdbqt_bytes() {
         use crate::dock::{
-            BackendKind, BoxSpec, BudgetValue, CudaMappingKind, DockArgs, DockGrid, EnsemblePoses,
-            PreparedDock, RefineDirectMode, RefinementSpend, RmsdMetricKind, ScoringKind,
-            SearchOptIns, SearchStrategyKind, TotalClock,
+            DockGrid, EnsemblePoses, PreparedDock, RefineDirectMode, RefinementSpend, TotalClock,
         };
-        use fd_optim::mc_search::OptimizerVariant;
-        use fd_scoring::{CpuThreadBudget, CpuThreadSource};
 
         let scratch = Scratch::new("fd-canon-screen-resolved-req-digest");
         let root = &scratch.0;
@@ -1903,37 +1912,7 @@ mod tests {
                     .unwrap();
             let out_dir = root.join(format!("out-{tag}"));
             std::fs::create_dir_all(&out_dir).unwrap();
-            let cfg = DockArgs {
-                receptor_path: rec.to_string_lossy().into_owned(),
-                ligand_path: lig.to_string_lossy().into_owned(),
-                out_dir: out_dir.to_string_lossy().into_owned(),
-                box_spec: BoxSpec::JsonFile(box_path.to_string_lossy().into_owned()),
-                backend: BackendKind::Cpu,
-                cuda_mapping: CudaMappingKind::Auto,
-                resident_mc: false,
-                search_strategy: SearchStrategyKind::Mc,
-                rmsd_metric: RmsdMetricKind::Direct,
-                device_ordinal: 0,
-                seed: 7,
-                exhaustiveness: 1,
-                num_modes: 1,
-                mc_steps: BudgetValue::Explicit(1),
-                local_evals: BudgetValue::Explicit(16),
-                cpu_budget: CpuThreadBudget {
-                    threads: 1,
-                    source: CpuThreadSource::Explicit,
-                },
-                optimizer: OptimizerVariant::Opt00Bfgs,
-                auto_optimizer: false,
-                scoring: ScoringKind::Vina,
-                spacing: 1.0,
-                overwrite: true,
-                opt_ins: SearchOptIns {
-                    parquet_dir: Some(dataset.clone()),
-                    canonical_results: true,
-                    ..SearchOptIns::default()
-                },
-            };
+            let cfg = canonical_cpu_args(rec, lig, &out_dir, &box_path, &dataset);
             let prep = PreparedDock::prepare(&cfg).unwrap();
             let grid = DockGrid::build_for_dock(&prep, None).unwrap();
             let run = prep.search(&grid, None, grid.charge).unwrap();

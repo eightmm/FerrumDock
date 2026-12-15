@@ -619,7 +619,7 @@ class TestJournalBounds(JournalTestCase):
         records = out / "runs.jsonl.xz"
         good = records.read_bytes()
         expected = RUN.lzma.decompress(good)
-        for name, payload in (("bomb", RUN.lzma.compress(b"\0" * (1 << 28))),
+        for name, payload in (("bomb", RUN.lzma.compress(bytes(1 << 28), preset=0)),
                               ("trailing data", good + b"\0"),
                               ("short", RUN.lzma.compress(expected[:-1]))):
             with self.subTest(name):
