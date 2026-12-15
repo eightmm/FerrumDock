@@ -202,6 +202,59 @@ and include the observed peak ready-queue wait per wave. The validator
 requires each wave to drain and checks that the disjoint planned IDs cover
 the full request, with exactly one matching terminal ID per task.
 
+### Optional stage profile
+
+`screen --profile-stages` adds `stage_profile_ms` to `batch_manifest.json`.
+When it is present, the summary carries a `stage_profile` object on the
+measured row and the Markdown report adds a "Stage profiles" section. Batches
+without it remain valid evidence. The profile is descriptive and never affects
+the gate.
+
+| Field | Meaning | Present |
+| --- | --- | --- |
+| `total_ms` | Elapsed time from the start of the native screen command until its tasks finish, before final batch and dataset publication | Every profile |
+| `stage_profile_ms` | Summed intervals by native stage name, for measured stages only | Every profile, possibly empty |
+| `stage_timing_ms` | Summed task phases, failed grid builds and CUDA kernel/transfer times (`*_ms_total`) | Every profile |
+| `managed_host_charge_peak_bytes` | Peak scheduler host charge | CPU and one-device runs only |
+| `verified_tasks_reused` | Committed tasks restored from the journal, an integer from 0 to `tasks_total` | Journaled runs only |
+| `mixed_timing_scope` | Scope of each timing and charge field, added by the qualifier | When at least one task was reused |
+
+`total_ms` is captured before the command publishes `batch_summary.tsv`,
+`batch_manifest.json` and any Parquet dataset, so it excludes that work.
+`metrics.wall_seconds` covers the whole invocation, from process launch to exit,
+including startup and final publication. Use `wall_seconds` for throughput and
+do not treat the two values as the same interval.
+
+Stage and phase sums can overlap across workers, tasks and nested intervals.
+They can exceed `total_ms` or wall time and must not be added together or read
+as a critical path. Managed host charge is scheduler accounting. Use
+`metrics.host_rss_bytes` for measured process RSS.
+
+After a resume with reused tasks, `stage_timing_ms` sums the records of reused
+and current tasks, except `grid_build_failed_ms_total`. That field, `total_ms`,
+`stage_profile_ms` and the managed host charge cover the current invocation
+only. Do not derive stage shares or overhead across the two scopes.
+
+JSON keeps the manifest's millisecond values. Markdown prints the stage table
+at the same precision and rounds the run overview to four significant digits.
+
+To read the breakdown of one native batch collected with `--profile-stages`,
+pass its manifest to the existing module from the repository root:
+
+```sh
+PYTHONPATH=benchmarks python3 -B -c '
+import json, sys
+from pathlib import Path
+import ops_qualification as ops
+batch = ops.read_json(Path(sys.argv[1]))
+print(json.dumps(ops.stage_profile(batch, batch["configuration"]["devices"]), indent=2))
+' "$RUN_ROOT/smoke/batch_manifest.json"
+```
+
+This prints `null` for a batch without `--profile-stages`. It checks the profile
+fields only. For audited evidence, use `--mode report` and read
+`rows[].stage_profile` from the JSON summary.
+
 ## Restart and fault evidence format
 
 `--mode fault-check` reads an object with `schema: "fd-ops-recovery-v1"` and a
