@@ -64,14 +64,10 @@ pub(super) fn stage(path: &Path, run_id: &str, chunk: &Chunk) -> Result<publicat
     chunk.validate(run_id)?;
     let mut tables = Vec::new();
     for kind in TableKind::ALL {
-        let rows = chunk.table_rows(*kind, CHUNK);
-        if rows.len() > codec::row_cap(*kind) {
+        if chunk.row_count(*kind) > codec::row_cap(*kind) {
             return Err(format!("{} exceeds the canonical chunk row cap", kind.as_str()).into());
         }
-        tables.push((
-            kind.as_str(),
-            codec::table_batches(*kind, &rows, run_id, CHUNK)?,
-        ));
+        tables.push((kind.as_str(), chunk.table_batches(*kind, run_id, CHUNK)?));
     }
     stage_dataset(path, SCHEMA_ID, run_id, "completed", tables)
 }
