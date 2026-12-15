@@ -1,0 +1,18 @@
+{
+  "job_id": 4213,
+  "workspace": {
+    "passed": 1545,
+    "failed": 0,
+    "ignored": 87
+  },
+  "python": {
+    "tools": {
+      "run": 47,
+      "skipped": 0
+    },
+    "bench": {
+      "run": 424,
+      "skipped": 4
+    }
+  }
+}

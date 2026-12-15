@@ -1,0 +1,32 @@
+3ptb compact nodes=[28, 28, 28] maps=7 spacing=0.375 center=Vec3 { x: -1.9765000000000001, y: 14.112, z: 16.322499999999998 } size=Vec3 { x: 10.0, y: 10.0, z: 10.0 }
+cpu_fp64=-3.962597841442 cuda=-3.962598323822 total_residual=-0.000000482380
+fp64_on_cuda_maps=-3.962598425794 construction_residual=-0.000000584352 lookup_residual=+0.000000101972
+fp64_on_cuda_maps_packed_lookup=-3.962598622158 packed_input_residual=-0.000000196364 residual_after_packing=+0.000000298336
+fp32_lookup_emulation_unfused=-3.962598085403 emulation_minus_packed_fp64=+0.000000536754 device_minus_emulation=-0.000000238419
+cpu_maps_packed_input=-3.962598037807 cpu_packing_residual=-0.000000196365 packed_cpu_cuda_map_residual=-0.000000584351
+fp32_fused_lookup=-3.962598085403 device_minus_fused_emulation=-0.000000238419 fp32_kahan_lookup=-3.962598562241 kahan_minus_cpu=-0.000000720799
+fp64_corner_dot=-3.962598665461 corner_dot_minus_cpu=-0.000000824019 corner_dot_f32_minus_cpu=-0.000000720799 full_packed_fp64_f32_minus_cpu=-0.000000720799
+10gs compact nodes=[39, 33, 33] maps=9 spacing=0.375 center=Vec3 { x: 10.771, y: 6.672000000000001, z: 27.317 } size=Vec3 { x: 14.0, y: 12.0, z: 12.0 }
+cpu_fp64=558.846543479457 cuda=558.846496582031 total_residual=-0.000046897426
+fp64_on_cuda_maps=558.846525946354 construction_residual=-0.000017533104 lookup_residual=-0.000029364322
+fp64_on_cuda_maps_packed_lookup=558.846266332354 packed_input_residual=-0.000259613999 residual_after_packing=+0.000230249677
+fp32_lookup_emulation_unfused=558.845825195312 emulation_minus_packed_fp64=-0.000441137042 device_minus_emulation=+0.000671386719
+cpu_maps_packed_input=558.846283865752 cpu_packing_residual=-0.000259613705 packed_cpu_cuda_map_residual=-0.000017533398
+fp32_fused_lookup=558.845825195312 device_minus_fused_emulation=+0.000671386719 fp32_kahan_lookup=558.846252441406 kahan_minus_cpu=-0.000291038051
+fp64_corner_dot=558.846272232357 corner_dot_minus_cpu=-0.000271247101 corner_dot_f32_minus_cpu=-0.000291038051 full_packed_fp64_f32_minus_cpu=-0.000291038051
+3ptb wide nodes=[41, 41, 41] maps=7 spacing=0.5 center=Vec3 { x: -1.8555, y: 14.366, z: 16.748 } size=Vec3 { x: 20.0, y: 20.0, z: 20.0 }
+cpu_fp64=-2.205446957427 cuda=-2.205447196960 total_residual=-0.000000239533
+fp64_on_cuda_maps=-2.205447393720 construction_residual=-0.000000436293 lookup_residual=+0.000000196759
+fp64_on_cuda_maps_packed_lookup=-2.205452130117 packed_input_residual=-0.000004736398 residual_after_packing=+0.000004933157
+fp32_lookup_emulation_unfused=-2.205451965332 emulation_minus_packed_fp64=+0.000000164785 device_minus_emulation=+0.000004768372
+cpu_maps_packed_input=-2.205451693824 cpu_packing_residual=-0.000004736397 packed_cpu_cuda_map_residual=-0.000000436293
+fp32_fused_lookup=-2.205451965332 device_minus_fused_emulation=+0.000004768372 fp32_kahan_lookup=-2.205452203751 kahan_minus_cpu=-0.000005246324
+fp64_corner_dot=-2.205452058265 corner_dot_minus_cpu=-0.000005100838 corner_dot_f32_minus_cpu=-0.000005007905 full_packed_fp64_f32_minus_cpu=-0.000005246324
+10gs wide nodes=[42, 41, 41] maps=9 spacing=0.5 center=Vec3 { x: 10.414, y: 6.174, z: 27.5935 } size=Vec3 { x: 20.328, y: 20.0, z: 20.0 }
+cpu_fp64=2167.739320013253 cuda=2167.739746093750 total_residual=+0.000426080497
+fp64_on_cuda_maps=2167.739899775236 construction_residual=+0.000579761983 lookup_residual=-0.000153681486
+fp64_on_cuda_maps_packed_lookup=2167.737071257681 packed_input_residual=-0.002828517555 residual_after_packing=+0.002674836069
+fp32_lookup_emulation_unfused=2167.736572265625 emulation_minus_packed_fp64=-0.000498992056 device_minus_emulation=+0.003173828125
+cpu_maps_packed_input=2167.736491493871 cpu_packing_residual=-0.002828519382 packed_cpu_cuda_map_residual=+0.000579763810
+fp32_fused_lookup=2167.736572265625 device_minus_fused_emulation=+0.003173828125 fp32_kahan_lookup=2167.737060546875 kahan_minus_cpu=-0.002259466378
+fp64_corner_dot=2167.737093294256 corner_dot_minus_cpu=-0.002226718997 corner_dot_f32_minus_cpu=-0.002259466378 full_packed_fp64_f32_minus_cpu=-0.002259466378

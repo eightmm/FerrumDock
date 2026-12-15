@@ -1,0 +1,23 @@
+{
+  "commit": "cda025cea00b9e36bc316896e1e0e970bed070d4",
+  "binary_sha256": "ba6a9041a91f4c5267a13adf7293afd1dffd140f13390c961e6f606ac44c83de",
+  "bundled_ptx": {
+    "path": "kernels/rust-ptx/fd_cuda_kernels.ptx",
+    "sha256": "2587d7c3f22f189c84c8559f5d1d0efc91e95aff760744126e35bb08f13528b2",
+    "manifest_sha256": "6700f082151bbbf82c3d100cdf8bf6d5f1c3cb0c28765cf2425e728bc8515373",
+    "ptx_isa_version": "7.0",
+    "ptx_target": "sm_75"
+  },
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.1\nLLVM version: 23.1.5",
+  "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+  "slurm_job_id": "4198",
+  "slurm_node": "server3",
+  "cpu_affinity": [
+    12
+  ],
+  "cuda_visible_devices": "0",
+  "slurm_step_gpus": "1",
+  "driver_max_cuda_version_reported_by_smi": "13.2",
+  "gpu_inventory_csv": "index, name, driver_version, compute_cap, memory.total [MiB]\n0, NVIDIA GeForce RTX 5070 Ti, 595.99.02, 12.0, 16303 MiB",
+  "oracle_fixture_supplied": true
+}

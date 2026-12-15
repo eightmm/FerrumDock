@@ -1,0 +1,10 @@
+3ptb nodes=[28, 28, 28] maps=7 spacing=0.375
+cpu_fp64=-3.962597841442 cuda=-3.962598323822 total_residual=-0.000000482380
+fp64_on_cuda_maps=-3.962598434153 construction_residual=-0.000000592711 lookup_residual=+0.000000110331
+fp64_on_cuda_maps_packed_lookup=-3.962598630517 packed_input_residual=-0.000000196364 residual_after_packing=+0.000000306695
+fp32_lookup_emulation_unfused=-3.962598085403 emulation_minus_packed_fp64=+0.000000545114 device_minus_emulation=-0.000000238419
+10gs nodes=[39, 33, 33] maps=9 spacing=0.375
+cpu_fp64=558.846543479457 cuda=558.847656250000 total_residual=+0.001112770543
+fp64_on_cuda_maps=558.848407619434 construction_residual=+0.001864139976 lookup_residual=-0.000751369434
+fp64_on_cuda_maps_packed_lookup=558.848148005670 packed_input_residual=-0.000259613764 residual_after_packing=-0.000491755670
+fp32_lookup_emulation_unfused=558.847656250000 emulation_minus_packed_fp64=-0.000491755670 device_minus_emulation=+0.000000000000

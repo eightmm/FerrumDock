@@ -1,0 +1,5 @@
+Generating SQLite file target/ad4-cuda/score-grid-4215/profiles/nsys-3ptb.sqlite from target/ad4-cuda/score-grid-4215/profiles/nsys-3ptb.nsys-rep
+Processing [target/ad4-cuda/score-grid-4215/profiles/nsys-3ptb.sqlite] with [/opt/nvidia/nsight-systems/2025.5.2/host-linux-x64/reports/cuda_gpu_kern_sum.py]...
+Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name
+100.0,52014487,1,52014487.0,52014487.0,52014487,52014487,0.0,fd_ad4_analytic_grid_f32
+0.0,20864,1,20864.0,20864.0,20864,20864,0.0,fd_ad4_grid_pose_f32

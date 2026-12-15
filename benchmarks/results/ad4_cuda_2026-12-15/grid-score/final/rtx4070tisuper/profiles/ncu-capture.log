@@ -1,0 +1,33 @@
+==PROF== Connected to process 3506506 (target/ad4-cuda/score-grid-4215/build/release/ferrumdock)
+==ERROR== ERR_NVGPUCTRPERM - The user does not have permission to access NVIDIA GPU Performance Counters on the target device 0. For instructions on enabling permissions and to get more information see https://developer.nvidia.com/ERR_NVGPUCTRPERM
+CUDA analytic radial AD4 grid scoring
+backend = cuda
+device_ordinal = 0
+precision = fp32
+ptx_source = rust-bundled
+ptx_sha256 = bbd56e18b4f32c31d7ebf1887c3335be696ed799e1aea9010c80f9bfa46daa2a
+energy_only_evaluations = 1
+joint_evaluations = 0
+local_optimizer_evaluations = 0
+scoring = ad4
+evaluation_mode = grid
+pose = identity
+energy_unit = kcal/mol
+box_center_angstrom = -1.8555,14.366,16.748
+box_size_angstrom = 20,20,20
+grid_source = native-analytic
+grid_geometry_precision = fp64
+grid_spacing_angstrom = 0.5
+grid_value_count = 482447
+box_penalty_kcal_mol = 0.000000000000
+receptor_ad4_sites = 2010
+ligand_ad4_sites = 12
+intermolecular_ad4_kcal_mol = -2.205447196960
+torsdof_used = 1
+torsional_entropy_kcal_mol = 0.298300000000
+ad4_inter_plus_tors_kcal_mol = -1.907147196960
+score_direction = lower-is-better
+intramolecular_pairs = 21
+intramolecular_ad4_kcal_mol = 0.057640764862
+The reported AD4 score uses the intermolecular sum plus torsional entropy.
+==PROF== Disconnected from process 3506506

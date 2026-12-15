@@ -1,0 +1,316 @@
+ptxas info    : 740 bytes gmem, 120 bytes cmem[4]
+ptxas info    : Compiling entry function 'fd_vina_population_solve_bfgs_thread_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_population_solve_bfgs_thread_f32
+    80 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 222 registers, used 0 barriers, 80 bytes cumulative stack size, 528 bytes cmem[0], 272 bytes cmem[2]
+ptxas info    : Compile time = 309.729 ms
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__run_bfgs_thread
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_vina_population_lga_value_thread_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_population_lga_value_thread_f32
+    72 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 80 registers, used 0 barriers, 72 bytes cumulative stack size, 448 bytes cmem[0]
+ptxas info    : Compile time = 20.332 ms
+ptxas info    : Function properties for _RNCNvNtCsgHZqIDn04hm_15fd_cuda_kernels20population_lga_value88cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fd_vina_population_lga_value_thread_f32s_0B5_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_vina_pair_batch_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_pair_batch_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 29 registers, used 0 barriers, 388 bytes cmem[0]
+ptxas info    : Compile time = 8.481 ms
+ptxas info    : Compiling entry function 'fd_vina_mc_chunk_warp_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_mc_chunk_warp_f32
+    1272 bytes stack frame, 324 bytes spill stores, 340 bytes spill loads
+ptxas info    : Used 255 registers, used 1 barriers, 1272 bytes cumulative stack size, 576 bytes cmem[0], 272 bytes cmem[2]
+ptxas info    : Compile time = 947.035 ms
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt18run_bfgs_group_cfgKb0_EB4_
+    0 bytes stack frame, 224 bytes spill stores, 224 bytes spill loads
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt19run_lbfgs_group_cfgKb0_EB4_
+    0 bytes stack frame, 216 bytes spill stores, 216 bytes spill loads
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt21eval_chart_pose_groupKb0_EB4_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__run_opt_for_mc
+    0 bytes stack frame, 0 bytes spill stores, 4 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_vina_mc_chunk_ragged_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_mc_chunk_ragged_f32
+    1592 bytes stack frame, 188 bytes spill stores, 4 bytes spill loads
+ptxas info    : Used 255 registers, used 0 barriers, 1592 bytes cumulative stack size, 572 bytes cmem[0], 272 bytes cmem[2]
+ptxas info    : Compile time = 917.083 ms
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt12run_mc_chunkKb1_EB4_
+    0 bytes stack frame, 432 bytes spill stores, 1084 bytes spill loads
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt18run_bfgs_group_cfgKb0_EB4_
+    0 bytes stack frame, 240 bytes spill stores, 272 bytes spill loads
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt19run_lbfgs_group_cfgKb0_EB4_
+    0 bytes stack frame, 216 bytes spill stores, 216 bytes spill loads
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt21eval_chart_pose_groupKb0_EB4_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__run_opt_for_mc
+    0 bytes stack frame, 0 bytes spill stores, 4 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_vina_mc_chunk_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_mc_chunk_f32
+    1408 bytes stack frame, 20 bytes spill stores, 4 bytes spill loads
+ptxas info    : Used 255 registers, used 0 barriers, 1408 bytes cumulative stack size, 576 bytes cmem[0], 272 bytes cmem[2]
+ptxas info    : Compile time = 875.044 ms
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt12run_mc_chunkKb1_EB4_
+    0 bytes stack frame, 428 bytes spill stores, 636 bytes spill loads
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt18run_bfgs_group_cfgKb0_EB4_
+    0 bytes stack frame, 224 bytes spill stores, 224 bytes spill loads
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt19run_lbfgs_group_cfgKb0_EB4_
+    0 bytes stack frame, 216 bytes spill stores, 216 bytes spill loads
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt21eval_chart_pose_groupKb0_EB4_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__run_opt_for_mc
+    0 bytes stack frame, 0 bytes spill stores, 4 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_vina_local_opt_ragged_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_local_opt_ragged_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 233 registers, used 0 barriers, 516 bytes cmem[0], 272 bytes cmem[2]
+ptxas info    : Compile time = 293.839 ms
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__run_bfgs_thread
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_vina_local_opt_lbfgs_warp_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_local_opt_lbfgs_warp_f32
+    560 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 171 registers, used 0 barriers, 560 bytes cumulative stack size, 520 bytes cmem[0], 224 bytes cmem[2]
+ptxas info    : Compile time = 270.784 ms
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt19run_lbfgs_group_cfgKb0_EB4_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt21eval_chart_pose_groupKb0_EB4_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_vina_local_opt_lbfgs_thread_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_local_opt_lbfgs_thread_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 198 registers, used 0 barriers, 520 bytes cmem[0], 272 bytes cmem[2]
+ptxas info    : Compile time = 296.708 ms
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_vina_local_opt_lbfgs_block_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_local_opt_lbfgs_block_f32
+    560 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 174 registers, used 1 barriers, 560 bytes cumulative stack size, 32 bytes smem, 520 bytes cmem[0], 224 bytes cmem[2]
+ptxas info    : Compile time = 314.844 ms
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt19run_lbfgs_group_cfgKb1_EB4_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt21eval_chart_pose_groupKb1_EB4_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_vina_local_opt_cautious_lbfgs_thread_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_local_opt_cautious_lbfgs_thread_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 223 registers, used 0 barriers, 520 bytes cmem[0], 272 bytes cmem[2]
+ptxas info    : Compile time = 317.050 ms
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_vina_local_opt_bfgs_warp_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_local_opt_bfgs_warp_f32
+    560 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 196 registers, used 0 barriers, 560 bytes cumulative stack size, 520 bytes cmem[0], 224 bytes cmem[2]
+ptxas info    : Compile time = 268.175 ms
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt18run_bfgs_group_cfgKb0_EB4_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt21eval_chart_pose_groupKb0_EB4_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_vina_local_opt_bfgs_thread_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_local_opt_bfgs_thread_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 222 registers, used 0 barriers, 520 bytes cmem[0], 272 bytes cmem[2]
+ptxas info    : Compile time = 287.274 ms
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__run_bfgs_thread
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_vina_local_opt_bfgs_block_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_local_opt_bfgs_block_f32
+    560 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 193 registers, used 1 barriers, 560 bytes cumulative stack size, 32 bytes smem, 520 bytes cmem[0], 224 bytes cmem[2]
+ptxas info    : Compile time = 320.712 ms
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt18run_bfgs_group_cfgKb1_EB4_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels9local_opt21eval_chart_pose_groupKb1_EB4_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_vina_local_opt_adadelta_thread_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_local_opt_adadelta_thread_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 162 registers, used 0 barriers, 520 bytes cmem[0], 264 bytes cmem[2]
+ptxas info    : Compile time = 217.994 ms
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_vina_grid_pose_warp_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_grid_pose_warp_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 80 registers, used 0 barriers, 432 bytes cmem[0]
+ptxas info    : Compile time = 27.149 ms
+ptxas info    : Compiling entry function 'fd_vina_grid_pose_thread_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_grid_pose_thread_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, used 0 barriers, 432 bytes cmem[0]
+ptxas info    : Compile time = 21.089 ms
+ptxas info    : Compiling entry function 'fd_vina_grid_pose_block_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_grid_pose_block_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 72 registers, used 1 barriers, 16 bytes smem, 432 bytes cmem[0]
+ptxas info    : Compile time = 29.184 ms
+ptxas info    : Compiling entry function 'fd_vina_build_grid_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_build_grid_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 66 registers, used 1 barriers, 4608 bytes smem, 464 bytes cmem[0], 136 bytes cmem[2]
+ptxas info    : Compile time = 20.082 ms
+ptxas info    : Compiling entry function 'fd_vina_build_grid_checked_f32' for 'sm_89'
+ptxas info    : Function properties for fd_vina_build_grid_checked_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 66 registers, used 1 barriers, 4608 bytes smem, 472 bytes cmem[0], 136 bytes cmem[2]
+ptxas info    : Compile time = 20.240 ms
+ptxas info    : Compiling entry function 'fd_population_lga_update_opt00' for 'sm_89'
+ptxas info    : Function properties for fd_population_lga_update_opt00
+    408 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 157 registers, used 0 barriers, 408 bytes cumulative stack size, 544 bytes cmem[0]
+ptxas info    : Compile time = 144.778 ms
+ptxas info    : Function properties for _RINvMs0_NtCsgHZqIDn04hm_15fd_cuda_kernels21population_lga_updateNtB6_16LgaSearchRecords24observe_with_certificateQNCNvNtB8_28population_lga_update_device79cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fd_population_lga_update_opt00s3_0EB8_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels21population_lga_update18replace_generationNCINvNtB4_28population_lga_update_device12apply_cohortNCNvB1l_79cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fd_population_lga_update_opt00s2_0NCB2a_s3_0Es5_0EB4_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _RINvNtCsgHZqIDn04hm_15fd_cuda_kernels28population_lga_update_device12apply_cohortNCNvB2_79cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fd_population_lga_update_opt00s2_0NCB1j_s3_0EB4_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _RNCNvNtCsgHZqIDn04hm_15fd_cuda_kernels28population_lga_update_device79cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fd_population_lga_update_opt00s2_0B5_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _RNvMs0_NtCsgHZqIDn04hm_15fd_cuda_kernels21population_lga_updateNtB5_16LgaSearchRecords3new
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_population_lga_settle_opt00' for 'sm_89'
+ptxas info    : Function properties for fd_population_lga_settle_opt00
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers, 440 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 13.461 ms
+ptxas info    : Compiling entry function 'fd_population_lga_replay_accepted_f32' for 'sm_89'
+ptxas info    : Function properties for fd_population_lga_replay_accepted_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 68 registers, used 0 barriers, 560 bytes cmem[0], 144 bytes cmem[2]
+ptxas info    : Compile time = 36.735 ms
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_population_lga_prepare_generation_f32' for 'sm_89'
+ptxas info    : Function properties for fd_population_lga_prepare_generation_f32
+    224 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 160 registers, used 0 barriers, 224 bytes cumulative stack size, 560 bytes cmem[0], 192 bytes cmem[2]
+ptxas info    : Compile time = 200.627 ms
+ptxas info    : Function properties for __internal_trig_reduction_slowpathd
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__population_lga_prepare__Inputs__child
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__population_lga_prepare__Inputs__explicit
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_population_lga_materialize_value_f32' for 'sm_89'
+ptxas info    : Function properties for fd_population_lga_materialize_value_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers, 452 bytes cmem[0], 144 bytes cmem[2]
+ptxas info    : Compile time = 22.469 ms
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_population_diversity_f64' for 'sm_89'
+ptxas info    : Function properties for fd_population_diversity_f64
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 37 registers, used 1 barriers, 436 bytes cmem[0]
+ptxas info    : Compile time = 13.690 ms
+ptxas info    : Compiling entry function 'fd_population_csa_settle_opt00' for 'sm_89'
+ptxas info    : Function properties for fd_population_csa_settle_opt00
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers, 424 bytes cmem[0]
+ptxas info    : Compile time = 10.387 ms
+ptxas info    : Compiling entry function 'fd_population_csa_prepare_round_f32' for 'sm_89'
+ptxas info    : Function properties for fd_population_csa_prepare_round_f32
+    16 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 124 registers, used 0 barriers, 16 bytes cumulative stack size, 544 bytes cmem[0], 248 bytes cmem[2]
+ptxas info    : Compile time = 162.087 ms
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__population_csa_moves__CsaStreams__plan_parents
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__population_prepare__apply_move
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_population_csa_prepare_accepted_f64' for 'sm_89'
+ptxas info    : Function properties for fd_population_csa_prepare_accepted_f64
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers, 544 bytes cmem[0], 144 bytes cmem[2]
+ptxas info    : Compile time = 38.849 ms
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_population_csa_bank_update_f64' for 'sm_89'
+ptxas info    : Function properties for fd_population_csa_bank_update_f64
+    88 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 67 registers, used 0 barriers, 88 bytes cumulative stack size, 528 bytes cmem[0]
+ptxas info    : Compile time = 39.779 ms
+ptxas info    : Function properties for fd_cuda_kernels__population_csa__bank_offer
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_direct_pose_energy_f32' for 'sm_89'
+ptxas info    : Function properties for fd_direct_pose_energy_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 56 registers, used 1 barriers, 16 bytes smem, 412 bytes cmem[0]
+ptxas info    : Compile time = 28.554 ms
+ptxas info    : Compiling entry function 'fd_ad4_grid_pose_f32' for 'sm_89'
+ptxas info    : Function properties for fd_ad4_grid_pose_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 72 registers, used 0 barriers, 436 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 63.547 ms
+ptxas info    : Compiling entry function 'fd_ad4_grid_opt00_f32' for 'sm_89'
+ptxas info    : Function properties for fd_ad4_grid_opt00_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 172 registers, used 0 barriers, 524 bytes cmem[0], 280 bytes cmem[2]
+ptxas info    : Compile time = 284.105 ms
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__sincos_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'fd_ad4_direct_atoms_f32' for 'sm_89'
+ptxas info    : Function properties for fd_ad4_direct_atoms_f32
+    48 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 59 registers, used 1 barriers, 48 bytes cumulative stack size, 16 bytes smem, 404 bytes cmem[0]
+ptxas info    : Compile time = 31.928 ms
+ptxas info    : Compiling entry function 'fd_ad4_analytic_grid_f32' for 'sm_89'
+ptxas info    : Function properties for fd_ad4_analytic_grid_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers, 388 bytes cmem[0]
+ptxas info    : Compile time = 12.395 ms
