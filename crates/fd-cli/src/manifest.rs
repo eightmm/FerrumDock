@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::Path;
 
 use fd_chem::{sha256_hex, PreparedMolecule};
@@ -400,7 +400,11 @@ pub(crate) fn json_escape(s: &str) -> String {
     out
 }
 
-pub(crate) fn write_cpu_thread_budget(out: &mut String, indent: &str, budget: CpuThreadBudget) {
+pub(crate) fn write_cpu_thread_budget(
+    out: &mut (impl std::fmt::Write + ?Sized),
+    indent: &str,
+    budget: CpuThreadBudget,
+) {
     let _ = writeln!(out, "{indent}\"cpu_threads\": {},", budget.threads);
     let _ = writeln!(
         out,
@@ -1587,6 +1591,75 @@ pub fn write_atomic_artifact(
     })
 }
 
+/// `fmt::Write` sink over a buffered writer that remembers the first I/O error,
+/// so formatters that ignore `fmt::Result` still cannot lose a failed write.
+struct CheckedSink<W: io::Write> {
+    writer: io::BufWriter<W>,
+    error: Option<io::Error>,
+}
+
+impl<W: io::Write> std::fmt::Write for CheckedSink<W> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        if self.error.is_some() {
+            return Err(std::fmt::Error);
+        }
+        self.writer.write_all(text.as_bytes()).map_err(|error| {
+            self.error = Some(error);
+            std::fmt::Error
+        })
+    }
+}
+
+/// Stream `emit` into a never-before-existing temporary file in `out_dir`, then
+/// rename it over `name`. Only a fully written and flushed file is renamed; the
+/// temporary file this call created is removed on every error.
+pub(crate) fn stream_atomic_artifact<W: io::Write>(
+    out_dir: &Path,
+    name: &str,
+    wrap: impl FnOnce(fs::File) -> W,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    emit: impl FnOnce(&mut dyn std::fmt::Write) -> std::fmt::Result,
+) -> Result<(), ManifestWriteError> {
+    fs::create_dir_all(out_dir)?;
+    let (tmp_path, file) = (0..64)
+        .find_map(|attempt| {
+            let path = out_dir.join(format!(".tmp.{name}.{}.{attempt}", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => Some(Ok((path, file))),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
+                Err(error) => Some(Err(error)),
+            }
+        })
+        .unwrap_or_else(|| {
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "no unused temporary artifact name",
+            ))
+        })?;
+    let written = (|| {
+        let mut sink = CheckedSink {
+            writer: io::BufWriter::new(wrap(file)),
+            error: None,
+        };
+        let formatted = emit(&mut sink);
+        if let Some(error) = sink.error.take() {
+            return Err(error);
+        }
+        formatted.map_err(|_| io::Error::other("artifact formatter failed"))?;
+        sink.writer.flush()
+    })()
+    .and_then(|()| rename(&tmp_path, &out_dir.join(name)));
+    if let Err(error) = written {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1806,6 +1879,98 @@ mod tests {
         assert!(check_output_dir_writable(dir, &["manifest.json"], true).is_ok());
         fs::remove_file(path).unwrap();
         assert!(fs::read_dir(dir).unwrap().next().is_none());
+    }
+
+    /// Accepts at most `chunk` bytes per call and fails once `budget` bytes were
+    /// accepted (`write`) or on `flush`.
+    struct Faulty {
+        file: fs::File,
+        chunk: usize,
+        budget: usize,
+        fail_flush: bool,
+    }
+
+    impl io::Write for Faulty {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.budget == 0 {
+                return Err(io::Error::other("injected write failure"));
+            }
+            let take = buf.len().min(self.chunk).min(self.budget);
+            self.budget -= take;
+            self.file.write(&buf[..take])
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_flush {
+                return Err(io::Error::other("injected flush failure"));
+            }
+            self.file.flush()
+        }
+    }
+
+    fn stream_text(
+        dir: &Path,
+        budget: usize,
+        fail_flush: bool,
+        rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> Result<(), ManifestWriteError> {
+        stream_atomic_artifact(
+            dir,
+            "a.tsv",
+            |file| Faulty {
+                file,
+                chunk: 3,
+                budget,
+                fail_flush,
+            },
+            rename,
+            |out| {
+                for row in 0..4000 {
+                    writeln!(out, "row\t{row}\t{:.3}", f64::from(row) / 7.0)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn streamed_artifact_survives_short_writes_and_fails_closed() {
+        let scratch = Scratch::new("fd-stream-artifact");
+        let dir = &scratch.0;
+        let target = dir.join("a.tsv");
+        let stale = dir.join(format!(".tmp.a.tsv.{}.0", std::process::id()));
+        fs::write(&stale, b"foreign").unwrap();
+        stream_text(dir, usize::MAX, false, |from, to| fs::rename(from, to)).unwrap();
+        let mut expected = String::new();
+        for row in 0..4000 {
+            let _ = writeln!(expected, "row\t{row}\t{:.3}", f64::from(row) / 7.0);
+        }
+        assert_eq!(fs::read(&target).unwrap(), expected.as_bytes());
+        assert_eq!(fs::read(&stale).unwrap(), b"foreign");
+
+        fs::write(&target, b"previous").unwrap();
+        for (budget, fail_flush, fail_rename) in [
+            (100, false, false),
+            (usize::MAX, true, false),
+            (usize::MAX, false, true),
+        ] {
+            let err = stream_text(dir, budget, fail_flush, |from, to| {
+                if fail_rename {
+                    Err(io::Error::other("injected rename failure"))
+                } else {
+                    fs::rename(from, to)
+                }
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("injected"), "{err}");
+            assert_eq!(fs::read(&target).unwrap(), b"previous");
+            let mut names: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            assert_eq!(names, [stale.file_name().unwrap(), "a.tsv".as_ref()]);
+        }
     }
 
     #[test]
