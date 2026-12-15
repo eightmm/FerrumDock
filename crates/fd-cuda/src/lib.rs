@@ -696,4 +696,227 @@ pub fn grid_ptx_sha256() -> String {
         .clone()
 }
 
+/// Domain and version tag of [`PtxLaunchInterface::signature_sha256`].
+pub const PTX_LAUNCH_INTERFACE_SCHEMA: &str = "fd-ptx-entry-signature-v1";
+
+/// Exported launch parameters of the bundled PTX. It does not describe pointee
+/// layouts, `.func` declarations or which entries a run launches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtxLaunchInterface {
+    pub target: String,
+    pub ptx_version: String,
+    pub entry_count: usize,
+    pub signature_sha256: String,
+}
+
+/// Launch interface of the bundled PTX, or why its declarations are unsupported.
+pub fn bundled_ptx_launch_interface() -> Result<&'static PtxLaunchInterface, &'static str> {
+    static INTERFACE: std::sync::OnceLock<Result<PtxLaunchInterface, String>> =
+        std::sync::OnceLock::new();
+    INTERFACE
+        .get_or_init(|| parse_ptx_launch_interface(RUST_BUNDLED_PTX).map(|(found, _)| found))
+        .as_ref()
+        .map_err(String::as_str)
+}
+
+/// Reads only the header and `.entry` declarations of the generated LLVM NVPTX
+/// dialect. Any other shape is an error so the identity is never partial.
+/// Returns the interface and the entry names in PTX order.
+fn parse_ptx_launch_interface(ptx: &str) -> Result<(PtxLaunchInterface, Vec<&str>), String> {
+    fn code(line: &str) -> &str {
+        line.split_once("//").map_or(line, |(code, _)| code).trim()
+    }
+    fn header<'a>(ptx: &'a str, directive: &str, expected: &str) -> Result<&'a str, String> {
+        let mut values = ptx
+            .lines()
+            .filter_map(|line| code(line).strip_prefix(directive)?.strip_prefix(' '));
+        match (values.next(), values.next()) {
+            (Some(value), None) if value == expected => Ok(value),
+            _ => Err(format!("PTX must declare one `{directive} {expected}`")),
+        }
+    }
+
+    let (major, minor) = BUNDLED_MIN_CC;
+    let target = header(ptx, ".target", &format!("sm_{major}{minor}"))?;
+    let ptx_version = header(ptx, ".version", BUNDLED_PTX_VERSION)?;
+    header(ptx, ".address_size", "64")?;
+
+    let mut names: Vec<&str> = Vec::new();
+    let mut canonical = format!("{PTX_LAUNCH_INTERFACE_SCHEMA}\n");
+    let mut push = |line: &str| {
+        for (index, token) in line.split_whitespace().enumerate() {
+            if index > 0 {
+                canonical.push(' ');
+            }
+            canonical.push_str(token);
+        }
+        canonical.push('\n');
+    };
+    let mut lines = ptx.lines().map(code);
+    while let Some(line) = lines.next() {
+        if !line.contains(".entry") {
+            continue;
+        }
+        let name = line
+            .strip_prefix(".visible .entry ")
+            .and_then(|rest| rest.strip_suffix('('))
+            .filter(|name| {
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+            .ok_or_else(|| format!("unsupported PTX entry line `{line}`"))?;
+        if names.contains(&name) {
+            return Err(format!("duplicate PTX entry `{name}`"));
+        }
+        let unsupported = |what: &str| format!("unsupported PTX declaration of `{name}`: {what}");
+        push(line);
+
+        let mut index = 0_usize;
+        let mut more = true;
+        loop {
+            let line = lines.next().ok_or_else(|| unsupported("truncated"))?;
+            if line == ")" && !more {
+                push(line);
+                break;
+            }
+            if !more {
+                return Err(unsupported(line));
+            }
+            more = line.ends_with(',');
+            let declaration = line.strip_suffix(',').unwrap_or(line);
+            let tokens: Vec<&str> = declaration.split_whitespace().collect();
+            let parameter = match tokens.as_slice() {
+                [".param", ".u64", ".ptr", ".align", "1", parameter]
+                | [".param", ".u32" | ".u64" | ".f64", parameter] => Some(*parameter),
+                [".param", ".align", "4", ".b8", array] => array
+                    .strip_suffix(']')
+                    .and_then(|array| array.split_once('['))
+                    .filter(|(_, size)| size.parse::<u32>().is_ok_and(|size| size > 0))
+                    .map(|(parameter, _)| parameter),
+                _ => None,
+            };
+            if parameter != Some(format!("{name}_param_{index}").as_str()) {
+                return Err(unsupported(line));
+            }
+            push(line);
+            index += 1;
+        }
+
+        let mut line = lines.next().ok_or_else(|| unsupported("truncated"))?;
+        if let Some(sizes) = line.strip_prefix(".maxntid ") {
+            let sizes: Vec<&str> = sizes.split(", ").collect();
+            if sizes.len() != 3 || sizes.iter().any(|size| size.parse::<u32>().is_err()) {
+                return Err(unsupported(line));
+            }
+            push(line);
+            line = lines.next().ok_or_else(|| unsupported("truncated"))?;
+        }
+        if line != "{" {
+            return Err(unsupported(line));
+        }
+        names.push(name);
+    }
+    if names.is_empty() {
+        return Err("PTX exports no entry".to_owned());
+    }
+    let interface = PtxLaunchInterface {
+        target: target.to_owned(),
+        ptx_version: ptx_version.to_owned(),
+        entry_count: names.len(),
+        signature_sha256: fd_core::sha256::sha256_hex(canonical.as_bytes()),
+    };
+    Ok((interface, names))
+}
+
+#[cfg(test)]
+mod ptx_launch_interface_tests {
+    use super::*;
+
+    const HEADER: &str = ".version 7.0\n.target sm_75\n.address_size 64\n";
+    const ENTRY: &str = ".visible .entry k(\n\t.param .u64 .ptr .align 1 k_param_0,\n\
+                         \t.param .u32 k_param_1,\n\t.param .align 4 .b8 k_param_2[16]\n\
+                         )  // @k\n.maxntid 256, 1, 1\n{\n\tret;\n}\n";
+
+    fn digest(ptx: &str) -> String {
+        parse_ptx_launch_interface(ptx).unwrap().0.signature_sha256
+    }
+
+    #[test]
+    fn bundle_entries_match_the_bundle_manifest() {
+        let (interface, mut names) = parse_ptx_launch_interface(RUST_BUNDLED_PTX).unwrap();
+        assert_eq!(bundled_ptx_launch_interface(), Ok(&interface));
+        let manifest = include_str!("../../../kernels/rust-ptx/manifest.json");
+        let (_, rest) = manifest.split_once("\"entry_points\": [").unwrap();
+        let (list, _) = rest.split_once(']').unwrap();
+        let mut listed: Vec<&str> = list
+            .split(',')
+            .map(|name| name.trim().trim_matches('"'))
+            .collect();
+        assert!(manifest.contains(&format!("\"target\": \"{}\"", interface.target)));
+        assert!(manifest.contains(&format!("\"ptx_version\": \"{}\"", interface.ptx_version)));
+
+        let widened = RUST_BUNDLED_PTX.replacen(
+            "\t.param .u32 fd_ad4_analytic_grid_f32_param_4",
+            "\t.param .u64 fd_ad4_analytic_grid_f32_param_4",
+            1,
+        );
+        assert_ne!(widened, RUST_BUNDLED_PTX);
+        let (changed, changed_names) = parse_ptx_launch_interface(&widened).unwrap();
+        assert_eq!(changed_names, names);
+        assert_eq!(changed.entry_count, interface.entry_count);
+        assert_ne!(changed.signature_sha256, interface.signature_sha256);
+
+        names.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(names, listed);
+        assert_eq!(interface.entry_count, 35);
+    }
+
+    #[test]
+    fn digest_covers_signatures_and_not_bodies() {
+        let base = format!("{HEADER}{ENTRY}");
+        let canonical = b"fd-ptx-entry-signature-v1\n.visible .entry k(\n\
+            .param .u64 .ptr .align 1 k_param_0,\n.param .u32 k_param_1,\n\
+            .param .align 4 .b8 k_param_2[16]\n)\n.maxntid 256, 1, 1\n";
+        assert_eq!(digest(&base), fd_core::sha256::sha256_hex(canonical));
+        assert_eq!(digest(&base), digest(&base.replace("ret;", "trap;")));
+        for (from, to) in [
+            (".u32 k_param_1", ".u64 k_param_1"),
+            ("k_param_2[16]", "k_param_2[20]"),
+            ("256, 1, 1", "128, 1, 1"),
+        ] {
+            assert_ne!(digest(&base), digest(&base.replace(from, to)), "{to}");
+        }
+        let other = ENTRY.replace("k(", "j(").replace("k_param", "j_param");
+        assert_ne!(
+            digest(&format!("{base}{other}")),
+            digest(&format!("{HEADER}{other}{ENTRY}"))
+        );
+    }
+
+    #[test]
+    fn malformed_or_unsupported_declarations_are_rejected() {
+        let base = format!("{HEADER}{ENTRY}");
+        for (from, to) in [
+            (".target sm_75", ".target sm_80"),
+            (".version 7.0", ".version 8.0"),
+            (".address_size 64", ".address_size 32"),
+            (".visible .entry", ".weak .entry"),
+            (".u32 k_param_1", ".f32 k_param_1"),
+            (".u32 k_param_1", ".u32 k_param_7"),
+            ("k_param_0,", "k_param_0"),
+            ("k_param_2[16]", "k_param_2[16],"),
+            ("k_param_2[16]", "k_param_2[]"),
+            (".maxntid", ".reqntid"),
+            (")  // @k", ""),
+            ("{\n\tret;\n}\n", ""),
+            (ENTRY, ""),
+        ] {
+            let broken = base.replace(from, to);
+            assert_ne!(broken, base, "{from}");
+            assert!(parse_ptx_launch_interface(&broken).is_err(), "{to}");
+        }
+        assert!(parse_ptx_launch_interface(&format!("{base}{ENTRY}")).is_err());
+    }
+}
+
 pub mod population;
