@@ -1843,6 +1843,97 @@ fn manifest_effort(manifest: &str, key: &str) -> usize {
 }
 
 #[test]
+fn steric_cooperative_v1_counts_both_promotions_and_replays_outputs() {
+    let (owner, first) = temp_dir("cooperative-v1");
+    let run = |dir: &Path| {
+        let out = dock_box(
+            "3ptb",
+            dir,
+            &[
+                "--policy-preset",
+                "steric-cooperative-v1",
+                "--search-evaluation-budget",
+                "4096",
+                "--local-evals",
+                "48",
+                "--cpu-threads",
+                "1",
+                "--seed",
+                "42",
+                "--spacing",
+                "0.5",
+            ],
+        );
+        assert_success(&out);
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("search_strategy = steric-cooperative-v1"));
+        let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+        Parser::new(&manifest).parse_document().unwrap();
+        assert_manifest_artifacts_match_disk(dir, &manifest);
+        manifest
+    };
+    let manifest = run(&first);
+    let repeat_dir = owner.0.join("repeat");
+    let replay = run(&repeat_dir);
+    for file in ["poses.pdbqt", "poses.sdf", "scores.tsv"] {
+        assert_eq!(
+            fs::read(first.join(file)).unwrap(),
+            fs::read(repeat_dir.join(file)).unwrap()
+        );
+    }
+    fn without_timing(text: &str) -> (&str, &str) {
+        let (prefix, timed) = text.split_once("\"timing_ms\":").unwrap();
+        let (_, suffix) = timed.split_once("\"cuda_execution\":").unwrap();
+        (prefix, suffix)
+    }
+    assert_eq!(without_timing(&manifest), without_timing(&replay));
+    let n = |key| manifest_effort(&manifest, key);
+    assert!(manifest.contains("\"search_execution\": \"steric-cooperative-v1\""));
+    assert!(manifest.contains("\"slot_lambdas_repeating\": [1.0, 0.8, 0.6, 0.4]"));
+    assert_eq!(n("chains_completed"), 16);
+    assert_eq!(n("promotion_reserve"), 614);
+    assert!(n("repulsion_grid_bytes") > 0);
+    assert_eq!(n("exchanges"), 0);
+    assert!(n("checkpoint_promotions_qualified") > 0);
+    assert!(n("terminal_promotions_qualified") > 0);
+    assert_eq!(n("bank_restarts_installed"), 2);
+    assert_eq!(n("fresh_restarts_attempted"), 2);
+    assert_eq!(
+        n("fresh_restarts_attempted"),
+        n("fresh_restarts_installed")
+            + n("fresh_restarts_rejected")
+            + n("fresh_restarts_failed_local")
+    );
+    assert_eq!(
+        n("mutation_attempts"),
+        n("mutations_accepted") + n("mutations_rejected_mc") + n("mutations_failed_local")
+    );
+    assert_eq!(
+        n("mc_proposals_completed"),
+        n("mutation_attempts") + n("fresh_restarts_attempted")
+    );
+    let checkpoint = n("checkpoint_promotion_evaluations");
+    let terminal = n("terminal_promotion_evaluations");
+    assert!(checkpoint <= 307 && checkpoint + terminal <= 614);
+    assert_eq!(
+        n("total_evaluations"),
+        n("initialization_evaluations")
+            + n("mutation_evaluations")
+            + n("fresh_restart_evaluations")
+            + checkpoint
+            + terminal
+    );
+    assert_eq!(n("total_evaluations") + n("unused_evaluations"), 4096);
+    assert_eq!(
+        n("total_local_solves"),
+        n("initialization_attempts")
+            + n("mc_proposals_completed")
+            + n("checkpoint_promotions_attempted")
+            + n("terminal_promotions_attempted")
+    );
+}
+
+#[test]
 fn search_evaluation_budget_cpu_mc_is_opt_in_counted_and_identified() {
     let (_legacy_owner, _, legacy, legacy_manifest) =
         run_3ptb_search_budget("seb-legacy", "4", &[]);

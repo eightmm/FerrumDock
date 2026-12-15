@@ -108,7 +108,7 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N]
                   [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
                   [--resident-csa | --resident-lga]
-                  [--policy-preset legacy@1|resident-wide@1]
+                  [--policy-preset legacy@1|resident-wide@1|steric-cooperative-v1]
                   [--device-ordinal N] [--spacing ANGSTROM]
                   [--refine-direct none|rescore|minimize] [--refine-top-k N]
                   [--restraints-json PATH] [--init-sampler random|halton] [--overwrite]
@@ -163,9 +163,13 @@ It requires --backend cpu, --search-strategy mc, one seed and Vina or Vinardo.
 N must be positive and at least --exhaustiveness. Direct refinement is counted
 separately and is outside N. Dock rejects the flag with several incompatible
 options. These include --parquet-dir, --pocket-set, ensemble inputs, resident
-search, --policy-preset, --restraints-json and
+search, --policy-preset legacy@1 or resident-wide@1, --restraints-json and
 --init-sampler halton. Search preconditioning is also incompatible. This list
 is not exhaustive. Screen does not accept the flag.
+Experimental --policy-preset steric-cooperative-v1 requires an explicit
+--search-evaluation-budget N of at least 37. Use CPU Vina, opt00, one seed,
+16 walkers and direct RMSD. Omit --mc-steps and direct refinement.
+Only the hard objective admits poses to the output.
 --restraints-json adds CPU search restraints. --init-sampler halton uses a
 seeded Halton cohort with one initialization attempt per start.
 --resident-csa runs the native CUDA bank and local solver on 64-bit Linux.
@@ -577,7 +581,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("CPU FP64 fixed-atom opt00 conformer minimization and sample-relative GeometryModel energies (minimize_geometry_fixed, relative_energy): library-only");
     println!("CPU FP64 joint side-chain refinement (JointSidechainOracle new_groups): the dock --ensemble-joint-refine CLI is CPU only and refines the ligand with one or two qualified single-chi SER, CYS, THR or VAL side chains, and counts attempted optimizer and oracle evaluations on rejected rows");
     println!("Automatic pocket proposal (dock --pocket auto): opt-in CPU Vina for 1 to 8 bounded enclosed receptor cavities with explicit MC start allocation");
-    println!("CPU reference steric-cooperative-v1 search (run_steric_cooperative): library-only 16-slot soft-to-hard bank promotion within the bank cap");
+    println!("Experimental CPU steric-cooperative-v1 search (run_steric_cooperative) supports one prepared Vina pair, one seed and 16 opt00 walkers. Hard-reference promotion shares the search budget. CUDA and screen are unsupported");
     println!(
         "CUDA backend build status: implemented={}, reason=\"{}\"",
         cuda.implemented, cuda.reason

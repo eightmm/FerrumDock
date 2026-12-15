@@ -439,6 +439,34 @@ budget exhaustion, and cancellation are distinct facts. They should not all
 collapse to a boolean success flag. This distinction must survive device result
 buffers, host aggregation, CLI exit/output policy, and benchmark reports.
 
+### Steric cooperative v1
+
+The experimental CPU policy `steric-cooperative-v1` uses the counted
+`run_steric_cooperative` controller. For each block of four slots the
+intermolecular repulsion multipliers are 1.0, 0.8, 0.6 and 0.4. The weighted
+repulsion grid supplies a correction to the original Vina grid energy and
+gradient. The box penalty and intramolecular terms retain their original
+weights. A walk compares energies only at its own multiplier.
+
+The controller reserves 15% of the evaluation cap, rounded down, for local
+minimization of soft candidates at multiplier 1.0. Slots share the remaining
+quota evenly with the first slots receiving the integer remainder. After
+two thirds of each slot quota rounded down, the checkpoint can spend up to
+half the reserve. Unused reserve remains available for terminal promotion.
+Failed solves consume their actual evaluation counts.
+
+Eligible hard candidates must pass heavy-atom box feasibility and the
+retained-atom geometry check used by the molecular reference benchmark.
+The latter checks finite coordinates and pose parameters, bond lengths,
+nonbonded distances and the box with a 0.001 Å margin. The 16-member
+hard bank uses a 2 Å receptor-frame heavy-atom cutoff. At the checkpoint,
+initialized slots with remaining work restart from fresh samples in slots
+0 and 4 and from bank donors in slots 8 and 12 (zero-based). Missing donors
+trigger fresh restarts. The twelve soft slots continue. Hard candidates
+remain eligible for final clustering independently of bank replacement.
+The output uses the original hard objective. No replica swap or equilibrium
+interpretation applies. [CLI and accounting](cli-and-artifacts.md#experimental-cpu-cooperative-docking)
+
 ## 9. Candidate diversity and final pose output
 
 ### 9.1 RMSD in the fixed receptor frame

@@ -8,6 +8,7 @@ mod pockets;
 mod population;
 mod ragged_mc;
 mod resident_lga;
+mod steric_cooperative;
 pub(crate) use population::validate_device_diversity;
 
 use std::cell::{Cell, RefCell};
@@ -81,9 +82,12 @@ use fd_cli::finalization::{
     select_ranked_poses, validate_geometry, ArchiveReclusterSpec, InfeasiblePool, RankedPose,
     ReclusterMetric,
 };
-use fd_cli::scientific_policy::{PolicyPreset, ResolvedScientificConfig};
+use fd_cli::scientific_policy::{
+    PolicyPreset, ResolvedScientificConfig, STERIC_COOPERATIVE_WALKERS,
+};
 #[cfg(test)]
 use fd_cuda::{FdAtomSiteF32, FD_NO_XS_TYPE};
+use fd_optim::STERIC_COOPERATIVE_V1;
 
 use fd_cli::cpu_runtime::{
     base_search_config, configure_local_opt, heavy_atom_indices, opt00_dof_exceeds_limit,
@@ -193,6 +197,10 @@ pub(crate) enum AutoBudgetPolicy {
     DofScaledV1,
     CudaResidentWideV1 {
         auto_exhaustiveness: bool,
+    },
+    StericCooperativeV1 {
+        auto_exhaustiveness: bool,
+        evaluation_cap: usize,
     },
 }
 const MAX_DIRECT_REFINE_EVALS_PER_POSE: usize = 256;
@@ -2047,6 +2055,7 @@ impl SearchOptIns {
             init_sampler: self.init_sampler.as_str().to_owned(),
             precondition: self.precondition.as_str().to_owned(),
             search_evaluation_budget: self.search_evaluation_budget,
+            cooperative: None,
         }
     }
 }
@@ -2382,6 +2391,21 @@ pub(crate) struct DockArgs {
 }
 
 impl DockArgs {
+    fn cooperative(&self) -> bool {
+        matches!(
+            self.opt_ins.auto_budget,
+            AutoBudgetPolicy::StericCooperativeV1 { .. }
+        )
+    }
+
+    fn strategy_id(&self) -> &'static str {
+        if self.cooperative() {
+            STERIC_COOPERATIVE_V1
+        } else {
+            self.search_strategy.strategy_id_str()
+        }
+    }
+
     fn resident_wide_auto(&self) -> bool {
         matches!(
             self.opt_ins.auto_budget,
@@ -2390,6 +2414,13 @@ impl DockArgs {
     }
 
     fn resolve_mc_steps(&self, heavy_atoms: usize, active_torsions: usize) -> usize {
+        if let AutoBudgetPolicy::StericCooperativeV1 { evaluation_cap, .. } =
+            self.opt_ins.auto_budget
+        {
+            // The controller checks a global 16 × steps ceiling. The actual
+            // stop condition is the fixed evaluation quota of each slot.
+            return evaluation_cap.div_ceil(STERIC_COOPERATIVE_WALKERS);
+        }
         match self.mc_steps {
             BudgetValue::Auto if self.resident_wide_auto() => {
                 resolve_resident_mc_auto_steps(active_torsions)
@@ -2409,6 +2440,7 @@ impl DockArgs {
 
     fn budget_policy(&self) -> &'static str {
         match self.opt_ins.auto_budget {
+            AutoBudgetPolicy::StericCooperativeV1 { .. } => STERIC_COOPERATIVE_V1,
             AutoBudgetPolicy::CudaResidentWideV1 {
                 auto_exhaustiveness,
             } if auto_exhaustiveness
@@ -2443,13 +2475,23 @@ impl DockArgs {
                 BackendKind::Cuda => fd_cli::capability::Backend::Cuda,
             })
             .profile(self.scoring.profile(), Explicit)
-            .search_strategy(self.search_strategy.as_str(), Explicit)
+            .search_strategy(
+                if self.cooperative() {
+                    STERIC_COOPERATIVE_V1
+                } else {
+                    self.search_strategy.as_str()
+                },
+                if self.cooperative() { Preset } else { Explicit },
+            )
             .exhaustiveness(
                 self.exhaustiveness,
                 if matches!(
                     self.opt_ins.auto_budget,
                     AutoBudgetPolicy::CudaResidentWideV1 {
                         auto_exhaustiveness: true
+                    } | AutoBudgetPolicy::StericCooperativeV1 {
+                        auto_exhaustiveness: true,
+                        ..
                     }
                 ) {
                     Preset
@@ -2475,7 +2517,9 @@ impl DockArgs {
     }
 
     fn search_execution(&self) -> &'static str {
-        if self.opt_ins.resident_lga {
+        if self.cooperative() {
+            STERIC_COOPERATIVE_V1
+        } else if self.opt_ins.resident_lga {
             resident_lga::EXECUTION
         } else if self.opt_ins.resident_csa {
             "resident-csa"
@@ -2500,8 +2544,17 @@ impl DockArgs {
         &self,
         active_torsions: usize,
     ) -> Result<OptimizerVariant, (u8, String)> {
+        if self.cooperative() && self.optimizer != OptimizerVariant::Opt00Bfgs {
+            return Err(usage_err(format!("{STERIC_COOPERATIVE_V1} requires opt00")));
+        }
         if !opt00_dof_exceeds_limit(self.optimizer, active_torsions) {
             return Ok(self.optimizer);
+        }
+        if self.cooperative() {
+            return Err(usage_err(format!(
+                "{STERIC_COOPERATIVE_V1} requires opt00 and at most {MAX_BFGS_DIMENSION} ligand DOF, got {}",
+                active_torsions.saturating_add(6)
+            )));
         }
         if self.resident_population() {
             return Err(usage_err(format!(
@@ -3327,6 +3380,7 @@ fn search_cpu_mc_batch<E: PoseSearchEvaluator>(
                 .enumerate()
                 .map(|(i, counted)| {
                     Ok(SearchRun {
+                        cooperative: None,
                         search: counted.result,
                         failed_energy_only_evaluations: 0,
                         search_ms,
@@ -3606,6 +3660,7 @@ impl DockGrid {
 /// Results of one MC + local-optimization search.
 pub(crate) struct SearchRun {
     search: McSearchResult,
+    cooperative: Option<Box<crate::manifest::StericSummary>>,
     failed_energy_only_evaluations: usize,
     search_ms: f64,
     cuda: Option<CudaExecutionSummary>,
@@ -4054,7 +4109,7 @@ impl PreparedDock {
             backend: cfg.backend.as_str().to_owned(),
             scoring_profile: cfg.scoring.as_str().to_owned(),
             optimizer: cfg.optimizer.as_str().to_owned(),
-            search_strategy: cfg.search_strategy.strategy_id_str().to_owned(),
+            search_strategy: cfg.strategy_id().to_owned(),
             search_execution: cfg.search_execution().to_owned(),
             refine_direct: refine_direct.as_str().to_owned(),
             rmsd_metric: cfg.rmsd_metric.as_str().to_owned(),
@@ -4829,6 +4884,7 @@ impl PreparedDock {
             };
             match result {
                 Ok(counted) => runs.push(Ok(SearchRun {
+                    cooperative: None,
                     search: counted.result,
                     // The counted controllers already exclude energy-only failures
                     // from the local-failure count.
@@ -4884,6 +4940,12 @@ impl PreparedDock {
         charge: GridCharge,
         device_budget_bytes: u64,
     ) -> Result<SearchRun, SearchFailure> {
+        if self.cfg.cooperative() {
+            return match (&grid.data, session) {
+                (GridData::Cpu(cpu_grid), None) => self.search_cooperative(cpu_grid, charge),
+                _ => Err(exec_err(format!("{STERIC_COOPERATIVE_V1} requires a CPU grid")).into()),
+            };
+        }
         if self.cfg.resident_population()
             && !matches!((&grid.data, session), (GridData::Gpu(_), Some(_)))
         {
@@ -4943,7 +5005,7 @@ impl PreparedDock {
             search_execution: self.cfg.search_execution(),
             explicit_starts: self.search_cfg.initial_poses.is_some(),
             device_diversity: self.cfg.opt_ins.device_diversity,
-            search_strategy: self.cfg.search_strategy.strategy_id_str(),
+            search_strategy: self.cfg.strategy_id(),
             rmsd_metric: self.cfg.rmsd_metric.as_str(),
             exhaustiveness: self.cfg.exhaustiveness,
             mc_steps: self.resolved_mc_steps,
@@ -5212,6 +5274,7 @@ impl PreparedDock {
             dtoh_ms: device.timing.dtoh_ms,
         };
         Ok(SearchRun {
+            cooperative: None,
             search: McSearchResult {
                 candidates,
                 best_search_pose,
@@ -5383,6 +5446,7 @@ impl PreparedDock {
                             c
                         });
                         all_runs.push(Ok(SearchRun {
+                            cooperative: None,
                             search,
                             failed_energy_only_evaluations: evaluator
                                 .failed_energy_only_evaluations
@@ -5577,6 +5641,7 @@ impl PreparedDock {
                     dtoh_ms: c.dtoh_ms * inv,
                 });
                 all_runs.push(Ok(SearchRun {
+                    cooperative: None,
                     search,
                     failed_energy_only_evaluations: 0,
                     search_ms: wall_ms * inv,
@@ -6159,6 +6224,7 @@ impl PreparedDock {
                         dtoh_ms: slot.total_dtoh_ms * inv,
                     };
                     results[g_idx][offset + t_idx] = Some(Ok(SearchRun {
+                        cooperative: None,
                         search: McSearchResult {
                             candidates,
                             best_search_pose: slot.bests[t_idx].take(),
@@ -6248,6 +6314,7 @@ impl PreparedDock {
         let out_dir = Path::new(&cfg.out_dir);
         let SearchRun {
             search,
+            cooperative,
             failed_energy_only_evaluations,
             search_ms,
             cuda: cuda_exec,
@@ -6293,17 +6360,32 @@ impl PreparedDock {
                 .proposals_rejected_local_failure
                 .saturating_sub(failed_energy_only_evaluations),
         };
-        let truncated_local_solves = acc.proposals_truncated_local;
+        // Promotions consume local solves but never enter the MC proposal
+        // counters. Fresh restarts are proposals in the reference controller.
+        let (total_local_solves, failed_local_solves, truncated_local_solves) =
+            if let Some(summary) = &cooperative {
+                let d = &summary.diagnostics.detail;
+                (d.solves, d.failed_solves, d.truncated_solves)
+            } else {
+                (
+                    total_local_solves,
+                    failed_local_solves,
+                    acc.proposals_truncated_local,
+                )
+            };
         let converged_local_solves = if cfg.opt_ins.resident_lga {
             // The native receipt does not classify every nonfailed solver
             // termination. Its manifest renders the two unavailable counts as null.
             0
         } else {
-            total_local_solves.saturating_sub(truncated_local_solves + failed_local_solves)
+            total_local_solves
+                .saturating_sub(truncated_local_solves.saturating_add(failed_local_solves))
         };
 
         // Search-stage feasible work; independent of the final selected count.
-        let search_feasible_observed = if cfg.opt_ins.resident_lga {
+        let search_feasible_observed = if let Some(summary) = &cooperative {
+            summary.diagnostics.detail.hard_archive_entries
+        } else if cfg.opt_ins.resident_lga {
             acc.chains_initialized + acc.proposals_accepted_mc
         } else {
             match cfg.search_strategy {
@@ -6346,7 +6428,7 @@ impl PreparedDock {
                             .then(|| fallback_cuda_mapping_label(cfg).to_owned())
                     }),
                 search_execution: cfg.search_execution().to_owned(),
-                search_strategy: cfg.search_strategy.strategy_id_str().to_owned(),
+                search_strategy: cfg.strategy_id().to_owned(),
                 search_strategy_budget: strategy_budget_for(
                     cfg.search_strategy,
                     cfg.exhaustiveness,
@@ -6362,7 +6444,10 @@ impl PreparedDock {
                 scoring_profile: cfg.scoring.as_str().to_owned(),
                 refine_direct: refine_direct.as_str().to_owned(),
                 refine_selection,
-                opt_ins: cfg.opt_ins.summary(),
+                opt_ins: SearchOptInSummary {
+                    cooperative: cooperative.clone(),
+                    ..cfg.opt_ins.summary()
+                },
                 grid_cache: grid_cache.to_owned(),
                 seed: cfg.seed,
                 spacing_angstrom: cfg.spacing,
@@ -7274,6 +7359,19 @@ impl DockGrid {
 
 /// Entry point for `ferrumdock dock`.
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
+    if args
+        .windows(2)
+        .any(|w| w[0] == "--policy-preset" && w[1] == STERIC_COOPERATIVE_V1)
+        && (pockets::requested(args)
+            || crate::ensemble_dock::requested(args)
+            || args
+                .windows(2)
+                .any(|w| w[0] == "--scoring" && w[1] == "ad4"))
+    {
+        return Err(usage_err(format!(
+            "{STERIC_COOPERATIVE_V1} requires one prepared Vina pair and one pocket"
+        )));
+    }
     if args.iter().any(|arg| arg == SEARCH_EVALUATION_BUDGET_FLAG)
         && (pockets::requested(args)
             || crate::ensemble_dock::requested(args)
@@ -7344,6 +7442,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     }
     let grid = DockGrid::build_for_dock(&prepared, session.as_ref())?;
     let run = prepared.search(&grid, session.as_ref(), grid.charge)?;
+    let grid_build_ms = run.charge.build_ms;
     let grid_cache = "not-applicable";
     let summary = prepared.finish_nodes_with_refinement(
         grid.nodes(),
@@ -7366,10 +7465,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     );
     println!("out_dir = {}", cfg.out_dir);
     println!("backend = {}", cfg.backend.as_str());
-    println!(
-        "search_strategy = {}",
-        cfg.search_strategy.strategy_id_str()
-    );
+    println!("search_strategy = {}", cfg.strategy_id());
     println!("rmsd_metric = {}", cfg.rmsd_metric.as_str());
     println!("rmsd_metric_name = {}", prepared.rmsd_info.metric_name);
     println!("rmsd_metric_exact = {}", prepared.rmsd_info.exact);
@@ -7395,7 +7491,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     if cfg.backend == BackendKind::Cpu {
         println!("cpu_threads = {}", cfg.cpu_budget.threads);
     }
-    println!("grid_build_ms = {:.3}", grid.charge.build_ms);
+    println!("grid_build_ms = {grid_build_ms:.3}");
     if let Some(cuda) = &summary.cuda {
         println!(
             "cuda_device = {} ({}, CC {}.{}, driver {}, ptx={}, mapping={})",
@@ -8356,6 +8452,26 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
                 }
                 resident_mc = true;
             }
+            PolicyPreset::StericCooperativeV1 => {
+                if optimizer != OptimizerVariant::Opt00Bfgs
+                    || resident_mc
+                    || resident_csa
+                    || resident_lga
+                    || values.contains_key("--device-ordinal")
+                    || values.contains_key("--cuda-mapping")
+                    || values.contains_key("--mc-steps")
+                    || values.contains_key("--seeds")
+                    || values.contains_key("--num-seeds")
+                    || values.contains_key("--parquet-dir")
+                    || values.contains_key("--restraints-json")
+                    || !values.contains_key(SEARCH_EVALUATION_BUDGET_FLAG)
+                {
+                    return Err(usage_err(format!(
+                        "{} requires {SEARCH_EVALUATION_BUDGET_FLAG}, opt00 and a single --seed or its default. Omit --mc-steps, CUDA options, --seeds, --num-seeds, --parquet-dir and --restraints-json",
+                        preset.id()
+                    )));
+                }
+            }
             PolicyPreset::LegacyV1 => {
                 if resident_mc {
                     return Err(usage_err(format!(
@@ -8478,6 +8594,14 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         None
     };
 
+    let cooperative = policy_preset == Some(PolicyPreset::StericCooperativeV1);
+    if cooperative
+        && (refine_direct != RefineDirectMode::None || rmsd_metric != RmsdMetricKind::Direct)
+    {
+        return Err(usage_err(format!(
+            "{STERIC_COOPERATIVE_V1} requires --refine-direct none and --rmsd-metric direct"
+        )));
+    }
     let mut opt_ins = parse_search_opt_ins(&values, backend, optimizer, init_sampler)?;
     opt_ins.resident_csa = resident_csa;
     opt_ins.resident_lga = resident_lga;
@@ -8614,11 +8738,18 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--exhaustiveness",
         if resident_mc {
             DEFAULT_RESIDENT_MC_EXHAUSTIVENESS
+        } else if cooperative {
+            STERIC_COOPERATIVE_WALKERS
         } else {
             DEFAULT_EXHAUSTIVENESS
         },
     )?;
     let num_modes = parse_pos_usize(values.get("--num-modes"), "--num-modes", DEFAULT_NUM_MODES)?;
+    if cooperative && exhaustiveness != STERIC_COOPERATIVE_WALKERS {
+        return Err(usage_err(format!(
+            "{STERIC_COOPERATIVE_V1} requires --exhaustiveness {STERIC_COOPERATIVE_WALKERS}"
+        )));
+    }
     opt_ins.search_evaluation_budget = parse_search_evaluation_budget(
         values.get(SEARCH_EVALUATION_BUDGET_FLAG),
         exhaustiveness,
@@ -8627,7 +8758,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             search_strategy,
             seeds: seeds.len(),
             resident: resident_mc || resident_csa || resident_lga,
-            policy_preset: policy_preset.is_some(),
+            policy_preset: policy_preset.is_some() && !cooperative,
             canonical_output: opt_ins.parquet_dir.is_some(),
             restraints: opt_ins.restraints.is_some(),
             init_sampler,
@@ -8638,6 +8769,24 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
                 || opt_ins.admit_final_current,
         },
     )?;
+    if cooperative {
+        let cap = opt_ins.search_evaluation_budget.ok_or_else(|| {
+            usage_err(format!(
+                "{STERIC_COOPERATIVE_V1} requires {SEARCH_EVALUATION_BUDGET_FLAG}"
+            ))
+        })?;
+        if cap - fd_optim::search_strategy::reference_reserve_v2(cap)
+            < 2 * STERIC_COOPERATIVE_WALKERS
+        {
+            return Err(usage_err(format!(
+                "{STERIC_COOPERATIVE_V1} requires at least two exploration evaluations per walker after the promotion reserve"
+            )));
+        }
+        opt_ins.auto_budget = AutoBudgetPolicy::StericCooperativeV1 {
+            auto_exhaustiveness: !values.contains_key("--exhaustiveness"),
+            evaluation_cap: cap,
+        };
+    }
     let mc_steps =
         BudgetValue::parse_cli(values.get("--mc-steps"), "--mc-steps", BudgetValue::Auto)?;
     let local_evals = BudgetValue::parse_cli(
@@ -8694,6 +8843,10 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     // largest resident-wide value; the per-ligand value is rechecked later.
     let check_steps = match mc_steps {
         BudgetValue::Explicit(n) => n,
+        BudgetValue::Auto if cooperative => opt_ins
+            .search_evaluation_budget
+            .unwrap()
+            .div_ceil(STERIC_COOPERATIVE_WALKERS),
         BudgetValue::Auto if resident_mc => resolve_resident_mc_auto_steps(usize::MAX),
         BudgetValue::Auto => 32,
     };
@@ -8736,6 +8889,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             cpu_budget,
             optimizer,
             auto_optimizer: !values.contains_key("--optimizer")
+                && !cooperative
                 && !opt_ins.audit_resident_candidates
                 && !opt_ins.admit_final_current,
             scoring,
@@ -9331,6 +9485,63 @@ mod tests {
             spacing: 0.5,
             overwrite: false,
             opt_ins: SearchOptIns::default(),
+        }
+    }
+
+    #[test]
+    fn cooperative_output_replays_on_the_unmodified_hard_grid() {
+        let mut cfg = cpu_3ptb_args(9, BudgetValue::Explicit(48));
+        cfg.exhaustiveness = STERIC_COOPERATIVE_WALKERS;
+        cfg.mc_steps = BudgetValue::Auto;
+        cfg.opt_ins.search_evaluation_budget = Some(4096);
+        cfg.opt_ins.auto_budget = AutoBudgetPolicy::StericCooperativeV1 {
+            auto_exhaustiveness: true,
+            evaluation_cap: 4096,
+        };
+        let limit = MAX_BFGS_DIMENSION - 6;
+        cfg.optimizer = OptimizerVariant::Opt01Lbfgs;
+        assert!(cfg.optimizer_for_ligand(0).is_err());
+        cfg.optimizer = OptimizerVariant::Opt00Bfgs;
+        assert_eq!(
+            cfg.optimizer_for_ligand(limit).unwrap(),
+            OptimizerVariant::Opt00Bfgs
+        );
+        let (code, message) = cfg.optimizer_for_ligand(limit + 1).unwrap_err();
+        assert_eq!(code, 2);
+        assert!(message.contains(STERIC_COOPERATIVE_V1) && message.contains("opt00"));
+        assert!(!message.contains("--optimizer"));
+        let prepared = PreparedDock::prepare(&cfg).unwrap();
+        let grid = DockGrid::build_for_dock(&prepared, None).unwrap();
+        let run = prepared.search(&grid, None, grid.charge).unwrap();
+        let diag = &run.cooperative.as_ref().unwrap().diagnostics;
+        assert!(diag.soft_promotions_qualified > 0);
+        let GridData::Cpu(cpu) = &grid.data else {
+            panic!("expected a CPU grid")
+        };
+        let repulsion = fd_scoring::RepulsionGrid::build(&prepared.system, cpu, 1).unwrap();
+        let incompatible = prepared
+            .cpu_grid_evaluator(cpu)
+            .unwrap()
+            .with_steric(&repulsion, 0.8)
+            .unwrap()
+            .with_diagonal_precondition();
+        assert!(!run.search.candidates.is_empty());
+        let first = &run.search.candidates[0].pose;
+        assert!(matches!(
+            incompatible.optimize_batch_counted(
+                std::slice::from_ref(first),
+                &prepared.search_cfg.local_opt,
+                &[1]
+            ),
+            Err(SearchError::InvalidConfig(_))
+        ));
+        assert_eq!(incompatible.evaluations(), 0);
+        let hard = prepared.cpu_grid_evaluator(cpu).unwrap();
+        for candidate in &run.search.candidates {
+            let replay = hard.evaluate_pose(&candidate.pose).unwrap();
+            assert_eq!(replay.atom_coords, candidate.atom_coords);
+            assert_eq!(replay.energy, candidate.energy);
+            assert!(candidate.feasible);
         }
     }
 
@@ -11435,6 +11646,7 @@ mod tests {
             feasible: true,
         };
         let run = SearchRun {
+            cooperative: None,
             search: McSearchResult {
                 best_search_pose: Some(candidate.clone()),
                 candidates: vec![candidate],
@@ -13346,6 +13558,7 @@ mod tests {
         let synth_prepared =
             prepared.clone_for_seed(43, synth_out_dir.to_string_lossy().into_owned());
         let synth_run = SearchRun {
+            cooperative: None,
             search: McSearchResult {
                 candidates: synth_candidates,
                 best_search_pose: synth_best,
