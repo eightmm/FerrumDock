@@ -4,8 +4,9 @@ Status: **The experimental external path implements E20-01 through E20-05**:
 prepared `fdensemble-v1` inputs, common-reference selection, an optional
 prepared-member/ligand-conformer builder, and opt-in bounded adaptive search.
 Equal pair allocation remains the default. E20-06 adds an experimental CPU
-library objective for joint ligand and single-χ side-chain refinement.
-CLI integration, E20-07, E20-08 and #40 remain deferred. The
+joint refinement of the ligand and one or two qualified single-χ side chains,
+exposed by the opt-in `--ensemble-joint-refine` CPU flag. E20-07, E20-08, GPU
+parity and #40 remain deferred. The
 [CLI contract](../cli-and-artifacts.md#external-double-ensemble-dock-experimental-wave-o18) defines
 the implemented interface and the [release checklist](../release-checklist.md)
 records verification. The design below preserves the original proposed
@@ -250,11 +251,14 @@ Tests rotate the input about each CA-CB axis by the reported chi change and
 compare every output coordinate (THR with CG2 and HG1, and SER), and cover
 incomplete VAL, omitted HG1, ambiguous residue identity and a zinc within 3 Å.
 
-Ensemble CLI integration depends on validating joint geometry, stereochemistry
-and clashes, reporting refinement status and preserving the input candidate on
-failure. Refined output must record the matching receptor coordinates and
-candidate identity. Matched-budget comparisons against ligand-only refinement
-and any later GPU parity remain open.
+The CPU CLI path validates each accepted candidate as described above
+(coordinate rebuild, bond and 1-3 preservation, SC-0 metal-contact and
+bond/angle checks), reports refinement status and spent work per candidate, and
+keeps the rigid result when a check fails. `joint-refinement.json` records the
+matching receptor group coordinates, including retained hydrogens, and the
+candidate identity. Stereochemistry and clash guarantees beyond those checks,
+matched-budget comparisons against ligand-only refinement and any later GPU
+parity remain open and unmeasured.
 
 ## 9. E20-07 — GPU grid optimization (profile-driven)
 
@@ -295,11 +299,11 @@ No default promotion without reproducible quality/time Pareto benefit and no reg
 | E20-03 rank/output | #32/#34/#36 existing archive/report/finalization. Per-run intra-reference rank inversion regression, equal-score ties, two receptor states with same pose, valid mapping, actual matched receptor output and partial failures. |
 | E20-04 generators | Prepared bundling and optional pinned RDKit/Meeko ETKDGv3/MMFF94 ligand conformers are implemented. Automatic receptor generation remains open. |
 | E20-05 adaptive | Opt-in bounded equal/adaptive staged policy and terminal pair ledger outcomes are implemented. Quality/performance comparison remains open. |
-| E20-06 refinement | Experimental CPU objective and optimizer chart for ligand plus one receptor χ, or two independent single-χ groups. CLI candidate validation and matching receptor output remain open. |
+| E20-06 refinement | Experimental CPU objective and optimizer chart for ligand plus one receptor χ, or two independent single-χ groups, with CPU CLI candidate validation, rejected-work accounting and matching receptor group coordinates in `joint-refinement.json`. Additional stereochemistry/clash guarantees, matched-budget comparison and GPU parity remain open. |
 | E20-07 grid performance | #24/#25/#27/#42. Independent/full/delta energies and gradients, cache key changes and active lease lifetime, measured VRAM/lookup/builder evidence. |
 | E20-08 evidence | #31. Pinned fixtures, matched work/time, honest failure denominator and quality/throughput frontier. |
 
-E20-01–05 provide an experimental external-ensemble milestone. E20-06 provides a CPU library objective. E20-07 remains profile-driven and E20-08 remains the comparative evidence gate. Baseline #20/41/42 and CUDA gates take precedence. Quality and performance benefits of the generator, adaptive policy and joint refinement remain unmeasured.
+E20-01–05 provide an experimental external-ensemble milestone. E20-06 provides CPU joint refinement of one or two single-χ side chains behind an opt-in CLI flag. E20-07 remains profile-driven and E20-08 remains the comparative evidence gate. Baseline #20/41/42 and CUDA gates take precedence. Quality and performance benefits of the generator, adaptive policy and joint refinement remain unmeasured.
 
 ### Background references (conceptual; pin revisions and licenses before implementation)
 
