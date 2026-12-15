@@ -1630,6 +1630,27 @@ mod tests {
             .unwrap()
             .contains("digest mismatch"));
         assert_eq!(saved, fs::read(root.join(JOURNAL)).unwrap());
+        let archives = || -> BTreeMap<PathBuf, Vec<u8>> {
+            fs::read_dir(root.join(PRIVATE))
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("torn-tail-")
+                })
+                .map(|entry| (entry.path(), fs::read(entry.path()).unwrap()))
+                .collect()
+        };
+        let merged = scratch.0.join("merged");
+        assert!(merge(std::slice::from_ref(&root), &merged)
+            .err()
+            .unwrap()
+            .contains("unexpected incomplete journal tail"));
+        assert_eq!(saved, fs::read(root.join(JOURNAL)).unwrap());
+        assert!(archives().is_empty());
+        assert!(!merged.exists());
         fixture(&root).unwrap();
         let finalized = fs::read(root.join(JOURNAL)).unwrap();
         assert!(!finalized.windows(2).any(|window| window == [0xe2, 0x82]));
@@ -1643,6 +1664,16 @@ mod tests {
             .err()
             .unwrap()
             .contains("journal"));
+        let torn = [finalized.as_slice(), b"{\"extra\":1}"].concat();
+        fs::write(root.join(JOURNAL), &torn).unwrap();
+        let archived = archives();
+        assert!(archived.values().eq([&[b'{', b'"', 0xe2, 0x82]]));
+        assert!(Journal::open(&root, &plan(), &TASKS)
+            .err()
+            .unwrap()
+            .contains("unexpected incomplete journal tail"));
+        assert_eq!(torn, fs::read(root.join(JOURNAL)).unwrap());
+        assert_eq!(archived, archives());
         fs::write(root.join(JOURNAL), &finalized).unwrap();
         fs::write(root.join("tasks/a/scores.tsv"), b"corrupt").unwrap();
         assert!(Journal::open(&root, &plan(), &TASKS)
