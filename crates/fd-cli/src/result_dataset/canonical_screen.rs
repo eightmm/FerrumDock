@@ -4,6 +4,7 @@
 //! from the finalized run record (no legacy pose or JSON file is read back).
 //! A task without a run record gets a terminal row built only from facts the
 //! screen observed. Rows leave in manifest order, whatever order tasks finish.
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -516,15 +517,17 @@ impl Collector {
     }
 
     /// Publish one canonical chunk with one terminal row per `terminals` entry.
-    pub(crate) fn publish(
+    pub(crate) fn publish<'a, T: Borrow<Terminal<'a>>>(
         mut self,
         path: &Path,
         run_id: &str,
-        terminals: &[Terminal<'_>],
+        terminals: impl IntoIterator<Item = T>,
     ) -> Result<()> {
-        let mut tasks = Vec::with_capacity(terminals.len());
+        let terminals = terminals.into_iter();
+        let mut tasks = Vec::with_capacity(terminals.size_hint().0);
         let mut poses = Vec::new();
-        for (index, t) in terminals.iter().enumerate() {
+        for (index, item) in terminals.enumerate() {
+            let t: &Terminal<'_> = item.borrow();
             if t.ordinal != index {
                 return Err("screen terminal rows must cover the manifest in order".into());
             }

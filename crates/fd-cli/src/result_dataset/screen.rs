@@ -10,6 +10,7 @@ pub(crate) use super::canonical_screen::{
 };
 use super::*;
 use arrow_array::new_null_array;
+use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -508,7 +509,10 @@ impl Preview {
     }
 
     /// Publish the canonical dataset with one terminal row per manifest task.
-    pub(crate) fn publish_canonical(self, terminals: &[Terminal<'_>]) -> Result<()> {
+    pub(crate) fn publish_canonical<'a, T: Borrow<Terminal<'a>>>(
+        self,
+        terminals: impl IntoIterator<Item = T>,
+    ) -> Result<()> {
         if let Some(error) = self.capture_error {
             return Err(error.into());
         }
