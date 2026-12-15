@@ -13,6 +13,8 @@
 //! into the common hard bank before restarting hard walkers. Historical T08
 //! cells keep their terminal-only promotion schedule.
 
+mod lineage;
+
 use super::replica::{reference_reserve_v2, SLOTS, WIDTH};
 use super::{
     derive_domain_rng, derive_stream_rng, extract_heavy_coords, mutate_pose, sample_initial_pose,
@@ -23,6 +25,8 @@ use super::{
 use crate::csa::{BankDecision, CsaBank};
 use crate::rmsd::{cluster_top_k, rmsd_is_below, ClusteringConfig, DiversePoseCandidate};
 use fd_core::Pose;
+use lineage::LineageTracker;
+pub use lineage::{HardLineage, LineageEvent, LineageSource};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Fixed search-bank parameters shared with cooperative run receipts.
@@ -385,6 +389,7 @@ pub fn run_steric_bank_factorial_with_observer(
         cell,
         geometry_valid,
         observe_hard,
+        &mut LineageTracker::off(),
         cancel,
         false,
     )
@@ -409,6 +414,33 @@ pub fn run_steric_cooperative(
         StericBankCell::StericBank,
         geometry_valid,
         &|_| {},
+        &mut LineageTracker::off(),
+        cancel,
+        true,
+    )
+}
+
+/// Like [`run_steric_cooperative`], observing the ancestry of every eligible hard
+/// candidate before clustering and before the Metropolis decision. Observe
+/// with a passive callback. A parent may be a queued soft pose or an accepted
+/// state that was ineligible for output. Bind IDs to this task and run.
+/// Emission does not guarantee final selection or successful run completion.
+pub fn run_steric_cooperative_with_lineage(
+    evaluators: [&dyn PoseSearchEvaluator; WIDTH],
+    promotion: &dyn PoseSearchEvaluator,
+    search: &SearchConfig,
+    geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    observe_hard: &dyn Fn(&CandidatePose, &HardLineage),
+    cancel: Option<&AtomicBool>,
+) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
+    run_steric_bank_policy(
+        evaluators,
+        promotion,
+        search,
+        StericBankCell::StericBank,
+        geometry_valid,
+        &|_| {},
+        &mut LineageTracker::new(search, observe_hard),
         cancel,
         true,
     )
@@ -422,9 +454,11 @@ fn run_steric_bank_policy(
     cell: StericBankCell,
     geometry_valid: &dyn Fn(&CandidatePose) -> bool,
     observe_hard: &dyn Fn(&CandidatePose),
+    lineage: &mut LineageTracker<'_>,
     cancel: Option<&AtomicBool>,
     cooperative: bool,
 ) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
+    debug_assert!(!lineage.active() || (cooperative && cell.is_steric()));
     let fail_early = |err: SearchError| CountedBatchSearchError {
         error: err,
         task_work: vec![LocalOptWork::default()],
@@ -504,6 +538,7 @@ fn run_steric_bank_policy(
         epoch,
         geometry_valid,
         observe_hard,
+        lineage,
         &mut outstanding,
         cancel,
         &mut diag,
@@ -559,6 +594,7 @@ fn run_factorial_inner(
     epoch: EpochBudget,
     geometry_valid: &dyn Fn(&CandidatePose) -> bool,
     observe_hard: &dyn Fn(&CandidatePose),
+    lineage: &mut LineageTracker<'_>,
     outstanding: &mut OutstandingSolve,
     cancel: Option<&AtomicBool>,
     diag: &mut StericBankDiagnostics,
@@ -649,6 +685,7 @@ fn run_factorial_inner(
                 continue;
             };
             acct.proposals_truncated_local += usize::from(cand.local_truncated);
+            lineage.install(slot, &cand, LineageSource::Independent);
             if is_soft_slot(slot) {
                 if cand.feasible {
                     stage_soft_candidate(
@@ -670,6 +707,7 @@ fn run_factorial_inner(
                 if is_hard_donor_slot(slot) {
                     update_best_pose(&mut best, &cand);
                     observe_hard(&cand);
+                    lineage.emit(&cand, LineageEvent::Initialization, None, None);
                     hard_archive.push(cand.clone());
                     diag.detail.offer(&mut hard_bank, &cand)?;
                 } else if !cell.is_steric() {
@@ -725,6 +763,7 @@ fn run_factorial_inner(
                         acct: &mut SearchAccounting,
                         diag: &mut StericBankDiagnostics,
                         outstanding: &mut OutstandingSolve,
+                        lineage: &mut LineageTracker<'_>,
                         next_id: &mut u64|
      -> Result<(), SearchError> {
         let mut proposal_step = 0usize;
@@ -832,6 +871,12 @@ fn run_factorial_inner(
                     if is_hard_donor_slot(slot) {
                         update_best_pose(best, &cand);
                         observe_hard(&cand);
+                        let event = if prefix_phase {
+                            LineageEvent::PrefixMc
+                        } else {
+                            LineageEvent::SuffixMc
+                        };
+                        lineage.emit(&cand, event, Some(epoch), None);
                         hard_archive.push(cand.clone());
                         if prefix_phase || diag.cooperative {
                             diag.detail.offer(hard_bank, &cand)?;
@@ -871,6 +916,7 @@ fn run_factorial_inner(
                     acc_rng.next_f64_open01().ln() < (-delta / search.temperature_energy)
                 };
                 if accepted {
+                    lineage.accept(slot, cand.candidate_id);
                     sw.pose = cand.pose;
                     sw.energy = cand.energy;
                     acct.proposals_accepted_mc += 1;
@@ -897,6 +943,7 @@ fn run_factorial_inner(
         acct,
         diag,
         outstanding,
+        lineage,
         &mut next_id,
     )?;
 
@@ -914,6 +961,7 @@ fn run_factorial_inner(
             heavy,
             geometry_valid,
             observe_hard,
+            lineage,
             outstanding,
             &is_cancelled,
             diag,
@@ -921,7 +969,7 @@ fn run_factorial_inner(
             &mut next_id,
             &mut best,
             &mut hard_archive,
-            Some(&mut hard_bank),
+            PromotionPass::Checkpoint(&mut hard_bank),
         )?;
         // The promotion pass sorts by energy across epochs. Restore contiguous
         // chronological epoch groups before stage_soft_candidate appends again.
@@ -968,12 +1016,18 @@ fn run_factorial_inner(
                     bank_cursor += 1;
                     slots[slot].pose = donor.pose.clone();
                     slots[slot].energy = donor.energy;
+                    lineage.bank_restart(slot, donor);
                     diag.bank_restarts_applied += 1;
                     continue;
                 }
                 diag.bank_underfill += 1;
             }
 
+            let fresh_source = if try_bank {
+                LineageSource::FreshFallback
+            } else {
+                LineageSource::Fresh
+            };
             let sw = &mut slots[slot];
             let rem = sw.remaining_suffix;
             if rem == 0 {
@@ -1010,7 +1064,9 @@ fn run_factorial_inner(
             };
             acct.proposals_truncated_local += usize::from(cand.local_truncated);
             if cand.feasible && geometry_valid(&cand) {
+                lineage.install(slot, &cand, fresh_source);
                 observe_hard(&cand);
+                lineage.emit(&cand, LineageEvent::FreshRestart, None, None);
                 update_best_pose(&mut best, &cand);
                 hard_archive.push(cand.clone());
                 sw.pose = cand.pose;
@@ -1040,6 +1096,7 @@ fn run_factorial_inner(
             acct,
             diag,
             outstanding,
+            lineage,
             &mut next_id,
         )?;
     }
@@ -1066,6 +1123,7 @@ fn run_factorial_inner(
         heavy,
         geometry_valid,
         observe_hard,
+        lineage,
         outstanding,
         &is_cancelled,
         diag,
@@ -1073,7 +1131,7 @@ fn run_factorial_inner(
         &mut next_id,
         &mut best,
         &mut hard_archive,
-        None,
+        PromotionPass::Terminal,
     )?;
 
     let final_cfg = ClusteringConfig {
@@ -1106,6 +1164,11 @@ fn run_factorial_inner(
     })
 }
 
+enum PromotionPass<'a> {
+    Checkpoint(&'a mut CsaBank),
+    Terminal,
+}
+
 /// Promote soft candidates under the hard objective. Queue ordering is local to
 /// each slot (never compare different lambdas); round-robin slots avoid giving
 /// all reserve to one potential. Optional bank admission happens only after the
@@ -1120,6 +1183,7 @@ fn promote_pending(
     heavy: &[usize],
     geometry_valid: &dyn Fn(&CandidatePose) -> bool,
     observe_hard: &dyn Fn(&CandidatePose),
+    lineage: &mut LineageTracker<'_>,
     outstanding: &mut OutstandingSolve,
     is_cancelled: &dyn Fn() -> bool,
     diag: &mut StericBankDiagnostics,
@@ -1127,8 +1191,12 @@ fn promote_pending(
     next_id: &mut u64,
     best: &mut Option<CandidatePose>,
     hard_archive: &mut Vec<CandidatePose>,
-    mut bank: Option<&mut CsaBank>,
+    pass: PromotionPass<'_>,
 ) -> Result<(), SearchError> {
+    let (event, mut bank) = match pass {
+        PromotionPass::Checkpoint(bank) => (LineageEvent::CheckpointPromotion, Some(bank)),
+        PromotionPass::Terminal => (LineageEvent::TerminalPromotion, None),
+    };
     for q in queues.iter_mut() {
         q.sort_by(|a, b| b.cmp_energy(a));
     }
@@ -1175,6 +1243,7 @@ fn promote_pending(
                 }
                 update_best_pose(best, &cand);
                 observe_hard(&cand);
+                lineage.emit(&cand, event, Some(src.epoch), Some(src.id));
                 if let Some(bank) = bank.as_deref_mut() {
                     diag.detail.offer(bank, &cand)?;
                 }
@@ -1780,5 +1849,228 @@ mod tests {
             diag.search_work.joint_evaluations + diag.promotion_work.joint_evaluations
         );
         assert!(res.work.joint_evaluations <= 1024);
+    }
+
+    type Trace = Vec<(u64, f64, HardLineage)>;
+
+    fn traced(
+        evals: &[LambdaWellsEval; WIDTH],
+        search: &SearchConfig,
+        geometry: &dyn Fn(&CandidatePose) -> bool,
+    ) -> (CountedMcSearchResult, StericBankDiagnostics, Trace) {
+        let handles: [&dyn PoseSearchEvaluator; WIDTH] =
+            [&evals[0], &evals[1], &evals[2], &evals[3]];
+        let seen = std::cell::RefCell::new(Trace::new());
+        let (res, diag) = run_steric_cooperative_with_lineage(
+            handles,
+            &evals[0],
+            search,
+            geometry,
+            &|c, l| {
+                let hard = evals[0].evaluate_pose(&c.pose).unwrap();
+                assert!((hard.energy.search_objective - c.energy.search_objective).abs() < 1e-10);
+                assert_eq!(
+                    (l.seed, l.ligand_identity_hash),
+                    (search.seed, search.ligand_identity_hash)
+                );
+                assert_ne!(l.root_id, 0);
+                assert_eq!(l.proposal_index, c.proposal_index);
+                assert_eq!(l.slot, c.chain_id);
+                assert_eq!(
+                    l.source_epoch.is_none(),
+                    matches!(
+                        l.event,
+                        LineageEvent::Initialization | LineageEvent::FreshRestart
+                    )
+                );
+                seen.borrow_mut()
+                    .push((c.candidate_id, c.energy.search_objective, *l))
+            },
+            None,
+        )
+        .unwrap();
+        let plain = run_steric_cooperative(handles, &evals[0], search, geometry, None).unwrap();
+        assert_eq!(res.result, plain.0.result);
+        assert_eq!(res.work, plain.0.work);
+        assert_eq!(diag, plain.1);
+        (res, diag, seen.into_inner())
+    }
+
+    fn lambda_wells(bait: bool) -> [LambdaWellsEval; WIDTH] {
+        REPLICA_LAMBDAS_V2.map(|lambda| LambdaWellsEval {
+            lambda,
+            emit_invalid_soft_bait: bait,
+        })
+    }
+
+    #[test]
+    fn lineage_observer_is_inert_and_traces_promoted_donors() {
+        let evals = lambda_wells(true);
+        let search = base_search(42, 4096);
+        let soft_only = |c: &CandidatePose| !c.chain_id.is_multiple_of(WIDTH);
+        let (_, _, probe) = traced(&evals, &search, &soft_only);
+        // Hard slots become eligible only after every checkpoint promotion,
+        // so the bank holds promoted donors alone.
+        let cutoff = probe
+            .iter()
+            .filter(|t| t.2.event == LineageEvent::CheckpointPromotion)
+            .map(|t| t.0)
+            .max()
+            .unwrap();
+        let geometry = move |c: &CandidatePose| soft_only(c) || c.candidate_id > cutoff;
+        let (res, diag, trace) = traced(&evals, &search, &geometry);
+        let (_, replay_diag, replay) = traced(&evals, &search, &geometry);
+        assert_eq!(diag, replay_diag);
+        assert_eq!(trace, replay);
+        assert_eq!(trace.len(), diag.detail.hard_archive_entries);
+        assert!(!res.result.candidates.is_empty());
+        let by_id: std::collections::HashMap<u64, &(u64, f64, HardLineage)> =
+            trace.iter().map(|t| (t.0, t)).collect();
+        assert_eq!(by_id.len(), trace.len(), "emitted IDs are never reused");
+
+        let mut donor_descendants = 0;
+        for (id, _, l) in &trace {
+            assert_eq!(l.seed, 42);
+            assert_eq!(l.current_level, 0);
+            assert_eq!(REPLICA_LAMBDAS_V2[l.current_level], 1.0);
+            assert_eq!(l.source_level, l.original_slot % WIDTH);
+            match l.event {
+                LineageEvent::CheckpointPromotion | LineageEvent::TerminalPromotion => {
+                    // Parent is the soft queue entry, not an emitted candidate.
+                    assert!(l
+                        .parent_id
+                        .is_some_and(|p| p < *id && !by_id.contains_key(&p)));
+                    assert!(l.source_epoch.is_some() && l.slot % WIDTH != 0);
+                    assert_eq!((l.original_slot, l.restart_generation), (l.slot, 0));
+                    assert_eq!(l.promotion_generation, 1);
+                    assert!(REPLICA_LAMBDAS_V2[l.source_level] < 1.0);
+                }
+                LineageEvent::SuffixMc if l.source == LineageSource::Bank => {
+                    let parent = l.parent_id.expect("a mutation requires a parent");
+                    let (_, _, d) = by_id
+                        .get(&parent)
+                        .copied()
+                        .expect("this fixture emits every post-restart parent");
+                    if d.event == LineageEvent::CheckpointPromotion {
+                        donor_descendants += 1;
+                        assert_eq!(l.root_id, d.root_id);
+                        assert_eq!((l.original_slot, l.source_level), (d.slot, d.slot % WIDTH));
+                        assert_ne!(l.original_slot % WIDTH, 0);
+                        assert_eq!((l.restart_generation, l.promotion_generation), (1, 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(diag.bank_restarts_applied > 0);
+        assert!(donor_descendants > 0, "promoted donors reach descendants");
+        assert!(trace
+            .iter()
+            .any(|t| t.2.event == LineageEvent::FreshRestart && t.2.parent_id.is_none()));
+    }
+
+    #[test]
+    fn lineage_parent_follows_acceptance_and_fresh_roots_replace_donor_roots() {
+        let evals = lambda_wells(false);
+        let mut search = base_search(7, 4096);
+        search.temperature_energy = 0.0;
+        let (_, diag, trace) = traced(&evals, &search, &|_| true);
+        let mut phases: Vec<_> = trace.iter().map(|t| t.2.event).collect();
+        phases.dedup();
+        assert_eq!(
+            phases,
+            [
+                LineageEvent::Initialization,
+                LineageEvent::PrefixMc,
+                LineageEvent::CheckpointPromotion,
+                LineageEvent::FreshRestart,
+                LineageEvent::SuffixMc,
+                LineageEvent::TerminalPromotion,
+            ]
+        );
+        assert!(trace.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        let by_id: std::collections::HashMap<u64, &(u64, f64, HardLineage)> =
+            trace.iter().map(|t| (t.0, t)).collect();
+        assert_eq!(by_id.len(), trace.len());
+        // Oracle: with T = 0 a mutation is accepted exactly when it does not
+        // raise the objective, so the parent is the last accepted state.
+        let mut cur: [Option<(u64, f64)>; SLOTS] = [None; SLOTS];
+        let (mut rejected_eligible, mut fresh, mut fallback_count) = (0, 0, 0);
+        for (id, e, l) in &trace {
+            match l.event {
+                LineageEvent::Initialization | LineageEvent::FreshRestart => {
+                    assert_eq!(
+                        (l.source_level, l.current_level, l.promotion_generation),
+                        (0, 0, 0)
+                    );
+                    assert_eq!(
+                        l.restart_generation,
+                        usize::from(l.event == LineageEvent::FreshRestart)
+                    );
+                    assert_eq!(
+                        (l.parent_id, l.root_id, l.original_slot),
+                        (None, *id, l.slot)
+                    );
+                    cur[l.slot] = Some((*id, *e));
+                    fresh += usize::from(l.event == LineageEvent::FreshRestart);
+                    if l.event == LineageEvent::FreshRestart {
+                        if RECIPIENT_SLOTS[..FRESH_PREFIX].contains(&l.slot) {
+                            assert_eq!(l.source, LineageSource::Fresh);
+                        } else {
+                            assert!(RECIPIENT_SLOTS[FRESH_PREFIX..].contains(&l.slot));
+                            assert_eq!(l.source, LineageSource::FreshFallback);
+                            fallback_count += 1;
+                        }
+                    }
+                }
+                LineageEvent::PrefixMc | LineageEvent::SuffixMc => {
+                    if l.event == LineageEvent::PrefixMc {
+                        assert_eq!(
+                            (l.source, l.restart_generation),
+                            (LineageSource::Independent, 0)
+                        );
+                    }
+                    let p = l.parent_id.expect("a mutation requires a parent");
+                    if Some(p) != cur[l.slot].map(|c| c.0) {
+                        // First mutation after a bank donation: parent is the donor.
+                        assert_eq!(l.source, LineageSource::Bank);
+                        let d = by_id.get(&p).expect("this fixture emits each donor");
+                        assert_eq!(
+                            (l.root_id, l.original_slot),
+                            (d.2.root_id, d.2.original_slot)
+                        );
+                        cur[l.slot] = Some((p, d.1));
+                    }
+                    let (_, current) = cur[l.slot].expect("this fixture emits each starting state");
+                    if *e <= current {
+                        cur[l.slot] = Some((*id, *e));
+                    } else {
+                        rejected_eligible += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            rejected_eligible > 0,
+            "eligible but Metropolis-rejected case"
+        );
+        assert_eq!(fresh, diag.detail.fresh_restarts_installed);
+        assert_eq!(fallback_count, diag.bank_underfill);
+        assert_eq!(fresh, FRESH_PREFIX + fallback_count);
+        // The one-member bank underfills one donor slot, whose fresh start
+        // is a root and whose descendants keep the fallback source.
+        assert_eq!(diag.bank_underfill, 1);
+        let fallback = trace
+            .iter()
+            .find(|t| t.2.source == LineageSource::FreshFallback);
+        let (fid, _, f) = fallback.unwrap();
+        assert_eq!(
+            (f.event, f.parent_id, f.root_id),
+            (LineageEvent::FreshRestart, None, *fid)
+        );
+        assert!(trace.iter().any(|t| t.2.event == LineageEvent::SuffixMc
+            && t.2.source == LineageSource::FreshFallback
+            && t.2.root_id == *fid));
     }
 }
