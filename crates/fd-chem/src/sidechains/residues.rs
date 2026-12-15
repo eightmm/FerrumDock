@@ -133,8 +133,8 @@ pub(super) fn joint_metals(mol: &PreparedMolecule) -> Result<Vec<usize>, String>
     Ok(metals(mol))
 }
 
-/// Joint-only receptor constraints (receptor role, authoritative bond graph,
-/// rigid) followed by the shared index checks. SC-0 uses only the latter.
+/// The joint caller's receptor-role check followed by `validate_indices`, which
+/// also enforces the authoritative bond graph and rigidity for SC-0 callers.
 pub(super) fn validate_graph(mol: &PreparedMolecule) -> Result<(), String> {
     if mol.provenance.role != MoleculeRole::Receptor {
         return Err("joint side-chain refinement requires a receptor".into());
