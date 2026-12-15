@@ -612,6 +612,12 @@ class Qualification(unittest.TestCase):
                                 [i % width for i in range(len(planned))], Ellipsis, ptx,
                                 dict(backend="cuda", devices=width, routing=routing,
                                      device_ordinals=ordinals), tasks_total=len(planned))
+                    if not fail:
+                        # A valid shortfall: some requested chains never initialized.
+                        for path in Path(option["--out-dir"]).glob("tasks/*/manifest.json"):
+                            record = scaling.read_json(path)
+                            record["effort"].update(chains_completed=7, mc_proposals_completed=112)
+                            scaling.write_json(path, record)
                     if fail == "reduced":
                         # Every trial, the first included, runs a smaller budget than the command.
                         for path in Path(option["--out-dir"]).glob("tasks/*/manifest.json"):
@@ -640,6 +646,14 @@ class Qualification(unittest.TestCase):
                     self.assertIn((1, None, "single-device", [0]), emitted)
                     self.assertEqual(report["trial_counts"], dict(started=6, passed=6, failed=0))
                     self.assertEqual([row["tasks_completed"] for row in rows], [8, 8, 8, 4, 8, 8])
+                    # Totals are per trial (retries and repeats never accumulate) and keep
+                    # the requested and completed work apart.
+                    for row in rows:
+                        n = row["tasks_completed"]
+                        self.assertEqual(row["effort"], dict(
+                            chains_requested=8 * n, chains_completed=7 * n,
+                            mc_proposals_requested=128 * n, mc_proposals_completed=112 * n,
+                            total_evaluations=9 * n))
                     self.assertEqual(
                         [(r["mode"], r["schedule"], r["gpu_count"]) for r in report["summary"]],
                         [(m, s, n) for m in ("strong", "weak")
@@ -647,7 +661,7 @@ class Qualification(unittest.TestCase):
                 elif fail == "reduced":
                     self.assertEqual(report["trial_counts"], dict(started=1, passed=0, failed=1))
                     self.assertEqual(rows[0]["status"], "failed")
-                    for key in ("tasks_completed", "completed_per_device", "throughput"):
+                    for key in ("tasks_completed", "completed_per_device", "throughput", "effort"):
                         self.assertNotIn(key, rows[0])
                     self.assertNotIn("summary", report)
                 elif fail == "mislabel":
@@ -655,13 +669,13 @@ class Qualification(unittest.TestCase):
                     self.assertEqual(report["trial_counts"], dict(started=3, passed=2, failed=1))
                     self.assertEqual(rows[-1]["schedule"], "dynamic")
                     self.assertEqual(rows[-1]["status"], "failed")
-                    for key in ("tasks_completed", "completed_per_device", "throughput"):
+                    for key in ("tasks_completed", "completed_per_device", "throughput", "effort"):
                         self.assertNotIn(key, rows[-1])
                     self.assertNotIn("summary", report)
                 else:
                     self.assertEqual(report["trial_counts"], dict(started=3, passed=2, failed=1))
                     self.assertEqual((rows[-1]["status"], rows[-1]["exit_code"]), ("failed", 7))
-                    for key in ("tasks_completed", "completed_per_device", "throughput"):
+                    for key in ("tasks_completed", "completed_per_device", "throughput", "effort"):
                         self.assertNotIn(key, rows[-1])
                     self.assertNotIn("summary", report)
 

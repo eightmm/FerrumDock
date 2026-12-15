@@ -280,6 +280,16 @@ def audit(output, planned, width, ptx, *, require_native=False, expected_executi
     return signatures, counts
 
 
+TRIAL_EFFORT = ("chains_requested", "chains_completed", "mc_proposals_requested",
+                "mc_proposals_completed", "total_evaluations")
+
+
+def trial_effort(results):
+    """Per-trial totals of the audited task efforts; requested and completed stay separate."""
+    return {key: sum(signature["effort"][key] for signature in results.values())
+            for key in TRIAL_EFFORT}
+
+
 def compare(reference, results):
     for key, result in results.items():
         if reference.get(key) != result:
@@ -379,6 +389,7 @@ def run(args, root, report):
                         reference = results
                     compare(reference, results)
                     row.update(status="passed", completed_per_device=counts,
+                               effort=trial_effort(results),
                                tasks_completed=sum(counts),
                                throughput=sum(counts) / row["seconds"])
     report["summary"] = summarize(report["trials"])
