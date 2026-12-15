@@ -4186,24 +4186,6 @@ fn parquet_preflight(
     })
 }
 
-/// Terminal facts of every manifest task, in manifest order, for the canonical
-/// writer. Completed tasks and `no_valid_pose` runs are matched with the run
-/// record captured at their finalization.
-fn canonical_terminals<'a>(
-    cfg: &ScreenArgs,
-    tasks: &'a [TaskDef],
-    records: &'a [TaskRecord],
-) -> Result<Vec<result_dataset::screen::Terminal<'a>>, Box<dyn std::error::Error>> {
-    if tasks.len() != records.len() {
-        return Err("screen terminal records do not cover the manifest".into());
-    }
-    tasks
-        .iter()
-        .zip(records)
-        .map(|(task, record)| canonical_terminal(cfg, task, record, Vec::new()))
-        .collect()
-}
-
 /// Terminal facts of one task for the canonical writer.
 fn canonical_terminal<'a>(
     cfg: &ScreenArgs,
@@ -4211,14 +4193,29 @@ fn canonical_terminal<'a>(
     record: &'a TaskRecord,
     prior_attempts: Vec<Option<u64>>,
 ) -> Result<result_dataset::screen::Terminal<'a>, Box<dyn std::error::Error>> {
+    check_terminal_id(task, record)?;
+    Ok(terminal_facts(cfg, task, record, prior_attempts))
+}
+
+fn check_terminal_id(task: &TaskDef, record: &TaskRecord) -> Result<(), &'static str> {
+    if task.id != record.id {
+        return Err("screen terminal record does not match its manifest task");
+    }
+    Ok(())
+}
+
+/// `canonical_terminal` for a pair that already passed `check_terminal_id`.
+fn terminal_facts<'a>(
+    cfg: &ScreenArgs,
+    task: &'a TaskDef,
+    record: &'a TaskRecord,
+    prior_attempts: Vec<Option<u64>>,
+) -> result_dataset::screen::Terminal<'a> {
     let budget = |value: BudgetValue| match value {
         BudgetValue::Auto => "auto".to_owned(),
         BudgetValue::Explicit(n) => n.to_string(),
     };
     {
-        if task.id != record.id {
-            return Err("screen terminal record does not match its manifest task".into());
-        }
         let dock = &task.dock;
         let mut policy = BTreeMap::new();
         for (key, value) in [
@@ -4239,7 +4236,7 @@ fn canonical_terminal<'a>(
         ] {
             policy.insert(key.to_owned(), value);
         }
-        Ok(result_dataset::screen::Terminal {
+        result_dataset::screen::Terminal {
             id: &task.id,
             ordinal: task.ordinal,
             completed: record.status == "completed",
@@ -4262,7 +4259,7 @@ fn canonical_terminal<'a>(
             seed: dock.seed,
             requested_modes: dock.num_modes,
             policy,
-        })
+        }
     }
 }
 
@@ -4278,8 +4275,21 @@ fn publish_parquet(
         .into_inner()
         .map_err(|_| "screen Parquet collector failed")?;
     if preview.is_canonical() {
-        let terminals = canonical_terminals(cfg, tasks, records)?;
-        return preview.publish_canonical(&terminals);
+        // Every pair is checked before the writer consumes any of them.
+        if tasks.len() != records.len() {
+            return Err("screen terminal records do not cover the manifest".into());
+        }
+        for (task, record) in tasks.iter().zip(records) {
+            check_terminal_id(task, record)?;
+        }
+        // Completed tasks and `no_valid_pose` runs are matched with the run
+        // record captured at their finalization. One descriptor lives at a time.
+        return preview.publish_canonical(
+            tasks
+                .iter()
+                .zip(records)
+                .map(|(task, record)| terminal_facts(cfg, task, record, Vec::new())),
+        );
     }
     for (task, record) in tasks.iter().zip(records) {
         if task.id != record.id {
@@ -6119,6 +6129,42 @@ mod tests {
 
     fn synthetic_task(id: &str, extra: &str) -> String {
         format!(r#"{{"task_id": "{id}", "receptor": "r", "ligand": "l", "box_json": "b"{extra}}}"#)
+    }
+
+    #[test]
+    fn canonical_screen_late_manifest_mismatch_fails_before_publication() {
+        let scratch = Scratch::new("fd-screen-late-mismatch");
+        let dataset = scratch.0.join("dataset");
+        let cfg = manifest_args();
+        let rows = format!("[{}, {}]", synthetic_task("a", ""), synthetic_task("b", ""));
+        let tasks = parse_manifest(&rows, Path::new("."), &cfg).unwrap();
+        // Processing the first record would fail on its missing captured run.
+        let mut first = TaskRecord::failed("a", "search", "", Cache::None);
+        first.status = "completed";
+        let mut records = [
+            first,
+            TaskRecord::failed("other", "search", "", Cache::None),
+        ];
+        let publish = |records: &[TaskRecord]| {
+            let preview = parquet::Preview::new_canonical(dataset.clone(), Default::default());
+            publish_parquet(preview.unwrap(), &cfg, &tasks, records, false)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            publish(&records),
+            "screen terminal record does not match its manifest task"
+        );
+        assert_eq!(
+            publish(&records[..1]),
+            "screen terminal records do not cover the manifest"
+        );
+        records[1].id = "b".to_owned();
+        assert_eq!(
+            publish(&records),
+            "task 'a': canonical publication invariant violated: no captured run record"
+        );
+        assert!(!dataset.exists());
     }
 
     #[test]
