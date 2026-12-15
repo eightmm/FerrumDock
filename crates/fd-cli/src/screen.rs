@@ -20,7 +20,6 @@ mod journal;
 mod screen_journal;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -53,8 +52,8 @@ use crate::dock::{
     CUDA_PTX_SOURCE, MAX_CONCURRENT_RESIDENT_STREAMS, REFINE_RMSD_CUTOFF_ANGSTROM,
 };
 use crate::manifest::{
-    check_output_dir_writable, json_escape, write_atomic_artifact, write_cpu_thread_budget,
-    RefinementSelection,
+    check_output_dir_writable, json_escape, stream_atomic_artifact, write_cpu_thread_budget,
+    ManifestWriteError, RefinementSelection,
 };
 use crate::result_dataset::{self, screen as parquet};
 
@@ -3419,10 +3418,20 @@ fn finite(value: f64) -> f64 {
 }
 
 fn format_summary_tsv(tasks: &[TaskDef], records: &[TaskRecord]) -> String {
-    let mut out = String::from(
+    let mut out = String::new();
+    let _ = write_summary_tsv(&mut out, tasks, records);
+    out
+}
+
+fn write_summary_tsv(
+    out: &mut dyn std::fmt::Write,
+    tasks: &[TaskDef],
+    records: &[TaskRecord],
+) -> std::fmt::Result {
+    out.write_str(
         "task_id\tstatus\tfailure_kind\tbest_reported_score\tmodes_written\ttotal_evaluations\t\
          grid_cache\ttotal_ms\tout_dir\tmessage\n",
-    );
+    )?;
     for (def, record) in tasks.iter().zip(records) {
         let score = record
             .best_score
@@ -3432,7 +3441,7 @@ fn format_summary_tsv(tasks: &[TaskDef], records: &[TaskRecord]) -> String {
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
-        let _ = writeln!(
+        writeln!(
             out,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}",
             record.id,
@@ -3449,9 +3458,9 @@ fn format_summary_tsv(tasks: &[TaskDef], records: &[TaskRecord]) -> String {
                 String::new()
             },
             message,
-        );
+        )?;
     }
-    out
+    Ok(())
 }
 
 struct BucketSummary {
@@ -3501,6 +3510,19 @@ struct BatchTelemetry {
     buckets: Vec<BucketSummary>,
 }
 
+/// Nearest-rank p95 by `f64::total_cmp`; reorders `items` in place.
+fn nearest_rank_p95<T>(items: &mut [T], key: impl Fn(&T) -> f64) -> f64 {
+    let n = items.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let p95_idx = ((n as f64) * 0.95).ceil() as usize;
+    let (_, nth, _) = items.select_nth_unstable_by(p95_idx.saturating_sub(1).min(n - 1), |a, b| {
+        key(a).total_cmp(&key(b))
+    });
+    key(nth)
+}
+
 fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
     let mut prepare_ms_total = 0.0;
     let mut grid_build_ms_total = 0.0;
@@ -3539,7 +3561,7 @@ fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
     }
 
     let mut buckets = Vec::with_capacity(by_bucket.len());
-    for (name, recs) in by_bucket {
+    for (name, mut recs) in by_bucket {
         let mut completed = 0usize;
         let mut failed = 0usize;
         let mut cancelled = 0usize;
@@ -3558,7 +3580,7 @@ fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
         let mut b_write = 0.0;
         let mut b_total = 0.0;
         let mut b_cuda_kernel = 0.0;
-        let mut task_ms = Vec::with_capacity(recs.len());
+        let mut max_task_ms: Option<f64> = None;
 
         for r in &recs {
             match r.status {
@@ -3588,21 +3610,16 @@ fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
             b_write += finite(r.write_ms);
             let tms = finite(r.total_ms);
             b_total += tms;
-            task_ms.push(tms);
+            max_task_ms =
+                Some(max_task_ms.map_or(tms, |m| if tms.total_cmp(&m).is_gt() { tms } else { m }));
             if let Some(c) = r.cuda_timings {
                 b_cuda_kernel += finite(c.kernel_ms);
             }
         }
-        task_ms.sort_by(f64::total_cmp);
-        let n = task_ms.len();
+        let max_task_ms = max_task_ms.unwrap_or(0.0);
+        let n = recs.len();
         let mean_task_ms = if n > 0 { b_total / n as f64 } else { 0.0 };
-        let p95_idx = ((n as f64) * 0.95).ceil() as usize;
-        let p95_task_ms = if n > 0 {
-            task_ms[p95_idx.saturating_sub(1).min(n - 1)]
-        } else {
-            0.0
-        };
-        let max_task_ms = task_ms.last().copied().unwrap_or(0.0);
+        let p95_task_ms = nearest_rank_p95(&mut recs, |r| finite(r.total_ms));
         let tasks_per_sec = if b_total > 0.0 {
             (completed as f64) / (b_total / 1000.0)
         } else {
@@ -3691,6 +3708,21 @@ fn format_batch_json(
     telemetry: &BatchTelemetry,
     total_ms: f64,
 ) -> String {
+    let mut out = String::new();
+    write_batch_json(&mut out, cfg, tasks, outcome, telemetry, total_ms);
+    out
+}
+
+/// Emits the manifest through `out`. Write failures are the sink's to record
+/// (`stream_atomic_artifact`); a `String` sink cannot fail.
+fn write_batch_json(
+    out: &mut dyn std::fmt::Write,
+    cfg: &ScreenArgs,
+    tasks: &[TaskDef],
+    outcome: &Outcome,
+    telemetry: &BatchTelemetry,
+    total_ms: f64,
+) {
     let completed = outcome
         .records
         .iter()
@@ -3703,7 +3735,6 @@ fn format_batch_json(
         .count();
     let failed = outcome.records.len() - completed - cancelled;
     let s = &outcome.stats;
-    let mut out = String::new();
     let _ = writeln!(out, "{{");
     let _ = writeln!(out, "  \"schema_version\": {},", json_escape(BATCH_SCHEMA));
     let _ = writeln!(
@@ -3771,7 +3802,7 @@ fn format_batch_json(
         json_escape(cfg.scoring.as_str())
     );
     let _ = writeln!(out, "    \"default_seed\": {},", cfg.seed);
-    write_cpu_thread_budget(&mut out, "    ", cfg.cpu_budget);
+    write_cpu_thread_budget(out, "    ", cfg.cpu_budget);
     let _ = writeln!(out, "    \"spacing_angstrom\": {:.6},", finite(cfg.spacing));
     let _ = writeln!(out, "    \"max_inflight\": {},", cfg.max_inflight);
     let _ = writeln!(
@@ -4073,7 +4104,20 @@ fn format_batch_json(
     }
     let _ = writeln!(out, "  ]");
     let _ = writeln!(out, "}}");
-    out
+}
+
+fn publish_streamed(
+    out_dir: &Path,
+    name: &str,
+    emit: impl FnOnce(&mut dyn std::fmt::Write) -> std::fmt::Result,
+) -> Result<(), ManifestWriteError> {
+    stream_atomic_artifact(
+        out_dir,
+        name,
+        |file| file,
+        |from, to| fs::rename(from, to),
+        emit,
+    )
 }
 
 /// Read at most `cap` bytes (one extra byte detects overflow), so streams and
@@ -4569,9 +4613,9 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         telemetry.throughput_evaluations_per_sec = evaluations as f64 / elapsed_seconds;
         telemetry.pipeline_overhead_ms = (total_ms - accounted_ms).max(0.0);
     }
-    let summary = format_summary_tsv(&tasks, &outcome.records);
-    let mut batch = format_batch_json(&cfg, &tasks, &outcome, &telemetry, total_ms);
     if let Some(shared) = &cfg.journal {
+        let summary = format_summary_tsv(&tasks, &outcome.records);
+        let mut batch = format_batch_json(&cfg, &tasks, &outcome, &telemetry, total_ms);
         let mut journal = shared
             .lock()
             .map_err(|_| exec_err("screen journal coordinator failed"))?;
@@ -4606,10 +4650,15 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             journal.finish(&summary, &batch, failed).map_err(exec_err)?;
         }
     } else {
-        write_atomic_artifact(&out_dir, "batch_summary.tsv", "tsv", summary.as_bytes())
-            .map_err(exec_err)?;
-        write_atomic_artifact(&out_dir, "batch_manifest.json", "json", batch.as_bytes())
-            .map_err(exec_err)?;
+        publish_streamed(&out_dir, "batch_summary.tsv", |out| {
+            write_summary_tsv(out, &tasks, &outcome.records)
+        })
+        .map_err(exec_err)?;
+        publish_streamed(&out_dir, "batch_manifest.json", |out| {
+            write_batch_json(out, &cfg, &tasks, &outcome, &telemetry, total_ms);
+            Ok(())
+        })
+        .map_err(exec_err)?;
     }
 
     let completed = outcome
@@ -6424,6 +6473,181 @@ mod tests {
         assert_eq!(b.grid_cache_misses, 1);
         assert!((b.mean_task_ms - 75.0).abs() < 1e-9);
         assert!((b.max_task_ms - 100.0).abs() < 1e-9);
+    }
+
+    struct ThreeBytes(fs::File);
+
+    impl std::io::Write for ThreeBytes {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(&buf[..buf.len().min(3)])
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    #[test]
+    fn streamed_screen_reports_match_the_formatted_strings_byte_for_byte() {
+        let scratch = Scratch::new("fd-screen-stream-parity");
+        let dir = &scratch.0;
+        let cfg = parse_args(
+            &["--manifest", "m", "--out-dir", "o", "--profile-stages"].map(str::to_owned),
+        )
+        .unwrap();
+        let input = r#"{"tasks":[
+            {"task_id":"ok","receptor":"r","ligand":"l","box":{"center":[0,0,0],"size":[9,9,9]}},
+            {"task_id":"bad","receptor":"r\"x","ligand":"l","box":{"center":[0,0,0],"size":[9,9,9]}}]}"#;
+        let tasks = parse_manifest(input, Path::new("."), &cfg).unwrap();
+        let mut done = TaskRecord::failed("ok", "none", "", Cache::Hit);
+        done.status = "completed";
+        done.best_score = Some(f64::NAN);
+        done.modes_written = 2;
+        done.total_ms = 1.0005;
+        done.cuda_timings = Some(CudaTaskTimings {
+            kernel_ms: 1.5,
+            htod_ms: 0.25,
+            dtoh_ms: 0.125,
+            grid_kernel_ms: f64::INFINITY,
+        });
+        let mut bad = TaskRecord::failed("bad", "search", "tab\there\nnew\u{7f}é 한", Cache::Miss);
+        bad.best_score = Some(-7.25);
+        bad.total_ms = f64::NAN;
+        let outcome = Outcome {
+            records: vec![done, bad],
+            assigned_devices: vec![Some(1), None],
+            stats: Stats {
+                stage_profile: [("search", Duration::from_micros(1234))].into(),
+                ..Stats::default()
+            },
+            credits_released: true,
+            drained: false,
+        };
+        let telemetry = summarize_telemetry(&outcome, 30.0);
+        let summary = format_summary_tsv(&tasks, &outcome.records);
+        let manifest = format_batch_json(&cfg, &tasks, &outcome, &telemetry, 30.0);
+        assert!(summary.contains("\tNA\t") || summary.contains("0.000000"));
+        assert!(summary.contains("tab here new\u{20}é 한"));
+        publish_streamed(dir, "batch_summary.tsv", |out| {
+            write_summary_tsv(out, &tasks, &outcome.records)
+        })
+        .unwrap();
+        publish_streamed(dir, "batch_manifest.json", |out| {
+            write_batch_json(out, &cfg, &tasks, &outcome, &telemetry, 30.0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(dir.join("batch_summary.tsv")).unwrap(),
+            summary.as_bytes()
+        );
+        assert_eq!(
+            fs::read(dir.join("batch_manifest.json")).unwrap(),
+            manifest.as_bytes()
+        );
+        for (name, expected) in [("short.tsv", &summary), ("short.json", &manifest)] {
+            stream_atomic_artifact(
+                dir,
+                name,
+                ThreeBytes,
+                |from, to| fs::rename(from, to),
+                |out| out.write_str(expected),
+            )
+            .unwrap();
+            assert_eq!(fs::read(dir.join(name)).unwrap(), expected.as_bytes());
+        }
+        assert!(fs::read_dir(dir).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".tmp.")));
+    }
+
+    #[test]
+    fn nearest_rank_p95_matches_sorted_reference_bit_exactly() {
+        let pool = [
+            0.0,
+            -0.0,
+            1.5,
+            1.5,
+            -2.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            7.25,
+            1e-300,
+            -1e-300,
+            3.0,
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for n in [0usize, 1, 2, 19, 20, 21, 39, 40, 41, 100, 257] {
+            for _ in 0..8 {
+                let mut values: Vec<f64> = (0..n).map(|_| pool[next() % pool.len()]).collect();
+                let mut reference: Vec<f64> = values.iter().copied().map(finite).collect();
+                reference.sort_by(f64::total_cmp);
+                let expected = if n == 0 {
+                    0.0
+                } else {
+                    reference[(((n as f64) * 0.95).ceil() as usize - 1).min(n - 1)]
+                };
+                let got = nearest_rank_p95(&mut values, |v| finite(*v));
+                assert_eq!(got.to_bits(), expected.to_bits(), "n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn summarize_telemetry_bucket_p95_and_max_follow_total_cmp() {
+        let totals = [
+            f64::NAN,
+            -0.0,
+            0.0,
+            5.0,
+            2.0,
+            f64::INFINITY,
+            9.0,
+            1.0,
+            -3.0,
+            4.0,
+            9.0,
+            7.0,
+            6.0,
+            8.0,
+            3.0,
+            0.5,
+            2.5,
+            3.5,
+            1.5,
+            4.5,
+            -1.0,
+        ];
+        let records: Vec<TaskRecord> = totals
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let mut r = TaskRecord::failed(&format!("t{i}"), "search", "x", Cache::None);
+                r.ligand_bucket = ligand_bucket_name(12, 1);
+                r.total_ms = *t;
+                r
+            })
+            .collect();
+        let outcome = Outcome {
+            assigned_devices: vec![None; records.len()],
+            records,
+            stats: Stats::default(),
+            credits_released: true,
+            drained: true,
+        };
+        let b = &summarize_telemetry(&outcome, 1.0).buckets[0];
+        // n = 21: p95 is rank ceil(19.95) = 20 of the sorted finite-normalised values.
+        assert_eq!(b.p95_task_ms.to_bits(), 9.0f64.to_bits());
+        assert_eq!(b.max_task_ms.to_bits(), 9.0f64.to_bits());
     }
 
     #[test]
