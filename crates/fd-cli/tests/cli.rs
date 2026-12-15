@@ -308,7 +308,7 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)",
         "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; historical two-GPU static-shard validation recorded; hardware not probed)",
         "Screen scheduler: bounded prepared-input and output workers with nominal memory budgets",
-        "CPU Independent MC search budget (dock --search-evaluation-budget N): available for a single-pair, single-seed CPU Vina/Vinardo MC dock. N is a positive search-only quota of at least --exhaustiveness. Direct refinement is counted separately. Not combined with --parquet-dir",
+        "Independent MC search budget (dock --search-evaluation-budget N): available for a single-pair, single-seed CPU Vina/Vinardo MC dock, or explicitly selected CUDA resident MC with Vina opt00, direct RMSD, random starts and no direct refinement (N below 4294967295). N is a positive search-only quota of at least --exhaustiveness. Direct refinement is counted separately. Not combined with --parquet-dir",
         "CUDA screen grouping: single-device host-controlled MC with the default local solver automatically packs an eligible mixed subset when the planned group count falls",
         "Unresolved historical check: CR-06 1hsg batch=16 aggregate mean-energy gate failed in a recorded run on RTX 4070 Ti SUPER at 3ff0aa7 and remains unresolved on that device",
         #[cfg(target_os = "linux")]
@@ -1377,16 +1377,17 @@ fn help_scopes_export_search_budget_and_screen_grouping() {
         assert!(text.contains(export), "{args:?}");
     }
 
-    let usage = "[--search-evaluation-budget N] (search budget is for single-pair, single-seed CPU Vina or Vinardo MC only. N is a positive search-only quota of at least --exhaustiveness)";
+    let usage = "[--search-evaluation-budget N] (search budget is for single-pair, single-seed CPU Vina or Vinardo MC, or explicitly selected CUDA resident MC with Vina. N is a positive search-only quota of at least --exhaustiveness)";
     for args in [&["--help"][..], &["dock", "--help"], &["help", "dock"]] {
         assert!(help(args).contains(usage), "{args:?}");
     }
     let dock = help(&["dock", "--help"]);
     for claim in [
-        "It requires --backend cpu, --search-strategy mc, one seed and Vina or Vinardo.",
+        "It requires --search-strategy mc, one seed and either --backend cpu with Vina or Vinardo, or --backend cuda with explicitly selected resident MC, Vina, opt00, direct RMSD, --refine-direct none and random starts.",
+        "on CUDA it must be below 4294967295.",
         "Direct refinement is counted separately and is outside N.",
         "Dock rejects the flag with several incompatible options.",
-        "These include --parquet-dir, --pocket-set, ensemble inputs, resident search, --policy-preset legacy@1 or resident-wide@1, --restraints-json and --init-sampler halton.",
+        "These include --parquet-dir, --pocket-set, ensemble inputs, other resident or CUDA population search, candidate tracing, --policy-preset legacy@1 or resident-wide@1, --restraints-json and --init-sampler halton.",
         "Experimental --policy-preset steric-cooperative-v1 requires an explicit --search-evaluation-budget N of at least 37.",
         "Only the hard objective admits poses to the output.",
         "Search preconditioning is also incompatible. This list is not exhaustive.",
