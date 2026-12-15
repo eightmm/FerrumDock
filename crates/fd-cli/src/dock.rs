@@ -2030,6 +2030,7 @@ impl PreconditionKind {
 pub(crate) struct SearchOptIns {
     pub(crate) audit_resident_candidates: bool,
     pub(crate) audit_every_step: bool,
+    pub(crate) audit_steric_lineage: bool,
     pub(crate) admit_final_current: bool,
     pub(crate) parquet_dir: Option<PathBuf>,
     /// `--result-schema v1`: publish canonical `fd-result-v1` instead of the preview.
@@ -7372,34 +7373,36 @@ impl DockGrid {
 
 /// Entry point for `ferrumdock dock`.
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
-    if args
+    let ad4 = args
         .windows(2)
-        .any(|w| w[0] == "--policy-preset" && w[1] == STERIC_COOPERATIVE_V1)
-        && (pockets::requested(args)
-            || crate::ensemble_dock::requested(args)
-            || args
-                .windows(2)
-                .any(|w| w[0] == "--scoring" && w[1] == "ad4"))
-    {
-        return Err(usage_err(format!(
-            "{STERIC_COOPERATIVE_V1} requires one prepared Vina pair and one pocket"
-        )));
+        .any(|w| w[0] == "--scoring" && w[1] == "ad4");
+    let pockets = pockets::requested(args);
+    let ensemble = crate::ensemble_dock::requested(args);
+    if ad4 || pockets || ensemble {
+        if args
+            .windows(2)
+            .any(|w| w[0] == "--policy-preset" && w[1] == STERIC_COOPERATIVE_V1)
+        {
+            return Err(usage_err(format!(
+                "{STERIC_COOPERATIVE_V1} requires one prepared Vina pair and one pocket"
+            )));
+        }
+        if args
+            .iter()
+            .any(|arg| arg == steric_cooperative::LINEAGE_FLAG)
+        {
+            return Err(usage_err(format!(
+                "{} requires one prepared Vina pair and one pocket",
+                steric_cooperative::LINEAGE_FLAG
+            )));
+        }
+        if args.iter().any(|arg| arg == SEARCH_EVALUATION_BUDGET_FLAG) {
+            return Err(usage_err(format!(
+                "{SEARCH_EVALUATION_BUDGET_FLAG} supports only single-pair Vina or Vinardo dock"
+            )));
+        }
     }
-    if args.iter().any(|arg| arg == SEARCH_EVALUATION_BUDGET_FLAG)
-        && (pockets::requested(args)
-            || crate::ensemble_dock::requested(args)
-            || args
-                .windows(2)
-                .any(|w| w[0] == "--scoring" && w[1] == "ad4"))
-    {
-        return Err(usage_err(format!(
-            "{SEARCH_EVALUATION_BUDGET_FLAG} supports only single-pair Vina or Vinardo dock"
-        )));
-    }
-    if args
-        .windows(2)
-        .any(|w| w[0] == "--scoring" && w[1] == "ad4")
-    {
+    if ad4 {
         return ad4_search::run(args);
     }
     if let Some(mode) = args.iter().find(|arg| {
@@ -7411,16 +7414,16 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
                 | candidate_audit::FINAL_BANK_FLAG
         )
     }) {
-        if pockets::requested(args) || crate::ensemble_dock::requested(args) {
+        if pockets || ensemble {
             return Err(usage_err(format!(
                 "{mode} requires one prepared receptor and ligand"
             )));
         }
     }
-    if pockets::requested(args) {
+    if pockets {
         return pockets::run(args);
     }
-    if crate::ensemble_dock::requested(args) {
+    if ensemble {
         return crate::ensemble_dock::run(args);
     }
     let total_start = Instant::now();
@@ -8263,6 +8266,7 @@ fn parse_search_opt_ins(
     Ok(SearchOptIns {
         audit_resident_candidates: false,
         audit_every_step: false,
+        audit_steric_lineage: false,
         admit_final_current: false,
         parquet_dir: None,
         canonical_results: false,
@@ -8327,6 +8331,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         candidate_audit::FLAG,
         candidate_audit::EVERY_STEP_FLAG,
         candidate_audit::FINAL_BANK_FLAG,
+        steric_cooperative::LINEAGE_FLAG,
         "--overwrite",
         "--resident-mc",
         "--resident-csa",
@@ -8766,6 +8771,18 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     opt_ins.audit_resident_candidates = flag_set.contains(candidate_audit::FLAG);
     opt_ins.audit_every_step = flag_set.contains(candidate_audit::EVERY_STEP_FLAG);
     opt_ins.admit_final_current = flag_set.contains(candidate_audit::FINAL_BANK_FLAG);
+    opt_ins.audit_steric_lineage = flag_set.contains(steric_cooperative::LINEAGE_FLAG);
+    if opt_ins.audit_steric_lineage
+        && !(cooperative
+            && backend == BackendKind::Cpu
+            && seeds.len() == 1
+            && opt_ins.parquet_dir.is_none())
+    {
+        return Err(usage_err(format!(
+            "{} requires one CPU {STERIC_COOPERATIVE_V1} seed without Parquet output",
+            steric_cooperative::LINEAGE_FLAG
+        )));
+    }
     opt_ins.search_evaluation_budget = parse_search_evaluation_budget(
         values.get(SEARCH_EVALUATION_BUDGET_FLAG),
         exhaustiveness,
@@ -10273,6 +10290,53 @@ mod tests {
         assert_eq!(preset.exhaustiveness, flag.exhaustiveness);
         assert_eq!(preset.opt_ins.auto_budget, flag.opt_ins.auto_budget);
         assert!(parse_dock_args(&base_args(&["--policy-preset", "legacy@1"])).is_ok());
+    }
+
+    #[test]
+    fn cooperative_lineage_flag_is_confined_to_one_cpu_cooperative_seed() {
+        let coop = [
+            "--policy-preset",
+            STERIC_COOPERATIVE_V1,
+            SEARCH_EVALUATION_BUDGET_FLAG,
+            "4096",
+        ];
+        let with = |extra: &[&str]| {
+            let args = [&coop[..], &[steric_cooperative::LINEAGE_FLAG], extra].concat();
+            parse_dock_args(&base_args(&args))
+        };
+        assert!(with(&[]).unwrap().opt_ins.audit_steric_lineage);
+        assert!(
+            !parse_dock_args(&base_args(&coop))
+                .unwrap()
+                .opt_ins
+                .audit_steric_lineage
+        );
+        for extra in [
+            &["--backend", "cuda"][..],
+            &["--num-seeds", "2"],
+            &["--parquet-dir", "p"],
+        ] {
+            assert!(with(extra).is_err(), "{extra:?}");
+        }
+        let independent = [
+            steric_cooperative::LINEAGE_FLAG,
+            SEARCH_EVALUATION_BUDGET_FLAG,
+            "4096",
+        ];
+        assert!(parse_dock_args(&base_args(&independent)).is_err());
+        for extra in [
+            &["--pocket", "x"][..],
+            &["--receptor-ensemble", "x"],
+            &["--scoring", "ad4"],
+        ] {
+            let args = base_args(&[&[steric_cooperative::LINEAGE_FLAG], extra].concat());
+            let (code, message) = run(&args).unwrap_err();
+            assert_eq!(code, 2);
+            assert!(
+                message.contains(steric_cooperative::LINEAGE_FLAG),
+                "{message}"
+            );
+        }
     }
 
     #[test]

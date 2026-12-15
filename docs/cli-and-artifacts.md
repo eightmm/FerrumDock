@@ -745,7 +745,27 @@ Fresh restart attempts count toward `mc_proposals_completed`. The receipt
 separates mutation decisions from fresh restarts. Each group records
 accepted or installed poses, rejections and local failures. Installing a
 bank donor costs no evaluations. The hard archive entry count precedes
-final clustering. See the [search contract](search-and-pose-spec.md#steric-cooperative-v1).
+final clustering.
+
+For benchmarks, add `--audit-steric-lineage` to a single-seed CPU
+`steric-cooperative-v1` run. Other modes reject this private switch.
+Each eligible hard candidate produces one stderr line beginning with
+`FD_STERIC_LINEAGE`, a tab and a version 1 JSON object. The record gives
+the seed, ligand RNG key, candidate, chain, slot, proposal, original walker,
+event, source, epoch and restart and promotion generations. The
+`search_objective` uses the hard evaluator (`current_level` 0), even when
+the independent ancestor came from a softer `source_level`. Preserve the
+64-bit integer IDs when reading the records.
+
+Use the trace only after a successful command. Match it to the enclosing
+run manifest, check the row count against `hard_archive_entries` and join
+to `scores.tsv` by `candidate_id`. Observation precedes final clustering
+and can include rejected proposals. A new root has a null `parent_id`.
+An unobserved root or a soft parent can be referenced without its own row.
+No coordinates are emitted. A non-finite hard objective or a trace write
+error fails the command before result publication. The controller counts
+the work internally, but the failed command produces no completed manifest.
+See the [search contract](search-and-pose-spec.md#steric-cooperative-v1).
 
 ### Steric replica-exchange benchmark
 
