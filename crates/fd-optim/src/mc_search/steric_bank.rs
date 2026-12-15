@@ -21,7 +21,7 @@ use super::{
     SearchAccounting, SearchConfig, SearchError, SearchStopReason,
 };
 use crate::csa::CsaBank;
-use crate::rmsd::{cluster_top_k, rmsd_is_below, ClusteringConfig, DiversePoseCandidate};
+use crate::rmsd::{cluster_top_k, rmsd_is_below, DiversePoseCandidate};
 use fd_core::Pose;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -987,12 +987,7 @@ fn run_factorial_inner(
         None,
     )?;
 
-    let final_cfg = ClusteringConfig {
-        rmsd_cutoff: search.archive_rmsd_cutoff,
-        max_modes: search.num_modes,
-        energy_window: search.energy_window,
-        metric: search.rmsd_metric.clone(),
-    };
+    let final_cfg = search.final_clustering();
     let candidates = cluster_top_k(&hard_archive, &final_cfg)?;
     acct.cancelled |= is_cancelled();
     let budget_exhausted = !acct.cancelled

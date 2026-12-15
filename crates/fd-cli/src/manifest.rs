@@ -228,8 +228,9 @@ pub struct RefinementSelection {
 
 /// Opt-in CPU search features recorded in the manifest. All-default values emit
 /// nothing and leave `config_sha256` unchanged.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SearchOptInSummary {
+    pub pose_selection: fd_cli::cpu_runtime::PoseSelectionOptions,
     pub admit_final_current: bool,
     pub device_diversity: bool,
     pub restraint_count: usize,
@@ -246,6 +247,7 @@ pub struct SearchOptInSummary {
 impl Default for SearchOptInSummary {
     fn default() -> Self {
         Self {
+            pose_selection: Default::default(),
             admit_final_current: false,
             device_diversity: false,
             restraint_count: 0,
@@ -608,6 +610,13 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
             input.opt_ins.precondition
         );
     }
+    if !input.opt_ins.pose_selection.is_default() {
+        let _ = write!(
+            config_canonical,
+            "|pose_selection={}",
+            input.opt_ins.pose_selection.metadata_json()
+        );
+    }
     if let Some(budget) = input.opt_ins.search_evaluation_budget {
         let _ = write!(config_canonical, "|search_eval_budget={budget}");
     }
@@ -853,7 +862,11 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         "    \"num_modes\": {},",
         input.effort.num_modes_requested
     );
-    let _ = writeln!(out, "    \"rmsd_cutoff_angstrom\": {:.6},", rmsd_cutoff);
+    if input.opt_ins.pose_selection.is_default() {
+        let _ = writeln!(out, "    \"rmsd_cutoff_angstrom\": {rmsd_cutoff:.6},");
+    } else {
+        let _ = writeln!(out, "    \"rmsd_cutoff_angstrom\": {rmsd_cutoff},");
+    }
     let _ = write!(out, "    \"mc_temperature_kcal_mol\": {:.6}", mc_temp);
     if has_refinement {
         let _ = writeln!(out, ",");
@@ -900,6 +913,14 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
                 json_escape(&input.opt_ins.precondition)
             );
         }
+        if !input.opt_ins.pose_selection.is_default() {
+            let _ = writeln!(out, ",");
+            let _ = write!(
+                out,
+                "    \"pose_selection\": {}",
+                input.opt_ins.pose_selection.metadata_json()
+            );
+        }
         if let Some(budget) = input.opt_ins.search_evaluation_budget {
             let _ = writeln!(out, ",");
             let _ = write!(out, "    \"search_evaluation_budget\": {budget}");
@@ -910,6 +931,13 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
 
     let e = &input.effort;
     let _ = writeln!(out, "  \"effort\": {{");
+    if !input.opt_ins.pose_selection.is_default() {
+        let _ = writeln!(
+            out,
+            "    \"pose_selection\": {},",
+            input.opt_ins.pose_selection.metadata_json()
+        );
+    }
     let _ = writeln!(out, "    \"chains_requested\": {},", e.chains_requested);
     let _ = writeln!(out, "    \"chains_completed\": {},", e.chains_completed);
     let _ = writeln!(
@@ -1462,6 +1490,17 @@ mod tests {
                 .unwrap()
                 .to_owned()
         };
+        assert!(!host_json.contains("pose_selection"));
+        let mut selected = base.clone();
+        selected.opt_ins.pose_selection.energy_window_kcal_mol = Some(0.5000000001);
+        let selected_json = format_manifest_json(&selected).unwrap();
+        assert_eq!(selected_json.matches(r#""pose_selection":"#).count(), 2);
+        assert!(selected_json.contains("0.5000000001"));
+        selected.opt_ins.pose_selection.energy_window_kcal_mol = Some(0.5000000002);
+        assert_ne!(
+            run_id(&selected_json),
+            run_id(&format_manifest_json(&selected).unwrap())
+        );
         assert_ne!(run_id(&host_json), run_id(&budget_json));
         budgeted.opt_ins.search_evaluation_budget = Some(501);
         assert_ne!(

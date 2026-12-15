@@ -725,12 +725,7 @@ fn run_lga<E: PoseSearchEvaluator + ?Sized>(
         budget_exhausted = true;
     }
 
-    let final_cfg = ClusteringConfig {
-        rmsd_cutoff: search.archive_rmsd_cutoff,
-        max_modes: search.num_modes,
-        energy_window: search.energy_window,
-        metric: search.rmsd_metric.clone(),
-    };
+    let final_cfg = search.final_clustering();
     let candidates = cluster_archive(evaluator, &archive, &final_cfg)?;
     let stop_reason = if run.acct.cancelled {
         SearchStopReason::Cancelled

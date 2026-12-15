@@ -25,6 +25,69 @@ use fd_scoring::{
     ReceptorGrid, RestraintSet, MAX_CPU_THREADS,
 };
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PoseSelectionOptions {
+    pub rmsd_cutoff_angstrom: Option<f64>,
+    pub energy_window_kcal_mol: Option<f64>,
+}
+
+impl PoseSelectionOptions {
+    pub fn parse(values: &std::collections::BTreeMap<String, String>) -> Result<Self, String> {
+        let number = |flag: &str| {
+            values
+                .get(flag)
+                .map(|text| {
+                    text.parse::<f64>()
+                        .map_err(|_| format!("{flag} requires a finite number"))
+                })
+                .transpose()
+        };
+        let options = Self {
+            rmsd_cutoff_angstrom: number("--rmsd-cutoff")?,
+            energy_window_kcal_mol: number("--energy-window")?,
+        };
+        options.validate()?;
+        Ok(options)
+    }
+
+    pub fn validate(self) -> Result<(), String> {
+        if self
+            .rmsd_cutoff_angstrom
+            .is_some_and(|v| !v.is_finite() || v <= 0.0)
+        {
+            return Err("--rmsd-cutoff must be finite and positive".into());
+        }
+        if self
+            .energy_window_kcal_mol
+            .is_some_and(|v| !v.is_finite() || v < 0.0)
+        {
+            return Err("--energy-window must be finite and non-negative".into());
+        }
+        Ok(())
+    }
+
+    pub fn is_default(self) -> bool {
+        self == Self::default()
+    }
+
+    pub fn apply(self, config: &mut SearchConfig) {
+        config.final_rmsd_cutoff = self.rmsd_cutoff_angstrom;
+        config.final_energy_window = self.energy_window_kcal_mol;
+    }
+
+    pub fn metadata_json(self) -> String {
+        let cutoff = self
+            .rmsd_cutoff_angstrom
+            .unwrap_or(DEFAULT_RMSD_CUTOFF_ANGSTROM);
+        let window = self
+            .energy_window_kcal_mol
+            .map_or_else(|| "null".to_string(), |v| v.to_string());
+        format!(
+            r#"{{"rmsd_cutoff_angstrom":{cutoff},"energy_window_kcal_mol":{window},"energy_basis":"search_objective"}}"#
+        )
+    }
+}
+
 pub fn shift_pose_to_kinematics(system: &MolecularSystem, pose: &Pose) -> Pose {
     Pose {
         translation: pose.translation - system.kinematics.pivot_ref(),

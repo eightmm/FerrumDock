@@ -615,12 +615,7 @@ fn run_mc_search_adaptive<E: PoseSearchEvaluator + ?Sized>(
     }
     diag.proposals_per_chain = chains.iter().map(|c| c.proposals_run).collect();
 
-    let final_cfg = ClusteringConfig {
-        rmsd_cutoff: search.archive_rmsd_cutoff,
-        max_modes: search.num_modes,
-        energy_window: search.energy_window,
-        metric: search.rmsd_metric.clone(),
-    };
+    let final_cfg = search.final_clustering();
     let candidates = cluster_top_k(&archive, &final_cfg)?;
     let stop_reason = if acct.cancelled {
         SearchStopReason::Cancelled

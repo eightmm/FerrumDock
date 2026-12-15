@@ -105,6 +105,10 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   [--seed N] [--num-seeds N] [--seeds S1,S2,...]
                   [--parquet-dir NEW_DIR [--result-schema preview|v1]]
                   [--exhaustiveness N] [--num-modes N]
+                  [--rmsd-cutoff ANGSTROM] [--energy-window KCAL_MOL]
+                  (final modes: minimum heavy-atom RMSD, default 2.0; optional inclusive
+                   window above the best grid search objective before direct refinement, off by default;
+                   minimize reapplies the RMSD cutoff after coordinates move)
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N]
                   [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
                   [--resident-csa | --resident-lga]
@@ -136,6 +140,7 @@ const SCREEN_USAGE: &str = "  ferrumdock screen --manifest PATH --out-dir DIR [-
                   [--preset|--policy-preset legacy@1|resident-wide@1]
                   [--scoring vina|vinardo] [--search-strategy mc|lga|csa]
                   [--rmsd-metric direct|symmetry] [--seed N] [--exhaustiveness N] [--num-modes N]
+                  [--rmsd-cutoff ANGSTROM] [--energy-window KCAL_MOL]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N]
                   [--spacing ANGSTROM] [--refine-direct none|rescore|minimize] [--refine-top-k N]
                   [--device-ordinal N | --devices N[,N...]]
@@ -557,6 +562,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Native prepared SMILES library (prepared-library build|inspect|verify): experimental. build uses bounded --prepare-workers N CPU threads, one by default, and writes rows in source order. A successful build produces a row result for each physical row and hard failures abort. Plain inspect opens the directory and manifest, inspect --row checks the containing shard and verify checks all shards. Prepared-library has no resume or screen intake");
     println!("Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available");
     println!("Dock initialization: random or seeded Halton (CPU and CUDA MC); CPU search supports distance restraints and diagonal preconditioning");
+    println!("Final pose selection: --rmsd-cutoff ANGSTROM and --energy-window KCAL_MOL");
     println!("Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available");
     println!("CUDA screen: shared-grid batching for compatible mixed ligands");
     println!("CUDA screen grouping: single-device host-controlled MC with the default local solver automatically packs an eligible mixed subset when the planned group count falls");

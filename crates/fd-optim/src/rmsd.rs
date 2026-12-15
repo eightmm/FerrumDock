@@ -2273,6 +2273,19 @@ mod tests {
         assert_eq!(clustered.len(), 2);
         assert_eq!(clustered[0].id, 1);
         assert_eq!(clustered[1].id, 3);
+        let mut boundary = cfg;
+        boundary.rmsd_cutoff = 1.0;
+        boundary.energy_window = Some(0.5);
+        let ids = |cfg: &ClusteringConfig| {
+            cluster_top_k(&candidates, cfg)
+                .unwrap()
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&boundary), [1, 2]);
+        boundary.energy_window = Some(0.0);
+        assert_eq!(ids(&boundary), [1]);
     }
 
     #[test]

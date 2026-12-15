@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=fd-pose-selection-cpu
+#SBATCH --partition=cpu
+#SBATCH --output=target/pose-selection-cpu-%j.out
+#SBATCH --error=target/pose-selection-cpu-%j.err
+#SBATCH --account=compute
+#SBATCH --qos=normal
+#SBATCH --nodelist=server3
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=4G
+#SBATCH --time=00:30:00
+#SBATCH --no-requeue
+set -euo pipefail
+umask 077
+cd -- "${SLURM_SUBMIT_DIR:?submit from the FerrumDock checkout}"
+candidate=${1:?pass the release candidate executable}
+baseline=${2:?pass the exact baseline release executable}
+output=${3:?pass a fresh output directory within target}
+srun --ntasks=1 --cpus-per-task=1 --cpu-bind=threads \
+    python3 benchmarks/results/pose_diversity_options_2026-12-15/run_evidence.py cpu \
+    --candidate "$candidate" --baseline "$baseline" --output "$output"

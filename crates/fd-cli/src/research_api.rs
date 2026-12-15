@@ -26,6 +26,7 @@
 //! * Pairwise analytic agreement with a profile is not full Vina parity.
 
 mod direct_minimize;
+pub use crate::cpu_runtime::PoseSelectionOptions;
 pub use direct_minimize::{minimize_direct, DirectMinimizeProfile, DirectMinimum, DirectScore};
 
 use std::collections::BTreeMap;
@@ -213,6 +214,10 @@ pub struct Provenance {
     pub box_center: [f64; 3],
     pub box_size: [f64; 3],
     pub grid_spacing_angstrom: f64,
+    /// Final receptor-frame heavy-atom diversity threshold.
+    pub rmsd_cutoff_angstrom: f64,
+    /// Maximum search-objective difference from the best feasible pose.
+    pub energy_window_kcal_mol: Option<f64>,
     /// SHA-256 of a canonical text of every request field that affects results.
     pub request_digest: String,
     /// PTX digest for GPU runs; always `None` for the CPU path.
@@ -399,6 +404,7 @@ fn prepared_molecule_digest(mol: &PreparedMolecule) -> String {
 
 fn request_digest(
     req: &DockRequest,
+    selection: PoseSelectionOptions,
     receptor: &PreparedMolecule,
     ligand: &PreparedMolecule,
 ) -> String {
@@ -406,7 +412,7 @@ fn request_digest(
     let b = &req.search_box;
     let receptor_chem = prepared_molecule_digest(receptor);
     let ligand_chem = prepared_molecule_digest(ligand);
-    let text = format!(
+    let mut text = format!(
         "fd-research-api/2\nreceptor={}\nreceptor_chem={receptor_chem}\nligand={}\nligand_chem={ligand_chem}\nprofile={}\nbackend={}\n\
          optimizer={}\nseed={}\nexhaustiveness={}\nmc_steps={}\nlocal_evals={}\nnum_modes={}\n\
          spacing={}\nbudget={}\nbox_center={},{},{}\nbox_size={},{},{}\n",
@@ -430,6 +436,12 @@ fn request_digest(
         bits(b.size.y),
         bits(b.size.z),
     );
+    if let Some(cutoff) = selection.rmsd_cutoff_angstrom {
+        let _ = writeln!(text, "rmsd_cutoff_angstrom={}", bits(cutoff));
+    }
+    if let Some(window) = selection.energy_window_kcal_mol {
+        let _ = writeln!(text, "energy_window_kcal_mol={}", bits(window));
+    }
     sha256_hex(text.as_bytes())
 }
 
@@ -442,15 +454,31 @@ pub fn dock(req: &DockRequest, cancel: Option<&AtomicBool>) -> Result<DockResult
             backend: req.backend.label(),
         });
     }
-    dock_prepared_grid(req, search_box, None, cancel)
+    dock_prepared_grid(
+        req,
+        PoseSelectionOptions::default(),
+        search_box,
+        None,
+        cancel,
+    )
 }
 
 /// Dock one ligand on the explicitly selected backend with a thread-owned
 /// device session for CUDA. Cancellation is checked at safe MC batch boundaries.
 pub fn dock_grid(req: &DockRequest, cancel: Option<&AtomicBool>) -> Result<DockResult, DockError> {
+    dock_grid_with_pose_selection(req, PoseSelectionOptions::default(), cancel)
+}
+
+/// Dock with explicit final pose selection. The energy window uses the search objective.
+pub fn dock_grid_with_pose_selection(
+    req: &DockRequest,
+    selection: PoseSelectionOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<DockResult, DockError> {
+    selection.validate().map_err(DockError::InvalidRequest)?;
     let search_box = validate_capability(req)?;
     let session = open_requested_session(req.backend)?;
-    dock_prepared_grid(req, search_box, session.as_ref(), cancel)
+    dock_prepared_grid(req, selection, search_box, session.as_ref(), cancel)
 }
 
 fn validate_capability(req: &DockRequest) -> Result<SearchBox, DockError> {
@@ -484,6 +512,7 @@ fn open_requested_session(backend: Backend) -> Result<Option<CudaSession>, DockE
 
 fn dock_prepared_grid(
     req: &DockRequest,
+    selection: PoseSelectionOptions,
     search_box: SearchBox,
     session: Option<&CudaSession>,
     cancel: Option<&AtomicBool>,
@@ -529,6 +558,7 @@ fn dock_prepared_grid(
         req.mc_steps,
         req.num_modes,
     );
+    selection.apply(&mut cfg);
     cfg.max_total_evaluations = req.evaluation_budget;
     configure_local_opt(&mut cfg, req.optimizer, req.local_evals);
     let prepare_ms = prepare_start.elapsed().as_secs_f64() * 1000.0;
@@ -586,6 +616,7 @@ fn dock_prepared_grid(
         )
     };
 
+    let final_clustering = cfg.final_clustering();
     let provenance = Provenance {
         fd_version: env!("CARGO_PKG_VERSION"),
         scorer_profile: profile_for(req.profile).tag(),
@@ -602,7 +633,9 @@ fn dock_prepared_grid(
         ],
         box_size: [search_box.size.x, search_box.size.y, search_box.size.z],
         grid_spacing_angstrom: req.grid_spacing_angstrom,
-        request_digest: request_digest(req, &receptor, &ligand),
+        rmsd_cutoff_angstrom: final_clustering.rmsd_cutoff,
+        energy_window_kcal_mol: final_clustering.energy_window,
+        request_digest: request_digest(req, selection, &receptor, &ligand),
         kernel_digest: session.map(|_| fd_cuda::grid_ptx_sha256()),
     };
     let timings = DockTimings {

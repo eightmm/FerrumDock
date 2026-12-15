@@ -28,6 +28,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TryRecvError}
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use fd_cli::cpu_runtime::PoseSelectionOptions;
 use fd_core::Vec3;
 use fd_cuda::coop_dispatch::DeviceLaunchProfile;
 use fd_cuda::multi_gpu::{
@@ -421,6 +422,7 @@ struct ScreenArgs {
     seed: u64,
     exhaustiveness: usize,
     num_modes: usize,
+    pose_selection: PoseSelectionOptions,
     mc_steps: BudgetValue,
     local_evals: BudgetValue,
     cpu_budget: CpuThreadBudget,
@@ -521,6 +523,8 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--cuda-mapping",
         "--search-strategy",
         "--rmsd-metric",
+        "--rmsd-cutoff",
+        "--energy-window",
         "--optimizer",
         "--scoring",
         "--seed",
@@ -594,6 +598,20 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
                 ],
             )));
         }
+    }
+    let pose_selection = PoseSelectionOptions::parse(&values).map_err(usage_err)?;
+    if !pose_selection.is_default()
+        && (resume
+            || [
+                "--shard-index",
+                "--shard-count",
+                "--parquet-dir",
+                "--result-schema",
+            ]
+            .iter()
+            .any(|key| values.contains_key(*key)))
+    {
+        return Err(usage_err("screen --rmsd-cutoff and --energy-window require a fresh unsharded run without Parquet output"));
     }
     // Keep defaults separate from flags so optimizer and CUDA mapping
     // selection can distinguish omitted options from explicit overrides.
@@ -875,6 +893,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         }
     };
     Ok(ScreenArgs {
+        pose_selection,
         manifest: values
             .get("--manifest")
             .cloned()
@@ -1175,6 +1194,7 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             spacing: cfg.spacing,
             overwrite: cfg.overwrite,
             opt_ins: SearchOptIns {
+                pose_selection: cfg.pose_selection,
                 device_diversity: cfg.device_diversity,
                 parquet_dir: cfg.parquet_dir.clone(),
                 canonical_results: cfg.canonical_results,
@@ -3718,6 +3738,13 @@ fn format_batch_json(
     );
     let _ = writeln!(out, "  \"configuration\": {{");
     let _ = writeln!(out, "    \"manifest\": {},", json_escape(&cfg.manifest));
+    if !cfg.pose_selection.is_default() {
+        let _ = writeln!(
+            out,
+            "    \"pose_selection\": {},",
+            cfg.pose_selection.metadata_json()
+        );
+    }
     if let Some(preset) = cfg.preset {
         let _ = writeln!(out, "    \"preset\": {},", json_escape(preset));
     }
@@ -5922,6 +5949,39 @@ mod tests {
                 2,
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn screen_pose_selection_reaches_each_task_and_rejects_unsupported_outputs() {
+        let base = [
+            "--manifest",
+            "m.json",
+            "--out-dir",
+            "out",
+            "--rmsd-cutoff",
+            "1.25",
+            "--energy-window",
+            "0",
+        ]
+        .map(String::from);
+        let cfg = parse_args(&base).unwrap();
+        let row = synthetic_task("ligand", "");
+        let tasks = parse_manifest(&format!("[{row}]"), Path::new("."), &cfg).unwrap();
+        let selection = tasks[0].dock.opt_ins.pose_selection;
+        assert_eq!(selection.rmsd_cutoff_angstrom, Some(1.25));
+        assert_eq!(selection.energy_window_kcal_mol, Some(0.0));
+        assert!(manifest_args().pose_selection.is_default());
+        for flags in [
+            &["--resume"][..],
+            &["--shard-index", "0", "--shard-count", "2"],
+            &["--parquet-dir", "dataset"],
+        ] {
+            let mut args = base.to_vec();
+            args.extend(flags.iter().map(|value| value.to_string()));
+            let (code, message) = parse_args(&args).err().unwrap();
+            assert_eq!(code, 2);
+            assert!(message.contains("fresh unsharded run"), "{message}");
         }
     }
 

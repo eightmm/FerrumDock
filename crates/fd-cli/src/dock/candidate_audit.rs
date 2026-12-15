@@ -130,11 +130,12 @@ pub(super) fn chunk(steps: usize, kept: &[CandidatePose]) -> Result<(), String> 
 }
 
 pub(super) fn finish(config: &SearchConfig, kept: &[CandidatePose]) -> Result<(), String> {
-    let window = config
+    let selection = config.final_clustering();
+    let window = selection
         .energy_window
         .map_or_else(|| "null".to_owned(), |v| v.to_string());
     writeln!(io::stderr().lock(), "{PREFIX}{{\"kind\":\"final\",\"kept_ids\":{:?},\"cutoff\":{:?},\"capacity\":{},\"energy_window\":{window},\"max_modes\":{}}}",
-        ids(kept), config.archive_rmsd_cutoff, config.archive_capacity, config.num_modes)
+        ids(kept), selection.rmsd_cutoff, config.archive_capacity, config.num_modes)
         .map_err(write_error)
 }
 
