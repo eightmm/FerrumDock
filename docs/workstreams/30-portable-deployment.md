@@ -46,9 +46,9 @@ Never substitute fake parameters to preserve a one-file claim.
   with dlopen on 64-bit Linux. CUDA Driver API JIT compiles the embedded
   module for the device, not via a user-installed compiler.
 - kernels/rust-ptx/manifest.json records PTX ISA 7.0, target sm_75,
-  35 distinct entry names, source/compiler/ABI/artifact identity and a
+  36 distinct entry names, source/compiler/ABI/artifact identity and a
   separate pinned Rust 1.99.1 device generator. The bundled PTX contains
-  the same 35 entry names. The manifest is the reference for the current
+  the same 36 entry names. The manifest is the reference for the current
   inventory.
 - NVIDIA documents generic PTX forward compatibility for equal or higher
   compute capability, subject to compatible driver/JIT and actual features:

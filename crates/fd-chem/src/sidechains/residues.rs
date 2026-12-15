@@ -5,8 +5,8 @@ use crate::ensemble::{
     bond_angle_degrees, plausible_receptor_angle, plausible_receptor_bond, residue_label,
 };
 use crate::{
-    Bond, BondOrder, BondSource, Element, ElementCategory, MoleculeRole, PreparedMolecule,
-    RecordKind, XsAtomType,
+    Bond, BondOrder, BondSource, Element, ElementCategory, HydrogenPolicy, MoleculeRole,
+    PreparedMolecule, RecordKind, XsAtomType,
 };
 use fd_core::Vec3;
 use fd_scoring::SearchBox;
@@ -133,22 +133,32 @@ pub(super) fn joint_metals(mol: &PreparedMolecule) -> Result<Vec<usize>, String>
     Ok(metals(mol))
 }
 
-/// Facts every public joint operation indexes through. Fixed-column record
-/// slicing, bond endpoints and the serial map are public fields, so a
-/// hand-built molecule must be rejected rather than panic.
+/// The joint caller's receptor-role check followed by `validate_indices`, which
+/// also enforces the authoritative bond graph and rigidity for SC-0 callers.
 pub(super) fn validate_graph(mol: &PreparedMolecule) -> Result<(), String> {
     if mol.provenance.role != MoleculeRole::Receptor {
         return Err("joint side-chain refinement requires a receptor".into());
     }
+    validate_indices(mol)
+}
+
+/// Graph facts every residue lookup indexes through, shared by SC-0 and the
+/// joint API: fixed-column records, bond endpoints, the serial map and finite
+/// coordinates are public fields, so a hand-built molecule must fail here
+/// rather than panic or skip a metal contact.
+pub(super) fn validate_indices(mol: &PreparedMolecule) -> Result<(), String> {
     if mol.provenance.bond_source != BondSource::AuthoritativeGraph {
-        return Err("joint side-chain refinement requires an authoritative bond graph".into());
+        return Err("side-chain generation requires an authoritative bond graph".into());
+    }
+    if mol.provenance.hydrogen_policy == HydrogenPolicy::Unknown {
+        return Err("side-chain generation requires a known hydrogen policy".into());
     }
     if !mol.branches.is_empty()
         || mol.active_torsion_count != 0
         || mol.reported_torsdof.is_some_and(|t| t != 0)
         || mol.bonds.iter().any(|b| b.rotatable)
     {
-        return Err("joint side-chain refinement requires a rigid receptor".into());
+        return Err("side-chain generation requires a rigid receptor".into());
     }
     let count = mol.atoms.len();
     if mol.serial_to_index.len() != count {
@@ -176,6 +186,31 @@ pub(super) fn validate_graph(mol: &PreparedMolecule) -> Result<(), String> {
                 atom.raw.serial
             ));
         }
+        let metal = atom.element.category() == ElementCategory::Metal;
+        if atom.raw.ad_type.element() != atom.element {
+            return Err(format!(
+                "atom {} element disagrees with its AD type",
+                atom.raw.serial
+            ));
+        }
+        if metal && atom.xs_type != Some(XsAtomType::MetD) {
+            return Err(format!(
+                "metal atom {} lacks the metal XS type; contact checks would skip it",
+                atom.raw.serial
+            ));
+        }
+        if !metal && atom.xs_type == Some(XsAtomType::MetD) {
+            return Err(format!(
+                "atom {} has the metal XS type without a metal element",
+                atom.raw.serial
+            ));
+        }
+        if (atom.element == Element::H) != atom.xs_type.is_none() {
+            return Err(format!(
+                "atom {} XS typing disagrees with its hydrogen/heavy status",
+                atom.raw.serial
+            ));
+        }
     }
     if let Some(bond) = mol
         .bonds
@@ -184,6 +219,17 @@ pub(super) fn validate_graph(mol: &PreparedMolecule) -> Result<(), String> {
     {
         return Err(format!(
             "bond {}-{} has an invalid endpoint",
+            bond.atom_a, bond.atom_b
+        ));
+    }
+    let mut edges = BTreeSet::new();
+    if let Some(bond) = mol
+        .bonds
+        .iter()
+        .find(|b| !edges.insert(edge(b.atom_a, b.atom_b)))
+    {
+        return Err(format!(
+            "bond {}-{} is declared more than once",
             bond.atom_a, bond.atom_b
         ));
     }
@@ -587,20 +633,33 @@ pub(super) fn eligible(
                             "N" | "C" | "CA" | "O" | "OXT"
                         )
                 })
-                .map(|i| (xyz[i] - region.clamp(xyz[i])).norm_sq())
-                .fold(f64::INFINITY, f64::min);
+                .map(|i| {
+                    // An overflowing square is still a (huge) finite distance,
+                    // not an absent side chain.
+                    let squared = (xyz[i] - region.clamp(xyz[i])).norm_sq();
+                    if squared.is_finite() {
+                        squared
+                    } else {
+                        f64::MAX
+                    }
+                })
+                .min_by(f64::total_cmp);
             (d, key, atoms)
         })
         .collect();
-    ordered.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    ordered.sort_by(|a, b| {
+        a.0.unwrap_or(f64::INFINITY)
+            .total_cmp(&b.0.unwrap_or(f64::INFINITY))
+            .then(a.1.cmp(&b.1))
+    });
     let mut eligible = Vec::new();
     let mut skipped = Vec::new();
     for (d, key, atoms) in ordered {
         let result = if identities[&identity(&key)].len() > 1 {
             Err("ambiguous-residue-identity".into())
-        } else if !d.is_finite() {
+        } else if d.is_none() {
             Err("no-side-chain-heavy-atom".into())
-        } else if d > 36. {
+        } else if d.is_some_and(|d| d > 36.) {
             Err("outside-6-angstrom".into())
         } else {
             build(mol, xyz, &adj, &key, &atoms, sites)

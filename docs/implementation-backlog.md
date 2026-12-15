@@ -264,6 +264,15 @@ The reference local-solve stage uses part of the fixed cap. Qualification
 on representative inputs and speed or quality comparisons remain open.
 [Benchmark arms and receipts](cli-and-artifacts.md#steric-replica-exchange-benchmark)
 
+The [cooperative CPU path](cli-and-artifacts.md#experimental-cpu-cooperative-docking)
+connects the existing 16-slot reference to prepared single-pair Vina docking.
+The 3PTB regression covers the fixed cap, hard-grid replay, both promotion
+stages and deterministic outputs. The resident CUDA implementation, lineage
+analysis and matched-budget quality comparisons remain open. The independent
+MC default and T08 search behavior are unchanged. The shared T08 counters
+classify unusable truncated solves as failures and count denied mutations
+and fresh restarts as local failures. Each solve has one outcome.
+
 ### FD-008 — First end-to-end docking command
 
 Specification: [CLI and artifacts](cli-and-artifacts.md) and

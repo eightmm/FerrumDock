@@ -687,6 +687,13 @@ mod linux {
             &self,
             resources: &[&ResourceUses],
         ) -> Result<CompletionLease, CudaError> {
+            self.track_resources(resources.iter().copied())
+        }
+
+        fn track_resources<'a>(
+            &self,
+            resources: impl IntoIterator<Item = &'a ResourceUses>,
+        ) -> Result<CompletionLease, CudaError> {
             let sequence = self
                 .progress
                 .submitted
@@ -1039,20 +1046,17 @@ mod linux {
             ));
         }
 
-        #[test]
-        fn population_solve_requires_owned_caps_and_thread_mapping() {
-            use crate::GridKernelMapping::{ThreadPerPose, WarpPerPose};
-
-            fn buffer<T: CudaValue>(context: &Arc<CudaContext>, len: usize) -> CudaBuffer<T> {
-                CudaBuffer {
-                    context: Arc::clone(context),
-                    ptr: 1,
-                    len,
-                    uses: ResourceUses::default(),
-                    _type: PhantomData,
-                }
+        fn buffer<T: CudaValue>(context: &Arc<CudaContext>, len: usize) -> CudaBuffer<T> {
+            CudaBuffer {
+                context: Arc::clone(context),
+                ptr: 1,
+                len,
+                uses: ResourceUses::default(),
+                _type: PhantomData,
             }
+        }
 
+        fn mock_launch_contexts() -> (Arc<CudaContext>, Arc<CudaContext>, CudaStream) {
             TEST_DRAIN_CODE.set(0);
             let driver = failing_dma_driver();
             let context = mock_context(Arc::clone(&driver));
@@ -1066,6 +1070,94 @@ mod linux {
                 handle: std::ptr::null_mut(),
                 progress: Rc::default(),
             };
+            (context, other, stream)
+        }
+
+        #[test]
+        fn steric_grid_checks_entry_and_buffer_ownership_before_submission() {
+            use crate::CudaScoringProfile::{Vina, Vinardo};
+            use crate::GridKernelMapping::ThreadPerPose;
+
+            let (context, other, stream) = mock_launch_contexts();
+            let grid = buffer(&context, 8);
+            let input = |owner, len, ptr| {
+                let mut value = buffer(owner, len);
+                value.ptr = ptr;
+                value
+            };
+            let repulsion = input(&context, grid.len, 4096);
+            let scale = input(&context, 1, 8192);
+            let launch = |name: &str, profile, correction| {
+                let function = CudaFunction {
+                    context: Arc::clone(&context),
+                    handle: std::ptr::null_mut(),
+                    name: name.to_owned(),
+                };
+                function.launch_grid(
+                    &stream,
+                    &grid,
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    1,
+                    0,
+                    1,
+                    profile,
+                    ThreadPerPose,
+                    correction,
+                )
+            };
+            let legacy = "fd_vina_grid_pose_thread_f32";
+            let steric = "fd_vina_steric_grid_pose_thread_f32";
+            let valid = Some((&repulsion, &scale));
+            let mismatch = Err(CudaError::InvalidInput("grid launch ABI mismatch"));
+            assert_eq!(launch(legacy, Vina, valid), mismatch);
+            assert_eq!(launch(steric, Vina, None), mismatch);
+            let short = input(&context, grid.len - 1, repulsion.ptr);
+            let foreign = input(&other, grid.len, repulsion.ptr);
+            let bad_scale = input(&context, 2, scale.ptr);
+            let foreign_scale = input(&other, 1, scale.ptr);
+            for (profile, rep, lambda) in [
+                (Vinardo, &repulsion, &scale),
+                (Vina, &short, &scale),
+                (Vina, &grid, &scale),
+                (Vina, &repulsion, &bad_scale),
+                (Vina, &foreign, &scale),
+                (Vina, &repulsion, &foreign_scale),
+            ] {
+                assert_eq!(
+                    launch(steric, profile, Some((rep, lambda))),
+                    Err(CudaError::InvalidInput("invalid steric grid buffers"))
+                );
+            }
+            assert_eq!(stream.progress.submitted.get(), 0);
+            assert_eq!(
+                launch(steric, Vina, valid),
+                Err(CudaError::DriverCallFailed {
+                    fn_name: "cuLaunchKernel",
+                    code: -1
+                })
+            );
+            assert_eq!(stream.progress.submitted.get(), 1);
+            let buffers = [&grid, &repulsion, &scale];
+            assert!(buffers
+                .iter()
+                .all(|b| !b.uses.is_complete(context.drain_epoch.get())));
+            stream.synchronize().unwrap();
+            assert!(buffers
+                .iter()
+                .all(|b| b.uses.is_complete(context.drain_epoch.get())));
+        }
+
+        #[test]
+        fn population_solve_requires_owned_caps_and_thread_mapping() {
+            use crate::GridKernelMapping::{ThreadPerPose, WarpPerPose};
+
+            let (context, other, stream) = mock_launch_contexts();
             let function = |name: &str| CudaFunction {
                 context: Arc::clone(&context),
                 handle: std::ptr::null_mut(),
@@ -3473,8 +3565,28 @@ mod linux {
             num_poses: u32,
             profile: crate::CudaScoringProfile,
             mapping: crate::GridKernelMapping,
+            steric: Option<(&CudaBuffer<f32>, &CudaBuffer<f32>)>,
         ) -> Result<(), CudaError> {
             let context = &self.context;
+            if self.name != mapping.entry(steric.is_some())? {
+                return Err(CudaError::InvalidInput("grid launch ABI mismatch"));
+            }
+            // Keep the legacy parameter list intact. Only the steric entry
+            // reads the trailing lattice and pose-major lambda pointers.
+            let (mut rep, mut scale) = if let Some((repulsion, lambdas)) = steric {
+                if profile != crate::CudaScoringProfile::Vina
+                    || repulsion.len != grid.len
+                    || repulsion.ptr == grid.ptr
+                    || lambdas.len != num_poses as usize
+                    || !Arc::ptr_eq(context, &repulsion.context)
+                    || !Arc::ptr_eq(context, &lambdas.context)
+                {
+                    return Err(CudaError::InvalidInput("invalid steric grid buffers"));
+                }
+                (repulsion.ptr, lambdas.ptr)
+            } else {
+                (0, 0)
+            };
             let count = (num_atoms as usize)
                 .checked_mul(num_poses as usize)
                 .ok_or(CudaError::InvalidInput("launch size overflow"))?;
@@ -3531,6 +3643,8 @@ mod linux {
                 (&mut np as *mut u32).cast(),
                 (&mut ns as *mut u32).cast(),
                 (&mut profile_id as *mut u32).cast(),
+                (&mut rep as *mut u64).cast(),
+                (&mut scale as *mut u64).cast(),
             ];
             let per_block = match mapping {
                 crate::GridKernelMapping::ThreadPerPose => 128,
@@ -3540,7 +3654,7 @@ mod linux {
             context
                 .launch_limits
                 .check(num_poses.div_ceil(per_block), 1, 128, 0)?;
-            stream.track_submission(&[
+            let resources = [
                 self.module_uses(),
                 &grid.uses,
                 &header.uses,
@@ -3550,7 +3664,11 @@ mod linux {
                 &coords.uses,
                 &out.uses,
                 &grads.uses,
-            ])?;
+            ];
+            let corrections = steric
+                .into_iter()
+                .flat_map(|(repulsion, lambdas)| [&repulsion.uses, &lambdas.uses]);
+            stream.track_resources(resources.into_iter().chain(corrections))?;
             // SAFETY: Parameters match the grid kernel ABI and the buffers share the
             // current context. The caller supplies the validated grid and its matching
             // header from GpuReceptorGrid and keeps every buffer alive until completion.

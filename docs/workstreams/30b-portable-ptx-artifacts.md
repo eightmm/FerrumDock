@@ -10,9 +10,9 @@ and tools/build-kernels/build_rust_ptx.sh; no alternate compiler pipeline.
 Current fd-cuda embeds checked-in PTX and build.rs tracks those files.
 The ordinary host build compiles Rust and Zstandard sources on the CPU.
 It never invokes the device compiler or discovers a GPU during
-compilation. Current manifest records sm_75, PTX 7.0, 35 distinct entry
+compilation. Current manifest records sm_75, PTX 7.0, 36 distinct entry
 names and the pinned cuda-rust commit/Rust 1.99.1 device generator. The
-bundled PTX contains the same 35 entry names. The manifest is the
+bundled PTX contains the same 36 entry names. The manifest is the
 reference for the current inventory. Preserve this generic target as
 initial qualification candidate.
 Verify manifest/source/artifact hashes, ABI layouts and required symbols
