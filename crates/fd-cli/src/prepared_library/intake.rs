@@ -13,7 +13,8 @@ impl Library {
 
     /// Move each verified row into `accept` in source order, with one shard
     /// resident. A row is either prepared (`member` with its stereo) or an
-    /// explicit rejection (`reason` and `detail`, no member).
+    /// explicit rejection (`reason` and `detail`, no member). Without `accept`
+    /// no row leaves the check, so only one decoded row is resident at a time.
     ///
     /// Rows arrive before the whole library has verified, so a consumer must
     /// stage its effects until this returns `Ok`: that requires every shard,
@@ -22,13 +23,18 @@ impl Library {
     /// consumption.
     pub(crate) fn consume(
         &self,
-        mut accept: impl FnMut(Row) -> Result<(), String>,
+        accept: Option<impl FnMut(Row) -> Result<(), String>>,
     ) -> Result<Verified, String> {
-        let mut walk = self.walk();
-        for row in &mut walk {
-            accept(row?)?;
-        }
-        let verified = walk.finish()?;
+        let verified = match accept {
+            Some(mut accept) => {
+                let mut walk = self.walk();
+                for row in &mut walk {
+                    accept(row?)?;
+                }
+                walk.finish()?
+            }
+            None => self.scan_totals()?,
+        };
         let manifest = read_regular(&self.root.join(MANIFEST_NAME), MAX_MANIFEST_BYTES, None)?;
         if sha256_hex(&manifest) != self.identity() {
             return Err("library manifest changed after it was opened".into());
@@ -67,10 +73,10 @@ mod tests {
         let lib = Library::open(&out).unwrap();
         let mut rows = Vec::new();
         let verified = lib
-            .consume(|row| {
+            .consume(Some(|row| {
                 rows.push(row);
                 Ok(())
-            })
+            }))
             .unwrap();
         assert_eq!(verified.rows, 5);
         let got: Vec<_> = rows
@@ -110,13 +116,13 @@ mod tests {
         let lib = Library::open(&library(&tmp, "lib", 0)).unwrap();
         for stop in [1, 3, 5] {
             let mut calls = 0;
-            let result = lib.consume(|row| {
+            let result = lib.consume(Some(|row: Row| {
                 calls += 1;
                 if row.ordinal == stop {
                     return Err("consumer stopped".into());
                 }
                 Ok(())
-            });
+            }));
             assert_eq!(result.unwrap_err(), "consumer stopped");
             assert_eq!(calls, stop);
         }
@@ -128,7 +134,7 @@ mod tests {
         let out = library(&tmp, "lib", 0);
         let lib = Library::open(&out).unwrap();
         let mut seen = Vec::new();
-        let result = lib.consume(|row| {
+        let result = lib.consume(Some(|row: Row| {
             if row.ordinal == 1 {
                 let path = out.join(shard_name(2));
                 let mut bytes = fs::read(&path).unwrap();
@@ -137,7 +143,7 @@ mod tests {
             }
             seen.push(row.ordinal);
             Ok(())
-        });
+        }));
         let error = result.unwrap_err();
         assert!(error.contains(&shard_name(2)), "{error}");
         assert_eq!(seen, [1, 2, 3, 4]);
@@ -169,13 +175,13 @@ mod tests {
             let out = library(&tmp, &format!("{name}-late"), 0);
             let lib = Library::open(&out).unwrap();
             let mut calls = 0;
-            let result = lib.consume(|_| {
+            let result = lib.consume(Some(|_| {
                 calls += 1;
                 if calls == 1 {
                     change(&out.join(MANIFEST_NAME), &other);
                 }
                 Ok(())
-            });
+            }));
             assert!(result.is_err(), "{name}");
             assert_eq!(calls, 5, "{name}");
         }

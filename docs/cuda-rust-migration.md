@@ -196,6 +196,43 @@ box, profile and device ownership. Cache reuse requires the entire key to
 match. [Screen runtime](../crates/fd-cli/src/screen.rs),
 [`GridKey`](../crates/fd-cuda/src/multi_gpu.rs)
 
+### Launch interface identity in run manifests
+
+`fd-dock-run-v1` manifests written from `RunManifestInput` carry an additive
+`cuda_execution.launch_interface` object. Older manifests lack it, so readers
+must treat it as optional. `cuda_execution: null`, `ptx_sha256`, `ptx_source`,
+`config_sha256` and `run_id` are unchanged.
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | `fd-ptx-entry-signature-v1`, the digest formula below. It is not a kernel ABI version |
+| `bundled_target` | `.target` of the bundled PTX, not the device's `compute_capability` |
+| `ptx_isa_version` | `.version` of the bundled PTX |
+| `exported_entry_count` | Number of `.visible .entry` declarations |
+| `entry_signature_sha256` | Digest of the ordered declarations |
+
+The digest is SHA-256 over the line `fd-ptx-entry-signature-v1` followed by every
+entry declaration in PTX file order. A declaration runs from `.visible .entry
+NAME(` through its parameters, `)` and the optional `.maxntid` line, excluding
+`{`. In each line, drop the `//` comment, trim, collapse whitespace runs to one
+space and end with `\n`. Entry and parameter names, types, attributes, commas
+and order are therefore included. Function bodies are not.
+
+Accepted parameter shapes are `.u64 .ptr .align 1`, `.u32`, `.u64`, `.f64` and
+`.align 4 .b8 NAME[N]`, with sequential `NAME_param_I` names. The header must
+declare the bundled target, ISA version and `.address_size 64`. Any other shape
+makes manifest formatting fail instead of recording a partial identity, so a
+regenerated bundle that introduces one must extend the parser. The offline tests
+compare the parsed names with the bundle manifest's `entry_points`.
+
+Limits: the object describes exported launch parameters only. It does not cover
+pointee layouts, the fields inside by-value aggregates, `.func` declarations,
+numeric precision, or which entries a run executed. It is a property of the
+binary's bundled PTX, not a device observation. CUDA JSON that `dock` with AD4
+scoring and `minimize` write separately does not carry it.
+[Parser](../crates/fd-cuda/src/lib.rs),
+[manifest writer](../crates/fd-cli/src/manifest.rs)
+
 The current PTX artifact and manifest are under `kernels/rust-ptx/`.
 Record source commit, upstream/compiler commit, toolchain/LLVM, dependency
 lock/hash, math flags (including FMA, approximate math, FTZ), target SM,

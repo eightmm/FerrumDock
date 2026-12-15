@@ -420,6 +420,8 @@ impl MultiGpuPool {
         let records: Mutex<Vec<Option<TaskRecord<O>>>> =
             Mutex::new((0..tasks.len()).map(|_| None).collect());
         let cursor = AtomicUsize::new(0);
+        // Each worker's latest claim, read after join to attribute a panic.
+        let claims: Vec<AtomicUsize> = slots.iter().map(|_| AtomicUsize::new(usize::MAX)).collect();
         let mode = self.config.partition;
         let put = |rec: TaskRecord<O>| {
             let idx = rec.task_index;
@@ -431,6 +433,7 @@ impl MultiGpuPool {
                 .iter()
                 .map(|slot| {
                     let (put, make, cursor) = (&put, &make_executor, &cursor);
+                    let claim = &claims[slot.index];
                     scope.spawn(move || {
                         let fail = |i: usize, kind, message: &str| {
                             put(TaskRecord {
@@ -466,6 +469,7 @@ impl MultiGpuPool {
                                 }
                             };
                             let Some(i) = next else { break };
+                            claim.store(i, Ordering::Relaxed);
                             if let Some(reason) = &retired {
                                 fail(i, FailureKind::DeviceRetired, reason);
                                 continue;
@@ -502,6 +506,14 @@ impl MultiGpuPool {
                 *s = Some(slots[i % n].ordinal);
             }
         }
+        // Join synchronizes with the workers, so their last claims are visible.
+        for ((slot, claim), status) in slots.iter().zip(&claims).zip(&statuses) {
+            if *status == DeviceStatus::Panicked {
+                if let Some(owner) = slots_of.get_mut(claim.load(Ordering::Relaxed)) {
+                    *owner = Some(slot.ordinal);
+                }
+            }
+        }
         let records: Vec<TaskRecord<O>> = records
             .into_inner()
             .unwrap_or_else(|e| e.into_inner())
@@ -509,17 +521,18 @@ impl MultiGpuPool {
             .enumerate()
             .map(|(i, r)| {
                 r.unwrap_or_else(|| {
-                    let any_panic = statuses.contains(&DeviceStatus::Panicked);
+                    // An unrecorded task has an owner only if that worker panicked.
+                    let panicked = slots_of[i].is_some();
                     TaskRecord {
                         task_index: i,
                         device: slots_of[i],
                         result: Err(TaskFailure {
-                            kind: if any_panic {
+                            kind: if panicked {
                                 FailureKind::WorkerPanicked
                             } else {
                                 FailureKind::NoHealthyDevice
                             },
-                            message: if any_panic {
+                            message: if panicked {
                                 "a device worker panicked before recording this task".into()
                             } else {
                                 "no healthy device claimed this task".into()
@@ -1486,6 +1499,153 @@ mod tests {
             FailureKind::WorkerPanicked
         );
         assert_eq!(r.devices[1].status, DeviceStatus::Panicked);
+    }
+
+    /// Echoes the task, panicking on every index from the given one on.
+    struct PanicsFrom(usize);
+    impl DeviceExecutor<u32, u32> for PanicsFrom {
+        fn execute(&mut self, i: usize, t: &u32) -> Result<u32, TaskError> {
+            assert!(i < self.0, "simulated");
+            Ok(*t)
+        }
+    }
+
+    fn outcomes(r: &PoolReport<u32>) -> Vec<(Option<i32>, Option<FailureKind>)> {
+        r.records
+            .iter()
+            .map(|x| (x.device, x.result.as_ref().err().map(|f| f.kind)))
+            .collect()
+    }
+
+    fn counts(r: &PoolReport<u32>) -> Vec<(usize, usize)> {
+        r.devices.iter().map(|d| (d.completed, d.failed)).collect()
+    }
+
+    #[test]
+    fn work_queue_panic_keeps_owner_and_leaves_tail_unclaimed() {
+        let p = pool(&[3], PartitionMode::WorkQueue);
+        let r = p.run(&[10, 11, 12, 13], |_| Ok(PanicsFrom(1)));
+        let tail = (None, Some(FailureKind::NoHealthyDevice));
+        assert_eq!(
+            outcomes(&r),
+            [
+                (Some(3), None),
+                (Some(3), Some(FailureKind::WorkerPanicked)),
+                tail,
+                tail
+            ]
+        );
+        assert_eq!(r.records[0].result, Ok(10));
+        assert_eq!(r.devices[0].status, DeviceStatus::Panicked);
+        assert_eq!(counts(&r), [(1, 1)]);
+
+        // A teardown panic follows the last record, so it must not replace it.
+        struct PanicsOnDrop;
+        impl DeviceExecutor<u32, u32> for PanicsOnDrop {
+            fn execute(&mut self, _: usize, t: &u32) -> Result<u32, TaskError> {
+                Ok(*t)
+            }
+        }
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                // Never panic again while already unwinding.
+                assert!(std::thread::panicking(), "simulated teardown");
+            }
+        }
+        let tasks = [10, 11, 12];
+        let r = p.run(&tasks, |_| Ok(PanicsOnDrop));
+        assert_eq!(outcomes(&r), [(Some(3), None); 3]);
+        assert!(r.records.iter().zip(tasks).all(|(x, t)| x.result == Ok(t)));
+        assert_eq!(r.devices[0].status, DeviceStatus::Panicked);
+        assert_eq!(counts(&r), [(tasks.len(), 0)]);
+    }
+
+    #[test]
+    fn work_queue_init_panic_claims_nothing() {
+        let p = pool(&[0, 1], PartitionMode::WorkQueue);
+        let r = p.run(&[10, 11], |_| -> Result<PanicsFrom, String> {
+            panic!("simulated")
+        });
+        assert_eq!(
+            outcomes(&r),
+            [(None, Some(FailureKind::NoHealthyDevice)); 2]
+        );
+        assert!(r.devices.iter().all(|d| d.status == DeviceStatus::Panicked));
+        assert_eq!(counts(&r), [(0, 0), (0, 0)]);
+    }
+
+    #[test]
+    fn work_queue_attributes_each_of_several_panics() {
+        let p = pool(&[0, 1], PartitionMode::WorkQueue);
+        // Each worker dies on its first claim, so both claim exactly one task.
+        let r = p.run(&[10, 11, 12, 13], |_| Ok(PanicsFrom(0)));
+        let got = outcomes(&r);
+        let mut owners = [got[0].0, got[1].0];
+        owners.sort();
+        assert_eq!(owners, [Some(0), Some(1)]);
+        assert!(got[..2]
+            .iter()
+            .all(|x| x.1 == Some(FailureKind::WorkerPanicked)));
+        assert_eq!(got[2..], [(None, Some(FailureKind::NoHealthyDevice)); 2]);
+        assert_eq!(counts(&r), [(0, 1), (0, 1)]);
+    }
+
+    #[test]
+    fn work_queue_survivor_completes_everything_but_the_panicked_task() {
+        struct PanicsOnZero<'a>(&'a [AtomicUsize]);
+        impl DeviceExecutor<u32, u32> for PanicsOnZero<'_> {
+            fn execute(&mut self, i: usize, t: &u32) -> Result<u32, TaskError> {
+                self.0[i].fetch_add(1, Ordering::SeqCst);
+                assert_ne!(i, 0, "simulated");
+                Ok(*t)
+            }
+        }
+        let tasks: Vec<u32> = (10..18).collect();
+        let runs: Vec<AtomicUsize> = tasks.iter().map(|_| AtomicUsize::new(0)).collect();
+        let p = pool(&[3, 5], PartitionMode::WorkQueue);
+        let r = p.run(&tasks, |_| Ok(PanicsOnZero(&runs)));
+        // Either device may claim task 0. It is that worker's first claim, so
+        // the other one always runs the whole tail.
+        let (dead, alive) = match r.records[0].device {
+            Some(3) => (0, 1),
+            Some(5) => (1, 0),
+            other => panic!("task 0 has no valid owner: {other:?}"),
+        };
+        assert_eq!([r.devices[0].ordinal, r.devices[1].ordinal], [3, 5]);
+        assert_eq!(r.devices[dead].status, DeviceStatus::Panicked);
+        assert_eq!(r.devices[alive].status, DeviceStatus::Healthy);
+        let mut expected = vec![(Some(r.devices[alive].ordinal), None); tasks.len()];
+        expected[0] = (
+            Some(r.devices[dead].ordinal),
+            Some(FailureKind::WorkerPanicked),
+        );
+        assert_eq!(outcomes(&r), expected);
+        assert!((1..tasks.len()).all(|i| r.records[i].result == Ok(tasks[i])));
+        assert!(runs.iter().all(|c| c.load(Ordering::SeqCst) == 1));
+        assert_eq!(counts(&r)[dead], (0, 1));
+        assert_eq!(counts(&r)[alive], (tasks.len() - 1, 0));
+    }
+
+    #[test]
+    fn static_panic_keeps_earlier_success_and_ownership() {
+        let p = pool(&[0, 1], PartitionMode::Static);
+        // Device 1 owns tasks 1,3,5 and panics on task 3.
+        let r = p.run(&[10, 11, 12, 13, 14, 15], |s| {
+            Ok(PanicsFrom(if s.ordinal == 1 { 3 } else { usize::MAX }))
+        });
+        let lost = (Some(1), Some(FailureKind::WorkerPanicked));
+        assert_eq!(
+            outcomes(&r),
+            [
+                (Some(0), None),
+                (Some(1), None),
+                (Some(0), None),
+                lost,
+                (Some(0), None),
+                lost
+            ]
+        );
+        assert_eq!(counts(&r), [(3, 0), (1, 2)]);
     }
 
     /// Simulated per-device caching: each device caches independently.

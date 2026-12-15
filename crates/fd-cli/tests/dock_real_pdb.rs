@@ -1754,6 +1754,11 @@ fn live_gpu_dock_3ptb_lga_csa_and_symmetry_rmsd() {
         assert!(!manifest.contains("\"cuda_execution\": null"));
         assert!(manifest.contains("\"cuda_kernels\": \"rust\""));
         assert!(manifest.contains("\"ptx_source\": \"rust-bundled\""));
+        let interface = fd_cuda::bundled_ptx_launch_interface().unwrap();
+        assert!(manifest.contains(&format!(
+            "\"entry_signature_sha256\": \"{}\"",
+            interface.signature_sha256
+        )));
         if mapping == "thread" {
             assert!(manifest.contains("\"cuda_mapping\": \"thread-per-pose\""));
         }

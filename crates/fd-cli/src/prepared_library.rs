@@ -908,8 +908,23 @@ impl Library {
         Ok(end)
     }
 
-    /// Load, digest-check and fully revalidate one shard.
+    /// Load, digest-check and fully revalidate one shard. No row is returned
+    /// unless the whole shard is valid.
     fn read_shard(&self, index: usize) -> Result<Vec<Row>, String> {
+        let mut out: Vec<Row> = Vec::new();
+        self.scan_shard(index, |row| {
+            if out.is_empty() {
+                out.reserve_exact(self.manifest.shards[index].rows as usize);
+            }
+            out.push(row);
+        })?;
+        Ok(out)
+    }
+
+    /// The single shard decoder: check the digest, then decode and revalidate
+    /// one row at a time into `each`. A later row or trailing bytes can still
+    /// fail the shard, so `each` must not publish rows before this returns `Ok`.
+    fn scan_shard(&self, index: usize, mut each: impl FnMut(Row)) -> Result<(), String> {
         let info = self
             .manifest
             .shards
@@ -937,7 +952,6 @@ impl Library {
         if (head.remaining() as u64) < rows.saturating_mul(ENTRY_FRAME as u64) {
             return Err(ctx("entry count disagrees with the shard size".into()));
         }
-        let mut out: Vec<Row> = Vec::with_capacity(rows as usize);
         let mut prev_end = None;
         for k in 0..rows {
             let n = head.u32().map_err(ctx)? as usize;
@@ -951,12 +965,12 @@ impl Library {
             // The first row of a later shard continues the previous shard's
             // span, which `verify` checks across shards.
             prev_end = Some(self.check_frame(&row, prev_end).map_err(ctx)?);
-            out.push(row);
+            each(row);
         }
         if head.remaining() != 0 {
             return Err(ctx("trailing bytes after the declared entries".into()));
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Row by 1-based source ordinal, loading only its shard.
@@ -978,18 +992,85 @@ impl Library {
             lib: self,
             next_shard: 0,
             rows: Vec::new().into_iter(),
-            counts: [0; REASONS.len()],
-            chain: chain_start(),
-            seen: 0,
-            offset: 0,
+            tally: Tally::new(),
             state: WalkState::Running,
         }
+    }
+
+    /// Check every shard and the manifest totals with one encoded shard and
+    /// one decoded row resident. Errors and their precedence match a walk.
+    fn scan_totals(&self) -> Result<Verified, String> {
+        let mut tally = Tally::new();
+        for index in 0..self.manifest.shards.len() {
+            // A walk validates a whole shard before it counts its first row,
+            // so a shard error outranks a counting error found while scanning.
+            let mut counted = Ok(());
+            self.scan_shard(index, |row| {
+                if counted.is_ok() {
+                    counted = tally.add(&row);
+                }
+            })?;
+            counted?;
+        }
+        tally.check(&self.manifest)?;
+        Ok(tally.verified())
     }
 
     /// Read every shard, reproduce the manifest's totals and row chain and
     /// require the manifest file to be unchanged.
     fn verify(&self) -> Result<Verified, String> {
-        self.consume(|_| Ok(()))
+        self.consume(None::<fn(Row) -> Result<(), String>>)
+    }
+}
+
+/// Cross-shard counters over rows in source order.
+struct Tally {
+    counts: [u64; REASONS.len()],
+    chain: String,
+    seen: u64,
+    offset: u64,
+}
+
+impl Tally {
+    fn new() -> Self {
+        Self {
+            counts: [0; REASONS.len()],
+            chain: chain_start(),
+            seen: 0,
+            offset: 0,
+        }
+    }
+
+    fn add(&mut self, row: &Row) -> Result<(), String> {
+        if row.byte_offset != self.offset {
+            return Err(format!("row {} byte offset is not contiguous", row.ordinal));
+        }
+        self.offset = self
+            .offset
+            .checked_add(row.source_bytes)
+            .ok_or_else(|| format!("row {} byte span overflows", row.ordinal))?;
+        self.chain = chain_step(&self.chain, &row.source_sha256);
+        self.counts[row.reason.code()] += 1;
+        self.seen += 1;
+        Ok(())
+    }
+
+    fn check(&self, m: &Manifest) -> Result<(), String> {
+        if self.seen != m.rows
+            || self.offset != m.bytes
+            || self.chain != m.chain_sha256
+            || self.counts != m.counts
+        {
+            return Err("shard contents disagree with the manifest totals".into());
+        }
+        Ok(())
+    }
+
+    fn verified(&self) -> Verified {
+        Verified {
+            rows: self.seen,
+            counts: self.counts,
+        }
     }
 }
 
@@ -1014,10 +1095,7 @@ struct RowWalk<'a> {
     lib: &'a Library,
     next_shard: usize,
     rows: std::vec::IntoIter<Row>,
-    counts: [u64; REASONS.len()],
-    chain: String,
-    seen: u64,
-    offset: u64,
+    tally: Tally,
     state: WalkState,
 }
 
@@ -1032,36 +1110,17 @@ impl RowWalk<'_> {
                 self.next_shard += 1;
                 continue;
             }
-            let m = &self.lib.manifest;
-            if self.seen != m.rows
-                || self.offset != m.bytes
-                || self.chain != m.chain_sha256
-                || self.counts != m.counts
-            {
-                return Err("shard contents disagree with the manifest totals".into());
-            }
+            self.tally.check(&self.lib.manifest)?;
             return Ok(None);
         };
-        if row.byte_offset != self.offset {
-            return Err(format!("row {} byte offset is not contiguous", row.ordinal));
-        }
-        self.offset = self
-            .offset
-            .checked_add(row.source_bytes)
-            .ok_or_else(|| format!("row {} byte span overflows", row.ordinal))?;
-        self.chain = chain_step(&self.chain, &row.source_sha256);
-        self.counts[row.reason.code()] += 1;
-        self.seen += 1;
+        self.tally.add(&row)?;
         Ok(Some(row))
     }
 
     /// Totals of a walk that reached its end without error.
     fn finish(self) -> Result<Verified, String> {
         match self.state {
-            WalkState::Complete => Ok(Verified {
-                rows: self.seen,
-                counts: self.counts,
-            }),
+            WalkState::Complete => Ok(self.tally.verified()),
             WalkState::Failed => Err("row walk ended with an error".into()),
             WalkState::Running => Err("row walk was not run to completion".into()),
         }
@@ -1659,13 +1718,17 @@ mod tests {
     /// Replace shard 0's entries with `edit(rows)` plus `tail` raw bytes, rehash
     /// the shard and rewrite the manifest so only semantic checks can object.
     fn rewrite_shard0(root: &Path, edit: impl FnOnce(&mut Vec<Row>), tail: &[u8]) {
+        rewrite_shard(root, 0, edit, tail);
+    }
+
+    fn rewrite_shard(root: &Path, index: usize, edit: impl FnOnce(&mut Vec<Row>), tail: &[u8]) {
         let lib = Library::open(root).unwrap();
-        let mut rows = lib.read_shard(0).unwrap();
+        let mut rows = lib.read_shard(index).unwrap();
         edit(&mut rows);
         let mut shard = Vec::new();
         shard.extend_from_slice(SHARD_MAGIC);
-        shard.extend_from_slice(&0u32.to_le_bytes());
-        shard.extend_from_slice(&(lib.manifest.shards[0].rows as u32).to_le_bytes());
+        shard.extend_from_slice(&(index as u32).to_le_bytes());
+        shard.extend_from_slice(&(lib.manifest.shards[index].rows as u32).to_le_bytes());
         for row in &rows {
             let body = encode_row(row).unwrap();
             shard.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -1673,9 +1736,9 @@ mod tests {
         }
         shard.extend_from_slice(tail);
         let mut manifest = lib.manifest.clone();
-        manifest.shards[0].bytes = shard.len() as u64;
-        manifest.shards[0].sha256 = sha256_hex(&shard);
-        fs::write(root.join(shard_name(0)), &shard).unwrap();
+        manifest.shards[index].bytes = shard.len() as u64;
+        manifest.shards[index].sha256 = sha256_hex(&shard);
+        fs::write(root.join(shard_name(index)), &shard).unwrap();
         fs::write(root.join(MANIFEST_NAME), manifest.encode()).unwrap();
     }
 
@@ -1841,6 +1904,7 @@ mod tests {
             let lib = Library::open(&out).unwrap();
             assert!(lib.row(1).is_err(), "{name}");
             assert!(lib.verify().is_err(), "{name}");
+            assert_eq!(lib.verify(), lib.consume(Some(|_| Ok(()))), "{name}");
         }
     }
 
@@ -1880,6 +1944,98 @@ mod tests {
             let lib = Library::open(&out).unwrap();
             assert!(lib.read_shard(0).is_err(), "{name}");
             assert!(lib.verify().is_err(), "{name}");
+            assert_eq!(lib.verify(), lib.consume(Some(|_| Ok(()))), "{name}");
+        }
+    }
+
+    #[test]
+    fn late_row_errors_keep_precedence_and_withhold_the_shard() {
+        let tmp = Scratch::new("fd-pl");
+        let smi = tmp.0.join("in.smi");
+        fs::write(&smi, "CCO\n\nCCN\n\nCCC\n").unwrap();
+        let opts = BuildOptions {
+            seed: 0,
+            rows_per_shard: 2,
+            shard_bytes: 1 << 20,
+            max_shards: MAX_SHARDS,
+            workers: 1,
+        };
+        // Shard 1 holds rows 3 and 4. Shifting only row 3 breaks both its
+        // contiguity with shard 0 and row 4's framing; shifting both rows
+        // leaves only the cross-shard discontinuity.
+        type Case = (&'static str, fn(&mut Vec<Row>), &'static [u8], &'static str);
+        let shift_both: fn(&mut Vec<Row>) = |r| r.iter_mut().for_each(|r| r.byte_offset += 1);
+        let cases: [Case; 4] = [
+            (
+                "late-row",
+                |r| r[1].detail = "x".into(),
+                &[],
+                "shard-000001.fdpl: detail is only allowed",
+            ),
+            (
+                "frame-over-contiguity",
+                |r| r[0].byte_offset += 1,
+                &[],
+                "shard-000001.fdpl: row 4 byte framing",
+            ),
+            (
+                "trailing-over-contiguity",
+                shift_both,
+                &[7],
+                "shard-000001.fdpl: trailing bytes",
+            ),
+            (
+                "contiguity",
+                shift_both,
+                &[],
+                "row 3 byte offset is not contiguous",
+            ),
+        ];
+        for (name, edit, tail, want) in cases {
+            let out = tmp.0.join(name);
+            build(&smi, &out, opts).unwrap();
+            rewrite_shard(&out, 1, edit, tail);
+            let lib = Library::open(&out).unwrap();
+            let mut seen = Vec::new();
+            let consumed = lib.consume(Some(|row: Row| {
+                seen.push(row.ordinal);
+                Ok(())
+            }));
+            let error = lib.verify().unwrap_err();
+            assert!(error.starts_with(want), "{name}: {error}");
+            assert_eq!(consumed.unwrap_err(), error, "{name}");
+            // A shard that fails its own checks is withheld as a whole.
+            assert_eq!(seen, [1, 2], "{name}");
+
+            // The scanner hands row 3 over before it has decoded row 4, so
+            // it cannot be holding the shard's decoded rows together.
+            let mut scanned = Vec::new();
+            let scan = lib.scan_shard(1, |row| scanned.push(row.ordinal));
+            match name {
+                "late-row" | "frame-over-contiguity" => {
+                    assert_eq!(scanned, [3], "{name}");
+                    assert!(scan.is_err() && lib.read_shard(1).is_err(), "{name}");
+                }
+                _ => assert_eq!(scanned, [3, 4], "{name}"),
+            }
+
+            if name == "contiguity" {
+                // A counting error in shard 1 outranks a later shard's own error.
+                let path = out.join(shard_name(2));
+                let mut bytes = fs::read(&path).unwrap();
+                *bytes.last_mut().unwrap() ^= 1;
+                fs::write(path, bytes).unwrap();
+                let later = lib.read_shard(2).unwrap_err();
+                assert!(later.starts_with(&shard_name(2)), "{later}");
+                let mut seen = Vec::new();
+                let consumed = lib.consume(Some(|row: Row| {
+                    seen.push(row.ordinal);
+                    Ok(())
+                }));
+                assert_eq!(lib.verify().unwrap_err(), error);
+                assert_eq!(consumed.unwrap_err(), error);
+                assert_eq!(seen, [1, 2]);
+            }
         }
     }
 
