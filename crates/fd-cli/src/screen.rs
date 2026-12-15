@@ -1746,9 +1746,44 @@ type PreparedParts = (PreparedDock, String, u64, TaskSpec);
 /// reports `prepare_ms` whether it ran inline or on the prefetch producer.
 type PreparedInput = (Result<PreparedParts, (u8, String)>, f64);
 
-fn prepare_one(index: usize, def: &TaskDef, ragged: bool) -> PreparedInput {
+/// Borrowed, ordered subset of the immutable task definitions. A static device
+/// shard views the original rows by index instead of cloning them.
+#[derive(Clone, Copy)]
+struct TaskView<'a> {
+    tasks: &'a [TaskDef],
+    shard: Option<&'a [usize]>,
+}
+
+impl<'a> TaskView<'a> {
+    fn whole(tasks: &'a [TaskDef]) -> Self {
+        Self { tasks, shard: None }
+    }
+
+    fn len(&self) -> usize {
+        self.shard.map_or(self.tasks.len(), <[usize]>::len)
+    }
+
+    fn iter(self) -> impl Iterator<Item = &'a TaskDef> {
+        let tasks = self.tasks;
+        let shard = self.shard;
+        (0..self.len()).map(move |position| &tasks[shard.map_or(position, |s| s[position])])
+    }
+}
+
+impl std::ops::Index<usize> for TaskView<'_> {
+    type Output = TaskDef;
+
+    fn index(&self, position: usize) -> &TaskDef {
+        &self.tasks[self.shard.map_or(position, |shard| shard[position])]
+    }
+}
+
+/// `device_ordinal` is the executing worker's device. Only the prepared copy
+/// carries it, so the shared definition stays untouched.
+fn prepare_one(index: usize, def: &TaskDef, ragged: bool, device_ordinal: i32) -> PreparedInput {
     let start = Instant::now();
-    let result = PreparedDock::prepare(&def.dock).and_then(|p| {
+    let result = PreparedDock::prepare(&def.dock).and_then(|mut p| {
+        p.cfg.device_ordinal = device_ordinal;
         let key = p.grid_identity()?;
         let grid_bytes = p.grid_bytes()?;
         let spec = task_spec(index, &p, &key, ragged)?;
@@ -1761,9 +1796,10 @@ fn prepare_checked(
     index: usize,
     def: &TaskDef,
     ragged: bool,
+    device_ordinal: i32,
 ) -> Result<PreparedInput, (u8, String)> {
     screen_journal::verify_inputs(def)?;
-    let prepared = prepare_one(index, def, ragged);
+    let prepared = prepare_one(index, def, ragged, device_ordinal);
     screen_journal::verify_inputs(def)?;
     Ok(prepared)
 }
@@ -1773,7 +1809,12 @@ fn drive(
     tasks: &[TaskDef],
     session: Option<&CudaSession>,
 ) -> Result<Outcome, (u8, String)> {
-    drive_cached(cfg, tasks, session, &mut WorkerGrids::default())
+    drive_cached(
+        cfg,
+        TaskView::whole(tasks),
+        session,
+        &mut WorkerGrids::default(),
+    )
 }
 
 /// Device-local grid allocations outlive a claimed work window. No grid or
@@ -1788,13 +1829,13 @@ struct WorkerGrids {
 
 fn drive_cached(
     cfg: &ScreenArgs,
-    tasks: &[TaskDef],
+    tasks: TaskView<'_>,
     session: Option<&CudaSession>,
     cache: &mut WorkerGrids,
 ) -> Result<Outcome, (u8, String)> {
     if !cfg.prep_prefetch {
         return drive_with_preparer(cfg, tasks, session, cache, |index, _| {
-            prepare_checked(index, &tasks[index], cfg.ragged_mc).map(Some)
+            prepare_checked(index, &tasks[index], cfg.ragged_mc, cfg.device_ordinal).map(Some)
         });
     }
 
@@ -1806,7 +1847,10 @@ fn drive_cached(
         let worker = scope.spawn(move || {
             for (index, task) in tasks.iter().enumerate() {
                 if sender
-                    .send((index, prepare_checked(index, task, cfg.ragged_mc)))
+                    .send((
+                        index,
+                        prepare_checked(index, task, cfg.ragged_mc, cfg.device_ordinal),
+                    ))
                     .is_err()
                 {
                     return;
@@ -2076,7 +2120,7 @@ impl OutputQueue {
         &mut self,
         pipeline: &mut StreamingPipeline,
         records: &mut [Option<TaskRecord>],
-        context: (&ScreenArgs, &[TaskDef]),
+        context: (&ScreenArgs, TaskView<'_>),
         wait: bool,
     ) -> Result<bool, (u8, String)> {
         let mut progressed = false;
@@ -2147,7 +2191,7 @@ impl OutputQueue {
 
 fn drive_with_preparer(
     cfg: &ScreenArgs,
-    tasks: &[TaskDef],
+    tasks: TaskView<'_>,
     session: Option<&CudaSession>,
     cache: &mut WorkerGrids,
     prepare_next: impl FnMut(usize, bool) -> Result<Option<PreparedInput>, (u8, String)>,
@@ -2210,7 +2254,7 @@ fn journal_device(cfg: &ScreenArgs) -> Option<i32> {
 
 fn drive_loop(
     cfg: &ScreenArgs,
-    tasks: &[TaskDef],
+    tasks: TaskView<'_>,
     session: Option<&CudaSession>,
     cache: &mut WorkerGrids,
     mut prepare_next: impl FnMut(usize, bool) -> Result<Option<PreparedInput>, (u8, String)>,
@@ -3196,12 +3240,13 @@ struct ScreenWindowWorker {
 
 impl DeviceExecutor<&[TaskDef], Outcome> for ScreenWindowWorker {
     fn execute(&mut self, _: usize, tasks: &&[TaskDef]) -> Result<Outcome, TaskError> {
-        let mut tasks = tasks.to_vec();
-        for task in &mut tasks {
-            task.dock.device_ordinal = self.cfg.device_ordinal;
-        }
-        drive_cached(&self.cfg, &tasks, self.session.as_ref(), &mut self.cache)
-            .map_err(|(_, message)| TaskError::fatal(message))
+        drive_cached(
+            &self.cfg,
+            TaskView::whole(tasks),
+            self.session.as_ref(),
+            &mut self.cache,
+        )
+        .map_err(|(_, message)| TaskError::fatal(message))
     }
 }
 
@@ -3312,19 +3357,15 @@ fn drive_multi(cfg: &ScreenArgs, tasks: &[TaskDef]) -> Result<Outcome, (u8, Stri
     // thread. No unsafe Send/Sync wrappers or global CUDA context sharing.
     std::thread::scope(|scope| -> Result<(), (u8, String)> {
         let mut workers = Vec::new();
-        for (&ordinal, indices) in cfg.devices.iter().zip(shards) {
+        for (&ordinal, indices) in cfg.devices.iter().zip(&shards) {
             if indices.is_empty() {
                 continue;
             }
             let local_cfg = config_for_device(cfg, ordinal);
-            let local_tasks: Vec<TaskDef> = indices
-                .iter()
-                .map(|&index| {
-                    let mut task = tasks[index].clone();
-                    task.dock.device_ordinal = ordinal;
-                    task
-                })
-                .collect();
+            let local_tasks = TaskView {
+                tasks,
+                shard: Some(indices),
+            };
             let handle = scope.spawn(move || {
                 let session = match CudaSession::new(ordinal) {
                     Ok(session) => session,
@@ -3350,7 +3391,12 @@ fn drive_multi(cfg: &ScreenArgs, tasks: &[TaskDef]) -> Result<Outcome, (u8, Stri
                         });
                     }
                 };
-                drive(&local_cfg, &local_tasks, Some(&session))
+                drive_cached(
+                    &local_cfg,
+                    local_tasks,
+                    Some(&session),
+                    &mut WorkerGrids::default(),
+                )
             });
             workers.push((ordinal, indices, handle));
         }
@@ -3378,7 +3424,7 @@ fn drive_multi(cfg: &ScreenArgs, tasks: &[TaskDef]) -> Result<Outcome, (u8, Stri
             add_stats(&mut stats, &outcome.stats);
             credits_released &= outcome.credits_released;
             drained &= outcome.drained;
-            for (index, record) in indices.into_iter().zip(outcome.records) {
+            for (&index, record) in indices.iter().zip(outcome.records) {
                 if record.id != tasks[index].id || records[index].is_some() {
                     fatal.get_or_insert_with(|| exec_err("device worker task identity mismatch"));
                     continue;
@@ -5905,12 +5951,12 @@ mod tests {
             let (started, delivered) = (write_started.clone(), prep_delivered.clone());
             let outcome = drive_loop(
                 &cfg,
-                &tasks,
+                TaskView::whole(&tasks),
                 None,
                 &mut WorkerGrids::default(),
                 |index, may_block| {
                     if index == 0 {
-                        let (result, ms) = prepare_one(0, &tasks[0], false);
+                        let (result, ms) = prepare_one(0, &tasks[0], false, 0);
                         // The in-flight write owns the whole output byte budget.
                         let result = result.map(|(p, key, grid_bytes, mut spec)| {
                             spec.work.output_bytes = BUDGET;
@@ -6607,7 +6653,7 @@ mod tests {
         let mut attempts = Vec::new();
         let mut reserved = 0;
         for (index, task) in tasks.iter().enumerate() {
-            let (prepared, key, grid_bytes, spec) = prepare_one(index, task, false).0.unwrap();
+            let (prepared, key, grid_bytes, spec) = prepare_one(index, task, false, 0).0.unwrap();
             reserved += spec.work.device_bytes;
             live.insert(
                 index,
@@ -6853,6 +6899,54 @@ mod tests {
             "resident-wide@1",
         ];
         assert!(parse_args(&cpu.map(str::to_owned)).is_err());
+    }
+
+    #[test]
+    fn static_shards_borrow_tasks_and_apply_the_worker_device_at_preparation() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let args = [
+            "--manifest",
+            "m.json",
+            "--out-dir",
+            "out",
+            "--backend",
+            "cuda",
+        ]
+        .into_iter()
+        .chain(["--devices", "7,3"])
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        let cfg = parse_args(&args).unwrap();
+        // Equal-cost pairs make the longest-work-first shards [0, 2] and [1, 3].
+        let rows = [(0, 64), (1, 64), (2, 1), (3, 1)].map(|(i, exhaustiveness)| {
+            format!(r#"{{"task_id":"t{i}","seed":{},"exhaustiveness":{exhaustiveness},"ligand":"rigid_ligand.fdmol","receptor":"mini_receptor.fdmol","box":{{"center":[0,0,0],"size":[24,24,24]}}}}"#, 100 + i)
+        });
+        let tasks = parse_manifest(&format!("[{}]", rows.join(",")), &fixtures, &cfg).unwrap();
+        let shards = partition_indices(&tasks, cfg.devices.len());
+        assert_eq!(shards, vec![vec![0, 2], vec![1, 3]]);
+        let source = tasks[0].dock.device_ordinal;
+        for (&ordinal, indices) in cfg.devices.iter().zip(&shards) {
+            let view = TaskView {
+                tasks: &tasks,
+                shard: Some(indices),
+            };
+            assert!(std::ptr::eq(&view[1], &tasks[indices[1]]));
+            let rows: Vec<_> = view.iter().map(|t| (t.id.as_str(), t.dock.seed)).collect();
+            let expected: Vec<_> = indices
+                .iter()
+                .map(|&i| (tasks[i].id.as_str(), 100 + i as u64))
+                .collect();
+            assert_eq!(rows, expected);
+            for (position, &index) in indices.iter().enumerate() {
+                let (prepared, ..) = prepare_checked(position, &view[position], false, ordinal)
+                    .unwrap()
+                    .0
+                    .unwrap();
+                assert_eq!(prepared.cfg.device_ordinal, ordinal);
+                assert_eq!(prepared.cfg.seed, 100 + index as u64);
+            }
+        }
+        assert!(tasks.iter().all(|t| t.dock.device_ordinal == source));
     }
 
     fn prepared_wide_tasks(extra: &[&str], overrides: &str) -> (ScreenArgs, Vec<TaskDef>) {
