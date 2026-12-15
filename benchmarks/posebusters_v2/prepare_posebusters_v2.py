@@ -1090,14 +1090,47 @@ def _new_receptor_receipt_checks(rec, policy):
     return ions
 
 
-def _native_receipt(stage_dir: Path, policy: dict, digests: dict | None = None) -> dict | None:
-    """Per-target source identities of the opt-in decisions, from the CLI's own report."""
+NATIVE_STRUCTURE_FIELDS = {
+    "receptor": ("atom_count", "bond_count", "formal_charge_sum", "dropped_hetero_count"),
+    "ligand": ("atom_count", "formal_charge_sum", "retained_hydrogen_count"),
+}
+
+
+def _native_structure_counts(report: dict, digests: dict | None) -> dict:
+    """Per-role counts and formal charge from a checked report bound to verified digests.
+
+    A role is published only with its formal_charge_sum; other absent fields stay absent.
+    """
+    if digests is None or report.get("schema") != NATIVE_REPORT_SCHEMA:
+        return {}
+    out = {}
+    for role, fields in NATIVE_STRUCTURE_FIELDS.items():
+        block = report[role]
+        observed = {key: block[key] for key in fields if key in block}
+        for key, value in observed.items():
+            if not _is_int(value) or (key != "formal_charge_sum" and value < 0):
+                raise ValueError(f"preparation report {role}.{key} is not a valid integer")
+        if "formal_charge_sum" in observed:
+            observed.update(
+                {field: block[field] for name, field, _ in NATIVE_REPORT_DIGESTS if name == role})
+            out[role] = observed
+    return out
+
+
+def _native_receipt(stage_dir: Path, policy: dict, digests: dict | None = None,
+                    counts: dict | None = None) -> dict | None:
+    """Per-target source identities of the opt-in decisions, from the CLI's own report.
+
+    counts, when given, receives the structure observations from the same report read.
+    """
     strict = bool(
         policy.get("ligand_stereo") or policy.get("ligand_phosphorus_stereo") or policy.get("solvent") or policy.get("sulfate")
         or policy.get("dms") or policy.get("gol_oh") or policy.get("peg")
     )
     omit = bool(policy["omit_incomplete_outside_box"])
     report = _load_native_report(stage_dir / "complex-preparation.json", policy, digests, strict)
+    if report is not None and counts is not None:
+        counts.update(_native_structure_counts(report, digests))
     if report is None:
         # An older CLI without the report: omission is "unknown", not a failure.
         return {"incomplete_residue_omission": _omission_receipt({})} if omit else None
@@ -1793,10 +1826,11 @@ def _prepare_one_native(
                 for fn in ("receptor.pdbqt", "receptor.fdmol", "ligand.pdbqt", "ligand.fdmol", "box.json")
             }
             files = row.get("files") or {}
+            structure_counts: dict = {}
             receipt = _native_receipt(stage_dir, policy, {
                 **{role: (files.get(role) or {}).get("sha256") for role in ("receptor", "start")},
                 **prepared_sha256,
-            })
+            }, structure_counts)
         except Exception:
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise
@@ -1812,6 +1846,8 @@ def _prepare_one_native(
     }
     if receipt is not None:
         meta["native_preparation_receipt"] = receipt
+    if structure_counts:
+        meta["native_structure_counts"] = structure_counts
     return meta
 
 

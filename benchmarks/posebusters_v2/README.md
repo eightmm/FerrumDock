@@ -189,6 +189,11 @@ explicit empty list when no phosphorus centers were admitted. It can be
 combined with the carbon stereo and receptor options; diagnostics replay the
 same resolved ligand policy.
 
+A prepared native row may carry an optional `native_structure_counts` object with
+`receptor` and `ligand` entries: the formal charge sum, reported structure counts
+and digests from a digest-bound report. An absent field, role or entry means
+unknown, never zero.
+
 ## Runner receipts and offline checks
 
 `run_posebusters_v2.py` defaults to full-cohort scope: exactly the frozen author
