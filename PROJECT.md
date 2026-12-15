@@ -18,6 +18,16 @@ Read the repository rules and check the current revision before using this
 snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan.md),
 [Detailed backlog](docs/implementation-backlog.md), [Decision register](docs/open-decisions.md)
 
+## CPU cooperative search evidence — 2026-12-15
+
+The experimental [v1 preset](docs/search-and-pose-spec.md#steric-cooperative-v1)
+connects the library controller to single-seed CPU docking of one prepared
+Vina pair. In the [paired development run](benchmarks/results/steric_cooperative_cpu_2026-12-15/RESULTS.md),
+cooperative search achieved 284 Top-1 hits against 268 for independent MC
+over 820 matched attempts. The paired interval includes zero, and median
+process time increased. Keep independent MC as the default. The report
+identifies its development build. Held-out qualification remains open.
+
 ## Verified state — 2026-12-14, through #298
 
 - After the Wave 4 checkpoint, main took 21 merges from #287 to #298, ending at `fb1cb16d` (#298,

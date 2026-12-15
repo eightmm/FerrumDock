@@ -248,7 +248,15 @@ class Adapters(unittest.TestCase):
                 "runs": [ok("fd-opt00", 1, 2.0), ok("fd-opt01", 1, 1.0), failed, ok("fd-opt00", 2, 2.5)]}
 
     def test_latency_report_adapter_keeps_failures_profile_and_process_time(self):
-        rows = PP.runs_from_latency_report(self.report())
+        report = self.report()
+        report["runs"][0]["effort"] = {"total_evaluations": 98}
+        report["runs"][2]["effort"] = {"total_evaluations": 7}
+        rows = PP.runs_from_latency_report(report)
+        self.assertEqual([r["evaluations"] for r in rows], [98, None, 7, None])
+        for bad in ([], {"total_evaluations": True}, {"total_evaluations": -1}):
+            report["runs"][0]["effort"] = bad
+            with self.subTest(bad=bad), self.assertRaises(PP.ProtocolError):
+                PP.runs_from_latency_report(report)
         self.assertEqual(len(rows), 4)
         first = rows[0]
         self.assertEqual((first["profile"], first["wall_s"], first["top1_raw"], first["top1_sym"], first["sym_exact"]),

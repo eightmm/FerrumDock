@@ -19,6 +19,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures/pdb_complexes"
 MAX_POSE_BYTES = 64 * 1024 * 1024
+COOPERATIVE = "steric-cooperative-v1"
+COOPERATIVE_ENGINE = f"fd-{COOPERATIVE}"
 
 
 def digest(path):
@@ -250,12 +252,17 @@ def evaluate_poses(path, template, heavy, reference, permutations, graph_exact):
 
 def commands(engine, exe, paths, box, out, seed, cfg):
     if engine.startswith("fd-"):
-        optimizer = engine.split("-", 1)[1]
+        optimizer = "opt00" if engine == COOPERATIVE_ENGINE else engine.split("-", 1)[1]
+        search = ["--mc-steps", str(cfg.fd_steps)]
+        if engine == COOPERATIVE_ENGINE:
+            search = ["--policy-preset", COOPERATIVE]
+        if getattr(cfg, "fd_steric_comparison_cap", None) is not None:
+            search += ["--cpu-threads", "1", "--search-evaluation-budget", str(cfg.fd_steric_comparison_cap)]
         argv = [exe, "dock", "--receptor", str(paths["receptor_manifest"]),
                 "--ligand", str(paths["ligand_manifest"]), "--box-json", str(paths["box"]),
                 "--out-dir", str(out / "dock"), "--backend", cfg.fd_backend,
                 "--optimizer", optimizer, "--scoring", "vina", "--seed", str(seed),
-                "--exhaustiveness", str(cfg.fd_chains), "--mc-steps", str(cfg.fd_steps),
+                "--exhaustiveness", str(cfg.fd_chains), *search,
                 "--local-evals", str(cfg.fd_local_evals), "--num-modes", str(cfg.modes)]
         return argv, out / "dock/poses.pdbqt"
     argv = [exe, "--receptor", str(paths["receptor"]), "--scoring", "vina",
@@ -278,6 +285,67 @@ def commands(engine, exe, paths, box, out, seed, cfg):
     return argv, None
 
 
+def paired_work(run_dir, engine, seed, cfg, terminal_no_pose=False):
+    """Verify the executed arm and count spent work, including unsuccessful solves.
+
+    `terminal_no_pose` accepts only the CLI's exit-1 `no_valid_pose` manifest with zero modes."""
+    # A nonfinite value anywhere in a retained object would abort the next
+    # strict report write, losing this attempt and every subsequent pair.
+    def finite_number(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("nonfinite number in paired search manifest")
+        return value
+
+    path = run_dir / "dock" / "manifest.json"
+    raw = path.read_bytes()
+    data = json.loads(raw, parse_float=finite_number, parse_constant=finite_number)
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), dict)
+                                            for k in ("configuration", "objective", "effort")):
+        raise ValueError("incomplete paired search manifest")
+    timing = data.get("timing_ms")
+    if (not isinstance(timing, dict)
+            or not {"grid_build_ms", "search_ms", "write_ms", "total_ms"} <= timing.keys()
+            or any(type(v) not in (float, int) or v < 0 for v in timing.values())):
+        raise ValueError("invalid paired search timings")
+    cap = cfg.fd_steric_comparison_cap
+    cooperative = engine == COOPERATIVE_ENGINE
+    expected = {
+        "seed": seed, "backend": "cpu", "optimizer": "opt00", "cpu_threads": 1,
+        "exhaustiveness": cfg.fd_chains, "search_evaluation_budget": cap,
+        "mc_steps_per_chain": cfg.fd_steps, "local_max_evaluations": cfg.fd_local_evals,
+        "num_modes": cfg.modes, "search_strategy": COOPERATIVE if cooperative else "mc-chains@1",
+    }
+    config = data["configuration"]
+    if (data.get("schema_version") != "fd-dock-run-v1"
+            or data.get("status") != ("no_valid_pose" if terminal_no_pose else "completed")
+            or data["objective"].get("scoring_profile") != "vina"
+            or any(type(config.get(k)) is not type(v) or config[k] != v for k, v in expected.items())):
+        raise ValueError("unexpected paired search configuration")
+    effort = data["effort"]
+    used = effort.get("total_evaluations")
+    if type(used) is not int or not (0 if terminal_no_pose else 1) <= used <= cap:
+        raise ValueError("missing or out-of-budget paired search work")
+    if terminal_no_pose and (type(effort.get("num_modes_written")) is not int
+                             or effort["num_modes_written"] != 0 or data.get("poses") != []):
+        raise ValueError("no_valid_pose manifest wrote modes")
+    receipt = data.get("steric_cooperative")
+    if cooperative:
+        fields = ("initialization_evaluations", "mutation_evaluations", "fresh_restart_evaluations",
+                  "checkpoint_promotion_evaluations", "terminal_promotion_evaluations")
+        counts = {"evaluation_cap": cap, "joint_evaluations": used, "unused_evaluations": cap - used}
+        if (not isinstance(receipt, dict) or receipt.get("policy") != COOPERATIVE
+                or type(receipt.get("ranking_lambda")) not in (float, int) or receipt["ranking_lambda"] != 1
+                or any(type(receipt.get(k)) is not int or receipt[k] != v for k, v in counts.items())
+                or any(type(receipt.get(k)) is not int or receipt[k] < 0 for k in fields)
+                or sum(receipt[k] for k in fields) != used):
+            raise ValueError("invalid cooperative search receipt")
+    elif receipt is not None:
+        raise ValueError("unexpected cooperative receipt for independent MC")
+    return {"manifest_sha256": hashlib.sha256(raw).hexdigest(), "effort": effort,
+            "timing_ms": timing, "steric_cooperative": receipt}
+
+
 def run_one(engine, exe, paths, box, template, heavy, reference, permutations, exact, run_dir, seed, cfg):
     run_dir.mkdir()
     argv, output = commands(engine, exe, paths, box, run_dir, seed, cfg)
@@ -292,7 +360,14 @@ def run_one(engine, exe, paths, box, template, heavy, reference, permutations, e
         row["exit_code"] = result.returncode
         if result.returncode:
             row["error"] = "nonzero process exit"
+            if result.returncode == 1 and getattr(cfg, "fd_steric_comparison_cap", None) is not None:
+                try:
+                    row.update(paired_work(run_dir, engine, seed, cfg, terminal_no_pose=True))
+                except (OSError, ValueError):
+                    pass  # Missing, stale or contradictory manifests carry no measured work.
             return row
+        if getattr(cfg, "fd_steric_comparison_cap", None) is not None:
+            row.update(paired_work(run_dir, engine, seed, cfg))
         if output is None:
             outputs = sorted((run_dir / "unidock").glob("*.pdbqt"))
             if len(outputs) != 1:
@@ -315,7 +390,7 @@ def atomic_json(path, value):
     os.replace(temp, path)
 
 
-def main():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--ferrumdock", required=True)
     p.add_argument("--gnina")
@@ -323,10 +398,13 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--cases", nargs="+", default=["3ptb", "1stp", "1hsg", "10gs"])
     p.add_argument("--seeds", nargs="+", type=int, default=[42, 43, 44, 45, 46])
-    p.add_argument("--optimizers", nargs="+", choices=["opt00", "opt01", "opt02", "opt03"], default=["opt00", "opt01"])
-    p.add_argument("--fd-backend", choices=["cpu", "cuda"], default="cuda")
-    p.add_argument("--fd-chains", type=int, default=8)
-    p.add_argument("--fd-steps", type=int, default=16)
+    p.add_argument("--optimizers", nargs="+", choices=["opt00", "opt01", "opt02", "opt03"])
+    p.add_argument("--fd-backend", choices=["cpu", "cuda"])
+    p.add_argument("--fd-chains", type=int)
+    p.add_argument("--fd-steps", type=int)
+    p.add_argument("--fd-steric-comparison-cap", type=int, metavar="N",
+                   help="pair independent MC and steric-cooperative-v1 at the same evaluation cap "
+                        "(CPU Vina opt00, one thread, 16 walkers, N >= 37)")
     p.add_argument("--fd-local-evals", type=int, default=128)
     p.add_argument("--gnina-cpu", type=int, default=8)
     p.add_argument("--gnina-exhaustiveness", type=int, default=8)
@@ -334,7 +412,23 @@ def main():
     p.add_argument("--modes", type=int, default=9)
     p.add_argument("--repeats", type=int, default=1)
     p.add_argument("--timeout", type=int, default=600)
-    cfg = p.parse_args()
+    cfg = p.parse_args(argv)
+    cap = cfg.fd_steric_comparison_cap
+    if cap is not None:
+        # The 15% reserve leaves at least two evaluations per walker
+        # when N - floor(0.15 * N) >= 2 * 16. The first such N is 37.
+        if (cap < 37 or cfg.fd_backend not in (None, "cpu") or cfg.fd_chains not in (None, 16)
+                or cfg.optimizers not in (None, ["opt00"]) or cfg.fd_steps is not None
+                or cfg.gnina or cfg.unidock):
+            p.error("steric comparison requires N >= 37, CPU opt00, 16 chains, no external engines or step override")
+        # At least one evaluation per proposal. Match the v1 nonbinding step ceiling.
+        cfg.fd_steps = (cap + 15) // 16
+        cfg.fd_backend, cfg.fd_chains, cfg.optimizers = "cpu", 16, ["opt00"]
+    else:
+        cfg.fd_steps = 16 if cfg.fd_steps is None else cfg.fd_steps
+        cfg.fd_chains = 8 if cfg.fd_chains is None else cfg.fd_chains
+        cfg.fd_backend = cfg.fd_backend or "cuda"
+        cfg.optimizers = cfg.optimizers or ["opt00", "opt01"]
     for values in (cfg.cases, cfg.seeds, cfg.optimizers):
         if len(set(values)) != len(values):
             p.error("duplicate case, seed or optimizer")
@@ -345,26 +439,42 @@ def main():
         p.error("budgets and repeat counts must be positive")
     if any(not case.isalnum() for case in cfg.cases):
         p.error("case IDs must be alphanumeric fixture directory names")
+    return cfg
+
+
+def main():
+    cfg = parse_args()
+    paired = cfg.fd_steric_comparison_cap is not None
     out = Path(cfg.out).resolve()
     out.mkdir(parents=True, exist_ok=False)
     engines = {f"fd-{opt}": executable(cfg.ferrumdock) for opt in cfg.optimizers}
+    if paired:
+        engines[COOPERATIVE_ENGINE] = engines["fd-opt00"]
     for name in ("gnina", "unidock"):
         if getattr(cfg, name):
             engines[name] = executable(getattr(cfg, name))
+    gpu_info = {"skipped": "CPU-only paired run"} if paired else probe(
+        ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv"])
     report = {"schema": "fd-engine-latency-v1", "scope": "prepared single-complex latency; not screening throughput",
-              "settings": vars(cfg), "environment": {"platform": platform.platform(),
+              "settings": {k: v for k, v in vars(cfg).items() if paired or k != "fd_steric_comparison_cap"},
+              "environment": {"platform": platform.platform(),
               "cpu_count": os.cpu_count(), "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
-              "gpu": probe(["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv"])},
+              "gpu": gpu_info},
               "engines": {name: {"path": exe, "sha256": digest(exe), "version": probe([exe, "--version"])}
                           for name, exe in engines.items()}, "cases": {}, "runs": []}
     report_path = out / "report.json"
     atomic_json(report_path, report)
+    pair_index = 0
     for case in cfg.cases:
         paths, box, template, heavy, reference = load_case(FIXTURES / case)
         permutations, exact = graph_permutations(paths["ligand_manifest"], template, heavy)
         report["cases"][case] = {name: digest(path) for name, path in paths.items()}
         for seed, repeat in itertools.product(cfg.seeds, range(cfg.repeats)):
-            for engine, exe in engines.items():
+            # Alternate across target boundaries, including odd-sized seed sets.
+            order = reversed(engines) if paired and pair_index % 2 else engines
+            pair_index += 1
+            for engine in order:
+                exe = engines[engine]
                 run_dir = out / f"{case}-{seed}-{repeat}-{engine}"
                 row = run_one(engine, exe, paths, box, template, heavy, reference,
                               permutations, exact, run_dir, seed, cfg)
