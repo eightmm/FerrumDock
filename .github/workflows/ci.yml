@@ -57,6 +57,12 @@ jobs:
         run: |
           cargo test -p fd-cuda --example fd009_optimizer_bench --locked --offline
           cargo test -p fd-cli --example search_policy_bench --locked --offline
+      - name: Release installer and notices checks
+        run: |
+          python3 -m py_compile tools/release/notices.py tools/release/package.py
+          bash -n tools/release/install.sh
+          bash -n tools/release/package.sh
+          python3 -m unittest discover -s tools/release -v
       - name: Build and inspect internal Linux CLI archive
         run: python3 tools/stage_linux.py "$RUNNER_TEMP/ferrumdock-linux-x86_64-internal.tar.gz"
       - name: Driver-free archive smoke in a minimal Linux root

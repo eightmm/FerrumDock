@@ -77,7 +77,9 @@ need no compiler.
 [Rust CI](../../.github/workflows/ci.yml) runs one host job with a 30-minute
 limit. It installs Rust 1.100.1 into a job-unique Rustup home and runs
 formatting, strict Clippy, locked offline tests, the FD-009 and search-policy
-example tests, the internal release archive, its driver-free smoke and the PyArrow cross-read.
+example tests, the release installer and notices checks (syntax validation and
+`tools/release` test discovery), the internal release archive, its driver-free
+smoke and the PyArrow cross-read. The package comparison stays manual or tag-only.
 
 For an offline check, fetch the locked dependencies once, then run the
 repository checks with `cargo +1.100.1`.
