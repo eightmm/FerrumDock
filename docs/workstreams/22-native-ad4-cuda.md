@@ -22,8 +22,10 @@ Native grid construction uses FP64 receptor coordinates, lattice geometry
 and pair distances, with FP32 radial terms and map storage. For a fixed pose
 on a native grid, the lookup uses FP64 relative lattice coordinates and
 cell arithmetic, then the shared FP32 trilinear interpolation and compensated
-FP32 intermolecular summation. The optimizer's iterative lookup and imported
-CUDA map evaluation use the existing FP32 lookup path.
+FP32 intermolecular summation. The fixed-pose CLI reports this mix in its
+`precision` line and identifies FP64 grid geometry separately as
+`grid_geometry_precision = fp64`. The optimizer's iterative lookup and
+imported CUDA map evaluation use the existing FP32 lookup path.
 
 The maps use the CPU analytic-grid convention and unsmoothed radial terms.
 The reported score is intermolecular energy plus the torsional penalty.

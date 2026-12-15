@@ -83,7 +83,7 @@ fn live_ad4_cuda_grid_score_matches_cpu_fp64() {
         let cuda = score("cuda");
         for line in [
             "backend = cuda",
-            "precision = fp32",
+            "precision = mixed (fp64 grid geometry and lattice lookup, fp32 radial terms, map samples, interpolation, and compensated intermolecular summation)",
             "pose = identity",
             "evaluation_mode = grid",
             "grid_source = native-analytic",

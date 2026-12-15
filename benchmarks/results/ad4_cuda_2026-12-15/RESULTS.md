@@ -94,9 +94,15 @@ existing LGA child function. Job 4208 checked the older bundle against the
 first repaired bundle at fixed parameters on 3PTB. For Vina and Vinardo,
 direct and grid score stdout matched after removing the PTX digest line,
 and resident LGA pose and score files, configuration and effort matched
-exactly. Comparing the first repaired and final regenerated PTX found no
-further changes in those instruction bodies. The final instruction change
-is confined to the AD4 fixed-pose kernel.
+exactly. The normalized Vina, Vinardo and resident LGA PTX instruction
+bodies matched between the first repair and the final regeneration. The
+final instruction change is confined to the AD4 fixed-pose kernel.
+[Job 4208 compatibility receipt](grid-score/geometry-repair/vina-vinardo-compatibility.json)
+
+Job 4222 directly compared the original and final CUDA release binaries on
+3PTB with the RTX 4070 Ti SUPER. All six cases matched exactly under the
+same comparison, including both Vina and Vinardo resident LGA outputs.
+[Job 4222 compatibility receipt](grid-score/final/vina-vinardo-compatibility-4222.json)
 
 ### 3PTB GPU trace
 

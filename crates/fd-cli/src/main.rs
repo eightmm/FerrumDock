@@ -1395,7 +1395,7 @@ fn score_complex_ad4(
         println!("backend = cuda");
         println!("device_ordinal = {ordinal}");
         if cuda_grid.is_some() {
-            println!("precision = fp32");
+            println!("precision = mixed (fp64 grid geometry and lattice lookup, fp32 radial terms, map samples, interpolation, and compensated intermolecular summation)");
         } else {
             println!("precision = fp32 (fp64 host component sums)");
         }

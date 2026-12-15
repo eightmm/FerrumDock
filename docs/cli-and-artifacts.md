@@ -280,9 +280,10 @@ relative lattice coordinates and cell arithmetic, followed by shared FP32
 trilinear interpolation and compensated FP32 summation of the intermolecular
 energy.
 
-Stdout lists `grid_source = native-analytic`, `precision = fp32` and
-`grid_geometry_precision = fp64` along with the CUDA ordinal, PTX digest,
-one energy-only evaluation and zero joint or optimizer evaluations. The
+The `precision` line reports mixed arithmetic. Stdout also lists
+`grid_source = native-analytic` and `grid_geometry_precision = fp64` along
+with the CUDA ordinal, PTX digest, one energy-only evaluation and zero
+joint or optimizer evaluations. The
 unsmoothed radial maps use the CPU analytic-grid convention with typed
 affinity, signed-charge electrostatics and absolute-charge desolvation.
 The reported score is intermolecular energy plus the torsional penalty.
