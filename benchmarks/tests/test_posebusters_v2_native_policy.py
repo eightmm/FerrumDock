@@ -1,5 +1,7 @@
 """Native-prep disulfide/outside-box policy wiring and preparation failure-stage tests."""
 import argparse
+import contextlib
+import copy
 import hashlib
 import importlib.util
 import json
@@ -168,6 +170,53 @@ class FakeMol:
 PDBQT = "\n".join(["ROOT", "BRANCH 1 2", "ENDBRANCH 1 2", "ENDROOT"]) + "\n"
 
 
+def write_prepared_outputs(cmd):
+    """Create the --out-dir artifacts of a successful fake prepare-complex-native call."""
+    out = Path(cmd[cmd.index("--out-dir") + 1])
+    out.mkdir(parents=True)
+    for fn in ("receptor.pdbqt", "receptor.fdmol", "ligand.fdmol"):
+        (out / fn).write_text(fn)
+    (out / "ligand.pdbqt").write_text(PDBQT)
+    return out
+
+
+def receipt_for(report, **flags):
+    """Run the isolated native receipt gate on one freshly written report."""
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "complex-preparation.json").write_text(json.dumps(report), encoding="utf-8")
+        return PREP._native_receipt(Path(tmp), PREP.resolve_native_policy(True, **flags))
+
+
+def zero_solvent_fields():
+    return {"retained_solvent_policy": PREP.SOLVENT_POLICY, "retained_solvent_group_count": 0,
+            "retained_solvent_groups": []}
+
+
+def zero_gol_oh_rec(options):
+    return {"options": options, **zero_solvent_fields(), "modeled_gol_oh_policy": PREP.GOL_OH_POLICY,
+            "modeled_gol_oh_count": 0, "modeled_gol_oh_hydrogens": []}
+
+
+def partial_gol_ho2():
+    """Observed GOL lacking HO2, plus the matching modeled hydrogen row."""
+    group = solvent_group("GOL")
+    group["source_hydrogens"] = [h for h in group["source_hydrogens"] if h["atom_name"] != "HO2"]
+    child = {
+        "model": None, "chain": "A", "residue_name": "GOL", "residue_seq": 401,
+        "insertion_code": None, "atom_name": "HO2", "parent_atom_name": "O2",
+        "parent_source_serial": 103, "parent_source_line": 203, "source_serial": None,
+        "hydrogen_source": "modeled", "output_serial": 17, "parent_output_serial": 13,
+        "position_angstrom": [1.0, 2.0, 3.0], "policy": PREP.GOL_OH_POLICY,
+    }
+    return group, child
+
+
+def observed_peg_rec(group):
+    return {"options": "retain-peg=peg-ccd-v1 peg-hydrogens=observed-complete-v1",
+            "retained_peg_policy": PREP.PEG_POLICY, "retained_peg_group_count": 1,
+            "retained_peg_groups": [group]}
+
+
 class Harness:
     """Patches molecule parsing and the subprocess so no chemistry backend is required."""
 
@@ -182,11 +231,7 @@ class Harness:
             box_path = Path(cmd[cmd.index("--omit-incomplete-outside-box") + 1])
             self.box_text = box_path.read_text(encoding="utf-8")
             self.box_path = box_path
-        out = Path(cmd[cmd.index("--out-dir") + 1])
-        out.mkdir(parents=True)
-        for fn in ("receptor.pdbqt", "receptor.fdmol", "ligand.fdmol"):
-            (out / fn).write_text(fn)
-        (out / "ligand.pdbqt").write_text(PDBQT)
+        write_prepared_outputs(cmd)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     def __enter__(self):
@@ -338,15 +383,25 @@ class TestNativePolicy(unittest.TestCase):
         self.assertIn("--help", h.calls[0])
         self.assertFalse((self.root / "out.json").exists())
 
-    def test_fixed_zinc_manifest_records_distinct_policy_and_stage_accounting(self):
-        def reject(cmd, **kw):
-            if "--help" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, HELP_ZN, "")
-            return subprocess.CompletedProcess(cmd, 1, "", "Zn site occupancy is not 1.00")
+    def _extracting_raw_paths(self):
+        return mock.patch.object(PREP, "_extract_raw_target", lambda *_a: raw_paths(self.root))
 
-        with Harness(self, HELP_ZN) as h, mock.patch.object(PREP.subprocess, "run", reject), \
-                mock.patch.object(PREP, "_extract_raw_target", lambda *_a: raw_paths(self.root)):
-            m = self._cohort(h, allow_fixed_zinc=True)
+    def _rejected_cohort(self, help_text, stderr, **kw):
+        """Cohort whose CLI passes --help with help_text and fails every build with stderr."""
+        calls = []
+
+        def reject(cmd, **_kw):
+            calls.append(cmd)
+            if "--help" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, help_text, "")
+            return subprocess.CompletedProcess(cmd, 1, "", stderr)
+
+        with Harness(self, help_text) as h, mock.patch.object(PREP.subprocess, "run", reject), \
+                self._extracting_raw_paths():
+            return self._cohort(h, **kw), calls
+
+    def test_fixed_zinc_manifest_records_distinct_policy_and_stage_accounting(self):
+        m, _ = self._rejected_cohort(HELP_ZN, "Zn site occupancy is not 1.00", allow_fixed_zinc=True)
         pol = m["native_preparation_policy"]
         self.assertEqual(pol["hetero"], "fixed-zinc-pdb")
         self.assertEqual(pol["cli_preflight"], "supported")
@@ -398,17 +453,7 @@ class TestNativePolicy(unittest.TestCase):
         self.assertTrue(kwargs["allow_fixed_divalent_ions"])
         self.assertFalse(kwargs["allow_fixed_zinc"])
 
-        calls = []
-
-        def reject(cmd, **kw):
-            calls.append(cmd)
-            if "--help" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, HELP_DIV, "")
-            return subprocess.CompletedProcess(cmd, 1, "", "Mg site is not isolated")
-
-        with Harness(self, HELP_DIV) as h, mock.patch.object(PREP.subprocess, "run", reject), \
-                mock.patch.object(PREP, "_extract_raw_target", lambda *_a: raw_paths(self.root)):
-            m = self._cohort(h, allow_fixed_divalent_ions=True)
+        m, calls = self._rejected_cohort(HELP_DIV, "Mg site is not isolated", allow_fixed_divalent_ions=True)
         pol = m["native_preparation_policy"]
         self.assertEqual(pol["hetero"], "fixed-divalent-pdb")
         self.assertEqual(pol["cli_preflight"], "supported")
@@ -426,11 +471,7 @@ class TestNativePolicy(unittest.TestCase):
             self.cmds.append(list(cmd))
             if "--help" in cmd:
                 return subprocess.CompletedProcess(cmd, 0, HELP_NEW + " [--observed-v2000-carbon-stereo] [--retain-edo-gol] [--retain-sulfate] [--retain-dms]", "")
-            out = Path(cmd[cmd.index("--out-dir") + 1])
-            out.mkdir(parents=True)
-            for fn in ("receptor.pdbqt", "receptor.fdmol", "ligand.fdmol"):
-                (out / fn).write_text(fn)
-            (out / "ligand.pdbqt").write_text(PDBQT)
+            out = write_prepared_outputs(cmd)
             if raw is not None:
                 (out / "complex-preparation.json").write_text(raw)
             elif report is not None:
@@ -438,8 +479,14 @@ class TestNativePolicy(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, "", "")
         return run
 
+    @contextlib.contextmanager
+    def _reporting(self, report, raw=None):
+        """Harness whose fake CLI also writes the given preparation report."""
+        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report, raw)):
+            yield h
+
     def _report_row(self, policy, report):
-        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
+        with self._reporting(report) as h:
             return self.one(h, policy)
 
     def test_stereo_and_solvent_opt_ins_are_independent_and_compose(self):
@@ -491,9 +538,7 @@ class TestNativePolicy(unittest.TestCase):
 
     def test_opt_in_report_missing_fails_row_without_fallback(self):
         policy = PREP.resolve_native_policy(True, retain_edo_gol=True)
-        with Harness(self) as h, mock.patch.object(
-            PREP.subprocess, "run", self._report_run({"receptor": {"options": "x"}, "ligand": {"options": "y"}})
-        ):
+        with self._reporting({"receptor": {"options": "x"}, "ligand": {"options": "y"}}) as h:
             with self.assertRaisesRegex(ValueError, "retained_solvent_groups"):
                 self.one(h, policy)
         self.assertFalse((self.targets / "1ABC_LIG").exists())
@@ -525,6 +570,9 @@ class TestNativePolicy(unittest.TestCase):
         }
         rec.update(over)
         return {"receptor": rec, "ligand": {"options": "y"}}
+
+    def _sulfate_with(self, **over):
+        return self._sulfate_report(groups=[self._sulfate_group(**over)])
 
     def test_sulfate_policy_is_independent_distinct_and_default_unchanged(self):
         base = PREP.resolve_native_policy(True)
@@ -582,44 +630,31 @@ class TestNativePolicy(unittest.TestCase):
             "wrong domain": self._sulfate_report(retained_sulfate_charge_domain="other"),
             "count mismatch": self._sulfate_report(retained_sulfate_group_count=2),
             "bool count": self._sulfate_report(groups=[], retained_sulfate_group_count=False),
-            "short serial array": self._sulfate_report(
-                groups=[self._sulfate_group(source_serials=[30, 31, 32, 33])]),
-            "string serial": self._sulfate_report(
-                groups=[self._sulfate_group(source_lines=[40, 41, "42", 43, 44])]),
-            "bad names": self._sulfate_report(
-                groups=[self._sulfate_group(atom_names=["S", "O1", "O2", "O3", "O5"])]),
-            "short charges": self._sulfate_report(
-                groups=[self._sulfate_group(partial_charges_e=[0.1, -0.5])]),
-            "bool charge": self._sulfate_report(
-                groups=[self._sulfate_group(partial_charges_e=[0.1, True, -0.5, -0.5, -0.5])]),
-            "bad declared charge": self._sulfate_report(
-                groups=[self._sulfate_group(source_formal_charges=[None, None, None, "x", None])]),
+            "short serial array": self._sulfate_with(source_serials=[30, 31, 32, 33]),
+            "string serial": self._sulfate_with(source_lines=[40, 41, "42", 43, 44]),
+            "bad names": self._sulfate_with(atom_names=["S", "O1", "O2", "O3", "O5"]),
+            "short charges": self._sulfate_with(partial_charges_e=[0.1, -0.5]),
+            "bool charge": self._sulfate_with(partial_charges_e=[0.1, True, -0.5, -0.5, -0.5]),
+            "bad declared charge": self._sulfate_with(source_formal_charges=[None, None, None, "x", None]),
             "group not object": self._sulfate_report(groups=["x"]),
-            "wrong residue": self._sulfate_report(groups=[self._sulfate_group(residue_name="GOL")]),
-            "bad chain": self._sulfate_report(groups=[self._sulfate_group(chain="")]),
-            "bool residue_seq": self._sulfate_report(groups=[self._sulfate_group(residue_seq=True)]),
-            "bad model": self._sulfate_report(groups=[self._sulfate_group(model="1")]),
-            "bad insertion code": self._sulfate_report(groups=[self._sulfate_group(insertion_code="AB")]),
-            "formal charges contradict CCD": self._sulfate_report(
-                groups=[self._sulfate_group(formal_charges=[0, -1, 0, -1, 0])]),
-            "formal total not -2": self._sulfate_report(groups=[self._sulfate_group(formal_total_e=-1)]),
-            "declared charge contradicts": self._sulfate_report(
-                groups=[self._sulfate_group(source_formal_charges=[None, None, None, 0, -1])]),
-            "partial total not conserved": self._sulfate_report(
-                groups=[self._sulfate_group(partial_charges_e=[0.0, -0.4, -0.5, -0.5, -0.5], partial_total_e=-1.9)]),
-            "partial total not the sum": self._sulfate_report(
-                groups=[self._sulfate_group(partial_total_e=-2.5)]),
-            "nan partial": self._sulfate_report(groups=[self._sulfate_group(
-                partial_charges_e=[float("nan"), -0.5, -0.5, -0.5, -0.5])]),
-            "nan total": self._sulfate_report(groups=[self._sulfate_group(partial_total_e=float("nan"))]),
-            "huge partial": self._sulfate_report(groups=[self._sulfate_group(
-                partial_charges_e=[10 ** 400, -0.5, -0.5, -0.5, -0.5])]),
-            "repeated serial": self._sulfate_report(groups=[self._sulfate_group(source_serials=[30, 30, 32, 33, 34])]),
-            "zero line": self._sulfate_report(groups=[self._sulfate_group(source_lines=[0, 41, 42, 43, 44])]),
-            "repeated ordinal": self._sulfate_report(
-                groups=[self._sulfate_group(source_ordinals=[30, 31, 31, 33, 34])]),
-            "repeated output serial": self._sulfate_report(
-                groups=[self._sulfate_group(output_serials=[20, 21, 22, 23, 23])]),
+            "wrong residue": self._sulfate_with(residue_name="GOL"),
+            "bad chain": self._sulfate_with(chain=""),
+            "bool residue_seq": self._sulfate_with(residue_seq=True),
+            "bad model": self._sulfate_with(model="1"),
+            "bad insertion code": self._sulfate_with(insertion_code="AB"),
+            "formal charges contradict CCD": self._sulfate_with(formal_charges=[0, -1, 0, -1, 0]),
+            "formal total not -2": self._sulfate_with(formal_total_e=-1),
+            "declared charge contradicts": self._sulfate_with(source_formal_charges=[None, None, None, 0, -1]),
+            "partial total not conserved": self._sulfate_with(
+                partial_charges_e=[0.0, -0.4, -0.5, -0.5, -0.5], partial_total_e=-1.9),
+            "partial total not the sum": self._sulfate_with(partial_total_e=-2.5),
+            "nan partial": self._sulfate_with(partial_charges_e=[float("nan"), -0.5, -0.5, -0.5, -0.5]),
+            "nan total": self._sulfate_with(partial_total_e=float("nan")),
+            "huge partial": self._sulfate_with(partial_charges_e=[10 ** 400, -0.5, -0.5, -0.5, -0.5]),
+            "repeated serial": self._sulfate_with(source_serials=[30, 30, 32, 33, 34]),
+            "zero line": self._sulfate_with(source_lines=[0, 41, 42, 43, 44]),
+            "repeated ordinal": self._sulfate_with(source_ordinals=[30, 31, 31, 33, 34]),
+            "repeated output serial": self._sulfate_with(output_serials=[20, 21, 22, 23, 23]),
             "repeated residue identity": self._sulfate_report(
                 groups=[self._sulfate_group(), self._sulfate_group(
                     source_lines=[50, 51, 52, 53, 54], source_ordinals=[40, 41, 42, 43, 44],
@@ -628,12 +663,10 @@ class TestNativePolicy(unittest.TestCase):
                 groups=[self._sulfate_group(), self._sulfate_group(
                     residue_seq=302, source_lines=[50, 51, 52, 53, 54],
                     source_ordinals=[40, 41, 42, 43, 44])]),
-            "group policy": self._sulfate_report(groups=[self._sulfate_group(policy="x")]),
+            "group policy": self._sulfate_with(policy="x"),
         }
         for label, report in bad_reports.items():
-            with self.subTest(label), Harness(self) as h, mock.patch.object(
-                PREP.subprocess, "run", self._report_run(report)
-            ):
+            with self.subTest(label), self._reporting(report) as h:
                 with self.assertRaises(ValueError):
                     self.one(h, policy)
             self.assertFalse((self.targets / "1ABC_LIG").exists(), label)
@@ -675,6 +708,9 @@ class TestNativePolicy(unittest.TestCase):
         rec.update(over)
         return {"receptor": rec, "ligand": {"options": "y"}}
 
+    def _dms_with(self, **over):
+        return self._dms_report(groups=[self._dms_group(**over)])
+
     def test_dms_policy_is_independent_distinct_and_default_unchanged(self):
         base = PREP.resolve_native_policy(True)
         dms = PREP.resolve_native_policy(True, retain_dms=True)
@@ -715,9 +751,7 @@ class TestNativePolicy(unittest.TestCase):
             "none": ([], "none", 0),
         }
         for label, (groups, want, count) in cases.items():
-            with self.subTest(label), Harness(self) as h, mock.patch.object(
-                PREP.subprocess, "run", self._report_run(self._dms_report(groups))
-            ):
+            with self.subTest(label), self._reporting(self._dms_report(groups)) as h:
                 res = self.one(h, policy)
                 self.assertEqual(self.cmds[0].count("--retain-dms"), 1)
                 self.assertNotIn("--drop-hetero", self.cmds[0])
@@ -752,9 +786,7 @@ class TestNativePolicy(unittest.TestCase):
                 bad["receptor"]["retained_solvent_group_count"] = 1
             else:
                 bad["receptor"]["retained_sulfate_groups"][0]["output_serials"] = [60, 61, 62, 63, 64]
-            with self.subTest(label), Harness(self) as h, mock.patch.object(
-                PREP.subprocess, "run", self._report_run(bad)
-            ):
+            with self.subTest(label), self._reporting(bad) as h:
                 with self.assertRaisesRegex(ValueError, "share"):
                     self.one(h, policy)
 
@@ -778,9 +810,7 @@ class TestNativePolicy(unittest.TestCase):
                 continue
             bad = json.loads(json.dumps(base))
             bad["receptor"]["retained_dms_groups"][0]["source_hydrogens"][0]["source_line"] = line
-            with self.subTest(label), Harness(self) as h, mock.patch.object(
-                PREP.subprocess, "run", self._report_run(bad)
-            ):
+            with self.subTest(label), self._reporting(bad) as h:
                 with self.assertRaisesRegex(ValueError, "share source_lines"):
                     self.one(h, policy)
         shutil.rmtree(self.targets / "1ABC_LIG", ignore_errors=True)
@@ -792,7 +822,7 @@ class TestNativePolicy(unittest.TestCase):
         def hs_edit(idx=2, **kw):
             g = self._dms_group(observed=True)
             g["source_hydrogens"][idx].update(kw)
-            return g
+            return self._dms_report(groups=[g])
 
         def swapped():
             g = self._dms_group(observed=True)
@@ -815,31 +845,29 @@ class TestNativePolicy(unittest.TestCase):
             "bool count": self._dms_report(groups=[], retained_dms_group_count=False),
             "null groups": self._dms_report(retained_dms_groups=None),
             "group not object": self._dms_report(groups=["x"], options="retain-dms=dms-ccd-v1"),
-            "wrong residue": self._dms_report(groups=[self._dms_group(residue_name="EDO")]),
-            "bad names": self._dms_report(groups=[self._dms_group(atom_names=["S", "O", "C2", "C1"])]),
-            "five output atoms": self._dms_report(groups=[self._dms_group(output_serials=[60, 61, 62, 63, 64])]),
-            "repeated output": self._dms_report(groups=[self._dms_group(output_serials=[60, 61, 62, 62])]),
-            "repeated source line": self._dms_report(groups=[self._dms_group(source_lines=[1, 1, 2, 3])]),
-            "bool serial": self._dms_report(groups=[self._dms_group(source_serials=[True, 2, 3, 4])]),
-            "zero line": self._dms_report(groups=[self._dms_group(source_lines=[0, 1, 2, 3])]),
-            "bad model": self._dms_report(groups=[self._dms_group(model="1")]),
-            "bad chain": self._dms_report(groups=[self._dms_group(chain="")]),
+            "wrong residue": self._dms_with(residue_name="EDO"),
+            "bad names": self._dms_with(atom_names=["S", "O", "C2", "C1"]),
+            "five output atoms": self._dms_with(output_serials=[60, 61, 62, 63, 64]),
+            "repeated output": self._dms_with(output_serials=[60, 61, 62, 62]),
+            "repeated source line": self._dms_with(source_lines=[1, 1, 2, 3]),
+            "bool serial": self._dms_with(source_serials=[True, 2, 3, 4]),
+            "zero line": self._dms_with(source_lines=[0, 1, 2, 3]),
+            "bad model": self._dms_with(model="1"),
+            "bad chain": self._dms_with(chain=""),
             "missing hydrogen provenance": self._dms_report(groups=[no_prov]),
-            "hydrogen_source contradicts": self._dms_report(
-                groups=[self._dms_group(hydrogen_source="observed-source")]),
-            "observed claims modeled": self._dms_report(groups=[self._dms_group(
-                observed=True, hydrogen_source="modeled-heavy-only")]),
+            "hydrogen_source contradicts": self._dms_with(hydrogen_source="observed-source"),
+            "observed claims modeled": self._dms_with(observed=True, hydrogen_source="modeled-heavy-only"),
             "partial observed set": self._dms_report(groups=[short]),
             "hydrogen out of CCD order": self._dms_report(groups=[swapped()]),
-            "wrong parent": self._dms_report(groups=[hs_edit(5, parent_atom_name="C1")]),
-            "retained methyl hydrogen": self._dms_report(groups=[hs_edit(
+            "wrong parent": hs_edit(5, parent_atom_name="C1"),
+            "retained methyl hydrogen": hs_edit(
                 output_identity="retained", output_serial=60, merged_parent_output_serial=None,
-                transferred_charge_e=None)]),
-            "wrong merged parent serial": self._dms_report(groups=[hs_edit(merged_parent_output_serial=63)]),
-            "nan transfer": self._dms_report(groups=[hs_edit(transferred_charge_e=float("nan"))]),
-            "null transfer": self._dms_report(groups=[hs_edit(transferred_charge_e=None)]),
-            "bool transfer": self._dms_report(groups=[hs_edit(transferred_charge_e=True)]),
-            "charged source hydrogen": self._dms_report(groups=[hs_edit(source_formal_charge=1)]),
+                transferred_charge_e=None),
+            "wrong merged parent serial": hs_edit(merged_parent_output_serial=63),
+            "nan transfer": hs_edit(transferred_charge_e=float("nan")),
+            "null transfer": hs_edit(transferred_charge_e=None),
+            "bool transfer": hs_edit(transferred_charge_e=True),
+            "charged source hydrogen": hs_edit(source_formal_charge=1),
             "duplicate source hydrogen line": self._dms_report(groups=[dup_line]),
             "hydrogen line equals heavy line": self._dms_report(groups=[heavy_clash]),
             "repeated residue identity": self._dms_report(
@@ -855,9 +883,7 @@ class TestNativePolicy(unittest.TestCase):
             "options omit observed token": self._dms_report(groups=[obs], options="pdb x retain-dms=dms-ccd-v1"),
         }
         for label, report in bad.items():
-            with self.subTest(label), Harness(self) as h, mock.patch.object(
-                PREP.subprocess, "run", self._report_run(report)
-            ):
+            with self.subTest(label), self._reporting(report) as h:
                 with self.assertRaises(ValueError):
                     self.one(h, policy)
             self.assertFalse((self.targets / "1ABC_LIG").exists(), label)
@@ -987,9 +1013,7 @@ class TestNativePolicy(unittest.TestCase):
             "bool atom": {"receptor": {"options": "x"}, "ligand": {**good, "observed_parity_source_atoms": [True]}},
         }
         for label, report in reports.items():
-            with self.subTest(label), Harness(self) as h, mock.patch.object(
-                PREP.subprocess, "run", self._report_run(report)
-            ):
+            with self.subTest(label), self._reporting(report) as h:
                 with self.assertRaises(ValueError):
                     self.one(h, policy)
             self.assertFalse((self.targets / "1ABC_LIG").exists(), label)
@@ -1007,7 +1031,7 @@ class TestNativePolicy(unittest.TestCase):
         policy = PREP.resolve_native_policy(True, retain_edo_gol=True, retain_sulfate=True)
         report = self._sulfate_report()
         report["receptor"].update(solvent_report([solvent_group("EDO", base=20)])["receptor"])
-        with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", self._report_run(report)):
+        with self._reporting(report) as h:
             with self.assertRaises(ValueError):
                 self.one(h, policy)
 
@@ -1018,10 +1042,9 @@ class TestNativePolicy(unittest.TestCase):
         self.assertFalse(kwargs["retain_edo_gol"])
         self._assert_main_rejects("--retain-sulfate")
 
-    def _omit_receipt(self, receptor_extra, policy=None):
-        policy = policy or PREP.resolve_native_policy(True, omit_incomplete_outside_box=True)
+    def _omit_receipt(self, receptor_extra):
         report = {"receptor": {"options": "x", **receptor_extra}, "ligand": {"options": "y"}}
-        return self._report_row(policy, report)
+        return self._omit_receipt_report(report)
 
     def test_omission_receipt_distinguishes_zero_nonzero_and_unknown(self):
         res = self._omit_receipt({"omitted_incomplete_residues": []})
@@ -1084,14 +1107,12 @@ class TestNativePolicy(unittest.TestCase):
         for report in ({"receptor": [], "ligand": {"options": "y"}},
                        {"receptor": None, "ligand": {"options": "y"}}, []):
             with self.subTest(report=report):
-                with Harness(self) as h, mock.patch.object(
-                        PREP.subprocess, "run", self._report_run(report)):
+                with self._reporting(report) as h:
                     with self.assertRaises(ValueError):
                         self.one(h, policy)
                 self.assertFalse((self.targets / "1ABC_LIG").exists())
         # A present on-disk JSON null is malformed; only an absent file is unknown.
-        with Harness(self) as h, mock.patch.object(
-                PREP.subprocess, "run", self._report_run(None, raw="null")):
+        with self._reporting(None, raw="null") as h:
             with self.assertRaisesRegex(ValueError, "parent is not an object"):
                 self.one(h, policy)
         self.assertFalse((self.targets / "1ABC_LIG").exists())
@@ -1183,9 +1204,7 @@ class TestNativePolicy(unittest.TestCase):
         self.assertFalse((self.root / "out.json").exists())
 
     def test_manifest_records_policy_and_keeps_all_rows(self):
-        with Harness(self) as h, mock.patch.object(
-            PREP, "_extract_raw_target", lambda *_a: raw_paths(self.root)
-        ):
+        with Harness(self) as h, self._extracting_raw_paths():
             m = self._cohort(h, infer_disulfides=True, omit_incomplete_outside_box=True)
         self.assertEqual(
             m["native_preparation_policy"],
@@ -1211,9 +1230,7 @@ class TestNativePolicy(unittest.TestCase):
         self.assertEqual(on_disk["native_preparation_policy"], m["native_preparation_policy"])
 
     def test_default_native_manifest_records_strict_policy_without_preflight(self):
-        with Harness(self) as h, mock.patch.object(
-            PREP, "_extract_raw_target", lambda *_a: raw_paths(self.root)
-        ):
+        with Harness(self) as h, self._extracting_raw_paths():
             m = self._cohort(h)
         self.assertEqual(m["native_preparation_policy"]["cli_preflight"], "not_required")
         self.assertEqual(m["native_preparation_policy"]["disulfides"], "declared")
@@ -1226,7 +1243,7 @@ class TestNativePolicy(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 1, "", "unsupported HETATM")
 
         with Harness(self) as h, mock.patch.object(PREP.subprocess, "run", reject_hetero), \
-                mock.patch.object(PREP, "_extract_raw_target", lambda *_a: raw_paths(self.root)):
+                self._extracting_raw_paths():
             m = self._cohort(h)
         self.assertEqual([t["prep_status"] for t in m["targets"]], ["prep_failed", "missing_source"])
         self.assertEqual(
@@ -1341,6 +1358,10 @@ def _standard_roles(tid: str, rec_bytes: bytes = SYNTHETIC_RECEPTOR_PDB.encode("
     }
 
 
+def _indexed_spec(tid: str, **role_args) -> dict:
+    return {"target_id": tid, "roles": _standard_roles(tid, **role_args)}
+
+
 class TestFailureStageTracking(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -1373,9 +1394,15 @@ class TestFailureStageTracking(unittest.TestCase):
                 self.assertIn(row["failure_stage"], PREP.FAILURE_STAGES)
                 self.assertTrue(row["rejection_reason"])
 
+    def _prepare_arm(self, src_path, archive_path, name, native_prep):
+        return PREP.prepare_cohort(
+            src_path, archive_path, self.root / f"data_{name}", self.fd,
+            self.root / f"{name}_manifest.json", native_prep=native_prep,
+        )
+
     def test_native_arm_distinguishes_stages_without_free_text_substage_claims(self):
         specs = [
-            {"target_id": "1AAA_OK1", "roles": _standard_roles("1AAA_OK1")},
+            _indexed_spec("1AAA_OK1"),
             {
                 "target_id": "2BBB_SHA",
                 "roles": {
@@ -1389,13 +1416,8 @@ class TestFailureStageTracking(unittest.TestCase):
                     k: v for k, v in _standard_roles("3CCC_ROL").items() if k != "start"
                 },
             },
-            {"target_id": "4DDD_SDF", "roles": _standard_roles("4DDD_SDF")},
-            {"target_id": "5EEE_IDN", "roles": _standard_roles("5EEE_IDN")},
-            {"target_id": "6FFF_HET", "roles": _standard_roles("6FFF_HET")},
-            {"target_id": "7GGG_LIG", "roles": _standard_roles("7GGG_LIG")},
-            {"target_id": "8HHH_OPQ", "roles": _standard_roles("8HHH_OPQ")},
-            {"target_id": "9III_MAP", "roles": _standard_roles("9III_MAP")},
-            {"target_id": "1JJJ_VAL", "roles": _standard_roles("1JJJ_VAL")},
+            *map(_indexed_spec, ("4DDD_SDF", "5EEE_IDN", "6FFF_HET", "7GGG_LIG", "8HHH_OPQ",
+                                 "9III_MAP", "1JJJ_VAL")),
         ]
         missing = [
             {"target_id": "2KKK_MIS", "missing_roles": ["receptor", "start"]},
@@ -1454,10 +1476,7 @@ class TestFailureStageTracking(unittest.TestCase):
                 mock.patch.object(PREP, "_parse_single_sdf", parse_sdf), \
                 mock.patch.object(PREP, "_match_start_to_ref_heavy", match_heavy), \
                 mock.patch.object(PREP.subprocess, "run", fake_subprocess):
-            manifest = PREP.prepare_cohort(
-                src_path, archive_path, self.root / "data_native", self.fd,
-                self.root / "native_manifest.json", native_prep=True,
-            )
+            manifest = self._prepare_arm(src_path, archive_path, "native", native_prep=True)
 
         self._assert_partition(manifest)
         self.assertNotIn("4DDD_SDF", native_cli_targets)
@@ -1503,18 +1522,17 @@ class TestFailureStageTracking(unittest.TestCase):
 
     def test_meeko_arm_separates_ligand_and_receptor_stages_and_prevents_masking(self):
         specs = [
-            {"target_id": "1AAA_MOK", "roles": _standard_roles("1AAA_MOK"), "exact_pdb_overlap": True},
+            {**_indexed_spec("1AAA_MOK"), "exact_pdb_overlap": True},
             {"target_id": "2BBB_EXT", "roles": {
                 **_standard_roles("2BBB_EXT"),
                 "receptor": ("../2BBB_EXT_protein.pdb", SYNTHETIC_RECEPTOR_PDB.encode("ascii"), None),
             }},
-            {"target_id": "3CCC_PRS", "roles": _standard_roles("3CCC_PRS")},
-            {"target_id": "4DDD_IDN", "roles": _standard_roles("4DDD_IDN")},
+            _indexed_spec("3CCC_PRS"),
+            _indexed_spec("4DDD_IDN"),
             # Empty receptor PDB would fail receptor prep if reached, but ligand prep fails first.
-            {"target_id": "5EEE_MLG", "roles": _standard_roles("5EEE_MLG", rec_bytes=b"REMARK empty\n")},
-            {"target_id": "6FFF_BIJ", "roles": _standard_roles("6FFF_BIJ", rec_bytes=b"REMARK empty\n")},
-            {"target_id": "7GGG_MRC", "roles": _standard_roles("7GGG_MRC", rec_bytes=b"REMARK empty\n")},
-            {"target_id": "8HHH_OUT", "roles": _standard_roles("8HHH_OUT")},
+            *(_indexed_spec(tid, rec_bytes=b"REMARK empty\n")
+              for tid in ("5EEE_MLG", "6FFF_BIJ", "7GGG_MRC")),
+            _indexed_spec("8HHH_OUT"),
         ]
         missing = [{"target_id": "9III_MIS", "missing_roles": ["reference"]}]
         src_path, archive_path = _build_archive_and_manifest(self.root, specs, missing)
@@ -1579,10 +1597,7 @@ class TestFailureStageTracking(unittest.TestCase):
                 mock.patch.object(PREP, "_match_start_to_ref_heavy", match_heavy), \
                 mock.patch.object(PREP, "_prepare_meeko_receptor", tracked_meeko_receptor), \
                 mock.patch.object(PREP.subprocess, "run", fake_fd_cli):
-            manifest = PREP.prepare_cohort(
-                src_path, archive_path, self.root / "data_meeko", self.fd,
-                self.root / "meeko_manifest.json", native_prep=False,
-            )
+            manifest = self._prepare_arm(src_path, archive_path, "meeko", native_prep=False)
 
         self._assert_partition(manifest)
         self.assertEqual(manifest["prep_arm"], "meeko_canonical")
@@ -1695,10 +1710,7 @@ class TestFailureStageTracking(unittest.TestCase):
         )
 
     def test_native_unknown_stage_fallback_and_missing_input_group_preservation(self):
-        specs = [
-            {"target_id": "1AAA_UNK", "roles": _standard_roles("1AAA_UNK")},
-            {"target_id": "2BBB_BAD", "roles": _standard_roles("2BBB_BAD")},
-        ]
+        specs = [_indexed_spec("1AAA_UNK"), _indexed_spec("2BBB_BAD")]
         missing = [
             {"target_id": "3CCC_MS1", "missing_roles": ["start"]},
             {"target_id": "4DDD_MS2", "missing_roles": ["receptor"]},
@@ -1715,10 +1727,7 @@ class TestFailureStageTracking(unittest.TestCase):
         with mock.patch.object(PREP.pi, "load_backend", lambda: None), \
                 mock.patch.object(PREP, "version", lambda _p: "0"), \
                 mock.patch.object(PREP, "_prepare_one_native", unstaged_native):
-            manifest = PREP.prepare_cohort(
-                src_path, archive_path, self.root / "data_unk", self.fd,
-                self.root / "unk_manifest.json", native_prep=True,
-            )
+            manifest = self._prepare_arm(src_path, archive_path, "unk", native_prep=True)
 
         self._assert_partition(manifest)
         by_id = {r["target_id"]: r for r in manifest["targets"]}
@@ -1808,13 +1817,9 @@ class GolPegControlsTest(unittest.TestCase):
 
 class NewReceiptTests(unittest.TestCase):
     def test_peg_rejects_swapped_polar_outputs_and_stale_token(self):
-        import copy
         PREP.SOLVENT_CCD["PEG"] = PREP.PEG_CCD
         try:
-            group = solvent_group("PEG", seq=501, base=60)
-            rec = {"options": "retain-peg=peg-ccd-v1 peg-hydrogens=observed-complete-v1",
-                   "retained_peg_policy": PREP.PEG_POLICY, "retained_peg_group_count": 1,
-                   "retained_peg_groups": [group]}
+            rec = observed_peg_rec(solvent_group("PEG", seq=501, base=60))
             bad = copy.deepcopy(rec)
             hs = [h for h in bad["retained_peg_groups"][0]["source_hydrogens"] if h["output_identity"] == "retained"]
             hs[0]["output_serial"], hs[1]["output_serial"] = hs[1]["output_serial"], hs[0]["output_serial"]
@@ -1827,10 +1832,7 @@ class NewReceiptTests(unittest.TestCase):
         finally:
             del PREP.SOLVENT_CCD["PEG"]
     def receipt(self, rec, **flags):
-        with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "complex-preparation.json").write_text(json.dumps(
-                {"receptor": rec, "ligand": {"options": ""}}))
-            return PREP._native_receipt(Path(tmp), PREP.resolve_native_policy(True, **flags))
+        return receipt_for({"receptor": rec, "ligand": {"options": ""}}, **flags)
 
     def test_requested_receipts_are_required_and_zero_is_valid(self):
         for flag, prefix, version in (("model_gol_oh", "modeled_gol_oh", "gol-missing-oh-modeled-v1"),
@@ -1838,8 +1840,7 @@ class NewReceiptTests(unittest.TestCase):
             policy = PREP.resolve_native_policy(True, **{flag: True})
             rec = {"options": ""}
             if flag == "model_gol_oh":
-                rec.update(retained_solvent_policy=PREP.SOLVENT_POLICY, retained_solvent_group_count=0,
-                           retained_solvent_groups=[])
+                rec.update(zero_solvent_fields())
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "complex-preparation.json"
                 def write():
@@ -1854,13 +1855,7 @@ class NewReceiptTests(unittest.TestCase):
                 self.assertEqual(PREP._native_receipt(Path(tmp), policy)[prefix + "_policy"], version)
 
     def test_partial_gol_requires_exact_matching_modeled_row(self):
-        import copy
-        group = solvent_group("GOL")
-        group["source_hydrogens"] = [h for h in group["source_hydrogens"] if h["atom_name"] != "HO2"]
-        h = dict(model=None, chain="A", residue_name="GOL", residue_seq=401, insertion_code=None,
-                 atom_name="HO2", parent_atom_name="O2", parent_source_serial=103, parent_source_line=203,
-                 source_serial=None, hydrogen_source="modeled", output_serial=17, parent_output_serial=13,
-                 position_angstrom=[1.0, 2.0, 3.0], policy=PREP.GOL_OH_POLICY)
+        group, h = partial_gol_ho2()
         rec = solvent_report([group])["receptor"]
         rec["options"] += " solvent-hydrogens=observed-with-modeled-gol-oh-v1"
         rec.update(modeled_gol_oh_policy=PREP.GOL_OH_POLICY, modeled_gol_oh_count=1,
@@ -1908,13 +1903,10 @@ class NewReceiptTests(unittest.TestCase):
             self.receipt(bad, model_gol_oh=True)
 
     def test_peg_observed_and_modeled_and_overlap(self):
-        import copy
         original = PREP.SOLVENT_CCD.get("PEG")
         PREP.SOLVENT_CCD["PEG"] = PREP.PEG_CCD
         try:
-            group = solvent_group("PEG", seq=501, base=60)
-            rec = {"options": "retain-peg=peg-ccd-v1 peg-hydrogens=observed-complete-v1", "retained_peg_policy": PREP.PEG_POLICY,
-                   "retained_peg_group_count": 1, "retained_peg_groups": [group]}
+            rec = observed_peg_rec(solvent_group("PEG", seq=501, base=60))
             self.receipt(rec, retain_peg=True)
             modeled = copy.deepcopy(rec)
             modeled["retained_peg_groups"][0].update(hydrogen_source="modeled-heavy-only", source_hydrogens=[])
@@ -1990,11 +1982,7 @@ class ComposedReceiptForgeryTests(unittest.TestCase):
 
     def _check(self, rec, lig=None, **policy_flags):
         ligand = {"options": ""} if lig is None else lig
-        with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "complex-preparation.json").write_text(
-                json.dumps({"receptor": rec, "ligand": ligand}), encoding="utf-8"
-            )
-            return PREP._native_receipt(Path(tmp), PREP.resolve_native_policy(True, **policy_flags))
+        return receipt_for({"receptor": rec, "ligand": ligand}, **policy_flags)
 
     @staticmethod
     def _peg_zero_rec(options="native pdb gasteiger12-v1 chains=all his=hie termini=neutral-n scoring=vina"):
@@ -2080,15 +2068,7 @@ class ComposedReceiptForgeryTests(unittest.TestCase):
                     self._check(rec, retain_peg=True)
 
         # Unrequested PEG tokens under --model-gol-oh alone, and modeled-GOL token without --model-gol-oh.
-        gol_zero = {
-            "options": "native pdb",
-            "retained_solvent_policy": PREP.SOLVENT_POLICY,
-            "retained_solvent_group_count": 0,
-            "retained_solvent_groups": [],
-            "modeled_gol_oh_policy": PREP.GOL_OH_POLICY,
-            "modeled_gol_oh_count": 0,
-            "modeled_gol_oh_hydrogens": [],
-        }
+        gol_zero = zero_gol_oh_rec("native pdb")
         for forged in ("retain-peg=peg-ccd-v1", "peg-hydrogens=observed-complete-v1"):
             with self.subTest(gol_only=forged):
                 with self.assertRaisesRegex(ValueError, "options contradict selection provenance"):
@@ -2255,15 +2235,7 @@ class ComposedReceiptForgeryTests(unittest.TestCase):
                     self._check({**base_peg, **extra}, retain_peg=True)
 
         # Under --model-gol-oh alone, any retained_peg complete/empty/orphan field is rejected.
-        gol_zero = {
-            "options": "native pdb",
-            "retained_solvent_policy": PREP.SOLVENT_POLICY,
-            "retained_solvent_group_count": 0,
-            "retained_solvent_groups": [],
-            "modeled_gol_oh_policy": PREP.GOL_OH_POLICY,
-            "modeled_gol_oh_count": 0,
-            "modeled_gol_oh_hydrogens": [],
-        }
+        gol_zero = zero_gol_oh_rec("native pdb")
         for extra in (
             self._peg_one_rec(),
             {"retained_peg_policy": PREP.PEG_POLICY, "retained_peg_group_count": 0, "retained_peg_groups": []},
@@ -2277,12 +2249,7 @@ class ComposedReceiptForgeryTests(unittest.TestCase):
                     self._check(payload, model_gol_oh=True)
 
         # Under --retain-edo-gol + --retain-peg (without --model-gol-oh), modeled_gol_oh_* is rejected.
-        solv_peg_zero = {
-            **base_peg,
-            "retained_solvent_policy": PREP.SOLVENT_POLICY,
-            "retained_solvent_group_count": 0,
-            "retained_solvent_groups": [],
-        }
+        solv_peg_zero = {**base_peg, **zero_solvent_fields()}
         self._check(solv_peg_zero, retain_edo_gol=True, retain_peg=True)
         for extra in (
             {"modeled_gol_oh_policy": PREP.GOL_OH_POLICY, "modeled_gol_oh_count": 0, "modeled_gol_oh_hydrogens": []},
@@ -2317,16 +2284,7 @@ class ComposedReceiptForgeryTests(unittest.TestCase):
             )
 
     def test_modeled_gol_child_requires_explicit_identity_keys_while_allowing_null(self):
-        import copy
-        group = solvent_group("GOL")
-        group["source_hydrogens"] = [x for x in group["source_hydrogens"] if x["atom_name"] != "HO2"]
-        child = {
-            "model": None, "chain": "A", "residue_name": "GOL", "residue_seq": 401,
-            "insertion_code": None, "atom_name": "HO2", "parent_atom_name": "O2",
-            "parent_source_serial": 103, "parent_source_line": 203, "source_serial": None,
-            "hydrogen_source": "modeled", "output_serial": 17, "parent_output_serial": 13,
-            "position_angstrom": [1.0, 2.0, 3.0], "policy": PREP.GOL_OH_POLICY,
-        }
+        group, child = partial_gol_ho2()
         rec = {
             "options": "native pdb retain-solvent=edo-gol-ccd-v1 solvent-hydrogens=observed-with-modeled-gol-oh-v1",
             "retained_solvent_policy": PREP.SOLVENT_POLICY,
@@ -2530,10 +2488,7 @@ class FixedIonReceiptForwardingTests(unittest.TestCase):
                 {"observed_v2000_carbon_stereo": True},
             ),
             "solvent": (
-                {"receptor": {
-                    "options": "pdb x", "retained_solvent_policy": PREP.SOLVENT_POLICY,
-                    "retained_solvent_group_count": 0, "retained_solvent_groups": [],
-                }, "ligand": {"options": "y"}},
+                {"receptor": {"options": "pdb x", **zero_solvent_fields()}, "ligand": {"options": "y"}},
                 {"retain_edo_gol": True},
             ),
             "sulfate": (sulfate, {"retain_sulfate": True}),
@@ -2544,12 +2499,7 @@ class FixedIonReceiptForwardingTests(unittest.TestCase):
             ),
             "peg": ({"receptor": peg, "ligand": {"options": "y"}}, {"retain_peg": True}),
             "gol_oh": (
-                {"receptor": {
-                    "options": "pdb x", "retained_solvent_policy": PREP.SOLVENT_POLICY,
-                    "retained_solvent_group_count": 0, "retained_solvent_groups": [],
-                    "modeled_gol_oh_policy": PREP.GOL_OH_POLICY, "modeled_gol_oh_count": 0,
-                    "modeled_gol_oh_hydrogens": [],
-                }, "ligand": {"options": "y"}},
+                {"receptor": zero_gol_oh_rec("pdb x"), "ligand": {"options": "y"}},
                 {"model_gol_oh": True},
             ),
             "phosphorus": (
@@ -2720,6 +2670,7 @@ class NativeReportBindingTests(unittest.TestCase):
 
     setUp = TestNativePolicy.setUp
     _report_run = TestNativePolicy._report_run
+    _reporting = TestNativePolicy._reporting
     SCHEMA = "ferrumdock-native-complex-preparation-v1"
     ROW = {"target_id": "1ABC_LIG", "files": {
         role: {"sha256": _sha(role)} for role in ("receptor", "reference", "start")
@@ -2745,9 +2696,7 @@ class NativeReportBindingTests(unittest.TestCase):
 
     def _prepare(self, report, flags, row=None, raw=None):
         shutil.rmtree(self.targets / "1ABC_LIG", ignore_errors=True)
-        with Harness(self) as h, mock.patch.object(
-            PREP.subprocess, "run", self._report_run(report, raw)
-        ):
+        with self._reporting(report, raw) as h:
             return PREP._prepare_one_native(
                 row or self.ROW, raw_paths(self.root), self.targets, self.fd, None,
                 PREP.resolve_native_policy(True, **flags),
@@ -2860,9 +2809,7 @@ class NativeReportBindingTests(unittest.TestCase):
             report["receptor"]["source_sha256"] = files["receptor"]["sha256"]
             report["ligand"]["source_sha256"] = files[role]["sha256"]
             data = self.root / label.replace(" ", "-")
-            with self.subTest(label=label), Harness(self), mock.patch.object(
-                PREP.subprocess, "run", self._report_run(report, raw)
-            ):
+            with self.subTest(label=label), self._reporting(report, raw):
                 row = PREP.prepare_cohort(
                     src, archive, data, self.fd, data.with_suffix(".json"),
                     native_prep=True, **flags,

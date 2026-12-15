@@ -124,22 +124,57 @@ fn constants() -> RestraintConstants {
     }
 }
 
+/// Non-bonded atom with van der Waals and electrostatics switched off.
+fn inert_atom() -> NonbondedAtom {
+    NonbondedAtom {
+        rmin_half: 1.9,
+        epsilon: 0.0,
+        charge: 0.0,
+    }
+}
+
+fn unit_policy() -> NonbondedPolicy {
+    NonbondedPolicy {
+        vdw_14_scale: 1.0,
+        electrostatic_14_scale: 1.0,
+        dielectric: 1.0,
+    }
+}
+
+fn bond_terms(bonds: &[(usize, usize)], r0: f64, k: f64) -> Vec<BondTerm> {
+    bonds
+        .iter()
+        .map(|&(a, b)| BondTerm { a, b, r0, k })
+        .collect()
+}
+
+fn angle_terms(angles: &[(usize, usize, usize)], theta0: f64, k: f64) -> Vec<AngleTerm> {
+    angles
+        .iter()
+        .map(|&(a, b, c)| AngleTerm { a, b, c, theta0, k })
+        .collect()
+}
+
+fn torsion_term([a, b, c, d]: [usize; 4], periodicity: u32, phase: f64, v: f64) -> TorsionTerm {
+    TorsionTerm {
+        a,
+        b,
+        c,
+        d,
+        periodicity,
+        phase,
+        v,
+    }
+}
+
+fn planarity_term([center, a, b, c]: [usize; 4], k: f64) -> PlanarityTerm {
+    PlanarityTerm { center, a, b, c, k }
+}
+
 fn planar() -> Vec<PlanarityTerm> {
     vec![
-        PlanarityTerm {
-            center: 7,
-            a: 5,
-            b: 8,
-            c: 11,
-            k: 5.0,
-        },
-        PlanarityTerm {
-            center: 2,
-            a: 1,
-            b: 3,
-            c: 6,
-            k: 2.0,
-        },
+        planarity_term([7, 5, 8, 11], 5.0),
+        planarity_term([2, 1, 3, 6], 2.0),
     ]
 }
 
@@ -431,27 +466,7 @@ fn sampling_keeps_the_input_and_is_deterministic() {
 fn retention_is_independent_of_arrival_order() {
     let (kin, topo, m) = (kinematics(), topology(), model());
     let cfg = config();
-    let mut candidates = Vec::new();
-    for index in 0..cfg.max_attempts {
-        let torsions = if index == 0 {
-            vec![0.0; 3]
-        } else {
-            candidate_torsions(cfg.seed, index, 3).unwrap()
-        };
-        let pose = Pose {
-            translation: Vec3::ZERO,
-            orientation: UnitQuaternion::IDENTITY,
-            torsions: torsions.clone(),
-        };
-        let mut coordinates = vec![Vec3::ZERO; 12];
-        kin.apply_pose(&pose, &mut coordinates).unwrap();
-        candidates.push(Candidate {
-            index,
-            torsions,
-            coordinates,
-            energy: None,
-        });
-    }
+    let candidates = candidates_with(&kin, &cfg);
     let reference = retain_diverse(candidates.clone(), &topo, Some(&m), &cfg).unwrap();
     assert_eq!(
         reference,
@@ -822,56 +837,15 @@ fn single_terms_match_finite_differences_with_nontrivial_parameters() {
         v(1.5, 2.0, 0.9),
         v(-1.1, -0.4, 0.5),
     ];
-    let carbon = NonbondedAtom {
-        rmin_half: 1.9,
-        epsilon: 0.0,
-        charge: 0.0,
-    };
-    let bonds = topo
-        .bonds()
-        .iter()
-        .map(|&(a, b)| BondTerm {
-            a,
-            b,
-            r0: 1.4,
-            k: 100.0,
-        })
-        .collect();
-    let angles = topo
-        .angles()
-        .into_iter()
-        .map(|(a, b, c)| AngleTerm {
-            a,
-            b,
-            c,
-            theta0: 2.0,
-            k: 30.0,
-        })
-        .collect();
-    let torsions = vec![TorsionTerm {
-        a: 0,
-        b: 1,
-        c: 2,
-        d: 3,
-        periodicity: 3,
-        phase: 0.7,
-        v: 2.2,
-    }];
-    let planarity = vec![PlanarityTerm {
-        center: 1,
-        a: 0,
-        b: 2,
-        c: 4,
-        k: 4.0,
-    }];
+    let carbon = inert_atom();
+    let bonds = bond_terms(topo.bonds(), 1.4, 100.0);
+    let angles = angle_terms(&topo.angles(), 2.0, 30.0);
+    let torsions = vec![torsion_term([0, 1, 2, 3], 3, 0.7, 2.2)];
+    let planarity = vec![planarity_term([1, 0, 2, 4], 4.0)];
     let m = GeometryModel::new(
         topo,
         vec![carbon; 5],
-        NonbondedPolicy {
-            vdw_14_scale: 1.0,
-            electrostatic_14_scale: 1.0,
-            dielectric: 1.0,
-        },
+        unit_policy(),
         bonds,
         angles,
         torsions,
@@ -896,44 +870,15 @@ fn single_terms_match_finite_differences_with_nontrivial_parameters() {
         fd_check(gradient, &energy, &point, name);
     }
     // Known value: a restraint at its minimum has zero torsion energy.
-    let t = TorsionTerm {
-        a: 0,
-        b: 1,
-        c: 2,
-        d: 3,
-        periodicity: 1,
-        phase: 0.0,
-        v: 2.0,
-    };
+    let t = torsion_term([0, 1, 2, 3], 1, 0.0, 2.0);
     let phi = dihedral(pts[0], pts[1], pts[2], pts[3]).unwrap();
     let expected = 0.5 * t.v * (1.0 + (phi - 0.0).cos());
     let single = GeometryModel::new(
         MolecularTopology::new(4, &[(0, 1), (1, 2), (2, 3)]).unwrap(),
         vec![carbon; 4],
-        NonbondedPolicy {
-            vdw_14_scale: 1.0,
-            electrostatic_14_scale: 1.0,
-            dielectric: 1.0,
-        },
-        [(0, 1), (1, 2), (2, 3)]
-            .iter()
-            .map(|&(a, b)| BondTerm {
-                a,
-                b,
-                r0: 1.0,
-                k: 1.0,
-            })
-            .collect(),
-        [(0, 1, 2), (1, 2, 3)]
-            .iter()
-            .map(|&(a, b, c)| AngleTerm {
-                a,
-                b,
-                c,
-                theta0: 2.0,
-                k: 1.0,
-            })
-            .collect(),
+        unit_policy(),
+        bond_terms(&[(0, 1), (1, 2), (2, 3)], 1.0, 1.0),
+        angle_terms(&[(0, 1, 2), (1, 2, 3)], 2.0, 1.0),
         vec![t],
         vec![],
     )
@@ -958,27 +903,8 @@ fn nonbonded_terms_have_closed_forms() {
     };
     let build = |n: usize, bonds: &[(usize, usize)]| {
         let topo = MolecularTopology::new(n, bonds).unwrap();
-        let b = topo
-            .bonds()
-            .iter()
-            .map(|&(a, b)| BondTerm {
-                a,
-                b,
-                r0: 1.5,
-                k: 1.0,
-            })
-            .collect();
-        let a = topo
-            .angles()
-            .into_iter()
-            .map(|(a, b, c)| AngleTerm {
-                a,
-                b,
-                c,
-                theta0: 2.0,
-                k: 1.0,
-            })
-            .collect();
+        let b = bond_terms(topo.bonds(), 1.5, 1.0);
+        let a = angle_terms(&topo.angles(), 2.0, 1.0);
         GeometryModel::new(topo, vec![carbon; n], policy, b, a, vec![], vec![]).unwrap()
     };
     let r = 3.1;
@@ -1054,13 +980,7 @@ fn minimization_relaxes_without_drifting_and_reports_truncation() {
         policy(),
         constants(),
         &chains(),
-        &[PlanarityTerm {
-            center: 7,
-            a: 5,
-            b: 8,
-            c: 11,
-            k: 5.0,
-        }],
+        &[planarity_term([7, 5, 8, 11], 5.0)],
     )
     .unwrap();
     let start = unflat(&displaced(&reference(), 3, 0.08));
@@ -1264,43 +1184,9 @@ fn missing_parameters_and_invalid_terms_fail_closed() {
             p,
         )
     };
-    assert!(with(
-        vec![TorsionTerm {
-            a: 0,
-            b: 1,
-            c: 2,
-            d: 0,
-            periodicity: 1,
-            phase: 0.0,
-            v: 1.0
-        }],
-        vec![]
-    )
-    .is_err());
-    assert!(with(
-        vec![TorsionTerm {
-            a: 0,
-            b: 1,
-            c: 2,
-            d: 9,
-            periodicity: 1,
-            phase: 0.0,
-            v: 1.0
-        }],
-        vec![]
-    )
-    .is_err());
-    assert!(with(
-        vec![],
-        vec![PlanarityTerm {
-            center: 0,
-            a: 1,
-            b: 1,
-            c: 2,
-            k: 1.0
-        }]
-    )
-    .is_err());
+    assert!(with(vec![torsion_term([0, 1, 2, 0], 1, 0.0, 1.0)], vec![]).is_err());
+    assert!(with(vec![torsion_term([0, 1, 2, 9], 1, 0.0, 1.0)], vec![]).is_err());
+    assert!(with(vec![], vec![planarity_term([0, 1, 1, 2], 1.0)]).is_err());
     // A reference geometry of the wrong size or with a non-finite entry.
     let t = topology();
     let r = reference();
@@ -1370,57 +1256,21 @@ fn singular_and_nonfinite_geometries_are_errors_not_clamps() {
     ));
     // A degenerate dihedral axis and a degenerate plane, in isolation.
     let topo = MolecularTopology::new(4, &[(0, 1), (1, 2), (2, 3)]).unwrap();
-    let atom = NonbondedAtom {
-        rmin_half: 1.9,
-        epsilon: 0.0,
-        charge: 0.0,
-    };
-    let pol = NonbondedPolicy {
-        vdw_14_scale: 1.0,
-        electrostatic_14_scale: 1.0,
-        dielectric: 1.0,
-    };
+    let atom = inert_atom();
+    let pol = unit_policy();
     let mk = |torsions: Vec<TorsionTerm>, planarity: Vec<PlanarityTerm>| {
         GeometryModel::new(
             topo.clone(),
             vec![atom; 4],
             pol,
-            [(0, 1), (1, 2), (2, 3)]
-                .iter()
-                .map(|&(a, b)| BondTerm {
-                    a,
-                    b,
-                    r0: 1.0,
-                    k: 1.0,
-                })
-                .collect(),
-            [(0, 1, 2), (1, 2, 3)]
-                .iter()
-                .map(|&(a, b, c)| AngleTerm {
-                    a,
-                    b,
-                    c,
-                    theta0: 2.0,
-                    k: 1.0,
-                })
-                .collect(),
+            bond_terms(&[(0, 1), (1, 2), (2, 3)], 1.0, 1.0),
+            angle_terms(&[(0, 1, 2), (1, 2, 3)], 2.0, 1.0),
             torsions,
             planarity,
         )
         .unwrap()
     };
-    let torsion = mk(
-        vec![TorsionTerm {
-            a: 0,
-            b: 1,
-            c: 2,
-            d: 3,
-            periodicity: 2,
-            phase: 0.0,
-            v: 1.0,
-        }],
-        vec![],
-    );
+    let torsion = mk(vec![torsion_term([0, 1, 2, 3], 2, 0.0, 1.0)], vec![]);
     // Atoms 0, 1, 2 on one line: the dihedral axis is degenerate.
     let on_line = [
         v(0.0, 0.0, 0.0),
@@ -1429,16 +1279,7 @@ fn singular_and_nonfinite_geometries_are_errors_not_clamps() {
         v(2.5, 1.0, 0.0),
     ];
     assert!(torsion.evaluate_terms(&flat(&on_line), None).is_err());
-    let plane = mk(
-        vec![],
-        vec![PlanarityTerm {
-            center: 3,
-            a: 0,
-            b: 1,
-            c: 2,
-            k: 1.0,
-        }],
-    );
+    let plane = mk(vec![], vec![planarity_term([3, 0, 1, 2], 1.0)]);
     assert!(
         plane.evaluate_terms(&flat(&on_line), None).is_err(),
         "three collinear plane atoms"
@@ -1448,7 +1289,10 @@ fn singular_and_nonfinite_geometries_are_errors_not_clamps() {
 // ------------------------------------------------- review regressions (WS29-B)
 
 fn candidates_for(cfg: &ConformerConfig) -> Vec<Candidate> {
-    let kin = kinematics();
+    candidates_with(&kinematics(), cfg)
+}
+
+fn candidates_with(kin: &MolecularKinematics, cfg: &ConformerConfig) -> Vec<Candidate> {
     (0..cfg.max_attempts)
         .map(|index| {
             let torsions = if index == 0 {
@@ -1594,11 +1438,7 @@ fn incoming_energies_are_never_trusted() {
     let recomputed = retain_diverse(forged, &topo, Some(&m), &cfg).unwrap();
     assert_eq!(recomputed, modeled);
     for c in &recomputed.conformers {
-        let flat: Vec<f64> = c.coordinates.iter().flat_map(|p| [p.x, p.y, p.z]).collect();
-        assert_eq!(
-            c.energy,
-            Some(m.evaluate_terms(&flat, None).unwrap().total())
-        );
+        assert_eq!(c.energy, Some(flat_energy(&m, c)));
     }
 }
 
@@ -1762,87 +1602,22 @@ fn torsion_and_planarity_delegate_to_shared_bonded_analytics() {
         bonded::dihedral(v(1e200, 0.0, 0.0), pts[1], pts[2], v(0.0, 1e200, 1e200))
     );
 
-    let carbon = NonbondedAtom {
-        rmin_half: 1.9,
-        epsilon: 0.0,
-        charge: 0.0,
-    };
-    let bonds = topo
-        .bonds()
-        .iter()
-        .map(|&(a, b)| BondTerm {
-            a,
-            b,
-            r0: 1.4,
-            k: 90.0,
-        })
-        .collect();
-    let angles = topo
-        .angles()
-        .into_iter()
-        .map(|(a, b, c)| AngleTerm {
-            a,
-            b,
-            c,
-            theta0: 2.0,
-            k: 25.0,
-        })
-        .collect();
+    let carbon = inert_atom();
+    let bonds = bond_terms(topo.bonds(), 1.4, 90.0);
+    let angles = angle_terms(&topo.angles(), 2.0, 25.0);
     // Includes signed Fourier amplitude (v < 0), zero barrier (v == 0),
     // multi-periodicity, and a large finite phase across the +/-pi seam.
     let torsions = vec![
-        TorsionTerm {
-            a: 0,
-            b: 1,
-            c: 2,
-            d: 3,
-            periodicity: 1,
-            phase: 0.6,
-            v: -1.4,
-        },
-        TorsionTerm {
-            a: 0,
-            b: 1,
-            c: 2,
-            d: 3,
-            periodicity: 2,
-            phase: 0.0,
-            v: 0.0,
-        },
-        TorsionTerm {
-            a: 0,
-            b: 1,
-            c: 2,
-            d: 3,
-            periodicity: 6,
-            phase: 1e16,
-            v: 1.7,
-        },
-        TorsionTerm {
-            a: 4,
-            b: 1,
-            c: 2,
-            d: 3,
-            periodicity: 3,
-            phase: -0.45,
-            v: 2.3,
-        },
+        torsion_term([0, 1, 2, 3], 1, 0.6, -1.4),
+        torsion_term([0, 1, 2, 3], 2, 0.0, 0.0),
+        torsion_term([0, 1, 2, 3], 6, 1e16, 1.7),
+        torsion_term([4, 1, 2, 3], 3, -0.45, 2.3),
     ];
-    let planarity = vec![PlanarityTerm {
-        center: 1,
-        a: 0,
-        b: 2,
-        c: 4,
-        k: 4.5,
-    }];
+    let planarity = vec![planarity_term([1, 0, 2, 4], 4.5)];
     let m = GeometryModel::new(
         topo,
         vec![carbon; 5],
-        NonbondedPolicy {
-            vdw_14_scale: 1.0,
-            electrostatic_14_scale: 1.0,
-            dielectric: 1.0,
-        },
+        unit_policy(),
         bonds,
         angles,
         torsions.clone(),
@@ -2071,25 +1846,12 @@ fn fixed_atom_bfgs_rejects_invalid_input_and_reports_failed_callbacks() {
 fn fixed_atom_bfgs_recovers_from_a_singular_armijo_trial() {
     // Bond r0 = 1, k = 2; atom 0 fixed at x = 0, atom 1 free at x = 2. The
     // first unit step lands on atom 0 (singular); the half step is the minimum.
-    let carbon = NonbondedAtom {
-        rmin_half: 1.9,
-        epsilon: 0.0,
-        charge: 0.0,
-    };
+    let carbon = inert_atom();
     let m = GeometryModel::new(
         MolecularTopology::new(2, &[(0, 1)]).unwrap(),
         vec![carbon; 2],
-        NonbondedPolicy {
-            vdw_14_scale: 1.0,
-            electrostatic_14_scale: 1.0,
-            dielectric: 1.0,
-        },
-        vec![BondTerm {
-            a: 0,
-            b: 1,
-            r0: 1.0,
-            k: 2.0,
-        }],
+        unit_policy(),
+        bond_terms(&[(0, 1)], 1.0, 2.0),
         vec![],
         vec![],
         vec![],

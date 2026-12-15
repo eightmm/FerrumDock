@@ -18,6 +18,80 @@ fn one(s: &str, seed: u64) -> Vec<Vec3> {
     result.conformers[0].coordinates.clone()
 }
 
+fn embed_default(graph: &Graph) -> Ensemble {
+    embed(graph, EmbedOptions::default()).unwrap()
+}
+
+fn vina_ensemble(graph: &Graph) -> PreparedEnsemble {
+    embed_and_prepare(
+        graph,
+        EmbedOptions::default(),
+        fd_chem::native_ligand::NativeProfile::Vina,
+    )
+    .unwrap()
+}
+
+/// Two distinct pentane members, shared by the replay and contract cases.
+fn pentane_pair_options() -> EmbedOptions {
+    EmbedOptions {
+        seed: 1234,
+        requested: 2,
+        max_attempts: 12,
+        rmsd_cutoff: 0.15,
+        ..Default::default()
+    }
+}
+
+/// Four members requested within three attempts.
+fn duplicate_limited_options() -> EmbedOptions {
+    EmbedOptions {
+        requested: 4,
+        max_attempts: 3,
+        ..Default::default()
+    }
+}
+
+fn no_attempt_options() -> EmbedOptions {
+    EmbedOptions {
+        max_attempts: 0,
+        ..Default::default()
+    }
+}
+
+/// The single attempt that fails geometry checks for cyclooctane.
+fn failing_cyclooctane_options() -> EmbedOptions {
+    EmbedOptions {
+        seed: 2,
+        max_attempts: 1,
+        ..Default::default()
+    }
+}
+
+/// Single-member replay of `member_id` under otherwise unchanged options.
+fn replay_options(options: EmbedOptions, member_id: u64) -> EmbedOptions {
+    EmbedOptions {
+        first_member: member_id,
+        requested: 1,
+        max_attempts: 1,
+        ..options
+    }
+}
+
+/// Mirror through the yz plane, inverting handedness.
+fn mirror(coordinates: &mut [Vec3]) {
+    for p in coordinates {
+        p.x = -p.x;
+    }
+}
+
+fn rounded_to_millangstrom(v: Vec3) -> Vec3 {
+    Vec3::new(
+        (v.x * 1e3).round() * 1e-3,
+        (v.y * 1e3).round() * 1e-3,
+        (v.z * 1e3).round() * 1e-3,
+    )
+}
+
 #[test]
 fn source_order_expanded_hydrogens_and_valence() {
     let g = parse_smiles("CC(C)(Cl)Br").unwrap();
@@ -321,28 +395,13 @@ fn aromatic_planarity_bonds_and_nonbonded_floors() {
 #[test]
 fn deterministic_members_are_independent_of_batch_and_scientifically_distinct() {
     let g = parse_smiles("CCCCC").unwrap();
-    let options = EmbedOptions {
-        seed: 1234,
-        requested: 2,
-        max_attempts: 12,
-        rmsd_cutoff: 0.15,
-        ..Default::default()
-    };
+    let options = pentane_pair_options();
     let result = embed(&g, options).unwrap();
     assert_eq!(result.shortfall, 0);
     assert_eq!(embed(&g, options).unwrap(), result);
     for c in &result.conformers {
         assert!((c.coordinates[0] - c.coordinates[4]).norm() >= 2.0 * 1.70 * 0.83);
-        let replay = embed(
-            &g,
-            EmbedOptions {
-                first_member: c.member_id,
-                max_attempts: 1,
-                requested: 1,
-                ..options
-            },
-        )
-        .unwrap();
+        let replay = embed(&g, replay_options(options, c.member_id)).unwrap();
         assert_eq!(c, &replay.conformers[0]);
         for (a, b) in c.coordinates.iter().zip(&replay.conformers[0].coordinates) {
             assert_eq!(
@@ -381,15 +440,7 @@ fn proper_rotation_alignment_preserves_mirror_difference() {
 #[test]
 fn budgets_report_shortfall_duplicates_and_zero_success() {
     let g = parse_smiles("C").unwrap();
-    let r = embed(
-        &g,
-        EmbedOptions {
-            requested: 4,
-            max_attempts: 3,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let r = embed(&g, duplicate_limited_options()).unwrap();
     assert_eq!(
         (
             r.attempted,
@@ -400,25 +451,12 @@ fn budgets_report_shortfall_duplicates_and_zero_success() {
         (3, 1, 2, 3)
     );
     assert!(matches!(
-        embed(
-            &g,
-            EmbedOptions {
-                max_attempts: 0,
-                ..Default::default()
-            }
-        ),
+        embed(&g, no_attempt_options()),
         Err(Error::NoConformers { attempted: 0, .. })
     ));
     let g = parse_smiles("C1CCCCCCC1").unwrap();
     assert!(matches!(
-        embed(
-            &g,
-            EmbedOptions {
-                seed: 2,
-                max_attempts: 1,
-                ..Default::default()
-            }
-        ),
+        embed(&g, failing_cyclooctane_options()),
         Err(Error::NoConformers {
             attempted: 1,
             rejected: Rejections { geometry: 1, .. }
@@ -448,7 +486,7 @@ fn sdf_wedge_and_ctfile_parity_must_agree() {
         .replace("2 2 2 3", "2 1 2 3")
         .replace("3 1 3 4", "3 1 2 4");
     let g = parse_sdf_2d(wedge.as_bytes()).unwrap();
-    let p = embed(&g, EmbedOptions::default()).unwrap();
+    let p = embed_default(&g);
     assert!(determinant(&p.conformers[0].coordinates, [0, 2, 3, 4]) > 0.0);
     for bad in [
         wedge.replace("CFG=2", "CFG=1"),
@@ -562,7 +600,7 @@ $$$$
     let center = &graph.stereo().tetrahedral_centers[0];
     assert_eq!(center.neighbors, [0, 1, 3, 4]);
     assert_eq!(center.parity, ChiralParity::Cw);
-    let e = embed(&graph, EmbedOptions::default()).unwrap();
+    let e = embed_default(&graph);
     assert!(determinant(&e.conformers[0].coordinates, [0, 1, 3, 4]) < 0.);
     for bad in [
         early_h.replace("0 0 CFG=1", "0 0 CFG=2"),
@@ -640,7 +678,7 @@ $$$$
                 assert_eq!(current.interval(i, j), bounds.interval(i, j));
             }
         }
-        let ensemble = embed(graph, EmbedOptions::default()).unwrap();
+        let ensemble = embed_default(graph);
         let prep = ensemble.conformers[0]
             .prepare(graph, NativeProfile::Ad4)
             .unwrap();
@@ -680,7 +718,7 @@ fn nitrile_and_alkyne_conformers_retain_native_ad4_sites_and_rotors() {
         ("CCCC#CCCC", &[C; 8][..], &alkyne[..], &[[1, 2], [5, 6]][..]),
     ] {
         let graph = parse_smiles(smiles).unwrap();
-        let ensemble = embed(&graph, EmbedOptions::default()).unwrap();
+        let ensemble = embed_default(&graph);
         let prep = ensemble.conformers[0]
             .prepare(&graph, NativeProfile::Ad4)
             .unwrap();
@@ -718,15 +756,13 @@ fn handoff_validates_graph_identity_and_conformer_coordinates() {
     let original = parse_smiles("F[C@H](Cl)Br").unwrap();
     let opposite = parse_smiles("F[C@@H](Cl)Br").unwrap();
     assert_eq!(original.atoms(), opposite.atoms());
-    let mut ensemble = embed(&original, EmbedOptions::default()).unwrap();
+    let mut ensemble = embed_default(&original);
     let conformer = &mut ensemble.conformers[0];
     assert!(matches!(
         conformer.prepare(&opposite, NativeProfile::Vina),
         Err(Error::Input(_))
     ));
-    for atom in &mut conformer.coordinates {
-        atom.x = -atom.x;
-    }
+    mirror(&mut conformer.coordinates);
     assert!(matches!(
         conformer.prepare(&original, NativeProfile::Vina),
         Err(Error::Geometry(_))
@@ -861,7 +897,7 @@ fn embedded_adapter_rejects_foreign_unsupported_and_invalid_inputs() {
 
     let original = parse_smiles("F[C@H](Cl)Br").unwrap();
     let opposite = parse_smiles("F[C@@H](Cl)Br").unwrap();
-    let mut ensemble = embed(&original, EmbedOptions::default()).unwrap();
+    let mut ensemble = embed_default(&original);
     let conformer = &mut ensemble.conformers[0];
     conformer
         .prepared_molecule(&original, NativeProfile::Vina)
@@ -877,17 +913,12 @@ fn embedded_adapter_rejects_foreign_unsupported_and_invalid_inputs() {
         Err(Error::Input(_))
     ));
     let sdf = parse_sdf_2d(ETHANOL.as_bytes()).unwrap();
-    let sdf_conformer = embed(&sdf, EmbedOptions::default())
-        .unwrap()
-        .conformers
-        .remove(0);
+    let sdf_conformer = embed_default(&sdf).conformers.remove(0);
     assert!(matches!(
         sdf_conformer.prepared_molecule(&sdf, NativeProfile::Vina),
         Err(Error::Input(_))
     ));
-    for atom in &mut conformer.coordinates {
-        atom.x = -atom.x;
-    }
+    mirror(&mut conformer.coordinates);
     assert!(matches!(
         conformer.prepared_molecule(&original, NativeProfile::Vina),
         Err(Error::Geometry(_))
@@ -1029,17 +1060,9 @@ fn prepared_ensemble_retains_deterministic_multi_member_receipts_without_quantiz
             assert_eq!(member.refinement_steps, conformer.refinement_steps);
 
             // Single-member replay by logical member_id reproduces the exact receipt.
-            let replay = embed_and_prepare(
-                &pentane,
-                EmbedOptions {
-                    first_member: member.member_id,
-                    requested: 1,
-                    max_attempts: 1,
-                    ..options
-                },
-                profile,
-            )
-            .unwrap();
+            let replay =
+                embed_and_prepare(&pentane, replay_options(options, member.member_id), profile)
+                    .unwrap();
             assert_eq!(replay.members.len(), 1);
             assert_prepared_member_bitwise_eq(member, &replay.members[0]);
 
@@ -1059,29 +1082,24 @@ fn prepared_ensemble_retains_deterministic_multi_member_receipts_without_quantiz
             assert_eq!(sys.bonded_exclusions(), ref_sys.bonded_exclusions());
             assert_eq!(sys.kinematics().joints(), ref_sys.kinematics().joints());
             assert_eq!(sys.xs_types(), ref_sys.xs_types());
-            assert_eq!(
-                sys.atoms()
-                    .iter()
-                    .map(|a| (
-                        a.id,
-                        a.element,
-                        a.formal_charge,
-                        a.isotope,
-                        a.partial_charge_e.to_bits()
-                    ))
-                    .collect::<Vec<_>>(),
-                ref_sys
+            let atom_identities = |member: &PreparedMember| {
+                member
+                    .preparation
+                    .prepared
                     .atoms()
                     .iter()
-                    .map(|a| (
-                        a.id,
-                        a.element,
-                        a.formal_charge,
-                        a.isotope,
-                        a.partial_charge_e.to_bits()
-                    ))
-                    .collect::<Vec<_>>(),
-            );
+                    .map(|a| {
+                        (
+                            a.id,
+                            a.element,
+                            a.formal_charge,
+                            a.isotope,
+                            a.partial_charge_e.to_bits(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(atom_identities(member), atom_identities(ref_member));
 
             // Coordinates retain full FP64 values from embedding without 3-decimal PDBQT rounding.
             let mut has_sub_millangstrom_precision = false;
@@ -1089,11 +1107,7 @@ fn prepared_ensemble_retains_deterministic_multi_member_receipts_without_quantiz
                 if let NativeAtomId::Source(id) = atom.id {
                     let expected = member.coordinates[id.0 - 1];
                     assert_eq!(vec3_bits(atom.position_angstrom), vec3_bits(expected));
-                    let rounded = Vec3::new(
-                        (expected.x * 1e3).round() * 1e-3,
-                        (expected.y * 1e3).round() * 1e-3,
-                        (expected.z * 1e3).round() * 1e-3,
-                    );
+                    let rounded = rounded_to_millangstrom(expected);
                     if vec3_bits(atom.position_angstrom) != vec3_bits(rounded) {
                         has_sub_millangstrom_precision = true;
                     }
@@ -1103,17 +1117,15 @@ fn prepared_ensemble_retains_deterministic_multi_member_receipts_without_quantiz
         }
 
         // Retained prepared members remain geometrically distinct.
+        let carbons = |i: usize| {
+            prepared.members[i].preparation.prepared.atoms()[..5]
+                .iter()
+                .map(|atom| atom.position_angstrom)
+                .collect::<Vec<_>>()
+        };
         for i in 0..prepared.members.len() {
             for j in 0..i {
-                let a: Vec<_> = prepared.members[i].preparation.prepared.atoms()[..5]
-                    .iter()
-                    .map(|atom| atom.position_angstrom)
-                    .collect();
-                let b: Vec<_> = prepared.members[j].preparation.prepared.atoms()[..5]
-                    .iter()
-                    .map(|atom| atom.position_angstrom)
-                    .collect();
-                assert!(aligned_rmsd(&a, &b).unwrap() >= options.rmsd_cutoff);
+                assert!(aligned_rmsd(&carbons(i), &carbons(j)).unwrap() >= options.rmsd_cutoff);
             }
         }
     }
@@ -1187,9 +1199,7 @@ fn prepared_ensemble_separates_member_preparation_failures_without_renumbering()
     // Invert stereochemistry on the middle member: surviving members 0 and 2 keep
     // their exact member_id, member_seed and prepared receipts without renumbering.
     let mut middle_corrupted = clean_ensemble.clone();
-    for p in &mut middle_corrupted.conformers[1].coordinates {
-        p.x = -p.x;
-    }
+    mirror(&mut middle_corrupted.conformers[1].coordinates);
     let partial = middle_corrupted
         .prepare(&chiral, NativeProfile::Vina)
         .unwrap();
@@ -1259,9 +1269,7 @@ fn prepared_ensemble_separates_member_preparation_failures_without_renumbering()
     // embedding rejections and per-member preparation failure records.
     let mut all_corrupted = clean_ensemble.clone();
     for c in &mut all_corrupted.conformers {
-        for p in &mut c.coordinates {
-            p.x = -p.x;
-        }
+        mirror(&mut c.coordinates);
     }
     let err = all_corrupted
         .prepare(&chiral, NativeProfile::Vina)
@@ -1296,16 +1304,8 @@ fn prepared_ensemble_shortfall_and_contract_invariants() {
 
     // Duplicate-limited methane reports exact shortfall and attempt accounting.
     let methane = parse_smiles("C").unwrap();
-    let prepared = embed_and_prepare(
-        &methane,
-        EmbedOptions {
-            requested: 4,
-            max_attempts: 3,
-            ..Default::default()
-        },
-        NativeProfile::Vina,
-    )
-    .unwrap();
+    let prepared =
+        embed_and_prepare(&methane, duplicate_limited_options(), NativeProfile::Vina).unwrap();
     assert_eq!(
         (
             prepared.requested,
@@ -1322,25 +1322,14 @@ fn prepared_ensemble_shortfall_and_contract_invariants() {
 
     // Zero-conformer embedding failures propagate without fabricating an empty receipt.
     assert!(matches!(
-        embed_and_prepare(
-            &methane,
-            EmbedOptions {
-                max_attempts: 0,
-                ..Default::default()
-            },
-            NativeProfile::Vina,
-        ),
+        embed_and_prepare(&methane, no_attempt_options(), NativeProfile::Vina),
         Err(Error::NoConformers { attempted: 0, .. })
     ));
     let cyclooctane = parse_smiles("C1CCCCCCC1").unwrap();
     assert!(matches!(
         embed_and_prepare(
             &cyclooctane,
-            EmbedOptions {
-                seed: 2,
-                max_attempts: 1,
-                ..Default::default()
-            },
+            failing_cyclooctane_options(),
             NativeProfile::Vina,
         ),
         Err(Error::NoConformers {
@@ -1352,24 +1341,14 @@ fn prepared_ensemble_shortfall_and_contract_invariants() {
     // Cross-state and malformed Ensemble inputs fail closed at the boundary.
     let original = parse_smiles("F[C@H](Cl)Br").unwrap();
     let opposite = parse_smiles("F[C@@H](Cl)Br").unwrap();
-    let base = embed(&original, EmbedOptions::default()).unwrap();
+    let base = embed_default(&original);
     assert_eq!(
         base.prepare(&opposite, NativeProfile::Vina).unwrap_err(),
         Error::Input("conformer and graph source identities differ")
     );
 
     let pentane = parse_smiles("CCCCC").unwrap();
-    let multi = embed(
-        &pentane,
-        EmbedOptions {
-            seed: 1234,
-            requested: 2,
-            max_attempts: 12,
-            rmsd_cutoff: 0.15,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let multi = embed(&pentane, pentane_pair_options()).unwrap();
     assert_eq!(multi.conformers.len(), 2);
     let mut reordered = multi.clone();
     reordered.conformers.swap(0, 1);
@@ -1458,7 +1437,7 @@ fn chemical_graph_id_is_coordinate_free_and_separate_from_source_identity() {
     assert!(id(&first).starts_with("sha256:"));
     // Embedded conformers keep their own member identities under one graph ID.
     let before = id(&smiles);
-    let ensemble = embed(&smiles, EmbedOptions::default()).unwrap();
+    let ensemble = embed_default(&smiles);
     assert_eq!(
         ensemble.conformers[0].source_state_id(),
         smiles.source().state_id()
@@ -1527,7 +1506,7 @@ fn typed_smiles_ensemble_preserves_provider_chemistry_conformer_lineage_and_unro
     assert_eq!(prepared.chemical_graph_id(), graph_id);
     assert_eq!(prepared.source_state_id(), aromatic.source().state_id());
 
-    let kekule_single = embed(&kekule, EmbedOptions::default()).unwrap().conformers[0]
+    let kekule_single = embed_default(&kekule).conformers[0]
         .prepared_molecule(&kekule, NativeProfile::Vina)
         .unwrap();
     assert_eq!(kekule_single.chemical_graph_id(), graph_id);
@@ -1549,6 +1528,41 @@ fn typed_smiles_ensemble_preserves_provider_chemistry_conformer_lineage_and_unro
     let heavy_count = aromatic.atoms().iter().filter(|a| a.element != "H").count();
     let first = &typed_members[0];
 
+    let hydrogen_rows = |member: &EmbeddedPreparedMember| {
+        member
+            .hydrogens
+            .iter()
+            .map(|h| {
+                (
+                    h.atom,
+                    h.parent,
+                    h.isotope,
+                    h.prepared_index,
+                    h.transferred_charge_e.to_bits(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let atom_rows = |member: &EmbeddedPreparedMember| {
+        member
+            .molecule
+            .atoms
+            .iter()
+            .map(|a| {
+                (
+                    a.raw.id,
+                    a.element,
+                    a.xs_type,
+                    a.formal_charge,
+                    a.isotope,
+                    a.retained_parent_serial,
+                    a.rigid_fragment,
+                    a.raw.partial_charge_e.to_bits(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
     for ((typed, prep_member), conformer) in typed_members
         .iter()
         .zip(&prepared.members)
@@ -1560,17 +1574,9 @@ fn typed_smiles_ensemble_preserves_provider_chemistry_conformer_lineage_and_unro
             .prepared_molecule(&aromatic, NativeProfile::Vina)
             .unwrap();
         assert_eq!(typed, &from_conformer);
-        let single_replay = embed(
-            &aromatic,
-            EmbedOptions {
-                first_member: conformer.member_id,
-                requested: 1,
-                max_attempts: 1,
-                ..options
-            },
-        )
-        .unwrap()
-        .conformers[0]
+        let single_replay = embed(&aromatic, replay_options(options, conformer.member_id))
+            .unwrap()
+            .conformers[0]
             .prepared_molecule(&aromatic, NativeProfile::Vina)
             .unwrap();
         assert_eq!(typed, &single_replay);
@@ -1608,62 +1614,8 @@ fn typed_smiles_ensemble_preserves_provider_chemistry_conformer_lineage_and_unro
         assert_eq!(typed.charges, kekule_single.charges);
         assert_eq!(typed.stereo_atom_ids, first.stereo_atom_ids);
         assert_eq!(typed.stereo_atom_ids, kekule_single.stereo_atom_ids);
-        assert_eq!(
-            typed
-                .hydrogens
-                .iter()
-                .map(|h| (
-                    h.atom,
-                    h.parent,
-                    h.isotope,
-                    h.prepared_index,
-                    h.transferred_charge_e.to_bits()
-                ))
-                .collect::<Vec<_>>(),
-            first
-                .hydrogens
-                .iter()
-                .map(|h| (
-                    h.atom,
-                    h.parent,
-                    h.isotope,
-                    h.prepared_index,
-                    h.transferred_charge_e.to_bits()
-                ))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            typed
-                .molecule
-                .atoms
-                .iter()
-                .map(|a| (
-                    a.raw.id,
-                    a.element,
-                    a.xs_type,
-                    a.formal_charge,
-                    a.isotope,
-                    a.retained_parent_serial,
-                    a.rigid_fragment,
-                    a.raw.partial_charge_e.to_bits()
-                ))
-                .collect::<Vec<_>>(),
-            first
-                .molecule
-                .atoms
-                .iter()
-                .map(|a| (
-                    a.raw.id,
-                    a.element,
-                    a.xs_type,
-                    a.formal_charge,
-                    a.isotope,
-                    a.retained_parent_serial,
-                    a.rigid_fragment,
-                    a.raw.partial_charge_e.to_bits()
-                ))
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(hydrogen_rows(typed), hydrogen_rows(first));
+        assert_eq!(atom_rows(typed), atom_rows(first));
         assert_eq!(
             typed.molecule.serial_to_index,
             first.molecule.serial_to_index
@@ -1706,11 +1658,7 @@ fn typed_smiles_ensemble_preserves_provider_chemistry_conformer_lineage_and_unro
                 vec3_bits(kinematics.reference_coords()[idx]),
                 vec3_bits(expected)
             );
-            let rounded_pos = Vec3::new(
-                (expected.x * 1e3).round() * 1e-3,
-                (expected.y * 1e3).round() * 1e-3,
-                (expected.z * 1e3).round() * 1e-3,
-            );
+            let rounded_pos = rounded_to_millangstrom(expected);
             if vec3_bits(atom.raw.position_angstrom) != vec3_bits(rounded_pos) {
                 if matches!(atom.raw.id, NativeAtomId::Source(_)) {
                     unrounded_heavy = true;
@@ -1727,6 +1675,12 @@ fn typed_smiles_ensemble_preserves_provider_chemistry_conformer_lineage_and_unro
     }
 
     // Multi-conformer diversity holds on the typed Vina molecules' heavy atoms.
+    let heavy_positions = |i: usize| {
+        typed_members[i].molecule.atoms[..heavy_count]
+            .iter()
+            .map(|atom| atom.raw.position_angstrom)
+            .collect::<Vec<_>>()
+    };
     for i in 0..typed_members.len() {
         assert_ne!(
             typed_members[i].molecule.provenance.preparation_options,
@@ -1736,24 +1690,15 @@ fn typed_smiles_ensemble_preserves_provider_chemistry_conformer_lineage_and_unro
                 .preparation_options
         );
         for j in 0..i {
-            let a: Vec<_> = typed_members[i].molecule.atoms[..heavy_count]
-                .iter()
-                .map(|atom| atom.raw.position_angstrom)
-                .collect();
-            let b: Vec<_> = typed_members[j].molecule.atoms[..heavy_count]
-                .iter()
-                .map(|atom| atom.raw.position_angstrom)
-                .collect();
-            assert!(aligned_rmsd(&a, &b).unwrap() >= options.rmsd_cutoff);
+            let rmsd = aligned_rmsd(&heavy_positions(i), &heavy_positions(j)).unwrap();
+            assert!(rmsd >= options.rmsd_cutoff);
         }
     }
 
     // Corrupting the first conformer leaves surviving non-first PreparedMembers
     // unrenumbered and bit-identical when adapted to EmbeddedPreparedMember.
     let mut first_corrupted = embedded.clone();
-    for p in &mut first_corrupted.conformers[0].coordinates {
-        p.x = -p.x;
-    }
+    mirror(&mut first_corrupted.conformers[0].coordinates);
     let partial = first_corrupted
         .prepare(&aromatic, NativeProfile::Vina)
         .unwrap();
@@ -1816,14 +1761,13 @@ fn prepared_member_typed_adapter_rejects_unsupported_foreign_and_desynchronized_
     }
 
     let sdf = parse_sdf_2d(ETHANOL.as_bytes()).unwrap();
-    let sdf_ens = embed_and_prepare(&sdf, EmbedOptions::default(), NativeProfile::Vina).unwrap();
+    let sdf_ens = vina_ensemble(&sdf);
     assert!(matches!(
         sdf_ens.members[0].prepared_molecule(&sdf),
         Err(Error::Input(_))
     ));
 
-    let vina_ens =
-        embed_and_prepare(&aromatic, EmbedOptions::default(), NativeProfile::Vina).unwrap();
+    let vina_ens = vina_ensemble(&aromatic);
     let clean_member = &vina_ens.members[0];
     // Same chemical_graph_id (Kekulé) still fails closed because source_state_id differs.
     assert_eq!(
@@ -1851,9 +1795,7 @@ fn prepared_member_typed_adapter_rejects_unsupported_foreign_and_desynchronized_
     ));
 
     let mut inverted = clean_member.clone();
-    for p in &mut inverted.coordinates {
-        p.x = -p.x;
-    }
+    mirror(&mut inverted.coordinates);
     assert!(matches!(
         inverted.prepared_molecule(&aromatic),
         Err(Error::Geometry(_))
@@ -1865,10 +1807,31 @@ fn prepared_member_typed_adapter_rejects_unsupported_foreign_and_desynchronized_
     ));
 }
 
+/// Move one merged H row to `parent`, moving its transferred charge between the
+/// two unmerged parent charges so charge accounting stays balanced.
+fn reparent_merged_hydrogen(
+    member: &mut PreparedMember,
+    row: usize,
+    parent: fd_chem::gateway::AtomId,
+) {
+    use fd_chem::native_ligand::NativeAtomId;
+
+    let hydrogen = &mut member.preparation.hydrogens[row];
+    let (old, q_transfer) = (hydrogen.parent, hydrogen.transferred_charge_e);
+    hydrogen.parent = parent;
+    for (id, q) in &mut member.preparation.charges.unmerged_charges_e {
+        if *id == NativeAtomId::Source(old) {
+            *q += q_transfer;
+        } else if *id == NativeAtomId::Source(parent) {
+            *q -= q_transfer;
+        }
+    }
+}
+
 #[test]
 fn prepared_member_typed_adapter_rejects_relabeled_merged_and_retained_hydrogen_topology() {
     use fd_chem::gateway::{AtomId, Isotope};
-    use fd_chem::native_ligand::{NativeAtomId, NativeProfile};
+    use fd_chem::native_ligand::NativeAtomId;
     use fd_chem::Element;
     use std::collections::BTreeMap;
 
@@ -1909,8 +1872,7 @@ fn prepared_member_typed_adapter_rejects_relabeled_merged_and_retained_hydrogen_
     // physically relabeled onto C2 (`AtomId(3)`) with C1/C2 unmerged charges adjusted so every
     // charge sum, coordinate and source-ID partition still balances.
     let deuterated = parse_smiles("[2H]CCO").unwrap();
-    let d_ens =
-        embed_and_prepare(&deuterated, EmbedOptions::default(), NativeProfile::Vina).unwrap();
+    let d_ens = vina_ensemble(&deuterated);
     let d_clean = &d_ens.members[0];
     assert!(d_clean.prepared_molecule(&deuterated).is_ok());
 
@@ -1936,15 +1898,7 @@ fn prepared_member_typed_adapter_rejects_relabeled_merged_and_retained_hydrogen_
             .iter()
             .any(|a| a.id == NativeAtomId::Source(cid) && a.element == Element::C));
     }
-    let q_transfer = relabeled_source_h.preparation.hydrogens[d_row_idx].transferred_charge_e;
-    relabeled_source_h.preparation.hydrogens[d_row_idx].parent = new_c;
-    for (id, q) in &mut relabeled_source_h.preparation.charges.unmerged_charges_e {
-        if *id == NativeAtomId::Source(old_c) {
-            *q += q_transfer;
-        } else if *id == NativeAtomId::Source(new_c) {
-            *q -= q_transfer;
-        }
-    }
+    reparent_merged_hydrogen(&mut relabeled_source_h, d_row_idx, new_c);
     assert_coherent_charge_accounting(&relabeled_source_h);
     let err = relabeled_source_h
         .prepared_molecule(&deuterated)
@@ -1957,7 +1911,7 @@ fn prepared_member_typed_adapter_rejects_relabeled_merged_and_retained_hydrogen_
     // 2. Generated merged H (`c1ccccc1[C@H](O)CCN`, `NativeAtomId::GeneratedHydrogen`)
     // physically relabeled onto a different C while preserving all charge accounting.
     let aromatic = parse_smiles("c1ccccc1[C@H](O)CCN").unwrap();
-    let a_ens = embed_and_prepare(&aromatic, EmbedOptions::default(), NativeProfile::Vina).unwrap();
+    let a_ens = vina_ensemble(&aromatic);
     let a_clean = &a_ens.members[0];
     assert!(a_clean.prepared_molecule(&aromatic).is_ok());
 
@@ -1972,15 +1926,7 @@ fn prepared_member_typed_adapter_rejects_relabeled_merged_and_retained_hydrogen_
                 && h.parent == AtomId(9)
         })
         .unwrap();
-    let q_gen = relabeled_gen_h.preparation.hydrogens[gen_idx].transferred_charge_e;
-    relabeled_gen_h.preparation.hydrogens[gen_idx].parent = AtomId(7);
-    for (id, q) in &mut relabeled_gen_h.preparation.charges.unmerged_charges_e {
-        if *id == NativeAtomId::Source(AtomId(9)) {
-            *q += q_gen;
-        } else if *id == NativeAtomId::Source(AtomId(7)) {
-            *q -= q_gen;
-        }
-    }
+    reparent_merged_hydrogen(&mut relabeled_gen_h, gen_idx, AtomId(7));
     assert_coherent_charge_accounting(&relabeled_gen_h);
     let err = relabeled_gen_h.prepared_molecule(&aromatic).unwrap_err();
     assert!(
@@ -2037,8 +1983,7 @@ fn prepared_member_typed_adapter_rejects_relabeled_merged_and_retained_hydrogen_
     ));
 
     let polar_d = parse_smiles("[2H]OC").unwrap();
-    let polar_d_ens =
-        embed_and_prepare(&polar_d, EmbedOptions::default(), NativeProfile::Vina).unwrap();
+    let polar_d_ens = vina_ensemble(&polar_d);
     let polar_d_clean = &polar_d_ens.members[0];
     let adapted_polar_d = polar_d_clean.prepared_molecule(&polar_d).unwrap();
     assert_eq!(adapted_polar_d.molecule.atoms[0].isotope, Some(2));
@@ -2048,6 +1993,20 @@ fn prepared_member_typed_adapter_rejects_relabeled_merged_and_retained_hydrogen_
         bad_isotope.prepared_molecule(&polar_d),
         Err(Error::Chemistry(ref msg)) if msg.contains("explicit-H topology")
     ));
+}
+
+/// `rederive_member` over every caller-supplied field of `member`.
+fn rederive(
+    graph: &Graph,
+    member: &EmbeddedPreparedMember,
+) -> Result<EmbeddedPreparedMember, Error> {
+    rederive_member(
+        graph,
+        &member.molecule,
+        &member.hydrogens,
+        member.member_id,
+        member.member_seed,
+    )
 }
 
 #[test]
@@ -2073,14 +2032,7 @@ fn rederive_member_reconstructs_typed_member_and_rejects_mapping_tamper() {
     let original = conformer
         .prepared_molecule(&aromatic, NativeProfile::Vina)
         .unwrap();
-    let reconstructed = rederive_member(
-        &aromatic,
-        &original.molecule,
-        &original.hydrogens,
-        original.member_id,
-        original.member_seed,
-    )
-    .unwrap();
+    let reconstructed = rederive(&aromatic, &original).unwrap();
     assert_eq!(reconstructed, original);
 
     // `rederive_member` copies caller-supplied `(member_id, member_seed)` labels
@@ -2105,120 +2057,65 @@ fn rederive_member_reconstructs_typed_member_and_rejects_mapping_tamper() {
         original.molecule.provenance.preparation_options
     );
 
-    let mut charge_tampered = original.molecule.clone();
-    charge_tampered.atoms[0].raw.partial_charge_e += 0.05;
-    charge_tampered.atoms[1].raw.partial_charge_e -= 0.05;
-    let from_charge_tampered = rederive_member(
-        &aromatic,
-        &charge_tampered,
-        &original.hydrogens,
-        original.member_id,
-        original.member_seed,
-    )
-    .unwrap();
+    let mut charge_tampered = original.clone();
+    charge_tampered.molecule.atoms[0].raw.partial_charge_e += 0.05;
+    charge_tampered.molecule.atoms[1].raw.partial_charge_e -= 0.05;
+    let from_charge_tampered = rederive(&aromatic, &charge_tampered).unwrap();
     assert_eq!(from_charge_tampered, original);
-    assert_ne!(from_charge_tampered.molecule, charge_tampered);
+    assert_ne!(from_charge_tampered.molecule, charge_tampered.molecule);
 
     // Foreign graphs (even with matching chemical_graph_id) and mapping tamper fail closed.
-    assert!(matches!(
-        rederive_member(
-            &kekule,
-            &original.molecule,
-            &original.hydrogens,
-            original.member_id,
-            original.member_seed
-        ),
-        Err(Error::Input(_))
-    ));
+    assert!(matches!(rederive(&kekule, &original), Err(Error::Input(_))));
     let sdf = parse_sdf_2d(ETHANOL.as_bytes()).unwrap();
+    assert!(matches!(rederive(&sdf, &original), Err(Error::Input(_))));
+
+    let mut dup_h = original.clone();
+    dup_h.hydrogens.push(original.hydrogens[0].clone());
+    assert!(matches!(rederive(&aromatic, &dup_h), Err(Error::Input(_))));
+
+    let mut dup_retained = original.clone();
+    dup_retained.molecule.atoms[1].raw.id = dup_retained.molecule.atoms[0].raw.id;
     assert!(matches!(
-        rederive_member(
-            &sdf,
-            &original.molecule,
-            &original.hydrogens,
-            original.member_id,
-            original.member_seed
-        ),
+        rederive(&aromatic, &dup_retained),
         Err(Error::Input(_))
     ));
 
-    let mut dup_h = original.hydrogens.clone();
-    dup_h.push(original.hydrogens[0].clone());
-    assert!(matches!(
-        rederive_member(
-            &aromatic,
-            &original.molecule,
-            &dup_h,
-            original.member_id,
-            original.member_seed
-        ),
-        Err(Error::Input(_))
-    ));
-
-    let mut dup_retained = original.molecule.clone();
-    dup_retained.atoms[1].raw.id = dup_retained.atoms[0].raw.id;
-    assert!(matches!(
-        rederive_member(
-            &aromatic,
-            &dup_retained,
-            &original.hydrogens,
-            original.member_id,
-            original.member_seed
-        ),
-        Err(Error::Input(_))
-    ));
-
-    let mut polar_mismatch = original.molecule.clone();
+    let mut polar_mismatch = original.clone();
     let polar_idx = original
         .hydrogens
         .iter()
         .find_map(|h| h.prepared_index)
         .unwrap();
-    polar_mismatch.atoms[polar_idx].raw.position_angstrom.x += 0.01;
+    polar_mismatch.molecule.atoms[polar_idx]
+        .raw
+        .position_angstrom
+        .x += 0.01;
     assert!(matches!(
-        rederive_member(
-            &aromatic,
-            &polar_mismatch,
-            &original.hydrogens,
-            original.member_id,
-            original.member_seed
-        ),
+        rederive(&aromatic, &polar_mismatch),
         Err(Error::Input(_))
     ));
 
-    let mut missing_h = original.hydrogens.clone();
+    let mut missing_h = original.clone();
     let merged_pos = missing_h
+        .hydrogens
         .iter()
         .position(|h| h.prepared_index.is_none())
         .unwrap();
-    missing_h.remove(merged_pos);
+    missing_h.hydrogens.remove(merged_pos);
     assert!(matches!(
-        rederive_member(
-            &aromatic,
-            &original.molecule,
-            &missing_h,
-            original.member_id,
-            original.member_seed
-        ),
+        rederive(&aromatic, &missing_h),
         Err(Error::Input(_))
     ));
 
-    let mut inverted_mol = original.molecule.clone();
-    for atom in &mut inverted_mol.atoms {
+    let mut inverted = original.clone();
+    for atom in &mut inverted.molecule.atoms {
         atom.raw.position_angstrom.x = -atom.raw.position_angstrom.x;
     }
-    let mut inverted_h = original.hydrogens.clone();
-    for h in &mut inverted_h {
+    for h in &mut inverted.hydrogens {
         h.position_angstrom.x = -h.position_angstrom.x;
     }
     assert!(matches!(
-        rederive_member(
-            &aromatic,
-            &inverted_mol,
-            &inverted_h,
-            original.member_id,
-            original.member_seed
-        ),
+        rederive(&aromatic, &inverted),
         Err(Error::Geometry(_))
     ));
 }
@@ -2235,8 +2132,8 @@ fn prepared_member_typed_adapter_rejects_foreign_isotope_and_inconsistent_charge
         plain.chemical_graph_id().unwrap(),
         labeled.chemical_graph_id().unwrap()
     );
-    let plain_ens = embed(&plain, EmbedOptions::default()).unwrap();
-    let mut labeled_ens = embed(&labeled, EmbedOptions::default()).unwrap();
+    let plain_ens = embed_default(&plain);
+    let mut labeled_ens = embed_default(&labeled);
     labeled_ens.conformers[0].coordinates = plain_ens.conformers[0].coordinates.clone();
     let plain_prepared = plain_ens.prepare(&plain, NativeProfile::Vina).unwrap();
     let labeled_prepared = labeled_ens.prepare(&labeled, NativeProfile::Vina).unwrap();
@@ -2283,7 +2180,7 @@ fn prepared_member_typed_adapter_rejects_foreign_isotope_and_inconsistent_charge
     // Multi-letter elements, S and a nonzero formal charge keep adapting bit-for-bit.
     for text in ["ClCCS", "CC[NH3+]"] {
         let graph = parse_smiles(text).unwrap();
-        let ensemble = embed(&graph, EmbedOptions::default()).unwrap();
+        let ensemble = embed_default(&graph);
         let prepared = ensemble.prepare(&graph, NativeProfile::Vina).unwrap();
         assert_eq!(
             prepared.members[0].prepared_molecule(&graph).unwrap(),

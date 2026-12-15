@@ -139,16 +139,19 @@ fn valid_plans_never_claim_execution() {
     assert!(default_text.contains("ferrumdock dock"));
     assert!(default_text.contains("ferrumdock screen"));
 
-    for opt in ["opt00", "opt01", "opt02", "opt03"] {
-        let output = run(&[
+    let plan_cuda = |optimizer: &str| {
+        run(&[
             "plan",
             "--backend",
             "cuda",
             "--optimizer",
-            opt,
+            optimizer,
             "--seed",
             "0",
-        ]);
+        ])
+    };
+    for opt in ["opt00", "opt01", "opt02", "opt03"] {
+        let output = plan_cuda(opt);
         assert!(output.status.success(), "{opt}");
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("executable = false"));
@@ -157,15 +160,7 @@ fn valid_plans_never_claim_execution() {
     }
 
     for (alias, canonical) in [("bfgs", "opt00"), ("lbfgs", "opt01"), ("adadelta", "opt03")] {
-        let output = run(&[
-            "plan",
-            "--backend",
-            "cuda",
-            "--optimizer",
-            alias,
-            "--seed",
-            "0",
-        ]);
+        let output = plan_cuda(alias);
         assert!(output.status.success(), "{alias}");
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("executable = false"));
@@ -206,15 +201,9 @@ fn budget_limited_demo_reports_nonconvergence() {
 
 #[test]
 fn explicit_xs_pair_uses_the_same_registered_parameters_as_manual_reference() {
-    let typed = run(&[
-        "score-pair",
-        "--distance",
-        "3.4",
-        "--xs-a",
-        "N_D",
-        "--xs-b",
-        "O_A",
-    ]);
+    let only_a = ["score-pair", "--distance", "3.4", "--xs-a", "N_D"];
+    let xs = [&only_a[..], &["--xs-b", "O_A"]].concat();
+    let typed = run(&xs);
     let manual = run(&[
         "score-pair",
         "--distance",
@@ -239,37 +228,10 @@ fn explicit_xs_pair_uses_the_same_registered_parameters_as_manual_reference() {
     assert!((energy(&typed) - energy(&manual)).abs() < 1e-12);
     assert!(typed.contains("explicit XS types N_D, O_A"));
     for args in [
-        vec!["score-pair", "--distance", "3.4", "--xs-a", "N_D"],
-        vec![
-            "score-pair",
-            "--distance",
-            "3.4",
-            "--xs-a",
-            "N_D",
-            "--xs-b",
-            "OA",
-        ],
-        vec![
-            "score-pair",
-            "--distance",
-            "3.4",
-            "--xs-a",
-            "N_D",
-            "--xs-b",
-            "O_A",
-            "--hbond",
-        ],
-        vec![
-            "score-pair",
-            "--distance",
-            "3.4",
-            "--xs-a",
-            "N_D",
-            "--xs-b",
-            "O_A",
-            "--radius-a",
-            "2.0",
-        ],
+        only_a.to_vec(),
+        [&only_a[..], &["--xs-b", "OA"]].concat(),
+        [&xs[..], &["--hbond"]].concat(),
+        [&xs[..], &["--radius-a", "2.0"]].concat(),
     ] {
         assert_eq!(run(&args).status.code(), Some(2), "{args:?}");
     }
@@ -920,15 +882,18 @@ fn inspect_input_selects_blank_chain_id_explicitly_under_strict_policy() {
     assert_eq!(ambiguous.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&ambiguous.stdout).contains("status = policy-not-satisfied"));
 
-    for chains in [" ", " ,A"] {
-        let output = run(&[
+    let strict_chains = |chains: &str| {
+        run(&[
             "inspect-input",
             &path,
             "--policy",
             "strict",
             "--chains",
             chains,
-        ]);
+        ])
+    };
+    for chains in [" ", " ,A"] {
+        let output = strict_chains(chains);
         assert_eq!(
             output.status.code(),
             Some(0),
@@ -936,24 +901,10 @@ fn inspect_input_selects_blank_chain_id_explicitly_under_strict_policy() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let blank_only = run(&[
-        "inspect-input",
-        &path,
-        "--policy",
-        "strict",
-        "--chains",
-        " ",
-    ]);
+    let blank_only = strict_chains(" ");
     let text = String::from_utf8_lossy(&blank_only.stdout);
     assert!(text.contains("policy.chains = Only({' '})"), "{text}");
-    let both = run(&[
-        "inspect-input",
-        &path,
-        "--policy",
-        "strict",
-        "--chains",
-        " ,A",
-    ]);
+    let both = strict_chains(" ,A");
     assert!(String::from_utf8_lossy(&both.stdout).contains("policy.chains = Only({' ', 'A'})"));
 }
 
@@ -1093,22 +1044,25 @@ fn pair_field(text: &str, name: &str) -> f64 {
     field_text(text, name).parse().unwrap()
 }
 
-#[test]
-fn score_pair_ad4_reports_terms_gradient_and_rejects_vina_options() {
-    let output = run(&[
+/// `score-pair --ad4` for one typed pair at one distance, then `options`.
+fn ad4_pair<'a>(a: &'a str, b: &'a str, distance: &'a str, options: &[&'a str]) -> Vec<&'a str> {
+    let pair = [
         "score-pair",
         "--ad4",
         "--ad4-a",
-        "C",
+        a,
         "--ad4-b",
-        "OA",
+        b,
         "--distance",
-        "3.6",
-        "--charge-a",
-        "0.2",
-        "--charge-b",
-        "-0.4",
-    ]);
+        distance,
+    ];
+    [&pair[..], options].concat()
+}
+
+#[test]
+fn score_pair_ad4_reports_terms_gradient_and_rejects_vina_options() {
+    let charged = ["--charge-a", "0.2", "--charge-b", "-0.4"];
+    let output = run(&ad4_pair("C", "OA", "3.6", &charged));
     assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     let sum = ["vdw", "hbond", "elec", "desolv"]
@@ -1123,20 +1077,8 @@ fn score_pair_ad4_reports_terms_gradient_and_rejects_vina_options() {
         "{text}"
     );
     // Full-precision display: a tiny charge never prints as zero.
-    let tiny = run(&[
-        "score-pair",
-        "--ad4",
-        "--ad4-a",
-        "C",
-        "--ad4-b",
-        "OA",
-        "--distance",
-        "3.6",
-        "--charge-a",
-        "1e-9",
-        "--charge-b",
-        "-1e-9",
-    ]);
+    let charged = ["--charge-a", "1e-9", "--charge-b", "-1e-9"];
+    let tiny = run(&ad4_pair("C", "OA", "3.6", &charged));
     assert!(tiny.status.success());
     let tiny = String::from_utf8(tiny.stdout).unwrap();
     assert!(
@@ -1157,103 +1099,20 @@ fn score_pair_ad4_reports_terms_gradient_and_rejects_vina_options() {
     assert!((pair_field(&text, "gradient_norm") - derivative.abs()).abs() < 1e-9);
 
     // Beyond the AD4 cutoff everything is exactly zero.
-    let far = String::from_utf8(
-        run(&[
-            "score-pair",
-            "--ad4",
-            "--ad4-a",
-            "C",
-            "--ad4-b",
-            "C",
-            "--distance",
-            "9",
-        ])
-        .stdout,
-    )
-    .unwrap();
+    let far = String::from_utf8(run(&ad4_pair("C", "C", "9", &[])).stdout).unwrap();
     assert_eq!(pair_field(&far, "total"), 0.0);
 
+    let carbons = |options: &[&'static str]| ad4_pair("C", "C", "3", options);
     for args in [
-        vec![
-            "score-pair",
-            "--ad4",
-            "--ad4-a",
-            "C",
-            "--ad4-b",
-            "C",
-            "--distance",
-            "3",
-            "--xs-a",
-            "C_H",
-        ],
-        vec![
-            "score-pair",
-            "--ad4",
-            "--ad4-a",
-            "C",
-            "--ad4-b",
-            "C",
-            "--distance",
-            "3",
-            "--hydrophobic",
-        ],
-        vec![
-            "score-pair",
-            "--ad4",
-            "--ad4-a",
-            "C",
-            "--ad4-b",
-            "C",
-            "--distance",
-            "3",
-            "--hbond",
-        ],
-        vec![
-            "score-pair",
-            "--ad4",
-            "--ad4-a",
-            "C",
-            "--ad4-b",
-            "C",
-            "--distance",
-            "3",
-            "--radius-a",
-            "1.9",
-        ],
+        carbons(&["--xs-a", "C_H"]),
+        carbons(&["--hydrophobic"]),
+        carbons(&["--hbond"]),
+        carbons(&["--radius-a", "1.9"]),
         vec!["score-pair", "--ad4", "--ad4-a", "C", "--distance", "3"],
-        vec![
-            "score-pair",
-            "--ad4",
-            "--ad4-a",
-            "C",
-            "--ad4-b",
-            "Xx",
-            "--distance",
-            "3",
-        ],
-        vec![
-            "score-pair",
-            "--ad4",
-            "--ad4-a",
-            "C",
-            "--ad4-b",
-            "C",
-            "--distance",
-            "3",
-            "--charge-a",
-            "nan",
-        ],
+        ad4_pair("C", "Xx", "3", &[]),
+        carbons(&["--charge-a", "nan"]),
         vec!["score-pair", "--ad4-a", "C", "--distance", "3"],
-        vec![
-            "score-pair",
-            "--ad4",
-            "--ad4-a",
-            "C",
-            "--ad4-b",
-            "C",
-            "--distance",
-            "0",
-        ],
+        ad4_pair("C", "C", "0", &[]),
     ] {
         let output = run(&args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -1265,51 +1124,58 @@ fn score_pair_ad4_reports_terms_gradient_and_rejects_vina_options() {
 mod external {
     use super::*;
 
-    fn complex(name: &str) -> String {
-        format!("{}/../../fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
-    }
+    /// Heavy atoms equal the rigid fixture's C C O N S C Cl; hydrogens are free.
+    const SOURCE_XYZ: &str = "9\nsource\nC 0 0 0\nC 1.5 0 0\nO 2 1 0\nN 2 -1 0\nH 1.6 -2 0\nS 3.8 -1 0\nC 4.4 0.5 0\nCl 6 0.5 0\nH -0.3 1 0\n";
 
     /// Mock adapter run as `/bin/sh <script> ...`; no executable bit is needed.
     fn script(dir: &std::path::Path, name: &str, body: &str) -> String {
         write(dir, name, body)
     }
 
-    #[test]
-    fn prepare_input_publishes_pinned_files_in_a_nested_subdirectory_without_leftovers() {
-        let scratch = Scratch::new("ferrumdock-wave2-prepare-pinned");
-        let dir = &scratch.0;
-        let input = write(
-            dir,
-            "lig.xyz",
-            "9\nsource\nC 0 0 0\nC 1.5 0 0\nO 2 1 0\nN 2 -1 0\nH 1.6 -2 0\nS 3.8 -1 0\nC 4.4 0.5 0\nCl 6 0.5 0\nH -0.3 1 0\n",
-        );
-        let fdmol = std::fs::read_to_string(complex("rigid_ligand.fdmol")).unwrap();
-        let nested = script(
-            dir,
-            "nested.sh",
-            &format!(
-                "mkdir -p \"$2/sub\"\ncp '{}' \"$2/sub/rigid_ligand.pdbqt\"\nsed 's#rigid_ligand.pdbqt#sub/rigid_ligand.pdbqt#' '{}' > \"$2/molecule.fdmol\"\n",
-                complex("rigid_ligand.pdbqt"),
-                complex("rigid_ligand.fdmol")
-            ),
-        );
-        assert!(fdmol.contains("rigid_ligand.pdbqt"));
-        let out_dir = dir.join("a").join("b");
-        let output = run(&[
+    /// `prepare-input` through the `/bin/sh` mock adapter, then `extra`.
+    fn prepare(
+        input: &str,
+        role: &str,
+        script: &str,
+        out: &std::path::Path,
+        extra: &[&str],
+    ) -> Output {
+        let mock = [
             "prepare-input",
             "--input",
-            input.as_str(),
+            input,
             "--role",
-            "ligand",
+            role,
             "--adapter-exe",
             "/bin/sh",
             "--adapter-version",
             "mock-1",
             "--adapter-arg",
-            nested.as_str(),
+            script,
             "--out-dir",
-            out_dir.to_str().unwrap(),
-        ]);
+            out.to_str().unwrap(),
+        ];
+        run(&[&mock[..], extra].concat())
+    }
+
+    #[test]
+    fn prepare_input_publishes_pinned_files_in_a_nested_subdirectory_without_leftovers() {
+        let scratch = Scratch::new("ferrumdock-wave2-prepare-pinned");
+        let dir = &scratch.0;
+        let input = write(dir, "lig.xyz", SOURCE_XYZ);
+        let fdmol = std::fs::read_to_string(fixture("rigid_ligand.fdmol")).unwrap();
+        let nested = script(
+            dir,
+            "nested.sh",
+            &format!(
+                "mkdir -p \"$2/sub\"\ncp '{}' \"$2/sub/rigid_ligand.pdbqt\"\nsed 's#rigid_ligand.pdbqt#sub/rigid_ligand.pdbqt#' '{}' > \"$2/molecule.fdmol\"\n",
+                fixture("rigid_ligand.pdbqt"),
+                fixture("rigid_ligand.fdmol")
+            ),
+        );
+        assert!(fdmol.contains("rigid_ligand.pdbqt"));
+        let out_dir = dir.join("a").join("b");
+        let output = prepare(&input, "ligand", &nested, &out_dir, &[]);
         assert_success(&output);
         assert!(out_dir.join("molecule.fdmol").is_file());
         assert!(out_dir.join("sub/rigid_ligand.pdbqt").is_file());
@@ -1329,41 +1195,20 @@ mod external {
     fn prepare_input_validates_adapter_output_and_never_fabricates_chemistry() {
         let scratch = Scratch::new("ferrumdock-wave2-prepare");
         let dir = &scratch.0;
-        // Heavy atoms must equal the fixture's C C O N S C Cl; hydrogens are free.
-        let input = write(
-            dir,
-            "lig.xyz",
-            "9\nsource\nC 0 0 0\nC 1.5 0 0\nO 2 1 0\nN 2 -1 0\nH 1.6 -2 0\nS 3.8 -1 0\nC 4.4 0.5 0\nCl 6 0.5 0\nH -0.3 1 0\n",
-        );
+        let input = write(dir, "lig.xyz", SOURCE_XYZ);
         let mismatched = write(dir, "water.xyz", XYZ_WATER);
         let good = script(
             dir,
             "good.sh",
             &format!(
                 "cp '{}' \"$2/molecule.fdmol\"\ncp '{}' \"$2/rigid_ligand.pdbqt\"\n",
-                complex("rigid_ligand.fdmol"),
-                complex("rigid_ligand.pdbqt")
+                fixture("rigid_ligand.fdmol"),
+                fixture("rigid_ligand.pdbqt")
             ),
         );
         let out_dir = dir.join("prepared");
         let base = |out: &std::path::Path, script: &str, extra: &[&str]| {
-            let mut args = vec![
-                "prepare-input",
-                "--input",
-                input.as_str(),
-                "--role",
-                "ligand",
-                "--adapter-exe",
-                "/bin/sh",
-                "--adapter-version",
-                "mock-1",
-                "--adapter-arg",
-                script,
-                "--out-dir",
-                out.to_str().unwrap(),
-            ];
-            args.extend_from_slice(extra);
-            run(&args)
+            prepare(&input, "ligand", script, out, extra)
         };
         let output = base(&out_dir, &good, &[]);
         assert_success(&output);
@@ -1383,21 +1228,7 @@ mod external {
 
         // Source heavy-atom identity: an adapter that returns another molecule fails.
         let mismatch_out = dir.join("mismatch");
-        let output = run(&[
-            "prepare-input",
-            "--input",
-            &mismatched,
-            "--role",
-            "ligand",
-            "--adapter-exe",
-            "/bin/sh",
-            "--adapter-version",
-            "mock-1",
-            "--adapter-arg",
-            &good,
-            "--out-dir",
-            mismatch_out.to_str().unwrap(),
-        ]);
+        let output = prepare(&mismatched, "ligand", &good, &mismatch_out, &[]);
         assert_eq!(output.status.code(), Some(2));
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("AtomMappingMismatch"),
@@ -1455,22 +1286,8 @@ mod external {
 
         // Wrong role, non-zero exit, garbage output and a missing executable.
         let wrong_role = dir.join("wrong-role");
-        let args = [
-            "prepare-input",
-            "--input",
-            input.as_str(),
-            "--role",
-            "receptor",
-            "--adapter-exe",
-            "/bin/sh",
-            "--adapter-version",
-            "mock-1",
-            "--adapter-arg",
-            good.as_str(),
-            "--out-dir",
-            wrong_role.to_str().unwrap(),
-        ];
-        assert_eq!(run(&args).status.code(), Some(2));
+        let output = prepare(&input, "receptor", &good, &wrong_role, &[]);
+        assert_eq!(output.status.code(), Some(2));
         assert!(!wrong_role.exists());
         let failing = script(dir, "fail.sh", "echo boom >&2\nexit 3\n");
         let failed = dir.join("failed");
@@ -1498,36 +1315,25 @@ mod external {
         ]);
         assert_eq!(output.status.code(), Some(1));
         // Usage errors.
+        let usage = |role| {
+            vec![
+                "prepare-input",
+                "--input",
+                &input,
+                "--role",
+                role,
+                "--adapter-exe",
+                "x",
+                "--adapter-version",
+                "1",
+                "--out-dir",
+                "o",
+            ]
+        };
         for args in [
             vec!["prepare-input"],
-            vec![
-                "prepare-input",
-                "--input",
-                &input,
-                "--role",
-                "solvent",
-                "--adapter-exe",
-                "x",
-                "--adapter-version",
-                "1",
-                "--out-dir",
-                "o",
-            ],
-            vec![
-                "prepare-input",
-                "--input",
-                &input,
-                "--role",
-                "ligand",
-                "--adapter-exe",
-                "x",
-                "--adapter-version",
-                "1",
-                "--out-dir",
-                "o",
-                "--timeout-secs",
-                "0",
-            ],
+            usage("solvent"),
+            [usage("ligand"), vec!["--timeout-secs", "0"]].concat(),
             vec!["prepare-input", "--bogus"],
         ] {
             assert_eq!(run(&args).status.code(), Some(2), "{args:?}");
@@ -1692,6 +1498,16 @@ fn public_help_leaves_execution_tuning_to_the_runtime() {
 
 #[test]
 fn resident_mc_compatibility_override_rejects_incompatible_options() {
+    let with_optimizer = |optimizer| {
+        vec![
+            "dock",
+            "--backend",
+            "cuda",
+            "--optimizer",
+            optimizer,
+            "--resident-mc",
+        ]
+    };
     for (args, expected) in [
         (
             vec!["dock", "--backend", "cpu", "--resident-mc"],
@@ -1709,25 +1525,11 @@ fn resident_mc_compatibility_override_rejects_incompatible_options() {
             "--cuda-mapping thread is unsupported with --resident-mc",
         ),
         (
-            vec![
-                "dock",
-                "--backend",
-                "cuda",
-                "--optimizer",
-                "opt02",
-                "--resident-mc",
-            ],
+            with_optimizer("opt02"),
             "--resident-mc supports only --optimizer opt00 or opt01",
         ),
         (
-            vec![
-                "dock",
-                "--backend",
-                "cuda",
-                "--optimizer",
-                "opt03",
-                "--resident-mc",
-            ],
+            with_optimizer("opt03"),
             "--resident-mc supports only --optimizer opt00 or opt01",
         ),
     ] {
@@ -1800,17 +1602,19 @@ fn score_complex_ad4_direct_and_grid_on_3ptb() {
     let receptor = fixture("pdb_complexes/3ptb/receptor.fdmol");
     let ligand = fixture("pdb_complexes/3ptb/ligand.fdmol");
 
-    let direct_out = run(&[
-        "score-complex",
-        "--receptor",
-        &receptor,
-        "--ligand",
-        &ligand,
-        "--scoring",
-        "ad4",
-        "--mode",
-        "direct",
-    ]);
+    let ad4 = |mode: &[&str]| {
+        let prefix = [
+            "score-complex",
+            "--receptor",
+            &receptor,
+            "--ligand",
+            &ligand,
+            "--scoring",
+            "ad4",
+        ];
+        run(&[&prefix[..], mode].concat())
+    };
+    let direct_out = ad4(&["--mode", "direct"]);
     assert_success(&direct_out);
     let direct_text = String::from_utf8(direct_out.stdout).unwrap();
     assert!(direct_text.contains("scoring = ad4\n"));
@@ -1846,19 +1650,7 @@ fn score_complex_ad4_direct_and_grid_on_3ptb() {
     assert!((direct_total - (direct_inter + direct_tors)).abs() < 1e-9);
 
     let run_grid = |spacing: &str| -> f64 {
-        let out = run(&[
-            "score-complex",
-            "--receptor",
-            &receptor,
-            "--ligand",
-            &ligand,
-            "--scoring",
-            "ad4",
-            "--mode",
-            "grid",
-            "--spacing",
-            spacing,
-        ]);
+        let out = ad4(&["--mode", "grid", "--spacing", spacing]);
         assert!(
             out.status.success(),
             "spacing={spacing}: {}",
@@ -1931,15 +1723,7 @@ fn score_complex_ad4_rejects_unknown_type_and_unsupported_ad4_search_modes() {
     std::fs::write(&pdbqt_path, pdbqt).unwrap();
 
     let receptor = fixture("mini_receptor.fdmol");
-    let bad_type = run(&[
-        "score-complex",
-        "--receptor",
-        &receptor,
-        "--ligand",
-        manifest_path.to_str().unwrap(),
-        "--scoring",
-        "ad4",
-    ]);
+    let bad_type = score(manifest_path.to_str().unwrap(), &["--scoring", "ad4"]);
     assert_eq!(bad_type.status.code(), Some(2));
     assert!(bad_type.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&bad_type.stderr);
@@ -1963,17 +1747,7 @@ fn score_complex_ad4_rejects_unknown_type_and_unsupported_ad4_search_modes() {
     assert!(swapped.stdout.is_empty());
 
     // Coincident centers in direct mode propagate SingularGeometry (exit 1, no stdout).
-    let overlap = run(&[
-        "score-complex",
-        "--receptor",
-        &receptor,
-        "--ligand",
-        &ligand,
-        "--scoring",
-        "ad4",
-        "--mode",
-        "direct",
-    ]);
+    let overlap = score(&ligand, &["--scoring", "ad4", "--mode", "direct"]);
     assert_eq!(overlap.status.code(), Some(1));
     assert!(overlap.stdout.is_empty());
     assert!(String::from_utf8_lossy(&overlap.stderr).contains("coincident atom centers"));
@@ -2020,6 +1794,16 @@ fn search_strategy_and_rmsd_metric_help_and_invalid_options() {
     assert!(help_text.contains("--search-strategy mc|lga|csa"));
     assert!(help_text.contains("--rmsd-metric direct|symmetry"));
 
+    let resident = |command, strategy| {
+        vec![
+            command,
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--search-strategy",
+            strategy,
+        ]
+    };
     for (args, expected) in [
         (
             vec!["dock", "--search-strategy", "bad"],
@@ -2030,25 +1814,11 @@ fn search_strategy_and_rmsd_metric_help_and_invalid_options() {
             "unsupported --rmsd-metric 'bad'",
         ),
         (
-            vec![
-                "dock",
-                "--backend",
-                "cuda",
-                "--resident-mc",
-                "--search-strategy",
-                "lga",
-            ],
+            resident("dock", "lga"),
             "--resident-mc supports only --search-strategy mc",
         ),
         (
-            vec![
-                "dock",
-                "--backend",
-                "cuda",
-                "--resident-mc",
-                "--search-strategy",
-                "csa",
-            ],
+            resident("dock", "csa"),
             "--resident-mc supports only --search-strategy mc",
         ),
         (
@@ -2060,14 +1830,7 @@ fn search_strategy_and_rmsd_metric_help_and_invalid_options() {
             "unsupported --rmsd-metric 'bad'",
         ),
         (
-            vec![
-                "screen",
-                "--backend",
-                "cuda",
-                "--resident-mc",
-                "--search-strategy",
-                "lga",
-            ],
+            resident("screen", "lga"),
             "--resident-mc supports only --search-strategy mc",
         ),
     ] {
