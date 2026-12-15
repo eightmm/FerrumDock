@@ -136,13 +136,6 @@ pub struct ResidentLgaSearch {
     pub elapsed: Duration,
 }
 
-/// Direct S0 candidates carry translations relative to the first input translation.
-#[derive(Debug)]
-pub struct ResidentS0LgaResult {
-    pub translation_origin: fd_core::Vec3,
-    pub search: ResidentLgaSearch,
-}
-
 const INVALID_OPTIONS: CudaError = CudaError::InvalidInput("invalid resident LGA options");
 const INVALID_RECEIPT: CudaError =
     CudaError::InvalidInput("invalid resident LGA completion receipt");
@@ -658,59 +651,12 @@ pub fn run_resident_lga(
     })
 }
 
-/// Run native explicit-start LGA with direct S0 value-only or capped OPT-00
-/// evaluations. Add `translation_origin` to archive/best pose translations.
-pub fn run_resident_s0_lga(
-    session: &crate::CudaSession,
-    batch: &crate::ferrum::S0Opt00BatchRequest<'_>,
-    options: &ResidentLgaOptions,
-    cancel: Option<&AtomicBool>,
-) -> Result<ResidentS0LgaResult, ResidentLgaFailure> {
-    let begin = Instant::now();
-    let mut work = ResidentLgaWork {
-        remaining: options.total_evaluations,
-        ..Default::default()
-    };
-    let mut stage_status = None;
-    let result = (|| {
-        let frame = crate::ferrum::PopulationFrame::new(batch, options.local_opt)?;
-        let mut local = *options;
-        frame.translate_bounds(&mut local.search_min, &mut local.search_max);
-        let mut search = run(
-            LgaObjective::Direct {
-                session,
-                packed: &frame.packed,
-            },
-            &frame.starts,
-            &frame.packed.heavy,
-            &local,
-            cancel,
-            &mut work,
-            &mut stage_status,
-        )?;
-        search.elapsed = begin.elapsed();
-        Ok(ResidentS0LgaResult {
-            translation_origin: frame.translation_origin,
-            search,
-        })
-    })();
-    result.map_err(|error| ResidentLgaFailure {
-        error,
-        work,
-        stage_status,
-    })
-}
-
 #[derive(Clone, Copy)]
 enum LgaObjective<'a> {
     Grid {
         grid: &'a GpuReceptorGrid,
         ligand: &'a LocalOptLigandDesc,
         weights: FdVinaWeightsF32,
-    },
-    Direct {
-        session: &'a crate::CudaSession,
-        packed: &'a crate::ferrum::PackedOpt,
     },
 }
 
@@ -735,17 +681,6 @@ fn run(
                 ligand.pivot_ref,
             )
         }
-        LgaObjective::Direct { session, packed } => (
-            packed.atoms.len(),
-            packed.joints.len(),
-            &session.context,
-            session.device_info().launch_limits,
-            [
-                packed.config.pivot_x,
-                packed.config.pivot_y,
-                packed.config.pivot_z,
-            ],
-        ),
     };
     let config = validate(options, atoms, torsions, starts, heavy_indices)?;
     let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
@@ -786,19 +721,6 @@ fn run(
             )?;
             (plan, device_bytes(plan)?)
         }
-        LgaObjective::Direct { packed, .. } => {
-            let plan = LgaStagePlan::for_shape(
-                options,
-                index_count(atoms)?,
-                index_count(torsions)?,
-                index_count(packed.moving.len())?,
-                0,
-                index_count(heavy_indices.len())?,
-                limits.max_grid_x.saturating_mul(32),
-            )?;
-            let solver = crate::driver::S0PopulationWorkspace::bytes(packed, plan.rows as usize)?;
-            (plan, bytes_with_solver(plan, solver)?)
-        }
     };
     result.device_bytes = bytes;
     if bytes > options.max_device_bytes || bytes > context.memory_info()?.free_bytes {
@@ -818,13 +740,10 @@ fn run(
     let torsions = plan.torsions as usize;
     let heavy = plan.heavy_atoms as usize;
     let grid_solver;
-    let direct_solver;
     let grid_solve;
     let value_entry;
     let grid_value;
-    let direct_value;
     let grid_local;
-    let direct_local;
     type ValueLaunch<'a> = dyn Fn(&LgaStageBuffers<'_>, LgaStagePlan) -> Result<(), CudaError> + 'a;
     type LocalLaunch<'a> = dyn Fn(&CudaBuffer<u32>) -> Result<(), CudaError> + 'a;
     let (cuda, value_launch, local_launch): (
@@ -848,21 +767,6 @@ fn run(
                 grid_solver.enqueue_population_solve(&grid_solve, grid, plan.rows, caps)
             };
             (local.into(), &grid_value, &grid_local)
-        }
-        LgaObjective::Direct { packed, .. } => {
-            direct_solver = crate::driver::S0PopulationWorkspace::new(context, packed, rows)?;
-            value_entry = context.function("fd_ferrum_s0_population_lga_value_f32")?;
-            direct_value = |b: &LgaStageBuffers<'_>, _p| {
-                direct_solver.score_values(
-                    &value_entry,
-                    b.kinds,
-                    b.combined_caps,
-                    b.geometry_ready,
-                    b.value_receipts,
-                )
-            };
-            direct_local = |caps: &CudaBuffer<u32>| direct_solver.solve(caps);
-            ((&direct_solver).into(), &direct_value, &direct_local)
         }
     };
     let stream = cuda.stream;

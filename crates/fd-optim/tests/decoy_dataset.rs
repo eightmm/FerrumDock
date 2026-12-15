@@ -10,22 +10,17 @@ use fd_optim::decoy_dataset::{
 use fd_optim::mc_search::{CandidatePose, LocalTermination, PoseEnergy};
 use fd_optim::rmsd::{AutomorphismGroup, GraphNodeLabel, RmsdMetric};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 
-static DIR_N: AtomicU32 = AtomicU32::new(0);
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new() -> Self {
-        let n = DIR_N.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!("fd-decoy-test-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        Self(p)
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
+
+/// Returns the owner of a fresh scratch directory and a dataset path inside it
+/// that does not exist yet.
+fn dataset_dir() -> (Scratch, PathBuf) {
+    let owner = Scratch::new("fd-decoy-test");
+    let dir = owner.0.join("dataset");
+    (owner, dir)
 }
 
 // -------------------------------------------------------------- fixtures
@@ -612,12 +607,12 @@ fn sample_build() -> (DecoyInput, fd_optim::decoy_dataset::DecoyBuild) {
 
 fn jsonl_roundtrip_matches_sdf_and_manifest() {
     let (inp, b) = sample_build();
-    let t = TempDir::new();
-    let m = write_dataset(&t.0, &inp, &b, false).unwrap();
+    let (_owner, t) = dataset_dir();
+    let m = write_dataset(&t, &inp, &b, false).unwrap();
     assert_eq!(m.record_count, b.decoys.len());
 
-    let jsonl = std::fs::read_to_string(t.0.join(JSONL_FILE)).unwrap();
-    let sdf = std::fs::read_to_string(t.0.join(SDF_FILE)).unwrap();
+    let jsonl = std::fs::read_to_string(t.join(JSONL_FILE)).unwrap();
+    let sdf = std::fs::read_to_string(t.join(SDF_FILE)).unwrap();
     let rows: Vec<J> = jsonl.lines().map(parse_json).collect();
     let blocks = parse_sdf(&sdf);
     assert_eq!(rows.len(), b.decoys.len());
@@ -668,18 +663,18 @@ fn jsonl_roundtrip_matches_sdf_and_manifest() {
     }
 
     // Manifest hashes and sizes match the files on disk.
-    let manifest = std::fs::read_to_string(t.0.join(MANIFEST_FILE)).unwrap();
+    let manifest = std::fs::read_to_string(t.join(MANIFEST_FILE)).unwrap();
     let mj = parse_json_with_arrays(&manifest);
     assert!(mj.contains("\"record_count\": "));
     for f in &m.files {
-        let bytes = std::fs::read(t.0.join(&f.name)).unwrap();
+        let bytes = std::fs::read(t.join(&f.name)).unwrap();
         assert_eq!(f.bytes as usize, bytes.len());
         assert_eq!(f.sha256, sha256_hex(&bytes));
         assert!(manifest.contains(&f.sha256) && manifest.contains(&f.name));
     }
     assert!(manifest.contains(&format!("\"record_count\": {}", b.decoys.len())));
     // No temp files left behind.
-    let names: Vec<String> = std::fs::read_dir(&t.0)
+    let names: Vec<String> = std::fs::read_dir(t.as_path())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
@@ -718,10 +713,10 @@ fn parse_json_with_arrays(s: &str) -> &str {
 
 fn provenance_complete_in_jsonl_sdf_and_manifest() {
     let (inp, b) = sample_build();
-    let t = TempDir::new();
-    write_dataset(&t.0, &inp, &b, false).unwrap();
-    let jsonl = std::fs::read_to_string(t.0.join(JSONL_FILE)).unwrap();
-    let blocks = parse_sdf(&std::fs::read_to_string(t.0.join(SDF_FILE)).unwrap());
+    let (_owner, t) = dataset_dir();
+    write_dataset(&t, &inp, &b, false).unwrap();
+    let jsonl = std::fs::read_to_string(t.join(JSONL_FILE)).unwrap();
+    let blocks = parse_sdf(&std::fs::read_to_string(t.join(SDF_FILE)).unwrap());
     let p = &inp.provenance;
     for (line, blk) in jsonl.lines().zip(&blocks) {
         let row = parse_json(line);
@@ -749,7 +744,7 @@ fn provenance_complete_in_jsonl_sdf_and_manifest() {
             assert!(!tag(blk, k).is_empty(), "sdf tag {k}");
         }
     }
-    let manifest = std::fs::read_to_string(t.0.join(MANIFEST_FILE)).unwrap();
+    let manifest = std::fs::read_to_string(t.join(MANIFEST_FILE)).unwrap();
     for needle in [
         &p.request_digest,
         &p.scorer_profile,
@@ -764,10 +759,10 @@ fn kernel_digest_none_is_null_and_invalid_provenance_is_rejected() {
     let mut inp = input("c");
     inp.provenance.kernel_digest = None;
     let b = build_decoys(&inp, &[cand(1, 0.0, -1.0)], &rmsd_cfg(&[(0.0, 1.0)], 1)).unwrap();
-    let t = TempDir::new();
-    write_dataset(&t.0, &inp, &b, false).unwrap();
+    let (_owner, t) = dataset_dir();
+    write_dataset(&t, &inp, &b, false).unwrap();
     let row = parse_json(
-        std::fs::read_to_string(t.0.join(JSONL_FILE))
+        std::fs::read_to_string(t.join(JSONL_FILE))
             .unwrap()
             .lines()
             .next()
@@ -804,9 +799,9 @@ fn json_strings_are_escaped() {
     let mut inp = input("a\"b\\c é");
     inp.provenance.strategy = "s\"q".into();
     let b = build_decoys(&inp, &[cand(1, 0.0, -1.0)], &rmsd_cfg(&[(0.0, 1.0)], 1)).unwrap();
-    let t = TempDir::new();
-    write_dataset(&t.0, &inp, &b, false).unwrap();
-    let line = std::fs::read_to_string(t.0.join(JSONL_FILE)).unwrap();
+    let (_owner, t) = dataset_dir();
+    write_dataset(&t, &inp, &b, false).unwrap();
+    let line = std::fs::read_to_string(t.join(JSONL_FILE)).unwrap();
     assert_eq!(line.lines().count(), 1);
     let row = parse_json(line.lines().next().unwrap());
     assert_eq!(as_str(get(&row, "complex_id")), "a\"b\\c é");
@@ -939,15 +934,15 @@ fn identical_coordinates_within_a_build_keep_the_lowest_id() {
 
 fn write_refuses_existing_manifest_unless_overwrite_and_invalidates_first() {
     let (inp, b) = sample_build();
-    let t = TempDir::new();
-    write_dataset(&t.0, &inp, &b, false).unwrap();
-    let first = std::fs::read_to_string(t.0.join(MANIFEST_FILE)).unwrap();
+    let (_owner, t) = dataset_dir();
+    write_dataset(&t, &inp, &b, false).unwrap();
+    let first = std::fs::read_to_string(t.join(MANIFEST_FILE)).unwrap();
     assert!(matches!(
-        write_dataset(&t.0, &inp, &b, false),
+        write_dataset(&t, &inp, &b, false),
         Err(DatasetError::AlreadyExists)
     ));
     assert_eq!(
-        std::fs::read_to_string(t.0.join(MANIFEST_FILE)).unwrap(),
+        std::fs::read_to_string(t.join(MANIFEST_FILE)).unwrap(),
         first,
         "refusal changes nothing"
     );
@@ -956,12 +951,12 @@ fn write_refuses_existing_manifest_unless_overwrite_and_invalidates_first() {
         decoys: b.decoys[..2].to_vec(),
         ..b.clone()
     };
-    let m = write_dataset(&t.0, &inp, &fewer, true).unwrap();
+    let m = write_dataset(&t, &inp, &fewer, true).unwrap();
     assert_eq!(m.record_count, 2);
-    let second = std::fs::read_to_string(t.0.join(MANIFEST_FILE)).unwrap();
+    let second = std::fs::read_to_string(t.join(MANIFEST_FILE)).unwrap();
     assert_ne!(first, second);
     assert_eq!(
-        std::fs::read_to_string(t.0.join(JSONL_FILE))
+        std::fs::read_to_string(t.join(JSONL_FILE))
             .unwrap()
             .lines()
             .count(),
@@ -970,47 +965,48 @@ fn write_refuses_existing_manifest_unless_overwrite_and_invalidates_first() {
     for f in &m.files {
         assert_eq!(
             f.sha256,
-            sha256_hex(&std::fs::read(t.0.join(&f.name)).unwrap())
+            sha256_hex(&std::fs::read(t.join(&f.name)).unwrap())
         );
     }
 }
 
 fn write_rejects_decoys_that_do_not_match_their_hash_or_input() {
     let (inp, b) = sample_build();
-    let t = TempDir::new();
+    let (_owner, t) = dataset_dir();
     let mut tampered = b.clone();
     tampered.decoys[0].atom_coords[0].x += 0.5;
-    assert!(write_dataset(&t.0, &inp, &tampered, false).is_err());
+    assert!(write_dataset(&t, &inp, &tampered, false).is_err());
     let mut other = b.clone();
     other.decoys[0].record.provenance.backend = "cuda".into();
-    assert!(write_dataset(&t.0, &inp, &other, false).is_err());
+    assert!(write_dataset(&t, &inp, &other, false).is_err());
     assert!(
-        !t.0.join(MANIFEST_FILE).exists(),
+        !t.join(MANIFEST_FILE).exists(),
         "no manifest for a refused write"
     );
 }
 
 fn concurrent_write_dataset_is_exclusive_and_consistent() {
     let (inp, b) = sample_build();
-    let t = std::sync::Arc::new(TempDir::new());
-    let handles: Vec<_> = (0..6)
-        .map(|_| {
-            let (t, inp, b) = (t.clone(), inp.clone(), b.clone());
-            std::thread::spawn(move || write_dataset(&t.0, &inp, &b, false))
-        })
-        .collect();
+    let (_owner, t) = dataset_dir();
     let mut successes = 0usize;
     let mut blocked = 0usize;
-    for h in handles {
-        match h.join().unwrap() {
-            Ok(_) => successes += 1,
-            Err(DatasetError::AlreadyExists | DatasetError::PublishLocked) => blocked += 1,
-            Err(other) => panic!("unexpected error: {other:?}"),
+    // The scope joins every spawned writer before a panic, an unexpected error
+    // or a failed spawn unwinds past the scratch directory owner.
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..6)
+            .map(|_| s.spawn(|| write_dataset(&t, &inp, &b, false)))
+            .collect();
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(_) => successes += 1,
+                Err(DatasetError::AlreadyExists | DatasetError::PublishLocked) => blocked += 1,
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
         }
-    }
+    });
     assert_eq!(successes, 1);
     assert_eq!(blocked, 5);
-    let mut entries: Vec<_> = std::fs::read_dir(&t.0)
+    let mut entries: Vec<_> = std::fs::read_dir(&t)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
@@ -1018,32 +1014,32 @@ fn concurrent_write_dataset_is_exclusive_and_consistent() {
     assert_eq!(entries, vec![JSONL_FILE, SDF_FILE, MANIFEST_FILE]);
 
     // Lock contention fails closed regardless of overwrite until explicitly cleared.
-    let t_locked = TempDir::new();
-    std::fs::create_dir_all(&t_locked.0).unwrap();
-    std::fs::write(t_locked.0.join(PUBLISH_LOCK_FILE), b"99999999\n").unwrap();
+    let (_locked_owner, t_locked) = dataset_dir();
+    std::fs::create_dir_all(&t_locked).unwrap();
+    std::fs::write(t_locked.join(PUBLISH_LOCK_FILE), b"99999999\n").unwrap();
     assert!(matches!(
-        write_dataset(&t_locked.0, &inp, &b, false),
+        write_dataset(&t_locked, &inp, &b, false),
         Err(DatasetError::PublishLocked)
     ));
     assert!(matches!(
-        write_dataset(&t_locked.0, &inp, &b, true),
+        write_dataset(&t_locked, &inp, &b, true),
         Err(DatasetError::PublishLocked)
     ));
-    assert!(clear_publish_lock(&t_locked.0).unwrap());
-    assert!(!clear_publish_lock(&t_locked.0).unwrap());
-    let m = write_dataset(&t_locked.0, &inp, &b, false).unwrap();
+    assert!(clear_publish_lock(&t_locked).unwrap());
+    assert!(!clear_publish_lock(&t_locked).unwrap());
+    let m = write_dataset(&t_locked, &inp, &b, false).unwrap();
     assert_eq!(m.record_count, b.decoys.len());
-    assert!(!t_locked.0.join(PUBLISH_LOCK_FILE).exists());
+    assert!(!t_locked.join(PUBLISH_LOCK_FILE).exists());
 }
 
 fn empty_build_writes_valid_empty_files_and_shortfalls_in_manifest() {
     let inp = input("c");
     let b = build_decoys(&inp, &[], &rmsd_cfg(&[(0.0, 1.0), (1.0, 2.0)], 2)).unwrap();
-    let t = TempDir::new();
-    let m = write_dataset(&t.0, &inp, &b, false).unwrap();
+    let (_owner, t) = dataset_dir();
+    let m = write_dataset(&t, &inp, &b, false).unwrap();
     assert_eq!(m.record_count, 0);
-    assert_eq!(std::fs::read(t.0.join(JSONL_FILE)).unwrap().len(), 0);
-    let manifest = std::fs::read_to_string(t.0.join(MANIFEST_FILE)).unwrap();
+    assert_eq!(std::fs::read(t.join(JSONL_FILE)).unwrap().len(), 0);
+    let manifest = std::fs::read_to_string(t.join(MANIFEST_FILE)).unwrap();
     parse_json_with_arrays(&manifest);
     assert!(manifest.contains("\"requested\": 2, \"found\": 0"));
 }

@@ -8,10 +8,9 @@ pub(crate) mod resident_abi;
 pub(crate) mod lga;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub use lga::{
-    estimate_resident_lga_device_bytes, run_resident_lga, run_resident_s0_lga,
-    ResidentLgaAccounting, ResidentLgaCandidate, ResidentLgaFailure, ResidentLgaOptions,
-    ResidentLgaResult, ResidentLgaSearch, ResidentLgaStop, ResidentLgaTiming, ResidentLgaWork,
-    ResidentS0LgaResult,
+    estimate_resident_lga_device_bytes, run_resident_lga, ResidentLgaAccounting,
+    ResidentLgaCandidate, ResidentLgaFailure, ResidentLgaOptions, ResidentLgaResult,
+    ResidentLgaSearch, ResidentLgaStop, ResidentLgaTiming, ResidentLgaWork,
 };
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -21,9 +20,9 @@ mod resident_layout;
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub use resident_csa::{
-    run_resident_csa, run_resident_s0_csa, ResidentCsaAccounting, ResidentCsaCandidate,
-    ResidentCsaFailure, ResidentCsaOptions, ResidentCsaParentSelection, ResidentCsaResult,
-    ResidentCsaSearch, ResidentCsaStop, ResidentCsaTiming, ResidentCsaWork, ResidentS0CsaResult,
+    run_resident_csa, ResidentCsaAccounting, ResidentCsaCandidate, ResidentCsaFailure,
+    ResidentCsaOptions, ResidentCsaParentSelection, ResidentCsaResult, ResidentCsaSearch,
+    ResidentCsaStop, ResidentCsaTiming, ResidentCsaWork,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,7 +442,7 @@ mod tests {
                     *dest = src.to_bits();
                 }
             }
-            for (logical, row) in order.iter().zip(xyz.chunks_exact(3)) {
+            for (logical, row) in order.iter().zip(xyz.as_chunks::<3>().0) {
                 let start = *logical as usize * 3;
                 assert!(physical[start..start + 3]
                     .iter()
@@ -555,6 +554,31 @@ mod device_tests {
         assert_eq!(
             grid.select_population(plan, &coords, &ranks).unwrap().0,
             [Some(0), Some(1), Some(2), None, None, None]
+        );
+        // The session entry point reuses one workspace across both modes.
+        let mut direct = None;
+        let mut plan = DiversityPlan {
+            mode: DiversityMode::CsaBank,
+            atoms: 1,
+            initial: 0,
+            capacity: 2,
+            cutoff: 0.5,
+        };
+        let mut select = |plan, xs: [f64; 3], ranks: [u32; 3]| {
+            let xyz: Vec<_> = xs.into_iter().flat_map(|x| [x, 0.0, 0.0]).collect();
+            session
+                .select_population_cached(&mut direct, plan, &xyz, &ranks)
+                .unwrap()
+                .0
+        };
+        assert_eq!(
+            select(plan, [2.0, 2.25, 6.0], [2, 1, 0]),
+            [Some(0), Some(0), Some(1)]
+        );
+        plan.mode = DiversityMode::OrderedArchive;
+        assert_eq!(
+            select(plan, [6.0, 2.25, 2.0], [0, 1, 2]),
+            [Some(0), Some(1), None]
         );
     }
 }

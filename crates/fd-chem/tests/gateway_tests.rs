@@ -1590,13 +1590,13 @@ fn pdb_truncated_coordinate_field_is_rejected() {
     assert_eq!(&line[46..54], "  36.895");
     assert!(parse_pdb_raw_records(line.as_bytes(), PdbDialect::Pdb).is_ok());
     // Cut mid-z (byte 53): must not silently become 36.89.
-    let error = parse_pdb_raw_records(line[..53].as_bytes(), PdbDialect::Pdb).unwrap_err();
+    let error = parse_pdb_raw_records(&line.as_bytes()[..53], PdbDialect::Pdb).unwrap_err();
     assert!(matches!(
         error.kind,
         PdbErrorKind::MissingField { field: "z" }
     ));
     // Trailing optional columns may still be absent.
-    assert!(parse_pdb_raw_records(line[..54].as_bytes(), PdbDialect::Pdb).is_ok());
+    assert!(parse_pdb_raw_records(&line.as_bytes()[..54], PdbDialect::Pdb).is_ok());
 }
 
 fn pdbqt_atom_with_charge(charge: f64) -> String {

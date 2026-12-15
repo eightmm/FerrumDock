@@ -16,14 +16,14 @@ use fd_scoring::{
 #[allow(dead_code)]
 #[path = "../src/json_min.rs"]
 mod json_min;
-use json_min::{into_object, take, take_number, take_string, Parser, Value};
+use json_min::{into_object, take, take_number, Parser, Value};
 
-fn bin(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
+
+mod support;
+use support::{assert_success, run as bin};
 
 fn complex_file(id: &str, name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -32,12 +32,104 @@ fn complex_file(id: &str, name: &str) -> PathBuf {
         .join(name)
 }
 
-fn temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("ferrumdock-dock-{label}-{}", std::process::id()));
-    if dir.exists() {
-        fs::remove_dir_all(&dir).unwrap();
-    }
-    dir
+/// `command --receptor R --ligand L` on fixture `id`, then `options`.
+fn complex_argv(id: &str, command: &str, options: &[&str]) -> Vec<String> {
+    let receptor = complex_file(id, "receptor.fdmol")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let ligand = complex_file(id, "ligand.fdmol")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let prefix = [command, "--receptor", &receptor, "--ligand", &ligand];
+    [&prefix[..], options]
+        .concat()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `dock` on fixture `id` with its `--box-json` and `--out-dir`, then `options`.
+fn box_argv(id: &str, out_dir: &Path, options: &[&str]) -> Vec<String> {
+    let box_json = complex_file(id, "box.json").to_str().unwrap().to_owned();
+    let out_dir = out_dir.to_str().unwrap().to_owned();
+    let prefix = ["--box-json", &box_json, "--out-dir", &out_dir];
+    complex_argv(id, "dock", &[&prefix[..], options].concat())
+}
+
+fn run_argv(args: &[String]) -> Output {
+    bin(&args.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn run_complex(id: &str, command: &str, options: &[&str]) -> Output {
+    run_argv(&complex_argv(id, command, options))
+}
+
+fn dock_box(id: &str, out_dir: &Path, options: &[&str]) -> Output {
+    run_argv(&box_argv(id, out_dir, options))
+}
+
+/// Docks 3PTB in an explicit `--center`/`--size` box into `out_dir`, then `options`.
+fn dock_3ptb_at(center: &str, size: &str, out_dir: &Path, options: &[&str]) -> Output {
+    let out_dir = out_dir.to_str().unwrap();
+    let prefix = ["--center", center, "--size", size, "--out-dir", out_dir];
+    run_complex("3ptb", "dock", &[&prefix[..], options].concat())
+}
+
+/// The search-effort flag group, in the order every caller passes it.
+fn effort<'a>(
+    seed: &'a str,
+    exhaustiveness: &'a str,
+    mc_steps: &'a str,
+    local_evals: &'a str,
+) -> [&'a str; 8] {
+    [
+        "--seed",
+        seed,
+        "--exhaustiveness",
+        exhaustiveness,
+        "--mc-steps",
+        mc_steps,
+        "--local-evals",
+        local_evals,
+    ]
+}
+
+/// The mode-count, optimizer, backend and grid-spacing flag group.
+fn mode_flags<'a>(
+    num_modes: &'a str,
+    optimizer: &'a str,
+    backend: &'a str,
+    spacing: &'a str,
+) -> [&'a str; 8] {
+    [
+        "--num-modes",
+        num_modes,
+        "--optimizer",
+        optimizer,
+        "--backend",
+        backend,
+        "--spacing",
+        spacing,
+    ]
+}
+
+const SDF_COUNTS_3PTB: &str = " 12 12  0  0  0  0  0  0  0  0999 V2000\n";
+const SDF_COUNTS_10GS: &str = " 39 40  0  0  0  0  0  0  0  0999 V2000\n";
+
+/// `(id, atoms, branches, SDF counts line, grid spacing)` of the live GPU pairs.
+const GPU_COMPLEXES: [(&str, usize, usize, &str, &str); 2] = [
+    ("3ptb", 12, 1, SDF_COUNTS_3PTB, "0.5"),
+    ("10gs", 39, 16, SDF_COUNTS_10GS, "0.75"),
+];
+
+/// An exclusively owned directory and its uncreated `out` destination, which
+/// lives only as long as the owner.
+fn temp_dir(label: &str) -> (Scratch, PathBuf) {
+    let owner = Scratch::new(&format!("ferrumdock-dock-{label}"));
+    let out = owner.0.join("out");
+    (owner, out)
 }
 
 /// Extract heavy-atom `[x, y, z]` coordinates from `crystal_ligand_heavy.json`.
@@ -160,42 +252,21 @@ fn verify_complex_outputs(
     (reported, crystal_rmsd)
 }
 
+fn verify_3ptb_outputs(dir: &Path, backend: &str, optimizer: &str) -> (f64, f64) {
+    verify_complex_outputs(dir, "3ptb", backend, optimizer, 12, 1, SDF_COUNTS_3PTB)
+}
+
 #[test]
 fn dock_3ptb_end_to_end_is_deterministic_and_preserves_identity() {
-    let dir_a = temp_dir("3ptb-a");
-    let dir_b = temp_dir("3ptb-b");
-    let receptor = complex_file("3ptb", "receptor.fdmol");
-    let ligand = complex_file("3ptb", "ligand.fdmol");
-    let box_json = complex_file("3ptb", "box.json");
+    let (_dir_a_owner, dir_a) = temp_dir("3ptb-a");
+    let (_dir_b_owner, dir_b) = temp_dir("3ptb-b");
 
     let run_3ptb = |out_dir: &Path| {
-        bin(&[
-            "dock",
-            "--receptor",
-            receptor.to_str().unwrap(),
-            "--ligand",
-            ligand.to_str().unwrap(),
-            "--box-json",
-            box_json.to_str().unwrap(),
-            "--out-dir",
-            out_dir.to_str().unwrap(),
-            "--seed",
-            "42",
-            "--exhaustiveness",
-            "4",
-            "--mc-steps",
-            "6",
-            "--local-evals",
-            "96",
-            "--num-modes",
-            "5",
-            "--optimizer",
-            "opt00",
-            "--backend",
-            "cpu",
-            "--spacing",
-            "0.5",
-        ])
+        let flags = [
+            effort("42", "4", "6", "96"),
+            mode_flags("5", "opt00", "cpu", "0.5"),
+        ];
+        dock_box("3ptb", out_dir, &flags.concat())
     };
 
     let out_a = run_3ptb(&dir_a);
@@ -224,15 +295,7 @@ fn dock_3ptb_end_to_end_is_deterministic_and_preserves_identity() {
         fs::read_to_string(dir_b.join("scores.tsv")).unwrap()
     );
 
-    let (reported, rmsd) = verify_complex_outputs(
-        &dir_a,
-        "3ptb",
-        "cpu",
-        "opt00",
-        12,
-        1,
-        " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
-    );
+    let (reported, rmsd) = verify_3ptb_outputs(&dir_a, "cpu", "opt00");
     assert!(reported < 0.0, "reported={reported}");
     assert!(rmsd < 15.0, "rmsd={rmsd}");
 
@@ -247,114 +310,43 @@ fn dock_3ptb_end_to_end_is_deterministic_and_preserves_identity() {
     let no_overwrite = run_3ptb(&dir_a);
     assert_eq!(no_overwrite.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&no_overwrite.stderr).contains("--overwrite"));
-
-    fs::remove_dir_all(&dir_a).unwrap();
-    fs::remove_dir_all(&dir_b).unwrap();
 }
 
 #[test]
 fn dock_10gs_quick_budget_lbfgs_writes_all_artifacts() {
-    let dir = temp_dir("10gs-quick");
-    let receptor = complex_file("10gs", "receptor.fdmol");
-    let ligand = complex_file("10gs", "ligand.fdmol");
-    let box_json = complex_file("10gs", "box.json");
+    let (_dir_owner, dir) = temp_dir("10gs-quick");
 
-    let out = bin(&[
-        "dock",
-        "--receptor",
-        receptor.to_str().unwrap(),
-        "--ligand",
-        ligand.to_str().unwrap(),
-        "--box-json",
-        box_json.to_str().unwrap(),
-        "--out-dir",
-        dir.to_str().unwrap(),
-        "--seed",
-        "7",
-        "--exhaustiveness",
-        "2",
-        "--mc-steps",
-        "2",
-        "--local-evals",
-        "32",
-        "--num-modes",
-        "3",
-        "--optimizer",
-        "opt01",
-        "--backend",
-        "cpu",
-        "--spacing",
-        "0.75",
-    ]);
+    let flags = [
+        effort("7", "2", "2", "32"),
+        mode_flags("3", "opt01", "cpu", "0.75"),
+    ];
+    let out = dock_box("10gs", &dir, &flags.concat());
     assert!(
         out.status.success(),
         "10gs dock failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let (_reported, rmsd) = verify_complex_outputs(
-        &dir,
-        "10gs",
-        "cpu",
-        "opt01",
-        39,
-        16,
-        " 39 40  0  0  0  0  0  0  0  0999 V2000\n",
-    );
+    let (_reported, rmsd) =
+        verify_complex_outputs(&dir, "10gs", "cpu", "opt01", 39, 16, SDF_COUNTS_10GS);
     assert!(rmsd < 25.0, "10gs rmsd={rmsd}");
-
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn dock_cpu_optimizer_variants_opt00_to_opt03_comparison_3ptb() {
-    let receptor = complex_file("3ptb", "receptor.fdmol");
-    let ligand = complex_file("3ptb", "ligand.fdmol");
-    let box_json = complex_file("3ptb", "box.json");
-
     for opt in ["opt00", "opt01", "opt02", "opt03"] {
-        let dir = temp_dir(&format!("3ptb-{opt}"));
-        let out = bin(&[
-            "dock",
-            "--receptor",
-            receptor.to_str().unwrap(),
-            "--ligand",
-            ligand.to_str().unwrap(),
-            "--box-json",
-            box_json.to_str().unwrap(),
-            "--out-dir",
-            dir.to_str().unwrap(),
-            "--seed",
-            "42",
-            "--exhaustiveness",
-            "2",
-            "--mc-steps",
-            "4",
-            "--local-evals",
-            "64",
-            "--num-modes",
-            "3",
-            "--optimizer",
-            opt,
-            "--backend",
-            "cpu",
-            "--spacing",
-            "0.75",
-        ]);
+        let (_dir_owner, dir) = temp_dir(&format!("3ptb-{opt}"));
+        let flags = [
+            effort("42", "2", "4", "64"),
+            mode_flags("3", opt, "cpu", "0.75"),
+        ];
+        let out = dock_box("3ptb", &dir, &flags.concat());
         assert!(
             out.status.success(),
             "3ptb {opt} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let (reported, rmsd) = verify_complex_outputs(
-            &dir,
-            "3ptb",
-            "cpu",
-            opt,
-            12,
-            1,
-            " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
-        );
+        let (reported, rmsd) = verify_3ptb_outputs(&dir, "cpu", opt);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let evals = stdout
             .lines()
@@ -367,35 +359,14 @@ fn dock_cpu_optimizer_variants_opt00_to_opt03_comparison_3ptb() {
         eprintln!(
             "3PTB CPU {opt}: best_reported={reported:.4} kcal/mol, crystal_rmsd={rmsd:.3} A, evals={evals}, total_ms={total_ms}"
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 }
 
 #[test]
 fn dock_3ptb_vinardo_cpu_reports_its_profile_and_differs_from_vina() {
-    let receptor = complex_file("3ptb", "receptor.fdmol");
-    let ligand = complex_file("3ptb", "ligand.fdmol");
-    let box_json = complex_file("3ptb", "box.json");
     let run_profile = |profile: &str| {
-        let dir = temp_dir(&format!("3ptb-{profile}-profile"));
-        let out = bin(&[
-            "dock",
-            "--receptor",
-            receptor.to_str().unwrap(),
-            "--ligand",
-            ligand.to_str().unwrap(),
-            "--box-json",
-            box_json.to_str().unwrap(),
-            "--out-dir",
-            dir.to_str().unwrap(),
-            "--seed",
-            "42",
-            "--exhaustiveness",
-            "2",
-            "--mc-steps",
-            "4",
-            "--local-evals",
-            "64",
+        let (owner, dir) = temp_dir(&format!("3ptb-{profile}-profile"));
+        let tail = [
             "--num-modes",
             "3",
             "--optimizer",
@@ -404,16 +375,22 @@ fn dock_3ptb_vinardo_cpu_reports_its_profile_and_differs_from_vina() {
             profile,
             "--spacing",
             "0.75",
-        ]);
+        ];
+        let flags = [effort("42", "2", "4", "64"), tail];
+        let out = dock_box("3ptb", &dir, &flags.concat());
         assert!(
             out.status.success(),
             "{profile}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        (dir, String::from_utf8_lossy(&out.stdout).into_owned())
+        (
+            owner,
+            dir,
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
     };
-    let (vina_dir, vina_out) = run_profile("vina");
-    let (vinardo_dir, vinardo_out) = run_profile("vinardo");
+    let (_vina_owner, vina_dir, vina_out) = run_profile("vina");
+    let (_vinardo_owner, vinardo_dir, vinardo_out) = run_profile("vinardo");
     assert!(vina_out.lines().any(|l| l == "scoring = vina"));
     assert!(vinardo_out.lines().any(|l| l == "scoring = vinardo"));
     let manifest = fs::read_to_string(vinardo_dir.join("manifest.json")).unwrap();
@@ -422,15 +399,7 @@ fn dock_3ptb_vinardo_cpu_reports_its_profile_and_differs_from_vina() {
     assert!(fs::read_to_string(vina_dir.join("manifest.json"))
         .unwrap()
         .contains("\"scoring_profile\": \"vina\""));
-    let (reported, rmsd) = verify_complex_outputs(
-        &vinardo_dir,
-        "3ptb",
-        "cpu",
-        "opt01",
-        12,
-        1,
-        " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
-    );
+    let (reported, rmsd) = verify_3ptb_outputs(&vinardo_dir, "cpu", "opt01");
     assert!(reported < 0.0, "vinardo reported={reported}");
     assert!(rmsd.is_finite());
     assert_ne!(
@@ -438,176 +407,82 @@ fn dock_3ptb_vinardo_cpu_reports_its_profile_and_differs_from_vina() {
         fs::read_to_string(vinardo_dir.join("scores.tsv")).unwrap(),
         "profiles must produce different energies"
     );
-    fs::remove_dir_all(&vina_dir).unwrap();
-    fs::remove_dir_all(&vinardo_dir).unwrap();
 }
 
 #[test]
 fn dock_cuda_error_boundaries_and_tiny_box_no_valid_pose() {
-    let dir_cuda_opt = temp_dir("cuda-bad-opt");
-    let receptor = complex_file("3ptb", "receptor.fdmol");
-    let ligand = complex_file("3ptb", "ligand.fdmol");
+    let (_dir_cuda_opt_owner, dir_cuda_opt) = temp_dir("cuda-bad-opt");
 
     // An unknown scoring profile is a usage error that writes nothing, on any backend.
     for backend in ["cpu", "cuda"] {
-        let bad_scoring = bin(&[
-            "dock",
-            "--receptor",
-            receptor.to_str().unwrap(),
-            "--ligand",
-            ligand.to_str().unwrap(),
-            "--center",
+        let bad_scoring = dock_3ptb_at(
             "-1.8555,14.366,16.748",
-            "--size",
             "20,20,20",
-            "--out-dir",
-            dir_cuda_opt.to_str().unwrap(),
-            "--backend",
-            backend,
-            "--scoring",
-            "gnina",
-        ]);
+            &dir_cuda_opt,
+            &["--backend", backend, "--scoring", "gnina"],
+        );
         assert_eq!(bad_scoring.status.code(), Some(2), "{backend}");
         assert!(String::from_utf8_lossy(&bad_scoring.stderr).contains("vina, vinardo"));
         assert!(!dir_cuda_opt.exists());
     }
 
     // Invalid CUDA device ordinal must fail explicitly (exit 1) and never fall back to CPU.
-    let dir_cuda_ord = temp_dir("cuda-bad-ordinal");
-    let bad_ord = bin(&[
-        "dock",
-        "--receptor",
-        receptor.to_str().unwrap(),
-        "--ligand",
-        ligand.to_str().unwrap(),
-        "--center",
+    let (_dir_cuda_ord_owner, dir_cuda_ord) = temp_dir("cuda-bad-ordinal");
+    let bad_ord = dock_3ptb_at(
         "-1.8555,14.366,16.748",
-        "--size",
         "20,20,20",
-        "--out-dir",
-        dir_cuda_ord.to_str().unwrap(),
-        "--backend",
-        "cuda",
-        "--device-ordinal",
-        "9999",
-    ]);
+        &dir_cuda_ord,
+        &["--backend", "cuda", "--device-ordinal", "9999"],
+    );
     assert_eq!(bad_ord.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&bad_ord.stderr).contains("CPU fallback is disabled"));
     assert!(!dir_cuda_ord.exists());
 
     // Box too small for any heavy-atom placement triggers explicit no_valid_pose (exit 1).
-    let dir_empty = temp_dir("no-valid-pose");
-    let empty_out = bin(&[
-        "dock",
-        "--receptor",
-        receptor.to_str().unwrap(),
-        "--ligand",
-        ligand.to_str().unwrap(),
-        "--center",
+    let (_dir_empty_owner, dir_empty) = temp_dir("no-valid-pose");
+    let empty_flags = [
+        &effort("1", "1", "1", "8")[..],
+        &["--optimizer", "opt02", "--spacing", "0.5"],
+    ];
+    let empty_out = dock_3ptb_at(
         "-1.8555,14.366,16.748",
-        "--size",
         "0.5,0.5,0.5",
-        "--out-dir",
-        dir_empty.to_str().unwrap(),
-        "--seed",
-        "1",
-        "--exhaustiveness",
-        "1",
-        "--mc-steps",
-        "1",
-        "--local-evals",
-        "8",
-        "--optimizer",
-        "opt02",
-        "--spacing",
-        "0.5",
-    ]);
+        &dir_empty,
+        &empty_flags.concat(),
+    );
     assert_eq!(empty_out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&empty_out.stderr).contains("no_valid_pose"));
     let manifest_text = fs::read_to_string(dir_empty.join("manifest.json")).unwrap();
     assert!(manifest_text.contains("\"status\": \"no_valid_pose\""));
     assert!(!dir_empty.join("poses.pdbqt").exists());
     assert!(!dir_empty.join("poses.sdf").exists());
-    fs::remove_dir_all(&dir_empty).unwrap();
 }
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
 fn live_gpu_dock_3ptb_rust_kernels_reports_rust_bundled_provenance() {
-    let dir = temp_dir("gpu-3ptb-rust");
-    let output = bin(&[
-        "dock",
-        "--receptor",
-        complex_file("3ptb", "receptor.fdmol").to_str().unwrap(),
-        "--ligand",
-        complex_file("3ptb", "ligand.fdmol").to_str().unwrap(),
-        "--box-json",
-        complex_file("3ptb", "box.json").to_str().unwrap(),
-        "--out-dir",
-        dir.to_str().unwrap(),
-        "--seed",
-        "42",
-        "--exhaustiveness",
-        "4",
-        "--mc-steps",
-        "4",
-        "--local-evals",
-        "64",
-        "--backend",
-        "cuda",
-    ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    verify_complex_outputs(
-        &dir,
-        "3ptb",
-        "cuda",
-        "opt00",
-        12,
-        1,
-        " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
-    );
+    let (_dir_owner, dir) = temp_dir("gpu-3ptb-rust");
+    let flags = [&effort("42", "4", "4", "64")[..], &["--backend", "cuda"]];
+    let output = dock_box("3ptb", &dir, &flags.concat());
+    assert_success(&output);
+    verify_3ptb_outputs(&dir, "cuda", "opt00");
     let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
     assert!(manifest.contains("\"ptx_source\": \"rust-bundled\""));
     assert!(manifest.contains("\"cuda_kernels\": \"rust\""));
     assert!(manifest.contains("\"search_execution\": \"host-mc\""));
     assert!(manifest.contains("\"rng_policy\": \"pcg64-host-v1\""));
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
 fn live_gpu_final_snapshot_bank_3ptb_reports_published_ranks() {
-    let run_dir = temp_dir("gpu-final-snapshot-bank");
-    let receptor = complex_file("3ptb", "receptor.fdmol");
-    let ligand = complex_file("3ptb", "ligand.fdmol");
-    let search_box = complex_file("3ptb", "box.json");
-    let result = bin(&[
-        "dock",
-        "--receptor",
-        receptor.to_str().unwrap(),
-        "--ligand",
-        ligand.to_str().unwrap(),
-        "--box-json",
-        search_box.to_str().unwrap(),
-        "--out-dir",
-        run_dir.to_str().unwrap(),
-        "--backend",
-        "cuda",
-        "--resident-mc",
-        "--seed",
-        "42",
-        "--exhaustiveness",
-        "128",
-        "--mc-steps",
-        "30",
-        "--local-evals",
-        "128",
-        "--audit-resident-mc-admit-final-current",
-    ]);
+    let (_run_dir_owner, run_dir) = temp_dir("gpu-final-snapshot-bank");
+    let flags = [
+        &["--backend", "cuda", "--resident-mc"][..],
+        &effort("42", "128", "30", "128"),
+        &["--audit-resident-mc-admit-final-current"],
+    ];
+    let result = dock_box("3ptb", &run_dir, &flags.concat());
     let stderr = String::from_utf8(result.stderr).unwrap();
     assert!(result.status.success(), "{stderr}");
     assert!(!stderr.contains("FD_RESIDENT_MC_AUDIT\t"));
@@ -643,49 +518,17 @@ fn live_gpu_final_snapshot_bank_3ptb_reports_published_ranks() {
     let manifest = fs::read_to_string(run_dir.join("manifest.json")).unwrap();
     assert!(manifest.contains("\"resident_mc_admit_final_current\": true"));
     assert!(manifest.contains("\"batches_executed\": 3"));
-    fs::remove_dir_all(run_dir).unwrap();
 }
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
 fn live_gpu_dock_3ptb_resident_mc_produces_feasible_poses() {
-    let dir = temp_dir("gpu-3ptb-resident");
-    let output = bin(&[
-        "dock",
-        "--receptor",
-        complex_file("3ptb", "receptor.fdmol").to_str().unwrap(),
-        "--ligand",
-        complex_file("3ptb", "ligand.fdmol").to_str().unwrap(),
-        "--box-json",
-        complex_file("3ptb", "box.json").to_str().unwrap(),
-        "--out-dir",
-        dir.to_str().unwrap(),
-        "--seed",
-        "42",
-        "--exhaustiveness",
-        "4",
-        "--mc-steps",
-        "4",
-        "--local-evals",
-        "64",
-        "--backend",
-        "cuda",
-        "--resident-mc",
-    ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    verify_complex_outputs(
-        &dir,
-        "3ptb",
-        "cuda",
-        "opt00",
-        12,
-        1,
-        " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
-    );
+    let (dir_owner, dir) = temp_dir("gpu-3ptb-resident");
+    let resident = ["--backend", "cuda", "--resident-mc"];
+    let flags = [&effort("42", "4", "4", "64")[..], &resident];
+    let output = dock_box("3ptb", &dir, &flags.concat());
+    assert_success(&output);
+    verify_3ptb_outputs(&dir, "cuda", "opt00");
     let rows = tsv_rows(&dir);
     assert!(!rows.is_empty());
     assert!(rows.iter().all(|row| row["feasible"] == "true"));
@@ -694,94 +537,41 @@ fn live_gpu_dock_3ptb_resident_mc_produces_feasible_poses() {
     assert!(manifest.contains("\"cuda_kernels\": \"rust\""));
     assert!(manifest.contains("\"search_execution\": \"resident-mc\""));
     assert!(manifest.contains("\"rng_policy\": \"pcg32-device-splitmix-v1\""));
-    fs::remove_dir_all(&dir).unwrap();
+    drop(dir_owner);
 
     // Even with a single chain (--exhaustiveness 1), bounded sub-chunks harvest diverse modes.
-    let dir_single = temp_dir("gpu-3ptb-resident-single-chain");
-    let single = bin(&[
-        "dock",
-        "--receptor",
-        complex_file("3ptb", "receptor.fdmol").to_str().unwrap(),
-        "--ligand",
-        complex_file("3ptb", "ligand.fdmol").to_str().unwrap(),
-        "--box-json",
-        complex_file("3ptb", "box.json").to_str().unwrap(),
-        "--out-dir",
-        dir_single.to_str().unwrap(),
-        "--seed",
-        "42",
-        "--exhaustiveness",
-        "1",
-        "--mc-steps",
-        "16",
-        "--local-evals",
-        "64",
-        "--num-modes",
-        "9",
-        "--backend",
-        "cuda",
-        "--resident-mc",
-    ]);
-    assert!(
-        single.status.success(),
-        "{}",
-        String::from_utf8_lossy(&single.stderr)
-    );
+    let (_dir_single_owner, dir_single) = temp_dir("gpu-3ptb-resident-single-chain");
+    let flags = [
+        &effort("42", "1", "16", "64")[..],
+        &["--num-modes", "9"],
+        &resident,
+    ];
+    let single = dock_box("3ptb", &dir_single, &flags.concat());
+    assert_success(&single);
     let single_rows = tsv_rows(&dir_single);
     assert!(
         single_rows.len() > 1,
         "expected sub-chunking to retain > 1 mode with 1 chain, got {}",
         single_rows.len()
     );
-    fs::remove_dir_all(&dir_single).unwrap();
 }
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
 fn live_gpu_dock_3ptb_and_10gs_end_to_end() {
     // 1. 3PTB on live GPU (--backend cuda --optimizer opt00)
-    let dir_3ptb = temp_dir("gpu-3ptb");
-    let out_3ptb = bin(&[
-        "dock",
-        "--receptor",
-        complex_file("3ptb", "receptor.fdmol").to_str().unwrap(),
-        "--ligand",
-        complex_file("3ptb", "ligand.fdmol").to_str().unwrap(),
-        "--box-json",
-        complex_file("3ptb", "box.json").to_str().unwrap(),
-        "--out-dir",
-        dir_3ptb.to_str().unwrap(),
-        "--seed",
-        "42",
-        "--exhaustiveness",
-        "8",
-        "--mc-steps",
-        "16",
-        "--local-evals",
-        "128",
-        "--num-modes",
-        "9",
-        "--optimizer",
-        "opt00",
-        "--backend",
-        "cuda",
-        "--spacing",
-        "0.375",
-    ]);
+    let (dir_3ptb_owner, dir_3ptb) = temp_dir("gpu-3ptb");
+    let flags = [
+        effort("42", "8", "16", "128"),
+        mode_flags("9", "opt00", "cuda", "0.375"),
+    ];
+    let out_3ptb = dock_box("3ptb", &dir_3ptb, &flags.concat());
     assert!(
         out_3ptb.status.success(),
         "GPU 3ptb dock failed: {}",
         String::from_utf8_lossy(&out_3ptb.stderr)
     );
-    let (reported_3ptb, rmsd_3ptb) = verify_complex_outputs(
-        &dir_3ptb,
-        "3ptb",
-        "cuda",
-        "opt00",
-        12,
-        1,
-        " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
-    );
+    let (reported_3ptb, rmsd_3ptb) = verify_3ptb_outputs(&dir_3ptb, "cuda", "opt00");
     let manifest_3ptb = fs::read_to_string(dir_3ptb.join("manifest.json")).unwrap();
     assert!(manifest_3ptb.contains("\"cuda_execution\": {"));
     assert!(reported_3ptb < 0.0, "3ptb GPU reported={reported_3ptb}");
@@ -789,58 +579,28 @@ fn live_gpu_dock_3ptb_and_10gs_end_to_end() {
         "GPU 3PTB E2E: reported={reported_3ptb:.4} kcal/mol, crystal_rmsd={rmsd_3ptb:.3} A\n{}",
         String::from_utf8_lossy(&out_3ptb.stdout)
     );
-    fs::remove_dir_all(&dir_3ptb).unwrap();
+    drop(dir_3ptb_owner);
 
     // 2. 10GS on live GPU (--backend cuda --optimizer opt00)
-    let dir_10gs = temp_dir("gpu-10gs");
-    let out_10gs = bin(&[
-        "dock",
-        "--receptor",
-        complex_file("10gs", "receptor.fdmol").to_str().unwrap(),
-        "--ligand",
-        complex_file("10gs", "ligand.fdmol").to_str().unwrap(),
-        "--box-json",
-        complex_file("10gs", "box.json").to_str().unwrap(),
-        "--out-dir",
-        dir_10gs.to_str().unwrap(),
-        "--seed",
-        "7",
-        "--exhaustiveness",
-        "4",
-        "--mc-steps",
-        "8",
-        "--local-evals",
-        "128",
-        "--num-modes",
-        "5",
-        "--optimizer",
-        "opt00",
-        "--backend",
-        "cuda",
-        "--spacing",
-        "0.5",
-    ]);
+    let (_dir_10gs_owner, dir_10gs) = temp_dir("gpu-10gs");
+    let flags = [
+        effort("7", "4", "8", "128"),
+        mode_flags("5", "opt00", "cuda", "0.5"),
+    ];
+    let out_10gs = dock_box("10gs", &dir_10gs, &flags.concat());
     assert!(
         out_10gs.status.success(),
         "GPU 10gs dock failed: {}",
         String::from_utf8_lossy(&out_10gs.stderr)
     );
-    let (reported_10gs, rmsd_10gs) = verify_complex_outputs(
-        &dir_10gs,
-        "10gs",
-        "cuda",
-        "opt00",
-        39,
-        16,
-        " 39 40  0  0  0  0  0  0  0  0999 V2000\n",
-    );
+    let (reported_10gs, rmsd_10gs) =
+        verify_complex_outputs(&dir_10gs, "10gs", "cuda", "opt00", 39, 16, SDF_COUNTS_10GS);
     let manifest_10gs = fs::read_to_string(dir_10gs.join("manifest.json")).unwrap();
     assert!(manifest_10gs.contains("\"cuda_execution\": {"));
     eprintln!(
         "GPU 10GS E2E: reported={reported_10gs:.4} kcal/mol, crystal_rmsd={rmsd_10gs:.3} A\n{}",
         String::from_utf8_lossy(&out_10gs.stdout)
     );
-    fs::remove_dir_all(&dir_10gs).unwrap();
 }
 
 fn gpu_dock(
@@ -850,26 +610,9 @@ fn gpu_dock(
     scoring: &str,
     seed: &str,
     spacing: &str,
-) -> (PathBuf, Output) {
-    let dir = temp_dir(&format!("gpu-{label}"));
-    let out = bin(&[
-        "dock",
-        "--receptor",
-        complex_file(id, "receptor.fdmol").to_str().unwrap(),
-        "--ligand",
-        complex_file(id, "ligand.fdmol").to_str().unwrap(),
-        "--box-json",
-        complex_file(id, "box.json").to_str().unwrap(),
-        "--out-dir",
-        dir.to_str().unwrap(),
-        "--seed",
-        seed,
-        "--exhaustiveness",
-        "8",
-        "--mc-steps",
-        "8",
-        "--local-evals",
-        "128",
+) -> (Scratch, PathBuf, Output) {
+    let (owner, dir) = temp_dir(&format!("gpu-{label}"));
+    let tail = [
         "--num-modes",
         "5",
         "--optimizer",
@@ -880,13 +623,15 @@ fn gpu_dock(
         "cuda",
         "--spacing",
         spacing,
-    ]);
+    ];
+    let flags = [&effort(seed, "8", "8", "128")[..], &tail];
+    let out = dock_box(id, &dir, &flags.concat());
     assert!(
         out.status.success(),
         "GPU {id} {optimizer} {scoring} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    (dir, out)
+    (owner, dir, out)
 }
 
 fn assert_gpu_manifest(dir: &Path, scoring: &str) {
@@ -907,24 +652,9 @@ fn assert_gpu_manifest(dir: &Path, scoring: &str) {
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
 fn live_gpu_all_optimizers_dock_3ptb_and_10gs_with_device_grid() {
-    for (id, atoms, branches, counts, spacing) in [
-        (
-            "3ptb",
-            12,
-            1,
-            " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
-            "0.5",
-        ),
-        (
-            "10gs",
-            39,
-            16,
-            " 39 40  0  0  0  0  0  0  0  0999 V2000\n",
-            "0.75",
-        ),
-    ] {
+    for (id, atoms, branches, counts, spacing) in GPU_COMPLEXES {
         for optimizer in ["opt00", "opt01", "opt02", "opt03"] {
-            let (dir, out) = gpu_dock(
+            let (_dir_owner, dir, out) = gpu_dock(
                 &format!("{id}-{optimizer}"),
                 id,
                 optimizer,
@@ -940,7 +670,6 @@ fn live_gpu_all_optimizers_dock_3ptb_and_10gs_with_device_grid() {
                 "GPU {id} {optimizer}: reported={reported:.4} kcal/mol, crystal_rmsd={rmsd:.3} A\n{}",
                 String::from_utf8_lossy(&out.stdout)
             );
-            fs::remove_dir_all(&dir).unwrap();
         }
     }
 }
@@ -948,23 +677,8 @@ fn live_gpu_all_optimizers_dock_3ptb_and_10gs_with_device_grid() {
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
 fn live_gpu_vinardo_end_to_end_on_3ptb_and_10gs() {
-    for (id, atoms, branches, counts, spacing) in [
-        (
-            "3ptb",
-            12,
-            1,
-            " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
-            "0.5",
-        ),
-        (
-            "10gs",
-            39,
-            16,
-            " 39 40  0  0  0  0  0  0  0  0999 V2000\n",
-            "0.75",
-        ),
-    ] {
-        let (dir, out) = gpu_dock(
+    for (id, atoms, branches, counts, spacing) in GPU_COMPLEXES {
+        let (_dir_owner, dir, out) = gpu_dock(
             &format!("{id}-vinardo"),
             id,
             "opt02",
@@ -981,7 +695,6 @@ fn live_gpu_vinardo_end_to_end_on_3ptb_and_10gs() {
         eprintln!(
             "GPU {id} vinardo: reported={reported:.4} kcal/mol, crystal_rmsd={rmsd:.3} A\n{stdout}"
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -1019,20 +732,6 @@ fn pdbqt_heavy_models(dir: &Path) -> Vec<Vec<[f64; 3]>> {
         .collect()
 }
 
-fn run_3ptb(command: &str, options: &[&str]) -> Output {
-    let receptor = complex_file("3ptb", "receptor.fdmol");
-    let ligand = complex_file("3ptb", "ligand.fdmol");
-    let mut args = vec![
-        command,
-        "--receptor",
-        receptor.to_str().unwrap(),
-        "--ligand",
-        ligand.to_str().unwrap(),
-    ];
-    args.extend_from_slice(options);
-    bin(&args)
-}
-
 fn run_3ptb_refine(
     out_dir: &Path,
     backend: &str,
@@ -1042,20 +741,8 @@ fn run_3ptb_refine(
     budget: (&str, &str, &str, &str),
 ) -> Output {
     let (exhaustiveness, mc_steps, local_evals, num_modes) = budget;
-    let box_json = complex_file("3ptb", "box.json");
-    let mut args = vec![
-        "--box-json",
-        box_json.to_str().unwrap(),
-        "--out-dir",
-        out_dir.to_str().unwrap(),
-        "--seed",
-        "42",
-        "--exhaustiveness",
-        exhaustiveness,
-        "--mc-steps",
-        mc_steps,
-        "--local-evals",
-        local_evals,
+    let mut args = effort("42", exhaustiveness, mc_steps, local_evals).to_vec();
+    args.extend([
         "--num-modes",
         num_modes,
         "--optimizer",
@@ -1066,12 +753,12 @@ fn run_3ptb_refine(
         backend,
         "--spacing",
         "0.375",
-    ];
+    ]);
     if let Some(mode) = refine_direct {
         args.push("--refine-direct");
         args.push(mode);
     }
-    run_3ptb("dock", &args)
+    dock_box("3ptb", out_dir, &args)
 }
 
 fn verify_refined_3ptb_outputs(
@@ -1081,15 +768,7 @@ fn verify_refined_3ptb_outputs(
     scoring: &str,
     refine_mode: &str,
 ) -> (f64, f64, f64, f64) {
-    let (reported, rmsd) = verify_complex_outputs(
-        dir,
-        "3ptb",
-        backend,
-        optimizer,
-        12,
-        1,
-        " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
-    );
+    let (reported, rmsd) = verify_3ptb_outputs(dir, backend, optimizer);
     let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
     assert!(manifest.contains(&format!("\"scoring_profile\": \"{scoring}\"")));
     assert!(manifest.contains(&format!("\"refine_direct\": \"{refine_mode}\"")));
@@ -1214,16 +893,18 @@ fn verify_refined_3ptb_outputs(
 fn dock_3ptb_refine_direct_cpu_vina_and_vinardo() {
     let cpu_budget = ("2", "3", "48", "3");
     for scoring in ["vina", "vinardo"] {
-        let dir_default = temp_dir(&format!("3ptb-refine-default-{scoring}"));
-        let dir_none = temp_dir(&format!("3ptb-refine-none-{scoring}"));
-        let dir_rescore = temp_dir(&format!("3ptb-refine-rescore-{scoring}"));
-        let dir_min_a = temp_dir(&format!("3ptb-refine-min-a-{scoring}"));
-        let dir_min_b = temp_dir(&format!("3ptb-refine-min-b-{scoring}"));
+        let (_dir_default_owner, dir_default) = temp_dir(&format!("3ptb-refine-default-{scoring}"));
+        let (_dir_none_owner, dir_none) = temp_dir(&format!("3ptb-refine-none-{scoring}"));
+        let (_dir_rescore_owner, dir_rescore) = temp_dir(&format!("3ptb-refine-rescore-{scoring}"));
+        let (_dir_min_a_owner, dir_min_a) = temp_dir(&format!("3ptb-refine-min-a-{scoring}"));
+        let (_dir_min_b_owner, dir_min_b) = temp_dir(&format!("3ptb-refine-min-b-{scoring}"));
 
-        let out_default = run_3ptb_refine(&dir_default, "cpu", "opt00", scoring, None, cpu_budget);
+        let refine = |dir: &Path, mode: Option<&str>| {
+            run_3ptb_refine(dir, "cpu", "opt00", scoring, mode, cpu_budget)
+        };
+        let out_default = refine(&dir_default, None);
         assert!(out_default.status.success());
-        let out_none =
-            run_3ptb_refine(&dir_none, "cpu", "opt00", scoring, Some("none"), cpu_budget);
+        let out_none = refine(&dir_none, Some("none"));
         assert!(out_none.status.success());
 
         // Default and explicit `--refine-direct none` are bit-identical.
@@ -1243,14 +924,7 @@ fn dock_3ptb_refine_direct_cpu_vina_and_vinardo() {
             .unwrap()
             .contains("direct_reported_score"));
 
-        let out_rescore = run_3ptb_refine(
-            &dir_rescore,
-            "cpu",
-            "opt00",
-            scoring,
-            Some("rescore"),
-            cpu_budget,
-        );
+        let out_rescore = refine(&dir_rescore, Some("rescore"));
         assert!(
             out_rescore.status.success(),
             "rescore {scoring} failed: {}",
@@ -1268,27 +942,13 @@ fn dock_3ptb_refine_direct_cpu_vina_and_vinardo() {
             "{scoring}: grid intermolecular ({rescore_g_inter}) should exceed direct ({rescore_d_inter})"
         );
 
-        let out_min_a = run_3ptb_refine(
-            &dir_min_a,
-            "cpu",
-            "opt00",
-            scoring,
-            Some("minimize"),
-            cpu_budget,
-        );
+        let out_min_a = refine(&dir_min_a, Some("minimize"));
         assert!(
             out_min_a.status.success(),
             "minimize {scoring} failed: {}",
             String::from_utf8_lossy(&out_min_a.stderr)
         );
-        let out_min_b = run_3ptb_refine(
-            &dir_min_b,
-            "cpu",
-            "opt00",
-            scoring,
-            Some("minimize"),
-            cpu_budget,
-        );
+        let out_min_b = refine(&dir_min_b, Some("minimize"));
         assert!(out_min_b.status.success());
 
         // Determinism of minimize outputs and manifest config_sha256 / poses.
@@ -1328,27 +988,16 @@ fn dock_3ptb_refine_direct_cpu_vina_and_vinardo() {
             "CPU 3PTB {scoring}: none/rescore grid={rescore_grid:.4}, rescore direct={rescore_direct:.4} (bias={:+.4}), minimize grid={min_grid:.4}, minimize direct={min_direct:.4}",
             rescore_grid - rescore_direct
         );
-
-        for d in [dir_default, dir_none, dir_rescore, dir_min_a, dir_min_b] {
-            fs::remove_dir_all(d).unwrap();
-        }
     }
 }
 
 #[test]
 fn dock_3ptb_prefilters_diverse_top_k_before_direct_refinement() {
-    let grid = temp_dir("3ptb-top-k-grid");
-    let rescore = temp_dir("3ptb-top-k-rescore");
-    let minimize = temp_dir("3ptb-top-k-minimize");
-    let box_json = complex_file("3ptb", "box.json");
+    let (_grid_owner, grid) = temp_dir("3ptb-top-k-grid");
+    let (_rescore_owner, rescore) = temp_dir("3ptb-top-k-rescore");
+    let (_minimize_owner, minimize) = temp_dir("3ptb-top-k-minimize");
     let run = |dir: &Path, selection: Option<(&str, &str)>| {
-        let mut args = vec![
-            "--box-json",
-            box_json.to_str().unwrap(),
-            "--out-dir",
-            dir.to_str().unwrap(),
-        ];
-        args.extend(["--seed", "1", "--exhaustiveness", "4", "--mc-steps", "6"]);
+        let mut args = vec!["--seed", "1", "--exhaustiveness", "4", "--mc-steps", "6"];
         args.extend([
             "--local-evals",
             "64",
@@ -1360,7 +1009,7 @@ fn dock_3ptb_prefilters_diverse_top_k_before_direct_refinement() {
         if let Some((mode, k)) = selection {
             args.extend(["--refine-direct", mode, "--refine-top-k", k]);
         }
-        run_3ptb("dock", &args)
+        dock_box("3ptb", dir, &args)
     };
     let invalid = run(&rescore, Some(("rescore", "0")));
     assert_eq!(invalid.status.code(), Some(2));
@@ -1372,11 +1021,7 @@ fn dock_3ptb_prefilters_diverse_top_k_before_direct_refinement() {
         (&minimize, Some(("minimize", "3"))),
     ] {
         let output = run(dir, selection);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
     }
 
     let grid_rows = tsv_rows(&grid);
@@ -1476,9 +1121,6 @@ fn dock_3ptb_prefilters_diverse_top_k_before_direct_refinement() {
         }
     }
     assert!(moved_and_improved);
-    for dir in [grid, rescore, minimize] {
-        fs::remove_dir_all(dir).unwrap();
-    }
 }
 
 #[test]
@@ -1487,12 +1129,8 @@ fn grid_spacing_converges_to_direct_3ptb_crystal_pose() {
     let evaluate = |extra: &[&str]| {
         let mut args = vec!["--scoring", "vinardo", "--size", "10,5,5"];
         args.extend_from_slice(extra);
-        let output = run_3ptb("score-complex", &args);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let output = run_complex("3ptb", "score-complex", &args);
+        assert_success(&output);
         String::from_utf8(output.stdout).unwrap()
     };
     let objective = |stdout: &str| {
@@ -1526,42 +1164,24 @@ fn grid_spacing_converges_to_direct_3ptb_crystal_pose() {
 fn live_gpu_dock_3ptb_refine_direct_vina_and_vinardo() {
     let gpu_budget = ("4", "6", "96", "5");
     for scoring in ["vina", "vinardo"] {
-        let dir_none = temp_dir(&format!("gpu-3ptb-refine-none-{scoring}"));
-        let dir_rescore = temp_dir(&format!("gpu-3ptb-refine-rescore-{scoring}"));
-        let dir_min = temp_dir(&format!("gpu-3ptb-refine-min-{scoring}"));
+        let (_dir_none_owner, dir_none) = temp_dir(&format!("gpu-3ptb-refine-none-{scoring}"));
+        let (_dir_rescore_owner, dir_rescore) =
+            temp_dir(&format!("gpu-3ptb-refine-rescore-{scoring}"));
+        let (_dir_min_owner, dir_min) = temp_dir(&format!("gpu-3ptb-refine-min-{scoring}"));
 
-        let out_none = run_3ptb_refine(
-            &dir_none,
-            "cuda",
-            "opt02",
-            scoring,
-            Some("none"),
-            gpu_budget,
-        );
+        let refine = |dir: &Path, mode: Option<&str>| {
+            run_3ptb_refine(dir, "cuda", "opt02", scoring, mode, gpu_budget)
+        };
+        let out_none = refine(&dir_none, Some("none"));
         assert!(
             out_none.status.success(),
             "GPU none {scoring}: {}",
             String::from_utf8_lossy(&out_none.stderr)
         );
-        let (none_reported, _) = verify_complex_outputs(
-            &dir_none,
-            "3ptb",
-            "cuda",
-            "opt02",
-            12,
-            1,
-            " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
-        );
+        let (none_reported, _) = verify_3ptb_outputs(&dir_none, "cuda", "opt02");
         assert_gpu_manifest(&dir_none, scoring);
 
-        let out_rescore = run_3ptb_refine(
-            &dir_rescore,
-            "cuda",
-            "opt02",
-            scoring,
-            Some("rescore"),
-            gpu_budget,
-        );
+        let out_rescore = refine(&dir_rescore, Some("rescore"));
         assert!(
             out_rescore.status.success(),
             "GPU rescore {scoring}: {}",
@@ -1576,14 +1196,7 @@ fn live_gpu_dock_3ptb_refine_direct_vina_and_vinardo() {
         );
         assert!(rescore_g_inter > rescore_d_inter);
 
-        let out_min = run_3ptb_refine(
-            &dir_min,
-            "cuda",
-            "opt02",
-            scoring,
-            Some("minimize"),
-            gpu_budget,
-        );
+        let out_min = refine(&dir_min, Some("minimize"));
         assert!(
             out_min.status.success(),
             "GPU minimize {scoring}: {}",
@@ -1598,10 +1211,6 @@ fn live_gpu_dock_3ptb_refine_direct_vina_and_vinardo() {
             "GPU 3PTB {scoring}: none={none_reported:.4}, rescore(grid={rescore_grid:.4}, direct={rescore_direct:.4}, bias={:+.4}), minimize(grid={min_grid:.4}, direct={min_direct:.4})",
             rescore_grid - rescore_direct
         );
-
-        for d in [dir_none, dir_rescore, dir_min] {
-            fs::remove_dir_all(d).unwrap();
-        }
     }
 }
 
@@ -1630,36 +1239,25 @@ fn parse_scores_best_and_evals(dir: &Path) -> (String, usize) {
 
 #[test]
 fn dock_3ptb_multiseed_matches_solo_cpu() {
-    let dir_ms = temp_dir("cpu-ms");
-    let dir_num = temp_dir("cpu-ms-num");
-    let dir_42 = temp_dir("cpu-solo-42");
-    let dir_43 = temp_dir("cpu-solo-43");
+    let (_dir_ms_owner, dir_ms) = temp_dir("cpu-ms");
+    let (_dir_num_owner, dir_num) = temp_dir("cpu-ms-num");
+    let (_dir_42_owner, dir_42) = temp_dir("cpu-solo-42");
+    let (_dir_43_owner, dir_43) = temp_dir("cpu-solo-43");
 
-    let common = |out: &Path| {
-        vec![
-            "dock".to_owned(),
-            "--receptor".to_owned(),
-            complex_file("3ptb", "receptor.fdmol").display().to_string(),
-            "--ligand".to_owned(),
-            complex_file("3ptb", "ligand.fdmol").display().to_string(),
-            "--box-json".to_owned(),
-            complex_file("3ptb", "box.json").display().to_string(),
-            "--out-dir".to_owned(),
-            out.display().to_string(),
-            "--backend".to_owned(),
-            "cpu".to_owned(),
-            "--exhaustiveness".to_owned(),
-            "2".to_owned(),
-            "--mc-steps".to_owned(),
-            "3".to_owned(),
-            "--local-evals".to_owned(),
-            "32".to_owned(),
-            "--num-modes".to_owned(),
-            "3".to_owned(),
-            "--spacing".to_owned(),
-            "0.75".to_owned(),
-        ]
-    };
+    let common = [
+        "--backend",
+        "cpu",
+        "--exhaustiveness",
+        "2",
+        "--mc-steps",
+        "3",
+        "--local-evals",
+        "32",
+        "--num-modes",
+        "3",
+        "--spacing",
+        "0.75",
+    ];
 
     for (out, extra) in [
         (&dir_42, vec!["--seed", "42"]),
@@ -1670,10 +1268,8 @@ fn dock_3ptb_multiseed_matches_solo_cpu() {
             vec!["--seed", "42", "--num-seeds", "2", "--cpu-threads", "2"],
         ),
     ] {
-        let mut args = common(out);
-        args.extend(extra.into_iter().map(str::to_owned));
         let output = Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-            .args(args)
+            .args(box_argv("3ptb", out, &[&common[..], &extra].concat()))
             .env("SLURM_CPUS_PER_TASK", "1")
             .env("SLURM_CPUS_ON_NODE", "32")
             .output()
@@ -1757,57 +1353,37 @@ fn dock_3ptb_multiseed_matches_solo_cpu() {
     }
     assert_eq!(id(solo_default), id(multi_explicit));
     assert_eq!(id(solo_explicit), id(multi_default));
-
-    for d in [dir_ms, dir_num, dir_42, dir_43] {
-        fs::remove_dir_all(d).unwrap();
-    }
 }
 
 #[test]
 #[ignore = "requires live NVIDIA GPU"]
 fn live_gpu_dock_multiseed_packed_matches_solo_host_and_resident_mc() {
     for (label, resident) in [("host", false), ("resident", true)] {
-        let dir_ms = temp_dir(&format!("gpu-ms-{label}"));
+        let (_dir_ms_owner, dir_ms) = temp_dir(&format!("gpu-ms-{label}"));
         let mut solo_dirs = Vec::new();
-        let base_cmd = |out: &Path| {
-            let mut v = vec![
-                "dock".to_owned(),
-                "--receptor".to_owned(),
-                complex_file("3ptb", "receptor.fdmol").display().to_string(),
-                "--ligand".to_owned(),
-                complex_file("3ptb", "ligand.fdmol").display().to_string(),
-                "--box-json".to_owned(),
-                complex_file("3ptb", "box.json").display().to_string(),
-                "--out-dir".to_owned(),
-                out.display().to_string(),
-                "--backend".to_owned(),
-                "cuda".to_owned(),
-                "--exhaustiveness".to_owned(),
-                "4".to_owned(),
-                "--mc-steps".to_owned(),
-                "6".to_owned(),
-                "--local-evals".to_owned(),
-                "64".to_owned(),
-                "--num-modes".to_owned(),
-                "5".to_owned(),
-                "--spacing".to_owned(),
-                "0.5".to_owned(),
+        let dock_packed = |out: &Path, seeds: &[&str]| {
+            let mut args = vec![
+                "--backend",
+                "cuda",
+                "--exhaustiveness",
+                "4",
+                "--mc-steps",
+                "6",
+                "--local-evals",
+                "64",
+                "--num-modes",
+                "5",
+                "--spacing",
+                "0.5",
             ];
             if resident {
-                v.push("--resident-mc".to_owned());
+                args.push("--resident-mc");
             }
-            v
+            args.extend_from_slice(seeds);
+            dock_box("3ptb", out, &args)
         };
 
-        let mut ms_args = base_cmd(&dir_ms);
-        ms_args.extend([
-            "--seed".to_owned(),
-            "100".to_owned(),
-            "--num-seeds".to_owned(),
-            "8".to_owned(),
-        ]);
-        let ms_refs: Vec<&str> = ms_args.iter().map(String::as_str).collect();
-        let ms_out = bin(&ms_refs);
+        let ms_out = dock_packed(&dir_ms, &["--seed", "100", "--num-seeds", "8"]);
         assert!(
             ms_out.status.success(),
             "GPU multiseed {label} failed: {}",
@@ -1818,44 +1394,22 @@ fn live_gpu_dock_multiseed_packed_matches_solo_host_and_resident_mc() {
         assert!(ms_stdout.contains("seeds_completed = 8"), "{ms_stdout}");
 
         for s in 100u64..108 {
-            let dir_s = temp_dir(&format!("gpu-solo-{label}-{s}"));
-            let mut args = base_cmd(&dir_s);
-            args.extend(["--seed".to_owned(), s.to_string()]);
-            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let out = bin(&refs);
+            let (dir_s_owner, dir_s) = temp_dir(&format!("gpu-solo-{label}-{s}"));
+            let out = dock_packed(&dir_s, &["--seed", &s.to_string()]);
             assert!(out.status.success());
             let solo = parse_scores_best_and_evals(&dir_s);
             let packed =
                 parse_scores_best_and_evals(&dir_ms.join("seeds").join(format!("seed_{s}")));
             assert_eq!(packed, solo, "{label} seed {s} packed vs solo mismatch");
-            solo_dirs.push(dir_s);
-        }
-
-        fs::remove_dir_all(dir_ms).unwrap();
-        for d in solo_dirs {
-            fs::remove_dir_all(d).unwrap();
+            solo_dirs.push(dir_s_owner);
         }
     }
 }
 
 #[test]
 fn dock_3ptb_multiseed_writes_summary_and_manifest_on_no_valid_pose() {
-    let dir = temp_dir("cpu-ms-novalid");
-    let rec = complex_file("3ptb", "receptor.fdmol").display().to_string();
-    let lig = complex_file("3ptb", "ligand.fdmol").display().to_string();
-    let out_dir = dir.display().to_string();
-    let out = bin(&[
-        "dock",
-        "--receptor",
-        &rec,
-        "--ligand",
-        &lig,
-        "--center",
-        "500,500,500",
-        "--size",
-        "0.5,0.5,0.5",
-        "--out-dir",
-        &out_dir,
+    let (_dir_owner, dir) = temp_dir("cpu-ms-novalid");
+    let flags = [
         "--backend",
         "cpu",
         "--seeds",
@@ -1870,7 +1424,8 @@ fn dock_3ptb_multiseed_writes_summary_and_manifest_on_no_valid_pose() {
         "2",
         "--spacing",
         "0.5",
-    ]);
+    ];
+    let out = dock_3ptb_at("500,500,500", "0.5,0.5,0.5", &dir, &flags);
     assert_eq!(out.status.code(), Some(1));
 
     let summary = fs::read_to_string(dir.join("multi_seed_summary.tsv")).unwrap();
@@ -1895,47 +1450,19 @@ fn dock_3ptb_multiseed_writes_summary_and_manifest_on_no_valid_pose() {
             fs::read_to_string(dir.join(format!("seeds/seed_{seed}/manifest.json"))).unwrap();
         assert!(seed_manifest.contains("\"status\": \"no_valid_pose\""));
     }
-
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn dock_3ptb_cpu_multithread_matches_single_thread_bit_for_bit() {
-    let dir_1 = temp_dir("cpu-1t");
-    let dir_4 = temp_dir("cpu-4t");
-    let rec = complex_file("3ptb", "receptor.fdmol").display().to_string();
-    let lig = complex_file("3ptb", "ligand.fdmol").display().to_string();
-    let box_json = complex_file("3ptb", "box.json").display().to_string();
-
+    let (_dir_1_owner, dir_1) = temp_dir("cpu-1t");
+    let (_dir_4_owner, dir_4) = temp_dir("cpu-4t");
     for (threads, out_dir) in [("1", &dir_1), ("4", &dir_4)] {
-        let out_str = out_dir.display().to_string();
-        let out = bin(&[
-            "dock",
-            "--receptor",
-            &rec,
-            "--ligand",
-            &lig,
-            "--box-json",
-            &box_json,
-            "--out-dir",
-            &out_str,
-            "--backend",
-            "cpu",
-            "--cpu-threads",
-            threads,
-            "--seed",
-            "42",
-            "--exhaustiveness",
-            "4",
-            "--mc-steps",
-            "6",
-            "--local-evals",
-            "64",
-            "--num-modes",
-            "5",
-            "--spacing",
-            "0.5",
-        ]);
+        let flags = [
+            &["--backend", "cpu", "--cpu-threads", threads][..],
+            &effort("42", "4", "6", "64"),
+            &["--num-modes", "5", "--spacing", "0.5"],
+        ];
+        let out = dock_box("3ptb", out_dir, &flags.concat());
         assert!(
             out.status.success(),
             "{threads}T dock failed: {}",
@@ -1950,29 +1477,12 @@ fn dock_3ptb_cpu_multithread_matches_single_thread_bit_for_bit() {
         parse_scores_best_and_evals(&dir_1),
         parse_scores_best_and_evals(&dir_4)
     );
-
-    fs::remove_dir_all(dir_1).unwrap();
-    fs::remove_dir_all(dir_4).unwrap();
 }
 
 #[test]
 fn dock_3ptb_auto_budget_resolves_dof_scaled_effort() {
-    let dir = temp_dir("cpu-auto-budget");
-    let rec = complex_file("3ptb", "receptor.fdmol").display().to_string();
-    let lig = complex_file("3ptb", "ligand.fdmol").display().to_string();
-    let box_json = complex_file("3ptb", "box.json").display().to_string();
-    let out_str = dir.display().to_string();
-
-    let out = bin(&[
-        "dock",
-        "--receptor",
-        &rec,
-        "--ligand",
-        &lig,
-        "--box-json",
-        &box_json,
-        "--out-dir",
-        &out_str,
+    let (_dir_owner, dir) = temp_dir("cpu-auto-budget");
+    let flags = [
         "--backend",
         "cpu",
         "--cpu-threads",
@@ -1983,12 +1493,9 @@ fn dock_3ptb_auto_budget_resolves_dof_scaled_effort() {
         "2",
         "--spacing",
         "0.5",
-    ]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    ];
+    let out = dock_box("3ptb", &dir, &flags);
+    assert_success(&out);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("budget_policy = dof-scaled-v1"), "{stdout}");
     assert!(stdout.contains("mc_steps = 45"), "{stdout}");
@@ -2007,8 +1514,29 @@ fn dock_3ptb_auto_budget_resolves_dof_scaled_effort() {
         manifest.contains("\"local_max_evaluations\": 128"),
         "{manifest}"
     );
+}
 
-    fs::remove_dir_all(dir).unwrap();
+/// The CUDA mapping scenario; only the seed selection, optimizer and mapping vary.
+fn dock_warp(id: &str, dir: &Path, seeds: &[&str], optimizer: &str, mapping: &str) -> Output {
+    let tail = [
+        "--exhaustiveness",
+        "4",
+        "--mc-steps",
+        "4",
+        "--local-evals",
+        "64",
+        "--num-modes",
+        "3",
+        "--optimizer",
+        optimizer,
+        "--spacing",
+        "0.5",
+        "--backend",
+        "cuda",
+        "--cuda-mapping",
+        mapping,
+    ];
+    dock_box(id, dir, &[seeds, &tail].concat())
 }
 
 #[test]
@@ -2021,7 +1549,7 @@ fn live_gpu_dock_rust_warp_mapping_3ptb_and_1hsg() {
             "warp",
             12usize,
             1usize,
-            " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
+            SDF_COUNTS_3PTB,
             "warp-per-pose",
         ),
         (
@@ -2034,40 +1562,8 @@ fn live_gpu_dock_rust_warp_mapping_3ptb_and_1hsg() {
             "warp-per-pose",
         ),
     ] {
-        let dir = temp_dir(&format!("gpu-{id}-{optimizer}-{mapping}"));
-        let rec = complex_file(id, "receptor.fdmol").display().to_string();
-        let lig = complex_file(id, "ligand.fdmol").display().to_string();
-        let box_json = complex_file(id, "box.json").display().to_string();
-        let out_str = dir.display().to_string();
-        let out = bin(&[
-            "dock",
-            "--receptor",
-            &rec,
-            "--ligand",
-            &lig,
-            "--box-json",
-            &box_json,
-            "--out-dir",
-            &out_str,
-            "--seed",
-            "42",
-            "--exhaustiveness",
-            "4",
-            "--mc-steps",
-            "4",
-            "--local-evals",
-            "64",
-            "--num-modes",
-            "3",
-            "--optimizer",
-            optimizer,
-            "--spacing",
-            "0.5",
-            "--backend",
-            "cuda",
-            "--cuda-mapping",
-            mapping,
-        ]);
+        let (_dir_owner, dir) = temp_dir(&format!("gpu-{id}-{optimizer}-{mapping}"));
+        let out = dock_warp(id, &dir, &["--seed", "42"], optimizer, mapping);
         assert!(
             out.status.success(),
             "{id} {optimizer} {mapping}: {}",
@@ -2098,80 +1594,20 @@ fn live_gpu_dock_rust_warp_mapping_3ptb_and_1hsg() {
             stdout.contains(&format!("cuda_mapping = {expected_mapping}")),
             "{stdout}"
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     // Verify that packed multi-seed execution with `--cuda-mapping auto`
     // resolves the exact same mapping as solo execution and preserves bit-identical outcomes
     // and config_sha256.
-    let dir_solo = temp_dir("gpu-rust-auto-solo");
-    let dir_packed = temp_dir("gpu-rust-auto-packed");
-    let rec = complex_file("3ptb", "receptor.fdmol").display().to_string();
-    let lig = complex_file("3ptb", "ligand.fdmol").display().to_string();
-    let box_json = complex_file("3ptb", "box.json").display().to_string();
-    let solo_out = bin(&[
-        "dock",
-        "--receptor",
-        &rec,
-        "--ligand",
-        &lig,
-        "--box-json",
-        &box_json,
-        "--out-dir",
-        &dir_solo.display().to_string(),
-        "--seed",
-        "42",
-        "--exhaustiveness",
-        "4",
-        "--mc-steps",
-        "4",
-        "--local-evals",
-        "64",
-        "--num-modes",
-        "3",
-        "--optimizer",
-        "opt00",
-        "--spacing",
-        "0.5",
-        "--backend",
-        "cuda",
-        "--cuda-mapping",
-        "auto",
-    ]);
+    let (_dir_solo_owner, dir_solo) = temp_dir("gpu-rust-auto-solo");
+    let (_dir_packed_owner, dir_packed) = temp_dir("gpu-rust-auto-packed");
+    let solo_out = dock_warp("3ptb", &dir_solo, &["--seed", "42"], "opt00", "auto");
     assert!(
         solo_out.status.success(),
         "solo rust auto failed: {}",
         String::from_utf8_lossy(&solo_out.stderr)
     );
-    let packed_out = bin(&[
-        "dock",
-        "--receptor",
-        &rec,
-        "--ligand",
-        &lig,
-        "--box-json",
-        &box_json,
-        "--out-dir",
-        &dir_packed.display().to_string(),
-        "--seeds",
-        "42,43",
-        "--exhaustiveness",
-        "4",
-        "--mc-steps",
-        "4",
-        "--local-evals",
-        "64",
-        "--num-modes",
-        "3",
-        "--optimizer",
-        "opt00",
-        "--spacing",
-        "0.5",
-        "--backend",
-        "cuda",
-        "--cuda-mapping",
-        "auto",
-    ]);
+    let packed_out = dock_warp("3ptb", &dir_packed, &["--seeds", "42,43"], "opt00", "auto");
     assert!(
         packed_out.status.success(),
         "packed rust auto failed: {}",
@@ -2201,38 +1637,15 @@ fn live_gpu_dock_rust_warp_mapping_3ptb_and_1hsg() {
         extract_line(&solo_manifest, "\"config_sha256\":"),
         "packed vs solo config_sha256 must match"
     );
-    fs::remove_dir_all(&dir_solo).unwrap();
-    fs::remove_dir_all(&dir_packed).unwrap();
 }
 
 #[test]
 fn cpu_dock_3ptb_lga_csa_and_symmetry_rmsd_end_to_end() {
-    let rec = complex_file("3ptb", "receptor.fdmol").display().to_string();
-    let lig = complex_file("3ptb", "ligand.fdmol").display().to_string();
-    let box_json = complex_file("3ptb", "box.json").display().to_string();
-
     for (strategy, expected_id) in [("lga", "lga@1"), ("csa", "csa@1")] {
-        let dir_a = temp_dir(&format!("cpu-3ptb-{strategy}-a"));
-        let dir_b = temp_dir(&format!("cpu-3ptb-{strategy}-b"));
+        let (_dir_a_owner, dir_a) = temp_dir(&format!("cpu-3ptb-{strategy}-a"));
+        let (_dir_b_owner, dir_b) = temp_dir(&format!("cpu-3ptb-{strategy}-b"));
         for dir in [&dir_a, &dir_b] {
-            let out = bin(&[
-                "dock",
-                "--receptor",
-                &rec,
-                "--ligand",
-                &lig,
-                "--box-json",
-                &box_json,
-                "--out-dir",
-                dir.to_str().unwrap(),
-                "--seed",
-                "42",
-                "--exhaustiveness",
-                "2",
-                "--mc-steps",
-                "4",
-                "--local-evals",
-                "64",
+            let tail = [
                 "--num-modes",
                 "4",
                 "--spacing",
@@ -2245,7 +1658,9 @@ fn cpu_dock_3ptb_lga_csa_and_symmetry_rmsd_end_to_end() {
                 strategy,
                 "--rmsd-metric",
                 "symmetry",
-            ]);
+            ];
+            let flags = [&effort("42", "2", "4", "64")[..], &tail];
+            let out = dock_box("3ptb", dir, &flags.concat());
             assert!(
                 out.status.success(),
                 "{strategy} failed: {}",
@@ -2257,15 +1672,7 @@ fn cpu_dock_3ptb_lga_csa_and_symmetry_rmsd_end_to_end() {
             let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
             assert!(manifest.contains(&format!("\"search_strategy\": \"{expected_id}\"")));
             assert!(manifest.contains("\"rmsd_metric\": \"symmetry\""));
-            let (reported, rmsd) = verify_complex_outputs(
-                dir,
-                "3ptb",
-                "cpu",
-                "opt00",
-                12,
-                1,
-                " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
-            );
+            let (reported, rmsd) = verify_3ptb_outputs(dir, "cpu", "opt00");
             assert!(reported < 0.0, "{strategy} reported={reported}");
             assert!(rmsd.is_finite());
         }
@@ -2273,22 +1680,11 @@ fn cpu_dock_3ptb_lga_csa_and_symmetry_rmsd_end_to_end() {
             fs::read_to_string(dir_a.join("scores.tsv")).unwrap(),
             fs::read_to_string(dir_b.join("scores.tsv")).unwrap()
         );
-        fs::remove_dir_all(&dir_a).unwrap();
-        fs::remove_dir_all(&dir_b).unwrap();
     }
 
     // Multi-seed with non-MC strategy and symmetry RMSD exercises single-parse clone_for_seed.
-    let ms_dir = temp_dir("cpu-3ptb-ms-csa");
-    let ms_out = bin(&[
-        "dock",
-        "--receptor",
-        &rec,
-        "--ligand",
-        &lig,
-        "--box-json",
-        &box_json,
-        "--out-dir",
-        ms_dir.to_str().unwrap(),
+    let (_ms_dir_owner, ms_dir) = temp_dir("cpu-3ptb-ms-csa");
+    let ms_flags = [
         "--seeds",
         "42,43",
         "--exhaustiveness",
@@ -2307,7 +1703,8 @@ fn cpu_dock_3ptb_lga_csa_and_symmetry_rmsd_end_to_end() {
         "csa",
         "--rmsd-metric",
         "symmetry",
-    ]);
+    ];
+    let ms_out = dock_box("3ptb", &ms_dir, &ms_flags);
     assert!(
         ms_out.status.success(),
         "multiseed csa failed: {}",
@@ -2319,40 +1716,18 @@ fn cpu_dock_3ptb_lga_csa_and_symmetry_rmsd_end_to_end() {
     assert!(ms_manifest.contains("\"cuda_kernels\": \"none\""));
     assert!(!ms_manifest.contains("\"ptx_source\""));
     assert!(ms_manifest.contains("\"seeds_completed\": 2"));
-    fs::remove_dir_all(&ms_dir).unwrap();
 }
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
 fn live_gpu_dock_3ptb_lga_csa_and_symmetry_rmsd() {
-    let rec = complex_file("3ptb", "receptor.fdmol").display().to_string();
-    let lig = complex_file("3ptb", "ligand.fdmol").display().to_string();
-    let box_json = complex_file("3ptb", "box.json").display().to_string();
-
     for (strategy, expected_id, mapping) in [
         ("lga", "lga@1", "thread"),
         ("lga", "lga@1", "auto"),
         ("csa", "csa@1", "auto"),
     ] {
-        let dir = temp_dir(&format!("gpu-3ptb-{strategy}-{mapping}"));
-        let out = bin(&[
-            "dock",
-            "--receptor",
-            &rec,
-            "--ligand",
-            &lig,
-            "--box-json",
-            &box_json,
-            "--out-dir",
-            dir.to_str().unwrap(),
-            "--seed",
-            "42",
-            "--exhaustiveness",
-            "4",
-            "--mc-steps",
-            "4",
-            "--local-evals",
-            "64",
+        let (_dir_owner, dir) = temp_dir(&format!("gpu-3ptb-{strategy}-{mapping}"));
+        let tail = [
             "--num-modes",
             "4",
             "--spacing",
@@ -2365,7 +1740,9 @@ fn live_gpu_dock_3ptb_lga_csa_and_symmetry_rmsd() {
             strategy,
             "--rmsd-metric",
             "symmetry",
-        ]);
+        ];
+        let flags = [&effort("42", "4", "4", "64")[..], &tail];
+        let out = dock_box("3ptb", &dir, &flags.concat());
         assert!(
             out.status.success(),
             "gpu {strategy}/{mapping} failed: {}",
@@ -2380,53 +1757,35 @@ fn live_gpu_dock_3ptb_lga_csa_and_symmetry_rmsd() {
         if mapping == "thread" {
             assert!(manifest.contains("\"cuda_mapping\": \"thread-per-pose\""));
         }
-        let (reported, _) = verify_complex_outputs(
-            &dir,
-            "3ptb",
-            "cuda",
-            "opt00",
-            12,
-            1,
-            " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
-        );
+        let (reported, _) = verify_3ptb_outputs(&dir, "cuda", "opt00");
         assert!(
             reported < 0.0,
             "gpu {strategy}/{mapping} reported={reported}"
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 }
 
 #[test]
 fn multi_seed_manifest_pools_a_diverse_ensemble_and_keeps_per_seed_runs() {
-    let dir = temp_dir("ensemble");
+    let (_dir_owner, dir) = temp_dir("ensemble");
     let out = dir.join("out");
-    let output = bin(&[
-        "dock",
-        "--receptor",
-        complex_file("1stp", "receptor.fdmol").to_str().unwrap(),
-        "--ligand",
-        complex_file("1stp", "ligand.fdmol").to_str().unwrap(),
-        "--box-json",
-        complex_file("1stp", "box.json").to_str().unwrap(),
-        "--out-dir",
-        out.to_str().unwrap(),
-        "--seeds",
-        "3,4,5",
-        "--exhaustiveness",
-        "4",
-        "--num-modes",
-        "4",
-        "--mc-steps",
-        "50",
-        "--backend",
-        "cpu",
-    ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    let output = dock_box(
+        "1stp",
+        &out,
+        &[
+            "--seeds",
+            "3,4,5",
+            "--exhaustiveness",
+            "4",
+            "--num-modes",
+            "4",
+            "--mc-steps",
+            "50",
+            "--backend",
+            "cpu",
+        ],
     );
+    assert_success(&output);
     let text = fs::read_to_string(out.join("multi_seed_manifest.json")).unwrap();
     // Existing fields are untouched.
     for key in ["\"runs\": [", "\"seeds_total\": 3", "\"best_seed\":"] {
@@ -2447,632 +1806,188 @@ fn multi_seed_manifest_pools_a_diverse_ensemble_and_keeps_per_seed_runs() {
             .join(format!("seeds/seed_{seed}/manifest.json"))
             .is_file());
     }
-    let _ = fs::remove_dir_all(dir);
 }
 
-fn dock_ferrum(id: &str, out: &Path, options: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-        .arg("dock")
-        .arg("--receptor")
-        .arg(complex_file(id, "receptor.fdmol"))
-        .arg("--ligand")
-        .arg(complex_file(id, "ligand.fdmol"))
-        .arg("--box-json")
-        .arg(complex_file(id, "box.json"))
-        .arg("--out-dir")
-        .arg(out)
-        .args([
-            "--backend",
-            "cpu",
-            "--cpu-threads",
-            "1",
-            "--mc-steps",
-            "2",
-            "--num-modes",
-            "2",
-            "--exhaustiveness",
-            "2",
-            "--spacing",
-            "2",
-        ])
-        .args(options)
-        .output()
+const LEGACY_3PTB_RUN_ID: &str = "fd-c385f86c5e3f7069";
+
+fn run_3ptb_search_budget(
+    label: &str,
+    exhaustiveness: &str,
+    extra: &[&str],
+) -> (Scratch, PathBuf, Output, String) {
+    let (owner, dir) = temp_dir(label);
+    let search = effort("42", exhaustiveness, "6", "96");
+    let modes = mode_flags("5", "opt00", "cpu", "0.5");
+    let output = dock_box("3ptb", &dir, &[&search[..], &modes, extra].concat());
+    let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap_or_default();
+    (owner, dir, output, manifest)
+}
+
+fn manifest_effort(manifest: &str, key: &str) -> usize {
+    let line = manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with(&format!("\"{key}\":")))
+        .unwrap_or_else(|| panic!("manifest lacks {key}"));
+    line.split(':')
+        .nth(1)
+        .unwrap()
+        .trim()
+        .trim_end_matches(',')
+        .parse()
         .unwrap()
 }
 
 #[test]
-fn ferrum_refinement_scores_the_search_pose_and_reports_the_written_pose_separately() {
-    let root = temp_dir("ferrum-s1-refine");
-    fs::create_dir_all(&root).unwrap();
-    let side = |donors: &str, acceptors: &str| {
-        format!(
-            r#"{{"hydrophobes":[],"charge_groups":[],"hbond_donors":[{donors}],"hbond_acceptors":[{acceptors}]}}"#
-        )
-    };
-    let features = root.join("features.json");
-    for id in ["1stp", "10gs", "3ptb"] {
-        let (rec, lig) = if id == "1stp" {
-            (
-                side(
-                    r#"{"serial":262,"neighbors":[261],"target_cosine":0.3333333333333333}"#,
-                    "",
-                ),
-                side("", r#"{"serial":17,"neighbors":[16],"target_cosine":0.5}"#),
-            )
-        } else {
-            (side("", ""), side("", ""))
-        };
-        let declaration =
-            format!(r#"{{"schema":"fd-ferrum-features-v1","receptor":{rec},"ligand":{lig}}}"#);
-        fs::write(&features, &declaration).unwrap();
-        let dir = root.join(id);
-        let seed = if id == "1stp" { "42" } else { "0" };
-        let scorer = if id == "10gs" { "vinardo" } else { "vina" };
-        let result = dock_ferrum(
-            id,
-            &dir,
-            &[
-                "--seed",
-                seed,
-                "--scoring",
-                scorer,
-                "--local-evals",
-                "16",
-                "--refine-direct",
-                "minimize",
-                "--refine-top-k",
-                "1",
-                "--refine-scoring",
-                "ferrum-s1",
-                "--ferrum-features",
-                features.to_str().unwrap(),
-            ],
-        );
-        if id == "3ptb" {
-            assert_eq!(result.status.code(), Some(2));
-            assert!(String::from_utf8_lossy(&result.stderr)
-                .contains("unsupported prepared element or metal"));
-            assert!(!dir.join("manifest.json").exists());
-            continue;
-        }
-        assert!(
-            result.status.success(),
-            "{id}: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
-        assert_manifest_artifacts_match_disk(&dir, &manifest);
-        assert!(manifest.contains(&format!(
-            r#""features_sha256": "{}""#,
-            sha256_hex(declaration.as_bytes())
-        )));
-        for legacy_field in [
-            &format!(r#""scoring_profile": "{scorer}""#),
-            r#""reporting_mode": "Docking""#,
-            r#""cutoff_angstrom": 8.000000"#,
-            r#""rotational_weight": 0.058460"#,
-        ] {
-            assert!(manifest.contains(legacy_field), "{legacy_field}");
-        }
-        assert!(manifest.contains(r#""refine_reporting_mode": "FerrumDirectEnergy""#));
-        assert!(manifest.contains(r#""refine_scoring": "ferrum-s1""#));
-        assert!(manifest.contains(&format!(r#""search_scoring_profile": "{scorer}""#)));
-        assert!(manifest.contains(r#""refine_precision": "fp64""#));
-        let calls: usize = manifest
-            .split(r#""direct_refine_evaluations": "#)
-            .nth(1)
-            .unwrap()
-            .split(|c: char| !c.is_ascii_digit())
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!((2..=18).contains(&calls));
-        let rows = tsv_rows(&dir);
-        assert_eq!(rows.len(), 1);
-        let row = &rows[0];
-        let num = |key: &str| row[key].parse::<f64>().unwrap();
-        let refine_profile = fd_scoring::ferrum::S1_PROFILE_ID;
-        assert_eq!(row["refine_profile_id"], refine_profile);
-        assert_eq!(row["search_scoring_profile"], scorer);
-        assert!(!row.contains_key("search_objective"));
-        assert_eq!(num("reported_score"), num("refined_reported_score"));
-        assert_eq!(num("intermolecular"), num("refined_intermolecular"));
-        assert_eq!(num("intramolecular"), num("refined_intramolecular"));
-        assert!(
-            (num("refined_reported_score") - num("intermolecular") - num("intramolecular")).abs()
-                < 2e-6
-        );
-        assert!(
-            (num("refined_objective") - num("refined_reported_score") - num("box_penalty")).abs()
-                < 2e-6
-        );
-        assert!(
-            (num("refined_objective")
-                - num("refine_objective_at_search_pose")
-                - num("refined_objective_delta"))
-            .abs()
-                < 2e-6
-        );
-        assert!(num("refined_objective_delta") <= 1e-6);
-        assert_eq!(num("search_rank"), 1.);
-        assert_eq!(num("search_rmsd_from_search_best_angstrom"), 0.);
-        assert_eq!(num("rmsd_from_best"), 0.);
+fn search_evaluation_budget_cpu_mc_is_opt_in_counted_and_identified() {
+    let (_legacy_owner, _, legacy, legacy_manifest) =
+        run_3ptb_search_budget("seb-legacy", "4", &[]);
+    assert!(legacy.status.success());
+    assert!(legacy_manifest.contains(&format!("\"run_id\": \"{LEGACY_3PTB_RUN_ID}\"")));
+    assert!(!legacy_manifest.contains("search_evaluation_budget"));
+    assert!(!String::from_utf8_lossy(&legacy.stdout).contains("search_evaluation_budget"));
+    let legacy_total = manifest_effort(&legacy_manifest, "total_evaluations");
 
-        let mut parsed =
-            into_object(Parser::new(&manifest).parse_document().unwrap(), "manifest").unwrap();
-        let Value::Array(mut poses) = take(&mut parsed, "poses").unwrap() else {
-            panic!("expected poses array")
-        };
-        assert_eq!(poses.len(), 1);
-        let mut pose = into_object(poses.pop().unwrap(), "pose").unwrap();
-        assert!(pose.iter().all(|(key, _)| key != "search_objective"));
-
-        let sdf = fs::read_to_string(dir.join("poses.sdf")).unwrap();
-        let property = |key: &str| {
-            let name = format!(">  <FERRUMDOCK_{}>\n", key.to_ascii_uppercase());
-            sdf.split_once(&name).unwrap().1.lines().next().unwrap()
-        };
-        assert!(!sdf.contains(">  <FERRUMDOCK_SEARCH_OBJECTIVE>"));
-        for key in ["search_scoring_profile", "refine_profile_id"] {
-            assert_eq!(take_string(&mut pose, key).unwrap(), row[key]);
-            assert_eq!(property(key), row[key]);
-        }
-        for key in [
-            "reported_score",
-            "intermolecular",
-            "intramolecular",
-            "box_penalty",
-            "search_intermolecular_search_stage",
-            "search_intramolecular_search_stage",
-            "search_reported_score_search_stage",
-            "search_objective_search_stage",
-            "refined_reported_score",
-            "refined_objective",
-            "refine_objective_at_search_pose",
-            "refined_objective_delta",
-        ] {
-            assert_eq!(take_number(&mut pose, key).unwrap(), num(key), "{key}");
-            assert_eq!(property(key), row[key], "{key}");
-        }
-
-        let pdbqt = fs::read_to_string(dir.join("poses.pdbqt")).unwrap();
-        assert!(!pdbqt.contains("REMARK VINA RESULT:"));
-        assert!(!pdbqt.contains(" SEARCH_OBJ="));
-        let remark = |key: &str| {
-            let prefix = format!("REMARK FERRUMDOCK {key}=");
-            pdbqt
-                .lines()
-                .find(|line| line.starts_with(&prefix))
-                .unwrap()
-        };
-        let search_remark = remark("SEARCH_SCORING_PROFILE");
-        let refine_remark = remark("REFINE_PROFILE_ID");
-        for (line, fields) in [
-            (
-                search_remark,
-                &[
-                    ("SEARCH_SCORING_PROFILE", "search_scoring_profile"),
-                    (
-                        "SEARCH_REPORTED_SCORE_SEARCH_STAGE",
-                        "search_reported_score_search_stage",
-                    ),
-                    (
-                        "SEARCH_OBJECTIVE_SEARCH_STAGE",
-                        "search_objective_search_stage",
-                    ),
-                ][..],
-            ),
-            (
-                refine_remark,
-                &[
-                    ("REFINE_PROFILE_ID", "refine_profile_id"),
-                    ("REFINED_REPORTED_SCORE", "refined_reported_score"),
-                    ("INTER", "intermolecular"),
-                    ("INTRA", "intramolecular"),
-                    ("BOX_PENALTY", "box_penalty"),
-                    ("REFINED_OBJECTIVE", "refined_objective"),
-                ][..],
-            ),
-            (
-                remark("REFINE_OBJECTIVE_AT_SEARCH_POSE"),
-                &[
-                    (
-                        "REFINE_OBJECTIVE_AT_SEARCH_POSE",
-                        "refine_objective_at_search_pose",
-                    ),
-                    ("REFINED_OBJECTIVE_DELTA", "refined_objective_delta"),
-                ][..],
-            ),
-        ] {
-            for (term, key) in fields {
-                let expected = format!("{term}={}", row[*key]);
-                assert!(
-                    line.split_ascii_whitespace().any(|t| t == expected),
-                    "{line}"
-                );
-            }
-        }
-        let stdout = String::from_utf8(result.stdout).unwrap();
-        assert!(stdout.contains(&format!("reported_score_profile_id = {refine_profile}")));
-        if id == "1stp" {
-            assert!(num("refined_objective_delta") < -1e-6);
-            let search_objective = num("search_objective_search_stage");
-            let refined_objective = num("refined_objective");
-            assert!(search_objective.abs() > 1e-6 && refined_objective.abs() > 1e-6);
-            assert!((search_objective - refined_objective).abs() > 1e-6);
-            assert!(num("refinement_rmsd_delta_angstrom") > 0.001);
-            let search_dir = root.join("grid");
-            let original = dock_ferrum(id, &search_dir, &["--seed", seed, "--local-evals", "16"]);
-            assert!(
-                original.status.success(),
-                "{}",
-                String::from_utf8_lossy(&original.stderr)
-            );
-            let search = &tsv_rows(&search_dir)[0];
-            assert_eq!(row["candidate_id"], search["candidate_id"]);
-            assert_eq!(
-                row["search_reported_score_search_stage"],
-                search["reported_score"]
-            );
-            assert_eq!(
-                row["search_objective_search_stage"],
-                search["search_objective"]
-            );
-            let grid_manifest = fs::read_to_string(search_dir.join("manifest.json")).unwrap();
-            let mut grid = into_object(
-                Parser::new(&grid_manifest).parse_document().unwrap(),
-                "grid manifest",
-            )
-            .unwrap();
-            let mut grid_effort =
-                into_object(take(&mut grid, "effort").unwrap(), "grid effort").unwrap();
-            let mut refined_effort =
-                into_object(take(&mut parsed, "effort").unwrap(), "refined effort").unwrap();
-            for field in [
-                "chains_completed",
-                "mc_proposals_completed",
-                "total_evaluations",
-            ] {
-                assert_eq!(
-                    take_number(&mut grid_effort, field).unwrap(),
-                    take_number(&mut refined_effort, field).unwrap()
-                );
-            }
-            let delta = rmsd_heavy(
-                &pdbqt_heavy_models(&search_dir)[0],
-                &pdbqt_heavy_models(&dir)[0],
-            );
-            // Both PDBQT outputs round each Cartesian coordinate to 0.001 angstrom.
-            assert!((num("refinement_rmsd_delta_angstrom") - delta).abs() < 0.002);
-        }
-    }
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn ferrum_refinement_s2_requires_bound_inputs_and_labels_both_scorers() {
-    const PARAMETERS: &str = include_str!("data/ferrum_s2_synthetic_parameters.json");
-    let root = temp_dir("ferrum-s2-refine");
-    fs::create_dir_all(&root).unwrap();
-    let side = |role: &str, rings: &str| {
-        let molecule = load_prepared_molecule(&complex_file("10gs", role)).unwrap();
-        let identity = fd_chem::ferrum::molecule_identity(&molecule);
-        let input = &molecule.provenance.input_sha256;
-        format!(
-            r#"{{"input_sha256":"{input}","prepared_sha256":"{identity}","hydrophobes":[],"charge_groups":[],"hbond_donors":[],"hbond_acceptors":[],"ring_systems":{rings},"halogen_donors":[]}}"#
-        )
-    };
-    let receptor = side("receptor.fdmol", "[[[358,359,361,362,360]]]");
-    let ligand = side("ligand.fdmol", "[[[30,31,33,35,34,32]]]");
-    let declaration = format!(
-        r#"{{"schema":"fd-ferrum-features-v2","source":"Synthetic docking regression with selected cycles from fixture aromatic bonds","receptor":{receptor},"ligand":{ligand}}}"#
-    );
-    let features = root.join("features.json");
-    let parameters = root.join("parameters.json");
-    fs::write(&parameters, PARAMETERS).unwrap();
-    let dir = root.join("dock");
-    let args = [
-        "--seed",
-        "0",
-        "--scoring",
-        "vinardo",
-        "--local-evals",
-        "16",
-        "--refine-direct",
-        "minimize",
-        "--refine-top-k",
-        "1",
-        "--refine-scoring",
-        "ferrum-s2",
-        "--ferrum-features",
-        features.to_str().unwrap(),
-        "--ferrum-s2-parameters",
-        parameters.to_str().unwrap(),
-    ];
-
-    fs::write(
-        &features,
-        declaration.replace("fd-ferrum-features-v2", "fd-ferrum-features-v1"),
-    )
-    .unwrap();
-    let invalid = dock_ferrum("10gs", &dir, &args);
-    assert_eq!(invalid.status.code(), Some(2));
-    let stderr = String::from_utf8(invalid.stderr).unwrap();
+    let (_dir_owner, _, output, manifest) =
+        run_3ptb_search_budget("seb-low", "4", &["--search-evaluation-budget", "1000"]);
+    assert_success(&output);
+    assert!(manifest.contains("\"search_evaluation_budget\": 1000"));
+    assert!(!manifest.contains(LEGACY_3PTB_RUN_ID));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("search_evaluation_budget = 1000"));
+    let total = manifest_effort(&manifest, "total_evaluations");
     assert!(
-        stderr.contains("expected schema fd-ferrum-features-v2"),
-        "{stderr}"
+        total <= 1000 && total < legacy_total,
+        "{total} vs {legacy_total}"
     );
-    assert!(!dir.exists());
 
-    fs::write(&features, &declaration).unwrap();
-    let result = dock_ferrum("10gs", &dir, &args);
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
+    // One evaluation per chain: exact work equals the budget and truncation is recorded.
+    let (_tiny_owner, tiny_dir, tiny, tiny_manifest) =
+        run_3ptb_search_budget("seb-tiny", "4", &["--search-evaluation-budget", "4"]);
+    assert_success(&tiny);
+    assert_eq!(manifest_effort(&tiny_manifest, "total_evaluations"), 4);
+    assert!(tiny_manifest.contains("\"diagnostics\": \"search evaluation budget exhausted\""));
+    assert_eq!(manifest_effort(&tiny_manifest, "chains_completed"), 4);
+    assert_eq!(
+        fs::read_to_string(tiny_dir.join("poses.pdbqt"))
+            .unwrap()
+            .matches("ENDMDL")
+            .count(),
+        manifest_effort(&tiny_manifest, "num_modes_written")
     );
-    let profile = fd_scoring::ferrum_s2::S2_PROFILE_ID;
-    let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
-    assert_manifest_artifacts_match_disk(&dir, &manifest);
-    let mut parsed =
-        into_object(Parser::new(&manifest).parse_document().unwrap(), "manifest").unwrap();
-    let mut objective = into_object(take(&mut parsed, "objective").unwrap(), "objective").unwrap();
-    for (key, expected) in [
-        ("search_scoring_profile", "vinardo"),
-        ("refine_scoring", "ferrum-s2"),
-        ("refine_profile_id", profile),
-        ("evaluated_refine_profile_id", profile),
-        ("refine_backend", "cpu"),
-        ("refine_precision", "fp64"),
-        ("features_sha256", &sha256_hex(declaration.as_bytes())),
-        (
-            "refine_parameters_sha256",
-            &sha256_hex(PARAMETERS.as_bytes()),
-        ),
-    ] {
-        assert_eq!(take_string(&mut objective, key).unwrap(), expected, "{key}");
-    }
-    let Value::Array(mut poses) = take(&mut parsed, "poses").unwrap() else {
-        panic!("expected poses array");
-    };
-    let rows = tsv_rows(&dir);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(poses.len(), 1);
-    let mut pose = into_object(poses.pop().unwrap(), "pose").unwrap();
-    let sdf = fs::read_to_string(dir.join("poses.sdf")).unwrap();
-    let pdbqt = fs::read_to_string(dir.join("poses.pdbqt")).unwrap();
-    for (key, expected) in [
-        ("search_scoring_profile", "vinardo"),
-        ("refine_profile_id", profile),
-    ] {
-        assert_eq!(rows[0][key], expected, "{key}");
-        assert_eq!(take_string(&mut pose, key).unwrap(), expected, "{key}");
-        let label = key.to_ascii_uppercase();
-        assert!(sdf.contains(&format!(">  <FERRUMDOCK_{label}>\n{expected}\n")));
-        assert!(pdbqt.contains(&format!("REMARK FERRUMDOCK {label}={expected} ")));
-    }
-    assert_eq!(rows[0]["reported_score"], rows[0]["refined_reported_score"]);
-    assert!(!pdbqt.contains("REMARK VINA RESULT:"));
-    let stdout = String::from_utf8(result.stdout).unwrap();
-    assert!(stdout.contains(&format!("reported_score_profile_id = {profile}")));
-    fs::remove_dir_all(root).unwrap();
-}
 
-#[test]
-fn ferrum_refinement_multiseed_rescore_counts_each_call_and_keeps_physical_energy() {
-    let dir = temp_dir("ferrum-s0-multiseed");
-    let output = dock_ferrum(
-        "1stp",
-        &dir,
+    // Direct refinement stays outside the search cap.
+    let (_refine_owner, _, refine, refine_manifest) = run_3ptb_search_budget(
+        "seb-refine",
+        "4",
         &[
-            "--seeds",
-            "0,42",
-            "--local-evals",
-            "16",
-            "--refine-top-k",
-            "1",
+            "--search-evaluation-budget",
+            "40",
             "--refine-direct",
             "rescore",
-            "--refine-scoring",
-            "ferrum-s0",
         ],
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    for seed in ["0", "42"] {
-        let part = dir.join("seeds").join(format!("seed_{seed}"));
-        let manifest = fs::read_to_string(part.join("manifest.json")).unwrap();
-        assert!(manifest.contains(r#""direct_refine_evaluations": 1"#));
-        let rows = tsv_rows(&part);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["refinement_rmsd_delta_angstrom"], "0.000000");
-        assert_eq!(
-            rows[0]["refine_objective_at_search_pose"],
-            rows[0]["refined_objective"]
-        );
-    }
-    let manifest = fs::read_to_string(dir.join("multi_seed_manifest.json")).unwrap();
-    assert!(manifest.contains(r#""direct_refine_evaluations": 2"#));
-    let profile = fd_scoring::ferrum::PROFILE_ID;
-    assert!(manifest.contains(&format!(r#""reported_score_profile_id": "{profile}""#)));
-    let tsv = fs::read_to_string(dir.join("multi_seed_summary.tsv")).unwrap();
-    assert!(tsv
-        .lines()
-        .next()
-        .unwrap()
-        .contains("\treported_score_profile_id\t"));
-    assert!(tsv
-        .lines()
-        .skip(1)
-        .all(|row| row.split('\t').nth(8) == Some(profile)));
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains(&format!("reported_score_profile_id = {profile}")));
-    let rows: Vec<_> = manifest
-        .lines()
-        .filter(|l| l.contains("pooled_reported_score"))
-        .collect();
-    assert!(!rows.is_empty());
-    for row in rows {
-        let number = |field: &str| {
-            row.split(&format!(r#""{field}": "#))
-                .nth(1)
-                .unwrap()
-                .split(',')
-                .next()
-                .unwrap()
-                .parse::<f64>()
-                .unwrap()
-        };
-        assert_eq!(
-            number("pooled_reported_score"),
-            number("seed_reported_score")
-        );
-    }
-    fs::remove_dir_all(dir).unwrap();
+    assert_success(&refine);
+    assert!(manifest_effort(&refine_manifest, "total_evaluations") <= 40);
+    assert!(manifest_effort(&refine_manifest, "direct_refine_evaluations") > 0);
 }
 
 #[test]
-fn ferrum_refinement_rejects_unresolved_profiles_features_and_datasets() {
-    let dir = temp_dir("ferrum-reject");
-    for (args, why) in [
-        (
-            &["--refine-scoring", "ferrum-s0"][..],
-            "requires --refine-direct",
-        ),
-        (
-            &[
-                "--refine-direct",
-                "rescore",
-                "--refine-scoring",
-                "ferrum-s1",
-            ],
-            "requires --ferrum-features",
-        ),
-        (
-            &[
-                "--refine-direct",
-                "rescore",
-                "--refine-scoring",
-                "ferrum-s0",
-                "--ferrum-features",
-                "unused",
-            ],
-            "does not accept",
-        ),
-        (
-            &[
-                "--refine-direct",
-                "rescore",
-                "--refine-scoring",
-                "ferrum-s2",
-                "--ferrum-features",
-                "unused",
-            ],
-            "requires --ferrum-features and --ferrum-s2-parameters",
-        ),
-        (
-            &[
-                "--refine-direct",
-                "rescore",
-                "--refine-scoring",
-                "ferrum-s2",
-                "--ferrum-s2-parameters",
-                "unused",
-            ],
-            "requires --ferrum-features and --ferrum-s2-parameters",
-        ),
-        (
-            &[
-                "--refine-direct",
-                "minimize",
-                "--refine-scoring",
-                "ferrum-s0",
-                "--parquet-dir",
-                "unused",
-            ],
-            "mixed-profile --parquet-dir supports only",
-        ),
-    ] {
-        let o = dock_ferrum("1stp", &dir, args);
-        assert_eq!(o.status.code(), Some(2));
-        assert!(
-            String::from_utf8_lossy(&o.stderr).contains(why),
-            "{}",
-            String::from_utf8_lossy(&o.stderr)
-        );
-        assert!(!dir.exists());
-    }
-}
-
-#[test]
-#[ignore = "requires an authorized CUDA device"]
-fn live_ferrum_s0_dock_writes_direct_host_mc_results() {
-    let dir = temp_dir("ferrum-s0-cuda");
-    let receptor = complex_file("1stp", "receptor.fdmol");
-    let ligand = complex_file("1stp", "ligand.fdmol");
-    let bounds = complex_file("1stp", "box.json");
-    let output = bin(&[
-        "dock",
+fn search_evaluation_budget_no_pose_publishes_work_without_rows() {
+    let (_dir_owner, dir) = temp_dir("seb-nopose-box");
+    let tail = [
         "--backend",
-        "cuda",
-        "--scoring",
-        "ferrum-s0",
-        "--receptor",
-        receptor.to_str().unwrap(),
-        "--ligand",
-        ligand.to_str().unwrap(),
-        "--box-json",
-        bounds.to_str().unwrap(),
-        "--out-dir",
-        dir.to_str().unwrap(),
-        "--seed",
-        "42",
-        "--exhaustiveness",
-        "4",
-        "--mc-steps",
-        "2",
-        "--local-evals",
-        "32",
-    ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+        "cpu",
+        "--spacing",
+        "0.5",
+        "--search-evaluation-budget",
+        "1",
+    ];
+    let flags = [&effort("42", "1", "6", "96")[..], &tail];
+    let output = dock_3ptb_at("0,0,0", "2,2,2", &dir, &flags.concat());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no_valid_pose"));
     let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
-    assert_manifest_artifacts_match_disk(&dir, &manifest);
-    let mut fields =
-        into_object(Parser::new(&manifest).parse_document().unwrap(), "manifest").unwrap();
-    for (key, expected) in [
-        ("backend", "cuda"),
-        ("scoring", "ferrum-s0"),
-        ("mode", "direct"),
-        ("execution", "host-mc"),
-        ("optimizer", "opt00"),
-    ] {
-        assert_eq!(take_string(&mut fields, key).unwrap(), expected);
+    assert!(manifest.contains("\"status\": \"no_valid_pose\""));
+    assert!(manifest.contains("\"search_evaluation_budget\": 1"));
+    assert_eq!(manifest_effort(&manifest, "total_evaluations"), 1);
+    assert_eq!(manifest_effort(&manifest, "num_modes_written"), 0);
+    assert_eq!(
+        fs::read_to_string(dir.join("scores.tsv"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert!(!dir.join("poses.pdbqt").exists());
+}
+
+#[test]
+fn search_evaluation_budget_rejects_invalid_and_incompatible_requests() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["--search-evaluation-budget", "0"], "greater than zero"),
+        (&["--search-evaluation-budget", "-3"], "positive integer"),
+        (&["--search-evaluation-budget", "1.5"], "positive integer"),
+        (
+            &["--search-evaluation-budget", "7"],
+            "below --exhaustiveness",
+        ),
+        (
+            &[
+                "--search-evaluation-budget",
+                "9",
+                "--search-evaluation-budget",
+                "9",
+            ],
+            "duplicate option",
+        ),
+        (
+            &["--search-evaluation-budget", "99", "--seeds", "1,2"],
+            "requires a single seed",
+        ),
+        (
+            &[
+                "--search-evaluation-budget",
+                "99",
+                "--search-strategy",
+                "lga",
+            ],
+            "--search-strategy mc",
+        ),
+        (
+            &["--search-evaluation-budget", "99", "--scoring", "ad4"],
+            "single-pair Vina or Vinardo",
+        ),
+        (
+            &["--search-evaluation-budget", "99", "--pocket-set", "x.json"],
+            "single-pair Vina or Vinardo",
+        ),
+        (
+            &[
+                "--search-evaluation-budget",
+                "99",
+                "--init-sampler",
+                "halton",
+            ],
+            "--init-sampler",
+        ),
+    ];
+    for (extra, needle) in cases {
+        let (_dir_owner, dir) = temp_dir("seb-invalid");
+        let mut args = vec!["--exhaustiveness", "8"];
+        args.extend_from_slice(extra);
+        let output = dock_box("3ptb", &dir, &args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{extra:?}: {stderr}");
+        assert!(stderr.contains(needle), "{extra:?}: {stderr}");
+        assert!(!dir.exists(), "{extra:?} wrote output");
     }
-    assert_eq!(take_number(&mut fields, "chains").unwrap(), 4.);
-    assert_eq!(take_number(&mut fields, "mc_steps").unwrap(), 2.);
-    assert!(take_number(&mut fields, "joint_evaluations").unwrap() > 0.);
-    assert!(take_number(&mut fields, "replay_evaluations").unwrap() >= 4.);
-    let scores = fs::read_to_string(dir.join("scores.tsv")).unwrap();
-    let mut count = 0;
-    for row in scores.lines().skip(1) {
-        let fields: Vec<_> = row.split('\t').collect();
-        let energy: Vec<f64> = fields[4..]
-            .iter()
-            .map(|v| v.parse::<f64>().unwrap())
-            .collect();
-        assert!((energy[0] + energy[1] - energy[2]).abs() < 1e-8);
-        count += 1;
-    }
-    assert!(count > 0);
-    let sdf = fs::read_to_string(dir.join("poses.sdf")).unwrap();
-    assert_eq!(sdf.matches("$$$$").count(), count);
-    fs::remove_dir_all(dir).unwrap();
+    // CUDA is rejected at parse time, before device discovery.
+    let (_dir_owner, dir) = temp_dir("seb-cuda");
+    let output = dock_box(
+        "3ptb",
+        &dir,
+        &["--backend", "cuda", "--search-evaluation-budget", "99"],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires --backend cpu"));
+    assert!(!dir.exists());
 }

@@ -1,5 +1,7 @@
 # FerrumScore — first EFF-Dock-derived physical reference
 
+> Historical archive, retired 2026-12-14. Only the FerrumScore-specific claims, CLI and future work in this document are retired. The unrelated geometric contact fingerprint section (#228) remains live.
+
 This implementation increment follows [WS09 #28](https://github.com/eightmm/FerrumDock/pull/28).
 The default Vina/Vinardo and AD4 paths are unchanged. FerrumScore is an
 experimental pose objective, not a calibrated binding-affinity predictor.
@@ -253,7 +255,7 @@ the geometric motivation. Their classifications alone do not define these
 smooth energies. This repository has no admitted complete parameter mapping,
 independent numerical oracle or distribution-rights review for those S2 values.
 A caller's source/rights declaration records provenance and does not independently
-establish licensing or calibration. The [test parameter file](../crates/fd-cli/tests/data/ferrum_s2_synthetic_parameters.json)
+establish licensing or calibration. The [test parameter file](https://github.com/eightmm/FerrumDock/blob/acd814a656ee1d2f961a9d985ac10661b946b30c/crates/fd-cli/tests/data/ferrum_s2_synthetic_parameters.json)
 contains arbitrary synthetic numerical inputs for software tests only.
 
 ### Analytic definition
@@ -292,3 +294,41 @@ maps the Cartesian derivative into translation, rotation and torsions. Tests
 cover both geometries and both cation/halogen directions, finite differences
 at ordinary and boundary coordinates, nonzero chart rotation and torsion,
 and exact S1-plus-S2 additivity.
+
+## Bounded heavy-atom geometric contact fingerprint
+
+`fd_scoring::interaction_fingerprint` computes a deterministic CPU FP64
+receptor–ligand heavy-atom geometric contact fingerprint from finite Cartesian
+coordinates already placed in one declared receptor frame (angstroms). It
+evaluates Euclidean proximity only: it performs no hydrogen-bond, hydrophobic,
+charge, aromatic or other contact-chemistry inference, introduces no scoring
+term or profile/default change, and adds no file parser, result-schema table or
+CLI flag.
+
+- **Single API and geometric domain:** `contact_fingerprint(receptor, ligand,
+  cutoff_angstrom, budget)` accepts `&[HeavyAtomSite]` slices carrying
+  caller-supplied stable `atom_id` values (such as prepared heavy-atom serials
+  or 0-based indices) and `fd_core::Vec3` positions in angstroms. Duplicate
+  `atom_id` values within `receptor` or within `ligand` reject with
+  `EvalError::InvalidInput`. Non-finite coordinates or any cross-side
+  separation `(receptor - ligand).norm()` that overflows `f64::MAX` reject
+  explicitly with `EvalError::NonFinite`.
+- **Inclusive cutoff and canonical ordering:** `cutoff_angstrom` must be finite
+  (`EvalError::NonFinite`) and strictly positive (`EvalError::InvalidInput`),
+  and is evaluated via one exact FP64 traversal using `distance_angstrom <=
+  cutoff_angstrom` on `fd_core::Vec3::norm()` (canonicalizing `0.0` to `+0.0`).
+  Retained `HeavyAtomContact` records are ordered strictly ascending by
+  `(receptor_atom_id, ligand_atom_id)`, making output and error precedence
+  invariant to input slice permutation.
+- **Explicit empty and fail-closed budget caps:** `ContactBudget` requires
+  caller-supplied `max_sites_per_side` (`receptor.len()` and `ligand.len()`,
+  checked before coordinate validation or canonicalization heap allocation even
+  when the opposite side is empty), `max_candidate_pairs`
+  (`receptor.len() * ligand.len()`, checked before pair traversal) and
+  `max_retained_contacts` (enforced lazily without pre-allocating the cap or
+  silently truncating contacts). Exceeding any cap fails closed with
+  `EvalError::InvalidInput`. Within-cap empty receptor or ligand slices still
+  run preflight coordinate and unique-ID validation on the non-empty side and
+  return an empty `ContactFingerprint` (`is_empty() == true`,
+  `candidate_pairs() == 0`), distinct from non-empty inputs with zero contacts
+  within cutoff (`is_empty() == true`, `candidate_pairs() == R * L`).

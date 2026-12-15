@@ -5,8 +5,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::LazyLock;
 
 use fd_chem::sha256_hex;
+
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 fn bin(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
@@ -23,17 +28,13 @@ fn fixture(name: &str) -> String {
         .into_owned()
 }
 
-fn scratch(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("ferrumdock-optin-{label}-{}", std::process::id()));
-    if dir.exists() {
-        fs::remove_dir_all(&dir).unwrap();
-    }
-    fs::create_dir_all(&dir).unwrap();
-    dir
+/// Fast 3ptb CPU dock with seed 11 and extra flags; returns the process output.
+fn dock(out: &Path, extra: &[&str]) -> Output {
+    dock_seeded(out, &[&["--seed", "11"], extra].concat())
 }
 
-/// Fast 3ptb CPU dock with extra flags; returns the process output.
-fn dock(out: &Path, extra: &[&str]) -> Output {
+/// Fast 3ptb CPU dock whose seeding flags lead `tail`.
+fn dock_seeded(out: &Path, tail: &[&str]) -> Output {
     let (receptor, ligand, boxj) = (
         fixture("receptor.fdmol"),
         fixture("ligand.fdmol"),
@@ -54,15 +55,36 @@ fn dock(out: &Path, extra: &[&str]) -> Output {
         "4",
         "--mc-steps",
         "40",
-        "--seed",
-        "11",
     ];
-    args.extend_from_slice(extra);
+    args.extend_from_slice(tail);
     bin(&args)
+}
+
+/// Default-flag run, docked once per test process and only read afterwards.
+/// Its output bytes are captured before its private directory is removed.
+static BASE: LazyLock<std::collections::BTreeMap<&str, Vec<u8>>> = LazyLock::new(|| {
+    let scratch = Scratch::new("ferrumdock-optin-shared-base");
+    let out = scratch.0.join("run");
+    let output = dock(&out, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    ["manifest.json", "scores.tsv", "poses.pdbqt", "poses.sdf"]
+        .map(|name| (name, fs::read(out.join(name)).unwrap()))
+        .into()
+});
+
+fn utf8(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap()
 }
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Requires a usage error (exit 2) whose stderr names `needle`.
+fn assert_usage_error(output: &Output, needle: &str, context: &str) {
+    let err = stderr(output);
+    assert_eq!(output.status.code(), Some(2), "{context}: {err}");
+    assert!(err.contains(needle), "{context}: {err}");
 }
 
 fn manifest(dir: &Path) -> String {
@@ -76,7 +98,10 @@ fn json_string(text: &str, key: &str) -> Option<String> {
 }
 
 fn assert_finite_scores(dir: &Path) {
-    let scores = fs::read_to_string(dir.join("scores.tsv")).unwrap();
+    assert_finite_rows(&fs::read_to_string(dir.join("scores.tsv")).unwrap());
+}
+
+fn assert_finite_rows(scores: &str) {
     let rows: Vec<&str> = scores.lines().skip(1).collect();
     assert!(!rows.is_empty());
     for row in rows {
@@ -89,9 +114,8 @@ fn assert_finite_scores(dir: &Path) {
 }
 
 /// Coordinates of PDBQT atom `serial` in the first MODEL.
-fn first_model_atom(dir: &Path, serial: u32) -> [f64; 3] {
-    let text = fs::read_to_string(dir.join("poses.pdbqt")).unwrap();
-    for line in text.lines() {
+fn first_model_atom(poses: &str, serial: u32) -> [f64; 3] {
+    for line in poses.lines() {
         if line.starts_with("ENDMDL") {
             break;
         }
@@ -143,11 +167,7 @@ const FAR_TARGET: [f64; 3] = [3.807, 13.627, 15.496];
 
 #[test]
 fn defaults_leave_the_manifest_free_of_opt_in_keys() {
-    let dir = scratch("defaults");
-    let out = dir.join("run");
-    let output = dock(&out, &[]);
-    assert!(output.status.success(), "{}", stderr(&output));
-    let text = manifest(&out);
+    let text = utf8(&BASE["manifest.json"]);
     for key in [
         "restraint_count",
         "restraints_sha256",
@@ -156,13 +176,14 @@ fn defaults_leave_the_manifest_free_of_opt_in_keys() {
     ] {
         assert!(!text.contains(key), "default manifest must not carry {key}");
     }
-    assert_finite_scores(&out);
+    assert_finite_rows(utf8(&BASE["scores.tsv"]));
 }
 
 #[test]
 fn incompatible_combinations_are_usage_errors_before_any_work() {
-    let dir = scratch("reject");
-    let valid = write_restraints(&dir, "ok.json", FAR_RESTRAINT);
+    let scratch = Scratch::new("ferrumdock-optin-reject");
+    let dir = &scratch.0;
+    let valid = write_restraints(dir, "ok.json", FAR_RESTRAINT);
     let cases: Vec<(Vec<&str>, &str)> = vec![
         (
             vec!["--backend", "cuda", "--restraints-json", &valid],
@@ -203,17 +224,7 @@ fn incompatible_combinations_are_usage_errors_before_any_work() {
     ];
     for (n, (extra, needle)) in cases.iter().enumerate() {
         let output = dock(&dir.join(format!("case{n}")), extra);
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "{extra:?}: {}",
-            stderr(&output)
-        );
-        assert!(
-            stderr(&output).contains(needle),
-            "{extra:?}: {}",
-            stderr(&output)
-        );
+        assert_usage_error(&output, needle, &format!("{extra:?}"));
         assert!(
             !dir.join(format!("case{n}")).join("manifest.json").exists(),
             "{extra:?} wrote a manifest"
@@ -223,7 +234,8 @@ fn incompatible_combinations_are_usage_errors_before_any_work() {
 
 #[test]
 fn malformed_and_unresolvable_restraint_files_are_usage_errors() {
-    let dir = scratch("badfile");
+    let scratch = Scratch::new("ferrumdock-optin-badfile");
+    let dir = &scratch.0;
     let bad = [
         (
             r#"{"schema":"fd-restraints-v1","restraints":[],"extra":1}"#,
@@ -247,23 +259,18 @@ fn malformed_and_unresolvable_restraint_files_are_usage_errors() {
         ),
     ];
     for (n, (text, needle)) in bad.iter().enumerate() {
-        let path = write_restraints(&dir, &format!("bad{n}.json"), text);
+        let path = write_restraints(dir, &format!("bad{n}.json"), text);
         let output = dock(&dir.join(format!("run{n}")), &["--restraints-json", &path]);
-        assert_eq!(output.status.code(), Some(2), "{text}: {}", stderr(&output));
-        assert!(
-            stderr(&output).contains(needle),
-            "{text}: {}",
-            stderr(&output)
-        );
+        assert_usage_error(&output, needle, text);
     }
 }
 
 #[test]
 fn restraints_are_recorded_and_steer_the_search() {
-    let dir = scratch("restrain");
-    let file = write_restraints(&dir, "restraints.json", FAR_RESTRAINT);
-    let (base, held) = (dir.join("base"), dir.join("held"));
-    assert!(dock(&base, &[]).status.success());
+    let scratch = Scratch::new("ferrumdock-optin-restrain");
+    let dir = &scratch.0;
+    let file = write_restraints(dir, "restraints.json", FAR_RESTRAINT);
+    let (base, held) = (&*BASE, dir.join("held"));
     let output = dock(&held, &["--restraints-json", &file]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_finite_scores(&held);
@@ -277,7 +284,7 @@ fn restraints_are_recorded_and_steer_the_search() {
     assert!(text.contains("\"restraint_count\": 1"));
     assert_ne!(
         json_string(&text, "config_sha256"),
-        json_string(&manifest(&base), "config_sha256"),
+        json_string(utf8(&base["manifest.json"]), "config_sha256"),
         "restraints change the configuration hash"
     );
 
@@ -312,8 +319,11 @@ fn restraints_are_recorded_and_steer_the_search() {
         assert!((objective - column(r, "search_objective")).abs() < 1e-5);
     }
 
-    let free = distance(first_model_atom(&base, 1), FAR_TARGET);
-    let pulled = distance(first_model_atom(&held, 1), FAR_TARGET);
+    let free = distance(first_model_atom(utf8(&base["poses.pdbqt"]), 1), FAR_TARGET);
+    let pulled = distance(
+        first_model_atom(&fs::read_to_string(held.join("poses.pdbqt")).unwrap(), 1),
+        FAR_TARGET,
+    );
     assert!(
         pulled < free - 1.0,
         "restraint must pull atom 1 toward its target: free {free:.2} A, restrained {pulled:.2} A"
@@ -322,32 +332,28 @@ fn restraints_are_recorded_and_steer_the_search() {
 
 #[test]
 fn an_inactive_zero_force_restraint_changes_only_provenance() {
-    let dir = scratch("inactive");
+    let scratch = Scratch::new("ferrumdock-optin-inactive");
+    let dir = &scratch.0;
     let file = write_restraints(
-        &dir,
+        dir,
         "zero.json",
         r#"{"schema":"fd-restraints-v1","restraints":[
   {"ligand_serial":1,"point":[3.807,13.627,15.496],
    "lower_angstrom":0.0,"upper_angstrom":0.5,"force_constant":0.0}]}"#,
     );
-    let (base, held) = (dir.join("base"), dir.join("held"));
-    assert!(dock(&base, &[]).status.success());
+    let (base, held) = (&*BASE, dir.join("held"));
     assert!(dock(&held, &["--restraints-json", &file]).status.success());
     for name in ["scores.tsv", "poses.pdbqt", "poses.sdf"] {
-        assert_eq!(
-            fs::read(base.join(name)).unwrap(),
-            fs::read(held.join(name)).unwrap(),
-            "{name}"
-        );
+        assert_eq!(base[name], fs::read(held.join(name)).unwrap(), "{name}");
     }
     assert!(manifest(&held).contains("\"restraint_count\": 1"));
 }
 
 #[test]
 fn halton_starts_are_deterministic_recorded_and_work_for_every_strategy() {
-    let dir = scratch("halton");
-    let (a, b, base) = (dir.join("a"), dir.join("b"), dir.join("base"));
-    assert!(dock(&base, &[]).status.success());
+    let scratch = Scratch::new("ferrumdock-optin-halton");
+    let dir = &scratch.0;
+    let (a, b) = (dir.join("a"), dir.join("b"));
     for out in [&a, &b] {
         let output = dock(out, &["--init-sampler", "halton"]);
         assert!(output.status.success(), "{}", stderr(&output));
@@ -365,7 +371,7 @@ fn halton_starts_are_deterministic_recorded_and_work_for_every_strategy() {
     );
     assert_ne!(
         json_string(&text, "config_sha256"),
-        json_string(&manifest(&base), "config_sha256")
+        json_string(utf8(&BASE["manifest.json"]), "config_sha256")
     );
     for strategy in ["lga", "csa"] {
         let out = dir.join(strategy);
@@ -381,7 +387,8 @@ fn halton_starts_are_deterministic_recorded_and_work_for_every_strategy() {
 #[test]
 #[ignore = "requires a physical CUDA GPU"]
 fn live_resident_halton_replays_the_explicit_cohort() {
-    let dir = scratch("resident-halton");
+    let scratch = Scratch::new("ferrumdock-optin-resident-halton");
+    let dir = &scratch.0;
     let first = dir.join("first");
     let second = dir.join("second");
     for (out, explicit) in [(&first, false), (&second, true)] {
@@ -411,9 +418,8 @@ fn live_resident_halton_replays_the_explicit_cohort() {
 
 #[test]
 fn diagonal_preconditioning_runs_with_opt00_and_opt01_and_is_recorded() {
-    let dir = scratch("precond");
-    let base = dir.join("base");
-    assert!(dock(&base, &[]).status.success());
+    let scratch = Scratch::new("ferrumdock-optin-precond");
+    let dir = &scratch.0;
     for optimizer in ["opt00", "opt01"] {
         let out = dir.join(optimizer);
         let output = dock(
@@ -429,12 +435,13 @@ fn diagonal_preconditioning_runs_with_opt00_and_opt01_and_is_recorded() {
         );
         assert!(text.contains("\"mc_proposals_completed\""));
     }
-    assert!(!manifest(&base).contains("precondition"));
+    assert!(!utf8(&BASE["manifest.json"]).contains("precondition"));
 }
 
 #[test]
 fn halton_and_preconditioning_actually_change_the_search_for_every_strategy() {
-    let dir = scratch("acts");
+    let scratch = Scratch::new("ferrumdock-optin-acts");
+    let dir = &scratch.0;
     for strategy in ["mc", "lga", "csa"] {
         let base = dir.join(format!("{strategy}-base"));
         let strategy_args = ["--search-strategy", strategy, "--local-evals", "8"];
@@ -474,38 +481,23 @@ fn halton_and_preconditioning_actually_change_the_search_for_every_strategy() {
 
 #[test]
 fn all_opt_ins_work_together_across_seeds() {
-    let dir = scratch("seeds");
-    let file = write_restraints(&dir, "restraints.json", FAR_RESTRAINT);
+    let scratch = Scratch::new("ferrumdock-optin-seeds");
+    let dir = &scratch.0;
+    let file = write_restraints(dir, "restraints.json", FAR_RESTRAINT);
     let out = dir.join("multi");
-    let (receptor, ligand, boxj) = (
-        fixture("receptor.fdmol"),
-        fixture("ligand.fdmol"),
-        fixture("box.json"),
+    let output = dock_seeded(
+        &out,
+        &[
+            "--seeds",
+            "3,4",
+            "--restraints-json",
+            &file,
+            "--init-sampler",
+            "halton",
+            "--precondition",
+            "diagonal",
+        ],
     );
-    let output = bin(&[
-        "dock",
-        "--receptor",
-        &receptor,
-        "--ligand",
-        &ligand,
-        "--box-json",
-        &boxj,
-        "--out-dir",
-        out.to_str().unwrap(),
-        "--overwrite",
-        "--exhaustiveness",
-        "4",
-        "--mc-steps",
-        "40",
-        "--seeds",
-        "3,4",
-        "--restraints-json",
-        &file,
-        "--init-sampler",
-        "halton",
-        "--precondition",
-        "diagonal",
-    ]);
     assert!(output.status.success(), "{}", stderr(&output));
     for seed in ["3", "4"] {
         let run = out.join("seeds").join(format!("seed_{seed}"));
@@ -527,7 +519,8 @@ fn all_opt_ins_work_together_across_seeds() {
 
 #[test]
 fn diagonal_preconditioning_never_exceeds_the_local_evaluation_budget() {
-    let dir = scratch("budget");
+    let scratch = Scratch::new("ferrumdock-optin-budget");
+    let dir = &scratch.0;
     let spent = |label: &str, extra: &[&str]| {
         let out = dir.join(label);
         let mut args = vec!["--local-evals", "1"];
@@ -557,8 +550,8 @@ fn endless_special_files_are_rejected_without_exhausting_memory() {
     if !Path::new("/dev/zero").exists() {
         return;
     }
-    let dir = scratch("devzero");
+    let scratch = Scratch::new("ferrumdock-optin-devzero");
+    let dir = &scratch.0;
     let output = dock(&dir.join("run"), &["--restraints-json", "/dev/zero"]);
-    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-    assert!(stderr(&output).contains("exceeds"), "{}", stderr(&output));
+    assert_usage_error(&output, "exceeds", "/dev/zero");
 }

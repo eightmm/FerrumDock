@@ -3,7 +3,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fd_chem::ensemble::load_receptor_ensemble;
 use fd_chem::{load_prepared_molecule, sha256_hex, Element};
@@ -19,31 +18,9 @@ const SIZE: &str = "20,20,20";
 const FRAME: &str = "prepared-pocket";
 const STATE: &str = "test-receptor";
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        loop {
-            let root = std::env::temp_dir().join(format!(
-                "ferrumdock-sc0-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed),
-            ));
-            match fs::create_dir(&root) {
-                Ok(()) => return Self(root),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => panic!("{}: {err}", root.display()),
-            }
-        }
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 fn fixture(target: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -156,7 +133,7 @@ fn unchanged_sidecar_fields(bytes: &[u8]) -> Vec<&str> {
 }
 
 fn real_generated_members_dock(target: &str, center: &str, replay: bool) {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("ferrumdock-sc0");
     let fixture = fixture(target);
     let out = scratch.0.join("receptor-bundle");
     let source = fixture.join("receptor.fdmol");
@@ -360,7 +337,7 @@ fn generated_1stp_members_dock() {
 
 #[test]
 fn generation_refuses_bad_input_and_preserves_existing_output() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("ferrumdock-sc0");
     let fixture = fixture("3ptb");
     let out = scratch.0.join("generated");
     let source = fixture.join("receptor.fdmol");
@@ -419,7 +396,7 @@ const MINI_PDBQT: &str = include_str!("../../../fixtures/mini_receptor.pdbqt");
 
 #[test]
 fn generation_keeps_ranked_prefix_when_ensemble_remark_capacity_is_reached() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("ferrumdock-sc0");
     let generate = |label: &str, pdbqt: &str| {
         let input = mini_receptor(&scratch.0.join(label), pdbqt);
         let out = scratch.0.join(format!("{label}-out"));
@@ -466,7 +443,7 @@ fn generation_keeps_ranked_prefix_when_ensemble_remark_capacity_is_reached() {
 
 #[test]
 fn generation_rejects_unresolved_altloc_on_a_fixed_atom() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("ferrumdock-sc0");
     let mut pdbqt = String::new();
     for line in MINI_PDBQT.lines() {
         if line.starts_with("HETATM  200") {

@@ -24,7 +24,6 @@
 pub mod ad4;
 pub mod document;
 pub mod ensemble;
-pub mod ferrum;
 pub mod gateway;
 pub mod manifest;
 pub mod molecule;
@@ -38,7 +37,6 @@ pub mod result_identity;
 pub mod roundtrip;
 pub mod sidechains;
 
-mod sha256;
 pub mod stereo;
 pub mod typing;
 
@@ -58,6 +56,7 @@ pub use molecule::{
 pub use sha256::sha256_hex;
 pub use typing::{assign_xs_types, TypingError, TYPING_POLICY};
 
+use fd_core::sha256;
 use fd_core::{EvalError, Vec3};
 use fd_scoring::{profile_for, AtomSite, ScorerSiteType, ScoringProfileId};
 use std::fmt;

@@ -116,14 +116,26 @@ fn receptor_sites() -> Vec<Ad4Site> {
     sites
 }
 
-fn kinematics() -> MolecularKinematics {
-    let sites = ligand_sites();
+fn kinematics_for(sites: &[Ad4Site]) -> MolecularKinematics {
     MolecularKinematics::new(
         sites.iter().map(|s| s.position).collect(),
         sites[2].position,
         joints(),
     )
     .unwrap()
+}
+
+fn kinematics() -> MolecularKinematics {
+    kinematics_for(&ligand_sites())
+}
+
+/// Ligand sites moved to the given coordinates.
+fn posed_sites(coords: &[Vec3]) -> Vec<Ad4Site> {
+    ligand_sites()
+        .iter()
+        .zip(coords)
+        .map(|(s, &position)| Ad4Site { position, ..*s })
+        .collect()
 }
 
 fn search_box() -> SearchBox {
@@ -157,15 +169,17 @@ fn grid_types() -> Vec<T> {
     types
 }
 
+fn receptor_grid(
+    search_box: &SearchBox,
+    spacing: f64,
+    profile: &Ad4Profile,
+    types: &[T],
+) -> Ad4ReceptorGrid {
+    Ad4ReceptorGrid::new(&receptor_sites(), search_box, spacing, profile, types).unwrap()
+}
+
 fn grid_evaluator(spacing: f64, profile: Ad4Profile) -> Ad4GridPoseEvaluator {
-    let grid = Ad4ReceptorGrid::new(
-        &receptor_sites(),
-        &search_box(),
-        spacing,
-        &profile,
-        &grid_types(),
-    )
-    .unwrap();
+    let grid = receptor_grid(&search_box(), spacing, &profile, &grid_types());
     Ad4GridPoseEvaluator::new(model(profile, search_box()), grid).unwrap()
 }
 
@@ -177,11 +191,7 @@ fn direct_energy_is_the_weighted_pair_sum_with_separate_penalties() {
     let e = evaluator.evaluate(&pose, &mut scratch).unwrap();
     // Recompute independently from the posed coordinates.
     let profile = Ad4Profile::default();
-    let posed: Vec<Ad4Site> = ligand_sites()
-        .iter()
-        .zip(scratch.coordinates())
-        .map(|(s, &position)| Ad4Site { position, ..*s })
-        .collect();
+    let posed = posed_sites(scratch.coordinates());
     let inter: f64 = posed
         .iter()
         .flat_map(|l| receptor_sites().into_iter().map(move |r| (*l, r)))
@@ -212,11 +222,7 @@ fn direct_energy_is_the_weighted_pair_sum_with_separate_penalties() {
 /// model alone, for Cartesian finite differences.
 fn direct_cartesian_energy(coords: &[Vec3]) -> f64 {
     let profile = Ad4Profile::default();
-    let posed: Vec<Ad4Site> = ligand_sites()
-        .iter()
-        .zip(coords)
-        .map(|(s, &position)| Ad4Site { position, ..*s })
-        .collect();
+    let posed = posed_sites(coords);
     let mut energy = 0.0;
     for l in &posed {
         for r in receptor_sites() {
@@ -231,11 +237,7 @@ fn direct_cartesian_energy(coords: &[Vec3]) -> f64 {
 
 fn grid_cartesian_energy(grid: &Ad4ReceptorGrid, coords: &[Vec3]) -> f64 {
     let profile = *grid.profile();
-    let posed: Vec<Ad4Site> = ligand_sites()
-        .iter()
-        .zip(coords)
-        .map(|(s, &position)| Ad4Site { position, ..*s })
-        .collect();
+    let posed = posed_sites(coords);
     let mut energy = grid.evaluate_sites(&posed).unwrap().0;
     for &(a, b) in &intra_pairs() {
         energy += profile.evaluate(&posed[a], &posed[b]).unwrap().energy;
@@ -482,12 +484,7 @@ fn rigid_motion_of_the_whole_system_leaves_the_energy_invariant() {
             ..*s
         })
         .collect();
-    let moved_kinematics = MolecularKinematics::new(
-        moved_sites.iter().map(|s| s.position).collect(),
-        moved_sites[2].position,
-        joints(),
-    )
-    .unwrap();
+    let moved_kinematics = kinematics_for(&moved_sites);
     let huge = SearchBox::new(Vec3::ZERO, Vec3::new(1e4, 1e4, 1e4)).unwrap();
     let moved = Ad4DirectPoseEvaluator::new(
         Ad4LigandModel::new(
@@ -530,12 +527,7 @@ fn excluded_pairs_do_not_enter_and_a_listed_coincident_pair_is_singular() {
     // excludes); the model without that pair is unaffected by the overlap.
     let mut sites = ligand_sites();
     sites[6].position = sites[0].position;
-    let kin = MolecularKinematics::new(
-        sites.iter().map(|s| s.position).collect(),
-        sites[2].position,
-        joints(),
-    )
-    .unwrap();
+    let kin = kinematics_for(&sites);
     let pairs: Vec<(usize, usize)> = intra_pairs()
         .into_iter()
         .filter(|p| p.1 != 6 && p.0 != 6)
@@ -606,23 +598,14 @@ fn invalid_models_maps_and_poses_fail_closed() {
     assert!(Ad4DirectPoseEvaluator::new(model(profile, search_box()), bad_receptor).is_err());
 
     // Unknown type: the grid has no map for it.
-    let few = Ad4ReceptorGrid::new(
-        &receptor_sites(),
-        &search_box(),
-        0.5,
-        &profile,
-        &[T::C, T::HD],
-    )
-    .unwrap();
+    let few = receptor_grid(&search_box(), 0.5, &profile, &[T::C, T::HD]);
     assert!(Ad4GridPoseEvaluator::new(model(profile, search_box()), few).is_err());
     // A grid built with another profile, and one that misses the box.
     let other = Ad4Profile::new(Default::default(), 6.0).unwrap();
-    let grid_other =
-        Ad4ReceptorGrid::new(&receptor_sites(), &search_box(), 0.5, &other, &grid_types()).unwrap();
+    let grid_other = receptor_grid(&search_box(), 0.5, &other, &grid_types());
     assert!(Ad4GridPoseEvaluator::new(model(profile, search_box()), grid_other).is_err());
     let small = SearchBox::new(Vec3::new(1.8, 3.0, 1.5), Vec3::new(8.0, 8.0, 8.0)).unwrap();
-    let small_grid =
-        Ad4ReceptorGrid::new(&receptor_sites(), &small, 0.5, &profile, &grid_types()).unwrap();
+    let small_grid = receptor_grid(&small, 0.5, &profile, &grid_types());
     assert!(Ad4GridPoseEvaluator::new(model(profile, search_box()), small_grid).is_err());
 
     // Pose-time failures.

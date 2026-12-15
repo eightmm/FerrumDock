@@ -1339,12 +1339,13 @@ pub(crate) fn publish(
 mod tests {
     use super::*;
     use crate::json_min::{Parser, Value};
+    use crate::scratch::Scratch;
     use fd_chem::ensemble::{load_ligand_ensemble, load_receptor_ensemble, PairId};
     use fd_optim::rmsd::AutomorphismGroup;
     use fd_scoring::{report_score, ReportingMode, TorsionAccounting, VINA_ROTATIONAL_WEIGHT};
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct TestInputs {
+        _scratch: Scratch,
         root: PathBuf,
         receptors: ReceptorEnsemble,
         ligands: LigandEnsemble,
@@ -1354,19 +1355,8 @@ mod tests {
 
     impl TestInputs {
         fn new() -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let root = loop {
-                let candidate = std::env::temp_dir().join(format!(
-                    "fd-ensemble-output-{}-{}",
-                    std::process::id(),
-                    NEXT.fetch_add(1, Ordering::Relaxed),
-                ));
-                match fs::create_dir(&candidate) {
-                    Ok(()) => break candidate,
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => panic!("cannot create test directory: {error}"),
-                }
-            };
+            let scratch = Scratch::new("fd-ensemble-output");
+            let root = scratch.0.clone();
             let receptor = include_str!("../../../fixtures/mini_receptor.pdbqt");
             let receptor_manifest = include_str!("../../../fixtures/mini_receptor.fdmol");
             let ligand = include_str!("../../../fixtures/rigid_ligand.pdbqt");
@@ -1465,6 +1455,7 @@ mod tests {
                 num_modes: 16,
             };
             Self {
+                _scratch: scratch,
                 root,
                 receptors,
                 ligands,
@@ -1610,12 +1601,6 @@ mod tests {
                 candidates,
                 &self.metric,
             )
-        }
-    }
-
-    impl Drop for TestInputs {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
         }
     }
 
@@ -2225,7 +2210,7 @@ mod tests {
             81.0
         );
         assert_eq!(rows.len(), 9);
-        for (plan, events) in planned.iter().zip(rows[1..].chunks_exact(2)) {
+        for (plan, events) in planned.iter().zip(rows[1..].as_chunks::<2>().0) {
             assert_eq!(text(field(&events[0], "event")), "dispatch");
             assert_eq!(text(field(&events[1], "event")), "terminal");
             let terminal = field(&events[1], "start");
@@ -2334,7 +2319,7 @@ mod tests {
         assert_eq!(text(field(&rows[0], "event")), "reservation");
         let mut known_proposals = 0.0;
         let mut known_evaluations = 0.0;
-        for (ordinal, events) in rows[1..9].chunks_exact(2).enumerate() {
+        for (ordinal, events) in rows[1..9].as_chunks::<2>().0.iter().enumerate() {
             assert_eq!(text(field(&events[0], "event")), "dispatch");
             assert_eq!(text(field(&events[1], "event")), "terminal");
             let terminal = field(&events[1], "start");

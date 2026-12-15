@@ -4,7 +4,10 @@ use super::wrap;
 use crate::ensemble::{
     bond_angle_degrees, plausible_receptor_angle, plausible_receptor_bond, residue_label,
 };
-use crate::{Bond, BondOrder, Element, ElementCategory, PreparedMolecule, RecordKind, XsAtomType};
+use crate::{
+    Bond, BondOrder, BondSource, Element, ElementCategory, MoleculeRole, PreparedMolecule,
+    RecordKind, XsAtomType,
+};
 use fd_core::Vec3;
 use fd_scoring::SearchBox;
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,7 +48,27 @@ pub(super) struct Chi {
     pub moving: Vec<usize>,
 }
 impl Chi {
+    fn check_len(&self, len: usize, moving: bool) -> Result<(), String> {
+        let largest = self
+            .quad
+            .iter()
+            .chain(if moving {
+                self.moving.iter()
+            } else {
+                [].iter()
+            })
+            .copied()
+            .max()
+            .unwrap_or(0);
+        if largest >= len {
+            return Err(format!(
+                "coordinates have {len} atoms but the group uses atom index {largest}"
+            ));
+        }
+        Ok(())
+    }
     pub fn value(&self, xyz: &[Vec3]) -> Result<f64, String> {
+        self.check_len(xyz.len(), false)?;
         let [a, b, c, d] = self.quad.map(|i| xyz[i]);
         let unit = |v: Vec3| {
             v.try_normalize(1e-9)
@@ -57,15 +80,32 @@ impl Chi {
         Ok(axis.dot(left.cross(right)).atan2(left.dot(right)))
     }
     pub fn rotate(&self, xyz: &mut [Vec3], target: f64) -> Result<(), String> {
+        if !target.is_finite() {
+            return Err("chi target must be finite".into());
+        }
+        self.check_len(xyz.len(), true)?;
         let angle = wrap(target - self.value(xyz)?);
         let pivot = xyz[self.quad[2]];
         let axis = (pivot - xyz[self.quad[1]])
             .try_normalize(1e-9)
             .map_err(|e| e.to_string())?;
         let (sin, cos) = angle.sin_cos();
-        for &i in &self.moving {
-            let r = xyz[i] - pivot;
-            xyz[i] = pivot + r * cos + axis.cross(r) * sin + axis * (axis.dot(r) * (1. - cos));
+        let rotated: Vec<Vec3> = self
+            .moving
+            .iter()
+            .map(|&i| {
+                let r = xyz[i] - pivot;
+                pivot + r * cos + axis.cross(r) * sin + axis * (axis.dot(r) * (1. - cos))
+            })
+            .collect();
+        if rotated
+            .iter()
+            .any(|p| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()))
+        {
+            return Err("rotation produced non-finite coordinates".into());
+        }
+        for (&i, p) in self.moving.iter().zip(rotated) {
+            xyz[i] = p;
         }
         Ok(())
     }
@@ -77,6 +117,108 @@ pub(super) struct Residue {
     pub chis: Vec<Chi>,
     pub original: Vec<f64>,
     pub members: Vec<usize>,
+}
+
+/// Metal atoms for the joint paths. A metal element without the metal XS type
+/// would be silently skipped by the contact check, so it is rejected instead.
+pub(super) fn joint_metals(mol: &PreparedMolecule) -> Result<Vec<usize>, String> {
+    if let Some(atom) = mol.atoms.iter().find(|a| {
+        a.element.category() == ElementCategory::Metal && a.xs_type != Some(XsAtomType::MetD)
+    }) {
+        return Err(format!(
+            "metal atom {} lacks the metal XS type; contact checks would skip it",
+            atom.raw.serial
+        ));
+    }
+    Ok(metals(mol))
+}
+
+/// Facts every public joint operation indexes through. Fixed-column record
+/// slicing, bond endpoints and the serial map are public fields, so a
+/// hand-built molecule must be rejected rather than panic.
+pub(super) fn validate_graph(mol: &PreparedMolecule) -> Result<(), String> {
+    if mol.provenance.role != MoleculeRole::Receptor {
+        return Err("joint side-chain refinement requires a receptor".into());
+    }
+    if mol.provenance.bond_source != BondSource::AuthoritativeGraph {
+        return Err("joint side-chain refinement requires an authoritative bond graph".into());
+    }
+    if !mol.branches.is_empty()
+        || mol.active_torsion_count != 0
+        || mol.reported_torsdof.is_some_and(|t| t != 0)
+        || mol.bonds.iter().any(|b| b.rotatable)
+    {
+        return Err("joint side-chain refinement requires a rigid receptor".into());
+    }
+    let count = mol.atoms.len();
+    if mol.serial_to_index.len() != count {
+        return Err("serial map does not cover every prepared atom".into());
+    }
+    let mut seen = BTreeSet::new();
+    for (&serial, &i) in &mol.serial_to_index {
+        if i >= count || mol.atoms[i].raw.serial != serial || !seen.insert(i) {
+            return Err(format!(
+                "serial {serial} is inconsistent with the prepared atoms"
+            ));
+        }
+    }
+    for atom in &mol.atoms {
+        let record = &atom.raw.raw_record;
+        if record.len() < 27 || !record.is_ascii() {
+            return Err(format!(
+                "atom {} lacks a fixed-column PDB record",
+                atom.raw.serial
+            ));
+        }
+        if !atom.raw.position_angstrom.is_finite() {
+            return Err(format!(
+                "atom {} has non-finite coordinates",
+                atom.raw.serial
+            ));
+        }
+    }
+    if let Some(bond) = mol
+        .bonds
+        .iter()
+        .find(|b| b.atom_a >= count || b.atom_b >= count || b.atom_a == b.atom_b)
+    {
+        return Err(format!(
+            "bond {}-{} has an invalid endpoint",
+            bond.atom_a, bond.atom_b
+        ));
+    }
+    Ok(())
+}
+
+/// Digest of the atom order, residue identity (record columns before the
+/// coordinates), elements, types and bonds, excluding coordinates so rigid
+/// members with the same topology share it.
+pub(super) fn topology_digest(mol: &PreparedMolecule) -> String {
+    let mut text = format!(
+        "fd-sidechain-topology-v1\n{}\n{:?}|{:?}|{}|{}|{:?}\n",
+        mol.atoms.len(),
+        mol.provenance.role,
+        mol.provenance.bond_source,
+        mol.branches.len(),
+        mol.active_torsion_count,
+        mol.reported_torsdof
+    );
+    for atom in &mol.atoms {
+        text.push_str(&format!(
+            "{}|{}|{:?}|{:?}\n",
+            atom.raw.serial,
+            &atom.raw.raw_record[..30.min(atom.raw.raw_record.len())],
+            atom.element,
+            atom.xs_type
+        ));
+    }
+    for b in &mol.bonds {
+        text.push_str(&format!(
+            "{}-{}|{:?}|{}|{}\n",
+            b.atom_a, b.atom_b, b.order, b.aromatic, b.rotatable
+        ));
+    }
+    fd_core::sha256::sha256_hex(text.as_bytes())
 }
 
 pub(super) fn metals(mol: &PreparedMolecule) -> Vec<usize> {
@@ -103,8 +245,24 @@ pub(super) fn metal_contact(
         for &m in metals {
             // PDBQT decimal endpoints at exactly 3 Å can subtract to one ulp
             // above the cutoff. Widen only by binary coordinate roundoff.
-            let tolerance = 4. * f64::EPSILON * xyz[i].norm().max(xyz[m].norm()).max(3.);
-            if (xyz[i] - xyz[m]).norm_sq() <= (3. + tolerance).powi(2) {
+            if !(xyz[i].is_finite() && xyz[m].is_finite()) {
+                return Some(format!(
+                    "metal-proximity-indeterminate atom={} metal={}",
+                    mol.atoms[i].raw.serial, mol.atoms[m].raw.serial
+                ));
+            }
+            // Finite scale and distance, so overflowed squares never compare.
+            let scale = |v: Vec3| {
+                let norm = v.norm();
+                if norm.is_finite() {
+                    norm
+                } else {
+                    f64::MAX / 16.
+                }
+            };
+            let tolerance = 4. * f64::EPSILON * scale(xyz[i]).max(scale(xyz[m])).max(3.);
+            let distance = (xyz[i] - xyz[m]).norm();
+            if distance <= 3. + tolerance {
                 return Some(format!(
                     "metal-proximity atom={} metal={}",
                     mol.atoms[i].raw.serial, mol.atoms[m].raw.serial
@@ -470,7 +628,7 @@ pub(super) fn declared(
         groups,
         identities,
     } = index(mol);
-    let metals = metals(mol);
+    let metals = joint_metals(mol)?;
     let keys: BTreeSet<Key> = declared
         .iter()
         .map(|&i| Key::new(&mol.atoms[i].raw.raw_record))
@@ -537,13 +695,35 @@ pub(super) fn verify(
     xyz: &[Vec3],
     residue: &Residue,
 ) -> Result<(), String> {
+    if xyz.len() != mol.atoms.len() {
+        return Err(format!(
+            "coordinates have {} atoms but the molecule has {}",
+            xyz.len(),
+            mol.atoms.len()
+        ));
+    }
+    if let Some(&index) = residue
+        .members
+        .iter()
+        .chain(&residue.chis[0].moving)
+        .chain(&residue.chis[0].quad)
+        .find(|&&i| i >= mol.atoms.len())
+    {
+        return Err(format!(
+            "residue atom index {index} is outside the {} prepared atoms",
+            mol.atoms.len()
+        ));
+    }
     let mut adj = vec![Vec::new(); mol.atoms.len()];
     for b in &mol.bonds {
         adj[b.atom_a].push((b.atom_b, b));
         adj[b.atom_b].push((b.atom_a, b));
     }
     let moving = &residue.chis[0].moving;
-    if let Some(reason) = metal_contact(mol, xyz, moving, &metals(mol)) {
+    if xyz.iter().any(|p| !p.is_finite()) {
+        return Err("coordinates are not finite".into());
+    }
+    if let Some(reason) = metal_contact(mol, xyz, moving, &joint_metals(mol)?) {
         return Err(reason);
     }
     let members = residue.members.iter().copied().collect();

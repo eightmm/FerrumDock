@@ -4,8 +4,9 @@ Status: **The experimental external path implements E20-01 through E20-05**:
 prepared `fdensemble-v1` inputs, common-reference selection, an optional
 prepared-member/ligand-conformer builder, and opt-in bounded adaptive search.
 Equal pair allocation remains the default. E20-06 adds an experimental CPU
-library objective for joint ligand and single-χ side-chain refinement.
-CLI integration, E20-07, E20-08 and #40 remain deferred. The
+joint refinement of the ligand and one or two qualified single-χ side chains,
+exposed by the opt-in `--ensemble-joint-refine` CPU flag. E20-07, E20-08, GPU
+parity and #40 remain deferred. The
 [CLI contract](../cli-and-artifacts.md#external-double-ensemble-dock-experimental-wave-o18) defines
 the implemented interface and the [release checklist](../release-checklist.md)
 records verification. The design below preserves the original proposed
@@ -78,7 +79,9 @@ flowchart TD
 Dependencies and boundaries:
 - #20 baseline stabilization, #21 CUDA numerical gates, #22 common typed runtime, #23 search/accounting, #24/25 and #42 actual device execution/resource ownership. Reuse those lanes; CPU prototype need not wait for all GPU improvements.
 - #32/WS13 owns identical-input multi-seed preparation and common candidate pooling; #38/WS19 owns initialization policies and staged-budget logic, including conformer seeds; #43 provides shared-start MC/LGA/CSA evidence. WS20 adds **physical receptor and ligand member identities, pair planning and cross-member execution/ranking**, not parallel replacements of these policies.
-- #30 owns preparation, source map and restart; #34 archive; #36/#41 finalization/shortlist; #26/27 scoring/grid; #28/#39 FerrumScore fixed-parameter physics; #29 optimizer; #31 benchmark release evidence. No dependency on activating #40. Align changes to shared files via #20 and stack implementation PRs on landed dependencies when necessary.
+- #30 owns preparation, source map and restart; #34 archive; #36/#41 finalization/shortlist; #26/27 scoring/grid; #29 optimizer; #31 benchmark release evidence. No dependency on activating #40. Align changes to shared files via #20 and stack implementation PRs on landed dependencies when necessary.
+
+Receptor-only pocket proposals (#214, #192 E2): `fd-scoring::pocket_detection` is a receptor-only science module, routed only through opt-in CPU `--pocket auto`. It finds fully enclosed empty cavities (probe-expanded atom radii on a bounded voxel grid, exterior flood fill, 6-connected free components) and returns ordered candidates (volume descending, ties by voxel scan order) as existing `SearchBox` bounds, or explicit empty/invalid outcomes. It preserves the input translation frame (translation-covariant; not rotation invariant), does not recover open-surface pockets and is not a universal detector; volume is a voxel-center-sample approximation of probe-center volume (may over- or underestimate). Work is bounded by `max_voxels` and a separate `max_stamp_visits` ceiling (distinct errors). Memory is one state byte per voxel of the bounded grid plus an additional flood-fill stack of at most one `usize` index per free voxel (a bound by construction, not measured). Coordinates are limited to ±1e6 Å and spacing to 0.25–10 Å for finite `f64` precision, only the top `max_candidates` are retained (the rest counted in `truncated`), and IDs are `cavity-NNN` (fd-pockets-v1 compatible, frame id carried by the outcome). `fd-cli` `dock/pockets.rs` allocation is unchanged and now also accepts these proposals through opt-in `--pocket auto` (CPU prepared-input multi-pocket dock only; one or more cavities capped at `min(starts, 8)`, same total starts, detector configuration/frame/bounds in `plan.json`; no cavity fails before any artifact is reserved). It is unbenchmarked: no claim that cavities contain the true pocket.
 
 ## 3. E20-01 — External prepared ensemble contract
 
@@ -132,7 +135,7 @@ For later physical ranking, consider a declared objective:
 
 `E_rank = E_inter + w_L * DeltaE_L + w_R * DeltaE_R + w_S * DeltaG_solv`
 
-Only combine terms with documented units/reference/parameter compatibility; no assumed conversion between empirical Vina terms, MMFF, rotamer priors and physical free energies. Keep Vina/AD4/FerrumScore reporting separate. Use common ligand/receptor unbound reference under the SAME energy model/state, not per-member zeroes; record whether reference is minimized, ensemble-based or supplied. For additive terms, avoid duplication of intra, strain or desolvation already present. If using a rotamer prior, identify it as a probability-derived penalty with explicit scale (and temperature if using -kT log p), not a measured energy. Unsupported/missing terms remain explicit, never zero-filled as though evaluated. No calibration/fitting or dataset acquisition under deferred #40. In absence of a validated receptor strain/solvation model label cross-member rank as empirical interaction/search-based, not a binding free energy or guaranteed affinity.
+Only combine terms with documented units/reference/parameter compatibility; no assumed conversion between empirical Vina terms, MMFF, rotamer priors and physical free energies. Keep Vina/AD4 reporting separate. Use common ligand/receptor unbound reference under the SAME energy model/state, not per-member zeroes; record whether reference is minimized, ensemble-based or supplied. For additive terms, avoid duplication of intra, strain or desolvation already present. If using a rotamer prior, identify it as a probability-derived penalty with explicit scale (and temperature if using -kT log p), not a measured energy. Unsupported/missing terms remain explicit, never zero-filled as though evaluated. No calibration/fitting or dataset acquisition under deferred #40. In absence of a validated receptor strain/solvation model label cross-member rank as empirical interaction/search-based, not a binding free energy or guaranteed affinity.
 
 Candidate ID must include request, pair, seed/stage and candidate identity; retain actual optimized coordinates, member/source digests, initial geometry, rank before/after refinement, score breakdown and work. Cluster using symmetry-aware ligand heavy-atom RMSD in common receptor frame (no independent alignment of docked ligands). Preserve a declared number of alternative receptor states within a ligand pose basin; expose pose-only top-K and optionally complex-diverse results, with explicit receptor side-chain metric. Deterministic ties; cap memory without pretending approximate retention equals full archive. Output ligand pose AND matching receptor coordinates or immutable verified member reference; after joint refinement serialize actual modified receptor. Never replace receptor identity with reference backbone or discard failures. Resume uses versioned manifest, no-clobber, content digests and stable IDs.
 
@@ -248,11 +251,14 @@ Tests rotate the input about each CA-CB axis by the reported chi change and
 compare every output coordinate (THR with CG2 and HG1, and SER), and cover
 incomplete VAL, omitted HG1, ambiguous residue identity and a zinc within 3 Å.
 
-Ensemble CLI integration depends on validating joint geometry, stereochemistry
-and clashes, reporting refinement status and preserving the input candidate on
-failure. Refined output must record the matching receptor coordinates and
-candidate identity. Matched-budget comparisons against ligand-only refinement
-and any later GPU parity remain open.
+The CPU CLI path validates each accepted candidate as described above
+(coordinate rebuild, bond and 1-3 preservation, SC-0 metal-contact and
+bond/angle checks), reports refinement status and spent work per candidate, and
+keeps the rigid result when a check fails. `joint-refinement.json` records the
+matching receptor group coordinates, including retained hydrogens, and the
+candidate identity. Stereochemistry and clash guarantees beyond those checks,
+matched-budget comparisons against ligand-only refinement and any later GPU
+parity remain open and unmeasured.
 
 ## 9. E20-07 — GPU grid optimization (profile-driven)
 
@@ -293,11 +299,11 @@ No default promotion without reproducible quality/time Pareto benefit and no reg
 | E20-03 rank/output | #32/#34/#36 existing archive/report/finalization. Per-run intra-reference rank inversion regression, equal-score ties, two receptor states with same pose, valid mapping, actual matched receptor output and partial failures. |
 | E20-04 generators | Prepared bundling and optional pinned RDKit/Meeko ETKDGv3/MMFF94 ligand conformers are implemented. Automatic receptor generation remains open. |
 | E20-05 adaptive | Opt-in bounded equal/adaptive staged policy and terminal pair ledger outcomes are implemented. Quality/performance comparison remains open. |
-| E20-06 refinement | Experimental CPU objective and optimizer chart for ligand plus one receptor χ, or two independent single-χ groups. CLI candidate validation and matching receptor output remain open. |
+| E20-06 refinement | Experimental CPU objective and optimizer chart for ligand plus one receptor χ, or two independent single-χ groups, with CPU CLI candidate validation, rejected-work accounting and matching receptor group coordinates in `joint-refinement.json`. Additional stereochemistry/clash guarantees, matched-budget comparison and GPU parity remain open. |
 | E20-07 grid performance | #24/#25/#27/#42. Independent/full/delta energies and gradients, cache key changes and active lease lifetime, measured VRAM/lookup/builder evidence. |
 | E20-08 evidence | #31. Pinned fixtures, matched work/time, honest failure denominator and quality/throughput frontier. |
 
-E20-01–05 provide an experimental external-ensemble milestone. E20-06 provides a CPU library objective. E20-07 remains profile-driven and E20-08 remains the comparative evidence gate. Baseline #20/41/42 and CUDA gates take precedence. Quality and performance benefits of the generator, adaptive policy and joint refinement remain unmeasured.
+E20-01–05 provide an experimental external-ensemble milestone. E20-06 provides CPU joint refinement of one or two single-χ side chains behind an opt-in CLI flag. E20-07 remains profile-driven and E20-08 remains the comparative evidence gate. Baseline #20/41/42 and CUDA gates take precedence. Quality and performance benefits of the generator, adaptive policy and joint refinement remain unmeasured.
 
 ### Background references (conceptual; pin revisions and licenses before implementation)
 

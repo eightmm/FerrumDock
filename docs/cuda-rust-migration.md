@@ -35,7 +35,8 @@ accounting, and CPU references. AI rescoring remains deferred.
   only, with Rust pinned to 1.85.1. The host embeds checked-in PTX.
   `FD_CUDA_COMPILE_NVCC=1` lets developers generate build-local PTX with
   `nvcc`. The ordinary CPU build and tests require neither a GPU nor a CUDA
-  toolkit. [Build script](../crates/fd-cuda/build.rs)
+  toolkit. The 1.85.1 pin above is the historical baseline. The current pinned
+  host is Rust 1.100.1, the only host compiler. [Build script](../crates/fd-cuda/build.rs)
 - Recorded CUDA validation covers pair and grid scoring, four local optimizers
   and single-complex docking on one RTX PRO 6000 Blackwell Max-Q (CC 12.0).
   The default CLI still uses host-controlled MC. The candidate library also
@@ -131,7 +132,9 @@ CUDA execution must not acquire a dependency on cuda-oxide, rustc-dev, clang,
 LLVM or a toolkit at runtime. A CUDA-Rust artifact build may require these
 tools and a network-enabled dependency setup; record that as a separate
 developer workflow. Do not upgrade the root MSRV or switch driver libraries
-as part of the language experiment. Adopt cuda-core/cuda-async only through
+as part of the language experiment. This bars incidental host toolchain
+changes during kernel work. A host pin change needs its own reviewed host
+change. Adopt cuda-core/cuda-async only through
 an independent host-runtime change if evidence warrants it.
 
 The root `Cargo.toml` already excludes the standalone edition 2024 device
@@ -143,9 +146,11 @@ exclude = ["device/fd-cuda-kernels"]
 ```
 
 Keep the device package's toolchain and lockfile separate. Verify
-that `cargo test --workspace --locked --offline` on Rust 1.85.1 runs without
-`cuda-oxide`, `rustc-dev` or a newer toolchain. [Root manifest](../Cargo.toml),
-[Root toolchain](../rust-toolchain.toml)
+that `cargo test --workspace --locked --offline` on the pinned Rust 1.100.1
+host runs without `cuda-oxide`, `rustc-dev` or the device toolchain. The host
+version named in the device `Cargo.toml` comment is part
+of the pinned PTX source provenance and stays unchanged.
+[Root manifest](../Cargo.toml), [Root toolchain](../rust-toolchain.toml)
 
 Use `core` and explicit bounded slices/checked spans in shared code. Share
 pure scalar equations, constants, type/flag meanings, vector/quaternion
@@ -204,10 +209,19 @@ explicitly to refresh the bundle.
 
 ## 4. Incremental implementation / CLI-agent work items
 
-Wave H supplies a single candidate module,
+The current bundle has 35 entry points built from 27 source files, targets
+`sm_75` with PTX ISA 7.0 and records its hashes in the
+[manifest](../kernels/rust-ptx/manifest.json). It contains no FerrumScore
+kernels. The host is pinned to Rust 1.100.1 and the device toolchain to 1.99.1. The
+Linux maintainer [builder](../tools/build-kernels/build_rust_ptx.sh) holds an
+`flock` lock on the kernel crate, so a concurrent build in the same checkout
+exits with an error. The Wave H
+description below and the CUDA test counts in section 8 are historical.
+
+Wave H supplied a single candidate module,
 [`fd_cuda_kernels.ptx`](../kernels/rust-ptx/fd_cuda_kernels.ptx), with PTX
-ISA 7.0 and target `sm_75`. Its [manifest](../kernels/rust-ptx/manifest.json)
-records 11 exports, hashes, cuda-rust revision and Rust 1.99.1. The explicit
+ISA 7.0 and target `sm_75`. Its Wave H manifest
+recorded 11 exports, hashes, cuda-rust revision and Rust 1.99.1. The explicit
 [builder](../tools/build-kernels/build_rust_ptx.sh) checks the target, ISA and
 exports. The [device package](../device/fd-cuda-kernels/Cargo.toml) is excluded
 from the root workspace and pins `cuda-device` in its separate lockfile.
@@ -393,4 +407,4 @@ Executed against `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition` (`CC 
 - **CR-06 cooperative local-opt (`live_cuda_cooperative_local_opt_matches_cpu_and_thread`):** passed (`53.93 s`).
   - **3-step strict parity (`n=16`):** `3ptb` `Opt00Bfgs` `max|dE|=1.097e-5`, `max_rmsd=4.859e-6 A`, `max_eval_diff=0`; `Opt01Lbfgs` `max|dE|=1.907e-6`, `max_rmsd=5.817e-7 A`, `max_eval_diff=0`; `1hsg` `Opt00Bfgs` `max|dE|=2.594e-4`, `max_rmsd=1.160e-5 A`, `max_eval_diff=0`; `Opt01Lbfgs` `max|dE|=8.392e-5`, `max_rmsd=2.014e-6 A`, `max_eval_diff=0`.
   - **150-iteration workload:** `1hsg batch=16 Opt00Bfgs` `thread=1167.039ms` (`mean=-16.0143`) vs `warp=737.613ms` (`mean=-16.1139`, `1.58x` speedup); `batch=256 Opt00Bfgs` `thread=1722.519ms` (`mean=-19.3201`) vs `warp=773.047ms` (`mean=-19.3436`, `2.23x` speedup). Endpoint energies match the CPU FP64 oracle for every pose.
-  - **Root-cause trace of historical Ada `batch=16` `0.23356` mean gap (`#177`):** `WarpPerPose` uses tree butterfly reduction (`device/fd-cuda-kernels/src/lib.rs:4118-4149` `local_opt::group_reduce` -> `warp_sum_f32`) whereas `ThreadPerPose` accumulates sequentially in FP32; single-pose FP32 rounding near Armijo line-search boundaries branches late iterations (`1hsg` `max|dE|=3.750` at `batch=16`, `16.50` at `batch=256` on Blackwell while endpoint CPU oracle parity holds). This confirms Blackwell compliance; RTX 4070 `batch=16` reproduction remains Ada-hardware-dependent.
+  - **Recorded RTX 4070 Ti SUPER `batch=16` `0.23356` mean gap (`#177` / `#189` / `#214`) and working hypothesis:** On `NVIDIA GeForce RTX 4070 Ti SUPER` (`CC 8.9`, `driver=13020`, `66` SMs, `3ff0aa7`; [two-device validation](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md#test-gates), [same-device recheck](../benchmarks/results/multigpu_validation_2026-12-10/rtx4070-recheck-tests.log)), the 16-pose, 150-iteration `1hsg` `Opt00Bfgs` comparison failed the `< 0.2` aggregate mean-energy gate with `thread=-16.014291003346443` vs `warp=-16.2478546500206` (`warp` lower; absolute gap `0.23356` kcal/mol) and reproduced deterministically on the same physical GPU. In that run, all `3ptb` checks, both `1hsg` 3-step strict parity checks (`Opt00Bfgs` `max|dE|=1.678e-4`, `max_rmsd=9.068e-6 A`, `max_eval_diff=0`; `Opt01Lbfgs` `max|dE|=8.392e-5`, `max_rmsd=2.054e-6 A`, `max_eval_diff=0`), and every returned pose's CPU FP64 endpoint-oracle assertion (`<= 1e-2` kcal/mol across all 16 thread and 16 warp endpoints) passed before the aggregate mean check panicked. FP32 reduction-order differences between `WarpPerPose` tree butterfly reduction (`device/fd-cuda-kernels/src/lib.rs:4118-4149` `local_opt::group_reduce` -> `warp_sum_f32`) and `ThreadPerPose` sequential accumulation shifting rounding near Armijo backtracking line-search boundaries are a plausible mechanism (note Blackwell passed the aggregate mean gate on `1hsg` while single-pose `max|dE|` reached `3.750` at `batch=16` and `16.50` at `batch=256` with CPU FP64 endpoint-oracle parity), not an established root cause, pending per-pose and first-difference trajectory evidence. [`cuda_rust_cr06_coop_opt.rs`](../crates/fd-cuda/tests/cuda_rust_cr06_coop_opt.rs) now attaches bounded per-pose endpoint diagnostics (stable pose index, precise thread/warp endpoint energies and delta, receptor-frame RMSD, evaluation/iteration counts, termination status, and CPU FP64 oracle pass confirmation) only when the aggregate gate fails; actual affected `RTX 4070 Ti SUPER` hardware is unavailable here, so the affected CUDA diagnostic run is **UNRUN/BLOCKED**.

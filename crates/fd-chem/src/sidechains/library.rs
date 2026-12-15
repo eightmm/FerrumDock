@@ -39,7 +39,7 @@ fn parse<'a>(name: &str, n: usize, csv: &'a str) -> Result<Vec<Rotamer<'a>>, Str
     {
         return Err(error());
     }
-    for (i, columns) in header[4..].chunks_exact(2).enumerate() {
+    for (i, columns) in header[4..].as_chunks::<2>().0.iter().enumerate() {
         let stem = columns[0].strip_suffix("_mean").ok_or_else(error)?;
         if columns[1].strip_suffix("_esd") != Some(stem)
             || (i < n && stem != format!("chi{}", i + 1))
@@ -65,7 +65,7 @@ fn parse<'a>(name: &str, n: usize, csv: &'a str) -> Result<Vec<Rotamer<'a>>, Str
             return Err(error());
         }
         let mut chis = Vec::new();
-        for (i, fields) in fields[4..].chunks_exact(2).enumerate() {
+        for (i, fields) in fields[4..].as_chunks::<2>().0.iter().enumerate() {
             let mean = fields[0].parse::<f64>().map_err(|_| error())?;
             let esd = fields[1].parse::<f64>().map_err(|_| error())?;
             if !mean.is_finite() || !esd.is_finite() || esd < 0. {

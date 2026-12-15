@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow_array::RecordBatch;
 use arrow_schema::Field;
@@ -20,24 +19,9 @@ mod codec;
 use codec::fixture;
 use codec::Chunk;
 
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "fd-result-canonical-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -105,7 +89,7 @@ fn cli(command: &str, dir: &Path) -> Output {
 }
 
 fn rejects(chunk: &Chunk, expected: &str) {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("fd-result-canonical");
     let out = cli("validate-results", &plain(chunk, &scratch.0));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "accepted an invalid dataset");
@@ -114,7 +98,7 @@ fn rejects(chunk: &Chunk, expected: &str) {
 
 #[test]
 fn canonical_round_trip_with_terminal_tasks_without_poses() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("fd-result-canonical");
     let chunk = fixture::chunk();
     let dir = plain(&chunk, &scratch.0);
     let out = cli("validate-results", &dir);
@@ -167,7 +151,7 @@ fn canonical_round_trip_with_terminal_tasks_without_poses() {
 
 #[test]
 fn dataset_of_only_failed_tasks_has_a_schema_correct_empty_poses_file() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("fd-result-canonical");
     let mut chunk = fixture::chunk();
     chunk.tasks.remove(0);
     chunk.poses.clear();
@@ -275,7 +259,7 @@ fn failed_tasks_cannot_carry_fabricated_poses() {
 
 #[test]
 fn schema_and_fingerprint_mismatches_are_rejected() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("fd-result-canonical");
     let chunk = fixture::chunk();
     let dir = write(&scratch.0, &chunk, |kind, batch| {
         if kind != TableKind::Poses {
@@ -294,7 +278,7 @@ fn schema_and_fingerprint_mismatches_are_rejected() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("fingerprint"));
 
     // A required column relaxed to nullable is a different physical schema.
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("fd-result-canonical");
     let dir = write(&scratch.0, &chunk, |kind, batch| {
         if kind != TableKind::Tasks {
             return batch;
@@ -315,7 +299,7 @@ fn schema_and_fingerprint_mismatches_are_rejected() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("physical schema"));
 
     // A flipped byte fails the manifest SHA-256 before any decoding.
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("fd-result-canonical");
     let dir = plain(&chunk, &scratch.0);
     let file = dir.join("chunks/000000/poses.parquet");
     let mut bytes = fs::read(&file).unwrap();

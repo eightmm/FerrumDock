@@ -17,7 +17,10 @@ Existing screen supports thread-owned per-device sessions (`--devices`), compati
 
 ## O27-01 — Reproducible launch and preflight
 
-Build a small documented shell/Python orchestration harness only outside the Rust compute core, reusing existing Slurm and comparator helpers where applicable. No AI scoring, no CUDA C++ backend, no runtime Python requirement for prepared-only docking. Use pinned Rust 1.85.1, locked offline release build, bundled Rust PTX identity and explicit binary path. Validate checksums, CLI capabilities, prepared input identities, output filesystem space, CPU affinity/thread budget and actual visible devices before work.
+Build a small documented shell/Python orchestration harness only outside the Rust compute core, reusing existing Slurm and comparator helpers where applicable. No AI scoring, no CUDA C++ backend, no runtime Python requirement for prepared-only docking. Use the root host pin Rust 1.100.1, locked offline release build, bundled Rust PTX identity and explicit binary path. Validate checksums, CLI capabilities, prepared input identities, output filesystem space, CPU affinity/thread budget and actual visible devices before work.
+This protocol uses no separate compatibility compiler. Results recorded with
+the earlier 1.85.1 pin keep their original scope and do not qualify a 1.100.1
+binary.
 
 - Supply an example Slurm script with configurable account/partition/time/cpus/memory/gres, requiring user-specified settings; do not assume cluster account names, privileged access, or submit jobs automatically. One node, one allocation, one process with visible local ordinals 0..N-1 for built-in multi-device screen. Respect CUDA_VISIBLE_DEVICES; record physical GPU UUID mapping, no hardcoded physical ordinal. Separate multi-process/shard comparator is explicit; no accidental oversubscription. Node-spanning distributed execution is not required.
 - Operator run directory includes binary/source/PTX digests, driver, exact argv/env allowlist, resource allocation, input manifest hashes, output schema, timestamps and per-device telemetry. No secrets or raw environment dump. Immutable input list and stable task IDs. Existing output no-clobber/overwrite policies respected.
@@ -85,15 +88,16 @@ WS26 consumes hardware evidence for capability gates. WS27 owns deployment/quali
 
 ## Operator runbook
 
-Build on the pinned Rust toolchain. Use a fresh run directory on a filesystem
-with adequate free space and retain the binary digest and version output.
+Build on the pinned Rust 1.100.1 host toolchain. Use a fresh run directory on
+a filesystem with adequate free space and retain the binary digest and version
+output.
 Select an explicit CPU thread budget within the process affinity. Prepare
 inputs separately with the [optional bridge](../raw-preparation-bridge.md) or
 use the [pinned prepared fixtures](../../fixtures/pdb_complexes/manifest.json).
 Keep input manifests and their referenced files unchanged during collection.
 
 ```sh
-cargo build --release --locked --offline -p fd-cli
+cargo +1.100.1 build --release --locked --offline -p fd-cli
 fd="$(pwd)/target/release/ferrumdock"
 "$fd" status
 "$fd" screen --help
@@ -197,6 +201,59 @@ occur between waves). Record all waves at the same boundary
 and include the observed peak ready-queue wait per wave. The validator
 requires each wave to drain and checks that the disjoint planned IDs cover
 the full request, with exactly one matching terminal ID per task.
+
+### Optional stage profile
+
+`screen --profile-stages` adds `stage_profile_ms` to `batch_manifest.json`.
+When it is present, the summary carries a `stage_profile` object on the
+measured row and the Markdown report adds a "Stage profiles" section. Batches
+without it remain valid evidence. The profile is descriptive and never affects
+the gate.
+
+| Field | Meaning | Present |
+| --- | --- | --- |
+| `total_ms` | Elapsed time from the start of the native screen command until its tasks finish, before final batch and dataset publication | Every profile |
+| `stage_profile_ms` | Summed intervals by native stage name, for measured stages only | Every profile, possibly empty |
+| `stage_timing_ms` | Summed task phases, failed grid builds and CUDA kernel/transfer times (`*_ms_total`) | Every profile |
+| `managed_host_charge_peak_bytes` | Peak scheduler host charge | CPU and one-device runs only |
+| `verified_tasks_reused` | Committed tasks restored from the journal, an integer from 0 to `tasks_total` | Journaled runs only |
+| `mixed_timing_scope` | Scope of each timing and charge field, added by the qualifier | When at least one task was reused |
+
+`total_ms` is captured before the command publishes `batch_summary.tsv`,
+`batch_manifest.json` and any Parquet dataset, so it excludes that work.
+`metrics.wall_seconds` covers the whole invocation, from process launch to exit,
+including startup and final publication. Use `wall_seconds` for throughput and
+do not treat the two values as the same interval.
+
+Stage and phase sums can overlap across workers, tasks and nested intervals.
+They can exceed `total_ms` or wall time and must not be added together or read
+as a critical path. Managed host charge is scheduler accounting. Use
+`metrics.host_rss_bytes` for measured process RSS.
+
+After a resume with reused tasks, `stage_timing_ms` sums the records of reused
+and current tasks, except `grid_build_failed_ms_total`. That field, `total_ms`,
+`stage_profile_ms` and the managed host charge cover the current invocation
+only. Do not derive stage shares or overhead across the two scopes.
+
+JSON keeps the manifest's millisecond values. Markdown prints the stage table
+at the same precision and rounds the run overview to four significant digits.
+
+To read the breakdown of one native batch collected with `--profile-stages`,
+pass its manifest to the existing module from the repository root:
+
+```sh
+PYTHONPATH=benchmarks python3 -B -c '
+import json, sys
+from pathlib import Path
+import ops_qualification as ops
+batch = ops.read_json(Path(sys.argv[1]))
+print(json.dumps(ops.stage_profile(batch, batch["configuration"]["devices"]), indent=2))
+' "$RUN_ROOT/smoke/batch_manifest.json"
+```
+
+This prints `null` for a batch without `--profile-stages`. It checks the profile
+fields only. For audited evidence, use `--mode report` and read
+`rows[].stage_profile` from the JSON summary.
 
 ## Restart and fault evidence format
 

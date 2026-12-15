@@ -8,8 +8,9 @@ Do not implement another runtime or recovery engine.
 
 ## B01: Dependency/build gate
 
-Current root Cargo.lock has only six workspace crates; CI uses Rust 1.85.1,
-locked offline. Choose a compatible pinned arrow-schema/arrow-array/parquet
+At baseline 6d4ee052 the root Cargo.lock had only six workspace crates and CI
+used Rust 1.85.1, locked offline. The current host pin is Rust 1.100.1.
+Choose a compatible pinned arrow-schema/arrow-array/parquet
 set with minimal features, ZSTD and necessary Arrow bridge. Review actual
 MSRV/transitive dependencies, platform/CPU-only builds, licenses and maintenance;
 record crate versions and full dependency tree after resolving them. Native
@@ -98,7 +99,7 @@ limit, I/O failure and caller cancellation; no panic on malformed file.
 
 ## B05: Tests and evidence
 
-- Clean locked/offline Rust 1.85.1 build, fmt, strict Clippy, CPU tests and
+- Clean locked/offline Rust 1.100.1 build, fmt, strict Clippy, CPU tests and
   release build with documented dependency cache workflow. Record license/MSRV
   decision and build size/time delta, no GPU claims.
 - A golden dataset round trips all finite Float64 bits (including signed zero)

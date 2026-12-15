@@ -16,6 +16,14 @@ import os
 ROOT = Path(__file__).resolve().parents[1]
 COMPLEXES = ("3ptb", "1stp", "1hsg", "10gs")
 ARTIFACTS = ("scores.tsv", "poses.pdbqt", "poses.sdf")
+# Counters that every native run manifest writes; direct refinement adds one more.
+NATIVE_EFFORT = ("chains_requested", "chains_completed", "mc_proposals_requested",
+                 "mc_proposals_completed", "total_evaluations", "energy_only_evaluations",
+                 "total_local_solves", "converged_local_solves", "truncated_local_solves",
+                 "failed_local_solves", "feasible_candidates_observed", "num_modes_requested",
+                 "num_modes_written")
+# Resident LGA runs do not measure these counters and report null.
+NULLABLE_EFFORT = {"converged_local_solves", "truncated_local_solves"}
 
 
 def digest(path):
@@ -75,12 +83,121 @@ def tasks(count):
     return result
 
 
-def audit(output, planned, width, ptx):
-    batch = read_json(output / "batch_manifest.json")
+def is_int(value, expected):
+    # JSON true and 1.0 compare equal to 1 but are not the integer identity.
+    return type(value) is int and value == expected
+
+
+def is_measured(value, minimum=0):
+    # A bounded comparison also rejects NaN, infinities and integers beyond the float range.
+    return type(value) in (int, float) and minimum <= value <= sys.float_info.max
+
+
+def all_measured(value):
+    """Check every number in a native record of counts and distances; null means unavailable."""
+    if isinstance(value, dict):
+        return all(map(all_measured, value.values()))
+    if isinstance(value, list):
+        return all(map(all_measured, value))
+    return type(value) not in (int, float) or is_measured(value)
+
+
+def requested_execution(cmd):
+    """The search_execution that native screen records for this argv; screen has no LGA or CSA flag."""
+    return "resident-mc" if "--resident-mc" in cmd else "host-mc"
+
+
+def check_effort(run, task_id, *, require_native=False, expected_execution=None):
+    """Every per-run effort field is a count; only the documented counters may be unavailable.
+
+    require_native also rejects omitted native counters, and unavailable ones outside resident LGA.
+    expected_execution is the requested mode, which the record must match. Without it, the
+    record's own claim decides whether counters may be unavailable.
+    """
+    execution = run["configuration"].get("search_execution")
+    if expected_execution is not None and execution != expected_execution:
+        raise ValueError(f"invalid task execution: {task_id}: search_execution {execution!r} "
+                         f"is not the requested {expected_execution!r}")
+    effort = run["effort"]
+    missing = [key for key in NATIVE_EFFORT if key not in effort]
+    if require_native and missing:
+        raise ValueError(f"invalid task telemetry: {task_id}: effort omits {', '.join(missing)}")
+    nullable = not require_native or execution == "resident-lga"
+    for key, value in effort.items():
+        if value is None and nullable and key in NULLABLE_EFFORT:
+            continue
+        if type(value) is not int or not is_measured(value):
+            raise ValueError(f"invalid task telemetry: {task_id}: effort {key} "
+                             "must be a nonnegative integer count")
+
+
+def read_accounting(batch):
     totals = batch["accounting"]
-    if (totals["completed"] != len(planned) or totals["failed"] or totals["cancelled"]
-            or not totals["pipeline_drained"] or not totals["credits_released"]):
+    if not isinstance(totals, dict):
+        raise ValueError(f"screen accounting must be a JSON object, not {type(totals).__name__}")
+    return totals
+
+
+def check_planned(planned):
+    ids = [task["task_id"] for task in planned]
+    if not all(type(tid) is str and tid for tid in ids) or len(set(ids)) != len(ids):
+        raise ValueError("planned task IDs must be unique non-empty strings")
+
+
+def all_drained(totals, completed, failed=0):
+    return (is_int(totals.get("completed"), completed) and is_int(totals.get("failed"), failed)
+            and is_int(totals.get("cancelled"), 0) and totals.get("pipeline_drained") is True
+            and totals.get("credits_released") is True)
+
+
+def same_work(row, run, task, *, require_native=False):
+    evaluations = row["total_evaluations"]
+    # Only older rows may omit evaluations_complete; a reported value must confirm the exact count.
+    return (row.get("evaluations_complete", not require_native) is True and isinstance(run["effort"], dict)
+            and is_int(row["seed"], task["seed"]) and is_int(run["configuration"]["seed"], task["seed"])
+            and type(evaluations) is int and evaluations > 0
+            and is_int(run["effort"].get("total_evaluations"), evaluations)
+            and type(row["modes_written"]) is int and row["modes_written"] >= 1)
+
+
+def published_artifacts(run, directory, task_id, backend):
+    """Hash each required artifact and match it to its only entry in the run manifest."""
+    entries = run.get("artifacts")
+    if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+        raise ValueError(f"missing published {backend} artifacts: {task_id}")
+    artifacts = {}
+    for name in ARTIFACTS:
+        recorded = [entry.get("sha256") for entry in entries if entry.get("path") == name]
+        if len(recorded) != 1:
+            problem = "duplicate" if recorded else "missing"
+            raise ValueError(f"{problem} published {backend} artifacts: {task_id}/{name}")
+        artifacts[name] = digest(directory / name)
+        if recorded[0] != artifacts[name]:
+            raise ValueError(f"published {backend} artifact hash mismatch: {task_id}/{name}")
+    return artifacts
+
+
+def audit(output, planned, width, ptx, *, require_native=False, expected_execution=None):
+    """Audit one screen. require_native rejects older records without batch identity, full effort,
+    confirmed evaluation counts or published artifact hashes.
+
+    expected_execution also requires every run to report that search_execution.
+    """
+    check_planned(planned)
+    batch = read_json(output / "batch_manifest.json")
+    totals = read_accounting(batch)
+    if require_native:
+        native = batch.get("configuration")
+        if (not isinstance(native, dict) or native.get("backend") != "cuda"
+                or not is_int(native.get("devices"), width)
+                or not is_int(totals.get("tasks_total"), len(planned))):
+            raise ValueError(f"native screen record must report backend cuda, {width} devices "
+                             f"and {len(planned)} total tasks")
+    if (not all_drained(totals, len(planned))
+            or not is_int(totals.get("tasks_total", len(planned)), len(planned))):
         raise ValueError(f"incomplete screen accounting: {totals}")
+    if "configuration" in batch and not is_int(batch["configuration"]["devices"], width):
+        raise ValueError(f"screen did not report the {width} requested devices")
     rows = batch["tasks"]
     if [row["task_id"] for row in rows] != [t["task_id"] for t in planned]:
         raise ValueError("missing, duplicate or out-of-order task results")
@@ -93,18 +210,23 @@ def audit(output, planned, width, ptx):
         execution = m["cuda_execution"]
         config = m["configuration"]
         if (row["status"] != "completed" or m["status"] != "completed"
-                or device not in range(width) or not execution
-                or execution["device_ordinal"] != device or execution["ptx_sha256"] != ptx
-                or config["backend"] != "cuda" or task["seed"] != config["seed"]
-                or row["seed"] != task["seed"]
-                or m["effort"]["total_evaluations"] != row["total_evaluations"]
-                or row["modes_written"] < 1):
+                or type(device) is not int or device not in range(width) or not execution
+                or not is_int(execution["device_ordinal"], device) or execution["ptx_sha256"] != ptx
+                or config["backend"] != "cuda"
+                or not same_work(row, m, task, require_native=require_native)):
             raise ValueError(f"invalid task provenance or work: {task['task_id']}")
+        if (not is_measured(row["best_reported_score"], -sys.float_info.max)
+                or not all_measured(m["pose_geometry"])):
+            raise ValueError(f"invalid task telemetry: {task['task_id']}")
+        check_effort(m, task["task_id"], require_native=require_native,
+                     expected_execution=expected_execution)
+        artifacts = (published_artifacts(m, task_dir, task["task_id"], "CUDA") if require_native
+                     else {name: digest(task_dir / name) for name in ARTIFACTS})
         counts[device] += 1
         signatures[task["task_id"]] = {
             "config": config["config_sha256"], "effort": m["effort"],
             "quality": m["pose_geometry"], "best": row["best_reported_score"],
-            "artifacts": {name: digest(task_dir / name) for name in ARTIFACTS},
+            "artifacts": artifacts,
         }
     if 0 in counts:
         raise ValueError(f"requested GPU did no completed work: {counts}")
@@ -131,6 +253,34 @@ def summarize(trials):
                            median_tasks_s=statistics.median(rates), min_tasks_s=min(rates),
                            max_tasks_s=max(rates), throughput_ratio=ratio, efficiency=ratio / width))
     return result
+
+
+def _run_child(cmd, log_path):
+    """Run one child, log both streams, and take resource usage from its own wait4 record.
+
+    Earlier children do not count towards host_peak_rss_bytes, but Linux can floor it
+    at the launcher's own peak RSS, which the child briefly shares at spawn.
+    """
+    start = time.perf_counter()
+    with log_path.open("w") as log:
+        process = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            try:
+                affinity = sorted(os.sched_getaffinity(process.pid))
+            except (AttributeError, OSError):
+                affinity = None
+            _, status, usage = os.wait4(process.pid, 0)
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+        process.returncode = os.waitstatus_to_exitcode(status)
+    seconds = time.perf_counter() - start
+    # Linux reports ru_maxrss in KiB; a non-positive value means unavailable, not zero memory.
+    rss = usage.ru_maxrss * 1024 if sys.platform == "linux" and usage.ru_maxrss > 0 else None
+    return process.returncode, seconds, dict(
+        host_peak_rss_bytes=rss, user_cpu_seconds=usage.ru_utime,
+        system_cpu_seconds=usage.ru_stime, cpu_affinity=affinity)
 
 
 def run(args, root, report):
@@ -170,18 +320,17 @@ def run(args, root, report):
                                argv=cmd, tasks_planned=len(planned), status="running")
                     report["trials"].append(row)
                     write_json(root / "report.json", report)
-                    with (root / f"{label}.log").open("w") as log:
-                        start = time.perf_counter()
-                        rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode
-                        row["seconds"] = time.perf_counter() - start
-                    row["exit_code"] = rc
+                    rc, seconds, usage = _run_child(cmd, root / f"{label}.log")
+                    row.update(usage, seconds=seconds, exit_code=rc)
                     if rc:
                         raise ValueError(f"{label} returned {rc}, see {label}.log")
-                    results, counts = audit(output, planned, width, ptx)
+                    results, counts = audit(output, planned, width, ptx, require_native=True,
+                                            expected_execution=requested_execution(cmd))
                     if reference is None:
                         reference = results
                     compare(reference, results)
                     row.update(status="passed", completed_per_device=counts,
+                               tasks_completed=sum(counts),
                                throughput=sum(counts) / row["seconds"])
     report["summary"] = summarize(report["trials"])
 
@@ -215,30 +364,29 @@ def _run_screen(binary, manifest, output, *, cpu_threads=2):
            "--backend", "cpu", "--scoring", "vina", "--exhaustiveness", "1",
            "--mc-steps", "8", "--local-evals", "64", "--num-modes", "1",
            "--cpu-threads", str(cpu_threads), "--max-inflight", "2"]
-    start = time.perf_counter()
-    with (output.parent / (output.name + ".log")).open("w") as log:
-        process = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
-        _, status, usage = os.wait4(process.pid, 0)
-        rc = os.waitstatus_to_exitcode(status)
-        process.returncode = rc
-    seconds = time.perf_counter() - start
-    rss_bytes = int(usage.ru_maxrss * 1024)
-    if rss_bytes <= 0:
+    rc, seconds, usage = _run_child(cmd, output.parent / (output.name + ".log"))
+    if usage["host_peak_rss_bytes"] is None:
         raise ValueError("wait4 returned no positive per-process RSS measurement")
-    return cmd, rc, seconds, rss_bytes
+    return cmd, rc, seconds, usage["host_peak_rss_bytes"]
 
 
-def audit_cpu(output, planned):
+def audit_cpu(output, planned, *, require_native=False, expected_execution=None):
+    """Audit one CPU screen. require_native rejects older records without full effort or
+    confirmed evaluation counts.
+
+    expected_execution also requires every run to report that search_execution.
+    """
+    check_planned(planned)
     batch = read_json(output / "batch_manifest.json")
-    accounting = batch["accounting"]
+    accounting = read_accounting(batch)
     rows = batch["tasks"]
-    if (accounting["tasks_total"] != len(planned) or accounting["completed"] != len(planned)
-            or accounting["failed"] or accounting["cancelled"]
-            or not accounting["pipeline_drained"] or not accounting["credits_released"]):
+    if (not is_int(accounting.get("tasks_total"), len(planned))
+            or not all_drained(accounting, len(planned))):
         raise ValueError(f"CPU smoke accounting incomplete: {accounting}")
     if [row["task_id"] for row in rows] != [task["task_id"] for task in planned]:
         raise ValueError("missing, duplicate or out-of-order CPU terminal task results")
-    if batch["configuration"]["backend"] != "cpu" or batch["configuration"]["devices"] != 0:
+    if (batch["configuration"]["backend"] != "cpu" or not is_int(batch["configuration"]["devices"], 0)
+            or any(row.get("device_ordinal") is not None for row in rows)):
         raise ValueError("CPU smoke output reports non-CPU backend or devices")
     latencies = {}
     signatures = {}
@@ -247,27 +395,33 @@ def audit_cpu(output, planned):
         run = read_json(directory / "manifest.json")
         if (row["status"] != "completed" or run["status"] != "completed"
                 or run["configuration"]["backend"] != "cpu"
-                or run["configuration"]["seed"] != task["seed"]
-                or row["seed"] != task["seed"] or run["cuda_execution"] is not None
-                or run["effort"]["total_evaluations"] != row["total_evaluations"]
-                or row["modes_written"] < 1):
+                or run["cuda_execution"] is not None
+                or not same_work(row, run, task, require_native=require_native)):
             raise ValueError(f"invalid CPU task provenance or work: {task['task_id']}")
+        check_effort(run, task["task_id"], require_native=require_native,
+                     expected_execution=expected_execution)
         native_ms = row["total_ms"]
-        if not isinstance(native_ms, (int, float)) or native_ms < 0:
+        if not is_measured(native_ms):
             raise ValueError(f"invalid native task timing: {task['task_id']}")
         latencies[task["task_id"]] = native_ms
-        entries = {entry["path"]: entry["sha256"] for entry in run["artifacts"]}
-        if not set(ARTIFACTS) <= entries.keys():
-            raise ValueError(f"missing published CPU artifacts: {task['task_id']}")
-        artifacts = {}
-        for name in ARTIFACTS:
-            actual = digest(directory / name)
-            if entries[name] != actual:
-                raise ValueError(f"published CPU artifact hash mismatch: {task['task_id']}/{name}")
-            artifacts[name] = actual
+        artifacts = published_artifacts(run, directory, task["task_id"], "CPU")
         signatures[task["task_id"]] = dict(seed=task["seed"], evaluations=row["total_evaluations"],
                                             artifacts=artifacts)
     return batch, latencies, signatures
+
+
+def audit_failure(output, task_id, exit_code):
+    """Require one drained, classified preparation failure and return its terminal row."""
+    batch = read_json(output / "batch_manifest.json")
+    rows = batch["tasks"]
+    accounting = read_accounting(batch)
+    if (len(rows) != 1 or rows[0]["task_id"] != task_id
+            or rows[0]["status"] != "failed" or rows[0]["failure_kind"] != "preparation"
+            or rows[0]["artifact_dir"] is not None
+            or not is_int(accounting.get("tasks_total"), 1)
+            or not all_drained(accounting, 0, failed=1) or exit_code != 1):
+        raise ValueError("intentional failure probe did not produce one drained classified terminal failure")
+    return rows[0]
 
 
 def cpu_smoke(args, root, report):
@@ -297,7 +451,8 @@ def cpu_smoke(args, root, report):
                                                      cpu_threads=args.cpu_threads)
     if rc:
         raise ValueError(f"CPU smoke returned {rc}; see cpu-smoke.log")
-    batch, latencies, signatures = audit_cpu(output, tasks)
+    batch, latencies, signatures = audit_cpu(output, tasks, require_native=True,
+                                             expected_execution=requested_execution(cmd))
     planned = []
     for task in tasks:
         identity = ops.input_identity(cpu_input_identity(task))
@@ -339,20 +494,10 @@ def cpu_smoke(args, root, report):
     fail_output = root / "cpu-failure"
     fail_cmd, fail_rc, fail_wall, fail_rss = _run_screen(binary, fail_manifest, fail_output,
                                                           cpu_threads=args.cpu_threads)
-    failure_batch = read_json(fail_output / "batch_manifest.json")
-    fail_rows = failure_batch["tasks"]
-    accounting = failure_batch["accounting"]
-    if (len(fail_rows) != 1 or fail_rows[0]["task_id"] != failing[0]["task_id"]
-            or fail_rows[0]["status"] != "failed" or fail_rows[0]["failure_kind"] != "preparation"
-            or fail_rows[0]["artifact_dir"] is not None
-            or accounting["tasks_total"] != 1 or accounting["failed"] != 1
-            or accounting["completed"] != 0 or accounting["cancelled"] != 0
-            or not accounting["pipeline_drained"] or not accounting["credits_released"]
-            or fail_rc != 1):
-        raise ValueError("intentional failure probe did not produce one drained classified terminal failure")
+    failure = audit_failure(fail_output, failing[0]["task_id"], fail_rc)
     report["intentional_failure_probe"] = dict(status="expected-failure-classified",
-                                                task_id=fail_rows[0]["task_id"],
-                                                failure_kind=fail_rows[0]["failure_kind"],
+                                                task_id=failure["task_id"],
+                                                failure_kind=failure["failure_kind"],
                                                 planned=1, completed=0, failed=1, cancelled=0,
                                                 wall_seconds=fail_wall, host_peak_rss_bytes=fail_rss,
                                                 denominator_tasks=1, argv=fail_cmd,
@@ -363,7 +508,7 @@ def cpu_smoke(args, root, report):
         cancelled_tasks=0, completed_tasks_per_process_second=len(tasks) / rehearsal_seconds,
         planned_tasks_per_process_second=(len(tasks) + 1) / rehearsal_seconds,
         measured_process_wall_seconds=rehearsal_seconds,
-        terminal_task_ids=[task["task_id"] for task in tasks] + [fail_rows[0]["task_id"]],
+        terminal_task_ids=[task["task_id"] for task in tasks] + [failure["task_id"]],
     )
 
 
@@ -397,6 +542,10 @@ def main():
         if report["trials"] and report["trials"][-1]["status"] == "running":
             report["trials"][-1]["status"] = "failed"
     finally:
+        if not args.cpu_smoke:
+            statuses = [row["status"] for row in report["trials"]]
+            report["trial_counts"] = dict(started=len(statuses), passed=statuses.count("passed"),
+                                          failed=statuses.count("failed"))
         write_json(root / "report.json", report)
     print(report.get("error", "passed"), file=sys.stderr)
     return int(report["status"] != "passed")

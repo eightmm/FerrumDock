@@ -41,7 +41,7 @@ pub struct ExportedLigand {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExportError {
-    /// The scoring profile has no AD4/PDBQT atom-type representation.
+    /// AD4 typing does not assign a PDBQT atom type to every prepared atom.
     UnsupportedProfile,
     ApproximateAd4Charges,
     UnsupportedAtom(usize, &'static str),
@@ -55,7 +55,7 @@ impl fmt::Display for ExportError {
         match self {
             Self::ApproximateAd4Charges => f.write_str(APPROXIMATE_AD4_ERROR),
             Self::UnsupportedProfile => {
-                f.write_str("the ferrum-s0 profile has no PDBQT atom-type representation")
+                f.write_str("AD4 typing does not cover every prepared atom with a PDBQT atom type")
             }
             Self::UnsupportedAtom(serial, detail) => write!(f, "atom {serial}: {detail}"),
             Self::Text(detail) | Self::Tree(detail) => f.write_str(detail),
@@ -106,7 +106,6 @@ fn ad_labels(
         neighbors[bond.atom_b].push(bond.atom_a);
     }
     let labels: Vec<&'static str> = match &system.typing {
-        Typing::FerrumS0(_) => return Err(ExportError::UnsupportedProfile),
         Typing::Ad4TypesOnly(_) => return Err(ExportError::ApproximateAd4Charges),
         Typing::Ad4(_) => (0..n)
             .map(|i| system.ad4_atom_type(i).map(|t| t.code()))
@@ -152,6 +151,7 @@ fn ad_labels(
                             }
                         }
                         Element::F => "F",
+                        Element::P => "P",
                         Element::Cl => "Cl",
                         Element::Br => "Br",
                         Element::I => "I",
@@ -595,25 +595,12 @@ mod tests {
     }
 
     #[test]
-    fn ferrum_profile_and_unsafe_text_are_rejected() {
-        let prepared = prepare_sdf_ligand(
-            BUTANOL.as_bytes(),
-            SdfVersion::V3000,
-            NativeLigandOptions {
-                profile: NativeProfile::FerrumS0,
-                hydrogen_addition: HydrogenAddition::ExplicitOnly,
-            },
-        )
-        .unwrap();
+    fn unsafe_manifest_text_is_rejected() {
         let options = ExportOptions {
             molecule_id: "id",
             preparation_options: "",
             hydrogens: &[],
         };
-        assert_eq!(
-            export_ligand(prepared.prepared(), options),
-            Err(ExportError::UnsupportedProfile)
-        );
         let prepared = prepare_sdf_ligand(
             BUTANOL.as_bytes(),
             SdfVersion::V3000,

@@ -1,7 +1,10 @@
 use super::{Error, MAX_DG_ATOMS};
 use crate::gateway::{ChemicalState, DeclaredBondOrder as Order, Isotope};
 use crate::native_ligand::{HydrogenAddition, NativeGraph, SourceBondPerception, TopologyAtom};
-use crate::stereo::{ChiralParity, DoubleBondStereo, StereoMetadata, TetrahedralCenter};
+use crate::stereo::{
+    induced_permutation_sign, BondStereo, ChiralParity, DoubleBondStereo, StereoMetadata,
+    TetrahedralCenter,
+};
 use crate::BondOrder;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +73,105 @@ impl Graph {
 
     pub fn source(&self) -> &EmbeddingSource {
         &self.source
+    }
+
+    /// Coordinate-free identity of the finalized explicit-H chemical graph.
+    ///
+    /// It covers ordered atoms (element, isotope, formal charge, aromaticity),
+    /// undirected bonds with declared orders and the declared stereo. Source
+    /// bytes, paths, [`Origin`], the 2D/SMILES declaration, member identities
+    /// and coordinates are excluded, so it is distinct from
+    /// [`EmbeddingSource::state_id`] and from conformer identities. Atom order
+    /// is significant; no isomorphism, tautomer or protomer equivalence is
+    /// applied. Tetrahedral neighbor lists are sorted with the parity flipped
+    /// for an odd permutation, and double bonds are keyed by sorted endpoints
+    /// carrying their own references. E/Z, cis/trans and reference choices are
+    /// never converted into one another.
+    pub fn chemical_graph_id(&self) -> Result<String, Error> {
+        self.stereo
+            .validate()
+            .map_err(|_| Error::Input("inconsistent stereo references"))?;
+        let mut e = fd_core::result_schema::CanonicalEncoder::new("fd-native-chemical-graph-v1");
+        e.list(self.atoms.len());
+        for a in &self.atoms {
+            e.str(a.element)
+                .opt_u64(a.isotope.map(u64::from))
+                .i32(i32::from(a.formal_charge))
+                .bool(a.aromatic);
+        }
+        let mut bonds: Vec<_> = self
+            .bonds
+            .iter()
+            .map(|b| (b.a.min(b.b), b.a.max(b.b), b.order))
+            .collect();
+        bonds.sort_by_key(|&(a, b, _)| (a, b));
+        e.list(bonds.len());
+        for (a, b, order) in bonds {
+            e.u64(a as u64).u64(b as u64).str(match order {
+                Order::Single => "single",
+                Order::Double => "double",
+                Order::Triple => "triple",
+                Order::Aromatic => "aromatic",
+            });
+        }
+        let mut centers = Vec::with_capacity(self.stereo.tetrahedral_centers.len());
+        for c in &self.stereo.tetrahedral_centers {
+            let mut sorted = c.neighbors.clone();
+            sorted.sort_unstable();
+            let sign = induced_permutation_sign(&c.neighbors, &sorted)
+                .ok_or(Error::Input("inconsistent stereo references"))?;
+            let parity = if sign < 0 {
+                c.parity.flipped()
+            } else {
+                c.parity
+            };
+            centers.push((c.center_atom, sorted, parity, c.implicit_hydrogen));
+        }
+        centers.sort();
+        e.list(centers.len());
+        for (center, neighbors, parity, implicit_hydrogen) in centers {
+            e.u64(center as u64)
+                .bool(implicit_hydrogen)
+                .str(match parity {
+                    ChiralParity::Cw => "cw",
+                    ChiralParity::Ccw => "ccw",
+                    ChiralParity::Unspecified => "unspecified",
+                })
+                .list(neighbors.len());
+            for n in neighbors {
+                e.u64(n as u64);
+            }
+        }
+        let mut alkenes: Vec<_> = self
+            .stereo
+            .double_bonds
+            .iter()
+            .map(|d| {
+                if d.atom_a <= d.atom_b {
+                    (d.atom_a, d.atom_b, d.ref_a, d.ref_b, d.stereo)
+                } else {
+                    (d.atom_b, d.atom_a, d.ref_b, d.ref_a, d.stereo)
+                }
+            })
+            .collect();
+        alkenes.sort();
+        e.list(alkenes.len());
+        for (a, b, ref_a, ref_b, stereo) in alkenes {
+            e.u64(a as u64)
+                .u64(b as u64)
+                .opt_u64(ref_a.map(|i| i as u64))
+                .opt_u64(ref_b.map(|i| i as u64))
+                .str(match stereo {
+                    BondStereo::E => "e",
+                    BondStereo::Z => "z",
+                    BondStereo::Cis => "cis",
+                    BondStereo::Trans => "trans",
+                    BondStereo::None => "none",
+                    BondStereo::Unspecified => "unspecified",
+                });
+        }
+        e.finish_sha256()
+            .map_err(|_| Error::Input("chemical graph identity encoding failed"))
     }
     pub fn perception(&self) -> &[SourceBondPerception] {
         &self.perception
@@ -413,5 +515,34 @@ impl Graph {
                 BondStereo::Cis
             },
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::parse_smiles;
+
+    #[test]
+    fn declared_stereo_equivalences_are_normalized_but_not_guessed() {
+        let id = |g: &super::Graph| g.chemical_graph_id().unwrap();
+        let base = parse_smiles("F[C@H](Cl)Br").unwrap();
+        let mut odd = base.clone();
+        odd.stereo.tetrahedral_centers[0].neighbors.swap(0, 1);
+        assert_ne!(id(&base), id(&odd));
+        let center = &mut odd.stereo.tetrahedral_centers[0];
+        center.parity = center.parity.flipped();
+        assert_eq!(id(&base), id(&odd));
+        let mut even = base.clone();
+        even.stereo.tetrahedral_centers[0].neighbors[..3].rotate_left(1);
+        assert_eq!(id(&base), id(&even), "an even permutation keeps parity");
+
+        let alkene = parse_smiles("F/C=C/F").unwrap();
+        let mut swapped = alkene.clone();
+        let d = &mut swapped.stereo.double_bonds[0];
+        (d.atom_a, d.atom_b, d.ref_a, d.ref_b) = (d.atom_b, d.atom_a, d.ref_b, d.ref_a);
+        assert_eq!(id(&alkene), id(&swapped));
+        let mut relabeled = alkene.clone();
+        relabeled.stereo.double_bonds[0].stereo = crate::stereo::BondStereo::Z;
+        assert_ne!(id(&alkene), id(&relabeled), "no cis/trans to E/Z guessing");
     }
 }

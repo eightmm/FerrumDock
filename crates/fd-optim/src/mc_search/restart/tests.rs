@@ -1,3 +1,4 @@
+#![cfg(test)]
 use super::*;
 use crate::mc_search::{
     propose_move, run_mc_search_batch_counted, CountedLocalOptResult, LocalOptConfig,

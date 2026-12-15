@@ -587,7 +587,7 @@ mod tests {
             }
         );
         assert_eq!(grid.values().len(), 81);
-        for (i, channel) in grid.values().chunks_exact(27).enumerate() {
+        for (i, channel) in grid.values().as_chunks::<27>().0.iter().enumerate() {
             assert!(channel.iter().all(|&v| v == (i + 1) as f32));
         }
         assert!(import_autogrid(&self::maps(1e100), &Ad4Profile::default()).is_err());

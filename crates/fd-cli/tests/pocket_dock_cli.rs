@@ -3,19 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-struct RunDir(PathBuf);
-impl RunDir {
-    fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("fd-mp1-{label}-{}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for RunDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
@@ -98,7 +88,7 @@ fn one_atom(root: &Path) -> PathBuf {
 
 #[test]
 fn overlapping_synthetic_boxes_pool_by_direct_score_and_survive_reordering() {
-    let root = RunDir::new("overlap");
+    let root = Scratch::new("fd-mp1-overlap");
     let lig = one_atom(&root.0);
     let rec = fixtures().join("mini_receptor.fdmol");
     let a = "pocket A 30,30,30 0.5,0.5,0.5";
@@ -140,7 +130,7 @@ fn overlapping_synthetic_boxes_pool_by_direct_score_and_survive_reordering() {
 
 #[test]
 fn pocket_start_allocation_preserves_effort_and_shared_start_identity() {
-    let root = RunDir::new("start-allocation");
+    let root = Scratch::new("fd-mp1-start-allocation");
     let ligand = one_atom(&root.0);
     let receptor = fixtures().join("mini_receptor.fdmol");
     let a = "pocket A 30,30,30 1,1,1";
@@ -239,7 +229,7 @@ fn pocket_start_allocation_preserves_effort_and_shared_start_identity() {
 
 #[test]
 fn invalid_pocket_start_allocation_fails_before_creating_output() {
-    let root = RunDir::new("invalid-start-allocation");
+    let root = Scratch::new("fd-mp1-invalid-start-allocation");
     let ligand = one_atom(&root.0);
     let receptor = fixtures().join("mini_receptor.fdmol");
     let rows = "pocket A 30,30,30 1,1,1\npocket B 40,40,40 1,1,1";
@@ -275,7 +265,7 @@ fn invalid_pocket_start_allocation_fails_before_creating_output() {
 
 #[test]
 fn bounded_misses_impossible_boxes_and_grid_failures_settle_admitted_starts() {
-    let root = RunDir::new("failures");
+    let root = Scratch::new("fd-mp1-failures");
     let f = fixtures();
     let rec = f.join("mini_receptor.fdmol");
     let boxes = "pocket A 0,0,0 0.01,0.01,0.01\npocket B 1,0,0 0.01,0.01,0.01";
@@ -369,7 +359,7 @@ fn unsupported_flags_fail_before_opening_inputs_and_3ptb_runs_with_a_decoy() {
         assert!(String::from_utf8_lossy(&output.stderr).contains(flag[0]));
         require_code(output, 2);
     }
-    let root = RunDir::new("3ptb");
+    let root = Scratch::new("fd-mp1-3ptb");
     let f = fixtures().join("pdb_complexes/3ptb");
     let (r, out) = pocket(
         &root.0,
@@ -392,7 +382,7 @@ fn unsupported_flags_fail_before_opening_inputs_and_3ptb_runs_with_a_decoy() {
 
 #[test]
 fn source_limits_and_retained_atom_tail_bytes_apply_before_dispatch() {
-    let root = RunDir::new("bounded-input");
+    let root = Scratch::new("fd-mp1-bounded-input");
     let ligand = one_atom(&root.0);
     let receptor = fixtures().join("mini_receptor.fdmol");
     let boxes = "pocket A 30,30,30 1,1,1\npocket B 50,50,50 1,1,1";
@@ -456,7 +446,7 @@ fn source_limits_and_retained_atom_tail_bytes_apply_before_dispatch() {
 
 #[test]
 fn single_box_scientific_artifacts_match_pinned_pre_pocket_binary() {
-    let root = RunDir::new("legacy");
+    let root = Scratch::new("fd-mp1-legacy");
     let f = fixtures().join("pdb_complexes/3ptb");
     let out = root.0.join("single");
     require_code(
@@ -507,5 +497,330 @@ fn single_box_scientific_artifacts_match_pinned_pre_pocket_binary() {
             digest,
             "{name}"
         );
+    }
+}
+
+/// Hollow cubes of unbonded carbons (3 Å lattice, half-width 6 Å) centred at
+/// `(x, 0, 0)`: each encloses one probe-accessible cavity.
+fn cavity_receptor(root: &Path, centers: &[f64]) -> PathBuf {
+    let mut pdbqt = String::from("REMARK  synthetic hollow receptor; not a protein\n");
+    let mut serial = 0;
+    for &cx in centers {
+        for i in -2..=2i32 {
+            for j in -2..=2i32 {
+                for k in -2..=2i32 {
+                    if [i, j, k].iter().any(|v| v.abs() == 2) {
+                        serial += 1;
+                        pdbqt.push_str(&format!(
+                            "ATOM  {serial:>5}  C   ALA A{serial:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00  0.00     0.000 C\n",
+                            cx + 3.0 * f64::from(i),
+                            3.0 * f64::from(j),
+                            3.0 * f64::from(k),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    fs::write(root.join("cavity.pdbqt"), &pdbqt).unwrap();
+    let source = fs::read_to_string(fixtures().join("mini_receptor.fdmol")).unwrap();
+    let header: String = source
+        .lines()
+        .take_while(|l| !l.starts_with("bond "))
+        .filter(|l| !l.starts_with("# The "))
+        .map(|l| {
+            if l.starts_with("pdbqt ") {
+                "pdbqt cavity.pdbqt".to_owned()
+            } else if l.starts_with("input_sha256 ") {
+                format!("input_sha256 {}", sha256_hex(pdbqt.as_bytes()))
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let out = root.join("cavity.fdmol");
+    fs::write(&out, format!("{header}\n")).unwrap();
+    out
+}
+
+fn auto(
+    root: &Path,
+    name: &str,
+    receptor: &Path,
+    ligand: &Path,
+    extra: &[&str],
+) -> (Output, PathBuf) {
+    let out = root.join(name);
+    let mut args = vec![
+        "dock",
+        "--pocket",
+        "auto",
+        "--receptor",
+        receptor.to_str().unwrap(),
+        "--ligand",
+        ligand.to_str().unwrap(),
+        "--out-dir",
+        out.to_str().unwrap(),
+        "--mc-steps",
+        "2",
+        "--local-evals",
+        "8",
+        "--spacing",
+        "1",
+    ];
+    if !extra.contains(&"--exhaustiveness") {
+        args.extend(["--exhaustiveness", "3"]);
+    }
+    args.extend(extra);
+    let output = Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+        .args(args)
+        .env("SLURM_CPUS_PER_TASK", "1")
+        .output()
+        .unwrap();
+    (output, out)
+}
+
+#[test]
+fn auto_pocket_routes_one_cavity_through_the_existing_budget() {
+    let root = Scratch::new("fd-mp1-auto-one");
+    let lig = one_atom(&root.0);
+    let rec = cavity_receptor(&root.0, &[0.0]);
+    let (r, out) = auto(&root.0, "run", &rec, &lig, &[]);
+    require_code(r, 0);
+    let plan = text(&out, "plan.json");
+    for expected in [
+        r#""pocket_source":"auto""#,
+        r#""detector":"fd-scoring-enclosed-voxel-cavity""#,
+        r#""frame":"receptor-pdbqt-sha256:"#,
+        r#""profile":"Vina""#,
+        r#""grid_spacing_angstrom":1"#,
+        r#""max_candidates":3"#,
+        r#""truncated":0"#,
+        r#""pocket_id":"cavity-000""#,
+        r#""starts":3"#,
+        r#""reserved_direct_rank":3"#,
+    ] {
+        assert!(plan.contains(expected), "{expected} missing from {plan}");
+    }
+    assert_eq!(plan.matches(r#""pocket_id":"cavity-000""#).count(), 2);
+    let ledger = text(&out, "work-ledger.jsonl");
+    assert_eq!(ledger.matches(r#""event":"terminal""#).count(), 3);
+    assert!(text(&out, "manifest.json").contains(r#""schema":"fd-dock-pockets-v1""#));
+}
+
+#[test]
+fn auto_pocket_caps_proposals_by_starts_and_keeps_total_budget() {
+    let root = Scratch::new("fd-mp1-auto-cap");
+    let lig = one_atom(&root.0);
+    let rec = cavity_receptor(&root.0, &[0.0, 30.0]);
+    let (r, out) = auto(&root.0, "two", &rec, &lig, &["--exhaustiveness", "5"]);
+    require_code(r, 0);
+    let plan = text(&out, "plan.json");
+    assert!(plan.contains(r#""truncated":0"#) && plan.contains(r#""starts":5,"mc_steps""#));
+    assert!(plan.contains(r#""pocket_id":"cavity-001""#));
+    let ledger = text(&out, "work-ledger.jsonl");
+    assert_eq!(ledger.matches(r#""event":"terminal""#).count(), 5);
+
+    let (r, out) = auto(&root.0, "one", &rec, &lig, &["--exhaustiveness", "1"]);
+    assert!(String::from_utf8_lossy(&r.stderr).contains("kept 1 of 2 enclosed cavities"));
+    require_code(r, 0);
+    let plan = text(&out, "plan.json");
+    assert!(plan.contains(r#""truncated":1"#) && plan.contains(r#""max_candidates":1"#));
+    assert!(!plan.contains("cavity-001"));
+    assert_eq!(
+        text(&out, "work-ledger.jsonl")
+            .matches(r#""event":"terminal""#)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn auto_pocket_without_cavity_or_with_conflicting_sources_reserves_nothing() {
+    let root = Scratch::new("fd-mp1-auto-none");
+    let lig = one_atom(&root.0);
+    let (r, out) = auto(
+        &root.0,
+        "none",
+        &fixtures().join("mini_receptor.fdmol"),
+        &lig,
+        &[],
+    );
+    assert!(String::from_utf8_lossy(&r.stderr).contains("no enclosed receptor cavity"));
+    require_code(r, 2);
+    assert!(!out.exists());
+
+    let rec = cavity_receptor(&root.0, &[0.0]);
+    let set = root.0.join("auto");
+    fs::write(&set, "fd-pockets-v1\npocket A 0,0,0 2,2,2\n").unwrap();
+    let (r, out) = auto(
+        &root.0,
+        "both",
+        &rec,
+        &lig,
+        &["--pocket-set", set.to_str().unwrap()],
+    );
+    assert!(String::from_utf8_lossy(&r.stderr).contains("mutually exclusive"));
+    require_code(r, 2);
+    assert!(!out.exists());
+    let (r, out) = auto(
+        &root.0,
+        "bad",
+        &rec,
+        &lig,
+        &["--pocket-start-allocation", "primary-weighted:zzz"],
+    );
+    assert!(String::from_utf8_lossy(&r.stderr).contains("unknown primary pocket ID"));
+    require_code(r, 2);
+    assert!(!out.exists());
+
+    // A manual set file literally named `auto` keeps the 2–8 box contract.
+    let out = root.0.join("manual");
+    let r = run(&[
+        "dock",
+        "--pocket-set",
+        set.to_str().unwrap(),
+        "--receptor",
+        rec.to_str().unwrap(),
+        "--ligand",
+        lig.to_str().unwrap(),
+        "--out-dir",
+        out.to_str().unwrap(),
+        "--mc-steps",
+        "2",
+        "--local-evals",
+        "8",
+        "--exhaustiveness",
+        "3",
+    ]);
+    assert!(String::from_utf8_lossy(&r.stderr).contains("expected 2–8 pockets"));
+    require_code(r, 2);
+    assert!(!out.exists());
+}
+
+#[test]
+fn auto_pocket_rejects_invalid_requests_before_publication() {
+    let root = Scratch::new("fd-mp1-auto-reject");
+    let lig = one_atom(&root.0);
+    let rec = fixtures().join("mini_receptor.fdmol");
+
+    let out = root.0.join("mode");
+    let r = run(&[
+        "dock",
+        "--pocket",
+        "manual",
+        "--receptor",
+        rec.to_str().unwrap(),
+        "--ligand",
+        lig.to_str().unwrap(),
+        "--out-dir",
+        out.to_str().unwrap(),
+        "--mc-steps",
+        "2",
+        "--local-evals",
+        "8",
+        "--exhaustiveness",
+        "3",
+    ]);
+    let stderr = String::from_utf8_lossy(&r.stderr).into_owned();
+    assert!(stderr.contains("expected --pocket auto"), "{stderr}");
+    require_code(r, 2);
+    assert!(!out.exists());
+
+    let (r, out) = auto(&root.0, "cuda", &rec, &lig, &["--backend", "cuda"]);
+    let stderr = String::from_utf8_lossy(&r.stderr).into_owned();
+    assert!(
+        stderr.contains("multi-pocket dock requires --backend cpu"),
+        "{stderr}"
+    );
+    require_code(r, 2);
+    assert!(!out.exists());
+
+    // Two distant shells span more than the default `max_voxels`; the detector
+    // rejects the extent before allocating its grid.
+    let wide = cavity_receptor(&root.0, &[-900.0, 9900.0]);
+    let (r, out) = auto(&root.0, "grid", &wide, &lig, &[]);
+    let stderr = String::from_utf8_lossy(&r.stderr).into_owned();
+    assert!(
+        stderr.contains("--pocket auto: voxel grid exceeds max_voxels or is unrepresentable"),
+        "{stderr}"
+    );
+    require_code(r, 2);
+    assert!(!out.exists());
+}
+
+#[test]
+fn pocket_modes_reject_search_evaluation_budget_before_inputs() {
+    let help = run(&["dock", "--help"]);
+    let usage = String::from_utf8_lossy(&help.stdout).into_owned();
+    assert!(
+        usage.contains("(--pocket-set PATH | --pocket auto)"),
+        "{usage}"
+    );
+    require_code(help, 0);
+
+    let root = Scratch::new("fd-mp1-pocket-budget");
+    let missing = root.0.join("missing");
+    let (rec, lig) = (missing.join("r.fdmol"), missing.join("l.fdmol"));
+    let set = missing.join("sites.pockets");
+    let kept = root.0.join("kept");
+    fs::create_dir(&kept).unwrap();
+    fs::write(kept.join("sentinel"), "keep").unwrap();
+    let fresh = root.0.join("fresh");
+    let single = "--search-evaluation-budget supports only single-pair Vina or Vinardo dock";
+    let invoke = |source: &[&str], scoring: &[&str], budget: bool, out: &Path| {
+        let mut args = vec!["dock"];
+        args.extend(scoring);
+        args.extend(source);
+        args.extend([
+            "--receptor",
+            rec.to_str().unwrap(),
+            "--ligand",
+            lig.to_str().unwrap(),
+            "--out-dir",
+            out.to_str().unwrap(),
+            "--mc-steps",
+            "2",
+            "--local-evals",
+            "8",
+            "--exhaustiveness",
+            "3",
+        ]);
+        if budget {
+            args.extend(["--search-evaluation-budget", "10"]);
+        }
+        let r = run(&args);
+        let stderr = String::from_utf8_lossy(&r.stderr).into_owned();
+        require_code(r, 2);
+        stderr
+    };
+    let unchanged = || {
+        assert!(!fresh.exists());
+        let entries: Vec<_> = fs::read_dir(&kept).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(text(&kept, "sentinel"), "keep");
+    };
+
+    let auto = ["--pocket", "auto"];
+    let manual = ["--pocket-set", set.to_str().unwrap()];
+    for source in [&auto, &manual] {
+        for out in [&fresh, &kept] {
+            let stderr = invoke(source, &[], true, out);
+            assert!(stderr.contains(single), "{source:?}: {stderr}");
+            unchanged();
+        }
+    }
+
+    // AD4 keeps its own option handling and refuses `--pocket auto` before
+    // opening the missing inputs.
+    for scoring in ["ad4"] {
+        for budget in [false, true] {
+            let stderr = invoke(&auto, &["--scoring", scoring], budget, &fresh);
+            let expected = if budget { single } else { "'--pocket'" };
+            assert!(stderr.contains(expected), "{scoring}: {stderr}");
+            assert!(!stderr.contains("r.fdmol"), "{scoring}: {stderr}");
+            unchanged();
+        }
     }
 }

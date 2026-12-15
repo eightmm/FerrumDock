@@ -62,7 +62,7 @@ Promotion conditional on net benefit; if CPU adequate, keep CPU.
 
 ## G04: Promotion and maintenance
 All relevant A–F capability rows must pass hard scientific/integrity/
-resource and reproducible locked offline Rust 1.85.1 build checks.
+resource and reproducible locked offline Rust 1.100.1 build checks.
 Pin versions and audit third-party code/data/FF parameter licenses
 independently, update notices, dependency provisioning and CI. Review
 performance and chemistry coverage target before enabling native

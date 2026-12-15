@@ -5,26 +5,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-fn bin(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+use arrow_array::{Array, Float64Array, ListArray, RecordBatch, UInt64Array};
+
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
+
+mod support;
+use support::{assert_success, run as bin};
+
+#[path = "support/canonical.rs"]
+mod canonical;
+use canonical::{required_strings as canonical_ids, validated_poses};
 
 fn complex_file(id: &str, name: &str) -> String {
     format!(
         "{}/../../fixtures/pdb_complexes/{id}/{name}",
         env!("CARGO_MANIFEST_DIR")
     )
-}
-
-fn scratch(label: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("ferrumdock-screen-{label}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 /// One manifest entry docking the ligand of `complex` into its own box.
@@ -37,13 +35,82 @@ fn task(id: &str, complex: &str, extra: &str) -> String {
     )
 }
 
+/// One manifest entry with explicit inputs; `tail` is its box member.
+fn entry(id: &str, receptor: &str, ligand: &str, tail: &str) -> String {
+    format!(r#"{{"task_id": "{id}", "receptor": "{receptor}", "ligand": "{ligand}", {tail}}}"#)
+}
+
+fn box_file_entry(id: &str, receptor: &str, ligand: &str, box_json: &str) -> String {
+    entry(
+        id,
+        receptor,
+        ligand,
+        &format!(r#""box_json": "{box_json}""#),
+    )
+}
+
+/// The 3ptb ligand and box with a named receptor file from the same folder.
+fn entry_3ptb(id: &str, receptor: &str) -> String {
+    box_file_entry(
+        id,
+        &complex_file("3ptb", receptor),
+        &complex_file("3ptb", "ligand.fdmol"),
+        &complex_file("3ptb", "box.json"),
+    )
+}
+
+/// A box too small for any pose, so the task ends as `no_valid_pose`.
+fn tiny_task() -> String {
+    entry(
+        "tiny",
+        &complex_file("3ptb", "receptor.fdmol"),
+        &complex_file("3ptb", "ligand.fdmol"),
+        r#""box": {"center": [-1.8555, 14.366, 16.748], "size": [0.5, 0.5, 0.5]}"#,
+    )
+}
+
+/// 3ptb tasks seeded 1, 2, ... in `ids` order.
+fn seeded_tasks(ids: &[&str]) -> Vec<String> {
+    ids.iter()
+        .zip(1..)
+        .map(|(id, seed)| task(id, "3ptb", &format!(r#", "seed": {seed}"#)))
+        .collect()
+}
+
+fn five_complex_tasks() -> [String; 5] {
+    [
+        task("3ptb-a", "3ptb", ""),
+        task("1stp", "1stp", ""),
+        task("1hsg", "1hsg", ""),
+        task("10gs", "10gs", ""),
+        task("3ptb-b", "3ptb", r#", "seed": 6"#),
+    ]
+}
+
+/// The 1stp ligand docked against the 3ptb receptor and box.
+fn task_1stp_in_3ptb(id: &str, extra: &str) -> String {
+    task(id, "1stp", extra)
+        .replace(
+            &complex_file("1stp", "receptor.fdmol"),
+            &complex_file("3ptb", "receptor.fdmol"),
+        )
+        .replace(
+            &complex_file("1stp", "box.json"),
+            &complex_file("3ptb", "box.json"),
+        )
+}
+
 fn write_manifest(dir: &Path, tasks: &[String]) -> String {
     let path = dir.join("manifest.json");
     fs::write(&path, format!("{{\"tasks\": [{}]}}", tasks.join(",\n"))).unwrap();
     path.to_str().unwrap().to_owned()
 }
 
-fn screen(manifest: &str, out_dir: &Path, extra: &[&str]) -> Output {
+fn single_task_manifest(dir: &Path) -> String {
+    write_manifest(dir, &[task("a", "3ptb", "")])
+}
+
+fn screen_args<'a>(manifest: &'a str, out_dir: &'a Path, extra: &[&'a str]) -> Vec<&'a str> {
     let mut args = vec![
         "screen",
         "--manifest",
@@ -52,7 +119,20 @@ fn screen(manifest: &str, out_dir: &Path, extra: &[&str]) -> Output {
         out_dir.to_str().unwrap(),
     ];
     args.extend_from_slice(extra);
-    bin(&args)
+    args
+}
+
+fn screen(manifest: &str, out_dir: &Path, extra: &[&str]) -> Output {
+    bin(&screen_args(manifest, out_dir, extra))
+}
+
+fn screen_fast(manifest: &str, out_dir: &Path, extra: &[&str]) -> Output {
+    screen(manifest, out_dir, &[&FAST[..], extra].concat())
+}
+
+#[track_caller]
+fn task_manifest(out_dir: &Path, id: &str) -> String {
+    fs::read_to_string(out_dir.join("tasks").join(id).join("manifest.json")).unwrap()
 }
 
 fn stdout_count(output: &Output, name: &str) -> usize {
@@ -80,29 +160,54 @@ fn summary_rows(dir: &Path) -> Vec<std::collections::BTreeMap<String, String>> {
         .collect()
 }
 
-const FAST: [&str; 10] = [
+const fn budget(
+    exhaustiveness: &'static str,
+    mc_steps: &'static str,
+    local_evals: &'static str,
+    num_modes: &'static str,
+    spacing: &'static str,
+) -> [&'static str; 10] {
+    [
+        "--exhaustiveness",
+        exhaustiveness,
+        "--mc-steps",
+        mc_steps,
+        "--local-evals",
+        local_evals,
+        "--num-modes",
+        num_modes,
+        "--spacing",
+        spacing,
+    ]
+}
+
+const FAST: [&str; 10] = budget("2", "3", "32", "3", "1.0");
+
+/// Resident warp-mapped search shared by the ragged-MC parity tests.
+const RESIDENT_WARP: [&str; 11] = [
+    "--resident-mc",
+    "--optimizer",
+    "opt00",
+    "--cuda-mapping",
+    "warp",
     "--exhaustiveness",
-    "2",
-    "--mc-steps",
     "3",
-    "--local-evals",
-    "32",
     "--num-modes",
     "3",
     "--spacing",
-    "1.0",
+    "0.5",
 ];
 
 #[test]
 fn cpu_screen_records_resolved_thread_budget_without_changing_task_identity() {
-    let dir = scratch("cpu-budget");
-    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
+    let dir = Scratch::new("ferrumdock-screen-cpu-budget");
+    let manifest = single_task_manifest(&dir.0);
     let mut task_manifests = Vec::new();
     for (name, extra, threads, source) in [
         ("auto", &[][..], 1, "slurm-cpus-per-task"),
         ("override", &["--cpu-threads", "2"][..], 2, "explicit"),
     ] {
-        let out_dir = dir.join(name);
+        let out_dir = dir.0.join(name);
         let output = Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
             .args(["screen", "--backend", "cpu", "--manifest", &manifest])
             .arg("--out-dir")
@@ -113,13 +218,9 @@ fn cpu_screen_records_resolved_thread_budget_without_changing_task_identity() {
             .env("SLURM_CPUS_ON_NODE", "32")
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         let batch = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
-        let task = fs::read_to_string(out_dir.join("tasks/a/manifest.json")).unwrap();
+        let task = task_manifest(&out_dir, "a");
         for artifact in [&batch, &task] {
             assert!(artifact.contains(&format!("    \"cpu_threads\": {threads},")));
             assert!(artifact.contains(&format!("    \"cpu_threads_source\": \"{source}\",")));
@@ -136,7 +237,6 @@ fn cpu_screen_records_resolved_thread_budget_without_changing_task_identity() {
         })
         .collect();
     assert_eq!(ids[0], ids[1]);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 fn manifest_ms(manifest: &str, key: &str) -> f64 {
@@ -165,7 +265,7 @@ fn assert_task_artifacts(out_dir: &Path, id: &str) {
 
 #[test]
 fn screen_legacy_preset_preserves_default_science_and_pose_artifacts() {
-    let dir = scratch("legacy-preset");
+    let dir = Scratch::new("ferrumdock-screen-legacy-preset");
     // Keep the CPU fixture grid small while exercising all scientific defaults.
     let sample = format!(
         r#"{{"task_id": "sample", "receptor": "{}", "ligand": "{}",
@@ -173,19 +273,15 @@ fn screen_legacy_preset_preserves_default_science_and_pose_artifacts() {
         complex_file("3ptb", "receptor.fdmol"),
         complex_file("3ptb", "ligand.fdmol"),
     );
-    let manifest = write_manifest(&dir, &[sample]);
-    let default_dir = dir.join("default");
-    let preset_dir = dir.join("preset");
+    let manifest = write_manifest(&dir.0, &[sample]);
+    let default_dir = dir.0.join("default");
+    let preset_dir = dir.0.join("preset");
     for (out_dir, options) in [
         (&default_dir, &["--cpu-threads", "1"][..]),
         (&preset_dir, &["--cpu-threads", "1", "--preset", "legacy@1"]),
     ] {
         let output = screen(&manifest, out_dir, options);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         assert_eq!(stdout_count(&output, "tasks_completed"), 1);
         assert_task_artifacts(out_dir, "sample");
 
@@ -194,7 +290,7 @@ fn screen_legacy_preset_preserves_default_science_and_pose_artifacts() {
             report.contains("\"preset\": \"legacy@1\""),
             out_dir == &preset_dir
         );
-        let manifest = fs::read_to_string(out_dir.join("tasks/sample/manifest.json")).unwrap();
+        let manifest = task_manifest(out_dir, "sample");
         assert!(report.contains("\"refine_direct\": \"none\","));
         for entry in [
             "\"backend\": \"cpu\",",
@@ -223,8 +319,7 @@ fn screen_legacy_preset_preserves_default_science_and_pose_artifacts() {
         );
     }
     let identity = |dir: &Path| {
-        let manifest = fs::read_to_string(dir.join("tasks/sample/manifest.json")).unwrap();
-        manifest
+        task_manifest(dir, "sample")
             .lines()
             .filter(|line| line.contains("\"run_id\":") || line.contains("\"config_sha256\":"))
             .map(str::to_owned)
@@ -238,14 +333,13 @@ fn screen_legacy_preset_preserves_default_science_and_pose_artifacts() {
     default_rows[0].remove("total_ms");
     preset_rows[0].remove("total_ms");
     assert_eq!(default_rows, preset_rows);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn screen_legacy_preset_respects_cli_and_task_overrides() {
-    let dir = scratch("legacy-preset-overrides");
+    let dir = Scratch::new("ferrumdock-screen-legacy-preset-overrides");
     let manifest = write_manifest(
-        &dir,
+        &dir.0,
         &[
             task("inherited", "3ptb", ""),
             task(
@@ -255,30 +349,22 @@ fn screen_legacy_preset_respects_cli_and_task_overrides() {
             ),
         ],
     );
-    let out_dir = dir.join("out");
-    let output = screen(
+    let out_dir = dir.0.join("out");
+    let output = screen_fast(
         &manifest,
         &out_dir,
         &[
-            &FAST[..],
-            &[
-                "--preset",
-                "legacy@1",
-                "--seed",
-                "17",
-                "--optimizer",
-                "opt01",
-                "--scoring",
-                "vinardo",
-            ],
-        ]
-        .concat(),
+            "--preset",
+            "legacy@1",
+            "--seed",
+            "17",
+            "--optimizer",
+            "opt01",
+            "--scoring",
+            "vinardo",
+        ],
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     assert_eq!(stdout_count(&output, "tasks_completed"), 2);
     let report = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
     assert!(report.contains("\"optimizer\": \"opt01\""));
@@ -287,8 +373,7 @@ fn screen_legacy_preset_respects_cli_and_task_overrides() {
         [("inherited", 17, 6, 32, 3), ("overridden", 29, 4, 24, 1)]
     {
         assert_task_artifacts(&out_dir, id);
-        let manifest =
-            fs::read_to_string(out_dir.join("tasks").join(id).join("manifest.json")).unwrap();
+        let manifest = task_manifest(&out_dir, id);
         for entry in [
             format!("\"seed\": {seed},"),
             "\"chains_requested\": 2,".to_owned(),
@@ -302,14 +387,13 @@ fn screen_legacy_preset_respects_cli_and_task_overrides() {
             );
         }
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn screen_rejects_invalid_preset_requests_before_opening_manifest() {
-    let dir = scratch("invalid-preset");
-    let manifest = dir.join("missing.json");
-    let out_dir = dir.join("out");
+    let dir = Scratch::new("ferrumdock-screen-invalid-preset");
+    let manifest = dir.0.join("missing.json");
+    let out_dir = dir.0.join("out");
     for (options, diagnostic) in [
         (
             &["--preset", "legacy@2"][..],
@@ -340,31 +424,22 @@ fn screen_rejects_invalid_preset_requests_before_opening_manifest() {
         assert!(stderr.contains(diagnostic), "{options:?}: {stderr}");
         assert!(!out_dir.exists());
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn cpu_screen_builds_each_receptor_grid_once_and_isolates_task_outputs() {
-    let dir = scratch("reuse");
+    let dir = Scratch::new("ferrumdock-screen-reuse");
     let manifest = write_manifest(
-        &dir,
+        &dir.0,
         &[
             task("a", "3ptb", r#", "seed": 1"#),
             task("b", "3ptb", r#", "seed": 2"#),
             task("c", "3ptb", r#", "seed": 3, "num_modes": 2"#),
         ],
     );
-    let out_dir = dir.join("out");
-    let output = screen(
-        &manifest,
-        &out_dir,
-        &[&FAST[..], &["--optimizer", "opt01"]].concat(),
-    );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let out_dir = dir.0.join("out");
+    let output = screen_fast(&manifest, &out_dir, &["--optimizer", "opt01"]);
+    assert_success(&output);
     assert_eq!(stdout_count(&output, "tasks_total"), 3);
     assert_eq!(stdout_count(&output, "tasks_completed"), 3);
     assert_eq!(stdout_count(&output, "grid_cache_misses"), 1);
@@ -435,32 +510,26 @@ fn cpu_screen_builds_each_receptor_grid_once_and_isolates_task_outputs() {
     assert!(stdout.contains("ligand_buckets = le16_t0-2:3(3/3 ok"));
 
     // A cached-grid task equals a standalone dock with the same inputs.
-    let single = dir.join("single");
-    let dock = bin(&[
+    let single = dir.0.join("single");
+    let (receptor, ligand, box_json) = (
+        complex_file("3ptb", "receptor.fdmol"),
+        complex_file("3ptb", "ligand.fdmol"),
+        complex_file("3ptb", "box.json"),
+    );
+    let inputs = [
         "dock",
         "--receptor",
-        &complex_file("3ptb", "receptor.fdmol"),
+        &receptor,
         "--ligand",
-        &complex_file("3ptb", "ligand.fdmol"),
+        &ligand,
         "--box-json",
-        &complex_file("3ptb", "box.json"),
+        &box_json,
         "--out-dir",
         single.to_str().unwrap(),
         "--seed",
         "2",
-        "--exhaustiveness",
-        "2",
-        "--mc-steps",
-        "3",
-        "--local-evals",
-        "32",
-        "--num-modes",
-        "3",
-        "--spacing",
-        "1.0",
-        "--optimizer",
-        "opt01",
-    ]);
+    ];
+    let dock = bin(&[&inputs[..], &FAST, &["--optimizer", "opt01"]].concat());
     assert!(dock.status.success());
     assert_eq!(
         fs::read_to_string(single.join("poses.pdbqt")).unwrap(),
@@ -471,35 +540,29 @@ fn cpu_screen_builds_each_receptor_grid_once_and_isolates_task_outputs() {
     let again = screen(&manifest, &out_dir, &FAST);
     assert_eq!(again.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&again.stderr).contains("--overwrite"));
-    let overwritten = screen(&manifest, &out_dir, &[&FAST[..], &["--overwrite"]].concat());
+    let overwritten = screen_fast(&manifest, &out_dir, &["--overwrite"]);
     assert!(overwritten.status.success());
-    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Two completing tasks around a `no_valid_pose` and a preparation failure.
+fn mixed_manifest(dir: &Path) -> String {
+    write_manifest(
+        dir,
+        &[
+            task("good-1", "3ptb", ""),
+            tiny_task(),
+            entry_3ptb("missing", "no-such-receptor.fdmol"),
+            // Same prepared inputs and box, another seed.
+            task("good-2", "3ptb", r#", "seed": 9"#),
+        ],
+    )
 }
 
 #[test]
 fn cpu_screen_isolates_failed_tasks_and_reports_nonzero_exit() {
-    let dir = scratch("partial");
-    let tiny = format!(
-        r#"{{"task_id": "tiny", "receptor": "{}", "ligand": "{}", "box": {{"center": [-1.8555, 14.366, 16.748], "size": [0.5, 0.5, 0.5]}}}}"#,
-        complex_file("3ptb", "receptor.fdmol"),
-        complex_file("3ptb", "ligand.fdmol"),
-    );
-    let missing = format!(
-        r#"{{"task_id": "missing", "receptor": "{}", "ligand": "{}", "box_json": "{}"}}"#,
-        complex_file("3ptb", "no-such-receptor.fdmol"),
-        complex_file("3ptb", "ligand.fdmol"),
-        complex_file("3ptb", "box.json"),
-    );
-    let manifest = write_manifest(
-        &dir,
-        &[
-            task("good-1", "3ptb", ""),
-            tiny,
-            missing,
-            task("good-2", "3ptb", r#", "seed": 9"#),
-        ],
-    );
-    let out_dir = dir.join("out");
+    let dir = Scratch::new("ferrumdock-screen-partial");
+    let manifest = mixed_manifest(&dir.0);
+    let out_dir = dir.0.join("out");
     let output = screen(&manifest, &out_dir, &FAST);
     // Exit 1 because tasks failed, yet the batch files are written.
     assert_eq!(output.status.code(), Some(1));
@@ -547,13 +610,12 @@ fn cpu_screen_isolates_failed_tasks_and_reports_nonzero_exit() {
     assert!(batch.contains("\"pipeline_drained\": true"));
     assert!(batch.contains("\"credits_released\": true"));
     assert!(batch.contains(&format!("\"total_evaluations\": {tiny_evals}")));
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn cpu_screen_overwrite_never_leaves_stale_completion_artifacts() {
-    let dir = scratch("stale");
-    let out_dir = dir.join("out");
+    let dir = Scratch::new("ferrumdock-screen-stale");
+    let out_dir = dir.0.join("out");
     let small_box = r#", "box": {"center": [-1.8555, 14.366, 16.748], "size": [0.5, 0.5, 0.5]}"#;
     let inline = |id: &str, receptor: &str, boxed: bool| {
         let box_part = if boxed {
@@ -561,38 +623,36 @@ fn cpu_screen_overwrite_never_leaves_stale_completion_artifacts() {
         } else {
             format!(r#""box_json": "{}""#, complex_file("3ptb", "box.json"))
         };
-        format!(
-            r#"{{"task_id": "{id}", "receptor": "{receptor}", "ligand": "{}", {box_part}}}"#,
-            complex_file("3ptb", "ligand.fdmol"),
+        entry(
+            id,
+            receptor,
+            &complex_file("3ptb", "ligand.fdmol"),
+            &box_part,
         )
     };
     let receptor = complex_file("3ptb", "receptor.fdmol");
 
     let first = write_manifest(
-        &dir,
+        &dir.0,
         &[
             inline("t1", &receptor, false),
             inline("t1_small", &receptor, false),
         ],
     );
     let output = screen(&first, &out_dir, &FAST);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     assert_task_artifacts(&out_dir, "t1");
     assert_task_artifacts(&out_dir, "t1_small");
 
     let missing = complex_file("3ptb", "no-such-receptor.fdmol");
     let second = write_manifest(
-        &dir,
+        &dir.0,
         &[
             inline("t1", &missing, false),
             inline("t1_small", &receptor, true),
         ],
     );
-    let output = screen(&second, &out_dir, &[&FAST[..], &["--overwrite"]].concat());
+    let output = screen_fast(&second, &out_dir, &["--overwrite"]);
     assert_eq!(output.status.code(), Some(1));
     let t1 = out_dir.join("tasks/t1");
     assert!(!t1.join("manifest.json").exists());
@@ -602,35 +662,26 @@ fn cpu_screen_overwrite_never_leaves_stale_completion_artifacts() {
     assert!(!small.join("poses.sdf").exists());
     let small_manifest = fs::read_to_string(small.join("manifest.json")).unwrap();
     assert!(small_manifest.contains("\"status\": \"no_valid_pose\""));
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn cpu_screen_evicts_grids_cleanly_under_a_bounded_cache() {
-    let dir = scratch("evict");
+    let dir = Scratch::new("ferrumdock-screen-evict");
     let manifest = write_manifest(
-        &dir,
+        &dir.0,
         &[
             task("p1", "3ptb", ""),
             task("s1", "1stp", ""),
             task("p2", "3ptb", r#", "seed": 4"#),
         ],
     );
-    let out_dir = dir.join("out");
-    let output = screen(
+    let out_dir = dir.0.join("out");
+    let output = screen_fast(
         &manifest,
         &out_dir,
-        &[
-            &FAST[..],
-            &["--grid-cache-entries", "1", "--max-inflight", "1"],
-        ]
-        .concat(),
+        &["--grid-cache-entries", "1", "--max-inflight", "1"],
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     assert_eq!(stdout_count(&output, "tasks_completed"), 3);
     // One resident grid and one task in flight: every task rebuilds its grid.
     assert_eq!(stdout_count(&output, "grid_cache_misses"), 3);
@@ -639,13 +690,12 @@ fn cpu_screen_evicts_grids_cleanly_under_a_bounded_cache() {
     for id in ["p1", "s1", "p2"] {
         assert_task_artifacts(&out_dir, id);
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn screen_rejects_bad_manifests_and_options_before_running_anything() {
-    let dir = scratch("invalid");
-    let out_dir = dir.join("out");
+    let dir = Scratch::new("ferrumdock-screen-invalid");
+    let out_dir = dir.0.join("out");
     let ok_task = task("ok", "3ptb", "");
     let cases: Vec<(&str, String)> = vec![
         ("duplicate", format!("{{\"tasks\": [{ok_task}, {ok_task}]}}")),
@@ -698,7 +748,7 @@ fn screen_rejects_bad_manifests_and_options_before_running_anything() {
         ("truncated", format!("{{\"tasks\": [{ok_task}")),
     ];
     for (label, text) in cases {
-        let path = dir.join(format!("{label}.json"));
+        let path = dir.0.join(format!("{label}.json"));
         fs::write(&path, text).unwrap();
         let output = screen(path.to_str().unwrap(), &out_dir, &FAST);
         assert_eq!(output.status.code(), Some(2), "{label}");
@@ -709,7 +759,7 @@ fn screen_rejects_bad_manifests_and_options_before_running_anything() {
             "{label}"
         );
     }
-    let good = write_manifest(&dir, &[ok_task]);
+    let good = write_manifest(&dir.0, &[ok_task]);
     for extra in [
         &["--max-inflight", "0"][..],
         &["--grid-cache-entries", "0"],
@@ -735,7 +785,7 @@ fn screen_rejects_bad_manifests_and_options_before_running_anything() {
         assert!(!out_dir.exists(), "{extra:?}");
     }
     assert_eq!(bin(&["screen", "--out-dir", "x"]).status.code(), Some(2));
-    let missing = dir.join("nope.json");
+    let missing = dir.0.join("nope.json");
     assert_eq!(
         screen(missing.to_str().unwrap(), &out_dir, &FAST)
             .status
@@ -751,46 +801,27 @@ fn screen_rejects_bad_manifests_and_options_before_running_anything() {
     assert_eq!(bad_device.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&bad_device.stderr).contains("CPU fallback is disabled"));
     assert!(!out_dir.join("batch_summary.tsv").exists());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
 fn live_gpu_screen_four_complexes_with_cached_device_grids() {
-    let dir = scratch("gpu");
-    let manifest = write_manifest(
-        &dir,
-        &[
-            task("3ptb-a", "3ptb", ""),
-            task("1stp", "1stp", ""),
-            task("1hsg", "1hsg", ""),
-            task("10gs", "10gs", ""),
-            task("3ptb-b", "3ptb", r#", "seed": 6"#),
-        ],
-    );
+    let dir = Scratch::new("ferrumdock-screen-gpu");
+    let manifest = write_manifest(&dir.0, &five_complex_tasks());
     for (scoring, optimizer) in [("vina", "opt00"), ("vinardo", "opt02")] {
-        let out_dir = dir.join(format!("out-{scoring}"));
+        let out_dir = dir.0.join(format!("out-{scoring}"));
+        let policy = [
+            "--backend",
+            "cuda",
+            "--optimizer",
+            optimizer,
+            "--scoring",
+            scoring,
+        ];
         let output = screen(
             &manifest,
             &out_dir,
-            &[
-                "--backend",
-                "cuda",
-                "--optimizer",
-                optimizer,
-                "--scoring",
-                scoring,
-                "--exhaustiveness",
-                "8",
-                "--mc-steps",
-                "8",
-                "--local-evals",
-                "128",
-                "--num-modes",
-                "5",
-                "--spacing",
-                "0.5",
-            ],
+            &[&policy[..], &budget("8", "8", "128", "5", "0.5")].concat(),
         );
         assert!(
             output.status.success(),
@@ -806,12 +837,11 @@ fn live_gpu_screen_four_complexes_with_cached_device_grids() {
         assert!(stdout_count(&output, "grid_cache_hits") >= 1);
         for id in ["3ptb-a", "1stp", "1hsg", "10gs", "3ptb-b"] {
             assert_task_artifacts(&out_dir, id);
-            let manifest =
-                fs::read_to_string(out_dir.join("tasks").join(id).join("manifest.json")).unwrap();
+            let manifest = task_manifest(&out_dir, id);
             assert!(manifest.contains("\"cuda_execution\": {"), "{id}");
             assert!(manifest.contains(&format!("\"scoring_profile\": \"{scoring}\"")));
         }
-        let cached = fs::read_to_string(out_dir.join("tasks/3ptb-b/manifest.json")).unwrap();
+        let cached = task_manifest(&out_dir, "3ptb-b");
         assert!(cached.contains("\"grid_cache\": \"hit\""));
         assert_eq!(manifest_grid_build_ms(&cached), 0.0);
         assert!(cached.contains("\"grid_kernel_ms\": 0.000"));
@@ -830,14 +860,13 @@ fn live_gpu_screen_four_complexes_with_cached_device_grids() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("cuda_kernel_ms_total = "), "{stdout}");
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn cpu_screen_multi_complex_buckets_preserve_scientific_effort() {
-    let dir = scratch("buckets");
+    let dir = Scratch::new("ferrumdock-screen-buckets");
     let manifest = write_manifest(
-        &dir,
+        &dir.0,
         &[
             task("p1", "3ptb", r#", "seed": 11"#),
             task("s1", "1stp", r#", "seed": 11"#),
@@ -846,13 +875,9 @@ fn cpu_screen_multi_complex_buckets_preserve_scientific_effort() {
             task("p2", "3ptb", r#", "seed": 12"#),
         ],
     );
-    let out_dir = dir.join("out");
+    let out_dir = dir.0.join("out");
     let output = screen(&manifest, &out_dir, &FAST);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let batch = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
     for bucket in ["le16_t0-2", "17-32_t3-7", "33-64_t8-15", "33-64_t16+"] {
         assert!(
@@ -861,14 +886,13 @@ fn cpu_screen_multi_complex_buckets_preserve_scientific_effort() {
         );
     }
     assert!(batch.contains("\"grid_cache_hits\": 1, \"grid_cache_misses\": 1"));
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn cuda_local_evals_above_u32_is_rejected_before_execution() {
-    let dir = scratch("cuda-local-evals");
-    let out_dir = dir.join("out");
-    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
+    let dir = Scratch::new("ferrumdock-screen-cuda-local-evals");
+    let out_dir = dir.0.join("out");
+    let manifest = single_task_manifest(&dir.0);
     let output = screen(
         &manifest,
         &out_dir,
@@ -878,19 +902,21 @@ fn cuda_local_evals_above_u32_is_rejected_before_execution() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("local_evals"));
     assert!(!out_dir.exists());
 
-    let manifest = write_manifest(&dir, &[task("a", "3ptb", r#", "local_evals": 4294967296"#)]);
+    let manifest = write_manifest(
+        &dir.0,
+        &[task("a", "3ptb", r#", "local_evals": 4294967296"#)],
+    );
     let output = screen(&manifest, &out_dir, &["--backend", "cuda"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("local_evals"));
     assert!(!out_dir.exists());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn screen_validates_device_ordinals_before_running_anything() {
-    let dir = scratch("device-ordinals");
-    let out_dir = dir.join("out");
-    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
+    let dir = Scratch::new("ferrumdock-screen-device-ordinals");
+    let out_dir = dir.0.join("out");
+    let manifest = single_task_manifest(&dir.0);
     for (extra, code, needle) in [
         (&["--devices", "0,0"][..], 2, "duplicate"),
         (&["--devices", "-1"], 2, "negative"),
@@ -919,14 +945,13 @@ fn screen_validates_device_ordinals_before_running_anything() {
         );
         assert!(!out_dir.exists(), "{extra:?} must not create outputs");
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn multi_device_execution_errors_come_after_every_usage_error() {
-    let dir = scratch("device-ordinals-order");
-    let out_dir = dir.join("out");
-    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
+    let dir = Scratch::new("ferrumdock-screen-device-ordinals-order");
+    let out_dir = dir.0.join("out");
+    let manifest = single_task_manifest(&dir.0);
     let run = |args: &[&str]| {
         let mut full = vec!["screen"];
         full.extend_from_slice(args);
@@ -938,6 +963,19 @@ fn multi_device_execution_errors_come_after_every_usage_error() {
     };
     let out = out_dir.to_str().unwrap();
     let man = manifest.as_str();
+    let complete = |extra: &[&'static str]| {
+        let base = [
+            "--backend",
+            "cuda",
+            "--devices",
+            "0,999",
+            "--manifest",
+            man,
+            "--out-dir",
+            out,
+        ];
+        [&base[..], extra].concat()
+    };
     for (args, needle) in [
         (
             vec!["--backend", "cuda", "--devices", "0,999", "--out-dir", out],
@@ -947,80 +985,28 @@ fn multi_device_execution_errors_come_after_every_usage_error() {
             vec!["--backend", "cuda", "--devices", "0,999", "--manifest", man],
             "--out-dir",
         ),
-        (
-            vec![
-                "--backend",
-                "cuda",
-                "--devices",
-                "0,999",
-                "--manifest",
-                man,
-                "--out-dir",
-                out,
-                "--optimizer",
-                "nope",
-            ],
-            "--optimizer",
-        ),
-        (
-            vec![
-                "--backend",
-                "cuda",
-                "--devices",
-                "0,999",
-                "--manifest",
-                man,
-                "--out-dir",
-                out,
-                "--local-evals",
-                "0",
-            ],
-            "--local-evals",
-        ),
-        (
-            vec![
-                "--backend",
-                "cuda",
-                "--devices",
-                "0,999",
-                "--manifest",
-                man,
-                "--out-dir",
-                out,
-                "--bogus",
-                "1",
-            ],
-            "unknown option",
-        ),
+        (complete(&["--optimizer", "nope"]), "--optimizer"),
+        (complete(&["--local-evals", "0"]), "--local-evals"),
+        (complete(&["--bogus", "1"]), "unknown option"),
     ] {
         let (code, stderr) = run(&args);
         assert_eq!(code, Some(2), "{args:?}: {stderr}");
         assert!(stderr.contains(needle), "{args:?}: {stderr}");
     }
-    let (code, stderr) = run(&[
-        "--backend",
-        "cuda",
-        "--devices",
-        "0,999",
-        "--manifest",
-        man,
-        "--out-dir",
-        out,
-    ]);
+    let (code, stderr) = run(&complete(&[]));
     assert_eq!(code, Some(1), "{stderr}");
     assert!(
         stderr.contains("not visible") || stderr.contains("device discovery failed"),
         "{stderr}"
     );
     assert!(!out_dir.exists());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn multi_device_execution_errors_follow_manifest_and_effort_validation() {
-    let dir = scratch("device-ordinals-effort");
-    let out_dir = dir.join("out");
-    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
+    let dir = Scratch::new("ferrumdock-screen-device-ordinals-effort");
+    let out_dir = dir.0.join("out");
+    let manifest = single_task_manifest(&dir.0);
     let output = screen(
         &manifest,
         &out_dir,
@@ -1035,7 +1021,10 @@ fn multi_device_execution_errors_follow_manifest_and_effort_validation() {
     );
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("local_evals"));
-    let bad_manifest = write_manifest(&dir, &[task("a", "3ptb", r#", "local_evals": 4294967296"#)]);
+    let bad_manifest = write_manifest(
+        &dir.0,
+        &[task("a", "3ptb", r#", "local_evals": 4294967296"#)],
+    );
     let output = screen(
         &bad_manifest,
         &out_dir,
@@ -1044,7 +1033,7 @@ fn multi_device_execution_errors_follow_manifest_and_effort_validation() {
     assert_eq!(output.status.code(), Some(2));
     assert!(!out_dir.exists());
     // A fully valid invocation reaches CUDA ordinal discovery (exit 1, never CPU).
-    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
+    let manifest = single_task_manifest(&dir.0);
     let output = screen(
         &manifest,
         &out_dir,
@@ -1057,39 +1046,27 @@ fn multi_device_execution_errors_follow_manifest_and_effort_validation() {
         "{stderr}"
     );
     assert!(!out_dir.exists());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn screen_prefetch_preserves_task_results_and_reports_resolved_budgets() {
-    let dir = scratch("prefetch");
-    let manifest = write_manifest(
-        &dir,
-        &[
-            task("a", "3ptb", r#", "seed": 1"#),
-            task("b", "3ptb", r#", "seed": 2"#),
-            task("c", "3ptb", r#", "seed": 3"#),
-        ],
-    );
-    let serial = dir.join("serial");
-    let overlapped = dir.join("overlapped");
+    let dir = Scratch::new("ferrumdock-screen-prefetch");
+    let manifest = write_manifest(&dir.0, &seeded_tasks(&["a", "b", "c"]));
+    let serial = dir.0.join("serial");
+    let overlapped = dir.0.join("overlapped");
     let a = screen(&manifest, &serial, &FAST);
-    let b = screen(
+    let b = screen_fast(
         &manifest,
         &overlapped,
         &[
-            &FAST[..],
-            &[
-                "--prep-prefetch",
-                "--max-inflight",
-                "1",
-                "--host-budget-mib",
-                "512",
-                "--device-budget-mib",
-                "1024",
-            ],
-        ]
-        .concat(),
+            "--prep-prefetch",
+            "--max-inflight",
+            "1",
+            "--host-budget-mib",
+            "512",
+            "--device-budget-mib",
+            "1024",
+        ],
     );
     assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
     assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
@@ -1105,13 +1082,12 @@ fn screen_prefetch_preserves_task_results_and_reports_resolved_budgets() {
     assert!(report.contains("\"prep_prefetch\": true"));
     assert!(report.contains("\"host_budget_bytes\": 536870912"));
     assert!(report.contains("\"device_budget_bytes\": 1073741824"));
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn device_list_validation_is_independent_of_cuda_availability() {
-    let dir = scratch("device-options");
-    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
+    let dir = Scratch::new("ferrumdock-screen-device-options");
+    let manifest = single_task_manifest(&dir.0);
     for options in [
         vec!["--devices", "0,1"],
         vec!["--backend", "cuda", "--devices", "0,0"],
@@ -1126,40 +1102,23 @@ fn device_list_validation_is_independent_of_cuda_availability() {
             "0",
         ],
     ] {
-        let output = screen(&manifest, &dir.join("out"), &options);
+        let output = screen(&manifest, &dir.0.join("out"), &options);
         assert_eq!(output.status.code(), Some(2));
     }
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 #[ignore = "requires two visible NVIDIA CUDA devices"]
 fn live_two_device_screen_preserves_task_identity() {
-    let dir = scratch("two-devices");
-    let manifest = write_manifest(
-        &dir,
-        &[
-            task("a", "3ptb", r#", "seed": 1"#),
-            task("b", "3ptb", r#", "seed": 2"#),
-            task("c", "3ptb", r#", "seed": 3"#),
-            task("d", "3ptb", r#", "seed": 4"#),
-        ],
-    );
-    let out = dir.join("out");
-    let output = screen(
+    let dir = Scratch::new("ferrumdock-screen-two-devices");
+    let manifest = write_manifest(&dir.0, &seeded_tasks(&["a", "b", "c", "d"]));
+    let out = dir.0.join("out");
+    let output = screen_fast(
         &manifest,
         &out,
-        &[
-            &FAST[..],
-            &["--backend", "cuda", "--devices", "0,1", "--prep-prefetch"],
-        ]
-        .concat(),
+        &["--backend", "cuda", "--devices", "0,1", "--prep-prefetch"],
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     assert_eq!(stdout_count(&output, "tasks_completed"), 4);
     let batch = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
     assert!(batch.contains("\"device_ordinals\": [0, 1]"));
@@ -1168,31 +1127,23 @@ fn live_two_device_screen_preserves_task_identity() {
     for id in ["a", "b", "c", "d"] {
         assert_task_artifacts(&out, id);
     }
-    let dynamic = dir.join("dynamic");
-    let output = screen(
+    let dynamic = dir.0.join("dynamic");
+    let output = screen_fast(
         &manifest,
         &dynamic,
         &[
-            &FAST[..],
-            &[
-                "--backend",
-                "cuda",
-                "--devices",
-                "0,1",
-                "--device-schedule",
-                "dynamic",
-                "--max-inflight",
-                "1",
-                "--prep-prefetch",
-            ],
-        ]
-        .concat(),
+            "--backend",
+            "cuda",
+            "--devices",
+            "0,1",
+            "--device-schedule",
+            "dynamic",
+            "--max-inflight",
+            "1",
+            "--prep-prefetch",
+        ],
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let batch = fs::read_to_string(dynamic.join("batch_manifest.json")).unwrap();
     assert!(batch.contains(r#""routing": "dynamic-work-queue""#));
     let rows = summary_rows(&dynamic);
@@ -1200,32 +1151,24 @@ fn live_two_device_screen_preserves_task_identity() {
     // Compare on the actual ordinal for each task. Different GPU models can
     // legitimately produce different floating-point trajectories.
     for ordinal in ["0", "1"] {
-        let single = dir.join(format!("ordinal-{ordinal}"));
-        let output = screen(
+        let single = dir.0.join(format!("ordinal-{ordinal}"));
+        let output = screen_fast(
             &manifest,
             &single,
             &[
-                &FAST[..],
-                &[
-                    "--backend",
-                    "cuda",
-                    "--device-ordinal",
-                    ordinal,
-                    "--max-inflight",
-                    "1",
-                ],
-            ]
-            .concat(),
+                "--backend",
+                "cuda",
+                "--device-ordinal",
+                ordinal,
+                "--max-inflight",
+                "1",
+            ],
         );
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         for (row, id) in rows.iter().zip(["a", "b", "c", "d"]) {
             assert_eq!(row["task_id"], id);
             let task_dir = Path::new("tasks").join(id);
-            let run = fs::read_to_string(dynamic.join(&task_dir).join("manifest.json")).unwrap();
+            let run = task_manifest(&dynamic, id);
             let assigned = manifest_ms(&run, "device_ordinal");
             assert!(
                 assigned == 0.0 || assigned == 1.0,
@@ -1243,35 +1186,19 @@ fn live_two_device_screen_preserves_task_identity() {
             }
         }
     }
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn output_worker_drains_before_batch_publication() {
-    let dir = scratch("output-worker");
-    let manifest = write_manifest(
-        &dir,
-        &[
-            task("a", "3ptb", r#", "seed": 1"#),
-            task("b", "3ptb", r#", "seed": 2"#),
-            task("c", "3ptb", r#", "seed": 3"#),
-        ],
-    );
-    let out = dir.join("out");
-    let output = screen(
+    let dir = Scratch::new("ferrumdock-screen-output-worker");
+    let manifest = write_manifest(&dir.0, &seeded_tasks(&["a", "b", "c"]));
+    let out = dir.0.join("out");
+    let output = screen_fast(
         &manifest,
         &out,
-        &[
-            &FAST[..],
-            &["--prep-prefetch", "--output-worker", "--max-inflight", "2"],
-        ]
-        .concat(),
+        &["--prep-prefetch", "--output-worker", "--max-inflight", "2"],
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let batch = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
     assert!(batch.contains("\"output_worker\": true"));
     assert!(batch.contains("\"pipeline_drained\": true"));
@@ -1279,22 +1206,14 @@ fn output_worker_drains_before_batch_publication() {
     for id in ["a", "b", "c"] {
         assert_task_artifacts(&out, id);
     }
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn failed_preparation_under_output_worker_backpressure_keeps_batch_files() {
-    let dir = scratch("prep-backpressure");
-    let missing = |id: &str| {
-        format!(
-            r#"{{"task_id": "{id}", "receptor": "{}", "ligand": "{}", "box_json": "{}"}}"#,
-            complex_file("3ptb", "no-such-receptor.fdmol"),
-            complex_file("3ptb", "ligand.fdmol"),
-            complex_file("3ptb", "box.json"),
-        )
-    };
+    let dir = Scratch::new("ferrumdock-screen-prep-backpressure");
+    let missing = |id: &str| entry_3ptb(id, "no-such-receptor.fdmol");
     let manifest = write_manifest(
-        &dir,
+        &dir.0,
         &[
             task("good-1", "3ptb", ""),
             missing("bad-1"),
@@ -1303,15 +1222,11 @@ fn failed_preparation_under_output_worker_backpressure_keeps_batch_files() {
             missing("bad-3"),
         ],
     );
-    let out = dir.join("out");
-    let output = screen(
+    let out = dir.0.join("out");
+    let output = screen_fast(
         &manifest,
         &out,
-        &[
-            &FAST[..],
-            &["--prep-prefetch", "--output-worker", "--max-inflight", "2"],
-        ]
-        .concat(),
+        &["--prep-prefetch", "--output-worker", "--max-inflight", "2"],
     );
     assert_eq!(
         output.status.code(),
@@ -1329,72 +1244,41 @@ fn failed_preparation_under_output_worker_backpressure_keeps_batch_files() {
     }
     let batch = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
     assert!(batch.contains("\"credits_released\": true"));
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn cpu_manifest_reports_no_cuda_devices() {
-    let dir = scratch("cpu-devices");
-    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
-    let out = dir.join("out");
+    let dir = Scratch::new("ferrumdock-screen-cpu-devices");
+    let manifest = single_task_manifest(&dir.0);
+    let out = dir.0.join("out");
     let output = screen(&manifest, &out, &FAST);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let batch = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
     assert!(batch.contains("\"devices\": 0,"), "{batch}");
     assert!(batch.contains("\"device_ordinals\": [],"), "{batch}");
     assert!(batch.contains("\"routing\": \"cpu\""), "{batch}");
     assert!(batch.contains("\"cuda_kernels\": \"none\""), "{batch}");
     assert!(!batch.contains("\"ptx_source\""), "{batch}");
-    let task = fs::read_to_string(out.join("tasks/a/manifest.json")).unwrap();
+    let task = task_manifest(&out, "a");
     assert!(!task.contains("\"cuda_kernels\""), "{task}");
     assert!(task.contains("\"cuda_execution\": null"), "{task}");
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn resident_mc_screen_options_validate_before_io() {
     let help = bin(&["--help"]);
     assert!(!String::from_utf8_lossy(&help.stdout).contains("--resident-mc"));
-    for (args, expected) in [
+    for (flags, expected) in [
         (
-            vec![
-                "screen",
-                "--manifest",
-                "/missing",
-                "--out-dir",
-                "/missing",
-                "--backend",
-                "cpu",
-                "--resident-mc",
-            ],
+            &["--backend", "cpu", "--resident-mc"][..],
             "requires --backend cuda",
         ),
         (
-            vec![
-                "screen",
-                "--manifest",
-                "/missing",
-                "--out-dir",
-                "/missing",
-                "--backend",
-                "cuda",
-                "--optimizer",
-                "opt02",
-                "--resident-mc",
-            ],
+            &["--backend", "cuda", "--optimizer", "opt02", "--resident-mc"],
             "supports only --optimizer opt00 or opt01",
         ),
         (
-            vec![
-                "screen",
-                "--manifest",
-                "/missing",
-                "--out-dir",
-                "/missing",
+            &[
                 "--backend",
                 "cuda",
                 "--resident-mc",
@@ -1404,7 +1288,7 @@ fn resident_mc_screen_options_validate_before_io() {
             "u32 device limit",
         ),
     ] {
-        let output = bin(&args);
+        let output = screen("/missing", Path::new("/missing"), flags);
         assert_eq!(output.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
     }
@@ -1427,67 +1311,39 @@ fn cuda_grid_key_uses_bundled_rust_ptx_digest() {
 
 #[test]
 fn resident_mc_rejects_manifest_budget_override() {
-    let dir = scratch("resident-budget");
+    let dir = Scratch::new("ferrumdock-screen-resident-budget");
     let manifest = write_manifest(
-        &dir,
+        &dir.0,
         &[task("large", "3ptb", r#", "mc_steps": 4294967295"#)],
     );
     let output = screen(
         &manifest,
-        &dir.join("out"),
+        &dir.0.join("out"),
         &["--backend", "cuda", "--resident-mc"],
     );
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("u32 device limit"));
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
 fn live_gpu_screen_four_complexes_resident_mc_with_cached_device_grids() {
-    let dir = scratch("gpu-resident");
-    let manifest = write_manifest(
-        &dir,
-        &[
-            task("3ptb-a", "3ptb", ""),
-            task("1stp", "1stp", ""),
-            task("1hsg", "1hsg", ""),
-            task("10gs", "10gs", ""),
-            task("3ptb-b", "3ptb", r#", "seed": 6"#),
-        ],
-    );
-    let out = dir.join("out");
+    let dir = Scratch::new("ferrumdock-screen-gpu-resident");
+    let manifest = write_manifest(&dir.0, &five_complex_tasks());
+    let out = dir.0.join("out");
+    let policy = ["--backend", "cuda", "--resident-mc", "--overwrite"];
     let output = screen(
         &manifest,
         &out,
-        &[
-            "--backend",
-            "cuda",
-            "--resident-mc",
-            "--overwrite",
-            "--exhaustiveness",
-            "8",
-            "--mc-steps",
-            "8",
-            "--local-evals",
-            "128",
-            "--num-modes",
-            "5",
-            "--spacing",
-            "0.5",
-        ],
+        &[&policy[..], &budget("8", "8", "128", "5", "0.5")].concat(),
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     assert_eq!(stdout_count(&output, "tasks_completed"), 5);
     assert_eq!(stdout_count(&output, "grid_cache_misses"), 4);
     assert!(stdout_count(&output, "grid_cache_hits") >= 1);
     for id in ["3ptb-a", "1stp", "1hsg", "10gs", "3ptb-b"] {
         assert_task_artifacts(&out, id);
-        let text = fs::read_to_string(out.join("tasks").join(id).join("manifest.json")).unwrap();
+        let text = task_manifest(&out, id);
         assert!(text.contains("\"ptx_source\": \"rust-bundled\""), "{id}");
         assert!(text.contains("\"cuda_kernels\": \"rust\""), "{id}");
     }
@@ -1495,35 +1351,25 @@ fn live_gpu_screen_four_complexes_resident_mc_with_cached_device_grids() {
     assert!(batch_manifest.contains("\"resident_mc\": true"));
     assert!(batch_manifest.contains("\"cuda_kernels\": \"rust\""));
     assert!(batch_manifest.contains("\"ptx_source\": \"rust-bundled\""));
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 #[ignore = "requires live NVIDIA GPU ordinal 0"]
 fn live_gpu_screen_homogeneous_batch_packed_matches_sequential() {
     for (label, extra) in [("host", &[][..]), ("resident", &["--resident-mc"][..])] {
-        let dir = scratch(&format!("gpu-homo-{label}"));
+        let dir = Scratch::new(&format!("ferrumdock-screen-gpu-homo-{label}"));
         let tasks: Vec<String> = (100u64..116)
             .map(|s| task(&format!("3ptb-{s}"), "3ptb", &format!(r#", "seed": {s}"#)))
             .collect();
-        let manifest = write_manifest(&dir, &tasks);
+        let manifest = write_manifest(&dir.0, &tasks);
 
         let common = [
-            "--backend",
-            "cuda",
-            "--exhaustiveness",
-            "4",
-            "--mc-steps",
-            "6",
-            "--local-evals",
-            "64",
-            "--num-modes",
-            "5",
-            "--spacing",
-            "0.5",
-        ];
+            &["--backend", "cuda"][..],
+            &budget("4", "6", "64", "5", "0.5"),
+        ]
+        .concat();
 
-        let out_seq = dir.join("out-seq");
+        let out_seq = dir.0.join("out-seq");
         let mut seq_args = common.to_vec();
         seq_args.extend_from_slice(extra);
         seq_args.extend_from_slice(&["--max-inflight", "1"]);
@@ -1536,7 +1382,7 @@ fn live_gpu_screen_homogeneous_batch_packed_matches_sequential() {
         assert_eq!(stdout_count(&seq_out, "tasks_completed"), 16);
         assert_eq!(stdout_count(&seq_out, "packed_tasks"), 0);
 
-        let out_packed = dir.join("out-packed");
+        let out_packed = dir.0.join("out-packed");
         let mut packed_args = common.to_vec();
         packed_args.extend_from_slice(extra);
         packed_args.extend_from_slice(&["--max-inflight", "16"]);
@@ -1566,19 +1412,17 @@ fn live_gpu_screen_homogeneous_batch_packed_matches_sequential() {
             batch.contains("\"ptx_source\": \"rust-bundled\""),
             "{label}"
         );
-        let task = fs::read_to_string(out_packed.join("tasks/3ptb-100/manifest.json")).unwrap();
+        let task = task_manifest(&out_packed, "3ptb-100");
         assert!(task.contains("\"cuda_kernels\": \"rust\""), "{label}");
         assert!(task.contains("\"ptx_source\": \"rust-bundled\""), "{label}");
-
-        fs::remove_dir_all(dir).unwrap();
     }
 }
 
 #[test]
 fn screen_auto_budget_scales_per_ligand_in_manifest() {
-    let dir = scratch("cpu-auto-screen");
+    let dir = Scratch::new("ferrumdock-screen-cpu-auto-screen");
     let manifest = write_manifest(
-        &dir,
+        &dir.0,
         &[
             task(
                 "t_3ptb",
@@ -1592,7 +1436,7 @@ fn screen_auto_budget_scales_per_ligand_in_manifest() {
             ),
         ],
     );
-    let out_dir = dir.join("out");
+    let out_dir = dir.0.join("out");
     let out = screen(
         &manifest,
         &out_dir,
@@ -1607,14 +1451,10 @@ fn screen_auto_budget_scales_per_ligand_in_manifest() {
             "0.5",
         ],
     );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     assert_eq!(stdout_count(&out, "tasks_completed"), 2);
 
-    let m_3ptb = fs::read_to_string(out_dir.join("tasks/t_3ptb/manifest.json")).unwrap();
+    let m_3ptb = task_manifest(&out_dir, "t_3ptb");
     assert!(
         m_3ptb.contains("\"mc_proposals_requested\": 45"),
         "{m_3ptb}"
@@ -1624,7 +1464,7 @@ fn screen_auto_budget_scales_per_ligand_in_manifest() {
         "{m_3ptb}"
     );
 
-    let m_1stp = fs::read_to_string(out_dir.join("tasks/t_1stp/manifest.json")).unwrap();
+    let m_1stp = task_manifest(&out_dir, "t_1stp");
     assert!(
         m_1stp.contains("\"mc_proposals_requested\": 112"),
         "{m_1stp}"
@@ -1633,16 +1473,14 @@ fn screen_auto_budget_scales_per_ligand_in_manifest() {
         m_1stp.contains("\"local_max_evaluations\": 192"),
         "{m_1stp}"
     );
-
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 #[ignore = "requires live NVIDIA GPU ordinal 0"]
 fn live_gpu_screen_concurrent_distinct_ligands_resident_mc_matches_sequential() {
-    let dir = scratch("gpu-concurrent-distinct");
+    let dir = Scratch::new("ferrumdock-screen-gpu-concurrent-distinct");
     let manifest = write_manifest(
-        &dir,
+        &dir.0,
         &[
             task("3ptb", "3ptb", r#", "seed": 42"#),
             task("1stp", "1stp", r#", "seed": 43"#),
@@ -1651,24 +1489,13 @@ fn live_gpu_screen_concurrent_distinct_ligands_resident_mc_matches_sequential() 
         ],
     );
     let common = [
-        "--backend",
-        "cuda",
-        "--resident-mc",
-        "--exhaustiveness",
-        "8",
-        "--mc-steps",
-        "6",
-        "--local-evals",
-        "128",
-        "--num-modes",
-        "5",
-        "--spacing",
-        "0.5",
-        "--grid-cache-entries",
-        "4",
-    ];
+        &["--backend", "cuda", "--resident-mc"][..],
+        &budget("8", "6", "128", "5", "0.5"),
+        &["--grid-cache-entries", "4"],
+    ]
+    .concat();
 
-    let out_seq = dir.join("out-seq");
+    let out_seq = dir.0.join("out-seq");
     let mut seq_args = common.to_vec();
     seq_args.extend_from_slice(&["--max-inflight", "1"]);
     let seq_out = screen(&manifest, &out_seq, &seq_args);
@@ -1680,7 +1507,7 @@ fn live_gpu_screen_concurrent_distinct_ligands_resident_mc_matches_sequential() 
     assert_eq!(stdout_count(&seq_out, "tasks_completed"), 4);
     assert_eq!(stdout_count(&seq_out, "packed_tasks"), 0);
 
-    let out_conc = dir.join("out-conc");
+    let out_conc = dir.0.join("out-conc");
     let mut conc_args = common.to_vec();
     conc_args.extend_from_slice(&["--max-inflight", "4"]);
     let conc_out = screen(&manifest, &out_conc, &conc_args);
@@ -1703,67 +1530,42 @@ fn live_gpu_screen_concurrent_distinct_ligands_resident_mc_matches_sequential() 
         assert_eq!(a["total_evaluations"], b["total_evaluations"]);
         assert_eq!(a["modes_written"], b["modes_written"]);
     }
-
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn cpu_screen_records_search_strategy_and_symmetry_rmsd() {
-    let dir = scratch("cpu-lga-sym");
-    let manifest = write_manifest(
-        &dir,
-        &[
-            task("a", "3ptb", r#", "seed": 1"#),
-            task("b", "3ptb", r#", "seed": 2"#),
-        ],
-    );
-    let out_dir = dir.join("out");
-    let out = screen(
+    let dir = Scratch::new("ferrumdock-screen-cpu-lga-sym");
+    let manifest = write_manifest(&dir.0, &seeded_tasks(&["a", "b"]));
+    let out_dir = dir.0.join("out");
+    let out = screen_fast(
         &manifest,
         &out_dir,
-        &[
-            &FAST[..],
-            &["--search-strategy", "lga", "--rmsd-metric", "symmetry"],
-        ]
-        .concat(),
+        &["--search-strategy", "lga", "--rmsd-metric", "symmetry"],
     );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_success(&out);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("search_strategy = lga@1"));
     assert!(stdout.contains("rmsd_metric = symmetry"));
     let batch_manifest = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
     assert!(batch_manifest.contains("\"search_strategy\": \"lga@1\""));
     assert!(batch_manifest.contains("\"rmsd_metric\": \"symmetry\""));
-    let task_a = fs::read_to_string(out_dir.join("tasks/a/manifest.json")).unwrap();
+    let task_a = task_manifest(&out_dir, "a");
     assert!(task_a.contains("\"search_strategy\": \"lga@1\""));
     assert!(task_a.contains("\"rmsd_metric\": \"symmetry\""));
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn screen_refine_direct_applies_and_validates_flags() {
-    let dir = scratch("refine");
-    let manifest = write_manifest(&dir, &[task("a", "1stp", r#", "seed": 5"#)]);
-    let out = dir.join("out");
-    let refined = screen(
+    let dir = Scratch::new("ferrumdock-screen-refine");
+    let manifest = write_manifest(&dir.0, &[task("a", "1stp", r#", "seed": 5"#)]);
+    let out = dir.0.join("out");
+    let refined = screen_fast(
         &manifest,
         &out,
-        &[
-            &FAST[..],
-            &["--refine-direct", "rescore", "--refine-top-k", "2"],
-        ]
-        .concat(),
+        &["--refine-direct", "rescore", "--refine-top-k", "2"],
     );
-    assert!(
-        refined.status.success(),
-        "{}",
-        String::from_utf8_lossy(&refined.stderr)
-    );
-    let task_manifest = fs::read_to_string(out.join("tasks/a/manifest.json")).unwrap();
+    assert_success(&refined);
+    let task_manifest = task_manifest(&out, "a");
     assert!(task_manifest.contains("\"refine_direct\": \"rescore\""));
     assert!(task_manifest.contains("\"refine_top_k\": 2"));
     // WS17: additive geometry summary beside the per-pose records.
@@ -1804,7 +1606,7 @@ fn screen_refine_direct_applies_and_validates_flags() {
     assert!(scores.contains("direct_reported_score"), "{scores}");
     assert!(scores.lines().count() <= 3, "top-k 2 plus header: {scores}");
 
-    let plain = dir.join("plain");
+    let plain = dir.0.join("plain");
     let baseline = screen(&manifest, &plain, &FAST);
     assert!(baseline.status.success());
     let plain_scores = fs::read_to_string(plain.join("tasks/a/scores.tsv")).unwrap();
@@ -1813,13 +1615,12 @@ fn screen_refine_direct_applies_and_validates_flags() {
     assert!(plain_batch.contains("\"direct_refine_evaluations\": 0"));
     assert!(!plain_scores.contains("direct_reported_score"));
 
-    let bad = dir.join("bad");
+    let bad = dir.0.join("bad");
     let no_mode = screen(&manifest, &bad, &["--refine-top-k", "2"]);
     assert_eq!(no_mode.status.code(), Some(2));
     let bad_mode = screen(&manifest, &bad, &["--refine-direct", "everything"]);
     assert_eq!(bad_mode.status.code(), Some(2));
     assert!(!bad.exists());
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1832,19 +1633,8 @@ fn ragged_mc_rejects_incompatible_search_before_opening_manifest() {
         &["--backend", "cuda", "--cuda-mapping", "warp"],
     ];
     for flags in cases {
-        let args = [
-            &[
-                "screen",
-                "--manifest",
-                "unused",
-                "--out-dir",
-                "unused",
-                "--ragged-mc",
-            ][..],
-            flags,
-        ]
-        .concat();
-        let output = bin(&args);
+        let args = [&["--ragged-mc"][..], flags].concat();
+        let output = screen("unused", Path::new("unused"), &args);
         assert_eq!(output.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&output.stderr).contains("--ragged-mc"));
     }
@@ -1853,9 +1643,9 @@ fn ragged_mc_rejects_incompatible_search_before_opening_manifest() {
 #[test]
 #[ignore = "requires live NVIDIA GPU ordinal 0"]
 fn live_gpu_screen_ragged_mc_matches_solo_thread_bfgs() {
-    let dir = scratch("gpu-ragged-mc");
+    let dir = Scratch::new("ferrumdock-screen-gpu-ragged-mc");
     let manifest = write_manifest(
-        &dir,
+        &dir.0,
         &[
             task(
                 "short",
@@ -1863,18 +1653,9 @@ fn live_gpu_screen_ragged_mc_matches_solo_thread_bfgs() {
                 r#", "seed": 41, "mc_steps": 2, "local_evals": 32"#,
             ),
             // Different geometry and different chain/local/proposal budgets, same receptor frame.
-            task(
+            task_1stp_in_3ptb(
                 "long",
-                "1stp",
                 r#", "seed": 42, "exhaustiveness": 5, "mc_steps": 5, "local_evals": 64"#,
-            )
-            .replace(
-                &complex_file("1stp", "receptor.fdmol"),
-                &complex_file("3ptb", "receptor.fdmol"),
-            )
-            .replace(
-                &complex_file("1stp", "box.json"),
-                &complex_file("3ptb", "box.json"),
             ),
         ],
     );
@@ -1890,28 +1671,20 @@ fn live_gpu_screen_ragged_mc_matches_solo_thread_bfgs() {
         ),
     ] {
         let common = [&["--backend", "cuda", "--spacing", "0.5"][..], flags].concat();
-        let solo = dir.join(format!("solo-{label}"));
-        let batch = dir.join(format!("mixed-{label}"));
+        let solo = dir.0.join(format!("solo-{label}"));
+        let batch = dir.0.join(format!("mixed-{label}"));
         let baseline = screen(
             &manifest,
             &solo,
             &[&common[..], &["--max-inflight", "1"]].concat(),
         );
-        assert!(
-            baseline.status.success(),
-            "{}",
-            String::from_utf8_lossy(&baseline.stderr)
-        );
+        assert_success(&baseline);
         let mixed = screen(
             &manifest,
             &batch,
             &[&common[..], &["--max-inflight", "2", "--ragged-mc"]].concat(),
         );
-        assert!(
-            mixed.status.success(),
-            "{}",
-            String::from_utf8_lossy(&mixed.stderr)
-        );
+        assert_success(&mixed);
         assert_eq!(stdout_count(&mixed, "grid_cache_misses"), 1);
         assert!(stdout_count(&mixed, "packed_launches") >= 2);
         assert_eq!(stdout_count(&mixed, "packed_tasks"), 2);
@@ -1934,13 +1707,12 @@ fn live_gpu_screen_ragged_mc_matches_solo_thread_bfgs() {
             }
         }
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 #[ignore = "requires live NVIDIA GPU ordinal 0"]
 fn live_gpu_screen_resident_ragged_matches_solo_and_homogeneous_with_tail() {
-    let dir = scratch("gpu-resident-ragged-tail");
+    let dir = Scratch::new("ferrumdock-screen-gpu-resident-ragged-tail");
     let ids = ["short", "short-alias", "long"];
     let seeds = [41, 43, 42];
     let tasks = [
@@ -1954,45 +1726,25 @@ fn live_gpu_screen_resident_ragged_matches_solo_and_homogeneous_with_tail() {
             "3ptb",
             r#", "seed": 43, "mc_steps": 2, "local_evals": 32"#,
         ),
-        task(
+        task_1stp_in_3ptb(
             ids[2],
-            "1stp",
             r#", "seed": 42, "exhaustiveness": 5, "mc_steps": 5, "local_evals": 64"#,
-        )
-        .replace(
-            &complex_file("1stp", "receptor.fdmol"),
-            &complex_file("3ptb", "receptor.fdmol"),
-        )
-        .replace(
-            &complex_file("1stp", "box.json"),
-            &complex_file("3ptb", "box.json"),
         ),
     ];
-    let baseline = dir.join("solo");
+    let baseline = dir.0.join("solo");
     for (label, order, width, ragged) in [
         ("solo", [0, 1, 2], "1", false),
         ("homogeneous", [0, 1, 2], "2", false),
         ("ragged", [0, 2, 1], "2", true),
     ] {
-        let manifest = write_manifest(&dir, &order.map(|i| tasks[i].clone()));
-        let out_dir = dir.join(label);
-        let mut flags = vec![
-            "--backend",
-            "cuda",
-            "--resident-mc",
-            "--optimizer",
-            "opt00",
-            "--cuda-mapping",
-            "warp",
-            "--exhaustiveness",
-            "3",
-            "--num-modes",
-            "3",
-            "--spacing",
-            "0.5",
-            "--max-inflight",
-            width,
-        ];
+        let manifest = write_manifest(&dir.0, &order.map(|i| tasks[i].clone()));
+        let out_dir = dir.0.join(label);
+        let mut flags = [
+            &["--backend", "cuda"][..],
+            &RESIDENT_WARP,
+            &["--max-inflight", width],
+        ]
+        .concat();
         if ragged {
             flags.push("--ragged-mc");
         }
@@ -2049,7 +1801,7 @@ fn live_gpu_screen_resident_ragged_matches_solo_and_homogeneous_with_tail() {
             }
             let task_path = Path::new("tasks").join(id);
             let task_dir = out_dir.join(&task_path);
-            let manifest = fs::read_to_string(task_dir.join("manifest.json")).unwrap();
+            let manifest = task_manifest(&out_dir, id);
             let mapping = if ragged {
                 "ragged-warp-per-chain"
             } else {
@@ -2071,7 +1823,6 @@ fn live_gpu_screen_resident_ragged_matches_solo_and_homogeneous_with_tail() {
             );
         }
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 fn assert_resident_screen_task_parity(
@@ -2122,7 +1873,7 @@ fn live_gpu_screen_resident_ragged_widths_preserve_terminal_ledger() {
     // Reuse two prepared ligand layouts and small search budgets. A common
     // 257-task manifest leaves work after a full window at each mixed width.
     const TASKS: usize = 257;
-    let dir = scratch("gpu-resident-ragged-widths");
+    let dir = Scratch::new("ferrumdock-screen-gpu-resident-ragged-widths");
     let ids: Vec<_> = (0..TASKS).map(|i| format!("task-{i:03}")).collect();
     let tasks: Vec<_> = ids
         .iter()
@@ -2135,23 +1886,14 @@ fn live_gpu_screen_resident_ragged_widths_preserve_terminal_ledger() {
                     r#", "seed": 41, "mc_steps": 2, "local_evals": 32"#,
                 )
             } else {
-                task(
+                task_1stp_in_3ptb(
                     id,
-                    "1stp",
                     r#", "seed": 42, "exhaustiveness": 5, "mc_steps": 5, "local_evals": 64"#,
-                )
-                .replace(
-                    &complex_file("1stp", "receptor.fdmol"),
-                    &complex_file("3ptb", "receptor.fdmol"),
-                )
-                .replace(
-                    &complex_file("1stp", "box.json"),
-                    &complex_file("3ptb", "box.json"),
                 )
             }
         })
         .collect();
-    let solo = dir.join("solo");
+    let solo = dir.0.join("solo");
     let mut baseline_rows = Vec::new();
     for (label, width, split) in [
         ("solo", 1, false),
@@ -2165,28 +1907,15 @@ fn live_gpu_screen_resident_ragged_widths_preserve_terminal_ledger() {
             order.reverse();
         }
         let ordered_tasks: Vec<_> = order.iter().map(|&i| tasks[i].clone()).collect();
-        let manifest = write_manifest(&dir, &ordered_tasks);
-        let out_dir = dir.join(label);
+        let manifest = write_manifest(&dir.0, &ordered_tasks);
+        let out_dir = dir.0.join(label);
         let width_arg = width.to_string();
-        let mut flags = vec![
-            "--backend",
-            "cuda",
-            "--devices",
-            "0",
-            "--resident-mc",
-            "--optimizer",
-            "opt00",
-            "--cuda-mapping",
-            "warp",
-            "--exhaustiveness",
-            "3",
-            "--num-modes",
-            "3",
-            "--spacing",
-            "0.5",
-            "--max-inflight",
-            &width_arg,
-        ];
+        let mut flags = [
+            &["--backend", "cuda", "--devices", "0"][..],
+            &RESIDENT_WARP,
+            &["--max-inflight", &width_arg],
+        ]
+        .concat();
         if width > 1 {
             flags.push("--ragged-mc");
         }
@@ -2306,19 +2035,18 @@ fn live_gpu_screen_resident_ragged_widths_preserve_terminal_ledger() {
             baseline_rows = rows;
         }
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 #[ignore = "requires live NVIDIA GPU ordinal 0"]
 fn live_auto_mixed_screen_preserves_solo_identity_and_outputs() {
-    let dir = scratch("gpu-auto-mixed");
+    let dir = Scratch::new("ferrumdock-screen-gpu-auto-mixed");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
     // Small fixtures select the solo thread kernel at these per-task chain
     // counts. Only scientific input and ordinary screen capacity differ.
     let sms = fd_cuda::probe_cuda_devices().unwrap()[0].multiprocessor_count;
     let chains = if sms >= 32 { sms + 1 } else { 16384 };
-    let manifest = write_manifest(&dir, &["rigid", "one_torsion"].map(|name| format!(
+    let manifest = write_manifest(&dir.0, &["rigid", "one_torsion"].map(|name| format!(
         r#"{{"task_id":"{name}","ligand":"{}/{name}_ligand.fdmol","receptor":"{}/mini_receptor.fdmol","box":{{"center":[0,0,0],"size":[24,24,24]}}}}"#,
         fixture.display(), fixture.display()
     )));
@@ -2338,21 +2066,17 @@ fn live_auto_mixed_screen_preserves_solo_identity_and_outputs() {
     for width in ["1", "2"] {
         let result = screen(
             &manifest,
-            &dir.join(width),
+            &dir.0.join(width),
             &[&opts[..], &["--max-inflight", width]].concat(),
         );
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        assert_success(&result);
     }
     for id in ["rigid", "one_torsion"] {
         let relative = Path::new("tasks").join(id);
-        let solo = dir.join("1").join(&relative);
-        let mixed = dir.join("2").join(&relative);
-        let solo_task = fs::read_to_string(solo.join("manifest.json")).unwrap();
-        let mixed_task = fs::read_to_string(mixed.join("manifest.json")).unwrap();
+        let solo = dir.0.join("1").join(&relative);
+        let mixed = dir.0.join("2").join(&relative);
+        let solo_task = task_manifest(&dir.0.join("1"), id);
+        let mixed_task = task_manifest(&dir.0.join("2"), id);
         assert!(mixed_task.contains(r#""kernel_mapping": "ragged-thread-per-pose""#));
         assert!(solo_task.contains(r#""kernel_mapping": "thread-per-pose""#));
         for field in ["config_sha256", "total_evaluations"] {
@@ -2377,13 +2101,12 @@ fn live_auto_mixed_screen_preserves_solo_identity_and_outputs() {
             );
         }
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn device_diversity_rejects_incompatible_search_before_cuda_discovery() {
-    let dir = scratch("population-flags");
-    let manifest = write_manifest(&dir, &[task("one", "3ptb", "")]);
+    let dir = Scratch::new("ferrumdock-screen-population-flags");
+    let manifest = write_manifest(&dir.0, &[task("one", "3ptb", "")]);
     for args in [
         vec!["--device-diversity", "--search-strategy", "csa"],
         vec![
@@ -2403,20 +2126,19 @@ fn device_diversity_rejects_incompatible_search_before_cuda_discovery() {
             "symmetry",
         ],
     ] {
-        let output = screen(&manifest, &dir.join("unwritten"), &args);
+        let output = screen(&manifest, &dir.0.join("unwritten"), &args);
         assert_eq!(output.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&output.stderr).contains("--device-diversity requires"));
-        assert!(!dir.join("unwritten/batch_manifest.json").exists());
+        assert!(!dir.0.join("unwritten/batch_manifest.json").exists());
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 #[ignore = "requires one visible NVIDIA device"]
 fn live_population_diversity_matches_host_for_both_strategies() {
-    let dir = scratch("population-parity");
+    let dir = Scratch::new("ferrumdock-screen-population-parity");
     let manifest = write_manifest(
-        &dir,
+        &dir.0,
         &[
             task("seed-42", "3ptb", r#", "seed":42"#),
             task("seed-43", "3ptb", r#", "seed":43"#),
@@ -2424,33 +2146,18 @@ fn live_population_diversity_matches_host_for_both_strategies() {
     );
     for strategy in ["csa", "lga"] {
         let common = [
-            "--backend",
-            "cuda",
-            "--search-strategy",
-            strategy,
-            "--exhaustiveness",
-            "4",
-            "--mc-steps",
-            "16",
-            "--local-evals",
-            "32",
-            "--num-modes",
-            "3",
-            "--spacing",
-            "1.0",
-        ];
-        let reference = dir.join(format!("{strategy}-host"));
-        let device = dir.join(format!("{strategy}-device"));
+            &["--backend", "cuda", "--search-strategy", strategy][..],
+            &budget("4", "16", "32", "3", "1.0"),
+        ]
+        .concat();
+        let reference = dir.0.join(format!("{strategy}-host"));
+        let device = dir.0.join(format!("{strategy}-device"));
         for (out, flags) in [
             (&reference, common.to_vec()),
             (&device, [&common[..], &["--device-diversity"]].concat()),
         ] {
             let output = screen(&manifest, out, &flags);
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert_success(&output);
         }
         let actual = summary_rows(&device);
         let expected = summary_rows(&reference);
@@ -2473,12 +2180,10 @@ fn live_population_diversity_matches_host_for_both_strategies() {
                     fs::read(reference.join(&path)).unwrap()
                 );
             }
-            let run =
-                fs::read_to_string(device.join("tasks").join(id).join("manifest.json")).unwrap();
+            let run = task_manifest(&device, id);
             assert!(run.contains(r#""population_diversity": "cuda-direct-f64""#));
         }
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -2499,14 +2204,7 @@ impl PinnedScreen {
     }
 
     fn run(&self, manifest: &str, output: &Path, options: &[&str]) -> Output {
-        let args = [
-            "screen",
-            "--manifest",
-            manifest,
-            "--out-dir",
-            output.to_str().unwrap(),
-        ];
-        self.command(&[&args[..], options].concat())
+        self.command(&screen_args(manifest, output, options))
     }
 }
 
@@ -2514,13 +2212,13 @@ impl PinnedScreen {
 #[test]
 fn resumable_screen_verifies_request_and_keeps_terminal_failures_immutable() {
     let ferrumdock = PinnedScreen::new();
-    let dir = scratch("resume-request");
-    let out = dir.join("out");
+    let dir = Scratch::new("ferrumdock-screen-resume-request");
+    let out = dir.0.join("out");
     let tasks = [
         task("done", "3ptb", r#", "seed": 17"#),
         task("bad", "unknown-resume-fixture", ""),
     ];
-    let manifest = write_manifest(&dir, &tasks);
+    let manifest = write_manifest(&dir.0, &tasks);
     let args = [&FAST[..], &["--resume", "--cpu-threads", "1"]].concat();
     let first = ferrumdock.run(&manifest, &out, &args);
     assert_eq!(first.status.code(), Some(1), "{first:?}");
@@ -2552,20 +2250,19 @@ fn resumable_screen_verifies_request_and_keeps_terminal_failures_immutable() {
         artifact
     );
     assert_eq!(fs::read(out.join("journal.jsonl")).unwrap(), initial);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn verified_slurm_shards_reconcile_in_original_order_with_single_screen_results() {
     let ferrumdock = PinnedScreen::new();
-    let dir = scratch("journal-shards");
-    let single = dir.join("single");
-    let left = dir.join("left");
-    let right = dir.join("right");
-    let out = dir.join("reconciled");
+    let dir = Scratch::new("ferrumdock-screen-journal-shards");
+    let single = dir.0.join("single");
+    let left = dir.0.join("left");
+    let right = dir.0.join("right");
+    let out = dir.0.join("reconciled");
     let manifest = write_manifest(
-        &dir,
+        &dir.0,
         &[
             task("zeta", "3ptb", r#", "seed": 17"#),
             task("alpha", "3ptb", r#", "seed": 19"#),
@@ -2628,7 +2325,7 @@ fn verified_slurm_shards_reconcile_in_original_order_with_single_screen_results(
         left.display().to_string(),
         format!("{0},{0}", left.display()),
     ] {
-        let target = dir.join("incomplete");
+        let target = dir.0.join("incomplete");
         assert_eq!(merge(&invalid, &target).status.code(), Some(1));
         assert!(!target.exists());
     }
@@ -2637,10 +2334,824 @@ fn verified_slurm_shards_reconcile_in_original_order_with_single_screen_results(
     assert_eq!(nested_merge.status.code(), Some(1), "{nested_merge:?}");
     assert!(!left.join("nested").exists());
     fs::write(right.join("tasks/alpha/poses.pdbqt"), b"corrupt").unwrap();
-    let target = dir.join("corrupt");
+    let target = dir.0.join("corrupt");
     let corrupt = merge(&sources, &target);
     assert_eq!(corrupt.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&corrupt.stderr).contains("SHA-256 mismatch"));
     assert!(!target.exists());
-    fs::remove_dir_all(dir).unwrap();
+}
+
+// ---- `screen --result-schema v1`: canonical fd-result-v1 for fresh CPU screens.
+
+const CANONICAL_FAST: [&str; 12] = [
+    "--exhaustiveness",
+    "2",
+    "--mc-steps",
+    "2",
+    "--local-evals",
+    "48",
+    "--num-modes",
+    "2",
+    "--spacing",
+    "1.0",
+    "--cpu-threads",
+    "1",
+];
+
+fn canonical_counts(batches: &[RecordBatch], column: &str) -> Vec<Option<u64>> {
+    batches
+        .iter()
+        .flat_map(|batch| canonical::column::<UInt64Array>(batch, column).iter())
+        .collect()
+}
+
+fn canonical_coordinates(batches: &[RecordBatch]) -> Vec<Vec<f64>> {
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let list = canonical::column::<ListArray>(batch, "coordinates_xyz");
+            (0..list.len()).map(move |i| list.value(i))
+        })
+        .map(|values| {
+            let values = values.as_any().downcast_ref::<Float64Array>().unwrap();
+            values.values().to_vec()
+        })
+        .collect()
+}
+
+/// `CANONICAL_FAST` minus any default the caller overrides in `extra`.
+fn canonical_fast(extra: &[&str]) -> Vec<&'static str> {
+    let mut fast = CANONICAL_FAST.to_vec();
+    if extra.contains(&"--num-modes") {
+        let at = fast.iter().position(|a| *a == "--num-modes").unwrap();
+        fast.drain(at..at + 2);
+    }
+    fast
+}
+
+fn canonical_screen(manifest: &str, dir: &Path, name: &str, extra: &[&str]) -> (Output, PathBuf) {
+    let dataset = dir.join(name);
+    let out_dir = dir.join(format!("{name}-out"));
+    let mut args: Vec<&str> = vec![
+        "--parquet-dir",
+        dataset.to_str().unwrap(),
+        "--result-schema",
+        "v1",
+        "--seed",
+        "3",
+    ];
+    args.extend(canonical_fast(extra));
+    // The strict hard-reference finalizer is the only qualified v1 path.
+    if !extra.contains(&"--refine-direct") {
+        args.extend(["--refine-direct", "rescore"]);
+    }
+    args.extend_from_slice(extra);
+    (screen(manifest, &out_dir, &args), dataset)
+}
+
+#[test]
+fn canonical_screen_publishes_one_terminal_row_per_task_in_manifest_order() {
+    let dir = Scratch::new("ferrumdock-screen-canonical-mixed");
+    let manifest = mixed_manifest(&dir.0);
+    let (first, a) = canonical_screen(&manifest, &dir.0, "a", &[]);
+    assert_eq!(first.status.code(), Some(1));
+    let (second, b) = canonical_screen(&manifest, &dir.0, "b", &[]);
+    assert_eq!(second.status.code(), Some(1));
+    // Exit 1 reports the failed tasks; the dataset itself is complete.
+    assert!(String::from_utf8_lossy(&first.stderr).contains("2 of 4 tasks did not complete"));
+    assert_eq!(validated_poses(&a), 4);
+    assert!(fs::read_to_string(a.join("manifest.json"))
+        .unwrap()
+        .contains("\"schema\":\"fd-result-v1\""));
+
+    let tables = |dataset: &Path| {
+        ["tasks", "molecules", "conformers", "poses"]
+            .map(|table| canonical::batches(dataset, table))
+    };
+    let [tasks, molecules, conformers, poses] = tables(&a);
+    let ids = canonical_ids(&tasks, "task_id");
+    assert_eq!(ids, ["good-1", "tiny", "missing", "good-2"]);
+    assert_eq!(
+        canonical_ids(&tasks, "status"),
+        ["completed", "no_valid_pose", "rejected", "completed"]
+    );
+    assert_eq!(
+        canonical_counts(&tasks, "logical_ordinal"),
+        [Some(0), Some(1), Some(2), Some(3)]
+    );
+    assert_eq!(
+        canonical_counts(&tasks, "retained_count"),
+        [Some(2), Some(0), Some(0), Some(2)]
+    );
+    // Known effort stays known; a preparation rejection never ran anything.
+    let work = canonical_counts(&tasks, "work_evaluations");
+    assert!(work[0].unwrap() > 0 && work[1].unwrap() > 0);
+    assert_eq!(work[2], Some(0));
+    // No observed execution is invented for the unresolved input.
+    let execution = canonical::strings(&tasks, "execution_identity_id");
+    assert!(execution[0].is_some() && execution[1].is_some() && execution[3].is_some());
+    assert!(execution[2].is_none());
+    let codes = canonical::strings(&tasks, "error_code");
+    assert_eq!(codes[2].as_deref(), Some("preparation_failed"));
+    assert!(codes[0].is_none() && codes[3].is_none());
+    let operations = canonical_ids(&tasks, "operation");
+    assert!(operations.iter().all(|o| o == "screen"));
+
+    // Duplicate inputs publish one molecule and one conformer per prepared
+    // receptor and ligand, shared by both completed tasks.
+    assert_eq!(canonical_ids(&molecules, "molecule_id").len(), 2);
+    assert_eq!(canonical_ids(&conformers, "conformer_id").len(), 2);
+    assert_eq!(canonical_ids(&molecules, "role"), ["receptor", "ligand"]);
+    // Ranks are per task and the seed enters the request identity.
+    assert_eq!(
+        canonical_counts(&poses, "rank"),
+        [Some(1), Some(2), Some(1), Some(2)]
+    );
+    let task_of_pose = canonical_ids(&poses, "task_id");
+    assert_eq!(task_of_pose, ["good-1", "good-1", "good-2", "good-2"]);
+    let digests = canonical_ids(&tasks, "request_digest");
+    assert_eq!(
+        digests
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        4
+    );
+
+    // Exact post-finalization coordinates: the rank-1 pose equals the legacy
+    // pose file of the same task to its printed precision.
+    let coordinates = canonical_coordinates(&poses);
+    let legacy = fs::read_to_string(dir.0.join("a-out/tasks/good-1/poses.pdbqt")).unwrap();
+    let model: Vec<_> = legacy
+        .split("ENDMDL")
+        .next()
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("ATOM") || l.starts_with("HETATM"))
+        .map(|l| {
+            let at =
+                |from: usize| format!("{:.3}", l[from..from + 8].trim().parse::<f64>().unwrap());
+            [at(30), at(38), at(46)]
+        })
+        .collect();
+    let mut canonical: Vec<_> = coordinates[0]
+        .chunks(3)
+        .map(|c| {
+            [
+                format!("{:.3}", c[0]),
+                format!("{:.3}", c[1]),
+                format!("{:.3}", c[2]),
+            ]
+        })
+        .collect();
+    let mut model = model;
+    canonical.sort();
+    model.sort();
+    assert_eq!(canonical, model);
+
+    // The same manifest and options publish the same logical content.
+    let [b_tasks, b_molecules, b_conformers, b_poses] = tables(&b);
+    for (table, ours, theirs, column) in [
+        ("tasks", &tasks, &b_tasks, "task_id"),
+        ("tasks", &tasks, &b_tasks, "request_digest"),
+        ("tasks", &tasks, &b_tasks, "execution_identity_id"),
+        ("molecules", &molecules, &b_molecules, "molecule_id"),
+        ("conformers", &conformers, &b_conformers, "conformer_id"),
+    ] {
+        assert_eq!(
+            canonical::strings(ours, column),
+            canonical::strings(theirs, column),
+            "{table}.{column}"
+        );
+    }
+    assert_eq!(coordinates, canonical_coordinates(&b_poses));
+}
+
+#[test]
+fn canonical_screen_unresolved_request_digest_is_a_separate_deterministic_domain() {
+    let dir = Scratch::new("ferrumdock-screen-canonical-unresolved");
+    let manifest = write_manifest(
+        &dir.0,
+        &[
+            entry_3ptb("gone-a", "absent-a.fdmol"),
+            entry_3ptb("gone-b", "absent-b.fdmol"),
+            task("ok", "3ptb", ""),
+        ],
+    );
+    let (run, a) = canonical_screen(&manifest, &dir.0, "a", &[]);
+    assert_eq!(run.status.code(), Some(1));
+    let (_, b) = canonical_screen(&manifest, &dir.0, "b", &[]);
+    let digests =
+        |dataset: &Path| canonical_ids(&canonical::batches(dataset, "tasks"), "request_digest");
+    let first = digests(&a);
+    assert_eq!(first, digests(&b));
+    // Distinct labels never collide, and neither equals a resolved request.
+    assert_eq!(
+        first
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
+    );
+    assert!(first.iter().all(|d| d.starts_with("sha256:")));
+    // The failed ligand-less tasks cite no molecule and no path.
+    let dataset_text: Vec<u8> = fs::read(a.join("chunks/000000/tasks.parquet")).unwrap();
+    assert!(!String::from_utf8_lossy(&dataset_text).contains("absent-a"));
+    assert_eq!(validated_poses(&a), 2);
+}
+
+#[test]
+fn canonical_screen_all_failed_batch_still_publishes_terminal_rows() {
+    let dir = Scratch::new("ferrumdock-screen-canonical-all-failed");
+    let manifest = write_manifest(&dir.0, &[entry_3ptb("only", "absent.fdmol")]);
+    let (run, dataset) = canonical_screen(&manifest, &dir.0, "ds", &[]);
+    assert_eq!(run.status.code(), Some(1));
+    assert_eq!(validated_poses(&dataset), 0);
+    let status = canonical_ids(&canonical::batches(&dataset, "tasks"), "status");
+    assert_eq!(status, ["rejected"]);
+    assert!(canonical_ids(&canonical::batches(&dataset, "molecules"), "molecule_id").is_empty());
+}
+
+#[test]
+fn screen_preview_stays_the_default_and_explicit_preview_matches() {
+    let dir = Scratch::new("ferrumdock-screen-canonical-preview");
+    let manifest = write_manifest(&dir.0, &[task("p", "3ptb", "")]);
+    for (name, schema) in [("default", None), ("explicit", Some("preview"))] {
+        let dataset = dir.0.join(name);
+        let out_dir = dir.0.join(format!("{name}-out"));
+        let mut extra = vec!["--parquet-dir", dataset.to_str().unwrap(), "--seed", "3"];
+        if let Some(schema) = schema {
+            extra.extend(["--result-schema", schema]);
+        }
+        extra.extend(CANONICAL_FAST);
+        let run = screen(&manifest, &out_dir, &extra);
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let text = fs::read_to_string(dataset.join("manifest.json")).unwrap();
+        assert!(text.contains("fd-screen-parquet-preview-1"), "{text}");
+    }
+}
+
+#[test]
+fn canonical_screen_rejects_unsupported_requests_before_any_work() {
+    let dir = Scratch::new("ferrumdock-screen-canonical-reject");
+    let manifest = write_manifest(&dir.0, &[task("r", "3ptb", "")]);
+    let v1 = |extra: &[&'static str]| {
+        [&["--parquet-dir", "P", "--result-schema", "v1"][..], extra].concat()
+    };
+    let rescore =
+        |extra: &[&'static str]| v1(&[&["--refine-direct", "rescore"][..], extra].concat());
+    let cases: [(&str, Vec<&str>); 10] = [
+        ("needs-parquet", vec!["--result-schema", "v1"]),
+        (
+            "unknown-schema",
+            vec!["--parquet-dir", "P", "--result-schema", "v2"],
+        ),
+        // Without the strict finalizer neither default nor none is qualified.
+        ("default-none", v1(&[])),
+        ("explicit-none", v1(&["--refine-direct", "none"])),
+        ("minimize", v1(&["--refine-direct", "minimize"])),
+        ("top-k", rescore(&["--refine-top-k", "1"])),
+        ("gpu", rescore(&["--backend", "cuda"])),
+        ("preview-resume", vec!["--parquet-dir", "P", "--resume"]),
+        (
+            "shards",
+            rescore(&["--shard-index", "0", "--shard-count", "2"]),
+        ),
+        ("non-mc", rescore(&["--search-strategy", "lga"])),
+    ];
+    for (label, flags) in cases {
+        let dataset = dir.0.join(format!("{label}-ds"));
+        let out_dir = dir.0.join(format!("{label}-out"));
+        let flags: Vec<String> = flags
+            .iter()
+            .map(|f| {
+                if *f == "P" {
+                    dataset.to_str().unwrap().to_owned()
+                } else {
+                    (*f).to_owned()
+                }
+            })
+            .collect();
+        let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+        let run = screen(&manifest, &out_dir, &flags);
+        assert_eq!(
+            run.status.code(),
+            Some(2),
+            "{label}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(!dataset.exists() && !out_dir.exists(), "{label} did work");
+    }
+}
+
+#[test]
+fn canonical_screen_enforces_the_task_and_pose_caps_before_work() {
+    let dir = Scratch::new("ferrumdock-screen-canonical-caps");
+    let many: Vec<String> = (0..1025)
+        .map(|i| task(&format!("t{i}"), "3ptb", ""))
+        .collect();
+    let manifest = write_manifest(&dir.0, &many);
+    let (run, dataset) = canonical_screen(&manifest, &dir.0, "tasks", &[]);
+    assert_eq!(
+        run.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(!dataset.exists() && !dir.0.join("tasks-out").exists());
+
+    let one = write_manifest(&dir.0, &[task("one", "3ptb", "")]);
+    let (run, dataset) = canonical_screen(&one, &dir.0, "poses", &["--num-modes", "20000"]);
+    assert_eq!(
+        run.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run.stderr).contains("capacity exceeded"));
+    assert!(!dataset.exists() && !dir.0.join("poses-out").exists());
+}
+
+fn write_checksum_free_screen_ligand(dir: &Path, dx: f64, target_total_bytes: usize) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    let raw_manifest = fs::read_to_string(complex_file("3ptb", "ligand.fdmol")).unwrap();
+    let mut manifest = String::with_capacity(raw_manifest.len());
+    for line in raw_manifest.lines() {
+        if !line.starts_with("input_sha256 ") {
+            manifest.push_str(line);
+            manifest.push('\n');
+        }
+    }
+    assert!(!manifest.contains("input_sha256"));
+    let fdmol = dir.join("ligand.fdmol");
+    fs::write(&fdmol, &manifest).unwrap();
+
+    let raw_pdbqt = fs::read_to_string(complex_file("3ptb", "ligand.pdbqt")).unwrap();
+    let mut pdbqt = String::with_capacity(
+        target_total_bytes
+            .saturating_sub(manifest.len())
+            .max(raw_pdbqt.len())
+            + 64,
+    );
+    for line in raw_pdbqt.lines() {
+        if line.starts_with("ATOM  ") || line.starts_with("HETATM") {
+            let x: f64 = line[30..38].trim().parse().unwrap();
+            pdbqt.push_str(&line[..30]);
+            pdbqt.push_str(&format!("{:8.3}", x + dx));
+            pdbqt.push_str(&line[38..]);
+        } else {
+            pdbqt.push_str(line);
+        }
+        pdbqt.push('\n');
+    }
+    let base_total = manifest.len() + pdbqt.len();
+    if base_total < target_total_bytes {
+        let mut remaining = target_total_bytes - base_total;
+        let blank_line = format!("{}\n", " ".repeat(2047));
+        while remaining >= blank_line.len() {
+            pdbqt.push_str(&blank_line);
+            remaining -= blank_line.len();
+        }
+        if remaining > 0 {
+            pdbqt.push_str(&" ".repeat(remaining - 1));
+            pdbqt.push('\n');
+        }
+    }
+    fs::write(dir.join("ligand.pdbqt"), &pdbqt).unwrap();
+    fdmol
+}
+
+#[test]
+fn canonical_screen_retains_distinct_checksum_free_conformers_and_enforces_input_byte_cap() {
+    let dir = Scratch::new("ferrumdock-screen-canonical-checksum-free");
+    let lig_a = write_checksum_free_screen_ligand(&dir.0.join("lig-a"), 0.0, 0);
+    let lig_b = write_checksum_free_screen_ligand(&dir.0.join("lig-b"), 0.75, 0);
+    assert_eq!(fs::read(&lig_a).unwrap(), fs::read(&lig_b).unwrap());
+
+    let entry = |id: &str, lig: &Path| {
+        box_file_entry(
+            id,
+            &complex_file("3ptb", "receptor.fdmol"),
+            &lig.display().to_string(),
+            &complex_file("3ptb", "box.json"),
+        )
+    };
+    let manifest = write_manifest(&dir.0, &[entry("cf-a", &lig_a), entry("cf-b", &lig_b)]);
+    let (run, dataset) = canonical_screen(&manifest, &dir.0, "pair", &[]);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(validated_poses(&dataset), 4);
+    let table = |name| canonical::batches(&dataset, name);
+    assert_eq!(
+        canonical_ids(&table("molecules"), "role"),
+        ["receptor", "ligand"]
+    );
+    let conformers = table("conformers");
+    let conformer_ids = canonical_ids(&conformers, "conformer_id");
+    assert_eq!(conformer_ids.len(), 3);
+    let conformer_coords = canonical_coordinates(&conformers);
+    assert_ne!(conformer_coords[1], conformer_coords[2]);
+    for (a_xyz, b_xyz) in conformer_coords[1]
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(conformer_coords[2].as_chunks::<3>().0)
+    {
+        assert!((b_xyz[0] - a_xyz[0] - 0.75).abs() < 1e-6);
+        assert!((b_xyz[1] - a_xyz[1]).abs() < 1e-6);
+        assert!((b_xyz[2] - a_xyz[2]).abs() < 1e-6);
+    }
+    let pose_conformers = canonical_ids(&table("poses"), "ligand_conformer_id");
+    assert_eq!(
+        pose_conformers,
+        [
+            conformer_ids[1].clone(),
+            conformer_ids[1].clone(),
+            conformer_ids[2].clone(),
+            conformer_ids[2].clone(),
+        ]
+    );
+    let request_digests = canonical_ids(&table("tasks"), "request_digest");
+    assert_eq!(request_digests.len(), 2);
+    assert_ne!(
+        request_digests[0], request_digests[1],
+        "distinct checksum-free starting conformers must produce distinct request digests"
+    );
+
+    // Explicit over-limit (> 16 MiB) input byte count across a checksum-free
+    // same-manifest pair: each task alone is 9 MiB (< 16 MiB), combined > 16 MiB.
+    let big_a = write_checksum_free_screen_ligand(&dir.0.join("big-a"), 0.0, 9 * 1024 * 1024);
+    let big_b = write_checksum_free_screen_ligand(&dir.0.join("big-b"), 0.75, 9 * 1024 * 1024);
+    assert_eq!(fs::read(&big_a).unwrap(), fs::read(&big_b).unwrap());
+    let over_manifest = write_manifest(&dir.0, &[entry("big-1", &big_a), entry("big-2", &big_b)]);
+    let (over_run, over_ds) = canonical_screen(&over_manifest, &dir.0, "over-bytes", &[]);
+    assert_eq!(
+        over_run.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&over_run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&over_run.stderr).contains("capacity exceeded"));
+    assert!(!over_ds.exists() && !dir.0.join("over-bytes-out").exists());
+}
+
+#[test]
+fn canonical_screen_failed_task_request_binds_box_values_never_paths() {
+    let dir = Scratch::new("ferrumdock-screen-canonical-box");
+    let explicit = |id: &str, size: f64| {
+        entry(
+            id,
+            &complex_file("3ptb", "absent-receptor.fdmol"),
+            &complex_file("3ptb", "ligand.fdmol"),
+            &format!(r#""box": {{"center": [0, 0, 0], "size": [{size}, 10, 10]}}"#),
+        )
+    };
+    let boxed = |id: &str, folder: &str, size: f64| {
+        let path = dir.0.join(folder);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(
+            path.join("box.json"),
+            format!(r#"{{"center": [0, 0, 0], "size": [{size}, 10, 10]}}"#),
+        )
+        .unwrap();
+        box_file_entry(
+            id,
+            &complex_file("3ptb", "absent-receptor.fdmol"),
+            &complex_file("3ptb", "ligand.fdmol"),
+            &path.join("box.json").display().to_string(),
+        )
+    };
+    // Same task label so only the box can tell the requests apart.
+    let digests = |name: &str, entry: String| {
+        let manifest = write_manifest(&dir.0, &[entry]);
+        let (run, dataset) = canonical_screen(&manifest, &dir.0, name, &[]);
+        assert_eq!(run.status.code(), Some(1));
+        let tasks = canonical::batches(&dataset, "tasks");
+        let digest = canonical_ids(&tasks, "request_digest")[0].clone();
+        let raw = fs::read(dataset.join("chunks/000000/tasks.parquet")).unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        assert!(!text.contains("absent-receptor") && !text.contains(dir.0.to_str().unwrap()));
+        let messages = canonical::strings(&tasks, "error_message");
+        assert_eq!(
+            messages[0].as_deref(),
+            Some("an input could not be prepared")
+        );
+        digest
+    };
+    let a = digests("e20", explicit("same", 20.0));
+    assert_eq!(a, digests("e20-again", explicit("same", 20.0)));
+    assert_ne!(a, digests("e24", explicit("same", 24.0)));
+    // A box file binds its values: relocating it keeps the digest, editing
+    // it changes the digest.
+    let j = digests("j20", boxed("same", "one", 20.0));
+    assert_eq!(j, digests("j20-moved", boxed("same", "two", 20.0)));
+    assert_ne!(j, digests("j24", boxed("same", "three", 24.0)));
+}
+
+// ---- `screen --resume --result-schema v1`: canonical results through the journal.
+
+/// Cells of every canonical row without the columns derived from the run id.
+fn canonical_projection(dataset: &Path) -> Vec<String> {
+    let mut rows = Vec::new();
+    for table in ["molecules", "conformers", "tasks", "poses"] {
+        for batch in canonical::batches(dataset, table) {
+            for row in 0..batch.num_rows() {
+                let cells: Vec<_> = batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .zip(batch.columns())
+                    .filter(|(field, _)| {
+                        !matches!(
+                            field.name().as_str(),
+                            "run_id" | "pose_id" | "parent_pose_id" | "evaluations"
+                        )
+                    })
+                    .map(|(field, column)| format!("{}={:?}", field.name(), column.slice(row, 1)))
+                    .collect();
+                rows.push(format!("{table}:{}", cells.join("|")));
+            }
+        }
+    }
+    rows
+}
+
+#[cfg(target_os = "linux")]
+fn resume_args<'a>(dataset: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
+        "--parquet-dir",
+        dataset,
+        "--result-schema",
+        "v1",
+        "--refine-direct",
+        "rescore",
+        "--resume",
+    ];
+    if !extra.contains(&"--seed") {
+        args.extend(["--seed", "3"]);
+    }
+    args.extend(canonical_fast(extra));
+    args.extend_from_slice(extra);
+    args
+}
+
+#[cfg(target_os = "linux")]
+fn tree(root: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                out.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn canonical_resume_screen_matches_the_fresh_dataset_and_seals_each_task_once() {
+    let ferrumdock = PinnedScreen::new();
+    let dir = Scratch::new("ferrumdock-screen-canonical-resume");
+    let manifest = mixed_manifest(&dir.0);
+    let (fresh, fresh_dataset) = canonical_screen(&manifest, &dir.0, "fresh", &[]);
+    assert_eq!(fresh.status.code(), Some(1));
+
+    let dataset = dir.0.join("resumed");
+    let out = dir.0.join("resumed-out");
+    let args = resume_args(dataset.to_str().unwrap(), &[]);
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("2 of 4 tasks did not complete"));
+    assert_eq!(validated_poses(&dataset), 4);
+    // Terminal rows, work and final coordinates equal the fresh route's.
+    assert_eq!(
+        canonical_projection(&dataset),
+        canonical_projection(&fresh_dataset)
+    );
+    let tasks = canonical::batches(&dataset, "tasks");
+    assert_eq!(
+        canonical_ids(&tasks, "task_id"),
+        ["good-1", "tiny", "missing", "good-2"]
+    );
+    assert_eq!(
+        canonical_ids(&tasks, "status"),
+        ["completed", "no_valid_pose", "rejected", "completed"]
+    );
+    let work = canonical_counts(&tasks, "work_evaluations");
+    assert!(work[0].is_some_and(|spent| spent > 0), "{work:?}");
+
+    // The journal binds the canonical schema and seals exactly one single-task
+    // dataset next to the legacy files of every terminal, failures included.
+    let journal = fs::read_to_string(out.join("journal.jsonl")).unwrap();
+    assert!(journal
+        .lines()
+        .next()
+        .unwrap()
+        .contains(r#""result_schema":"fd-result-v1""#));
+    assert_eq!(journal.matches(r#""kind":"committed""#).count(), 4);
+    assert!(journal.contains(r#""dataset_sha256":"#));
+    let sealed = [
+        "canonical/chunks/000000/conformers.parquet",
+        "canonical/chunks/000000/molecules.parquet",
+        "canonical/chunks/000000/poses.parquet",
+        "canonical/chunks/000000/tasks.parquet",
+        "canonical/manifest.json",
+    ];
+    assert_eq!(tree(&out.join("tasks/missing")), sealed);
+    let mut completed = vec!["manifest.json", "poses.pdbqt", "poses.sdf", "scores.tsv"];
+    completed.extend(sealed);
+    completed.sort();
+    assert_eq!(tree(&out.join("tasks/good-1")), completed);
+    let pose_ids = || canonical_ids(&canonical::batches(&dataset, "poses"), "pose_id");
+    let first_pose_ids = pose_ids();
+
+    // A finished journal verifies and neither rewrites nor republishes anything.
+    let before = (
+        fs::read(out.join("journal.jsonl")).unwrap(),
+        fs::read(dataset.join("manifest.json")).unwrap(),
+    );
+    let again = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(again.status.code(), Some(1), "{again:?}");
+    assert!(String::from_utf8_lossy(&again.stdout).contains("Verified finalized"));
+    assert_eq!(fs::read(out.join("journal.jsonl")).unwrap(), before.0);
+    assert_eq!(fs::read(dataset.join("manifest.json")).unwrap(), before.1);
+    assert_eq!(pose_ids(), first_pose_ids);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn canonical_resume_adopts_only_the_exactly_committed_dataset() {
+    let ferrumdock = PinnedScreen::new();
+    let dir = Scratch::new("ferrumdock-screen-canonical-adopt");
+    let manifest = mixed_manifest(&dir.0);
+    let dataset = dir.0.join("ds");
+    let out = dir.0.join("out");
+    let args = resume_args(dataset.to_str().unwrap(), &[]);
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    let committed = fs::read(dataset.join("manifest.json")).unwrap();
+    let batch = |name: &str| out.join(name);
+    // Return the published batch files to the journal's staging directory,
+    // the state of a finalized journal whose publication was interrupted.
+    let drop_batch = || {
+        let private = out.join(".screen-journal");
+        let stage = fs::read_dir(&private)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("batch-")
+            })
+            .unwrap();
+        for name in ["batch_summary.tsv", "batch_manifest.json"] {
+            if out.join(name).exists() {
+                fs::rename(out.join(name), stage.join(name)).unwrap();
+            }
+        }
+    };
+    let summary = fs::read(batch("batch_summary.tsv")).unwrap();
+
+    // Interrupted after the dataset, before the batch completion marker.
+    drop_batch();
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert_eq!(fs::read(batch("batch_summary.tsv")).unwrap(), summary);
+    assert_eq!(fs::read(dataset.join("manifest.json")).unwrap(), committed);
+
+    // Dataset and marker both missing: rebuilt only from the sealed tasks and
+    // accepted only because its digest equals the durable commitment.
+    drop_batch();
+    fs::rename(&dataset, dir.0.join("moved-away")).unwrap();
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert_eq!(fs::read(dataset.join("manifest.json")).unwrap(), committed);
+    assert_eq!(validated_poses(&dataset), 4);
+    assert!(batch("batch_manifest.json").exists());
+
+    // A different dataset at the destination is never adopted or replaced.
+    drop_batch();
+    fs::create_dir(dir.0.join("foreign-in")).unwrap();
+    let foreign_manifest = write_manifest(&dir.0.join("foreign-in"), &[task("only", "3ptb", "")]);
+    let (foreign, foreign_dataset) = canonical_screen(&foreign_manifest, &dir.0, "foreign", &[]);
+    assert_eq!(foreign.status.code(), Some(0), "{foreign:?}");
+    let foreign_bytes = fs::read(foreign_dataset.join("manifest.json")).unwrap();
+    fs::rename(&dataset, dir.0.join("original")).unwrap();
+    fs::rename(&foreign_dataset, &dataset).unwrap();
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("durable commitment"),
+        "{run:?}"
+    );
+    assert_eq!(
+        fs::read(dataset.join("manifest.json")).unwrap(),
+        foreign_bytes
+    );
+    assert!(!batch("batch_manifest.json").exists());
+    fs::remove_dir_all(&dataset).unwrap();
+    fs::rename(dir.0.join("original"), &dataset).unwrap();
+
+    // A sealed artifact changed after the commit is refused, not reparsed.
+    let pose_file = out.join("tasks/good-1/canonical/chunks/000000/poses.parquet");
+    let genuine = fs::read(&pose_file).unwrap();
+    let mut tampered = genuine.clone();
+    tampered[genuine.len() / 2] ^= 1;
+    fs::write(&pose_file, tampered).unwrap();
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("SHA-256 mismatch"));
+    fs::write(&pose_file, genuine).unwrap();
+
+    // So is a directory swapped for a link.
+    let sealed_dir = out.join("tasks/good-1/canonical");
+    fs::rename(&sealed_dir, dir.0.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("elsewhere"), &sealed_dir).unwrap();
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("real directory"));
+    assert!(!batch("batch_manifest.json").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn canonical_resume_never_adopts_an_uncommitted_dataset_and_rejects_incompatible_requests() {
+    let ferrumdock = PinnedScreen::new();
+    let dir = Scratch::new("ferrumdock-screen-canonical-compat");
+    let manifest = write_manifest(&dir.0, &[task("one", "3ptb", "")]);
+
+    // No journal and an existing destination: refused before any output.
+    let occupied = dir.0.join("occupied");
+    fs::create_dir(&occupied).unwrap();
+    let out = dir.0.join("out");
+    let args = resume_args(occupied.to_str().unwrap(), &[]);
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(2), "{run:?}");
+    assert!(!out.exists());
+    assert_eq!(fs::read_dir(&occupied).unwrap().count(), 0);
+    fs::remove_dir(&occupied).unwrap();
+
+    let dataset = dir.0.join("ds");
+    let args = resume_args(dataset.to_str().unwrap(), &[]);
+    let run = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let journal = fs::read(out.join("journal.jsonl")).unwrap();
+    // Changed policy or a legacy request cannot resume a canonical journal.
+    for extra in [vec!["--num-modes", "1"], vec!["--seed", "4"]] {
+        let changed = resume_args(dataset.to_str().unwrap(), &extra);
+        let run = ferrumdock.run(&manifest, &out, &changed);
+        assert_eq!(run.status.code(), Some(1), "{run:?}");
+        assert!(String::from_utf8_lossy(&run.stderr).contains("digest mismatch"));
+    }
+    let mut legacy = vec!["--resume", "--seed", "3"];
+    legacy.extend(CANONICAL_FAST);
+    let run = ferrumdock.run(&manifest, &out, &legacy);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("digest mismatch"));
+    let preview = ferrumdock.run(
+        &manifest,
+        &out,
+        &["--resume", "--parquet-dir", dataset.to_str().unwrap()],
+    );
+    assert_eq!(preview.status.code(), Some(2), "{preview:?}");
+    // And a legacy flat journal rejects a canonical request.
+    let legacy_out = dir.0.join("legacy-out");
+    let mut flat = vec!["--resume", "--seed", "3"];
+    flat.extend(CANONICAL_FAST);
+    let run = ferrumdock.run(&manifest, &legacy_out, &flat);
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let header = fs::read_to_string(legacy_out.join("journal.jsonl")).unwrap();
+    assert!(!header.lines().next().unwrap().contains("result_schema"));
+    let other = dir.0.join("other-ds");
+    let canonical = resume_args(other.to_str().unwrap(), &[]);
+    let run = ferrumdock.run(&manifest, &legacy_out, &canonical);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("digest mismatch"));
+    assert!(!other.exists());
+    assert_eq!(fs::read(out.join("journal.jsonl")).unwrap(), journal);
 }

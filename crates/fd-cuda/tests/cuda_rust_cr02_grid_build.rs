@@ -280,7 +280,7 @@ fn live_cuda_checked_grid_rejects_overflow_and_recovers() {
         let receptor = XsSiteTemplate::from_type_id_with_profile(0, 0, cpu).unwrap();
         let receptors = positions
             .map(|[x, y, z]| receptor.site_at(Vec3::new(f64::from(x), f64::from(y), f64::from(z))));
-        for (type_id, values) in values.chunks_exact(8).enumerate() {
+        for (type_id, values) in values.as_chunks::<8>().0.iter().enumerate() {
             let probe = XsSiteTemplate::from_type_id_with_profile(0, type_id as u8, cpu).unwrap();
             for (node, &actual) in values.iter().enumerate() {
                 let xyz = Vec3::new(

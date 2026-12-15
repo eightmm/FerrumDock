@@ -237,6 +237,6 @@ existing modes preserved for explicit supported use.
    complete. Reuse #31 for broader confirmation and release.
 
 Dependencies: #45 retirement policy (can implement reference work in
-parallel); N01/02 unblock AD4 and Ferrum device profiles; N03/04 use the
+parallel); N01/02 unblock AD4 device profiles; N03/04 use the
 same interfaces. Serialize edits to main.rs/dock.rs/device ABI with other
 workstreams. Implement and measure incremental code PRs; the O23 host wrappers reuse the bundled kernels.

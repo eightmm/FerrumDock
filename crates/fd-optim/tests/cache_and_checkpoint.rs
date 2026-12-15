@@ -2,37 +2,21 @@
 
 use fd_core::{Pose, UnitQuaternion, Vec3};
 use fd_optim::cache::{
-    sha256, CacheEntry, CacheKeyBuilder, CacheLevel, CacheLookup, CacheOutcome, CacheStore,
-    CorruptReason, Digest256, DiskCache, EvictionPolicy, GridPayloadError, GridPayloadV1,
-    CACHE_SCHEMA_VERSION,
+    sha256, sha256_reader, CacheEntry, CacheKeyBuilder, CacheLevel, CacheLookup, CacheOutcome,
+    CacheStore, CorruptReason, Digest256, DiskCache, EvictionPolicy, GridPayloadError,
+    GridPayloadV1, CACHE_SCHEMA_VERSION,
 };
 use fd_optim::checkpoint::{
     read_checkpoint, write_checkpoint, ChainState, CheckpointError, SearchCheckpoint,
 };
 use fd_optim::mc_search::{CandidatePose, LocalTermination, PoseEnergy, SearchAccounting};
+use std::io::{self, Read};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
-static DIR_N: AtomicU32 = AtomicU32::new(0);
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new() -> Self {
-        let n = DIR_N.fetch_add(1, Ordering::Relaxed);
-        let p =
-            std::env::temp_dir().join(format!("fd-optim-cache-test-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 fn hex(d: Digest256) -> String {
     d.to_string()
@@ -74,6 +58,75 @@ fn sha256_known_vectors() {
     );
 }
 
+/// Serves `data` at most 5 bytes per read, each preceded by one `Interrupted`,
+/// then reports EOF or the `end` error.
+struct Choppy<'a> {
+    data: &'a [u8],
+    interrupts: usize,
+    reads: usize,
+    end: Option<io::ErrorKind>,
+}
+
+impl Read for Choppy<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.interrupts == self.reads {
+            self.interrupts += 1;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.reads += 1;
+        match (self.data.is_empty(), self.end) {
+            (true, Some(kind)) => Err(kind.into()),
+            _ => {
+                let n = self.data.len().min(buf.len()).min(5);
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                Ok(n)
+            }
+        }
+    }
+}
+
+#[test]
+fn sha256_reader_retries_short_reads_and_propagates_errors() {
+    let hex_of = |r: io::Result<Digest256>| hex(r.unwrap());
+    // `printf '' | sha256sum` and `head -c N /dev/zero | tr '\0' a | sha256sum`.
+    assert_eq!(
+        hex_of(sha256_reader(io::empty())),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        hex_of(sha256_reader(io::repeat(b'a').take(65_536))),
+        "bf718b6f653bebc184e1479f1935b8da974d701b893afcf49e701f3e2f9f9c5a"
+    );
+    assert_eq!(
+        hex_of(sha256_reader(io::repeat(b'a').take(65_537))),
+        "008ffc88d3c96a9f307524eb361e47c5222a887fc45fa0c1fb8d429c5c23b430"
+    );
+    // FIPS 180-2 two-block vector, delivered in 5-byte reads with retries.
+    let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    let mut choppy = Choppy {
+        data: msg,
+        interrupts: 0,
+        reads: 0,
+        end: None,
+    };
+    assert_eq!(
+        hex_of(sha256_reader(&mut choppy)),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    assert!(choppy.data.is_empty() && choppy.reads > msg.len() / 5);
+    assert_eq!(choppy.interrupts, choppy.reads);
+    let mut failing = Choppy {
+        data: msg,
+        interrupts: 0,
+        reads: 0,
+        end: Some(io::ErrorKind::InvalidData),
+    };
+    let error = sha256_reader(&mut failing).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(failing.data.is_empty() && failing.interrupts > 1);
+}
+
 fn digest_hex_roundtrip_and_rejection() {
     let d = sha256(b"x");
     assert_eq!(Digest256::from_hex(&d.to_string()), Some(d));
@@ -103,6 +156,11 @@ fn key_golden_pins_encoding() {
         "deterministic"
     );
     assert_eq!(hex(k).len(), 64);
+    // sha256sum of the 127-byte wire preimage of `base(CacheLevel::Grid)`.
+    assert_eq!(
+        hex(k),
+        "1ae7f23bf30dee6376e0197cdd59d7d5d28f09f5347f0c8f1d5f4861d999adc1"
+    );
 }
 
 fn key_changes_with_every_field_and_level() {
@@ -263,7 +321,7 @@ fn entry_schema_mismatch_is_reported() {
 // -------------------------------------------------------------------- disk
 
 fn disk_put_get_miss_and_levels_are_separate() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let c = DiskCache::open(&t.0).unwrap();
     let e = entry(CacheLevel::Chemistry, b"k", vec![7; 100]);
     assert_eq!(c.get(e.level, &e.key).unwrap(), CacheLookup::Miss);
@@ -273,7 +331,7 @@ fn disk_put_get_miss_and_levels_are_separate() {
 }
 
 fn disk_corrupt_is_reported_not_miss_and_rebuilt() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let c = DiskCache::open(&t.0).unwrap();
     let e = entry(CacheLevel::Grid, b"c", vec![9; 64]);
     c.put(&e).unwrap();
@@ -321,7 +379,7 @@ fn find_entry(root: &std::path::Path) -> PathBuf {
 }
 
 fn disk_wrong_key_content_is_key_mismatch() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let c = DiskCache::open(&t.0).unwrap();
     let a = entry(CacheLevel::Grid, b"a", vec![1]);
     let b = entry(CacheLevel::Grid, b"b", vec![2]);
@@ -340,7 +398,7 @@ fn disk_wrong_key_content_is_key_mismatch() {
 }
 
 fn get_or_build_hit_miss_and_build_error_leaves_no_entry() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let c = DiskCache::open(&t.0).unwrap();
     let e = entry(CacheLevel::Input, b"gb", vec![]);
     let mut builds = 0;
@@ -369,7 +427,7 @@ fn get_or_build_hit_miss_and_build_error_leaves_no_entry() {
 }
 
 fn stray_temp_file_is_ignored_by_get() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let c = DiskCache::open(&t.0).unwrap();
     let e = entry(CacheLevel::Grid, b"tmp", vec![3; 10]);
     let hexk = e.key.to_string();
@@ -386,16 +444,16 @@ fn stray_temp_file_is_ignored_by_get() {
 
 #[test]
 fn concurrent_put_get_same_key_never_torn() {
-    let t = TempDir::new();
-    let c = Arc::new(DiskCache::open(&t.0).unwrap());
-    let e = Arc::new(entry(CacheLevel::Grid, b"race", vec![0xAB; 200_000]));
-    let handles: Vec<_> = (0..8)
-        .map(|i| {
-            let (c, e) = (c.clone(), e.clone());
-            std::thread::spawn(move || {
+    let t = Scratch::new("fd-optim-cache-test");
+    let c = DiskCache::open(&t.0).unwrap();
+    let e = entry(CacheLevel::Grid, b"race", vec![0xAB; 200_000]);
+    std::thread::scope(|s| {
+        for i in 0..8 {
+            let (c, e) = (&c, &e);
+            s.spawn(move || {
                 for _ in 0..20 {
                     if i % 2 == 0 {
-                        c.put(&e).unwrap();
+                        c.put(e).unwrap();
                     } else {
                         match c.get(e.level, &e.key).unwrap() {
                             CacheLookup::Hit(got) => assert_eq!(got, *e),
@@ -404,12 +462,9 @@ fn concurrent_put_get_same_key_never_torn() {
                         }
                     }
                 }
-            })
-        })
-        .collect();
-    for h in handles {
-        h.join().unwrap();
-    }
+            });
+        }
+    });
     assert!(matches!(
         c.get(e.level, &e.key).unwrap(),
         CacheLookup::Hit(_)
@@ -417,7 +472,7 @@ fn concurrent_put_get_same_key_never_torn() {
 }
 
 fn eviction_oldest_first_and_respects_budget() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let c = DiskCache::open(&t.0).unwrap();
     let mut keys = Vec::new();
     for i in 0..4u8 {
@@ -477,7 +532,7 @@ fn eviction_oldest_first_and_respects_budget() {
 }
 
 fn hit_refreshes_recency_for_lru() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let c = DiskCache::open(&t.0).unwrap();
     let old = entry(CacheLevel::Grid, b"old", vec![1; 500]);
     let new = entry(CacheLevel::Grid, b"new", vec![2; 500]);
@@ -514,7 +569,7 @@ fn hit_refreshes_recency_for_lru() {
 
 #[test]
 fn cached_payload_equals_uncached_payload() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let c = DiskCache::open(&t.0).unwrap();
     let build = || {
         GridPayloadV1 {
@@ -825,7 +880,7 @@ fn checkpoint_rejects_non_unit_quaternion_on_decode() {
 
 #[test]
 fn checkpoint_file_write_read_atomic_and_overwrite() {
-    let t = TempDir::new();
+    let t = Scratch::new("fd-optim-cache-test");
     let path = t.0.join("search.fdckpt");
     let cp = checkpoint();
     write_checkpoint(&path, &cp).unwrap();
@@ -852,23 +907,20 @@ fn checkpoint_file_write_read_atomic_and_overwrite() {
 
 #[test]
 fn concurrent_checkpoint_writers_never_collide_or_corrupt() {
-    let t = TempDir::new();
-    let path = Arc::new(t.0.join("concurrent.fdckpt"));
+    let t = Scratch::new("fd-optim-cache-test");
+    let path = t.0.join("concurrent.fdckpt");
     let base = checkpoint();
-    let handles: Vec<_> = (0..6u64)
-        .map(|tid| {
-            let (path, mut cp) = (path.clone(), base.clone());
-            std::thread::spawn(move || {
+    std::thread::scope(|s| {
+        for tid in 0..6u64 {
+            let (path, mut cp) = (&path, base.clone());
+            s.spawn(move || {
                 for step in 0..8u64 {
                     cp.seed = tid * 100 + step;
-                    write_checkpoint(&path, &cp).unwrap();
+                    write_checkpoint(path, &cp).unwrap();
                 }
-            })
-        })
-        .collect();
-    for h in handles {
-        h.join().unwrap();
-    }
+            });
+        }
+    });
     let decoded = read_checkpoint(&path, &base.run_digest).unwrap();
     assert!(decoded.seed < 600);
     let entries: Vec<_> = std::fs::read_dir(&t.0)

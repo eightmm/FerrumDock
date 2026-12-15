@@ -25,8 +25,9 @@ cargo run --release -p fd-cli --locked --offline -- dock \
   --out-dir /tmp/fd-dock-3ptb --backend cpu --refine-direct rescore
 ```
 
-고정 Rust 1.85.1 toolchain을 설치한 뒤에는 외부 Cargo crate 없이 offline 빌드가
-가능하다. `plan`은 설정 검사용이며 `demo`는 CPU 수치 예제다. 실제 도킹은
+고정 host toolchain은 Rust 1.100.1이며 모든 host 검사에 이 compiler만 사용한다.
+toolchain을 설치한 뒤 `cargo fetch --locked`를
+먼저 실행해야 offline 명령을 사용할 수 있다. `plan`은 설정 검사용이며 `demo`는 CPU 수치 예제다. 실제 도킹은
 `dock`으로 실행한다. `--backend cuda`는 실제 장치에서 실행하며 driver 또는
 장치 오류를 반환한다. Python 브리지·비교 도구는 각각 `tools/tests`,
 `benchmarks/tests`를 `python3 -m unittest discover -s`로 검증한다.
@@ -48,8 +49,8 @@ Wave O12 변경: CPU `dock`/`screen`은 준비된 evaluator로 시스템·grid·
 전체 프로세스 CPU 시간은 3.5–15.7배 짧아졌다([부록](../benchmarks/unidock_comparison_report.md)).
 각 `manifest.json`에는 추가 필드 `pose_geometry`(기록된 모든 pose에 대한
 `validate_pose_geometry` 요약)가, `multi_seed_manifest.json`에는 완료된 seed를 합친
-RMSD 다양성 top-K인 `ensemble_poses`가 있다. `score-complex --scoring ferrum-s0`과 부분 구현 `--scoring ferrum-s1 --ferrum-features PATH`는 실험적
-CPU direct 레퍼런스이며 `dock`/`screen`에서는 쓸 수 없다([FerrumScore](ferrumscore-effdock.md)).
+RMSD 다양성 top-K인 `ensemble_poses`가 있다. FerrumScore 런타임은 제거되었고
+남은 점수 함수는 `vina`, `vinardo`, `ad4`다([이전 기록](ferrumscore-effdock.md)).
 `dock`에서 거리 제약과 대각 사전조건화는 CPU 탐색에 적용한다. Halton 초기화는
 CPU의 MC·LGA·CSA, CUDA의 MC에서 사용할 수 있다. CUDA에서는
 `--init-sampler halton`을 지정하면 GPU 상주 MC가 자동으로 초기 pose를 받는다.

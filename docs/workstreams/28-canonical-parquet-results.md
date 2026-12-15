@@ -212,7 +212,7 @@ measured zero, unsupported, not evaluated, unknown, and not applicable.
 Do not flatten unvalidated arbitrary score names into schema columns. No
 recalculation of rank or reporting formula by serializer/exporter.
 
-Vina/Vinardo reference convention from reporting.rs, AD4 and FerrumScore
+Vina/Vinardo reference convention from reporting.rs and AD4
 profile-specific semantics from #26/#47/#48 are recorded, including active
 torsions vs TORSDOF vs effective torsions. Grid/direct, pre/post and retained
 rank versus source rank remain separate; do not use independently referenced
@@ -229,8 +229,8 @@ Use Rust Arrow array/schema and Parquet crates at the host output boundary
 (initially fd-cli/src/results modules; consider a dedicated host-only fd-results
 crate only if dependency isolation/API reuse justifies it). Do not introduce
 Arrow types in fd-core/fd-scoring/fd-optim, CUDA ABI or device kernels.
-Current workspace is Rust 1.85 / pinned 1.85.1, locked offline, with almost no
-third-party dependencies. Select and pin mutually compatible Arrow/Parquet
+The historical design baseline was Rust 1.85 / pinned 1.85.1, locked offline,
+with almost no third-party dependencies. Select and pin mutually compatible Arrow/Parquet
 versions and transitive dependencies, minimal feature set (Arrow and ZSTD),
 document MSRV/licenses/security/build size and provide a reproducible
 dependency prefetch/vendor workflow or reviewed equivalent. Keep normal
@@ -240,6 +240,8 @@ Native ArrowWriter docs explain row-group buffering and explicit flush:
 https://arrow.apache.org/rust/parquet/arrow/arrow_writer/struct.ArrowWriter.html
 and https://github.com/apache/parquet-format. Verify APIs on the actual pinned
 version. Dependency approval/build gate before default cutover.
+The current host pin is Rust 1.100.1 from the root toolchain and
+`rust-version`. Rust 1.85.1 is no longer a current build gate.
 
 Pipeline: finalized typed owned result -> existing bounded CPU output workers ->
 incremental RecordBatch builders -> Parquet row groups -> closed chunk files ->

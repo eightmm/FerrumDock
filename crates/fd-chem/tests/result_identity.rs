@@ -73,6 +73,24 @@ fn ligand_coordinates() -> [Vec3; 3] {
     ]
 }
 
+fn identity(snapshot: &PreparedSnapshot) -> PreparedIdentity {
+    PreparedIdentity::from_snapshot(snapshot, BUDGET).unwrap()
+}
+
+fn conformer(topology: &Topology, coords: &[Vec3]) -> Conformer {
+    Conformer::new(topology, FRAME, coords).unwrap()
+}
+
+fn search_effort(seeds: &[u64], proposals_per_start: u64) -> RequestedEffort<'_> {
+    RequestedEffort::Search {
+        seeds,
+        starts_per_seed: 4,
+        proposals_per_start,
+        local_max_evaluations: 123,
+        requested_modes: 9,
+    }
+}
+
 fn task_key() -> TaskKey<'static> {
     TaskKey {
         run: "실험/α",
@@ -115,13 +133,7 @@ fn standard_request<'a>(
         search_box: Some(
             SearchBox::new(Vec3::new(-0.0, 4.0, -4.0), Vec3::new(10.0, 12.0, 14.0)).unwrap(),
         ),
-        effort: RequestedEffort::Search {
-            seeds: &[13, 144],
-            starts_per_seed: 4,
-            proposals_per_start: 250,
-            local_max_evaluations: 123,
-            requested_modes: 9,
-        },
+        effort: search_effort(&[13, 144], 250),
         policies,
     }
 }
@@ -134,13 +146,9 @@ fn canonical_cross_language_vectors() {
         .collect();
     let manifest = format!("{MANIFEST}{LIGAND_GRAPH}");
     let pdbqt = ligand_pdbqt();
-    let topology = |manifest: &str, pdbqt: &str| {
-        PreparedIdentity::from_snapshot(&snapshot(manifest, pdbqt), BUDGET)
-            .unwrap()
-            .topology
-    };
-    let ligand = PreparedIdentity::from_snapshot(&ligand(), BUDGET).unwrap();
-    let receptor = PreparedIdentity::from_snapshot(&receptor(), BUDGET).unwrap();
+    let topology = |manifest: &str, pdbqt: &str| identity(&snapshot(manifest, pdbqt)).topology;
+    let ligand = identity(&ligand());
+    let receptor = identity(&receptor());
 
     let renamed_manifest = MANIFEST
         .replace("example", "renamed")
@@ -162,7 +170,7 @@ fn canonical_cross_language_vectors() {
             atom(7, "HNEW", "0.2500", "HD").replace('\n', "\r\n"),
         ),
     );
-    let renamed = PreparedIdentity::from_snapshot(&renamed, BUDGET).unwrap();
+    let renamed = identity(&renamed);
     assert_ne!(
         ligand.source.manifest_sha256,
         renamed.source.manifest_sha256
@@ -173,8 +181,7 @@ fn canonical_cross_language_vectors() {
         "{MANIFEST}{}\n",
         LIGAND_GRAPH.lines().rev().collect::<Vec<_>>().join("\n")
     );
-    let reordered =
-        PreparedIdentity::from_snapshot(&snapshot(&graph_rows_reordered, &pdbqt), BUDGET).unwrap();
+    let reordered = identity(&snapshot(&graph_rows_reordered, &pdbqt));
     assert_ne!(
         ligand.source.manifest_sha256,
         reordered.source.manifest_sha256
@@ -225,20 +232,17 @@ fn canonical_cross_language_vectors() {
     );
 
     let coords = ligand_coordinates();
-    let positive = Conformer::new(&ligand.topology, FRAME, &coords).unwrap();
-    let renamed_conf = Conformer::new(&renamed.topology, FRAME, &coords).unwrap();
+    let positive = conformer(&ligand.topology, &coords);
+    let renamed_conf = conformer(&renamed.topology, &coords);
     let mut negative_coords = coords;
     negative_coords[0].x = -0.0;
-    let negative = Conformer::new(&ligand.topology, FRAME, &negative_coords).unwrap();
-    let decimal = Conformer::new(
+    let negative = conformer(&ligand.topology, &negative_coords);
+    let decimal = conformer(
         &ligand.topology,
-        FRAME,
         &[Vec3::new(0.0, 0.1, 0.5), coords[1], coords[2]],
-    )
-    .unwrap();
+    );
     let frame = Conformer::new(&ligand.topology, "수용체/ά", &coords).unwrap();
-    let receptor_conf =
-        Conformer::new(&receptor.topology, FRAME, &[Vec3::new(2.0, 4.0, 6.0)]).unwrap();
+    let receptor_conf = conformer(&receptor.topology, &[Vec3::new(2.0, 4.0, 6.0)]);
     for point in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert!(Conformer::new(&ligand.topology, FRAME, &[Vec3::new(point, 0.0, 0.0); 3]).is_err());
     }
@@ -283,21 +287,9 @@ fn canonical_cross_language_vectors() {
     assert_ne!(baseline_request, direct_request);
 
     let mut request = standard_request(&receptor_conf, &positive, &parameters, &policies);
-    request.effort = RequestedEffort::Search {
-        seeds: &[144, 13],
-        starts_per_seed: 4,
-        proposals_per_start: 250,
-        local_max_evaluations: 123,
-        requested_modes: 9,
-    };
+    request.effort = search_effort(&[144, 13], 250);
     let seed_order_request = request.digest().unwrap();
-    request.effort = RequestedEffort::Search {
-        seeds: &[13, 144],
-        starts_per_seed: 4,
-        proposals_per_start: 251,
-        local_max_evaluations: 123,
-        requested_modes: 9,
-    };
+    request.effort = search_effort(&[13, 144], 251);
     let effort_request = request.digest().unwrap();
     let mut changed_policies = policies.clone();
     changed_policies[0].1 = Digest::from_bytes(b"refine-4");
@@ -411,17 +403,26 @@ fn vina_components(reported: ScoreComponent<'_>) -> Vec<ScoreComponent<'_>> {
     components
 }
 
+fn term_mut<'a, 'c>(
+    components: &'a mut [ScoreComponent<'c>],
+    name: &str,
+) -> &'a mut ScoreComponent<'c> {
+    components
+        .iter_mut()
+        .find(|term| term.name == name)
+        .unwrap()
+}
+
 #[test]
 fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
-    let receptor = PreparedIdentity::from_snapshot(&receptor(), BUDGET).unwrap();
-    let ligand = PreparedIdentity::from_snapshot(&ligand(), BUDGET).unwrap();
-    let receptor_conf = Conformer::new(&receptor.topology, FRAME, &[Vec3::ZERO]).unwrap();
-    let ligand_conf = Conformer::new(&ligand.topology, FRAME, &ligand_coordinates()).unwrap();
-    let refined_conf = Conformer::new(&ligand.topology, FRAME, &[Vec3::ZERO; 3]).unwrap();
+    let receptor = identity(&receptor());
+    let ligand = identity(&ligand());
+    let receptor_conf = conformer(&receptor.topology, &[Vec3::ZERO]);
+    let ligand_conf = conformer(&ligand.topology, &ligand_coordinates());
+    let refined_conf = conformer(&ligand.topology, &[Vec3::ZERO; 3]);
     let wrong_frame =
         Conformer::new(&ligand.topology, "different-frame", &[Vec3::ZERO; 3]).unwrap();
-    let other_receptor =
-        Conformer::new(&receptor.topology, FRAME, &[Vec3::new(1.0, 0.0, 0.0)]).unwrap();
+    let other_receptor = conformer(&receptor.topology, &[Vec3::new(1.0, 0.0, 0.0)]);
     let topologies = [receptor.topology, ligand.topology];
     let conformers = [
         receptor_conf.clone(),
@@ -580,16 +581,19 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
         ..second
     };
     let tied_poses = [tied, searched, refined];
-    let candidate_ties = [
-        Rank {
-            rank: 1,
-            ..ranks[0]
-        },
-        Rank {
-            rank: 2,
-            ..ranks[1]
-        },
-    ];
+    let reranked = |first, second| {
+        [
+            Rank {
+                rank: first,
+                ..ranks[0]
+            },
+            Rank {
+                rank: second,
+                ..ranks[1]
+            },
+        ]
+    };
+    let candidate_ties = reranked(1, 2);
     validate(&[task], &tied_poses, &[scope], &candidate_ties).unwrap();
     assert!(validate(&[task], &tied_poses, &[scope], &ranks).is_err());
 
@@ -751,23 +755,8 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
     )
     .is_err());
 
-    let duplicate = [
-        ranks[0],
-        Rank {
-            rank: 2,
-            ..ranks[1]
-        },
-    ];
-    let inverted = [
-        Rank {
-            rank: 1,
-            ..ranks[0]
-        },
-        Rank {
-            rank: 2,
-            ..ranks[1]
-        },
-    ];
+    let duplicate = reranked(2, 2);
+    let inverted = reranked(1, 2);
     for invalid_ranks in [&ranks[..1], &duplicate, &inverted] {
         assert!(validate(
             &[task],
@@ -779,11 +768,7 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
     }
     for value in [Availability::Known(-2.0), Availability::NotEvaluated] {
         let mut components = better_components.clone();
-        components
-            .iter_mut()
-            .find(|term| term.name == "intramolecular_reference")
-            .unwrap()
-            .value = value;
+        term_mut(&mut components, "intramolecular_reference").value = value;
         let pose = Pose {
             evaluations: &[Evaluation {
                 components: &components,
@@ -924,11 +909,7 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
     }
 
     let mut vina_not_applicable = vina_components(zero);
-    vina_not_applicable
-        .iter_mut()
-        .find(|term| term.name == "reported_torsdof")
-        .unwrap()
-        .value = Availability::NotApplicable;
+    term_mut(&mut vina_not_applicable, "reported_torsdof").value = Availability::NotApplicable;
     let vina_unavailable_evaluation = Evaluation {
         components: &vina_not_applicable,
         ..evaluation
@@ -989,10 +970,10 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
 
 #[test]
 fn term_registry_validates_native_profiles_modes_and_availability() {
-    let receptor = PreparedIdentity::from_snapshot(&receptor(), BUDGET).unwrap();
-    let ligand = PreparedIdentity::from_snapshot(&ligand(), BUDGET).unwrap();
-    let receptor_conf = Conformer::new(&receptor.topology, FRAME, &[Vec3::ZERO]).unwrap();
-    let ligand_conf = Conformer::new(&ligand.topology, FRAME, &ligand_coordinates()).unwrap();
+    let receptor = identity(&receptor());
+    let ligand = identity(&ligand());
+    let receptor_conf = conformer(&receptor.topology, &[Vec3::ZERO]);
+    let ligand_conf = conformer(&ligand.topology, &ligand_coordinates());
     let topologies = [receptor.topology, ligand.topology];
     let conformers = [receptor_conf, ligand_conf];
     let [receptor_conf, ligand_conf] = &conformers;
@@ -1047,23 +1028,6 @@ fn term_registry_validates_native_profiles_modes_and_availability() {
             ImportedAutoGrid,
             &["vdw", "hbond", "elec", "desolv"][..],
         ),
-        ("ferrum-s0", Direct, &[][..]),
-        (
-            "ferrum-s1",
-            Direct,
-            &[
-                "pi_stacking",
-                "cation_pi",
-                "halogen_bond",
-                "metal_coordination",
-                "torsion_strain",
-            ][..],
-        ),
-        (
-            "ferrum-s2",
-            Direct,
-            &["metal_coordination", "torsion_strain"][..],
-        ),
     ] {
         let mut row: Vec<_> = score_term_registry(profile, mode)
             .unwrap()
@@ -1095,55 +1059,25 @@ fn term_registry_validates_native_profiles_modes_and_availability() {
                 "intra_elec",
                 "intra_desolv",
             ][..],
-            _ => &[
-                "inter_lj_repulsive",
-                "inter_lj_attractive",
-                "inter_steric_barrier",
-                "intra_lj_repulsive",
-                "intra_lj_attractive",
-            ][..],
+            _ => unreachable!("unlisted profile {profile}"),
         } {
             assert!(
                 row.iter().any(|term| &term.name == name),
                 "missing {profile} {name}"
             );
         }
-        if matches!(profile, "ferrum-s1" | "ferrum-s2") {
-            for name in [
-                "interaction_hydrophobic",
-                "interaction_hydrogen_bond",
-                "interaction_screened_formal_charge",
-            ] {
-                assert!(row.iter().any(
-                    |term| term.name == name && matches!(term.value, Availability::Known(0.0))
-                ));
-            }
-        }
-
-        if profile == "ferrum-s2" {
-            for name in ["pi_stacking", "cation_pi", "halogen_bond"] {
-                let term = row.iter_mut().find(|term| term.name == name).unwrap();
-                assert!(matches!(term.value, Availability::Known(0.0)));
-                term.value = Availability::Unsupported;
-                assert!(validate(profile, mode, &row).is_err());
-                row.iter_mut().find(|term| term.name == name).unwrap().value =
-                    Availability::Known(0.0);
-            }
-        }
 
         for name in forced {
-            let term = row.iter_mut().find(|term| &term.name == name).unwrap();
-            let original = *term;
+            let original = *term_mut(&mut row, name);
             for value in [
                 Availability::Known(0.0),
                 Availability::Unknown,
                 Availability::NotApplicable,
             ] {
-                let term = row.iter_mut().find(|term| &term.name == name).unwrap();
-                term.value = value;
+                term_mut(&mut row, name).value = value;
                 assert!(validate(profile, mode, &row).is_err());
             }
-            *row.iter_mut().find(|term| &term.name == name).unwrap() = original;
+            *term_mut(&mut row, name) = original;
         }
 
         if profile == "ad4" {
@@ -1192,81 +1126,18 @@ fn term_registry_validates_native_profiles_modes_and_availability() {
         assert!(validate(profile, mode, &row).is_err());
     }
 
-    let mut s1_components: Vec<_> = score_term_registry("ferrum-s1", Direct)
-        .unwrap()
-        .filter(|term| term.required)
-        .map(|term| ScoreComponent {
-            name: term.id,
-            unit: term.unit,
-            value: if term.availability == TermAvailability::Unsupported {
-                Availability::Unsupported
-            } else {
-                Availability::Known(0.0)
-            },
-            reason: None,
-        })
-        .collect();
-    let partial_term = s1_components
-        .iter_mut()
-        .find(|term| term.name == "pi_stacking")
-        .unwrap();
-    partial_term.value = Availability::Unsupported;
-    let projection = ScoreProjection {
-        evaluation: 0,
-        component: "pi_stacking",
-        value: None,
-    };
-    let s1_pose = Pose {
-        key,
-        parent: None,
-        actual_receptor: receptor_conf.id(),
-        geometry: ligand_conf.id(),
-        evaluations: &[Evaluation {
-            kind: EvaluationKind {
-                scorer: ScorerIdentity {
-                    profile: "ferrum-s1",
-                    version: "v1",
-                    parameters: &parameters,
-                },
-                mode: Direct,
-                precision: Precision::Fp64,
-                stage: "fixed-pose",
-                direction: ScoreDirection::LowerIsBetter,
-                unit: ScoreUnit::KcalPerMol,
-                reference_policy: "fixed-pose",
-                reference: Availability::NotApplicable,
-            },
-            geometry: EvaluatedGeometry::Known(ligand_conf.id()),
-            components: &s1_components,
-        }],
-        projection: Some(projection),
-    };
-    validate_chunk(&topologies, &conformers, &[task], &[s1_pose], &[], &[]).unwrap();
-    let s1_zero_projection = Pose {
-        projection: Some(ScoreProjection {
-            value: Some(0.0),
-            ..projection
-        }),
-        ..s1_pose
-    };
-    assert!(validate_chunk(
-        &topologies,
-        &conformers,
-        &[task],
-        &[s1_zero_projection],
-        &[],
-        &[]
-    )
-    .is_err());
-
     for (profile, mode) in [
         ("unregistered", Direct),
-        ("ferrum-s0", Grid),
-        ("ferrum-s1", Grid),
+        ("unregistered", Grid),
         ("vina", ImportedAutoGrid),
         ("vinardo", ImportedAutoGrid),
     ] {
-        assert!(score_term_registry(profile, mode).is_err());
+        assert!(matches!(
+            score_term_registry(profile, mode),
+            Err(IdentityError::Invalid(
+                "unregistered score profile or evaluation mode"
+            ))
+        ));
         assert!(validate(profile, mode, &[]).is_err());
     }
 }
@@ -1284,10 +1155,10 @@ fn request_requires_valid_scientific_settings_and_snapshot_budget() {
         ..BUDGET
     };
     assert!(PreparedIdentity::from_snapshot(&ligand, too_few_exclusions).is_err());
-    let ligand = PreparedIdentity::from_snapshot(&ligand, BUDGET).unwrap();
-    let receptor = PreparedIdentity::from_snapshot(&receptor(), BUDGET).unwrap();
-    let ligand = Conformer::new(&ligand.topology, FRAME, &ligand_coordinates()).unwrap();
-    let receptor = Conformer::new(&receptor.topology, FRAME, &[Vec3::ZERO]).unwrap();
+    let ligand = identity(&ligand);
+    let receptor = identity(&receptor());
+    let ligand = conformer(&ligand.topology, &ligand_coordinates());
+    let receptor = conformer(&receptor.topology, &[Vec3::ZERO]);
     let parameters = Digest::from_bytes(b"parameters");
     let policies = [
         (PolicyKind::Objective, Digest::from_bytes(b"objective")),
