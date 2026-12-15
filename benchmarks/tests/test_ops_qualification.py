@@ -18,6 +18,13 @@ DIGEST = "a" * 64
 INPUTS = {role: {"fdmol_sha256": DIGEST, "pdbqt_sha256": "b" * 64}
           for role in ("receptor", "ligand")}
 BOX = dict(center_angstrom=[0.0] * 3, size_angstrom=[12.0] * 3, penalty_stiffness=1000.0)
+# Summed stage_timing_ms keys written by format_batch_json in crates/fd-cli/src/screen.rs.
+# Kept literal and independent of ops.PHASE_TIMINGS so a dropped or renamed field fails.
+NATIVE_PHASE_TIMINGS = (
+    "prepare_ms_total", "grid_build_ms_total", "grid_build_failed_ms_total", "search_ms_total",
+    "refine_direct_ms_total", "write_ms_total", "task_phases_ms_total", "cuda_kernel_ms_total",
+    "cuda_htod_ms_total", "cuda_dtoh_ms_total", "cuda_grid_kernel_ms_total",
+)
 
 
 def emit(path, data):
@@ -51,7 +58,7 @@ class EvidenceTest(unittest.TestCase):
         }
 
     def measured(self, row_id="smoke", width=0, *, kind="smoke", size=3, seed=42,
-                 failed=(), cancelled=(), idle=False, effort=2):
+                 failed=(), cancelled=(), idle=False, effort=2, profile=None):
         out = self.root / row_id
         out.mkdir()
         backend = "cuda" if width else "cpu"
@@ -97,6 +104,7 @@ class EvidenceTest(unittest.TestCase):
                                   scoring_profile="vina"),
             "accounting": dict(tasks_total=size, completed=completed, failed=len(failed),
                                cancelled=len(cancelled), pipeline_drained=True, credits_released=True),
+            **(profile or {}),
         })
         return dict(id=row_id, kind=kind, gpu_count=width, status="measured", request=request,
                     request_sha256=ops.json_digest(request), loaded_ptx_sha256=self.ptx if width else None,
@@ -241,6 +249,91 @@ class EvidenceTest(unittest.TestCase):
         (self.root / row["id"] / "batch_manifest.json").write_text("{}")
         with self.assertRaisesRegex(ValueError, "artifact SHA-256 mismatch"):
             self.validate(data)
+
+    def profile(self):
+        # Summed intervals legitimately exceed both total_ms and the evidence wall time.
+        return dict(total_ms=1500.5, managed_host_charge_peak_bytes=4096,
+                    stage_profile_ms={"artifact_format": 9000.25, "odd|stage": 0},
+                    stage_timing_ms=dict.fromkeys(NATIVE_PHASE_TIMINGS, 7000.0))
+
+    def test_stage_profiles_are_carried_raw_and_never_qualify(self):
+        single = self.profile()
+        multi = self.profile()
+        del multi["managed_host_charge_peak_bytes"]
+        rows = [self.measured("single", profile=single), self.measured("multi", 2, profile=multi),
+                self.measured("failed", failed=(0,), profile=single), self.measured("plain")]
+        summary = self.validate(self.evidence(2, rows))
+        results = {row["id"]: row for row in summary["rows"]}
+        self.assertEqual(results["single"]["stage_profile"], single)
+        self.assertEqual(results["multi"]["stage_profile"], multi)
+        self.assertFalse(results["failed"]["qualified"])
+        self.assertNotIn("stage_profile", results["plain"])
+        report = ops.markdown(summary)
+        self.assertIn(r"odd\|stage", report)
+        self.assertIn("| multi | 2 | 2 | 1500 | — |", report)
+        self.assertNotIn("Stage profiles", ops.markdown(self.validate(self.evidence(rows=rows[-1:]))))
+
+    def test_reused_tasks_mark_mixed_timing_scope(self):
+        resumed = dict(self.profile(), verified_tasks_reused=2)
+        resumed["stage_profile_ms"]["artifact_format"] = 123456.789012
+        fresh = dict(self.profile(), verified_tasks_reused=0)
+        rows = [self.measured("resumed", profile=resumed), self.measured("fresh", profile=fresh)]
+        summary = self.validate(self.evidence(rows=rows))
+        self.assertTrue(summary["gate_passed"])
+        results = {row["id"]: row["stage_profile"] for row in summary["rows"] if row["status"] == "measured"}
+        self.assertEqual(results["fresh"], fresh)
+        scope = results["resumed"].pop("mixed_timing_scope")
+        self.assertEqual(results["resumed"], resumed)
+        self.assertEqual(scope, {
+            "total_ms": "current_invocation", "stage_profile_ms": "current_invocation",
+            "managed_host_charge_peak_bytes": "current_invocation",
+            "stage_timing_ms": "reused_and_current_tasks",
+            "stage_timing_ms.grid_build_failed_ms_total": "current_invocation",
+        })
+        results["resumed"]["mixed_timing_scope"] = scope
+        report = ops.markdown(summary)
+        self.assertIn("**Mixed timing scope in resumed.** 2 verified task(s) were reused.", report)
+        self.assertNotIn("Mixed timing scope in fresh", report)
+        self.assertIn("| 123456.789012 |", report)
+        path = self.root / "resumed/batch_manifest.json"
+        batch = json.loads(path.read_text())
+        for value in (True, 1.0, -1, None, 4):
+            batch["verified_tasks_reused"] = value
+            rows[0]["screen"]["batch_manifest_sha256"] = emit(path, batch)
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "verified_tasks_reused"):
+                self.validate(self.evidence(rows=rows))
+
+    def test_malformed_stage_profiles_are_rejected(self):
+        row = self.measured(profile=self.profile())
+        path = self.root / row["id"] / "batch_manifest.json"
+        original = json.loads(path.read_text())
+        peak = "managed_host_charge_peak_bytes"
+        for keys, value, error in (
+            (("stage_profile_ms",), [], "stage_profile_ms must be an object"),
+            (("stage_profile_ms", "artifact_format"), True, "stage artifact_format"),
+            (("stage_profile_ms", "artifact_format"), -1, "stage artifact_format"),
+            (("stage_profile_ms", "artifact_format"), float("inf"), "non-finite"),
+            (("stage_profile_ms", "bad\nstage"), 1, "profile stage"),
+            (("stage_timing_ms", "search_ms_total"), None, "search_ms_total"),
+            (("total_ms",), None, "total_ms"),
+            ((peak,), None, peak),
+            ((peak,), True, peak),
+            (("stage_profile_ms",), None, "without stage_profile_ms"),
+        ):
+            batch = copy.deepcopy(original)
+            node = batch
+            for key in keys[:-1]:
+                node = node[key]
+            if value is None:
+                del node[keys[-1]]
+            else:
+                node[keys[-1]] = value
+            row["screen"]["batch_manifest_sha256"] = emit(path, batch)
+            with self.subTest(keys=keys, value=value), self.assertRaisesRegex((KeyError, ValueError), error):
+                self.validate(self.evidence(rows=[row]))
+        multi = self.measured("multi", 2, profile=self.profile())
+        with self.assertRaisesRegex(ValueError, "multiple devices"):
+            self.validate(self.evidence(2, [multi]))
 
     def test_idle_selected_gpu_fails_even_with_all_tasks_completed(self):
         row = self.measured(width=2, idle=True)
