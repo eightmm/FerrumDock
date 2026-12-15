@@ -506,13 +506,104 @@ pub unsafe fn fd_vina_grid_pose_thread_f32(
     num_poses: u32,
     profile_id: u32,
 ) {
-    let pose = thread::index_1d().get();
+    unsafe {
+        grid_pose_thread::<false>(
+            thread::index_1d().get(),
+            grid,
+            header,
+            atoms,
+            pairs,
+            weights,
+            pose_coords,
+            out,
+            out_atom_grads,
+            num_atoms,
+            num_pairs,
+            num_poses,
+            profile_id,
+            core::ptr::null(),
+            core::ptr::null(),
+        )
+    }
+}
+
+/// Evaluate a fixed Vina steric Hamiltonian per pose. Only the weighted
+/// intermolecular repulsion lattice is rescaled.
+///
+/// # Safety
+/// The first 12 arguments follow the thread-per-pose ABI. The last two
+/// pointers hold a second lattice of identical extent and one checked f32
+/// lambda per pose. Both are immutable for the duration of the launch.
+#[kernel]
+pub unsafe fn fd_vina_steric_grid_pose_thread_f32(
+    grid: *const f32,
+    header: *const FdGridHeaderF32,
+    atoms: *const FdLigandAtomTemplateF32,
+    pairs: *const FdIntraPairU32,
+    weights: *const FdVinaWeightsF32,
+    pose_coords: *const FdVec3F32,
+    out: *mut FdPoseEnergyGradOutF32,
+    out_atom_grads: *mut FdVec3F32,
+    num_atoms: u32,
+    num_pairs: u32,
+    num_poses: u32,
+    profile_id: u32,
+    repulsion: *const f32,
+    lambdas: *const f32,
+) {
+    unsafe {
+        grid_pose_thread::<true>(
+            thread::index_1d().get(),
+            grid,
+            header,
+            atoms,
+            pairs,
+            weights,
+            pose_coords,
+            out,
+            out_atom_grads,
+            num_atoms,
+            num_pairs,
+            num_poses,
+            profile_id,
+            repulsion,
+            lambdas,
+        )
+    }
+}
+
+#[inline(always)]
+unsafe fn grid_pose_thread<const STERIC: bool>(
+    pose: usize,
+    grid: *const f32,
+    header: *const FdGridHeaderF32,
+    atoms: *const FdLigandAtomTemplateF32,
+    pairs: *const FdIntraPairU32,
+    weights: *const FdVinaWeightsF32,
+    pose_coords: *const FdVec3F32,
+    out: *mut FdPoseEnergyGradOutF32,
+    out_atom_grads: *mut FdVec3F32,
+    num_atoms: u32,
+    num_pairs: u32,
+    num_poses: u32,
+    profile_id: u32,
+    repulsion: *const f32,
+    lambdas: *const f32,
+) {
     if pose >= num_poses as usize {
         return;
     }
 
     let h = unsafe { *header };
     let w = unsafe { *weights };
+    let factor = if STERIC {
+        unsafe { *lambdas.add(pose) - 1.0 }
+    } else {
+        0.0
+    };
+    let mut rep_header = h;
+    rep_header.penalty_stiffness = 0.0;
+    let mut rep = 0.0_f32;
     let base = pose * (num_atoms as usize);
     let mut inter = 0.0_f32;
     let mut intra = 0.0_f32;
@@ -523,11 +614,21 @@ pub unsafe fn fd_vina_grid_pose_thread_f32(
     while i < num_atoms as usize {
         let a = unsafe { *atoms.add(i) };
         let coord = unsafe { *pose_coords.add(base + i) };
-        let (e, p, grad) = unsafe { atom_grid_eval(grid, h, a, coord) };
+        let (e, p, mut grad) = unsafe { atom_grid_eval(grid, h, a, coord) };
+        if STERIC && factor != 0.0 {
+            let (r, _, g) = unsafe { atom_grid_eval(repulsion, rep_header, a, coord) };
+            rep += r;
+            grad.x += factor * g.x;
+            grad.y += factor * g.y;
+            grad.z += factor * g.z;
+        }
         inter += e;
         penalty += p;
         unsafe { *out_atom_grads.add(base + i) = grad };
         i += 1;
+    }
+    if STERIC && factor != 0.0 {
+        inter += factor * rep;
     }
 
     let mut p_idx = 0usize;
