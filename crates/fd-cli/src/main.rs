@@ -575,7 +575,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
         "Screen scheduler: bounded prepared-input and output workers with nominal memory budgets"
     );
     println!("CPU FP64 fixed-atom opt00 conformer minimization and sample-relative GeometryModel energies (minimize_geometry_fixed, relative_energy): library-only");
-    println!("CPU FP64 joint two-sidechain oracle (JointSidechainOracle new_groups): library-only. The dock --ensemble-joint-refine CLI stays CPU one-sidechain and counts attempted optimizer and oracle evaluations on rejected rows");
+    println!("CPU FP64 joint side-chain refinement (JointSidechainOracle new_groups): the dock --ensemble-joint-refine CLI is CPU only and refines the ligand with one or two qualified single-chi SER, CYS, THR or VAL side chains, and counts attempted optimizer and oracle evaluations on rejected rows");
     println!("Automatic pocket proposal (dock --pocket auto): opt-in CPU Vina for 1 to 8 bounded enclosed receptor cavities with explicit MC start allocation");
     println!("CPU reference steric-cooperative-v1 search (run_steric_cooperative): library-only 16-slot soft-to-hard bank promotion within the bank cap");
     println!(
