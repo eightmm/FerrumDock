@@ -470,11 +470,16 @@ fn receptor_after(
     evaluation: &JointSidechainEvaluation,
     chis: &[f64],
 ) -> Result<Vec<Vec3>, String> {
-    if chis.len() != setup.groups.len()
-        || chis.iter().any(|chi| {
-            !chi.is_finite() || !(-std::f64::consts::PI..=std::f64::consts::PI).contains(chi)
-        })
-    {
+    if chis.len() != setup.groups.len() {
+        return Err(format!(
+            "expected {} chi angles but decoded {}",
+            setup.groups.len(),
+            chis.len()
+        ));
+    }
+    if chis.iter().any(|chi| {
+        !chi.is_finite() || !(-std::f64::consts::PI..=std::f64::consts::PI).contains(chi)
+    }) {
         return Err("chi outside the periodic interval".into());
     }
     let mut after = setup.source.clone();
@@ -485,16 +490,22 @@ fn receptor_after(
     if scored.len() != setup.sites.len() || !scored.iter().all(|p| p.is_finite()) {
         return Err("invalid receptor coordinates".into());
     }
-    for (site, &now) in setup.sites.iter().zip(scored) {
-        if (after[site.atom_index] - now).norm() > GEOMETRY_TOLERANCE {
-            return Err("scored receptor coordinates differ from the chi rotation".into());
-        }
-    }
     let moved: BTreeSet<usize> = setup
         .groups
         .iter()
         .flat_map(|g| g.motion.moving_atoms().iter().copied())
         .collect();
+    for (site, &now) in setup.sites.iter().zip(scored) {
+        // A fixed scored site must equal its input exactly; only a moving
+        // site may differ from the rebuilt coordinate by roundoff.
+        if !moved.contains(&site.atom_index) {
+            if (site.position - now).norm() > 0.0 {
+                return Err("fixed receptor atom moved".into());
+            }
+        } else if (after[site.atom_index] - now).norm() > GEOMETRY_TOLERANCE {
+            return Err("scored receptor coordinates differ from the chi rotation".into());
+        }
+    }
     if (0..after.len()).any(|i| !moved.contains(&i) && after[i] != setup.source[i]) {
         return Err("fixed receptor atom moved".into());
     }
@@ -795,6 +806,106 @@ mod tests {
             g[0] = 2.0 * (p[0] - 3.0);
             Ok((p[0] - 3.0).powi(2))
         }
+    }
+
+    fn mini_setup() -> (Setup, EnsembleMember) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let member = |name: &str| {
+            let manifest = root.join(format!("{name}.fdmol"));
+            let molecule = fd_chem::load_prepared_molecule(&manifest).unwrap();
+            EnsembleMember {
+                member_id: name.to_owned(),
+                pdbqt_sha256: molecule.provenance.input_sha256.clone(),
+                molecule,
+                canonical_to_index: Default::default(),
+                manifest_sha256: String::new(),
+                manifest_bytes: Vec::new(),
+                pdbqt_bytes: Vec::new(),
+                generator: "fixture".to_owned(),
+            }
+        };
+        let mut receptor = member("mini_receptor");
+        let mobile: BTreeSet<String> = ["og", "hg"].map(str::to_owned).into();
+        for (id, serial) in [("og", 107), ("hg", 108)] {
+            let index = receptor.molecule.serial_to_index[&serial];
+            receptor.canonical_to_index.insert(id.to_owned(), index);
+        }
+        let ligand = member("rigid_ligand");
+        let search_box =
+            SearchBox::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(24.0, 24.0, 24.0)).unwrap();
+        let setup = Setup::new(&receptor, &ligand, &mobile, search_box).unwrap();
+        (setup, receptor)
+    }
+
+    #[test]
+    fn receptor_after_is_exact_for_fixed_sites_and_tolerant_for_moving_ones() {
+        let (setup, receptor) = mini_setup();
+        let moved: BTreeSet<usize> = setup
+            .groups
+            .iter()
+            .flat_map(|g| g.motion.moving_atoms().iter().copied())
+            .collect();
+        let chis: Vec<f64> = setup
+            .groups
+            .iter()
+            .map(|g| {
+                let chi = g.motion.chi(&setup.source).unwrap();
+                if chi > 0.0 {
+                    chi - 0.5
+                } else {
+                    chi + 0.5
+                }
+            })
+            .collect();
+        let mut rebuilt = setup.source.clone();
+        for (group, &chi) in setup.groups.iter().zip(&chis) {
+            group.motion.rotate(&mut rebuilt, chi).unwrap();
+        }
+        let evaluation = |scored: Vec<Vec3>| JointSidechainEvaluation {
+            energy: Default::default(),
+            d_energy_d_ligand_pose: Vec::new(),
+            d_energy_d_chi: Vec::new(),
+            ligand_coords: Vec::new(),
+            receptor_coords: scored,
+        };
+        let scored: Vec<Vec3> = setup.sites.iter().map(|s| rebuilt[s.atom_index]).collect();
+        let call = |scored: Vec<Vec3>| {
+            receptor_after(&setup, &receptor.molecule, &evaluation(scored), &chis)
+        };
+        call(scored.clone()).unwrap();
+
+        let nudge = Vec3::new(5e-7, 0.0, 0.0);
+        assert!(nudge.norm() < GEOMETRY_TOLERANCE);
+        let fixed = setup
+            .sites
+            .iter()
+            .position(|s| !moved.contains(&s.atom_index))
+            .unwrap();
+        let mut bad = scored.clone();
+        bad[fixed] = bad[fixed] + nudge;
+        assert_eq!(call(bad).unwrap_err(), "fixed receptor atom moved");
+
+        let moving = setup
+            .sites
+            .iter()
+            .position(|s| moved.contains(&s.atom_index))
+            .unwrap();
+        let mut near = scored;
+        near[moving] = near[moving] + nudge;
+        call(near).unwrap();
+
+        let wrong_count = receptor_after(&setup, &receptor.molecule, &evaluation(Vec::new()), &[]);
+        assert!(wrong_count.unwrap_err().contains("chi angles"));
+        let out_of_range = receptor_after(
+            &setup,
+            &receptor.molecule,
+            &evaluation(Vec::new()),
+            &vec![f64::NAN; setup.groups.len()],
+        );
+        assert_eq!(
+            out_of_range.unwrap_err(),
+            "chi outside the periodic interval"
+        );
     }
 
     #[test]
