@@ -1942,3 +1942,29 @@ fn canonical_wave_two_help_and_status() {
         }
     }
 }
+
+#[test]
+fn stderr_failure_preserves_dispatch_exit_status() {
+    use std::process::{Command, Stdio};
+    let args = ["dock", "--invalid-argument-routing-check"];
+    let control = run(&args);
+    assert_eq!(control.status.code(), Some(2));
+    assert!(control.stdout.is_empty());
+    let message = String::from_utf8_lossy(&control.stderr);
+    assert!(
+        message.starts_with("error: ") && message.ends_with('\n'),
+        "{message}"
+    );
+
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+        .args(args)
+        .stderr(Stdio::from(full))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+}

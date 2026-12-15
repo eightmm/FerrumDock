@@ -334,7 +334,11 @@ fn main() -> ExitCode {
     match dispatch(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {}", error.message);
+            // Best effort: a failing stderr must not replace the dispatch status.
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!("error: {}\n", error.message),
+            );
             ExitCode::from(error.code)
         }
     }

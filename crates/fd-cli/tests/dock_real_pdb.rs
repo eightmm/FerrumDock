@@ -1913,24 +1913,28 @@ fn manifest_effort(manifest: &str, key: &str) -> usize {
 #[test]
 fn steric_cooperative_v1_counts_both_promotions_and_replays_outputs() {
     let (owner, first) = temp_dir("cooperative-v1");
-    let run = |dir: &Path| {
+    let run = |dir: &Path, extra: &[&str]| {
         let out = dock_box(
             "3ptb",
             dir,
             &[
-                "--policy-preset",
-                "steric-cooperative-v1",
-                "--search-evaluation-budget",
-                "4096",
-                "--local-evals",
-                "48",
-                "--cpu-threads",
-                "1",
-                "--seed",
-                "42",
-                "--spacing",
-                "0.5",
-            ],
+                &[
+                    "--policy-preset",
+                    "steric-cooperative-v1",
+                    "--search-evaluation-budget",
+                    "4096",
+                    "--local-evals",
+                    "48",
+                    "--cpu-threads",
+                    "1",
+                    "--seed",
+                    "42",
+                    "--spacing",
+                    "0.5",
+                ][..],
+                extra,
+            ]
+            .concat(),
         );
         assert_success(&out);
         let stdout = String::from_utf8(out.stdout).unwrap();
@@ -1938,16 +1942,18 @@ fn steric_cooperative_v1_counts_both_promotions_and_replays_outputs() {
         let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
         Parser::new(&manifest).parse_document().unwrap();
         assert_manifest_artifacts_match_disk(dir, &manifest);
-        manifest
+        (manifest, String::from_utf8(out.stderr).unwrap())
     };
-    let manifest = run(&first);
+    let (manifest, plain_stderr) = run(&first, &[]);
+    assert!(!plain_stderr.contains("FD_STERIC_LINEAGE"));
     let repeat_dir = owner.0.join("repeat");
-    let replay = run(&repeat_dir);
+    let (replay, _) = run(&repeat_dir, &[]);
+    let trace_dir = owner.0.join("trace");
+    let (traced, lineage_stderr) = run(&trace_dir, &["--audit-steric-lineage"]);
     for file in ["poses.pdbqt", "poses.sdf", "scores.tsv"] {
-        assert_eq!(
-            fs::read(first.join(file)).unwrap(),
-            fs::read(repeat_dir.join(file)).unwrap()
-        );
+        let expected = fs::read(first.join(file)).unwrap();
+        assert_eq!(expected, fs::read(repeat_dir.join(file)).unwrap());
+        assert_eq!(expected, fs::read(trace_dir.join(file)).unwrap());
     }
     fn without_timing(text: &str) -> (&str, &str) {
         let (prefix, timed) = text.split_once("\"timing_ms\":").unwrap();
@@ -1955,7 +1961,59 @@ fn steric_cooperative_v1_counts_both_promotions_and_replays_outputs() {
         (prefix, suffix)
     }
     assert_eq!(without_timing(&manifest), without_timing(&replay));
+    assert_eq!(without_timing(&manifest), without_timing(&traced));
     let n = |key| manifest_effort(&manifest, key);
+    let mut ids = BTreeMap::new();
+    let mut promotions = [0_usize; 2];
+    for line in lineage_stderr.lines() {
+        let Some(json) = line.strip_prefix("FD_STERIC_LINEAGE\t") else {
+            continue;
+        };
+        let mut f = into_object(Parser::new(json).parse_document().unwrap(), "lineage").unwrap();
+        let mut num = |key| u64::from(json_min::take_serial(&mut f, key).unwrap());
+        assert_eq!((num("version"), num("seed")), (1, 42));
+        let id = num("candidate_id");
+        let row = (num("chain"), num("proposal_index"));
+        let root = num("root_id");
+        let original = num("original_walker");
+        assert!(id > 0 && root > 0 && original < 16);
+        assert_eq!(num("slot"), row.0);
+        assert_eq!(num("current_level"), 0);
+        assert_eq!(num("source_level"), original % 4);
+        let objective = take_number(&mut f, "search_objective").unwrap();
+        let event = json_min::take_string(&mut f, "event").unwrap();
+        let parent = take(&mut f, "parent_id").unwrap();
+        if matches!(event.as_str(), "initialization" | "fresh_restart") {
+            assert!(matches!(parent, Value::Null));
+            assert_eq!(root, id);
+        } else {
+            assert!(matches!(parent, Value::Number(p) if p > 0.0 && p < id as f64));
+            match event.as_str() {
+                "checkpoint_promotion" => promotions[0] += 1,
+                "terminal_promotion" => promotions[1] += 1,
+                "prefix_mc" | "suffix_mc" => {}
+                _ => panic!("unknown lineage event {event}"),
+            }
+        }
+        assert!(ids.insert(id, (row, objective)).is_none(), "duplicate {id}");
+    }
+    assert!(!ids.is_empty());
+    assert_eq!(
+        promotions,
+        [
+            n("checkpoint_promotions_qualified"),
+            n("terminal_promotions_qualified")
+        ]
+    );
+    assert_eq!(ids.len(), n("hard_archive_entries"));
+    let tsv = fs::read_to_string(first.join("scores.tsv")).unwrap();
+    assert!(tsv.lines().nth(1).is_some());
+    for row in tsv.lines().skip(1) {
+        let c: Vec<_> = row.split('\t').collect();
+        let ((chain, proposal), objective) = ids[&c[1].parse::<u64>().unwrap()];
+        assert_eq!((c[2].parse(), c[3].parse()), (Ok(chain), Ok(proposal)));
+        assert!((c[10].parse::<f64>().unwrap() - objective).abs() <= 5e-7);
+    }
     assert!(manifest.contains("\"search_execution\": \"steric-cooperative-v1\""));
     assert!(manifest.contains("\"slot_lambdas_repeating\": [1.0, 0.8, 0.6, 0.4]"));
     assert_eq!(n("chains_completed"), 16);
