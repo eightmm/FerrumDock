@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Molecular objective checks on prepared molecules.
 
 use super::*;

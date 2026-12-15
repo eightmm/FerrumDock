@@ -1,3 +1,4 @@
+#![cfg(test)]
 use super::*;
 use crate::mc_search::{
     ChainState, CountedLocalOptResult, LocalOptWork, LocalTermination, PoseEnergy,
