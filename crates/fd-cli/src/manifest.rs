@@ -14,6 +14,8 @@ use fd_scoring::{
 
 use crate::writer::{bond_source_label, hydrogen_policy_label, PoseOutputRecord};
 
+mod build_receipt;
+
 pub const RUN_MANIFEST_SCHEMA: &str = "fd-dock-run-v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -652,6 +654,7 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         json_escape(&eval_mode_label)
     );
     let _ = writeln!(out, "  }},");
+    build_receipt::BuildReceipt::current().write_json(&mut out);
 
     let _ = writeln!(out, "  \"inputs\": {{");
     write_mol_summary(

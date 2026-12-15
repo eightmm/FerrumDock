@@ -5,11 +5,13 @@ on:
     tags: ['**']
     paths:
       - 'tools/prepare_input.py'
+      - 'tools/stage_linux.py'
       - 'tools/tests/**'
       - '.github/workflows/preparation-policy.yml'
   pull_request:
     paths:
       - 'tools/prepare_input.py'
+      - 'tools/stage_linux.py'
       - 'tools/tests/**'
       - '.github/workflows/preparation-policy.yml'
 permissions:

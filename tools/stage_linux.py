@@ -85,7 +85,8 @@ def stage(path):
     if output("git", "status", "--porcelain", "--untracked-files=normal"):
         raise ValueError("stage from a clean source checkout to identify the binary revision")
     source_hash, ptx_hash = kernel_identity(ROOT)
-    env = {**os.environ, "FD_BUILD_REVISION": revision, "RUSTFLAGS": "-C target-cpu=x86-64",
+    env = {**os.environ, "FD_BUILD_REVISION": revision, "FD_PACKAGE_DIRTY": "false",
+           "RUSTFLAGS": "-C target-cpu=x86-64",
            "CFLAGS": "-O2 -march=x86-64", "CXXFLAGS": "-O2 -march=x86-64"}
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     metadata = json.loads(output("cargo", "metadata", "--locked", "--offline",
