@@ -113,7 +113,7 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   [--refine-direct none|rescore|minimize] [--refine-top-k N]
                   [--restraints-json PATH] [--init-sampler random|halton] [--overwrite]
                   [--search-evaluation-budget N]
-                  (search budget is for single-pair, single-seed CPU Vina or Vinardo MC only.
+                  (search budget is for single-pair, single-seed CPU Vina or Vinardo MC, or explicitly selected CUDA resident MC with Vina.
                    N is a positive search-only quota of at least --exhaustiveness)
   ferrumdock dock --scoring ad4 [--backend cpu|cuda] --receptor PATH --ligand PATH (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir NEW_DIR [--reference-ligand PATH]
                   (single-seed grid MC with opt00; no multi-seed, pocket-set, ensemble, resident or lga/csa)
@@ -159,11 +159,14 @@ Multi-seed v1 requires --search-strategy mc and excludes --refine-top-k,
 --restraints-json and search preconditioning.
 --refine-top-k limits refinement to that many diverse poses.
 --search-evaluation-budget N caps counted search work for one prepared pair.
-It requires --backend cpu, --search-strategy mc, one seed and Vina or Vinardo.
-N must be positive and at least --exhaustiveness. Direct refinement is counted
-separately and is outside N. Dock rejects the flag with several incompatible
-options. These include --parquet-dir, --pocket-set, ensemble inputs, resident
-search, --policy-preset legacy@1 or resident-wide@1, --restraints-json and
+It requires --search-strategy mc, one seed and either --backend cpu with Vina or
+Vinardo, or --backend cuda with explicitly selected resident MC, Vina, opt00,
+direct RMSD, --refine-direct none and random starts. N must be positive and at least
+--exhaustiveness; on CUDA it must be below 4294967295. Direct refinement is
+counted separately and is outside N. Dock rejects the flag with several
+incompatible options. These include --parquet-dir, --pocket-set, ensemble
+inputs, other resident or CUDA population search, candidate tracing,
+--policy-preset legacy@1 or resident-wide@1, --restraints-json and
 --init-sampler halton. Search preconditioning is also incompatible. This list
 is not exhaustive. Screen does not accept the flag.
 Experimental --policy-preset steric-cooperative-v1 requires an explicit
@@ -527,7 +530,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Canonical fd-result-v1 dock (dock --parquet-dir NEW_DIR --result-schema v1): available for single-seed Vina/Vinardo dock and CPU multi-seed independent MC (--seeds or --num-seeds), with --refine-direct none|rescore. Multi-seed excludes --refine-top-k, --restraints-json and search preconditioning. Preview remains the default");
     #[cfg(target_os = "linux")]
     println!("Canonical fd-result-v1 screen (screen --parquet-dir NEW_DIR --result-schema v1): available for unsharded CPU Vina/Vinardo independent MC (--search-strategy mc) with explicit --refine-direct rescore, without --refine-top-k. With --parquet-dir, --resume requires v1. Preview remains the default and needs a fresh run");
-    println!("CPU Independent MC search budget (dock --search-evaluation-budget N): available for a single-pair, single-seed CPU Vina/Vinardo MC dock. N is a positive search-only quota of at least --exhaustiveness. Direct refinement is counted separately. Not combined with --parquet-dir");
+    println!("Independent MC search budget (dock --search-evaluation-budget N): available for a single-pair, single-seed CPU Vina/Vinardo MC dock, or explicitly selected CUDA resident MC with Vina opt00, direct RMSD, random starts and no direct refinement (N below 4294967295). N is a positive search-only quota of at least --exhaustiveness. Direct refinement is counted separately. Not combined with --parquet-dir");
     println!(
         "CUDA grid build and batched local solvers (--backend cuda): {} ({})",
         if cuda.implemented {

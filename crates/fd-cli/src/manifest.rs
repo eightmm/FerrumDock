@@ -234,7 +234,7 @@ pub struct StericSummary {
     pub repulsion_grid_bytes: usize,
 }
 
-/// Opt-in CPU search features recorded in the manifest. All-default values emit
+/// Opt-in search features recorded in the manifest. All-default values emit
 /// nothing and leave `config_sha256` unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchOptInSummary {
@@ -246,8 +246,8 @@ pub struct SearchOptInSummary {
     pub init_sampler: String,
     /// `none` or `diagonal`.
     pub precondition: String,
-    /// Requested CPU MC counted search-evaluation cap. It excludes
-    /// direct refinement and is not a whole-run arm cap.
+    /// Requested search cap for CPU MC or explicit CUDA resident MC.
+    /// Any direct refinement work is accounted for separately.
     pub search_evaluation_budget: Option<usize>,
     pub cooperative: Option<Box<StericSummary>>,
 }

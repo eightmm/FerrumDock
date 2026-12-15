@@ -537,6 +537,21 @@ fn live_gpu_dock_3ptb_resident_mc_produces_feasible_poses() {
     assert!(manifest.contains("\"cuda_kernels\": \"rust\""));
     assert!(manifest.contains("\"search_execution\": \"resident-mc\""));
     assert!(manifest.contains("\"rng_policy\": \"pcg32-device-splitmix-v1\""));
+    // Even four initialization attempts plus four proposals on all four
+    // chains cannot spend 2049 evaluations at 64 per solve.
+    let (_loose_owner, loose_dir) = temp_dir("gpu-3ptb-resident-loose");
+    let loose = [&flags.concat()[..], &["--search-evaluation-budget", "2049"]].concat();
+    assert_success(&dock_box("3ptb", &loose_dir, &loose));
+    let receipt = fs::read_to_string(loose_dir.join("manifest.json")).unwrap();
+    assert!(receipt.contains("\"diagnostics\": null"));
+    assert_eq!(
+        manifest_effort(&receipt, "total_evaluations"),
+        manifest_effort(&manifest, "total_evaluations")
+    );
+    assert_eq!(
+        fs::read(loose_dir.join("poses.pdbqt")).unwrap(),
+        fs::read(dir.join("poses.pdbqt")).unwrap()
+    );
     drop(dir_owner);
 
     // Even with a single chain (--exhaustiveness 1), bounded sub-chunks harvest diverse modes.
@@ -554,6 +569,59 @@ fn live_gpu_dock_3ptb_resident_mc_produces_feasible_poses() {
         "expected sub-chunking to retain > 1 mode with 1 chain, got {}",
         single_rows.len()
     );
+
+    // Tight caps exercise even and uneven quotas, down to one call per chain.
+    let mut identities = Vec::new();
+    for cap in ["4096", "4097", "16"] {
+        let (_counted_owner, counted_dir) = temp_dir(&format!("gpu-3ptb-resident-cap-{cap}"));
+        let flags = [
+            &effort("42", "16", "256", "48")[..],
+            &resident,
+            &["--spacing", "0.5", "--search-evaluation-budget", cap],
+        ];
+        let counted = dock_box("3ptb", &counted_dir, &flags.concat());
+        assert_success(&counted);
+        verify_3ptb_outputs(&counted_dir, "cuda", "opt00");
+        let manifest = fs::read_to_string(counted_dir.join("manifest.json")).unwrap();
+        assert!(manifest.contains(&format!("\"search_evaluation_budget\": {cap}")));
+        assert!(manifest.contains("\"search_execution\": \"resident-mc\""));
+        assert_eq!(
+            manifest_effort(&manifest, "total_evaluations"),
+            cap.parse::<usize>().unwrap()
+        );
+        // Two single-step chunks plus eight suffix chunks without the cap.
+        let chunks = manifest_effort(&manifest, "batches_executed");
+        if cap == "16" {
+            assert_eq!(chunks, 1);
+            assert_eq!(manifest_effort(&manifest, "mc_proposals_completed"), 0);
+        } else {
+            assert!((3..10).contains(&chunks), "counted chunks={chunks}");
+        }
+        assert!(manifest.contains("\"diagnostics\": \"search evaluation budget exhausted\""));
+        let run_id = manifest
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("\"run_id\": "))
+            .unwrap()
+            .to_owned();
+        identities.push(run_id);
+    }
+    assert_ne!(identities[0], identities[1]);
+    assert_ne!(identities[0], identities[2]);
+    assert_ne!(identities[1], identities[2]);
+    let (_empty_owner, empty_dir) = temp_dir("gpu-3ptb-resident-tiny-box");
+    let tiny = [
+        &effort("42", "1", "1", "8")[..],
+        &resident,
+        &["--spacing", "0.5", "--search-evaluation-budget", "1"],
+    ];
+    let empty = dock_3ptb_at("0,0,0", "2,2,2", &empty_dir, &tiny.concat());
+    assert_eq!(empty.status.code(), Some(1));
+    let receipt = fs::read_to_string(empty_dir.join("manifest.json")).unwrap();
+    assert!(receipt.contains("\"status\": \"no_valid_pose\""));
+    assert_eq!(manifest_effort(&receipt, "total_evaluations"), 1);
+    assert_eq!(manifest_effort(&receipt, "num_modes_written"), 0);
+    assert!(!empty_dir.join("poses.pdbqt").exists());
+    assert!(!empty_dir.join("poses.sdf").exists());
 }
 
 #[test]
@@ -2076,14 +2144,71 @@ fn search_evaluation_budget_rejects_invalid_and_incompatible_requests() {
         assert!(stderr.contains(needle), "{extra:?}: {stderr}");
         assert!(!dir.exists(), "{extra:?} wrote output");
     }
-    // CUDA is rejected at parse time, before device discovery.
-    let (_dir_owner, dir) = temp_dir("seb-cuda");
-    let output = dock_box(
-        "3ptb",
-        &dir,
-        &["--backend", "cuda", "--search-evaluation-budget", "99"],
-    );
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("requires --backend cpu"));
-    assert!(!dir.exists());
+    // Incompatible CUDA options fail before device discovery.
+    let cuda_cases: &[(&str, &[&str], &str)] = &[
+        ("99", &[], "requires --backend cpu"),
+        ("4294967295", &["--resident-mc"], "below u32::MAX"),
+        ("7", &["--resident-mc"], "below --exhaustiveness"),
+        ("x", &["--resident-mc"], "positive integer"),
+        ("99", &["--resident-mc", "--optimizer", "opt01"], "opt00"),
+        ("99", &["--resident-mc", "--scoring", "vinardo"], "Vina"),
+        (
+            "99",
+            &["--resident-mc", "--refine-direct", "rescore"],
+            "--refine-direct none",
+        ),
+        (
+            "99",
+            &["--resident-mc", "--rmsd-metric", "symmetry"],
+            "direct RMSD",
+        ),
+        ("99", &["--resident-mc", "--seeds", "1,2"], "single seed"),
+        (
+            "99",
+            &["--resident-mc", "--init-sampler", "halton"],
+            "--init-sampler",
+        ),
+        (
+            "99",
+            &["--resident-mc", "--device-diversity"],
+            "--device-diversity",
+        ),
+        (
+            "99",
+            &["--resident-mc", "--audit-resident-mc-candidates"],
+            "candidate tracing",
+        ),
+        (
+            "99",
+            &["--resident-mc", "--audit-resident-mc-admit-final-current"],
+            "candidate tracing",
+        ),
+        (
+            "99",
+            &["--policy-preset", "resident-wide@1"],
+            "explicit --backend cuda --resident-mc",
+        ),
+        (
+            "99",
+            &["--resident-mc", "--parquet-dir", "x"],
+            "--parquet-dir",
+        ),
+    ];
+    for &(cap, extra, needle) in cuda_cases {
+        let (_dir_owner, dir) = temp_dir("seb-cuda");
+        let mut args = vec![
+            "--backend",
+            "cuda",
+            "--exhaustiveness",
+            "8",
+            "--search-evaluation-budget",
+            cap,
+        ];
+        args.extend_from_slice(extra);
+        let output = dock_box("3ptb", &dir, &args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{extra:?}: {stderr}");
+        assert!(stderr.contains(needle), "{extra:?}: {stderr}");
+        assert!(!dir.exists(), "{extra:?} wrote output");
+    }
 }
