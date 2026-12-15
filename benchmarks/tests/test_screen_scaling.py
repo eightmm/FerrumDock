@@ -473,6 +473,7 @@ class Qualification(unittest.TestCase):
                             scaling.digest(scaling.ROOT / "kernels/rust-ptx/fd_cuda_kernels.ptx"))
                 return 0, 1.0, {}
 
+            valid = dict(valid, routing="single-device", device_ordinals=[0])
             args = types.SimpleNamespace(gpus=1, repeats=1, tasks_per_gpu=4, binary=Path(sys.executable))
             with mock.patch.object(scaling, "physical_devices", return_value=[]), \
                     mock.patch.object(scaling, "_run_child", screen), \
@@ -584,7 +585,7 @@ class Qualification(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "never-launched"
             binary.write_bytes(b"")
-            for fail, expected_rc in [("", 0), ("dynamic", 1)]:
+            for fail, expected_rc in [("", 0), ("dynamic", 1), ("mislabel", 1)]:
                 observed = []
 
                 def screen(cmd, log_path):
@@ -593,16 +594,20 @@ class Qualification(unittest.TestCase):
                     trial = len(observed) + 1
                     observed.append(dict(host_peak_rss_bytes=(10 - trial) << 20, user_cpu_seconds=trial / 4,
                                          system_cpu_seconds=trial / 8, cpu_affinity=[trial]))
-                    if fail and option.get("--device-schedule") == fail:
+                    if fail == "dynamic" and option.get("--device-schedule") == fail:
                         return 7, trial / 2, observed[-1]
                     planned = scaling.read_json(Path(option["--manifest"]))["tasks"]
                     width = len(option["--devices"].split(","))
+                    routing, ordinals = scaling.requested_routing(cmd)
+                    if fail == "mislabel" and routing == "dynamic-work-queue":
+                        routing = "static-estimated-work-shards"
                     emit_screen(Path(option["--out-dir"]), planned,
                                 [i % width for i in range(len(planned))], Ellipsis, ptx,
-                                dict(backend="cuda", devices=width), tasks_total=len(planned))
+                                dict(backend="cuda", devices=width, routing=routing,
+                                     device_ordinals=ordinals), tasks_total=len(planned))
                     return 0, trial / 2, observed[-1]
 
-                out = Path(tmp) / f"run{expected_rc}"
+                out = Path(tmp) / f"run-{fail or 'ok'}"
                 argv = ["screen_scaling.py", "--binary", str(binary), "--out", str(out),
                         "--gpus", "2", "--repeats", "1", "--tasks-per-gpu", "4"]
                 with mock.patch.object(sys, "argv", argv), \
@@ -622,12 +627,47 @@ class Qualification(unittest.TestCase):
                         [(r["mode"], r["schedule"], r["gpu_count"]) for r in report["summary"]],
                         [(m, s, n) for m in ("strong", "weak")
                          for s, n in (("static", 1), ("static", 2), ("dynamic", 2))])
+                elif fail == "mislabel":
+                    # Dynamic scheduling was requested but static routing was reported.
+                    self.assertEqual(report["trial_counts"], dict(started=3, passed=2, failed=1))
+                    self.assertEqual(rows[-1]["schedule"], "dynamic")
+                    self.assertEqual(rows[-1]["status"], "failed")
+                    for key in ("tasks_completed", "completed_per_device", "throughput"):
+                        self.assertNotIn(key, rows[-1])
+                    self.assertNotIn("summary", report)
                 else:
                     self.assertEqual(report["trial_counts"], dict(started=3, passed=2, failed=1))
                     self.assertEqual((rows[-1]["status"], rows[-1]["exit_code"]), ("failed", 7))
                     for key in ("tasks_completed", "completed_per_device", "throughput"):
                         self.assertNotIn(key, rows[-1])
                     self.assertNotIn("summary", report)
+
+    def test_reported_routing_and_device_ordinals_must_match_the_command(self):
+        planned = scaling.tasks(2)
+        dynamic = ["--devices", "0,1", "--device-schedule", "dynamic"]
+        expected = scaling.requested_routing(["screen"] + dynamic)
+        self.assertEqual(expected, ("dynamic-work-queue", [0, 1]))
+        self.assertEqual(scaling.requested_routing(["s", "--devices", "0"]), ("single-device", [0]))
+        good = dict(backend="cuda", devices=2, routing="dynamic-work-queue", device_ordinals=[0, 1])
+        bad = [dict(good, routing="static-estimated-work-shards"), dict(good, routing="single-device"),
+               {k: v for k, v in good.items() if k != "routing"},
+               {k: v for k, v in good.items() if k != "device_ordinals"},
+               *[dict(good, device_ordinals=value) for value in
+                 ([1, 0], [0, 0], [0], [0, 1, 2], [True, 1], [0.0, 1], ["0", "1"], None, 0)]]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            emit_screen(root, planned, [0, 1], Ellipsis, "hash", good, tasks_total=2)
+            scaling.audit(root, planned, 2, "hash", require_native=True, expected_routing=expected)
+            for configuration in bad:
+                emit_screen(root, planned, [0, 1], Ellipsis, "hash", configuration, tasks_total=2)
+                with self.subTest(configuration=configuration), \
+                        self.assertRaisesRegex(ValueError, "did not report routing"):
+                    scaling.audit(root, planned, 2, "hash", require_native=True,
+                                  expected_routing=expected)
+                # Legacy callers that pass no expectation are unchanged.
+                scaling.audit(root, planned, 2, "hash", require_native=True)
+        with self.assertRaises(ValueError):
+            scaling.requested_routing(["s", "--devices", "0,1"])
 
     def test_efficiency_uses_the_single_gpu_baseline_for_each_mode(self):
         trials = [dict(mode=m, schedule=s, gpu_count=n, throughput=r)
