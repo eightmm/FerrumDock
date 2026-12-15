@@ -4316,6 +4316,22 @@ fn publish_parquet(
     preview.publish(tasks.len(), all_completed)
 }
 
+/// Moves the items `pending` accepts to the front, in their original order, and
+/// returns how many there are. The order of the remaining items is unspecified.
+fn lead_pending<T, E>(
+    items: &mut [T],
+    mut pending: impl FnMut(&mut T) -> Result<bool, E>,
+) -> Result<usize, E> {
+    let mut lead = 0;
+    for index in 0..items.len() {
+        if pending(&mut items[index])? {
+            items.swap(lead, index);
+            lead += 1;
+        }
+    }
+    Ok(lead)
+}
+
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     let started = Instant::now();
     if args.iter().any(|arg| arg == "--merge-shards") {
@@ -4375,10 +4391,9 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             indices.next();
             true
         });
-        let expected: Vec<_> = tasks
-            .iter()
-            .map(|task| (task.ordinal, task.id.as_str()))
-            .collect();
+        if cfg.shard_count > 1 {
+            tasks.shrink_to_fit();
+        }
         if let Some(path) = cfg.parquet_dir.as_deref().filter(|_| cfg.canonical_results) {
             // A new journal never adopts an existing dataset: refuse before
             // creating any output. A root without a journal log (even with a
@@ -4388,7 +4403,13 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
                 result_dataset::check_destination(path, &out_dir).map_err(usage_err)?;
             }
         }
-        let journal = journal::Journal::open(&out_dir, &plan, &expected).map_err(exec_err)?;
+        let journal = {
+            let expected: Vec<_> = tasks
+                .iter()
+                .map(|task| (task.ordinal, task.id.as_str()))
+                .collect();
+            journal::Journal::open(&out_dir, &plan, &expected).map_err(exec_err)?
+        };
         if let Some(preview) = &cfg.parquet_preview {
             if journal.is_canonical() {
                 parquet::Preview::bind_journal(preview, journal.run_id()).map_err(|e| {
@@ -4408,34 +4429,28 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             // durable commitment and is never adopted or replaced.
             result_dataset::check_destination(path, &out_dir).map_err(usage_err)?;
         }
-        let mut pending = Vec::new();
-        for task in &tasks {
+        let pending = lead_pending(&mut tasks, |task| {
             if let Some(terminal) = journal.terminal(task.ordinal) {
                 restored.insert(
                     task.ordinal,
                     screen_journal::decode(terminal).map_err(exec_err)?,
                 );
-            } else {
-                let mut task = task.clone();
-                task.journal_attempt = journal.next_attempt(task.ordinal);
-                task.dock.out_dir = journal
-                    .stage_path(task.ordinal, task.journal_attempt)
-                    .to_string_lossy()
-                    .into_owned();
-                pending.push(task);
+                return Ok(false);
             }
-        }
+            task.journal_attempt = journal.next_attempt(task.ordinal);
+            task.dock.out_dir = journal
+                .stage_path(task.ordinal, task.journal_attempt)
+                .to_string_lossy()
+                .into_owned();
+            Ok::<_, (u8, String)>(true)
+        })?;
         cfg.journal = Some(std::sync::Arc::new(std::sync::Mutex::new(journal)));
         pending
     } else {
         check_legacy_output(&cfg, &out_dir, &tasks)?;
-        Vec::new()
+        tasks.len()
     };
-    let pending = if cfg.resume {
-        pending.as_slice()
-    } else {
-        tasks.as_slice()
-    };
+    let pending = &tasks[..pending];
 
     if !pending.is_empty() && cfg.backend == BackendKind::Cuda && cfg.devices.len() > 1 {
         let visible = probe_cuda_devices()
@@ -4533,6 +4548,9 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             ));
         }
         (outcome.records, outcome.assigned_devices) = restored.into_values().unzip();
+        // Records are in ordinal order again; every later consumer pairs them
+        // with tasks by position.
+        tasks.sort_unstable_by_key(|task| task.ordinal);
     }
     let mut telemetry = summarize_telemetry(&outcome, total_ms);
     if let Some((completed, evaluations, accounted_ms)) = invocation_rates {
@@ -4774,6 +4792,176 @@ mod tests {
         assert_eq!(events.matches(r#""kind":"committed""#).count(), 2);
         let report = fs::read_to_string(output.join("batch_manifest.json")).unwrap();
         assert!(report.contains(r#""verified_tasks_reused": 1"#));
+    }
+
+    #[test]
+    fn lead_pending_keeps_pending_order_for_every_done_set() {
+        for count in 0..=5usize {
+            for done in 0..1u32 << count {
+                let original: Vec<_> = (0..count).collect();
+                let mut items = original.clone();
+                let lead = lead_pending(&mut items, |item| Ok::<_, ()>(done & (1 << *item) == 0));
+                let expected: Vec<_> = original
+                    .iter()
+                    .copied()
+                    .filter(|item| done & (1 << item) == 0)
+                    .collect();
+                assert_eq!(items[..lead.unwrap()], expected, "{count} {done:b}");
+                items.sort_unstable();
+                assert_eq!(items, original, "{count} {done:b}");
+            }
+        }
+    }
+
+    /// Resume with arbitrary tasks already committed but no finalized batch.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resume_with_interleaved_commits_matches_a_fresh_screen_in_manifest_order() {
+        let _guard = journal::JOURNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch = Scratch::new("fd-screen-journal-interleaved");
+        let dir = &scratch.0;
+        let fixture = format!(
+            "{}/../../fixtures/pdb_complexes/3ptb",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        // Distinct seeds and two preparation failures expose any mispairing of
+        // a task with another task's record.
+        let ids = ["a", "b", "c", "d", "e"];
+        let entries = ids.iter().zip(3..).map(|(id, seed)| {
+            let entry = seeded_3ptb_entry(&fixture, id, seed);
+            if matches!(*id, "c" | "d") {
+                entry.replace("ligand.fdmol", "absent.fdmol")
+            } else {
+                entry
+            }
+        });
+        let manifest_text = format!("[{}]", entries.collect::<Vec<_>>().join(","));
+        let manifest = dir.join("request.json");
+        fs::write(&manifest, &manifest_text).unwrap();
+        let args = |out: &Path| {
+            [
+                "--manifest",
+                manifest.to_str().unwrap(),
+                "--out-dir",
+                out.to_str().unwrap(),
+                "--resume",
+                "--exhaustiveness",
+                "1",
+                "--mc-steps",
+                "2",
+                "--local-evals",
+                "16",
+                "--spacing",
+                "1",
+                "--cpu-threads",
+                "1",
+                "--num-modes",
+                "1",
+            ]
+            .map(str::to_owned)
+        };
+        // Everything but timing and grid-cache reuse, which depend on the run.
+        let rows = |out: &Path| -> Vec<Vec<String>> {
+            fs::read_to_string(out.join("batch_summary.tsv"))
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let cells: Vec<_> = line.split('\t').map(str::to_owned).collect();
+                    [&cells[..6], &cells[8..]].concat()
+                })
+                .collect()
+        };
+        let task_lines = |out: &Path| -> Vec<String> {
+            fs::read_to_string(out.join("batch_manifest.json"))
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.split_once("\"seed\":"))
+                .map(|(_, tail)| tail.split(',').next().unwrap().trim().to_owned())
+                .collect()
+        };
+
+        let fresh = dir.join("fresh");
+        let failed = run(&args(&fresh)).unwrap_err();
+        let expected = rows(&fresh);
+        assert_eq!(expected.len(), ids.len() + 1);
+        let seeds = task_lines(&fresh);
+        assert_eq!(seeds.len(), ids.len());
+
+        for (case, committed) in [&[][..], &[1, 3], &[0, 4], &[0, 1, 2, 3, 4]]
+            .into_iter()
+            .enumerate()
+        {
+            let out = dir.join(format!("case-{case}"));
+            {
+                let mut cfg = parse_args(&args(&out)).unwrap();
+                let mut tasks = parse_manifest(&manifest_text, dir, &cfg).unwrap();
+                let plan = screen_journal::plan(&cfg, &mut tasks).unwrap();
+                let listed: Vec<_> = tasks
+                    .iter()
+                    .map(|task| (task.ordinal, task.id.as_str()))
+                    .collect();
+                let journal = journal::Journal::open(&out, &plan, &listed).unwrap();
+                let mut done = Vec::new();
+                for &ordinal in committed {
+                    let mut def = tasks[ordinal].clone();
+                    def.journal_attempt = 1;
+                    def.dock.out_dir = journal
+                        .stage_path(ordinal, 1)
+                        .to_string_lossy()
+                        .into_owned();
+                    done.push(def);
+                }
+                cfg.journal = Some(std::sync::Arc::new(std::sync::Mutex::new(journal)));
+                if !done.is_empty() {
+                    let outcome = drive(&cfg, &done, None).unwrap();
+                    for (def, record) in done.iter().zip(outcome.records) {
+                        screen_journal::commit(&cfg, def, record, None).unwrap();
+                    }
+                }
+                // An interrupted attempt of a pending task is retried.
+                if case == 1 {
+                    let mut def = tasks[2].clone();
+                    def.journal_attempt = 1;
+                    screen_journal::intent(&cfg, &def).unwrap();
+                }
+            }
+            assert!(!out.join("batch_manifest.json").exists());
+
+            assert_eq!(run(&args(&out)).unwrap_err(), failed, "case {case}");
+            assert_eq!(rows(&out), expected, "case {case}");
+            assert_eq!(task_lines(&out), seeds, "case {case}");
+            for id in ["a", "b", "e"] {
+                let poses = Path::new("tasks").join(id).join("poses.pdbqt");
+                assert_eq!(
+                    fs::read(out.join(&poses)).unwrap(),
+                    fs::read(fresh.join(&poses)).unwrap(),
+                    "case {case}: {id}"
+                );
+            }
+            let report = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
+            assert!(report.contains(&format!(r#""verified_tasks_reused": {}"#, committed.len())));
+            let events = fs::read_to_string(out.join("journal.jsonl")).unwrap();
+            assert_eq!(events.matches(r#""kind":"committed""#).count(), ids.len());
+            assert_eq!(
+                journal_attempt_spent(&events, "c").len(),
+                if case == 1 { 2 } else { 1 }
+            );
+        }
+
+        // A shard that owns no task still finalizes an empty batch.
+        fs::write(
+            &manifest,
+            format!("[{}]", seeded_3ptb_entry(&fixture, "a", 3)),
+        )
+        .unwrap();
+        let empty = dir.join("empty");
+        let mut shard = args(&empty).to_vec();
+        shard.extend(["--shard-index", "1", "--shard-count", "2"].map(str::to_owned));
+        run(&shard).unwrap();
+        assert_eq!(rows(&empty).len(), 1);
+        assert!(task_lines(&empty).is_empty());
     }
 
     /// Cells of every canonical row by table, ignoring the columns derived
