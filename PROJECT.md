@@ -18,6 +18,17 @@ Read the repository rules and check the current revision before using this
 snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan.md),
 [Detailed backlog](docs/implementation-backlog.md), [Decision register](docs/open-decisions.md)
 
+## Verified state — 2026-12-15, CUDA AD4 grid scoring
+
+Experimental native analytic-grid `score-complex --scoring ad4 --backend cuda`
+passed CPU FP64 fixed-pose comparisons on RTX 5070 Ti and RTX 4070 Ti SUPER.
+The maximum error on the two timed fixtures was 0.0004261 kcal/mol. The
+pinned 1IEP imported-map oracle remained within 0.000043 kcal/mol of AutoDock
+4.2.6 intermolecular scores. The RTX 4070 Ti SUPER CR-06 Vina control still
+fails the thread/warp mean-energy bound. AD4 multi-seed docking, screening
+and resident search remain open.
+[CUDA AD4 evidence](benchmarks/results/ad4_cuda_2026-12-15/RESULTS.md)
+
 ## Verified state — 2026-12-14, through #298
 
 - After the Wave 4 checkpoint, main took 21 merges from #287 to #298, ending at `fb1cb16d` (#298,

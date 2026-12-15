@@ -32,6 +32,15 @@ AutoGrid maps remain available through the CPU CLI and the validated CUDA
 library constructor.
 [CLI command](../cli-and-artifacts.md#cuda-ad4-analytic-grid-scoring)
 
+On 2026-12-15, Slurm jobs 4214 and 4215 passed the CLI grid score, AD4 grid
+minimize and single-seed dock lanes on RTX 5070 Ti and RTX 4070 Ti SUPER.
+Both devices passed the separate classical 1IEP imported-map comparison.
+The timed 3PTB and 10GS fixtures agreed with CPU FP64 within 0.001 kcal/mol.
+The RTX 4070 Ti SUPER CR-06 Vina control remains failing. The device traces
+cover kernel and transfer time and transfer sizes. Hardware counter access
+was denied on both devices.
+[Exact results and reproducibility](../../benchmarks/results/ad4_cuda_2026-12-15/RESULTS.md)
+
 | Item | State |
 | --- | --- |
 | Prepared AD4 chemistry | `fd_chem::ad4::PreparedAd4`: every atom (hydrogens included) becomes an `Ad4Site` from its declared AD4 type and finite partial charge, unknown types and non-finite charges or coordinates are errors, ligand intra pairs are the variable-distance pairs left by `is_excluded_intra_pair` (1-2, 1-3, 1-4, same rigid fragment and fixed-distance pairs excluded; AutoDock 4's `include_1_4_interactions` is off by default upstream, which has **not** been checked here), torsion count is `reported_torsdof` else the active count. Evaluators require the exact prepared ligand (digest of its complete state). |

@@ -1,0 +1,27 @@
+{
+  "commit": "f30c3e3c91687a1a1908178350a4a39d979c82fe",
+  "binary_sha256": "95604b8dcc3c06b32faead3238e4fa648d9d5880ddc46097c22c5d7188217380",
+  "bundled_ptx": {
+    "path": "kernels/rust-ptx/fd_cuda_kernels.ptx",
+    "sha256": "bbd56e18b4f32c31d7ebf1887c3335be696ed799e1aea9010c80f9bfa46daa2a",
+    "manifest_sha256": "66c6dbfaa0a2a95f9a44e4081703c2e067db0f57184c486eee45a8ac06168a5d",
+    "ptx_isa_version": "7.0",
+    "ptx_target": "sm_75",
+    "source_sha256": "535bae848f3ef4ae8e99f943a8ebaf4c8224e74ed440e488ec05b09805902d60",
+    "kernel_compiler_revision": "32b93c104dc6e6445a9884f8e16f4862f2da951f",
+    "kernel_rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "kernel_rustup_toolchain": "1.99.1"
+  },
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.1\nLLVM version: 23.1.5",
+  "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+  "slurm_job_id": "4214",
+  "slurm_node": "server3",
+  "cpu_affinity": [
+    16
+  ],
+  "cuda_visible_devices": "0",
+  "slurm_step_gpus": "0",
+  "driver_max_cuda_version_reported_by_smi": "13.2",
+  "gpu_inventory_csv": "index, name, driver_version, compute_cap, memory.total [MiB]\n0, NVIDIA GeForce RTX 5070 Ti, 595.99.02, 12.0, 16303 MiB",
+  "oracle_fixture_supplied": true
+}

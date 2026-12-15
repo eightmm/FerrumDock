@@ -31,10 +31,12 @@ parameters. Repeated throughput and docking quality are unmeasured.
 
 | Slurm / GPU | Fixture | CPU FP64 inter (kcal/mol) | CUDA inter (kcal/mol) | Absolute difference | CPU / CUDA wall (s) |
 | --- | --- | ---: | ---: | ---: | ---: |
+| 4214 / RTX 5070 Ti | 3PTB | −2.205446957427 | −2.205447196960 | 0.000000240 | 3.0521 / 0.3977 |
+| 4214 / RTX 5070 Ti | 10GS | 2167.739320013253 | 2167.739746093750 | 0.000426080 | 3.6642 / 0.5108 |
 | 4215 / RTX 4070 Ti SUPER | 3PTB | −2.205446957427 | −2.205447196960 | 0.000000240 | 4.5272 / 0.3584 |
 | 4215 / RTX 4070 Ti SUPER | 10GS | 2167.739320013253 | 2167.739746093750 | 0.000426080 | 5.4750 / 0.4561 |
 
-Job 4215 passed both timed comparisons and the live compact-box regression
+Jobs 4214 and 4215 passed all four timed comparisons and both live compact-box regressions
 at the same 0.001 kcal/mol threshold. Job 4216 independently checked the
 wide and compact cases on the RTX 4070 Ti SUPER, including bit-identical
 energy terms with and without derivatives, finite gradients in prepared
@@ -43,15 +45,16 @@ atom order, and closed faces and immediate outside rejection on a native
 kcal/mol. The large positive wide-box 10GS score is a close-contact
 numerical stress case.
 
-**Blackwell validation is pending.** Job 4214 targets server3, RTX 5070 Ti,
-with the same source, fixtures and tolerances. Both server3 GPUs were
-occupied when the job was submitted. The earlier server3 job 4198 used
-the pre-repair PTX, passed its CUDA crate control and timed score pairs, and
-failed the compact 10GS regression described below.
+Job 4214 ran on server3, RTX 5070 Ti. Job 4215 ran on server1, RTX 4070
+Ti SUPER. The release binary SHA-256 matched across both builds
+(`95604b8dcc3c06b32faead3238e4fa648d9d5880ddc46097c22c5d7188217380`).
+The earlier server3 job 4198 used the pre-repair PTX, passed its CUDA
+crate control and timed scores, and failed the compact 10GS regression
+described below.
 
 ### Independent classical map check
 
-On job 4215, the pinned 1IEP CPU and CUDA imported-map tests each passed
+On both final GPU jobs, the pinned 1IEP CPU and CUDA imported-map tests each passed
 their three translations against separately recorded AutoDock 4.2.6
 `epdb` intermolecular scores. The largest absolute CUDA difference was
 0.0000429535 kcal/mol. This evidence covers rigid poses on the supplied
@@ -76,7 +79,8 @@ map lookup retain their existing arithmetic. Both fixture boxes and the
 0.001 kcal/mol tolerance were retained. Job 4204, queued for the intermediate
 revision, was cancelled before execution.
 
-The RTX 4070 Ti SUPER `fd-cuda` control on job 4215 had 203 passes and the
+The RTX 5070 Ti `fd-cuda` control passed all 204 tests. The RTX 4070 Ti
+SUPER control had 203 passes and the
 known CR-06 failure on 1HSG, opt00, batch 16. Thread and warp mean energies
 were −16.014291003346443 and −16.2478546500206 kcal/mol, an absolute
 difference of 0.2335636 kcal/mol against the 0.2 bound. Its CPU FP64 endpoint
@@ -96,13 +100,18 @@ is confined to the AD4 fixed-pose kernel.
 
 ### 3PTB GPU trace
 
-On the RTX 4070 Ti SUPER (driver 595.99.02, compute capability 8.9), the
+Both GPUs used driver 595.99.02, advertising CUDA 13.2. On the RTX 5070
+Ti (compute capability 12.0), the trace recorded 47.258 ms for grid
+construction and 26.560 µs for pose evaluation. It recorded 2.044 MB in 11
+uploads (83.041 µs) and 1.930 MB in two downloads (68.129 µs).
+
+On the RTX 4070 Ti SUPER (compute capability 8.9), the
 Nsight Systems trace captured 52.014 ms for analytic grid construction and
 20.864 µs for fixed-pose evaluation. The trace recorded 2.044 MB uploaded
 over 11 transfers (92.066 µs of transfer time) and 1.930 MB downloaded over
 two transfers (76.129 µs). These are device-stage observations from one
 profiled invocation. The SM89 grid entry assembled with 48 registers per
-thread and no spills. The assigned device denied Nsight Compute performance
+thread and no spills. Both devices denied Nsight Compute performance
 counter access (`ERR_NVGPUCTRPERM`), leaving achieved occupancy and kernel
 DRAM throughput unmeasured.
 
@@ -112,7 +121,8 @@ the 424-test benchmark suite (4 skipped).
 
 [Slurm script](score_grid.sbatch) · [Runner](score_grid.py) ·
 [Slurm accounting](grid-score/slurm-accounting.tsv) ·
-[RTX 4070 Ti SUPER exact run](grid-score/final/rtx4070tisuper/score-complex.json) ·
+[RTX 5070 Ti run](grid-score/final/rtx5070ti/score-complex.json) ·
+[RTX 4070 Ti SUPER run](grid-score/final/rtx4070tisuper/score-complex.json) ·
 [Environment and binary hash](grid-score/final/rtx4070tisuper/environment.json) ·
 [Workspace results](grid-score/workspace-summary.json) · [Checksums](SHA256SUMS)
 
