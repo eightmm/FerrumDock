@@ -45,7 +45,27 @@ pub(super) struct Chi {
     pub moving: Vec<usize>,
 }
 impl Chi {
+    fn check_len(&self, len: usize, moving: bool) -> Result<(), String> {
+        let largest = self
+            .quad
+            .iter()
+            .chain(if moving {
+                self.moving.iter()
+            } else {
+                [].iter()
+            })
+            .copied()
+            .max()
+            .unwrap_or(0);
+        if largest >= len {
+            return Err(format!(
+                "coordinates have {len} atoms but the group uses atom index {largest}"
+            ));
+        }
+        Ok(())
+    }
     pub fn value(&self, xyz: &[Vec3]) -> Result<f64, String> {
+        self.check_len(xyz.len(), false)?;
         let [a, b, c, d] = self.quad.map(|i| xyz[i]);
         let unit = |v: Vec3| {
             v.try_normalize(1e-9)
@@ -57,15 +77,32 @@ impl Chi {
         Ok(axis.dot(left.cross(right)).atan2(left.dot(right)))
     }
     pub fn rotate(&self, xyz: &mut [Vec3], target: f64) -> Result<(), String> {
+        if !target.is_finite() {
+            return Err("chi target must be finite".into());
+        }
+        self.check_len(xyz.len(), true)?;
         let angle = wrap(target - self.value(xyz)?);
         let pivot = xyz[self.quad[2]];
         let axis = (pivot - xyz[self.quad[1]])
             .try_normalize(1e-9)
             .map_err(|e| e.to_string())?;
         let (sin, cos) = angle.sin_cos();
-        for &i in &self.moving {
-            let r = xyz[i] - pivot;
-            xyz[i] = pivot + r * cos + axis.cross(r) * sin + axis * (axis.dot(r) * (1. - cos));
+        let rotated: Vec<Vec3> = self
+            .moving
+            .iter()
+            .map(|&i| {
+                let r = xyz[i] - pivot;
+                pivot + r * cos + axis.cross(r) * sin + axis * (axis.dot(r) * (1. - cos))
+            })
+            .collect();
+        if rotated
+            .iter()
+            .any(|p| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()))
+        {
+            return Err("rotation produced non-finite coordinates".into());
+        }
+        for (&i, p) in self.moving.iter().zip(rotated) {
+            xyz[i] = p;
         }
         Ok(())
     }
@@ -537,6 +574,25 @@ pub(super) fn verify(
     xyz: &[Vec3],
     residue: &Residue,
 ) -> Result<(), String> {
+    if xyz.len() != mol.atoms.len() {
+        return Err(format!(
+            "coordinates have {} atoms but the molecule has {}",
+            xyz.len(),
+            mol.atoms.len()
+        ));
+    }
+    if let Some(&index) = residue
+        .members
+        .iter()
+        .chain(&residue.chis[0].moving)
+        .chain(&residue.chis[0].quad)
+        .find(|&&i| i >= mol.atoms.len())
+    {
+        return Err(format!(
+            "residue atom index {index} is outside the {} prepared atoms",
+            mol.atoms.len()
+        ));
+    }
     let mut adj = vec![Vec::new(); mol.atoms.len()];
     for b in &mol.bonds {
         adj[b.atom_a].push((b.atom_b, b));

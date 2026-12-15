@@ -637,6 +637,28 @@ mod joint_tests {
     }
 
     #[test]
+    fn group_calls_reject_short_slices_and_non_finite_targets_without_mutation() {
+        let mol = mini(MINI);
+        let declared: BTreeSet<usize> = [107, 108].map(|s| mol.serial_to_index[&s]).into();
+        let group = &single_chi_groups(&mol, &declared).unwrap()[0];
+        let xyz: Vec<_> = mol.atoms.iter().map(|a| a.raw.position_angstrom).collect();
+        let last_moving = *group.moving_atoms().last().unwrap();
+        let short = &xyz[..last_moving];
+        assert!(group.chi_atoms().iter().all(|&i| i < short.len()));
+        assert!(group.chi(&xyz[..1]).is_err());
+        let mut copy = short.to_vec();
+        assert!(group.rotate(&mut copy, 0.5).is_err());
+        assert_eq!(copy, short);
+        assert!(group.verify(&mol, short).is_err());
+        let mut full = xyz.clone();
+        for target in [f64::NAN, f64::INFINITY] {
+            assert!(group.rotate(&mut full, target).is_err());
+            assert_eq!(full, xyz);
+        }
+        group.verify(&mol, &xyz).unwrap();
+    }
+
+    #[test]
     fn verify_rejects_a_rotation_that_reaches_a_metal() {
         let mol = mini(MINI);
         let declared: BTreeSet<usize> = [107, 108].map(|s| mol.serial_to_index[&s]).into();
