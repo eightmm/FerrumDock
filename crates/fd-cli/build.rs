@@ -160,6 +160,44 @@ const HOST_ABI_MODULES: [&str; 2] = [
     "device/fd-cuda-kernels/src/neighbor_abi.rs",
 ];
 
+/// Modules declared `#[cfg(test)]` whose own first line repeats that guard, so
+/// rustc drops the whole file from every build without the `test` cfg.
+pub(crate) const TEST_ONLY_SOURCES: [&str; 6] = [
+    "crates/fd-chem/src/prepared_tests.rs",
+    "crates/fd-chem/src/scoring_tests.rs",
+    "crates/fd-chem/src/sidechains/tests.rs",
+    "crates/fd-optim/src/mc_search/replica/steric/tests.rs",
+    "crates/fd-optim/src/mc_search/replica/tests.rs",
+    "crates/fd-optim/src/mc_search/restart/tests.rs",
+];
+
+/// Whether this build might compile `#[cfg(test)]` code. Any flag mentioning
+/// `test` and any unread `@argfile` count: a false positive only splits identities.
+pub(crate) fn test_cfg_possible(cargo_cfg_test: bool, flags: &str) -> bool {
+    cargo_cfg_test || flags.contains("test") || flags.contains('@')
+}
+
+/// `path:sha256` lines for the receipt (every file) and for the preparation ID,
+/// which omits a listed test-only file while its guard is in force.
+pub(crate) fn source_digests(root: &Path, files: &[PathBuf], test_cfg: bool) -> (String, String) {
+    let (mut receipt, mut preparation) = (String::new(), String::new());
+    for file in files {
+        let relative = file.strip_prefix(root).expect("workspace-relative input");
+        let bytes = fs::read(file).expect("read preparation fingerprint input");
+        let line = format!("{}:{}\n", relative.display(), sha256::sha256_hex(&bytes));
+        let test_only = !test_cfg
+            && TEST_ONLY_SOURCES
+                .iter()
+                .any(|path| relative == Path::new(path))
+            && bytes.starts_with(b"#![cfg(test)]\n");
+        if !test_only {
+            preparation.push_str(&line);
+        }
+        receipt.push_str(&line);
+    }
+    (receipt, preparation)
+}
+
 fn main() {
     let here = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let root = here.join("../..").canonicalize().expect("workspace root");
@@ -186,32 +224,28 @@ fn main() {
         }
     }
     files.sort();
-    let digest_line = |file: &Path| {
-        let relative = file.strip_prefix(&root).expect("workspace-relative input");
-        let bytes = fs::read(file).expect("read preparation fingerprint input");
-        format!("{}:{}\n", relative.display(), sha256::sha256_hex(&bytes))
-    };
-    let mut sources: String = files.iter().map(|file| digest_line(file)).collect();
-    let mut material = format!("fd-native-prep-build-v1\n{sources}");
+    // Effective Cargo-provided rustc flags change generated numerics (e.g. opt-level,
+    // target-cpu) without altering the settings below. Only a digest is recorded;
+    // the raw flags are never emitted. Path remapping is ignored (see
+    // `identity_flags`); other path-bearing flags remain literal configuration.
+    let flags = identity_flags(&env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default());
+    let test_cfg = test_cfg_possible(env::var_os("CARGO_CFG_TEST").is_some(), &flags);
+    let (mut sources, preparation) = source_digests(&root, &files, test_cfg);
+    let mut material = format!("fd-native-prep-build-v1\n{preparation}");
     let mut modules = Vec::new();
     for name in HOST_ABI_MODULES {
         collect(&root.join(name), &mut modules);
     }
-    sources.extend(modules.iter().map(|file| digest_line(file)));
+    sources.push_str(&source_digests(&root, &modules, test_cfg).0);
     // The receipt also covers the embedded PTX; the preparation ID does not.
     let ptx = root.join("kernels/rust-ptx/fd_cuda_kernels.ptx");
     println!("cargo:rerun-if-changed={}", ptx.display());
-    sources.push_str(&digest_line(&ptx));
+    sources.push_str(&source_digests(&root, &[ptx], test_cfg).0);
     // Cargo automatically reruns the script for changes in its target/profile
     // settings. Include them so different numerical builds are not mixed.
     for name in ["TARGET", "PROFILE", "OPT_LEVEL", "CARGO_CFG_TARGET_FEATURE"] {
         material.push_str(&format!("{name}={}\n", env::var(name).unwrap_or_default()));
     }
-    // Effective Cargo-provided rustc flags change generated numerics (e.g. opt-level,
-    // target-cpu) without altering the settings above. Only a digest is recorded;
-    // the raw flags are never emitted. Path remapping is ignored (see
-    // `identity_flags`); other path-bearing flags remain literal configuration.
-    let flags = identity_flags(&env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default());
     material.push_str(&format!(
         "rustflags_sha256={}\n",
         sha256::sha256_hex(flags.as_bytes())

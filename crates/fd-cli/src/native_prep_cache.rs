@@ -412,6 +412,73 @@ mod tests {
     }
 
     #[test]
+    fn only_guarded_listed_test_sources_leave_the_preparation_material() {
+        use super::build_script::{source_digests, test_cfg_possible, TEST_ONLY_SOURCES};
+        let scratch = Scratch::new("fd-prep-test-sources");
+        let root = &scratch.0;
+        let digests = |relative: &str, text: &str, test_cfg: bool| {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            source_digests(root, &[path], test_cfg)
+        };
+        let hashed = |relative: &str, text: &str, test_cfg: bool| {
+            let (receipt, preparation) = digests(relative, text, test_cfg);
+            assert_eq!(receipt, preparation, "{relative} {text:?}");
+            assert!(preparation.starts_with(relative), "{preparation}");
+            preparation
+        };
+        let (before, after) = ("#![cfg(test)]\nfn a() {}\n", "#![cfg(test)]\nfn b() {}\n");
+
+        for relative in TEST_ONLY_SOURCES {
+            let (receipt, preparation) = digests(relative, before, false);
+            let (changed_receipt, changed_preparation) = digests(relative, after, false);
+            assert_ne!(receipt, changed_receipt, "{relative}");
+            assert_eq!(preparation, "", "{relative}");
+            assert_eq!(changed_preparation, "", "{relative}");
+
+            for unguarded in [
+                "fn a() {}\n",
+                "// #![cfg(test)]\n",
+                "#![cfg(any(test, unix))]\n",
+                "#![cfg(test)] fn a() {}\n",
+            ] {
+                hashed(relative, unguarded, false);
+            }
+            assert_ne!(
+                hashed(relative, before, true),
+                hashed(relative, after, true)
+            );
+
+            let real = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(relative);
+            assert!(
+                fs::read(real).unwrap().starts_with(b"#![cfg(test)]\n"),
+                "{relative} lost its guard"
+            );
+        }
+
+        for relative in [
+            "crates/fd-chem/src/lib.rs",
+            "crates/fd-chem/src/unknown_tests.rs",
+            "crates/fd-cli/src/sidechains/tests.rs",
+        ] {
+            assert_ne!(
+                hashed(relative, before, false),
+                hashed(relative, after, false)
+            );
+        }
+
+        assert!(!test_cfg_possible(false, ""));
+        assert!(!test_cfg_possible(false, "-C\x1fopt-level=1"));
+        assert!(test_cfg_possible(true, ""));
+        for flags in ["--cfg\x1ftest", "--cfg=test", "--test", "@args"] {
+            assert!(test_cfg_possible(false, flags), "{flags:?}");
+        }
+    }
+
+    #[test]
     fn publish_rollback_preserves_existing_file_on_create_new_failure() {
         let scratch = Scratch::new("fd-native-publish-rollback");
         let root = &scratch.0;

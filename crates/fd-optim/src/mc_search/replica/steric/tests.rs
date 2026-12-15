@@ -1,3 +1,4 @@
+#![cfg(test)]
 use super::*;
 use crate::mc_search::{
     optimize_pose_batch_local_counted, CountedLocalOptResult, LocalOptConfig, PoseEvaluation,
