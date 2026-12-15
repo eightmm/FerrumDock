@@ -4130,16 +4130,37 @@ impl PreparedDock {
         self.ligand.atoms.len()
     }
 
-    /// Selected retained host allocations owned directly by this prepared task.
-    /// Counts vector storage, excluding nested strings and map nodes.
+    /// Selected retained host bytes of this prepared task: the inline struct
+    /// and, by capacity, directly owned vector storage, raw preview buffers or
+    /// canonical digest text, `box_source` and molecule remarks with their text.
+    ///
+    /// Not charged: per-atom and provenance strings, map nodes, kinematics
+    /// storage other than joint atom lists, and allocations owned by the
+    /// configuration, search configuration, restraints, RMSD metric or manifest
+    /// capture. This is a selected payload, not a bound on process RSS.
     pub(crate) fn prepared_host_payload_bytes(&self) -> Option<u64> {
         fn slab<T>(values: &Vec<T>) -> Option<u64> {
             u64::try_from(values.capacity())
                 .ok()?
                 .checked_mul(std::mem::size_of::<T>() as u64)
         }
+        fn text(value: &String) -> Option<u64> {
+            u64::try_from(value.capacity()).ok()
+        }
 
+        let sources = match &self.parquet_sources {
+            Some(ParquetSources::Preview([receptor, ligand])) => [slab(receptor), slab(ligand)],
+            Some(ParquetSources::Canonical([receptor, ligand])) => [
+                receptor.digest_capacity_bytes(),
+                ligand.digest_capacity_bytes(),
+            ],
+            None => [Some(0), Some(0)],
+        };
         let slabs = [
+            u64::try_from(std::mem::size_of::<Self>()).ok(),
+            text(&self.box_source),
+            slab(&self.receptor.remarks),
+            slab(&self.ligand.remarks),
             slab(&self.receptor_bytes),
             slab(&self.ligand_bytes),
             slab(&self.receptor.atoms),
@@ -4157,6 +4178,14 @@ impl PreparedDock {
         ];
         slabs
             .into_iter()
+            .chain(sources)
+            .chain(
+                self.receptor
+                    .remarks
+                    .iter()
+                    .chain(&self.ligand.remarks)
+                    .map(text),
+            )
             .chain(
                 self.receptor
                     .branches
@@ -9992,6 +10021,107 @@ mod tests {
         assert!(added > 0);
         assert_eq!(expanded.work, expected_work);
         assert_eq!(expanded.budget, original.budget);
+    }
+
+    #[test]
+    fn prepared_payload_charges_struct_preview_buffers_box_source_and_remarks() {
+        let ligand = fixture("pdb_complexes/3ptb/ligand.fdmol");
+        let receptor = fixture("pdb_complexes/3ptb/receptor.fdmol");
+        let box_path = fixture("pdb_complexes/3ptb/box.json");
+        let cfg = parse_dock_args(
+            &[
+                "--backend",
+                "cpu",
+                "--receptor",
+                receptor.to_str().unwrap(),
+                "--ligand",
+                ligand.to_str().unwrap(),
+                "--box-json",
+                box_path.to_str().unwrap(),
+                "--out-dir",
+                "unused-payload",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let mut prepared = PreparedDock::prepare(&cfg).unwrap();
+        prepared.box_source = String::new();
+        prepared.receptor.remarks = Vec::new();
+        prepared.ligand.remarks = Vec::new();
+        let bytes = |p: &PreparedDock| p.prepared_host_payload_bytes().unwrap();
+        let empty = bytes(&prepared);
+
+        prepared.parquet_sources = Some(ParquetSources::Preview([Vec::new(), Vec::new()]));
+        assert_eq!(bytes(&prepared), empty);
+        let (first, second) = (Vec::with_capacity(41), Vec::with_capacity(43));
+        let preview = (first.capacity() + second.capacity()) as u64;
+        prepared.parquet_sources = Some(ParquetSources::Preview([first, second]));
+        assert_eq!(bytes(&prepared), empty + preview);
+
+        // Distinct capacities expose a skipped or repeated digest or role.
+        let (receptor, receptor_text) =
+            crate::result_dataset::VerifiedInput::with_digest_capacities([67, 131, 257]);
+        let (ligand, ligand_text) =
+            crate::result_dataset::VerifiedInput::with_digest_capacities([521, 1031, 2053]);
+        prepared.parquet_sources = Some(ParquetSources::Canonical([receptor, ligand]));
+        assert_eq!(bytes(&prepared), empty + receptor_text + ligand_text);
+        prepared.parquet_sources = None;
+
+        prepared.box_source = String::with_capacity(47);
+        assert_eq!(
+            bytes(&prepared),
+            empty + prepared.box_source.capacity() as u64
+        );
+        prepared.box_source = String::new();
+
+        for receptor_side in [true, false] {
+            let mut remarks = Vec::with_capacity(3);
+            remarks.push(String::new());
+            let slab = (remarks.capacity() * std::mem::size_of::<String>()) as u64;
+            let molecule = if receptor_side {
+                &mut prepared.receptor
+            } else {
+                &mut prepared.ligand
+            };
+            molecule.remarks = remarks;
+            assert_eq!(bytes(&prepared), empty + slab);
+            let molecule = if receptor_side {
+                &mut prepared.receptor
+            } else {
+                &mut prepared.ligand
+            };
+            molecule.remarks[0].reserve_exact(53);
+            let text = molecule.remarks[0].capacity() as u64;
+            assert_eq!(bytes(&prepared), empty + slab + text);
+            prepared.receptor.remarks = Vec::new();
+            prepared.ligand.remarks = Vec::new();
+        }
+
+        // With the directly owned vectors empty, only the inline struct (counted
+        // once) and the joint index lists remain.
+        prepared.receptor_bytes = Vec::new();
+        prepared.ligand_bytes = Vec::new();
+        for molecule in [&mut prepared.receptor, &mut prepared.ligand] {
+            molecule.atoms = Vec::new();
+            molecule.bonds = Vec::new();
+            molecule.branches = Vec::new();
+            molecule.root_atom_indices = Vec::new();
+        }
+        prepared.system.receptor_sites = Vec::new();
+        prepared.system.ligand_sites = Vec::new();
+        prepared.system.intra_pairs = Vec::new();
+        prepared.heavy_indices = Vec::new();
+        let joints: usize = prepared
+            .system
+            .kinematics
+            .joints()
+            .iter()
+            .map(|joint| joint.moving_atoms.capacity() * std::mem::size_of::<usize>())
+            .sum();
+        assert_eq!(
+            bytes(&prepared),
+            (std::mem::size_of::<PreparedDock>() + joints) as u64
+        );
     }
 
     #[test]

@@ -194,9 +194,11 @@ Single-device host-controlled CUDA MC with the default local solver
 automatically packs an eligible mixed subset when that lowers the planned group
 count. Per-task
 manifests record the actual execution path. In the host budget, screen charges
-selected resident vector capacities (input, prepared atoms, scoring sites and
-geometry) plus estimated workspace and staging. Deferred and prefetched inputs,
-other allocations, and process RSS fall outside that accounting.
+the inline prepared task size and selected owned capacities (input, prepared
+atoms, scoring sites, geometry, remarks with their text, box_source text and,
+with --parquet-dir, preview input buffers or canonical digest text) plus
+estimated workspace and staging. Deferred and prefetched inputs, other
+allocations, and process RSS fall outside that accounting.
 --profile-stages adds summed intervals to batch_manifest.json for resident MC
 candidate reconstruction and selection, grid pose records, artifact formatting
 and publication (including hashes), run manifests, and output handoff. Fields
