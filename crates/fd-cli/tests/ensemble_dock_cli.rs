@@ -1576,6 +1576,73 @@ fn run_ensemble(
     (starts, candidates)
 }
 
+/// Identical failures agree byte for byte, so a multi-device comparison also
+/// has to show useful work: every start did search work, its status agrees
+/// with the exit code, and each receptor group (one device each in the
+/// two-device layout) retained a pose. A single `no_valid_pose:` start is
+/// still allowed.
+fn useful_work(
+    starts: &BTreeMap<Pair, Start>,
+    candidates: &[Candidate],
+    exit_code: Option<i32>,
+) -> Result<(), String> {
+    let expected: BTreeSet<Pair> = RECEPTORS
+        .iter()
+        .flat_map(|r| LIGANDS.iter().map(move |l| (r.to_string(), l.to_string())))
+        .collect();
+    if starts.keys().cloned().collect::<BTreeSet<_>>() != expected {
+        return Err(format!(
+            "expected starts {expected:?}, found {:?}",
+            starts.keys()
+        ));
+    }
+    for (pair, start) in starts {
+        if !(start.proposals > 0.0 && start.search_evaluations > 0.0) {
+            return Err(format!("{pair:?} did no observed search work"));
+        }
+        if start.error.is_none() && start.direct_evaluations != 1.0 {
+            return Err(format!("{pair:?} completed without its direct evaluation"));
+        }
+    }
+    let retained: BTreeSet<&str> = candidates
+        .iter()
+        .filter(|candidate| candidate.pose.is_some())
+        .map(|candidate| candidate.pair.0.as_str())
+        .collect();
+    if retained != RECEPTORS.into_iter().collect() {
+        return Err(format!(
+            "retained poses cover {retained:?}, not every receptor"
+        ));
+    }
+    let failed = starts.values().any(|start| start.error.is_some());
+    if exit_code != Some(i32::from(failed)) {
+        return Err(format!(
+            "exit status {exit_code:?} disagrees with the start ledger"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn useful_work_check_accepts_the_cpu_fixture_and_rejects_idle_or_missing_work() {
+    let (dir, receptor, ligand) = full_fixture(false);
+    let out = dir.path("useful-work");
+    let output = bin(&ensemble_args("cpu", &receptor, &ligand, &out, 4));
+    let (mut starts, candidates) = read_run(&dir, &out, "cpu", 4);
+    useful_work(&starts, &candidates, output.status.code()).unwrap();
+    assert!(useful_work(&starts, &candidates, Some(1)).is_err());
+    assert!(useful_work(&starts, &[], output.status.code()).is_err());
+    let first = starts.values_mut().next().unwrap();
+    let evaluations = std::mem::replace(&mut first.search_evaluations, 0.0);
+    assert!(useful_work(&starts, &candidates, output.status.code()).is_err());
+    starts.values_mut().next().unwrap().search_evaluations = evaluations;
+    let key = starts.keys().next().unwrap().clone();
+    let removed = starts.remove(&key).unwrap();
+    assert!(useful_work(&starts, &candidates, output.status.code()).is_err());
+    starts.insert(key, removed);
+    useful_work(&starts, &candidates, output.status.code()).unwrap();
+}
+
 #[test]
 fn ensemble_cpu_2x2_matches_independent_pairs_and_replays() {
     check_pair_parity("cpu");
@@ -1945,7 +2012,9 @@ fn ensemble_two_device_receptor_groups_match_single_device() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        read_checked_ledger(&out, 4);
+        let (starts, candidates) = read_run(&dir, &out, "cuda", 4);
+        useful_work(&starts, &candidates, result.status.code())
+            .unwrap_or_else(|why| panic!("--devices {devices}: {why}"));
         let mut snapshot = snapshot_outputs(&out);
         snapshot.remove(Path::new("work-ledger.jsonl"));
         let manifest =
