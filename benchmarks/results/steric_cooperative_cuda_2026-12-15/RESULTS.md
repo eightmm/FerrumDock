@@ -93,6 +93,26 @@ arms. The continuous distances indicate tighter packing under SC. These
 files cannot establish internal archive diversity, lineage contributions,
 or Top-10/20/50 recall.
 
+[pose_diversity.py](../../pose_diversity.py) computes the per-file measure
+from two ordered `poses.pdbqt` outputs. From the repository root, pass the
+MC file first and the SC file second.
+
+```python
+from pathlib import Path
+from benchmarks.pose_diversity import pose_diversity
+
+result = pose_diversity(Path("/path/to/mc/poses.pdbqt"), Path("/path/to/sc/poses.pdbqt"))
+```
+
+Key `a` is the first file (MC) and key `b` is the second (SC). The metric is
+the direct receptor-frame heavy-atom RMSD with no alignment, symmetry or
+fitting. Two poses count as distinct at 2.0 Å inclusive (distance ≥ 2.0 Å).
+Both files must supply at least nine modes and only the first nine enter.
+To aggregate, run each seed pair that meets that requirement, average the
+eligible seeds within a target, then weight each target equally. Report the
+target and seed denominators. Do not substitute poses from other seeds or
+pad shorter runs.
+
 ## Effort and latency
 
 | Measure across 820 commands per arm | MC | SC |
