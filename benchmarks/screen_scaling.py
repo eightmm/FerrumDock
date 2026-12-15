@@ -443,11 +443,12 @@ def _run_screen(binary, manifest, output, *, cpu_threads=2):
     return cmd, rc, seconds, usage["host_peak_rss_bytes"]
 
 
-def audit_cpu(output, planned, *, require_native=False, expected_execution=None):
+def audit_cpu(output, planned, *, require_native=False, expected_execution=None, expected_budget=None):
     """Audit one CPU screen. require_native rejects older records without full effort or
     confirmed evaluation counts.
 
     expected_execution also requires every run to report that search_execution.
+    expected_budget, from requested_budget, also binds the reported configuration and effort.
     """
     check_planned(planned)
     batch = read_json(output / "batch_manifest.json")
@@ -473,6 +474,8 @@ def audit_cpu(output, planned, *, require_native=False, expected_execution=None)
             raise ValueError(f"invalid CPU task provenance or work: {task['task_id']}")
         check_effort(run, task["task_id"], require_native=require_native,
                      expected_execution=expected_execution)
+        if expected_budget is not None:
+            check_budget(run, task["task_id"], expected_budget)
         native_ms = row["total_ms"]
         if not is_measured(native_ms):
             raise ValueError(f"invalid native task timing: {task['task_id']}")
@@ -525,7 +528,8 @@ def cpu_smoke(args, root, report):
     if rc:
         raise ValueError(f"CPU smoke returned {rc}; see cpu-smoke.log")
     batch, latencies, signatures = audit_cpu(output, tasks, require_native=True,
-                                             expected_execution=requested_execution(cmd))
+                                             expected_execution=requested_execution(cmd),
+                                             expected_budget=requested_budget(cmd))
     planned = []
     for task in tasks:
         identity = ops.input_identity(cpu_input_identity(task))
