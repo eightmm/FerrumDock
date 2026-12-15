@@ -153,8 +153,28 @@ This measurement used a development build based on
 `90fc37b1bb026af8093cb61fb01aa1fd41007b19`. Tree IDs below identify
 local source snapshots. They may be unavailable in a fresh clone.
 The code above recomputes summary statistics from `diversity.tsv`.
-Regenerating that table requires the raw poses and the local
-`pose_diversity.py` script, both of which are outside the repository.
+Regenerating that table requires the raw poses, which are outside the
+repository.
+
+[pose_diversity.py](../../pose_diversity.py) computes the per-file measure
+from two ordered `poses.pdbqt` outputs. From the repository root, pass the
+MC file first and the SC file second.
+
+```python
+from pathlib import Path
+from benchmarks.pose_diversity import pose_diversity
+
+result = pose_diversity(Path("/path/to/mc/poses.pdbqt"), Path("/path/to/sc/poses.pdbqt"))
+```
+
+Key `a` is the first file (MC) and key `b` is the second (SC). The metric is
+the direct receptor-frame heavy-atom RMSD with no alignment, symmetry or
+fitting. Two poses count as distinct at 2.0 Å inclusive (distance ≥ 2.0 Å).
+Both files must supply at least nine modes and only the first nine enter.
+To aggregate, run each seed pair that meets that requirement, average the
+eligible seeds within a target, then weight each target equally. Report the
+target and seed denominators. Do not substitute poses from other seeds or
+pad shorter runs.
 
 The runner shipped with this report also records terminal runs without a
 valid pose. The measured runner predates that change, so the file digest
