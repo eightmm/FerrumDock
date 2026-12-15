@@ -39,6 +39,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{mpsc, Mutex};
 
 mod codec;
+mod intake;
 use codec::{DecodedMember, Reader, StoredMember, Writer};
 
 pub(super) const HELP: &str = "ferrumdock prepared-library build --smiles-file PATH --out DIR [--seed N] [--rows-per-shard N] [--shard-bytes N] [--prepare-workers N]\n\
@@ -107,7 +108,7 @@ fn exec(e: impl std::fmt::Display) -> CliError {
 
 /// Terminal reason of one source row. Codes are the manifest/entry contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reason {
+pub(crate) enum Reason {
     Prepared,
     BlankLine,
     InvalidUtf8,
@@ -162,17 +163,17 @@ impl Reason {
 
 /// One decoded terminal entry.
 #[derive(Clone, Debug, PartialEq)]
-struct Row {
-    ordinal: u64,
+pub(crate) struct Row {
+    pub(crate) ordinal: u64,
     byte_offset: u64,
     source_bytes: u64,
     line_end: LineEnd,
-    source_sha256: String,
-    /// Present for every syntactically valid row.
-    record: Option<(String, Option<String>)>,
-    reason: Reason,
-    detail: String,
-    member: Option<StoredMember>,
+    pub(crate) source_sha256: String,
+    /// SMILES and label, present for every syntactically valid row.
+    pub(crate) record: Option<(String, Option<String>)>,
+    pub(crate) reason: Reason,
+    pub(crate) detail: String,
+    pub(crate) member: Option<StoredMember>,
 }
 
 fn line_end_tag(e: LineEnd) -> u8 {
@@ -765,7 +766,7 @@ fn chain_start() -> String {
 }
 
 #[derive(Debug)]
-struct Library {
+pub(crate) struct Library {
     root: PathBuf,
     manifest: Manifest,
     /// Rows before each shard.
@@ -773,7 +774,7 @@ struct Library {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Verified {
+pub(crate) struct Verified {
     rows: u64,
     counts: [u64; REASONS.len()],
 }
@@ -841,7 +842,7 @@ fn root_entry(root: &Path) -> Result<PathBuf, String> {
 impl Library {
     /// Open only the checked manifest and the root's file list. A root without
     /// a valid final manifest is never a completed library.
-    fn open(root: &Path) -> Result<Self, String> {
+    pub(crate) fn open(root: &Path) -> Result<Self, String> {
         let root = root_entry(root)?;
         let root = root.as_path();
         let m = fs::symlink_metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
@@ -983,13 +984,10 @@ impl Library {
         }
     }
 
-    /// Read every shard and reproduce the manifest's totals and row chain.
+    /// Read every shard, reproduce the manifest's totals and row chain and
+    /// require the manifest file to be unchanged.
     fn verify(&self) -> Result<Verified, String> {
-        let mut walk = self.walk();
-        for row in &mut walk {
-            row?;
-        }
-        walk.finish()
+        self.consume(|_| Ok(()))
     }
 }
 

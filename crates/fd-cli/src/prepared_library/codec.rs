@@ -30,7 +30,7 @@ pub(super) type Result<T> = std::result::Result<T, String>;
 /// chemical-graph/source-state identities and H/charge ledgers plus the
 /// explicit-H stereo metadata, which [`EmbeddedPreparedMember`] does not carry.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct StoredMember {
+pub(crate) struct StoredMember {
     pub member: EmbeddedPreparedMember,
     pub stereo: StereoMetadata,
 }
