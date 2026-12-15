@@ -125,7 +125,8 @@ Open work includes FD-013 release qualification, broader multi-GPU qualification
 FD-003.04 upstream term/gradient comparisons and Vina spline tables,
 broader CR-08 parity validation, single-launch heterogeneous
 distinct-ligand GPU batches, single-ligand warp-cooperative (`CR-06`) CLI
-wiring, AD4 GPU grids/docking and trained external model weights.
+wiring, AD4 multi-seed docking, resident search and screening, and trained
+external model weights.
 
 ### Parallel execution update (2026-12-04)
 
@@ -354,7 +355,7 @@ The profile and adapter contracts are in
 | --- | --- | --- | --- |
 | FD-014.01 | FD-008 | Typed scorer/profile capability contract and native variant dispatch | Each profile owns types, radii, weights, cutoffs, corrections and gradient behavior |
 | FD-014.02 | .01 | Vinardo profile if prioritized | Independently pinned parameter/typing/objective/reporting fixtures and CPU/device comparison |
-| FD-014.03 | .01 | AD4 profile if prioritized | **CPU pair + grid + map reader implemented:** typed AD4.2 radial energies and Cartesian gradients (`ad4`), CPU FP64 trilinear grid (`ad4_grid`) with `ReceptorCellList` binning, and strict AutoGrid `.map` parser/evaluator (`ad4_map`). AD4 GPU grids and `dock`/`screen` integration remain open |
+| FD-014.03 | .01 | AD4 profile if prioritized | **CPU pair + grid + map reader implemented:** typed AD4.2 radial energies and Cartesian gradients (`ad4`), CPU FP64 trilinear grid (`ad4_grid`) with `ReceptorCellList` binning, and strict AutoGrid `.map` parser/evaluator (`ad4_map`). CUDA supports direct and native analytic-grid fixed-pose scoring and experimental grid minimization. Single-seed AD4 grid docking runs on CPU or CUDA. Multi-seed docking, resident search and screening remain open. [AD4 CUDA scope](workstreams/22-native-ad4-cuda.md) |
 | FD-014.04 | .01 | Documented custom term/weight extension mechanism | **CPU pair scope + F0/F1 profiles implemented:** validated weighted combinations of Gaussian, repulsion, hydrophobic, H-bond, Lennard-Jones 12–6, electrostatic and desolvation terms plus `ElementRadialProfile` and `ElementFeatureProfile` (`custom`), with Cartesian derivatives. Device and molecular-search integration remain open |
 
 The FerrumScore S0/S1/S2 runtime, including its CPU refinement path, is removed.

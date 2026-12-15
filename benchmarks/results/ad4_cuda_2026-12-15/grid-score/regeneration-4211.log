@@ -1,0 +1,33 @@
+<pinned-compiler-cache>/compiler-target/release/cargo-oxide: OK
+<pinned-compiler-cache>/compiler-target/release/librustc_codegen_cuda.so: OK
+rustc 1.99.1 (58cf8f9c3 2026-10-13)
+binary: rustc
+commit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67
+commit-date: 2026-10-13
+host: x86_64-unknown-linux-gnu
+release: 1.99.1
+LLVM version: 23.1.1
+ptxas: NVIDIA (R) Ptx optimizing assembler
+Copyright (c) 2005-2025 NVIDIA Corporation
+Built on Tue_Dec_16_07:22:11_PM_PST_2025
+Cuda compilation tools, release 13.1, V13.1.115
+Build cuda_13.1.r13.1/compiler.37061995_0
+device/fd-cuda-kernels/src/ad4.rs: OK
+device/fd-cuda-kernels/src/ad4_abi.rs: OK
+Wrote target/ad4-cuda/regen-4211/first/kernels/rust-ptx/fd_cuda_kernels.ptx (sha256=bbd56e18b4f32c31d7ebf1887c3335be696ed799e1aea9010c80f9bfa46daa2a)
+Wrote target/ad4-cuda/regen-4211/first/kernels/rust-ptx/manifest.json (source_sha256=535bae848f3ef4ae8e99f943a8ebaf4c8224e74ed440e488ec05b09805902d60)
+device/fd-cuda-kernels/src/ad4.rs: OK
+device/fd-cuda-kernels/src/ad4_abi.rs: OK
+Wrote target/ad4-cuda/regen-4211/second/kernels/rust-ptx/fd_cuda_kernels.ptx (sha256=bbd56e18b4f32c31d7ebf1887c3335be696ed799e1aea9010c80f9bfa46daa2a)
+Wrote target/ad4-cuda/regen-4211/second/kernels/rust-ptx/manifest.json (source_sha256=535bae848f3ef4ae8e99f943a8ebaf4c8224e74ed440e488ec05b09805902d60)
+bbd56e18b4f32c31d7ebf1887c3335be696ed799e1aea9010c80f9bfa46daa2a  target/ad4-cuda/regen-4211/first/kernels/rust-ptx/fd_cuda_kernels.ptx
+66c6dbfaa0a2a95f9a44e4081703c2e067db0f57184c486eee45a8ac06168a5d  target/ad4-cuda/regen-4211/first/kernels/rust-ptx/manifest.json
+ptxas info    : Function properties for fd_ad4_analytic_grid_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 49 registers, used 0 barriers, 388 bytes cmem[0]
+ptxas info    : Function properties for fd_ad4_analytic_grid_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers, 388 bytes cmem[0]
+ptxas info    : Function properties for fd_ad4_analytic_grid_f32
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers

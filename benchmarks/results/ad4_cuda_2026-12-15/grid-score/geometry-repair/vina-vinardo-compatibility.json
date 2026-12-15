@@ -1,0 +1,422 @@
+{
+  "job_id": "4208",
+  "node": "server1",
+  "cpu_affinity": [
+    19
+  ],
+  "cuda_visible_devices": "0",
+  "gpu_inventory_csv": "index, name, driver_version, compute_cap\n0, NVIDIA GeForce RTX 4070 Ti SUPER, 595.99.02, 8.9",
+  "builds": {
+    "old": {
+      "job_id": 4199,
+      "commit": "cda025cea00b9e36bc316896e1e0e970bed070d4",
+      "binary_sha256": "ba6a9041a91f4c5267a13adf7293afd1dffd140f13390c961e6f606ac44c83de",
+      "environment_sha256": "e7d985945d178bc3c631e6b6e3fd07126c0406b30ac39034d0b01914d5581a46",
+      "ptx_sha256": "2587d7c3f22f189c84c8559f5d1d0efc91e95aff760744126e35bb08f13528b2"
+    },
+    "new": {
+      "job_id": 4205,
+      "commit": "4740c25f09fc3d0081b3542ba765161d2795ad15",
+      "binary_sha256": "383d74498c3bc8ecde50804fa6450fabaa70db1dc902c1c84b4cffe23ade8eb2",
+      "environment_sha256": "82814ef380eee4d626637c963729d257c881a6550e9bd4b02efa0bb1eacb311a",
+      "ptx_sha256": "8f4d7c8654648fb423f06b247062d19073caed6bf2c5803689654150bee4f0b6"
+    }
+  },
+  "cases": {
+    "vina-direct": {
+      "argv": [
+        "ferrumdock",
+        "score-complex",
+        "--receptor",
+        "fixtures/pdb_complexes/3ptb/receptor.fdmol",
+        "--ligand",
+        "fixtures/pdb_complexes/3ptb/ligand.fdmol",
+        "--backend",
+        "cuda",
+        "--device-ordinal",
+        "0",
+        "--scoring",
+        "vina",
+        "--mode",
+        "direct",
+        "--center",
+        "-1.8555,14.366,16.748",
+        "--size",
+        "20.0,20.0,20.0"
+      ],
+      "old": {
+        "exit_code": 0,
+        "stdout_sha256": "1e640fff560435ad830e40186206639931cc5f797fd44189fbfdb9a5a23530e8",
+        "reported_ptx_hashes": [
+          "2587d7c3f22f189c84c8559f5d1d0efc91e95aff760744126e35bb08f13528b2"
+        ],
+        "comparison_stdout_sha256": "b596480ba86d6c61a4e71d24c7df2b924d7e61c521c816603e50556851237835"
+      },
+      "new": {
+        "exit_code": 0,
+        "stdout_sha256": "577b810a49172a7470bddf13068489fbb408e0aaab077b8367ba920c7fbd2e4d",
+        "reported_ptx_hashes": [
+          "8f4d7c8654648fb423f06b247062d19073caed6bf2c5803689654150bee4f0b6"
+        ],
+        "comparison_stdout_sha256": "b596480ba86d6c61a4e71d24c7df2b924d7e61c521c816603e50556851237835"
+      },
+      "equal": true
+    },
+    "vina-grid": {
+      "argv": [
+        "ferrumdock",
+        "score-complex",
+        "--receptor",
+        "fixtures/pdb_complexes/3ptb/receptor.fdmol",
+        "--ligand",
+        "fixtures/pdb_complexes/3ptb/ligand.fdmol",
+        "--backend",
+        "cuda",
+        "--device-ordinal",
+        "0",
+        "--scoring",
+        "vina",
+        "--mode",
+        "grid",
+        "--center",
+        "-1.8555,14.366,16.748",
+        "--size",
+        "20.0,20.0,20.0",
+        "--spacing",
+        "0.5"
+      ],
+      "old": {
+        "exit_code": 0,
+        "stdout_sha256": "984018cca71e3ba30a9d81d8afb6d12f6eab3ac97c478a513effff9df5040b60",
+        "reported_ptx_hashes": [
+          "2587d7c3f22f189c84c8559f5d1d0efc91e95aff760744126e35bb08f13528b2"
+        ],
+        "comparison_stdout_sha256": "47bd813d5adc9dcade3085e90b8430b350b67ab33d0f139df26d59310e9d90b4"
+      },
+      "new": {
+        "exit_code": 0,
+        "stdout_sha256": "687db5c4e663c23a346c2c68392beca9768856d30a6e535441496b70b7d91aa4",
+        "reported_ptx_hashes": [
+          "8f4d7c8654648fb423f06b247062d19073caed6bf2c5803689654150bee4f0b6"
+        ],
+        "comparison_stdout_sha256": "47bd813d5adc9dcade3085e90b8430b350b67ab33d0f139df26d59310e9d90b4"
+      },
+      "equal": true
+    },
+    "vina-resident-lga": {
+      "argv": [
+        "ferrumdock",
+        "dock",
+        "--receptor",
+        "fixtures/pdb_complexes/3ptb/receptor.fdmol",
+        "--ligand",
+        "fixtures/pdb_complexes/3ptb/ligand.fdmol",
+        "--backend",
+        "cuda",
+        "--device-ordinal",
+        "0",
+        "--scoring",
+        "vina",
+        "--search-strategy",
+        "lga",
+        "--resident-lga",
+        "--optimizer",
+        "opt00",
+        "--init-sampler",
+        "halton",
+        "--rmsd-metric",
+        "direct",
+        "--exhaustiveness",
+        "4",
+        "--mc-steps",
+        "2",
+        "--local-evals",
+        "20",
+        "--num-modes",
+        "3",
+        "--seed",
+        "42",
+        "--box-json",
+        "fixtures/pdb_complexes/3ptb/box.json",
+        "--out-dir",
+        "OUTPUT_DIR"
+      ],
+      "old": {
+        "exit_code": 0,
+        "artifacts_sha256": {
+          "poses.pdbqt": "2de7d0cf5aa201bb2e47e1b7f046dc085087b7c16a532c5009927c5a216b3db6",
+          "poses.sdf": "d4341ed9878dbf4714b682fd2d4f9ed2f25f39f1005945ff6319760a415a928a",
+          "scores.tsv": "bc6893d793daacfeac9567161731ec66cb6945d2261f7d9513c28f2dc3b93ca7"
+        },
+        "manifest_sha256": "c6c7435f9eb30bb0293e85fc2885ad14cce935051a789cd337b0f3f852de6296",
+        "configuration": {
+          "seed": 42,
+          "backend": "cuda",
+          "search_execution": "resident-lga",
+          "search_strategy_params": {
+            "population_size": 8,
+            "generations": 2,
+            "elite_count": 2,
+            "offspring_per_generation": 6
+          },
+          "requested_mc_steps": 2,
+          "local_max_evaluations": 20
+        },
+        "effort": {
+          "chains_requested": 8,
+          "chains_completed": 7,
+          "mc_proposals_requested": 12,
+          "mc_proposals_completed": 12,
+          "total_evaluations": 153,
+          "energy_only_evaluations": 13,
+          "total_local_solves": 7,
+          "converged_local_solves": null,
+          "truncated_local_solves": null,
+          "failed_local_solves": 0,
+          "feasible_candidates_observed": 18,
+          "num_modes_requested": 3,
+          "num_modes_written": 3
+        }
+      },
+      "new": {
+        "exit_code": 0,
+        "artifacts_sha256": {
+          "poses.pdbqt": "2de7d0cf5aa201bb2e47e1b7f046dc085087b7c16a532c5009927c5a216b3db6",
+          "poses.sdf": "d4341ed9878dbf4714b682fd2d4f9ed2f25f39f1005945ff6319760a415a928a",
+          "scores.tsv": "bc6893d793daacfeac9567161731ec66cb6945d2261f7d9513c28f2dc3b93ca7"
+        },
+        "manifest_sha256": "ab4f431d09eaace63f396787d04d767c33f1bb20ab8da388ceb1c9027c547a02",
+        "configuration": {
+          "seed": 42,
+          "backend": "cuda",
+          "search_execution": "resident-lga",
+          "search_strategy_params": {
+            "population_size": 8,
+            "generations": 2,
+            "elite_count": 2,
+            "offspring_per_generation": 6
+          },
+          "requested_mc_steps": 2,
+          "local_max_evaluations": 20
+        },
+        "effort": {
+          "chains_requested": 8,
+          "chains_completed": 7,
+          "mc_proposals_requested": 12,
+          "mc_proposals_completed": 12,
+          "total_evaluations": 153,
+          "energy_only_evaluations": 13,
+          "total_local_solves": 7,
+          "converged_local_solves": null,
+          "truncated_local_solves": null,
+          "failed_local_solves": 0,
+          "feasible_candidates_observed": 18,
+          "num_modes_requested": 3,
+          "num_modes_written": 3
+        }
+      },
+      "equal": true
+    },
+    "vinardo-direct": {
+      "argv": [
+        "ferrumdock",
+        "score-complex",
+        "--receptor",
+        "fixtures/pdb_complexes/3ptb/receptor.fdmol",
+        "--ligand",
+        "fixtures/pdb_complexes/3ptb/ligand.fdmol",
+        "--backend",
+        "cuda",
+        "--device-ordinal",
+        "0",
+        "--scoring",
+        "vinardo",
+        "--mode",
+        "direct",
+        "--center",
+        "-1.8555,14.366,16.748",
+        "--size",
+        "20.0,20.0,20.0"
+      ],
+      "old": {
+        "exit_code": 0,
+        "stdout_sha256": "2eb91464caacae0c62529a3beabaee09b8d783b2dcd89b59ce6ff6c25b35033a",
+        "reported_ptx_hashes": [
+          "2587d7c3f22f189c84c8559f5d1d0efc91e95aff760744126e35bb08f13528b2"
+        ],
+        "comparison_stdout_sha256": "d9a76e87643ea41022b39df84e649aaef916ff0b12df6ed74c84fb7d79ab2d22"
+      },
+      "new": {
+        "exit_code": 0,
+        "stdout_sha256": "36419562b4badabf481e13d6286b292a4b7480a74fd362a2ef7bd01ad6cec9d8",
+        "reported_ptx_hashes": [
+          "8f4d7c8654648fb423f06b247062d19073caed6bf2c5803689654150bee4f0b6"
+        ],
+        "comparison_stdout_sha256": "d9a76e87643ea41022b39df84e649aaef916ff0b12df6ed74c84fb7d79ab2d22"
+      },
+      "equal": true
+    },
+    "vinardo-grid": {
+      "argv": [
+        "ferrumdock",
+        "score-complex",
+        "--receptor",
+        "fixtures/pdb_complexes/3ptb/receptor.fdmol",
+        "--ligand",
+        "fixtures/pdb_complexes/3ptb/ligand.fdmol",
+        "--backend",
+        "cuda",
+        "--device-ordinal",
+        "0",
+        "--scoring",
+        "vinardo",
+        "--mode",
+        "grid",
+        "--center",
+        "-1.8555,14.366,16.748",
+        "--size",
+        "20.0,20.0,20.0",
+        "--spacing",
+        "0.5"
+      ],
+      "old": {
+        "exit_code": 0,
+        "stdout_sha256": "736bff09b43663b7feaae69122957674b79d69977fc728c175040c5c7e67078f",
+        "reported_ptx_hashes": [
+          "2587d7c3f22f189c84c8559f5d1d0efc91e95aff760744126e35bb08f13528b2"
+        ],
+        "comparison_stdout_sha256": "8d6b28e54277340280c34223ab439b9dbd37fa10fc1853bd55c293a2e505dcf8"
+      },
+      "new": {
+        "exit_code": 0,
+        "stdout_sha256": "76d71dac8fae0ba9d2633f0f366b7ee89cfedfb7e5e8bff4475f691b90327e0f",
+        "reported_ptx_hashes": [
+          "8f4d7c8654648fb423f06b247062d19073caed6bf2c5803689654150bee4f0b6"
+        ],
+        "comparison_stdout_sha256": "8d6b28e54277340280c34223ab439b9dbd37fa10fc1853bd55c293a2e505dcf8"
+      },
+      "equal": true
+    },
+    "vinardo-resident-lga": {
+      "argv": [
+        "ferrumdock",
+        "dock",
+        "--receptor",
+        "fixtures/pdb_complexes/3ptb/receptor.fdmol",
+        "--ligand",
+        "fixtures/pdb_complexes/3ptb/ligand.fdmol",
+        "--backend",
+        "cuda",
+        "--device-ordinal",
+        "0",
+        "--scoring",
+        "vinardo",
+        "--search-strategy",
+        "lga",
+        "--resident-lga",
+        "--optimizer",
+        "opt00",
+        "--init-sampler",
+        "halton",
+        "--rmsd-metric",
+        "direct",
+        "--exhaustiveness",
+        "4",
+        "--mc-steps",
+        "2",
+        "--local-evals",
+        "20",
+        "--num-modes",
+        "3",
+        "--seed",
+        "42",
+        "--box-json",
+        "fixtures/pdb_complexes/3ptb/box.json",
+        "--out-dir",
+        "OUTPUT_DIR"
+      ],
+      "old": {
+        "exit_code": 0,
+        "artifacts_sha256": {
+          "poses.pdbqt": "d0e46643f13cc14dc35a755c9f6fe28fdaf15c32c52609b1c12fa591853680d5",
+          "poses.sdf": "b70565d0c69c29f72ecec740efc8fabb2a7649495beea37fea5f0150e13d256d",
+          "scores.tsv": "971c5057d71404a2950e9f3e0fd20aa309d2f9c3497c8e35dc098a563d3115e2"
+        },
+        "manifest_sha256": "fd848bc8ca7bc9f4b120685ce4acb61f83f69ed182b8e9c5986ec1a450172574",
+        "configuration": {
+          "seed": 42,
+          "backend": "cuda",
+          "search_execution": "resident-lga",
+          "search_strategy_params": {
+            "population_size": 8,
+            "generations": 2,
+            "elite_count": 2,
+            "offspring_per_generation": 6
+          },
+          "requested_mc_steps": 2,
+          "local_max_evaluations": 20
+        },
+        "effort": {
+          "chains_requested": 8,
+          "chains_completed": 7,
+          "mc_proposals_requested": 12,
+          "mc_proposals_completed": 12,
+          "total_evaluations": 153,
+          "energy_only_evaluations": 13,
+          "total_local_solves": 7,
+          "converged_local_solves": null,
+          "truncated_local_solves": null,
+          "failed_local_solves": 0,
+          "feasible_candidates_observed": 18,
+          "num_modes_requested": 3,
+          "num_modes_written": 3
+        }
+      },
+      "new": {
+        "exit_code": 0,
+        "artifacts_sha256": {
+          "poses.pdbqt": "d0e46643f13cc14dc35a755c9f6fe28fdaf15c32c52609b1c12fa591853680d5",
+          "poses.sdf": "b70565d0c69c29f72ecec740efc8fabb2a7649495beea37fea5f0150e13d256d",
+          "scores.tsv": "971c5057d71404a2950e9f3e0fd20aa309d2f9c3497c8e35dc098a563d3115e2"
+        },
+        "manifest_sha256": "e43c112e93b2ee0d97c00b8f740beb79c4ae3e7f63fab12399cca0c6f7751604",
+        "configuration": {
+          "seed": 42,
+          "backend": "cuda",
+          "search_execution": "resident-lga",
+          "search_strategy_params": {
+            "population_size": 8,
+            "generations": 2,
+            "elite_count": 2,
+            "offspring_per_generation": 6
+          },
+          "requested_mc_steps": 2,
+          "local_max_evaluations": 20
+        },
+        "effort": {
+          "chains_requested": 8,
+          "chains_completed": 7,
+          "mc_proposals_requested": 12,
+          "mc_proposals_completed": 12,
+          "total_evaluations": 153,
+          "energy_only_evaluations": 13,
+          "total_local_solves": 7,
+          "converged_local_solves": null,
+          "truncated_local_solves": null,
+          "failed_local_solves": 0,
+          "feasible_candidates_observed": 18,
+          "num_modes_requested": 3,
+          "num_modes_written": 3
+        }
+      },
+      "equal": true
+    }
+  },
+  "fixture_sha256": {
+    "fixtures/pdb_complexes/3ptb/receptor.fdmol": "77a9a716ac5dec41c9d2bb6ba29c422c6188b33d282b1c3ee7afcf2cdb249a6b",
+    "fixtures/pdb_complexes/3ptb/ligand.fdmol": "31f336a8d3458bc766e9d9b3e1a75fcbbe079f101c6022dd471ba308d1c53d86",
+    "fixtures/pdb_complexes/3ptb/receptor.pdbqt": "b9d4a18532748c5bf061fb6d01a33a10ece8416636f31a9df0b669d246f1b297",
+    "fixtures/pdb_complexes/3ptb/ligand.pdbqt": "f267a051be815192071562817bb3e49659f96d3fed12a1be05e0b7601b7a91de",
+    "fixtures/pdb_complexes/3ptb/box.json": "651902b6cfa523b112b740b491f8c9e4f5aa81a56c57e595e45daa2ab49cc0fb"
+  }
+}

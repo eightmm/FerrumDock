@@ -1,0 +1,8 @@
+lane	status	exit_code
+cuda-baseline	failed	101
+cpu-oracle	passed	0
+cuda-oracle	passed	0
+cuda-minimize	passed	0
+cuda-dock	passed	0
+cuda-grid-score	failed	101
+score-complex	passed	0

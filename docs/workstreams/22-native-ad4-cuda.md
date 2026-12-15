@@ -1,8 +1,9 @@
 # WS22 — AD4 end-to-end CUDA support
 
 A01 CPU evaluators, imported maps, CUDA direct scoring, and a first A02–A04
-CUDA grid/opt00 slice are implemented. Global search, screening and the
-remaining qualification work are open.
+CUDA grid/opt00 slice are implemented. Experimental single-seed host MC grid
+docking runs on CPU or CUDA. Multi-seed docking, resident AD4 search, screening
+and broader qualification remain open.
 Originally a proposed contract. Baseline 6d4ee052. Extend the
 existing #26 / FD-014.03 and docs/ad4-scoring-parity.md, not a competing
 force field. #45 retires external AI rescoring. Use the common native
@@ -11,7 +12,36 @@ Fixed upstream/reference parameters only; no data fitting.
 
 ## Implementation status
 
-CPU FP64 prepared-pose evaluation includes imported AutoGrid maps through `score-complex --ad4-maps PREFIX`. The CUDA CLI supports fixed-pose direct scoring and native analytic-grid minimization.
+CPU FP64 prepared-pose evaluation includes imported AutoGrid maps through
+`score-complex --ad4-maps PREFIX`. The CUDA CLI supports fixed-pose direct
+and native analytic-grid scoring, plus native analytic-grid minimization.
+
+`score-complex --mode grid --backend cuda --scoring ad4` reuses the typed
+analytic grid and the CUDA value-only evaluator for the prepared pose.
+Native grid construction uses FP64 receptor coordinates, lattice geometry
+and pair distances, with FP32 radial terms and map storage. For a fixed pose
+on a native grid, the lookup uses FP64 relative lattice coordinates and
+cell arithmetic, then the shared FP32 trilinear interpolation and compensated
+FP32 intermolecular summation. The fixed-pose CLI reports this mix in its
+`precision` line and identifies FP64 grid geometry separately as
+`grid_geometry_precision = fp64`. The optimizer's iterative lookup and
+imported CUDA map evaluation use the existing FP32 lookup path.
+
+The maps use the CPU analytic-grid convention and unsmoothed radial terms.
+The reported score is intermolecular energy plus the torsional penalty.
+Intramolecular energy and the box penalty are reported separately. Imported
+AutoGrid maps remain available through the CPU CLI and the validated CUDA
+library constructor.
+[CLI command](../cli-and-artifacts.md#cuda-ad4-analytic-grid-scoring)
+
+On 2026-12-15, Slurm jobs 4214 and 4215 passed the CLI grid score, AD4 grid
+minimize and single-seed dock lanes on RTX 5070 Ti and RTX 4070 Ti SUPER.
+Both devices passed the separate classical 1IEP imported-map comparison.
+The timed 3PTB and 10GS fixtures agreed with CPU FP64 within 0.001 kcal/mol.
+The RTX 4070 Ti SUPER CR-06 Vina control remains failing. The device traces
+cover kernel and transfer time and transfer sizes. Hardware counter access
+was denied on both devices.
+[Exact results and reproducibility](../../benchmarks/results/ad4_cuda_2026-12-15/RESULTS.md)
 
 | Item | State |
 | --- | --- |
@@ -82,8 +112,9 @@ remain unmeasured.
 
 fd-scoring/ad4.rs implements analytic pair components and gradients;
 ad4_grid.rs builds a CPU FP64 separable receptor grid; ad4_map.rs reads
-strict AutoGrid maps. Direct CUDA scoring uses its own type/charge ABI and device evaluator.
-The dock/screen and CUDA grid search profiles remain Vina and Vinardo.
+strict AutoGrid maps. CUDA scoring uses its own AD4 type and charge ABI.
+AD4 docking supports a single seed with host MC and opt00. AD4 screening,
+multi-seed docking and resident search remain open.
 Do not reuse Vina XS types, radius tables, weights, torsion corrections
 or the Vina device grid layout for AD4.
 

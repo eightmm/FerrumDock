@@ -159,35 +159,27 @@ fn exhausted_minimize_budget_keeps_initial_pose_and_reports_work() {
 fn unsupported_cuda_requests_fail_before_opening_inputs_or_creating_output() {
     let scratch = Scratch::new("fd-ws21-unsupported");
     let out = scratch.0.join("result");
-    for (command_name, scoring, mode) in [
-        ("score-complex", "ad4", "grid"),
-        ("minimize", "vinardo", "direct"),
-    ] {
-        let mut cmd = prepared(command_name, "missing-receptor", "missing-ligand");
-        cmd.args([
+    let output = prepared("minimize", "missing-receptor", "missing-ligand")
+        .args([
             "--backend",
             "cuda",
             "--scoring",
-            scoring,
+            "vinardo",
             "--mode",
-            mode,
+            "direct",
             "--device-ordinal",
             "9999",
-        ]);
-        if command_name == "minimize" {
-            cmd.arg("--out-dir").arg(&out);
-        }
-        let output = cmd.output().unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "{command_name} {scoring} {mode}"
-        );
-        assert!(output.stdout.is_empty());
-        let error = String::from_utf8(output.stderr).unwrap();
-        assert!(error.contains("unsupported --backend cuda"), "{error}");
-        assert!(!out.exists());
-    }
+            "--out-dir",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("unsupported --backend cuda"), "{error}");
+    assert!(!out.exists());
+
     for name in ["dock", "screen"] {
         let mut cmd = if name == "dock" {
             prepared(name, "missing-receptor", "missing-ligand")

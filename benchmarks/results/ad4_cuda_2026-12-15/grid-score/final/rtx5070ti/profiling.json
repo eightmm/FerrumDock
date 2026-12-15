@@ -1,0 +1,39 @@
+{
+  "fixture": "3ptb",
+  "argv": [
+    "ferrumdock",
+    "score-complex",
+    "--receptor",
+    "fixtures/pdb_complexes/3ptb/receptor.fdmol",
+    "--ligand",
+    "fixtures/pdb_complexes/3ptb/ligand.fdmol",
+    "--scoring",
+    "ad4",
+    "--mode",
+    "grid",
+    "--center",
+    "-1.8555,14.366,16.748",
+    "--size",
+    "20.0,20.0,20.0",
+    "--spacing",
+    "0.5",
+    "--backend",
+    "cuda",
+    "--device-ordinal",
+    "0"
+  ],
+  "cpu_affinity": [
+    16
+  ],
+  "profilers": {
+    "nsys": {
+      "version": "NVIDIA Nsight Systems version 2025.5.2.266-255236693005v0",
+      "status": "collected"
+    },
+    "ncu": {
+      "version": "NVIDIA (R) Nsight Compute Command Line Profiler\nCopyright (c) 2018-2025 NVIDIA Corporation\nVersion 2025.4.1.0 (build 37053803) (public-release)",
+      "status": "failed",
+      "reason": "ncu-capture: permission denied (exit 1)"
+    }
+  }
+}

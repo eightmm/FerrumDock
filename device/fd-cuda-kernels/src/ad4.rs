@@ -27,6 +27,19 @@ fn accumulate_pair<const INTER: bool, const GRAD: bool>(
     if r >= params.cutoff {
         return;
     }
+    accumulate_radial::<INTER, GRAD, f32>(a, b, params, owns, row, r, [dx, dy, dz]);
+}
+
+#[inline(always)]
+fn accumulate_radial<const INTER: bool, const GRAD: bool, T>(
+    a: Site,
+    b: Site<T>,
+    params: Params,
+    owns: bool,
+    row: &mut AtomResult,
+    r: f32,
+    [dx, dy, dz]: [f32; 3],
+) {
     let (min, depth) = if a.donor != 0 {
         (b.acceptor_min, b.acceptor_depth)
     } else if b.donor != 0 {
@@ -158,9 +171,9 @@ pub unsafe fn fd_ad4_direct_atoms_f32(
 /// thread writes each channel sample, with x varying fastest within a map.
 #[kernel]
 pub unsafe fn fd_ad4_analytic_grid_f32(
-    receptor: *const Site,
+    receptor: *const Site<f64>,
     probes: *const Site,
-    config: *const super::ad4_abi::GridParams,
+    config: *const super::ad4_abi::BuildGridParams,
     values: *mut f32,
     count: u32,
 ) {
@@ -173,16 +186,29 @@ pub unsafe fn fd_ad4_analytic_grid_f32(
     let channel = index / (nx * ny * nz);
     let neutral_type = if channel < cfg.types { channel } else { 0 };
     let mut a = unsafe { *probes.add(neutral_type as usize) };
-    a.position = [
-        (index % nx) as f32 * cfg.spacing,
-        ((index / nx) % ny) as f32 * cfg.spacing,
-        ((index / nx / ny) % nz) as f32 * cfg.spacing,
+    let node = [
+        (index % nx) as f64 * cfg.spacing,
+        ((index / nx) % ny) as f64 * cfg.spacing,
+        ((index / nx / ny) % nz) as f64 * cfg.spacing,
     ];
     let mut sum = 0.;
     let mut j = 0;
     let w = cfg.pair.weights;
     while j < cfg.pair.receptor_count {
         let b = unsafe { *receptor.add(j as usize) };
+        let dx = node[0] - b.position[0];
+        let dy = node[1] - b.position[1];
+        let dz = node[2] - b.position[2];
+        let distance = float::sqrt_rn_f64(dx * dx + dy * dy + dz * dz);
+        if !distance.is_finite() || distance == 0.0 {
+            sum = f32::NAN;
+            break;
+        }
+        if distance >= cfg.cutoff {
+            j += 1;
+            continue;
+        }
+        let r = distance as f32;
         let mut row = AtomResult {
             inter: [0.; 4],
             intra: [0.; 4],
@@ -190,11 +216,7 @@ pub unsafe fn fd_ad4_analytic_grid_f32(
             status: 0,
         };
         a.charge = if channel == cfg.types { 1. } else { 0. };
-        accumulate_pair::<true, false>(a, b, cfg.pair, true, &mut row);
-        if row.status != 0 {
-            sum = f32::NAN;
-            break;
-        }
+        accumulate_radial::<true, false, f64>(a, b, cfg.pair, true, &mut row, r, [0.; 3]);
         if channel < cfg.types {
             sum += w[0] * row.inter[0] + w[1] * row.inter[1] + w[3] * row.inter[3];
         } else if channel == cfg.types {
@@ -203,7 +225,7 @@ pub unsafe fn fd_ad4_analytic_grid_f32(
             let neutral = row.inter[3];
             row.inter[3] = 0.;
             a.charge = 1.;
-            accumulate_pair::<true, false>(a, b, cfg.pair, true, &mut row);
+            accumulate_radial::<true, false, f64>(a, b, cfg.pair, true, &mut row, r, [0.; 3]);
             sum += w[3] * (row.inter[3] - neutral);
         }
         j += 1;
@@ -237,10 +259,24 @@ impl GridScorer {
         gradients: *mut super::abi::FdVec3F32,
         atoms: usize,
     ) -> Option<(f32, f32, f32, f32)> {
+        // This specialization never reads lookup. Derive its pointer from an input
+        // because cuda-oxide cannot lower a constant null array pointer here.
+        unsafe { self.evaluate_lookup::<GRAD, false>(coords, gradients, atoms, coords.cast()) }
+    }
+
+    #[inline(always)]
+    unsafe fn evaluate_lookup<const GRAD: bool, const FIXED: bool>(
+        &self,
+        coords: *const super::abi::FdVec3F32,
+        gradients: *mut super::abi::FdVec3F32,
+        atoms: usize,
+        lookup: *const [f64; 3],
+    ) -> Option<(f32, f32, f32, f32)> {
         let grid = self.cfg.grid;
         let [nx, ny, nz] = grid.nodes;
         let stride = nx * ny * nz;
         let (mut inter, mut intra, mut penalty) = (0., 0., 0.);
+        let mut inter_correction = 0.;
         let mut max_violation = 0.0_f32;
         for i in 0..atoms {
             let a = unsafe { self.posed(coords, i) };
@@ -249,23 +285,29 @@ impl GridScorer {
             let mut frac = [0.; 3];
             let mut g = [0.; 3];
             for axis in 0..3 {
-                let x = a.position[axis];
-                let low = self.cfg.origin[axis];
-                let high = self.cfg.lattice_max[axis];
-                if !x.is_finite() || x < low || x > high {
-                    return None;
-                }
-                let last = (grid.nodes[axis] - 1) as f32;
-                // Compare coordinates against the actual represented endpoints
-                // before division. A decimal spacing can round an upper-face
-                // fraction slightly above the final integer lattice index.
-                let local = if x == high {
-                    last
+                if FIXED {
+                    let local = unsafe { (*lookup.add(i))[axis] };
+                    cell[axis] = (local as u32).min(grid.nodes[axis] - 2);
+                    frac[axis] = (local - cell[axis] as f64) as f32;
                 } else {
-                    ((x - low) / grid.spacing).clamp(0., last)
-                };
-                cell[axis] = (local as u32).min(grid.nodes[axis] - 2);
-                frac[axis] = local - cell[axis] as f32;
+                    let x = a.position[axis];
+                    let low = self.cfg.origin[axis];
+                    let high = self.cfg.lattice_max[axis];
+                    if !x.is_finite() || x < low || x > high {
+                        return None;
+                    }
+                    let last = (grid.nodes[axis] - 1) as f32;
+                    // Compare coordinates against the actual represented endpoints
+                    // before division. A decimal spacing can round an upper-face
+                    // fraction slightly above the final integer lattice index.
+                    let local = if x == high {
+                        last
+                    } else {
+                        ((x - low) / grid.spacing).clamp(0., last)
+                    };
+                    cell[axis] = (local as u32).min(grid.nodes[axis] - 2);
+                    frac[axis] = local - cell[axis] as f32;
+                }
                 if template.heavy != 0 {
                     let x = a.position[axis];
                     let delta = x - x.clamp(self.cfg.box_min[axis], self.cfg.box_max[axis]);
@@ -293,7 +335,15 @@ impl GridScorer {
                 let value = read(template.channel)
                     + a.charge * read(grid.types)
                     + a.charge.abs() * read(grid.types + 1);
-                inter += basis[0] * basis[1] * basis[2] * value;
+                let contribution = basis[0] * basis[1] * basis[2] * value;
+                if FIXED {
+                    let corrected = contribution - inter_correction;
+                    let next = inter + corrected;
+                    inter_correction = (next - inter) - corrected;
+                    inter = next;
+                } else {
+                    inter += contribution;
+                }
                 if GRAD {
                     for axis in 0..3 {
                         g[axis] +=
@@ -345,6 +395,7 @@ pub unsafe fn fd_ad4_grid_pose_f32(
     neighbors: *const Neighbor,
     config: *const super::ad4_abi::PoseGrid,
     coords: *const super::abi::FdVec3F32,
+    lookup: *const [f64; 3],
     grads: *mut super::abi::FdVec3F32,
     dims: *const u32,
     result: *mut f32,
@@ -362,7 +413,13 @@ pub unsafe fn fd_ad4_grid_pose_f32(
             cfg: *config,
         };
         let atoms = *dims as usize;
-        let values = if *dims.add(1) != 0 {
+        let values = if !lookup.is_null() {
+            if *dims.add(1) != 0 {
+                scorer.evaluate_lookup::<true, true>(coords, grads, atoms, lookup)
+            } else {
+                scorer.evaluate_lookup::<false, true>(coords, grads, atoms, lookup)
+            }
+        } else if *dims.add(1) != 0 {
             scorer.evaluate::<true>(coords, grads, atoms)
         } else {
             scorer.evaluate::<false>(coords, grads, atoms)

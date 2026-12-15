@@ -1,0 +1,20 @@
+    Finished `test` profile [unoptimized] target(s) in 0.16s
+     Running tests/ad4_cuda_score.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cli/cda0cb1f6c6eacc2/out/ad4_cuda_score-cda0cb1f6c6eacc2)
+
+running 1 test
+test live_ad4_cuda_grid_score_matches_cpu_fp64 ...
+thread 'live_ad4_cuda_grid_score_matches_cpu_fp64' (3299379) panicked at crates/fd-cli/tests/ad4_cuda_score.rs:107:13:
+10gs intermolecular_ad4_kcal_mol: CUDA 558.84765625, CPU 558.846543479457, absolute error 0.0011127705430453716
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    live_ad4_cuda_grid_score_matches_cpu_fp64
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 6.94s
+
+error: test failed, to rerun pass `-p fd-cli --test ad4_cuda_score`
+error: 1 target failed:
+    `-p fd-cli --test ad4_cuda_score`

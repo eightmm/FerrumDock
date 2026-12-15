@@ -102,8 +102,9 @@ workers for equal and adaptive ensemble search. Four-device scaling,
 dynamic-schedule throughput, and the paired workload on other GPU types remain
 open. The single-device CR-06 cooperative optimizer failure reproduced on the
 same RTX 4070 Ti SUPER. Multi-complex Rust PTX quality and parity, upstream
-Vina spline tables, and AD4 GPU grids/docking also remain open. D-015 adopts Apache-2.0 for
-FerrumDock-owned code. FD-013 release gates remain open.
+Vina spline tables, and AD4 multi-seed docking, resident search and screening
+remain open. D-015 adopts Apache-2.0 for FerrumDock-owned code. FD-013 release
+gates remain open.
 [D-015 decision](open-decisions.md#d-015--q-019-resolution) · [Third-party notices](third-party-notices.md)
 [CLI and artifact integrity](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity),
 [Release verification](release-checklist.md#3-recorded-verification-2026-12-02)

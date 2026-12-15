@@ -1,0 +1,522 @@
+    Finished `test` profile [unoptimized] target(s) in 0.11s
+     Running unittests src/lib.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/84d09e189bae8753/out/fd_cuda-84d09e189bae8753)
+
+running 110 tests
+test abi_tests::backend_status_reflects_build_capability_without_probing_hardware ... ok
+test abi_tests::layouts_match_device_abi ... ok
+test ad4::tests::imported_channels_keep_digests_order_and_reject_fp32_overflow ... ok
+test ad4::tests::invalid_ad4_topology_or_map_coverage_fails_before_launch ... ok
+test ad4::tests::large_translation_does_not_hide_uncovered_lattice_or_penalty_overflow ... ok
+test ad4::tests::lattice_covers_its_source_box_after_decimal_corner_roundoff ... ok
+test ad4::tests::rejects_inconsistent_ad4_bfgs_receipts ... ok
+test atom_rows::tests::molecular_packing_preserves_separations_after_large_translation ... ok
+test batch_tests::grid_ptx_sha256_matches_bundle_manifest ... ok
+test batch_tests::invalid_batches_fail_before_driver_loading ... ok
+test batch_tests::live_gpu_pair_batch_matches_fp64_reference ... PairBatchTiming { htod_ms: 0.020005, kernel_ms: 0.01635199971497059, dtoh_ms: 0.012483000000000001, total_ms: 107.453406, device_name: "NVIDIA GeForce RTX 4070 Ti SUPER", driver_version: 13020, compute_capability: (8, 9), ptx_source: "rust-bundled" }
+ok
+test batch_tests::live_gpu_rejects_overflow ... ok
+test batch_tests::live_rust_pair_kernel_reports_fd_pair_nonfinite_on_overflow ... ok
+test batch_tests::ptx_has_expected_entry ... ok
+test cross_ligand::resident::tests::ragged_resident_lbfgs_reserves_disjoint_history_for_small_ligands ... ok
+test cross_ligand::resident::tests::ragged_resident_workspace_accounts_for_current_best_and_state ... ok
+test cross_ligand::tests::bucketing_is_deterministic_and_packs_identical_ligands ... ok
+test cross_ligand::tests::empty_batch_is_empty_report ... ok
+test cross_ligand::tests::launch_failure_isolated_to_its_group ... ok
+test cross_ligand::tests::packed_matches_sequential_and_preserves_task_ids ... ok
+test cross_ligand::tests::ragged_readback_preserves_starts_task_order_and_per_pose_caps ... ok
+test cross_ligand::tests::ragged_rejects_incompatible_inputs_and_aggregate_pose_cap ... ok
+test cross_ligand::tests::rejections_happen_before_any_launch ... ok
+test direct::tests::direct_batch_rejects_invalid_spans_profiles_and_boxes_before_upload ... ok
+test driver::launch_limits_tests::checks_all_kernel_dimensions_and_dynamic_memory ... ok
+test driver::linux::mc_launch_tests::mc_launch_geometry_matches_each_entry_and_shared_layout ... ok
+test driver::linux::mc_launch_tests::mc_launch_geometry_rejects_invalid_dimensions ... ok
+test driver::linux::tests::bundled_module_loads_once_per_owner_and_retires_after_completion ... ok
+test driver::linux::tests::completion_leases_require_the_right_stream_prefix_or_context_drain ... ok
+test driver::linux::tests::csa_bank_launch_checks_spans_and_submits_the_typed_abi ... ok
+test driver::linux::tests::csa_prepare_accepted_launch_uses_the_checked_xyz_suffix ... ok
+test driver::linux::tests::csa_prepare_and_settle_submit_the_device_abi_and_lease_storage ... ok
+test driver::linux::tests::failed_dma_wait_quarantines_the_owner_and_retires_allocations ... ok
+test driver::linux::tests::live_ws06_pinned_dma_leases_both_sides_until_their_waits ... ok
+test driver::linux::tests::opt02_spreads_small_thread_batches_within_device_limits ... ok
+test driver::linux::tests::overlapping_contexts_survive_both_drop_orders ... ok
+test driver::linux::tests::population_solve_requires_owned_caps_and_thread_mapping ... ok
+test driver::linux::tests::rejects_binary_and_non_ptx ... ok
+test driver::linux::tests::sub_sm75_is_rejected_before_context_driver_calls ... ok
+test grid::tests::abi_layouts ... ok
+test grid::tests::cpu_pair_reference_derivative_matches_finite_differences ... ok
+test grid::tests::cutoff_quantization_explains_vina_at_probe_residual ... ok
+test grid::tests::grid_build_inputs_are_validated ... ok
+test grid::tests::invalid_inputs_are_rejected_before_driver ... ok
+test grid::tests::lattice_extent_culling_filters_outside_and_falls_back_on_nonfinite ... ok
+test grid::tests::live_gpu_grid_build_cutoff_residual_is_fp32_input_quantization ... 3ptb/Vina@0.375A: flips=2 (origin_only=0, site_only=2), max|GPU-f32_ref|=1.907e-6, max|GPU-f64_raw|=4.390e-3 (type 17, flip_max=4.394e-3), max|GPU-f64_masked|=1.757e-5
+3ptb/Vinardo@0.375A: flips=2 (origin_only=0, site_only=2), max|GPU-f32_ref|=1.907e-6, max|GPU-f64_raw|=1.693e-5 (type 17, flip_max=2.309e-11), max|GPU-f64_masked|=1.693e-5
+1stp/Vina@0.375A: flips=1 (origin_only=1, site_only=0), max|GPU-f32_ref|=1.907e-6, max|GPU-f64_raw|=4.211e-3 (type 17, flip_max=4.211e-3), max|GPU-f64_masked|=2.069e-5
+1stp/Vinardo@0.375A: flips=1 (origin_only=1, site_only=0), max|GPU-f32_ref|=1.907e-6, max|GPU-f64_raw|=2.100e-5 (type 17, flip_max=6.250e-13), max|GPU-f64_masked|=2.100e-5
+1hsg/Vina@0.375A: flips=3 (origin_only=0, site_only=2), max|GPU-f32_ref|=1.907e-6, max|GPU-f64_raw|=4.396e-3 (type 17, flip_max=4.394e-3), max|GPU-f64_masked|=2.039e-5
+1hsg/Vinardo@0.375A: flips=3 (origin_only=0, site_only=2), max|GPU-f32_ref|=1.907e-6, max|GPU-f64_raw|=1.836e-5 (type 16, flip_max=7.152e-12), max|GPU-f64_masked|=1.836e-5
+10gs/Vina@0.375A: flips=3 (origin_only=1, site_only=3), max|GPU-f32_ref|=1.907e-6, max|GPU-f64_raw|=4.394e-3 (type 17, flip_max=4.394e-3), max|GPU-f64_masked|=2.362e-5
+10gs/Vinardo@0.375A: flips=3 (origin_only=1, site_only=3), max|GPU-f32_ref|=1.907e-6, max|GPU-f64_raw|=2.341e-5 (type 17, flip_max=2.309e-11), max|GPU-f64_masked|=2.341e-5
+ok
+test grid::tests::live_gpu_grid_build_matches_cpu_fp64_vina_and_vinardo ... device NVIDIA GeForce RTX 4070 Ti SUPER cc 8.9 driver 13020
+synthetic/Vina: 59 sites, 294975 values, max|GPU-CPU| 9.531e-7 (minus half-ulp 0.000e0), max|E| 3.132e1; GPU build kernel 3.725 ms (HtoD 0.018 ms, total 20.294 ms) vs unoptimized test CPU FP64 164.2 ms
+synthetic-empty/Vina: 0 sites, 294975 values, max|GPU-CPU| 0.000e0 (minus half-ulp 0.000e0), max|E| 0.000e0; GPU build kernel 0.020 ms (HtoD 0.022 ms, total 0.169 ms) vs unoptimized test CPU FP64 0.1 ms
+synthetic/Vinardo: 59 sites, 294975 values, max|GPU-CPU| 9.533e-7 (minus half-ulp 0.000e0), max|E| 2.981e1; GPU build kernel 2.770 ms (HtoD 0.013 ms, total 2.881 ms) vs unoptimized test CPU FP64 118.4 ms
+synthetic-empty/Vinardo: 0 sites, 294975 values, max|GPU-CPU| 0.000e0 (minus half-ulp 0.000e0), max|E| 0.000e0; GPU build kernel 0.019 ms (HtoD 0.019 ms, total 0.159 ms) vs unoptimized test CPU FP64 0.1 ms
+3ptb/Vina: 1630 sites, 1309499 values, max|GPU-CPU| 1.907e-6 (minus half-ulp 0.000e0), max|E| 4.975e1; GPU build kernel 109.524 ms (HtoD 0.034 ms, total 109.833 ms) vs unoptimized test CPU FP64 2450.5 ms
+3ptb/Vinardo: 1630 sites, 1309499 values, max|GPU-CPU| 1.907e-6 (minus half-ulp 0.000e0), max|E| 5.079e1; GPU build kernel 87.895 ms (HtoD 0.033 ms, total 88.200 ms) vs unoptimized test CPU FP64 1844.1 ms
+10gs/Vina: 3262 sites, 1341438 values, max|GPU-CPU| 1.907e-6 (minus half-ulp 0.000e0), max|E| 4.881e1; GPU build kernel 106.540 ms (HtoD 0.040 ms, total 106.855 ms) vs unoptimized test CPU FP64 2556.6 ms
+10gs/Vinardo: 3262 sites, 1341438 values, max|GPU-CPU| 1.907e-6 (minus half-ulp 0.000e0), max|E| 4.990e1; GPU build kernel 87.862 ms (HtoD 0.033 ms, total 88.153 ms) vs unoptimized test CPU FP64 2025.4 ms
+ok
+test grid::tests::live_gpu_grid_mappings_match_fp64_reference ... ThreadPerPose: max FP64 error 1.242e-6, PairBatchTiming { htod_ms: 0.014266000000000001, kernel_ms: 0.013919999822974205, dtoh_ms: 0.01495, total_ms: 0.070552, device_name: "NVIDIA GeForce RTX 4070 Ti SUPER", driver_version: 13020, compute_capability: (8, 9), ptx_source: "rust-bundled" }
+WarpPerPose: max FP64 error 1.242e-6, PairBatchTiming { htod_ms: 0.014603999999999999, kernel_ms: 0.009216000325977802, dtoh_ms: 0.014678, total_ms: 0.060716, device_name: "NVIDIA GeForce RTX 4070 Ti SUPER", driver_version: 13020, compute_capability: (8, 9), ptx_source: "rust-bundled" }
+BlockPerPose: max FP64 error 1.242e-6, PairBatchTiming { htod_ms: 0.014029000000000002, kernel_ms: 0.009216000325977802, dtoh_ms: 0.014496, total_ms: 0.06016, device_name: "NVIDIA GeForce RTX 4070 Ti SUPER", driver_version: 13020, compute_capability: (8, 9), ptx_source: "rust-bundled" }
+ok
+test grid::tests::live_rust_grid_build_nonfinite_atomic_flag_triggers_on_overflow ... ok
+test grid::tests::live_rust_module_is_shared_by_grids_and_mc ... ok
+test grid::tests::profile_tables_and_weights_match_brief_and_cpu ... ok
+test grid::tests::ptx_has_both_entries ... ok
+test heterogeneous::tests::independent_ligand_ranges_and_chain_identity ... ok
+test heterogeneous::tests::ragged_descriptor_matches_the_device_abi ... ok
+test heterogeneous::tests::ragged_layout_packs_mixed_sizes_at_the_exact_byte_cap ... ok
+test heterogeneous::tests::ragged_layout_rejects_aggregate_span_overflow_before_reserving_poses ... ok
+test heterogeneous::tests::rejects_mismatched_profile_and_offset_overflow ... ok
+test local_opt::tests::abi_layouts_match_cuda_kernel ... ok
+test local_opt::tests::aux_stride_covers_dense_hessian_and_lbfgs_ring ... ok
+test local_opt::tests::cpu_fp64_chart_gradient_matches_finite_differences ... ok
+test local_opt::tests::cpu_fp64_vinardo_chart_gradient_matches_finite_differences ... ok
+test local_opt::tests::invalid_inputs_are_rejected_before_driver ... ok
+test local_opt::tests::ligand_profile_validation_rejects_mixed_radii ... ok
+test local_opt::tests::live_gpu_local_opt_drains_partial_transfer_and_pending_drop ... ok
+test local_opt::tests::live_gpu_local_opt_matches_cpu_fp64_3ptb_and_10gs ... 3PTB (12 atoms, 1 tor, 32 poses): max |E_gpu - E_cpu| = 4.079e-2, max RMSD = 4.017e-1 A, timing = PairBatchTiming { htod_ms: 0.010208000428974628, kernel_ms: 43.973663330078125, dtoh_ms: 0.006783999968320131, total_ms: 44.00069, device_name: "NVIDIA GeForce RTX 4070 Ti SUPER", driver_version: 13020, compute_capability: (8, 9), ptx_source: "rust-bundled" }
+10GS (39 atoms, 16 tor, 403 intra pairs, 16 poses): max |E_gpu - E_cpu| = 1.008e-1, max RMSD = 1.816e-1 A, timing = PairBatchTiming { htod_ms: 0.013024000450968742, kernel_ms: 680.853515625, dtoh_ms: 0.011935999616980553, total_ms: 680.8944409999999, device_name: "NVIDIA GeForce RTX 4070 Ti SUPER", driver_version: 13020, compute_capability: (8, 9), ptx_source: "rust-bundled" }
+ok
+test local_opt::tests::live_gpu_local_opt_matches_cpu_fp64_synthetic ... Synthetic 32 poses: grid 3-step max |dE| = 2.210e-4, smooth max |dE| = 3.050e-7, timing = PairBatchTiming { htod_ms: 0.009600000455975533, kernel_ms: 24.851455688476563, dtoh_ms: 0.006719999946653843, total_ms: 24.876687, device_name: "NVIDIA GeForce RTX 4070 Ti SUPER", driver_version: 13020, compute_capability: (8, 9), ptx_source: "rust-bundled" }
+ok
+test local_opt::tests::live_gpu_local_opt_reuses_staging_across_batch_sizes_and_errors ... ok
+test local_opt::tests::live_gpu_local_opt_safeguards_and_terminations ... ok
+test local_opt::tests::live_gpu_local_opt_terminal_session_refuses_new_work_and_can_drain ... ok
+test local_opt::tests::live_gpu_local_opt_variants_opt00_to_opt03_match_cpu_fp64 ... device NVIDIA GeForce RTX 4070 Ti SUPER cc 8.9 driver 13020
+synthetic/Vina Opt00Bfgs: 3-iter max|dE| 5.398e-4; long max|dE| 8.191e0 (tol None), max RMSD 2.227e0 A, mean E gpu 1.2706 cpu 1.5294, summary/pose 4.1e-6, terms {"line-search-failed": 30, "maximum-evaluations": 2}, kernel 24.428 ms (short 0.261 ms)
+synthetic/Vina Opt01Lbfgs: 3-iter max|dE| 1.923e-3; long max|dE| 1.053e1 (tol None), max RMSD 2.421e0 A, mean E gpu 1.5393 cpu 1.9035, summary/pose 4.5e-6, terms {"line-search-failed": 29, "maximum-iterations": 3}, kernel 15.859 ms (short 0.197 ms)
+synthetic/Vina Opt02CautiousLbfgs: 3-iter max|dE| 5.986e-4; long max|dE| 1.062e1 (tol None), max RMSD 2.648e0 A, mean E gpu 1.5508 cpu 1.8496, summary/pose 4.0e-6, terms {"line-search-failed": 28, "maximum-evaluations": 2, "maximum-iterations": 2}, kernel 13.657 ms (short 0.098 ms)
+synthetic/Vina Opt03Adadelta: 3-iter max|dE| 4.543e-5; long max|dE| 1.275e-2 (tol Some(0.05)), max RMSD 4.331e-2 A, mean E gpu 5.6771 cpu 5.6774, summary/pose 1.4e-6, terms {"maximum-iterations": 32}, kernel 2.475 ms (short 0.068 ms)
+synthetic/Vinardo Opt00Bfgs: 3-iter max|dE| 1.097e-3; long max|dE| 7.033e0 (tol None), max RMSD 2.558e0 A, mean E gpu 1.4808 cpu 1.6758, summary/pose 4.5e-6, terms {"line-search-failed": 32}, kernel 20.750 ms (short 0.260 ms)
+synthetic/Vinardo Opt01Lbfgs: 3-iter max|dE| 5.876e-4; long max|dE| 1.018e1 (tol None), max RMSD 2.292e0 A, mean E gpu 1.5042 cpu 1.9253, summary/pose 4.1e-6, terms {"line-search-failed": 31, "maximum-iterations": 1}, kernel 17.331 ms (short 0.196 ms)
+synthetic/Vinardo Opt02CautiousLbfgs: 3-iter max|dE| 5.366e-4; long max|dE| 1.018e1 (tol None), max RMSD 2.285e0 A, mean E gpu 1.5530 cpu 1.8491, summary/pose 4.8e-6, terms {"line-search-failed": 31, "maximum-evaluations": 1}, kernel 13.670 ms (short 0.098 ms)
+synthetic/Vinardo Opt03Adadelta: 3-iter max|dE| 4.564e-5; long max|dE| 1.012e-2 (tol Some(0.05)), max RMSD 1.662e-2 A, mean E gpu 5.6528 cpu 5.6531, summary/pose 2.2e-6, terms {"maximum-iterations": 32}, kernel 2.472 ms (short 0.068 ms)
+3ptb/Vina: D = 7, 6 intra pairs, grid build kernel 109.361 ms
+3ptb/Vina Opt00Bfgs: 3-iter max|dE| 5.352e-5; long max|dE| 2.050e-3 (tol Some(0.25)), max RMSD 3.205e-2 A, mean E gpu -5.8954 cpu -5.8954, summary/pose 2.4e-6, terms {"line-search-failed": 31, "maximum-evaluations": 1}, kernel 38.465 ms (short 0.473 ms)
+3ptb/Vina Opt01Lbfgs: 3-iter max|dE| 1.839e-5; long max|dE| 1.328e-1 (tol Some(0.25)), max RMSD 3.612e-1 A, mean E gpu -5.8843 cpu -5.8928, summary/pose 2.9e-6, terms {"line-search-failed": 22, "maximum-evaluations": 4, "maximum-iterations": 6}, kernel 50.566 ms (short 0.265 ms)
+3ptb/Vina Opt02CautiousLbfgs: 3-iter max|dE| 3.797e-6; long max|dE| 1.002e-1 (tol Some(0.25)), max RMSD 2.590e-1 A, mean E gpu -5.8853 cpu -5.8976, summary/pose 2.3e-6, terms {"line-search-failed": 26, "maximum-evaluations": 4, "maximum-iterations": 2}, kernel 23.660 ms (short 0.148 ms)
+3ptb/Vina Opt03Adadelta: 3-iter max|dE| 1.344e-5; long max|dE| 2.527e-6 (tol Some(0.01)), max RMSD 1.819e-5 A, mean E gpu -5.7036 cpu -5.7036, summary/pose 2.1e-6, terms {"maximum-iterations": 32}, kernel 3.717 ms (short 0.105 ms)
+3ptb/Vinardo: D = 7, 6 intra pairs, grid build kernel 87.582 ms
+3ptb/Vinardo Opt00Bfgs: 3-iter max|dE| 1.796e-4; long max|dE| 4.734e-2 (tol Some(0.25)), max RMSD 1.783e-1 A, mean E gpu -5.5481 cpu -5.5460, summary/pose 2.4e-6, terms {"line-search-failed": 28, "maximum-evaluations": 4}, kernel 45.462 ms (short 0.468 ms)
+3ptb/Vinardo Opt01Lbfgs: 3-iter max|dE| 1.988e-5; long max|dE| 1.274e-1 (tol Some(0.25)), max RMSD 1.470e-1 A, mean E gpu -5.5240 cpu -5.5291, summary/pose 3.3e-6, terms {"line-search-failed": 29, "maximum-evaluations": 1, "maximum-iterations": 2}, kernel 45.285 ms (short 0.286 ms)
+3ptb/Vinardo Opt02CautiousLbfgs: 3-iter max|dE| 1.915e-5; long max|dE| 4.729e-2 (tol Some(0.25)), max RMSD 1.042e-1 A, mean E gpu -5.5278 cpu -5.5303, summary/pose 2.4e-6, terms {"line-search-failed": 28, "maximum-evaluations": 3, "maximum-iterations": 1}, kernel 24.003 ms (short 0.147 ms)
+3ptb/Vinardo Opt03Adadelta: 3-iter max|dE| 1.434e-5; long max|dE| 4.304e-3 (tol Some(0.01)), max RMSD 6.233e-3 A, mean E gpu -5.2818 cpu -5.2819, summary/pose 2.9e-6, terms {"maximum-iterations": 32}, kernel 3.722 ms (short 0.110 ms)
+10gs/Vina: D = 22, 403 intra pairs, grid build kernel 106.796 ms
+10gs/Vina Opt00Bfgs: 2-iter max|dE| 2.694e-5; long max|dE| 3.007e-2 (tol Some(1.0)), max RMSD 2.497e-1 A, mean E gpu -14.5046 cpu -14.5097, summary/pose 2.7e-3, terms {"line-search-failed": 6, "maximum-iterations": 2}, kernel 499.418 ms (short 3.353 ms)
+10gs/Vina Opt01Lbfgs: 2-iter max|dE| 2.042e-5; long max|dE| 5.052e-1 (tol Some(1.0)), max RMSD 3.148e-1 A, mean E gpu -14.1275 cpu -14.0887, summary/pose 3.2e-3, terms {"line-search-failed": 2, "maximum-evaluations": 1, "maximum-iterations": 5}, kernel 503.738 ms (short 1.528 ms)
+10gs/Vina Opt02CautiousLbfgs: 2-iter max|dE| 2.042e-5; long max|dE| 9.651e-2 (tol Some(1.0)), max RMSD 8.029e-2 A, mean E gpu -14.1247 cpu -14.1481, summary/pose 3.2e-3, terms {"line-search-failed": 2, "maximum-evaluations": 1, "maximum-iterations": 5}, kernel 335.560 ms (short 1.391 ms)
+10gs/Vina Opt03Adadelta: 2-iter max|dE| 1.479e-5; long max|dE| 6.563e-2 (tol Some(0.25)), max RMSD 6.461e-2 A, mean E gpu -13.9134 cpu -13.9197, summary/pose 1.0e-5, terms {"maximum-iterations": 8}, kernel 27.300 ms (short 0.568 ms)
+10gs/Vinardo: D = 22, 403 intra pairs, grid build kernel 88.004 ms
+10gs/Vinardo Opt00Bfgs: 2-iter max|dE| 3.571e-5; long max|dE| 2.166e-1 (tol Some(1.0)), max RMSD 4.940e-1 A, mean E gpu -12.7368 cpu -12.7560, summary/pose 1.5e-5, terms {"line-search-failed": 6, "maximum-evaluations": 2}, kernel 448.614 ms (short 3.017 ms)
+10gs/Vinardo Opt01Lbfgs: 2-iter max|dE| 8.885e-6; long max|dE| 1.692e-1 (tol Some(1.0)), max RMSD 2.245e-1 A, mean E gpu -12.4986 cpu -12.5236, summary/pose 1.0e-5, terms {"maximum-iterations": 8}, kernel 139.697 ms (short 1.453 ms)
+10gs/Vinardo Opt02CautiousLbfgs: 2-iter max|dE| 8.885e-6; long max|dE| 6.158e-2 (tol Some(1.0)), max RMSD 1.032e-1 A, mean E gpu -12.4986 cpu -12.5136, summary/pose 6.9e-6, terms {"maximum-iterations": 8}, kernel 56.208 ms (short 1.189 ms)
+10gs/Vinardo Opt03Adadelta: 2-iter max|dE| 1.211e-5; long max|dE| 1.971e-2 (tol Some(0.25)), max RMSD 2.230e-2 A, mean E gpu -12.0795 cpu -12.0769, summary/pose 1.2e-5, terms {"maximum-iterations": 8}, kernel 26.208 ms (short 0.548 ms)
+ok
+test local_opt::tests::ptx_has_expected_entry ... ok
+test local_opt::tests::termination_status_codes_round_trip ... ok
+test local_opt::tests::variant_params_validate_only_selected_fields ... ok
+test local_opt::tests::workspace_byte_estimate_is_checked_and_exact_for_large_batches ... ok
+test mc::tests::chain_init_spec_validation_rejects_empty_and_mismatched_lengths ... ok
+test mc::tests::live_mc_failed_initialization_respects_each_budget_and_retry_limit ... ok
+test mc::tests::live_mc_warp_modes_preserve_bitwise_chain_snapshots ... ok
+test mc::tests::live_mc_workspace_drains_in_flight_on_drop_and_respects_stop_submissions ... ok
+test mc::tests::mc_abi_layouts_match_device_crate ... ok
+test mc::tests::mc_auto_warps_use_active_chains_and_blackwell_sm_count ... ok
+test mc::tests::mc_options_reject_invalid_parameters ... ok
+test mc::tests::mc_warp_override_accepts_only_documented_values ... ok
+test multi_gpu::tests::config_rejects_bad_ordinals ... ok
+test multi_gpu::tests::default_grid_key_uses_bundled_rust_provenance ... ok
+test multi_gpu::tests::init_failure_fails_owned_tasks_without_fallback ... ok
+test multi_gpu::tests::lru_cache_evicts_within_budget ... ok
+test multi_gpu::tests::mid_run_fatal_failure_is_isolated_in_static_mode ... ok
+test multi_gpu::tests::non_fatal_task_error_keeps_device_healthy ... ok
+test multi_gpu::tests::per_device_caches_are_independent ... ok
+test multi_gpu::tests::static_partition_is_deterministic_on_two_and_four_devices ... ok
+test multi_gpu::tests::work_queue_fatal_device_stops_pulling ... ok
+test multi_gpu::tests::work_queue_runs_every_task_once_and_reports_total_outage ... ok
+test multi_gpu::tests::worker_panic_is_reported_not_propagated ...
+thread '<unnamed>' (3295446) panicked at crates/fd-cuda/src/multi_gpu.rs:1475:21:
+simulated
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+ok
+test population::device_tests::ordered_bank_and_archive_updates_match_reference_boundaries ... ok
+test population::lga::tests::exhausted_chunk_noop_must_preserve_population_archive_and_known_work ... ok
+test population::lga::tests::mixed_settlement_uses_both_categories_without_accepting_wrong_route_or_cap ... ok
+test population::lga::tests::unknown_submissions_hold_only_remaining_credits_and_keep_exact_categories ... ok
+test population::resident_abi::tests::accepted_pose_records_match_device_layout ... ok
+test population::resident_abi::tests::prepare_round_records_match_device_layout ... ok
+test population::resident_abi::tests::resident_bank_records_match_device_layout ... ok
+test population::resident_abi::tests::settle_receipt_matches_device_layout ... ok
+test population::resident_layout::tests::bounds_round_rows_and_keeps_best_outside_the_bank ... ok
+test population::resident_layout::tests::checks_known_bytes_and_preserves_empty_torsion_spans ... ok
+test population::resident_layout::tests::propagates_solver_byte_overflow_after_shape_checks ... ok
+test population::resident_layout::tests::rejects_invalid_shapes_and_overflowing_indices ... ok
+test population::tests::bundled_population_kernel_uses_the_resident_row_abi ... ok
+test population::tests::retained_rows_reorder_and_evict_without_reuploading_unchanged_coordinates ... ok
+test population::tests::selection_layout_and_limits ... ok
+test population::tests::transfer_ranges_reconstruct_exact_bits_across_changing_rounds ... ok
+test resource_mgr::tests::rss_parser_checks_field_units_duplicates_and_overflow ... ok
+
+test result: ok. 110 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 106.68s
+
+     Running tests/ad4_direct.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/634e3918a4c118c1/out/ad4_direct-634e3918a4c118c1)
+
+running 4 tests
+test live_ad4_closed_decimal_face_uses_boundary_cell_derivative ... ok
+test live_ad4_components_and_gradients_match_fp64_for_charged_and_hbond_pairs ... ok
+test live_ad4_native_grid_nodes_match_cpu_signed_and_absolute_charge_channels ... ok
+test live_native_grid_radial_anchor_and_grid_opt00 ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.72s
+
+     Running tests/coop_and_resident_mc.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/acbb35614c9cafd8/out/coop_and_resident_mc-acbb35614c9cafd8)
+
+running 5 tests
+test archive_uses_heavy_atom_rmsd_and_error_rolls_back_rng ... ok
+test cancellation_and_strict_eval_budget_stop_cleanly ... ok
+test chunked_checkpoint_resume_matches_unchunked_accounting_exactly ... ok
+test cooperative_reduction_matches_serial_within_fp32_tolerance ... ok
+test mapping_dispatch_responds_to_complexity_batch_and_optimizer ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/cuda_rust_cr01_pair_poc.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/5fddee648772c0ac/out/cuda_rust_cr01_pair_poc-5fddee648772c0ac)
+
+running 4 tests
+test live_cuda_pair_matches_cpu_fp64 ... GPU[0]: NVIDIA GeForce RTX 4070 Ti SUPER (CC 8.9, driver=13020)
+ok
+test pair_api_aliases_reject_nonfinite_inputs_before_device_access ... ok
+test rust_ptx_and_manifest_provenance ... ok
+test rust_ptx_fp64_is_limited_to_grid_build_population_policy_and_cold_angles ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.19s
+
+     Running tests/cuda_rust_cr02_grid_build.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/e02d279308d106bf/out/cuda_rust_cr02_grid_build-e02d279308d106bf)
+
+running 2 tests
+test live_cuda_3ptb_grid_build_matches_cpu_vina_and_vinardo ... GPU[0]: NVIDIA GeForce RTX 4070 Ti SUPER (CC 8.9, driver=13020)
+3ptb/Vina: 1309499 values, max error vs CPU quantized inputs 2.530e-6 (excess over rounding 5.446e-7), max error vs CPU unrounded inputs 1.817e-5, CUDA 108.322 ms
+3ptb/Vinardo: 1309499 values, max error vs CPU quantized inputs 3.060e-6 (excess over rounding 9.899e-7), max error vs CPU unrounded inputs 1.631e-5, CUDA 88.045 ms
+ok
+test live_cuda_checked_grid_rejects_overflow_and_recovers ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.75s
+
+     Running tests/cuda_rust_cr02_grid_poc.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/87dab781539e726c/out/cuda_rust_cr02_grid_poc-87dab781539e726c)
+
+running 1 test
+test live_cuda_grid_mappings_match_cpu_fp64 ... GPU[0]: NVIDIA GeForce RTX 4070 Ti SUPER (CC 8.9, driver=13020)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+
+     Running tests/cuda_rust_cr05_local_opt.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/ae6663d63ea239e2/out/cuda_rust_cr05_local_opt-ae6663d63ea239e2)
+
+running 1 test
+test live_cuda_3ptb_local_opt_matches_cpu_fp64 ... 3ptb/Vina 3-step BFGS max evaluation count difference 10
+3ptb/Vinardo 3-step BFGS max evaluation count difference 8
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.06s
+
+     Running tests/cuda_rust_cr06_coop_opt.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/b02b6372f38075e1/out/cuda_rust_cr06_coop_opt-b02b6372f38075e1)
+
+running 2 tests
+test aggregate_mismatch_diagnostic_preserves_header_bounds_and_deterministic_order ... ok
+test live_cuda_cooperative_local_opt_matches_cpu_and_thread ... GPU[0]: NVIDIA GeForce RTX 4070 Ti SUPER (CC 8.9, driver=13020, SMs=66)
+Complex 3ptb: atoms=12, torsions=1, intra_pairs=6, dim=7
+PASS 3ptb/Opt00Bfgs 3-step Thread vs Warp (n=16): max|dE|=1.097e-5, max_rmsd=4.859e-6 A, max_eval_diff=0
+PASS 3ptb/Opt01Lbfgs 3-step Thread vs Warp (n=16): max|dE|=1.907e-6, max_rmsd=5.817e-7 A, max_eval_diff=0
+BENCH 3ptb batch=16  Opt00Bfgs : thread=36.217ms, warp=17.296ms, warp_speedup_vs_thread=2.09x | mean_thread=-5.9021, mean_warp=-5.9155, max|dE|=1.135e-1, max_rmsd=4.765e-1 A
+BENCH 3ptb batch=16  Opt01Lbfgs: thread=37.598ms, warp=14.233ms, warp_speedup_vs_thread=2.64x | mean_thread=-5.8845, mean_warp=-5.8871, max|dE|=5.409e-2, max_rmsd=1.351e-1 A
+BENCH 3ptb batch=256 Opt00Bfgs : thread=51.493ms, warp=17.461ms, warp_speedup_vs_thread=2.95x | mean_thread=-5.8721, mean_warp=-5.8720, max|dE|=1.135e-1, max_rmsd=4.765e-1 A
+BENCH 3ptb batch=256 Opt01Lbfgs: thread=53.778ms, warp=18.522ms, warp_speedup_vs_thread=2.90x | mean_thread=-5.8817, mean_warp=-5.8814, max|dE|=1.589e-1, max_rmsd=3.205e-1 A
+Complex 1hsg: atoms=49, torsions=14, intra_pairs=786, dim=20
+PASS 1hsg/Opt00Bfgs 3-step Thread vs Warp (n=16): max|dE|=1.678e-4, max_rmsd=9.068e-6 A, max_eval_diff=0
+PASS 1hsg/Opt01Lbfgs 3-step Thread vs Warp (n=16): max|dE|=8.392e-5, max_rmsd=2.054e-6 A, max_eval_diff=0
+
+thread 'live_cuda_cooperative_local_opt_matches_cpu_and_thread' (3295678) panicked at crates/fd-cuda/tests/cuda_rust_cr06_coop_opt.rs:415:17:
+1hsg/Opt00Bfgs batch=16 mean energy mismatch: thread=-16.014291003346443 vs warp=-16.2478546500206
+  aggregate: delta_mean(warp-thread)=-0.2335636 abs_mean_gap=0.2335636 max|delta_e|=2.8533707 max_rmsd=1.600845A cpu_fp64_endpoint_oracle=passed (all thread and warp returned poses matched CPU FP64 <=1e-2 kcal/mol)
+  per_pose (showing 16/16, ordered by |delta_e| desc, rmsd desc, pose asc):
+    pose=4 thread_e=-17.8799400 warp_e=-20.7333107 delta_e=-2.8533707 rmsd=1.600845A thread_evals=1462 warp_evals=724 thread_iters=108 warp_iters=150 thread_term=line-search-failed warp_term=maximum-iterations
+    pose=11 thread_e=-17.8108997 warp_e=-20.1196518 delta_e=-2.3087521 rmsd=1.251170A thread_evals=307 warp_evals=497 thread_iters=71 warp_iters=150 thread_term=line-search-failed warp_term=maximum-iterations
+    pose=12 thread_e=-20.7695045 warp_e=-19.9409084 delta_e=+0.8285961 rmsd=0.643716A thread_evals=620 warp_evals=967 thread_iters=101 warp_iters=82 thread_term=line-search-failed warp_term=line-search-failed
+    pose=9 thread_e=-20.5572968 warp_e=-20.3400803 delta_e=+0.2172165 rmsd=0.745544A thread_evals=389 warp_evals=764 thread_iters=77 warp_iters=111 thread_term=line-search-failed warp_term=line-search-failed
+    pose=3 thread_e=-4.3439984 warp_e=-4.1679659 delta_e=+0.1760325 rmsd=0.271648A thread_evals=319 warp_evals=525 thread_iters=150 warp_iters=125 thread_term=maximum-iterations warp_term=line-search-failed
+    pose=10 thread_e=-16.3985558 warp_e=-16.2644100 delta_e=+0.1341457 rmsd=0.694389A thread_evals=835 warp_evals=792 thread_iters=129 warp_iters=96 thread_term=line-search-failed warp_term=line-search-failed
+    pose=0 thread_e=-20.3483257 warp_e=-20.2601280 delta_e=+0.0881977 rmsd=0.391501A thread_evals=638 warp_evals=1285 thread_iters=74 warp_iters=103 thread_term=line-search-failed warp_term=line-search-failed
+    pose=6 thread_e=-20.7128544 warp_e=-20.7517891 delta_e=-0.0389347 rmsd=0.093798A thread_evals=1098 warp_evals=969 thread_iters=126 warp_iters=117 thread_term=line-search-failed warp_term=line-search-failed
+    pose=1 thread_e=1.6558044 warp_e=1.6932044 delta_e=+0.0374000 rmsd=0.166016A thread_evals=548 warp_evals=596 thread_iters=139 warp_iters=137 thread_term=line-search-failed warp_term=line-search-failed
+    pose=15 thread_e=-20.8365726 warp_e=-20.7999420 delta_e=+0.0366306 rmsd=0.082650A thread_evals=601 warp_evals=641 thread_iters=93 warp_iters=60 thread_term=line-search-failed warp_term=line-search-failed
+    pose=2 thread_e=5.3337083 warp_e=5.3035798 delta_e=-0.0301285 rmsd=0.038827A thread_evals=463 warp_evals=915 thread_iters=127 warp_iters=150 thread_term=line-search-failed warp_term=maximum-iterations
+    pose=5 thread_e=-20.7797222 warp_e=-20.8038292 delta_e=-0.0241070 rmsd=0.066230A thread_evals=2000 warp_evals=1088 thread_iters=123 warp_iters=84 thread_term=maximum-evaluations warp_term=line-search-failed
+    pose=7 thread_e=-20.5005836 warp_e=-20.4866333 delta_e=+0.0139503 rmsd=0.080842A thread_evals=797 warp_evals=577 thread_iters=70 warp_iters=57 thread_term=line-search-failed warp_term=line-search-failed
+    pose=13 thread_e=-20.6397572 warp_e=-20.6472759 delta_e=-0.0075188 rmsd=0.021357A thread_evals=461 warp_evals=688 thread_iters=64 warp_iters=76 thread_term=line-search-failed warp_term=line-search-failed
+    pose=8 thread_e=-20.8199558 warp_e=-20.8266773 delta_e=-0.0067215 rmsd=0.032073A thread_evals=1120 warp_evals=402 thread_iters=75 warp_iters=51 thread_term=line-search-failed warp_term=line-search-failed
+    pose=14 thread_e=-20.8202019 warp_e=-20.8198566 delta_e=+0.0003452 rmsd=0.008424A thread_evals=1473 warp_evals=1211 thread_iters=114 warp_iters=103 thread_term=line-search-failed warp_term=line-search-failed
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    live_cuda_cooperative_local_opt_matches_cpu_and_thread
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.49s
+
+error: test failed, to rerun pass `-p fd-cuda --test cuda_rust_cr06_coop_opt`
+     Running tests/cuda_rust_cr07_resident_mc.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/2a6ecbd81c6f2de4/out/cuda_rust_cr07_resident_mc-2a6ecbd81c6f2de4)
+
+running 4 tests
+test live_blackwell_cr07_resident_mc_and_bench ... GPU[0]: NVIDIA GeForce RTX 4070 Ti SUPER (CC 8.9, driver=13020, SMs=66)
+Complex 3ptb: atoms=12, torsions=1, intra_pairs=6, dim=7
+PASS 3ptb/provenance+budget: deterministic 8==(4+4), best_feasible_E=-6.0159, total_evals=9600/9600
+BENCH 3ptb/Opt00Bfgs chains=64 steps=64: host_loop=45.520ms, resident_total=44.264ms (init_htod=0.025, cfg_htod=0.002, kernel=44.209, dtoh=0.014), speedup=1.03x | best_host=-6.0142, best_resident=-6.0154, evals_host=256532, evals_resident=256190 (mc_acc=3549, mc_rej=491, loc_rej=66)
+BENCH 3ptb/Opt01Lbfgs chains=64 steps=64: host_loop=52.907ms, resident_total=46.894ms (init_htod=0.025, cfg_htod=0.002, kernel=46.841, dtoh=0.014), speedup=1.13x | best_host=-6.0157, best_resident=-6.0135, evals_host=211262, evals_resident=213315 (mc_acc=3667, mc_rej=415, loc_rej=20)
+Complex 1stp: atoms=19, torsions=6, intra_pairs=55, dim=12
+PASS 1stp/provenance+budget: deterministic 8==(4+4), best_feasible_E=-9.9882, total_evals=9370/9600
+BENCH 1stp/Opt00Bfgs chains=64 steps=64: host_loop=182.055ms, resident_total=177.905ms (init_htod=0.025, cfg_htod=0.002, kernel=177.847, dtoh=0.014), speedup=1.02x | best_host=-10.0063, best_resident=-10.0282, evals_host=258912, evals_resident=260524 (mc_acc=3283, mc_rej=768, loc_rej=53)
+BENCH 1stp/Opt01Lbfgs chains=64 steps=64: host_loop=182.837ms, resident_total=157.155ms (init_htod=0.025, cfg_htod=0.003, kernel=157.098, dtoh=0.014), speedup=1.16x | best_host=-9.8001, best_resident=-9.8232, evals_host=198896, evals_resident=197683 (mc_acc=3456, mc_rej=617, loc_rej=27)
+ok
+test live_resident_mc_concurrent_multistream_distinct_ligands_matches_solo_bit_for_bit ... ok
+test live_resident_mc_packed_multiseed_matches_solo_bit_for_bit ... ok
+test live_resident_mc_retains_grid_allocations_when_pending_handle_is_forgotten ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.30s
+
+     Running tests/hetero_dispatch.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/6528464325f45c89/out/hetero_dispatch-6528464325f45c89)
+
+running 3 tests
+test fault_isolated_to_owning_task ... ok
+test groups_by_grid_and_complexity_preserving_seeds ... ok
+test microbatch_respects_byte_and_count_caps_and_keeps_tail ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/multi_gpu_and_batch.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/04bcd01901f31a3a/out/multi_gpu_and_batch-04bcd01901f31a3a)
+
+running 11 tests
+test affinity_isolates_fatal_workers_and_reports_outages ... ok
+test affinity_prefers_exact_residency_until_cold_work_ages ... ok
+test affinity_reserves_workspace_and_rejects_impossible_demands ... ok
+test affinity_validates_budgets_and_key_sizes_before_starting_workers ... ok
+test grid_cache_separates_kernel_and_ptx_provenance ... ok
+test idle_devices_take_remaining_work_on_two_and_four_ordinals ... ok
+test live_cross_ligand_packed_matches_per_ligand_3ptb_1stp_10gs ... device: NVIDIA GeForce RTX 4070 Ti SUPER cc8.9
+3ptb: device grid vs CPU FP64 max rel err 2.939e-3
+3ptb grid sequential: launches 4 wall 226.64 ms (min 226.64) kernel 223.58 ms (min 223.58) setup 2.93 pack 0.000 unpack 0.002
+3ptb grid     packed: launches 3 wall 214.50 ms (min 214.49) kernel 212.23 ms (min 212.23) setup 2.16 pack 0.002 unpack 0.002
+1stp: device grid vs CPU FP64 max rel err 4.015e-3
+1stp grid sequential: launches 4 wall 259.11 ms (min 259.11) kernel 256.01 ms (min 256.01) setup 2.96 pack 0.000 unpack 0.002
+1stp grid     packed: launches 3 wall 217.56 ms (min 217.50) kernel 215.27 ms (min 215.26) setup 2.17 pack 0.002 unpack 0.002
+10gs: device grid vs CPU FP64 max rel err 3.597e-3
+10gs grid sequential: launches 4 wall 400.34 ms (min 399.99) kernel 396.83 ms (min 396.82) setup 3.34 pack 0.000 unpack 0.004
+10gs grid     packed: launches 3 wall 248.66 ms (min 248.66) kernel 246.35 ms (min 246.35) setup 2.19 pack 0.004 unpack 0.002
+ok
+test live_pool_ordinal0_cache_eviction_and_failure_isolation ... grid bytes [12644560, 12644560, 12874460], per-device cache budget 12874460
+live pool wall 1154.6 ms; last task (best, evals, hits, misses, evictions) = (-10.592777, 1598, 3, 3, 2)
+ok
+test live_two_ordinals_affinity_matches_static ... skipping live_two_ordinals_affinity_matches_static: 1 visible CUDA device(s) (< 2 required)
+ok
+test real_fixture_ligands_bucket_deterministically_on_cpu ... ok
+test simulated_pool_over_real_cache_accounting_rejects_bad_config ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.87s
+
+     Running tests/native_csa_live.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/8778569a7031d7f8/out/native_csa_live-8778569a7031d7f8)
+
+running 1 test
+test live_native_csa_matches_host_init_and_preserves_chunked_work ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.96s
+
+     Running tests/native_lga_live.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/da91b30945a70ab6/out/native_lga_live-da91b30945a70ab6)
+
+running 1 test
+test live_native_lga_matches_host_init_and_preserves_mixed_chunked_work ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.97s
+
+     Running tests/native_population_csa_bank.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/10ea719f9631468c/out/native_population_csa_bank-10ea719f9631468c)
+
+running 5 tests
+test bank_distinguishes_malformed_inputs_from_rejected_offers ... ok
+test bank_underfills_for_near_duplicates_and_uses_a_strict_cutoff ... ok
+test nearest_distance_tie_uses_the_first_slot ... ok
+test parent_picks_follow_the_cpu_sweep_and_preserve_random_draws ... ok
+test rank_ties_use_stable_ids_and_worst_keeps_the_last_equal_slot ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/native_population_csa_moves.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/e42a661016aa188b/out/native_population_csa_moves-e42a661016aa188b)
+
+running 3 tests
+test csa_proposals_match_the_cpu_for_both_parent_policies ... ok
+test csa_rejects_invalid_proposal_coordinates ... ok
+test csa_skips_the_operator_draw_when_crossover_is_unavailable ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/native_population_lga.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/f75160c440da6560/out/native_population_lga-f75160c440da6560)
+
+running 5 tests
+test root_crossover_matches_cpu_translation_and_shortest_hemisphere ... ok
+test score_branch_matches_cpu_strict_rate_comparison ... ok
+test torsion_crossover_matches_cpu_at_wrap_and_half_turn_boundaries ... ok
+test tournament_matches_cpu_fitness_and_selection_stream ... ok
+test tournament_uses_full_words_retains_first_tie_and_draws_when_underfilled ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/native_population_lga_moves.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/0e11e3ac79bbcede/out/native_population_lga_moves-0e11e3ac79bbcede)
+
+running 3 tests
+test explicit_seed_routes_on_initialization_stream_even_at_rate_endpoints ... ok
+test invalid_geometry_never_draws_an_evaluation_branch ... ok
+test proposal_geometry_and_draw_receipts_match_cpu_streams ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/native_population_lga_update.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/2c004179164765b2/out/native_population_lga_update-2c004179164765b2)
+
+running 4 tests
+test archive_prunes_each_insertion_and_keeps_exact_boundaries ... ok
+test generation_checks_metadata_before_observations_or_buffer_writes ... ok
+test order_and_replacement_preserve_identity_and_distinguish_unattempted_slots ... ok
+test paired_counted_cpu_lga_matches_generation_start_trace_and_every_archive_prune ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/native_population_rng.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/f7ac72cbc7a9b5c5/out/native_population_rng-f7ac72cbc7a9b5c5)
+
+running 1 test
+test population_streams_match_cpu_bit_for_bit ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/native_population_settle.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/deb846d28333c045/out/native_population_settle-deb846d28333c045)
+
+running 6 tests
+test abi::tests::abi_layouts_match_fd_cuda_abi_h ... ok
+test counts_failed_calls_and_refunds_unused_cap_after_all_rows_settle ... ok
+test definite_overspend_keeps_actual_work_and_other_receipts ... ok
+test denies_replay_foreign_attempt_and_work_on_a_skipped_row ... ok
+test malformed_receipts_withhold_only_unverified_reservations ... ok
+test no_op_preserves_exact_cumulative_work_and_prelaunch_failure_spends_zero ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/native_population_work.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/7035df2f8a249cbf/out/native_population_work-7035df2f8a249cbf)
+
+running 10 tests
+test a_full_indeterminate_receipt_still_closes_admission ... ok
+test counter_overflow_retains_verified_lower_bounds_by_category ... ok
+test overspend_reports_actual_work_and_allows_other_receipts_to_settle ... ok
+test partial_batch_retains_missing_and_indeterminate_credits ... ok
+test receipt_kind_mismatch_quarantines_the_slot_and_closes_admission ... ok
+test rejects_duplicate_and_stale_settlement_without_charging ... ok
+test rejects_foreign_task_attempt_and_slot_with_the_same_batch_id ... ok
+test reserves_mixed_candidates_in_logical_order_before_dispatch ... ok
+test settles_definite_failure_and_verified_cancel_against_cpu_counts ... ok
+test splitting_a_round_retains_planned_caps_after_an_early_refund ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/resource_and_async.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/0264511af5dd95a4/out/resource_and_async-0264511af5dd95a4)
+
+running 6 tests
+test device_budget_saturates_and_process_rss_is_optional ... ok
+test failure_propagates_to_dependents_only_without_fallback ... ok
+test live_ws06_context_memory_info_and_budget ... ok
+test partial_upload_preserves_resources_and_credits_until_drain ... ok
+test pipeline_orders_stages_by_event_dependencies ... ok
+test quota_enforced_atomically_and_released_on_drop ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/ws05_ragged_blackwell.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/5d13761fa6caf520/out/ws05_ragged_blackwell-5d13761fa6caf520)
+
+running 3 tests
+test live_ragged_resident_mixed_optimizers_and_paused_tasks_match_solo ... ok
+test live_ws05_ragged_blackwell ... session initialized: free_vram_bytes=16490168320 total_vram_bytes=16719872000 host_rss_bytes=189673472
+device ordinal=0 name=NVIDIA GeForce RTX 4070 Ti SUPER cc=8.9 driver_api=13020 multiprocessors=66
+3ptb: task=903 atoms=12 torsions=1 intra_pairs=6 poses=129 max_evaluations=16
+1stp: task=117 atoms=19 torsions=6 intra_pairs=55 poses=193 max_evaluations=24
+1hsg: task=508 atoms=49 torsions=14 intra_pairs=786 poses=257 max_evaluations=40
+one-shot ragged sample: wall_ms=116.506 pack_ms=0.243 setup_ms=0.192 kernel_ms=115.973
+common grid and homogeneous workspace setup: 425.905 ms (excluded from solve wall)
+concurrent homogeneous uses three thread-owned sessions retaining the same device primary context, with one workspace stream and byte-identical grid replica per ligand. Overlap is unverified.
+all workspaces warm: free_vram_bytes=16452419584 total_vram_bytes=16719872000 host_rss_bytes=236535808
+warm solve wall includes launch through host results. Homogeneous uploads explicit starts each call. Ragged retains its uploaded starts.
+round 0 (0 is warm-up): homogeneous launches=3/3 ragged launches=1 wall_ms=135.951/127.385/116.119
+task 903: poses=129 evaluations=2063 cap=16 cap_hits=128 line_search_failures=1
+task 117: poses=193 evaluations=4583 cap=24 cap_hits=186 line_search_failures=7
+task 508: poses=257 evaluations=9733 cap=40 cap_hits=225 line_search_failures=32
+task 903: poses=129 evaluations=2063 cap=16 cap_hits=128 line_search_failures=1
+task 117: poses=193 evaluations=4583 cap=24 cap_hits=186 line_search_failures=7
+task 508: poses=257 evaluations=9733 cap=40 cap_hits=225 line_search_failures=32
+round 1 (0 is warm-up): homogeneous launches=3/3 ragged launches=1 wall_ms=135.955/130.136/116.095
+task 903: poses=129 evaluations=2063 cap=16 cap_hits=128 line_search_failures=1
+task 117: poses=193 evaluations=4583 cap=24 cap_hits=186 line_search_failures=7
+task 508: poses=257 evaluations=9733 cap=40 cap_hits=225 line_search_failures=32
+round 2 (0 is warm-up): homogeneous launches=3/3 ragged launches=1 wall_ms=136.075/122.424/116.100
+task 903: poses=129 evaluations=2063 cap=16 cap_hits=128 line_search_failures=1
+task 117: poses=193 evaluations=4583 cap=24 cap_hits=186 line_search_failures=7
+task 508: poses=257 evaluations=9733 cap=40 cap_hits=225 line_search_failures=32
+round 3 (0 is warm-up): homogeneous launches=3/3 ragged launches=1 wall_ms=135.878/130.275/116.100
+task 903: poses=129 evaluations=2063 cap=16 cap_hits=128 line_search_failures=1
+task 117: poses=193 evaluations=4583 cap=24 cap_hits=186 line_search_failures=7
+task 508: poses=257 evaluations=9733 cap=40 cap_hits=225 line_search_failures=32
+sequential homogeneous (cached workspaces) wall: median=135.955 min=135.878 max=136.075 spread=0.198 ms (n=3)
+sequential homogeneous (cached workspaces) kernel event duration sum (one event span per launch): median=135.834 min=135.760 max=135.952 spread=0.192 ms (n=3)
+concurrent homogeneous (cached workspaces) wall: median=130.136 min=122.424 max=130.275 spread=7.850 ms (n=3)
+concurrent homogeneous (cached workspaces) kernel event duration sum (one event span per launch): median=137.680 min=135.995 max=137.981 spread=1.987 ms (n=3)
+ragged (cached workspace) wall: median=116.100 min=116.095 max=116.100 spread=0.005 ms (n=3)
+ragged (cached workspace) kernel event duration sum (one event span per launch): median=116.004 min=116.002 max=116.006 spread=0.004 ms (n=3)
+ok
+test prepared_ws05_batch_has_distinct_task_shapes_and_starts ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.52s
+
+     Running tests/ws21_pose_grid.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/830d84bc47db7be7/out/ws21_pose_grid-830d84bc47db7be7)
+
+running 1 test
+test live_pose_grid_energies_preserve_order_and_match_joint_kernel ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+
+     Running tests/ws30a_dispatch_feasibility.rs (target/ad4-cuda/score-grid-4199/build/debug/build/fd-cuda/abf8e3dfc6168797/out/ws30a_dispatch_feasibility-abf8e3dfc6168797)
+
+running 7 tests
+test bundled_target_gate_rejects_sub_sm75_with_typed_error ... ok
+test constrained_block_geometry_retains_whole_warps_for_cooperative_shapes ... ok
+test grid_limit_includes_exact_fit_and_rejects_all_larger_grids ... ok
+test oversized_scratch_cannot_wrap_into_a_feasible_shape ... ok
+test per_block_and_per_sm_register_limits_include_exact_fit ... ok
+test register_estimates_round_up_to_a_warp_allocation ... ok
+test shared_memory_limits_exclude_the_preferred_block_shape ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests fd_cuda
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: 1 target failed:
+    `-p fd-cuda --test cuda_rust_cr06_coop_opt`

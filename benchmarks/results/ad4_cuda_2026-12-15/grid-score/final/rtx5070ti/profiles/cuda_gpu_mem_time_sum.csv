@@ -1,0 +1,5 @@
+Generating SQLite file target/ad4-cuda/score-grid-4214/profiles/nsys-3ptb.sqlite from target/ad4-cuda/score-grid-4214/profiles/nsys-3ptb.nsys-rep
+Processing [target/ad4-cuda/score-grid-4214/profiles/nsys-3ptb.sqlite] with [/opt/nvidia/nsight-systems/2025.5.2/host-linux-x64/reports/cuda_gpu_mem_time_sum.py]...
+Time (%),Total Time (ns),Count,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Operation
+54.9,83041,11,7549.2,288.0,256,75617,22618.6,[CUDA memcpy Host-to-Device]
+45.1,68129,2,34064.5,34064.5,448,67681,47540.9,[CUDA memcpy Device-to-Host]

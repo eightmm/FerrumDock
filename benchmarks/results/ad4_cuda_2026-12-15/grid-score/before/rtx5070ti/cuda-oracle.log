@@ -1,0 +1,38 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling libm v0.2.16
+   Compiling num-traits v0.2.19
+   Compiling quote v1.0.47
+   Compiling syn v2.0.119
+   Compiling zerocopy-derive v0.8.66
+   Compiling libc v0.2.191
+   Compiling jobserver v0.1.35
+   Compiling zerocopy v0.8.66
+   Compiling cc v1.13.0
+   Compiling num-integer v0.1.47
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling num-bigint v0.5.1
+   Compiling half v2.7.1
+   Compiling arrow-buffer v59.3.3
+   Compiling getrandom v0.4.3
+   Compiling arrow-data v59.3.3
+   Compiling chrono v0.4.45
+   Compiling ahash v0.8.16
+   Compiling num-complex v0.4.6
+   Compiling arrow-array v59.3.3
+   Compiling zstd-safe v7.4.2
+   Compiling flatbuffers v25.12.19
+   Compiling arrow-select v59.3.3
+   Compiling arrow-ipc v59.3.3
+   Compiling zstd v0.13.6
+   Compiling parquet v59.3.3
+   Compiling fd-cli v0.1.0 (crates/fd-cli)
+    Finished `test` profile [unoptimized] target(s) in 1m 00s
+     Running tests/ad4_cuda_autogrid.rs (target/ad4-cuda/score-grid-4198/build/debug/build/fd-cli/1c51863931ad38ea/out/ad4_cuda_autogrid-1c51863931ad38ea)
+
+running 1 test
+test live_imported_ad4_matches_classical_autodock426 ... offset=Vec3 { x: -0.571, y: 0.11, z: -0.307 } CUDA=-11.758087158203125 AutoDock4=-11.7581
+offset=Vec3 { x: 0.0, y: 0.0, z: 0.0 } CUDA=-16.46004295349121 AutoDock4=-16.4600
+offset=Vec3 { x: 0.311, y: -0.137, z: 0.479 } CUDA=-14.084197044372559 AutoDock4=-14.0842
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s

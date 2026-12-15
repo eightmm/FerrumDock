@@ -1,8 +1,8 @@
 //! Shared layout for the analytic radial AutoDock 4.2 direct scorer.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Site {
-    pub position: [f32; 3],
+pub struct Site<T = f32> {
+    pub position: [T; 3],
     pub charge: f32,
     pub rii: f32,
     pub depth: f32,
@@ -44,6 +44,25 @@ pub struct GridParams {
     pub spacing: f32,
 }
 const _: () = assert!(core::mem::size_of::<GridParams>() == 44);
+
+/// Native map construction keeps lattice geometry in FP64 through cutoff classification.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BuildGridParams {
+    pub pair: Params,
+    pub nodes: [u32; 3],
+    pub types: u32,
+    pub spacing: f64,
+    pub cutoff: f64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Site<f64>>() == 56);
+    assert!(core::mem::offset_of!(Site<f64>, charge) == 24);
+    assert!(core::mem::size_of::<BuildGridParams>() == 56);
+    assert!(core::mem::offset_of!(BuildGridParams, spacing) == 40);
+    assert!(core::mem::offset_of!(BuildGridParams, cutoff) == 48);
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
