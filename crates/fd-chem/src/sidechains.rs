@@ -111,6 +111,9 @@ const JOINT_RESIDUES: [&str; 4] = ["SER", "CYS", "THR", "VAL"];
 pub struct SingleChiGroup {
     residue: Residue,
     label: String,
+    /// Prepared atom count and topology digest the indices belong to.
+    atoms: usize,
+    topology: String,
 }
 impl SingleChiGroup {
     /// Raw PDB residue label (name, chain, number, insertion code).
@@ -128,15 +131,35 @@ impl SingleChiGroup {
     pub fn moving_atoms(&self) -> &[usize] {
         &self.residue.chis[0].moving
     }
+    fn check_coordinates(&self, xyz: &[Vec3]) -> Result<(), String> {
+        if xyz.len() != self.atoms {
+            return Err(format!(
+                "coordinates have {} atoms but this group is bound to {}",
+                xyz.len(),
+                self.atoms
+            ));
+        }
+        if xyz.iter().any(|p| !p.is_finite()) {
+            return Err("coordinates are not finite".into());
+        }
+        Ok(())
+    }
     pub fn chi(&self, xyz: &[Vec3]) -> Result<f64, String> {
+        self.check_coordinates(xyz)?;
         self.residue.chis[0].value(xyz)
     }
     /// Rotate the moving atoms of `xyz` so chi equals `target` radians.
     pub fn rotate(&self, xyz: &mut [Vec3], target: f64) -> Result<(), String> {
+        self.check_coordinates(xyz)?;
         self.residue.chis[0].rotate(xyz, target)
     }
     /// Metal-contact and covalent bond/angle checks for the rotated `xyz`.
     pub fn verify(&self, mol: &PreparedMolecule, xyz: &[Vec3]) -> Result<(), String> {
+        residues::validate_graph(mol)?;
+        if mol.atoms.len() != self.atoms || residues::topology_digest(mol) != self.topology {
+            return Err("molecule does not match the receptor this group was built from".into());
+        }
+        self.check_coordinates(xyz)?;
         residues::verify(mol, xyz, &self.residue)
     }
 }
@@ -155,13 +178,17 @@ pub fn single_chi_groups(
             mol.atoms.len()
         ));
     }
+    residues::validate_graph(mol)?;
     let xyz: Vec<_> = mol.atoms.iter().map(|a| a.raw.position_angstrom).collect();
+    let topology = residues::topology_digest(mol);
     Ok(residues::declared(mol, &xyz, declared, &JOINT_RESIDUES)?
         .into_iter()
         .map(|residue| SingleChiGroup {
             label: ensemble::residue_label(&mol.atoms[residue.members[0]].raw.raw_record)
                 .to_owned(),
             residue,
+            atoms: mol.atoms.len(),
+            topology: topology.clone(),
         })
         .collect())
 }
@@ -656,6 +683,79 @@ mod joint_tests {
             assert_eq!(full, xyz);
         }
         group.verify(&mol, &xyz).unwrap();
+    }
+
+    #[test]
+    fn malformed_receptors_are_rejected_without_panicking() {
+        let mol = mini(MINI);
+        let declared: BTreeSet<usize> = [107, 108].map(|s| mol.serial_to_index[&s]).into();
+        let group = &single_chi_groups(&mol, &declared).unwrap()[0];
+        let xyz: Vec<_> = mol.atoms.iter().map(|a| a.raw.position_angstrom).collect();
+        group.verify(&mol, &xyz).unwrap();
+        let zn = mol.serial_to_index[&200];
+
+        // Non-finite coordinates, a NaN metal included, never pass.
+        let mut bad = xyz.clone();
+        bad[zn] = Vec3::new(f64::NAN, 0.0, 0.0);
+        assert!(group.verify(&mol, &bad).is_err());
+        assert!(group.chi(&bad).is_err());
+        let mut copy = bad.clone();
+        assert!(group.rotate(&mut copy, 0.1).is_err());
+        let mut nan_metal = mol.clone();
+        nan_metal.atoms[zn].raw.position_angstrom = Vec3::new(f64::NAN, 0.0, 0.0);
+        assert!(single_chi_groups(&nan_metal, &declared).is_err());
+
+        // Overflowed squared distances do not decide contact; huge but finite
+        // coordinates far from the moving atoms are not a contact.
+        let og = mol.serial_to_index[&107];
+        let mut far = xyz.clone();
+        far[zn] = Vec3::new(1e200, 0.0, 0.0);
+        let reason = group.verify(&mol, &far);
+        assert!(reason.is_ok(), "{reason:?}");
+
+        // A metal element without the metal XS type would skip the check.
+        let mut untyped = mol.clone();
+        untyped.atoms[zn].xs_type = None;
+        assert!(single_chi_groups(&untyped, &declared)
+            .err()
+            .unwrap()
+            .contains("lacks the metal XS type"));
+        assert!(group.verify(&untyped, &xyz).is_err());
+
+        // Public graph fields: endpoints, serial map and fixed-column records.
+        let mut endpoint = mol.clone();
+        endpoint.bonds[0].atom_b = endpoint.atoms.len();
+        assert!(single_chi_groups(&endpoint, &declared).is_err());
+        assert!(group.verify(&endpoint, &xyz).is_err());
+        let mut serial = mol.clone();
+        serial.serial_to_index.insert(107, og + 1);
+        assert!(single_chi_groups(&serial, &declared).is_err());
+        assert!(group.verify(&serial, &xyz).is_err());
+        let mut short = mol.clone();
+        short.atoms[og].raw.raw_record.truncate(20);
+        assert!(single_chi_groups(&short, &declared).is_err());
+        assert!(group.verify(&short, &xyz).is_err());
+        let mut wide = mol.clone();
+        wide.atoms[og].raw.raw_record.replace_range(17..20, "é");
+        assert!(single_chi_groups(&wide, &declared).is_err());
+
+        // Same atom count, different topology: another member cannot reuse the group.
+        let mut other = mol.clone();
+        other.atoms[og].raw.raw_record.replace_range(12..16, " XX ");
+        assert_eq!(other.atoms.len(), mol.atoms.len());
+        assert!(group
+            .verify(&other, &xyz)
+            .unwrap_err()
+            .contains("does not match"));
+        // The same topology with other coordinates is the same rigid member.
+        let mut moved = mol.clone();
+        moved.atoms[og].raw.position_angstrom = xyz[og] + Vec3::new(0.0, 0.0, 0.01);
+        let moved_xyz: Vec<_> = moved
+            .atoms
+            .iter()
+            .map(|a| a.raw.position_angstrom)
+            .collect();
+        group.verify(&moved, &moved_xyz).unwrap();
     }
 
     #[test]
