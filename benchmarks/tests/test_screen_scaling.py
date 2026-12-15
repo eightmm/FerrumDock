@@ -588,6 +588,7 @@ class Qualification(unittest.TestCase):
             binary.write_bytes(b"")
             for fail, expected_rc in [("", 0), ("dynamic", 1), ("mislabel", 1), ("reduced", 1)]:
                 observed = []
+                emitted = []
 
                 def screen(cmd, log_path):
                     """Stand in for one native child: same argv, synthetic manifests, no process."""
@@ -599,7 +600,12 @@ class Qualification(unittest.TestCase):
                         return 7, trial / 2, observed[-1]
                     planned = scaling.read_json(Path(option["--manifest"]))["tasks"]
                     width = len(option["--devices"].split(","))
-                    routing, ordinals = scaling.requested_routing(cmd)
+                    # Spelled out from the options, not through the helper under test.
+                    ordinals = [int(value) for value in option["--devices"].split(",")]
+                    routing = ("single-device" if width == 1 else
+                               {"static": "static-estimated-work-shards",
+                                "dynamic": "dynamic-work-queue"}[option["--device-schedule"]])
+                    emitted.append((width, option.get("--device-schedule"), routing, ordinals))
                     if fail == "mislabel" and routing == "dynamic-work-queue":
                         routing = "static-estimated-work-shards"
                     emit_screen(Path(option["--out-dir"]), planned,
@@ -629,6 +635,9 @@ class Qualification(unittest.TestCase):
                 self.assertEqual([row["seconds"] for row in rows],
                                  [(i + 1) / 2 for i in range(len(rows))])
                 if not fail:
+                    self.assertIn((2, "static", "static-estimated-work-shards", [0, 1]), emitted)
+                    self.assertIn((2, "dynamic", "dynamic-work-queue", [0, 1]), emitted)
+                    self.assertIn((1, None, "single-device", [0]), emitted)
                     self.assertEqual(report["trial_counts"], dict(started=6, passed=6, failed=0))
                     self.assertEqual([row["tasks_completed"] for row in rows], [8, 8, 8, 4, 8, 8])
                     self.assertEqual(
@@ -699,7 +708,8 @@ class Qualification(unittest.TestCase):
             path = root / "tasks" / planned[0]["task_id"] / "manifest.json"
             original = scaling.read_json(path)
             for section, field in changes:
-                for value in (None, True, 4.0, "8", 7, original[section][field] * 2):
+                expected = original[section][field]
+                for value in (None, True, 4.0, "8", 7, expected * 2, float(expected), str(expected)):
                     record = scaling.read_json(path)
                     if value is None:
                         del record[section][field]
@@ -713,6 +723,26 @@ class Qualification(unittest.TestCase):
                         # Legacy callers that pass no budget are unchanged.
                         scaling.audit(root, planned, 1, "hash")
                 scaling.write_json(path, original)
+
+    def test_a_boolean_never_stands_in_for_an_expected_one(self):
+        planned = scaling.tasks(1)
+        budget = (1, 16, 128)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            emit_screen(root, planned, [0], 0)
+            path = root / "tasks" / planned[0]["task_id"] / "manifest.json"
+            record = scaling.read_json(path)
+            record["configuration"]["exhaustiveness"] = 1
+            record["effort"].update(chains_requested=1, mc_proposals_requested=16)
+            scaling.write_json(path, record)
+            scaling.audit(root, planned, 1, "hash", expected_budget=budget)
+            for section, field in (("configuration", "exhaustiveness"), ("effort", "chains_requested")):
+                changed = scaling.read_json(path)
+                changed[section][field] = True
+                scaling.write_json(path, changed)
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "issued budget"):
+                    scaling.audit(root, planned, 1, "hash", expected_budget=budget)
+                scaling.write_json(path, record)
 
     def test_efficiency_uses_the_single_gpu_baseline_for_each_mode(self):
         trials = [dict(mode=m, schedule=s, gpu_count=n, throughput=r)
