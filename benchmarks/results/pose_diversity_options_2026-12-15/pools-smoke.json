@@ -1,0 +1,197 @@
+{
+  "job_id": 4225,
+  "source_revision": "ebe10b0ee9ed23bebdab8bbe1dddd63bd050fbf0",
+  "fixture": "3ptb",
+  "backend": "cpu",
+  "seed": 42,
+  "exhaustiveness": 8,
+  "mc_steps_per_chain": 4,
+  "local_evals": 64,
+  "multi_seed": {
+    "default": {
+      "pooled_pose_count": 8,
+      "seeds_total": 2,
+      "seeds_completed": 2,
+      "seeds_failed": 0,
+      "pose_selection": null,
+      "seeds": {
+        "42": {
+          "pose_count": 8,
+          "pose_selection": null,
+          "search_effort": {
+            "chains_requested": 8,
+            "chains_completed": 8,
+            "mc_proposals_requested": 32,
+            "mc_proposals_completed": 32,
+            "total_evaluations": 1606,
+            "energy_only_evaluations": 0,
+            "total_local_solves": 40,
+            "converged_local_solves": 0,
+            "truncated_local_solves": 40,
+            "failed_local_solves": 0,
+            "feasible_candidates_observed": 37,
+            "num_modes_requested": 8
+          },
+          "sha256": "4787bb1e17852bf9d7a9486e8c713bcfe68da0233d205965adfc5a1145cf46f0"
+        },
+        "43": {
+          "pose_count": 8,
+          "pose_selection": null,
+          "search_effort": {
+            "chains_requested": 8,
+            "chains_completed": 8,
+            "mc_proposals_requested": 32,
+            "mc_proposals_completed": 32,
+            "total_evaluations": 2051,
+            "energy_only_evaluations": 0,
+            "total_local_solves": 40,
+            "converged_local_solves": 0,
+            "truncated_local_solves": 40,
+            "failed_local_solves": 0,
+            "feasible_candidates_observed": 40,
+            "num_modes_requested": 8
+          },
+          "sha256": "a91c491f0a98f9a09b7f5fb241105f7f12ba08354bce6cc64bd7ea94189ac1b7"
+        }
+      },
+      "sha256": "50b0a0a6f87bf84eb84dbeba6fd02281649b303f0df2e079e537f6da48a84505"
+    },
+    "custom": {
+      "pooled_pose_count": 1,
+      "seeds_total": 2,
+      "seeds_completed": 2,
+      "seeds_failed": 0,
+      "pose_selection": {
+        "rmsd_cutoff_angstrom": 3,
+        "energy_window_kcal_mol": 0,
+        "energy_basis": "search_objective"
+      },
+      "seeds": {
+        "42": {
+          "pose_count": 1,
+          "pose_selection": {
+            "rmsd_cutoff_angstrom": 3,
+            "energy_window_kcal_mol": 0,
+            "energy_basis": "search_objective"
+          },
+          "search_effort": {
+            "chains_requested": 8,
+            "chains_completed": 8,
+            "mc_proposals_requested": 32,
+            "mc_proposals_completed": 32,
+            "total_evaluations": 1606,
+            "energy_only_evaluations": 0,
+            "total_local_solves": 40,
+            "converged_local_solves": 0,
+            "truncated_local_solves": 40,
+            "failed_local_solves": 0,
+            "feasible_candidates_observed": 37,
+            "num_modes_requested": 8
+          },
+          "sha256": "2fbf2fc65e175394d102cf5c824ca20e3ef99f315928a8e735ded62832eedd29"
+        },
+        "43": {
+          "pose_count": 1,
+          "pose_selection": {
+            "rmsd_cutoff_angstrom": 3,
+            "energy_window_kcal_mol": 0,
+            "energy_basis": "search_objective"
+          },
+          "search_effort": {
+            "chains_requested": 8,
+            "chains_completed": 8,
+            "mc_proposals_requested": 32,
+            "mc_proposals_completed": 32,
+            "total_evaluations": 2051,
+            "energy_only_evaluations": 0,
+            "total_local_solves": 40,
+            "converged_local_solves": 0,
+            "truncated_local_solves": 40,
+            "failed_local_solves": 0,
+            "feasible_candidates_observed": 40,
+            "num_modes_requested": 8
+          },
+          "sha256": "cb28e7ad0a4258b52fcfadf65218b109dd499266ba792c1d8c82b2305dfb411b"
+        }
+      },
+      "sha256": "3fc4660d2d6da50e6225c6d889d38c3b355dc558e23a5debad501183a234f531"
+    }
+  },
+  "multi_pocket": {
+    "default": {
+      "pose_count": 5,
+      "pose_selection": null,
+      "work": {
+        "reserved_starts": 8,
+        "reserved_proposals": 32,
+        "reserved_joint_evaluations": 4608,
+        "reserved_direct_rank": 8,
+        "initialization": {
+          "local_solves": 8,
+          "joint_evaluations": 273,
+          "energy_only_evaluations": 0,
+          "other_evaluations": 0,
+          "errors": 0,
+          "rejected_local_solves": 0
+        },
+        "proposals": {
+          "local_solves": 32,
+          "joint_evaluations": 1754,
+          "energy_only_evaluations": 0,
+          "other_evaluations": 0,
+          "errors": 0,
+          "rejected_local_solves": 0
+        },
+        "direct_rank_evaluations": 8,
+        "unused_starts": 0,
+        "unused_proposals": 0,
+        "unused_search_evaluations": 2581,
+        "unused_direct_rank": 0,
+        "unresolved_evaluations": 0,
+        "exact": true
+      },
+      "ledger_sha256": "2440a382f07ccf840cee8611544be9dab5f9112ad11f484f842ab22735ed36c7",
+      "sha256": "d722dfa32d23c5928a8824aee9c0d81f387058f7557b89b8e0a73cc695f6bff1"
+    },
+    "custom": {
+      "pose_count": 5,
+      "pose_selection": {
+        "rmsd_cutoff_angstrom": 3,
+        "energy_window_kcal_mol": null,
+        "energy_basis": "raw_direct_inter_plus_intra_kcal_mol"
+      },
+      "work": {
+        "reserved_starts": 8,
+        "reserved_proposals": 32,
+        "reserved_joint_evaluations": 4608,
+        "reserved_direct_rank": 8,
+        "initialization": {
+          "local_solves": 8,
+          "joint_evaluations": 273,
+          "energy_only_evaluations": 0,
+          "other_evaluations": 0,
+          "errors": 0,
+          "rejected_local_solves": 0
+        },
+        "proposals": {
+          "local_solves": 32,
+          "joint_evaluations": 1754,
+          "energy_only_evaluations": 0,
+          "other_evaluations": 0,
+          "errors": 0,
+          "rejected_local_solves": 0
+        },
+        "direct_rank_evaluations": 8,
+        "unused_starts": 0,
+        "unused_proposals": 0,
+        "unused_search_evaluations": 2581,
+        "unused_direct_rank": 0,
+        "unresolved_evaluations": 0,
+        "exact": true
+      },
+      "ledger_sha256": "5a4beaf894c7d99807108239c63806f42e9653c17d56f187f504830194f7a7f2",
+      "sha256": "e9889e5199a7e8d29320a63a2b8cb367f2e6259ce7a64905398ed950ec6d7b2d"
+    },
+    "window_rejected": "error: --energy-window is unsupported for multi-pocket docking: pocket grids have different search objectives"
+  }
+}

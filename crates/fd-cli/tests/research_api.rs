@@ -3,7 +3,8 @@
 
 use fd_chem::{load_prepared_molecule, PreparedMolecule};
 use fd_cli::research_api::{
-    dock, Backend, BoxSpec, DockError, DockRequest, DockResult, MoleculeSource,
+    dock, dock_grid_with_pose_selection, Backend, BoxSpec, DockError, DockRequest, DockResult,
+    MoleculeSource, PoseSelectionOptions,
 };
 use fd_core::Vec3;
 use fd_optim::mc_search::{OptimizerVariant, SearchStopReason};
@@ -45,6 +46,40 @@ fn same(a: &DockResult, b: &DockResult) -> bool {
         && a.stop_reason == b.stop_reason
         && a.accounting == b.accounting
         && a.provenance == b.provenance
+}
+
+#[test]
+fn final_pose_selection_preserves_search_effort_and_records_the_request() {
+    let req = request();
+    let legacy = dock(&req, None).unwrap();
+    let default =
+        dock_grid_with_pose_selection(&req, PoseSelectionOptions::default(), None).unwrap();
+    assert!(same(&legacy, &default));
+    assert!(default.poses.len() > 1);
+    let options = PoseSelectionOptions {
+        rmsd_cutoff_angstrom: Some(100.0),
+        energy_window_kcal_mol: Some(0.0),
+    };
+    let selected = dock_grid_with_pose_selection(&req, options, None).unwrap();
+    assert_eq!(selected.poses, default.poses[..1]);
+    assert_eq!(selected.accounting, default.accounting);
+    assert_eq!(selected.provenance.rmsd_cutoff_angstrom, 100.0);
+    assert_eq!(selected.provenance.energy_window_kcal_mol, Some(0.0));
+    assert_ne!(
+        selected.provenance.request_digest,
+        default.provenance.request_digest
+    );
+
+    let mut missing = req;
+    missing.ligand = MoleculeSource::Manifest(fixture("missing.fdmol"));
+    let invalid = PoseSelectionOptions {
+        energy_window_kcal_mol: Some(f64::NAN),
+        ..options
+    };
+    assert!(matches!(
+        dock_grid_with_pose_selection(&missing, invalid, None),
+        Err(DockError::InvalidRequest(_))
+    ));
 }
 
 #[test]

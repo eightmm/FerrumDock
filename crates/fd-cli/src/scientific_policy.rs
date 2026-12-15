@@ -11,6 +11,7 @@ use fd_optim::mc_search::OptimizerVariant;
 use fd_scoring::{profile_for, ScoringProfileId, SearchBox};
 
 use crate::capability::Backend;
+use crate::cpu_runtime::PoseSelectionOptions;
 
 const DIGEST_SCHEMA: &str = "fd-resolved-scientific-config/1";
 
@@ -66,6 +67,7 @@ pub struct ResolvedScientificConfig {
     pub refine_direct: &'static str,
     pub refine_top_k: Option<usize>,
     pub num_modes: usize,
+    pub pose_selection: PoseSelectionOptions,
     origins: BTreeMap<&'static str, FieldOrigin>,
 }
 
@@ -89,6 +91,7 @@ impl ResolvedScientificConfig {
                 refine_direct: "none",
                 refine_top_k: None,
                 num_modes: 9,
+                pose_selection: Default::default(),
                 origins: FIELDS
                     .iter()
                     .map(|f| {
@@ -106,7 +109,17 @@ impl ResolvedScientificConfig {
     }
 
     pub fn origin(&self, field: &str) -> Option<FieldOrigin> {
-        self.origins.get(field).copied()
+        match field {
+            "rmsd_cutoff_angstrom" => self
+                .pose_selection
+                .rmsd_cutoff_angstrom
+                .map(|_| FieldOrigin::Explicit),
+            "energy_window_kcal_mol" => self
+                .pose_selection
+                .energy_window_kcal_mol
+                .map(|_| FieldOrigin::Explicit),
+            _ => self.origins.get(field).copied(),
+        }
     }
 
     /// Deterministic digest of the scientific values; origins are excluded so
@@ -114,38 +127,45 @@ impl ResolvedScientificConfig {
     pub fn digest(&self) -> String {
         let bits = |v: f64| format!("{:016x}", (v + 0.0).to_bits());
         let b = &self.search_box;
-        sha256_hex(
-            format!(
-                "{DIGEST_SCHEMA}\nprofile={}\nbackend={}\nsearch_strategy={}\nexhaustiveness={}\n\
+        let mut canonical = format!(
+            "{DIGEST_SCHEMA}\nprofile={}\nbackend={}\nsearch_strategy={}\nexhaustiveness={}\n\
                  mc_steps={}\nlocal_evals={}\noptimizer={}\nseed={}\nrmsd_metric={}\n\
                  box_center={},{},{}\nbox_size={},{},{}\nspacing={}\nrefine_direct={}\n\
                  refine_top_k={}\nnum_modes={}\n",
-                profile_for(self.profile).tag(),
-                self.backend.label(),
-                self.search_strategy,
-                self.exhaustiveness,
-                self.mc_steps,
-                self.local_evals,
-                self.optimizer.as_str(),
-                self.seed,
-                self.rmsd_metric,
-                bits(b.center.x),
-                bits(b.center.y),
-                bits(b.center.z),
-                bits(b.size.x),
-                bits(b.size.y),
-                bits(b.size.z),
-                bits(self.grid_spacing_angstrom),
-                self.refine_direct,
-                self.refine_top_k.map_or("none".into(), |v| v.to_string()),
-                self.num_modes,
-            )
-            .as_bytes(),
-        )
+            profile_for(self.profile).tag(),
+            self.backend.label(),
+            self.search_strategy,
+            self.exhaustiveness,
+            self.mc_steps,
+            self.local_evals,
+            self.optimizer.as_str(),
+            self.seed,
+            self.rmsd_metric,
+            bits(b.center.x),
+            bits(b.center.y),
+            bits(b.center.z),
+            bits(b.size.x),
+            bits(b.size.y),
+            bits(b.size.z),
+            bits(self.grid_spacing_angstrom),
+            self.refine_direct,
+            self.refine_top_k.map_or("none".into(), |v| v.to_string()),
+            self.num_modes,
+        );
+        if let Some(cutoff) = self.pose_selection.rmsd_cutoff_angstrom {
+            if cutoff != fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM {
+                canonical.push_str(&format!("rmsd_cutoff_angstrom={}\n", bits(cutoff)));
+            }
+        }
+        if let Some(window) = self.pose_selection.energy_window_kcal_mol {
+            canonical.push_str(&format!("energy_window_kcal_mol={}\n", bits(window)));
+        }
+        sha256_hex(canonical.as_bytes())
     }
 
     /// Fail-closed checks that need no inputs or devices.
     pub fn validate(&self) -> Result<(), String> {
+        self.pose_selection.validate()?;
         for (v, name) in [
             (self.exhaustiveness, "exhaustiveness"),
             (self.mc_steps, "mc_steps"),
@@ -197,23 +217,40 @@ impl ResolvedScientificConfig {
             "refine_direct" => self.refine_direct.to_string(),
             "refine_top_k" => self.refine_top_k.map_or("none".into(), |v| v.to_string()),
             "num_modes" => self.num_modes.to_string(),
+            "rmsd_cutoff_angstrom" => self
+                .pose_selection
+                .rmsd_cutoff_angstrom
+                .unwrap()
+                .to_string(),
+            "energy_window_kcal_mol" => self
+                .pose_selection
+                .energy_window_kcal_mol
+                .unwrap()
+                .to_string(),
             _ => unreachable!("tracked field"),
         };
         Provenance {
             preset: preset.map(PolicyPreset::id),
             digest: self.digest(),
-            fields: FIELDS
-                .iter()
-                .map(|f| (*f, value(f), self.origins[f]))
+            fields: self
+                .tracked_fields()
+                .map(|f| (*f, value(f), self.origin(f).expect("tracked field")))
                 .collect(),
         }
     }
 
+    fn tracked_fields(&self) -> impl Iterator<Item = &&'static str> {
+        FIELDS.iter().chain(
+            ["rmsd_cutoff_angstrom", "energy_window_kcal_mol"]
+                .iter()
+                .filter(|f| self.origin(f).is_some()),
+        )
+    }
+
     /// One-line `field=origin` summary for diagnostics and tests.
     pub fn origin_summary(&self) -> String {
-        FIELDS
-            .iter()
-            .map(|f| format!("{f}={}", self.origins[f].label()))
+        self.tracked_fields()
+            .map(|f| format!("{f}={}", self.origin(f).expect("tracked field").label()))
             .collect::<Vec<_>>()
             .join(",")
     }
@@ -372,6 +409,11 @@ impl ScientificConfigBuilder {
     setter!(refine_direct, "refine_direct", refine_direct, &'static str);
     setter!(refine_top_k, "refine_top_k", refine_top_k, Option<usize>);
     setter!(num_modes, "num_modes", num_modes, usize);
+
+    pub fn pose_selection(mut self, selection: PoseSelectionOptions) -> Self {
+        self.cfg.pose_selection = selection;
+        self
+    }
 
     /// Backend is a capability constraint rather than tracked science.
     pub fn backend(mut self, backend: Backend) -> Self {

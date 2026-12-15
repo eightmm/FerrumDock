@@ -13,8 +13,8 @@ use super::exec_err;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use super::{
     build_cuda_ligand_desc, cluster_top_k, cuda_opt_options, cuda_opt_outcome, cuda_opt_start,
-    CandidatePose, ClusteringConfig, CudaError, CudaExecutionSummary, LocalOptTermination,
-    McSearchResult, SearchAccounting, SearchError, SearchStopReason,
+    CandidatePose, CudaError, CudaExecutionSummary, LocalOptTermination, McSearchResult,
+    SearchAccounting, SearchError, SearchStopReason,
 };
 use fd_chem::PreparedMolecule;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -414,16 +414,8 @@ impl PreparedDock {
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| fail(error.to_string()))?;
-        let candidates = cluster_top_k(
-            &archive,
-            &ClusteringConfig {
-                rmsd_cutoff: cfg.archive_rmsd_cutoff,
-                max_modes: cfg.num_modes,
-                energy_window: cfg.energy_window,
-                metric: cfg.rmsd_metric.clone(),
-            },
-        )
-        .map_err(|error| fail(error.to_string()))?;
+        let candidates = cluster_top_k(&archive, &cfg.final_clustering())
+            .map_err(|error| fail(error.to_string()))?;
         let stop_reason = match device.stop {
             ResidentLgaStop::Cancelled => SearchStopReason::Cancelled,
             ResidentLgaStop::EmptyFeasiblePopulation => {

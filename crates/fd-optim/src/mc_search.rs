@@ -644,6 +644,9 @@ pub struct SearchConfig {
     pub mutation_probs: MutationProbabilities,
     pub local_opt: LocalOptConfig,
     pub archive_capacity: usize,
+    /// Overrides used only when selecting the returned modes from the finished archive.
+    pub final_rmsd_cutoff: Option<f64>,
+    pub final_energy_window: Option<f64>,
     pub archive_rmsd_cutoff: f64,
     pub energy_window: Option<f64>,
     pub num_modes: usize,
@@ -652,6 +655,15 @@ pub struct SearchConfig {
 }
 
 impl SearchConfig {
+    pub fn final_clustering(&self) -> ClusteringConfig {
+        ClusteringConfig {
+            rmsd_cutoff: self.final_rmsd_cutoff.unwrap_or(self.archive_rmsd_cutoff),
+            max_modes: self.num_modes,
+            energy_window: self.final_energy_window.or(self.energy_window),
+            metric: self.rmsd_metric.clone(),
+        }
+    }
+
     pub fn new(search_box: SearchBoxBounds) -> Self {
         Self {
             seed: 42,
@@ -668,6 +680,8 @@ impl SearchConfig {
             mutation_probs: MutationProbabilities::default(),
             local_opt: LocalOptConfig::default(),
             archive_capacity: 64,
+            final_rmsd_cutoff: None,
+            final_energy_window: None,
             archive_rmsd_cutoff: DEFAULT_RMSD_CUTOFF_ANGSTROM,
             energy_window: Some(3.0),
             num_modes: 9,
@@ -707,6 +721,15 @@ impl SearchConfig {
             return Err(SearchError::InvalidConfig(
                 "torsion_step_rad must be finite and positive",
             ));
+        }
+        if self
+            .final_rmsd_cutoff
+            .is_some_and(|v| !v.is_finite() || v <= 0.0)
+            || self
+                .final_energy_window
+                .is_some_and(|v| !v.is_finite() || v < 0.0)
+        {
+            return Err(SearchError::InvalidConfig("invalid final pose selection"));
         }
         if self.archive_capacity == 0 || self.num_modes == 0 {
             return Err(SearchError::InvalidConfig(
@@ -2231,12 +2254,7 @@ fn run_mc_search_mixed_batch_counted(
                 {
                     task.budget_exhausted = true;
                 }
-                let final_cfg = ClusteringConfig {
-                    rmsd_cutoff: task.config.archive_rmsd_cutoff,
-                    max_modes: task.config.num_modes,
-                    energy_window: task.config.energy_window,
-                    metric: task.config.rmsd_metric.clone(),
-                };
+                let final_cfg = task.config.final_clustering();
                 let candidates = cluster_top_k(&task.archive_pool, &final_cfg)?;
 
                 let stop_reason = if task.cancelled {

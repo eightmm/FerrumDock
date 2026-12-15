@@ -184,6 +184,52 @@ candidate generation, parent selection and the search ledger.
   [Output worker](output-worker.md), [Device runtime](multi-device-runtime.md)
 - `prepare-input` publishes only to new paths.
 
+#### Final pose selection
+
+Vina and Vinardo grid `dock` and `screen` accept these options on CPU and
+CUDA, including supported resident CUDA search strategies. For `screen`,
+the options apply to every task in the batch.
+
+- `--rmsd-cutoff ANGSTROM` takes a positive finite number and defaults to
+  2 Å. During final selection, a candidate is redundant if its receptor-frame
+  heavy-atom RMSD to any retained representative is strictly below the cutoff.
+  The comparison uses the resolved `--rmsd-metric`.
+- `--energy-window KCAL_MOL` takes a nonnegative finite number. Omit it to
+  disable the energy filter. A candidate passes if its original grid search
+  objective is at most the best candidate's objective plus the window.
+  Zero keeps candidates tied at the minimum. The window is applied before RMSD
+  clustering, using the search objective with any applicable search penalties.
+
+These options select from the completed search archive. Archive retention,
+proposal counts and search evaluation budgets follow the existing search
+policy. `--num-modes` caps the result, so filtering may return fewer poses.
+With `--refine-direct`, the original grid objective determines window
+admission before direct evaluations, whose count can depend on the retained
+candidates. `--refine-top-k` screens those candidates independently with its
+own 3 Å cutoff. After direct minimization, the final cutoff also applies to
+the minimized coordinates, clustered in direct rank order.
+
+Multi-seed grid `dock` applies the controls per seed and to the pooled
+`ensemble_poses` list. The pooled window is relative to the best grid search
+objective among the pooled candidates. The existing pooled interaction-energy
+ranking then determines which representatives are kept.
+
+[Multi-pocket docking](#multi-pocket-dock-on-prepared-inputs) accepts the
+RMSD cutoff for its pooled common-direct ranking. It rejects the energy window
+because the per-pocket grid search objectives come from different boxes.
+AD4 and [conformer/receptor ensemble docking](#external-double-ensemble-dock-experimental-wave-o18)
+reject both controls. These controls require the regular docking artifacts.
+They are unsupported with Parquet output (`--parquet-dir`) and canonical
+results (`--result-schema`). Screening also requires a fresh unsharded run.
+`--resume`, `--shard-index` and `--shard-count` are incompatible.
+
+The Rust research API provides
+`fd_cli::research_api::dock_grid_with_pose_selection(req, selection, cancel)`
+with `PoseSelectionOptions`. Its result provenance includes the resolved
+cutoff and energy window, and explicit overrides enter the request digest.
+Existing entry points use the defaults.
+[Research API](../crates/fd-cli/src/research_api.rs)
+
 #### Private resident MC audit
 
 The diagnostic-only `dock` flag `--audit-resident-mc-candidates` is hidden from
@@ -399,8 +445,8 @@ resolve beneath its manifest directory without symlinks.
 The CPU path uses MC, Vina and opt00, with an authoritative ligand graph
 and exact receptor-frame symmetry RMSD. Supply one master seed, a new
 output directory and explicit positive integer budgets. Optional controls
-are `--spacing`, `--num-modes` and `--cpu-threads`. Grid construction uses
-the same allocation-aware CPU thread budget as ordinary `dock`.
+are `--spacing`, `--num-modes`, `--rmsd-cutoff` and `--cpu-threads`. Grid construction
+uses the same allocation-aware CPU thread budget as ordinary `dock`.
 CUDA, multi-seed or ensemble inputs, separate box flags, direct refinement,
 and other search options fail during argument validation.
 `--parquet-dir` requires a future dataset schema with source and
@@ -424,8 +470,8 @@ Sort by direct
 intermolecular plus intramolecular energy, in kcal/mol, using a common
 ligand and receptor. The usual grid search objective, penalty and Vina
 report remain diagnostics. Greedy clustering against energy-ordered
-representatives uses the fixed receptor frame and a strict 2 Å symmetry
-RMSD threshold. The global `--num-modes` cap applies after pooling.
+representatives uses the fixed receptor frame and a strict symmetry RMSD
+threshold (2 Å by default). The global `--num-modes` cap applies after pooling.
 Representatives record their originating and contributing pocket IDs.
 
 - `plan.json` records immutable inputs and grid digests, sorted quotas,
@@ -854,6 +900,20 @@ Record all meaningful score components separately: receptor–ligand interaction
 ligand internal contribution, internal reference, box/constraint penalties,
 conformational correction and reported score. Ranking direction and units travel
 with each score.
+
+### Pose selection provenance
+
+With either [final pose selection](#final-pose-selection) option explicitly
+set, the grid docking run manifest records `pose_selection` in both
+`configuration` and `effort`, and includes it in `config_sha256`. The object
+contains `rmsd_cutoff_angstrom`, `energy_window_kcal_mol` (`null` when
+omitted) and `energy_basis` (`"search_objective"`). The multi-seed manifest
+includes it at the top level. A screening batch records it in
+`configuration`. For multi-pocket docking, an explicit cutoff is recorded
+in the plan, the terminal search-and-output ledger event and the manifest.
+The latter two use `"raw_direct_inter_plus_intra_kcal_mol"` as the ranking
+basis and a null window. Runs with neither flag omit the `pose_selection`
+object.
 
 ### Build receipt
 
