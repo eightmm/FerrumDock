@@ -5,7 +5,8 @@ use fd_core::UnitQuaternion;
 use fd_cuda::{
     probe_cuda_devices, ChainInitSpec, CudaError, CudaLocalOptimizerVariant, CudaScoringProfile,
     CudaSession, GpuLocalOptWorkspace, GpuMcWorkspace, GpuReceptorGrid, GridKernelMapping,
-    LocalOptOptions, LocalOptPoseF32, LocalOptTermination, McChunkOptions, McChunkResult,
+    LocalOptOptions, LocalOptPoseF32, LocalOptTermination, McChunkBufferTraffic, McChunkOptions,
+    McChunkResult,
 };
 use fd_optim::mc_search::Pcg64;
 use fd_scoring::{GridEvalScratch, MolecularSystem, PreparedGridEvaluator};
@@ -493,6 +494,24 @@ fn live_blackwell_cr07_resident_mc_and_bench() {
                 res_out.dtoh_ms,
                 host_ms / resident_total_ms,
                 res_out.total_evaluations
+            );
+            // Independent oracle from literal element sizes (config 124 B, state 120 B, vec3/vec4 16 B, f32 4 B).
+            let traffic: McChunkBufferTraffic = res_out
+                .successful_buffer_traffic()
+                .expect("successful chunk traffic");
+            let n = bench_chains as u64;
+            let tor_bytes = 2 * n * nt as u64 * 4;
+            assert_eq!(traffic.htod_copies, 1);
+            assert_eq!(traffic.htod_bytes, 124);
+            assert_eq!(traffic.dtoh_copies, if nt == 0 { 5 } else { 7 });
+            assert_eq!(traffic.dtoh_bytes, n * 184 + tor_bytes);
+            println!(
+                "TRAFFIC {}/{variant:?} per successful chunk: htod_bytes={} htod_copies={} dtoh_bytes={} dtoh_copies={} (payload only; htod_ms=CPU enqueue, kernel_ms=device event, dtoh_ms=CPU incl. sync)",
+                fx.name,
+                traffic.htod_bytes,
+                traffic.htod_copies,
+                traffic.dtoh_bytes,
+                traffic.dtoh_copies
             );
             assert!(
                 resident_total_ms < host_ms,

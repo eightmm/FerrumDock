@@ -685,7 +685,7 @@ pub mod resident_mc;
 mod mc;
 pub use mc::{
     derive_chain_rng_seed, ChainInitSpec, FdMcChainStateF32, FdMcConfigF32, GpuMcWorkspace,
-    McChainSnapshot, McChunkOptions, McChunkResult, PendingMcChunk,
+    McChainSnapshot, McChunkBufferTraffic, McChunkOptions, McChunkResult, PendingMcChunk,
 };
 
 /// SHA-256 of the bundled Rust PTX module containing the grid kernels.

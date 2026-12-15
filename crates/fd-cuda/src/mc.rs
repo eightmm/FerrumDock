@@ -246,6 +246,88 @@ pub struct McChunkResult {
     pub total_ms: f64,
 }
 
+/// Payload bytes and non-empty copy calls of one successful
+/// [`GpuMcWorkspace::launch_chunk`] + [`GpuMcWorkspace::finish_chunk`] pair.
+///
+/// Derived arithmetically from a result's snapshot shape (see
+/// [`McChunkResult::successful_buffer_traffic`]), not read from driver counters.
+/// Counts only the per-chunk config upload and the seven state/pose downloads;
+/// zero-length copies, tail capacity and grid/initialization transfers are excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McChunkBufferTraffic {
+    pub htod_bytes: u64,
+    pub htod_copies: u32,
+    pub dtoh_bytes: u64,
+    pub dtoh_copies: u32,
+}
+
+impl McChunkResult {
+    /// Buffer traffic implied by this result, assuming it came from a successful
+    /// `launch_chunk` + `finish_chunk` pair (`run_chunk` included).
+    ///
+    /// H2D is the single [`FdMcConfigF32`] copy. D2H is chain states, current/best
+    /// translation and orientation for the active chains, plus current/best torsions
+    /// (`chains * torsions` elements each, skipped when zero because the driver returns
+    /// early). Failed operations produce no result, so none is inferred. Because the
+    /// result type is public, shape is validated (non-empty, uniform torsion count);
+    /// a hand-built result is only as trustworthy as its shape. Launch and
+    /// synchronization counts are not reported. Time fields remain separate:
+    /// `htod_ms` is CPU enqueue time, `kernel_ms` is device event time and `dtoh_ms`
+    /// is CPU time including stream synchronization.
+    pub fn successful_buffer_traffic(&self) -> Result<McChunkBufferTraffic, CudaError> {
+        let n = self.chains.len();
+        let first = self.chains.first().ok_or(CudaError::InvalidInput(
+            "MC chunk result has no chains to account",
+        ))?;
+        let nt = first.cur_pose.torsions.len();
+        if self
+            .chains
+            .iter()
+            .any(|c| c.cur_pose.torsions.len() != nt || c.best_pose.torsions.len() != nt)
+        {
+            return Err(CudaError::InvalidInput(
+                "MC chunk result has inconsistent torsion counts",
+            ));
+        }
+        McChunkBufferTraffic::for_shape(n, nt)
+    }
+}
+
+impl McChunkBufferTraffic {
+    fn for_shape(n: usize, nt: usize) -> Result<Self, CudaError> {
+        use std::mem::size_of;
+        const OVERFLOW: CudaError = CudaError::InvalidInput("MC chunk traffic size overflow");
+        let tor = n.checked_mul(nt).ok_or(OVERFLOW)?;
+        let mut dtoh_bytes = 0u64;
+        let mut dtoh_copies = 0u32;
+        let arrays = [
+            (n, size_of::<FdMcChainStateF32>()),
+            (n, size_of::<FdVec3F32>()),
+            (n, size_of::<FdVec4F32>()),
+            (tor, size_of::<f32>()),
+            (n, size_of::<FdVec3F32>()),
+            (n, size_of::<FdVec4F32>()),
+            (tor, size_of::<f32>()),
+        ];
+        for (len, elem) in arrays {
+            if len == 0 {
+                continue;
+            }
+            let bytes = len.checked_mul(elem).ok_or(OVERFLOW)?;
+            dtoh_bytes = dtoh_bytes
+                .checked_add(u64::try_from(bytes).map_err(|_| OVERFLOW)?)
+                .ok_or(OVERFLOW)?;
+            dtoh_copies += 1;
+        }
+        Ok(McChunkBufferTraffic {
+            htod_bytes: size_of::<FdMcConfigF32>() as u64,
+            htod_copies: 1,
+            dtoh_bytes,
+            dtoh_copies,
+        })
+    }
+}
+
 /// Linear handle for an asynchronous GPU-resident MC chunk launched via [`GpuMcWorkspace::launch_chunk`].
 pub struct PendingMcChunk<'grid> {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -1292,6 +1374,72 @@ mod tests {
         );
     }
 
+    fn synthetic_chunk(chains: usize, torsions: usize) -> McChunkResult {
+        let pose = LocalOptPoseF32 {
+            translation: [0.0; 3],
+            orientation: [1.0, 0.0, 0.0, 0.0],
+            torsions: vec![0.0; torsions],
+        };
+        let chain = McChainSnapshot {
+            state: FdMcChainStateF32::default(),
+            cur_pose: pose.clone(),
+            best_pose: pose,
+        };
+        McChunkResult {
+            chains: vec![chain; chains],
+            best_feasible_chain: None,
+            total_evaluations: 0,
+            total_iterations: 0,
+            htod_ms: 0.0,
+            kernel_ms: 0.0,
+            dtoh_ms: 0.0,
+            total_ms: 0.0,
+        }
+    }
+
+    #[test]
+    fn successful_buffer_traffic_matches_independent_size_oracle() {
+        // Oracle uses literal ABI sizes: state 120 B, vec3 16 B, vec4 16 B, f32 4 B, config 124 B.
+        let cfg = 124u64;
+        assert_eq!(size_of::<FdMcChainStateF32>(), 120);
+        for (n, nt) in [(1usize, 0usize), (3, 0), (3, 5), (1, 1)] {
+            let t = synthetic_chunk(n, nt).successful_buffer_traffic().unwrap();
+            let (n, nt) = (n as u64, nt as u64);
+            let tor = if nt == 0 { 0 } else { 2 * n * nt * 4 };
+            assert_eq!(t.htod_copies, 1);
+            assert_eq!(t.htod_bytes, cfg);
+            assert_eq!(t.dtoh_copies, if nt == 0 { 5 } else { 7 });
+            assert_eq!(t.dtoh_bytes, n * (120 + 2 * 16 + 2 * 16) + tor);
+        }
+    }
+
+    #[test]
+    fn successful_buffer_traffic_rejects_unaccountable_results() {
+        assert!(synthetic_chunk(0, 0).successful_buffer_traffic().is_err());
+        let mut ragged = synthetic_chunk(2, 3);
+        ragged.chains[1].best_pose.torsions.pop();
+        assert!(matches!(
+            ragged.successful_buffer_traffic(),
+            Err(CudaError::InvalidInput(_))
+        ));
+        let mut cur = synthetic_chunk(2, 3);
+        cur.chains[0].cur_pose.torsions.clear();
+        assert!(cur.successful_buffer_traffic().is_err());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn buffer_traffic_rejects_size_overflow() {
+        // Overflow in turn: torsion element count, one array's bytes, summed bytes.
+        for (n, nt) in [(usize::MAX, 2), (usize::MAX, 0), (usize::MAX / 120, 0)] {
+            assert_eq!(
+                McChunkBufferTraffic::for_shape(n, nt),
+                Err(CudaError::InvalidInput("MC chunk traffic size overflow")),
+                "{n} chains, {nt} torsions"
+            );
+        }
+    }
+
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn live_mc_fixture(
         session: &crate::CudaSession,
@@ -1540,10 +1688,29 @@ mod tests {
                     chunk_steps: 2,
                     ..McChunkOptions::default()
                 };
-                [
+                let chunks = [
                     ws.run_chunk(&grid, options).unwrap(),
                     ws.run_chunk(&grid, options).unwrap(),
-                ]
+                ];
+                // Literal bytes for 9 active chains; all 12 slots would give 2208 and 2976.
+                let (dtoh_bytes, dtoh_copies) = if num_torsions == 0 {
+                    (1656, 5)
+                } else {
+                    (2232, 7)
+                };
+                for (chunk, result) in chunks.iter().enumerate() {
+                    assert_eq!(
+                        result.successful_buffer_traffic(),
+                        Ok(McChunkBufferTraffic {
+                            htod_bytes: 124,
+                            htod_copies: 1,
+                            dtoh_bytes,
+                            dtoh_copies,
+                        }),
+                        "{mode:?} {optimizer:?}, {num_atoms} atoms, {num_torsions} torsions, chunk {chunk}"
+                    );
+                }
+                chunks
             };
             for optimizer in [
                 CudaLocalOptimizerVariant::Opt00Bfgs,
