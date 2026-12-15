@@ -11,6 +11,7 @@ MANIFEST_OUT="${OUT_DIR}/manifest.json"
 TARGET_ARCH="sm_75"
 PINNED_TOOLCHAIN="1.99.1"
 EXPECTED_CUDA_RUST_COMMIT="32b93c104dc6e6445a9884f8e16f4862f2da951f"
+EXPECTED_LIBDEVICE_SHA256="9e84b504f25d26ec775ef91f7122e68dac77fa1f776f1044128f5028356265d8"
 
 export RUSTUP_TOOLCHAIN="${PINNED_TOOLCHAIN}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${TMPDIR:-/tmp}/fd-cuda-kernels-target}"
@@ -42,6 +43,17 @@ if [[ "${CUDA_RUST_COMMIT}" != "${EXPECTED_CUDA_RUST_COMMIT}" ]]; then
     echo "error: expected cuda-rust commit ${EXPECTED_CUDA_RUST_COMMIT}, got ${CUDA_RUST_COMMIT}" >&2
     exit 1
 fi
+
+# cuda-oxide links this bitcode into the PTX. Bind the exact checked input
+# instead of relying on which locally installed toolkit is discovered first.
+CUDA_ROOT="${CUDA_TOOLKIT_PATH:-${CUDA_HOME:-/usr/local/cuda}}"
+LIBDEVICE="${CUDA_OXIDE_LIBDEVICE:-${CUDA_ROOT}/nvvm/libdevice/libdevice.10.bc}"
+if [[ ! -f "${LIBDEVICE}" || "$(sha256sum "${LIBDEVICE}" | awk '{print $1}')" != "${EXPECTED_LIBDEVICE_SHA256}" ]]; then
+    echo "error: set CUDA_OXIDE_LIBDEVICE to CUDA 12.9.1 libdevice.10.bc (${EXPECTED_LIBDEVICE_SHA256})" >&2
+    exit 1
+fi
+CUDA_OXIDE_LIBDEVICE="$(realpath "${LIBDEVICE}")"
+export CUDA_OXIDE_LIBDEVICE
 
 TRANSIENT_PATHS=(
     "${KERNEL_CRATE_DIR}/fd_cuda_kernels.ll"
@@ -103,6 +115,7 @@ ENTRY_POINTS=(
     "fd_ad4_grid_pose_f32"
     "fd_ad4_direct_atoms_f32"
     "fd_vina_grid_pose_thread_f32"
+    "fd_vina_steric_grid_pose_thread_f32"
     "fd_vina_grid_pose_block_f32"
     "fd_vina_grid_pose_warp_f32"
     "fd_vina_build_grid_f32"
@@ -200,6 +213,7 @@ cat > "${MANIFEST_OUT}" <<EOF
 ${ENTRY_POINT_JSON}
   ],
   "cuda_rust_commit": "${CUDA_RUST_COMMIT}",
+  "libdevice_sha256": "${EXPECTED_LIBDEVICE_SHA256}",
   "rustc_version": "${RUSTC_VERSION}",
   "rustup_toolchain": "${PINNED_TOOLCHAIN}",
   "source_sha256": "${SOURCE_SHA256}",

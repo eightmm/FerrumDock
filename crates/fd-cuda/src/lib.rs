@@ -660,6 +660,8 @@ pub mod ad4;
 mod atom_rows;
 pub mod direct;
 mod grid;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub use grid::steric::GpuStericGrid;
 #[path = "../../../device/fd-cuda-kernels/src/neighbor_abi.rs"]
 mod neighbor_abi;
 pub use grid::{
@@ -868,7 +870,7 @@ mod ptx_launch_interface_tests {
         names.sort_unstable();
         listed.sort_unstable();
         assert_eq!(names, listed);
-        assert_eq!(interface.entry_count, 35);
+        assert_eq!(interface.entry_count, 36);
     }
 
     #[test]
