@@ -386,6 +386,11 @@ class Qualification(unittest.TestCase):
                 as_cpu(row, run)
                 run["effort"] = effort
                 run["configuration"]["search_execution"] = execution
+                if budget:
+                    run["configuration"].update(exhaustiveness=1, mc_steps_per_chain=8,
+                                                local_max_evaluations=64)
+                    run["effort"] = dict(effort, chains_requested=1, chains_completed=1,
+                                         mc_proposals_requested=8, mc_proposals_completed=8)
                 scaling.write_json(run_path, run)
                 if failed:
                     row.update(status="failed", failure_kind="preparation", artifact_dir=None)
@@ -394,7 +399,7 @@ class Qualification(unittest.TestCase):
 
         args = types.SimpleNamespace(binary=Path(sys.executable), cpu_threads=1)
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(scaling, "_run_child", screen):
-            effort, execution = {"total_evaluations": 9}, "host-mc"
+            effort, execution, budget = {"total_evaluations": 9}, "host-mc", False
             (Path(tmp) / "sparse").mkdir()
             with self.assertRaisesRegex(ValueError, "effort omits chains_requested"):
                 scaling.cpu_smoke(args, Path(tmp) / "sparse", {})
@@ -404,11 +409,35 @@ class Qualification(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "'resident-lga' is not the requested 'host-mc'"):
                 scaling.cpu_smoke(args, Path(tmp) / "forged", {})
             execution = "host-mc"
-            effort, root, report = EFFORT, Path(tmp) / "full", {}
+            # The old 8/16/128 receipt is not the 1/8/64 budget the child was given.
+            effort = EFFORT
+            (Path(tmp) / "mismatched").mkdir()
+            with self.assertRaisesRegex(ValueError, r"did not report the issued budget \(1, 8, 64\)"):
+                scaling.cpu_smoke(args, Path(tmp) / "mismatched", {})
+            budget = True
+            root, report = Path(tmp) / "full", {}
             root.mkdir()
             scaling.cpu_smoke(args, root, report)
             self.assertEqual(report["cpu_smoke"]["tasks_completed"], 4)
             self.assertEqual(report["intentional_failure_probe"]["failed"], 1)
+            smoke, cases = root / "cpu-smoke", scaling.read_json(root / "cpu-smoke-manifest.json")["tasks"]
+            path = smoke / "tasks" / cases[0]["task_id"] / "manifest.json"
+            record = scaling.read_json(path)
+            for chains, proposals, valid in ((0, 0, True), (1, 5, True), (1, 9, False),
+                                             (2, 8, False), (0, 1, False)):
+                changed = scaling.read_json(path)
+                changed["effort"].update(chains_completed=chains, mc_proposals_completed=proposals)
+                scaling.write_json(path, changed)
+                with self.subTest(chains=chains, proposals=proposals):
+                    if valid:
+                        scaling.audit_cpu(smoke, cases, require_native=True, expected_budget=(1, 8, 64))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "issued budget"):
+                            scaling.audit_cpu(smoke, cases, require_native=True,
+                                              expected_budget=(1, 8, 64))
+                    # Standalone audits without a budget are unchanged.
+                    scaling.audit_cpu(smoke, cases, require_native=True)
+            scaling.write_json(path, record)
 
             output = root / "cpu-failure"
             task_id = report["intentional_failure_probe"]["task_id"]
