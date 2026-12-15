@@ -137,6 +137,19 @@ def check_budget(run, task_id, budget):
             and is_int(effort.get("chains_requested"), exhaustiveness)
             and is_int(effort.get("mc_proposals_requested"), exhaustiveness * steps)):
         raise ValueError(f"run did not report the issued budget {budget}: {task_id}")
+    # Completed work cannot exceed what was requested, nor what the initialized chains can propose.
+    # Counters a legacy record omits are left to check_effort.
+    chains = effort.get("chains_completed")
+    proposals = effort.get("mc_proposals_completed")
+    if ("chains_completed" in effort
+            and not (type(chains) is int and 0 <= chains <= exhaustiveness)):
+        raise ValueError(f"run did not report the issued budget {budget}: {task_id}: "
+                         f"chains_completed {chains!r}")
+    if ("mc_proposals_completed" in effort
+            and not (type(proposals) is int and 0 <= proposals <= exhaustiveness * steps
+                     and (type(chains) is not int or proposals <= chains * steps))):
+        raise ValueError(f"run did not report the issued budget {budget}: {task_id}: "
+                         f"mc_proposals_completed {proposals!r}")
 
 
 def check_effort(run, task_id, *, require_native=False, expected_execution=None):
