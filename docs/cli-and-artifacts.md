@@ -1059,9 +1059,12 @@ and digest. On exact recovery of an unfinished run, an unterminated tail is
 archived under `.screen-journal` before appending to the verified prefix.
 Complete corrupt records, mismatched artifact digests, and missing committed
 artifacts cause execution failure. Terminal rows remain
-in manifest order. After partial recovery, batch phase totals include all
-terminal rows and wall time and throughput describe the current invocation.
-The attempt journal accounts for known and unknown prior effort separately.
+in manifest order. After partial recovery, batch phase totals, including
+bucket telemetry, include all terminal rows. Wall time, throughput, the
+top-level grid-cache and batch counters, and `grid_build_failed_ms_total`
+describe the current invocation only. Work an interrupted attempt observed
+stays in the attempt journal, apart from terminal evaluation totals, and
+a prior attempt with unknown effort leaves the combined spend unknown.
 
 Linux local filesystem support uses an exclusive advisory root lock,
 `renameat2(RENAME_NOREPLACE)`, file sync and directory sync. Process-loss

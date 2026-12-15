@@ -4898,6 +4898,37 @@ mod tests {
         assert_eq!(expected.len(), ids.len() + 1);
         let seeds = task_lines(&fresh);
         assert_eq!(seeds.len(), ids.len());
+        // Terminal evaluation totals, which a resume must reproduce exactly.
+        let totals = |out: &Path| -> Vec<(String, u64)> {
+            let text = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
+            let Json::Obj(top) = parse_json(&text).unwrap() else {
+                panic!("manifest is not an object");
+            };
+            let Some((_, Json::Obj(stage))) = top.into_iter().find(|(k, _)| k == "stage_timing_ms")
+            else {
+                panic!("no stage_timing_ms object");
+            };
+            [
+                "total_evaluations",
+                "direct_refine_evaluations",
+                "tasks_with_unknown_evaluations",
+            ]
+            .map(|key| match stage.iter().find(|(k, _)| k == key) {
+                Some((_, Json::Uint(n))) => (key.to_owned(), *n),
+                other => panic!("{key}: {other:?}"),
+            })
+            .to_vec()
+        };
+        let fresh_totals = totals(&fresh);
+        assert!(fresh_totals[0].1 > 0, "{fresh_totals:?}");
+        let fresh_b = journal_attempt_spent(
+            &fs::read_to_string(fresh.join("journal.jsonl")).unwrap(),
+            "b",
+        );
+        assert!(
+            matches!(fresh_b[..], [Some(spent)] if spent > 0),
+            "{fresh_b:?}"
+        );
 
         for (case, committed) in [&[][..], &[1, 3], &[0, 4], &[0, 1, 2, 3, 4]]
             .into_iter()
@@ -4936,6 +4967,14 @@ mod tests {
                     def.journal_attempt = 1;
                     screen_journal::intent(&cfg, &def).unwrap();
                 }
+                // An interrupted attempt that observed search work but never
+                // sealed refinement: its effort is recorded yet unknown in sum.
+                if case == 2 {
+                    let mut def = tasks[1].clone();
+                    def.journal_attempt = 1;
+                    screen_journal::intent(&cfg, &def).unwrap();
+                    screen_journal::observe(&cfg, &def, 7).unwrap();
+                }
             }
             assert!(!out.join("batch_manifest.json").exists());
 
@@ -4958,6 +4997,20 @@ mod tests {
                 journal_attempt_spent(&events, "c").len(),
                 if case == 1 { 2 } else { 1 }
             );
+            // The prior observation stays in the ledger, apart from the
+            // terminal totals, which equal a fresh screen's.
+            let prior = r#""search_evaluations":7,"search_complete":true,"refinement_evaluations":0,"refinement_complete":false"#;
+            assert_eq!(events.matches(prior).count(), usize::from(case == 2));
+            let expected_b: Vec<_> = if case == 2 { vec![None] } else { vec![] }
+                .into_iter()
+                .chain(fresh_b.iter().copied())
+                .collect();
+            assert_eq!(
+                journal_attempt_spent(&events, "b"),
+                expected_b,
+                "case {case}"
+            );
+            assert_eq!(totals(&out), fresh_totals, "case {case}");
         }
 
         // A shard that owns no task still finalizes an empty batch.
