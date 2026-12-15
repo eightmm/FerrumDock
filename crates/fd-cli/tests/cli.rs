@@ -298,7 +298,7 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "Native V2000 observed stereo (prepare-ligand-native and prepare-complex-native, off by default): 3D V2000 SDF only. --observed-v2000-carbon-stereo covers coordinate-confirmed neutral carbon parity. --observed-v2000-phosphorus-stereo covers neutral all-oxygen P(V) parity and also requires explicit hydrogens, --hydrogens keep and vina or vinardo scoring",
         "Native preparation cache (--cache-dir DIR on all three native preparation commands, off by default): verified content-addressed reuse of each prepared molecule",
         "CPU FP64 fixed-atom opt00 conformer minimization and sample-relative GeometryModel energies (minimize_geometry_fixed, relative_energy): library-only",
-        "CPU FP64 joint two-sidechain oracle (JointSidechainOracle new_groups): library-only. The dock --ensemble-joint-refine CLI stays CPU one-sidechain and counts attempted optimizer and oracle evaluations on rejected rows",
+        "CPU FP64 joint side-chain refinement (JointSidechainOracle new_groups): the dock --ensemble-joint-refine CLI is CPU only and refines the ligand with one or two qualified single-chi SER, CYS, THR or VAL side chains, and counts attempted optimizer and oracle evaluations on rejected rows",
         "Automatic pocket proposal (dock --pocket auto): opt-in CPU Vina for 1 to 8 bounded enclosed receptor cavities with explicit MC start allocation",
         "CPU reference steric-cooperative-v1 search (run_steric_cooperative): library-only 16-slot soft-to-hard bank promotion within the bank cap",
         "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ",

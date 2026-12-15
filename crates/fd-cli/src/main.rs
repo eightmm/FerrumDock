@@ -182,9 +182,9 @@ Equal allocation uses --ensemble-starts. Adaptive allocation requires all
 four stage quotas and selects which pairs advance after the broad stage.
 Ensemble --backend selects grid search. Matched direct ranking runs on CPU.
 --ensemble-joint-refine (CPU only, default off) refines the best rigid poses with
-a bounded FP64 BFGS over the ligand and one mobile single-chi SER, CYS, THR or
-VAL side chain. It writes joint-refinement.json and leaves the rigid output
-unchanged; failed checks keep the rigid result.
+a bounded FP64 BFGS over the ligand and one or two qualified independent
+single-chi SER, CYS, THR or VAL side chains. It writes joint-refinement.json
+and leaves the rigid output unchanged; failed checks keep the rigid result.
 ";
 
 const SCREEN_DESCRIPTION: &str =
@@ -575,7 +575,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
         "Screen scheduler: bounded prepared-input and output workers with nominal memory budgets"
     );
     println!("CPU FP64 fixed-atom opt00 conformer minimization and sample-relative GeometryModel energies (minimize_geometry_fixed, relative_energy): library-only");
-    println!("CPU FP64 joint two-sidechain oracle (JointSidechainOracle new_groups): library-only. The dock --ensemble-joint-refine CLI stays CPU one-sidechain and counts attempted optimizer and oracle evaluations on rejected rows");
+    println!("CPU FP64 joint side-chain refinement (JointSidechainOracle new_groups): the dock --ensemble-joint-refine CLI is CPU only and refines the ligand with one or two qualified single-chi SER, CYS, THR or VAL side chains, and counts attempted optimizer and oracle evaluations on rejected rows");
     println!("Automatic pocket proposal (dock --pocket auto): opt-in CPU Vina for 1 to 8 bounded enclosed receptor cavities with explicit MC start allocation");
     println!("CPU reference steric-cooperative-v1 search (run_steric_cooperative): library-only 16-slot soft-to-hard bank promotion within the bank cap");
     println!(

@@ -4,8 +4,9 @@ Status: **The experimental external path implements E20-01 through E20-05**:
 prepared `fdensemble-v1` inputs, common-reference selection, an optional
 prepared-member/ligand-conformer builder, and opt-in bounded adaptive search.
 Equal pair allocation remains the default. E20-06 adds an experimental CPU
-library objective for joint ligand and single-χ side-chain refinement.
-CLI integration, E20-07, E20-08 and #40 remain deferred. The
+joint refinement of the ligand and one or two qualified single-χ side chains,
+exposed by the opt-in `--ensemble-joint-refine` CPU flag. E20-07, E20-08, GPU
+parity and #40 remain deferred. The
 [CLI contract](../cli-and-artifacts.md#external-double-ensemble-dock-experimental-wave-o18) defines
 the implemented interface and the [release checklist](../release-checklist.md)
 records verification. The design below preserves the original proposed
@@ -215,11 +216,49 @@ side-chain-only objective.
 
 I6/P0 failure accounting (#214): `joint-refinement.json` counts each optimizer objective invocation before the call, so evaluation errors count, and counts pre/post oracle evaluations separately as `oracle_evaluations`. Rejected rows keep the work actually spent (zero only for setup failures before any evaluation); report totals sum all candidate rows.
 
-Ensemble CLI integration depends on validating joint geometry, stereochemistry
-and clashes, reporting refinement status and preserving the input candidate on
-failure. Refined output must record the matching receptor coordinates and
-candidate identity. Matched-budget comparisons against ligand-only refinement
-and any later GPU parity remain open.
+`--ensemble-joint-refine` routes one or two declared `mobile` residues through
+this evaluator and chart. Eligibility reuses the SC-0 exact residue checks in
+`fd_chem::sidechains::single_chi_groups` (no second template): residues are
+keyed by normalized chain/number/insertion/name and ordered by that key, so chi
+order is independent of prepared atom order. Each must be SER, CYS, THR or VAL
+whose complete heavy graph matches the template (THR/VAL include the CG2
+branch) with unique atom names, a blank altloc, no disulfide or other
+cross-residue link, no metal within 3 Å of a moving heavy atom, and plausible
+mobile bond lengths and angles. The declared `mobile` atoms must equal the
+atoms the CA-CB cut moves, retained polar hydrogens included (the CB axis atom
+may also be declared and stays fixed). Every bond touching the CB axis or a
+moved atom must be a single, non-aromatic bond (the shared template edge set
+ignores bond order, so joint admission checks it). Incomplete or ambiguous residues,
+omitted moved atoms, non-single-chi tables, more than two residues and
+oracle-detected overlaps are rejected before output.
+One residue uses `JointSidechainOracle::new` unchanged; two use `new_groups`
+with one union strain-pair preparation split per group, so cross-residue pairs
+are scored once by the oracle. The scorer stays heavy-atom (XS) only; every
+accepted receptor coordinate is rebuilt for the whole prepared graph from the
+decoded chi with the shared SC-0 `Chi::rotate`, then must match the scored
+heavy coordinates (1e-6 Å), leave fixed atoms bit-identical, preserve every
+covalent bond and 1-3 distance, and pass the SC-0 metal-contact and
+bond/angle checks, otherwise the candidate is rejected and keeps its rigid
+result and spent work. Reports keep the single-group fields (for two residues
+they describe the first group; `mobile_prepared_atom_indices` and
+`mobile_coords_angstrom` stay the XS-site-only projection, so a retained polar
+hydrogen is absent) and add `sidechain_groups` (residue label and
+name, chi before/after, prepared indices of every moved atom including
+hydrogens) with parallel `sidechain_group_coords_angstrom`, flat to respect the
+report parser depth. `scope` names the groups actually set up; with no feasible
+candidate it makes no group-count claim. Canonical outputs are not reranked.
+Tests rotate the input about each CA-CB axis by the reported chi change and
+compare every output coordinate (THR with CG2 and HG1, and SER), and cover
+incomplete VAL, omitted HG1, ambiguous residue identity and a zinc within 3 Å.
+
+The CPU CLI path validates each accepted candidate as described above
+(coordinate rebuild, bond and 1-3 preservation, SC-0 metal-contact and
+bond/angle checks), reports refinement status and spent work per candidate, and
+keeps the rigid result when a check fails. `joint-refinement.json` records the
+matching receptor group coordinates, including retained hydrogens, and the
+candidate identity. Stereochemistry and clash guarantees beyond those checks,
+matched-budget comparisons against ligand-only refinement and any later GPU
+parity remain open and unmeasured.
 
 ## 9. E20-07 — GPU grid optimization (profile-driven)
 
@@ -260,11 +299,11 @@ No default promotion without reproducible quality/time Pareto benefit and no reg
 | E20-03 rank/output | #32/#34/#36 existing archive/report/finalization. Per-run intra-reference rank inversion regression, equal-score ties, two receptor states with same pose, valid mapping, actual matched receptor output and partial failures. |
 | E20-04 generators | Prepared bundling and optional pinned RDKit/Meeko ETKDGv3/MMFF94 ligand conformers are implemented. Automatic receptor generation remains open. |
 | E20-05 adaptive | Opt-in bounded equal/adaptive staged policy and terminal pair ledger outcomes are implemented. Quality/performance comparison remains open. |
-| E20-06 refinement | Experimental CPU objective and optimizer chart for ligand plus one receptor χ, or two independent single-χ groups. CLI candidate validation and matching receptor output remain open. |
+| E20-06 refinement | Experimental CPU objective and optimizer chart for ligand plus one receptor χ, or two independent single-χ groups, with CPU CLI candidate validation, rejected-work accounting and matching receptor group coordinates in `joint-refinement.json`. Additional stereochemistry/clash guarantees, matched-budget comparison and GPU parity remain open. |
 | E20-07 grid performance | #24/#25/#27/#42. Independent/full/delta energies and gradients, cache key changes and active lease lifetime, measured VRAM/lookup/builder evidence. |
 | E20-08 evidence | #31. Pinned fixtures, matched work/time, honest failure denominator and quality/throughput frontier. |
 
-E20-01–05 provide an experimental external-ensemble milestone. E20-06 provides a CPU library objective. E20-07 remains profile-driven and E20-08 remains the comparative evidence gate. Baseline #20/41/42 and CUDA gates take precedence. Quality and performance benefits of the generator, adaptive policy and joint refinement remain unmeasured.
+E20-01–05 provide an experimental external-ensemble milestone. E20-06 provides CPU joint refinement of one or two single-χ side chains behind an opt-in CLI flag. E20-07 remains profile-driven and E20-08 remains the comparative evidence gate. Baseline #20/41/42 and CUDA gates take precedence. Quality and performance benefits of the generator, adaptive policy and joint refinement remain unmeasured.
 
 ### Background references (conceptual; pin revisions and licenses before implementation)
 
