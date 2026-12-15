@@ -35,6 +35,43 @@ pub const FRESH_PREFIX: usize = 2;
 pub const CHECKPOINT_FRACTION: [usize; 2] = [2, 3];
 const CHECKPOINT_FRESH_DOMAIN: u64 = u64::from_be_bytes(*b"CHKFRSH1");
 
+/// Fixed integer epoch partition: the 15% promotion reserve, then an exact
+/// quotient/remainder split of the rest over `SLOTS`, each slot split into a
+/// floor-two-thirds prefix and its suffix. Conserves `total` exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpochBudget {
+    promotion: usize,
+    base: usize,
+    rem: usize,
+}
+
+impl EpochBudget {
+    pub const fn new(total: usize) -> Self {
+        let promotion = reference_reserve_v2(total);
+        let exploration = total - promotion;
+        Self {
+            promotion,
+            base: exploration / SLOTS,
+            rem: exploration % SLOTS,
+        }
+    }
+
+    pub const fn promotion(self) -> usize {
+        self.promotion
+    }
+
+    /// `(prefix, suffix)` quota of `slot`, or `None` unless `slot < SLOTS`.
+    pub const fn slot_quota(self, slot: usize) -> Option<(usize, usize)> {
+        if slot >= SLOTS {
+            return None;
+        }
+        let t = self.base + (slot < self.rem) as usize;
+        let [num, den] = CHECKPOINT_FRACTION;
+        let prefix = t / den * num + t % den * num / den;
+        Some((prefix, t - prefix))
+    }
+}
+
 /// Fixed, opt-in CPU reference policy; no replica swaps or adaptive lambdas.
 pub const STERIC_COOPERATIVE_V1: &str = "steric-cooperative-v1";
 
@@ -428,10 +465,8 @@ fn run_steric_bank_policy(
         return Err(fail_early(err));
     }
 
-    let promotion_budget = reference_reserve_v2(total_cap);
-    let exploration_budget = total_cap - promotion_budget;
-    let base_quota = exploration_budget / SLOTS;
-    let rem_quota = exploration_budget % SLOTS;
+    let epoch = EpochBudget::new(total_cap);
+    let promotion_budget = epoch.promotion();
 
     let mut diag = StericBankDiagnostics {
         cell,
@@ -466,8 +501,7 @@ fn run_steric_bank_policy(
         cell,
         torsions,
         heavy,
-        base_quota,
-        rem_quota,
+        epoch,
         geometry_valid,
         observe_hard,
         &mut outstanding,
@@ -522,8 +556,7 @@ fn run_factorial_inner(
     cell: StericBankCell,
     torsions: usize,
     heavy: &[usize],
-    base_quota: usize,
-    rem_quota: usize,
+    epoch: EpochBudget,
     geometry_valid: &dyn Fn(&CandidatePose) -> bool,
     observe_hard: &dyn Fn(&CandidatePose),
     outstanding: &mut OutstandingSolve,
@@ -544,9 +577,7 @@ fn run_factorial_inner(
 
     let mut slots: Vec<SlotWalker> = (0..SLOTS)
         .map(|slot| {
-            let total_slot = base_quota + usize::from(slot < rem_quota);
-            let prefix = total_slot * CHECKPOINT_FRACTION[0] / CHECKPOINT_FRACTION[1];
-            let suffix = total_slot - prefix;
+            let (prefix, suffix) = epoch.slot_quota(slot).expect("slot < SLOTS");
             SlotWalker {
                 initialized: false,
                 pose: Pose::identity(torsions),
@@ -1304,6 +1335,47 @@ mod tests {
                 assert_eq!(a.chains_initialized, 0);
             }
         }
+    }
+
+    #[test]
+    fn epoch_budget_conserves_and_places_remainder_without_overflow() {
+        for total in [0, 1, 2, 3, 15, 16, 17, 37, 100, 1024, 32768, usize::MAX] {
+            let b = EpochBudget::new(total);
+            assert_eq!(b.promotion(), reference_reserve_v2(total));
+            let explore = total - b.promotion();
+            let (base, rem) = (explore / SLOTS, explore % SLOTS);
+            let mut sum = b.promotion() as u128;
+            for slot in 0..SLOTS {
+                let t = base + usize::from(slot < rem);
+                // Legacy formula; `t` is already divided by SLOTS, so `t * 2` fits usize.
+                let expected = t * 2 / 3;
+                let (prefix, suffix) = b.slot_quota(slot).unwrap();
+                assert_eq!(prefix, expected, "total {total} slot {slot}");
+                assert_eq!(suffix, t - expected, "total {total} slot {slot}");
+                sum += (prefix + suffix) as u128;
+            }
+            assert_eq!(sum, total as u128, "conservation at {total}");
+            for slot in [SLOTS, SLOTS + 1, usize::MAX] {
+                assert_eq!(b.slot_quota(slot), None, "total {total} slot {slot}");
+            }
+        }
+        // 37: reserve 5, 32 explore = 2 per slot, no remainder.
+        let b = EpochBudget::new(37);
+        assert_eq!(b.promotion(), 5);
+        assert_eq!(b.slot_quota(0), Some((1, 1)));
+        // 20: reserve 3, 17 explore = 1 per slot + remainder 1 on slot 0 only.
+        let b = EpochBudget::new(20);
+        assert_eq!(b.promotion(), 3);
+        assert_eq!(b.slot_quota(0), Some((1, 1)));
+        assert_eq!(b.slot_quota(1), Some((0, 1)));
+        assert_eq!(b.slot_quota(15), Some((0, 1)));
+        // Zero and tiny caps: nothing is invented.
+        let z = EpochBudget::new(0);
+        assert_eq!(z.promotion(), 0);
+        assert!((0..SLOTS).all(|s| z.slot_quota(s) == Some((0, 0))));
+        // Prefix is the larger share only once a slot holds 2+ evaluations.
+        let m = EpochBudget::new(usize::MAX);
+        assert!(m.slot_quota(0).unwrap().0 >= m.slot_quota(SLOTS - 1).unwrap().0);
     }
 
     #[test]
