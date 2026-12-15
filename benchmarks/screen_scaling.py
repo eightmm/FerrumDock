@@ -121,6 +121,24 @@ def requested_routing(cmd):
     return routing, ordinals
 
 
+def requested_budget(cmd):
+    """The (exhaustiveness, mc steps per chain, local evaluation cap) the argv asks for."""
+    return tuple(int(cmd[cmd.index(flag) + 1]) for flag in ("--exhaustiveness", "--mc-steps", "--local-evals"))
+
+
+def check_budget(run, task_id, budget):
+    """Bind the reported configuration and requested effort to the issued command budget."""
+    exhaustiveness, steps, local = budget
+    config, effort = run["configuration"], run["effort"]
+    if not (is_int(config.get("exhaustiveness"), exhaustiveness)
+            and is_int(config.get("mc_steps_per_chain"), steps)
+            and is_int(config.get("local_max_evaluations"), local)
+            and isinstance(effort, dict)
+            and is_int(effort.get("chains_requested"), exhaustiveness)
+            and is_int(effort.get("mc_proposals_requested"), exhaustiveness * steps)):
+        raise ValueError(f"run did not report the issued budget {budget}: {task_id}")
+
+
 def check_effort(run, task_id, *, require_native=False, expected_execution=None):
     """Every per-run effort field is a count; only the documented counters may be unavailable.
 
@@ -192,13 +210,15 @@ def published_artifacts(run, directory, task_id, backend):
 
 
 def audit(output, planned, width, ptx, *, require_native=False, expected_execution=None,
-          expected_routing=None):
+          expected_routing=None, expected_budget=None):
     """Audit one screen. require_native rejects older records without batch identity, full effort,
     confirmed evaluation counts or published artifact hashes.
 
     expected_execution also requires every run to report that search_execution.
     expected_routing, a (routing, device_ordinals) pair from requested_routing, also requires the
     batch to report that routing and exactly those ordinals as integers, in order.
+    expected_budget, from requested_budget, binds every run's reported exhaustiveness, steps and
+    local cap, and its requested chains and proposals, to the command that was issued.
     """
     check_planned(planned)
     batch = read_json(output / "batch_manifest.json")
@@ -243,6 +263,8 @@ def audit(output, planned, width, ptx, *, require_native=False, expected_executi
         if (not is_measured(row["best_reported_score"], -sys.float_info.max)
                 or not all_measured(m["pose_geometry"])):
             raise ValueError(f"invalid task telemetry: {task['task_id']}")
+        if expected_budget is not None:
+            check_budget(m, task["task_id"], expected_budget)
         check_effort(m, task["task_id"], require_native=require_native,
                      expected_execution=expected_execution)
         artifacts = (published_artifacts(m, task_dir, task["task_id"], "CUDA") if require_native
@@ -351,7 +373,8 @@ def run(args, root, report):
                         raise ValueError(f"{label} returned {rc}, see {label}.log")
                     results, counts = audit(output, planned, width, ptx, require_native=True,
                                             expected_execution=requested_execution(cmd),
-                                            expected_routing=requested_routing(cmd))
+                                            expected_routing=requested_routing(cmd),
+                                            expected_budget=requested_budget(cmd))
                     if reference is None:
                         reference = results
                     compare(reference, results)

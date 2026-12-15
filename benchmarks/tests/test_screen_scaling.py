@@ -48,7 +48,8 @@ def emit_screen(root, planned, devices, run_device, ptx="hash", configuration=No
                                "ptx_sha256": ptx},
             "effort": EFFORT,
             "configuration": {"config_sha256": tid, "backend": "cuda", "seed": case["seed"],
-                              "search_execution": "resident-mc"},
+                              "search_execution": "resident-mc", "exhaustiveness": 8,
+                              "mc_steps_per_chain": 16, "local_max_evaluations": 128},
             "artifacts": [dict(path=name, sha256=scaling.digest(target / name))
                           for name in scaling.ARTIFACTS],
         })
@@ -585,7 +586,7 @@ class Qualification(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "never-launched"
             binary.write_bytes(b"")
-            for fail, expected_rc in [("", 0), ("dynamic", 1), ("mislabel", 1)]:
+            for fail, expected_rc in [("", 0), ("dynamic", 1), ("mislabel", 1), ("reduced", 1)]:
                 observed = []
 
                 def screen(cmd, log_path):
@@ -605,6 +606,13 @@ class Qualification(unittest.TestCase):
                                 [i % width for i in range(len(planned))], Ellipsis, ptx,
                                 dict(backend="cuda", devices=width, routing=routing,
                                      device_ordinals=ordinals), tasks_total=len(planned))
+                    if fail == "reduced":
+                        # Every trial, the first included, runs a smaller budget than the command.
+                        for path in Path(option["--out-dir"]).glob("tasks/*/manifest.json"):
+                            record = scaling.read_json(path)
+                            record["configuration"]["mc_steps_per_chain"] = 8
+                            record["effort"]["mc_proposals_requested"] = 64
+                            scaling.write_json(path, record)
                     return 0, trial / 2, observed[-1]
 
                 out = Path(tmp) / f"run-{fail or 'ok'}"
@@ -627,6 +635,12 @@ class Qualification(unittest.TestCase):
                         [(r["mode"], r["schedule"], r["gpu_count"]) for r in report["summary"]],
                         [(m, s, n) for m in ("strong", "weak")
                          for s, n in (("static", 1), ("static", 2), ("dynamic", 2))])
+                elif fail == "reduced":
+                    self.assertEqual(report["trial_counts"], dict(started=1, passed=0, failed=1))
+                    self.assertEqual(rows[0]["status"], "failed")
+                    for key in ("tasks_completed", "completed_per_device", "throughput"):
+                        self.assertNotIn(key, rows[0])
+                    self.assertNotIn("summary", report)
                 elif fail == "mislabel":
                     # Dynamic scheduling was requested but static routing was reported.
                     self.assertEqual(report["trial_counts"], dict(started=3, passed=2, failed=1))
@@ -653,7 +667,8 @@ class Qualification(unittest.TestCase):
                {k: v for k, v in good.items() if k != "routing"},
                {k: v for k, v in good.items() if k != "device_ordinals"},
                *[dict(good, device_ordinals=value) for value in
-                 ([1, 0], [0, 0], [0], [0, 1, 2], [True, 1], [0.0, 1], ["0", "1"], None, 0)]]
+                 ([1, 0], [0, 0], [0], [0, 1, 2], [True, 1], [False, 1], [0, True], [0.0, 1],
+                  ["0", "1"], None, 0)]]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             emit_screen(root, planned, [0, 1], Ellipsis, "hash", good, tasks_total=2)
@@ -668,6 +683,36 @@ class Qualification(unittest.TestCase):
                 scaling.audit(root, planned, 2, "hash", require_native=True)
         with self.assertRaises(ValueError):
             scaling.requested_routing(["s", "--devices", "0,1"])
+
+    def test_reported_budget_must_match_the_issued_command(self):
+        planned = scaling.tasks(1)
+        cmd = ["s", "--exhaustiveness", "8", "--mc-steps", "16", "--local-evals", "128"]
+        budget = scaling.requested_budget(cmd)
+        self.assertEqual(budget, (8, 16, 128))
+        changes = [("configuration", "exhaustiveness"), ("configuration", "mc_steps_per_chain"),
+                   ("configuration", "local_max_evaluations"), ("effort", "chains_requested"),
+                   ("effort", "mc_proposals_requested")]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            emit_screen(root, planned, [0], 0)
+            scaling.audit(root, planned, 1, "hash", expected_budget=budget)
+            path = root / "tasks" / planned[0]["task_id"] / "manifest.json"
+            original = scaling.read_json(path)
+            for section, field in changes:
+                for value in (None, True, 4.0, "8", 7, original[section][field] * 2):
+                    record = scaling.read_json(path)
+                    if value is None:
+                        del record[section][field]
+                    else:
+                        record[section][field] = value
+                    scaling.write_json(path, record)
+                    with self.subTest(field=field, value=value), \
+                            self.assertRaisesRegex(ValueError, "issued budget"):
+                        scaling.audit(root, planned, 1, "hash", expected_budget=budget)
+                    if section == "configuration":
+                        # Legacy callers that pass no budget are unchanged.
+                        scaling.audit(root, planned, 1, "hash")
+                scaling.write_json(path, original)
 
     def test_efficiency_uses_the_single_gpu_baseline_for_each_mode(self):
         trials = [dict(mode=m, schedule=s, gpu_count=n, throughput=r)
