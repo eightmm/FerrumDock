@@ -1688,25 +1688,44 @@ mod tests {
                     chunk_steps: 2,
                     ..McChunkOptions::default()
                 };
-                let chunks = [
-                    ws.run_chunk(&grid, options).unwrap(),
-                    ws.run_chunk(&grid, options).unwrap(),
-                ];
+                // Successful wrapper submissions only (not PCIe observation); setup is
+                // discarded and each chunk's tally is taken right after its run_chunk.
+                let _ = crate::driver::copy_trace::take();
+                let mut traces = Vec::new();
+                let mut run_chunk = || {
+                    let result = ws.run_chunk(&grid, options).unwrap();
+                    traces.push(crate::driver::copy_trace::take());
+                    result
+                };
+                let chunks = [run_chunk(), run_chunk()];
                 // Literal bytes for 9 active chains; all 12 slots would give 2208 and 2976.
                 let (dtoh_bytes, dtoh_copies) = if num_torsions == 0 {
                     (1656, 5)
                 } else {
                     (2232, 7)
                 };
-                for (chunk, result) in chunks.iter().enumerate() {
+                for (chunk, (result, trace)) in chunks.iter().zip(&traces).enumerate() {
+                    let expected = McChunkBufferTraffic {
+                        htod_bytes: 124,
+                        htod_copies: 1,
+                        dtoh_bytes,
+                        dtoh_copies,
+                    };
+                    assert_eq!(
+                        *trace,
+                        crate::driver::copy_trace::CopyTrace {
+                            async_htod_bytes: expected.htod_bytes,
+                            async_htod_copies: expected.htod_copies,
+                            async_dtoh_bytes: expected.dtoh_bytes,
+                            async_dtoh_copies: expected.dtoh_copies,
+                            sync_htod_copies: 0,
+                            sync_dtoh_copies: 0,
+                        },
+                        "{mode:?} {optimizer:?}, {num_atoms} atoms, {num_torsions} torsions, chunk {chunk}"
+                    );
                     assert_eq!(
                         result.successful_buffer_traffic(),
-                        Ok(McChunkBufferTraffic {
-                            htod_bytes: 124,
-                            htod_copies: 1,
-                            dtoh_bytes,
-                            dtoh_copies,
-                        }),
+                        Ok(expected),
                         "{mode:?} {optimizer:?}, {num_atoms} atoms, {num_torsions} torsions, chunk {chunk}"
                     );
                 }
