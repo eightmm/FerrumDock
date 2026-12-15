@@ -22,7 +22,7 @@ crates for other platforms, which this audit did not enumerate.
 `cuda-repr` 0.5.0 (Apache-2.0) at revision
 `32b93c104dc6e6445a9884f8e16f4862f2da951f`. The isolated device lockfile also
 pins `bytemuck` 1.25.2 (Zlib OR Apache-2.0 OR MIT). The PTX SHA-256 is
-`8f4d7c8654648fb423f06b247062d19073caed6bf2c5803689654150bee4f0b6`, matching
+`bbd56e18b4f32c31d7ebf1887c3335be696ed799e1aea9010c80f9bfa46daa2a`, matching
 `kernels/rust-ptx/manifest.json`.
 
 Open (FD-013): the upstream copyright and notice texts from the pinned NVIDIA

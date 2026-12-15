@@ -2069,6 +2069,7 @@ mod linux {
         crate::direct::FdDirectConfig,
         crate::ad4::abi::Site,
         crate::ad4::abi::Site<f64>,
+        [f64; 3],
         crate::ad4::abi::BuildGridParams,
         crate::ad4::abi::Params,
         crate::ad4::abi::GridParams,
@@ -2178,9 +2179,15 @@ mod linux {
         maps: &[f32],
         p: &crate::ad4::PackedGridOpt,
         coords: &[crate::FdVec3F32],
+        lookup: Option<&[[f64; 3]]>,
         joint: bool,
     ) -> Result<([f32; 3], Vec<crate::FdVec3F32>), CudaError> {
         let ctx = &session.context;
+        if coords.len() != p.ligand.len() || lookup.is_some_and(|v| v.len() != coords.len()) {
+            return Err(CudaError::InvalidInput(
+                "AD4 fixed pose coordinate span mismatch",
+            ));
+        }
         let stream = CudaStream::create(ctx.clone())?;
         let kernel = ctx.function("fd_ad4_grid_pose_f32")?;
         let maps = CudaBuffer::from_slice(ctx, maps)?;
@@ -2190,6 +2197,12 @@ mod linux {
         let score = CudaBuffer::from_slice(ctx, &[p.score])?;
         let len = coords.len();
         let coords = CudaBuffer::from_slice(ctx, coords)?;
+        let lookup = lookup
+            .map(|rows| CudaBuffer::from_slice(ctx, rows))
+            .transpose()?;
+        let lookup_arg = lookup
+            .as_ref()
+            .map_or((0, ctx, kernel.module_uses()), CudaBuffer::kernel_argument);
         let dims = CudaBuffer::from_slice(ctx, &[len as u32, u32::from(joint)])?;
         let grads =
             CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), if joint { len } else { 1 })?;
@@ -2203,6 +2216,7 @@ mod linux {
                 edges.kernel_argument(),
                 score.kernel_argument(),
                 coords.kernel_argument(),
+                lookup_arg,
                 grads.kernel_argument(),
                 dims.kernel_argument(),
                 output.kernel_argument(),

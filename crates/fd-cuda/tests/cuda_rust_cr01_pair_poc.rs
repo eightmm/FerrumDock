@@ -83,7 +83,7 @@ fn rust_ptx_and_manifest_provenance() {
         ("fd_direct_pose_energy_f32", 7),
         ("fd_ad4_analytic_grid_f32", 4),
         ("fd_ad4_grid_opt00_f32", 21),
-        ("fd_ad4_grid_pose_f32", 9),
+        ("fd_ad4_grid_pose_f32", 10),
         ("fd_ad4_direct_atoms_f32", 6),
         ("fd_vina_local_opt_ragged_f32", 20),
         ("fd_vina_mc_chunk_ragged_f32", 27),
@@ -286,6 +286,7 @@ fn rust_ptx_fp64_is_limited_to_grid_build_population_policy_and_cold_angles() {
                 || entry.starts_with("fd_population_lga_replay_accepted_f32(")
                 || entry.starts_with("fd_population_lga_update_opt00(")
                 || entry.starts_with("fd_ad4_analytic_grid_f32(")
+                || entry.starts_with("fd_ad4_grid_pose_f32(")
                 || entry.starts_with("fd_vina_build_grid_f32(")
                 || entry.starts_with("fd_vina_build_grid_checked_f32(");
         } else if line.starts_with(".func ") {

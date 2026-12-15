@@ -1305,7 +1305,7 @@ fn score_complex_ad4(
                 torsion_count: torsdof_used,
                 options: fd_cuda::LocalOptOptions::default(),
             };
-            let evaluated = fd_cuda::ad4::evaluate_grid_pose(&session, &request, false)
+            let evaluated = fd_cuda::ad4::evaluate_native_grid_pose(&session, &request, false)
                 .map_err(CliError::execution)?;
             cuda_grid = Some((grid.values().len(), evaluated.box_penalty));
             gpu_intra = Some((evaluated.intra, intra_pairs.len()));

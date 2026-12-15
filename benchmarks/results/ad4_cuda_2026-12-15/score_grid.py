@@ -223,7 +223,7 @@ def profile(binary, output):
 
     statuses = {}
     for name in ("nsys", "ncu"):
-        tool = shutil.which(name)
+        tool = shutil.which(name) or shutil.which(name, path="/usr/local/cuda/bin")
         if tool is None:
             statuses[name] = {"status": "unavailable", "reason": "tool absent from PATH"}
             continue
@@ -239,7 +239,7 @@ def profile(binary, output):
                 report = base.with_suffix(".nsys-rep")
                 for metric in SYSTEM_REPORTS:
                     exported = invoke([
-                        tool, "stats", "--report", metric, "--format", "csv",
+                        tool, "stats", "--force-export=true", "--report", metric, "--format", "csv",
                         "--output", "-", str(report),
                     ], metric, csv_output=True)
                     if metric == "cuda_gpu_kern_sum":

@@ -272,18 +272,24 @@ ferrumdock score-complex --receptor receptor.fdmol --ligand ligand.fdmol \
   --scoring ad4 --mode grid --backend cuda --device-ordinal 0
 ```
 
-This command builds the native typed AD4 grid and evaluates the supplied pose
-with the CUDA FP32 value-only evaluator. Stdout identifies the grid as
-`native-analytic` and records the CUDA ordinal, PTX digest, one energy-only
-evaluation and zero joint or optimizer evaluations. The radial maps use the CPU analytic-grid convention with
-typed affinity, signed-charge electrostatics and absolute-charge desolvation.
-The reported score is intermolecular energy plus the torsional penalty.
-Intramolecular energy and the box penalty are listed separately. The
-intermolecular result is a weighted grid sum.
+This command builds the native typed AD4 grid and evaluates the supplied
+pose without search or optimization. Grid construction uses FP64 receptor
+coordinates, lattice geometry and pair distances, then evaluates the radial
+terms and stores the map samples in FP32. Fixed-pose scoring uses FP64
+relative lattice coordinates and cell arithmetic, followed by shared FP32
+trilinear interpolation and compensated FP32 summation of the intermolecular
+energy.
 
-The analytic grid uses unsmoothed radial terms. For imported AutoGrid maps,
-use `score-complex --ad4-maps PREFIX` on CPU or the validated CUDA Rust library
-constructor. An unavailable CUDA device or driver makes an explicit CUDA
+Stdout lists `grid_source = native-analytic`, `precision = fp32` and
+`grid_geometry_precision = fp64` along with the CUDA ordinal, PTX digest,
+one energy-only evaluation and zero joint or optimizer evaluations. The
+unsmoothed radial maps use the CPU analytic-grid convention with typed
+affinity, signed-charge electrostatics and absolute-charge desolvation.
+The reported score is intermolecular energy plus the torsional penalty.
+Intramolecular energy and the box penalty are listed separately.
+
+For imported AutoGrid maps, use `score-complex --ad4-maps PREFIX` on CPU
+or the validated CUDA Rust library constructor. An unavailable CUDA device or driver makes an explicit CUDA
 request fail. [AD4 implementation scope](workstreams/22-native-ad4-cuda.md#implementation-status)
 
 #### Direct AD4 minimization

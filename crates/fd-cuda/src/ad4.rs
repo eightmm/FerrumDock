@@ -122,6 +122,7 @@ pub struct Grid {
     source: GridSource,
     types: Vec<fd_scoring::ad4::Ad4AtomType>,
     cfg: abi::GridParams,
+    spacing: f64,
     origin: Vec3,
     max: Vec3,
     profile: Ad4Profile,
@@ -224,6 +225,7 @@ pub fn build_analytic_grid(
             source: GridSource::NativeAnalytic,
             types: types.to_vec(),
             cfg,
+            spacing,
             origin,
             max,
             profile: *profile,
@@ -273,6 +275,7 @@ pub fn import_autogrid(
     let (origin, max) = maps.bounds();
     Ok(Grid {
         source: GridSource::ImportedAutoGrid { channel_digests },
+        spacing: md.spacing,
         cfg: abi::GridParams {
             nodes: nodes.map(|n| n as u32),
             types: types.len() as u32,
@@ -502,11 +505,57 @@ pub struct GridPoseEvaluation {
     pub atom_gradients: Option<Vec<Vec3>>,
 }
 
+/// Check the Cartesian closed bounds before normalizing: division may round an
+/// interior coordinate to an endpoint, or a true upper face past the last node.
+fn fixed_lattice_position(grid: &Grid, position: Vec3) -> Result<[f64; 3], CudaError> {
+    let mut local = [0.; 3];
+    for (axis, (p, low, high)) in [
+        (position.x, grid.origin.x, grid.max.x),
+        (position.y, grid.origin.y, grid.max.y),
+        (position.z, grid.origin.z, grid.max.z),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if !p.is_finite() || p < low || p > high {
+            return Err(CudaError::InvalidInput("AD4 pose outside lattice"));
+        }
+        let last = f64::from(grid.cfg.nodes[axis] - 1);
+        local[axis] = if p == high {
+            last
+        } else {
+            ((p - low) / grid.spacing).clamp(0., last)
+        };
+    }
+    Ok(local)
+}
+
 /// Score a fixed pose on device, optionally requesting Cartesian derivatives.
 pub fn evaluate_grid_pose(
     session: &CudaSession,
     r: &GridOptRequest<'_>,
     joint: bool,
+) -> Result<GridPoseEvaluation, CudaError> {
+    evaluate_grid_pose_impl(session, r, joint, false)
+}
+
+/// Score a fixed pose against native analytic maps using precise lattice coordinates.
+pub fn evaluate_native_grid_pose(
+    session: &CudaSession,
+    r: &GridOptRequest<'_>,
+    joint: bool,
+) -> Result<GridPoseEvaluation, CudaError> {
+    if r.grid.source != GridSource::NativeAnalytic {
+        return Err(CudaError::InvalidInput("native analytic AD4 grid required"));
+    }
+    evaluate_grid_pose_impl(session, r, joint, true)
+}
+
+fn evaluate_grid_pose_impl(
+    session: &CudaSession,
+    r: &GridOptRequest<'_>,
+    joint: bool,
+    precise_lookup: bool,
 ) -> Result<GridPoseEvaluation, CudaError> {
     let packed = pack_grid_opt(r)?;
     let mut coords = vec![Vec3::ZERO; r.ligand.len()];
@@ -518,6 +567,16 @@ pub fn evaluate_grid_pose(
         .apply_pose(&local_pose, &mut coords)
         .map_err(|_| CudaError::InvalidInput("invalid AD4 pose geometry"))?;
     let origin = r.kinematics.reference_coords()[0];
+    let lookup = if precise_lookup {
+        Some(
+            coords
+                .iter()
+                .map(|&p| fixed_lattice_position(r.grid, p + r.pose.translation))
+                .collect::<Result<Vec<_>, _>>()?,
+        )
+    } else {
+        None
+    };
     let coords = coords
         .iter()
         .map(|&p| {
@@ -527,8 +586,14 @@ pub fn evaluate_grid_pose(
         .collect::<Result<Vec<_>, CudaError>>()?;
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     {
-        let (values, gradients) =
-            crate::driver::ad4_grid_pose(session, &r.grid.values, &packed, &coords, joint)?;
+        let (values, gradients) = crate::driver::ad4_grid_pose(
+            session,
+            &r.grid.values,
+            &packed,
+            &coords,
+            lookup.as_deref(),
+            joint,
+        )?;
         if !values.iter().all(|v| v.is_finite())
             || gradients
                 .iter()
@@ -554,7 +619,7 @@ pub fn evaluate_grid_pose(
     }
     #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
     {
-        let _ = (session, packed, coords, joint);
+        let _ = (session, packed, coords, lookup, joint);
         Err(CudaError::DriverLibraryUnavailable)
     }
 }
@@ -578,6 +643,18 @@ mod tests {
             Ad4GridMap::parse_ascii(&input).unwrap()
         };
         Ad4MapSet::new(vec![(Ad4AtomType::C, map(sample))], map(2.), map(3.)).unwrap()
+    }
+
+    #[test]
+    fn fixed_lattice_coordinates_preserve_sub_fp32_offsets_and_closed_bounds() {
+        let grid = import_autogrid(&maps(1.), &Ad4Profile::default()).unwrap();
+        let x = 0.25 + 1e-9;
+        let within = fixed_lattice_position(&grid, Vec3::new(x, -1., 1.)).unwrap();
+        assert_eq!(within, [1. + x, 0., 2.]);
+        assert_ne!(within[0], f64::from(within[0] as f32));
+        for outside in [(-1.0_f64).next_down(), 1.0_f64.next_up(), f64::NAN] {
+            assert!(fixed_lattice_position(&grid, Vec3::new(outside, 0., 0.)).is_err());
+        }
     }
 
     #[test]

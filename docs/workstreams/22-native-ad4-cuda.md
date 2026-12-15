@@ -18,8 +18,15 @@ and native analytic-grid scoring, plus native analytic-grid minimization.
 
 `score-complex --mode grid --backend cuda --scoring ad4` reuses the typed
 analytic grid and the CUDA value-only evaluator for the prepared pose.
-The FP32 grid uses the CPU analytic-grid convention and unsmoothed radial
-maps. The reported score is intermolecular energy plus the torsional penalty.
+Native grid construction uses FP64 receptor coordinates, lattice geometry
+and pair distances, with FP32 radial terms and map storage. For a fixed pose
+on a native grid, the lookup uses FP64 relative lattice coordinates and
+cell arithmetic, then the shared FP32 trilinear interpolation and compensated
+FP32 intermolecular summation. The optimizer's iterative lookup and imported
+CUDA map evaluation use the existing FP32 lookup path.
+
+The maps use the CPU analytic-grid convention and unsmoothed radial terms.
+The reported score is intermolecular energy plus the torsional penalty.
 Intramolecular energy and the box penalty are reported separately. Imported
 AutoGrid maps remain available through the CPU CLI and the validated CUDA
 library constructor.
