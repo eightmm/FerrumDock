@@ -531,7 +531,9 @@ fn write_synced(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
 struct ShardWriter<'a> {
     dir: &'a Path,
     opts: BuildOptions,
-    entries: Vec<u8>,
+    /// Pending shard exactly as serialized: a [`SHARD_HEADER`] slot filled in
+    /// at flush, then the framed entries. Reused across shards.
+    buf: Vec<u8>,
     rows: u32,
     shards: Vec<ShardInfo>,
 }
@@ -541,13 +543,16 @@ impl ShardWriter<'_> {
         let framed = ENTRY_FRAME + body.len();
         if self.rows > 0
             && (self.rows as usize >= self.opts.rows_per_shard
-                || SHARD_HEADER + self.entries.len() + framed > self.opts.shard_bytes)
+                || self.buf.len() + framed > self.opts.shard_bytes)
         {
             self.flush()?;
         }
-        self.entries
-            .extend_from_slice(&u32::try_from(body.len()).map_err(exec)?.to_le_bytes());
-        self.entries.extend_from_slice(body);
+        let len = u32::try_from(body.len()).map_err(exec)?;
+        if self.rows == 0 {
+            self.buf.resize(SHARD_HEADER, 0);
+        }
+        self.buf.extend_from_slice(&len.to_le_bytes());
+        self.buf.extend_from_slice(body);
         self.rows += 1;
         Ok(())
     }
@@ -562,19 +567,16 @@ impl ShardWriter<'_> {
                 "too many shards; raise --rows-per-shard or --shard-bytes",
             ));
         }
-        let mut header = Vec::with_capacity(SHARD_HEADER);
-        header.extend_from_slice(SHARD_MAGIC);
-        header.extend_from_slice(&(index as u32).to_le_bytes());
-        header.extend_from_slice(&self.rows.to_le_bytes());
-        let mut whole = header;
-        whole.extend_from_slice(&self.entries);
-        write_synced(&self.dir.join(shard_name(index)), &[&whole]).map_err(exec)?;
+        self.buf[..8].copy_from_slice(SHARD_MAGIC);
+        self.buf[8..12].copy_from_slice(&(index as u32).to_le_bytes());
+        self.buf[12..SHARD_HEADER].copy_from_slice(&self.rows.to_le_bytes());
+        write_synced(&self.dir.join(shard_name(index)), &[&self.buf]).map_err(exec)?;
         self.shards.push(ShardInfo {
             rows: u64::from(self.rows),
-            bytes: whole.len() as u64,
-            sha256: sha256_hex(&whole),
+            bytes: self.buf.len() as u64,
+            sha256: sha256_hex(&self.buf),
         });
-        self.entries.clear();
+        self.buf.clear();
         self.rows = 0;
         Ok(())
     }
@@ -1345,7 +1347,7 @@ fn build(src: &Path, out: &Path, opts: BuildOptions) -> Result<Built, CliError> 
         writer: ShardWriter {
             dir: &stage.path,
             opts,
-            entries: Vec::new(),
+            buf: Vec::new(),
             rows: 0,
             shards: Vec::new(),
         },
@@ -2056,6 +2058,71 @@ mod tests {
             .file_name()
             .to_string_lossy()
             .starts_with(".fd-stage-")));
+    }
+
+    #[test]
+    fn shard_writer_bytes_are_exact_at_the_cap_and_across_unequal_flushes() {
+        let tmp = Scratch::new("fd-pl");
+        let cap = MIN_SHARD_BYTES as usize;
+        // Two equal entries fill shard 0 exactly; one byte more would not fit.
+        let half = (cap - SHARD_HEADER) / 2 - ENTRY_FRAME;
+        let shards: [&[Vec<u8>]; 4] = [
+            &[vec![1; half], vec![2; half]],
+            &[vec![3; half], vec![4; 7]],
+            &[vec![5; half + 1]],
+            &[vec![6; half], vec![7; 100]],
+        ];
+        let mut writer = ShardWriter {
+            dir: &tmp.0,
+            opts: BuildOptions {
+                seed: 0,
+                rows_per_shard: 8,
+                shard_bytes: cap,
+                max_shards: MAX_SHARDS,
+                workers: 1,
+            },
+            buf: Vec::new(),
+            rows: 0,
+            shards: Vec::new(),
+        };
+        // The first shard is the largest, so its allocation must serve the rest.
+        let mut first = None;
+        for body in shards.iter().copied().flatten() {
+            writer.push(body).unwrap();
+            if !writer.shards.is_empty() {
+                let now = (writer.buf.as_ptr(), writer.buf.capacity());
+                assert_eq!(*first.get_or_insert(now), now);
+            }
+        }
+        writer.flush().unwrap();
+        assert_eq!(first, Some((writer.buf.as_ptr(), writer.buf.capacity())));
+        assert_eq!(writer.shards.len(), shards.len());
+        for (index, (bodies, info)) in shards.iter().zip(&writer.shards).enumerate() {
+            let mut want = SHARD_MAGIC.to_vec();
+            want.extend_from_slice(&(index as u32).to_le_bytes());
+            want.extend_from_slice(&(bodies.len() as u32).to_le_bytes());
+            for body in *bodies {
+                want.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                want.extend_from_slice(body);
+            }
+            let got = fs::read(tmp.0.join(shard_name(index))).unwrap();
+            assert_eq!(got, want, "shard {index}");
+            let expected = ShardInfo {
+                rows: bodies.len() as u64,
+                bytes: want.len() as u64,
+                sha256: sha256_hex(&want),
+            };
+            assert_eq!(*info, expected, "shard {index}");
+        }
+        assert_eq!(writer.shards[0].bytes, cap as u64);
+
+        // The shard ceiling is checked before any file is created.
+        writer.opts.max_shards = shards.len();
+        writer.push(&[8]).unwrap();
+        let err = writer.flush().unwrap_err();
+        assert!(err.message.contains("too many shards"), "{err:?}");
+        assert_eq!(writer.shards.len(), shards.len());
+        assert!(!tmp.0.join(shard_name(shards.len())).exists());
     }
 
     #[test]
