@@ -982,8 +982,14 @@ impl Library {
             ));
         }
         let shard = self.first_row.partition_point(|f| *f < ordinal) - 1;
-        let mut rows = self.read_shard(shard)?;
-        Ok(rows.swap_remove((ordinal - self.first_row[shard] - 1) as usize))
+        // Only the selected row is kept; a late error still withholds it.
+        let mut picked = None;
+        self.scan_shard(shard, |row| {
+            if row.ordinal == ordinal {
+                picked = Some(row);
+            }
+        })?;
+        picked.ok_or_else(|| format!("row {ordinal} is missing from {}", shard_name(shard)))
     }
 
     /// Ordered row walk over the whole library, one shard resident at a time.
@@ -2017,6 +2023,12 @@ mod tests {
                     assert!(scan.is_err() && lib.read_shard(1).is_err(), "{name}");
                 }
                 _ => assert_eq!(scanned, [3, 4], "{name}"),
+            }
+
+            // The selected row is withheld whenever its shard fails late.
+            match name {
+                "contiguity" => assert_eq!(lib.row(3).unwrap().ordinal, 3),
+                _ => assert!(lib.row(3).unwrap_err().starts_with(want), "{name}"),
             }
 
             if name == "contiguity" {

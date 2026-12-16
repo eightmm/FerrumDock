@@ -8,6 +8,7 @@ on:
       - 'tools/stage_linux.py'
       - 'benchmarks/ops_qualification.py'
       - 'tools/release/notices.py'
+      - 'tools/release/package.py'
       - 'tools/tests/**'
       - '.github/workflows/preparation-policy.yml'
   pull_request:
@@ -16,6 +17,7 @@ on:
       - 'tools/stage_linux.py'
       - 'benchmarks/ops_qualification.py'
       - 'tools/release/notices.py'
+      - 'tools/release/package.py'
       - 'tools/tests/**'
       - '.github/workflows/preparation-policy.yml'
 permissions:

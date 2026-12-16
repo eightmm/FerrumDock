@@ -9,9 +9,22 @@ on:
       - 'benchmarks/search_policy_comparison.py'
       - 'benchmarks/ops_qualification.py'
       - 'benchmarks/manifest_preflight.py'
+      - 'benchmarks/pose_diversity.py'
+      - 'benchmarks/steric_lineage.py'
+      - 'benchmarks/steric_selection.py'
+      - 'benchmarks/steric_colony.py'
+      - 'benchmarks/pareto_protocol.py'
+      - 'benchmarks/run_external_panel.py'
       - 'benchmarks/posebusters_v2/prepare_posebusters_v2.py'
       - 'tools/prepare_input.py'
+      - 'benchmarks/results/steric_cuda_controls_2026-12-16/**'
       - 'benchmarks/results/search_policy_cpu_2026-12-03/**'
+      - 'benchmarks/panel_v2/manifest.json'
+      - 'benchmarks/results/steric_cooperative_cpu_2026-12-15/*.tsv'
+      - 'benchmarks/results/steric_lineage_cpu_2026-12-16/**'
+      - 'benchmarks/results/steric_selection_cpu_2026-12-16/**'
+      - 'benchmarks/results/steric_colony_cpu_2026-12-16/**'
+      - 'benchmarks/results/steric_replay_cuda_2026-12-16/**'
       - 'benchmarks/tests/**'
       - '.github/workflows/benchmark-policy.yml'
   pull_request:
@@ -21,9 +34,22 @@ on:
       - 'benchmarks/search_policy_comparison.py'
       - 'benchmarks/ops_qualification.py'
       - 'benchmarks/manifest_preflight.py'
+      - 'benchmarks/pose_diversity.py'
+      - 'benchmarks/steric_lineage.py'
+      - 'benchmarks/steric_selection.py'
+      - 'benchmarks/steric_colony.py'
+      - 'benchmarks/pareto_protocol.py'
+      - 'benchmarks/run_external_panel.py'
       - 'benchmarks/posebusters_v2/prepare_posebusters_v2.py'
       - 'tools/prepare_input.py'
+      - 'benchmarks/results/steric_cuda_controls_2026-12-16/**'
       - 'benchmarks/results/search_policy_cpu_2026-12-03/**'
+      - 'benchmarks/panel_v2/manifest.json'
+      - 'benchmarks/results/steric_cooperative_cpu_2026-12-15/*.tsv'
+      - 'benchmarks/results/steric_lineage_cpu_2026-12-16/**'
+      - 'benchmarks/results/steric_selection_cpu_2026-12-16/**'
+      - 'benchmarks/results/steric_colony_cpu_2026-12-16/**'
+      - 'benchmarks/results/steric_replay_cuda_2026-12-16/**'
       - 'benchmarks/tests/**'
       - '.github/workflows/benchmark-policy.yml'
 permissions:
@@ -36,10 +62,13 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Dependency-free policy and metric tests
         run: |
-          python3 -m py_compile benchmarks/compare_engines.py benchmarks/search_policy_comparison.py
+          python3 -m py_compile benchmarks/compare_engines.py benchmarks/search_policy_comparison.py benchmarks/steric_lineage.py benchmarks/steric_selection.py
           python3 -m unittest discover -s benchmarks/tests -v
           python3 benchmarks/search_policy_comparison.py --self-test
       - name: Validate committed search-policy evidence
         run: |
           python3 benchmarks/search_policy_comparison.py benchmarks/results/search_policy_cpu_2026-12-03/equal_evaluations.jsonl.xz > /dev/null
           python3 benchmarks/search_policy_comparison.py benchmarks/results/search_policy_cpu_2026-12-03/equal_search_time.jsonl.xz > /dev/null
+          python3 benchmarks/results/steric_lineage_cpu_2026-12-16/replay.py check
+          python3 benchmarks/results/steric_selection_cpu_2026-12-16/replay.py check
+          python3 benchmarks/results/steric_colony_cpu_2026-12-16/analyze.py check

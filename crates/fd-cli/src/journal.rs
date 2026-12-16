@@ -1255,21 +1255,42 @@ impl Journal {
     }
 }
 
-fn json(value: &Json) -> String {
-    match value {
-        Json::Obj(fields) => {
-            let pairs = fields
-                .iter()
-                .map(|(key, value)| format!("{}:{}", json_escape(key), json(value)))
-                .collect::<Vec<_>>();
-            format!("{{{}}}", pairs.join(","))
+fn write_object(out: &mut String, fields: &[(String, Json)]) {
+    out.push('{');
+    for (index, (key, value)) in fields.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
         }
-        Json::Arr(items) => format!("[{}]", items.iter().map(json).collect::<Vec<_>>().join(",")),
-        Json::Str(value) => json_escape(value),
-        Json::Uint(n) => n.to_string(),
-        Json::Num(n) => n.to_string(),
-        Json::Null => "null".into(),
-        Json::Bool(value) => value.to_string(),
+        out.push_str(&json_escape(key));
+        out.push(':');
+        write_json(out, value);
+    }
+    out.push('}');
+}
+
+fn write_json(out: &mut String, value: &Json) {
+    use std::fmt::Write as _;
+    match value {
+        Json::Obj(fields) => write_object(out, fields),
+        Json::Arr(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_json(out, item);
+            }
+            out.push(']');
+        }
+        Json::Str(value) => out.push_str(&json_escape(value)),
+        Json::Uint(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Json::Num(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Json::Null => out.push_str("null"),
+        Json::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
     }
 }
 
@@ -1369,6 +1390,7 @@ pub(super) fn merge(roots: &[PathBuf], destination: &Path) -> Result<usize> {
             plan.digest, plan.total, plan.count
         ).map_err(|e| fs_error(&staged, e))?;
         let mut failed = 0;
+        let mut record = String::new();
         for row in rows {
             let source = &sources[row.payload];
             let entry = &source.state.entries[&row.manifest_index];
@@ -1380,11 +1402,13 @@ pub(super) fn merge(roots: &[PathBuf], destination: &Path) -> Result<usize> {
                 .map(|work| work.map_or_else(|| "null".to_owned(), Work::encode))
                 .collect::<Vec<_>>()
                 .join(",");
+            record.clear();
+            write_object(&mut record, &terminal.record.0);
             writeln!(
                 file, "{{\"ordinal\":{},\"task_id\":{},\"attempt\":{},\"origin_run_id\":{},\"origin_shard_index\":{},\"origin_journal_head_sha256\":\"{}\",\"attempt_work\":[{work}],\"record\":{},\"artifacts\":[{}]}}",
                 terminal.ordinal, json_escape(&terminal.id), terminal.attempt,
                 json_escape(&source.state.run_id), source.state.plan.index, source.head,
-                json(&Json::Obj(terminal.record.0.clone())), Artifact::encode_list(&terminal.artifacts)
+                record, Artifact::encode_list(&terminal.artifacts)
             ).map_err(|e| fs_error(&staged, e))?;
         }
         file.sync_all().map_err(|e| fs_error(&staged, e))?;
@@ -1418,11 +1442,15 @@ mod tests {
     }
 
     fn fixture(root: &Path) -> Result<()> {
-        let mut journal = Journal::open(root, &plan(), &TASKS)?;
+        fixture_with(root, &plan(), &TASKS)
+    }
+
+    fn fixture_with(root: &Path, plan: &Plan, tasks: &[(usize, &str)]) -> Result<()> {
+        let mut journal = Journal::open(root, plan, tasks)?;
         if journal.recover_batch()?.is_some() {
             return Ok(());
         }
-        for (ordinal, id) in TASKS {
+        for &(ordinal, id) in tasks {
             if journal.terminal(ordinal).is_some() {
                 continue;
             }
@@ -1459,6 +1487,18 @@ mod tests {
         }
         let binding = journal.batch_binding();
         journal.finish("a\nb\n", &binding, 0)
+    }
+
+    #[test]
+    fn record_serializer_preserves_order_types_and_escapes() {
+        let raw = "{\"b\":[1,[true,false,null],{\"k\":\"q\\\"\\\\\\n\\t\\u0001é\"}],\"a\":18446744073709551615,\"f\":1.5,\"g\":-0.25,\"n\":null,\"t\":true}";
+        let object = Object::parse(raw).unwrap();
+        let mut out = String::new();
+        write_object(&mut out, &object.0);
+        assert_eq!(
+            out,
+            "{\"b\":[1,[true,false,null],{\"k\":\"q\\\"\\\\\\n\\t\\u0001é\"}],\"a\":18446744073709551615,\"f\":1.5,\"g\":-0.25,\"n\":null,\"t\":true}"
+        );
     }
 
     #[test]
@@ -1630,6 +1670,27 @@ mod tests {
             .unwrap()
             .contains("digest mismatch"));
         assert_eq!(saved, fs::read(root.join(JOURNAL)).unwrap());
+        let archives = || -> BTreeMap<PathBuf, Vec<u8>> {
+            fs::read_dir(root.join(PRIVATE))
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("torn-tail-")
+                })
+                .map(|entry| (entry.path(), fs::read(entry.path()).unwrap()))
+                .collect()
+        };
+        let merged = scratch.0.join("merged");
+        assert!(merge(std::slice::from_ref(&root), &merged)
+            .err()
+            .unwrap()
+            .contains("unexpected incomplete journal tail"));
+        assert_eq!(saved, fs::read(root.join(JOURNAL)).unwrap());
+        assert!(archives().is_empty());
+        assert!(!merged.exists());
         fixture(&root).unwrap();
         let finalized = fs::read(root.join(JOURNAL)).unwrap();
         assert!(!finalized.windows(2).any(|window| window == [0xe2, 0x82]));
@@ -1643,12 +1704,112 @@ mod tests {
             .err()
             .unwrap()
             .contains("journal"));
+        let torn = [finalized.as_slice(), b"{\"extra\":1}"].concat();
+        fs::write(root.join(JOURNAL), &torn).unwrap();
+        let archived = archives();
+        assert!(archived.values().eq([&[b'{', b'"', 0xe2, 0x82]]));
+        assert!(Journal::open(&root, &plan(), &TASKS)
+            .err()
+            .unwrap()
+            .contains("unexpected incomplete journal tail"));
+        assert_eq!(torn, fs::read(root.join(JOURNAL)).unwrap());
+        assert_eq!(archived, archives());
         fs::write(root.join(JOURNAL), &finalized).unwrap();
         fs::write(root.join("tasks/a/scores.tsv"), b"corrupt").unwrap();
         assert!(Journal::open(&root, &plan(), &TASKS)
             .err()
             .unwrap()
             .contains("SHA-256 mismatch"));
+    }
+
+    fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        let mut pending = vec![root.to_owned()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    files.insert(path.clone(), fs::read(path).unwrap());
+                }
+            }
+        }
+        files
+    }
+
+    #[test]
+    fn journal_isolates_build_and_kernel_drift_in_resume_and_merge() {
+        let _guard = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = Scratch::new("fd-task-journal");
+        let (k1, k2) = (Some(sha256(b"ptx one")), Some(sha256(b"ptx two")));
+        let base = Plan {
+            kernel: k1,
+            ..plan()
+        };
+        let drifts = [
+            Plan {
+                build: sha256(b"other executable"),
+                ..base.clone()
+            },
+            Plan {
+                kernel: k2,
+                ..base.clone()
+            },
+            Plan {
+                kernel: None,
+                ..base.clone()
+            },
+        ];
+
+        // Resume: a valid header with the same request digest but a different
+        // build or kernel is rejected before the torn tail is archived or cut.
+        let root = scratch.0.join("resume");
+        let mut journal = Journal::open(&root, &base, &TASKS).unwrap();
+        journal.intent(0, "a", 1).unwrap();
+        drop(journal);
+        OpenOptions::new()
+            .append(true)
+            .open(root.join(JOURNAL))
+            .unwrap()
+            .write_all(b"{\"")
+            .unwrap();
+        let saved = snapshot(&root);
+        for drift in &drifts {
+            assert_eq!(drift.digest, base.digest);
+            let error = Journal::open(&root, drift, &TASKS).err().unwrap();
+            assert!(error.contains("digest mismatch"), "{error}");
+            assert_eq!(saved, snapshot(&root));
+        }
+        drop(Journal::open(&root, &base, &TASKS).unwrap());
+        assert_eq!(snapshot(&root).len(), saved.len() + 1);
+
+        // Merge: complementary finalized shards combine; drift in either
+        // identity of one shard leaves both inputs and the destination intact.
+        let shard = |index, plan: &Plan| Plan {
+            index,
+            count: 2,
+            ..plan.clone()
+        };
+        let first = scratch.0.join("shard0");
+        fixture_with(&first, &shard(0, &base), &TASKS[..1]).unwrap();
+        let joined = scratch.0.join("joined");
+        let second = scratch.0.join("shard1");
+        fixture_with(&second, &shard(1, &base), &TASKS[1..]).unwrap();
+        assert_eq!(merge(&[first.clone(), second.clone()], &joined).unwrap(), 0);
+        for (n, drift) in drifts.iter().enumerate() {
+            let drifted = scratch.0.join(format!("drift{n}"));
+            fixture_with(&drifted, &shard(1, drift), &TASKS[1..]).unwrap();
+            let (before_first, before_drifted) = (snapshot(&first), snapshot(&drifted));
+            let merged = scratch.0.join(format!("rejected{n}"));
+            let error = merge(&[first.clone(), drifted.clone()], &merged)
+                .err()
+                .unwrap();
+            assert!(error.contains("build or kernel"), "{n}: {error}");
+            assert!(!merged.exists(), "{n}");
+            assert_eq!(before_first, snapshot(&first), "{n}");
+            assert_eq!(before_drifted, snapshot(&drifted), "{n}");
+        }
     }
 
     #[test]

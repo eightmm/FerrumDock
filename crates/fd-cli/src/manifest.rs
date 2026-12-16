@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::Path;
 
 use fd_chem::{sha256_hex, PreparedMolecule};
@@ -17,6 +17,7 @@ use crate::writer::{bond_source_label, hydrogen_policy_label, PoseOutputRecord};
 mod build_receipt;
 
 pub const RUN_MANIFEST_SCHEMA: &str = "fd-dock-run-v1";
+pub(crate) const RESIDENT_MC_EXECUTION: &str = "resident-mc";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunStatus {
@@ -226,18 +227,36 @@ pub struct RefinementSelection {
     pub rmsd_cutoff_angstrom: f64,
 }
 
+/// Successful interval and checkpoint copies only. Grid builds, one-time
+/// molecular uploads and hard solves have separate timing boundaries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StericTransfers {
+    pub device_payload_bytes: u64,
+    pub interval_launches: usize,
+    pub interval_htod_bytes: u64,
+    pub interval_dtoh_bytes: u64,
+    pub observation_bytes: u64,
+    pub checkpoint_bytes: usize,
+    pub checkpoint_copies: u32,
+    pub checkpoint_upload_ns: u64,
+    pub hard_solve_batches: usize,
+    pub device_evaluations: u64,
+}
+
 /// Measured cooperative work. Only the resolved recipe and cap enter run identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StericSummary {
     pub diagnostics: fd_optim::StericBankDiagnostics,
     pub accounting: fd_optim::mc_search::SearchAccounting,
     pub repulsion_grid_bytes: usize,
+    pub transfers: Option<StericTransfers>,
 }
 
-/// Opt-in CPU search features recorded in the manifest. All-default values emit
+/// Opt-in search features recorded in the manifest. All-default values emit
 /// nothing and leave `config_sha256` unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchOptInSummary {
+    pub steric_control: bool,
     pub admit_final_current: bool,
     pub device_diversity: bool,
     pub restraint_count: usize,
@@ -246,8 +265,8 @@ pub struct SearchOptInSummary {
     pub init_sampler: String,
     /// `none` or `diagonal`.
     pub precondition: String,
-    /// Requested CPU MC counted search-evaluation cap. It excludes
-    /// direct refinement and is not a whole-run arm cap.
+    /// Requested search cap for CPU MC or explicit CUDA resident MC.
+    /// Any direct refinement work is accounted for separately.
     pub search_evaluation_budget: Option<usize>,
     pub cooperative: Option<Box<StericSummary>>,
 }
@@ -255,6 +274,7 @@ pub struct SearchOptInSummary {
 impl Default for SearchOptInSummary {
     fn default() -> Self {
         Self {
+            steric_control: false,
             admit_final_current: false,
             device_diversity: false,
             restraint_count: 0,
@@ -330,6 +350,7 @@ pub struct RunManifestInput {
 pub enum ManifestWriteError {
     NonFinite(&'static str),
     InvalidCooperativeReceipt,
+    InvalidStericControl,
     InvalidRefinementCount { poses: usize, refinements: usize },
     OutputExists(String),
     LaunchInterface(&'static str),
@@ -341,6 +362,7 @@ impl std::fmt::Display for ManifestWriteError {
         match self {
             Self::NonFinite(field) => write!(f, "cannot serialize non-finite {field} to JSON/TSV"),
             Self::InvalidCooperativeReceipt => write!(f, "inconsistent steric cooperative effort receipt"),
+            Self::InvalidStericControl => write!(f, "inconsistent CUDA steric control or grid projection"),
             Self::InvalidRefinementCount { poses, refinements } => write!(
                 f,
                 "pose refinement count {refinements} does not match pose count {poses}"
@@ -400,7 +422,11 @@ pub(crate) fn json_escape(s: &str) -> String {
     out
 }
 
-pub(crate) fn write_cpu_thread_budget(out: &mut String, indent: &str, budget: CpuThreadBudget) {
+pub(crate) fn write_cpu_thread_budget(
+    out: &mut (impl std::fmt::Write + ?Sized),
+    indent: &str,
+    budget: CpuThreadBudget,
+) {
     let _ = writeln!(out, "{indent}\"cpu_threads\": {},", budget.threads);
     let _ = writeln!(
         out,
@@ -661,6 +687,65 @@ fn write_cooperative_summary(
         out,
         "    \"slot_lambdas_repeating\": {REPLICA_LAMBDAS_V2:?},"
     );
+    if let Some(t) = &summary.transfers {
+        let intended = work
+            .initialization
+            .joint_evaluations
+            .checked_add(work.mutation.joint_evaluations)
+            .ok_or_else(invalid)?;
+        if u64::try_from(intended).ok() != Some(t.device_evaluations)
+            || t.interval_launches == 0
+            || t.observation_bytes > t.interval_dtoh_bytes
+            || t.device_payload_bytes == 0
+            || (t.checkpoint_bytes == 0) != (t.checkpoint_copies == 0)
+        {
+            return Err(invalid());
+        }
+        let _ = writeln!(out, "    \"resident_epochs\": {{");
+        let _ = writeln!(
+            out,
+            "      \"device_payload_bytes\": {},",
+            t.device_payload_bytes
+        );
+        let _ = writeln!(out, "      \"interval_launches\": {},", t.interval_launches);
+        let _ = writeln!(
+            out,
+            "      \"interval_htod_bytes\": {},",
+            t.interval_htod_bytes
+        );
+        let _ = writeln!(
+            out,
+            "      \"interval_dtoh_bytes\": {},",
+            t.interval_dtoh_bytes
+        );
+        let _ = writeln!(
+            out,
+            "      \"observation_bytes_included\": {},",
+            t.observation_bytes
+        );
+        let _ = writeln!(
+            out,
+            "      \"checkpoint_htod_bytes\": {},",
+            t.checkpoint_bytes
+        );
+        let _ = writeln!(out, "      \"checkpoint_copies\": {},", t.checkpoint_copies);
+        let _ = writeln!(
+            out,
+            "      \"checkpoint_upload_ns\": {},",
+            t.checkpoint_upload_ns
+        );
+        let _ = writeln!(
+            out,
+            "      \"hard_solve_batches\": {},",
+            t.hard_solve_batches
+        );
+        let _ = writeln!(
+            out,
+            "      \"exploration_device_evaluations\": {}",
+            t.device_evaluations
+        );
+        let _ = writeln!(out, "    }},");
+    }
     let (fresh, bank) = RECIPIENT_SLOTS.split_at(FRESH_PREFIX);
     let _ = writeln!(
         out,
@@ -887,6 +972,28 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
             input.opt_ins.precondition
         );
     }
+    let cooperative = input.search_execution == fd_optim::STERIC_COOPERATIVE_V1;
+    let projects_to_box = input.backend == "cuda" && (cooperative || input.opt_ins.steric_control);
+    if projects_to_box && input.opt_ins.search_evaluation_budget.is_none() {
+        return Err(ManifestWriteError::InvalidStericControl);
+    }
+    let control = if input.opt_ins.steric_control {
+        if !projects_to_box || (!cooperative && input.search_execution != RESIDENT_MC_EXECUTION) {
+            return Err(ManifestWriteError::InvalidStericControl);
+        }
+        let name = if cooperative {
+            "serial-promotion"
+        } else {
+            "projected-mc"
+        };
+        let _ = write!(config_canonical, "|steric_control={name}");
+        Some(name)
+    } else {
+        None
+    };
+    if projects_to_box {
+        config_canonical.push_str("|grid_projection=search-box-v1");
+    }
     if let Some(budget) = input.opt_ins.search_evaluation_budget {
         let _ = write!(config_canonical, "|search_eval_budget={budget}");
     }
@@ -990,6 +1097,12 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         "    \"rotational_weight\": {:.6},",
         VINA_ROTATIONAL_WEIGHT
     );
+    if let Some(name) = control {
+        let _ = writeln!(out, "    \"steric_control\": \"{name}\",");
+    }
+    if projects_to_box {
+        let _ = writeln!(out, "    \"grid_projection\": \"search-box-v1\",");
+    }
     let _ = writeln!(out, "    \"grid_spacing_angstrom\": {:.6},", spacing);
     let _ = write!(
         out,
@@ -1587,6 +1700,75 @@ pub fn write_atomic_artifact(
     })
 }
 
+/// `fmt::Write` sink over a buffered writer that remembers the first I/O error,
+/// so formatters that ignore `fmt::Result` still cannot lose a failed write.
+struct CheckedSink<W: io::Write> {
+    writer: io::BufWriter<W>,
+    error: Option<io::Error>,
+}
+
+impl<W: io::Write> std::fmt::Write for CheckedSink<W> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        if self.error.is_some() {
+            return Err(std::fmt::Error);
+        }
+        self.writer.write_all(text.as_bytes()).map_err(|error| {
+            self.error = Some(error);
+            std::fmt::Error
+        })
+    }
+}
+
+/// Stream `emit` into a never-before-existing temporary file in `out_dir`, then
+/// rename it over `name`. Only a fully written and flushed file is renamed; the
+/// temporary file this call created is removed on every error.
+pub(crate) fn stream_atomic_artifact<W: io::Write>(
+    out_dir: &Path,
+    name: &str,
+    wrap: impl FnOnce(fs::File) -> W,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    emit: impl FnOnce(&mut dyn std::fmt::Write) -> std::fmt::Result,
+) -> Result<(), ManifestWriteError> {
+    fs::create_dir_all(out_dir)?;
+    let (tmp_path, file) = (0..64)
+        .find_map(|attempt| {
+            let path = out_dir.join(format!(".tmp.{name}.{}.{attempt}", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => Some(Ok((path, file))),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
+                Err(error) => Some(Err(error)),
+            }
+        })
+        .unwrap_or_else(|| {
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "no unused temporary artifact name",
+            ))
+        })?;
+    let written = (|| {
+        let mut sink = CheckedSink {
+            writer: io::BufWriter::new(wrap(file)),
+            error: None,
+        };
+        let formatted = emit(&mut sink);
+        if let Some(error) = sink.error.take() {
+            return Err(error);
+        }
+        formatted.map_err(|_| io::Error::other("artifact formatter failed"))?;
+        sink.writer.flush()
+    })()
+    .and_then(|()| rename(&tmp_path, &out_dir.join(name)));
+    if let Err(error) = written {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1715,6 +1897,7 @@ mod tests {
                 ..Default::default()
             },
             repulsion_grid_bytes: 1024,
+            transfers: None,
         };
         let mut text = String::new();
         let effort = EffortSummary {
@@ -1806,6 +1989,98 @@ mod tests {
         assert!(check_output_dir_writable(dir, &["manifest.json"], true).is_ok());
         fs::remove_file(path).unwrap();
         assert!(fs::read_dir(dir).unwrap().next().is_none());
+    }
+
+    /// Accepts at most `chunk` bytes per call and fails once `budget` bytes were
+    /// accepted (`write`) or on `flush`.
+    struct Faulty {
+        file: fs::File,
+        chunk: usize,
+        budget: usize,
+        fail_flush: bool,
+    }
+
+    impl io::Write for Faulty {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.budget == 0 {
+                return Err(io::Error::other("injected write failure"));
+            }
+            let take = buf.len().min(self.chunk).min(self.budget);
+            self.budget -= take;
+            self.file.write(&buf[..take])
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_flush {
+                return Err(io::Error::other("injected flush failure"));
+            }
+            self.file.flush()
+        }
+    }
+
+    fn stream_text(
+        dir: &Path,
+        budget: usize,
+        fail_flush: bool,
+        rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> Result<(), ManifestWriteError> {
+        stream_atomic_artifact(
+            dir,
+            "a.tsv",
+            |file| Faulty {
+                file,
+                chunk: 3,
+                budget,
+                fail_flush,
+            },
+            rename,
+            |out| {
+                for row in 0..4000 {
+                    writeln!(out, "row\t{row}\t{:.3}", f64::from(row) / 7.0)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn streamed_artifact_survives_short_writes_and_fails_closed() {
+        let scratch = Scratch::new("fd-stream-artifact");
+        let dir = &scratch.0;
+        let target = dir.join("a.tsv");
+        let stale = dir.join(format!(".tmp.a.tsv.{}.0", std::process::id()));
+        fs::write(&stale, b"foreign").unwrap();
+        stream_text(dir, usize::MAX, false, |from, to| fs::rename(from, to)).unwrap();
+        let mut expected = String::new();
+        for row in 0..4000 {
+            let _ = writeln!(expected, "row\t{row}\t{:.3}", f64::from(row) / 7.0);
+        }
+        assert_eq!(fs::read(&target).unwrap(), expected.as_bytes());
+        assert_eq!(fs::read(&stale).unwrap(), b"foreign");
+
+        fs::write(&target, b"previous").unwrap();
+        for (budget, fail_flush, fail_rename) in [
+            (100, false, false),
+            (usize::MAX, true, false),
+            (usize::MAX, false, true),
+        ] {
+            let err = stream_text(dir, budget, fail_flush, |from, to| {
+                if fail_rename {
+                    Err(io::Error::other("injected rename failure"))
+                } else {
+                    fs::rename(from, to)
+                }
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("injected"), "{err}");
+            assert_eq!(fs::read(&target).unwrap(), b"previous");
+            let mut names: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            assert_eq!(names, [stale.file_name().unwrap(), "a.tsv".as_ref()]);
+        }
     }
 
     #[test]
@@ -1974,6 +2249,23 @@ mod tests {
                 .trim()
                 .to_owned()
         };
+        let mut projected = base.clone();
+        projected.opt_ins.steric_control = true;
+        assert!(matches!(
+            format_manifest_json(&projected),
+            Err(ManifestWriteError::InvalidStericControl)
+        ));
+        projected.opt_ins.search_evaluation_budget = Some(4096);
+        let control = format_manifest_json(&projected).unwrap();
+        assert!(control.contains(r#""steric_control": "projected-mc""#));
+        assert!(control.contains(r#""grid_projection": "search-box-v1""#));
+        projected.opt_ins.steric_control = false;
+        let unchanged = format_manifest_json(&projected).unwrap();
+        assert!(!unchanged.contains("grid_projection"));
+        assert_ne!(
+            extract(&unchanged, "\"config_sha256\""),
+            extract(&control, "\"config_sha256\"")
+        );
         assert_ne!(
             extract(&host_json, "\"config_sha256\""),
             extract(&res_json, "\"config_sha256\"")

@@ -257,7 +257,18 @@ def commands(engine, exe, paths, box, out, seed, cfg):
         if engine == COOPERATIVE_ENGINE:
             search = ["--policy-preset", COOPERATIVE]
         if getattr(cfg, "fd_steric_comparison_cap", None) is not None:
-            search += ["--cpu-threads", "1", "--search-evaluation-budget", str(cfg.fd_steric_comparison_cap)]
+            if cfg.fd_backend == "cuda":
+                if engine != COOPERATIVE_ENGINE:
+                    search += ["--resident-mc", "--benchmark-steric-control"]
+                elif getattr(cfg, "fd_serial_promotion", False):
+                    search.append("--benchmark-steric-control")
+                ordinal = getattr(cfg, "fd_device_ordinal", None)
+                if type(ordinal) is not int or not 0 <= ordinal < 2**31:
+                    raise ValueError("paired CUDA requires a valid device ordinal")
+                search += ["--device-ordinal", str(ordinal)]
+            else:
+                search += ["--cpu-threads", "1"]
+            search += ["--search-evaluation-budget", str(cfg.fd_steric_comparison_cap)]
         argv = [exe, "dock", "--receptor", str(paths["receptor_manifest"]),
                 "--ligand", str(paths["ligand_manifest"]), "--box-json", str(paths["box"]),
                 "--out-dir", str(out / "dock"), "--backend", cfg.fd_backend,
@@ -285,10 +296,71 @@ def commands(engine, exe, paths, box, out, seed, cfg):
     return argv, None
 
 
-def paired_work(run_dir, engine, seed, cfg, terminal_no_pose=False):
-    """Verify the executed arm and count spent work, including unsuccessful solves.
+def check_gpu_pair(data, cfg, cooperative):
+    cuda = data.get("cuda_execution")
+    objective = data["objective"]
+    ordinal = cuda.get("device_ordinal") if isinstance(cuda, dict) else None
+    cc = cuda.get("compute_capability") if isinstance(cuda, dict) else None
+    serial = getattr(cfg, "fd_serial_promotion", False)
+    control = ("serial-promotion" if serial else None) if cooperative else "projected-mc"
+    if (type(ordinal) is not int or ordinal != getattr(cfg, "fd_device_ordinal", None)
+            or not 0 <= ordinal < 2**31
+            or not isinstance(cuda.get("device_name"), str) or not cuda["device_name"].strip()
+            or type(cuda.get("driver_version")) is not int or cuda["driver_version"] <= 0
+            or not isinstance(cc, list) or len(cc) != 2
+            or any(type(v) is not int or v < 0 for v in cc) or cc[0] == 0
+            or type(cuda.get("batches_executed")) is not int or cuda["batches_executed"] < 1
+            or cuda.get("ptx_source") != "rust-bundled"
+            or not isinstance(cuda.get("ptx_sha256"), str)
+            or len(cuda["ptx_sha256"]) != 64
+            or not set(cuda["ptx_sha256"]) <= set("0123456789abcdef")
+            or ("steric_control" in objective) != (control is not None)
+            or objective.get("steric_control") != control
+            or objective.get("grid_projection") != "search-box-v1"
+            or objective.get("grid_spacing_angstrom") != 0.375):
+        raise ValueError("unexpected device, PTX or grid in paired CUDA search")
+    if cooperative:
+        receipt = data["steric_cooperative"]
+        epochs = receipt.get("resident_epochs")
+        fields = ("interval_launches", "interval_htod_bytes", "interval_dtoh_bytes",
+                  "observation_bytes_included", "checkpoint_htod_bytes", "checkpoint_copies",
+                  "hard_solve_batches", "exploration_device_evaluations", "device_payload_bytes")
+        attempts = ("fresh_restarts_attempted", "checkpoint_promotions_attempted",
+                    "terminal_promotions_attempted")
+        if (not isinstance(epochs, dict)
+                or any(type(epochs.get(k)) is not int or epochs[k] < 0 for k in fields)
+                or any(type(receipt.get(k)) is not int or receipt[k] < 0 for k in attempts)
+                or not epochs["interval_launches"] or not epochs["device_payload_bytes"]
+                or bool(epochs["checkpoint_htod_bytes"]) != bool(epochs["checkpoint_copies"])
+                or epochs["interval_launches"] + epochs["hard_solve_batches"] != cuda["batches_executed"]
+                or epochs["observation_bytes_included"] > epochs["interval_dtoh_bytes"]
+                or epochs["exploration_device_evaluations"] !=
+                    receipt["initialization_evaluations"] + receipt["mutation_evaluations"]):
+            raise ValueError("invalid resident epoch accounting")
+        solves = receipt["checkpoint_promotions_attempted"] + receipt["terminal_promotions_attempted"]
+        groups = epochs["hard_solve_batches"] - receipt["fresh_restarts_attempted"]
+        if not groups <= solves <= (1 if serial else 16) * groups:
+            raise ValueError("unexpected hard solve batching")
+    return cuda
 
-    `terminal_no_pose` accepts only the CLI's exit-1 `no_valid_pose` manifest with zero modes."""
+
+def check_panel_device(row, expected):
+    """Keep evidence on drift and invalidate the comparison even if docking succeeded."""
+    cuda = row.get("cuda_execution")
+    if cuda is None:
+        return expected
+    observed = (cuda["device_name"], cuda["driver_version"], tuple(cuda["compute_capability"]),
+                cuda["ptx_sha256"])
+    if expected is None:
+        return observed
+    if observed != expected:
+        row["status"] = "failed"
+        row["receipt_error"] = "CUDA device, driver or PTX changed within the panel"
+        row.setdefault("error", row["receipt_error"])
+    return expected
+
+
+def paired_json(raw):
     # A nonfinite value anywhere in a retained object would abort the next
     # strict report write, losing this attempt and every subsequent pair.
     def finite_number(token):
@@ -297,9 +369,16 @@ def paired_work(run_dir, engine, seed, cfg, terminal_no_pose=False):
             raise ValueError("nonfinite number in paired search manifest")
         return value
 
+    return json.loads(raw, parse_float=finite_number, parse_constant=finite_number)
+
+
+def paired_work(run_dir, engine, seed, cfg, terminal_no_pose=False):
+    """Verify the executed arm and count spent work, including unsuccessful solves.
+
+    `terminal_no_pose` accepts only the CLI's exit-1 `no_valid_pose` manifest with zero modes."""
     path = run_dir / "dock" / "manifest.json"
     raw = path.read_bytes()
-    data = json.loads(raw, parse_float=finite_number, parse_constant=finite_number)
+    data = paired_json(raw)
     if not isinstance(data, dict) or not all(isinstance(data.get(k), dict)
                                             for k in ("configuration", "objective", "effort")):
         raise ValueError("incomplete paired search manifest")
@@ -311,11 +390,15 @@ def paired_work(run_dir, engine, seed, cfg, terminal_no_pose=False):
     cap = cfg.fd_steric_comparison_cap
     cooperative = engine == COOPERATIVE_ENGINE
     expected = {
-        "seed": seed, "backend": "cpu", "optimizer": "opt00", "cpu_threads": 1,
+        "seed": seed, "backend": cfg.fd_backend, "optimizer": "opt00",
         "exhaustiveness": cfg.fd_chains, "search_evaluation_budget": cap,
         "mc_steps_per_chain": cfg.fd_steps, "local_max_evaluations": cfg.fd_local_evals,
         "num_modes": cfg.modes, "search_strategy": COOPERATIVE if cooperative else "mc-chains@1",
     }
+    if cfg.fd_backend == "cuda":
+        expected["search_execution"] = COOPERATIVE if cooperative else "resident-mc"
+    else:
+        expected["cpu_threads"] = 1
     config = data["configuration"]
     if (data.get("schema_version") != "fd-dock-run-v1"
             or data.get("status") != ("no_valid_pose" if terminal_no_pose else "completed")
@@ -342,17 +425,24 @@ def paired_work(run_dir, engine, seed, cfg, terminal_no_pose=False):
             raise ValueError("invalid cooperative search receipt")
     elif receipt is not None:
         raise ValueError("unexpected cooperative receipt for independent MC")
-    return {"manifest_sha256": hashlib.sha256(raw).hexdigest(), "effort": effort,
+    work = {"manifest_sha256": hashlib.sha256(raw).hexdigest(), "effort": effort,
             "timing_ms": timing, "steric_cooperative": receipt}
+    if cfg.fd_backend == "cuda":
+        work["cuda_execution"] = check_gpu_pair(data, cfg, cooperative)
+        work["objective"] = data["objective"]
+        work["configuration"] = config
+    return work
 
 
 def run_one(engine, exe, paths, box, template, heavy, reference, permutations, exact, run_dir, seed, cfg):
     run_dir.mkdir()
-    argv, output = commands(engine, exe, paths, box, run_dir, seed, cfg)
-    row = {"engine": engine, "seed": seed, "argv": argv, "artifact_dir": str(run_dir),
+    row = {"engine": engine, "seed": seed, "argv": [], "artifact_dir": str(run_dir),
            "status": "failed", "exit_code": None}
     begin = time.perf_counter()
     try:
+        argv, output = commands(engine, exe, paths, box, run_dir, seed, cfg)
+        row["argv"] = argv
+        begin = time.perf_counter()
         with (run_dir / "stdout.log").open("wb") as stdout, (run_dir / "stderr.log").open("wb") as stderr:
             result = subprocess.run(argv, cwd=run_dir, stdout=stdout, stderr=stderr,
                                     timeout=cfg.timeout, check=False)
@@ -363,11 +453,15 @@ def run_one(engine, exe, paths, box, template, heavy, reference, permutations, e
             if result.returncode == 1 and getattr(cfg, "fd_steric_comparison_cap", None) is not None:
                 try:
                     row.update(paired_work(run_dir, engine, seed, cfg, terminal_no_pose=True))
-                except (OSError, ValueError):
-                    pass  # Missing, stale or contradictory manifests carry no measured work.
+                except (OSError, ValueError) as exc:
+                    row["receipt_error"] = str(exc)
             return row
         if getattr(cfg, "fd_steric_comparison_cap", None) is not None:
-            row.update(paired_work(run_dir, engine, seed, cfg))
+            try:
+                row.update(paired_work(run_dir, engine, seed, cfg))
+            except (OSError, ValueError) as exc:
+                row["receipt_error"] = str(exc)
+                raise
         if output is None:
             outputs = sorted((run_dir / "unidock").glob("*.pdbqt"))
             if len(outputs) != 1:
@@ -400,11 +494,15 @@ def parse_args(argv=None):
     p.add_argument("--seeds", nargs="+", type=int, default=[42, 43, 44, 45, 46])
     p.add_argument("--optimizers", nargs="+", choices=["opt00", "opt01", "opt02", "opt03"])
     p.add_argument("--fd-backend", choices=["cpu", "cuda"])
+    p.add_argument("--fd-serial-promotion", action="store_true", default=argparse.SUPPRESS,
+                   help="use the scalar hard-promotion control in a paired CUDA comparison")
+    p.add_argument("--fd-device-ordinal", type=int,
+                   help="assigned visible device index for the paired CUDA resident MC comparison")
     p.add_argument("--fd-chains", type=int)
     p.add_argument("--fd-steps", type=int)
     p.add_argument("--fd-steric-comparison-cap", type=int, metavar="N",
                    help="pair independent MC and steric-cooperative-v1 at the same evaluation cap "
-                        "(CPU Vina opt00, one thread, 16 walkers, N >= 37)")
+                        "(Vina opt00, 16 walkers, CPU by default, N >= 37)")
     p.add_argument("--fd-local-evals", type=int, default=128)
     p.add_argument("--gnina-cpu", type=int, default=8)
     p.add_argument("--gnina-exhaustiveness", type=int, default=8)
@@ -414,16 +512,26 @@ def parse_args(argv=None):
     p.add_argument("--timeout", type=int, default=600)
     cfg = p.parse_args(argv)
     cap = cfg.fd_steric_comparison_cap
+    device = cfg.fd_device_ordinal
+    if device is None:
+        if getattr(cfg, "fd_serial_promotion", False):
+            p.error("--fd-serial-promotion requires a paired CUDA run and --fd-device-ordinal")
+        del cfg.fd_device_ordinal  # Preserve unpaired and CPU report settings.
+    elif cap is None or cfg.fd_backend != "cuda" or not 0 <= device < 2**31:
+        p.error("--fd-device-ordinal needs a paired CUDA run and a valid device index")
     if cap is not None:
-        # The 15% reserve leaves at least two evaluations per walker
-        # when N - floor(0.15 * N) >= 2 * 16. The first such N is 37.
-        if (cap < 37 or cfg.fd_backend not in (None, "cpu") or cfg.fd_chains not in (None, 16)
+        if cfg.fd_backend == "cuda" and (device is None or cap >= 2**32 - 1):
+            p.error("paired CUDA requires --fd-device-ordinal and a cap below 4294967295")
+        if (cap < 37 or cfg.fd_chains not in (None, 16)
                 or cfg.optimizers not in (None, ["opt00"]) or cfg.fd_steps is not None
                 or cfg.gnina or cfg.unidock):
-            p.error("steric comparison requires N >= 37, CPU opt00, 16 chains, no external engines or step override")
-        # At least one evaluation per proposal. Match the v1 nonbinding step ceiling.
+            p.error("steric comparison requires N >= 37, opt00, 16 chains, no external engines or step override")
+        # Use the v1 proposal ceiling. Realized work comes from the receipt.
         cfg.fd_steps = (cap + 15) // 16
-        cfg.fd_backend, cfg.fd_chains, cfg.optimizers = "cpu", 16, ["opt00"]
+        # The independent resident arm reserves four random initialization attempts.
+        if cfg.fd_backend == "cuda" and (cfg.fd_steps + 4) * cfg.fd_local_evals > 2**32 - 1:
+            p.error("paired CUDA exceeds the resident MC per-chain evaluation limit")
+        cfg.fd_backend, cfg.fd_chains, cfg.optimizers = cfg.fd_backend or "cpu", 16, ["opt00"]
     else:
         cfg.fd_steps = 16 if cfg.fd_steps is None else cfg.fd_steps
         cfg.fd_chains = 8 if cfg.fd_chains is None else cfg.fd_chains
@@ -453,8 +561,12 @@ def main():
     for name in ("gnina", "unidock"):
         if getattr(cfg, name):
             engines[name] = executable(getattr(cfg, name))
-    gpu_info = {"skipped": "CPU-only paired run"} if paired else probe(
-        ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv"])
+    if paired:
+        # Identify only the assigned visible device from the completed launch.
+        gpu_info = ({"skipped": "CPU-only paired run"} if cfg.fd_backend == "cpu" else
+                    {"source": "cuda_execution in each paired manifest"})
+    else:
+        gpu_info = probe(["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv"])
     report = {"schema": "fd-engine-latency-v1", "scope": "prepared single-complex latency; not screening throughput",
               "settings": {k: v for k, v in vars(cfg).items() if paired or k != "fd_steric_comparison_cap"},
               "environment": {"platform": platform.platform(),
@@ -465,6 +577,7 @@ def main():
     report_path = out / "report.json"
     atomic_json(report_path, report)
     pair_index = 0
+    panel_device = None
     for case in cfg.cases:
         paths, box, template, heavy, reference = load_case(FIXTURES / case)
         permutations, exact = graph_permutations(paths["ligand_manifest"], template, heavy)
@@ -479,6 +592,8 @@ def main():
                 row = run_one(engine, exe, paths, box, template, heavy, reference,
                               permutations, exact, run_dir, seed, cfg)
                 row.update(case=case, repeat=repeat)
+                if paired and cfg.fd_backend == "cuda":
+                    panel_device = check_panel_device(row, panel_device)
                 report["runs"].append(row)
                 atomic_json(report_path, report)
     counts = Counter(row["status"] for row in report["runs"])

@@ -117,9 +117,10 @@ pub fn merge_shards<T>(
         return Err(ShardError::ZeroShards);
     }
     let mut seen_shards = BTreeSet::new();
-    let mut seen_ids = BTreeSet::new();
-    let mut slots: Vec<Option<ShardRow<T>>> = (0..total).map(|_| None).collect();
-    for out in outputs {
+    // Validation borrows the rows; they move only after every check passes.
+    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut owned = vec![false; total];
+    for out in &outputs {
         let s = out.shard_index;
         if s >= num_shards {
             return Err(ShardError::ShardIndexOutOfRange {
@@ -140,7 +141,7 @@ pub fn merge_shards<T>(
         if &out.manifest_sha256 != expected_digest {
             return Err(ShardError::DigestMismatch { shard_index: s });
         }
-        for row in out.rows {
+        for row in &out.rows {
             let i = row.manifest_index;
             if i >= total {
                 return Err(ShardError::ManifestIndexOutOfRange {
@@ -154,24 +155,30 @@ pub fn merge_shards<T>(
                     manifest_index: i,
                 });
             }
-            if slots[i].is_some() {
+            if owned[i] {
                 return Err(ShardError::DuplicateManifestIndex(i));
             }
-            if !seen_ids.insert(row.task_id.clone()) {
-                return Err(ShardError::DuplicateTaskId(row.task_id));
+            if !seen_ids.insert(row.task_id.as_str()) {
+                return Err(ShardError::DuplicateTaskId(row.task_id.clone()));
             }
-            slots[i] = Some(row);
+            owned[i] = true;
         }
     }
+    drop(seen_ids);
     let missing_shards: Vec<usize> = (0..num_shards)
         .filter(|s| !seen_shards.contains(s))
         .collect();
     if !missing_shards.is_empty() {
         return Err(ShardError::MissingShards(missing_shards));
     }
-    let missing: Vec<usize> = (0..total).filter(|&i| slots[i].is_none()).collect();
+    let missing: Vec<usize> = (0..total).filter(|&i| !owned[i]).collect();
     if !missing.is_empty() {
         return Err(ShardError::IncompleteCoverage { missing });
     }
-    Ok(slots.into_iter().flatten().collect())
+    drop(owned);
+    // Coverage is exact and unique, so `total` rows sort into manifest order.
+    let mut rows = Vec::with_capacity(total);
+    rows.extend(outputs.into_iter().flat_map(|out| out.rows));
+    rows.sort_unstable_by_key(|r| r.manifest_index);
+    Ok(rows)
 }

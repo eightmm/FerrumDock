@@ -15,7 +15,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from stage_linux import (  # noqa: E402
     FIXTURE, ROOT, TARGET, TOOLCHAIN, archive, check_fixture_score, elf_info,
-    file_digest, kernel_identity, output,
+    file_digest, kernel_identity, output, source_revision,
 )
 
 from release.notices import json_bytes, third_party  # noqa: E402
@@ -61,7 +61,7 @@ def build_package(out_dir, target_dir):
     if f"release: {TOOLCHAIN}" not in rustc.splitlines() or f"host: {TARGET}" not in rustc.splitlines():
         raise ValueError(f"expected pinned Rust {TOOLCHAIN} for {TARGET}")
 
-    revision = output("git", "rev-parse", "HEAD")
+    revision = source_revision()
     dirty = bool(output("git", "status", "--porcelain", "--untracked-files=normal"))
     epoch_text = os.environ.get("SOURCE_DATE_EPOCH", output("git", "show", "-s", "--format=%ct"))
     if not re.fullmatch(r"[0-9]+", epoch_text) or int(epoch_text) > 0o77777777777:

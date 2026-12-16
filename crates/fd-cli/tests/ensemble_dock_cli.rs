@@ -1576,6 +1576,165 @@ fn run_ensemble(
     (starts, candidates)
 }
 
+/// Identical failures agree byte for byte, so a multi-device comparison also
+/// has to show useful work: every start did search work, its status agrees
+/// with the exit code, and each receptor group (one device each in the
+/// two-device layout) retained a pose from a completed start. At most one
+/// start may miss, and only with the documented no-feasible-pose outcome.
+const ALLOWED_MISS: &str = "no_valid_pose: NoFeasiblePoses with zero feasible candidates";
+
+fn useful_work(
+    starts: &BTreeMap<Pair, Start>,
+    candidates: &[Candidate],
+    exit_code: Option<i32>,
+) -> Result<(), String> {
+    let expected: BTreeSet<Pair> = RECEPTORS
+        .iter()
+        .flat_map(|r| LIGANDS.iter().map(move |l| (r.to_string(), l.to_string())))
+        .collect();
+    if starts.keys().cloned().collect::<BTreeSet<_>>() != expected {
+        return Err(format!(
+            "expected starts {expected:?}, found {:?}",
+            starts.keys()
+        ));
+    }
+    for (pair, start) in starts {
+        if !(start.proposals > 0.0 && start.search_evaluations > 0.0) {
+            return Err(format!("{pair:?} did no observed search work"));
+        }
+        if start.error.is_none() && start.direct_evaluations != 1.0 {
+            return Err(format!("{pair:?} completed without its direct evaluation"));
+        }
+    }
+    let missed = starts
+        .values()
+        .filter(|start| start.error.is_some())
+        .count();
+    if missed > 1 {
+        return Err(format!("{missed} starts missed; at most one is allowed"));
+    }
+    if let Some((pair, start)) = starts
+        .iter()
+        .find(|(_, start)| start.error.as_deref().is_some_and(|e| e != ALLOWED_MISS))
+    {
+        return Err(format!("{pair:?} failed with {:?}", start.error));
+    }
+    if let Some(candidate) = candidates
+        .iter()
+        .find(|c| c.pose.is_some() && starts.get(&c.pair).is_some_and(|s| s.error.is_some()))
+    {
+        return Err(format!(
+            "{:?} kept a pose from an errored start",
+            candidate.pair
+        ));
+    }
+    let retained: BTreeSet<&str> = candidates
+        .iter()
+        .filter(|candidate| candidate.pose.is_some())
+        .map(|candidate| candidate.pair.0.as_str())
+        .collect();
+    if retained != RECEPTORS.into_iter().collect() {
+        return Err(format!(
+            "retained poses cover {retained:?}, not every receptor"
+        ));
+    }
+    let failed = missed == 1;
+    if exit_code != Some(i32::from(failed)) {
+        return Err(format!(
+            "exit status {exit_code:?} disagrees with the start ledger"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn useful_work_check_accepts_the_cpu_fixture_and_rejects_idle_or_missing_work() {
+    let (dir, receptor, ligand) = full_fixture(false);
+    let out = dir.path("useful-work");
+    let output = bin(&ensemble_args("cpu", &receptor, &ligand, &out, 4));
+    let (mut starts, candidates) = read_run(&dir, &out, "cpu", 4);
+    useful_work(&starts, &candidates, output.status.code()).unwrap();
+    assert!(useful_work(&starts, &candidates, Some(1)).is_err());
+    assert!(useful_work(&starts, &[], output.status.code()).is_err());
+    let first = starts.values_mut().next().unwrap();
+    let evaluations = std::mem::replace(&mut first.search_evaluations, 0.0);
+    assert!(useful_work(&starts, &candidates, output.status.code()).is_err());
+    starts.values_mut().next().unwrap().search_evaluations = evaluations;
+    let key = starts.keys().next().unwrap().clone();
+    let removed = starts.remove(&key).unwrap();
+    assert!(useful_work(&starts, &candidates, output.status.code()).is_err());
+    starts.insert(key, removed);
+    useful_work(&starts, &candidates, output.status.code()).unwrap();
+}
+
+#[test]
+fn useful_work_allows_at_most_one_documented_miss() {
+    let (dir, receptor, ligand) = full_fixture(false);
+    let out = dir.path("useful-work-misses");
+    let output = bin(&ensemble_args("cpu", &receptor, &ligand, &out, 4));
+    let (mut starts, mut candidates) = read_run(&dir, &out, "cpu", 4);
+    useful_work(&starts, &candidates, output.status.code()).unwrap();
+    let pairs: Vec<Pair> = starts.keys().cloned().collect();
+    let miss = |starts: &mut BTreeMap<Pair, Start>,
+                candidates: &mut Vec<Candidate>,
+                pair: &Pair,
+                error: &str,
+                keep_pose: bool| {
+        starts.get_mut(pair).unwrap().error = Some(error.to_owned());
+        if !keep_pose {
+            for c in candidates.iter_mut().filter(|c| &c.pair == pair) {
+                c.pose = None;
+            }
+        }
+    };
+    // One documented miss succeeds only with the failing exit status.
+    let (a, b) = (pairs[0].clone(), pairs[3].clone());
+    assert_ne!(a.0, b.0);
+    let saved: Vec<_> = candidates.iter().map(|c| c.pose.clone()).collect();
+    miss(&mut starts, &mut candidates, &a, ALLOWED_MISS, false);
+    useful_work(&starts, &candidates, Some(1)).unwrap();
+    assert!(useful_work(&starts, &candidates, Some(0)).is_err());
+    // Two misses fail even though both receptors still retain poses.
+    miss(&mut starts, &mut candidates, &b, ALLOWED_MISS, false);
+    assert!(useful_work(&starts, &candidates, Some(1)).is_err());
+    starts.get_mut(&b).unwrap().error = None;
+    for (c, pose) in candidates.iter_mut().zip(&saved) {
+        c.pose = pose.clone();
+    }
+    starts.get_mut(&a).unwrap().error = None;
+    // Wrong error, a pose kept from an errored start, no proposals, no direct work.
+    miss(
+        &mut starts,
+        &mut candidates,
+        &a,
+        "failed initialization",
+        false,
+    );
+    assert!(useful_work(&starts, &candidates, Some(1)).is_err());
+    starts.get_mut(&a).unwrap().error = None;
+    for (c, pose) in candidates.iter_mut().zip(&saved) {
+        c.pose = pose.clone();
+    }
+    miss(&mut starts, &mut candidates, &a, ALLOWED_MISS, true);
+    assert!(useful_work(&starts, &candidates, Some(1)).is_err());
+    starts.get_mut(&a).unwrap().error = None;
+    let proposals = std::mem::replace(&mut starts.get_mut(&a).unwrap().proposals, 0.0);
+    assert!(useful_work(&starts, &candidates, Some(0)).is_err());
+    starts.get_mut(&a).unwrap().proposals = proposals;
+    let direct = std::mem::replace(&mut starts.get_mut(&a).unwrap().direct_evaluations, 0.0);
+    assert!(useful_work(&starts, &candidates, Some(0)).is_err());
+    starts.get_mut(&a).unwrap().direct_evaluations = direct;
+    // One receptor without any retained pose.
+    for c in candidates.iter_mut().filter(|c| c.pair.0 == a.0) {
+        c.pose = None;
+    }
+    assert!(useful_work(&starts, &candidates, Some(0)).is_err());
+    for (c, pose) in candidates.iter_mut().zip(&saved) {
+        c.pose = pose.clone();
+    }
+    useful_work(&starts, &candidates, output.status.code()).unwrap();
+}
+
 #[test]
 fn ensemble_cpu_2x2_matches_independent_pairs_and_replays() {
     check_pair_parity("cpu");
@@ -1945,7 +2104,9 @@ fn ensemble_two_device_receptor_groups_match_single_device() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        read_checked_ledger(&out, 4);
+        let (starts, candidates) = read_run(&dir, &out, "cuda", 4);
+        useful_work(&starts, &candidates, result.status.code())
+            .unwrap_or_else(|why| panic!("--devices {devices}: {why}"));
         let mut snapshot = snapshot_outputs(&out);
         snapshot.remove(Path::new("work-ledger.jsonl"));
         let manifest =

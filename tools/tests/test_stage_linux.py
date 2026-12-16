@@ -2,11 +2,13 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import stage_linux  # noqa: E402
+from release import package  # noqa: E402
 
 
 class BuildReached(Exception):
@@ -14,11 +16,11 @@ class BuildReached(Exception):
 
 
 class StageSourceLabel(unittest.TestCase):
-    def stage(self, porcelain=""):
+    def stage(self, porcelain="", top=stage_linux.ROOT):
         """Run stage() on mocked commands; return its error and Cargo environments."""
         replies = {
             "rustc": f"release: {stage_linux.TOOLCHAIN}\nhost: {stage_linux.TARGET}\n",
-            "git rev-parse": "a" * 40, "git status": porcelain, "cargo metadata": "{}",
+            "git rev-parse": f"{top}\n{'a' * 40}", "git status": porcelain, "cargo metadata": "{}",
         }
         cargo = {}
 
@@ -59,6 +61,58 @@ class StageSourceLabel(unittest.TestCase):
         error, cargo = self.stage(" M Cargo.toml")
         self.assertRegex(str(error), "clean source checkout")
         self.assertEqual(cargo, {})
+
+    def test_foreign_worktree_never_reaches_cargo(self):
+        error, cargo = self.stage(top=stage_linux.ROOT.parent)
+        self.assertIsInstance(error, ValueError)
+        self.assertRegex(str(error), "not the source root")
+        self.assertEqual(cargo, {})
+
+    def test_symlinked_root_is_canonicalized(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            link = Path(scratch) / "root"
+            link.symlink_to(stage_linux.ROOT)
+            self.assertIsInstance(self.stage(top=link)[0], BuildReached)
+
+
+class PackageSourceLabel(unittest.TestCase):
+    def build(self, top):
+        """Run build_package() on mocked commands; return its error and Cargo calls."""
+        metadata = '{"packages": [{"name": "fd-cli", "version": "0"}]}'
+        replies = {"rustc": f"release: {package.TOOLCHAIN}\nhost: {package.TARGET}\n",
+                   "git rev-parse": f"{top}\n{'a' * 40}", "git status": "", "git show": "1",
+                   "cargo +%s" % package.TOOLCHAIN: metadata}
+        cargo = []
+
+        def check_output(args, **_):
+            command = args[0] if args[0] == "rustc" else " ".join(args[:2])
+            cargo.extend(args[:1] if args[0] == "cargo" else ())
+            return replies[command]
+
+        def run(args, **_):
+            cargo.append(args)
+            raise BuildReached
+
+        with mock.patch.object(subprocess, "check_output", check_output), \
+                mock.patch.object(subprocess, "run", run), \
+                mock.patch.object(package, "third_party", return_value=({}, [])), \
+                mock.patch.object(package, "kernel_identity", return_value=("s", "p")), \
+                mock.patch.dict(os.environ), \
+                mock.patch("platform.system", return_value="Linux"), \
+                mock.patch("platform.machine", return_value="x86_64"), \
+                tempfile.TemporaryDirectory() as scratch, \
+                self.assertRaises((BuildReached, ValueError)) as caught:
+            os.environ.pop("SOURCE_DATE_EPOCH", None)
+            package.build_package(Path(scratch) / "out", Path(scratch) / "target")
+        return caught.exception, cargo
+
+    def test_foreign_worktree_never_reaches_cargo(self):
+        error, cargo = self.build(package.ROOT.parent)
+        self.assertRegex(str(error), "not the source root")
+        self.assertEqual(cargo, [])
+
+    def test_source_root_reaches_build(self):
+        self.assertIsInstance(self.build(package.ROOT)[0], BuildReached)
 
 
 if __name__ == "__main__":

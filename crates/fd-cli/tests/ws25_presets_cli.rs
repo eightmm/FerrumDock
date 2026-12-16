@@ -85,7 +85,14 @@ fn preset_parse_and_compatibility_fail_closed() {
     assert_eq!(resolved.search_strategy, fd_optim::STERIC_COOPERATIVE_V1);
     assert_eq!(resolved.origin("exhaustiveness"), Some(FieldOrigin::Preset));
     assert!(coop.check_compatible(Backend::Cpu, "mc", vina).is_ok());
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    assert!(coop.check_compatible(Backend::Cuda, "mc", vina).is_ok());
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
     assert!(coop.check_compatible(Backend::Cuda, "mc", vina).is_err());
+    assert!(coop.check_compatible(Backend::Cuda, "csa", vina).is_err());
+    assert!(coop
+        .check_compatible(Backend::Cuda, "mc", ScoringProfileId::Vinardo)
+        .is_err());
     assert!(coop.check_compatible(Backend::Cpu, "csa", vina).is_err());
     assert!(coop
         .check_compatible(Backend::Cpu, "mc", ScoringProfileId::Vinardo)
@@ -125,7 +132,10 @@ fn cli_rejects_bad_presets_with_usage_exit_before_any_work() {
     assert!(String::from_utf8_lossy(&screen.stderr)
         .contains("unsupported --preset 'steric-cooperative-v1'"));
     for invalid in [
-        &["--backend", "cuda"][..],
+        &["--backend", "cuda", "--scoring", "vinardo"][..],
+        &["--backend", "cuda", "--resident-mc"],
+        &["--backend", "cuda", "--cuda-mapping", "thread"],
+        &["--backend", "cuda", "--optimizer", "opt01"],
         &["--scoring", "vinardo"],
         &["--scoring", "ad4"],
         &["--search-strategy", "lga"],

@@ -1145,6 +1145,41 @@ pub fn row_cap(kind: TableKind) -> usize {
 }
 
 impl Chunk {
+    /// Typed row count of one table, available without converting any cells.
+    pub fn row_count(&self, kind: TableKind) -> usize {
+        match kind {
+            TableKind::Molecules => self.molecules.len(),
+            TableKind::Conformers => self.conformers.len(),
+            TableKind::Tasks => self.tasks.len(),
+            TableKind::Poses => self.poses.len(),
+        }
+    }
+
+    /// Encode one table; cells exist for at most `BATCH_ROWS` rows at a time.
+    pub fn table_batches(
+        &self,
+        kind: TableKind,
+        run_id: &str,
+        chunk: &str,
+    ) -> Result<Vec<RecordBatch>> {
+        match kind {
+            TableKind::Molecules => {
+                encode_batches(kind, &self.molecules, run_id, chunk, |r| r.cells(chunk))
+            }
+            TableKind::Conformers => {
+                encode_batches(kind, &self.conformers, run_id, chunk, |r| r.cells(chunk))
+            }
+            TableKind::Tasks => {
+                encode_batches(kind, &self.tasks, run_id, chunk, |r| r.cells(chunk))
+            }
+            TableKind::Poses => {
+                encode_batches(kind, &self.poses, run_id, chunk, |r| r.cells(chunk))
+            }
+        }
+    }
+
+    /// Whole-table conversion, kept for test fixtures that need raw cells.
+    #[cfg(test)]
     pub fn table_rows(&self, kind: TableKind, chunk: &str) -> Vec<Vec<V>> {
         match kind {
             TableKind::Molecules => self.molecules.iter().map(|r| r.cells(chunk)).collect(),
@@ -1271,22 +1306,40 @@ pub fn writer_properties() -> Result<parquet::file::properties::WriterProperties
         .build())
 }
 
-/// Encode all rows of one table in bounded batches (an empty table still gets
-/// one schema-correct empty batch).
+const BATCH_ROWS: usize = 256;
+
+/// Encode typed rows in `BATCH_ROWS` batches, converting each slice to cells
+/// only while it is encoded (an empty table still gets one schema-correct
+/// empty batch).
+fn encode_batches<T>(
+    kind: TableKind,
+    items: &[T],
+    run_id: &str,
+    chunk: &str,
+    cells: impl Fn(&T) -> Vec<V>,
+) -> Result<Vec<RecordBatch>> {
+    let md = metadata(kind, run_id, chunk)?;
+    if items.is_empty() {
+        return Ok(vec![encode(kind, &[], md)?]);
+    }
+    items
+        .chunks(BATCH_ROWS)
+        .map(|part| {
+            let rows: Vec<Vec<V>> = part.iter().map(&cells).collect();
+            encode(kind, &rows, md.clone())
+        })
+        .collect()
+}
+
+/// Encode already converted rows with the same batching (test helper).
+#[cfg(test)]
 pub fn table_batches(
     kind: TableKind,
     rows: &[Vec<V>],
     run_id: &str,
     chunk: &str,
 ) -> Result<Vec<RecordBatch>> {
-    const BATCH_ROWS: usize = 256;
-    let md = metadata(kind, run_id, chunk)?;
-    if rows.is_empty() {
-        return Ok(vec![encode(kind, rows, md)?]);
-    }
-    rows.chunks(BATCH_ROWS)
-        .map(|part| encode(kind, part, md.clone()))
-        .collect()
+    encode_batches(kind, rows, run_id, chunk, Vec::clone)
 }
 
 /// Valid sample chunk shared by the in-crate and integration tests.
@@ -1486,5 +1539,44 @@ mod tests {
         // Signed zero is stored exactly.
         assert_eq!(b.coordinates_xyz[1].to_bits(), (-0.0f64).to_bits());
         assert_eq!(back.tasks.len(), 3);
+    }
+
+    fn padded(kind: TableKind, n: usize) -> Chunk {
+        let base = fixture::chunk();
+        let mut chunk = Chunk::default();
+        for i in 0..n {
+            match kind {
+                TableKind::Molecules => chunk.molecules.push(base.molecules[i % 2].clone()),
+                TableKind::Conformers => chunk.conformers.push(base.conformers[i % 2].clone()),
+                TableKind::Tasks => chunk.tasks.push(base.tasks[i % 3].clone()),
+                TableKind::Poses => chunk.poses.push(base.poses[i % 2].clone()),
+            }
+        }
+        chunk
+    }
+
+    #[test]
+    fn batched_encoding_matches_whole_table_encoding_for_every_kind() {
+        for kind in TableKind::ALL {
+            for n in [0usize, 1, 256, 257, 513] {
+                let chunk = padded(*kind, n);
+                assert_eq!(chunk.row_count(*kind), n);
+                let rows = chunk.table_rows(*kind, "000000");
+                let expected = table_batches(*kind, &rows, fixture::RUN, "000000").unwrap();
+                let got = chunk.table_batches(*kind, fixture::RUN, "000000").unwrap();
+                let sizes: Vec<_> = got.iter().map(RecordBatch::num_rows).collect();
+                let want: Vec<_> = (0..n.div_ceil(BATCH_ROWS).max(1))
+                    .map(|i| (n - i * BATCH_ROWS).min(BATCH_ROWS))
+                    .collect();
+                assert_eq!(sizes, want, "{kind:?} {n}");
+                assert_eq!(got, expected, "{kind:?} {n}");
+                let md = metadata(*kind, fixture::RUN, "000000").unwrap();
+                for batch in &got {
+                    assert_eq!(batch.schema().metadata(), &md);
+                    check_file_schema(*kind, batch.schema().as_ref(), fixture::RUN, "000000")
+                        .unwrap();
+                }
+            }
+        }
     }
 }

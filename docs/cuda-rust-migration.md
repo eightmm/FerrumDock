@@ -268,8 +268,8 @@ The four supported scales are 1, 0.8, 0.6 and 0.4. All-hard batches use the
 original thread kernel. The mixed kernel adds two pointers to that ABI.
 Device storage for the pair is two headers plus two sets of 19 FP32
 channels, with one extra FP32 scale per pose for mixed or softened batches.
-`resident_bytes` excludes temporary build and per-call buffers. The API
-rejects poses crossing a box face inside a partial lattice cell where CPU
+`resident_bytes` excludes temporary build and per-call buffers. The initial API
+rejected poses crossing a box face inside a partial lattice cell where CPU
 and CUDA would clamp to different coordinates.
 
 The live grid regression compared 129 mixed poses against the CPU FP64
@@ -278,6 +278,22 @@ error across energy components, totals and Cartesian derivatives was
 5.908e-6. Single-atom finite differences passed at all four scales. This
 test covers fixed coordinates only. Resident optimization and cooperative
 search still require separate integration and qualification.
+
+**SC02 physical box projection (2026-12-16).** A grid with 20 Å sides and
+0.375 Å spacing has 54 cells per axis. Its upper nodes extend 0.25 Å past
+the box. For the experimental steric pair and its explicit hard control
+(`build_box_clamped_vina_grid`), both energy and gradient now sample
+the search box face in that strip. Outside the box, each projected axis
+has zero grid derivative. On the face itself the in-box derivative applies.
+The original coordinates determine the penalty and intramolecular energy.
+A projected query uses the same eight corners, with no extra grid storage.
+
+Only the on-device sampling copy of the grid header can carry bit 31 of
+`num_types` for physical projection. The low bits retain 19 channels.
+Public API and build headers reject flagged counts. Ordinary uploads,
+`build_cuda_grid` and the default CLI continue to sample the full lattice.
+This does not qualify cooperative resident search or resolve different
+line-search outcomes between FP64 and FP32.
 
 The Wave H description below and the CUDA test counts in section 8 are historical.
 

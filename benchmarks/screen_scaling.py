@@ -41,7 +41,7 @@ def write_json(path, value):
     temp.replace(path)
 
 
-def physical_devices(required):
+def physical_devices(required, *, first_ordinal=0, details=False):
     """Use CUDA's visible ordinals. Two partitions of one board cannot qualify."""
     driver = ctypes.CDLL("libcuda.so.1")
 
@@ -53,10 +53,13 @@ def physical_devices(required):
     check("cuInit", 0)
     count = ctypes.c_int()
     check("cuDeviceGetCount", ctypes.byref(count))
-    if count.value < required:
-        raise ValueError(f"requested {required} GPUs, CUDA exposes {count.value}")
+    if not 0 <= first_ordinal < first_ordinal + required <= count.value:
+        raise ValueError(f"requested {required} GPUs from {first_ordinal}, CUDA exposes {count.value}")
+    version = ctypes.c_int()
+    if details:
+        check("cuDriverGetVersion", ctypes.byref(version))
     devices = []
-    for ordinal in range(required):
+    for ordinal in range(first_ordinal, first_ordinal + required):
         device = ctypes.c_int()
         bus = ctypes.create_string_buffer(32)
         name = ctypes.create_string_buffer(256)
@@ -65,8 +68,15 @@ def physical_devices(required):
         check("cuDeviceGetPCIBusId", bus, len(bus), device)
         check("cuDeviceGetName", name, len(name), device)
         check("cuDeviceGetUuid", ctypes.byref(identifier), device)
-        devices.append(dict(ordinal=ordinal, pci_bus=bus.value.decode(),
-                            uuid=str(uuid.UUID(bytes=bytes(identifier))), name=name.value.decode()))
+        info = dict(ordinal=ordinal, pci_bus=bus.value.decode(),
+                    uuid=str(uuid.UUID(bytes=bytes(identifier))), name=name.value.decode())
+        if details:
+            # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_{MAJOR,MINOR}, as in fd-cuda.
+            major, minor = ctypes.c_int(), ctypes.c_int()
+            check("cuDeviceGetAttribute", ctypes.byref(major), 75, device)
+            check("cuDeviceGetAttribute", ctypes.byref(minor), 76, device)
+            info.update(driver_version=version.value, compute_capability=[major.value, minor.value])
+        devices.append(info)
     if len({d["pci_bus"] for d in devices}) != required:
         raise ValueError("selected CUDA ordinals share a physical PCI device")
     return devices
@@ -137,6 +147,19 @@ def check_budget(run, task_id, budget):
             and is_int(effort.get("chains_requested"), exhaustiveness)
             and is_int(effort.get("mc_proposals_requested"), exhaustiveness * steps)):
         raise ValueError(f"run did not report the issued budget {budget}: {task_id}")
+    # Completed work cannot exceed what was requested, nor what the initialized chains can propose.
+    # Counters a legacy record omits are left to check_effort.
+    chains = effort.get("chains_completed")
+    proposals = effort.get("mc_proposals_completed")
+    if ("chains_completed" in effort
+            and not (type(chains) is int and 0 <= chains <= exhaustiveness)):
+        raise ValueError(f"run did not report the issued budget {budget}: {task_id}: "
+                         f"chains_completed {chains!r}")
+    if ("mc_proposals_completed" in effort
+            and not (type(proposals) is int and 0 <= proposals <= exhaustiveness * steps
+                     and (type(chains) is not int or proposals <= chains * steps))):
+        raise ValueError(f"run did not report the issued budget {budget}: {task_id}: "
+                         f"mc_proposals_completed {proposals!r}")
 
 
 def check_effort(run, task_id, *, require_native=False, expected_execution=None):
@@ -430,11 +453,12 @@ def _run_screen(binary, manifest, output, *, cpu_threads=2):
     return cmd, rc, seconds, usage["host_peak_rss_bytes"]
 
 
-def audit_cpu(output, planned, *, require_native=False, expected_execution=None):
+def audit_cpu(output, planned, *, require_native=False, expected_execution=None, expected_budget=None):
     """Audit one CPU screen. require_native rejects older records without full effort or
     confirmed evaluation counts.
 
     expected_execution also requires every run to report that search_execution.
+    expected_budget, from requested_budget, also binds the reported configuration and effort.
     """
     check_planned(planned)
     batch = read_json(output / "batch_manifest.json")
@@ -460,6 +484,8 @@ def audit_cpu(output, planned, *, require_native=False, expected_execution=None)
             raise ValueError(f"invalid CPU task provenance or work: {task['task_id']}")
         check_effort(run, task["task_id"], require_native=require_native,
                      expected_execution=expected_execution)
+        if expected_budget is not None:
+            check_budget(run, task["task_id"], expected_budget)
         native_ms = row["total_ms"]
         if not is_measured(native_ms):
             raise ValueError(f"invalid native task timing: {task['task_id']}")
@@ -512,7 +538,8 @@ def cpu_smoke(args, root, report):
     if rc:
         raise ValueError(f"CPU smoke returned {rc}; see cpu-smoke.log")
     batch, latencies, signatures = audit_cpu(output, tasks, require_native=True,
-                                             expected_execution=requested_execution(cmd))
+                                             expected_execution=requested_execution(cmd),
+                                             expected_budget=requested_budget(cmd))
     planned = []
     for task in tasks:
         identity = ops.input_identity(cpu_input_identity(task))
