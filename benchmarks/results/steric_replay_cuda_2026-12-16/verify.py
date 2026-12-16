@@ -103,6 +103,10 @@ def read_trace(lines, effort):
     require(solves == effort["total_local_solves"] == sum(
         effort[k + "_local_solves"] for k in ("failed", "truncated", "converged")
     ), "local solve totals")
+    feasible = solves - effort["failed_local_solves"] - sum(r["infeasible"] for r in rows[-16:])
+    require(effort.get("energy_only_evaluations") == 0
+            and effort.get("feasible_candidates_observed") == feasible,
+            "feasible candidate count or unaccounted evaluations")
     return rows
 
 
@@ -116,10 +120,30 @@ def first_difference(a, b):
     return None
 
 
+def score_difference(left, right):
+    """Localize output drift even when both receipts and all counters agree."""
+    a, b = left.splitlines(), right.splitlines()
+    if not a or not b or a[0] != b[0]:
+        return "missing or changed score header"
+    keys = a[0].split(b"\t")
+    if keys[:4] != [b"rank", b"candidate_id", b"chain_id", b"proposal_index"]:
+        return "unknown score header"
+    for rank, (x, y) in enumerate(zip(a[1:], b[1:]), 1):
+        if x == y:
+            continue
+        u, v = x.split(b"\t"), y.split(b"\t")
+        if len(u) != len(keys) or len(v) != len(keys) or u[0] != v[0] or u[0] != str(rank).encode():
+            return f"score row {rank} changed shape or rank"
+        changed = [key for key, old, new in zip(keys, u, v) if old != new]
+        return f"rank {rank}, fields {changed!r}"
+    return "score row count changed" if len(a) != len(b) else "score line endings changed"
+
+
 def verify_triplet(root):
     """control has no diagnostics, first and second must replay every observed chain."""
     runs = []
     traces = []
+    scores = []
     for lane in ("control", "first", "second"):
         base = root / lane
         receipt = parse_record((base / "manifest.json").read_bytes())
@@ -142,6 +166,8 @@ def verify_triplet(root):
                     and entries[0]["sha256"] == digest
                     and entries[0]["bytes"] == len(data) > 0, f"artifact mismatch {name}")
             artifacts[name] = digest
+            if name == "scores.tsv":
+                scores.append(data)
         gpu = receipt["cuda_execution"]
         device = {k: gpu[k] for k in ("device_name", "compute_capability", "driver_version",
                                        "device_ordinal", "ptx_sha256", "launch_interface")}
@@ -159,7 +185,12 @@ def verify_triplet(root):
                 traces.append(read_trace(stream, receipt["effort"]))
     diff = first_difference(*traces)
     require(diff is None, f"within-arm replay mismatch {diff}")
-    require(runs[0] == runs[1] == runs[2], "plain and traced outputs or effort disagree")
+    for i, lane in enumerate(("first", "second"), 1):
+        changed = [key for key in runs[0] if runs[0][key] != runs[i][key]]
+        if changed:
+            files = [k for k, v in runs[0]["artifacts"].items() if runs[i]["artifacts"][k] != v]
+            detail = score_difference(scores[0], scores[i]) if "scores.tsv" in files else ""
+            raise ValueError(f"control vs {lane} mismatch {changed} {files} {detail}".rstrip())
     return runs[0], traces[0]
 
 
