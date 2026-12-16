@@ -14,6 +14,7 @@
 //! cells keep their terminal-only promotion schedule.
 
 mod lineage;
+pub mod resident;
 
 use super::replica::{reference_reserve_v2, SLOTS, WIDTH};
 use super::{
@@ -152,6 +153,14 @@ pub struct StericWork {
     pub hard_archive_entries: usize,
 }
 
+/// CandidatePose deliberately excludes solver-only fields. Keep the
+/// gradient norm for the at most sixteen possible checkpoint donors.
+/// A single CSA offer appends or replaces one member without reordering.
+struct HardBank {
+    csa: CsaBank,
+    gradients: [(u64, f64); BANK_CAPACITY],
+}
+
 impl StericWork {
     /// Every returned local solve has one class, even if its solver status
     /// indicated a usable truncated result but its coordinates were invalid.
@@ -181,14 +190,32 @@ impl StericWork {
         None
     }
 
-    fn offer(&mut self, bank: &mut CsaBank, candidate: &CandidatePose) -> Result<(), SearchError> {
-        match bank.offer_borrowed(candidate, BANK_CUTOFF_ANGSTROM)? {
+    fn offer(
+        &mut self,
+        bank: &mut HardBank,
+        candidate: &CandidatePose,
+        gradient_norm: Option<f64>,
+    ) -> Result<(), SearchError> {
+        match bank.csa.offer_borrowed(candidate, BANK_CUTOFF_ANGSTROM)? {
             BankDecision::Inserted => self.bank_insertions += 1,
             BankDecision::ReplacedNearest { .. } | BankDecision::ReplacedWorst => {
                 self.bank_replacements += 1;
             }
-            BankDecision::Rejected => {}
+            BankDecision::Rejected => return Ok(()),
         }
+        let Some(gradient_norm) = gradient_norm else {
+            return Ok(());
+        };
+        let id = candidate.candidate_id;
+        let i = bank
+            .csa
+            .members()
+            .iter()
+            .position(|member| member.candidate_id == id)
+            .ok_or(SearchError::EvaluatorMismatch(
+                "missing accepted hard candidate",
+            ))?;
+        bank.gradients[i] = (id, gradient_norm);
         Ok(())
     }
 }
@@ -309,37 +336,78 @@ fn optimize_slot(
     outstanding: &mut OutstandingSolve,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<(CountedLocalOptResult, usize, bool), SearchError> {
-    outstanding.unresolved = budget;
-    let mut outcomes =
-        evaluator.optimize_batch_counted(std::slice::from_ref(pose), config, &[budget])?;
-    if outcomes.len() != 1 {
+    let (mut outcomes, spent) = optimize_reserved(
+        evaluator,
+        std::slice::from_ref(pose),
+        config,
+        budget,
+        work_acc,
+        outstanding,
+    )?;
+    let receipt = outcomes.pop().expect("one receipt");
+    let cancelled = receipt.evaluation_denied() || is_cancelled();
+    Ok((receipt, spent, cancelled))
+}
+
+/// Resolve every issued solve before inspecting any candidate. In particular,
+/// a failed lane must not hide known work from later lanes of the same launch.
+fn optimize_reserved(
+    evaluator: &dyn PoseSearchEvaluator,
+    starts: &[Pose],
+    config: &super::LocalOptConfig,
+    budget: usize,
+    work_acc: &mut LocalOptWork,
+    outstanding: &mut OutstandingSolve,
+) -> Result<(Vec<CountedLocalOptResult>, usize), SearchError> {
+    if starts.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let bounds = [budget; SLOTS];
+    let limits = bounds
+        .get(..starts.len())
+        .ok_or(SearchError::InvalidConfig(
+            "hard solve batch exceeds walker count",
+        ))?;
+    outstanding.unresolved = budget
+        .checked_mul(starts.len())
+        .ok_or(SearchError::InvalidConfig("solve reservation overflow"))?;
+    let outcomes = evaluator.optimize_batch_counted(starts, config, limits)?;
+    if outcomes.len() != starts.len() {
         return Err(SearchError::EvaluatorMismatch(
             "factorial local solve returned wrong receipt count",
         ));
     }
-    let receipt = outcomes.pop().expect("one receipt");
-    let w = receipt.work;
-    charge_work(work_acc, w);
-    outstanding.indeterminate = receipt.is_indeterminate();
-    let spent = w.checked_total();
-    outstanding.unresolved = if outstanding.indeterminate {
-        budget.saturating_sub(spent.unwrap_or(usize::MAX))
-    } else {
-        0
-    };
-    let spent = spent
-        .filter(|&s| s <= budget)
-        .ok_or(SearchError::EvaluatorMismatch(
-            "factorial local solve exceeded reservation",
-        ))?;
-    if receipt.is_indeterminate() {
-        return Err(receipt
-            .result
-            .err()
-            .unwrap_or(SearchError::EvaluatorMismatch("indeterminate local solve")));
+    *outstanding = OutstandingSolve::default();
+    let mut spent = 0;
+    let mut error = None;
+    for receipt in &outcomes {
+        charge_work(work_acc, receipt.work);
+        let actual = receipt.work.checked_total();
+        if let Some(n) = actual.filter(|&n| n <= budget) {
+            // Each validated charge is bounded by its checked reservation.
+            spent += n;
+        } else {
+            error.get_or_insert(SearchError::EvaluatorMismatch(
+                "factorial local solve exceeded reservation",
+            ));
+        }
+        if receipt.is_indeterminate() {
+            outstanding.indeterminate = true;
+            outstanding.unresolved += budget.saturating_sub(actual.unwrap_or(usize::MAX));
+            error.get_or_insert_with(|| {
+                receipt
+                    .result
+                    .as_ref()
+                    .err()
+                    .cloned()
+                    .unwrap_or(SearchError::EvaluatorMismatch("indeterminate local solve"))
+            });
+        }
     }
-    let cancelled = receipt.evaluation_denied() || is_cancelled();
-    Ok((receipt, spent, cancelled))
+    match error {
+        Some(err) => Err(err),
+        None => Ok((outcomes, spent)),
+    }
 }
 
 /// Run one cell of the no-swap 2×2 steric-search × hard-bank factorial (#126).
@@ -382,6 +450,7 @@ pub fn run_steric_bank_factorial_with_observer(
         &mut LineageTracker::off(),
         cancel,
         false,
+        None,
     )
 }
 
@@ -407,6 +476,7 @@ pub fn run_steric_cooperative(
         &mut LineageTracker::off(),
         cancel,
         true,
+        None,
     )
 }
 
@@ -433,6 +503,7 @@ pub fn run_steric_cooperative_with_lineage(
         &mut LineageTracker::new(search, observe_hard),
         cancel,
         true,
+        None,
     )
 }
 
@@ -447,6 +518,7 @@ fn run_steric_bank_policy(
     lineage: &mut LineageTracker<'_>,
     cancel: Option<&AtomicBool>,
     cooperative: bool,
+    explorer: Option<&mut dyn resident::ResidentExplorer>,
 ) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
     debug_assert!(!lineage.active() || (cooperative && cell.is_steric()));
     let fail_early = |err: SearchError| CountedBatchSearchError {
@@ -533,6 +605,7 @@ fn run_steric_bank_policy(
         cancel,
         &mut diag,
         &mut acct,
+        explorer,
     );
 
     let total_work = LocalOptWork {
@@ -573,6 +646,82 @@ fn run_steric_bank_policy(
     }
 }
 
+struct CandidatePools {
+    hard_bank: HardBank,
+    hard_archive: Vec<CandidatePose>,
+    soft_pending: [Vec<QueuedSoftPose>; SLOTS],
+    hard_refine_pending: [Vec<QueuedSoftPose>; SLOTS],
+    best: Option<CandidatePose>,
+}
+
+impl CandidatePools {
+    /// Observe a minimized proposal even if Metropolis rejects it. Keep its
+    /// pose available to the walker, moving coordinate buffers into the archive.
+    #[allow(clippy::too_many_arguments)]
+    fn observe(
+        &mut self,
+        cand: CandidatePose,
+        gradient_norm: Option<f64>,
+        epoch: usize,
+        prefix: bool,
+        search: &SearchConfig,
+        geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+        observe_hard: &dyn Fn(&CandidatePose),
+        lineage: &LineageTracker<'_>,
+        acct: &mut SearchAccounting,
+        diag: &mut StericBankDiagnostics,
+    ) -> Result<Pose, SearchError> {
+        if !cand.feasible {
+            acct.proposals_infeasible += 1;
+            return Ok(cand.pose);
+        }
+        let slot = cand.chain_id;
+        let donor = slot.is_multiple_of(WIDTH);
+        let pending = if diag.cell.is_steric() && !donor {
+            &mut self.soft_pending
+        } else {
+            if !geometry_valid(&cand) {
+                return Ok(cand.pose);
+            }
+            if donor {
+                update_best_pose(&mut self.best, &cand);
+                observe_hard(&cand);
+                let (event, group) = if cand.proposal_index == 0 {
+                    (LineageEvent::Initialization, None)
+                } else if prefix {
+                    (LineageEvent::PrefixMc, Some(epoch))
+                } else {
+                    (LineageEvent::SuffixMc, Some(epoch))
+                };
+                lineage.emit(&cand, event, group, None);
+                if prefix || diag.cooperative {
+                    diag.detail
+                        .offer(&mut self.hard_bank, &cand, gradient_norm)?;
+                }
+                self.hard_archive.push(CandidatePose {
+                    pose: cand.pose.clone(),
+                    ..cand
+                });
+                return Ok(cand.pose);
+            }
+            &mut self.hard_refine_pending
+        };
+        stage_soft_candidate(
+            &mut pending[slot],
+            search,
+            QueuedSoftPose {
+                epoch,
+                proposal_index: cand.proposal_index,
+                id: cand.candidate_id,
+                pose: cand.pose.clone(),
+                energy: cand.energy.search_objective,
+                heavy_coords: cand.heavy_coords,
+            },
+        )?;
+        Ok(cand.pose)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_factorial_inner(
     evaluators: [&dyn PoseSearchEvaluator; WIDTH],
@@ -589,6 +738,7 @@ fn run_factorial_inner(
     cancel: Option<&AtomicBool>,
     diag: &mut StericBankDiagnostics,
     acct: &mut SearchAccounting,
+    mut explorer: Option<&mut dyn resident::ResidentExplorer>,
 ) -> Result<McSearchResult, SearchError> {
     let is_cancelled = || cancel.is_some_and(|f| f.load(Ordering::Relaxed));
     let slot_eval = |slot: usize| -> &dyn PoseSearchEvaluator {
@@ -598,8 +748,6 @@ fn run_factorial_inner(
             evaluators[0]
         }
     };
-    let is_hard_donor_slot = |slot: usize| slot.is_multiple_of(WIDTH);
-    let is_soft_slot = |slot: usize| cell.is_steric() && !slot.is_multiple_of(WIDTH);
 
     let mut slots: Vec<SlotWalker> = (0..SLOTS)
         .map(|slot| {
@@ -615,117 +763,113 @@ fn run_factorial_inner(
         })
         .collect();
 
-    let mut hard_bank = CsaBank::new(BANK_CAPACITY, search.rmsd_metric.clone())?;
-    let mut hard_archive: Vec<CandidatePose> = Vec::new();
-    let mut soft_pending: [Vec<QueuedSoftPose>; SLOTS] = std::array::from_fn(|_| Vec::new());
-    let mut hard_refine_pending: [Vec<QueuedSoftPose>; SLOTS] = std::array::from_fn(|_| Vec::new());
-    let mut best: Option<CandidatePose> = None;
-    let mut next_id: u64 = 1;
+    let mut pools = CandidatePools {
+        hard_bank: HardBank {
+            csa: CsaBank::new(BANK_CAPACITY, search.rmsd_metric.clone())?,
+            gradients: [(0, 0.); BANK_CAPACITY],
+        },
+        hard_archive: Vec::new(),
+        soft_pending: std::array::from_fn(|_| Vec::new()),
+        hard_refine_pending: std::array::from_fn(|_| Vec::new()),
+        best: None,
+    };
+    let mut next_id = 1;
+    let resident = explorer.is_some();
+    // Only independent resident solves can be grouped. A cancellation
+    // token retains one-at-a-time promotion so it can stop between solves.
+    let promotion_width = resident.then_some(if cancel.is_some() { 1 } else { SLOTS });
 
-    // Stage 1: initialization (charges remaining_prefix).
-    for retry in 0..=search.max_init_retries_per_chain {
-        if acct.cancelled || is_cancelled() {
-            acct.cancelled = true;
-            break;
-        }
-        let mut any_needed = false;
-        for (slot, sw) in slots.iter_mut().enumerate() {
-            if sw.initialized || sw.remaining_prefix == 0 {
-                continue;
-            }
-            if is_cancelled() {
+    if let Some(device) = explorer.as_deref_mut() {
+        resident::run_epoch(
+            device,
+            None,
+            search,
+            torsions,
+            heavy,
+            geometry_valid,
+            observe_hard,
+            lineage,
+            &is_cancelled,
+            &mut slots,
+            &mut pools,
+            acct,
+            diag,
+            outstanding,
+            &mut next_id,
+        )?;
+    } else {
+        // Stage 1: initialization (charges remaining_prefix).
+        for retry in 0..=search.max_init_retries_per_chain {
+            if acct.cancelled || is_cancelled() {
                 acct.cancelled = true;
                 break;
             }
-            any_needed = true;
-            acct.init_attempts += 1;
-            let mut rng = derive_stream_rng(
-                search.seed,
-                search.ligand_identity_hash,
-                slot,
-                RngPhase::Initialization,
-                0,
-                retry,
-            );
-            let start = match &search.initial_poses {
-                Some(poses) => poses[slot].clone(),
-                None => sample_initial_pose(&mut rng, &search.search_box, torsions)?,
-            };
-            let budget = search.local_opt.max_evaluations.min(sw.remaining_prefix);
-            let (receipt, spent, denied) = optimize_slot(
-                slot_eval(slot),
-                &start,
-                &search.local_opt,
-                budget,
-                &mut diag.search_work,
-                outstanding,
-                &is_cancelled,
-            )?;
-            charge_work(&mut diag.detail.initialization, receipt.work);
-            sw.remaining_prefix -= spent;
-            let Some(cand) =
-                diag.detail
-                    .finish(receipt, denied, acct, &mut next_id, |outcome, cid| {
-                        outcome_to_candidate(outcome, slot, 0, cid, heavy, search)
-                    })
-            else {
-                if denied {
+            let mut any_needed = false;
+            for (slot, sw) in slots.iter_mut().enumerate() {
+                if sw.initialized || sw.remaining_prefix == 0 {
+                    continue;
+                }
+                if is_cancelled() {
+                    acct.cancelled = true;
                     break;
                 }
-                continue;
-            };
-            acct.proposals_truncated_local += usize::from(cand.local_truncated);
-            lineage.install(slot, &cand, LineageSource::Independent);
-            if is_soft_slot(slot) {
-                if cand.feasible {
-                    stage_soft_candidate(
-                        &mut soft_pending[slot],
-                        search,
-                        QueuedSoftPose {
-                            epoch: 0,
-                            proposal_index: 0,
-                            id: cand.candidate_id,
-                            pose: cand.pose.clone(),
-                            energy: cand.energy.search_objective,
-                            heavy_coords: cand.heavy_coords,
-                        },
-                    )?;
-                } else {
-                    acct.proposals_infeasible += 1;
-                }
-            } else if cand.feasible && geometry_valid(&cand) {
-                if is_hard_donor_slot(slot) {
-                    update_best_pose(&mut best, &cand);
-                    observe_hard(&cand);
-                    lineage.emit(&cand, LineageEvent::Initialization, None, None);
-                    diag.detail.offer(&mut hard_bank, &cand)?;
-                    hard_archive.push(CandidatePose {
-                        pose: cand.pose.clone(),
-                        ..cand
-                    });
-                } else if !cell.is_steric() {
-                    stage_soft_candidate(
-                        &mut hard_refine_pending[slot],
-                        search,
-                        QueuedSoftPose {
-                            epoch: 0,
-                            proposal_index: 0,
-                            id: cand.candidate_id,
-                            pose: cand.pose.clone(),
-                            energy: cand.energy.search_objective,
-                            heavy_coords: cand.heavy_coords,
-                        },
-                    )?;
-                }
-            } else if !cand.feasible {
-                acct.proposals_infeasible += 1;
+                any_needed = true;
+                acct.init_attempts += 1;
+                let mut rng = derive_stream_rng(
+                    search.seed,
+                    search.ligand_identity_hash,
+                    slot,
+                    RngPhase::Initialization,
+                    0,
+                    retry,
+                );
+                let start = match &search.initial_poses {
+                    Some(poses) => poses[slot].clone(),
+                    None => sample_initial_pose(&mut rng, &search.search_box, torsions)?,
+                };
+                let budget = search.local_opt.max_evaluations.min(sw.remaining_prefix);
+                let (receipt, spent, denied) = optimize_slot(
+                    slot_eval(slot),
+                    &start,
+                    &search.local_opt,
+                    budget,
+                    &mut diag.search_work,
+                    outstanding,
+                    &is_cancelled,
+                )?;
+                charge_work(&mut diag.detail.initialization, receipt.work);
+                sw.remaining_prefix -= spent;
+                let Some(cand) =
+                    diag.detail
+                        .finish(receipt, denied, acct, &mut next_id, |outcome, cid| {
+                            outcome_to_candidate(outcome, slot, 0, cid, heavy, search)
+                        })
+                else {
+                    if denied {
+                        break;
+                    }
+                    continue;
+                };
+                acct.proposals_truncated_local += usize::from(cand.local_truncated);
+                lineage.install(slot, &cand, LineageSource::Independent);
+                sw.initialized = true;
+                sw.energy = cand.energy;
+                sw.pose = pools.observe(
+                    cand,
+                    None,
+                    0,
+                    true,
+                    search,
+                    geometry_valid,
+                    observe_hard,
+                    lineage,
+                    acct,
+                    diag,
+                )?;
             }
-            sw.initialized = true;
-            sw.pose = cand.pose;
-            sw.energy = cand.energy;
-        }
-        if !any_needed || slots.iter().all(|s| s.initialized) {
-            break;
+            if !any_needed || slots.iter().all(|s| s.initialized) {
+                break;
+            }
         }
     }
 
@@ -735,7 +879,7 @@ fn run_factorial_inner(
     if acct.chains_initialized == 0 {
         return Ok(McSearchResult {
             candidates: Vec::new(),
-            best_search_pose: best,
+            best_search_pose: pools.best,
             stop_reason: if acct.cancelled {
                 SearchStopReason::Cancelled
             } else {
@@ -748,11 +892,7 @@ fn run_factorial_inner(
     // Helper closure-style loop for prefix / suffix MC exploration.
     let run_mc_phase = |prefix_phase: bool,
                         slots: &mut [SlotWalker],
-                        hard_bank: &mut CsaBank,
-                        hard_archive: &mut Vec<CandidatePose>,
-                        soft_pending: &mut [Vec<QueuedSoftPose>; SLOTS],
-                        hard_refine_pending: &mut [Vec<QueuedSoftPose>; SLOTS],
-                        best: &mut Option<CandidatePose>,
+                        pools: &mut CandidatePools,
                         acct: &mut SearchAccounting,
                         diag: &mut StericBankDiagnostics,
                         outstanding: &mut OutstandingSolve,
@@ -843,59 +983,21 @@ fn run_factorial_inner(
                 } else {
                     proposal_step.saturating_sub(1) / SOFT_EPOCH_INTERVAL
                 };
-                if is_soft_slot(slot) {
-                    if cand.feasible {
-                        stage_soft_candidate(
-                            &mut soft_pending[slot],
-                            search,
-                            QueuedSoftPose {
-                                epoch,
-                                proposal_index: proposal_idx,
-                                id: cand.candidate_id,
-                                pose: cand.pose.clone(),
-                                energy: cand.energy.search_objective,
-                                heavy_coords: cand.heavy_coords,
-                            },
-                        )?;
-                    } else {
-                        acct.proposals_infeasible += 1;
-                    }
-                } else if cand.feasible && geometry_valid(&cand) {
-                    if is_hard_donor_slot(slot) {
-                        update_best_pose(best, &cand);
-                        observe_hard(&cand);
-                        let event = if prefix_phase {
-                            LineageEvent::PrefixMc
-                        } else {
-                            LineageEvent::SuffixMc
-                        };
-                        lineage.emit(&cand, event, Some(epoch), None);
-                        if prefix_phase || diag.cooperative {
-                            diag.detail.offer(hard_bank, &cand)?;
-                        }
-                        hard_archive.push(CandidatePose {
-                            pose: cand.pose.clone(),
-                            ..cand
-                        });
-                    } else if !cell.is_steric() {
-                        stage_soft_candidate(
-                            &mut hard_refine_pending[slot],
-                            search,
-                            QueuedSoftPose {
-                                epoch,
-                                proposal_index: proposal_idx,
-                                id: cand.candidate_id,
-                                pose: cand.pose.clone(),
-                                energy: cand.energy.search_objective,
-                                heavy_coords: cand.heavy_coords,
-                            },
-                        )?;
-                    }
-                } else if !cand.feasible {
-                    acct.proposals_infeasible += 1;
-                }
-
-                let delta = cand.energy.search_objective - sw.energy.search_objective;
+                let energy = cand.energy;
+                let id = cand.candidate_id;
+                let pose = pools.observe(
+                    cand,
+                    None,
+                    epoch,
+                    prefix_phase,
+                    search,
+                    geometry_valid,
+                    observe_hard,
+                    lineage,
+                    acct,
+                    diag,
+                )?;
+                let delta = energy.search_objective - sw.energy.search_objective;
                 let accepted = if delta <= 0.0 {
                     true
                 } else if search.temperature_energy == 0.0 {
@@ -912,9 +1014,9 @@ fn run_factorial_inner(
                     acc_rng.next_f64_open01().ln() < (-delta / search.temperature_energy)
                 };
                 if accepted {
-                    lineage.accept(slot, cand.candidate_id);
-                    sw.pose = cand.pose;
-                    sw.energy = cand.energy;
+                    lineage.accept(slot, id);
+                    sw.pose = pose;
+                    sw.energy = energy;
                     acct.proposals_accepted_mc += 1;
                 } else {
                     acct.proposals_rejected_mc += 1;
@@ -928,20 +1030,18 @@ fn run_factorial_inner(
     };
 
     // Stage 2a: Prefix to 2/3 checkpoint.
-    run_mc_phase(
-        true,
-        &mut slots,
-        &mut hard_bank,
-        &mut hard_archive,
-        &mut soft_pending,
-        &mut hard_refine_pending,
-        &mut best,
-        acct,
-        diag,
-        outstanding,
-        lineage,
-        &mut next_id,
-    )?;
+    if !resident {
+        run_mc_phase(
+            true,
+            &mut slots,
+            &mut pools,
+            acct,
+            diag,
+            outstanding,
+            lineage,
+            &mut next_id,
+        )?;
+    }
 
     diag.checkpoint_evals = diag.search_work.joint_evaluations;
     if diag.cooperative && !acct.cancelled && !is_cancelled() {
@@ -949,7 +1049,8 @@ fn run_factorial_inner(
         // Unspent checkpoint reserve rolls into terminal promotion.
         let checkpoint_budget = diag.promotion_budget / 2;
         promote_pending(
-            &mut soft_pending,
+            &mut pools.soft_pending,
+            promotion_width,
             promotion,
             search,
             cell,
@@ -963,25 +1064,26 @@ fn run_factorial_inner(
             diag,
             acct,
             &mut next_id,
-            &mut best,
-            &mut hard_archive,
-            PromotionPass::Checkpoint(&mut hard_bank),
+            &mut pools.best,
+            &mut pools.hard_archive,
+            PromotionPass::Checkpoint(&mut pools.hard_bank),
         )?;
         // The promotion pass sorts by energy across epochs. Restore contiguous
         // chronological epoch groups before stage_soft_candidate appends again.
-        for queue in &mut soft_pending {
+        for queue in &mut pools.soft_pending {
             queue.sort_by(|a, b| a.epoch.cmp(&b.epoch).then_with(|| a.cmp_energy(b)));
         }
         diag.checkpoint_promotion_work = diag.promotion_work;
         diag.detail.checkpoint_promotions_attempted = diag.soft_promotions_attempted;
         diag.checkpoint_soft_promotions_qualified = diag.soft_promotions_qualified;
     }
-    diag.bank_size_at_checkpoint = hard_bank.len();
+    diag.bank_size_at_checkpoint = pools.hard_bank.csa.len();
 
+    let mut restarts = Vec::new();
     // Stage 2b: Checkpoint intervention on RECIPIENT_SLOTS ([0, 4, 8, 12]).
     if !acct.cancelled && !is_cancelled() {
-        let mut sorted_bank: Vec<_> = hard_bank.members().iter().collect();
-        sorted_bank.sort_by(|a, b| bank_energy_order(a, b));
+        let mut sorted_bank: Vec<_> = pools.hard_bank.csa.members().iter().enumerate().collect();
+        sorted_bank.sort_by(|(_, a), (_, b)| bank_energy_order(a, b));
 
         let mut fresh_poses = Vec::with_capacity(RECIPIENT_SLOTS.len());
         for (i, &slot) in RECIPIENT_SLOTS.iter().enumerate() {
@@ -1008,11 +1110,24 @@ fn run_factorial_inner(
             // In H1/S1, slots index 0 and 1 (slots 0, 4) restart fresh; indices 2 and 3 (slots 8, 12) use bank.
             let try_bank = cell.uses_bank() && idx >= FRESH_PREFIX;
             if try_bank {
-                if let Some(donor) = sorted_bank.get(bank_cursor) {
+                if let Some(&(index, donor)) = sorted_bank.get(bank_cursor) {
                     bank_cursor += 1;
                     slots[slot].pose = donor.pose.clone();
                     slots[slot].energy = donor.energy;
                     lineage.bank_restart(slot, donor);
+                    if resident {
+                        let (id, gradient_norm) = pools.hard_bank.gradients[index];
+                        if donor.candidate_id != id {
+                            return Err(SearchError::EvaluatorMismatch(
+                                "hard donor identity mismatch",
+                            ));
+                        }
+                        restarts.push(resident::HardRestart {
+                            slot,
+                            proposal_index: slots[slot].proposals_run,
+                            replacement: Some(resident::HardMinimum::new(donor, gradient_norm)),
+                        });
+                    }
                     diag.bank_restarts_applied += 1;
                     continue;
                 }
@@ -1045,6 +1160,21 @@ fn run_factorial_inner(
             charge_work(&mut diag.detail.fresh_restart, receipt.work);
             sw.remaining_suffix -= spent;
             diag.fresh_restarts_applied += 1;
+            let restart = if resident {
+                restarts.push(resident::HardRestart {
+                    slot,
+                    proposal_index: proposal_idx,
+                    replacement: None,
+                });
+                restarts.last_mut()
+            } else {
+                None
+            };
+            let gradient = if resident {
+                resident::checked_gradient(&receipt, search, torsions, heavy)?
+            } else {
+                None
+            };
             let Some(cand) =
                 diag.detail
                     .finish(receipt, denied, acct, &mut next_id, |outcome, cid| {
@@ -1063,8 +1193,14 @@ fn run_factorial_inner(
                 lineage.install(slot, &cand, fresh_source);
                 observe_hard(&cand);
                 lineage.emit(&cand, LineageEvent::FreshRestart, None, None);
-                update_best_pose(&mut best, &cand);
-                hard_archive.push(CandidatePose {
+                if let Some(restart) = restart {
+                    restart.replacement = Some(resident::HardMinimum::new(
+                        &cand,
+                        gradient.expect("successful solve"),
+                    ));
+                }
+                update_best_pose(&mut pools.best, &cand);
+                pools.hard_archive.push(CandidatePose {
                     pose: cand.pose.clone(),
                     ..cand
                 });
@@ -1084,27 +1220,43 @@ fn run_factorial_inner(
 
     // Stage 2c: Suffix after checkpoint.
     if !acct.cancelled && !is_cancelled() {
-        run_mc_phase(
-            false,
-            &mut slots,
-            &mut hard_bank,
-            &mut hard_archive,
-            &mut soft_pending,
-            &mut hard_refine_pending,
-            &mut best,
-            acct,
-            diag,
-            outstanding,
-            lineage,
-            &mut next_id,
-        )?;
+        if let Some(device) = explorer {
+            resident::run_epoch(
+                device,
+                Some(&restarts),
+                search,
+                torsions,
+                heavy,
+                geometry_valid,
+                observe_hard,
+                lineage,
+                &is_cancelled,
+                &mut slots,
+                &mut pools,
+                acct,
+                diag,
+                outstanding,
+                &mut next_id,
+            )?;
+        } else {
+            run_mc_phase(
+                false,
+                &mut slots,
+                &mut pools,
+                acct,
+                diag,
+                outstanding,
+                lineage,
+                &mut next_id,
+            )?;
+        }
     }
 
     // Stage 3: Terminal 15% hard promotion / refinement reserve.
     let queues = if cell.is_steric() {
-        &mut soft_pending
+        &mut pools.soft_pending
     } else {
-        &mut hard_refine_pending
+        &mut pools.hard_refine_pending
     };
     let spent_promotion = diag
         .promotion_work
@@ -1115,6 +1267,7 @@ fn run_factorial_inner(
     )?;
     promote_pending(
         queues,
+        promotion_width,
         promotion,
         search,
         cell,
@@ -1128,8 +1281,8 @@ fn run_factorial_inner(
         diag,
         acct,
         &mut next_id,
-        &mut best,
-        &mut hard_archive,
+        &mut pools.best,
+        &mut pools.hard_archive,
         PromotionPass::Terminal,
     )?;
 
@@ -1139,8 +1292,8 @@ fn run_factorial_inner(
         energy_window: search.energy_window,
         metric: search.rmsd_metric.clone(),
     };
-    diag.detail.hard_archive_entries = hard_archive.len();
-    let candidates = cluster_top_k(&hard_archive, &final_cfg)?;
+    diag.detail.hard_archive_entries = pools.hard_archive.len();
+    let candidates = cluster_top_k(&pools.hard_archive, &final_cfg)?;
     acct.cancelled |= is_cancelled();
     let budget_exhausted = !acct.cancelled
         && (diag.search_work.joint_evaluations + diag.promotion_work.joint_evaluations)
@@ -1157,14 +1310,14 @@ fn run_factorial_inner(
 
     Ok(McSearchResult {
         candidates,
-        best_search_pose: best,
+        best_search_pose: pools.best,
         stop_reason,
         accounting: acct.clone(),
     })
 }
 
 enum PromotionPass<'a> {
-    Checkpoint(&'a mut CsaBank),
+    Checkpoint(&'a mut HardBank),
     Terminal,
 }
 
@@ -1175,6 +1328,7 @@ enum PromotionPass<'a> {
 #[allow(clippy::too_many_arguments)]
 fn promote_pending(
     queues: &mut [Vec<QueuedSoftPose>; SLOTS],
+    resident_width: Option<usize>,
     promotion: &dyn PoseSearchEvaluator,
     search: &SearchConfig,
     cell: StericBankCell,
@@ -1199,41 +1353,62 @@ fn promote_pending(
     for q in queues.iter_mut() {
         q.sort_by(|a, b| b.cmp_energy(a));
     }
+    let width = resident_width.unwrap_or(1);
     let mut rem_promo = budget;
+    let mut starts = Vec::with_capacity(width);
+    let mut sources = Vec::with_capacity(width);
+    let mut next_slot = 0;
     while rem_promo > 0 && !acct.cancelled && !is_cancelled() {
-        let mut any = false;
-        for (slot, q) in queues.iter_mut().enumerate() {
-            if rem_promo == 0 || acct.cancelled || is_cancelled() {
-                if is_cancelled() {
-                    acct.cancelled = true;
-                }
+        // Every member of this round-robin prefix would get the same cap
+        // even if all prior solves spent their entire reservation. Only the
+        // next batch may use returned credit or a smaller final allowance.
+        let budget = rem_promo.min(search.local_opt.max_evaluations);
+        starts.clear();
+        sources.clear();
+        for _ in 0..width.min(rem_promo / budget) {
+            let Some(slot) = (next_slot..next_slot + SLOTS)
+                .map(|i| i % SLOTS)
+                .find(|&i| !queues[i].is_empty())
+            else {
                 break;
-            }
-            let Some(src) = q.pop() else {
-                continue;
             };
-            any = true;
-            let budget = rem_promo.min(search.local_opt.max_evaluations);
-            diag.soft_promotions_attempted += usize::from(cell.is_steric());
-            let (receipt, spent, denied) = optimize_slot(
-                promotion,
-                &src.pose,
-                &search.local_opt,
-                budget,
-                &mut diag.promotion_work,
-                outstanding,
-                is_cancelled,
-            )?;
-            rem_promo -= spent;
+            next_slot = (slot + 1) % SLOTS;
+            let src = queues[slot].pop().expect("nonempty promotion queue");
+            sources.push((slot, src.proposal_index, src.epoch, src.id));
+            starts.push(src.pose);
+        }
+        if starts.is_empty() {
+            break;
+        }
+        if is_cancelled() {
+            acct.cancelled = true;
+            break;
+        }
+        if cell.is_steric() {
+            diag.soft_promotions_attempted += starts.len();
+        }
+        let (receipts, spent) = optimize_reserved(
+            promotion,
+            &starts,
+            &search.local_opt,
+            budget,
+            &mut diag.promotion_work,
+            outstanding,
+        )?;
+        rem_promo -= spent;
+        for (&(slot, proposal, epoch, parent), receipt) in sources.iter().zip(receipts) {
+            let denied = acct.cancelled || receipt.evaluation_denied() || is_cancelled();
+            let gradient = if resident_width.is_some() {
+                resident::checked_gradient(&receipt, search, promotion.active_torsions(), heavy)?
+            } else {
+                None
+            };
             let Some(cand) = diag
                 .detail
                 .finish(receipt, denied, acct, next_id, |outcome, cid| {
-                    outcome_to_candidate(outcome, slot, src.proposal_index, cid, heavy, search)
+                    outcome_to_candidate(outcome, slot, proposal, cid, heavy, search)
                 })
             else {
-                if denied {
-                    break;
-                }
                 continue;
             };
             if cand.feasible && geometry_valid(&cand) {
@@ -1242,15 +1417,12 @@ fn promote_pending(
                 }
                 update_best_pose(best, &cand);
                 observe_hard(&cand);
-                lineage.emit(&cand, event, Some(src.epoch), Some(src.id));
+                lineage.emit(&cand, event, Some(epoch), Some(parent));
                 if let Some(bank) = bank.as_deref_mut() {
-                    diag.detail.offer(bank, &cand)?;
+                    diag.detail.offer(bank, &cand, gradient)?;
                 }
                 hard_archive.push(cand);
             }
-        }
-        if !any {
-            break;
         }
     }
 
