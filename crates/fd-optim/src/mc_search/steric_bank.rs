@@ -777,7 +777,13 @@ fn run_factorial_inner(
     let resident = explorer.is_some();
     // Only independent resident solves can be grouped. A cancellation
     // token retains one-at-a-time promotion so it can stop between solves.
-    let promotion_width = resident.then_some(if cancel.is_some() { 1 } else { SLOTS });
+    let promotion_width = explorer.as_ref().map(|device| {
+        if cancel.is_some() || !device.batch_promotions() {
+            1
+        } else {
+            SLOTS
+        }
+    });
 
     if let Some(device) = explorer.as_deref_mut() {
         resident::run_epoch(

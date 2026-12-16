@@ -52,6 +52,12 @@ impl HardMinimum {
 }
 
 pub trait ResidentExplorer {
+    /// A scalar reference can opt out of grouped hard solves without a
+    /// cancellation token. Promotion ordering and quotas stay unchanged.
+    fn batch_promotions(&self) -> bool {
+        true
+    }
+
     /// No evaluation is permitted here. None starts a new prefix. Some starts
     /// the suffix without touching soft walker state, RNGs or historical bests.
     /// Quotas are per-slot remaining work for this epoch, never a shared pool.

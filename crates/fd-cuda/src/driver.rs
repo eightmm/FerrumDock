@@ -120,6 +120,7 @@ pub struct CudaMemoryInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum McChunkMode {
     Legacy,
+    Steric,
     Warp1,
     Warp2,
     Warp4,
@@ -130,7 +131,7 @@ pub(crate) enum McChunkMode {
 impl McChunkMode {
     pub(crate) fn warps_per_block(self) -> u32 {
         match self {
-            Self::Legacy | Self::Warp4 => 4,
+            Self::Legacy | Self::Steric | Self::Warp4 => 4,
             Self::Warp1 => 1,
             Self::Warp2 => 2,
             Self::Warp8 => 8,
@@ -151,6 +152,8 @@ pub(crate) mod copy_trace {
         pub(crate) async_htod_copies: u32,
         pub(crate) async_dtoh_bytes: u64,
         pub(crate) async_dtoh_copies: u32,
+        pub(crate) sync_htod_bytes: u64,
+        pub(crate) sync_dtoh_bytes: u64,
         pub(crate) sync_htod_copies: u32,
         pub(crate) sync_dtoh_copies: u32,
     }
@@ -161,9 +164,41 @@ pub(crate) mod copy_trace {
             async_htod_copies: 0,
             async_dtoh_bytes: 0,
             async_dtoh_copies: 0,
+            sync_htod_bytes: 0,
+            sync_dtoh_bytes: 0,
             sync_htod_copies: 0,
             sync_dtoh_copies: 0,
         }) };
+    }
+
+    /// Successful driver calls on this thread. Allocation payloads are cumulative,
+    /// not peak memory, and sync counts exclude waits implicit in other calls.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) struct Activity {
+        pub(crate) device_allocations: u32,
+        pub(crate) device_bytes: usize,
+        pub(crate) pinned_allocations: u32,
+        pub(crate) pinned_bytes: usize,
+        pub(crate) launches: u32,
+        pub(crate) event_syncs: u32,
+        pub(crate) stream_syncs: u32,
+        pub(crate) context_syncs: u32,
+    }
+
+    thread_local! {
+        static ACTIVITY: Cell<Activity> = Cell::default();
+    }
+
+    pub(crate) fn take_activity() -> Activity {
+        ACTIVITY.with(Cell::take)
+    }
+
+    pub(super) fn record_activity(update: impl FnOnce(&mut Activity)) {
+        ACTIVITY.with(|cell| {
+            let mut activity = cell.get();
+            update(&mut activity);
+            cell.set(activity);
+        });
     }
 
     pub(crate) fn take() -> CopyTrace {
@@ -256,6 +291,16 @@ mod linux {
     type EventElapsed = unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> c_int;
     fn check(name: &'static str, code: i32) -> Result<(), CudaError> {
         if code == 0 {
+            #[cfg(test)]
+            copy_trace::record_activity(|t| match name {
+                "cuCtxSynchronize" => t.context_syncs += 1,
+                "cuEventSynchronize" => t.event_syncs += 1,
+                "cuStreamSynchronize" => t.stream_syncs += 1,
+                op if op == "cuLaunchKernel" || op.starts_with("cuLaunchKernel(") => {
+                    t.launches += 1
+                }
+                _ => {}
+            });
             Ok(())
         } else {
             Err(CudaError::DriverCallFailed {
@@ -1120,6 +1165,7 @@ mod linux {
             use crate::GridKernelMapping::ThreadPerPose;
 
             let (context, other, stream) = mock_launch_contexts();
+            let _ = copy_trace::take_activity();
             let grid = buffer(&context, 8);
             let input = |owner, len, ptr| {
                 let mut value = buffer(owner, len);
@@ -1189,6 +1235,13 @@ mod linux {
                 .iter()
                 .all(|b| !b.uses.is_complete(context.drain_epoch.get())));
             stream.synchronize().unwrap();
+            assert_eq!(
+                copy_trace::take_activity(),
+                copy_trace::Activity {
+                    stream_syncs: 1,
+                    ..Default::default()
+                }
+            );
             assert!(buffers
                 .iter()
                 .all(|b| b.uses.is_complete(context.drain_epoch.get())));
@@ -2219,7 +2272,8 @@ mod linux {
         crate::FdLocalOptSummaryF32,
         crate::heterogeneous::FdRaggedLocalOptPoseU32,
         crate::FdMcConfigF32,
-        crate::FdMcChainStateF32
+        crate::FdMcChainStateF32,
+        crate::mc::steric::observation::FdStericSolveF32
     );
     /// Each per-atom kernel fixes its parameter/output ABI and module symbol.
     pub(crate) trait ScoringSite: CudaValue {
@@ -2512,6 +2566,11 @@ mod linux {
                     code: -1,
                 });
             }
+            #[cfg(test)]
+            copy_trace::record_activity(|t| {
+                t.pinned_allocations += 1;
+                t.pinned_bytes += bytes;
+            });
             // SAFETY: cuMemAllocHost_v2 returns page-aligned writable host memory of `bytes`
             // bytes and all bit patterns of sealed `CudaValue` types are valid.
             unsafe {
@@ -2571,6 +2630,11 @@ mod linux {
             check("cuMemAlloc_v2", unsafe {
                 (context.driver.alloc)(&mut ptr, bytes)
             })?;
+            #[cfg(test)]
+            copy_trace::record_activity(|t| {
+                t.device_allocations += 1;
+                t.device_bytes += bytes;
+            });
             Ok(Self {
                 context,
                 ptr,
@@ -2625,7 +2689,10 @@ mod linux {
                 )
             })?;
             #[cfg(test)]
-            copy_trace::record(|t| t.sync_htod_copies += 1);
+            copy_trace::record(|t| {
+                t.sync_htod_copies += 1;
+                t.sync_htod_bytes += mem::size_of_val(values) as u64;
+            });
             Ok(())
         }
         pub fn copy_to_slice(&self, values: &mut [T]) -> Result<(), CudaError> {
@@ -2658,7 +2725,10 @@ mod linux {
                 )
             })?;
             #[cfg(test)]
-            copy_trace::record(|t| t.sync_dtoh_copies += 1);
+            copy_trace::record(|t| {
+                t.sync_dtoh_copies += 1;
+                t.sync_dtoh_bytes += mem::size_of_val(values) as u64;
+            });
             Ok(())
         }
         pub fn copy_from_pinned_async(
@@ -4408,6 +4478,7 @@ mod linux {
         fn symbol(self) -> &'static str {
             match self {
                 Self::Legacy => "fd_vina_mc_chunk_f32",
+                Self::Steric => "fd_vina_steric_mc_chunk_f32",
                 Self::Warp1 | Self::Warp2 | Self::Warp4 | Self::Warp8 => {
                     "fd_vina_mc_chunk_warp_f32"
                 }
@@ -4431,7 +4502,12 @@ mod linux {
                     "invalid MC chunk launch dimensions",
                 ));
             }
-            let shared_bytes = if self != Self::Legacy && num_atoms <= 64 {
+            if self == Self::Steric && num_chains != 16 {
+                return Err(CudaError::InvalidInput(
+                    "steric MC requires exactly 16 slots",
+                ));
+            }
+            let shared_bytes = if !matches!(self, Self::Legacy | Self::Steric) && num_atoms <= 64 {
                 // Contiguous atoms, then per-warp coordinates, then per-warp gradients.
                 num_atoms
                     .checked_mul(warps * 2 * VEC3_BYTES + ATOM_BYTES)
@@ -4477,6 +4553,9 @@ mod linux {
             &self,
             stream: &CudaStream,
             grid: &CudaBuffer<f32>,
+            repulsion: Option<&CudaBuffer<f32>>,
+            observations: Option<&crate::mc::steric::observation::ObservationBuffers>,
+            config: &crate::FdMcConfigF32,
             header: &CudaBuffer<crate::FdGridHeaderF32>,
             atoms: &CudaBuffer<crate::FdLocalOptAtomF32>,
             joints: &CudaBuffer<crate::FdTorsionJointU32>,
@@ -4526,7 +4605,31 @@ mod linux {
                 .and_then(|n| n.checked_mul(num_chains as usize))
                 .ok_or(CudaError::InvalidInput("mc hessian work overflow"))?;
             let nc = num_chains as usize;
-            if num_atoms == 0
+            let (mut p_log, mut p_angles) = if let Some(log) = observations {
+                let (count, angles) = crate::mc::steric::observation::shape(
+                    config.chunk_steps,
+                    config.max_init_attempts,
+                    num_torsions as usize,
+                )?;
+                if self.mode != McChunkMode::Steric
+                    || log.entries.len < count
+                    || log.angles.len < angles.max(1)
+                    || !Arc::ptr_eq(context, &log.entries.context)
+                    || !Arc::ptr_eq(context, &log.angles.context)
+                {
+                    return Err(CudaError::InvalidInput(
+                        "invalid steric observation buffers",
+                    ));
+                }
+                (log.entries.ptr, log.angles.ptr)
+            } else {
+                (0, 0)
+            };
+            if (self.mode == McChunkMode::Steric) != repulsion.is_some()
+                || repulsion.is_some_and(|r| {
+                    r.len != grid.len || r.ptr == grid.ptr || !Arc::ptr_eq(context, &r.context)
+                })
+                || num_atoms == 0
                 || num_chains == 0
                 || header.len != 1
                 || weights.len != 1
@@ -4648,6 +4751,7 @@ mod linux {
             );
             let (mut na, mut nt, mut np, mut nchains) =
                 (num_atoms, num_torsions, num_pairs, num_chains);
+            let mut p_repulsion = repulsion.map_or(0, |r| r.ptr);
             let mut args = [
                 (&mut p_grid as *mut u64).cast(),
                 (&mut p_hdr as *mut u64).cast(),
@@ -4679,6 +4783,9 @@ mod linux {
                 (&mut nt as *mut u32).cast(),
                 (&mut np as *mut u32).cast(),
                 (&mut nchains as *mut u32).cast(),
+                (&mut p_repulsion as *mut u64).cast(),
+                (&mut p_log as *mut u64).cast(),
+                (&mut p_angles as *mut u64).cast(),
             ];
             context.launch_limits.check(
                 geometry.blocks,
@@ -4686,7 +4793,7 @@ mod linux {
                 geometry.threads,
                 geometry.shared_bytes,
             )?;
-            stream.track_submission(&[
+            let resources = [
                 self.function.module_uses(),
                 &grid.uses,
                 &header.uses,
@@ -4714,11 +4821,21 @@ mod linux {
                 &work_atom_grads.uses,
                 &work_vecs.uses,
                 &work_hessian.uses,
-            ])?;
-            // SAFETY: Both MC entry points share this ABI. The bound mode supplies the
-            // matching block geometry and shared memory, every buffer shares the active
-            // context and satisfies checked stride bounds, and callers synchronize the
-            // stream before reading/releasing buffers.
+            ];
+            let log_uses = observations
+                .into_iter()
+                .flat_map(|log| [&log.entries.uses, &log.angles.uses]);
+            stream.track_resources(
+                resources
+                    .into_iter()
+                    .chain(repulsion.map(|r| &r.uses))
+                    .chain(log_uses),
+            )?;
+            // SAFETY: Only Steric reads the three trailing pointers. The paired
+            // lattice matches the hard header. The host config just enqueued on
+            // this stream determines both checked log strides, or both pointers
+            // are null. Every buffer shares the context and is leased through
+            // stream completion. The bound mode determines the launch shape.
             check("cuLaunchKernel", unsafe {
                 (context.driver.launch)(
                     self.function.handle,
@@ -4777,6 +4894,16 @@ mod linux {
 
         #[test]
         fn mc_launch_geometry_rejects_invalid_dimensions() {
+            let steric = McChunkMode::Steric;
+            assert_eq!(steric.symbol(), "fd_vina_steric_mc_chunk_f32");
+            let launch = steric.geometry(64, 16).unwrap();
+            assert_eq!(
+                (launch.blocks, launch.threads, launch.shared_bytes),
+                (4, 128, 0)
+            );
+            for count in [0, 1, 15, 17, u32::MAX] {
+                assert!(steric.geometry(64, count).is_err());
+            }
             let mode = McChunkMode::Warp1;
             assert!(mode.geometry(1, 0).is_err());
             assert!(mode.geometry(0, 1).is_err());

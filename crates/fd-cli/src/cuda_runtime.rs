@@ -54,6 +54,21 @@ pub fn build_box_clamped_vina_grid(
     Ok((grid, nodes, timing))
 }
 
+/// Construct both cooperative grids with a single lattice and the
+/// receptor site conversion used by ordinary molecular CUDA docking.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub fn build_cuda_steric_grid(
+    session: &CudaSession,
+    system: &MolecularSystem,
+    spacing: f64,
+) -> InputResult<(fd_cuda::GpuStericGrid, [usize; 3], [PairBatchTiming; 2])> {
+    let (header, nodes) = cuda_grid_header(system, spacing)?;
+    let sites = receptor_sites(system, CudaScoringProfile::Vina)?;
+    let (pair, times) = fd_cuda::GpuStericGrid::build(session, header, &sites)
+        .map_err(|e| exec_err(format!("CUDA steric grid build failed: {e}")))?;
+    Ok((pair, nodes, times))
+}
+
 fn receptor_sites(
     system: &MolecularSystem,
     profile: CudaScoringProfile,

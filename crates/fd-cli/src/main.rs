@@ -170,8 +170,10 @@ inputs, other resident or CUDA population search, candidate tracing,
 --init-sampler halton. Search preconditioning is also incompatible. This list
 is not exhaustive. Screen does not accept the flag.
 Experimental --policy-preset steric-cooperative-v1 requires an explicit
---search-evaluation-budget N of at least 37. Use CPU Vina, opt00, one seed,
+--search-evaluation-budget N of at least 37. Use Vina, opt00, one seed,
 16 walkers and direct RMSD. Omit --mc-steps and direct refinement.
+Select --backend cpu or one CUDA device on 64-bit Linux. The cooperative
+preset selects resident CUDA execution automatically.
 Only the hard objective admits poses to the output.
 --restraints-json adds CPU search restraints. --init-sampler halton uses a
 seeded Halton cohort with one initialization attempt per start.
@@ -588,7 +590,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("CPU FP64 fixed-atom opt00 conformer minimization and sample-relative GeometryModel energies (minimize_geometry_fixed, relative_energy): library-only");
     println!("CPU FP64 joint side-chain refinement (JointSidechainOracle new_groups): the dock --ensemble-joint-refine CLI is CPU only and refines the ligand with one or two qualified single-chi SER, CYS, THR or VAL side chains, and counts attempted optimizer and oracle evaluations on rejected rows");
     println!("Automatic pocket proposal (dock --pocket auto): opt-in CPU Vina for 1 to 8 bounded enclosed receptor cavities with explicit MC start allocation");
-    println!("Experimental CPU steric-cooperative-v1 search (run_steric_cooperative) supports one prepared Vina pair, one seed and 16 opt00 walkers. Hard-reference promotion shares the search budget. CUDA and screen are unsupported");
+    println!("Experimental steric-cooperative-v1 search supports one prepared Vina pair, one seed and 16 opt00 walkers on CPU or one CUDA device. Hard-reference promotion shares the search budget. CUDA uses resident epochs on 64-bit Linux. Screen is unsupported");
     println!(
         "CUDA backend build status: implemented={}, reason=\"{}\"",
         cuda.implemented, cuda.reason

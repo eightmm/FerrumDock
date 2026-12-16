@@ -17,6 +17,7 @@ use crate::writer::{bond_source_label, hydrogen_policy_label, PoseOutputRecord};
 mod build_receipt;
 
 pub const RUN_MANIFEST_SCHEMA: &str = "fd-dock-run-v1";
+pub(crate) const RESIDENT_MC_EXECUTION: &str = "resident-mc";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunStatus {
@@ -226,18 +227,36 @@ pub struct RefinementSelection {
     pub rmsd_cutoff_angstrom: f64,
 }
 
+/// Successful interval and checkpoint copies only. Grid builds, one-time
+/// molecular uploads and hard solves have separate timing boundaries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StericTransfers {
+    pub device_payload_bytes: u64,
+    pub interval_launches: usize,
+    pub interval_htod_bytes: u64,
+    pub interval_dtoh_bytes: u64,
+    pub observation_bytes: u64,
+    pub checkpoint_bytes: usize,
+    pub checkpoint_copies: u32,
+    pub checkpoint_upload_ns: u64,
+    pub hard_solve_batches: usize,
+    pub device_evaluations: u64,
+}
+
 /// Measured cooperative work. Only the resolved recipe and cap enter run identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StericSummary {
     pub diagnostics: fd_optim::StericBankDiagnostics,
     pub accounting: fd_optim::mc_search::SearchAccounting,
     pub repulsion_grid_bytes: usize,
+    pub transfers: Option<StericTransfers>,
 }
 
 /// Opt-in search features recorded in the manifest. All-default values emit
 /// nothing and leave `config_sha256` unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchOptInSummary {
+    pub steric_control: bool,
     pub admit_final_current: bool,
     pub device_diversity: bool,
     pub restraint_count: usize,
@@ -255,6 +274,7 @@ pub struct SearchOptInSummary {
 impl Default for SearchOptInSummary {
     fn default() -> Self {
         Self {
+            steric_control: false,
             admit_final_current: false,
             device_diversity: false,
             restraint_count: 0,
@@ -330,6 +350,7 @@ pub struct RunManifestInput {
 pub enum ManifestWriteError {
     NonFinite(&'static str),
     InvalidCooperativeReceipt,
+    InvalidStericControl,
     InvalidRefinementCount { poses: usize, refinements: usize },
     OutputExists(String),
     LaunchInterface(&'static str),
@@ -341,6 +362,7 @@ impl std::fmt::Display for ManifestWriteError {
         match self {
             Self::NonFinite(field) => write!(f, "cannot serialize non-finite {field} to JSON/TSV"),
             Self::InvalidCooperativeReceipt => write!(f, "inconsistent steric cooperative effort receipt"),
+            Self::InvalidStericControl => write!(f, "inconsistent CUDA steric control or grid projection"),
             Self::InvalidRefinementCount { poses, refinements } => write!(
                 f,
                 "pose refinement count {refinements} does not match pose count {poses}"
@@ -665,6 +687,65 @@ fn write_cooperative_summary(
         out,
         "    \"slot_lambdas_repeating\": {REPLICA_LAMBDAS_V2:?},"
     );
+    if let Some(t) = &summary.transfers {
+        let intended = work
+            .initialization
+            .joint_evaluations
+            .checked_add(work.mutation.joint_evaluations)
+            .ok_or_else(invalid)?;
+        if u64::try_from(intended).ok() != Some(t.device_evaluations)
+            || t.interval_launches == 0
+            || t.observation_bytes > t.interval_dtoh_bytes
+            || t.device_payload_bytes == 0
+            || (t.checkpoint_bytes == 0) != (t.checkpoint_copies == 0)
+        {
+            return Err(invalid());
+        }
+        let _ = writeln!(out, "    \"resident_epochs\": {{");
+        let _ = writeln!(
+            out,
+            "      \"device_payload_bytes\": {},",
+            t.device_payload_bytes
+        );
+        let _ = writeln!(out, "      \"interval_launches\": {},", t.interval_launches);
+        let _ = writeln!(
+            out,
+            "      \"interval_htod_bytes\": {},",
+            t.interval_htod_bytes
+        );
+        let _ = writeln!(
+            out,
+            "      \"interval_dtoh_bytes\": {},",
+            t.interval_dtoh_bytes
+        );
+        let _ = writeln!(
+            out,
+            "      \"observation_bytes_included\": {},",
+            t.observation_bytes
+        );
+        let _ = writeln!(
+            out,
+            "      \"checkpoint_htod_bytes\": {},",
+            t.checkpoint_bytes
+        );
+        let _ = writeln!(out, "      \"checkpoint_copies\": {},", t.checkpoint_copies);
+        let _ = writeln!(
+            out,
+            "      \"checkpoint_upload_ns\": {},",
+            t.checkpoint_upload_ns
+        );
+        let _ = writeln!(
+            out,
+            "      \"hard_solve_batches\": {},",
+            t.hard_solve_batches
+        );
+        let _ = writeln!(
+            out,
+            "      \"exploration_device_evaluations\": {}",
+            t.device_evaluations
+        );
+        let _ = writeln!(out, "    }},");
+    }
     let (fresh, bank) = RECIPIENT_SLOTS.split_at(FRESH_PREFIX);
     let _ = writeln!(
         out,
@@ -891,6 +972,28 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
             input.opt_ins.precondition
         );
     }
+    let cooperative = input.search_execution == fd_optim::STERIC_COOPERATIVE_V1;
+    let projects_to_box = input.backend == "cuda" && (cooperative || input.opt_ins.steric_control);
+    if projects_to_box && input.opt_ins.search_evaluation_budget.is_none() {
+        return Err(ManifestWriteError::InvalidStericControl);
+    }
+    let control = if input.opt_ins.steric_control {
+        if !projects_to_box || (!cooperative && input.search_execution != RESIDENT_MC_EXECUTION) {
+            return Err(ManifestWriteError::InvalidStericControl);
+        }
+        let name = if cooperative {
+            "serial-promotion"
+        } else {
+            "projected-mc"
+        };
+        let _ = write!(config_canonical, "|steric_control={name}");
+        Some(name)
+    } else {
+        None
+    };
+    if projects_to_box {
+        config_canonical.push_str("|grid_projection=search-box-v1");
+    }
     if let Some(budget) = input.opt_ins.search_evaluation_budget {
         let _ = write!(config_canonical, "|search_eval_budget={budget}");
     }
@@ -994,6 +1097,12 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         "    \"rotational_weight\": {:.6},",
         VINA_ROTATIONAL_WEIGHT
     );
+    if let Some(name) = control {
+        let _ = writeln!(out, "    \"steric_control\": \"{name}\",");
+    }
+    if projects_to_box {
+        let _ = writeln!(out, "    \"grid_projection\": \"search-box-v1\",");
+    }
     let _ = writeln!(out, "    \"grid_spacing_angstrom\": {:.6},", spacing);
     let _ = write!(
         out,
@@ -1788,6 +1897,7 @@ mod tests {
                 ..Default::default()
             },
             repulsion_grid_bytes: 1024,
+            transfers: None,
         };
         let mut text = String::new();
         let effort = EffortSummary {
@@ -2139,6 +2249,23 @@ mod tests {
                 .trim()
                 .to_owned()
         };
+        let mut projected = base.clone();
+        projected.opt_ins.steric_control = true;
+        assert!(matches!(
+            format_manifest_json(&projected),
+            Err(ManifestWriteError::InvalidStericControl)
+        ));
+        projected.opt_ins.search_evaluation_budget = Some(4096);
+        let control = format_manifest_json(&projected).unwrap();
+        assert!(control.contains(r#""steric_control": "projected-mc""#));
+        assert!(control.contains(r#""grid_projection": "search-box-v1""#));
+        projected.opt_ins.steric_control = false;
+        let unchanged = format_manifest_json(&projected).unwrap();
+        assert!(!unchanged.contains("grid_projection"));
+        assert_ne!(
+            extract(&unchanged, "\"config_sha256\""),
+            extract(&control, "\"config_sha256\"")
+        );
         assert_ne!(
             extract(&host_json, "\"config_sha256\""),
             extract(&res_json, "\"config_sha256\"")

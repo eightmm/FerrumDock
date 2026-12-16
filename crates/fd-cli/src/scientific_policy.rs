@@ -231,7 +231,7 @@ pub enum PolicyPreset {
     LegacyV1,
     /// CUDA resident MC with wide populations and shallow chains.
     ResidentWideV1,
-    /// Opt-in single-seed CPU Vina with a fixed cooperative recipe.
+    /// Opt-in single-seed Vina with a fixed cooperative recipe.
     StericCooperativeV1,
 }
 
@@ -266,14 +266,18 @@ impl PolicyPreset {
         profile: ScoringProfileId,
     ) -> Result<(), String> {
         if self == Self::StericCooperativeV1
-            && (backend != Backend::Cpu
-                || search_strategy != "mc"
-                || profile != ScoringProfileId::Vina)
+            && (search_strategy != "mc" || profile != ScoringProfileId::Vina)
         {
             return Err(format!(
-                "{} requires --backend cpu, --search-strategy mc and --scoring vina",
+                "{} requires --search-strategy mc and --scoring vina",
                 self.id()
             ));
+        }
+        if self == Self::StericCooperativeV1
+            && backend == Backend::Cuda
+            && !cfg!(all(target_os = "linux", target_pointer_width = "64"))
+        {
+            return Err(format!("{} on CUDA requires 64-bit Linux", self.id()));
         }
         if self == Self::ResidentWideV1 {
             if backend != Backend::Cuda {
