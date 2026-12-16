@@ -40,10 +40,14 @@ impl GpuStericGrid {
             cutoff: weights.cutoff,
             ..FdVinaWeightsF32::default()
         };
-        let (hard, reference_time) =
-            session.build_grid_on_device(header, sites, weights, profile)?;
-        let (repulsion, correction_time) =
-            session.build_grid_on_device(header, sites, repulsion_only, profile)?;
+        let (hard, reference_time) = session.build_box_clamped_vina_grid(header, sites)?;
+        let (repulsion, correction_time) = session.build_grid_with_projection(
+            header,
+            sites,
+            repulsion_only,
+            profile,
+            GridProjection::SearchBox,
+        )?;
         Ok((Self { hard, repulsion }, [reference_time, correction_time]))
     }
 
@@ -58,7 +62,9 @@ impl GpuStericGrid {
     }
 
     pub(crate) fn checked_repulsion(&self) -> Result<&GpuReceptorGrid, CudaError> {
-        if self.hard.grid_header() != self.repulsion.grid_header() {
+        if self.hard.grid_header() != self.repulsion.grid_header()
+            || self.hard.projection != self.repulsion.projection
+        {
             return Err(CudaError::InvalidInput("steric grid lattice mismatch"));
         }
         Ok(&self.repulsion)
@@ -76,7 +82,13 @@ impl GpuStericGrid {
     ) -> Result<PoseGridBatchResult, CudaError> {
         let weights = CudaScoringProfile::Vina.default_weights();
         validate_batch(atoms, pairs, weights, coords, lambdas.len())?;
-        validate_steric_batch(self.hard.grid_header(), atoms, coords, lambdas)?;
+        validate_steric_batch(
+            self.hard.grid_header(),
+            self.hard.projection,
+            atoms,
+            coords,
+            lambdas,
+        )?;
         let correction = lambdas
             .iter()
             .any(|&v| v != 1.0)
@@ -97,6 +109,7 @@ impl GpuStericGrid {
 
 fn validate_steric_batch(
     h: FdGridHeaderF32,
+    projection: GridProjection,
     atoms: &[FdLigandAtomTemplateF32],
     coords: &[FdVec3F32],
     lambdas: &[f32],
@@ -109,6 +122,9 @@ fn validate_steric_batch(
             || CudaScoringProfile::xs_flags(a.type_id) != Some(a.flags)
     }) {
         return Err(CudaError::InvalidInput("steric grid needs Vina atom types"));
+    }
+    if projection == GridProjection::SearchBox {
+        return Ok(());
     }
     // CPU grids clamp at the search box. Legacy CUDA grids clamp at the
     // lattice endpoints, which may include a partial extra cell. Reject
