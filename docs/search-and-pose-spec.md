@@ -467,6 +467,24 @@ remain eligible for final clustering independently of bank replacement.
 The output uses the original hard objective. No replica swap or equilibrium
 interpretation applies. [CLI and accounting](cli-and-artifacts.md#experimental-cpu-cooperative-docking)
 
+For offline analysis of losses during final selection, the private CPU
+diagnostic `--audit-steric-hard-poses` requires `--audit-steric-lineage`.
+It adds a tab-separated `FD_STERIC_HARD_POSE` prefix and one JSON record
+per eligible hard candidate on stderr. Version 1 records the seed, ligand
+identity hash, candidate ID, ordered heavy-atom serials and corresponding
+FP64 coordinates in the receptor frame (Å). This includes candidates
+excluded during final clustering. Each coordinate row immediately follows
+its lineage row. Version 1 requires a direct 2 Å clustering cutoff with
+no energy window. Soft proposals are outside this trace.
+The lineage switch alone keeps coordinates private.
+
+Treat stderr with this diagnostic as structure data. Use one successful
+command per trace, pair each row with its lineage by seed, ligand identity
+hash and candidate ID, and check the count against `hard_archive_entries`.
+An interrupted trace can be incomplete. Evaluate reference distances
+offline after the run. The search and selection never use the distance
+to the crystal pose.
+
 ## 9. Candidate diversity and final pose output
 
 ### 9.1 RMSD in the fixed receptor frame

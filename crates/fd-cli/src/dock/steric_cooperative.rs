@@ -11,27 +11,59 @@ use std::cell::RefCell;
 use std::io::{self, Write};
 
 pub(super) const LINEAGE_FLAG: &str = "--audit-steric-lineage";
+pub(super) const HARD_POSES_FLAG: &str = "--audit-steric-hard-poses";
 const LINEAGE_PREFIX: &str = "FD_STERIC_LINEAGE\t";
+const HARD_POSE_PREFIX: &str = "FD_STERIC_HARD_POSE\t";
 
-/// Writes one line per observed hard candidate. After the first failure it
-/// stops writing and reports that failure from `finish`.
+/// The optional coordinate record and its lineage share one bounded write
+/// buffer. The first failure suppresses further writes until `finish`.
 struct LineageSink<W: Write> {
     writer: RefCell<io::Result<W>>,
+    heavy_serials: Option<Vec<u32>>,
 }
 
 impl<W: Write> LineageSink<W> {
-    fn new(out: W) -> Self {
+    fn new(out: W, heavy_serials: Option<Vec<u32>>) -> Self {
         Self {
             writer: RefCell::new(Ok(out)),
+            heavy_serials,
         }
     }
 
     fn observe(&self, cand: &CandidatePose, lineage: &HardLineage) {
         let mut writer = self.writer.borrow_mut();
         let Ok(out) = &mut *writer else { return };
-        if let Err(error) = line(cand, lineage).and_then(|text| out.write_all(text.as_bytes())) {
+        if let Err(error) = self.write_candidate(out, cand, lineage) {
             *writer = Err(error);
         }
+    }
+
+    fn write_candidate(
+        &self,
+        out: &mut W,
+        cand: &CandidatePose,
+        l: &HardLineage,
+    ) -> io::Result<()> {
+        let mut buf = line(cand, l)?.into_bytes();
+        if let Some(serials) = &self.heavy_serials {
+            let coords = &cand.heavy_coords;
+            if coords.is_empty()
+                || serials.len() != coords.len()
+                || !coords.iter().all(|p| p.is_finite())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid heavy coordinates in hard pose trace",
+                ));
+            }
+            write!(
+                buf,
+                "{HARD_POSE_PREFIX}{{\"version\":1,\"seed\":{},\"ligand_identity_hash\":{},\"candidate_id\":{},\"heavy_serials\":{serials:?},\"heavy_coords\":[",
+                l.seed, l.ligand_identity_hash, cand.candidate_id
+            )?;
+            candidate_audit::finish_coords(&mut buf, coords)?;
+        }
+        out.write_all(&buf)
     }
 
     fn finish(self) -> io::Result<()> {
@@ -81,6 +113,17 @@ fn line(cand: &CandidatePose, l: &HardLineage) -> io::Result<String> {
         ))
 }
 
+// A v1 trace attributes every visited omission to a nearby representative.
+// An energy window would also discard candidates before that distance test.
+fn validate_trace_selection(search: &SearchConfig) -> Result<(), (u8, String)> {
+    if search.energy_window.is_some() || search.archive_rmsd_cutoff != 2.0 {
+        return Err(usage_err(format!(
+            "{HARD_POSES_FLAG} requires a 2 angstrom cutoff and no energy window"
+        )));
+    }
+    Ok(())
+}
+
 impl PreparedDock {
     pub(super) fn search_cooperative(
         &self,
@@ -98,6 +141,9 @@ impl PreparedDock {
                 "{STERIC_COOPERATIVE_V1} requires Vina, opt00 and direct RMSD"
             ))
             .into());
+        }
+        if self.cfg.opt_ins.audit_steric_hard_poses {
+            validate_trace_selection(search)?;
         }
         let cap = search.max_total_evaluations.ok_or_else(|| {
             usage_err(format!(
@@ -142,11 +188,15 @@ impl PreparedDock {
                 )
                 .is_ok_and(|g| g.valid)
         };
-        let lineage = self
-            .cfg
-            .opt_ins
-            .audit_steric_lineage
-            .then(|| LineageSink::new(io::stderr()));
+        let lineage = self.cfg.opt_ins.audit_steric_lineage.then(|| {
+            let serials = self.cfg.opt_ins.audit_steric_hard_poses.then(|| {
+                self.heavy_indices
+                    .iter()
+                    .map(|&i| self.ligand.atoms[i].raw.serial)
+                    .collect()
+            });
+            LineageSink::new(io::stderr(), serials)
+        });
         let result = match &lineage {
             Some(sink) => run_steric_cooperative_with_lineage(
                 evaluators,
@@ -163,7 +213,13 @@ impl PreparedDock {
         let lineage_error = lineage.and_then(|sink| sink.finish().err());
         let lineage_note = lineage_error
             .as_ref()
-            .map(|e| format!(" ({LINEAGE_FLAG} write failed: {e})"))
+            .map(|e| {
+                if self.cfg.opt_ins.audit_steric_hard_poses {
+                    format!(" ({HARD_POSES_FLAG} trace failed: {e})")
+                } else {
+                    format!(" ({LINEAGE_FLAG} write failed: {e})")
+                }
+            })
             .unwrap_or_default();
         let search_ms = start.elapsed().as_secs_f64() * 1000.0;
         let observed = walkers
@@ -277,12 +333,44 @@ mod tests {
     #[test]
     fn cooperative_lineage_write_failure_is_sticky_and_reported() {
         let writes = std::cell::Cell::new(0);
-        let sink = LineageSink::new(Broken(&writes));
+        let sink = LineageSink::new(Broken(&writes), None);
         for _ in 0..2 {
             sink.observe(&candidate(), &lineage());
         }
         assert_eq!(writes.get(), 1, "writing stops after the failure");
         assert_eq!(sink.finish().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn cooperative_lineage_pose_trace_requires_unwindowed_selection() {
+        let bounds = SearchBoxBounds::new(Vec3::ZERO, Vec3::new(12.0, 12.0, 12.0)).unwrap();
+        let mut search = base_search_config(bounds, 42, 0, 16, 1, 9);
+        validate_trace_selection(&search).unwrap();
+        search.energy_window = Some(3.0);
+        assert!(validate_trace_selection(&search).is_err());
+        search.energy_window = None;
+        search.archive_rmsd_cutoff = 1.5;
+        assert!(validate_trace_selection(&search).is_err());
+    }
+
+    #[test]
+    fn cooperative_lineage_rejects_invalid_pose_data_before_writing_either_record() {
+        for coords in [
+            Vec::new(),
+            vec![fd_core::Vec3::new(0.0, f64::INFINITY, 1.0)],
+            vec![fd_core::Vec3::new(0.0, 1.0, 2.0); 2],
+        ] {
+            let mut buf = Vec::new();
+            let sink = LineageSink::new(&mut buf, Some(vec![8]));
+            let mut c = candidate();
+            c.heavy_coords = coords;
+            sink.observe(&c, &lineage());
+            assert_eq!(
+                sink.finish().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(buf.is_empty());
+        }
     }
 
     #[test]
@@ -294,6 +382,20 @@ mod tests {
         assert!(text.contains("\"parent_id\":null,\"original_walker\":"));
         assert!(text.contains("\"source_epoch\":null,"));
         assert!(text.contains("\"search_objective\":-1.5}"));
+        let mut buf = Vec::new();
+        let sink = LineageSink::new(&mut buf, Some(vec![8]));
+        c.heavy_coords = vec![fd_core::Vec3::new(1.0 + f64::EPSILON, 0.0, -0.125)];
+        sink.observe(&c, &lineage());
+        sink.finish().unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        assert_eq!(
+            output.strip_prefix(&text).unwrap(),
+            concat!(
+                "FD_STERIC_HARD_POSE\t{\"version\":1,\"seed\":18446744073709551615,",
+                "\"ligand_identity_hash\":1,\"candidate_id\":7,\"heavy_serials\":[8],",
+                "\"heavy_coords\":[[1.0000000000000002,0.0,-0.125]]}\n"
+            )
+        );
         c.energy.search_objective = f64::NAN;
         assert_eq!(
             line(&c, &lineage()).unwrap_err().kind(),

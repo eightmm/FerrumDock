@@ -2031,6 +2031,7 @@ pub(crate) struct SearchOptIns {
     pub(crate) audit_resident_candidates: bool,
     pub(crate) audit_every_step: bool,
     pub(crate) audit_steric_lineage: bool,
+    pub(crate) audit_steric_hard_poses: bool,
     pub(crate) admit_final_current: bool,
     pub(crate) parquet_dir: Option<PathBuf>,
     /// `--result-schema v1`: publish canonical `fd-result-v1` instead of the preview.
@@ -7387,13 +7388,14 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
                 "{STERIC_COOPERATIVE_V1} requires one prepared Vina pair and one pocket"
             )));
         }
-        if args
-            .iter()
-            .any(|arg| arg == steric_cooperative::LINEAGE_FLAG)
-        {
+        if let Some(flag) = args.iter().find(|arg| {
+            matches!(
+                arg.as_str(),
+                steric_cooperative::LINEAGE_FLAG | steric_cooperative::HARD_POSES_FLAG
+            )
+        }) {
             return Err(usage_err(format!(
-                "{} requires one prepared Vina pair and one pocket",
-                steric_cooperative::LINEAGE_FLAG
+                "{flag} requires one prepared Vina pair and one pocket"
             )));
         }
         if args.iter().any(|arg| arg == SEARCH_EVALUATION_BUDGET_FLAG) {
@@ -8267,6 +8269,7 @@ fn parse_search_opt_ins(
         audit_resident_candidates: false,
         audit_every_step: false,
         audit_steric_lineage: false,
+        audit_steric_hard_poses: false,
         admit_final_current: false,
         parquet_dir: None,
         canonical_results: false,
@@ -8332,6 +8335,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         candidate_audit::EVERY_STEP_FLAG,
         candidate_audit::FINAL_BANK_FLAG,
         steric_cooperative::LINEAGE_FLAG,
+        steric_cooperative::HARD_POSES_FLAG,
         "--overwrite",
         "--resident-mc",
         "--resident-csa",
@@ -8772,6 +8776,14 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     opt_ins.audit_every_step = flag_set.contains(candidate_audit::EVERY_STEP_FLAG);
     opt_ins.admit_final_current = flag_set.contains(candidate_audit::FINAL_BANK_FLAG);
     opt_ins.audit_steric_lineage = flag_set.contains(steric_cooperative::LINEAGE_FLAG);
+    opt_ins.audit_steric_hard_poses = flag_set.contains(steric_cooperative::HARD_POSES_FLAG);
+    if opt_ins.audit_steric_hard_poses && !opt_ins.audit_steric_lineage {
+        return Err(usage_err(format!(
+            "{} requires {}",
+            steric_cooperative::HARD_POSES_FLAG,
+            steric_cooperative::LINEAGE_FLAG
+        )));
+    }
     if opt_ins.audit_steric_lineage
         && !(cooperative
             && backend == BackendKind::Cpu
@@ -10304,7 +10316,12 @@ mod tests {
             let args = [&coop[..], &[steric_cooperative::LINEAGE_FLAG], extra].concat();
             parse_dock_args(&base_args(&args))
         };
-        assert!(with(&[]).unwrap().opt_ins.audit_steric_lineage);
+        let origins = with(&[]).unwrap().opt_ins;
+        assert!(origins.audit_steric_lineage && !origins.audit_steric_hard_poses);
+        let poses = steric_cooperative::HARD_POSES_FLAG;
+        assert!(with(&[poses]).unwrap().opt_ins.audit_steric_hard_poses);
+        assert!(parse_dock_args(&base_args(&[&coop[..], &[poses]].concat())).is_err());
+        assert!(with(&[poses, poses]).is_err());
         assert!(
             !parse_dock_args(&base_args(&coop))
                 .unwrap()
@@ -10317,6 +10334,7 @@ mod tests {
             &["--parquet-dir", "p"],
         ] {
             assert!(with(extra).is_err(), "{extra:?}");
+            assert!(with(&[&[poses][..], extra].concat()).is_err(), "{extra:?}");
         }
         let independent = [
             steric_cooperative::LINEAGE_FLAG,
@@ -10329,13 +10347,12 @@ mod tests {
             &["--receptor-ensemble", "x"],
             &["--scoring", "ad4"],
         ] {
-            let args = base_args(&[&[steric_cooperative::LINEAGE_FLAG], extra].concat());
-            let (code, message) = run(&args).unwrap_err();
-            assert_eq!(code, 2);
-            assert!(
-                message.contains(steric_cooperative::LINEAGE_FLAG),
-                "{message}"
-            );
+            for flag in [steric_cooperative::LINEAGE_FLAG, poses] {
+                let args = base_args(&[&[flag], extra].concat());
+                let (code, message) = run(&args).unwrap_err();
+                assert_eq!(code, 2);
+                assert!(message.contains(flag), "{message}");
+            }
         }
     }
 
