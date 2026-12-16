@@ -203,7 +203,6 @@ struct SlotWalker {
     proposals_run: usize,
 }
 
-#[derive(Clone)]
 struct QueuedSoftPose {
     epoch: usize,
     proposal_index: usize,
@@ -236,32 +235,23 @@ fn stage_soft_candidate(
         .iter()
         .rposition(|c| c.epoch != cand.epoch)
         .map_or(0, |i| i + 1);
-    let mut staged = pending[start..].to_vec();
-    staged.push(cand);
-    staged.sort_by(QueuedSoftPose::cmp_energy);
-    let mut retained: Vec<QueuedSoftPose> = Vec::with_capacity(2);
-    for item in staged {
-        let mut duplicate = false;
-        for kept in &retained {
-            if rmsd_is_below(
-                &item.heavy_coords,
-                &kept.heavy_coords,
-                &config.rmsd_metric,
-                config.archive_rmsd_cutoff,
-            )? {
-                duplicate = true;
-                break;
-            }
-        }
-        if !duplicate {
-            retained.push(item);
-            if retained.len() == 2 {
-                break;
-            }
+    pending.push(cand);
+    pending[start..].sort_by(QueuedSoftPose::cmp_energy);
+    // The two slots hold the epoch minimum and the first distinct runner-up.
+    // A new minimum can suppress both of the previous representatives.
+    for i in start + 1..pending.len() {
+        if !rmsd_is_below(
+            &pending[i].heavy_coords,
+            &pending[start].heavy_coords,
+            &config.rmsd_metric,
+            config.archive_rmsd_cutoff,
+        )? {
+            pending.swap(start + 1, i);
+            pending.truncate(start + 2);
+            return Ok(());
         }
     }
-    pending.truncate(start);
-    pending.extend(retained);
+    pending.truncate(start + 1);
     Ok(())
 }
 
@@ -697,7 +687,7 @@ fn run_factorial_inner(
                             id: cand.candidate_id,
                             pose: cand.pose.clone(),
                             energy: cand.energy.search_objective,
-                            heavy_coords: cand.heavy_coords.clone(),
+                            heavy_coords: cand.heavy_coords,
                         },
                     )?;
                 } else {
@@ -708,8 +698,11 @@ fn run_factorial_inner(
                     update_best_pose(&mut best, &cand);
                     observe_hard(&cand);
                     lineage.emit(&cand, LineageEvent::Initialization, None, None);
-                    hard_archive.push(cand.clone());
                     diag.detail.offer(&mut hard_bank, &cand)?;
+                    hard_archive.push(CandidatePose {
+                        pose: cand.pose.clone(),
+                        ..cand
+                    });
                 } else if !cell.is_steric() {
                     stage_soft_candidate(
                         &mut hard_refine_pending[slot],
@@ -720,7 +713,7 @@ fn run_factorial_inner(
                             id: cand.candidate_id,
                             pose: cand.pose.clone(),
                             energy: cand.energy.search_objective,
-                            heavy_coords: cand.heavy_coords.clone(),
+                            heavy_coords: cand.heavy_coords,
                         },
                     )?;
                 }
@@ -861,7 +854,7 @@ fn run_factorial_inner(
                                 id: cand.candidate_id,
                                 pose: cand.pose.clone(),
                                 energy: cand.energy.search_objective,
-                                heavy_coords: cand.heavy_coords.clone(),
+                                heavy_coords: cand.heavy_coords,
                             },
                         )?;
                     } else {
@@ -877,10 +870,13 @@ fn run_factorial_inner(
                             LineageEvent::SuffixMc
                         };
                         lineage.emit(&cand, event, Some(epoch), None);
-                        hard_archive.push(cand.clone());
                         if prefix_phase || diag.cooperative {
                             diag.detail.offer(hard_bank, &cand)?;
                         }
+                        hard_archive.push(CandidatePose {
+                            pose: cand.pose.clone(),
+                            ..cand
+                        });
                     } else if !cell.is_steric() {
                         stage_soft_candidate(
                             &mut hard_refine_pending[slot],
@@ -891,7 +887,7 @@ fn run_factorial_inner(
                                 id: cand.candidate_id,
                                 pose: cand.pose.clone(),
                                 energy: cand.energy.search_objective,
-                                heavy_coords: cand.heavy_coords.clone(),
+                                heavy_coords: cand.heavy_coords,
                             },
                         )?;
                     }
@@ -984,8 +980,8 @@ fn run_factorial_inner(
 
     // Stage 2b: Checkpoint intervention on RECIPIENT_SLOTS ([0, 4, 8, 12]).
     if !acct.cancelled && !is_cancelled() {
-        let mut sorted_bank: Vec<CandidatePose> = hard_bank.members().to_vec();
-        sorted_bank.sort_by(bank_energy_order);
+        let mut sorted_bank: Vec<_> = hard_bank.members().iter().collect();
+        sorted_bank.sort_by(|a, b| bank_energy_order(a, b));
 
         let mut fresh_poses = Vec::with_capacity(RECIPIENT_SLOTS.len());
         for (i, &slot) in RECIPIENT_SLOTS.iter().enumerate() {
@@ -1068,7 +1064,10 @@ fn run_factorial_inner(
                 observe_hard(&cand);
                 lineage.emit(&cand, LineageEvent::FreshRestart, None, None);
                 update_best_pose(&mut best, &cand);
-                hard_archive.push(cand.clone());
+                hard_archive.push(CandidatePose {
+                    pose: cand.pose.clone(),
+                    ..cand
+                });
                 sw.pose = cand.pose;
                 sw.energy = cand.energy;
                 diag.detail.fresh_restarts_installed += 1;
@@ -1319,6 +1318,34 @@ mod tests {
         s.local_opt.max_evaluations = 8;
         s.local_opt.max_iterations = 8;
         s
+    }
+
+    #[test]
+    fn soft_queue_keeps_the_first_distinct_runner_up_within_each_epoch() {
+        let mut search = base_search(42, 512);
+        search.archive_rmsd_cutoff = 2.0;
+        let mut queue = Vec::new();
+        let candidate = |epoch, id, energy, x| QueuedSoftPose {
+            epoch,
+            proposal_index: 0,
+            id,
+            pose: Pose::identity(0),
+            energy,
+            heavy_coords: vec![Vec3::new(x, 0.0, 0.0)],
+        };
+        let ids = |q: &[QueuedSoftPose]| q.iter().map(|p| p.id).collect::<Vec<_>>();
+        for item in [
+            candidate(0, 11, -1.0, 0.0),
+            candidate(1, 7, 1.0, 0.0),
+            candidate(1, 6, 1.0, 2.0),
+        ] {
+            stage_soft_candidate(&mut queue, &search, item).unwrap();
+        }
+        assert_eq!(ids(&queue), [11, 6, 7]);
+        stage_soft_candidate(&mut queue, &search, candidate(1, 3, 1.0, 2.0)).unwrap();
+        assert_eq!(ids(&queue), [11, 3, 7]);
+        stage_soft_candidate(&mut queue, &search, candidate(1, 4, 0.0, 1.0)).unwrap();
+        assert_eq!(ids(&queue), [11, 4]);
     }
 
     #[test]
