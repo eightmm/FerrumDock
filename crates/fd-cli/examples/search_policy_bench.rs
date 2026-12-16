@@ -67,10 +67,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 type AnyResult<T> = Result<T, Box<dyn Error>>;
-/// Parent, then child. Not target-gated: the digest covers both files everywhere.
-const HARNESS_SOURCES: [&[u8]; 2] = [
+#[path = "common/fixture_json.rs"]
+mod fixture_json;
+use fixture_json::{json_value, json_vec3};
+
+/// Fixed order across targets, including the optional CUDA source.
+const HARNESS_SOURCES: [&[u8]; 3] = [
     include_bytes!("search_policy_bench.rs"),
     include_bytes!("search_policy_bench/matched_lga.rs"),
+    include_bytes!("common/fixture_json.rs"),
 ];
 const STARTS: usize = 16;
 const MODES: usize = 9;
@@ -467,39 +472,6 @@ impl Options {
                 .map(|&ms| (self.time_evaluation_cap, Some(ms)))
                 .collect()
         }
-    }
-}
-
-// The repository's fixture JSON has fixed numeric-only center/size/coords
-// arrays. This deliberately small reader is not a general JSON input gateway.
-fn json_value<'a>(text: &'a str, key: &str) -> AnyResult<&'a str> {
-    let needle = format!("\"{key}\"");
-    let (prefix, rest) = text
-        .split_once(&needle)
-        .ok_or_else(|| format!("missing {key}"))?;
-    let _ = prefix;
-    if rest.contains(&needle) {
-        return Err(format!("duplicate {key}").into());
-    }
-    Ok(rest
-        .trim_start()
-        .strip_prefix(':')
-        .ok_or("missing JSON colon")?
-        .trim_start())
-}
-
-fn json_vec3(text: &str, key: &str) -> AnyResult<Vec3> {
-    let rest = json_value(text, key)?
-        .strip_prefix('[')
-        .ok_or("expected array")?;
-    let end = rest.find(']').ok_or("unterminated array")?;
-    let values = rest[..end]
-        .split(',')
-        .map(|s| s.trim().parse::<f64>())
-        .collect::<Result<Vec<_>, _>>()?;
-    match values.as_slice() {
-        &[x, y, z] if Vec3::new(x, y, z).is_finite() => Ok(Vec3::new(x, y, z)),
-        _ => Err(format!("{key} requires three finite numbers").into()),
     }
 }
 
@@ -3283,15 +3255,13 @@ fn main() {
     }
 }
 
-/// `harness_source_sha256` protocol value: lowercase hex of
-/// `SHA256(marker || le64(len(parent)) || parent || le64(len(child)) || child)`.
-///
-/// `marker` is the ASCII bytes `fd-search-policy-harness-source-v1` plus one NUL,
-/// `le64` is an unsigned 64-bit little-endian byte count, and the sources are the
-/// exact bytes of `crates/fd-cli/examples/search_policy_bench.rs` (parent) and
-/// `crates/fd-cli/examples/search_policy_bench/matched_lga.rs` (child).
-fn harness_source_digest(sources: [&[u8]; 2]) -> String {
-    let mut bytes = b"fd-search-policy-harness-source-v1\0".to_vec();
+/// `harness_source_sha256` is lowercase hex SHA-256, starting with the ASCII
+/// bytes `fd-search-policy-harness-source-v2` and one NUL. Under `examples/`,
+/// append `search_policy_bench.rs`, `search_policy_bench/matched_lga.rs`,
+/// then `common/fixture_json.rs`, each prefixed by its little-endian u64
+/// byte count. The reader is new in v2. No paths enter the hash.
+fn harness_source_digest(sources: [&[u8]; 3]) -> String {
+    let mut bytes = b"fd-search-policy-harness-source-v2\0".to_vec();
     for source in sources {
         bytes.extend((source.len() as u64).to_le_bytes());
         bytes.extend(source);
@@ -3305,7 +3275,7 @@ mod tests {
 
     #[test]
     fn harness_source_digest_covers_the_child_source_and_framing() {
-        let [parent, child] = HARNESS_SOURCES;
+        let [parent, child, fixtures] = HARNESS_SOURCES;
         let digest = harness_source_digest(HARNESS_SOURCES);
         assert_eq!(digest.len(), 64);
         assert!(digest
@@ -3314,10 +3284,23 @@ mod tests {
 
         let mut changed_child = child.to_vec();
         changed_child[0] ^= 1;
-        assert_ne!(digest, harness_source_digest([parent, &changed_child]));
         assert_ne!(
-            harness_source_digest([b"ab", b"c"]),
-            harness_source_digest([b"a", b"bc"])
+            digest,
+            harness_source_digest([parent, &changed_child, fixtures])
+        );
+        let mut changed_reader = fixtures.to_vec();
+        changed_reader[0] ^= 1;
+        assert_ne!(
+            digest,
+            harness_source_digest([parent, child, &changed_reader])
+        );
+        assert_ne!(
+            harness_source_digest([b"ab", b"c", fixtures]),
+            harness_source_digest([b"a", b"bc", fixtures])
+        );
+        assert_ne!(
+            harness_source_digest([parent, b"ab", b"c"]),
+            harness_source_digest([parent, b"a", b"bc"])
         );
     }
 
