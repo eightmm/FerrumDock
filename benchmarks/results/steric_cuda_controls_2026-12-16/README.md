@@ -14,8 +14,11 @@ The prepared panel v2 target directory must contain the files pinned in
 [the panel manifest](../../panel_v2/manifest.json). The comparator
 and all search processes use the current environment. A device ordinal
 refers to the devices visible inside that allocation. Use the same host,
-driver, affinity and visibility for all conditions. Keep the per-run
-artifacts private.
+driver and visibility for all conditions. The Linux runner pins itself
+and its children to the lowest logical CPU in its allowed set, records the
+mask and verifies it before each launch. It restores its original affinity
+on exit. This controls host CPU capacity. CUDA manifests omit host thread
+counts, so internal thread counts can still vary. Keep artifacts private.
 
 ## Protocol fixed on 16 December 2026
 
@@ -49,7 +52,11 @@ No held-out results inform this pilot.
 - `attempts.jsonl` is flushed after every completed or failed process.
   Keep failures and timeouts in all hit-rate denominators. Missing work
   counts distinguish unknown effort from a measured zero. A truncated
-  panel cannot qualify.
+  panel cannot qualify. Exit 3 means the complete panel was recorded
+  but the comparison was blocked. A collection error exits 1. Keep the
+  evidence and rerun an authorized panel in a fresh directory, without
+  selectively replacing failures. The same 150 s timeout applies even at
+  131,072 evaluations. Its headroom at that cap is unmeasured.
 - `summary.json` reports counts at each depth, including missing ranks,
   nearest-neighbor and pairwise diversity in the returned set, and
   a direct pose geometry check. Pairwise means omit outputs with fewer
@@ -58,6 +65,11 @@ No held-out results inform this pilot.
 - Check that serialized and grouped promotion agree on all three output
   hashes and scientific counters at every cap. On any mismatch or
   failure the script preserves the counts and stops before time matching.
+  For each grouped arm, `attempts_with_grouped_promotion` counts runs
+  with fewer promotion batches than solves after subtracting fresh
+  restarts. Singleton batches are valid. If no run demonstrates actual
+  grouping at any one cap, treat the primary counts as descriptive only.
+  The runner blocks Pareto and time comparisons in that case.
 - Among complete arms, retain the nondominated choices for higher Top-1
   count and lower median cold-process time. For each grouped arm select
   the nearest measured independent median, preferring lower caps on a

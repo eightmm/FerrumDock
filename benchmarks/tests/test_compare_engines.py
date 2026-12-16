@@ -335,7 +335,10 @@ class CudaBudgetPilot(unittest.TestCase):
                  mock.patch.object(sw, "physical_devices", return_value=[selected]) as inventory, \
                  mock.patch.object(sw, "CELLS", [("mc", 32768)]), \
                  mock.patch.object(sw.ce, "run_one", side_effect=runs):
+                before = sw.os.sched_getaffinity(0)
                 sw.collect(sys.executable, root, 1, dest)
+                self.assertEqual(sw.os.sched_getaffinity(0), before)
+                self.assertEqual(json.loads((dest / "plan.json").read_text())["cpu_affinity"], [min(before)])
             self.assertEqual(inventory.call_args_list, [mock.call(1, first_ordinal=1, details=True)] * 2)
             self.assertEqual(json.loads((dest / "plan.json").read_text())["device"], selected)
             lines = (dest / "attempts.jsonl").read_text().splitlines()
@@ -355,6 +358,8 @@ class CudaBudgetPilot(unittest.TestCase):
             first = json.loads((Path(tmp) / "summary.json").read_text())["first_launch"]
             self.assertEqual(first["grid_unattributed_ms"], 9.25)
             self.assertEqual(compare.call_args.args[0][sw.CELLS[0]][0], rows[0])
+            compare.return_value = {"comparison_blocked": "failed receipt"}
+            self.assertEqual(sw.summarize(Path(tmp)), 3)
             path.write_text(json.dumps(rows[1]) + "\n")
             with self.assertRaisesRegex(ValueError, "launch order"):
                 sw.summarize(Path(tmp))
@@ -379,7 +384,9 @@ class CudaBudgetPilot(unittest.TestCase):
                                             grid_validate_dtoh_ms=0.5),
                         diversity=dict(representatives=1),
                         steric_cooperative=dict(joint_evaluations=cap - 1,
-                                                resident_epochs=dict(hard_solve_batches=2)))
+                                                checkpoint_promotions_attempted=2, terminal_promotions_attempted=2,
+                                                fresh_restarts_attempted=2,
+                                                resident_epochs=dict(hard_solve_batches=4 if mode == "batch" else 6)))
 
         example = {"fixture": {"ligand": {"heavy_atoms": 20, "torsion_stratum": "0-2"}}}
         with mock.patch.object(sw, "pilot", return_value=example):
@@ -387,6 +394,14 @@ class CudaBudgetPilot(unittest.TestCase):
                      for mode, cap in sw.CELLS}
             report = sw.compare(cells)
             self.assertEqual(report["cells"]["mc-32768"]["grid_unattributed_ms"], 1.25)
+            self.assertEqual(report["attempts_with_grouped_promotion"][32768], len(sw.SEEDS))
+            for row in cells["batch", 32768]:
+                row["steric_cooperative"]["resident_epochs"]["hard_solve_batches"] = 6
+            scalar = sw.compare(cells)
+            self.assertIn("no observed grouping", scalar["comparison_blocked"])
+            self.assertNotIn("pareto_top1_wall", scalar)
+            cells["batch", 32768][0]["steric_cooperative"]["resident_epochs"]["hard_solve_batches"] = 4
+            self.assertEqual(sw.compare(cells)["attempts_with_grouped_promotion"][32768], 1)
             nearest = report["nearest_mc_for_batch_32768"]
             self.assertEqual(nearest["cap"], 65536)
             self.assertEqual(nearest["paired_top1"]["target_wtl"], [1, 0, 0])

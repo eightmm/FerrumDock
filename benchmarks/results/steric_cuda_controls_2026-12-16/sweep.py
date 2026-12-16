@@ -145,6 +145,18 @@ def selected_device(ordinal):
 
 
 def collect(exe, targets, device, out):
+    # CUDA manifests omit the CPU worker budget. Each child instead
+    # inherits the same single allowed logical CPU for host work.
+    allowed = os.sched_getaffinity(0)
+    host = {min(allowed)}
+    try:
+        os.sched_setaffinity(0, host)
+        collect_pinned(exe, targets, device, out, host)
+    finally:
+        os.sched_setaffinity(0, allowed)
+
+
+def collect_pinned(exe, targets, device, out, host):
     cohort = pilot()
     binary = ce.executable(exe)
     binary_hash = ce.digest(binary)
@@ -169,6 +181,7 @@ def collect(exe, targets, device, out):
             cfg = configs[mode, cap]
             engine = "fd-opt00" if mode == "mc" else ce.COOPERATIVE_ENGINE
             run = out / f"{target}-{seed}-{mode}-{cap}"
+            require(os.sched_getaffinity(0) == host, "host CPU affinity changed")
             row = ce.run_one(engine, binary, paths, box, template, heavy, reference,
                              [heavy], False, run, seed, cfg)
             row.update(target=target, mode=mode, cap=cap)
@@ -269,6 +282,15 @@ def batching_parity(a, b):
     return science(a) == science(b)
 
 
+def used_grouped_promotion(row):
+    if row["status"] != "completed":
+        return False
+    policy = row["steric_cooperative"]
+    solves = policy["checkpoint_promotions_attempted"] + policy["terminal_promotions_attempted"]
+    groups = policy["resident_epochs"]["hard_solve_batches"] - policy["fresh_restarts_attempted"]
+    return 0 < groups < solves <= 16 * groups
+
+
 def compare(table):
     # Missing rows invalidate the measurement. A recorded failure counts as a miss.
     cases = pilot()
@@ -280,11 +302,16 @@ def compare(table):
     mismatch = {cap: [(a["target"], a["seed"])
                       for a, b in zip(table["serial", cap], table["batch", cap], strict=True)
                       if not batching_parity(a, b)] for cap in CAPS}
+    grouped = {cap: sum(map(used_grouped_promotion, table["batch", cap])) for cap in CAPS}
     report = {"cells": {f"{mode}-{cap}": v for (mode, cap), v in stats.items()},
+              "attempts_with_grouped_promotion": grouped,
               "primary": paired(table["mc", 32768], table["batch", 32768]),
               "serial_batch_disagreement_or_failure": mismatch}
     if any(mismatch.values()) or any(r["failures"] for r in stats.values()):
         report["comparison_blocked"] = "failed attempts or serial and batched execution differ"
+        return report
+    if not all(grouped.values()):
+        report["comparison_blocked"] = "no observed grouping at one or more evaluation caps"
         return report
     def dominates(x, y):
         weak = x["wall_s"] <= y["wall_s"] and x["hits"][1] >= y["hits"][1]
@@ -319,7 +346,7 @@ def summarize(out):
     result["first_launch"] = first
     ce.atomic_json(out / "summary.json", result)
     print(json.dumps(result, allow_nan=False))
-    return int("comparison_blocked" in result)
+    return 3 if "comparison_blocked" in result else 0
 
 
 if __name__ == "__main__":
