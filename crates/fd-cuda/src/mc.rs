@@ -5,6 +5,9 @@
 //! Metropolis acceptance completely on the CUDA device across `chunk_steps`
 //! proposals without host-device ping-pong inside a chunk.
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub(crate) mod steric;
+
 use crate::driver::McChunkMode;
 use crate::local_opt::{validate_ligand_profile, validate_poses, validate_weights};
 use crate::{
@@ -29,7 +32,7 @@ pub struct FdMcConfigF32 {
     pub feasibility_tolerance: f32,
     pub optimizer_variant: u32,
     pub chunk_steps: u32,
-    /// One for explicit starts, up to four for randomized initialization.
+    /// Generic MC allows four attempts. Steric v1 permits the initial start and four retries.
     pub max_init_attempts: u32,
 }
 
@@ -74,7 +77,7 @@ pub struct McChunkOptions {
     pub local_opt: LocalOptOptions,
     pub local_opt_params: LocalOptVariantParams,
     pub chunk_steps: u32,
-    /// One for explicit starts, up to four for randomized initialization.
+    /// Generic MC allows four attempts. Steric v1 permits the initial start and four retries.
     pub max_init_attempts: u32,
     pub temperature_energy: f32,
     pub translation_step_angstrom: f32,
@@ -161,6 +164,10 @@ impl McChunkOptions {
 
     /// Validate MC chunk configuration before CUDA upload.
     pub fn validate(&self) -> Result<(), CudaError> {
+        self.validate_attempts(4)
+    }
+
+    fn validate_attempts(&self, limit: u32) -> Result<(), CudaError> {
         if !matches!(
             self.optimizer,
             CudaLocalOptimizerVariant::Opt00Bfgs | CudaLocalOptimizerVariant::Opt01Lbfgs
@@ -169,10 +176,12 @@ impl McChunkOptions {
                 "resident MC chunk supports Opt00Bfgs and Opt01Lbfgs only",
             ));
         }
-        if !(1..=4).contains(&self.max_init_attempts) {
-            return Err(CudaError::InvalidInput(
-                "MC max_init_attempts must be in 1..=4",
-            ));
+        if !(1..=limit).contains(&self.max_init_attempts) {
+            return Err(CudaError::InvalidInput(if limit == 4 {
+                "MC max_init_attempts must be in 1..=4"
+            } else {
+                "steric MC max_init_attempts must be in 1..=5"
+            }));
         }
         self.local_opt.validate()?;
         self.local_opt_params
@@ -481,6 +490,8 @@ struct McCudaResources {
     timing_events: Option<(crate::CudaEvent, std::rc::Rc<crate::CudaEvent>)>,
     // The workspace retains its immutable grid inputs across chunk launches.
     grid: crate::grid::GpuGridBufferLease,
+    repulsion: Option<crate::grid::GpuGridBufferLease>,
+    observations: Option<steric::observation::ObservationBuffers>,
     atoms: crate::CudaBuffer<FdLocalOptAtomF32>,
     joints: crate::CudaBuffer<FdTorsionJointU32>,
     moving_atoms: crate::CudaBuffer<u32>,
@@ -666,6 +677,8 @@ impl GpuMcWorkspace {
                     stream,
                     timing_events: None,
                     grid: grid.buffer_lease(),
+                    repulsion: None,
+                    observations: None,
                     atoms: atoms_buf,
                     joints: joints_buf,
                     moving_atoms: moving_buf,
@@ -893,9 +906,15 @@ impl GpuMcWorkspace {
         grid: &'grid GpuReceptorGrid,
         options: McChunkOptions,
     ) -> Result<PendingMcChunk<'grid>, CudaError> {
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         options.validate()?;
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
+            if self.cuda.as_ref().is_some_and(|c| c.repulsion.is_some()) {
+                options.validate_attempts(steric::MAX_ATTEMPTS)?;
+            } else {
+                options.validate()?;
+            }
             use std::{sync::Arc, time::Instant};
             if self.poisoned {
                 return Err(CudaError::InvalidInput(
@@ -941,6 +960,12 @@ impl GpuMcWorkspace {
                 "MC workspace is poisoned after a failed stream synchronization",
             ))?;
             let num_chains = self.active_chains as u32;
+            if cuda.repulsion.is_some()
+                && (options.optimizer != CudaLocalOptimizerVariant::Opt00Bfgs
+                    || self.profile != CudaScoringProfile::Vina)
+            {
+                return Err(CudaError::InvalidInput("steric MC requires Vina opt00"));
+            }
             cuda.kernel.select(cuda.warp_policy.select(
                 cuda.device_shape,
                 self.num_atoms,
@@ -962,6 +987,9 @@ impl GpuMcWorkspace {
                 let launch = cuda.kernel.launch_mc_chunk(
                     &cuda.stream,
                     cuda.grid.values(),
+                    cuda.repulsion.as_ref().map(|g| g.values()),
+                    cuda.observations.as_ref().filter(|log| log.enabled),
+                    &mc_cfg,
                     cuda.grid.header(),
                     &cuda.atoms,
                     &cuda.joints,
@@ -1135,7 +1163,9 @@ impl GpuMcWorkspace {
                 let st = host_states[i];
                 total_evaluations += u64::from(st.total_evaluations);
                 total_iterations += u64::from(st.total_iterations);
-                if st.has_best != 0 && st.best_feasible != 0 {
+                let rankable =
+                    cuda.repulsion.is_none() || steric::GpuStericEpoch::lambda(i) == Some(1.0);
+                if rankable && st.has_best != 0 && st.best_feasible != 0 {
                     let replace = match best_feasible_chain {
                         None => true,
                         Some(prev) => st.best_total_energy < host_states[prev].best_total_energy,
@@ -1632,6 +1662,7 @@ mod tests {
 
         let session = crate::CudaSession::new(0).unwrap();
         let (grid, mut ligand, pose) = live_mc_fixture(&session);
+        steric::check_device(&session, grid.grid_header(), &ligand, &pose);
         let weights = grid.profile().default_weights();
         let atom = ligand.atoms[0];
         // Nine active chains exercise a partial final block for the multi-warp modes.
@@ -1669,6 +1700,9 @@ mod tests {
                     ..pose.clone()
                 })
                 .collect();
+            if num_atoms == 64 {
+                steric::check_observed_torsions(&session, grid.grid_header(), &ligand, &poses);
+            }
             let run = |mode, optimizer| {
                 let mut ws = GpuMcWorkspace::with_warp_policy(
                     &grid,
@@ -1718,6 +1752,8 @@ mod tests {
                             async_htod_copies: expected.htod_copies,
                             async_dtoh_bytes: expected.dtoh_bytes,
                             async_dtoh_copies: expected.dtoh_copies,
+                            sync_htod_bytes: 0,
+                            sync_dtoh_bytes: 0,
                             sync_htod_copies: 0,
                             sync_dtoh_copies: 0,
                         },

@@ -1499,12 +1499,17 @@ cooperative_local_opt_entry!(fd_vina_local_opt_bfgs_block_f32, run_bfgs_group, t
 cooperative_local_opt_entry!(fd_vina_local_opt_lbfgs_block_f32, run_lbfgs_group, true);
 
 macro_rules! mc_chunk_kernel {
+    (@objective $chain:ident) => { () };
+    (@objective $chain:ident, $repulsion:ident, $log:ident, $angles:ident) => {
+        local_opt::StericSlot::new($chain, $repulsion, $log, $angles)
+    };
     (
         $(#[$attr:meta])*
         $name:ident,
         warps_per_block = $warps_per_block:expr,
         shared_storage = $shared_storage:literal,
         sync_after_state_load = $sync_after_state_load:literal
+        $(, steric = ($repulsion:ident, $log:ident, $angles:ident))?
     ) => {
         #[kernel]
         $(#[$attr])*
@@ -1540,6 +1545,7 @@ macro_rules! mc_chunk_kernel {
             num_torsions: u32,
             num_pairs: u32,
             num_chains: u32,
+            $($repulsion: *const f32, $log: *mut abi::FdStericSolveF32, $angles: *mut f32,)?
         ) {
             let lane = warp::lane_id();
             let warp_in_block = warp::warp_id() as usize;
@@ -1581,7 +1587,8 @@ macro_rules! mc_chunk_kernel {
                         work_atom_grads.add(chain_offset),
                     )
                 };
-                local_opt::run_mc_chunk::<$sync_after_state_load>(
+                local_opt::run_mc_chunk::<$sync_after_state_load, _>(
+                    mc_chunk_kernel!(@objective chain $(, $repulsion, $log, $angles)?),
                     chain,
                     lane,
                     grid,
@@ -1633,6 +1640,24 @@ mc_chunk_kernel!(
     warps_per_block = 4,
     shared_storage = false,
     sync_after_state_load = true
+);
+
+mc_chunk_kernel!(
+    /// One exploration interval for the 16 fixed steric-cooperative-v1 slots.
+    /// Currents and best states use each slot's own Hamiltonian, never a common ranking.
+    ///
+    /// # Safety
+    /// Same launch and buffers as `fd_vina_mc_chunk_f32`, with exactly 16
+    /// chains, Vina BFGS, and a read-only weighted intermolecular repulsion
+    /// grid matching the full hard grid's layout, geometry and lifetime.
+    /// The two optional log pointers are both null or address
+    /// `16 * (max_init_attempts + chunk_steps)` distinct entries and the
+    /// same number of torsion vectors. The host checks all product bounds.
+    fd_vina_steric_mc_chunk_f32,
+    warps_per_block = 4,
+    shared_storage = false,
+    sync_after_state_load = true,
+    steric = (repulsion, observations, observation_torsions)
 );
 
 mc_chunk_kernel!(
@@ -1712,7 +1737,8 @@ pub unsafe fn fd_vina_mc_chunk_ragged_f32(
         }
         let tor = pose.torsion_offset as usize;
         let coord = pose.coord_offset as usize;
-        local_opt::run_mc_chunk::<true>(
+        local_opt::run_mc_chunk::<true, _>(
+            (),
             0,
             warp::lane_id(),
             grid,
@@ -1774,7 +1800,8 @@ mod local_opt {
         FD_OPT_NUMERICAL_FAILURE, FD_PAIR_NONFINITE, FD_PAIR_OK, FD_PAIR_SINGULAR,
         FD_PROFILE_VINARDO, FdGridHeaderF32, FdIntraPairU32, FdLocalOptAtomF32,
         FdLocalOptConfigF32, FdLocalOptSummaryF32, FdMcChainStateF32, FdMcConfigF32,
-        FdPairEvalOutF32, FdTorsionJointU32, FdVec3F32, FdVec4F32, FdVinaWeightsF32,
+        FdPairEvalOutF32, FdStericSolveF32, FdTorsionJointU32, FdVec3F32, FdVec4F32,
+        FdVinaWeightsF32,
     };
     #[cfg(test)]
     use super::scoring_float as float;
@@ -4117,8 +4144,138 @@ mod local_opt {
         group_sync::<BLOCK>();
     }
 
+    // Specialize at compile time. The ordinary MC and standalone optimizer
+    // kernels carry neither a grid pointer nor a runtime policy branch.
+    pub(super) trait Correction: Copy {
+        const STERIC: bool;
+        fn terms(self) -> Option<(*const f32, f32)>;
+        #[inline(always)]
+        fn log(self) -> Option<SolveLog> {
+            None
+        }
+    }
+
+    impl Correction for () {
+        const STERIC: bool = false;
+
+        #[inline(always)]
+        fn terms(self) -> Option<(*const f32, f32)> {
+            None
+        }
+    }
+
+    // Step-major storage keeps attempts in controller order. Each lane-zero
+    // writer has a disjoint slot, including failed initialization retries.
+    #[derive(Clone, Copy)]
+    pub(super) struct SolveLog {
+        entries: *mut FdStericSolveF32,
+        torsions: *mut f32,
+    }
+
+    impl SolveLog {
+        #[inline(always)]
+        unsafe fn clear(self, slot: usize, rows: u32, nt: usize) {
+            let mut step = 0;
+            while step < rows {
+                let index = step as usize * 16 + slot;
+                unsafe { *self.entries.add(index) = FdStericSolveF32::default() };
+                let mut j = 0;
+                while j < nt {
+                    unsafe { *self.torsions.add(index * nt + j) = 0.0 };
+                    j += 1;
+                }
+                step += 1;
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn record(
+            self,
+            slot: usize,
+            row: u32,
+            proposal: u32,
+            accepted: bool,
+            summary: FdLocalOptSummaryF32,
+            nt: usize,
+            trans: *const FdVec3F32,
+            quat: *const FdVec4F32,
+            torsions: *const f32,
+        ) {
+            let index = row as usize * 16 + slot;
+            let eligible =
+                opt_status_is_eligible(summary.status) && summary.total_energy.is_finite();
+            let out = unsafe { &mut *self.entries.add(index) };
+            out.summary = summary;
+            out.proposal = proposal;
+            out.kind = if proposal == 0 { 1 } else { 2 };
+            out.eligible = eligible as u32;
+            out.accepted = accepted as u32;
+            if eligible {
+                out.translation = unsafe { *trans.add(slot) };
+                out.orientation = unsafe { *quat.add(slot) };
+                let mut j = 0;
+                while j < nt {
+                    unsafe { *self.torsions.add(index * nt + j) = *torsions.add(slot * nt + j) };
+                    j += 1;
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct StericSlot {
+        grid: *const f32,
+        delta: f32,
+        observations: SolveLog,
+    }
+
+    impl StericSlot {
+        #[inline(always)]
+        pub(super) fn new(
+            slot: usize,
+            grid: *const f32,
+            entries: *mut FdStericSolveF32,
+            torsions: *mut f32,
+        ) -> Self {
+            let lambda = match slot % 4 {
+                0 => 1.0_f32,
+                1 => 0.8,
+                2 => 0.6,
+                _ => 0.4,
+            };
+            Self {
+                grid,
+                delta: lambda - 1.0,
+                observations: SolveLog { entries, torsions },
+            }
+        }
+    }
+
+    impl Correction for StericSlot {
+        const STERIC: bool = true;
+
+        #[inline(always)]
+        fn log(self) -> Option<SolveLog> {
+            if self.observations.entries.is_null() {
+                None
+            } else {
+                Some(self.observations)
+            }
+        }
+
+        #[inline(always)]
+        fn terms(self) -> Option<(*const f32, f32)> {
+            if self.delta == 0.0 {
+                None
+            } else {
+                Some((self.grid, self.delta))
+            }
+        }
+    }
+
     #[inline(never)]
-    unsafe fn eval_chart_pose_group<const BLOCK: bool>(
+    unsafe fn eval_chart_pose_group<const BLOCK: bool, C: Correction>(
+        correction: C,
         c: &OptCtx,
         lane: u32,
         z: *const f32,
@@ -4246,6 +4403,7 @@ mod local_opt {
 
         // 4. Grid lookup, box penalty, and intramolecular pairs across warp.
         let mut inter_lane = 0.0_f32;
+        let mut repulsion_lane = 0.0_f32;
         let mut box_lane = 0.0_f32;
         let mut viol_lane = 0.0_f32;
         let mut grid_ok = true;
@@ -4256,8 +4414,17 @@ mod local_opt {
                 unsafe { *c.atom_grads.add(i) = FdVec3F32::default() };
             } else {
                 let coord = unsafe { *c.coords.add(i) };
-                let (e, p, viol, g) =
+                let (e, p, viol, mut g) =
                     unsafe { atom_eval::<true>(c.scorer.grid, c.scorer.hdr, a, coord) };
+                if let Some((grid, delta)) = correction.terms() {
+                    let mut header = c.scorer.hdr;
+                    header.penalty_stiffness = 0.0;
+                    let (r, _, _, dr) = unsafe { atom_eval::<true>(grid, header, a, coord) };
+                    repulsion_lane += r;
+                    g.x += delta * dr.x;
+                    g.y += delta * dr.y;
+                    g.z += delta * dr.z;
+                }
                 if !e.is_finite()
                     || !p.is_finite()
                     || !viol.is_finite()
@@ -4319,7 +4486,11 @@ mod local_opt {
         }
         group_sync::<BLOCK>();
 
-        let inter = group_reduce::<BLOCK, false>(inter_lane);
+        let mut inter = group_reduce::<BLOCK, false>(inter_lane);
+        // Slot identity is warp-uniform. Hard slots take the unmodified reduction.
+        if let Some((_, delta)) = correction.terms() {
+            inter += delta * group_reduce::<BLOCK, false>(repulsion_lane);
+        }
         let intra = group_reduce::<BLOCK, false>(intra_lane);
         let box_pen = group_reduce::<BLOCK, false>(box_lane);
         let max_viol = group_reduce::<BLOCK, true>(viol_lane);
@@ -4430,7 +4601,8 @@ mod local_opt {
     }
 
     #[inline(always)]
-    unsafe fn opt_begin_group<const BLOCK: bool>(
+    unsafe fn opt_begin_group<const BLOCK: bool, C: Correction>(
+        correction: C,
         pose: usize,
         lane: u32,
         grid: *const f32,
@@ -4513,7 +4685,9 @@ mod local_opt {
         }
         group_sync::<BLOCK>();
 
-        let Some(e0) = (unsafe { eval_chart_pose_group::<BLOCK>(&c, lane, z, grad) }) else {
+        let Some(e0) =
+            (unsafe { eval_chart_pose_group::<BLOCK, _>(correction, &c, lane, z, grad) })
+        else {
             if lane == 0 {
                 unsafe {
                     write_failure(
@@ -4599,7 +4773,8 @@ mod local_opt {
     ) {
         let atom_offset = pose * num_atoms as usize;
         unsafe {
-            run_bfgs_group_cfg::<BLOCK>(
+            run_bfgs_group_cfg::<BLOCK, _>(
+                (),
                 pose,
                 lane,
                 grid,
@@ -4630,7 +4805,8 @@ mod local_opt {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn run_bfgs_group_cfg<const BLOCK: bool>(
+    unsafe fn run_bfgs_group_cfg<const BLOCK: bool, C: Correction>(
+        correction: C,
         pose: usize,
         lane: u32,
         grid: *const f32,
@@ -4657,7 +4833,8 @@ mod local_opt {
         num_pairs: u32,
     ) {
         let Some((c, vecs, hessian, mut cur)) = (unsafe {
-            opt_begin_group::<BLOCK>(
+            opt_begin_group::<BLOCK, _>(
+                correction,
                 pose,
                 lane,
                 grid,
@@ -4780,9 +4957,9 @@ mod local_opt {
                     unsafe { make_trial_group::<BLOCK>(&c, lane, z, direction, step, z_trial) };
                 if chart_ok && any_changed {
                     evaluations += 1;
-                    if let Some(ev) =
-                        unsafe { eval_chart_pose_group::<BLOCK>(&c, lane, z_trial, grad_trial) }
-                    {
+                    if let Some(ev) = unsafe {
+                        eval_chart_pose_group::<BLOCK, _>(correction, &c, lane, z_trial, grad_trial)
+                    } {
                         let armijo_bound = cur.total + cfg.armijo_c1 * step * dir_deriv;
                         if armijo_bound.is_finite() && ev.total <= armijo_bound {
                             trial = ev;
@@ -5072,7 +5249,8 @@ mod local_opt {
         num_pairs: u32,
     ) {
         let Some((c, vecs, aux, mut cur)) = (unsafe {
-            opt_begin_group::<BLOCK>(
+            opt_begin_group::<BLOCK, _>(
+                (),
                 pose,
                 lane,
                 grid,
@@ -5194,9 +5372,9 @@ mod local_opt {
                     unsafe { make_trial_group::<BLOCK>(&c, lane, z, direction, step, z_trial) };
                 if chart_ok && any_changed {
                     evaluations += 1;
-                    if let Some(ev) =
-                        unsafe { eval_chart_pose_group::<BLOCK>(&c, lane, z_trial, grad_trial) }
-                    {
+                    if let Some(ev) = unsafe {
+                        eval_chart_pose_group::<BLOCK, _>((), &c, lane, z_trial, grad_trial)
+                    } {
                         let bound = cur.total + cfg.armijo_c1 * step * slope;
                         if bound.is_finite() && ev.total <= bound {
                             trial = ev;
@@ -5452,7 +5630,8 @@ mod local_opt {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn run_opt_for_mc(
+    unsafe fn run_opt_for_mc<C: Correction>(
+        correction: C,
         chain: usize,
         lane: u32,
         mc: &FdMcConfigF32,
@@ -5479,7 +5658,7 @@ mod local_opt {
         num_torsions: u32,
         num_pairs: u32,
     ) {
-        if mc.optimizer_variant == FD_MC_OPT_LBFGS {
+        if !C::STERIC && mc.optimizer_variant == FD_MC_OPT_LBFGS {
             unsafe {
                 run_lbfgs_group_cfg::<false>(
                     chain,
@@ -5511,7 +5690,8 @@ mod local_opt {
         } else {
             let _ = FD_MC_OPT_BFGS;
             unsafe {
-                run_bfgs_group_cfg::<false>(
+                run_bfgs_group_cfg::<false, _>(
+                    correction,
                     chain,
                     lane,
                     grid,
@@ -5586,7 +5766,8 @@ mod local_opt {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn run_mc_chunk<const SYNC_AFTER_STATE_LOAD: bool>(
+    pub unsafe fn run_mc_chunk<const SYNC_AFTER_STATE_LOAD: bool, C: Correction>(
+        correction: C,
         chain: usize,
         lane: u32,
         grid: *const f32,
@@ -5626,6 +5807,9 @@ mod local_opt {
         let mut rng = Pcg32 { state: 0, inc: 1 };
         if lane == 0 {
             st = unsafe { *chain_states.add(chain) };
+            if let Some(log) = correction.log() {
+                unsafe { log.clear(chain, mc.max_init_attempts + mc.chunk_steps, nt) };
+            }
             rng.state = st.rng_state;
             rng.inc = st.rng_inc | 1;
         }
@@ -5691,6 +5875,7 @@ mod local_opt {
             step_cfg.max_evaluations = init_budget;
             unsafe {
                 run_opt_for_mc(
+                    correction,
                     chain,
                     lane,
                     &mc,
@@ -5770,6 +5955,21 @@ mod local_opt {
                 } else {
                     st.proposals_rejected_local += 1;
                 }
+                if let Some(log) = correction.log() {
+                    unsafe {
+                        log.record(
+                            chain,
+                            init_retry,
+                            0,
+                            st.initialized == 1,
+                            sum,
+                            nt,
+                            trial_out_trans,
+                            trial_out_quat,
+                            trial_out_torsions,
+                        )
+                    };
+                }
                 if st.remaining_evals == 0 {
                     st.budget_exhausted = 1;
                 }
@@ -5825,6 +6025,7 @@ mod local_opt {
             step_cfg.max_evaluations = step_budget;
             unsafe {
                 run_opt_for_mc(
+                    correction,
                     chain,
                     lane,
                     &mc,
@@ -5860,6 +6061,7 @@ mod local_opt {
                 st.total_evaluations += used;
                 st.total_iterations += sum.iterations;
 
+                let accepted_before = st.proposals_accepted_mc;
                 if !opt_status_is_eligible(sum.status) || !sum.total_energy.is_finite() {
                     st.proposals_rejected_local += 1;
                 } else {
@@ -5920,6 +6122,21 @@ mod local_opt {
                     } else {
                         st.proposals_rejected_mc += 1;
                     }
+                }
+                if let Some(log) = correction.log() {
+                    unsafe {
+                        log.record(
+                            chain,
+                            mc.max_init_attempts + step,
+                            st.proposal_index,
+                            st.proposals_accepted_mc != accepted_before,
+                            sum,
+                            nt,
+                            trial_out_trans,
+                            trial_out_quat,
+                            trial_out_torsions,
+                        )
+                    };
                 }
                 if st.remaining_evals == 0 {
                     st.budget_exhausted = 1;

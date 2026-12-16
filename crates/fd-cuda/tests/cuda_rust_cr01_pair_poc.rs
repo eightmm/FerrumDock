@@ -61,6 +61,7 @@ fn rust_ptx_and_manifest_provenance() {
         "fd_vina_local_opt_lbfgs_warp_f32",
         "fd_vina_local_opt_lbfgs_block_f32",
         "fd_vina_mc_chunk_f32",
+        "fd_vina_steric_mc_chunk_f32",
         "fd_vina_mc_chunk_warp_f32",
         "fd_vina_mc_chunk_ragged_f32",
         "fd_vina_population_solve_bfgs_thread_f32",
@@ -137,6 +138,19 @@ fn rust_ptx_and_manifest_provenance() {
             "fd_vina_steric_grid_pose_thread_f32",
             8,
             &[".u32", ".u32", ".u32", ".u32", ".u64 .ptr", ".u64 .ptr"][..],
+        ),
+        (
+            "fd_vina_steric_mc_chunk_f32",
+            26,
+            &[
+                ".u32",
+                ".u32",
+                ".u32",
+                ".u32",
+                ".u64 .ptr",
+                ".u64 .ptr",
+                ".u64 .ptr",
+            ][..],
         ),
         (
             "fd_vina_population_solve_bfgs_thread_f32",

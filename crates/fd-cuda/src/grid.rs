@@ -176,7 +176,7 @@ fn validate_grid(ordinal: i32, h: FdGridHeaderF32, values: &[f32]) -> Result<(),
 }
 
 /// Validate a grid header and return its total value count.
-fn validate_header(ordinal: i32, h: FdGridHeaderF32) -> Result<usize, CudaError> {
+pub(crate) fn validate_header(ordinal: i32, h: FdGridHeaderF32) -> Result<usize, CudaError> {
     let bad = || CudaError::InvalidInput("invalid receptor grid");
     if ordinal < 0
         || h.num_types != 19
@@ -324,7 +324,7 @@ pub(crate) fn validate_batch(
 // public callers always see the checked count (19). The device ABI decodes
 // the flag before using the channel count.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GridProjection {
+pub(crate) enum GridProjection {
     Lattice,
     SearchBox,
 }
@@ -352,7 +352,7 @@ pub struct GpuReceptorGrid {
     values: std::rc::Rc<crate::CudaBuffer<f32>>,
     header: std::rc::Rc<crate::CudaBuffer<FdGridHeaderF32>>,
     host_header: FdGridHeaderF32,
-    projection: GridProjection,
+    pub(crate) projection: GridProjection,
     profile: CudaScoringProfile,
     build_weights: Option<FdVinaWeightsF32>,
     info: crate::CudaDeviceInfo,
