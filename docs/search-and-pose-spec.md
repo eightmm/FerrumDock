@@ -485,6 +485,18 @@ An interrupted trace can be incomplete. Evaluate reference distances
 offline after the run. The search and selection never use the distance
 to the crystal pose.
 
+For a fixed-cap CPU comparison, pass
+`--arms factorial_h0,factorial_h1,factorial_s0,factorial_s1,steric-cooperative-v1`
+to the `search_policy_bench` example. The four T08 controls keep their
+existing schedules. Compare S1 with the cooperative arm to measure the
+effect of adding checkpoint promotion from the same initial poses.
+Both use the same evaluation cap. Actual call counts can differ.
+`benchmarks/search_policy_comparison.py` checks the counts before the
+checkpoint, the promotion reserve and the hard archive size. The promotion
+timer covers each contiguous block separately, so the second exploration
+epoch counts toward search time. The cooperative arm also pays for its
+lineage observer. Interpret timings with that overhead in mind.
+
 ## 9. Candidate diversity and final pose output
 
 ### 9.1 RMSD in the fixed receptor frame
