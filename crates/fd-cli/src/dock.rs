@@ -9,6 +9,8 @@ mod population;
 mod ragged_mc;
 mod resident_lga;
 mod steric_cooperative;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod steric_resident;
 pub(crate) use population::validate_device_diversity;
 
 use std::cell::{Cell, RefCell};
@@ -2030,6 +2032,7 @@ impl PreconditionKind {
 pub(crate) struct SearchOptIns {
     pub(crate) audit_resident_candidates: bool,
     pub(crate) audit_resident_work: bool,
+    pub(crate) steric_control: bool,
     pub(crate) audit_every_step: bool,
     pub(crate) audit_steric_lineage: bool,
     pub(crate) audit_steric_hard_poses: bool,
@@ -2051,6 +2054,7 @@ pub(crate) struct SearchOptIns {
 impl SearchOptIns {
     pub(crate) fn summary(&self) -> SearchOptInSummary {
         SearchOptInSummary {
+            steric_control: self.steric_control,
             admit_final_current: self.admit_final_current,
             device_diversity: self.device_diversity,
             restraint_count: self.restraints.as_ref().map_or(0, |r| r.count()),
@@ -2527,14 +2531,16 @@ impl DockArgs {
         } else if self.opt_ins.resident_csa {
             "resident-csa"
         } else if self.resident_mc {
-            "resident-mc"
+            crate::manifest::RESIDENT_MC_EXECUTION
         } else {
             "host-mc"
         }
     }
 
     fn rng_policy(&self) -> &'static str {
-        if self.resident_population() {
+        if self.cooperative() && self.backend == BackendKind::Cuda {
+            "pcg32-device-splitmix-v1+pcg64-host-steric-v1"
+        } else if self.resident_population() {
             "pcg64-device-splitmix-v1"
         } else if self.resident_mc {
             "pcg32-device-splitmix-v1"
@@ -3038,6 +3044,16 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
         config: &LocalOptConfig,
         max_evaluations_per_pose: &[usize],
     ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError> {
+        self.optimize_batch_counted(starts, config, max_evaluations_per_pose)
+            .map(|rows| rows.into_iter().map(|row| row.result).collect())
+    }
+
+    fn optimize_batch_counted(
+        &self,
+        starts: &[Pose],
+        config: &LocalOptConfig,
+        max_evaluations_per_pose: &[usize],
+    ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
         if self.fatal_cuda_error.borrow().is_some() {
             return Err(SearchError::Evaluation(EvalError::InvalidInput(
                 "CUDA execution previously failed",
@@ -3066,7 +3082,7 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
         }
 
         let max_batch_size = self.workspace.borrow().max_batch_size().max(1);
-        let mut outcomes: Vec<Option<Result<LocalOptOutcome, SearchError>>> =
+        let mut outcomes: Vec<Option<CountedLocalOptResult>> =
             (0..starts.len()).map(|_| None).collect();
 
         for (budget, indices) in by_budget {
@@ -3119,8 +3135,13 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
                             .get()
                             .saturating_add(gpu_out.evaluations as usize),
                     );
-                    let outcome = cuda_opt_outcome(gpu_out, self.system);
-                    outcomes[orig_idx] = Some(outcome);
+                    // Conversion may reject a pose after the device has already
+                    // spent its quota. Keep the reported work for that lane.
+                    let work = LocalOptWork::joint(gpu_out.evaluations as usize);
+                    outcomes[orig_idx] = Some(CountedLocalOptResult::complete(
+                        cuda_opt_outcome(gpu_out, self.system),
+                        work,
+                    ));
                 }
             }
         }
@@ -3621,6 +3642,8 @@ pub(crate) enum TotalClock {
 enum GridData {
     Cpu(ReceptorGrid),
     Gpu(GpuReceptorGrid),
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    Cooperative(Box<fd_cuda::GpuStericGrid>),
 }
 
 enum PreparedBoxSource {
@@ -3655,12 +3678,18 @@ impl DockGrid {
         match &self.data {
             GridData::Cpu(grid) => Some(grid),
             GridData::Gpu(_) => None,
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            GridData::Cooperative(_) => None,
         }
     }
 
     pub(crate) fn gpu_grid(&self) -> Option<&GpuReceptorGrid> {
         match &self.data {
             GridData::Gpu(grid) => Some(grid),
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            // The ordinary screen path expects a lattice grid. A paired grid
+            // is box-projected and must stay attached to its correction.
+            GridData::Cooperative(_) => None,
             GridData::Cpu(_) => None,
         }
     }
@@ -4931,6 +4960,7 @@ impl PreparedDock {
 
     /// Run the MC search with local optimization against `grid` under the
     /// default single/multi-seed launch budget (`MULTISEED_DEVICE_BUDGET_BYTES`).
+    #[cfg(test)]
     pub(crate) fn search(
         &self,
         grid: &DockGrid,
@@ -4952,7 +4982,14 @@ impl PreparedDock {
         if self.cfg.cooperative() {
             return match (&grid.data, session) {
                 (GridData::Cpu(cpu_grid), None) => self.search_cooperative(cpu_grid, charge),
-                _ => Err(exec_err(format!("{STERIC_COOPERATIVE_V1} requires a CPU grid")).into()),
+                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+                (GridData::Cooperative(pair), Some(active)) => {
+                    self.search_resident_cooperative(pair, active, charge, device_budget_bytes)
+                }
+                _ => Err(exec_err(format!(
+                    "{STERIC_COOPERATIVE_V1} grid and backend do not match"
+                ))
+                .into()),
             };
         }
         if self.cfg.resident_population()
@@ -7314,7 +7351,7 @@ impl DockGrid {
         prepared: &PreparedDock,
         session: Option<&CudaSession>,
     ) -> Result<Self, (u8, String)> {
-        Self::build_internal(prepared, session, false)
+        Self::build_internal(prepared, session, false, MULTISEED_DEVICE_BUDGET_BYTES)
     }
 
     /// Build only the active ligand XS probe types on CPU (or all 19 types on CUDA).
@@ -7322,13 +7359,14 @@ impl DockGrid {
         prepared: &PreparedDock,
         session: Option<&CudaSession>,
     ) -> Result<Self, (u8, String)> {
-        Self::build_internal(prepared, session, true)
+        Self::build_internal(prepared, session, true, MULTISEED_DEVICE_BUDGET_BYTES)
     }
 
     fn build_internal(
         prepared: &PreparedDock,
         session: Option<&CudaSession>,
         ligand_types_only_on_cpu: bool,
+        _device_budget_bytes: u64,
     ) -> Result<Self, (u8, String)> {
         let cfg = &prepared.cfg;
         let start = Instant::now();
@@ -7365,13 +7403,51 @@ impl DockGrid {
                     },
                 })
             }
-            Some(session) => {
-                let (gpu_grid, nodes, timing) = build_cuda_grid(
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            Some(session) if cfg.cooperative() => {
+                prepared.cooperative_bytes(_device_budget_bytes)?;
+                let (pair, nodes, [hard, soft]) = fd_cli::cuda_runtime::build_cuda_steric_grid(
                     session,
                     &prepared.system,
                     cfg.spacing,
-                    cfg.scoring.profile(),
                 )?;
+                Ok(Self {
+                    data: GridData::Cooperative(Box::new(pair)),
+                    nodes,
+                    charge: GridCharge {
+                        build_ms: start.elapsed().as_secs_f64() * 1000.,
+                        htod_ms: hard.htod_ms + soft.htod_ms,
+                        kernel_ms: hard.kernel_ms + soft.kernel_ms,
+                        dtoh_ms: hard.dtoh_ms + soft.dtoh_ms,
+                    },
+                })
+            }
+            Some(session) => {
+                let (gpu_grid, nodes, timing) = if cfg.opt_ins.steric_control {
+                    if cfg.search_execution() != crate::manifest::RESIDENT_MC_EXECUTION
+                        || cfg.scoring != ScoringKind::Vina
+                        || cfg.opt_ins.search_evaluation_budget.is_none()
+                    {
+                        return Err(usage_err(format!(
+                            "{STERIC_CONTROL} requires counted Vina resident MC"
+                        )));
+                    }
+                    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+                    return Err(usage_err("projected CUDA control requires 64-bit Linux"));
+                    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+                    fd_cli::cuda_runtime::build_box_clamped_vina_grid(
+                        session,
+                        &prepared.system,
+                        cfg.spacing,
+                    )?
+                } else {
+                    build_cuda_grid(
+                        session,
+                        &prepared.system,
+                        cfg.spacing,
+                        cfg.scoring.profile(),
+                    )?
+                };
                 Ok(Self {
                     data: GridData::Gpu(gpu_grid),
                     nodes,
@@ -7409,6 +7485,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
                 steric_cooperative::LINEAGE_FLAG
                     | steric_cooperative::HARD_POSES_FLAG
                     | candidate_audit::WORK_FLAG
+                    | STERIC_CONTROL
             )
         }) {
             return Err(usage_err(format!(
@@ -7475,8 +7552,10 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     if cfg.opt_ins.audit_resident_candidates {
         candidate_audit::header(&prepared).map_err(exec_err)?;
     }
-    let grid = DockGrid::build_for_dock(&prepared, session.as_ref())?;
-    let run = prepared.search(&grid, session.as_ref(), grid.charge)?;
+    let device_budget = MULTISEED_DEVICE_BUDGET_BYTES;
+    let grid = DockGrid::build_internal(&prepared, session.as_ref(), true, device_budget)?;
+    let run =
+        prepared.search_with_device_budget(&grid, session.as_ref(), grid.charge, device_budget)?;
     let grid_build_ms = run.charge.build_ms;
     let grid_cache = "not-applicable";
     let summary = prepared.finish_nodes_with_refinement(
@@ -8285,6 +8364,7 @@ fn parse_search_opt_ins(
     Ok(SearchOptIns {
         audit_resident_candidates: false,
         audit_resident_work: false,
+        steric_control: false,
         audit_every_step: false,
         audit_steric_lineage: false,
         audit_steric_hard_poses: false,
@@ -8310,6 +8390,8 @@ type ParsedDockArgs = (
 );
 
 pub(crate) const SEARCH_EVALUATION_BUDGET_FLAG: &str = "--search-evaluation-budget";
+// Private ablation controls. A separate manifest identity is mandatory.
+const STERIC_CONTROL: &str = "--benchmark-steric-control";
 
 pub(crate) const REMOVED_DOCK_OPTIONS: &[(&str, &str)] =
     &[("--cpu", "--cpu-threads"), ("--out", "--out-dir")];
@@ -8351,6 +8433,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     let switches = [
         candidate_audit::FLAG,
         candidate_audit::WORK_FLAG,
+        STERIC_CONTROL,
         candidate_audit::EVERY_STEP_FLAG,
         candidate_audit::FINAL_BANK_FLAG,
         steric_cooperative::LINEAGE_FLAG,
@@ -8498,7 +8581,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
                     || resident_mc
                     || resident_csa
                     || resident_lga
-                    || values.contains_key("--device-ordinal")
+                    || (backend != BackendKind::Cuda && values.contains_key("--device-ordinal"))
                     || values.contains_key("--cuda-mapping")
                     || values.contains_key("--mc-steps")
                     || values.contains_key("--seeds")
@@ -8508,7 +8591,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
                     || !values.contains_key(SEARCH_EVALUATION_BUDGET_FLAG)
                 {
                     return Err(usage_err(format!(
-                        "{} requires {SEARCH_EVALUATION_BUDGET_FLAG}, opt00 and a single --seed or its default. Omit --mc-steps, CUDA options, --seeds, --num-seeds, --parquet-dir and --restraints-json",
+                        "{} requires {SEARCH_EVALUATION_BUDGET_FLAG}, opt00 and a single --seed or its default. Omit --mc-steps, manual resident or mapping options, --seeds, --num-seeds, --parquet-dir and --restraints-json",
                         preset.id()
                     )));
                 }
@@ -8804,13 +8887,10 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         )));
     }
     if opt_ins.audit_steric_lineage
-        && !(cooperative
-            && backend == BackendKind::Cpu
-            && seeds.len() == 1
-            && opt_ins.parquet_dir.is_none())
+        && !(cooperative && seeds.len() == 1 && opt_ins.parquet_dir.is_none())
     {
         return Err(usage_err(format!(
-            "{} requires one CPU {STERIC_COOPERATIVE_V1} seed without Parquet output",
+            "{} requires one {STERIC_COOPERATIVE_V1} seed without Parquet output",
             steric_cooperative::LINEAGE_FLAG
         )));
     }
@@ -8823,6 +8903,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             seeds: seeds.len(),
             resident: resident_mc || resident_csa || resident_lga,
             explicit_resident_mc: flag_set.contains("--resident-mc"),
+            cooperative,
             policy_preset: policy_preset.is_some() && !cooperative,
             canonical_output: opt_ins.parquet_dir.is_some(),
             restraints: opt_ins.restraints.is_some(),
@@ -8835,6 +8916,17 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         },
     )?;
     let counted_resident = resident_mc && opt_ins.search_evaluation_budget.is_some();
+    opt_ins.steric_control = flag_set.contains(STERIC_CONTROL);
+    if opt_ins.steric_control
+        && !(backend == BackendKind::Cuda
+            && opt_ins.search_evaluation_budget.is_some()
+            && exhaustiveness == STERIC_COOPERATIVE_WALKERS
+            && (cooperative || counted_resident))
+    {
+        return Err(usage_err(format!(
+            "{STERIC_CONTROL} requires one counted 16-chain CUDA resident or cooperative run"
+        )));
+    }
     opt_ins.audit_resident_work = flag_set.contains(candidate_audit::WORK_FLAG);
     if opt_ins.audit_resident_work
         && !(counted_resident && backend == BackendKind::Cuda && flag_set.contains("--resident-mc"))
@@ -8992,6 +9084,7 @@ struct SearchEvaluationBudgetContext {
     seeds: usize,
     resident: bool,
     explicit_resident_mc: bool,
+    cooperative: bool,
     policy_preset: bool,
     canonical_output: bool,
     restraints: bool,
@@ -9001,10 +9094,10 @@ struct SearchEvaluationBudgetContext {
     candidate_tracing: bool,
 }
 
-/// Parses the opt-in counted Independent MC search cap. It is the whole
-/// search pool partitioned across chains and excludes direct refinement. It
-/// fails closed outside single-seed CPU Vina/Vinardo MC and explicit CUDA
-/// `--resident-mc`; `u32::MAX` is the device's unbounded sentinel.
+/// The counted MC cap covers exploration and any cooperative promotion.
+/// It excludes direct refinement. CUDA requires explicit independent
+/// resident execution or the cooperative preset and reserves `u32::MAX`
+/// for unbounded chains.
 fn parse_search_evaluation_budget(
     raw: Option<&String>,
     exhaustiveness: usize,
@@ -9015,8 +9108,11 @@ fn parse_search_evaluation_budget(
     };
     let flag = SEARCH_EVALUATION_BUDGET_FLAG;
     let budget = parse_pos_usize(Some(raw), flag, 0)?;
-    let reason = if ctx.backend == BackendKind::Cuda && !ctx.explicit_resident_mc {
-        Some("requires --backend cpu or explicit --backend cuda --resident-mc")
+    let reason = if ctx.backend == BackendKind::Cuda
+        && !ctx.explicit_resident_mc
+        && !ctx.cooperative
+    {
+        Some("requires --backend cpu or explicit --backend cuda --resident-mc or steric-cooperative-v1")
     } else if ctx.backend == BackendKind::Cuda && budget >= u32::MAX as usize {
         Some("must be below u32::MAX on CUDA")
     } else if ctx.search_strategy != SearchStrategyKind::Mc {
@@ -10333,7 +10429,7 @@ mod tests {
     }
 
     #[test]
-    fn cooperative_lineage_flag_is_confined_to_one_cpu_cooperative_seed() {
+    fn cooperative_lineage_flag_is_confined_to_one_cooperative_seed() {
         let coop = [
             "--policy-preset",
             STERIC_COOPERATIVE_V1,
@@ -10356,8 +10452,15 @@ mod tests {
                 .opt_ins
                 .audit_steric_lineage
         );
+        let cuda = with(&["--backend", "cuda", poses]);
+        if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
+            let cuda = cuda.unwrap();
+            assert!(cuda.opt_ins.audit_steric_lineage && cuda.opt_ins.audit_steric_hard_poses);
+        } else {
+            assert!(cuda.is_err());
+        }
         for extra in [
-            &["--backend", "cuda"][..],
+            &["--backend", "cuda", "--resident-mc"][..],
             &["--num-seeds", "2"],
             &["--parquet-dir", "p"],
         ] {
@@ -10399,10 +10502,43 @@ mod tests {
         ];
         let bounded = parse_dock_args(&base_args(&cap)).unwrap();
         assert_eq!(bounded.opt_ins.search_evaluation_budget, Some(4097));
+        assert!(!bounded.opt_ins.steric_control);
+        let control = |n: &str| {
+            parse_dock_args(&base_args(
+                &[&cap[..], &["--exhaustiveness", n, STERIC_CONTROL]].concat(),
+            ))
+        };
+        assert!(control("16").unwrap().opt_ins.steric_control);
+        assert!(control("17").is_err());
+        assert!(parse_dock_args(&base_args(&[
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--exhaustiveness",
+            "16",
+            STERIC_CONTROL
+        ]))
+        .is_err());
         let trace = candidate_audit::WORK_FLAG;
         let observed = parse_dock_args(&base_args(&[&cap[..], &[trace]].concat())).unwrap();
         assert!(!bounded.opt_ins.audit_resident_work && observed.opt_ins.audit_resident_work);
         assert!(!observed.opt_ins.audit_every_step && !observed.opt_ins.audit_resident_candidates);
+        let coop = [
+            "--backend",
+            "cuda",
+            "--policy-preset",
+            STERIC_COOPERATIVE_V1,
+            SEARCH_EVALUATION_BUDGET_FLAG,
+            "4097",
+        ];
+        let test = |flag| parse_dock_args(&base_args(&[&coop[..], &[flag]].concat()));
+        if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
+            assert!(test(STERIC_CONTROL).unwrap().opt_ins.steric_control);
+            assert!(test(trace).err().unwrap().1.contains(trace));
+        } else {
+            assert!(test(STERIC_CONTROL).is_err());
+            assert!(test(trace).is_err());
+        }
         for invalid in [
             &[trace][..],
             &["--backend", "cuda", "--resident-mc", trace],

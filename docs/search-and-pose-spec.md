@@ -441,8 +441,9 @@ buffers, host aggregation, CLI exit/output policy, and benchmark reports.
 
 ### Steric cooperative v1
 
-The experimental CPU policy `steric-cooperative-v1` uses the counted
-`run_steric_cooperative` controller. For each block of four slots the
+The experimental policy `steric-cooperative-v1` uses the counted
+`run_steric_cooperative` CPU controller or its shared resident CUDA
+controller `run_steric_cooperative_resident`. For each block of four slots the
 intermolecular repulsion multipliers are 1.0, 0.8, 0.6 and 0.4. The weighted
 repulsion grid supplies a correction to the original Vina grid energy and
 gradient. The box penalty and intramolecular terms retain their original
@@ -465,9 +466,20 @@ initialized slots with remaining work restart from fresh samples in slots
 trigger fresh restarts. The twelve soft slots continue. Hard candidates
 remain eligible for final clustering independently of bank replacement.
 The output uses the original hard objective. No replica swap or equilibrium
-interpretation applies. [CLI and accounting](cli-and-artifacts.md#experimental-cpu-cooperative-docking)
+interpretation applies. [CLI and accounting](cli-and-artifacts.md#experimental-cpu-and-cuda-cooperative-docking)
 
-For offline analysis of losses during final selection, the private CPU
+On CUDA, one device retains all 16 walkers and processes intervals of
+at most 64 proposals per slot. The host reads compact local solve
+records at interval boundaries. It performs the same queue and bank
+decisions as the reference. Hard promotions use independent GPU solves
+in ordered batches of up to 16, reserving each lane's full local limit
+or the unreserved remainder. Returned credit becomes available at the
+next batch. The host sends the suffix quotas and changed hard walkers
+back at the checkpoint. Soft walkers keep their random streams and poses.
+FP32 grid evaluation and distinct random streams can change individual
+decisions. Compare budget and admission invariants across backends.
+
+For offline analysis of losses during final selection, the private
 diagnostic `--audit-steric-hard-poses` requires `--audit-steric-lineage`.
 It adds a tab-separated `FD_STERIC_HARD_POSE` prefix and one JSON record
 per eligible hard candidate on stderr. Version 1 records the seed, ligand
@@ -484,6 +496,21 @@ hash and candidate ID, and check the count against `hard_archive_entries`.
 An interrupted trace can be incomplete. Evaluate reference distances
 offline after the run. The search and selection never use the distance
 to the crystal pose.
+
+For a fixed-cap CPU comparison, pass
+`--arms factorial_h0,factorial_h1,factorial_s0,factorial_s1,steric-cooperative-v1`
+to the `search_policy_bench` example. The four T08 controls keep their
+existing schedules. A cooperative comparison requires S1 as its paired
+control. Both start from the same poses and use the same evaluation cap.
+S1 spends its promotion reserve at the end. Cooperative v1 can spend
+up to half at the checkpoint, leaving the balance for terminal promotion.
+The comparison measures this reallocation and its effect on subsequent
+search. Actual call counts can differ.
+`benchmarks/search_policy_comparison.py` checks the counts before the
+checkpoint, the promotion reserve and the hard archive size. The promotion
+timer covers each contiguous block separately, so the second exploration
+epoch counts toward search time. The cooperative arm also pays for its
+lineage observer. Interpret timings with that overhead in mind.
 
 ## 9. Candidate diversity and final pose output
 

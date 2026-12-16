@@ -122,6 +122,22 @@ pub struct FdLocalOptSummaryF32 {
 }
 
 impl FdLocalOptSummaryF32 {
+    pub(crate) fn with_pose(self, pose: LocalOptPoseF32) -> Result<LocalOptPoseResult, CudaError> {
+        Ok(LocalOptPoseResult {
+            pose,
+            inter_energy: self.inter_energy,
+            intra_energy: self.intra_energy,
+            box_penalty: self.box_penalty,
+            total_energy: self.total_energy,
+            gradient_norm: self.gradient_norm,
+            max_box_violation: self.max_box_violation,
+            iterations: self.iterations,
+            evaluations: self.evaluations,
+            line_search_steps: self.line_search_steps,
+            termination: LocalOptTermination::from_status(self.status)?,
+        })
+    }
+
     /// Check the shared BFGS output fields before accepting a device receipt.
     pub(crate) fn validate_bfgs(
         &self,
@@ -1417,24 +1433,11 @@ impl GpuLocalOptWorkspace {
                 {
                     return Err(CudaError::InvalidInput("nonfinite local opt output"));
                 }
-                let termination = LocalOptTermination::from_status(s.status)?;
-                results.push(LocalOptPoseResult {
-                    pose: LocalOptPoseF32 {
-                        translation: [t.x, t.y, t.z],
-                        orientation: [q.w, q.x, q.y, q.z],
-                        torsions: tor.to_vec(),
-                    },
-                    inter_energy: s.inter_energy,
-                    intra_energy: s.intra_energy,
-                    box_penalty: s.box_penalty,
-                    total_energy: s.total_energy,
-                    gradient_norm: s.gradient_norm,
-                    max_box_violation: s.max_box_violation,
-                    iterations: s.iterations,
-                    evaluations: s.evaluations,
-                    line_search_steps: s.line_search_steps,
-                    termination,
-                });
+                results.push(s.with_pose(LocalOptPoseF32 {
+                    translation: [t.x, t.y, t.z],
+                    orientation: [q.w, q.x, q.y, q.z],
+                    torsions: tor.to_vec(),
+                })?);
             }
 
             let info = grid.info();

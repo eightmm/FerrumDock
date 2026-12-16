@@ -103,6 +103,7 @@ fn config(cap: usize) -> SearchConfig {
 
 #[derive(Default)]
 struct Replay {
+    serial: bool,
     remain: [usize; SLOTS],
     starts: Vec<Pose>,
     index: [usize; SLOTS],
@@ -114,6 +115,10 @@ struct Replay {
 }
 
 impl ResidentExplorer for Replay {
+    fn batch_promotions(&self) -> bool {
+        !self.serial
+    }
+
     fn begin_epoch(
         &mut self,
         search: &SearchConfig,
@@ -243,8 +248,11 @@ fn promotion_batches_reuse_only_returned_credit_in_scalar_order() {
     s.local_opt.max_evaluations = 5;
     let scalar = Well::default();
     let batched = Well::default();
-    let run = |e: &Well, cancel: Option<&AtomicBool>| {
-        let mut explorer = Replay::default();
+    let run = |e: &Well, cancel: Option<&AtomicBool>, serial: bool| {
+        let mut explorer = Replay {
+            serial,
+            ..Default::default()
+        };
         let seen = std::cell::RefCell::new(Vec::new());
         let outcome = run_steric_cooperative_resident(
             &mut explorer,
@@ -257,9 +265,12 @@ fn promotion_batches_reuse_only_returned_credit_in_scalar_order() {
         .unwrap();
         (outcome, seen.into_inner())
     };
-    let reference = run(&scalar, Some(&AtomicBool::new(false)));
-    let grouped = run(&batched, None);
+    let reference = run(&scalar, Some(&AtomicBool::new(false)), false);
+    let grouped = run(&batched, None, false);
     assert_eq!(grouped, reference);
+    let explicit = Well::default();
+    assert_eq!(run(&explicit, None, true), reference);
+    assert_eq!(*explicit.batches.borrow(), *scalar.batches.borrow());
     let limits = scalar.batches.borrow();
     let groups = batched.batches.borrow();
     assert!(limits.iter().all(|v| v.len() == 1));
@@ -275,8 +286,8 @@ fn promotion_batches_reuse_only_returned_credit_in_scalar_order() {
         ..Default::default()
     };
     let (scalar, batched) = (mixed(), mixed());
-    let reference = run(&scalar, Some(&AtomicBool::new(false)));
-    let grouped = run(&batched, None);
+    let reference = run(&scalar, Some(&AtomicBool::new(false)), false);
+    let grouped = run(&batched, None, false);
     assert_eq!(grouped, reference);
     let ((counted, d), _) = grouped;
     assert!(d.detail.failed_solves > 0);
