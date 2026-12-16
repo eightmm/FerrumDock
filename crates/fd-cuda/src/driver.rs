@@ -171,6 +171,36 @@ pub(crate) mod copy_trace {
         }) };
     }
 
+    /// Successful driver calls on this thread. Allocation payloads are cumulative,
+    /// not peak memory, and sync counts exclude waits implicit in other calls.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) struct Activity {
+        pub(crate) device_allocations: u32,
+        pub(crate) device_bytes: usize,
+        pub(crate) pinned_allocations: u32,
+        pub(crate) pinned_bytes: usize,
+        pub(crate) launches: u32,
+        pub(crate) event_syncs: u32,
+        pub(crate) stream_syncs: u32,
+        pub(crate) context_syncs: u32,
+    }
+
+    thread_local! {
+        static ACTIVITY: Cell<Activity> = Cell::default();
+    }
+
+    pub(crate) fn take_activity() -> Activity {
+        ACTIVITY.with(Cell::take)
+    }
+
+    pub(super) fn record_activity(update: impl FnOnce(&mut Activity)) {
+        ACTIVITY.with(|cell| {
+            let mut activity = cell.get();
+            update(&mut activity);
+            cell.set(activity);
+        });
+    }
+
     pub(crate) fn take() -> CopyTrace {
         TRACE.with(Cell::take)
     }
@@ -261,6 +291,16 @@ mod linux {
     type EventElapsed = unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> c_int;
     fn check(name: &'static str, code: i32) -> Result<(), CudaError> {
         if code == 0 {
+            #[cfg(test)]
+            copy_trace::record_activity(|t| match name {
+                "cuCtxSynchronize" => t.context_syncs += 1,
+                "cuEventSynchronize" => t.event_syncs += 1,
+                "cuStreamSynchronize" => t.stream_syncs += 1,
+                op if op == "cuLaunchKernel" || op.starts_with("cuLaunchKernel(") => {
+                    t.launches += 1
+                }
+                _ => {}
+            });
             Ok(())
         } else {
             Err(CudaError::DriverCallFailed {
@@ -1125,6 +1165,7 @@ mod linux {
             use crate::GridKernelMapping::ThreadPerPose;
 
             let (context, other, stream) = mock_launch_contexts();
+            let _ = copy_trace::take_activity();
             let grid = buffer(&context, 8);
             let input = |owner, len, ptr| {
                 let mut value = buffer(owner, len);
@@ -1194,6 +1235,13 @@ mod linux {
                 .iter()
                 .all(|b| !b.uses.is_complete(context.drain_epoch.get())));
             stream.synchronize().unwrap();
+            assert_eq!(
+                copy_trace::take_activity(),
+                copy_trace::Activity {
+                    stream_syncs: 1,
+                    ..Default::default()
+                }
+            );
             assert!(buffers
                 .iter()
                 .all(|b| b.uses.is_complete(context.drain_epoch.get())));
@@ -2518,6 +2566,11 @@ mod linux {
                     code: -1,
                 });
             }
+            #[cfg(test)]
+            copy_trace::record_activity(|t| {
+                t.pinned_allocations += 1;
+                t.pinned_bytes += bytes;
+            });
             // SAFETY: cuMemAllocHost_v2 returns page-aligned writable host memory of `bytes`
             // bytes and all bit patterns of sealed `CudaValue` types are valid.
             unsafe {
@@ -2577,6 +2630,11 @@ mod linux {
             check("cuMemAlloc_v2", unsafe {
                 (context.driver.alloc)(&mut ptr, bytes)
             })?;
+            #[cfg(test)]
+            copy_trace::record_activity(|t| {
+                t.device_allocations += 1;
+                t.device_bytes += bytes;
+            });
             Ok(Self {
                 context,
                 ptr,

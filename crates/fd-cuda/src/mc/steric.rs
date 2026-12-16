@@ -170,11 +170,31 @@ impl<'a> GpuStericEpoch<'a> {
 }
 
 #[cfg(test)]
-fn checked_interval(epoch: &mut GpuStericEpoch<'_>, steps: u32) -> observation::StericInterval {
-    use crate::driver::copy_trace::{take, CopyTrace};
+fn checked_interval(
+    epoch: &mut GpuStericEpoch<'_>,
+    steps: u32,
+    first_capture: bool,
+) -> observation::StericInterval {
+    use crate::driver::copy_trace::{take, take_activity, Activity, CopyTrace};
+    let torsions = epoch.workspace.num_torsions as usize;
+    let attempts = epoch.options.max_init_attempts;
     let _ = take();
+    let _ = take_activity();
     let interval = epoch.advance_observed(steps).unwrap();
     let observed = take();
+    let activity = take_activity();
+    let mut expected = Activity {
+        launches: 1,
+        event_syncs: 1,
+        stream_syncs: 1,
+        ..Default::default()
+    };
+    if first_capture {
+        expected.device_allocations = 2;
+        expected.device_bytes =
+            GpuStericEpoch::observation_bytes_with_attempts(torsions, attempts).unwrap();
+    }
+    assert_eq!(activity, expected);
     let base = interval.snapshot.successful_buffer_traffic().unwrap();
     assert_eq!(
         observed,
@@ -188,7 +208,11 @@ fn checked_interval(epoch: &mut GpuStericEpoch<'_>, steps: u32) -> observation::
             ..Default::default()
         }
     );
-    eprintln!("steric interval transfer submissions: {observed:?}");
+    let solves = interval.observations.len();
+    let rows = (steps + attempts) as usize * SLOTS;
+    eprintln!(
+        "steric interval steps={steps} torsions={torsions} solves={solves}/{rows} {observed:?} {activity:?}"
+    );
     interval
 }
 
@@ -265,10 +289,18 @@ pub(super) fn check_device(
     let mid = split.advance(2).unwrap();
     let end = split.advance(3).unwrap();
     let full = build().advance(5).unwrap();
+    use crate::driver::copy_trace::{take_activity, Activity};
+    let _ = take_activity();
     let mut observed = build();
+    let setup = take_activity();
+    assert!(setup.device_allocations > 0 && setup.device_bytes > 0);
+    assert!(setup.pinned_allocations > 0 && setup.pinned_bytes > 0);
+    assert_eq!(setup.launches, 0);
+    eprintln!("steric epoch setup {setup:?}");
     assert!(observed.advance_observed(65).is_err());
-    let early = checked_interval(&mut observed, 2);
-    let late = checked_interval(&mut observed, 3);
+    assert_eq!(take_activity(), Activity::default());
+    let early = checked_interval(&mut observed, 2, true);
+    let late = checked_interval(&mut observed, 3, false);
     assert_eq!(early.snapshot.chains, mid.chains);
     assert_eq!(late.snapshot.chains, full.chains);
     assert_eq!(late.snapshot.best_feasible_chain, full.best_feasible_chain);
@@ -402,7 +434,17 @@ pub(super) fn check_device(
     assert!(resumed.begin_suffix(suffix, &bad).is_err());
     assert_eq!(&resumed.advance(0).unwrap().chains, prior);
     let _ = crate::driver::copy_trace::take();
+    let _ = take_activity();
     let traffic = resumed.begin_suffix(suffix, &changes).unwrap();
+    let activity = take_activity();
+    assert_eq!(
+        activity,
+        Activity {
+            stream_syncs: 1,
+            ..Default::default()
+        }
+    );
+    eprintln!("steric restart {activity:?}");
     assert_eq!(
         crate::driver::copy_trace::take(),
         crate::driver::copy_trace::CopyTrace {
@@ -526,8 +568,8 @@ pub(super) fn check_observed_torsions(
     let build =
         || GpuStericEpoch::new(&grids, ligand, 42, 17, &starts, [128; SLOTS], local).unwrap();
     let mut watched = build();
-    let init = checked_interval(&mut watched, 0);
-    let chunk = checked_interval(&mut watched, 2);
+    let init = checked_interval(&mut watched, 0, true);
+    let chunk = checked_interval(&mut watched, 2, false);
     assert_eq!(chunk.observation_copies, 2);
     assert_eq!(chunk.observation_bytes, 6 * 16 * (88 + 8 * 4));
     assert_eq!(chunk.snapshot.chains, build().advance(2).unwrap().chains);
