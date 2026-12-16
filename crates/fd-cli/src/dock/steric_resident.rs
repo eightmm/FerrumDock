@@ -227,6 +227,65 @@ impl ResidentExplorer for Explorer<'_> {
 
 #[cfg(test)]
 #[test]
+fn hard_restart_keeps_the_device_total_across_the_fp64_controller() {
+    use fd_optim::mc_search::steric_bank::resident::HardMinimum;
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/3ptb");
+    let system = fd_chem::build_molecular_system(
+        &load_prepared_molecule(&dir.join("receptor.fdmol")).unwrap(),
+        &load_prepared_molecule(&dir.join("ligand.fdmol")).unwrap(),
+        load_box_json(dir.join("box.json").to_str().unwrap()).unwrap(),
+        VinaPairScorer::default(),
+    )
+    .unwrap();
+    // Each half-ULP vanishes in a separate FP32 addition. Adding the
+    // widened components and then casting back would move the donor one ULP.
+    let half = f32::EPSILON / 2.;
+    let row = StericObservation {
+        slot: 0,
+        proposal: 1,
+        initialization: None,
+        accepted: true,
+        pose: Some(LocalOptPoseF32 {
+            translation: [0.; 3],
+            orientation: [1., 0., 0., 0.],
+            torsions: vec![0.; system.kinematics.joints().len()],
+        }),
+        summary: fd_cuda::FdLocalOptSummaryF32 {
+            inter_energy: 1.,
+            intra_energy: half,
+            box_penalty: half,
+            total_energy: 1.,
+            evaluations: 3,
+            ..Default::default()
+        },
+    };
+    let outcome = receipt(row, &system).unwrap().receipt.result.unwrap();
+    let e = outcome.energy;
+    let recomputed = (e.intermolecular + e.intramolecular + e.box_penalty) as f32;
+    assert_eq!(recomputed, 1. + f32::EPSILON);
+    assert_eq!(e.search_objective, 1.);
+    let donor = HardRestart {
+        slot: 8,
+        proposal_index: 2,
+        replacement: Some(HardMinimum {
+            candidate_id: 1,
+            pose: outcome.pose,
+            energy: e,
+            gradient_norm: outcome.gradient_norm,
+            max_box_violation_angstrom: 0.,
+        }),
+    };
+    let m = restart(&donor, &system).unwrap().minimum.unwrap();
+    assert_eq!(m.total_energy, 1.);
+    assert_eq!(
+        m.inter_energy + m.intra_energy + m.box_penalty,
+        m.total_energy
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn malformed_readback_keeps_measured_work_and_the_driver_diagnostic() {
     let chunk = fd_cuda::McChunkResult {
         chains: Vec::new(),

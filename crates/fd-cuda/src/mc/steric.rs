@@ -139,6 +139,9 @@ impl<'a> GpuStericEpoch<'a> {
     /// Counts are cumulative. `best_feasible_chain` compares hard slots only;
     /// each other energy belongs exclusively to its slot's Hamiltonian.
     pub fn advance(&mut self, steps: u32) -> Result<McChunkResult, CudaError> {
+        if self.workspace.active_chains != SLOTS {
+            return Err(CudaError::InvalidInput("steric MC requires all 16 slots"));
+        }
         let result = self.workspace.run_chunk(
             self.hard,
             McChunkOptions {
@@ -252,6 +255,13 @@ pub(super) fn check_device(
     let quotas = std::array::from_fn(|i| if i == 15 { 0 } else { 82 + i as u32 });
     let build = || GpuStericEpoch::new(&grids, ligand, 42, 17, &starts, quotas, local).unwrap();
     let mut split = build();
+    split.workspace.active_chains -= 1;
+    assert!(matches!(
+        split.advance(1),
+        Err(CudaError::InvalidInput("steric MC requires all 16 slots"))
+    ));
+    assert_eq!(split.workspace.launch_generation, 0);
+    split.workspace.active_chains = SLOTS;
     let mid = split.advance(2).unwrap();
     let end = split.advance(3).unwrap();
     let full = build().advance(5).unwrap();
