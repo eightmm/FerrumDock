@@ -69,20 +69,55 @@ fn restart(r: &HardRestart, system: &MolecularSystem) -> Result<StericRestart, S
     })
 }
 
-fn receipt(row: StericObservation, system: &MolecularSystem) -> Result<ResidentSolve, SearchError> {
+fn device_failure(detail: &mut Option<String>) -> impl FnMut(CudaError) -> SearchError + '_ {
+    |error| {
+        *detail = Some(error.to_string());
+        INVALID
+    }
+}
+
+fn account_readback(
+    t: &mut StericTransfers,
+    chunk: &fd_cuda::McChunkResult,
+    bytes: u64,
+) -> Result<(), CudaError> {
+    // This cumulative counter survived readback even if the transfer shape
+    // or a subsequent observation cannot be decoded.
+    t.device_evaluations = chunk.total_evaluations;
+    let traffic = chunk.successful_buffer_traffic()?;
+    let overflow = || CudaError::InvalidInput("cooperative CUDA transfer accounting overflow");
+    t.interval_launches = t.interval_launches.checked_add(1).ok_or_else(overflow)?;
+    t.interval_htod_bytes = t
+        .interval_htod_bytes
+        .checked_add(traffic.htod_bytes)
+        .ok_or_else(overflow)?;
+    t.observation_bytes = t
+        .observation_bytes
+        .checked_add(bytes)
+        .ok_or_else(overflow)?;
+    t.interval_dtoh_bytes = t
+        .interval_dtoh_bytes
+        .checked_add(traffic.dtoh_bytes)
+        .and_then(|n| n.checked_add(bytes))
+        .ok_or_else(overflow)?;
+    Ok(())
+}
+
+fn receipt(row: StericObservation, system: &MolecularSystem) -> Result<ResidentSolve, CudaError> {
     let slot = row.slot;
     // Observation rows carry a slot, not a measured multiplier. Translate
     // the CUDA contract into reference levels for the controller to check.
-    let lambda = GpuStericEpoch::lambda(slot).ok_or(INVALID)?;
+    let bad_level = || CudaError::InvalidInput("invalid cooperative CUDA Hamiltonian slot");
+    let lambda = GpuStericEpoch::lambda(slot).ok_or_else(bad_level)?;
     let lambda_index = fd_optim::search_strategy::REPLICA_LAMBDAS_V2
         .iter()
         .position(|&level| level as f32 == lambda)
-        .ok_or(INVALID)?;
+        .ok_or_else(bad_level)?;
     let proposal_index = row.proposal as usize;
     let initialization = row.initialization.map(|i| i as usize);
     let accepted = row.accepted;
     let work = LocalOptWork::joint(row.summary.evaluations as usize);
-    let result = match row.into_local_result().map_err(|_| INVALID)? {
+    let result = match row.into_local_result()? {
         Some(solve) => cuda_opt_outcome(solve, system),
         None => Err(SearchError::Evaluation(EvalError::InvalidInput(
             "resident local solve failed",
@@ -113,10 +148,7 @@ impl ResidentExplorer for Explorer<'_> {
         for (slot, value) in quotas.into_iter().enumerate() {
             checked[slot] = u32::try_from(value).map_err(|_| INVALID)?;
         }
-        let error = |e: CudaError| {
-            self.device_error = Some(e.to_string());
-            INVALID
-        };
+        let error = device_failure(&mut self.device_error);
         if let Some(restarts) = changes {
             let updates: Vec<_> = restarts
                 .iter()
@@ -166,41 +198,56 @@ impl ResidentExplorer for Explorer<'_> {
     }
 
     fn advance(&mut self, steps: usize) -> Result<Vec<ResidentSolve>, SearchError> {
+        let mut error = device_failure(&mut self.device_error);
         let interval = self
             .epoch
             .as_mut()
             .ok_or(INVALID)?
             .advance_observed(u32::try_from(steps).map_err(|_| INVALID)?)
-            .map_err(|e| {
-                self.device_error = Some(e.to_string());
-                INVALID
-            })?;
+            .map_err(&mut error)?;
         let chunk = &interval.snapshot;
-        let traffic = chunk.successful_buffer_traffic().map_err(|_| INVALID)?;
-        let t = &mut self.transfers;
-        t.interval_launches = t.interval_launches.checked_add(1).ok_or(INVALID)?;
-        t.device_evaluations = chunk.total_evaluations;
-        t.interval_htod_bytes = t
-            .interval_htod_bytes
-            .checked_add(traffic.htod_bytes)
-            .ok_or(INVALID)?;
-        let bytes = interval.observation_bytes as u64;
-        t.observation_bytes = t.observation_bytes.checked_add(bytes).ok_or(INVALID)?;
-        t.interval_dtoh_bytes = t
-            .interval_dtoh_bytes
-            .checked_add(traffic.dtoh_bytes)
-            .and_then(|n| n.checked_add(bytes))
-            .ok_or(INVALID)?;
         self.timing.batches_executed += 1;
         self.timing.kernel_ms += chunk.kernel_ms;
         self.timing.htod_ms += chunk.htod_ms;
         self.timing.dtoh_ms += chunk.dtoh_ms + interval.observation_read_ms;
+        account_readback(
+            &mut self.transfers,
+            chunk,
+            interval.observation_bytes as u64,
+        )
+        .map_err(&mut error)?;
         interval
             .observations
             .into_iter()
             .map(|r| receipt(r, self.system))
-            .collect()
+            .collect::<Result<_, _>>()
+            .map_err(error)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_readback_keeps_measured_work_and_the_driver_diagnostic() {
+    let chunk = fd_cuda::McChunkResult {
+        chains: Vec::new(),
+        best_feasible_chain: None,
+        total_evaluations: 37,
+        total_iterations: 11,
+        htod_ms: 0.0,
+        kernel_ms: 0.0,
+        dtoh_ms: 0.0,
+        total_ms: 0.0,
+    };
+    let mut transfers = StericTransfers::default();
+    let mut detail = None;
+    let result = account_readback(&mut transfers, &chunk, 0).map_err(device_failure(&mut detail));
+    assert!(result.is_err());
+    assert_eq!(
+        detail,
+        Some(chunk.successful_buffer_traffic().unwrap_err().to_string())
+    );
+    assert_eq!(transfers.device_evaluations, 37);
+    assert_eq!(transfers.interval_launches, 0);
 }
 
 impl PreparedDock {
