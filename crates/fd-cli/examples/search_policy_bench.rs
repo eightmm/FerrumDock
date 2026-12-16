@@ -3902,21 +3902,37 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_promotion_charges_only_attempted_evaluations() {
+    fn interrupted_terminal_promotion_excludes_the_second_exploration_epoch() {
         let f = tiny_fixture();
         let mut cohort = f.cohort(42).unwrap();
         cohort[0].translation = f.system.kinematics.pivot_ref();
         let cfg = config(&f, &cohort, 42, 128, 8);
         let cancel = AtomicBool::new(false);
-        let eval = MeasuredEvaluator::new(&f, 2, &cancel).unwrap();
-        let results = eval
-            .measured_local_batch(&cohort[..1], &cfg.local_opt, &[8], 1.0, true)
-            .unwrap();
-        assert!(results[0].result.is_err());
+        let eval = MeasuredEvaluator::new(&f, 4, &cancel).unwrap();
+        let batch = |promotion, limit| {
+            eval.measured_local_batch(&cohort[..1], &cfg.local_opt, &[limit], 1.0, promotion)
+                .unwrap()
+        };
+
+        batch(true, 1);
+        let first_ms = eval.promotion_ms.get();
+        assert_eq!(eval.promotion_calls.get(), 1);
+        batch(false, 1);
+        assert_eq!(eval.calls.get(), 2);
+        assert_eq!(eval.promotion_calls.get(), 1);
+        assert_eq!(eval.promotion_ms.get(), first_ms);
+        assert!(eval.promotion_started.get().is_none());
+
+        let before_terminal = Instant::now();
+        assert!(batch(true, 8)[0].result.is_err());
+        let (start, carried_ms) = eval.promotion_started.get().unwrap();
+        assert!(start >= before_terminal);
+        assert_eq!(carried_ms, first_ms);
+        assert!((first_ms..=first_ms + elapsed_ms(start)).contains(&eval.promotion_ms.get()));
         assert!(eval.prevented_calls.get() > 0);
         assert_eq!(eval.failed_local_calls.get(), 2);
-        assert_eq!(eval.promotion_calls.get(), 2);
-        assert_eq!(eval.calls.get(), 2);
+        assert_eq!(eval.promotion_calls.get(), 3);
+        assert_eq!(eval.calls.get(), 4);
     }
 
     #[test]
