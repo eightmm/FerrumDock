@@ -20,7 +20,6 @@ mod journal;
 mod screen_journal;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -53,8 +52,8 @@ use crate::dock::{
     CUDA_PTX_SOURCE, MAX_CONCURRENT_RESIDENT_STREAMS, REFINE_RMSD_CUTOFF_ANGSTROM,
 };
 use crate::manifest::{
-    check_output_dir_writable, json_escape, write_atomic_artifact, write_cpu_thread_budget,
-    RefinementSelection,
+    check_output_dir_writable, json_escape, stream_atomic_artifact, write_cpu_thread_budget,
+    ManifestWriteError, RefinementSelection,
 };
 use crate::result_dataset::{self, screen as parquet};
 
@@ -1142,8 +1141,24 @@ fn stream_tasks<T>(
 }
 
 fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskDef>, (u8, String)> {
-    let mut seen = BTreeSet::new();
+    stream_tasks(text, &cfg.manifest, task_parser(base, cfg))
+}
+
+/// Validate every entry and count them without retaining any `TaskDef`.
+fn count_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<usize, (u8, String)> {
+    let mut parse = task_parser(base, cfg);
     stream_tasks(text, &cfg.manifest, |index, entry| {
+        parse(index, entry).map(drop)
+    })
+    .map(|tasks| tasks.len())
+}
+
+fn task_parser<'a>(
+    base: &'a Path,
+    cfg: &'a ScreenArgs,
+) -> impl FnMut(usize, Json) -> Result<TaskDef, (u8, String)> + 'a {
+    let mut seen = BTreeSet::new();
+    move |index, entry| {
         let Json::Obj(fields) = entry else {
             return Err(usage_err(format!("task #{index}: must be an object")));
         };
@@ -1306,7 +1321,7 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             journal_attempt: 0,
             input_identity: None,
         })
-    })
+    }
 }
 
 // ------------------------------------------------------------------ driver
@@ -3419,10 +3434,20 @@ fn finite(value: f64) -> f64 {
 }
 
 fn format_summary_tsv(tasks: &[TaskDef], records: &[TaskRecord]) -> String {
-    let mut out = String::from(
+    let mut out = String::new();
+    let _ = write_summary_tsv(&mut out, tasks, records);
+    out
+}
+
+fn write_summary_tsv(
+    out: &mut dyn std::fmt::Write,
+    tasks: &[TaskDef],
+    records: &[TaskRecord],
+) -> std::fmt::Result {
+    out.write_str(
         "task_id\tstatus\tfailure_kind\tbest_reported_score\tmodes_written\ttotal_evaluations\t\
          grid_cache\ttotal_ms\tout_dir\tmessage\n",
-    );
+    )?;
     for (def, record) in tasks.iter().zip(records) {
         let score = record
             .best_score
@@ -3432,7 +3457,7 @@ fn format_summary_tsv(tasks: &[TaskDef], records: &[TaskRecord]) -> String {
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
-        let _ = writeln!(
+        writeln!(
             out,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}",
             record.id,
@@ -3449,9 +3474,9 @@ fn format_summary_tsv(tasks: &[TaskDef], records: &[TaskRecord]) -> String {
                 String::new()
             },
             message,
-        );
+        )?;
     }
-    out
+    Ok(())
 }
 
 struct BucketSummary {
@@ -3501,6 +3526,19 @@ struct BatchTelemetry {
     buckets: Vec<BucketSummary>,
 }
 
+/// Nearest-rank p95 by `f64::total_cmp`; reorders `items` in place.
+fn nearest_rank_p95<T>(items: &mut [T], key: impl Fn(&T) -> f64) -> f64 {
+    let n = items.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let p95_idx = ((n as f64) * 0.95).ceil() as usize;
+    let (_, nth, _) = items.select_nth_unstable_by(p95_idx.saturating_sub(1).min(n - 1), |a, b| {
+        key(a).total_cmp(&key(b))
+    });
+    key(nth)
+}
+
 fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
     let mut prepare_ms_total = 0.0;
     let mut grid_build_ms_total = 0.0;
@@ -3539,7 +3577,7 @@ fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
     }
 
     let mut buckets = Vec::with_capacity(by_bucket.len());
-    for (name, recs) in by_bucket {
+    for (name, mut recs) in by_bucket {
         let mut completed = 0usize;
         let mut failed = 0usize;
         let mut cancelled = 0usize;
@@ -3558,7 +3596,7 @@ fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
         let mut b_write = 0.0;
         let mut b_total = 0.0;
         let mut b_cuda_kernel = 0.0;
-        let mut task_ms = Vec::with_capacity(recs.len());
+        let mut max_task_ms: Option<f64> = None;
 
         for r in &recs {
             match r.status {
@@ -3588,21 +3626,16 @@ fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
             b_write += finite(r.write_ms);
             let tms = finite(r.total_ms);
             b_total += tms;
-            task_ms.push(tms);
+            max_task_ms =
+                Some(max_task_ms.map_or(tms, |m| if tms.total_cmp(&m).is_gt() { tms } else { m }));
             if let Some(c) = r.cuda_timings {
                 b_cuda_kernel += finite(c.kernel_ms);
             }
         }
-        task_ms.sort_by(f64::total_cmp);
-        let n = task_ms.len();
+        let max_task_ms = max_task_ms.unwrap_or(0.0);
+        let n = recs.len();
         let mean_task_ms = if n > 0 { b_total / n as f64 } else { 0.0 };
-        let p95_idx = ((n as f64) * 0.95).ceil() as usize;
-        let p95_task_ms = if n > 0 {
-            task_ms[p95_idx.saturating_sub(1).min(n - 1)]
-        } else {
-            0.0
-        };
-        let max_task_ms = task_ms.last().copied().unwrap_or(0.0);
+        let p95_task_ms = nearest_rank_p95(&mut recs, |r| finite(r.total_ms));
         let tasks_per_sec = if b_total > 0.0 {
             (completed as f64) / (b_total / 1000.0)
         } else {
@@ -3691,6 +3724,21 @@ fn format_batch_json(
     telemetry: &BatchTelemetry,
     total_ms: f64,
 ) -> String {
+    let mut out = String::new();
+    write_batch_json(&mut out, cfg, tasks, outcome, telemetry, total_ms);
+    out
+}
+
+/// Emits the manifest through `out`. Write failures are the sink's to record
+/// (`stream_atomic_artifact`); a `String` sink cannot fail.
+fn write_batch_json(
+    out: &mut dyn std::fmt::Write,
+    cfg: &ScreenArgs,
+    tasks: &[TaskDef],
+    outcome: &Outcome,
+    telemetry: &BatchTelemetry,
+    total_ms: f64,
+) {
     let completed = outcome
         .records
         .iter()
@@ -3703,7 +3751,6 @@ fn format_batch_json(
         .count();
     let failed = outcome.records.len() - completed - cancelled;
     let s = &outcome.stats;
-    let mut out = String::new();
     let _ = writeln!(out, "{{");
     let _ = writeln!(out, "  \"schema_version\": {},", json_escape(BATCH_SCHEMA));
     let _ = writeln!(
@@ -3771,7 +3818,7 @@ fn format_batch_json(
         json_escape(cfg.scoring.as_str())
     );
     let _ = writeln!(out, "    \"default_seed\": {},", cfg.seed);
-    write_cpu_thread_budget(&mut out, "    ", cfg.cpu_budget);
+    write_cpu_thread_budget(out, "    ", cfg.cpu_budget);
     let _ = writeln!(out, "    \"spacing_angstrom\": {:.6},", finite(cfg.spacing));
     let _ = writeln!(out, "    \"max_inflight\": {},", cfg.max_inflight);
     let _ = writeln!(
@@ -4073,7 +4120,20 @@ fn format_batch_json(
     }
     let _ = writeln!(out, "  ]");
     let _ = writeln!(out, "}}");
-    out
+}
+
+fn publish_streamed(
+    out_dir: &Path,
+    name: &str,
+    emit: impl FnOnce(&mut dyn std::fmt::Write) -> std::fmt::Result,
+) -> Result<(), ManifestWriteError> {
+    stream_atomic_artifact(
+        out_dir,
+        name,
+        |file| file,
+        |from, to| fs::rename(from, to),
+        emit,
+    )
 }
 
 /// Read at most `cap` bytes (one extra byte detects overflow), so streams and
@@ -4186,24 +4246,6 @@ fn parquet_preflight(
     })
 }
 
-/// Terminal facts of every manifest task, in manifest order, for the canonical
-/// writer. Completed tasks and `no_valid_pose` runs are matched with the run
-/// record captured at their finalization.
-fn canonical_terminals<'a>(
-    cfg: &ScreenArgs,
-    tasks: &'a [TaskDef],
-    records: &'a [TaskRecord],
-) -> Result<Vec<result_dataset::screen::Terminal<'a>>, Box<dyn std::error::Error>> {
-    if tasks.len() != records.len() {
-        return Err("screen terminal records do not cover the manifest".into());
-    }
-    tasks
-        .iter()
-        .zip(records)
-        .map(|(task, record)| canonical_terminal(cfg, task, record, Vec::new()))
-        .collect()
-}
-
 /// Terminal facts of one task for the canonical writer.
 fn canonical_terminal<'a>(
     cfg: &ScreenArgs,
@@ -4211,14 +4253,29 @@ fn canonical_terminal<'a>(
     record: &'a TaskRecord,
     prior_attempts: Vec<Option<u64>>,
 ) -> Result<result_dataset::screen::Terminal<'a>, Box<dyn std::error::Error>> {
+    check_terminal_id(task, record)?;
+    Ok(terminal_facts(cfg, task, record, prior_attempts))
+}
+
+fn check_terminal_id(task: &TaskDef, record: &TaskRecord) -> Result<(), &'static str> {
+    if task.id != record.id {
+        return Err("screen terminal record does not match its manifest task");
+    }
+    Ok(())
+}
+
+/// `canonical_terminal` for a pair that already passed `check_terminal_id`.
+fn terminal_facts<'a>(
+    cfg: &ScreenArgs,
+    task: &'a TaskDef,
+    record: &'a TaskRecord,
+    prior_attempts: Vec<Option<u64>>,
+) -> result_dataset::screen::Terminal<'a> {
     let budget = |value: BudgetValue| match value {
         BudgetValue::Auto => "auto".to_owned(),
         BudgetValue::Explicit(n) => n.to_string(),
     };
     {
-        if task.id != record.id {
-            return Err("screen terminal record does not match its manifest task".into());
-        }
         let dock = &task.dock;
         let mut policy = BTreeMap::new();
         for (key, value) in [
@@ -4239,7 +4296,7 @@ fn canonical_terminal<'a>(
         ] {
             policy.insert(key.to_owned(), value);
         }
-        Ok(result_dataset::screen::Terminal {
+        result_dataset::screen::Terminal {
             id: &task.id,
             ordinal: task.ordinal,
             completed: record.status == "completed",
@@ -4262,7 +4319,7 @@ fn canonical_terminal<'a>(
             seed: dock.seed,
             requested_modes: dock.num_modes,
             policy,
-        })
+        }
     }
 }
 
@@ -4278,8 +4335,21 @@ fn publish_parquet(
         .into_inner()
         .map_err(|_| "screen Parquet collector failed")?;
     if preview.is_canonical() {
-        let terminals = canonical_terminals(cfg, tasks, records)?;
-        return preview.publish_canonical(&terminals);
+        // Every pair is checked before the writer consumes any of them.
+        if tasks.len() != records.len() {
+            return Err("screen terminal records do not cover the manifest".into());
+        }
+        for (task, record) in tasks.iter().zip(records) {
+            check_terminal_id(task, record)?;
+        }
+        // Completed tasks and `no_valid_pose` runs are matched with the run
+        // record captured at their finalization. One descriptor lives at a time.
+        return preview.publish_canonical(
+            tasks
+                .iter()
+                .zip(records)
+                .map(|(task, record)| terminal_facts(cfg, task, record, Vec::new())),
+        );
     }
     for (task, record) in tasks.iter().zip(records) {
         if task.id != record.id {
@@ -4354,8 +4424,18 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    let mut tasks = parse_manifest(&text, &base, &cfg)?;
-    drop(text);
+    // A shard validates and counts the whole manifest, then keeps only its own
+    // tasks while the journal plan covers every row (see `plan_shard`).
+    let sharded = cfg.shard_count > 1;
+    let (mut tasks, total) = if sharded {
+        (Vec::new(), count_manifest(&text, &base, &cfg)?)
+    } else {
+        let tasks = parse_manifest(&text, &base, &cfg)?;
+        let total = tasks.len();
+        (tasks, total)
+    };
+    // Only a shard needs the manifest text again, for the plan pass.
+    let text = sharded.then_some(text);
     if let Some(path) = &cfg.parquet_dir {
         let admitted = parquet_preflight(&tasks, cfg.canonical_results)?;
         cfg.parquet_preview = Some(
@@ -4368,7 +4448,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         );
     }
     let available_cores = std::thread::available_parallelism().map_or(1, usize::from);
-    cfg.configure_output_worker(tasks.len(), available_cores);
+    cfg.configure_output_worker(total, available_cores);
 
     if cfg.devices.len() > 1 && cfg.host_budget_bytes / (cfg.devices.len() as u64) < 1024 * 1024 {
         return Err(usage_err(
@@ -4379,21 +4459,26 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     let out_dir = PathBuf::from(&cfg.out_dir);
     let mut restored = BTreeMap::new();
     let pending = if cfg.resume {
-        let plan = screen_journal::plan(&cfg, &mut tasks)?;
-        let mut indices =
-            fd_optim::slurm_shard::shard_indices(tasks.len(), cfg.shard_count, cfg.shard_index)
-                .map_err(|e| usage_err(e.to_string()))?
-                .peekable();
-        tasks.retain(|task| {
-            if indices.peek() != Some(&task.ordinal) {
-                return false;
-            }
-            indices.next();
-            true
-        });
-        if cfg.shard_count > 1 {
-            tasks.shrink_to_fit();
-        }
+        let plan = if sharded {
+            let manifest = text.as_deref().unwrap_or_default();
+            let (plan, own) = screen_journal::plan_shard(&cfg, manifest, &base, total)?;
+            tasks = own;
+            plan
+        } else {
+            let plan = screen_journal::plan(&cfg, &mut tasks)?;
+            let mut indices =
+                fd_optim::slurm_shard::shard_indices(total, cfg.shard_count, cfg.shard_index)
+                    .map_err(|e| usage_err(e.to_string()))?
+                    .peekable();
+            tasks.retain(|task| {
+                if indices.peek() != Some(&task.ordinal) {
+                    return false;
+                }
+                indices.next();
+                true
+            });
+            plan
+        };
         if let Some(path) = cfg.parquet_dir.as_deref().filter(|_| cfg.canonical_results) {
             // A new journal never adopts an existing dataset: refuse before
             // creating any output. A root without a journal log (even with a
@@ -4559,9 +4644,9 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         telemetry.throughput_evaluations_per_sec = evaluations as f64 / elapsed_seconds;
         telemetry.pipeline_overhead_ms = (total_ms - accounted_ms).max(0.0);
     }
-    let summary = format_summary_tsv(&tasks, &outcome.records);
-    let mut batch = format_batch_json(&cfg, &tasks, &outcome, &telemetry, total_ms);
     if let Some(shared) = &cfg.journal {
+        let summary = format_summary_tsv(&tasks, &outcome.records);
+        let mut batch = format_batch_json(&cfg, &tasks, &outcome, &telemetry, total_ms);
         let mut journal = shared
             .lock()
             .map_err(|_| exec_err("screen journal coordinator failed"))?;
@@ -4596,10 +4681,15 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             journal.finish(&summary, &batch, failed).map_err(exec_err)?;
         }
     } else {
-        write_atomic_artifact(&out_dir, "batch_summary.tsv", "tsv", summary.as_bytes())
-            .map_err(exec_err)?;
-        write_atomic_artifact(&out_dir, "batch_manifest.json", "json", batch.as_bytes())
-            .map_err(exec_err)?;
+        publish_streamed(&out_dir, "batch_summary.tsv", |out| {
+            write_summary_tsv(out, &tasks, &outcome.records)
+        })
+        .map_err(exec_err)?;
+        publish_streamed(&out_dir, "batch_manifest.json", |out| {
+            write_batch_json(out, &cfg, &tasks, &outcome, &telemetry, total_ms);
+            Ok(())
+        })
+        .map_err(exec_err)?;
     }
 
     let completed = outcome
@@ -4888,6 +4978,37 @@ mod tests {
         assert_eq!(expected.len(), ids.len() + 1);
         let seeds = task_lines(&fresh);
         assert_eq!(seeds.len(), ids.len());
+        // Terminal evaluation totals, which a resume must reproduce exactly.
+        let totals = |out: &Path| -> Vec<(String, u64)> {
+            let text = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
+            let Json::Obj(top) = parse_json(&text).unwrap() else {
+                panic!("manifest is not an object");
+            };
+            let Some((_, Json::Obj(stage))) = top.into_iter().find(|(k, _)| k == "stage_timing_ms")
+            else {
+                panic!("no stage_timing_ms object");
+            };
+            [
+                "total_evaluations",
+                "direct_refine_evaluations",
+                "tasks_with_unknown_evaluations",
+            ]
+            .map(|key| match stage.iter().find(|(k, _)| k == key) {
+                Some((_, Json::Uint(n))) => (key.to_owned(), *n),
+                other => panic!("{key}: {other:?}"),
+            })
+            .to_vec()
+        };
+        let fresh_totals = totals(&fresh);
+        assert!(fresh_totals[0].1 > 0, "{fresh_totals:?}");
+        let fresh_b = journal_attempt_spent(
+            &fs::read_to_string(fresh.join("journal.jsonl")).unwrap(),
+            "b",
+        );
+        assert!(
+            matches!(fresh_b[..], [Some(spent)] if spent > 0),
+            "{fresh_b:?}"
+        );
 
         for (case, committed) in [&[][..], &[1, 3], &[0, 4], &[0, 1, 2, 3, 4]]
             .into_iter()
@@ -4926,6 +5047,14 @@ mod tests {
                     def.journal_attempt = 1;
                     screen_journal::intent(&cfg, &def).unwrap();
                 }
+                // An interrupted attempt that observed search work but never
+                // sealed refinement: its effort is recorded yet unknown in sum.
+                if case == 2 {
+                    let mut def = tasks[1].clone();
+                    def.journal_attempt = 1;
+                    screen_journal::intent(&cfg, &def).unwrap();
+                    screen_journal::observe(&cfg, &def, 7).unwrap();
+                }
             }
             assert!(!out.join("batch_manifest.json").exists());
 
@@ -4948,6 +5077,20 @@ mod tests {
                 journal_attempt_spent(&events, "c").len(),
                 if case == 1 { 2 } else { 1 }
             );
+            // The prior observation stays in the ledger, apart from the
+            // terminal totals, which equal a fresh screen's.
+            let prior = r#""search_evaluations":7,"search_complete":true,"refinement_evaluations":0,"refinement_complete":false"#;
+            assert_eq!(events.matches(prior).count(), usize::from(case == 2));
+            let expected_b: Vec<_> = if case == 2 { vec![None] } else { vec![] }
+                .into_iter()
+                .chain(fresh_b.iter().copied())
+                .collect();
+            assert_eq!(
+                journal_attempt_spent(&events, "b"),
+                expected_b,
+                "case {case}"
+            );
+            assert_eq!(totals(&out), fresh_totals, "case {case}");
         }
 
         // A shard that owns no task still finalizes an empty batch.
@@ -6122,6 +6265,122 @@ mod tests {
     }
 
     #[test]
+    fn sharded_plan_matches_full_materialization() {
+        let scratch = Scratch::new("fd-screen-shard-plan");
+        let dir = scratch.0.as_path();
+        let args = |count: &str, index: &str| {
+            let mut cfg = parse_args(
+                &[
+                    "--manifest",
+                    "m.json",
+                    "--out-dir",
+                    "out",
+                    "--shard-count",
+                    count,
+                    "--shard-index",
+                    index,
+                ]
+                .map(String::from),
+            )
+            .unwrap();
+            cfg.backend = BackendKind::Cpu;
+            cfg
+        };
+        let rows = |seeds: [u64; 5], ligand: &str| {
+            let rows: Vec<_> = seeds
+                .iter()
+                .enumerate()
+                .map(|(i, seed)| {
+                    let ligand = if i == 1 { ligand } else { "l" };
+                    format!(
+                        r#"{{"task_id": "t{i}", "receptor": "r", "ligand": "{ligand}", "box_json": "b", "seed": {seed}}}"#
+                    )
+                })
+                .collect();
+            format!("[{}]", rows.join(","))
+        };
+        fs::write(dir.join("off"), b"one").unwrap();
+        let select = |text: &str, count: &str, index: &str| {
+            let cfg = args(count, index);
+            let total = count_manifest(text, dir, &cfg).unwrap();
+            let (plan, own) = screen_journal::plan_shard(&cfg, text, dir, total).unwrap();
+            let mut all = parse_manifest(text, dir, &cfg).unwrap();
+            let full = screen_journal::plan(&cfg, &mut all).unwrap();
+            assert_eq!((total, plan.total), (all.len(), full.total));
+            assert_eq!(plan.digest, full.digest);
+            let expected: Vec<_> =
+                fd_optim::slurm_shard::shard_indices(total, cfg.shard_count, cfg.shard_index)
+                    .unwrap()
+                    .map(|i| &all[i])
+                    .collect();
+            assert_eq!(own.len(), expected.len());
+            for (a, b) in own.iter().zip(expected) {
+                assert_eq!(
+                    (&a.id, a.ordinal, a.dock.seed),
+                    (&b.id, b.ordinal, b.dock.seed)
+                );
+                assert_eq!(a.dock.out_dir, b.dock.out_dir);
+                assert!(a.input_identity.is_some());
+                assert_eq!(a.input_identity, b.input_identity);
+            }
+            (
+                plan.digest,
+                own.iter().map(|t| t.ordinal).collect::<Vec<_>>(),
+            )
+        };
+        let base = rows([1, 2, 3, 4, 5], "l");
+        // Shard 0 of 2 owns rows 0, 2, 4; shard 6 of 7 owns none of five rows.
+        assert_eq!(select(&base, "2", "0").1, [0, 2, 4]);
+        assert_eq!(select(&base, "2", "1").1, [1, 3]);
+        assert!(select(&base, "7", "6").1.is_empty());
+        // Off-shard changes (seed or input bytes of row 1) move the global digest only.
+        let (digest, _) = select(&base, "2", "0");
+        let seeded = rows([1, 9, 3, 4, 5], "l");
+        assert_ne!(select(&seeded, "2", "0").0, digest);
+        let off = dir.join("off").to_string_lossy().into_owned();
+        let on_disk = rows([1, 2, 3, 4, 5], &off);
+        let (before, _) = select(&on_disk, "2", "0");
+        fs::write(dir.join("off"), b"two").unwrap();
+        assert_ne!(select(&on_disk, "2", "0").0, before);
+    }
+
+    #[test]
+    fn canonical_screen_late_manifest_mismatch_fails_before_publication() {
+        let scratch = Scratch::new("fd-screen-late-mismatch");
+        let dataset = scratch.0.join("dataset");
+        let cfg = manifest_args();
+        let rows = format!("[{}, {}]", synthetic_task("a", ""), synthetic_task("b", ""));
+        let tasks = parse_manifest(&rows, Path::new("."), &cfg).unwrap();
+        // Processing the first record would fail on its missing captured run.
+        let mut first = TaskRecord::failed("a", "search", "", Cache::None);
+        first.status = "completed";
+        let mut records = [
+            first,
+            TaskRecord::failed("other", "search", "", Cache::None),
+        ];
+        let publish = |records: &[TaskRecord]| {
+            let preview = parquet::Preview::new_canonical(dataset.clone(), Default::default());
+            publish_parquet(preview.unwrap(), &cfg, &tasks, records, false)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            publish(&records),
+            "screen terminal record does not match its manifest task"
+        );
+        assert_eq!(
+            publish(&records[..1]),
+            "screen terminal records do not cover the manifest"
+        );
+        records[1].id = "b".to_owned();
+        assert_eq!(
+            publish(&records),
+            "task 'a': canonical publication invariant violated: no captured run record"
+        );
+        assert!(!dataset.exists());
+    }
+
+    #[test]
     fn manifest_forms_keep_identity_order_and_exact_values() {
         let cfg = manifest_args();
         // A JSON-escaped accent and surrogate pair beside raw UTF-8.
@@ -6325,6 +6584,181 @@ mod tests {
         assert_eq!(b.grid_cache_misses, 1);
         assert!((b.mean_task_ms - 75.0).abs() < 1e-9);
         assert!((b.max_task_ms - 100.0).abs() < 1e-9);
+    }
+
+    struct ThreeBytes(fs::File);
+
+    impl std::io::Write for ThreeBytes {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(&buf[..buf.len().min(3)])
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    #[test]
+    fn streamed_screen_reports_match_the_formatted_strings_byte_for_byte() {
+        let scratch = Scratch::new("fd-screen-stream-parity");
+        let dir = &scratch.0;
+        let cfg = parse_args(
+            &["--manifest", "m", "--out-dir", "o", "--profile-stages"].map(str::to_owned),
+        )
+        .unwrap();
+        let input = r#"{"tasks":[
+            {"task_id":"ok","receptor":"r","ligand":"l","box":{"center":[0,0,0],"size":[9,9,9]}},
+            {"task_id":"bad","receptor":"r\"x","ligand":"l","box":{"center":[0,0,0],"size":[9,9,9]}}]}"#;
+        let tasks = parse_manifest(input, Path::new("."), &cfg).unwrap();
+        let mut done = TaskRecord::failed("ok", "none", "", Cache::Hit);
+        done.status = "completed";
+        done.best_score = Some(f64::NAN);
+        done.modes_written = 2;
+        done.total_ms = 1.0005;
+        done.cuda_timings = Some(CudaTaskTimings {
+            kernel_ms: 1.5,
+            htod_ms: 0.25,
+            dtoh_ms: 0.125,
+            grid_kernel_ms: f64::INFINITY,
+        });
+        let mut bad = TaskRecord::failed("bad", "search", "tab\there\nnew\u{7f}é 한", Cache::Miss);
+        bad.best_score = Some(-7.25);
+        bad.total_ms = f64::NAN;
+        let outcome = Outcome {
+            records: vec![done, bad],
+            assigned_devices: vec![Some(1), None],
+            stats: Stats {
+                stage_profile: [("search", Duration::from_micros(1234))].into(),
+                ..Stats::default()
+            },
+            credits_released: true,
+            drained: false,
+        };
+        let telemetry = summarize_telemetry(&outcome, 30.0);
+        let summary = format_summary_tsv(&tasks, &outcome.records);
+        let manifest = format_batch_json(&cfg, &tasks, &outcome, &telemetry, 30.0);
+        assert!(summary.contains("\tNA\t") || summary.contains("0.000000"));
+        assert!(summary.contains("tab here new\u{20}é 한"));
+        publish_streamed(dir, "batch_summary.tsv", |out| {
+            write_summary_tsv(out, &tasks, &outcome.records)
+        })
+        .unwrap();
+        publish_streamed(dir, "batch_manifest.json", |out| {
+            write_batch_json(out, &cfg, &tasks, &outcome, &telemetry, 30.0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(dir.join("batch_summary.tsv")).unwrap(),
+            summary.as_bytes()
+        );
+        assert_eq!(
+            fs::read(dir.join("batch_manifest.json")).unwrap(),
+            manifest.as_bytes()
+        );
+        for (name, expected) in [("short.tsv", &summary), ("short.json", &manifest)] {
+            stream_atomic_artifact(
+                dir,
+                name,
+                ThreeBytes,
+                |from, to| fs::rename(from, to),
+                |out| out.write_str(expected),
+            )
+            .unwrap();
+            assert_eq!(fs::read(dir.join(name)).unwrap(), expected.as_bytes());
+        }
+        assert!(fs::read_dir(dir).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".tmp.")));
+    }
+
+    #[test]
+    fn nearest_rank_p95_matches_sorted_reference_bit_exactly() {
+        let pool = [
+            0.0,
+            -0.0,
+            1.5,
+            1.5,
+            -2.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            7.25,
+            1e-300,
+            -1e-300,
+            3.0,
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for n in [0usize, 1, 2, 19, 20, 21, 39, 40, 41, 100, 257] {
+            for _ in 0..8 {
+                let mut values: Vec<f64> = (0..n).map(|_| pool[next() % pool.len()]).collect();
+                let mut reference: Vec<f64> = values.iter().copied().map(finite).collect();
+                reference.sort_by(f64::total_cmp);
+                let expected = if n == 0 {
+                    0.0
+                } else {
+                    reference[(((n as f64) * 0.95).ceil() as usize - 1).min(n - 1)]
+                };
+                let got = nearest_rank_p95(&mut values, |v| finite(*v));
+                assert_eq!(got.to_bits(), expected.to_bits(), "n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn summarize_telemetry_bucket_p95_and_max_follow_total_cmp() {
+        let totals = [
+            f64::NAN,
+            -0.0,
+            0.0,
+            5.0,
+            2.0,
+            f64::INFINITY,
+            9.0,
+            1.0,
+            -3.0,
+            4.0,
+            9.0,
+            7.0,
+            6.0,
+            8.0,
+            3.0,
+            0.5,
+            2.5,
+            3.5,
+            1.5,
+            4.5,
+            -1.0,
+        ];
+        let records: Vec<TaskRecord> = totals
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let mut r = TaskRecord::failed(&format!("t{i}"), "search", "x", Cache::None);
+                r.ligand_bucket = ligand_bucket_name(12, 1);
+                r.total_ms = *t;
+                r
+            })
+            .collect();
+        let outcome = Outcome {
+            assigned_devices: vec![None; records.len()],
+            records,
+            stats: Stats::default(),
+            credits_released: true,
+            drained: true,
+        };
+        let b = &summarize_telemetry(&outcome, 1.0).buckets[0];
+        // n = 21: p95 is rank ceil(19.95) = 20 of the sorted finite-normalised values.
+        assert_eq!(b.p95_task_ms.to_bits(), 9.0f64.to_bits());
+        assert_eq!(b.max_task_ms.to_bits(), 9.0f64.to_bits());
     }
 
     #[test]

@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# Standalone workspace so host FerrumDock remains pinned to 1.85.1.
+# Standalone workspace so the host FerrumDock workspace stays on Rust 1.100.1
+# while this isolated generator builds with its own pinned Rust 1.99.1.
 [workspace]
 
 [lib]

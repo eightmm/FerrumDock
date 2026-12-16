@@ -41,7 +41,7 @@ def write_json(path, value):
     temp.replace(path)
 
 
-def physical_devices(required):
+def physical_devices(required, *, first_ordinal=0, details=False):
     """Use CUDA's visible ordinals. Two partitions of one board cannot qualify."""
     driver = ctypes.CDLL("libcuda.so.1")
 
@@ -53,10 +53,13 @@ def physical_devices(required):
     check("cuInit", 0)
     count = ctypes.c_int()
     check("cuDeviceGetCount", ctypes.byref(count))
-    if count.value < required:
-        raise ValueError(f"requested {required} GPUs, CUDA exposes {count.value}")
+    if not 0 <= first_ordinal < first_ordinal + required <= count.value:
+        raise ValueError(f"requested {required} GPUs from {first_ordinal}, CUDA exposes {count.value}")
+    version = ctypes.c_int()
+    if details:
+        check("cuDriverGetVersion", ctypes.byref(version))
     devices = []
-    for ordinal in range(required):
+    for ordinal in range(first_ordinal, first_ordinal + required):
         device = ctypes.c_int()
         bus = ctypes.create_string_buffer(32)
         name = ctypes.create_string_buffer(256)
@@ -65,8 +68,15 @@ def physical_devices(required):
         check("cuDeviceGetPCIBusId", bus, len(bus), device)
         check("cuDeviceGetName", name, len(name), device)
         check("cuDeviceGetUuid", ctypes.byref(identifier), device)
-        devices.append(dict(ordinal=ordinal, pci_bus=bus.value.decode(),
-                            uuid=str(uuid.UUID(bytes=bytes(identifier))), name=name.value.decode()))
+        info = dict(ordinal=ordinal, pci_bus=bus.value.decode(),
+                    uuid=str(uuid.UUID(bytes=bytes(identifier))), name=name.value.decode())
+        if details:
+            # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_{MAJOR,MINOR}, as in fd-cuda.
+            major, minor = ctypes.c_int(), ctypes.c_int()
+            check("cuDeviceGetAttribute", ctypes.byref(major), 75, device)
+            check("cuDeviceGetAttribute", ctypes.byref(minor), 76, device)
+            info.update(driver_version=version.value, compute_capability=[major.value, minor.value])
+        devices.append(info)
     if len({d["pci_bus"] for d in devices}) != required:
         raise ValueError("selected CUDA ordinals share a physical PCI device")
     return devices
@@ -105,6 +115,51 @@ def all_measured(value):
 def requested_execution(cmd):
     """The search_execution that native screen records for this argv; screen has no LGA or CSA flag."""
     return "resident-mc" if "--resident-mc" in cmd else "host-mc"
+
+
+def requested_routing(cmd):
+    """The (routing, device_ordinals) the native screen reports for this argv."""
+    if "--devices" not in cmd:
+        raise ValueError("screen argv has no --devices")
+    ordinals = [int(value) for value in cmd[cmd.index("--devices") + 1].split(",")]
+    if len(ordinals) == 1:
+        return "single-device", ordinals
+    schedule = cmd[cmd.index("--device-schedule") + 1] if "--device-schedule" in cmd else None
+    routing = {"static": "static-estimated-work-shards", "dynamic": "dynamic-work-queue"}.get(schedule)
+    if routing is None:
+        raise ValueError(f"multi-device screen argv has an unknown --device-schedule: {schedule}")
+    return routing, ordinals
+
+
+def requested_budget(cmd):
+    """The (exhaustiveness, mc steps per chain, local evaluation cap) the argv asks for."""
+    return tuple(int(cmd[cmd.index(flag) + 1]) for flag in ("--exhaustiveness", "--mc-steps", "--local-evals"))
+
+
+def check_budget(run, task_id, budget):
+    """Bind the reported configuration and requested effort to the issued command budget."""
+    exhaustiveness, steps, local = budget
+    config, effort = run["configuration"], run["effort"]
+    if not (is_int(config.get("exhaustiveness"), exhaustiveness)
+            and is_int(config.get("mc_steps_per_chain"), steps)
+            and is_int(config.get("local_max_evaluations"), local)
+            and isinstance(effort, dict)
+            and is_int(effort.get("chains_requested"), exhaustiveness)
+            and is_int(effort.get("mc_proposals_requested"), exhaustiveness * steps)):
+        raise ValueError(f"run did not report the issued budget {budget}: {task_id}")
+    # Completed work cannot exceed what was requested, nor what the initialized chains can propose.
+    # Counters a legacy record omits are left to check_effort.
+    chains = effort.get("chains_completed")
+    proposals = effort.get("mc_proposals_completed")
+    if ("chains_completed" in effort
+            and not (type(chains) is int and 0 <= chains <= exhaustiveness)):
+        raise ValueError(f"run did not report the issued budget {budget}: {task_id}: "
+                         f"chains_completed {chains!r}")
+    if ("mc_proposals_completed" in effort
+            and not (type(proposals) is int and 0 <= proposals <= exhaustiveness * steps
+                     and (type(chains) is not int or proposals <= chains * steps))):
+        raise ValueError(f"run did not report the issued budget {budget}: {task_id}: "
+                         f"mc_proposals_completed {proposals!r}")
 
 
 def check_effort(run, task_id, *, require_native=False, expected_execution=None):
@@ -177,11 +232,16 @@ def published_artifacts(run, directory, task_id, backend):
     return artifacts
 
 
-def audit(output, planned, width, ptx, *, require_native=False, expected_execution=None):
+def audit(output, planned, width, ptx, *, require_native=False, expected_execution=None,
+          expected_routing=None, expected_budget=None):
     """Audit one screen. require_native rejects older records without batch identity, full effort,
     confirmed evaluation counts or published artifact hashes.
 
     expected_execution also requires every run to report that search_execution.
+    expected_routing, a (routing, device_ordinals) pair from requested_routing, also requires the
+    batch to report that routing and exactly those ordinals as integers, in order.
+    expected_budget, from requested_budget, binds every run's reported exhaustiveness, steps and
+    local cap, and its requested chains and proposals, to the command that was issued.
     """
     check_planned(planned)
     batch = read_json(output / "batch_manifest.json")
@@ -193,6 +253,14 @@ def audit(output, planned, width, ptx, *, require_native=False, expected_executi
                 or not is_int(totals.get("tasks_total"), len(planned))):
             raise ValueError(f"native screen record must report backend cuda, {width} devices "
                              f"and {len(planned)} total tasks")
+    if expected_routing is not None:
+        routing, ordinals = expected_routing
+        native = batch.get("configuration")
+        reported = native.get("device_ordinals") if isinstance(native, dict) else None
+        if (not isinstance(native, dict) or native.get("routing") != routing
+                or not isinstance(reported, list) or len(reported) != len(ordinals)
+                or not all(is_int(got, want) for got, want in zip(reported, ordinals))):
+            raise ValueError(f"screen did not report routing {routing} on devices {ordinals}")
     if (not all_drained(totals, len(planned))
             or not is_int(totals.get("tasks_total", len(planned)), len(planned))):
         raise ValueError(f"incomplete screen accounting: {totals}")
@@ -218,6 +286,8 @@ def audit(output, planned, width, ptx, *, require_native=False, expected_executi
         if (not is_measured(row["best_reported_score"], -sys.float_info.max)
                 or not all_measured(m["pose_geometry"])):
             raise ValueError(f"invalid task telemetry: {task['task_id']}")
+        if expected_budget is not None:
+            check_budget(m, task["task_id"], expected_budget)
         check_effort(m, task["task_id"], require_native=require_native,
                      expected_execution=expected_execution)
         artifacts = (published_artifacts(m, task_dir, task["task_id"], "CUDA") if require_native
@@ -231,6 +301,16 @@ def audit(output, planned, width, ptx, *, require_native=False, expected_executi
     if 0 in counts:
         raise ValueError(f"requested GPU did no completed work: {counts}")
     return signatures, counts
+
+
+TRIAL_EFFORT = ("chains_requested", "chains_completed", "mc_proposals_requested",
+                "mc_proposals_completed", "total_evaluations")
+
+
+def trial_effort(results):
+    """Per-trial totals of the audited task efforts; requested and completed stay separate."""
+    return {key: sum(signature["effort"][key] for signature in results.values())
+            for key in TRIAL_EFFORT}
 
 
 def compare(reference, results):
@@ -325,11 +405,14 @@ def run(args, root, report):
                     if rc:
                         raise ValueError(f"{label} returned {rc}, see {label}.log")
                     results, counts = audit(output, planned, width, ptx, require_native=True,
-                                            expected_execution=requested_execution(cmd))
+                                            expected_execution=requested_execution(cmd),
+                                            expected_routing=requested_routing(cmd),
+                                            expected_budget=requested_budget(cmd))
                     if reference is None:
                         reference = results
                     compare(reference, results)
                     row.update(status="passed", completed_per_device=counts,
+                               effort=trial_effort(results),
                                tasks_completed=sum(counts),
                                throughput=sum(counts) / row["seconds"])
     report["summary"] = summarize(report["trials"])
@@ -370,11 +453,12 @@ def _run_screen(binary, manifest, output, *, cpu_threads=2):
     return cmd, rc, seconds, usage["host_peak_rss_bytes"]
 
 
-def audit_cpu(output, planned, *, require_native=False, expected_execution=None):
+def audit_cpu(output, planned, *, require_native=False, expected_execution=None, expected_budget=None):
     """Audit one CPU screen. require_native rejects older records without full effort or
     confirmed evaluation counts.
 
     expected_execution also requires every run to report that search_execution.
+    expected_budget, from requested_budget, also binds the reported configuration and effort.
     """
     check_planned(planned)
     batch = read_json(output / "batch_manifest.json")
@@ -400,6 +484,8 @@ def audit_cpu(output, planned, *, require_native=False, expected_execution=None)
             raise ValueError(f"invalid CPU task provenance or work: {task['task_id']}")
         check_effort(run, task["task_id"], require_native=require_native,
                      expected_execution=expected_execution)
+        if expected_budget is not None:
+            check_budget(run, task["task_id"], expected_budget)
         native_ms = row["total_ms"]
         if not is_measured(native_ms):
             raise ValueError(f"invalid native task timing: {task['task_id']}")
@@ -452,7 +538,8 @@ def cpu_smoke(args, root, report):
     if rc:
         raise ValueError(f"CPU smoke returned {rc}; see cpu-smoke.log")
     batch, latencies, signatures = audit_cpu(output, tasks, require_native=True,
-                                             expected_execution=requested_execution(cmd))
+                                             expected_execution=requested_execution(cmd),
+                                             expected_budget=requested_budget(cmd))
     planned = []
     for task in tasks:
         identity = ops.input_identity(cpu_input_identity(task))

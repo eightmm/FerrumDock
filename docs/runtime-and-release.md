@@ -1,9 +1,12 @@
 # Runtime, build, and release work
 
 Status: proposed engineering work, not a support announcement. Updated 2026-12-01.
-The current evidence is [bootstrap-validation.md](bootstrap-validation.md): Rust
-1.85.1 CPU reference checks and GitHub Actions. No CUDA build, GPU architecture,
-operating-system binary package, stable SDK or scientific release is validated.
+The current host pin is Rust 1.100.1 in `rust-toolchain.toml` and `Cargo.toml`.
+The [2026-12-01 bootstrap record](bootstrap-validation.md) covers Rust 1.85.1 CPU
+reference checks and GitHub Actions. At that bootstrap, no CUDA build, GPU
+architecture, operating-system binary package, stable SDK or scientific release
+had been validated. The [release checklist](release-checklist.md) records later
+evidence and remaining release gates.
 
 ## 1. Build and dependency boundaries
 
@@ -15,8 +18,8 @@ as a side effect of every ordinary CPU build.
 
 Select and record Rust, CUDA toolkit, CUDA runtime/driver expectations, host C++
 compiler, target architectures, ABI revision and build flags during FD-004.
-The initial repository's pinned Rust version is a reproducible baseline, not a
-decision that all later CUDA dependencies must support that version forever.
+The host pin, currently Rust 1.100.1, is a reproducible baseline and does not
+fix the version that later CUDA dependencies must support.
 Update toolchains deliberately with the relevant checks and migration notes.
 
 Keep source compilation separate from runtime discovery. `nvcc` being present

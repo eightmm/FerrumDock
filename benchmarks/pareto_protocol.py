@@ -105,7 +105,11 @@ class Config:
 def run_record(engine, case, seed, repeat, profile, status, wall_s, raw=None, sym=None,
                best_raw=None, best_sym=None, sym_exact=None, evaluations=None,
                input_digests=None, output_sha256=None, timing_source=None):
-    """The normalized run row every analysis function consumes."""
+    """Normalize one run while retaining the source's evaluation scope.
+
+    The latency adapter counts search evaluations. FD-008 reports its
+    all-stage total. Do not use this field to match work across adapters.
+    """
     return {"engine": engine, "case": case, "seed": seed, "repeat": repeat,
             "profile": profile, "status": status, "wall_s": wall_s,
             "top1_raw": raw, "top1_sym": sym, "best_raw": best_raw, "best_sym": best_sym,
@@ -134,6 +138,12 @@ def runs_from_latency_report(report):
     out = []
     for row in report.get("runs", []):
         metrics = row.get("metrics") or {}
+        effort = row.get("effort")
+        if effort is not None and not isinstance(effort, dict):
+            raise ProtocolError(["latency run effort must be an object or null"])
+        evaluations = (effort or {}).get("total_evaluations")
+        if evaluations is not None and (not _is_int(evaluations) or evaluations < 0):
+            raise ProtocolError(["invalid latency run total_evaluations"])
         done = row.get("status") == "completed"
         if done:
             wall = row.get("process_wall_seconds")
@@ -149,7 +159,7 @@ def runs_from_latency_report(report):
             _argv_value(row.get("argv"), "--scoring"), row.get("status"), wall,
             metrics.get("top1_direct"), metrics.get("top1_graph_diagnostic"),
             metrics.get("best_direct"), metrics.get("best_graph_diagnostic"),
-            metrics.get("graph_enumeration_complete"), None,
+            metrics.get("graph_enumeration_complete"), evaluations,
             (report.get("cases") or {}).get(row.get("case")), row.get("output_sha256"),
             timing_source=timing_source))
     return out

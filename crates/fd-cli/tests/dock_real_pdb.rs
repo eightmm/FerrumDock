@@ -523,6 +523,10 @@ fn live_gpu_final_snapshot_bank_3ptb_reports_published_ranks() {
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
 fn live_gpu_dock_3ptb_resident_mc_produces_feasible_poses() {
+    // Keep the existing hardware gate selectable with its established filter.
+    eprintln!("3ptb resident MC regression: cooperative paired grids and hard promotion");
+    check_resident_steric_boundary();
+    eprintln!("3ptb resident MC regression: independent search and work trace");
     let (dir_owner, dir) = temp_dir("gpu-3ptb-resident");
     let resident = ["--backend", "cuda", "--resident-mc"];
     let flags = [&effort("42", "4", "4", "64")[..], &resident];
@@ -537,6 +541,21 @@ fn live_gpu_dock_3ptb_resident_mc_produces_feasible_poses() {
     assert!(manifest.contains("\"cuda_kernels\": \"rust\""));
     assert!(manifest.contains("\"search_execution\": \"resident-mc\""));
     assert!(manifest.contains("\"rng_policy\": \"pcg32-device-splitmix-v1\""));
+    // Even four initialization attempts plus four proposals on all four
+    // chains cannot spend 2049 evaluations at 64 per solve.
+    let (_loose_owner, loose_dir) = temp_dir("gpu-3ptb-resident-loose");
+    let loose = [&flags.concat()[..], &["--search-evaluation-budget", "2049"]].concat();
+    assert_success(&dock_box("3ptb", &loose_dir, &loose));
+    let receipt = fs::read_to_string(loose_dir.join("manifest.json")).unwrap();
+    assert!(receipt.contains("\"diagnostics\": null"));
+    assert_eq!(
+        manifest_effort(&receipt, "total_evaluations"),
+        manifest_effort(&manifest, "total_evaluations")
+    );
+    assert_eq!(
+        fs::read(loose_dir.join("poses.pdbqt")).unwrap(),
+        fs::read(dir.join("poses.pdbqt")).unwrap()
+    );
     drop(dir_owner);
 
     // Even with a single chain (--exhaustiveness 1), bounded sub-chunks harvest diverse modes.
@@ -554,6 +573,138 @@ fn live_gpu_dock_3ptb_resident_mc_produces_feasible_poses() {
         "expected sub-chunking to retain > 1 mode with 1 chain, got {}",
         single_rows.len()
     );
+
+    // The benchmark control requests physical bounds on a partial cell.
+    let (_projected_owner, projected_dir) = temp_dir("gpu-3ptb-projected-control");
+    let projected = [
+        &effort("42", "16", "256", "128")[..],
+        &resident,
+        &[
+            "--spacing",
+            "0.375",
+            "--search-evaluation-budget",
+            "4096",
+            "--benchmark-steric-control",
+        ],
+    ];
+    assert_success(&dock_box("3ptb", &projected_dir, &projected.concat()));
+    verify_3ptb_outputs(&projected_dir, "cuda", "opt00");
+    let control = fs::read_to_string(projected_dir.join("manifest.json")).unwrap();
+    assert!(control.contains(r#""search_execution": "resident-mc""#));
+    assert!(control.contains(r#""grid_projection": "search-box-v1""#));
+    assert!(control.contains(r#""steric_control": "projected-mc""#));
+    assert!(!control.contains(r#""steric_cooperative":"#));
+    assert_eq!(manifest_effort(&control, "total_evaluations"), 4096);
+    assert!(!manifest.contains("grid_projection"));
+    assert!(!manifest.contains("steric_control"));
+
+    // Tight caps exercise even and uneven quotas, down to one call per chain.
+    let mut identities = Vec::new();
+    for cap in ["4096", "4097", "16"] {
+        let (_counted_owner, counted_dir) = temp_dir(&format!("gpu-3ptb-resident-cap-{cap}"));
+        let flags = [
+            &effort("42", "16", "256", "48")[..],
+            &resident,
+            &["--spacing", "0.5", "--search-evaluation-budget", cap],
+        ];
+        let counted = dock_box("3ptb", &counted_dir, &flags.concat());
+        assert_success(&counted);
+        verify_3ptb_outputs(&counted_dir, "cuda", "opt00");
+        let manifest = fs::read_to_string(counted_dir.join("manifest.json")).unwrap();
+        assert!(manifest.contains(&format!("\"search_evaluation_budget\": {cap}")));
+        assert!(manifest.contains("\"search_execution\": \"resident-mc\""));
+        assert_eq!(
+            manifest_effort(&manifest, "total_evaluations"),
+            cap.parse::<usize>().unwrap()
+        );
+        // Two single-step chunks plus eight suffix chunks without the cap.
+        let chunks = manifest_effort(&manifest, "batches_executed");
+        if cap == "4097" {
+            let (_observed_owner, observed_dir) = temp_dir("gpu-3ptb-counted-trace");
+            let mut traced = flags.concat();
+            traced.push("--audit-resident-mc-work");
+            let run = dock_box("3ptb", &observed_dir, &traced);
+            assert_success(&run);
+            let other = fs::read_to_string(observed_dir.join("manifest.json")).unwrap();
+            for field in [
+                "total_evaluations",
+                "total_local_solves",
+                "failed_local_solves",
+                "mc_proposals_completed",
+                "batches_executed",
+            ] {
+                assert_eq!(
+                    manifest_effort(&manifest, field),
+                    manifest_effort(&other, field),
+                    "{field}"
+                );
+            }
+            for name in ["poses.pdbqt", "poses.sdf", "scores.tsv"] {
+                assert_eq!(
+                    fs::read(counted_dir.join(name)).unwrap(),
+                    fs::read(observed_dir.join(name)).unwrap(),
+                    "{name}"
+                );
+            }
+            let log = String::from_utf8(run.stderr).unwrap();
+            let rows: Vec<_> = log
+                .lines()
+                .filter_map(|line| line.strip_prefix("FD_RESIDENT_MC_WORK\t"))
+                .collect();
+            assert_eq!(rows.len(), 16 * chunks);
+            let mut spent = [0.; 16];
+            for (i, json) in rows.iter().enumerate() {
+                let mut fields =
+                    into_object(Parser::new(json).parse_document().unwrap(), "work").unwrap();
+                let mut number = |key| take_number(&mut fields, key).unwrap();
+                let chain = i % 16;
+                assert_eq!(number("round"), (i / 16) as f64);
+                assert_eq!(number("chain"), chain as f64);
+                assert_eq!(number("steps"), if i < 32 { 1. } else { 32. });
+                let evaluations = number("evaluations");
+                assert!(evaluations >= spent[chain]);
+                assert_eq!(
+                    evaluations + number("remaining"),
+                    if chain == 0 { 257. } else { 256. }
+                );
+                spent[chain] = evaluations;
+                assert!(
+                    matches!(take(&mut fields, "pose_energy_sha256"), Ok(Value::String(v)) if v.len()==64)
+                );
+            }
+            assert_eq!(spent.iter().sum::<f64>(), 4097.);
+        }
+        if cap == "16" {
+            assert_eq!(chunks, 1);
+            assert_eq!(manifest_effort(&manifest, "mc_proposals_completed"), 0);
+        } else {
+            assert!((3..10).contains(&chunks), "counted chunks={chunks}");
+        }
+        assert!(manifest.contains("\"diagnostics\": \"search evaluation budget exhausted\""));
+        let run_id = manifest
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("\"run_id\": "))
+            .unwrap()
+            .to_owned();
+        identities.push(run_id);
+    }
+    assert_ne!(identities[0], identities[1]);
+    assert_ne!(identities[0], identities[2]);
+    assert_ne!(identities[1], identities[2]);
+    let (_empty_owner, empty_dir) = temp_dir("gpu-3ptb-resident-tiny-box");
+    let tiny = [
+        &effort("42", "1", "1", "8")[..],
+        &resident,
+        &["--spacing", "0.5", "--search-evaluation-budget", "1"],
+    ];
+    let empty = dock_3ptb_at("0,0,0", "2,2,2", &empty_dir, &tiny.concat());
+    assert_eq!(empty.status.code(), Some(1));
+    let receipt = fs::read_to_string(empty_dir.join("manifest.json")).unwrap();
+    assert!(receipt.contains("\"status\": \"no_valid_pose\""));
+    assert_eq!(manifest_effort(&receipt, "total_evaluations"), 1);
+    assert_eq!(manifest_effort(&receipt, "num_modes_written"), 0);
+    assert!(!empty_dir.join("poses.pdbqt").exists());
+    assert!(!empty_dir.join("poses.sdf").exists());
 }
 
 #[test]
@@ -632,6 +783,125 @@ fn gpu_dock(
         String::from_utf8_lossy(&out.stderr)
     );
     (owner, dir, out)
+}
+
+fn check_resident_steric_boundary() {
+    let (owner, first) = temp_dir("gpu-cooperative-3ptb");
+    let run = |dir: &Path, spacing: &str, trace: bool, serial: bool| {
+        let mut args = vec![
+            "--backend",
+            "cuda",
+            "--device-ordinal",
+            "0",
+            "--policy-preset",
+            "steric-cooperative-v1",
+            "--search-evaluation-budget",
+            "4096",
+            "--local-evals",
+            "48",
+            "--seed",
+            "42",
+            "--spacing",
+            spacing,
+        ];
+        if serial {
+            args.push("--benchmark-steric-control");
+        }
+        if trace {
+            args.extend(["--audit-steric-lineage", "--audit-steric-hard-poses"]);
+        }
+        let out = dock_box("3ptb", dir, &args);
+        assert_success(&out);
+        assert_gpu_manifest(dir, "vina");
+        let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+        Parser::new(&manifest).parse_document().unwrap();
+        assert_manifest_artifacts_match_disk(dir, &manifest);
+        assert!(
+            manifest.contains("\"rng_policy\": \"pcg32-device-splitmix-v1+pcg64-host-steric-v1\"")
+        );
+        assert!(manifest.contains("\"search_execution\": \"steric-cooperative-v1\""));
+        assert!(manifest.contains("\"ranking_lambda\": 1.0"));
+        assert!(manifest.contains("\"ptx_source\": \"rust-bundled\""));
+        assert!(manifest.contains("\"resident_epochs\": {"));
+        assert!(manifest.contains("\"grid_projection\": \"search-box-v1\""));
+        let n = |key| manifest_effort(&manifest, key);
+        assert_eq!(n("chains_completed"), 16);
+        assert_eq!(n("promotion_reserve"), 614);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        let count = if trace { n("hard_archive_entries") } else { 0 };
+        for prefix in ["FD_STERIC_LINEAGE\t", "FD_STERIC_HARD_POSE\t"] {
+            let mut observed = 0;
+            for json in stderr.lines().filter_map(|line| line.strip_prefix(prefix)) {
+                Parser::new(json).parse_document().unwrap();
+                observed += 1;
+            }
+            assert_eq!(observed, count, "{prefix}");
+        }
+        assert!(n("interval_launches") >= 2);
+        assert!(n("observation_bytes_included") > 0);
+        assert!(n("interval_dtoh_bytes") > n("observation_bytes_included"));
+        assert!(n("checkpoint_htod_bytes") > 0);
+        assert!(n("device_payload_bytes") > 2 * n("repulsion_grid_bytes"));
+        assert_eq!(n("bank_restarts_installed"), 2);
+        assert_eq!(n("fresh_restarts_attempted"), 2);
+        let promotions = n("checkpoint_promotions_attempted") + n("terminal_promotions_attempted");
+        let batches = n("hard_solve_batches") - n("fresh_restarts_attempted");
+        if serial {
+            assert_eq!(batches, promotions);
+            assert!(manifest.contains(r#""steric_control": "serial-promotion""#));
+        } else {
+            assert!(batches >= 2 && batches < promotions);
+            assert!(!manifest.contains("steric_control"));
+        }
+        assert!(promotions <= batches * 16);
+        let prefix = n("checkpoint_promotion_evaluations");
+        let suffix = n("terminal_promotion_evaluations");
+        assert!(prefix > 0 && prefix <= 307 && suffix > 0 && prefix + suffix <= 614);
+        assert_eq!(
+            n("exploration_device_evaluations"),
+            n("initialization_evaluations") + n("mutation_evaluations")
+        );
+        assert_eq!(
+            n("total_evaluations"),
+            n("exploration_device_evaluations") + n("fresh_restart_evaluations") + prefix + suffix
+        );
+        assert_eq!(n("total_evaluations") + n("unused_evaluations"), 4096);
+        assert_eq!(
+            n("mc_proposals_completed"),
+            n("mutation_attempts") + n("fresh_restarts_attempted")
+        );
+        let rows = tsv_rows(dir);
+        assert!(!rows.is_empty() && rows.iter().all(|row| row["feasible"] == "true"));
+        [
+            n("total_evaluations"),
+            n("interval_launches"),
+            n("checkpoint_htod_bytes"),
+            n("interval_dtoh_bytes"),
+            n("hard_solve_batches"),
+        ]
+    };
+    let expected = run(&first, "0.5", false, false);
+    let replay = owner.0.join("repeat");
+    assert_eq!(expected, run(&replay, "0.5", true, false));
+    run(&owner.0.join("partial-cell"), "0.375", false, false);
+    let serial = owner.0.join("serial");
+    let scalar = run(&serial, "0.5", true, true);
+    assert_eq!(expected[..4], scalar[..4]);
+    assert!(scalar[4] > expected[4]);
+    eprintln!("serial hard solve batches {}", scalar[4]);
+    for name in ["poses.pdbqt", "poses.sdf", "scores.tsv"] {
+        assert_eq!(
+            fs::read(first.join(name)).unwrap(),
+            fs::read(serial.join(name)).unwrap(),
+            "{name}"
+        );
+        assert_eq!(
+            fs::read(first.join(name)).unwrap(),
+            fs::read(replay.join(name)).unwrap(),
+            "{name}"
+        );
+    }
+    eprintln!("cooperative 3ptb evaluations, chunks, checkpoint bytes, readback bytes, hard batches: {expected:?}");
 }
 
 fn assert_gpu_manifest(dir: &Path, scoring: &str) {
@@ -1843,6 +2113,213 @@ fn manifest_effort(manifest: &str, key: &str) -> usize {
 }
 
 #[test]
+fn steric_cooperative_v1_counts_both_promotions_and_replays_outputs() {
+    let (owner, first) = temp_dir("cooperative-v1");
+    let run = |dir: &Path, extra: &[&str]| {
+        let out = dock_box(
+            "3ptb",
+            dir,
+            &[
+                &[
+                    "--policy-preset",
+                    "steric-cooperative-v1",
+                    "--search-evaluation-budget",
+                    "4096",
+                    "--local-evals",
+                    "48",
+                    "--cpu-threads",
+                    "1",
+                    "--seed",
+                    "42",
+                    "--spacing",
+                    "0.5",
+                ][..],
+                extra,
+            ]
+            .concat(),
+        );
+        assert_success(&out);
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("search_strategy = steric-cooperative-v1"));
+        let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+        Parser::new(&manifest).parse_document().unwrap();
+        assert_manifest_artifacts_match_disk(dir, &manifest);
+        (manifest, String::from_utf8(out.stderr).unwrap())
+    };
+    let (manifest, plain_stderr) = run(&first, &[]);
+    assert!(!plain_stderr.contains("FD_STERIC_LINEAGE"));
+    let repeat_dir = owner.0.join("repeat");
+    let (replay, _) = run(&repeat_dir, &[]);
+    let trace_dir = owner.0.join("trace");
+    let (traced, lineage_stderr) = run(&trace_dir, &["--audit-steric-lineage"]);
+    let pose_dir = owner.0.join("pose_trace");
+    let (with_poses, pose_stderr) = run(
+        &pose_dir,
+        &["--audit-steric-lineage", "--audit-steric-hard-poses"],
+    );
+    const POSE: &str = "FD_STERIC_HARD_POSE\t";
+    assert!(!plain_stderr.contains(POSE) && !lineage_stderr.contains(POSE));
+    let origins = |s: &str| {
+        s.lines()
+            .filter(|l| l.starts_with("FD_STERIC_LINEAGE\t"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(origins(&lineage_stderr), origins(&pose_stderr));
+    for file in ["poses.pdbqt", "poses.sdf", "scores.tsv"] {
+        let expected = fs::read(first.join(file)).unwrap();
+        assert_eq!(expected, fs::read(repeat_dir.join(file)).unwrap());
+        assert_eq!(expected, fs::read(trace_dir.join(file)).unwrap());
+        assert_eq!(expected, fs::read(pose_dir.join(file)).unwrap());
+    }
+    fn without_timing(text: &str) -> (&str, &str) {
+        let (prefix, timed) = text.split_once("\"timing_ms\":").unwrap();
+        let (_, suffix) = timed.split_once("\"cuda_execution\":").unwrap();
+        (prefix, suffix)
+    }
+    assert_eq!(without_timing(&manifest), without_timing(&replay));
+    assert_eq!(without_timing(&manifest), without_timing(&traced));
+    assert_eq!(without_timing(&manifest), without_timing(&with_poses));
+    let n = |key| manifest_effort(&manifest, key);
+    let mut ids = BTreeMap::new();
+    let mut promotions = [0_usize; 2];
+    for line in lineage_stderr.lines() {
+        let Some(json) = line.strip_prefix("FD_STERIC_LINEAGE\t") else {
+            continue;
+        };
+        let mut f = into_object(Parser::new(json).parse_document().unwrap(), "lineage").unwrap();
+        let mut num = |key| u64::from(json_min::take_serial(&mut f, key).unwrap());
+        assert_eq!((num("version"), num("seed")), (1, 42));
+        let id = num("candidate_id");
+        let row = (num("chain"), num("proposal_index"));
+        let root = num("root_id");
+        let original = num("original_walker");
+        assert!(id > 0 && root > 0 && original < 16);
+        assert_eq!(num("slot"), row.0);
+        assert_eq!(num("current_level"), 0);
+        assert_eq!(num("source_level"), original % 4);
+        let objective = take_number(&mut f, "search_objective").unwrap();
+        let event = json_min::take_string(&mut f, "event").unwrap();
+        let parent = take(&mut f, "parent_id").unwrap();
+        if matches!(event.as_str(), "initialization" | "fresh_restart") {
+            assert!(matches!(parent, Value::Null));
+            assert_eq!(root, id);
+        } else {
+            assert!(matches!(parent, Value::Number(p) if p > 0.0 && p < id as f64));
+            match event.as_str() {
+                "checkpoint_promotion" => promotions[0] += 1,
+                "terminal_promotion" => promotions[1] += 1,
+                "prefix_mc" | "suffix_mc" => {}
+                _ => panic!("unknown lineage event {event}"),
+            }
+        }
+        assert!(ids.insert(id, (row, objective)).is_none(), "duplicate {id}");
+    }
+    assert!(!ids.is_empty());
+    assert_eq!(
+        promotions,
+        [
+            n("checkpoint_promotions_qualified"),
+            n("terminal_promotions_qualified")
+        ]
+    );
+    assert_eq!(ids.len(), n("hard_archive_entries"));
+    let mut positions = BTreeMap::new();
+    for json in pose_stderr.lines().filter_map(|l| l.strip_prefix(POSE)) {
+        let mut f = into_object(Parser::new(json).parse_document().unwrap(), "pose").unwrap();
+        let mut number = |key| u64::from(json_min::take_serial(&mut f, key).unwrap());
+        assert_eq!((number("version"), number("seed")), (1, 42));
+        let id = number("candidate_id");
+        let Value::Array(serials) = take(&mut f, "heavy_serials").unwrap() else {
+            panic!()
+        };
+        let Value::Array(points) = take(&mut f, "heavy_coords").unwrap() else {
+            panic!()
+        };
+        assert_eq!(serials.len(), points.len());
+        let number = |v| match v {
+            Value::Number(x) if x.is_finite() => x,
+            _ => panic!("expected finite coordinate or serial"),
+        };
+        assert_eq!(
+            serials.into_iter().map(number).collect::<Vec<_>>(),
+            [1., 2., 3., 7., 8., 9., 10., 11., 12.]
+        );
+        let coords: Vec<[f64; 3]> = points
+            .into_iter()
+            .map(|v| {
+                let Value::Array(row) = v else { panic!() };
+                row.into_iter()
+                    .map(number)
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .unwrap()
+            })
+            .collect();
+        assert!(positions.insert(id, coords).is_none());
+    }
+    assert!(positions.keys().eq(ids.keys()));
+    let tsv = fs::read_to_string(first.join("scores.tsv")).unwrap();
+    assert!(tsv.lines().nth(1).is_some());
+    let models = pdbqt_heavy_models(&first);
+    assert_eq!(models.len(), tsv.lines().skip(1).count());
+    for (model, row) in models.iter().zip(tsv.lines().skip(1)) {
+        let c: Vec<_> = row.split('\t').collect();
+        let coords = &positions[&c[1].parse::<u64>().unwrap()];
+        assert_eq!(coords.len(), model.len());
+        for (recorded, printed) in coords.iter().flatten().zip(model.iter().flatten()) {
+            assert!((recorded - printed).abs() <= 0.0005, "PDBQT rounding");
+        }
+        let ((chain, proposal), objective) = ids[&c[1].parse::<u64>().unwrap()];
+        assert_eq!((c[2].parse(), c[3].parse()), (Ok(chain), Ok(proposal)));
+        assert!((c[10].parse::<f64>().unwrap() - objective).abs() <= 5e-7);
+    }
+    assert!(manifest.contains("\"search_execution\": \"steric-cooperative-v1\""));
+    assert!(manifest.contains("\"slot_lambdas_repeating\": [1.0, 0.8, 0.6, 0.4]"));
+    assert_eq!(n("chains_completed"), 16);
+    assert_eq!(n("promotion_reserve"), 614);
+    assert!(n("repulsion_grid_bytes") > 0);
+    assert_eq!(n("exchanges"), 0);
+    assert!(n("checkpoint_promotions_qualified") > 0);
+    assert!(n("terminal_promotions_qualified") > 0);
+    assert_eq!(n("bank_restarts_installed"), 2);
+    assert_eq!(n("fresh_restarts_attempted"), 2);
+    assert_eq!(
+        n("fresh_restarts_attempted"),
+        n("fresh_restarts_installed")
+            + n("fresh_restarts_rejected")
+            + n("fresh_restarts_failed_local")
+    );
+    assert_eq!(
+        n("mutation_attempts"),
+        n("mutations_accepted") + n("mutations_rejected_mc") + n("mutations_failed_local")
+    );
+    assert_eq!(
+        n("mc_proposals_completed"),
+        n("mutation_attempts") + n("fresh_restarts_attempted")
+    );
+    let checkpoint = n("checkpoint_promotion_evaluations");
+    let terminal = n("terminal_promotion_evaluations");
+    assert!(checkpoint <= 307 && checkpoint + terminal <= 614);
+    assert_eq!(
+        n("total_evaluations"),
+        n("initialization_evaluations")
+            + n("mutation_evaluations")
+            + n("fresh_restart_evaluations")
+            + checkpoint
+            + terminal
+    );
+    assert_eq!(n("total_evaluations") + n("unused_evaluations"), 4096);
+    assert_eq!(
+        n("total_local_solves"),
+        n("initialization_attempts")
+            + n("mc_proposals_completed")
+            + n("checkpoint_promotions_attempted")
+            + n("terminal_promotions_attempted")
+    );
+}
+
+#[test]
 fn search_evaluation_budget_cpu_mc_is_opt_in_counted_and_identified() {
     let (_legacy_owner, _, legacy, legacy_manifest) =
         run_3ptb_search_budget("seb-legacy", "4", &[]);
@@ -1985,14 +2462,71 @@ fn search_evaluation_budget_rejects_invalid_and_incompatible_requests() {
         assert!(stderr.contains(needle), "{extra:?}: {stderr}");
         assert!(!dir.exists(), "{extra:?} wrote output");
     }
-    // CUDA is rejected at parse time, before device discovery.
-    let (_dir_owner, dir) = temp_dir("seb-cuda");
-    let output = dock_box(
-        "3ptb",
-        &dir,
-        &["--backend", "cuda", "--search-evaluation-budget", "99"],
-    );
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("requires --backend cpu"));
-    assert!(!dir.exists());
+    // Incompatible CUDA options fail before device discovery.
+    let cuda_cases: &[(&str, &[&str], &str)] = &[
+        ("99", &[], "requires --backend cpu"),
+        ("4294967295", &["--resident-mc"], "below u32::MAX"),
+        ("7", &["--resident-mc"], "below --exhaustiveness"),
+        ("x", &["--resident-mc"], "positive integer"),
+        ("99", &["--resident-mc", "--optimizer", "opt01"], "opt00"),
+        ("99", &["--resident-mc", "--scoring", "vinardo"], "Vina"),
+        (
+            "99",
+            &["--resident-mc", "--refine-direct", "rescore"],
+            "--refine-direct none",
+        ),
+        (
+            "99",
+            &["--resident-mc", "--rmsd-metric", "symmetry"],
+            "direct RMSD",
+        ),
+        ("99", &["--resident-mc", "--seeds", "1,2"], "single seed"),
+        (
+            "99",
+            &["--resident-mc", "--init-sampler", "halton"],
+            "--init-sampler",
+        ),
+        (
+            "99",
+            &["--resident-mc", "--device-diversity"],
+            "--device-diversity",
+        ),
+        (
+            "99",
+            &["--resident-mc", "--audit-resident-mc-candidates"],
+            "candidate tracing",
+        ),
+        (
+            "99",
+            &["--resident-mc", "--audit-resident-mc-admit-final-current"],
+            "candidate tracing",
+        ),
+        (
+            "99",
+            &["--policy-preset", "resident-wide@1"],
+            "explicit --backend cuda --resident-mc",
+        ),
+        (
+            "99",
+            &["--resident-mc", "--parquet-dir", "x"],
+            "--parquet-dir",
+        ),
+    ];
+    for &(cap, extra, needle) in cuda_cases {
+        let (_dir_owner, dir) = temp_dir("seb-cuda");
+        let mut args = vec![
+            "--backend",
+            "cuda",
+            "--exhaustiveness",
+            "8",
+            "--search-evaluation-budget",
+            cap,
+        ];
+        args.extend_from_slice(extra);
+        let output = dock_box("3ptb", &dir, &args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{extra:?}: {stderr}");
+        assert!(stderr.contains(needle), "{extra:?}: {stderr}");
+        assert!(!dir.exists(), "{extra:?} wrote output");
+    }
 }

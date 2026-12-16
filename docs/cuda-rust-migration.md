@@ -246,14 +246,56 @@ explicitly to refresh the bundle.
 
 ## 4. Incremental implementation / CLI-agent work items
 
-The current bundle has 35 entry points built from 27 source files, targets
+The current bundle has 36 entry points built from 27 source files, targets
 `sm_75` with PTX ISA 7.0 and records its hashes in the
 [manifest](../kernels/rust-ptx/manifest.json). It contains no FerrumScore
 kernels. The host is pinned to Rust 1.100.1 and the device toolchain to 1.99.1. The
 Linux maintainer [builder](../tools/build-kernels/build_rust_ptx.sh) holds an
 `flock` lock on the kernel crate, so a concurrent build in the same checkout
-exits with an error. The Wave H
-description below and the CUDA test counts in section 8 are historical.
+exits with an error. For regeneration set `CUDA_OXIDE_LIBDEVICE` to the
+CUDA 12.9.1 `nvvm/libdevice/libdevice.10.bc` file, or point
+`CUDA_TOOLKIT_PATH` or `CUDA_HOME` at that toolkit. The builder checks its
+SHA-256 against the pinned value before compilation. This maintainer input
+affects the generated PTX even with the same Rust toolchain. It is never
+loaded by the host application.
+
+**SC02 fixed-coordinate integration (2026-12-15).** The experimental
+`GpuStericGrid` API pairs a default Vina lattice with a lattice of its
+weighted intermolecular repulsion. One thread per pose adds
+`(lambda - 1) * repulsion` to the reference energy and its Cartesian
+derivative. The correction excludes intramolecular terms and box penalties.
+The four supported scales are 1, 0.8, 0.6 and 0.4. All-hard batches use the
+original thread kernel. The mixed kernel adds two pointers to that ABI.
+Device storage for the pair is two headers plus two sets of 19 FP32
+channels, with one extra FP32 scale per pose for mixed or softened batches.
+`resident_bytes` excludes temporary build and per-call buffers. The initial API
+rejected poses crossing a box face inside a partial lattice cell where CPU
+and CUDA would clamp to different coordinates.
+
+The live grid regression compared 129 mixed poses against the CPU FP64
+reference on one RTX PRO 6000, driver 580.178.04. The largest absolute
+error across energy components, totals and Cartesian derivatives was
+5.908e-6. Single-atom finite differences passed at all four scales. This
+test covers fixed coordinates only. Resident optimization and cooperative
+search still require separate integration and qualification.
+
+**SC02 physical box projection (2026-12-16).** A grid with 20 Å sides and
+0.375 Å spacing has 54 cells per axis. Its upper nodes extend 0.25 Å past
+the box. For the experimental steric pair and its explicit hard control
+(`build_box_clamped_vina_grid`), both energy and gradient now sample
+the search box face in that strip. Outside the box, each projected axis
+has zero grid derivative. On the face itself the in-box derivative applies.
+The original coordinates determine the penalty and intramolecular energy.
+A projected query uses the same eight corners, with no extra grid storage.
+
+Only the on-device sampling copy of the grid header can carry bit 31 of
+`num_types` for physical projection. The low bits retain 19 channels.
+Public API and build headers reject flagged counts. Ordinary uploads,
+`build_cuda_grid` and the default CLI continue to sample the full lattice.
+This does not qualify cooperative resident search or resolve different
+line-search outcomes between FP64 and FP32.
+
+The Wave H description below and the CUDA test counts in section 8 are historical.
 
 Wave H supplied a single candidate module,
 [`fd_cuda_kernels.ptx`](../kernels/rust-ptx/fd_cuda_kernels.ptx), with PTX

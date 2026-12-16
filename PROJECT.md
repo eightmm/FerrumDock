@@ -18,6 +18,16 @@ Read the repository rules and check the current revision before using this
 snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan.md),
 [Detailed backlog](docs/implementation-backlog.md), [Decision register](docs/open-decisions.md)
 
+## CPU cooperative search evidence — 2026-12-15
+
+The experimental [v1 preset](docs/search-and-pose-spec.md#steric-cooperative-v1)
+connects the library controller to single-seed CPU docking of one prepared
+Vina pair. In the [paired development run](benchmarks/results/steric_cooperative_cpu_2026-12-15/RESULTS.md),
+cooperative search achieved 284 Top-1 hits against 268 for independent MC
+over 820 matched attempts. The paired interval includes zero, and median
+process time increased. Keep independent MC as the default. The report
+identifies its development build. Held-out qualification remains open.
+
 ## Verified state — 2026-12-14, through #298
 
 - After the Wave 4 checkpoint, main took 21 merges from #287 to #298, ending at `fb1cb16d` (#298,
@@ -633,7 +643,7 @@ single-device CR-06 cooperative optimizer check failed.
 
 | Lane | Checks and boundary |
 | --- | --- |
-| [Rust CI](.github/workflows/ci.yml) | One Ubuntu CPU job with a 30-minute limit. Pinned host Rust 1.100.1, the only host compiler, fetches locked dependencies and runs formatting, strict Clippy, locked offline workspace tests, the FD-009 and search-policy example tests, the internal release archive, its driver-free smoke, the PyArrow cross-read and CLI smoke checks. The toolchain is installed into a job-unique `RUSTUP_HOME` under `RUNNER_TEMP` so image-preinstalled toolchains are never modified |
+| [Rust CI](.github/workflows/ci.yml) | One Ubuntu CPU job with a 30-minute limit. Pinned host Rust 1.100.1, the only host compiler, fetches locked dependencies and runs formatting, strict Clippy, locked offline workspace tests, the FD-009 and search-policy example tests, the release installer and notices checks (`py_compile` of `tools/release/notices.py` and `tools/release/package.py`, `bash -n` of `install.sh` and `package.sh`, and `unittest` discovery in `tools/release`), the internal release archive, its driver-free smoke, the PyArrow cross-read and CLI smoke checks. The package comparison stays manual or tag-only. The toolchain is installed into a job-unique `RUSTUP_HOME` under `RUNNER_TEMP` so image-preinstalled toolchains are never modified |
 | [Preparation policy](.github/workflows/preparation-policy.yml) | Path-filtered Python syntax and unittest checks. Live RDKit/Meeko execution has a separate gate |
 | [Benchmark policy](.github/workflows/benchmark-policy.yml) | Path-filtered Python syntax and metric unit checks. Live pinned GNINA/Uni-Dock execution has a separate gate |
 | [Explicit live GPU lane](docs/release-checklist.md#4-cpu-vs-gpu-validation) | Recorded one RTX PRO 6000 Blackwell Max-Q (CC 12.0), driver 580.178.04, CUDA Driver API 13000 (13.0). Runs ignored device tests on assigned hardware outside CPU CI. Current counts and revision-specific results are in the [release checklist](docs/release-checklist.md#3-recorded-verification-2026-12-02) |
@@ -703,6 +713,8 @@ means were 128.65 and 130.315 s, so #297 was 1.29% slower there, with Rust user
 CPU at 255.215 and 241.80 s. Its single empty-target comparison under load took
 178.78 and 198.39 s. These local timings support no docking, GPU, hosted CI or
 deployment performance claim.
+
+**Release installer and notices checks, 2026-12-15 UTC.** The `reference` job lists a syntax and `tools/release` test discovery step. Locally on `af6e61a5` with Python 3.12.3, `python3 -B -m unittest discover -s tools/release -v` ran 24 tests that passed in 0.471 s, and the syntax checks plus that test invocation took 0.724 s together. This is a local measurement only. It makes no hosted timing claim, no claim about earlier runs of the new step, and no installation or FD-013 qualification claim.
 
 **CI incremental state, 2026-12-15 KST.** The `reference` job now sets
 `CARGO_INCREMENTAL=0` to avoid generating incremental intermediate files in its

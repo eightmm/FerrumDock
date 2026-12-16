@@ -33,6 +33,10 @@ fn rust_ptx_and_manifest_provenance() {
     assert!(ptx_text.lines().any(|l| l.trim() == ".version 7.0"));
     assert!(ptx_text.lines().any(|l| l.trim() == ".target sm_75"));
     let manifest = fs::read_to_string(&manifest_path).expect("read manifest.json");
+    assert!(manifest.contains(concat!(
+        "\"libdevice_sha256\": \"",
+        "9e84b504f25d26ec775ef91f7122e68dac77fa1f776f1044128f5028356265d8\""
+    )));
     for entry in [
         "fd_vina_pair_batch_f32",
         "fd_direct_pose_energy_f32",
@@ -41,6 +45,7 @@ fn rust_ptx_and_manifest_provenance() {
         "fd_ad4_grid_pose_f32",
         "fd_ad4_direct_atoms_f32",
         "fd_vina_grid_pose_thread_f32",
+        "fd_vina_steric_grid_pose_thread_f32",
         "fd_vina_grid_pose_warp_f32",
         "fd_vina_grid_pose_block_f32",
         "fd_vina_build_grid_f32",
@@ -56,6 +61,7 @@ fn rust_ptx_and_manifest_provenance() {
         "fd_vina_local_opt_lbfgs_warp_f32",
         "fd_vina_local_opt_lbfgs_block_f32",
         "fd_vina_mc_chunk_f32",
+        "fd_vina_steric_mc_chunk_f32",
         "fd_vina_mc_chunk_warp_f32",
         "fd_vina_mc_chunk_ragged_f32",
         "fd_vina_population_solve_bfgs_thread_f32",
@@ -129,6 +135,24 @@ fn rust_ptx_and_manifest_provenance() {
     }
     for (entry, pointers, scalars) in [
         (
+            "fd_vina_steric_grid_pose_thread_f32",
+            8,
+            &[".u32", ".u32", ".u32", ".u32", ".u64 .ptr", ".u64 .ptr"][..],
+        ),
+        (
+            "fd_vina_steric_mc_chunk_f32",
+            26,
+            &[
+                ".u32",
+                ".u32",
+                ".u32",
+                ".u32",
+                ".u64 .ptr",
+                ".u64 .ptr",
+                ".u64 .ptr",
+            ][..],
+        ),
+        (
             "fd_vina_population_solve_bfgs_thread_f32",
             19,
             &[".u32", ".u32", ".u32", ".u32", ".u64 .ptr"][..],
@@ -183,7 +207,7 @@ fn rust_ptx_and_manifest_provenance() {
         let parameters = ptx_text
             .split_once(&format!(".visible .entry {entry}("))
             .and_then(|(_, body)| body.split_once(')'))
-            .expect("population PTX parameter list")
+            .expect("PTX parameter list")
             .0;
         let args: Vec<_> = parameters
             .lines()

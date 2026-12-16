@@ -163,6 +163,23 @@ Use `ferrumdock --help` and command help for the current options. Use
   reference local-solve reserve. The Panel v2 results below predate R2.
   [R2 evaluation protocol](docs/cli-and-artifacts.md#steric-replica-exchange-benchmark)
 
+## Experimental cooperative search on CPU
+
+For one prepared Vina pair, pocket and seed, select
+`--policy-preset steric-cooperative-v1 --search-evaluation-budget 32768`.
+The preset uses 16 opt00 walkers. Candidates from softened objectives
+must pass hard-reference minimization and geometry checks before ranking.
+Independent MC remains the default. See the
+[paired CPU results](benchmarks/results/steric_cooperative_cpu_2026-12-15/RESULTS.md)
+for timing, accuracy and pose diversity on 82 development targets.
+
+For a GPU control, use independent MC on one prepared Vina pair with one
+seed and `--backend cuda --resident-mc --optimizer opt00 --search-evaluation-budget 32768`.
+This caps the total search work across chains. The proposal limit can end
+the search sooner, so compare the actual evaluation counts as well.
+See [counted search budgets](docs/workstreams/04-search-effort-accounting.md)
+for the supported CPU and CUDA options.
+
 ## Results through #298, 2026-12-14
 
 After Wave 4, main took 21 merges through `fb1cb16d` (#298, merged at 2026-12-14T21:54:08Z),
@@ -252,8 +269,9 @@ Blackwell GPU only.
   and CR-06 has more diagnostics (#215).
 - A bounded contact check (#267) and a heavy-atom contact fingerprint (#228) are available as
   library code.
-- `--search-evaluation-budget` applies to single-pair, single-seed CPU Vina/Vinardo MC `dock`
-  only. It limits search work, counts direct work separately and rejects `--parquet-dir` (#239,
+- At this checkpoint, `--search-evaluation-budget` applied only to single-pair, single-seed
+  CPU Vina/Vinardo MC `dock`. It limited search work, counted direct work separately and
+  rejected `--parquet-dir` (#239,
   [WS04](docs/workstreams/04-search-effort-accounting.md)).
 - Partial automatic ragged packing applies to single-device CUDA `screen` with host-controlled MC
   and the default local solver. It packs an eligible mixed subset only when the planned group

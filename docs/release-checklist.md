@@ -430,7 +430,10 @@ available). Relative Markdown links and `#fragment` anchors across all tracked
 
 The Ubuntu Rust workflow runs one CPU reference job on push and pull request,
 with a 30-minute job limit. It installs Rust 1.100.1 with rustfmt and Clippy
-into an isolated Rustup home. No compatibility compiler runs.
+into an isolated Rustup home. No compatibility compiler runs. The same job also
+checks the release installer and notices tooling by syntax validation and
+`tools/release` test discovery, while the package comparison stays manual or
+tag-only.
 [Rust CI](../.github/workflows/ci.yml)
 
 The host gate on 1.100.1 covers formatting, strict Clippy, locked offline

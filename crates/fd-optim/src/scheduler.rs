@@ -575,27 +575,38 @@ impl BatchExecutionTracker {
         }
     }
 
+    /// The first terminal status is final. Repeating it (same failure reason)
+    /// is a no-op; any different later transition is an error.
     pub fn mark_completed(&mut self, job_id: &str) -> Result<(), SchedulerError> {
-        let status = self
-            .statuses
-            .get_mut(job_id)
-            .ok_or(SchedulerError::InvalidConfig("unknown job_id"))?;
-        *status = JobExecutionStatus::Completed;
-        Ok(())
+        self.settle(job_id, JobExecutionStatus::Completed)
     }
 
+    /// Same settlement rule as [`Self::mark_completed`].
     pub fn mark_failed(
         &mut self,
         job_id: &str,
         reason: impl Into<String>,
     ) -> Result<(), SchedulerError> {
+        self.settle(
+            job_id,
+            JobExecutionStatus::Failed {
+                reason: reason.into(),
+            },
+        )
+    }
+
+    fn settle(&mut self, job_id: &str, next: JobExecutionStatus) -> Result<(), SchedulerError> {
         let status = self
             .statuses
             .get_mut(job_id)
             .ok_or(SchedulerError::InvalidConfig("unknown job_id"))?;
-        *status = JobExecutionStatus::Failed {
-            reason: reason.into(),
-        };
+        if *status == JobExecutionStatus::Pending {
+            *status = next;
+        } else if *status != next {
+            return Err(SchedulerError::InvalidConfig(
+                "conflicting terminal job status",
+            ));
+        }
         Ok(())
     }
 
@@ -773,5 +784,57 @@ mod tests {
         tracker.mark_device_failed(1, "cuda error");
         let (pending, completed, failed, cancelled) = tracker.summary_counts();
         assert_eq!((pending, completed, failed, cancelled), (2, 2, 2, 0));
+    }
+
+    #[test]
+    fn late_transitions_preserve_the_first_terminal_result() {
+        let rec = receptor("single", 0.375);
+        let jobs: Vec<ScreeningJob> = (0..6)
+            .map(|i| job(&format!("s{i}"), rec.clone(), 10, 1, 1000))
+            .collect();
+        let pool = DevicePoolConfig::multi_device(vec![0, 1, 2]).unwrap();
+        let plan = SchedulePlan::plan(&jobs, &pool).unwrap();
+        let ids = |slot: usize| {
+            let jobs = &plan.device_queues[slot].groups[0].jobs;
+            (jobs[0].job_id.as_str(), jobs[1].job_id.as_str())
+        };
+        let ((done, broken), (lost, _), (waiting, _)) = (ids(0), ids(1), ids(2));
+        let conflict = Err(SchedulerError::InvalidConfig(
+            "conflicting terminal job status",
+        ));
+        let failed = |reason: &str| JobExecutionStatus::Failed {
+            reason: reason.to_owned(),
+        };
+        let mut tracker = BatchExecutionTracker::from_plan(&plan);
+
+        tracker.mark_completed(done).unwrap();
+        tracker.mark_failed(broken, "bad pose").unwrap();
+        tracker.mark_device_failed(1, "cuda error");
+        assert_eq!(tracker.mark_completed(done), Ok(()));
+        assert_eq!(tracker.mark_failed(broken, "bad pose"), Ok(()));
+        assert_eq!(tracker.mark_failed(lost, "cuda error"), Ok(()));
+        assert_eq!(tracker.mark_failed(done, "late"), conflict);
+        assert_eq!(tracker.mark_completed(broken), conflict);
+        assert_eq!(tracker.mark_completed(lost), conflict);
+        assert_eq!(tracker.mark_failed(lost, "late"), conflict);
+        assert_eq!(tracker.status(waiting), Some(&JobExecutionStatus::Pending));
+        assert_eq!(tracker.summary_counts(), (2, 1, 3, 0));
+
+        tracker.cancel_pending();
+        assert_eq!(tracker.mark_completed(waiting), conflict);
+        assert_eq!(tracker.mark_failed(waiting, "late"), conflict);
+        let unknown = Err(SchedulerError::InvalidConfig("unknown job_id"));
+        assert_eq!(tracker.mark_completed("nope"), unknown);
+        assert_eq!(tracker.mark_failed("nope", "late"), unknown);
+        assert_eq!(tracker.status("nope"), None);
+
+        assert_eq!(tracker.status(done), Some(&JobExecutionStatus::Completed));
+        assert_eq!(tracker.status(broken), Some(&failed("bad pose")));
+        assert_eq!(tracker.status(lost), Some(&failed("cuda error")));
+        assert_eq!(
+            tracker.status(waiting),
+            Some(&JobExecutionStatus::Cancelled)
+        );
+        assert_eq!(tracker.summary_counts(), (0, 1, 3, 2));
     }
 }

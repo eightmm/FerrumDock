@@ -110,7 +110,11 @@ pub(super) fn verify_inputs(task: &TaskDef) -> Result<(), (u8, String)> {
     Ok(())
 }
 
-pub(super) fn plan(cfg: &ScreenArgs, tasks: &mut [TaskDef]) -> Result<journal::Plan, (u8, String)> {
+/// Request header shared by the full and the sharded plan.
+fn request_header(
+    cfg: &ScreenArgs,
+    total: usize,
+) -> Result<(CacheKeyBuilder, Digest256, Option<Digest256>), (u8, String)> {
     let executable = File::open("/proc/self/exe")
         .and_then(sha256_reader)
         .map_err(|e| {
@@ -149,7 +153,7 @@ pub(super) fn plan(cfg: &ScreenArgs, tasks: &mut [TaskDef]) -> Result<journal::P
         .u64("prepare_prefetch", cfg.prep_prefetch.into())
         .u64("output_worker", cfg.output_worker.into())
         .u64("pipeline_seed", cfg.seed)
-        .u64("task_count", tasks.len() as u64);
+        .u64("task_count", total as u64);
     if cfg.canonical_results {
         key = key.str("result_schema", journal::CANONICAL_SCHEMA);
     }
@@ -173,41 +177,94 @@ pub(super) fn plan(cfg: &ScreenArgs, tasks: &mut [TaskDef]) -> Result<journal::P
     } else {
         None
     };
-    let mut cache = BTreeMap::new();
-    for task in tasks.iter_mut() {
-        let identity =
-            inputs(&task.dock, |path| cached_prepared(&mut cache, path)).map_err(exec_err)?;
-        task.input_identity = Some(identity);
-        key = key
-            .u64("ordinal", task.ordinal as u64)
-            .str("task_id", &task.id)
-            .bytes("input", identity.as_bytes())
-            .u64("task_seed", task.dock.seed)
-            .u64("task_starts", task.dock.exhaustiveness as u64)
-            .u64("task_modes", task.dock.num_modes as u64);
-        // Auto and explicit chain counts resolve to different budget policies.
-        if let crate::dock::AutoBudgetPolicy::CudaResidentWideV1 {
-            auto_exhaustiveness,
-        } = task.dock.opt_ins.auto_budget
-        {
-            key = key.u64("task_auto_exhaustiveness", auto_exhaustiveness.into());
-        }
-        for budget in [task.dock.mc_steps, task.dock.local_evals] {
-            key = match budget {
-                BudgetValue::Auto => key.str("task_budget", "auto"),
-                BudgetValue::Explicit(n) => key.u64("task_budget", n as u64),
-            };
-        }
+    Ok((key, executable, kernel))
+}
+
+/// Resolves the task's input identity and folds the row into the request key.
+fn fold_task(
+    mut key: CacheKeyBuilder,
+    cache: &mut BTreeMap<String, Digest256>,
+    task: &mut TaskDef,
+) -> Result<CacheKeyBuilder, (u8, String)> {
+    let identity = inputs(&task.dock, |path| cached_prepared(cache, path)).map_err(exec_err)?;
+    task.input_identity = Some(identity);
+    key = key
+        .u64("ordinal", task.ordinal as u64)
+        .str("task_id", &task.id)
+        .bytes("input", identity.as_bytes())
+        .u64("task_seed", task.dock.seed)
+        .u64("task_starts", task.dock.exhaustiveness as u64)
+        .u64("task_modes", task.dock.num_modes as u64);
+    // Auto and explicit chain counts resolve to different budget policies.
+    if let crate::dock::AutoBudgetPolicy::CudaResidentWideV1 {
+        auto_exhaustiveness,
+    } = task.dock.opt_ins.auto_budget
+    {
+        key = key.u64("task_auto_exhaustiveness", auto_exhaustiveness.into());
     }
-    Ok(journal::Plan {
+    for budget in [task.dock.mc_steps, task.dock.local_evals] {
+        key = match budget {
+            BudgetValue::Auto => key.str("task_budget", "auto"),
+            BudgetValue::Explicit(n) => key.u64("task_budget", n as u64),
+        };
+    }
+    Ok(key)
+}
+
+fn finish_plan(
+    cfg: &ScreenArgs,
+    key: CacheKeyBuilder,
+    build: Digest256,
+    kernel: Option<Digest256>,
+    total: usize,
+) -> journal::Plan {
+    journal::Plan {
         digest: key.finish(),
-        build: executable,
+        build,
         kernel,
-        total: tasks.len(),
+        total,
         index: cfg.shard_index,
         count: cfg.shard_count,
         canonical: cfg.canonical_results,
-    })
+    }
+}
+
+pub(super) fn plan(cfg: &ScreenArgs, tasks: &mut [TaskDef]) -> Result<journal::Plan, (u8, String)> {
+    let (mut key, build, kernel) = request_header(cfg, tasks.len())?;
+    let mut cache = BTreeMap::new();
+    for task in tasks.iter_mut() {
+        key = fold_task(key, &mut cache, task)?;
+    }
+    Ok(finish_plan(cfg, key, build, kernel, tasks.len()))
+}
+
+/// The same plan as [`plan`] over a validated manifest of `total` tasks, but
+/// only this shard's tasks (with their input identity) outlive their fold.
+pub(super) fn plan_shard(
+    cfg: &ScreenArgs,
+    text: &str,
+    base: &Path,
+    total: usize,
+) -> Result<(journal::Plan, Vec<TaskDef>), (u8, String)> {
+    let (key, build, kernel) = request_header(cfg, total)?;
+    let mut owned = fd_optim::slurm_shard::shard_indices(total, cfg.shard_count, cfg.shard_index)
+        .map_err(|e| usage_err(e.to_string()))?
+        .peekable();
+    let (mut key, mut cache, mut kept) = (Some(key), BTreeMap::new(), Vec::new());
+    let mut parse = task_parser(base, cfg);
+    stream_tasks(text, &cfg.manifest, |index, entry| {
+        let mut task = parse(index, entry)?;
+        let folded = fold_task(key.take().expect("key"), &mut cache, &mut task)?;
+        key = Some(folded);
+        if owned.peek() == Some(&task.ordinal) {
+            owned.next();
+            kept.push(task);
+        }
+        Ok(())
+    })?;
+    kept.shrink_to_fit();
+    let key = key.expect("key");
+    Ok((finish_plan(cfg, key, build, kernel, total), kept))
 }
 
 pub(super) fn intent(cfg: &ScreenArgs, def: &TaskDef) -> Result<(), (u8, String)> {

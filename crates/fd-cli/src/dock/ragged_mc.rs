@@ -243,6 +243,7 @@ impl PreparedDock {
                             GridCharge::default()
                         };
                         Ok(SearchRun {
+                            cooperative: None,
                             search,
                             failed_energy_only_evaluations: 0,
                             search_ms: wall,
@@ -494,6 +495,7 @@ fn ragged_resident(
                 GridCharge::default()
             };
             Ok(SearchRun {
+                cooperative: None,
                 search: McSearchResult {
                     candidates,
                     best_search_pose: a.best,

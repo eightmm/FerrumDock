@@ -95,6 +95,22 @@ pub struct FdGridHeaderF32 {
     pub penalty_stiffness: f32,
 }
 
+impl FdGridHeaderF32 {
+    // Only the resident sampling header packs this flag. The builder and
+    // host always use the validated channel count without flags.
+    const BOX_PROJECTION: u32 = 1 << 31;
+
+    #[inline(always)]
+    pub fn projects_to_box(self) -> bool {
+        self.num_types & Self::BOX_PROJECTION != 0
+    }
+
+    #[inline(always)]
+    pub fn channels(self) -> u32 {
+        self.num_types & !Self::BOX_PROJECTION
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FdLigandAtomTemplateF32 {
@@ -200,6 +216,27 @@ pub struct FdLocalOptSummaryF32 {
     pub line_search_steps: u32,
     pub status: u32,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FdStericSolveF32 {
+    pub summary: FdLocalOptSummaryF32,
+    pub translation: FdVec3F32,
+    pub orientation: FdVec4F32,
+    pub proposal: u32,
+    pub kind: u32,
+    pub eligible: u32,
+    pub accepted: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<FdStericSolveF32>() == 88);
+    assert!(core::mem::align_of::<FdStericSolveF32>() == 4);
+    assert!(core::mem::offset_of!(FdStericSolveF32, translation) == 40);
+    assert!(core::mem::offset_of!(FdStericSolveF32, orientation) == 56);
+    assert!(core::mem::offset_of!(FdStericSolveF32, proposal) == 72);
+    assert!(core::mem::offset_of!(FdStericSolveF32, accepted) == 84);
+};
 
 /// Element offsets and counts for one pose in a packed OPT-00 launch.
 #[repr(C)]

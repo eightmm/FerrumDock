@@ -48,7 +48,8 @@ def emit_screen(root, planned, devices, run_device, ptx="hash", configuration=No
                                "ptx_sha256": ptx},
             "effort": EFFORT,
             "configuration": {"config_sha256": tid, "backend": "cuda", "seed": case["seed"],
-                              "search_execution": "resident-mc"},
+                              "search_execution": "resident-mc", "exhaustiveness": 8,
+                              "mc_steps_per_chain": 16, "local_max_evaluations": 128},
             "artifacts": [dict(path=name, sha256=scaling.digest(target / name))
                           for name in scaling.ARTIFACTS],
         })
@@ -78,6 +79,33 @@ class Qualification(unittest.TestCase):
     def test_scientific_changes_fail_even_if_throughput_is_higher(self):
         with self.assertRaisesRegex(ValueError, "a differs.*effort"):
             scaling.compare({"a": {"effort": 11}}, {"a": {"effort": 10}})
+
+    def test_selected_cuda_identity_does_not_probe_other_ordinals(self):
+        def assign(ptr, value):
+            ptr._obj.value = value
+            return 0
+
+        with mock.patch.object(scaling.ctypes, "CDLL") as library:
+            driver = library.return_value
+            driver.cuInit.return_value = driver.cuDeviceGetUuid.return_value = 0
+            driver.cuDeviceGetCount.side_effect = lambda p: assign(p, 3)
+            driver.cuDriverGetVersion.side_effect = lambda p: assign(p, 13000)
+            driver.cuDeviceGet.side_effect = assign
+            driver.cuDeviceGetAttribute.side_effect = lambda p, k, d: assign(p, {75: 8, 76: 9}[k])
+            driver.cuDeviceGetPCIBusId.return_value = driver.cuDeviceGetName.return_value = 0
+            for ordinal in (-1, 3):
+                with self.assertRaisesRegex(ValueError, "CUDA exposes"):
+                    scaling.physical_devices(1, first_ordinal=ordinal)
+            result, = scaling.physical_devices(1, first_ordinal=2, details=True)
+            driver.cuDeviceGet.assert_called_once_with(mock.ANY, 2)
+            self.assertEqual((result["ordinal"], result["driver_version"],
+                              result["compute_capability"]), (2, 13000, [8, 9]))
+            self.assertEqual(set(scaling.physical_devices(1)[0]), {"ordinal", "name", "uuid", "pci_bus"})
+            driver.cuDriverGetVersion.assert_called_once()
+            driver.cuDeviceGetAttribute.side_effect = None
+            driver.cuDeviceGetAttribute.return_value = 1
+            with self.assertRaisesRegex(ValueError, "cuDeviceGetAttribute"):
+                scaling.physical_devices(1, details=True)
 
     def test_missing_duplicate_and_unused_devices_fail(self):
         planned = scaling.tasks(2)
@@ -385,6 +413,11 @@ class Qualification(unittest.TestCase):
                 as_cpu(row, run)
                 run["effort"] = effort
                 run["configuration"]["search_execution"] = execution
+                if budget:
+                    run["configuration"].update(exhaustiveness=1, mc_steps_per_chain=8,
+                                                local_max_evaluations=64)
+                    run["effort"] = dict(effort, chains_requested=1, chains_completed=1,
+                                         mc_proposals_requested=8, mc_proposals_completed=8)
                 scaling.write_json(run_path, run)
                 if failed:
                     row.update(status="failed", failure_kind="preparation", artifact_dir=None)
@@ -393,7 +426,7 @@ class Qualification(unittest.TestCase):
 
         args = types.SimpleNamespace(binary=Path(sys.executable), cpu_threads=1)
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(scaling, "_run_child", screen):
-            effort, execution = {"total_evaluations": 9}, "host-mc"
+            effort, execution, budget = {"total_evaluations": 9}, "host-mc", False
             (Path(tmp) / "sparse").mkdir()
             with self.assertRaisesRegex(ValueError, "effort omits chains_requested"):
                 scaling.cpu_smoke(args, Path(tmp) / "sparse", {})
@@ -403,11 +436,35 @@ class Qualification(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "'resident-lga' is not the requested 'host-mc'"):
                 scaling.cpu_smoke(args, Path(tmp) / "forged", {})
             execution = "host-mc"
-            effort, root, report = EFFORT, Path(tmp) / "full", {}
+            # The old 8/16/128 receipt is not the 1/8/64 budget the child was given.
+            effort = EFFORT
+            (Path(tmp) / "mismatched").mkdir()
+            with self.assertRaisesRegex(ValueError, r"did not report the issued budget \(1, 8, 64\)"):
+                scaling.cpu_smoke(args, Path(tmp) / "mismatched", {})
+            budget = True
+            root, report = Path(tmp) / "full", {}
             root.mkdir()
             scaling.cpu_smoke(args, root, report)
             self.assertEqual(report["cpu_smoke"]["tasks_completed"], 4)
             self.assertEqual(report["intentional_failure_probe"]["failed"], 1)
+            smoke, cases = root / "cpu-smoke", scaling.read_json(root / "cpu-smoke-manifest.json")["tasks"]
+            path = smoke / "tasks" / cases[0]["task_id"] / "manifest.json"
+            record = scaling.read_json(path)
+            for chains, proposals, valid in ((0, 0, True), (1, 5, True), (1, 9, False),
+                                             (2, 8, False), (0, 1, False)):
+                changed = scaling.read_json(path)
+                changed["effort"].update(chains_completed=chains, mc_proposals_completed=proposals)
+                scaling.write_json(path, changed)
+                with self.subTest(chains=chains, proposals=proposals):
+                    if valid:
+                        scaling.audit_cpu(smoke, cases, require_native=True, expected_budget=(1, 8, 64))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "issued budget"):
+                            scaling.audit_cpu(smoke, cases, require_native=True,
+                                              expected_budget=(1, 8, 64))
+                    # Standalone audits without a budget are unchanged.
+                    scaling.audit_cpu(smoke, cases, require_native=True)
+            scaling.write_json(path, record)
 
             output = root / "cpu-failure"
             task_id = report["intentional_failure_probe"]["task_id"]
@@ -473,6 +530,7 @@ class Qualification(unittest.TestCase):
                             scaling.digest(scaling.ROOT / "kernels/rust-ptx/fd_cuda_kernels.ptx"))
                 return 0, 1.0, {}
 
+            valid = dict(valid, routing="single-device", device_ordinals=[0])
             args = types.SimpleNamespace(gpus=1, repeats=1, tasks_per_gpu=4, binary=Path(sys.executable))
             with mock.patch.object(scaling, "physical_devices", return_value=[]), \
                     mock.patch.object(scaling, "_run_child", screen), \
@@ -584,8 +642,9 @@ class Qualification(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "never-launched"
             binary.write_bytes(b"")
-            for fail, expected_rc in [("", 0), ("dynamic", 1)]:
+            for fail, expected_rc in [("", 0), ("dynamic", 1), ("mislabel", 1), ("reduced", 1)]:
                 observed = []
+                emitted = []
 
                 def screen(cmd, log_path):
                     """Stand in for one native child: same argv, synthetic manifests, no process."""
@@ -593,16 +652,38 @@ class Qualification(unittest.TestCase):
                     trial = len(observed) + 1
                     observed.append(dict(host_peak_rss_bytes=(10 - trial) << 20, user_cpu_seconds=trial / 4,
                                          system_cpu_seconds=trial / 8, cpu_affinity=[trial]))
-                    if fail and option.get("--device-schedule") == fail:
+                    if fail == "dynamic" and option.get("--device-schedule") == fail:
                         return 7, trial / 2, observed[-1]
                     planned = scaling.read_json(Path(option["--manifest"]))["tasks"]
                     width = len(option["--devices"].split(","))
+                    # Spelled out from the options, not through the helper under test.
+                    ordinals = [int(value) for value in option["--devices"].split(",")]
+                    routing = ("single-device" if width == 1 else
+                               {"static": "static-estimated-work-shards",
+                                "dynamic": "dynamic-work-queue"}[option["--device-schedule"]])
+                    emitted.append((width, option.get("--device-schedule"), routing, ordinals))
+                    if fail == "mislabel" and routing == "dynamic-work-queue":
+                        routing = "static-estimated-work-shards"
                     emit_screen(Path(option["--out-dir"]), planned,
                                 [i % width for i in range(len(planned))], Ellipsis, ptx,
-                                dict(backend="cuda", devices=width), tasks_total=len(planned))
+                                dict(backend="cuda", devices=width, routing=routing,
+                                     device_ordinals=ordinals), tasks_total=len(planned))
+                    if not fail:
+                        # A valid shortfall: some requested chains never initialized.
+                        for path in Path(option["--out-dir"]).glob("tasks/*/manifest.json"):
+                            record = scaling.read_json(path)
+                            record["effort"].update(chains_completed=7, mc_proposals_completed=112)
+                            scaling.write_json(path, record)
+                    if fail == "reduced":
+                        # Every trial, the first included, runs a smaller budget than the command.
+                        for path in Path(option["--out-dir"]).glob("tasks/*/manifest.json"):
+                            record = scaling.read_json(path)
+                            record["configuration"]["mc_steps_per_chain"] = 8
+                            record["effort"]["mc_proposals_requested"] = 64
+                            scaling.write_json(path, record)
                     return 0, trial / 2, observed[-1]
 
-                out = Path(tmp) / f"run{expected_rc}"
+                out = Path(tmp) / f"run-{fail or 'ok'}"
                 argv = ["screen_scaling.py", "--binary", str(binary), "--out", str(out),
                         "--gpus", "2", "--repeats", "1", "--tasks-per-gpu", "4"]
                 with mock.patch.object(sys, "argv", argv), \
@@ -616,18 +697,152 @@ class Qualification(unittest.TestCase):
                 self.assertEqual([row["seconds"] for row in rows],
                                  [(i + 1) / 2 for i in range(len(rows))])
                 if not fail:
+                    self.assertIn((2, "static", "static-estimated-work-shards", [0, 1]), emitted)
+                    self.assertIn((2, "dynamic", "dynamic-work-queue", [0, 1]), emitted)
+                    self.assertIn((1, None, "single-device", [0]), emitted)
                     self.assertEqual(report["trial_counts"], dict(started=6, passed=6, failed=0))
                     self.assertEqual([row["tasks_completed"] for row in rows], [8, 8, 8, 4, 8, 8])
+                    # Totals are per trial (retries and repeats never accumulate) and keep
+                    # the requested and completed work apart.
+                    for row in rows:
+                        n = row["tasks_completed"]
+                        self.assertEqual(row["effort"], dict(
+                            chains_requested=8 * n, chains_completed=7 * n,
+                            mc_proposals_requested=128 * n, mc_proposals_completed=112 * n,
+                            total_evaluations=9 * n))
                     self.assertEqual(
                         [(r["mode"], r["schedule"], r["gpu_count"]) for r in report["summary"]],
                         [(m, s, n) for m in ("strong", "weak")
                          for s, n in (("static", 1), ("static", 2), ("dynamic", 2))])
+                elif fail == "reduced":
+                    self.assertEqual(report["trial_counts"], dict(started=1, passed=0, failed=1))
+                    self.assertEqual(rows[0]["status"], "failed")
+                    for key in ("tasks_completed", "completed_per_device", "throughput", "effort"):
+                        self.assertNotIn(key, rows[0])
+                    self.assertNotIn("summary", report)
+                elif fail == "mislabel":
+                    # Dynamic scheduling was requested but static routing was reported.
+                    self.assertEqual(report["trial_counts"], dict(started=3, passed=2, failed=1))
+                    self.assertEqual(rows[-1]["schedule"], "dynamic")
+                    self.assertEqual(rows[-1]["status"], "failed")
+                    for key in ("tasks_completed", "completed_per_device", "throughput", "effort"):
+                        self.assertNotIn(key, rows[-1])
+                    self.assertNotIn("summary", report)
                 else:
                     self.assertEqual(report["trial_counts"], dict(started=3, passed=2, failed=1))
                     self.assertEqual((rows[-1]["status"], rows[-1]["exit_code"]), ("failed", 7))
-                    for key in ("tasks_completed", "completed_per_device", "throughput"):
+                    for key in ("tasks_completed", "completed_per_device", "throughput", "effort"):
                         self.assertNotIn(key, rows[-1])
                     self.assertNotIn("summary", report)
+
+    def test_reported_routing_and_device_ordinals_must_match_the_command(self):
+        planned = scaling.tasks(2)
+        dynamic = ["--devices", "0,1", "--device-schedule", "dynamic"]
+        expected = scaling.requested_routing(["screen"] + dynamic)
+        self.assertEqual(expected, ("dynamic-work-queue", [0, 1]))
+        self.assertEqual(scaling.requested_routing(["s", "--devices", "0"]), ("single-device", [0]))
+        good = dict(backend="cuda", devices=2, routing="dynamic-work-queue", device_ordinals=[0, 1])
+        bad = [dict(good, routing="static-estimated-work-shards"), dict(good, routing="single-device"),
+               {k: v for k, v in good.items() if k != "routing"},
+               {k: v for k, v in good.items() if k != "device_ordinals"},
+               *[dict(good, device_ordinals=value) for value in
+                 ([1, 0], [0, 0], [0], [0, 1, 2], [True, 1], [False, 1], [0, True], [0.0, 1],
+                  ["0", "1"], None, 0)]]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            emit_screen(root, planned, [0, 1], Ellipsis, "hash", good, tasks_total=2)
+            scaling.audit(root, planned, 2, "hash", require_native=True, expected_routing=expected)
+            for configuration in bad:
+                emit_screen(root, planned, [0, 1], Ellipsis, "hash", configuration, tasks_total=2)
+                with self.subTest(configuration=configuration), \
+                        self.assertRaisesRegex(ValueError, "did not report routing"):
+                    scaling.audit(root, planned, 2, "hash", require_native=True,
+                                  expected_routing=expected)
+                # Legacy callers that pass no expectation are unchanged.
+                scaling.audit(root, planned, 2, "hash", require_native=True)
+        with self.assertRaises(ValueError):
+            scaling.requested_routing(["s", "--devices", "0,1"])
+
+    def test_reported_budget_must_match_the_issued_command(self):
+        planned = scaling.tasks(1)
+        cmd = ["s", "--exhaustiveness", "8", "--mc-steps", "16", "--local-evals", "128"]
+        budget = scaling.requested_budget(cmd)
+        self.assertEqual(budget, (8, 16, 128))
+        changes = [("configuration", "exhaustiveness"), ("configuration", "mc_steps_per_chain"),
+                   ("configuration", "local_max_evaluations"), ("effort", "chains_requested"),
+                   ("effort", "mc_proposals_requested")]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            emit_screen(root, planned, [0], 0)
+            scaling.audit(root, planned, 1, "hash", expected_budget=budget)
+            path = root / "tasks" / planned[0]["task_id"] / "manifest.json"
+            original = scaling.read_json(path)
+            for section, field in changes:
+                expected = original[section][field]
+                for value in (None, True, 4.0, "8", 7, expected * 2, float(expected), str(expected)):
+                    record = scaling.read_json(path)
+                    if value is None:
+                        del record[section][field]
+                    else:
+                        record[section][field] = value
+                    scaling.write_json(path, record)
+                    with self.subTest(field=field, value=value), \
+                            self.assertRaisesRegex(ValueError, "issued budget"):
+                        scaling.audit(root, planned, 1, "hash", expected_budget=budget)
+                    if section == "configuration":
+                        # Legacy callers that pass no budget are unchanged.
+                        scaling.audit(root, planned, 1, "hash")
+                scaling.write_json(path, original)
+
+    def test_completed_work_cannot_exceed_requested_or_initialized_capacity(self):
+        planned = scaling.tasks(1)
+        budget = (8, 16, 128)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            emit_screen(root, planned, [0], 0)
+            path = root / "tasks" / planned[0]["task_id"] / "manifest.json"
+            original = scaling.read_json(path)
+            # Real shortfalls and early terminations remain valid.
+            for chains, proposals in ((7, 112), (8, 100), (0, 0), (3, 5)):
+                record = scaling.read_json(path)
+                record["effort"].update(chains_completed=chains, mc_proposals_completed=proposals)
+                scaling.write_json(path, record)
+                scaling.audit(root, planned, 1, "hash", expected_budget=budget)
+            for chains, proposals in ((9, 128), (8, 129), (7, 113), (-1, 0), (True, 8),
+                                      (8.0, 128), (8, "128"), (8, None), (None, 128), (8, -1)):
+                record = scaling.read_json(path)
+                record["effort"].update(chains_completed=chains, mc_proposals_completed=proposals)
+                scaling.write_json(path, record)
+                with self.subTest(chains=chains, proposals=proposals), \
+                        self.assertRaisesRegex(ValueError, "issued budget"):
+                    scaling.audit(root, planned, 1, "hash", expected_budget=budget)
+            record = scaling.read_json(path)
+            record["effort"].update(chains_completed=9, mc_proposals_completed=129)
+            scaling.write_json(path, record)
+            # Legacy callers that pass no budget are unchanged.
+            scaling.audit(root, planned, 1, "hash")
+            scaling.write_json(path, original)
+
+    def test_a_boolean_never_stands_in_for_an_expected_one(self):
+        planned = scaling.tasks(1)
+        budget = (1, 16, 128)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            emit_screen(root, planned, [0], 0)
+            path = root / "tasks" / planned[0]["task_id"] / "manifest.json"
+            record = scaling.read_json(path)
+            record["configuration"]["exhaustiveness"] = 1
+            record["effort"].update(chains_requested=1, chains_completed=1, mc_proposals_requested=16,
+                                    mc_proposals_completed=16)
+            scaling.write_json(path, record)
+            scaling.audit(root, planned, 1, "hash", expected_budget=budget)
+            for section, field in (("configuration", "exhaustiveness"), ("effort", "chains_requested")):
+                changed = scaling.read_json(path)
+                changed[section][field] = True
+                scaling.write_json(path, changed)
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "issued budget"):
+                    scaling.audit(root, planned, 1, "hash", expected_budget=budget)
+                scaling.write_json(path, record)
 
     def test_efficiency_uses_the_single_gpu_baseline_for_each_mode(self):
         trials = [dict(mode=m, schedule=s, gpu_count=n, throughput=r)

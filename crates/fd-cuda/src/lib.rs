@@ -660,6 +660,8 @@ pub mod ad4;
 mod atom_rows;
 pub mod direct;
 mod grid;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub use grid::steric::GpuStericGrid;
 #[path = "../../../device/fd-cuda-kernels/src/neighbor_abi.rs"]
 mod neighbor_abi;
 pub use grid::{
@@ -683,6 +685,12 @@ pub mod heterogeneous;
 pub mod resident_mc;
 
 mod mc;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub use mc::steric::{
+    observation::{StericInterval, StericObservation},
+    restart::{StericCheckpointTraffic, StericHardMinimum, StericRestart},
+    GpuStericEpoch,
+};
 pub use mc::{
     derive_chain_rng_seed, ChainInitSpec, FdMcChainStateF32, FdMcConfigF32, GpuMcWorkspace,
     McChainSnapshot, McChunkBufferTraffic, McChunkOptions, McChunkResult, PendingMcChunk,
@@ -868,7 +876,7 @@ mod ptx_launch_interface_tests {
         names.sort_unstable();
         listed.sort_unstable();
         assert_eq!(names, listed);
-        assert_eq!(interface.entry_count, 35);
+        assert_eq!(interface.entry_count, 37);
     }
 
     #[test]
