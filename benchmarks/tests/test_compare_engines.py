@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import math
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -76,6 +77,99 @@ class PairedSearch(unittest.TestCase):
                             ("--fd-steps", "1"), ("--fd-steric-comparison-cap", "36"), ("--gnina", "other")):
             with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 BENCH.parse_args(self.PAIR + [flag, value])
+
+    def test_resident_pair_pins_device_grid_and_charges(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            BENCH.parse_args(self.PAIR + ["--fd-serial-promotion"])
+        for argv in (self.PAIR, self.BASE + ["--fd-backend", "cuda"],
+                     self.PAIR + ["--fd-backend", "cuda", "--fd-steric-comparison-cap", "4294967295"]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                BENCH.parse_args(argv + ["--fd-device-ordinal", "1"])
+        cfg = BENCH.parse_args(self.PAIR + ["--fd-backend", "cuda", "--fd-device-ordinal", "1"])
+        paths = {"ligand_manifest": "l", "receptor_manifest": "r", "box": "box"}
+        for policy in ("fd-opt00", BENCH.COOPERATIVE_ENGINE):
+            args, _ = BENCH.commands(policy, "fd", paths, {}, Path("out"), 42, cfg)
+            self.assertNotIn("--cpu-threads", args)
+            self.assertEqual(args[args.index("--device-ordinal") + 1], "1")
+            self.assertEqual("--resident-mc" in args, policy == "fd-opt00")
+            self.assertEqual("--policy-preset" in args, policy == BENCH.COOPERATIVE_ENGINE)
+            self.assertEqual("--benchmark-steric-control" in args, policy == "fd-opt00")
+        serial = BENCH.parse_args(self.PAIR + ["--fd-backend", "cuda", "--fd-device-ordinal", "1",
+                                              "--fd-serial-promotion"])
+        args, _ = BENCH.commands(BENCH.COOPERATIVE_ENGINE, "fd", paths, {}, Path("out"), 42, serial)
+        self.assertIn("--benchmark-steric-control", args)
+        device = dict(device_ordinal=1, ptx_source="rust-bundled", ptx_sha256="a" * 64,
+                      batches_executed=4, device_name="GPU A", driver_version=13000,
+                      compute_capability=[8, 9])
+        objective = dict(grid_projection="search-box-v1", grid_spacing_angstrom=0.375)
+        epochs = dict(interval_launches=2, interval_dtoh_bytes=256, observation_bytes_included=64,
+                      hard_solve_batches=2, checkpoint_htod_bytes=16, checkpoint_copies=1, interval_htod_bytes=64,
+                      exploration_device_evaluations=81, device_payload_bytes=4096)
+        receipt = dict(resident_epochs=epochs, initialization_evaluations=16, mutation_evaluations=65,
+                       fresh_restarts_attempted=0, checkpoint_promotions_attempted=2,
+                       terminal_promotions_attempted=1)
+        data = dict(cuda_execution=device, objective=objective, steric_cooperative=receipt)
+        self.assertEqual(BENCH.check_gpu_pair(data, cfg, True), device)
+        with self.assertRaises(ValueError):
+            BENCH.check_gpu_pair(data, serial, True)
+        with self.assertRaises(ValueError):
+            BENCH.check_gpu_pair(data, cfg, False)
+        scalar = dict(data, objective=dict(objective, steric_control="serial-promotion"))
+        with self.assertRaisesRegex(ValueError, "batching"):
+            BENCH.check_gpu_pair(scalar, serial, True)
+        scalar["steric_cooperative"] = dict(receipt, checkpoint_promotions_attempted=1)
+        self.assertEqual(BENCH.check_gpu_pair(scalar, serial, True), device)
+        independent = dict(cuda_execution=device, objective=dict(objective, steric_control="projected-mc"))
+        self.assertEqual(BENCH.check_gpu_pair(independent, cfg, False), device)
+        for bad in (0, True, None):
+            with self.subTest(batches=bad), self.assertRaises(ValueError):
+                BENCH.check_gpu_pair(dict(independent, cuda_execution=dict(device, batches_executed=bad)),
+                                     cfg, False)
+        for mapping, key, bad in (
+                (device, "device_name", " "), (device, "compute_capability", [True, 0]),
+                (device, "driver_version", 0), (device, "batches_executed", 0),
+                (device, "device_ordinal", 0), (device, "device_ordinal", True),
+                (device, "ptx_source", "cpu"), (device, "ptx_sha256", "X" * 64),
+                (objective, "grid_projection", None), (objective, "grid_spacing_angstrom", 0.5),
+                (epochs, "hard_solve_batches", 3), (epochs, "checkpoint_copies", 0),
+                (receipt, "fresh_restarts_attempted", True), (receipt, "terminal_promotions_attempted", 31),
+                (epochs, "observation_bytes_included", 257), (epochs, "interval_launches", 0),
+                (epochs, "exploration_device_evaluations", 80), (epochs, "device_payload_bytes", True)):
+            with self.subTest(key=key, bad=bad):
+                previous, mapping[key] = mapping[key], bad
+                with self.assertRaises(ValueError):
+                    BENCH.check_gpu_pair(data, cfg, True)
+                mapping[key] = previous
+        expected = BENCH.check_panel_device(independent, None)
+        self.assertEqual(BENCH.check_panel_device({}, expected), expected)
+        for key, value in (("device_name", "GPU B"), ("driver_version", 13001),
+                           ("compute_capability", [9, 0]), ("ptx_sha256", "b" * 64),
+                           ("batches_executed", 7)):
+            row = dict(status="completed", cuda_execution=dict(device, **{key: value}))
+            self.assertEqual(BENCH.check_panel_device(row, expected), expected)
+            if key == "batches_executed":
+                self.assertEqual(row["status"], "completed")
+            else:
+                self.assertEqual(row["status"], "failed")
+                self.assertIn("changed", row["receipt_error"])
+                self.assertEqual(row["cuda_execution"][key], value)
+
+    def test_cuda_pair_checks_both_caps_before_starting(self):
+        argv = self.BASE + ["--fd-backend", "cuda", "--fd-device-ordinal", "0"]
+        # 15 * 286331153 is exactly u32::MAX. One additional step exceeds it.
+        for local in (128, 286331153):
+            limit = ((2**32 - 1) // local - 4) * 16
+            flags = argv + ["--fd-local-evals", str(local), "--fd-steric-comparison-cap"]
+            cfg = BENCH.parse_args(flags + [str(limit)])
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                BENCH.parse_args(flags + [str(limit + 1)])
+        del cfg.fd_device_ordinal
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(BENCH.subprocess, "run") as run:
+            row = BENCH.run_one("fd-opt00", "fd", {}, {}, {}, [], {}, [], False,
+                                Path(tmp) / "missing", 42, cfg)
+            run.assert_not_called()
+            self.assertEqual(row["status"], "failed")
+            self.assertIn("device ordinal", row["error"])
 
     def test_verify_policy_and_actual_charges_including_unused_work(self):
         cfg = BENCH.parse_args(self.PAIR)
@@ -188,6 +282,132 @@ class PairedSearch(unittest.TestCase):
                 self.assertNotIn("metrics", row)
                 self.assertEqual(row["exit_code"], code)
                 json.dumps(row, allow_nan=False)
+
+
+class CudaBudgetPilot(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        src = Path(BENCH.__file__).parent / "results/steric_cuda_controls_2026-12-16/sweep.py"
+        spec = importlib.util.spec_from_file_location("sweep", src)
+        cls.sweep = importlib.util.module_from_spec(spec)
+        with mock.patch("sys.path", list(sys.path)):
+            spec.loader.exec_module(cls.sweep)
+
+    def test_ten_cells_and_two_seeds_only_on_development_split(self):
+        run = self.sweep
+        cases = run.pilot()
+        self.assertEqual(set(cases), {"10gs", "1c83", "1tlp", "1xjd", "2p98", "3ckz", "3f8y", "5auz"})
+        self.assertTrue(all(spec["split"] == "dev" for spec in cases.values()))
+        self.assertEqual(len(set(run.CELLS)), 10)
+        for index in range(len(cases)):
+            self.assertEqual(run.order(index, 42), run.order(index, 43)[::-1])
+            self.assertCountEqual(run.order(index, 42), run.CELLS)
+        launches = [run.order(i, seed) for i in range(len(cases)) for seed in run.SEEDS]
+        for position in (0, -1):
+            self.assertEqual({sequence[position] for sequence in launches}, set(run.CELLS))
+        for mode, cap in run.CELLS:
+            cfg = run.config("dummy", "out", 1, mode, cap)
+            self.assertEqual(cfg.fd_steps * cfg.fd_chains, cap)
+            self.assertEqual((cfg.modes, cfg.fd_backend, cfg.fd_local_evals), (50, "cuda", 128))
+            self.assertEqual(getattr(cfg, "fd_serial_promotion", False), mode == "serial")
+
+    def test_rejects_nonfinite_geometry_and_checks_the_first_device(self):
+        sw = self.sweep
+        selected = dict(name="selected", ordinal=1, driver_version=13000,
+                        compute_capability=[8, 9], uuid="test-only")
+        execution = dict(device_name="selected", driver_version=13000,
+                         compute_capability=[8, 9], ptx_sha256="a" * 64)
+        with tempfile.TemporaryDirectory() as root:
+            dest = Path(root) / "results"
+            example = Path(root) / "dock"
+            example.mkdir()
+            raw = example / "manifest.json"
+            raw.write_text('{"pose_geometry": {"max": 1e999}}')
+            record = dict(artifact_dir=root, manifest_sha256=sw.ce.digest(raw))
+            case = ({}, {}, [], [], {})
+            with self.assertRaisesRegex(ValueError, "nonfinite"):
+                sw.validate_output(record, case, "unused", 50)
+            incorrect = dict(execution, device_name="substitute")
+            runs = [dict(status="completed", cuda_execution=device)
+                    for device in (incorrect, execution)]
+            with mock.patch.object(sw, "pilot", return_value={"target": {}}), \
+                 mock.patch.object(sw, "load_inputs", return_value=case), \
+                 mock.patch.object(sw, "physical_devices", return_value=[selected]) as inventory, \
+                 mock.patch.object(sw, "CELLS", [("mc", 32768)]), \
+                 mock.patch.object(sw.ce, "run_one", side_effect=runs):
+                sw.collect(sys.executable, root, 1, dest)
+            self.assertEqual(inventory.call_args_list, [mock.call(1, first_ordinal=1, details=True)] * 2)
+            self.assertEqual(json.loads((dest / "plan.json").read_text())["device"], selected)
+            lines = (dest / "attempts.jsonl").read_text().splitlines()
+            self.assertEqual([json.loads(row)["status"] for row in lines], ["failed", "completed"])
+
+    def test_grid_time_and_launch_order_keep_first_process(self):
+        sw = self.sweep
+        example = {"fixture": {}}
+        measurements = dict(grid_upload_ms=0.25, grid_kernel_ms=1, grid_validate_dtoh_ms=0.5)
+        row = dict(status="completed", timing_ms=dict(grid_build_ms=11), cuda_execution=measurements)
+        rows = [dict(row, target=t, seed=s, mode=m, cap=c) for t, s, m, c in sw.launches(example)]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sw, "pilot", return_value=example), \
+             mock.patch.object(sw, "compare", return_value={}) as compare, contextlib.redirect_stdout(io.StringIO()):
+            path = Path(tmp) / "attempts.jsonl"
+            path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            self.assertEqual(sw.summarize(Path(tmp)), 0)
+            first = json.loads((Path(tmp) / "summary.json").read_text())["first_launch"]
+            self.assertEqual(first["grid_unattributed_ms"], 9.25)
+            self.assertEqual(compare.call_args.args[0][sw.CELLS[0]][0], rows[0])
+            path.write_text(json.dumps(rows[1]) + "\n")
+            with self.assertRaisesRegex(ValueError, "launch order"):
+                sw.summarize(Path(tmp))
+        for bad in (math.inf, -1, True, None):
+            measurements["grid_kernel_ms"] = bad
+            with self.assertRaisesRegex(ValueError, "grid times"):
+                sw.grid_times(row)
+
+    def test_failed_or_changed_pairs_do_not_qualify_for_time_matching(self):
+        sw = self.sweep
+
+        def attempt(mode, cap, seed):
+            hit = mode != "mc" and seed == 42
+            pose = dict(rank=1, direct_rmsd_angstrom=1.9 if hit else 2.1)
+            return dict(target="fixture", seed=seed, cap=cap, mode=mode, status="completed",
+                        metrics=dict(poses=[pose], top1_direct=pose["direct_rmsd_angstrom"],
+                                     best_direct=pose["direct_rmsd_angstrom"]),
+                        process_wall_seconds=cap / (32768 if mode == "mc" else 16384),
+                        outputs={"poses": "same"}, effort={"total_evaluations": cap - 1},
+                        timing_ms=dict(search_ms=1, grid_build_ms=3), geometry=dict(poses_valid=1),
+                        cuda_execution=dict(grid_upload_ms=0.25, grid_kernel_ms=1,
+                                            grid_validate_dtoh_ms=0.5),
+                        diversity=dict(representatives=1),
+                        steric_cooperative=dict(joint_evaluations=cap - 1,
+                                                resident_epochs=dict(hard_solve_batches=2)))
+
+        example = {"fixture": {"ligand": {"heavy_atoms": 20, "torsion_stratum": "0-2"}}}
+        with mock.patch.object(sw, "pilot", return_value=example):
+            cells = {(mode, cap): [attempt(mode, cap, s) for s in sw.SEEDS]
+                     for mode, cap in sw.CELLS}
+            report = sw.compare(cells)
+            self.assertEqual(report["cells"]["mc-32768"]["grid_unattributed_ms"], 1.25)
+            nearest = report["nearest_mc_for_batch_32768"]
+            self.assertEqual(nearest["cap"], 65536)
+            self.assertEqual(nearest["paired_top1"]["target_wtl"], [1, 0, 0])
+            self.assertEqual(report["primary"]["delta_pp"], 50)
+            self.assertEqual(report["cells"]["batch-32768"]["missing"], 98)
+            self.assertEqual(sw.summarize_arm(cells["batch", 32768], modes=9)["missing"], 16)
+            for row in cells["batch", 32768] + cells["serial", 32768]:
+                row["process_wall_seconds"] = 2.5
+            self.assertIsNone(sw.compare(cells)["nearest_mc_for_batch_32768"]["paired_top1"])
+            cells["serial", 32768][0]["outputs"]["poses"] = "changed"
+            self.assertIn("comparison_blocked", sw.compare(cells))
+            cells["serial", 32768][0]["outputs"]["poses"] = "same"
+            cells["batch", 32768][0]["status"] = "failed"
+            blocked = sw.compare(cells)
+            self.assertEqual(blocked["primary"]["delta_pp"], 0)
+            stratum = blocked["cells"]["batch-32768"]["strata"]["atoms:20-29"]
+            self.assertEqual(stratum, {"attempts": 2, "top1": 0, "top9": 0})
+            self.assertNotIn("nearest_mc_for_batch_32768", blocked)
+            cells["batch", 32768].pop()
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                sw.compare(cells)
 
 
 class LoadCase(unittest.TestCase):
