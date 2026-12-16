@@ -11,6 +11,7 @@ on:
       - 'benchmarks/manifest_preflight.py'
       - 'benchmarks/pose_diversity.py'
       - 'benchmarks/steric_lineage.py'
+      - 'benchmarks/steric_selection.py'
       - 'benchmarks/pareto_protocol.py'
       - 'benchmarks/run_external_panel.py'
       - 'benchmarks/posebusters_v2/prepare_posebusters_v2.py'
@@ -30,6 +31,7 @@ on:
       - 'benchmarks/manifest_preflight.py'
       - 'benchmarks/pose_diversity.py'
       - 'benchmarks/steric_lineage.py'
+      - 'benchmarks/steric_selection.py'
       - 'benchmarks/pareto_protocol.py'
       - 'benchmarks/run_external_panel.py'
       - 'benchmarks/posebusters_v2/prepare_posebusters_v2.py'
@@ -50,7 +52,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Dependency-free policy and metric tests
         run: |
-          python3 -m py_compile benchmarks/compare_engines.py benchmarks/search_policy_comparison.py benchmarks/steric_lineage.py
+          python3 -m py_compile benchmarks/compare_engines.py benchmarks/search_policy_comparison.py benchmarks/steric_lineage.py benchmarks/steric_selection.py
           python3 -m unittest discover -s benchmarks/tests -v
           python3 benchmarks/search_policy_comparison.py --self-test
       - name: Validate committed search-policy evidence
