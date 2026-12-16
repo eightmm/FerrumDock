@@ -36,7 +36,10 @@ use fd_optim::mc_search::restart::{
     run_checkpoint_mc, run_multi_epoch_mc, CheckpointDiagnostics, CheckpointPolicy,
     MultiEpochConfig, MultiEpochDiagnostics,
 };
-use fd_optim::mc_search::steric_bank::{run_steric_bank_factorial_with_observer, StericBankCell};
+use fd_optim::mc_search::steric_bank::{
+    run_steric_bank_factorial_with_observer, run_steric_cooperative_with_lineage, StericBankCell,
+    STERIC_COOPERATIVE_V1,
+};
 use fd_optim::mc_search::{
     derive_stream_rng, optimize_pose_local_counted, CandidatePose, CountedLocalOptResult,
     LocalOptConfig, LocalOptOutcome, LocalOptWork, OptimizerVariant, PoseEnergy, PoseEvaluation,
@@ -108,6 +111,7 @@ enum Arm {
     FactorialH1,
     FactorialS0,
     FactorialS1,
+    StericCooperative,
     McMultiEpochE3Csa,
     McMultiEpochE4Csa,
 }
@@ -139,6 +143,7 @@ impl Arm {
             "factorial_h1" => Ok(Self::FactorialH1),
             "factorial_s0" => Ok(Self::FactorialS0),
             "factorial_s1" => Ok(Self::FactorialS1),
+            STERIC_COOPERATIVE_V1 => Ok(Self::StericCooperative),
             "mc_multi_epoch_e3_csa" => Ok(Self::McMultiEpochE3Csa),
             "mc_multi_epoch_e4_csa" => Ok(Self::McMultiEpochE4Csa),
             _ => Err(format!("unknown search arm {value:?}").into()),
@@ -165,6 +170,7 @@ impl Arm {
             Self::FactorialH1 => StericBankCell::HardBank.name(),
             Self::FactorialS0 => StericBankCell::StericFresh.name(),
             Self::FactorialS1 => StericBankCell::StericBank.name(),
+            Self::StericCooperative => STERIC_COOPERATIVE_V1,
             Self::McMultiEpochE3Csa => "mc-multi-epoch-e3-csa",
             Self::McMultiEpochE4Csa => "mc-multi-epoch-e4-csa",
         }
@@ -181,8 +187,16 @@ impl Arm {
     fn is_steric(self) -> bool {
         matches!(
             self,
-            Self::RebhR2NoSwap | Self::RebhR2Swap | Self::FactorialS0 | Self::FactorialS1
+            Self::RebhR2NoSwap
+                | Self::RebhR2Swap
+                | Self::FactorialS0
+                | Self::FactorialS1
+                | Self::StericCooperative
         )
+    }
+
+    fn is_bank_arm(self) -> bool {
+        self == Self::StericCooperative || self.factorial_cell().is_some()
     }
 
     fn factorial_cell(self) -> Option<StericBankCell> {
@@ -257,6 +271,7 @@ impl Options {
                      --arms mc_checkpoint_continue,mc_checkpoint_fresh,mc_checkpoint_energy,mc_checkpoint_csa\n\
                      Standalone steric bank factorial comparison, fixed evaluation budgets only:\n\
                      --arms factorial_h0,factorial_h1,factorial_s0,factorial_s1\n\
+                     Append ,steric-cooperative-v1 to compare checkpoint promotion against S1.\n\
                      Native CUDA CSA, fixed evaluation budgets only:\n\
                      --arms native_csa --cuda-device-ordinal 0\n\
                      Matched LGA (CPU, host CUDA, native CUDA):\n\
@@ -315,8 +330,11 @@ impl Options {
         if o.has_factorial_arms() && !o.time_budgets_ms.is_empty() {
             return Err("steric bank factorial arms require fixed evaluation budgets".into());
         }
-        if o.has_factorial_arms() && o.arms.iter().any(|arm| arm.factorial_cell().is_none()) {
+        if o.has_factorial_arms() && o.arms.iter().any(|arm| !arm.is_bank_arm()) {
             return Err("steric bank factorial arms require a standalone factorial panel".into());
+        }
+        if o.arms.contains(&Arm::StericCooperative) && !o.arms.contains(&Arm::FactorialS1) {
+            return Err("steric-cooperative-v1 requires the factorial_s1 control".into());
         }
         if explicit_eval_budgets && !o.time_budgets_ms.is_empty() {
             return Err("--budgets and --time-budgets-ms are mutually exclusive".into());
@@ -450,7 +468,7 @@ impl Options {
     }
 
     fn has_factorial_arms(&self) -> bool {
-        self.arms.iter().any(|arm| arm.factorial_cell().is_some())
+        self.arms.iter().any(|arm| arm.is_bank_arm())
     }
 
     fn has_multi_epoch_arms(&self) -> bool {
@@ -858,8 +876,8 @@ struct MeasuredEvaluator<'a> {
     factorial_capture: bool,
     checkpoint_geometry: RefCell<Option<BatchGeometry>>,
     local_batches: Cell<usize>,
-    promotion_started: Cell<Option<Instant>>,
-    promotion_start_calls: Cell<usize>,
+    promotion_started: Cell<Option<(Instant, f64)>>,
+    promotion_calls: Cell<usize>,
     promotion_ms: Cell<f64>,
     scratch: RefCell<BenchmarkScratch>,
     calls: Cell<usize>,
@@ -939,7 +957,7 @@ impl<'a> MeasuredEvaluator<'a> {
             checkpoint_geometry: RefCell::new(None),
             local_batches: Cell::new(0),
             promotion_started: Cell::new(None),
-            promotion_start_calls: Cell::new(0),
+            promotion_calls: Cell::new(0),
             promotion_ms: Cell::new(0.0),
             scratch: RefCell::new(BenchmarkScratch {
                 grid: GridEvalScratch::new(),
@@ -1212,9 +1230,13 @@ impl MeasuredEvaluator<'_> {
             promotion,
         };
         let mut results = Vec::with_capacity(starts.len());
-        if promotion && self.promotion_started.get().is_none() {
-            self.promotion_started.set(Some(Instant::now()));
-            self.promotion_start_calls.set(self.calls.get());
+        // Each contiguous block has its own clock. The second exploration
+        // epoch between promotions must stay in the search accounting.
+        if !promotion {
+            self.promotion_started.set(None);
+        } else if self.promotion_started.get().is_none() {
+            self.promotion_started
+                .set(Some((Instant::now(), self.promotion_ms.get())));
         }
         for (pose, &budget) in starts.iter().zip(budgets) {
             let local_id = self.local_calls.get();
@@ -1231,6 +1253,10 @@ impl MeasuredEvaluator<'_> {
             } else {
                 optimize_pose_local_counted(&condition, pose, config, budget)
             };
+            if promotion {
+                self.promotion_calls
+                    .set(self.promotion_calls.get() + (self.calls.get() - before));
+            }
             let result = &counted.result;
             self.local_ms.set(self.local_ms.get() + elapsed_ms(start));
             let interrupted = self.prevented_deadline_calls.get() > deadline_before;
@@ -1322,8 +1348,8 @@ impl MeasuredEvaluator<'_> {
             }
             results.push(counted);
         }
-        if let Some(start) = self.promotion_started.get().filter(|_| promotion) {
-            self.promotion_ms.set(elapsed_ms(start));
+        if let Some((start, previous_ms)) = self.promotion_started.get() {
+            self.promotion_ms.set(previous_ms + elapsed_ms(start));
         }
         Ok(results)
     }
@@ -1588,6 +1614,7 @@ fn legacy_strategy(arm: Arm, budget: usize) -> Option<StrategyConfig> {
         | Arm::FactorialH1
         | Arm::FactorialS0
         | Arm::FactorialS1
+        | Arm::StericCooperative
         | Arm::McMultiEpochE3Csa
         | Arm::McMultiEpochE4Csa => None,
     }
@@ -2216,7 +2243,7 @@ fn run_one(
         f,
         spec.cohort,
         spec.seed,
-        if spec.arm.is_steric() || spec.arm.factorial_cell().is_some() {
+        if spec.arm.is_steric() || spec.arm.is_bank_arm() {
             spec.budget
         } else {
             spec.budget - reserve
@@ -2233,7 +2260,7 @@ fn run_one(
     );
     let cancel = AtomicBool::new(false);
     let mut eval = MeasuredEvaluator::new(f, spec.budget, &cancel)?;
-    eval.factorial_capture = spec.arm.factorial_cell().is_some();
+    eval.factorial_capture = spec.arm.is_bank_arm();
     eval.refined_protocol = (options.has_replica_arms() && options.has_steric_arms())
         || options.has_factorial_arms()
         || options.has_checkpoint_arms();
@@ -2259,8 +2286,8 @@ fn run_one(
     let mut factorial_failure = None;
     let (mut result, mut replica) = if let Some(policy) = &policy {
         (run_strategy(&eval, &cfg, policy, Some(&cancel)), None)
-    } else if let Some(cell) = spec.arm.factorial_cell() {
-        csa_traj_label = Some(cell.name());
+    } else if spec.arm.is_bank_arm() {
+        csa_traj_label = Some(name);
         let conditions = REPLICA_LAMBDAS_V2.map(|lambda| ConditionEvaluator {
             measured: &eval,
             lambda,
@@ -2272,25 +2299,39 @@ fn run_one(
             lambda: 1.0,
             promotion: true,
         };
-        match run_steric_bank_factorial_with_observer(
-            handles,
-            &promotion,
-            &cfg,
-            cell,
-            &|c| fixture_geometry_valid(f, &c.pose, &c.atom_coords),
-            &|candidate| {
-                if let Some(progress) = &eval.reference_progress {
-                    progress.borrow_mut().observe(
-                        candidate.energy.search_objective,
-                        eval.local_calls.get() - 1,
-                        eval.calls.get(),
-                        start,
-                    );
-                }
-                eval.pool.borrow_mut().push(candidate.clone());
-            },
-            Some(&cancel),
-        ) {
+        let valid = |c: &CandidatePose| fixture_geometry_valid(f, &c.pose, &c.atom_coords);
+        let capture = |candidate: &CandidatePose| {
+            if let Some(progress) = &eval.reference_progress {
+                progress.borrow_mut().observe(
+                    candidate.energy.search_objective,
+                    eval.local_calls.get() - 1,
+                    eval.calls.get(),
+                    start,
+                );
+            }
+            eval.pool.borrow_mut().push(candidate.clone());
+        };
+        let run = if let Some(cell) = spec.arm.factorial_cell() {
+            run_steric_bank_factorial_with_observer(
+                handles,
+                &promotion,
+                &cfg,
+                cell,
+                &valid,
+                &capture,
+                Some(&cancel),
+            )
+        } else {
+            run_steric_cooperative_with_lineage(
+                handles,
+                &promotion,
+                &cfg,
+                &valid,
+                &|candidate, _| capture(candidate),
+                Some(&cancel),
+            )
+        };
+        match run {
             Ok((counted, diag)) => {
                 factorial_diag = Some(diag);
                 (Ok(counted.result), None)
@@ -2474,10 +2515,10 @@ fn run_one(
         .as_ref()
         .and_then(|r| r.diagnostics.steric.as_ref())
         .map_or(0, |r| r.promotion_work.joint_evaluations);
-    if spec.arm.factorial_cell().is_some() && eval.promotion_started.get().is_some() {
-        promotion_used = eval.calls.get() - eval.promotion_start_calls.get();
+    if spec.arm.is_bank_arm() {
+        promotion_used = eval.promotion_calls.get();
     }
-    if spec.arm.factorial_cell().is_none() && !spec.arm.is_steric() && reserve > 0 {
+    if !spec.arm.is_bank_arm() && !spec.arm.is_steric() && reserve > 0 {
         if let Ok(r) = &mut result {
             promotion_used = refine_hard_controls(&eval, &cfg, reserve)?;
             r.accounting.total_joint_evaluations += promotion_used;
@@ -2558,10 +2599,8 @@ fn run_one(
             .unwrap_or_else(|| "null".into()),
     );
     j.number("measured_joint_evaluations", eval.calls.get());
-    if spec.arm.factorial_cell().is_some()
-        || (options.has_replica_arms() && options.has_steric_arms())
-    {
-        let reference_reserve = if spec.arm.factorial_cell().is_some() {
+    if spec.arm.is_bank_arm() || (options.has_replica_arms() && options.has_steric_arms()) {
+        let reference_reserve = if spec.arm.is_bank_arm() {
             reference_reserve_v2(spec.budget)
         } else {
             reserve
@@ -2716,7 +2755,29 @@ fn run_one(
     }
     if let Some(diag) = factorial_diag {
         let mut fb = Json::new();
-        fb.string("cell", diag.cell.name());
+        fb.string(
+            "cell",
+            if diag.cooperative {
+                STERIC_COOPERATIVE_V1
+            } else {
+                diag.cell.name()
+            },
+        );
+        if diag.cooperative {
+            fb.number(
+                "checkpoint_promotion_joint_evaluations",
+                diag.checkpoint_promotion_work.joint_evaluations,
+            );
+            fb.number(
+                "checkpoint_promotions_attempted",
+                diag.detail.checkpoint_promotions_attempted,
+            );
+            fb.number(
+                "checkpoint_promotions_qualified",
+                diag.checkpoint_soft_promotions_qualified,
+            );
+            fb.number("hard_archive_entries", diag.detail.hard_archive_entries);
+        }
         fb.number("checkpoint_evals", diag.checkpoint_evals);
         fb.number("bank_size_at_checkpoint", diag.bank_size_at_checkpoint);
         fb.number("bank_restarts_applied", diag.bank_restarts_applied);
@@ -2768,7 +2829,7 @@ fn run_one(
                 "status",
                 if replica_mismatch
                     || checkpoint_mismatch
-                    || (spec.arm.factorial_cell().is_some() && !controller_matches)
+                    || (spec.arm.is_bank_arm() && !controller_matches)
                 {
                     "search_error"
                 } else if eval.initial_deadline_interrupted.get() {
@@ -2850,7 +2911,7 @@ fn run_one(
             j.string("selection", selection);
             j.string(
                 "identity_scope",
-                if selection == "common" && spec.arm.factorial_cell().is_none() {
+                if selection == "common" && !spec.arm.is_bank_arm() {
                     "observer_capture_ordinal_not_native_lineage"
                 } else {
                     "native_strategy_candidate_lineage"
@@ -2992,8 +3053,12 @@ fn run(options: Options) -> AnyResult<()> {
         header.string("initial_slot_accounting_scope", "raw CPU cohort and packed FP32 start fingerprints name the submitted inputs; initial_attempts counts admitted rows and initial_slots_initialized is seed-bank occupancy");
         header.string("timing_design", "CUDA session and shared fixture grid build precede search; each repeat packs starts and allocates a fresh workspace; search includes upload, all resident rounds and final device readback; final host reconstruction, clustering, metrics and JSONL output are outside search");
     } else {
-        header.string("common_output_policy", if options.has_factorial_arms() { "factorial cells capture eligible position-zero hard minima and qualified terminal hard promotions before native clustering; common output uses objective-sorted retained-graph 2A clustering, K=9, no energy window" } else if options.has_checkpoint_arms() { "geometry-checked hard local outcomes, including Metropolis-rejected proposals; objective-sorted retained-graph 2A clustering, K=9, no energy window; separate from restart banks" } else if options.has_steric_arms() { "geometry-checked hard local outcomes and qualified hard promotions; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window; never feeds back" } else { "all eligible finite feasible local minima, including native-rejected proposals; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window, no pool truncation; never feeds back" });
-        header.string("native_policy_scope", if options.has_checkpoint_arms() { "16 hard-objective MC chains with native output retention; fixed restart slots and per-slot evaluation quotas" } else { "complete untuned policies; MC chain quotas, LGA population with local rate 1, CSA bank and default cutoff schedule differ; native retention remains different" });
+        header.string("common_output_policy", if options.arms.contains(&Arm::StericCooperative) {
+            "eligible position-zero hard minima and qualified terminal promotions, plus checkpoint promotions for steric-cooperative-v1 only. Common output uses objective-sorted retained-graph 2A clustering, K=9, no energy window"
+        } else if options.has_factorial_arms() { "factorial cells capture eligible position-zero hard minima and qualified terminal hard promotions before native clustering; common output uses objective-sorted retained-graph 2A clustering, K=9, no energy window" } else if options.has_checkpoint_arms() { "geometry-checked hard local outcomes, including Metropolis-rejected proposals; objective-sorted retained-graph 2A clustering, K=9, no energy window; separate from restart banks" } else if options.has_steric_arms() { "geometry-checked hard local outcomes and qualified hard promotions; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window; never feeds back" } else { "all eligible finite feasible local minima, including native-rejected proposals; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window, no pool truncation; never feeds back" });
+        header.string("native_policy_scope", if options.arms.contains(&Arm::StericCooperative) {
+            "16 CPU slots with a shared hard promotion reserve. Only steric-cooperative-v1 can use part of that reserve before restart. Its timer includes the passive lineage observer"
+        } else if options.has_checkpoint_arms() { "16 hard-objective MC chains with native output retention; fixed restart slots and per-slot evaluation quotas" } else { "complete untuned policies; MC chain quotas, LGA population with local rate 1, CSA bank and default cutoff schedule differ; native retention remains different" });
         header.string("counter_scope", "independent attempted backend energy+gradient calls including failures; hard cap prevents excess calls; no unmeasured evaluator work");
         header.string("initial_slot_accounting_scope", "controller-native initialized/failed slot counts; CSA duplicate minima can reduce accepted bank slots without local-solve errors; observed raw starts and local_errors are recorded independently");
         header.string("timing_design", "rotate arm order across seed/budget/repeat; reused prepared grid; repeats are timing replicates, not independent quality seeds; timed repetitions can stop at different search states; no timed warmup omitted");
@@ -3318,6 +3383,7 @@ mod tests {
             "mc,factorial_h1",
             "factorial_s0",
             "rebh_swap,factorial_s1",
+            STERIC_COOPERATIVE_V1,
         ] {
             let error = Options::parse_args(
                 ["--arms", arms, "--time-budgets-ms", "500"]
@@ -3342,6 +3408,7 @@ mod tests {
             "factorial_s1,mc_multi_epoch_e3_csa",
             "mc_checkpoint_fresh,factorial_s1",
             "factorial_h1,csa_short_mc4",
+            "steric-cooperative-v1,mc",
         ] {
             let error = Options::parse_args(["--arms", arms].into_iter().map(String::from))
                 .err()
@@ -3351,6 +3418,12 @@ mod tests {
                 "steric bank factorial arms require a standalone factorial panel"
             );
         }
+        let missing = Options::parse_args(
+            ["--arms", STERIC_COOPERATIVE_V1]
+                .into_iter()
+                .map(String::from),
+        );
+        assert!(missing.err().unwrap().to_string().contains("factorial_s1"));
         assert!(Options::parse_args(
             ["--arms", "factorial_h0,factorial_s1"]
                 .into_iter()
@@ -3576,6 +3649,7 @@ mod tests {
             "factorial_h1",
             "factorial_s0",
             "factorial_s1",
+            "steric-cooperative-v1,factorial_s1",
         ] {
             let options = Options::parse_args(
                 [
@@ -3651,6 +3725,19 @@ mod tests {
             assert_eq!(search_work + promotion_work, work);
             assert_eq!(evaluations(bank, "promotion_budget"), reserve);
             assert_eq!(evaluations(bank, "search_joint_evaluations"), search_work);
+            if arm == Arm::StericCooperative {
+                let checkpoint = evaluations(bank, "checkpoint_promotion_joint_evaluations");
+                assert!(checkpoint > 0 && checkpoint <= reserve / 2);
+                assert!(promotion_work > checkpoint);
+                assert_eq!(
+                    evaluations(bank, "hard_archive_entries"),
+                    evaluations(run, "common_pool_count")
+                );
+                assert!(bank.contains(r#""cell":"steric-cooperative-v1""#));
+                assert!(run.contains(r#""resolved_native_policy":"steric-cooperative-v1""#));
+            } else {
+                assert!(!bank.contains("checkpoint_promotion_joint_evaluations"));
+            }
             assert_eq!(
                 evaluations(bank, "promotion_joint_evaluations"),
                 promotion_work
@@ -3812,6 +3899,40 @@ mod tests {
             result.stop_reason,
             fd_optim::mc_search::SearchStopReason::Cancelled
         );
+    }
+
+    #[test]
+    fn interrupted_terminal_promotion_excludes_the_second_exploration_epoch() {
+        let f = tiny_fixture();
+        let mut cohort = f.cohort(42).unwrap();
+        cohort[0].translation = f.system.kinematics.pivot_ref();
+        let cfg = config(&f, &cohort, 42, 128, 8);
+        let cancel = AtomicBool::new(false);
+        let eval = MeasuredEvaluator::new(&f, 4, &cancel).unwrap();
+        let batch = |promotion, limit| {
+            eval.measured_local_batch(&cohort[..1], &cfg.local_opt, &[limit], 1.0, promotion)
+                .unwrap()
+        };
+
+        batch(true, 1);
+        let first_ms = eval.promotion_ms.get();
+        assert_eq!(eval.promotion_calls.get(), 1);
+        batch(false, 1);
+        assert_eq!(eval.calls.get(), 2);
+        assert_eq!(eval.promotion_calls.get(), 1);
+        assert_eq!(eval.promotion_ms.get(), first_ms);
+        assert!(eval.promotion_started.get().is_none());
+
+        let before_terminal = Instant::now();
+        assert!(batch(true, 8)[0].result.is_err());
+        let (start, carried_ms) = eval.promotion_started.get().unwrap();
+        assert!(start >= before_terminal);
+        assert_eq!(carried_ms, first_ms);
+        assert!((first_ms..=first_ms + elapsed_ms(start)).contains(&eval.promotion_ms.get()));
+        assert!(eval.prevented_calls.get() > 0);
+        assert_eq!(eval.failed_local_calls.get(), 2);
+        assert_eq!(eval.promotion_calls.get(), 3);
+        assert_eq!(eval.calls.get(), 4);
     }
 
     #[test]
