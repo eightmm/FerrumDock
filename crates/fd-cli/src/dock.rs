@@ -2029,6 +2029,7 @@ impl PreconditionKind {
 #[derive(Clone, Default)]
 pub(crate) struct SearchOptIns {
     pub(crate) audit_resident_candidates: bool,
+    pub(crate) audit_resident_work: bool,
     pub(crate) audit_every_step: bool,
     pub(crate) audit_steric_lineage: bool,
     pub(crate) audit_steric_hard_poses: bool,
@@ -6067,6 +6068,20 @@ impl PreparedDock {
                                 let Some(chunk_steps) = schedule.archive_steps_at(round) else {
                                     return Ok(());
                                 };
+                                if let [task] = slot.sc.tasks {
+                                    if task.prepared.cfg.opt_ins.audit_resident_work {
+                                        candidate_audit::write_work(
+                                            std::io::stderr().lock(),
+                                            task.config.seed,
+                                            round,
+                                            chunk_steps,
+                                            &result.chains,
+                                        )
+                                        .map_err(|e| {
+                                            format!("resident MC work trace failed: {e}")
+                                        })?;
+                                    }
+                                }
                                 extract_resident_chunk_candidates(
                                     slot.sc.tasks,
                                     slot.sc.num_chains,
@@ -7391,7 +7406,9 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         if let Some(flag) = args.iter().find(|arg| {
             matches!(
                 arg.as_str(),
-                steric_cooperative::LINEAGE_FLAG | steric_cooperative::HARD_POSES_FLAG
+                steric_cooperative::LINEAGE_FLAG
+                    | steric_cooperative::HARD_POSES_FLAG
+                    | candidate_audit::WORK_FLAG
             )
         }) {
             return Err(usage_err(format!(
@@ -8267,6 +8284,7 @@ fn parse_search_opt_ins(
     };
     Ok(SearchOptIns {
         audit_resident_candidates: false,
+        audit_resident_work: false,
         audit_every_step: false,
         audit_steric_lineage: false,
         audit_steric_hard_poses: false,
@@ -8332,6 +8350,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     ];
     let switches = [
         candidate_audit::FLAG,
+        candidate_audit::WORK_FLAG,
         candidate_audit::EVERY_STEP_FLAG,
         candidate_audit::FINAL_BANK_FLAG,
         steric_cooperative::LINEAGE_FLAG,
@@ -8816,6 +8835,15 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         },
     )?;
     let counted_resident = resident_mc && opt_ins.search_evaluation_budget.is_some();
+    opt_ins.audit_resident_work = flag_set.contains(candidate_audit::WORK_FLAG);
+    if opt_ins.audit_resident_work
+        && !(counted_resident && backend == BackendKind::Cuda && flag_set.contains("--resident-mc"))
+    {
+        return Err(usage_err(format!(
+            "{} requires one counted CUDA --resident-mc run with {SEARCH_EVALUATION_BUDGET_FLAG}",
+            candidate_audit::WORK_FLAG
+        )));
+    }
     if counted_resident
         && (scoring != ScoringKind::Vina
             || optimizer != OptimizerVariant::Opt00Bfgs
@@ -10347,7 +10375,11 @@ mod tests {
             &["--receptor-ensemble", "x"],
             &["--scoring", "ad4"],
         ] {
-            for flag in [steric_cooperative::LINEAGE_FLAG, poses] {
+            for flag in [
+                steric_cooperative::LINEAGE_FLAG,
+                poses,
+                candidate_audit::WORK_FLAG,
+            ] {
                 let args = base_args(&[&[flag], extra].concat());
                 let (code, message) = run(&args).unwrap_err();
                 assert_eq!(code, 2);
@@ -10367,6 +10399,32 @@ mod tests {
         ];
         let bounded = parse_dock_args(&base_args(&cap)).unwrap();
         assert_eq!(bounded.opt_ins.search_evaluation_budget, Some(4097));
+        let trace = candidate_audit::WORK_FLAG;
+        let observed = parse_dock_args(&base_args(&[&cap[..], &[trace]].concat())).unwrap();
+        assert!(!bounded.opt_ins.audit_resident_work && observed.opt_ins.audit_resident_work);
+        assert!(!observed.opt_ins.audit_every_step && !observed.opt_ins.audit_resident_candidates);
+        for invalid in [
+            &[trace][..],
+            &["--backend", "cuda", "--resident-mc", trace],
+            &[
+                "--backend",
+                "cpu",
+                SEARCH_EVALUATION_BUDGET_FLAG,
+                "4097",
+                trace,
+            ],
+            &[
+                "--backend",
+                "cuda",
+                "--policy-preset",
+                STERIC_COOPERATIVE_V1,
+                SEARCH_EVALUATION_BUDGET_FLAG,
+                "4097",
+                trace,
+            ],
+        ] {
+            assert!(parse_dock_args(&base_args(invalid)).is_err());
+        }
         assert!(bounded.resident_mc && !bounded.auto_optimizer);
         assert_eq!(bounded.optimizer, OptimizerVariant::Opt00Bfgs);
         let (code, message) = bounded

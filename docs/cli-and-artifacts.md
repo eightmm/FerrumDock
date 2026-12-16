@@ -186,6 +186,22 @@ candidate generation, parent selection and the search ledger.
 
 #### Private resident MC audit
 
+Use `--audit-resident-mc-work` for replay diagnosis of a single counted
+CUDA `dock --resident-mc` run with `--search-evaluation-budget`. This
+private switch emits one `FD_RESIDENT_MC_WORK` line per chain after each
+normal completed chunk. The tab-separated JSON payload records the seed,
+zero-based round and chain, scheduled steps, cumulative device counters,
+remaining quota, RNG state and the SHA-256 of current and best pose and
+energy fields in FP32. Compare matching inputs, run settings, binaries,
+PTX and devices. Discard partial logs after a failed run. The first
+different snapshot bounds the divergence to an interval. It cannot
+identify an individual solve inside a multi-step chunk.
+
+The trace reads existing host snapshots without changing the launch or
+archive schedule. It adds synchronous stderr output, so keep traced
+attempts out of performance measurements. The candidate and per-step
+diagnostics below remain incompatible with a counted search.
+
 The diagnostic-only `dock` flag `--audit-resident-mc-candidates` is hidden from
 `--help` and outside the supported CLI. It may be removed without notice.
 The guard admits a single seed with `--backend cuda --resident-mc --search-strategy mc
