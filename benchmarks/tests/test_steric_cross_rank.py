@@ -1,19 +1,34 @@
 """Cross-profile rankings must use exactly the original per-seed hard pool."""
 from pathlib import Path
 import runpy
-import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
 path = Path(__file__).resolve().parents[1] / "results/steric_cross_rank_cpu_2026-12-16/cross_rank.py"
-original_path = sys.path[:]
-try:
-    cross = runpy.run_path(str(path))
-finally:
-    sys.path[:] = original_path
+cross = runpy.run_path(str(path))
 
 
 class CrossRank(unittest.TestCase):
+    def test_receipt_requires_complete_rows_and_matching_hit_sets(self):
+        checked = cross["checked_rows"]
+        cohort = cross["archive"].cases()
+        receipt = path.with_name("ranks.tsv")
+        self.assertEqual(len(checked(receipt, cohort)), 820)
+        header, row, rest = receipt.read_text().split("\n", 2)
+        cols = row.split("\t")
+        cols[4] = "0" if int(cols[4]) else "1"
+        with TemporaryDirectory() as tmp:
+            altered = Path(tmp) / "ranks.tsv"
+            for bad in (row.rsplit("\t", 1)[0], row + "\t0", "\t".join(cols)):
+                altered.write_text(f"{header}\n{bad}\n{rest}")
+                with self.subTest(row=bad), self.assertRaises(ValueError):
+                    checked(altered, cohort)
+            altered.write_text(f"{header}\n{rest}")
+            cohort.pop(next(iter(cohort)))
+            with self.assertRaisesRegex(ValueError, "missing or reordered"):
+                checked(altered, cohort)
+
     def test_returned_identity_and_finite_energy(self):
         row = "44\t58\t-3\t2\t10\t-2\t4\t12"
         keys = [("44", 58)]

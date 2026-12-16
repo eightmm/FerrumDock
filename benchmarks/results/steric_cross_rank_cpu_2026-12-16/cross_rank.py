@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import math
+import runpy
 from pathlib import Path
 from statistics import median
 import subprocess
@@ -11,8 +12,12 @@ import sys
 from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "steric_colony_cpu_2026-12-16"))
-import analyze as archive
+# The archive loader adds its own helper directories to sys.path.
+_original_path = sys.path[:]
+try:
+    archive = SimpleNamespace(**runpy.run_path(str(HERE.parent / "steric_colony_cpu_2026-12-16/analyze.py")))
+finally:
+    sys.path[:] = _original_path
 
 source = archive.source
 require = source.require
@@ -47,7 +52,7 @@ def orders(poses, values):
 
 def freeze(binary, runs, targets, pins):
     cfg = SimpleNamespace(fd_backend="cpu", fd_chains=16, fd_steps=2048, fd_local_evals=128,
-                          modes=50, fd_steric_comparison_cap=32768)
+                          modes=max(DEPTHS), fd_steric_comparison_cap=32768)
     frozen = {}
     receipt = hashlib.sha256()
     binary_sha = digest(binary)
@@ -68,7 +73,8 @@ def freeze(binary, runs, targets, pins):
                     and json.loads(manifest)["build"]["executable_sha256"] == SEARCH_SHA,
                     "different search executable")
             require((source.bank_digest(bank), len(bank.published)) == pins[target, seed], "changed bank")
-            poses = archive.colony.freeze(bank, 50)
+            poses = archive.colony.freeze(bank, cfg.modes)
+            require(len(poses) == len(bank.published), "truncated published pool")
             pool[seed] = bank.serials, poses
             for pose in poses:
                 keys.append((seed, pose.cid))
@@ -93,8 +99,8 @@ def freeze(binary, runs, targets, pins):
 def collect(args, cohort):
     pins = {key: (r["bank_sha256"], int(r["published"])) for key, r in cohort.items()}
     frozen = freeze(args.binary, args.runs, args.targets, pins)
-    # Only now load the crystal labels. The scorer receives prepared input
-    # paths, atom coordinates and IDs, never an RMSD or a crystal file.
+    # The scorer opens prepared inputs in the target directory. Only this
+    # label pass reads the reference coordinates, after all orders are sealed.
     table = []
     for t, files in source.panel().items():
         case = source.bench.load_case(args.targets / t)
@@ -114,20 +120,31 @@ def collect(args, cohort):
         writer.writerows(table)
 
 
-def summarize(path, cohort):
+def checked_rows(path, cohort):
     with path.open(newline="") as f:
         reader = csv.DictReader(f, delimiter="\t")
         require(reader.fieldnames == list(FIELDS), "wrong columns")
         table = list(reader)
-    require([(r["target"], r["seed"]) for r in table] == list(cohort), "missing or reordered run")
+    expected = [(t, str(s)) for t in source.panel() for s in source.SEEDS]
+    require([(r["target"], r["seed"]) for r in table] == list(cohort) == expected, "missing or reordered run")
     for row, run in zip(table, cohort.values(), strict=True):
-        require(None not in row and min(int(row[k]) for k in FIELDS[2:4]) > 0, "invalid run")
+        require(None not in row and None not in row.values()
+                and min(int(row[k]) for k in FIELDS[2:4]) > 0, "invalid run")
+        require(0 < int(run["published"]) <= max(DEPTHS), "invalid pool size")
         for k in DEPTHS:
             for arm in ARMS:
                 rank = int(row[f"{arm}_{k}"])
                 require(0 <= rank <= min(k, int(run["published"]))
                         and bool(rank) == (0 < int(run["first_hit"]) <= k), "changed hit set")
-    print("poses", sum(int(r["published"]) for r in cohort.values()),
+    return table
+
+
+def summarize(path, cohort):
+    table = checked_rows(path, cohort)
+    sizes = [int(r["published"]) for r in cohort.values()]
+    for k in DEPTHS:
+        print("depth", k, "complete pools", sum(n >= k for n in sizes), "poses", sum(min(k, n) for n in sizes))
+    print("poses", sum(sizes),
           "median ms per whole bank", [median(int(r[k]) for r in table) / 1e6 for k in FIELDS[2:4]])
     for k in DEPTHS:
         for arm in ARMS:
@@ -135,7 +152,7 @@ def summarize(path, cohort):
                            for n in (1, 3, 9, 20, 50) if n <= k])
     for before, after in (("vina_inter", "vinardo_inter"), ("published", "vina_inter"),
                           ("published", "vinardo_inter")):
-        counts = {t: 0 for t in source.panel()}
+        counts = dict.fromkeys((r["target"] for r in table), 0)
         changes = []
         for row, run in zip(table, cohort.values(), strict=True):
             old = run["first_hit"] if before == "published" else row[f"{before}_20"]
@@ -145,7 +162,7 @@ def summarize(path, cohort):
         ci = source.bootstrap_target_cluster_ci([(x, len(source.SEEDS)) for x in counts.values()],
                                                 n_draws=10000, seed=20261216)
         print(before, "to", after, "gains/losses", changes.count(1), changes.count(-1),
-              "delta pp", round(100 * sum(changes) / len(changes), 2), ci,
+              "delta pp", round(100 * sum(changes) / len(changes), 2), "95% CI pp", ci,
               "targets W/T/L", [sum((v > 0) - (v < 0) == i for v in counts.values()) for i in (1, 0, -1)])
 
 
