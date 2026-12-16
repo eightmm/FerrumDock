@@ -1950,10 +1950,25 @@ fn steric_cooperative_v1_counts_both_promotions_and_replays_outputs() {
     let (replay, _) = run(&repeat_dir, &[]);
     let trace_dir = owner.0.join("trace");
     let (traced, lineage_stderr) = run(&trace_dir, &["--audit-steric-lineage"]);
+    let pose_dir = owner.0.join("pose_trace");
+    let (with_poses, pose_stderr) = run(
+        &pose_dir,
+        &["--audit-steric-lineage", "--audit-steric-hard-poses"],
+    );
+    const POSE: &str = "FD_STERIC_HARD_POSE\t";
+    assert!(!plain_stderr.contains(POSE) && !lineage_stderr.contains(POSE));
+    let origins = |s: &str| {
+        s.lines()
+            .filter(|l| l.starts_with("FD_STERIC_LINEAGE\t"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(origins(&lineage_stderr), origins(&pose_stderr));
     for file in ["poses.pdbqt", "poses.sdf", "scores.tsv"] {
         let expected = fs::read(first.join(file)).unwrap();
         assert_eq!(expected, fs::read(repeat_dir.join(file)).unwrap());
         assert_eq!(expected, fs::read(trace_dir.join(file)).unwrap());
+        assert_eq!(expected, fs::read(pose_dir.join(file)).unwrap());
     }
     fn without_timing(text: &str) -> (&str, &str) {
         let (prefix, timed) = text.split_once("\"timing_ms\":").unwrap();
@@ -1962,6 +1977,7 @@ fn steric_cooperative_v1_counts_both_promotions_and_replays_outputs() {
     }
     assert_eq!(without_timing(&manifest), without_timing(&replay));
     assert_eq!(without_timing(&manifest), without_timing(&traced));
+    assert_eq!(without_timing(&manifest), without_timing(&with_poses));
     let n = |key| manifest_effort(&manifest, key);
     let mut ids = BTreeMap::new();
     let mut promotions = [0_usize; 2];
@@ -2006,10 +2022,52 @@ fn steric_cooperative_v1_counts_both_promotions_and_replays_outputs() {
         ]
     );
     assert_eq!(ids.len(), n("hard_archive_entries"));
+    let mut positions = BTreeMap::new();
+    for json in pose_stderr.lines().filter_map(|l| l.strip_prefix(POSE)) {
+        let mut f = into_object(Parser::new(json).parse_document().unwrap(), "pose").unwrap();
+        let mut number = |key| u64::from(json_min::take_serial(&mut f, key).unwrap());
+        assert_eq!((number("version"), number("seed")), (1, 42));
+        let id = number("candidate_id");
+        let Value::Array(serials) = take(&mut f, "heavy_serials").unwrap() else {
+            panic!()
+        };
+        let Value::Array(points) = take(&mut f, "heavy_coords").unwrap() else {
+            panic!()
+        };
+        assert_eq!(serials.len(), points.len());
+        let number = |v| match v {
+            Value::Number(x) if x.is_finite() => x,
+            _ => panic!("expected finite coordinate or serial"),
+        };
+        assert_eq!(
+            serials.into_iter().map(number).collect::<Vec<_>>(),
+            [1., 2., 3., 7., 8., 9., 10., 11., 12.]
+        );
+        let coords: Vec<[f64; 3]> = points
+            .into_iter()
+            .map(|v| {
+                let Value::Array(row) = v else { panic!() };
+                row.into_iter()
+                    .map(number)
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .unwrap()
+            })
+            .collect();
+        assert!(positions.insert(id, coords).is_none());
+    }
+    assert!(positions.keys().eq(ids.keys()));
     let tsv = fs::read_to_string(first.join("scores.tsv")).unwrap();
     assert!(tsv.lines().nth(1).is_some());
-    for row in tsv.lines().skip(1) {
+    let models = pdbqt_heavy_models(&first);
+    assert_eq!(models.len(), tsv.lines().skip(1).count());
+    for (model, row) in models.iter().zip(tsv.lines().skip(1)) {
         let c: Vec<_> = row.split('\t').collect();
+        let coords = &positions[&c[1].parse::<u64>().unwrap()];
+        assert_eq!(coords.len(), model.len());
+        for (recorded, printed) in coords.iter().flatten().zip(model.iter().flatten()) {
+            assert!((recorded - printed).abs() <= 0.0005, "PDBQT rounding");
+        }
         let ((chain, proposal), objective) = ids[&c[1].parse::<u64>().unwrap()];
         assert_eq!((c[2].parse(), c[3].parse()), (Ok(chain), Ok(proposal)));
         assert!((c[10].parse::<f64>().unwrap() - objective).abs() <= 5e-7);

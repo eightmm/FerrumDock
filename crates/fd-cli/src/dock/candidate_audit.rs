@@ -32,7 +32,7 @@ pub(super) fn write_ingress(mut out: impl Write, candidates: &[CandidatePose]) -
     out.flush()
 }
 
-fn finish_coords(out: &mut impl Write, coords: &[Vec3]) -> io::Result<()> {
+pub(super) fn finish_coords(out: &mut impl Write, coords: &[Vec3]) -> io::Result<()> {
     for (index, point) in coords.iter().enumerate() {
         if index > 0 {
             out.write_all(b",")?;

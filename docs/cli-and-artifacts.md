@@ -762,8 +762,13 @@ run manifest, check the row count against `hard_archive_entries` and join
 to `scores.tsv` by `candidate_id`. Observation precedes final clustering
 and can include rejected proposals. A new root has a null `parent_id`.
 An unobserved root or a soft parent can be referenced without its own row.
-No coordinates are emitted. A non-finite hard objective or a trace write
-error fails the command before result publication. The controller counts
+The lineage switch alone emits no coordinates. Add the private
+`--audit-steric-hard-poses` switch alongside `--audit-steric-lineage` to
+record the ordered heavy-atom serials and coordinates of each eligible
+hard candidate, including those omitted by final selection. Keep stderr
+private when requesting this [coordinate trace](search-and-pose-spec.md#steric-cooperative-v1).
+Invalid trace data or a write error fails the command before result
+publication. The controller counts
 the work internally, but the failed command produces no completed manifest.
 See the [search contract](search-and-pose-spec.md#steric-cooperative-v1).
 
