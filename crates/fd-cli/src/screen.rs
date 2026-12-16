@@ -1141,8 +1141,24 @@ fn stream_tasks<T>(
 }
 
 fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskDef>, (u8, String)> {
-    let mut seen = BTreeSet::new();
+    stream_tasks(text, &cfg.manifest, task_parser(base, cfg))
+}
+
+/// Validate every entry and count them without retaining any `TaskDef`.
+fn count_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<usize, (u8, String)> {
+    let mut parse = task_parser(base, cfg);
     stream_tasks(text, &cfg.manifest, |index, entry| {
+        parse(index, entry).map(drop)
+    })
+    .map(|tasks| tasks.len())
+}
+
+fn task_parser<'a>(
+    base: &'a Path,
+    cfg: &'a ScreenArgs,
+) -> impl FnMut(usize, Json) -> Result<TaskDef, (u8, String)> + 'a {
+    let mut seen = BTreeSet::new();
+    move |index, entry| {
         let Json::Obj(fields) = entry else {
             return Err(usage_err(format!("task #{index}: must be an object")));
         };
@@ -1305,7 +1321,7 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             journal_attempt: 0,
             input_identity: None,
         })
-    })
+    }
 }
 
 // ------------------------------------------------------------------ driver
@@ -4408,8 +4424,18 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    let mut tasks = parse_manifest(&text, &base, &cfg)?;
-    drop(text);
+    // A shard validates and counts the whole manifest, then keeps only its own
+    // tasks while the journal plan covers every row (see `plan_shard`).
+    let sharded = cfg.shard_count > 1;
+    let (mut tasks, total) = if sharded {
+        (Vec::new(), count_manifest(&text, &base, &cfg)?)
+    } else {
+        let tasks = parse_manifest(&text, &base, &cfg)?;
+        let total = tasks.len();
+        (tasks, total)
+    };
+    // Only a shard needs the manifest text again, for the plan pass.
+    let text = sharded.then_some(text);
     if let Some(path) = &cfg.parquet_dir {
         let admitted = parquet_preflight(&tasks, cfg.canonical_results)?;
         cfg.parquet_preview = Some(
@@ -4422,7 +4448,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         );
     }
     let available_cores = std::thread::available_parallelism().map_or(1, usize::from);
-    cfg.configure_output_worker(tasks.len(), available_cores);
+    cfg.configure_output_worker(total, available_cores);
 
     if cfg.devices.len() > 1 && cfg.host_budget_bytes / (cfg.devices.len() as u64) < 1024 * 1024 {
         return Err(usage_err(
@@ -4433,21 +4459,26 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     let out_dir = PathBuf::from(&cfg.out_dir);
     let mut restored = BTreeMap::new();
     let pending = if cfg.resume {
-        let plan = screen_journal::plan(&cfg, &mut tasks)?;
-        let mut indices =
-            fd_optim::slurm_shard::shard_indices(tasks.len(), cfg.shard_count, cfg.shard_index)
-                .map_err(|e| usage_err(e.to_string()))?
-                .peekable();
-        tasks.retain(|task| {
-            if indices.peek() != Some(&task.ordinal) {
-                return false;
-            }
-            indices.next();
-            true
-        });
-        if cfg.shard_count > 1 {
-            tasks.shrink_to_fit();
-        }
+        let plan = if sharded {
+            let manifest = text.as_deref().unwrap_or_default();
+            let (plan, own) = screen_journal::plan_shard(&cfg, manifest, &base, total)?;
+            tasks = own;
+            plan
+        } else {
+            let plan = screen_journal::plan(&cfg, &mut tasks)?;
+            let mut indices =
+                fd_optim::slurm_shard::shard_indices(total, cfg.shard_count, cfg.shard_index)
+                    .map_err(|e| usage_err(e.to_string()))?
+                    .peekable();
+            tasks.retain(|task| {
+                if indices.peek() != Some(&task.ordinal) {
+                    return false;
+                }
+                indices.next();
+                true
+            });
+            plan
+        };
         if let Some(path) = cfg.parquet_dir.as_deref().filter(|_| cfg.canonical_results) {
             // A new journal never adopts an existing dataset: refuse before
             // creating any output. A root without a journal log (even with a
@@ -6231,6 +6262,86 @@ mod tests {
 
     fn synthetic_task(id: &str, extra: &str) -> String {
         format!(r#"{{"task_id": "{id}", "receptor": "r", "ligand": "l", "box_json": "b"{extra}}}"#)
+    }
+
+    #[test]
+    fn sharded_plan_matches_full_materialization() {
+        let scratch = Scratch::new("fd-screen-shard-plan");
+        let dir = scratch.0.as_path();
+        let args = |count: &str, index: &str| {
+            let mut cfg = parse_args(
+                &[
+                    "--manifest",
+                    "m.json",
+                    "--out-dir",
+                    "out",
+                    "--shard-count",
+                    count,
+                    "--shard-index",
+                    index,
+                ]
+                .map(String::from),
+            )
+            .unwrap();
+            cfg.backend = BackendKind::Cpu;
+            cfg
+        };
+        let rows = |seeds: [u64; 5], ligand: &str| {
+            let rows: Vec<_> = seeds
+                .iter()
+                .enumerate()
+                .map(|(i, seed)| {
+                    let ligand = if i == 1 { ligand } else { "l" };
+                    format!(
+                        r#"{{"task_id": "t{i}", "receptor": "r", "ligand": "{ligand}", "box_json": "b", "seed": {seed}}}"#
+                    )
+                })
+                .collect();
+            format!("[{}]", rows.join(","))
+        };
+        fs::write(dir.join("off"), b"one").unwrap();
+        let select = |text: &str, count: &str, index: &str| {
+            let cfg = args(count, index);
+            let total = count_manifest(text, dir, &cfg).unwrap();
+            let (plan, own) = screen_journal::plan_shard(&cfg, text, dir, total).unwrap();
+            let mut all = parse_manifest(text, dir, &cfg).unwrap();
+            let full = screen_journal::plan(&cfg, &mut all).unwrap();
+            assert_eq!((total, plan.total), (all.len(), full.total));
+            assert_eq!(plan.digest, full.digest);
+            let expected: Vec<_> =
+                fd_optim::slurm_shard::shard_indices(total, cfg.shard_count, cfg.shard_index)
+                    .unwrap()
+                    .map(|i| &all[i])
+                    .collect();
+            assert_eq!(own.len(), expected.len());
+            for (a, b) in own.iter().zip(expected) {
+                assert_eq!(
+                    (&a.id, a.ordinal, a.dock.seed),
+                    (&b.id, b.ordinal, b.dock.seed)
+                );
+                assert_eq!(a.dock.out_dir, b.dock.out_dir);
+                assert!(a.input_identity.is_some());
+                assert_eq!(a.input_identity, b.input_identity);
+            }
+            (
+                plan.digest,
+                own.iter().map(|t| t.ordinal).collect::<Vec<_>>(),
+            )
+        };
+        let base = rows([1, 2, 3, 4, 5], "l");
+        // Shard 0 of 2 owns rows 0, 2, 4; shard 6 of 7 owns none of five rows.
+        assert_eq!(select(&base, "2", "0").1, [0, 2, 4]);
+        assert_eq!(select(&base, "2", "1").1, [1, 3]);
+        assert!(select(&base, "7", "6").1.is_empty());
+        // Off-shard changes (seed or input bytes of row 1) move the global digest only.
+        let (digest, _) = select(&base, "2", "0");
+        let seeded = rows([1, 9, 3, 4, 5], "l");
+        assert_ne!(select(&seeded, "2", "0").0, digest);
+        let off = dir.join("off").to_string_lossy().into_owned();
+        let on_disk = rows([1, 2, 3, 4, 5], &off);
+        let (before, _) = select(&on_disk, "2", "0");
+        fs::write(dir.join("off"), b"two").unwrap();
+        assert_ne!(select(&on_disk, "2", "0").0, before);
     }
 
     #[test]
