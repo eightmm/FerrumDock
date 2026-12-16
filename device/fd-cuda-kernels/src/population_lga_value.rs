@@ -175,7 +175,7 @@ unsafe fn score_materialized_value(
         if atom.type_id == FD_NO_XS_TYPE {
             continue;
         }
-        if atom.type_id >= header.num_types {
+        if atom.type_id >= header.channels() {
             return LgaValueReceiptF32::failure(FD_LGA_VALUE_INVALID_INPUT, 1);
         }
         let (e, p, _, _) = unsafe { atom_eval::<false>(grid, header, atom, coord) };

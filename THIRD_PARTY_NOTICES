@@ -57,7 +57,7 @@ The bundled kernels use cuda-device and cuda-repr 0.5.0 from NVIDIA/cuda-rust,
 licensed under Apache-2.0, at revision 32b93c104dc6e6445a9884f8e16f4862f2da951f.
 The PTX is compiled from FerrumDock's Rust kernel source with NVIDIA
 cuda-oxide from that revision. kernels/rust-ptx/fd_cuda_kernels.ptx has
-SHA-256 4b3df9aeebebe5ff73c6143403fc1ea4059eec9b9f188e68a1c7c4cb5952ab76,
+SHA-256 5a0f49863e9d22546e27bbf9000017a4644f599029cb22af74eac595b6360f68,
 as recorded in kernels/rust-ptx/manifest.json.
 The isolated device lockfile also pins bytemuck 1.25.2 (Zlib OR Apache-2.0 OR MIT).
 https://github.com/NVIDIA/cuda-rust/tree/32b93c104dc6e6445a9884f8e16f4862f2da951f

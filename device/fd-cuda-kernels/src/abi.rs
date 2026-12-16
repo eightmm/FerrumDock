@@ -95,6 +95,22 @@ pub struct FdGridHeaderF32 {
     pub penalty_stiffness: f32,
 }
 
+impl FdGridHeaderF32 {
+    // Only the resident sampling header packs this flag. The builder and
+    // host always use the validated channel count without flags.
+    const BOX_PROJECTION: u32 = 1 << 31;
+
+    #[inline(always)]
+    pub fn projects_to_box(self) -> bool {
+        self.num_types & Self::BOX_PROJECTION != 0
+    }
+
+    #[inline(always)]
+    pub fn channels(self) -> u32 {
+        self.num_types & !Self::BOX_PROJECTION
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FdLigandAtomTemplateF32 {

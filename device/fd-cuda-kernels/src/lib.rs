@@ -373,6 +373,32 @@ pub unsafe fn fd_direct_pose_energy_f32(
     }
 }
 
+/// Sample the original search box instead of extrapolating into unused
+/// lattice padding. Keep the derivative on the face itself. Penalty and
+/// feasibility still use the unprojected atom position.
+#[inline(always)]
+fn sample_axis<const GRADIENT: bool>(
+    x: f32,
+    origin: f32,
+    spacing: f32,
+    n: u32,
+    lo: f32,
+    hi: f32,
+    project: bool,
+) -> (u32, f32, f32) {
+    let point = if project { clamp_f32(x, lo, hi) } else { x };
+    let (i, f, d) = grid_axis::<GRADIENT>(point, origin, spacing, n);
+    (
+        i,
+        f,
+        if project && (x < lo || x > hi) {
+            0.0
+        } else {
+            d
+        },
+    )
+}
+
 /// Cell selection retains the interior one-sided derivative at both endpoints.
 #[inline(always)]
 fn grid_axis<const GRADIENT: bool>(x: f32, origin: f32, h: f32, n: u32) -> (u32, f32, f32) {
@@ -400,9 +426,33 @@ unsafe fn atom_grid_eval(
     a: FdLigandAtomTemplateF32,
     p: FdVec3F32,
 ) -> (f32, f32, FdVec3F32) {
-    let (ix, x, sx) = grid_axis::<true>(p.x, h.origin_x, h.spacing, h.nx);
-    let (iy, y, sy) = grid_axis::<true>(p.y, h.origin_y, h.spacing, h.ny);
-    let (iz, z, sz) = grid_axis::<true>(p.z, h.origin_z, h.spacing, h.nz);
+    let (ix, x, sx) = sample_axis::<true>(
+        p.x,
+        h.origin_x,
+        h.spacing,
+        h.nx,
+        h.box_min_x,
+        h.box_max_x,
+        h.projects_to_box(),
+    );
+    let (iy, y, sy) = sample_axis::<true>(
+        p.y,
+        h.origin_y,
+        h.spacing,
+        h.ny,
+        h.box_min_y,
+        h.box_max_y,
+        h.projects_to_box(),
+    );
+    let (iz, z, sz) = sample_axis::<true>(
+        p.z,
+        h.origin_z,
+        h.spacing,
+        h.nz,
+        h.box_min_z,
+        h.box_max_z,
+        h.projects_to_box(),
+    );
 
     let mut e = 0.0_f32;
     let mut gx = 0.0_f32;
@@ -1729,7 +1779,7 @@ mod local_opt {
     #[cfg(test)]
     use super::scoring_float as float;
     use super::{
-        atomic_add_vec3, clamp_f32, exp_f32_ptx, grid_axis, scoring_float,
+        atomic_add_vec3, clamp_f32, exp_f32_ptx, sample_axis, scoring_float,
         vinardo_energy_derivative,
     };
     #[cfg(not(test))]
@@ -1891,9 +1941,33 @@ mod local_opt {
         a: FdLocalOptAtomF32,
         p: FdVec3F32,
     ) -> (f32, f32, f32, FdVec3F32) {
-        let (ix, x, sx) = grid_axis::<GRADIENT>(p.x, h.origin_x, h.spacing, h.nx);
-        let (iy, y, sy) = grid_axis::<GRADIENT>(p.y, h.origin_y, h.spacing, h.ny);
-        let (iz, z, sz) = grid_axis::<GRADIENT>(p.z, h.origin_z, h.spacing, h.nz);
+        let (ix, x, sx) = sample_axis::<GRADIENT>(
+            p.x,
+            h.origin_x,
+            h.spacing,
+            h.nx,
+            h.box_min_x,
+            h.box_max_x,
+            h.projects_to_box(),
+        );
+        let (iy, y, sy) = sample_axis::<GRADIENT>(
+            p.y,
+            h.origin_y,
+            h.spacing,
+            h.ny,
+            h.box_min_y,
+            h.box_max_y,
+            h.projects_to_box(),
+        );
+        let (iz, z, sz) = sample_axis::<GRADIENT>(
+            p.z,
+            h.origin_z,
+            h.spacing,
+            h.nz,
+            h.box_min_z,
+            h.box_max_z,
+            h.projects_to_box(),
+        );
 
         let mut e = 0.0_f32;
         let mut gx = 0.0_f32;

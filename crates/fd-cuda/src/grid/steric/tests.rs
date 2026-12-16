@@ -48,20 +48,22 @@ fn paired_grid_payload_and_unsupported_inputs() {
     assert!(GridKernelMapping::BlockPerPose.entry(true).is_err());
     let atom = template(0);
     let origin = FdVec3F32::default();
-    for scale in [0.0, 0.5, 1.1, f32::NAN, f32::INFINITY] {
-        assert!(validate_steric_batch(h, &[atom], &[origin], &[scale]).is_err());
-    }
-    for bad in [
-        FdLigandAtomTemplateF32 {
-            radius: 1.0,
-            ..atom
-        },
-        FdLigandAtomTemplateF32 {
-            flags: atom.flags ^ 1,
-            ..atom
-        },
-    ] {
-        assert!(validate_steric_batch(h, &[bad], &[origin], &[0.8]).is_err());
+    for projection in [GridProjection::Lattice, GridProjection::SearchBox] {
+        for scale in [0.0, 0.5, 1.1, f32::NAN, f32::INFINITY] {
+            assert!(validate_steric_batch(h, projection, &[atom], &[origin], &[scale]).is_err());
+        }
+        for bad in [
+            FdLigandAtomTemplateF32 {
+                radius: 1.0,
+                ..atom
+            },
+            FdLigandAtomTemplateF32 {
+                flags: atom.flags ^ 1,
+                ..atom
+            },
+        ] {
+            assert!(validate_steric_batch(h, projection, &[bad], &[origin], &[0.8]).is_err());
+        }
     }
     let partial = FdGridHeaderF32 {
         box_min_x: -3.8,
@@ -72,14 +74,24 @@ fn paired_grid_payload_and_unsupported_inputs() {
         FdVec3F32 { x: -3.9, ..origin },
         FdVec3F32 { y: 4.2, ..origin },
     ] {
-        assert!(validate_steric_batch(partial, &[atom], &[c], &[0.6]).is_err());
-        validate_steric_batch(h, &[atom], &[c], &[0.6]).unwrap();
+        assert!(
+            validate_steric_batch(partial, GridProjection::Lattice, &[atom], &[c], &[0.6]).is_err()
+        );
+        validate_steric_batch(partial, GridProjection::SearchBox, &[atom], &[c], &[0.6]).unwrap();
+        validate_steric_batch(h, GridProjection::Lattice, &[atom], &[c], &[0.6]).unwrap();
     }
-    validate_steric_batch(partial, &[atom], &[origin], &[0.6]).unwrap();
+    validate_steric_batch(partial, GridProjection::Lattice, &[atom], &[origin], &[0.6]).unwrap();
 }
 
 pub(in crate::grid) fn check_device_against_reference() {
-    let h = header();
+    check_lattice(header());
+    check_lattice(FdGridHeaderF32 {
+        box_max_x: 3.75,
+        ..header()
+    });
+}
+
+fn check_lattice(h: FdGridHeaderF32) {
     let site = |i, t| XsSiteTemplate::from_type_id(i, t).unwrap();
     let system = MolecularSystem {
         receptor_sites: vec![
@@ -106,7 +118,11 @@ pub(in crate::grid) fn check_device_against_reference() {
         scorer: VinaPairScorer::default(),
         search_box: SearchBox {
             penalty_stiffness: f64::from(h.penalty_stiffness),
-            ..SearchBox::new(Vec3::ZERO, Vec3::new(8.0, 8.0, 8.0)).unwrap()
+            ..SearchBox::new(
+                Vec3::new((f64::from(h.box_max_x) - 4.) * 0.5, 0., 0.),
+                Vec3::new(f64::from(h.box_max_x) + 4., 8., 8.),
+            )
+            .unwrap()
         },
     };
     let grid = ReceptorGrid::build_for_ligand_types(
@@ -161,6 +177,8 @@ pub(in crate::grid) fn check_device_against_reference() {
             0 => Vec3::new(-4.0, 0.0, 0.0),
             1 => Vec3::new(-4.75, 0.375, 0.25),
             2 => Vec3::new(0.25, -0.125, 0.5),
+            3 if h.box_max_x < 4. => Vec3::new(3.875, -0.125, 0.25),
+            4 if h.box_max_x < 4. => Vec3::new(3.75, -0.125, 0.25),
             _ => Vec3::new(
                 2.7 * t.sin(),
                 1.54 * (t * 0.33).cos(),
@@ -236,18 +254,38 @@ pub(in crate::grid) fn check_device_against_reference() {
         "steric grid, 129 poses, max FP64 error {max_error:.3e}, {:?}",
         mixed.timing
     );
-    check_differences(&device, &atoms[0..1]);
+    check_differences(&device, &atoms[0..1], 0.1875);
+    if h.box_max_x < 4. {
+        // Both probes are outside the physical box but inside its last
+        // interpolation cell. Only the penalty contributes to dE/dx.
+        check_differences(&device, &atoms[0..1], 3.875);
+        let (control, _) = session.build_box_clamped_vina_grid(h, &sites).unwrap();
+        assert_eq!(control.grid_header(), h);
+        assert_eq!(device.reference().grid_header(), h);
+        let paired = evaluate_poses_grid_gpu(
+            &control,
+            &atoms,
+            &pairs,
+            CudaScoringProfile::Vina.default_weights(),
+            &coords,
+            129,
+            GridKernelMapping::ThreadPerPose,
+        )
+        .unwrap();
+        assert_eq!(hard.outputs, paired.outputs);
+        assert_eq!(hard.atom_grads, paired.atom_grads);
+    }
 }
 
-fn check_differences(device: &GpuStericGrid, atoms: &[FdLigandAtomTemplateF32]) {
+fn check_differences(device: &GpuStericGrid, atoms: &[FdLigandAtomTemplateF32], x: f32) {
     let point = FdVec3F32 {
-        x: 0.1875,
+        x,
         y: 0.25,
         z: -0.125,
         _pad: 0.0,
     };
-    // All probes lie inside one cell. For one atom the interpolated
-    // objective is linear on each coordinate line within that cell.
+    // Each stencil stays on one side of the physical face. Symmetric
+    // differences are exact here even for the quadratic penalty.
     let step = 0.0625;
     let mut coords = vec![point; 7];
     coords[1].x += step;
@@ -259,6 +297,9 @@ fn check_differences(device: &GpuStericGrid, atoms: &[FdLigandAtomTemplateF32]) 
     for scale in [1.0, 0.8, 0.6, 0.4] {
         let out = device.evaluate(atoms, &[], &coords, &[scale; 7]).unwrap();
         let g = out.atom_grads[0];
+        if x == 3.875 {
+            assert_eq!(g.x, 0.25);
+        }
         for (axis, actual) in [g.x, g.y, g.z].into_iter().enumerate() {
             let energy = |i: usize| out.outputs[i].total_energy;
             let slope = (energy(2 * axis + 1) - energy(2 * axis + 2)) / (2.0 * step);

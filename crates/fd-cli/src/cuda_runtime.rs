@@ -38,6 +38,22 @@ pub fn build_cuda_grid(
     Ok((grid, nodes, timing))
 }
 
+/// Hard control for CUDA steric diagnostics. Keep the physical bounds
+/// distinct from the final lattice nodes in partially filled cells.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub fn build_box_clamped_vina_grid(
+    session: &CudaSession,
+    system: &MolecularSystem,
+    spacing: f64,
+) -> InputResult<(GpuReceptorGrid, [usize; 3], PairBatchTiming)> {
+    let (header, nodes) = cuda_grid_header(system, spacing)?;
+    let sites = receptor_sites(system, CudaScoringProfile::Vina)?;
+    let (grid, timing) = session
+        .build_box_clamped_vina_grid(header, &sites)
+        .map_err(|e| exec_err(format!("CUDA box-clamped Vina grid build failed: {e}")))?;
+    Ok((grid, nodes, timing))
+}
+
 fn receptor_sites(
     system: &MolecularSystem,
     profile: CudaScoringProfile,
