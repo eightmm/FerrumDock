@@ -1,4 +1,4 @@
-//! Single-pair CPU binding for the existing counted cooperative controller.
+//! CPU cooperative binding and the shared hard-candidate trace.
 
 use super::*;
 use crate::manifest::StericSummary;
@@ -125,6 +125,64 @@ fn validate_trace_selection(search: &SearchConfig) -> Result<(), (u8, String)> {
 }
 
 impl PreparedDock {
+    pub(super) fn with_cooperative_trace<T>(
+        &self,
+        run: impl FnOnce(Option<fd_optim::mc_search::steric_bank::resident::HardObserver<'_>>) -> T,
+    ) -> Result<(T, String), (u8, String)> {
+        if !self.cfg.opt_ins.audit_steric_lineage {
+            return Ok((run(None), String::new()));
+        }
+        let serials = if self.cfg.opt_ins.audit_steric_hard_poses {
+            validate_trace_selection(&self.search_cfg)?;
+            Some(
+                self.heavy_indices
+                    .iter()
+                    .map(|&i| self.ligand.atoms[i].raw.serial)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let sink = LineageSink::new(io::stderr(), serials);
+        let result = run(Some(&|candidate, lineage| sink.observe(candidate, lineage)));
+        let note = match sink.finish() {
+            Ok(()) => String::new(),
+            Err(e) if self.cfg.opt_ins.audit_steric_hard_poses => {
+                format!(" ({HARD_POSES_FLAG} trace failed: {e})")
+            }
+            Err(e) => format!(" ({LINEAGE_FLAG} write failed: {e})"),
+        };
+        Ok((result, note))
+    }
+
+    pub(super) fn cooperative_geometry(&self) -> impl Fn(&CandidatePose) -> bool + '_ {
+        let bonds: Vec<_> = self
+            .ligand
+            .bonds
+            .iter()
+            .map(|b| (b.atom_a, b.atom_b))
+            .collect();
+        // Match the molecular search-policy benchmark's retained-atom box
+        // check in addition to the controller's heavy-atom feasibility check.
+        let geometry = GeometryCheckConfig {
+            box_feasibility_tolerance: 1e-3,
+            ..GeometryCheckConfig::default()
+        };
+        let bounds = self.search_cfg.search_box;
+        move |candidate: &CandidatePose| {
+            candidate.pose.torsions.len() == self.system.kinematics.joints().len()
+                && validate_pose_geometry(
+                    Some(&candidate.pose),
+                    &candidate.atom_coords,
+                    Some(self.system.kinematics.reference_coords()),
+                    &bonds,
+                    Some((bounds.center, bounds.size)),
+                    &geometry,
+                )
+                .is_ok_and(|g| g.valid)
+        }
+    }
+
     pub(super) fn search_cooperative(
         &self,
         grid: &ReceptorGrid,
@@ -141,9 +199,6 @@ impl PreparedDock {
                 "{STERIC_COOPERATIVE_V1} requires Vina, opt00 and direct RMSD"
             ))
             .into());
-        }
-        if self.cfg.opt_ins.audit_steric_hard_poses {
-            validate_trace_selection(search)?;
         }
         let cap = search.max_total_evaluations.ok_or_else(|| {
             usage_err(format!(
@@ -163,64 +218,20 @@ impl PreparedDock {
         });
         let walkers = [hard?, soft_a?, soft_b?, soft_c?];
         let evaluators = walkers.each_ref().map(|e| e as &dyn PoseSearchEvaluator);
-        let bonds: Vec<_> = self
-            .ligand
-            .bonds
-            .iter()
-            .map(|b| (b.atom_a, b.atom_b))
-            .collect();
-        // Match the molecular search-policy benchmark's retained-atom box
-        // check in addition to the controller's heavy-atom feasibility check.
-        let geometry = GeometryCheckConfig {
-            box_feasibility_tolerance: 1e-3,
-            ..GeometryCheckConfig::default()
-        };
-        let bounds = search.search_box;
-        let valid = |candidate: &CandidatePose| {
-            candidate.pose.torsions.len() == self.system.kinematics.joints().len()
-                && validate_pose_geometry(
-                    Some(&candidate.pose),
-                    &candidate.atom_coords,
-                    Some(self.system.kinematics.reference_coords()),
-                    &bonds,
-                    Some((bounds.center, bounds.size)),
-                    &geometry,
-                )
-                .is_ok_and(|g| g.valid)
-        };
-        let lineage = self.cfg.opt_ins.audit_steric_lineage.then(|| {
-            let serials = self.cfg.opt_ins.audit_steric_hard_poses.then(|| {
-                self.heavy_indices
-                    .iter()
-                    .map(|&i| self.ligand.atoms[i].raw.serial)
-                    .collect()
-            });
-            LineageSink::new(io::stderr(), serials)
-        });
-        let result = match &lineage {
-            Some(sink) => run_steric_cooperative_with_lineage(
+        let valid = self.cooperative_geometry();
+        let (result, lineage_note) = self.with_cooperative_trace(|observer| match observer {
+            Some(observe) => run_steric_cooperative_with_lineage(
                 evaluators,
                 evaluators[0],
                 search,
                 &valid,
-                &|cand, lineage| sink.observe(cand, lineage),
+                observe,
                 None,
             ),
             None => {
                 fd_optim::run_steric_cooperative(evaluators, evaluators[0], search, &valid, None)
             }
-        };
-        let lineage_error = lineage.and_then(|sink| sink.finish().err());
-        let lineage_note = lineage_error
-            .as_ref()
-            .map(|e| {
-                if self.cfg.opt_ins.audit_steric_hard_poses {
-                    format!(" ({HARD_POSES_FLAG} trace failed: {e})")
-                } else {
-                    format!(" ({LINEAGE_FLAG} write failed: {e})")
-                }
-            })
-            .unwrap_or_default();
+        })?;
         let search_ms = start.elapsed().as_secs_f64() * 1000.0;
         let observed = walkers
             .iter()
@@ -247,7 +258,7 @@ impl PreparedDock {
                 false,
             ));
         }
-        if lineage_error.is_some() {
+        if !lineage_note.is_empty() {
             return Err(failure(
                 format!("{STERIC_COOPERATIVE_V1}{lineage_note}"),
                 true,
@@ -258,6 +269,7 @@ impl PreparedDock {
                 diagnostics,
                 accounting: counted.result.accounting.clone(),
                 repulsion_grid_bytes: repulsion.bytes(),
+                transfers: None,
             })),
             search: counted.result,
             failed_energy_only_evaluations: 0,

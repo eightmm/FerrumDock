@@ -1,0 +1,373 @@
+//! Single-device steric v1. The device owns the random walk. The reference
+//! controller consumes bounded intervals and owns the two promotion phases.
+
+use super::*;
+use crate::manifest::{StericSummary, StericTransfers};
+use fd_cuda::{GpuStericEpoch, GpuStericGrid, StericHardMinimum, StericObservation, StericRestart};
+use fd_optim::mc_search::steric_bank::resident::{
+    run_steric_cooperative_resident, HardRestart, ResidentExplorer, ResidentSolve,
+};
+
+const INVALID: SearchError =
+    SearchError::EvaluatorMismatch("inconsistent cooperative CUDA interval");
+const SLOTS: usize = STERIC_COOPERATIVE_WALKERS;
+
+struct Explorer<'a> {
+    system: &'a MolecularSystem,
+    grids: &'a GpuStericGrid,
+    ligand: LocalOptLigandDesc,
+    epoch: Option<GpuStericEpoch<'a>>,
+    transfers: StericTransfers,
+    timing: CudaExecutionSummary,
+    device_error: Option<String>,
+    serial_promotion: bool,
+}
+
+fn require_recipe(cfg: &SearchConfig) -> Result<(), SearchError> {
+    let defaults = McChunkOptions::default();
+    let m = cfg.mutation_probs;
+    if cfg.num_chains != SLOTS
+        || cfg.local_opt.variant != OptimizerVariant::Opt00Bfgs
+        || cfg.temperature_energy as f32 != defaults.temperature_energy
+        || cfg.translation_step_angstrom as f32 != defaults.translation_step_angstrom
+        || cfg.rotation_step_rad as f32 != defaults.rotation_step_rad
+        || cfg.torsion_step_rad as f32 != defaults.torsion_step_rad
+        || m.translation as f32 != defaults.prob_translation
+        || m.rotation as f32 != defaults.prob_rotation
+        || m.torsion as f32 != defaults.prob_torsion
+        || cfg.search_box.feasibility_tolerance_angstrom
+            != fd_cli::cpu_runtime::FEASIBILITY_BOX_TOLERANCE_ANGSTROM
+    {
+        return Err(SearchError::InvalidConfig(
+            "unsupported resident steric walk settings",
+        ));
+    }
+    Ok(())
+}
+
+fn restart(r: &HardRestart, system: &MolecularSystem) -> Result<StericRestart, SearchError> {
+    let minimum = if let Some(m) = &r.replacement {
+        if m.energy.constraint_penalty != 0.0 || m.candidate_id == 0 {
+            return Err(INVALID);
+        }
+        Some(StericHardMinimum {
+            pose: cuda_opt_start(&m.pose, system)?,
+            inter_energy: m.energy.intermolecular as f32,
+            intra_energy: m.energy.intramolecular as f32,
+            box_penalty: m.energy.box_penalty as f32,
+            total_energy: m.energy.search_objective as f32,
+            max_box_violation: m.max_box_violation_angstrom as f32,
+            gradient_norm: m.gradient_norm as f32,
+        })
+    } else {
+        None
+    };
+    Ok(StericRestart {
+        slot: r.slot,
+        proposal_index: u32::try_from(r.proposal_index).map_err(|_| INVALID)?,
+        minimum,
+    })
+}
+
+fn receipt(row: StericObservation, system: &MolecularSystem) -> Result<ResidentSolve, SearchError> {
+    let slot = row.slot;
+    // Observation rows carry a slot, not a measured multiplier. Translate
+    // the CUDA contract into reference levels for the controller to check.
+    let lambda = GpuStericEpoch::lambda(slot).ok_or(INVALID)?;
+    let lambda_index = fd_optim::search_strategy::REPLICA_LAMBDAS_V2
+        .iter()
+        .position(|&level| level as f32 == lambda)
+        .ok_or(INVALID)?;
+    let proposal_index = row.proposal as usize;
+    let initialization = row.initialization.map(|i| i as usize);
+    let accepted = row.accepted;
+    let work = LocalOptWork::joint(row.summary.evaluations as usize);
+    let result = match row.into_local_result().map_err(|_| INVALID)? {
+        Some(solve) => cuda_opt_outcome(solve, system),
+        None => Err(SearchError::Evaluation(EvalError::InvalidInput(
+            "resident local solve failed",
+        ))),
+    };
+    Ok(ResidentSolve {
+        slot,
+        lambda_index,
+        proposal_index,
+        initialization,
+        accepted,
+        receipt: CountedLocalOptResult::complete(result, work),
+    })
+}
+
+impl ResidentExplorer for Explorer<'_> {
+    fn batch_promotions(&self) -> bool {
+        !self.serial_promotion
+    }
+
+    fn begin_epoch(
+        &mut self,
+        cfg: &SearchConfig,
+        quotas: [usize; SLOTS],
+        changes: Option<&[HardRestart]>,
+    ) -> Result<(), SearchError> {
+        let mut checked = [0; SLOTS];
+        for (slot, value) in quotas.into_iter().enumerate() {
+            checked[slot] = u32::try_from(value).map_err(|_| INVALID)?;
+        }
+        let error = |e: CudaError| {
+            self.device_error = Some(e.to_string());
+            INVALID
+        };
+        if let Some(restarts) = changes {
+            let updates: Vec<_> = restarts
+                .iter()
+                .map(|r| restart(r, self.system))
+                .collect::<Result<_, _>>()?;
+            let uploaded = self
+                .epoch
+                .as_mut()
+                .ok_or(INVALID)?
+                .begin_suffix(checked, &updates)
+                .map_err(error)?;
+            self.timing.htod_ms += uploaded.upload_ms;
+            self.transfers.checkpoint_bytes = uploaded.bytes;
+            self.transfers.checkpoint_copies = uploaded.copies;
+            self.transfers.checkpoint_upload_ns = (uploaded.upload_ms * 1e6).round() as u64;
+        } else {
+            require_recipe(cfg)?;
+            if self.epoch.is_some() {
+                return Err(INVALID);
+            }
+            let starts: [_; SLOTS] = resident_chain_starts(cfg, self.system)
+                .map_err(|_| INVALID)?
+                .try_into()
+                .map_err(|_| INVALID)?;
+            let resolved = build_resident_chunk_options(cfg).map_err(|_| INVALID)?;
+            let n = u32::try_from(
+                cfg.max_init_retries_per_chain
+                    .checked_add(1)
+                    .ok_or(INVALID)?,
+            )
+            .map_err(|_| INVALID)?;
+            let e = GpuStericEpoch::new(
+                self.grids,
+                &self.ligand,
+                cfg.seed,
+                cfg.ligand_identity_hash,
+                &starts,
+                checked,
+                resolved.local_opt,
+            )
+            .and_then(|epoch| epoch.with_search_limits(n, resolved.feasibility_tolerance))
+            .map_err(error)?;
+            self.timing.htod_ms += e.initial_upload_ms();
+            self.epoch = Some(e);
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, steps: usize) -> Result<Vec<ResidentSolve>, SearchError> {
+        let interval = self
+            .epoch
+            .as_mut()
+            .ok_or(INVALID)?
+            .advance_observed(u32::try_from(steps).map_err(|_| INVALID)?)
+            .map_err(|e| {
+                self.device_error = Some(e.to_string());
+                INVALID
+            })?;
+        let chunk = &interval.snapshot;
+        let traffic = chunk.successful_buffer_traffic().map_err(|_| INVALID)?;
+        let t = &mut self.transfers;
+        t.interval_launches = t.interval_launches.checked_add(1).ok_or(INVALID)?;
+        t.device_evaluations = chunk.total_evaluations;
+        t.interval_htod_bytes = t
+            .interval_htod_bytes
+            .checked_add(traffic.htod_bytes)
+            .ok_or(INVALID)?;
+        let bytes = interval.observation_bytes as u64;
+        t.observation_bytes = t.observation_bytes.checked_add(bytes).ok_or(INVALID)?;
+        t.interval_dtoh_bytes = t
+            .interval_dtoh_bytes
+            .checked_add(traffic.dtoh_bytes)
+            .and_then(|n| n.checked_add(bytes))
+            .ok_or(INVALID)?;
+        self.timing.batches_executed += 1;
+        self.timing.kernel_ms += chunk.kernel_ms;
+        self.timing.htod_ms += chunk.htod_ms;
+        self.timing.dtoh_ms += chunk.dtoh_ms + interval.observation_read_ms;
+        interval
+            .observations
+            .into_iter()
+            .map(|r| receipt(r, self.system))
+            .collect()
+    }
+}
+
+impl PreparedDock {
+    /// The hard solver is live at both boundaries. Its storage cannot be
+    /// borrowed by the walk, which retains all soft and best states.
+    pub(super) fn cooperative_bytes(&self, budget: u64) -> Result<(u64, usize), (u8, String)> {
+        let (header, _) = fd_cli::cuda_runtime::cuda_grid_header(&self.system, self.cfg.spacing)?;
+        let grid = GpuStericGrid::resident_bytes(header).map_err(|e| usage_err(e.to_string()))?;
+        let nt = self.ligand.active_torsion_count;
+        let bytes = GpuStericEpoch::observation_bytes_with_attempts(
+            nt,
+            u32::try_from(
+                self.search_cfg
+                    .max_init_retries_per_chain
+                    .checked_add(1)
+                    .ok_or_else(|| usage_err("invalid initialization quota"))?,
+            )
+            .map_err(|_| usage_err("invalid initialization quota"))?,
+        )
+        .map_err(|e| usage_err(e.to_string()))?;
+        let overflow = || usage_err("cooperative device workspace size overflow");
+        let moving = self
+            .system
+            .kinematics
+            .joints()
+            .iter()
+            .try_fold(0usize, |n, j| n.checked_add(j.moving_atoms.len()))
+            .ok_or_else(overflow)?;
+        let resident = GpuMcWorkspace::estimate_workspace_device_bytes(
+            SLOTS,
+            self.ligand.atoms.len(),
+            nt,
+            moving,
+            self.system.intra_pairs.len(),
+        )
+        .ok_or_else(overflow)?;
+        let hard = self.cuda_workspace_device_bytes().ok_or_else(overflow)?;
+        let total = [grid as u64, bytes as u64, resident, hard]
+            .into_iter()
+            .try_fold(0u64, u64::checked_add)
+            .ok_or_else(overflow)?;
+        if total > budget {
+            return Err(usage_err(format!("cooperative grids and workspaces require {total} bytes, over the {budget}-byte device limit")));
+        }
+        Ok((total, grid / 2))
+    }
+
+    pub(super) fn search_resident_cooperative(
+        &self,
+        grids: &GpuStericGrid,
+        session: &CudaSession,
+        charge: GridCharge,
+        device_budget: u64,
+    ) -> Result<SearchRun, SearchFailure> {
+        let search = &self.search_cfg;
+        let cap = search
+            .max_total_evaluations
+            .ok_or_else(|| usage_err("missing cooperative evaluation cap"))?;
+        let (device_payload_bytes, repulsion_grid_bytes) = self.cooperative_bytes(device_budget)?;
+        let start = Instant::now();
+        let hard = self.ensemble_gpu_evaluator(grids.reference(), session, device_budget)?;
+        let info = session.device_info();
+        let mut explorer = Explorer {
+            system: &self.system,
+            grids,
+            ligand: build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring.profile())?,
+            epoch: None,
+            transfers: StericTransfers {
+                device_payload_bytes,
+                ..Default::default()
+            },
+            timing: CudaExecutionSummary {
+                device_ordinal: self.cfg.device_ordinal,
+                device_name: info.name.clone(),
+                driver_version: info.driver_version,
+                compute_capability: (info.compute_major, info.compute_minor),
+                ptx_source: grids.reference().ptx_source().to_owned(),
+                kernel_mapping: format!(
+                    "steric-warp-per-chain+hard-{}",
+                    grid_kernel_mapping_label(hard.mapping)
+                ),
+                batches_executed: 0,
+                grid_upload_ms: charge.htod_ms,
+                grid_kernel_ms: charge.kernel_ms,
+                grid_validate_dtoh_ms: charge.dtoh_ms,
+                htod_ms: 0.,
+                kernel_ms: 0.,
+                dtoh_ms: 0.,
+            },
+            device_error: None,
+            serial_promotion: self.cfg.opt_ins.steric_control,
+        };
+        let valid = self.cooperative_geometry();
+        let (run, lineage_note) = self.with_cooperative_trace(|observer| {
+            run_steric_cooperative_resident(&mut explorer, &hard, search, &valid, observer, None)
+        })?;
+        let search_ms = start.elapsed().as_secs_f64() * 1000.;
+        let mut timing = explorer.timing;
+        let mut transfer = explorer.transfers;
+        if let Some(t) = hard.timing_acc.into_inner() {
+            timing.batches_executed += t.batches_executed;
+            transfer.hard_solve_batches = t.batches_executed;
+            timing.htod_ms += t.htod_ms;
+            timing.kernel_ms += t.kernel_ms;
+            timing.dtoh_ms += t.dtoh_ms;
+        }
+        let observed = hard
+            .observed_evaluations
+            .get()
+            .checked_add(transfer.device_evaluations as usize)
+            .ok_or_else(|| exec_err("cooperative evaluation count overflow"))?;
+        let failure = |reason: String, complete: bool| SearchFailure {
+            total_evaluations: observed,
+            evaluations_complete: complete,
+            resident_proposals: None,
+            search_ms,
+            cuda_htod_ms: timing.htod_ms,
+            cuda_kernel_ms: timing.kernel_ms,
+            cuda_dtoh_ms: timing.dtoh_ms,
+            ..exec_err(format!("{STERIC_COOPERATIVE_V1} CUDA: {reason}")).into()
+        };
+        if let Some(message) = explorer
+            .device_error
+            .or_else(|| hard.fatal_cuda_error.into_inner())
+        {
+            return Err(failure(format!("{message}{lineage_note}"), false));
+        }
+        let (counted, diagnostics) = run.map_err(|e| {
+            let complete = e.task_work == [LocalOptWork::joint(observed)]
+                && e.task_unresolved_evaluations == [0]
+                && e.task_indeterminate_evaluations == [false];
+            failure(format!("{}{lineage_note}", e.error), complete)
+        })?;
+        let work = &diagnostics.detail;
+        if observed > cap
+            || counted.work != LocalOptWork::joint(observed)
+            || work
+                .initialization
+                .joint_evaluations
+                .checked_add(work.mutation.joint_evaluations)
+                != Some(transfer.device_evaluations as usize)
+            || diagnostics
+                .promotion_work
+                .joint_evaluations
+                .checked_add(work.fresh_restart.joint_evaluations)
+                != Some(hard.observed_evaluations.get())
+        {
+            return Err(failure(
+                format!("cooperative evaluation receipt mismatch{lineage_note}"),
+                false,
+            ));
+        }
+        if !lineage_note.is_empty() {
+            return Err(failure(lineage_note, true));
+        }
+        Ok(SearchRun {
+            cooperative: Some(Box::new(StericSummary {
+                diagnostics,
+                accounting: counted.result.accounting.clone(),
+                repulsion_grid_bytes,
+                transfers: Some(transfer),
+            })),
+            search: counted.result,
+            failed_energy_only_evaluations: 0,
+            search_ms,
+            cuda: Some(timing),
+            charge,
+        })
+    }
+}

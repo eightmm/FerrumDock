@@ -441,8 +441,9 @@ buffers, host aggregation, CLI exit/output policy, and benchmark reports.
 
 ### Steric cooperative v1
 
-The experimental CPU policy `steric-cooperative-v1` uses the counted
-`run_steric_cooperative` controller. For each block of four slots the
+The experimental policy `steric-cooperative-v1` uses the counted
+`run_steric_cooperative` CPU controller or its shared resident CUDA
+controller `run_steric_cooperative_resident`. For each block of four slots the
 intermolecular repulsion multipliers are 1.0, 0.8, 0.6 and 0.4. The weighted
 repulsion grid supplies a correction to the original Vina grid energy and
 gradient. The box penalty and intramolecular terms retain their original
@@ -465,9 +466,20 @@ initialized slots with remaining work restart from fresh samples in slots
 trigger fresh restarts. The twelve soft slots continue. Hard candidates
 remain eligible for final clustering independently of bank replacement.
 The output uses the original hard objective. No replica swap or equilibrium
-interpretation applies. [CLI and accounting](cli-and-artifacts.md#experimental-cpu-cooperative-docking)
+interpretation applies. [CLI and accounting](cli-and-artifacts.md#experimental-cpu-and-cuda-cooperative-docking)
 
-For offline analysis of losses during final selection, the private CPU
+On CUDA, one device retains all 16 walkers and processes intervals of
+at most 64 proposals per slot. The host reads compact local solve
+records at interval boundaries. It performs the same queue and bank
+decisions as the reference. Hard promotions use independent GPU solves
+in ordered batches of up to 16, reserving each lane's full local limit
+or the unreserved remainder. Returned credit becomes available at the
+next batch. The host sends the suffix quotas and changed hard walkers
+back at the checkpoint. Soft walkers keep their random streams and poses.
+FP32 grid evaluation and distinct random streams can change individual
+decisions. Compare budget and admission invariants across backends.
+
+For offline analysis of losses during final selection, the private
 diagnostic `--audit-steric-hard-poses` requires `--audit-steric-lineage`.
 It adds a tab-separated `FD_STERIC_HARD_POSE` prefix and one JSON record
 per eligible hard candidate on stderr. Version 1 records the seed, ligand

@@ -726,7 +726,9 @@ types remain unverified. The single-device CR-06 cooperative optimizer test
 failed on the RTX 4070 Ti SUPER and reproduced on the same device.
 [2026-12-10 hardware report](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md)
 
-### Experimental CPU cooperative docking
+<a id="experimental-cpu-cooperative-docking"></a>
+
+### Experimental CPU and CUDA cooperative docking
 
 Use `dock --policy-preset steric-cooperative-v1` on one prepared Vina pair.
 The default independent search stays unchanged. For example, from the
@@ -745,9 +747,38 @@ Use `--seed` for one run. Omit `--mc-steps`. The total evaluation cap must be
 at least 37 to leave two exploration evaluations per walker after reserving
 15% (rounded down) for hard promotion. Each slot starts with two thirds of
 its exploration quota rounded down. The local limit still accepts
-`--local-evals`. CUDA, screening, multi-seed, ensemble, multi-pocket,
+`--local-evals`. Screening, multi-seed, ensemble, multi-pocket,
 restraints, preconditioning, direct refinement and Parquet output are
 unsupported with this preset.
+
+#### Single-device cooperative CUDA docking
+
+For the same prepared pair use `--backend cuda --device-ordinal 0` in
+place of `--backend cpu`, with a fresh output directory. The preset
+selects resident exploration. Omit `--resident-mc`. The cap must be
+below 4,294,967,295. Device or memory admission failures stop the run.
+The CUDA route uses FP32 and separate device and host random streams.
+Do not expect identical CPU and GPU trajectories at the same seed.
+
+`steric_cooperative.resident_epochs` records the estimated resident
+payload, interval launches, interval transfer bytes, synchronized
+checkpoint upload and hard-solve batches (including fresh starts).
+Observation bytes are included in interval readback. The figures exclude
+grid construction, initial uploads and transfers inside the hard solver.
+They do not measure peak VRAM or all process traffic. The recorded
+`search-box-v1` grid projects onto the physical search box. The standard
+independent resident path keeps its existing grid convention.
+
+For controlled benchmarks only, `--benchmark-steric-control` selects
+one of two controls based on the requested search. Both require CUDA,
+a single seed, 16 walkers and an explicit evaluation cap.
+For `--resident-mc` the control projects Vina evaluation onto the
+physical box (`objective.steric_control = projected-mc`).
+For the cooperative preset it submits promotions individually
+(`serial-promotion`). The default cooperative path groups independent
+solves. Both controls use `objective.grid_projection = search-box-v1`
+and have separate configuration hashes. Do not compare a legacy lattice
+run against either as if their numerical configurations were identical.
 
 In `manifest.json`, `configuration.search_strategy` and
 `configuration.search_execution` identify the preset. The
@@ -763,7 +794,7 @@ accepted or installed poses, rejections and local failures. Installing a
 bank donor costs no evaluations. The hard archive entry count precedes
 final clustering.
 
-For benchmarks, add `--audit-steric-lineage` to a single-seed CPU
+For benchmarks, add `--audit-steric-lineage` to a single-seed CPU or CUDA
 `steric-cooperative-v1` run. Other modes reject this private switch.
 Each eligible hard candidate produces one stderr line beginning with
 `FD_STERIC_LINEAGE`, a tab and a version 1 JSON object. The record gives
