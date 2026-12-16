@@ -34,6 +34,16 @@ def output(*args, env=None, cwd=ROOT):
     return subprocess.check_output(args, cwd=cwd, env=env, text=True).strip()
 
 
+def source_revision():
+    # Git walks upward, so a source export inside another worktree would
+    # inherit that parent's revision. Require this ROOT to be the top level.
+    top, revision = output("git", "rev-parse", "--show-toplevel", "HEAD").splitlines()
+    if Path(top).resolve() != ROOT:
+        raise ValueError(f"Git worktree root {top} is not the source root {ROOT}; "
+                         "cannot identify the binary revision")
+    return revision
+
+
 def elf_info(binary):
     env = {**os.environ, "LC_ALL": "C"}
     header = output("readelf", "-hW", binary, env=env)
@@ -81,7 +91,7 @@ def stage(path):
     rustc = output("rustc", "-vV")
     if f"release: {TOOLCHAIN}" not in rustc.splitlines() or f"host: {TARGET}" not in rustc.splitlines():
         raise ValueError(f"expected pinned {TOOLCHAIN} {TARGET} compiler")
-    revision = output("git", "rev-parse", "HEAD")
+    revision = source_revision()
     if output("git", "status", "--porcelain", "--untracked-files=normal"):
         raise ValueError("stage from a clean source checkout to identify the binary revision")
     source_hash, ptx_hash = kernel_identity(ROOT)

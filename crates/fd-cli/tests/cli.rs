@@ -300,7 +300,7 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "CPU FP64 fixed-atom opt00 conformer minimization and sample-relative GeometryModel energies (minimize_geometry_fixed, relative_energy): library-only",
         "CPU FP64 joint side-chain refinement (JointSidechainOracle new_groups): the dock --ensemble-joint-refine CLI is CPU only and refines the ligand with one or two qualified single-chi SER, CYS, THR or VAL side chains, and counts attempted optimizer and oracle evaluations on rejected rows",
         "Automatic pocket proposal (dock --pocket auto): opt-in CPU Vina for 1 to 8 bounded enclosed receptor cavities with explicit MC start allocation",
-        "Experimental CPU steric-cooperative-v1 search (run_steric_cooperative) supports one prepared Vina pair, one seed and 16 opt00 walkers. Hard-reference promotion shares the search budget. CUDA and screen are unsupported",
+        "Experimental steric-cooperative-v1 search supports one prepared Vina pair, one seed and 16 opt00 walkers on CPU or one CUDA device. Hard-reference promotion shares the search budget. CUDA uses resident epochs on 64-bit Linux. Screen is unsupported",
         "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ",
         "Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available",
         "Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available",
@@ -308,7 +308,7 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)",
         "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; historical two-GPU static-shard validation recorded; hardware not probed)",
         "Screen scheduler: bounded prepared-input and output workers with nominal memory budgets",
-        "CPU Independent MC search budget (dock --search-evaluation-budget N): available for a single-pair, single-seed CPU Vina/Vinardo MC dock. N is a positive search-only quota of at least --exhaustiveness. Direct refinement is counted separately. Not combined with --parquet-dir",
+        "Independent MC search budget (dock --search-evaluation-budget N): available for a single-pair, single-seed CPU Vina/Vinardo MC dock, or explicitly selected CUDA resident MC with Vina opt00, direct RMSD, random starts and no direct refinement (N below 4294967295). N is a positive search-only quota of at least --exhaustiveness. Direct refinement is counted separately. Not combined with --parquet-dir",
         "CUDA screen grouping: single-device host-controlled MC with the default local solver automatically packs an eligible mixed subset when the planned group count falls",
         "Unresolved historical check: CR-06 1hsg batch=16 aggregate mean-energy gate failed in a recorded run on RTX 4070 Ti SUPER at 3ff0aa7 and remains unresolved on that device",
         #[cfg(target_os = "linux")]
@@ -1377,17 +1377,19 @@ fn help_scopes_export_search_budget_and_screen_grouping() {
         assert!(text.contains(export), "{args:?}");
     }
 
-    let usage = "[--search-evaluation-budget N] (search budget is for single-pair, single-seed CPU Vina or Vinardo MC only. N is a positive search-only quota of at least --exhaustiveness)";
+    let usage = "[--search-evaluation-budget N] (search budget is for single-pair, single-seed CPU Vina or Vinardo MC, or explicitly selected CUDA resident MC with Vina. N is a positive search-only quota of at least --exhaustiveness)";
     for args in [&["--help"][..], &["dock", "--help"], &["help", "dock"]] {
         assert!(help(args).contains(usage), "{args:?}");
     }
     let dock = help(&["dock", "--help"]);
     for claim in [
-        "It requires --backend cpu, --search-strategy mc, one seed and Vina or Vinardo.",
+        "It requires --search-strategy mc, one seed and either --backend cpu with Vina or Vinardo, or --backend cuda with explicitly selected resident MC, Vina, opt00, direct RMSD, --refine-direct none and random starts.",
+        "on CUDA it must be below 4294967295.",
         "Direct refinement is counted separately and is outside N.",
         "Dock rejects the flag with several incompatible options.",
-        "These include --parquet-dir, --pocket-set, ensemble inputs, resident search, --policy-preset legacy@1 or resident-wide@1, --restraints-json and --init-sampler halton.",
+        "These include --parquet-dir, --pocket-set, ensemble inputs, other resident or CUDA population search, candidate tracing, --policy-preset legacy@1 or resident-wide@1, --restraints-json and --init-sampler halton.",
         "Experimental --policy-preset steric-cooperative-v1 requires an explicit --search-evaluation-budget N of at least 37.",
+        "The cooperative preset selects resident CUDA execution automatically.",
         "Only the hard objective admits poses to the output.",
         "Search preconditioning is also incompatible. This list is not exhaustive.",
         "Screen does not accept the flag.",
@@ -1940,4 +1942,30 @@ fn canonical_wave_two_help_and_status() {
             assert!(text.contains(claim), "{args:?}: {claim}");
         }
     }
+}
+
+#[test]
+fn stderr_failure_preserves_dispatch_exit_status() {
+    use std::process::{Command, Stdio};
+    let args = ["dock", "--invalid-argument-routing-check"];
+    let control = run(&args);
+    assert_eq!(control.status.code(), Some(2));
+    assert!(control.stdout.is_empty());
+    let message = String::from_utf8_lossy(&control.stderr);
+    assert!(
+        message.starts_with("error: ") && message.ends_with('\n'),
+        "{message}"
+    );
+
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+        .args(args)
+        .stderr(Stdio::from(full))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
 }

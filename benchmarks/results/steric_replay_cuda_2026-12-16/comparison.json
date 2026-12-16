@@ -1,0 +1,297 @@
+{
+  "first_chunk_different_chains": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+  ],
+  "first_chunk_initial_failures": [
+    [
+      1,
+      0,
+      0,
+      1,
+      1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0
+    ],
+    [
+      1,
+      1,
+      0,
+      1,
+      0,
+      0,
+      0,
+      2,
+      0,
+      0,
+      0,
+      0,
+      1,
+      0,
+      3,
+      0
+    ]
+  ],
+  "first_difference": {
+    "chain": 1,
+    "changes": {
+      "accepted": [
+        1,
+        0
+      ],
+      "best_feasible": [
+        1,
+        0
+      ],
+      "best_step": [
+        1,
+        0
+      ],
+      "evaluations": [
+        256,
+        317
+      ],
+      "failed_local": [
+        0,
+        1
+      ],
+      "infeasible": [
+        1,
+        2
+      ],
+      "iterations": [
+        89,
+        140
+      ],
+      "pose_energy_sha256": [
+        "2e1744d481a92da74cc693078765464f3671605c881cd552f1d614c517073bb8",
+        "4caacabece67a478e2c15153f09910f8171ae937e9d0a7586335cac108542a14"
+      ],
+      "rejected_mc": [
+        0,
+        1
+      ],
+      "remaining": [
+        1792,
+        1731
+      ],
+      "rng_state": [
+        "a08cbb83450b33fb",
+        "08f29e25e4895931"
+      ]
+    },
+    "round": 0
+  },
+  "lattice": {
+    "artifacts": {
+      "poses.pdbqt": "6e87de96966f901bbb8418ab5580d26fc10c6e99d0d7719206a979ce2bc42cfc",
+      "poses.sdf": "46a70a7d705a3d0b3f94975463f755699be6047ae01bf42fd8cb039a0d48b445",
+      "scores.tsv": "ba7181e23c810ebfaa9c6279fc7919ae91d14f86ab593eb7f321957da2a9aa87"
+    },
+    "box": {
+      "center_angstrom": [
+        40.301,
+        22.687,
+        55.0105
+      ],
+      "penalty_stiffness": 1000.0,
+      "size_angstrom": [
+        20.162,
+        20.0,
+        20.0
+      ],
+      "source": "box-json"
+    },
+    "device": {
+      "compute_capability": [
+        12,
+        0
+      ],
+      "device_name": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "device_ordinal": 0,
+      "driver_version": 13000,
+      "launch_interface": {
+        "bundled_target": "sm_75",
+        "entry_signature_sha256": "e6ad2ec255edfaa25cee1254ee9b1404d7d8c4c19ae8aa45bc4c8a610b6d1d20",
+        "exported_entry_count": 37,
+        "ptx_isa_version": "7.0",
+        "schema": "fd-ptx-entry-signature-v1"
+      },
+      "ptx_sha256": "80f4ecbaa919c07f8d6ff017956c0f1aa7a6e860f4b43055ae438eb3e5c9b3f4"
+    },
+    "effort": {
+      "chains_completed": 16,
+      "chains_requested": 16,
+      "converged_local_solves": 0,
+      "energy_only_evaluations": 0,
+      "failed_local_solves": 17,
+      "feasible_candidates_observed": 243,
+      "mc_proposals_completed": 252,
+      "mc_proposals_requested": 32768,
+      "num_modes_requested": 9,
+      "num_modes_written": 9,
+      "total_evaluations": 32768,
+      "total_local_solves": 272,
+      "truncated_local_solves": 255
+    },
+    "executable": "3922f3f8e7de2572e7a860c3e570c560ef8c78618ffba8b87a2403bb816a39e9",
+    "objective": {
+      "cutoff_angstrom": 8.0,
+      "direction": "lower-is-better",
+      "grid_cache": "not-applicable",
+      "grid_nodes": [
+        55,
+        55,
+        55
+      ],
+      "grid_spacing_angstrom": 0.375,
+      "reporting_mode": "Docking",
+      "rotational_weight": 0.05846,
+      "scorer": "vina-pair-reference",
+      "scoring_profile": "vina",
+      "unit": "kcal/mol"
+    },
+    "settings": {
+      "backend": "cuda",
+      "config_sha256": "d1c52c0425259c2503f2e67ac23bd641b6125a89ba9cdaccfe6e1cd943bb8057",
+      "cuda_kernels": "rust",
+      "cuda_mapping": "warp-per-chain",
+      "exhaustiveness": 16,
+      "local_max_evaluations": 128,
+      "mc_steps_per_chain": 2048,
+      "mc_temperature_kcal_mol": 1.2,
+      "num_modes": 9,
+      "optimizer": "opt00",
+      "rmsd_automorphism_count": 1,
+      "rmsd_cutoff_angstrom": 2.0,
+      "rmsd_metric": "direct",
+      "rmsd_metric_exact": true,
+      "rmsd_metric_name": "direct-atom-order-rmsd",
+      "rng_policy": "pcg32-device-splitmix-v1",
+      "search_evaluation_budget": 32768,
+      "search_execution": "resident-mc",
+      "search_strategy": "mc-chains@1",
+      "seed": 44
+    }
+  },
+  "observed_rounds": [
+    3,
+    3
+  ],
+  "projected": {
+    "artifacts": {
+      "poses.pdbqt": "70c2690aafb41e883407287107b669f4c44c0502a3dcd409762d72520ac5e7e8",
+      "poses.sdf": "44d688c3bb22199515ebad2e9f09b112674f552a9f621c17ed91a8b6205dba78",
+      "scores.tsv": "a3915bd3cf2621417cac6e1f610e387d7aea23835dd751d41452eace09c684c6"
+    },
+    "box": {
+      "center_angstrom": [
+        40.301,
+        22.687,
+        55.0105
+      ],
+      "penalty_stiffness": 1000.0,
+      "size_angstrom": [
+        20.162,
+        20.0,
+        20.0
+      ],
+      "source": "box-json"
+    },
+    "device": {
+      "compute_capability": [
+        12,
+        0
+      ],
+      "device_name": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "device_ordinal": 0,
+      "driver_version": 13000,
+      "launch_interface": {
+        "bundled_target": "sm_75",
+        "entry_signature_sha256": "e6ad2ec255edfaa25cee1254ee9b1404d7d8c4c19ae8aa45bc4c8a610b6d1d20",
+        "exported_entry_count": 37,
+        "ptx_isa_version": "7.0",
+        "schema": "fd-ptx-entry-signature-v1"
+      },
+      "ptx_sha256": "80f4ecbaa919c07f8d6ff017956c0f1aa7a6e860f4b43055ae438eb3e5c9b3f4"
+    },
+    "effort": {
+      "chains_completed": 16,
+      "chains_requested": 16,
+      "converged_local_solves": 0,
+      "energy_only_evaluations": 0,
+      "failed_local_solves": 21,
+      "feasible_candidates_observed": 232,
+      "mc_proposals_completed": 250,
+      "mc_proposals_requested": 32768,
+      "num_modes_requested": 9,
+      "num_modes_written": 9,
+      "total_evaluations": 32768,
+      "total_local_solves": 275,
+      "truncated_local_solves": 254
+    },
+    "executable": "3922f3f8e7de2572e7a860c3e570c560ef8c78618ffba8b87a2403bb816a39e9",
+    "objective": {
+      "cutoff_angstrom": 8.0,
+      "direction": "lower-is-better",
+      "grid_cache": "not-applicable",
+      "grid_nodes": [
+        55,
+        55,
+        55
+      ],
+      "grid_projection": "search-box-v1",
+      "grid_spacing_angstrom": 0.375,
+      "reporting_mode": "Docking",
+      "rotational_weight": 0.05846,
+      "scorer": "vina-pair-reference",
+      "scoring_profile": "vina",
+      "steric_control": "projected-mc",
+      "unit": "kcal/mol"
+    },
+    "settings": {
+      "backend": "cuda",
+      "config_sha256": "f65cad9c97d77816f03fa266c6080afb11937884ca223168cbd35a12fed1581a",
+      "cuda_kernels": "rust",
+      "cuda_mapping": "warp-per-chain",
+      "exhaustiveness": 16,
+      "local_max_evaluations": 128,
+      "mc_steps_per_chain": 2048,
+      "mc_temperature_kcal_mol": 1.2,
+      "num_modes": 9,
+      "optimizer": "opt00",
+      "rmsd_automorphism_count": 1,
+      "rmsd_cutoff_angstrom": 2.0,
+      "rmsd_metric": "direct",
+      "rmsd_metric_exact": true,
+      "rmsd_metric_name": "direct-atom-order-rmsd",
+      "rng_policy": "pcg32-device-splitmix-v1",
+      "search_evaluation_budget": 32768,
+      "search_execution": "resident-mc",
+      "search_strategy": "mc-chains@1",
+      "seed": 44
+    }
+  }
+}

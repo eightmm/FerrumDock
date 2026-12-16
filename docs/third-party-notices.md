@@ -22,7 +22,7 @@ crates for other platforms, which this audit did not enumerate.
 `cuda-repr` 0.5.0 (Apache-2.0) at revision
 `32b93c104dc6e6445a9884f8e16f4862f2da951f`. The isolated device lockfile also
 pins `bytemuck` 1.25.2 (Zlib OR Apache-2.0 OR MIT). The PTX SHA-256 is
-`4b3df9aeebebe5ff73c6143403fc1ea4059eec9b9f188e68a1c7c4cb5952ab76`, matching
+`80f4ecbaa919c07f8d6ff017956c0f1aa7a6e860f4b43055ae438eb3e5c9b3f4`, matching
 `kernels/rust-ptx/manifest.json`.
 
 Updated 2026-12-15: both Linux archives carry a verbatim copy of the

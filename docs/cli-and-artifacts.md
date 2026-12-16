@@ -186,6 +186,22 @@ candidate generation, parent selection and the search ledger.
 
 #### Private resident MC audit
 
+Use `--audit-resident-mc-work` for replay diagnosis of a single counted
+CUDA `dock --resident-mc` run with `--search-evaluation-budget`. This
+private switch emits one `FD_RESIDENT_MC_WORK` line per chain after each
+normal completed chunk. The tab-separated JSON payload records the seed,
+zero-based round and chain, scheduled steps, cumulative device counters,
+remaining quota, RNG state and the SHA-256 of current and best pose and
+energy fields in FP32. Compare matching inputs, run settings, binaries,
+PTX and devices. Discard partial logs after a failed run. The first
+different snapshot bounds the divergence to an interval. It cannot
+identify an individual solve inside a multi-step chunk.
+
+The trace reads existing host snapshots without changing the launch or
+archive schedule. It adds synchronous stderr output, so keep traced
+attempts out of performance measurements. The candidate and per-step
+diagnostics below remain incompatible with a counted search.
+
 The diagnostic-only `dock` flag `--audit-resident-mc-candidates` is hidden from
 `--help` and outside the supported CLI. It may be removed without notice.
 The guard admits a single seed with `--backend cuda --resident-mc --search-strategy mc
@@ -710,7 +726,9 @@ types remain unverified. The single-device CR-06 cooperative optimizer test
 failed on the RTX 4070 Ti SUPER and reproduced on the same device.
 [2026-12-10 hardware report](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md)
 
-### Experimental CPU cooperative docking
+<a id="experimental-cpu-cooperative-docking"></a>
+
+### Experimental CPU and CUDA cooperative docking
 
 Use `dock --policy-preset steric-cooperative-v1` on one prepared Vina pair.
 The default independent search stays unchanged. For example, from the
@@ -729,9 +747,38 @@ Use `--seed` for one run. Omit `--mc-steps`. The total evaluation cap must be
 at least 37 to leave two exploration evaluations per walker after reserving
 15% (rounded down) for hard promotion. Each slot starts with two thirds of
 its exploration quota rounded down. The local limit still accepts
-`--local-evals`. CUDA, screening, multi-seed, ensemble, multi-pocket,
+`--local-evals`. Screening, multi-seed, ensemble, multi-pocket,
 restraints, preconditioning, direct refinement and Parquet output are
 unsupported with this preset.
+
+#### Single-device cooperative CUDA docking
+
+For the same prepared pair use `--backend cuda --device-ordinal 0` in
+place of `--backend cpu`, with a fresh output directory. The preset
+selects resident exploration. Omit `--resident-mc`. The cap must be
+below 4,294,967,295. Device or memory admission failures stop the run.
+The CUDA route uses FP32 and separate device and host random streams.
+Do not expect identical CPU and GPU trajectories at the same seed.
+
+`steric_cooperative.resident_epochs` records the estimated resident
+payload, interval launches, interval transfer bytes, synchronized
+checkpoint upload and hard-solve batches (including fresh starts).
+Observation bytes are included in interval readback. The figures exclude
+grid construction, initial uploads and transfers inside the hard solver.
+They do not measure peak VRAM or all process traffic. The recorded
+`search-box-v1` grid projects onto the physical search box. The standard
+independent resident path keeps its existing grid convention.
+
+For controlled benchmarks only, `--benchmark-steric-control` selects
+one of two controls based on the requested search. Both require CUDA,
+a single seed, 16 walkers and an explicit evaluation cap.
+For `--resident-mc` the control projects Vina evaluation onto the
+physical box (`objective.steric_control = projected-mc`).
+For the cooperative preset it submits promotions individually
+(`serial-promotion`). The default cooperative path groups independent
+solves. Both controls use `objective.grid_projection = search-box-v1`
+and have separate configuration hashes. Do not compare a legacy lattice
+run against either as if their numerical configurations were identical.
 
 In `manifest.json`, `configuration.search_strategy` and
 `configuration.search_execution` identify the preset. The
@@ -745,7 +792,32 @@ Fresh restart attempts count toward `mc_proposals_completed`. The receipt
 separates mutation decisions from fresh restarts. Each group records
 accepted or installed poses, rejections and local failures. Installing a
 bank donor costs no evaluations. The hard archive entry count precedes
-final clustering. See the [search contract](search-and-pose-spec.md#steric-cooperative-v1).
+final clustering.
+
+For benchmarks, add `--audit-steric-lineage` to a single-seed CPU or CUDA
+`steric-cooperative-v1` run. Other modes reject this private switch.
+Each eligible hard candidate produces one stderr line beginning with
+`FD_STERIC_LINEAGE`, a tab and a version 1 JSON object. The record gives
+the seed, ligand RNG key, candidate, chain, slot, proposal, original walker,
+event, source, epoch and restart and promotion generations. The
+`search_objective` uses the hard evaluator (`current_level` 0), even when
+the independent ancestor came from a softer `source_level`. Preserve the
+64-bit integer IDs when reading the records.
+
+Use the trace only after a successful command. Match it to the enclosing
+run manifest, check the row count against `hard_archive_entries` and join
+to `scores.tsv` by `candidate_id`. Observation precedes final clustering
+and can include rejected proposals. A new root has a null `parent_id`.
+An unobserved root or a soft parent can be referenced without its own row.
+The lineage switch alone emits no coordinates. Add the private
+`--audit-steric-hard-poses` switch alongside `--audit-steric-lineage` to
+record the ordered heavy-atom serials and coordinates of each eligible
+hard candidate, including those omitted by final selection. Keep stderr
+private when requesting this [coordinate trace](search-and-pose-spec.md#steric-cooperative-v1).
+Invalid trace data or a write error fails the command before result
+publication. The controller counts
+the work internally, but the failed command produces no completed manifest.
+See the [search contract](search-and-pose-spec.md#steric-cooperative-v1).
 
 ### Steric replica-exchange benchmark
 
@@ -1059,9 +1131,12 @@ and digest. On exact recovery of an unfinished run, an unterminated tail is
 archived under `.screen-journal` before appending to the verified prefix.
 Complete corrupt records, mismatched artifact digests, and missing committed
 artifacts cause execution failure. Terminal rows remain
-in manifest order. After partial recovery, batch phase totals include all
-terminal rows and wall time and throughput describe the current invocation.
-The attempt journal accounts for known and unknown prior effort separately.
+in manifest order. After partial recovery, batch phase totals, including
+bucket telemetry, include all terminal rows. Wall time, throughput, the
+top-level grid-cache and batch counters, and `grid_build_failed_ms_total`
+describe the current invocation only. Work an interrupted attempt observed
+stays in the attempt journal, apart from terminal evaluation totals, and
+a prior attempt with unknown effort leaves the combined spend unknown.
 
 Linux local filesystem support uses an exclusive advisory root lock,
 `renameat2(RENAME_NOREPLACE)`, file sync and directory sync. Process-loss

@@ -12,7 +12,7 @@ Latest Rust reference job [46970603756](https://github.com/eightmm/FerrumDock/ac
 
 | Task | Increment | Primary files |
 | --- | --- | --- |
-| A01 | Freeze baseline, capture clean CPU fmt/clippy/test/release and actual test list, including ignored reasons. Reproduce in a clean pinned 1.85.1 environment. | .github/workflows/ci.yml, test harness |
+| A01 | Freeze baseline, capture clean CPU fmt/clippy/test/release and actual test list, including ignored reasons. Reproduce in a clean environment with the pinned host Rust (1.85.1 when this task was written, now 1.100.1 in `rust-toolchain.toml`). | .github/workflows/ci.yml, test harness |
 | A02 | Read prior logs if available and reproduce exact failure; bisect only as necessary. Fix root cause in the owning module, not thresholds/test deletion. Add minimal regression before repair. | affected test/module, coordinate with owner |
 | A03 | Separate deterministic fast CPU lane, full CPU integration, release smoke, optional authorized real-GPU lane, and preparation/benchmark policy. Measure runtime before setting timeout. Ensure selected Rust PTX build provenance and ignored GPU tests are distinct from successful CPU tests. | .github/workflows/*, tools/build-kernels |
 | A04 | Reconcile PROJECT, AGENTS, README, CLI help, release checklist and backlog after verified changes. Mark reference/library/CLI/real GPU separately; historical reports stay immutable. | root docs, docs/README.md, docs/implementation-backlog.md, docs/release-checklist.md |

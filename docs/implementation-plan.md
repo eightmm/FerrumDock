@@ -288,7 +288,7 @@ not sufficient evidence of a complete scorer. See
 ## Completion notes (FD-005 – FD-014)
 
 The linked reports record their measured revisions, commands and settings. The
-single-GPU baseline uses Linux x86_64, Rust 1.85.1, an NVIDIA RTX PRO 6000
+single-GPU baseline was measured with Linux x86_64, Rust 1.85.1 (the current host pin is 1.100.1), an NVIDIA RTX PRO 6000
 Blackwell Max-Q (CC 12.0, driver 580.178.04), and bundled PTX. The
 [release checklist](release-checklist.md) records the validation lanes.
 

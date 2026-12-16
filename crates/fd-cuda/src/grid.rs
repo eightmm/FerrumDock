@@ -176,7 +176,7 @@ fn validate_grid(ordinal: i32, h: FdGridHeaderF32, values: &[f32]) -> Result<(),
 }
 
 /// Validate a grid header and return its total value count.
-fn validate_header(ordinal: i32, h: FdGridHeaderF32) -> Result<usize, CudaError> {
+pub(crate) fn validate_header(ordinal: i32, h: FdGridHeaderF32) -> Result<usize, CudaError> {
     let bad = || CudaError::InvalidInput("invalid receptor grid");
     if ordinal < 0
         || h.num_types != 19
@@ -320,6 +320,25 @@ pub(crate) fn validate_batch(
     Ok(())
 }
 
+// Reserve bit 31 in the sampling copy only. Grid construction, sizes and
+// public callers always see the checked count (19). The device ABI decodes
+// the flag before using the channel count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GridProjection {
+    Lattice,
+    SearchBox,
+}
+
+impl GridProjection {
+    fn sampling_header(self, mut h: FdGridHeaderF32) -> FdGridHeaderF32 {
+        debug_assert_eq!(h.num_types, 19);
+        if self == Self::SearchBox {
+            h.num_types |= 1 << 31;
+        }
+        h
+    }
+}
+
 static NEXT_GRID_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn next_grid_id() -> u64 {
@@ -333,6 +352,7 @@ pub struct GpuReceptorGrid {
     values: std::rc::Rc<crate::CudaBuffer<f32>>,
     header: std::rc::Rc<crate::CudaBuffer<FdGridHeaderF32>>,
     host_header: FdGridHeaderF32,
+    pub(crate) projection: GridProjection,
     profile: CudaScoringProfile,
     build_weights: Option<FdVinaWeightsF32>,
     info: crate::CudaDeviceInfo,
@@ -471,6 +491,7 @@ impl crate::CudaSession {
             values: std::rc::Rc::new(device_values),
             header: std::rc::Rc::new(device_header),
             host_header: header,
+            projection: GridProjection::Lattice,
             profile,
             build_weights: None,
             info: self.info.clone(),
@@ -494,6 +515,40 @@ impl crate::CudaSession {
         weights: FdVinaWeightsF32,
         profile: CudaScoringProfile,
     ) -> Result<(GpuReceptorGrid, PairBatchTiming), CudaError> {
+        self.build_grid_with_projection(
+            header,
+            receptor_sites,
+            weights,
+            profile,
+            GridProjection::Lattice,
+        )
+    }
+
+    /// Hard Vina reference for cooperative search. Clamp interpolation
+    /// to the physical box before applying the original displacement penalty.
+    pub fn build_box_clamped_vina_grid(
+        &self,
+        header: FdGridHeaderF32,
+        receptor_sites: &[FdAtomSiteF32],
+    ) -> Result<(GpuReceptorGrid, PairBatchTiming), CudaError> {
+        let profile = CudaScoringProfile::Vina;
+        self.build_grid_with_projection(
+            header,
+            receptor_sites,
+            profile.default_weights(),
+            profile,
+            GridProjection::SearchBox,
+        )
+    }
+
+    fn build_grid_with_projection(
+        &self,
+        header: FdGridHeaderF32,
+        receptor_sites: &[FdAtomSiteF32],
+        weights: FdVinaWeightsF32,
+        profile: CudaScoringProfile,
+        projection: GridProjection,
+    ) -> Result<(GpuReceptorGrid, PairBatchTiming), CudaError> {
         use std::{sync::Arc, time::Instant};
         let len = validate_grid_build(self.info.ordinal, header, receptor_sites, weights)?;
         let start = Instant::now();
@@ -509,7 +564,7 @@ impl crate::CudaSession {
         if !active_sites.is_empty() {
             sites.copy_from_slice(&active_sites)?;
         }
-        device_header.copy_from_slice(&[header])?;
+        device_header.copy_from_slice(&[projection.sampling_header(header)])?;
         nonfinite_flag.copy_from_slice(&[0])?;
         stream.synchronize()?;
         let htod_ms = transfer.elapsed().as_secs_f64() * 1000.0;
@@ -544,6 +599,7 @@ impl crate::CudaSession {
             values: std::rc::Rc::new(values),
             header: std::rc::Rc::new(device_header),
             host_header: header,
+            projection,
             profile,
             build_weights: Some(weights),
             info: self.info.clone(),
@@ -1352,6 +1408,12 @@ mod tests {
 
     #[test]
     fn grid_build_inputs_are_validated() {
+        let h = header();
+        assert_eq!(GridProjection::Lattice.sampling_header(h), h);
+        let encoded = GridProjection::SearchBox.sampling_header(h);
+        assert_eq!(encoded.num_types, 0x8000_0013);
+        assert!(validate_header(0, encoded).is_err());
+        assert_eq!(h.num_types, 19);
         let w = CudaScoringProfile::Vina.default_weights();
         let site = CudaScoringProfile::Vina.xs_site(0, [0.5; 3]).unwrap();
         assert_eq!(

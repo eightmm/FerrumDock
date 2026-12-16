@@ -12,6 +12,10 @@ description = "FerrumDock bootstrap CLI: plans and numerical reference demonstra
 name = "ferrumdock"
 path = "src/main.rs"
 
+[[example]]
+name = "steric_start_audit"
+test = true
+
 [dependencies]
 fd-core = { path = "../fd-core" }
 fd-chem = { path = "../fd-chem" }
