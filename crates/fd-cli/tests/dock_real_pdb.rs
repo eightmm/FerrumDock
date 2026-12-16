@@ -591,6 +591,61 @@ fn live_gpu_dock_3ptb_resident_mc_produces_feasible_poses() {
         );
         // Two single-step chunks plus eight suffix chunks without the cap.
         let chunks = manifest_effort(&manifest, "batches_executed");
+        if cap == "4097" {
+            let (_observed_owner, observed_dir) = temp_dir("gpu-3ptb-counted-trace");
+            let mut traced = flags.concat();
+            traced.push("--audit-resident-mc-work");
+            let run = dock_box("3ptb", &observed_dir, &traced);
+            assert_success(&run);
+            let other = fs::read_to_string(observed_dir.join("manifest.json")).unwrap();
+            for field in [
+                "total_evaluations",
+                "total_local_solves",
+                "failed_local_solves",
+                "mc_proposals_completed",
+                "batches_executed",
+            ] {
+                assert_eq!(
+                    manifest_effort(&manifest, field),
+                    manifest_effort(&other, field),
+                    "{field}"
+                );
+            }
+            for name in ["poses.pdbqt", "poses.sdf", "scores.tsv"] {
+                assert_eq!(
+                    fs::read(counted_dir.join(name)).unwrap(),
+                    fs::read(observed_dir.join(name)).unwrap(),
+                    "{name}"
+                );
+            }
+            let log = String::from_utf8(run.stderr).unwrap();
+            let rows: Vec<_> = log
+                .lines()
+                .filter_map(|line| line.strip_prefix("FD_RESIDENT_MC_WORK\t"))
+                .collect();
+            assert_eq!(rows.len(), 16 * chunks);
+            let mut spent = [0.; 16];
+            for (i, json) in rows.iter().enumerate() {
+                let mut fields =
+                    into_object(Parser::new(json).parse_document().unwrap(), "work").unwrap();
+                let mut number = |key| take_number(&mut fields, key).unwrap();
+                let chain = i % 16;
+                assert_eq!(number("round"), (i / 16) as f64);
+                assert_eq!(number("chain"), chain as f64);
+                assert_eq!(number("steps"), if i < 32 { 1. } else { 32. });
+                let evaluations = number("evaluations");
+                assert!(evaluations >= spent[chain]);
+                assert_eq!(
+                    evaluations + number("remaining"),
+                    if chain == 0 { 257. } else { 256. }
+                );
+                spent[chain] = evaluations;
+                assert!(
+                    matches!(take(&mut fields, "pose_energy_sha256"), Ok(Value::String(v)) if v.len()==64)
+                );
+            }
+            assert_eq!(spent.iter().sum::<f64>(), 4097.);
+        }
         if cap == "16" {
             assert_eq!(chunks, 1);
             assert_eq!(manifest_effort(&manifest, "mc_proposals_completed"), 0);
