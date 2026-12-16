@@ -27,7 +27,8 @@ class WorkReplay(unittest.TestCase):
     def setUp(self):
         self.effort = dict(total_evaluations=32768, mc_proposals_completed=240,
                            failed_local_solves=0, truncated_local_solves=256,
-                           converged_local_solves=0, total_local_solves=256)
+                           converged_local_solves=0, total_local_solves=256,
+                           energy_only_evaluations=0, feasible_candidates_observed=256)
         self.rows = [interval(i) for i in range(16)]
 
     def test_equal_pose_does_not_hide_initialization_or_proposal_drift(self):
@@ -61,6 +62,9 @@ class WorkReplay(unittest.TestCase):
                     artifacts = []
                     for name in run["artifacts"]:
                         data = name.encode()
+                        if name == "scores.tsv":
+                            data = (b"rank\tcandidate_id\tchain_id\tproposal_index\treported_score\n"
+                                    b"1\t61\t8\t12\t-9.161\n2\t58\t5\t15\t-6.903\n")
                         (base / name).write_bytes(data)
                         artifacts.append(dict(name=name, bytes=len(data),
                                               sha256=hashlib.sha256(data).hexdigest()))
@@ -80,6 +84,17 @@ class WorkReplay(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "control was traced"):
                 replay.compare(*arms)
             control.write_text("")
+            # Two internally valid receipts can disagree only in a lower-ranked pose.
+            base = arms[1] / "second"
+            scores = base / "scores.tsv"
+            data = scores.read_bytes().replace(b"-6.903", b"-6.901")
+            scores.write_bytes(data)
+            receipt = json.loads((base / "manifest.json").read_bytes())
+            entry = next(a for a in receipt["artifacts"] if a["name"] == scores.name)
+            entry["sha256"] = hashlib.sha256(data).hexdigest()
+            (base / "manifest.json").write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(ValueError, "control vs second.*scores.tsv.*rank 2.*reported_score"):
+                replay.compare(*arms)
             (arms[1] / "first" / "poses.sdf").write_bytes(b"truncated")
             with self.assertRaisesRegex(ValueError, "artifact mismatch"):
                 replay.compare(*arms)
@@ -92,6 +107,10 @@ class WorkReplay(unittest.TestCase):
         for bad in (self.rows[:-1], [], self.rows * 2, self.rows[::-1]):
             with self.assertRaises(ValueError):
                 read(bad, self.effort)
+        with self.assertRaisesRegex(ValueError, "extra interval after exhaustion"):
+            read(self.rows + [interval(i, round=1) for i in range(16)], self.effort)
+        with self.assertRaisesRegex(ValueError, "feasible candidate count"):
+            read([interval(0, infeasible=1), *self.rows[1:]], self.effort)
         for fields in (dict(seed=45), dict(rng_inc="00"), dict(exhausted=False),
                        dict(remaining=1), dict(accepted=13), dict(evaluations=2047),
                        dict(truncated_local=17), dict(pose_energy_sha256="bad")):

@@ -41,7 +41,7 @@ def write_json(path, value):
     temp.replace(path)
 
 
-def physical_devices(required):
+def physical_devices(required, *, first_ordinal=0, details=False):
     """Use CUDA's visible ordinals. Two partitions of one board cannot qualify."""
     driver = ctypes.CDLL("libcuda.so.1")
 
@@ -53,10 +53,13 @@ def physical_devices(required):
     check("cuInit", 0)
     count = ctypes.c_int()
     check("cuDeviceGetCount", ctypes.byref(count))
-    if count.value < required:
-        raise ValueError(f"requested {required} GPUs, CUDA exposes {count.value}")
+    if not 0 <= first_ordinal < first_ordinal + required <= count.value:
+        raise ValueError(f"requested {required} GPUs from {first_ordinal}, CUDA exposes {count.value}")
+    version = ctypes.c_int()
+    if details:
+        check("cuDriverGetVersion", ctypes.byref(version))
     devices = []
-    for ordinal in range(required):
+    for ordinal in range(first_ordinal, first_ordinal + required):
         device = ctypes.c_int()
         bus = ctypes.create_string_buffer(32)
         name = ctypes.create_string_buffer(256)
@@ -65,8 +68,15 @@ def physical_devices(required):
         check("cuDeviceGetPCIBusId", bus, len(bus), device)
         check("cuDeviceGetName", name, len(name), device)
         check("cuDeviceGetUuid", ctypes.byref(identifier), device)
-        devices.append(dict(ordinal=ordinal, pci_bus=bus.value.decode(),
-                            uuid=str(uuid.UUID(bytes=bytes(identifier))), name=name.value.decode()))
+        info = dict(ordinal=ordinal, pci_bus=bus.value.decode(),
+                    uuid=str(uuid.UUID(bytes=bytes(identifier))), name=name.value.decode())
+        if details:
+            # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_{MAJOR,MINOR}, as in fd-cuda.
+            major, minor = ctypes.c_int(), ctypes.c_int()
+            check("cuDeviceGetAttribute", ctypes.byref(major), 75, device)
+            check("cuDeviceGetAttribute", ctypes.byref(minor), 76, device)
+            info.update(driver_version=version.value, compute_capability=[major.value, minor.value])
+        devices.append(info)
     if len({d["pci_bus"] for d in devices}) != required:
         raise ValueError("selected CUDA ordinals share a physical PCI device")
     return devices

@@ -80,6 +80,33 @@ class Qualification(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "a differs.*effort"):
             scaling.compare({"a": {"effort": 11}}, {"a": {"effort": 10}})
 
+    def test_selected_cuda_identity_does_not_probe_other_ordinals(self):
+        def assign(ptr, value):
+            ptr._obj.value = value
+            return 0
+
+        with mock.patch.object(scaling.ctypes, "CDLL") as library:
+            driver = library.return_value
+            driver.cuInit.return_value = driver.cuDeviceGetUuid.return_value = 0
+            driver.cuDeviceGetCount.side_effect = lambda p: assign(p, 3)
+            driver.cuDriverGetVersion.side_effect = lambda p: assign(p, 13000)
+            driver.cuDeviceGet.side_effect = assign
+            driver.cuDeviceGetAttribute.side_effect = lambda p, k, d: assign(p, {75: 8, 76: 9}[k])
+            driver.cuDeviceGetPCIBusId.return_value = driver.cuDeviceGetName.return_value = 0
+            for ordinal in (-1, 3):
+                with self.assertRaisesRegex(ValueError, "CUDA exposes"):
+                    scaling.physical_devices(1, first_ordinal=ordinal)
+            result, = scaling.physical_devices(1, first_ordinal=2, details=True)
+            driver.cuDeviceGet.assert_called_once_with(mock.ANY, 2)
+            self.assertEqual((result["ordinal"], result["driver_version"],
+                              result["compute_capability"]), (2, 13000, [8, 9]))
+            self.assertEqual(set(scaling.physical_devices(1)[0]), {"ordinal", "name", "uuid", "pci_bus"})
+            driver.cuDriverGetVersion.assert_called_once()
+            driver.cuDeviceGetAttribute.side_effect = None
+            driver.cuDeviceGetAttribute.return_value = 1
+            with self.assertRaisesRegex(ValueError, "cuDeviceGetAttribute"):
+                scaling.physical_devices(1, details=True)
+
     def test_missing_duplicate_and_unused_devices_fail(self):
         planned = scaling.tasks(2)
         with tempfile.TemporaryDirectory() as tmp:
