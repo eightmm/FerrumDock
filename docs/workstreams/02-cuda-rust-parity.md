@@ -17,7 +17,7 @@ CR-00..07, device/fd-cuda-kernels, bundled Rust PTX and explicit dock --cuda-ker
 | B05 | Compare both profiles and opt00/01 on wider frozen cases with paired starts/seeds, matched evaluation/time and pose-quality frontier. Include warm/cold grid, small and saturated batch, direct symmetry-aware RMSD, validity, all failures. Use explicit backend selection, no silent fallback. | examples/cr08_rust_vs_cpp_bench.rs, WS12 evidence |
 | B06 | Only after owner-reviewed CR-08 promotion: change default in one separate small PR, keep explicit C++ rollback for a release; retire C++ source/PTX separately after reproducible deployment, license and support gates. | docs/cuda-rust-migration.md, CLI defaults, kernel packaging |
 
-Source map: crates/fd-cuda/src/{grid,local_opt,mc,resident_mc,driver}.rs; kernels/fd_cuda_abi.h; device/fd-cuda-kernels/src/{abi,lib}.rs; kernels/rust-ptx/manifest.json. Preserve context-affine handles, validated artifact loading, root Rust 1.85.1 offline CPU build, isolated cuda-oxide toolchain and actual driver compatibility. Do not merge unrelated score, preconditioner or population-search changes into the parity experiment.
+Source map: crates/fd-cuda/src/{grid,local_opt,mc,resident_mc,driver}.rs; kernels/fd_cuda_abi.h; device/fd-cuda-kernels/src/{abi,lib}.rs; kernels/rust-ptx/manifest.json. Preserve context-affine handles, validated artifact loading, root Rust 1.100.1 offline CPU build (the isolated device generator stays on 1.99.1), isolated cuda-oxide toolchain and actual driver compatibility. Do not merge unrelated score, preconditioner or population-search changes into the parity experiment.
 
 ## Acceptance
 
