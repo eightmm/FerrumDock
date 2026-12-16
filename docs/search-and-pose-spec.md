@@ -488,9 +488,12 @@ to the crystal pose.
 For a fixed-cap CPU comparison, pass
 `--arms factorial_h0,factorial_h1,factorial_s0,factorial_s1,steric-cooperative-v1`
 to the `search_policy_bench` example. The four T08 controls keep their
-existing schedules. Compare S1 with the cooperative arm to measure the
-effect of adding checkpoint promotion from the same initial poses.
-Both use the same evaluation cap. Actual call counts can differ.
+existing schedules. A cooperative comparison requires S1 as its paired
+control. Both start from the same poses and use the same evaluation cap.
+S1 spends its promotion reserve at the end. Cooperative v1 can spend
+up to half at the checkpoint, leaving the balance for terminal promotion.
+The comparison measures this reallocation and its effect on subsequent
+search. Actual call counts can differ.
 `benchmarks/search_policy_comparison.py` checks the counts before the
 checkpoint, the promotion reserve and the hard archive size. The promotion
 timer covers each contiguous block separately, so the second exploration

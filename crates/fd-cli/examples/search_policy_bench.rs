@@ -333,6 +333,9 @@ impl Options {
         if o.has_factorial_arms() && o.arms.iter().any(|arm| !arm.is_bank_arm()) {
             return Err("steric bank factorial arms require a standalone factorial panel".into());
         }
+        if o.arms.contains(&Arm::StericCooperative) && !o.arms.contains(&Arm::FactorialS1) {
+            return Err("steric-cooperative-v1 requires the factorial_s1 control".into());
+        }
         if explicit_eval_budgets && !o.time_budgets_ms.is_empty() {
             return Err("--budgets and --time-budgets-ms are mutually exclusive".into());
         }
@@ -1229,7 +1232,6 @@ impl MeasuredEvaluator<'_> {
         let mut results = Vec::with_capacity(starts.len());
         // Each contiguous block has its own clock. The second exploration
         // epoch between promotions must stay in the search accounting.
-        let before_batch = self.calls.get();
         if !promotion {
             self.promotion_started.set(None);
         } else if self.promotion_started.get().is_none() {
@@ -1251,6 +1253,10 @@ impl MeasuredEvaluator<'_> {
             } else {
                 optimize_pose_local_counted(&condition, pose, config, budget)
             };
+            if promotion {
+                self.promotion_calls
+                    .set(self.promotion_calls.get() + (self.calls.get() - before));
+            }
             let result = &counted.result;
             self.local_ms.set(self.local_ms.get() + elapsed_ms(start));
             let interrupted = self.prevented_deadline_calls.get() > deadline_before;
@@ -1344,8 +1350,6 @@ impl MeasuredEvaluator<'_> {
         }
         if let Some((start, previous_ms)) = self.promotion_started.get() {
             self.promotion_ms.set(previous_ms + elapsed_ms(start));
-            self.promotion_calls
-                .set(self.promotion_calls.get() + (self.calls.get() - before_batch));
         }
         Ok(results)
     }
@@ -3052,7 +3056,7 @@ fn run(options: Options) -> AnyResult<()> {
         header.string("common_output_policy", if options.arms.contains(&Arm::StericCooperative) {
             "eligible position-zero hard minima and qualified terminal promotions, plus checkpoint promotions for steric-cooperative-v1 only. Common output uses objective-sorted retained-graph 2A clustering, K=9, no energy window"
         } else if options.has_factorial_arms() { "factorial cells capture eligible position-zero hard minima and qualified terminal hard promotions before native clustering; common output uses objective-sorted retained-graph 2A clustering, K=9, no energy window" } else if options.has_checkpoint_arms() { "geometry-checked hard local outcomes, including Metropolis-rejected proposals; objective-sorted retained-graph 2A clustering, K=9, no energy window; separate from restart banks" } else if options.has_steric_arms() { "geometry-checked hard local outcomes and qualified hard promotions; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window; never feeds back" } else { "all eligible finite feasible local minima, including native-rejected proposals; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window, no pool truncation; never feeds back" });
-        header.string("native_policy_scope", if options.has_factorial_arms() {
+        header.string("native_policy_scope", if options.arms.contains(&Arm::StericCooperative) {
             "16 CPU slots with a shared hard promotion reserve. Only steric-cooperative-v1 can use part of that reserve before restart. Its timer includes the passive lineage observer"
         } else if options.has_checkpoint_arms() { "16 hard-objective MC chains with native output retention; fixed restart slots and per-slot evaluation quotas" } else { "complete untuned policies; MC chain quotas, LGA population with local rate 1, CSA bank and default cutoff schedule differ; native retention remains different" });
         header.string("counter_scope", "independent attempted backend energy+gradient calls including failures; hard cap prevents excess calls; no unmeasured evaluator work");
@@ -3414,6 +3418,12 @@ mod tests {
                 "steric bank factorial arms require a standalone factorial panel"
             );
         }
+        let missing = Options::parse_args(
+            ["--arms", STERIC_COOPERATIVE_V1]
+                .into_iter()
+                .map(String::from),
+        );
+        assert!(missing.err().unwrap().to_string().contains("factorial_s1"));
         assert!(Options::parse_args(
             ["--arms", "factorial_h0,factorial_s1"]
                 .into_iter()
@@ -3639,7 +3649,7 @@ mod tests {
             "factorial_h1",
             "factorial_s0",
             "factorial_s1",
-            STERIC_COOPERATIVE_V1,
+            "steric-cooperative-v1,factorial_s1",
         ] {
             let options = Options::parse_args(
                 [
@@ -3724,6 +3734,7 @@ mod tests {
                     evaluations(run, "common_pool_count")
                 );
                 assert!(bank.contains(r#""cell":"steric-cooperative-v1""#));
+                assert!(run.contains(r#""resolved_native_policy":"steric-cooperative-v1""#));
             } else {
                 assert!(!bank.contains("checkpoint_promotion_joint_evaluations"));
             }
@@ -3888,6 +3899,24 @@ mod tests {
             result.stop_reason,
             fd_optim::mc_search::SearchStopReason::Cancelled
         );
+    }
+
+    #[test]
+    fn interrupted_promotion_charges_only_attempted_evaluations() {
+        let f = tiny_fixture();
+        let mut cohort = f.cohort(42).unwrap();
+        cohort[0].translation = f.system.kinematics.pivot_ref();
+        let cfg = config(&f, &cohort, 42, 128, 8);
+        let cancel = AtomicBool::new(false);
+        let eval = MeasuredEvaluator::new(&f, 2, &cancel).unwrap();
+        let results = eval
+            .measured_local_batch(&cohort[..1], &cfg.local_opt, &[8], 1.0, true)
+            .unwrap();
+        assert!(results[0].result.is_err());
+        assert!(eval.prevented_calls.get() > 0);
+        assert_eq!(eval.failed_local_calls.get(), 2);
+        assert_eq!(eval.promotion_calls.get(), 2);
+        assert_eq!(eval.calls.get(), 2);
     }
 
     #[test]

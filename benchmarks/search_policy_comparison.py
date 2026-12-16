@@ -664,6 +664,8 @@ def validate_records(records):
         arms = tuple(unique(p.get("arms"), "protocol.arms"))
         if set(arms).intersection(BANK_ARMS):
             require(set(arms) <= set(BANK_ARMS), "factorial arms require a standalone panel")
+            require(COOPERATIVE not in arms or FACTORIAL_ARMS[3] in arms,
+                    "cooperative comparison requires the S1 control")
     if p["schema"] == CHECKPOINT_SCHEMA:
         require(set(arms) <= set(CHECKPOINT_ARMS), "unknown checkpoint arm")
         require(p.get("starts") == 16 and p.get("backend") == "single_thread_cpu_fp64_vina_grid",
@@ -1465,6 +1467,8 @@ def self_test():
                 validate_records(records)
 
         def test_cooperative_checkpoint_comparison(self):
+            with self.assertRaisesRegex(ValidationError, "S1 control"):
+                validate_records(self.factorial_panel((COOPERATIVE,)))
             records = self.factorial_panel(BANK_ARMS)
             summary = aggregate(validate_records(records))
             self.assertEqual(len(summary["paired_comparisons"]), 5)
