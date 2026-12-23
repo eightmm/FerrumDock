@@ -1940,6 +1940,28 @@ fn build_rmsd_metric_with_limits(
     }
 }
 
+/// Opt-in post-search pose reranking mode (`--pose-ranking`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PoseRankingMode {
+    #[default]
+    Default,
+    EmpiricalCoreV1,
+    EmpiricalRankV2Fitted,
+}
+
+impl PoseRankingMode {
+    pub(crate) fn parse(raw: &str) -> Result<Self, (u8, String)> {
+        match raw {
+            "default" => Ok(Self::Default),
+            "empirical-core-v1" => Ok(Self::EmpiricalCoreV1),
+            "empirical-rank-v2-fitted" => Ok(Self::EmpiricalRankV2Fitted),
+            other => Err(usage_err(format!(
+                "unsupported --pose-ranking '{other}'; choose default, empirical-core-v1, empirical-rank-v2-fitted"
+            ))),
+        }
+    }
+}
+
 /// Post-search exact CPU direct-mode rescoring or local minimization (`--refine-direct`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RefineDirectMode {
@@ -2044,6 +2066,8 @@ pub(crate) struct SearchOptIns {
     pub(crate) device_diversity: bool,
     pub(crate) resident_csa: bool,
     pub(crate) resident_lga: bool,
+    /// Opt-in experimental post-search empirical pose reranking (`--pose-ranking`).
+    pub(crate) pose_ranking: PoseRankingMode,
     pub(crate) init_sampler: InitSamplerKind,
     pub(crate) precondition: PreconditionKind,
     pub(crate) auto_budget: AutoBudgetPolicy,
@@ -6337,6 +6361,79 @@ impl PreparedDock {
         self.finish_nodes_with_refinement(grid_nodes, run, grid_cache, clock, refine_direct, None)
     }
 
+    /// CPU-only output path; a writer never receives CUDA handles.
+    fn rerank_pose_records_empirical(
+        &self,
+        mode: PoseRankingMode,
+        pose_records: &mut [PoseOutputRecord],
+        pose_refinements: &mut [PoseRefinementRecord],
+    ) -> Result<(), (u8, String)> {
+        use fd_chem::descriptors::{build_receptor_chem_cache, build_static_chem_topology};
+        use fd_core::MolecularKinematics;
+        use fd_scoring::empirical::{
+            EmpiricalEvalScratch, EmpiricalScoringProfile, HydrogenGeometryMode,
+            PreparedEmpiricalEvaluator,
+        };
+        use fd_scoring::PreparedDirectEvaluator;
+
+        let profile = match mode {
+            PoseRankingMode::Default => return Ok(()),
+            PoseRankingMode::EmpiricalCoreV1 => EmpiricalScoringProfile::core_v1(),
+            PoseRankingMode::EmpiricalRankV2Fitted => {
+                EmpiricalScoringProfile::rank_v2_fitted().map_err(exec_err)?
+            }
+        };
+        let h_mode = HydrogenGeometryMode::Explicit;
+        let rec_cache = build_receptor_chem_cache(&self.receptor, h_mode, 8.0)
+            .map_err(|e| exec_err(format!("empirical receptor cache: {e}")))?;
+        let lig_topo = build_static_chem_topology(&self.ligand, h_mode)
+            .map_err(|e| exec_err(format!("empirical ligand descriptors: {e}")))?;
+        let emp_eval = PreparedEmpiricalEvaluator::new(&rec_cache, &lig_topo, profile, h_mode)
+            .map_err(exec_err)?;
+        let mut scratch = EmpiricalEvalScratch::new(&lig_topo);
+
+        let mut base_sys = self.system.clone();
+        let mut scored: Vec<(usize, f64)> = Vec::with_capacity(pose_records.len());
+        for (idx, rec) in pose_records.iter().enumerate() {
+            base_sys.kinematics = MolecularKinematics::new(rec.coords.clone(), Vec3::ZERO, vec![])
+                .map_err(exec_err)?;
+            let direct = PreparedDirectEvaluator::new(&base_sys)
+                .map_err(exec_err)?
+                .evaluate_pose(&Pose::identity(0))
+                .map_err(exec_err)?;
+            let emp = emp_eval
+                .evaluate_energy(&rec.coords, Some(direct.breakdown), &mut scratch)
+                .map_err(exec_err)?;
+            if !emp.valid || !emp.empirical_total.is_finite() {
+                return Err(exec_err("empirical pose ranking produced non-finite score"));
+            }
+            scored.push((idx, emp.empirical_total));
+        }
+
+        // Stable sort by ascending empirical total; exact ties preserve original order.
+        scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        let new_records: Vec<PoseOutputRecord> = scored
+            .iter()
+            .enumerate()
+            .map(|(new_rank, &(old_idx, _))| {
+                let mut rec = pose_records[old_idx].clone();
+                rec.rank = new_rank + 1;
+                rec
+            })
+            .collect();
+        pose_records.clone_from_slice(&new_records);
+
+        if pose_refinements.len() == pose_records.len() {
+            let new_refs: Vec<PoseRefinementRecord> = scored
+                .iter()
+                .map(|&(old_idx, _)| pose_refinements[old_idx])
+                .collect();
+            pose_refinements.clone_from_slice(&new_refs);
+        }
+        Ok(())
+    }
+
     /// Write `poses.*`, `scores.tsv` and `manifest.json` atomically. A search
     /// without a feasible pose writes `scores.tsv` and a `no_valid_pose`
     /// manifest and returns an execution error.
@@ -6646,8 +6743,8 @@ impl PreparedDock {
         let rotor_weight = profile_for(cfg.scoring.profile()).rotor_weight();
 
         let (
-            pose_records,
-            pose_refinements,
+            mut pose_records,
+            mut pose_refinements,
             direct_refine_evaluations,
             refine_direct_ms,
             best_grid_reported_score,
@@ -6729,6 +6826,15 @@ impl PreparedDock {
             optimizer: cfg.optimizer.as_str().to_owned(),
             seed: cfg.seed,
         };
+
+        // Opt-in experimental empirical pose reranking (zero work when Default).
+        if cfg.opt_ins.pose_ranking != PoseRankingMode::Default && !pose_records.is_empty() {
+            self.rerank_pose_records_empirical(
+                cfg.opt_ins.pose_ranking,
+                &mut pose_records,
+                &mut pose_refinements,
+            )?;
+        }
 
         let write_start = Instant::now();
         let (pdbqt_text, sdf_text, tsv_text) = FinishStageTimings::measure(
@@ -8374,6 +8480,7 @@ fn parse_search_opt_ins(
         device_diversity: false,
         resident_csa: false,
         resident_lga: false,
+        pose_ranking: PoseRankingMode::Default,
         restraints,
         init_sampler,
         precondition,
@@ -8420,6 +8527,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--scoring",
         "--refine-direct",
         "--refine-top-k",
+        "--pose-ranking",
         "--restraints-json",
         "--init-sampler",
         "--precondition",
@@ -8729,6 +8837,18 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     let mut opt_ins = parse_search_opt_ins(&values, backend, optimizer, init_sampler)?;
     opt_ins.resident_csa = resident_csa;
     opt_ins.resident_lga = resident_lga;
+    let pose_ranking = PoseRankingMode::parse(
+        values
+            .get("--pose-ranking")
+            .map(String::as_str)
+            .unwrap_or("default"),
+    )?;
+    if pose_ranking != PoseRankingMode::Default && scoring != ScoringKind::Vina {
+        return Err(usage_err(
+            "--pose-ranking empirical profiles require --scoring vina",
+        ));
+    }
+    opt_ins.pose_ranking = pose_ranking;
     opt_ins.device_diversity = validate_device_diversity(
         flag_set.contains("--device-diversity"),
         backend,

@@ -1,0 +1,34 @@
+//! Opt-in experimental empirical scoring framework (clean-room Apache-2.0).
+//!
+//! Independently implements standard published biophysical interaction terms
+//! (directional hydrogen bonding, aromatic pi-stacking and cation-pi,
+//! delocalized ionic salt bridges, saturated hydrophobic contacts, periodic
+//! ligand torsion strain, optional soft-core vdW/electrostatics, unsatisfied
+//! buried polar penalty, and halogen bonding) with exact FP64 analytic
+//! Cartesian gradients and zero heap allocations in inner evaluation loops.
+//!
+//! Existing Vina, Vinardo, and AD4 scoring paths are completely untouched and
+//! incur zero overhead when this module is not invoked.
+
+pub mod descriptors;
+pub mod evaluator;
+pub mod profile;
+pub mod terms;
+
+#[cfg(test)]
+mod tests;
+
+pub use descriptors::{
+    AcceptorSite, AromaticRing, ChargeGroup, ChargeSource, ChemAtomDescriptor, ChemElement,
+    DescriptorProvenance, DonorSite, DynamicChemFrame, Hybridization, HybridizationSource,
+    HydrogenGeometryMode, ReceptorChemCache, ResidueRole, StaticChemTopology, TorsionClass,
+    TorsionTermSpec, UnsupportedChemFlag, CHEM_DESC_SCHEMA,
+};
+pub use evaluator::{
+    EmpiricalEvalScratch, EmpiricalTermBreakdown, PreparedEmpiricalEvaluator,
+    EMPIRICAL_FEATURE_COUNT, EMPIRICAL_FEATURE_NAMES,
+};
+pub use profile::{
+    EmpiricalScoreUnit, EmpiricalScoringProfile, EmpiricalTermParams, EmpiricalTermWeights,
+    EMPIRICAL_PROFILE_SCHEMA,
+};

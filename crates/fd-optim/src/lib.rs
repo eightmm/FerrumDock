@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adaptive_search;
 pub mod cache;
 pub mod checkpoint;
 pub mod conformer;

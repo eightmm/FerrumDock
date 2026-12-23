@@ -19,6 +19,7 @@ pub mod ad4_pose;
 pub mod bonded;
 mod cpu_budget;
 pub mod custom;
+pub mod empirical;
 pub mod grid;
 pub mod grid_binning;
 pub mod interaction_fingerprint;

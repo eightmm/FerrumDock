@@ -111,6 +111,7 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   [--policy-preset legacy@1|resident-wide@1|steric-cooperative-v1]
                   [--device-ordinal N] [--spacing ANGSTROM]
                   [--refine-direct none|rescore|minimize] [--refine-top-k N]
+                  [--pose-ranking default|empirical-core-v1|empirical-rank-v2-fitted]
                   [--restraints-json PATH] [--init-sampler random|halton] [--overwrite]
                   [--search-evaluation-budget N]
                   (search budget is for single-pair, single-seed CPU Vina or Vinardo MC, or explicitly selected CUDA resident MC with Vina.

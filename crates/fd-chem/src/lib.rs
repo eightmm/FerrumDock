@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ad4;
+pub mod descriptors;
 pub mod document;
 pub mod ensemble;
 pub mod gateway;
