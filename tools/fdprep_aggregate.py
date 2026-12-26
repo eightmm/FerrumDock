@@ -55,6 +55,12 @@ SCORES_REQUIRED_COLS = (
     'box_penalty',
     'feasible',
 )
+VALID_TASK_STATUSES = ('completed', 'failed', 'cancelled')
+DOF_DIGEST_KEYS = (
+    'result_db_tasks_sha256',
+    'result_db_molecules_sha256',
+    'result_db_poses_sha256',
+)
 SCIENTIFIC_NOTICE = (
     'Docking scores alone do NOT establish stereoisomer or tautomer thermodynamic '
     'populations, relative internal tautomer free energies (delta_G_taut), or pKa states. '
@@ -96,6 +102,14 @@ def _parse_finite(text: str, field: str, context: str) -> float:
     if not math.isfinite(value):
         raise ValueError(f'{context}: non-finite {field}: {text!r}')
     return value
+
+
+def _is_exact_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def load_state_library_receipt(path: Path) -> tuple[dict, str]:
@@ -191,7 +205,9 @@ def _load_result_db_via_pyarrow(parquet_path: Path) -> dict[str, dict]:
         raise ValueError(f'results.parquet missing required columns: {sorted(required - cols)}')
     by_id = {}
     for row in table.to_pylist():
-        tid = str(row['task_id'])
+        tid = row['task_id']
+        if not isinstance(tid, str) or not tid:
+            raise ValueError(f'results.parquet invalid task_id {tid!r}')
         if tid in by_id:
             raise ValueError(f'results.parquet duplicate task_id {tid!r}')
         by_id[tid] = row
@@ -239,32 +255,75 @@ def load_screen_summary(screen_dir: Path, *, binary: str | None = None,
         raise ValueError('invalid or unsupported batch manifest format')
     dof = header.get('result_db_format') == 'dof-v1'
     parts = [screen_dir / (name + '.parquet') for name in ('tasks', 'molecules', 'poses')]
-    if dof and (has_result_db or not all(p.is_file() and not p.is_symlink() for p in parts)):
+    if dof and (has_result_db or parquet_path.is_symlink()
+                or not all(p.is_file() and not p.is_symlink() for p in parts)):
         raise ValueError('incomplete or mixed DOF result database')
-    if not dof and any(p.exists() for p in parts):
+    if not dof and (any(p.exists() or p.is_symlink() for p in parts)
+                    or any(key in header for key in DOF_DIGEST_KEYS)):
         raise ValueError('DOF result files require a dof-v1 batch manifest')
-    result_db_sha = _sha256_file(parquet_path) if has_result_db else None
-    if (has_result_db or 'result_db_sha256' in header) and (
+    if dof and any(p.stat().st_size == 0 for p in parts):
+        raise ValueError(f'empty DOF parquet table in {screen_dir}')
+    result_db_sha = _sha256_file(parquet_path) if has_result_db and not parquet_path.is_symlink() else None
+    if (has_result_db or parquet_path.is_symlink() or 'result_db_sha256' in header) and (
             not has_result_db or parquet_path.is_symlink() or result_db_sha != header.get('result_db_sha256')):
         raise ValueError('results.parquet does not match batch manifest')
     if has_result_db and parquet_path.stat().st_size == 0:
         raise ValueError(f'empty results.parquet in {screen_dir}')
 
-    raw_rows = []
+    parsed_rows = []
     seen_ids = set()
     with summary_path.open('r', encoding='utf-8', newline='') as stream:
         reader = csv.DictReader(stream, delimiter='\t')
-        if reader.fieldnames is None or not set(SUMMARY_REQUIRED_COLS) <= set(reader.fieldnames):
+        if (reader.fieldnames is None
+                or len(set(reader.fieldnames)) != len(reader.fieldnames)
+                or not set(SUMMARY_REQUIRED_COLS) <= set(reader.fieldnames)):
             raise ValueError(f'batch_summary.tsv missing required columns: {SUMMARY_REQUIRED_COLS}')
         for idx, row in enumerate(reader, 1):
-            tid = (row.get('task_id') or '').strip()
+            if None in row or None in row.values():
+                raise ValueError(f'batch_summary.tsv row {idx}: malformed column count')
+            tid = row['task_id'].strip()
             if not tid:
                 raise ValueError(f'batch_summary.tsv row {idx}: empty task_id')
             if tid in seen_ids:
                 raise ValueError(f'batch_summary.tsv row {idx}: duplicate task_id {tid!r}')
+            status = row['status'].strip()
+            if status not in VALID_TASK_STATUSES:
+                raise ValueError(f'batch_summary.tsv row {idx} ({tid!r}): unsupported status {status!r}')
+            failure_kind = row['failure_kind'].strip()
+            modes_written = int(row['modes_written'].strip())
+            total_evals = int(row['total_evaluations'].strip())
+            total_ms = _parse_finite(row['total_ms'].strip(), 'total_ms', f'task {tid!r}')
+            if modes_written < 0 or total_evals < 0 or total_ms < 0:
+                raise ValueError(f'batch_summary.tsv row {idx} ({tid!r}): negative task metric')
+            best_score_text = row['best_reported_score'].strip()
+            if status == 'completed':
+                if failure_kind:
+                    raise ValueError(f'task {tid!r}: completed task has failure_kind {failure_kind!r}')
+                best_score = _parse_finite(best_score_text, 'best_reported_score', f'task {tid!r}')
+                if modes_written < 1:
+                    raise ValueError(f'task {tid!r}: completed task wrote zero modes')
+            else:
+                if best_score_text not in ('', 'NA'):
+                    raise ValueError(
+                        f'task {tid!r}: non-completed task has best_reported_score {best_score_text!r}'
+                    )
+                if modes_written != 0:
+                    raise ValueError(f'task {tid!r}: non-completed task wrote {modes_written} modes')
+                best_score = None
             seen_ids.add(tid)
-            raw_rows.append(row)
-    if not raw_rows:
+            parsed_rows.append(dict(
+                task_id=tid,
+                status=status,
+                failure_kind=failure_kind,
+                best_reported_score=best_score,
+                modes_written=modes_written,
+                total_evaluations=total_evals,
+                grid_cache=row['grid_cache'].strip(),
+                total_ms=total_ms,
+                out_dir=row['out_dir'].strip(),
+                message=row['message'].strip(),
+            ))
+    if not parsed_rows:
         raise ValueError('batch_summary.tsv has zero task rows')
 
     # Determine layout and optional result-db score source.
@@ -272,18 +331,21 @@ def load_screen_summary(screen_dir: Path, *, binary: str | None = None,
     exported_scores = None
     if dof or has_result_db:
         tasks = header.get('tasks')
-        if (not isinstance(tasks, list) or len(tasks) != len(raw_rows)
-                or any(not isinstance(t, dict) for t in tasks)
-                or {t.get('task_id') for t in tasks} != seen_ids):
+        if (not isinstance(tasks, list) or len(tasks) != len(parsed_rows)
+                or any(not isinstance(t, dict) or not isinstance(t.get('task_id'), str) for t in tasks)
+                or {t['task_id'] for t in tasks} != seen_ids):
             raise ValueError('database manifest task IDs disagree with batch_summary.tsv')
         by_id = {t['task_id']: t for t in tasks}
-        for row in raw_rows:
+        for row in parsed_rows:
             task = by_id[row['task_id']]
             score = task.get('best_reported_score')
             if (task.get('status') != row['status'] or task.get('failure_kind') != row['failure_kind']
-                    or task.get('modes_written') != int(row['modes_written'])
-                    or task.get('total_evaluations') != int(row['total_evaluations'])
-                    or (row['status'] == 'completed' and score != float(row['best_reported_score']))
+                    or not _is_exact_int(task.get('modes_written'))
+                    or task['modes_written'] != row['modes_written']
+                    or not _is_exact_int(task.get('total_evaluations'))
+                    or task['total_evaluations'] != row['total_evaluations']
+                    or (row['status'] == 'completed'
+                        and (not _is_finite_number(score) or float(score) != row['best_reported_score']))
                     or (row['status'] != 'completed' and score is not None)):
                 raise ValueError('database manifest task disagrees with batch_summary.tsv')
         completed = {t['task_id'] for t in tasks if t['status'] == 'completed'}
@@ -292,7 +354,7 @@ def load_screen_summary(screen_dir: Path, *, binary: str | None = None,
         if not resolved_bin:
             raise ValueError('DOF aggregation requires --binary ferrumdock for native verification')
         hashes = {p.stem: _sha256_file(p) for p in parts}
-        if any(header.get(f'result_db_{k}_sha256') != v for k,v in hashes.items()):
+        if any(header.get(f'result_db_{k}_sha256') != v for k, v in hashes.items()):
             raise ValueError('DOF table SHA-256 mismatch')
         result_db_sha = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
         if not completed:
@@ -308,10 +370,16 @@ def load_screen_summary(screen_dir: Path, *, binary: str | None = None,
         else:
             resolved_bin = shutil.which(binary) if binary else None
             if resolved_bin:
-                exported_scores = _load_result_db_scores_via_export(screen_dir, resolved_bin, len(completed), export_timeout)
-                if set(exported_scores) != completed:
-                    raise ValueError('exported IDs disagree with batch manifest')
-                layout = 'result-db-ferrumdock-export'
+                if completed:
+                    exported_scores = _load_result_db_scores_via_export(
+                        screen_dir, resolved_bin, len(completed), export_timeout,
+                    )
+                    if set(exported_scores) != completed:
+                        raise ValueError('exported IDs disagree with batch manifest')
+                    layout = 'result-db-ferrumdock-export'
+                else:
+                    # `ferrumdock export` cannot inspect an all-failed DB; keep provenance honest.
+                    layout = 'result-db-batch-summary'
             else:
                 if binary:
                     raise ValueError('requested native exporter not found')
@@ -320,23 +388,17 @@ def load_screen_summary(screen_dir: Path, *, binary: str | None = None,
         layout = 'tasks-tsv'
 
     rows_by_id = {}
-    for row in raw_rows:
-        tid = (row.get('task_id') or '').strip()
-        status = (row.get('status') or '').strip()
-        failure_kind = (row.get('failure_kind') or '').strip()
-        modes_written = int((row.get('modes_written') or '0').strip())
-        total_evals = int((row.get('total_evaluations') or '0').strip())
-        total_ms = _parse_finite((row.get('total_ms') or '0').strip(), 'total_ms', f'task {tid!r}')
-        out_dir_rel = (row.get('out_dir') or '').strip()
-        message = (row.get('message') or '').strip()
-
-        best_score = None
+    for row in parsed_rows:
+        tid = row['task_id']
+        status = row['status']
+        failure_kind = row['failure_kind']
+        modes_written = row['modes_written']
+        total_evals = row['total_evaluations']
+        out_dir_rel = row['out_dir']
+        best_score = row['best_reported_score']
         scores_detail = None
-        if status == 'completed':
-            best_score = _parse_finite(row['best_reported_score'], 'best_reported_score', f'task {tid!r}')
-            if modes_written < 1:
-                raise ValueError(f'task {tid!r}: completed task wrote zero modes')
 
+        if status == 'completed':
             if layout == 'tasks-tsv':
                 if Path(tid).name != tid or tid in ('.', '..') or (out_dir_rel and Path(out_dir_rel) != Path('tasks') / tid):
                     raise ValueError('unexpected task score path')
@@ -353,10 +415,15 @@ def load_screen_summary(screen_dir: Path, *, binary: str | None = None,
                 if tid not in parquet_rows:
                     raise ValueError(f'task {tid!r}: missing from results.parquet')
                 prow = parquet_rows[tid]
-                if str(prow['status']) != status or int(prow['modes_written']) != modes_written:
+                if (prow.get('status') != status
+                        or (prow.get('failure_kind') or '') != failure_kind
+                        or not _is_exact_int(prow.get('modes_written'))
+                        or prow['modes_written'] != modes_written
+                        or not _is_exact_int(prow.get('total_evaluations'))
+                        or prow['total_evaluations'] != total_evals):
                     raise ValueError(f'task {tid!r}: results.parquet disagrees with batch_summary.tsv')
                 p_best = prow.get('best_score')
-                if p_best is None or not math.isfinite(float(p_best)) or abs(float(p_best) - best_score) > 1e-5:
+                if not _is_finite_number(p_best) or abs(float(p_best) - best_score) > 1e-5:
                     raise ValueError(f'task {tid!r}: results.parquet best_score disagrees with batch_summary.tsv')
                 stext = prow.get('scores_tsv')
                 if not stext:
@@ -373,22 +440,17 @@ def load_screen_summary(screen_dir: Path, *, binary: str | None = None,
         elif layout == 'result-db-pyarrow':
             if tid not in parquet_rows:
                 raise ValueError(f'task {tid!r}: failed task missing from results.parquet')
-            if str(parquet_rows[tid]['status']) != status:
-                raise ValueError(f'task {tid!r}: results.parquet status disagrees with batch_summary.tsv')
+            prow = parquet_rows[tid]
+            if (prow.get('status') != status
+                    or (prow.get('failure_kind') or '') != failure_kind
+                    or not _is_exact_int(prow.get('modes_written'))
+                    or prow['modes_written'] != modes_written
+                    or not _is_exact_int(prow.get('total_evaluations'))
+                    or prow['total_evaluations'] != total_evals
+                    or prow.get('best_score') is not None):
+                raise ValueError(f'task {tid!r}: results.parquet failed task disagrees with batch_summary.tsv')
 
-        rows_by_id[tid] = dict(
-            task_id=tid,
-            status=status,
-            failure_kind=failure_kind,
-            best_reported_score=best_score,
-            modes_written=modes_written,
-            total_evaluations=total_evals,
-            grid_cache=(row.get('grid_cache') or '').strip(),
-            total_ms=total_ms,
-            out_dir=out_dir_rel,
-            message=message,
-            scores_detail=scores_detail,
-        )
+        rows_by_id[tid] = dict(row, scores_detail=scores_detail)
 
     if layout == 'result-db-pyarrow' and set(parquet_rows) != set(rows_by_id):
         raise ValueError('results.parquet task_id set disagrees with batch_summary.tsv')
