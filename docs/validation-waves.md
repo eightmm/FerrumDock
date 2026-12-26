@@ -168,6 +168,20 @@ The overlap owner now keeps one weak reuse slot per admitted receptor path (up t
 
 All ten pairs favored B. Bootstrap: 10,000 replicates, each drawing 10 pairs with replacement, seed 20261226. Device-wide usage medians were 50,465–50,471 MiB; not an exclusive GPU or warm-resident result. Summed preparation is neither a wall-time breakdown nor empirical reranking time. Do not multiply this result by the prior overlap improvement: the combined switch requires its own matched test. `Overlap2-ABBA1-report/{launches.csv,summary.json}`; replay of the prior same-build Overlap1 comparison still produced identical reports.
 
+### Overlap2 combined switch — direct 1k ABBA
+
+`Overlap2-direct1`, same clean 58cd8dc2 binary for both arms. A = synchronous input verification, B = `--verify-overlap 16 --verify-overlap-receptors 4` with weak reuse. The 1,000-task four-receptor roster, warm-up and scientific settings match the fixed-policy test above. This measures the combined change directly. All 20 cold launches matched per-ID results, effort and input verification counts; 2,044,349,731 evaluations, 3,000 stored poses, 998,750 failed local solves and zero failed tasks per launch. Replaying with the refactored `overlap_pairs.py` produced byte-identical launch CSV and summary JSON.
+
+| Median | A | B | Median paired change, 95% interval |
+|---|---:|---:|---:|
+| tasks/s | 28.085 | 35.013 | +24.74% [24.44, 25.02] |
+| wall s | 35.606 | 28.561 | −19.83% [−20.01, −19.64] |
+| first visible commit s | 1.797 | 1.234 | −31.19% [−31.49, −30.81] |
+| sampled RSS MiB | 240.10 | 191.58 | −20.31% [−21.15, −19.47] |
+| sampled process VRAM MiB | 982 | 884 | −9.98% [−9.98, −9.98] |
+
+Ten of ten wins, five ABBA blocks, 10,000 paired bootstrap replicates (seed 20261226). Median summed preparation 3.993 → 1.577 s and pipeline overhead 7.924 → 2.930 s; summed search 23.028 → 23.373 s. Median within-run task p95 31.214 → 31.115 ms. This exceeds 20% on the monitored cold throughput comparison only. It is not a warm resident or kernel gate, nor 40 tasks/s. Device-wide median usage per launch 50,467–50,567 MiB; no exclusivity claim. See `Overlap2-direct1-report`.
+
 ### Overlap2 CPU baseline and replay hardening
 
 Detached `58cd8dc28867ee451f0fbfffd1d045d12f883c78`, tree `9a7bec0349ef399a8a54e8f9baaf2b74f49d716b`, separate `target-Overlap2-cpu`, Rust 1.100.1, locked/offline: fmt, workspace all-target clippy with warnings denied, workspace tests, examples fd009_optimizer_bench, search_policy_bench, p5_search_bench and staged_search, CLI status/help passed. `Overlap2-cpu.log` SHA-256 `f5827ec7fe535137a15cc6d7cc96b829b3f66705014a1a9f1075bc6f5720e369` contains 92 test summaries: 1,347 passed, zero failed, 104 ignored. This does not qualify the ignored GPU tests.
