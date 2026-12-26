@@ -6,6 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'empirical_scoring'))
 from compare_overlap import compare
+from overlap_pairs import order, validate_receipt
 from cpu_cache_pairs import paired
 from recovery_wave import by_task, validate_execution
 from speed55 import signature
@@ -15,6 +16,30 @@ from verify_scale import check_inputs, verify_roster, digest
 
 
 class WaveControls(unittest.TestCase):
+    def test_paired_order_and_receipts_fail_closed(self):
+        lines = [f'time {i//2+1} {mode}' for i, mode in enumerate(['inline','overlap','overlap','inline']*5)]
+        order(lines)
+        for bad in (lines[:-1], lines[::-1], [*lines, lines[-1]]):
+            with self.assertRaises(ValueError):
+                order(bad)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'1000').mkdir()
+            for path in ('plan.json', 'verified.jsonl', '1000/results.parquet'):
+                (root/path).write_text(path)
+            identity = dict(binary='b', ptx='p', library='l', roster='r')
+            record = dict(roster='r', n=1000, receptor_count=4, effort={'calls': 2},
+                          sha256=digest(root/'1000/results.parquet'))
+            proof = dict(identity, source_verified=True, multi=True, reports=[record],
+                         plan_sha256=digest(root/'plan.json'), records_sha256=digest(root/'verified.jsonl'))
+            self.assertEqual(validate_receipt(root, 1000, identity, proof), record['effort'])
+            for field in ('binary', 'ptx', 'library', 'source_verified', 'plan_sha256', 'records_sha256'):
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    validate_receipt(root, 1000, identity, dict(proof, **{field: False}))
+            (root/'1000/results.parquet').write_text('changed')
+            with self.assertRaises(ValueError):
+                validate_receipt(root, 1000, identity, proof)
+
     def test_compare_overlap_requires_matched_work_before_timing(self):
         ident = dict(binary='same', roster='fixed')
         rows = {'a': ['hash', {'total_evaluations': 50}]}

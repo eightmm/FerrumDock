@@ -1,0 +1,76 @@
+"""Audit alternating same-build verification controls including across-pair drift."""
+import argparse
+import csv
+import json
+from pathlib import Path
+from statistics import median
+
+from compare_overlap import compare, inspect, require, sha
+from cpu_cache_pairs import paired
+
+
+def order(lines):
+    actual = [line.split()[1:] for line in lines]
+    expected = [[str(i), mode] for i in range(1, 11) for mode in
+                (('inline', 'overlap') if i % 2 else ('overlap', 'inline'))]
+    require(actual == expected, 'wrong ABBA order or missing launches')
+
+
+def validate_receipt(root, size, identity, proof):
+    require(proof['source_verified'] and proof['multi'] and
+            proof['plan_sha256'] == sha(root/'plan.json') and
+            proof['records_sha256'] == sha(root/'verified.jsonl') and
+            all(proof[k] == identity[k] for k in ('binary', 'ptx', 'library')), 'stale verifier receipt')
+    report, = proof['reports']
+    require(report['roster'] == identity['roster'] and report['n'] == size and
+            report['receptor_count'] == 4 and report['sha256'] == sha(root/str(size)/'results.parquet'),
+            'wrong result receipt')
+    return report['effort']
+
+
+def analyze(root, reader, size):
+    order((root/'order.log').read_text().splitlines())
+    reference = None
+    pairs, metrics = [], []
+    for i in range(1, 11):
+        runs = []
+        for mode in ('inline', 'overlap'):
+            path = root/f'{i}-{mode}'
+            run = inspect(path, reader, size, mode == 'overlap')
+            proof = json.loads((root/f'{i}-{mode}.json').read_text())
+            effort = validate_receipt(path, size, run[0], proof)
+            science = (run[0], run[1], effort)
+            if reference is None:
+                reference = science
+            require(reference == science, f'{i} {mode}: across-launch scientific drift')
+            with (path/f'{size}.gpu.csv').open() as stream:
+                samples = list(csv.reader(stream))[1:]
+            require(samples and all(len(s) == 6 for s in samples), 'missing GPU telemetry')
+            telemetry = {key: median(float(s[col]) for s in samples) for col, key in enumerate(
+                ('sm_mhz', 'power_w', 'temperature_c', 'utilization_pct', 'device_used_mib'), 1)}
+            metrics.append(dict(pair=i, policy=mode, **run[2], samples=len(samples), **telemetry))
+            runs.append(run)
+        result = compare(*runs)
+        require(result == json.loads((root/f'pair-{i}.json').read_text()), 'pair replay drift')
+        pairs.append(dict(A=result['inline'], B=result['overlap']))
+    stats = {k: paired(pairs, k) for k in ('throughput', 'wall_ms', 'peak_rss_mib',
+                                           'peak_process_vram_mib', 'first_visible_journal_commit_s')}
+    return metrics, dict(identity=reference[0], effort_per_launch=reference[2], tasks=size,
+                         launches=len(metrics), baseline='inline', candidate='overlap',
+                         wins=sum(r['B']['wall_ms'] < r['A']['wall_ms'] for r in pairs), stats=stats)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ('root', 'reader', 'out'):
+        parser.add_argument(key, type=Path)
+    parser.add_argument('--size', type=int, default=1000)
+    args = parser.parse_args()
+    rows, summary = analyze(args.root, args.reader.resolve(), args.size)
+    args.out.mkdir()
+    with (args.out/'launches.csv').open('x') as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    (args.out/'summary.json').write_text(json.dumps(summary, allow_nan=False, indent=2)+'\n')
+    print(summary['wins'], summary['stats'])

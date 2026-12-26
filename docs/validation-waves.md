@@ -120,6 +120,20 @@ R0 `multirec2` (1k) and `multirec3` (10k/100k) are synchronous, with each succes
 
 The first Overlap1 invocation resolved the library relative to the detached checkout and failed before any docking (`Overlap1-inline.log`). Use **absolute** paths for LOCAL, READER, the PyArrow environment and library. The clean 41ffda83 `Overlap1b` retry matched all 1,000 signatures and 2,044,349,731 evaluations, 2,000 checks per arm. Synchronous vs overlapped: 34.528/30.635 s (28.962/32.642 tasks/s, +12.71%), sampled process VRAM 982/884 MiB. This is one pilot pair, not an adoption gate. Its fixture paths differ from R0 and the new policy also changes wave width.
 
+### Overlap1 ABBA — ten paired 1k measurements
+
+`overlap_pairs.py Overlap1-ABBA1 READER NEW_OUT` checks five ABBA blocks, original-source verification receipts and matching per-ID science across all 20 launches, not just within pairs. A = inline; B = `--verify-overlap 16 --verify-overlap-receptors 4`. Both used the clean 41ffda83 binary, RTX PRO 6000 Blackwell Max-Q, seed 42 and four alternating receptor/box pairs. Each monitored cold process follows a separate 32-task warm-up process. The pilot is excluded. The same 1,000 ligands were repeated; this is not 20,000 distinct ligands.
+
+| Median | A | B | Median paired change (95% bootstrap interval) |
+|---|---:|---:|---:|
+| tasks/s | 27.53 | 31.94 | +15.14% [13.15, 17.30] |
+| wall s | 36.328 | 31.312 | −13.15% [−14.74, −11.62] |
+| first visible commit s | 1.820 | 1.277 | −28.96% [−31.40, −27.60] |
+| sampled RSS MiB | 240.15 | 206.08 | −14.08% [−15.53, −13.41] |
+| sampled process VRAM MiB | 982 | 884 | −9.98% [−9.98, −9.98] |
+
+B was faster in all ten pairs. Intervals resample pairs 10,000 times with seed 20261226. All 20 launches had 2,044,349,731 evaluations, 3,000 stored poses, 1,012,358/1,024,000 completed chains, 998,750 failed local solves, zero failed tasks and peak 32 open intents. Device-wide median usage per launch was 50,463–50,567 MiB, much higher than measured process usage: the lock does not establish exclusive hardware. No independent launch p95, warm resident speedup or kernel-only conclusion. Keep this opt-in: the point estimate is below 20% and wave width also changes. See `Overlap1-report1/{summary.json,launches.csv}`.
+
 ### Final rank output checks
 
 `cargo test --locked --offline -p fd-cli --test empirical_pose_ranking --test screen_result_db` passed 13 + 10 tests (`ranking-matrix2.log`). The CPU matrix covers 10gs/1stp × two search efforts × eight settings. Every SDF record and PDBQT rank/energy remark is checked against the TSV, including original candidate/chain/proposal, reference intra and final rank. Direct RMSD is checked from rounded heavy coordinates; symmetry is bounded by the identity permutation, not independently recomputed. Enabling polish does not guarantee an accepted polish step. The separate empirical-core-v1 regular/DOF export check now requires identical six-decimal score, inter, intra and RMSD plus rank for each exported mode of g1/s1. DOF-v1 does not store candidate IDs. This is not full coverage of all profile/storage combinations.
