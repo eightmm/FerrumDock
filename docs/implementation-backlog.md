@@ -1,5 +1,7 @@
 # Implementation backlog
 
+- [Q33 conformers](conformer-33.md): opt-in MMFF94s before state-library deduplication; typed candidate strain and paired four-conformer CUDA benchmark. Panel and PB2 pilot outcomes diverge; no automatic multi-start or rescoring change.
+
 - [Q27–32](quality-27-32.md): network, confidence, rigid stability, 4,096 masks, PB-valid and transfer diagnostics, CUDA sampler replay and CPU allocation controls. No default adoption. [Speed55](resident-throughput.md#speed55--reproducibility-and-bounded-input-ordering) failed 1,024 scaling and isolated projection reproducibility remains open.
 
 - [Interaction 26](interaction-26.md): implemented six rank-only research features and checked all 64 subsets on frozen PB2 and Panel v2 pools. No production promotion; review polar validity losses before a new blind experiment.

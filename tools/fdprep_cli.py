@@ -1156,6 +1156,8 @@ def arguments(argv):
             continue
         cmd.add_argument('--binary', default='ferrumdock', help='native validation executable')
         if name == 'state-library':
+            import fdprep_relax
+            fdprep_relax.add_argument(cmd)
             cmd.add_argument('--enumerate-stereo', action='store_true',
                              help='expand unassigned R/S and E/Z sites only')
             cmd.add_argument('--tautomers', action='store_true',
@@ -1350,6 +1352,7 @@ def run(args):
                 conformers=args.conformers,
                 seed=args.seed,
                 conformer_rmsd=args.conformer_rmsd,
+                conformer_relax=getattr(args, 'conformer_relax', 'none'),
                 receptor=args.receptor,
                 box_json=args.box_json,
                 screen_seed=args.screen_seed,

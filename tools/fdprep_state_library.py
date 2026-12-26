@@ -25,6 +25,7 @@ import tempfile
 
 import meeko_offline as pi
 import fdprep_library as lib
+import fdprep_relax as relax
 import fdprep_states as states
 
 SCHEMA = 'fdprep-state-library-v1'
@@ -38,7 +39,9 @@ MAX_PARENTS = 10_000
 MAX_SOURCE_BYTES = 64 * 1024 * 1024  # This command materializes parent records.
 MAX_ATTEMPTS_PER_PARENT = 128
 MAX_TOTAL_ROWS = lib.MAX_RECORDS
-MAX_AUTOMORPHISMS = 64
+# Q33: three Panel v2 ligands required 288–384 graph permutations.
+# Bound the quadratic-in-conformers Kabsch work; never use a truncated set.
+MAX_AUTOMORPHISMS = 512
 DEFAULT_CONFORMER_RMSD = 0.5
 
 PARENT_ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,48}$')
@@ -316,7 +319,10 @@ def _heavy_automorphisms(mol) -> list[tuple[int, ...]]:
     indices = [a.GetIdx() for a in graph.GetAtoms() if a.GetAtomicNum() != 1]
     dense = {idx: rank for rank, idx in enumerate(indices)}
     matches = graph.GetSubstructMatches(graph, uniquify=False, useChirality=True,
-                                        maxMatches=MAX_AUTOMORPHISMS)
+                                        maxMatches=MAX_AUTOMORPHISMS + 1)
+    if len(matches) > MAX_AUTOMORPHISMS:
+        raise ValueError('heavy-atom symmetry exceeds conformer deduplication cap; '
+                         'use --conformer-rmsd 0 to keep all conformers')
     if not indices or not matches:
         raise ValueError('cannot determine heavy-atom symmetry of chemical state')
     return list(dict.fromkeys(tuple(dense[match[i]] for i in indices) for match in matches))
@@ -333,6 +339,7 @@ def build_state_library(
     conformers: int = 1,
     seed: int = 42,
     conformer_rmsd: float = DEFAULT_CONFORMER_RMSD,
+    conformer_relax: str = 'none',
     receptor: Path | None = None,
     box_json: Path | None = None,
     screen_seed: int | None = None,
@@ -352,6 +359,8 @@ def build_state_library(
         raise ValueError('seed must be in 0..2147483647')
     if not math.isfinite(conformer_rmsd) or conformer_rmsd < 0.0:
         raise ValueError('conformer-rmsd must be finite and >= 0.0')
+    if conformer_relax not in ('none', relax.METHOD):
+        raise ValueError('conformer-relax must be none or mmff94s')
     if (receptor is None) != (box_json is None):
         raise ValueError('provide both --receptor and --box-json to write screen-manifest.json')
     if receptor is not None:
@@ -430,29 +439,33 @@ def build_state_library(
             p_rejected = 0
 
             for st_idx, st in enumerate(chem_states):
-                automorphisms = _heavy_automorphisms(st['mol'])
+                automorphisms = (_heavy_automorphisms(st['mol'])
+                                 if conformer_rmsd > 0 and conformers > 1 else None)
                 kept_coords_for_state = []  # list of (task_id, heavy_coords)
 
                 for conf_idx in range(conformers):
                     attempts_total += 1
                     attempt_seed = (seed + p_rec['record'] * 1009 + st_idx * conformers + conf_idx) % (1 << 31)
                     tid = make_task_id(pid, st_idx, conf_idx)
+                    lineage = dict(
+                        parent_id=pid, task_id=tid, isomer_index=st['isomer_index'],
+                        state_index=st_idx, conformer_index=conf_idx, seed=attempt_seed,
+                        isomeric_smiles=st['isomeric_smiles'], tautomer=st['tautomer'],
+                    )
+                    if conformer_relax == relax.METHOD:
+                        lineage.update(relaxation=relax.attempt(), formal_charge=st['formal_charge'])
                     try:
                         block = states.embed(st['mol'], attempt_seed)
+                        if conformer_relax == relax.METHOD:
+                            block = relax.relax(block, st['mol'], lineage['relaxation'])
                         heavy_coords = _heavy_coords_from_sdf_block(block)
-                    except ValueError as exc:
+                    except (ValueError, RuntimeError) as exc:
+                        if conformer_relax == 'none' and not isinstance(exc, ValueError):
+                            raise
+                        if conformer_relax == relax.METHOD:
+                            lineage['relaxation']['error'] = str(exc)
                         p_rejected += 1
-                        all_rejected.append(dict(
-                            parent_id=pid,
-                            task_id=tid,
-                            isomer_index=st['isomer_index'],
-                            state_index=st_idx,
-                            conformer_index=conf_idx,
-                            seed=attempt_seed,
-                            isomeric_smiles=st['isomeric_smiles'],
-                            tautomer=st['tautomer'],
-                            reason=str(exc),
-                        ))
+                        all_rejected.append(dict(lineage, reason=str(exc)))
                         continue
 
                     # Deterministic heavy-atom conformer deduplication within (parent_id, state).
@@ -466,14 +479,7 @@ def build_state_library(
                         if nearest_id is not None and nearest_rmsd < conformer_rmsd:
                             p_dedup += 1
                             all_deduplicated.append(dict(
-                                parent_id=pid,
-                                task_id=tid,
-                                isomer_index=st['isomer_index'],
-                                state_index=st_idx,
-                                conformer_index=conf_idx,
-                                seed=attempt_seed,
-                                isomeric_smiles=st['isomeric_smiles'],
-                                tautomer=st['tautomer'],
+                                lineage,
                                 duplicate_of=nearest_id,
                                 min_rmsd_A=round(nearest_rmsd, 6),
                             ))
@@ -501,17 +507,7 @@ def build_state_library(
                     except Exception as exc:
                         shutil.rmtree(folder, ignore_errors=True)
                         p_rejected += 1
-                        all_rejected.append(dict(
-                            parent_id=pid,
-                            task_id=tid,
-                            isomer_index=st['isomer_index'],
-                            state_index=st_idx,
-                            conformer_index=conf_idx,
-                            seed=attempt_seed,
-                            isomeric_smiles=st['isomeric_smiles'],
-                            tautomer=st['tautomer'],
-                            reason=str(exc),
-                        ))
+                        all_rejected.append(dict(lineage, reason=str(exc)))
                         continue
 
                     row_index = len(accepted_records)
@@ -520,19 +516,12 @@ def build_state_library(
                     kept_coords_for_state.append((tid, heavy_coords))
                     p_prepared += 1
                     accepted_records.append(dict(
+                        lineage,
                         row=row_index,
-                        task_id=tid,
-                        parent_id=pid,
                         record=p_rec['record'],
                         source_line=p_rec['source_line'],
                         source_smiles=source_smiles,
-                        isomeric_smiles=st['isomeric_smiles'],
                         formal_charge=st['formal_charge'],
-                        isomer_index=st['isomer_index'],
-                        state_index=st_idx,
-                        tautomer=st['tautomer'],
-                        conformer_index=conf_idx,
-                        seed=attempt_seed,
                         input_sha256=pi.sha256(block),
                         preparation=prep_info,
                     ))
@@ -638,6 +627,8 @@ def build_state_library(
                 binary_sha256=lib._file_sha256(binary),
                 scope=SCIENTIFIC_SCOPE,
             )
+            if conformer_relax == relax.METHOD:
+                receipt['options'].update(conformer_relax=conformer_relax, relaxation=relax.settings())
             with open(stage / RECEIPT_NAME, 'x', encoding='utf-8') as stream:
                 json.dump(receipt, stream, indent=2, sort_keys=True, allow_nan=False)
                 stream.write('\n')
@@ -662,6 +653,7 @@ def _arguments(argv):
     parser.add_argument('--enumerate-stereo', action='store_true', help='expand unassigned R/S and E/Z sites only')
     parser.add_argument('--tautomers', action='store_true', help='expand same-charge tautomers only (no pKa)')
     parser.add_argument('--conformers', type=int, default=1, help='ETKDGv3 attempts per chemical state (1..16)')
+    relax.add_argument(parser)
     parser.add_argument('--conformer-rmsd', type=float, default=DEFAULT_CONFORMER_RMSD,
                         help='heavy-atom Kabsch RMSD deduplication threshold in A within each state (0 disables)')
     parser.add_argument('--seed', type=int, default=42, help='base deterministic RNG seed')
@@ -693,6 +685,7 @@ def run(args, ligand_fn=None):
             conformers=args.conformers,
             seed=args.seed,
             conformer_rmsd=args.conformer_rmsd,
+            conformer_relax=getattr(args, 'conformer_relax', 'none'),
             receptor=args.receptor,
             box_json=args.box_json,
             screen_seed=args.screen_seed,

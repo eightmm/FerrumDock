@@ -503,7 +503,7 @@ Additional opt-in routes (`--preset biological`, matching pinned inputs and
 ### Multi-ligand state-library and screen aggregation
 
 `tools/fdprep state-library SOURCE -o OUT_DIR [--enumerate-stereo]
-[--tautomers] [--conformers N] [--conformer-rmsd A] [--seed N]
+[--tautomers] [--conformers N] [--conformer-rmsd A] [--conformer-relax none|mmff94s] [--seed N]
 [--receptor REC.fdmol --box-json BOX.json [--screen-seed N]]` expands a
 multi-record `.smi` (`SMILES` or `SMILES ID`) or `.sdf` into a single native
 verified `prepared-library` (`prepared-library.{manifest,pack}`) plus full
@@ -521,6 +521,21 @@ referencing zero-based `ligand_row` indices for simultaneous shared-grid
   Horn/Kabsch symmetry-aware RMSD (`--conformer-rmsd`, default `0.5` Å; `0`
   disables). Symmetry matching uses chirality, retaining stereo-defining H in
   the graph and projecting permutations to dense heavy coordinate indices.
+  When deduplication is needed, more than 512 graph matches now fail closed
+  rather than silently using an incomplete permutation set. Set the threshold
+  to zero to explicitly keep all attempts instead.
+- **Optional conformer relaxation**: `--conformer-relax mmff94s` minimizes each
+  all-atom ETKDGv3 SDF conformer before heavy RMSD deduplication. Default
+  `none` leaves the embedded coordinates unchanged. Missing MMFF parameters,
+  nonconvergence in 1,000 iterations, nonfinite or increased energy, disconnected
+  inputs and changed connectivity, charge or 3D stereochemistry are rejected;
+  there is no UFF fallback. Each attempt has a relaxation report, including
+  before/after energies in kcal/mol when available, in the opt-in receipt.
+  A parent without surviving conformers blocks publication. These energies
+  are not binding scores or cross-state relative populations. The preparer
+  keeps first accepted representatives, not necessarily the lowest-energy
+  member. [Q33 diagnostics](conformer-33.md) separately study energy-sorted banks.
+- **Limits and validation**:
   The parent input is bounded at 64 MiB and 10,000 parents; this is not
   constant-memory streaming. Deterministic task IDs (`<parent_id>__s<state:03d>_c<conf:02d>`),
   fail-closed verification via `ferrumdock inspect-prepared` and
