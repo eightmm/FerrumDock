@@ -1,0 +1,107 @@
+name: Multi-GPU live CUDA validation
+
+# Private self-hosted multi-GPU lane. Manual dispatch only; never runs on
+# pull_request or untrusted branches. Requires protected GitHub Environment approval.
+on:
+  workflow_dispatch:
+    inputs:
+      device_ordinals:
+        description: Two distinct visible CUDA device ordinals (e.g. 0,1)
+        type: string
+        required: false
+        default: '0,1'
+      run_ensemble_two_device:
+        description: Run two-device ensemble_dock_cli tests
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu-multi-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  multi-gpu:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'eightmm/FerrumDock' && github.ref == 'refs/heads/main'
+    environment: gpu-multi
+    runs-on: [self-hosted, linux, x64, gpu-multi]
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      DEVICE_ORDINALS: ${{ inputs.device_ordinals }}
+      RUN_ENSEMBLE_TWO_DEVICE: ${{ inputs.run_ensemble_two_device }}
+    steps:
+      - name: Enforce manual dispatch only
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
+            echo "error: multi-gpu lane may only run via protected workflow_dispatch" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Fail closed on missing multi-GPU prerequisites
+        run: |
+          # The CLI integration tests use visible ordinals 0 and 1.
+          if [[ "${DEVICE_ORDINALS}" != '0,1' ]]; then
+            echo 'error: assign GPUs through runner visibility; tests require relative ordinals 0,1' >&2
+            exit 1
+          fi
+          DEV0="${DEVICE_ORDINALS%,*}"
+          DEV1="${DEVICE_ORDINALS#*,}"
+          if [[ "${DEV0}" == "${DEV1}" ]]; then
+            echo "error: device_ordinals must name two distinct GPUs (got '${DEVICE_ORDINALS}')" >&2
+            exit 1
+          fi
+          {
+            echo "DEV0=${DEV0}"
+            echo "DEV1=${DEV1}"
+          } >> "$GITHUB_ENV"
+
+          command -v nvidia-smi >/dev/null 2>&1 || {
+            echo "error: nvidia-smi not found on multi-gpu runner" >&2
+            exit 1
+          }
+          GPU_LINES="$(nvidia-smi --query-gpu=index,pci.bus_id,name,driver_version,compute_cap,memory.total --format=csv,noheader)"
+          GPU_COUNT="$(printf '%s\n' "${GPU_LINES}" | sed '/^[[:space:]]*$/d' | wc -l)"
+          DISTINCT_BUSES="$(printf '%s\n' "${GPU_LINES}" | sed '/^[[:space:]]*$/d' | awk -F',' '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2}' | sort -u | wc -l)"
+          if [[ "${GPU_COUNT}" -lt 2 || "${DISTINCT_BUSES}" -lt 2 ]]; then
+            echo "error: expected at least 2 distinct physical NVIDIA GPUs, found count=${GPU_COUNT} buses=${DISTINCT_BUSES}" >&2
+            exit 1
+          fi
+          if [[ "${DEV0}" -ge "${GPU_COUNT}" || "${DEV1}" -ge "${GPU_COUNT}" ]]; then
+            echo "error: requested ordinals ${DEVICE_ORDINALS} exceed visible GPU count ${GPU_COUNT}" >&2
+            exit 1
+          fi
+          printf 'NVIDIA devices reported by management interface: %s, distinct buses: %s\n' "${GPU_COUNT}" "${DISTINCT_BUSES}"
+      - name: Verify pinned host compiler
+        run: |
+          grep -xF 'channel = "1.100.1"' rust-toolchain.toml
+          rustc -vV | grep -xF 'release: 1.100.1'
+      - name: Provision locked host dependencies
+        run: cargo fetch --locked --target x86_64-unknown-linux-gnu
+      - name: Build release CLI and run CUDA doctor smoke on both ordinals
+        run: |
+          cargo build --release --locked --offline -p fd-cli
+          ./target/release/ferrumdock doctor --backend cuda --device-ordinal "${DEV0}" --smoke --json
+          ./target/release/ferrumdock doctor --backend cuda --device-ordinal "${DEV1}" --smoke --json
+      - name: Multi-GPU CLI screen task-identity test
+        run: |
+          cargo test -p fd-cli --test screen_cli --locked --offline -- \
+            live_two_device_screen_preserves_task_identity --ignored --test-threads=1
+      - name: Multi-GPU fd-cuda affinity test
+        env:
+          FD_AFFINITY_TEST_DEVICES: ${{ inputs.device_ordinals }}
+        run: |
+          cargo test -p fd-cuda --test multi_gpu_and_batch --locked --offline -- \
+            live_two_ordinals_affinity_matches_static --ignored --test-threads=1
+      - name: Multi-GPU ensemble docking live tests
+        if: env.RUN_ENSEMBLE_TWO_DEVICE == 'true'
+        run: |
+          cargo test -p fd-cli --test ensemble_dock_cli --locked --offline -- \
+            adaptive_ensemble_preserves_device_and_ledger_identity_across_stages \
+            ensemble_two_device_receptor_groups_match_single_device \
+            --ignored --test-threads=1

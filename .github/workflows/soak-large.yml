@@ -1,0 +1,175 @@
+name: Large and soak validation
+
+# Manual dispatch only. Hosted cpu-large-release runs release-mode slow CPU
+# tests and large manifest preflight checks. Private gpu-soak runs on a
+# protected self-hosted GPU runner and fails closed if required hardware or
+# external datasets are absent.
+on:
+  workflow_dispatch:
+    inputs:
+      run_cpu_large:
+        description: Run hosted release-mode CPU large/slow tests and 100k manifest preflight
+        type: boolean
+        required: false
+        default: true
+      run_gpu_soak:
+        description: Run private self-hosted GPU soak job (requires protected gpu-soak environment)
+        type: boolean
+        required: false
+        default: false
+      soak_mode:
+        description: GPU soak workload mode (no synthetic datasets fabricated)
+        type: choice
+        required: false
+        default: scaling-smoke
+        options:
+          - scaling-smoke
+          - prepared-scale
+          - ops-sustained
+      prepared_library_shards:
+        description: Space-separated existing fd-prepared-library-v2 shard directories (required for prepared-scale)
+        type: string
+        required: false
+        default: ''
+      ops_evidence_json:
+        description: Path to existing fd-ops-qualification-v1 sustained evidence JSON (required for ops-sustained)
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak-large-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  cpu-large-release:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_cpu_large == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Rust toolchain in an isolated Rustup home
+        run: |
+          RUSTUP_HOME="$(mktemp -d "$RUNNER_TEMP/rustup-home.XXXXXX")"
+          export RUSTUP_HOME
+          {
+            echo "RUSTUP_HOME=$RUSTUP_HOME"
+            echo "RUSTUP_TOOLCHAIN=1.100.1"
+          } >> "$GITHUB_ENV"
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+      - name: Verify pinned host compiler
+        run: |
+          grep -xF 'channel = "1.100.1"' rust-toolchain.toml
+          rustc -vV | grep -xF 'release: 1.100.1'
+      - name: Provision locked host dependencies
+        run: cargo fetch --locked --target x86_64-unknown-linux-gnu
+      - name: Release-mode Vinardo grid convergence across all committed complexes
+        run: |
+          cargo test --release --locked --offline -p fd-chem --test real_pdb_scoring -- \
+            vinardo_grid_convergence_all_complexes_release --include-ignored --nocapture
+      - name: Release-mode automorphism pruning timing check
+        run: |
+          cargo test --release --locked --offline -p fd-optim --lib -- \
+            rmsd::tests::bench_o2_automorphism_pruning_before_vs_after --include-ignored --nocapture
+      - name: Build release CLI for large manifest preflight and CPU screen rehearsal
+        run: cargo build --release --locked --offline -p fd-cli
+      - name: Large screen manifest preflight (1k / 10k / 100k tasks)
+        run: |
+          python3 benchmarks/manifest_preflight.py \
+            --binary ./target/release/ferrumdock \
+            --out "$RUNNER_TEMP/manifest-preflight.json" \
+            --tasks 1000 10000 100000 \
+            --repeats 3
+      - name: Bounded CPU mixed-fixture screen rehearsal and ops validator self-test
+        run: |
+          python3 benchmarks/screen_scaling.py \
+            --binary ./target/release/ferrumdock \
+            --cpu-smoke \
+            --out "$RUNNER_TEMP/screen-cpu-smoke"
+          python3 benchmarks/ops_qualification.py --self-test
+
+  gpu-soak:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_gpu_soak == true && github.repository == 'eightmm/FerrumDock' && github.ref == 'refs/heads/main'
+    environment: gpu-soak
+    runs-on: [self-hosted, linux, x64, gpu-soak]
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+      SOAK_MODE: ${{ inputs.soak_mode }}
+      PREPARED_LIBRARY_SHARDS: ${{ inputs.prepared_library_shards }}
+      OPS_EVIDENCE_JSON: ${{ inputs.ops_evidence_json }}
+    steps:
+      - name: Enforce manual dispatch only
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
+            echo "error: gpu-soak lane may only run via protected workflow_dispatch" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Fail closed on missing NVIDIA GPU prerequisites
+        run: |
+          command -v nvidia-smi >/dev/null 2>&1 || {
+            echo "error: nvidia-smi not found on gpu-soak runner" >&2
+            exit 1
+          }
+          GPU_LINES="$(nvidia-smi --query-gpu=index,name,driver_version,compute_cap,memory.total --format=csv,noheader)"
+          GPU_COUNT="$(printf '%s\n' "${GPU_LINES}" | sed '/^[[:space:]]*$/d' | wc -l)"
+          if [[ "${GPU_COUNT}" -lt 1 ]]; then
+            echo "error: expected at least 1 visible NVIDIA GPU, found ${GPU_COUNT}" >&2
+            exit 1
+          fi
+          printf 'Visible NVIDIA GPUs (%s):\n%s\n' "${GPU_COUNT}" "${GPU_LINES}"
+      - name: Verify pinned host compiler
+        run: |
+          grep -xF 'channel = "1.100.1"' rust-toolchain.toml
+          rustc -vV | grep -xF 'release: 1.100.1'
+      - name: Provision locked host dependencies
+        run: cargo fetch --locked --target x86_64-unknown-linux-gnu
+      - name: Build release CLI and run CUDA doctor smoke (fail closed)
+        run: |
+          cargo build --release --locked --offline -p fd-cli
+          ./target/release/ferrumdock doctor --backend cuda --device-ordinal 0 --smoke --json
+      - name: Run GPU soak mode (fail closed on missing external datasets)
+        run: |
+          case "${SOAK_MODE}" in
+            scaling-smoke)
+              python3 benchmarks/screen_scaling.py \
+                --binary ./target/release/ferrumdock \
+                --gpus 1 \
+                --repeats 2 \
+                --tasks-per-gpu 16 \
+                --out "$RUNNER_TEMP/gpu-soak-scaling"
+              ;;
+            prepared-scale)
+              if [[ -z "${PREPARED_LIBRARY_SHARDS}" ]]; then
+                echo "error: prepared-scale mode requires existing prepared_library_shards paths (no synthetic data fabricated)" >&2
+                exit 1
+              fi
+              read -r -a SHARDS <<< "${PREPARED_LIBRARY_SHARDS}"
+              for shard in "${SHARDS[@]}"; do
+                if [[ ! -d "${shard}" ]]; then
+                  echo "error: prepared library shard directory not found: ${shard}" >&2
+                  exit 1
+                fi
+              done
+              python3 benchmarks/prepared_scale.py "${SHARDS[@]}"
+              ;;
+            ops-sustained)
+              if [[ -z "${OPS_EVIDENCE_JSON}" || ! -f "${OPS_EVIDENCE_JSON}" ]]; then
+                echo "error: ops-sustained mode requires an existing ops_evidence_json file (no evidence fabricated)" >&2
+                exit 1
+              fi
+              python3 benchmarks/ops_qualification.py --mode sustained --input "${OPS_EVIDENCE_JSON}"
+              ;;
+            *)
+              echo "error: unsupported soak_mode '${SOAK_MODE}'" >&2
+              exit 1
+              ;;
+          esac

@@ -1,0 +1,89 @@
+name: Single-GPU live CUDA validation
+
+# Private self-hosted GPU lane. Manual dispatch only; never runs on pull_request
+# or untrusted branches. Requires protected GitHub Environment approval.
+on:
+  workflow_dispatch:
+    inputs:
+      run_ad4_and_ws21:
+        description: Run live AD4 and WS21 CUDA CLI tests (excludes external 1IEP AutoGrid fixture)
+        type: boolean
+        required: false
+        default: true
+      run_conformance_gate:
+        description: Run WS26 conformance_gate.py --run --require-gpu
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu-single-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  single-gpu:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'eightmm/FerrumDock' && github.ref == 'refs/heads/main'
+    environment: gpu-single
+    runs-on: [self-hosted, linux, x64, gpu-single]
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUN_AD4_AND_WS21: ${{ inputs.run_ad4_and_ws21 }}
+      RUN_CONFORMANCE_GATE: ${{ inputs.run_conformance_gate }}
+    steps:
+      - name: Enforce manual dispatch only
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
+            echo "error: single-gpu lane may only run via protected workflow_dispatch" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Fail closed on missing NVIDIA GPU or driver prerequisites
+        run: |
+          command -v nvidia-smi >/dev/null 2>&1 || {
+            echo "error: nvidia-smi not found on single-gpu runner" >&2
+            exit 1
+          }
+          GPU_LINES="$(nvidia-smi --query-gpu=index,name,driver_version,compute_cap,memory.total --format=csv,noheader)"
+          GPU_COUNT="$(printf '%s\n' "${GPU_LINES}" | sed '/^[[:space:]]*$/d' | wc -l)"
+          if [[ "${GPU_COUNT}" -lt 1 ]]; then
+            echo "error: expected at least 1 visible NVIDIA GPU, found ${GPU_COUNT}" >&2
+            exit 1
+          fi
+          printf 'Visible NVIDIA GPUs (%s):\n%s\n' "${GPU_COUNT}" "${GPU_LINES}"
+      - name: Verify pinned host compiler
+        run: |
+          grep -xF 'channel = "1.100.1"' rust-toolchain.toml
+          rustc -vV | grep -xF 'release: 1.100.1'
+      - name: Provision locked host dependencies
+        run: cargo fetch --locked --target x86_64-unknown-linux-gnu
+      - name: Build release CLI and run CUDA doctor smoke (fail closed)
+        run: |
+          cargo build --release --locked --offline -p fd-cli
+          ./target/release/ferrumdock doctor --backend cuda --device-ordinal 0 --smoke --json
+      - name: Single-GPU fd-cuda live tests
+        run: |
+          cargo test -p fd-cuda --locked --offline -- \
+            --include-ignored --test-threads=1 \
+            --skip live_two_ordinals_affinity_matches_static
+      - name: Single-GPU CLI dock and screen live tests
+        run: |
+          cargo test -p fd-cli --test dock_real_pdb --test screen_cli --locked --offline -- \
+            --ignored --test-threads=1 \
+            --skip live_two_device_screen_preserves_task_identity
+      - name: Single-GPU AD4 and WS21 live tests
+        if: env.RUN_AD4_AND_WS21 == 'true'
+        run: |
+          cargo test -p fd-cli --test ad4_dock_cli --test ws21_operations --locked --offline -- \
+            --ignored --test-threads=1 \
+            --skip live_imported_ad4_matches_classical_autodock426
+      - name: WS26 live GPU conformance gate
+        if: env.RUN_CONFORMANCE_GATE == 'true'
+        run: |
+          python3 benchmarks/conformance_gate.py --run --require-gpu \
+            --out "$RUNNER_TEMP/ws26-single-gpu.json"

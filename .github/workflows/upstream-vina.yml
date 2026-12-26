@@ -1,0 +1,78 @@
+name: Upstream Vina 1.2.7 parity
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['**']
+    paths:
+      - 'crates/fd-scoring/**'
+      - 'crates/fd-chem/tests/real_pdb_scoring.rs'
+      - 'crates/fd-cli/examples/vina127_reference.rs'
+      - 'fixtures/pdb_complexes/**'
+      - 'benchmarks/vina127_reference.py'
+      - '.github/workflows/upstream-vina.yml'
+  pull_request:
+    paths:
+      - 'crates/fd-scoring/**'
+      - 'crates/fd-chem/tests/real_pdb_scoring.rs'
+      - 'crates/fd-cli/examples/vina127_reference.rs'
+      - 'fixtures/pdb_complexes/**'
+      - 'benchmarks/vina127_reference.py'
+      - '.github/workflows/upstream-vina.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-vina-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  vina127-cpu-oracle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Select Python 3.12 for the pinned Vina 1.2.7 oracle
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: Provision pinned PyPI vina 1.2.7 wheel (fail closed if unavailable)
+        run: |
+          python -m venv "$RUNNER_TEMP/vina-oracle"
+          "$RUNNER_TEMP/vina-oracle/bin/python" -m pip install --only-binary=:all: vina==1.2.7
+          "$RUNNER_TEMP/vina-oracle/bin/python" -c "import vina; assert vina.__version__ == '1.2.7', vina.__version__"
+      - name: Install pinned Rust toolchain in an isolated Rustup home
+        run: |
+          RUSTUP_HOME="$(mktemp -d "$RUNNER_TEMP/rustup-home.XXXXXX")"
+          export RUSTUP_HOME
+          {
+            echo "RUSTUP_HOME=$RUSTUP_HOME"
+            echo "RUSTUP_TOOLCHAIN=1.100.1"
+          } >> "$GITHUB_ENV"
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+      - name: Verify pinned host compiler
+        run: |
+          grep -xF 'channel = "1.100.1"' rust-toolchain.toml
+          rustc -vV | grep -xF 'release: 1.100.1'
+      - name: Provision locked host dependencies
+        run: cargo fetch --locked --target x86_64-unknown-linux-gnu
+      - name: Checked-in Vina/Vinardo scoring oracle tests
+        run: |
+          cargo test -p fd-scoring --test scoring_differential_oracle --locked --offline
+          cargo test -p fd-chem --test real_pdb_scoring --locked --offline
+          cargo test -p fd-cli --example vina127_reference --locked --offline
+      - name: Build release vina127_reference probe
+        run: cargo build --release --locked --offline -p fd-cli --bins --example vina127_reference
+      - name: Check Vina and Vinardo component layout and fixture limits
+        run: |
+          "$RUNNER_TEMP/vina-oracle/bin/python" benchmarks/empirical_scoring/vina_parity_check.py \
+            --fd-bin ./target/release/ferrumdock --fixtures-dir fixtures/pdb_complexes \
+            --out "$RUNNER_TEMP/vina-parity.json" --check-fixtures
+      - name: Compare against live PyPI Vina 1.2.7 on committed fixtures
+        run: |
+          "$RUNNER_TEMP/vina-oracle/bin/python" benchmarks/vina127_reference.py \
+            --binary ./target/release/examples/vina127_reference

@@ -1,21 +1,13 @@
 name: benchmark-policy tests
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     tags: ['**']
     paths:
-      - 'benchmarks/screen_scaling.py'
-      - 'benchmarks/compare_engines.py'
-      - 'benchmarks/search_policy_comparison.py'
-      - 'benchmarks/ops_qualification.py'
-      - 'benchmarks/manifest_preflight.py'
-      - 'benchmarks/pose_diversity.py'
-      - 'benchmarks/steric_lineage.py'
-      - 'benchmarks/steric_selection.py'
-      - 'benchmarks/steric_colony.py'
-      - 'benchmarks/pareto_protocol.py'
-      - 'benchmarks/run_external_panel.py'
-      - 'benchmarks/posebusters_v2/prepare_posebusters_v2.py'
+      - 'benchmarks/*.py'
+      - 'benchmarks/empirical_scoring/**'
+      - 'benchmarks/posebusters_v2/*.py'
       - 'tools/meeko_offline.py'
       - 'benchmarks/results/steric_cuda_controls_2026-12-16/**'
       - 'benchmarks/results/search_policy_cpu_2026-12-03/**'
@@ -29,18 +21,9 @@ on:
       - '.github/workflows/benchmark-policy.yml'
   pull_request:
     paths:
-      - 'benchmarks/screen_scaling.py'
-      - 'benchmarks/compare_engines.py'
-      - 'benchmarks/search_policy_comparison.py'
-      - 'benchmarks/ops_qualification.py'
-      - 'benchmarks/manifest_preflight.py'
-      - 'benchmarks/pose_diversity.py'
-      - 'benchmarks/steric_lineage.py'
-      - 'benchmarks/steric_selection.py'
-      - 'benchmarks/steric_colony.py'
-      - 'benchmarks/pareto_protocol.py'
-      - 'benchmarks/run_external_panel.py'
-      - 'benchmarks/posebusters_v2/prepare_posebusters_v2.py'
+      - 'benchmarks/*.py'
+      - 'benchmarks/empirical_scoring/**'
+      - 'benchmarks/posebusters_v2/*.py'
       - 'tools/meeko_offline.py'
       - 'benchmarks/results/steric_cuda_controls_2026-12-16/**'
       - 'benchmarks/results/search_policy_cpu_2026-12-03/**'
@@ -54,15 +37,18 @@ on:
       - '.github/workflows/benchmark-policy.yml'
 permissions:
   contents: read
+concurrency:
+  group: benchmark-policy-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   policy:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Dependency-free policy and metric tests
         run: |
-          python3 -m py_compile benchmarks/compare_engines.py benchmarks/search_policy_comparison.py benchmarks/steric_lineage.py benchmarks/steric_selection.py
+          python3 -m py_compile benchmarks/*.py benchmarks/empirical_scoring/*.py benchmarks/posebusters_v2/*.py
           python3 -m unittest discover -s benchmarks/tests -v
           python3 benchmarks/search_policy_comparison.py --self-test
       - name: Validate committed search-policy evidence

@@ -1,0 +1,169 @@
+name: CUDA build and PTX integrity
+
+on:
+  workflow_dispatch:
+    inputs:
+      regenerate_ptx:
+        description: >-
+          Regenerate Rust PTX on the private cuda-ptx-builder runner and verify
+          zero drift against kernels/rust-ptx (requires protected environment approval)
+        type: boolean
+        required: false
+        default: false
+  push:
+    branches: [main]
+    tags: ['**']
+    paths:
+      - 'device/fd-cuda-kernels/**'
+      - 'kernels/rust-ptx/**'
+      - 'tools/build-kernels/**'
+      - 'crates/fd-cuda/**'
+      - '.github/workflows/cuda-ptx.yml'
+  pull_request:
+    paths:
+      - 'device/fd-cuda-kernels/**'
+      - 'kernels/rust-ptx/**'
+      - 'tools/build-kernels/**'
+      - 'crates/fd-cuda/**'
+      - '.github/workflows/cuda-ptx.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cuda-ptx-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ptx-provenance-and-abi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check Rust PTX builder script syntax
+        run: bash -n tools/build-kernels/build_rust_ptx.sh
+      - name: Verify bundled PTX manifest, hashes, exports and source provenance
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import re
+          from pathlib import Path
+
+          root = Path(".")
+          manifest = json.loads((root / "kernels/rust-ptx/manifest.json").read_text(encoding="utf-8"))
+          ptx_path = root / manifest["ptx_path"]
+          ptx_bytes = ptx_path.read_bytes()
+          ptx_sha = hashlib.sha256(ptx_bytes).hexdigest()
+          assert ptx_sha == manifest["ptx_sha256"], (
+              f"ptx_sha256 mismatch: manifest={manifest['ptx_sha256']} actual={ptx_sha}"
+          )
+
+          ptx_text = ptx_bytes.decode("utf-8")
+          version = manifest["ptx_version"]
+          target = manifest["target"]
+          assert f"\n.version {version}\n" in f"\n{ptx_text}", f"missing .version {version}"
+          assert f"\n.target {target}\n" in f"\n{ptx_text}", f"missing .target {target}"
+
+          missing_entries = [
+              entry for entry in manifest["entry_points"]
+              if f".entry {entry}(" not in ptx_text
+          ]
+          assert not missing_entries, f"PTX missing entry points: {missing_entries}"
+
+          crate_dir = root / manifest["crate_dir"]
+          digest_lines = []
+          for rel, expected in manifest["source_files"].items():
+              actual = hashlib.sha256((crate_dir / rel).read_bytes()).hexdigest()
+              assert actual == expected, f"source mismatch for {rel}: manifest={expected} actual={actual}"
+              digest_lines.append(f"{actual}  {rel}\n")
+          agg = hashlib.sha256("".join(digest_lines).encode("ascii")).hexdigest()
+          assert agg == manifest["source_sha256"], (
+              f"source_sha256 mismatch: manifest={manifest['source_sha256']} actual={agg}"
+          )
+
+          builder = (root / "tools/build-kernels/build_rust_ptx.sh").read_text(encoding="utf-8")
+          for key, var in (
+              ("rustup_toolchain", "PINNED_TOOLCHAIN"),
+              ("cuda_rust_commit", "EXPECTED_CUDA_RUST_COMMIT"),
+              ("libdevice_sha256", "EXPECTED_LIBDEVICE_SHA256"),
+              ("target", "TARGET_ARCH"),
+          ):
+              m = re.search(rf'^{var}="([^"]+)"$', builder, re.MULTILINE)
+              assert m, f"missing {var} in build_rust_ptx.sh"
+              assert m.group(1) == manifest[key], (
+                  f"{var} mismatch: script={m.group(1)} manifest={manifest[key]}"
+              )
+
+          print(f"Verified bundled PTX {ptx_sha} ({len(manifest['entry_points'])} entries, {len(manifest['source_files'])} sources)")
+          PY
+      - name: Install pinned Rust toolchain in an isolated Rustup home
+        run: |
+          RUSTUP_HOME="$(mktemp -d "$RUNNER_TEMP/rustup-home.XXXXXX")"
+          export RUSTUP_HOME
+          {
+            echo "RUSTUP_HOME=$RUSTUP_HOME"
+            echo "RUSTUP_TOOLCHAIN=1.100.1"
+          } >> "$GITHUB_ENV"
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+      - name: Verify pinned host compiler
+        run: |
+          grep -xF 'channel = "1.100.1"' rust-toolchain.toml
+          rustc -vV | grep -xF 'release: 1.100.1'
+      - name: Provision locked host dependencies
+        run: cargo fetch --locked --target x86_64-unknown-linux-gnu
+      - name: Host-side fd-cuda ABI, layout and PTX embedding tests (no GPU)
+        run: cargo test -p fd-cuda --locked --offline
+
+  ptx-regenerate:
+    # Private maintainer-only PTX regeneration. Never runs on pull_request or push.
+    if: github.event_name == 'workflow_dispatch' && inputs.regenerate_ptx == true && github.repository == 'eightmm/FerrumDock' && github.ref == 'refs/heads/main'
+    environment: cuda-ptx-builder
+    runs-on: [self-hosted, linux, x64, cuda-ptx-builder]
+    timeout-minutes: 30
+    steps:
+      - name: Enforce manual dispatch only
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
+            echo "error: ptx-regenerate may only run via protected workflow_dispatch" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Fail closed on missing CUDA-Rust PTX build prerequisites
+        run: |
+          EXPECTED_TOOLCHAIN="1.99.1"
+          EXPECTED_LIBDEVICE_SHA256="9e84b504f25d26ec775ef91f7122e68dac77fa1f776f1044128f5028356265d8"
+          rustc "+${EXPECTED_TOOLCHAIN}" --version | grep -q "^rustc ${EXPECTED_TOOLCHAIN}" || {
+            echo "error: pinned device toolchain rustc ${EXPECTED_TOOLCHAIN} is missing" >&2
+            exit 1
+          }
+          if [[ -n "${CARGO_OXIDE:-}" && -x "${CARGO_OXIDE}" ]]; then
+            OXIDE_BIN="${CARGO_OXIDE}"
+          elif [[ -x "${HOME}/.cargo/cuda-oxide/cargo-oxide" ]]; then
+            OXIDE_BIN="${HOME}/.cargo/cuda-oxide/cargo-oxide"
+          elif command -v cargo-oxide >/dev/null 2>&1; then
+            OXIDE_BIN="$(command -v cargo-oxide)"
+          else
+            echo "error: cargo-oxide is not installed on this runner" >&2
+            exit 1
+          fi
+          CUDA_ROOT="${CUDA_TOOLKIT_PATH:-${CUDA_HOME:-/usr/local/cuda}}"
+          LIBDEVICE="${CUDA_OXIDE_LIBDEVICE:-${CUDA_ROOT}/nvvm/libdevice/libdevice.10.bc}"
+          if [[ ! -f "${LIBDEVICE}" ]]; then
+            echo "error: libdevice.10.bc not found at ${LIBDEVICE}" >&2
+            exit 1
+          fi
+          ACTUAL_SHA="$(sha256sum "${LIBDEVICE}" | awk '{print $1}')"
+          if [[ "${ACTUAL_SHA}" != "${EXPECTED_LIBDEVICE_SHA256}" ]]; then
+            echo "error: libdevice.10.bc SHA-256 mismatch (got ${ACTUAL_SHA}, expected ${EXPECTED_LIBDEVICE_SHA256})" >&2
+            exit 1
+          fi
+          echo "Prerequisites verified: rustc ${EXPECTED_TOOLCHAIN}, ${OXIDE_BIN}, libdevice ${ACTUAL_SHA}"
+      - name: Regenerate bundled Rust PTX and require zero drift
+        run: |
+          tools/build-kernels/build_rust_ptx.sh
+          git diff --exit-code -- kernels/rust-ptx/fd_cuda_kernels.ptx kernels/rust-ptx/manifest.json

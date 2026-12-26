@@ -1,36 +1,30 @@
 name: preparation-policy tests
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     tags: ['**']
     paths:
-      - 'tools/meeko*.py'
-      - 'tools/fdprep*'
-      - 'tools/stage_linux.py'
+      - 'tools/**'
       - 'benchmarks/ops_qualification.py'
-      - 'tools/release/notices.py'
-      - 'tools/release/package.py'
-      - 'tools/tests/**'
-      - '.github/workflows/preparation-policy.yml'
+      - '.github/workflows/**'
   pull_request:
     paths:
-      - 'tools/meeko*.py'
-      - 'tools/fdprep*'
-      - 'tools/stage_linux.py'
+      - 'tools/**'
       - 'benchmarks/ops_qualification.py'
-      - 'tools/release/notices.py'
-      - 'tools/release/package.py'
-      - 'tools/tests/**'
-      - '.github/workflows/preparation-policy.yml'
+      - '.github/workflows/**'
 permissions:
   contents: read
+concurrency:
+  group: preparation-policy-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   policy:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Dependency-free policy and metric tests
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Dependency-free policy, workflow contract and tool tests
         run: |
-          python3 -m py_compile tools/fdprep tools/fdprep*.py tools/meeko*.py tools/generate_ensemble.py
+          python3 -m py_compile tools/fdprep tools/*.py tools/release/*.py
           python3 -m unittest discover -s tools/tests -v
