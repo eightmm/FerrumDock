@@ -160,6 +160,22 @@ class DockRunCache(unittest.TestCase):
             self.FC.validate_dock_run(run, **kw)
         self.assertEqual(ctx.exception.reason, reason)
 
+    def test_failed_attempts_are_distinct_from_pose_cache(self):
+        from confirm_p4_heldout import DockFailed, record_failure
+        staging = write_run(self.root/'stage', status='no_valid_pose', exit_code=1)
+        path = staging/'manifest.json'
+        manifest = json.loads(path.read_text())
+        manifest['poses'] = []
+        manifest['effort']['num_modes_written'] = 0
+        path.write_text(json.dumps(manifest))
+        final = self.root/'run'
+        for seed in (42, 43):
+            record_failure(staging, final, expected(seed=seed), DockFailed(1, 2.5, 'no pose'))
+        self.assertFalse(final.exists())
+        records = [json.loads(f.read_text()) for f in self.root.glob('run.failed-*/attempt.json')]
+        self.assertEqual(sorted(r['status'] for r in records), ['no_valid_pose', 'process_error'])
+        self.assertTrue(all(r['wall_s'] == 2.5 and 'manifest.json' in r['artifacts'] for r in records))
+
     def test_valid_run(self):
         receipt = self.FC.validate_dock_run(write_run(self.root / "ok"), **expected())
         self.assertEqual((receipt["seed"], receipt["pose_count"], receipt["binary_sha256"]), (42, 2, BINARY))

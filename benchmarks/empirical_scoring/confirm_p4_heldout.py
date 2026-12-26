@@ -20,6 +20,7 @@ import statistics
 import subprocess
 import sys
 import time
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -87,9 +88,41 @@ def rmsd_direct(a: list[tuple[float, float, float]], b: list[tuple[float, float,
 
 
 class DockFailed(RuntimeError):
-    def __init__(self, returncode: int):
+    def __init__(self, returncode: int, elapsed: float, stderr: str, *, timed_out: bool = False):
         super().__init__(f"dock exit {returncode}")
         self.returncode = returncode
+        self.elapsed = elapsed
+        self.stderr = stderr
+        self.timed_out = timed_out
+
+
+def record_failure(staging: Path, out_dir: Path, expected: dict, failure: DockFailed) -> None:
+    # A negative result is evidence, never a reusable pose bank. Keep each
+    # attempt outside staging so cache cleanup cannot erase earlier failures.
+    dest = Path(tempfile.mkdtemp(prefix=f'{out_dir.name}.failed-', dir=out_dir.parent))
+    manifest = staging / 'manifest.json'
+    status = 'timeout' if failure.timed_out else 'process_error'
+    evidence = {}
+    for path in (manifest, staging/'scores.tsv'):
+        if path.is_file() and not path.is_symlink():
+            target = dest/path.name
+            target.write_bytes(path.read_bytes())
+            evidence[path.name] = sha256_file(target)
+    if 'manifest.json' in evidence and failure.returncode == 1:
+        try:
+            m = json.loads((dest/'manifest.json').read_bytes())
+            if (m['schema_version'] == FC.DOCK_SCHEMA and m['status'] == 'no_valid_pose'
+                    and m['exit_code'] == 1 and m['poses'] == [] and m['effort']['num_modes_written'] == 0
+                    and m['configuration']['seed'] == expected['seed']
+                    and m['configuration']['backend'] == expected['backend']
+                    and m['build']['executable_sha256'] == expected['binary_sha256']
+                    and all(m['inputs'][k]['fdmol_sha256'] == v for k, v in expected['input_sha256'].items())):
+                status = 'no_valid_pose'
+        except (KeyError, TypeError, ValueError):
+            pass  # malformed diagnostics are process errors, not scientific misses
+    FC.atomic_write_text(dest/'attempt.json', json.dumps(dict(request=expected, status=status,
+        returncode=failure.returncode, wall_s=failure.elapsed, stderr=failure.stderr,
+        artifacts=evidence), allow_nan=False) + '\n')
 
 
 def dock_one(args: tuple) -> tuple[str, int, int, float]:
@@ -107,12 +140,16 @@ def dock_one(args: tuple) -> tuple[str, int, int, float]:
     elapsed = [0.0]
 
     def produce(staging: Path) -> None:
-        elapsed[0] = _run_dock(fd_bin, target_dir, staging, seed)
+        try:
+            elapsed[0] = _run_dock(fd_bin, target_dir, staging, seed)
+        except DockFailed as exc:
+            record_failure(staging, out_dir, expected, exc)
+            raise
 
     try:
         FC.stage_dock_run(out_dir, produce, **expected)
     except DockFailed as exc:  # includes exit 1 / no_valid_pose: never cached
-        return (tid, seed, exc.returncode or 1, elapsed[0])
+        return (tid, seed, exc.returncode or 1, exc.elapsed)
     except FC.CacheError as exc:
         print(f"CACHE-REJECT {tid}-{seed}: {exc}", file=sys.stderr)
         return (tid, seed, 2, elapsed[0])
@@ -137,10 +174,13 @@ def _run_dock(fd_bin: Path, target_dir: Path, out_dir: Path, seed: int) -> float
         "--out-dir", str(out_dir),
     ]
     t0 = time.perf_counter()
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180)
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180)
+    except subprocess.TimeoutExpired as exc:
+        raise DockFailed(124, time.perf_counter() - t0, str(exc), timed_out=True) from exc
     dt = time.perf_counter() - t0
     if proc.returncode != 0:
-        raise DockFailed(proc.returncode)
+        raise DockFailed(proc.returncode, dt, proc.stderr)
     return dt
 
 
