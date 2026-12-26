@@ -182,6 +182,12 @@ All ten pairs favored B. Bootstrap: 10,000 replicates, each drawing 10 pairs wit
 
 Ten of ten wins, five ABBA blocks, 10,000 paired bootstrap replicates (seed 20261226). Median summed preparation 3.993 → 1.577 s and pipeline overhead 7.924 → 2.930 s; summed search 23.028 → 23.373 s. Median within-run task p95 31.214 → 31.115 ms. This exceeds 20% on the monitored cold throughput comparison only. It is not a warm resident or kernel gate, nor 40 tasks/s. Device-wide median usage per launch 50,467–50,567 MiB; no exclusivity claim. See `Overlap2-direct1-report`.
 
+### Overlap2 mixed CPU recovery
+
+`recovery_wave.py FD LOCAL/speed22 READER NEW --multi-overlap` (`Overlap2-recover-cpu1`, clean 58cd8dc2 executable) exercised CPU verification overlap 4 with 8 inflight tasks and four cyclic receptor/box pairs. SIGKILL after observed progress 5/256 left five committed tasks reused and six open intents retried. Three same-length changes to private copies of 10gs receptor manifest, 1stp PDBQT and 1hsg box each failed resume with request digest mismatch, without rewriting the interrupted journal. Restoring input bytes allowed restart. Corrupt journal, corrupt published DB, duplicate ID and blocked output path were also rejected. A separate 32 KiB per-file limit caused EFBIG; restart without the limit reused one task. This is not ENOSPC or a power-loss test.
+
+Clean, SIGKILL-resumed and EFBIG-restored runs had 512, 502 and 510 verification calls respectively (twice the freshly processed task count). All three had 256 completed tasks, 768 poses and 1,078,042 evaluations with identical per-ID signatures and logical order. Physical Parquet order differed. The runner now shares cyclic fixture assignment with `scale_wave.py`; its mutation probes never edit the checked-in fixtures. The combined wave and replay unit suites passed 20 tests.
+
 ### Overlap2 CPU baseline and replay hardening
 
 Detached `58cd8dc28867ee451f0fbfffd1d045d12f883c78`, tree `9a7bec0349ef399a8a54e8f9baaf2b74f49d716b`, separate `target-Overlap2-cpu`, Rust 1.100.1, locked/offline: fmt, workspace all-target clippy with warnings denied, workspace tests, examples fd009_optimizer_bench, search_policy_bench, p5_search_bench and staged_search, CLI status/help passed. `Overlap2-cpu.log` SHA-256 `f5827ec7fe535137a15cc6d7cc96b829b3f66705014a1a9f1075bc6f5720e369` contains 92 test summaries: 1,347 passed, zero failed, 104 ignored. This does not qualify the ignored GPU tests.

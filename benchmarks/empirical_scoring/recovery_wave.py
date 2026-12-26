@@ -23,6 +23,22 @@ CUDA_FLAGS = ('--backend cuda --scoring vina --optimizer opt00 --search-strategy
               '--local-evals 128 --resident-streams 32 --device-budget-mib 8192 --verify-overlap 16').split()
 
 
+def assign_receptors(tasks, fixtures=REPO/'fixtures/pdb_complexes'):
+    names = ('3ptb', '10gs', '1stp', '1hsg')
+    for i, task in enumerate(tasks):
+        root = fixtures/names[i % len(names)]
+        task.update(receptor=str(root/'receptor.fdmol'), box_json=str(root/'box.json'))
+
+
+def private_receptors(tasks, root):
+    require(len(tasks) >= 4, 'need four tasks for cyclic recovery')
+    assign_receptors(tasks, root)
+    for folder in {Path(t['receptor']).parent for t in tasks}:
+        folder.mkdir(parents=True)
+        for name in ('receptor.fdmol', 'receptor.pdbqt', 'box.json'):
+            shutil.copyfile(REPO/'fixtures/pdb_complexes'/folder.name/name, folder/name)
+
+
 def validate_execution(m, events, backend, count):
     cfg, accounting = m['configuration'], m['accounting']
     require(cfg['backend'] == backend and accounting['completed'] == accounting['tasks_total'] == count
@@ -88,6 +104,7 @@ def main():
         p.add_argument(field, type=Path)
     p.add_argument('--count', type=int, default=256)
     p.add_argument('--backend', choices=('cpu', 'cuda'), default='cpu')
+    p.add_argument('--multi-overlap', action='store_true', help='four interleaved private receptor copies and mutation probes')
     args = p.parse_args()
     out, library, fd, reader = [v.resolve() for v in (args.out, args.library, args.binary, args.reader)]
     out.mkdir()
@@ -96,6 +113,8 @@ def main():
     tasks = data['tasks'][:args.count]
     ids = [t['task_id'] for t in tasks]
     require(0 < len(set(ids)) == len(ids) == args.count, 'expected distinct tasks')
+    if args.multi_overlap:
+        private_receptors(tasks, out/'fixtures')
     atomic_json(manifest, dict(data, tasks=tasks))
     flags = ['screen', '--ligand-library', str(library/'pack'), '--backend', 'cpu', '--cpu-threads', '1',
              '--scoring', 'vina', '--optimizer', 'opt00', '--exhaustiveness', '8', '--mc-steps', '12',
@@ -103,6 +122,10 @@ def main():
              '--store-modes', '3', '--resume', '--progress']
     if args.backend == 'cuda':
         flags = ['screen', '--ligand-library', str(library/'pack'), *CUDA_FLAGS, '--progress']
+    if args.multi_overlap:
+        if args.backend == 'cpu':
+            flags.extend(['--verify-overlap', '4', '--profile-stages'])
+        flags.extend(['--verify-overlap-receptors', '4'])
     atomic_json(out/'plan.json', dict(binary=digest(fd), manifest=digest(manifest), reader=digest(reader),
                 library=digest(library/'pack/prepared-library.pack'), flags=flags, script=digest(__file__)))
 
@@ -135,6 +158,21 @@ def main():
     require(n <= len(commits) < args.count and len(set(commits)) == len(commits), 'bad commit prefix')
     open_ids = {e['task_id'] for e in before if e['kind'] == 'intent'} - set(commits)
     shutil.copyfile(resumed/'journal.jsonl', out/'interrupted.jsonl')
+    if args.multi_overlap:
+        # Change only freshly copied files, never the repository fixtures. Probe
+        # one different path per type and restore before the genuine restart.
+        for index, name in enumerate(('receptor.fdmol', 'receptor.pdbqt', 'box.json'), 1):
+            path = Path(tasks[index]['receptor']).with_name(name)
+            original = path.read_bytes()
+            require(original.endswith(b'\n'), 'expected newline-terminated fixture')
+            try:
+                path.write_bytes(original[:-1] + b' ')
+                run('reject-changed-'+name, resumed, expected=None,
+                    diagnostic='screen resume request or shard digest mismatch')
+                require(digest(resumed/'journal.jsonl') == digest(out/'interrupted.jsonl'),
+                        'mismatched resume modified journal')
+            finally:
+                path.write_bytes(original)
     run('resume', resumed)
     run('clean', clean)
     outputs = []
@@ -144,6 +182,11 @@ def main():
         validate_execution(m, events, args.backend, args.count)
         require([t['task_id'] for t in m['tasks']] == ids and [t['seed'] for t in m['tasks']] ==
                 [t['seed'] for t in tasks], 'order or seed drift')
+        if args.multi_overlap:
+            require(m['configuration']['verify_overlap_receptors'] == 4 and
+                    [t['receptor'] for t in m['tasks']] == [t['receptor'] for t in tasks], 'wrong receptor policy')
+            if folder == clean:
+                require(m['recovery_profile']['verify_inputs']['count'] == 2 * args.count, 'wrong verification count')
         require(m['verified_tasks_reused'] == (len(commits) if folder == resumed else 0), 'reuse mismatch')
         require(events[-1]['kind'] == 'finalized' and collections.Counter(
                 r['task_id'] for r in events if r['kind'] == 'db_commit') == collections.Counter(ids),
@@ -187,7 +230,8 @@ def main():
     require(by_task(restored, ids) == by_task(outputs[1], ids), 'write failure recovery drift')
     atomic_json(out/'summary.json', dict(count=args.count, progress=n, reused=len(commits),
                 same_physical_order=outputs[0] == outputs[1], identical_per_id=True, retries=len(open_ids),
-                same_manifest_order=True, rejection_checks=4, recovered_efbig=True, backend=args.backend))
+                same_manifest_order=True, rejection_checks=7 if args.multi_overlap else 4,
+                multi_overlap=args.multi_overlap, recovered_efbig=True, backend=args.backend))
     print((out/'summary.json').read_text())
 
 

@@ -9,7 +9,7 @@ import subprocess
 import threading
 import time
 
-from recovery_wave import CUDA_FLAGS as FLAGS, by_task
+from recovery_wave import CUDA_FLAGS as FLAGS, assign_receptors, by_task
 from run_throughput_bench import REPO, Runner, require
 from speed55 import sha, signature
 
@@ -72,15 +72,6 @@ def summarize(m, tasks):
             groups.setdefault(label,[]).append(r['total_ms'])
     return {k:dict(n=len(v),p50_task_ms=statistics.median(v),
                    p95_task_ms=sorted(v)[math.ceil(.95*len(v))-1] if len(v)>=100 else None) for k,v in groups.items()}
-
-
-def assign_receptors(tasks):
-    # Interleave four receptor/box pairs inside a 32-task window. A task
-    # retains its ligand row, identity and seed, not a reference to its old box.
-    names = ('3ptb', '10gs', '1stp', '1hsg')
-    for i, task in enumerate(tasks):
-        root = REPO/'fixtures/pdb_complexes'/names[i % len(names)]
-        task.update(receptor=str(root/'receptor.fdmol'), box_json=str(root/'box.json'))
 
 
 def verify_readback(lines, manifest):

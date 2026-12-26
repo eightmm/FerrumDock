@@ -10,7 +10,7 @@ from compare_overlap import compare
 from compare_reuse import compare_builds
 from overlap_pairs import order, validate_receipt
 from cpu_cache_pairs import paired
-from recovery_wave import by_task, validate_execution
+from recovery_wave import by_task, private_receptors, validate_execution
 from speed55 import signature
 from activity_report import reduce_activity
 from scale_wave import assign_receptors, execution_flags, journal_check, verify_readback
@@ -94,6 +94,23 @@ class WaveControls(unittest.TestCase):
             signature([line, line.replace('a', 'b'), line], {'a'})
         with self.assertRaises(ValueError):
             signature([], {'a'})
+
+    def test_recovery_probes_use_independent_private_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks = [dict(task_id=str(i)) for i in range(8)]
+            root = Path(tmp)/'fixtures'
+            private_receptors(tasks, root)
+            self.assertEqual(len({r['receptor'] for r in tasks}), 4)
+            self.assertEqual(tasks[0]['receptor'], tasks[4]['receptor'])
+            for t in tasks[:4]:
+                folder = Path(t['receptor']).parent
+                self.assertEqual(folder.parent, root)
+                for name in ('receptor.fdmol', 'receptor.pdbqt', 'box.json'):
+                    src = Path(__file__).resolve().parents[2]/'fixtures/pdb_complexes'/folder.name/name
+                    self.assertFalse(src.samefile(folder/name))
+                    self.assertEqual(digest(src), digest(folder/name))
+            with self.assertRaises(FileExistsError):
+                private_receptors(tasks, root)
 
     def test_recovery_rejects_fallback_and_leaked_credits(self):
         accounting = dict(completed=2, tasks_total=2, pipeline_drained=True, credits_released=True,
