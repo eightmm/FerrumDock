@@ -1,5 +1,6 @@
 # Implementation backlog
 
+- [Q34–37 pooling, ring geometry and stream allocation](conformer-34.md): score offset, agreement, symmetry and pruning controls on Q33; distinguish first-hit suppression from ranking below nine. Research scripts only; no production policy change.
 - [Q33 conformers](conformer-33.md): opt-in MMFF94s before state-library deduplication; typed candidate strain and paired four-conformer CUDA benchmark. Panel and PB2 pilot outcomes diverge; no automatic multi-start or rescoring change.
 
 - [Q27–32](quality-27-32.md): network, confidence, rigid stability, 4,096 masks, PB-valid and transfer diagnostics, CUDA sampler replay and CPU allocation controls. No default adoption. [Speed55](resident-throughput.md#speed55--reproducibility-and-bounded-input-ordering) failed 1,024 scaling and isolated projection reproducibility remains open.

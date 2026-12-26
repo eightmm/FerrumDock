@@ -49,24 +49,29 @@ def references(local,t,mol):
 
 def worker(args):
     import joint24 as j
-    local,out,t,rows = args
+    local,out,t,rows,*additional = args
     ref,rec = refs(local,t)
     seal = read(out/'all.seal.json')
+    extra = read(additional[0]/'all.seal.json') if additional else None
     with tempfile.TemporaryDirectory() as tmp:
         file = Path(tmp)/'winners.sdf'
         with Chem.SDWriter(str(file)) as writer:
             for row in rows:
-                folder = out/'all/tasks'/row['task']
-                assert sha(folder/'manifest.json')==seal['hashes'][row['task']][0]
+                root,source = out,seal
+                if row['task'] not in seal['hashes']:
+                    root,source = additional[0],extra
+                folder = root/'all/tasks'/row['task']
+                assert sha(folder/'manifest.json')==source['hashes'][row['task']][0]
                 m = read(folder/'manifest.json')
-                assert int(row['candidate_id'])==m['poses'][0]['candidate_id']
+                rank = int(row.get('native_rank',1))
+                assert 1<=rank<=len(m['poses']) and int(row['candidate_id'])==m['poses'][rank-1]['candidate_id']
                 assert sha(folder/'poses.sdf')==next(a['sha256'] for a in m['artifacts'] if a['name']=='poses.sdf')
-                mol = Chem.SDMolSupplier(str(folder/'poses.sdf'),removeHs=False)[0]
+                mol = Chem.SDMolSupplier(str(folder/'poses.sdf'),removeHs=False)[rank-1]
                 mol = Chem.AddHs(Chem.RemoveHs(mol),addCoords=True)
                 mol.SetProp('_Name',t)
                 writer.write(mol)
         checks = j.pb._evaluate_pb_df(j.engine._WORKER_PB,file,ref,rec)
-    assert len(rows)==len(checks)==10
+    assert len(rows)==len(checks)>0
     for row,check in zip(rows,checks):
         assert not check['pb_missing_checks']
         row['valid']=int(check['pb_valid'])
@@ -83,6 +88,7 @@ def main(local,out):
     jobs = [(local,out,t,[r for r in rows if r['target']==t]) for t in sorted({r['target'] for r in rows})]
     with ProcessPoolExecutor(5,mp_context=mp.get_context('spawn'),initializer=j.engine._init_eval_worker,initargs=(True,)) as ex:
         checked = [r for sub in ex.map(worker,jobs) for r in sub]
+    assert len(checked)==len(jobs)*10
     save(out/'joint.csv',checked)
     for arm in ('single','multi'):
         group = [r for r in checked if r['arm']==arm]
