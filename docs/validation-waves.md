@@ -90,6 +90,22 @@ Dev 2,870 attempts, 94,003,407 evaluations (32,286–32,768), 831.03 s. Held 1,3
 
 `steric-order-controls1` and `probe1-replay`: 160/160 completed, exit 0; all 48 batched attempts actually grouped promotions, all 48 serial/batch pairs agreed on three output digests and scientific counters. **Not equivalent to stock**: against P0rc1 all 96 steric output triples and effort records changed. One independent MC result also differed (1xjd seed 42 cap 131072, 978 vs 979 local solves). Primary cap 32768, grouped vs independent Top1 5/16 vs 5/16 (+2/−2, paired target CI [−25,+25] pp), Top9 9/16 vs 7/16. Cold process medians serial/grouped/independent 0.967/0.592/0.566 s. Single exploratory run, not a speed gate, root-cause proof or fix for the original stock failures. No product source or PTX promotion.
 
+### P5-01 held panel and P4 recovery follow-up
+
+`held-fd1` P0rc1 vs `held-vina1` Vina 1.2.7, Panel v2 held 39 × seeds 42–46, direct and symmetry RMSD ≤2 Å. Verified runner and panel digests across lanes, all pinned input files and the 585 unique arm/target/seed rows. Recomputed from attempts, not discarded temporary poses. CUDA requested and externally locked; this runner did not retain per-job loaded PTX receipts. Three RDKit kekulization warnings per lane. No 900 s retry substitutions.
+
+| Arm | Completed | Direct Top1/9 | Symmetry Top1/9 | Median process s |
+|---|---:|---:|---:|---:|
+| FD resident auto | 195 | 125/165 | 131/170 | 0.635 |
+| FD resident 1024×15×128 | 195 | 122/168 | 129/170 | 0.539 |
+| Vina CPU 1 exhaustiveness 8 | 174 | 110/151 | 115/151 | 27.300 |
+
+All hits out of 195. At 180 s timeout, auto minus Vina direct Top1 +7.69 pp [−2.05,+17.95], Top9 +7.18 [−0.51,+16.41]. Paired target bootstrap 10,000 draws, seed 20261226. On the 174 jointly completed pairs alone, direct Top1 116 vs 110, Top9 155 vs 151; diagnostic only. Auto requested 7,680 proposals on 155 attempts and 15,360 on 40; 229,450,047 total evaluations vs 396,453,612 fixed. Not matched effort or time, blind, PB-valid, or a speedup gate. `held-recovery-report/{by-target,paired}.csv`.
+
+P4-03 `recovery-cpu4` / `recovery-cuda1` P0rc1: SIGKILL on progress 34/177, verified journal commits 34/190 respectively (additional commits before exit), 6/18 in-flight retries. For each backend separately, clean, resumed and EFBIG-restored outputs matched per ID with identical logical order, 256 tasks, 768 poses, 1,035,954 CPU or 523,194,362 CUDA evaluations. Physical row order differed. Rechecked reader, log and DB hashes, journal commits, and corruption/duplicate/path rejection. Not power loss, ENOSPC, or device OOM.
+
+P4-01 `multirec2` R0 interleaved four receptors in input order, 250 tasks each, 1,000/1,000 complete. `arrow-mix2.json` independently verified 3,000 poses, 2,044,349,731 evaluations. 35.392 s, 28.26/s, 982 MiB sampled process VRAM, RSS 237.72 MiB, four misses, no evictions. This confirms input interleaving, not simultaneous receptor kernels. Assignment differs from `multirec1`.
+
 ## Initial snapshots and gates
 
 Run root `data/local/wave-20261226T142448Z` (private). Start `b9a9cf85f6a853dc7ec4a3c1881d1ed15c823b51`, nine commits ahead of remote main. Preserve untracked evidence, running Q38/CR07 experiments, and local `51457143` separately. PR #317/#319/#374 open against main; review and check JSON recorded separately. No upstream changes. Each issue requires independent implementation and verification status. C0 is reserved for a fully corrected P0, not a synonym for HEAD. C1 follows commonization, C2 follows qualified optimization. Use separate detached worktrees and target directories. Do not silently repoint fixed labels.
