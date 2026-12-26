@@ -6,6 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'empirical_scoring'))
 from compare_overlap import compare
+from compare_reuse import compare_builds
 from overlap_pairs import order, validate_receipt
 from cpu_cache_pairs import paired
 from recovery_wave import by_task, validate_execution
@@ -16,6 +17,14 @@ from verify_scale import check_inputs, verify_roster, digest
 
 
 class WaveControls(unittest.TestCase):
+    def test_reuse_comparison_requires_two_distinct_executables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root/'binary'
+            exe.write_bytes(b'same build')
+            with self.assertRaisesRegex(ValueError, 'distinct builds'):
+                compare_builds(root, dict(base=exe, candidate=exe), None, 1000)
+
     def test_paired_order_and_receipts_fail_closed(self):
         lines = [f'time {i//2+1} {mode}' for i, mode in enumerate(['inline','overlap','overlap','inline']*5)]
         order(lines)
