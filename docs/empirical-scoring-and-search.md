@@ -224,6 +224,17 @@ Use rank for ordering. Vina reporting and search effort are separate.
 The profile was selected after examining PB2; it is not a default or
 independently validated. See [selection audit](near-native-selection.md).
 
+### Gradient checks
+
+`fd-scoring` compares Cartesian gradients to brute-force evaluation and central
+differences. The same active fixtures also probe fixed-chart translation and
+rotation away from the chart origin, with the SO(3) Jacobian pullback and
+reference forward kinematics. Rich fixtures add one synthetic off-axis torsion;
+the isolated one-site metal and two-site wall fixtures have no torsion.
+This is a smooth-point check, not differentiability at every branch boundary.
+The satisfaction derivative for `buried_polar` remains incomplete: nonzero
+weight permits ranking but rejects gradient evaluation and minimization.
+
 ### Opt-In CLI Exposure
 
 [Quality 24 experiments](quality-round-24.md): `--dump-empirical-pool` adds
@@ -302,7 +313,7 @@ New release binary SHA-256: `dfe322006aed732f2c39f54cea08181f97419f043cfc90dbc9f
 | Capability | CPU | CUDA (Single GPU) | Multi-GPU | Status |
 | --- | --- | --- | --- | --- |
 | Existing Vina / Vinardo / AD4 | Supported | Supported (AD4 direct/grid) | Historical 2-GPU `screen` only | `GPU VERIFIED` |
-| Empirical descriptors & profiles (`core_v1`, `rank_v1`, `rank_v2_fitted`) | Supported (FP64, analytic grad) | Not yet ported to Rust PTX | Not applicable | `CPU VERIFIED` / `HELD-OUT VERIFIED` |
+| Empirical descriptors & profiles (`core_v1`, `rank_v1`, `rank_v2_fitted`) | FP64 ranking; `rank_v1` with nonzero buried polar is rank-only | Not yet ported to Rust PTX | Not applicable | CPU gradient checks on supported terms; held-out replay is not external qualification |
 | CLI `--pose-ranking` | Supported (`--scoring vina`) | Grid search on GPU + CPU empirical final rank | Prior paired 2-device runs; no scaling claim | [PB2 rematch](../benchmarks/results/pb2_308_gpu_rematch_2026-12-25/RESULTS.md), before reporting fix |
 | P5 adaptive search (`S02`/`S03`) | Benchmark harness only | Not ported | Not ported | `BENCHMARKED` (experimental) |
 | PTX regeneration (`cuda-oxide`) | — | Historical P9 environment lacked tools; not needed for host-only reporting fix | — | No PTX change in round 23 |

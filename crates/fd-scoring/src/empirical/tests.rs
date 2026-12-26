@@ -151,7 +151,70 @@ fn check_fd_grad(
             );
         }
     }
-    eprintln!("[FD OK] {label}: max_abs={max_abs:.3e} max_rel={max_rel:.3e}");
+    // Keep the active Cartesian fixture at the evaluation point, but put it
+    // away from the fixed chart's origin. Differencing pose.retract() here
+    // instead would only test tangent gradients, not the SO(3) pullback.
+    use fd_core::{LocalChart, MolecularKinematics, Pose, TorsionJoint, UnitQuaternion};
+    let mut joints = Vec::new();
+    if coords.len() >= 3 {
+        // Synthetic probe: move just one off-axis site. Rotating every atom
+        // after the two axis endpoints would be a second rigid rotation.
+        let axis = coords[1] - coords[0];
+        let moving = (2..coords.len())
+            .filter(|&i| axis.cross(coords[i] - coords[0]).norm() > 1e-6)
+            .max_by(|&a, &b| {
+                let torque = |i: usize| axis.cross(coords[i] - coords[0]).dot(grad[i]).abs();
+                torque(a).total_cmp(&torque(b))
+            })
+            .expect("non-collinear torsion probe");
+        joints.push(TorsionJoint {
+            parent_atom: 0,
+            child_atom: 1,
+            moving_atoms: vec![moving],
+        });
+    }
+    let base = Pose {
+        translation: Vec3::new(-0.1, 0.2, -0.3),
+        orientation: UnitQuaternion::from_rotation_vector(Vec3::new(-0.25, 0.35, -0.15)).unwrap(),
+        torsions: vec![-0.37; joints.len()],
+    };
+    let mut z = vec![0.1, -0.2, 0.3, 0.25, -0.35, 0.15];
+    z.resize(base.dof(), 0.37);
+    let chart = LocalChart::new(base).unwrap();
+    let kin = MolecularKinematics::new(coords.clone(), Vec3::new(0.3, 0.1, -0.2), joints).unwrap();
+    let pose = chart.pose_at(&z).unwrap();
+    kin.apply_pose(&pose, &mut coords).unwrap();
+    assert!(coords
+        .iter()
+        .zip(base_coords)
+        .all(|(&a, &b)| (a - b).norm() < 1e-12));
+    let mut tangent = vec![0.0; z.len()];
+    let mut pulled = vec![0.0; z.len()];
+    kin.project_gradient(&pose, &coords, &grad, &mut tangent)
+        .unwrap();
+    chart.pullback_gradient(&z, &tangent, &mut pulled).unwrap();
+    let mut chart_max_abs = 0.0_f64;
+    for (d, &an) in pulled.iter().enumerate() {
+        let mut energy = |step| {
+            let mut trial = z.clone();
+            trial[d] += step;
+            kin.apply_pose_reference(&chart.pose_at(&trial).unwrap(), &mut coords)
+                .unwrap();
+            eval.evaluate_energy(&coords, None, &mut scratch)
+                .unwrap()
+                .empirical_total
+        };
+        let fd = (energy(h) - energy(-h)) / (2.0 * h);
+        let err = (an - fd).abs();
+        chart_max_abs = chart_max_abs.max(err);
+        let rel = err / fd.abs().max(an.abs()).max(1.0);
+        assert!(err <= abs_tol || rel <= rel_tol,
+                "{label}: chart DOF {d}: analytic={an:.12e} fd={fd:.12e} abs_err={err:.3e} rel_err={rel:.3e}");
+    }
+    eprintln!(
+        "[FD OK] {label}: max_abs={max_abs:.3e} max_rel={max_rel:.3e} chart_max_abs={chart_max_abs:.3e} chart_dofs={}",
+        z.len()
+    );
 }
 
 fn synthetic_atom(
@@ -1149,6 +1212,17 @@ fn r2_pb_wall_radii_and_central_fd_gradient() {
         .unwrap();
     let mut scratch = terms::TermScratch::default();
     let mut grad = vec![Vec3::ZERO; 2];
+    let mut profile = EmpiricalScoringProfile::pure_v1();
+    profile.weights = EmpiricalTermWeights::default();
+    profile.weights.pb_wall = 1.0;
+    let wall = PreparedEmpiricalEvaluator::new(
+        &rec_cache,
+        &lig_topo,
+        profile,
+        HydrogenGeometryMode::Explicit,
+    )
+    .unwrap();
+    check_fd_grad("pb_wall", &wall, &lig_coords, 1e-6, 1e-6, 1e-5);
     let (e0, rho0) = terms::eval_pb_wall(
         &rec_cache,
         &lig_topo,
@@ -1327,6 +1401,17 @@ fn r3_metal_coord_vacancy_open_face_guard_saturation_and_fd_gradient() {
         .update_from_coords(&lig_topo, &lig_coords, HydrogenGeometryMode::Explicit)
         .unwrap();
     let mut grad = vec![Vec3::ZERO; 1];
+    let mut profile = EmpiricalScoringProfile::pure_v1();
+    profile.weights = EmpiricalTermWeights::default();
+    profile.weights.metal_coord = 1.0;
+    let metal = PreparedEmpiricalEvaluator::new(
+        &cat_cache,
+        &lig_topo,
+        profile,
+        HydrogenGeometryMode::Explicit,
+    )
+    .unwrap();
+    check_fd_grad("metal_coord", &metal, &lig_coords, 1e-6, 1e-6, 1e-5);
     let (e0, cnt) = terms::eval_metal_coord(&cat_cache, &lig_topo, &frame, Some(&mut grad));
     assert!(e0 < 0.0 && cnt == 1);
     let keys = super::metal26::metal_keys(&cat_cache, &lig_topo, &lig_coords).unwrap();
@@ -1402,6 +1487,7 @@ fn r4_hbond_geom_resid_nonnegative_and_central_fd_gradient() {
     let res = eval
         .evaluate_energy_and_gradient(&coords, None, &mut scratch, &mut grad)
         .unwrap();
+    check_fd_grad("hbond_geom_resid", &eval, &coords, 1e-6, 1e-6, 1e-5);
     assert!(res.hbond_geom_resid >= 0.0);
     assert!(res.empirical_total >= 0.0);
 
