@@ -16,6 +16,7 @@ def reduce_activity(rows):
     by_name = {}
     devices = set()
     streams = set()
+    kernel_intervals = collections.defaultdict(list)
     for row in rows:
         devices.add(row['device'])
         streams.add((row['device'], row['context'], row['stream']))
@@ -29,11 +30,16 @@ def reduce_activity(rows):
         s['sum_ns'] += end - start
         s['bytes'] += size
         if kind == 'kernel':
+            kernel_intervals[row['device'], row['context'], row['stream']].append((start, end))
             s['launch_shapes'].add(tuple(int(row[k]) for k in ('grid_x', 'block_x', 'registers', 'local_bytes')))
         i = int(kind == 'copy')
         events[start][i] += 1
         events[end][i] -= 1
     require(len(devices) == 1 and events, 'expected one device with activity')
+    for intervals in kernel_intervals.values():
+        intervals.sort()
+        require(all(a[1] <= b[0] for a, b in zip(intervals, intervals[1:])),
+                'overlapping or duplicate kernels on the same stream')
     for s in by_name.values():
         s['launch_shapes'] = sorted(s['launch_shapes'])
     kernels = copies = kernel_ns = copy_ns = overlap_ns = multi_ns = peak = 0
@@ -48,7 +54,7 @@ def reduce_activity(rows):
         copies += events[t][1]
         peak = max(peak, kernels)
         previous = t
-    require(kernels == copies == 0 and kernel_ns > 0, 'incomplete kernel timeline')
+    require(kernel_ns > 0, 'empty kernel timeline')
     return dict(streams=len(streams), trace_span_ns=max(events)-min(events), kernel_union_ns=kernel_ns,
                 copy_union_ns=copy_ns, simultaneous_copy_kernel_ns=overlap_ns,
                 concurrent_kernels_ns=multi_ns, peak_simultaneous_kernels=peak,
@@ -63,12 +69,17 @@ def main():
     require(not args.out.exists(), 'provide a new output path')
     trace = args.root/'trace.tsv'
     manifest = args.root/'run/batch_manifest.json'
-    require('CUPTI flush complete' in (args.root/'stderr').read_text(), 'missing successful profiling flush')
+    stderr = (args.root/'stderr').read_text()
+    require(stderr.splitlines().count('CUPTI flush complete') == 1 and 'dropped=' not in stderr,
+            'missing successful profiling flush or dropped records')
+    require(json.loads((args.root/'process.json').read_text())['returncode'] == 0, 'profile process failed')
     m = json.loads(manifest.read_text())
     require(m['configuration']['backend'] == 'cuda' and m['accounting']['pipeline_drained'] and
             m['accounting']['tasks_total'] == m['accounting']['completed'], 'incomplete CUDA run')
     with trace.open() as f:
         report = reduce_activity(csv.DictReader(f, delimiter='\t'))
+    captured = json.loads((args.root/'activity.json').read_text())
+    require(json.loads(json.dumps(report)) == captured, 'trace differs from captured activity')
     report.update(trace_sha256=digest(trace), manifest_sha256=digest(manifest),
                   event_totals=m['stage_timing_ms'], process_reported_ms=m['total_ms'])
     atomic_json(args.out, report)

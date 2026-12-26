@@ -18,11 +18,11 @@ def signature(lines, ids):
     for line in lines:
         k, *v, e = line.rstrip().split('\t')
         if k in ids:
-            assert k not in out and len(v) == 6
+            if k in out or len(v) != 6:
+                raise ValueError(f'duplicate or malformed signature: {k}')
             out[k] = [*v, json.loads(e)]
-        if len(out) == len(ids):
-            break
-    assert out.keys() == ids
+    if out.keys() != ids:
+        raise ValueError('incomplete signature roster')
     return out
 
 

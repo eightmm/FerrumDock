@@ -9,14 +9,10 @@ import subprocess
 import threading
 import time
 
-from recovery_wave import by_task
+from recovery_wave import CUDA_FLAGS as FLAGS, by_task
 from run_throughput_bench import REPO, Runner, require
 from speed55 import sha, signature
 
-FLAGS = ('--backend cuda --scoring vina --optimizer opt00 --search-strategy mc --seed 42 --num-modes 9 '
-         '--profile-stages --output-worker --max-inflight 32 --result-db --store-modes 3 --resume '
-         '--device-ordinal 0 --resident-mc --ordered-pair-gradients --mc-steps 15 --exhaustiveness 1024 '
-         '--local-evals 128 --resident-streams 32 --device-budget-mib 8192 --verify-overlap 16').split()
 
 
 def journal_check(path, ids):
@@ -69,6 +65,8 @@ def summarize(m, tasks):
                 r['device_ordinal']==0 and r['total_evaluations']>0 and r['modes_written']==3,'invalid task result')
     groups = {}
     for r in m['tasks']:
+        require(type(r['ligand_atoms']) is int and r['ligand_atoms'] > 0 and
+                type(r['torsions']) is int and r['torsions'] >= 0, 'missing atom or torsion count')
         for label in ('all','small' if r['ligand_atoms']<=24 else 'large',
                       'low_torsion' if r['torsions']<=5 else 'high_torsion'):
             groups.setdefault(label,[]).append(r['total_ms'])
@@ -77,11 +75,11 @@ def summarize(m, tasks):
 
 
 def assign_receptors(tasks):
-    # Alternate four physical receptor/box pairs in bounded windows. A task
+    # Interleave four receptor/box pairs inside a 32-task window. A task
     # retains its ligand row, identity and seed, not a reference to its old box.
     names = ('3ptb', '10gs', '1stp', '1hsg')
     for i, task in enumerate(tasks):
-        root = REPO/'fixtures/pdb_complexes'/names[(i//32) % len(names)]
+        root = REPO/'fixtures/pdb_complexes'/names[i % len(names)]
         task.update(receptor=str(root/'receptor.fdmol'), box_json=str(root/'box.json'))
 
 
@@ -101,6 +99,8 @@ def verify_readback(lines, manifest):
 def main(fd,local,reader,out,*sizes,multi=False):
     if not __debug__:
         raise RuntimeError('assertions required')
+    require(len(set(sizes)) == len(sizes) and all(0 < n <= 100000 for n in sizes), 'invalid scale sizes')
+    require(not multi or min(sizes) >= 4, 'multi requires at least four tasks')
     out.mkdir()
     runner = Runner(out,timeout_s=14400)
     library = local/'speed22'
@@ -114,15 +114,19 @@ def main(fd,local,reader,out,*sizes,multi=False):
     if multi:
         assign_receptors(source['tasks'])
         # The overlapped verifier is intentionally restricted to one receptor.
-        del flags[flags.index('--verify-overlap'):]
+        offset = flags.index('--verify-overlap')
+        del flags[offset:offset+2]
     binary,read_sha = sha(fd),sha(reader)
     write = lambda v:json.dumps(v,allow_nan=False)+'\n'
     (out/'plan.json').write_text(write(dict(binary=binary,script=sha(Path(__file__)),reader=read_sha,
         library=sha(pack/'prepared-library.manifest'),source=sha(library/'screen.json'),flags=flags,sizes=sizes,
-        multi=multi,inputs={p:sha(Path(p)) for p in sorted({t[k] for t in source['tasks'][:max(sizes)]
+        multi=multi,receptor_stride=1 if multi else None,
+        inputs={p:sha(Path(p)) for p in sorted({t[k] for t in source['tasks'][:max(32,*sizes)]
                                                for k in ('receptor','box_json')})})))
     for name,n in [('warm',32),*[(str(s),s) for s in sizes]]:
         tasks = source['tasks'][:n]
+        receptor_count = len({t['receptor'] for t in tasks})
+        require(receptor_count == (4 if multi else 1), 'wrong receptor count')
         ids = {t['task_id'] for t in tasks}
         require(len({molecules[t] for t in ids})==len(ids)==n and n>0,'not distinct input molecules')
         require(sha(fd)==binary and sha(reader)==read_sha,'binary drift')
@@ -135,12 +139,16 @@ def main(fd,local,reader,out,*sizes,multi=False):
         first = []
         def observe():
             journal = dest/'journal.jsonl'
+            marker = b'"kind":"db_commit"'
+            offset = 0
             while not done.wait(.01):
                 if journal.exists():
                     with journal.open('rb') as f:
-                        if b'"kind":"db_commit"' in f.read(1048576):
+                        f.seek(max(0, offset - len(marker) + 1))
+                        if marker in f.read(1048576):
                             first.append(time.monotonic()-start)
                             return
+                        offset = f.tell()
         monitor = threading.Thread(target=observe)
         monitor.start()
         with (out/(name+'.gpu.csv')).open('x') as log:
@@ -165,6 +173,8 @@ def main(fd,local,reader,out,*sizes,multi=False):
         require(header['kernel_sha256']==sha(REPO/'kernels/rust-ptx/fd_cuda_kernels.ptx'), 'unexpected PTX')
         row = dict(name=name,count=n,unique=n,manifest_sha256=sha(manifest),result_sha256=m['result_db_sha256'],
                    throughput=n*1000/record['wall_ms'],wall_ms=record['wall_ms'],first_visible_journal_commit_s=first[0] if first else None,
+                   first_commit_missing_reason=None if first else 'not observed before process exit',
+                   receptor_count=receptor_count, monitored_wall=True,
                    peak_open=peak,cache=m['grid_cache'],stages=m['stage_timing_ms'],groups=groups,
                    batches=m['batches'], kernel=header['kernel_sha256'], reference_checked=not multi,
                    peak_rss_mib=record['peak_rss_mib'],peak_process_vram_mib=record['peak_process_vram_mib'])

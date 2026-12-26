@@ -6,13 +6,33 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'empirical_scoring'))
 from cpu_cache_pairs import paired
-from recovery_wave import by_task
+from recovery_wave import by_task, validate_execution
+from speed55 import signature
 from activity_report import reduce_activity
 from scale_wave import assign_receptors, journal_check, verify_readback
 from verify_scale import check_inputs
 
 
 class WaveControls(unittest.TestCase):
+    def test_duplicate_after_full_prefix_is_not_hidden(self):
+        line = 'a\t0\t3\t10\tx\ty\tz\t{}\n'
+        self.assertEqual(set(signature([line], {'a'})), {'a'})
+        with self.assertRaises(ValueError):
+            signature([line, line.replace('a', 'b'), line], {'a'})
+        with self.assertRaises(ValueError):
+            signature([], {'a'})
+
+    def test_recovery_rejects_fallback_and_leaked_credits(self):
+        accounting = dict(completed=2, tasks_total=2, pipeline_drained=True, credits_released=True,
+                          failed=0, cancelled=0)
+        m = dict(configuration=dict(backend='cpu'), accounting=accounting)
+        validate_execution(m, [], 'cpu', 2)
+        with self.assertRaises(ValueError):
+            validate_execution(m, [], 'cuda', 2)
+        accounting['credits_released'] = False
+        with self.assertRaises(ValueError):
+            validate_execution(m, [], 'cpu', 2)
+
     def test_embedded_identity_is_not_just_task_id(self):
         task = dict(task_id='a', ligand_row=7, receptor='r', box_json='b')
         summary = dict(ligand='pack#row=7', receptor='r')
@@ -33,7 +53,8 @@ class WaveControls(unittest.TestCase):
     def test_receptor_assignment_and_budget(self):
         tasks = [dict(task_id=str(i), seed=42, ligand_row=i) for i in range(128)]
         assign_receptors(tasks)
-        self.assertEqual(len({t['receptor'] for t in tasks}), 4)
+        for start in range(0, len(tasks), 4):
+            self.assertEqual(len({t['receptor'] for t in tasks[start:start+4]}), 4)
         for i, task in enumerate(tasks):
             self.assertEqual(Path(task['box_json']).parent, Path(task['receptor']).parent)
             self.assertEqual((task['task_id'], task['ligand_row'], task['seed']), (str(i), i, 42))
@@ -70,7 +91,8 @@ class WaveControls(unittest.TestCase):
         self.assertEqual(r['simultaneous_copy_kernel_ns'], 7)
         self.assertEqual(r['activity_union_ns'], 15)
         self.assertEqual(r['concurrent_kernels_ns'], 2)
-        for wrong in [[], [row(0, 1, 1)], [row(3, 2, 1)], [row(1, 2, 1, 'copy')]]:
+        for wrong in [[], [row(0, 1, 1)], [row(3, 2, 1)], [row(1, 2, 1, 'copy')],
+                      [row(1, 6, 1), row(5, 7, 1)], activity + activity]:
             with self.assertRaises(ValueError):
                 reduce_activity(wrong)
 

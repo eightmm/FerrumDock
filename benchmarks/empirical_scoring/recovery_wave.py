@@ -14,7 +14,25 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from compare_engines import digest, atomic_json
-from run_throughput_bench import require
+from run_throughput_bench import require, REPO
+
+
+CUDA_FLAGS = ('--backend cuda --scoring vina --optimizer opt00 --search-strategy mc --seed 42 --num-modes 9 '
+              '--profile-stages --output-worker --max-inflight 32 --result-db --store-modes 3 --resume '
+              '--device-ordinal 0 --resident-mc --ordered-pair-gradients --mc-steps 15 --exhaustiveness 1024 '
+              '--local-evals 128 --resident-streams 32 --device-budget-mib 8192 --verify-overlap 16').split()
+
+
+def validate_execution(m, events, backend, count):
+    cfg, accounting = m['configuration'], m['accounting']
+    require(cfg['backend'] == backend and accounting['completed'] == accounting['tasks_total'] == count
+            and accounting['pipeline_drained'] and accounting['credits_released']
+            and not accounting['failed'] and not accounting['cancelled'], 'backend or task failure')
+    if backend == 'cuda':
+        require(cfg['resident_mc'] and cfg['ordered_pair_gradients'] and cfg['ptx_source'] == 'rust-bundled'
+                and events[0]['kernel_sha256'] == digest(REPO/'kernels/rust-ptx/fd_cuda_kernels.ptx')
+                and all(t['device_ordinal'] == 0 and t['evaluations_complete'] and t['total_evaluations'] > 0
+                        for t in m['tasks']), 'missing or unexpected CUDA execution')
 
 
 def interrupt(cmd, log, timeout):
@@ -69,6 +87,7 @@ def main():
     for field in ('binary', 'library', 'reader', 'out'):
         p.add_argument(field, type=Path)
     p.add_argument('--count', type=int, default=256)
+    p.add_argument('--backend', choices=('cpu', 'cuda'), default='cpu')
     args = p.parse_args()
     out, library, fd, reader = [v.resolve() for v in (args.out, args.library, args.binary, args.reader)]
     out.mkdir()
@@ -82,6 +101,8 @@ def main():
              '--scoring', 'vina', '--optimizer', 'opt00', '--exhaustiveness', '8', '--mc-steps', '12',
              '--local-evals', '64', '--num-modes', '3', '--max-inflight', '8', '--result-db',
              '--store-modes', '3', '--resume', '--progress']
+    if args.backend == 'cuda':
+        flags = ['screen', '--ligand-library', str(library/'pack'), *CUDA_FLAGS, '--progress']
     atomic_json(out/'plan.json', dict(binary=digest(fd), manifest=digest(manifest), reader=digest(reader),
                 library=digest(library/'pack/prepared-library.pack'), flags=flags, script=digest(__file__)))
 
@@ -119,12 +140,11 @@ def main():
     outputs = []
     for folder in (resumed, clean):
         m = json.loads((folder/'batch_manifest.json').read_text())
-        require(m['configuration']['backend'] == 'cpu' and m['accounting']['completed'] == args.count,
-                'backend or task failure')
+        events = journal(folder)
+        validate_execution(m, events, args.backend, args.count)
         require([t['task_id'] for t in m['tasks']] == ids and [t['seed'] for t in m['tasks']] ==
                 [t['seed'] for t in tasks], 'order or seed drift')
         require(m['verified_tasks_reused'] == (len(commits) if folder == resumed else 0), 'reuse mismatch')
-        events = journal(folder)
         require(events[-1]['kind'] == 'finalized' and collections.Counter(
                 r['task_id'] for r in events if r['kind'] == 'db_commit') == collections.Counter(ids),
                 'duplicate or missing commit')
@@ -159,11 +179,15 @@ def main():
     require(not (limited/'batch_manifest.json').exists(), 'failure appeared finalized')
     shutil.copyfile(limited/'journal.jsonl', out/'limited-prefix.jsonl')
     run('file-limit-recovery', limited)
+    recovered = json.loads((limited/'batch_manifest.json').read_text())
+    validate_execution(recovered, journal(limited), args.backend, args.count)
+    require(digest(limited/'results.parquet') == recovered['result_db_sha256'] and
+            [t['task_id'] for t in recovered['tasks']] == ids, 'restored DB digest or order drift')
     restored = subprocess.check_output([reader, str(args.count)], cwd=limited)
     require(by_task(restored, ids) == by_task(outputs[1], ids), 'write failure recovery drift')
     atomic_json(out/'summary.json', dict(count=args.count, progress=n, reused=len(commits),
                 same_physical_order=outputs[0] == outputs[1], identical_per_id=True, retries=len(open_ids),
-                same_manifest_order=True, rejection_checks=4, recovered_efbig=True, backend='cpu'))
+                same_manifest_order=True, rejection_checks=4, recovered_efbig=True, backend=args.backend))
     print((out/'summary.json').read_text())
 
 

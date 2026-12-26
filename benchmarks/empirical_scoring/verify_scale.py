@@ -62,9 +62,13 @@ def validate(row, task, binary, kernel):
     return m, build['source_revision'], build['source_dirty']
 
 
-def verify(root, size, binary, kernel, library):
+def verify(root, size, binary, kernel, library, record, multi):
     import pyarrow.parquet as pq
-    tasks = json.loads((root/f'{size}.json').read_text())['tasks']
+    manifest = root/f'{size}.json'
+    require(digest(manifest) == record['manifest_sha256'] and record['count'] == size, 'roster drift')
+    tasks = json.loads(manifest.read_text())['tasks']
+    receptor_count = len({t['receptor'] for t in tasks})
+    require(receptor_count == (4 if multi else 1), 'wrong receptor count')
     by_id = {t['task_id']: t for t in tasks}
     require(len(by_id) == len(tasks) == size and len({t['ligand_row'] for t in tasks}) == size, 'bad roster')
     directory = root/str(size)
@@ -74,7 +78,7 @@ def verify(root, size, binary, kernel, library):
     receptors = {(r, b): (digest(r), json.loads(Path(b).read_text()))
                  for r, b in {(t['receptor'], t['box_json']) for t in tasks}}
     path = directory/'results.parquet'
-    require(digest(path) == batch['result_db_sha256'], 'bad Parquet digest')
+    require(digest(path) == batch['result_db_sha256'] == record['result_sha256'], 'bad Parquet digest')
     file = pq.ParquetFile(path)
     require(file.metadata.num_rows == size, 'Parquet count')
     builds, effort = set(), Counter()
@@ -95,8 +99,11 @@ def verify(root, size, binary, kernel, library):
             effort.update(e)
     require(not by_id and len(builds) == 1 and effort['total_evaluations'] ==
             batch['stage_timing_ms']['total_evaluations'], 'missing records or mixed builds')
+    revision, dirty = builds.pop()
+    require(dirty is not True, 'dirty build')
     return dict(n=size, row_groups=file.metadata.num_row_groups, effort=dict(effort),
-                build=builds.pop(), sha256=batch['result_db_sha256'])
+                build=(revision, dirty), embedded_clean_revision=bool(revision) and dirty is False,
+                roster=record['manifest_sha256'], receptor_count=receptor_count, sha256=batch['result_db_sha256'])
 
 
 def main():
@@ -120,12 +127,17 @@ def main():
                 require(index not in library, 'duplicate library row')
                 library[index] = (fields[5], fields[6])
     reports = []
-    for size in plan['sizes']:
-        rec = verify(args.root, size, plan['binary'], kernel, library)
+    multi = plan.get('multi', False)
+    records = [json.loads(line) for line in (args.root/'verified.jsonl').read_text().splitlines()]
+    require([r['name'] for r in records] == ['warm', *map(str, plan['sizes'])], 'wrong scale run roster')
+    for size, record in zip(plan['sizes'], records[1:], strict=True):
+        rec = verify(args.root, size, plan['binary'], kernel, library, record, multi)
         print(size, rec['build'], rec['effort']['total_evaluations'], flush=True)
         reports.append(rec)
     atomic_json(args.out, dict(pyarrow=pyarrow.__version__, binary=plan['binary'], ptx=kernel,
-                               library=plan['library'], verifier=digest(__file__), reports=reports))
+                               library=plan['library'], verifier=digest(__file__), reports=reports,
+                               multi=multi, plan_sha256=digest(args.root/'plan.json'),
+                               records_sha256=digest(args.root/'verified.jsonl')))
 
 
 if __name__ == '__main__':
