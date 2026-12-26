@@ -521,6 +521,9 @@ referencing zero-based `ligand_row` indices for simultaneous shared-grid
   Horn/Kabsch symmetry-aware RMSD (`--conformer-rmsd`, default `0.5` Å; `0`
   disables). Symmetry matching uses chirality, retaining stereo-defining H in
   the graph and projecting permutations to dense heavy coordinate indices.
+  Discard matches that exchange atoms with different total hydrogen counts,
+  formal charges, isotopes, radical counts or aromaticity. In particular a
+  plain aromatic `n` is not interchangeable with `[nH]` (Q38).
   When deduplication is needed, more than 512 graph matches now fail closed
   rather than silently using an incomplete permutation set. Set the threshold
   to zero to explicitly keep all attempts instead.

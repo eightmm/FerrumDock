@@ -129,6 +129,14 @@ class StateLibraryLiveE2ETests(unittest.TestCase):
     def setUpClass(cls):
         pi.load_backend()
 
+    def test_symmetry_preserves_aromatic_hydrogen_state(self):
+        for smiles in ('Cc1nc[nH]c1C', 'c1cnc[nH]1'):
+            mol = pi.Chem.MolFromSmiles(smiles)
+            expected = [tuple(range(mol.GetNumAtoms()))]
+            self.assertEqual(slib._heavy_automorphisms(mol), expected)
+            self.assertEqual(slib._heavy_automorphisms(pi.Chem.AddHs(mol)), expected)
+        self.assertEqual(len(slib._heavy_automorphisms(pi.Chem.MolFromSmiles('CC(C)C'))), 6)
+
     def test_dense_heavy_symmetry_keeps_stereo_defining_h_in_graph(self):
         for smi in ('C/C=N/[H]', '[H]/N=C/C'):
             mol = pi.Chem.MolFromSmiles(smi)

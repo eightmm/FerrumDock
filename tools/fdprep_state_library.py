@@ -310,6 +310,23 @@ def _heavy_coords_from_sdf_block(block: bytes) -> list[tuple[float, float, float
     ]
 
 
+def state_preserving_matches(query, target, matches):
+    """Reject substructure matches exchanging different atom states.
+
+    Plain RDKit molecule queries can match aromatic n onto [nH], even when
+    chirality is enabled. Compare total H including explicit neighbours so
+    equivalent H representations do not depend on the input file format.
+    """
+    def labels(mol):
+        return [(a.GetAtomicNum(), a.GetIsotope(), a.GetFormalCharge(),
+                 a.GetNumRadicalElectrons(), a.GetIsAromatic(),
+                 a.GetTotalNumHs(includeNeighbors=True)) for a in mol.GetAtoms()]
+
+    src, dst = labels(query), labels(target)
+    return tuple(m for m in matches if len(m) == len(src) and
+                 all(src[i] == dst[j] for i, j in enumerate(m)))
+
+
 def _heavy_automorphisms(mol) -> list[tuple[int, ...]]:
     Chem = pi.Chem
     # RemoveHs intentionally retains stereo-defining H (e.g. terminal imines).
@@ -323,6 +340,7 @@ def _heavy_automorphisms(mol) -> list[tuple[int, ...]]:
     if len(matches) > MAX_AUTOMORPHISMS:
         raise ValueError('heavy-atom symmetry exceeds conformer deduplication cap; '
                          'use --conformer-rmsd 0 to keep all conformers')
+    matches = state_preserving_matches(graph, graph, matches)
     if not indices or not matches:
         raise ValueError('cannot determine heavy-atom symmetry of chemical state')
     return list(dict.fromkeys(tuple(dense[match[i]] for i in indices) for match in matches))

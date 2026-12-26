@@ -14,7 +14,7 @@ from strain33 import graph, identity, check, minimize, Unavailable
 from screen32 import save
 
 
-def prepare(binary, local, out, remainder=False, pb2=False):
+def prepare(binary, local, out, remainder=False, pb2=False, shard=None, strict_matches=False):
     sys.path.insert(0,str(Path('tools').resolve()))
     import fdprep_cli as cli
     import fdprep_states as states
@@ -30,7 +30,12 @@ def prepare(binary, local, out, remainder=False, pb2=False):
     if pb2:
         import pbconf33
         from frozen24 import EXCLUDED
-        cohort = pbconf33.inputs(local)
+        cohort = pbconf33.inputs(local,remainder)
+    if shard is not None:
+        index,count = shard
+        if not (pb2 and remainder and 0<=index<count<=len(cohort)):
+            raise ValueError('invalid PB2 remainder shard')
+        cohort = cohort[index::count]
     for t in cohort:
         if pb2:
             if t in EXCLUDED:
@@ -59,6 +64,10 @@ def prepare(binary, local, out, remainder=False, pb2=False):
             perms = mol.GetSubstructMatches(mol,uniquify=False,useChirality=True,maxMatches=4097)
             if not 0<len(perms)<=4096:
                 raise Unavailable('symmetry cap')
+            if strict_matches:
+                perms = library.state_preserving_matches(mol,mol,perms)
+                if not perms:
+                    raise Unavailable('no state-preserving symmetry')
             for seed in range(3330,3338):
                 item = dict(target=t,seed=seed,energy='',result='')
                 attempts.append(item)

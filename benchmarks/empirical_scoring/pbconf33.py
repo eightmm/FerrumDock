@@ -12,13 +12,14 @@ from frozen24 import read, sha
 from screen32 import load, save
 
 
-def inputs(local):
+def inputs(local,remainder=False):
     root = local/'pb2-308-v1'
     index = root/'source/source.json'
     assert sha(index)=='8ff74780ed7f05a2cead087381e46bd3559dbb4e76381e59b8b455d4a1496e38'
     roster = sorted((r['target_id'] for r in read(index)['targets']),key=lambda t:hashlib.sha256(t.encode()).digest())
     assert len(set(roster))==308
-    return roster[:48]
+    assert len(roster)==308
+    return roster[48:] if remainder else roster[:48]
 
 
 def files(local,t):
