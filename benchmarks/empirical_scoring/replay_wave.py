@@ -134,6 +134,18 @@ def cuda_result(r, folder, plan, inputs):
     return next((p['rank'] for p in poses if p['direct_rmsd_angstrom'] <= 2), 0), work
 
 
+def cuda_science(row):
+    # Execution epochs contain timing and grouping, not scientific counters.
+    return (row['outputs'], row['effort'],
+            {k: v for k, v in (row['steric_cooperative'] or {}).items() if k != 'resident_epochs'})
+
+
+def actually_grouped(policy):
+    solves = policy['checkpoint_promotions_attempted'] + policy['terminal_promotions_attempted']
+    groups = policy['resident_epochs']['hard_solve_batches'] - policy['fresh_restarts_attempted']
+    return 0 < groups < solves <= 16 * groups
+
+
 def reduce_run(root, targets_dir=REPO/'data/local/panel_v2/targets'):
     plan = load((root / 'plan.json').read_text())
     cpu = 'cohort' in plan
@@ -193,10 +205,7 @@ def reduce_run(root, targets_dir=REPO/'data/local/panel_v2/targets'):
             for (t, s, a, budget), r in rows.items():
                 if a != 'batch' or cap != budget or r['status'] != 'completed':
                     continue
-                policy = r['steric_cooperative']
-                solves = policy['checkpoint_promotions_attempted'] + policy['terminal_promotions_attempted']
-                groups = policy['resident_epochs']['hard_solve_batches'] - policy['fresh_restarts_attempted']
-                grouped += 0 < groups < solves <= 16 * groups
+                grouped += actually_grouped(r['steric_cooperative'])
             if not grouped:
                 issues.append(dict(cap=cap, status='no_grouping'))
         for t, s, a, cap in sorted(rows):
@@ -205,10 +214,7 @@ def reduce_run(root, targets_dir=REPO/'data/local/panel_v2/targets'):
             pair = [rows[t, s, mode, cap] for mode in ('serial', 'batch')]
             if any(x['status'] != 'completed' for x in pair):
                 continue
-            def science(x):
-                return x['outputs'], x['effort'], {k: v for k, v in x['steric_cooperative'].items()
-                                                  if k != 'resident_epochs'}
-            if science(pair[0]) != science(pair[1]):
+            if cuda_science(pair[0]) != cuda_science(pair[1]):
                 issues.append(dict(key=(t, s, a, cap), status='serial_batch_mismatch'))
     summary = []
     for a, cap in cells:

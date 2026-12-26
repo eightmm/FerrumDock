@@ -112,6 +112,12 @@ P4-01 `multirec2` R0 interleaved four receptors in input order, 250 tasks each, 
 
 Against the **inline** control, `multirec1` throughput differed by −3.92% at 1k and −2.70% at 10k. Receptor, box and work changed, so this does not measure receptor switching cost alone. Do not extrapolate to 100k. `inline-report/comparison.csv`.
 
+### PR371 repeat audit — still blocked
+
+`repeat_controls.py OUT P0rc1-controls order-stock2 order-stock3 steric-order-controls1 order-probe2 order-probe3` replays the raw 960 attempts, including the initial stock comparison failure. The additional four sweeps ran probe, stock, stock, probe under the same GPU lock. All six runs grouped 48/48 batch cases. Serial vs batch agreement was 45/48, 48/48, 48/48 for stock and 48/48 three times for the isolated ordered probe. The aggregate exit is **3**, not success (`controls-repeat1/{repeats.json,paired.csv}`).
+
+Against either stock repeat, initial stock differed on four 1xjd cases: batch 65,536 seeds 42/43 changed outputs, batch 16,384 seed 43 changed counters only, and independent MC 131,072 seed 42 changed outputs and effort. The two later stock runs agreed on all 160 cases. All three probe runs agreed internally. Comparing second runs across builds, all 96 steric cases changed outputs and effort; all 64 independent cases matched. These observations do not isolate atomics as the cause, prove determinism, or qualify the diagnostic module for production.
+
 ### Bounded multi-receptor verification candidate
 
 The hidden research option `screen --verify-overlap-receptors N` accepts 2–4 **path spellings** only alongside `--verify-overlap`. Omitting it preserves the one-path guard. All other limits remain: packed library, resume, one device, no shards or prep prefetch, and at most 32 open tasks including permits. Each task has its own planned receptor, companion and box identity. A single verification worker streams the first hash check; the owner prepares with checked pins and repeats the hash check. No new persistent receptor payload cache, no change to GPU kernels or search effort. The bound enters both the journal request key and the batch configuration only when specified. Fresh output is required to switch policy.
