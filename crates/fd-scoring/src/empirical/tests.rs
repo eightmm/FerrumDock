@@ -88,6 +88,18 @@ fn check_fd_grad(
         .evaluate_energy_and_gradient(base_coords, None, &mut scratch, &mut grad)
         .expect("eval_energy_and_gradient failed");
     assert!(b0.valid, "{label}: invalid breakdown");
+    let mut reference_grad = vec![Vec3::ZERO; base_coords.len()];
+    let reference = eval
+        .evaluate_bruteforce_reference(base_coords, None, &mut scratch, Some(&mut reference_grad))
+        .unwrap();
+    assert!(reference.valid);
+    assert!((b0.empirical_total - reference.empirical_total).abs() <= abs_tol);
+    for (i, (&a, &b)) in grad.iter().zip(&reference_grad).enumerate() {
+        assert!(
+            (a - b).norm() <= abs_tol,
+            "{label}: atom {i} cell-list gradient mismatch"
+        );
+    }
 
     let mut coords = base_coords.to_vec();
     let mut max_abs = 0.0_f64;
@@ -535,6 +547,160 @@ fn build_rich_pair(
 }
 
 #[test]
+fn cartesian_rejects_incomplete_buried_polar_gradient_but_preserves_ranking() {
+    let mode = HydrogenGeometryMode::Explicit;
+    let (rec, lig, mut coords) = build_rich_pair(mode);
+    let mut profile = EmpiricalScoringProfile::rank_v1();
+    // Keep the density penalty on its plateau. Moving only H changes satisfaction.
+    profile.params.buried_thresh = 1.0;
+    profile.params.buried_width = 0.5;
+    let mut scratch = EmpiricalEvalScratch::new(&lig);
+    let n = coords.len();
+    for hbond in [0.0, profile.weights.hbond] {
+        profile.weights.hbond = hbond;
+        let eval = PreparedEmpiricalEvaluator::new(&rec, &lig, profile.clone(), mode).unwrap();
+        let rank = eval.evaluate_energy(&coords, None, &mut scratch).unwrap();
+        assert!(rank.valid && rank.buried_polar > 0.0);
+        let raw = eval
+            .evaluate_all_raw_terms(&coords, None, None, &mut scratch)
+            .unwrap();
+        assert_eq!(rank.buried_polar, raw.buried_polar);
+        assert_eq!(rank.empirical_total, raw.empirical_total);
+        let reference = eval
+            .evaluate_bruteforce_reference(&coords, None, &mut scratch, None)
+            .unwrap();
+        assert!((rank.empirical_total - reference.empirical_total).abs() < 1e-12);
+        let x = coords[4].x;
+        coords[4].x = x + 1e-6;
+        let plus = eval.evaluate_energy(&coords, None, &mut scratch).unwrap();
+        coords[4].x = x - 1e-6;
+        let minus = eval.evaluate_energy(&coords, None, &mut scratch).unwrap();
+        coords[4].x = x;
+        assert!(((plus.buried_polar - minus.buried_polar) / 2e-6).abs() > 1e-4);
+
+        let sentinel = Vec3::new(1.0, 2.0, 3.0);
+        let mut grad = vec![sentinel; n];
+        for result in [
+            eval.evaluate_energy_and_gradient(&coords, None, &mut scratch, &mut grad),
+            eval.evaluate_energy_and_gradient_with_bases(
+                &coords,
+                None,
+                None,
+                &mut scratch,
+                &mut grad,
+            ),
+            eval.evaluate_bruteforce_reference(&coords, None, &mut scratch, Some(&mut grad)),
+        ] {
+            assert!(matches!(result, Err(fd_core::EvalError::InvalidInput(_))));
+        }
+        assert_eq!(grad, vec![sentinel; n]);
+    }
+}
+
+#[test]
+fn cartesian_gradient_checks_both_lengths_before_writing() {
+    let mode = HydrogenGeometryMode::Explicit;
+    let (rec, lig, coords) = build_rich_pair(mode);
+    let eval =
+        PreparedEmpiricalEvaluator::new(&rec, &lig, EmpiricalScoringProfile::core_v1(), mode)
+            .unwrap();
+    let mut scratch = EmpiricalEvalScratch::new(&lig);
+    let n = coords.len();
+    let sentinel = Vec3::new(1.0, 2.0, 3.0);
+    for (input, output) in [(n, 0), (n, n - 1), (n, n + 1), (n - 1, n)] {
+        let mut grad = vec![sentinel; output];
+        let coords = &coords[..input];
+        for result in [
+            eval.evaluate_energy_and_gradient(coords, None, &mut scratch, &mut grad),
+            eval.evaluate_energy_and_gradient_with_bases(
+                coords,
+                None,
+                None,
+                &mut scratch,
+                &mut grad,
+            ),
+            eval.evaluate_bruteforce_reference(coords, None, &mut scratch, Some(&mut grad)),
+        ] {
+            assert!(matches!(result, Err(fd_core::EvalError::InvalidInput(_))));
+        }
+        assert_eq!(grad, vec![sentinel; output]);
+    }
+}
+
+#[test]
+fn cartesian_rejects_weighted_base_energies_without_their_gradients() {
+    use crate::{EnergyBreakdown, EvaluationMode};
+
+    let mode = HydrogenGeometryMode::Explicit;
+    let (rec, lig, coords) = build_rich_pair(mode);
+    let mut scratch = EmpiricalEvalScratch::new(&lig);
+    let mut grad = vec![Vec3::ZERO; coords.len()];
+    let base = EnergyBreakdown {
+        intermolecular: -3.0,
+        intramolecular: 1.0,
+        box_penalty: 0.0,
+        constraint_penalty: 0.0,
+        search_objective: -2.0,
+        evaluation_mode: EvaluationMode::Direct,
+    };
+    let mut profile = EmpiricalScoringProfile::core_v1();
+    let eval = PreparedEmpiricalEvaluator::new(&rec, &lig, profile.clone(), mode).unwrap();
+    assert!(
+        eval.evaluate_energy(&coords, Some(base), &mut scratch)
+            .unwrap()
+            .valid
+    );
+    assert!(eval
+        .evaluate_energy_and_gradient(&coords, Some(base), &mut scratch, &mut grad)
+        .is_err());
+    assert!(eval
+        .evaluate_bruteforce_reference(&coords, Some(base), &mut scratch, Some(&mut grad))
+        .is_err());
+    profile.weights.base_inter = 0.0;
+    profile.weights.base_intra = 0.0;
+    let eval = PreparedEmpiricalEvaluator::new(&rec, &lig, profile.clone(), mode).unwrap();
+    eval.evaluate_energy_and_gradient(&coords, Some(base), &mut scratch, &mut grad)
+        .unwrap();
+    profile.weights.vinardo_inter = 0.25;
+    let eval = PreparedEmpiricalEvaluator::new(&rec, &lig, profile, mode).unwrap();
+    assert!(eval
+        .evaluate_energy_and_gradient_with_bases(&coords, None, Some(base), &mut scratch, &mut grad)
+        .is_err());
+}
+
+#[test]
+fn torsion_gradient_rejects_wrong_lengths_before_accumulating() {
+    let (_, lig, coords) = build_rich_pair(HydrogenGeometryMode::Explicit);
+    let n = coords.len();
+    let sentinel = Vec3::new(1.0, 2.0, 3.0);
+    for (input, output) in [(n, 3), (n, n - 1), (n, n + 1), (n - 1, n)] {
+        let mut grad = vec![sentinel; output];
+        let result = terms::eval_torsion_strain(&lig, &coords[..input], Some(&mut grad));
+        assert!(matches!(result, Err(fd_core::EvalError::InvalidInput(_))));
+        assert_eq!(grad, vec![sentinel; output]);
+    }
+}
+
+#[test]
+fn torsion_hinge_gradient_on_both_sides_of_threshold() {
+    let mode = HydrogenGeometryMode::Explicit;
+    let (rec, mut lig, coords) = build_rich_pair(mode);
+    let mut profile = EmpiricalScoringProfile::pure_v1();
+    profile.weights = EmpiricalTermWeights::default();
+    profile.weights.torsion_strain_hinge = 0.7;
+    lig.torsions[0].terms[0] = (1, 1.0, std::f64::consts::FRAC_PI_2);
+    lig.torsions[0].term_count = 1;
+    for (weight, active) in [(0.5, false), (10.0, true)] {
+        lig.torsions[0].weight = weight;
+        let eval = PreparedEmpiricalEvaluator::new(&rec, &lig, profile.clone(), mode).unwrap();
+        let mut scratch = EmpiricalEvalScratch::new(&lig);
+        let b = eval.evaluate_energy(&coords, None, &mut scratch).unwrap();
+        assert_eq!(b.torsion_strain_hinge > 0.0, active);
+        check_fd_grad("torsion_strain_hinge", &eval, &coords, 1e-6, 1e-6, 1e-5);
+    }
+}
+
+#[test]
 fn finite_difference_gradients_all_terms_explicit_h() {
     let (rec, lig, coords) = build_rich_pair(HydrogenGeometryMode::Explicit);
     let mut base = EmpiricalScoringProfile::pure_v1();
@@ -838,7 +1004,25 @@ fn empirical_pose_evaluator_matches_central_finite_differences_across_dofs() {
     scaled_inter.weights.base_inter = 0.85;
     scaled_inter.weights.base_intra = 0.4;
 
+    let mut vinardo = system.clone();
+    vinardo.scorer = VinaPairScorer::for_profile(ScorerProfileId::Vinardo);
+    for site in vinardo
+        .ligand_sites
+        .iter_mut()
+        .chain(vinardo.receptor_sites.iter_mut().map(|(_, site)| site))
+    {
+        *site = XsSiteTemplate::from_type_id_with_profile(
+            site.atom_index,
+            site.xs_type_id,
+            ScorerProfileId::Vinardo,
+        )
+        .unwrap();
+    }
+    let mut no_intra = EmpiricalScoringProfile::core_v2();
+    no_intra.include_base_intra = false;
     let profiles = [
+        ("core_v2_blend", EmpiricalScoringProfile::core_v2()),
+        ("core_v2_no_intra", no_intra),
         ("core_v1", EmpiricalScoringProfile::core_v1()),
         (
             "rank_v2_fitted",
@@ -850,6 +1034,7 @@ fn empirical_pose_evaluator_matches_central_finite_differences_across_dofs() {
 
     let h = 1e-6;
     for (label, profile) in profiles {
+        let blend = profile.uses_vinardo_blend();
         let eval = PreparedEmpiricalPoseEvaluator::new(
             &system,
             &rec,
@@ -858,6 +1043,11 @@ fn empirical_pose_evaluator_matches_central_finite_differences_across_dofs() {
             HydrogenGeometryMode::Explicit,
         )
         .unwrap();
+        let eval = if blend {
+            eval.with_vinardo_system(&vinardo).unwrap()
+        } else {
+            eval
+        };
         let mut scratch = EmpiricalPoseEvalScratch::new(&lig);
         let base = eval
             .evaluate_pose_with_scratch(&pose, &mut scratch)

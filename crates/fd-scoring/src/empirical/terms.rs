@@ -1,10 +1,9 @@
-//! Differentiable FP64 empirical interaction terms with exact analytic
-//! Cartesian gradients shared between energy-only and energy+gradient modes.
+//! FP64 empirical interaction terms with analytic Cartesian derivatives.
 //!
 //! Sign convention: favorable binding terms (hbond, pi stacking, cation-pi,
 //! ionic attraction, hydrophobic, halogen) return NEGATIVE values; repulsive
 //! or strain terms (ionic repulsion, torsion strain, buried polar) return
-//! POSITIVE values. All gradients are `dE/dx` of the returned raw term.
+//! POSITIVE values. The buried-polar partial derivative holds satisfaction fixed.
 
 use crate::bonded::periodic_torsion;
 use crate::empirical::descriptors::{
@@ -1289,6 +1288,13 @@ pub fn eval_torsion_strain(
     coords: &[Vec3],
     mut out_grad: Option<&mut [Vec3]>,
 ) -> Result<(f64, usize), EvalError> {
+    if coords.len() != lig_topo.atoms.len()
+        || out_grad.as_ref().is_some_and(|g| g.len() != coords.len())
+    {
+        return Err(EvalError::InvalidInput(
+            "torsion coordinates and gradient must match ligand atom count",
+        ));
+    }
     let mut energy = 0.0;
     let mut weighted_bonds = 0.0;
     for t in &lig_topo.torsions {
@@ -1325,6 +1331,8 @@ pub fn eval_torsion_strain(
 
 /// Smooth unsatisfied buried polar penalty on ligand polar donors/acceptors.
 /// Uses `scratch.lig_atom_hb_sat` populated by `eval_directional_hbond`.
+/// The optional gradient differentiates density at fixed satisfaction only.
+/// The prepared evaluator rejects this term for full Cartesian gradients.
 #[allow(clippy::too_many_arguments)]
 pub fn eval_buried_polar(
     rec: &ReceptorChemCache,

@@ -175,6 +175,9 @@ impl<'a> PreparedEmpiricalEvaluator<'a> {
         self.evaluate_inner(lig_coords, base, vinardo, false, scratch, None)
     }
 
+    /// Evaluate the Cartesian gradient of the empirical total. For weighted
+    /// direct scores use [`PreparedEmpiricalPoseEvaluator`], which computes
+    /// their gradients too. A nonzero buried-polar weight supports ranking only.
     pub fn evaluate_energy_and_gradient(
         &self,
         lig_coords: &[Vec3],
@@ -193,13 +196,26 @@ impl<'a> PreparedEmpiricalEvaluator<'a> {
         scratch: &mut EmpiricalEvalScratch,
         out_grad: &mut [Vec3],
     ) -> Result<EmpiricalTermBreakdown, EvalError> {
-        if out_grad.len() != self.ligand.atoms.len() {
+        self.check_cartesian_bases(base, vinardo)?;
+        self.evaluate_inner(lig_coords, base, vinardo, false, scratch, Some(out_grad))
+    }
+
+    fn check_cartesian_bases(
+        &self,
+        base: Option<EnergyBreakdown>,
+        vinardo: Option<EnergyBreakdown>,
+    ) -> Result<(), EvalError> {
+        let w = &self.profile.weights;
+        let weighted_base =
+            w.base_inter != 0.0 || (self.profile.include_base_intra && w.base_intra != 0.0);
+        if (base.is_some() && weighted_base)
+            || (vinardo.is_some() && self.profile.uses_vinardo_blend())
+        {
             return Err(EvalError::InvalidInput(
-                "output gradient buffer length does not match ligand atom count",
+                "weighted base energies require direct gradients from PreparedEmpiricalPoseEvaluator",
             ));
         }
-        out_grad.fill(Vec3::ZERO);
-        self.evaluate_inner(lig_coords, base, vinardo, false, scratch, Some(out_grad))
+        Ok(())
     }
 
     /// Brute-force reference path (bypasses `ReceptorCellList`) used to verify
@@ -209,15 +225,10 @@ impl<'a> PreparedEmpiricalEvaluator<'a> {
         lig_coords: &[Vec3],
         base: Option<EnergyBreakdown>,
         scratch: &mut EmpiricalEvalScratch,
-        mut out_grad: Option<&mut [Vec3]>,
+        out_grad: Option<&mut [Vec3]>,
     ) -> Result<EmpiricalTermBreakdown, EvalError> {
-        if let Some(g) = out_grad.as_deref_mut() {
-            if g.len() != self.ligand.atoms.len() {
-                return Err(EvalError::InvalidInput(
-                    "output gradient buffer length does not match ligand atom count",
-                ));
-            }
-            g.fill(Vec3::ZERO);
+        if out_grad.is_some() {
+            self.check_cartesian_bases(base, None)?;
         }
         self.evaluate_inner(lig_coords, base, None, true, scratch, out_grad)
     }
@@ -463,12 +474,27 @@ impl<'a> PreparedEmpiricalEvaluator<'a> {
                 "empirical profile with vinardo weights requires Vinardo base energy",
             ));
         }
-        scratch
-            .lig_frame
-            .update_from_coords(self.ligand, lig_coords, self.hydrogen_mode)?;
         let n = self.ligand.atoms.len();
         let w = &self.profile.weights;
         let p = &self.profile.params;
+        if let Some(g) = out_grad.as_deref() {
+            if g.len() != n {
+                return Err(EvalError::InvalidInput(
+                    "output gradient buffer length does not match ligand atom count",
+                ));
+            }
+            if w.buried_polar != 0.0 {
+                return Err(EvalError::InvalidInput(
+                    "buried_polar gradients require the hydrogen-bond saturation derivative",
+                ));
+            }
+        }
+        scratch
+            .lig_frame
+            .update_from_coords(self.ligand, lig_coords, self.hydrogen_mode)?;
+        if let Some(g) = out_grad.as_deref_mut() {
+            g.fill(Vec3::ZERO);
+        }
 
         let add_scaled = |weight: f64, buf: &[Vec3], dst: &mut [Vec3]| {
             if weight != 0.0 {
@@ -706,30 +732,17 @@ impl<'a> PreparedEmpiricalEvaluator<'a> {
             };
         let torsion_strain_hinge = (torsion_strain - 2.0).max(0.0);
 
-        // Buried polar penalty (uses lig_atom_hb_sat computed above; note
-        // its analytic gradient treats sat as frozen w.r.t. buried_polar, so
-        // full finite-diff gradient checks test buried_polar with exact fixed
-        // sat or separately).
+        // Ranking uses the hydrogen-bond satisfaction computed above.
         let buried_polar = if w.buried_polar != 0.0 {
-            let g_opt = if want_grad {
-                scratch.grad_buf.fill(Vec3::ZERO);
-                Some(scratch.grad_buf.as_mut_slice())
-            } else {
-                None
-            };
-            let r = eval_buried_polar(
+            eval_buried_polar(
                 self.receptor,
                 self.ligand,
                 &scratch.lig_frame,
                 p,
                 use_bruteforce,
                 &mut scratch.terms,
-                g_opt,
-            );
-            if let Some(dst) = out_grad.as_deref_mut() {
-                add_scaled(w.buried_polar, &scratch.grad_buf, dst);
-            }
-            r
+                None,
+            )
         } else {
             0.0
         };
@@ -1241,12 +1254,14 @@ impl<'a> PreparedEmpiricalPoseEvaluator<'a> {
             None
         };
 
-        let empirical_breakdown = self.empirical.evaluate_energy_and_gradient_with_bases(
+        // The direct gradients are already weighted in total_atom_grad.
+        let empirical_breakdown = self.empirical.evaluate_inner(
             &scratch.atom_coords,
             Some(direct_breakdown),
             vinardo_breakdown,
+            false,
             &mut scratch.empirical,
-            &mut scratch.emp_atom_grad,
+            Some(&mut scratch.emp_atom_grad),
         )?;
         if !empirical_breakdown.valid || !empirical_breakdown.empirical_total.is_finite() {
             return Err(EvalError::NonFinite("empirical pose objective"));

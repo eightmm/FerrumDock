@@ -4,8 +4,8 @@
 //! (directional hydrogen bonding, aromatic pi-stacking and cation-pi,
 //! delocalized ionic salt bridges, saturated hydrophobic contacts, periodic
 //! ligand torsion strain, optional soft-core vdW/electrostatics, unsatisfied
-//! buried polar penalty, and halogen bonding) with exact FP64 analytic
-//! Cartesian gradients and zero heap allocations in inner evaluation loops.
+//! buried polar penalty, and halogen bonding). The prepared evaluator supports
+//! analytic Cartesian gradients for profiles with zero buried-polar weight.
 //!
 //! Existing Vina, Vinardo, and AD4 scoring paths are completely untouched and
 //! incur zero overhead when this module is not invoked.
