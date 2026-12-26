@@ -14,7 +14,7 @@ def rows(path):
         return list(csv.DictReader(f))
 
 
-def main(pb, run, out):
+def main(pb, run, out, all_three=False):
     if not __debug__:
         raise RuntimeError('assertions required')
     out.mkdir()
@@ -39,7 +39,7 @@ def main(pb, run, out):
         ids = [p['candidate_id'] for p in j.read(task/'manifest.json')['poses']]
         assert ids[:3] == list(z['ids'][i,k])
         changes = []
-        for n in sorted(set(picks[:,i,k]) - {0}):
+        for n in ([1, 2] if all_three else sorted(set(picks[:,i,k]) - {0})):
             # Only PB1 is needed: suppress all secondary RMSD checks.
             pred = dict(seed=seed, width=20, model=int(n))
             for rank in range(1, 10):
@@ -61,6 +61,8 @@ def main(pb, run, out):
         for result in executor.map(j.worker, jobs):
             for t,s,_,n,v,_,_ in result:
                 labels[t,s,n] = v
+    if all_three:
+        assert len(labels) == 3 * 1540
     j.csvfile(out/'labels.csv',['target','seed','index','valid'],[[*key,v] for key,v in sorted(labels.items())])
     result = []
     for mask, indices in enumerate(picks):
@@ -73,4 +75,9 @@ def main(pb, run, out):
 
 
 if __name__ == '__main__':
-    main(*map(Path,sys.argv[1:]))
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ('pb', 'run', 'out'):
+        parser.add_argument(key, type=Path)
+    parser.add_argument('--all-three', action='store_true')
+    main(**vars(parser.parse_args()))
