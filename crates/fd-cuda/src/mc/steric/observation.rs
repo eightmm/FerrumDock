@@ -55,9 +55,61 @@ fn bytes(n: usize, angles: usize) -> Result<usize, CudaError> {
         .ok_or(BAD_LOG)
 }
 
+struct HostStaging {
+    entries: Vec<FdStericSolveF32>,
+    angles: Vec<f32>,
+    max_entries: usize,
+    max_angles: usize,
+    torsions: usize,
+}
+
+impl HostStaging {
+    fn new(max_entries: usize, torsions: usize) -> Result<Self, CudaError> {
+        if max_entries == 0 || !max_entries.is_multiple_of(SLOTS) {
+            return Err(BAD_LOG);
+        }
+        let max_angles = max_entries.checked_mul(torsions).ok_or(BAD_LOG)?;
+        bytes(max_entries, max_angles.max(1))?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(max_entries)
+            .map_err(|_| CudaError::InvalidInput("cannot reserve steric observation staging"))?;
+        let mut angles = Vec::new();
+        angles
+            .try_reserve_exact(max_angles)
+            .map_err(|_| CudaError::InvalidInput("cannot reserve steric observation staging"))?;
+        Ok(Self {
+            entries,
+            angles,
+            max_entries,
+            max_angles,
+            torsions,
+        })
+    }
+
+    fn prepare(
+        &mut self,
+        entries: usize,
+        angles: usize,
+    ) -> Result<(&mut [FdStericSolveF32], &mut [f32]), CudaError> {
+        if entries == 0
+            || !entries.is_multiple_of(SLOTS)
+            || entries > self.max_entries
+            || angles > self.max_angles
+            || entries.checked_mul(self.torsions) != Some(angles)
+        {
+            return Err(BAD_LOG);
+        }
+        self.entries.resize(entries, FdStericSolveF32::default());
+        self.angles.resize(angles, 0.0);
+        Ok((&mut self.entries, &mut self.angles))
+    }
+}
+
 pub(crate) struct ObservationBuffers {
     pub(crate) entries: CudaBuffer<FdStericSolveF32>,
     pub(crate) angles: CudaBuffer<f32>,
+    host: HostStaging,
     pub(crate) enabled: bool,
 }
 
@@ -139,15 +191,15 @@ impl GpuStericEpoch<'_> {
             .ok_or(CudaError::DriverLibraryUnavailable)?;
         if cuda.observations.is_none() {
             let (rows, torsions) = shape(MAX_STEPS, attempts, nt)?;
+            let host = HostStaging::new(rows, nt)?;
             let ctx = &self.workspace.context;
             cuda.observations = Some(ObservationBuffers {
                 entries: CudaBuffer::alloc(Arc::clone(ctx), rows)?,
                 angles: CudaBuffer::alloc(Arc::clone(ctx), torsions.max(1))?,
+                host,
                 enabled: false,
             });
         }
-        let mut entries = vec![FdStericSolveF32::default(); n];
-        let mut torsions = vec![0.; angles];
         let before = self.last_states;
         cuda.observations.as_mut().ok_or(BAD_LOG)?.enabled = true;
         let result = self.advance(steps);
@@ -166,18 +218,19 @@ impl GpuStericEpoch<'_> {
         let log = self
             .workspace
             .cuda
-            .as_ref()
-            .and_then(|c| c.observations.as_ref())
+            .as_mut()
+            .and_then(|c| c.observations.as_mut())
             .ok_or(BAD_LOG)?;
+        let (entries, torsions) = log.host.prepare(n, angles)?;
         let start = Instant::now();
-        log.entries.copy_to_slice(&mut entries)?;
-        if angles != 0 {
-            log.angles.copy_to_slice(&mut torsions)?;
+        log.entries.copy_to_slice(entries)?;
+        if !torsions.is_empty() {
+            log.angles.copy_to_slice(torsions)?;
         }
         let observation_read_ms = start.elapsed().as_secs_f64() * 1000.;
         let observations = decode(
-            &entries,
-            &torsions,
+            entries,
+            torsions,
             nt,
             &before,
             &self.last_states,
@@ -500,5 +553,110 @@ mod tests {
         angles[slot] = 0.;
         angles[trial] = f32::INFINITY;
         assert!(decode_rows(&rows, &angles).is_err());
+    }
+
+    #[test]
+    fn host_staging_reuses_shrinks_and_rejects_wrong_lengths() {
+        assert!(HostStaging::new(0, 0).is_err());
+        assert!(HostStaging::new(SLOTS - 1, 0).is_err());
+        assert!(HostStaging::new(SLOTS, usize::MAX).is_err());
+
+        let (max_entries, max_angles) = shape(MAX_STEPS, 4, 8).unwrap();
+        let mut staging = HostStaging::new(max_entries, 8).unwrap();
+        let entry_cap = staging.entries.capacity();
+        let angle_cap = staging.angles.capacity();
+        assert_eq!((entry_cap, angle_cap), (max_entries, max_angles));
+
+        // Initial small prefix establishes stable backing allocations.
+        let (n_small, a_small) = shape(2, 4, 8).unwrap();
+        let (entries_ptr, angles_ptr) = {
+            let (entries, angles) = staging.prepare(n_small, a_small).unwrap();
+            assert_eq!((entries.len(), angles.len()), (n_small, a_small));
+            entries[0].proposal = 7;
+            angles[0] = 1.25;
+            (entries.as_ptr(), angles.as_ptr())
+        };
+
+        // Growing to the configured bound reuses the same backing buffers.
+        {
+            let (entries, angles) = staging.prepare(max_entries, max_angles).unwrap();
+            assert_eq!((entries.len(), angles.len()), (max_entries, max_angles));
+            assert_eq!(entries.as_ptr(), entries_ptr);
+            assert_eq!(angles.as_ptr(), angles_ptr);
+            entries[max_entries - 1].proposal = 99;
+            angles[max_angles - 1] = -2.5;
+        }
+        assert_eq!(
+            (staging.entries.capacity(), staging.angles.capacity()),
+            (entry_cap, angle_cap)
+        );
+
+        // Shrinking returns exact shorter prefixes without reallocating.
+        let (n_tiny, a_tiny) = shape(0, 4, 8).unwrap();
+        {
+            let (entries, angles) = staging.prepare(n_tiny, a_tiny).unwrap();
+            assert_eq!((entries.len(), angles.len()), (n_tiny, a_tiny));
+            assert_eq!(entries.as_ptr(), entries_ptr);
+            assert_eq!(angles.as_ptr(), angles_ptr);
+        }
+        assert_eq!(
+            (staging.entries.len(), staging.angles.len()),
+            (n_tiny, a_tiny)
+        );
+        assert_eq!(
+            (staging.entries.capacity(), staging.angles.capacity()),
+            (entry_cap, angle_cap)
+        );
+
+        // Wrong lengths fail closed without mutating length, pointer, or capacity.
+        for (bad_entries, bad_angles) in [
+            (0, 0),
+            (SLOTS - 1, (SLOTS - 1) * 8),
+            (max_entries + SLOTS, (max_entries + SLOTS) * 8),
+            (n_tiny, a_tiny - 1),
+            (n_tiny, a_tiny + 1),
+            (n_tiny, 0),
+        ] {
+            assert!(staging.prepare(bad_entries, bad_angles).is_err());
+        }
+        assert_eq!(
+            (staging.entries.len(), staging.angles.len()),
+            (n_tiny, a_tiny)
+        );
+        assert_eq!(staging.entries.as_ptr(), entries_ptr);
+        assert_eq!(staging.angles.as_ptr(), angles_ptr);
+        assert_eq!(
+            (staging.entries.capacity(), staging.angles.capacity()),
+            (entry_cap, angle_cap)
+        );
+
+        // Re-expanding after shrink reuses backing storage and clears the tail.
+        {
+            let (entries, angles) = staging.prepare(max_entries, max_angles).unwrap();
+            assert_eq!(entries.as_ptr(), entries_ptr);
+            assert_eq!(angles.as_ptr(), angles_ptr);
+            assert_eq!(entries[max_entries - 1], FdStericSolveF32::default());
+            assert_eq!(angles[max_angles - 1], 0.0);
+        }
+
+        // Rigid ligands keep zero torsion staging capacity and reject non-empty angles.
+        let (rigid_max, rigid_angles) = shape(MAX_STEPS, 4, 0).unwrap();
+        assert_eq!(rigid_angles, 0);
+        let mut rigid = HostStaging::new(rigid_max, 0).unwrap();
+        assert_eq!(rigid.angles.capacity(), 0);
+        let rigid_ptr = {
+            let (entries, angles) = rigid.prepare(n_small, 0).unwrap();
+            assert_eq!((entries.len(), angles.len()), (n_small, 0));
+            entries.as_ptr()
+        };
+        assert!(rigid.prepare(n_small, 1).is_err());
+        assert!(rigid.prepare(rigid_max + SLOTS, 0).is_err());
+        {
+            let (entries, angles) = rigid.prepare(n_tiny, 0).unwrap();
+            assert_eq!((entries.len(), angles.len()), (n_tiny, 0));
+            assert_eq!(entries.as_ptr(), rigid_ptr);
+        }
+        assert_eq!(rigid.entries.capacity(), rigid_max);
+        assert_eq!(rigid.angles.capacity(), 0);
     }
 }

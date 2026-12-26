@@ -238,6 +238,99 @@ fn live_native_grid_radial_anchor_and_grid_opt00() {
 
 #[test]
 #[ignore = "requires live NVIDIA GPU"]
+fn live_ad4_nonidentity_decimal_frame_matches_fp64_interpolation() {
+    use fd_core::{MolecularKinematics, Pose, TorsionJoint, UnitQuaternion};
+    use fd_scoring::ad4_pose::{Ad4GridPoseEvaluator, Ad4LigandModel, Ad4Scratch};
+    use fd_scoring::{Ad4ReceptorGrid, SearchBox};
+    let session = CudaSession::new(0).unwrap();
+    let atom = |position, charge| Ad4Site {
+        position,
+        atom_type: Ad4AtomType::C,
+        charge,
+    };
+    let receptor = [atom(Vec3::new(-0.2, 3.9, 4.35), 0.25)];
+    let ligand = [
+        atom(Vec3::new(4.21, 3.78, 3.64), 0.3),
+        atom(Vec3::new(5.32, 3.89, 3.86), 0.1),
+        atom(Vec3::new(6.38, 4.75, 4.31), -0.3),
+        atom(Vec3::new(7.63, 4.14, 3.82), -0.2),
+    ];
+    let kin = MolecularKinematics::new(
+        ligand.iter().map(|a| a.position).collect(),
+        Vec3::new(5.21, 4.13, 4.02),
+        vec![TorsionJoint {
+            parent_atom: 1,
+            child_atom: 2,
+            moving_atoms: vec![3],
+        }],
+    )
+    .unwrap();
+    let bounds = SearchBox::new(Vec3::new(6.01, 4.17, 4.03), Vec3::new(5.4, 5.4, 5.4)).unwrap();
+    let profile = Ad4Profile::default();
+    let types = [Ad4AtomType::C];
+    let gpu =
+        ad4::build_analytic_grid(&session, &receptor, &types, &bounds, 0.45, &profile).unwrap();
+    let cpu = Ad4ReceptorGrid::new(&receptor, &bounds, 0.45, &profile, &types).unwrap();
+    let model = Ad4LigandModel::new(
+        kin.clone(),
+        ligand.to_vec(),
+        vec![(0, 3)],
+        1,
+        profile,
+        bounds,
+    )
+    .unwrap();
+    let reference = Ad4GridPoseEvaluator::new(model, cpu).unwrap();
+    let mut scratch = Ad4Scratch::new();
+    for sign in [-1.0, 1.0] {
+        let pose = Pose {
+            translation: Vec3::new(0.29, -0.31, 0.19) * sign,
+            orientation: UnitQuaternion::from_rotation_vector(Vec3::new(0.22, -0.13, 0.31) * sign)
+                .unwrap(),
+            torsions: vec![0.4 * sign],
+        };
+        let req = ad4::GridOptRequest {
+            grid: &gpu,
+            ligand: &ligand,
+            pairs: &[(0, 3)],
+            kinematics: &kin,
+            pose: &pose,
+            search_box: &bounds,
+            torsion_count: 1,
+            options: fd_cuda::LocalOptOptions {
+                max_evaluations: 1,
+                ..Default::default()
+            },
+        };
+        let expected = reference.evaluate(&pose, &mut scratch).unwrap();
+        let joint = ad4::evaluate_grid_pose(&session, &req, true).unwrap();
+        let energy = ad4::evaluate_grid_pose(&session, &req, false).unwrap();
+        let bounded = ad4::minimize_grid_opt00(&session, &req).unwrap();
+        for actual in [
+            joint.inter,
+            energy.inter,
+            f64::from(bounded.summary.inter_energy),
+        ] {
+            assert!(
+                (expected.inter - actual).abs() < 2e-5,
+                "{sign}: {actual} vs {}",
+                expected.inter
+            );
+        }
+        assert!((expected.intra - joint.intra).abs() < 2e-5);
+        assert!(
+            (expected.search_objective() - f64::from(bounded.summary.total_energy)).abs() < 1e-4
+        );
+        let gradients = joint.atom_gradients.unwrap();
+        assert_eq!(gradients.len(), ligand.len());
+        for (actual, expected) in gradients.iter().zip(scratch.atom_gradients()) {
+            assert!((*actual - *expected).norm() < 1e-4);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU"]
 fn live_ad4_closed_decimal_face_uses_boundary_cell_derivative() {
     use fd_core::{MolecularKinematics, Pose};
     use fd_scoring::{Ad4ReceptorGrid, SearchBox};
