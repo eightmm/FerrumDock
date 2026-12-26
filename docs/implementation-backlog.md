@@ -1,5 +1,7 @@
 # Implementation backlog
 
+- [Interaction 26](interaction-26.md): implemented six rank-only research features and checked all 64 subsets on frozen PB2 and Panel v2 pools. No production promotion; review polar validity losses before a new blind experiment.
+
 The project charter
 sets current workstream priorities. The milestone plan records dependencies
 and historical evidence. This backlog defines reviewable increments and their

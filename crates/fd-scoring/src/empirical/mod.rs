@@ -10,8 +10,11 @@
 //! Existing Vina, Vinardo, and AD4 scoring paths are completely untouched and
 //! incur zero overhead when this module is not invoked.
 
+pub mod coverage26;
 pub mod descriptors;
 pub mod evaluator;
+pub mod metal26;
+pub mod polar26;
 pub mod profile;
 pub mod terms;
 

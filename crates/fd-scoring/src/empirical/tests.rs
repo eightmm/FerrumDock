@@ -1139,6 +1139,21 @@ fn r3_metal_coord_vacancy_open_face_guard_saturation_and_fd_gradient() {
     let mut grad = vec![Vec3::ZERO; 1];
     let (e0, cnt) = terms::eval_metal_coord(&cat_cache, &lig_topo, &frame, Some(&mut grad));
     assert!(e0 < 0.0 && cnt == 1);
+    let keys = super::metal26::metal_keys(&cat_cache, &lig_topo, &lig_coords).unwrap();
+    assert_eq!(keys[0].to_bits(), e0.to_bits());
+    assert_eq!(keys[2], keys[0]); // No competing metal site.
+    assert!(keys[1] > keys[0] && keys[1] <= 0.0);
+    let blocked = super::metal26::metal_keys(&cat_cache, &lig_topo, &cat_coords[1..2]).unwrap();
+    assert!(blocked[0] < 0.0);
+    assert_eq!(blocked[4], 0.0); // An existing receptor atom occupies this direction.
+    let mut bridge = cat_cache.clone();
+    let mut second = bridge.metals[0];
+    second.atom_index = bridge.frame.coords.len();
+    bridge.frame.coords.push(lig_coords[0] * 2.0);
+    bridge.metals.push(second);
+    let shared = super::metal26::metal_keys(&bridge, &lig_topo, &lig_coords).unwrap();
+    assert_eq!(shared[0], 2.0 * e0);
+    assert!(shared[2] > shared[0] && shared[2] < 0.0);
     let h = 1e-6;
     for axis in 0..3 {
         let mut pp = lig_coords.clone();
