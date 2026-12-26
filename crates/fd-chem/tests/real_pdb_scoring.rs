@@ -1,8 +1,9 @@
 //! FerrumDock scores of the four prepared RCSB crystal poses beside the stored
 //! AutoDock Vina 1.2.7 `score_only` values (`FD-003.04`).
 //!
-//! The Vina numbers are **reported, not asserted against**: FerrumDock uses
-//! analytic pair terms and its own grid, and no Vina compatibility is claimed.
+//! Guard direct analytic energies against the B0-calibrated upstream fixture
+//! envelope. The grid is not a direct evaluator; compare it separately with
+//! upstream no_refine=True in vina_parity_check.py.
 //! Run with `-- --nocapture` to print the comparison recorded in
 //! `docs/compatibility-and-validation.md`. The assertions on FerrumDock's own
 //! values cover errors, finiteness, accounting and the box.
@@ -142,9 +143,36 @@ fn compare(id: &str) {
     // Column order is pinned by `real_pdb_fixtures.rs`.
     let vina = numbers(&reference, "score_only");
     assert_eq!(vina.len(), 8);
-    let [total, inter, intra] = [vina[0], vina[1], vina[5]];
+    let [total, inter, flex_inter, other_inter, flex_intra, intra, torsions, unbound] =
+        <[f64; 8]>::try_from(vina).expect("Vina 1.2.7 score layout");
+    assert!(reference.contains("\"vina_version\": \"1.2.7\""));
+    assert_eq!([flex_inter, other_inter, flex_intra], [0.0; 3]);
+    assert_eq!(intra, unbound);
+    let expected = match id {
+        "10gs" => -1.564,
+        "1hsg" => -1.674,
+        "1stp" => -0.186,
+        "3ptb" => -0.043,
+        _ => panic!("unregistered Vina reference {id}"),
+    };
+    assert_eq!(intra, expected, "{id}: wrong ligand intra");
     assert_eq!(numbers(&reference, "total"), [total]);
     let [d, g] = &reports;
+    for (component, delta, limit) in [
+        ("lig_inter", d.intermolecular - inter, 0.011),
+        ("lig_intra", d.intramolecular - intra, 0.001),
+        ("total", d.reported_score - total, 0.006),
+        (
+            "torsions",
+            d.reported_score - d.intermolecular - torsions,
+            0.0045,
+        ),
+    ] {
+        assert!(
+            delta.abs() <= limit,
+            "{id} {component}: {delta} vs ±{limit}"
+        );
+    }
 
     let mut text = format!(
         "== {id}: {} receptor / {} ligand XS sites, {} intra pairs, grid {:?} built in {build_seconds:.1} s\n\
