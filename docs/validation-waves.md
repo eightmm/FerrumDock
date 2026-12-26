@@ -112,6 +112,12 @@ P4-01 `multirec2` R0 interleaved four receptors in input order, 250 tasks each, 
 
 Against the **inline** control, `multirec1` throughput differed by −3.92% at 1k and −2.70% at 10k. Receptor, box and work changed, so this does not measure receptor switching cost alone. Do not extrapolate to 100k. `inline-report/comparison.csv`.
 
+### Bounded multi-receptor verification candidate
+
+The hidden research option `screen --verify-overlap-receptors N` accepts 2–4 **path spellings** only alongside `--verify-overlap`. Omitting it preserves the one-path guard. All other limits remain: packed library, resume, one device, no shards or prep prefetch, and at most 32 open tasks including permits. Each task has its own planned receptor, companion and box identity. A single verification worker streams the first hash check; the owner prepares with checked pins and repeats the hash check. No new persistent receptor payload cache, no change to GPU kernels or search effort. The bound enters both the journal request key and the batch configuration only when specified. Fresh output is required to switch policy.
+
+Reproduce on the same build and roster with `scale_wave.py FD LOCAL READER NEW_A 1000 --multi` versus `NEW_B 1000 --multi --multi-overlap`. Check the per-ID reader and embedded artifacts, not physical row order, before comparing time. The first negative tests captured the unknown option; the first recovery comparison also exposed a restart-dependent cache miss. Compare every non-timing summary column except grid-cache warmth, plus file payloads. CPU fixtures use distinct paths, synthetic IDs and centers, not four real chemistries. No GPU speedup claim from those tests.
+
 ## Initial snapshots and gates
 
 Run root `data/local/wave-20261226T142448Z` (private). Start `b9a9cf85f6a853dc7ec4a3c1881d1ed15c823b51`, nine commits ahead of remote main. Preserve untracked evidence, running Q38/CR07 experiments, and local `51457143` separately. PR #317/#319/#374 open against main; review and check JSON recorded separately. No upstream changes. Each issue requires independent implementation and verification status. C0 is reserved for a fully corrected P0, not a synonym for HEAD. C1 follows commonization, C2 follows qualified optimization. Use separate detached worktrees and target directories. Do not silently repoint fixed labels.

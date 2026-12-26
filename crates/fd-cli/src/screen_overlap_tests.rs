@@ -225,6 +225,133 @@ fn overlap_scope_is_refused_before_any_output() {
     assert!(!f.scratch.0.join("out").exists());
 }
 
+fn interleaved(f: &Fixture) {
+    let paths = ["a.fdmol", "b.fdmol", "c.fdmol", "d.fdmol"];
+    let source = fs::read_to_string(f.path("mini_receptor.fdmol")).unwrap();
+    for name in paths {
+        let companion = name.replace("fdmol", "pdbqt");
+        fs::copy(f.path("mini_receptor.pdbqt"), f.path(&companion)).unwrap();
+        fs::write(
+            f.path(name),
+            source
+                .replace("mini_receptor.pdbqt", &companion)
+                .replace("synthetic-mini-receptor", name),
+        )
+        .unwrap();
+    }
+    f.manifest("tasks.json", |row| {
+        let index = row % paths.len();
+        (
+            paths[index],
+            format!(r#""box":{{"center":[{index},0,0],"size":[24,24,24]}}"#),
+        )
+    });
+}
+
+const MULTI: [&str; 4] = ["--verify-overlap", "2", "--verify-overlap-receptors", "4"];
+
+#[test]
+fn overlap_interleaved_paths_require_explicit_bounds_and_recheck_each_pin() {
+    let f = fixture("fd-overlap-multi-pins");
+    interleaved(&f);
+    let (cfg, tasks) = f.journaled("pins", &MULTI);
+    for task in &tasks {
+        screen_journal::verify_pinned_inputs(task, &cfg.recovery_profile).unwrap();
+    }
+    for name in ["c.fdmol", "c.pdbqt"] {
+        let original = fs::read(f.path(name)).unwrap();
+        let mut changed = original.clone();
+        changed[0] ^= 1;
+        fs::write(f.path(name), changed).unwrap();
+        for (i, task) in tasks.iter().enumerate() {
+            assert_eq!(
+                screen_journal::verify_pinned_inputs(task, &cfg.recovery_profile).is_err(),
+                i % 4 == 2
+            );
+        }
+        fs::write(f.path(name), original).unwrap();
+    }
+    for args in [
+        vec!["--verify-overlap-receptors", "4"],
+        vec!["--verify-overlap", "2", "--verify-overlap-receptors", "5"],
+        vec!["--verify-overlap", "2", "--verify-overlap-receptors", "3"],
+    ] {
+        assert!(run(&f.args("reject", &args)).is_err());
+        assert!(!f.scratch.0.join("reject").exists());
+    }
+    f.manifest("tasks.json", |i| {
+        (
+            [
+                "a.fdmol",
+                "b.fdmol",
+                "c.fdmol",
+                "d.fdmol",
+                "mini_receptor.fdmol",
+            ][i % 5],
+            entry_box().1,
+        )
+    });
+    assert!(run(&f.args("reject", &MULTI))
+        .unwrap_err()
+        .1
+        .contains("receptor paths"));
+    assert!(!f.scratch.0.join("reject").exists());
+}
+
+#[test]
+fn overlap_interleaved_recovery_matches_inline_and_preserves_credits() {
+    let f = fixture("fd-overlap-multi-recovery");
+    interleaved(&f);
+    for (label, db) in [("files", false), ("db", true)] {
+        let mut options = vec![
+            "--output-worker",
+            "--profile-stages",
+            "--grid-cache-entries",
+            "2",
+        ];
+        if db {
+            options.push("--result-db");
+        }
+        let inline = format!("{label}-inline");
+        let resumed = format!("{label}-recover");
+        run(&f.args(&inline, &options)).unwrap();
+        options.extend(MULTI);
+        let fresh = format!("{label}-fresh");
+        run(&f.args(&fresh, &options)).unwrap();
+        let (intents, commits, peak) = f.ledger(&fresh);
+        assert_eq!((intents, commits), (TASKS, TASKS));
+        assert!(peak <= 4);
+        let args = f.args(&resumed, &options);
+        journal::FAIL_AT.with(|point| point.set(Some("after_commit")));
+        let err = run(&args).unwrap_err();
+        assert!(err.1.contains("after_commit"), "{err:?}");
+        assert!(f.ledger(&resumed).2 <= 4);
+        run(&args).unwrap();
+        assert_eq!(f.ledger(&resumed).1, TASKS);
+        // Cache warmth depends on wave width and is lost on restart.
+        let science = |out: &str| {
+            let mut rows = f.summary(out);
+            let col = rows[0].iter().position(|s| s == "grid_cache").unwrap();
+            for row in &mut rows {
+                row.remove(col);
+            }
+            rows
+        };
+        assert_eq!(science(&inline), science(&fresh));
+        assert_eq!(science(&inline), science(&resumed));
+        if !db {
+            for i in 0..TASKS {
+                for name in ["poses.pdbqt", "poses.sdf", "scores.tsv"] {
+                    let read =
+                        |out: &str| fs::read(f.path(&format!("{out}/tasks/t{i}/{name}"))).unwrap();
+                    assert_eq!(read(&inline), read(&fresh));
+                    assert_eq!(read(&inline), read(&resumed));
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn overlap_has_its_own_replay_identity() {
     let f = fixture("fd-overlap-identity");
@@ -232,6 +359,7 @@ fn overlap_has_its_own_replay_identity() {
         &[][..],
         &["--verify-overlap", "1"][..],
         &["--verify-overlap", "2"][..],
+        &MULTI[..],
     ]
     .map(|extra| {
         let mut cfg = parse_args(&f.args("out", extra)).unwrap();
@@ -244,6 +372,7 @@ fn overlap_has_its_own_replay_identity() {
     assert_ne!(digests[0], digests[1]);
     assert_ne!(digests[0], digests[2]);
     assert_ne!(digests[1], digests[2]);
+    assert!(!digests[..3].contains(&digests[3]));
 
     run(&f.args("out", &["--output-worker"])).unwrap();
     let before = f.ledger("out");

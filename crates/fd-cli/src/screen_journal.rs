@@ -324,6 +324,12 @@ fn request_header(
     }
     if let Some(limit) = cfg.verify_overlap {
         key = key.u64("verify_overlap", limit as u64);
+        if cfg.overlap_receptor_limit > 1 {
+            key = key.u64(
+                "verify_overlap_receptors",
+                cfg.overlap_receptor_limit as u64,
+            );
+        }
     }
     if cfg.dynamic_slots || cfg.reuse_workspaces {
         key = key
@@ -475,10 +481,10 @@ fn finish_plan(
     }
 }
 
-/// Pinning covers only the single-receptor packed library: every task packed,
-/// so the one prepared path in the manifest-wide cache is the receptor.
-fn restrict_pins(tasks: &mut [TaskDef], all_packed: bool, cache: &PreparedCache) {
-    if !all_packed || cache.len() != 1 {
+/// For an all-packed library the prepared paths are exclusively receptors.
+/// Only an explicit overlap request can raise the default one-path bound.
+fn restrict_pins(tasks: &mut [TaskDef], all_packed: bool, cache: &PreparedCache, limit: usize) {
+    if !all_packed || !(1..=limit).contains(&cache.len()) {
         for task in tasks {
             task.pins = None;
             task.receptor_companion = None;
@@ -501,7 +507,7 @@ pub(super) fn plan_with(
         key = fold_task(key, &mut cache, task, pin)?;
     }
     let all_packed = tasks.iter().all(|task| task.packed.is_some());
-    restrict_pins(tasks, all_packed, &cache);
+    restrict_pins(tasks, all_packed, &cache, cfg.overlap_receptor_limit);
     Ok(finish_plan(cfg, key, build, kernel, tasks.len()))
 }
 
@@ -541,7 +547,8 @@ pub(super) fn plan_shard_with(
         }
         Ok(())
     })?;
-    restrict_pins(&mut kept, all_packed, &cache);
+    // Overlap is not available to shard plans.
+    restrict_pins(&mut kept, all_packed, &cache, 1);
     kept.shrink_to_fit();
     let key = key.expect("key");
     Ok((finish_plan(cfg, key, build, kernel, total), kept))

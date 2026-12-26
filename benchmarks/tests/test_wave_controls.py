@@ -59,6 +59,10 @@ class WaveControls(unittest.TestCase):
         for multi, inline in ((False, True), (True, False), (True, True)):
             self.assertEqual(execution_flags(multi, inline), expected)
         self.assertEqual(execution_flags(False, False), default)
+        self.assertEqual(execution_flags(True, False, True), default + ['--verify-overlap-receptors', '4'])
+        for multi, inline in [(False, False), (True, True)]:
+            with self.assertRaises(ValueError):
+                execution_flags(multi, inline, True)
 
     def test_receptor_assignment_and_budget(self):
         tasks = [dict(task_id=str(i), seed=42, ligand_row=i) for i in range(128)]

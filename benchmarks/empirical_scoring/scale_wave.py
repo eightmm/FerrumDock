@@ -96,16 +96,19 @@ def verify_readback(lines, manifest):
                 'wrong stored effort or modes')
 
 
-def execution_flags(multi, inline_verify):
+def execution_flags(multi, inline_verify, multi_overlap=False):
     flags = list(FLAGS)
-    if multi or inline_verify:
-        # The overlapped verifier is intentionally restricted to one receptor.
+    if multi_overlap:
+        require(multi and not inline_verify, 'multi-overlap requires multi without inline verification')
+        flags.extend(['--verify-overlap-receptors', '4'])
+    elif multi or inline_verify:
+        # Keep the original multi-receptor control synchronous.
         offset = flags.index('--verify-overlap')
         del flags[offset:offset+2]
     return flags
 
 
-def main(fd,local,reader,out,*sizes,multi=False,inline_verify=False):
+def main(fd,local,reader,out,*sizes,multi=False,inline_verify=False,multi_overlap=False):
     if not __debug__:
         raise RuntimeError('assertions required')
     require(len(set(sizes)) == len(sizes) and all(0 < n <= 100000 for n in sizes), 'invalid scale sizes')
@@ -119,7 +122,7 @@ def main(fd,local,reader,out,*sizes,multi=False,inline_verify=False):
     source = json.loads((library/'screen.json').read_text())
     with (library/'ledger.csv').open() as f:
         molecules = {v['id']:v['connectivity'] for v in csv.DictReader(f) if v['atoms']}
-    flags = execution_flags(multi, inline_verify)
+    flags = execution_flags(multi, inline_verify, multi_overlap)
     if multi:
         assign_receptors(source['tasks'])
     binary,read_sha = sha(fd),sha(reader)
@@ -168,6 +171,10 @@ def main(fd,local,reader,out,*sizes,multi=False,inline_verify=False):
                 watch.wait()
         m = json.loads((dest/'batch_manifest.json').read_text())
         groups = summarize(m,tasks)
+        if multi_overlap:
+            require(m['configuration'].get('verify_overlap') == 16 and
+                    m['configuration'].get('verify_overlap_receptors') == 4,
+                    'missing multi-receptor overlap receipt')
         require(sha(dest/'results.parquet')==m['result_db_sha256'],'DB hash mismatch')
         peak = journal_check(dest/'journal.jsonl',ids)
         actual = subprocess.check_output([reader,str(n)],cwd=dest,text=True).splitlines()
@@ -197,6 +204,8 @@ if __name__=='__main__':
     p.add_argument('--multi',action='store_true')
     p.add_argument('--inline-verify',action='store_true',
                    help='verify synchronously as in the multi-receptor control; keep both input checks')
+    p.add_argument('--multi-overlap', action='store_true',
+                   help='opt in to bounded overlap across four receptor paths (requires --multi)')
     args = p.parse_args()
     main(*(v.resolve() for v in (args.fd,args.local,args.reader,args.out)), *args.sizes,
-         multi=args.multi, inline_verify=args.inline_verify)
+         multi=args.multi, inline_verify=args.inline_verify, multi_overlap=args.multi_overlap)

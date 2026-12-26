@@ -260,6 +260,7 @@ struct ScreenArgs {
     /// Tasks journaled and verified off the owner thread ahead of admission.
     /// They come out of `max_inflight`, shrinking the search wave.
     verify_overlap: Option<usize>,
+    overlap_receptor_limit: usize,
     output_worker: bool,
     parallel_output: bool,
     profile_stages: bool,
@@ -393,6 +394,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--resident-streams",
         "--max-inflight",
         "--verify-overlap",
+        "--verify-overlap-receptors",
         "--grid-cache-entries",
         "--refine-direct",
         "--refine-top-k",
@@ -1092,6 +1094,17 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             }
         })
         .transpose()?;
+    let overlap_receptor_limit = if let Some(raw) = values.get("--verify-overlap-receptors") {
+        let n = parse_pos_usize(Some(raw), "--verify-overlap-receptors", 1)?;
+        if verify_overlap.is_none() || !(2..=4).contains(&n) {
+            return Err(usage_err(
+                "--verify-overlap-receptors requires --verify-overlap and a limit of 2 to 4",
+            ));
+        }
+        n
+    } else {
+        1
+    };
     Ok(ScreenArgs {
         recovery_profile: RecoveryProfile((resume && profile_stages).then(Default::default)),
         progress,
@@ -1167,6 +1180,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         )?,
         prep_prefetch,
         verify_overlap,
+        overlap_receptor_limit,
         output_worker,
         parallel_output: false,
         profile_stages,
@@ -4494,6 +4508,9 @@ fn write_batch_json(
     out.json_field(4, "prep_prefetch", cfg.prep_prefetch);
     if let Some(limit) = cfg.verify_overlap {
         out.json_field(4, "verify_overlap", limit);
+        if cfg.overlap_receptor_limit > 1 {
+            out.json_field(4, "verify_overlap_receptors", cfg.overlap_receptor_limit);
+        }
     }
     out.json_field(4, "output_worker", cfg.output_worker);
     if cfg.parallel_output {
@@ -5162,7 +5179,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     };
     // Refuse outside the overlap scope before creating any output.
     if cfg.verify_overlap.is_some() {
-        screen_overlap::check_scope(tasks.iter())?;
+        screen_overlap::check_scope(tasks.iter(), cfg.overlap_receptor_limit)?;
         screen_overlap::partition(&cfg, tasks.iter())?;
     }
     // Only a shard needs the manifest text again, for the plan pass.

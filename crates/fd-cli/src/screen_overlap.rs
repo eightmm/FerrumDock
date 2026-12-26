@@ -105,20 +105,29 @@ pub(super) fn partition<'a>(
     })
 }
 
-/// Refuse tasks outside the bounded scope: packed ligands and one receptor.
+/// Count path spellings, just as the planning cache does. Borrow only the
+/// small set of paths, never receptor payloads or CUDA resources.
 pub(super) fn check_scope<'a>(
     tasks: impl Iterator<Item = &'a TaskDef>,
+    limit: usize,
 ) -> Result<(), (u8, String)> {
-    let mut receptor = None;
+    let mut paths = Vec::new();
     for task in tasks {
         if task.packed.is_none() {
             return Err(usage_err("--verify-overlap requires packed ligands"));
         }
         let path = task.dock.receptor_path.as_str();
-        if *receptor.get_or_insert(path) != path {
-            return Err(usage_err(
-                "--verify-overlap requires one common receptor path for every task",
-            ));
+        if !paths.contains(&path) {
+            if paths.len() == limit {
+                return Err(if limit == 1 {
+                    usage_err("--verify-overlap requires one common receptor path for every task")
+                } else {
+                    usage_err(format!(
+                        "--verify-overlap permits at most {limit} receptor paths"
+                    ))
+                });
+            }
+            paths.push(path);
         }
     }
     Ok(())
@@ -297,7 +306,7 @@ pub(super) fn drive(
             "--verify-overlap requires a journal and an input identity for every task",
         ));
     }
-    check_scope(tasks.iter())?;
+    check_scope(tasks.iter(), cfg.overlap_receptor_limit)?;
     partition(cfg, tasks.iter())?;
     supervise(
         limit,
@@ -311,7 +320,13 @@ pub(super) fn drive(
                     cfg.device_ordinal,
                     &mut reuse,
                 )?;
-                screen_journal::verify_inputs(&tasks[index], &mut reuse)?;
+                if cfg.overlap_receptor_limit > 1 {
+                    // Interleaving defeats the owner's single parsed-name
+                    // cache. Re-read and hash using this task's pinned name.
+                    screen_journal::verify_pinned_inputs(&tasks[index], &cfg.recovery_profile)?;
+                } else {
+                    screen_journal::verify_inputs(&tasks[index], &mut reuse)?;
+                }
                 Ok(Some(prepared))
             })
         },
