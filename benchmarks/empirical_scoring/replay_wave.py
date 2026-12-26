@@ -28,7 +28,16 @@ def load(text):
 
 def validate_p5(r, raw, *, wide=False):
     check(r['returncode'] == 0, 'successful P5 row with child error')
-    check(all(r[k] == v for k, v in raw.items()), 'raw stdout mismatch')
+    check(all(k in r and type(r[k]) is type(v) and r[k] == v for k, v in raw.items()), 'raw stdout mismatch')
+    # Legacy records have none of the termination fields. A partial record
+    # must not bypass the partition and solve checks by losing its reason.
+    termination = {'search_termination', 'unused_search_evals', 'unused_audit_evals',
+                   'failed_solves', 'truncated_solves'}
+    if termination.intersection(raw) or termination.intersection(r):
+        counters = (termination - {'search_termination'}) | {
+            'audit_reserve', 'search_evals', 'fast_min', 'full_ref', 'clash_audit_checked'}
+        check(termination.issubset(raw) and all(type(raw.get(k)) is int and raw[k] >= 0 for k in counters),
+              'missing or invalid termination counters')
     for field in ('seed', 'arm', 'max_evals'):
         check(raw[field] == r[field], 'invalid P5 identity')
     keys = ('screen_evals', 'fast_evals', 'full_evals', 'emp_evals', 'audit_evals', 'final_evals')

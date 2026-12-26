@@ -51,6 +51,16 @@ class ReplayTests(unittest.TestCase):
                    unused_audit_evals=0, audit_reserve=0, fast_min=2, full_ref=3,
                    clash_audit_checked=0, failed_solves=1, truncated_solves=4)
         self.assertEqual(verify(), (1, 4035))
+        for field in ('unused_search_evals', 'unused_audit_evals', 'failed_solves', 'truncated_solves',
+                      'fast_min', 'full_ref', 'clash_audit_checked', 'audit_reserve', 'search_evals'):
+            for value in (float(raw[field]), bool(raw[field])):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    verify(**{field: value})
+        for field in ('search_termination', 'unused_search_evals', 'truncated_solves'):
+            partial = dict(raw)
+            del partial[field]
+            with self.subTest(missing=field), self.assertRaises(ValueError):
+                replay.validate_p5(dict(partial, status='ok', returncode=0), partial, wide=True)
         for patch in [dict(search_termination='other'), dict(unused_search_evals=1),
                       dict(unused_audit_evals=1), dict(failed_solves=2), dict(truncated_solves=-1)]:
             with self.assertRaises(ValueError):
