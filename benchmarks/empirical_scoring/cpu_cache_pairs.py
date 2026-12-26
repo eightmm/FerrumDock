@@ -42,7 +42,8 @@ def paired(rows, key):
     ratios = [100 * (r['B'][key]/r['A'][key]-1) for r in rows]
     rng = random.Random(20261226)
     bootstrap = sorted(statistics.median(rng.choices(ratios, k=len(rows))) for _ in range(10000))
-    return dict(paired_delta_pct=statistics.median(ratios), ci95=[bootstrap[249], bootstrap[974]],
+    ci = [bootstrap[int(q * (len(bootstrap) - 1))] for q in (0.025, 0.975)]
+    return dict(paired_delta_pct=statistics.median(ratios), ci95=ci,
                 medians={k: statistics.median(r[k][key] for r in rows) for k in 'AB'},
                 variance={k: statistics.variance(r[k][key] for r in rows) for k in 'AB'})
 
