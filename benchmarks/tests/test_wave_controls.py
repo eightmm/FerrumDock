@@ -1,3 +1,4 @@
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -14,9 +15,27 @@ from speed55 import signature
 from activity_report import reduce_activity
 from scale_wave import assign_receptors, execution_flags, journal_check, verify_readback
 from verify_scale import check_inputs, verify_roster, digest
+from verify_sdf_export import expected, audit
 
 
 class WaveControls(unittest.TestCase):
+    def test_full_sdf_export_preserves_records_and_orders_ties_by_id(self):
+        def row(name, score):
+            return dict(task_id=name, best_score=score, status='completed', modes_written=1,
+                        poses_sdf=f'{name} payload\n$$$$\n')
+        rows = [row('b', -0.0), row('a', 0.0), row('c', -2.0)]
+        index = expected(rows, 3, 1)
+        text = b''.join(f'{k} payload\n>  <FD_TASK_ID>\n{k}\n\n>  <FD_TASK_RANK>\n{i}\n\n>  <FD_MODE>\n1\n\n$$$$\n'.encode()
+                        for i, k in enumerate('cab', 1))
+        audit(io.BytesIO(text), index, 1)
+        for bad in (text[:-1], text + text, text.replace(b'payload', b'wrong'),
+                    text.replace(b'\na\n', b'\nb\n'), text.replace(b'\n1\n', b'\n2\n')):
+            with self.assertRaises(ValueError):
+                audit(io.BytesIO(bad), index, 1)
+        for bad in (rows[:-1], rows + rows[:1], rows[:2] + rows[:1]):
+            with self.assertRaises(ValueError):
+                expected(bad, 3, 1)
+
     def test_reuse_comparison_requires_two_distinct_executables(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
