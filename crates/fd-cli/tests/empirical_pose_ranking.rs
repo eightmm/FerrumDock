@@ -50,6 +50,10 @@ fn load_box_json(path: &Path) -> SearchBox {
 }
 
 fn parse_pdbqt_models(path: &Path) -> Vec<Vec<(u32, Vec3)>> {
+    parse_pdbqt_selected(path, false)
+}
+
+fn parse_pdbqt_selected(path: &Path, heavy_only: bool) -> Vec<Vec<(u32, Vec3)>> {
     let mut models = Vec::new();
     let mut current: Option<Vec<(u32, Vec3)>> = None;
     for line in fs::read_to_string(path).unwrap().lines() {
@@ -60,6 +64,9 @@ fn parse_pdbqt_models(path: &Path) -> Vec<Vec<(u32, Vec3)>> {
                 models.push(m);
             }
         } else if (line.starts_with("ATOM  ") || line.starts_with("HETATM")) && line.len() >= 54 {
+            if heavy_only && matches!(line[77..].trim(), "H" | "HD" | "HS") {
+                continue;
+            }
             if let Some(m) = current.as_mut() {
                 let serial: u32 = line[6..11].trim().parse().unwrap();
                 let x: f64 = line[30..38].trim().parse().unwrap();
@@ -1383,5 +1390,234 @@ fn r1_r2_r4_r5_screen_cli_end_to_end_and_negative_controls() {
             "expected exit 2 for screen case {i}: {extra:?}"
         );
     }
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn parse_pdbqt_heavy_models(path: &Path) -> Vec<Vec<Vec3>> {
+    parse_pdbqt_selected(path, true)
+        .into_iter()
+        .map(|model| model.into_iter().map(|(_, xyz)| xyz).collect())
+        .collect()
+}
+
+fn direct_heavy_rmsd(a: &[Vec3], b: &[Vec3]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let sum: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(p, q)| (p.x - q.x).powi(2) + (p.y - q.y).powi(2) + (p.z - q.z).powi(2))
+        .sum();
+    (sum / a.len() as f64).sqrt()
+}
+
+/// P0-02: the opt-in pool dump keeps the pre-rerank rank and RMSD of every
+/// candidate (taken against the pre-rerank rank 1), so a changed winner stays
+/// auditable next to the final, re-referenced `scores.tsv`.
+#[test]
+fn empirical_pool_dump_preserves_pre_rerank_rank_and_rmsd() {
+    let root = tmp_dir("p0-02-dump");
+    let f = fixture("10gs");
+    let out = root.join("dump");
+    let status = Command::new(bin())
+        .args([
+            "dock",
+            "--receptor",
+            f.join("receptor.fdmol").to_str().unwrap(),
+            "--ligand",
+            f.join("ligand.fdmol").to_str().unwrap(),
+            "--box-json",
+            f.join("box.json").to_str().unwrap(),
+            "--backend",
+            "cpu",
+            "--scoring",
+            "vina",
+            "--seed",
+            "42",
+            "--exhaustiveness",
+            "2",
+            "--mc-steps",
+            "4",
+            "--local-evals",
+            "64",
+            "--num-modes",
+            "6",
+            "--cpu-threads",
+            "1",
+            "--rmsd-metric",
+            "direct",
+            "--pose-ranking",
+            "empirical-core-v1",
+            "--dump-empirical-pool",
+            "--out-dir",
+            out.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let text = fs::read_to_string(out.join("empirical_pool.json")).unwrap();
+    for field in [
+        "fd-empirical-ranking-v1",
+        "original_rank",
+        "original_reported_score",
+        "final_rank",
+        "pose_id",
+        "search_score",
+        "refined_score",
+        "empirical_total",
+        "empirical_components",
+        "parameter_hash",
+        "actual_backend",
+    ] {
+        assert!(text.contains(field), "missing {field}");
+    }
+    let field = |line: &str, key: &str| -> f64 {
+        line.split(&format!("\"{key}\": "))
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {key} in {line}"))
+            .split([',', '}'])
+            .next()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let coords = |line: &str| -> Vec<Vec3> {
+        let body = line.split("\"heavy_coords\": [").nth(1).unwrap();
+        let nums: Vec<f64> = body
+            .split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E' | '+')))
+            .filter(|t| !t.is_empty())
+            .map(|t| t.parse().unwrap())
+            .collect();
+        nums.chunks(3)
+            .map(|c| Vec3::new(c[0], c[1], c[2]))
+            .collect()
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("{\"pool_index\":"))
+        .collect();
+    assert!(lines.len() >= 2);
+    let first = coords(lines[0]);
+    for (i, line) in lines.iter().enumerate() {
+        assert_eq!(field(line, "pool_index") as usize, i);
+        assert_eq!(field(line, "input_rank") as usize, i + 1);
+        let rmsd = field(line, "input_rmsd_from_best");
+        let expected = direct_heavy_rmsd(&first, &coords(line));
+        assert!(
+            (rmsd - expected).abs() < 2e-3,
+            "pool {i}: {rmsd} vs {expected}"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// P0-02: after empirical rerank/refine every written `rmsd_from_best` is
+/// measured against the *final* rank-1 pose, and rows, models and candidate
+/// ids stay aligned.
+#[test]
+fn empirical_rerank_reports_rmsd_against_final_rank1_and_keeps_rows_aligned() {
+    let root = tmp_dir("p0-02");
+    let mut changed_winner = 0usize;
+    for (cpx, exhaustiveness, mc_steps) in [
+        ("10gs", "6", "16"),
+        ("1stp", "6", "16"),
+        ("10gs", "2", "4"),
+        ("1stp", "2", "4"),
+    ] {
+        let f = fixture(cpx);
+        let cases: [(&str, &[&str]); 6] = [
+            ("default", &[]),
+            ("core", &["--pose-ranking", "empirical-core-v1"]),
+            (
+                "core-minimize",
+                &[
+                    "--pose-ranking",
+                    "empirical-core-v1",
+                    "--refine-direct",
+                    "minimize",
+                ],
+            ),
+            (
+                "core-prermsd",
+                &[
+                    "--pose-ranking",
+                    "empirical-core-v1",
+                    "--pose-ranking-pre-rmsd",
+                    "1.0",
+                ],
+            ),
+            (
+                "refine",
+                &[
+                    "--pose-ranking",
+                    "empirical-core-v1-refine",
+                    "--refine-direct",
+                    "rescore",
+                ],
+            ),
+            ("ms3", &["--pose-ranking", "empirical-core-v1-ms3"]),
+        ];
+        let mut default_winner = String::new();
+        for (tag, extra) in cases {
+            let out = root.join(format!("{cpx}-{exhaustiveness}-{tag}"));
+            let status = Command::new(bin())
+                .args([
+                    "dock",
+                    "--receptor",
+                    f.join("receptor.fdmol").to_str().unwrap(),
+                    "--ligand",
+                    f.join("ligand.fdmol").to_str().unwrap(),
+                    "--box-json",
+                    f.join("box.json").to_str().unwrap(),
+                    "--backend",
+                    "cpu",
+                    "--scoring",
+                    "vina",
+                    "--seed",
+                    "42",
+                    "--exhaustiveness",
+                    exhaustiveness,
+                    "--mc-steps",
+                    mc_steps,
+                    "--local-evals",
+                    "64",
+                    "--num-modes",
+                    "6",
+                    "--cpu-threads",
+                    "1",
+                    "--rmsd-metric",
+                    "direct",
+                    "--out-dir",
+                    out.to_str().unwrap(),
+                ])
+                .args(extra)
+                .status()
+                .unwrap();
+            assert!(status.success(), "dock failed for {cpx} {tag}");
+            let (header, rows) = parse_scores_tsv(&out.join("scores.tsv"));
+            let col = |n: &str| header.iter().position(|h| h == n).unwrap();
+            let models = parse_pdbqt_heavy_models(&out.join("poses.pdbqt"));
+            assert_eq!(models.len(), rows.len(), "{cpx} {tag}");
+            let mut ids = std::collections::BTreeSet::new();
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row[col("rank")], (i + 1).to_string(), "{cpx} {tag}");
+                assert!(ids.insert(row[col("candidate_id")].clone()), "{cpx} {tag}");
+                let reported: f64 = row[col("rmsd_from_best")].parse().unwrap();
+                let expected = direct_heavy_rmsd(&models[0], &models[i]);
+                assert!(
+                    (reported - expected).abs() < 2e-3,
+                    "{cpx} {tag} row {i}: rmsd_from_best {reported} but final-rank1 RMSD {expected}"
+                );
+            }
+            let winner = rows[0][col("candidate_id")].clone();
+            if tag == "default" {
+                default_winner = winner;
+            } else if tag == "core" && winner != default_winner {
+                changed_winner += 1;
+            }
+        }
+    }
+    eprintln!("fixtures whose empirical winner differs from default: {changed_winner}");
     let _ = fs::remove_dir_all(&root);
 }

@@ -5753,6 +5753,51 @@ impl PreparedDock {
         let n_pool = pose_records.len();
         let has_refs = pose_refinements.len() == n_pool;
         let has_poses = candidate_poses.len() == n_pool;
+        if (!pose_refinements.is_empty() && !has_refs)
+            || (!candidate_poses.is_empty() && !has_poses)
+        {
+            return Err(exec_err("empirical candidate provenance length mismatch"));
+        }
+        let dump = self.cfg.opt_ins.dump_empirical_pool;
+        let original = dump.then(|| {
+            pose_records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let search = if has_refs {
+                        pose_refinements[i].search_score
+                    } else {
+                        r.score.search_objective
+                    };
+                    (r.rank, r.score.reported_score, search)
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut components = dump.then(|| Vec::with_capacity(n_pool));
+        let mut pool_json = None;
+        let component_fields =
+            |raw: &fd_scoring::empirical::EmpiricalTermBreakdown| -> Result<String, (u8, String)> {
+                let mut terms = String::new();
+                let features = fd_scoring::empirical::EMPIRICAL_FEATURE_NAMES
+                    .into_iter()
+                    .zip(raw.feature_vector())
+                    .chain([
+                        ("pb_wall", raw.pb_wall),
+                        ("metal_coord", raw.metal_coord),
+                        ("hbond_geom_resid", raw.hbond_geom_resid),
+                        ("torsion_strain_hinge", raw.torsion_strain_hinge),
+                    ]);
+                for (i, (name, value)) in features.enumerate() {
+                    if !raw.valid || !value.is_finite() {
+                        return Err(exec_err("invalid empirical pool features"));
+                    }
+                    if i != 0 {
+                        terms.push(',');
+                    }
+                    let _ = write!(terms, "\"{name}\":{value:?}");
+                }
+                Ok(terms)
+            };
         if self.cfg.opt_ins.pb_clash_polish && !has_poses {
             return Err(exec_err("PB clash polish requires every candidate pose"));
         }
@@ -6026,25 +6071,7 @@ impl PreparedDock {
                     .map_err(exec_err)?;
                 // Preserve full precision for offline coefficient sweeps without
                 // changing the legacy rounded columns or fitted 16-term schema.
-                let mut terms = String::new();
-                let features = fd_scoring::empirical::EMPIRICAL_FEATURE_NAMES
-                    .into_iter()
-                    .zip(raw.feature_vector())
-                    .chain([
-                        ("pb_wall", raw.pb_wall),
-                        ("metal_coord", raw.metal_coord),
-                        ("hbond_geom_resid", raw.hbond_geom_resid),
-                        ("torsion_strain_hinge", raw.torsion_strain_hinge),
-                    ]);
-                for (i, (name, value)) in features.enumerate() {
-                    if !raw.valid || !value.is_finite() {
-                        return Err(exec_err("invalid empirical pool features"));
-                    }
-                    if i != 0 {
-                        terms.push(',');
-                    }
-                    let _ = write!(terms, "\"{name}\":{value:?}");
-                }
+                let terms = component_fields(&raw)?;
                 let heavy = extract_checked_heavy_coords(
                     &rec.coords,
                     &self.heavy_indices,
@@ -6069,7 +6096,11 @@ impl PreparedDock {
                 let comma = if idx + 1 < n_pool { "," } else { "" };
                 let _ = write!(
                     json,
-                    "    {{\"pool_index\": {idx}, \"chain_id\": {}, \"proposal_index\": {}, \"candidate_id\": {}, \"feasible\": {}, \"grid_energy\": {:.8}, \"vina_inter\": {:.8}, \"vina_intra\": {:.8}, \"vinardo_inter\": {:.8}, \"vinardo_intra\": {:.8}, \"vina_sum\": {:.8}, \"vinardo_sum\": {:.8}, \"core_v1_score\": {:.8}, \"ionic_attract\": {:.8}, \"ionic_repulse\": {:.8}, \"hydrophobic_sat\": {:.8}, \"halo_bond\": {:.8}, \"pi_stack\": {:.8}, \"pi_parallel\": {:.8}, \"pi_tshaped\": {:.8}, \"cation_pi\": {:.8}, \"metal_coord\": {:.8}, \"metal_count\": {}, \"hbond_geom_resid\": {:.8}, \"torsion_strain\": {:.8}, \"torsion_strain_hinge\": {:.8}, \"pb_wall_76\": {:.8}, \"rho_min\": {rho_min_str}, \"pre_polish_rho_min\": {pre_rho_str}, \"polished\": {}, \"polish_rmsd_shift\": {:.6}, \"polish_delta_vina\": {:.8}, \"n_unique_chains\": {support}, \"raw_terms\": {{{terms}}}, \"heavy_coords\": [",
+                    "    {{\"pool_index\": {idx}, \"input_rank\": {}, \"input_rmsd_from_best\": {:.6}, \"chain_id\": {}, \"proposal_index\": {}, \"candidate_id\": {}, \"feasible\": {}, \"grid_energy\": {:.8}, \"vina_inter\": {:.8}, \"vina_intra\": {:.8}, \"vinardo_inter\": {:.8}, \"vinardo_intra\": {:.8}, \"vina_sum\": {:.8}, \"vinardo_sum\": {:.8}, \"core_v1_score\": {:.8}, \"ionic_attract\": {:.8}, \"ionic_repulse\": {:.8}, \"hydrophobic_sat\": {:.8}, \"halo_bond\": {:.8}, \"pi_stack\": {:.8}, \"pi_parallel\": {:.8}, \"pi_tshaped\": {:.8}, \"cation_pi\": {:.8}, \"metal_coord\": {:.8}, \"metal_count\": {}, \"hbond_geom_resid\": {:.8}, \"torsion_strain\": {:.8}, \"torsion_strain_hinge\": {:.8}, \"pb_wall_76\": {:.8}, \"rho_min\": {rho_min_str}, \"pre_polish_rho_min\": {pre_rho_str}, \"polished\": {}, \"polish_rmsd_shift\": {:.6}, \"polish_delta_vina\": {:.8}, \"n_unique_chains\": {support}, \"raw_terms\": {{{terms}}}, \"heavy_coords\": [",
+                    // Pre-rerank rank/RMSD (against the pre-rerank rank 1); the
+                    // written scores.tsv is re-referenced to the final rank 1.
+                    rec.rank,
+                    rec.rmsd_from_best,
                     rec.chain_id,
                     rec.proposal_index,
                     rec.candidate_id,
@@ -6108,9 +6139,9 @@ impl PreparedDock {
                 }
                 let _ = writeln!(json, "]}}{comma}");
             }
-            json.push_str("  ]\n}\n");
-            write_atomic_artifact(out_dir, "empirical_pool.json", "json", json.as_bytes())
-                .map_err(exec_err)?;
+            json.push_str("  ],\n");
+            let _ = writeln!(json, "  \"ranking\": {{\"schema\":\"fd-empirical-ranking-v1\",\"scoring_profile\":{},\"parameter_hash\":{},\"actual_backend\":\"cpu\",\"search_backend\":{},\"poses\":[", json_escape(&profile.profile_id),json_escape(&profile.parameter_hash()),json_escape(self.cfg.backend.as_str()));
+            pool_json = Some(json);
         }
 
         let (kept_indices, emp_scores) = if !mode.refines_poses() {
@@ -6164,6 +6195,9 @@ impl PreparedDock {
                     .map_err(exec_err)?;
                 if !emp.valid || !emp.empirical_total.is_finite() {
                     return Err(exec_err("empirical pose ranking produced non-finite score"));
+                }
+                if let Some(rows) = &mut components {
+                    rows.push(component_fields(&emp)?);
                 }
                 emp_scores.push(emp.empirical_total);
             }
@@ -6319,7 +6353,7 @@ impl PreparedDock {
                         .map_err(|e| exec_err(e.to_string()))?
                         .feasible();
 
-                let mut accepted_score = base_eval.empirical_breakdown.empirical_total;
+                let mut accepted_terms = base_eval.empirical_breakdown;
                 let mut accepted_heavy = base_heavy;
                 let mut accepted_pose = start_pose.clone();
 
@@ -6377,8 +6411,7 @@ impl PreparedDock {
                                                 pose_refinements[idx]
                                                     .refinement_rmsd_delta_angstrom += delta_rmsd;
                                             }
-                                            accepted_score =
-                                                checked.empirical_breakdown.empirical_total;
+                                            accepted_terms = checked.empirical_breakdown;
                                             accepted_heavy = heavy;
                                             accepted_pose = outcome.pose;
                                         }
@@ -6388,7 +6421,10 @@ impl PreparedDock {
                         }
                     }
                 }
-                emp_scores.push(accepted_score);
+                if let Some(rows) = &mut components {
+                    rows.push(component_fields(&accepted_terms)?);
+                }
+                emp_scores.push(accepted_terms.empirical_total);
                 heavy_list.push(accepted_heavy);
                 accepted_poses.push(accepted_pose);
             }
@@ -6505,6 +6541,18 @@ impl PreparedDock {
                         .rmsd_angstrom
                 };
             }
+        }
+        if let (Some(mut json), Some(original), Some(components)) =
+            (pool_json, original, components)
+        {
+            for (rank, (&i, rec)) in kept_indices.iter().zip(pose_records.iter()).enumerate() {
+                let (before, reported, search) = original[i];
+                let comma = if rank == 0 { "" } else { "," };
+                let _ = writeln!(json,"{comma}{{\"original_rank\":{before},\"original_reported_score\":{reported:?},\"final_rank\":{},\"pose_id\":{},\"search_score\":{search:?},\"refined_score\":{:?},\"empirical_total\":{:?},\"empirical_components\":{{{}}},\"rmsd_from_best\":{:?}}}",rec.rank,rec.candidate_id,rec.score.search_objective,emp_scores[i],components[i],rec.rmsd_from_best);
+            }
+            json.push_str("  ]}\n}\n");
+            write_atomic_artifact(out_dir, "empirical_pool.json", "json", json.as_bytes())
+                .map_err(exec_err)?;
         }
         Ok(final_empirical_scores)
     }

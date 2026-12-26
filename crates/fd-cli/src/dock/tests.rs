@@ -3912,6 +3912,13 @@ fn empirical_feasibility_precedes_score_and_stable_input_order() {
 }
 
 #[test]
+fn empirical_order_handles_empty_single_and_all_tied_pools() {
+    assert!(empirical_order(&[], |_| true).is_empty());
+    assert_eq!(empirical_order(&[1.0], |_| false), [0]);
+    assert_eq!(empirical_order(&[-1.0; 4], |_| true), [0, 1, 2, 3]);
+}
+
+#[test]
 fn empirical_polish_retains_poses_after_direct_processing() {
     let scratch = Scratch::new("ferrumdock-empirical-polish-direct");
     for direct in [RefineDirectMode::Rescore, RefineDirectMode::Minimize] {
