@@ -13,6 +13,19 @@ from compare_engines import digest, atomic_json
 from run_throughput_bench import require
 
 
+def check_inputs(m, task, summary, library, receptors):
+    key = task['task_id']
+    ligand, receptor = (m['inputs'][k] for k in ('ligand', 'receptor'))
+    receptor_sha, box = receptors[task['receptor'], task['box_json']]
+    require(ligand['molecule_id'] == key and ligand['fdmol_path'] == summary['ligand'] and
+            ligand['fdmol_path'].endswith(f"#row={task['ligand_row']}") and
+            (ligand['fdmol_sha256'], ligand['pdbqt_sha256']) == library[task['ligand_row']],
+            f'{key}: ligand identity')
+    require(receptor['fdmol_path'] == task['receptor'] == summary['receptor'] and
+            receptor['fdmol_sha256'] == receptor_sha and m['box']['center_angstrom'] == box['center']
+            and m['box']['size_angstrom'] == box['size'], f'{key}: receptor or physical box')
+
+
 def validate(row, task, binary, kernel):
     key = row['task_id']
     m = json.loads(row['manifest_json'])
@@ -22,6 +35,11 @@ def validate(row, task, binary, kernel):
     require(c['seed'] == task['seed'] and c['backend'] == 'cuda' and
             m['cuda_execution']['ptx_sha256'] == kernel and build['executable_sha256'] == binary,
             f'{key}: execution identity')
+    cuda = m['cuda_execution']
+    require(cuda['device_ordinal'] == 0 and cuda['ptx_source'] == 'rust-bundled' and
+            cuda['kernel_mapping'] == c['cuda_mapping'] == 'ordered-pair-warp4-per-chain' and
+            c['optimizer'] == 'opt00' and c['search_execution'] == 'resident-mc' and
+            m['objective']['scorer'] == 'vina-pair-reference', f'{key}: wrong execution policy')
     require((c['exhaustiveness'], c['mc_steps_per_chain'], c['local_max_evaluations']) == (1024, 15, 128)
             and e['chains_requested'] == 1024 and e['mc_proposals_requested'] == 15360
             and e['num_modes_requested'] == 9 and e['num_modes_written'] == row['modes_written'] == 3
@@ -41,10 +59,10 @@ def validate(row, task, binary, kernel):
                 all(int(score[k]) == pose[k] for k in ('candidate_id', 'chain_id', 'proposal_index')) and
                 float(score['reported_score']) == pose['reported_score'], f'{key}: mismatched mode {i}')
     require(abs(row['best_score'] - m['poses'][0]['reported_score']) <= 5.001e-7, f'{key}: rank one score')
-    return e, build['source_revision'], build['source_dirty']
+    return m, build['source_revision'], build['source_dirty']
 
 
-def verify(root, size, binary, kernel):
+def verify(root, size, binary, kernel, library):
     import pyarrow.parquet as pq
     tasks = json.loads((root/f'{size}.json').read_text())['tasks']
     by_id = {t['task_id']: t for t in tasks}
@@ -52,6 +70,9 @@ def verify(root, size, binary, kernel):
     directory = root/str(size)
     batch = json.loads((directory/'batch_manifest.json').read_text())
     require([r['task_id'] for r in batch['tasks']] == list(by_id), 'batch output order mismatch')
+    summaries = {r['task_id']: r for r in batch['tasks']}
+    receptors = {(r, b): (digest(r), json.loads(Path(b).read_text()))
+                 for r, b in {(t['receptor'], t['box_json']) for t in tasks}}
     path = directory/'results.parquet'
     require(digest(path) == batch['result_db_sha256'], 'bad Parquet digest')
     file = pq.ParquetFile(path)
@@ -61,7 +82,15 @@ def verify(root, size, binary, kernel):
         block.validate(full=True)
         for row in block.to_pylist():
             task = by_id.pop(row['task_id'])
-            e, revision, dirty = validate(row, task, binary, kernel)
+            m, revision, dirty = validate(row, task, binary, kernel)
+            summary = summaries[task['task_id']]
+            e = m['effort']
+            check_inputs(m, task, summary, library, receptors)
+            require(summary['total_evaluations'] == e['total_evaluations'] and
+                    summary['best_reported_score'] == m['poses'][0]['reported_score'] and
+                    summary['modes_written'] == e['num_modes_written'] and
+                    summary['seed'] == task['seed'] and summary['status'] == 'completed',
+                    f"{task['task_id']}: inconsistent batch result")
             builds.add((revision, dirty))
             effort.update(e)
     require(not by_id and len(builds) == 1 and effort['total_evaluations'] ==
@@ -76,16 +105,27 @@ def main():
     p.add_argument('root', type=Path)
     p.add_argument('out', type=Path)
     p.add_argument('--ptx', type=Path, required=True)
+    p.add_argument('--library', type=Path, required=True, help='prepared-library.manifest used in this run')
     args = p.parse_args()
     require(not args.out.exists(), 'provide a new output file')
     plan = json.loads((args.root/'plan.json').read_text())
     kernel = digest(args.ptx)
+    require(digest(args.library) == plan['library'], 'library manifest drift')
+    library = {}
+    with args.library.open() as stream:
+        for line in stream:
+            if line.startswith('row '):
+                fields = line.split()
+                index = int(fields[1])
+                require(index not in library, 'duplicate library row')
+                library[index] = (fields[5], fields[6])
     reports = []
     for size in plan['sizes']:
-        rec = verify(args.root, size, plan['binary'], kernel)
+        rec = verify(args.root, size, plan['binary'], kernel, library)
         print(size, rec['build'], rec['effort']['total_evaluations'], flush=True)
         reports.append(rec)
-    atomic_json(args.out, dict(pyarrow=pyarrow.__version__, binary=plan['binary'], ptx=kernel, reports=reports))
+    atomic_json(args.out, dict(pyarrow=pyarrow.__version__, binary=plan['binary'], ptx=kernel,
+                               library=plan['library'], verifier=digest(__file__), reports=reports))
 
 
 if __name__ == '__main__':

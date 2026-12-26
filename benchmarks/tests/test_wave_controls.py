@@ -9,9 +9,27 @@ from cpu_cache_pairs import paired
 from recovery_wave import by_task
 from activity_report import reduce_activity
 from scale_wave import assign_receptors, journal_check, verify_readback
+from verify_scale import check_inputs
 
 
 class WaveControls(unittest.TestCase):
+    def test_embedded_identity_is_not_just_task_id(self):
+        task = dict(task_id='a', ligand_row=7, receptor='r', box_json='b')
+        summary = dict(ligand='pack#row=7', receptor='r')
+        library = {7: ('mol', 'qt')}
+        refs = {('r', 'b'): ('rec', dict(center=[1, 0, 2], size=[20]*3))}
+        lig = dict(molecule_id='a', fdmol_path='pack#row=7', fdmol_sha256='mol', pdbqt_sha256='qt')
+        rec = dict(fdmol_path='r', fdmol_sha256='rec')
+        box = dict(center_angstrom=[1, 0, 2], size_angstrom=[20]*3)
+        manifest = dict(inputs=dict(ligand=lig, receptor=rec), box=box)
+        check_inputs(manifest, task, summary, library, refs)
+        for item in (lig, rec, box):
+            for field, original in item.items():
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    item[field] = 'different'
+                    check_inputs(manifest, task, summary, library, refs)
+                item[field] = original
+
     def test_receptor_assignment_and_budget(self):
         tasks = [dict(task_id=str(i), seed=42, ligand_row=i) for i in range(128)]
         assign_receptors(tasks)
