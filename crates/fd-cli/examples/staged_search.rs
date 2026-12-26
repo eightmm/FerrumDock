@@ -9,7 +9,7 @@
 
 use fd_chem::{build_molecular_system, load_prepared_molecule, PreparedMolecule};
 use fd_cli::cpu_runtime::{
-    heavy_atom_indices, shift_pose_to_kinematics, CpuDirectEvaluator,
+    heavy_atom_indices, shift_pose_to_kinematics, CpuDirectEvaluator, CpuGridEvaluator,
     FEASIBILITY_BOX_TOLERANCE_ANGSTROM,
 };
 use fd_cli::cuda_runtime::{
@@ -30,8 +30,8 @@ use fd_optim::rmsd::{
 };
 use fd_optim::stratified_init::HaltonPoseSampler;
 use fd_scoring::{
-    profile_for, report_score, EvaluationMode, MolecularSystem, ReportingMode, ScoringProfileId,
-    SearchBox, TorsionAccounting, VinaPairScorer,
+    profile_for, report_score, EvaluationMode, MolecularSystem, ReceptorGrid, ReportingMode,
+    ScoringProfileId, SearchBox, TorsionAccounting, VinaPairScorer,
 };
 use std::path::Path;
 use std::time::Instant;
@@ -46,6 +46,10 @@ const PROFILE: ScoringProfileId = ScoringProfileId::Vina;
 const HELP: &str = "staged_search --replay-pool CASE_DIR (CPU FP64; stdin: serial x y z ... per pose)
   staged_search --redeploy CASE_DIR SEED (ordered CUDA, visible device 0)
   staged_search --audit-bfgs CASE_DIR (paired CPU FP64 grid checkpoints)
+  staged_search --audit-precondition opt00|opt01 (paired CPU FP64 Vina grid, four public fixtures)
+    CSV on stdout. 64 scrambled Halton starts per fixture, seed 42, independent
+    solves at 32/64/96/128 evaluation caps and 128 iterations. Solve time includes
+    metric construction and excludes grid setup, initial reference scoring and RMSD.
   staged_search [--fixture 3ptb|1stp|1hsg|10gs] [--device 0] [--seed 42]
   [--starts 4096] [--keep 128] [--refine 16] [--separation 1.5]
   [--gpu-evals 128] [--cpu-evals 64] [--solver opt00|fire|fire-rms|bb1|bb1-rms]
@@ -356,27 +360,37 @@ fn replay_pool(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-// Independent same-start runs, not a resumed trajectory. Keep the iteration cap fixed.
-fn audit_bfgs(dir: &Path) -> Result<()> {
-    use fd_cli::cpu_runtime::{optimize_pose_local_diagonal, CpuGridEvaluator};
-    use fd_scoring::ReceptorGrid;
-    let (system, ligand, receptor) = load_case(dir)?;
+const AUDIT_SEED: u64 = 42;
+const AUDIT_CAPS: [usize; 4] = [32, 64, 96, 128];
+
+fn audit_inputs(
+    system: &MolecularSystem,
+    ligand: &PreparedMolecule,
+    receptor: &PreparedMolecule,
+) -> Result<(ReceptorGrid, Vec<usize>, HaltonPoseSampler)> {
     let grid = ReceptorGrid::build_for_ligand_types(
-        &system,
+        system,
         &receptor.provenance.input_sha256,
         &receptor.provenance.typing_policy,
         0.375,
         PROFILE,
         1,
     )?;
-    let heavy = heavy_atom_indices(&ligand);
-    let evaluator = CpuGridEvaluator::new(&system, &grid, &heavy, 1);
     let b = system.search_box;
     let sampler = HaltonPoseSampler::scrambled(
         SearchBoxBounds::new(b.center, b.size)?,
         ligand.active_torsion_count,
-        42,
+        AUDIT_SEED,
     )?;
+    Ok((grid, heavy_atom_indices(ligand), sampler))
+}
+
+// Independent same-start runs, not a resumed trajectory. Keep the iteration cap fixed.
+fn audit_bfgs(dir: &Path) -> Result<()> {
+    use fd_cli::cpu_runtime::optimize_pose_local_diagonal;
+    let (system, ligand, receptor) = load_case(dir)?;
+    let (grid, heavy, sampler) = audit_inputs(&system, &ligand, &receptor)?;
+    let evaluator = CpuGridEvaluator::new(&system, &grid, &heavy, 1);
     let cfg = LocalOptConfig {
         variant: OptimizerVariant::Opt00Bfgs,
         ..local_config(128)
@@ -386,7 +400,7 @@ fn audit_bfgs(dir: &Path) -> Result<()> {
         let mut initial = None;
         for scaled in [false, true] {
             let mut previous = None;
-            for cap in [1, 32, 64, 96, 128] {
+            for cap in std::iter::once(1).chain(AUDIT_CAPS) {
                 let result = if scaled {
                     optimize_pose_local_diagonal(&evaluator, &system, pose, &cfg, cap)?
                 } else {
@@ -418,7 +432,96 @@ fn audit_bfgs(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+// Each row is one independent solve. The initial score is one shared diagnostic
+// evaluation per start, outside both budgets and both timers.
+fn audit_precondition(
+    out: &mut impl std::io::Write,
+    name: &str,
+    optimizer: &str,
+    starts: usize,
+) -> Result<()> {
+    let variant = match optimizer {
+        "opt00" => OptimizerVariant::Opt00Bfgs,
+        "opt01" => OptimizerVariant::Opt01Lbfgs,
+        _ => return Err("expected --audit-precondition opt00|opt01".into()),
+    };
+    let (system, ligand, receptor) = fixture(name)?;
+    let (grid, heavy, sampler) = audit_inputs(&system, &ligand, &receptor)?;
+    let crystal = heavy_coords(system.kinematics.reference_coords(), &heavy);
+    let plain = CpuGridEvaluator::new(&system, &grid, &heavy, 1);
+    let diagonal = CpuGridEvaluator::new(&system, &grid, &heavy, 1).with_diagonal_precondition();
+    let arms = [("off", &plain), ("on", &diagonal)];
+    let mut cfg = LocalOptConfig {
+        variant,
+        ..local_config(128)
+    };
+    let mut failures = 0;
+    for (index, pose) in sampler.poses(1, starts)?.iter().enumerate() {
+        let initial = plain.evaluate_pose(pose)?.energy.search_objective;
+        for cap in AUDIT_CAPS {
+            cfg.max_evaluations = cap;
+            // Counterbalance first-arm effects across consecutive starts.
+            for offset in 0..2 {
+                let (arm, evaluator) = arms[(index + offset) % 2];
+                let before = evaluator.evaluations();
+                let timer = Instant::now();
+                let mut batch =
+                    evaluator.optimize_batch_counted(std::slice::from_ref(pose), &cfg, &[cap])?;
+                let elapsed = timer.elapsed().as_nanos();
+                let solve = batch.pop().ok_or("missing local solve")?;
+                let calls = evaluator.evaluations() - before;
+                if calls > cap || solve.work.joint_evaluations != calls || solve.is_indeterminate()
+                {
+                    return Err("inconsistent local solve work".into());
+                }
+                let start = index + 1;
+                let iterations = cfg.max_iterations;
+                write!(out, "{name},{optimizer},{AUDIT_SEED},{start},{cap},{iterations},{arm},{calls},{elapsed},{initial}")?;
+                match solve.result {
+                    Ok(result) => {
+                        if calls != result.evaluations || !result.energy.is_finite() {
+                            return Err("invalid local solve result".into());
+                        }
+                        let coords = heavy_coords(&result.atom_coords, &heavy);
+                        let rmsd = direct_rmsd(&crystal, &coords)?;
+                        writeln!(
+                            out,
+                            ",{},{:?},{},{},{rmsd}",
+                            result.iterations,
+                            result.termination,
+                            result.energy.search_objective,
+                            result.energy.box_penalty
+                        )?;
+                    }
+                    Err(error) => {
+                        failures += 1;
+                        eprintln!("{name} start {start} cap {cap} {arm}: {error}");
+                        writeln!(out, ",,Error,,,")?;
+                    }
+                }
+            }
+        }
+    }
+    if failures > 0 {
+        return Err(format!("{failures} failed local solves for {name}").into());
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--audit-precondition") {
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        let [optimizer] = args.as_slice() else {
+            return Err("expected --audit-precondition opt00|opt01".into());
+        };
+        let mut out = std::io::stdout().lock();
+        use std::io::Write;
+        writeln!(out, "fixture,optimizer,seed,start,eval_cap,iteration_cap,precondition,calls,solve_ns,initial_objective,updates,termination,objective,box_penalty,crystal_heavy_rmsd_angstrom")?;
+        for name in ["3ptb", "1stp", "1hsg", "10gs"] {
+            audit_precondition(&mut out, name, optimizer, 64)?;
+        }
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("--redeploy") {
         let args: Vec<_> = std::env::args().skip(2).collect();
         let [dir, seed] = args.as_slice() else {
@@ -798,6 +901,77 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn precondition_pairs_replay_the_same_starts_and_report_actual_work() -> Result<()> {
+        use fd_cli::cpu_runtime::optimize_pose_local_diagonal;
+
+        let (system, ligand, receptor) = fixture("3ptb")?;
+        let (grid, heavy, sampler) = audit_inputs(&system, &ligand, &receptor)?;
+        let evaluator = CpuGridEvaluator::new(&system, &grid, &heavy, 1);
+        let crystal = heavy_coords(system.kinematics.reference_coords(), &heavy);
+        for (optimizer, variant) in [
+            ("opt00", OptimizerVariant::Opt00Bfgs),
+            ("opt01", OptimizerVariant::Opt01Lbfgs),
+        ] {
+            let mut csv = Vec::new();
+            audit_precondition(&mut csv, "3ptb", optimizer, 2)?;
+            let text = String::from_utf8(csv)?;
+            let mut rows = text.lines();
+            for start in 1..=2 {
+                let pose = sampler.pose(start)?;
+                let initial = evaluator.evaluate_pose(&pose)?.energy.search_objective;
+                for cap in AUDIT_CAPS {
+                    let cfg = LocalOptConfig {
+                        variant,
+                        max_evaluations: cap,
+                        ..local_config(128)
+                    };
+                    let order = if start == 1 {
+                        ["off", "on"]
+                    } else {
+                        ["on", "off"]
+                    };
+                    for arm in order {
+                        let fields: Vec<_> = rows.next().unwrap().split(',').collect();
+                        assert_eq!(fields.len(), 15);
+                        assert_eq!(
+                            fields[..7],
+                            [
+                                "3ptb",
+                                optimizer,
+                                "42",
+                                &start.to_string(),
+                                &cap.to_string(),
+                                "128",
+                                arm
+                            ]
+                        );
+                        let before = evaluator.evaluations();
+                        let result = if arm == "on" {
+                            optimize_pose_local_diagonal(&evaluator, &system, &pose, &cfg, cap)?
+                        } else {
+                            optimize_pose_local(&evaluator, &pose, &cfg, cap)?
+                        };
+                        let calls = evaluator.evaluations() - before;
+                        assert!(calls <= cap);
+                        assert_eq!(fields[7].parse::<usize>()?, calls);
+                        fields[8].parse::<u128>()?;
+                        assert_eq!(fields[9].parse::<f64>()?, initial);
+                        assert_eq!(fields[10].parse::<usize>()?, result.iterations);
+                        assert_eq!(fields[11], format!("{:?}", result.termination));
+                        assert_eq!(fields[12].parse::<f64>()?, result.energy.search_objective);
+                        assert_eq!(fields[13].parse::<f64>()?, result.energy.box_penalty);
+                        let coords = heavy_coords(&result.atom_coords, &heavy);
+                        assert_eq!(fields[14].parse::<f64>()?, direct_rmsd(&crystal, &coords)?);
+                    }
+                }
+            }
+            assert!(rows.next().is_none());
+        }
+        assert!(audit_precondition(&mut Vec::new(), "3ptb", "opt03", 1).is_err());
+        Ok(())
+    }
 
     #[test]
     fn selection_keeps_best_neighbors_and_breaks_ties_by_start_order() {
