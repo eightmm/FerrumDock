@@ -46,6 +46,16 @@ class HardSelection(unittest.TestCase):
             for key, item in (self.rows if rows is None else rows)))
         return selection.read_selection(f.root, self.ligand, 42, f.cfg, exit_code=0)
 
+    def test_replay_cutoff_is_not_the_label_threshold(self):
+        rows = {i: dict(search_objective=i, chain=0, proposal_index=i,
+                        heavy_coords=[(x, 0., 0.)]) for i, x in enumerate((0., 1.5, 3.0))}
+        self.assertEqual(selection._select(rows, 50)[0], (0, 2))
+        self.assertEqual(selection._select(rows, 50, cutoff=1.5)[0], (0, 1, 2))
+        self.assertEqual(selection.CUTOFF, 2.0)
+        for cutoff in (0., float('nan'), float('inf')):
+            with self.assertRaises(ValueError):
+                selection._select(rows, 50, cutoff=cutoff)
+
     def test_suppressed_hit_and_unvisited_tail_are_distinct(self):
         replay = self.recover()
         self.assertEqual(replay.serials, (5, 1))

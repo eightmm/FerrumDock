@@ -212,7 +212,11 @@ def bootstrap_ci_pp(
     return (round(lo, 2), round(hi, 2))
 
 
-def run_sc05(args: argparse.Namespace) -> None:
+SC05_RUNS = REPO / 'data/local/sc04-measure.ddZfKlPx/attempts'
+SC05_SEARCH_SHA = '1d9af5a30718bd5e535fc63728f50f5e7a8e8d36a150578473545e8636f1f4a5'
+
+
+def sc05_archive():
     # Reuse the existing PR #373 archive loader verbatim.
     orig_path = sys.path[:]
     try:
@@ -224,11 +228,6 @@ def run_sc05(args: argparse.Namespace) -> None:
     finally:
         sys.path[:] = orig_path
 
-    source = archive.source
-    require = source.require
-    digest = source.bench.digest
-    SEARCH_SHA = "1d9af5a30718bd5e535fc63728f50f5e7a8e8d36a150578473545e8636f1f4a5"
-
     cohort = archive.cases()
     pins = {key: (r["bank_sha256"], int(r["published"])) for key, r in cohort.items()}
     cfg = SimpleNamespace(
@@ -239,7 +238,27 @@ def run_sc05(args: argparse.Namespace) -> None:
         modes=50,
         fd_steric_comparison_cap=32768,
     )
+    return archive, cohort, pins, cfg
 
+
+def sc05_bank(source, cfg, pins, runs, directory, target, seed):
+    run = runs / f'{target}-{seed}'
+    rc = json.loads((run / 'receipt.json').read_bytes())['exit_code']
+    source.require(type(rc) is int and rc == 0, f'missing run {target}-{seed}')
+    bank = source.selection.read_selection(run, directory / 'ligand.pdbqt', int(seed), cfg, exit_code=rc)
+    manifest = (run / 'dock/manifest.json').read_bytes()
+    source.require(hashlib.sha256(manifest).hexdigest() == bank.manifest_sha256 and
+                   json.loads(manifest)['build']['executable_sha256'] == SC05_SEARCH_SHA,
+                   'different search executable')
+    source.require((source.bank_digest(bank), len(bank.published)) == pins[target, str(seed)], 'changed bank')
+    return bank
+
+
+def run_sc05(args: argparse.Namespace) -> None:
+    archive, cohort, pins, cfg = sc05_archive()
+    source = archive.source
+    require = source.require
+    digest = source.bench.digest
     arms = build_arms()
     binary_sha = digest(args.binary)
     args.feature_out.parent.mkdir(parents=True, exist_ok=True)
@@ -270,17 +289,7 @@ def run_sc05(args: argparse.Namespace) -> None:
             keys = []
             for s in source.SEEDS:
                 seed = str(s)
-                run = args.runs / f"{target}-{seed}"
-                rc = json.loads((run / "receipt.json").read_bytes())["exit_code"]
-                require(type(rc) is int and rc == 0, f"missing run {target}-{seed}")
-                bank = source.selection.read_selection(run, directory / "ligand.pdbqt", s, cfg, exit_code=rc)
-                manifest = (run / "dock/manifest.json").read_bytes()
-                require(
-                    hashlib.sha256(manifest).hexdigest() == bank.manifest_sha256
-                    and json.loads(manifest)["build"]["executable_sha256"] == SEARCH_SHA,
-                    "different search executable",
-                )
-                require((source.bank_digest(bank), len(bank.published)) == pins[target, seed], "changed bank")
+                bank = sc05_bank(source, cfg, pins, args.runs, directory, target, seed)
                 poses = archive.colony.freeze(bank, cfg.modes)
                 require(len(poses) == len(bank.published), "truncated pool")
                 pool[seed] = (bank.serials, poses)
@@ -783,7 +792,7 @@ def main() -> int:
 
     p_sc = sub.add_parser("sc05")
     p_sc.add_argument("--binary", type=Path, required=True)
-    p_sc.add_argument("--runs", type=Path, default=REPO / "data/local/sc04-measure.ddZfKlPx/attempts")
+    p_sc.add_argument("--runs", type=Path, default=SC05_RUNS)
     p_sc.add_argument("--targets", type=Path, default=REPO / "data/local/panel_v2/targets")
     p_sc.add_argument("--feature-out", type=Path, required=True)
     p_sc.add_argument("--summary-out", type=Path, required=True)

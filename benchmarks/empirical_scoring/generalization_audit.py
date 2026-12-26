@@ -21,16 +21,15 @@ import csv
 import json
 import math
 import random
-import runpy
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 REPO = Path(__file__).resolve().parents[2]
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 import frozen_cache as FC  # noqa: E402
+from run_frozen_ablation import SC05_RUNS, sc05_archive, sc05_bank
 
 # Set from --scorer-bin in main(); cached feature tables must come from exactly this scorer binary.
 SCORER_SHA256: str | None = None
@@ -120,13 +119,8 @@ def eval_cohort(name: str, pools: list[dict], arms: dict[str, dict[str, float]],
 
 
 def load_sc05_pools(features: Path) -> list[dict]:
-    orig_path = sys.path[:]
-    try:
-        archive = SimpleNamespace(**runpy.run_path(str(REPO / "benchmarks/results/steric_colony_cpu_2026-12-16/analyze.py")))
-    finally:
-        sys.path[:] = orig_path
+    archive, _, pins, cfg = sc05_archive()
     source = archive.source
-    cfg = SimpleNamespace(fd_backend="cpu", fd_chains=16, fd_steps=2048, fd_local_evals=128, modes=50, fd_steric_comparison_cap=32768)
     feat_map = {}
     sc05_rows = _features(features, kind="sc05_dev_top50",
                           coord_mode="heavy-only", seeds=[int(x) for x in source.SEEDS],
@@ -138,16 +132,16 @@ def load_sc05_pools(features: Path) -> list[dict]:
     for t, files in source.panel().items():
         d = REPO / "data/local/panel_v2/targets" / t
         case = source.bench.load_case(d)
+        source.check_files(case, files)
         for s in source.SEEDS:
             seed = str(s)
-            run = REPO / "data/local/sc04-measure.ddZfKlPx/attempts" / f"{t}-{seed}"
-            rc = json.loads((run / "receipt.json").read_bytes())["exit_code"]
-            bank = source.selection.read_selection(run, d / "ligand.pdbqt", s, cfg, exit_code=rc)
+            bank = sc05_bank(source, cfg, pins, SC05_RUNS, d, t, seed)
             poses = archive.colony.freeze(bank, cfg.modes)[:20]
             ref = source.selection._coordinates([case[-1][i] for i in bank.serials], len(bank.serials))
             rows, hits = [], []
-            for p in poses:
+            for rank, p in enumerate(poses, 1):
                 rows.append(feat_map[(t, seed, p.cid)])
+                source.require(rows[-1]['orig_rank'] == rank, 'SC05 rank drift')
                 hits.append(1 if source.selection._rmsd(p.points, ref) <= 2.0 else 0)
             pools.append({"target": t, "seed": seed, "rows": rows, "hits": hits})
     return pools

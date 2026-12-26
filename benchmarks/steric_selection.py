@@ -87,14 +87,15 @@ def _rmsd(a, b):
     return math.sqrt(total / len(a))
 
 
-def _select(rows, limit):
+def _select(rows, limit, *, cutoff=CUTOFF):
+    _require(math.isfinite(cutoff) and cutoff > 0 and limit > 0, 'invalid selection bounds')
     # In particular, -0.0 and +0.0 compare equal before the native tie key.
     ordered = sorted(rows, key=lambda cid: (rows[cid]["search_objective"],
                                             rows[cid]["chain"], rows[cid]["proposal_index"], cid))
     kept, suppressed = [], {}
     for pos, cid in enumerate(ordered):
         for other in kept:
-            if _rmsd(rows[cid]["heavy_coords"], rows[other]["heavy_coords"]) < CUTOFF:
+            if _rmsd(rows[cid]["heavy_coords"], rows[other]["heavy_coords"]) < cutoff:
                 suppressed[cid] = other
                 break
         else:

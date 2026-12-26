@@ -16,8 +16,8 @@ Updated: 2026-12-24
 | Role | Default | Opt-in Experimental Path |
 | --- | --- | --- |
 | Search objective | Vina/Vinardo grid | Same (or empirical in Phase 3) |
-| Local minimization objective | Vina/Vinardo grid `opt00` | `PreparedEmpiricalEvaluator` analytic gradient ready (C1/C2 verified) |
-| MC acceptance objective | Metropolis (`T = 1.2 kcal/mol`) | Phase 3 ablation |
+| Local minimization objective | Vina/Vinardo grid `opt00` | `PreparedEmpiricalPoseEvaluator` combines direct base gradients and supported empirical terms. Nonzero buried polar is rank-only. |
+| MC acceptance objective | Metropolis (`T = 1.2 kcal/mol`) | P5 `AcceptanceMode`, independent from `RetentionMode`. Search energies remain the evaluated local objective. |
 | Candidate promotion | Hard Vina reference | Phase 3 ablation |
 | Final pose ranking | Published cooperative / Vina | `empirical-rank-v1` (unfitted), `empirical-rank-v2-fitted` (P4 CV) |
 | Affinity ranking | Separate role | Deferred (requires separate affinity dataset) |
@@ -87,7 +87,7 @@ Pinned baseline receipt saved at `data/local/adv_scoring_baseline/baseline_recei
 
 ## 4. P0-03 — Upstream AutoDock Vina 1.2.7 Fixed-Pose Parity
 
-Evaluated identical prepared PDBQT/fdmol coordinates with `benchmarks/empirical_scoring/vina_parity_check.py` (no optimization, `unbound_energy=0.0` passed to `vina 1.2.7`).
+The historical table below compares direct intermolecular components only. The current `benchmarks/empirical_scoring/vina_parity_check.py --check-fixtures` checks the eight-element Vina 1.2.7 result (ligand intra at zero-based index 5, not 4). Score-only uses current intra for the unbound state; explicit zero-unbound is a separate diagnostic. Matched grid (`no_refine=True`) and local `optimize()` have separate tests and tolerances. See the [qualification ledger](validation-waves.md) for measured differences, including cases where convergence and trajectory equivalence are not established.
 
 | Complex | Profile | FD Direct Inter | Vina 1.2.7 Inter | Δ Inter (kcal/mol) | FD Direct Intra |
 | --- | --- | ---: | ---: | ---: | ---: |
