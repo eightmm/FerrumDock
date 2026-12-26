@@ -124,26 +124,9 @@ fn first_record<'a>(text: &'a str, delim: &str) -> &'a str {
     &text[..text.find(delim).expect(delim) + delim.len()]
 }
 
-fn sdf_records(text: &str) -> Vec<&str> {
-    assert!(text.ends_with("$$$$\n"), "missing SDF terminator");
-    text.strip_suffix("$$$$\n")
-        .unwrap()
-        .split("$$$$\n")
-        .collect()
-}
-
-fn sdf_field<'a>(record: &'a str, name: &str) -> Option<&'a str> {
-    let tag = format!("<{name}>");
-    let mut lines = record.lines();
-    while let Some(line) = lines.next() {
-        if line.strip_prefix('>').is_some_and(|s| s.trim() == tag) {
-            let value = lines.next()?;
-            assert_eq!(lines.next(), Some(""), "missing blank line after {name}");
-            return Some(value);
-        }
-    }
-    None
-}
+#[path = "support/sdf.rs"]
+mod sdf;
+use sdf::{sdf_field, sdf_records};
 
 #[test]
 fn result_db_matches_legacy_top1_and_effort() {
@@ -820,10 +803,24 @@ fn dof_pose_store_matches_text_store_compresses_and_supports_lazy_export_filters
             let sd: f64 = sdf_field(rd, "reported_score").unwrap().parse().unwrap();
             assert!((st - sd).abs() < 1e-5, "{tid}: score {st} vs {sd}");
             assert_eq!(sdf_field(rd, "task_id"), Some(tid));
-            assert!(sdf_field(rd, "vina_inter").is_some());
-            assert!(sdf_field(rd, "vina_intra").is_some());
-            assert!(sdf_field(rd, "empirical_score").is_some());
-            assert!(sdf_field(rd, "rmsd_from_best").is_some());
+            for (stored, text) in [
+                ("rank", "FERRUMDOCK_RANK"),
+                ("reported_score", "FERRUMDOCK_REPORTED_SCORE"),
+                ("vina_inter", "FERRUMDOCK_INTERMOLECULAR"),
+                ("vina_intra", "FERRUMDOCK_INTRAMOLECULAR"),
+                ("rmsd_from_best", "FERRUMDOCK_RMSD_FROM_BEST"),
+            ] {
+                assert_eq!(
+                    sdf_field(rd, stored).unwrap(),
+                    sdf_field(rt, text).unwrap(),
+                    "{tid}: {stored}"
+                );
+            }
+            assert!(sdf_field(rd, "empirical_score")
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+                .is_finite());
             let max_err = max_coord_diff(&parse_sdf_coords(rt), &parse_sdf_coords(rd));
             assert!(
                 max_err < 5e-4,

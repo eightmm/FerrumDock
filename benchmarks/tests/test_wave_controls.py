@@ -5,6 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'empirical_scoring'))
+from compare_overlap import compare
 from cpu_cache_pairs import paired
 from recovery_wave import by_task, validate_execution
 from speed55 import signature
@@ -14,6 +15,19 @@ from verify_scale import check_inputs
 
 
 class WaveControls(unittest.TestCase):
+    def test_compare_overlap_requires_matched_work_before_timing(self):
+        ident = dict(binary='same', roster='fixed')
+        rows = {'a': ['hash', {'total_evaluations': 50}]}
+        before = (ident, rows, dict(wall_ms=100, throughput=10))
+        after = dict(wall_ms=50, throughput=20)
+        self.assertEqual(compare(before, (ident, rows, after))['throughput_delta_pct'], 100)
+        for other in [(dict(ident, binary='other'), rows, after),
+                      (ident, {'a': ['hash', {'total_evaluations': 49}]}, after),
+                      (ident, {'a': ['other', {'total_evaluations': 50}]}, after),
+                      (ident, rows, dict(after, wall_ms=49))]:
+            with self.assertRaises(ValueError):
+                compare(before, other)
+
     def test_duplicate_after_full_prefix_is_not_hidden(self):
         line = 'a\t0\t3\t10\tx\ty\tz\t{}\n'
         self.assertEqual(set(signature([line], {'a'})), {'a'})

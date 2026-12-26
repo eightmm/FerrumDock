@@ -14,6 +14,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "support/sdf.rs"]
+mod sdf;
+
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ferrumdock"))
 }
@@ -1563,8 +1566,18 @@ fn empirical_rerank_reports_rmsd_against_final_rank1_and_keeps_rows_aligned() {
         ("1stp", "2", "4"),
     ] {
         let f = fixture(cpx);
-        let cases: [(&str, &[&str]); 6] = [
+        let cases: [(&str, &[&str]); 8] = [
             ("default", &[]),
+            ("symmetry", &["--pose-ranking", "empirical-core-v1"]),
+            (
+                "polish",
+                &[
+                    "--pose-ranking",
+                    "empirical-core-v1",
+                    "--pb-clash-polish",
+                    "--dump-empirical-pool",
+                ],
+            ),
             ("core", &["--pose-ranking", "empirical-core-v1"]),
             (
                 "core-minimize",
@@ -1631,7 +1644,11 @@ fn empirical_rerank_reports_rmsd_against_final_rank1_and_keeps_rows_aligned() {
                     "--cpu-threads",
                     "1",
                     "--rmsd-metric",
-                    "direct",
+                    if tag == "symmetry" {
+                        "symmetry"
+                    } else {
+                        "direct"
+                    },
                     "--out-dir",
                     out.to_str().unwrap(),
                 ])
@@ -1664,12 +1681,75 @@ fn empirical_rerank_reports_rmsd_against_final_rank1_and_keeps_rows_aligned() {
             }
             let models = parse_pdbqt_heavy_models(&out.join("poses.pdbqt"));
             assert_eq!(models.len(), rows.len(), "{cpx} {tag}");
+            let sdf = fs::read_to_string(out.join("poses.sdf")).unwrap();
+            let records = sdf::sdf_records(&sdf);
+            let pdbqt = fs::read_to_string(out.join("poses.pdbqt")).unwrap();
+            let remarks: Vec<_> = pdbqt
+                .lines()
+                .filter_map(|s| s.strip_prefix("REMARK FERRUMDOCK RANK="))
+                .collect();
+            let energies: Vec<_> = pdbqt
+                .lines()
+                .filter_map(|s| s.strip_prefix("REMARK FERRUMDOCK SCORE_KCAL_MOL="))
+                .collect();
+            assert_eq!(records.len(), rows.len());
+            assert_eq!(remarks.len(), rows.len());
+            assert_eq!(energies.len(), rows.len());
             let mut ids = std::collections::BTreeSet::new();
             for (i, row) in rows.iter().enumerate() {
+                for (field, column) in [
+                    ("RANK", "rank"),
+                    ("CANDIDATE_ID", "candidate_id"),
+                    ("CHAIN_ID", "chain_id"),
+                    ("PROPOSAL_INDEX", "proposal_index"),
+                    ("REPORTED_SCORE", "reported_score"),
+                    ("INTRA_REFERENCE", "intramolecular_reference"),
+                    ("INTERMOLECULAR", "intermolecular"),
+                    ("INTRAMOLECULAR", "intramolecular"),
+                    ("BOX_PENALTY", "box_penalty"),
+                    ("SEARCH_OBJECTIVE", "search_objective"),
+                    ("RMSD_FROM_BEST", "rmsd_from_best"),
+                ] {
+                    assert_eq!(
+                        sdf::sdf_field(records[i], &format!("FERRUMDOCK_{field}")),
+                        Some(row[col(column)].as_str()),
+                        "{cpx} {tag} {i} {field}"
+                    );
+                }
+                let get = |key: &str| row[col(key)].as_str();
+                assert_eq!(
+                    remarks[i],
+                    format!(
+                        "{} CANDIDATE_ID={} CHAIN={} PROPOSAL={} FEASIBLE={}",
+                        get("rank"),
+                        get("candidate_id"),
+                        get("chain_id"),
+                        get("proposal_index"),
+                        get("feasible")
+                    )
+                );
+                assert_eq!(
+                    energies[i],
+                    format!(
+                        "{} INTER={} INTRA={} INTRA_REF={} BOX_PENALTY={} SEARCH_OBJ={}",
+                        get("reported_score"),
+                        get("intermolecular"),
+                        get("intramolecular"),
+                        get("intramolecular_reference"),
+                        get("box_penalty"),
+                        get("search_objective")
+                    )
+                );
                 assert_eq!(row[col("rank")], (i + 1).to_string(), "{cpx} {tag}");
                 assert!(ids.insert(row[col("candidate_id")].clone()), "{cpx} {tag}");
                 let reported: f64 = row[col("rmsd_from_best")].parse().unwrap();
                 let expected = direct_heavy_rmsd(&models[0], &models[i]);
+                if tag == "symmetry" {
+                    // Identity is always one of the valid permutations.
+                    assert!(reported >= 0.0 && reported <= expected + 2e-3);
+                    assert!(i != 0 || reported == 0.0);
+                    continue;
+                }
                 assert!(
                     (reported - expected).abs() < 2e-3,
                     "{cpx} {tag} row {i}: rmsd_from_best {reported} but final-rank1 RMSD {expected}"
