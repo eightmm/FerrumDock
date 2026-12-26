@@ -14,6 +14,7 @@ import csv
 import hashlib
 import json
 import math
+import os
 import random
 import statistics
 import subprocess
@@ -23,6 +24,20 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 SEEDS = list(range(42, 52))
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import frozen_cache as FC  # noqa: E402
+
+DOCK_CONFIG = {
+    "backend": "cpu", "search_strategy": "steric-cooperative-v1", "num_modes": 20,
+    "search_evaluation_budget": 32768, "cpu_threads": 1,
+}
+
+
+def _load_pb():
+    """The PoseBusters v2 runner; refuses a copy that cannot enforce reference-graph verification."""
+    return FC.load_pb_runner(REPO)
 
 
 def sha256_file(path: Path) -> str:
@@ -71,12 +86,40 @@ def rmsd_direct(a: list[tuple[float, float, float]], b: list[tuple[float, float,
     return math.sqrt(s / len(a))
 
 
+class DockFailed(RuntimeError):
+    def __init__(self, returncode: int):
+        super().__init__(f"dock exit {returncode}")
+        self.returncode = returncode
+
+
 def dock_one(args: tuple) -> tuple[str, int, int, float]:
-    fd_bin, target_dir, out_dir, tid, seed = args
-    done_marker = out_dir / "scores.tsv"
-    if done_marker.exists() and (out_dir / "poses.pdbqt").exists():
-        return (tid, seed, 0, 0.0)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    """Dock one task into private staging; a run is reused only with a validated cache receipt."""
+    fd_bin, target_dir, out_dir, tid, seed, binary_sha256 = args
+    expected = dict(
+        task_id=f"{tid}-{seed}", seed=seed, binary_sha256=binary_sha256, backend="cpu",
+        configuration=dict(DOCK_CONFIG, optimizer='opt00', exhaustiveness=16, mc_steps_per_chain=2048),
+        scoring='vina', max_poses=20,
+        requested_box=json.loads((target_dir/'box.json').read_bytes()),
+        pdbqt_sha256={role:sha256_file(target_dir/(role+'.pdbqt')) for role in ('ligand','receptor')},
+        input_sha256={"receptor": sha256_file(target_dir / "receptor.fdmol"),
+                      "ligand": sha256_file(target_dir / "ligand.fdmol")},
+    )
+    elapsed = [0.0]
+
+    def produce(staging: Path) -> None:
+        elapsed[0] = _run_dock(fd_bin, target_dir, staging, seed)
+
+    try:
+        FC.stage_dock_run(out_dir, produce, **expected)
+    except DockFailed as exc:  # includes exit 1 / no_valid_pose: never cached
+        return (tid, seed, exc.returncode or 1, elapsed[0])
+    except FC.CacheError as exc:
+        print(f"CACHE-REJECT {tid}-{seed}: {exc}", file=sys.stderr)
+        return (tid, seed, 2, elapsed[0])
+    return (tid, seed, 0, elapsed[0])
+
+
+def _run_dock(fd_bin: Path, target_dir: Path, out_dir: Path, seed: int) -> float:
     cmd = [
         str(fd_bin),
         "dock",
@@ -96,7 +139,9 @@ def dock_one(args: tuple) -> tuple[str, int, int, float]:
     t0 = time.perf_counter()
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180)
     dt = time.perf_counter() - t0
-    return (tid, seed, proc.returncode, dt)
+    if proc.returncode != 0:
+        raise DockFailed(proc.returncode)
+    return dt
 
 
 def eval_arm_set(arms: dict[str, dict[str, float]], weights_p4: dict[str, float]) -> dict[str, dict[str, float]]:
@@ -218,9 +263,16 @@ def main() -> int:
     held_clean_ps = set(leakage["dev_vs_held_out"]["clean_no_pdb_or_smiles_ids"])
     pb2_clean_strict = set(leakage["dev_vs_pb2"]["clean_strict_ids"])
 
-    # Step 1: Run 390 untouched held-out docking attempts
+    # Pin prepared geometry, molecule identity and evaluation references before dispatch.
+    for t in held_targets:
+        for name,item in manifest['targets'][t]['files'].items():
+            if sha256_file(args.targets_dir/t/name)!=item['sha256']:
+                raise ValueError(f'input drift for {t}/{name}')
+    # Step 1: Run 390 previously studied held-out docking attempts
+    fd_bin_sha = sha256_file(args.fd_bin)
+    scorer_bin_sha = sha256_file(args.scorer_bin)
     jobs = [
-        (args.fd_bin, args.targets_dir / t, args.work_dir / "runs" / f"{t}-{s}", t, s)
+        (args.fd_bin, args.targets_dir / t, args.work_dir / "runs" / f"{t}-{s}", t, s, fd_bin_sha)
         for t in held_targets
         for s in SEEDS
     ]
@@ -238,6 +290,8 @@ def main() -> int:
     print(f"[HELDOUT DOCK] jobs={len(jobs)} failures={failures} wall={dock_elapsed:.1f}s med_job={statistics.median(times) if times else 0:.2f}s", flush=True)
     if failures > 0:
         raise RuntimeError(f"{failures} held-out dock jobs failed")
+    if sha256_file(args.fd_bin) != fd_bin_sha:
+        raise RuntimeError("dock binary changed during run")
 
     # Step 2: Score held-out Top-20 pools with BOTH all-atom (explicit H) and heavy-only (virtual H)
     arms = {
@@ -260,7 +314,8 @@ def main() -> int:
     for coord_mode in ("all-atom", "heavy-only"):
         pools = []
         feat_out = args.work_dir / f"heldout_features_{coord_mode}.tsv"
-        with feat_out.open("w", newline="") as ff:
+        feat_stage = feat_out.with_name(f".{feat_out.name}.staging-{os.getpid()}")
+        with feat_stage.open("w", newline="") as ff:
             writer = None
             for t in held_targets:
                 tdir = args.targets_dir / t
@@ -316,31 +371,36 @@ def main() -> int:
                         writer.writerow([t, rk, seed, cid, *(scored[seed, cid][h] for h in header[2:])])
                     pools.append({"target": t, "seed": seed, "rows": p_rows, "hits": p_hits})
 
+        FC.write_feature_table(
+            feat_out, feat_stage,
+            FC.feature_identity(kind="panel_v2_heldout", coord_mode=coord_mode, saturation=True,
+                                scorer_binary_sha256=scorer_bin_sha, seeds=SEEDS, targets=held_targets,
+                                header=FC.HELDOUT_HEADER),
+        )
         held_results[f"heldout_{coord_mode}_all39"] = summarize_table(f"Panel v2 Held-Out ({coord_mode}, ALL 39)", arms, pools)
         held_results[f"heldout_{coord_mode}_clean_no_pdb_smi"] = summarize_table(f"Panel v2 Held-Out ({coord_mode}, no PDB/SMILES)", arms, pools, held_clean_ps)
         held_results[f"heldout_{coord_mode}_clean_strict"] = summarize_table(f"Panel v2 Held-Out ({coord_mode}, CLEAN STRICT)", arms, pools, held_clean_strict)
 
     # Step 3: Zero-shot evaluation of locked P4 weights on PB2 speed36 (all 139 + clean_strict 120)
-    pb_dir = REPO / "benchmarks/posebusters_v2"
-    if str(pb_dir) not in sys.path:
-        sys.path.insert(0, str(pb_dir))
     import numpy as np
-    import run_posebusters_v2 as pb
+    pb = _load_pb()
 
     pb_raw = json.loads(args.pb2_manifest.read_text())["targets"]
     pb_targets = {t["target_id"]: t for t in pb_raw if t["prep_status"] == "prepared"}
     pb_records = [json.loads(l) for l in (args.pb2_full / "fd.jsonl").read_text().splitlines()]
     pb_lookup = {(r["target_id"], r["seed"]): r for r in pb_records}
 
+    pb2_identity = FC.feature_identity(
+        kind="pb2_speed36", coord_mode="all-atom", saturation=True, scorer_binary_sha256=scorer_bin_sha,
+        seeds=range(42, 47), targets=list(pb_targets), header=FC.FEATURE_HEADER)
     feat_map = {}
-    with args.pb2_features.open(newline="") as f:
-        for row in csv.DictReader(f, delimiter="\t"):
-            feat_map[(row["target"], int(row["seed"]), int(row["cid"]))] = {k: float(v) for k, v in row.items() if k not in ("target", "seed", "cid")}
+    for row in FC.load_feature_table(args.pb2_features, pb2_identity):
+        feat_map[(row["target"], int(row["seed"]), int(row["cid"]))] = {k: float(v) for k, v in row.items() if k not in ("target", "seed", "cid")}
 
     pb_pools = []
     for tid, t in sorted(pb_targets.items()):
         d = Path(t["target_dir"])
-        _, heavy, ref, _ = pb._load_target_geometry(d, verify_reference_graph=True)
+        _, heavy, ref, _ = FC.verified_geometry(pb, d)
         perms, method = pb.rep.rdkit_symmetry_permutations(d, heavy, ref)
         ref_xyz = np.array([ref[s] for s in heavy])
         perms_arr = np.asarray(perms)
@@ -371,7 +431,7 @@ def main() -> int:
         "pb2_zero_shot": pb_results,
     }
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    args.out_json.write_text(json.dumps(payload, indent=2) + "\n")
+    FC.atomic_write_text(args.out_json, json.dumps(payload, indent=2) + "\n")
     print(f"\nWrote {args.out_json}")
     return 0
 

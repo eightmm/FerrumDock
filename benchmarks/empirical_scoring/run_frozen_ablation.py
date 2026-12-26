@@ -18,6 +18,7 @@ import csv
 import hashlib
 import json
 import math
+import os
 import runpy
 import statistics
 import subprocess
@@ -27,6 +28,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 REPO = Path(__file__).resolve().parents[2]
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import frozen_cache as FC  # noqa: E402
+
+
+def _load_pb():
+    """The PoseBusters v2 runner; refuses a copy that cannot enforce reference-graph verification."""
+    return FC.load_pb_runner(REPO)
 
 RAW_COLS = (
     "vina_inter",
@@ -234,6 +244,7 @@ def run_sc05(args: argparse.Namespace) -> None:
     binary_sha = digest(args.binary)
     args.feature_out.parent.mkdir(parents=True, exist_ok=True)
     args.summary_out.parent.mkdir(parents=True, exist_ok=True)
+    feature_stage = args.feature_out.with_name(f".{args.feature_out.name}.staging-{os.getpid()}")
 
     # ---- Phase 1: Score & seal ALL rankings BEFORE reading crystal references ----
     seal = hashlib.sha256()
@@ -246,30 +257,9 @@ def run_sc05(args: argparse.Namespace) -> None:
     top20_poses_scored = 0
 
     t0 = time.perf_counter()
-    with args.feature_out.open("w", newline="") as feat_f:
+    with feature_stage.open("w", newline="") as feat_f:
         feat_writer = csv.writer(feat_f, delimiter="\t", lineterminator="\n")
-        feat_writer.writerow(
-            [
-                "target",
-                "seed",
-                "cid",
-                "orig_rank",
-                *RAW_COLS,
-                "hbond_count",
-                "pi_count",
-                "catpi_count",
-                "ionic_count",
-                "hydro_count",
-                "torsion_count",
-                "halogen_count",
-                "valid",
-                "degen_rings",
-                "unsupported_flags",
-                "emp_ns",
-                "lig_heavy",
-                "lig_rot",
-            ]
-        )
+        feat_writer.writerow(list(FC.FEATURE_HEADER))
         for target, files in source.panel().items():
             directory = args.targets / target
             for name in ("ligand.fdmol", "receptor.fdmol", "ligand.pdbqt", "receptor.pdbqt", "box.json"):
@@ -387,6 +377,12 @@ def run_sc05(args: argparse.Namespace) -> None:
     elapsed_s = time.perf_counter() - t0
     seal_sha = seal.hexdigest()
     require(digest(args.binary) == binary_sha, "binary changed during run")
+    FC.write_feature_table(
+        args.feature_out, feature_stage,
+        FC.feature_identity(kind="sc05_dev_top50", coord_mode="heavy-only", saturation=not args.no_saturation,
+                            scorer_binary_sha256=binary_sha, seeds=[int(x) for x in source.SEEDS],
+                            targets=list(source.panel()), header=FC.FEATURE_HEADER),
+    )
     print(f"[SC05 SEALED] poses={total_poses_scored} top20={top20_poses_scored} elapsed={elapsed_s:.2f}s seal={seal_sha}", flush=True)
 
     # ---- Phase 2: Labeling pass (reads crystal reference coordinates ONLY now) ----
@@ -512,7 +508,7 @@ def run_sc05(args: argparse.Namespace) -> None:
         "sealed_orders_sha256": seal_sha,
         "results": results,
     }
-    args.summary_out.write_text(json.dumps(payload, indent=2) + "\n")
+    FC.atomic_write_text(args.summary_out, json.dumps(payload, indent=2) + "\n")
 
     print(
         f"{'Arm':22s} | {'T1':>4s} {'%':>6s} | {'T3':>3s} {'T5':>3s} {'T9':>3s} {'T20':>3s} | "
@@ -532,10 +528,7 @@ def run_sc05(args: argparse.Namespace) -> None:
 
 def run_pb2(args: argparse.Namespace) -> None:
     """Explicit-H frozen-list reranking on PB2 speed36 (139 targets x 5 seeds)."""
-    pb_dir = REPO / "benchmarks/posebusters_v2"
-    if str(pb_dir) not in sys.path:
-        sys.path.insert(0, str(pb_dir))
-    import run_posebusters_v2 as pb
+    pb = _load_pb()
 
     raw = json.loads(args.manifest.read_text())["targets"]
     targets = {t["target_id"]: t for t in raw if t["prep_status"] == "prepared"}
@@ -549,6 +542,7 @@ def run_pb2(args: argparse.Namespace) -> None:
     binary_sha = sha256_file(args.binary)
     args.feature_out.parent.mkdir(parents=True, exist_ok=True)
     args.summary_out.parent.mkdir(parents=True, exist_ok=True)
+    feature_stage = args.feature_out.with_name(f".{args.feature_out.name}.staging-{os.getpid()}")
 
     seal = hashlib.sha256()
     sealed_data = {}
@@ -559,30 +553,9 @@ def run_pb2(args: argparse.Namespace) -> None:
     total_poses_scored = 0
     t0 = time.perf_counter()
 
-    with args.feature_out.open("w", newline="") as feat_f:
+    with feature_stage.open("w", newline="") as feat_f:
         feat_writer = csv.writer(feat_f, delimiter="\t", lineterminator="\n")
-        feat_writer.writerow(
-            [
-                "target",
-                "seed",
-                "cid",
-                "orig_rank",
-                *RAW_COLS,
-                "hbond_count",
-                "pi_count",
-                "catpi_count",
-                "ionic_count",
-                "hydro_count",
-                "torsion_count",
-                "halogen_count",
-                "valid",
-                "degen_rings",
-                "unsupported_flags",
-                "emp_ns",
-                "lig_heavy",
-                "lig_rot",
-            ]
-        )
+        feat_writer.writerow(list(FC.FEATURE_HEADER))
         for tid, t in sorted(targets.items()):
             d = Path(t["target_dir"])
             for k in pb.PREPARED_FILES:
@@ -688,6 +661,14 @@ def run_pb2(args: argparse.Namespace) -> None:
 
     elapsed_s = time.perf_counter() - t0
     seal_sha = seal.hexdigest()
+    if sha256_file(args.binary) != binary_sha:
+        raise ValueError("binary changed during run")
+    FC.write_feature_table(
+        args.feature_out, feature_stage,
+        FC.feature_identity(kind="pb2_speed36", coord_mode="all-atom", saturation=not args.no_saturation,
+                            scorer_binary_sha256=binary_sha, seeds=range(42, 47), targets=list(targets),
+                            header=FC.FEATURE_HEADER),
+    )
     print(f"[PB2 SEALED] poses={total_poses_scored} elapsed={elapsed_s:.2f}s seal={seal_sha}", flush=True)
 
     # ---- Phase 2: Labeling pass using RDKit symmetry RMSD + PB-valid ----
@@ -698,7 +679,7 @@ def run_pb2(args: argparse.Namespace) -> None:
     arm_per_target = {k: {} for k in arms}
     for tid, t in sorted(targets.items()):
         d = Path(t["target_dir"])
-        _, heavy, ref, _ = pb._load_target_geometry(d, verify_reference_graph=True)
+        _, heavy, ref, _ = FC.verified_geometry(pb, d)
         perms, method = pb.rep.rdkit_symmetry_permutations(d, heavy, ref)
         if method != pb.MEASURED_SYMMETRY_METHOD:
             raise ValueError(f"missing symmetry for {tid}")
@@ -778,7 +759,7 @@ def run_pb2(args: argparse.Namespace) -> None:
         "sealed_orders_sha256": seal_sha,
         "results": results,
     }
-    args.summary_out.write_text(json.dumps(payload, indent=2) + "\n")
+    FC.atomic_write_text(args.summary_out, json.dumps(payload, indent=2) + "\n")
 
     print(
         f"{'Arm':22s} | {'Joint T1':>8s} {'%':>6s} | {'Sym T1':>6s} | "
@@ -802,7 +783,7 @@ def main() -> int:
 
     p_sc = sub.add_parser("sc05")
     p_sc.add_argument("--binary", type=Path, required=True)
-    p_sc.add_argument("--runs", type=Path, default=REPO / "data/local/sc05-dev.OERMD7B3/run")
+    p_sc.add_argument("--runs", type=Path, default=REPO / "data/local/sc04-measure.ddZfKlPx/attempts")
     p_sc.add_argument("--targets", type=Path, default=REPO / "data/local/panel_v2/targets")
     p_sc.add_argument("--feature-out", type=Path, required=True)
     p_sc.add_argument("--summary-out", type=Path, required=True)

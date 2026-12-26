@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
 """Leakage and similarity audit across Panel v2 dev, Panel v2 held_out, and PB2.
 
-Audits:
-  1. Exact PDB ID overlap (normalized 4-char PDB code).
-  2. Ligand canonical SMILES & RDKit Murcko scaffold overlap (when SMILES/SDF available).
-  3. Receptor residue-sequence similarity via 5-mer Jaccard + SequenceMatcher
-     over PDBQT chain residue sequences (flagging >= 30% and >= 50% identity).
-
-Outputs JSON report listing clean (non-overlapping) target sets so held-out / PB2
-evaluations can be reported both overall and strictly leakage-free.
+Compare every cross-split target pair using PDB codes, RDKit connectivity
+SMILES and Murcko scaffolds, and global alignments of prepared receptor chains.
+Identity counts matches over all alignment columns, including gaps. Coverage
+counts paired residues over each chain's length. Any chain pair reaching 30%
+identity excludes the target from the strict subset. Missing evidence also
+blocks certification, including missing fields on the training side.
 """
 from __future__ import annotations
 
 import argparse
-import difflib
 import json
 import re
+from functools import lru_cache
 from pathlib import Path
+
+try:
+    from Bio.Align import PairwiseAligner
+except ImportError:
+    PairwiseAligner = None
+
+try:
+    import rdkit
+    from rdkit import Chem
+    from rdkit.Chem.Scaffolds import MurckoScaffold
+except ImportError:
+    rdkit = Chem = MurckoScaffold = None
 
 AA3_TO_1 = {
     "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C",
@@ -28,52 +38,73 @@ AA3_TO_1 = {
 
 
 def pdb_code(tid: str) -> str:
-    return tid.split("_", 1)[0].lower()
+    code = re.split(r"[_-]", tid.strip(), maxsplit=1)[0].lower()
+    return code if re.fullmatch(r"[0-9][a-z0-9]{3}", code) else ""
 
 
-def extract_receptor_seq(pdbqt_path: Path) -> str:
-    seen = set()
-    seq = []
-    if not pdbqt_path.exists():
-        return ""
+def receptor_chains(pdbqt_path: Path, *, protein_only: bool = True) -> dict[str, str]:
+    residues = {}
+    if not pdbqt_path.is_file():
+        return {}
     for line in pdbqt_path.read_text().splitlines():
         if not line.startswith("ATOM  "):
             continue
         chain = line[21:22]
         resnum = line[22:27].strip()
-        key = (chain, resnum)
-        if key in seen:
-            continue
-        seen.add(key)
         resname = line[17:20].strip().upper()
-        seq.append(AA3_TO_1.get(resname, "X"))
-    return "".join(seq)
+        residues.setdefault((chain, resnum, resname), set()).add(line[12:16].strip())
+    chains = {}
+    modified = {"TPO": "T", "SEP": "S", "CSD": "C", "OCS": "C",
+                "KCX": "K", "MLY": "K", "CME": "C"}
+    for (chain, _, resname), atoms in residues.items():
+        residue = AA3_TO_1.get(resname, "X")
+        if protein_only and residue == "X":
+            # Prepared PDBQT uses ATOM for ions and cofactors too.
+            if not {"N", "CA", "C"} <= atoms:
+                continue
+            residue = modified.get(resname, "X")
+        chains.setdefault(chain, []).append(residue)
+    return {chain: "".join(seq) for chain, seq in chains.items()}
+
+
+def extract_receptor_seq(pdbqt_path: Path) -> str:
+    return "".join(receptor_chains(pdbqt_path, protein_only=False).values())
 
 
 def extract_ligand_smiles(pdbqt_path: Path) -> str:
-    if not pdbqt_path.exists():
+    if not pdbqt_path.is_file():
         return ""
     for line in pdbqt_path.read_text().splitlines():
         if line.startswith("REMARK SMILES "):
-            return line[len("REMARK SMILES "):].strip()
+            value = line[len("REMARK SMILES "):].strip()
+            if value and value.split()[0] != "IDX":
+                return value
     return ""
 
 
-def canon_and_scaffold(smiles: str) -> tuple[str, str]:
-    if not smiles:
-        return ("", "")
+def ligand_keys(smiles: str, sdf: Path | None = None) -> tuple[str, str, str]:
+    if not smiles and not (sdf and sdf.is_file()):
+        return "", "", "missing_ligand"
+    if Chem is None:
+        return "", "", "rdkit_unavailable"
     try:
-        from rdkit import Chem
-        from rdkit.Chem.Scaffolds import MurckoScaffold
-
-        mol = Chem.MolFromSmiles(smiles)
-        if mol is None:
-            return ("", "")
+        if smiles:
+            mol = Chem.MolFromSmiles(smiles)
+        else:
+            with Chem.SDMolSupplier(str(sdf)) as supplier:
+                mol, = supplier
+        if mol is None or not mol.GetNumAtoms():
+            return "", "", "invalid_ligand"
         canon = Chem.MolToSmiles(mol, isomericSmiles=False, canonical=True)
-        scaf = MurckoScaffold.MurckoScaffoldSmiles(mol=mol, includeChirality=False)
-        return (canon, scaf)
-    except Exception:
-        return (smiles, "")
+        scaffold = MurckoScaffold.MurckoScaffoldSmiles(mol=mol, includeChirality=False)
+        return canon, scaffold, ""
+    except (ValueError, RuntimeError, OSError):
+        return "", "", "invalid_ligand"
+
+
+def canon_and_scaffold(smiles: str) -> tuple[str, str]:
+    canon, scaffold, _ = ligand_keys(smiles)
+    return canon, scaffold
 
 
 def kmer_set(seq: str, k: int = 5) -> set[str]:
@@ -82,114 +113,148 @@ def kmer_set(seq: str, k: int = 5) -> set[str]:
     return {seq[i : i + k] for i in range(len(seq) - k + 1)}
 
 
+def load_target(entry: dict, directory: Path) -> dict:
+    tid = entry.get("target_id") or entry.get("pdb_id") or entry["id"]
+    chains = receptor_chains(directory / "receptor.pdbqt")
+    smiles = extract_ligand_smiles(directory / "ligand.pdbqt")
+    canon, scaffold, error = ligand_keys(smiles, directory / "ligand.sdf")
+    return {
+        "target_id": tid,
+        "pdb": pdb_code(entry.get("pdb_id") or tid),
+        "chains": chains,
+        "smiles": canon,
+        "scaffold": scaffold,
+        "ligand_error": error,
+    }
+
+
 def load_panel_v2(manifest_path: Path, targets_root: Path) -> tuple[list[dict], list[dict]]:
     data = json.loads(manifest_path.read_text())
-    raw_targets = data.get("targets") or data.get("entries") or data.get("complexes") or {}
-    entries = list(raw_targets.values()) if isinstance(raw_targets, dict) else raw_targets
-    dev, held = [], []
-    for e in entries:
-        tid = e.get("target_id") or e.get("pdb_id") or e.get("id")
-        split = e.get("split")
-        tdir = targets_root / tid
-        if not tdir.exists():
-            continue
-        rec_seq = extract_receptor_seq(tdir / "receptor.pdbqt")
-        smi = extract_ligand_smiles(tdir / "ligand.pdbqt")
-        canon, scaf = canon_and_scaffold(smi)
-        rec = {
-            "target_id": tid,
-            "pdb": pdb_code(tid),
-            "seq": rec_seq,
-            "kmers": kmer_set(rec_seq),
-            "smiles": canon,
-            "scaffold": scaf,
-        }
-        if split == "dev":
-            dev.append(rec)
-        elif split == "held_out":
-            held.append(rec)
-    return dev, held
+    raw = data.get("targets") or data.get("entries") or data.get("complexes") or {}
+    entries = raw.values() if isinstance(raw, dict) else raw
+    splits = {"dev": [], "held_out": []}
+    for entry in entries:
+        split = entry.get("split")
+        if split in splits:
+            tid = entry.get("target_id") or entry.get("pdb_id") or entry["id"]
+            splits[split].append(load_target(entry, targets_root / tid))
+    return splits["dev"], splits["held_out"]
 
 
 def load_pb2(manifest_path: Path) -> list[dict]:
     raw = json.loads(manifest_path.read_text())["targets"]
-    out = []
-    for t in raw:
-        if t["prep_status"] != "prepared":
-            continue
-        tid = t["target_id"]
-        tdir = Path(t["target_dir"])
-        rec_seq = extract_receptor_seq(tdir / "receptor.pdbqt")
-        smi = extract_ligand_smiles(tdir / "ligand.pdbqt")
-        canon, scaf = canon_and_scaffold(smi)
-        out.append(
-            {
-                "target_id": tid,
-                "pdb": pdb_code(tid),
-                "seq": rec_seq,
-                "kmers": kmer_set(rec_seq),
-                "smiles": canon,
-                "scaffold": scaf,
-            }
-        )
-    return out
+    return [
+        load_target(t, Path(t["target_dir"]) if t.get("target_dir") else manifest_path.parent / t["target_id"])
+        for t in raw if t["prep_status"] == "prepared"
+    ]
+
+
+@lru_cache(maxsize=32768)
+def alignment_counts(a: str, b: str) -> tuple[int, int, int]:
+    """Minimize unit edit distance, breaking ties by maximizing exact matches."""
+    if a == b:
+        return len(a), len(a), len(a)
+    # A single edit outweighs any possible difference in matches.
+    scale = min(len(a), len(b)) + 1
+    if PairwiseAligner is not None:
+        aligner = PairwiseAligner(mode="global", match_score=1,
+                                  mismatch_score=-scale, gap_score=-scale)
+        score = int(aligner.score(a, b))
+    else:
+        previous = [-j * scale for j in range(len(b) + 1)]
+        for i, left in enumerate(a, 1):
+            row = [-i * scale]
+            for j, right in enumerate(b, 1):
+                row.append(max(previous[j - 1] + (1 if left == right else -scale),
+                               previous[j] - scale, row[-1] - scale))
+            previous = row
+        score = previous[-1]
+    negative_edits, matches = divmod(score, scale)
+    columns = matches - negative_edits
+    paired = len(a) + len(b) - columns
+    return matches, columns, paired
+
+
+def compare_sequences(train: dict, test: dict) -> dict | None:
+    best = None
+    for train_chain, a in sorted(train["chains"].items()):
+        for test_chain, b in sorted(test["chains"].items()):
+            if not a or not b:
+                continue
+            # Unknown residues cannot establish identity, even against each other.
+            matches, columns, paired = alignment_counts(a, b.replace("X", "?"))
+            identity = matches / columns
+            if best is None or identity > best["identity"]:
+                best = {
+                    "train_chain": train_chain, "test_chain": test_chain,
+                    "identity": identity, "matches": matches, "columns": columns,
+                    "train_coverage": paired / len(a), "test_coverage": paired / len(b),
+                }
+    return best
+
+
+def missing_fields(target: dict) -> list[str]:
+    missing = []
+    if not target["pdb"]:
+        missing.append("pdb")
+    if not target["smiles"]:
+        missing.append(target.get("ligand_error") or "missing_ligand")
+    if not target["chains"]:
+        missing.append("missing_receptor")
+    elif any("X" in seq or not seq for seq in target["chains"].values()):
+        missing.append("unknown_residue")
+    return missing
 
 
 def audit_pair(train: list[dict], test: list[dict], label: str) -> dict:
-    train_pdbs = {r["pdb"] for r in train}
-    train_smis = {r["smiles"] for r in train if r["smiles"]}
-    train_scafs = {r["scaffold"] for r in train if r["scaffold"]}
+    train = sorted(train, key=lambda row: row["target_id"])
+    test = sorted(test, key=lambda row: row["target_id"])
+    missing_train = {r["target_id"]: fields for r in train if (fields := missing_fields(r))}
+    missing_test = {r["target_id"]: fields for r in test if (fields := missing_fields(r))}
+    train_incomplete = {field for fields in missing_train.values() for field in fields}
+    exact_pdb, exact_smi, same_scaf = [], [], []
+    seq_ge30, seq_ge50, pairs = [], [], []
+    clean_pdb_smi, clean_strict = [], []
+    for target in test:
+        tid = target["target_id"]
+        best = None
+        for reference in train:
+            pair = {"target_id": tid, "train_id": reference["target_id"]}
+            for field, hits in (("pdb", exact_pdb), ("smiles", exact_smi), ("scaffold", same_scaf)):
+                required = "smiles" if field == "scaffold" else field
+                if not target[required] or not reference[required]:
+                    hit = None
+                else:
+                    hit = bool(target[field]) and target[field] == reference[field]
+                pair[field + "_match"] = hit
+                if hit and tid not in hits:
+                    hits.append(tid)
+            seq = compare_sequences(reference, target)
+            pair["sequence"] = seq
+            pairs.append(pair)
+            if seq and (best is None or seq["identity"] > best["identity"]):
+                best = {"target_id": tid, "best_train": reference["target_id"],
+                        "seq_ratio": seq["identity"], **seq}
+        if best and best["identity"] >= 0.30:
+            seq_ge30.append(best)
+        if best and best["identity"] >= 0.50:
+            seq_ge50.append(best)
 
-    exact_pdb = []
-    exact_smi = []
-    same_scaf = []
-    seq_ge30 = []
-    seq_ge50 = []
-    clean_strict = []
-    clean_pdb_smi = []
-
-    for r in test:
-        p_hit = r["pdb"] in train_pdbs
-        s_hit = bool(r["smiles"] and r["smiles"] in train_smis)
-        sc_hit = bool(r["scaffold"] and r["scaffold"] in train_scafs)
-        max_id = 0.0
-        best_match = ""
-        # Fast 5-mer Jaccard prefilter before exact SequenceMatcher
-        cands = []
-        if r["kmers"]:
-            for tr in train:
-                if not tr["kmers"]:
-                    continue
-                inter = len(r["kmers"] & tr["kmers"])
-                if inter > 0:
-                    j = inter / len(r["kmers"] | tr["kmers"])
-                    cands.append((j, tr))
-            cands.sort(key=lambda x: -x[0])
-            for j, tr in cands[:5]:
-                if j >= 0.05 or len(cands) <= 2:
-                    ratio = difflib.SequenceMatcher(None, r["seq"], tr["seq"], autojunk=False).ratio()
-                    if ratio > max_id:
-                        max_id = ratio
-                        best_match = tr["target_id"]
-        if p_hit:
-            exact_pdb.append(r["target_id"])
-        if s_hit:
-            exact_smi.append(r["target_id"])
-        if sc_hit:
-            same_scaf.append(r["target_id"])
-        if max_id >= 0.30:
-            seq_ge30.append({"target_id": r["target_id"], "best_train": best_match, "seq_ratio": round(max_id, 3)})
-        if max_id >= 0.50:
-            seq_ge50.append({"target_id": r["target_id"], "best_train": best_match, "seq_ratio": round(max_id, 3)})
-        if not p_hit and not s_hit:
-            clean_pdb_smi.append(r["target_id"])
-        if not p_hit and not s_hit and not sc_hit and max_id < 0.30:
-            clean_strict.append(r["target_id"])
+        incomplete = train_incomplete.union(missing_test.get(tid, []))
+        if not train or incomplete - {"missing_receptor", "unknown_residue"}:
+            continue
+        if tid not in exact_pdb and tid not in exact_smi:
+            clean_pdb_smi.append(tid)
+            if not incomplete and tid not in same_scaf and best["identity"] < 0.30:
+                clean_strict.append(tid)
 
     return {
         "comparison": label,
         "train_count": len(train),
         "test_count": len(test),
+        "missing_train": missing_train,
+        "missing_test": missing_test,
+        "pairs": pairs,
         "exact_pdb_overlap": exact_pdb,
         "exact_smiles_overlap": exact_smi,
         "same_murcko_scaffold": same_scaf,
@@ -213,7 +278,11 @@ def main() -> int:
     dev, held = load_panel_v2(args.panel_v2_manifest, args.panel_v2_targets)
     pb2 = load_pb2(args.pb2_manifest)
     report = {
-        "schema": "fd-leakage-audit-v1",
+        "schema": "fd-leakage-audit-v2",
+        "sequence_method": "global unit edit distance, maximum matches on ties, best chain pair",
+        "identity_denominator": "all alignment columns including gaps",
+        "coverage_denominator": "paired residues divided by each prepared chain length",
+        "rdkit_version": rdkit.__version__ if rdkit is not None else None,
         "panel_v2_dev_count": len(dev),
         "panel_v2_held_out_count": len(held),
         "pb2_count": len(pb2),
