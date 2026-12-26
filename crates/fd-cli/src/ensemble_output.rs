@@ -119,6 +119,14 @@ fn exec_err(error: impl std::fmt::Display) -> (u8, String) {
     (1, error.to_string())
 }
 
+fn reject_if(invalid: bool, message: &str) -> OutputResult<()> {
+    if invalid {
+        Err(exec_err(message))
+    } else {
+        Ok(())
+    }
+}
+
 fn output_error(path: &Path, error: io::Error) -> (u8, String) {
     let code = if error.kind() == io::ErrorKind::AlreadyExists {
         2
@@ -181,6 +189,7 @@ pub(crate) fn write_artifact(
     let dest = root.join(name);
     let (staged, mut file) = StagedFile::create(root, ".artifact.tmp")?;
     let mut buffer = [0; 8192];
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
     let mut verify = || -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
@@ -188,17 +197,11 @@ pub(crate) fn write_artifact(
         for chunk in bytes.chunks(buffer.len()) {
             file.read_exact(&mut buffer[..chunk.len()])?;
             if buffer[..chunk.len()] != *chunk {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "artifact bytes differ",
-                ));
+                return Err(invalid("artifact bytes differ"));
             }
         }
         if file.read(&mut buffer[..1])? != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "artifact length differs",
-            ));
+            return Err(invalid("artifact length differs"));
         }
         Ok(())
     };
@@ -438,41 +441,36 @@ fn validate_ledger(
     }
     if let Some(q) = run.adaptive {
         let kept = run.pairs.iter().filter(|pair| pair.kept());
-        if kept.clone().count() > q.pairs
-            || run.pairs.len() != receptors.members.len() * ligands.members.len()
-        {
-            return Err(exec_err(
-                "barrier pair decisions do not match the reservation",
-            ));
-        }
+        reject_if(
+            kept.clone().count() > q.pairs
+                || run.pairs.len() != receptors.members.len() * ligands.members.len(),
+            "barrier pair decisions do not match the reservation",
+        )?;
         for pair in kept {
             expected.extend((0..q.starts).map(|i| (pair.receptor, pair.ligand, Stage::Focused, i)));
         }
     }
-    if starts.is_empty() || starts.len() != expected.len() {
-        return Err(exec_err(
-            "ensemble start ledger does not cover the planned pairs and starts",
-        ));
-    }
+    reject_if(
+        starts.is_empty() || starts.len() != expected.len(),
+        "ensemble start ledger does not cover the planned pairs and starts",
+    )?;
     for start in starts {
-        if !expected.remove(&(
-            start.receptor_index,
-            start.ligand_index,
-            start.stage,
-            start.id.start_index,
-        )) || receptors
-            .members
-            .get(start.receptor_index)
-            .is_none_or(|m| m.member_id != start.id.pair_id.receptor_member_id)
-            || ligands
+        reject_if(
+            !expected.remove(&(
+                start.receptor_index,
+                start.ligand_index,
+                start.stage,
+                start.id.start_index,
+            )) || receptors
                 .members
-                .get(start.ligand_index)
-                .is_none_or(|m| m.member_id != start.id.pair_id.ligand_member_id)
-        {
-            return Err(exec_err(
-                "duplicate start ID or mismatched start member indices",
-            ));
-        }
+                .get(start.receptor_index)
+                .is_none_or(|m| m.member_id != start.id.pair_id.receptor_member_id)
+                || ligands
+                    .members
+                    .get(start.ligand_index)
+                    .is_none_or(|m| m.member_id != start.id.pair_id.ligand_member_id),
+            "duplicate start ID or mismatched start member indices",
+        )?;
     }
     let mut counts = vec![0; starts.len()];
     let mut candidate_ids = BTreeSet::new();
@@ -480,26 +478,22 @@ fn validate_ledger(
         let start = starts
             .get(candidate.start_ordinal)
             .ok_or_else(|| exec_err("candidate start ordinal is out of range"))?;
-        if start.receptor_index != candidate.receptor_index
-            || start.ligand_index != candidate.ligand_index
-            || !candidate_ids.insert((candidate.start_ordinal, candidate.source_key()))
-        {
-            return Err(exec_err(
-                "duplicate candidate ID or mismatched candidate member indices",
-            ));
-        }
+        reject_if(
+            start.receptor_index != candidate.receptor_index
+                || start.ligand_index != candidate.ligand_index
+                || !candidate_ids.insert((candidate.start_ordinal, candidate.source_key())),
+            "duplicate candidate ID or mismatched candidate member indices",
+        )?;
         counts[candidate.start_ordinal] += 1;
     }
-    if run.adaptive.is_some()
-        && starts.iter().zip(&counts).any(|(start, &count)| {
-            count != usize::from(start.error.is_none())
-                || (count == 1 && (start.direct_evaluations != 1 || start.unsupported))
-        })
-    {
-        return Err(exec_err(
-            "adaptive terminal outcome does not match candidate evidence",
-        ));
-    }
+    reject_if(
+        run.adaptive.is_some()
+            && starts.iter().zip(&counts).any(|(start, &count)| {
+                count != usize::from(start.error.is_none())
+                    || (count == 1 && (start.direct_evaluations != 1 || start.unsupported))
+            }),
+        "adaptive terminal outcome does not match candidate evidence",
+    )?;
     Ok(counts)
 }
 
@@ -1146,22 +1140,19 @@ pub(crate) fn publish(
     metric: &RmsdMetric,
 ) -> OutputResult<usize> {
     let root = &ledger.root;
-    if !metric.is_exact() {
-        return Err(exec_err(
-            "ensemble clustering requires an exact RMSD metric",
-        ));
-    }
-    if receptors.frame != ligands.frame || receptors.search_box != ligands.search_box {
-        return Err(exec_err("ensemble frame or search box mismatch"));
-    }
-    if !run.spacing.is_finite() || run.spacing <= 0.0 {
-        return Err(exec_err(
-            "ensemble grid spacing must be finite and positive",
-        ));
-    }
-    if run.num_modes == 0 {
-        return Err(exec_err("ensemble pose limit must be positive"));
-    }
+    reject_if(
+        !metric.is_exact(),
+        "ensemble clustering requires an exact RMSD metric",
+    )?;
+    reject_if(
+        receptors.frame != ligands.frame || receptors.search_box != ligands.search_box,
+        "ensemble frame or search box mismatch",
+    )?;
+    reject_if(
+        !run.spacing.is_finite() || run.spacing <= 0.0,
+        "ensemble grid spacing must be finite and positive",
+    )?;
+    reject_if(run.num_modes == 0, "ensemble pose limit must be positive")?;
     let search_box = receptors.search_box;
     search_box.validate().map_err(exec_err)?;
     let mut bounds = SearchBoxBounds::new(search_box.center, search_box.size).map_err(exec_err)?;
@@ -1169,11 +1160,10 @@ pub(crate) fn publish(
     let counts = validate_ledger(receptors, ligands, run, starts, &candidates)?;
     let heavy_maps = heavy_maps(ligands)?;
     if let RmsdMetric::SymmetryAware(group) = metric {
-        if group.atom_count != heavy_maps[0].len() || group.permutations.is_empty() {
-            return Err(exec_err(
-                "ensemble symmetry metric does not match the ligand reference heavy order",
-            ));
-        }
+        reject_if(
+            group.atom_count != heavy_maps[0].len() || group.permutations.is_empty(),
+            "ensemble symmetry metric does not match the ligand reference heavy order",
+        )?;
     }
     let geometry_config = GeometryCheckConfig::default();
     let io = |error| output_error(root, error);
@@ -1294,27 +1284,21 @@ pub(crate) fn publish(
     } else {
         "complete"
     };
-    let actual = |known: u128, unknown: usize| {
+    // Each start supplies its known work and whether its total is unknown.
+    let actual = |work: fn(&StartRecord) -> (usize, bool)| {
+        let (known, unknown) = starts
+            .iter()
+            .map(work)
+            .fold((0u128, 0usize), |(sum, count), (n, missing)| {
+                (sum + n as u128, count + usize::from(missing))
+            });
         format!(r#"{{"known_subtotal":{known},"unknown_starts":{unknown}}}"#)
     };
-    let evaluations = actual(
-        starts
-            .iter()
-            .map(|s| s.search_evaluations.observed() as u128)
-            .sum(),
-        starts
-            .iter()
-            .filter(|s| s.search_evaluations.total().is_none())
-            .count(),
-    );
-    let proposals = actual(
-        starts
-            .iter()
-            .filter_map(|s| s.proposals)
-            .map(|n| n as u128)
-            .sum(),
-        starts.iter().filter(|s| s.proposals.is_none()).count(),
-    );
+    let evaluations = actual(|s| {
+        let work = s.search_evaluations;
+        (work.observed(), work.total().is_none())
+    });
+    let proposals = actual(|s| (s.proposals.unwrap_or(0), s.proposals.is_none()));
     let direct_evaluations: u128 = starts.iter().map(|s| s.direct_evaluations as u128).sum();
     writeln!(out, concat!("\n  ],\n",
         r#"  "actual_effort":{{"search_evaluations":{},"proposals":{},"direct_evaluations":{direct_evaluations}}},"#, "\n",

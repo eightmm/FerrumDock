@@ -1,5 +1,7 @@
 # WS29-C [P1] — Native SMILES/2D graph embedding
 
+> Historical only (2026-12-18): raw preparation has moved outside FerrumDock. The current CLI consumes `fdmol-v1` and PDBQT pairs.
+
 Parent design [#60](https://github.com/eightmm/FerrumDock/pull/60), baseline `1b5f07a9`. A owns graph/state/typing; B owns isolated geometry
 FF/optimization and diversity. Existing tools/prepare_input.py and
 tools/generate_ensemble.py pinned RDKit ETKDGv3/MMFF94 are references.
@@ -83,7 +85,7 @@ independent conformer-quality comparison and symmetry-aware ensemble retention
 remain separate WS29-B and C03/C04 gates.
 [Native ligand policies](29a-native-ligand-preparation.md) ·
 [WS29-F I2b adapter](29f-native-preparation-pipeline.md#i2b-embedded-smiles-conformer-adapter) ·
-[Distance-geometry integration tests](../../crates/fd-chem/tests/ws29c_distance_geometry.rs)
+Distance-geometry integration tests (historical `crates/fd-chem/tests/ws29c_distance_geometry.rs`)
 
 ## C01: Evaluate Rust dependency before adoption
 sci-form (https://github.com/jigonzalez930209/sci-form) advertises pure

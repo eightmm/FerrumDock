@@ -10,12 +10,8 @@ use scratch::Scratch;
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
 }
-fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+mod support;
+use support::run;
 fn pocket(
     root: &Path,
     name: &str,

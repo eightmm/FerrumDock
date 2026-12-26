@@ -31,10 +31,16 @@ Run `cargo fetch --locked` after toolchain installation on a clean checkout
 to provision dependencies for the offline checks. Update the committed
 `Cargo.lock` when workspace dependencies change.
 
+Reuse Cargo's default `target/` for routine checks. When a comparison needs
+isolated builds, give each job a temporary `CARGO_TARGET_DIR` and remove that
+job's cache after its last consumer exits. Keep evidence in `results/` rather
+than in the build tree. Older `target/` directories can contain measurements
+as well as binaries; check before cleaning the whole tree.
+
 For changes to the optional Python tools, run the policy checks.
 
 ```bash
-python3 -m py_compile tools/prepare_input.py benchmarks/compare_engines.py
+python3 -m py_compile tools/meeko_offline.py benchmarks/compare_engines.py
 python3 -m unittest discover -s tools/tests -v
 python3 -m unittest discover -s benchmarks/tests -v
 ```

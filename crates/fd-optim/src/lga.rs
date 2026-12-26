@@ -24,10 +24,10 @@
 
 use crate::csa::PopulationWork;
 use crate::mc_search::{
-    derive_stream_rng, CandidatePose, CountedBatchSearchError, CountedLocalOptResult,
-    CountedMcSearchResult, LocalOptWork, LocalTermination, McSearchResult, Pcg64, PopulationMode,
-    PoseEnergy, PoseSearchEvaluator, RngPhase, SearchAccounting, SearchBoxBounds, SearchConfig,
-    SearchError, SearchStopReason,
+    derive_stream_rng, extract_heavy_coords, sample_initial_pose_with_torsions, CandidatePose,
+    CountedBatchSearchError, CountedLocalOptResult, CountedMcSearchResult, LocalOptWork,
+    LocalTermination, McSearchResult, Pcg64, PopulationMode, PoseEnergy, PoseSearchEvaluator,
+    RngPhase, SearchAccounting, SearchConfig, SearchError, SearchStopReason,
 };
 use crate::rmsd::{
     cluster_top_k, ordered_for_clustering, ClusteringConfig, DiversePoseCandidate, RmsdMetric,
@@ -167,26 +167,6 @@ fn cluster_archive<E: PoseSearchEvaluator + ?Sized>(
     Ok(kept)
 }
 
-fn sample_initial_pose(
-    rng: &mut Pcg64,
-    b: &SearchBoxBounds,
-    torsions: usize,
-) -> Result<Pose, EvalError> {
-    let (lo, hi) = (b.min_corner(), b.max_corner());
-    let translation = Vec3::new(
-        rng.uniform_range(lo.x, hi.x),
-        rng.uniform_range(lo.y, hi.y),
-        rng.uniform_range(lo.z, hi.z),
-    );
-    let orientation = rng.uniform_rotation()?;
-    let torsions = (0..torsions).map(|_| rng.uniform_range(-PI, PI)).collect();
-    Ok(Pose {
-        translation,
-        orientation,
-        torsions,
-    })
-}
-
 fn gaussian(rng: &mut Pcg64) -> f64 {
     let (u1, u2) = (rng.next_f64_open01(), rng.next_f64_unit());
     (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
@@ -244,13 +224,6 @@ fn mutate(pose: &Pose, rng: &mut Pcg64, cfg: &LgaConfig) -> Result<Pose, EvalErr
         }
     }
     Ok(p)
-}
-
-fn heavy_coords(atom_coords: &[Vec3], heavy: &[usize]) -> Option<Vec<Vec3>> {
-    heavy
-        .iter()
-        .map(|&i| atom_coords.get(i).copied().filter(|c| c.is_finite()))
-        .collect()
 }
 
 fn tournament<'a>(
@@ -434,7 +407,7 @@ impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
                 out.push(None);
                 continue;
             };
-            let Some(hc) = heavy_coords(&atom_coords, self.heavy) else {
+            let Ok(hc) = extract_heavy_coords(&atom_coords, self.heavy) else {
                 if self.legacy_batch || local[i] {
                     self.acct.proposals_rejected_local_failure += 1;
                 }
@@ -591,7 +564,15 @@ fn run_lga<E: PoseSearchEvaluator + ?Sized>(
             );
             starts.push(match &search.initial_poses {
                 Some(poses) => poses[slot].clone(),
-                None => sample_initial_pose(&mut rng, &search.search_box, torsions)?,
+                None => sample_initial_pose_with_torsions(
+                    &mut rng,
+                    &search.search_box,
+                    torsions,
+                    search
+                        .initial_torsions
+                        .as_ref()
+                        .map(|bank| bank[slot].as_slice()),
+                )?,
             });
             local.push(rng.next_f64_unit() < config.local_search_rate);
         }
@@ -615,6 +596,7 @@ fn run_lga<E: PoseSearchEvaluator + ?Sized>(
     if pop.is_empty() {
         return Ok(McSearchResult {
             candidates: Vec::new(),
+            candidate_supports: Vec::new(),
             best_search_pose: best,
             stop_reason: if run.acct.cancelled {
                 SearchStopReason::Cancelled
@@ -741,8 +723,10 @@ fn run_lga<E: PoseSearchEvaluator + ?Sized>(
     } else {
         SearchStopReason::Completed
     };
+    let candidate_supports = vec![1; candidates.len()];
     Ok(McSearchResult {
         candidates,
+        candidate_supports,
         best_search_pose: best,
         stop_reason,
         accounting: run.acct,

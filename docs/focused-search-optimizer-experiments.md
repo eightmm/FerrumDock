@@ -298,9 +298,9 @@ scale trajectory, basin diversity, invalid fraction and total effort.
 ### Deferred T09 staged budget allocation
 
 T09 is a separate WS19 experiment on reallocating a declared search budget
-across logical MC chains. The prototype uses energy, stagnation, and basin
-novelty under the configured candidate RMSD metric. It remains test-only,
-and the benchmark rejects `--arms mc_adaptive` during argument parsing.
+across logical MC chains. The test-only prototype used energy, stagnation,
+and basin novelty. It was retired on 2026-12-18. The benchmark still rejects
+`--arms mc_adaptive` during argument parsing.
 The default benchmark continues to use the existing static MC arm. The
 reporter can still read historical `mc-adaptive-v1` records. Those records
 describe the pilot's allocation settings and direct-order novelty rule.

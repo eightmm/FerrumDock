@@ -231,6 +231,8 @@ pub enum PolicyPreset {
     LegacyV1,
     /// CUDA resident MC with wide populations and shallow chains.
     ResidentWideV1,
+    /// CUDA resident MC with DOF-adaptive chain depth and local evals (`R5`).
+    ResidentDofV2,
     /// Opt-in single-seed Vina with a fixed cooperative recipe.
     StericCooperativeV1,
 }
@@ -240,6 +242,7 @@ impl PolicyPreset {
         match self {
             Self::LegacyV1 => "legacy@1",
             Self::ResidentWideV1 => "resident-wide@1",
+            Self::ResidentDofV2 => "resident-dof-v2",
             Self::StericCooperativeV1 => fd_optim::STERIC_COOPERATIVE_V1,
         }
     }
@@ -249,9 +252,10 @@ impl PolicyPreset {
         match raw {
             "legacy@1" => Ok(Self::LegacyV1),
             "resident-wide@1" => Ok(Self::ResidentWideV1),
+            "resident-dof-v2" => Ok(Self::ResidentDofV2),
             fd_optim::STERIC_COOPERATIVE_V1 => Ok(Self::StericCooperativeV1),
             other => Err(format!(
-                "unsupported policy preset '{other}'; choose legacy@1, resident-wide@1, {}",
+                "unsupported policy preset '{other}'; choose legacy@1, resident-wide@1, resident-dof-v2, {}",
                 fd_optim::STERIC_COOPERATIVE_V1
             )),
         }
@@ -279,7 +283,7 @@ impl PolicyPreset {
         {
             return Err(format!("{} on CUDA requires 64-bit Linux", self.id()));
         }
-        if self == Self::ResidentWideV1 {
+        if matches!(self, Self::ResidentWideV1 | Self::ResidentDofV2) {
             if backend != Backend::Cuda {
                 return Err(format!("{} requires --backend cuda", self.id()));
             }
@@ -298,7 +302,8 @@ impl PolicyPreset {
 
     /// Apply preset-level defaults with `Preset` origin. `LegacyV1` leaves
     /// budgets to the caller (the dof-scaled resolution lives with the
-    /// operation); `ResidentWideV1` sets the wide population and budgets.
+    /// operation); `ResidentWideV1` sets the wide population and budgets;
+    /// `ResidentDofV2` scales MC steps and local evals smoothly with torsions.
     pub fn apply(
         self,
         builder: ScientificConfigBuilder,
@@ -317,6 +322,20 @@ impl PolicyPreset {
                     FieldOrigin::Preset,
                 )
                 .local_evals(128, FieldOrigin::Preset),
+            Self::ResidentDofV2 => builder
+                .exhaustiveness(256, FieldOrigin::Preset)
+                .mc_steps(
+                    24usize
+                        .saturating_add(num_torsions.saturating_mul(4))
+                        .clamp(30, 160),
+                    FieldOrigin::Preset,
+                )
+                .local_evals(
+                    96usize
+                        .saturating_add(num_torsions.saturating_mul(8))
+                        .clamp(128, 256),
+                    FieldOrigin::Preset,
+                ),
         }
     }
 }
@@ -486,6 +505,91 @@ mod tests {
             .is_ok());
         assert!(base()
             .search_box(Vec3::ZERO, Vec3::new(0.0, 1.0, 1.0), Explicit)
+            .is_err());
+    }
+
+    fn builder() -> ScientificConfigBuilder {
+        ResolvedScientificConfig::builder(bx()).backend(Backend::Cuda)
+    }
+
+    #[test]
+    fn preset_and_explicit_flags_resolve_identically() {
+        let from_flags = builder()
+            .exhaustiveness(256, Explicit)
+            .mc_steps(30, Explicit)
+            .local_evals(128, Explicit)
+            .build()
+            .unwrap();
+        let from_preset = PolicyPreset::ResidentWideV1
+            .apply(builder(), 9, 30)
+            .build()
+            .unwrap();
+        assert_eq!(from_flags.digest(), from_preset.digest());
+        assert_eq!(from_flags.origin("mc_steps"), Some(Explicit));
+        assert_eq!(from_preset.origin("mc_steps"), Some(Preset));
+        let p = from_preset.provenance(Some(PolicyPreset::ResidentWideV1));
+        assert_eq!(p.preset, Some("resident-wide@1"));
+        assert_eq!(p.digest, from_preset.digest());
+        assert_eq!(p.fields.len(), FIELDS.len());
+        assert!(p
+            .to_json()
+            .contains("\"mc_steps\":{\"value\":\"30\",\"origin\":\"preset\"}"));
+    }
+
+    #[test]
+    fn explicit_beats_preset_beats_default_in_any_order() {
+        let explicit_first = builder()
+            .exhaustiveness(64, Explicit)
+            .mc_steps(10, Explicit)
+            .seed(7, Explicit);
+        let cfg = PolicyPreset::ResidentWideV1
+            .apply(explicit_first, 20, 40)
+            .build()
+            .unwrap();
+        assert_eq!((cfg.exhaustiveness, cfg.mc_steps, cfg.seed), (64, 10, 7));
+        assert_eq!(cfg.origin("exhaustiveness"), Some(Explicit));
+        assert_eq!(cfg.origin("mc_steps"), Some(Explicit));
+        assert_eq!(cfg.origin("seed"), Some(Explicit));
+        // Preset fills the unset field; torsions > 12 deepen chains.
+        assert_eq!(cfg.local_evals, 128);
+        assert_eq!(cfg.origin("local_evals"), Some(Preset));
+        let deep = PolicyPreset::ResidentWideV1
+            .apply(builder(), 13, 40)
+            .build()
+            .unwrap();
+        assert_eq!(deep.mc_steps, 60);
+        assert_eq!(deep.origin("seed"), Some(Default));
+    }
+
+    #[test]
+    fn preset_parse_and_compatibility_fail_closed() {
+        let vina = ScoringProfileId::Vina;
+        assert_eq!(PolicyPreset::parse("legacy@1").unwrap().id(), "legacy@1");
+        assert!(PolicyPreset::parse("legacy@2").is_err());
+        let wide = PolicyPreset::ResidentWideV1;
+        assert!(wide.check_compatible(Backend::Cuda, "mc", vina).is_ok());
+        assert!(wide.check_compatible(Backend::Cpu, "mc", vina).is_err());
+        assert!(wide.check_compatible(Backend::Cuda, "lga", vina).is_err());
+        let coop = PolicyPreset::parse(fd_optim::STERIC_COOPERATIVE_V1).unwrap();
+        let resolved = coop
+            .apply(builder().backend(Backend::Cpu), 7, 20)
+            .build()
+            .unwrap();
+        assert_eq!(resolved.exhaustiveness, 16);
+        assert_eq!(resolved.search_strategy, fd_optim::STERIC_COOPERATIVE_V1);
+        assert_eq!(resolved.origin("exhaustiveness"), Some(Preset));
+        assert!(coop.check_compatible(Backend::Cpu, "mc", vina).is_ok());
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        assert!(coop.check_compatible(Backend::Cuda, "mc", vina).is_ok());
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        assert!(coop.check_compatible(Backend::Cuda, "mc", vina).is_err());
+        assert!(coop.check_compatible(Backend::Cuda, "csa", vina).is_err());
+        assert!(coop
+            .check_compatible(Backend::Cuda, "mc", ScoringProfileId::Vinardo)
+            .is_err());
+        assert!(coop.check_compatible(Backend::Cpu, "csa", vina).is_err());
+        assert!(coop
+            .check_compatible(Backend::Cpu, "mc", ScoringProfileId::Vinardo)
             .is_err());
     }
 }

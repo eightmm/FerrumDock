@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prepare the frozen PoseBusters v2 (308-target) docking benchmark locally.
 
-Reuses FerrumDock's pinned preparation helpers (tools/prepare_input.py) for the
+Reuses FerrumDock's pinned preparation helpers (tools/meeko_offline.py) for the
 canonical Meeko+RDKit arm, using _protein.pdb cleanly as supplied (preserving
 cofactors/ions and rejecting unsupported/incomplete structures explicitly) and
 _ligand_start_conf.sdf as the independent starting conformer. Reference geometry
@@ -31,7 +31,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOLS_DIR = REPO_ROOT / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
-import prepare_input as pi  # noqa: E402
+import meeko_offline as pi  # noqa: E402
+import meeko_receptor  # noqa: E402
 
 SCHEMA = "fd-posebusters-v2-prepared-v1"
 FACE_PADDING_ANGSTROM = 5.0
@@ -1495,81 +1496,64 @@ def _match_start_to_ref_heavy(mol_start, mol_ref) -> tuple[dict[int, int], list[
     )
 
 
+POCKET_ARM = "meeko_pocket_v1"
+STANDARD_AA = frozenset("ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP TYR VAL".split())
+
+
+def _audit_distant_residue(key, lines, expected, box):
+    """Only a strict subset of a standard amino acid, not a failed complete template."""
+    name = lines[0][17:20].strip()
+    atoms = {line[12:16].strip() for line in lines}
+    if (name not in STANDARD_AA or len(atoms) != len(lines) or not atoms < expected
+            or any(not line.startswith('ATOM  ') or line[16] != ' ' or line[17:20].strip() != name
+                   or line[76:78].strip() != line[12:16].strip()[0] for line in lines)):
+        raise ValueError(f"not an incomplete standard residue: {key}:{name}")
+    distances = []
+    for line in lines:
+        xyz = pi.xyz(line)
+        if not all(map(math.isfinite, xyz)):
+            raise ValueError(f"nonfinite coordinates at {key}")
+        distances.append(math.hypot(*(max(0., abs(x - c) - s / 2)
+                                      for x, c, s in zip(xyz, box['center'], box['size'], strict=True))))
+    distance = min(distances)
+    if not distance > 8.0:
+        raise ValueError(f"incomplete pocket residue {key}:{name} at {distance:.3f} A from box")
+    return dict(residue=key, name=name, min_box_distance_A=distance,
+                missing=sorted(expected - atoms), omitted_serials=[int(line[6:11]) for line in lines])
+
+
+def _audit_pocket_receptor(raw_heavy, monomers, templates, box):
+    groups = {}
+    for line in raw_heavy:
+        key = line[21].strip() + ':' + line[22:27].strip()
+        groups.setdefault(key, []).append(line)
+    if not monomers or not monomers.keys() <= groups.keys():
+        raise ValueError('unmatched Meeko residue identifiers')
+    omitted = []
+    for key in sorted(groups.keys() - monomers.keys()):
+        name = groups[key][0][17:20].strip()
+        template = templates.residue_templates.get('HIE' if name == 'HIS' else name)
+        if name not in STANDARD_AA or template is None:
+            raise ValueError(f'unsupported receptor residue {key}:{name}')
+        expected = {label for label, atom in zip(template.atom_names, template.mol.GetAtoms(), strict=True)
+                    if atom.GetAtomicNum() > 1}
+        omitted.append(_audit_distant_residue(key, groups[key], expected, box))
+    return [line for key in monomers for line in groups[key]], omitted
+
+
+_check_receptor_atom_types = meeko_receptor.check_atom_types
+
+
 @_failure_stage(STAGE_MEEKO_RECEPTOR_PREP)
-def _prepare_meeko_receptor(pdb_bytes: bytes) -> tuple[str, dict, dict, dict, dict]:
-    """Strictly convert supplied _protein.pdb via Meeko Polymer, failing closed on missing/untemplated atoms."""
-    pdb_text = pdb_bytes.decode("utf-8", errors="replace")
-    raw_lines = pdb_text.splitlines()
-    raw_heavy = [
-        l for l in raw_lines
-        if l.startswith(("ATOM  ", "HETATM")) and (len(l) < 78 or l[76:78].strip() not in ("H", "D"))
-    ]
-    if not raw_heavy:
-        raise ValueError("empty receptor heavy atoms")
-
-    Chem = pi.Chem
-    templates = pi.ResidueChemTemplates.create_from_defaults()
-    try:
-        polymer = pi.Polymer.from_pdb_string(pdb_text, templates, pi.MoleculePreparation())
-    except Exception as exc:
-        msg = " ".join(str(exc).split())
-        raise ValueError(f"meeko receptor parse failed: {msg or type(exc).__name__}")
-    monomers = polymer.get_valid_monomers()
-    if len(monomers) != len(polymer.monomers):
-        bad = [f"{k}:{m.input_resname}" for k, m in polymer.monomers.items() if k not in monomers][:5]
-        raise ValueError(f"meeko rejected receptor residues: {', '.join(bad)}")
-    try:
-        text, flexible = pi.PDBQTWriterLegacy.write_from_polymer(polymer)
-    except Exception as exc:
-        raise ValueError(f"meeko write_from_polymer failed: {exc}")
-    if flexible:
-        raise ValueError("unexpected flexible residues in rigid receptor")
-
-    out_heavy = [l for l in pi.pdbqt_atoms(text) if l[77:].strip() not in ("H", "HD")]
-    if len(out_heavy) != len(raw_heavy):
-        raise ValueError(
-            f"receptor heavy-atom count changed ({len(raw_heavy)} -> {len(out_heavy)}; unsupported or omitted residue)"
-        )
-
-    offsets, mol = {}, Chem.Mol()
-    for key, monomer in monomers.items():
-        offsets[key] = mol.GetNumAtoms()
-        mol = Chem.CombineMols(mol, monomer.rdkit_mol)
-    editable = Chem.RWMol(mol)
-    links = []
-    for (first, second), pairs in polymer.bonds.items():
-        for raw_a, raw_b in pairs:
-            a = monomers[first].mapidx_from_raw[raw_a]
-            b = monomers[second].mapidx_from_raw[raw_b]
-            editable.AddBond(offsets[first] + a, offsets[second] + b, Chem.BondType.SINGLE)
-            links.append((first, monomers[first].atom_names[a], second, monomers[second].atom_names[b]))
-
-    written = pi.pdbqt_atoms(text)
-    serial_of, count = {}, 0
-    for key, monomer in monomers.items():
-        for index, atom in enumerate(monomer.molsetup.atoms):
-            if atom.is_ignore:
-                continue
-            local = monomer.molsetup_mapidx[index]
-            line = written[count]
-            count += 1
-            pos = monomer.rdkit_mol.GetConformer().GetAtomPosition(local)
-            sym = monomer.rdkit_mol.GetAtomWithIdx(local).GetAtomicNum()
-            if int(line[6:11]) != count or sym != atom.atomic_num or math.dist(pi.xyz(line), tuple(pos)) > 2e-3:
-                raise ValueError(f"receptor atom mapping failed at {key} serial {count}")
-            serial_of[offsets[key] + local] = count
-    if count != len(written):
-        raise ValueError("receptor atom count mismatch")
-    bonds, parents = pi.graph_from(editable, serial_of)
-    metadata = {
-        serial: (editable.GetAtomWithIdx(i).GetFormalCharge(), editable.GetAtomWithIdx(i).GetIsotope())
-        for i, serial in serial_of.items()
-    }
-    return text, bonds, parents, metadata, {
-        "residues": len(monomers),
-        "heavy_atoms": len(out_heavy),
-        "inter_residue_bonds": len(links),
-    }
+def _prepare_meeko_receptor(pdb_bytes: bytes, pocket_box=None) -> tuple[str, dict, dict, dict, dict]:
+    audit = None
+    if pocket_box is not None:
+        def audit(heavy, monomers, templates):
+            return _audit_pocket_receptor(heavy, monomers, templates, pocket_box)
+    result = meeko_receptor.convert(pdb_bytes, audit=audit, rigid_macrocycles=audit is not None)
+    if audit is None:
+        result[-1].pop('omitted_residues')
+    return result
 
 
 @_failure_stage(STAGE_OUTPUT_VERIFICATION)
@@ -1645,6 +1629,7 @@ def _prepare_one_meeko(
     raw_paths: dict[str, Path],
     targets_dir: Path,
     ferrumdock_bin: Path,
+    pocket=False,
 ) -> dict:
     tid = row["target_id"]
     with _failure_stage(STAGE_SOURCE_EXTRACTION):
@@ -1661,7 +1646,9 @@ def _prepare_one_meeko(
         Chem = pi.Chem
         mol_start_h = Chem.AddHs(mol_start, addCoords=True)
         # AddHs preserves existing indices 0..mol_start.GetNumAtoms()-1.
-        lig_text, lig_bonds, lig_parents, lig_serial_of, active_torsions = pi.prepare_ligand(mol_start_h)
+        lig_text, lig_bonds, lig_parents, lig_serial_of, active_torsions = pi.prepare_ligand(
+            mol_start_h, **({'rigid_macrocycles': True} if pocket else {})
+        )
         lig_meta = {
             serial: (mol_start_h.GetAtomWithIdx(i).GetFormalCharge(), mol_start_h.GetAtomWithIdx(i).GetIsotope())
             for i, serial in lig_serial_of.items()
@@ -1676,7 +1663,10 @@ def _prepare_one_meeko(
     with _failure_stage(STAGE_SOURCE_EXTRACTION):
         rec_bytes = rec_path.read_bytes()
     with _failure_stage(STAGE_MEEKO_RECEPTOR_PREP):
-        rec_text, rec_bonds, rec_parents, rec_meta, rec_info = _prepare_meeko_receptor(rec_bytes)
+        shared_box = reference_heavy_box(mol_ref) if pocket else None
+        rec_text, rec_bonds, rec_parents, rec_meta, rec_info = (
+            _prepare_meeko_receptor(rec_bytes, shared_box) if pocket else _prepare_meeko_receptor(rec_bytes)
+        )
 
     with _failure_stage(STAGE_OUTPUT_VERIFICATION):
         stage_dir = targets_dir / tid
@@ -1691,7 +1681,9 @@ def _prepare_one_meeko(
             (stage_dir / "receptor.fdmol").write_text(
                 pi.manifest_text(
                     f"{tid}-receptor", "receptor", rec_bytes_out,
-                    "posebusters-v2 protein PDB as supplied; Meeko rigid templates",
+                    (f"posebusters-v2 meeko_pocket_v1; rigid macrocycles; omitted distant incomplete residues="
+                     f"{len(rec_info['omitted_residues'])}" if pocket else
+                     "posebusters-v2 protein PDB as supplied; Meeko rigid templates"),
                     rec_parents, rec_bonds, rec_meta,
                 ),
                 encoding="ascii",
@@ -1699,14 +1691,15 @@ def _prepare_one_meeko(
             (stage_dir / "ligand.fdmol").write_text(
                 pi.manifest_text(
                     f"{tid}-ligand", "ligand", lig_bytes_out,
-                    "posebusters-v2 ligand_start_conf.sdf; RDKit AddHs; Meeko defaults",
+                    "posebusters-v2 ligand_start_conf.sdf; RDKit AddHs; Meeko "
+                    + ("rigid_macrocycles=True" if pocket else "defaults"),
                     lig_parents, lig_bonds, lig_meta,
                 ),
                 encoding="ascii",
             )
             box = _write_reference_and_box(
                 stage_dir, tid, mol_ref, serial_to_ref,
-                ref_path, rec_path,
+                ref_path, rec_path, shared_box,
             )
             _run_fd_validation(ferrumdock_bin, stage_dir)
             prepared_sha256 = {
@@ -1719,7 +1712,7 @@ def _prepare_one_meeko(
 
     return {
         "prep_status": "prepared",
-        "prep_arm": "meeko_canonical",
+        "prep_arm": POCKET_ARM if pocket else "meeko_canonical",
         "active_torsions": active_torsions,
         "torsion_stratum": torsion_stratum(active_torsions),
         "box": box,
@@ -1871,6 +1864,7 @@ def prepare_cohort(
     model_gol_oh: bool = False,
     retain_peg: bool = False,
     observed_v2000_phosphorus_stereo: bool = False,
+    meeko_pocket: bool = False,
 ) -> dict:
     """Prepare PoseBusters v2 targets cleanly and emit a 308-row manifest retaining failures."""
     policy = resolve_native_policy(
@@ -1878,6 +1872,8 @@ def prepare_cohort(
         allow_fixed_divalent_ions, observed_v2000_carbon_stereo, retain_edo_gol,
         retain_sulfate, retain_dms, model_gol_oh, retain_peg, observed_v2000_phosphorus_stereo,
     )
+    if native_prep and meeko_pocket:
+        raise ValueError('Meeko pocket policy requires external preparation')
     preflight = preflight_native_cli(ferrumdock_bin, policy) if native_prep else None
     pi.load_backend()
     src = json.loads(source_manifest_path.read_text(encoding="utf-8"))
@@ -1885,7 +1881,7 @@ def prepare_cohort(
         raise ValueError(f"unexpected source manifest schema: {src.get('schema')!r}")
 
     raw_dir = data_dir / "raw"
-    targets_dir = data_dir / ("targets_native" if native_prep else "targets")
+    targets_dir = data_dir / ("targets_native" if native_prep else "targets_pocket_v1" if meeko_pocket else "targets")
     raw_dir.mkdir(parents=True, exist_ok=True)
     targets_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1915,7 +1911,7 @@ def prepare_cohort(
                         row, raw_paths, targets_dir, ferrumdock_bin, cache_dir, policy
                     )
                 else:
-                    prep_meta = _prepare_one_meeko(row, raw_paths, targets_dir, ferrumdock_bin)
+                    prep_meta = _prepare_one_meeko(row, raw_paths, targets_dir, ferrumdock_bin, pocket=meeko_pocket)
                 base.update(prep_meta)
             except Exception as exc:
                 stage = getattr(exc, "failure_stage", None)
@@ -1937,7 +1933,7 @@ def prepare_cohort(
     manifest = {
         "schema": SCHEMA,
         "generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "prep_arm": "rust_native" if native_prep else "meeko_canonical",
+        "prep_arm": "rust_native" if native_prep else POCKET_ARM if meeko_pocket else "meeko_canonical",
         "source_manifest_sha256": pi.sha256(source_manifest_path.read_bytes()),
         "ferrumdock_bin_sha256": pi.sha256(ferrumdock_bin.read_bytes()),
         "tools": {p: version(p) for p in ("rdkit", "meeko")},
@@ -1979,7 +1975,10 @@ def main() -> None:
     )
     parser.add_argument("--data-dir", type=Path, default=REPO_ROOT / "data/local/posebusters_v2")
     parser.add_argument("--ferrumdock", type=Path, required=True)
-    parser.add_argument("--native-prep", action="store_true")
+    arms = parser.add_mutually_exclusive_group()
+    arms.add_argument("--native-prep", action="store_true")
+    arms.add_argument("--meeko-pocket-v1", action="store_true",
+                      help="rigid macrocycles; audit omissions of incomplete standard residues >8 A from box")
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--infer-disulfides", action="store_true",
                         help="native-only: pass --disulfides infer")
@@ -2023,7 +2022,8 @@ def main() -> None:
         parser.error(str(exc))
 
     out_path = args.out or (
-        args.data_dir / ("prepared_native_manifest.json" if args.native_prep else "prepared_manifest.json")
+        args.data_dir / ("prepared_native_manifest.json" if args.native_prep else
+                         "prepared_pocket_v1_manifest.json" if args.meeko_pocket_v1 else "prepared_manifest.json")
     )
     manifest = prepare_cohort(
         source_manifest_path=args.source_manifest.resolve(),
@@ -2032,6 +2032,7 @@ def main() -> None:
         ferrumdock_bin=args.ferrumdock.resolve(),
         out_manifest_path=out_path.resolve(),
         native_prep=args.native_prep,
+        meeko_pocket=args.meeko_pocket_v1,
         limit=args.limit,
         cache_dir=args.cache_dir.resolve() if args.cache_dir else None,
         infer_disulfides=args.infer_disulfides,

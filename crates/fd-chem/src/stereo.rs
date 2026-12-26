@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use fd_core::stereo::induced_permutation_sign;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -426,34 +427,6 @@ pub fn preserves_stereo(perm: &[usize], stereo: &StereoMetadata) -> Result<bool,
     }
 
     Ok(true)
-}
-
-/// Returns `+1` for an even bijection from `mapped` onto `target`, `-1` for odd,
-/// or `None` if `mapped` is not a permutation of `target`.
-pub(crate) fn induced_permutation_sign(mapped: &[usize], target: &[usize]) -> Option<i8> {
-    let k = mapped.len();
-    if k != target.len() || k > 4 {
-        return None;
-    }
-    let mut pos = [0usize; 4];
-    let mut used = [false; 4];
-    for (i, &val) in mapped.iter().enumerate() {
-        let j = target.iter().position(|&t| t == val)?;
-        if used[j] {
-            return None;
-        }
-        used[j] = true;
-        pos[i] = j;
-    }
-    let mut inversions = 0usize;
-    for i in 0..k {
-        for j in (i + 1)..k {
-            if pos[i] > pos[j] {
-                inversions += 1;
-            }
-        }
-    }
-    Some(if inversions.is_multiple_of(2) { 1 } else { -1 })
 }
 
 #[cfg(test)]

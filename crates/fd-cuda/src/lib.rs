@@ -13,6 +13,11 @@
 #[allow(unsafe_code)]
 mod driver;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub mod vina127;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[path = "../../../device/fd-cuda-kernels/src/vina127_abi.rs"]
+mod vina127_abi;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub use driver::CudaContext;
 pub use driver::{probe_cuda_devices, CudaDeviceInfo, CudaError, CudaLaunchLimits, CudaMemoryInfo};
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -661,7 +666,7 @@ mod atom_rows;
 pub mod direct;
 mod grid;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-pub use grid::steric::GpuStericGrid;
+pub use grid::{steric::GpuStericGrid, GridSiteBatch};
 #[path = "../../../device/fd-cuda-kernels/src/neighbor_abi.rs"]
 mod neighbor_abi;
 pub use grid::{
@@ -672,28 +677,32 @@ pub use grid::{
 };
 
 mod local_opt;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod shortlist;
 pub use local_opt::{
     minimize_poses_grid_gpu, CudaLocalOptimizerVariant, FdLocalOptAtomF32, FdLocalOptConfigF32,
-    FdLocalOptSummaryF32, FdTorsionJointU32, FdVec4F32, GpuLocalOptWorkspace, LocalOptBatchResult,
-    LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32, LocalOptPoseResult, LocalOptTermination,
-    LocalOptVariantParams, TorsionJointDesc, FD_LBFGS_MAX_HISTORY, FD_NO_XS_TYPE,
+    FdLocalOptSummaryF32, FdTorsionJointU32, FdVec4F32, FirstOrder, GpuLocalOptWorkspace,
+    LocalOptBatchResult, LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32, LocalOptPoseResult,
+    LocalOptTermination, LocalOptVariantParams, Opt01Trial, TorsionJointDesc, FD_LBFGS_MAX_HISTORY,
+    FD_NO_XS_TYPE,
 };
 
 pub mod coop_dispatch;
-pub mod hetero_dispatch;
 pub mod heterogeneous;
 pub mod resident_mc;
 
 mod mc;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub use mc::steric::{
+    exchange::StericExchange,
     observation::{StericInterval, StericObservation},
     restart::{StericCheckpointTraffic, StericHardMinimum, StericRestart},
     GpuStericEpoch,
 };
 pub use mc::{
     derive_chain_rng_seed, ChainInitSpec, FdMcChainStateF32, FdMcConfigF32, GpuMcWorkspace,
-    McChainSnapshot, McChunkBufferTraffic, McChunkOptions, McChunkResult, PendingMcChunk,
+    McChainSnapshot, McChunkBufferTraffic, McChunkOptions, McChunkResult, McLocalSolveCounts,
+    PendingMcChunk,
 };
 
 /// SHA-256 of the bundled Rust PTX module containing the grid kernels.
@@ -817,6 +826,14 @@ fn parse_ptx_launch_interface(ptx: &str) -> Result<(PtxLaunchInterface, Vec<&str
             }
             push(line);
             line = lines.next().ok_or_else(|| unsupported("truncated"))?;
+            if let Some(count) = line.strip_prefix(".minnctapersm ") {
+                // Plain positive decimal: no sign, and no leading (octal) zero.
+                if count.starts_with(['0', '+']) || count.parse::<u32>().is_err() {
+                    return Err(unsupported(line));
+                }
+                push(line);
+                line = lines.next().ok_or_else(|| unsupported("truncated"))?;
+            }
         }
         if line != "{" {
             return Err(unsupported(line));
@@ -876,7 +893,7 @@ mod ptx_launch_interface_tests {
         names.sort_unstable();
         listed.sort_unstable();
         assert_eq!(names, listed);
-        assert_eq!(interface.entry_count, 37);
+        assert_eq!(interface.entry_count, 42);
     }
 
     #[test]
@@ -899,6 +916,43 @@ mod ptx_launch_interface_tests {
             digest(&format!("{base}{other}")),
             digest(&format!("{HEADER}{other}{ENTRY}"))
         );
+    }
+
+    #[test]
+    fn optional_minnctapersm_is_strict_and_fingerprinted() {
+        let base = format!("{HEADER}{ENTRY}");
+        let with = |lines: &str| base.replace("256, 1, 1\n", &format!("256, 1, 1\n{lines}\n"));
+        let canonical = b"fd-ptx-entry-signature-v1\n.visible .entry k(\n\
+            .param .u64 .ptr .align 1 k_param_0,\n.param .u32 k_param_1,\n\
+            .param .align 4 .b8 k_param_2[16]\n)\n.maxntid 256, 1, 1\n.minnctapersm 4\n";
+        assert_eq!(
+            digest(&with(".minnctapersm 4")),
+            fd_core::sha256::sha256_hex(canonical)
+        );
+        assert_ne!(digest(&with(".minnctapersm 4")), digest(&base));
+        assert_ne!(
+            digest(&with(".minnctapersm 4")),
+            digest(&with(".minnctapersm 8"))
+        );
+
+        for lines in [
+            ".minnctapersm",
+            ".minnctapersm 0",
+            ".minnctapersm 04",
+            ".minnctapersm -1",
+            ".minnctapersm +4",
+            ".minnctapersm four",
+            ".minnctapersm 4, 1",
+            ".minnctapersm 4294967296",
+            ".minnctapersm 4\n.minnctapersm 4",
+            ".minnctapersm 4\n.maxntid 256, 1, 1",
+        ] {
+            assert!(parse_ptx_launch_interface(&with(lines)).is_err(), "{lines}");
+        }
+        for to in [".minnctapersm 4\n.maxntid 256, 1, 1", ".minnctapersm 4"] {
+            let broken = base.replace(".maxntid 256, 1, 1", to);
+            assert!(parse_ptx_launch_interface(&broken).is_err(), "{to}");
+        }
     }
 
     #[test]

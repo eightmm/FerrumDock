@@ -7,9 +7,7 @@
 //! value tree ([`V`]) that is built and read recursively against the registry
 //! `Field`, so nesting, nullability and type are checked in one place.
 //!
-//! Row constructors and the writer helpers are used by tests and by the
-//! WS28-D operation adapters that have not landed yet.
-#![allow(dead_code)]
+//! The dock and screen publishers share row constructors and writer helpers.
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::sync::Arc;
@@ -1528,6 +1526,7 @@ mod tests {
         let mut back = Chunk::default();
         for kind in TableKind::ALL {
             let rows = chunk.table_rows(*kind, "000000");
+            assert!(rows.len() <= row_cap(*kind));
             for batch in table_batches(*kind, &rows, fixture::RUN, "000000").unwrap() {
                 check_file_schema(*kind, batch.schema().as_ref(), fixture::RUN, "000000").unwrap();
                 back.push_batch(*kind, &batch, "000000").unwrap();

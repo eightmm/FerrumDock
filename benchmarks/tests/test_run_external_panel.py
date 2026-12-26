@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 BENCH_DIR = Path(__file__).resolve().parents[1]
@@ -70,6 +72,17 @@ class ExternalPanelHarnessTests(unittest.TestCase):
                     manifest.write_text(contents, encoding="utf-8")
                     self.assertEqual(EXT_PANEL.read_search_seconds(manifest), expected)
 
+    def test_effort_is_retained_even_without_timing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "manifest.json"
+            p.write_text(json.dumps({"effort": {"total_evaluations": 31, "mc_proposals_completed": 0,
+                                              "converged_local_solves": 0,
+                                              "failed_local_solves": False, "total_local_solves": -1}}))
+            row = {}
+            self.assertIsNone(EXT_PANEL.read_search_seconds(p, row))
+            self.assertEqual(row, {"total_evaluations": 31, "mc_proposals_completed": 0,
+                                   "converged_local_solves": 0})
+
     def test_build_commands_for_all_arms(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -96,6 +109,14 @@ class ExternalPanelHarnessTests(unittest.TestCase):
             argv_high, _ = EXT_PANEL.build_command("fd_cuda_rmc_high", bins, paths, box, root / "h", 42)
             self.assertIn("128", argv_high)
             self.assertIn("30", argv_high)
+            for width in (128, 384, 512, 1024):
+                depth = 15360 // width
+                arm = f"fd_cuda_rmc_{width}x{depth}"
+                self.assertIn(arm, EXT_PANEL.GPU_ARMS)
+                cmd, _ = EXT_PANEL.build_command(arm, bins, paths, box, root / arm, 42)
+                self.assertEqual(cmd[cmd.index("--exhaustiveness") + 1], str(width))
+                self.assertEqual(cmd[cmd.index("--mc-steps") + 1], str(depth))
+                self.assertEqual(cmd[cmd.index("--local-evals") + 1], "128")
 
             argv_ud, pose_ud = EXT_PANEL.build_command("unidock_gpu_balance", bins, paths, box, root / "ud", 42)
             self.assertTrue((root / "ud").is_dir())
@@ -111,6 +132,88 @@ class ExternalPanelHarnessTests(unittest.TestCase):
             self.assertIn("--cnn_scoring", argv_gnina)
             self.assertIn("none", argv_gnina)
             self.assertEqual(pose_gnina.name, "poses.pdbqt")
+
+    def _batch_cases(self, root: Path, ids: list[str], ligand_texts: list[str], receptors: list[str]):
+        cases = {}
+        for tid, lig, rec in zip(ids, ligand_texts, receptors):
+            d = root / tid
+            d.mkdir()
+            (d / "ligand.pdbqt").write_text(lig)
+            (d / "receptor.pdbqt").write_text(rec)
+            box = {"center": [1.0, 2.0, 3.0], "size": [20.0, 20.0, 20.0]}
+            cases[tid] = ({"ligand": d / "ligand.pdbqt", "receptor": d / "receptor.pdbqt"}, box, None, None, None)
+        return cases
+
+    def test_unidock_batch_plan_groups_by_receptor_and_rejects_unsafe_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cases = self._batch_cases(root, ["a", "b", "c"], ["L1", "L2", "L3"], ["R1", "R1", "R2"])
+            plan = EXT_PANEL.plan_unidock_batches(["a", "b", "c"], cases, 8)
+            self.assertEqual(sorted(map(sorted, plan)), [["a", "b"], ["c"]])
+            self.assertEqual(sorted(map(len, EXT_PANEL.plan_unidock_batches(["a", "b"], cases, 1))), [1, 1])
+            cases["c"][0]["ligand"].write_text("L1")
+            self.assertEqual(EXT_PANEL.plan_unidock_batches(["a", "c"], cases), [["a"], ["c"]])
+            with self.assertRaises(ValueError):
+                EXT_PANEL.plan_unidock_batches(["a.v2"], {"a.v2": cases["a"]})
+            cases["b"][0]["ligand"].write_text("L1")
+            with self.assertRaises(ValueError):
+                EXT_PANEL.plan_unidock_batches(["a", "b"], cases, 8)
+            with self.assertRaises(ValueError):
+                EXT_PANEL.plan_unidock_batches(["../x"], {"../x": cases["a"]}, 8)
+            with self.assertRaises(ValueError):
+                EXT_PANEL.plan_unidock_batches(["a", "A"], {"a": cases["a"], "A": cases["c"]}, 8)
+
+    def test_unidock_batch_command_and_per_task_failure_accounting(self) -> None:
+        bins = {"unidock": "/bin/unidock"}
+        box = {"center": [1, 2, 3], "size": [20, 20, 20]}
+        argv = EXT_PANEL.build_unidock_batch_command(
+            "unidock_gpu_detail_batch", bins, Path("r.pdbqt"), [Path("a.pdbqt"), Path("b.pdbqt")], box, Path("o"), 7,
+        )
+        i = argv.index("--gpu_batch")
+        self.assertEqual(argv[i + 1:i + 3], ["a.pdbqt", "b.pdbqt"])
+        self.assertIn("detail", argv)
+        with self.assertRaises(ValueError):
+            EXT_PANEL.build_unidock_batch_command("unidock_gpu_balance", bins, Path("r"), [Path("a")], box, Path("o"), 1)
+
+        meta = {"ligand": {"torsion_stratum": "s", "active_torsions": 1}, "pocket": {"pocket_type": "p"}, "receptor": {}}
+        targets = {"a": meta, "b": meta}
+        syms = {"a": ([(0,)], "x"), "b": ([(0,)], "x")}
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = self._batch_cases(Path(tmp), ["a", "b"], ["L1", "L2"], ["R", "R"])
+            pose = "unused"
+
+            def fake_run(argv, **kw):
+                out = Path(argv[argv.index("--dir") + 1])
+                staged = [Path(x) for x in argv[argv.index("--gpu_batch") + 1:argv.index("--center_x")]]
+                self.assertEqual([p.name for p in staged], ["a.pdbqt", "b.pdbqt"])
+                (out / "a_out.pdbqt").write_text(pose)  # b output missing; stray file present
+                (out / "zzz_out.pdbqt").write_text(pose)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            args = ("unidock_gpu_balance_batch", ["a", "b"], targets, 1, bins, syms, cases, 10, 0)
+            with patch.object(EXT_PANEL.subprocess, "run", side_effect=subprocess.TimeoutExpired(argv, 20)):
+                failed = EXT_PANEL.run_unidock_batch(*args)
+                self.assertEqual(len(failed), 2)
+                self.assertTrue(all(not r["success"] and r["failure_reason"] == "timeout_20s_batch" for r in failed))
+            with patch.object(EXT_PANEL.subprocess, "run", fake_run), patch.object(
+                EXT_PANEL, "evaluate_pdbqt_poses", return_value={"pose_count": 1, "top1_direct_rmsd": 1.0},
+            ):
+                rows = EXT_PANEL.run_unidock_batch(*args)
+        validate = EXT_PANEL.validate_batch_resume
+        validate([["a", "b"]], rows, [args[0]], [1])
+        for incomplete in (rows[:1], rows[1:], rows + rows):
+            with self.assertRaises(ValueError):
+                validate([["a", "b"]], incomplete, [args[0]], [1])
+        with self.assertRaises(ValueError):
+            validate([["b", "a"]], rows, [args[0]], [1])
+        by = {r["target_id"]: r for r in rows}
+        self.assertTrue(by["a"]["success"])
+        self.assertIn("unexpected_batch_outputs", by["a"]["batch_warning"])
+        self.assertFalse(by["b"]["success"])
+        self.assertTrue(by["b"]["failure_reason"].startswith("missing_pose_output: b_out.pdbqt"))
+        self.assertEqual({r["batch_size"] for r in rows}, {2})
+        self.assertEqual(by["a"]["batch_wall_seconds"], by["b"]["batch_wall_seconds"])
+        self.assertAlmostEqual(by["a"]["wall_seconds"] * 2, by["a"]["batch_wall_seconds"], places=4)
 
     def test_symmetry_rmsd_improves_or_equals_direct_and_handles_renumbered_serials(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

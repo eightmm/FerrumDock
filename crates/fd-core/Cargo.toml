@@ -7,5 +7,8 @@ license.workspace = true
 publish = false
 description = "Numerical contracts for the FerrumDock bootstrap"
 
+[dependencies]
+sha2 = { version = "=0.10.9", default-features = false }
+
 [lints.rust]
 unsafe_code = "forbid"

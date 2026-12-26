@@ -5,9 +5,7 @@
 //! declared record tree; neither establishes chemistry. A [`PreparedMolecule`]
 //! from the PDBQT importer requires an `fdmol-v1` manifest ([`manifest`])
 //! supplying the authoritative covalent graph, hydrogen policy and provenance.
-//! The [native prototype](native_preparation) prepares a restricted explicit
-//! state for analytic XS scoring. Parsing
-//! an AD label alone does not determine its Vina XS type: use
+//! Parsing an AD label alone does not determine its Vina XS type: use
 //! [`assign_xs_types`] with a declared graph. Atom names are not element
 //! identifiers. [`build_molecular_system`] derives scoring sites and
 //! intramolecular pairs for `fd-scoring`. Docking is not here.
@@ -22,19 +20,12 @@
 #![forbid(unsafe_code)]
 
 pub mod ad4;
+pub mod descriptors;
 pub mod document;
 pub mod ensemble;
-pub mod gateway;
 pub mod manifest;
 pub mod molecule;
-pub mod native_embedding;
-pub mod native_ligand;
-pub mod native_preparation;
-pub mod native_receptor;
-pub mod native_rotamers;
-pub mod prep_adapter;
 pub mod result_identity;
-pub mod roundtrip;
 pub mod sidechains;
 
 pub mod stereo;
@@ -81,6 +72,14 @@ pub enum Element {
     Br,
     Si,
     At,
+    Na,
+    K,
+    Co,
+    Ni,
+    Cu,
+    Cd,
+    Se,
+    Mo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +111,22 @@ impl Element {
             Self::Br => "Br",
             Self::Si => "Si",
             Self::At => "At",
+            Self::Na => "Na",
+            Self::K => "K",
+            Self::Co => "Co",
+            Self::Ni => "Ni",
+            Self::Cu => "Cu",
+            Self::Cd => "Cd",
+            Self::Se => "Se",
+            Self::Mo => "Mo",
+        }
+    }
+
+    pub(crate) const fn ion02_charge(self) -> Option<i8> {
+        match self {
+            Self::Na | Self::K => Some(1),
+            Self::Co | Self::Cu | Self::Cd => Some(2),
+            _ => None,
         }
     }
 
@@ -120,7 +135,18 @@ impl Element {
             Self::H => ElementCategory::Hydrogen,
             Self::C => ElementCategory::Carbon,
             Self::F | Self::Cl | Self::Br | Self::I | Self::At => ElementCategory::Halogen,
-            Self::Mg | Self::Mn | Self::Zn | Self::Ca | Self::Fe => ElementCategory::Metal,
+            Self::Mg
+            | Self::Mn
+            | Self::Zn
+            | Self::Ca
+            | Self::Fe
+            | Self::Na
+            | Self::K
+            | Self::Co
+            | Self::Ni
+            | Self::Cu
+            | Self::Cd
+            | Self::Mo => ElementCategory::Metal,
             _ => ElementCategory::OtherHeteroatom,
         }
     }
@@ -158,6 +184,14 @@ pub enum AdAtomType {
     Br,
     Si,
     At,
+    Na,
+    K,
+    Co,
+    Ni,
+    Cu,
+    Cd,
+    Se,
+    Mo,
 }
 
 impl AdAtomType {
@@ -184,6 +218,14 @@ impl AdAtomType {
         Self::Br,
         Self::Si,
         Self::At,
+        Self::Na,
+        Self::K,
+        Self::Co,
+        Self::Ni,
+        Self::Cu,
+        Self::Cd,
+        Self::Se,
+        Self::Mo,
     ];
 
     pub const fn code(self) -> &'static str {
@@ -210,6 +252,14 @@ impl AdAtomType {
             Self::Br => "Br",
             Self::Si => "Si",
             Self::At => "At",
+            Self::Na
+            | Self::K
+            | Self::Co
+            | Self::Ni
+            | Self::Cu
+            | Self::Cd
+            | Self::Se
+            | Self::Mo => self.element().symbol(),
         }
     }
 
@@ -232,6 +282,14 @@ impl AdAtomType {
             Self::Br => Element::Br,
             Self::Si => Element::Si,
             Self::At => Element::At,
+            Self::Na => Element::Na,
+            Self::K => Element::K,
+            Self::Co => Element::Co,
+            Self::Ni => Element::Ni,
+            Self::Cu => Element::Cu,
+            Self::Cd => Element::Cd,
+            Self::Se => Element::Se,
+            Self::Mo => Element::Mo,
         }
     }
 
@@ -306,27 +364,7 @@ impl XsAtomType {
     ];
 
     pub const fn code(self) -> &'static str {
-        match self {
-            Self::CH => "C_H",
-            Self::CP => "C_P",
-            Self::NP => "N_P",
-            Self::ND => "N_D",
-            Self::NA => "N_A",
-            Self::NDA => "N_DA",
-            Self::OP => "O_P",
-            Self::OD => "O_D",
-            Self::OA => "O_A",
-            Self::ODA => "O_DA",
-            Self::SP => "S_P",
-            Self::PP => "P_P",
-            Self::FH => "F_H",
-            Self::ClH => "Cl_H",
-            Self::BrH => "Br_H",
-            Self::IH => "I_H",
-            Self::Si => "Si",
-            Self::At => "At",
-            Self::MetD => "Met_D",
-        }
+        self.scorer_site_type().code()
     }
 
     /// Vina XS van der Waals radius in angstroms, **not** the AD4 radius.
@@ -376,18 +414,15 @@ impl XsAtomType {
     }
 
     pub const fn hydrophobic(self) -> bool {
-        matches!(self, Self::CH | Self::FH | Self::ClH | Self::BrH | Self::IH)
+        self.scorer_site_type().hydrophobic()
     }
 
     pub const fn donor(self) -> bool {
-        matches!(
-            self,
-            Self::ND | Self::NDA | Self::OD | Self::ODA | Self::MetD
-        )
+        self.scorer_site_type().donor()
     }
 
     pub const fn acceptor(self) -> bool {
-        matches!(self, Self::NA | Self::NDA | Self::OA | Self::ODA)
+        self.scorer_site_type().acceptor()
     }
 
     /// Construct a numerical pair site from an explicitly supplied XS type.
@@ -654,7 +689,8 @@ mod tests {
     #[test]
     fn unknown_aliases_and_special_types_never_fall_back() {
         for kind in [
-            "CL", "cl", "Na", "Cu", "Se", "G0", "CG0", "W", "Q", "C extra",
+            "CL", "cl", "na", "CU", "NI", "ni", "SE", "se", "MO", "mo", "Xe", "G0", "CG0", "W",
+            "Q", "C extra",
         ] {
             assert!(
                 matches!(

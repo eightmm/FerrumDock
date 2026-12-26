@@ -168,26 +168,26 @@ pub fn cuda_opt_start(
     })
 }
 
-pub fn cuda_opt_outcome(
-    gpu_out: fd_cuda::LocalOptPoseResult,
+/// Convert a device pivot offset to a world pose and its prepared-order coordinates.
+pub fn cuda_pose_geometry(
+    raw: &LocalOptPoseF32,
     system: &MolecularSystem,
-) -> Result<LocalOptOutcome, SearchError> {
+) -> Result<(Pose, Vec<Vec3>), SearchError> {
     let pivot = system.kinematics.pivot_ref();
     let num_atoms = system.kinematics.reference_coords().len();
     let offset = Vec3::new(
-        f64::from(gpu_out.pose.translation[0]),
-        f64::from(gpu_out.pose.translation[1]),
-        f64::from(gpu_out.pose.translation[2]),
+        f64::from(raw.translation[0]),
+        f64::from(raw.translation[1]),
+        f64::from(raw.translation[2]),
     );
     let orientation = UnitQuaternion::new_normalized(
-        f64::from(gpu_out.pose.orientation[0]),
-        f64::from(gpu_out.pose.orientation[1]),
-        f64::from(gpu_out.pose.orientation[2]),
-        f64::from(gpu_out.pose.orientation[3]),
+        f64::from(raw.orientation[0]),
+        f64::from(raw.orientation[1]),
+        f64::from(raw.orientation[2]),
+        f64::from(raw.orientation[3]),
     )?
     .canonicalize();
-    let torsions = gpu_out
-        .pose
+    let torsions = raw
         .torsions
         .iter()
         .map(|&t| wrap_angle_pi(f64::from(t)))
@@ -208,6 +208,14 @@ pub fn cuda_opt_outcome(
         orientation,
         torsions,
     };
+    Ok((world_pose, atom_coords))
+}
+
+pub fn cuda_opt_outcome(
+    gpu_out: fd_cuda::LocalOptPoseResult,
+    system: &MolecularSystem,
+) -> Result<LocalOptOutcome, SearchError> {
+    let (world_pose, atom_coords) = cuda_pose_geometry(&gpu_out.pose, system)?;
     let termination = match gpu_out.termination {
         LocalOptTermination::GradientConverged => LocalTermination::GradientConverged,
         LocalOptTermination::BestStateNotConverged => LocalTermination::BestStateNotConverged,

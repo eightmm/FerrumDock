@@ -69,10 +69,40 @@ pub trait ResidentExplorer {
         restarts: Option<&[HardRestart]>,
     ) -> Result<(), SearchError>;
 
-    /// Only call that spends evaluations. Return initial solves in retry/slot
+    /// Return local solves, starting with initial solves in retry/slot
     /// order, then attempted mutations in round/slot order, stopping exactly
     /// at each slot's quota. A device error makes this interval indeterminate.
     fn advance(&mut self, steps: usize) -> Result<Vec<ResidentSolve>, SearchError>;
+
+    /// Reject unsupported RE requests before any interval is charged.
+    fn supports_exchange(&self) -> bool {
+        false
+    }
+
+    /// Exchange disjoint neighbours inside each 4-slot ladder after a settled
+    /// interval: `round` even uses edges (0,1),(2,3), odd uses (1,2). `draws`
+    /// are open-unit values indexed by left slot; other entries are unused
+    /// fillers. Walkers swap on the device, while quotas, streams and proposal
+    /// counters stay with their slots. Each endpoint of an eligible pair
+    /// (initialized, quota > 1) is charged one cross evaluation, even when the
+    /// destination is invalid. `invalid_destinations` counts endpoints.
+    fn exchange(
+        &mut self,
+        _round: usize,
+        _draws: [f64; SLOTS],
+    ) -> Result<ResidentExchange, SearchError> {
+        Err(SearchError::InvalidConfig(
+            "resident explorer does not support replica exchange",
+        ))
+    }
+}
+
+/// Receipt for one exchange sweep.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResidentExchange {
+    pub attempted_pairs: usize,
+    pub accepted_pairs: usize,
+    pub invalid_destinations: usize,
 }
 
 /// Opt-in observer for hard candidates produced by resident search.
@@ -95,12 +125,48 @@ pub fn run_steric_cooperative_resident(
         [hard; WIDTH],
         hard,
         search,
-        StericBankCell::StericBank,
+        BankPolicy::Cooperative,
         geometry_valid,
         &|_| {},
         &mut observe.map_or_else(LineageTracker::off, |f| LineageTracker::new(search, f)),
         cancel,
-        true,
+        Some(explorer),
+    )
+}
+
+/// Opt-in resident replica exchange every `interval` proposal rounds. Without a
+/// token, promotions are grouped as in [`run_steric_cooperative_resident`]. The
+/// hard-lineage observer is not supported because walkers change source slots.
+/// The v1 path is unchanged. The host does not mirror device walker states
+/// after an accepted exchange; final candidates come only from hard promotion.
+pub fn run_steric_cooperative_resident_re(
+    explorer: &mut dyn ResidentExplorer,
+    hard: &dyn PoseSearchEvaluator,
+    search: &SearchConfig,
+    geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    observe: Option<HardObserver<'_>>,
+    cancel: Option<&AtomicBool>,
+    interval: std::num::NonZeroUsize,
+) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
+    if observe.is_some() || !explorer.supports_exchange() {
+        return Err(CountedBatchSearchError {
+            error: SearchError::InvalidConfig(
+                "resident RE requires an exchange-capable explorer without a hard observer",
+            ),
+            task_work: vec![LocalOptWork::default()],
+            task_unresolved_evaluations: vec![0],
+            task_indeterminate_evaluations: vec![false],
+        });
+    }
+    run_steric_bank_policy(
+        [hard; WIDTH],
+        hard,
+        search,
+        BankPolicy::Fixed(interval),
+        geometry_valid,
+        &|_| {},
+        &mut LineageTracker::off(),
+        cancel,
         Some(explorer),
     )
 }
@@ -149,6 +215,7 @@ pub(super) fn run_epoch(
     diag: &mut StericBankDiagnostics,
     outstanding: &mut OutstandingSolve,
     next_id: &mut u64,
+    exchange_round: &mut usize,
 ) -> Result<(), SearchError> {
     let prefix = restarts.is_none();
     let cap = search.max_total_evaluations.ok_or(BAD)?;
@@ -178,6 +245,8 @@ pub(super) fn run_epoch(
     } else {
         0
     };
+    let interval = diag.exchange_interval;
+    let mut proposal_step = 0usize;
     loop {
         if cancelled() {
             acct.cancelled = true;
@@ -191,6 +260,11 @@ pub(super) fn run_epoch(
             }
         };
         let steps = slots.iter().map(remaining).max().unwrap_or(0).min(STEPS);
+        let steps = if interval == 0 {
+            steps
+        } else {
+            steps.min(interval - proposal_step % interval)
+        };
         if steps == 0 {
             break;
         }
@@ -229,12 +303,15 @@ pub(super) fn run_epoch(
             return Err(BAD);
         }
         let mut rows = rows.into_iter();
+        let mut ran = 0usize;
         for round in 0..attempts + steps {
             let init = round < attempts;
+            let mut ran_round = false;
             for (slot, sw) in slots.iter_mut().enumerate() {
                 if sw.initialized == init || available(sw) == 0 {
                     continue;
                 }
+                ran_round |= !init;
                 let row = rows.next().ok_or(BAD)?;
                 let spent = row.receipt.work.joint_evaluations;
                 let proposal = if init { 0 } else { sw.proposals_run + 1 };
@@ -305,13 +382,105 @@ pub(super) fn run_epoch(
                     acct.proposals_rejected_mc += 1;
                 }
             }
+            ran += usize::from(ran_round);
         }
         if rows.next().is_some() {
             return Err(BAD);
         }
         *outstanding = OutstandingSolve::default();
         attempts = 0;
+        proposal_step += ran;
+        if interval != 0 && ran != 0 && proposal_step.is_multiple_of(interval) {
+            if cancelled() {
+                acct.cancelled = true;
+                break;
+            }
+            exchange_sweep_resident(
+                explorer,
+                search,
+                prefix,
+                *exchange_round,
+                slots,
+                diag,
+                outstanding,
+            )?;
+            *exchange_round += 1;
+        }
     }
+    Ok(())
+}
+
+/// Reserve both cross evaluations of each eligible edge, then charge them only
+/// after the device receipt agrees with the host eligibility mirror. A failed
+/// or inconsistent call leaves the reservation unresolved and indeterminate.
+fn exchange_sweep_resident(
+    explorer: &mut dyn ResidentExplorer,
+    search: &SearchConfig,
+    prefix: bool,
+    round: usize,
+    slots: &mut [SlotWalker],
+    diag: &mut StericBankDiagnostics,
+    outstanding: &mut OutstandingSolve,
+) -> Result<(), SearchError> {
+    let phase = |s: &SlotWalker| {
+        if prefix {
+            s.remaining_prefix
+        } else {
+            s.remaining_suffix
+        }
+    };
+    let mut draws = [0.5; SLOTS];
+    let mut pairs = [0; SLOTS / 2];
+    let mut attempted = 0;
+    for ladder in 0..SLOTS / WIDTH {
+        for edge in exchange::edges(round) {
+            let left = ladder * WIDTH + edge;
+            draws[left] = derive_domain_rng(
+                search.seed,
+                search.ligand_identity_hash,
+                ladder,
+                u64::from_be_bytes(*b"SCREEx01"),
+                round,
+                edge,
+            )
+            .next_f64_open01();
+            let (a, b) = (&slots[left], &slots[left + 1]);
+            if exchange::eligible(a.initialized, phase(a))
+                && exchange::eligible(b.initialized, phase(b))
+            {
+                pairs[attempted] = left;
+                attempted += 1;
+            }
+        }
+    }
+    if attempted == 0 {
+        return Ok(());
+    }
+    let reserved = attempted * 2;
+    outstanding.unresolved = reserved;
+    outstanding.indeterminate = true;
+    let got = explorer.exchange(round, draws)?;
+    if got.attempted_pairs != attempted
+        || got.accepted_pairs > attempted
+        || got.invalid_destinations > reserved - got.accepted_pairs * 2
+    {
+        return Err(BAD);
+    }
+    charge_work(&mut diag.search_work, LocalOptWork::joint(reserved));
+    diag.cross_joint_evaluations += reserved;
+    diag.cross_invalid_outcomes += got.invalid_destinations;
+    diag.exchange_attempts += attempted;
+    diag.exchange_accepts += got.accepted_pairs;
+    for &left in &pairs[..attempted] {
+        for s in &mut slots[left..=left + 1] {
+            if prefix {
+                s.remaining_prefix -= 1;
+            } else {
+                s.remaining_suffix -= 1;
+            }
+        }
+    }
+    *outstanding = OutstandingSolve::default();
     Ok(())
 }
 

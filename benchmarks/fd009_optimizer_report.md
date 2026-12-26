@@ -161,6 +161,26 @@ History ablation findings:
 - On low-dimensional `3ptb` (7 DOF) and `1stp` (12 DOF), smaller history `m = 3` achieved lower median final energies on Vina (`-2.301` vs `-2.136`, and `+1.935` vs `+6.534`), whereas on 20-DOF `1hsg` (14 torsions) `m = 7` improved both median (`+2.116` vs `+4.068`) and mean (`35.39` vs `44.57`) over `m = 3`, and `m = 5` was best on `10gs` Vina median (`-7.638`).
 - Testing `m > 7` (such as `m = 11`) on CUDA requires increasing `FD_LBFGS_MAX_HISTORY` in `kernels/fd_cuda_abi.h` and `crates/fd-cuda/src/local_opt.rs` and recompiling the PTX.
 
+Harness update, 2026-12-19 (see the measured projection control below): the default sweep is now `--lbfgs-history 1,3,5,7,11`, adding `m = 1` to the earlier 3/5/7 comparison; 7 remains the control and 11 the rejection case. Each completed history row of manifest schema `fd009-optimizer-bench-v3` includes `cpu_fp64_reference`, which runs `fd_optim::minimize_lbfgs` at the same `m` from the same starts. It uses the device lattice, FP32-rounded receptor and ligand inputs, the benchmark pivot and the chart-rotation bound ([`lbfgs_cpu_reference.rs`](../crates/fd-cuda/test-support/lbfgs_cpu_reference.rs)). The row reports how many poses agree within each tolerance: the start energy within 1e-2, an 8-iteration short run within 1e-3 and the full 128-evaluation run within 0.25 kcal/mol (the CR-05 per-pose bound). The agreement counts are diagnostic. They are not assertions, and they are not grounds to promote an optimizer. Neither `opt00` as default nor `LocalOptVariantParams::default()` (history 7) changes. The tables above predate this update and contain no `m = 1` or CPU reference data.
+
+**Projection control, 2026-12-19.** `--skip-dock --grid-repeats 1 --lbfgs-history 1,3,5`,
+with and without `--box-clamped`, [wide study hardware and PTX](results/vina127_reference/WIDE.md).
+CPU projects interpolation to the physical search box. With legacy CUDA
+lattice projection a point past the high box edge can still sample a partial
+cell. Use the clamped control for matched projection, not the default legacy
+arm. Device samples are FP32; CPU reference is not a bitwise oracle.
+
+| GPU projection | initial within 0.01 | 8 iterations within 0.001 (m=1/3/5) | 128 calls within 0.25 (m=1/3/5) |
+|---|---:|---:|---:|
+| lattice | 314 | 155 / 141 / 155 | 154 / 160 / 166 |
+| physical box | 350 | 167 / 157 / 173 | 155 / 171 / 174 |
+
+Each denominator is 384 starts (six profile/fixture cases × 64), not independent
+targets. Maximum initial discrepancy dropped from 20.804 to 0.0985 kcal/mol;
+34 starts still exceeded 0.01, all on 1HSG or 10GS. Do not relax tolerances
+or infer optimizer parity. Resolve the residual gradient/energy and line-search
+differences before promoting any history. This is not RILC-BFGS.
+
 ## Part C: end-to-end `ferrumdock dock --backend cuda`
 
 All runs: `--receptor receptor.fdmol --ligand ligand.fdmol --box-json box.json --backend cuda`, default `--spacing` (`0.375`), default `--num-modes` (`9`), exhaustiveness `8`, `--local-evals 128`, seeds `42, 43, 44`. Both raw atom-order RMSD (`raw1`, `raw min`) and symmetry-corrected (`sym1`, `sym min`, `automorphism-exact-rmsd`) against `crystal_ligand_heavy.json` are reported.

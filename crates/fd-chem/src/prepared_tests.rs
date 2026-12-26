@@ -102,6 +102,369 @@ fn sha256_matches_coreutils_across_padding_boundaries() {
 }
 
 #[test]
+fn ion02_requires_explicit_isolated_receptor_ions() {
+    for (label, charge) in [("Na", 1), ("K", 1), ("Co", 2), ("Cu", 2), ("Cd", 2)] {
+        let record = format!("HETATM    1  X   ION A   1       0.000   0.000   6.000  1.00  0.00    +{charge}.000 {label}\n");
+        let manifest = format!(
+            "{}atom 1 formal_charge={charge}\n",
+            without_lines(&unhashed(RECEPTOR.0), "bond ")
+                .replace("preparation_options ", "preparation_options pb2-308-ion02 ")
+        );
+        let ion = prepare_molecule(&manifest, &record).unwrap();
+        assert_eq!(ion.atoms[0].element.symbol(), label);
+        assert_eq!(ion.atoms[0].xs_type, Some(XsAtomType::MetD));
+        let rejected = |m: &str, p: &str| {
+            assert!(fails(m, p).to_string().contains("ion02 requires"));
+        };
+        rejected(&manifest.replace("pb2-308-ion02 ", ""), &record);
+        rejected(&without_lines(&manifest, "atom "), &record);
+        rejected(
+            &manifest.replace(&format!("formal_charge={charge}"), "formal_charge=0"),
+            &record,
+        );
+        rejected(
+            &manifest,
+            &record.replace(&format!("+{charge}.000"), "+0.000"),
+        );
+        rejected(&manifest, &record.replace("HETATM", "ATOM  "));
+        rejected(
+            &manifest.replace("role receptor", "role ligand"),
+            &format!("ROOT\n{record}ENDROOT\nTORSDOF 0\n"),
+        );
+        rejected(
+            &format!("{manifest}bond 1 2 single aromatic=false rotatable=false\n"),
+            &format!("{record}{}\n", atom(2, "C")),
+        );
+    }
+}
+
+#[test]
+fn bonded_cofactor_co_requires_dual_provenance_and_blocks_ad4() {
+    let co = "HETATM    1 CO   B12 B 301      14.527   3.575  42.309  1.00 13.69    +0.000 Co\n";
+    let n21 = "HETATM    2  N21 B12 B 301      14.005   4.877  43.495  1.00 14.82    -0.250 N \n";
+    let remark = "REMARK FerrumDock charge-domain cofactor-unassigned-v1\n";
+    let pdbqt = format!("{remark}{co}{n21}");
+    let manifest = format!(
+        "{}bond 1 2 single aromatic=false rotatable=false\n",
+        without_lines(&unhashed(RECEPTOR.0), "bond ").replace(
+            "preparation_options ",
+            "preparation_options fdprep-v2 charge-domain=cofactor-unassigned-v1 "
+        )
+    );
+
+    // Valid bonded Co with unknown formal charge (None) and +0.000 partial charge.
+    let mol = prepare_molecule(&manifest, &pdbqt).unwrap();
+    assert_eq!(mol.atoms[0].element, Element::Co);
+    assert_eq!(mol.atoms[0].formal_charge, None);
+    assert_eq!(mol.atoms[0].xs_type, Some(XsAtomType::MetD));
+    assert!(crate::ad4::validate_prepared_charge_domain(&mol).is_err());
+
+    // Valid bonded Co with explicit formal_charge=2 also succeeds for Vina and fails AD4.
+    let with_fc = format!("{manifest}atom 1 formal_charge=2\n");
+    let mol_fc = prepare_molecule(&with_fc, &pdbqt).unwrap();
+    assert_eq!(mol_fc.atoms[0].formal_charge, Some(2));
+    assert!(crate::ad4::validate_prepared_charge_domain(&mol_fc).is_err());
+
+    // Coexistence: receptor with both isolated K+ (pb2-308-ion02) and bonded B12 Co.
+    let k_ion = "HETATM    3  K     K A 603      14.714  -7.613  35.911  1.00 12.82    +1.000 K \n";
+    let mixed_pdbqt = format!("{pdbqt}{k_ion}");
+    let mixed_manifest = format!(
+        "{}atom 3 formal_charge=1\n",
+        manifest.replace(
+            "preparation_options fdprep-v2 ",
+            "preparation_options pb2-308-ion02 fdprep-v2 "
+        )
+    );
+    let mixed = prepare_molecule(&mixed_manifest, &mixed_pdbqt).unwrap();
+    assert_eq!(mixed.atoms[0].xs_type, Some(XsAtomType::MetD));
+    assert_eq!(mixed.atoms[2].xs_type, Some(XsAtomType::MetD));
+    assert!(crate::ad4::validate_prepared_charge_domain(&mixed).is_err());
+
+    // Fail-closed negative controls:
+    let rejected = |m: &str, p: &str, label: &str| {
+        assert!(
+            fails(m, p).to_string().contains("ion02 requires"),
+            "expected rejection for {label}"
+        );
+    };
+    // Missing PDBQT remark alone.
+    rejected(&manifest, &format!("{co}{n21}"), "missing remark");
+    // Missing preparation_options token alone.
+    rejected(
+        &manifest.replace("charge-domain=cofactor-unassigned-v1 ", ""),
+        &pdbqt,
+        "missing preparation_options token",
+    );
+    // Wrong domain token (sf4-unassigned-v1 does not unlock bonded Co).
+    rejected(
+        &manifest.replace("cofactor-unassigned-v1", "sf4-unassigned-v1"),
+        &pdbqt.replace("cofactor-unassigned-v1", "sf4-unassigned-v1"),
+        "wrong domain sf4-unassigned-v1",
+    );
+    // ATOM record instead of HETATM.
+    rejected(
+        &manifest,
+        &pdbqt.replace("HETATM    1", "ATOM      1"),
+        "ATOM record",
+    );
+    // Ligand role rejected.
+    rejected(
+        &manifest.replace("role receptor", "role ligand"),
+        &format!("{remark}ROOT\n{co}{n21}ENDROOT\nTORSDOF 0\n"),
+        "ligand role",
+    );
+    // Disconnected Co still requires strict ion02 (not cofactor-unassigned-v1).
+    rejected(
+        &without_lines(&manifest, "bond "),
+        &format!("{remark}{co}"),
+        "disconnected Co without ion02",
+    );
+    // Non-zero partial charge placeholder or unphysical formal charge on bonded Co fails.
+    rejected(
+        &manifest,
+        &pdbqt.replace("+0.000 Co", "+2.000 Co"),
+        "non-zero partial charge on cofactor-unassigned Co",
+    );
+    rejected(
+        &format!("{manifest}atom 1 formal_charge=0\n"),
+        &pdbqt,
+        "formal_charge=0 on bonded Co",
+    );
+    // Other ion02 elements (Na, K, Cu, Cd) remain rejected when bonded even with cofactor-unassigned-v1.
+    for other in ["Na", "K ", "Cu", "Cd"] {
+        rejected(
+            &manifest,
+            &pdbqt.replace(" Co\n", &format!(" {other}\n")),
+            other,
+        );
+    }
+}
+
+#[test]
+fn bonded_cofactor_ni_requires_dual_provenance_and_blocks_ad4() {
+    let ni = "HETATM    1 NI   F43 A 602       1.000   2.000   3.000  1.00 10.00    +0.000 Ni\n";
+    let na = "HETATM    2  NA  F43 A 602       2.900   2.000   3.000  1.00 10.00    -0.250 N \n";
+    let remark = "REMARK FerrumDock charge-domain cofactor-unassigned-v1\n";
+    let pdbqt = format!("{remark}{ni}{na}");
+    let manifest = format!(
+        "{}bond 1 2 single aromatic=false rotatable=false\n",
+        without_lines(&unhashed(RECEPTOR.0), "bond ").replace(
+            "preparation_options ",
+            "preparation_options fdprep-v2 charge-domain=cofactor-unassigned-v1 "
+        )
+    );
+
+    // Valid bonded Ni with unknown formal charge (None) and +0.000 partial charge.
+    let mol = prepare_molecule(&manifest, &pdbqt).unwrap();
+    assert_eq!(mol.atoms[0].element, Element::Ni);
+    assert_eq!(mol.atoms[0].formal_charge, None);
+    assert_eq!(mol.atoms[0].xs_type, Some(XsAtomType::MetD));
+    assert!(crate::ad4::validate_prepared_charge_domain(&mol).is_err());
+
+    // Valid bonded Ni with formal_charge=1 (e.g. F43 Ni1+) succeeds for Vina and fails AD4.
+    let with_fc = format!("{manifest}atom 1 formal_charge=1\n");
+    let mol_fc = prepare_molecule(&with_fc, &pdbqt).unwrap();
+    assert_eq!(mol_fc.atoms[0].formal_charge, Some(1));
+    assert!(crate::ad4::validate_prepared_charge_domain(&mol_fc).is_err());
+
+    let rejected = |m: &str, p: &str, label: &str| {
+        assert!(
+            fails(m, p).to_string().contains("Ni requires"),
+            "expected Ni rejection for {label}"
+        );
+    };
+    rejected(&manifest, &format!("{ni}{na}"), "missing remark");
+    rejected(
+        &manifest.replace("charge-domain=cofactor-unassigned-v1 ", ""),
+        &pdbqt,
+        "missing preparation_options token",
+    );
+    rejected(
+        &manifest.replace("cofactor-unassigned-v1", "sf4-unassigned-v1"),
+        &pdbqt.replace("cofactor-unassigned-v1", "sf4-unassigned-v1"),
+        "wrong domain",
+    );
+    rejected(
+        &manifest,
+        &pdbqt.replace("HETATM    1", "ATOM      1"),
+        "ATOM record",
+    );
+    rejected(
+        &manifest.replace("role receptor", "role ligand"),
+        &format!("{remark}ROOT\n{ni}{na}ENDROOT\nTORSDOF 0\n"),
+        "ligand role",
+    );
+    // Disconnected Ni is always rejected (even with cofactor-unassigned-v1 or pb2-308-ion02).
+    rejected(
+        &without_lines(&manifest, "bond "),
+        &format!("{remark}{ni}"),
+        "disconnected Ni",
+    );
+    rejected(
+        &format!(
+            "{}atom 1 formal_charge=2\n",
+            without_lines(&unhashed(RECEPTOR.0), "bond ")
+                .replace("preparation_options ", "preparation_options pb2-308-ion02 ")
+        ),
+        &ni.replace("+0.000 Ni", "+2.000 Ni"),
+        "disconnected Ni with pb2-308-ion02",
+    );
+    rejected(
+        &manifest,
+        &pdbqt.replace("+0.000 Ni", "+1.000 Ni"),
+        "non-zero partial charge",
+    );
+    rejected(
+        &format!("{manifest}atom 1 formal_charge=0\n"),
+        &pdbqt,
+        "formal_charge=0",
+    );
+}
+
+#[test]
+fn vina_se_requires_dual_provenance_and_blocks_ad4() {
+    let se_het =
+        "HETATM    1 SE   MSE A  10       1.000   2.000   3.000  1.00 10.00    -0.125 Se\n";
+    let se_atom =
+        "ATOM      1 SE   MSE A  10       1.000   2.000   3.000  1.00 10.00    -0.125 Se\n";
+    let cg = "HETATM    2  CG  MSE A  10       2.950   2.000   3.000  1.00 10.00    +0.080 C \n";
+    let remark = "REMARK FerrumDock charge-domain vina-se-v1\n";
+    let manifest = format!(
+        "{}bond 1 2 single aromatic=false rotatable=false\n",
+        without_lines(&unhashed(RECEPTOR.0), "bond ").replace(
+            "preparation_options ",
+            "preparation_options fdprep-v2 charge-domain=vina-se-v1 "
+        )
+    );
+
+    // Valid receptor HETATM and ATOM Se with Gasteiger partial charge and None/0 formal charge.
+    for (rec_line, fc_line) in [
+        (se_het, ""),
+        (se_atom, ""),
+        (se_het, "atom 1 formal_charge=0\n"),
+    ] {
+        let mol = prepare_molecule(
+            &format!("{manifest}{fc_line}"),
+            &format!("{remark}{rec_line}{cg}"),
+        )
+        .unwrap();
+        assert_eq!(mol.atoms[0].element, Element::Se);
+        assert_eq!(mol.atoms[0].xs_type, Some(XsAtomType::SP));
+        assert!(crate::ad4::validate_prepared_charge_domain(&mol).is_err());
+    }
+
+    let pdbqt = format!("{remark}{se_het}{cg}");
+    let rejected = |m: &str, p: &str, label: &str| {
+        assert!(
+            fails(m, p).to_string().contains("Se requires"),
+            "expected Se rejection for {label}"
+        );
+    };
+    rejected(&manifest, &format!("{se_het}{cg}"), "missing remark");
+    rejected(
+        &manifest.replace("charge-domain=vina-se-v1 ", ""),
+        &pdbqt,
+        "missing preparation_options token",
+    );
+    rejected(
+        &manifest.replace("vina-se-v1", "cofactor-unassigned-v1"),
+        &pdbqt.replace("vina-se-v1", "cofactor-unassigned-v1"),
+        "wrong domain",
+    );
+    rejected(
+        &manifest.replace("role receptor", "role ligand"),
+        &format!("{remark}ROOT\n{se_het}{cg}ENDROOT\nTORSDOF 0\n"),
+        "ligand role",
+    );
+    rejected(
+        &format!("{manifest}atom 1 formal_charge=1\n"),
+        &pdbqt,
+        "non-zero formal charge +1",
+    );
+    rejected(
+        &format!("{manifest}atom 1 formal_charge=-1\n"),
+        &pdbqt,
+        "non-zero formal charge -1",
+    );
+}
+
+#[test]
+fn experimental_mo_requires_dual_provenance_and_blocks_ad4() {
+    let mo = "HETATM    1 MO   MOS A 901       1.000   2.000   3.000  1.00 10.00    +0.000 Mo\n";
+    let o1 = "HETATM    2  O1  MOS A 901       2.700   2.000   3.000  1.00 10.00    -0.500 OA\n";
+    let remark = "REMARK FerrumDock charge-domain experimental-mo-metd-v1\n";
+    let pdbqt = format!("{remark}{mo}{o1}");
+    let manifest = format!(
+        "{}bond 1 2 double aromatic=false rotatable=false\n",
+        without_lines(&unhashed(RECEPTOR.0), "bond ").replace(
+            "preparation_options ",
+            "preparation_options fdprep-v2 charge-domain=experimental-mo-metd-v1 "
+        )
+    );
+
+    // Valid bonded receptor HETATM Mo with formal_charge None, 0, and 6.
+    for (fc_line, expected_fc) in [
+        ("", None),
+        ("atom 1 formal_charge=0\n", Some(0)),
+        ("atom 1 formal_charge=6\n", Some(6)),
+    ] {
+        let mol = prepare_molecule(&format!("{manifest}{fc_line}"), &pdbqt).unwrap();
+        assert_eq!(mol.atoms[0].element, Element::Mo);
+        assert_eq!(mol.atoms[0].formal_charge, expected_fc);
+        assert_eq!(mol.atoms[0].xs_type, Some(XsAtomType::MetD));
+        assert!(crate::ad4::validate_prepared_charge_domain(&mol).is_err());
+    }
+
+    let rejected = |m: &str, p: &str, label: &str| {
+        assert!(
+            fails(m, p).to_string().contains("Mo requires"),
+            "expected Mo rejection for {label}"
+        );
+    };
+    rejected(&manifest, &format!("{mo}{o1}"), "missing remark");
+    rejected(
+        &manifest.replace("charge-domain=experimental-mo-metd-v1 ", ""),
+        &pdbqt,
+        "missing preparation_options token",
+    );
+    rejected(
+        &manifest.replace("experimental-mo-metd-v1", "cofactor-unassigned-v1"),
+        &pdbqt.replace("experimental-mo-metd-v1", "cofactor-unassigned-v1"),
+        "wrong domain",
+    );
+    rejected(
+        &manifest,
+        &pdbqt.replace("HETATM    1", "ATOM      1"),
+        "ATOM record",
+    );
+    rejected(
+        &manifest.replace("role receptor", "role ligand"),
+        &format!("{remark}ROOT\n{mo}{o1}ENDROOT\nTORSDOF 0\n"),
+        "ligand role",
+    );
+    rejected(
+        &without_lines(&manifest, "bond "),
+        &format!("{remark}{mo}"),
+        "disconnected Mo",
+    );
+    rejected(
+        &manifest,
+        &pdbqt.replace("+0.000 Mo", "+2.000 Mo"),
+        "non-zero partial charge",
+    );
+    rejected(
+        &format!("{manifest}atom 1 formal_charge=-1\n"),
+        &pdbqt,
+        "formal_charge=-1",
+    );
+    rejected(
+        &format!("{manifest}atom 1 formal_charge=7\n"),
+        &pdbqt,
+        "formal_charge=7",
+    );
+}
+
+#[test]
 fn receptor_keeps_order_identity_and_remarks_and_rejects_other_records() {
     let receptor = parse_receptor_pdbqt(RECEPTOR.1).unwrap();
     let serials: Vec<u32> = receptor.atoms.iter().map(|a| a.serial).collect();
@@ -141,7 +504,7 @@ fn receptor_keeps_order_identity_and_remarks_and_rejects_other_records() {
             "{record}"
         );
     }
-    for kind in ["G0", "CG0", "W", "Se", "CL", "cl", "Na", "Cu"] {
+    for kind in ["G0", "CG0", "W", "SE", "MO", "Xe", "CL", "cl", "na", "CU"] {
         assert!(
             matches!(
                 parse_receptor_pdbqt(&atom(1, kind)),
@@ -328,7 +691,7 @@ fn malformed_ligand_trees_are_rejected_explicitly() {
             E::UnsupportedRecord(_)
         ));
     }
-    for kind in ["G0", "CG0", "W", "Se", "CL"] {
+    for kind in ["G0", "CG0", "W", "SE", "MO", "Xe", "CL"] {
         let text = format!("ROOT\n{}\nENDROOT\nTORSDOF 0", atom(1, kind));
         assert!(matches!(
             parse_ligand_pdbqt(&text),

@@ -450,10 +450,12 @@ impl PreparedDock {
             kernel_ms: device.timing.kernel_ms,
             dtoh_ms: device.timing.dtoh_ms,
         };
+        let candidate_supports = vec![1; candidates.len()];
         Ok(SearchRun {
             cooperative: None,
             search: McSearchResult {
                 candidates,
+                candidate_supports,
                 best_search_pose,
                 stop_reason,
                 accounting,

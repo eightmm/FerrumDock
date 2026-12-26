@@ -99,7 +99,7 @@ pub(crate) fn assign_xs_from_roles(
             Element::N => pick(XsAtomType::ND, XsAtomType::NP),
             Element::O if role.acceptor => pick(XsAtomType::ODA, XsAtomType::OA),
             Element::O => pick(XsAtomType::OD, XsAtomType::OP),
-            Element::S => XsAtomType::SP,
+            Element::S | Element::Se => XsAtomType::SP,
             Element::P => XsAtomType::PP,
             Element::F => XsAtomType::FH,
             Element::Cl => XsAtomType::ClH,
@@ -107,7 +107,20 @@ pub(crate) fn assign_xs_from_roles(
             Element::I => XsAtomType::IH,
             Element::Si => XsAtomType::Si,
             Element::At => XsAtomType::At,
-            Element::Mg | Element::Mn | Element::Zn | Element::Ca | Element::Fe => XsAtomType::MetD,
+            Element::Mg
+            | Element::Mn
+            | Element::Zn
+            | Element::Ca
+            | Element::Fe
+            | Element::Na
+            | Element::K
+            | Element::Co
+            | Element::Ni
+            | Element::Cu
+            | Element::Cd
+            // Mo is NOT in upstream Vina 1.2.7; guarded in molecule.rs behind
+            // opt-in experimental-mo-metd-v1 spherical Met_D approximation.
+            | Element::Mo => XsAtomType::MetD,
             Element::H => return None,
         })
     });

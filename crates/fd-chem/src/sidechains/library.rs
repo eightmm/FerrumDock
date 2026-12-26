@@ -1,6 +1,8 @@
 //! Absolute central values, in radians after parsing. The reported frequencies
 //! omit rare/outlier states. Sampling normalizes within each residue.
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 pub const LIBRARY_ID: &str = "richardson-top8000@7b0c33dd2885380f44c49ede639d84d5e87abad9";
 pub const LIBRARY_LICENSE: &str = "CC-BY-4.0";
@@ -22,13 +24,12 @@ macro_rules! tables {
 const TABLES: &[(&str, usize, &str)] = tables!("ARG":4,"ASN":2,"ASP":2,"CYS":1,"GLN":3,"GLU":3,"HIS":2,"ILE":2,"LEU":2,"LYS":4,"MET":3,"PHE":2,"PRO":3,"SER":1,"THR":1,"TRP":2,"TYR":2,"VAL":1);
 
 #[derive(Debug)]
-pub(super) struct Rotamer<'a> {
-    pub name: &'a str,
+pub(super) struct Rotamer {
     pub frequency: f64,
     pub chis: Vec<f64>,
 }
 
-fn parse<'a>(name: &str, n: usize, csv: &'a str) -> Result<Vec<Rotamer<'a>>, String> {
+fn parse(name: &str, n: usize, csv: &str) -> Result<Vec<Rotamer>, String> {
     let error = || format!("invalid embedded {name} rotamer table");
     let mut lines = csv.lines();
     let header: Vec<_> = lines.next().ok_or_else(error)?.split(',').collect();
@@ -75,11 +76,7 @@ fn parse<'a>(name: &str, n: usize, csv: &'a str) -> Result<Vec<Rotamer<'a>>, Str
                 chis.push(super::wrap(mean.to_radians()));
             }
         }
-        rows.push(Rotamer {
-            name: fields[1],
-            frequency,
-            chis,
-        });
+        rows.push(Rotamer { frequency, chis });
     }
     let sum: f64 = rows.iter().map(|r| r.frequency).sum();
     // Allow the printed two-decimal frequencies' accumulated rounding error.
@@ -89,7 +86,8 @@ fn parse<'a>(name: &str, n: usize, csv: &'a str) -> Result<Vec<Rotamer<'a>>, Str
     Ok(rows)
 }
 
-pub(super) fn load() -> Result<BTreeMap<&'static str, Vec<Rotamer<'static>>>, String> {
+#[cfg(test)]
+fn load() -> Result<BTreeMap<&'static str, Vec<Rotamer>>, String> {
     TABLES
         .iter()
         .map(|&(name, n, src)| Ok((name, parse(name, n, src)?)))

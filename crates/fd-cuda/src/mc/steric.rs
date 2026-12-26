@@ -3,6 +3,7 @@
 use super::*;
 use crate::{grid::GridProjection, FdGridHeaderF32, GpuStericGrid};
 
+pub(crate) mod exchange;
 pub(crate) mod observation;
 pub(crate) mod restart;
 
@@ -185,7 +186,8 @@ fn checked_interval(
     let activity = take_activity();
     let mut expected = Activity {
         launches: 1,
-        event_syncs: 1,
+        // The final stream wait covers the snapshot marker and all DMA.
+        event_syncs: 0,
         stream_syncs: 1,
         ..Default::default()
     };
@@ -257,6 +259,80 @@ pub(super) fn check_device(
     )
     .unwrap();
     let first = one.advance(0).unwrap();
+    assert_eq!(
+        one.exchange(false, [0.5; SLOTS]).unwrap().attempted_pairs,
+        0
+    );
+    let varied = std::array::from_fn(|i| LocalOptPoseF32 {
+        translation: [0.7 - 0.05 * (i % 4) as f32, 0.6, 0.9],
+        ..pose.clone()
+    });
+    let mut re = GpuStericEpoch::new(
+        &grids,
+        ligand,
+        42,
+        17,
+        &varied,
+        [12; SLOTS],
+        LocalOptOptions {
+            max_evaluations: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before = re.advance(0).unwrap();
+    assert!(re.exchange(false, [1.; SLOTS]).is_err());
+    let x = re.exchange(false, [1e-100; SLOTS]).unwrap();
+    assert_eq!(
+        (x.attempted_pairs, x.accepted_pairs, x.invalid_destinations),
+        (8, 8, 0)
+    );
+    for (i, chain) in x.snapshot.chains.iter().enumerate() {
+        assert_eq!(chain.cur_pose, before.chains[i ^ 1].cur_pose);
+        assert_eq!(chain.best_pose, before.chains[i].best_pose);
+        let [x, y, z] = chain.cur_pose.translation;
+        let direct = grids
+            .evaluate(
+                &[gt],
+                &[],
+                &[FdVec3F32 { x, y, z, _pad: 0. }],
+                &[GpuStericEpoch::lambda(i).unwrap()],
+            )
+            .unwrap();
+        assert!((chain.state.cur_total_energy - direct.outputs[0].total_energy).abs() < 1e-5);
+    }
+    let y = re.exchange(true, [1e-100; SLOTS]).unwrap();
+    assert_eq!((y.attempted_pairs, y.accepted_pairs), (4, 4));
+    assert_eq!(y.snapshot.total_evaluations, 40);
+    re.advance_observed(1).unwrap();
+    // Infeasible source at slot 0 invalidates only one destination;
+    // both calls are charged. Slot 2 has only the protected last call.
+    let mut outside = varied.clone();
+    outside[0].translation[0] = -0.2;
+    let mut budgets = [12; SLOTS];
+    budgets[2] = 2;
+    let mut gated = GpuStericEpoch::new(
+        &grids,
+        ligand,
+        42,
+        17,
+        &outside,
+        budgets,
+        LocalOptOptions {
+            max_evaluations: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let prior = gated.advance(0).unwrap();
+    let mixed = gated.exchange(false, [0.5; SLOTS]).unwrap();
+    assert_eq!((mixed.attempted_pairs, mixed.invalid_destinations), (7, 1));
+    assert_eq!(mixed.snapshot.total_evaluations, 30);
+    for i in 0..4 {
+        let c = &mixed.snapshot.chains[i];
+        assert_eq!(c.cur_pose, prior.chains[i].cur_pose);
+        assert_eq!(c.state.total_evaluations, if i < 2 { 2 } else { 1 });
+    }
     assert_eq!(first.total_evaluations, 16);
     assert_eq!(first.best_feasible_chain, Some(0));
     for (i, c) in first.chains.iter().enumerate() {
@@ -587,6 +663,21 @@ pub(super) fn check_observed_torsions(
             assert_eq!(*pose, chain.cur_pose);
         } else {
             assert!(last.is_none());
+        }
+    }
+    // Run two eight-proposal epochs with real torsion state and verify
+    // that exchanges consume neither proposal indices nor MC draws.
+    let mut re = GpuStericEpoch::new(&grids, ligand, 42, 17, &starts, [512; SLOTS], local).unwrap();
+    for odd in [false, true] {
+        let prior = re.advance_observed(8).unwrap().snapshot;
+        let exchanged = re.exchange(odd, [0.5; SLOTS]).unwrap();
+        assert_eq!(exchanged.attempted_pairs, if odd { 4 } else { 8 });
+        for (i, c) in exchanged.snapshot.chains.iter().enumerate() {
+            let j = i ^ if odd { 3 } else { 1 };
+            assert_eq!(c.best_pose, prior.chains[i].best_pose);
+            assert!(
+                c.cur_pose == prior.chains[i].cur_pose || c.cur_pose == prior.chains[j].cur_pose
+            );
         }
     }
     // Switching capture off and on again cannot leave stale interval entries.

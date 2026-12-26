@@ -60,8 +60,8 @@ use fd_optim::mc_search::{
 use fd_optim::rmsd::direct_rmsd;
 use fd_optim::MAX_BFGS_DIMENSION;
 use fd_scoring::{
-    profile_for, report_score, EnergyBreakdown, EvaluationMode, MolecularSystem, ReceptorGrid,
-    ReportedScore, ReportingMode, ScoringProfileId, SearchBox, TorsionAccounting, VinaPairScorer,
+    profile_for, report_score, EvaluationMode, MolecularSystem, ReceptorGrid, ReportedScore,
+    ReportingMode, ScoringProfileId, SearchBox, TorsionAccounting, VinaPairScorer,
 };
 
 const MAX_EFFORT_FIELD: usize = 1 << 20;
@@ -621,14 +621,7 @@ fn dock_prepared_grid(
     if let Some(best) = search.candidates.first() {
         let best_intra = best.energy.intramolecular;
         for (idx, c) in search.candidates.iter().enumerate() {
-            let breakdown = EnergyBreakdown {
-                intermolecular: c.energy.intermolecular,
-                intramolecular: c.energy.intramolecular,
-                box_penalty: c.energy.box_penalty,
-                constraint_penalty: c.energy.constraint_penalty,
-                search_objective: c.energy.search_objective,
-                evaluation_mode: EvaluationMode::Grid,
-            };
+            let breakdown = c.energy.breakdown(EvaluationMode::Grid);
             let score = report_score(
                 &breakdown,
                 ReportingMode::Docking {

@@ -166,23 +166,55 @@ fn preview_stays_the_default_and_explicit_preview_matches() {
 
 #[test]
 fn invalid_or_unsupported_result_schema_fails_before_docking() {
-    for (extra, message) in [
-        (
-            &["--result-schema", "bogus"][..],
-            "unsupported --result-schema",
-        ),
-        (
-            &["--result-schema", "v1", "--refine-direct", "minimize"][..],
-            "not implemented",
-        ),
-    ] {
-        let s = Scratch::new("fd-ws28c-dock-bad");
+    let list = (0..4097)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let reject = |extra: &[&str], message: &str| {
+        let s = Scratch::new("fd-ws28c-dock-multi-bad");
         let dataset = s.0.join("dataset");
         let out = dock(&s.0, &dataset, extra);
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains(message));
+        assert!(!out.status.success(), "{extra:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(message), "{extra:?}: {stderr}");
         assert!(!dataset.exists());
         assert!(!s.0.join("legacy").exists());
+    };
+    reject(&["--result-schema", "bogus"], "unsupported --result-schema");
+    reject(
+        &["--result-schema", "v1", "--refine-direct", "minimize"],
+        "not implemented",
+    );
+    for schema in [&[][..], &["--result-schema", "preview"]] {
+        reject(
+            &[schema, &["--num-seeds", "2"]].concat(),
+            "--parquet-dir currently requires a single seed",
+        );
+    }
+    let v1 = &["--result-schema", "v1"][..];
+    for (flag, n) in [
+        ("--num-seeds", "4097"),
+        ("--num-seeds", "18446744073709551615"),
+        ("--seeds", list.as_str()),
+    ] {
+        reject(&[v1, &[flag, n]].concat(), "at most 4096 seeds");
+    }
+    for (flags, message) in [
+        (&["--backend", "cuda"][..], "supports only --backend cpu"),
+        (&["--refine-direct", "minimize"], "not implemented"),
+        (&["--search-strategy", "lga"], "independent MC search"),
+        (&["--search-strategy", "csa"], "independent MC search"),
+        (
+            &["--refine-direct", "rescore", "--refine-top-k", "1"],
+            "independent MC search",
+        ),
+        (&["--num-modes", "20000"], "capacity exceeded"),
+        (
+            &["--num-modes", "18446744073709551615"],
+            "capacity exceeded",
+        ),
+    ] {
+        reject(&[v1, &["--num-seeds", "2"], flags].concat(), message);
     }
     let out = invoke(&[
         "dock",
@@ -332,121 +364,6 @@ fn canonical_multiseed_without_a_pose_publishes_terminal_tasks_once() {
 }
 
 #[test]
-fn canonical_multiseed_unsupported_or_oversized_requests_fail_before_work() {
-    for (extra, message) in [
-        (
-            &["--result-schema", "preview", "--num-seeds", "2"][..],
-            "--parquet-dir currently requires a single seed",
-        ),
-        (
-            &["--num-seeds", "2"][..],
-            "--parquet-dir currently requires a single seed",
-        ),
-        (
-            &[
-                "--result-schema",
-                "v1",
-                "--num-seeds",
-                "2",
-                "--backend",
-                "cuda",
-            ][..],
-            "supports only --backend cpu",
-        ),
-        (
-            &[
-                "--result-schema",
-                "v1",
-                "--num-seeds",
-                "2",
-                "--refine-direct",
-                "minimize",
-            ][..],
-            "not implemented",
-        ),
-        (
-            &["--result-schema", "v1", "--num-seeds", "4097"][..],
-            "at most 4096 seeds",
-        ),
-        (
-            &[
-                "--result-schema",
-                "v1",
-                "--num-seeds",
-                "18446744073709551615",
-            ][..],
-            "at most 4096 seeds",
-        ),
-        (
-            &[
-                "--result-schema",
-                "v1",
-                "--num-seeds",
-                "2",
-                "--search-strategy",
-                "lga",
-            ][..],
-            "independent MC search",
-        ),
-        (
-            &[
-                "--result-schema",
-                "v1",
-                "--num-seeds",
-                "2",
-                "--search-strategy",
-                "csa",
-            ][..],
-            "independent MC search",
-        ),
-        (
-            &[
-                "--result-schema",
-                "v1",
-                "--num-seeds",
-                "2",
-                "--refine-direct",
-                "rescore",
-                "--refine-top-k",
-                "1",
-            ][..],
-            "independent MC search",
-        ),
-        (
-            &[
-                "--result-schema",
-                "v1",
-                "--num-seeds",
-                "2",
-                "--num-modes",
-                "20000",
-            ][..],
-            "capacity exceeded",
-        ),
-        (
-            &[
-                "--result-schema",
-                "v1",
-                "--num-seeds",
-                "2",
-                "--num-modes",
-                "18446744073709551615",
-            ][..],
-            "capacity exceeded",
-        ),
-    ] {
-        let s = Scratch::new("fd-ws28c-dock-multi-bad");
-        let dataset = s.0.join("dataset");
-        let out = dock(&s.0, &dataset, extra);
-        assert!(!out.status.success(), "{extra:?}");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains(message), "{extra:?}: {stderr}");
-        assert!(!dataset.exists());
-        assert!(!s.0.join("legacy").exists());
-    }
-}
-
-#[test]
 fn canonical_multiseed_request_digest_matches_single_seed_for_same_seed() {
     let single = Scratch::new("fd-ws28c-dock-digest-single");
     let single_ds = single.0.join("dataset");
@@ -468,21 +385,6 @@ fn canonical_multiseed_request_digest_matches_single_seed_for_same_seed() {
     let multi_digests = request_digests(&multi_ds);
     assert_eq!(multi_digests[1], single_digest[0]);
     assert_ne!(multi_digests[0], multi_digests[1]);
-}
-
-#[test]
-fn canonical_explicit_seed_list_over_the_cap_is_rejected_before_work() {
-    let list = (0..4097)
-        .map(|n| n.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let s = Scratch::new("fd-ws28c-dock-multi-seed-list-cap");
-    let dataset = s.0.join("dataset");
-    let out = dock(&s.0, &dataset, &["--result-schema", "v1", "--seeds", &list]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("at most 4096 seeds"));
-    assert!(!dataset.exists());
-    assert!(!s.0.join("legacy").exists());
 }
 
 #[test]

@@ -246,7 +246,33 @@ explicitly to refresh the bundle.
 
 ## 4. Incremental implementation / CLI-agent work items
 
-The current bundle has 36 entry points built from 27 source files, targets
+Cooperative OPT-00 passes its Armijo upper bound into the shared chart
+evaluator. All lanes reject together after the full energy reduction but
+before projecting atom gradients into the pose chart. This is still one
+charged evaluation. The accepted branch validates the entire gradient;
+initialization and other optimizers have no bound beyond finite FP32.
+[Dense BFGS experiment](../benchmarks/results/vina127_reference/DENSE_BFGS.md)
+
+The optional ordered OPT-00 pair path excludes only finite, exactly zero
+Cartesian contribution vectors from endpoint ownership. Validation and energy
+accumulation still run, and every lane still participates in both full-warp
+collectives. Tile order remains first endpoints then second endpoints, not
+serial CPU order. Signed-zero preservation is not guaranteed. Atomic and
+steric paths do not use this elision. [Pair measurements](../benchmarks/results/vina127_reference/PAIR_SCREEN.md)
+
+The experimental standalone `fd_vina_first_order_warp_f32` uses the cooperative
+local optimizer ABI, four warps per block, one pose per warp. Only this entry
+interprets `lbfgs_history` as bit 0 BB1 (clear: FIRE), bit 1 fixed initial RMS
+lever scaling. It uses eight dimension-sized vectors and still reserves the
+common auxiliary buffer. It does not replace MC minimization.
+`fd_shortlist_f32` runs one block of 128 threads with 512 B static shared
+memory. Three pointers (finite f32 energies, u32 cells, u32 output indices)
+precede u32 input count (1–4096) and keep (1–min(count,256)). Ties use input
+index, later entries of a selected cell are excluded, and unused slots are
+u32::MAX. Host input staging and synchronized readback are included; this is
+not an entirely device-resident cascade.
+
+The current bundle has 42 entry points built from 32 source files, targets
 `sm_75` with PTX ISA 7.0 and records its hashes in the
 [manifest](../kernels/rust-ptx/manifest.json). It contains no FerrumScore
 kernels. The host is pinned to Rust 1.100.1 and the device toolchain to 1.99.1. The
@@ -258,6 +284,30 @@ CUDA 12.9.1 `nvvm/libdevice/libdevice.10.bc` file, or point
 SHA-256 against the pinned value before compilation. This maintainer input
 affects the generated PTX even with the same Rust toolchain. It is never
 loaded by the host application.
+
+**Vina 1.2.7 research ABI.** `fd_vina127_chain_f64` now takes six device
+pointers and a u32 chain count, with exactly one full 32-thread warp per
+block. The opt-in `fd_vina127_coop_f64` accepts only 64, 192 or 256
+threads per block, each selecting a different [cooperative policy](../benchmarks/results/vina127_reference/BLOCK.md).
+Both use the extended output `Bank` with speculative and unused evaluation
+counts. Never mix the new PTX with earlier bank layouts or the five-pointer
+serial host. The original production CUDA MC ABI is separate.
+FP32 storage is opt-in for maps only; solver and accumulation remain FP64.
+[Warp probe results and validation boundary](../benchmarks/results/vina127_reference/WARP.md).
+The [shared-grid seed batch](../benchmarks/results/vina127_reference/LANES.md)
+keeps that ABI. Its warp cooperatively loads the block-local MT state once;
+only lane zero consumes and mutates it. Per-atom path masks preserve the
+reverse joint order. Archive replay and direct refinement run on CPU after
+synchronization, in at most `--grid-threads` workers. The [latency and
+batch update](../benchmarks/results/vina127_reference/LATENCY.md) specializes
+block widths and makes archive coordinate storage private to its owning
+lane. The resident probe can overlap CUDA module resolution on its owner
+with CPU grid preparation. Its `setup_s` now includes session startup.
+The subsequent [wide-search experiment](../benchmarks/results/vina127_reference/WIDE.md)
+keeps layout sizes but replaces the model map selector with flags: bit 0
+selects FP32 map storage and bit 1 selects the non-reference best-only
+archive. Unknown bits fail host launch validation. Never use the old PTX
+with bit 1 set: it would interpret any nonzero selector as a small map.
 
 **SC02 fixed-coordinate integration (2026-12-15).** The experimental
 `GpuStericGrid` API pairs a default Vina lattice with a lattice of its
@@ -295,6 +345,45 @@ Public API and build headers reject flagged counts. Ordinary uploads,
 This does not qualify cooperative resident search or resolve different
 line-search outcomes between FP64 and FP32.
 
+**Ordered pair gradients (screen research control).**
+The ordered mode shares `fd_vina_mc_chunk_warp_f32` and uses
+four complete warps per 128-thread block; provide 160 dynamic shared bytes
+per atom through 64 atoms, zero above. Only ordinary OPT-00 may select it.
+Host validation rejects externally supplied history bit 30; the ordered launch
+sets it internally in `FdMcConfigF32.opt.lbfgs_history` after validation.
+For every 32-pair tile, match equal first endpoints, then equal second
+endpoints. The lowest lane of each group writes the three gradient components
+in ascending contributing lane order. A sentinel keeps tail lanes participating
+without indexing a nonexistent atom. Full warp synchronization separates the
+two passes and tiles. This changes FP32 accumulation order versus the atomic
+path and can change trajectories. It does not change the objective, chain or
+proposal limits, scoring weights, or default accumulation policy. The preexisting PTX
+baseline is sm_75; the match operation needs sm_70 or higher.
+
+**OPT-01 first-trial research control.** The resident `launch_opt01_trial`
+validates the unflagged history, enforces ordinary four-warp OPT-01, and
+optionally sets bit 31 (first-step normalization) and/or bit 29 (one
+boundary-triggered rotation chart reset) in the uploaded history field.
+These controls apply to initialization and subsequent local solves. They
+require a matching device module: an older module could treat bit 29 as
+part of the ring capacity. Only the warp OPT-01 path admits these controls;
+the host validates history 1–7 before adding private flags. The reset uses
+trial buffers and commits only after a charged gradient refresh. It clears
+ring head and count without resetting iteration or evaluation counters. For standalone solves the host method
+`minimize_opt01_normalized_first_trial` sets bit 31 of the validated
+`lbfgs_history` in the warp launch copy. The cooperative solver masks the
+flag before ring indexing. Other host paths retain unflagged 1–7 histories;
+never reuse a flagged config in thread-per-pose, ordinary MC or heterogeneous calls.
+This requires the matching bundled module even though layout is unchanged.
+See [matched warp and 10k screen evidence](../benchmarks/results/vina127_reference/RESIDENT_10K.md).
+
+**Steric RE8 research control.** The resident controller splits intervals at
+eight proposal rounds and launches a separate exchange only for eligible
+pairs. The 16 thresholds and 16 outcome words add 192 device bytes. The
+host validates eligibility and debits quotas after each successful receipt;
+a lost receipt leaves the reserved work indeterminate. Hard lineage is not
+supported on this path. No change to cooperative v1's exchange-free schedule.
+
 The Wave H description below and the CUDA test counts in section 8 are historical.
 
 Wave H supplied a single candidate module,
@@ -310,21 +399,32 @@ from the root workspace and pins `cuda-device` in its separate lockfile.
 | CR-00/01 | Isolated toolchain and artifact provenance; pair evaluation through the existing driver, with CPU/C++/Rust parity test. [Pair test](../crates/fd-cuda/tests/cuda_rust_cr01_pair_poc.rs) |
 | CR-02 | Pose-grid thread and warp mappings and receptor-grid build. Pose evaluation supports Vina; grid building supports Vina and Vinardo. [Grid tests](../crates/fd-cuda/tests/cuda_rust_cr02_grid_poc.rs), [builder test](../crates/fd-cuda/tests/cuda_rust_cr02_grid_build.rs) |
 | CR-03..05 | Fixed-chart and torsion local optimization, thread variants `opt00` through `opt03`, exposed through explicit PTX library APIs. [Local optimizer test](../crates/fd-cuda/tests/cuda_rust_cr05_local_opt.rs) |
-| CR-06 | Cooperative warp BFGS and L-BFGS, plus checked host mapping and heterogeneous dispatch planning. Planning is not a mixed-ligand device kernel. [Warp test](../crates/fd-cuda/tests/cuda_rust_cr06_coop_opt.rs), [mapping](../crates/fd-cuda/src/coop_dispatch.rs), [heterogeneous dispatch](../crates/fd-cuda/src/hetero_dispatch.rs) |
+| CR-06 | Cooperative warp BFGS and L-BFGS, plus checked host mapping and heterogeneous dispatch planning. Planning is not a mixed-ligand device kernel. [Warp test](../crates/fd-cuda/tests/cuda_rust_cr06_coop_opt.rs), [mapping](../crates/fd-cuda/src/coop_dispatch.rs), [retired host planner](implementation-backlog.md#prototype-retirement-2026-12-18), [current shared-grid solver](../crates/fd-cuda/src/cross_ligand.rs) |
 | CR-07 | Bounded GPU-resident MC chunk kernel and workspace, supporting BFGS and L-BFGS, plus separate host checkpoint, budget and cancellation contracts. [MC test](../crates/fd-cuda/tests/cuda_rust_cr07_resident_mc.rs), [GPU workspace](../crates/fd-cuda/src/mc.rs), [host contracts](../crates/fd-cuda/src/resident_mc.rs) |
 | CR-08 | Historical gate not completed before owner-authorized O17 backend cutover. Multi-complex quality/throughput parity and broader CUDA safety/resource validation remain open; Compute Sanitizer was unavailable on the O17 host. O17 removes `--cuda-kernels` and leaves sole `rust-bundled` provenance. Licensing remains governed by D-015. |
 
 For `GpuMcWorkspace::new_rust`, `FD_CUDA_MC_WARPS_PER_BLOCK` is read once
 when each workspace is created. With the variable unset, compute capability
-major 12, 32–64 atoms, at least 8 torsions, and a positive chain count select
-two warps per block when `ceil(active_chains / 4)` is below the device SM
-count. Other workloads use the legacy four-warp kernel. Set `legacy` to
+major 12 and a positive SM count select the alternate four-warp shared-memory
+kernel for exactly 1024 active chains and 1–64 atoms. Otherwise, major 12,
+a positive chain count and either 1–31 atoms or 32–64 atoms with at least
+8 torsions select two warps per block when `ceil(active_chains / 4)` is
+below the device SM count. The small-ligand branch follows the 64-chain
+3PTB and 1STP OPT-00/01 measurements; it does not change trial mappings. Other
+workloads use the legacy four-warp kernel. Set `legacy` to
 force that kernel or set `1`, `2`, `4`, or `8` to force that many warps on
 the alternate kernel. Any other value, including `auto`, returns an input
 error. The override applies only to Rust resident-MC workspace kernel
 selection. The live test `live_mc_warp_modes_preserve_bitwise_chain_snapshots`
 observed bitwise-equal snapshots for its tested fixtures, chain counts,
 optimizers, modes and chunk sequence.
+
+Each `GpuMcWorkspace` now queues its pinned snapshot copies directly after
+the kernel event on its owner stream. The pending handle tracks a separate
+snapshot-ready event. Finish still synchronizes and settles leases before
+reading pinned data. `McChunkResult.dtoh_ms` is the device event interval
+from kernel end through snapshot readiness, not the previous host enqueue
+and wait duration. Overlapping intervals cannot be summed as wall time.
 
 The live tests above are ignored by ordinary CPU runs and exercise the
 candidate on a live NVIDIA GPU; the Wave H work reports Blackwell testing.

@@ -13,18 +13,23 @@
 //! into the common hard bank before restarting hard walkers. Historical T08
 //! cells keep their terminal-only promotion schedule.
 
+mod exchange;
 mod lineage;
 pub mod resident;
 
 use super::replica::{reference_reserve_v2, SLOTS, WIDTH};
 use super::{
     derive_domain_rng, derive_stream_rng, extract_heavy_coords, mutate_pose, sample_initial_pose,
-    select_move, update_best_pose, CandidatePose, CountedBatchSearchError, CountedLocalOptResult,
-    CountedMcSearchResult, LocalOptWork, McSearchResult, PoseEnergy, PoseSearchEvaluator, RngPhase,
-    SearchAccounting, SearchConfig, SearchError, SearchStopReason,
+    sample_initial_pose_with_torsions, select_move, update_best_pose, CandidatePose,
+    CountedBatchSearchError, CountedLocalOptResult, CountedMcSearchResult, LocalOptWork,
+    McSearchResult, PoseEnergy, PoseSearchEvaluator, RngPhase, SearchAccounting, SearchConfig,
+    SearchError, SearchStopReason,
 };
 use crate::csa::{BankDecision, CsaBank};
-use crate::rmsd::{cluster_top_k, rmsd_is_below, ClusteringConfig, DiversePoseCandidate};
+use crate::rmsd::{
+    cluster_top_k_with_support, rmsd_is_below, ClusteringConfig, DiversePoseCandidate,
+    DEFAULT_RMSD_CUTOFF_ANGSTROM,
+};
 use fd_core::Pose;
 use lineage::LineageTracker;
 pub use lineage::{HardLineage, LineageEvent, LineageSource};
@@ -81,7 +86,7 @@ impl EpochBudget {
 pub const STERIC_COOPERATIVE_V1: &str = "steric-cooperative-v1";
 
 /// Experimental cell in the 2×2 steric-search × hard-bank factorial (#126).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StericBankCell {
     HardFresh,
     HardBank,
@@ -123,6 +128,12 @@ pub struct StericBankDiagnostics {
     pub fresh_restarts_applied: usize,
     pub soft_promotions_attempted: usize,
     pub soft_promotions_qualified: usize,
+    /// Zero for v1 and all factorial controls.
+    pub exchange_interval: usize,
+    /// Present only for the stalled RE/8 experiment. Skips cost no evaluations.
+    pub progress_skips: Option<usize>,
+    pub cross_joint_evaluations: usize,
+    pub cross_invalid_outcomes: usize,
     pub exchange_attempts: usize,
     pub exchange_accepts: usize,
     pub promotion_budget: usize,
@@ -228,6 +239,25 @@ struct SlotWalker {
     remaining_prefix: usize,
     remaining_suffix: usize,
     proposals_run: usize,
+    progress: Progress,
+}
+
+#[derive(Clone, Copy)]
+struct Progress {
+    best: f64,
+    stale: usize,
+}
+
+impl Progress {
+    fn new(best: f64) -> Self {
+        Self { best, stale: 0 }
+    }
+
+    fn accepted(&mut self, energy: f64) {
+        if energy < self.best - 1e-6 {
+            *self = Self::new(energy);
+        }
+    }
 }
 
 struct QueuedSoftPose {
@@ -444,12 +474,11 @@ pub fn run_steric_bank_factorial_with_observer(
         evaluators,
         promotion,
         search,
-        cell,
+        BankPolicy::Factorial(cell),
         geometry_valid,
         observe_hard,
         &mut LineageTracker::off(),
         cancel,
-        false,
         None,
     )
 }
@@ -470,12 +499,11 @@ pub fn run_steric_cooperative(
         evaluators,
         promotion,
         search,
-        StericBankCell::StericBank,
+        BankPolicy::Cooperative,
         geometry_valid,
         &|_| {},
         &mut LineageTracker::off(),
         cancel,
-        true,
         None,
     )
 }
@@ -497,12 +525,66 @@ pub fn run_steric_cooperative_with_lineage(
         evaluators,
         promotion,
         search,
-        StericBankCell::StericBank,
+        BankPolicy::Cooperative,
         geometry_valid,
         &|_| {},
         &mut LineageTracker::new(search, observe_hard),
         cancel,
-        true,
+        None,
+    )
+}
+
+/// CPU research arm only. Cross evaluations change walker state, never the
+/// hard archive directly. No lineage trace: walkers can change source slots.
+pub fn run_steric_cooperative_re(
+    evaluators: [&dyn PoseSearchEvaluator; WIDTH],
+    promotion: &dyn PoseSearchEvaluator,
+    search: &SearchConfig,
+    interval: std::num::NonZeroUsize,
+    geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    observe_hard: &dyn Fn(&CandidatePose),
+    cancel: Option<&AtomicBool>,
+) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
+    run_steric_bank_policy(
+        evaluators,
+        promotion,
+        search,
+        BankPolicy::Fixed(interval),
+        geometry_valid,
+        observe_hard,
+        &mut LineageTracker::off(),
+        cancel,
+        None,
+    )
+}
+
+// A factorial cell cannot accidentally enable cooperative promotion or exchange.
+enum BankPolicy {
+    Factorial(StericBankCell),
+    Cooperative,
+    Fixed(std::num::NonZeroUsize),
+    Stalled8,
+}
+
+/// RE/8 ablation: only attempt an eligible edge after four proposals without
+/// a new best accepted objective at its harder endpoint. Not an equilibrium sampler.
+pub fn run_steric_cooperative_stalled_re8(
+    evaluators: [&dyn PoseSearchEvaluator; WIDTH],
+    promotion: &dyn PoseSearchEvaluator,
+    search: &SearchConfig,
+    geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    observe_hard: &dyn Fn(&CandidatePose),
+    cancel: Option<&AtomicBool>,
+) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
+    run_steric_bank_policy(
+        evaluators,
+        promotion,
+        search,
+        BankPolicy::Stalled8,
+        geometry_valid,
+        observe_hard,
+        &mut LineageTracker::off(),
+        cancel,
         None,
     )
 }
@@ -512,15 +594,24 @@ fn run_steric_bank_policy(
     evaluators: [&dyn PoseSearchEvaluator; WIDTH],
     promotion: &dyn PoseSearchEvaluator,
     search: &SearchConfig,
-    cell: StericBankCell,
+    policy: BankPolicy,
     geometry_valid: &dyn Fn(&CandidatePose) -> bool,
     observe_hard: &dyn Fn(&CandidatePose),
     lineage: &mut LineageTracker<'_>,
     cancel: Option<&AtomicBool>,
-    cooperative: bool,
     explorer: Option<&mut dyn resident::ResidentExplorer>,
 ) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
-    debug_assert!(!lineage.active() || (cooperative && cell.is_steric()));
+    debug_assert!(
+        (!lineage.active() && explorer.is_none())
+            || matches!(policy, BankPolicy::Cooperative)
+            || (!lineage.active() && matches!(policy, BankPolicy::Fixed(_)))
+    );
+    let (cell, cooperative, exchange_interval, progress_skips) = match policy {
+        BankPolicy::Factorial(cell) => (cell, false, 0, None),
+        BankPolicy::Cooperative => (StericBankCell::StericBank, true, 0, None),
+        BankPolicy::Fixed(n) => (StericBankCell::StericBank, true, n.get(), None),
+        BankPolicy::Stalled8 => (StericBankCell::StericBank, true, 8, Some(0)),
+    };
     let fail_early = |err: SearchError| CountedBatchSearchError {
         error: err,
         task_work: vec![LocalOptWork::default()],
@@ -529,6 +620,11 @@ fn run_steric_bank_policy(
     };
     if let Err(err) = search.validate() {
         return Err(fail_early(err));
+    }
+    if exchange_interval != 0 && search.temperature_energy <= 0.0 {
+        return Err(fail_early(SearchError::InvalidConfig(
+            "steric exchange requires positive temperature",
+        )));
     }
     if search.num_chains != SLOTS {
         return Err(fail_early(SearchError::InvalidConfig(
@@ -576,6 +672,10 @@ fn run_steric_bank_policy(
         fresh_restarts_applied: 0,
         soft_promotions_attempted: 0,
         soft_promotions_qualified: 0,
+        exchange_interval,
+        progress_skips,
+        cross_joint_evaluations: 0,
+        cross_invalid_outcomes: 0,
         exchange_attempts: 0,
         exchange_accepts: 0,
         promotion_budget,
@@ -759,6 +859,7 @@ fn run_factorial_inner(
                 remaining_prefix: prefix,
                 remaining_suffix: suffix,
                 proposals_run: 0,
+                progress: Progress::new(f64::INFINITY),
             }
         })
         .collect();
@@ -775,6 +876,7 @@ fn run_factorial_inner(
     };
     let mut next_id = 1;
     let resident = explorer.is_some();
+    let mut device_round = 0;
     // Only independent resident solves can be grouped. A cancellation
     // token retains one-at-a-time promotion so it can stop between solves.
     let promotion_width = explorer.as_ref().map(|device| {
@@ -802,6 +904,7 @@ fn run_factorial_inner(
             diag,
             outstanding,
             &mut next_id,
+            &mut device_round,
         )?;
     } else {
         // Stage 1: initialization (charges remaining_prefix).
@@ -831,7 +934,15 @@ fn run_factorial_inner(
                 );
                 let start = match &search.initial_poses {
                     Some(poses) => poses[slot].clone(),
-                    None => sample_initial_pose(&mut rng, &search.search_box, torsions)?,
+                    None => sample_initial_pose_with_torsions(
+                        &mut rng,
+                        &search.search_box,
+                        torsions,
+                        search
+                            .initial_torsions
+                            .as_ref()
+                            .map(|bank| bank[slot].as_slice()),
+                    )?,
                 };
                 let budget = search.local_opt.max_evaluations.min(sw.remaining_prefix);
                 let (receipt, spent, denied) = optimize_slot(
@@ -885,6 +996,7 @@ fn run_factorial_inner(
     if acct.chains_initialized == 0 {
         return Ok(McSearchResult {
             candidates: Vec::new(),
+            candidate_supports: Vec::new(),
             best_search_pose: pools.best,
             stop_reason: if acct.cancelled {
                 SearchStopReason::Cancelled
@@ -895,16 +1007,24 @@ fn run_factorial_inner(
         });
     }
 
+    // Keep parity across the checkpoint even when the prefix ends on an odd round.
+    let mut exchange_round = 0;
     // Helper closure-style loop for prefix / suffix MC exploration.
-    let run_mc_phase = |prefix_phase: bool,
-                        slots: &mut [SlotWalker],
-                        pools: &mut CandidatePools,
-                        acct: &mut SearchAccounting,
-                        diag: &mut StericBankDiagnostics,
-                        outstanding: &mut OutstandingSolve,
-                        lineage: &mut LineageTracker<'_>,
-                        next_id: &mut u64|
+    let mut run_mc_phase = |prefix_phase: bool,
+                            slots: &mut [SlotWalker],
+                            pools: &mut CandidatePools,
+                            acct: &mut SearchAccounting,
+                            diag: &mut StericBankDiagnostics,
+                            outstanding: &mut OutstandingSolve,
+                            lineage: &mut LineageTracker<'_>,
+                            next_id: &mut u64|
      -> Result<(), SearchError> {
+        let gated = diag.progress_skips.is_some();
+        if gated {
+            for sw in slots.iter_mut() {
+                sw.progress = Progress::new(sw.energy.search_objective);
+            }
+        }
         let mut proposal_step = 0usize;
         loop {
             if acct.cancelled || is_cancelled() {
@@ -935,6 +1055,9 @@ fn run_factorial_inner(
                 }
                 ran_any = true;
                 sw.proposals_run += 1;
+                if gated {
+                    sw.progress.stale += 1;
+                }
                 let proposal_idx = sw.proposals_run;
                 let mut sel_rng = derive_stream_rng(
                     search.seed,
@@ -1023,6 +1146,9 @@ fn run_factorial_inner(
                     lineage.accept(slot, id);
                     sw.pose = pose;
                     sw.energy = energy;
+                    if gated {
+                        sw.progress.accepted(energy.search_objective);
+                    }
                     acct.proposals_accepted_mc += 1;
                 } else {
                     acct.proposals_rejected_mc += 1;
@@ -1030,6 +1156,24 @@ fn run_factorial_inner(
             }
             if !ran_any || acct.cancelled {
                 break;
+            }
+            if diag.exchange_interval != 0
+                && proposal_step.is_multiple_of(diag.exchange_interval)
+                && acct.proposals_attempted < max_proposals
+            {
+                if !exchange_sweep(
+                    slots,
+                    evaluators,
+                    search,
+                    prefix_phase,
+                    exchange_round,
+                    diag,
+                    &is_cancelled,
+                ) {
+                    acct.cancelled = true;
+                    break;
+                }
+                exchange_round += 1;
             }
         }
         Ok(())
@@ -1243,6 +1387,7 @@ fn run_factorial_inner(
                 diag,
                 outstanding,
                 &mut next_id,
+                &mut device_round,
             )?;
         } else {
             run_mc_phase(
@@ -1299,7 +1444,13 @@ fn run_factorial_inner(
         metric: search.rmsd_metric.clone(),
     };
     diag.detail.hard_archive_entries = pools.hard_archive.len();
-    let candidates = cluster_top_k(&pools.hard_archive, &final_cfg)?;
+    let (candidates, candidate_supports): (Vec<_>, Vec<_>) = cluster_top_k_with_support(
+        &pools.hard_archive,
+        &final_cfg,
+        DEFAULT_RMSD_CUTOFF_ANGSTROM,
+    )?
+    .into_iter()
+    .unzip();
     acct.cancelled |= is_cancelled();
     let budget_exhausted = !acct.cancelled
         && (diag.search_work.joint_evaluations + diag.promotion_work.joint_evaluations)
@@ -1316,6 +1467,7 @@ fn run_factorial_inner(
 
     Ok(McSearchResult {
         candidates,
+        candidate_supports,
         best_search_pose: pools.best,
         stop_reason,
         accounting: acct.clone(),
@@ -1435,6 +1587,97 @@ fn promote_pending(
     Ok(())
 }
 
+/// Alternate disjoint adjacent edges. Keep quotas, streams and proposal
+/// counters at their original slots; swap only after both destinations validate.
+fn exchange_sweep(
+    slots: &mut [SlotWalker],
+    evaluators: [&dyn PoseSearchEvaluator; WIDTH],
+    search: &SearchConfig,
+    prefix: bool,
+    round: usize,
+    diag: &mut StericBankDiagnostics,
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
+    use super::replica::{cross_energy, steric_log_alpha};
+    for (ladder, group) in slots.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
+        for edge in exchange::edges(round) {
+            let (left, right) = group.split_at_mut(edge + 1);
+            let (a, b) = (&mut left[edge], &mut right[0]);
+            let (ra, rb) = if prefix {
+                (&mut a.remaining_prefix, &mut b.remaining_prefix)
+            } else {
+                (&mut a.remaining_suffix, &mut b.remaining_suffix)
+            };
+            if !exchange::eligible(a.initialized, *ra) || !exchange::eligible(b.initialized, *rb) {
+                continue;
+            }
+            if cancelled() {
+                return false;
+            }
+            if let Some(skips) = &mut diag.progress_skips {
+                if a.progress.stale < 4 {
+                    *skips += 1;
+                    continue;
+                }
+            }
+            let mut cross = |level: usize, pose: &Pose, quota: &mut usize| {
+                let outcome = cross_energy(evaluators[level], search, pose)?;
+                *quota -= 1;
+                diag.search_work.joint_evaluations += 1;
+                diag.cross_joint_evaluations += 1;
+                diag.cross_invalid_outcomes += usize::from(outcome.is_err());
+                Some(outcome)
+            };
+            let Some(x) = cross(edge, &b.pose, ra) else {
+                return false;
+            };
+            diag.exchange_attempts += 1;
+            if cancelled() {
+                return false;
+            }
+            let Some(y) = cross(edge + 1, &a.pose, rb) else {
+                return false;
+            };
+            if cancelled() {
+                return false;
+            }
+            let (Ok((ea, _)), Ok((eb, _))) = (x, y) else {
+                continue;
+            };
+            let t = search.temperature_energy;
+            let Some(alpha) = steric_log_alpha(
+                t,
+                t,
+                a.energy.search_objective,
+                b.energy.search_objective,
+                ea.search_objective,
+                eb.search_objective,
+            ) else {
+                continue;
+            };
+            let mut rng = derive_domain_rng(
+                search.seed,
+                search.ligand_identity_hash,
+                ladder,
+                u64::from_be_bytes(*b"SCREEx01"),
+                round,
+                edge,
+            );
+            if rng.next_f64_open01().ln() < alpha {
+                std::mem::swap(&mut a.pose, &mut b.pose);
+                a.energy = ea;
+                b.energy = eb;
+                if diag.progress_skips.is_some() {
+                    a.progress = Progress::new(ea.search_objective);
+                    b.progress = Progress::new(eb.search_objective);
+                }
+                diag.exchange_accepts += 1;
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::replica::REPLICA_LAMBDAS_V2;
@@ -1496,6 +1739,155 @@ mod tests {
         s.local_opt.max_evaluations = 8;
         s.local_opt.max_iterations = 8;
         s
+    }
+
+    #[test]
+    fn exchange_is_atomic_across_cancellation_and_invalid_destinations() {
+        let evals = lambda_wells(false);
+        let handles = std::array::from_fn(|i| &evals[i] as &dyn PoseSearchEvaluator);
+        let s = base_search(42, 2048);
+        let (_, mut diag) =
+            run_steric_cooperative(handles, &evals[0], &s, &|_| true, None).unwrap();
+        let mut slots: [SlotWalker; WIDTH] = std::array::from_fn(|i| {
+            let mut pose = Pose::identity(0);
+            pose.translation.x = i as f64;
+            SlotWalker {
+                initialized: true,
+                energy: evals[i].evaluate_pose(&pose).unwrap().energy,
+                pose,
+                remaining_prefix: if i < 2 { 5 } else { 1 },
+                remaining_suffix: 3,
+                proposals_run: i,
+                progress: Progress::new(0.),
+            }
+        });
+        diag.progress_skips = Some(0);
+        slots[0].progress.stale = 3;
+        slots[1].progress.stale = 9;
+        assert!(exchange_sweep(
+            &mut slots,
+            handles,
+            &s,
+            true,
+            0,
+            &mut diag,
+            &|| false
+        ));
+        assert_eq!(diag.progress_skips, Some(1));
+        assert_eq!(diag.cross_joint_evaluations, 0);
+        assert_eq!(slots[0].remaining_prefix, 5);
+        slots[0].progress.stale = 4;
+        let calls = std::cell::Cell::new(0);
+        let stop = || {
+            calls.set(calls.get() + 1);
+            calls.get() == 2
+        };
+        assert!(!exchange_sweep(
+            &mut slots, handles, &s, true, 0, &mut diag, &stop
+        ));
+        assert_eq!(diag.cross_joint_evaluations, 1);
+        assert_eq!(
+            (slots[0].remaining_prefix, slots[1].remaining_prefix),
+            (4, 5)
+        );
+        assert_eq!(slots[0].pose.translation.x, 0.);
+        slots[1].pose.translation.x = 50.;
+        assert!(exchange_sweep(
+            &mut slots,
+            handles,
+            &s,
+            true,
+            0,
+            &mut diag,
+            &|| false
+        ));
+        assert_eq!(diag.cross_invalid_outcomes, 1);
+        assert_eq!(diag.exchange_accepts, 0);
+        assert_eq!(diag.cross_joint_evaluations, 3);
+        assert_eq!(slots[1].pose.translation.x, 50.);
+        slots[1].pose.translation.x = 1.;
+        // Favor the exchange unconditionally; verify destination energies, not swapped stale values.
+        slots[0].energy.search_objective = 100.;
+        assert!(exchange_sweep(
+            &mut slots,
+            handles,
+            &s,
+            true,
+            0,
+            &mut diag,
+            &|| false
+        ));
+        assert_eq!(diag.exchange_accepts, 1);
+        for i in 0..2 {
+            assert_eq!(slots[i].progress.stale, 0);
+            assert_eq!(slots[i].progress.best, slots[i].energy.search_objective);
+            assert_eq!(slots[i].pose.translation.x, (1 - i) as f64);
+            assert_eq!(
+                slots[i].energy,
+                evals[i].evaluate_pose(&slots[i].pose).unwrap().energy
+            );
+            assert_eq!(slots[i].proposals_run, i);
+            assert_eq!(slots[i].remaining_suffix, 3);
+        }
+    }
+
+    #[test]
+    fn accepted_uphill_or_roundoff_does_not_reset_stagnation() {
+        let mut p = Progress {
+            best: -3.,
+            stale: 4,
+        };
+        for energy in [-2., -3., -3.0000005] {
+            p.accepted(energy);
+            assert_eq!(p.stale, 4);
+            assert_eq!(p.best, -3.);
+        }
+        p.accepted(-3.01);
+        assert_eq!(p.stale, 0);
+        assert_eq!(p.best, -3.01);
+    }
+
+    #[test]
+    fn cooperative_exchange_replays_charges_cross_work_and_only_reports_hard_energies() {
+        let evals = lambda_wells(true);
+        let handles = std::array::from_fn(|i| &evals[i] as &dyn PoseSearchEvaluator);
+        let mut search = base_search(42, 8192);
+        let run = |s: &SearchConfig| {
+            run_steric_cooperative_re(
+                handles,
+                &evals[0],
+                s,
+                8.try_into().unwrap(),
+                &|_| true,
+                &|_| {},
+                None,
+            )
+        };
+        let (res, d) = run(&search).unwrap();
+        assert!(d.exchange_accepts > 0 && d.exchange_accepts <= d.exchange_attempts);
+        assert_eq!(d.cross_joint_evaluations, 2 * d.exchange_attempts);
+        assert_eq!(
+            d.search_work.joint_evaluations,
+            d.detail.initialization.joint_evaluations
+                + d.detail.mutation.joint_evaluations
+                + d.detail.fresh_restart.joint_evaluations
+                + d.cross_joint_evaluations
+        );
+        assert_eq!(d.search_work.joint_evaluations, 8192 - d.promotion_budget);
+        assert!(d.promotion_work.joint_evaluations <= d.promotion_budget);
+        assert_eq!(
+            res.work.checked_total(),
+            Some(8192 - d.promotion_budget + d.promotion_work.joint_evaluations)
+        );
+        assert!(!res.result.candidates.is_empty());
+        for c in &res.result.candidates {
+            assert_eq!(c.energy, evals[0].evaluate_pose(&c.pose).unwrap().energy);
+        }
+        let (again, diag) = run(&search).unwrap();
+        assert_eq!(d, diag);
+        assert_eq!(res.result.candidates, again.result.candidates);
+        search.temperature_energy = 0.;
+        assert!(run(&search).is_err());
     }
 
     #[test]

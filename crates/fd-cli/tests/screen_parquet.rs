@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use arrow_array::{Array, BooleanArray, RecordBatch, StringArray, UInt64Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -43,12 +43,8 @@ fn write_manifest(root: &Path, tasks: &[String]) -> PathBuf {
     path
 }
 
-fn invoke(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+mod support;
+use support::run as invoke;
 
 fn screen(manifest: &Path, native: &Path, preview: &Path, options: &[&str]) -> Output {
     let mut args = vec![

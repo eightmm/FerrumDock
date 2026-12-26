@@ -14,12 +14,11 @@ use fd_cli::cuda_runtime::{
 use fd_core::{Pose, Vec3};
 use fd_cuda::{CudaSession, GpuLocalOptWorkspace, GridKernelMapping, LocalOptTermination};
 use fd_optim::mc_search::{
-    optimize_pose_local, LocalOptConfig, LocalTermination, OptimizerVariant, PoseEnergy,
-    SearchBoxBounds, SearchConfig,
+    optimize_pose_local, LocalOptConfig, LocalTermination, OptimizerVariant, SearchBoxBounds,
+    SearchConfig,
 };
 use fd_scoring::{
-    profile_for, report_score, EnergyBreakdown, EvaluationMode, MolecularSystem, ReportedScore,
-    ReportingMode,
+    profile_for, report_score, EnergyBreakdown, MolecularSystem, ReportedScore, ReportingMode,
 };
 
 use crate::manifest::{json_escape, write_atomic_artifact};
@@ -187,19 +186,13 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
             if failed {
                 outcome.pose = start;
                 outcome.atom_coords = system.kinematics.reference_coords().to_vec();
-                outcome.energy = PoseEnergy {
-                    intermolecular: initial.intermolecular,
-                    intramolecular: initial.intramolecular,
-                    box_penalty: initial.box_penalty,
-                    constraint_penalty: initial.constraint_penalty,
-                    search_objective: initial.search_objective,
-                };
+                outcome.energy = initial.into();
             }
             (initial, outcome, InitialWork::CudaEnergy, termination)
         }
         (Backend::Cuda, ObjectiveMode::Direct) => unreachable!("resolver rejects CUDA direct"),
     };
-    let final_energy = energy_breakdown(outcome.energy, initial.evaluation_mode);
+    let final_energy = outcome.energy.breakdown(initial.evaluation_mode);
     let report = |energy: &EnergyBreakdown| {
         report_score(
             energy,
@@ -423,17 +416,6 @@ fn solve_one(
         .try_into()
         .map_err(|_| CliError::execution("CUDA local optimizer result count mismatch"))?;
     Ok(result)
-}
-
-fn energy_breakdown(energy: PoseEnergy, evaluation_mode: EvaluationMode) -> EnergyBreakdown {
-    EnergyBreakdown {
-        intermolecular: energy.intermolecular,
-        intramolecular: energy.intramolecular,
-        box_penalty: energy.box_penalty,
-        constraint_penalty: energy.constraint_penalty,
-        search_objective: energy.search_objective,
-        evaluation_mode,
-    }
 }
 
 fn termination_label(reason: LocalTermination) -> &'static str {

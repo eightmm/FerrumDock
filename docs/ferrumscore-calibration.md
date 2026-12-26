@@ -26,7 +26,7 @@ FD-012 neural inference, learned search, or a general ML framework.
   do not treat a completed code PR as numerical validation.
 - [#30 WS11](https://github.com/eightmm/FerrumDock/pull/30) owns authoritative
   graph/feature export, source maps, research API and decoy publishing.
-  Existing fd-optim/src/decoy_dataset.rs provides fd-decoy/1 and
+  The retired fd-optim/src/decoy_dataset.rs provided fd-decoy/1 and
   fd-decoy-manifest/1, stratified selection, candidate and run provenance,
   exact/capped RMSD labels, SDF/JSONL and bin-shortfall accounting. Connect
   it; do not create a competing generator or discard unknown chemistry.

@@ -49,8 +49,8 @@ The synthetic optimizer demo and pair-scoring command check development plumbing
 ### Suggested next instruction for a CLI coding agent
 
 > The highest-leverage next engineering increments are:
-> 1. Wire single-launch heterogeneous distinct-ligand GPU batching into `screen`
->    (`fd-cuda::heterogeneous` / `hetero_dispatch`).
+> 1. Qualify mixed-ligand GPU batching in `screen` at larger scale
+>    (`fd-cuda::heterogeneous` / `cross_ligand`).
 > 2. Extend multi-complex `CR-08` quality and throughput validation of the
 >    Rust CUDA backend.
 > 3. Expand `FD-009` optimizer/search comparisons (`opt01` L-BFGS, `lga`/`csa`),
@@ -76,13 +76,13 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | FD-007 | Monte Carlo search and candidate output | FD-006 | `fd-optim` (`mc_search`, `rmsd`) | Implemented (`4f2cdda`, `988fa87`): CPU MC + generic `PoseSearchEvaluator` batched trait |
 | FD-008 | Real docking CLI and baseline validation | FD-007 | `fd-cli` (`dock`, `writer`, `manifest`), `dock_real_pdb` | Experimental CPU/CUDA `dock`, Vina/Vinardo, optional CPU final direct refinement (Q-007), and [FD-008.04 86-run PyPI Vina 1.2.7 comparison](../benchmarks/fd008_upstream_comparison.md) |
 | FD-009 | Controlled optimizer comparisons | FD-008 | `fd-cuda` (`fd009_optimizer_bench`), `benchmarks/` | Blackwell measurements include symmetry-corrected RMSD, three seeds and history ablation. `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md) |
-| FD-010 | Batched screening and scheduling | FD-008 | `fd-optim` (`scheduler`, `streaming`), `fd-cli` (`screen`), `fd-cuda::cross_ligand` | CLI bucketing and stage timings measured on one device. The shared-grid CUDA solver has separate library coverage. [Single-device report](../benchmarks/fd010_screening_report.md) |
+| FD-010 | Batched screening and scheduling | FD-008 | `fd-optim::streaming`, `fd-cli` (`screen`), `fd-cuda::cross_ligand` | CLI bucketing and stage timings measured on one device. The shared-grid CUDA solver has separate library coverage. [Single-device report](../benchmarks/fd010_screening_report.md) |
 | FD-011 | Receptor heterogeneity and multi-GPU | FD-010 | `fd-cuda::multi_gpu`, `fd-cli` (`screen`) | Pool implemented with live single-GPU and simulated 2/4-device tests. `screen --devices` validates selected ordinals before dispatching static CUDA shards. Static Vina resident MC was measured on one node per model, with 32 tasks per arm and two paired repeats. The median one-device to two-device wall-time ratios were 1.74× for 2× RTX 5070 Ti and 1.72× for 2× RTX 4070 Ti SUPER. Four-device scaling, dynamic-schedule throughput and this paired workload on other GPU models remain open. [Two-device results](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md) |
 | FD-012 | External rescoring adapter (retired) | FD-008 | Removed in PR `#45` | Historical `ferrumdock rescore` subprocess command retired in PR `#45`; classical empirical docking and native `--refine-direct` retained |
 | CR-00..CR-08 | Gated CUDA Rust migration workstream cross-cutting FD-004/006/007/009/010/011/013 | FD-004, FD-006 | [`cuda-rust-migration.md`](cuda-rust-migration.md) | **Wave O17 uses bundled Rust PTX as the sole CUDA backend.** Multi-complex FD-009 scale profiling and remaining CR-08 validation are open. [Q-023](open-decisions.md) |
 | FD-013 | Initial supported release, environment matrix and packaging | FD-008, toolchain work begins with FD-004 | `docs/release-checklist.md`, CI | FerrumDock adopted Apache-2.0 for its own code on 2026-12-07. FD-013 release gates remain open. [D-015](open-decisions.md#d-015--q-019-resolution) · [Release checklist](release-checklist.md) |
 | FD-014 | Additional empirical scorer profiles and native extension mechanism | FD-008, separately prioritized | `fd-scoring`, profile typing and CUDA variants | Vinardo on CPU/CUDA and CLI. FD-014.03/.04 add `score-pair --ad4` for CPU AD4.2 pair scoring and seven composable CPU terms in the library. AD4 GPU grids and docking remain unimplemented |
-| Raw-input gateway and preparation | Raw structure inspection and external preparation | FD-001 | `fd_chem::gateway`, `fd_chem::prep_adapter`, `fd-cli` | `inspect-input` covers PDB, PDBQT, SDF V2000/V3000, mmCIF and XYZ. `prepare-input` validates external preparation output. [CLI handoff](cli-handoff.md#현재-cli와-산출물) |
+| External preparation boundary | Prepared artifacts only | FD-001 | `fd-chem`, `fd-cli` | `inspect-prepared` validates externally prepared pairs; `prepared-library` packs ligands. |
 
 PR #3-#5 (raw-input gateway `fd-chem::gateway`, `inspect-input`, Vinardo profile
 oracle; commit `dca3b3d` and its review fixes) and PR #6 (streaming pipeline;
@@ -353,22 +353,12 @@ Blackwell Max-Q (CC 12.0, driver 580.178.04), and bundled PTX. The
 - **FD-013**: the release checklist records the verified environment and
   open release gates. FerrumDock adopted Apache-2.0 for its own code on
   2026-12-07 and the workspace sets `publish = false`. [D-015](open-decisions.md#d-015--q-019-resolution) · [Release checklist](release-checklist.md)
-- **FD-014 / raw inputs**: Vinardo has CPU and CUDA profiles and CLI selection.
-  FD-014.03/.04 (`075dc3a`) add AD4.2 analytic CPU pair energies and Cartesian
-  gradients and seven composable CPU pair terms. AD4 GPU grids and docking
-  remain unimplemented. The raw gateway (`16aaad7`) adds limited SDF V3000,
-  mmCIF `_atom_site` and XYZ parsers and an external subprocess preparation
-  runner that validates `fdmol-v1` and PDBQT output.
-  [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs),
-  [gateway](../crates/fd-chem/src/gateway.rs), [preparation runner](../crates/fd-chem/src/prep_adapter.rs)
+- **FD-014**: The [AD4](../crates/fd-scoring/src/ad4.rs) and [custom terms](../crates/fd-scoring/src/custom.rs) scoring work remains independent of the retired raw gateway.
 
 **Wave G1 (`285db4f`)** expanded raw-input inspection, added `prepare-input`,
 `rescore`, `score-pair --ad4` and screen CUDA ordinal selection in `crates/fd-cli`,
 and added the existing `dock --refine-direct` option to top-level help.
-The CPU verification includes subprocess stub tests for `prepare-input` and
-`rescore`, the typed AD4 CPU pair path, and raw-format inspection. Both SDF
-versions use `--format sdf`. XYZ remains `inspected-only` without preparation
-policy enforcement because it carries no chain, bond or model state.
+Those raw inspection, preparation and external rescoring commands are historical, not current CLI features.
 At the Wave G1 revision, screen ordinal selection used `MultiGpuConfig` for
 pre-run validation. One ordinal selected the single-device CUDA path, and a
 valid list of two or more exited with code 1 before any task ran. The current

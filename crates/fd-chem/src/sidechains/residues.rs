@@ -9,7 +9,6 @@ use crate::{
     PreparedMolecule, RecordKind, XsAtomType,
 };
 use fd_core::Vec3;
-use fd_scoring::SearchBox;
 use std::collections::{BTreeMap, BTreeSet};
 
 struct Template {
@@ -112,10 +111,8 @@ impl Chi {
 }
 
 pub(super) struct Residue {
-    pub id: String,
     pub name: String,
     pub chis: Vec<Chi>,
-    pub original: Vec<f64>,
     pub members: Vec<usize>,
 }
 
@@ -504,15 +501,12 @@ fn build(
         return Err(reason);
     }
     check_mobile_geometry(mol, xyz, adj, &members, &chis[0].moving)?;
-    let original = chis
-        .iter()
-        .map(|c| c.value(xyz))
-        .collect::<Result<_, _>>()?;
+    for chi in &chis {
+        chi.value(xyz)?;
+    }
     Ok(Residue {
-        id: key.id(),
         name: key.name.clone(),
         chis,
-        original,
         members: atoms.to_vec(),
     })
 }
@@ -607,69 +601,6 @@ fn index(mol: &PreparedMolecule) -> Index<'_> {
         groups,
         identities,
     }
-}
-
-pub(super) fn eligible(
-    mol: &PreparedMolecule,
-    xyz: &[Vec3],
-    region: &SearchBox,
-    sites: &[usize],
-) -> (Vec<Residue>, Vec<(String, String)>) {
-    let Index {
-        adj,
-        groups,
-        identities,
-    } = index(mol);
-    let mut ordered: Vec<_> = groups
-        .into_iter()
-        .map(|(key, atoms)| {
-            let d = atoms
-                .iter()
-                .copied()
-                .filter(|&i| {
-                    mol.atoms[i].element != Element::H
-                        && !matches!(
-                            mol.atoms[i].raw.atom_name.trim(),
-                            "N" | "C" | "CA" | "O" | "OXT"
-                        )
-                })
-                .map(|i| {
-                    // An overflowing square is still a (huge) finite distance,
-                    // not an absent side chain.
-                    let squared = (xyz[i] - region.clamp(xyz[i])).norm_sq();
-                    if squared.is_finite() {
-                        squared
-                    } else {
-                        f64::MAX
-                    }
-                })
-                .min_by(f64::total_cmp);
-            (d, key, atoms)
-        })
-        .collect();
-    ordered.sort_by(|a, b| {
-        a.0.unwrap_or(f64::INFINITY)
-            .total_cmp(&b.0.unwrap_or(f64::INFINITY))
-            .then(a.1.cmp(&b.1))
-    });
-    let mut eligible = Vec::new();
-    let mut skipped = Vec::new();
-    for (d, key, atoms) in ordered {
-        let result = if identities[&identity(&key)].len() > 1 {
-            Err("ambiguous-residue-identity".into())
-        } else if d.is_none() {
-            Err("no-side-chain-heavy-atom".into())
-        } else if d.is_some_and(|d| d > 36.) {
-            Err("outside-6-angstrom".into())
-        } else {
-            build(mol, xyz, &adj, &key, &atoms, sites)
-        };
-        match result {
-            Ok(r) => eligible.push(r),
-            Err(reason) => skipped.push((key.id(), reason)),
-        }
-    }
-    (eligible, skipped)
 }
 
 /// Exact single-chi residues for explicitly declared mobile atoms, in

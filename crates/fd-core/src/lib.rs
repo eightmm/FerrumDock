@@ -30,7 +30,9 @@ pub use pose::*;
 pub mod geometry_metric;
 pub mod result_schema;
 #[doc(hidden)]
+#[path = "runtime_digest.rs"]
 pub mod sha256;
+pub mod stereo;
 
 use std::fmt;
 use std::ops::{Add, Mul, Neg, Sub};

@@ -1,5 +1,7 @@
 # Handoff documents
 
+[Historical integration snapshots and release notes](integration-history.md) preserve the dated evidence formerly in the project charter and README.
+
 **specification, not implemented**
 
 The quoted historic specifications assert no current capability, approval or activation, and the archived notes grant no approval. That statement applies only to those specifications. It does not contradict the owner decision on #214 recorded in this index. See [PROJECT.md](../../PROJECT.md) for verified state.

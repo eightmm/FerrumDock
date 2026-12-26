@@ -1,5 +1,7 @@
 # WS29 [P0/P1/P2] — Native Rust chemistry preparation and input conformer generation
 
+> Historical only (2026-12-18): raw preparation has moved outside FerrumDock. The current CLI consumes `fdmol-v1` and PDBQT pairs.
+
 Status: proposed owner-requested implementation contract; documentation-only.
 Reviewed main [1b5f07a9](https://github.com/eightmm/FerrumDock/tree/1b5f07a9d125e021b060b33f6565cc2469c2a1ac)
 on 2026-12-04. No implementation, dependency adoption or measured speedup claimed.

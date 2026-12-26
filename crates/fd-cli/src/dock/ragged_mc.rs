@@ -469,9 +469,14 @@ fn ragged_resident(
             if let Some(error) = a.error {
                 return Err(fail(error));
             }
-            let candidates = task
+            fd_cuda::McLocalSolveCounts::from_chain_states(
+                a.chains.iter().map(|c| &c.state),
+                resident_init_attempts(cfg.initial_poses.is_some()),
+            )
+            .map_err(|e| fail(e.to_string()))?;
+            let (candidates, candidate_supports): (Vec<_>, Vec<_>) = task
                 .measure_resident_candidates(|| {
-                    cluster_top_k(
+                    fd_optim::rmsd::cluster_top_k_with_support(
                         &a.pool,
                         &ClusteringConfig {
                             rmsd_cutoff: cfg.archive_rmsd_cutoff,
@@ -479,9 +484,12 @@ fn ragged_resident(
                             energy_window: cfg.energy_window,
                             metric: cfg.rmsd_metric.clone(),
                         },
+                        fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM,
                     )
                 })
-                .map_err(|e| fail(e.to_string()))?;
+                .map_err(|e| fail(e.to_string()))?
+                .into_iter()
+                .unzip();
             let stop_reason = if candidates.is_empty() {
                 SearchStopReason::NoFeasiblePoses
             } else if a.chains.iter().any(|s| s.state.budget_exhausted != 0) {
@@ -498,6 +506,7 @@ fn ragged_resident(
                 cooperative: None,
                 search: McSearchResult {
                     candidates,
+                    candidate_supports,
                     best_search_pose: a.best,
                     stop_reason,
                     accounting,

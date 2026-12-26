@@ -1,14 +1,12 @@
 //! Controlled initialization contracts, not molecular docking benchmarks.
 
 use fd_core::{EvalError, Pose, Vec3};
-use fd_optim::cache::sha256;
-use fd_optim::checkpoint::SearchCheckpoint;
 use fd_optim::csa::CsaConfig;
 use fd_optim::lga::LgaConfig;
 use fd_optim::mc_search::{
     optimize_pose_batch_local_counted, optimize_pose_local_counted, run_mc_search_batch,
     run_mc_search_batch_counted, run_mc_search_with_cancel, CountedLocalOptResult, LocalOptConfig,
-    LocalOptOutcome, LocalOptWork, LocalTermination, McSearchResult, PoseEnergy, PoseEvaluation,
+    LocalOptOutcome, LocalOptWork, LocalTermination, PoseEnergy, PoseEvaluation,
     PoseSearchEvaluator, SearchBoxBounds, SearchConfig, SearchError, SearchStopReason,
 };
 use fd_optim::search_strategy::{run_strategy, StrategyConfig};
@@ -519,7 +517,7 @@ fn partial_batch_keeps_completed_work_and_the_unresolved_reservation() {
 }
 
 #[test]
-fn counted_and_legacy_paths_match_fixed_work_archive_and_accounting_bytes() {
+fn counted_and_legacy_paths_match_fixed_work_candidates_and_accounting() {
     #[derive(Default)]
     struct LegacyEvaluator(ScriptedEvaluator<'static>);
 
@@ -545,24 +543,10 @@ fn counted_and_legacy_paths_match_fixed_work_archive_and_accounting_bytes() {
     let mut results =
         run_mc_search_batch_counted(&counted_evaluator, std::slice::from_ref(&c), None).unwrap();
     let counted = results.pop().unwrap();
-    let encode = |result: McSearchResult| {
-        SearchCheckpoint {
-            run_digest: sha256(b"fixed-work-mc"),
-            strategy_name: "mc-chains-v1".into(),
-            strategy_version: 1,
-            seed: c.seed,
-            accounting: result.accounting,
-            chains: Vec::new(),
-            candidates: result.candidates,
-        }
-        .encode()
-        .unwrap()
-    };
     assert_eq!(legacy.stop_reason, SearchStopReason::Completed);
     assert_eq!(legacy.accounting.proposals_attempted, c.proposals_per_chain);
     assert!(!legacy.candidates.is_empty());
     assert_eq!(legacy, counted.result);
-    assert_eq!(encode(legacy), encode(counted.result));
     assert_eq!(
         legacy_evaluator.0.calls.get(),
         counted_evaluator.calls.get()

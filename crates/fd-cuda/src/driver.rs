@@ -121,6 +121,7 @@ pub struct CudaMemoryInfo {
 pub(crate) enum McChunkMode {
     Legacy,
     Steric,
+    Exchange,
     Warp1,
     Warp2,
     Warp4,
@@ -131,7 +132,7 @@ pub(crate) enum McChunkMode {
 impl McChunkMode {
     pub(crate) fn warps_per_block(self) -> u32 {
         match self {
-            Self::Legacy | Self::Steric | Self::Warp4 => 4,
+            Self::Legacy | Self::Steric | Self::Exchange | Self::Warp4 => 4,
             Self::Warp1 => 1,
             Self::Warp2 => 2,
             Self::Warp8 => 8,
@@ -341,6 +342,7 @@ mod linux {
         event_create: Create,
         event_record: EventRecord,
         event_sync: HandleCall,
+        event_query: HandleCall,
         event_elapsed: EventElapsed,
         event_destroy: HandleCall,
     }
@@ -411,6 +413,7 @@ mod linux {
                 event_create: load!("cuEventCreate", Create),
                 event_record: load!("cuEventRecord", EventRecord),
                 event_sync: load!("cuEventSynchronize", HandleCall),
+                event_query: load!("cuEventQuery", HandleCall),
                 event_elapsed: load!("cuEventElapsedTime", EventElapsed),
                 event_destroy: load!("cuEventDestroy_v2", HandleCall),
             };
@@ -876,6 +879,15 @@ mod linux {
             self.recorded.replace(Some(lease));
             Ok(())
         }
+        /// Scheduling hint only. Leave completion leases to the normal drain path.
+        pub(crate) fn ready(&self) -> Result<bool, CudaError> {
+            self.context.set_current()?;
+            // SAFETY: this live event belongs to the current owner context.
+            match unsafe { (self.context.driver.event_query)(self.handle) } {
+                600 => Ok(false), // CUDA_ERROR_NOT_READY
+                code => check("cuEventQuery", code).map(|()| true),
+            }
+        }
         pub fn synchronize(&self) -> Result<(), CudaError> {
             let result = self.context.set_current_for_cleanup().and_then(|()| {
                 // SAFETY: the event belongs to the current live context.
@@ -1045,6 +1057,7 @@ mod linux {
                 event_create: unused!(*mut *mut c_void, u32),
                 event_record: unused!(*mut c_void, *mut c_void),
                 event_sync: unused!(*mut c_void),
+                event_query: unused!(*mut c_void),
                 event_elapsed: unused!(*mut f32, *mut c_void, *mut c_void),
                 event_destroy: unused!(*mut c_void),
             })
@@ -1292,6 +1305,7 @@ mod linux {
                     0,
                     mapping,
                     caps,
+                    None,
                 )
             };
             for (function, mapping, caps) in [
@@ -1318,6 +1332,238 @@ mod linux {
             assert!(!caps.uses.is_complete(context.drain_epoch.get()));
             stream.synchronize().unwrap();
             assert!(caps.uses.is_complete(context.drain_epoch.get()));
+        }
+
+        #[test]
+        fn block_incident_is_uploaded_once_and_retries_after_each_failure() {
+            use crate::local_opt::reserve_block_incident;
+            use crate::FdIntraPairU32;
+
+            thread_local! {
+                static FAIL: Cell<&'static str> = const { Cell::new("") };
+                static UPLOADED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+            }
+            unsafe extern "C" fn alloc(ptr: *mut u64, _: usize) -> c_int {
+                if FAIL.get() == "alloc" {
+                    return 2;
+                }
+                // SAFETY: The caller passes a writable device pointer.
+                unsafe { ptr.write(8192) };
+                0
+            }
+            unsafe extern "C" fn upload(_: u64, source: *const c_void, bytes: usize) -> c_int {
+                if FAIL.get() == "upload" {
+                    return 1;
+                }
+                // SAFETY: This mock only receives u32 index uploads of `bytes` bytes.
+                let words = unsafe { std::slice::from_raw_parts(source.cast::<u32>(), bytes / 4) };
+                UPLOADED.set(words.to_vec());
+                0
+            }
+            unsafe extern "C" fn readback(target: *mut c_void, _: u64, bytes: usize) -> c_int {
+                let pairs = [0u32, 1, 1, 2];
+                if FAIL.get() == "readback" || bytes != std::mem::size_of_val(&pairs) {
+                    return 1;
+                }
+                // SAFETY: The destination holds two pairs, four u32 words.
+                unsafe { target.cast::<[u32; 4]>().write(pairs) };
+                0
+            }
+
+            let mut driver = failing_dma_driver();
+            let mock = Arc::get_mut(&mut driver).unwrap();
+            mock.alloc = alloc;
+            mock.htod = upload;
+            mock.dtoh = readback;
+            let context = mock_context(driver);
+            let pairs: CudaBuffer<FdIntraPairU32> = buffer(&context, 2);
+            let mut slot = None;
+            let _ = copy_trace::take();
+            let _ = copy_trace::take_activity();
+            let frees = TEST_FREES.get();
+
+            for (failure, call) in [
+                ("readback", "cuMemcpyDtoH_v2"),
+                ("alloc", "cuMemAlloc_v2"),
+                ("upload", "cuMemcpyHtoD_v2"),
+            ] {
+                FAIL.set(failure);
+                let result = reserve_block_incident(&context, &pairs, 3, 2, &mut slot);
+                assert!(
+                    matches!(
+                        result,
+                        Err(CudaError::DriverCallFailed { fn_name, .. }) if fn_name == call
+                    ),
+                    "{failure}: {result:?}"
+                );
+                assert!(slot.is_none(), "{failure}");
+            }
+            // Only the failed upload had an allocation to release.
+            assert_eq!(TEST_FREES.get(), frees + 1);
+
+            FAIL.set("");
+            let _ = copy_trace::take();
+            let _ = copy_trace::take_activity();
+            reserve_block_incident(&context, &pairs, 3, 2, &mut slot).unwrap();
+            assert_eq!(UPLOADED.take(), [0, 1, 3, 4, 0, 1, 2, 3]);
+            let copies = copy_trace::take();
+            assert_eq!((copies.sync_dtoh_copies, copies.sync_htod_copies), (1, 1));
+            assert_eq!(copy_trace::take_activity().device_allocations, 1);
+
+            reserve_block_incident(&context, &pairs, 3, 2, &mut slot).unwrap();
+            assert_eq!(copy_trace::take(), Default::default());
+            assert_eq!(copy_trace::take_activity(), Default::default());
+            assert_eq!(slot.unwrap().len(), 8);
+
+            // The unwritten placeholder pair of an empty ligand is never read.
+            FAIL.set("readback");
+            let empty: CudaBuffer<FdIntraPairU32> = buffer(&context, 1);
+            let mut slot = None;
+            reserve_block_incident(&context, &empty, 3, 0, &mut slot).unwrap();
+            assert_eq!(UPLOADED.take(), [0; 4]);
+            assert_eq!(copy_trace::take().sync_dtoh_copies, 0);
+        }
+
+        #[test]
+        fn block_local_opt_requires_exact_entry_mapping_and_incident_pairs() {
+            use crate::GridKernelMapping::{BlockPerPose, ThreadPerPose, WarpPerPose};
+
+            // 3 atoms and 2 pairs: 4 offsets and 4 entries.
+            const LEN: usize = 8;
+            const INCIDENT_PTR: u64 = 4096;
+
+            unsafe extern "C" fn check_args(
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+                _: u32,
+                block_x: u32,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: *mut c_void,
+                args: *mut *mut c_void,
+                _: *mut *mut c_void,
+            ) -> c_int {
+                // SAFETY: This mock is only reached by block launches, which pass
+                // 23 shared arguments and the appended CSR.
+                let args = unsafe { std::slice::from_raw_parts(args, 24) };
+                // SAFETY: Arguments 19..23 are the four u32 dimensions.
+                let dims = [19, 20, 21, 22].map(|i| unsafe { args[i].cast::<u32>().read() });
+                // SAFETY: The trailing argument is a u64 device address.
+                let trailing = unsafe { args[23].cast::<u64>().read() };
+                if block_x != 128 || dims != [3, 0, 2, 1] || trailing != INCIDENT_PTR {
+                    return -2;
+                }
+                0
+            }
+
+            TEST_DRAIN_CODE.set(0);
+            let mut driver = failing_dma_driver();
+            Arc::get_mut(&mut driver).unwrap().launch = check_args;
+            let context = mock_context(Arc::clone(&driver));
+            let other = mock_context(driver);
+            context.module.get_or_init(|| CudaModule {
+                handle: std::ptr::null_mut(),
+                uses: ResourceUses::default(),
+            });
+            let stream = CudaStream {
+                context: Arc::clone(&context),
+                handle: std::ptr::null_mut(),
+                progress: Rc::default(),
+            };
+            let incident = |owner, len| {
+                let mut value: CudaBuffer<u32> = buffer(owner, len);
+                value.ptr = INCIDENT_PTR;
+                value
+            };
+            let valid = incident(&context, LEN);
+            let short = incident(&context, LEN - 1);
+            let long = incident(&context, LEN + 1);
+            let foreign = incident(&other, LEN);
+            let launch = |name: &str, mapping, caps, incident| {
+                let function = CudaFunction {
+                    context: Arc::clone(&context),
+                    handle: std::ptr::null_mut(),
+                    name: name.to_owned(),
+                };
+                function.launch_local_opt(
+                    &stream,
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 3),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 2),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 3),
+                    &buffer(&context, 3),
+                    &buffer(&context, 48),
+                    &buffer(&context, 98),
+                    3,
+                    0,
+                    2,
+                    1,
+                    0,
+                    mapping,
+                    caps,
+                    incident,
+                )
+            };
+            let bfgs = CudaFunction::BLOCK_BFGS_ENTRY;
+            let lbfgs = CudaFunction::BLOCK_LBFGS_ENTRY;
+            let thread = "fd_vina_local_opt_bfgs_thread_f32";
+            let warp = "fd_vina_local_opt_lbfgs_warp_f32";
+            for (name, mapping, incident) in [
+                (bfgs, BlockPerPose, None),
+                (lbfgs, BlockPerPose, None),
+                (bfgs, ThreadPerPose, Some(&valid)),
+                (lbfgs, WarpPerPose, Some(&valid)),
+                (bfgs, ThreadPerPose, None),
+                (thread, ThreadPerPose, Some(&valid)),
+                (thread, BlockPerPose, Some(&valid)),
+                (thread, BlockPerPose, None),
+                (warp, WarpPerPose, Some(&valid)),
+                (
+                    CudaFunction::POPULATION_SOLVE_ENTRY,
+                    ThreadPerPose,
+                    Some(&valid),
+                ),
+                (bfgs, BlockPerPose, Some(&short)),
+                (bfgs, BlockPerPose, Some(&long)),
+                (lbfgs, BlockPerPose, Some(&foreign)),
+            ] {
+                assert!(
+                    matches!(
+                        launch(name, mapping, None, incident),
+                        Err(CudaError::InvalidInput(_))
+                    ),
+                    "{name} {mapping:?}"
+                );
+            }
+            // Caps stay exclusive to the thread population entry.
+            let caps: CudaBuffer<u32> = buffer(&context, 1);
+            assert!(matches!(
+                launch(bfgs, BlockPerPose, Some(&caps), Some(&valid)),
+                Err(CudaError::InvalidInput(_))
+            ));
+            assert_eq!(stream.progress.submitted.get(), 0);
+            assert!(valid.uses.is_complete(context.drain_epoch.get()));
+
+            for name in [bfgs, lbfgs] {
+                assert_eq!(launch(name, BlockPerPose, None, Some(&valid)), Ok(()));
+                assert!(!valid.uses.is_complete(context.drain_epoch.get()));
+                stream.synchronize().unwrap();
+                assert!(valid.uses.is_complete(context.drain_epoch.get()));
+            }
         }
 
         #[test]
@@ -2203,6 +2449,8 @@ mod linux {
     impl CudaFunction {
         pub(crate) const POPULATION_SOLVE_ENTRY: &'static str =
             "fd_vina_population_solve_bfgs_thread_f32";
+        pub(crate) const BLOCK_BFGS_ENTRY: &'static str = "fd_vina_local_opt_bfgs_block_f32";
+        pub(crate) const BLOCK_LBFGS_ENTRY: &'static str = "fd_vina_local_opt_lbfgs_block_f32";
 
         fn module_uses(&self) -> &ResourceUses {
             // Function creation requires the module, and retains its owner until drop.
@@ -2252,6 +2500,9 @@ mod linux {
         LgaUpdateConfig,
         LgaUpdateReceipt,
         LgaValueReceiptF32,
+        crate::vina127_abi::Model,
+        crate::vina127_abi::Start,
+        crate::vina127_abi::Bank,
         crate::direct::FdDirectConfig,
         crate::ad4::abi::Site,
         crate::ad4::abi::Params,
@@ -2655,10 +2906,6 @@ mod linux {
         }
         pub fn len(&self) -> usize {
             self.len
-        }
-        #[allow(dead_code)]
-        pub fn is_empty(&self) -> bool {
-            self.len == 0
         }
         pub fn copy_from_slice(&self, values: &[T]) -> Result<(), CudaError> {
             self.copy_from_slice_at(0, values)
@@ -3156,20 +3403,16 @@ mod linux {
     }
 
     impl CudaFunction {
-        #[allow(dead_code, reason = "used by the upcoming resident CSA caller")]
         pub(crate) const CSA_BANK_UPDATE_ENTRY: &'static str = "fd_population_csa_bank_update_f64";
 
-        #[allow(dead_code, reason = "used by the upcoming resident CSA caller")]
         pub(crate) const CSA_PREPARE_ROUND_ENTRY: &'static str =
             "fd_population_csa_prepare_round_f32";
 
-        #[allow(dead_code, reason = "used by the upcoming resident CSA caller")]
         pub(crate) const CSA_SETTLE_OPT00_ENTRY: &'static str = "fd_population_csa_settle_opt00";
 
         /// Admit uploaded seeds in round zero or generate one round of children.
         /// The caller initializes and orders the stage receipts and preserves
         /// their identity through solve and settlement.
-        #[allow(dead_code, reason = "used by the upcoming resident CSA caller")]
         pub(crate) fn launch_csa_prepare_round(
             &self,
             stream: &CudaStream,
@@ -3261,7 +3504,6 @@ mod linux {
 
         /// Settle the original slots and caps after OPT-00 completes.
         /// The caller preserves the initialized work and receipts from preparation.
-        #[allow(dead_code, reason = "used by the upcoming resident CSA caller")]
         pub(crate) fn launch_csa_settle_opt00(
             &self,
             stream: &CudaStream,
@@ -3310,14 +3552,12 @@ mod linux {
             )
         }
 
-        #[allow(dead_code, reason = "used by the upcoming resident CSA caller")]
         pub(crate) const CSA_PREPARE_ACCEPTED_ENTRY: &'static str =
             "fd_population_csa_prepare_accepted_f64";
 
         /// Materialize accepted geometry and rank into the bank's round rows.
         /// The caller validates topology, orders producers and consumers, and
         /// stops the task on any nonzero receipt status.
-        #[allow(dead_code, reason = "used by the upcoming resident CSA caller")]
         pub(crate) fn launch_csa_prepare_accepted(
             &self,
             stream: &CudaStream,
@@ -3408,7 +3648,6 @@ mod linux {
         /// Apply the ordered candidate rows to one bank. The caller orders
         /// producers and consumers, preserves atom order and state across
         /// rounds, and stops the task on any nonzero receipt status.
-        #[allow(dead_code, reason = "used by the upcoming resident CSA caller")]
         pub(crate) fn launch_csa_bank_update(
             &self,
             stream: &CudaStream,
@@ -3566,6 +3805,71 @@ mod linux {
                     1,
                     1,
                     threads,
+                    1,
+                    1,
+                    0,
+                    stream.handle,
+                    args.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            })
+        }
+
+        pub(crate) fn launch_shortlist(
+            &self,
+            stream: &CudaStream,
+            energies: &CudaBuffer<f32>,
+            cells: &CudaBuffer<u32>,
+            output: &CudaBuffer<u32>,
+        ) -> Result<(), CudaError> {
+            use crate::shortlist::{MAX_CANDIDATES, MAX_KEEP};
+            let n = energies.len();
+            let k = output.len();
+            if self.name != "fd_shortlist_f32"
+                || !(1..=MAX_CANDIDATES).contains(&n)
+                || cells.len() != n
+                || !(1..=MAX_KEEP.min(n)).contains(&k)
+                || [
+                    &stream.context,
+                    &energies.context,
+                    &cells.context,
+                    &output.context,
+                ]
+                .iter()
+                .any(|ctx| !Arc::ptr_eq(&self.context, ctx))
+                || cells.ptr == output.ptr
+            {
+                return Err(CudaError::InvalidInput("invalid shortlist launch"));
+            }
+            let mut count = n as u32;
+            let mut keep = k as u32;
+            let mut energies_ptr = energies.ptr;
+            let mut cells_ptr = cells.ptr;
+            let mut output_ptr = output.ptr;
+            let mut args = [
+                (&mut energies_ptr as *mut u64).cast(),
+                (&mut cells_ptr as *mut u64).cast(),
+                (&mut output_ptr as *mut u64).cast(),
+                (&mut count as *mut u32).cast(),
+                (&mut keep as *mut u32).cast(),
+            ];
+            self.context.launch_limits.check(1, 1, 128, 512)?;
+            self.context.set_current()?;
+            stream.track_submission(&[
+                self.module_uses(),
+                &energies.uses,
+                &cells.uses,
+                &output.uses,
+            ])?;
+            // SAFETY: the named kernel takes these three checked, disjoint
+            // typed spans and two u32 lengths. The stream tracks all uses.
+            check("cuLaunchKernel(shortlist)", unsafe {
+                (self.context.driver.launch)(
+                    self.handle,
+                    1,
+                    1,
+                    1,
+                    128,
                     1,
                     1,
                     0,
@@ -3981,6 +4285,8 @@ mod linux {
         }
         /// The population caller must order cap and pose writes before launch
         /// and check row admission before consuming solver outputs.
+        /// `block_incident` is required by, and only by, the two block entries.
+        /// Its contents must be the incident-pair CSR of `pairs`.
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn launch_local_opt(
             &self,
@@ -4011,8 +4317,25 @@ mod linux {
             total_moving: usize,
             mapping: crate::GridKernelMapping,
             evaluation_caps: Option<&CudaBuffer<u32>>,
+            block_incident: Option<&CudaBuffer<u32>>,
         ) -> Result<(), CudaError> {
             let context = &self.context;
+            let block_entry = matches!(
+                self.name.as_str(),
+                Self::BLOCK_BFGS_ENTRY | Self::BLOCK_LBFGS_ENTRY
+            );
+            if block_entry != (mapping == crate::GridKernelMapping::BlockPerPose)
+                || block_entry != block_incident.is_some()
+                || block_incident.is_some_and(|incident| {
+                    crate::local_opt::block_incident_len(num_atoms as usize, num_pairs as usize)
+                        != Some(incident.len)
+                        || !Arc::ptr_eq(context, &incident.context)
+                })
+            {
+                return Err(CudaError::InvalidInput(
+                    "invalid block local opt entry, mapping or incident pairs",
+                ));
+            }
             if (self.name == Self::POPULATION_SOLVE_ENTRY) != evaluation_caps.is_some()
                 || evaluation_caps.is_some_and(|caps| {
                     mapping != crate::GridKernelMapping::ThreadPerPose
@@ -4190,17 +4513,19 @@ mod linux {
                 &work_vecs.uses,
                 &work_hessian.uses,
             ])?;
-            let mut p_caps;
-            let args = if let Some(caps) = evaluation_caps {
-                caps.uses.track(&lease);
-                p_caps = caps.ptr;
-                args[LEGACY_ARG_COUNT] = (&mut p_caps as *mut u64).cast();
+            // The entry checks above make these two trailing arrays exclusive.
+            let mut p_trailing;
+            let args = if let Some(trailing) = evaluation_caps.or(block_incident) {
+                trailing.uses.track(&lease);
+                p_trailing = trailing.ptr;
+                args[LEGACY_ARG_COUNT] = (&mut p_trailing as *mut u64).cast();
                 &mut args[..]
             } else {
                 &mut args[..LEGACY_ARG_COUNT]
             };
             // SAFETY: The local opt entries share the first 23 parameters. Only the checked
-            // population solve entry receives the appended per-pose cap array. Every buffer
+            // population solve entry receives the appended per-pose cap array, and only the
+            // checked block entries receive the appended incident-pair CSR. Every buffer
             // belongs to the active context and has the checked length, including work_hessian
             // sized by FD_LOCAL_OPT_AUX_STRIDE. All uses are tracked through stream completion.
             // The caller validated the optimizer config for the selected variant.
@@ -4407,6 +4732,74 @@ mod linux {
             )
         }
 
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn launch_vina127(
+            &self,
+            stream: &CudaStream,
+            begin: &CudaEvent,
+            models: &[crate::vina127_abi::Model],
+            rows: &[crate::vina127_abi::Start],
+            map: &CudaBuffer<f64>,
+            small: &CudaBuffer<f32>,
+            tables: &CudaBuffer<f64>,
+            starts: &CudaBuffer<crate::vina127_abi::Start>,
+            banks: &CudaBuffer<crate::vina127_abi::Bank>,
+            config: &CudaBuffer<crate::vina127_abi::Model>,
+            mapping: crate::vina127::Mapping,
+        ) -> Result<(), CudaError> {
+            use crate::vina127_abi::{ATOMS, BEST_ONLY, MIXED_MAPS, TABLE, TYPES};
+            let n = starts.len();
+            if self.name != mapping.symbol()
+                || !(1..=fd_scoring::vina127::MAX_BATCH_CHAINS).contains(&n)
+                || banks.len() != n
+                || rows.len() != n
+                || config.len() != models.len()
+                || rows.iter().any(|r| r.model >= models.len() as u64)
+                || models.iter().any(|m| {
+                    !m.nodes.iter().all(|d| (2..=513).contains(d))
+                        || m.flags & !(MIXED_MAPS | BEST_ONLY) != 0
+                        || m.table_count as usize * TABLE != tables.len()
+                        || m.site.iter().enumerate().any(|(i, &[ty, degree])| {
+                            (ty != u32::MAX
+                                && ty as usize
+                                    + m.nodes.iter().fold(1usize, |n, &d| n * d as usize)
+                                    > if m.flags & MIXED_MAPS == 0 {
+                                        map.len()
+                                    } else {
+                                        small.len()
+                                    })
+                                || degree as usize >= ATOMS
+                                || m.neighbors[..degree as usize].iter().any(|row| {
+                                    row[i] as usize >= ATOMS * m.table_count as usize
+                                        || row[i] as usize % ATOMS >= m.atoms as usize
+                                })
+                        })
+                })
+                || tables.len() > TYPES * TYPES * TABLE
+            {
+                return Err(CudaError::InvalidInput(
+                    "invalid Vina reference launch spans",
+                ));
+            }
+            config.copy_from_slice(models)?;
+            starts.copy_from_slice(rows)?;
+            begin.record(stream)?;
+            self.launch_counted(
+                stream,
+                [
+                    config.kernel_argument(),
+                    map.kernel_argument(),
+                    small.kernel_argument(),
+                    tables.kernel_argument(),
+                    starts.kernel_argument(),
+                    banks.kernel_argument(),
+                ],
+                n as u32,
+                1,
+                mapping.threads(),
+            )
+        }
+
         fn launch_pose_count<const N: usize>(
             &self,
             stream: &CudaStream,
@@ -4479,6 +4872,7 @@ mod linux {
             match self {
                 Self::Legacy => "fd_vina_mc_chunk_f32",
                 Self::Steric => "fd_vina_steric_mc_chunk_f32",
+                Self::Exchange => "fd_vina_steric_exchange_f32",
                 Self::Warp1 | Self::Warp2 | Self::Warp4 | Self::Warp8 => {
                     "fd_vina_mc_chunk_warp_f32"
                 }
@@ -4502,12 +4896,14 @@ mod linux {
                     "invalid MC chunk launch dimensions",
                 ));
             }
-            if self == Self::Steric && num_chains != 16 {
+            if matches!(self, Self::Steric | Self::Exchange) && num_chains != 16 {
                 return Err(CudaError::InvalidInput(
                     "steric MC requires exactly 16 slots",
                 ));
             }
-            let shared_bytes = if !matches!(self, Self::Legacy | Self::Steric) && num_atoms <= 64 {
+            let shared_bytes = if !matches!(self, Self::Legacy | Self::Steric | Self::Exchange)
+                && num_atoms <= 64
+            {
                 // Contiguous atoms, then per-warp coordinates, then per-warp gradients.
                 num_atoms
                     .checked_mul(warps * 2 * VEC3_BYTES + ATOM_BYTES)
@@ -4555,6 +4951,7 @@ mod linux {
             grid: &CudaBuffer<f32>,
             repulsion: Option<&CudaBuffer<f32>>,
             observations: Option<&crate::mc::steric::observation::ObservationBuffers>,
+            exchange: Option<&crate::mc::steric::exchange::Buffers>,
             config: &crate::FdMcConfigF32,
             header: &CudaBuffer<crate::FdGridHeaderF32>,
             atoms: &CudaBuffer<crate::FdLocalOptAtomF32>,
@@ -4581,6 +4978,11 @@ mod linux {
             work_atom_grads: &CudaBuffer<crate::FdVec3F32>,
             work_vecs: &CudaBuffer<f32>,
             work_hessian: &CudaBuffer<f32>,
+            // Experimental deferred ordered pair-gradient staging and the
+            // torsion plan. Bound together, only for an ordered OPT-00 warp
+            // launch; every other mode passes None and the warp entry sees
+            // null pointers it never dereferences.
+            ordered: Option<(&CudaBuffer<f32>, &CudaBuffer<u32>)>,
             num_atoms: u32,
             num_torsions: u32,
             num_pairs: u32,
@@ -4605,7 +5007,18 @@ mod linux {
                 .and_then(|n| n.checked_mul(num_chains as usize))
                 .ok_or(CudaError::InvalidInput("mc hessian work overflow"))?;
             let nc = num_chains as usize;
-            let (mut p_log, mut p_angles) = if let Some(log) = observations {
+            let (p_log, mut p_angles) = if let Some(x) = exchange {
+                if observations.is_some()
+                    || config.chunk_steps > 1
+                    || x.thresholds.len != nc
+                    || x.outcomes.len != nc
+                    || !Arc::ptr_eq(context, &x.thresholds.context)
+                    || !Arc::ptr_eq(context, &x.outcomes.context)
+                {
+                    return Err(CudaError::InvalidInput("invalid steric exchange buffers"));
+                }
+                (x.thresholds.ptr, x.outcomes.ptr)
+            } else if let Some(log) = observations {
                 let (count, angles) = crate::mc::steric::observation::shape(
                     config.chunk_steps,
                     config.max_init_attempts,
@@ -4625,7 +5038,9 @@ mod linux {
             } else {
                 (0, 0)
             };
-            if (self.mode == McChunkMode::Steric) != repulsion.is_some()
+            if (self.mode == McChunkMode::Exchange) != exchange.is_some()
+                || matches!(self.mode, McChunkMode::Steric | McChunkMode::Exchange)
+                    != repulsion.is_some()
                 || repulsion.is_some_and(|r| {
                     r.len != grid.len || r.ptr == grid.ptr || !Arc::ptr_eq(context, &r.context)
                 })
@@ -4692,6 +5107,66 @@ mod linux {
                     "invalid mc chunk launch buffers or contexts",
                 ));
             }
+            // The ordered buffers are additional device memory, not a substitute
+            // for any live optimizer state. Check the full per-chain staging
+            // product and the plan length, their contexts, and that each is a
+            // distinct allocation from every buffer the kernel writes or reads.
+            if let Some((stage, plan)) = ordered {
+                let needed = crate::mc::ordered_pair_stage_elements(nc, num_pairs as usize)
+                    .ok_or(CudaError::InvalidInput("mc pair stage overflow"))?;
+                let plan_words = crate::mc::torsion_plan_words(num_torsions as usize, total_moving)
+                    .ok_or(CudaError::InvalidInput("mc torsion plan overflow"))?;
+                let buffers = [
+                    grid.ptr,
+                    header.ptr,
+                    atoms.ptr,
+                    joints.ptr,
+                    moving_atoms.ptr,
+                    pairs.ptr,
+                    weights.ptr,
+                    mc_config.ptr,
+                    chain_states.ptr,
+                    cur_trans.ptr,
+                    cur_quat.ptr,
+                    cur_torsions.ptr,
+                    best_trans.ptr,
+                    best_quat.ptr,
+                    best_torsions.ptr,
+                    trial_in_trans.ptr,
+                    trial_in_quat.ptr,
+                    trial_in_torsions.ptr,
+                    trial_out_trans.ptr,
+                    trial_out_quat.ptr,
+                    trial_out_torsions.ptr,
+                    trial_out_summary.ptr,
+                    work_coords.ptr,
+                    work_atom_grads.ptr,
+                    work_vecs.ptr,
+                    work_hessian.ptr,
+                ];
+                let aliased = buffers.contains(&stage.ptr)
+                    || buffers.contains(&plan.ptr)
+                    || stage.ptr == plan.ptr;
+                if !matches!(
+                    self.mode,
+                    McChunkMode::Warp1
+                        | McChunkMode::Warp2
+                        | McChunkMode::Warp4
+                        | McChunkMode::Warp8
+                ) || repulsion.is_some()
+                    || observations.is_some()
+                    || exchange.is_some()
+                    || stage.len < needed
+                    || plan.len < plan_words
+                    || aliased
+                    || !Arc::ptr_eq(context, &stage.context)
+                    || !Arc::ptr_eq(context, &plan.context)
+                {
+                    return Err(CudaError::InvalidInput(
+                        "invalid ordered pair gradient staging or torsion plan buffer",
+                    ));
+                }
+            }
             let geometry = self.mode.geometry(num_atoms, num_chains)?;
             context.set_current()?;
             let (
@@ -4751,7 +5226,18 @@ mod linux {
             );
             let (mut na, mut nt, mut np, mut nchains) =
                 (num_atoms, num_torsions, num_pairs, num_chains);
-            let mut p_repulsion = repulsion.map_or(0, |r| r.ptr);
+            // Parameter 31 is the repulsion grid for the two steric entries and
+            // the deferred ordered staging pointer for the warp entry. The
+            // checks above make those cases mutually exclusive, and the entries
+            // that declare neither never read this slot.
+            let mut p_tail0 = repulsion
+                .map(|r| r.ptr)
+                .or_else(|| ordered.map(|(stage, _)| stage.ptr))
+                .unwrap_or(0);
+            // Parameter 32 is the steric or exchange log pointer, and for the
+            // warp entry the torsion plan. Those are mutually exclusive too,
+            // and without ordered buffers a warp launch passes null here.
+            let mut p_tail1 = ordered.map_or(p_log, |(_, plan)| plan.ptr);
             let mut args = [
                 (&mut p_grid as *mut u64).cast(),
                 (&mut p_hdr as *mut u64).cast(),
@@ -4783,8 +5269,8 @@ mod linux {
                 (&mut nt as *mut u32).cast(),
                 (&mut np as *mut u32).cast(),
                 (&mut nchains as *mut u32).cast(),
-                (&mut p_repulsion as *mut u64).cast(),
-                (&mut p_log as *mut u64).cast(),
+                (&mut p_tail0 as *mut u64).cast(),
+                (&mut p_tail1 as *mut u64).cast(),
                 (&mut p_angles as *mut u64).cast(),
             ];
             context.launch_limits.check(
@@ -4829,9 +5315,25 @@ mod linux {
                 resources
                     .into_iter()
                     .chain(repulsion.map(|r| &r.uses))
-                    .chain(log_uses),
+                    .chain(
+                        ordered
+                            .into_iter()
+                            .flat_map(|(stage, plan)| [&stage.uses, &plan.uses]),
+                    )
+                    .chain(log_uses)
+                    .chain(
+                        exchange
+                            .into_iter()
+                            .flat_map(|x| [&x.thresholds.uses, &x.outcomes.uses]),
+                    ),
             )?;
-            // SAFETY: Only Steric reads the three trailing pointers. The paired
+            // SAFETY: Exchange takes checked f64 thresholds and u32 receipts
+            // in place of Steric's log pointers. A warp launch may instead pass
+            // checked per-chain staging floats for deferred ordered pair
+            // gradients and a checked torsion plan in the first two trailing
+            // slots; the kernel reads them only under the private ordered
+            // policy bit. Only these modes read the trailing pointers. The
+            // paired
             // lattice matches the hard header. The host config just enqueued on
             // this stream determines both checked log strides, or both pointers
             // are null. Every buffer shares the context and is leased through
@@ -4876,10 +5378,9 @@ mod linux {
                 (McChunkMode::Warp8, 2, 256, 18432),
             ];
             for (mode, blocks, threads, bytes_at_64) in cases {
-                let expected_symbol = if mode == McChunkMode::Legacy {
-                    "fd_vina_mc_chunk_f32"
-                } else {
-                    "fd_vina_mc_chunk_warp_f32"
+                let expected_symbol = match mode {
+                    McChunkMode::Legacy => "fd_vina_mc_chunk_f32",
+                    _ => "fd_vina_mc_chunk_warp_f32",
                 };
                 assert_eq!(mode.symbol(), expected_symbol);
                 for (atoms, bytes) in [(1, bytes_at_64 / 64), (64, bytes_at_64), (65, 0)] {

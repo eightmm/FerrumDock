@@ -498,6 +498,32 @@ pub fn format_poses_sdf(
     format_sdf(ligand, poses, meta, None)
 }
 
+/// Format a single pose as an SDF V2000 record and append extra SD property tags
+/// right before the terminating `$$$$` line.
+pub(crate) fn format_pose_sdf_with_tags(
+    ligand: &PreparedMolecule,
+    pose: &PoseOutputRecord,
+    meta: &OutputMetadata,
+    extra_tags: &[(&str, String)],
+) -> Result<String, WriterError> {
+    let base = format_poses_sdf(ligand, std::slice::from_ref(pose), meta)?;
+    if extra_tags.is_empty() {
+        return Ok(base);
+    }
+    let body = base
+        .strip_suffix("$$$$\n")
+        .ok_or_else(|| WriterError::InvalidPose("missing SDF terminator".to_owned()))?;
+    let mut out = String::with_capacity(base.len() + extra_tags.len() * 48);
+    out.push_str(body);
+    for (name, value) in extra_tags {
+        let _ = writeln!(out, ">  <{name}>");
+        let _ = writeln!(out, "{value}");
+        let _ = writeln!(out);
+    }
+    out.push_str("$$$$\n");
+    Ok(out)
+}
+
 pub(crate) fn format_dataset_sdf(
     ligand: &PreparedMolecule,
     pose: &PoseOutputRecord,

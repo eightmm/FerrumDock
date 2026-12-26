@@ -258,7 +258,7 @@ pub fn minimize_lbfgs<O: Objective + ?Sized>(
     options: &LbfgsOptions,
 ) -> Result<OptimizationResult, OptimizeError> {
     options.validate()?;
-    lbfgs(objective, initial, options, None)
+    lbfgs(objective, initial, options, None, false)
 }
 /// Minimize with cautious updates and a bounded weak-Wolfe bracketing search.
 ///
@@ -276,13 +276,27 @@ pub fn minimize_cautious_lbfgs<O: Objective + ?Sized>(
     options: &CautiousLbfgsOptions,
 ) -> Result<OptimizationResult, OptimizeError> {
     options.validate()?;
-    lbfgs(objective, initial, &options.common(), Some(options))
+    lbfgs(objective, initial, &options.common(), Some(options), false)
+}
+/// Experimental RILC-inspired variant (not the published RILC algorithm) of
+/// [`minimize_cautious_lbfgs`]: only the first trial step of the first
+/// iteration is `1 / ||direction||`, clamped to `[min_step, max_step]`. All
+/// later steps, the Armijo fallback and the evaluation accounting are shared
+/// with the cautious solver; no coordinates are scaled.
+pub fn minimize_cautious_lbfgs_normalized_first_step<O: Objective + ?Sized>(
+    objective: &O,
+    initial: &[f64],
+    options: &CautiousLbfgsOptions,
+) -> Result<OptimizationResult, OptimizeError> {
+    options.validate()?;
+    lbfgs(objective, initial, &options.common(), Some(options), true)
 }
 fn lbfgs<O: Objective + ?Sized>(
     objective: &O,
     initial: &[f64],
     options: &LbfgsOptions,
     cautious: Option<&CautiousLbfgsOptions>,
+    normalize_first_step: bool,
 ) -> Result<OptimizationResult, OptimizeError> {
     let mut state = initialize(objective, initial)?;
     let mut history = VecDeque::new();
@@ -319,7 +333,12 @@ fn lbfgs<O: Objective + ?Sized>(
                 "could not construct a finite descent direction",
             ));
         }
-        let mut step = options.initial_step;
+        let mut step = match cautious {
+            Some(c) if normalize_first_step && state.iterations == 0 => {
+                (1.0 / norm(&p)).max(options.min_step).min(c.max_step)
+            }
+            _ => options.initial_step,
+        };
         let mut lo = 0.0;
         let mut hi: Option<f64> = None;
         let mut accepted = None;

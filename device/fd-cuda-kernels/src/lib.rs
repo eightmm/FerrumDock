@@ -6,6 +6,7 @@ pub mod abi;
 mod ad4;
 mod ad4_abi;
 mod neighbor_abi;
+mod shortlist;
 mod population;
 mod population_accepted;
 mod population_bank_device;
@@ -24,6 +25,10 @@ mod population_rng;
 mod population_settle;
 mod population_solve;
 mod population_work;
+#[cfg(not(test))]
+mod vina127;
+#[cfg(not(test))]
+mod vina127_abi;
 
 use abi::{
     FD_ACCEPTOR, FD_DONOR, FD_GRID_BUILD_TILE, FD_HYDROPHOBIC, FD_PAIR_NONFINITE, FD_PAIR_OK,
@@ -1418,10 +1423,14 @@ pub unsafe fn fd_vina_local_opt_adadelta_thread_f32(
 }
 
 macro_rules! cooperative_local_opt_entry {
-    ($name:ident, $solver:ident, $block:literal) => {
+    ($name:ident, $solver:ident, $block:literal $(, param = $incident:ident)? $(, arg = $arg:expr)?) => {
         /// Run the selected local optimizer using four warps per CTA.
         /// # Safety
         /// Launch 128 threads per CTA with checked pose-major arrays and solver workspace.
+        /// The block BFGS/LBFGS entries also take `block_incident`, shared by all
+        /// poses: `num_atoms + 1` offsets into the entry region that follows them,
+        /// then `2 * num_pairs` words `(pair_index << 1) | side` (0 = atom A,
+        /// 1 = atom B), sorted by pair index within each atom.
         #[kernel]
         #[allow(clippy::too_many_arguments)]
         pub unsafe fn $name(
@@ -1448,6 +1457,7 @@ macro_rules! cooperative_local_opt_entry {
             num_torsions: u32,
             num_pairs: u32,
             num_poses: u32,
+            $($incident: *const u32,)?
         ) {
             let lane = if $block {
                 thread::threadIdx_x()
@@ -1488,20 +1498,52 @@ macro_rules! cooperative_local_opt_entry {
                     num_atoms,
                     num_torsions,
                     num_pairs,
+                    $($arg,)?
                 );
             }
         }
     };
 }
-cooperative_local_opt_entry!(fd_vina_local_opt_bfgs_warp_f32, run_bfgs_group, false);
-cooperative_local_opt_entry!(fd_vina_local_opt_lbfgs_warp_f32, run_lbfgs_group, false);
-cooperative_local_opt_entry!(fd_vina_local_opt_bfgs_block_f32, run_bfgs_group, true);
-cooperative_local_opt_entry!(fd_vina_local_opt_lbfgs_block_f32, run_lbfgs_group, true);
+cooperative_local_opt_entry!(
+    fd_vina_local_opt_bfgs_warp_f32,
+    run_bfgs_group,
+    false,
+    arg = ()
+);
+cooperative_local_opt_entry!(
+    fd_vina_local_opt_lbfgs_warp_f32,
+    run_lbfgs_group,
+    false,
+    arg = ()
+);
+cooperative_local_opt_entry!(fd_vina_first_order_warp_f32, run_first_order, false);
+cooperative_local_opt_entry!(
+    fd_vina_local_opt_bfgs_block_f32,
+    run_bfgs_group,
+    true,
+    param = block_incident,
+    arg = block_incident
+);
+cooperative_local_opt_entry!(
+    fd_vina_local_opt_lbfgs_block_f32,
+    run_lbfgs_group,
+    true,
+    param = block_incident,
+    arg = block_incident
+);
 
 macro_rules! mc_chunk_kernel {
     (@objective $chain:ident) => { () };
     (@objective $chain:ident, $repulsion:ident, $log:ident, $angles:ident) => {
         local_opt::StericSlot::new($chain, $repulsion, $log, $angles)
+    };
+    // Entries without the trailing deferred-staging pointers never stage.
+    (@stage) => { () };
+    (@stage $stage:ident, $plan:ident) => {
+        local_opt::DeferredStage {
+            pair_stage: $stage,
+            torsion_plan: $plan,
+        }
     };
     (
         $(#[$attr:meta])*
@@ -1510,6 +1552,7 @@ macro_rules! mc_chunk_kernel {
         shared_storage = $shared_storage:literal,
         sync_after_state_load = $sync_after_state_load:literal
         $(, steric = ($repulsion:ident, $log:ident, $angles:ident))?
+        $(, deferred_pair_stage = $stage:ident, torsion_plan = $plan:ident)?
     ) => {
         #[kernel]
         $(#[$attr])*
@@ -1546,6 +1589,7 @@ macro_rules! mc_chunk_kernel {
             num_pairs: u32,
             num_chains: u32,
             $($repulsion: *const f32, $log: *mut abi::FdStericSolveF32, $angles: *mut f32,)?
+            $($stage: *mut f32, $plan: *const u32,)?
         ) {
             let lane = warp::lane_id();
             let warp_in_block = warp::warp_id() as usize;
@@ -1620,6 +1664,7 @@ macro_rules! mc_chunk_kernel {
                     num_atoms,
                     num_torsions,
                     num_pairs,
+                    mc_chunk_kernel!(@stage $($stage, $plan)?),
                 );
             }
         }
@@ -1674,16 +1719,34 @@ mc_chunk_kernel!(
     /// For larger ligands, provide zero dynamic shared bytes and use the usual
     /// global coordinate and gradient buffers. Global storage used by either
     /// path must satisfy the `fd-cuda` MC workspace stride and length invariants.
+    ///
+    /// The trailing `pair_stage` pointer is the experimental deferred ordered
+    /// pair-gradient workspace. It must be null, or address at least
+    /// `num_chains * 3 * num_pairs` writable floats that alias no other launch
+    /// buffer and stay leased through completion. It is read and written only
+    /// while the private ordered OPT-00 MC policy bit is set, where every chain
+    /// owns the disjoint `3 * num_pairs` span at `chain * 3 * num_pairs`.
+    ///
+    /// The final `torsion_plan` pointer must be non-null exactly when
+    /// evaluations are staged (`pair_stage` non-null and the ordered policy bit
+    /// set). It is a read-only schedule shared by all chains, of
+    /// `1 + num_torsions + 2 * total_moving` words: the round count, one
+    /// cumulative exclusive item end per round (unused words zero), then
+    /// `(joint, atom)` items. It must list every `(joint, moving atom)` entry
+    /// once, in stable dependency rounds: each round holds complete, mutually
+    /// independent joints totalling at most 32 items, or one joint with more.
     #[cuda_device::launch_contract(
         domain = 1,
         dynamic_shared_range = (0, 18432),
         dynamic_shared_alignment = 16
     )]
-    #[cuda_device::launch_bounds(256)]
+    #[cuda_device::launch_bounds(256, 2)]
     fd_vina_mc_chunk_warp_f32,
     warps_per_block = (thread::blockDim_x() / 32) as usize,
     shared_storage = true,
-    sync_after_state_load = false
+    sync_after_state_load = false,
+    deferred_pair_stage = pair_stage,
+    torsion_plan = torsion_plan
 );
 
 /// One warp per chain, with checked disjoint topology, pose and scratch
@@ -1770,6 +1833,8 @@ pub unsafe fn fd_vina_mc_chunk_ragged_f32(
             pose.num_atoms,
             pose.num_torsions,
             pose.num_pairs,
+            // Ragged packing keeps the atomic or in-loop ordered accumulation.
+            (),
         );
     }
 }
@@ -1793,6 +1858,8 @@ mod tests {
 }
 
 mod local_opt {
+    include!("steric_exchange.rs");
+    include!("first_order.rs");
     use super::abi::{
         FD_ACCEPTOR, FD_DONOR, FD_HYDROPHOBIC, FD_LBFGS_MAX_HISTORY, FD_MC_OPT_BFGS,
         FD_MC_OPT_LBFGS, FD_NO_XS_TYPE, FD_OPT_BEST_STATE_NOT_CONVERGED, FD_OPT_CONVERGED,
@@ -2387,6 +2454,132 @@ mod local_opt {
         atom_grads: *mut FdVec3F32,
     }
 
+    /// One joint's rotation, frozen from the coordinates as they were before any
+    /// of its moving atoms (which may include the child) is rewritten.
+    #[derive(Clone, Copy)]
+    struct TorsionRotation {
+        origin: FdVec3F32,
+        ux: f32,
+        uy: f32,
+        uz: f32,
+        s: f32,
+        cc: f32,
+        omc: f32,
+    }
+
+    /// Read phase of one joint. `None` rejects a non-finite angle or a
+    /// degenerate axis; `Some(None)` is a zero angle, which moves nothing and
+    /// never looks at the axis.
+    #[inline(always)]
+    unsafe fn torsion_rotation(
+        coords: *const FdVec3F32,
+        jt: FdTorsionJointU32,
+        angle: f32,
+    ) -> Option<Option<TorsionRotation>> {
+        if !angle.is_finite() {
+            return None;
+        }
+        if angle == 0.0 {
+            return Some(None);
+        }
+        let p = unsafe { *coords.add(jt.parent_atom as usize) };
+        let ch = unsafe { *coords.add(jt.child_atom as usize) };
+        let ax = ch.x - p.x;
+        let ay = ch.y - p.y;
+        let az = ch.z - p.z;
+        let len = float::sqrt_rn_f32(ax * ax + ay * ay + az * az);
+        if !len.is_finite() || len <= 1e-6 {
+            return None;
+        }
+        let inv = 1.0 / len;
+        let (ux, uy, uz) = (ax * inv, ay * inv, az * inv);
+        let (s, cc) = sincos_f32(angle);
+        let omc = 1.0 - cc;
+        Some(Some(TorsionRotation {
+            origin: ch,
+            ux,
+            uy,
+            uz,
+            s,
+            cc,
+            omc,
+        }))
+    }
+
+    /// Write phase: rotate one moving atom about the frozen axis.
+    #[inline(always)]
+    unsafe fn rotate_torsion_atom(coords: *mut FdVec3F32, atom: usize, r: TorsionRotation) {
+        let TorsionRotation {
+            origin: ch,
+            ux,
+            uy,
+            uz,
+            s,
+            cc,
+            omc,
+        } = r;
+        let ca = unsafe { *coords.add(atom) };
+        let vx = ca.x - ch.x;
+        let vy = ca.y - ch.y;
+        let vz = ca.z - ch.z;
+        let udotv = ux * vx + uy * vy + uz * vz;
+        let cx = uy * vz - uz * vy;
+        let cy = uz * vx - ux * vz;
+        let cz = ux * vy - uy * vx;
+        unsafe {
+            *coords.add(atom) = FdVec3F32 {
+                x: ch.x + vx * cc + cx * s + ux * (udotv * omc),
+                y: ch.y + vy * cc + cy * s + uy * (udotv * omc),
+                z: ch.z + vz * cc + cz * s + uz * (udotv * omc),
+                _pad: 0.0,
+            };
+        }
+    }
+
+    // A torsion plan is `1 + num_torsions + 2 * total_moving` words: the round
+    // count, one cumulative exclusive item end per round (unused words zero),
+    // then `(joint, atom)` items. A round holds complete, mutually independent
+    // joints totalling at most 32 items, or a single joint with more.
+
+    /// A lane's read phase over the round of items `[begin, end)`. Its first
+    /// item names the only joint it serves: later strides exist only when one
+    /// joint fills the round. `Some(None)` also covers lanes without an item.
+    #[inline(always)]
+    unsafe fn torsion_round_read(
+        items: *const u32,
+        begin: usize,
+        end: usize,
+        lane: usize,
+        joints: *const FdTorsionJointU32,
+        angle_at: impl Fn(usize) -> f32,
+        coords: *const FdVec3F32,
+    ) -> Option<Option<TorsionRotation>> {
+        let k = begin + lane;
+        if k >= end {
+            return Some(None);
+        }
+        let j = unsafe { *items.add(2 * k) } as usize;
+        unsafe { torsion_rotation(coords, *joints.add(j), angle_at(j)) }
+    }
+
+    /// A lane's write phase over the same round, with its cached rotation.
+    #[inline(always)]
+    unsafe fn torsion_round_write(
+        items: *const u32,
+        begin: usize,
+        end: usize,
+        lane: usize,
+        rotation: TorsionRotation,
+        coords: *mut FdVec3F32,
+    ) {
+        let mut k = begin + lane;
+        while k < end {
+            let atom = unsafe { *items.add(2 * k + 1) } as usize;
+            unsafe { rotate_torsion_atom(coords, atom, rotation) };
+            k += 32;
+        }
+    }
+
     #[inline(always)]
     unsafe fn build_torsioned_coords(
         atoms: *const FdLocalOptAtomF32,
@@ -2415,44 +2608,12 @@ mod local_opt {
         let mut j = 0usize;
         while j < nt {
             let jt = unsafe { *joints.add(j) };
-            let angle = angle_at(j);
-            if !angle.is_finite() {
-                return None;
-            }
-            if angle != 0.0 {
-                let p = unsafe { *coords.add(jt.parent_atom as usize) };
-                let ch = unsafe { *coords.add(jt.child_atom as usize) };
-                let ax = ch.x - p.x;
-                let ay = ch.y - p.y;
-                let az = ch.z - p.z;
-                let len = float::sqrt_rn_f32(ax * ax + ay * ay + az * az);
-                if !len.is_finite() || len <= 1e-6 {
-                    return None;
-                }
-                let inv = 1.0 / len;
-                let (ux, uy, uz) = (ax * inv, ay * inv, az * inv);
-                let (s, cc) = sincos_f32(angle);
-                let omc = 1.0 - cc;
+            if let Some(rotation) = unsafe { torsion_rotation(coords, jt, angle_at(j)) }? {
                 let mut m = 0usize;
                 while m < jt.moving_len as usize {
                     let a_idx =
                         unsafe { *moving_atoms.add(jt.moving_offset as usize + m) } as usize;
-                    let ca = unsafe { *coords.add(a_idx) };
-                    let vx = ca.x - ch.x;
-                    let vy = ca.y - ch.y;
-                    let vz = ca.z - ch.z;
-                    let udotv = ux * vx + uy * vy + uz * vz;
-                    let cx = uy * vz - uz * vy;
-                    let cy = uz * vx - ux * vz;
-                    let cz = ux * vy - uy * vx;
-                    unsafe {
-                        *coords.add(a_idx) = FdVec3F32 {
-                            x: ch.x + vx * cc + cx * s + ux * (udotv * omc),
-                            y: ch.y + vy * cc + cy * s + uy * (udotv * omc),
-                            z: ch.z + vz * cc + cz * s + uz * (udotv * omc),
-                            _pad: 0.0,
-                        };
-                    }
+                    unsafe { rotate_torsion_atom(coords, a_idx, rotation) };
                     m += 1;
                 }
             }
@@ -4273,25 +4434,337 @@ mod local_opt {
         }
     }
 
-    #[inline(never)]
+    // One owner per endpoint per tile. Use a uniform loop and full masks for
+    // all collectives, including tail lanes. Only owners ever index grads.
+    #[inline(always)]
+    unsafe fn ordered_add(grads: *mut FdVec3F32, atom: u32, x: f32, y: f32, z: f32, lane: u32) {
+        let peers = warp::match_any_sync(u32::MAX, atom);
+        let owner = atom != u32::MAX && lane == peers.trailing_zeros();
+        let mut v = if owner {
+            unsafe { *grads.add(atom as usize) }
+        } else {
+            FdVec3F32::default()
+        };
+        v.x += x;
+        v.y += y;
+        v.z += z;
+        let mut rest = if owner { peers & (peers - 1) } else { 0 };
+        while warp::any_sync(u32::MAX, rest != 0) {
+            let src = rest.trailing_zeros() & 31;
+            let dx = warp::shuffle_f32_sync(u32::MAX, x, src);
+            let dy = warp::shuffle_f32_sync(u32::MAX, y, src);
+            let dz = warp::shuffle_f32_sync(u32::MAX, z, src);
+            if rest != 0 {
+                v.x += dx;
+                v.y += dy;
+                v.z += dz;
+                rest &= rest - 1;
+            }
+        }
+        if owner {
+            unsafe { *grads.add(atom as usize) = v };
+        }
+        warp::sync_mask(u32::MAX);
+    }
+
+    /// Per-chain staging planes for deferred ordered pair gradients, as
+    /// `3 * num_pairs` floats: all x, then all y, then all z, each indexed by
+    /// the tile-major pair index so one lane writes one coalesced word per
+    /// plane. A null base keeps the in-loop ordered accumulation.
+    #[inline(always)]
+    unsafe fn pair_stage_chain(base: *mut f32, chain: usize, num_pairs: u32) -> *mut f32 {
+        if base.is_null() {
+            core::ptr::null_mut()
+        } else {
+            // The host allocates `chains * 3 * num_pairs` floats and checks the
+            // product before every launch, so this offset stays in that span.
+            unsafe { base.add(chain * 3 * num_pairs as usize) }
+        }
+    }
+
+    /// The block fold's per-atom incident pair list, passed beside `OptCtx`
+    /// rather than in it. Warp and MC solves pass the zero-sized `()`, so the
+    /// list adds nothing to their context or call interfaces.
+    pub(super) trait Incident: Copy {
+        /// Null when there is no list; a block evaluation then fails.
+        fn list(self) -> *const u32;
+    }
+
+    impl Incident for () {
+        #[inline(always)]
+        fn list(self) -> *const u32 {
+            core::ptr::null()
+        }
+    }
+
+    impl Incident for *const u32 {
+        #[inline(always)]
+        fn list(self) -> *const u32 {
+            self
+        }
+    }
+
+    /// Deferred ordered staging, passed beside `OptCtx` rather than in it. Only
+    /// the resident warp MC entry binds it; other solves pass the zero-sized
+    /// `()`, which keeps in-loop accumulation and the serial torsion walk.
+    pub(super) trait Staging: Copy {
+        /// Null keeps the in-loop pair accumulation.
+        fn pair_stage(self) -> *mut f32;
+        /// Null keeps the serial torsion walk. Read only while staged.
+        fn torsion_plan(self) -> *const u32;
+        /// Narrow the pair planes to one chain's span. The plan is shared.
+        unsafe fn for_chain(self, chain: usize, num_pairs: u32) -> Self;
+    }
+
+    impl Staging for () {
+        #[inline(always)]
+        fn pair_stage(self) -> *mut f32 {
+            core::ptr::null_mut()
+        }
+
+        #[inline(always)]
+        fn torsion_plan(self) -> *const u32 {
+            core::ptr::null()
+        }
+
+        #[inline(always)]
+        unsafe fn for_chain(self, _chain: usize, _num_pairs: u32) -> Self {}
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct DeferredStage {
+        pub(super) pair_stage: *mut f32,
+        pub(super) torsion_plan: *const u32,
+    }
+
+    impl Staging for DeferredStage {
+        #[inline(always)]
+        fn pair_stage(self) -> *mut f32 {
+            self.pair_stage
+        }
+
+        #[inline(always)]
+        fn torsion_plan(self) -> *const u32 {
+            self.torsion_plan
+        }
+
+        #[inline(always)]
+        unsafe fn for_chain(self, chain: usize, num_pairs: u32) -> Self {
+            Self {
+                pair_stage: unsafe { pair_stage_chain(self.pair_stage, chain, num_pairs) },
+                torsion_plan: self.torsion_plan,
+            }
+        }
+    }
+
+    /// Pairs staged in shared memory per block tile: one per thread.
+    const BLOCK_PAIR_TILE: usize = group_width::<true>();
+
+    /// First position in `[start, end)` whose pair index is at least `pair`.
+    #[inline(always)]
+    unsafe fn incident_lower_bound(entries: *const u32, start: u32, end: u32, pair: usize) -> u32 {
+        let (mut lo, mut hi) = (start, end);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if ((unsafe { *entries.add(mid as usize) } >> 1) as usize) < pair {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Fold one atom's entries in the tile starting at `tile_base`, in ascending
+    /// pair order. `cursor` must be its first entry at or after `tile_base`.
+    /// Returns its first entry past the tile.
+    #[inline(always)]
+    unsafe fn fold_incident_tile(
+        entries: *const u32,
+        mut cursor: u32,
+        end: u32,
+        tile_base: usize,
+        tile_grad: &impl Fn(usize) -> (f32, f32, f32),
+        g: &mut FdVec3F32,
+    ) -> u32 {
+        while cursor < end {
+            let entry = unsafe { *entries.add(cursor as usize) };
+            let slot = (entry >> 1) as usize - tile_base;
+            if slot >= BLOCK_PAIR_TILE {
+                break;
+            }
+            let (x, y, z) = tile_grad(slot);
+            if entry & 1 == 0 {
+                g.x += x;
+                g.y += y;
+                g.z += z;
+            } else {
+                g.x -= x;
+                g.y -= y;
+                g.z -= z;
+            }
+            cursor += 1;
+        }
+        cursor
+    }
+
+    /// One lane's share of the tiled block fold: atoms `lane + 128 * k`, so each
+    /// gradient has a single writer. With at most 128 atoms a lane owns at most
+    /// one, held in registers with an advancing cursor until `finish`. Larger
+    /// ligands search each owned list per tile and store once per touched tile.
+    struct IncidentFold {
+        offsets: *const u32,
+        entries: *const u32,
+        grads: *mut FdVec3F32,
+        num_atoms: usize,
+        lane: usize,
+        cursor: u32,
+        end: u32,
+        grad: FdVec3F32,
+    }
+
+    impl IncidentFold {
+        /// # Safety
+        /// `incident` holds `num_atoms + 1` offsets and then their entries, and
+        /// `grads` holds `num_atoms` initialized gradients.
+        #[inline(always)]
+        unsafe fn new(
+            incident: *const u32,
+            grads: *mut FdVec3F32,
+            num_atoms: usize,
+            lane: usize,
+        ) -> Self {
+            let mut fold = Self {
+                offsets: incident,
+                entries: unsafe { incident.add(num_atoms + 1) },
+                grads,
+                num_atoms,
+                lane,
+                cursor: 0,
+                end: 0,
+                grad: FdVec3F32::default(),
+            };
+            if fold.holds_atom() {
+                unsafe {
+                    fold.cursor = *incident.add(lane);
+                    fold.end = *incident.add(lane + 1);
+                    fold.grad = *grads.add(lane);
+                }
+            }
+            fold
+        }
+
+        #[inline(always)]
+        fn holds_atom(&self) -> bool {
+            self.num_atoms <= BLOCK_PAIR_TILE && self.lane < self.num_atoms
+        }
+
+        /// # Safety
+        /// Call once per tile in ascending order. `tile_grad(slot)` reads the
+        /// staged gradient of pair `tile_base + slot`.
+        #[inline(always)]
+        unsafe fn tile(&mut self, tile_base: usize, tile_grad: impl Fn(usize) -> (f32, f32, f32)) {
+            if self.num_atoms <= BLOCK_PAIR_TILE {
+                // Lanes without an atom have an empty range.
+                self.cursor = unsafe {
+                    fold_incident_tile(
+                        self.entries,
+                        self.cursor,
+                        self.end,
+                        tile_base,
+                        &tile_grad,
+                        &mut self.grad,
+                    )
+                };
+                return;
+            }
+            let mut atom = self.lane;
+            while atom < self.num_atoms {
+                let start = unsafe { *self.offsets.add(atom) };
+                let end = unsafe { *self.offsets.add(atom + 1) };
+                let first = unsafe { incident_lower_bound(self.entries, start, end, tile_base) };
+                if first < end
+                    && ((unsafe { *self.entries.add(first as usize) } >> 1) as usize)
+                        < tile_base + BLOCK_PAIR_TILE
+                {
+                    let mut g = unsafe { *self.grads.add(atom) };
+                    unsafe {
+                        fold_incident_tile(self.entries, first, end, tile_base, &tile_grad, &mut g);
+                        *self.grads.add(atom) = g;
+                    }
+                }
+                atom += BLOCK_PAIR_TILE;
+            }
+        }
+
+        /// # Safety
+        /// Call once, after the last tile.
+        #[inline(always)]
+        unsafe fn finish(self) {
+            if self.holds_atom() {
+                unsafe { *self.grads.add(self.lane) = self.grad };
+            }
+        }
+    }
+
+    #[inline(always)]
     unsafe fn eval_chart_pose_group<const BLOCK: bool, C: Correction>(
         correction: C,
         c: &OptCtx,
         lane: u32,
         z: *const f32,
         grad_z: *mut f32,
+        staging: impl Staging,
+        incident: impl Incident,
+    ) -> Option<OptEval> {
+        unsafe {
+            eval_chart_pose_bounded::<BLOCK, _>(
+                correction,
+                c,
+                lane,
+                z,
+                grad_z,
+                f32::MAX,
+                staging,
+                incident,
+            )
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn eval_chart_pose_bounded<const BLOCK: bool, C: Correction>(
+        correction: C,
+        c: &OptCtx,
+        lane: u32,
+        z: *const f32,
+        grad_z: *mut f32,
+        upper: f32,
+        staging: impl Staging,
+        incident: impl Incident,
     ) -> Option<OptEval> {
         let na = c.num_atoms as usize;
         let nt = c.num_torsions as usize;
         let np = c.num_pairs as usize;
         let l = lane as usize;
 
+        // `c` is behind a reference in this non-inlined function, and the
+        // stores below use raw pointers. Read the context pointers once so
+        // the device compiler need not reload them between those stores.
+        let atoms = c.atoms;
+        let joints = c.joints;
+        let moving_atoms = c.moving_atoms;
+        let pairs = c.scorer.pairs;
+        let theta0 = c.theta0;
+        let coords = c.coords;
+        let atom_grads = c.atom_grads;
+
         // 1. Reference coordinates.
         let mut i = l;
         while i < na {
-            let a = unsafe { *c.atoms.add(i) };
+            let a = unsafe { *atoms.add(i) };
             unsafe {
-                *c.coords.add(i) = FdVec3F32 {
+                *coords.add(i) = FdVec3F32 {
                     x: a.ref_x,
                     y: a.ref_y,
                     z: a.ref_z,
@@ -4302,62 +4775,84 @@ mod local_opt {
         }
         group_sync::<BLOCK>();
 
-        // 2. Torsions in parent-before-child order (moving atoms split across warp).
-        let mut j = 0usize;
-        while j < nt {
-            let jt = unsafe { *c.joints.add(j) };
-            let angle = unsafe { *c.theta0.add(j) + *z.add(6 + j) };
-            if !angle.is_finite() {
-                return None;
-            }
-            if angle != 0.0 {
-                let p = unsafe { *c.coords.add(jt.parent_atom as usize) };
-                let ch = unsafe { *c.coords.add(jt.child_atom as usize) };
-                let ax = ch.x - p.x;
-                let ay = ch.y - p.y;
-                let az = ch.z - p.z;
-                let len = float::sqrt_rn_f32(ax * ax + ay * ay + az * az);
-                if !len.is_finite() || len <= 1e-6 {
+        // Private MC OPT-00 flag in the otherwise unused history field.
+        let ordered = !BLOCK && !C::STERIC && c.cfg.lbfgs_history & (1 << 30) != 0;
+        // Deferred ordered folds: stage every lane's signed triple, keep the
+        // energy reduction and the Armijo bound first, then replay the same
+        // tiles in the same A-then-B ascending-lane order only if this
+        // evaluation survives. A null stage keeps the in-loop accumulation.
+        let pair_stage = staging.pair_stage();
+        let staged = ordered && !pair_stage.is_null();
+        let plan = staging.torsion_plan();
+
+        // 2. Torsions. Only a staged evaluation with a plan walks dependency
+        // rounds; otherwise joints run in parent-before-child order with each
+        // joint's moving atoms split across the group.
+        if staged && plan.is_null() {
+            return None;
+        }
+        // Zero rounds with nonzero nt means a joint has no moving atoms.
+        // Preserve its original angle/axis checks via the serial torsion walk.
+        let rounds = if staged { unsafe { *plan as usize } } else { 0 };
+        if rounds > nt {
+            return None;
+        }
+        if rounds != 0 {
+            let items = unsafe { plan.add(1 + nt) };
+            let angle_at = |j: usize| unsafe { *theta0.add(j) + *z.add(6 + j) };
+            let mut begin = 0usize;
+            let mut r = 0usize;
+            while r < rounds {
+                let end = unsafe { *plan.add(1 + r) } as usize;
+                let read =
+                    unsafe { torsion_round_read(items, begin, end, l, joints, angle_at, coords) };
+                // Lanes may hold different joints, so rejection needs a vote.
+                // Every lane, including those without an item, reaches it.
+                if !group_all::<BLOCK>(read.is_some()) {
                     return None;
                 }
-                let inv = 1.0 / len;
-                let (ux, uy, uz) = (ax * inv, ay * inv, az * inv);
-                let (s, cc) = sincos_f32(angle);
-                let omc = 1.0 - cc;
-                // Every warp must read the joint axis before any moving atom is written.
-                if BLOCK {
-                    group_sync::<BLOCK>();
-                }
-                let mut m = l;
-                while m < jt.moving_len as usize {
-                    let a_idx =
-                        unsafe { *c.moving_atoms.add(jt.moving_offset as usize + m) } as usize;
-                    let ca = unsafe { *c.coords.add(a_idx) };
-                    let vx = ca.x - ch.x;
-                    let vy = ca.y - ch.y;
-                    let vz = ca.z - ch.z;
-                    let udotv = ux * vx + uy * vy + uz * vz;
-                    let cx = uy * vz - uz * vy;
-                    let cy = uz * vx - ux * vz;
-                    let cz = ux * vy - uy * vx;
-                    unsafe {
-                        *c.coords.add(a_idx) = FdVec3F32 {
-                            x: ch.x + vx * cc + cx * s + ux * (udotv * omc),
-                            y: ch.y + vy * cc + cy * s + uy * (udotv * omc),
-                            z: ch.z + vz * cc + cz * s + uz * (udotv * omc),
-                            _pad: 0.0,
-                        };
-                    }
-                    m += group_width::<BLOCK>();
+                // Every lane's axis reads precede every write of this round.
+                group_sync::<BLOCK>();
+                if let Some(Some(rotation)) = read {
+                    unsafe { torsion_round_write(items, begin, end, l, rotation, coords) };
                 }
                 group_sync::<BLOCK>();
+                begin = end;
+                r += 1;
             }
-            j += 1;
+        } else {
+            let mut j = 0usize;
+            while j < nt {
+                let jt = unsafe { *joints.add(j) };
+                let angle = unsafe { *theta0.add(j) + *z.add(6 + j) };
+                // Uniform across the group: every lane reads the same joint.
+                if let Some(rotation) = unsafe { torsion_rotation(coords, jt, angle) }? {
+                    // The child may itself move. Finish every lane's axis reads before writes.
+                    group_sync::<BLOCK>();
+                    let mut m = l;
+                    while m < jt.moving_len as usize {
+                        let a_idx =
+                            unsafe { *moving_atoms.add(jt.moving_offset as usize + m) } as usize;
+                        unsafe { rotate_torsion_atom(coords, a_idx, rotation) };
+                        m += group_width::<BLOCK>();
+                    }
+                    group_sync::<BLOCK>();
+                }
+                j += 1;
+            }
         }
 
         // 3. Global rigid transformation in fixed local chart.
         let q_delta = unsafe { quat_exp(*z.add(3), *z.add(4), *z.add(5)) }?;
         let mut q = quat_mul(q_delta, c.q0);
+        {
+            // All Speed51 bounded evaluators round x*w before fusing w*x.
+            let a = q_delta;
+            let b = c.q0;
+            let x = float::fma_rn_f32(a.w, b.x, a.x * b.w);
+            let x = float::fma_rn_f32(a.y, b.z, x);
+            q.x = float::fma_rn_f32(-a.z, b.y, x);
+        }
         if !quat_normalize(&mut q) {
             return None;
         }
@@ -4373,7 +4868,7 @@ mod local_opt {
         let mut local_ok = true;
         let mut i = l;
         while i < na {
-            let ci = unsafe { *c.coords.add(i) };
+            let ci = unsafe { *coords.add(i) };
             let (rx, ry, rz) = rotate_vec(
                 q,
                 ci.x - c.cfg.pivot_x,
@@ -4387,7 +4882,7 @@ mod local_opt {
                 local_ok = false;
             }
             unsafe {
-                *c.coords.add(i) = FdVec3F32 {
+                *coords.add(i) = FdVec3F32 {
                     x: wx,
                     y: wy,
                     z: wz,
@@ -4409,11 +4904,11 @@ mod local_opt {
         let mut grid_ok = true;
         let mut i = l;
         while i < na {
-            let a = unsafe { *c.atoms.add(i) };
+            let a = unsafe { *atoms.add(i) };
             if a.type_id == FD_NO_XS_TYPE {
-                unsafe { *c.atom_grads.add(i) = FdVec3F32::default() };
+                unsafe { *atom_grads.add(i) = FdVec3F32::default() };
             } else {
-                let coord = unsafe { *c.coords.add(i) };
+                let coord = unsafe { *coords.add(i) };
                 let (e, p, viol, mut g) =
                     unsafe { atom_eval::<true>(c.scorer.grid, c.scorer.hdr, a, coord) };
                 if let Some((grid, delta)) = correction.terms() {
@@ -4439,7 +4934,7 @@ mod local_opt {
                 if viol > viol_lane {
                     viol_lane = viol;
                 }
-                unsafe { *c.atom_grads.add(i) = g };
+                unsafe { *atom_grads.add(i) = g };
             }
             i += group_width::<BLOCK>();
         }
@@ -4451,35 +4946,104 @@ mod local_opt {
         let mut intra_lane = 0.0_f32;
         let mut pair_ok = true;
         let mut k = l;
-        while k < np {
-            let pair = unsafe { *c.scorer.pairs.add(k) };
-            let a_idx = pair.atom_a as usize;
-            let b_idx = pair.atom_b as usize;
-            let v = unsafe {
-                pair_eval_profile::<true>(
-                    *c.atoms.add(a_idx),
-                    *c.atoms.add(b_idx),
-                    *c.coords.add(a_idx),
-                    *c.coords.add(b_idx),
-                    c.scorer.w,
-                    c.cfg.profile_id,
-                )
-            };
-            if v.status != FD_PAIR_OK
-                || !v.energy.is_finite()
-                || !v.grad_x.is_finite()
-                || !v.grad_y.is_finite()
-                || !v.grad_z.is_finite()
-            {
-                pair_ok = false;
-            } else {
-                intra_lane += v.energy;
+        // Block solves with an incident list stage one 128-pair tile at a time
+        // and fold it without atomics, in serial pair order per atom. Every
+        // lane stays in the loop for both barriers, including partial tails.
+        use cuda_device::shared::SharedArray;
+        static mut TILE_GX: SharedArray<f32, BLOCK_PAIR_TILE> = SharedArray::UNINIT;
+        static mut TILE_GY: SharedArray<f32, BLOCK_PAIR_TILE> = SharedArray::UNINIT;
+        static mut TILE_GZ: SharedArray<f32, BLOCK_PAIR_TILE> = SharedArray::UNINIT;
+        // A missing mandatory block index must never select unordered scatter.
+        if BLOCK && incident.list().is_null() {
+            return None;
+        }
+        let mut fold = if BLOCK {
+            Some(unsafe { IncidentFold::new(incident.list(), atom_grads, na, l) })
+        } else {
+            None
+        };
+        while (if ordered || fold.is_some() { k - l } else { k }) < np {
+            let (mut a, mut b) = (u32::MAX, u32::MAX);
+            let (mut gx, mut gy, mut gz) = (0.0, 0.0, 0.0);
+            if k < np {
+                let pair = unsafe { *pairs.add(k) };
+                let a_idx = pair.atom_a as usize;
+                let b_idx = pair.atom_b as usize;
+                let v = unsafe {
+                    pair_eval_profile::<true>(
+                        *atoms.add(a_idx),
+                        *atoms.add(b_idx),
+                        *coords.add(a_idx),
+                        *coords.add(b_idx),
+                        c.scorer.w,
+                        c.cfg.profile_id,
+                    )
+                };
+                if v.status != FD_PAIR_OK
+                    || !v.energy.is_finite()
+                    || !v.grad_x.is_finite()
+                    || !v.grad_y.is_finite()
+                    || !v.grad_z.is_finite()
+                {
+                    pair_ok = false;
+                } else {
+                    intra_lane += v.energy;
+                    if fold.is_some() {
+                        (gx, gy, gz) = (v.grad_x, v.grad_y, v.grad_z);
+                    } else if ordered {
+                        // Keep the energy and full-warp participation. An exact
+                        // zero vector needs no endpoint owner or gradient write.
+                        if v.grad_x != 0.0 || v.grad_y != 0.0 || v.grad_z != 0.0 {
+                            (a, b) = (pair.atom_a, pair.atom_b);
+                            (gx, gy, gz) = (v.grad_x, v.grad_y, v.grad_z);
+                        }
+                    } else {
+                        unsafe {
+                            atomic_add_vec3(atom_grads.add(a_idx), v.grad_x, v.grad_y, v.grad_z);
+                            atomic_add_vec3(
+                                atom_grads.add(b_idx),
+                                -v.grad_x,
+                                -v.grad_y,
+                                -v.grad_z,
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(fold) = fold.as_mut() {
+                // Tail and failed-pair lanes stage zeros. A failed pair rejects
+                // the whole evaluation below.
                 unsafe {
-                    atomic_add_vec3(c.atom_grads.add(a_idx), v.grad_x, v.grad_y, v.grad_z);
-                    atomic_add_vec3(c.atom_grads.add(b_idx), -v.grad_x, -v.grad_y, -v.grad_z);
+                    TILE_GX[l] = gx;
+                    TILE_GY[l] = gy;
+                    TILE_GZ[l] = gz;
+                }
+                group_sync::<BLOCK>();
+                unsafe {
+                    fold.tile(k - l, |slot| (TILE_GX[slot], TILE_GY[slot], TILE_GZ[slot]));
+                }
+                group_sync::<BLOCK>();
+            } else if staged {
+                // Masked tail lanes write nothing; every in-range pair writes,
+                // including an exact zero triple, so no earlier evaluation's
+                // value can survive into the replay below.
+                if k < np {
+                    unsafe {
+                        *pair_stage.add(k) = gx;
+                        *pair_stage.add(np + k) = gy;
+                        *pair_stage.add(2 * np + k) = gz;
+                    }
+                }
+            } else if ordered {
+                unsafe {
+                    ordered_add(atom_grads, a, gx, gy, gz, lane);
+                    ordered_add(atom_grads, b, -gx, -gy, -gz, lane);
                 }
             }
             k += group_width::<BLOCK>();
+        }
+        if let Some(fold) = fold {
+            unsafe { fold.finish() };
         }
         if !group_all::<BLOCK>(pair_ok) {
             return None;
@@ -4499,20 +5063,58 @@ mod local_opt {
             return None;
         }
 
+        // Both operands are group-uniform. Rejected Armijo trials are still
+        // charged, but never need chart gradients. Passing this bound does
+        // not imply acceptance: the full derivative must also be valid.
+        if !upper.is_finite() || total > upper {
+            return None;
+        }
+
+        // 4b. Replay the staged ordered folds for a kept evaluation. Tiles run
+        // in the same ascending order as the energy pass, first endpoint A for
+        // the whole tile and then endpoint B, so each destination atom sees the
+        // identical sequence of single-precision additions as the in-loop path.
+        // Every lane reads only the slots it wrote, under full-warp masks.
+        if staged {
+            let mut k = l;
+            while k - l < np {
+                let (mut a, mut b) = (u32::MAX, u32::MAX);
+                let (mut gx, mut gy, mut gz) = (0.0_f32, 0.0_f32, 0.0_f32);
+                if k < np {
+                    let sx = unsafe { *pair_stage.add(k) };
+                    let sy = unsafe { *pair_stage.add(np + k) };
+                    let sz = unsafe { *pair_stage.add(2 * np + k) };
+                    // Same zero mask as the energy pass: an exact zero triple
+                    // elects no endpoint owner and writes no gradient.
+                    if sx != 0.0 || sy != 0.0 || sz != 0.0 {
+                        let pair = unsafe { *pairs.add(k) };
+                        (a, b) = (pair.atom_a, pair.atom_b);
+                        (gx, gy, gz) = (sx, sy, sz);
+                    }
+                }
+                unsafe {
+                    ordered_add(atom_grads, a, gx, gy, gz, lane);
+                    ordered_add(atom_grads, b, -gx, -gy, -gz, lane);
+                }
+                k += group_width::<BLOCK>();
+            }
+            group_sync::<BLOCK>();
+        }
+
         // 5. Project Cartesian gradients into fixed local chart z = (delta_t, phi, eta).
         let (mut gtx_l, mut gty_l, mut gtz_l) = (0.0_f32, 0.0_f32, 0.0_f32);
         let (mut gwx_l, mut gwy_l, mut gwz_l) = (0.0_f32, 0.0_f32, 0.0_f32);
         let mut grad_ok = true;
         let mut i = l;
         while i < na {
-            let g = unsafe { *c.atom_grads.add(i) };
+            let g = unsafe { *atom_grads.add(i) };
             if !g.x.is_finite() || !g.y.is_finite() || !g.z.is_finite() {
                 grad_ok = false;
             }
             gtx_l += g.x;
             gty_l += g.y;
             gtz_l += g.z;
-            let ci = unsafe { *c.coords.add(i) };
+            let ci = unsafe { *coords.add(i) };
             let rx = ci.x - piv_wx;
             let ry = ci.y - piv_wy;
             let rz = ci.z - piv_wz;
@@ -4545,9 +5147,9 @@ mod local_opt {
 
         let mut j = 0usize;
         while j < nt {
-            let jt = unsafe { *c.joints.add(j) };
-            let p = unsafe { *c.coords.add(jt.parent_atom as usize) };
-            let ch = unsafe { *c.coords.add(jt.child_atom as usize) };
+            let jt = unsafe { *joints.add(j) };
+            let p = unsafe { *coords.add(jt.parent_atom as usize) };
+            let ch = unsafe { *coords.add(jt.child_atom as usize) };
             let ax = ch.x - p.x;
             let ay = ch.y - p.y;
             let az = ch.z - p.z;
@@ -4560,12 +5162,12 @@ mod local_opt {
             let (mut tqx_l, mut tqy_l, mut tqz_l) = (0.0_f32, 0.0_f32, 0.0_f32);
             let mut m = l;
             while m < jt.moving_len as usize {
-                let a_idx = unsafe { *c.moving_atoms.add(jt.moving_offset as usize + m) } as usize;
-                let ca = unsafe { *c.coords.add(a_idx) };
+                let a_idx = unsafe { *moving_atoms.add(jt.moving_offset as usize + m) } as usize;
+                let ca = unsafe { *coords.add(a_idx) };
                 let rx = ca.x - ch.x;
                 let ry = ca.y - ch.y;
                 let rz = ca.z - ch.z;
-                let g = unsafe { *c.atom_grads.add(a_idx) };
+                let g = unsafe { *atom_grads.add(a_idx) };
                 tqx_l += ry * g.z - rz * g.y;
                 tqy_l += rz * g.x - rx * g.z;
                 tqz_l += rx * g.y - ry * g.x;
@@ -4627,6 +5229,8 @@ mod local_opt {
         num_atoms: u32,
         num_torsions: u32,
         num_pairs: u32,
+        staging: impl Staging,
+        incident: impl Incident,
     ) -> Option<(OptCtx, *mut f32, *mut f32, OptEval)> {
         let dim = 6u32 + num_torsions;
         let dim_us = dim as usize;
@@ -4685,9 +5289,9 @@ mod local_opt {
         }
         group_sync::<BLOCK>();
 
-        let Some(e0) =
-            (unsafe { eval_chart_pose_group::<BLOCK, _>(correction, &c, lane, z, grad) })
-        else {
+        let Some(e0) = (unsafe {
+            eval_chart_pose_group::<BLOCK, _>(correction, &c, lane, z, grad, staging, incident)
+        }) else {
             if lane == 0 {
                 unsafe {
                     write_failure(
@@ -4720,6 +5324,9 @@ mod local_opt {
         let mut local_finite = true;
         let mut local_changed = false;
         let mut k = lane as usize;
+        // A rejected chart may leave other lanes reading z_trial[3..6].
+        // Order those reads before either a warp or a block retries.
+        group_sync::<BLOCK>();
         while k < c.dim as usize {
             let zk = unsafe { *z.add(k) };
             let cand = zk + step * unsafe { *direction.add(k) };
@@ -4770,9 +5377,12 @@ mod local_opt {
         num_atoms: u32,
         num_torsions: u32,
         num_pairs: u32,
+        incident: impl Incident,
     ) {
         let atom_offset = pose * num_atoms as usize;
         unsafe {
+            // Standalone warp solves keep the in-loop ordered or atomic
+            // accumulation. Block solves fold by the incident list.
             run_bfgs_group_cfg::<BLOCK, _>(
                 (),
                 pose,
@@ -4799,6 +5409,8 @@ mod local_opt {
                 num_atoms,
                 num_torsions,
                 num_pairs,
+                (),
+                incident,
             );
         }
     }
@@ -4831,6 +5443,8 @@ mod local_opt {
         num_atoms: u32,
         num_torsions: u32,
         num_pairs: u32,
+        staging: impl Staging,
+        incident: impl Incident,
     ) {
         let Some((c, vecs, hessian, mut cur)) = (unsafe {
             opt_begin_group::<BLOCK, _>(
@@ -4859,6 +5473,8 @@ mod local_opt {
                 num_atoms,
                 num_torsions,
                 num_pairs,
+                staging,
+                incident,
             )
         }) else {
             return;
@@ -4957,15 +5573,15 @@ mod local_opt {
                     unsafe { make_trial_group::<BLOCK>(&c, lane, z, direction, step, z_trial) };
                 if chart_ok && any_changed {
                     evaluations += 1;
+                    let upper = cur.total + cfg.armijo_c1 * step * dir_deriv;
                     if let Some(ev) = unsafe {
-                        eval_chart_pose_group::<BLOCK, _>(correction, &c, lane, z_trial, grad_trial)
+                        eval_chart_pose_bounded::<BLOCK, _>(
+                            correction, &c, lane, z_trial, grad_trial, upper, staging, incident,
+                        )
                     } {
-                        let armijo_bound = cur.total + cfg.armijo_c1 * step * dir_deriv;
-                        if armijo_bound.is_finite() && ev.total <= armijo_bound {
-                            trial = ev;
-                            accepted = true;
-                            break;
-                        }
+                        trial = ev;
+                        accepted = true;
+                        break;
                     }
                 }
                 step *= cfg.backtrack_factor;
@@ -5111,6 +5727,10 @@ mod local_opt {
             }
             let y = unsafe { y_ring.add(slot * dim_us) };
             let mut k = l;
+            // Order lane zero's q reads before the owner lanes overwrite q.
+            if !BLOCK {
+                group_sync::<BLOCK>();
+            }
             while k < dim_us {
                 unsafe { *q.add(k) -= a * *y.add(k) };
                 k += group_width::<BLOCK>();
@@ -5147,6 +5767,9 @@ mod local_opt {
             let s = unsafe { s_ring.add(slot * dim_us) };
             let a = unsafe { *alpha.add(slot) };
             let mut k = l;
+            if !BLOCK {
+                group_sync::<BLOCK>();
+            }
             while k < dim_us {
                 unsafe { *q.add(k) += *s.add(k) * (a - beta) };
                 k += group_width::<BLOCK>();
@@ -5188,6 +5811,7 @@ mod local_opt {
         num_atoms: u32,
         num_torsions: u32,
         num_pairs: u32,
+        incident: impl Incident,
     ) {
         let atom_offset = pose * num_atoms as usize;
         unsafe {
@@ -5216,6 +5840,7 @@ mod local_opt {
                 num_atoms,
                 num_torsions,
                 num_pairs,
+                incident,
             );
         }
     }
@@ -5247,8 +5872,11 @@ mod local_opt {
         num_atoms: u32,
         num_torsions: u32,
         num_pairs: u32,
+        incident: impl Incident,
     ) {
-        let Some((c, vecs, aux, mut cur)) = (unsafe {
+        let Some((mut c, vecs, aux, mut cur)) = (unsafe {
+            // OPT-01 never sets the ordered MC policy bit, so it keeps atomic
+            // pair accumulation and stages nothing.
             opt_begin_group::<BLOCK, _>(
                 (),
                 pose,
@@ -5275,6 +5903,8 @@ mod local_opt {
                 num_atoms,
                 num_torsions,
                 num_pairs,
+                (),
+                incident,
             )
         }) else {
             return;
@@ -5284,7 +5914,12 @@ mod local_opt {
         let dim = c.dim;
         let dim_us = dim as usize;
         let l = lane as usize;
-        let cap = cfg.lbfgs_history;
+        // Bit 31 is set only by the opt-in warp OPT-01 host entry after
+        // validating the low bits as an ordinary 1..=7 ring capacity.
+        let normalize_first = cfg.lbfgs_history & (1 << 31) != 0;
+        // Bit 29 authorizes one boundary-only rotation chart reset per solve.
+        let mut may_rechart = !BLOCK && cfg.lbfgs_history & (1 << 29) != 0;
+        let cap = cfg.lbfgs_history & !((1 << 31) | (1 << 29));
         let z = vecs;
         let z_trial = unsafe { vecs.add(dim_us) };
         let grad = unsafe { vecs.add(2 * dim_us) };
@@ -5324,6 +5959,65 @@ mod local_opt {
                 break;
             }
 
+            // Only a settled iterate can trigger this transition. Preserve the
+            // old chart and gradient until a charged replacement succeeds.
+            if may_rechart && iterations > 0 && cfg.max_evaluations - evaluations >= 2 {
+                let (x, y, zr) = unsafe { (*z.add(3), *z.add(4), *z.add(5)) };
+                let angle = float::sqrt_rn_f32(x * x + y * y + zr * zr);
+                if angle > 0.0 && angle >= cfg.max_chart_rotation_rad - 0.001 {
+                    let Some(delta) = quat_exp(x, y, zr) else {
+                        status = FD_OPT_NUMERICAL_FAILURE;
+                        break;
+                    };
+                    let mut rotated = quat_mul(delta, c.q0);
+                    if !quat_normalize(&mut rotated) {
+                        status = FD_OPT_NUMERICAL_FAILURE;
+                        break;
+                    }
+                    // Translation and torsion coordinates are unchanged. Only
+                    // the SO(3) chart changes; do not transport the old ring.
+                    let mut k = l;
+                    while k < dim_us {
+                        unsafe {
+                            *z_trial.add(k) = if (3..6).contains(&k) { 0.0 } else { *z.add(k) }
+                        };
+                        k += group_width::<BLOCK>();
+                    }
+                    group_sync::<BLOCK>();
+                    let old_q = c.q0;
+                    c.q0 = rotated;
+                    evaluations += 1;
+                    let Some(fresh) = (unsafe {
+                        eval_chart_pose_group::<BLOCK, _>(
+                            (),
+                            &c,
+                            lane,
+                            z_trial,
+                            grad_trial,
+                            (),
+                            incident,
+                        )
+                    }) else {
+                        c.q0 = old_q;
+                        status = FD_OPT_NUMERICAL_FAILURE;
+                        break;
+                    };
+                    let mut k = l;
+                    while k < dim_us {
+                        unsafe {
+                            *z.add(k) = *z_trial.add(k);
+                            *grad.add(k) = *grad_trial.add(k);
+                        }
+                        k += group_width::<BLOCK>();
+                    }
+                    group_sync::<BLOCK>();
+                    cur = fresh;
+                    head = 0;
+                    count = 0;
+                    may_rechart = false;
+                    continue;
+                }
+            }
             unsafe {
                 lbfgs_direction_group::<BLOCK>(
                     grad, dim, lane, s_ring, y_ring, rho, alpha, head, count, cap, direction,
@@ -5347,6 +6041,10 @@ mod local_opt {
                 head = 0;
                 count = 0;
                 let mut k = l;
+                // Order lane zero's slope reads before the fallback overwrite.
+                if !BLOCK {
+                    group_sync::<BLOCK>();
+                }
                 while k < dim_us {
                     unsafe { *direction.add(k) = -*grad.add(k) };
                     k += group_width::<BLOCK>();
@@ -5359,7 +6057,13 @@ mod local_opt {
                 break;
             }
 
-            let mut step = cfg.initial_step;
+            // At iteration zero d = -g; reuse its norm. A later history
+            // reset must not renormalize or change the evaluation budget.
+            let mut step = if normalize_first && iterations == 0 && grad_norm > 1.0 {
+                max_f32(cfg.initial_step / grad_norm, cfg.min_step)
+            } else {
+                cfg.initial_step
+            };
             let mut accepted = false;
             let mut trial = OptEval::default();
             let mut ls = 0u32;
@@ -5373,7 +6077,15 @@ mod local_opt {
                 if chart_ok && any_changed {
                     evaluations += 1;
                     if let Some(ev) = unsafe {
-                        eval_chart_pose_group::<BLOCK, _>((), &c, lane, z_trial, grad_trial)
+                        eval_chart_pose_group::<BLOCK, _>(
+                            (),
+                            &c,
+                            lane,
+                            z_trial,
+                            grad_trial,
+                            (),
+                            incident,
+                        )
                     } {
                         let bound = cur.total + cfg.armijo_c1 * step * slope;
                         if bound.is_finite() && ev.total <= bound {
@@ -5628,7 +6340,7 @@ mod local_opt {
             || status == FD_OPT_BEST_STATE_NOT_CONVERGED
     }
 
-    #[inline(never)]
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     unsafe fn run_opt_for_mc<C: Correction>(
         correction: C,
@@ -5657,6 +6369,7 @@ mod local_opt {
         num_atoms: u32,
         num_torsions: u32,
         num_pairs: u32,
+        staging: impl Staging,
     ) {
         if !C::STERIC && mc.optimizer_variant == FD_MC_OPT_LBFGS {
             unsafe {
@@ -5685,6 +6398,7 @@ mod local_opt {
                     num_atoms,
                     num_torsions,
                     num_pairs,
+                    (),
                 );
             }
         } else {
@@ -5716,6 +6430,8 @@ mod local_opt {
                     num_atoms,
                     num_torsions,
                     num_pairs,
+                    staging,
+                    (),
                 );
             }
         }
@@ -5799,9 +6515,13 @@ mod local_opt {
         num_atoms: u32,
         num_torsions: u32,
         num_pairs: u32,
+        staging: impl Staging,
     ) {
         let mc = unsafe { *mc_config };
         let nt = num_torsions as usize;
+        // Warp-uniform, with disjoint pair planes per chain, and null unless the
+        // host bound the deferred ordered staging workspace for this launch.
+        let staging = unsafe { staging.for_chain(chain, num_pairs) };
 
         let mut st = FdMcChainStateF32::default();
         let mut rng = Pcg32 { state: 0, inc: 1 };
@@ -5901,6 +6621,7 @@ mod local_opt {
                     num_atoms,
                     num_torsions,
                     num_pairs,
+                    staging,
                 );
             }
             if lane == 0 {
@@ -6051,6 +6772,7 @@ mod local_opt {
                     num_atoms,
                     num_torsions,
                     num_pairs,
+                    staging,
                 );
             }
 
@@ -6191,6 +6913,287 @@ mod local_opt {
                 let (bx, by, bz) = rng.uniform_ball(2.0);
                 let r2 = bx * bx + by * by + bz * bz;
                 assert!(r2 <= 4.0 + 1e-5, "ball sample out of radius: r2={r2}");
+            }
+        }
+
+        // Deferred ordered pair staging: a null base must stay null for every
+        // chain, and each chain owns one disjoint `3 * num_pairs` span.
+        #[test]
+        fn deferred_pair_stage_spans_are_disjoint_and_null_safe() {
+            for (chain, pairs) in [(0usize, 0u32), (7, 0), (0, 1), (3, 256), (1023, 300)] {
+                assert!(unsafe { pair_stage_chain(core::ptr::null_mut(), chain, pairs) }.is_null());
+            }
+            let chains = 5usize;
+            let np = 7u32;
+            let mut backing = std::vec![0.0_f32; chains * 3 * np as usize];
+            let base = backing.as_mut_ptr();
+            let mut seen = std::vec![0u32; backing.len()];
+            for chain in 0..chains {
+                let stage = unsafe { pair_stage_chain(base, chain, np) };
+                let offset = (stage as usize - base as usize) / size_of::<f32>();
+                assert_eq!(offset, chain * 3 * np as usize);
+                // Lane-strided tile walk, exactly as the evaluator indexes it.
+                for lane in 0..32usize {
+                    let mut k = lane;
+                    while k.wrapping_sub(lane) < np as usize {
+                        if k < np as usize {
+                            for plane in 0..3usize {
+                                let idx = offset + plane * np as usize + k;
+                                assert!(idx < seen.len(), "pair stage index {idx} out of span");
+                                seen[idx] += 1;
+                            }
+                        }
+                        k += 32;
+                    }
+                }
+            }
+            // Every float is written exactly once per evaluation: no lane
+            // collision, no untouched slot that a replay could read stale.
+            assert!(seen.iter().all(|&count| count == 1));
+        }
+
+        // Drives the device's per-lane read and write phases, all lanes reading
+        // before any lane writes, as the round barriers enforce.
+        unsafe fn walk_torsion_plan(
+            plan: &[u32],
+            joints: &[FdTorsionJointU32],
+            angles: &[f32],
+            coords: *mut FdVec3F32,
+        ) -> Option<()> {
+            let items = unsafe { plan.as_ptr().add(1 + joints.len()) };
+            let mut begin = 0usize;
+            for r in 0..plan[0] as usize {
+                let end = plan[1 + r] as usize;
+                let reads: [_; 32] = core::array::from_fn(|lane| unsafe {
+                    let angle_at = |j: usize| angles[j];
+                    torsion_round_read(items, begin, end, lane, joints.as_ptr(), angle_at, coords)
+                });
+                if reads.iter().any(Option::is_none) {
+                    return None;
+                }
+                for (lane, read) in reads.into_iter().enumerate() {
+                    if let Some(Some(rotation)) = read {
+                        unsafe { torsion_round_write(items, begin, end, lane, rotation, coords) };
+                    }
+                }
+                begin = end;
+            }
+            Some(())
+        }
+
+        #[test]
+        fn torsion_plan_rounds_match_serial_walk_bitwise() {
+            let na = 80usize;
+            let atoms: std::vec::Vec<_> = (0..na)
+                .map(|i| FdLocalOptAtomF32 {
+                    ref_x: i as f32 * 0.91 - 7.0,
+                    ref_y: ((i * i) % 17) as f32 * 0.43,
+                    ref_z: if i % 5 == 0 { -0.0 } else { (i % 7) as f32 },
+                    ..Default::default()
+                })
+                .collect();
+            // (parent, child, moving atoms, round). Joint 0 exceeds one warp and
+            // moves its own child; joints 2 and 3 fill a round with 32 items.
+            let spec: [(u32, u32, core::ops::Range<u32>, usize); 6] = [
+                (0, 1, 1..71, 0),
+                (0, 75, 75..78, 1),
+                (1, 2, 2..21, 2),
+                (1, 30, 30..43, 2),
+                (2, 3, 3..11, 3),
+                (30, 31, 31..36, 3),
+            ];
+            let mut joints = std::vec::Vec::new();
+            let mut moving = std::vec::Vec::new();
+            for (parent_atom, child_atom, moved, _) in spec.clone() {
+                joints.push(FdTorsionJointU32 {
+                    parent_atom,
+                    child_atom,
+                    moving_offset: moving.len() as u32,
+                    moving_len: moved.len() as u32,
+                });
+                moving.extend(moved);
+            }
+            let nt = joints.len();
+            let mut plan = std::vec![0u32; 1 + nt];
+            plan[0] = 4;
+            let mut end = 0u32;
+            for round in 0..4usize {
+                for (j, joint) in spec.iter().enumerate() {
+                    if joint.3 == round {
+                        for atom in joint.2.clone() {
+                            plan.extend([j as u32, atom]);
+                            end += 1;
+                        }
+                    }
+                }
+                plan[1 + round] = end;
+            }
+            assert_eq!(plan.len(), 1 + nt + 2 * moving.len());
+
+            let reference: std::vec::Vec<_> = atoms
+                .iter()
+                .map(|a| FdVec3F32 {
+                    x: a.ref_x,
+                    y: a.ref_y,
+                    z: a.ref_z,
+                    _pad: 0.0,
+                })
+                .collect();
+            let bits = |coords: std::vec::Vec<FdVec3F32>| {
+                coords
+                    .iter()
+                    .map(|c| [c.x.to_bits(), c.y.to_bits(), c.z.to_bits()])
+                    .collect::<std::vec::Vec<_>>()
+            };
+            let serial = |angles: &[f32]| {
+                let mut coords = reference.clone();
+                unsafe {
+                    build_torsioned_coords(
+                        atoms.as_ptr(),
+                        joints.as_ptr(),
+                        moving.as_ptr(),
+                        na,
+                        nt,
+                        |j| angles[j],
+                        coords.as_mut_ptr(),
+                    )
+                }
+                .map(|()| bits(coords))
+            };
+            let leveled = |angles: &[f32]| {
+                let mut coords = reference.clone();
+                unsafe { walk_torsion_plan(&plan, &joints, angles, coords.as_mut_ptr()) }
+                    .map(|()| bits(coords))
+            };
+            for angles in [
+                [0.7, -1.1, 2.3, -0.4, 3.1, 0.05],
+                [0.0, 1.0, -0.0, 0.9, 0.0, -2.0],
+                [-0.0; 6],
+            ] {
+                let expected = serial(&angles);
+                assert!(expected.is_some());
+                assert_eq!(leveled(&angles), expected);
+            }
+            // One bad joint rejects, wherever its lanes sit in the round.
+            for bad in 0..nt {
+                for value in [f32::NAN, f32::INFINITY] {
+                    let mut angles = [0.3_f32; 6];
+                    angles[bad] = value;
+                    assert!(serial(&angles).is_none());
+                    assert!(leveled(&angles).is_none());
+                }
+            }
+        }
+
+        #[test]
+        fn torsion_axis_is_checked_only_for_nonzero_angles() {
+            let coords = [FdVec3F32::default(); 2];
+            let jt = FdTorsionJointU32 {
+                parent_atom: 0,
+                child_atom: 1,
+                moving_offset: 0,
+                moving_len: 1,
+            };
+            for zero in [0.0_f32, -0.0] {
+                let read = unsafe { torsion_rotation(coords.as_ptr(), jt, zero) };
+                assert!(matches!(read, Some(None)));
+            }
+            assert!(unsafe { torsion_rotation(coords.as_ptr(), jt, 0.5) }.is_none());
+        }
+
+        // The tiled block fold must reproduce the serial pair loop bit for bit,
+        // on both the resident-cursor and the multi-atom ownership paths.
+        #[test]
+        fn incident_tile_fold_matches_serial_pair_order() {
+            // Mixed magnitudes and signed zeros make any reordering visible.
+            fn value(i: usize) -> f32 {
+                const V: [f32; 7] = [1.0e8, -1.0e8, 1.25, -0.0, 0.0, 3.0e-7, -7.5];
+                V[i % V.len()] * (1.0 + (i % 11) as f32 * 0.125)
+            }
+            let shapes = [
+                (2usize, 0usize),
+                (2, 1),
+                (9, 127),
+                (31, 128),
+                (64, 129),
+                (128, 1000),
+                (129, 1000),
+                (300, 257),
+                (400, 4000),
+            ];
+            for (na, np) in shapes {
+                let pairs: std::vec::Vec<(usize, usize)> = (0..np)
+                    .map(|k| {
+                        // Atom 0 is a hub so some lists span many tiles.
+                        let a = if k % 3 == 0 { 0 } else { (k * 7 + 3) % na };
+                        let b = (a + 1 + k * 5 % (na - 1)) % na;
+                        (a, b)
+                    })
+                    .collect();
+                let mut lists = std::vec![std::vec::Vec::new(); na];
+                for (k, &(a, b)) in pairs.iter().enumerate() {
+                    lists[a].push((k as u32) << 1);
+                    lists[b].push(((k as u32) << 1) | 1);
+                }
+                let mut incident = std::vec![0u32];
+                let mut end = 0u32;
+                for list in &lists {
+                    end += list.len() as u32;
+                    incident.push(end);
+                }
+                for list in &lists {
+                    incident.extend_from_slice(list);
+                }
+                assert_eq!(incident.len(), na + 1 + 2 * np);
+
+                let initial: std::vec::Vec<FdVec3F32> = (0..na)
+                    .map(|i| FdVec3F32 {
+                        x: value(i + 3),
+                        y: -0.0,
+                        z: value(i + 1),
+                        _pad: i as f32 + 0.5,
+                    })
+                    .collect();
+                let grad = |k: usize| (value(k), value(k + 2), value(k * 3 + 1));
+
+                let mut serial = initial.clone();
+                for (k, &(a, b)) in pairs.iter().enumerate() {
+                    let (x, y, z) = grad(k);
+                    serial[a].x += x;
+                    serial[a].y += y;
+                    serial[a].z += z;
+                    serial[b].x += -x;
+                    serial[b].y += -y;
+                    serial[b].z += -z;
+                }
+
+                let mut tiled = initial.clone();
+                let grads = tiled.as_mut_ptr();
+                let mut lanes: std::vec::Vec<_> = (0..BLOCK_PAIR_TILE)
+                    .map(|lane| unsafe { IncidentFold::new(incident.as_ptr(), grads, na, lane) })
+                    .collect();
+                let mut base = 0;
+                while base < np {
+                    let mut stage = [(0.0_f32, 0.0_f32, 0.0_f32); BLOCK_PAIR_TILE];
+                    for (slot, staged) in stage.iter_mut().enumerate().take(np - base) {
+                        *staged = grad(base + slot);
+                    }
+                    for fold in &mut lanes {
+                        unsafe { fold.tile(base, |slot| stage[slot]) };
+                    }
+                    base += BLOCK_PAIR_TILE;
+                }
+                for fold in lanes {
+                    unsafe { fold.finish() };
+                }
+                let bits = |v: &FdVec3F32| [v.x, v.y, v.z, v._pad].map(f32::to_bits);
+                for atom in 0..na {
+                    assert_eq!(
+                        bits(&tiled[atom]),
+                        bits(&serial[atom]),
+                        "na={na} np={np} atom={atom}"
+                    );
+                }
             }
         }
     }

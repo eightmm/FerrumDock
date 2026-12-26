@@ -1,10 +1,11 @@
-//! `dock --scoring ad4`: single-seed host MC with opt00 on the CPU FP64 grid
-//! and the CUDA analytic grid, always replayed on the CPU FP64 grid.
+//! AD4 docking, minimization and optional CUDA comparison to classical AutoDock.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "../../fd-chem/tests/support/imported_autogrid.rs"]
+mod autogrid;
 #[path = "../../test-support/scratch.rs"]
 mod scratch;
 use scratch::Scratch;
@@ -230,20 +231,26 @@ fn explicit_cuda_never_falls_back_to_cpu() {
 #[test]
 fn approximate_charge_ligand_is_rejected_before_search() {
     let (_prepared_owner, prepared) = destination("approximate-ligand");
-    let result = Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-        .env_clear()
-        .args([
-            "prepare-ligand-native",
-            "--smiles",
-            "Nc1ccc(S(N)(=O)=O)cc1",
-            "--scoring",
-            "vina",
-            "--out-dir",
-        ])
-        .arg(&prepared)
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{}", stderr(&result));
+    fs::create_dir(&prepared).unwrap();
+    let pdbqt = format!(
+        "REMARK FerrumDock charge-domain approximate-sigma-v1\n{}",
+        fs::read_to_string(fixture("ligand.pdbqt")).unwrap()
+    );
+    let manifest = fs::read_to_string(fixture("ligand.fdmol")).unwrap();
+    let hash = fd_chem::sha256_hex(pdbqt.as_bytes());
+    let updated = manifest
+        .lines()
+        .map(|l| {
+            if l.starts_with("input_sha256 ") {
+                format!("input_sha256 {hash}")
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(prepared.join("ligand.fdmol"), updated).unwrap();
+    fs::write(prepared.join("ligand.pdbqt"), pdbqt).unwrap();
     let (_out_owner, out) = destination("approximate");
     let result = dock_with(&prepared.join("ligand.fdmol"), &out, "cpu", &[]);
     assert_eq!(result.status.code(), Some(2), "{}", stderr(&result));
@@ -374,13 +381,12 @@ fn minimize_publishes_native_profile_terms_and_charges_only_the_solver_budget() 
             (b.serial, b.ad_type, b.partial_charge, b.position_angstrom)
         );
     }
-    let sdf = fs::read(out.join("poses.sdf")).unwrap();
-    let document = fd_chem::gateway::parse_sdf_v2000(&sdf).unwrap();
-    assert_eq!(document.records[0].atoms.len(), original.len());
-    assert!(document.records[0]
-        .data_items
-        .iter()
-        .any(|p| p.name == "FERRUMDOCK_PROFILE" && p.value_lines == ["ad4"]));
+    let sdf = fs::read_to_string(out.join("poses.sdf")).unwrap();
+    let counts = sdf.lines().nth(3).unwrap();
+    assert!(counts.ends_with("V2000"));
+    assert_eq!(counts[..3].trim().parse::<usize>().unwrap(), original.len());
+    assert!(sdf.contains("\n>  <FERRUMDOCK_PROFILE>\nad4\n\n"));
+    assert_eq!(sdf.lines().filter(|l| *l == "$$$$").count(), 1);
     let bad = command("minimize")
         .arg("--out-dir")
         .arg(root.0.join("wrong-optimizer"))
@@ -389,4 +395,164 @@ fn minimize_publishes_native_profile_terms_and_charges_only_the_solver_budget() 
         .unwrap();
     assert_eq!(bad.status.code(), Some(2));
     assert!(!root.0.join("wrong-optimizer").exists());
+}
+
+fn minimize_cuda(out_dir: &Path, extra: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+        .args([
+            "minimize",
+            "--scoring",
+            "ad4",
+            "--mode",
+            "grid",
+            "--backend",
+            "cuda",
+        ])
+        .arg("--receptor")
+        .arg(fixture("receptor.fdmol"))
+        .arg("--ligand")
+        .arg(fixture("ligand.fdmol"))
+        .arg("--out-dir")
+        .arg(out_dir)
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn cuda_ad4_grid_requires_explicit_opt00_budget_before_creating_output() {
+    for (case, extra, message) in [
+        ("cap", &[][..], "requires an explicit --local-evals"),
+        (
+            "optimizer",
+            &["--optimizer", "opt01", "--local-evals", "1"][..],
+            "supports --optimizer opt00",
+        ),
+        (
+            "device",
+            &["--device-ordinal", "2147483647", "--local-evals", "1"][..],
+            "",
+        ),
+    ] {
+        let (_out_owner, out_dir) = destination(case);
+        let result = minimize_cuda(&out_dir, extra);
+        assert!(!result.status.success());
+        assert!(stderr(&result).contains(message));
+        assert!(!out_dir.exists());
+    }
+}
+
+#[test]
+#[ignore = "requires a live NVIDIA GPU and bundled Rust PTX"]
+fn live_cuda_ad4_grid_budget_one_publishes_replayed_pose() {
+    let (_out_owner, out_dir) = destination("live");
+    let result = minimize_cuda(&out_dir, &["--local-evals", "1", "--spacing", "0.5"]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    let manifest = fs::read_to_string(out_dir.join("manifest.json")).unwrap();
+    for fragment in [
+        r#""backend":"cuda""#,
+        r#""source":"native-analytic""#,
+        r#""local_joint_evaluations":1"#,
+        r#""initial_energy_only_evaluations":1"#,
+        r#""final_energy_only_evaluations":1"#,
+        r#""total_evaluations":3"#,
+    ] {
+        assert!(
+            manifest.contains(fragment),
+            "missing {fragment} in {manifest}"
+        );
+    }
+    assert!(out_dir.join("poses.pdbqt").is_file());
+    assert!(out_dir.join("poses.sdf").is_file());
+}
+
+#[test]
+#[ignore = "requires live CUDA and FD_AD4_1IEP_SOLUTION"]
+fn live_imported_ad4_matches_classical_autodock426() {
+    use fd_core::{MolecularKinematics, Pose, Vec3};
+    use fd_cuda::{ad4, CudaSession};
+    use fd_scoring::{
+        ad4::{Ad4Profile, Ad4Site},
+        SearchBox,
+    };
+
+    let session = CudaSession::new(0).unwrap();
+    let (raw, maps) = autogrid::load();
+    let grid = ad4::import_autogrid(&maps, &Ad4Profile::default()).unwrap();
+    assert!(
+        matches!(grid.source(),ad4::GridSource::ImportedAutoGrid{channel_digests} if channel_digests.len()==8)
+    );
+    let ligand: Vec<_> = raw
+        .atoms
+        .iter()
+        .map(|atom| Ad4Site {
+            position: atom.position_angstrom,
+            atom_type: atom.raw_ad_type.parse().unwrap(),
+            charge: atom.partial_charge,
+        })
+        .collect();
+    let kin = MolecularKinematics::new(
+        ligand.iter().map(|a| a.position).collect(),
+        ligand[0].position,
+        vec![],
+    )
+    .unwrap();
+    let bbox = SearchBox::new(maps.metadata().center, Vec3::new(19., 19., 19.)).unwrap();
+    for (offset, expected) in autogrid::epdb_references() {
+        let pose = Pose {
+            translation: offset,
+            ..Pose::identity(0)
+        };
+        let req = ad4::GridOptRequest {
+            grid: &grid,
+            ligand: &ligand,
+            kinematics: &kin,
+            pose: &pose,
+            pairs: &[],
+            search_box: &bbox,
+            torsion_count: 0,
+            options: fd_cuda::LocalOptOptions {
+                max_evaluations: 1,
+                ..Default::default()
+            },
+        };
+        let value = ad4::evaluate_grid_pose(&session, &req, false).unwrap();
+        let joint = ad4::evaluate_grid_pose(&session, &req, true).unwrap();
+        let fixed = ad4::minimize_grid_opt00(&session, &req).unwrap();
+        eprintln!(
+            "offset={offset:?} CUDA={} AutoDock4={expected:.4}",
+            value.inter
+        );
+        assert!((value.inter - expected).abs() < 1e-4);
+        assert_eq!(value.inter, joint.inter);
+        assert!((f64::from(fixed.summary.inter_energy) - expected).abs() < 1e-4);
+        assert_eq!(fixed.summary.evaluations, 1);
+        for (g, site) in joint.atom_gradients.unwrap().into_iter().zip(&ligand) {
+            let p = site.position + offset;
+            let gradient = |point| {
+                maps.evaluate(site.atom_type, site.charge, point)
+                    .unwrap()
+                    .gradient
+            };
+            let expected = gradient(p);
+            let origin = maps.bounds().0;
+            let local = (p - origin) * (1. / maps.metadata().spacing);
+            // At an exact face either adjacent cell supplies a one-sided slope
+            // after FP32 packing. Tangential derivatives remain continuous.
+            for (axis, f, got, reference) in [
+                (Vec3::new(1., 0., 0.), local.x, g.x, expected.x),
+                (Vec3::new(0., 1., 0.), local.y, g.y, expected.y),
+                (Vec3::new(0., 0., 1.), local.z, g.z, expected.z),
+            ] {
+                let mut error = (got - reference).abs();
+                if (f - f.round()).abs() < 1e-12 {
+                    for sign in [-1., 1.] {
+                        let slope = gradient(p + axis * (sign * 1e-7)).dot(axis);
+                        error = error.min((got - slope).abs());
+                    }
+                }
+                assert!(error < 1e-4, "{p:?}, {axis:?}, {got} vs {reference}");
+            }
+        }
+    }
 }

@@ -18,6 +18,7 @@ mod build_receipt;
 
 pub const RUN_MANIFEST_SCHEMA: &str = "fd-dock-run-v1";
 pub(crate) const RESIDENT_MC_EXECUTION: &str = "resident-mc";
+pub(crate) const STERIC_RE8: &str = "experimental-steric-cooperative-re8-v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunStatus {
@@ -97,6 +98,14 @@ pub struct TimingSummaryMs {
     pub search_ms: f64,
     pub write_ms: f64,
     pub total_ms: f64,
+}
+
+/// Work and wall time of the empirical stage, kept apart from search and
+/// direct refinement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EmpiricalStageSummary {
+    pub evaluations: usize,
+    pub ms: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -231,6 +240,7 @@ pub struct RefinementSelection {
 /// molecular uploads and hard solves have separate timing boundaries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StericTransfers {
+    pub exchange_launches: usize,
     pub device_payload_bytes: u64,
     pub interval_launches: usize,
     pub interval_htod_bytes: u64,
@@ -261,8 +271,10 @@ pub struct SearchOptInSummary {
     pub device_diversity: bool,
     pub restraint_count: usize,
     pub restraints_sha256: Option<String>,
-    /// `random` or `halton`.
+    /// `random`, `halton`, or `torsion-bank`.
     pub init_sampler: String,
+    /// Versioned empirical ranking and reporting policy, absent on the default path.
+    pub empirical_policy: Option<String>,
     /// `none` or `diagonal`.
     pub precondition: String,
     /// Requested search cap for CPU MC or explicit CUDA resident MC.
@@ -280,6 +292,7 @@ impl Default for SearchOptInSummary {
             restraint_count: 0,
             restraints_sha256: None,
             init_sampler: "random".to_owned(),
+            empirical_policy: None,
             precondition: "none".to_owned(),
             search_evaluation_budget: None,
             cooperative: None,
@@ -291,6 +304,14 @@ impl SearchOptInSummary {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// Direct minimization outcomes before clustering and mode selection.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RestraintFilterCounts {
+    pub release_rejected: usize,
+    pub outside_windows: usize,
+    pub inside_windows: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -335,8 +356,12 @@ pub struct RunManifestInput {
     pub ligand: MoleculeInputSummary,
     pub effort: EffortSummary,
     pub direct_refine_evaluations: usize,
+    pub restraint_filter: Option<RestraintFilterCounts>,
     pub timing_ms: TimingSummaryMs,
     pub refine_direct_ms: f64,
+    /// Empirical rerank/refine stage; `None` (and omitted from JSON) unless
+    /// empirical pose ranking ran.
+    pub empirical: Option<EmpiricalStageSummary>,
     pub cuda_execution: Option<CudaExecutionSummary>,
     pub poses: Vec<PoseOutputRecord>,
     /// Additive: omitted from the JSON when `None`.
@@ -402,6 +427,16 @@ fn check_vec3(v: Vec3, label: &'static str) -> Result<[f64; 3], ManifestWriteErr
     ])
 }
 
+/// A non-final member with a static key and a preformatted JSON value.
+/// String values must pass through `json_escape`. The streaming sink records
+/// the first I/O failure, just as for the surrounding `writeln!` calls.
+pub(crate) trait JsonFields: std::fmt::Write {
+    fn json_field(&mut self, indent: usize, key: &'static str, value: impl std::fmt::Display) {
+        let _ = writeln!(self, "{:indent$}\"{key}\": {value},", "");
+    }
+}
+impl<W: std::fmt::Write + ?Sized> JsonFields for W {}
+
 pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -440,15 +475,6 @@ fn eval_mode_str(mode: EvaluationMode) -> &'static str {
         EvaluationMode::Direct => "direct",
         EvaluationMode::Grid => "grid",
     }
-}
-
-/// Format per-pose score breakdown table (`scores.tsv`).
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn format_scores_tsv(
-    poses: &[PoseOutputRecord],
-    optimizer: &str,
-) -> Result<String, ManifestWriteError> {
-    format_scores_tsv_with_refinement(poses, None, optimizer)
 }
 
 /// Format per-pose score breakdown table (`scores.tsv`), appending explicit
@@ -631,8 +657,13 @@ fn write_cooperative_summary(
         |installed: usize, rejected, failed| installed.checked_add(rejected)?.checked_add(failed);
     if !d.cooperative
         || d.cell != fd_optim::StericBankCell::StericBank
-        || d.exchange_attempts != 0
-        || d.exchange_accepts != 0
+        || !matches!(d.exchange_interval, 0 | 8)
+        || d.progress_skips.is_some()
+        || (d.exchange_interval == 0 && d.exchange_attempts != 0)
+        || (d.exchange_interval == 8 && summary.transfers.is_none())
+        || d.exchange_attempts.checked_mul(2) != Some(d.cross_joint_evaluations)
+        || d.exchange_accepts > d.exchange_attempts
+        || d.cross_invalid_outcomes > 2 * (d.exchange_attempts - d.exchange_accepts)
         || d.fresh_restarts_applied
             .checked_add(d.bank_restarts_applied)
             .is_none_or(|n| n > RECIPIENT_SLOTS.len())
@@ -654,6 +685,7 @@ fn write_cooperative_summary(
             .joint_evaluations
             .checked_add(work.mutation.joint_evaluations)
             .and_then(|n| n.checked_add(work.fresh_restart.joint_evaluations))
+            .and_then(|n| n.checked_add(d.cross_joint_evaluations))
             != Some(exploration)
         || d.checkpoint_soft_promotions_qualified > d.soft_promotions_qualified
         || work.checkpoint_promotions_attempted > d.soft_promotions_attempted
@@ -681,8 +713,19 @@ fn write_cooperative_summary(
     let _ = writeln!(
         out,
         "    \"policy\": \"{}\",",
-        fd_optim::STERIC_COOPERATIVE_V1
+        if d.exchange_interval == 8 {
+            STERIC_RE8
+        } else {
+            fd_optim::STERIC_COOPERATIVE_V1
+        }
     );
+    if d.exchange_interval == 8 {
+        out.json_field(4, "exchange_interval", d.exchange_interval);
+        out.json_field(4, "cross_joint_evaluations", d.cross_joint_evaluations);
+        out.json_field(4, "cross_invalid_outcomes", d.cross_invalid_outcomes);
+        out.json_field(4, "exchange_accepts", d.exchange_accepts);
+        out.json_field(4, "exchange_rng_domain", json_escape("SCREEx01"));
+    }
     let _ = writeln!(
         out,
         "    \"slot_lambdas_repeating\": {REPLICA_LAMBDAS_V2:?},"
@@ -692,8 +735,12 @@ fn write_cooperative_summary(
             .initialization
             .joint_evaluations
             .checked_add(work.mutation.joint_evaluations)
+            .and_then(|n| n.checked_add(d.cross_joint_evaluations))
             .ok_or_else(invalid)?;
         if u64::try_from(intended).ok() != Some(t.device_evaluations)
+            || (d.exchange_interval == 0 && t.exchange_launches != 0)
+            || t.exchange_launches > t.interval_launches / 2
+            || d.exchange_attempts > t.exchange_launches.saturating_mul(8)
             || t.interval_launches == 0
             || t.observation_bytes > t.interval_dtoh_bytes
             || t.device_payload_bytes == 0
@@ -702,43 +749,18 @@ fn write_cooperative_summary(
             return Err(invalid());
         }
         let _ = writeln!(out, "    \"resident_epochs\": {{");
-        let _ = writeln!(
-            out,
-            "      \"device_payload_bytes\": {},",
-            t.device_payload_bytes
-        );
-        let _ = writeln!(out, "      \"interval_launches\": {},", t.interval_launches);
-        let _ = writeln!(
-            out,
-            "      \"interval_htod_bytes\": {},",
-            t.interval_htod_bytes
-        );
-        let _ = writeln!(
-            out,
-            "      \"interval_dtoh_bytes\": {},",
-            t.interval_dtoh_bytes
-        );
-        let _ = writeln!(
-            out,
-            "      \"observation_bytes_included\": {},",
-            t.observation_bytes
-        );
-        let _ = writeln!(
-            out,
-            "      \"checkpoint_htod_bytes\": {},",
-            t.checkpoint_bytes
-        );
-        let _ = writeln!(out, "      \"checkpoint_copies\": {},", t.checkpoint_copies);
-        let _ = writeln!(
-            out,
-            "      \"checkpoint_upload_ns\": {},",
-            t.checkpoint_upload_ns
-        );
-        let _ = writeln!(
-            out,
-            "      \"hard_solve_batches\": {},",
-            t.hard_solve_batches
-        );
+        out.json_field(6, "device_payload_bytes", t.device_payload_bytes);
+        out.json_field(6, "interval_launches", t.interval_launches);
+        if d.exchange_interval == 8 {
+            out.json_field(6, "exchange_launches_included", t.exchange_launches);
+        }
+        out.json_field(6, "interval_htod_bytes", t.interval_htod_bytes);
+        out.json_field(6, "interval_dtoh_bytes", t.interval_dtoh_bytes);
+        out.json_field(6, "observation_bytes_included", t.observation_bytes);
+        out.json_field(6, "checkpoint_htod_bytes", t.checkpoint_bytes);
+        out.json_field(6, "checkpoint_copies", t.checkpoint_copies);
+        out.json_field(6, "checkpoint_upload_ns", t.checkpoint_upload_ns);
+        out.json_field(6, "hard_solve_batches", t.hard_solve_batches);
         let _ = writeln!(
             out,
             "      \"exploration_device_evaluations\": {}",
@@ -862,6 +884,10 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     let write_ms = check_finite(input.timing_ms.write_ms, "write_ms")?;
     let total_ms = check_finite(input.timing_ms.total_ms, "total_ms")?;
     let refine_ms = check_finite(input.refine_direct_ms, "refine_direct_ms")?;
+    let empirical_ms = input
+        .empirical
+        .map(|e| check_finite(e.ms, "empirical_ms"))
+        .transpose()?;
     let lig_eff_torsions = check_finite(
         input.ligand.vina_effective_torsions,
         "ligand.vina_effective_torsions",
@@ -958,6 +984,12 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
             input.opt_ins.restraint_count
         );
     }
+    if input.restraint_filter.is_some() {
+        config_canonical.push_str("|require_restraints=true");
+    }
+    if let Some(policy) = &input.opt_ins.empirical_policy {
+        let _ = write!(config_canonical, "|empirical_policy={policy}");
+    }
     if input.opt_ins.init_sampler != "random" {
         let _ = write!(
             config_canonical,
@@ -972,7 +1004,18 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
             input.opt_ins.precondition
         );
     }
-    let cooperative = input.search_execution == fd_optim::STERIC_COOPERATIVE_V1;
+    let re8 = input.search_execution == STERIC_RE8;
+    if re8
+        != input
+            .opt_ins
+            .cooperative
+            .as_ref()
+            .is_some_and(|s| s.diagnostics.exchange_interval == 8)
+        || (re8 && (input.backend != "cuda" || input.opt_ins.steric_control))
+    {
+        return Err(ManifestWriteError::InvalidCooperativeReceipt);
+    }
+    let cooperative = re8 || input.search_execution == fd_optim::STERIC_COOPERATIVE_V1;
     let projects_to_box = input.backend == "cuda" && (cooperative || input.opt_ins.steric_control);
     if projects_to_box && input.opt_ins.search_evaluation_budget.is_none() {
         return Err(ManifestWriteError::InvalidStericControl);
@@ -1013,22 +1056,14 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
 
     let mut out = String::new();
     let _ = writeln!(out, "{{");
-    let _ = writeln!(
-        out,
-        "  \"schema_version\": {},",
-        json_escape(RUN_MANIFEST_SCHEMA)
-    );
-    let _ = writeln!(out, "  \"run_id\": {},", json_escape(&run_id));
-    let _ = writeln!(out, "  \"status\": {},", json_escape(input.status.as_str()));
-    let _ = writeln!(out, "  \"exit_code\": {},", input.exit_code);
+    out.json_field(2, "schema_version", json_escape(RUN_MANIFEST_SCHEMA));
+    out.json_field(2, "run_id", json_escape(&run_id));
+    out.json_field(2, "status", json_escape(input.status.as_str()));
+    out.json_field(2, "exit_code", input.exit_code);
     let _ = writeln!(out, "  \"code_build\": {{");
-    let _ = writeln!(
-        out,
-        "    \"package_version\": {},",
-        json_escape(env!("CARGO_PKG_VERSION"))
-    );
-    let _ = writeln!(out, "    \"profile\": {},", json_escape(build_profile));
-    let _ = writeln!(out, "    \"backend\": {},", json_escape(&input.backend));
+    out.json_field(4, "package_version", json_escape(env!("CARGO_PKG_VERSION")));
+    out.json_field(4, "profile", json_escape(build_profile));
+    out.json_field(4, "backend", json_escape(&input.backend));
     let eval_mode_label = if has_refinement {
         format!("grid+direct-{}", input.refine_direct)
     } else {
@@ -1054,7 +1089,7 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     let _ = writeln!(out, "  }},");
 
     let _ = writeln!(out, "  \"box\": {{");
-    let _ = writeln!(out, "    \"source\": {},", json_escape(&input.box_source));
+    out.json_field(4, "source", json_escape(&input.box_source));
     let _ = writeln!(
         out,
         "    \"center_angstrom\": [{:.6}, {:.6}, {:.6}],",
@@ -1069,11 +1104,7 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     let _ = writeln!(out, "  }},");
 
     let _ = writeln!(out, "  \"objective\": {{");
-    let _ = writeln!(
-        out,
-        "    \"scorer\": {},",
-        json_escape(VinaPairScorer::METADATA.name)
-    );
+    out.json_field(4, "scorer", json_escape(VinaPairScorer::METADATA.name));
     let _ = writeln!(out, "    \"unit\": \"kcal/mol\",");
     let _ = writeln!(out, "    \"direction\": \"lower-is-better\",");
     let _ = writeln!(
@@ -1081,16 +1112,8 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         "    \"cutoff_angstrom\": {:.6},",
         VinaPairScorer::CUTOFF_ANGSTROM
     );
-    let _ = writeln!(
-        out,
-        "    \"scoring_profile\": {},",
-        json_escape(&input.scoring_profile)
-    );
-    let _ = writeln!(
-        out,
-        "    \"grid_cache\": {},",
-        json_escape(&input.grid_cache)
-    );
+    out.json_field(4, "scoring_profile", json_escape(&input.scoring_profile));
+    out.json_field(4, "grid_cache", json_escape(&input.grid_cache));
     let _ = writeln!(out, "    \"reporting_mode\": \"Docking\",");
     let _ = writeln!(
         out,
@@ -1122,65 +1145,29 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     let _ = writeln!(out, "  }},");
 
     let _ = writeln!(out, "  \"configuration\": {{");
-    let _ = writeln!(
-        out,
-        "    \"config_sha256\": {},",
-        json_escape(&config_sha256)
-    );
-    let _ = writeln!(out, "    \"seed\": {},", input.seed);
-    let _ = writeln!(out, "    \"backend\": {},", json_escape(&input.backend));
+    out.json_field(4, "config_sha256", json_escape(&config_sha256));
+    out.json_field(4, "seed", input.seed);
+    out.json_field(4, "backend", json_escape(&input.backend));
     if let Some(budget) = input.cpu_budget {
         write_cpu_thread_budget(&mut out, "    ", budget);
     }
     if let Some(kernels) = &input.cuda_kernels {
-        let _ = writeln!(out, "    \"cuda_kernels\": {},", json_escape(kernels));
+        out.json_field(4, "cuda_kernels", json_escape(kernels));
     }
     if let Some(mapping) = &input.cuda_mapping {
-        let _ = writeln!(out, "    \"cuda_mapping\": {},", json_escape(mapping));
+        out.json_field(4, "cuda_mapping", json_escape(mapping));
     }
-    let _ = writeln!(
-        out,
-        "    \"search_execution\": {},",
-        json_escape(&input.search_execution)
-    );
-    let _ = writeln!(
-        out,
-        "    \"search_strategy\": {},",
-        json_escape(&input.search_strategy)
-    );
-    let _ = writeln!(
-        out,
-        "    \"rmsd_metric\": {},",
-        json_escape(&input.rmsd_metric)
-    );
-    let _ = writeln!(
-        out,
-        "    \"rmsd_metric_name\": {},",
-        json_escape(&input.rmsd_metric_name)
-    );
-    let _ = writeln!(
-        out,
-        "    \"rmsd_metric_exact\": {},",
-        input.rmsd_metric_exact
-    );
-    let _ = writeln!(
-        out,
-        "    \"rmsd_automorphism_count\": {},",
-        input.rmsd_automorphism_count
-    );
+    out.json_field(4, "search_execution", json_escape(&input.search_execution));
+    out.json_field(4, "search_strategy", json_escape(&input.search_strategy));
+    out.json_field(4, "rmsd_metric", json_escape(&input.rmsd_metric));
+    out.json_field(4, "rmsd_metric_name", json_escape(&input.rmsd_metric_name));
+    out.json_field(4, "rmsd_metric_exact", input.rmsd_metric_exact);
+    out.json_field(4, "rmsd_automorphism_count", input.rmsd_automorphism_count);
     if let Some(fallback) = &input.rmsd_symmetry_fallback {
-        let _ = writeln!(
-            out,
-            "    \"rmsd_symmetry_fallback\": {},",
-            json_escape(fallback)
-        );
+        out.json_field(4, "rmsd_symmetry_fallback", json_escape(fallback));
     }
-    let _ = writeln!(
-        out,
-        "    \"rng_policy\": {},",
-        json_escape(&input.rng_policy)
-    );
-    let _ = writeln!(out, "    \"optimizer\": {},", json_escape(&input.optimizer));
+    out.json_field(4, "rng_policy", json_escape(&input.rng_policy));
+    out.json_field(4, "optimizer", json_escape(&input.optimizer));
     let config_exhaustiveness = match input.search_strategy_budget {
         Some(
             SearchStrategyBudget::Lga { exhaustiveness, .. }
@@ -1188,12 +1175,8 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         ) => exhaustiveness,
         None => input.effort.chains_requested,
     };
-    let _ = writeln!(out, "    \"exhaustiveness\": {},", config_exhaustiveness);
-    let _ = writeln!(
-        out,
-        "    \"mc_steps_per_chain\": {},",
-        input.resolved_mc_steps
-    );
+    out.json_field(4, "exhaustiveness", config_exhaustiveness);
+    out.json_field(4, "mc_steps_per_chain", input.resolved_mc_steps);
     if let Some(budget) = input.search_strategy_budget {
         match budget {
             SearchStrategyBudget::Lga {
@@ -1235,16 +1218,8 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
             }
         }
     }
-    let _ = writeln!(
-        out,
-        "    \"local_max_evaluations\": {},",
-        input.local_max_evaluations
-    );
-    let _ = writeln!(
-        out,
-        "    \"num_modes\": {},",
-        input.effort.num_modes_requested
-    );
+    out.json_field(4, "local_max_evaluations", input.local_max_evaluations);
+    out.json_field(4, "num_modes", input.effort.num_modes_requested);
     let _ = writeln!(out, "    \"rmsd_cutoff_angstrom\": {:.6},", rmsd_cutoff);
     let _ = write!(out, "    \"mc_temperature_kcal_mol\": {:.6}", mc_temp);
     if has_refinement {
@@ -1260,6 +1235,9 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         let _ = writeln!(out, "    \"refine_top_k\": {top_k},");
         let _ = write!(out, "    \"refine_rmsd_cutoff_angstrom\": {cutoff:.6}");
     }
+    if input.restraint_filter.is_some() {
+        let _ = write!(out, ",\n    \"require_restraints\": true");
+    }
     if !input.opt_ins.is_default() {
         if input.opt_ins.admit_final_current {
             let _ = write!(out, ",\n    \"resident_mc_admit_final_current\": true");
@@ -1269,12 +1247,11 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         }
         if let Some(sha) = &input.opt_ins.restraints_sha256 {
             let _ = writeln!(out, ",");
-            let _ = writeln!(
-                out,
-                "    \"restraint_count\": {},",
-                input.opt_ins.restraint_count
-            );
+            out.json_field(4, "restraint_count", input.opt_ins.restraint_count);
             let _ = write!(out, "    \"restraints_sha256\": {}", json_escape(sha));
+        }
+        if let Some(policy) = &input.opt_ins.empirical_policy {
+            let _ = write!(out, ",\n    \"empirical_policy\": {}", json_escape(policy));
         }
         if input.opt_ins.init_sampler != "random" {
             let _ = writeln!(out, ",");
@@ -1310,65 +1287,51 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     }
     let e = &input.effort;
     let _ = writeln!(out, "  \"effort\": {{");
-    let _ = writeln!(out, "    \"chains_requested\": {},", e.chains_requested);
-    let _ = writeln!(out, "    \"chains_completed\": {},", e.chains_completed);
-    let _ = writeln!(
-        out,
-        "    \"mc_proposals_requested\": {},",
-        e.mc_proposals_requested
-    );
-    let _ = writeln!(
-        out,
-        "    \"mc_proposals_completed\": {},",
-        e.mc_proposals_completed
-    );
-    let _ = writeln!(out, "    \"total_evaluations\": {},", e.total_evaluations);
-    let _ = writeln!(
-        out,
-        "    \"energy_only_evaluations\": {},",
-        e.energy_only_evaluations
-    );
-    let _ = writeln!(out, "    \"total_local_solves\": {},", e.total_local_solves);
+    out.json_field(4, "chains_requested", e.chains_requested);
+    out.json_field(4, "chains_completed", e.chains_completed);
+    out.json_field(4, "mc_proposals_requested", e.mc_proposals_requested);
+    out.json_field(4, "mc_proposals_completed", e.mc_proposals_completed);
+    out.json_field(4, "total_evaluations", e.total_evaluations);
+    out.json_field(4, "energy_only_evaluations", e.energy_only_evaluations);
+    out.json_field(4, "total_local_solves", e.total_local_solves);
     if input.search_execution == "resident-lga" {
         let _ = writeln!(out, "    \"converged_local_solves\": null,");
         let _ = writeln!(out, "    \"truncated_local_solves\": null,");
     } else {
-        let _ = writeln!(
-            out,
-            "    \"converged_local_solves\": {},",
-            e.converged_local_solves
-        );
-        let _ = writeln!(
-            out,
-            "    \"truncated_local_solves\": {},",
-            e.truncated_local_solves
-        );
+        out.json_field(4, "converged_local_solves", e.converged_local_solves);
+        out.json_field(4, "truncated_local_solves", e.truncated_local_solves);
     }
-    let _ = writeln!(
-        out,
-        "    \"failed_local_solves\": {},",
-        e.failed_local_solves
+    out.json_field(4, "failed_local_solves", e.failed_local_solves);
+    out.json_field(
+        4,
+        "feasible_candidates_observed",
+        e.feasible_candidates_observed,
     );
-    let _ = writeln!(
-        out,
-        "    \"feasible_candidates_observed\": {},",
-        e.feasible_candidates_observed
-    );
-    let _ = writeln!(
-        out,
-        "    \"num_modes_requested\": {},",
-        e.num_modes_requested
-    );
+    out.json_field(4, "num_modes_requested", e.num_modes_requested);
+    if let Some(counts) = input.restraint_filter {
+        out.json_field(4, "restraint_release_rejected", counts.release_rejected);
+        out.json_field(4, "restraint_outside_windows", counts.outside_windows);
+        out.json_field(4, "restraint_inside_windows", counts.inside_windows);
+    }
     let _ = write!(out, "    \"num_modes_written\": {}", e.num_modes_written);
+    let mut effort_extra: Vec<String> = Vec::new();
     if has_refinement {
-        let _ = writeln!(out, ",");
-        let _ = writeln!(
-            out,
+        effort_extra.push(format!(
             "    \"direct_refine_evaluations\": {}",
             input.direct_refine_evaluations
-        );
-    } else {
+        ));
+    }
+    if let Some(empirical) = input.empirical {
+        effort_extra.push(format!(
+            "    \"empirical_evaluations\": {}",
+            empirical.evaluations
+        ));
+    }
+    if effort_extra.is_empty() {
         let _ = writeln!(out);
+    } else {
+        let _ = writeln!(out, ",");
+        let _ = writeln!(out, "{}", effort_extra.join(",\n"));
     }
     let _ = writeln!(out, "  }},");
 
@@ -1378,11 +1341,12 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     let _ = writeln!(out, "    \"write_ms\": {:.3},", write_ms);
     let _ = write!(out, "    \"total_ms\": {:.3}", total_ms);
     if has_refinement {
-        let _ = writeln!(out, ",");
-        let _ = writeln!(out, "    \"refine_direct_ms\": {:.3}", refine_ms);
-    } else {
-        let _ = writeln!(out);
+        let _ = write!(out, ",\n    \"refine_direct_ms\": {:.3}", refine_ms);
     }
+    if let Some(empirical_ms) = empirical_ms {
+        let _ = write!(out, ",\n    \"empirical_ms\": {:.3}", empirical_ms);
+    }
+    let _ = writeln!(out);
     let _ = writeln!(out, "  }},");
 
     match &input.cuda_execution {
@@ -1395,63 +1359,35 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
             let kernel_ms = check_finite(cuda.kernel_ms, "cuda.kernel_ms")?;
             let dtoh_ms = check_finite(cuda.dtoh_ms, "cuda.dtoh_ms")?;
             let _ = writeln!(out, "  \"cuda_execution\": {{");
-            let _ = writeln!(out, "    \"device_ordinal\": {},", cuda.device_ordinal);
-            let _ = writeln!(
-                out,
-                "    \"device_name\": {},",
-                json_escape(&cuda.device_name)
-            );
-            let _ = writeln!(out, "    \"driver_version\": {},", cuda.driver_version);
-            let _ = writeln!(
-                out,
-                "    \"ptx_sha256\": {},",
-                json_escape(&fd_cuda::grid_ptx_sha256())
-            );
+            out.json_field(4, "device_ordinal", cuda.device_ordinal);
+            out.json_field(4, "device_name", json_escape(&cuda.device_name));
+            out.json_field(4, "driver_version", cuda.driver_version);
+            out.json_field(4, "ptx_sha256", json_escape(&fd_cuda::grid_ptx_sha256()));
             let _ = writeln!(
                 out,
                 "    \"compute_capability\": [{}, {}],",
                 cuda.compute_capability.0, cuda.compute_capability.1
             );
-            let _ = writeln!(
-                out,
-                "    \"ptx_source\": {},",
-                json_escape(&cuda.ptx_source)
-            );
+            out.json_field(4, "ptx_source", json_escape(&cuda.ptx_source));
             let interface = fd_cuda::bundled_ptx_launch_interface()
                 .map_err(ManifestWriteError::LaunchInterface)?;
             let _ = writeln!(out, "    \"launch_interface\": {{");
-            let _ = writeln!(
-                out,
-                "      \"schema\": {},",
-                json_escape(fd_cuda::PTX_LAUNCH_INTERFACE_SCHEMA)
+            out.json_field(
+                6,
+                "schema",
+                json_escape(fd_cuda::PTX_LAUNCH_INTERFACE_SCHEMA),
             );
-            let _ = writeln!(
-                out,
-                "      \"bundled_target\": {},",
-                json_escape(&interface.target)
-            );
-            let _ = writeln!(
-                out,
-                "      \"ptx_isa_version\": {},",
-                json_escape(&interface.ptx_version)
-            );
-            let _ = writeln!(
-                out,
-                "      \"exported_entry_count\": {},",
-                interface.entry_count
-            );
+            out.json_field(6, "bundled_target", json_escape(&interface.target));
+            out.json_field(6, "ptx_isa_version", json_escape(&interface.ptx_version));
+            out.json_field(6, "exported_entry_count", interface.entry_count);
             let _ = writeln!(
                 out,
                 "      \"entry_signature_sha256\": {}",
                 json_escape(&interface.signature_sha256)
             );
             let _ = writeln!(out, "    }},");
-            let _ = writeln!(
-                out,
-                "    \"kernel_mapping\": {},",
-                json_escape(&cuda.kernel_mapping)
-            );
-            let _ = writeln!(out, "    \"batches_executed\": {},", cuda.batches_executed);
+            out.json_field(4, "kernel_mapping", json_escape(&cuda.kernel_mapping));
+            out.json_field(4, "batches_executed", cuda.batches_executed);
             let _ = writeln!(out, "    \"grid_upload_ms\": {:.3},", upload_ms);
             let _ = writeln!(out, "    \"grid_kernel_ms\": {:.3},", grid_kernel_ms);
             let _ = writeln!(out, "    \"grid_validate_dtoh_ms\": {:.3},", grid_dtoh_ms);
@@ -1476,10 +1412,10 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
             out,
             "    \"validator\": \"fd_optim::rmsd::validate_pose_geometry\","
         );
-        let _ = writeln!(out, "    \"poses_checked\": {},", g.poses_checked);
-        let _ = writeln!(out, "    \"poses_valid\": {},", g.poses_valid);
-        let _ = writeln!(out, "    \"all_finite\": {},", g.all_finite);
-        let _ = writeln!(out, "    \"violation_count\": {},", g.violation_count);
+        out.json_field(4, "poses_checked", g.poses_checked);
+        out.json_field(4, "poses_valid", g.poses_valid);
+        out.json_field(4, "all_finite", g.all_finite);
+        out.json_field(4, "violation_count", g.violation_count);
         let _ = writeln!(
             out,
             "    \"min_pair_distance_angstrom\": {},",
@@ -1529,10 +1465,10 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         let max_viol = check_finite(pose.max_box_violation, "pose.max_box_violation")?;
         let trailing = if idx + 1 < input.poses.len() { "," } else { "" };
         let _ = writeln!(out, "    {{");
-        let _ = writeln!(out, "      \"rank\": {},", pose.rank);
-        let _ = writeln!(out, "      \"candidate_id\": {},", pose.candidate_id);
-        let _ = writeln!(out, "      \"chain_id\": {},", pose.chain_id);
-        let _ = writeln!(out, "      \"proposal_index\": {},", pose.proposal_index);
+        out.json_field(6, "rank", pose.rank);
+        out.json_field(6, "candidate_id", pose.candidate_id);
+        out.json_field(6, "chain_id", pose.chain_id);
+        out.json_field(6, "proposal_index", pose.proposal_index);
         let _ = writeln!(out, "      \"reported_score\": {:.6},", reported);
         let _ = writeln!(out, "      \"intermolecular\": {:.6},", inter);
         let _ = writeln!(out, "      \"intramolecular\": {:.6},", intra);
@@ -1543,7 +1479,7 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         let _ = writeln!(out, "      \"rmsd_from_best\": {:.6},", rmsd);
         let _ = writeln!(out, "      \"max_box_violation\": {:.6},", max_viol);
         if has_refinement {
-            let _ = writeln!(out, "      \"feasible\": {},", pose.feasible);
+            out.json_field(6, "feasible", pose.feasible);
             let _ = write!(
                 out,
                 "      \"evaluation_mode\": {}",
@@ -1574,10 +1510,10 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
             ""
         };
         let _ = writeln!(out, "    {{");
-        let _ = writeln!(out, "      \"name\": {},", json_escape(&art.name));
-        let _ = writeln!(out, "      \"path\": {},", json_escape(&art.path));
-        let _ = writeln!(out, "      \"format\": {},", json_escape(&art.format));
-        let _ = writeln!(out, "      \"sha256\": {},", json_escape(&art.sha256));
+        out.json_field(6, "name", json_escape(&art.name));
+        out.json_field(6, "path", json_escape(&art.path));
+        out.json_field(6, "format", json_escape(&art.format));
+        out.json_field(6, "sha256", json_escape(&art.sha256));
         let _ = writeln!(out, "      \"bytes\": {}", art.bytes);
         let _ = writeln!(out, "    }}{trailing}");
     }
@@ -1605,44 +1541,16 @@ fn write_mol_summary(
 ) {
     let comma = if trailing_comma { "," } else { "" };
     let _ = writeln!(out, "    \"{key}\": {{");
-    let _ = writeln!(
-        out,
-        "      \"molecule_id\": {},",
-        json_escape(&m.molecule_id)
-    );
-    let _ = writeln!(out, "      \"fdmol_path\": {},", json_escape(&m.fdmol_path));
-    let _ = writeln!(
-        out,
-        "      \"fdmol_sha256\": {},",
-        json_escape(&m.fdmol_sha256)
-    );
-    let _ = writeln!(
-        out,
-        "      \"pdbqt_sha256\": {},",
-        json_escape(&m.pdbqt_sha256)
-    );
-    let _ = writeln!(
-        out,
-        "      \"typing_policy\": {},",
-        json_escape(&m.typing_policy)
-    );
-    let _ = writeln!(
-        out,
-        "      \"hydrogen_policy\": {},",
-        json_escape(m.hydrogen_policy)
-    );
-    let _ = writeln!(
-        out,
-        "      \"bond_source\": {},",
-        json_escape(m.bond_source)
-    );
-    let _ = writeln!(out, "      \"atom_count\": {},", m.atom_count);
-    let _ = writeln!(out, "      \"xs_site_count\": {},", m.xs_site_count);
-    let _ = writeln!(
-        out,
-        "      \"active_torsion_count\": {},",
-        m.active_torsion_count
-    );
+    out.json_field(6, "molecule_id", json_escape(&m.molecule_id));
+    out.json_field(6, "fdmol_path", json_escape(&m.fdmol_path));
+    out.json_field(6, "fdmol_sha256", json_escape(&m.fdmol_sha256));
+    out.json_field(6, "pdbqt_sha256", json_escape(&m.pdbqt_sha256));
+    out.json_field(6, "typing_policy", json_escape(&m.typing_policy));
+    out.json_field(6, "hydrogen_policy", json_escape(m.hydrogen_policy));
+    out.json_field(6, "bond_source", json_escape(m.bond_source));
+    out.json_field(6, "atom_count", m.atom_count);
+    out.json_field(6, "xs_site_count", m.xs_site_count);
+    out.json_field(6, "active_torsion_count", m.active_torsion_count);
     match m.reported_torsdof {
         Some(t) => {
             let _ = writeln!(out, "      \"reported_torsdof\": {t},");
@@ -1808,14 +1716,15 @@ mod tests {
     #[test]
     fn tsv_and_manifest_reject_nonfinite_and_format_deterministically() {
         let pose = sample_pose();
-        let tsv = format_scores_tsv(std::slice::from_ref(&pose), "opt00").unwrap();
+        let tsv =
+            format_scores_tsv_with_refinement(std::slice::from_ref(&pose), None, "opt00").unwrap();
         assert!(tsv.starts_with("rank\tcandidate_id\t"));
         assert!(tsv.contains("\tgrid\topt00\n"));
 
         let mut bad = pose.clone();
         bad.score.reported_score = f64::NAN;
         assert!(matches!(
-            format_scores_tsv(&[bad], "opt00"),
+            format_scores_tsv_with_refinement(&[bad], None, "opt00"),
             Err(ManifestWriteError::NonFinite(_))
         ));
 
@@ -1868,6 +1777,10 @@ mod tests {
                 fresh_restarts_applied: 2,
                 soft_promotions_attempted: 2,
                 soft_promotions_qualified: 2,
+                exchange_interval: 0,
+                progress_skips: None,
+                cross_joint_evaluations: 0,
+                cross_invalid_outcomes: 0,
                 exchange_attempts: 0,
                 exchange_accepts: 0,
                 promotion_budget: 15,
@@ -2148,6 +2061,7 @@ mod tests {
                 num_modes_written: 1,
             },
             direct_refine_evaluations: 0,
+            restraint_filter: None,
             timing_ms: TimingSummaryMs {
                 grid_build_ms: 1.0,
                 search_ms: 2.0,
@@ -2155,6 +2069,7 @@ mod tests {
                 total_ms: 3.5,
             },
             refine_direct_ms: 0.0,
+            empirical: None,
             cuda_execution: None,
             poses: vec![sample_pose()],
             pose_geometry: None,

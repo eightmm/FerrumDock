@@ -53,15 +53,20 @@ fn rust_ptx_and_manifest_provenance() {
         "fd_vina_local_opt_bfgs_thread_f32",
         "fd_vina_local_opt_ragged_f32",
         "fd_population_diversity_f64",
+        "fd_vina127_chain_f64",
+        "fd_vina127_coop_f64",
         "fd_vina_local_opt_lbfgs_thread_f32",
         "fd_vina_local_opt_cautious_lbfgs_thread_f32",
         "fd_vina_local_opt_adadelta_thread_f32",
         "fd_vina_local_opt_bfgs_warp_f32",
         "fd_vina_local_opt_bfgs_block_f32",
         "fd_vina_local_opt_lbfgs_warp_f32",
+        "fd_vina_first_order_warp_f32",
+        "fd_shortlist_f32",
         "fd_vina_local_opt_lbfgs_block_f32",
         "fd_vina_mc_chunk_f32",
         "fd_vina_steric_mc_chunk_f32",
+        "fd_vina_steric_exchange_f32",
         "fd_vina_mc_chunk_warp_f32",
         "fd_vina_mc_chunk_ragged_f32",
         "fd_vina_population_solve_bfgs_thread_f32",
@@ -87,6 +92,8 @@ fn rust_ptx_and_manifest_provenance() {
     }
     for (entry, pointers) in [
         ("fd_direct_pose_energy_f32", 7),
+        ("fd_vina127_chain_f64", 6),
+        ("fd_vina127_coop_f64", 6),
         ("fd_ad4_analytic_grid_f32", 4),
         ("fd_ad4_grid_opt00_f32", 21),
         ("fd_ad4_grid_pose_f32", 9),
@@ -133,11 +140,59 @@ fn rust_ptx_and_manifest_provenance() {
         assert!(args[..8].iter().all(|s| s.starts_with(".param .u64 .ptr ")));
         assert!(args[8..].iter().all(|s| s.starts_with(".param .u32 ")));
     }
+    // The standalone block solvers require a per-ligand incident-pair CSR.
+    // Checking names or a self-consistent manifest alone misses stale 23-arg PTX.
+    for solver in ["bfgs", "lbfgs"] {
+        for mapping in ["thread", "warp", "block"] {
+            let entry = format!(".visible .entry fd_vina_local_opt_{solver}_{mapping}_f32(");
+            let args: Vec<_> = ptx_text
+                .split_once(&entry)
+                .and_then(|(_, body)| body.split_once(')'))
+                .unwrap_or_else(|| panic!("missing {entry}"))
+                .0
+                .split(',')
+                .map(str::trim)
+                .collect();
+            assert_eq!(args.len(), 23 + usize::from(mapping == "block"), "{entry}");
+            for (index, arg) in args.iter().enumerate() {
+                let kind = if (19..23).contains(&index) {
+                    ".param .u32 "
+                } else {
+                    ".param .u64 .ptr "
+                };
+                assert!(arg.starts_with(kind), "{entry} argument {index}: {arg}");
+            }
+        }
+    }
     for (entry, pointers, scalars) in [
+        (
+            "fd_vina_mc_chunk_f32",
+            26,
+            &[".u32", ".u32", ".u32", ".u32"][..],
+        ),
+        // Warp alone adds the ordered pair stage and torsion plan pointers.
+        (
+            "fd_vina_mc_chunk_warp_f32",
+            26,
+            &[".u32", ".u32", ".u32", ".u32", ".u64 .ptr", ".u64 .ptr"][..],
+        ),
         (
             "fd_vina_steric_grid_pose_thread_f32",
             8,
             &[".u32", ".u32", ".u32", ".u32", ".u64 .ptr", ".u64 .ptr"][..],
+        ),
+        (
+            "fd_vina_steric_exchange_f32",
+            26,
+            &[
+                ".u32",
+                ".u32",
+                ".u32",
+                ".u32",
+                ".u64 .ptr",
+                ".u64 .ptr",
+                ".u64 .ptr",
+            ][..],
         ),
         (
             "fd_vina_steric_mc_chunk_f32",
@@ -240,6 +295,7 @@ fn rust_ptx_and_manifest_provenance() {
         "src/abi.rs",
         "src/ad4.rs",
         "src/ad4_abi.rs",
+        "src/first_order.rs",
         "src/neighbor_abi.rs",
         "src/lib.rs",
         "src/population.rs",
@@ -260,6 +316,10 @@ fn rust_ptx_and_manifest_provenance() {
         "src/population_settle.rs",
         "src/population_solve.rs",
         "src/population_work.rs",
+        "src/shortlist.rs",
+        "src/steric_exchange.rs",
+        "src/vina127.rs",
+        "src/vina127_abi.rs",
     ];
     let mut sha256sum_lines = String::new();
     let mut file_hashes = Vec::new();
@@ -295,7 +355,7 @@ fn rust_ptx_and_manifest_provenance() {
 }
 
 #[test]
-fn rust_ptx_fp64_is_limited_to_grid_build_population_policy_and_cold_angles() {
+fn rust_ptx_fp64_is_limited_to_grid_build_population_reference_and_cold_angles() {
     let ptx = fs::read_to_string(repo_root().join("kernels/rust-ptx/fd_cuda_kernels.ptx"))
         .expect("read Rust PTX");
     let mut allow_fp64 = false;
@@ -303,6 +363,9 @@ fn rust_ptx_fp64_is_limited_to_grid_build_population_policy_and_cold_angles() {
         let line = line.trim_start();
         if let Some(entry) = line.strip_prefix(".visible .entry ") {
             allow_fp64 = entry.starts_with("fd_population_diversity_f64(")
+                || entry.starts_with("fd_vina_steric_exchange_f32(")
+                || entry.starts_with("fd_vina127_chain_f64(")
+                || entry.starts_with("fd_vina127_coop_f64(")
                 || entry.starts_with("fd_population_csa_bank_update_f64(")
                 || entry.starts_with("fd_population_csa_prepare_accepted_f64(")
                 || entry.starts_with("fd_population_csa_prepare_round_f32(")
@@ -313,7 +376,8 @@ fn rust_ptx_fp64_is_limited_to_grid_build_population_policy_and_cold_angles() {
                 || entry.starts_with("fd_vina_build_grid_checked_f32(");
         } else if line.starts_with(".func ") {
             // Out-of-range angle fallbacks and CPU-reference search and ranking math.
-            allow_fp64 = line.contains(" fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold(")
+            allow_fp64 = line.contains(" fd_cuda_kernels__vina127__")
+                || line.contains(" fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold(")
                 || line.contains(" fd_cuda_kernels__local_opt__sincos_f32_cold(")
                 || line.contains(" fd_cuda_kernels__population_csa__bank_offer(")
                 || line

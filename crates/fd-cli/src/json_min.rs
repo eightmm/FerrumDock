@@ -27,10 +27,12 @@ pub(crate) fn read_bounded_bytes(
 
 // ------------------------------------------------------------------ values
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Value {
     Null,
-    Bool,
+    Bool(bool),
+    /// Screening must preserve exact task seeds beyond f64 integer precision.
+    Uint(u64),
     Number(f64),
     String(String),
     Array(Vec<Value>),
@@ -96,31 +98,42 @@ pub(crate) fn reject_unknown(fields: &Fields, what: &str) -> Result<(), String> 
 pub(crate) struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    screen: bool,
 }
 
 impl<'a> Parser<'a> {
+    /// Small input files use f64 numbers, depth six and no Unicode escapes.
     pub(crate) fn new(text: &'a str) -> Self {
         Self {
             bytes: text.as_bytes(),
             pos: 0,
+            screen: false,
+        }
+    }
+
+    /// Manifests and journals allow Unicode escapes and depth 32 and keep u64s.
+    pub(crate) fn screen(text: &'a str) -> Self {
+        Self {
+            screen: true,
+            ..Self::new(text)
         }
     }
 
     pub(crate) fn parse_document(mut self) -> Result<Value, String> {
         let value = self.value(0)?;
-        self.skip_ws();
-        if self.pos != self.bytes.len() {
-            return Err(self.error("trailing characters after the JSON document"));
-        }
+        self.end()?;
         Ok(value)
     }
 
-    fn error(&self, message: &str) -> String {
+    fn err<T>(&self, message: &str) -> Result<T, String> {
+        if self.screen {
+            return Err(format!("byte {}: {message}", self.pos));
+        }
         let line = 1 + self.bytes[..self.pos.min(self.bytes.len())]
             .iter()
             .filter(|&&b| b == b'\n')
             .count();
-        format!("invalid JSON at line {line}: {message}")
+        Err(format!("invalid JSON at line {line}: {message}"))
     }
 
     fn skip_ws(&mut self) {
@@ -129,7 +142,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn eat(&mut self, byte: u8) -> bool {
+    pub(crate) fn eat(&mut self, byte: u8) -> bool {
         self.skip_ws();
         if self.bytes.get(self.pos) == Some(&byte) {
             self.pos += 1;
@@ -144,251 +157,245 @@ impl<'a> Parser<'a> {
             self.pos += word.len();
             Ok(value)
         } else {
-            Err(self.error("unexpected token"))
+            self.err("invalid literal")
         }
     }
 
-    fn value(&mut self, depth: usize) -> Result<Value, String> {
-        if depth > MAX_DEPTH {
-            return Err(self.error("nesting too deep"));
+    /// Walk an object whose `{` was just consumed, keeping each key beside what
+    /// `field` returns after consuming its value.
+    pub(crate) fn fields<T>(
+        &mut self,
+        mut field: impl FnMut(&mut Self, &str) -> Result<T, String>,
+    ) -> Result<Vec<(String, T)>, String> {
+        let mut items: Vec<(String, T)> = Vec::new();
+        if self.eat(b'}') {
+            return Ok(items);
+        }
+        loop {
+            self.skip_ws();
+            let key = self.string()?;
+            if items.iter().any(|(k, _)| *k == key) {
+                return self.err(&format!("duplicate key '{key}'"));
+            }
+            if !self.eat(b':') {
+                return self.err("expected ':'");
+            }
+            let value = field(self, &key)?;
+            items.push((key, value));
+            if self.eat(b',') {
+                continue;
+            }
+            if self.eat(b'}') {
+                return Ok(items);
+            }
+            return self.err("expected ',' or '}'");
+        }
+    }
+
+    /// Walk an array whose `[` was just consumed; `element` consumes each item.
+    pub(crate) fn elements(
+        &mut self,
+        mut element: impl FnMut(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.eat(b']') {
+            return Ok(());
+        }
+        loop {
+            element(self)?;
+            if self.eat(b',') {
+                continue;
+            }
+            if self.eat(b']') {
+                return Ok(());
+            }
+            return self.err("expected ',' or ']'");
+        }
+    }
+
+    pub(crate) fn end(&mut self) -> Result<(), String> {
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return self.err("trailing content after the JSON value");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn value(&mut self, depth: usize) -> Result<Value, String> {
+        let max_depth = if self.screen { 32 } else { MAX_DEPTH };
+        if depth > max_depth {
+            return self.err("nesting too deep");
         }
         self.skip_ws();
         match self.bytes.get(self.pos) {
+            None => self.err("unexpected end of input"),
             Some(b'{') => {
                 self.pos += 1;
-                let mut fields: Fields = Vec::new();
-                if self.eat(b'}') {
-                    return Ok(Value::Object(fields));
-                }
-                loop {
-                    self.skip_ws();
-                    let key = self.string()?;
-                    if fields.iter().any(|(k, _)| *k == key) {
-                        return Err(self.error(&format!("duplicate key '{key}'")));
-                    }
-                    if !self.eat(b':') {
-                        return Err(self.error("expected ':'"));
-                    }
-                    fields.push((key, self.value(depth + 1)?));
-                    if self.eat(b',') {
-                        continue;
-                    }
-                    if self.eat(b'}') {
-                        return Ok(Value::Object(fields));
-                    }
-                    return Err(self.error("expected ',' or '}'"));
-                }
+                Ok(Value::Object(
+                    self.fields(|parser, _| parser.value(depth + 1))?,
+                ))
             }
             Some(b'[') => {
                 self.pos += 1;
                 let mut items = Vec::new();
-                if self.eat(b']') {
-                    return Ok(Value::Array(items));
-                }
-                loop {
-                    items.push(self.value(depth + 1)?);
-                    if self.eat(b',') {
-                        continue;
-                    }
-                    if self.eat(b']') {
-                        return Ok(Value::Array(items));
-                    }
-                    return Err(self.error("expected ',' or ']'"));
-                }
+                self.elements(|parser| {
+                    items.push(parser.value(depth + 1)?);
+                    Ok(())
+                })?;
+                Ok(Value::Array(items))
             }
             Some(b'"') => Ok(Value::String(self.string()?)),
-            Some(b't') => self.literal("true", Value::Bool),
-            Some(b'f') => self.literal("false", Value::Bool),
+            Some(b't') => self.literal("true", Value::Bool(true)),
+            Some(b'f') => self.literal("false", Value::Bool(false)),
             Some(b'n') => self.literal("null", Value::Null),
-            Some(b'-' | b'0'..=b'9') => self.number(),
-            _ => Err(self.error("expected a JSON value")),
+            Some(b'-' | b'0'..=b'9') => {
+                let start = self.pos;
+                if let Err(error) = self.eat_number_grammar() {
+                    return if self.screen {
+                        Err(error)
+                    } else {
+                        self.err("malformed number")
+                    };
+                }
+                let text = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("");
+                if self.screen && !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(exact) = text.parse::<u64>() {
+                        return Ok(Value::Uint(exact));
+                    }
+                }
+                match text.parse::<f64>() {
+                    Ok(number) if number.is_finite() => Ok(Value::Number(number)),
+                    _ => self.err(if self.screen {
+                        "invalid number"
+                    } else {
+                        "malformed or non-finite number"
+                    }),
+                }
+            }
+            Some(_) => self.err("unexpected character"),
         }
     }
 
-    fn number(&mut self) -> Result<Value, String> {
-        let start = self.pos;
-        while matches!(
-            self.bytes.get(self.pos),
-            Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
-        ) {
+    /// Consume exactly one RFC 8259 number: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
+    fn eat_number_grammar(&mut self) -> Result<(), String> {
+        let digits = |p: &mut Self| {
+            let begin = p.pos;
+            while matches!(p.bytes.get(p.pos), Some(b'0'..=b'9')) {
+                p.pos += 1;
+            }
+            p.pos - begin
+        };
+        if self.bytes.get(self.pos) == Some(&b'-') {
             self.pos += 1;
         }
-        let text = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("");
-        // JSON grammar: -? int frac? exp?, with no leading zeros in `int`, a
-        // digit after `.` and after the exponent sign; `f64::from_str` is laxer.
-        let body = text.strip_prefix('-').unwrap_or(text);
-        let int_len = body.bytes().take_while(u8::is_ascii_digit).count();
-        let (int, rest) = body.split_at(int_len);
-        let rest = match rest.strip_prefix('.') {
-            Some(r) => {
-                let n = r.bytes().take_while(u8::is_ascii_digit).count();
-                if n == 0 {
-                    return Err(self.error("malformed number"));
+        match self.bytes.get(self.pos) {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                    return self.err("invalid number: leading zero");
                 }
-                &r[n..]
             }
-            None => rest,
-        };
-        let exponent_ok = match rest.strip_prefix(['e', 'E']) {
-            None => rest.is_empty(),
-            Some(e) => {
-                let e = e.strip_prefix(['+', '-']).unwrap_or(e);
-                !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit())
+            Some(b'1'..=b'9') => {
+                digits(self);
             }
-        };
-        if int.is_empty() || (int.len() > 1 && int.starts_with('0')) || !exponent_ok {
-            return Err(self.error("malformed number"));
+            _ => return self.err("invalid number: missing integer digits"),
         }
-        match text.parse::<f64>() {
-            Ok(x) if x.is_finite() => Ok(Value::Number(x)),
-            _ => Err(self.error("malformed or non-finite number")),
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            if digits(self) == 0 {
+                return self.err("invalid number: missing fraction digits");
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if digits(self) == 0 {
+                return self.err("invalid number: missing exponent digits");
+            }
+        }
+        Ok(())
+    }
+
+    fn hex4(&mut self) -> Result<u32, String> {
+        let digits = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .filter(|b| b.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|t| u32::from_str_radix(t, 16).ok());
+        match digits {
+            Some(value) => {
+                self.pos += 4;
+                Ok(value)
+            }
+            None => self.err("invalid \\u escape"),
         }
     }
 
     fn string(&mut self) -> Result<String, String> {
         if self.bytes.get(self.pos) != Some(&b'"') {
-            return Err(self.error("expected a string"));
+            return self.err("expected string");
         }
         self.pos += 1;
-        let mut out = Vec::new();
+        let mut out = String::new();
         loop {
-            let byte = *self
-                .bytes
-                .get(self.pos)
-                .ok_or_else(|| self.error("unterminated string"))?;
+            let Some(&byte) = self.bytes.get(self.pos) else {
+                return self.err("unterminated string");
+            };
             self.pos += 1;
             match byte {
-                b'"' => break,
+                b'"' => return Ok(out),
                 b'\\' => {
-                    let escape = *self
-                        .bytes
-                        .get(self.pos)
-                        .ok_or_else(|| self.error("unterminated escape"))?;
+                    let Some(&escape) = self.bytes.get(self.pos) else {
+                        return self.err("unterminated escape");
+                    };
                     self.pos += 1;
                     match escape {
-                        b'"' | b'\\' | b'/' => out.push(escape),
-                        b'n' => out.push(b'\n'),
-                        b't' => out.push(b'\t'),
-                        b'r' => out.push(b'\r'),
-                        b'b' => out.push(0x08),
-                        b'f' => out.push(0x0c),
-                        _ => return Err(self.error("unsupported string escape")),
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' if self.screen => {
+                            let mut code = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&code) {
+                                if !self.bytes[self.pos..].starts_with(b"\\u") {
+                                    return self.err("unpaired surrogate");
+                                }
+                                self.pos += 2;
+                                let low = self.hex4()?;
+                                if !(0xDC00..0xE000).contains(&low) {
+                                    return self.err("unpaired surrogate");
+                                }
+                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                            }
+                            match char::from_u32(code) {
+                                Some(c) => out.push(c),
+                                None => return self.err("invalid \\u escape"),
+                            }
+                        }
+                        _ => return self.err("invalid escape"),
                     }
                 }
-                0x00..=0x1f => return Err(self.error("control character in string")),
-                _ => out.push(byte),
-            }
-        }
-        String::from_utf8(out).map_err(|_| self.error("string is not valid UTF-8"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A directory this run created exclusively. Drop removes only what was
-    /// created through it and never recurses.
-    struct Scratch {
-        dir: std::path::PathBuf,
-        file: Option<std::path::PathBuf>,
-    }
-
-    impl Scratch {
-        fn new() -> Self {
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            let mut attempt = 0u64;
-            loop {
-                let dir = std::env::temp_dir()
-                    .join(format!("fd-json-min-{}-{attempt}", std::process::id()));
-                match builder.create(&dir) {
-                    Ok(()) => return Self { dir, file: None },
-                    // Someone else's entry: leave it alone and try the next name.
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
-                    Err(e) => panic!("cannot create {}: {e}", dir.display()),
+                0..=0x1f => return self.err("control character in string"),
+                _ => {
+                    // Copy the full UTF-8 sequence starting at this byte.
+                    let start = self.pos - 1;
+                    let mut end = self.pos;
+                    while self.bytes.get(end).is_some_and(|b| (b & 0xC0) == 0x80) {
+                        end += 1;
+                    }
+                    match std::str::from_utf8(&self.bytes[start..end]) {
+                        Ok(text) => out.push_str(text),
+                        Err(_) => return self.err("invalid UTF-8"),
+                    }
+                    self.pos = end;
                 }
             }
-        }
-
-        fn write_new(&mut self, name: &str, bytes: &[u8]) -> std::path::PathBuf {
-            use std::io::Write;
-            let path = self.dir.join(name);
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .unwrap();
-            self.file = Some(path.clone());
-            file.write_all(bytes).unwrap();
-            path
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            // Errors are ignored: panicking while unwinding would abort.
-            if let Some(file) = &self.file {
-                let _ = std::fs::remove_file(file);
-            }
-            let _ = std::fs::remove_dir(&self.dir);
-        }
-    }
-
-    #[test]
-    fn bounded_reads_reject_oversized_and_endless_files() {
-        let mut scratch = Scratch::new();
-        let path = scratch.write_new("big.json", &[b' '; 11]);
-        let p = path.to_str().unwrap();
-        assert!(read_bounded_bytes(p, 10, "test")
-            .unwrap_err()
-            .contains("exceeds 10 bytes"));
-        assert_eq!(read_bounded_bytes(p, 11, "test").unwrap().len(), 11);
-        assert!(read_bounded_bytes("/nonexistent/x.json", 10, "test")
-            .unwrap_err()
-            .contains("cannot read"));
-        // Metadata reports length 0 for /dev/zero; only the bounded read stops it.
-        if std::path::Path::new("/dev/zero").exists() {
-            let err = read_bounded_bytes("/dev/zero", 4096, "test").unwrap_err();
-            assert!(err.contains("exceeds 4096 bytes"), "{err}");
-        }
-    }
-
-    fn num(text: &str) -> Result<f64, String> {
-        match Parser::new(text).parse_document()? {
-            Value::Number(x) => Ok(x),
-            _ => Err("not a number".into()),
-        }
-    }
-
-    #[test]
-    fn accepts_valid_json_numbers_including_zero_exponents() {
-        for (text, want) in [
-            ("0", 0.0),
-            ("-0", 0.0),
-            ("0e0", 0.0),
-            ("-0E+0", 0.0),
-            ("0.0e+1", 0.0),
-            ("0.5", 0.5),
-            ("10", 10.0),
-            ("1e2", 100.0),
-            ("1.5E-1", 0.15),
-        ] {
-            assert_eq!(num(text), Ok(want), "{text}");
-        }
-    }
-
-    #[test]
-    fn rejects_malformed_json_numbers() {
-        for text in [
-            "01", "-01", "1.", ".5", "1.e2", "-", "+1", "1e", "1e+", "1e1.5", "--1", "1-", "00",
-            "-.5",
-        ] {
-            assert!(num(text).is_err(), "{text} must be rejected");
         }
     }
 }

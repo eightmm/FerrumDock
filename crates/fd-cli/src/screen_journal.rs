@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use fd_chem::molecule::{PinnedFile, PinnedPreparedFiles};
 use fd_optim::cache::{sha256, sha256_reader, CacheKeyBuilder, CacheLevel, Digest256};
 
 use super::*;
@@ -15,34 +16,87 @@ fn lock(shared: &Shared) -> Result<MutexGuard<'_, journal::Journal>, (u8, String
         .map_err(|_| exec_err("screen journal coordinator failed"))
 }
 
-fn optional_digest(path: &Path) -> Result<Option<Digest256>, String> {
+/// Digest and length from one read bounded by `cap`; `None` if absent.
+fn optional_identity(path: &Path, cap: u64) -> Result<Option<(Digest256, u64)>, String> {
     match fs::canonicalize(path) {
-        Ok(path) => journal::regular_digest(&path).map(Some),
+        Ok(path) => journal::regular_identity(&path, cap).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
-fn prepared_digest(path: &str) -> Result<Digest256, String> {
+/// Worker-local reuse of the parsed companion name, never file contents or
+/// their checksums. Resolve against the current manifest's parent each time.
+#[derive(Default)]
+pub(super) struct InputReuse {
+    pub(super) profile: super::RecoveryProfile,
+    pub(super) receptor: fd_chem::molecule::PreparedFileReuse,
+    companion: Option<(Digest256, String)>,
+}
+
+/// Where [`prepared_identity`] takes the companion name from.
+enum Companion<'a> {
+    /// Parsed from the manifest bytes, and reused while their digest holds.
+    Parsed(&'a mut Option<(Digest256, String)>),
+    /// Parsed by the planning pass from the bytes the pins name. The manifest
+    /// is hashed through a fixed buffer, never parsed or held whole.
+    Pinned(&'a str),
+}
+
+/// Identity digest of a `.fdmol` and its companion, plus the pins of exactly
+/// the bytes that digest covers (`None` unless both files were read). `bound`
+/// limits both reads to the previously pinned lengths.
+fn prepared_identity(
+    path: &str,
+    companion: Companion<'_>,
+    bound: Option<&PinnedPreparedFiles>,
+    companion_cap: u64,
+) -> Result<(Digest256, Option<PinnedPreparedFiles>), String> {
     let mut key = CacheKeyBuilder::new(CacheLevel::Input).str("fdmol_path", path);
     let name = Path::new(path);
     let resolved = match fs::canonicalize(name) {
         Ok(path) => path,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(key.str("fdmol", "missing").finish());
+            return Ok((key.str("fdmol", "missing").finish(), None));
         }
         Err(e) => return Err(format!("{path}: {e}")),
     };
-    let Some(bytes) = journal::read_input(&resolved, MAX_MANIFEST_BYTES)? else {
-        return Ok(key.str("fdmol", "missing").finish());
+    let cap = bound.map_or(MAX_MANIFEST_BYTES, |pins| pins.manifest.len);
+    let (read, bytes) = match &companion {
+        Companion::Parsed(_) => match journal::read_input(&resolved, cap)? {
+            Some(bytes) => (Some((sha256(&bytes), bytes.len() as u64)), bytes),
+            None => (None, Vec::new()),
+        },
+        Companion::Pinned(_) => (optional_identity(&resolved, cap)?, Vec::new()),
     };
-    key = key.parent(&sha256(&bytes));
-    if let Some(companion) = std::str::from_utf8(&bytes)
-        .ok()
-        .and_then(|text| fd_chem::parse_manifest(text).ok())
-        .and_then(|parsed| parsed.pdbqt_path)
+    let Some((hash, manifest_len)) = read else {
+        return Ok((key.str("fdmol", "missing").finish(), None));
+    };
+    if bound
+        .is_some_and(|p| p.manifest.len != manifest_len || p.manifest.sha256 != *hash.as_bytes())
     {
-        let relative = Path::new(&companion);
+        return Err(format!("{path}: pinned manifest changed before parsing"));
+    }
+    key = key.parent(&hash);
+    let companion = match companion {
+        Companion::Parsed(cached) => {
+            if cached
+                .as_ref()
+                .is_none_or(|(previous, _)| *previous != hash)
+            {
+                *cached = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| fd_chem::parse_manifest(text).ok())
+                    .and_then(|parsed| parsed.pdbqt_path)
+                    .map(|name| (hash, name));
+            }
+            cached.as_ref().map(|(_, name)| name.as_str())
+        }
+        Companion::Pinned(name) => Some(name),
+    };
+    let mut pins = None;
+    if let Some(companion) = companion {
+        let relative = Path::new(companion);
         if relative
             .components()
             .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
@@ -51,27 +105,53 @@ fn prepared_digest(path: &str) -> Result<Digest256, String> {
                 .parent()
                 .unwrap_or_else(|| Path::new(""))
                 .join(relative);
-            key = match optional_digest(&path)? {
-                Some(digest) => key.bytes("pdbqt_sha256", digest.as_bytes()),
+            let cap = bound.map_or(companion_cap, |pins| pins.pdbqt.len);
+            key = match optional_identity(&path, cap)? {
+                Some((digest, len)) => {
+                    pins = Some(PinnedPreparedFiles {
+                        manifest: PinnedFile {
+                            len: manifest_len,
+                            sha256: *hash.as_bytes(),
+                        },
+                        pdbqt: PinnedFile {
+                            len,
+                            sha256: *digest.as_bytes(),
+                        },
+                    });
+                    key.bytes("pdbqt_sha256", digest.as_bytes())
+                }
                 None => key.str("pdbqt", "missing"),
             };
         }
     }
-    Ok(key.finish())
+    Ok((key.finish(), pins))
 }
 
+/// The task's input identity and, for a readable box file, its pin.
 fn inputs(
-    dock: &DockArgs,
+    task: &TaskDef,
+    box_cap: u64,
     mut prepared: impl FnMut(&str) -> Result<Digest256, String>,
-) -> Result<Digest256, String> {
+) -> Result<(Digest256, Option<PinnedFile>), String> {
+    let dock = &task.dock;
     let mut key = CacheKeyBuilder::new(CacheLevel::Input)
-        .bytes("receptor", prepared(&dock.receptor_path)?.as_bytes())
-        .bytes("ligand", prepared(&dock.ligand_path)?.as_bytes());
+        .bytes("receptor", prepared(&dock.receptor_path)?.as_bytes());
+    key = match &task.packed {
+        Some(row) => key.str("packed_ligand_v2", &row.verified_identity()?),
+        None => key.bytes("ligand", prepared(&dock.ligand_path)?.as_bytes()),
+    };
+    let mut box_file = None;
     key = match &dock.box_spec {
         BoxSpec::JsonFile(path) => {
             let key = key.str("box_file", path);
-            match optional_digest(Path::new(path))? {
-                Some(digest) => key.bytes("box_sha256", digest.as_bytes()),
+            match optional_identity(Path::new(path), box_cap)? {
+                Some((digest, len)) => {
+                    box_file = Some(PinnedFile {
+                        len,
+                        sha256: *digest.as_bytes(),
+                    });
+                    key.bytes("box_sha256", digest.as_bytes())
+                }
                 None => key.str("box", "missing"),
             }
         }
@@ -83,29 +163,102 @@ fn inputs(
             key
         }
     };
-    Ok(key.finish())
+    Ok((key.finish(), box_file))
+}
+
+/// Per-path identity of the planning pass. Pins and the companion name stay
+/// with the digest of the read that produced them; a cache hit never captures
+/// them again.
+type PreparedCache = BTreeMap<String, PlannedInput>;
+
+#[derive(Clone)]
+struct PlannedInput {
+    digest: Digest256,
+    pins: Option<PinnedPreparedFiles>,
+    companion: Option<Arc<str>>,
 }
 
 fn cached_prepared(
-    cache: &mut BTreeMap<String, Digest256>,
+    cache: &mut PreparedCache,
     path: &str,
-) -> Result<Digest256, String> {
-    if let Some(digest) = cache.get(path) {
-        return Ok(*digest);
+    cap: u64,
+) -> Result<PlannedInput, String> {
+    if let Some(input) = cache.get(path) {
+        return Ok(input.clone());
     }
-    let digest = prepared_digest(path)?;
-    cache.insert(path.to_owned(), digest);
-    Ok(digest)
+    let mut parsed = None;
+    let (digest, pins) = prepared_identity(path, Companion::Parsed(&mut parsed), None, cap)?;
+    let input = PlannedInput {
+        digest,
+        pins,
+        companion: parsed.map(|(_, name)| name.into()),
+    };
+    cache.insert(path.to_owned(), input.clone());
+    Ok(input)
 }
 
-pub(super) fn verify_inputs(task: &TaskDef) -> Result<(), (u8, String)> {
-    if let Some(expected) = task.input_identity {
-        if inputs(&task.dock, prepared_digest).map_err(exec_err)? != expected {
-            return Err(exec_err(format!(
-                "task {} input changed after journal request verification",
-                task.id
-            )));
-        }
+pub(super) fn verify_inputs(task: &TaskDef, reuse: &mut InputReuse) -> Result<(), (u8, String)> {
+    if task.input_identity.is_some() {
+        let bound = task.pins.as_ref().map(|pins| &pins.receptor);
+        check_identity(task, &reuse.profile, |path| {
+            let identity = if path == task.dock.receptor_path {
+                let companion = Companion::Parsed(&mut reuse.companion);
+                prepared_identity(path, companion, bound, u64::MAX)
+            } else {
+                prepared_identity(path, Companion::Parsed(&mut None), None, u64::MAX)
+            };
+            identity.map(|(digest, _)| digest)
+        })?;
+    }
+    Ok(())
+}
+
+/// [`verify_inputs`] for the overlap worker. Every byte is read and hashed
+/// again, but nothing is parsed and only the packed row is held whole. Fails
+/// closed unless the planning pass pinned the receptor and its companion name.
+pub(super) fn verify_pinned_inputs(
+    task: &TaskDef,
+    profile: &super::RecoveryProfile,
+) -> Result<(), (u8, String)> {
+    let (Some(_), Some(pins), Some(companion), Some(_)) = (
+        task.input_identity,
+        task.pins.as_ref(),
+        task.receptor_companion.as_deref(),
+        task.packed.as_ref(),
+    ) else {
+        return Err(exec_err(format!(
+            "task {} has no pinned inputs to verify",
+            task.id
+        )));
+    };
+    // A packed task asks for one prepared identity: its receptor's.
+    check_identity(task, profile, |path| {
+        let companion = Companion::Pinned(companion);
+        prepared_identity(path, companion, Some(&pins.receptor), u64::MAX).map(|(digest, _)| digest)
+    })
+}
+
+/// Recompute the task's input identity and require the planned one.
+fn check_identity(
+    task: &TaskDef,
+    profile: &super::RecoveryProfile,
+    prepared: impl FnMut(&str) -> Result<Digest256, String>,
+) -> Result<(), (u8, String)> {
+    let pins = task.pins.as_ref();
+    let box_cap = pins
+        .and_then(|pins| pins.box_file)
+        .map_or(u64::MAX, |pin| pin.len);
+    let (actual, _) = profile
+        .measure("verify_inputs", || inputs(task, box_cap, prepared))
+        .map_err(|e| match pins {
+            Some(_) => exec_err(format!("task {} pinned input verification: {e}", task.id)),
+            None => exec_err(e),
+        })?;
+    if Some(actual) != task.input_identity {
+        return Err(exec_err(format!(
+            "task {} input changed after journal request verification",
+            task.id
+        )));
     }
     Ok(())
 }
@@ -154,6 +307,36 @@ fn request_header(
         .u64("output_worker", cfg.output_worker.into())
         .u64("pipeline_seed", cfg.seed)
         .u64("task_count", total as u64);
+    // New scheduling controls must not silently join an older FIFO run.
+    // Keep the original key layout when neither option was requested.
+    match cfg.trial {
+        crate::dock::ResidentTrial::Standard => (),
+        crate::dock::ResidentTrial::Ordered => {
+            key = key.str("pair_gradient_policy", &cfg.trial.mapping())
+        }
+        crate::dock::ResidentTrial::Opt01 { .. } => {
+            key = key.str("opt01_trial", &cfg.trial.mapping())
+        }
+    }
+    if let Some(limit) = cfg.resident_streams {
+        key = key.u64("resident_streams", limit as u64);
+    }
+    if let Some(limit) = cfg.verify_overlap {
+        key = key.u64("verify_overlap", limit as u64);
+    }
+    if cfg.dynamic_slots || cfg.reuse_workspaces {
+        key = key
+            .u64("dynamic_slots", cfg.dynamic_slots.into())
+            .u64("reuse_workspaces", cfg.reuse_workspaces.into());
+    }
+    if cfg.db_requested {
+        key = key
+            .str("result_schema", "screen-db-v1")
+            .u64("store_modes", cfg.store_modes.unwrap_or(0) as u64);
+        if let Some(window) = cfg.store_energy_window {
+            key = key.u64("store_energy_window", window.to_bits());
+        }
+    }
     if cfg.canonical_results {
         key = key.str("result_schema", journal::CANONICAL_SCHEMA);
     }
@@ -162,6 +345,32 @@ fn request_header(
             "refine_rmsd_cutoff",
             selection.rmsd_cutoff_angstrom.to_bits(),
         );
+    }
+    if cfg.init_sampler != crate::dock::InitSamplerKind::Random {
+        key = key.str("init_sampler", cfg.init_sampler.as_str());
+    }
+    if cfg.pose_ranking.is_empirical() {
+        key = key
+            .str("pose_ranking", cfg.pose_ranking.as_str())
+            .str("empirical_reporting", crate::dock::EMPIRICAL_REPORT_POLICY);
+        if let Some(pool) = cfg.pose_ranking_pool {
+            key = key.u64("pose_ranking_pool", pool as u64);
+        }
+        if let Some(pre_rmsd) = cfg.pose_ranking_pre_rmsd {
+            key = key.u64("pose_ranking_pre_rmsd", pre_rmsd.to_bits());
+        }
+        if cfg.pb_clash_polish {
+            key = key.u64("pb_clash_polish", 1);
+        }
+        if cfg.dump_empirical_pool {
+            key = key.u64("dump_empirical_pool", 1);
+        }
+        if let Some(top_k) = cfg.empirical_refine_top_k {
+            key = key.u64("empirical_refine_top_k", top_k as u64);
+        }
+        if let Some(evals) = cfg.empirical_refine_evals {
+            key = key.u64("empirical_refine_evals", evals as u64);
+        }
     }
     let kernel = if cfg.backend == BackendKind::Cuda {
         let digest = Digest256::from_hex(&fd_cuda::grid_ptx_sha256())
@@ -181,13 +390,41 @@ fn request_header(
 }
 
 /// Resolves the task's input identity and folds the row into the request key.
+/// With `pin`, a packed task also keeps the identities of the receptor and box
+/// bytes read here. Pins never enter the key.
 fn fold_task(
     mut key: CacheKeyBuilder,
-    cache: &mut BTreeMap<String, Digest256>,
+    cache: &mut PreparedCache,
     task: &mut TaskDef,
+    pin: bool,
 ) -> Result<CacheKeyBuilder, (u8, String)> {
-    let identity = inputs(&task.dock, |path| cached_prepared(cache, path)).map_err(exec_err)?;
+    let mut receptor = None;
+    let cap = if pin { MAX_MANIFEST_BYTES } else { u64::MAX };
+    let mut companion = None;
+    let (identity, box_file) = inputs(task, cap, |path| {
+        let input = cached_prepared(cache, path, cap)?;
+        if path == task.dock.receptor_path {
+            receptor = input.pins;
+            companion = input.companion;
+        }
+        Ok(input.digest)
+    })
+    .map_err(exec_err)?;
     task.input_identity = Some(identity);
+    // A file that could not be read leaves the whole task unpinned.
+    task.pins = receptor
+        .filter(|_| pin && task.packed.is_some())
+        .and_then(|receptor| match task.dock.box_spec {
+            BoxSpec::JsonFile(_) => box_file.map(|pin| InputPins {
+                receptor,
+                box_file: Some(pin),
+            }),
+            BoxSpec::Explicit { .. } => Some(InputPins {
+                receptor,
+                box_file: None,
+            }),
+        });
+    task.receptor_companion = companion.filter(|_| task.pins.is_some());
     key = key
         .u64("ordinal", task.ordinal as u64)
         .str("task_id", &task.id)
@@ -197,6 +434,9 @@ fn fold_task(
         .u64("task_modes", task.dock.num_modes as u64);
     // Auto and explicit chain counts resolve to different budget policies.
     if let crate::dock::AutoBudgetPolicy::CudaResidentWideV1 {
+        auto_exhaustiveness,
+    }
+    | crate::dock::AutoBudgetPolicy::CudaResidentDofV2 {
         auto_exhaustiveness,
     } = task.dock.opt_ins.auto_budget
     {
@@ -226,15 +466,37 @@ fn finish_plan(
         index: cfg.shard_index,
         count: cfg.shard_count,
         canonical: cfg.canonical_results,
+        database: cfg.db_requested,
+    }
+}
+
+/// Pinning covers only the single-receptor packed library: every task packed,
+/// so the one prepared path in the manifest-wide cache is the receptor.
+fn restrict_pins(tasks: &mut [TaskDef], all_packed: bool, cache: &PreparedCache) {
+    if !all_packed || cache.len() != 1 {
+        for task in tasks {
+            task.pins = None;
+            task.receptor_companion = None;
+        }
     }
 }
 
 pub(super) fn plan(cfg: &ScreenArgs, tasks: &mut [TaskDef]) -> Result<journal::Plan, (u8, String)> {
+    plan_with(cfg, tasks, cfg.use_pinned_inputs())
+}
+
+pub(super) fn plan_with(
+    cfg: &ScreenArgs,
+    tasks: &mut [TaskDef],
+    pin: bool,
+) -> Result<journal::Plan, (u8, String)> {
     let (mut key, build, kernel) = request_header(cfg, tasks.len())?;
     let mut cache = BTreeMap::new();
     for task in tasks.iter_mut() {
-        key = fold_task(key, &mut cache, task)?;
+        key = fold_task(key, &mut cache, task, pin)?;
     }
+    let all_packed = tasks.iter().all(|task| task.packed.is_some());
+    restrict_pins(tasks, all_packed, &cache);
     Ok(finish_plan(cfg, key, build, kernel, tasks.len()))
 }
 
@@ -246,15 +508,27 @@ pub(super) fn plan_shard(
     base: &Path,
     total: usize,
 ) -> Result<(journal::Plan, Vec<TaskDef>), (u8, String)> {
+    plan_shard_with(cfg, text, base, total, cfg.use_pinned_inputs())
+}
+
+pub(super) fn plan_shard_with(
+    cfg: &ScreenArgs,
+    text: &str,
+    base: &Path,
+    total: usize,
+    pin: bool,
+) -> Result<(journal::Plan, Vec<TaskDef>), (u8, String)> {
     let (key, build, kernel) = request_header(cfg, total)?;
     let mut owned = fd_optim::slurm_shard::shard_indices(total, cfg.shard_count, cfg.shard_index)
         .map_err(|e| usage_err(e.to_string()))?
         .peekable();
     let (mut key, mut cache, mut kept) = (Some(key), BTreeMap::new(), Vec::new());
     let mut parse = task_parser(base, cfg);
+    let mut all_packed = true;
     stream_tasks(text, &cfg.manifest, |index, entry| {
         let mut task = parse(index, entry)?;
-        let folded = fold_task(key.take().expect("key"), &mut cache, &mut task)?;
+        let folded = fold_task(key.take().expect("key"), &mut cache, &mut task, pin)?;
+        all_packed &= task.packed.is_some();
         key = Some(folded);
         if owned.peek() == Some(&task.ordinal) {
             owned.next();
@@ -262,6 +536,7 @@ pub(super) fn plan_shard(
         }
         Ok(())
     })?;
+    restrict_pins(&mut kept, all_packed, &cache);
     kept.shrink_to_fit();
     let key = key.expect("key");
     Ok((finish_plan(cfg, key, build, kernel, total), kept))
@@ -303,21 +578,122 @@ fn prior_of(journal: &journal::Journal, def: &TaskDef) -> Result<Vec<Option<u64>
         .collect())
 }
 
-pub(super) fn observe(
+pub(super) fn observe<'a>(
     cfg: &ScreenArgs,
-    def: &TaskDef,
-    evaluations: usize,
+    rows: impl Iterator<Item = (&'a TaskDef, usize)>,
 ) -> Result<(), (u8, String)> {
-    if let Some(shared) = &cfg.journal {
-        let work = journal::Work {
-            search_evaluations: evaluations,
-            search_complete: true,
-            refinement_evaluations: 0,
-            refinement_complete: false,
-        };
-        lock(shared)?
-            .observe(def.ordinal, &def.id, def.journal_attempt, work)
+    let Some(shared) = &cfg.journal else {
+        return Ok(());
+    };
+    let mut journal = lock(shared)?;
+    let rows = rows.map(|(def, evaluations)| {
+        (
+            def.ordinal,
+            def.id.as_str(),
+            def.journal_attempt,
+            journal::Work {
+                search_evaluations: evaluations,
+                search_complete: true,
+                refinement_evaluations: 0,
+                refinement_complete: false,
+            },
+        )
+    });
+    if cfg.db_requested {
+        return cfg
+            .recovery_profile
+            .measure("db_observe_group", || journal.observe_group(rows))
+            .map_err(exec_err);
+    }
+    for (ordinal, id, attempt, work) in rows {
+        journal
+            .observe(ordinal, id, attempt, work)
             .map_err(exec_err)?;
+    }
+    Ok(())
+}
+
+fn terminal_record(
+    cfg: &ScreenArgs,
+    journal: &journal::Journal,
+    def: &TaskDef,
+    row: &mut TaskRecord,
+    device: Option<i32>,
+) -> Result<(String, journal::Work), (u8, String)> {
+    row.attempts = def.journal_attempt;
+    let work = journal::Work {
+        search_evaluations: row.total_evaluations,
+        search_complete: row.evaluations_complete,
+        refinement_evaluations: row.direct_refine_evaluations,
+        refinement_complete: true,
+    };
+    let sizes = if journal.is_canonical() {
+        seal_canonical(cfg, journal, def, row, work)?
+    } else {
+        None
+    };
+    Ok((encode(row, device, sizes.as_ref()), work))
+}
+
+fn seal_db<'a>(
+    cfg: &ScreenArgs,
+    rows: impl Iterator<Item = (&'a str, &'a mut String)>,
+) -> Result<(), (u8, String)> {
+    result_db::seal_group(
+        cfg.result_db
+            .as_ref()
+            .ok_or_else(|| exec_err("missing result database"))?,
+        rows,
+        &cfg.recovery_profile,
+    )
+    .map_err(exec_err)
+}
+
+pub(super) fn commit_ready_db(
+    cfg: &ScreenArgs,
+    tasks: TaskView<'_>,
+    ready: &mut [WriteAck],
+) -> Result<(), (u8, String)> {
+    let mut journal = lock(
+        cfg.journal
+            .as_ref()
+            .ok_or_else(|| exec_err("missing database journal"))?,
+    )?;
+    let mut frames = Vec::with_capacity(ready.len());
+    for ack in ready.iter_mut() {
+        let def = &tasks[ack.attempt.id.0 as usize];
+        if journal.terminal(def.ordinal).is_some() || ack.record.id != def.id {
+            return Err(exec_err("unexpected database output acknowledgement"));
+        }
+        let (record, work) =
+            terminal_record(cfg, &journal, def, &mut ack.record, journal_device(cfg))?;
+        frames.push((def, record, work));
+    }
+    seal_db(
+        cfg,
+        frames
+            .iter_mut()
+            .zip(ready.iter())
+            .filter_map(|((def, record, _), ack)| {
+                ack.record
+                    .has_artifacts()
+                    .then_some((def.id.as_str(), record))
+            }),
+    )?;
+    journal
+        .commit_db_group(frames.iter().map(|(def, record, work)| {
+            (
+                def.ordinal,
+                def.id.as_str(),
+                def.journal_attempt,
+                record.as_str(),
+                *work,
+            )
+        }))
+        .map_err(exec_err)?;
+    drop(journal);
+    for ack in ready {
+        record_progress(cfg, &ack.record);
     }
     Ok(())
 }
@@ -334,32 +710,25 @@ pub(super) fn commit(
             journal
                 .intent(def.ordinal, &def.id, def.journal_attempt)
                 .map_err(exec_err)?;
-            row.attempts = def.journal_attempt;
-            let work = journal::Work {
-                search_evaluations: row.total_evaluations,
-                search_complete: row.evaluations_complete,
-                refinement_evaluations: row.direct_refine_evaluations,
-                refinement_complete: true,
-            };
-            // The single-task dataset is complete and valid on disk before the
-            // journal seals it, so a terminal never commits without its rows.
-            let sizes = if journal.is_canonical() {
-                seal_canonical(cfg, &journal, def, &row, work)?
-            } else {
-                None
-            };
+            let (mut record, work) = terminal_record(cfg, &journal, def, &mut row, device)?;
+            if cfg.db_requested && row.has_artifacts() {
+                seal_db(cfg, std::iter::once((row.id.as_str(), &mut record)))?;
+            }
             journal
-                .commit(
-                    def.ordinal,
-                    &def.id,
-                    def.journal_attempt,
-                    &encode(&row, device, sizes.as_ref()),
-                    work,
-                )
+                .commit(def.ordinal, &def.id, def.journal_attempt, &record, work)
                 .map_err(exec_err)?;
         }
     }
+    record_progress(cfg, &row);
     Ok(row)
+}
+
+fn record_progress(cfg: &ScreenArgs, row: &TaskRecord) {
+    if let Some(progress) = &cfg.progress {
+        if let Ok(mut p) = progress.lock() {
+            p.record(row);
+        }
+    }
 }
 
 type Sizes = (parquet::InputSize, parquet::InputSize);
@@ -456,7 +825,7 @@ fn decode_sizes(record: &journal::Object) -> Result<Option<Sizes>, String> {
     let Some(value) = record.optional("canonical_inputs") else {
         return Ok(None);
     };
-    let Json::Arr(items) = value else {
+    let Json::Array(items) = value else {
         return Err("invalid canonical input evidence in journal".into());
     };
     let one = |item: &Json| {
@@ -566,6 +935,13 @@ pub(super) fn recover(
     journal: &journal::Journal,
     tasks: &[TaskDef],
 ) -> Result<Option<usize>, String> {
+    if cfg.db_requested {
+        let result = journal.recover_with(journal.db_publisher())?;
+        if result.is_some() {
+            journal.db_cleanup()?;
+        }
+        return Ok(result);
+    }
     if !journal.is_canonical() {
         return journal.recover_batch();
     }
@@ -624,6 +1000,15 @@ fn encode(row: &TaskRecord, device: Option<i32>, sizes: Option<&Sizes>) -> Strin
         finite(cuda.kernel_ms), finite(cuda.htod_ms), finite(cuda.dtoh_ms), finite(cuda.grid_kernel_ms),
         finite(row.total_ms), row.attempts, device.map_or_else(|| "null".to_owned(), |n| n.to_string())
     );
+    // Additive: written only when the empirical stage ran.
+    if row.empirical_evaluations > 0 || row.empirical_ms > 0.0 {
+        record.pop();
+        record.push_str(&format!(
+            ",\"empirical_evaluations\":{},\"empirical_ms\":{}}}",
+            row.empirical_evaluations,
+            finite(row.empirical_ms)
+        ));
+    }
     if let Some(sizes) = sizes {
         record.pop();
         record.push_str(&format!(",\"canonical_inputs\":{}}}", encode_sizes(sizes)));
@@ -694,6 +1079,10 @@ pub(super) fn decode(terminal: &journal::Terminal) -> Result<(TaskRecord, Option
             total_evaluations: obj.usize("total_evaluations")?,
             evaluations_complete: obj.boolean("evaluations_complete")?,
             direct_refine_evaluations: obj.usize("direct_refine_evaluations")?,
+            empirical_evaluations: match obj.get("empirical_evaluations") {
+                Ok(_) => obj.usize("empirical_evaluations")?,
+                Err(_) => 0,
+            },
             cache,
             ligand_atoms: opt_usize("ligand_atoms")?,
             torsions: opt_usize("torsions")?,
@@ -703,6 +1092,10 @@ pub(super) fn decode(terminal: &journal::Terminal) -> Result<(TaskRecord, Option
             search_ms: float("search_ms")?,
             write_ms: float("write_ms")?,
             refine_direct_ms: float("refine_direct_ms")?,
+            empirical_ms: match obj.get("empirical_ms") {
+                Ok(_) => float("empirical_ms")?,
+                Err(_) => 0.0,
+            },
             cuda_timings,
             total_ms: float("total_ms")?,
             attempts: terminal.attempt,
@@ -749,6 +1142,14 @@ pub(super) fn merge_args(args: &[String]) -> Result<(), (u8, String)> {
 mod tests {
     use super::*;
 
+    fn prepared_digest(
+        path: &str,
+        cached: &mut Option<(Digest256, String)>,
+    ) -> Result<Digest256, String> {
+        let companion = Companion::Parsed(cached);
+        prepared_identity(path, companion, None, u64::MAX).map(|(digest, _)| digest)
+    }
+
     #[test]
     fn prepared_identity_covers_companion_bytes_even_with_unchanged_fdmol() {
         let root =
@@ -761,13 +1162,29 @@ mod tests {
         fs::copy(fixture.join("ligand.fdmol"), &manifest).unwrap();
         fs::copy(fixture.join("ligand.pdbqt"), &companion).unwrap();
         let path = manifest.to_str().unwrap();
-        let original = prepared_digest(path).unwrap();
+        let mut cached = None;
+        let original = prepared_digest(path, &mut cached).unwrap();
+        assert!(cached.is_some());
+        assert_eq!(original, prepared_digest(path, &mut cached).unwrap());
         let mut changed = fs::read(&companion).unwrap();
         changed.extend_from_slice(b"REMARK changed input bytes\n");
         fs::write(&companion, changed).unwrap();
-        assert_ne!(original, prepared_digest(path).unwrap());
+        assert_ne!(original, prepared_digest(path, &mut cached).unwrap());
+        // Same manifest bytes, different parent: a cached relative companion
+        // name must still resolve against the current manifest's directory.
+        let other = fixture.join("ligand.fdmol");
+        let other = other.to_str().unwrap();
+        let uncached = prepared_digest(other, &mut None).unwrap();
+        assert_ne!(original, uncached);
+        assert_eq!(uncached, prepared_digest(other, &mut cached).unwrap());
         fs::remove_file(companion).unwrap();
-        assert_ne!(original, prepared_digest(path).unwrap());
+        assert_ne!(original, prepared_digest(path, &mut cached).unwrap());
+        fs::write(&manifest, "invalid").unwrap();
+        assert_eq!(
+            prepared_digest(path, &mut cached).unwrap(),
+            prepared_digest(path, &mut None).unwrap()
+        );
+        assert!(cached.is_none());
         fs::remove_dir_all(root).unwrap();
     }
 }

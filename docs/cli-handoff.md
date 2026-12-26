@@ -17,7 +17,7 @@ cargo test --workspace --locked --offline
 cargo test -p fd-cuda --example fd009_optimizer_bench --locked --offline
 cargo run -p fd-cli --locked --offline -- status
 cargo run -p fd-cli --locked --offline -- --help
-cargo run -p fd-cli --locked --offline -- inspect-input fixtures/pdb_complexes/3ptb/receptor.pdbqt --format pdbqt
+cargo run -p fd-cli --locked --offline -- inspect-prepared fixtures/pdb_complexes/3ptb/receptor.fdmol
 cargo run --release -p fd-cli --locked --offline -- dock \
   --receptor fixtures/pdb_complexes/3ptb/receptor.fdmol \
   --ligand fixtures/pdb_complexes/3ptb/ligand.fdmol \
@@ -36,11 +36,10 @@ toolchain을 설치한 뒤 `cargo fetch --locked`를
 
 ## 현재 CLI와 산출물
 
-`status`, `--help`로 12개 명령을 확인한다. 입력/타입 조회는 `atom-types`,
-`inspect-pdbqt`, `inspect-prepared`, `inspect-input`을 사용한다. `score-complex`와
+`status`, `--help`로 명령을 확인한다. 입력/타입 조회는 `atom-types`,
+`inspect-pdbqt`, `inspect-prepared`를 사용한다. `score-complex`와
 `score-pair`는 점수 레퍼런스, `plan`과 `demo`는 설정 검증과 수치 예제다.
-`dock`, `screen`은 도킹을 실행하고 `prepare-input`은 외부 준비
-어댑터를 호출한다.
+`dock`, `screen`은 외부에서 준비한 입력을 사용한다. 원시 분자 파일은 직접 받지 않는다.
 [명령과 산출물](cli-and-artifacts.md#1-current-command-surface)
 [릴리스 검증 기록](release-checklist.md#3-recorded-verification-2026-12-02)
 
@@ -61,8 +60,7 @@ CPU의 MC·LGA·CSA, CUDA의 MC에서 사용할 수 있다. CUDA에서는
 | --- | --- |
 | `dock`, Q-007 | 준비된 수용체와 리간드, 탐색 상자, 출력 경로를 지정한다. 기본 MC 단계 수와 국소 최적화 평가 횟수는 리간드 크기와 활성 비틀림 수에서 결정된다. 일반 도킹은 총 자유도 256까지 BFGS를 사용하고, 이를 넘으면 L-BFGS를 선택한다. CPU 병렬도와 CUDA 커널 배치도 자동으로 결정한다. `--seeds S1,S2,...` 또는 `--num-seeds N`으로 여러 seed가 그리드를 공유하며, seed별 출력과 `multi_seed_summary.tsv` 및 `multi_seed_manifest.json`을 남긴다. `--refine-direct rescore` 또는 `minimize`는 최종 후보에 직접 점수 계산을 적용한다. [도킹 및 산출물](cli-and-artifacts.md), [Q-007](open-decisions.md#q-007-resolution) |
 | `screen`, FD-010/011 | `screen --manifest PATH --out-dir DIR`에 작업 목록과 출력 경로를 지정한다. 단일 GPU에서는 `--backend cuda`를 추가한다. 그리드·최적화 설정·메모리 예산이 호환되는 작업을 묶으며, 개별 실행에서 같은 thread-per-pose 커널을 쓰는 서로 다른 리간드도 함께 처리할 수 있다. CPU와 진행 중인 작업 수에 여유가 있으면 완료된 작업의 파일 출력을 다음 GPU 탐색과 겹친다. `batch_manifest.json`에는 배치 실행 횟수와 자원 사용 통계가, 작업별 `manifest.json`에는 실제 실행 방식이 기록된다. 물리 GPU 여러 장의 성능 검증은 남아 있다. [다중 장치](multi-device-runtime.md), [출력 병렬 처리](output-worker.md) |
-| `inspect-input` | `--format`은 `pdb`, `pdbqt`, `sdf`(V2000/V3000), `mmcif`(`_atom_site`), `xyz`(단일 프레임)를 받는다. XYZ에는 chain, bond, model 정보가 없으므로 준비 정책을 적용하지 않고 `inspected-only`로 보고한다. [Gateway](../crates/fd-chem/src/gateway.rs) |
-| `prepare-input` | `fd_chem::prep_adapter`로 외부 프로그램을 실행하고 요청한 역할의 `fdmol-v1`과 PDBQT를 검증한다. protonation, 수소, bond order, charge 결정은 외부 도구의 책임이다. [준비 어댑터](../crates/fd-chem/src/prep_adapter.rs) |
+| `prepared-library` | `build --fdmol-list paths.txt --out library`로 준비된 리간드를 저장한다. `inspect`, `verify`로 확인한다. |
 | `rescore` (retired), FD-012.01/.02 | Historical external-rescoring command retired in PR `#45` (classical empirical docking/minimization only); `--refine-direct rescore|minimize` remains supported for native empirical final refinement. |
 | `score-pair --ad4`, FD-014.03/.04 | `--ad4-a TYPE --ad4-b TYPE --distance ANGSTROM`으로 `fd_scoring::ad4`의 AD4.2 CPU pair energy와 gradient를 계산한다. 라이브러리는 조합 가능한 CPU term 7개도 제공한다. AD4 GPU grid와 docking은 구현되어 있지 않다. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
 
@@ -99,11 +97,7 @@ Wave G3–G5에서는 Linux에서 `O_NOFOLLOW | O_NONBLOCK`과
 - PR #13의 `fd-core::geometry_metric`은 CPU fixed-chart scaling
   레퍼런스다. FD-009는 더 넓은 quality/time 비교와 별도 scaling 실험이
   남아 있다. [기하 실험](geometry-aware-optimizer.md)
-- PR #8의 `tools/prepare_input.py`는 선택한 PDB, SDF, SMILES를 처리하는
-  별도 도구다. Rust `prepare-input`의 subprocess 인터페이스와 호출
-  형식이 다르다. PR #10의 `benchmarks/compare_engines.py`는 준비 입력의
-  단일 복합체 latency 비교를 실행한다. pinned chemistry 및 GNINA/Uni-Dock
-  실행 검증은 남아 있다. [준비 브리지](raw-preparation-bridge.md),
+- PR #10의 `benchmarks/compare_engines.py`는 준비 입력의 단일 복합체 latency 비교를 실행한다.
   [외부 비교 도구](external-benchmark-runner.md)
 - FerrumDock 자체 코드는 2026-12-07에 Apache-2.0을 채택했다.
   FD-013 배포 요건은 아직 충족되지 않았다. [D-015](open-decisions.md#d-015--q-019-resolution)

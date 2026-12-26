@@ -1,11 +1,13 @@
 # WS29-A [P0] — Native ligand chemistry and in-memory preparation
 
+> Historical only (2026-12-18): raw preparation has moved outside FerrumDock. The current CLI consumes `fdmol-v1` and PDBQT pairs.
+
 The explicit-state scoring prototype and the in-memory ligand library share
 the WS29-A source validator. The prototype uses conservative explicit-state
 admission. The ligand library also supports bounded 3D perception and optional
 hydrogen completion for Vina, Vinardo and AD4.
-[Source admission](../../crates/fd-chem/src/gateway/native_ligand.rs) ·
-[In-memory preparation](../../crates/fd-chem/src/native_ligand/mod.rs)
+Source admission (historical `crates/fd-chem/src/gateway/native_ligand.rs`) ·
+In-memory preparation (historical `crates/fd-chem/src/native_ligand/mod.rs`)
 
 Parent [#60 / WS29](https://github.com/eightmm/FerrumDock/pull/60).
 Baseline 1b5f07a9; coordinate #30 L03–L07/L09/L11, #26/#47 AD/XS/AD4
@@ -78,7 +80,7 @@ reject compounds whose equivalent substituents require broader graph
 analysis. The in-memory preparation policy below validates a bounded subset of absolute
 configurations.
 
-The [synthetic admission tests](../../crates/fd-chem/tests/native_ligand.rs)
+The synthetic admission tests (historical `crates/fd-chem/tests/native_ligand.rs`)
 check bitwise V2000/V3000 geometry preservation, record and atom identity,
 charge and isotopes, and named rejection cases. The output is an in-memory
 source state ahead of scorer parameterization and torsion generation.
@@ -122,7 +124,7 @@ IDs, bond orders, formal charges, isotope encodings and heavy coordinates
 are preserved. Generated H have a parent and ordinal. The artifact records
 the local geometry and torsion policy versions, merged-H charge transfers
 and the model, iteration count and full explicit-atom partial charges in e.
-[Preparation tests](../../crates/fd-chem/tests/ws29a_native_ligand_prep.rs)
+Preparation tests (historical `crates/fd-chem/tests/ws29a_native_ligand_prep.rs`)
 
 For supported tetrahedral C and N⁺ centers, absolute atom parity and the
 3D conformer must agree. The parity frame uses atom-block order for every
@@ -182,7 +184,7 @@ cyclic groups, and 2D/SMILES embedding ring-symmetry perception; empirical
 corpus admission uplift and AD4 non-aromatic ring charge parity remain separate
 unmeasured gates.
 [RDKit 2026.09.3 atom parity](https://github.com/rdkit/rdkit/blob/Release_2026_09_3/Code/GraphMol/Chirality.cpp#L3351-L3409) ·
-[Native stereo checks](../../crates/fd-chem/src/native_ligand/stereochemistry.rs)
+Native stereo checks (historical `crates/fd-chem/src/native_ligand/stereochemistry.rs`)
 
 For a neutral unconjugated aliphatic amine, native AD typing uses `NA`,
 consistent with the nitrogen default and its overrides in Meeko 0.8.0.
@@ -234,7 +236,7 @@ aromatic fixtures `n1cnccc1`, `n1cncnc1`, `c12c(ncnc1)[nH]cn2` and
 `n1c(cccc1)N` exercise charge transfer and retention. The tests compare
 stored FP64 references rounded to 15 decimal places at absolute tolerance
 1e-12 e. Broader charge, typing and docking parity remains an A05 gate.
-[Preparation tests](../../crates/fd-chem/tests/ws29a_native_ligand_prep.rs)
+Preparation tests (historical `crates/fd-chem/tests/ws29a_native_ligand_prep.rs`)
 
 ## A04: Torsion tree
 Choose chemically allowed acyclic rotatable bonds with versioned policy;
@@ -277,7 +279,7 @@ and moving-set nesting.
 
 The artifact reports active geometric joints. PDBQT `TORSDOF` and
 scorer-effective torsions are unavailable. The
-[geometry tests](../../crates/fd-chem/tests/native_torsions.rs) exercise
+geometry tests (historical `crates/fd-chem/tests/native_torsions.rs`) exercise
 terminal and charged groups, declared amides/thioamides, bridges flanked
 by multiple bonds, admitted hex-3-yne with its alkyne-adjacent bonds frozen,
 unrelated internal rotors, explicit terminal polar-hydrogen freezes, an admitted
@@ -297,7 +299,7 @@ prepared ligands remains an A05 gate. The propionitrile fixture checks zero
 active, reported and effective torsions. The oct-4-yne fixture checks both
 frozen bonds adjacent to the alkyne and retained outer rotors. Joint
 endpoints are compared across the two preparation policies on shared fixtures.
-[Shared A04 geometry tests](../../crates/fd-chem/tests/native_torsions.rs)
+Shared A04 geometry tests (historical `crates/fd-chem/tests/native_torsions.rs`)
 
 ## A05: Acceptance
 Independent pinned RDKit/Meeko reference (tools/prepare_input.py) with

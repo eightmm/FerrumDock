@@ -2,7 +2,10 @@
 
 Status: Draft implementation plan; no implementation or new test execution. Baseline: [209ee5d6](https://github.com/eightmm/FerrumDock/commit/209ee5d68b2d9070f3c08c3178e1e1556114f59d), inspected 2026-12-02. Scope: E01–E06 / F01–F07. Dependencies: 01; 02 validated device math/ABI; 03 common task/result; 04 ledger and metric; 06 resource contract coordinated; 12 matched-quality tests.
 
-## Current state
+## Original baseline
+
+The host-only `hetero_dispatch` prototype was retired on 2026-12-18.
+Use `heterogeneous` and `cross_ligand` for the current mixed-ligand runtime.
 
 Waves M/N expose dock/screen --resident-mc (Rust PTX, opt00/01). mc.rs has GpuMcWorkspace and device chunk kernel, resident_mc.rs host state/transition contracts; dock.rs collects chunk best/current snapshots, not the full bounded candidate archive of host MC. The recorded 5-task single-seed throughput rose 1.309 to 3.426 tasks/s, but equal docking quality is unproven and RNG/launch mapping/archiving differ. heterogenous layouts and hetero_dispatch already exist; cross_ligand packs compatible identical-ligand requests. No distinct-ligand single launch or production dynamic cooperative dispatch. Reuse these exact contracts rather than redo packing or the CR-07 kernel.
 
@@ -33,7 +36,7 @@ Proposed device interface should reuse existing ChainOwner/LigandRange and GpuLo
 
 ## Files and sequencing
 
-fd-cuda/src/{heterogeneous,hetero_dispatch,cross_ligand,coop_dispatch,local_opt,mc,resident_mc}.rs; device/fd-cuda-kernels/src/{abi,lib}.rs; kernels/rust-ptx/manifest.json and generated PTX, existing tests/coop_and_resident_mc.rs and cuda_rust_cr06/07. 02 owns math fixes first; 05 owns resident/mixed kernel after that, 06 driver/lease and async boundary agreed before allocating. 03/04 own common config and accounting; integrate in dock/screen only after their extraction. 08/07/09 change scorer math in distinct subsequent increments.
+fd-cuda/src/{heterogeneous,cross_ligand,coop_dispatch,local_opt,mc,resident_mc}.rs; device/fd-cuda-kernels/src/{abi,lib}.rs; kernels/rust-ptx/manifest.json and generated PTX, existing tests/coop_and_resident_mc.rs and cuda_rust_cr06/07. 02 owns math fixes first; 05 owns resident/mixed kernel after that, 06 driver/lease and async boundary agreed before allocating. 03/04 own common config and accounting; integrate in dock/screen only after their extraction. 08/07/09 change scorer math in distinct subsequent increments.
 
 ## Acceptance
 

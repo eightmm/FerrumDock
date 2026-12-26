@@ -512,6 +512,72 @@ timer covers each contiguous block separately, so the second exploration
 epoch counts toward search time. The cooperative arm also pays for its
 lineage observer. Interpret timings with that overhead in mind.
 
+### Cooperative replica exchange (CPU research only)
+
+`search_policy_bench` accepts `--arms factorial_s1,steric-cooperative-v1,coop_re8,coop_re16,coop_re32`.
+Both no-exchange controls are required. There is no `dock` preset or CUDA
+implementation of the RE arms. On each of four ladders, attempt exchanges
+every N local MC sweeps in each phase. Alternate edges (0,1)+(2,3) and
+(1,2); reset the sweep count but not edge parity at the restart checkpoint.
+Skip uninitialized slots and slots with fewer than two evaluations left in
+that phase. An interval longer than a phase can give zero exchanges.
+
+At common positive temperature T use the existing replica log acceptance
+`min(0, (Ei(x) + Ej(y) - Ei(y) - Ej(x)) / T)` with fresh destination
+energies. Charge each started cross evaluation to the destination slot,
+including invalid outcomes. A denial or cancellation cannot partially swap a
+pair. Swap only poses, installing the corresponding new energies; quotas and
+proposal indices stay with their slots. Cross evaluations alone never emit
+candidates. A hard-slot local solve or explicit hard promotion is still
+required. This is a basin-hopping heuristic, not equilibrium sampling.
+
+The dedicated `SCREEx01` RNG domain uses ladder, round and edge. RE arms
+record interval, attempts, accepts, invalid destinations and actual cross
+calls under `factorial_bank`. Their timers omit v1 lineage tracking. The
+comparison script validates these receipts and uses v1 as the paired
+reference. The common retained-graph metric and limited geometry checks
+are **not** PoseBusters validity or a timed end-to-end `dock` comparison.
+
+#### Single-parameter RE comparisons
+
+The following research arms each change **one** setting from `coop_re8`.
+Include `factorial_s1,steric-cooperative-v1,coop_re8` as matched controls.
+All four slots of a ladder use the same temperature energy for MC acceptance
+and exchange. The temperature is in the search objective's energy units, not
+Kelvin. The first slot, promotions and output always use λ = 1.
+
+| Arm | Interval | λ ladder | Temperature energy |
+| --- | ---: | --- | ---: |
+| `coop_re8` | 8 | 1 / .8 / .6 / .4 | 1.2 |
+| `coop_re2` | 2 | 1 / .8 / .6 / .4 | 1.2 |
+| `coop_re4` | 4 | 1 / .8 / .6 / .4 | 1.2 |
+| `coop_re8_weak` | 8 | 1 / .9 / .8 / .7 | 1.2 |
+| `coop_re8_strong` | 8 | 1 / .7 / .4 / .2 | 1.2 |
+| `coop_re8_nonlinear` | 8 | 1 / .9 / .65 / .3 | 1.2 |
+| `coop_re8_cold` | 8 | 1 / .8 / .6 / .4 | .6 |
+| `coop_re8_hot` | 8 | 1 / .8 / .6 / .4 | 2.4 |
+
+The benchmark records `lambdas` and `temperature_energy` in each exchange
+receipt. `benchmarks/search_policy_comparison.py` validates them against the
+arm, requires them on all RE rows of a sweep and pairs each new arm with
+fixed RE/8. Historical interval-only receipts remain readable outside sweeps.
+A change in acceptance rate alone is not evidence of better docking.
+
+#### Stagnation-gated RE/8
+
+Add `coop_stalled_re8` alongside `factorial_s1,steric-cooperative-v1,coop_re8`
+for a one-variable comparison against fixed RE/8. Keep the exchange schedule,
+edge parity, RNG domain, energy functions, hard bank and promotion quota.
+At each otherwise eligible edge, skip both cross calls unless the harder
+(higher λ) slot has gone at least four attempted proposals without beating its
+best accepted search objective by more than 1e-6. Count rejected and failed
+proposals as no progress; do not reset on an accepted uphill step. Reset the
+best and age to the current slot state at each phase start and to the two
+new destination states after an accepted exchange. A skipped edge does not
+consume objective evaluations or change round parity. It leaves quota for
+normal moves. `factorial_bank.progress_skips` counts only those skips, not
+budget or initialization exclusions. The rule never consults reference RMSD.
+
 ## 9. Candidate diversity and final pose output
 
 ### 9.1 RMSD in the fixed receptor frame

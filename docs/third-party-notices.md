@@ -8,7 +8,13 @@ Apache-2.0 ([LICENSE](../LICENSE)).
 ## Cargo dependencies
 
 `cargo metadata --locked --offline --filter-platform x86_64-unknown-linux-gnu`
-resolves 53 external crates plus the six workspace crates (all Apache-2.0).
+resolves 60 external crates plus the six workspace crates (all Apache-2.0).
+The 2026-12-22 Speed43 refresh added RustCrypto `sha2` 0.10.9, `digest`
+0.10.7, `block-buffer` 0.10.4, `crypto-common` 0.1.7, `cpufeatures` 0.2.17,
+`typenum` 1.20.1 (MIT OR Apache-2.0) and `generic-array` 0.14.7 (MIT).
+The Linux notice collector included license files for all seven. This change
+accelerates host input verification with CPU dispatch and a portable fallback;
+the standalone build fingerprint helper remains std-only.
 Declared external licenses are MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause,
 Unicode-3.0 and CC0-1.0 (`tiny-keccak`) in various combinations. None is
 copyleft. The Linux archive builders emit `third-party-licenses.json` and a
@@ -22,7 +28,7 @@ crates for other platforms, which this audit did not enumerate.
 `cuda-repr` 0.5.0 (Apache-2.0) at revision
 `32b93c104dc6e6445a9884f8e16f4862f2da951f`. The isolated device lockfile also
 pins `bytemuck` 1.25.2 (Zlib OR Apache-2.0 OR MIT). The PTX SHA-256 is
-`80f4ecbaa919c07f8d6ff017956c0f1aa7a6e860f4b43055ae438eb3e5c9b3f4`, matching
+`4d26f6155d362eef8596b2852e1d666e58888b4dc565ae2eec45d196618d3af9`, matching
 `kernels/rust-ptx/manifest.json`.
 
 Updated 2026-12-15: both Linux archives carry a verbatim copy of the

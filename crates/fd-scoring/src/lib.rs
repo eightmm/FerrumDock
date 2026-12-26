@@ -19,17 +19,19 @@ pub mod ad4_pose;
 pub mod bonded;
 mod cpu_budget;
 pub mod custom;
+pub mod empirical;
+pub mod ferrumscore;
 pub mod grid;
 pub mod grid_binning;
 pub mod interaction_fingerprint;
 pub mod molecular;
 pub mod oracle;
-pub mod plugin_registry;
 pub mod pocket_detection;
 pub mod profiles;
 pub mod reporting;
 pub mod restraints;
 pub mod sidechain;
+pub mod vina127;
 
 pub use ad4_grid::{Ad4GridEvaluation, Ad4ReceptorGrid};
 pub use cpu_budget::{
@@ -252,7 +254,7 @@ impl VinaPairScorer {
         if !d.is_finite() {
             return Err(EvalError::NonFinite("surface distance"));
         }
-        let (terms, derivatives) = pair_terms(&profile.shapes(), d, left, right);
+        let (terms, derivatives) = pair_terms(&profile.shapes(), d, left, right, None);
         let energy = terms.weighted_sum(self.weights);
         let d_energy_dr = derivatives.weighted_sum(self.weights);
         // Divide components first; dE/dr divided by a tiny r could overflow even
@@ -294,6 +296,17 @@ impl VinaPairScorer {
         left: &AtomSite,
         right: &AtomSite,
     ) -> Result<f64, EvalError> {
+        self.energy_at_distance(profile, r, left, right, false)
+    }
+
+    fn energy_at_distance(
+        &self,
+        profile: ScoringProfileId,
+        r: f64,
+        left: &AtomSite,
+        right: &AtomSite,
+        cpp: bool,
+    ) -> Result<f64, EvalError> {
         let profile = profile_for(profile);
         if !r.is_finite() {
             return Err(EvalError::NonFinite("pair distance"));
@@ -309,13 +322,25 @@ impl VinaPairScorer {
         if r >= profile.cutoff_angstrom() {
             return Ok(0.0);
         }
-        let d = r - left.radius_angstrom - right.radius_angstrom;
+        // Vina 1.2.7 potentials.h subtracts the sum, not each radius in turn.
+        let optimal = left.radius_angstrom + right.radius_angstrom;
+        let d = if cpp {
+            r - optimal
+        } else {
+            r - left.radius_angstrom - right.radius_angstrom
+        };
         if !d.is_finite() {
             return Err(EvalError::NonFinite("surface distance"));
         }
-        let energy = pair_terms(&profile.shapes(), d, left, right)
-            .0
-            .weighted_sum(self.weights);
+        let energy = pair_terms(
+            &profile.shapes(),
+            d,
+            left,
+            right,
+            cpp.then_some((r, optimal)),
+        )
+        .0
+        .weighted_sum(self.weights);
         if !energy.is_finite() {
             return Err(EvalError::NonFinite("pair energy"));
         }
@@ -389,9 +414,13 @@ fn pair_terms(
     d: f64,
     left: &AtomSite,
     right: &AtomSite,
+    cpp_distances: Option<(f64, f64)>,
 ) -> (PairTerms, PairTerms) {
     let gaussian = |shape: GaussianShape| {
-        let x = d - shape.offset;
+        let x = match cpp_distances {
+            Some((r, optimal)) => r - (optimal + shape.offset),
+            None => d - shape.offset,
+        };
         let value = (-(x / shape.width).powi(2)).exp();
         (value, -2.0 * x / (shape.width * shape.width) * value)
     };

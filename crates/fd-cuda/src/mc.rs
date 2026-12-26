@@ -242,6 +242,119 @@ pub struct McChainSnapshot {
     pub best_pose: LocalOptPoseF32,
 }
 
+/// Termination classes of every device local solve recorded in cumulative
+/// [`FdMcChainStateF32`] counters of the generic resident MC kernel.
+///
+/// The kernel runs at most `max_init_attempts` initialization solves and one
+/// solve per proposal. A solve is `failed` when its status is not eligible or its
+/// energy is non-finite (`proposals_rejected_local`, initialization included).
+/// Eligible solves ending at the iteration or evaluation cap, including the
+/// per-chain budget clamp, are `truncated`; the remaining eligible solves are
+/// `converged`. OPT-00/OPT-01 cannot report `BestStateNotConverged`, so here
+/// `converged` means the gradient tolerance was met. `infeasible` is a subset of
+/// eligible solves. Host-side solves (for example steric restarts) are not
+/// covered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct McLocalSolveCounts {
+    pub init_attempts: u64,
+    pub init_failures: u64,
+    pub proposal_solves: u64,
+    pub proposal_failures: u64,
+    pub converged: u64,
+    pub truncated: u64,
+    pub failed: u64,
+    pub infeasible: u64,
+}
+
+impl McLocalSolveCounts {
+    /// Every counted local solve; equals `converged + truncated + failed`.
+    pub fn solves(&self) -> u64 {
+        self.init_attempts + self.proposal_solves
+    }
+
+    /// Classify one chain, rejecting counters the kernel cannot produce for
+    /// `max_init_attempts` instead of saturating them into a plausible split.
+    pub fn from_chain_state(
+        st: &FdMcChainStateF32,
+        max_init_attempts: u32,
+    ) -> Result<Self, CudaError> {
+        const BAD: CudaError =
+            CudaError::InvalidInput("resident MC chain counters are inconsistent");
+        if !(1..=5).contains(&max_init_attempts) {
+            return Err(CudaError::InvalidInput(
+                "MC max_init_attempts must be in 1..=5",
+            ));
+        }
+        let mc_decided = st
+            .proposals_accepted_mc
+            .checked_add(st.proposals_rejected_mc)
+            .ok_or(BAD)?;
+        let proposal_failures = st.proposals_attempted.checked_sub(mc_decided).ok_or(BAD)?;
+        let init_failures = st
+            .proposals_rejected_local
+            .checked_sub(proposal_failures)
+            .ok_or(BAD)?;
+        let init_success = match st.initialized {
+            0 | 2 => 0u32,
+            1 => 1,
+            _ => return Err(BAD),
+        };
+        let init_ok = match st.initialized {
+            0 => init_failures == 0,
+            1 => init_failures < max_init_attempts,
+            _ => init_failures <= max_init_attempts,
+        };
+        // Truncated and infeasible solves are eligible, so they are bounded by
+        // the successful initialization plus the MC-decided proposals.
+        let eligible = u64::from(init_success) + u64::from(mc_decided);
+        let truncated = u64::from(st.proposals_truncated_local);
+        let infeasible = u64::from(st.proposals_infeasible);
+        if !init_ok
+            || (init_success == 0 && st.proposals_attempted != 0)
+            || truncated > eligible
+            || infeasible > eligible
+        {
+            return Err(BAD);
+        }
+        let init_attempts = u64::from(init_success) + u64::from(init_failures);
+        Ok(Self {
+            init_attempts,
+            init_failures: u64::from(init_failures),
+            proposal_solves: u64::from(st.proposals_attempted),
+            proposal_failures: u64::from(proposal_failures),
+            converged: eligible - truncated,
+            truncated,
+            failed: u64::from(st.proposals_rejected_local),
+            infeasible,
+        })
+    }
+
+    /// Classify and sum chains with checked totals.
+    pub fn from_chain_states<'a>(
+        states: impl IntoIterator<Item = &'a FdMcChainStateF32>,
+        max_init_attempts: u32,
+    ) -> Result<Self, CudaError> {
+        const OVERFLOW: CudaError = CudaError::InvalidInput("MC local solve count overflow");
+        let mut total = Self::default();
+        for st in states {
+            let c = Self::from_chain_state(st, max_init_attempts)?;
+            for (sum, add) in [
+                (&mut total.init_attempts, c.init_attempts),
+                (&mut total.init_failures, c.init_failures),
+                (&mut total.proposal_solves, c.proposal_solves),
+                (&mut total.proposal_failures, c.proposal_failures),
+                (&mut total.converged, c.converged),
+                (&mut total.truncated, c.truncated),
+                (&mut total.failed, c.failed),
+                (&mut total.infeasible, c.infeasible),
+            ] {
+                *sum = sum.checked_add(add).ok_or(OVERFLOW)?;
+            }
+        }
+        Ok(total)
+    }
+}
+
 /// Aggregate result and timings of one resident MC chunk invocation.
 #[derive(Debug, Clone)]
 pub struct McChunkResult {
@@ -251,6 +364,7 @@ pub struct McChunkResult {
     pub total_iterations: u64,
     pub htod_ms: f64,
     pub kernel_ms: f64,
+    /// CUDA event interval from kernel completion through the pinned snapshot copies.
     pub dtoh_ms: f64,
     pub total_ms: f64,
 }
@@ -282,7 +396,7 @@ impl McChunkResult {
     /// a hand-built result is only as trustworthy as its shape. Launch and
     /// synchronization counts are not reported. Time fields remain separate:
     /// `htod_ms` is CPU enqueue time, `kernel_ms` is device event time and `dtoh_ms`
-    /// is CPU time including stream synchronization.
+    /// is the subsequent device event interval through the last snapshot copy.
     pub fn successful_buffer_traffic(&self) -> Result<McChunkBufferTraffic, CudaError> {
         let n = self.chains.len();
         let first = self.chains.first().ok_or(CudaError::InvalidInput(
@@ -353,6 +467,21 @@ pub struct PendingMcChunk<'grid> {
     _grid: std::marker::PhantomData<&'grid GpuReceptorGrid>,
 }
 
+impl PendingMcChunk<'_> {
+    /// Nonblocking scheduling hint for the snapshot event, not permission to
+    /// access staging memory or recycle the slot. Always finish or drain it.
+    pub fn snapshot_ready(&self) -> Result<bool, CudaError> {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        return self
+            .end
+            .upgrade()
+            .ok_or(CudaError::InvalidInput("expired MC snapshot event"))?
+            .ready();
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        Err(CudaError::DriverLibraryUnavailable)
+    }
+}
+
 impl Drop for PendingMcChunk<'_> {
     fn drop(&mut self) {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -392,6 +521,109 @@ static NEXT_WORKSPACE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 
 const MC_WARPS_ENV: &str = "FD_CUDA_MC_WARPS_PER_BLOCK";
 
+/// Private resident MC policy bit for ordered intramolecular pair gradients.
+/// [`LocalOptVariantParams::validate`] rejects it in any caller-supplied
+/// history, so only [`GpuMcWorkspace::launch_ordered_chunk`] and its staged
+/// variant can set it.
+pub(crate) const ORDERED_PAIR_FLAG: u32 = 1 << 30;
+
+/// Floats of deferred ordered pair-gradient staging for `chains` chains of
+/// `pairs` intramolecular pairs: three coalesced planes (x, y, z) of `pairs`
+/// per chain, never fewer than one element so the allocation is always
+/// addressable. Monotone in both arguments, so a workspace sized from the
+/// immutable `max_chains` and pair capacity also covers every rebound ligand
+/// and every smaller active chain count.
+pub(crate) fn ordered_pair_stage_elements(chains: usize, pairs: usize) -> Option<usize> {
+    Some(chains.checked_mul(3)?.checked_mul(pairs)?.max(1))
+}
+
+/// Words of the ordered torsion plan for `torsions` joints moving
+/// `total_moving` atoms in all. Monotone in both arguments.
+pub(crate) fn torsion_plan_words(torsions: usize, total_moving: usize) -> Option<usize> {
+    total_moving
+        .checked_mul(2)?
+        .checked_add(torsions)?
+        .checked_add(1)
+}
+
+/// A joint without moving atoms must still validate its angle and axis at
+/// its original position. A zero round count selects serial torsion handling
+/// for that entire ligand, not a different optimizer or pair-gradient path.
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+fn uploadable_torsion_plan(joints: &[crate::TorsionJointDesc]) -> Option<Vec<u32>> {
+    let mut plan = torsion_plan(joints)?;
+    if joints.iter().any(|joint| joint.moving_atoms.is_empty()) {
+        plan[0] = 0;
+    }
+    Some(plan)
+}
+
+/// Items a round may hold when it packs more than one joint.
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+const TORSION_ROUND_ITEMS: usize = 32;
+
+/// Schedule the torsion applications of a validated joint list into rounds.
+///
+/// Two joints conflict when their moving sets intersect or either set holds the
+/// other's parent or child. A joint's level is one past the highest level of any
+/// earlier conflicting joint. Joints are taken by level, then joint index, and
+/// whole joints are packed greedily into rounds of at most
+/// [`TORSION_ROUND_ITEMS`] items without crossing a level; a larger joint gets a
+/// round of its own. A joint that moves no atom (which ligand validation
+/// accepts) still takes part in levelling but emits no item and no round.
+///
+/// Layout for `nt` joints: word 0 is the round count; words `1..=nt` are the
+/// exclusive item end of each round (unused words are zero); from word `1 + nt`
+/// come interleaved `(joint index, atom index)` items, each joint's atoms in
+/// their original order.
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+fn torsion_plan(joints: &[crate::TorsionJointDesc]) -> Option<Vec<u32>> {
+    let moving: Vec<std::collections::BTreeSet<u32>> = joints
+        .iter()
+        .map(|j| j.moving_atoms.iter().copied().collect())
+        .collect();
+    let moves_axis = |i: usize, j: usize| {
+        moving[i].contains(&joints[j].parent_atom) || moving[i].contains(&joints[j].child_atom)
+    };
+    let mut levels = vec![0usize; joints.len()];
+    for j in 0..joints.len() {
+        for i in 0..j {
+            if !moving[i].is_disjoint(&moving[j]) || moves_axis(i, j) || moves_axis(j, i) {
+                levels[j] = levels[j].max(levels[i] + 1);
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..joints.len())
+        .filter(|&j| !joints[j].moving_atoms.is_empty())
+        .collect();
+    // Stable, so joint indices stay ascending within a level.
+    order.sort_by_key(|&j| levels[j]);
+
+    let total = joints
+        .iter()
+        .try_fold(0usize, |n, j| n.checked_add(j.moving_atoms.len()))?;
+    u32::try_from(total).ok()?;
+    let mut plan = vec![0u32; torsion_plan_words(joints.len(), total)?];
+    let (ends, items) = plan.split_at_mut(1 + joints.len());
+    let mut items = items.as_chunks_mut::<2>().0.iter_mut();
+    let (mut rounds, mut end, mut in_round, mut level) = (0usize, 0usize, 0usize, 0usize);
+    for j in order {
+        let atoms = &joints[j].moving_atoms;
+        if rounds == 0 || levels[j] != level || in_round + atoms.len() > TORSION_ROUND_ITEMS {
+            (rounds, in_round, level) = (rounds + 1, 0, levels[j]);
+        }
+        let joint = u32::try_from(j).ok()?;
+        for (&atom, item) in atoms.iter().zip(&mut items) {
+            *item = [joint, atom];
+        }
+        in_round += atoms.len();
+        end += atoms.len();
+        ends[rounds] = u32::try_from(end).ok()?;
+    }
+    ends[0] = u32::try_from(rounds).ok()?;
+    Some(plan)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum McWarpPolicy {
     Auto,
@@ -428,12 +660,22 @@ impl McWarpPolicy {
     ) -> McChunkMode {
         match self {
             Self::Fixed(mode) => mode,
+            // A full 1024-chain launch already fills the device. Four warps
+            // share atom descriptors while keeping pose scratch on chip.
+            Self::Auto
+                if compute_major == 12
+                    && sm_count > 0
+                    && active_chains == 1024
+                    && (1..=64).contains(&num_atoms) =>
+            {
+                McChunkMode::Warp4
+            }
             // Use the measured two-warp shared-memory path when legacy blocks
             // would leave SMs idle.
             Self::Auto
                 if compute_major == 12
-                    && (32..=64).contains(&num_atoms)
-                    && num_torsions >= 8
+                    && ((1..32).contains(&num_atoms)
+                        || ((32..=64).contains(&num_atoms) && num_torsions >= 8))
                     && active_chains > 0
                     && active_chains.div_ceil(McChunkMode::Legacy.warps_per_block())
                         < u32::try_from(sm_count).unwrap_or_default() =>
@@ -471,6 +713,10 @@ pub struct GpuMcWorkspace {
     total_moving: usize,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     max_chains: usize,
+    // Immutable logical capacity: in particular, a zero-joint placeholder
+    // allocation is not capacity for one torsion per chain.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    ligand_capacity: [usize; 4],
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     active_chains: usize,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -482,16 +728,24 @@ pub struct GpuMcWorkspace {
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+struct ChunkEvents {
+    begin: crate::CudaEvent,
+    kernel_end: crate::CudaEvent,
+    snapshot_ready: std::rc::Rc<crate::CudaEvent>,
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 struct McCudaResources {
     kernel: crate::driver::CudaMcKernel,
     warp_policy: McWarpPolicy,
     device_shape: (i32, i32),
     stream: crate::CudaStream,
-    timing_events: Option<(crate::CudaEvent, std::rc::Rc<crate::CudaEvent>)>,
+    timing_events: Option<ChunkEvents>,
     // The workspace retains its immutable grid inputs across chunk launches.
     grid: crate::grid::GpuGridBufferLease,
     repulsion: Option<crate::grid::GpuGridBufferLease>,
     observations: Option<steric::observation::ObservationBuffers>,
+    exchange: Option<steric::exchange::Buffers>,
     atoms: crate::CudaBuffer<FdLocalOptAtomF32>,
     joints: crate::CudaBuffer<FdTorsionJointU32>,
     moving_atoms: crate::CudaBuffer<u32>,
@@ -516,6 +770,9 @@ struct McCudaResources {
     work_atom_grads: crate::CudaBuffer<FdVec3F32>,
     work_vecs: crate::CudaBuffer<f32>,
     work_hessian: crate::CudaBuffer<f32>,
+    // Present only in a workspace from `new_rust_ordered`, sized once from the
+    // immutable capacity, and bound only by an ordered launch.
+    ordered: Option<OrderedBuffers>,
     pinned_mc_cfg: crate::CudaHostPinned<FdMcConfigF32>,
     pinned_states: crate::CudaHostPinned<FdMcChainStateF32>,
     pinned_cur_t: crate::CudaHostPinned<FdVec3F32>,
@@ -524,6 +781,15 @@ struct McCudaResources {
     pinned_best_t: crate::CudaHostPinned<FdVec3F32>,
     pinned_best_q: crate::CudaHostPinned<FdVec4F32>,
     pinned_best_tor: crate::CudaHostPinned<f32>,
+}
+
+/// Buffers only the ordered policy reads; bound together or not at all.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+struct OrderedBuffers {
+    // Experimental deferred ordered pair-gradient staging.
+    pair_stage: crate::CudaBuffer<f32>,
+    // [`torsion_plan`] of the bound ligand, rewritten on every rebind.
+    torsion_plan: crate::CudaBuffer<u32>,
 }
 
 impl Drop for GpuMcWorkspace {
@@ -572,6 +838,79 @@ impl GpuMcWorkspace {
             total = total.checked_add(count.checked_mul(size)?)?;
         }
         u64::try_from(total).ok()
+    }
+
+    /// [`Self::estimate_workspace_device_bytes`] plus the deferred ordered
+    /// pair-gradient staging and torsion plan that only
+    /// [`Self::new_rust_ordered`] allocates.
+    pub fn estimate_ordered_workspace_device_bytes(
+        chains: usize,
+        atoms: usize,
+        torsions: usize,
+        total_moving: usize,
+        pairs: usize,
+    ) -> Option<u64> {
+        let stage = ordered_pair_stage_elements(chains, pairs)?.checked_mul(size_of::<f32>())?;
+        let plan = torsion_plan_words(torsions, total_moving)?.checked_mul(size_of::<u32>())?;
+        Self::estimate_workspace_device_bytes(chains, atoms, torsions, total_moving, pairs)?
+            .checked_add(u64::try_from(stage.checked_add(plan)?).ok()?)
+    }
+
+    /// [`Self::new_rust`] with the deferred ordered pair-gradient staging and
+    /// torsion plan preallocated, for [`Self::launch_staged_ordered_chunk`]. An allocation
+    /// failure is returned; there is no unstaged substitute.
+    pub fn new_rust_ordered(
+        grid: &GpuReceptorGrid,
+        ligand: &LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+        max_chains: usize,
+    ) -> Result<Self, CudaError> {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            let mut workspace = Self::new_rust(grid, ligand, weights, max_chains)?;
+            // Capacity for both ordered buffers comes from the same immutable
+            // capacity that `fits_ligand` compares a rebind against.
+            let [_, torsions, total_moving, pairs] = workspace.ligand_capacity;
+            let elements = ordered_pair_stage_elements(max_chains, pairs)
+                .ok_or(CudaError::InvalidInput("pair stage workspace overflow"))?;
+            let words = torsion_plan_words(torsions, total_moving)
+                .ok_or(CudaError::InvalidInput("torsion plan overflow"))?;
+            let plan = uploadable_torsion_plan(&ligand.joints)
+                .ok_or(CudaError::InvalidInput("torsion plan overflow"))?;
+            let ordered = OrderedBuffers {
+                pair_stage: crate::CudaBuffer::alloc(
+                    std::sync::Arc::clone(&workspace.context),
+                    elements,
+                )?,
+                torsion_plan: crate::CudaBuffer::alloc(
+                    std::sync::Arc::clone(&workspace.context),
+                    words,
+                )?,
+            };
+            ordered.torsion_plan.copy_from_slice(&plan)?;
+            workspace
+                .cuda
+                .as_mut()
+                .ok_or(CudaError::DriverLibraryUnavailable)?
+                .ordered = Some(ordered);
+            Ok(workspace)
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            Self::new_rust(grid, ligand, weights, max_chains)
+        }
+    }
+
+    /// Whether this workspace holds the preallocated ordered staging.
+    pub fn has_ordered_pair_stage(&self) -> bool {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            self.cuda.as_ref().is_some_and(|c| c.ordered.is_some())
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            false
+        }
     }
     /// Allocate GPU-resident MC chain workspace from the bundled `cuda-oxide` Rust PTX.
     /// `FD_CUDA_MC_WARPS_PER_BLOCK` is read once per workspace. Unset enables
@@ -679,6 +1018,7 @@ impl GpuMcWorkspace {
                     grid: grid.buffer_lease(),
                     repulsion: None,
                     observations: None,
+                    exchange: None,
                     atoms: atoms_buf,
                     joints: joints_buf,
                     moving_atoms: moving_buf,
@@ -709,6 +1049,7 @@ impl GpuMcWorkspace {
                     work_atom_grads: crate::CudaBuffer::alloc(Arc::clone(&context), atom_work)?,
                     work_vecs: crate::CudaBuffer::alloc(Arc::clone(&context), vec_work)?,
                     work_hessian: crate::CudaBuffer::alloc(Arc::clone(&context), hess_work)?,
+                    ordered: None,
                     pinned_mc_cfg: crate::CudaHostPinned::alloc_zeroed(Arc::clone(&context), 1)?,
                     pinned_states: crate::CudaHostPinned::alloc_zeroed(
                         Arc::clone(&context),
@@ -747,6 +1088,12 @@ impl GpuMcWorkspace {
                 num_pairs: ligand.intra_pairs.len() as u32,
                 total_moving,
                 max_chains,
+                ligand_capacity: [
+                    num_atoms,
+                    num_torsions,
+                    total_moving,
+                    ligand.intra_pairs.len(),
+                ],
                 active_chains: 0,
                 in_flight: false,
                 launch_generation: 0,
@@ -758,6 +1105,100 @@ impl GpuMcWorkspace {
             let _ = warp_policy;
             Err(CudaError::DriverLibraryUnavailable)
         }
+    }
+
+    /// Whether a settled ordinary MC allocation can hold this new ligand.
+    /// All scratch strides (including max(d², L-BFGS ring) and the ordered
+    /// pair-gradient staging planes) are monotone in atoms, torsions and pairs
+    /// at fixed chain capacity. Never compare bytes alone.
+    pub fn fits_ligand(
+        &self,
+        grid: &GpuReceptorGrid,
+        ligand: &LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+        chains: usize,
+    ) -> bool {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            let [atoms, torsions, moving, pairs] = self.ligand_capacity;
+            !self.in_flight
+                && !self.poisoned
+                && self.grid_id == grid.grid_id()
+                && std::sync::Arc::ptr_eq(&self.context, grid.context())
+                && self.profile == grid.profile()
+                && self.weights_host == weights
+                && chains == self.max_chains
+                && ligand.atoms.len() <= atoms
+                && ligand.joints.len() <= torsions
+                && ligand.intra_pairs.len() <= pairs
+                && ligand
+                    .joints
+                    .iter()
+                    .try_fold(moving, |left, j| left.checked_sub(j.moving_atoms.len()))
+                    .is_some()
+                && self.cuda.as_ref().is_some_and(|c| {
+                    c.timing_events.is_none()
+                        && c.repulsion.is_none()
+                        && c.observations.is_none()
+                        && c.exchange.is_none()
+                })
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            let _ = (grid, ligand, weights, chains);
+            false
+        }
+    }
+
+    /// Consume a settled workspace. A partial upload drops it rather than
+    /// exposing mixed topology. The returned workspace requires fresh seeds.
+    pub fn rebind_ligand(
+        mut self,
+        grid: &GpuReceptorGrid,
+        ligand: &LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+        chains: usize,
+    ) -> Result<Self, CudaError> {
+        if !self.fits_ligand(grid, ligand, weights, chains) {
+            return Err(CudaError::InvalidInput(
+                "incompatible resident MC workspace",
+            ));
+        }
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            ligand.validate()?;
+            validate_ligand_profile(ligand, self.profile)?;
+            self.context.ensure_submissions()?;
+            let cuda = self
+                .cuda
+                .as_mut()
+                .ok_or(CudaError::DriverLibraryUnavailable)?;
+            cuda.warp_policy = McWarpPolicy::parse(std::env::var_os(MC_WARPS_ENV).as_deref())?;
+            let (joints, moving) = ligand.flatten_joints();
+            self.active_chains = 0;
+            self.launch_generation = self.launch_generation.wrapping_add(1);
+            cuda.atoms.copy_from_slice(&ligand.atoms)?;
+            if !joints.is_empty() {
+                cuda.joints.copy_from_slice(&joints)?;
+            }
+            if !moving.is_empty() {
+                cuda.moving_atoms.copy_from_slice(&moving)?;
+            }
+            if !ligand.intra_pairs.is_empty() {
+                cuda.pairs.copy_from_slice(&ligand.intra_pairs)?;
+            }
+            if let Some(ordered) = &cuda.ordered {
+                let plan = uploadable_torsion_plan(&ligand.joints)
+                    .ok_or(CudaError::InvalidInput("torsion plan overflow"))?;
+                ordered.torsion_plan.copy_from_slice(&plan)?;
+            }
+            self.pivot_ref = ligand.pivot_ref;
+            self.num_atoms = ligand.atoms.len() as u32;
+            self.num_torsions = joints.len() as u32;
+            self.total_moving = moving.len();
+            self.num_pairs = ligand.intra_pairs.len() as u32;
+        }
+        Ok(self)
     }
 
     /// Seed and upload initial chain poses + evaluation quotas to device memory once.
@@ -868,7 +1309,7 @@ impl GpuMcWorkspace {
                 });
             }
 
-            let cuda = self.cuda.as_ref().ok_or(CudaError::InvalidInput(
+            let cuda = self.cuda.as_mut().ok_or(CudaError::InvalidInput(
                 "MC workspace is poisoned after a failed stream synchronization",
             ))?;
             self.context.ensure_submissions()?;
@@ -876,18 +1317,34 @@ impl GpuMcWorkspace {
             // can be reused because its state may have been partially overwritten.
             self.active_chains = 0;
             let t0 = Instant::now();
-            cuda.chain_states.copy_from_slice(&states)?;
-            cuda.cur_trans.copy_from_slice(&trans)?;
-            cuda.cur_quat.copy_from_slice(&quats)?;
-            if !torsions.is_empty() {
-                cuda.cur_torsions.copy_from_slice(&torsions)?;
+            // No snapshot is live during initialization. Lease each existing
+            // pinned buffer once as an upload source; one stream barrier frees
+            // all leases before the buffers change direction on the first D2H.
+            macro_rules! upload {
+                ($device:ident, $host:ident, $values:ident) => {{
+                    let n = $values.len();
+                    if n != 0 {
+                        cuda.$host.as_mut_slice()?[..n].copy_from_slice(&$values);
+                        cuda.$device
+                            .copy_from_pinned_async(&cuda.$host, n, &cuda.stream)?;
+                    }
+                }};
             }
-            cuda.best_trans.copy_from_slice(&trans)?;
-            cuda.best_quat.copy_from_slice(&quats)?;
-            if !torsions.is_empty() {
-                cuda.best_torsions.copy_from_slice(&torsions)?;
+            let upload_result = (|| {
+                upload!(chain_states, pinned_states, states);
+                upload!(cur_trans, pinned_cur_t, trans);
+                upload!(cur_quat, pinned_cur_q, quats);
+                upload!(cur_torsions, pinned_cur_tor, torsions);
+                upload!(best_trans, pinned_best_t, trans);
+                upload!(best_quat, pinned_best_q, quats);
+                upload!(best_torsions, pinned_best_tor, torsions);
+                cuda.stream.synchronize()
+            })();
+            if let Err(err) = upload_result {
+                self.in_flight = !cuda.stream.drain();
+                self.poisoned = true;
+                return Err(err);
             }
-            cuda.stream.synchronize()?;
             self.active_chains = nchains;
             Ok(t0.elapsed().as_secs_f64() * 1000.0)
         }
@@ -899,12 +1356,69 @@ impl GpuMcWorkspace {
     }
 
     /// Launch one bounded GPU-resident MC chunk asynchronously on this workspace's
-    /// dedicated CUDA stream. Call [`Self::finish_chunk`] to synchronize and collect
+    /// dedicated CUDA stream followed by its pinned snapshot copies. Device errors
+    /// can surface during enqueue after execution started. Call [`Self::finish_chunk`] to synchronize and collect
     /// host snapshots.
     pub fn launch_chunk<'grid>(
         &mut self,
         grid: &'grid GpuReceptorGrid,
         options: McChunkOptions,
+    ) -> Result<PendingMcChunk<'grid>, CudaError> {
+        self.launch_impl(grid, options, None)
+    }
+
+    /// Research path: four warps per block, ordered intramolecular gradient
+    /// accumulation. Same snapshot, work and completion contract as launch_chunk.
+    /// A workspace from [`Self::new_rust_ordered`] also binds its deferred
+    /// pair-gradient staging, which holds each trial's folds until the Armijo
+    /// bound passes; any other workspace accumulates them in-loop.
+    pub fn launch_ordered_chunk<'grid>(
+        &mut self,
+        grid: &'grid GpuReceptorGrid,
+        options: McChunkOptions,
+    ) -> Result<PendingMcChunk<'grid>, CudaError> {
+        if options.optimizer != CudaLocalOptimizerVariant::Opt00Bfgs {
+            return Err(CudaError::InvalidInput(
+                "ordered pair gradients require opt00",
+            ));
+        }
+        self.launch_impl(grid, options, Some(ORDERED_PAIR_FLAG))
+    }
+
+    /// [`Self::launch_ordered_chunk`] that refuses to run without the
+    /// preallocated staging of [`Self::new_rust_ordered`].
+    pub fn launch_staged_ordered_chunk<'grid>(
+        &mut self,
+        grid: &'grid GpuReceptorGrid,
+        options: McChunkOptions,
+    ) -> Result<PendingMcChunk<'grid>, CudaError> {
+        if !self.has_ordered_pair_stage() {
+            return Err(CudaError::InvalidInput(
+                "staged ordered MC requires a workspace with preallocated pair staging",
+            ));
+        }
+        self.launch_ordered_chunk(grid, options)
+    }
+
+    /// Matched four-warp OPT-01 experiment. Normalize only the first trial of
+    /// each solve, never later iterations or history resets. Keep atomic pairs.
+    pub fn launch_opt01_trial<'grid>(
+        &mut self,
+        grid: &'grid GpuReceptorGrid,
+        options: McChunkOptions,
+        trial: crate::Opt01Trial,
+    ) -> Result<PendingMcChunk<'grid>, CudaError> {
+        if options.optimizer != CudaLocalOptimizerVariant::Opt01Lbfgs {
+            return Err(CudaError::InvalidInput("OPT-01 trial requires opt01"));
+        }
+        self.launch_impl(grid, options, Some(trial.flags()))
+    }
+
+    fn launch_impl<'grid>(
+        &mut self,
+        grid: &'grid GpuReceptorGrid,
+        options: McChunkOptions,
+        warp4_flags: Option<u32>,
     ) -> Result<PendingMcChunk<'grid>, CudaError> {
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         options.validate()?;
@@ -954,7 +1468,7 @@ impl GpuMcWorkspace {
             self.context.ensure_submissions()?;
 
             let total_start = Instant::now();
-            let mc_cfg = options.device_config(self.pivot_ref, self.profile);
+            let mut mc_cfg = options.device_config(self.pivot_ref, self.profile);
 
             let cuda = self.cuda.as_mut().ok_or(CudaError::InvalidInput(
                 "MC workspace is poisoned after a failed stream synchronization",
@@ -966,29 +1480,53 @@ impl GpuMcWorkspace {
             {
                 return Err(CudaError::InvalidInput("steric MC requires Vina opt00"));
             }
-            cuda.kernel.select(cuda.warp_policy.select(
-                cuda.device_shape,
-                self.num_atoms,
-                self.num_torsions,
-                num_chains,
-            ))?;
+            // Only the ordered OPT-00 policy reads the ordered buffers, so only
+            // that launch leases them to the stream.
+            let ordered_pairs = warp4_flags.is_some_and(|f| f & ORDERED_PAIR_FLAG != 0);
+            cuda.kernel.select(if let Some(flags) = warp4_flags {
+                if cuda.repulsion.is_some()
+                    || cuda.exchange.is_some()
+                    || !matches!(
+                        cuda.warp_policy,
+                        McWarpPolicy::Auto | McWarpPolicy::Fixed(McChunkMode::Warp4)
+                    )
+                {
+                    return Err(CudaError::InvalidInput(
+                        "experimental launch requires ordinary MC and auto or four warps",
+                    ));
+                }
+                mc_cfg.opt.lbfgs_history |= flags;
+                McChunkMode::Warp4
+            } else if cuda.exchange.is_some() {
+                McChunkMode::Exchange
+            } else {
+                cuda.warp_policy.select(
+                    cuda.device_shape,
+                    self.num_atoms,
+                    self.num_torsions,
+                    num_chains,
+                )
+            })?;
             // A driver error can surface after work has been enqueued.
             self.in_flight = true;
             let mut kernel_may_have_run = false;
-            let mut enqueue = || -> Result<(crate::CudaEvent, crate::CudaEvent, f64), CudaError> {
+            let mut enqueue = || -> Result<(ChunkEvents, f64), CudaError> {
                 let htod_start = Instant::now();
                 cuda.pinned_mc_cfg.as_mut_slice()?[0] = mc_cfg;
                 cuda.mc_config
                     .copy_from_pinned_async(&cuda.pinned_mc_cfg, 1, &cuda.stream)?;
                 let htod_ms = htod_start.elapsed().as_secs_f64() * 1000.0;
                 let begin = crate::CudaEvent::create(Arc::clone(&self.context))?;
-                let end = crate::CudaEvent::create(Arc::clone(&self.context))?;
+                let kernel_end = crate::CudaEvent::create(Arc::clone(&self.context))?;
+                let snapshot_ready =
+                    std::rc::Rc::new(crate::CudaEvent::create(Arc::clone(&self.context))?);
                 begin.record(&cuda.stream)?;
                 let launch = cuda.kernel.launch_mc_chunk(
                     &cuda.stream,
                     cuda.grid.values(),
                     cuda.repulsion.as_ref().map(|g| g.values()),
                     cuda.observations.as_ref().filter(|log| log.enabled),
+                    cuda.exchange.as_ref(),
                     &mc_cfg,
                     cuda.grid.header(),
                     &cuda.atoms,
@@ -1015,6 +1553,10 @@ impl GpuMcWorkspace {
                     &cuda.work_atom_grads,
                     &cuda.work_vecs,
                     &cuda.work_hessian,
+                    cuda.ordered
+                        .as_ref()
+                        .filter(|_| ordered_pairs)
+                        .map(|o| (&o.pair_stage, &o.torsion_plan)),
                     self.num_atoms,
                     self.num_torsions,
                     self.num_pairs,
@@ -1030,15 +1572,47 @@ impl GpuMcWorkspace {
                         })
                     );
                 launch?;
-                end.record(&cuda.stream)?;
-                Ok((begin, end, htod_ms))
+                kernel_end.record(&cuda.stream)?;
+                // Queue the snapshot on its owner stream immediately. Other
+                // streams can compute while these copies are in flight. Never
+                // expose pinned storage until finish_chunk drains the stream.
+                let n = num_chains as usize;
+                let tor_len = n * self.num_torsions as usize;
+                cuda.chain_states
+                    .copy_to_pinned_async(&mut cuda.pinned_states, n, &cuda.stream)?;
+                cuda.cur_trans
+                    .copy_to_pinned_async(&mut cuda.pinned_cur_t, n, &cuda.stream)?;
+                cuda.cur_quat
+                    .copy_to_pinned_async(&mut cuda.pinned_cur_q, n, &cuda.stream)?;
+                cuda.cur_torsions.copy_to_pinned_async(
+                    &mut cuda.pinned_cur_tor,
+                    tor_len,
+                    &cuda.stream,
+                )?;
+                cuda.best_trans
+                    .copy_to_pinned_async(&mut cuda.pinned_best_t, n, &cuda.stream)?;
+                cuda.best_quat
+                    .copy_to_pinned_async(&mut cuda.pinned_best_q, n, &cuda.stream)?;
+                cuda.best_torsions.copy_to_pinned_async(
+                    &mut cuda.pinned_best_tor,
+                    tor_len,
+                    &cuda.stream,
+                )?;
+                snapshot_ready.record(&cuda.stream)?;
+                Ok((
+                    ChunkEvents {
+                        begin,
+                        kernel_end,
+                        snapshot_ready,
+                    },
+                    htod_ms,
+                ))
             };
 
             match enqueue() {
-                Ok((begin, end, htod_ms)) => {
-                    let end = std::rc::Rc::new(end);
-                    let pending_end = std::rc::Rc::downgrade(&end);
-                    cuda.timing_events = Some((begin, end));
+                Ok((events, htod_ms)) => {
+                    let pending_end = std::rc::Rc::downgrade(&events.snapshot_ready);
+                    cuda.timing_events = Some(events);
                     self.launch_generation = self.launch_generation.wrapping_add(1);
                     Ok(PendingMcChunk {
                         workspace_id: self.workspace_id,
@@ -1070,7 +1644,6 @@ impl GpuMcWorkspace {
     ) -> Result<McChunkResult, CudaError> {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
-            use std::time::Instant;
             if self.poisoned {
                 return Err(CudaError::InvalidInput(
                     "MC workspace is poisoned after a failed stream synchronization",
@@ -1101,37 +1674,16 @@ impl GpuMcWorkspace {
             let cuda = self.cuda.as_mut().ok_or(CudaError::InvalidInput(
                 "MC workspace is poisoned after a failed stream synchronization",
             ))?;
-            let (begin, end) = cuda.timing_events.take().expect("active chunk owns events");
-            if let Err(err) = end.synchronize() {
-                self.in_flight = !cuda.stream.drain();
-                self.poisoned = true;
-                return Err(err);
-            }
-            let mut finish_io = || -> Result<(f64, f64), CudaError> {
-                let kernel_ms = f64::from(begin.elapsed_ms(&end)?);
-                let dtoh_start = Instant::now();
-                cuda.chain_states
-                    .copy_to_pinned_async(&mut cuda.pinned_states, n, &cuda.stream)?;
-                cuda.cur_trans
-                    .copy_to_pinned_async(&mut cuda.pinned_cur_t, n, &cuda.stream)?;
-                cuda.cur_quat
-                    .copy_to_pinned_async(&mut cuda.pinned_cur_q, n, &cuda.stream)?;
-                cuda.cur_torsions.copy_to_pinned_async(
-                    &mut cuda.pinned_cur_tor,
-                    tor_len,
-                    &cuda.stream,
-                )?;
-                cuda.best_trans
-                    .copy_to_pinned_async(&mut cuda.pinned_best_t, n, &cuda.stream)?;
-                cuda.best_quat
-                    .copy_to_pinned_async(&mut cuda.pinned_best_q, n, &cuda.stream)?;
-                cuda.best_torsions.copy_to_pinned_async(
-                    &mut cuda.pinned_best_tor,
-                    tor_len,
-                    &cuda.stream,
-                )?;
+            let events = cuda.timing_events.take().expect("active chunk owns events");
+            let finish_io = || -> Result<(f64, f64), CudaError> {
+                // The workspace stream owns the kernel, D2H transfers and
+                // snapshot marker. This barrier also retires pinned leases.
+                // Do not wait separately on the marker in the normal path.
                 cuda.stream.synchronize()?;
-                Ok((kernel_ms, dtoh_start.elapsed().as_secs_f64() * 1000.0))
+                Ok((
+                    f64::from(events.begin.elapsed_ms(&events.kernel_end)?),
+                    f64::from(events.kernel_end.elapsed_ms(&events.snapshot_ready)?),
+                ))
             };
 
             let (kernel_ms, dtoh_ms) = match finish_io() {
@@ -1280,6 +1832,161 @@ mod tests {
     use std::mem::{align_of, offset_of, size_of};
 
     #[test]
+    fn local_solve_counts_classify_kernel_counters_and_reject_impossible_ones() {
+        let counts = |st: FdMcChainStateF32, max| McLocalSolveCounts::from_chain_state(&st, max);
+        // One failed init retry, a truncated init success, 16 proposals:
+        // 6 accepted, 8 MC-rejected, 2 local failures, 3 truncated, 1 infeasible.
+        let mixed = FdMcChainStateF32 {
+            initialized: 1,
+            proposals_attempted: 16,
+            proposals_accepted_mc: 6,
+            proposals_rejected_mc: 8,
+            proposals_rejected_local: 3,
+            proposals_truncated_local: 4,
+            proposals_infeasible: 1,
+            ..Default::default()
+        };
+        let c = counts(mixed, 4).unwrap();
+        assert_eq!(
+            c,
+            McLocalSolveCounts {
+                init_attempts: 2,
+                init_failures: 1,
+                proposal_solves: 16,
+                proposal_failures: 2,
+                converged: 11,
+                truncated: 4,
+                failed: 3,
+                infeasible: 1,
+            }
+        );
+        assert_eq!(c.solves(), c.converged + c.truncated + c.failed);
+
+        let all_init_failed = FdMcChainStateF32 {
+            initialized: 2,
+            proposals_rejected_local: 4,
+            ..Default::default()
+        };
+        let c = counts(all_init_failed, 4).unwrap();
+        assert_eq!((c.init_attempts, c.failed, c.converged), (4, 4, 0));
+        // A zero budget never attempts initialization.
+        let unfunded = FdMcChainStateF32 {
+            initialized: 2,
+            ..Default::default()
+        };
+        assert_eq!(counts(unfunded, 1).unwrap(), McLocalSolveCounts::default());
+        assert_eq!(
+            counts(FdMcChainStateF32::default(), 4).unwrap(),
+            McLocalSolveCounts::default()
+        );
+        // Steric v1 permits a fifth initialization solve.
+        assert!(counts(
+            FdMcChainStateF32 {
+                proposals_rejected_local: 5,
+                ..all_init_failed
+            },
+            5
+        )
+        .is_ok());
+
+        for (bad, max) in [
+            (
+                FdMcChainStateF32 {
+                    initialized: 3,
+                    ..mixed
+                },
+                4,
+            ),
+            // More MC decisions than proposals.
+            (
+                FdMcChainStateF32 {
+                    proposals_attempted: 13,
+                    ..mixed
+                },
+                4,
+            ),
+            // Fewer local rejections than proposal-level failures.
+            (
+                FdMcChainStateF32 {
+                    proposals_rejected_local: 1,
+                    ..mixed
+                },
+                4,
+            ),
+            // An initialized chain used every retry and still failed one.
+            (
+                FdMcChainStateF32 {
+                    proposals_rejected_local: 6,
+                    ..mixed
+                },
+                4,
+            ),
+            (
+                FdMcChainStateF32 {
+                    proposals_rejected_local: 5,
+                    ..all_init_failed
+                },
+                4,
+            ),
+            (
+                FdMcChainStateF32 {
+                    proposals_rejected_local: 1,
+                    initialized: 0,
+                    ..Default::default()
+                },
+                4,
+            ),
+            (
+                FdMcChainStateF32 {
+                    proposals_attempted: 1,
+                    proposals_rejected_local: 5,
+                    ..all_init_failed
+                },
+                4,
+            ),
+            // Truncation or infeasibility on more solves than were eligible.
+            (
+                FdMcChainStateF32 {
+                    proposals_truncated_local: 16,
+                    ..mixed
+                },
+                4,
+            ),
+            (
+                FdMcChainStateF32 {
+                    proposals_infeasible: 16,
+                    ..mixed
+                },
+                4,
+            ),
+            (
+                FdMcChainStateF32 {
+                    proposals_truncated_local: 1,
+                    ..all_init_failed
+                },
+                4,
+            ),
+            (
+                FdMcChainStateF32 {
+                    proposals_accepted_mc: u32::MAX,
+                    ..mixed
+                },
+                4,
+            ),
+            (mixed, 0),
+            (mixed, 6),
+        ] {
+            assert!(
+                matches!(counts(bad, max), Err(CudaError::InvalidInput(_))),
+                "{bad:?}"
+            );
+        }
+        let sum = McLocalSolveCounts::from_chain_states([&mixed, &all_init_failed], 4).unwrap();
+        assert_eq!((sum.solves(), sum.failed, sum.truncated), (22, 7, 4));
+        assert!(McLocalSolveCounts::from_chain_states([&mixed, &mixed], 0).is_err());
+    }
+
+    #[test]
     fn mc_warp_override_accepts_only_documented_values() {
         use std::ffi::OsStr;
 
@@ -1317,13 +2024,33 @@ mod tests {
     fn mc_auto_warps_use_active_chains_and_blackwell_sm_count() {
         let auto = McWarpPolicy::Auto;
         let device = (12, 100);
+        for atoms in [1, 31, 32, 64] {
+            assert_eq!(auto.select(device, atoms, 0, 1024), McChunkMode::Warp4);
+        }
+        for (shape, atoms, chains) in [
+            (device, 65, 1024),
+            (device, 32, 1023),
+            (device, 32, 1025),
+            ((9, 100), 32, 1024),
+            ((12, 0), 32, 1024),
+        ] {
+            assert_eq!(auto.select(shape, atoms, 8, chains), McChunkMode::Legacy);
+        }
+        assert_eq!(
+            McWarpPolicy::Fixed(McChunkMode::Legacy).select(device, 32, 8, 1024),
+            McChunkMode::Legacy
+        );
         assert_eq!(auto.select(device, 32, 8, 1), McChunkMode::Warp2);
         assert_eq!(auto.select(device, 32, 8, 396), McChunkMode::Warp2);
         assert_eq!(auto.select(device, 32, 8, 397), McChunkMode::Legacy);
         assert_eq!(auto.select(device, 64, 8, 396), McChunkMode::Warp2);
         assert_eq!(auto.select(device, 65, 8, 396), McChunkMode::Legacy);
         assert_eq!(auto.select(device, 32, 8, 0), McChunkMode::Legacy);
-        assert_eq!(auto.select(device, 31, 8, 8), McChunkMode::Legacy);
+        assert_eq!(auto.select(device, 31, 8, 8), McChunkMode::Warp2);
+        assert_eq!(auto.select(device, 12, 1, 64), McChunkMode::Warp2);
+        assert_eq!(auto.select(device, 12, 1, 397), McChunkMode::Legacy);
+        assert_eq!(auto.select((9, 100), 12, 1, 64), McChunkMode::Legacy);
+        assert_eq!(auto.select(device, 0, 0, 64), McChunkMode::Legacy);
         assert_eq!(auto.select(device, 32, 7, 8), McChunkMode::Legacy);
         assert_eq!(auto.select((12, 2), 32, 8, 8), McChunkMode::Legacy);
         assert_eq!(auto.select((12, 0), 32, 8, 8), McChunkMode::Legacy);
@@ -1337,6 +2064,337 @@ mod tests {
             McWarpPolicy::Fixed(McChunkMode::Warp8).select((9, 100), 1, 0, 8),
             McChunkMode::Warp8
         );
+    }
+
+    #[test]
+    fn ordered_pair_stage_spans_cover_every_chain_and_tile_slot() {
+        // One addressable element even without pairs, and the exact product
+        // otherwise: three planes of `pairs` floats per chain.
+        assert_eq!(ordered_pair_stage_elements(1024, 0), Some(1));
+        assert_eq!(ordered_pair_stage_elements(0, 256), Some(1));
+        assert_eq!(ordered_pair_stage_elements(1, 1), Some(3));
+        assert_eq!(ordered_pair_stage_elements(1024, 256), Some(786_432));
+        assert_eq!(ordered_pair_stage_elements(usize::MAX, 2), None);
+        assert_eq!(ordered_pair_stage_elements(usize::MAX / 2, 3), None);
+
+        // Monotone in both arguments, which is what makes a workspace sized
+        // from `max_chains` and the immutable pair capacity sufficient for
+        // every smaller active launch and every rebound ligand.
+        let capacity = ordered_pair_stage_elements(64, 40).unwrap();
+        for chains in 1..=64usize {
+            for pairs in 0..=40usize {
+                let needed = ordered_pair_stage_elements(chains, pairs).unwrap();
+                assert!(
+                    needed <= capacity,
+                    "chains={chains} pairs={pairs}: {needed} > {capacity}"
+                );
+            }
+        }
+
+        // Independent oracle for the device indexing: chain-major spans of
+        // three planes, each lane walking its own tile-strided pair slots.
+        for (chains, pairs) in [(1usize, 1usize), (3, 7), (5, 64), (2, 97)] {
+            let total = ordered_pair_stage_elements(chains, pairs).unwrap();
+            let mut writes = vec![0u32; total];
+            for chain in 0..chains {
+                let base = chain * 3 * pairs;
+                for lane in 0..32usize {
+                    let mut k = lane;
+                    while k - lane < pairs {
+                        if k < pairs {
+                            for plane in 0..3usize {
+                                writes[base + plane * pairs + k] += 1;
+                            }
+                        }
+                        k += 32;
+                    }
+                }
+            }
+            assert!(
+                writes.iter().all(|&n| n == 1),
+                "chains={chains} pairs={pairs} staging coverage: {writes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_workspace_estimate_excludes_the_ordered_pair_stage() {
+        type Estimate = fn(usize, usize, usize, usize, usize) -> Option<u64>;
+        let default: Estimate = GpuMcWorkspace::estimate_workspace_device_bytes;
+        let ordered: Estimate = GpuMcWorkspace::estimate_ordered_workspace_device_bytes;
+
+        // Bytes of the estimator before ordered staging existed.
+        assert_eq!(default(1, 1, 0, 0, 0), Some(1_128));
+        assert_eq!(default(1024, 30, 6, 60, 128), Some(2_517_412));
+        // Pairs cost only their descriptors in the default workspace.
+        assert_eq!(
+            default(1024, 30, 6, 60, 256).unwrap() - default(1024, 30, 6, 60, 128).unwrap(),
+            (128 * size_of::<FdIntraPairU32>()) as u64
+        );
+
+        // The ordered workspace adds exactly three f32 planes per chain and one
+        // torsion plan of 1 + 6 + 2 * 60 words.
+        for (chains, pairs, stage) in [(1, 0, 4), (1, 1, 12), (1024, 128, 1_572_864)] {
+            assert_eq!(
+                ordered(chains, 30, 6, 60, pairs).unwrap(),
+                default(chains, 30, 6, 60, pairs).unwrap() + stage + 127 * 4
+            );
+        }
+        // Without joints the plan is its round count alone.
+        assert_eq!(
+            ordered(1, 1, 0, 0, 0).unwrap(),
+            default(1, 1, 0, 0, 0).unwrap() + 4 + 4
+        );
+
+        // Both are checked, including a staging term that alone overflows.
+        assert!(default(usize::MAX, 1, 0, 1, 1).is_none());
+        assert!(ordered(usize::MAX, 1, 0, 1, 1).is_none());
+        assert!(default(1 << 20, 1, 0, 1, 1 << 42).is_some());
+        assert!(ordered(1 << 20, 1, 0, 1, 1 << 42).is_none());
+    }
+
+    fn joint(parent: u32, child: u32, moving: &[u32]) -> crate::TorsionJointDesc {
+        crate::TorsionJointDesc {
+            parent_atom: parent,
+            child_atom: child,
+            moving_atoms: moving.to_vec(),
+        }
+    }
+
+    /// Item lists of each round, after checking the fixed parts of the layout.
+    fn plan_rounds(joints: &[crate::TorsionJointDesc]) -> Vec<Vec<(u32, u32)>> {
+        let nt = joints.len();
+        let total: usize = joints.iter().map(|j| j.moving_atoms.len()).sum();
+        let plan = torsion_plan(joints).unwrap();
+        assert_eq!(plan.len(), 1 + nt + 2 * total);
+        assert_eq!(Some(plan.len()), torsion_plan_words(nt, total));
+        let rounds = plan[0] as usize;
+        assert!(rounds <= nt);
+        assert!(plan[1 + rounds..1 + nt].iter().all(|&end| end == 0));
+        let items = &plan[1 + nt..];
+        let mut begin = 0;
+        let out = plan[1..=rounds]
+            .iter()
+            .map(|&end| {
+                let end = end as usize;
+                assert!(end > begin);
+                let round = items[2 * begin..2 * end]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[joint, atom]| (joint, atom))
+                    .collect();
+                begin = end;
+                round
+            })
+            .collect();
+        assert_eq!(begin, total);
+        out
+    }
+
+    fn items(joint: u32, atoms: std::ops::Range<u32>) -> Vec<(u32, u32)> {
+        atoms.map(|atom| (joint, atom)).collect()
+    }
+
+    #[test]
+    fn torsion_plan_keeps_empty_joint_validation_in_serial_order() {
+        let joints = [joint(0, 1, &[1]), joint(2, 3, &[])];
+        let plan = uploadable_torsion_plan(&joints).unwrap();
+        assert_eq!(plan.len(), 5);
+        assert_eq!(plan[0], 0);
+        assert_eq!(uploadable_torsion_plan(&joints[..1]).unwrap()[0], 1);
+    }
+
+    #[test]
+    fn torsion_plan_orders_by_level_then_joint_keeping_atom_order() {
+        assert_eq!(torsion_plan(&[]), Some(vec![0]));
+        // Joint 1 is nested in joint 0; joint 2 is disjoint from both.
+        let joints = [
+            joint(0, 1, &[3, 1, 2]),
+            joint(1, 2, &[3, 2]),
+            joint(0, 4, &[5, 4]),
+        ];
+        assert_eq!(
+            torsion_plan(&joints).unwrap(),
+            [2, 5, 7, 0, 0, 3, 0, 1, 0, 2, 2, 5, 2, 4, 1, 3, 1, 2]
+        );
+        // Each conflict rule on its own: shared atom, moved parent, moved
+        // child, in either direction.
+        for pair in [
+            [joint(0, 1, &[2]), joint(3, 4, &[2])],
+            [joint(0, 1, &[3]), joint(3, 4, &[5])],
+            [joint(0, 1, &[4]), joint(3, 4, &[5])],
+            [joint(0, 1, &[2]), joint(2, 4, &[5])],
+            [joint(0, 1, &[2]), joint(3, 2, &[5])],
+        ] {
+            assert_eq!(plan_rounds(&pair).len(), 2, "{pair:?}");
+        }
+        // A shared axis that neither joint moves is not a conflict.
+        assert_eq!(
+            plan_rounds(&[joint(0, 1, &[2]), joint(0, 1, &[3])]).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn torsion_plan_packs_whole_joints_into_warp_sized_rounds() {
+        let span = |parent: u32, first: u32, len: u32| {
+            let moving: Vec<u32> = (first..first + len).collect();
+            joint(parent, parent + 1, &moving)
+        };
+        // Independent joints: 16 + 16 fills a round, 33 is alone, 1 + 31 fills
+        // the next and the last one spills over.
+        let joints = [
+            span(0, 100, 16),
+            span(2, 200, 16),
+            span(4, 300, 33),
+            span(6, 400, 1),
+            span(8, 500, 31),
+            span(10, 600, 1),
+        ];
+        assert_eq!(
+            plan_rounds(&joints),
+            [
+                [items(0, 100..116), items(1, 200..216)].concat(),
+                items(2, 300..333),
+                [items(3, 400..401), items(4, 500..531)].concat(),
+                items(5, 600..601),
+            ]
+        );
+        // Zero-length joints emit nothing and neither open nor split a round.
+        let empty = joint(20, 21, &[]);
+        assert!(plan_rounds(&[empty.clone(), empty.clone()]).is_empty());
+        assert_eq!(
+            plan_rounds(&[span(0, 100, 2), empty.clone(), span(2, 200, 2)]),
+            [[items(0, 100..102), items(2, 200..202)].concat()]
+        );
+        // They do take part in levelling: joint 1 sits above joint 0, which
+        // moves its axis, and joint 2 moves that axis too.
+        assert_eq!(
+            plan_rounds(&[span(0, 20, 1), empty, joint(4, 5, &[21])]),
+            [items(0, 20..21), items(2, 21..22)]
+        );
+    }
+
+    #[test]
+    fn torsion_plan_rounds_reproduce_sequential_joint_order() {
+        // Symbolic positions: applying a joint to an atom mixes the atom with
+        // both axis atoms, so reordering dependent work changes a term.
+        fn apply(state: &[u64], joint: u32, atom: u32, j: &crate::TorsionJointDesc) -> u64 {
+            [
+                u64::from(joint),
+                state[atom as usize],
+                state[j.parent_atom as usize],
+                state[j.child_atom as usize],
+            ]
+            .iter()
+            .fold(0x243f_6a88_85a3_08d3, |h, &v| {
+                let mut x = h ^ v;
+                splitmix64(&mut x)
+            })
+        }
+        let mut seed = 0x5eed_u64;
+        for case in 0..200u32 {
+            // A random tree of atoms; each joint moves the subtree of its child.
+            let atoms = 2 + case % 90;
+            let parents: Vec<u32> = (0..atoms)
+                .map(|a| match a {
+                    0 => 0,
+                    _ => (splitmix64(&mut seed) % u64::from(a)) as u32,
+                })
+                .collect();
+            let joints: Vec<_> = (1..atoms)
+                .filter(|_| !splitmix64(&mut seed).is_multiple_of(3))
+                .map(|child| {
+                    let below = |mut a: u32| {
+                        while a > child {
+                            a = parents[a as usize];
+                        }
+                        a == child
+                    };
+                    let moving: Vec<u32> = (0..atoms).filter(|&a| below(a)).collect();
+                    joint(parents[child as usize], child, &moving)
+                })
+                .collect();
+            let start: Vec<u64> = (0..u64::from(atoms)).collect();
+
+            let mut sequential = start.clone();
+            for (i, j) in (0..).zip(&joints) {
+                let before = sequential.clone();
+                for &a in &j.moving_atoms {
+                    sequential[a as usize] = apply(&before, i, a, j);
+                }
+            }
+
+            let rounds = plan_rounds(&joints);
+            let mut scheduled = start;
+            for round in &rounds {
+                let first = round[0].0;
+                assert!(round.len() <= 32 || round.iter().all(|item| item.0 == first));
+                let before = scheduled.clone();
+                let mut written = std::collections::BTreeSet::new();
+                for &(i, a) in round {
+                    assert!(written.insert(a), "case {case}: atom written twice");
+                    scheduled[a as usize] = apply(&before, i, a, &joints[i as usize]);
+                }
+            }
+            assert_eq!(scheduled, sequential, "case {case}");
+
+            // Every (joint, atom) entry exactly once, in per-joint order.
+            for (i, j) in (0..).zip(&joints) {
+                let got: Vec<u32> = rounds
+                    .iter()
+                    .flatten()
+                    .filter(|item| item.0 == i)
+                    .map(|item| item.1)
+                    .collect();
+                assert_eq!(got, j.moving_atoms, "case {case} joint {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn torsion_plan_capacity_covers_every_fitting_ligand_and_is_checked() {
+        // `fits_ligand` bounds joints and total moving atoms independently.
+        let capacity = torsion_plan_words(8, 64).unwrap();
+        for torsions in 0..=8 {
+            for moving in 0..=64 {
+                assert!(torsion_plan_words(torsions, moving).unwrap() <= capacity);
+            }
+        }
+        assert_eq!(torsion_plan_words(0, 0), Some(1));
+        assert_eq!(torsion_plan_words(0, usize::MAX / 2 + 1), None);
+        assert_eq!(torsion_plan_words(usize::MAX, 0), None);
+        assert_eq!(torsion_plan_words(1, usize::MAX / 2), None);
+        let estimate = GpuMcWorkspace::estimate_ordered_workspace_device_bytes;
+        assert!(estimate(1, 1, 0, usize::MAX / 4, 0).is_none());
+    }
+
+    #[test]
+    fn only_the_ordered_launch_can_request_pair_staging() {
+        // The private policy bit is rejected in any public parameter, and the
+        // separate OPT-01 experiment encodes different private bits, so no
+        // other launch can turn the deferred staging path on.
+        let reserved = crate::LocalOptVariantParams {
+            lbfgs_history: ORDERED_PAIR_FLAG | 1,
+            ..Default::default()
+        };
+        assert!(reserved
+            .validate(
+                CudaLocalOptimizerVariant::Opt00Bfgs,
+                &crate::LocalOptOptions::default()
+            )
+            .is_err());
+        for normalize_first in [false, true] {
+            for rechart in [false, true] {
+                let flags = crate::Opt01Trial {
+                    normalize_first,
+                    rechart,
+                }
+                .flags();
+                assert_eq!(flags & ORDERED_PAIR_FLAG, 0);
+            }
+        }
     }
 
     #[test]
@@ -1584,6 +2642,101 @@ mod tests {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_mc_rebind_requires_settlement_capacity_and_fresh_seeds() {
+        let session = crate::CudaSession::new(0).unwrap();
+        let (grid, small, pose) = live_mc_fixture(&session);
+        let (other, _, _) = live_mc_fixture(&session);
+        let w = grid.profile().default_weights();
+        let mut large = small.clone();
+        large.atoms.push(large.atoms[0]);
+        large.atoms[1].ref_x = 0.6;
+        large.pivot_ref[0] = 0.3;
+        let mut ws = GpuMcWorkspace::new_rust(&grid, &large, w, 4).unwrap();
+        let starts = vec![pose; 4];
+        let opts = McChunkOptions {
+            chunk_steps: 2,
+            ..Default::default()
+        };
+        ws.init_chains(&starts, 2, 3, None).unwrap();
+        let stale = ws.launch_chunk(&grid, opts).unwrap();
+        assert!(!ws.fits_ligand(&grid, &small, w, 4));
+        ws.abort_in_flight().unwrap();
+        assert!(!ws.fits_ligand(&other, &small, w, 4));
+        assert!(!ws.fits_ligand(&grid, &small, w, 3));
+        for ligand in [&small, &large, &small] {
+            ws = ws.rebind_ligand(&grid, ligand, w, 4).unwrap();
+            assert!(ws.launch_chunk(&grid, opts).is_err());
+            let mut fresh = GpuMcWorkspace::new_rust(&grid, ligand, w, 4).unwrap();
+            assert_eq!(
+                fresh.fits_ligand(&grid, &large, w, 4),
+                ligand.atoms.len() == 2
+            );
+            for slot in [&mut ws, &mut fresh] {
+                slot.init_chains(&starts, 42, 17, None).unwrap();
+            }
+            assert_eq!(
+                ws.run_chunk(&grid, opts).unwrap().chains,
+                fresh.run_chunk(&grid, opts).unwrap().chains
+            );
+        }
+        assert!(ws.finish_chunk(stale).is_err());
+        ws.poisoned = true;
+        assert!(!ws.fits_ligand(&grid, &small, w, 4));
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_mc_snapshot_is_queued_before_finish_and_abort_preserves_progress() {
+        use crate::driver::copy_trace::take;
+        let session = crate::CudaSession::new(0).unwrap();
+        let (grid, ligand, pose) = live_mc_fixture(&session);
+        let make = || {
+            let mut ws =
+                GpuMcWorkspace::new_rust(&grid, &ligand, grid.profile().default_weights(), 1024)
+                    .unwrap();
+            ws.init_chains(&vec![pose.clone(); 1024], 42, 17, None)
+                .unwrap();
+            ws
+        };
+        let opts = McChunkOptions {
+            chunk_steps: 1,
+            ..Default::default()
+        };
+        let mut reference = make();
+        let first = reference.run_chunk(&grid, opts).unwrap();
+        let expected = reference.run_chunk(&grid, opts).unwrap();
+        let mut ws = make();
+        let _ = take();
+        let pending = ws.launch_chunk(&grid, opts).unwrap();
+        let _ = crate::driver::copy_trace::take_activity();
+        let _ready = pending.snapshot_ready().unwrap();
+        let copies = take();
+        assert_eq!(crate::driver::copy_trace::take_activity().event_syncs, 0);
+        assert_eq!(
+            copies.async_dtoh_bytes,
+            first.successful_buffer_traffic().unwrap().dtoh_bytes
+        );
+        assert_eq!(copies.async_dtoh_copies, 5); // no torsions
+        assert!(ws.launch_chunk(&grid, opts).is_err());
+        ws.abort_in_flight().unwrap();
+        assert!(ws.finish_chunk(pending).is_err());
+        let next = ws.launch_chunk(&grid, opts).unwrap();
+        let _ = take();
+        let _ = crate::driver::copy_trace::take_activity();
+        let actual = ws.finish_chunk(next).unwrap();
+        assert_eq!(crate::driver::copy_trace::take_activity().event_syncs, 0);
+        assert_eq!(take().async_dtoh_copies, 0);
+        assert_eq!(actual.chains, expected.chains);
+        assert!(actual.dtoh_ms.is_finite() && actual.dtoh_ms >= 0.0);
+        drop(ws.launch_chunk(&grid, opts).unwrap());
+        ws.abort_in_flight().unwrap();
+        assert!(!ws.in_flight && !ws.poisoned);
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
     fn live_mc_workspace_drains_in_flight_on_drop_and_respects_stop_submissions() {
         let session = crate::CudaSession::new(0).unwrap();
         let (grid, ligand, pose) = live_mc_fixture(&session);
@@ -1712,7 +2865,14 @@ mod tests {
                     McWarpPolicy::Fixed(mode),
                 )
                 .unwrap();
+                let _ = crate::driver::copy_trace::take();
                 ws.init_chains(&poses, 42, 1234, Some(1024)).unwrap();
+                let init = crate::driver::copy_trace::take();
+                assert_eq!(init.sync_htod_copies, 0);
+                assert_eq!(
+                    init.async_htod_copies,
+                    if num_torsions == 0 { 5 } else { 7 }
+                );
                 let options = McChunkOptions {
                     optimizer,
                     local_opt: LocalOptOptions {

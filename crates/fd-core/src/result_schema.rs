@@ -1172,166 +1172,70 @@ pub struct RegisteredScoreTerm {
     pub unit: &'static str,
 }
 
+const fn energy(term_id: &'static str) -> RegisteredScoreTerm {
+    RegisteredScoreTerm {
+        term_id,
+        unit: "kcal/mol",
+    }
+}
+
+const fn count(term_id: &'static str) -> RegisteredScoreTerm {
+    RegisteredScoreTerm {
+        term_id,
+        unit: "count",
+    }
+}
+
+const fn dimensionless(term_id: &'static str) -> RegisteredScoreTerm {
+    RegisteredScoreTerm {
+        term_id,
+        unit: "dimensionless",
+    }
+}
+
 const VINA_LIKE_TERMS: &[RegisteredScoreTerm] = &[
-    RegisteredScoreTerm {
-        term_id: "inter",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "intra",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "intra_reference",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "torsion",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "box_penalty",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "constraint_penalty",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "restraint_penalty",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "conformational_divisor",
-        unit: "dimensionless",
-    },
-    RegisteredScoreTerm {
-        term_id: "rotational_weight",
-        unit: "dimensionless",
-    },
-    RegisteredScoreTerm {
-        term_id: "vina_effective_torsions",
-        unit: "count",
-    },
-    RegisteredScoreTerm {
-        term_id: "active_torsion_count",
-        unit: "count",
-    },
-    RegisteredScoreTerm {
-        term_id: "reported_torsdof",
-        unit: "count",
-    },
-    RegisteredScoreTerm {
-        term_id: "receptor_strain",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "solvation",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "gauss1",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "gauss2",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "repulsion",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "hydrophobic",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "hydrogen",
-        unit: "kcal/mol",
-    },
+    energy("inter"),
+    energy("intra"),
+    energy("intra_reference"),
+    energy("torsion"),
+    energy("box_penalty"),
+    energy("constraint_penalty"),
+    energy("restraint_penalty"),
+    dimensionless("conformational_divisor"),
+    dimensionless("rotational_weight"),
+    count("vina_effective_torsions"),
+    count("active_torsion_count"),
+    count("reported_torsdof"),
+    energy("receptor_strain"),
+    energy("solvation"),
+    energy("gauss1"),
+    energy("gauss2"),
+    energy("repulsion"),
+    energy("hydrophobic"),
+    energy("hydrogen"),
 ];
 
 const AD4_TERMS: &[RegisteredScoreTerm] = &[
-    RegisteredScoreTerm {
-        term_id: "inter",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "intra",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "intra_reference",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "torsion",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "box_penalty",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "constraint_penalty",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "restraint_penalty",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "conformational_divisor",
-        unit: "dimensionless",
-    },
-    RegisteredScoreTerm {
-        term_id: "rotational_weight",
-        unit: "dimensionless",
-    },
-    RegisteredScoreTerm {
-        term_id: "vina_effective_torsions",
-        unit: "count",
-    },
-    RegisteredScoreTerm {
-        term_id: "active_torsion_count",
-        unit: "count",
-    },
-    RegisteredScoreTerm {
-        term_id: "reported_torsdof",
-        unit: "count",
-    },
-    RegisteredScoreTerm {
-        term_id: "receptor_strain",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "vdw",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "constraint_penalty",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "torsion_count",
-        unit: "count",
-    },
-    RegisteredScoreTerm {
-        term_id: "torsional_weight",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "hbond",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "elec",
-        unit: "kcal/mol",
-    },
-    RegisteredScoreTerm {
-        term_id: "desolv",
-        unit: "kcal/mol",
-    },
+    energy("inter"),
+    energy("intra"),
+    energy("intra_reference"),
+    energy("torsion"),
+    energy("box_penalty"),
+    energy("constraint_penalty"),
+    energy("restraint_penalty"),
+    dimensionless("conformational_divisor"),
+    dimensionless("rotational_weight"),
+    count("vina_effective_torsions"),
+    count("active_torsion_count"),
+    count("reported_torsdof"),
+    energy("receptor_strain"),
+    energy("vdw"),
+    energy("constraint_penalty"),
+    count("torsion_count"),
+    energy("torsional_weight"),
+    energy("hbond"),
+    energy("elec"),
+    energy("desolv"),
 ];
 
 /// Returns the registered term/unit table for a known empirical scoring profile.

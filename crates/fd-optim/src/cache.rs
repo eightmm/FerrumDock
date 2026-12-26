@@ -1,34 +1,11 @@
-//! Persistent hierarchical cache primitives (P1 #13).
-//!
-//! Keys are parent-chained SHA-256 digests over length-prefixed, tagged fields,
-//! so invalidating a parent invalidates every child. Entries are a versioned
-//! little-endian container with a trailing SHA-256 over all preceding bytes.
-//! There are three persistable levels. Device-resident (VRAM) state is rebuilt
-//! per process and has no persisted level by design.
-//!
-//! A damaged, truncated, mismatched or wrong-schema file is reported as
-//! [`CacheLookup::Corrupt`]; it is never returned as data and never silently
-//! treated as absent. Callers choose to rebuild and overwrite it.
-//!
-//! The cache stores bytes and never changes what a computation returns. A
-//! cache key authenticates inputs, not producers: it is not a defense against
-//! an attacker who can write the cache directory.
-
-use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+//! Domain-separated keys and byte-stream digests used by screen journals.
+//! The original tags, lengths, levels and version are part of resume identity.
 
 use fd_core::sha256::Sha256;
+use std::fmt;
+use std::io::{self, Read};
 
-/// Version of the key derivation and the entry container. Bump on any change
-/// to either; old entries then fail as [`CacheError::SchemaMismatch`].
 pub const CACHE_SCHEMA_VERSION: u32 = 1;
-const ENTRY_MAGIC: &[u8; 8] = b"FDCACHE\x01";
-/// Upper bound on a single payload accepted by decode and put.
-pub const MAX_PAYLOAD_BYTES: u64 = 1 << 32;
 
 // ---------------------------------------------------------------- SHA-256
 
@@ -69,10 +46,19 @@ fn hex_val(c: u8) -> Option<u8> {
 
 impl fmt::Display for Digest256 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for b in self.0 {
-            write!(f, "{b:02x}")?;
-        }
-        Ok(())
+        let hex = fd_core::sha256::lower_hex(&self.0);
+        f.write_str(std::str::from_utf8(&hex).expect("ASCII hex"))
+    }
+}
+
+#[test]
+fn digest_display_matches_two_digit_hex_for_every_byte() {
+    for start in (0..256).step_by(32) {
+        let bytes = std::array::from_fn(|i| (start + i) as u8);
+        let digest = Digest256::from_bytes(bytes);
+        let expected: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(digest.to_string(), expected);
+        assert_eq!(Digest256::from_hex(&expected), Some(digest));
     }
 }
 
@@ -101,83 +87,20 @@ pub fn sha256_reader(mut reader: impl Read) -> io::Result<Digest256> {
     }
 }
 
-// ------------------------------------------------------------------ errors
-
 #[derive(Debug)]
 pub enum CacheError {
-    Io(io::Error),
-    /// The key field is not usable (for example a non-finite float).
     InvalidKeyField(&'static str),
-    SchemaMismatch {
-        found: u32,
-        expected: u32,
-    },
-    PayloadTooLarge {
-        bytes: u64,
-        limit: u64,
-    },
-    /// Eviction or lookup met a path that is not a regular cache file.
-    UnexpectedPath(PathBuf),
 }
 
 impl fmt::Display for CacheError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "cache I/O error: {e}"),
-            Self::InvalidKeyField(t) => write!(f, "invalid cache key field `{t}`"),
-            Self::SchemaMismatch { found, expected } => {
-                write!(f, "cache schema {found} != expected {expected}")
-            }
-            Self::PayloadTooLarge { bytes, limit } => {
-                write!(f, "cache payload {bytes} bytes exceeds limit {limit}")
-            }
-            Self::UnexpectedPath(p) => write!(f, "unexpected cache path {}", p.display()),
-        }
+        let Self::InvalidKeyField(tag) = self;
+        write!(f, "invalid cache key field `{tag}`")
     }
 }
-
 impl std::error::Error for CacheError {}
 
-impl From<io::Error> for CacheError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-/// Why a stored entry was rejected.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CorruptReason {
-    BadMagic,
-    Truncated,
-    TrailingBytes,
-    ChecksumMismatch,
-    SchemaMismatch { found: u32, expected: u32 },
-    KeyMismatch,
-    LevelMismatch,
-    InvalidField(&'static str),
-}
-
-/// Result of a lookup. `Corrupt` is distinct from `Miss` on purpose.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CacheLookup {
-    Hit(CacheEntry),
-    Miss,
-    Corrupt(CorruptReason),
-}
-
-/// What happened for one level of a build-or-load, for run manifests.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CacheOutcome {
-    Hit,
-    Miss,
-    /// A rejected entry was replaced with a freshly built one.
-    Rebuilt,
-}
-
-// --------------------------------------------------------------- key chain
-
-/// Persistable levels. Device state is intentionally absent: it lives in
-/// VRAM for one process only.
+/// Domain tags in the v1 key encoding, not on-disk cache stores.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CacheLevel {
     /// Raw input bytes to a parsed/prepared representation.
@@ -194,21 +117,6 @@ impl CacheLevel {
             Self::Input => 1,
             Self::Chemistry => 2,
             Self::Grid => 3,
-        }
-    }
-    const fn dir(self) -> &'static str {
-        match self {
-            Self::Input => "input",
-            Self::Chemistry => "chemistry",
-            Self::Grid => "grid",
-        }
-    }
-    fn from_code(code: u8) -> Option<Self> {
-        match code {
-            1 => Some(Self::Input),
-            2 => Some(Self::Chemistry),
-            3 => Some(Self::Grid),
-            _ => None,
         }
     }
 }
@@ -263,470 +171,5 @@ impl CacheKeyBuilder {
     }
     pub fn finish(self) -> Digest256 {
         Digest256(self.hasher.finish())
-    }
-}
-
-// ------------------------------------------------------------------ entries
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CacheEntry {
-    pub level: CacheLevel,
-    pub key: Digest256,
-    pub parent: Option<Digest256>,
-    pub payload: Vec<u8>,
-}
-
-impl CacheEntry {
-    /// `magic | schema u32 | level u8 | key | has_parent u8 | parent? |
-    /// payload_len u64 | payload | sha256(all preceding bytes)`, little endian.
-    pub fn encode(&self) -> Result<Vec<u8>, CacheError> {
-        let len = self.payload.len() as u64;
-        if len > MAX_PAYLOAD_BYTES {
-            return Err(CacheError::PayloadTooLarge {
-                bytes: len,
-                limit: MAX_PAYLOAD_BYTES,
-            });
-        }
-        let mut out = Vec::with_capacity(self.payload.len() + 128);
-        out.extend_from_slice(ENTRY_MAGIC);
-        out.extend_from_slice(&CACHE_SCHEMA_VERSION.to_le_bytes());
-        out.push(self.level.code());
-        out.extend_from_slice(self.key.as_bytes());
-        match &self.parent {
-            Some(p) => {
-                out.push(1);
-                out.extend_from_slice(p.as_bytes());
-            }
-            None => out.push(0),
-        }
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&self.payload);
-        let digest = sha256(&out);
-        out.extend_from_slice(digest.as_bytes());
-        Ok(out)
-    }
-
-    /// Validate structure and checksum. Key/level binding to the request is
-    /// checked by the caller ([`DiskCache::get`]).
-    pub fn decode(bytes: &[u8]) -> Result<Self, CorruptReason> {
-        if bytes.len() < ENTRY_MAGIC.len() || &bytes[..ENTRY_MAGIC.len()] != ENTRY_MAGIC {
-            return Err(CorruptReason::BadMagic);
-        }
-        if bytes.len() < 8 + 4 + 1 + 32 + 1 + 8 + 32 {
-            return Err(CorruptReason::Truncated);
-        }
-        let (body, sum) = bytes.split_at(bytes.len() - 32);
-        if sha256(body).as_bytes() != sum {
-            // A short file can fail the checksum before the length check
-            // below; report the structural cause when it is evident.
-            return Err(CorruptReason::ChecksumMismatch);
-        }
-        let mut r = Reader::new(body);
-        r.take(8).map_err(|_| CorruptReason::Truncated)?;
-        let schema = r.u32().map_err(|_| CorruptReason::Truncated)?;
-        if schema != CACHE_SCHEMA_VERSION {
-            return Err(CorruptReason::SchemaMismatch {
-                found: schema,
-                expected: CACHE_SCHEMA_VERSION,
-            });
-        }
-        let level = r
-            .u8()
-            .ok()
-            .and_then(CacheLevel::from_code)
-            .ok_or(CorruptReason::InvalidField("level"))?;
-        let key = r.digest().map_err(|_| CorruptReason::Truncated)?;
-        let parent = match r.u8().map_err(|_| CorruptReason::Truncated)? {
-            0 => None,
-            1 => Some(r.digest().map_err(|_| CorruptReason::Truncated)?),
-            _ => return Err(CorruptReason::InvalidField("has_parent")),
-        };
-        let len = r.u64().map_err(|_| CorruptReason::Truncated)?;
-        if len > MAX_PAYLOAD_BYTES {
-            return Err(CorruptReason::InvalidField("payload_len"));
-        }
-        let len = usize::try_from(len).map_err(|_| CorruptReason::InvalidField("payload_len"))?;
-        let payload = r.take(len).map_err(|_| CorruptReason::Truncated)?.to_vec();
-        if r.remaining() != 0 {
-            return Err(CorruptReason::TrailingBytes);
-        }
-        Ok(Self {
-            level,
-            key,
-            parent,
-            payload,
-        })
-    }
-}
-
-// ------------------------------------------------------------------- store
-
-pub trait CacheStore: Send + Sync {
-    fn get(&self, level: CacheLevel, key: &Digest256) -> Result<CacheLookup, CacheError>;
-    fn put(&self, entry: &CacheEntry) -> Result<(), CacheError>;
-    fn evict(&self, policy: &EvictionPolicy) -> Result<EvictionReport, CacheError>;
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EvictionPolicy {
-    pub max_bytes: u64,
-    pub max_age: Option<Duration>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct EvictionReport {
-    pub removed_files: usize,
-    pub removed_bytes: u64,
-    pub remaining_bytes: u64,
-}
-
-/// `root/<level>/<first-2-hex>/<64-hex>.fdc`. Writes are temp file, fsync,
-/// rename, so a reader sees the old file or the complete new one.
-#[derive(Clone, Debug)]
-pub struct DiskCache {
-    root: PathBuf,
-}
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-const ENTRY_EXT: &str = "fdc";
-
-impl DiskCache {
-    pub fn open(root: impl Into<PathBuf>) -> Result<Self, CacheError> {
-        let root = root.into();
-        fs::create_dir_all(&root)?;
-        Ok(Self { root })
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    fn entry_path(&self, level: CacheLevel, key: &Digest256) -> PathBuf {
-        let hex = key.to_string();
-        self.root
-            .join(level.dir())
-            .join(&hex[..2])
-            .join(format!("{hex}.{ENTRY_EXT}"))
-    }
-
-    /// Return the cached payload or build, store and return it.
-    /// A corrupt entry is replaced and reported as [`CacheOutcome::Rebuilt`].
-    pub fn get_or_build<F>(
-        &self,
-        level: CacheLevel,
-        key: &Digest256,
-        parent: Option<Digest256>,
-        build: F,
-    ) -> Result<(Vec<u8>, CacheOutcome), CacheError>
-    where
-        F: FnOnce() -> Result<Vec<u8>, CacheError>,
-    {
-        let outcome = match self.get(level, key)? {
-            CacheLookup::Hit(entry) => return Ok((entry.payload, CacheOutcome::Hit)),
-            CacheLookup::Miss => CacheOutcome::Miss,
-            CacheLookup::Corrupt(_) => CacheOutcome::Rebuilt,
-        };
-        let payload = build()?;
-        self.put(&CacheEntry {
-            level,
-            key: *key,
-            parent,
-            payload: payload.clone(),
-        })?;
-        Ok((payload, outcome))
-    }
-
-    fn collect_files(&self) -> Result<Vec<(PathBuf, u64, SystemTime)>, CacheError> {
-        let mut files = Vec::new();
-        for level in [CacheLevel::Input, CacheLevel::Chemistry, CacheLevel::Grid] {
-            let ldir = self.root.join(level.dir());
-            let Ok(shards) = fs::read_dir(&ldir) else {
-                continue;
-            };
-            for shard in shards {
-                let shard = shard?.path();
-                if !shard.is_dir() {
-                    return Err(CacheError::UnexpectedPath(shard));
-                }
-                for f in fs::read_dir(&shard)? {
-                    let f = f?;
-                    let path = f.path();
-                    let meta = f.metadata()?;
-                    if !meta.is_file() {
-                        return Err(CacheError::UnexpectedPath(path));
-                    }
-                    if path.extension().and_then(|e| e.to_str()) != Some(ENTRY_EXT) {
-                        // Leftover temp files are excluded from eviction accounting.
-                        continue;
-                    }
-                    files.push((path, meta.len(), meta.modified()?));
-                }
-            }
-        }
-        Ok(files)
-    }
-}
-
-impl CacheStore for DiskCache {
-    fn get(&self, level: CacheLevel, key: &Digest256) -> Result<CacheLookup, CacheError> {
-        let path = self.entry_path(level, key);
-        let mut file = match File::open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(CacheLookup::Miss),
-            Err(e) => return Err(e.into()),
-        };
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(CacheError::UnexpectedPath(path));
-        }
-        if meta.len() > MAX_PAYLOAD_BYTES + 256 {
-            return Ok(CacheLookup::Corrupt(CorruptReason::InvalidField(
-                "file_len",
-            )));
-        }
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.read_to_end(&mut bytes)?;
-        drop(file);
-        let entry = match CacheEntry::decode(&bytes) {
-            Ok(e) => e,
-            Err(reason) => return Ok(CacheLookup::Corrupt(reason)),
-        };
-        if entry.level != level {
-            return Ok(CacheLookup::Corrupt(CorruptReason::LevelMismatch));
-        }
-        if &entry.key != key {
-            return Ok(CacheLookup::Corrupt(CorruptReason::KeyMismatch));
-        }
-        // Record use for LRU eviction; a failure is an error, not ignored.
-        OpenOptions::new()
-            .write(true)
-            .open(&path)?
-            .set_modified(SystemTime::now())?;
-        Ok(CacheLookup::Hit(entry))
-    }
-
-    fn put(&self, entry: &CacheEntry) -> Result<(), CacheError> {
-        let bytes = entry.encode()?;
-        let final_path = self.entry_path(entry.level, &entry.key);
-        let dir = final_path
-            .parent()
-            .ok_or_else(|| CacheError::UnexpectedPath(final_path.clone()))?;
-        fs::create_dir_all(dir)?;
-        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp = dir.join(format!(".tmp-{}-{n}-{nanos}", std::process::id()));
-        let result = (|| -> Result<(), CacheError> {
-            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            fs::rename(&tmp, &final_path)?;
-            File::open(dir)?.sync_all()?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result
-    }
-
-    fn evict(&self, policy: &EvictionPolicy) -> Result<EvictionReport, CacheError> {
-        let mut files = self.collect_files()?;
-        // Oldest first; path breaks ties so the order is deterministic.
-        files.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
-        let now = SystemTime::now();
-        let mut total: u64 = files.iter().map(|f| f.1).sum();
-        let mut report = EvictionReport::default();
-        for (path, len, modified) in files {
-            let too_old = policy.max_age.is_some_and(|max| {
-                now.duration_since(modified)
-                    .map(|age| age > max)
-                    .unwrap_or(false)
-            });
-            if total > policy.max_bytes || too_old {
-                fs::remove_file(&path)?;
-                total -= len;
-                report.removed_files += 1;
-                report.removed_bytes += len;
-            }
-        }
-        report.remaining_bytes = total;
-        Ok(report)
-    }
-}
-
-// ------------------------------------------------------------ grid payload
-
-/// Versioned little-endian grid maps for the `Grid` level:
-/// `magic "FDGRID\0\x01" | dims 3×u32 | origin 3×f64 | spacing f64 |
-/// map_count u32 | maps (dims product × f32 each)`. Values must be finite.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GridPayloadV1 {
-    pub dims: [u32; 3],
-    pub origin: [f64; 3],
-    pub spacing: f64,
-    pub maps: Vec<Vec<f32>>,
-}
-
-const GRID_MAGIC: &[u8; 8] = b"FDGRID\0\x01";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GridPayloadError {
-    BadMagic,
-    Truncated,
-    TrailingBytes,
-    InvalidDims,
-    NonFinite,
-    MapLengthMismatch,
-}
-
-impl fmt::Display for GridPayloadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid grid payload: {self:?}")
-    }
-}
-
-impl std::error::Error for GridPayloadError {}
-
-impl GridPayloadV1 {
-    fn node_count(dims: [u32; 3]) -> Result<usize, GridPayloadError> {
-        if dims.contains(&0) {
-            return Err(GridPayloadError::InvalidDims);
-        }
-        dims.iter().try_fold(1usize, |acc, &d| {
-            acc.checked_mul(d as usize)
-                .ok_or(GridPayloadError::InvalidDims)
-        })
-    }
-
-    pub fn encode(&self) -> Result<Vec<u8>, GridPayloadError> {
-        let nodes = Self::node_count(self.dims)?;
-        if !self.spacing.is_finite() || self.spacing <= 0.0 {
-            return Err(GridPayloadError::NonFinite);
-        }
-        if !self.origin.iter().all(|v| v.is_finite()) {
-            return Err(GridPayloadError::NonFinite);
-        }
-        let map_count =
-            u32::try_from(self.maps.len()).map_err(|_| GridPayloadError::MapLengthMismatch)?;
-        let mut out = Vec::with_capacity(64 + self.maps.len() * nodes * 4);
-        out.extend_from_slice(GRID_MAGIC);
-        for d in self.dims {
-            out.extend_from_slice(&d.to_le_bytes());
-        }
-        for o in self.origin {
-            out.extend_from_slice(&o.to_le_bytes());
-        }
-        out.extend_from_slice(&self.spacing.to_le_bytes());
-        out.extend_from_slice(&map_count.to_le_bytes());
-        for map in &self.maps {
-            if map.len() != nodes {
-                return Err(GridPayloadError::MapLengthMismatch);
-            }
-            for v in map {
-                if !v.is_finite() {
-                    return Err(GridPayloadError::NonFinite);
-                }
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, GridPayloadError> {
-        let mut r = Reader::new(bytes);
-        if r.take(8).map_err(|_| GridPayloadError::Truncated)? != GRID_MAGIC {
-            return Err(GridPayloadError::BadMagic);
-        }
-        let t = |_| GridPayloadError::Truncated;
-        let dims = [
-            r.u32().map_err(t)?,
-            r.u32().map_err(t)?,
-            r.u32().map_err(t)?,
-        ];
-        let origin = [
-            r.f64().map_err(t)?,
-            r.f64().map_err(t)?,
-            r.f64().map_err(t)?,
-        ];
-        let spacing = r.f64().map_err(t)?;
-        let map_count = r.u32().map_err(t)? as usize;
-        let nodes = Self::node_count(dims)?;
-        if !spacing.is_finite() || spacing <= 0.0 || !origin.iter().all(|v| v.is_finite()) {
-            return Err(GridPayloadError::NonFinite);
-        }
-        // Check claimed sizes against the bytes present before allocating.
-        let need = nodes
-            .checked_mul(4)
-            .and_then(|b| b.checked_mul(map_count))
-            .ok_or(GridPayloadError::InvalidDims)?;
-        if need > r.remaining() {
-            return Err(GridPayloadError::Truncated);
-        }
-        let mut maps = Vec::with_capacity(map_count);
-        for _ in 0..map_count {
-            let mut map = Vec::with_capacity(nodes);
-            for _ in 0..nodes {
-                let v = f32::from_le_bytes(r.take(4).map_err(t)?.try_into().unwrap());
-                if !v.is_finite() {
-                    return Err(GridPayloadError::NonFinite);
-                }
-                map.push(v);
-            }
-            maps.push(map);
-        }
-        if r.remaining() != 0 {
-            return Err(GridPayloadError::TrailingBytes);
-        }
-        Ok(Self {
-            dims,
-            origin,
-            spacing,
-            maps,
-        })
-    }
-}
-
-// ------------------------------------------------------------ binary reader
-
-/// Bounds-checked little-endian reader shared with the checkpoint codec.
-pub(crate) struct Reader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-pub(crate) struct ShortRead;
-
-impl<'a> Reader<'a> {
-    pub(crate) fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-    pub(crate) fn remaining(&self) -> usize {
-        self.data.len() - self.pos
-    }
-    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], ShortRead> {
-        if n > self.remaining() {
-            return Err(ShortRead);
-        }
-        let s = &self.data[self.pos..self.pos + n];
-        self.pos += n;
-        Ok(s)
-    }
-    pub(crate) fn u8(&mut self) -> Result<u8, ShortRead> {
-        Ok(self.take(1)?[0])
-    }
-    pub(crate) fn u32(&mut self) -> Result<u32, ShortRead> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    pub(crate) fn u64(&mut self) -> Result<u64, ShortRead> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-    pub(crate) fn f64(&mut self) -> Result<f64, ShortRead> {
-        Ok(f64::from_bits(self.u64()?))
-    }
-    pub(crate) fn digest(&mut self) -> Result<Digest256, ShortRead> {
-        Ok(Digest256(self.take(32)?.try_into().unwrap()))
     }
 }

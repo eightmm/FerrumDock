@@ -15,7 +15,7 @@ use fd_chem::sidechains::{
 };
 use fd_chem::{build_molecular_system_with_profile, MoleculeRole, PreparedMolecule};
 use fd_core::{EvalError, MolecularKinematics, Objective, Pose, UnitQuaternion, Vec3};
-use fd_optim::conformer::kabsch_align;
+use fd_optim::alignment::kabsch_align;
 use fd_optim::{minimize, BfgsOptions};
 use fd_scoring::profiles::TypedSite;
 use fd_scoring::sidechain::{

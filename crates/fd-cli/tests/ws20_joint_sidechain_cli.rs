@@ -4,8 +4,10 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::process::Output;
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
 
 use fd_chem::sha256_hex;
 
@@ -22,43 +24,14 @@ const MC_STEPS: usize = 4;
 const LOCAL_EVALS: usize = 48;
 const EVALS: usize = (1 + MC_STEPS) * LOCAL_EVALS + 1;
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "ferrumdock-joint-{}-{}",
-            std::process::id(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed),
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures")
         .join(name)
 }
 
-fn bin(args: &[String]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+mod support;
+use support::run as bin;
 
 fn copy_member(dir: &Scratch, stem: &str, id: &str) {
     let pdbqt = fs::read_to_string(fixture(&format!("{stem}.pdbqt"))).unwrap();
@@ -67,7 +40,7 @@ fn copy_member(dir: &Scratch, stem: &str, id: &str) {
 }
 
 fn write_member(dir: &Scratch, id: &str, pdbqt: &str, fdmol: &str) {
-    fs::write(dir.path(&format!("{id}.pdbqt")), pdbqt).unwrap();
+    fs::write(dir.0.join(format!("{id}.pdbqt")), pdbqt).unwrap();
     let digest = sha256_hex(pdbqt.as_bytes());
     let mut manifest = String::new();
     for line in fdmol.lines() {
@@ -79,7 +52,7 @@ fn write_member(dir: &Scratch, id: &str, pdbqt: &str, fdmol: &str) {
             writeln!(manifest, "{line}").unwrap();
         }
     }
-    fs::write(dir.path(&format!("{id}.fdmol")), manifest).unwrap();
+    fs::write(dir.0.join(format!("{id}.fdmol")), manifest).unwrap();
 }
 
 fn ensemble(dir: &Scratch, role: &str, id: &str, serials: &[u32], mobile: &[u32]) -> PathBuf {
@@ -92,7 +65,7 @@ fn ensemble(dir: &Scratch, role: &str, id: &str, serials: &[u32], mobile: &[u32]
     for serial in mobile {
         writeln!(text, "mobile a{serial}").unwrap();
     }
-    let path = dir.path(&format!("{role}.fdensemble"));
+    let path = dir.0.join(format!("{role}.fdensemble"));
     fs::write(&path, text).unwrap();
     path
 }
@@ -195,14 +168,14 @@ fn rejected(output: &Output, out: &Path, needle: &str) {
 
 #[test]
 fn joint_refinement_is_off_by_default_and_never_changes_rigid_output() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-joint");
     let (receptor, ligand) = inputs(&dir, &[107, 108]);
-    let plain = dir.path("plain");
+    let plain = dir.0.join("plain");
     let output = bin(&args(&receptor, &ligand, &plain, &[]));
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(!plain.join("joint-refinement.json").exists());
 
-    let joint = dir.path("joint");
+    let joint = dir.0.join("joint");
     let output = bin(&args(&receptor, &ligand, &joint, &[FLAG]));
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(joint.join("joint-refinement.json").exists());
@@ -216,9 +189,9 @@ fn joint_refinement_is_off_by_default_and_never_changes_rigid_output() {
 
 #[test]
 fn joint_refinement_lowers_the_joint_objective_within_budget() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-joint");
     let (receptor, ligand) = inputs(&dir, &[107, 108]);
-    let out = dir.path("run");
+    let out = dir.0.join("run");
     let output = bin(&args(&receptor, &ligand, &out, &[FLAG]));
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let report = report(&out);
@@ -288,15 +261,15 @@ fn joint_refinement_lowers_the_joint_objective_within_budget() {
     // Refinement reports coordinates only; the published receptor is the input.
     assert_eq!(
         fs::read(out.join("receptor-0001").join("rec.pdbqt")).unwrap(),
-        fs::read(dir.path("rec.pdbqt")).unwrap()
+        fs::read(dir.0.join("rec.pdbqt")).unwrap()
     );
 }
 
 #[test]
 fn joint_refinement_fails_closed_before_allocating_output() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-joint");
     let (receptor, ligand) = inputs(&dir, &[107, 108]);
-    let out = dir.path("cuda");
+    let out = dir.0.join("cuda");
     let output = bin(&args(
         &receptor,
         &ligand,
@@ -306,31 +279,26 @@ fn joint_refinement_fails_closed_before_allocating_output() {
     rejected(&output, &out, "requires --backend cpu");
 
     // Unsupported non-ensemble use.
-    let out = dir.path("solo");
+    let out = dir.0.join("solo");
     let output = bin(&[
-        "dock".into(),
-        FLAG.into(),
-        "--receptor".into(),
-        fixture("mini_receptor.fdmol").to_str().unwrap().into(),
-        "--ligand".into(),
-        fixture("one_torsion_ligand.fdmol").to_str().unwrap().into(),
-        "--out-dir".into(),
-        out.to_str().unwrap().into(),
+        "dock",
+        FLAG,
+        "--receptor",
+        fixture("mini_receptor.fdmol").to_str().unwrap(),
+        "--ligand",
+        fixture("one_torsion_ligand.fdmol").to_str().unwrap(),
+        "--out-dir",
+        out.to_str().unwrap(),
     ]);
     rejected(&output, &out, "ensemble");
-    let out = dir.path("screen");
-    let output = bin(&[
-        "screen".into(),
-        FLAG.into(),
-        "--out-dir".into(),
-        out.to_str().unwrap().into(),
-    ]);
+    let out = dir.0.join("screen");
+    let output = bin(&["screen", FLAG, "--out-dir", out.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(!out.exists());
 
     // No declared mobile atoms.
     let (receptor, ligand) = inputs(&dir, &[]);
-    let out = dir.path("none");
+    let out = dir.0.join("none");
     let output = bin(&args(&receptor, &ligand, &out, &[FLAG]));
     rejected(&output, &out, "no mobile side-chain atoms");
 }
@@ -463,9 +431,9 @@ fn distance(a: &Value, b: [f64; 3]) -> f64 {
 
 #[test]
 fn single_mobile_residue_reports_one_group_matching_the_legacy_fields() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-joint");
     let (receptor, ligand) = inputs(&dir, &[107, 108]);
-    let out = dir.path("run");
+    let out = dir.0.join("run");
     let output = bin(&args(&receptor, &ligand, &out, &[FLAG]));
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let report = report(&out);
@@ -486,13 +454,13 @@ fn single_mobile_residue_reports_one_group_matching_the_legacy_fields() {
 
 #[test]
 fn two_mobile_residues_refine_in_residue_identity_order() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-joint");
     // CYS 0 follows SER 1 in residue identity but sits after it in the file,
     // so group order differs from prepared atom order.
     let cys0 = cys(0, 301, [2.0, 4.0, 1.0]);
     let sg = cys0.serial("SG");
     let (receptor, ligand) = extended_inputs(&dir, &[cys0], &[107, 108, sg]);
-    let out = dir.path("run");
+    let out = dir.0.join("run");
     let output = bin(&args(&receptor, &ligand, &out, &[FLAG]));
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let report = report(&out);
@@ -601,16 +569,16 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
 #[test]
 fn unsupported_mobile_residue_sets_fail_closed_before_allocating_output() {
     // Three supported residues exceed the two-group limit.
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-joint");
     let (a, b) = (cys(0, 301, [2.0, 4.0, 1.0]), cys(9, 311, [3.0, -4.5, 2.0]));
     let mobile = [107, 108, a.serial("SG"), b.serial("SG")];
     let (receptor, ligand) = extended_inputs(&dir, &[a, b], &mobile);
-    let out = dir.path("three");
+    let out = dir.0.join("three");
     let output = bin(&args(&receptor, &ligand, &out, &[FLAG]));
     rejected(&output, &out, "at most 2 mobile side chains, found 3");
 
     // A second mobile residue without a supported single-chi table.
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-joint");
     let ala = Residue {
         name: "ALA",
         seq: 5,
@@ -621,17 +589,17 @@ fn unsupported_mobile_residue_sets_fail_closed_before_allocating_output() {
     };
     let cb = ala.serial("CB");
     let (receptor, ligand) = extended_inputs(&dir, &[ala], &[107, 108, cb]);
-    let out = dir.path("ala");
+    let out = dir.0.join("ala");
     let output = bin(&args(&receptor, &ligand, &out, &[FLAG]));
     rejected(&output, &out, "single-chi SER, CYS, THR and VAL, not ALA");
 
     // Duplicate gamma atom name: the chi path membership is ambiguous.
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-joint");
     let mut dup = cys(0, 301, [2.0, 4.0, 1.0]);
     dup.duplicate_gamma = true;
     let sg = dup.serial("SG");
     let (receptor, ligand) = extended_inputs(&dir, &[dup], &[107, 108, sg]);
-    let out = dir.path("dup");
+    let out = dir.0.join("dup");
     let output = bin(&args(&receptor, &ligand, &out, &[FLAG]));
     rejected(&output, &out, "duplicate-atom-name SG");
 }
@@ -858,15 +826,15 @@ fn check_rotation(
 
 #[test]
 fn branched_thr_and_ser_follow_the_exact_ca_cb_rotation_including_hydrogens() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-joint");
     let t = thr(0, 301, [2.0, 4.0, 1.0]);
     let mobile = [107, 108, t.serial("OG1"), t.serial("CG2"), t.serial("HG1")];
     let (rendered, bonds) = t.render();
     let (receptor, ligand) = extended_raw(&dir, &[(rendered, bonds)], &mobile, |p| p);
-    let out = dir.path("run");
+    let out = dir.0.join("run");
     let output = bin(&args(&receptor, &ligand, &out, &[FLAG]));
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let input = prepared_atoms(&fs::read_to_string(dir.path("rec.pdbqt")).unwrap());
+    let input = prepared_atoms(&fs::read_to_string(dir.0.join("rec.pdbqt")).unwrap());
     let index = |n: &str, from: usize| from + input[from..].iter().position(|a| a.0 == n).unwrap();
     let (thr_ca, thr_cb) = (index("CA", 12), index("CB", 12));
     let thr_moved = [index("OG1", 12), index("CG2", 12), index("HG1", 12)];
@@ -903,7 +871,7 @@ fn branched_thr_and_ser_follow_the_exact_ca_cb_rotation_including_hydrogens() {
 #[test]
 fn incomplete_ambiguous_and_metal_adjacent_groups_fail_closed() {
     // Branched VAL without its CG2: the heavy graph is incomplete.
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-joint");
     let v = val(0, 301, [2.0, 4.0, 1.0], false);
     let (rendered, bonds) = v.render();
     let (receptor, ligand) = extended_raw(
@@ -912,32 +880,32 @@ fn incomplete_ambiguous_and_metal_adjacent_groups_fail_closed() {
         &[107, 108, v.serial("CG1")],
         |p| p,
     );
-    let out = dir.path("val");
+    let out = dir.0.join("val");
     let output = bin(&args(&receptor, &ligand, &out, &[FLAG]));
     rejected(&output, &out, "missing-heavy-atom CG2");
 
     // THR with its retained HG1 left out of the declared mobile atoms.
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-joint");
     let t = thr(0, 301, [2.0, 4.0, 1.0]);
     let (rendered, bonds) = t.render();
     let mobile = [107, 108, t.serial("OG1"), t.serial("CG2")];
     let (receptor, ligand) = extended_raw(&dir, &[(rendered, bonds)], &mobile, |p| p);
-    let out = dir.path("no-h");
+    let out = dir.0.join("no-h");
     let output = bin(&args(&receptor, &ligand, &out, &[FLAG]));
     rejected(&output, &out, "omit moved atom");
 
     // THR 1 shares chain, number and insertion with SER 1: ambiguous identity.
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-joint");
     let t = thr(1, 301, [2.0, 4.0, 1.0]);
     let (rendered, bonds) = t.render();
     let mobile = [107, 108, t.serial("OG1"), t.serial("CG2"), t.serial("HG1")];
     let (receptor, ligand) = extended_raw(&dir, &[(rendered, bonds)], &mobile, |p| p);
-    let out = dir.path("ambiguous");
+    let out = dir.0.join("ambiguous");
     let output = bin(&args(&receptor, &ligand, &out, &[FLAG]));
     rejected(&output, &out, "ambiguous-residue-identity");
 
     // Measured hazard: the fixture zinc moved to 2.28 Å from SER OG (index 6).
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-joint");
     let (receptor, ligand) = inputs(&dir, &[107, 108]);
     let hazard = |p: String| {
         p.replace(
@@ -951,16 +919,16 @@ fn incomplete_ambiguous_and_metal_adjacent_groups_fail_closed() {
     assert!(dist(og.1, zn.1) < 3.0, "{} {}", og.0, zn.0);
     let fdmol = fs::read_to_string(fixture("mini_receptor.fdmol")).unwrap();
     write_member(&dir, "rec", &pdbqt, &fdmol);
-    let out = dir.path("metal");
+    let out = dir.0.join("metal");
     let output = bin(&args(&receptor, &ligand, &out, &[FLAG]));
     rejected(&output, &out, "metal-proximity atom=107 metal=200");
 }
 
 #[test]
 fn declared_cb_axis_atom_is_accepted_and_stays_fixed() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-joint");
     let (receptor, ligand) = inputs(&dir, &[106, 107, 108]);
-    let out = dir.path("run");
+    let out = dir.0.join("run");
     let output = bin(&args(&receptor, &ligand, &out, &[FLAG]));
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     for row in list(field(&report(&out), "candidates")) {
@@ -978,7 +946,7 @@ fn declared_cb_axis_atom_is_accepted_and_stays_fixed() {
 fn non_single_bond_on_the_mobile_side_chain_fails_closed() {
     // Complete adjacency with CB-CG2 declared double: the shared template edge
     // set ignores order, so only the joint bond-order check can reject it.
-    let dir = Scratch::new();
+    let dir = Scratch::new("ferrumdock-joint");
     let t = thr(0, 301, [2.0, 4.0, 1.0]);
     let (rendered, bonds) = t.render();
     let single = format!("bond {} {} single", t.serial("CB"), t.serial("CG2"));
@@ -986,7 +954,7 @@ fn non_single_bond_on_the_mobile_side_chain_fails_closed() {
     let bonds = bonds.replace(&single, &single.replace("single", "double"));
     let mobile = [107, 108, t.serial("OG1"), t.serial("CG2"), t.serial("HG1")];
     let (receptor, ligand) = extended_raw(&dir, &[(rendered, bonds)], &mobile, |p| p);
-    let out = dir.path("double");
+    let out = dir.0.join("double");
     let output = bin(&args(&receptor, &ligand, &out, &[FLAG]));
     rejected(&output, &out, "not a saturated single bond");
 }

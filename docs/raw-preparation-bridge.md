@@ -1,5 +1,7 @@
 # Optional raw-input preparation bridge
 
+> Historical only (2026-12-18): raw preparation has moved outside FerrumDock. The current CLI consumes `fdmol-v1` and PDBQT pairs.
+
 The standalone prototype supports the FD-001 prepared-input work on atom
 mapping (FD-001.01), charge and hydrogen state (FD-001.03), and fixture
 provenance (FD-001.06). It reuses the real-PDB fixture preparation logic and

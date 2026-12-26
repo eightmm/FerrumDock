@@ -20,9 +20,10 @@
 //! identity, so they never coincide with `mc-chains` streams.
 
 use crate::mc_search::{
-    derive_stream_rng, CandidatePose, CountedBatchSearchError, CountedLocalOptResult,
-    CountedMcSearchResult, LocalOptWork, McSearchResult, Pcg64, PoseSearchEvaluator, RngPhase,
-    SearchAccounting, SearchBoxBounds, SearchConfig, SearchError, SearchStopReason,
+    derive_stream_rng, extract_heavy_coords, sample_initial_pose_with_torsions, CandidatePose,
+    CountedBatchSearchError, CountedLocalOptResult, CountedMcSearchResult, LocalOptWork,
+    McSearchResult, Pcg64, PoseSearchEvaluator, RngPhase, SearchAccounting, SearchConfig,
+    SearchError, SearchStopReason,
 };
 use crate::rmsd::{
     cluster_top_k, compute_rmsd, direct_rmsd, ordinary_rmsd_coords, ClusteringConfig,
@@ -30,7 +31,6 @@ use crate::rmsd::{
 };
 use fd_core::{wrap_angle_pi, EvalError, Pose, UnitQuaternion, Vec3};
 use std::borrow::Cow;
-use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Mixed into `ligand_identity_hash` so CSA streams are disjoint from MC.
@@ -429,26 +429,6 @@ impl CsaBank {
     }
 }
 
-fn sample_initial_pose(
-    rng: &mut Pcg64,
-    b: &SearchBoxBounds,
-    torsions: usize,
-) -> Result<Pose, EvalError> {
-    let (lo, hi) = (b.min_corner(), b.max_corner());
-    let translation = Vec3::new(
-        rng.uniform_range(lo.x, hi.x),
-        rng.uniform_range(lo.y, hi.y),
-        rng.uniform_range(lo.z, hi.z),
-    );
-    let orientation = rng.uniform_rotation()?;
-    let torsions = (0..torsions).map(|_| rng.uniform_range(-PI, PI)).collect();
-    Ok(Pose {
-        translation,
-        orientation,
-        torsions,
-    })
-}
-
 fn mutate(
     pose: &Pose,
     rng_sel: &mut Pcg64,
@@ -477,13 +457,6 @@ fn mutate(
         t.torsions[idx] = wrap_angle_pi(t.torsions[idx] + delta)?;
     }
     Ok(t)
-}
-
-fn heavy_coords(atom_coords: &[Vec3], heavy: &[usize]) -> Option<Vec<Vec3>> {
-    heavy
-        .iter()
-        .map(|&i| atom_coords.get(i).copied().filter(|c| c.is_finite()))
-        .collect()
 }
 
 pub(crate) struct PopulationWork {
@@ -706,7 +679,7 @@ fn run_batch_aligned<E: PoseSearchEvaluator + ?Sized>(
         match receipt.result {
             Ok(o) => {
                 acct.total_local_iterations += o.iterations;
-                let Some(hc) = heavy_coords(&o.atom_coords, heavy) else {
+                let Ok(hc) = extract_heavy_coords(&o.atom_coords, heavy) else {
                     acct.proposals_rejected_local_failure += 1;
                     out.push(None);
                     continue;
@@ -786,7 +759,15 @@ fn initialize_bank<E: PoseSearchEvaluator + ?Sized>(
             );
             starts.push(match &search.initial_poses {
                 Some(poses) => poses[slot].clone(),
-                None => sample_initial_pose(&mut rng, &search.search_box, torsions)?,
+                None => sample_initial_pose_with_torsions(
+                    &mut rng,
+                    &search.search_box,
+                    torsions,
+                    search
+                        .initial_torsions
+                        .as_ref()
+                        .map(|bank| bank[slot].as_slice()),
+                )?,
             });
             slots.push(slot);
         }
@@ -834,6 +815,7 @@ fn finalize_csa_result(
     if bank.is_empty() {
         return Ok(McSearchResult {
             candidates: Vec::new(),
+            candidate_supports: Vec::new(),
             best_search_pose: best,
             stop_reason: if acct.cancelled {
                 SearchStopReason::Cancelled
@@ -859,8 +841,10 @@ fn finalize_csa_result(
     } else {
         SearchStopReason::Completed
     };
+    let candidate_supports = vec![1; candidates.len()];
     Ok(McSearchResult {
         candidates,
+        candidate_supports,
         best_search_pose: best,
         stop_reason,
         accounting: acct,
@@ -1272,7 +1256,7 @@ fn run_csa_child_trajectory<E: PoseSearchEvaluator + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mc_search::{PoseEnergy, PoseEvaluation};
+    use crate::mc_search::{PoseEnergy, PoseEvaluation, SearchBoxBounds};
     use fd_core::EvalError;
     use std::sync::Mutex;
 

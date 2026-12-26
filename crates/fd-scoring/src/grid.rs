@@ -714,39 +714,89 @@ impl ReceptorGrid {
         }
         let h = self.key.spacing_angstrom;
         let clamped = self.search_box.clamp(pos);
-        let local = [
-            (clamped.x - self.origin.x) / h,
-            (clamped.y - self.origin.y) / h,
-            (clamped.z - self.origin.z) / h,
-        ];
-        let mut cell = [0_usize; 3];
-        let mut basis = [[0.0; 2]; 3];
-        for axis in 0..3 {
-            let index = (local[axis] as usize).min(self.nodes[axis] - 2);
-            let fraction = (local[axis] - index as f64).clamp(0.0, 1.0);
-            cell[axis] = index;
-            basis[axis] = [1.0 - fraction, fraction];
-        }
-        let [nx, ny, nz] = self.nodes;
-        let plane = nx * ny;
-        let base = (usize::from(xs_type_id) * nz + cell[2]) * plane + cell[1] * nx + cell[0];
-        // d b_0 / dt = -1 and d b_1 / dt = 1.
-        let slope = [-1.0, 1.0];
-        let mut energy = 0.0;
-        let mut derivative = [0.0; 3];
-        for c in 0..2 {
-            for b in 0..2 {
-                let row = base + c * plane + b * nx;
-                let corners = &self.values[row..row + 2];
-                for (a, &corner) in corners.iter().enumerate() {
-                    let (u, v, w) = (basis[0][a], basis[1][b], basis[2][c]);
-                    energy += u * v * w * corner;
-                    derivative[0] += slope[a] * v * w * corner;
-                    derivative[1] += u * slope[b] * w * corner;
-                    derivative[2] += u * v * slope[c] * corner;
-                }
+        let (energy, derivative) = interpolate(
+            &self.values,
+            self.nodes,
+            xs_type_id,
+            clamped - self.origin,
+            h,
+        );
+        self.finish_sample::<INCLUDE_BOX>(pos, clamped, h, energy, derivative)
+    }
+}
+
+/// On a validated, type-major grid, return energy and derivative in cell units.
+pub(crate) fn interpolate(
+    values: &[f64],
+    nodes: [usize; 3],
+    xs_type_id: u8,
+    delta: Vec3,
+    h: f64,
+) -> (f64, [f64; 3]) {
+    interpolate_lattice::<false>(
+        values,
+        nodes,
+        xs_type_id,
+        [delta.x / h, delta.y / h, delta.z / h],
+    )
+}
+
+/// The 1.2.7 oracle multiplies the corner value before the basis factors.
+/// Keep this distinct from the conventional grid evaluation order.
+#[inline]
+pub(crate) fn interpolate_lattice<const CORNER_FIRST: bool>(
+    values: &[f64],
+    nodes: [usize; 3],
+    xs_type_id: u8,
+    local: [f64; 3],
+) -> (f64, [f64; 3]) {
+    let mut cell = [0_usize; 3];
+    let mut basis = [[0.0; 2]; 3];
+    for axis in 0..3 {
+        let index = (local[axis] as usize).min(nodes[axis] - 2);
+        let fraction = (local[axis] - index as f64).clamp(0.0, 1.0);
+        cell[axis] = index;
+        basis[axis] = [1.0 - fraction, fraction];
+    }
+    let [nx, ny, nz] = nodes;
+    let plane = nx * ny;
+    let base = (usize::from(xs_type_id) * nz + cell[2]) * plane + cell[1] * nx + cell[0];
+    // d b_0 / dt = -1 and d b_1 / dt = 1.
+    let slope = [-1.0, 1.0];
+    let mut energy = 0.0;
+    let mut derivative = [0.0; 3];
+    for c in 0..2 {
+        for b in 0..2 {
+            let row = base + c * plane + b * nx;
+            let corners = &values[row..row + 2];
+            for (a, &corner) in corners.iter().enumerate() {
+                let (u, v, w) = (basis[0][a], basis[1][b], basis[2][c]);
+                let product = |x: f64, y: f64, z: f64| {
+                    if CORNER_FIRST {
+                        corner * x * y * z
+                    } else {
+                        x * y * z * corner
+                    }
+                };
+                energy += product(u, v, w);
+                derivative[0] += product(slope[a], v, w);
+                derivative[1] += product(u, slope[b], w);
+                derivative[2] += product(u, v, slope[c]);
             }
         }
+    }
+    (energy, derivative)
+}
+
+impl ReceptorGrid {
+    fn finish_sample<const INCLUDE_BOX: bool>(
+        &self,
+        pos: Vec3,
+        clamped: Vec3,
+        h: f64,
+        energy: f64,
+        derivative: [f64; 3],
+    ) -> Result<SiteEnergy, EvalError> {
         let (box_penalty, box_gradient) = if INCLUDE_BOX {
             self.search_box.penalty(pos)
         } else {

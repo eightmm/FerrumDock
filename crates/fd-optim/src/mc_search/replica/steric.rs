@@ -136,7 +136,14 @@ pub const fn reference_reserve_v2(total: usize) -> usize {
 
 /// The four-energy exponent. Equal-H callers can use the algebraically
 /// equivalent cached temperature equation, including its equal-T fast path.
-fn steric_log_alpha(ti: f64, tj: f64, ei: f64, ej: f64, eixj: f64, ejxi: f64) -> Option<f64> {
+pub(in super::super) fn steric_log_alpha(
+    ti: f64,
+    tj: f64,
+    ei: f64,
+    ej: f64,
+    eixj: f64,
+    ejxi: f64,
+) -> Option<f64> {
     if ![ti, tj, ei, ej, eixj, ejxi].iter().all(|x| x.is_finite()) || ti <= 0.0 || tj <= 0.0 {
         return None;
     }
@@ -145,6 +152,35 @@ fn steric_log_alpha(ti: f64, tj: f64, ei: f64, ej: f64, eixj: f64, ejxi: f64) ->
     }
     let delta = (eixj - ei) / ti + (ejxi - ej) / tj;
     delta.is_finite().then(|| (-delta).min(0.0))
+}
+
+/// None means the evaluator declined before starting. Every started call,
+/// including a nonfinite or infeasible result, costs one joint evaluation.
+pub(in super::super) fn cross_energy(
+    evaluator: &dyn PoseSearchEvaluator,
+    config: &SearchConfig,
+    pose: &Pose,
+) -> Option<Result<(PoseEnergy, Vec<fd_core::Vec3>), ()>> {
+    let (evaluation, started) = evaluator.evaluate_pose_counted(pose);
+    if !started {
+        return None;
+    }
+    Some(
+        evaluation
+            .ok()
+            .and_then(|e| {
+                let heavy =
+                    extract_heavy_coords(&e.atom_coords, evaluator.heavy_atom_indices()).ok()?;
+                (e.energy.is_finite()
+                    && e.atom_coords.iter().all(|c| c.is_finite())
+                    && e.param_gradient.len() == pose.dof()
+                    && e.param_gradient.iter().all(|v| v.is_finite())
+                    && config.search_box.max_violation(&heavy)
+                        <= config.search_box.feasibility_tolerance_angstrom)
+                    .then_some((e.energy, heavy))
+            })
+            .ok_or(()),
+    )
 }
 
 pub(super) enum ExchangeOutcome {
@@ -387,26 +423,14 @@ impl StericController<'_> {
         if cancelled {
             return (Err(ExchangeOutcome::Cancelled), false);
         }
-        let evaluator = self.evaluators[destination];
-        let (evaluation, started) = evaluator.evaluate_pose_counted(pose);
-        if !started {
-            return (Err(ExchangeOutcome::Cancelled), false);
+        match cross_energy(self.evaluators[destination], config, pose) {
+            None => (Err(ExchangeOutcome::Cancelled), false),
+            Some(Ok(value)) => (Ok(value), true),
+            Some(Err(())) => {
+                self.diagnostics.cross_invalid_outcomes += 1;
+                (Err(ExchangeOutcome::Invalid), true)
+            }
         }
-        let valid = evaluation.ok().and_then(|e| {
-            let heavy =
-                extract_heavy_coords(&e.atom_coords, evaluator.heavy_atom_indices()).ok()?;
-            (e.energy.is_finite()
-                && e.atom_coords.iter().all(|c| c.is_finite())
-                && e.param_gradient.len() == pose.dof()
-                && e.param_gradient.iter().all(|v| v.is_finite())
-                && config.search_box.max_violation(&heavy)
-                    <= config.search_box.feasibility_tolerance_angstrom)
-                .then_some((e.energy, heavy))
-        });
-        if valid.is_none() {
-            self.diagnostics.cross_invalid_outcomes += 1;
-        }
-        (valid.ok_or(ExchangeOutcome::Invalid), true)
     }
 
     fn promote(

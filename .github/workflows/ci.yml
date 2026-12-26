@@ -80,7 +80,7 @@ jobs:
           ./target/release/ferrumdock demo
           ./target/release/ferrumdock score-pair --distance 4.0 --hydrophobic
           ./target/release/ferrumdock score-pair --distance 3.4 --xs-a N_D --xs-b O_A
-          ./target/release/ferrumdock inspect-input --help >/dev/null
+          ./target/release/ferrumdock prepared-library --help >/dev/null
           ./target/release/ferrumdock score-complex --help >/dev/null
           ./target/release/ferrumdock dock --help >/dev/null
           ./target/release/ferrumdock screen --help >/dev/null

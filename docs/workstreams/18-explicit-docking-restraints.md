@@ -1,5 +1,25 @@
 # WS18 [P2] — Support explicit pocket definitions and optional interaction/distance restraints
 
+## Implemented subset and comparison (2026-12-18)
+
+FerrumDock already supports prepared serial/point restraints during CPU search.
+[Final distance windows](../cli-and-artifacts.md#final-distance-windows) add
+optional all-window acceptance after unrestrained direct minimization. The
+behavioral reference is [AnchorDock 0.6.2, `629a5eb8`](https://github.com/eightmm/anchor-dock/blob/629a5eb8edcb116b9ba683d20b8603b0e5a23069/src/anchor_dock/interaction/pipeline.py#L820-L831)
+([MIT](https://github.com/eightmm/anchor-dock/blob/629a5eb8edcb116b9ba683d20b8603b0e5a23069/LICENSE)).
+This is an independent Rust implementation; no Python code, parameter data,
+dependencies or example structures were imported. The two engines do not
+have identical search protocols.
+
+| AnchorDock feature | FerrumDock decision |
+| --- | --- |
+| Interaction-guided search | Reuse existing summed search penalties, explicit FP64 interval endpoints and ordinary box search. No SMARTS, inferred sites, shell placement or averaged guidance. Next: bounded placement from explicit mapped sites, with charged attempts and controlled comparisons. |
+| Reference-guided MCS | Start with explicit correspondences and known poses before automatic matching. Require graph/stereo checks, symmetry accounting, mapping provenance and a common scoring reference. Do not conflate alignment with constrained conformer generation. |
+| Covalent docking | Defer until product-state typing, reaction topology, bonded exclusions and adduct fixtures have a separate contract. A distance window does not form a bond. |
+| Independent scorer refinement | Reuse native scoring/minimization and separate reports. Do not import Torch, plugin execution, AMBER topology handling or a second batch scheduler. |
+
+## Historical proposal
+
 Status: additional Draft implementation plan; source inspected at [25590a9f](https://github.com/eightmm/FerrumDock/commit/25590a9faa5858d3f561ef82378cc9f2d2670e45), 2026-12-02. Existing #20–31 remain active. Dependencies: #22 resolved request/capabilities, #23 search/ledger, #26 score/reporting, #28 feature topology, #30 canonical maps, WS17 finalization.
 
 ## Existing state

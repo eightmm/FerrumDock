@@ -289,7 +289,26 @@ pub fn load_bounded_member(
     relative: &Path,
     role: MoleculeRole,
 ) -> Result<crate::molecule::PreparedSnapshot, PrepareError> {
-    let limits = SnapshotLimits {
+    let member = load_prepared_snapshot(root, relative, &member_limits(role))?;
+    if member.molecule.provenance.role != role {
+        return Err(PrepareError::RoleMismatch { expected: role });
+    }
+    Ok(member)
+}
+
+/// Validate an archived ligand with the same graph, path and storage limits as a disk member.
+/// The referenced PDBQT comes from the archive, never from the original filesystem.
+pub fn packed_ligand(manifest: Vec<u8>, pdbqt: Vec<u8>) -> Result<PreparedMolecule, PrepareError> {
+    let role = MoleculeRole::Ligand;
+    let member = crate::molecule::parse_snapshot(manifest, &member_limits(role), |_, _| Ok(pdbqt))?;
+    if member.molecule.provenance.role != role {
+        return Err(PrepareError::RoleMismatch { expected: role });
+    }
+    Ok(member.molecule)
+}
+
+fn member_limits(role: MoleculeRole) -> SnapshotLimits {
+    SnapshotLimits {
         atoms: atom_limit(role),
         branches: if role == MoleculeRole::Ligand {
             MAX_LIGAND_BRANCHES_PER_MEMBER
@@ -302,12 +321,7 @@ pub fn load_bounded_member(
         exclusions: MAX_ENSEMBLE_BONDED_EXCLUSIONS,
         remark_count: MAX_MEMBER_REMARKS,
         remark_bytes: MAX_MEMBER_REMARK_BYTES,
-    };
-    let member = load_prepared_snapshot(root, relative, &limits)?;
-    if member.molecule.provenance.role != role {
-        return Err(PrepareError::RoleMismatch { expected: role });
     }
-    Ok(member)
 }
 
 fn parse_manifest(text: &str, role: MoleculeRole) -> Result<Manifest<'_>, EnsembleError> {
@@ -1387,22 +1401,6 @@ pub fn check_ligand_conformer(
     )
 }
 
-/// Reuse the loader's reference mapping, relative stereochemistry and mobile
-/// bond/angle limits throughout a same-state receptor packing walk.
-pub(crate) fn receptor_geometry_check<'a>(
-    molecule: &'a PreparedMolecule,
-    map: &'a BTreeMap<String, usize>,
-    mobile: &'a BTreeSet<&'a str>,
-) -> impl Fn(&[Vec3]) -> Result<(), EnsembleError> + 'a {
-    let canonical = CanonicalMember::from_parts("reference", molecule, map);
-    let bonds = canonical.bonds();
-    let left = canonical.coordinates();
-    move |positions| {
-        let right: Vec<_> = canonical.order.iter().map(|&i| positions[i]).collect();
-        compare_coordinates(&canonical, &canonical, &left, &right, &bonds, mobile)
-    }
-}
-
 fn compare_coordinates(
     reference: &CanonicalMember<'_>,
     candidate: &CanonicalMember<'_>,
@@ -1509,18 +1507,6 @@ pub(crate) fn plausible_receptor_bond(a: Element, b: Element, bond: &Bond, lengt
         .is_some_and(|ideal| (length - ideal).abs() <= MOBILE_RECEPTOR_BOND_TOLERANCE_ANGSTROM)
 }
 
-/// Inclusive upper bound of the conservative single-bond covalent range.
-pub(crate) fn single_bond_covalent_range(a: Element, b: Element) -> f64 {
-    let single = Bond {
-        atom_a: 0,
-        atom_b: 1,
-        order: BondOrder::Single,
-        aromatic: false,
-        rotatable: false,
-    };
-    covalent_bond_length(a, b, &single) + MOBILE_RECEPTOR_BOND_TOLERANCE_ANGSTROM
-}
-
 pub(crate) fn bond_angle_degrees(
     coords: &[Vec3],
     center: usize,
@@ -1563,6 +1549,14 @@ fn covalent_bond_length(a: Element, b: Element, bond: &Bond) -> f64 {
         Element::I => 1.39,
         Element::Si => 1.11,
         Element::At => 1.50,
+        Element::Na => 1.66,
+        Element::K => 2.03,
+        Element::Co => 1.26,
+        Element::Ni => 1.24,
+        Element::Cu => 1.32,
+        Element::Cd => 1.44,
+        Element::Se => 1.20,
+        Element::Mo => 1.54,
         Element::Mg => 1.41,
         Element::Mn => 1.39,
         Element::Zn => 1.22,

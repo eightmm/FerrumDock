@@ -2,7 +2,11 @@
 
 Status: Draft implementation plan; no implementation or new test execution. Baseline: [209ee5d6](https://github.com/eightmm/FerrumDock/commit/209ee5d68b2d9070f3c08c3178e1e1556114f59d), inspected 2026-12-02. Scope: L01–L11 / M01–M10 / N01–N09. Dependencies: 01; 03 shared runtime, 04 ledger/metric, 06 actual resource/event scheduling, 07 traditional chemistry and 09 custom features coordinated early; 12 evidence.
 
-## Current code inventory
+> Historical plan. Native preparation and the standalone intake, disk cache,
+> checkpoint, telemetry, scheduler and decoy prototypes were retired. See the
+> [current scope](../implementation-backlog.md#prototype-retirement-2026-12-18).
+
+## Code inventory at the original baseline
 
 fd-chem has fdmol-v1/PDBQT import, gateway inspection, prep_adapter, stereo and roundtrip verification. tools/prepare_input.py uses pinned RDKit 2026.9.3/Meeko 0.8.0 for selected PDB and SDF/SMILES, but standalone CLI differs from external adapter protocol; actual pinned live preparation coverage remains open. SDF writer preserves formal charges/isotopes and retained serial map; complete source/H/stereo round trip remains unproven. mmCIF/XYZ inspection is not preparation. screen.rs loads a bounded complete JSON manifest (64 MiB/1M task cap); screen_intake.rs has JSONL/multi-record SDF preflight and backpressure primitives, not runtime wiring. fd-optim/src/cache.rs, checkpoint.rs, telemetry.rs, slurm_shard.rs and decoy_dataset.rs exist; checkpoint.rs explicitly serializes state but does not restore a search. research_api.rs has CPU-only typed docking and rejects CUDA. Do not recreate these modules. Implement three independently reviewable sublanes under WS11 (chemistry first where needed by 04/07/09; streaming and research consumers after 03/06).
 

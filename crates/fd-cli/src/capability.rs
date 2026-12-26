@@ -141,124 +141,58 @@ use {
 
 const ANALYTIC: &[Profile] = &[Vina, Vinardo];
 const SEARCH: &[Operation] = &[Dock, Screen, ResearchApi];
+const ALL_PROFILES: &[Profile] = &[Vina, Vinardo, Ad4];
+
+type Qualification = (Backend, LiveEvidence, ReleaseStatus);
+const CPU_PREVIEW: Qualification = (Cpu, CpuCiReference, SupportedPreview);
+const CPU_EXPERIMENT: Qualification = (Cpu, CpuCiReference, Experimental);
+const CUDA_PREVIEW: Qualification = (Cuda, SingleGpuMeasured, SupportedPreview);
+const CUDA_EXPERIMENT: Qualification = (Cuda, Unmeasured, Experimental);
+
+const fn row(
+    operations: &'static [Operation],
+    mode: ObjectiveMode,
+    profiles: &'static [Profile],
+    scope: Scope,
+    (backend, evidence, status): Qualification,
+) -> Row {
+    Row {
+        operations,
+        mode,
+        backend,
+        profiles,
+        scope,
+        evidence,
+        status,
+    }
+}
+
 const TABLE: &[Row] = &[
-    Row {
-        evidence: CpuCiReference,
-        status: SupportedPreview,
-        operations: &[Score],
-        mode: Direct,
-        backend: Cpu,
-        profiles: &[Vina, Vinardo, Ad4],
-        scope: Full,
-    },
-    Row {
-        evidence: CpuCiReference,
-        status: SupportedPreview,
-        operations: &[Score],
-        mode: Grid,
-        backend: Cpu,
-        profiles: &[Vina, Vinardo, Ad4],
-        scope: Full,
-    },
-    Row {
-        evidence: Unmeasured,
-        status: Experimental,
-        operations: &[Score],
-        mode: Direct,
-        backend: Cuda,
-        profiles: &[Vina, Vinardo, Ad4],
-        scope: Full,
-    },
-    Row {
-        evidence: SingleGpuMeasured,
-        status: SupportedPreview,
-        operations: &[Score],
-        mode: Grid,
-        backend: Cuda,
-        profiles: ANALYTIC,
-        scope: Full,
-    },
-    Row {
-        evidence: CpuCiReference,
-        status: SupportedPreview,
-        operations: &[Minimize],
-        mode: Direct,
-        backend: Cpu,
-        profiles: &[Vina, Vinardo, Ad4],
-        scope: Full,
-    },
-    Row {
-        evidence: CpuCiReference,
-        status: SupportedPreview,
-        operations: &[Minimize],
-        mode: Grid,
-        backend: Cpu,
-        profiles: ANALYTIC,
-        scope: Full,
-    },
-    Row {
-        evidence: Unmeasured,
-        status: Experimental,
-        operations: &[Minimize],
-        mode: Grid,
-        backend: Cuda,
-        profiles: &[Vina, Vinardo, Ad4],
-        scope: Full,
-    },
-    Row {
-        evidence: CpuCiReference,
-        status: Experimental,
-        operations: &[Dock],
-        mode: Grid,
-        backend: Cpu,
-        profiles: &[Ad4],
-        scope: SingleSeedMcOpt00,
-    },
-    Row {
-        evidence: Unmeasured,
-        status: Experimental,
-        operations: &[Dock],
-        mode: Grid,
-        backend: Cuda,
-        profiles: &[Ad4],
-        scope: SingleSeedMcOpt00,
-    },
-    Row {
-        evidence: CpuCiReference,
-        status: SupportedPreview,
-        operations: SEARCH,
-        mode: Grid,
-        backend: Cpu,
-        profiles: ANALYTIC,
-        scope: Full,
-    },
-    Row {
-        evidence: SingleGpuMeasured,
-        status: SupportedPreview,
-        operations: SEARCH,
-        mode: Grid,
-        backend: Cuda,
-        profiles: ANALYTIC,
-        scope: Full,
-    },
-    Row {
-        evidence: CpuCiReference,
-        status: Experimental,
-        operations: &[Ensemble],
-        mode: Grid,
-        backend: Cpu,
-        profiles: &[Vina],
-        scope: HostDirectRanking,
-    },
-    Row {
-        evidence: Unmeasured,
-        status: Experimental,
-        operations: &[Ensemble],
-        mode: Grid,
-        backend: Cuda,
-        profiles: &[Vina],
-        scope: HostDirectRanking,
-    },
+    row(&[Score], Direct, ALL_PROFILES, Full, CPU_PREVIEW),
+    row(&[Score], Grid, ALL_PROFILES, Full, CPU_PREVIEW),
+    row(&[Score], Direct, ALL_PROFILES, Full, CUDA_EXPERIMENT),
+    row(&[Score], Grid, ANALYTIC, Full, CUDA_PREVIEW),
+    row(&[Minimize], Direct, ALL_PROFILES, Full, CPU_PREVIEW),
+    row(&[Minimize], Grid, ANALYTIC, Full, CPU_PREVIEW),
+    row(&[Minimize], Grid, ALL_PROFILES, Full, CUDA_EXPERIMENT),
+    row(&[Dock], Grid, &[Ad4], SingleSeedMcOpt00, CPU_EXPERIMENT),
+    row(&[Dock], Grid, &[Ad4], SingleSeedMcOpt00, CUDA_EXPERIMENT),
+    row(SEARCH, Grid, ANALYTIC, Full, CPU_PREVIEW),
+    row(SEARCH, Grid, ANALYTIC, Full, CUDA_PREVIEW),
+    row(
+        &[Ensemble],
+        Grid,
+        &[Vina],
+        HostDirectRanking,
+        CPU_EXPERIMENT,
+    ),
+    row(
+        &[Ensemble],
+        Grid,
+        &[Vina],
+        HostDirectRanking,
+        CUDA_EXPERIMENT,
+    ),
 ];
 
 /// Enumerate resolver rows advertised by this build for the requested operations.

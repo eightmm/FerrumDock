@@ -1,6 +1,7 @@
 //! Counted host reference for temperature and steric replica exchange.
 
 mod steric;
+pub(super) use steric::{cross_energy, steric_log_alpha};
 pub use steric::{
     reference_reserve_v2, run_replica_bh_v2, StericReplicaDiagnostics, REPLICA_LAMBDAS_V2,
 };

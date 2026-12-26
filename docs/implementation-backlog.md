@@ -1,13 +1,582 @@
 # Implementation backlog
 
-Updated 2026-12-03 for integration baseline `53b663e`. The project charter
+The project charter
 sets current workstream priorities. The milestone plan records dependencies
 and historical evidence. This backlog defines reviewable increments and their
 completion evidence. The default status is **planned**. Implementation status
 requires code and verification evidence.
 [Project charter](../PROJECT.md), [Milestone plan](implementation-plan.md)
 
+### Compressed screen artifact DB
+
+`screen --result-db [--store-modes N]` accepts file or packed inputs. It
+streams Zstd Parquet row groups instead of writing task directories, retains
+failure rows and applies storage limits only after final selection. `export
+SCREEN_DIR --task-id ID --out NEW_DIR` verifies the batch receipt digest and
+extracts stored artifacts. This is separate from canonical and preview
+Parquet schemas. [Usage and limits](cli-and-artifacts.md#compressed-screen-results).
+CPU packed input smoke: four completed, no per-task folders, one stored pose
+from three requested, four artifacts extracted.
+
+Speed21: opt-in unsharded `--result-db --resume` from the first invocation.
+Uses one append-only temporary payload file plus SHA-256 spans in the existing
+journal, replays committed rows before new launches, and publishes a digest-bound
+DB before the final batch marker. CPU subprocess exits before seal, after commit,
+before/after finalization and after DB publication were recovered and exported;
+corrupt committed spans and changed storage caps were rejected. A plain DB
+without its journal cannot be resumed. The checkpoint is uncompressed and
+uncommitted work may be repeated, not recovered mid-trajectory.
+
+Frozen `d6caef4910cc474265897bc8da687288da253ba61662d8af123afd43938bcfe2`,
+512 packed CUDA tasks, ordered OPT00, 1024 × 15 × 128, Top-3 storage:
+SIGKILL at six seconds, 91 committed tasks reused, 421 completed on restart,
+including five with another attempt. 512 unique terminal tasks, drained and
+credits released. Full Arrow readback matched the original 512 PDBQT, SDF,
+TSV prefixes and terminal search effort. Finalized replay left SHA unchanged.
+Resume invocation throughput 15.94/s, not the non-journaled 10k rate. Local
+`data/local/speed21/{crash.py,crash_gpu.log,check.rs}`. This run predates the
+private temporary-file cleanup change and allocation-pressure splitting.
+
+Final release binary `cf9ac17826d1accab71503b92957dc04bc0db2ee7f9f557ef63f7de01441da74`:
+repeated the 512-task CUDA interruption test, reused 88 committed results,
+completed 424 on restart, and matched all 512 unique Top-3 PDBQT, SDF, TSV
+and terminal effort records. Finalized replay preserved the database hash.
+Only the three public outputs and `journal.jsonl` remained. Evidence:
+`data/local/speed21/final-restart.log`. Workspace: 1,140 passed, 100 ignored;
+single-GPU screen: 12 passed, two-device case excluded.
+
+Speed21 allocation-pressure test: isolated binary `d518f94315d1abb7398fab051cc65cd34039cd4fc892d4625748c1a9565ca203`
+injected `cuMemAlloc_v2` code 2 before new workspace construction when three
+slots were active. The GPU completed 64/64 tasks after 20 splits; all IDs,
+Top-3 SDF/PDBQT/TSV and terminal effort matched the original run. The resident
+wave drains the initialized prefix, then retries only the untouched suffix.
+No retry for a first-slot failure, launch/sync error or unknown spent work.
+This is not actual device memory exhaustion. Evidence: `data/local/speed21/{split.py,split.log,check.rs}`.
+
+Speed20 frozen binary `8d32b5270fadf9ebcfed001212ecea0cac8b3409c26a7f2d10d53af4c7fb3c71`,
+10,000 distinct packed ligands against 3PTB, CUDA ordered resident OPT00,
+seed 42, 1024 × 15, local cap 128, nine requested modes, 32 streams/window.
+Single process wall per setting, including output, not a paired speed study:
+
+| Output | Files | Logical MiB including sidecars | Wall s | Ligands/s |
+|---|---:|---:|---:|---:|
+| Speed19 task files, 9 | 40,002 | 575.12 | 273.446 | 36.57 |
+| Speed20 DB, 3 | 3 | 35.08 | 274.144 | 36.48 |
+| Speed20 DB, 9 | 3 | 77.15 | 277.460 | 36.04 |
+
+Both DB runs completed 10,000/10,000 with drained pipeline, credits released
+and 20,393,418,181 evaluations each. Full Arrow readback verified unique IDs,
+PDBQT, SDF, TSV and effort against Speed19 (rank prefixes for Top-3).
+Local evidence `data/local/speed20/{run.py,verify.rs,top3,top9}`.
+
+### Speed25 — ranked screen export
+
+`export SCREEN_DIR --top-ligands N --out NEW_DIR` ranks completed tasks by
+stored score then ID and retrieves their retained poses. On the Speed20 10k
+Top-3 DB, a single Top-100 export took 0.15 s, peak RSS 21,928 KiB. All 100
+IDs agreed with the summary ranking; 400 files and 300 SDF poses plus the
+index. This is retrieval, not screening throughput. Release binary
+`c6a20b3350348cbd5cc942f31231113658911ef5a8bd2de8c9d781fcfc962348`.
+
+### Speed24 — restartable output overhead
+
+For DB journals only, skip empty per-task staging directories and combine
+seal and commit in one durable `db_commit` frame after checkpoint sync.
+The legacy directory publication sequence is unchanged. Six CPU process-exit
+boundaries including `after_observed` passed recovery. Against Speed23, four
+alternating CPU pairs after one warm-up pair, 128 packed tasks with `--resume`
+from the first run, two chains × two steps, local cap 32 and Top-1 storage:
+median fresh wall 5.274 → 3.642 s, private directories 129 → 1, journal
+records 514 → 386, median journal bytes 254,909 → 212,276. All 126 completed
+and two no-pose outcomes matched by ID, score, effort and mode count;
+finalized replay verified for every run. Timing excludes replay. Not a GPU
+throughput result. Candidate `6e5f152b23ce1cba60396b18691f75698bd1e21227f6ca9a318e2d8eb83f940c`;
+local `data/local/speed24/{recovery.py,measure-l2d06jej/times.csv}`.
+
+### Speed23 — prepared inputs and selective result export
+
+Against Speed21, candidate `9fb0c8c02c73f80b6490b6a4c15d2b6c4328b9dfe9a085b24c3a4225578b578e`
+buffered pack writes, removed duplicate index text, stored binary digests and
+reused the parsed receptor companion name without skipping either file hash.
+Four alternating pairs after one warm-up pair: 10k build median wall 871 →
+829 ms, peak RSS median 17,240 → 10,248 KiB; inspect 16.80 → 16.35 ms,
+11,688 → 9,192 KiB. Pack and manifest SHA-256 matched. CPU 128-task journal
+screen median 5.942 → 5.887 s, not a clear speed gain. All IDs, statuses,
+mode counts, scores and evaluations matched, including the two no-valid-pose
+rows. Local `data/local/speed23/{bench.py,trial-5fiehni1/measure.csv}`.
+
+On the Speed20 10k × 9-mode DB, `export --task-id` still verifies the whole
+file SHA-256 and scans IDs for duplicates, but filters before decoding payload
+columns. Six alternating pairs after one warm-up pair: median wall 463.6 →
+197.4 ms, median process peak RSS 23,608 → 12,974 KiB. All four extracted
+files matched byte-for-byte for each pair. This measures single-task export,
+not docking. Speed21 release vs `583fb9ee938b7b774b762615a8ca17b63ae329dae7a3e91d56d2f8e425693ba4`;
+local `data/local/speed23/{export.py,export-coedqimy/times.csv}`.
+
+### Packed screen intake and scale gates
+
+`screen --ligand-library DIR` consumes `ligand_row` tasks directly from a v2
+pack with on-demand paired SHA checks, a shared serialized file cursor and
+worker-local validation. CPU coverage includes source removal, file/pack pose
+equality, repeated content, switched ordinal, corrupt replay and terminal
+artifact tampering. Parquet and mixing paths with rows are rejected. Planning
+still retains the index and task metadata. `benchmarks/prepared_scale.py`
+found 10,000 distinct PDBQT payloads in the selected pack, 90,000 short of
+100k. Direct 10k CUDA replay (binary SHA-256 `e655a5880432f947d2d47bf0befa83238c136283c7015afa7036f7af0b4444e2`,
+rows SHA-256 `3dbfc7e3b55156031e4b0f3fb3c827475be0bdf75d9ce3240ed3c0e1edcbcd5d`):
+3PTB shared receptor, seed 42, ordered Vina OPT00 1024×15, local cap 128,
+9 modes, window/stream limit 32/32, 8 GiB ceiling. 10,000/10,000 completed,
+273.446 s process wall (36.57/s), 20,393,418,181 evaluations. All pose hashes
+and effort records matched the earlier file-based 10k run. 345 waves, 32
+peak pending, drained and credits released. Preparation 10.918 s, search
+252.305 s. Single timing-only run, not a paired speedup or accuracy test.
+Multi-pack execution, safe prelaunch OOM splitting at the CLI boundary,
+real two-device recovery, and a sustained 100k run remain unqualified.
+Current scale target stops at 100,000 unique ligands, not one million.
+Speed22 input gate passed independently of docking: ChEMBL data from
+http://www.ebi.ac.uk/chembl, release chembl_35 (CC BY-SA 3.0), `chemreps`
+SHA-256 `bb7835f5cd7ce2d7206d4e4596bc58bf0108eb1e1ac159e00ff0c120b9cc3f64`.
+Of 147,318 shuffled, prefiltered candidates attempted, 100,000 were admitted
+with distinct source InChIKey connectivity blocks, RDKit canonical SMILES
+hashes and PDBQT hashes. Median 28 retained atoms, six active branches.
+Verified 555,862,045-byte pack, SHA-256 `1bf5dc03f14f8482b6e670905c3bea236cdb0e387a106db1825e6ee39a6841e5`.
+Local `data/local/speed22/{prepare.py,source.json,ledger.csv,inventory.json}`;
+not a redistribution or an accuracy benchmark. This is a different cohort
+from the 10k pack, not 90k additions to that pack.
+
+Speed22 GPU screen completed with frozen Speed21 binary
+`cf9ac17826d1accab71503b92957dc04bc0db2ee7f9f557ef63f7de01441da74`:
+3PTB, Vina OPT00 ordered resident MC 1024 × 15, cap 128, seed 42, 32 streams,
+9 modes requested, 3 stored, journal enabled. 100,000 completed, zero failed,
+cancelled or reused. Wall 8,003.262 s (12.495 tasks/s), peak RSS 813,216 KiB,
+204,230,590,901 evaluations; drained, credits released, no allocation splits.
+Arrow readback: 343 groups, 300,000 poses, DB 358,015,384 bytes, journal
+208,960,063 bytes. Pipeline overhead 3,666.236 s is a residual, not measured
+journal cost. Do not compare this as a paired slowdown against 10k without a
+journal. See `data/local/speed22/run-1797812175159366343.report` and
+`readback.log`. This predates the streamlined DB journal.
+
+Speed26: `--top-ligands 100 --sdf` on that database took 0.98 s (15,168 KiB
+peak RSS); all 300 record IDs matched summary rank order. CPU integration
+covers `--progress` and read-only finalized parent `--retry-failed` selection,
+child replay, setting mismatch, nested output and corrupt DB refusal. Strict
+same-build retries do not apply to older binaries.
+
+### Speed27: isolate recovery cost
+
+Same first 512 Speed22 molecules, GPU protocol and Top-3 storage as above.
+Two reversed passes, warmup and syscall tracing excluded. Speed26 journal on:
+33.085/34.170 s; off: 21.605/21.465 s. Aggregate 15.23 vs 23.78 tasks/s;
+recovery added 23.62 ms/task while search stayed within 19.55–19.78 s.
+Speed21 journal: 73.621/41.269 s, including a 55.148 s first search vs
+19.889 s second search; do not attribute that outlier to I/O. All six runs
+matched task IDs, Top-3 SDF/PDBQT/TSV bytes and effort (1,045,635,258
+evaluations/run). Independent 128-task `strace -f -c -w` samples counted
+788 vs 532 sync calls for Speed21 vs Speed26; summed syscall time can overlap.
+Local evidence: `data/local/speed27/{run.py,times,verify.py,told.sync,tbase.sync}`.
+
+Grouped DB observations and checkpoint barriers vs the same Speed26 control,
+order group/control/control/group: 28.666/33.423/33.583/29.170 s. Throughput
+15.28 → 17.71 tasks/s (+15.86%); total wall −13.69%. All four runs matched
+stored artifacts and effort as above. Packed launches 17 → 16; search wall
+19.59 → 19.80 s on average, not a GPU kernel speedup. Separate 128-task trace
+532 → 288 sync calls (280 fsync, 8 fdatasync). See `group-times`, `tgroup.sync`.
+No extrapolation to a full 100k rerun.
+
+Separate GPU interruption on the original 512-task Speed21 recovery fixture:
+128 reused, 384 restarted after SIGKILL, 512 completed and all Top-3 artifact
+bytes and effort matched. Finalized replay preserved DB, journal and both
+public receipts. The harness rejected one empty `batch-*` staging directory.
+Cleanup now targets only the verified finalized DB stage using nonrecursive
+`remove_dir`; preserve pre-finalization orphan files and archived torn tails.
+The corrected release passed the repeated SIGKILL test (128 reused, 512/512
+complete, exact Top-3 PDBQT/SDF/TSV and effort, unchanged finalized DB,
+empty private stage root). See `data/local/speed27/final-restart.log`.
+
+### Speed28: resident execution and asynchronous transfers
+
+[Plan, definitions, safety gates and paired measurements](resident-throughput.md).
+Added opt-in host timings for the resident path including setup components,
+no-pending spans and overlapping tail, device metadata from the owning grid,
+a single completion wait preserving stream retirement, and same-stream pinned
+chain initialization with one barrier. The 256-row tests establish matched
+stored artifacts and effort, not a sustained speedup. The large change in
+shared-device conditions was visible even *within* the final control run:
+mean attributed search per 32 consecutive input rows fell from 114.3 to
+38.8 ms/task. Do not use standalone before/after times to attribute this
+change to the code. No bundled PTX change. Continuous cross-wave refill and
+a device-level timeline remain separate gates.
+
+### Speed31: resident warp launch bounds
+
+The `(256,2)` launch bound targets additional resident blocks, not a fixed
+register count across hardware. On the assigned Blackwell GPU the ordered
+Warp4 screen gained 26.10% on 10,000 ChEMBL rows at matched effort and stored
+Top-3 artifacts. Isolated fd-cuda and live single-GPU CLI tests passed (254).
+A fresh isolated regeneration matched both PTX and manifest byte-for-byte;
+the Rust launch bound and matching generated bundle were integrated together.
+The PTX interface digest now includes optional `.minnctapersm` following
+`.maxntid`. See [paired evidence and remaining gates](resident-throughput.md#speed31-first-10000-chembl-35-rows-paired-confirmation).
+Speed33 subsequently completed all 100,000 ChEMBL tasks with `--resume`
+from a fresh directory, 21.03/s including publication (4,755.350 s). See
+[100k evidence](resident-throughput.md#speed33-measured-100000100000-completed-no-reuse).
+This does not qualify other devices.
+
+**2026-12-22 — Speed50 integration.** Ordered resident pair staging is now
+allocated only for the staged path. Pinned verification overlap shares up to
+32 credits with preparation and pending writes. Integrated CPU checks and
+20 focused GPU tests passed; 256 full-nine signatures and interrupted replay
+matched. Delayed DB drain excluded after a poisoned-append regression.
+
+**2026-12-23 — Speed52.** Integrated ordered staged MC torsion rounds,
+per-ligand plan allocation and rebind, and the bounded quaternion rounding
+fix. Full-nine parity and SIGKILL replay passed on one GPU. The isolated
+10k comparison (+2.08% pooled) was followed by integrated 10k ABBA
+(+2.02%, both wall pairs improved) and one fresh durable 100k run at
+37.11/s. The 40/s goal remains open. [Validation](resident-throughput.md).
+
+**2026-12-23 — Speed51.** Selected the isolated explicit Block incident
+index for the working tree after 1,728 boundary records matched serial and
+256 resident tasks matched Speed50. Integrated checks passed: 1,195 workspace
+tests, 27 example tests, 23 focused GPU tests and SIGKILL replay with 256
+unique commits. See
+[measurements and scope](resident-throughput.md).
+
+### Resident memory and submission width
+
+[Stream memory experiment](../benchmarks/results/vina127_reference/STREAM_MEMORY.md)
+adds explicit 16/32/64/128 per-owner submission limits, measured pending
+handles and estimated pooled workspace peak. Keep default cap 16; 256-case
+pilot sampled 694–974 MiB process memory, with identical poses and effort.
+At 1,024 inputs 32/32 reached 37.18/s vs 37.33/s at 128/128. Separate
+32/32 experiments with preclassified pair parameters or tile adjacency
+masks matched the control digests but did not improve throughput; neither
+kernel was adopted. [Candidate cost probes](../benchmarks/results/vina127_reference/CANDIDATE_COST.md)
+matched pose and effort digests across 27,524 executions. Geometry reuse,
+compact suffix readback, terminal archive trimming and flat grid indexing
+showed no consistent material end-to-end improvement; none adopted.
+[Warp torsion probes](../benchmarks/results/vina127_reference/TORSION_COST.md)
+matched 15,728 task executions. Parallel trig was not adopted. Paired torque
+projection improved both 1,024-input pairs (+1.57% aggregate), but the two
+10k comparisons disagreed (36.00 → 32.50/s aggregate, identical effort and
+poses). Keep the original kernel.
+
+### Repeated-receptor screen preparation
+
+[Paired measurements](../benchmarks/results/vina127_reference/PAIR_SCREEN.md#host-receptor-reuse-no-ptx-change):
+worker-local weak reuse after rereading and validating both files, full per-task
+charge, no score or PTX change. 1,024 shared-receptor inputs 33.78 → 36.19/s;
+7,864 tasks across all runs matched pose hashes and effort. Workspace tests
+1,127 passed / 100 ignored, live single-GPU screen 12 passed. Separate dual
+shuffle kernel probe remained isolated.
+
+### Chain overlap and local optimization diagnostics
+
+[24-case Vina audit](../benchmarks/results/vina127_reference/BASINS.md):
+step-15 overlap varied from 77.6% to 5.1% across torsion strata. Five later
+winning chains were inside 2 Å of an earlier representative. CPU diagonal
+scaling improved many Halton objectives but did not improve redocking.
+[Protected restart follow-up](../benchmarks/results/vina127_reference/REDEPLOY.md):
+968 policy rows on 121 targets × two seeds, plus three paired GPU replays.
+Protected vs continuation Top-1 150 vs 149 and Top-9 190 vs 192 of 242.
+Keep continuation; no evidence to justify device-side relocation.
+
+### Cooperative search and bank replay
+
+[GPU v1/RE8 vs Vina](../benchmarks/results/vina127_reference/STERIC_VINA.md)
+and [ordered MC + RE8 replay](../benchmarks/results/vina127_reference/HYBRID.md)
+use the same 121 redocking cases. Seed 42 found four extra recoverable
+cases in the exported union but no net Top-9 benefit from common direct
+ranking. Keep this separate from GPU-resident search; confirm on additional
+seeds before changing candidate selection or allocating more replicas.
+
+### Ordered search budget measurements
+
+[Budget sweep](../benchmarks/results/vina127_reference/BUDGET.md) separates
+per-solve caps, search width, depth, structure-based allocation and a direct
+refinement stage. Compare panel hits and library throughput separately;
+retain OPT-00 and existing defaults until independent confirmation.
+
+### Ordered intramolecular gradient experiments
+
+[10k replay and pair kernels](../benchmarks/results/vina127_reference/PAIR_SCREEN.md):
+all 10,000 pose hashes and effort records replayed. The Armijo-gated binary
+measured 22.22/s overall despite a short paired rate of 31.88/s; a late
+slowdown was not reproduced by the same ligand slices in fresh processes.
+Do not extrapolate the short runs. CR07 now probes exact and partial pair tiles.
+The opt-in ordered warp skips endpoint writes for exact zero vectors while
+keeping full-warp participation, scoring and work counts. The integrated PTX
+matches the sparse pilot (+2.61% on 128 distinct ligands, +8.16% on 44 flexible
+ligands). Sparse 10k replay completed 10,000/10,000 in 334.02 s (29.94/s),
+matching all original ordered pose hashes and effort fields. Peer-mask and
+unroll variants remain isolated.
+
+### Cooperative BFGS trial projection
+
+[Warp sweep and clock probes](../benchmarks/results/vina127_reference/DENSE_BFGS.md):
+retain dense OPT-00; skip chart projection after a failed Armijo energy check.
+The call still counts against the budget. D≤12 transposed storage, direction
+fusion and shared Hessian storage were measured in isolation and not adopted.
+Next isolate torsion projection and pair accumulation costs, and validate on a
+larger screen before extrapolating kernel gains.
+
+### Non-BFGS staged search (research)
+
+[First-order evidence](../benchmarks/results/vina127_reference/FIRST_ORDER.md):
+standalone CUDA FIRE/BB1 ± fixed RMS scaling, cell shortlist, CPU MAP-Elites/DE,
+optional GPU steric intervals and FP64 finalization. FIRE → AdaDelta avoids
+BFGS when RE8 is disabled. No runtime preset change. No convergence or
+matched-quality speed win established; next compare actual work and wall,
+validate chemistry coverage and test a larger symmetry-aware panel.
+
+### Native screen throughput
+
+[Dynamic launch slots](../benchmarks/results/vina127_reference/DYNAMIC_SLOTS.md): `--dynamic-slots` can pre-stage a second bounded window, check snapshot events once per selection, and refill up to 16 outstanding launch positions. It is opt-in: the 128/248 pilots improved against FIFO32 but did not consistently beat FIFO16. The resume identity now distinguishes both dynamic slots and cached workspaces. Keep the candidate-admission schedule fixed and investigate differences in pair-gradient accumulation before making replay claims.
+
+[Conditional CUDA OPT-01 rechart](../benchmarks/results/vina127_reference/RECHART.md) is implemented for standalone and resident warp controls. At cap 128, line-search failures fell from 204 to 35 of 1,536 plain solves and 97 to 54 normalized, with more actual evaluations and no gradient convergence. Preserve defaults. CR07 seven and screen ten live checks passed on the revised module; the earlier CUDA 700 modules were rejected.
+
+[FD-009 budget and parallel first-step diagnostics](../benchmarks/results/vina127_reference/ARMIJO.md): 384/384 eight-way packed OPT-00 first steps matched serial selection, but 3,754 physical evaluations vs 810 consumed. This does not implement multi-iteration resident speculative search. OPT-01 budget sweeps up to 512 evaluations did not establish convergence. [Flexible panel](../benchmarks/results/vina127_reference/FLEXIBLE.md): no automatic schedule or history change justified.
+
+[Shared warp ordered gradients](../benchmarks/results/vina127_reference/ORDERED_PAIRS.md): matched 1k ordered 38.697 s vs atomic 84.327 s and Uni-Dock 75.441 s. Single-process 10k ordered 327.40 s. Paired 121-target, two-seed symmetry totals tied, but the flexible subgroup lost two Top-1 and two Top-9 hits. Keep opt-in. `screen --opt01-trial` now separately compares atomic resident L-BFGS histories and first-trial normalization; the singleton GPU smoke and replay identity tests passed. Do not infer convergence from completion.
+
+[10k pilot and matched OPT-01 controls](../benchmarks/results/vina127_reference/RESIDENT_10K.md): all 10,000 selected inputs completed in 768.02 s. The separate matched 1k comparison **favored Uni-Dock** (76.201 vs 82.582 s). Retain opt-in allocation reuse pending repeat and race analysis. The normalized first trial reduced line-search failures but did not establish convergence or pose quality. The separate `--benchmark-steric-re8` control now connects bounded CUDA exchange to both resident epochs; 3PTB live receipt checks passed. Lineage, population-level quality and multiple devices remain unqualified.
+
+[Same-receptor speed trial](../benchmarks/results/vina127_reference/STREAM_SPEED.md): bounded FIFO stream refill and opt-in alternate four-warp/16-task operating point. On one shared device the 139-task run exceeded Uni-Dock balance throughput with unchanged native 1024×15 limits. Do not infer matched pose quality, bitwise parity with every window, or support for an automatic policy change. Validate larger libraries and additional architectures before automatic selection.
+
+### Native MC and exchange follow-up
+
+[Two-seed PB2, shared receptor timing, termination audit and CPU optimizer control](../benchmarks/results/vina127_reference/NATIVE_FOLLOWUP.md). The GPU exchange primitive is tested separately; the resident v1 controller does not schedule it. Remaining: account for exchange work in the controller, isolate line-search failures and gradient stagnation, and increase effective heterogeneous packing. No preset change.
+
+### Vina reference and FerrumScore
+
+Owner direction, 2026-12-19. These are targets, not existing CLI presets.
+
+The [first reference probe](../benchmarks/results/vina127_reference/RESULTS.md)
+adds side-by-side `fd-scoring` and `fd-optim` `vina127` modules, a research
+example and live comparison script. The CUDA mode samples uploaded maps in
+FP32 with the existing bundled PTX; host control and direct refinement remain
+FP64. Do not mistake local fixture agreement for seeded search equivalence.
+The [stream audit](../benchmarks/results/vina127_reference/STREAM.md) matches
+32/32 first proposals at seed 42 against instrumented Vina 1.2.7; only 13/32
+first hunt solves also matched pose and evaluation count. The repeated site
+sampler keeps device buffers, not MC state. The separate [resident pilot](../benchmarks/results/vina127_reference/RESIDENT.md)
+puts FP64 independent-chain MC, BFGS and per-chain archives on CUDA. It is
+not a product backend; merge and direct refinement are still on CPU. The
+[warp follow-up](../benchmarks/results/vina127_reference/WARP.md) adds one
+warp per chain, exact channel reuse, multiple ligand models per launch,
+opt-in mixed map storage and independent CPU chain workers. The [CPU follow-up](../benchmarks/results/vina127_reference/CPU.md)
+separates output-preserving work-buffer reuse from the CPU-only `--cpp-order`
+experiment (21/32 first hunts match pose and calls). Finish reference parity
+and speed before accelerating the in-house methods: isolate remaining first
+divergences, audit the final box criterion on partial archives and profile
+flexible-ligand pair evaluation. The [warp scratch and seed batch](../benchmarks/results/vina127_reference/LANES.md)
+reduced kernel time without changing the five measured CUDA outputs. A shared-grid
+3PTB probe reached 94.1 completed seeds/s vs 42.9 on the CPU arithmetic audit,
+but returned fewer successes (118 vs 123 of 128); all failed seed rows count.
+[Direct comparisons](../benchmarks/results/vina127_reference/DIRECT.md) separate
+the unmodified wheel from external C++ with an explicit proposal count. At
+8 × 32 on the 139 prepared PB2 inputs, single-target process sums were 81.69 s
+C++, 19.67 s CPU, 83.81 s GPU including failures. This is a setup-dominated
+probe, not a stock-search benchmark. `--dock-only` in the research example
+allows off-site input conformers without skipping final validation. Full PB2
+CPU comparison: 139/139 completed stock vs 136/139 Rust; symmetry Top-1
+79 vs 74, Top-9 112 vs 106. The opt-in [Vina finalization probe](../benchmarks/results/vina127_reference/FINALIZE.md)
+restores all three rejected winners without hiding rank-nine penalties. Keep
+strict results separate. The [CPU search arithmetic audit](../benchmarks/results/vina127_reference/CPP_SEARCH.md)
+matched 512/512 prefix Hunts, 38,862,917 full search calls and all 36 wheel
+ranks on four fixtures. Keep `--cpp-search` opt-in pending broader validation;
+this evidence does not transfer to GPU trajectories. The [multi-warp experiments](../benchmarks/results/vina127_reference/BLOCK.md)
+add seven pair stripes, two concurrent Armijo trials and a combined mapping
+as separate opt-ins. Charge all physical calls, including discarded trials;
+keep the default warp and product presets unchanged. The [GPU latency and
+batch increment](../benchmarks/results/vina127_reference/LATENCY.md) trades
+cold shared archive storage for lane-local coordinates, fuses BFGS direction
+updates, reuses row candidates and overlaps initial map and module work.
+[Wide search](../benchmarks/results/vina127_reference/WIDE.md) raises the
+per-search limit to 1,024 and compares the default archive with experimental
+best-only retention. Neither short search nor reduced retention is promoted.
+Bound long GPU launches
+with persistent state and qualify sustained screening separately.
+Keep alternative prepared typing and symmetry cases in the qualification.
+
+1. Freeze the upstream 1.2.7 source identity, license review and CPU oracle.
+   Extend the [existing comparisons](compatibility-and-validation.md) from four
+   poses to probes for typing, exclusions, radial tables, cutoff boundaries,
+   grid alignment/interpolation, box penalty, direct and map gradients,
+   intra reference and torsion reporting. Compare components, not just totals.
+   Keep the upstream executable/package external to the native runtime.
+2. Match independent MC to upstream, not a collection of tuned variants.
+   Audit RNG and initialization, mutation selection and scale, BFGS and line
+   search, acceptance, extra solves, effort heuristics, merging, clustering,
+   direct refinement and reporting. Replay controlled single-chain steps first,
+   then multi-start runs with actual work counters. Distinguish policy parity,
+   numerical tolerances and exact seeded trajectories. Do not silently relabel
+   historical `mc-chains-v1` or change prior `vina` receipts.
+3. Develop the [FerrumScore](ferrumscore-calibration.md) objective separately.
+   Compare both scorers on identical poses, then cross each with independent
+   and Cooperative search. Keep ring fields and other new terms out of the
+   Vina reference. Qualify CPU first, then CUDA independently; keep current
+   defaults until reviewed. Reuse shared primitives, not duplicate runtimes.
+
+### Hard-pool replay and directional field pilot (2026-12-19)
+
+The [CPU pilot](../benchmarks/results/hard_pool_cpu_2026-12-19/RESULTS.md)
+freezes the pre-clustering pool via `search_policy_bench --capture-hard-pool`.
+Use `benchmarks/hard_pool_replay.py` for fixed-pose experiments only. Separate
+post-search diagnostics from search effort. In one seed the upstream Vina
+Top-9 exceeds RE/8 pool coverage. Next: validate wider search and direct
+refinement on development targets before changing defaults. The parallel-ring
+field is offline only; no CUDA or gradient qualification.
+
+### Cooperative RE parameter screen (2026-12-19)
+
+The [parameter study](../benchmarks/results/steric_cooperative_re_cpu_2026-12-18/PARAMETERS.md)
+adds seven single-variable CPU arms to `search_policy_bench`, with explicit
+ladder/temperature receipts. The benchmark uses one arm table and the existing
+`StericBankCell` instead of duplicating factorial labels. `BankPolicy` replaces
+independent cell/cooperation/exchange flags; the two directions of an exchange
+share one checked charge path. Existing Rust entry points, default independent
+MC and CUDA policies remain unchanged. The development panel selected
+`coop_re8_strong` for PB2 follow-up, not for default deployment.
+
+### Resident RE preparation (2026-12-19)
+
+The CPU sweep now consumes tested disjoint edge and quota helpers. No
+resident exchange launch is enabled. Split resident proposal chunks at each
+exchange boundary; run destination-lambda cross scoring separately after all
+warps settle (no new block barriers in independently retiring MC warps).
+Reserve two calls per eligible edge, charge each started destination even on
+invalid outcomes, then swap only current walker pose and destination energy
+on joint acceptance. Keep RNG, best, quotas and counters slot-owned. Validate
+`last_states`, cross receipts, suffix parity and failure accounting; disable
+lineage until it tracks swapped walkers. The current v1 hard-only evaluator
+array is not a valid implementation of Hamiltonian exchange.
+
+### Cooperative exchange CPU research (2026-12-18)
+
+`search_policy_bench` now compares `coop_re8`, `coop_re16` and `coop_re32`
+with both no-swap controls. `StericBankDiagnostics` gains exchange interval,
+started cross-call count and invalid count (source change for external struct
+literals). Existing v1 `dock` manifests reject exchange diagnostics. No CUDA,
+production preset, equilibrium sampling or default change. See the
+[paired development results](../benchmarks/results/steric_cooperative_re_cpu_2026-12-18/RESULTS.md)
+and [exchange contract](search-and-pose-spec.md#cooperative-replica-exchange-cpu-research-only).
+RE/8 is exploratory: +6 Top-1 hits in 410 pairs, CI includes no effect. The
+RE/32 negative control reproduced v1 common/native metrics and controller
+accounting in all 410 pairs with zero attempted swaps.
+
+### PB2 external preparation (2026-12-18)
+
+On the prepared-only working tree based on `ea330151`, RDKit 2026.9.3 and
+Meeko 0.8.0 prepared 111/308 strict pairs and 139/308 in the separate
+[meeko_pocket_v1 arm](../benchmarks/posebusters_v2/README.md#external-pocket-sensitivity-arm).
+All 111 common ligand/receptor PDBQT pairs and boxes were unchanged. The new
+arm omitted 117 incomplete residues on 23 targets (599 observed heavy atoms,
+minimum box distance 8.3827 Å). Rechecked retained coordinates and verified
+all 139 packed ligand rows. First failures: 107 incomplete pocket residues,
+55 other receptor failures, five reference identity and two output validation
+failures. No general flexible macrocycle support or accuracy gain implied.
+
+### Prototype retirement (2026-12-18)
+
+Breaking experimental Rust API changes on the prepared-only tree, base
+`ea330151`. A workspace caller audit found no runtime or benchmark consumers
+for these separate prototypes. External library consumers are not observable.
+
+- Retired `fd-cli::screen_intake` (standalone JSONL), `fd-optim::scheduler`,
+  `fd-optim::telemetry` and `fd-cuda::hetero_dispatch`. Use the bounded JSON
+  `screen` manifest, `streaming`, `heterogeneous` and `cross_ligand` paths.
+  The actual screen metrics, memory admission and device ownership stay in place.
+- Removed the unused persistent `DiskCache`, entry/grid codecs and `checkpoint`
+  state serializer, which never restored a running search. Kept journal digest
+  tags and version, key golden vectors, in-memory grid reuse and task-level
+  `--resume`. Counted and legacy MC still compare candidates and work directly.
+- Removed `fd-optim::decoy_dataset`, `fd-scoring::plugin_registry` and the
+  test-only T09 adaptive MC allocator. No automatic substitute for these APIs.
+  Custom pair terms, adaptive ensemble allocation, the checkpoint/restart
+  research benchmark, independent numerical references and evidence remain.
+
+Rust: 271 → 258 files; 210,474 → 201,393 lines (−9,081). Dedicated tests and
+support account for −3,187; the other −5,894 include inline tests and T09.
+This does not measure executable size or throughput.
+
+### Prepared-only cutover (2026-12-18, base `ea330151`)
+
+Owner decision: retire product raw chemistry, adapter subprocesses, the standalone
+preparation bridge, input conformer and receptor member generation, and their
+cache. Preserve prepared graph/stereo checks, historical AD4 charge exclusions,
+external ensemble docking, joint refinement, and scientific benchmark receipts.
+The new `fd-prepared-library-v2` stores exact ligand file pairs; no migration
+from raw SMILES snapshots or direct library-to-screen dispatch is implied.
+CLI cases cover order, source removal, corruption, unsupported versions,
+no overwrite, links and refusal of the retired build option. Receptor inputs
+remain ordinary prepared files. Old WS29 evidence is historical only.
+
+Local release check: `3ptb`, `1stp`, `1hsg`, `10gs` ligand pairs packed in
+that order into 20,840 bytes and all four rows verified. For the 3PTB WS18
+case, CPU Vina and Vinardo `scores.tsv`, `poses.pdbqt` and `poses.sdf` matched
+the pre-cutover artifacts byte for byte, with unchanged configuration and
+effort. All 16 top-level commands matched the CLI table. No live external
+preparation or CUDA validation is implied.
+
+The Rust snapshot went from 339 files / 276,006 lines to 277 / 211,892
+(`rg --files -g '*.rs'`, including comments). Of the 64,114-line reduction,
+28,053 lines are dedicated test/support files; the other 36,061 include inline
+tests. This is a scope reduction, not a runtime speed or binary size claim.
+
 The historical starting point is the [bootstrap](bootstrap-validation.md).
+
+### CLI test consolidation (2026-12-18, base `ea330151` plus cutover)
+
+Combined repeated help/status calls, device preflight checks and canonical
+schema rejection cases. Preset builder checks now run as unit tests; the
+CLI rejection table runs in `tests/cli.rs` instead of a separate WS25 target.
+Shared launch and TSV helpers preserve the separate clean-environment tests.
+Across `cli`, WS25, canonical dock and the affected screen validation tests,
+`strace -f -e execve` counted 276 → 256 FerrumDock invocations (20 fewer
+help/status calls and one fewer device discovery, plus a new CSA rejection).
+This is a subset count, not a timing measurement. Net Rust change: −366 lines
+(−451 integration/support, +85 inline tests), −13 test functions, −1 file.
+No scoring, search or CUDA execution changes.
+
+### Prepared-input deduplication (2026-12-18, base `ea330151` plus cutover)
+
+FD-005, FD-009 and batch tests now load the prepared graph with `fd-chem`.
+They retain the benchmark's all-ROOT pivot, independent FP64 arithmetic and
+FD-009 symmetry enumeration. FD-009 and the batch suite share CPU grid layout,
+site packing and seeded starts. Across 3ptb, 1stp, 1hsg and 10gs, before/after
+FD-009 inputs (including both profile descriptors, permutations and 64 starts)
+matched. FD-005 CPU grid values, headers, templates, pairs and 64 generated
+poses per complex matched byte-for-byte in a local comparison. No device timing.
+
+The CLI shares non-final JSON field formatting and capability qualifications.
+Registry and AD4 tests use their existing CLI suites; the unused raw-preparation
+fixture helper is gone. Rust totals: 277 → 272 files, 211,892 → 210,840 lines
+(−315 in `src`, −260 in examples, −477 in tests and test support).
+
+### Host and fixture deduplication (2026-12-18, base `ea330151` plus WS18)
+
+MC, CSA and LGA now share initialization and heavy-coordinate checks. Dock,
+minimize and the research API share energy conversion. The file and screen
+JSON readers share grammar but retain distinct depth, escape and integer
+policies. Their parser tests run once, not in every importing test binary.
+FD-005, FD-009 and batch tests share fixture helpers in `fd-cuda/test-support`.
+On the WS18 case below, post-change release scores, PDBQT and SDF matched the
+prior debug artifacts byte-for-byte for both profiles. This is not device or
+throughput evidence. The separate JSONL intake was subsequently retired.
+
+### WS18 — Final distance windows (2026-12-18, base `ea330151`)
+
+Implemented [opt-in CPU release filtering](cli-and-artifacts.md#final-distance-windows)
+for one prepared pair. `fd-scoring` checks the same resolved distances used by
+search; `fd-cli` filters before ranking and records outcomes and configuration
+identity. No default, kernel or objective change. On 3ptb with the documented
+windows, seed 11, four chains and 40 MC steps, both debug and release Vina
+retained 6/9 in-window before final selection (4 written), Vinardo 9/9 (8
+written). Independent distance checks on the 12 debug PDBQT poses passed.
+This tests filtering, not pose recovery. The `search_opt_ins` tests cover
+incompatible options, unchanged direct scoring and empty output after a miss.
+[WS18 scope and comparison](workstreams/18-explicit-docking-restraints.md)
 
 ### Native runtime and result implementation (2026-12-05)
 
@@ -73,17 +642,17 @@ and downstream docking recovery remain unmeasured.
 | FD-007 | Implemented (`4f2cdda`, `988fa87`) | CPU MC search + RMSD; device used for batched local solves only |
 | FD-008 | Implemented for single and multi-seed complexes (`53b663e`); Wave O12 adds prepared CPU evaluators (WS16), `screen --refine-direct`/`--refine-top-k`, `pose_geometry` (WS17) and multi-seed `ensemble_poses` (WS13) | CPU/CUDA, `opt00`–`opt03`, Vina/Vinardo, `--seeds`/`--num-seeds` (`fd-dock-multiseed-v1` + bounded CUDA batch packing), opt-in `--resident-mc`, default `dof-scaled-v1` budgets (`--mc-steps auto`, `--local-evals auto`), parallel active-type CPU grids/search (`--cpu-threads`). Q-007 adds final CPU direct `--refine-direct none\|rescore\|minimize` (default `none`). FD-008.04 records 86 total runs across CUDA and PyPI `vina 1.2.7`. [Q-007](open-decisions.md#q-007-resolution), [report](../benchmarks/fd008_upstream_comparison.md) |
 | FD-009 | **Measured, no promotion** | Automorphism-corrected RMSD, seeds 42–44, and matched-start `opt01` history ablation (`m = 3, 5, 7` measured, `m = 11` rejected at `FD_LBFGS_MAX_HISTORY=7`). `opt00` stays the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
-| FD-010 | Single-device CLI measured; homogeneous GPU packing, `--resident-mc`, prefetch/output workers implemented | `screen` caches receptor grids (`grid_ptx_sha256` provenance), packs compatible identical-ligand CUDA tasks under `--max-inflight` with exact parity, supports `auto` budgets and `--cpu-threads`, and exposes opt-in `--resident-mc`. Single-launch heterogeneous distinct-ligand GPU dispatch (`fd-cuda::heterogeneous` / `hetero_dispatch`), overlap measurement, and actual memory accounting remain open. [Report](../benchmarks/fd010_screening_report.md), [prefetch](prepared-prefetch.md), [output worker](output-worker.md), [solver](../crates/fd-cuda/src/cross_ligand.rs) |
+| FD-010 | Single-device CLI measured; homogeneous GPU packing, `--resident-mc`, prefetch/output workers implemented | `screen` caches receptor grids (`grid_ptx_sha256` provenance), packs compatible identical-ligand CUDA tasks under `--max-inflight` with exact parity, supports `auto` budgets and `--cpu-threads`, and exposes opt-in `--resident-mc`. Mixed-ligand packing uses `fd-cuda::heterogeneous` and `cross_ligand`; overlap measurement and actual memory accounting remain open. [Report](../benchmarks/fd010_screening_report.md), [prefetch](prepared-prefetch.md), [output worker](output-worker.md), [solver](../crates/fd-cuda/src/cross_ligand.rs) |
 | FD-011 | Device pool and CLI sharding implemented, hardware validation partial | `fd-cuda::multi_gpu` has one-live-GPU and simulated 2/4-device evidence. PR #9 adds static `screen --devices` sharding, device-thread sessions and manifest-order aggregation. Static Vina resident MC was measured on one node per model, with 32 tasks per arm and two paired repeats. The median one-device to two-device wall-time ratios were 1.74× for 2× RTX 5070 Ti and 1.72× for 2× RTX 4070 Ti SUPER. Four-device scaling, dynamic-schedule throughput and this paired workload on other GPU models remain open. [Two-device results](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md) |
 | CR-00..CR-08 | Rust PTX selected as sole CUDA backend by owner-authorized O17 cutover; historical CR-08 parity gates remain open | `rust-bundled` is the sole provenance; `--cuda-kernels` selection is removed. `--resident-mc` stays opt-in (`opt00`/`opt01`), and `--cuda-mapping` remains available. The cutover does not claim multi-complex parity, Compute Sanitizer, or wider CUDA validation. [Historical RFC/evidence](cuda-rust-migration.md), [Q-023](open-decisions.md) |
 | FD-012 | Out of scope | External AI rescoring removed; native direct scoring/refinement remains. Do not reactivate without an explicit new owner decision. |
 | FD-013 | Checklist current | Rust and Python policy CI are implemented. FerrumDock adopted Apache-2.0 for its own code on 2026-12-07. FD-013 still requires a clean-machine rehearsal on a second host, reproducibility CI evidence, final bundled PTX/cuda-oxide notices, and confirmation of the banner rights in `docs/assets`. The embedded Richardson Top8000 rotamer data retain CC BY 4.0 and are excluded from the Apache-2.0 grant. [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES) [D-015](open-decisions.md#d-015--q-019-resolution) [Release checklist](release-checklist.md) |
 | FD-014.01/.02 | Vina/Vinardo CPU and CUDA profiles | CPU reference and profile oracle, CPU/CUDA grids, `score-complex`, `dock`, and `screen` with `--scoring vinardo`. [Crystal-pose comparison](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison) |
 | FD-014.03/.04 | CPU pair, grid, `.map`, F0/F1 implemented | `score-pair --ad4` exposes typed AD4.2 pair energy and Cartesian gradients; `fd_scoring::ad4_grid` provides a binned CPU FP64 trilinear AD4 grid and `ad4_map` parses AutoGrid `.map` files. `fd_scoring::custom` adds seven composable CPU terms plus `ElementRadialProfile` and `ElementFeatureProfile`. Experimental single-seed AD4 grid docking (`dock --scoring ad4`) runs on CPU or CUDA, without AD4 screening or multi-seed docking. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
-| Raw-input gateway and preparation | Library and CLI implemented | `inspect-input` covers PDB, PDBQT, both SDF versions via `sdf`, mmCIF `_atom_site` and single-frame XYZ. XYZ remains `inspected-only` without policy enforcement because it carries no chain, bond or model state. `prepare-input` runs an external adapter and validates its `fdmol-v1` and PDBQT output. [Gateway](../crates/fd-chem/src/gateway.rs), [preparation runner](../crates/fd-chem/src/prep_adapter.rs) |
-| Heterogeneous CUDA layout (PR #12 and Wave H) | Library candidates | `fd-cuda::heterogeneous` packs independent ligands and chains; `hetero_dispatch` adds host-side planning and `resident_mc` adds library-side contracts for bounded GPU MC chunks. A single launch spanning distinct ligand layouts and CLI integration remain open. [Device search](device-resident-search-next.md) |
-| Geometry scaling (PR #13) | CPU reference | `fd-core::geometry_metric` and `ScaledObjective` have fixed-chart derivative tests. Molecular integration and matched-quality ablations remain open. [Geometry experiment](geometry-aware-optimizer.md) |
-| Standalone Python tools (PRs #8/#10) | Prototype bridge and prepared latency runner | `tools/prepare_input.py` uses pinned RDKit/Meeko for selected PDB and SDF/SMILES. `benchmarks/compare_engines.py` records prepared single-complex latency. Dependency-free CI covers policy and metrics. Live bridge and comparator tests remain open. [Raw bridge](raw-preparation-bridge.md), [Engine runner](external-benchmark-runner.md) |
+| Raw-input gateway and preparation | Retired | Use externally prepared `fdmol-v1` and PDBQT inputs. |
+| Heterogeneous CUDA layout (PR #12 and Wave H) | Library candidates | `fd-cuda::heterogeneous` packs independent ligands and chains; `cross_ligand` supports compatible mixed layouts and `resident_mc` adds library-side contracts for bounded GPU MC chunks. [Device search](device-resident-search-next.md) |
+| Geometry scaling (PR #13) | CPU reference | `fd-core::geometry_metric` and `ScaledObjective` have fixed-chart derivative tests. The CPU molecular local solve uses them behind the opt-in `dock --precondition diagonal` for `opt00`/`opt01` (WS10 K02; CPU only, default `none`). Matched-quality ablations and any CUDA variant remain open. [Geometry experiment](geometry-aware-optimizer.md) |
+| Offline Python tools | Prepared latency runner | `benchmarks/compare_engines.py` records latency; external chemistry is benchmark tooling, not part of the executable. |
 
 ### Controlled search comparison (2026-12-03)
 
@@ -111,9 +680,8 @@ its owner-authorized default cutover has occurred; CR-08 parity/validation gates
 remain deferred.
 
 Wave E1 synchronized `status`, `plan` and CPU CI (`8e33d29`). Wave G1
-(`285db4f`) integrated the current 13-command CLI. Wave G3–G5 harden
-Linux adapter file opens, descriptor containment, private subprocess stdio,
-inode-pinned preparation publication and rollback. With the integrated CLI, one CUDA ordinal
+(`285db4f`) integrated the then-current 13-command CLI. Wave G3–G5 hardened
+the since-retired adapter. With the integrated CLI, one CUDA ordinal
 selects the single-device path and two or more visible ordinals use static
 shards. Argument, manifest-content and output-conflict checks exit 2 before
 probe. Unavailable CUDA or invisible ordinals exit 1.
@@ -354,6 +922,11 @@ Specification: [runtime and release](runtime-and-release.md).
 
 ### FD-014 — Additional empirical scorer profiles
 
+[Quality 24](quality-round-24.md) records frozen-pool feature export,
+coefficient/term ablations, grouped validation, pool-width and CPU late-MC
+experiments. These are ranking studies, not new affinity units or a default
+scoring profile.
+
 This records the earlier extensibility goal without making every SF a first
 release requirement. Vina remains the initial reference profile.
 The profile and adapter contracts are in
@@ -407,7 +980,7 @@ automatic receptor conformer generation and project decision #40 remain deferred
 | Alternative global search: GA, differential evolution, tempering | Measured search-quality limitation after a working baseline; `csa` and Wave N `lga` (`fd-optim::lga`, `StrategyConfig::Lga`) have library implementations following the [bounded staged experiment protocol](focused-search-optimizer-experiments.md) |
 | Flexible receptor residues, macrocycle closure, covalent docking, multiple ligands | New chemistry/geometry contract and fixtures; separate feature scope |
 | Specialized metal/water/cofactor models | Explicit preparation and scientific validation, beyond recognizing a raw label |
-| Checkpoint/resume | A library checkpoint module exists; end-to-end CLI resume and a supported state contract require validation |
+| Checkpoint/resume | Task-level screen journals support resume; the retired checkpoint serializer did not implement mid-search restore |
 | Python/in-memory SDK and native binary plugins | Stable supported operations and an actual integration need |
 | Portable GPU backends, web UI, remote services or cluster orchestration | Separate prioritization after the CUDA CLI serves its intended workload |
 

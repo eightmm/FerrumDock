@@ -79,7 +79,8 @@ pub struct FdLocalOptConfigF32 {
     pub max_iterations: u32,
     pub max_evaluations: u32,
     pub max_line_search_steps: u32,
-    /// OPT-01/02 history size in `1..=7`.
+    /// OPT-01/02 history size in `1..=7`. The cooperative OPT-01 ABI
+    /// reserves bit 31 for a normalized first trial, not a larger ring.
     pub lbfgs_history: u32,
     /// [`CudaScoringProfile`] ID; must match the grid.
     pub profile_id: u32,
@@ -103,6 +104,76 @@ pub(crate) fn local_opt_aux_stride(dim: usize) -> Option<usize> {
         .checked_mul(FD_LBFGS_MAX_HISTORY as usize)?
         .checked_mul(dim.checked_add(1)?)?;
     Some(dim.checked_mul(dim)?.max(ring))
+}
+
+/// `u32` length of the incident-pair CSR read by the standalone block
+/// BFGS/L-BFGS entries: `num_atoms + 1` offsets and `2 * num_pairs` entries.
+/// `None` if it cannot be indexed by `u32`, which also bounds every
+/// `(pair_index << 1) | side` entry.
+pub(crate) fn block_incident_len(num_atoms: usize, num_pairs: usize) -> Option<usize> {
+    let len = num_pairs
+        .checked_mul(2)?
+        .checked_add(num_atoms.checked_add(1)?)?;
+    u32::try_from(len).ok()?;
+    Some(len)
+}
+
+/// Incident-pair CSR of one ligand. The first `num_atoms + 1` words are offsets
+/// relative to the entry region that follows them. Each entry is
+/// `(pair_index << 1) | side`, where side 0 is `atom_a` and 1 is `atom_b`.
+/// Entries of one atom are in ascending pair order.
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+fn build_block_incident(num_atoms: usize, pairs: &[FdIntraPairU32]) -> Result<Vec<u32>, CudaError> {
+    let len = block_incident_len(num_atoms, pairs.len())
+        .ok_or(CudaError::InvalidInput("incident pair CSR exceeds u32"))?;
+    let mut csr = vec![0u32; len];
+    let (offsets, entries) = csr.split_at_mut(num_atoms + 1);
+    for pair in pairs {
+        let (a, b) = (pair.atom_a as usize, pair.atom_b as usize);
+        if a == b || a >= num_atoms || b >= num_atoms {
+            return Err(CudaError::InvalidInput("intra pair atom out of range"));
+        }
+        offsets[a + 1] += 1;
+        offsets[b + 1] += 1;
+    }
+    for atom in 0..num_atoms {
+        offsets[atom + 1] += offsets[atom];
+    }
+    let mut next = offsets[..num_atoms].to_vec();
+    for (index, pair) in pairs.iter().enumerate() {
+        for (side, atom) in [pair.atom_a, pair.atom_b].into_iter().enumerate() {
+            let slot = &mut next[atom as usize];
+            entries[*slot as usize] = ((index as u32) << 1) | side as u32;
+            *slot += 1;
+        }
+    }
+    Ok(csr)
+}
+
+/// Upload the incident-pair CSR of `pairs` into an empty `slot`. The host pairs
+/// are read back from the immutable device buffer, so the workspace keeps no
+/// host copy. `slot` is filled only after a complete upload.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub(crate) fn reserve_block_incident(
+    context: &std::sync::Arc<crate::CudaContext>,
+    pairs: &crate::CudaBuffer<FdIntraPairU32>,
+    num_atoms: usize,
+    num_pairs: usize,
+    slot: &mut Option<crate::CudaBuffer<u32>>,
+) -> Result<(), CudaError> {
+    if slot.is_some() {
+        return Ok(());
+    }
+    let mut host = vec![FdIntraPairU32::default(); num_pairs];
+    // Without pairs the device buffer holds one element that was never written.
+    if !host.is_empty() {
+        pairs.copy_to_slice(&mut host)?;
+    }
+    let csr = build_block_incident(num_atoms, &host)?;
+    let buffer = crate::CudaBuffer::alloc(std::sync::Arc::clone(context), csr.len())?;
+    buffer.copy_from_slice(&csr)?;
+    *slot = Some(buffer);
+    Ok(())
 }
 
 /// Per-pose summary returned from the local optimization kernel.
@@ -369,6 +440,25 @@ impl Default for LocalOptVariantParams {
     }
 }
 
+/// Experimental fixed-chart solvers. Neither mode uses a Hessian or L-BFGS ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstOrder {
+    Fire,
+    BarzilaiBorwein,
+}
+
+/// Private configuration bits are encoded only after host parameter validation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Opt01Trial {
+    pub normalize_first: bool,
+    pub rechart: bool,
+}
+impl Opt01Trial {
+    pub(crate) fn flags(self) -> u32 {
+        (u32::from(self.normalize_first) << 31) | (u32::from(self.rechart) << 29)
+    }
+}
+
 impl LocalOptVariantParams {
     /// Validate the fields used by `variant` together with `options`.
     pub fn validate(
@@ -377,6 +467,11 @@ impl LocalOptVariantParams {
         options: &LocalOptOptions,
     ) -> Result<(), CudaError> {
         use CudaLocalOptimizerVariant::*;
+        // Bit 30 is reserved for an internal resident MC launch policy. No
+        // public parameter, even an otherwise unused history, may set it.
+        if self.lbfgs_history & (1 << 30) != 0 {
+            return Err(CudaError::InvalidInput("reserved lbfgs_history flag"));
+        }
         if matches!(variant, Opt01Lbfgs | Opt02CautiousLbfgs)
             && !(1..=FD_LBFGS_MAX_HISTORY).contains(&self.lbfgs_history)
         {
@@ -804,7 +899,7 @@ pub(crate) struct LocalOptCudaResources {
     /// Indexed like [`CudaLocalOptimizerVariant::ALL`].
     functions: [crate::CudaFunction; 4],
     /// Cooperative warp kernels (`opt00`, `opt01`).
-    warp_functions: [crate::CudaFunction; 2],
+    warp_functions: [crate::CudaFunction; 3],
     block_functions: [crate::CudaFunction; 2],
     pub(crate) stream: crate::CudaStream,
     upload_begin: crate::CudaEvent,
@@ -815,6 +910,9 @@ pub(crate) struct LocalOptCudaResources {
     pub(crate) joints: crate::CudaBuffer<FdTorsionJointU32>,
     pub(crate) moving_atoms: crate::CudaBuffer<u32>,
     pub(crate) pairs: crate::CudaBuffer<FdIntraPairU32>,
+    /// Incident-pair CSR, bound only to the block entries. Uploaded once, on
+    /// the first block use of this workspace.
+    block_incident: Option<crate::CudaBuffer<u32>>,
     pub(crate) weights: crate::CudaBuffer<FdVinaWeightsF32>,
     config: crate::CudaBuffer<FdLocalOptConfigF32>,
     pub(crate) in_trans: crate::CudaBuffer<FdVec3F32>,
@@ -918,6 +1016,50 @@ impl GpuLocalOptWorkspace {
         parts.iter().try_fold(0u64, |a, &b| a.checked_add(b))
     }
 
+    /// [`Self::estimate_workspace_device_bytes`] plus the incident-pair CSR that
+    /// [`Self::reserve_block_index`] allocates for block-per-pose mapping.
+    pub fn estimate_block_workspace_device_bytes(
+        max_batch_size: usize,
+        num_atoms: usize,
+        num_torsions: usize,
+        total_moving_atoms: usize,
+        num_intra_pairs: usize,
+    ) -> Option<u64> {
+        let index = u64::try_from(block_incident_len(num_atoms, num_intra_pairs)?)
+            .ok()?
+            .checked_mul(std::mem::size_of::<u32>() as u64)?;
+        Self::estimate_workspace_device_bytes(
+            max_batch_size,
+            num_atoms,
+            num_torsions,
+            total_moving_atoms,
+            num_intra_pairs,
+        )?
+        .checked_add(index)
+    }
+
+    /// Upload the incident-pair index read by block-per-pose mapping. The first
+    /// block minimization does this itself; call it earlier to surface the
+    /// allocation with workspace creation. Repeated calls do nothing, and the
+    /// call can be retried after a failure.
+    pub fn reserve_block_index(&mut self) -> Result<(), CudaError> {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            let cuda = self.cuda.as_mut().expect("workspace owns CUDA resources");
+            reserve_block_incident(
+                &self.context,
+                &cuda.pairs,
+                self.num_atoms as usize,
+                self.num_pairs as usize,
+                &mut cuda.block_incident,
+            )
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            Err(CudaError::DriverLibraryUnavailable)
+        }
+    }
+
     /// Allocate reusable device workspace and pinned staging, and upload static
     /// ligand buffers.
     /// The scoring profile is taken from `grid`; ligand XS radii and flags must
@@ -1001,12 +1143,13 @@ impl GpuLocalOptWorkspace {
             context.function(CudaLocalOptimizerVariant::ALL[3].kernel_name())?,
         ];
         let block_functions = [
-            context.function("fd_vina_local_opt_bfgs_block_f32")?,
-            context.function("fd_vina_local_opt_lbfgs_block_f32")?,
+            context.function(crate::CudaFunction::BLOCK_BFGS_ENTRY)?,
+            context.function(crate::CudaFunction::BLOCK_LBFGS_ENTRY)?,
         ];
         let warp_functions = [
             context.function("fd_vina_local_opt_bfgs_warp_f32")?,
             context.function("fd_vina_local_opt_lbfgs_warp_f32")?,
+            context.function("fd_vina_first_order_warp_f32")?,
         ];
         let (flat_joints, flat_moving) = ligand.flatten_joints();
         let total_moving = flat_moving.len();
@@ -1056,6 +1199,7 @@ impl GpuLocalOptWorkspace {
             joints: joints_buf,
             moving_atoms: moving_buf,
             pairs: pairs_buf,
+            block_incident: None,
             weights: weights_buf,
             config: config_buf,
             in_trans,
@@ -1207,6 +1351,7 @@ impl GpuLocalOptWorkspace {
             self.total_moving,
             crate::GridKernelMapping::ThreadPerPose,
             Some(caps),
+            None,
         )
     }
 
@@ -1258,6 +1403,107 @@ impl GpuLocalOptWorkspace {
         options: LocalOptOptions,
         params: LocalOptVariantParams,
     ) -> Result<LocalOptBatchResult, CudaError> {
+        self.minimize_impl(
+            grid,
+            variant,
+            mapping,
+            poses,
+            options,
+            params,
+            Opt01Trial::default(),
+            None,
+        )
+    }
+
+    /// Warp-only first-order optimization, optionally in a fixed RMS-displacement
+    /// metric. Returns the lowest evaluated iterate with its own unscaled norm.
+    pub fn minimize_first_order(
+        &mut self,
+        grid: &GpuReceptorGrid,
+        poses: &[LocalOptPoseF32],
+        options: LocalOptOptions,
+        method: FirstOrder,
+        scaled: bool,
+    ) -> Result<LocalOptBatchResult, CudaError> {
+        self.minimize_impl(
+            grid,
+            CudaLocalOptimizerVariant::Opt00Bfgs,
+            crate::GridKernelMapping::WarpPerPose,
+            poses,
+            options,
+            Default::default(),
+            Default::default(),
+            Some((method, scaled)),
+        )
+    }
+
+    /// Research control for warp OPT-01. Cap the first proposed chart
+    /// displacement at initial_step (subject to min_step). Not full RILC.
+    pub fn minimize_opt01_normalized_first_trial(
+        &mut self,
+        grid: &GpuReceptorGrid,
+        poses: &[LocalOptPoseF32],
+        options: LocalOptOptions,
+        params: LocalOptVariantParams,
+    ) -> Result<LocalOptBatchResult, CudaError> {
+        self.minimize_opt01_trial(
+            grid,
+            poses,
+            options,
+            params,
+            Opt01Trial {
+                normalize_first: true,
+                rechart: false,
+            },
+        )
+    }
+
+    /// Research controls on the warp-only L-BFGS path, with the original budget.
+    pub fn minimize_opt01_trial(
+        &mut self,
+        grid: &GpuReceptorGrid,
+        poses: &[LocalOptPoseF32],
+        options: LocalOptOptions,
+        params: LocalOptVariantParams,
+        trial: Opt01Trial,
+    ) -> Result<LocalOptBatchResult, CudaError> {
+        self.minimize_impl(
+            grid,
+            CudaLocalOptimizerVariant::Opt01Lbfgs,
+            crate::GridKernelMapping::WarpPerPose,
+            poses,
+            options,
+            params,
+            trial,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn minimize_impl(
+        &mut self,
+        grid: &GpuReceptorGrid,
+        variant: CudaLocalOptimizerVariant,
+        mapping: crate::GridKernelMapping,
+        poses: &[LocalOptPoseF32],
+        options: LocalOptOptions,
+        params: LocalOptVariantParams,
+        trial: Opt01Trial,
+        first_order: Option<(FirstOrder, bool)>,
+    ) -> Result<LocalOptBatchResult, CudaError> {
+        if first_order.is_some()
+            && (mapping != crate::GridKernelMapping::WarpPerPose || trial.flags() != 0)
+        {
+            return Err(CudaError::InvalidInput(
+                "first-order controls require a separate warp launch",
+            ));
+        }
+        if trial.flags() != 0
+            && (variant != CudaLocalOptimizerVariant::Opt01Lbfgs
+                || mapping != crate::GridKernelMapping::WarpPerPose)
+        {
+            return Err(CudaError::InvalidInput("trial flags require warp OPT-01"));
+        }
         options.validate()?;
         params.validate(variant, &options)?;
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -1304,6 +1550,9 @@ impl GpuLocalOptWorkspace {
                         ))
                     }
                 },
+                crate::GridKernelMapping::WarpPerPose if first_order.is_some() => {
+                    &cuda.warp_functions[2]
+                }
                 crate::GridKernelMapping::WarpPerPose => match variant {
                     CudaLocalOptimizerVariant::Opt00Bfgs => &cuda.warp_functions[0],
                     CudaLocalOptimizerVariant::Opt01Lbfgs => &cuda.warp_functions[1],
@@ -1313,6 +1562,18 @@ impl GpuLocalOptWorkspace {
                         ));
                     }
                 },
+            };
+            let block_incident = if mapping == crate::GridKernelMapping::BlockPerPose {
+                reserve_block_incident(
+                    &self.context,
+                    &cuda.pairs,
+                    self.num_atoms as usize,
+                    self.num_pairs as usize,
+                    &mut cuda.block_incident,
+                )?;
+                cuda.block_incident.as_ref()
+            } else {
+                None
             };
 
             let n = poses.len();
@@ -1327,8 +1588,14 @@ impl GpuLocalOptWorkspace {
                 host_in_quat[i] = FdVec4F32 { w, x, y, z };
                 host_in_torsions[i * nt..(i + 1) * nt].copy_from_slice(&pose.torsions);
             }
-            cuda.pinned_config.as_mut_slice()?[0] =
-                device_config(self.pivot_ref, self.profile, options, params);
+            let mut config = device_config(self.pivot_ref, self.profile, options, params);
+            if let Some((method, scaled)) = first_order {
+                config.lbfgs_history =
+                    u32::from(method == FirstOrder::BarzilaiBorwein) | (u32::from(scaled) << 1);
+            } else {
+                config.lbfgs_history |= trial.flags();
+            }
+            cuda.pinned_config.as_mut_slice()?[0] = config;
 
             // Arm before the first enqueue. A driver error can follow earlier
             // successful enqueues. The grid must remain alive even if the caller
@@ -1380,6 +1647,7 @@ impl GpuLocalOptWorkspace {
                 self.total_moving,
                 mapping,
                 None,
+                block_incident,
             )?;
             cuda.end.record(&cuda.stream)?;
 
@@ -1432,6 +1700,17 @@ impl GpuLocalOptWorkspace {
                     || !tor.iter().all(|v| v.is_finite())
                 {
                     return Err(CudaError::InvalidInput("nonfinite local opt output"));
+                }
+                if first_order.is_some()
+                    && (s.evaluations == 0
+                        || s.evaluations > options.max_evaluations
+                        || s.iterations > options.max_iterations
+                        || s.iterations >= s.evaluations
+                        || s.line_search_steps < s.evaluations - 1)
+                {
+                    return Err(CudaError::InvalidInput(
+                        "inconsistent first-order solver receipt",
+                    ));
                 }
                 results.push(s.with_pose(LocalOptPoseF32 {
                     translation: [t.x, t.y, t.z],
@@ -1699,6 +1978,90 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn block_incident_csr_matches_brute_force_order() {
+        // Unsorted pairs in both atom orientations; atoms 3 and 7 have none.
+        let pairs: Vec<FdIntraPairU32> = [(5, 0), (2, 6), (0, 2), (6, 5), (1, 0), (4, 2), (0, 6)]
+            .into_iter()
+            .map(|(atom_a, atom_b)| FdIntraPairU32 { atom_a, atom_b })
+            .collect();
+        let num_atoms = 8;
+        for np in 0..=pairs.len() {
+            let pairs = &pairs[..np];
+            let mut expected = vec![0u32];
+            let mut entries = Vec::new();
+            for atom in 0..num_atoms as u32 {
+                for (index, pair) in pairs.iter().enumerate() {
+                    if pair.atom_a == atom {
+                        entries.push((index as u32) << 1);
+                    }
+                    if pair.atom_b == atom {
+                        entries.push((index as u32) << 1 | 1);
+                    }
+                }
+                expected.push(entries.len() as u32);
+            }
+            expected.extend(entries);
+            let csr = build_block_incident(num_atoms, pairs).unwrap();
+            assert_eq!(csr, expected, "np={np}");
+            assert_eq!(Some(csr.len()), block_incident_len(num_atoms, np));
+        }
+    }
+
+    #[test]
+    fn block_incident_csr_rejects_bad_indices_and_overflow() {
+        for (atom_a, atom_b) in [(0, 3), (3, 0), (u32::MAX, 0), (1, 1)] {
+            let pairs = [FdIntraPairU32 { atom_a, atom_b }];
+            assert!(matches!(
+                build_block_incident(3, &pairs),
+                Err(CudaError::InvalidInput(_))
+            ));
+        }
+        let max = u32::MAX as usize;
+        assert_eq!(block_incident_len(max - 1, 0), Some(max));
+        assert_eq!(block_incident_len(max, 0), None);
+        assert_eq!(block_incident_len(0, max / 2), Some(max));
+        assert_eq!(block_incident_len(1, max / 2), None);
+        assert_eq!(block_incident_len(usize::MAX, 0), None);
+        assert_eq!(block_incident_len(0, usize::MAX), None);
+        assert_eq!(block_incident_len(2, usize::MAX / 2), None);
+    }
+
+    #[test]
+    fn only_the_block_byte_estimate_includes_the_incident_csr() {
+        let thread = |atoms, pairs| {
+            GpuLocalOptWorkspace::estimate_workspace_device_bytes(2, atoms, 1, 2, pairs).unwrap()
+        };
+        let block = |atoms, pairs| {
+            GpuLocalOptWorkspace::estimate_block_workspace_device_bytes(2, atoms, 1, 2, pairs)
+                .unwrap()
+        };
+        // The pair buffer keeps one element when empty; the CSR adds two words per pair.
+        let pair = std::mem::size_of::<FdIntraPairU32>() as u64;
+        assert_eq!(thread(5, 1), thread(5, 0));
+        assert_eq!(thread(5, 4) - thread(5, 1), 3 * pair);
+        for (atoms, pairs) in [(5, 0), (5, 1), (5, 4), (6, 0)] {
+            let index = 4 * (atoms + 1 + 2 * pairs) as u64;
+            assert_eq!(block(atoms, pairs) - thread(atoms, pairs), index);
+        }
+        // Atom record and two work vectors per pose, without a CSR offset.
+        let atom =
+            std::mem::size_of::<FdLocalOptAtomF32>() + 2 * 2 * std::mem::size_of::<FdVec3F32>();
+        assert_eq!(thread(6, 0) - thread(5, 0), atom as u64);
+
+        // Only the block layout needs a u32-indexable CSR.
+        let pairs = u32::MAX as usize / 2 + 1;
+        assert!(GpuLocalOptWorkspace::estimate_workspace_device_bytes(1, 5, 0, 0, pairs).is_some());
+        assert_eq!(
+            GpuLocalOptWorkspace::estimate_block_workspace_device_bytes(1, 5, 0, 0, pairs),
+            None
+        );
+        assert_eq!(
+            GpuLocalOptWorkspace::estimate_block_workspace_device_bytes(usize::MAX, 5, 0, 0, 1),
+            None
+        );
+    }
+
+    #[test]
     fn aux_stride_covers_dense_hessian_and_lbfgs_ring() {
         // dim = 6: 36 < 2 * 7 * 7 = 98, so the ring dominates small ligands.
         assert_eq!(local_opt_aux_stride(6), Some(98));
@@ -1727,6 +2090,11 @@ pub(crate) mod tests {
         let ok = LocalOptVariantParams::default();
         for variant in CudaLocalOptimizerVariant::ALL {
             ok.validate(variant, &options).unwrap();
+            let reserved = LocalOptVariantParams {
+                lbfgs_history: (1 << 30) | 1,
+                ..ok
+            };
+            assert!(reserved.validate(variant, &options).is_err());
         }
         let bad_history = LocalOptVariantParams {
             lbfgs_history: 8,
@@ -2162,9 +2530,7 @@ pub(crate) mod tests {
     }
 
     struct CpuEvalOut {
-        inter: f64,
         intra: f64,
-        box_pen: f64,
         total: f64,
         grad_z: Vec<f64>,
         atom_coords: Vec<[f64; 3]>,
@@ -2380,29 +2746,18 @@ pub(crate) mod tests {
         }
 
         Some(CpuEvalOut {
-            inter,
             intra,
-            box_pen,
             total: inter + intra + box_pen,
             grad_z,
             atom_coords: coords.into_iter().map(|c| c.0).collect(),
         })
     }
 
-    #[allow(dead_code)]
     struct CpuOptResult {
-        inter: f64,
-        intra: f64,
-        box_pen: f64,
         total: f64,
-        grad_norm: f64,
         iterations: u32,
-        evaluations: u32,
         termination: LocalOptTermination,
         atom_coords: Vec<[f64; 3]>,
-        t_out: [f64; 3],
-        q_out: [f64; 4],
-        theta_out: Vec<f64>,
     }
 
     fn cpu_fp64_minimize_chart_bfgs(
@@ -2557,23 +2912,11 @@ pub(crate) mod tests {
             iterations += 1;
         };
 
-        let q_delta = cpu_quat_exp([z[3], z[4], z[5]]).unwrap();
-        let q_out = cpu_quat_normalize(cpu_quat_mul(q_delta, q0)).unwrap();
-        let t_out = [t0[0] + z[0], t0[1] + z[1], t0[2] + z[2]];
-        let theta_out: Vec<f64> = theta0.iter().zip(&z[6..]).map(|(a, b)| a + b).collect();
         CpuOptResult {
-            inter: cur.inter,
-            intra: cur.intra,
-            box_pen: cur.box_pen,
             total: cur.total,
-            grad_norm: norm_fn(&cur.grad_z),
             iterations,
-            evaluations,
             termination,
             atom_coords: cur.atom_coords,
-            t_out,
-            q_out,
-            theta_out,
         }
     }
 
@@ -2634,7 +2977,7 @@ pub(crate) mod tests {
             }
         };
 
-        let (z_out, out, termination) = match variant {
+        let (out, termination) = match variant {
             CudaLocalOptimizerVariant::Opt00Bfgs => {
                 return cpu_fp64_minimize_chart_bfgs_profile(
                     profile,
@@ -2766,7 +3109,7 @@ pub(crate) mod tests {
                     cur = eval_new;
                     iterations += 1;
                 };
-                (z, cur, termination)
+                (cur, termination)
             }
             CudaLocalOptimizerVariant::Opt03Adadelta => {
                 let rho = f64::from(params.adadelta_rho);
@@ -2774,7 +3117,6 @@ pub(crate) mod tests {
                 let cap = f64::from(params.adadelta_max_step_norm);
                 let mut eg = vec![0.0f64; dim];
                 let mut edx = vec![0.0f64; dim];
-                let mut best_z = z.clone();
                 let mut best_norm = norm_fn(&cur.grad_z);
                 let mut best = eval(&z).unwrap();
                 let termination = loop {
@@ -2812,7 +3154,6 @@ pub(crate) mod tests {
                     if cur.total < best.total || (cur.total == best.total && n < best_norm) {
                         best = eval(&z).unwrap();
                         best_norm = n;
-                        best_z = z.clone();
                     }
                 };
                 let termination =
@@ -2823,27 +3164,15 @@ pub(crate) mod tests {
                     } else {
                         termination
                     };
-                (best_z, best, termination)
+                (best, termination)
             }
         };
 
-        let q_delta = cpu_quat_exp([z_out[3], z_out[4], z_out[5]]).unwrap();
-        let q_out = cpu_quat_normalize(cpu_quat_mul(q_delta, q0)).unwrap();
-        let t_out = [t0[0] + z_out[0], t0[1] + z_out[1], t0[2] + z_out[2]];
-        let theta_out: Vec<f64> = theta0.iter().zip(&z_out[6..]).map(|(a, b)| a + b).collect();
         CpuOptResult {
-            inter: out.inter,
-            intra: out.intra,
-            box_pen: out.box_pen,
             total: out.total,
-            grad_norm: norm_fn(&out.grad_z),
             iterations,
-            evaluations,
             termination,
             atom_coords: out.atom_coords,
-            t_out,
-            q_out,
-            theta_out,
         }
     }
 
@@ -3412,6 +3741,57 @@ pub(crate) mod tests {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_gpu_local_opt_allocates_the_block_index_once_on_block_use() {
+        use crate::driver::copy_trace::take_activity;
+        use crate::GridKernelMapping::{BlockPerPose, ThreadPerPose};
+
+        let (header, values) = build_synthetic_grid();
+        let grid = GpuReceptorGrid::upload(0, header, &values).unwrap();
+        let ligand = sample_ligand();
+        let poses = wave_poses(2, ligand.joints.len(), 0.8, 0.3, 0.5);
+        let index_bytes = 4 * (ligand.atoms.len() + 1 + 2 * ligand.intra_pairs.len());
+
+        for reserve in [false, true] {
+            let mut workspace =
+                GpuLocalOptWorkspace::new(&grid, &ligand, default_weights(), 2).unwrap();
+            let run = |workspace: &mut GpuLocalOptWorkspace, mapping| {
+                workspace
+                    .minimize_batch_with_variant_and_mapping(
+                        &grid,
+                        CudaLocalOptimizerVariant::Opt00Bfgs,
+                        mapping,
+                        &poses,
+                        LocalOptOptions::default(),
+                        LocalOptVariantParams::default(),
+                    )
+                    .unwrap();
+            };
+            let _ = take_activity();
+            run(&mut workspace, ThreadPerPose);
+            assert_eq!(take_activity().device_allocations, 0);
+
+            if reserve {
+                workspace.reserve_block_index().unwrap();
+            } else {
+                run(&mut workspace, BlockPerPose);
+            }
+            let first = take_activity();
+            assert_eq!(
+                (first.device_allocations, first.device_bytes),
+                (1, index_bytes)
+            );
+
+            workspace.reserve_block_index().unwrap();
+            run(&mut workspace, BlockPerPose);
+            // A reserved index is not bound to the other mappings.
+            run(&mut workspace, ThreadPerPose);
+            assert_eq!(take_activity().device_allocations, 0);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
     fn live_gpu_local_opt_drains_partial_transfer_and_pending_drop() {
         let (header, values) = build_synthetic_grid();
         let grid = GpuReceptorGrid::upload(0, header, &values).unwrap();
@@ -3488,6 +3868,69 @@ pub(crate) mod tests {
         assert!(completion.synchronize().is_ok());
         assert!(cuda.stream.synchronize().is_ok());
         assert!(grid.context().synchronize().is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_gpu_local_opt_normalized_trial_matches_explicit_first_step() {
+        let (header, values) = build_synthetic_grid();
+        let grid = GpuReceptorGrid::upload(0, header, &values).unwrap();
+        let lig = sample_ligand();
+        let mut ws = GpuLocalOptWorkspace::new(&grid, &lig, default_weights(), 1).unwrap();
+        let poses = wave_poses(1, lig.joints.len(), 24.0, 0.3, 0.5);
+        let params = LocalOptVariantParams::default();
+        let baseline = |ws: &mut GpuLocalOptWorkspace, options| {
+            ws.minimize_batch_with_variant_and_mapping(
+                &grid,
+                CudaLocalOptimizerVariant::Opt01Lbfgs,
+                crate::GridKernelMapping::WarpPerPose,
+                &poses,
+                options,
+                params,
+            )
+            .unwrap()
+            .results
+            .remove(0)
+        };
+        let g = baseline(
+            &mut ws,
+            LocalOptOptions {
+                max_iterations: 0,
+                ..Default::default()
+            },
+        )
+        .gradient_norm;
+        assert!(g > 1.0);
+        for min_step in [1e-12, 0.5] {
+            let options = LocalOptOptions {
+                max_iterations: 1,
+                initial_step: 1.0,
+                min_step,
+                ..Default::default()
+            };
+            let expected = baseline(
+                &mut ws,
+                LocalOptOptions {
+                    initial_step: (1.0 / g).max(min_step),
+                    ..options
+                },
+            );
+            let actual = ws
+                .minimize_opt01_normalized_first_trial(&grid, &poses, options, params)
+                .unwrap()
+                .results
+                .remove(0);
+            assert_eq!(actual.total_energy, expected.total_energy);
+            assert_eq!(actual.evaluations, expected.evaluations);
+            assert_eq!(actual.termination, expected.termination);
+        }
+        let bad = LocalOptVariantParams {
+            lbfgs_history: (1 << 31) | 1,
+            ..params
+        };
+        assert!(ws
+            .minimize_opt01_normalized_first_trial(&grid, &poses, Default::default(), bad)
+            .is_err());
     }
 
     #[test]

@@ -1,5 +1,7 @@
 # WS29-D [P0/P1] — Native receptor preparation
 
+> Historical only (2026-12-18): raw preparation has moved outside FerrumDock. The current CLI consumes `fdmol-v1` and PDBQT pairs.
+
 Parent [#60](https://github.com/eightmm/FerrumDock/pull/60); design-only.
 Baseline 1b5f07a9. Extends #30 L04–L08/L11, not a second receptor schema.
 Existing gateway inspects structures, tools/prepare_input.py uses Meeko

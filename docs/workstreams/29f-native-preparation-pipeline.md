@@ -1,5 +1,7 @@
 # WS29-F [P1] — Integrated native preparation and conformer cache
 
+> Historical only (2026-12-18): raw preparation has moved outside FerrumDock. The current CLI consumes `fdmol-v1` and PDBQT pairs.
+
 Parent [#60](https://github.com/eightmm/FerrumDock/pull/60). C1 has a
 restricted CPU direct prototype and I2a adapts standard native 3D SDF Vina
 ligands directly into `PreparedMolecule` in `fd-chem`. The wider end-to-end

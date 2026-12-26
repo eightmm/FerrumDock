@@ -10,7 +10,7 @@ use crate::document::{
 use crate::manifest::{
     parse_manifest, AtomMetadata, Manifest, ManifestError, PreparationProvenance,
 };
-use crate::sha256::sha256_hex;
+use crate::sha256::{sha256, sha256_hex};
 use crate::typing::{assign_xs_types, TypingError};
 use crate::{Element, ParseError, RawPdbqtAtom, XsAtomType};
 use fd_core::{EvalError, MolecularKinematics, TorsionJoint, Vec3};
@@ -20,6 +20,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Component, Path};
+use std::sync::{Arc, Weak};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoleculeRole {
@@ -365,6 +366,12 @@ pub enum PrepareError {
         parent_serial: u32,
     },
     ResourceLimit(&'static str),
+    /// A bounded read did not match its pinned length or SHA-256. `field` is
+    /// `"length"` or `"sha256"`.
+    PinMismatch {
+        path: String,
+        field: &'static str,
+    },
 }
 
 impl fmt::Display for PrepareError {
@@ -462,6 +469,9 @@ impl fmt::Display for PrepareError {
                  serial {serial}"
             ),
             Self::ResourceLimit(limit) => write!(f, "prepared snapshot exceeds {limit}"),
+            Self::PinMismatch { path, field } => {
+                write!(f, "{path}: {field} differs from the pinned input identity")
+            }
         }
     }
 }
@@ -494,16 +504,174 @@ pub fn load_prepared_molecule(manifest_path: &Path) -> Result<PreparedMolecule, 
 
 /// Read and parse the same input bytes that a result archive will persist.
 pub fn load_prepared_files(manifest_path: &Path) -> Result<PreparedSnapshot, PrepareError> {
-    let io = |path: &Path| {
-        let path = path.display().to_string();
-        move |error| PrepareError::Io { path, error }
+    let (manifest, manifest_bytes, pdbqt_bytes) = read_inputs(manifest_path)?;
+    Ok(PreparedSnapshot {
+        molecule: prepare_from_bytes(manifest, &pdbqt_bytes, None)?,
+        manifest_bytes,
+        pdbqt_bytes,
+    })
+}
+
+/// Expected identity of one input file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedFile {
+    /// Exact length in bytes.
+    pub len: u64,
+    pub sha256: [u8; 32],
+}
+
+/// Expected identity of a `.fdmol` manifest and its companion PDBQT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedPreparedFiles {
+    pub manifest: PinnedFile,
+    pub pdbqt: PinnedFile,
+}
+
+/// Worker-local, non-owning reuse for overlapping prepared tasks. Neither a
+/// pathname nor the declared digest alone establishes the content identity.
+#[derive(Default)]
+pub struct PreparedFileReuse {
+    manifest_hash: String,
+    companion: String,
+    previous: Weak<PreparedMolecule>,
+}
+
+impl PreparedFileReuse {
+    /// Re-read both inputs on every call. Only skip chemistry preparation when
+    /// the previous validated molecule is still owned by another live task.
+    pub fn load(&mut self, path: &Path) -> Result<(Arc<PreparedMolecule>, Vec<u8>), PrepareError> {
+        self.load_with(path, None)
+    }
+
+    /// [`Self::load`] restricted to the pinned file contents. Each call reads
+    /// at most `len + 1` bytes of each file, even if it grows during the read,
+    /// and checks length and SHA-256 before that file is parsed. Both files
+    /// must be regular files; symbolic links are followed as in [`Self::load`].
+    /// The two reads are not one transaction, and the role is not checked.
+    pub fn load_pinned(
+        &mut self,
+        path: &Path,
+        pins: &PinnedPreparedFiles,
+    ) -> Result<(Arc<PreparedMolecule>, Vec<u8>), PrepareError> {
+        self.load_with(path, Some(pins))
+    }
+
+    fn load_with(
+        &mut self,
+        path: &Path,
+        pins: Option<&PinnedPreparedFiles>,
+    ) -> Result<(Arc<PreparedMolecule>, Vec<u8>), PrepareError> {
+        let manifest_pin = pins.map(|pins| &pins.manifest);
+        let pdbqt_pin = pins.map(|pins| &pins.pdbqt);
+        let text = read_manifest_text(path, manifest_pin)?;
+        let digest = sha256_hex(text.as_bytes());
+        let (manifest, bytes) = if let Some(molecule) = self
+            .previous
+            .upgrade()
+            .filter(|_| self.manifest_hash == digest)
+        {
+            // Only the relative name is reusable. Resolve it at the current
+            // path and verify the bytes even when the manifest is identical.
+            let bytes = read_companion(path, &self.companion, pdbqt_pin)?;
+            if molecule.provenance.input_sha256 == sha256_hex(&bytes) {
+                return Ok((molecule, text.into_bytes()));
+            }
+            (parse_manifest(&text)?, bytes)
+        } else {
+            parse_inputs(path, &text, pdbqt_pin)?
+        };
+        let companion = manifest
+            .pdbqt_path
+            .clone()
+            .ok_or(PrepareError::MissingPdbqtPath)?;
+        let molecule = Arc::new(prepare_from_bytes(manifest, &bytes, None)?);
+        self.previous = Arc::downgrade(&molecule);
+        self.manifest_hash = digest;
+        self.companion = companion;
+        Ok((molecule, text.into_bytes()))
+    }
+}
+
+fn read_inputs(manifest_path: &Path) -> Result<(Manifest, Vec<u8>, Vec<u8>), PrepareError> {
+    let text = read_manifest_text(manifest_path, None)?;
+    let (manifest, bytes) = parse_inputs(manifest_path, &text, None)?;
+    Ok((manifest, text.into_bytes(), bytes))
+}
+
+fn read_manifest_text(path: &Path, pin: Option<&PinnedFile>) -> Result<String, PrepareError> {
+    let io_error = |error| PrepareError::Io {
+        path: path.display().to_string(),
+        error,
     };
-    let text = fs::read_to_string(manifest_path).map_err(io(manifest_path))?;
-    let manifest = parse_manifest(&text)?;
+    match pin {
+        None => fs::read_to_string(path).map_err(io_error),
+        // Non-UTF-8 is an `InvalidData` I/O error, as from `read_to_string`.
+        Some(pin) => String::from_utf8(read_pinned(path, pin)?)
+            .map_err(|error| io_error(io::Error::new(io::ErrorKind::InvalidData, error))),
+    }
+}
+
+/// Read one regular file of exactly the pinned identity, never requesting more
+/// than `len + 1` bytes. Nothing is preallocated from the pinned length.
+fn read_pinned(path: &Path, pin: &PinnedFile) -> Result<Vec<u8>, PrepareError> {
+    let io_error = |error| PrepareError::Io {
+        path: path.display().to_string(),
+        error,
+    };
+    let mismatch = |field| PrepareError::PinMismatch {
+        path: path.display().to_string(),
+        field,
+    };
+    let cap = pin
+        .len
+        .checked_add(1)
+        .ok_or(PrepareError::ResourceLimit("pinned input length"))?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Opening a FIFO must not block before its type can be rejected.
+        const O_NONBLOCK: i32 = 0x800;
+        options.custom_flags(O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(io_error)?;
+    if !file.metadata().map_err(io_error)?.is_file() {
+        return Err(io_error(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pinned input is not a regular file",
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(cap).read_to_end(&mut bytes).map_err(io_error)?;
+    if bytes.len() as u64 != pin.len {
+        return Err(mismatch("length"));
+    }
+    if sha256(&bytes) != pin.sha256 {
+        return Err(mismatch("sha256"));
+    }
+    Ok(bytes)
+}
+
+fn parse_inputs(
+    manifest_path: &Path,
+    text: &str,
+    pin: Option<&PinnedFile>,
+) -> Result<(Manifest, Vec<u8>), PrepareError> {
+    let manifest = parse_manifest(text)?;
     let relative = manifest
         .pdbqt_path
         .as_deref()
         .ok_or(PrepareError::MissingPdbqtPath)?;
+    let bytes = read_companion(manifest_path, relative, pin)?;
+    Ok((manifest, bytes))
+}
+
+fn read_companion(
+    manifest_path: &Path,
+    relative: &str,
+    pin: Option<&PinnedFile>,
+) -> Result<Vec<u8>, PrepareError> {
     let safe = Path::new(relative)
         .components()
         .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
@@ -514,13 +682,13 @@ pub fn load_prepared_files(manifest_path: &Path) -> Result<PreparedSnapshot, Pre
         .parent()
         .unwrap_or_else(|| Path::new(""))
         .join(relative);
-    let bytes = fs::read(&pdbqt_path).map_err(io(&pdbqt_path))?;
-    let molecule = prepare_from_bytes(manifest, &bytes, None)?;
-    Ok(PreparedSnapshot {
-        molecule,
-        manifest_bytes: text.into_bytes(),
-        pdbqt_bytes: bytes,
-    })
+    match pin {
+        Some(pin) => read_pinned(&pdbqt_path, pin),
+        None => fs::read(&pdbqt_path).map_err(|error| PrepareError::Io {
+            path: pdbqt_path.display().to_string(),
+            error,
+        }),
+    }
 }
 
 /// Prepare from in-memory manifest and PDBQT text. A `pdbqt` path in the
@@ -576,6 +744,19 @@ pub(crate) fn load_prepared_snapshot(
         relative,
         limits.manifest_bytes.min(limits.total_bytes),
     )?;
+    parse_snapshot(manifest_bytes, limits, |pdbqt, limit| {
+        read_snapshot_file(root, &relative.with_file_name(pdbqt), limit)
+    })
+}
+
+pub(crate) fn parse_snapshot(
+    manifest_bytes: Vec<u8>,
+    limits: &SnapshotLimits,
+    read_pdbqt: impl FnOnce(&Path, usize) -> Result<Vec<u8>, PrepareError>,
+) -> Result<PreparedSnapshot, PrepareError> {
+    if manifest_bytes.len() > limits.manifest_bytes.min(limits.total_bytes) {
+        return Err(PrepareError::ResourceLimit("manifest bytes"));
+    }
     let manifest_text = std::str::from_utf8(&manifest_bytes).map_err(|_| ParseError::NonAscii)?;
     let bond_limit = limits
         .atoms
@@ -604,17 +785,13 @@ pub(crate) fn load_prepared_snapshot(
     if !safe_snapshot_path(pdbqt) {
         return Err(PrepareError::UnsafePdbqtPath(pdbqt.display().to_string()));
     }
-    let pdbqt = relative
-        .parent()
-        .unwrap_or_else(|| Path::new(""))
-        .join(pdbqt);
-    let pdbqt_bytes = read_snapshot_file(
-        root,
-        &pdbqt,
-        limits
-            .pdbqt_bytes
-            .min(limits.total_bytes - manifest_bytes.len()),
-    )?;
+    let limit = limits
+        .pdbqt_bytes
+        .min(limits.total_bytes - manifest_bytes.len());
+    let pdbqt_bytes = read_pdbqt(pdbqt, limit)?;
+    if pdbqt_bytes.len() > limit {
+        return Err(PrepareError::ResourceLimit("PDBQT bytes"));
+    }
     let pdbqt_text = std::str::from_utf8(&pdbqt_bytes).map_err(|_| ParseError::NonAscii)?;
     let mut atoms = 0;
     let mut branches = 0;
@@ -667,7 +844,7 @@ fn safe_snapshot_path(relative: &Path) -> bool {
     })
 }
 
-/// Read exact bytes through one regular-file descriptor under a canonical root.
+/// Open one regular file under a canonical root, without following symlinks.
 /// This path-based check assumes the caller keeps the input tree stable
 /// throughout the load. It does not pin the root directory's identity or
 /// provide a transactional snapshot of concurrently modified files.
@@ -675,11 +852,7 @@ fn safe_snapshot_path(relative: &Path) -> bool {
 /// no-follow open to handle a final path swapped after the initial stat.
 /// Elsewhere an open racing with replacement by a special file can block
 /// before the descriptor's type is checked.
-pub fn read_snapshot_file(
-    root: &Path,
-    relative: &Path,
-    limit: usize,
-) -> Result<Vec<u8>, PrepareError> {
+pub fn open_snapshot_file(root: &Path, relative: &Path) -> Result<fs::File, PrepareError> {
     let path = root.join(relative);
     let io_error = |error| PrepareError::Io {
         path: path.display().to_string(),
@@ -737,6 +910,21 @@ pub fn read_snapshot_file(
             return Err(unsafe_path());
         }
     }
+    Ok(file)
+}
+
+/// Read a bounded file using the containment checks of [`open_snapshot_file`].
+pub fn read_snapshot_file(
+    root: &Path,
+    relative: &Path,
+    limit: usize,
+) -> Result<Vec<u8>, PrepareError> {
+    let file = open_snapshot_file(root, relative)?;
+    let io_error = |error| PrepareError::Io {
+        path: root.join(relative).display().to_string(),
+        error,
+    };
+    let meta = file.metadata().map_err(io_error)?;
     let byte_limit = || {
         io_error(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -892,6 +1080,83 @@ fn prepare_from_bytes(
             [parent] if element(parent) != Element::H => Some(parent),
             _ => None,
         };
+        // The raw parser recognizes these labels, but only a tagged receptor
+        // with an explicit, isolated ion (or a bonded receptor HETATM Co under
+        // explicit Vina-only cofactor-unassigned-v1 provenance) can use the
+        // generic Vina metal type.
+        if let Some(q) = element(index).ion02_charge() {
+            let bonded_cofactor_co = element(index) == Element::Co
+                && !adjacency[index].is_empty()
+                && role == MoleculeRole::Receptor
+                && atom.record_kind == crate::RecordKind::Hetatm
+                && matches!(metadata.formal_charge, None | Some(1..=3))
+                && atom.partial_charge == 0.0
+                && crate::ad4::has_full_cofactor_unassigned_provenance(
+                    &remarks,
+                    &provenance.preparation_options,
+                );
+            if !bonded_cofactor_co
+                && (role != MoleculeRole::Receptor
+                    || atom.record_kind != crate::RecordKind::Hetatm
+                    || !adjacency[index].is_empty()
+                    || !provenance.preparation_options.starts_with("pb2-308-ion02 ")
+                    || metadata.formal_charge != Some(q)
+                    || atom.partial_charge != f64::from(q))
+            {
+                return Err(PrepareError::Scoring(EvalError::InvalidInput(
+                    "ion02 requires a declared, disconnected, charge-matched receptor HETATM ion (or bonded receptor HETATM Co with explicit cofactor-unassigned-v1 provenance)",
+                )));
+            }
+        }
+        if element(index) == Element::Ni {
+            let bonded_cofactor_ni = !adjacency[index].is_empty()
+                && role == MoleculeRole::Receptor
+                && atom.record_kind == crate::RecordKind::Hetatm
+                && matches!(metadata.formal_charge, None | Some(1..=3))
+                && atom.partial_charge == 0.0
+                && crate::ad4::has_full_cofactor_unassigned_provenance(
+                    &remarks,
+                    &provenance.preparation_options,
+                );
+            if !bonded_cofactor_ni {
+                return Err(PrepareError::Scoring(EvalError::InvalidInput(
+                    "Ni requires a bonded receptor HETATM cofactor with explicit cofactor-unassigned-v1 provenance",
+                )));
+            }
+        }
+        if element(index) == Element::Se {
+            let valid_se = role == MoleculeRole::Receptor
+                && atom.partial_charge.is_finite()
+                && matches!(metadata.formal_charge, None | Some(0))
+                && crate::ad4::has_full_vina_se_provenance(
+                    &remarks,
+                    &provenance.preparation_options,
+                );
+            if !valid_se {
+                return Err(PrepareError::Scoring(EvalError::InvalidInput(
+                    "Se requires a neutral receptor atom with explicit vina-se-v1 provenance",
+                )));
+            }
+        }
+        // Mo is NOT in AutoDock Vina 1.2.7 upstream; experimental-mo-metd-v1
+        // is an opt-in Vina-only spherical Met_D approximation with no Mo
+        // coordination or electrostatics model.
+        if element(index) == Element::Mo {
+            let valid_mo = !adjacency[index].is_empty()
+                && role == MoleculeRole::Receptor
+                && atom.record_kind == crate::RecordKind::Hetatm
+                && matches!(metadata.formal_charge, None | Some(0..=6))
+                && atom.partial_charge == 0.0
+                && crate::ad4::has_full_experimental_mo_provenance(
+                    &remarks,
+                    &provenance.preparation_options,
+                );
+            if !valid_mo {
+                return Err(PrepareError::Scoring(EvalError::InvalidInput(
+                    "Mo requires a bonded receptor HETATM cofactor with explicit experimental-mo-metd-v1 provenance (opt-in Vina-only spherical Met_D approximation; no Mo coordination/electrostatics model)",
+                )));
+            }
+        }
         let is_hydrogen = element(index) == Element::H;
         if is_hydrogen {
             let parent = parent.ok_or(PrepareError::InvalidHydrogenBonding {

@@ -416,8 +416,14 @@ impl MolecularSystem {
             set.validate(self)?;
         }
         let mut scratch = GridEvalScratch::new();
-        let breakdown =
-            self.evaluate_unchecked(pose, evaluation_mode, restraints, &mut scratch, external)?;
+        let breakdown = self.evaluate_unchecked(
+            &self.kinematics,
+            pose,
+            evaluation_mode,
+            restraints,
+            &mut scratch,
+            external,
+        )?;
         Ok(MolecularEvaluation {
             breakdown,
             atom_coords: scratch.atom_coords,
@@ -429,17 +435,22 @@ impl MolecularSystem {
     /// Evaluation core without [`Self::validate`]; the caller has validated
     /// `self` and must not have mutated it since. Outputs land in `scratch`,
     /// whose buffers are reused across calls.
+    ///
+    /// `kinematics` is normally `self.kinematics`; the Cartesian-coordinate
+    /// entry point of [`PreparedDirectEvaluator`] supplies a rigid
+    /// zero-torsion one built from the candidate coordinates.
     fn evaluate_unchecked(
         &self,
+        kinematics: &MolecularKinematics,
         pose: &Pose,
         evaluation_mode: EvaluationMode,
         restraints: Option<&RestraintSet>,
         scratch: &mut GridEvalScratch,
         mut external: impl FnMut(&XsSiteTemplate, Vec3, &mut Vec<u32>) -> Result<SiteEnergy, EvalError>,
     ) -> Result<EnergyBreakdown, EvalError> {
-        let atom_count = self.kinematics.reference_coords().len();
+        let atom_count = kinematics.reference_coords().len();
         scratch.atom_coords.resize(atom_count, Vec3::ZERO);
-        self.kinematics.apply_pose(pose, &mut scratch.atom_coords)?;
+        kinematics.apply_pose(pose, &mut scratch.atom_coords)?;
         scratch.atom_gradients.clear();
         scratch.atom_gradients.resize(atom_count, Vec3::ZERO);
         let atom_coords = &scratch.atom_coords;
@@ -478,7 +489,7 @@ impl MolecularSystem {
             return Err(EvalError::NonFinite("molecular objective"));
         }
         scratch.param_gradient.resize(pose.dof(), 0.0);
-        self.kinematics.project_gradient(
+        kinematics.project_gradient(
             pose,
             atom_coords,
             atom_gradients,
@@ -657,6 +668,7 @@ impl<'a> PreparedGridEvaluator<'a> {
     ) -> Result<EnergyBreakdown, EvalError> {
         let grid = self.grid;
         self.system.evaluate_unchecked(
+            &self.system.kinematics,
             pose,
             EvaluationMode::Grid,
             self.restraints,
@@ -727,14 +739,53 @@ impl<'a> PreparedDirectEvaluator<'a> {
         Ok(scratch.view(breakdown))
     }
 
+    /// Evaluate caller-supplied Cartesian ligand coordinates in prepared atom
+    /// order, reusing this evaluator's receptor cell list.
+    ///
+    /// Requires the original atom count, including non-XS restraint endpoints.
+    /// For that domain the reference replaces the system's kinematics by
+    /// `MolecularKinematics::new(coords.to_vec(), Vec3::ZERO, vec![])` and
+    /// evaluates `Pose::identity(0)` on a fresh evaluator, including the
+    /// errors, the atom/parameter gradients (a rigid 6-DOF projection about the
+    /// origin) and any restraints attached to this evaluator. The receptor
+    /// cell list depends only on the receptor and profile, never on the ligand
+    /// coordinates, so one evaluator serves any number of candidates. The
+    /// system's own torsion tree is not used.
+    pub fn evaluate_cartesian_with_scratch<'s>(
+        &self,
+        coords: &[Vec3],
+        scratch: &'s mut GridEvalScratch,
+    ) -> Result<PoseEvalView<'s>, EvalError> {
+        let expected = self.system.kinematics.reference_coords().len();
+        if coords.len() != expected {
+            return Err(EvalError::Dimension {
+                expected,
+                actual: coords.len(),
+            });
+        }
+        let kinematics = MolecularKinematics::new(coords.to_vec(), Vec3::ZERO, Vec::new())?;
+        let breakdown = self.evaluate_with_kinematics(&kinematics, &Pose::identity(0), scratch)?;
+        Ok(scratch.view(breakdown))
+    }
+
     fn evaluate_into(
         &self,
+        pose: &Pose,
+        scratch: &mut GridEvalScratch,
+    ) -> Result<EnergyBreakdown, EvalError> {
+        self.evaluate_with_kinematics(&self.system.kinematics, pose, scratch)
+    }
+
+    fn evaluate_with_kinematics(
+        &self,
+        kinematics: &MolecularKinematics,
         pose: &Pose,
         scratch: &mut GridEvalScratch,
     ) -> Result<EnergyBreakdown, EvalError> {
         let system = self.system;
         let profile = system.scoring_profile();
         system.evaluate_unchecked(
+            kinematics,
             pose,
             EvaluationMode::Direct,
             self.restraints,
@@ -1510,6 +1561,146 @@ mod tests {
         assert!(excluded_receptor_sites, "cutoff never excluded a site");
     }
 
+    /// Reference for Cartesian reranking: a fresh system whose kinematics is the
+    /// candidate itself, evaluated at the identity pose.
+    fn cartesian_reference(
+        system: &MolecularSystem,
+        coords: &[Vec3],
+    ) -> Result<MolecularEvaluation, EvalError> {
+        let mut rigid = system.clone();
+        rigid.kinematics = MolecularKinematics::new(coords.to_vec(), Vec3::ZERO, vec![])?;
+        PreparedDirectEvaluator::new(&rigid)?.evaluate_pose(&Pose::identity(0))
+    }
+
+    #[test]
+    fn cartesian_direct_matches_fresh_rigid_evaluator_bit_for_bit() {
+        for profile in [ScoringProfileId::Vina, ScoringProfileId::Vinardo] {
+            let mut system = lattice_system();
+            if profile == ScoringProfileId::Vinardo {
+                for (_, site) in &mut system.receptor_sites {
+                    *site = XsSiteTemplate::from_type_id_with_profile(
+                        site.atom_index,
+                        site.xs_type_id,
+                        profile,
+                    )
+                    .unwrap();
+                }
+                for site in &mut system.ligand_sites {
+                    *site = XsSiteTemplate::from_type_id_with_profile(
+                        site.atom_index,
+                        site.xs_type_id,
+                        profile,
+                    )
+                    .unwrap();
+                }
+                system.scorer = VinaPairScorer::for_profile(profile);
+            }
+            let shared = PreparedDirectEvaluator::new(&system).unwrap();
+            assert!(shared.cells.is_some());
+            let mut scratch = GridEvalScratch::new();
+            let mut compared = 0;
+            for pose in lattice_poses() {
+                // Arbitrary Cartesian candidates, including ones that leave
+                // the box and the receptor neighborhood.
+                let mut coords = vec![Vec3::ZERO; 4];
+                system.kinematics.apply_pose(&pose, &mut coords).unwrap();
+                let expected = cartesian_reference(&system, &coords).unwrap();
+                let view = shared
+                    .evaluate_cartesian_with_scratch(&coords, &mut scratch)
+                    .unwrap();
+                assert_bit_equal(&expected, view);
+                compared += 1;
+            }
+            assert_eq!(compared, 40);
+        }
+    }
+
+    #[test]
+    fn cartesian_direct_preserves_non_xs_restraint_endpoints() {
+        let mut system = lattice_system();
+        system.ligand_sites.pop();
+        system.intra_pairs.retain(|&(_, b)| b < 3);
+        let set = RestraintSet::new(vec![DistanceRestraint {
+            ligand_atom: 3,
+            target: RestraintTarget::Point(Vec3::ZERO),
+            lower_angstrom: 0.0,
+            upper_angstrom: 1.0,
+            force_constant: 2.0,
+        }]);
+        let shared = PreparedDirectEvaluator::new(&system)
+            .unwrap()
+            .with_restraints(&set)
+            .unwrap();
+        let coords = system.kinematics.reference_coords();
+        let mut scratch = GridEvalScratch::new();
+        assert!(matches!(
+            shared.evaluate_cartesian_with_scratch(&coords[..3], &mut scratch),
+            Err(EvalError::Dimension {
+                expected: 4,
+                actual: 3
+            })
+        ));
+        let mut rigid = system.clone();
+        rigid.kinematics = MolecularKinematics::new(coords.to_vec(), Vec3::ZERO, vec![]).unwrap();
+        let expected = PreparedDirectEvaluator::new(&rigid)
+            .unwrap()
+            .with_restraints(&set)
+            .unwrap()
+            .evaluate_pose(&Pose::identity(0))
+            .unwrap();
+        assert!(expected.breakdown.constraint_penalty > 0.0);
+        assert_bit_equal(
+            &expected,
+            shared
+                .evaluate_cartesian_with_scratch(coords, &mut scratch)
+                .unwrap(),
+        );
+    }
+
+    #[test]
+    fn cartesian_direct_checks_all_coordinates_and_resets_scratch() {
+        let system = lattice_system();
+        let shared = PreparedDirectEvaluator::new(&system).unwrap();
+        let mut scratch = GridEvalScratch::new();
+        let good: Vec<Vec3> = system.kinematics.reference_coords().to_vec();
+
+        let mut nan = good.clone();
+        nan[2].y = f64::NAN;
+        let mut inf = good.clone();
+        inf[1].x = f64::INFINITY;
+        let mut on_site = good.clone();
+        on_site[0] = system.receptor_sites[7].0;
+        let mut far = good.clone();
+        far[0].x = 1e13;
+        let too_short = good[..3].to_vec();
+        let mut too_long = good.clone();
+        too_long.push(Vec3::new(1.0, 2.0, 3.0));
+        for coords in [too_short, too_long, Vec::new()] {
+            assert!(matches!(
+                shared.evaluate_cartesian_with_scratch(&coords, &mut scratch),
+                Err(EvalError::Dimension { .. })
+            ));
+        }
+        for coords in [nan, inf, on_site, far] {
+            let expected = cartesian_reference(&system, &coords);
+            let actual = shared.evaluate_cartesian_with_scratch(&coords, &mut scratch);
+            match (expected, actual) {
+                (Ok(expected), Ok(view)) => assert_bit_equal(&expected, view),
+                (Err(a), Err(b)) => assert_eq!(a, b),
+                (a, b) => panic!("cartesian paths disagree: {a:?} / {b:?}"),
+            }
+        }
+
+        // A failed candidate must not poison the reused scratch.
+        let expected = cartesian_reference(&system, &good).unwrap();
+        assert_bit_equal(
+            &expected,
+            shared
+                .evaluate_cartesian_with_scratch(&good, &mut scratch)
+                .unwrap(),
+        );
+    }
+
     #[test]
     fn prepared_evaluators_keep_the_checked_error_behavior() {
         let system = lattice_system();
@@ -1859,6 +2050,26 @@ mod tests {
             .unwrap();
         assert_eq!(with, plain);
         assert_eq!(with.breakdown.constraint_penalty, 0.0);
+    }
+
+    #[test]
+    fn final_restraints_require_every_inclusive_window_even_at_zero_weight() {
+        let system = lattice_system();
+        let mut coords = system.kinematics.reference_coords().to_vec();
+        let point = RestraintTarget::Point(Vec3::ZERO);
+        let site = RestraintTarget::ReceptorSite(0);
+        coords[0] = Vec3::new(2.0, 0.0, 0.0);
+        coords[1] = system.receptor_sites[0].0 + Vec3::new(3.0, 0.0, 0.0);
+        let set = RestraintSet::new(vec![
+            restraint(0, point, 2.0, 3.0, 1.0),
+            restraint(1, site, 2.0, 3.0, 0.0),
+        ]);
+        assert!(set.all_satisfied(&system, &coords).unwrap());
+        coords[1].x += 0.01;
+        assert!(!set.all_satisfied(&system, &coords).unwrap());
+        coords[0].x = f64::NAN;
+        assert!(set.all_satisfied(&system, &coords).is_err());
+        assert!(set.all_satisfied(&system, &[]).is_err());
     }
 
     #[test]

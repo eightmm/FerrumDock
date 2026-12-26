@@ -1,6 +1,6 @@
 # FerrumDock documentation map
 
-Updated 2026-12-03 for integration baseline `53b663e`. FerrumDock runs
+FerrumDock runs
 experimental CPU/CUDA docking and prepared-input screening. The release
 checklist records the measured hardware and software boundaries.
 [Project charter](../PROJECT.md), [Release checklist](release-checklist.md)
@@ -11,7 +11,7 @@ checklist records the measured hardware and software boundaries.
    [PROJECT.md](../PROJECT.md), [AGENTS.md](../AGENTS.md)
 2. Check the CLI and the current implementation on the checked-out revision.
    [Project README](../README.md), [CLI handoff](cli-handoff.md),
-   [13-command inventory](cli-and-artifacts.md#1-current-command-surface)
+   [Command inventory](cli-and-artifacts.md#1-current-command-surface)
 3. Use the milestone plan and current detailed status to locate an eligible
    increment. Read the component contract and its relevant open decisions.
    [Milestone plan](implementation-plan.md#task-graph),
@@ -26,6 +26,7 @@ checklist records the measured hardware and software boundaries.
 | [Prepared input](prepared-input-spec.md) | Proposed complete-molecule schema, authoritative topology, source maps, PDBQT tree state machine, unsupported inputs and fixtures | FD-001 |
 | [Pose and search](search-and-pose-spec.md) | Coordinate frame, rotations/torsions and derivatives, MC state, budgets, RNG identity and candidate diversity | FD-002, FD-006, FD-007 |
 | [CUDA backend](cuda-backend-spec.md) | Host/device layout, checked sizes, C ABI, ownership, streams, kernel stages, failures and measurements | FD-004, FD-006, FD-010, FD-011 |
+| [Resident throughput](resident-throughput.md) | GPU idle measurement, asynchronous submission plan, safety checks and performance gates | FD-004, FD-006 |
 | [CUDA Rust migration](cuda-rust-migration.md) | Owner-authorized O17 cutover to sole Rust bundled PTX backend; historical CR-08 parity evidence and deferred validation gates | FD-004, FD-006, FD-007, FD-009, FD-010, FD-011, FD-013 |
 | [Scoring extensions](scoring-extension-spec.md) | Empirical profile boundaries, native dispatch, score/gradient metadata and external adapter design | FD-003, FD-012, FD-014 |
 | [Element/feature custom score](element-feature-custom-score.md) | Proposed element-plus-feature custom empirical scorer lane within `fd-scoring` | FD-014 |
@@ -45,7 +46,7 @@ checklist records the measured hardware and software boundaries.
 | [Prepared prefetch](prepared-prefetch.md) | PR #7 prepared-input worker, `--prep-prefetch`, `--host-budget-mib` and `--device-budget-mib` nominal credits |
 | [Multi-device runtime](multi-device-runtime.md) | `--devices` with thread-owned CUDA sessions, static and dynamic scheduling, manifest-order ledger, and live two-device validation |
 | [Output worker](output-worker.md) | PR #11 `--output-worker`, bounded handoff and write acknowledgements |
-| [Raw preparation bridge](raw-preparation-bridge.md) | PR #8 standalone `tools/prepare_input.py` for selected PDB and SDF/SMILES with pinned RDKit/Meeko |
+| [Retired preparation bridge](raw-preparation-bridge.md) | Historical only; current inputs must be prepared externally. |
 | [External benchmark runner](external-benchmark-runner.md) | PR #10 `benchmarks/compare_engines.py` for prepared single-complex latency against local engines |
 | [Device-resident search](device-resident-search-next.md) | Historical device-search proposal; Wave H adds host-side heterogeneous dispatch planning and a library-side resident MC candidate |
 | [Geometry-aware optimizer](geometry-aware-optimizer.md) | PR #13 `fd-core::geometry_metric` CPU reference and controlled integration plan |
@@ -69,7 +70,7 @@ checklist records the measured hardware and software boundaries.
 | [Bootstrap validation](bootstrap-validation.md) | Historical checks for the implemented bootstrap, not future milestone completion |
 | [CLI handoff](cli-handoff.md) | Next-session instructions in Korean |
 | [AGENTS.md](../AGENTS.md) and [contributor guide](../CONTRIBUTING.md) | Repository work conventions and change evidence |
-| [Handoff index](handoffs/README.md) | Historical specifications |
+| [Handoff index](handoffs/README.md) · [Integration history](handoffs/integration-history.md) | Historical specifications, checks and release notes |
 
 Code, tests and observed results establish runtime capabilities. When they
 contradict a document, investigate and fix the discrepancy; do not claim support
@@ -87,7 +88,7 @@ rather than editing them to imply that later checks were already run.
 | MC / LGA / CSA CPU pilot | Shared 16 raw starts, four prepared complexes, three seeds, evaluation-count and search-time budgets; 432 completed/audited runs. BFGS remains fixed; no default or GPU promotion. [Report](../benchmarks/search_policy_cpu_report.md), [protocol](../benchmarks/search_policy_protocol.md), [artifacts](../benchmarks/results/search_policy_cpu_2026-12-03/) |
 | [Benchmark Panel v1](benchmark-panel.md) | Protocol addendum for the 35-target (`24 dev` / `11 held_out`) blind stratified RCSB self-redocking panel (`benchmarks/panel_v1/`) |
 | FD-010 and FD-011 CUDA screening | `screen` reports bucketing, stage timings and cache metrics. FD-010 timing covers the single-device per-ligand path. The CUDA library adds a shared-grid `cross_ligand` solver and a `multi_gpu` pool verified on one live GPU plus simulated 2/4-device tests. [Screening report](../benchmarks/fd010_screening_report.md), [CUDA tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs). The two-device CLI test passed on one 2× RTX 5070 Ti node and one 2× RTX 4070 Ti SUPER node. The static Vina resident-MC benchmark matched 32 tasks per arm in each of two repeats per node, with median one-device to two-device wall-time ratios of 1.74× and 1.72×, respectively. [2026-12-10 hardware report](../benchmarks/results/multigpu_validation_2026-12-10/RESULTS.md) |
-| FD-012.01/.02, FD-014.03/.04 and raw inputs | `rescore` external AI subprocess command was retired in PR `#45` (native `--refine-direct rescore|minimize` remains). `score-pair --ad4` reports typed CPU AD4 pair energies and gradients. `prepare-input` runs an external preparation adapter and validates its output. `inspect-input` covers `pdb`, `pdbqt`, `sdf` (V2000/V3000), `mmcif` and `xyz`. XYZ remains `inspected-only` without preparation policy enforcement. [Status and component links](implementation-backlog.md#recorded-status-2026-12-02) |
+| FD-012/014 | Prepared score and refinement only; raw inspection, adapter execution and external AI scoring are retired. |
 
 Wave H–N and baseline `53b663e` library, protocol, benchmark and CLI additions
 are listed in the [project module inventory](../PROJECT.md#workspace-and-implementation-evidence);
@@ -95,8 +96,8 @@ the CLI exposes multi-seed `dock` (`--seeds`/`--num-seeds`), exact-parity
 homogeneous GPU batch packing in `dock` and `screen`, parallel active-type FP64
 CPU grids and parallel CPU local search (`--cpu-threads`), default
 `dof-scaled-v1` `--mc-steps auto`/`--local-evals auto` budgets, `dock --refine-direct`
-/ `--refine-top-k`, `screen --refine-direct`/`--refine-top-k`, prepared CPU evaluators (outputs byte-identical, 3.5–15.7× CPU `dock` wall time, [addendum](../benchmarks/unidock_comparison_report.md)), manifest `pose_geometry` and multi-seed `ensemble_poses`, opt-in `--resident-mc` on `dock` and `screen`, raw
-inspection, `prepare-input` and AD4 pair scoring. Wave O21 adds internal solver
+/ `--refine-top-k`, `screen --refine-direct`/`--refine-top-k`, prepared CPU evaluators (outputs byte-identical, 3.5–15.7× CPU `dock` wall time, [addendum](../benchmarks/unidock_comparison_report.md)), manifest `pose_geometry` and multi-seed `ensemble_poses`, opt-in `--resident-mc` on `dock` and `screen`,
+and AD4 pair scoring. Wave O21 adds internal solver
 and CUDA kernel selection, compatible mixed-ligand CUDA screening and bounded
 workers for equal and adaptive ensemble search. Four-device scaling,
 dynamic-schedule throughput, and the paired workload on other GPU types remain

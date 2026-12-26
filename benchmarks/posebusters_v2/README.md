@@ -1,5 +1,10 @@
 # PoseBusters v2 — canonical FerrumDock pose-recovery benchmark
 
+> **Prepared-only cutover (2026-12-18):** The current binary supports the
+> externally prepared arm. Native-preparation commands and diagnostics below
+> are retained only for reproducing historical results with their original
+> binary. Do not substitute external preparation in a native-arm comparison.
+
 **Decision:** use only the final published 308-complex PoseBusters v2 cohort for
 the next representative search evaluation. Keep existing panel_v1/v2 for
 development/regression; do not add another new dataset now. The Python tooling
@@ -56,6 +61,105 @@ Do not modify the source to make a difficult case pass. Keep native chemistry
 qualification separate; benchmark-only RDKit/Meeko and PoseBusters are allowed.
 Pin actual package versions, input and prepared SHA-256, reference map, CLI
 revision and PTX hash before running.
+
+### External pocket sensitivity arm
+
+The default `meeko_canonical` run requires the entire supplied receptor. For a
+**separate** preparation cohort, use the pinned external environment:
+
+```sh
+p=data/local/posebusters_v2
+d=$(mktemp -d "$p/pocket.XXXXXXXX")
+data/local/chem-venv/bin/python benchmarks/posebusters_v2/prepare_posebusters_v2.py \
+  --source-manifest "$p/source_manifest.json" --archive "$p/posebusters_paper_data.zip" \
+  --data-dir "$d" --ferrumdock target/release/ferrumdock --meeko-pocket-v1
+```
+
+`prepared_pocket_v1_manifest.json` (`meeko_pocket_v1`) and `targets_pocket_v1/`
+are separate from strict outputs. Meeko uses rigid macrocycles: no opening
+bonds or closure pseudoatoms, and **no ring sampling**. Ligand ring geometry
+comes from `ligand_start_conf.sdf`, never the reference. For each rejected
+receptor residue the adapter compares raw heavy atom names against Meeko's
+standard amino acid template. Only incomplete standard ATOM residues with
+unambiguous names, all observed heavy atoms **strictly farther than 8 Å from
+the closest point of the final box**, are eligible for omission. This is not
+a guarantee of identical energetics: truncation changes the receptor model.
+**Separate side-chain recovery experiment (Speed37).** Keep the frozen 139-target
+pocket comparison unchanged. For rejected inputs only, test offline PDBFixer
+1.12.0 / OpenMM 8.6.0 CPU with fixed existing atoms and seed 42. No reference
+ligand coordinates in reconstruction, no missing residues, backbone, terminal
+atoms, heterogen deletion or residue replacement. Only insert missing standard
+side-chain heavy atoms in unambiguous residues with intact backbone. Preserve
+original records, record added atoms and provenance separately, and re-run
+Meeko, graph, coordinate and native validation. Keep original receptor for PB
+reference evaluation. Modelled atoms are hypotheses, not observations. Report
+coverage separately from the unmodified arm; keep all remaining rejections.
+
+**Speed37 geometry follow-up.** The initial 40-minute job persisted 106/107
+receipts: 101 modelled (6,037 inserted atoms), five rejected, 8DKO_TFB pending
+separate retry. Only 12/101 passed the initial geometry-only screen; the first
+failure was bond deviation for 82 and stereocentre geometry for seven. Test a
+separate offline constrained fit of inserted atoms only to PDBFixer template
+bond and 1–3 distances, signed stereocentre volumes and planar groups, with
+clash penalties and displacement restraint. Keep the same final geometry and
+native validation gates. No crystal ligand coordinates or pose ranking.
+
+The initial, **unrefitted** pass (`data/local/speed37/rescue/verified.json`)
+accepted six of 101 generated structures: 6YR2_T1C, 7F51_BA7, 7LOE_Y84,
+7N4W_P4V, 7UYB_OK0 and 8EX2_Q2Q. Across these, 50 synthetic atoms in 13
+residues, no omissions; original evaluation receptor and prepared hashes
+rechecked. First failures in full check order: bond deviation 62, heavy clash
+25, stereocentre 4, other short contact 3, Meeko parse 1. Counts differ from
+the geometry-only screen because clash checks can reject first. Separately,
+all nine historical writer failures reproduced an untyped Na (Z=11) as the
+first untyped atom. No aliasing to nitrogen or removal was applied.
+
+The separate 8DKO_TFB retry completed the 107-target inventory (102 models,
+6,275 inserted atoms total; five rejected). It failed the original GLU A210
+bond check, then passed `template_fit_v1` with 238 inserted atoms across 58
+residues, no omissions and maximum checked bond deviation 0.0114 Å. Largest
+inserted-atom displacement from the initial model was 2.164 Å, not an error
+relative to observed coordinates. This is not evidence of rotamer accuracy.
+
+Final `template_fit_v1` preparation: 69/102 models passed (including all six
+initial successes), 3,746 inserted atoms in 1,034 residues. Of 33 remaining
+model failures, seven failed geometry, eight Meeko parsing, seven atom typing
+(six Na, one Cu), ten residue/omission policy and one ligand triple BRANCH.
+Together with five not modelled this leaves 38/107 unresolved. The local
+`data/local/speed37/ledger.py` audit verified prepared hashes, original
+reference and receptor hashes, no omissions and disjoint recovery arms.
+Across the 308 IDs, 139 frozen + 69 refitted + 2 single-axis = 210 IDs
+with prepared inputs; 98 rejected. This inventory is not a pooled benchmark
+or evidence of docking success. The experimental fit and axis runners are
+local, not default preparation policies.
+
+**Speed37 ligand audit.** All five start/reference mismatches reproduced on
+hash-verified sources: three phosphorus stereo differences and two cases where
+RDKit retained a stereo-defining H and an additional E/Z assignment in the
+start only. Do not strip this information. Meeko 0.8.0 deliberately represents
+an internal alkyne's relative rotation by a central triple-bond BRANCH and
+freezes both adjacent singles. This conflicts with fdmol-v1 for 7ZHP_IQY and
+8A2D_KXY. Test a separate single-axis sensitivity arm: before building the
+Meeko tree, substitute exactly one adjacent non-ring single bond (lower input
+index of the two alkyne carbons), retaining the same DOF count. Require
+unchanged start coordinates, graph, typing, charge and native validation.
+This is not an equivalent rotation for non-collinear coordinates. Never edit
+the bond order or pool these results with the frozen comparison.
+
+Local `alkyne_single_v1` result (`data/local/speed37/axis1`): both inputs
+passed native inspection/scoring, reference graph and symmetry checks with no
+receptor omissions. Zero-based start indices: 7ZHP_IQY (3,11) → (3,4), 5
+active torsions; 8A2D_KXY (31,32) → (26,31), 10. Meeko setup coordinates,
+types, charges, ignored flags and total BRANCH counts matched the respective
+unmodified setups. All five prepared-file hashes per target were rechecked.
+This is preparation evidence only, not a pose recovery or validity result.
+
+`receptor_info.omitted_residues` reports identities, missing names, omitted
+heavy serials and minimum distances. Retained heavy coordinates must match
+the source multiset. Unsupported heterogens are not an omission category.
+The score/inspect gates, start/reference stereochemistry check and original
+PoseBusters conditioning receptor remain mandatory. Do not pool arms, change
+the denominator, or reuse a prepared manifest with a different target tree.
 
 Independent preparation diagnostics: the joined `--native-prep` run records only
 its first failure. `collect_preparation_diagnostics.py --source-manifest M --archive Z
@@ -205,6 +309,13 @@ preparation and missing-source rows must remain in the prepared manifest.
 Roster and prepared-manifest receipts hash the same byte snapshots that are
 parsed and validated. `exact_roster_checked` describes the selected target set;
 a smoke subset can pass `roster_membership_checked` without being the full roster.
+
+Starting coordinates need not match the crystal. The evaluator checks prepared
+heavy serial order, elements, finite reference coordinates and the graph-map
+bijection. Add `--verify-reference-graph` to check heavy-atom connectivity,
+indices, elements and reference coordinates against the evaluation SDF with
+RDKit. This does not certify stereochemistry or prove how a conformer was
+generated. Crystal coordinates are not supplied to the docking search.
 
 Use `--smoke` for diagnostic runs, including partial manifests, alternate seeds,
 fewer requested modes or `--skip-pb`. A positive `--max-targets N` implies smoke scope,

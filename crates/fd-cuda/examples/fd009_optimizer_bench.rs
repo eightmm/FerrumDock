@@ -7,6 +7,10 @@
 //!   0.375 A, Vina and Vinardo) vs a single-thread FP64 CPU reference build.
 //! * Part B: matched-start batched local optimization (OPT-00..OPT-03) from the
 //!   same seeded 64 poses, `max_evaluations = 128`.
+//! * Part B.1: `opt01` L-BFGS history sweep on the same starts, each completed
+//!   history paired with a CPU FP64 `fd-optim` L-BFGS reference at the same
+//!   history (start energy, short-run and full-budget GPU-minus-CPU agreement;
+//!   diagnostic only, never a promotion gate).
 //! * Part C: end-to-end `ferrumdock dock --backend cuda` (equal evaluation
 //!   budget, calibrated equal-GPU-time budget, Vina vs Vinardo) with
 //!   receptor-frame heavy-atom RMSD against `crystal_ligand_heavy.json`.
@@ -19,18 +23,29 @@
 //! Other options: `--fixtures DIR`, `--max-seconds N` (Part C stops launching
 //! runs after this wall time, default 600), `--grid-repeats N` (default 5),
 //! `--dock-seed N`, `--dock-seeds 42,43,44` (default 42,43,44),
-//! `--lbfgs-history 3,5,7,11` (default 3,5,7,11), `--skip-dock`.
-#![allow(dead_code)]
+//! `--lbfgs-history 1,3,5,7,11` (default 1,3,5,7,11; 11 exercises the explicit
+//! `FD_LBFGS_MAX_HISTORY` rejection), `--skip-dock`. Use `--box-clamped`
+//! with `--skip-dock` for GPU sampling at the CPU's physical box boundary.
+//! `--opt01-warp` and `--opt01-normalized-first-trial` compare the same
+//! warp solver without and with a capped first trial (history sweep only).
+//! `--warp-bfgs-sweep` alone writes CSV for a fixed batch-width experiment
+//! on CUDA device 0, without running other parts. Compare identical builds
+//! except for the kernel under test. Hashes include all finite pose and work
+//! fields in Rust Debug format (same host toolchain and struct layout only).
+//! `--first-order --skip-dock` replaces Part B's thread sweep with matched
+//! warp BFGS/L-BFGS, FIRE and BB1 controls, with and without RMS scaling.
+//! `--budget-diagnostics` with a warp history sweep records budget prefixes
+//! and separate 64+64 and boundary-only restarts, outside timed repeats.
+//! `--parallel-armijo-probe --skip-dock` also packs eight OPT-00 first-step
+//! trials in one ragged CUDA launch, checked against serial backtracking.
 
 use fd_cuda::{
-    CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession, FdAtomSiteF32, FdGridHeaderF32,
-    FdIntraPairU32, FdLigandAtomTemplateF32, FdLocalOptAtomF32, GpuLocalOptWorkspace,
-    LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32, LocalOptTermination,
-    LocalOptVariantParams, TorsionJointDesc, FD_LBFGS_MAX_HISTORY, FD_NO_XS_TYPE,
+    CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession, GpuLocalOptWorkspace,
+    LocalOptOptions, LocalOptPoseF32, LocalOptTermination, LocalOptVariantParams,
+    FD_LBFGS_MAX_HISTORY,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeMap;
 use std::env;
-use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,396 +55,36 @@ use std::time::Instant;
 const RUST_PTX_SOURCE: &str = "rust-bundled";
 const RUST_PTX: &str = include_str!("../../../kernels/rust-ptx/fd_cuda_kernels.ptx");
 const COMPLEX_IDS: [&str; 4] = ["3ptb", "1stp", "1hsg", "10gs"];
-const GRID_SPACING: f64 = 0.375;
-const BOX_PENALTY_STIFFNESS: f64 = 1000.0;
-const VINA_CUTOFF: f64 = 8.0;
 const NUM_POSES: usize = 64;
 const POSE_SEED: u64 = 0xFD00_9000;
 const LOCAL_EVALS: u32 = 128;
 const OPT_REPEATS: usize = 3;
 const PROFILES: [CudaScoringProfile; 2] = [CudaScoringProfile::Vina, CudaScoringProfile::Vinardo];
+/// Part B/B.1 `(COMPLEX_IDS, PROFILES)` index pairs.
+const PART_B_CASES: [(usize, usize); 6] = [(0, 0), (1, 0), (2, 0), (3, 0), (0, 1), (3, 1)];
+/// Part B.1 sweep: 1/3/5 for the history comparison, 7 (the CUDA and `dock`
+/// default) as control, 11 to record the explicit device-limit rejection.
+const DEFAULT_LBFGS_HISTORIES: [u32; 5] = [1, 3, 5, 7, 11];
+/// CPU reference tolerances (kcal/mol): start-energy check as for returned
+/// poses, short runs before FP32/FP64 trajectories can separate, and the
+/// per-pose full-run bound of the live CR-05 CPU FP64 test.
+const CPU_REF_INITIAL_TOL: f64 = 1e-2;
+const CPU_REF_SHORT_TOL: f64 = 1e-3;
+const CPU_REF_FULL_TOL: f64 = 0.25;
+/// Long enough for every history up to `FD_LBFGS_MAX_HISTORY` to fill.
+const CPU_REF_SHORT_ITERATIONS: u32 = 8;
 
-// ---------------------------------------------------------------------------
-// Fixture parsing helpers (same logic as `fd005_profile.rs`).
-// ---------------------------------------------------------------------------
-
-/// `(radius_angstrom, hydrophobic, donor, acceptor)` matching `fd_scoring::XS_PROBE_PARAMETERS`.
-const XS_PROBE_PARAMETERS: [(f64, bool, bool, bool); 19] = [
-    (1.9, true, false, false),  // 0: C_H
-    (1.9, false, false, false), // 1: C_P
-    (1.8, false, false, false), // 2: N_P
-    (1.8, false, true, false),  // 3: N_D
-    (1.8, false, false, true),  // 4: N_A
-    (1.8, false, true, true),   // 5: N_DA
-    (1.7, false, false, false), // 6: O_P
-    (1.7, false, true, false),  // 7: O_D
-    (1.7, false, false, true),  // 8: O_A
-    (1.7, false, true, true),   // 9: O_DA
-    (2.0, false, false, false), // 10: S_P
-    (2.1, false, false, false), // 11: P_P
-    (1.5, true, false, false),  // 12: F_H
-    (1.8, true, false, false),  // 13: Cl_H
-    (2.0, true, false, false),  // 14: Br_H
-    (2.2, true, false, false),  // 15: I_H
-    (2.2, false, false, false), // 16: Si
-    (2.3, false, false, false), // 17: At
-    (1.2, false, true, false),  // 18: Met_D
-];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AdType {
-    C,
-    A,
-    N,
-    O,
-    P,
-    S,
-    H,
-    F,
-    I,
-    Na,
-    Oa,
-    Sa,
-    Hd,
-    Mg,
-    Mn,
-    Zn,
-    Ca,
-    Fe,
-    Cl,
-    Br,
-    Si,
-    At,
-}
-
-impl AdType {
-    fn parse(s: &str) -> Self {
-        match s {
-            "C" => Self::C,
-            "A" => Self::A,
-            "N" => Self::N,
-            "O" => Self::O,
-            "P" => Self::P,
-            "S" => Self::S,
-            "H" => Self::H,
-            "F" => Self::F,
-            "I" => Self::I,
-            "NA" => Self::Na,
-            "OA" => Self::Oa,
-            "SA" => Self::Sa,
-            "HD" => Self::Hd,
-            "Mg" => Self::Mg,
-            "Mn" => Self::Mn,
-            "Zn" => Self::Zn,
-            "Ca" => Self::Ca,
-            "Fe" => Self::Fe,
-            "Cl" => Self::Cl,
-            "Br" => Self::Br,
-            "Si" => Self::Si,
-            "At" => Self::At,
-            other => panic!("unsupported AD type: {other:?}"),
-        }
-    }
-
-    fn is_carbon_or_h(self) -> bool {
-        matches!(self, Self::C | Self::A | Self::H | Self::Hd)
-    }
-
-    fn is_hydrogen(self) -> bool {
-        matches!(self, Self::H | Self::Hd)
-    }
-
-    fn element_atomic_number(self) -> u64 {
-        match self {
-            Self::H | Self::Hd => 1,
-            Self::C | Self::A => 6,
-            Self::N | Self::Na => 7,
-            Self::O | Self::Oa => 8,
-            Self::F => 9,
-            Self::Mg => 12,
-            Self::Si => 14,
-            Self::P => 15,
-            Self::S | Self::Sa => 16,
-            Self::Cl => 17,
-            Self::Ca => 20,
-            Self::Mn => 25,
-            Self::Fe => 26,
-            Self::Zn => 30,
-            Self::Br => 35,
-            Self::I => 53,
-            Self::At => 85,
-        }
-    }
-}
-
-fn assign_xs_type_id(ad: AdType, has_hetero: bool, has_hd: bool) -> Option<u32> {
-    match ad {
-        AdType::C | AdType::A => Some(if has_hetero { 1 } else { 0 }),
-        AdType::N => Some(if has_hd { 3 } else { 2 }),
-        AdType::Na => Some(if has_hd { 5 } else { 4 }),
-        AdType::O => Some(if has_hd { 7 } else { 6 }),
-        AdType::Oa => Some(if has_hd { 9 } else { 8 }),
-        AdType::S | AdType::Sa => Some(10),
-        AdType::P => Some(11),
-        AdType::F => Some(12),
-        AdType::Cl => Some(13),
-        AdType::Br => Some(14),
-        AdType::I => Some(15),
-        AdType::Si => Some(16),
-        AdType::At => Some(17),
-        AdType::Mg | AdType::Mn | AdType::Zn | AdType::Ca | AdType::Fe => Some(18),
-        AdType::H | AdType::Hd => None,
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Vec3 {
-    x: f64,
-    y: f64,
-    z: f64,
-}
-
-impl Vec3 {
-    const ZERO: Self = Self {
-        x: 0.0,
-        y: 0.0,
-        z: 0.0,
-    };
-
-    fn new(x: f64, y: f64, z: f64) -> Self {
-        Self { x, y, z }
-    }
-
-    fn add(self, o: Self) -> Self {
-        Self::new(self.x + o.x, self.y + o.y, self.z + o.z)
-    }
-
-    fn sub(self, o: Self) -> Self {
-        Self::new(self.x - o.x, self.y - o.y, self.z - o.z)
-    }
-
-    fn scale(self, s: f64) -> Self {
-        Self::new(self.x * s, self.y * s, self.z * s)
-    }
-
-    fn dot(self, o: Self) -> f64 {
-        self.x * o.x + self.y * o.y + self.z * o.z
-    }
-
-    fn cross(self, o: Self) -> Self {
-        Self::new(
-            self.y * o.z - self.z * o.y,
-            self.z * o.x - self.x * o.z,
-            self.x * o.y - self.y * o.x,
-        )
-    }
-
-    fn norm_sq(self) -> f64 {
-        self.dot(self)
-    }
-
-    fn norm(self) -> f64 {
-        self.norm_sq().sqrt()
-    }
-}
-
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn next_f64(&mut self) -> f64 {
-        // [0, 1) with 53-bit precision
-        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
-    }
-
-    fn uniform(&mut self, lo: f64, hi: f64) -> f64 {
-        lo + (hi - lo) * self.next_f64()
-    }
-}
-
-struct RawAtom {
-    serial: u32,
-    pos: Vec3,
-    ad_type: AdType,
-}
-
-#[derive(Clone)]
-struct BranchDef {
-    parent_atom: usize,
-    child_atom: usize,
-    subtree_atoms: Vec<usize>,
-}
-fn parse_box_json(path: &Path) -> (Vec3, Vec3) {
-    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let parse_vec = |key: &str| -> Vec3 {
-        let idx = text
-            .find(&format!("\"{key}\""))
-            .unwrap_or_else(|| panic!("missing {key} in {}", path.display()));
-        let after = &text[idx..];
-        let start = after.find('[').expect("[") + 1;
-        let end = after.find(']').expect("]");
-        let nums: Vec<f64> = after[start..end]
-            .split(',')
-            .map(|s| s.trim().parse::<f64>().expect("float"))
-            .collect();
-        assert_eq!(nums.len(), 3, "expected 3 values for {key}");
-        Vec3::new(nums[0], nums[1], nums[2])
-    };
-    (parse_vec("center"), parse_vec("size"))
-}
-
-fn parse_pdbqt_atom(line: &str) -> RawAtom {
-    let serial: u32 = line[6..11].trim().parse().expect("atom serial");
-    let x: f64 = line[30..38].trim().parse().expect("x");
-    let y: f64 = line[38..46].trim().parse().expect("y");
-    let z: f64 = line[46..54].trim().parse().expect("z");
-    let ad = line[77..].trim();
-    RawAtom {
-        serial,
-        pos: Vec3::new(x, y, z),
-        ad_type: AdType::parse(ad),
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct FdmolAtomMeta {
-    formal_charge: Option<i8>,
-    isotope: Option<u16>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FdmolBond {
-    atom_a: usize,
-    atom_b: usize,
-    order_tag: u8,
-    aromatic: bool,
-    rotatable: bool,
-}
-
-struct FdmolGraph {
-    atom_meta: BTreeMap<usize, FdmolAtomMeta>,
-    bonds: Vec<FdmolBond>,
-}
-
-fn parse_fdmol_graph(path: &Path, serial_to_index: &BTreeMap<u32, usize>) -> FdmolGraph {
-    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let mut atom_meta = BTreeMap::new();
-    let mut bonds = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with("atom ") {
-            let mut parts = line.split_ascii_whitespace();
-            let _ = parts.next();
-            let serial: u32 = parts.next().expect("atom serial").parse().expect("u32");
-            let idx = serial_to_index[&serial];
-            let mut meta = FdmolAtomMeta::default();
-            for field in parts {
-                if let Some((k, v)) = field.split_once('=') {
-                    match k {
-                        "formal_charge" => meta.formal_charge = Some(v.parse().expect("i8")),
-                        "isotope" => meta.isotope = Some(v.parse().expect("u16")),
-                        _ => {}
-                    }
-                }
-            }
-            atom_meta.insert(idx, meta);
-            continue;
-        }
-        if !line.starts_with("bond ") {
-            continue;
-        }
-        let parts: Vec<&str> = line.split_ascii_whitespace().collect();
-        let sa: u32 = parts[1].parse().expect("bond serial a");
-        let sb: u32 = parts[2].parse().expect("bond serial b");
-        let order_tag = match parts[3] {
-            "single" => 1,
-            "double" => 2,
-            "triple" => 3,
-            "aromatic" => 4,
-            other => panic!("unsupported bond order {other:?}"),
-        };
-        let aromatic = parts
-            .iter()
-            .find_map(|p| p.strip_prefix("aromatic="))
-            .map(|v| v == "true")
-            .expect("aromatic flag");
-        let rot = parts
-            .iter()
-            .find_map(|p| p.strip_prefix("rotatable="))
-            .map(|v| v == "true")
-            .expect("rotatable flag");
-        bonds.push(FdmolBond {
-            atom_a: serial_to_index[&sa],
-            atom_b: serial_to_index[&sb],
-            order_tag,
-            aromatic,
-            rotatable: rot,
-        });
-    }
-    FdmolGraph { atom_meta, bonds }
-}
-
-fn parse_fdmol_bonds(
-    path: &Path,
-    serial_to_index: &BTreeMap<u32, usize>,
-) -> Vec<(usize, usize, bool)> {
-    parse_fdmol_graph(path, serial_to_index)
-        .bonds
-        .into_iter()
-        .map(|b| (b.atom_a, b.atom_b, b.rotatable))
-        .collect()
-}
-
-fn compute_xs_types(atoms: &[RawAtom], bonds: &[(usize, usize, bool)]) -> Vec<Option<u32>> {
-    let mut has_hetero = vec![false; atoms.len()];
-    let mut has_hd = vec![false; atoms.len()];
-    for &(a, b, _) in bonds {
-        has_hetero[a] |= !atoms[b].ad_type.is_carbon_or_h();
-        has_hetero[b] |= !atoms[a].ad_type.is_carbon_or_h();
-        has_hd[a] |= atoms[b].ad_type == AdType::Hd;
-        has_hd[b] |= atoms[a].ad_type == AdType::Hd;
-    }
-    atoms
-        .iter()
-        .enumerate()
-        .map(|(i, a)| assign_xs_type_id(a.ad_type, has_hetero[i], has_hd[i]))
-        .collect()
-}
-
-fn parse_receptor(dir: &Path) -> (usize, Vec<(Vec3, u32)>) {
-    let pdbqt = fs::read_to_string(dir.join("receptor.pdbqt")).expect("receptor.pdbqt");
-    let mut atoms = Vec::new();
-    let mut serial_to_index = BTreeMap::new();
-    for line in pdbqt.lines() {
-        if line.starts_with("ATOM") || line.starts_with("HETATM") {
-            let atom = parse_pdbqt_atom(line);
-            let idx = atoms.len();
-            serial_to_index.insert(atom.serial, idx);
-            atoms.push(atom);
-        }
-    }
-    let bonds = parse_fdmol_bonds(&dir.join("receptor.fdmol"), &serial_to_index);
-    let xs = compute_xs_types(&atoms, &bonds);
-    let sites = atoms
-        .iter()
-        .zip(xs)
-        .filter_map(|(a, t)| t.map(|id| (a.pos, id)))
-        .collect();
-    (atoms.len(), sites)
-}
+#[path = "../test-support/fixture.rs"]
+mod fixture;
+#[path = "../test-support/optimizer_fixture.rs"]
+mod optimizer_fixture;
+use optimizer_fixture::*;
+#[path = "../test-support/timing.rs"]
+mod timing;
+use timing::*;
+#[path = "../test-support/lbfgs_cpu_reference.rs"]
+mod lbfgs_cpu_reference;
+use lbfgs_cpu_reference::{energy_agreement, CpuLbfgsReference, EnergyAgreement};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct GraphNodeLabel {
@@ -566,190 +221,10 @@ impl AutomorphismGroup {
     }
 }
 
-struct ParsedLigand {
-    atoms: Vec<RawAtom>,
-    xs_types: Vec<Option<u32>>,
-    root_indices: Vec<usize>,
-    branches: Vec<BranchDef>,
-    intra_pairs: Vec<FdIntraPairU32>,
-    heavy_atom_indices: Vec<usize>,
-    templates: Vec<FdLigandAtomTemplateF32>,
-    automorphisms: AutomorphismGroup,
-}
-
-fn ordered(a: usize, b: usize) -> (usize, usize) {
-    (a.min(b), a.max(b))
-}
-
-fn reachable(
-    adj: &[Vec<usize>],
-    start: usize,
-    allow: impl Fn(usize, usize) -> bool,
-) -> BTreeSet<usize> {
-    let mut seen = BTreeSet::from([start]);
-    let mut stack = vec![start];
-    while let Some(u) = stack.pop() {
-        for &v in &adj[u] {
-            if allow(u, v) && seen.insert(v) {
-                stack.push(v);
-            }
-        }
-    }
-    seen
-}
-
-fn parse_ligand(dir: &Path) -> ParsedLigand {
-    let pdbqt = fs::read_to_string(dir.join("ligand.pdbqt")).expect("ligand.pdbqt");
-    let mut atoms = Vec::new();
-    let mut serial_to_index = BTreeMap::new();
-    let mut root_open = false;
-    let mut root_indices = Vec::new();
-    let mut open_branches: Vec<usize> = Vec::new();
-    let mut branches: Vec<BranchDef> = Vec::new();
-
-    for line in pdbqt.lines() {
-        if line.starts_with("ATOM") || line.starts_with("HETATM") {
-            let atom = parse_pdbqt_atom(line);
-            let idx = atoms.len();
-            serial_to_index.insert(atom.serial, idx);
-            atoms.push(atom);
-            if root_open {
-                root_indices.push(idx);
-            }
-            for &b_idx in &open_branches {
-                branches[b_idx].subtree_atoms.push(idx);
-            }
-            continue;
-        }
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        match fields.first().copied() {
-            Some("ROOT") => root_open = true,
-            Some("ENDROOT") => root_open = false,
-            Some("BRANCH") => {
-                let ps: u32 = fields[1].parse().expect("branch parent");
-                let cs: u32 = fields[2].parse().expect("branch child");
-                let parent_atom = serial_to_index[&ps];
-                let child_atom = atoms.len(); // child is always the first atom inside the branch, or resolved at ENDBRANCH
-                let _ = cs;
-                let b_idx = branches.len();
-                branches.push(BranchDef {
-                    parent_atom,
-                    child_atom,
-                    subtree_atoms: Vec::new(),
-                });
-                open_branches.push(b_idx);
-            }
-            Some("ENDBRANCH") => {
-                let cs: u32 = fields[2].parse().expect("endbranch child");
-                let b_idx = open_branches.pop().expect("open branch");
-                branches[b_idx].child_atom = serial_to_index[&cs];
-            }
-            _ => {}
-        }
-    }
-
-    let fdmol = parse_fdmol_graph(&dir.join("ligand.fdmol"), &serial_to_index);
-    let bonds: Vec<(usize, usize, bool)> = fdmol
-        .bonds
-        .iter()
-        .map(|b| (b.atom_a, b.atom_b, b.rotatable))
-        .collect();
-    let xs_types = compute_xs_types(&atoms, &bonds);
-
-    let mut adj = vec![Vec::new(); atoms.len()];
-    let mut rotatable_map = BTreeMap::new();
-    for &(a, b, rot) in &bonds {
-        adj[a].push(b);
-        adj[b].push(a);
-        rotatable_map.insert(ordered(a, b), rot);
-    }
-
-    // Rigid fragments (connected components without rotatable bonds)
-    let mut frag = vec![usize::MAX; atoms.len()];
-    let mut frag_id = 0;
-    for start in 0..atoms.len() {
-        if frag[start] != usize::MAX {
-            continue;
-        }
-        for u in reachable(&adj, start, |a, b| {
-            rotatable_map.get(&ordered(a, b)) != Some(&true)
-        }) {
-            frag[u] = frag_id;
-        }
-        frag_id += 1;
-    }
-
-    // 1-2, 1-3, 1-4 bonded exclusions
-    let mut bonded_excl = BTreeSet::new();
-    for src in 0..atoms.len() {
-        let mut dist = BTreeMap::from([(src, 0u8)]);
-        let mut q = VecDeque::from([(src, 0u8)]);
-        while let Some((u, d)) = q.pop_front() {
-            if d == 3 {
-                continue;
-            }
-            for &v in &adj[u] {
-                if let std::collections::btree_map::Entry::Vacant(e) = dist.entry(v) {
-                    e.insert(d + 1);
-                    q.push_back((v, d + 1));
-                }
-            }
-        }
-        for (dst, _) in dist {
-            if dst > src {
-                bonded_excl.insert((src, dst));
-            }
-        }
-    }
-
-    let mut heavy_atom_indices = Vec::new();
-    let mut templates = Vec::new();
-    for (idx, (atom, xs)) in atoms.iter().zip(&xs_types).enumerate() {
-        assert_eq!(xs.is_none(), atom.ad_type.is_hydrogen());
-        if let Some(type_id) = *xs {
-            let (radius, hyd, don, acc) = XS_PROBE_PARAMETERS[type_id as usize];
-            let flags = u32::from(hyd) | (u32::from(don) << 1) | (u32::from(acc) << 2);
-            heavy_atom_indices.push(idx);
-            templates.push(FdLigandAtomTemplateF32 {
-                type_id,
-                radius: radius as f32,
-                flags,
-                _pad: 0,
-            });
-        }
-    }
-
-    let branch_subtrees: Vec<BTreeSet<usize>> = branches
-        .iter()
-        .map(|b| b.subtree_atoms.iter().copied().collect())
-        .collect();
-    let is_fixed_distance = |i: usize, j: usize| -> bool {
-        !branches.iter().zip(&branch_subtrees).any(|(b, sub)| {
-            let mi = sub.contains(&i);
-            let mj = sub.contains(&j);
-            let on_axis = |k| k == b.parent_atom || k == b.child_atom;
-            mi != mj && !on_axis(i) && !on_axis(j)
-        })
-    };
-
-    let mut intra_pairs = Vec::new();
-    for a in 0..heavy_atom_indices.len() {
-        for b in (a + 1)..heavy_atom_indices.len() {
-            let ia = heavy_atom_indices[a];
-            let ib = heavy_atom_indices[b];
-            let excluded = ia == ib
-                || bonded_excl.contains(&ordered(ia, ib))
-                || frag[ia] == frag[ib]
-                || is_fixed_distance(ia, ib);
-            if !excluded {
-                intra_pairs.push(FdIntraPairU32 {
-                    atom_a: a as u32,
-                    atom_b: b as u32,
-                });
-            }
-        }
-    }
-
+fn automorphisms(ligand: &fixture::ParsedLigand) -> AutomorphismGroup {
+    let fdmol = &ligand.mol;
+    let atoms = &fdmol.atoms;
+    let heavy_atom_indices = &ligand.heavy_atom_indices;
     // Heavy-atom graph automorphisms for symmetry-corrected RMSD.
     let mut full_to_heavy = vec![None; atoms.len()];
     for (hi, &full_idx) in heavy_atom_indices.iter().enumerate() {
@@ -763,7 +238,13 @@ fn parse_ligand(dir: &Path) -> ParsedLigand {
             (Some(ha), Some(hb)) => {
                 heavy_arom[ha] |= b.aromatic;
                 heavy_arom[hb] |= b.aromatic;
-                let tag = (b.order_tag << 1) | u8::from(b.aromatic);
+                let order = match b.order {
+                    fd_chem::BondOrder::Single => 1,
+                    fd_chem::BondOrder::Double => 2,
+                    fd_chem::BondOrder::Triple => 3,
+                    fd_chem::BondOrder::Aromatic => 4,
+                };
+                let tag = (order << 1) | u8::from(b.aromatic);
                 heavy_bonds.push((ha, hb, tag));
             }
             (Some(ha), None) => attached_h[ha] += 1,
@@ -775,370 +256,18 @@ fn parse_ligand(dir: &Path) -> ParsedLigand {
         .iter()
         .enumerate()
         .map(|(hi, &full_idx)| {
-            let meta = fdmol.atom_meta.get(&full_idx).copied().unwrap_or_default();
+            let meta = &atoms[full_idx];
             GraphNodeLabel {
-                element_key: atoms[full_idx].ad_type.element_atomic_number(),
+                element_key: meta.element as u64,
                 formal_charge: meta.formal_charge,
                 isotope: meta.isotope,
                 aromatic: heavy_arom[hi],
-                xs_type_id: xs_types[full_idx],
+                xs_type_id: meta.xs_type.map(|t| t as u32),
                 attached_h_count: attached_h[hi],
             }
         })
         .collect();
-    let automorphisms = AutomorphismGroup::compute(&heavy_labels, &heavy_bonds, 1024);
-
-    ParsedLigand {
-        atoms,
-        xs_types,
-        root_indices,
-        branches,
-        intra_pairs,
-        heavy_atom_indices,
-        templates,
-        automorphisms,
-    }
-}
-
-struct DistStats {
-    median: f64,
-    p95: f64,
-    mean: f64,
-    min: f64,
-    max: f64,
-    sum: f64,
-}
-
-fn summarize(samples: &[f64]) -> DistStats {
-    let mut sorted = samples.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let n = sorted.len();
-    let median = if n % 2 == 1 {
-        sorted[n / 2]
-    } else {
-        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
-    };
-    let p95_idx = ((n as f64) * 0.95).ceil() as usize;
-    let p95 = sorted[p95_idx.saturating_sub(1).min(n - 1)];
-    let sum: f64 = sorted.iter().sum();
-    DistStats {
-        median,
-        p95,
-        mean: sum / n as f64,
-        min: sorted[0],
-        max: sorted[n - 1],
-        sum,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Profile-aware FP64 CPU reference grid (mirrors `fd_vina_build_grid_f32`).
-// ---------------------------------------------------------------------------
-
-fn ramp_f64(x: f64, full: f64, zero: f64) -> f64 {
-    if x <= full {
-        1.0
-    } else if x >= zero {
-        0.0
-    } else {
-        (zero - x) / (zero - full)
-    }
-}
-
-/// Probe radius as the decimal table literal (the device keeps FP64 probe radii).
-fn probe_radius_f64(profile: CudaScoringProfile, type_id: usize) -> f64 {
-    let r = profile.xs_radius(type_id as u32).expect("xs radius");
-    format!("{r}").parse().expect("radius literal")
-}
-
-/// Per-type constants hoisted out of the node loop.
-struct TypeTable {
-    probe_radius: [f64; 19],
-    site_radius: [f64; 19],
-    flags: [u32; 19],
-}
-
-impl TypeTable {
-    fn new(profile: CudaScoringProfile) -> Self {
-        let mut t = Self {
-            probe_radius: [0.0; 19],
-            site_radius: [0.0; 19],
-            flags: [0; 19],
-        };
-        for k in 0..19 {
-            t.probe_radius[k] = probe_radius_f64(profile, k);
-            t.site_radius[k] = f64::from(profile.xs_radius(k as u32).expect("xs radius"));
-            t.flags[k] = CudaScoringProfile::xs_flags(k as u32).expect("flags");
-        }
-        t
-    }
-}
-
-fn pair_energy_f64(
-    profile: CudaScoringProfile,
-    w: &fd_cuda::FdVinaWeightsF32,
-    tt: &TypeTable,
-    r: f64,
-    probe: usize,
-    site: usize,
-) -> f64 {
-    let (fa, fb) = (tt.flags[probe], tt.flags[site]);
-    let d = r - tt.probe_radius[probe] - tt.site_radius[site];
-    let hydrophobic = fa & fb & 1 != 0;
-    let hbond = (fa & 2 != 0 && fb & 4 != 0) || (fb & 2 != 0 && fa & 4 != 0);
-    let mut e;
-    if profile == CudaScoringProfile::Vinardo {
-        let x = d / 0.8;
-        e = f64::from(w.gauss1) * (-x * x).exp();
-        if hydrophobic {
-            e += f64::from(w.hydrophobic) * ramp_f64(d, 0.0, 2.5);
-        }
-        if hbond {
-            e += f64::from(w.hydrogen_bond) * ramp_f64(d, -0.6, 0.0);
-        }
-    } else {
-        let x1 = d / 0.5;
-        let x2 = (d - 3.0) / 2.0;
-        e = f64::from(w.gauss1) * (-x1 * x1).exp() + f64::from(w.gauss2) * (-x2 * x2).exp();
-        if hydrophobic {
-            e += f64::from(w.hydrophobic) * ramp_f64(d, 0.5, 1.5);
-        }
-        if hbond {
-            e += f64::from(w.hydrogen_bond) * ramp_f64(d, -0.7, 0.0);
-        }
-    }
-    if d < 0.0 {
-        e += f64::from(w.repulsion) * d * d;
-    }
-    e
-}
-
-fn build_cpu_grid(
-    receptor_sites: &[(Vec3, u32)],
-    center: Vec3,
-    size: Vec3,
-    profile: CudaScoringProfile,
-) -> (FdGridHeaderF32, Vec<f32>) {
-    let w = profile.default_weights();
-    let tt = TypeTable::new(profile);
-    let origin = center.sub(size.scale(0.5));
-    let nx = (size.x / GRID_SPACING).ceil().max(1.0) as usize + 1;
-    let ny = (size.y / GRID_SPACING).ceil().max(1.0) as usize + 1;
-    let nz = (size.z / GRID_SPACING).ceil().max(1.0) as usize + 1;
-    let node_count = nx * ny * nz;
-    let grid_upper = Vec3::new(
-        origin.x + (nx - 1) as f64 * GRID_SPACING,
-        origin.y + (ny - 1) as f64 * GRID_SPACING,
-        origin.z + (nz - 1) as f64 * GRID_SPACING,
-    );
-    let cell = VINA_CUTOFF;
-    let hash_min = origin.sub(Vec3::new(cell, cell, cell));
-    let hash_max = grid_upper.add(Vec3::new(cell, cell, cell));
-    let cn = |lo: f64, hi: f64| ((hi - lo) / cell).ceil().max(1.0) as usize + 1;
-    let (cnx, cny, cnz) = (
-        cn(hash_min.x, hash_max.x),
-        cn(hash_min.y, hash_max.y),
-        cn(hash_min.z, hash_max.z),
-    );
-    let cidx = |v: f64, lo: f64, n: usize| -> usize {
-        (((v - lo) / cell).floor() as isize).clamp(0, n as isize - 1) as usize
-    };
-    let mut cells: Vec<Vec<(Vec3, usize)>> = vec![Vec::new(); cnx * cny * cnz];
-    for &(pos, type_id) in receptor_sites {
-        if pos.x < hash_min.x
-            || pos.x > hash_max.x
-            || pos.y < hash_min.y
-            || pos.y > hash_max.y
-            || pos.z < hash_min.z
-            || pos.z > hash_max.z
-        {
-            continue;
-        }
-        let (cx, cy, cz) = (
-            cidx(pos.x, hash_min.x, cnx),
-            cidx(pos.y, hash_min.y, cny),
-            cidx(pos.z, hash_min.z, cnz),
-        );
-        cells[(cz * cny + cy) * cnx + cx].push((pos, type_id as usize));
-    }
-    let mut values = vec![0.0f64; 19 * node_count];
-    for k in 0..nz {
-        let pz = origin.z + k as f64 * GRID_SPACING;
-        let cz = cidx(pz, hash_min.z, cnz);
-        for j in 0..ny {
-            let py = origin.y + j as f64 * GRID_SPACING;
-            let cy = cidx(py, hash_min.y, cny);
-            for i in 0..nx {
-                let px = origin.x + i as f64 * GRID_SPACING;
-                let cx = cidx(px, hash_min.x, cnx);
-                let point = Vec3::new(px, py, pz);
-                let node = (k * ny + j) * nx + i;
-                for ncz in cz.saturating_sub(1)..=(cz + 1).min(cnz - 1) {
-                    for ncy in cy.saturating_sub(1)..=(cy + 1).min(cny - 1) {
-                        for ncx in cx.saturating_sub(1)..=(cx + 1).min(cnx - 1) {
-                            for &(rpos, rtype) in &cells[(ncz * cny + ncy) * cnx + ncx] {
-                                let r = point.sub(rpos).norm();
-                                if r < VINA_CUTOFF {
-                                    for ptype in 0..19 {
-                                        values[ptype * node_count + node] +=
-                                            pair_energy_f64(profile, &w, &tt, r, ptype, rtype);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let values_f32: Vec<f32> = values.into_iter().map(|v| v as f32).collect();
-    let (ox, oy, oz) = (origin.x as f32, origin.y as f32, origin.z as f32);
-    let sp = GRID_SPACING as f32;
-    let max_corner = center.add(size.scale(0.5));
-    let header = FdGridHeaderF32 {
-        origin_x: ox,
-        origin_y: oy,
-        origin_z: oz,
-        spacing: sp,
-        nx: nx as u32,
-        ny: ny as u32,
-        nz: nz as u32,
-        num_types: 19,
-        box_min_x: ox,
-        box_min_y: oy,
-        box_min_z: oz,
-        box_max_x: (max_corner.x as f32).min(sp.mul_add((nx - 1) as f32, ox)),
-        box_max_y: (max_corner.y as f32).min(sp.mul_add((ny - 1) as f32, oy)),
-        box_max_z: (max_corner.z as f32).min(sp.mul_add((nz - 1) as f32, oz)),
-        penalty_stiffness: BOX_PENALTY_STIFFNESS as f32,
-    };
-    (header, values_f32)
-}
-
-// ---------------------------------------------------------------------------
-// Fixture, ligand descriptor and seeded poses.
-// ---------------------------------------------------------------------------
-
-struct Fixture {
-    id: &'static str,
-    dir: PathBuf,
-    receptor_pdbqt_atoms: usize,
-    receptor_sites: Vec<(Vec3, u32)>,
-    ligand: ParsedLigand,
-    ref_coords: Vec<Vec3>,
-    pivot_ref: Vec3,
-    box_center: Vec3,
-    box_size: Vec3,
-}
-
-fn load_fixture(root: &Path, id: &'static str) -> Fixture {
-    let dir = root.join(id);
-    let (box_center, box_size) = parse_box_json(&dir.join("box.json"));
-    let (receptor_pdbqt_atoms, receptor_sites) = parse_receptor(&dir);
-    let ligand = parse_ligand(&dir);
-    let ref_coords: Vec<Vec3> = ligand.atoms.iter().map(|a| a.pos).collect();
-    let pivot_ref = ligand
-        .root_indices
-        .iter()
-        .fold(Vec3::ZERO, |acc, &i| acc.add(ref_coords[i]))
-        .scale(1.0 / ligand.root_indices.len() as f64);
-    Fixture {
-        id,
-        dir,
-        receptor_pdbqt_atoms,
-        receptor_sites,
-        ligand,
-        ref_coords,
-        pivot_ref,
-        box_center,
-        box_size,
-    }
-}
-
-fn build_ligand_desc(fx: &Fixture, profile: CudaScoringProfile) -> LocalOptLigandDesc {
-    let mut atoms = Vec::new();
-    for (idx, xs) in fx.ligand.xs_types.iter().enumerate() {
-        let p = fx.ref_coords[idx];
-        let (radius, type_id, flags) = match xs {
-            Some(t) => (
-                profile.xs_radius(*t).expect("radius"),
-                *t,
-                CudaScoringProfile::xs_flags(*t).expect("flags"),
-            ),
-            None => (0.0, FD_NO_XS_TYPE, 0),
-        };
-        atoms.push(FdLocalOptAtomF32 {
-            ref_x: p.x as f32,
-            ref_y: p.y as f32,
-            ref_z: p.z as f32,
-            radius,
-            type_id,
-            flags,
-            _pad0: 0,
-            _pad1: 0,
-        });
-    }
-    let heavy = &fx.ligand.heavy_atom_indices;
-    let desc = LocalOptLigandDesc {
-        atoms,
-        pivot_ref: [
-            fx.pivot_ref.x as f32,
-            fx.pivot_ref.y as f32,
-            fx.pivot_ref.z as f32,
-        ],
-        joints: fx
-            .ligand
-            .branches
-            .iter()
-            .map(|b| TorsionJointDesc {
-                parent_atom: b.parent_atom as u32,
-                child_atom: b.child_atom as u32,
-                moving_atoms: b.subtree_atoms.iter().map(|&a| a as u32).collect(),
-            })
-            .collect(),
-        intra_pairs: fx
-            .ligand
-            .intra_pairs
-            .iter()
-            .map(|p| FdIntraPairU32 {
-                atom_a: heavy[p.atom_a as usize] as u32,
-                atom_b: heavy[p.atom_b as usize] as u32,
-            })
-            .collect(),
-    };
-    desc.validate().expect("ligand descriptor");
-    desc
-}
-
-/// Deterministic starts: pivot uniformly inside the box shrunk by 4 A, Haar
-/// (Shoemake) orientation, torsions uniform in `[-pi, pi)`.
-fn generate_start_poses(fx: &Fixture, n: usize, seed: u64) -> Vec<LocalOptPoseF32> {
-    let mut rng = SplitMix64::new(seed);
-    let margin = 4.0;
-    let mut poses = Vec::with_capacity(n);
-    for _ in 0..n {
-        let torsions = (0..fx.ligand.branches.len())
-            .map(|_| rng.uniform(-PI, PI) as f32)
-            .collect();
-        let u1 = rng.next_f64();
-        let u2 = rng.uniform(0.0, TAU);
-        let u3 = rng.uniform(0.0, TAU);
-        let (s1, s2) = ((1.0 - u1).sqrt(), u1.sqrt());
-        let q = [s2 * u3.cos(), s1 * u2.sin(), s1 * u2.cos(), s2 * u3.sin()];
-        let mut pick = |c: f64, s: f64| rng.uniform(c - s * 0.5 + margin, c + s * 0.5 - margin);
-        let pivot = Vec3::new(
-            pick(fx.box_center.x, fx.box_size.x),
-            pick(fx.box_center.y, fx.box_size.y),
-            pick(fx.box_center.z, fx.box_size.z),
-        );
-        let t = pivot.sub(fx.pivot_ref);
-        poses.push(LocalOptPoseF32 {
-            translation: [t.x as f32, t.y as f32, t.z as f32],
-            orientation: [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32],
-            torsions,
-        });
-    }
-    poses
+    AutomorphismGroup::compute(&heavy_labels, &heavy_bonds, 1024)
 }
 
 fn load_crystal_heavy(dir: &Path) -> Vec<[f64; 3]> {
@@ -1191,7 +320,7 @@ fn u(x: u64) -> J {
 }
 fn stats_json(d: &DistStats) -> J {
     obj(vec![
-        ("mean", n(d.mean)),
+        ("mean", n(d.mean())),
         ("median", n(d.median)),
         ("min", n(d.min)),
         ("max", n(d.max)),
@@ -1271,32 +400,28 @@ fn run_grid_part(
     fx: &Fixture,
     profile: CudaScoringProfile,
     repeats: usize,
+    box_clamped: bool,
 ) -> (J, fd_cuda::GpuReceptorGrid, fd_cuda::PairBatchTiming) {
     let t0 = Instant::now();
     let (header, cpu_values) =
         build_cpu_grid(&fx.receptor_sites, fx.box_center, fx.box_size, profile);
     let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let sites: Vec<FdAtomSiteF32> = fx
-        .receptor_sites
-        .iter()
-        .map(|(p, t)| {
-            profile
-                .xs_site(*t, [p.x as f32, p.y as f32, p.z as f32])
-                .expect("xs site")
-        })
-        .collect();
+    let sites = sites_of(fx, profile);
     let weights = profile.default_weights();
+    let build = || {
+        if box_clamped {
+            session.build_box_clamped_grid(header, &sites, profile)
+        } else {
+            session.build_grid_on_device_rust(header, &sites, weights, profile)
+        }
+    };
     // One untimed warm-up build (module JIT, allocator, clocks).
-    let _ = session
-        .build_grid_on_device_rust(header, &sites, weights, profile)
-        .expect("warm-up grid build");
+    let _ = build().expect("warm-up grid build");
     let (mut kernel, mut wall, mut htod, mut dtoh) = (vec![], vec![], vec![], vec![]);
     let mut last = None;
     for _ in 0..repeats {
         let t = Instant::now();
-        let (grid, timing) = session
-            .build_grid_on_device_rust(header, &sites, weights, profile)
-            .expect("grid build");
+        let (grid, timing) = build().expect("grid build");
         wall.push(t.elapsed().as_secs_f64() * 1000.0);
         assert_eq!(timing.ptx_source, RUST_PTX_SOURCE);
         kernel.push(timing.kernel_ms);
@@ -1383,6 +508,7 @@ fn run_opt_part(
     profile: CudaScoringProfile,
     grid: &fd_cuda::GpuReceptorGrid,
     poses: &[LocalOptPoseF32],
+    first_order: bool,
 ) -> J {
     let desc = build_ligand_desc(fx, profile);
     let mut ws =
@@ -1414,19 +540,63 @@ fn run_opt_part(
         .collect();
     let mut variants = Vec::new();
     let mut device = None;
+    use fd_cuda::FirstOrder::{BarzilaiBorwein, Fire};
+    enum Arm {
+        Standard(CudaLocalOptimizerVariant),
+        Experimental(fd_cuda::FirstOrder, bool),
+    }
+    let mut arms = Vec::new();
     for variant in CudaLocalOptimizerVariant::ALL {
-        let warm = ws
-            .minimize_batch_with_variant(grid, variant, poses, base, params)
-            .expect("warm-up batch");
+        let kernel = if first_order {
+            match variant {
+                CudaLocalOptimizerVariant::Opt00Bfgs => "fd_vina_local_opt_bfgs_warp_f32",
+                CudaLocalOptimizerVariant::Opt01Lbfgs => "fd_vina_local_opt_lbfgs_warp_f32",
+                _ => continue,
+            }
+        } else {
+            variant.kernel_name()
+        };
+        arms.push((variant_label(variant), kernel, Arm::Standard(variant)));
+    }
+    if first_order {
+        for (label, method, scaled) in [
+            ("fire", Fire, false),
+            ("fire-rms", Fire, true),
+            ("bb1", BarzilaiBorwein, false),
+            ("bb1-rms", BarzilaiBorwein, true),
+        ] {
+            arms.push((
+                label,
+                "fd_vina_first_order_warp_f32",
+                Arm::Experimental(method, scaled),
+            ));
+        }
+    }
+    for (label, kernel_name, arm) in arms {
+        let mut solve = || match arm {
+            Arm::Standard(variant) if first_order => ws.minimize_batch_with_variant_and_mapping(
+                grid,
+                variant,
+                fd_cuda::GridKernelMapping::WarpPerPose,
+                poses,
+                base,
+                params,
+            ),
+            Arm::Standard(variant) => {
+                ws.minimize_batch_with_variant(grid, variant, poses, base, params)
+            }
+            Arm::Experimental(method, scaled) => {
+                ws.minimize_first_order(grid, poses, base, method, scaled)
+            }
+        };
+        let warm = solve().expect("warm-up batch");
         drop(warm);
         let (mut kernel, mut wall) = (vec![], vec![]);
         let mut first = None;
         let mut deterministic = true;
         for rep in 0..OPT_REPEATS {
             let t = Instant::now();
-            let res = ws
-                .minimize_batch_with_variant(grid, variant, poses, base, params)
-                .expect("timed batch");
+            let res = solve().expect("timed batch");
             wall.push(t.elapsed().as_secs_f64() * 1000.0);
             kernel.push(res.timing.kernel_ms);
             if rep == 0 {
@@ -1487,8 +657,17 @@ fn run_opt_part(
             .filter(|(r, e)| f64::from(r.total_energy) <= **e)
             .count();
         variants.push(obj(vec![
-            ("optimizer", s(variant_label(variant))),
-            ("kernel", s(variant.kernel_name())),
+            ("optimizer", s(label)),
+            ("kernel", s(kernel_name)),
+            (
+                "gradient_norm",
+                stats_json(&summarize(
+                    &res.results
+                        .iter()
+                        .map(|r| f64::from(r.gradient_norm))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
             ("final_energy", stats_json(&summarize(&energies))),
             ("mean_evaluations", n(mean(&evals))),
             ("mean_iterations", n(mean(&iters))),
@@ -1518,9 +697,9 @@ fn run_opt_part(
         ("profile", s(profile_name(profile))),
         ("poses", i(poses.len())),
         ("max_evaluations", i(LOCAL_EVALS as usize)),
-        ("ligand_atoms", i(fx.ligand.atoms.len())),
+        ("ligand_atoms", i(fx.ligand.mol.atoms.len())),
         ("ligand_xs_atoms", i(fx.ligand.heavy_atom_indices.len())),
-        ("torsions", i(fx.ligand.branches.len())),
+        ("torsions", i(fx.ligand.mol.branches.len())),
         ("intra_pairs", i(fx.ligand.intra_pairs.len())),
         ("device_name", s(&d.device_name)),
         ("driver_version", i(d.driver_version as usize)),
@@ -1538,12 +717,187 @@ fn run_opt_part(
     ])
 }
 
+// One evaluation initializes the pose. A chart-invalid or unchanged trial
+// consumes a line search step but does not enter the objective. Each accepted
+// update accounts for exactly one of the evaluated trials.
+fn trial_counts(evals: u32, iterations: u32, steps: u32) -> (u32, u32) {
+    let evaluated = evals.checked_sub(1).expect("missing initialization");
+    (
+        evaluated.checked_sub(iterations).expect("unpaid iteration"),
+        steps.checked_sub(evaluated).expect("untracked trial"),
+    )
+}
+
+fn opt01_checkpoint(
+    cap: u32,
+    starts: &[LocalOptPoseF32],
+    results: &[fd_cuda::LocalOptPoseResult],
+) -> J {
+    let unit = |q: [f32; 4]| {
+        let [w, x, y, z] = q.map(f64::from);
+        fd_core::UnitQuaternion::new_normalized(w, x, y, z).expect("finite orientation")
+    };
+    assert_eq!(starts.len(), results.len());
+    let rows = results
+        .iter()
+        .zip(starts)
+        .map(|(r, start)| {
+            let angle = unit(r.pose.orientation)
+                .mul(unit(start.orientation).conjugate())
+                .canonicalize()
+                .to_rotation_vector()
+                .norm();
+            assert!(r.evaluations <= cap);
+            let (rejected, skipped) =
+                trial_counts(r.evaluations, r.iterations, r.line_search_steps);
+            obj(vec![
+                ("gradient_norm", n(f64::from(r.gradient_norm))),
+                ("rotation_from_start_rad", n(angle)),
+                ("objective", n(f64::from(r.total_energy))),
+                ("box_penalty", n(f64::from(r.box_penalty))),
+                ("evaluations", u(r.evaluations.into())),
+                ("accepted_updates", u(r.iterations.into())),
+                ("evaluated_not_accepted", u(rejected.into())),
+                ("unevaluated_trials", u(skipped.into())),
+                ("termination", s(&format!("{:?}", r.termination))),
+            ])
+        })
+        .collect();
+    obj(vec![
+        ("evaluation_cap", u(cap.into())),
+        ("starts", J::Arr(rows)),
+    ])
+}
+
+#[test]
+fn trial_counts_distinguish_rejections_from_unchanged_trials() {
+    assert_eq!(trial_counts(1, 0, 0), (0, 0));
+    assert_eq!(trial_counts(6, 2, 8), (3, 3));
+    assert_eq!(trial_counts(128, 127, 127), (0, 0));
+}
+
+// Probe only: repeated initial evaluations are physical work, not free.
+// Separate ragged configurations share a grid but not optimizer state. No
+// L-BFGS history or MC state is advanced by this one-step comparison.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn parallel_armijo_probe(
+    session: &CudaSession,
+    fx: &Fixture,
+    profile: CudaScoringProfile,
+    grid: &fd_cuda::GpuReceptorGrid,
+    poses: &[LocalOptPoseF32],
+) -> J {
+    use fd_cuda::cross_ligand::{solve_ragged_on_device, BucketSpec, LigandRequest};
+    const WIDTH: usize = 8;
+    let ligand = build_ligand_desc(fx, profile);
+    let spec = BucketSpec {
+        max_atoms: ligand.atoms.len(),
+        max_torsions: ligand.joints.len().max(1),
+        max_intra_pairs: ligand.intra_pairs.len().max(1),
+        max_total_poses: poses.len() * WIDTH,
+        max_workspace_bytes: 512 << 20,
+    };
+    let mut req = LigandRequest {
+        task_id: 0,
+        profile,
+        ligand,
+        poses: poses.to_vec(),
+        variant: CudaLocalOptimizerVariant::Opt00Bfgs,
+        params: Default::default(),
+        options: LocalOptOptions {
+            max_iterations: 1,
+            max_evaluations: 1 + WIDTH as u32,
+            max_line_search_steps: WIDTH as u32,
+            ..Default::default()
+        },
+    };
+    let solve = |requests: &[LigandRequest]| {
+        let report =
+            solve_ragged_on_device(session, grid, profile.default_weights(), requests, &spec)
+                .expect("Armijo batch");
+        assert_eq!(report.timing.launches, 1);
+        assert_eq!(report.outcomes.len(), requests.len());
+        for (o, q) in report.outcomes.iter().zip(requests) {
+            assert_eq!(o.task_id, q.task_id);
+            assert!(o.evaluations_complete);
+            let r = o.result.as_ref().expect("Armijo result");
+            assert_eq!(r.poses.len(), poses.len());
+            assert_eq!(r.total_evaluations, o.observed_evaluations);
+        }
+        report
+    };
+    let serial = solve(std::slice::from_ref(&req));
+    req.options.max_evaluations = 2;
+    req.options.max_line_search_steps = 1;
+    let mut ladder = Vec::new();
+    for j in 0..WIDTH {
+        assert!(req.options.initial_step >= req.options.min_step);
+        req.task_id = j as u64;
+        ladder.push(req.clone());
+        req.options.initial_step *= req.options.backtrack_factor;
+    }
+    let packed = solve(&ladder);
+    let mut winners = [0usize; WIDTH + 1];
+    let mut consumed = 0u64;
+    for (i, reference) in serial.outcomes[0]
+        .result
+        .as_ref()
+        .unwrap()
+        .poses
+        .iter()
+        .enumerate()
+    {
+        let mut selected = None;
+        let mut used = 1;
+        for (j, out) in packed.outcomes.iter().enumerate() {
+            let r = &out.result.as_ref().unwrap().poses[i];
+            assert!((1..=2).contains(&r.evaluations));
+            used += r.evaluations - 1;
+            if r.iterations == 1 {
+                selected = Some((j, r));
+                break;
+            }
+        }
+        let (j, r) =
+            selected.unwrap_or((WIDTH, &packed.outcomes[0].result.as_ref().unwrap().poses[i]));
+        winners[j] += 1;
+        assert_eq!(used, reference.evaluations);
+        consumed += u64::from(used);
+        assert_eq!(r.iterations, reference.iterations);
+        assert_eq!(r.pose, reference.pose);
+        assert_eq!(r.total_energy, reference.total_energy);
+        assert_eq!(r.gradient_norm, reference.gradient_norm);
+    }
+    assert_eq!(serial.outcomes[0].observed_evaluations, consumed);
+    let physical: u64 = packed.outcomes.iter().map(|o| o.observed_evaluations).sum();
+    let duplicate_init = ((WIDTH - 1) * poses.len()) as u64;
+    obj(vec![
+        ("complex", s(fx.id)),
+        ("profile", s(profile_name(profile))),
+        ("width", i(WIDTH)),
+        (
+            "first_accepted_or_none",
+            J::Arr(winners.into_iter().map(i).collect()),
+        ),
+        ("physical", u(physical)),
+        ("consumed", u(consumed)),
+        ("duplicate_initializations", u(duplicate_init)),
+        ("unused_trials", u(physical - consumed - duplicate_init)),
+        ("serial_kernel_ms", n(serial.timing.kernel_ms)),
+        ("packed_kernel_ms", n(packed.timing.kernel_ms)),
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_opt01_history_ablation(
     fx: &Fixture,
     profile: CudaScoringProfile,
     grid: &fd_cuda::GpuReceptorGrid,
     poses: &[LocalOptPoseF32],
     histories: &[u32],
+    cpu: &Result<CpuLbfgsReference, String>,
+    trial: &str,
+    diagnostics: bool,
 ) -> J {
     let desc = build_ligand_desc(fx, profile);
     let mut ws =
@@ -1577,13 +931,26 @@ fn run_opt01_history_ablation(
             lbfgs_history: history,
             ..LocalOptVariantParams::default()
         };
-        let warm = ws.minimize_batch_with_variant(
-            grid,
-            CudaLocalOptimizerVariant::Opt01Lbfgs,
-            poses,
-            base,
-            params,
-        );
+        let mut solve = |poses: &[LocalOptPoseF32], options| {
+            if trial == "warp-normalized" {
+                ws.minimize_opt01_normalized_first_trial(grid, poses, options, params)
+            } else {
+                let mapping = if trial == "warp" {
+                    fd_cuda::GridKernelMapping::WarpPerPose
+                } else {
+                    fd_cuda::GridKernelMapping::ThreadPerPose
+                };
+                ws.minimize_batch_with_variant_and_mapping(
+                    grid,
+                    CudaLocalOptimizerVariant::Opt01Lbfgs,
+                    mapping,
+                    poses,
+                    options,
+                    params,
+                )
+            }
+        };
+        let warm = solve(poses, base);
         match warm {
             Err(err) => {
                 rows.push(obj(vec![
@@ -1603,6 +970,7 @@ fn run_opt01_history_ablation(
                     ("wall_ms_mean", J::Null),
                     ("timed_repeats", i(0)),
                     ("bitwise_repeatable_across_repeats", J::Null),
+                    ("cpu_fp64_reference", J::Null),
                 ]));
             }
             Ok(warm_res) => {
@@ -1613,15 +981,7 @@ fn run_opt01_history_ablation(
                 let mut deterministic = true;
                 for rep in 0..OPT_REPEATS {
                     let t = Instant::now();
-                    let res = ws
-                        .minimize_batch_with_variant(
-                            grid,
-                            CudaLocalOptimizerVariant::Opt01Lbfgs,
-                            poses,
-                            base,
-                            params,
-                        )
-                        .expect("timed opt01 history batch");
+                    let res = solve(poses, base).expect("timed opt01 history batch");
                     wall.push(t.elapsed().as_secs_f64() * 1000.0);
                     kernel.push(res.timing.kernel_ms);
                     if rep == 0 {
@@ -1635,6 +995,39 @@ fn run_opt01_history_ablation(
                     }
                 }
                 let res = first.expect("one repeat");
+                // Separate same-start reruns, never charged to the timed solve.
+                // Keep the iteration cap fixed; change only evaluation budget.
+                let mut restart = J::Null;
+                let checkpoints = if !diagnostics {
+                    J::Null
+                } else {
+                    J::Arr(
+                        [1, 32, 64, LOCAL_EVALS, 256, 512]
+                            .into_iter()
+                            .map(|cap| {
+                                if cap == LOCAL_EVALS {
+                                    return opt01_checkpoint(cap, poses, &res.results);
+                                }
+                                let options = LocalOptOptions {
+                                    max_evaluations: cap,
+                                    ..base
+                                };
+                                let prefix =
+                                    solve(poses, options).expect("OPT-01 budget diagnostic");
+                                if cap == LOCAL_EVALS / 2 {
+                                    // Fresh chart, no transported quasi-Newton history. Keep
+                                    // the second initialization inside the second half cap.
+                                    let origins: Vec<_> =
+                                        prefix.results.iter().map(|r| r.pose.clone()).collect();
+                                    let second = solve(&origins, options)
+                                        .expect("OPT-01 half-budget restart");
+                                    restart = opt01_checkpoint(cap, &origins, &second.results);
+                                }
+                                opt01_checkpoint(cap, poses, &prefix.results)
+                            })
+                            .collect(),
+                    )
+                };
                 let energies: Vec<f64> = res
                     .results
                     .iter()
@@ -1679,6 +1072,64 @@ fn run_opt01_history_ablation(
                     .zip(&init)
                     .filter(|(r, e)| f64::from(r.total_energy) <= **e)
                     .count();
+                let cpu_row = match cpu {
+                    _ if trial == "warp-normalized" => obj(vec![
+                        ("status", s("unavailable")),
+                        ("error", s("no matched normalized Armijo CPU oracle")),
+                    ]),
+                    Err(err) => obj(vec![("status", s("unavailable")), ("error", s(err))]),
+                    Ok(reference) => {
+                        let short = LocalOptOptions {
+                            max_iterations: CPU_REF_SHORT_ITERATIONS.min(base.max_iterations),
+                            ..base
+                        };
+                        let gpu_short = solve(poses, short)
+                            .map(|r| {
+                                r.results
+                                    .iter()
+                                    .map(|p| f64::from(p.total_energy))
+                                    .collect::<Vec<_>>()
+                            })
+                            .map_err(|e| e.to_string());
+                        cpu_history_reference(
+                            reference, poses, history, base, short, &init, &gpu_short, &energies,
+                        )
+                    }
+                };
+                let boundary = if diagnostics {
+                    let policy = fd_cuda::Opt01Trial {
+                        normalize_first: trial == "warp-normalized",
+                        rechart: true,
+                    };
+                    let probe = ws
+                        .minimize_opt01_trial(grid, poses, base, params, policy)
+                        .expect("boundary-only OPT-01");
+                    assert_eq!(probe.results.len(), poses.len());
+                    // Unlike serial checkpoints, one evaluation may be a chart
+                    // refresh. Do not count it as a rejected Armijo trial.
+                    J::Arr(
+                        probe
+                            .results
+                            .iter()
+                            .map(|r| {
+                                assert!(
+                                    r.evaluations <= base.max_evaluations
+                                        && r.iterations <= base.max_iterations
+                                );
+                                obj(vec![
+                                    ("objective", n(r.total_energy.into())),
+                                    ("gradient_norm", n(r.gradient_norm.into())),
+                                    ("evaluations", u(r.evaluations.into())),
+                                    ("iterations", u(r.iterations.into())),
+                                    ("termination", s(&format!("{:?}", r.termination))),
+                                    ("feasible", J::Bool(r.is_feasible(1e-3))),
+                                ])
+                            })
+                            .collect(),
+                    )
+                } else {
+                    J::Null
+                };
                 rows.push(obj(vec![
                     ("lbfgs_history", i(history as usize)),
                     ("status", s("completed")),
@@ -1706,6 +1157,12 @@ fn run_opt01_history_ablation(
                     ("wall_ms_mean", n(mean(&wall))),
                     ("timed_repeats", i(OPT_REPEATS)),
                     ("bitwise_repeatable_across_repeats", J::Bool(deterministic)),
+                    ("cpu_fp64_reference", cpu_row),
+                    ("budget_diagnostics", checkpoints),
+                    ("restart_second_half", restart),
+                    ("boundary_only", boundary),
+                    ("gradient_tolerance", n(f64::from(base.gradient_tolerance))),
+                    ("iteration_cap", u(base.max_iterations.into())),
                 ]));
             }
         }
@@ -1715,9 +1172,187 @@ fn run_opt01_history_ablation(
         ("complex", s(fx.id)),
         ("profile", s(profile_name(profile))),
         ("optimizer", s("opt01")),
+        ("gpu_trial", s(trial)),
         ("poses", i(poses.len())),
         ("max_evaluations", i(LOCAL_EVALS as usize)),
         ("histories", J::Arr(rows)),
+        (
+            "rilc_inspired_cpu_comparator",
+            rilc_inspired_comparator(cpu, poses, base),
+        ),
+    ])
+}
+
+/// CPU FP64 comparison at matched starts and the same evaluation cap. The
+/// normalized-first-step arm is RILC-inspired only, not the published RILC.
+fn rilc_inspired_comparator(
+    cpu: &Result<CpuLbfgsReference, String>,
+    poses: &[LocalOptPoseF32],
+    options: LocalOptOptions,
+) -> J {
+    let reference = match cpu {
+        Ok(r) => r,
+        Err(e) => return obj(vec![("status", s("unavailable")), ("error", s(e))]),
+    };
+    let arms = [
+        ("armijo_lbfgs_m1", None),
+        ("cautious_lbfgs_m1", Some(false)),
+        (
+            "rilc_inspired_cautious_lbfgs_m1_normalized_first_step",
+            Some(true),
+        ),
+    ];
+    let mut rows = Vec::new();
+    for (label, cautious) in arms {
+        let outcomes: Result<Vec<_>, String> = poses
+            .iter()
+            .map(|p| match cautious {
+                None => reference.minimize(p, 1, &options),
+                Some(norm) => reference.minimize_cautious(p, &options, norm),
+            })
+            .collect();
+        match outcomes {
+            Err(e) => {
+                return obj(vec![
+                    ("status", s("error")),
+                    ("arm", s(label)),
+                    ("error", s(&e)),
+                ])
+            }
+            Ok(o) => {
+                let energy: Vec<f64> = o.iter().map(|r| r.energy).collect();
+                let evals: Vec<f64> = o.iter().map(|r| r.evaluations as f64).collect();
+                rows.push(obj(vec![
+                    ("arm", s(label)),
+                    ("mean_evaluations", n(mean(&evals))),
+                    ("mean_final_energy", n(mean(&energy))),
+                    ("final_energy", stats_json(&summarize(&energy))),
+                    ("converged", i(o.iter().filter(|r| r.converged).count())),
+                ]));
+            }
+        }
+    }
+    obj(vec![
+        ("status", s("completed")),
+        ("label", s("RILC-inspired, not exact RILC")),
+        ("poses", i(poses.len())),
+        ("max_evaluations", i(options.max_evaluations as usize)),
+        ("arms", J::Arr(rows)),
+    ])
+}
+
+/// One-line console view of a history row's `cpu_fp64_reference`.
+fn cpu_reference_summary(row: Option<&J>) -> String {
+    fn field<'a>(o: &'a J, k: &str) -> Option<&'a J> {
+        match o {
+            J::Obj(items) => items.iter().find(|(kk, _)| kk == k).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    let Some(row) = row else {
+        return "cpu ref n/a".to_string();
+    };
+    match field(row, "status") {
+        Some(J::Str(st)) if st == "completed" => {}
+        Some(J::Str(st)) => return format!("cpu ref {st}"),
+        _ => return "cpu ref n/a".to_string(),
+    }
+    let within = |k: &str| match field(row, k) {
+        Some(a) => match (field(a, "within_tolerance"), field(a, "pairs")) {
+            (Some(J::Int(w)), Some(J::Int(p))) => format!("{w}/{p}"),
+            _ => "n/a".to_string(),
+        },
+        None => "n/a".to_string(),
+    };
+    format!(
+        "cpu ref within tol: init {} short {} full {}",
+        within("initial_energy_agreement"),
+        within("short_run_final_energy_agreement"),
+        within("full_run_final_energy_agreement")
+    )
+}
+
+fn agreement_json(a: &EnergyAgreement, tolerance: f64) -> J {
+    let finite = |x: f64| if x.is_finite() { n(x) } else { J::Null };
+    obj(vec![
+        ("tolerance_kcal_mol", n(tolerance)),
+        ("pairs", i(a.pairs)),
+        ("within_tolerance", i(a.within_tolerance)),
+        ("non_finite", i(a.non_finite)),
+        ("mean_gpu_minus_cpu", finite(a.mean_delta)),
+        ("max_abs_gpu_minus_cpu", finite(a.max_abs_delta)),
+    ])
+}
+
+/// CPU FP64 `fd-optim` OPT-01 at the same history from the same starts.
+/// Diagnostic only: FP32/FP64 line searches can settle on different sides of
+/// a grid-cell kink, so agreement counts are reported, never asserted.
+#[allow(clippy::too_many_arguments)]
+fn cpu_history_reference(
+    reference: &CpuLbfgsReference,
+    poses: &[LocalOptPoseF32],
+    history: u32,
+    full: LocalOptOptions,
+    short: LocalOptOptions,
+    gpu_initial: &[f64],
+    gpu_short: &Result<Vec<f64>, String>,
+    gpu_final: &[f64],
+) -> J {
+    let run = |options: &LocalOptOptions| -> Result<Vec<_>, String> {
+        poses
+            .iter()
+            .map(|p| reference.minimize(p, history, options))
+            .collect()
+    };
+    let (cpu_full, cpu_short) = match (run(&full), run(&short)) {
+        (Ok(f), Ok(s)) => (f, s),
+        (Err(e), _) | (_, Err(e)) => {
+            return obj(vec![("status", s("error")), ("error", s(&e))]);
+        }
+    };
+    let cpu_initial: Vec<f64> = cpu_full.iter().map(|o| o.initial_energy).collect();
+    let cpu_final: Vec<f64> = cpu_full.iter().map(|o| o.energy).collect();
+    let cpu_short_final: Vec<f64> = cpu_short.iter().map(|o| o.energy).collect();
+    let evals: Vec<f64> = cpu_full.iter().map(|o| o.evaluations as f64).collect();
+    let iters: Vec<f64> = cpu_full.iter().map(|o| o.iterations as f64).collect();
+    let mut term: BTreeMap<String, usize> = BTreeMap::new();
+    for o in &cpu_full {
+        *term.entry(o.termination.clone()).or_default() += 1;
+    }
+    let short_json = match gpu_short {
+        Ok(gpu) => agreement_json(
+            &energy_agreement(gpu, &cpu_short_final, CPU_REF_SHORT_TOL),
+            CPU_REF_SHORT_TOL,
+        ),
+        Err(e) => obj(vec![("status", s("gpu-error")), ("error", s(e))]),
+    };
+    obj(vec![
+        ("status", s("completed")),
+        ("optimizer", s("fd_optim::minimize_lbfgs (FP64)")),
+        ("lbfgs_history", i(history as usize)),
+        ("final_energy", stats_json(&summarize(&cpu_final))),
+        ("mean_evaluations", n(mean(&evals))),
+        ("mean_iterations", n(mean(&iters))),
+        (
+            "termination",
+            J::Obj(term.into_iter().map(|(k, v)| (k, i(v))).collect()),
+        ),
+        (
+            "initial_energy_agreement",
+            agreement_json(
+                &energy_agreement(gpu_initial, &cpu_initial, CPU_REF_INITIAL_TOL),
+                CPU_REF_INITIAL_TOL,
+            ),
+        ),
+        ("short_run_max_iterations", i(short.max_iterations as usize)),
+        ("short_run_final_energy_agreement", short_json),
+        (
+            "full_run_final_energy_agreement",
+            agreement_json(
+                &energy_agreement(gpu_final, &cpu_final, CPU_REF_FULL_TOL),
+                CPU_REF_FULL_TOL,
+            ),
+        ),
     ])
 }
 
@@ -1930,6 +1565,7 @@ fn run_dock(
     fx: &Fixture,
     spec: &DockSpec,
     crystal: &[[f64; 3]],
+    group: &AutomorphismGroup,
     seq: usize,
 ) -> DockOut {
     let out_dir = env::temp_dir().join(format!("fd009-bench-{}-{seq}", std::process::id()));
@@ -2006,7 +1642,6 @@ fn run_dock(
                 && !models.is_empty()
                 && models.iter().all(|m| m.len() == crystal.len())
             {
-                let group = &fx.ligand.automorphisms;
                 out.automorphism_count = group.permutations.len();
                 out.automorphism_exact = group.exact;
                 let r: Vec<f64> = models.iter().map(|m| heavy_rmsd(crystal, m)).collect();
@@ -2113,7 +1748,13 @@ struct DockRunner<'a> {
 }
 
 impl DockRunner<'_> {
-    fn run(&mut self, fx: &Fixture, crystal: &[[f64; 3]], spec: &DockSpec) -> DockOut {
+    fn run(
+        &mut self,
+        fx: &Fixture,
+        crystal: &[[f64; 3]],
+        group: &AutomorphismGroup,
+        spec: &DockSpec,
+    ) -> DockOut {
         if self.start.elapsed().as_secs_f64() > self.max_seconds {
             return DockOut {
                 error: "skipped: --max-seconds exceeded".to_string(),
@@ -2121,7 +1762,7 @@ impl DockRunner<'_> {
             };
         }
         self.seq += 1;
-        let out = run_dock(self.bin, fx, spec, crystal, self.seq);
+        let out = run_dock(self.bin, fx, spec, crystal, group, self.seq);
         println!(
             "  dock {:>4} {:>5} {:>7} s={} ex={} mc={:>3} ev={} -> score {} raw1 {} sym1 {} smin {} gpu {} ms total {} ms{}",
             spec.complex, spec.optimizer, spec.scoring, spec.seed, spec.exhaustiveness, spec.mc_steps,
@@ -2197,7 +1838,7 @@ fn agg_stats_json(vals: &[f64]) -> J {
     }
     let d = summarize(vals);
     obj(vec![
-        ("mean", n(d.mean)),
+        ("mean", n(d.mean())),
         ("min", n(d.min)),
         ("max", n(d.max)),
     ])
@@ -2380,6 +2021,64 @@ fn summarize_dock_group(records: &[DockRunRecord], seeds: &[u64], group_by_scori
     ])
 }
 
+fn warp_bfgs_sweep(root: &Path) {
+    let session = CudaSession::new(0).expect("CUDA device 0");
+    let profile = CudaScoringProfile::Vina;
+    let hash = fd_cuda::grid_ptx_sha256();
+    println!("ptx,fixture,dof,pairs,width,rep,kernel_ms,wall_ms,evaluations,updates,trials,failed,receipt_sha256");
+    for id in COMPLEX_IDS {
+        let fx = load_fixture(root, id);
+        let desc = build_ligand_desc(&fx, profile);
+        let header = grid_layout(fx.box_center, fx.box_size).0;
+        let (grid, _) = session
+            .build_box_clamped_grid(header, &sites_of(&fx, profile), profile)
+            .unwrap();
+        let poses = poses_in_box(&fx, &fx, 16384, POSE_SEED);
+        let mut ws =
+            GpuLocalOptWorkspace::new_rust(&grid, &desc, profile.default_weights(), poses.len())
+                .unwrap();
+        for width in [64, 1024, 4096, 16384] {
+            let mut solve = || {
+                ws.minimize_batch_with_variant_and_mapping(
+                    &grid,
+                    CudaLocalOptimizerVariant::Opt00Bfgs,
+                    fd_cuda::GridKernelMapping::WarpPerPose,
+                    &poses[..width],
+                    LocalOptOptions {
+                        max_evaluations: LOCAL_EVALS,
+                        ..Default::default()
+                    },
+                    LocalOptVariantParams::default(),
+                )
+                .unwrap()
+            };
+            drop(solve());
+            for rep in 0..OPT_REPEATS {
+                let t = Instant::now();
+                let res = solve();
+                let wall = t.elapsed().as_secs_f64() * 1000.;
+                let r = &res.results;
+                assert_eq!(r.len(), width);
+                let evals: u64 = r.iter().map(|v| u64::from(v.evaluations)).sum();
+                let updates: u64 = r.iter().map(|v| u64::from(v.iterations)).sum();
+                let trials: u64 = r.iter().map(|v| u64::from(v.line_search_steps)).sum();
+                let failed = r
+                    .iter()
+                    .filter(|v| {
+                        matches!(
+                            v.termination,
+                            LocalOptTermination::LineSearchFailed
+                                | LocalOptTermination::NumericalFailure
+                        )
+                    })
+                    .count();
+                let digest = fd_core::sha256::sha256_hex(format!("{r:?}").as_bytes());
+                println!("{hash},{id},{},{},{width},{rep},{},{wall},{evals},{updates},{trials},{failed},{digest}",6+desc.joints.len(),fx.ligand.intra_pairs.len(),res.timing.kernel_ms);
+            }
+        }
+    }
+}
+
 fn main() {
     let started = Instant::now();
     let args: Vec<String> = env::args().skip(1).collect();
@@ -2395,6 +2094,10 @@ fn main() {
             "/../../fixtures/pdb_complexes"
         ))
     });
+    if args.iter().any(|a| a == "--warp-bfgs-sweep") {
+        assert_eq!(args.len(), 1, "--warp-bfgs-sweep is standalone");
+        return warp_bfgs_sweep(&fixtures);
+    }
     let max_seconds: f64 =
         opt("--max-seconds").map_or(600.0, |v| v.parse().expect("--max-seconds"));
     let repeats: usize = opt("--grid-repeats").map_or(5, |v| v.parse().expect("--grid-repeats"));
@@ -2405,11 +2108,43 @@ fn main() {
     } else {
         vec![42, 43, 44]
     };
+    let first_order = args.iter().any(|a| a == "--first-order");
+    let diagnostics = args.iter().any(|a| a == "--budget-diagnostics");
     let lbfgs_histories: Vec<u32> = opt("--lbfgs-history").map_or_else(
-        || vec![3, 5, 7, 11],
+        || DEFAULT_LBFGS_HISTORIES.to_vec(),
         |raw| parse_csv_u32(&raw, "--lbfgs-history"),
     );
     let skip_dock = args.iter().any(|a| a == "--skip-dock");
+    if first_order && !skip_dock {
+        eprintln!("--first-order requires --skip-dock");
+        std::process::exit(2);
+    }
+    let probe = args.iter().any(|a| a == "--parallel-armijo-probe");
+    if probe && (!skip_dock || !cfg!(all(target_os = "linux", target_pointer_width = "64"))) {
+        eprintln!("--parallel-armijo-probe requires --skip-dock on Linux x86_64");
+        std::process::exit(2);
+    }
+    let trial = match (
+        args.iter().any(|a| a == "--opt01-warp"),
+        args.iter().any(|a| a == "--opt01-normalized-first-trial"),
+    ) {
+        (false, false) => "thread",
+        (true, false) if skip_dock => "warp",
+        (false, true) if skip_dock => "warp-normalized",
+        _ => {
+            eprintln!("select one OPT-01 trial with --skip-dock");
+            std::process::exit(2);
+        }
+    };
+    let box_clamped = args.iter().any(|a| a == "--box-clamped");
+    if diagnostics && trial == "thread" {
+        eprintln!("--budget-diagnostics requires an OPT-01 warp trial");
+        std::process::exit(2);
+    }
+    if box_clamped && !skip_dock {
+        eprintln!("--box-clamped is a local optimizer control; requires --skip-dock");
+        std::process::exit(2);
+    }
     let bin = opt("--ferrumdock-bin")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -2429,10 +2164,14 @@ fn main() {
         .iter()
         .map(|id| load_fixture(&fixtures, id))
         .collect();
+    let groups: Vec<_> = fixtures_loaded
+        .iter()
+        .map(|fx| automorphisms(&fx.ligand))
+        .collect();
     let ligand_automorphisms: Vec<J> = fixtures_loaded
         .iter()
-        .map(|fx| {
-            let g = &fx.ligand.automorphisms;
+        .zip(&groups)
+        .map(|(fx, g)| {
             obj(vec![
                 ("complex", s(fx.id)),
                 ("heavy_atom_count", i(g.atom_count)),
@@ -2449,7 +2188,7 @@ fn main() {
     let mut device_timing = None;
     for (fi, fx) in fixtures_loaded.iter().enumerate() {
         for (pi, profile) in PROFILES.iter().enumerate() {
-            let (row, grid, timing) = run_grid_part(&session, fx, *profile, repeats);
+            let (row, grid, timing) = run_grid_part(&session, fx, *profile, repeats, box_clamped);
             if let J::Obj(items) = &row {
                 let get = |k: &str| match items.iter().find(|(kk, _)| kk == k) {
                     Some((_, J::Num(v))) => *v,
@@ -2473,13 +2212,24 @@ fn main() {
     println!("== Part B: matched-start local optimization ({NUM_POSES} poses, max_evaluations={LOCAL_EVALS}) ==");
     let mut opt_rows = Vec::new();
     let mut opt01_history_rows = Vec::new();
-    let opt_cases: [(usize, usize); 6] = [(0, 0), (1, 0), (2, 0), (3, 0), (0, 1), (3, 1)];
+    let mut armijo_rows: Vec<J> = Vec::new();
+    let opt_cases = PART_B_CASES;
     for (fi, pi) in opt_cases {
         let fx = &fixtures_loaded[fi];
         let profile = PROFILES[pi];
         let seed = POSE_SEED ^ (fi as u64).wrapping_mul(0x9e37_79b9);
-        let poses = generate_start_poses(fx, NUM_POSES, seed);
-        let row = run_opt_part(fx, profile, &grids[&(fi, pi)], &poses);
+        let poses = poses_in_box(fx, fx, NUM_POSES, seed);
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if probe {
+            armijo_rows.push(parallel_armijo_probe(
+                &session,
+                fx,
+                profile,
+                &grids[&(fi, pi)],
+                &poses,
+            ));
+        }
+        let row = run_opt_part(fx, profile, &grids[&(fi, pi)], &poses, first_order);
         if let J::Obj(items) = &row {
             if let Some((_, J::Arr(vs))) = items.iter().find(|(k, _)| k == "variants") {
                 for v in vs {
@@ -2511,8 +2261,16 @@ fn main() {
         }
         opt_rows.push(row);
 
-        let h_row =
-            run_opt01_history_ablation(fx, profile, &grids[&(fi, pi)], &poses, &lbfgs_histories);
+        let h_row = run_opt01_history_ablation(
+            fx,
+            profile,
+            &grids[&(fi, pi)],
+            &poses,
+            &lbfgs_histories,
+            &CpuLbfgsReference::build(fx, profile),
+            trial,
+            diagnostics,
+        );
         if let J::Obj(items) = &h_row {
             if let Some((_, J::Arr(hs))) = items.iter().find(|(k, _)| k == "histories") {
                 for h in hs {
@@ -2543,8 +2301,9 @@ fn main() {
                                 _ => f64::NAN,
                             };
                             println!(
-                                "  {:>4} {:>7} opt01 m={:>2}: median final {:>9.3} | mean evals {:>6.1} | kernel {:>7.3} ms",
-                                fx.id, profile_name(profile), m, med, evals, kms
+                                "  {:>4} {:>7} opt01 m={:>2}: median final {:>9.3} | mean evals {:>6.1} | kernel {:>7.3} ms | {}",
+                                fx.id, profile_name(profile), m, med, evals, kms,
+                                cpu_reference_summary(g("cpu_fp64_reference"))
                             );
                         } else {
                             let err = match g("error") {
@@ -2599,7 +2358,7 @@ fn main() {
         let optimizers = ["opt00", "opt01", "opt02", "opt03"];
         for &dock_seed in &dock_seeds {
             println!("--- Part C seed {dock_seed} ---");
-            for fx in &fixtures_loaded {
+            for (fx, group) in fixtures_loaded.iter().zip(&groups) {
                 let crystal = load_crystal_heavy(&fx.dir);
                 let mk = |optimizer: &'static str, scoring: &'static str, mc_steps: u32| DockSpec {
                     complex: fx.id,
@@ -2616,7 +2375,7 @@ fn main() {
                 let mut base: Vec<(DockSpec, DockOut)> = Vec::new();
                 for o in optimizers {
                     let spec = mk(o, "vina", 16);
-                    let out = runner.run(fx, &crystal, &spec);
+                    let out = runner.run(fx, &crystal, group, &spec);
                     equal_eval.push(dock_json(&spec, &out));
                     equal_eval_recs.push(DockRunRecord {
                         spec: spec.clone(),
@@ -2654,7 +2413,7 @@ fn main() {
                     let out = if mc == 16 {
                         out0.clone()
                     } else {
-                        runner.run(fx, &crystal, &spec)
+                        runner.run(fx, &crystal, group, &spec)
                     };
                     let mut row = dock_json(&spec, &out);
                     if let J::Obj(items) = &mut row {
@@ -2675,7 +2434,7 @@ fn main() {
                     out: base[0].1.clone(),
                 });
                 let spec = mk("opt00", "vinardo", 16);
-                let out = runner.run(fx, &crystal, &spec);
+                let out = runner.run(fx, &crystal, group, &spec);
                 scoring_rows.push(dock_json(&spec, &out));
                 scoring_recs.push(DockRunRecord { spec, out });
             }
@@ -2705,7 +2464,7 @@ fn main() {
     let rust_ptx_header = ptx_header(RUST_PTX);
     let total_s = started.elapsed().as_secs_f64();
     let manifest = obj(vec![
-        ("schema", s("fd009-optimizer-bench-v2")),
+        ("schema", s("fd009-optimizer-bench-v3")),
         ("task", s("FD-009")),
         (
             "environment",
@@ -2731,16 +2490,27 @@ fn main() {
             "settings",
             obj(vec![
                 ("grid_spacing_angstrom", n(GRID_SPACING)),
+                ("gpu_grid_projection", s(if box_clamped { "search-box" } else { "lattice" })),
+                ("cpu_reference_projection", s("search-box")),
                 ("grid_repeats", i(repeats)),
                 ("opt_poses_per_complex", i(NUM_POSES)),
                 ("opt_pose_seed_base", s(&format!("{POSE_SEED:#x}"))),
                 ("opt_max_evaluations", i(LOCAL_EVALS as usize)),
                 ("opt_timed_repeats", i(OPT_REPEATS)),
+                ("part_b_sweep",s(if first_order {"experimental-warp-first-order-v1"}else{"thread-standard"})),
                 (
                     "lbfgs_history_sweep",
                     J::Arr(lbfgs_histories.iter().map(|&m| i(m as usize)).collect()),
                 ),
                 ("cuda_max_lbfgs_history", i(FD_LBFGS_MAX_HISTORY as usize)),
+                ("lbfgs_cpu_reference", obj(vec![
+                    ("optimizer", s("fd_optim::minimize_lbfgs FP64 on the same lattice, FP32-rounded inputs, pivot and chart rotation bound")),
+                    ("initial_tolerance_kcal_mol", n(CPU_REF_INITIAL_TOL)),
+                    ("short_run_max_iterations", i(CPU_REF_SHORT_ITERATIONS as usize)),
+                    ("short_run_tolerance_kcal_mol", n(CPU_REF_SHORT_TOL)),
+                    ("full_run_tolerance_kcal_mol", n(CPU_REF_FULL_TOL)),
+                    ("gating", s("diagnostic only; agreement counts are reported, not asserted")),
+                ])),
                 (
                     "dock_seeds",
                     J::Arr(dock_seeds.iter().map(|&seed| u(seed)).collect()),
@@ -2752,7 +2522,7 @@ fn main() {
                     ("opt02", variant_params_json(&dock_effective_params("opt02"))),
                     ("opt03", variant_params_json(&dock_effective_params("opt03"))),
                 ])),
-                ("variant_params_note", s("Part B applies LocalOptVariantParams::default() to every variant, so its opt03 uses adadelta_eps=1e-6 and adadelta_max_step_norm=1.0. Part C runs the ferrumdock dock CLI, which overrides opt03 to adadelta_eps=1e-3 and adadelta_max_step_norm=0.5; opt00-opt02 are identical in both parts. Part B and Part C opt03 results are therefore not the same hyper-parameter set.")),
+                ("variant_params_note", s(if first_order {"Warp opt00/01 use default variant params. FIRE dt=0.02 alpha=0.1; BB1 Armijo. Both cap the scaled step norm at 0.5. RMS arms freeze the initial inverse lever with a 1 Angstrom floor."} else {"Part B applies LocalOptVariantParams::default() to every variant, so its opt03 uses adadelta_eps=1e-6 and adadelta_max_step_norm=1.0. Part C runs the ferrumdock dock CLI, which overrides opt03 to adadelta_eps=1e-3 and adadelta_max_step_norm=0.5; opt00-opt02 are identical in both parts. Part B and Part C opt03 results are therefore not the same hyper-parameter set."})),
                 ("opt_options", s("LocalOptOptions::default() with max_evaluations=128; LocalOptVariantParams::default()")),
                 ("dock", s(&dock_note)),
                 ("rmsd", s("both raw atom-order heavy-atom RMSD and symmetry-corrected (heavy-atom graph automorphism) RMSD in the fixed receptor frame vs crystal_ligand_heavy.json")),
@@ -2763,6 +2533,7 @@ fn main() {
         ("part_a_grid_build", J::Arr(grid_rows)),
         ("part_b_matched_start_local_opt", J::Arr(opt_rows)),
         ("part_b_opt01_history_ablation", J::Arr(opt01_history_rows)),
+        ("parallel_armijo_first_step", J::Arr(armijo_rows)),
         ("part_c_equal_eval_budget", J::Arr(equal_eval)),
         ("part_c_equal_time_calibrated", J::Arr(equal_time)),
         ("part_c_vina_vs_vinardo_opt00", J::Arr(scoring_rows)),
@@ -2832,18 +2603,19 @@ mod ptx_source_tests {
             let fx = load_fixture(&root, id);
             let crystal = load_crystal_heavy(&fx.dir);
             assert_eq!(fx.ligand.heavy_atom_indices.len(), crystal.len());
-            assert!(fx.ligand.automorphisms.exact, "{id}");
-            assert_eq!(fx.ligand.automorphisms.permutations.len(), count, "{id}");
+            let group = automorphisms(&fx.ligand);
+            assert!(group.exact, "{id}");
+            assert_eq!(group.permutations.len(), count, "{id}");
             let r_self = heavy_rmsd(&crystal, &crystal);
-            let s_self = sym_heavy_rmsd(&crystal, &crystal, &fx.ligand.automorphisms);
+            let s_self = sym_heavy_rmsd(&crystal, &crystal, &group);
             assert!(r_self < 1e-12);
             assert!(s_self < 1e-12);
             if count > 1 {
                 // Non-identity automorphism has non-zero direct RMSD but 0 sym RMSD.
-                let perm = &fx.ligand.automorphisms.permutations[1];
+                let perm = &group.permutations[1];
                 let permuted: Vec<[f64; 3]> = perm.iter().map(|&idx| crystal[idx]).collect();
                 let direct = heavy_rmsd(&crystal, &permuted);
-                let sym = sym_heavy_rmsd(&crystal, &permuted, &fx.ligand.automorphisms);
+                let sym = sym_heavy_rmsd(&crystal, &permuted, &group);
                 assert!(direct > 0.5, "{id}: direct={direct}");
                 assert!(sym < 1e-12, "{id}: sym={sym}");
                 assert!(sym <= direct);
@@ -2879,5 +2651,154 @@ mod ptx_source_tests {
             vec![3, 5, 7, 11]
         );
         assert_eq!(parse_csv_u64("42,43, 44", "--dock-seeds"), vec![42, 43, 44]);
+    }
+
+    #[test]
+    fn default_history_sweep_compares_1_3_5_and_records_device_limit() {
+        for m in [1, 3, 5] {
+            assert!(DEFAULT_LBFGS_HISTORIES.contains(&m), "m={m}");
+            assert!((1..=FD_LBFGS_MAX_HISTORY).contains(&m), "m={m}");
+        }
+        // The CUDA/`dock` default stays in the sweep as control; the default
+        // itself is untouched.
+        assert_eq!(
+            LocalOptVariantParams::default().lbfgs_history,
+            FD_LBFGS_MAX_HISTORY
+        );
+        assert!(DEFAULT_LBFGS_HISTORIES.contains(&FD_LBFGS_MAX_HISTORY));
+        assert!(DEFAULT_LBFGS_HISTORIES
+            .iter()
+            .any(|&m| m > FD_LBFGS_MAX_HISTORY));
+        assert!(CPU_REF_SHORT_ITERATIONS > FD_LBFGS_MAX_HISTORY);
+        assert!(CPU_REF_SHORT_ITERATIONS <= LocalOptOptions::default().max_iterations);
+    }
+
+    #[test]
+    fn energy_agreement_counts_pairs_tolerance_and_non_finite() {
+        let a = energy_agreement(&[1.0, 2.5, f64::NAN, -1.0], &[1.0, 2.0, 0.0, -1.2], 0.25);
+        assert_eq!(a.pairs, 4);
+        assert_eq!(a.non_finite, 1);
+        assert_eq!(a.within_tolerance, 2);
+        assert!((a.mean_delta - 0.7 / 3.0).abs() < 1e-12, "{}", a.mean_delta);
+        assert!((a.max_abs_delta - 0.5).abs() < 1e-12);
+        let none = energy_agreement(&[f64::INFINITY], &[0.0], 1.0);
+        assert_eq!((none.within_tolerance, none.non_finite), (0, 1));
+        assert!(none.mean_delta.is_nan() && none.max_abs_delta.is_nan());
+        let J::Obj(items) = agreement_json(&none, 1.0) else {
+            panic!("object");
+        };
+        assert!(items
+            .iter()
+            .any(|(k, v)| k == "max_abs_gpu_minus_cpu" && matches!(v, J::Null)));
+    }
+
+    #[test]
+    fn cpu_lbfgs_reference_histories_1_3_5_on_3ptb() {
+        let root = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/pdb_complexes"
+        ));
+        let fx = load_fixture(&root, "3ptb");
+        let reference =
+            CpuLbfgsReference::build(&fx, CudaScoringProfile::Vina).expect("CPU reference");
+        let poses = poses_in_box(&fx, &fx, 6, POSE_SEED);
+        let full = LocalOptOptions {
+            max_evaluations: LOCAL_EVALS,
+            ..LocalOptOptions::default()
+        };
+        let two = LocalOptOptions {
+            max_iterations: 2,
+            ..full
+        };
+        assert!(reference.minimize(&poses[0], 0, &full).is_err());
+        let mut differs = false;
+        for pose in &poses {
+            let initial = reference
+                .minimize(pose, 1, &two)
+                .expect("start energy")
+                .initial_energy;
+            assert!(initial.is_finite());
+            let mut finals = Vec::new();
+            for m in [1, 3, 5] {
+                let out = reference.minimize(pose, m, &full).expect("CPU L-BFGS");
+                assert_eq!(out.initial_energy.to_bits(), initial.to_bits());
+                assert!(out.energy.is_finite() && out.energy <= initial, "m={m}");
+                assert!(
+                    (1..=LOCAL_EVALS as usize).contains(&out.evaluations),
+                    "m={m}"
+                );
+                assert!(out.iterations <= full.max_iterations as usize, "m={m}");
+                finals.push(out.energy);
+                // With at most one stored pair every history takes the same steps.
+                let short = reference.minimize(pose, m, &two).expect("two iterations");
+                let short_m1 = reference.minimize(pose, 1, &two).expect("two iterations");
+                assert_eq!(short.energy.to_bits(), short_m1.energy.to_bits(), "m={m}");
+                assert_eq!(short.evaluations, short_m1.evaluations, "m={m}");
+            }
+            differs |= finals[0].to_bits() != finals[2].to_bits();
+        }
+        assert!(
+            differs,
+            "history size did not reach the CPU reference optimizer"
+        );
+        let summary = cpu_reference_summary(Some(&obj(vec![("status", s("unavailable"))])));
+        assert_eq!(summary, "cpu ref unavailable");
+    }
+
+    #[test]
+    fn rilc_inspired_comparator_reports_matched_starts_on_3ptb() {
+        let root = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/pdb_complexes"
+        ));
+        let fx = load_fixture(&root, "3ptb");
+        let reference = Ok(CpuLbfgsReference::build(&fx, CudaScoringProfile::Vina).unwrap());
+        let poses = poses_in_box(&fx, &fx, 4, POSE_SEED);
+        let options = LocalOptOptions {
+            max_evaluations: LOCAL_EVALS,
+            ..LocalOptOptions::default()
+        };
+        let J::Obj(top) = rilc_inspired_comparator(&reference, &poses, options) else {
+            panic!("object")
+        };
+        fn get<'a>(o: &'a [(String, J)], k: &str) -> &'a J {
+            &o.iter().find(|(kk, _)| kk == k).unwrap().1
+        }
+        assert!(matches!(get(&top, "status"), J::Str(v) if v == "completed"));
+        assert!(matches!(get(&top, "label"), J::Str(v) if v.contains("not exact RILC")));
+        assert!(matches!(get(&top, "poses"), J::Int(4)));
+        let J::Arr(arms) = get(&top, "arms") else {
+            panic!("arms")
+        };
+        assert_eq!(arms.len(), 3);
+        for arm in arms {
+            let J::Obj(arm) = arm else { panic!("arm") };
+            let J::Num(evals) = get(arm, "mean_evaluations") else {
+                panic!("evals")
+            };
+            assert!((1.0..=LOCAL_EVALS as f64).contains(evals));
+            assert!(matches!(get(arm, "mean_final_energy"), J::Num(e) if e.is_finite()));
+            assert!(matches!(get(arm, "converged"), J::Int(c) if *c <= 4));
+        }
+        assert!(matches!(
+            rilc_inspired_comparator(&Err("x".into()), &poses, options),
+            J::Obj(o) if o.iter().any(|(k, v)| k == "status" && matches!(v, J::Str(s) if s == "unavailable"))
+        ));
+    }
+
+    /// Every Part B case must get a CPU reference whose torsion tree, typed
+    /// sites, intramolecular pairs and lattice match the device descriptor.
+    #[test]
+    fn cpu_lbfgs_reference_builds_for_every_part_b_case() {
+        let root = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/pdb_complexes"
+        ));
+        for (fi, pi) in PART_B_CASES {
+            let fx = load_fixture(&root, COMPLEX_IDS[fi]);
+            if let Err(e) = CpuLbfgsReference::build(&fx, PROFILES[pi]) {
+                panic!("{e}");
+            }
+        }
     }
 }

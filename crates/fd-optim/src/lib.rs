@@ -8,34 +8,33 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adaptive_search;
+pub mod alignment;
 pub mod cache;
-pub mod checkpoint;
-pub mod conformer;
 pub mod csa;
 pub use csa::{
     run_csa_child_trajectory_counted, CsaChildTrajectoryConfig, CsaChildTrajectoryDiagnostics,
     CsaChildTrajectoryMode,
 };
-pub mod decoy_dataset;
 pub mod geom_precond;
+pub mod illumination;
 pub mod lga;
 pub mod mc_search;
+pub mod vina127;
 pub use mc_search::steric_bank::{
     run_steric_bank_factorial, run_steric_cooperative, StericBankCell, StericBankDiagnostics,
     STERIC_COOPERATIVE_V1,
 };
 pub mod rmsd;
-pub mod scheduler;
 pub mod search_strategy;
 pub mod slurm_shard;
 pub mod stratified_init;
-pub mod telemetry;
 
 mod references;
 pub mod streaming;
 pub use references::{
-    minimize_adadelta, minimize_cautious_lbfgs, minimize_lbfgs, AdadeltaOptions,
-    CautiousLbfgsOptions, LbfgsOptions,
+    minimize_adadelta, minimize_cautious_lbfgs, minimize_cautious_lbfgs_normalized_first_step,
+    minimize_lbfgs, AdadeltaOptions, CautiousLbfgsOptions, LbfgsOptions,
 };
 
 use fd_core::{EvalError, Objective};
@@ -389,6 +388,17 @@ fn update_inverse_hessian(matrix: &mut [f64], s: &[f64], y: &[f64], hy: &mut [f6
         reset_identity(matrix, n);
         return;
     }
+    apply_inverse_update(matrix, s, y, hy, n, ys);
+}
+
+fn apply_inverse_update(
+    matrix: &mut [f64],
+    s: &[f64],
+    y: &[f64],
+    hy: &mut [f64],
+    n: usize,
+    ys: f64,
+) {
     matrix_vector(matrix, y, hy, n);
     let yhy = dot(y, hy);
     let coefficient = (1.0 + yhy / ys) / ys;
@@ -818,6 +828,50 @@ mod tests {
             assert_eq!(r.iterations, 1, "{r:?}");
             assert!(r.point[0] < 1000.0);
         }
+    }
+
+    struct RecordedQuadratic(std::cell::RefCell<Vec<f64>>);
+    impl Objective for RecordedQuadratic {
+        fn dimension(&self) -> usize {
+            1
+        }
+        fn evaluate(&self, point: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
+            self.0.borrow_mut().push(point[0]);
+            gradient[0] = 100.0 * point[0];
+            Ok(50.0 * point[0] * point[0])
+        }
+    }
+
+    #[test]
+    fn normalized_first_step_changes_only_the_first_trial() {
+        let run = |normalized: bool, options: &CautiousLbfgsOptions| {
+            let q = RecordedQuadratic(Default::default());
+            let r = if normalized {
+                minimize_cautious_lbfgs_normalized_first_step(&q, &[3.0], options)
+            } else {
+                minimize_cautious_lbfgs(&q, &[3.0], options)
+            }
+            .unwrap();
+            (r, q.0.take())
+        };
+        let options = CautiousLbfgsOptions::default();
+        let (plain, plain_points) = run(false, &options);
+        let (norm, norm_points) = run(true, &options);
+        // ||direction|| = |g| = 300, so the first trial moves by exactly 1.
+        assert!((norm_points[1] - 2.0).abs() < 1e-12, "{norm_points:?}");
+        assert!((plain_points[1] - 3.0).abs() > 1e-3 && plain_points[1] != norm_points[1]);
+        assert_eq!(norm.evaluations, norm_points.len());
+        assert!(norm.converged() && plain.converged());
+        // Bounds apply to the normalized step only.
+        let capped = CautiousLbfgsOptions {
+            initial_step: 1e-4,
+            max_step: 1e-4,
+            ..options
+        };
+        let (_, points) = run(true, &capped);
+        assert!((points[1] - 2.97).abs() < 1e-12, "{points:?}");
+        let (_, plain_capped) = run(false, &capped);
+        assert_eq!(points[1], plain_capped[1]);
     }
 
     struct SingularTrial;

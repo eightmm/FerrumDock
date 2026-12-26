@@ -89,9 +89,10 @@ const CRATES: [&str; 6] = [
 ];
 
 /// Inputs outside the six crates that the host binary embeds, in digest order.
-const EXTERNAL_INPUTS: [&str; 3] = [
+const EXTERNAL_INPUTS: [&str; 4] = [
     "device/fd-cuda-kernels/src/ad4_abi.rs",
     "device/fd-cuda-kernels/src/neighbor_abi.rs",
+    "device/fd-cuda-kernels/src/vina127_abi.rs",
     "kernels/rust-ptx/fd_cuda_kernels.ptx",
 ];
 
@@ -163,7 +164,7 @@ fn every_external_host_module_is_a_receipt_input() {
         }
     }
     external.sort();
-    assert_eq!(external, EXTERNAL_INPUTS[..2]);
+    assert_eq!(external, EXTERNAL_INPUTS[..EXTERNAL_INPUTS.len() - 1]);
 }
 
 #[test]
@@ -209,7 +210,7 @@ fn cpu_dock_records_a_stable_portable_receipt_of_the_running_binary() {
     }
     match take(&mut receipt, "source_dirty").unwrap() {
         Value::Null => assert!(option_env!("FD_PACKAGE_DIRTY").is_none(), "{build}"),
-        Value::Bool => assert!(option_env!("FD_PACKAGE_DIRTY").is_some(), "{build}"),
+        Value::Bool(_) => assert!(option_env!("FD_PACKAGE_DIRTY").is_some(), "{build}"),
         _ => panic!("source_dirty must be null or a boolean: {build}"),
     }
     match take(&mut receipt, "rustc_commit_hash").unwrap() {

@@ -1,6 +1,7 @@
 //! Experimental pose-major receptor-grid evaluation and device grid build.
 //! Grid samples are type-major [XS type][z][y][x]; coordinates and box bounds
 //! are in angstroms.
+use crate::local_opt::validate_weights;
 use crate::{CudaError, FdAtomSiteF32, FdVinaWeightsF32, PairBatchTiming};
 
 /// Analytic scoring profile used on the device (`profile_id` in the C ABI).
@@ -223,26 +224,6 @@ pub(crate) fn validate_header(ordinal: i32, h: FdGridHeaderF32) -> Result<usize,
     Ok(len)
 }
 
-fn validate_weights(weights: FdVinaWeightsF32) -> Result<(), CudaError> {
-    if ![
-        weights.gauss1,
-        weights.gauss2,
-        weights.repulsion,
-        weights.hydrophobic,
-        weights.hydrogen_bond,
-        weights.cutoff,
-    ]
-    .iter()
-    .all(|v| v.is_finite())
-        || weights.cutoff <= 0.0
-    {
-        return Err(CudaError::InvalidInput(
-            "weights must be finite and cutoff positive",
-        ));
-    }
-    Ok(())
-}
-
 /// Validate inputs of [`crate::CudaSession::build_grid_on_device`] and return the value count.
 fn validate_grid_build(
     ordinal: i32,
@@ -374,8 +355,108 @@ impl GpuGridBufferLease {
     }
 }
 
+/// Synchronous, thread-local sampler with fixed capacity, XS channel and grid.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub type GridSiteBatch = Box<
+    dyn Fn(&[FdVec3F32], &mut [FdPoseEnergyGradOutF32], &mut [FdVec3F32]) -> Result<(), CudaError>,
+>;
+
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 impl GpuReceptorGrid {
+    /// Prepare repeated, synchronous samples of a single XS channel. The
+    /// returned owner-thread closure holds the map and all device buffers. It
+    /// evaluates independent, single-site poses (no intra pairs), so callers
+    /// can apply a nonlinear per-site correction before summing energies.
+    /// Input positions must already be clamped to the map's physical box.
+    pub fn prepare_site_batch(
+        &self,
+        atom: FdLigandAtomTemplateF32,
+        count: usize,
+    ) -> Result<GridSiteBatch, CudaError> {
+        use crate::{CudaBuffer, CudaStream};
+        let bad = || CudaError::InvalidInput("invalid grid site batch");
+        let profile = self.profile();
+        if !(1..=1024).contains(&count)
+            || profile.xs_radius(atom.type_id) != Some(atom.radius)
+            || CudaScoringProfile::xs_flags(atom.type_id) != Some(atom.flags)
+            || atom._pad != 0
+        {
+            return Err(bad());
+        }
+        let context = self.context.clone();
+        let header = self.grid_header();
+        let mapping = GridKernelMapping::ThreadPerPose;
+        let function = context.function(mapping.entry(false)?)?;
+        let stream = CudaStream::create(context.clone())?;
+        let grid = self.buffer_lease();
+        let atoms = CudaBuffer::alloc(context.clone(), 1)?;
+        let weights = CudaBuffer::alloc(context.clone(), 1)?;
+        let pairs = CudaBuffer::alloc(context.clone(), 1)?;
+        let xyz = CudaBuffer::alloc(context.clone(), count)?;
+        let result = CudaBuffer::alloc(context.clone(), count)?;
+        let gradient = CudaBuffer::alloc(context.clone(), count)?;
+        atoms.copy_from_slice(&[atom])?;
+        weights.copy_from_slice(&[profile.default_weights()])?;
+        Ok(Box::new(
+            move |points: &[FdVec3F32],
+                  energies: &mut [FdPoseEnergyGradOutF32],
+                  grads: &mut [FdVec3F32]| {
+                if points.len() != count
+                    || energies.len() != count
+                    || grads.len() != count
+                    || points.iter().any(|p| {
+                        p._pad != 0.
+                            || !(header.box_min_x..=header.box_max_x).contains(&p.x)
+                            || !(header.box_min_y..=header.box_max_y).contains(&p.y)
+                            || !(header.box_min_z..=header.box_max_z).contains(&p.z)
+                    })
+                {
+                    return Err(bad());
+                }
+                context.ensure_submissions()?;
+                xyz.copy_from_slice(points)?;
+                if let Err(error) = function
+                    .launch_grid(
+                        &stream,
+                        grid.values(),
+                        grid.header(),
+                        &atoms,
+                        &pairs,
+                        &weights,
+                        &xyz,
+                        &result,
+                        &gradient,
+                        1,
+                        0,
+                        count as u32,
+                        profile,
+                        mapping,
+                        None,
+                    )
+                    .and_then(|()| stream.synchronize())
+                {
+                    stream.drain();
+                    return Err(error);
+                }
+                result.copy_to_slice(energies)?;
+                gradient.copy_to_slice(grads)?;
+                if energies.iter().any(|e| {
+                    e.status != 0
+                        || e.intra_energy != 0.
+                        || e.box_penalty != 0.
+                        || !e.inter_energy.is_finite()
+                        || e.total_energy != e.inter_energy
+                }) || grads
+                    .iter()
+                    .any(|g| ![g.x, g.y, g.z, g._pad].iter().all(|x| x.is_finite()))
+                {
+                    return Err(CudaError::InvalidInput("invalid grid site output"));
+                }
+                Ok(())
+            },
+        ))
+    }
+
     /// Monotonic process-local identifier distinguishing distinct uploaded or built grids.
     pub fn grid_id(&self) -> u64 {
         self.grid_id
@@ -422,6 +503,10 @@ impl GpuReceptorGrid {
     pub(crate) fn info(&self) -> &crate::CudaDeviceInfo {
         &self.info
     }
+    /// Hardware properties of the device holding this grid.
+    pub fn device_info(&self) -> Option<&crate::CudaDeviceInfo> {
+        Some(&self.info)
+    }
 }
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
 pub struct GpuReceptorGrid {
@@ -439,6 +524,9 @@ impl GpuReceptorGrid {
         CudaScoringProfile::Vina
     }
     pub fn build_weights(&self) -> Option<FdVinaWeightsF32> {
+        None
+    }
+    pub fn device_info(&self) -> Option<&crate::CudaDeviceInfo> {
         None
     }
 }
@@ -531,7 +619,17 @@ impl crate::CudaSession {
         header: FdGridHeaderF32,
         receptor_sites: &[FdAtomSiteF32],
     ) -> Result<(GpuReceptorGrid, PairBatchTiming), CudaError> {
-        let profile = CudaScoringProfile::Vina;
+        self.build_box_clamped_grid(header, receptor_sites, CudaScoringProfile::Vina)
+    }
+
+    /// Match the CPU grid's physical search-box projection. This differs
+    /// from lattice clamping when the side is not a multiple of the spacing.
+    pub fn build_box_clamped_grid(
+        &self,
+        header: FdGridHeaderF32,
+        receptor_sites: &[FdAtomSiteF32],
+        profile: CudaScoringProfile,
+    ) -> Result<(GpuReceptorGrid, PairBatchTiming), CudaError> {
         self.build_grid_with_projection(
             header,
             receptor_sites,
@@ -1030,6 +1128,99 @@ mod tests {
             box_max_y: 1.0,
             box_max_z: 1.0,
             penalty_stiffness: 1.0,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_repeated_site_samples_retain_grid_and_reject_bad_requests() {
+        let session = crate::CudaSession::new(0).unwrap();
+        let mut values = vec![0.; 19 * 8];
+        values[0..8].copy_from_slice(&[0., 1., 2., 3., 4., 5., 6., 7.]);
+        let grid = session.upload_grid(header(), &values).unwrap();
+        let atom = FdLigandAtomTemplateF32 {
+            type_id: 0,
+            radius: 1.9,
+            flags: 1,
+            _pad: 0,
+        };
+        for n in [0, 1025] {
+            assert!(grid.prepare_site_batch(atom, n).is_err());
+        }
+        assert!(grid
+            .prepare_site_batch(FdLigandAtomTemplateF32 { flags: 0, ..atom }, 2)
+            .is_err());
+        let sample = grid.prepare_site_batch(atom, 2).unwrap();
+        drop(grid);
+        drop(session);
+        let mut out = [FdPoseEnergyGradOutF32::default(); 2];
+        let mut g = [FdVec3F32::default(); 2];
+        let mut p = [FdVec3F32 {
+            x: 0.25,
+            y: 0.5,
+            z: 0.75,
+            _pad: 0.,
+        }; 2];
+        assert!(sample(&p[..1], &mut out, &mut g).is_err());
+        for x in [-0.1, f32::NAN, 1.1] {
+            p[1].x = x;
+            assert!(sample(&p, &mut out, &mut g).is_err());
+        }
+        for x in [0.75, 0.125, 0.5] {
+            p[1].x = x;
+            sample(&p, &mut out, &mut g).unwrap();
+            assert_eq!(out[0].inter_energy, 4.25);
+            assert_eq!(out[1].inter_energy, x + 4.);
+            assert_eq!([g[1].x, g[1].y, g[1].z], [1., 2., 4.]);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_box_projection_keeps_penalty_and_drops_outside_inter_slope() {
+        let session = crate::CudaSession::new(0).unwrap();
+        let h = FdGridHeaderF32 {
+            box_max_x: 0.5,
+            ..header()
+        };
+        for profile in [CudaScoringProfile::Vina, CudaScoringProfile::Vinardo] {
+            let site = profile.xs_site(0, [-1., 0., 0.]).unwrap();
+            let atom = FdLigandAtomTemplateF32 {
+                type_id: 0,
+                radius: site.radius,
+                flags: site.flags,
+                _pad: 0,
+            };
+            let weights = profile.default_weights();
+            let (grid, _) = session.build_box_clamped_grid(h, &[site], profile).unwrap();
+            let (legacy, _) = session
+                .build_grid_on_device(h, &[site], weights, profile)
+                .unwrap();
+            let coords = [0.5, 0.75].map(|x| FdVec3F32 {
+                x,
+                ..Default::default()
+            });
+            let sample = |grid| {
+                evaluate_poses_grid_gpu(
+                    grid,
+                    &[atom],
+                    &[],
+                    weights,
+                    &coords,
+                    2,
+                    GridKernelMapping::ThreadPerPose,
+                )
+                .unwrap()
+            };
+            let a = sample(&grid);
+            let b = sample(&legacy);
+            assert_eq!(a.outputs[0].inter_energy, a.outputs[1].inter_energy);
+            assert_eq!(a.outputs[0].inter_energy, b.outputs[0].inter_energy);
+            assert_ne!(a.outputs[1].inter_energy, b.outputs[1].inter_energy);
+            assert_eq!(a.outputs[1].box_penalty, 0.03125);
+            assert_eq!(a.atom_grads[1].x, 0.25);
         }
     }
 

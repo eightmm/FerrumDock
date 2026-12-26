@@ -189,6 +189,70 @@ fn median(mut xs: Vec<f64>) -> f64 {
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+fn live_block_pair_order_repeats_across_tiles_and_workspace_reuse() {
+    let session = CudaSession::new(0).unwrap();
+    let fx = load_complex(&session, "1hsg", CudaScoringProfile::Vina);
+    assert_eq!(fx.lig_desc.intra_pairs.len(), 786);
+    let poses = generate_poses(16, fx.lig_desc.joints.len());
+    let mut ws = GpuLocalOptWorkspace::new(
+        &fx.gpu_grid,
+        &fx.lig_desc,
+        CudaScoringProfile::Vina.default_weights(),
+        poses.len(),
+    )
+    .unwrap();
+    for solver in [
+        CudaLocalOptimizerVariant::Opt00Bfgs,
+        CudaLocalOptimizerVariant::Opt01Lbfgs,
+    ] {
+        let mut solve = || {
+            ws.minimize_batch_with_variant_and_mapping(
+                &fx.gpu_grid,
+                solver,
+                GridKernelMapping::BlockPerPose,
+                &poses,
+                LocalOptOptions {
+                    max_iterations: 128,
+                    ..Default::default()
+                },
+                LocalOptVariantParams::default(),
+            )
+            .unwrap()
+            .results
+        };
+        let first = solve();
+        assert_eq!(first.len(), poses.len());
+        let bits = |r: &LocalOptPoseResult| {
+            r.pose
+                .translation
+                .into_iter()
+                .chain(r.pose.orientation)
+                .chain(r.pose.torsions.iter().copied())
+                .chain([
+                    r.inter_energy,
+                    r.intra_energy,
+                    r.box_penalty,
+                    r.total_energy,
+                    r.gradient_norm,
+                    r.max_box_violation,
+                ])
+                .map(f32::to_bits)
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..3 {
+            let repeated = solve();
+            assert_eq!(repeated.len(), first.len());
+            for (i, (a, b)) in first.iter().zip(&repeated).enumerate() {
+                assert_ne!(a.termination, LocalOptTermination::NumericalFailure);
+                assert_eq!(a, b, "{solver:?} pose {i}");
+                assert_eq!(bits(a), bits(b), "{solver:?} pose {i}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
 fn live_cuda_cooperative_local_opt_matches_cpu_and_thread() {
     let devices = probe_cuda_devices().expect("probe CUDA devices");
     let dev = &devices[0];
@@ -257,6 +321,42 @@ fn live_cuda_cooperative_local_opt_matches_cpu_and_thread() {
                     );
                 }
             };
+
+        // A rejected but evaluated trial exhausts a two-call budget. It must
+        // not publish its coordinates or a stale, unprojected chart gradient.
+        let mut prefix = |max_evaluations| {
+            workspace
+                .minimize_batch_with_variant_and_mapping(
+                    &fx.gpu_grid,
+                    CudaLocalOptimizerVariant::Opt00Bfgs,
+                    GridKernelMapping::WarpPerPose,
+                    &all_poses[..33],
+                    LocalOptOptions {
+                        max_evaluations,
+                        ..Default::default()
+                    },
+                    params,
+                )
+                .unwrap()
+                .results
+        };
+        let initial = prefix(1);
+        let first = prefix(2);
+        let mut rejected = 0;
+        for (before, after) in initial.iter().zip(&first) {
+            if after.evaluations == 2 && after.iterations == 0 {
+                assert_eq!(after.termination, LocalOptTermination::MaximumEvaluations);
+                assert!(after.line_search_steps >= 1);
+                assert_eq!(before.pose, after.pose);
+                assert_eq!(before.total_energy, after.total_energy);
+                assert!(
+                    (after.gradient_norm - before.gradient_norm).abs()
+                        <= 1e-4 * before.gradient_norm.max(1.)
+                );
+                rejected += 1;
+            }
+        }
+        assert!(rejected > 0);
 
         // 1. Short 3-iteration strict parity between Rust ThreadPerPose and Rust WarpPerPose
         let short_opts = LocalOptOptions {

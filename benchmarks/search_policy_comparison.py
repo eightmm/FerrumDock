@@ -45,10 +45,27 @@ FACTORIAL_ARMS = (
     "factorial-s1-steric-bank",
 )
 COOPERATIVE = "steric-cooperative-v1"
-BANK_ARMS = FACTORIAL_ARMS + (COOPERATIVE,)
+COOP_RE = {f'coop_re{n}': n for n in (8, 16, 32)}
+STALLED_RE = 'coop_stalled_re8'
+COOP_RE[STALLED_RE] = 8
+# Explicit independent receipt expectations; never infer a condition from measured quality.
+RE_LADDERS = {
+    'coop_re8_weak': [1., .9, .8, .7],
+    'coop_re8_strong': [1., .7, .4, .2],
+    'coop_re8_nonlinear': [1., .9, .65, .3],
+}
+RE_TEMPERATURES = {'coop_re8_cold': .6, 'coop_re8_hot': 2.4}
+RE_SWEEP = {'coop_re2': 2, 'coop_re4': 4, **dict.fromkeys((*RE_LADDERS, *RE_TEMPERATURES), 8)}
+COOP_RE.update(RE_SWEEP)
+COOPERATIVE_ARMS = (COOPERATIVE, *COOP_RE)
+BANK_ARMS = FACTORIAL_ARMS + COOPERATIVE_ARMS
+ARM_NAMES.update({arm: f'Steric cooperative RE/{n}' for arm, n in COOP_RE.items()})
 MULTI_EPOCH_ARMS = ("mc-multi-epoch-e3-csa", "mc-multi-epoch-e4-csa")
 CUSTOM_ARMS = CSA_TRAJECTORY_ARMS + ("mc-adaptive-v1",) + MULTI_EPOCH_ARMS + BANK_ARMS
 ARM_NAMES[COOPERATIVE] = "Steric cooperative v1"
+ARM_NAMES[STALLED_RE] = 'Steric cooperative stalled RE/8'
+for _arm in (*RE_LADDERS, *RE_TEMPERATURES):
+    ARM_NAMES[_arm] += ' ' + _arm.rsplit('_', 1)[1]
 ALL_REPLICA_ARMS = REPLICA_ARMS + STERIC_ARMS
 ARM_NAMES.update(zip(STERIC_ARMS, ("Steric RE-BH no swap", "Steric RE-BH swap")))
 ARM_NAMES.update(zip(CSA_TRAJECTORY_ARMS, ("CSA indep4", "CSA short-MC4")))
@@ -244,6 +261,38 @@ def validate_fixture(f):
         number(f.get(key), label + "." + key, 0)
 
 
+def validate_pool(run, fixture, protocol, common):
+    schema = protocol.get('pool_schema')
+    tag = run['run_id'] + '.hard_pool'
+    fields = {'hard_pool', 'post_search_direct_calls', 'pool_direct_and_serialization_ms'}
+    require('pool_schema' not in protocol or schema == 'fd-hard-pool-v1', tag + ': unsupported schema')
+    if not schema or run['strategy'] not in (*BANK_ARMS, 'mc-chains-v1'):
+        require(not fields.intersection(run), tag + ': unexpected diagnostics')
+        return
+    pool = run.get('hard_pool')
+    require(isinstance(pool, list) and len(pool) == run['common_pool_count'] and
+            integer(run.get('post_search_direct_calls'), tag) == len(pool), tag + ': count mismatch')
+    number(run.get('pool_direct_and_serialization_ms'), tag, 0)
+    by_id = {}
+    for row in pool:
+        require(isinstance(row, dict), tag + ': expected candidate object')
+        for key in ('candidate_id', 'chain_id', 'proposal_index'):
+            integer(row.get(key), tag + '.' + key)
+        require(row['candidate_id'] not in by_id, tag + ': duplicate candidate')
+        by_id[row['candidate_id']] = row
+        for key in ('grid_objective', 'direct_objective', 'direct_inter'):
+            number(row.get(key), tag + '.' + key)
+        require(number(row.get('direct_replay_max_shift_angstrom'), tag, 0) <= 1e-9, tag + ': coordinates changed')
+        boolean(row.get('geometry_valid'), tag)
+        pose(row.get('pose'), fixture['active_torsions'], tag)
+        coords(row.get('atom_coords_angstrom'), fixture['atom_count'], tag)
+    for candidate in common:
+        row = by_id.get(candidate['candidate_id'])
+        require(row is not None and candidate['search_objective_kcal_mol'] == row['grid_objective'] and
+                all(candidate[key] == row[key] for key in ('pose', 'atom_coords_angstrom', 'chain_id', 'proposal_index', 'geometry_valid')),
+                tag + ': selected candidate differs from pool')
+
+
 def validate_candidates(run, selection, candidates, fixture, protocol):
     label = run["run_id"] + "." + selection
     quality = run.get(selection + "_output")
@@ -384,7 +433,33 @@ def validate_factorial_failure_work(run):
             label + ": counted failure work disagrees with measured calls")
 
 
-def validate_factorial_bank(run):
+def checkpoint_group(run):
+    """Different soft objectives can fail initialization on different slots.
+
+    Isolate only partial starts on a changed ladder; full starts and the
+    original factorial controls retain the exact checkpoint equality test.
+    """
+    arm = run['strategy']
+    if arm not in RE_LADDERS or run.get('initial_slots_failed', 0) == 0:
+        return arm in BANK_ARMS[2:]
+    failed = integer(run['initial_slots_failed'], 'initial_slots_failed', 1)
+    bank = run['factorial_bank']
+    budget = run['evaluation_cap'] - bank['promotion_budget']
+    base, rem = divmod(budget, 16)
+    quotas = [base + (i < rem) for i in range(16)]
+    prefixes = [q * 2 // 3 for q in quotas]
+    suffixes = sorted(q - p for q, p in zip(quotas, prefixes))
+    prefix_gap = sum(prefixes) - bank['checkpoint_evals']
+    suffix_gap = budget - bank['search_joint_evaluations'] - prefix_gap
+    require(failed <= 16 and run.get('initial_slots_initialized') == 16 - failed
+            and run.get('initial_attempts') == 16
+            and 0 <= prefix_gap <= sum(prefixes[:failed]) - failed
+            and sum(suffixes[:failed]) <= suffix_gap <= sum(suffixes[-failed:]),
+            run['run_id'] + ': inconsistent unused quota after partial initialization')
+    return tuple(RE_LADDERS[arm])
+
+
+def validate_factorial_bank(run, require_conditions=False):
     label = run["run_id"] + ".factorial_bank"
     bank = run.get("factorial_bank")
     require(isinstance(bank, dict) and bank.get("cell") == run["strategy"],
@@ -399,7 +474,7 @@ def validate_factorial_bank(run):
             and bank["promotion_joint_evaluations"] == stage["reference_joint_evaluations"]
             and bank["search_joint_evaluations"] == stage["search_joint_evaluations"],
             label + ": factorial work disagrees with measured stage decomposition")
-    bank_slots = 2 if run["strategy"] in (*FACTORIAL_ARMS[1::2], COOPERATIVE) else 0
+    bank_slots = 2 if run["strategy"] in (*FACTORIAL_ARMS[1::2], *COOPERATIVE_ARMS) else 0
     require(bank["checkpoint_evals"] <= bank["search_joint_evaluations"]
             and bank["bank_size_at_checkpoint"] <= 16
             and bank["bank_restarts_applied"] <= bank["bank_size_at_checkpoint"]
@@ -407,12 +482,36 @@ def validate_factorial_bank(run):
             and bank["bank_restarts_applied"] + bank["fresh_restarts_applied"] <= 4,
             label + ": inconsistent checkpoint or restart counts")
     require(bank["soft_promotions_qualified"] <= bank["soft_promotions_attempted"]
-            and (run["strategy"] in BANK_ARMS[2:] or bank["soft_promotions_attempted"] == 0)
-            and bank["exchange_accepts"] == bank["exchange_attempts"] == 0,
-            label + ": inconsistent promotion or exchange counts")
+            and (run["strategy"] in BANK_ARMS[2:] or bank["soft_promotions_attempted"] == 0),
+            label + ": inconsistent promotion counts")
+    if run['strategy'] == STALLED_RE:
+        skips = integer(bank.get('progress_skips'), label + '.progress_skips')
+        require(skips <= bank['search_joint_evaluations'], label + ': impossible progress_skips')
+    else:
+        require('progress_skips' not in bank, label + ': unexpected progress_skips')
+    cross_fields = ('exchange_interval', 'cross_joint_evaluations', 'cross_invalid_outcomes')
+    arm = run['strategy']
+    has_conditions = 'lambdas' in bank or 'temperature_energy' in bank
+    if arm not in COOP_RE:
+        require(not has_conditions, label + ': unexpected exchange conditions')
+    elif has_conditions or require_conditions or arm in RE_SWEEP:
+        levels = bank.get('lambdas')
+        require(isinstance(levels, list) and all(type(v) in (int, float) for v in levels)
+                and levels == RE_LADDERS.get(arm, STERIC_CONFIG['lambdas'])
+                and bank.get('temperature_energy') == RE_TEMPERATURES.get(arm, 1.2),
+                label + ': incorrect exchange conditions')
+    if arm in COOP_RE:
+        interval, calls, invalid = (integer(bank.get(k), label + '.' + k) for k in cross_fields)
+        require(interval == COOP_RE[run['strategy']]
+                and calls == 2 * bank['exchange_attempts'] <= bank['search_joint_evaluations']
+                and 2 * bank['exchange_accepts'] + invalid <= calls,
+                label + ': inconsistent exchange counts')
+    else:
+        require(bank['exchange_accepts'] == bank['exchange_attempts'] == 0
+                and not any(k in bank for k in cross_fields), label + ': unexpected exchange')
     checkpoint_fields = ("checkpoint_promotion_joint_evaluations", "checkpoint_promotions_attempted",
                          "checkpoint_promotions_qualified", "hard_archive_entries")
-    if run["strategy"] != COOPERATIVE:
+    if run["strategy"] not in COOPERATIVE_ARMS:
         require(not any(key in bank for key in checkpoint_fields),
                 label + ": unexpected cooperative receipt in terminal-only cell")
         return
@@ -664,6 +763,9 @@ def validate_records(records):
         arms = tuple(unique(p.get("arms"), "protocol.arms"))
         if set(arms).intersection(BANK_ARMS):
             require(set(arms) <= set(BANK_ARMS), "factorial arms require a standalone panel")
+            require(not set(arms).intersection(COOP_RE) or COOPERATIVE in arms, 'RE requires v1 control')
+            require(not set(arms).intersection((*RE_SWEEP, STALLED_RE)) or 'coop_re8' in arms,
+                    'RE ablations require fixed RE/8 control')
             require(COOPERATIVE not in arms or FACTORIAL_ARMS[3] in arms,
                     "cooperative comparison requires the S1 control")
     if p["schema"] == CHECKPOINT_SCHEMA:
@@ -794,7 +896,7 @@ def validate_records(records):
             integer(run.get(field), run_id + "." + field)
         calls = run["measured_joint_evaluations"]
         require(calls <= cap and run["unused_evaluation_cap"] == cap - calls, run_id + ": hard evaluation cap violated")
-        if arm in BANK_ARMS and (arm == COOPERATIVE or "resolved_native_policy" in run):
+        if arm in BANK_ARMS and (arm in COOPERATIVE_ARMS or "resolved_native_policy" in run):
             require(run.get("resolved_native_policy") == arm, run_id + ": inconsistent bank policy identity")
         if arm in BANK_ARMS and run["status"] == "search_error" and run.get("controller_joint_evaluations") is None:
             validate_factorial_failure_work(run)
@@ -888,11 +990,11 @@ def validate_records(records):
                         and run.get("factorial_bank") is None,
                         run_id + ": inconsistent factorial failure receipt")
             else:
-                validate_factorial_bank(run)
+                validate_factorial_bank(run, bool(set(arms).intersection(RE_SWEEP)))
                 if run["status"] in COMPLETE_STATUSES:
                     require(run["controller_matches_measured"],
                             run_id + ": factorial controller disagrees with measured calls")
-                    pair_key = (name, seed, value, repeat, arm in BANK_ARMS[2:])
+                    pair_key = (name, seed, value, repeat, checkpoint_group(run))
                     checkpoint = run["factorial_bank"]["checkpoint_evals"]
                     require(factorial_checkpoints.setdefault(pair_key, checkpoint) == checkpoint,
                             run_id + ": factorial bank and fresh arms disagree on checkpoint_evals")
@@ -907,6 +1009,7 @@ def validate_records(records):
             require(run["status"] not in COMPLETE_STATUSES or run["controller_matches_measured"],
                     run_id + ": checkpoint controller disagrees with independent evaluation count")
             validate_checkpoint(run)
+        validate_pool(run, fixtures[name], p, candidates[run_id]['common'])
         units[name, seed, value, arm].append(run)
     require(actual == expected, f"missing planned runs: {len(expected - actual)} (present {len(actual)}/{len(expected)})")
     if p["schema"] == CHECKPOINT_SCHEMA and mode == "evaluations":
@@ -1105,6 +1208,9 @@ def aggregate(audit):
                     for key in ("search_joint_evaluations", "reference_joint_evaluations",
                                 "reference_local_stage_ms", "search_and_controller_ms", "repulsion_grid_setup_ms")
                 }
+                if arm in COOP_RE:
+                    group['reference_stage']['cross_joint_evaluations'] = stats(
+                        r['factorial_bank']['cross_joint_evaluations'] for r in observations if 'factorial_bank' in r)
                 if arm in BANK_ARMS:
                     group["reference_stage"]["qualified_promotions"] = sum(
                         r["factorial_bank"]["soft_promotions_qualified"] for r in observations if "factorial_bank" in r)
@@ -1133,6 +1239,8 @@ def aggregate(audit):
         if no_swap in arms and swap in arms:
             references.append((swap, no_swap))
     h0, h1, s0, s1 = FACTORIAL_ARMS
+    references.extend((arm, COOPERATIVE) for arm in COOP_RE if arm in arms)
+    references.extend((arm, 'coop_re8') for arm in (*RE_SWEEP, STALLED_RE) if arm in arms)
     for arm_a, arm_b in ((h1, h0), (s1, s0), (s0, h0), (s1, h1), (COOPERATIVE, s1)):
         if arm_a in arms and arm_b in arms:
             references.append((arm_a, arm_b))
@@ -1185,14 +1293,14 @@ def aggregate(audit):
         limitations = [note for note in limitations if not note.startswith("Common selection uses")]
         limitations.append(
             "Factorial cells capture eligible hard minima from the four position-zero slots. Candidates from "
-            "the other 12 slots reach common output only through qualified terminal hard promotions using "
-            "the 15% reserve. Common selection clusters by retained-graph RMSD in objective order."
+            "the other 12 slots require a qualified hard promotion from the 15% reserve or, in RE arms, "
+            "subsequent hard search. Common selection clusters by retained-graph RMSD in objective order."
         )
         if COOPERATIVE in arms:
             limitations.append(
                 "Steric cooperative v1 also promotes soft candidates before restarting. It can spend up to half "
                 "the same reserve at the checkpoint. The paired S1 comparison measures quality at a fixed cap. "
-                "The cooperative run includes lineage bookkeeping in its timings."
+                "v1 includes lineage bookkeeping; RE arms do not. Exchange calls debit exploration, not promotions."
             )
     return {
         "summary_schema": ("fd-search-policy-checkpoint-comparison-v1" if p["schema"] == CHECKPOINT_SCHEMA else
@@ -1413,7 +1521,14 @@ def self_test():
                                              soft_promotions_attempted=0, soft_promotions_qualified=0,
                                              exchange_attempts=0, exchange_accepts=0, promotion_budget=9,
                                              search_joint_evaluations=20, promotion_joint_evaluations=4)
-                if arm == COOPERATIVE:
+                if arm == STALLED_RE:
+                    run['factorial_bank']['progress_skips'] = 0
+                if arm in COOP_RE:
+                    run['factorial_bank'].update(lambdas=RE_LADDERS.get(arm, STERIC_CONFIG['lambdas']),
+                                                 temperature_energy=RE_TEMPERATURES.get(arm, 1.2),
+                                                 exchange_interval=COOP_RE[arm], exchange_attempts=1,
+                                                 exchange_accepts=1, cross_joint_evaluations=2, cross_invalid_outcomes=0)
+                if arm in COOPERATIVE_ARMS:
                     run["resolved_native_policy"] = arm
                     run["factorial_bank"].update(checkpoint_promotion_joint_evaluations=2,
                                                  checkpoint_promotions_attempted=1,
@@ -1421,6 +1536,48 @@ def self_test():
                                                  soft_promotions_attempted=2)
                 records.append(run)
             return records + [self.rows[-1]]
+
+        def test_exchange_requires_control_and_two_charged_calls(self):
+            with self.assertRaisesRegex(ValueError, 'v1 control'):
+                validate_records(self.factorial_panel((FACTORIAL_ARMS[3], 'coop_re8')))
+            with self.assertRaisesRegex(ValueError, 'fixed RE/8 control'):
+                validate_records(self.factorial_panel((FACTORIAL_ARMS[3], COOPERATIVE, STALLED_RE)))
+            records = self.factorial_panel((FACTORIAL_ARMS[3], *COOPERATIVE_ARMS))
+            validate_records(records)
+            bad_gate = copy.deepcopy(records)
+            gate = next(r for r in bad_gate if r.get('strategy') == STALLED_RE)
+            del gate['factorial_bank']['progress_skips']
+            with self.assertRaisesRegex(ValueError, 'progress_skips'):
+                validate_records(bad_gate)
+            for key, bad in [('exchange_interval', 16), ('cross_joint_evaluations', 1),
+                             ('cross_invalid_outcomes', 1), ('exchange_accepts', 2)]:
+                broken = copy.deepcopy(records)
+                broken[-2]['factorial_bank'][key] = bad
+                with self.assertRaisesRegex(ValueError, 'exchange counts'):
+                    validate_records(broken)
+
+        def test_partial_ladder_requires_matching_unused_suffix_quota(self):
+            r = dict(strategy='coop_re8_nonlinear', evaluation_cap=32768, run_id='partial',
+                     initial_slots_failed=1, initial_slots_initialized=15, initial_attempts=16,
+                     factorial_bank=dict(promotion_budget=4915, checkpoint_evals=17419,
+                                         search_joint_evaluations=26131))
+            self.assertEqual(checkpoint_group(r), tuple(RE_LADDERS[r['strategy']]))
+            r['factorial_bank']['checkpoint_evals'] += 2
+            with self.assertRaisesRegex(ValueError, 'unused quota'):
+                checkpoint_group(r)
+            r.update(initial_slots_initialized=16, initial_slots_failed=0)
+            self.assertIs(checkpoint_group(r), True)
+
+        def test_sweep_binds_actual_ladders_temperature_and_control(self):
+            arms = (FACTORIAL_ARMS[3], COOPERATIVE, 'coop_re8', 'coop_re8_strong', 'coop_re8_hot')
+            with self.assertRaisesRegex(ValueError, 'fixed RE/8 control'):
+                validate_records(self.factorial_panel((*arms[:2], arms[-1])))
+            for i, key, value in [(-2, 'temperature_energy', 1.2), (-3, 'lambdas', [1., .8, .6, .4]),
+                                  (-4, 'lambdas', [True, .8, .6, .4])]:
+                records = self.factorial_panel(arms)
+                records[i]['factorial_bank'][key] = value
+                with self.assertRaisesRegex(ValueError, 'exchange conditions'):
+                    validate_records(records)
 
         def test_mixed_factorial_protocol_rejected(self):
             for schema, companion in ((SCHEMA, ARMS[0]), (SCHEMA, MULTI_EPOCH_ARMS[0]),
@@ -1469,7 +1626,7 @@ def self_test():
         def test_cooperative_checkpoint_comparison(self):
             with self.assertRaisesRegex(ValidationError, "S1 control"):
                 validate_records(self.factorial_panel((COOPERATIVE,)))
-            records = self.factorial_panel(BANK_ARMS)
+            records = self.factorial_panel((*FACTORIAL_ARMS, COOPERATIVE))
             summary = aggregate(validate_records(records))
             self.assertEqual(len(summary["paired_comparisons"]), 5)
             pair = summary["paired_comparisons"][-1]

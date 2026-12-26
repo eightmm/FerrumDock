@@ -1,5 +1,7 @@
 # WS29-B [P0/P1] — 3D conformer sampling and molecular geometry force field
 
+> Historical only (2026-12-18): raw preparation has moved outside FerrumDock. The current CLI consumes `fdmol-v1` and PDBQT pairs.
+
 Parent [#60](https://github.com/eightmm/FerrumDock/pull/60). Status: the B01
 torsion-sampling foundation, the B02/B03 isolated geometry-restraint objective
 and the B05 tests are implemented in `crates/fd-optim/src/conformer.rs` (Wave

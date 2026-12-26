@@ -1,23 +1,18 @@
 #![forbid(unsafe_code)]
 
 mod ad4_maps;
-mod conformers;
 mod dock;
 mod doctor;
 mod ensemble_dock;
 mod ensemble_joint;
 mod ensemble_output;
 mod ensemble_policy;
-mod inspect_input;
 mod json_min;
+#[cfg(test)]
+mod json_min_tests;
 mod manifest;
 mod minimize_cmd;
-mod native_prep_cache;
-mod native_prepare;
-mod native_receptor_prepare;
-mod prepare_input;
 mod prepared_library;
-mod receptor_sidechains;
 mod restraints_json;
 mod result_dataset;
 #[cfg(test)]
@@ -60,20 +55,16 @@ USAGE:
   ferrumdock inspect-results DATASET_DIR
   ferrumdock validate-results DATASET_DIR
   ferrumdock export DATASET_DIR --out NEW_PATH [--top-k N]
+  ferrumdock export SCREEN_DIR (--task-id ID | --top-ligands N) --out NEW_DIR [--modes-per-ligand K] [--max-score S]
+  ferrumdock export SCREEN_DIR --top-ligands N --sdf --out NEW_FILE.sdf [--modes-per-ligand K] [--max-score S]
   ferrumdock atom-types
   ferrumdock inspect-pdbqt PATH
   ferrumdock inspect-prepared PATH
-  ferrumdock prepare-ligand-native (--sdf PATH [--sdf-version v2000|v3000] [--2d] | --smiles TEXT) --out-dir DIR [--seed N] [--scoring vina|vinardo|ad4] [--hydrogens keep|complete] [--observed-v2000-carbon-stereo] [--observed-v2000-phosphorus-stereo] [--cache-dir DIR] [--overwrite]
-  ferrumdock prepare-receptor-native (--pdb PATH | --mmcif PATH) --out-dir DIR [--chains IDs] [--model N] [--altloc CHAR] [--drop-hetero | --allow-fixed-zinc | --allow-fixed-divalent-ions] [--his-state hie|hid|hip] [--termini charged|neutral-n] [--disulfides declared|infer] [--omit-incomplete-outside-box BOX_JSON] [--retain-edo-gol] [--retain-sulfate] [--retain-dms] [--model-gol-oh] [--retain-peg] [--scoring vina|vinardo|ad4] [--cache-dir DIR] [--overwrite]
-  ferrumdock prepared-library build --smiles-file PATH --out DIR [--seed N] [--rows-per-shard N] [--shard-bytes N] [--prepare-workers N] | inspect DIR [--row ORDINAL] | verify DIR
-  ferrumdock prepare-complex-native (--pdb PATH | --mmcif PATH) (--sdf PATH | --smiles TEXT) --out-dir DIR [receptor/ligand options] [--scoring vina|vinardo|ad4] [--cache-dir DIR] [--overwrite] [--json]
-  ferrumdock inspect-input PATH [--format pdb|pdbqt|sdf|mmcif|xyz] [--policy strict|auto]
-                        [--model N] [--chains A,B] [--json]
+  ferrumdock prepared-library build --fdmol-list PATH --out DIR | inspect DIR [--row ORDINAL] | verify DIR
   ferrumdock score-complex --receptor PATH --ligand PATH [--mode direct|grid]
                         [--scoring vina|vinardo|ad4]
                         [--backend cpu|cuda] [--device-ordinal N]
                         [--spacing ANGSTROM] [--center X,Y,Z] [--size X,Y,Z]
-  ferrumdock score-complex --native --receptor GLYCINE.pdb --ligand LIGAND.sdf
                         [--scoring vina|vinardo] [--center X,Y,Z] [--size X,Y,Z]
   ferrumdock score-complex --ad4-maps PREFIX --ligand PATH
   ferrumdock minimize --receptor PATH --ligand PATH --out-dir DIR
@@ -84,12 +75,6 @@ USAGE:
   ferrumdock score-pair --distance ANGSTROM --xs-a TYPE --xs-b TYPE
   ferrumdock score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM
                         [--charge-a Q] [--charge-b Q]
-  ferrumdock prepare-input --input PATH --role receptor|ligand
-                        --adapter-exe PATH --adapter-version VER --out-dir DIR
-                        [--adapter-arg ARG]... [--timeout-secs N] [--json]
-  ferrumdock conformers --ligand-ensemble PATH --out-dir DIR [--count N] [--seed N]
-  ferrumdock receptor-sidechains --receptor PATH --state-id ID --frame ID
-                        --center X,Y,Z --size X,Y,Z --seed N --out-dir NEW
   ferrumdock demo [--max-iterations N]
 ";
 
@@ -108,10 +93,15 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N]
                   [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
                   [--resident-csa | --resident-lga]
-                  [--policy-preset legacy@1|resident-wide@1|steric-cooperative-v1]
+                  [--policy-preset|--search-policy legacy@1|resident-wide@1|resident-dof-v2|steric-cooperative-v1]
                   [--device-ordinal N] [--spacing ANGSTROM]
                   [--refine-direct none|rescore|minimize] [--refine-top-k N]
-                  [--restraints-json PATH] [--init-sampler random|halton] [--overwrite]
+                  [--pose-ranking default|empirical-core-v1|empirical-core-v2|empirical-rank-v2-fitted|empirical-core-v1-refine|empirical-core-v2-refine|empirical-rank-v2-fitted-refine]
+                  [--pose-ranking-pool N] [--pose-ranking-pre-rmsd FLOAT]
+                  [--pb-clash-polish] [--dump-empirical-pool]
+                  [--empirical-refine-top-k N] [--empirical-refine-evals N]
+                  [--restraints-json PATH [--require-restraints]]
+                  [--init-sampler random|halton|torsion-bank] [--overwrite]
                   [--search-evaluation-budget N]
                   (search budget is for single-pair, single-seed CPU Vina or Vinardo MC, or explicitly selected CUDA resident MC with Vina.
                    N is a positive search-only quota of at least --exhaustiveness)
@@ -133,11 +123,23 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
 ";
 
 const SCREEN_USAGE: &str = "  ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda]
-                  [--preset|--policy-preset legacy@1|resident-wide@1]
+    [--ligand-library DIR]  Use zero-based ligand_row instead of ligand in every task.
+    [--progress]  Report task counts and estimated remaining seconds on stderr.
+    [--retry-failed PREVIOUS_DIR]  Retry only failed tasks of a finalized --resume --result-db run in a new directory.
+    [--result-db [--store-modes N] [--pose-store text|dof] [--store-energy-window KCAL]]
+      Store ranked results in Parquet instead of tasks/ (default text: results.parquet;
+      dof: compact poses.parquet + molecules.parquet + tasks.parquet with lazy export).
+      For recovery, include --resume with --pose-store text on the first run and repeat.
+                  [--preset|--policy-preset|--search-policy legacy@1|resident-wide@1|resident-dof-v2]
                   [--scoring vina|vinardo] [--search-strategy mc|lga|csa]
                   [--rmsd-metric direct|symmetry] [--seed N] [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N]
                   [--spacing ANGSTROM] [--refine-direct none|rescore|minimize] [--refine-top-k N]
+                  [--pose-ranking default|empirical-core-v1|empirical-core-v2|empirical-rank-v2-fitted|empirical-core-v1-refine|empirical-core-v2-refine|empirical-rank-v2-fitted-refine]
+                  [--pose-ranking-pool N] [--pose-ranking-pre-rmsd FLOAT]
+                  [--pb-clash-polish] [--dump-empirical-pool]
+                  [--empirical-refine-top-k N] [--empirical-refine-evals N]
+                  [--init-sampler random|halton|torsion-bank]
                   [--device-ordinal N | --devices N[,N...]]
                   [--host-budget-mib N] [--device-budget-mib N] [--profile-stages]
                   [--shard-index N --shard-count N] [--resume | --overwrite]
@@ -175,8 +177,23 @@ Experimental --policy-preset steric-cooperative-v1 requires an explicit
 Select --backend cpu or one CUDA device on 64-bit Linux. The cooperative
 preset selects resident CUDA execution automatically.
 Only the hard objective admits poses to the output.
---restraints-json adds CPU search restraints. --init-sampler halton uses a
+--restraints-json adds CPU search restraints. --require-restraints also requires
+all windows after restraint-free --refine-direct minimize (one prepared CPU
+pair, single seed, no Parquet). No surviving pose gives exit 1.
+--init-sampler halton uses a
 seeded Halton cohort with one initialization attempt per start.
+--init-sampler torsion-bank (CPU and CUDA Vina/Vinardo MC, including
+resident-wide@1 and steric-cooperative-v1)
+seeds chains from a deterministic low-strain, torsionally diverse conformer bank
+computed strictly from ligand intramolecular + torsion-strain energies (rotates
+active rotatable bonds only; preserves R/S, E/Z, and ring geometries).
+--pose-ranking empirical-* expands internal candidate pooling to max(num_modes, 20)
+(configurable via --pose-ranking-pool N and --pose-ranking-pre-rmsd FLOAT) before
+empirical reranking, canonical 2.0 A diversity re-clustering, and final truncation
+to --num-modes; --pb-clash-polish enables conditional tethered PoseBusters clash
+polishing (0 evals when rho_min >= 0.77); --dump-empirical-pool writes
+empirical_pool.json; *-refine variants add opt-in post-search empirical BFGS
+refinement (--empirical-refine-top-k, --empirical-refine-evals).
 --resident-csa runs the native CUDA bank and local solver on 64-bit Linux.
 Use --backend cuda --search-strategy csa --init-sampler halton with direct
 RMSD. This path uses opt00. Each seed has its own bank and shares the grid.
@@ -225,6 +242,14 @@ writes canonical fd-result-v1 for unsharded CPU Vina or Vinardo independent MC
 does not accept --refine-top-k. With --parquet-dir,
 --resume requires --result-schema v1; preview needs a fresh run. CUDA, shards,
 --refine-direct none or minimize and non-MC search are unsupported with v1.
+--init-sampler halton|torsion-bank seeds MC starts (torsion-bank builds a
+deterministic low-strain ligand conformer bank on CPU before search on CPU or
+CUDA). --pose-ranking empirical-* expands internal candidate pooling to
+max(num_modes, 20) (configurable via --pose-ranking-pool N and
+--pose-ranking-pre-rmsd FLOAT) before CPU empirical reranking (with optional
+--pb-clash-polish, --dump-empirical-pool, and *-refine BFGS refinement) and
+truncation to --num-modes; incompatible with --scoring vinardo and
+--result-schema v1.
 Canonical screen datasets cannot be exported. Exit 0 means all tasks completed,
 exit 1 indicates an execution failure and exit 2 indicates a usage error.
 ";
@@ -240,10 +265,7 @@ atom-types  List raw AD labels and explicit Vina XS parameters separately.
 inspect-pdbqt  Inspect atom records only; does not validate molecular topology.
 inspect-prepared  Import a .fdmol manifest with its PDBQT: validate the declared
             graph, torsion tree and provenance, and report assigned Vina XS types.
-prepare-ligand-native  Prepare a SMILES or SDF ligand and write PDBQT, .fdmol and preparation.json.
-prepared-library  Experimental: build, lazily reopen and verify a bounded native prepared SMILES library snapshot.
-prepare-complex-native  Prepare a native receptor and ligand together (optional --cache-dir content-addressed reuse).
-prepare-receptor-native  Prepare a PDB or mmCIF protein receptor with native Gasteiger charges and write PDBQT, .fdmol and preparation.json.
+prepared-library  Pack, inspect or verify externally prepared ligand files.
 score-complex  Score the identity pose (input coordinates) of a prepared receptor
             and ligand (.fdmol paths) under vina, vinardo or ad4. Default mode is
             direct. --spacing applies to grid mode only (default 0.375). Default
@@ -255,9 +277,6 @@ score-complex  Score the identity pose (input coordinates) of a prepared recepto
             Direct AD4 is not available in dock/screen.
             dock --scoring ad4 runs experimental single-seed AD4 grid docking.
             AD4 screening is not available.
-            --native opts into prototype CPU direct vina/vinardo scoring for an
-            explicit-H zwitterionic glycine PDB and a neutral acyclic 3D SDF with
-            explicit H, C/O/H elements, and single bonds (alcohol/ether oxygens).
 minimize    Minimize the input pose without searching. Default objective is direct
             and default optimizer/budget is opt00 with 128 local evaluations.
             Uses the same default box and grid spacing as score-complex.
@@ -274,24 +293,6 @@ score-pair  Evaluate five analytic Vina pair terms on two explicitly typed sites
             (charges_e). score-pair uses the CPU. For a prepared molecular pose
             use score-complex --scoring ad4.
 demo        Minimize a synthetic quadratic with CPU BFGS + Armijo.
-inspect-input  Inspect a raw PDB/PDBQT/SDF (V2000/V3000)/mmCIF/XYZ file through the chemistry gateway: detect or
-            validate the format, report records, chains, models, altlocs, hetero
-            residues and connectivity, and apply a preparation policy. Nothing is
-            prepared: unresolved choices are reported and exit non-zero. --policy
-            strict (default) requires every choice explicit; auto only logs
-            unambiguous defaults. xyz input skips preparation policy (reported as
-            inspected-only). No adapter runs; no adapter cache key is computed.
-prepare-input  Run an external preparation adapter
-            (`<exe> <args...> <input> <output dir>`, no shell) on a raw input and accept
-            its output only if it is a valid fdmol-v1 manifest + PDBQT of the requested
-            role, with the same non-hydrogen element sequence as the raw input (PDB,
-            mmCIF, SDF or XYZ; multi-model, altloc or multi-record inputs are rejected).
-            The validated molecule.fdmol and PDBQT are written to --out-dir (never
-            overwritten; symbolic links refused; a failed run leaves nothing behind),
-            while the content-addressed cache key and provenance are printed to stdout
-            as text or JSON (--json). No chemistry is prepared or invented by FerrumDock.
-receptor-sidechains  Generate fixed-backbone members from a prepared receptor.
-            See ferrumdock receptor-sidechains --help.
 dock        Search a prepared complex or conformer ensemble. See ferrumdock dock --help.
 screen      Dock a manifest of prepared tasks. See ferrumdock screen --help.
 
@@ -349,28 +350,8 @@ fn main() -> ExitCode {
 fn print_help(command: Option<&str>) {
     use Operation::*;
     let operations: &[Operation] = match command {
-        Some("conformers") => {
-            print!("{}", conformers::HELP);
-            return;
-        }
-        Some("receptor-sidechains") => {
-            print!("{}", receptor_sidechains::HELP);
-            return;
-        }
-        Some("prepare-ligand-native") => {
-            print!("{}", native_prepare::HELP);
-            return;
-        }
         Some("prepared-library") => {
             print!("{}", prepared_library::HELP);
-            return;
-        }
-        Some("prepare-complex-native") => {
-            print!("{}", native_prepare::COMPLEX_HELP);
-            return;
-        }
-        Some("prepare-receptor-native") => {
-            print!("{}", native_receptor_prepare::HELP);
             return;
         }
         Some("doctor") => {
@@ -421,7 +402,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         if command == "help"
             && matches!(
                 rest[0].as_str(),
-                "dock" | "screen" | "score-complex" | "minimize" | "doctor" | "receptor-sidechains"
+                "dock" | "screen" | "score-complex" | "minimize" | "doctor" | "prepared-library"
             )
         {
             print_help(Some(&rest[0]));
@@ -437,12 +418,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
             print_package_identity();
             Ok(())
         }
-        "conformers" => conformers::run(rest),
-        "prepare-ligand-native" => native_prepare::run(rest),
-        "prepare-receptor-native" => native_receptor_prepare::run(rest),
-        "prepare-complex-native" => native_prepare::run_complex(rest),
         "prepared-library" => prepared_library::run(rest),
-        "receptor-sidechains" => receptor_sidechains::run(rest),
         "status" => status(rest),
         "doctor" => doctor::run(rest),
         "inspect-results" => {
@@ -465,11 +441,77 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
             let (root, flags) = rest
                 .split_first()
                 .ok_or_else(|| CliError::usage("export requires a dataset and --out path"))?;
-            let opt = Options::parse(flags, &["--out", "--top-k"], &[])?;
+            let opt = Options::parse(
+                flags,
+                &[
+                    "--out",
+                    "--top-k",
+                    "--task-id",
+                    "--top-ligands",
+                    "--modes-per-ligand",
+                    "--max-score",
+                ],
+                &["--sdf"],
+            )?;
             let out = opt
                 .values
                 .get("--out")
                 .ok_or_else(|| CliError::usage("export requires --out path"))?;
+            let task = opt.values.get("--task-id");
+            let ranked = opt.values.contains_key("--top-ligands");
+            let sdf = opt.switches.contains("--sdf");
+            if sdf && (!ranked || !out.ends_with(".sdf")) {
+                return Err(CliError::usage(
+                    "--sdf requires --top-ligands N --out NEW_FILE.sdf",
+                ));
+            }
+            if (task.is_some() && ranked)
+                || ((ranked || task.is_some()) && opt.values.contains_key("--top-k"))
+            {
+                return Err(CliError::usage(
+                    "choose only one of --task-id, --top-ligands or --top-k",
+                ));
+            }
+            let modes_per_ligand = opt
+                .values
+                .get("--modes-per-ligand")
+                .map(|raw| {
+                    raw.parse::<usize>().ok().filter(|&k| k > 0).ok_or_else(|| {
+                        CliError::usage("--modes-per-ligand requires a positive integer")
+                    })
+                })
+                .transpose()?;
+            let max_score = opt
+                .values
+                .get("--max-score")
+                .map(|raw| {
+                    raw.parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| CliError::usage("--max-score requires a finite number"))
+                })
+                .transpose()?;
+            if (modes_per_ligand.is_some() || max_score.is_some()) && !(ranked || task.is_some()) {
+                return Err(CliError::usage(
+                    "--modes-per-ligand and --max-score require a screen export (--task-id or --top-ligands)",
+                ));
+            }
+            if ranked || task.is_some() {
+                let selection = match task {
+                    Some(id) => screen::Selection::Task(id),
+                    None => screen::Selection::Top {
+                        count: usize::try_from(opt.unsigned("--top-ligands", 0, true)?)
+                            .map_err(|_| CliError::usage("--top-ligands exceeds platform limit"))?,
+                        sdf,
+                    },
+                };
+                let filter = screen::ExportFilter {
+                    modes_per_ligand,
+                    max_score,
+                };
+                return screen::extract(Path::new(root), selection, Path::new(out), filter)
+                    .map_err(CliError::execution);
+            }
             let top = usize::try_from(opt.unsigned("--top-k", u64::MAX, true)?)
                 .map_err(CliError::execution)?;
             result_dataset::export(Path::new(root), Path::new(out), top)
@@ -478,12 +520,6 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "atom-types" => atom_types(rest),
         "inspect-pdbqt" => inspect_pdbqt(rest),
         "inspect-prepared" => inspect_prepared(rest),
-        "inspect-input" => {
-            inspect_input::run(rest).map_err(|(code, message)| CliError { code, message })
-        }
-        "prepare-input" => {
-            prepare_input::run(rest).map_err(|(code, message)| CliError { code, message })
-        }
         "screen" => screen::run(rest).map_err(|(code, message)| CliError { code, message }),
         "score-complex" => score_complex(rest),
         "minimize" => minimize_cmd::run(rest),
@@ -529,6 +565,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     #[cfg(target_os = "linux")]
     println!("Single-seed dock Parquet: preview-1");
     #[cfg(target_os = "linux")]
+    println!("Screen result database: screen --result-db [--store-modes N], export SCREEN_DIR (--task-id ID | --top-ligands N) --out NEW_DIR (optional --resume from first screen run, no shards)");
     println!("Multi-task screen Parquet preview (screen --parquet-dir): available");
     #[cfg(target_os = "linux")]
     println!("Canonical fd-result-v1 TSV export (export DATASET_DIR --out NEW.tsv [--top-k N]): available for one chunk of dock tasks with primary ranked results per task (N is positive and applies per task). Canonical datasets have no SDF, PDBQT or screen export");
@@ -552,22 +589,8 @@ fn status(args: &[String]) -> Result<(), CliError> {
     );
     println!("CUDA local kernel mapping: selected internally and recorded per run");
     println!("Vinardo scoring profile (--scoring vinardo): available");
-    println!("Raw input gateway inspection (inspect-input): available");
+    println!("Input: externally prepared fdmol-v1 + PDBQT. Ligand packing: prepared-library build --fdmol-list PATH --out DIR");
     println!("Receptor-cached streaming screening CLI (screen): available");
-    println!(
-        "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ"
-    );
-    println!("External preparation adapter runner (prepare-input): available (no bundled adapter)");
-    println!("Native ligand preparation (prepare-ligand-native): SMILES and SDF to PDBQT and .fdmol; preparation report schema ferrumdock-native-ligand-preparation-v1");
-    println!("Native receptor preparation (prepare-receptor-native): PDB and mmCIF standard protein with Gasteiger-Marsili charges to PDBQT and .fdmol; preparation report schema ferrumdock-native-receptor-preparation-v1");
-    println!("Native complex preparation (prepare-complex-native): one PDB or mmCIF protein receptor and one SDF or SMILES ligand to separate PDBQT and .fdmol files. Report schema ferrumdock-native-complex-preparation-v1");
-    println!("Native preparation coverage: only supported chemistry is accepted and other input is rejected. These prepared inputs are separate from the restricted raw score-complex --native prototype");
-    println!("Native receptor retention options (prepare-receptor-native and prepare-complex-native, off by default): --allow-fixed-zinc or --allow-fixed-divalent-ions, --retain-edo-gol, --retain-sulfate, --retain-dms, --model-gol-oh and --retain-peg. PDB input with vina or vinardo scoring only, and not with --drop-hetero");
-    println!("Native V2000 observed stereo (prepare-ligand-native and prepare-complex-native, off by default): 3D V2000 SDF only. --observed-v2000-carbon-stereo covers coordinate-confirmed neutral carbon parity. --observed-v2000-phosphorus-stereo covers neutral all-oxygen P(V) parity and also requires explicit hydrogens, --hydrogens keep and vina or vinardo scoring");
-    println!("Native preparation cache (--cache-dir DIR on all three native preparation commands, off by default): verified content-addressed reuse of each prepared molecule");
-    println!("Native preparation prototype (score-complex --native): restricted explicit-H GLY PDB and 3D SDF, CPU direct Vina/Vinardo");
-    println!("Native prepared receptor side-chain members (receptor-sidechains): experimental CPU generation");
-    println!("Native prepared SMILES library (prepared-library build|inspect|verify): experimental. build uses bounded --prepare-workers N CPU threads, one by default, and writes rows in source order. A successful build produces a row result for each physical row and hard failures abort. Plain inspect opens the directory and manifest, inspect --row checks the containing shard and verify checks all shards. Prepared-library has no resume or screen intake");
     println!("Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available");
     println!("Dock initialization: random or seeded Halton (CPU and CUDA MC); CPU search supports distance restraints and diagonal preconditioning");
     println!("Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available");
@@ -587,7 +610,6 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!(
         "Screen scheduler: bounded prepared-input and output workers with nominal memory budgets"
     );
-    println!("CPU FP64 fixed-atom opt00 conformer minimization and sample-relative GeometryModel energies (minimize_geometry_fixed, relative_energy): library-only");
     println!("CPU FP64 joint side-chain refinement (JointSidechainOracle new_groups): the dock --ensemble-joint-refine CLI is CPU only and refines the ligand with one or two qualified single-chi SER, CYS, THR or VAL side chains, and counts attempted optimizer and oracle evaluations on rejected rows");
     println!("Automatic pocket proposal (dock --pocket auto): opt-in CPU Vina for 1 to 8 bounded enclosed receptor cavities with explicit MC start allocation");
     println!("Experimental steric-cooperative-v1 search supports one prepared Vina pair, one seed and 16 opt00 walkers on CPU or one CUDA device. Hard-reference promotion shares the search budget. CUDA uses resident epochs on 64-bit Linux. Screen is unsupported");
@@ -608,7 +630,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
     println!("Project license (D-015): {}", env!("CARGO_PKG_LICENSE"));
     println!(
-        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; release qualification (FD-013), plus CUDA-resident cooperative policy and two-sidechain CLI, and full PB2 cohort qualification of native preparation"
+        "Open gaps: sustained/dynamic and four-GPU runtime qualification; upstream Vina spline tables; AD4 screening and multi-seed or resident AD4 docking; release qualification (FD-013), plus CUDA-resident cooperative policy and two-sidechain CLI"
     );
     #[cfg(target_os = "linux")]
     println!("Canonical fd-result-v1 gaps: CUDA screen and CUDA multi-seed dock; LGA/CSA multi-seed dock and non-MC screen; sharded screen; screen --refine-direct none|minimize and --refine-top-k; minimize refinement; ensemble, score and minimize result adapters; multi-chunk datasets; SDF, PDBQT and screen export; default-schema cutover. Supported paths stay limited: dock with --refine-direct none has no final geometry check, and screen resume recovery is tested only at named journal checkpoints");
@@ -741,6 +763,11 @@ fn inspect_prepared(args: &[String]) -> Result<(), CliError> {
     println!("preparation_tool = {}", provenance.preparation_tool);
     println!("preparation_version = {}", provenance.preparation_version);
     println!("preparation_options = {}", provenance.preparation_options);
+    if provenance.role == MoleculeRole::Receptor {
+        if let Err(reason) = fd_chem::ad4::validate_prepared_charge_domain(&molecule) {
+            println!("AD4 charge domain rejected: {reason}");
+        }
+    }
     println!("typing_policy = {}", provenance.typing_policy);
     println!(
         "hydrogen_policy = {}",
@@ -814,7 +841,7 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
             "--center",
             "--size",
         ],
-        &["--native"],
+        &[],
     )?;
     if options.values.contains_key("--ad4-maps") {
         options
@@ -835,17 +862,6 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     let ligand_path = path("--ligand")?;
     let mode = options.choice("--mode", "direct", &["direct", "grid"])?;
     let scoring = options.choice("--scoring", "vina", &["vina", "vinardo", "ad4"])?;
-    let native = options.switches.contains("--native");
-    if native
-        && (!matches!(scoring, "vina" | "vinardo")
-            || mode != "direct"
-            || options.value("--backend", "cpu") != "cpu"
-            || options.values.contains_key("--ad4-maps"))
-    {
-        return Err(CliError::usage(
-            "--native requires CPU direct vina or vinardo scoring",
-        ));
-    }
     let profile: Profile = scoring.parse().map_err(CliError::usage)?;
     let (resolved, ordinal) = resolve_pose_operation(&options, Operation::Score, profile)?;
     if let Some(prefix) = options.values.get("--ad4-maps") {
@@ -880,11 +896,6 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
         center,
         size,
     };
-    if native {
-        let (receptor, ligand) = prepare_input::load_native_score_pair(receptor_path, ligand_path)
-            .map_err(|(code, message)| CliError { code, message })?;
-        return score_analytic(&receptor, &ligand, resolved, ordinal, geometry, true);
-    }
     let receptor = load_molecule(receptor_path)?;
     let ligand = load_molecule(ligand_path)?;
     if scoring == "ad4" {
@@ -898,7 +909,7 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
             (resolved.request.backend == Backend::Cuda).then_some(ordinal),
         );
     }
-    score_analytic(&receptor, &ligand, resolved, ordinal, geometry, false)
+    score_analytic(&receptor, &ligand, resolved, ordinal, geometry)
 }
 
 struct ScoreGeometry {
@@ -913,7 +924,6 @@ fn score_analytic(
     resolved: capability::Resolved,
     ordinal: i32,
     geometry: ScoreGeometry,
-    native: bool,
 ) -> Result<(), CliError> {
     let scoring = resolved.request.profile.label();
     let mode = resolved.request.mode.label();
@@ -992,23 +1002,6 @@ fn score_analytic(
         println!("local_optimizer_iterations = 0");
     } else {
         println!("CPU molecular scoring reference — not docking or an established Vina affinity");
-    }
-    if native {
-        println!("preparation = {}", receptor.provenance.preparation_version);
-        println!(
-            "receptor_preparation_policy = {}",
-            receptor.provenance.preparation_options
-        );
-        println!(
-            "ligand_torsion_policy = {}",
-            ligand.provenance.preparation_options
-        );
-        println!(
-            "receptor_source_sha256 = {}",
-            receptor.provenance.input_sha256
-        );
-        println!("ligand_source_sha256 = {}", ligand.provenance.input_sha256);
-        println!("partial_charges = unavailable");
     }
     println!("scoring = {scoring}");
     println!("evaluation_mode = {mode}");

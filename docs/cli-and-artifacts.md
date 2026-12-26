@@ -19,13 +19,14 @@ candidate generation, parent selection and the search ledger.
 | --- | --- | --- |
 | `status` | Reports implemented capabilities and CUDA build status without probing hardware. | Text report on stdout. |
 | `doctor [--backend cpu\|cuda] [--device-ordinal N] [--smoke] [--json]` | Checks visible devices against the embedded PTX target. CPU selection skips the CUDA loader. Only an explicit smoke requests a context, module and one numerical pair. | Text or `fd-doctor-v1` JSON on stdout. Default discovery reports an absent driver with exit 0. Explicit CUDA or smoke failure exits 1. Invalid arguments or an out-of-range visible ordinal exit 2. |
+| `inspect-results` | Inspect a preview or canonical dataset. | Dataset summary on stdout. |
+| `validate-results` | Validate a stored dataset. | Pose count on success. |
+| `export` | Export supported dataset formats. | Preview SDF, PDBQT or TSV; canonical single-chunk dock TSV. |
 | `atom-types` | Lists raw AutoDock labels and explicit Vina XS parameters separately. | Type tables on stdout. |
 | `inspect-pdbqt PATH` | Validates atom records and serial uniqueness. Rejects `MODEL` containers and skips topology records. | Atom counts and charge summary on stdout. |
 | `inspect-prepared PATH` | Imports an `fdmol-v1` manifest and its PDBQT, validating the declared graph, torsion tree and provenance. | Molecule and atom-map diagnostics with assigned XS types on stdout. |
-| `inspect-input PATH` | Inspects PDB, PDBQT, SDF (V2000/V3000), mmCIF (`_atom_site`) or single-frame XYZ. Applies the selected inspection policy where applicable. | Text or `--json` diagnostics on stdout. |
-| `prepare-input` | Runs an explicitly selected external adapter and validates its prepared output for the requested receptor or ligand role. | `molecule.fdmol` (`fdmol-v1`) and its referenced PDBQT in `--out-dir`. Text or `--json` provenance and cache key on stdout. |
-| `prepare-ligand-native` | Prepares one ligand in Rust from a supported 3D SDF record, 2D SDF record or SMILES string. | `ligand.fdmol` (`fdmol-v1`), `ligand.pdbqt` and `preparation.json` (`ferrumdock-native-ligand-preparation-v1`) in `--out-dir`. |
-| `score-complex` | Scores a prepared input pose. [`--native`](workstreams/29f-native-preparation-pipeline.md#c1-cpu-direct-prototype) exposes the narrow native chemistry prototype. Vina and Vinardo support direct and grid evaluation on CPU and CUDA. AD4 supports CPU direct, CPU grid (including imported AutoGrid maps), and CUDA direct. | Score components and scoring metadata on stdout. |
+| `prepared-library` | Pack a list of externally prepared ligand manifests, inspect or verify the library. | Library directory or inspection report. |
+| `score-complex` | Scores a prepared input pose. Vina and Vinardo support direct and grid evaluation on CPU and CUDA. AD4 supports CPU direct, CPU grid (including imported AutoGrid maps), and CUDA direct. | Score components and scoring metadata on stdout. |
 | `minimize` | Locally optimizes the input pose using Vina or Vinardo on CPU direct/grid or CUDA grid with opt00–opt03. AD4 supports CPU direct and experimental CUDA grid with opt00. | `poses.pdbqt`, `poses.sdf` and `manifest.json` in a new run directory. CPU direct AD4 writes `fd-minimize-direct-v1`. Other routes write `fd-minimize-v1`. |
 | `plan` | Validates a design-only docking configuration as a dry run. | Plan on stdout. |
 | `score-pair` | Evaluates one CPU reference pair using manual radii/features, explicit XS types, or explicit AD4 types with `--ad4`. | Pair energy and derivatives on stdout. |
@@ -35,23 +36,7 @@ candidate generation, parent selection and the search ledger.
 
 ### Inputs, execution and exit codes
 
-- `inspect-input` reports unresolved preparation-policy choices with exit 2.
-  XYZ reports `inspected-only` and skips preparation policy enforcement.
-  Inspection writes no prepared files. `prepare-input` uses
-  `fd_chem::prep_adapter` and invokes `<exe> <args...> <input> <output dir>`
-  directly. The CLI requires valid output of the requested role and matching
-  source non-hydrogen element sequence for PDB, mmCIF, SDF or XYZ. It rejects
-  multi-model, alternate-location and multi-record inputs. The adapter owns
-  chemistry decisions.
-  The standalone `tools/prepare_input.py` takes a different CLI and validates
-  its results with `inspect-prepared`. [Standalone bridge](raw-preparation-bridge.md)
-- `score-complex --native --receptor GLYCINE.pdb --ligand LIGAND.sdf`
-  opts into fixed-pose CPU direct Vina/Vinardo scoring. It accepts an
-  explicit-H zwitterionic glycine PDB and a single neutral, acyclic
-  explicit-H 3D SDF record with only C, O and H and single bonds.
-  The result includes the source digests and preparation and torsion policy IDs.
-  An unsupported source or scoring request exits 2.
-  [Native prototype scope](workstreams/29f-native-preparation-pipeline.md#c1-cpu-direct-prototype)
+- Molecular commands require externally prepared inputs. `inspect-pdbqt` checks records, not chemical completeness. `inspect-prepared` checks the paired `fdmol-v1` and PDBQT.
 - `dock` takes prepared receptor and ligand `.fdmol` paths and an explicit box
   supplied with `--box-json` or with `--center` and `--size`.
   For grid docking, optional `--seeds S1,S2,...` (unique list, mutually exclusive with `--seed`
@@ -111,6 +96,7 @@ candidate generation, parent selection and the search ledger.
     penalty enters the search objective only (`constraint_penalty`), never the
     reported score or `--refine-direct`. The manifest `configuration` records
     `restraint_count` and `restraints_sha256` (SHA-256 of the file bytes).
+    See [final distance windows](#final-distance-windows) for opt-in filtering.
   - `--init-sampler random|halton` (default `random`). `halton` replaces random
     starts with a deterministic scrambled Halton cohort seeded by `--seed`,
     sized to the strategy (`mc` chains, `lga` population, `csa` bank), inside
@@ -122,7 +108,14 @@ candidate generation, parent selection and the search ledger.
     `opt01` only); the accepted point comes from the evaluation cache, so a solve
     never exceeds its evaluation budget and all evaluations are counted. Recorded as `precondition`.
   For host-controlled CUDA local solves, `--cuda-mapping block` uses 128
-  threads per pose with `opt00` or `opt01`. Auto considers thread mapping for
+  threads per pose with `opt00` or `opt01`. This explicit experimental
+  mapping reserves an incident-pair index per workspace (four bytes per
+  atom plus eight per pair plus four bytes) and sums contributions in
+  ascending pair order per atom. This replaces unordered updates that led
+  to divergent repeat solves on 1HSG. Trajectories can differ from older
+  builds or other mappings; [repeat measurements](resident-throughput.md)
+  are not a cross-device guarantee. Resident MC rejects block mapping.
+  Auto considers thread mapping for
   all solvers and warp mapping for `opt00` and `opt01`. If no permitted
   mapping fits the host resource estimate, local search fails before launch.
   CUDA manifests record the SHA-256 of the executable's bundled PTX under
@@ -166,6 +159,12 @@ candidate generation, parent selection and the search ledger.
   devices. The `--device-budget-mib` (default 4096 MiB) and `--max-inflight`
   are per worker on the CUDA shard path. Credits estimate scheduler usage.
   Observed RSS and free VRAM require separate measurement.
+  For concurrent resident MC, the host refills each independent stream after
+  settling that stream's prior chunk and observing its candidates. A FIFO
+  keeps round/slot observation order. This does not change the archive
+  boundaries, scientific quota, or number of allowed proposals. See the
+  [same-receptor benchmark](external-benchmark-runner.md#same-receptor-stream-comparison)
+  for the opt-in 16-task window and alternate warp kernel.
   `screen` also accepts `--refine-direct none|rescore|minimize` and
   `--refine-top-k N` (same semantics as `dock`, running the declared CPU
   direct post-refinement stage after CPU or CUDA grid search; `--refine-top-k` requires
@@ -182,7 +181,29 @@ candidate generation, parent selection and the search ledger.
   `refine_direct_ms` and `write_ms`; stages that did not run are 0.
   [Prefetch](prepared-prefetch.md),
   [Output worker](output-worker.md), [Device runtime](multi-device-runtime.md)
-- `prepare-input` publishes only to new paths.
+
+#### Vina 1.2.7 reference example (not a product subcommand)
+
+`cargo run --release --locked --offline -p fd-cli --example vina127_reference -- FIXTURE --chains 8 --seed 42 --dock-only --vina-finalize`
+uses the [reference docking finalizer](../benchmarks/results/vina127_reference/FINALIZE.md).
+It reports the actual wall energy, counts out-of-box poses, and identifies
+poses beyond the comparison energy range. A successful run is not a guarantee
+that every pose is in-box. Without `--vina-finalize`, any penalized pose still
+fails the probe. For CPU-only [upstream arithmetic](../benchmarks/results/vina127_reference/CPP_SEARCH.md),
+add `--cpp-search` instead of `--cpp-order`. This changes table rounding,
+accumulation order and the internal search coordinate convention, not the
+published atom order or relative translation convention. None of these
+options changes `dock` or `screen`.
+
+For the [wide search study](../benchmarks/results/vina127_reference/WIDE.md),
+use `--resident-cuda 0 --chains 384 --steps 40 --mapping warp32` with the
+same docking finalizer. The limit is 1,024 chains per independent search,
+4,096 across a resident batch. `--seed-count` runs independent searches,
+not one pooled archive. `--best-only` requires resident CUDA and sets
+`search_policy=experimental-best-only-v1 reference=false`: each chain runs
+Save on apparent improvements only and retains one best Save minimum. This
+changes the trajectory, not just the number of results. Final cross-chain
+merge and CPU direct refinement remain unchanged.
 
 #### Private resident MC audit
 
@@ -315,55 +336,203 @@ and final device value-only evaluations appear separately from the solver
 cap. This experimental path requires CUDA and terminates with an error
 before artifact publication if the device or evaluation fails.
 
-#### Native ligand preparation
+#### Prepared ligand storage
 
-`ferrumdock prepare-ligand-native` requires `--out-dir DIR` and one input.
-Use `--sdf PATH` for one 3D record, with `--sdf-version v2000|v3000` to
-override format detection. Use `--sdf PATH --2d` or `--smiles TEXT` to embed
-one conformer. `--seed N` controls embedding and defaults to 0. For 3D SDF,
-`--hydrogens keep` is the default and `--hydrogens complete` adds missing
-hydrogens within the supported valence rules. Use `--overwrite` to replace
-existing output files. The command validates the prepared ligand by reloading
-`ligand.fdmol` and its referenced `ligand.pdbqt`.
-[Native ligand scope](workstreams/29a-native-ligand-preparation.md),
-[Embedding scope](workstreams/29c-native-distance-geometry.md#native-library-implementation)
+```sh
+# From a directory containing externally prepared ligand pairs:
+printf '%s\n' a/ligand.fdmol b/ligand.fdmol > paths.txt
+ferrumdock prepared-library build --fdmol-list paths.txt --out library
+ferrumdock prepared-library inspect library --row 0
+ferrumdock prepared-library verify library
+```
 
-The PDBQT export rounds each coordinate to three decimal places in Å and
-each partial charge to three decimal places in elementary charge units.
-Atom records follow torsion-tree traversal, starting with `ROOT` and
-continuing through nested `BRANCH` blocks. Serials are one-based indices in
-prepared atom order. Use serials to identify atoms across the artifacts.
-The `preparation.json` sidecar records the source kind and digest, preparation
-options, charge model, atom and torsion counts, native and written partial
-charge sums, and SHA-256 digests of both ligand files.
+Paths are relative to the list's directory, one printable ASCII `.fdmol` path
+per line. Blank lines, `..`, duplicate paths and symlinked members fail the
+build. Each referenced PDBQT must be relative to its manifest. The destination
+must not exist. Keep inputs stable during packing. Limits: 16 MiB list, 100,000
+rows, 4,096 bytes per path, 2 GiB pack; each ligand has the prepared ensemble
+limits (16 MiB manifest, 8 MiB PDBQT, 1,024 atoms and 64 active branches).
 
-`--scoring` selects `vina` (default), `vinardo` or `ad4`. Native AD4 export
-requires the validated `RdkitGasteiger12V1` charge domain and rejects
-`ApproximateSigmaV1` charges. Vina and Vinardo exports with approximate charges
-carry a charge-domain `REMARK` in the PDBQT bytes covered by the `fdmol-v1`
-input digest. AD4 scoring rejects such an input using the PDBQT marker, even
-when `preparation.json` is absent.
-[Partial-charge reference and AD4 scope](workstreams/29a-native-ligand-preparation.md#partial-charge-reference-and-ad4-scope)
+`fd-prepared-library-v2` stores the exact paired bytes in list order and
+indexes their offsets and SHA-256 digests. `inspect` checks metadata and pack
+layout, `--row` checks a zero-based member, and `verify` validates every
+member without reopening the source files. Hashes detect accidental damage,
+not malicious replacement. Rebuild from prepared pairs, not from retired v1
+SMILES snapshots. `dock` takes paths. Reuse a prepared receptor file directly;
+no receptor database is needed.
 
-#### Prepared ligand conformers
+#### Screen from a packed library
 
-`ferrumdock conformers --ligand-ensemble reference.fdensemble --out-dir generated`
-samples torsions in one validated ligand member. Supply `generated/ligand.fdensemble`
-to the existing ensemble docking command with a receptor ensemble in the same
-frame and box. Use a new output directory. `--count` (default 8, maximum 32)
-includes the reference. `--seed` defaults to 1.
+```json
+{"schema_version":"fd-screen-manifest-v1","tasks":[
+  {"task_id":"hit-a","receptor":"receptor.fdmol","ligand_row":0,"box_json":"box.json"},
+  {"task_id":"hit-b","receptor":"receptor.fdmol","ligand_row":1,"box_json":"box.json"}
+]}
+```
 
-The command preserves the reference PDBQT bytes, canonical atom map, state,
-frame, preparation metadata and torsion tree. For each attempted candidate
-it derives a separate random stream from the seed and attempt number, rotates
-only declared torsions, then validates the coordinates at output precision.
-It checks bond geometry, stereo, and the 0.5 Å nonbonded collision floor.
-Retention requires at least 0.5 Å heavy-atom RMSD after proper rotational
-alignment under every exact stereo-constrained graph permutation. Sampling
-stops after eight attempts per requested additional member. The manifest
-records the attempt, rejection, retained and shortfall counts. This procedure
-samples starts for docking. It supplies no isolated force-field energy,
-ring-pucker sampling, hydrogen addition or SMILES embedding.
+```sh
+ferrumdock screen --manifest tasks.json --ligand-library library --backend cpu --out-dir run --resume
+```
+
+`--ligand-library DIR` is a CLI path, relative to the working directory. All
+entries must use a zero-based `ligand_row` instead of `ligand`. Task order and
+IDs come from the screen manifest, not the library. Rows can be reused with
+different receptors or seeds. One library per invocation. The separate
+`--parquet-dir` datasets are not supported with packed input; `--result-db` is. No ligand files are extracted. The reader retains
+the library index and open pack, and checks both payload hashes before parsing
+each requested row. A `prepared-library.pack#row=N` label identifies the
+source in artifacts. Keep both library files immutable for the run. Corruption
+is fatal, not a committed preparation failure. Resume additionally verifies
+selected bytes during request planning and binds the index digest, ordinal
+and pack path. The manifest and index still consume host memory; this is
+on-demand payload loading, not constant-memory planning for one million tasks.
+
+`python3 benchmarks/prepared_scale.py library --target 100000 --out inventory.json`
+checks byte-level duplicates and shortfalls across one or more library directories.
+The offline tool uses temporary SQLite storage and does not establish chemical
+uniqueness or add a runtime dependency to FerrumDock.
+
+#### Resident GPU profiling
+
+Add `--profile-stages` to a resident GPU `screen` to include owner-thread
+intervals in `batch_manifest.json` → `stage_profile_ms`. For the pooled path,
+`resident_plan`, `resident_setup`, `resident_submit`, `resident_wait_snapshot`
+and `resident_finalize` measure planning, workspace/input setup, submission,
+waiting plus host snapshot reconstruction, and final selection/release.
+`resident_workspace` (allocation or rebind), `resident_starts` (pose and seed
+specifications) and `resident_init` (initialization including transfer) are
+subsets of setup. `resident_no_pending` counts gaps between the last successful
+snapshot settlement and starting a new enqueue when this owner had no pending
+MC handles. It excludes startup and shutdown, and overlaps other fields.
+`resident_candidate_selection` measures candidate processing. `resident_tail`
+overlaps those intervals: first permanently vacated slot to wave drain.
+`resident_between_calls` measures the host gap between adjacent pooled calls
+within the same worker loop, excluding first and last edges.
+`threaded_submit_call` spans job submission through return from the channel
+send, including any blocking. `output_submit_to_writer_start` starts at the
+same submission timestamp and ends when the writer begins handling that job.
+`writer_finish_to_ack` sums each finished job's wait until the owner begins
+acknowledgement; concurrent waits can add up to more than wall time.
+`writer_commit_ack` covers owner-side commit and pipeline `finish_write`,
+including applicable durability barriers, not just sync time.
+`result_db_append` measures artifact-bearing writer appends, including lock
+wait and any checkpoint writes, excluding the later checkpoint sync.
+
+With `--resume --profile-stages`, `recovery_profile` adds per-invocation
+`count` and cumulative `ms` for sampled operations, not prior replayed work.
+`journal_{intent,observe,seal,commit}_sync` time only event-file `sync_all`
+(one observation barrier can cover a whole wave); `checkpoint_sync` times
+only dirty checkpoint `sync_data`. These exclude initial header, task files,
+directories and final publication. `verify_inputs` counts actual pre/post
+identity checks. `admission_intent` includes idempotent admission retries,
+`db_observe_group` includes group writing and sync after acquiring the journal
+lock, and `writer_recv` measures blocking-mode receives, not queue age.
+These overlap other counters. The manifest is frozen before the final event;
+resuming a finalized run leaves its original measurements intact. Absent keys mean
+no corresponding sample. Worker intervals may overlap. **Do not sum the fields
+or read them as GPU idle time.** See the [measurement plan](resident-throughput.md).
+
+#### Screen progress
+
+Add `--progress` to `screen` to print a start line, updates on task results
+at most once every five seconds, and a final line on stderr after publication.
+Counts cover this run's shard. Failed counts include cancellations; `reused`
+counts verified prior outcomes, including failures. `eta_s` estimates remaining
+task time from new terminal outcomes only. It is initially unknown and excludes
+final publication costs. Long tasks may cause gaps. Progress is off by default,
+can change across resume and is not a completion marker or a journal identity.
+
+#### Compressed screen results
+
+```sh
+ferrumdock screen --manifest tasks.json --ligand-library library --backend cpu \
+  --num-modes 9 --result-db --store-modes 3 --out-dir run-db
+ferrumdock export run-db --task-id hit-a --out extracted-hit-a
+ferrumdock export run-db --top-ligands 100 --out shortlist
+ferrumdock export run-db --top-ligands 100 --sdf --out hits.sdf
+```
+
+For a CPU or CUDA screen, `--result-db` replaces `tasks/` with one
+Zstd-compressed `results.parquet` alongside `batch_summary.tsv` and
+`batch_manifest.json`. This is an artifact table, **not** the canonical
+`fd-result-v1` or preview dataset. `--store-modes N` is a positive cap applied
+**after** search, diversity selection and requested direct refinement. Omit
+it to store all returned poses. It cannot increase `--num-modes` or restore
+discarded poses. The search effort and requested number of modes remain in
+the embedded manifest; `modes_written` counts retained poses.
+
+Join by `task_id`, not physical row order. Each task has `status`,
+`failure_kind`, `message`, nullable `best_score`, `modes_written`,
+`total_evaluations` and nullable UTF-8 `poses_sdf`, `poses_pdbqt`, `scores_tsv`,
+`manifest_json`. Completed rows carry all four texts. `no_valid_pose` carries
+only scores and diagnostics; other failures have no artifacts. The summary
+output directory is blank and batch `artifact_dir` is null. A completed
+batch with failures still returns nonzero. Use `export --task-id` on trusted
+local output to extract the stored files into a new directory. Keep the
+original batch receipt: extraction checks the database SHA-256 before reading
+Parquet. This is an integrity check, not authentication. Extraction scans the
+file and does not accept `--top-k`.
+
+For a separate retry, repeat the original `screen --result-db --resume`
+command with `--retry-failed PREVIOUS_DIR` and a **different, separate**
+`--out-dir NEW_DIR`. The previous run must be finalized, not a partial run.
+Its journal, published summary, manifest and DB are verified read-only. Keep
+all inputs, paths, executable and effective settings unchanged. Only `failed`
+rows (including no-valid-pose) are run anew, in input order with original IDs,
+seeds and budgets. Completed and cancelled rows are excluded. No failures
+means no new run. Repeating the retry command resumes the child; its receipt
+records the parent journal head. This is additional work, not an in-place
+repair or result merge. Unchanged invalid inputs can fail again. For fixed
+inputs start a new screen instead.
+
+With `--top-ligands N --sdf --out NEW_FILE.sdf`, the output is one new file
+outside the screen. It contains **every stored mode** of each selected task,
+in task rank then stored mode order. The original SDF data and scores are
+retained with `FD_TASK_ID`, `FD_TASK_RANK` and `FD_MODE` added (one-based
+rank and mode). Allow temporary space for the selected SDF data plus output.
+
+`export SCREEN_DIR --top-ligands N --out NEW_DIR` selects up to N completed
+**tasks**, ordered by ascending stored `best_score` (full precision, then
+lexicographic task ID). It excludes failures and rejects an empty selection.
+`index.tsv` lists rank, task ID and score; `tasks/<id>/` contains the four
+original files with all **stored** poses. Use a fresh destination outside the
+screen directory. This does not rerank poses or deduplicate molecules: for a
+ligand ranking, use one task per ligand and a comparable receptor, search box
+and scoring protocol. Multiple seeds of a ligand count separately. Don't
+combine this flag with `--task-id` or canonical `--top-k`.
+
+Start in a fresh directory on a filesystem supporting hard links. For restart
+support, add `--resume` **from the first invocation** and repeat the same
+command with the **same executable bytes**. Keep a copy outside the build
+output directory if you plan to recompile while the screen runs: a different
+binary digest is rejected even with identical arguments. A plain DB run
+cannot be upgraded in place. This adds a journal and
+one temporary uncompressed checkpoint containing stored task artifacts. Allow
+space for both the checkpoint and the DB. Before launching pending work, the
+coordinator verifies each committed span against its journal digest and
+rebuilds the Parquet writer. DB mode skips per-task staging directories.
+A database search wave syncs its individually framed search observations
+together before dispatching any of those outputs. The first seal after an
+append syncs all outstanding checkpoint bytes under the writer lock. A
+worker reply alone is not a durable commit or permission to release credits.
+Attempt intents still sync individually. For `--result-db --resume`, the
+coordinator collects up to 32 already-ready replies without waiting to fill
+a group. It syncs dirty checkpoint bytes under one writer lock, then writes
+one hash-chained `db_commit` frame per row in reply order. One journal sync
+covers the group before progress or credit release. A later worker error
+or stale reply does not discard the valid prefix. A group is not an atomic
+transaction: after interruption, any complete verified prefix can be reused.
+File-based runs still seal, publish the task directory, then commit separately.
+Uncommitted attempts can run again; this does
+not resume a partially completed MC trajectory. The staged DB digest is
+committed before no-replace publication. After finalization the checkpoint
+is removed; keep the journal for verified replay. The three-file counts and
+timing for plain DB runs do not include this optional recovery path.
+No shards, `--overwrite`, `--parquet-dir` or `--result-schema`.
+The writer buffers up to 1,024 rows or 8 MiB of text per group; a larger
+row gets its own group (256 MiB row limit). Buffer/codec allocations are not
+measured RSS. A database I/O failure aborts publication. A killed process
+can leave a temporary file; only consume the DB with its final batch manifest.
 
 #### Multi-pocket `dock` on prepared inputs
 
@@ -521,7 +690,7 @@ and `--energy ID VALUE` rows.
 
 With RDKit 2026.9.3 and Meeko 0.8.0, ligand mode accepts
 `--etkdg ATTEMPTS --source-sdf SDF --preparation-json JSON`. It verifies the
-source and atom map from `prepare_input.py`, uses seeded ETKDGv3 and MMFF94,
+source and atom map from the external preparation record, uses seeded ETKDGv3 and MMFF94,
 and records generator outcomes. The Rust runtime consumes the prepared
 bundles directly. Pass the two manifests to `dock` with a new output directory:
 
@@ -647,6 +816,32 @@ and implementation gates.
 Exit 0 indicates success. Exit 1 covers execution failures, including a demo
 that fails to converge and a docking search with `no_valid_pose`. Exit 2 covers
 usage and validation errors.
+
+### Final distance windows
+
+`dock --backend cpu --restraints-json windows.json --refine-direct minimize
+--require-restraints` requires one prepared Vina or Vinardo pair, `--seed` or its
+default and a nonempty file. Omit seed lists, `--num-seeds`, Parquet, ensembles
+and pocket sets. Example file for the prepared 3ptb serials (illustrative
+geometry only, not a binding hypothesis):
+
+```json
+{"schema":"fd-restraints-v1","restraints":[
+  {"ligand_serial":1,"receptor_serial":1,"lower_angstrom":5,"upper_angstrom":12,"force_constant":10},
+  {"ligand_serial":1,"point":[-2,13,15],"lower_angstrom":0,"upper_angstrom":5,"force_constant":2}
+]}
+```
+
+The existing grid search uses the sum of the flat-bottom penalties. Direct
+minimization removes those penalties. A rejected minimization cannot fall back
+to the guided start. Test every inclusive interval on final FP64 coordinates
+before file rounding, even at zero weight. Only box-feasible survivors enter
+clustering, ranking and direct intramolecular reference selection. If none
+survive, exit 1 with `no_valid_pose`, an empty score table and no pose files.
+The configuration hash includes `require_restraints=true`; effort records
+`restraint_release_rejected`, `restraint_outside_windows` and
+`restraint_inside_windows` before final mode selection. This is a distance
+filter, not a chemical interaction classifier or SMARTS search.
 
 ### Population diversity on CUDA
 
@@ -967,8 +1162,8 @@ with each score.
 ### Build receipt
 
 A run manifest (`fd-dock-run-v1`) has a `build` object, `fd-build-receipt-v1`,
-that identifies the host binary. It does not enter `config_sha256`, `run_id` or
-the native preparation cache key. Unknown values are `null`.
+that identifies the host binary. It does not enter `config_sha256` or
+`run_id`. Unknown values are `null`.
 [Receipt writer](../crates/fd-cli/src/manifest/build_receipt.rs),
 [build script](../crates/fd-cli/build.rs)
 
@@ -976,7 +1171,7 @@ the native preparation cache key. Unknown values are `null`.
 | --- | --- |
 | `executable_sha256` | SHA-256 of the file behind `/proc/self/exe`. This is the authoritative binary identity. |
 | `build_id` | SHA-256 over the source, compiler, target, profile and numeric-flag fields below. It excludes `source_revision`, `source_dirty` and `executable_sha256`. |
-| `source_sha256` | Workspace `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, the six crates' manifests, sources, data and build scripts, the two device ABI modules compiled into the host (`ad4_abi.rs` and `neighbor_abi.rs` in `device/fd-cuda-kernels/src`), and the bundled PTX. No other device source is covered. |
+| `source_sha256` | Workspace `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, the six crates' manifests, sources, data and build scripts, the three device ABI modules compiled into the host (`ad4_abi.rs`, `neighbor_abi.rs` and `vina127_abi.rs` in `device/fd-cuda-kernels/src`), and the bundled PTX. No other device source is covered. |
 | `source_revision`, `source_dirty` | Labels the packager supplies through `FD_BUILD_REVISION` and `FD_PACKAGE_DIRTY`. The build checks their form, not their truth, and runs no Git command. |
 | `rustc_vv_sha256` | SHA-256 of the complete `rustc -vV` output. It separates compilers that share a release string. |
 | `rustc_release`, `rustc_commit_hash`, `llvm_version` | Fields copied from that output. The commit hash is `null` when rustc reports none or `unknown`. |
@@ -1020,6 +1215,82 @@ The batch manifest counts ragged launches. Each task's `cuda_execution`
 identifies the kernel actually used.
 
 For benchmarking and replay, `--cuda-mapping` pins the mapping policy and
+For `dock --backend cuda --policy-preset steric-cooperative-v1` with an
+explicit search evaluation budget, `--benchmark-steric-re8` selects a separate
+`experimental-steric-cooperative-re8-v1` execution. One seed only; no lineage,
+Parquet or serial promotion control. Alternating adjacent pairs exchange at
+8-proposal boundaries within each epoch, continuing parity across the checkpoint.
+Each eligible pair spends two joint evaluations, even on invalid destinations;
+these are neither local solves nor new output candidates. The device retains
+current walkers and the host sees hard candidates via local solves and hard
+promotion only. Exchange launches and traffic are included in interval totals.
+
+`screen --ordered-pair-gradients` selects the experimental four-warp
+`ordered-pair-warp4-per-chain` kernel for ordinary CUDA `--resident-mc`
+with explicit `--optimizer opt00`. Do not combine with `--ragged-mc` or
+an `FD_CUDA_MC_WARPS_PER_BLOCK` override other than `4`. The option records
+its own mapping and resume identity. It orders FP32 intramolecular gradient
+additions within each tile; it does not guarantee identical output to the
+atomic path. Even a singleton tail uses the ordered mode of the same warp entry.
+
+`screen --backend cuda --resident-mc --optimizer opt01 --opt01-trial normalized-3`
+selects the experimental resident L-BFGS comparison. Use `1`, `3`, `5` or `7`
+for unmodified Armijo with that history, or prefix the number with `normalized-`
+to set the first trial step to `max(initial_step / g, min_step)` only when
+`g > 1`, where `g` is the initial chart gradient norm (translation in Å,
+rotation and torsions in radians). This is not a per-coordinate displacement
+bound. Both arms use four warps per block and atomic pair gradients via the
+pooled launch path, including singleton tails. Compare `3` to `normalized-3`,
+not to omitted `--opt01-trial`, which permits automatic dispatch and solo launches. Do not combine with ragged MC, ordered gradients or a warp override
+other than `4`. Each setting has a distinct resume identity and task mapping;
+batch configuration records `opt01_history` and `opt01_normalized_first_trial`.
+Prefix either trial with `rechart-` (e.g. `--opt01-trial rechart-7` or
+`rechart-normalized-7`) for a single conditional rotation-chart reset per
+local solve. After an accepted update within 0.001 rad of the rotation
+limit, if at least two evaluations and an iteration remain and the gradient
+has not converged, compose the current rotation into the base quaternion.
+Keep the translation and torsion coordinates, charge a fresh energy/gradient
+evaluation, and clear the L-BFGS history. No new first-step normalization
+is performed. `opt01_rechart` records the policy, not a reset count.
+No change to tolerances, iteration/evaluation limits or defaults.
+
+`screen --resident-streams 16|32|64|128` is an experimental per-owner
+submission limit for non-ragged CUDA `--resident-mc`. The default cap is 16;
+an explicit value must fit `--max-inflight` (default 4). Neither setting
+reserves VRAM or overrides the device byte budget. `resident_stream_limit`
+records the cap. `batches.peak_pending_chunks` counts submitted, not yet
+collected handles for pooled waves, not simultaneous execution on the SMs.
+`batches.peak_estimated_workspace_bytes` counts the largest active pooled
+wave's workspace charge, including retained allocation slack, not grids,
+CUDA context, or measured VRAM. Both peaks are maxima across owners, not
+sums, and exclude the non-pooled singleton path. The explicit flag is part
+of the resume identity.
+
+`screen --dynamic-slots` is an experimental scheduling option for ordinary
+CUDA `--resident-mc` (not `--ragged-mc`). Up to twice the stream limit (32
+by default) can be staged within the inflight and device byte limits.
+A completed stream can admit another staged group without
+waiting for the remaining streams. The owner scans for a ready snapshot before
+blocking on the oldest; it still synchronizes and validates each snapshot before
+reading it. `batches.slot_refills` counts launches of staged replacement groups;
+`batches.ready_bypasses` counts out-of-FIFO selections. These are neither
+additional proposals nor counts of reused allocations. All staged slots stay
+charged through the wave. No new input is fetched mid-wave.
+
+For ordinary `screen` inputs, consecutive preparations on one worker can share
+an immutable receptor while a previous task still holds it. The loader rereads
+both files and checks the actual manifest and PDBQT digests before reuse. A
+path or declared digest alone never qualifies. Each task still carries a full
+receptor memory charge. This does not retain idle receptors, share CUDA handles,
+or change grid cache statistics. Parquet capture uses separate snapshots.
+
+`screen --reuse-workspaces` is an experimental CUDA `--resident-mc` option
+for non-ragged MC. It retains settled stream allocations across dispatches on
+one owner, reuploads ligand descriptors and reseeds every chain. A larger
+slot retains its original byte charge against both group and device limits.
+`batches.workspace_reuses` counts successful rebindings, not faster launches.
+The 248-input sorted pilot did not demonstrate a speedup.
+
 `--ragged-mc` forces the mixed-layout dispatch. Combining `--ragged-mc` with
 `--resident-mc` keeps the RNG, current and best poses, and effort counters on
 the GPU. That controller uses a different RNG stream. It supports BFGS and
@@ -1061,40 +1332,6 @@ transactional. Protect existing output by default and require an explicit
 overwrite policy. Validate output paths derived from task IDs rather than using
 raw molecule names as paths.
 
-On Linux, preparation output files are opened with
-`O_NOFOLLOW | O_NONBLOCK` and checked as regular files. The preparation runner
-checks descriptor containment and bounded private file-backed I/O. External AI
-scoring subprocesses are not supported. Executables run with the caller's
-permissions. See the [preparation runner](../crates/fd-chem/src/prep_adapter.rs)
-for the current timeout and output-limit behavior.
-
-`prepare-input` checks destination directories by `(dev, ino)`.
-It stages each file as a `create_new` (`0o600`) temp file next to its
-destination, writes and syncs it, then publishes the PDBQT and then
-`molecule.fdmol` with an atomic no-clobber `std::fs::hard_link`, so a partial
-file is never visible at the destination. The staged descriptor stays open
-until the guard drops. It takes each published file's `(dev, ino)` from the
-staged inode and records it for rollback immediately. `publish()` reopens
-with `O_NOFOLLOW | O_NONBLOCK` and checks `(dev, ino)` and `/proc/self/fd`
-root containment (`descriptor_inside`) before verifying bounded descriptor
-reads byte-for-byte against the in-memory adapter output already validated by
-`prepare_molecule`. Then `confirm_published()` performs a separate
-`O_NOFOLLOW | O_NONBLOCK` reopen after byte verification, checking `(dev, ino)`,
-that the `/proc/self/fd` target equals exactly
-`<canonical output dir>/<relative path>` (not merely a descendant of the
-root), and that the parent directories are unchanged, before committing
-rollback. Under `#![forbid(unsafe_code)]`, safe `std::fs` offers only
-path-based `create_dir`/`create_new`/`hard_link`/`remove_file`, not raw
-`openat`/`linkat`/`unlinkat` FFI. Per-file link visibility at the destination
-is atomic and no-clobber (`hard_link`), but parent directories are not fsynced,
-and a crash between publishing the PDBQT link and `molecule.fdmol` can leave an
-orphaned PDBQT that makes retries reject `AlreadyExists` rather than overwrite.
-Protection against a concurrent same-UID process
-mutating `--out-dir` or staged temp paths is best-effort, and rollback leaves
-a narrow `(dev, ino)` check-then-unlink race.
-[Preparation CLI](../crates/fd-cli/src/prepare_input.rs),
-[Preparation runner](../crates/fd-chem/src/prep_adapter.rs)
-
 On cancellation or asynchronous GPU failure, do not free buffers still in use.
 The runtime must reach a defined completion/cleanup boundary before publishing
 partial results; see [cuda-backend-spec.md](cuda-backend-spec.md). A previously
@@ -1112,6 +1349,22 @@ stable. A verified, committed terminal task is reused, including an
 unsuccessful task. `--overwrite` applies to legacy runs and cannot replace a
 journaled run. Start a new output root to retry a committed failure.
 
+The experimental scheduling flag `--verify-overlap N` overlaps the first
+input verification with search. Like `--max-inflight` (default 4), it is
+not listed in public help. Use `--resume --ligand-library DIR`, a common receptor path, one
+device and `1 <= N < --max-inflight <= 32`; no shards or `--prep-prefetch`.
+For example, `--max-inflight 32 --verify-overlap 16` shares 32 credits
+between lookahead and the owner, not 48. The worker records a durable intent
+before rereading and hashing pinned inputs. The owner prepares and verifies
+again. Use the same overlap setting on resume. Unpinnable inputs can prevent
+startup before any task runs.
+
+In this mode `--host-budget-mib` covers estimated admitted payloads, staging,
+reserved output and worker scratch (largest packed row plus 1 MiB). The
+startup minimum excludes actual prepared payload size; oversized tasks can
+still fail admission and become terminal. This is not a process RSS limit:
+owner preparation, grids, indexes, allocator and writer overhead are separate.
+
 `journal.jsonl` contains a hash-chained header, task attempt intents,
 observed evaluation counts, sealed terminal records with artifact SHA-256
 digests, commits, and a final batch record. An interrupted task receives a
@@ -1121,7 +1374,10 @@ after search preserves its count and marks refinement unknown until the
 completed observation is durable. The journal captures task-level restart
 and contains no saved Monte Carlo chain, optimizer or RNG state.
 
-Each task writes to its own staging directory. The coordinator syncs and
+With `--result-db`, use the [single checkpoint and database publication
+protocol](#compressed-screen-results) instead of task directories. Physical
+row order and file hashes can differ across independent runs and restarts.
+For ordinary file output, each task writes to its own staging directory. The coordinator syncs and
 seals the artifact set, atomically publishes the directory without
 replacement, then appends and syncs the commit before acknowledging the
 writer. An uncommitted published directory is verified and moved out of the
@@ -1130,7 +1386,7 @@ published after the batch summary and carries the journal prefix length
 and digest. On exact recovery of an unfinished run, an unterminated tail is
 archived under `.screen-journal` before appending to the verified prefix.
 Complete corrupt records, mismatched artifact digests, and missing committed
-artifacts cause execution failure. Terminal rows remain
+artifacts cause execution failure. Batch summary and manifest rows remain
 in manifest order. After partial recovery, batch phase totals, including
 bucket telemetry, include all terminal rows. Wall time, throughput, the
 top-level grid-cache and batch counters, and `grid_build_failed_ms_total`

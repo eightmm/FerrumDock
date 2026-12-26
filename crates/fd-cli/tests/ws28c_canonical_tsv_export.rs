@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use arrow_array::{Array, Float64Array, UInt64Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -48,12 +48,8 @@ fn same_tag_scratch_keeps_the_other_owners_content() {
     unchanged();
 }
 
-fn invoke(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+mod support;
+use support::run as invoke;
 
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
@@ -109,7 +105,7 @@ fn export(dataset: &Path, out: &Path, extra: &[&str]) -> Output {
 fn published(s: &Scratch) -> PathBuf {
     let dataset = s.0.join("dataset");
     let out = dock(&s.0, &dataset, "20,20,20");
-    assert!(out.status.success(), "{}", stderr(&out));
+    support::assert_success(&out);
     dataset
 }
 
@@ -150,7 +146,7 @@ fn exports_stored_ranks_and_scores_in_rank_order() {
     let dataset = published(&s);
     let tsv = s.0.join("out.tsv");
     let out = export(&dataset, &tsv, &[]);
-    assert!(out.status.success(), "{}", stderr(&out));
+    support::assert_success(&out);
     let rows = lines(&tsv);
     let header = &rows[0];
     let col = |name: &str| header.iter().position(|h| h == name).unwrap();
@@ -182,7 +178,7 @@ fn top_k_keeps_original_ranks_and_validates_everything_first() {
     assert!(export(&dataset, &all, &[]).status.success());
     let one = s.0.join("one.tsv");
     let out = export(&dataset, &one, &["--top-k", "1"]);
-    assert!(out.status.success(), "{}", stderr(&out));
+    support::assert_success(&out);
     let (all, one) = (lines(&all), lines(&one));
     assert_eq!(one.len(), 2);
     assert_eq!(one[..2], all[..2]);
@@ -225,7 +221,7 @@ fn dataset_without_poses_exports_only_the_header() {
     assert!(!out.status.success());
     let tsv = s.0.join("out.tsv");
     let out = export(&dataset, &tsv, &[]);
-    assert!(out.status.success(), "{}", stderr(&out));
+    support::assert_success(&out);
     let rows = lines(&tsv);
     assert_eq!(rows.len(), 1);
     assert!(rows[0].contains(&"pose_id".to_owned()));

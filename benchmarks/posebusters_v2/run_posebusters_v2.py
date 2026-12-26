@@ -4,8 +4,8 @@
 Reads a prepared_manifest.json (308 planned targets), preserves every planned
 target x seed row in official denominators (including prep_failed, missing_source,
 dock_failed, and timeout), reuses benchmarks/run_external_panel.py symmetry RMSD
-helpers (never calling compare_engines.load_case since ligand_start_conf differs
-from crystal reference coords), reconstructs full-bond-order predicted SDF poses
+helpers, supports independent prepared conformers with optional graph verification,
+reconstructs full-bond-order predicted SDF poses
 from ligand_graph_map.json, and runs PoseBusters(config='redock') via a persistent
 worker so import overhead is paid once per invocation.
 """
@@ -190,16 +190,77 @@ def _torsion_stratum(row: dict) -> str:
     return str(row.get("torsion_stratum") or "unknown")
 
 
-def _load_target_geometry(target_dir: Path) -> tuple[dict, list[int], dict[int, tuple[float, float, float]], dict]:
-    """Load template atoms, heavy serials, reference crystal coords, and graph map without crystal start check."""
+def _load_target_geometry(
+    target_dir: Path, *, verify_reference_graph: bool = False,
+) -> tuple[dict, list[int], dict[int, tuple[float, float, float]], dict]:
+    """Validate prepared heavy-atom identity and crystal mapping before evaluation."""
     lig_poses = ce.parse_poses(target_dir / "ligand.pdbqt")
     if len(lig_poses) != 1:
         raise ValueError(f"expected one starting pose in {target_dir / 'ligand.pdbqt'}")
     template = lig_poses[0][0]
     ref_rows = json.loads((target_dir / "crystal_ligand_heavy.json").read_text(encoding="utf-8"))
-    heavy = sorted(int(r["serial"]) for r in ref_rows)
-    reference = {int(r["serial"]): tuple(float(v) for v in r["coords"]) for r in ref_rows}
     graph_map = json.loads((target_dir / "ligand_graph_map.json").read_text(encoding="utf-8"))
+    elements = {serial: ce.ad_type_element(identity[1])
+                for serial, (identity, _) in template.items()}
+    if any(element is None for element in elements.values()):
+        raise ValueError("unknown prepared ligand atom type")
+    heavy = sorted(serial for serial, element in elements.items() if element != "H")
+    if not isinstance(ref_rows, list) or not heavy or len(ref_rows) != len(heavy):
+        raise ValueError("reference heavy atom count differs from prepared ligand")
+    reference = {}
+    mapping = {}
+    for serial, row in zip(heavy, ref_rows, strict=True):
+        if type(row["serial"]) is not int or row["serial"] != serial:
+            raise ValueError("reference heavy serials or order differ from prepared ligand")
+        if row["element"].strip().upper() != elements[serial]:
+            raise ValueError("reference element differs from prepared ligand")
+        coords = row["coords"]
+        if (not isinstance(coords, list) or len(coords) != 3
+                or any(type(v) not in (int, float) or not math.isfinite(v) for v in coords)):
+            raise ValueError("invalid reference coordinates")
+        reference[serial] = tuple(coords)
+        idx = row["ref_atom_idx"]
+        if type(idx) is not int or idx < 0:
+            raise ValueError("invalid reference atom index")
+        mapping[str(serial)] = idx
+    declared = graph_map["heavy_serial_to_ref_atom_idx"]
+    if (not isinstance(declared, dict) or any(type(v) is not int for v in declared.values())
+            or declared != mapping or len(set(mapping.values())) != len(heavy)
+            or type(graph_map["ref_heavy_count"]) is not int
+            or graph_map["ref_heavy_count"] != len(heavy)):
+        raise ValueError("reference graph map is not a consistent heavy-atom bijection")
+
+    # The independent conformer cannot be checked against crystal coordinates.
+    # Bind the serial/index mapping to the actual evaluation reference instead.
+    if verify_reference_graph:
+        from rdkit import Chem
+
+        mol = Chem.MolFromMolFile(graph_map["ref_sdf"], sanitize=True, removeHs=False)
+        if mol is None or mol.GetNumConformers() != 1:
+            raise ValueError("invalid crystal reference SDF")
+        ref_heavy = {a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() > 1}
+        if set(mapping.values()) != ref_heavy:
+            raise ValueError("reference atom indices differ from crystal SDF")
+        prepared_edges = set()
+        for line in (target_dir / "ligand.fdmol").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if parts and parts[0] == "bond":
+                a, b = parts[1:3]
+                if a in mapping and b in mapping:
+                    prepared_edges.add(tuple(sorted((mapping[a], mapping[b]))))
+        ref_edges = {tuple(sorted((bond.GetBeginAtomIdx(), bond.GetEndAtomIdx())))
+                     for bond in mol.GetBonds()
+                     if bond.GetBeginAtomIdx() in ref_heavy and bond.GetEndAtomIdx() in ref_heavy}
+        if prepared_edges != ref_edges:
+            raise ValueError("prepared heavy-atom connectivity differs from crystal SDF mapping")
+        conf = mol.GetConformer()
+        for serial in heavy:
+            idx = mapping[str(serial)]
+            if mol.GetAtomWithIdx(idx).GetSymbol().upper() != elements[serial]:
+                raise ValueError("reference element differs from crystal SDF")
+            xyz = tuple(conf.GetAtomPosition(idx))
+            if not all(math.isfinite(v) for v in xyz) or math.dist(xyz, reference[serial]) > 1e-5:
+                raise ValueError("reference coordinates differ from crystal SDF")
     return template, heavy, reference, graph_map
 
 
@@ -906,6 +967,7 @@ def _journal_identity(args, manifest_sha256: str, binary_sha256: str, roster_rec
         "requested_local_evals": args.local_evals,
         "timeout_s": args.timeout_s,
         "skip_pb": bool(args.skip_pb),
+        "verify_reference_graph": bool(getattr(args, "verify_reference_graph", False)),
         "run_scope": scope,
         "metrics_version": METRICS_VERSION,
         "rdkit_version": rdkit_version,
@@ -1218,6 +1280,7 @@ def _summary_body(args, manifest: dict, manifest_sha256: str, binary_sha256: str
         "full_cohort_target_count": FULL_COHORT_TARGETS,
         "selected_target_count": len(targets),
         "prep_arm": manifest.get("prep_arm"),
+        "verify_reference_graph": bool(getattr(args, "verify_reference_graph", False)),
         "backend": args.backend,
         "scoring": args.scoring,
         "optimizer": args.optimizer,
@@ -1444,7 +1507,9 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                                     raise ValueError("prepared SHA-256 mismatch: " + name)
                             for name in ("ligand_graph_map.json", "crystal_ligand_heavy.json"):
                                 input_hashes[name] = _sha256(tdir / name)
-                            template, heavy, reference, graph_map = _load_target_geometry(tdir)
+                            geometry_options = ({"verify_reference_graph": True}
+                                                if getattr(args, "verify_reference_graph", False) else {})
+                            template, heavy, reference, graph_map = _load_target_geometry(tdir, **geometry_options)
                             for key in ("ref_sdf", "rec_pdb"):
                                 input_hashes[key] = _sha256(Path(graph_map[key]))
                             sym_perms, sym_method = rep.rdkit_symmetry_permutations(tdir, heavy, reference)
@@ -1589,6 +1654,8 @@ def main() -> None:
     parser.add_argument("--timeout-s", type=int, default=180)
     parser.add_argument("--pb-python", type=Path, default=REPO_ROOT / "data/local/pb-venv/bin/python")
     parser.add_argument("--skip-pb", action="store_true")
+    parser.add_argument("--verify-reference-graph", action="store_true",
+                        help="verify prepared heavy connectivity and evaluation mapping against the reference SDF with RDKit")
     journal_mode = parser.add_mutually_exclusive_group()
     journal_mode.add_argument("--journal", action="store_true",
                               help="durably journal each terminal row in a private file beside the receipts")

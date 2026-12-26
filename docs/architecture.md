@@ -12,11 +12,11 @@ The [documentation index](README.md) maps the prepared-input, pose and search, C
 | Component | Current main scope | Remaining integration |
 | --- | --- | --- |
 | fd-core | Pose/chart, geometry, canonical result identity/schema | Shared finalization and result identity across execution modes |
-| fd-chem | Prepared graph, native restricted ligand/receptor preparation, embedding and rotamers | Broader verified chemistry, typed raw-to-dock integration |
+| fd-chem | Externally prepared graph, charge-domain validation, typing and atom identity | Wider validation against external tools |
 | fd-scoring | CPU FP64 Vina/Vinardo and AD4 terms, gradients, grids and side-chain objective | Upstream parity, qualified interaction and bonded terms |
-| fd-optim | CPU local optimizers, MC/LGA/CSA and research policies, RMSD, scheduler, telemetry | Controlled policy/optimizer selection and exact work ledger |
+| fd-optim | CPU local optimizers, MC/LGA/CSA and research policies, RMSD, streaming admission, journal keys | Controlled policy/optimizer selection and exact work ledger |
 | fd-cuda | Rust PTX, device owner sessions, prepared resident MC, opt-in population search, packed mixed-ligand runtime | CR-06 numerical gate, resident profile coverage, sustained/multi-device qualification |
-| fd-cli | Prepared docking and screening, opt-in pocket/ensemble workflows, native preparation commands, legacy and partial canonical result sinks | One request/configuration, candidate lifecycle, all canonical sinks and recovery |
+| fd-cli | Prepared ligand packing, docking, screening, pocket/ensemble workflows and result sinks | Candidate lifecycle, canonical sinks and recovery |
 
 No general raw-to-dock support, complete Vina/GNINA parity, all-profile CUDA support, or portable hardware qualification is implied. Explicit CUDA never silently falls back to CPU. See the [current CLI contract](cli-and-artifacts.md) and [workstreams](workstreams/README.md).
 
@@ -28,7 +28,7 @@ Normal [Cargo](../Cargo.toml) dependencies are acyclic. `fd-scoring` and `fd-opt
 
 ```mermaid
 flowchart TD
-    IN["Prepared or admitted raw input"] --> GRAPH["Validated typed graph and identity"]
+    IN["Externally prepared fdmol + PDBQT"] --> GRAPH["Validated typed graph and identity"]
     GRAPH --> PLAN["Resolved scientific configuration and execution plan"]
     PLAN --> CPU["CPU reference runtime"]
     PLAN --> GPU["NVIDIA CUDA owner sessions"]
@@ -63,7 +63,7 @@ That degrees-of-freedom formula assumes the declared single-ligand scope. A quat
 
 For `X = f(q)`, convert Cartesian derivatives using `g_q = J(q)^T g_X`. Test this transformation against finite differences for translation, tangent rotations, and each torsion. Rotation updates require normalization and a consistent convention; torsions require periodic wrapping. Quasi-Newton history must not treat an angle wrap or a quaternion sign flip as a large physical displacement. Changes of tangent frame need a defined transport or reset policy.
 
-Hydrogen placement, protonation, aromaticity, atom typing, bond order, rotatable-bond selection, intramolecular exclusions, and receptor preparation materially affect results. Prepared inputs remain the baseline. Optional native chemistry has explicitly limited supported domains and provenance; unsupported or ambiguous states fail closed. `fdmol-v1` import handles `ROOT/BRANCH/TORSDOF` and AD4-to-XS typing from a declared graph. Do not silently guess or repair chemistry.
+Hydrogen placement, protonation, aromaticity, atom typing, bond order, rotatable-bond selection, intramolecular exclusions, and receptor preparation materially affect results. Prepare molecules externally. FerrumDock checks the supplied graph, identity and provenance, and rejects unsupported states rather than attempting chemistry repairs. `fdmol-v1` import handles `ROOT/BRANCH/TORSDOF` and AD4-to-XS typing from a declared graph. Do not silently guess or repair chemistry.
 
 Docking and screening take prepared inputs. [Chemistry and scoring](chemistry-and-scoring.md) defines input fields, typing policies, pair formulas, molecular accounting and reporting requirements.
 

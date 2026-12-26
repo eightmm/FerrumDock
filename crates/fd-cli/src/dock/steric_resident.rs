@@ -5,7 +5,8 @@ use super::*;
 use crate::manifest::{StericSummary, StericTransfers};
 use fd_cuda::{GpuStericEpoch, GpuStericGrid, StericHardMinimum, StericObservation, StericRestart};
 use fd_optim::mc_search::steric_bank::resident::{
-    run_steric_cooperative_resident, HardRestart, ResidentExplorer, ResidentSolve,
+    run_steric_cooperative_resident, run_steric_cooperative_resident_re, HardRestart,
+    ResidentExchange, ResidentExplorer, ResidentSolve,
 };
 
 const INVALID: SearchError =
@@ -134,6 +135,9 @@ fn receipt(row: StericObservation, system: &MolecularSystem) -> Result<ResidentS
 }
 
 impl ResidentExplorer for Explorer<'_> {
+    fn supports_exchange(&self) -> bool {
+        true
+    }
     fn batch_promotions(&self) -> bool {
         !self.serial_promotion
     }
@@ -195,6 +199,43 @@ impl ResidentExplorer for Explorer<'_> {
             self.epoch = Some(e);
         }
         Ok(())
+    }
+
+    fn exchange(
+        &mut self,
+        round: usize,
+        draws: [f64; SLOTS],
+    ) -> Result<ResidentExchange, SearchError> {
+        let mut error = device_failure(&mut self.device_error);
+        let x = self
+            .epoch
+            .as_mut()
+            .ok_or(INVALID)?
+            .exchange(round % 2 == 1, draws)
+            .map_err(&mut error)?;
+        let chunk = &x.snapshot;
+        self.timing.batches_executed += 1;
+        self.timing.kernel_ms += chunk.kernel_ms;
+        self.timing.htod_ms += chunk.htod_ms;
+        self.timing.dtoh_ms += chunk.dtoh_ms;
+        let t = &mut self.transfers;
+        account_readback(t, chunk, 0).map_err(error)?;
+        // Separate synchronous threshold and outcome copies are included in
+        // traffic and search wall, not in the interval's CUDA event times.
+        t.interval_htod_bytes = t
+            .interval_htod_bytes
+            .checked_add(size_of::<[f64; SLOTS]>() as u64)
+            .ok_or(INVALID)?;
+        t.interval_dtoh_bytes = t
+            .interval_dtoh_bytes
+            .checked_add(size_of::<[u32; SLOTS]>() as u64)
+            .ok_or(INVALID)?;
+        t.exchange_launches += 1;
+        Ok(ResidentExchange {
+            attempted_pairs: x.attempted_pairs as usize,
+            accepted_pairs: x.accepted_pairs as usize,
+            invalid_destinations: x.invalid_destinations as usize,
+        })
     }
 
     fn advance(&mut self, steps: usize) -> Result<Vec<ResidentSolve>, SearchError> {
@@ -344,7 +385,12 @@ impl PreparedDock {
         )
         .ok_or_else(overflow)?;
         let hard = self.cuda_workspace_device_bytes().ok_or_else(overflow)?;
-        let total = [grid as u64, bytes as u64, resident, hard]
+        let exchange = if self.cfg.opt_ins.steric_re8 {
+            (size_of::<[f64; SLOTS]>() + size_of::<[u32; SLOTS]>()) as u64
+        } else {
+            0
+        };
+        let total = [grid as u64, bytes as u64, resident, hard, exchange]
             .into_iter()
             .try_fold(0u64, u64::checked_add)
             .ok_or_else(overflow)?;
@@ -401,7 +447,26 @@ impl PreparedDock {
         };
         let valid = self.cooperative_geometry();
         let (run, lineage_note) = self.with_cooperative_trace(|observer| {
-            run_steric_cooperative_resident(&mut explorer, &hard, search, &valid, observer, None)
+            if self.cfg.opt_ins.steric_re8 {
+                run_steric_cooperative_resident_re(
+                    &mut explorer,
+                    &hard,
+                    search,
+                    &valid,
+                    observer,
+                    None,
+                    std::num::NonZeroUsize::new(8).unwrap(),
+                )
+            } else {
+                run_steric_cooperative_resident(
+                    &mut explorer,
+                    &hard,
+                    search,
+                    &valid,
+                    observer,
+                    None,
+                )
+            }
         })?;
         let search_ms = start.elapsed().as_secs_f64() * 1000.;
         let mut timing = explorer.timing;
@@ -447,6 +512,7 @@ impl PreparedDock {
                 .initialization
                 .joint_evaluations
                 .checked_add(work.mutation.joint_evaluations)
+                .and_then(|n| n.checked_add(diagnostics.cross_joint_evaluations))
                 != Some(transfer.device_evaluations as usize)
             || diagnostics
                 .promotion_work

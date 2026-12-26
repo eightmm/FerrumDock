@@ -4,7 +4,8 @@ on:
     branches: [main]
     tags: ['**']
     paths:
-      - 'tools/prepare_input.py'
+      - 'tools/meeko*.py'
+      - 'tools/fdprep*'
       - 'tools/stage_linux.py'
       - 'benchmarks/ops_qualification.py'
       - 'tools/release/notices.py'
@@ -13,7 +14,8 @@ on:
       - '.github/workflows/preparation-policy.yml'
   pull_request:
     paths:
-      - 'tools/prepare_input.py'
+      - 'tools/meeko*.py'
+      - 'tools/fdprep*'
       - 'tools/stage_linux.py'
       - 'benchmarks/ops_qualification.py'
       - 'tools/release/notices.py'
@@ -30,5 +32,5 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Dependency-free policy and metric tests
         run: |
-          python3 -m py_compile tools/prepare_input.py
+          python3 -m py_compile tools/fdprep tools/fdprep*.py tools/meeko*.py tools/generate_ensemble.py
           python3 -m unittest discover -s tools/tests -v

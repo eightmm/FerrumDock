@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::LazyLock;
 
 use fd_chem::sha256_hex;
@@ -13,12 +13,8 @@ use fd_chem::sha256_hex;
 mod scratch;
 use scratch::Scratch;
 
-fn bin(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+mod support;
+use support::run as bin;
 
 fn fixture(name: &str) -> String {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -66,7 +62,7 @@ static BASE: LazyLock<std::collections::BTreeMap<&str, Vec<u8>>> = LazyLock::new
     let scratch = Scratch::new("ferrumdock-optin-shared-base");
     let out = scratch.0.join("run");
     let output = dock(&out, &[]);
-    assert!(output.status.success(), "{}", stderr(&output));
+    support::assert_success(&output);
     ["manifest.json", "scores.tsv", "poses.pdbqt", "poses.sdf"]
         .map(|name| (name, fs::read(out.join(name)).unwrap()))
         .into()
@@ -134,18 +130,7 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 fn tsv_rows(dir: &Path) -> Vec<std::collections::BTreeMap<String, String>> {
-    let text = fs::read_to_string(dir.join("scores.tsv")).unwrap();
-    let mut lines = text.lines();
-    let header: Vec<&str> = lines.next().unwrap().split('\t').collect();
-    lines
-        .map(|line| {
-            header
-                .iter()
-                .zip(line.split('\t'))
-                .map(|(k, v)| ((*k).to_owned(), v.to_owned()))
-                .collect()
-        })
-        .collect()
+    support::tsv(dir.join("scores.tsv"))
 }
 
 fn column(row: &std::collections::BTreeMap<String, String>, key: &str) -> f64 {
@@ -272,7 +257,7 @@ fn restraints_are_recorded_and_steer_the_search() {
     let file = write_restraints(dir, "restraints.json", FAR_RESTRAINT);
     let (base, held) = (&*BASE, dir.join("held"));
     let output = dock(&held, &["--restraints-json", &file]);
-    assert!(output.status.success(), "{}", stderr(&output));
+    support::assert_success(&output);
     assert_finite_scores(&held);
 
     let text = manifest(&held);
@@ -331,6 +316,114 @@ fn restraints_are_recorded_and_steer_the_search() {
 }
 
 #[test]
+fn require_restraints_filters_released_poses_without_changing_direct_scores() {
+    let scratch = Scratch::new("ferrumdock-optin-release");
+    let dir = &scratch.0;
+    let windows = |upper: usize| {
+        format!(
+            r#"{{"schema":"fd-restraints-v1","restraints":[
+        {{"ligand_serial":1,"receptor_serial":1,"lower_angstrom":0,"upper_angstrom":100,"force_constant":10}},
+        {{"ligand_serial":1,"point":[100,100,100],"lower_angstrom":0,"upper_angstrom":{upper},"force_constant":0}}
+    ]}}"#
+        )
+    };
+    let file = write_restraints(dir, "restraints.json", &windows(500));
+    let args = ["--restraints-json", &file, "--refine-direct", "minimize"];
+    let normal = dir.join("normal");
+    let filtered = dir.join("filtered");
+    let out = dock(&normal, &args);
+    support::assert_success(&out);
+    let mut required = args.to_vec();
+    required.push("--require-restraints");
+    let out = dock(&filtered, &required);
+    support::assert_success(&out);
+    let text = manifest(&filtered);
+    assert!(text.contains("\"require_restraints\": true"));
+    assert!(text.contains("\"restraint_outside_windows\": 0"));
+    assert!(!manifest(&normal).contains("require_restraints"));
+    assert_ne!(
+        json_string(&manifest(&normal), "config_sha256"),
+        json_string(&text, "config_sha256")
+    );
+    assert_finite_scores(&filtered);
+    assert_eq!(
+        tsv_rows(&normal)[0]["direct_reported_score"],
+        tsv_rows(&filtered)[0]["direct_reported_score"]
+    );
+
+    // Same search and direct objective, but the second zero-weight window
+    // now rejects every candidate. Overwrite must not leave the old poses.
+    write_restraints(dir, "restraints.json", &windows(1));
+    let out = dock(&filtered, &required);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("no_valid_pose"));
+    let text = manifest(&filtered);
+    assert!(text.contains("\"num_modes_written\": 0"));
+    assert!(text.contains("\"restraint_inside_windows\": 0"));
+    assert!(!text.contains("\"restraint_outside_windows\": 0"));
+    assert!(!text.contains("\"direct_refine_evaluations\": 0"));
+    assert!(tsv_rows(&filtered).is_empty());
+    for name in ["poses.pdbqt", "poses.sdf"] {
+        assert!(!filtered.join(name).exists());
+    }
+}
+
+#[test]
+fn require_restraints_rejects_missing_windows_or_missing_release() {
+    let scratch = Scratch::new("ferrumdock-optin-release-usage");
+    let dir = &scratch.0;
+    let empty = write_restraints(
+        dir,
+        "empty.json",
+        r#"{"schema":"fd-restraints-v1","restraints":[]}"#,
+    );
+    let valid = write_restraints(dir, "valid.json", FAR_RESTRAINT);
+    for extra in [
+        vec!["--require-restraints"],
+        vec![
+            "--require-restraints",
+            "--restraints-json",
+            &empty,
+            "--refine-direct",
+            "minimize",
+        ],
+        vec![
+            "--require-restraints",
+            "--restraints-json",
+            &valid,
+            "--refine-direct",
+            "rescore",
+        ],
+        vec![
+            "--require-restraints",
+            "--restraints-json",
+            &valid,
+            "--refine-direct",
+            "minimize",
+            "--num-seeds",
+            "2",
+        ],
+        vec![
+            "--require-restraints",
+            "--restraints-json",
+            &valid,
+            "--refine-direct",
+            "minimize",
+            "--parquet-dir",
+            "unused",
+        ],
+    ] {
+        let run = dir.join("run");
+        assert_usage_error(
+            &dock(&run, &extra),
+            "--require-restraints",
+            "release contract",
+        );
+        assert!(!run.exists());
+    }
+}
+
+#[test]
 fn an_inactive_zero_force_restraint_changes_only_provenance() {
     let scratch = Scratch::new("ferrumdock-optin-inactive");
     let dir = &scratch.0;
@@ -356,7 +449,7 @@ fn halton_starts_are_deterministic_recorded_and_work_for_every_strategy() {
     let (a, b) = (dir.join("a"), dir.join("b"));
     for out in [&a, &b] {
         let output = dock(out, &["--init-sampler", "halton"]);
-        assert!(output.status.success(), "{}", stderr(&output));
+        support::assert_success(&output);
         assert_finite_scores(out);
     }
     assert_eq!(
@@ -397,7 +490,7 @@ fn live_resident_halton_replays_the_explicit_cohort() {
             flags.push("--resident-mc");
         }
         let output = dock(out, &flags);
-        assert!(output.status.success(), "{}", stderr(&output));
+        support::assert_success(&output);
         assert_eq!(
             json_string(&manifest(out), "init_sampler").as_deref(),
             Some("halton")
@@ -498,7 +591,7 @@ fn all_opt_ins_work_together_across_seeds() {
             "diagonal",
         ],
     );
-    assert!(output.status.success(), "{}", stderr(&output));
+    support::assert_success(&output);
     for seed in ["3", "4"] {
         let run = out.join("seeds").join(format!("seed_{seed}"));
         assert_finite_scores(&run);

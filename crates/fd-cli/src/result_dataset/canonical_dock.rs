@@ -943,6 +943,7 @@ pub(super) mod tests {
                 num_modes_written: poses,
             },
             direct_refine_evaluations: 0,
+            restraint_filter: None,
             timing_ms: TimingSummaryMs {
                 grid_build_ms: 0.0,
                 search_ms: 0.0,
@@ -950,6 +951,7 @@ pub(super) mod tests {
                 total_ms: 0.0,
             },
             refine_direct_ms: 0.0,
+            empirical: None,
             cuda_execution: None,
             poses: (1..=poses).map(pose).collect(),
             pose_geometry: None,

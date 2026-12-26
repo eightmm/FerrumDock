@@ -100,13 +100,17 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 /// Lowercase hexadecimal SHA-256 digest of exactly `data`.
 pub fn sha256_hex(data: &[u8]) -> String {
-    let mut digest = String::with_capacity(64);
-    for byte in sha256(data) {
-        for nibble in [byte >> 4, byte & 0x0f] {
-            digest.extend(char::from_digit(u32::from(nibble), 16));
-        }
+    String::from_utf8(lower_hex(&sha256(data)).to_vec()).expect("ASCII hex")
+}
+
+/// Encode an existing digest without allocating or rehashing it.
+pub fn lower_hex(digest: &[u8; 32]) -> [u8; 64] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0; 64];
+    for (pair, &byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(digest) {
+        *pair = [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]];
     }
-    digest
+    out
 }
 
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {

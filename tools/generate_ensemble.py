@@ -18,7 +18,7 @@ output IDs and coordinates always use the supplied correspondence. Source graphs
 the preparer. FerrumDock remains the strict prepared-molecule/ensemble importer.
 
 --etkdg requires the original 3D SDF and preparation.json produced by the pinned
-prepare_input.py bridge for the unchanged reference pair. It uses single-threaded
+external preparation record for the unchanged reference pair. It uses single-threaded
 ETKDGv3 with MMFF94 and retains the original reference even if it fails a filter.
 The output directory must be new. Publication uses the bridge's Linux no-clobber
 operation. Inputs and results are local; the tool never installs dependencies.
@@ -38,9 +38,9 @@ from itertools import combinations, permutations, product
 from pathlib import Path
 
 if __package__:
-    from . import prepare_input as prep
+    from . import meeko_offline as prep
 else:
-    import prepare_input as prep
+    import meeko_offline as prep
 
 
 MAX_MEMBERS = 32

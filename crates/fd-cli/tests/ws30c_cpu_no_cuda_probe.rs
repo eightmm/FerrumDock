@@ -221,65 +221,21 @@ fn cpu_operations_do_not_load_cuda_under_glibc_loader_trace() {
         assert!(exported.contains(signature) && exported.lines().count() > 1);
     }
 
-    let input = directory.join("ligand.xyz");
-    std::fs::write(
-        &input,
-        "9\nsource\nC 0 0 0\nC 1.5 0 0\nO 2 1 0\nN 2 -1 0\nH 1.6 -2 0\nS 3.8 -1 0\nC 4.4 0.5 0\nCl 6 0.5 0\nH -0.3 1 0\n",
-    )
-    .unwrap();
-    trace_cpu(&["inspect-input", input.to_str().unwrap()]);
-
-    // The adapter supplies the pinned synthetic fixture.
-    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
-    let adapter = directory.join("adapter.sh");
-    std::fs::write(
-        &adapter,
-        "set -eu\n/bin/cp \"$1/rigid_ligand.fdmol\" \"$3/molecule.fdmol\"\n/bin/cp \"$1/rigid_ligand.pdbqt\" \"$3/rigid_ligand.pdbqt\"\n",
-    )
-    .unwrap();
-    let prepared = directory.join("prepared");
-    trace_cpu(&[
-        "prepare-input",
-        "--input",
-        input.to_str().unwrap(),
-        "--role",
-        "ligand",
-        "--adapter-exe",
-        "/bin/sh",
-        "--adapter-version",
-        "mock-1",
-        "--adapter-arg",
-        adapter.to_str().unwrap(),
-        "--adapter-arg",
-        fixture_root.to_str().unwrap(),
-        "--out-dir",
-        prepared.to_str().unwrap(),
-    ]);
-
-    use std::fmt::Write as _;
-    let molecule = fd_chem::load_prepared_molecule(&prepared.join("molecule.fdmol")).unwrap();
-    let mut ensemble = String::from(
-        "fdensemble-v1\nrole=ligand\nstate_id=synthetic\nreference=rigid\nframe=synthetic-pocket\ncenter=0,0,0\nsize=10,10,10\nmember rigid molecule.fdmol synthetic\n",
-    );
-    for atom in &molecule.atoms {
-        let serial = atom.raw.serial;
-        writeln!(ensemble, "atom rigid a{serial} {serial}").unwrap();
+    for name in ["ligand.fdmol", "ligand.pdbqt"] {
+        std::fs::copy(fixture(name), directory.join(name)).unwrap();
     }
-    let ensemble_path = prepared.join("ligand.fdensemble");
-    std::fs::write(&ensemble_path, ensemble).unwrap();
-    let generated = directory.join("conformers");
+    let list = directory.join("ligands.txt");
+    std::fs::write(&list, "ligand.fdmol\n").unwrap();
+    let library = directory.join("library");
+    let dir = library.to_str().unwrap();
     trace_cpu(&[
-        "conformers",
-        "--ligand-ensemble",
-        ensemble_path.to_str().unwrap(),
-        "--out-dir",
-        generated.to_str().unwrap(),
-        "--count",
-        "2",
-        "--seed",
-        "927",
+        "prepared-library",
+        "build",
+        "--fdmol-list",
+        list.to_str().unwrap(),
+        "--out",
+        dir,
     ]);
-    let generated =
-        fd_chem::ensemble::load_ligand_ensemble(&generated.join("ligand.fdensemble")).unwrap();
-    assert_eq!(generated.reference_member_id, "rigid");
+    trace_cpu(&["prepared-library", "inspect", dir, "--row", "0"]);
+    trace_cpu(&["prepared-library", "verify", dir]);
 }

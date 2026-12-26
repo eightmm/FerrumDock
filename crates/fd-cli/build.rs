@@ -1,9 +1,4 @@
-//! Stable source fingerprint for native preparation cache identity and the
-//! dock manifest build receipt.
-//!
-//! No git command, timestamp, absolute source path or new dependency is needed.
-//! Cargo watches the actual input files and source directories, so dirty-tree
-//! and same-package-version chemistry changes invalidate the cache as well.
+//! Source fingerprint for the dock manifest build receipt.
 #![forbid(unsafe_code)]
 
 #[path = "../fd-core/src/sha256.rs"]
@@ -24,7 +19,6 @@ use std::process::Command;
 /// from `--` or an `@argfile` on is kept: ambiguity must split identities,
 /// never merge them. An `@argfile` and the arguments after it are kept literally;
 /// the file's contents are not read.
-#[allow(dead_code)] // also compiled by the unit test in native_prep_cache.rs
 pub(crate) fn identity_flags(encoded: &str) -> String {
     let mut kept: Vec<&str> = Vec::new();
     // rustc expands `@path` in any position, so it is never consumed as an operand.
@@ -71,23 +65,17 @@ pub(crate) fn identity_flags(encoded: &str) -> String {
 
 fn collect(path: &Path, files: &mut Vec<PathBuf>) {
     println!("cargo:rerun-if-changed={}", path.display());
-    let meta = fs::symlink_metadata(path).expect("read preparation fingerprint input metadata");
+    let meta = fs::symlink_metadata(path).expect("read build fingerprint input metadata");
     assert!(
         !meta.file_type().is_symlink(),
         "unexpected symlink in build input"
     );
     if meta.is_dir() {
-        for entry in fs::read_dir(path).expect("read preparation fingerprint directory") {
-            collect(
-                &entry.expect("read preparation fingerprint entry").path(),
-                files,
-            );
+        for entry in fs::read_dir(path).expect("read build fingerprint directory") {
+            collect(&entry.expect("read build fingerprint entry").path(), files);
         }
     } else {
-        assert!(
-            meta.is_file(),
-            "unexpected preparation fingerprint input type"
-        );
+        assert!(meta.is_file(), "unexpected build fingerprint input type");
         files.push(path.to_owned());
     }
 }
@@ -154,48 +142,21 @@ fn supplied(name: &str) -> Option<String> {
 }
 
 /// Device-crate files that `fd-cuda` compiles into the host binary by `#[path]`.
-/// The receipt covers them; the preparation ID does not.
-const HOST_ABI_MODULES: [&str; 2] = [
+const HOST_ABI_MODULES: [&str; 3] = [
     "device/fd-cuda-kernels/src/ad4_abi.rs",
     "device/fd-cuda-kernels/src/neighbor_abi.rs",
+    "device/fd-cuda-kernels/src/vina127_abi.rs",
 ];
 
-/// Modules declared `#[cfg(test)]` whose own first line repeats that guard, so
-/// rustc drops the whole file from every build without the `test` cfg.
-pub(crate) const TEST_ONLY_SOURCES: [&str; 6] = [
-    "crates/fd-chem/src/prepared_tests.rs",
-    "crates/fd-chem/src/scoring_tests.rs",
-    "crates/fd-chem/src/sidechains/tests.rs",
-    "crates/fd-optim/src/mc_search/replica/steric/tests.rs",
-    "crates/fd-optim/src/mc_search/replica/tests.rs",
-    "crates/fd-optim/src/mc_search/restart/tests.rs",
-];
-
-/// Whether this build might compile `#[cfg(test)]` code. Any flag mentioning
-/// `test` and any unread `@argfile` count: a false positive only splits identities.
-pub(crate) fn test_cfg_possible(cargo_cfg_test: bool, flags: &str) -> bool {
-    cargo_cfg_test || flags.contains("test") || flags.contains('@')
-}
-
-/// `path:sha256` lines for the receipt (every file) and for the preparation ID,
-/// which omits a listed test-only file while its guard is in force.
-pub(crate) fn source_digests(root: &Path, files: &[PathBuf], test_cfg: bool) -> (String, String) {
-    let (mut receipt, mut preparation) = (String::new(), String::new());
+fn source_digests(root: &Path, files: &[PathBuf]) -> String {
+    let mut receipt = String::new();
     for file in files {
         let relative = file.strip_prefix(root).expect("workspace-relative input");
-        let bytes = fs::read(file).expect("read preparation fingerprint input");
+        let bytes = fs::read(file).expect("read build fingerprint input");
         let line = format!("{}:{}\n", relative.display(), sha256::sha256_hex(&bytes));
-        let test_only = !test_cfg
-            && TEST_ONLY_SOURCES
-                .iter()
-                .any(|path| relative == Path::new(path))
-            && bytes.starts_with(b"#![cfg(test)]\n");
-        if !test_only {
-            preparation.push_str(&line);
-        }
         receipt.push_str(&line);
     }
-    (receipt, preparation)
+    receipt
 }
 
 fn main() {
@@ -229,39 +190,21 @@ fn main() {
     // the raw flags are never emitted. Path remapping is ignored (see
     // `identity_flags`); other path-bearing flags remain literal configuration.
     let flags = identity_flags(&env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default());
-    let test_cfg = test_cfg_possible(env::var_os("CARGO_CFG_TEST").is_some(), &flags);
-    let (mut sources, preparation) = source_digests(&root, &files, test_cfg);
-    let mut material = format!("fd-native-prep-build-v1\n{preparation}");
+    let mut sources = source_digests(&root, &files);
     let mut modules = Vec::new();
     for name in HOST_ABI_MODULES {
         collect(&root.join(name), &mut modules);
     }
-    sources.push_str(&source_digests(&root, &modules, test_cfg).0);
-    // The receipt also covers the embedded PTX; the preparation ID does not.
+    sources.push_str(&source_digests(&root, &modules));
     let ptx = root.join("kernels/rust-ptx/fd_cuda_kernels.ptx");
     println!("cargo:rerun-if-changed={}", ptx.display());
-    sources.push_str(&source_digests(&root, &[ptx], test_cfg).0);
-    // Cargo automatically reruns the script for changes in its target/profile
-    // settings. Include them so different numerical builds are not mixed.
-    for name in ["TARGET", "PROFILE", "OPT_LEVEL", "CARGO_CFG_TARGET_FEATURE"] {
-        material.push_str(&format!("{name}={}\n", env::var(name).unwrap_or_default()));
-    }
-    material.push_str(&format!(
-        "rustflags_sha256={}\n",
-        sha256::sha256_hex(flags.as_bytes())
-    ));
+    sources.push_str(&source_digests(&root, &[ptx]));
     let compiler = Command::new(env::var_os("RUSTC").expect("rustc path"))
         .arg("-vV")
         .output()
         .expect("query rustc version");
     assert!(compiler.status.success(), "cannot identify rustc");
     let compiler = String::from_utf8(compiler.stdout).expect("rustc version text");
-    material.push_str(&compiler);
-    println!(
-        "cargo:rustc-env=FD_NATIVE_PREP_BUILD_ID={}",
-        sha256::sha256_hex(material.as_bytes())
-    );
-
     // Manifest build receipt. Empty means unknown; no Git is consulted.
     let revision = supplied("FD_BUILD_REVISION");
     let dirty = supplied("FD_PACKAGE_DIRTY");

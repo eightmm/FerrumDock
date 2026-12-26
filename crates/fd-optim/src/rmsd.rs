@@ -5,6 +5,7 @@
 //! **without** Kabsch / rotational alignment so binding-site translations and
 //! orientations are preserved.
 
+use fd_core::stereo::{induced_permutation_sign, signed_tetra_volume};
 use fd_core::{Pose, Vec3};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -984,42 +985,20 @@ impl StereoConstraints {
     }
 }
 
-fn induced_perm_sign(mapped: &[usize], target: &[usize]) -> Option<i8> {
-    let k = mapped.len();
-    if k != target.len() || k > 4 {
-        return None;
-    }
-    let mut pos = [0usize; 4];
-    let mut used = [false; 4];
-    for (i, &val) in mapped.iter().enumerate() {
-        let j = target.iter().position(|&t| t == val)?;
-        if used[j] {
-            return None;
-        }
-        used[j] = true;
-        pos[i] = j;
-    }
-    let mut inversions = 0usize;
-    for i in 0..k {
-        for j in (i + 1)..k {
-            if pos[i] > pos[j] {
-                inversions += 1;
-            }
-        }
-    }
-    Some(if inversions.is_multiple_of(2) { 1 } else { -1 })
-}
-
-fn check_chiral_when_ready(
+/// Prune a partial atom mapping if it contradicts a validated chiral center.
+/// `usize::MAX` denotes an unassigned atom: defer the parity check until ready.
+pub fn check_chiral_when_ready(
     perm: &[usize],
     src: &ChiralCenterConstraint,
     chiral_by_center: &[Option<&ChiralCenterConstraint>],
 ) -> bool {
-    let dst_atom = perm[src.center_atom];
+    let Some(&dst_atom) = perm.get(src.center_atom) else {
+        return false;
+    };
     if dst_atom == usize::MAX {
         return true;
     }
-    let Some(dst) = chiral_by_center[dst_atom] else {
+    let Some(Some(dst)) = chiral_by_center.get(dst_atom) else {
         return false;
     };
     if src.implicit_hydrogen != dst.implicit_hydrogen || src.neighbors.len() != dst.neighbors.len()
@@ -1028,14 +1007,19 @@ fn check_chiral_when_ready(
     }
     let mut mapped = [0usize; 4];
     let k = src.neighbors.len();
+    if k > mapped.len() {
+        return false;
+    }
     for (i, &nb) in src.neighbors.iter().enumerate() {
-        let m = perm[nb];
+        let Some(&m) = perm.get(nb) else {
+            return false;
+        };
         if m == usize::MAX {
             return true;
         }
         mapped[i] = m;
     }
-    let Some(sign) = induced_perm_sign(&mapped[..k], &dst.neighbors) else {
+    let Some(sign) = induced_permutation_sign(&mapped[..k], &dst.neighbors) else {
         return false;
     };
     match (src.parity, dst.parity) {
@@ -1046,13 +1030,16 @@ fn check_chiral_when_ready(
     }
 }
 
-fn check_double_bond_when_ready(
+/// Check a validated double bond against a partial atom mapping. A destination
+/// pair is keyed by increasing atom index; `usize::MAX` means unassigned.
+pub fn check_double_bond_when_ready(
     perm: &[usize],
     src: &DoubleBondConstraint,
     double_bonds_by_pair: &BTreeMap<(usize, usize), &DoubleBondConstraint>,
 ) -> bool {
-    let a_prime = perm[src.atom_a];
-    let b_prime = perm[src.atom_b];
+    let (Some(&a_prime), Some(&b_prime)) = (perm.get(src.atom_a), perm.get(src.atom_b)) else {
+        return false;
+    };
     if a_prime == usize::MAX || b_prime == usize::MAX {
         return true;
     }
@@ -1070,8 +1057,9 @@ fn check_double_bond_when_ready(
     };
     match (src.ref_a, src.ref_b, target_ref_a, target_ref_b) {
         (Some(sra), Some(srb), Some(dra), Some(drb)) => {
-            let mra = perm[sra];
-            let mrb = perm[srb];
+            let (Some(&mra), Some(&mrb)) = (perm.get(sra), perm.get(srb)) else {
+                return false;
+            };
             if mra == usize::MAX || mrb == usize::MAX {
                 return true;
             }
@@ -1085,33 +1073,6 @@ fn check_double_bond_when_ready(
         }
         (None, None, None, None) => dst.stereo == src.stereo,
         _ => false,
-    }
-}
-
-fn signed_tetra_volume(
-    coords: &[Vec3],
-    center: usize,
-    neighbors: &[usize],
-    implicit_h: bool,
-) -> f64 {
-    if implicit_h {
-        if neighbors.len() != 3 {
-            return 0.0;
-        }
-        let c = coords[center];
-        let v0 = coords[neighbors[0]] - c;
-        let v1 = coords[neighbors[1]] - c;
-        let v2 = coords[neighbors[2]] - c;
-        v0.dot(v1.cross(v2))
-    } else {
-        if neighbors.len() != 4 {
-            return 0.0;
-        }
-        let p0 = coords[neighbors[0]];
-        let v1 = coords[neighbors[1]] - p0;
-        let v2 = coords[neighbors[2]] - p0;
-        let v3 = coords[neighbors[3]] - p0;
-        v1.dot(v2.cross(v3))
     }
 }
 
@@ -1335,13 +1296,15 @@ pub fn sym_rmsd_stereo(
                 return true;
             }
             let v_src =
-                signed_tetra_volume(a, src.center_atom, &src.neighbors, src.implicit_hydrogen);
+                signed_tetra_volume(a, src.center_atom, &src.neighbors, src.implicit_hydrogen)
+                    .expect("validated tetrahedral center");
             if v_src.abs() <= VOL_EPS {
                 return true;
             }
             let dst_atom = perm[src.center_atom];
             let mapped_neighbors: Vec<usize> = src.neighbors.iter().map(|&nb| perm[nb]).collect();
-            let v_dst = signed_tetra_volume(a, dst_atom, &mapped_neighbors, src.implicit_hydrogen);
+            let v_dst = signed_tetra_volume(a, dst_atom, &mapped_neighbors, src.implicit_hydrogen)
+                .expect("permutation of validated tetrahedral center");
             v_dst.abs() <= VOL_EPS || v_src.signum() == v_dst.signum()
         });
         if !vol_ok {
@@ -1791,6 +1754,75 @@ pub fn cluster_top_k<T: Clone + DiversePoseCandidate>(
         }
     }
     Ok(retained)
+}
+
+/// Like [`cluster_top_k`], returning each retained representative alongside
+/// `n_unique_chains`: the number of distinct `chain_id`s (`tie_break_key().0`)
+/// among `candidates` within `support_rmsd_cutoff` Å of that representative.
+///
+/// The retained representatives and their ordering are guaranteed identical to
+/// [`cluster_top_k`].
+pub fn cluster_top_k_with_support<T: Clone + DiversePoseCandidate>(
+    candidates: &[T],
+    config: &ClusteringConfig,
+    support_rmsd_cutoff: f64,
+) -> Result<Vec<(T, usize)>, RmsdError> {
+    if !support_rmsd_cutoff.is_finite() || support_rmsd_cutoff < 0.0 {
+        return Err(RmsdError::InvalidInput(
+            "support_rmsd_cutoff must be finite and non-negative",
+        ));
+    }
+    let kept = cluster_top_k(candidates, config)?;
+    if kept.is_empty() {
+        return Ok(Vec::new());
+    }
+    let atoms = kept[0].heavy_coords().len();
+    let validated_group = match &config.metric {
+        RmsdMetric::SymmetryAware(group) => {
+            if atoms != group.atom_count {
+                return Err(RmsdError::LengthMismatch {
+                    expected: group.atom_count,
+                    actual: atoms,
+                });
+            }
+            Some(ValidatedAutomorphismGroup::new(group)?)
+        }
+        RmsdMetric::DirectAtomOrder => None,
+    };
+    let limit = exact_threshold_sq_cutoff(support_rmsd_cutoff, atoms as f64);
+    let mut chain_set = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(kept.len());
+    for rep in kept {
+        chain_set.clear();
+        chain_set.insert(rep.tie_break_key().0);
+        let rep_coords = rep.heavy_coords();
+        let rep_ord = ordinary_rmsd_coords(rep_coords);
+        for cand in candidates {
+            let cid = cand.tie_break_key().0;
+            if chain_set.contains(&cid) {
+                continue;
+            }
+            let c_coords = cand.heavy_coords();
+            let below = if rep_ord && ordinary_rmsd_coords(c_coords) {
+                ordinary_cluster_pair_below(
+                    c_coords,
+                    rep_coords,
+                    validated_group.as_ref(),
+                    support_rmsd_cutoff,
+                    limit,
+                )
+            } else if let Some(group) = &validated_group {
+                group.is_below(c_coords, rep_coords, support_rmsd_cutoff)?
+            } else {
+                direct_rmsd(c_coords, rep_coords)? < support_rmsd_cutoff
+            };
+            if below {
+                chain_set.insert(cid);
+            }
+        }
+        out.push((rep, chain_set.len()));
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3196,5 +3228,65 @@ mod tests {
             oracle_ms / fast_ms.max(1e-9),
             pair_oracle_ms / pair_val_ms.max(1e-9)
         );
+    }
+
+    #[test]
+    fn cluster_top_k_with_support_matches_reps_and_counts_unique_chains() {
+        #[derive(Clone, Debug, PartialEq)]
+        struct TestCand {
+            energy: f64,
+            coords: Vec<Vec3>,
+            chain: usize,
+            prop: usize,
+            id: u64,
+        }
+        impl DiversePoseCandidate for TestCand {
+            fn sort_energy(&self) -> f64 {
+                self.energy
+            }
+            fn heavy_coords(&self) -> &[Vec3] {
+                &self.coords
+            }
+            fn tie_break_key(&self) -> (usize, usize, u64) {
+                (self.chain, self.prop, self.id)
+            }
+        }
+        let mk = |energy: f64, x: f64, chain: usize, prop: usize, id: u64| TestCand {
+            energy,
+            coords: vec![Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 0.0, 0.0)],
+            chain,
+            prop,
+            id,
+        };
+        // Cluster A around x=0.0 has 3 distinct chains (0, 1, 2) within 2.0 A, plus a duplicate from chain 0.
+        // At fine cutoff 1.25 A, x=1.5 is a separate fine representative, yet both x=0.0 and x=1.5
+        // sit within 2.0 A of each other, so x=0.0 sees chains {0, 1, 2} = 3 unique chains.
+        // Cluster B around x=10.0 has 1 unique chain (chain 5).
+        let candidates = vec![
+            mk(-9.0, 0.0, 0, 1, 0),
+            mk(-8.8, 0.4, 0, 2, 1),  // duplicate chain 0
+            mk(-8.5, 0.5, 1, 1, 2),  // chain 1 within 2.0 A of x=0.0
+            mk(-8.0, 1.5, 2, 1, 3),  // chain 2: >= 1.25 A from x=0.0, < 2.0 A from x=0.0
+            mk(-7.0, 10.0, 5, 1, 4), // isolated cluster B, chain 5 only
+        ];
+        let cfg = ClusteringConfig {
+            rmsd_cutoff: 1.25,
+            max_modes: 10,
+            energy_window: Some(5.0),
+            metric: RmsdMetric::DirectAtomOrder,
+        };
+        let plain = cluster_top_k(&candidates, &cfg).unwrap();
+        let with_sup = cluster_top_k_with_support(&candidates, &cfg, 2.0).unwrap();
+        assert_eq!(plain.len(), with_sup.len());
+        assert_eq!(plain.len(), 3);
+        for (a, (b, _)) in plain.iter().zip(with_sup.iter()) {
+            assert_eq!(a, b);
+        }
+        // x=0.0 has chains {0, 1, 2} within 2.0 A -> 3 unique chains
+        assert_eq!(with_sup[0].1, 3);
+        // x=1.5 has chains {0, 1, 2} within 2.0 A -> 3 unique chains
+        assert_eq!(with_sup[1].1, 3);
+        // x=10.0 has chain {5} only -> 1 unique chain
+        assert_eq!(with_sup[2].1, 1);
     }
 }

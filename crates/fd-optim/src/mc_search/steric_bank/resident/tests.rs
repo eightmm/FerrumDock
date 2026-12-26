@@ -112,9 +112,16 @@ struct Replay {
     restarts: Vec<HardRestart>,
     corrupt: Option<fn(&mut Vec<ResidentSolve>)>,
     fail_at: Option<usize>,
+    exchanges: Vec<(usize, [f64; SLOTS])>,
+    exchange_skew: usize,
+    exchange_fail: bool,
+    cancel_on_exchange: Option<std::sync::Arc<AtomicBool>>,
 }
 
 impl ResidentExplorer for Replay {
+    fn supports_exchange(&self) -> bool {
+        true
+    }
     fn batch_promotions(&self) -> bool {
         !self.serial
     }
@@ -144,6 +151,35 @@ impl ResidentExplorer for Replay {
             self.starts = search.initial_poses.clone().unwrap();
         }
         Ok(())
+    }
+    fn exchange(
+        &mut self,
+        round: usize,
+        draws: [f64; SLOTS],
+    ) -> Result<ResidentExchange, SearchError> {
+        self.exchanges.push((round, draws));
+        if self.exchange_fail {
+            return Err(BAD);
+        }
+        if let Some(c) = &self.cancel_on_exchange {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut pairs = 0;
+        for ladder in 0..SLOTS / WIDTH {
+            for edge in (round % 2..WIDTH - 1).step_by(2) {
+                let l = ladder * WIDTH + edge;
+                if self.remain[l] > 1 && self.remain[l + 1] > 1 {
+                    self.remain[l] -= 1;
+                    self.remain[l + 1] -= 1;
+                    pairs += 1;
+                }
+            }
+        }
+        Ok(ResidentExchange {
+            attempted_pairs: pairs + self.exchange_skew,
+            accepted_pairs: pairs / 2,
+            invalid_destinations: 1,
+        })
     }
     fn advance(&mut self, steps: usize) -> Result<Vec<ResidentSolve>, SearchError> {
         if self.fail_at == Some(self.intervals.len()) {
@@ -496,4 +532,128 @@ fn invalid_receipts_and_failed_intervals_never_become_successful_candidates() {
     assert_eq!(stopped.work, LocalOptWork::joint(65 * SLOTS));
     assert!(stopped.result.accounting.cancelled && r.restarts.is_empty());
     assert_eq!(d.promotion_work, LocalOptWork::default());
+}
+
+fn run_re(
+    r: &mut dyn ResidentExplorer,
+    s: &SearchConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
+    run_steric_cooperative_resident_re(
+        r,
+        &Well::default(),
+        s,
+        &|_| true,
+        None,
+        cancel,
+        std::num::NonZeroUsize::new(8).unwrap(),
+    )
+}
+
+#[test]
+fn resident_exchange_charges_cross_work_and_continues_parity_across_epochs() {
+    let s = config(2271);
+    let mut r = Replay::default();
+    let (out, d) = run_re(&mut r, &s, None).unwrap();
+    assert!(r.intervals.iter().all(|&n| n <= 8));
+    assert!(r.exchanges.len() > 4);
+    // Rounds with no eligible pair are not sent to the device but still advance parity.
+    assert!(r.exchanges.windows(2).all(|w| w[0].0 < w[1].0));
+    assert!(r.exchanges.iter().any(|e| e.0 % 2 == 1));
+    for (round, draws) in &r.exchanges {
+        assert!(draws.iter().all(|&u| 0. < u && u < 1.));
+        for ladder in 0..SLOTS / WIDTH {
+            for edge in exchange::edges(*round) {
+                let mut rng = derive_domain_rng(
+                    s.seed,
+                    s.ligand_identity_hash,
+                    ladder,
+                    u64::from_be_bytes(*b"SCREEx01"),
+                    *round,
+                    edge,
+                );
+                assert_eq!(draws[ladder * WIDTH + edge], rng.next_f64_open01());
+            }
+        }
+    }
+    assert_eq!(d.exchange_interval, 8);
+    assert!(d.exchange_attempts > 0);
+    assert_eq!(d.exchange_accepts, d.exchange_attempts / 2);
+    assert_eq!(d.cross_joint_evaluations, 2 * d.exchange_attempts);
+    assert_eq!(d.cross_invalid_outcomes, r.exchanges.len());
+    assert!(d.search_work.joint_evaluations >= d.cross_joint_evaluations);
+    assert_eq!(
+        out.work.joint_evaluations,
+        d.search_work.joint_evaluations + d.promotion_work.joint_evaluations
+    );
+    assert!(out.work.joint_evaluations <= 2271);
+    // Replay asserts empty quotas at the next epoch, so the host mirror matched.
+    assert_eq!(r.remain, [0; SLOTS]);
+}
+
+#[test]
+fn resident_exchange_rejects_observer_unsupported_explorers_and_bad_receipts() {
+    let s = config(2271);
+    let err = run_steric_cooperative_resident_re(
+        &mut Replay::default(),
+        &Well::default(),
+        &s,
+        &|_| true,
+        Some(&|_, _| {}),
+        None,
+        std::num::NonZeroUsize::new(8).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(err.task_work, [LocalOptWork::default()]);
+
+    struct NoExchange(Replay);
+    impl ResidentExplorer for NoExchange {
+        fn begin_epoch(
+            &mut self,
+            s: &SearchConfig,
+            q: [usize; SLOTS],
+            r: Option<&[HardRestart]>,
+        ) -> Result<(), SearchError> {
+            self.0.begin_epoch(s, q, r)
+        }
+        fn advance(&mut self, n: usize) -> Result<Vec<ResidentSolve>, SearchError> {
+            self.0.advance(n)
+        }
+    }
+    let err = run_re(&mut NoExchange(Replay::default()), &s, None).unwrap_err();
+    assert!(matches!(err.error, SearchError::InvalidConfig(_)));
+    assert_eq!(err.task_work, [LocalOptWork::default()]);
+    assert_eq!(err.task_unresolved_evaluations, [0]);
+    assert_eq!(err.task_indeterminate_evaluations, [false]);
+
+    for r in [
+        Replay {
+            exchange_skew: 1,
+            ..Replay::default()
+        },
+        Replay {
+            exchange_fail: true,
+            ..Replay::default()
+        },
+    ] {
+        let err = run_re(&mut { r }, &s, None).unwrap_err();
+        assert_eq!(err.task_work, [LocalOptWork::joint(9 * SLOTS)]);
+        assert_eq!(err.task_unresolved_evaluations, [16]);
+        assert_eq!(err.task_indeterminate_evaluations, [true]);
+    }
+}
+
+#[test]
+fn cancel_during_exchange_keeps_the_completed_cross_charge() {
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    let mut r = Replay {
+        cancel_on_exchange: Some(flag.clone()),
+        ..Replay::default()
+    };
+    let (out, d) = run_re(&mut r, &config(2271), Some(&flag)).unwrap();
+    assert_eq!(r.exchanges.len(), 1);
+    assert!(out.result.accounting.cancelled);
+    assert_eq!(d.exchange_attempts, 8);
+    assert_eq!(d.cross_joint_evaluations, 16);
+    assert_eq!(d.search_work, LocalOptWork::joint(9 * SLOTS + 16));
 }

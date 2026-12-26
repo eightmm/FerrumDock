@@ -854,7 +854,7 @@ fn check_minimized_artifacts(
         1e-10,
     );
     let feasible = max_box_violation <= FEASIBILITY_BOX_TOLERANCE_ANGSTROM;
-    assert!(matches!(field(pose_record, "feasible"), Value::Bool));
+    assert!(matches!(field(pose_record, "feasible"), Value::Bool(_)));
     let raw_manifest = fs::read_to_string(out.join("manifest.json")).unwrap();
     assert!(raw_manifest.contains(&format!(r#""feasible":{feasible}"#)));
 
@@ -881,13 +881,17 @@ fn check_minimized_artifacts(
                 "poses.pdbqt"
             }
             "poses.sdf" => {
-                let document = fd_chem::gateway::parse_sdf_v2000(&bytes).unwrap();
-                let [record] = document.records.as_slice() else {
-                    panic!("expected one minimized SDF record");
-                };
-                assert_eq!(record.atoms.len(), coords.len());
-                for (atom, position) in record.atoms.iter().zip(&coords) {
-                    let error = atom.position - *position;
+                let sdf = std::str::from_utf8(&bytes).unwrap();
+                assert_eq!(sdf.lines().filter(|l| *l == "$$$$").count(), 1);
+                let mut lines = sdf.lines().skip(3);
+                let counts = lines.next().unwrap();
+                assert!(counts.ends_with("V2000"));
+                assert_eq!(counts[..3].trim().parse::<usize>().unwrap(), coords.len());
+                for position in &coords {
+                    let atom = lines.next().unwrap();
+                    let xyz = |i: usize| atom[i..i + 10].trim().parse::<f64>().unwrap();
+                    let error = Vec3::new(xyz(0), xyz(10), xyz(20)) - *position;
+                    assert!(error.is_finite());
                     assert!(error.x.abs().max(error.y.abs()).max(error.z.abs()) <= 0.000_051);
                 }
                 "poses.sdf"

@@ -1,5 +1,7 @@
 # WS29-G [P0 release gate/P2] — Qualification and conditional device acceleration
 
+> Historical only (2026-12-18): raw preparation has moved outside FerrumDock. The current CLI consumes `fdmol-v1` and PDBQT pairs.
+
 Parent [#60](https://github.com/eightmm/FerrumDock/pull/60); design-only.
 Baseline 1b5f07a9. Depends on relevant A–F lanes; integrate #31/#51/#52
 benchmark/conformance and #50 evidence-gated policies. No actual GPU

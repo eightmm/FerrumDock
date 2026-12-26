@@ -64,7 +64,7 @@ thread_local! {
     };
 }
 
-fn boundary(_name: &str) -> Result<()> {
+pub(super) fn boundary(_name: &str) -> Result<()> {
     #[cfg(all(test, target_os = "linux"))]
     if std::env::var_os("FD_TEST_SCREEN_JOURNAL_CRASH").is_some_and(|point| point == _name) {
         std::process::exit(91);
@@ -138,6 +138,34 @@ pub(super) fn read_input(path: &Path, cap: u64) -> Result<Option<Vec<u8>>> {
 
 pub(super) fn regular_digest(path: &Path) -> Result<Digest256> {
     hash_file(path, false)
+}
+
+/// Digest and length of one regular file, both from the same single read, which
+/// requests at most `cap + 1` bytes and fails if the file is longer than `cap`.
+pub(super) fn regular_identity(path: &Path, cap: u64) -> Result<(Digest256, u64)> {
+    let file = open_regular(path, OpenOptions::new().read(true)).map_err(|e| fs_error(path, e))?;
+    let mut counted = CountingReader {
+        inner: file.take(cap.saturating_add(1)),
+        len: 0,
+    };
+    let digest = sha256_reader(&mut counted).map_err(|e| fs_error(path, e))?;
+    if counted.len > cap {
+        return Err(fs_error(path, format!("exceeds the {cap}-byte limit")));
+    }
+    Ok((digest, counted.len))
+}
+
+struct CountingReader<R> {
+    inner: R,
+    len: u64,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        self.len += count as u64;
+        Ok(count)
+    }
 }
 
 fn hash_file(path: &Path, sync: bool) -> Result<Digest256> {
@@ -249,6 +277,7 @@ pub(super) struct Plan {
     pub index: usize,
     pub count: usize,
     pub canonical: bool,
+    pub database: bool,
 }
 
 impl Plan {
@@ -271,7 +300,9 @@ impl Plan {
             self.total,
             self.index,
             self.count,
-            if self.canonical {
+            if self.database {
+                r#","result_schema":"screen-db-v1""#.to_owned()
+            } else if self.canonical {
                 format!(r#","result_schema":"{CANONICAL_SCHEMA}""#)
             } else {
                 String::new()
@@ -293,9 +324,11 @@ impl Plan {
             total: event.usize("tasks")?,
             index: event.usize("shard_index")?,
             count: event.usize("shard_count")?,
+            database: matches!(event.optional("result_schema"),Some(Json::String(schema)) if schema=="screen-db-v1"),
             canonical: match event.optional("result_schema") {
+                Some(Json::String(schema)) if schema == "screen-db-v1" => false,
                 None => false,
-                Some(Json::Str(schema)) if schema == CANONICAL_SCHEMA => true,
+                Some(Json::String(schema)) if schema == CANONICAL_SCHEMA => true,
                 Some(_) => return Err("unsupported journal result schema".into()),
             },
         };
@@ -464,22 +497,29 @@ pub(super) struct Terminal {
 }
 
 impl Terminal {
-    fn names(record: &Object, canonical: bool) -> Result<&'static [&'static str]> {
-        match (
-            record.string("status")?,
-            record.string("failure_kind")?,
-            canonical,
-        ) {
-            ("completed", "", false) => Ok(&TASK_ARTIFACTS),
-            ("completed", "", true) => Ok(&COMPLETED_CANONICAL),
-            ("failed", "no_valid_pose", false) => Ok(&["manifest.json", "scores.tsv"]),
-            ("failed", "no_valid_pose", true) => Ok(&NO_POSE_CANONICAL),
-            ("failed", kind, false) if !kind.is_empty() => Ok(&[]),
-            ("cancelled", "cancelled", false) => Ok(&[]),
-            ("failed", kind, true) if !kind.is_empty() => Ok(&CANONICAL_FILES),
-            ("cancelled", "cancelled", true) => Ok(&CANONICAL_FILES),
-            _ => Err("invalid journal terminal task status".into()),
+    fn names(record: &Object, plan: &Plan) -> Result<&'static [&'static str]> {
+        let names: &'static [&str] =
+            match (record.string("status")?, record.string("failure_kind")?) {
+                ("completed", "") if plan.canonical => &COMPLETED_CANONICAL,
+                ("completed", "") => &TASK_ARTIFACTS,
+                ("failed", "no_valid_pose") if plan.canonical => &NO_POSE_CANONICAL,
+                ("failed", "no_valid_pose") => &["manifest.json", "scores.tsv"],
+                ("failed", kind) | ("cancelled", kind @ "cancelled") if !kind.is_empty() => {
+                    if plan.canonical {
+                        &CANONICAL_FILES
+                    } else {
+                        &[]
+                    }
+                }
+                _ => return Err("invalid journal terminal task status".into()),
+            };
+        if plan.database && !names.is_empty() {
+            record.usize("db_offset")?;
+            record.usize("db_length")?;
+            record.digest("db_sha256")?;
+            return Ok(&[]);
         }
+        Ok(names)
     }
 
     fn verify(&self, path: &Path) -> Result<()> {
@@ -538,7 +578,7 @@ impl State {
         })
     }
 
-    fn apply(&mut self, event: Object, event_digest: Digest256) -> Result<()> {
+    fn apply(&mut self, mut event: Object, event_digest: Digest256) -> Result<()> {
         if self.finalized.is_some() {
             return Err("event follows finalized journal".into());
         }
@@ -565,7 +605,7 @@ impl State {
                 None => None,
                 Some(_) => Some(event.digest("dataset_sha256")?),
             };
-            if dataset.is_some() != self.plan.canonical {
+            if dataset.is_some() != (self.plan.canonical || self.plan.database) {
                 return Err(
                     "finalized journal dataset commitment disagrees with its schema".into(),
                 );
@@ -603,22 +643,25 @@ impl State {
             return Err("journal event has no matching attempt intent".into());
         }
         let observed = &mut entry.attempts[attempt - 1];
+        let db_commit = self.plan.database && kind == "db_commit";
         match kind {
-            "observed" | "sealed" if entry.sealed.is_none() => {
-                let work = Work::decode(&event.object("work")?)?;
+            _ if entry.sealed.is_none() && (db_commit || matches!(kind, "observed" | "sealed")) => {
+                let terminal = kind != "observed";
+                let work = Work::decode(&event.take_object("work")?)?;
                 if observed.is_some_and(|previous| !work.follows(previous)) {
                     return Err("journal attempt work regressed".into());
                 }
                 *observed = Some(work);
-                if kind == "sealed" {
-                    let record = event.object("record")?;
-                    if record.string("task_id")? != id {
+                if terminal {
+                    entry.committed = db_commit;
+                    let record = event.take_object("record")?;
+                    if record.string("task_id")? != entry.id {
                         return Err("journal terminal task ID disagrees with the attempt".into());
                     }
-                    let names = Terminal::names(&record, self.plan.canonical)?;
+                    let names = Terminal::names(&record, &self.plan)?;
                     entry.sealed = Some(Terminal {
                         ordinal,
-                        id: id.to_owned(),
+                        id: entry.id.clone(),
                         attempt,
                         record,
                         seal_digest: event_digest,
@@ -648,7 +691,7 @@ pub(super) struct Object(Vec<(String, Json)>);
 impl Object {
     pub(super) fn from_json(value: Json) -> Result<Self> {
         match value {
-            Json::Obj(fields) => Ok(Self(fields)),
+            Json::Object(fields) => Ok(Self(fields)),
             _ => Err("expected a journal JSON object".into()),
         }
     }
@@ -671,7 +714,7 @@ impl Object {
 
     pub(super) fn string(&self, key: &str) -> Result<&str> {
         match self.get(key)? {
-            Json::Str(value) => Ok(value),
+            Json::String(value) => Ok(value),
             _ => Err(format!("invalid journal string {key}")),
         }
     }
@@ -695,13 +738,18 @@ impl Object {
             .ok_or_else(|| format!("invalid journal digest {key}"))
     }
 
-    fn object(&self, key: &str) -> Result<Self> {
-        Self::from_json(self.get(key)?.clone())
+    fn take_object(&mut self, key: &str) -> Result<Self> {
+        let index = self
+            .0
+            .iter()
+            .position(|(k, _)| k == key)
+            .ok_or_else(|| format!("missing journal field {key}"))?;
+        Self::from_json(self.0.remove(index).1)
     }
 
     fn array(&self, key: &str) -> Result<&[Json]> {
         match self.get(key)? {
-            Json::Arr(items) => Ok(items),
+            Json::Array(items) => Ok(items),
             _ => Err(format!("invalid journal array {key}")),
         }
     }
@@ -731,6 +779,7 @@ fn frame(event: &str, sequence: u64, previous: Digest256) -> (String, Digest256)
 }
 
 pub(super) struct Journal {
+    pub(super) profile: super::RecoveryProfile,
     root: PathBuf,
     _lock: File,
     file: File,
@@ -739,6 +788,8 @@ pub(super) struct Journal {
     bytes: u64,
     state: State,
     broken: bool,
+    /// The append or sync failure that set `broken`.
+    cause: Option<String>,
     torn_tail: Option<Vec<u8>>,
 }
 
@@ -793,8 +844,42 @@ impl Journal {
             bytes,
             state: state.ok_or_else(|| fs_error(&path, "missing journal header"))?,
             broken: false,
+            cause: None,
+            profile: Default::default(),
             torn_tail,
         })
+    }
+
+    /// Read-only parent: never adopt files, recover a torn tail or publish.
+    /// Stand in for a failed event sync.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn poison(&mut self) {
+        self.broken = true;
+    }
+
+    pub(super) fn retry_source(root: &Path, plan: &Plan) -> Result<Self> {
+        let source = Self::load(root, lock(root, false)?, false)?;
+        if !plan.database || plan.count != 1 || &source.state.plan != plan {
+            return Err(fs_error(
+                root,
+                "retry requires the original executable, inputs and effective screen settings",
+            ));
+        }
+        let digest = source
+            .state
+            .finalized
+            .as_ref()
+            .and_then(|f| f.dataset)
+            .ok_or_else(|| fs_error(root, "retry requires a finalized result database"))?;
+        source.verify_batch(true)?;
+        if regular_digest(&root.join("results.parquet"))? != digest {
+            return Err(fs_error(root, "retry database digest mismatch"));
+        }
+        Ok(source)
+    }
+
+    pub(super) fn retry_head(&self) -> Digest256 {
+        self.head
     }
 
     pub(super) fn open(root: &Path, plan: &Plan, tasks: &[(usize, &str)]) -> Result<Self> {
@@ -838,7 +923,11 @@ impl Journal {
             ));
         }
         require_dir(&private)?;
-        if journal.state.finalized.is_some() {
+        if plan.database {
+            if exists(&root.join("tasks"))? {
+                return Err("database journal conflicts with tasks directory".into());
+            }
+        } else if journal.state.finalized.is_some() {
             require_dir(&root.join("tasks"))?;
         } else {
             ensure_dir(&root.join("tasks"))?;
@@ -967,25 +1056,67 @@ impl Journal {
         self.root.join("tasks").join(id)
     }
 
-    fn event(&mut self, raw: String) -> Result<()> {
+    fn event(&mut self, kind: &str, raw: String) -> Result<()> {
+        self.events(kind, std::iter::once(raw))
+    }
+
+    // The caller holds the journal lock for the entire group. Frames remain
+    // individually replayable; no acknowledgement precedes the sync barrier.
+    fn events(&mut self, kind: &str, frames: impl Iterator<Item = String>) -> Result<()> {
         if self.broken {
-            return Err("screen journal failed before acknowledgement".into());
+            return Err(self.poisoned());
         }
         self.broken = true;
-        let (line, digest) = frame(&raw, self.sequence, self.head);
-        if line.len() as u64 > LIMIT {
-            return Err("screen journal event exceeds size limit".into());
+        if let Err(error) = self.append_synced(kind, frames) {
+            self.cause = Some(error.clone());
+            return Err(error);
         }
-        self.state.apply(Object::parse(&raw)?, digest)?;
-        self.file
-            .write_all(line.as_bytes())
-            .and_then(|()| self.file.sync_all())
-            .map_err(|e| fs_error(&self.root.join(JOURNAL), e))?;
-        self.bytes += line.len() as u64;
-        self.sequence += 1;
-        self.head = digest;
         self.broken = false;
         Ok(())
+    }
+
+    /// Any later use of a broken journal repeats why it broke, so the root
+    /// cause survives even when another caller reports first.
+    fn poisoned(&self) -> String {
+        let message = "screen journal failed before acknowledgement";
+        match &self.cause {
+            Some(cause) => format!("{message}: {cause}"),
+            None => message.into(),
+        }
+    }
+
+    fn append_synced(&mut self, kind: &str, frames: impl Iterator<Item = String>) -> Result<()> {
+        for raw in frames {
+            let (line, digest) = frame(&raw, self.sequence, self.head);
+            if line.len() as u64 > LIMIT {
+                return Err("screen journal event exceeds size limit".into());
+            }
+            self.state.apply(Object::parse(&raw)?, digest)?;
+            self.file
+                .write_all(line.as_bytes())
+                .map_err(|e| fs_error(&self.root.join(JOURNAL), e))?;
+            self.bytes += line.len() as u64;
+            self.sequence += 1;
+            self.head = digest;
+        }
+        #[cfg(test)]
+        if kind == "db_commit" {
+            boundary("before_db_commit_sync")?;
+        }
+        #[cfg(test)]
+        if kind == "intent" {
+            boundary("before_intent_sync")?;
+        }
+        let stage = match kind {
+            "intent" => "journal_intent_sync",
+            "observed" => "journal_observe_sync",
+            "db_commit" | "committed" => "journal_commit_sync",
+            "sealed" => "journal_seal_sync",
+            _ => "journal_other_sync",
+        };
+        self.profile
+            .measure(stage, || self.file.sync_all())
+            .map_err(|e| fs_error(&self.root.join(JOURNAL), e))
     }
 
     fn task_event(
@@ -996,15 +1127,19 @@ impl Journal {
         attempt: usize,
         fields: &str,
     ) -> Result<()> {
-        self.event(format!(
+        self.event(kind, Self::task_frame(kind, ordinal, id, attempt, fields))
+    }
+
+    fn task_frame(kind: &str, ordinal: usize, id: &str, attempt: usize, fields: &str) -> String {
+        format!(
             "{{\"kind\":\"{kind}\",\"ordinal\":{ordinal},\"task_id\":{},\"attempt\":{attempt}{fields}}}",
             json_escape(id)
-        ))
+        )
     }
 
     pub(super) fn intent(&mut self, ordinal: usize, id: &str, attempt: usize) -> Result<()> {
         if self.broken {
-            return Err("screen journal failed before acknowledgement".into());
+            return Err(self.poisoned());
         }
         if let Some(entry) = self.state.entries.get(&ordinal) {
             if entry.attempts.len() == attempt && !entry.committed {
@@ -1023,6 +1158,19 @@ impl Journal {
         boundary("after_intent")
     }
 
+    pub(super) fn observe_group<'a>(
+        &mut self,
+        rows: impl Iterator<Item = (usize, &'a str, usize, Work)>,
+    ) -> Result<()> {
+        let mut rows = rows.peekable();
+        if rows.peek().is_none() {
+            return Ok(());
+        }
+        boundary("before_observed")?;
+        self.events("observed", rows.map(|(ordinal,id,attempt,work)|format!("{{\"kind\":\"observed\",\"ordinal\":{ordinal},\"task_id\":{},\"attempt\":{attempt},\"work\":{}}}",json_escape(id),work.encode())))?;
+        boundary("after_observed")
+    }
+
     pub(super) fn observe(
         &mut self,
         ordinal: usize,
@@ -1030,20 +1178,44 @@ impl Journal {
         attempt: usize,
         work: Work,
     ) -> Result<()> {
-        boundary("before_observed")?;
-        self.task_event(
-            "observed",
-            ordinal,
-            id,
-            attempt,
-            &format!(",\"work\":{}", work.encode()),
-        )?;
-        boundary("after_observed")?;
+        self.observe_group(std::iter::once((ordinal, id, attempt, work)))?;
+        if self.state.plan.database {
+            // The single checkpoint file owns all DB payloads, including diagnostics.
+            return Ok(());
+        }
         // The writer gets a fresh attempt directory. Tasks retired before
         // output need no on-disk staging directory.
         let stage = self.stage_path(ordinal, attempt);
         fs::create_dir(&stage).map_err(|e| fs_error(&stage, e))?;
         sync_dir(&self.root.join(PRIVATE))
+    }
+
+    // Each frame can be recovered independently, even if the last frame is
+    // torn. The caller must have synced every referenced checkpoint span.
+    pub(super) fn commit_db_group<'a>(
+        &mut self,
+        rows: impl Iterator<Item = (usize, &'a str, usize, &'a str, Work)>,
+    ) -> Result<()> {
+        if !self.state.plan.database {
+            return Err("expected database journal".into());
+        }
+        boundary("before_seal")?;
+        self.events(
+            "db_commit",
+            rows.map(|(ordinal, id, attempt, record, work)| {
+                Self::task_frame(
+                    "db_commit",
+                    ordinal,
+                    id,
+                    attempt,
+                    &format!(
+                        ",\"work\":{},\"record\":{record},\"artifacts\":[]",
+                        work.encode()
+                    ),
+                )
+            }),
+        )?;
+        boundary("after_commit")
     }
 
     pub(super) fn commit(
@@ -1054,9 +1226,12 @@ impl Journal {
         record: &str,
         work: Work,
     ) -> Result<()> {
-        let stage = self.stage_path(ordinal, attempt);
-        let names = Terminal::names(&Object::parse(record)?, self.state.plan.canonical)?;
+        if self.state.plan.database {
+            return self.commit_db_group(std::iter::once((ordinal, id, attempt, record, work)));
+        }
         boundary("before_seal")?;
+        let stage = self.stage_path(ordinal, attempt);
+        let names = Terminal::names(&Object::parse(record)?, &self.state.plan)?;
         let artifacts = if names.is_empty() {
             Vec::new()
         } else {
@@ -1141,7 +1316,14 @@ impl Journal {
                 })?;
             }
         }
-        self.verify_batch(true)
+        self.verify_batch(true)?;
+        // Only the finalized DB stage is ours. Never recurse into unexpected
+        // files or touch archived torn tails. Replay may already be clean.
+        if self.state.plan.database && exists(&stage)? {
+            fs::remove_dir(&stage).map_err(|e| fs_error(&stage, e))?;
+            sync_dir(&self.root.join(PRIVATE))?;
+        }
+        Ok(())
     }
 
     pub(super) fn recover_batch(&self) -> Result<Option<usize>> {
@@ -1167,6 +1349,58 @@ impl Journal {
 
     pub(super) fn run_id(&self) -> &str {
         &self.state.run_id
+    }
+
+    fn db_path(&self, name: &str) -> PathBuf {
+        self.root
+            .join(PRIVATE)
+            .join(format!("{}-{name}", self.run_id()))
+    }
+
+    /// One append-only checkpoint for all tasks. Only sealed spans are read;
+    /// interrupted writes leave unreachable bytes, never trusted task data.
+    pub(super) fn db_checkpoint(&self) -> Result<(File, PathBuf)> {
+        let path = self.db_path("rows");
+        let stage = self.db_path("staged.parquet");
+        if self.state.finalized.is_some() || exists(&self.root.join("results.parquet"))? {
+            return Err("unexpected published result database".into());
+        }
+        if exists(&stage)? {
+            fs::remove_file(&stage).map_err(|e| fs_error(&stage, e))?;
+        }
+        let file = open_regular(
+            &path,
+            OpenOptions::new().create(true).append(true).read(true),
+        )
+        .map_err(|e| fs_error(&path, e))?;
+        sync_dir(&self.root.join(PRIVATE))?;
+        Ok((file, stage))
+    }
+
+    pub(super) fn db_publisher(&self) -> impl FnOnce(Digest256) -> Result<()> + use<> {
+        let staged = self.db_path("staged.parquet");
+        let dest = self.root.join("results.parquet");
+        move |digest| {
+            if exists(&dest)? {
+                if exists(&staged)? || regular_digest(&dest)? != digest {
+                    return Err("published result database digest mismatch".into());
+                }
+            } else {
+                if regular_digest(&staged)? != digest {
+                    return Err("staged result database digest mismatch".into());
+                }
+                rename_new(&staged, &dest)?;
+            }
+            Ok(())
+        }
+    }
+    pub(super) fn db_cleanup(&self) -> Result<()> {
+        let path = self.db_path("rows");
+        if exists(&path)? {
+            fs::remove_file(&path).map_err(|e| fs_error(&path, e))?;
+            sync_dir(&self.root.join(PRIVATE))?;
+        }
+        Ok(())
     }
 
     pub(super) fn is_canonical(&self) -> bool {
@@ -1228,7 +1462,7 @@ impl Journal {
         dataset: Option<Digest256>,
         publish: impl FnOnce(Digest256) -> Result<()>,
     ) -> Result<()> {
-        if dataset.is_some() != self.state.plan.canonical {
+        if dataset.is_some() != (self.state.plan.canonical || self.state.plan.database) {
             return Err("canonical journals must commit exactly one dataset digest".into());
         }
         let stage_name = format!("batch-{}", nonce());
@@ -1241,7 +1475,7 @@ impl Journal {
         sync_dir(&stage)?;
         sync_dir(&self.root.join(PRIVATE))?;
         boundary("before_finalized")?;
-        self.event(format!(
+        self.event("finalized", format!(
             "{{\"kind\":\"finalized\",\"stage\":\"{stage_name}\",\"failed\":{failed}{},\"artifacts\":[{}]}}",
             dataset.map_or_else(String::new, |digest| format!(",\"dataset_sha256\":\"{digest}\"")),
             Artifact::encode_list(&artifacts)
@@ -1271,8 +1505,8 @@ fn write_object(out: &mut String, fields: &[(String, Json)]) {
 fn write_json(out: &mut String, value: &Json) {
     use std::fmt::Write as _;
     match value {
-        Json::Obj(fields) => write_object(out, fields),
-        Json::Arr(items) => {
+        Json::Object(fields) => write_object(out, fields),
+        Json::Array(items) => {
             out.push('[');
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
@@ -1282,11 +1516,11 @@ fn write_json(out: &mut String, value: &Json) {
             }
             out.push(']');
         }
-        Json::Str(value) => out.push_str(&json_escape(value)),
+        Json::String(value) => out.push_str(&json_escape(value)),
         Json::Uint(n) => {
             let _ = write!(out, "{n}");
         }
-        Json::Num(n) => {
+        Json::Number(n) => {
             let _ = write!(out, "{n}");
         }
         Json::Null => out.push_str("null"),
@@ -1308,7 +1542,10 @@ pub(super) fn merge(roots: &[PathBuf], destination: &Path) -> Result<usize> {
         .first()
         .ok_or_else(|| "no shard roots supplied".to_owned())?;
     let plan = &first.state.plan;
-    if sources.iter().any(|source| source.state.plan.canonical) {
+    if sources
+        .iter()
+        .any(|source| source.state.plan.canonical || source.state.plan.database)
+    {
         return Err("canonical result journals do not support shard merge".into());
     }
     if sources.len() != plan.count {
@@ -1438,6 +1675,7 @@ mod tests {
             index: 0,
             count: 1,
             canonical: false,
+            database: false,
         }
     }
 
@@ -1487,6 +1725,72 @@ mod tests {
         }
         let binding = journal.batch_binding();
         journal.finish("a\nb\n", &binding, 0)
+    }
+
+    #[test]
+    fn database_group_sync_and_replay_prefix() {
+        let _guard = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let plan = Plan {
+            database: true,
+            ..plan()
+        };
+        let work = Work {
+            search_evaluations: 5,
+            search_complete: true,
+            refinement_evaluations: 0,
+            refinement_complete: true,
+        };
+        let records = TASKS.map(|(_, id)| {
+            format!(r#"{{"task_id":"{id}","status":"failed","failure_kind":"test"}}"#)
+        });
+        for point in [None, Some("before_db_commit_sync"), Some("after_commit")] {
+            let tmp = Scratch::new("fd-db-group");
+            let mut j = Journal::open(&tmp.0, &plan, &TASKS).unwrap();
+            j.profile = super::super::RecoveryProfile(Some(Default::default()));
+            for (i, id) in TASKS {
+                j.intent(i, id, 1).unwrap();
+            }
+            j.observe_group(TASKS.iter().map(|&(i, id)| (i, id, 1, work)))
+                .unwrap();
+            FAIL_AT.with(|cell| cell.set(point));
+            let result = j.commit_db_group(
+                TASKS
+                    .iter()
+                    .map(|&(i, id)| (i, id, 1, records[i].as_str(), work)),
+            );
+            if let Some(name) = point {
+                assert!(result.unwrap_err().contains(name));
+            } else {
+                result.unwrap();
+            }
+            let before = point == Some("before_db_commit_sync");
+            assert_eq!(j.broken, before);
+            assert_eq!(
+                j.profile
+                    .0
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .get("journal_commit_sync")
+                    .map(|s| s.count),
+                (!before).then_some(1)
+            );
+            drop(j);
+            let file = tmp.0.join(JOURNAL);
+            let text = fs::read_to_string(&file).unwrap();
+            assert_eq!(text.matches(r#""kind":"db_commit""#).count(), 2);
+            if before {
+                let tail = text.lines().last().unwrap();
+                fs::write(&file, &text[..text.len() - 1 - tail.len() / 2]).unwrap();
+            }
+            let replay = Journal::open(&tmp.0, &plan, &TASKS).unwrap();
+            assert!(replay.terminal(0).is_some());
+            assert_eq!(replay.terminal(1).is_some(), !before);
+            if before {
+                assert_eq!(replay.next_attempt(1), 2);
+            }
+        }
     }
 
     #[test]

@@ -29,6 +29,24 @@ pub struct DistanceRestraint {
 }
 
 impl DistanceRestraint {
+    // Both paths use the same validated atom order and receptor frame.
+    fn displacement(
+        &self,
+        system: &MolecularSystem,
+        coords: &[Vec3],
+    ) -> Result<(Vec3, f64), EvalError> {
+        let target = match self.target {
+            RestraintTarget::Point(p) => p,
+            RestraintTarget::ReceptorSite(i) => system.receptor_sites[i].0,
+        };
+        let delta = coords[self.ligand_atom] - target;
+        let distance = delta.norm();
+        if !distance.is_finite() {
+            return Err(EvalError::NonFinite("restraint distance"));
+        }
+        Ok((delta, distance))
+    }
+
     fn validate(&self, ligand_atoms: usize, receptor_sites: usize) -> Result<(), EvalError> {
         if self.ligand_atom >= ligand_atoms {
             return Err(EvalError::InvalidInput(
@@ -94,6 +112,28 @@ impl RestraintSet {
             .try_for_each(|r| r.validate(atoms, system.receptor_sites.len()))
     }
 
+    /// Test every inclusive distance window on unrounded final coordinates.
+    /// This is a geometric predicate, not a zero-energy test: a zero-weight
+    /// window still applies. The empty set imposes no conditions.
+    pub fn all_satisfied(
+        &self,
+        system: &MolecularSystem,
+        coords: &[Vec3],
+    ) -> Result<bool, EvalError> {
+        self.validate(system)?;
+        if coords.len() != system.kinematics.reference_coords().len() {
+            return Err(EvalError::InvalidInput(
+                "restraint coordinate count mismatch",
+            ));
+        }
+        let mut passed = true;
+        for r in &self.restraints {
+            let (_, distance) = r.displacement(system, coords)?;
+            passed &= (r.lower_angstrom..=r.upper_angstrom).contains(&distance);
+        }
+        Ok(passed)
+    }
+
     /// Add every restraint's Cartesian derivative (not force) onto
     /// `atom_gradients` and return the total energy. The caller has validated
     /// the set against `system`; `atom_coords` are the current ligand atoms.
@@ -105,15 +145,7 @@ impl RestraintSet {
     ) -> Result<f64, EvalError> {
         let mut total = 0.0;
         for r in &self.restraints {
-            let target = match r.target {
-                RestraintTarget::Point(p) => p,
-                RestraintTarget::ReceptorSite(i) => system.receptor_sites[i].0,
-            };
-            let delta = atom_coords[r.ligand_atom] - target;
-            let distance = delta.norm();
-            if !distance.is_finite() {
-                return Err(EvalError::NonFinite("restraint distance"));
-            }
+            let (delta, distance) = r.displacement(system, atom_coords)?;
             let excess = if distance < r.lower_angstrom {
                 distance - r.lower_angstrom
             } else if distance > r.upper_angstrom {

@@ -80,6 +80,35 @@ class TestPoseBustersSources(unittest.TestCase):
         self.assertEqual(box["size"], [20.0, 22.0, 20.0])
         self.assertEqual(box["box_policy"], "known-pocket-holo-redocking")
 
+    def test_untyped_receptor_reports_sodium_without_aliasing_acceptor_nitrogen(self):
+        atoms = [mock.Mock(is_ignore=True, atom_type=None, atomic_num=1),
+                 mock.Mock(is_ignore=False, atom_type='NA', atomic_num=7)]
+        monomer = mock.Mock(input_resname='NA', molsetup=mock.Mock(atoms=atoms))
+        PREP._check_receptor_atom_types({'A:609': monomer})
+        atoms.append(mock.Mock(is_ignore=False, atom_type=None, atomic_num=11))
+        with self.assertRaisesRegex(ValueError, 'A:609:NA setup_index=2 atomic_number=11'):
+            PREP._check_receptor_atom_types({'A:609': monomer})
+        self.assertIsNone(atoms[-1].atom_type)
+
+    def test_meeko_pocket_omission_is_strictly_outside_box_and_audited(self):
+        box = PREP.compute_reference_box([(0., 0., 0.)])
+        expected = {'CA', 'N', 'C', 'O', 'CB', 'OG'}
+
+        def atom(x, label='CA', residue='SER', record='ATOM  ', alt=' '):
+            return (f'{record}    1 {label:>4}{alt}{residue} A  15    {x:8.3f}{0.:8.3f}{0.:8.3f}'
+                    f'{1.:6.2f}{0.:6.2f}          {label[0]:>2}')
+
+        far = atom(18.001)
+        result = PREP._audit_distant_residue('A:15', [far], expected, box)
+        self.assertAlmostEqual(result['min_box_distance_A'], 8.001)
+        self.assertEqual(result['omitted_serials'], [1])
+        self.assertEqual(result['missing'], sorted(expected - {'CA'}))
+        for lines in ([atom(18.)], [far, atom(0., 'N')], [atom(float('nan'))], [far, far],
+                      [atom(30., record='HETATM')], [atom(30., residue='HOH')],
+                      [atom(30., alt='A')], [atom(30., label='CX')], [atom(30., k) for k in expected]):
+            with self.subTest(lines=lines), self.assertRaises(ValueError):
+                PREP._audit_distant_residue('A:15', lines, expected, box)
+
     def test_torsion_strata_buckets(self):
         self.assertEqual(PREP.torsion_stratum(0), "0-2")
         self.assertEqual(PREP.torsion_stratum(2), "0-2")
@@ -992,13 +1021,15 @@ class TestPoseBustersSources(unittest.TestCase):
     def test_transcribed_payload_keys_still_appear_in_serializer_sources(self):
         # The hand-transcribed payloads must fail loudly if a serializer renames a key the reader uses.
         root = Path(__file__).resolve().parents[2] / "crates/fd-cli/src"
-        dock_run = (root / "manifest.rs").read_text()
+        dock_run = (root / "manifest.rs").read_text().split('#[cfg(test)]', 1)[0]
+        fields = set(re.findall(r'\.json_field\(\s*\d+,\s*"(\w+)"', dock_run))
+        fields.update(re.findall(r'\\"(\w+)\\":', dock_run))
         ad4 = (root / "dock/ad4_search.rs").read_text()
         self.assertIn('pub const RUN_MANIFEST_SCHEMA: &str = "fd-dock-run-v1";', dock_run)
         for key in ("configuration", "search_execution", "effort", "total_evaluations",
                     "energy_only_evaluations", "timing_ms", "search_ms", "cuda_execution", "ptx_sha256"):
-            self.assertIn(f'\\"{key}\\"', dock_run, key)
-        self.assertNotIn('\\"search_precision\\"', dock_run)
+            self.assertIn(key, fields)
+        self.assertNotIn('search_precision', fields)
         for fragment in ('"schema_version": "fd-ad4-dock-v1"', '"search": "single-seed-host-mc"',
                          '"search_precision": "{precision}"', '"joint_evaluations": {joint}',
                          '"energy_only_evaluations": {replay_evals}', '"search": {search_ms}',
@@ -1214,26 +1245,78 @@ class TestPoseBustersSources(unittest.TestCase):
         self.assertFalse(result["top1_pb_valid"])
         self.assertEqual(len(result["pb_pose_checks"]), 2)
 
-    def test_load_target_geometry_allows_start_conf_different_from_crystal(self):
+    def test_load_target_geometry_independent_conformer_with_graph_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             (tdir / "ligand.pdbqt").write_text(
-                "ROOT\nATOM      1  C1  UNL     1       0.000   0.000   0.000  0.00  0.00     0.000 C \nENDROOT\nTORSDOF 0\n",
+                "ROOT\nATOM      1  C1  UNL     1       0.000   0.000   0.000  0.00  0.00     0.000 C \n"
+                "ATOM      2  O2  UNL     1       1.000   0.000   0.000  0.00  0.00     0.000 OA\nENDROOT\nTORSDOF 0\n",
                 encoding="ascii",
             )
-            (tdir / "crystal_ligand_heavy.json").write_text(
-                json.dumps([{"serial": 1, "atom_name": "C1", "element": "C", "coords": [10.0, 20.0, 30.0]}]),
-                encoding="utf-8",
-            )
-            (tdir / "ligand_graph_map.json").write_text(
-                json.dumps({"heavy_serial_to_ref_atom_idx": {"1": 0}}),
-                encoding="utf-8",
-            )
-            template, heavy, reference, gmap = RUN._load_target_geometry(tdir)
-            self.assertEqual(heavy, [1])
-            self.assertEqual(reference[1], (10.0, 20.0, 30.0))
-            self.assertEqual(template[1][1], (0.0, 0.0, 0.0))
-            self.assertEqual(gmap["heavy_serial_to_ref_atom_idx"]["1"], 0)
+            ref_path = tdir / "crystal_ligand_heavy.json"
+            map_path = tdir / "ligand_graph_map.json"
+            rows = [{"serial": 1, "atom_name": "C1", "element": "C",
+                     "coords": [10.0, 20.0, 30.0], "ref_atom_idx": 0},
+                    {"serial": 2, "atom_name": "O2", "element": "O",
+                     "coords": [11.0, 20.0, 30.0], "ref_atom_idx": 1}]
+            graph = {"heavy_serial_to_ref_atom_idx": {"1": 0, "2": 1},
+                     "ref_heavy_count": 2, "ref_sdf": str(tdir / "ref.sdf")}
+            ref_path.write_text(json.dumps(rows))
+            map_path.write_text(json.dumps(graph))
+            self.assertEqual(RUN._load_target_geometry(tdir)[2][1], (10., 20., 30.))
+            def verified():
+                return RUN._load_target_geometry(tdir, verify_reference_graph=True)
+
+            atoms = [mock.Mock(), mock.Mock()]
+            for idx, (atom, symbol, number) in enumerate(zip(atoms, ("C", "O"), (6, 8))):
+                atom.GetIdx.return_value = idx
+                atom.GetSymbol.return_value = symbol
+                atom.GetAtomicNum.return_value = number
+            mol = mock.Mock()
+            mol.GetAtoms.return_value = atoms
+            mol.GetAtomWithIdx.side_effect = atoms.__getitem__
+            mol.GetNumConformers.return_value = 1
+            bond = mock.Mock()
+            bond.GetBeginAtomIdx.return_value = 0
+            bond.GetEndAtomIdx.return_value = 1
+            mol.GetBonds.return_value = [bond]
+            (tdir / "ligand.fdmol").write_text("bond 1 2 single\n")
+            mol.GetConformer.return_value.GetAtomPosition.side_effect = [
+                (10.0, 20.0, 30.0), (11.0, 20.0, 30.0)].__getitem__
+            chem = mock.Mock()
+            chem.MolFromMolFile.return_value = mol
+            with mock.patch.dict(sys.modules, {"rdkit": mock.Mock(Chem=chem)}):
+                template, heavy, reference, gmap = verified()
+                self.assertEqual(heavy, [1, 2])
+                self.assertEqual(reference[1], (10.0, 20.0, 30.0))
+                self.assertEqual(template[1][1], (0.0, 0.0, 0.0))
+                self.assertEqual(gmap, graph)
+                (tdir / "ligand.fdmol").write_text("")
+                with self.assertRaisesRegex(ValueError, "connectivity differs"):
+                    verified()
+                (tdir / "ligand.fdmol").write_text("bond 1 2 single\n")
+
+                for invalid in (rows[::-1], [rows[0], rows[0]], rows[:1],
+                                [{**rows[0], "element": "N"}, rows[1]],
+                                [{**rows[0], "coords": [float("nan"), 0, 0]}, rows[1]],
+                                [{**rows[0], "ref_atom_idx": 1}, rows[1]]):
+                    with self.subTest(rows=invalid):
+                        ref_path.write_text(json.dumps(invalid))
+                        with self.assertRaises(ValueError):
+                            verified()
+                ref_path.write_text(json.dumps(rows))
+                map_path.write_text(json.dumps({**graph, "heavy_serial_to_ref_atom_idx": {"1": 1, "2": 0}}))
+                with self.assertRaisesRegex(ValueError, "bijection"):
+                    verified()
+                map_path.write_text(json.dumps(graph))
+                ref_path.write_text(json.dumps([{**rows[0], "coords": [99, 20, 30]}, rows[1]]))
+                with self.assertRaisesRegex(ValueError, "coordinates differ from crystal SDF"):
+                    verified()
+
+            map_path.write_text(json.dumps(graph))
+            ref_path.write_text(json.dumps([{**rows[0], "coords": [0, 0, 0]},
+                                            {**rows[1], "coords": [1, 0, 0]}]))
+            self.assertEqual(RUN._load_target_geometry(tdir)[1], [1, 2])
 
 
 class TestPoseBustersWorkerStartup(unittest.TestCase):

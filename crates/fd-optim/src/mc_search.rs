@@ -3,15 +3,13 @@
 //! molecular local optimization (`Opt00Bfgs`, `Opt01Lbfgs`, `Opt02CautiousLbfgs`,
 //! `Opt03Adadelta`).
 
-#[cfg(test)]
-mod adaptive;
 pub(crate) mod replica;
 pub mod restart;
 pub mod steric_bank;
 
 use crate::rmsd::{
-    cluster_top_k, ClusteringConfig, DiversePoseCandidate, RmsdError, RmsdMetric,
-    DEFAULT_RMSD_CUTOFF_ANGSTROM,
+    cluster_top_k, cluster_top_k_with_support, ClusteringConfig, DiversePoseCandidate, RmsdError,
+    RmsdMetric, DEFAULT_RMSD_CUTOFF_ANGSTROM,
 };
 use crate::{
     minimize, minimize_adadelta, minimize_cautious_lbfgs, minimize_lbfgs, AdadeltaOptions,
@@ -250,7 +248,34 @@ pub struct PoseEnergy {
     pub search_objective: f64,
 }
 
+impl From<fd_scoring::EnergyBreakdown> for PoseEnergy {
+    fn from(b: fd_scoring::EnergyBreakdown) -> Self {
+        Self {
+            intermolecular: b.intermolecular,
+            intramolecular: b.intramolecular,
+            box_penalty: b.box_penalty,
+            constraint_penalty: b.constraint_penalty,
+            search_objective: b.search_objective,
+        }
+    }
+}
+
 impl PoseEnergy {
+    /// Restore the evaluation mode at the reporting boundary without recomputing the objective.
+    pub fn breakdown(
+        self,
+        evaluation_mode: fd_scoring::EvaluationMode,
+    ) -> fd_scoring::EnergyBreakdown {
+        fd_scoring::EnergyBreakdown {
+            intermolecular: self.intermolecular,
+            intramolecular: self.intramolecular,
+            box_penalty: self.box_penalty,
+            constraint_penalty: self.constraint_penalty,
+            search_objective: self.search_objective,
+            evaluation_mode,
+        }
+    }
+
     pub fn is_finite(&self) -> bool {
         self.intermolecular.is_finite()
             && self.intramolecular.is_finite()
@@ -633,6 +658,11 @@ pub struct SearchConfig {
     /// Explicit starts require zero initialization retries; there is no random
     /// fallback. `None` preserves each strategy's existing initialization.
     pub initial_poses: Option<Vec<Pose>>,
+    /// Optional per-chain pre-selected torsion vectors (e.g. `--init-sampler torsion-bank`).
+    /// Preserves each chain's torsion angles while allowing normal box
+    /// translation/orientation sampling and initialization retries on steric clash
+    /// or infeasibility. Mutually exclusive with `initial_poses`.
+    pub initial_torsions: Option<Vec<Vec<f64>>>,
     /// Optional strict global joint-evaluation budget partitioned across chains before launch.
     /// MC charges all work categories reported by counted local solves to this budget.
     pub max_total_evaluations: Option<usize>,
@@ -660,6 +690,7 @@ impl SearchConfig {
             proposals_per_chain: 32,
             max_init_retries_per_chain: 4,
             initial_poses: None,
+            initial_torsions: None,
             max_total_evaluations: None,
             temperature_energy: 1.2,
             translation_step_angstrom: 2.0,
@@ -682,6 +713,11 @@ impl SearchConfig {
         self.local_opt.validate()?;
         if self.num_chains == 0 {
             return Err(SearchError::InvalidConfig("num_chains must be positive"));
+        }
+        if self.initial_poses.is_some() && self.initial_torsions.is_some() {
+            return Err(SearchError::InvalidConfig(
+                "cannot specify both initial_poses and initial_torsions",
+            ));
         }
         if self.initial_poses.is_some() && self.max_init_retries_per_chain != 0 {
             return Err(SearchError::InvalidConfig(
@@ -749,6 +785,25 @@ impl SearchConfig {
                 }
             }
         }
+        if let Some(torsion_bank) = &self.initial_torsions {
+            if torsion_bank.len() != expected_starts {
+                return Err(SearchError::InvalidConfig(
+                    "initial torsions must match the strategy initialization size",
+                ));
+            }
+            for torsions in torsion_bank {
+                if torsions.len() != active_torsions {
+                    return Err(SearchError::EvaluatorMismatch(
+                        "initial torsion count does not match the evaluator",
+                    ));
+                }
+                if torsions.iter().any(|angle| !angle.is_finite()) {
+                    return Err(SearchError::InvalidConfig(
+                        "initial torsion angles must be finite",
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -812,6 +867,8 @@ pub struct SearchAccounting {
 #[derive(Clone, Debug, PartialEq)]
 pub struct McSearchResult {
     pub candidates: Vec<CandidatePose>,
+    /// Per-candidate count of unique `chain_id`s within 2.0 Å in the search archive (`n_unique_chains`).
+    pub candidate_supports: Vec<usize>,
     pub best_search_pose: Option<CandidatePose>,
     pub stop_reason: SearchStopReason,
     pub accounting: SearchAccounting,
@@ -1445,6 +1502,34 @@ pub(super) fn sample_initial_pose(
     })
 }
 
+/// Sample a random box translation and orientation while optionally pinning
+/// the starting torsion vector (preserving retry-safe initialization for
+/// torsion-bank conformers and keeping `fixed_torsions == None` byte-identical
+/// to [`sample_initial_pose`]).
+pub(super) fn sample_initial_pose_with_torsions(
+    rng: &mut Pcg64,
+    box_bounds: &SearchBoxBounds,
+    active_torsions: usize,
+    fixed_torsions: Option<&[f64]>,
+) -> Result<Pose, EvalError> {
+    let Some(torsions) = fixed_torsions else {
+        return sample_initial_pose(rng, box_bounds, active_torsions);
+    };
+    let min_c = box_bounds.min_corner();
+    let max_c = box_bounds.max_corner();
+    let translation = Vec3::new(
+        rng.uniform_range(min_c.x, max_c.x),
+        rng.uniform_range(min_c.y, max_c.y),
+        rng.uniform_range(min_c.z, max_c.z),
+    );
+    let orientation = rng.uniform_rotation()?;
+    Ok(Pose {
+        translation,
+        orientation,
+        torsions: torsions.to_vec(),
+    })
+}
+
 fn propose_move(
     cfg: &SearchConfig,
     pose: &Pose,
@@ -1878,10 +1963,14 @@ fn run_mc_search_mixed_batch_counted(
                             );
                             let start = match &task.config.initial_poses {
                                 Some(poses) => poses[chain_id].clone(),
-                                None => sample_initial_pose(
+                                None => sample_initial_pose_with_torsions(
                                     &mut rng,
                                     &task.config.search_box,
                                     layouts[task_idx].active_torsions,
+                                    task.config
+                                        .initial_torsions
+                                        .as_ref()
+                                        .map(|bank| bank[chain_id].as_slice()),
                                 )?,
                             };
                             batch_owners.push((task_idx, chain_id));
@@ -2212,6 +2301,7 @@ fn run_mc_search_mixed_batch_counted(
                 if task.accounting.chains_initialized == 0 {
                     results.push(McSearchResult {
                         candidates: Vec::new(),
+                        candidate_supports: Vec::new(),
                         best_search_pose: None,
                         stop_reason: if task.cancelled {
                             SearchStopReason::Cancelled
@@ -2237,7 +2327,14 @@ fn run_mc_search_mixed_batch_counted(
                     energy_window: task.config.energy_window,
                     metric: task.config.rmsd_metric.clone(),
                 };
-                let candidates = cluster_top_k(&task.archive_pool, &final_cfg)?;
+                let (candidates, candidate_supports): (Vec<_>, Vec<_>) =
+                    cluster_top_k_with_support(
+                        &task.archive_pool,
+                        &final_cfg,
+                        DEFAULT_RMSD_CUTOFF_ANGSTROM,
+                    )?
+                    .into_iter()
+                    .unzip();
 
                 let stop_reason = if task.cancelled {
                     SearchStopReason::Cancelled
@@ -2251,6 +2348,7 @@ fn run_mc_search_mixed_batch_counted(
 
                 results.push(McSearchResult {
                     candidates,
+                    candidate_supports,
                     best_search_pose: task.best_search_pose.take(),
                     stop_reason,
                     accounting: task.accounting.clone(),
@@ -2895,5 +2993,104 @@ mod tests {
         let err = run_mc_search_batch_with_evals(&eval, &[c0, c1], None)
             .expect_err("round 2 fails cleanly");
         assert_eq!(err.task_evaluations, vec![4, 10]);
+    }
+
+    #[test]
+    fn initial_torsions_retries_tight_pocket_and_preserves_torsion_vector() {
+        use std::sync::Mutex;
+
+        struct TightPocketRetryEval {
+            seen_starts: Mutex<Vec<Vec<Pose>>>,
+        }
+        impl PoseSearchEvaluator for TightPocketRetryEval {
+            fn active_torsions(&self) -> usize {
+                2
+            }
+            fn heavy_atom_indices(&self) -> &[usize] {
+                &[0]
+            }
+            fn evaluate_pose(&self, _pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+                unreachable!("batch test uses optimize_batch")
+            }
+            fn optimize_batch(
+                &self,
+                starts: &[Pose],
+                _config: &LocalOptConfig,
+                _max_evaluations_per_pose: &[usize],
+            ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError> {
+                let mut log = self.seen_starts.lock().unwrap();
+                let round = log.len();
+                log.push(starts.to_vec());
+                drop(log);
+                // Round 0 simulates every chain's first box placement hitting a severe steric clash
+                // (line-search failure / non-eligible termination), forcing an initialization retry.
+                // Round >= 1 lands feasibly inside the pocket.
+                let outcomes = starts
+                    .iter()
+                    .map(|start| {
+                        let (coord, termination) = if round == 0 {
+                            (
+                                Vec3::new(99.0, 0.0, 0.0),
+                                LocalTermination::LineSearchFailed,
+                            )
+                        } else {
+                            (Vec3::ZERO, LocalTermination::GradientConverged)
+                        };
+                        Ok(LocalOptOutcome {
+                            pose: start.clone(),
+                            energy: PoseEnergy {
+                                intermolecular: -5.0,
+                                intramolecular: 0.0,
+                                box_penalty: 0.0,
+                                constraint_penalty: 0.0,
+                                search_objective: -5.0,
+                            },
+                            atom_coords: vec![coord],
+                            gradient_norm: 0.0,
+                            iterations: 1,
+                            evaluations: 2,
+                            termination,
+                        })
+                    })
+                    .collect();
+                Ok(outcomes)
+            }
+        }
+
+        let bounds = SearchBoxBounds::new(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let bank = vec![vec![0.25, -0.75], vec![-1.10, 0.40], vec![0.85, 1.25]];
+        let mut cfg = SearchConfig::new(bounds);
+        cfg.seed = 42;
+        cfg.num_chains = bank.len();
+        cfg.proposals_per_chain = 0;
+        cfg.max_init_retries_per_chain = 4;
+        cfg.initial_torsions = Some(bank.clone());
+        cfg.local_opt.max_evaluations = 8;
+
+        let eval = TightPocketRetryEval {
+            seen_starts: Mutex::new(Vec::new()),
+        };
+        let results = run_mc_search_batch(&eval, &[cfg], None).expect("retry-safe init succeeds");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].accounting.chains_initialized, 3);
+        assert_eq!(results[0].accounting.init_attempts, 6);
+
+        let rounds = eval.seen_starts.lock().unwrap();
+        assert_eq!(rounds.len(), 2, "expected initial attempt + 1 retry round");
+        for chain in 0..3 {
+            // Pre-selected torsion vector is preserved identically across retries.
+            assert_eq!(rounds[0][chain].torsions, bank[chain]);
+            assert_eq!(rounds[1][chain].torsions, bank[chain]);
+            // Box translation and orientation are freshly resampled on retry.
+            assert_ne!(rounds[0][chain].translation, rounds[1][chain].translation);
+        }
+
+        // Validation rejects simultaneous initial_poses and initial_torsions.
+        let mut bad = SearchConfig::new(bounds);
+        bad.num_chains = 1;
+        bad.max_init_retries_per_chain = 0;
+        bad.initial_poses = Some(vec![Pose::identity(2)]);
+        bad.initial_torsions = Some(vec![vec![0.0, 0.0]]);
+        assert!(bad.validate().is_err());
     }
 }

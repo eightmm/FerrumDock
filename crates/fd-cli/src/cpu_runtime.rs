@@ -40,19 +40,9 @@ fn shift_pose_into(system: &MolecularSystem, pose: &Pose, out: &mut Pose) {
     out.torsions.extend_from_slice(&pose.torsions);
 }
 
-fn pose_energy_from_breakdown(b: fd_scoring::EnergyBreakdown) -> PoseEnergy {
-    PoseEnergy {
-        intermolecular: b.intermolecular,
-        intramolecular: b.intramolecular,
-        box_penalty: b.box_penalty,
-        constraint_penalty: b.constraint_penalty,
-        search_objective: b.search_objective,
-    }
-}
-
 pub fn to_pose_evaluation(eval: fd_scoring::MolecularEvaluation) -> PoseEvaluation {
     PoseEvaluation {
-        energy: pose_energy_from_breakdown(eval.breakdown),
+        energy: eval.breakdown.into(),
         atom_coords: eval.atom_coords,
         param_gradient: eval.param_gradient,
     }
@@ -240,15 +230,8 @@ impl CpuWorkerSlot {
 }
 
 pub fn pose_evaluation_from_view(view: PoseEvalView<'_>) -> PoseEvaluation {
-    let b = view.breakdown;
     PoseEvaluation {
-        energy: PoseEnergy {
-            intermolecular: b.intermolecular,
-            intramolecular: b.intramolecular,
-            box_penalty: b.box_penalty,
-            constraint_penalty: b.constraint_penalty,
-            search_objective: b.search_objective,
-        },
+        energy: view.breakdown.into(),
         atom_coords: view.atom_coords.to_vec(),
         param_gradient: view.param_gradient.to_vec(),
     }
@@ -399,7 +382,7 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
                 atom_coords.extend_from_slice(view.atom_coords);
                 param_gradient.clear();
                 param_gradient.extend_from_slice(view.param_gradient);
-                Ok(pose_energy_from_breakdown(view.breakdown))
+                Ok(PoseEnergy::from(view.breakdown))
             })
         } else {
             let shifted = shift_pose_to_kinematics(self.system, pose);
@@ -410,7 +393,7 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
                     atom_coords.extend_from_slice(&eval.atom_coords);
                     param_gradient.clear();
                     param_gradient.extend_from_slice(&eval.param_gradient);
-                    pose_energy_from_breakdown(eval.breakdown)
+                    PoseEnergy::from(eval.breakdown)
                 })
         };
         (result, true)
@@ -586,7 +569,7 @@ impl PoseSearchEvaluator for CpuDirectEvaluator<'_> {
                 atom_coords.extend_from_slice(view.atom_coords);
                 param_gradient.clear();
                 param_gradient.extend_from_slice(view.param_gradient);
-                Ok(pose_energy_from_breakdown(view.breakdown))
+                Ok(PoseEnergy::from(view.breakdown))
             }),
             None => {
                 let shifted = shift_pose_to_kinematics(self.system, pose);
@@ -595,7 +578,7 @@ impl PoseSearchEvaluator for CpuDirectEvaluator<'_> {
                     atom_coords.extend_from_slice(&eval.atom_coords);
                     param_gradient.clear();
                     param_gradient.extend_from_slice(&eval.param_gradient);
-                    pose_energy_from_breakdown(eval.breakdown)
+                    PoseEnergy::from(eval.breakdown)
                 })
             }
         };

@@ -1,5 +1,7 @@
 # WS29-E [P1] — Receptor pocket conformer generation
 
+> Historical only (2026-12-18): raw preparation has moved outside FerrumDock. The current CLI consumes `fdmol-v1` and PDBQT pairs.
+
 Parent [#60](https://github.com/eightmm/FerrumDock/pull/60); design-only.
 Baseline 1b5f07a9. Implements native provider for WS20 E20-04 (#44),
 not another ensemble docking engine. Can start from verified prepared

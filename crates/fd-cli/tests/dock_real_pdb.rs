@@ -785,6 +785,52 @@ fn gpu_dock(
     (owner, dir, out)
 }
 
+#[test]
+#[ignore = "requires live NVIDIA GPU"]
+fn live_gpu_resident_steric_re8_charges_crosses_without_creating_local_solves() {
+    let (_owner, dir) = temp_dir("gpu-steric-re8");
+    let out = dock_box(
+        "3ptb",
+        &dir,
+        &[
+            "--backend",
+            "cuda",
+            "--policy-preset",
+            "steric-cooperative-v1",
+            "--search-evaluation-budget",
+            "32768",
+            "--local-evals",
+            "48",
+            "--seed",
+            "42",
+            "--benchmark-steric-re8",
+        ],
+    );
+    assert_success(&out);
+    let m = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    Parser::new(&m).parse_document().unwrap();
+    assert_manifest_artifacts_match_disk(&dir, &m);
+    assert!(m.contains(r#""search_execution": "experimental-steric-cooperative-re8-v1""#));
+    let n = |key| manifest_effort(&m, key);
+    assert_eq!(n("exchange_interval"), 8);
+    assert!(n("exchange_launches_included") >= 2 && n("exchanges") > 0);
+    assert!(n("exchange_accepts") <= n("exchanges"));
+    assert_eq!(n("cross_joint_evaluations"), 2 * n("exchanges"));
+    assert_eq!(
+        n("exploration_device_evaluations"),
+        n("initialization_evaluations") + n("mutation_evaluations") + n("cross_joint_evaluations")
+    );
+    assert_eq!(n("total_evaluations") + n("unused_evaluations"), 32768);
+    assert_eq!(
+        n("total_local_solves"),
+        n("initialization_attempts")
+            + n("mutation_attempts")
+            + n("fresh_restarts_attempted")
+            + n("checkpoint_promotions_attempted")
+            + n("terminal_promotions_attempted")
+    );
+}
+
 fn check_resident_steric_boundary() {
     let (owner, first) = temp_dir("gpu-cooperative-3ptb");
     let run = |dir: &Path, spacing: &str, trace: bool, serial: bool| {
@@ -969,18 +1015,7 @@ fn live_gpu_vinardo_end_to_end_on_3ptb_and_10gs() {
 }
 
 fn tsv_rows(dir: &Path) -> Vec<BTreeMap<String, String>> {
-    let text = fs::read_to_string(dir.join("scores.tsv")).unwrap();
-    let mut lines = text.lines();
-    let header: Vec<&str> = lines.next().unwrap().split('\t').collect();
-    lines
-        .map(|line| {
-            header
-                .iter()
-                .map(|h| (*h).to_owned())
-                .zip(line.split('\t').map(str::to_owned))
-                .collect()
-        })
-        .collect()
+    support::tsv(dir.join("scores.tsv"))
 }
 
 fn pdbqt_heavy_models(dir: &Path) -> Vec<Vec<[f64; 3]>> {

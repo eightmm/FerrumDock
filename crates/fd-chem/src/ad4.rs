@@ -22,49 +22,181 @@ fn identity(molecule: &PreparedMolecule) -> String {
     sha256_hex(format!("ad4-molecule-identity-v1\n{molecule:#?}").as_bytes())
 }
 
+// Historical charge markers remain part of the prepared-input contract.
+pub(crate) const CHARGE_DOMAIN_PREFIX: &str = "REMARK FerrumDock charge-domain";
+/// Explicit Vina-only charge domain for bonded metal cofactors (for example
+/// B12 Co in 7XRL) whose partial charges are unassigned placeholders. Never
+/// permitted in AD4.
+pub(crate) const COFACTOR_UNASSIGNED_DOMAIN: &str = "cofactor-unassigned-v1";
+const COFACTOR_UNASSIGNED_OPTION: &str = "charge-domain=cofactor-unassigned-v1";
+/// Explicit Vina-only charge domain for receptor selenium (`Se`, e.g. MSE),
+/// matching AutoDock Vina 1.2.7 `S_P` typing without element aliasing. Never
+/// permitted in AD4.
+pub(crate) const VINA_SE_DOMAIN: &str = "vina-se-v1";
+const VINA_SE_OPTION: &str = "charge-domain=vina-se-v1";
+/// Explicit opt-in experimental Vina-only charge domain for bonded receptor
+/// `Mo` cofactors using the spherical `Met_D` approximation. `Mo` is NOT in
+/// AutoDock Vina 1.2.7 upstream and carries no Mo coordination or
+/// electrostatics model. Never permitted in AD4.
+pub(crate) const EXPERIMENTAL_MO_METD_DOMAIN: &str = "experimental-mo-metd-v1";
+const EXPERIMENTAL_MO_METD_OPTION: &str = "charge-domain=experimental-mo-metd-v1";
+const GASTEIGER_DOMAIN: &str = "rdkit-gasteiger12-v1";
+const APPROXIMATE_DOMAIN: &str = "approximate-sigma-v1";
+const APPROXIMATE_AD4_ERROR: &str =
+    "AD4 scoring does not support approximate-sigma-v1 ligand charges";
+const PREPARATION_TOOL: &str = "ferrumdock-native";
+/// Polymer Gasteiger-Marsili charges plus explicit source formal charges on
+/// bond-free fixed ions. Not an AD4 charge model.
+const FIXED_ION_CHARGE_DOMAIN: &str = "native-gasteiger12-fixed-formal-ion-v1";
+const FIXED_ION_OPTION_TOKEN: &str = "fixed-ions=zn-pdb-hetatm-v1";
+const FIXED_DIVALENT_ION_OPTION_TOKEN: &str = "fixed-ions=divalent-pdb-hetatm-v1";
+
+/// Polymer Gasteiger-Marsili charges plus an approximate, symmetry-seeded
+/// Gasteiger charge set on retained sulfate dianions. Not an AD4 charge model.
+const SULFATE_CHARGE_DOMAIN: &str = "native-gasteiger12-sulfate-approx-v1";
+const SULFATE_OPTION_TOKEN: &str = "retain-sulfate=so4-ccd-v1";
+
+const DMS_CHARGE_DOMAIN: &str = "native-gasteiger12-dms-approx-v1";
+const DMS_OPTION_TOKEN: &str = "retain-dms=dms-ccd-v1";
+const PEG_OPTION_TOKEN: &str = "retain-peg=peg-ccd-v1";
+const MODELED_GOL_OH_OPTION_TOKEN: &str = "solvent-hydrogens=observed-with-modeled-gol-oh-v1";
+
+fn has_full_domain_provenance(
+    remarks: &[String],
+    preparation_options: &str,
+    domain: &str,
+    option_token: &str,
+) -> bool {
+    let remark = format!("{CHARGE_DOMAIN_PREFIX} {domain}");
+    remarks.iter().any(|line| line == &remark)
+        && preparation_options
+            .split_whitespace()
+            .any(|token| token == option_token)
+}
+
+/// True only when both the PDBQT remark and fdmol `preparation_options` carry
+/// the explicit `cofactor-unassigned-v1` provenance marker.
+pub(crate) fn has_full_cofactor_unassigned_provenance(
+    remarks: &[String],
+    preparation_options: &str,
+) -> bool {
+    has_full_domain_provenance(
+        remarks,
+        preparation_options,
+        COFACTOR_UNASSIGNED_DOMAIN,
+        COFACTOR_UNASSIGNED_OPTION,
+    )
+}
+
+/// True only when both the PDBQT remark and fdmol `preparation_options` carry
+/// the explicit `vina-se-v1` provenance marker.
+pub(crate) fn has_full_vina_se_provenance(remarks: &[String], preparation_options: &str) -> bool {
+    has_full_domain_provenance(remarks, preparation_options, VINA_SE_DOMAIN, VINA_SE_OPTION)
+}
+
+/// True only when both the PDBQT remark and fdmol `preparation_options` carry
+/// the explicit `experimental-mo-metd-v1` provenance marker.
+pub(crate) fn has_full_experimental_mo_provenance(
+    remarks: &[String],
+    preparation_options: &str,
+) -> bool {
+    has_full_domain_provenance(
+        remarks,
+        preparation_options,
+        EXPERIMENTAL_MO_METD_DOMAIN,
+        EXPERIMENTAL_MO_METD_OPTION,
+    )
+}
+
 /// Require a validated charge domain for native ligand and receptor artifacts
 /// used by AD4. Native charge-domain protection relies on explicitly sourced
 /// native metadata (`REMARK FerrumDock charge-domain ...` or
 /// `preparation_tool == "ferrumdock-native"` provenance); unannotated external
 /// preparations retain their existing type and charge validation.
 pub fn validate_prepared_charge_domain(molecule: &PreparedMolecule) -> Result<(), EvalError> {
-    use crate::native_ligand::export::{
-        APPROXIMATE_AD4_ERROR, APPROXIMATE_DOMAIN, CHARGE_DOMAIN_PREFIX, GASTEIGER_DOMAIN,
-        PREPARATION_TOOL,
-    };
-    use crate::native_receptor::export::{is_fixed_ion_option_token, FIXED_ION_CHARGE_DOMAIN};
     if molecule.provenance.role == MoleculeRole::Receptor {
-        // Native fixed-ion receptors carry source formal charges that no AD4
-        // charge model covers. Ordinary and external receptors are unaffected.
-        let fixed_ion_domain = format!("{CHARGE_DOMAIN_PREFIX} {FIXED_ION_CHARGE_DOMAIN}");
-        let marked = molecule.remarks.contains(&fixed_ion_domain);
-        let optioned = molecule.provenance.preparation_tool == PREPARATION_TOOL
-            && molecule
+        // A marker alone still excludes the artifact if the producer was relabelled.
+        let marked = |domain: &str| {
+            molecule
+                .remarks
+                .contains(&format!("{CHARGE_DOMAIN_PREFIX} {domain}"))
+        };
+        let option = |name: &str| {
+            molecule.provenance.preparation_tool == PREPARATION_TOOL
+                && molecule
+                    .provenance
+                    .preparation_options
+                    .split_whitespace()
+                    .any(|token| token == name)
+        };
+        if marked("sf4-unassigned-v1")
+            || molecule
                 .provenance
                 .preparation_options
                 .split_whitespace()
-                .any(is_fixed_ion_option_token);
-        if marked || optioned {
+                .any(|token| token == "charge-domain=sf4-unassigned-v1")
+        {
+            return Err(EvalError::InvalidInput(
+                "AD4 cannot use unassigned SF4 charges (sf4-unassigned-v1)",
+            ));
+        }
+        if marked(COFACTOR_UNASSIGNED_DOMAIN)
+            || molecule
+                .provenance
+                .preparation_options
+                .split_whitespace()
+                .any(|token| token == COFACTOR_UNASSIGNED_OPTION)
+        {
+            return Err(EvalError::InvalidInput(
+                "AD4 cannot use unassigned cofactor charges (cofactor-unassigned-v1)",
+            ));
+        }
+        if marked(VINA_SE_DOMAIN)
+            || molecule
+                .provenance
+                .preparation_options
+                .split_whitespace()
+                .any(|token| token == VINA_SE_OPTION)
+        {
+            return Err(EvalError::InvalidInput(
+                "AD4 cannot use Vina-only selenium charges (vina-se-v1)",
+            ));
+        }
+        if marked(EXPERIMENTAL_MO_METD_DOMAIN)
+            || molecule
+                .provenance
+                .preparation_options
+                .split_whitespace()
+                .any(|token| token == EXPERIMENTAL_MO_METD_OPTION)
+        {
+            return Err(EvalError::InvalidInput(
+                "AD4 cannot use experimental Vina-only Mo Met_D approximation (experimental-mo-metd-v1)",
+            ));
+        }
+        if marked(FIXED_ION_CHARGE_DOMAIN)
+            || option(FIXED_ION_OPTION_TOKEN)
+            || option(FIXED_DIVALENT_ION_OPTION_TOKEN)
+        {
             return Err(EvalError::InvalidInput(
                 "AD4 scoring does not support native fixed-ion receptors (explicit formal-charge ions)",
             ));
         }
-        if crate::native_receptor::export::is_native_sulfate_receptor(molecule) {
+        if marked(SULFATE_CHARGE_DOMAIN) || option(SULFATE_OPTION_TOKEN) {
             return Err(EvalError::InvalidInput(
                 "AD4 scoring does not support native fixed-sulfate receptors (approximate sulfate charge domain)",
             ));
         }
-        if crate::native_receptor::export::is_native_dms_receptor(molecule) {
+        if marked(DMS_CHARGE_DOMAIN) || option(DMS_OPTION_TOKEN) {
             return Err(EvalError::InvalidInput(
                 "AD4 scoring does not support native fixed-DMS receptors (approximate DMS charge domain)",
             ));
         }
-        if crate::native_receptor::export::is_native_peg_receptor(molecule) {
+        if option(PEG_OPTION_TOKEN) {
             return Err(EvalError::InvalidInput(
                 "AD4 scoring does not support native fixed-PEG receptors (generic Gasteiger charges, unqualified for AD4)",
             ));
         }
-        if crate::native_receptor::export::is_native_modeled_gol_oh_receptor(molecule) {
+        if option(MODELED_GOL_OH_OPTION_TOKEN) {
             return Err(EvalError::InvalidInput(
                 "AD4 scoring does not support native receptors with a modelled GOL hydroxyl hydrogen",
             ));
@@ -534,6 +666,99 @@ mod tests {
     }
 
     #[test]
+    fn retired_preparer_charge_guards_apply_to_stored_pairs() {
+        let mut rec = receptor();
+        for domain in [SULFATE_CHARGE_DOMAIN, DMS_CHARGE_DOMAIN] {
+            rec.remarks = vec![format!("{CHARGE_DOMAIN_PREFIX} {domain}")];
+            assert!(validate_prepared_charge_domain(&rec).is_err());
+        }
+        rec.remarks.clear();
+        rec.provenance.preparation_tool = PREPARATION_TOOL.into();
+        for token in [
+            FIXED_ION_OPTION_TOKEN,
+            FIXED_DIVALENT_ION_OPTION_TOKEN,
+            SULFATE_OPTION_TOKEN,
+            DMS_OPTION_TOKEN,
+            PEG_OPTION_TOKEN,
+            MODELED_GOL_OH_OPTION_TOKEN,
+        ] {
+            rec.provenance.preparation_options = format!("other {token}");
+            assert!(validate_prepared_charge_domain(&rec).is_err(), "{token}");
+        }
+        let mut lig = ligand();
+        lig.provenance.preparation_tool = PREPARATION_TOOL.into();
+        lig.remarks.clear();
+        assert!(validate_prepared_charge_domain(&lig).is_err());
+        let valid = format!("{CHARGE_DOMAIN_PREFIX} {GASTEIGER_DOMAIN}");
+        lig.remarks.push(valid.clone());
+        validate_prepared_charge_domain(&lig).unwrap();
+        lig.remarks.push(valid);
+        assert!(validate_prepared_charge_domain(&lig).is_err());
+    }
+
+    #[test]
+    fn external_sf4_requires_rejection_by_either_marker() {
+        let mut rec = receptor();
+        rec.provenance.preparation_options = "fdprep-v2 charge-domain=sf4-unassigned-v1".into();
+        assert!(PreparedAd4::new(&rec, &ligand()).is_err());
+        let marked = format!("{CHARGE_DOMAIN_PREFIX} sf4-unassigned-v1\n{}", RECEPTOR.1);
+        let rec = prepare_molecule(&unhashed(RECEPTOR.0), &marked).unwrap();
+        assert!(PreparedAd4::new(&rec, &ligand()).is_err());
+    }
+
+    #[test]
+    fn cofactor_unassigned_requires_rejection_by_either_marker() {
+        let expected = EvalError::InvalidInput(
+            "AD4 cannot use unassigned cofactor charges (cofactor-unassigned-v1)",
+        );
+        let mut rec = receptor();
+        rec.provenance.preparation_options = format!("fdprep-v2 {COFACTOR_UNASSIGNED_OPTION}");
+        assert_eq!(validate_prepared_charge_domain(&rec), Err(expected.clone()));
+        assert_eq!(
+            PreparedAd4::new(&rec, &ligand()).unwrap_err(),
+            expected.clone()
+        );
+
+        let marked = format!(
+            "{CHARGE_DOMAIN_PREFIX} {COFACTOR_UNASSIGNED_DOMAIN}\n{}",
+            RECEPTOR.1
+        );
+        let rec = prepare_molecule(&unhashed(RECEPTOR.0), &marked).unwrap();
+        assert_eq!(validate_prepared_charge_domain(&rec), Err(expected.clone()));
+        assert_eq!(PreparedAd4::new(&rec, &ligand()).unwrap_err(), expected);
+    }
+
+    #[test]
+    fn vina_se_and_experimental_mo_require_rejection_by_either_marker() {
+        for (domain, option, msg) in [
+            (
+                VINA_SE_DOMAIN,
+                VINA_SE_OPTION,
+                "AD4 cannot use Vina-only selenium charges (vina-se-v1)",
+            ),
+            (
+                EXPERIMENTAL_MO_METD_DOMAIN,
+                EXPERIMENTAL_MO_METD_OPTION,
+                "AD4 cannot use experimental Vina-only Mo Met_D approximation (experimental-mo-metd-v1)",
+            ),
+        ] {
+            let expected = EvalError::InvalidInput(msg);
+            let mut rec = receptor();
+            rec.provenance.preparation_options = format!("fdprep-v2 {option}");
+            assert_eq!(validate_prepared_charge_domain(&rec), Err(expected.clone()));
+            assert_eq!(
+                PreparedAd4::new(&rec, &ligand()).unwrap_err(),
+                expected.clone()
+            );
+
+            let marked = format!("{CHARGE_DOMAIN_PREFIX} {domain}\n{}", RECEPTOR.1);
+            let rec = prepare_molecule(&unhashed(RECEPTOR.0), &marked).unwrap();
+            assert_eq!(validate_prepared_charge_domain(&rec), Err(expected.clone()));
+            assert_eq!(PreparedAd4::new(&rec, &ligand()).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
     fn native_fixed_ion_receptor_charge_domain_marker_alone_is_rejected() {
         let lig = ligand();
         let plain_rec = receptor();
@@ -541,14 +766,10 @@ mod tests {
 
         let marked_pdbqt = format!(
             "REMARK FerrumDock charge-domain {}\n{}",
-            crate::native_receptor::export::FIXED_ION_CHARGE_DOMAIN,
-            RECEPTOR.1
+            FIXED_ION_CHARGE_DOMAIN, RECEPTOR.1
         );
         let marked_only = prepare_molecule(&unhashed(RECEPTOR.0), &marked_pdbqt).unwrap();
-        assert_ne!(
-            marked_only.provenance.preparation_tool,
-            crate::native_ligand::export::PREPARATION_TOOL
-        );
+        assert_ne!(marked_only.provenance.preparation_tool, PREPARATION_TOOL);
         assert_eq!(
             validate_prepared_charge_domain(&marked_only),
             Err(EvalError::InvalidInput(

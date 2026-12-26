@@ -270,6 +270,399 @@ fn assert_resident_scores(
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+fn live_first_order_warp_budget_tail_and_cpu_endpoints() {
+    use fd_cuda::{FirstOrder, LocalOptTermination};
+    let session = CudaSession::new(0).unwrap();
+    let profile = CudaScoringProfile::Vina;
+    for id in ["3ptb", "1hsg"] {
+        let fx = load_complex(&session, id, profile);
+        let (system, grid) = cpu_grid_for(&fx);
+        let cpu = PreparedGridEvaluator::new(&system, &grid).unwrap();
+        let poses = sample_initial_chain_poses(&fx.system, 9, fx.lig_desc.joints.len(), 42);
+        let mut ws = GpuLocalOptWorkspace::new_rust(
+            &fx.gpu_grid,
+            &fx.lig_desc,
+            profile.default_weights(),
+            poses.len(),
+        )
+        .unwrap();
+        let mut scratch = GridEvalScratch::default();
+        // Infer D from finite differences of atom positions, independently of
+        // the device's lever formula. With a small explicit BB step and the
+        // first FIRE kick both increments are -0.02² D² g at the chart origin.
+        let origin = LocalOptPoseF32 {
+            translation: [0.; 3],
+            orientation: [1., 0., 0., 0.],
+            torsions: vec![0.; fx.lig_desc.joints.len()],
+        };
+        let p = to_core_pose(&origin);
+        let view = cpu.evaluate_pose_with_scratch(&p, &mut scratch).unwrap();
+        let grad = view.param_gradient;
+        let mut metric = vec![1.; grad.len()];
+        for k in 3..grad.len() {
+            let mut dz = vec![0.; grad.len()];
+            dz[k] = 1e-5;
+            let mut shifted = view.atom_coords.to_vec();
+            system
+                .kinematics
+                .apply_pose(&p.retract(&dz).unwrap(), &mut shifted)
+                .unwrap();
+            let rms2 = shifted
+                .iter()
+                .zip(view.atom_coords)
+                .map(|(a, b)| (*a - *b).norm().powi(2))
+                .sum::<f64>()
+                / (shifted.len() as f64 * dz[k].powi(2));
+            metric[k] = 1. / rms2.max(1.);
+        }
+        let grad = grad.to_vec();
+        for method in [FirstOrder::Fire, FirstOrder::BarzilaiBorwein] {
+            for scaled in [false, true] {
+                let one = ws
+                    .minimize_first_order(
+                        &fx.gpu_grid,
+                        std::slice::from_ref(&origin),
+                        LocalOptOptions {
+                            max_evaluations: 2,
+                            initial_step: 0.0004,
+                            ..Default::default()
+                        },
+                        method,
+                        scaled,
+                    )
+                    .unwrap();
+                let r = &one.results[0];
+                assert_eq!((r.iterations, r.evaluations), (1, 2));
+                let dz = fd_core::Pose::tangent_displacement(&p, &to_core_pose(&r.pose)).unwrap();
+                for (k, &delta) in dz.iter().enumerate() {
+                    let expected = -0.0004 * grad[k] * if scaled { metric[k] } else { 1. };
+                    assert!(
+                        (delta - expected).abs() < 1e-5,
+                        "{id} {method:?} scaled={scaled} k={k} delta={delta} expected={expected}"
+                    );
+                }
+                let mut run = |cap| {
+                    ws.minimize_first_order(
+                        &fx.gpu_grid,
+                        &poses,
+                        LocalOptOptions {
+                            max_evaluations: cap,
+                            ..Default::default()
+                        },
+                        method,
+                        scaled,
+                    )
+                    .unwrap()
+                    .results
+                };
+                let initial = run(1);
+                let end = run(64);
+                assert_eq!(end.len(), poses.len());
+                assert!(end
+                    .iter()
+                    .zip(&initial)
+                    .any(|(r, b)| r.total_energy < b.total_energy));
+                for (r, b) in end.iter().zip(&initial) {
+                    assert_eq!((b.iterations, b.evaluations), (0, 1));
+                    assert!(r.evaluations <= 64 && r.total_energy <= b.total_energy);
+                    assert_ne!(r.termination, LocalOptTermination::NumericalFailure);
+                    let score = cpu
+                        .evaluate_pose_with_scratch(&to_core_pose(&r.pose), &mut scratch)
+                        .unwrap()
+                        .breakdown;
+                    assert_pose_energy(
+                        [
+                            r.inter_energy,
+                            r.intra_energy,
+                            r.box_penalty,
+                            r.total_energy,
+                        ],
+                        score,
+                        id,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+fn live_opt01_resident_first_trial_matches_explicit_step() {
+    let session = CudaSession::new(0).unwrap();
+    let profile = CudaScoringProfile::Vina;
+    let fx = load_complex(&session, "3ptb", profile);
+    let initial = sample_initial_chain_poses(&fx.system, 1, fx.lig_desc.joints.len(), 42);
+    let mut ws =
+        GpuMcWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, profile.default_weights(), 1).unwrap();
+    let mut run = |local_opt, normalize| {
+        ws.init_chains(&initial, 42, 17, None).unwrap();
+        let opts = McChunkOptions {
+            optimizer: CudaLocalOptimizerVariant::Opt01Lbfgs,
+            chunk_steps: 0,
+            local_opt,
+            ..Default::default()
+        };
+        let pending = ws
+            .launch_opt01_trial(
+                &fx.gpu_grid,
+                opts,
+                fd_cuda::Opt01Trial {
+                    normalize_first: normalize,
+                    rechart: false,
+                },
+            )
+            .unwrap();
+        ws.finish_chunk(pending).unwrap()
+    };
+    let start = run(
+        LocalOptOptions {
+            max_iterations: 0,
+            ..Default::default()
+        },
+        false,
+    );
+    let g = start.chains[0].state.cur_grad_norm;
+    assert!(g > 1.0 && g.is_finite());
+    let opts = LocalOptOptions {
+        max_iterations: 1,
+        max_evaluations: 2,
+        ..Default::default()
+    };
+    let normalized = run(opts, true);
+    let explicit = run(
+        LocalOptOptions {
+            initial_step: (opts.initial_step / g).max(opts.min_step),
+            ..opts
+        },
+        false,
+    );
+    assert_eq!(normalized.total_evaluations, 2);
+    assert_eq!(normalized.chains, explicit.chains);
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+fn live_opt01_rechart_charges_once_and_preserves_unaffected_starts() {
+    let session = CudaSession::new(0).unwrap();
+    let profile = CudaScoringProfile::Vina;
+    let fx = load_complex(&session, "3ptb", profile);
+    let initial = sample_initial_chain_poses(&fx.system, 32, fx.lig_desc.joints.len(), 42);
+    let mut ws = GpuLocalOptWorkspace::new_rust(
+        &fx.gpu_grid,
+        &fx.lig_desc,
+        profile.default_weights(),
+        initial.len(),
+    )
+    .unwrap();
+    let mut run = |poses: &[LocalOptPoseF32], opts: LocalOptOptions, rechart| {
+        ws.minimize_opt01_trial(
+            &fx.gpu_grid,
+            poses,
+            opts,
+            Default::default(),
+            fd_cuda::Opt01Trial {
+                normalize_first: false,
+                rechart,
+            },
+        )
+        .unwrap()
+        .results
+    };
+    let base = LocalOptOptions {
+        max_iterations: 1,
+        max_evaluations: 128,
+        ..Default::default()
+    };
+    let first = run(&initial, base, false);
+    assert_eq!(first, run(&initial, base, true));
+    let unit = |q: [f32; 4]| {
+        let [w, x, y, z] = q.map(f64::from);
+        fd_core::UnitQuaternion::new_normalized(w, x, y, z).unwrap()
+    };
+    let mut tested = 0;
+    for (start, r) in initial.iter().zip(&first) {
+        let angle = unit(r.pose.orientation)
+            .mul(unit(start.orientation).conjugate())
+            .canonicalize()
+            .to_rotation_vector()
+            .norm() as f32;
+        if r.iterations != 1 || !(0.01..3.09).contains(&angle) {
+            continue;
+        }
+        let poses = std::slice::from_ref(start);
+        let opts = LocalOptOptions {
+            max_iterations: 2,
+            max_evaluations: r.evaluations + 2,
+            max_chart_rotation_rad: angle + 0.0005,
+            ..base
+        };
+        let before = run(
+            poses,
+            LocalOptOptions {
+                max_iterations: 1,
+                ..opts
+            },
+            false,
+        )
+        .remove(0);
+        if before.pose != r.pose || before.evaluations != r.evaluations {
+            continue;
+        }
+        let tight = LocalOptOptions {
+            max_evaluations: r.evaluations + 1,
+            ..opts
+        };
+        assert_eq!(run(poses, tight, true), run(poses, tight, false));
+        let reset = run(poses, opts, true).remove(0);
+        assert_eq!(reset.evaluations, opts.max_evaluations);
+        assert!(reset.iterations <= 2);
+        // A fresh steepest descent direction must use the gradient in the
+        // new chart. Check the equivalent one-step restart independently.
+        let expected = run(
+            std::slice::from_ref(&r.pose),
+            LocalOptOptions {
+                max_evaluations: 2,
+                max_iterations: 1,
+                ..opts
+            },
+            false,
+        )
+        .remove(0);
+        assert_eq!(reset.iterations, 1 + expected.iterations);
+        assert_eq!(
+            reset.line_search_steps,
+            r.line_search_steps + expected.line_search_steps
+        );
+        assert!(
+            (reset.total_energy - expected.total_energy).abs()
+                <= 1e-4 * expected.total_energy.abs().max(1.0)
+        );
+        tested += 1;
+        if tested == 3 {
+            break;
+        }
+    }
+    assert_eq!(tested, 3);
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+fn live_ordered_pair_gradient_tail_replay_and_cpu_endpoints() {
+    eprintln!(
+        "ordered pair PTX {}: starting session",
+        fd_cuda::grid_ptx_sha256()
+    );
+    let session = CudaSession::new(0).unwrap();
+    let profile = CudaScoringProfile::Vina;
+    let weights = profile.default_weights();
+    for id in ["3ptb", "1hsg"] {
+        eprintln!("{id}: loading grids");
+        let fx = load_complex(&session, id, profile);
+        let (system, cpu_grid) = cpu_grid_for(&fx);
+        let initial = sample_initial_chain_poses(&fx.system, 9, fx.lig_desc.joints.len(), 42);
+        let mut ws = GpuMcWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, weights, 9).unwrap();
+        let init = |w: &mut GpuMcWorkspace| w.init_chains(&initial, 42, 17, None).unwrap();
+        init(&mut ws);
+        let mut opts = McChunkOptions {
+            chunk_steps: 0,
+            local_opt: LocalOptOptions {
+                max_iterations: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let unsupported = McChunkOptions {
+            optimizer: CudaLocalOptimizerVariant::Opt01Lbfgs,
+            ..opts
+        };
+        assert!(ws.launch_ordered_chunk(&fx.gpu_grid, unsupported).is_err());
+        assert!(!ws.has_ordered_pair_stage());
+        assert!(ws.launch_staged_ordered_chunk(&fx.gpu_grid, opts).is_err());
+        let mut staged =
+            GpuMcWorkspace::new_rust_ordered(&fx.gpu_grid, &fx.lig_desc, weights, 9).unwrap();
+        let staged_run = |w: &mut GpuMcWorkspace, o| {
+            assert!(w.has_ordered_pair_stage());
+            let h = w.launch_staged_ordered_chunk(&fx.gpu_grid, o).unwrap();
+            w.finish_chunk(h).unwrap()
+        };
+        let run = |w: &mut GpuMcWorkspace, o: McChunkOptions| {
+            eprintln!("{id}: launching {} steps", o.chunk_steps);
+            let pending = w.launch_ordered_chunk(&fx.gpu_grid, o).unwrap();
+            let result = w.finish_chunk(pending).unwrap();
+            eprintln!(
+                "{id}: snapshot received, {} evaluations",
+                result.total_evaluations
+            );
+            result
+        };
+        // Probe both sides of tile boundaries against the independent serial
+        // accumulation. Pair prefixes are synthetic numerical tests, not docks.
+        let check_initial = |w: &mut GpuMcWorkspace, desc: &fd_cuda::LocalOptLigandDesc| {
+            let first = run(w, opts);
+            let mut oracle = GpuLocalOptWorkspace::new(&fx.gpu_grid, desc, weights, 9).unwrap();
+            let reference = oracle
+                .minimize_batch(&fx.gpu_grid, &initial, opts.local_opt)
+                .unwrap();
+            assert_eq!(first.chains.len(), initial.len());
+            for (chain, r) in first.chains.iter().zip(reference.results) {
+                assert_eq!(chain.state.initialized, 1);
+                let g = chain.state.cur_grad_norm;
+                assert!(
+                    (g - r.gradient_norm).abs() <= 1e-4 * r.gradient_norm.max(1.),
+                    "{id} pairs={}: {g} vs {}",
+                    desc.intra_pairs.len(),
+                    r.gradient_norm
+                );
+            }
+        };
+        check_initial(&mut ws, &fx.lig_desc);
+        if id == "1hsg" {
+            for count in [0, 1, 31, 32, 33, 63, 64, 65] {
+                let mut desc = fx.lig_desc.clone();
+                desc.intra_pairs.truncate(count);
+                assert_eq!(desc.intra_pairs.len(), count);
+                let mut prefix = GpuMcWorkspace::new_rust(&fx.gpu_grid, &desc, weights, 9).unwrap();
+                init(&mut prefix);
+                check_initial(&mut prefix, &desc);
+                staged = staged
+                    .rebind_ligand(&fx.gpu_grid, &desc, weights, 9)
+                    .unwrap();
+                let mut fresh =
+                    GpuMcWorkspace::new_rust_ordered(&fx.gpu_grid, &desc, weights, 9).unwrap();
+                for w in [&mut staged, &mut fresh, &mut prefix] {
+                    w.init_chains(&initial[..7], 42, 17, None).unwrap();
+                }
+                let expected = run(&mut prefix, opts).chains;
+                assert_eq!(staged_run(&mut staged, opts).chains, expected);
+                assert_eq!(staged_run(&mut fresh, opts).chains, expected);
+            }
+        }
+        opts.local_opt = LocalOptOptions::default();
+        opts.chunk_steps = 4;
+        init(&mut ws);
+        let full = run(&mut ws, opts);
+        staged = staged
+            .rebind_ligand(&fx.gpu_grid, &fx.lig_desc, weights, 9)
+            .unwrap();
+        init(&mut staged);
+        assert_eq!(full.chains, staged_run(&mut staged, opts).chains);
+        assert!(full.chains.iter().any(|s| s.state.has_best != 0));
+        assert_resident_scores(
+            PreparedGridEvaluator::new(&system, &cpu_grid).unwrap(),
+            &full,
+            opts,
+            id,
+        );
+        init(&mut ws);
+        opts.chunk_steps = 2;
+        run(&mut ws, opts);
+        assert_eq!(full.chains, run(&mut ws, opts).chains);
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
 fn live_blackwell_cr07_resident_mc_and_bench() {
     let devices = probe_cuda_devices().expect("probe GPU");
     let d0 = &devices[0];
@@ -506,7 +899,7 @@ fn live_blackwell_cr07_resident_mc_and_bench() {
             assert_eq!(traffic.dtoh_copies, if nt == 0 { 5 } else { 7 });
             assert_eq!(traffic.dtoh_bytes, n * 184 + tor_bytes);
             println!(
-                "TRAFFIC {}/{variant:?} per successful chunk: htod_bytes={} htod_copies={} dtoh_bytes={} dtoh_copies={} (payload only; htod_ms=CPU enqueue, kernel_ms=device event, dtoh_ms=CPU incl. sync)",
+                "TRAFFIC {}/{variant:?} per successful chunk: htod_bytes={} htod_copies={} dtoh_bytes={} dtoh_copies={} (payload only; htod_ms=CPU enqueue, kernel_ms=device event, dtoh_ms=device event through pinned snapshot)",
                 fx.name,
                 traffic.htod_bytes,
                 traffic.htod_copies,

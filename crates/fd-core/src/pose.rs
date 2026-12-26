@@ -67,6 +67,14 @@ impl UnitQuaternion {
             z: a[3] * sign + 0.0,
         }
     }
+    /// Preserve the rounding of an already unit-length external rotation.
+    pub fn from_unit_components([w, x, y, z]: [f64; 4]) -> Result<Self, EvalError> {
+        let q = Self { w, x, y, z };
+        if !q.valid() {
+            return Err(EvalError::InvalidInput("expected unit quaternion"));
+        }
+        Ok(q.canonicalize())
+    }
     pub fn new_normalized(w: f64, x: f64, y: f64, z: f64) -> Result<Self, EvalError> {
         if ![w, x, y, z].iter().all(|v| v.is_finite()) {
             return Err(EvalError::NonFinite("quaternion"));
@@ -193,6 +201,12 @@ impl Pose {
     /// derivative with respect to this increment at zero, and is valid only for
     /// coordinates satisfying `current_coords == apply_pose(self)`.
     pub fn retract(&self, delta: &[f64]) -> Result<Self, EvalError> {
+        let mut result = Self::identity(0);
+        self.retract_into(delta, &mut result)?;
+        Ok(result)
+    }
+    /// As `retract`, reusing trial torsion storage. Discard the output on error.
+    pub fn retract_into(&self, delta: &[f64], result: &mut Self) -> Result<(), EvalError> {
         self.validate()?;
         dimension(self.dof(), delta.len())?;
         if !delta.iter().all(|v| v.is_finite()) {
@@ -202,19 +216,14 @@ impl Pose {
         let orientation =
             UnitQuaternion::from_rotation_vector(Vec3::new(delta[3], delta[4], delta[5]))?
                 .mul(self.orientation);
-        let torsions = self
-            .torsions
-            .iter()
-            .zip(&delta[6..])
-            .map(|(a, b)| wrap_angle_pi(a + b))
-            .collect::<Result<_, _>>()?;
-        let result = Self {
-            translation,
-            orientation,
-            torsions,
-        };
-        result.validate()?;
-        Ok(result)
+        result.translation = translation;
+        result.orientation = orientation;
+        result.torsions.clear();
+        result.torsions.reserve(self.torsions.len());
+        for (a, b) in self.torsions.iter().zip(&delta[6..]) {
+            result.torsions.push(wrap_angle_pi(a + b)?);
+        }
+        result.validate()
     }
     pub fn tangent_displacement(from: &Self, to: &Self) -> Result<Vec<f64>, EvalError> {
         from.validate()?;

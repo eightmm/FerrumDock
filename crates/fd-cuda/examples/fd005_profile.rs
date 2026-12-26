@@ -12,7 +12,6 @@ use fd_cuda::{
     evaluate_poses_grid_rust, probe_cuda_devices, CudaSession, FdAtomSiteF32, FdGridHeaderF32,
     FdIntraPairU32, FdLigandAtomTemplateF32, FdVec3F32, FdVinaWeightsF32, GridKernelMapping,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::f64::consts::{PI, TAU};
 use std::fs;
@@ -46,6 +45,13 @@ const VINA_WEIGHTS: FdVinaWeightsF32 = FdVinaWeightsF32 {
     cutoff: 8.0,
 };
 
+#[path = "../test-support/fixture.rs"]
+mod fixture;
+use fixture::*;
+#[path = "../test-support/timing.rs"]
+mod timing;
+use timing::*;
+
 /// `(radius_angstrom, hydrophobic, donor, acceptor)` matching `fd_scoring::XS_PROBE_PARAMETERS`.
 const XS_PROBE_PARAMETERS: [(f64, bool, bool, bool); 19] = [
     (1.9, true, false, false),  // 0: C_H
@@ -69,124 +75,7 @@ const XS_PROBE_PARAMETERS: [(f64, bool, bool, bool); 19] = [
     (1.2, false, true, false),  // 18: Met_D
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AdType {
-    C,
-    A,
-    N,
-    O,
-    P,
-    S,
-    H,
-    F,
-    I,
-    Na,
-    Oa,
-    Sa,
-    Hd,
-    Mg,
-    Mn,
-    Zn,
-    Ca,
-    Fe,
-    Cl,
-    Br,
-    Si,
-    At,
-}
-
-impl AdType {
-    fn parse(s: &str) -> Self {
-        match s {
-            "C" => Self::C,
-            "A" => Self::A,
-            "N" => Self::N,
-            "O" => Self::O,
-            "P" => Self::P,
-            "S" => Self::S,
-            "H" => Self::H,
-            "F" => Self::F,
-            "I" => Self::I,
-            "NA" => Self::Na,
-            "OA" => Self::Oa,
-            "SA" => Self::Sa,
-            "HD" => Self::Hd,
-            "Mg" => Self::Mg,
-            "Mn" => Self::Mn,
-            "Zn" => Self::Zn,
-            "Ca" => Self::Ca,
-            "Fe" => Self::Fe,
-            "Cl" => Self::Cl,
-            "Br" => Self::Br,
-            "Si" => Self::Si,
-            "At" => Self::At,
-            other => panic!("unsupported AD type: {other:?}"),
-        }
-    }
-
-    fn is_carbon_or_h(self) -> bool {
-        matches!(self, Self::C | Self::A | Self::H | Self::Hd)
-    }
-
-    fn is_hydrogen(self) -> bool {
-        matches!(self, Self::H | Self::Hd)
-    }
-}
-
-fn assign_xs_type_id(ad: AdType, has_hetero: bool, has_hd: bool) -> Option<u32> {
-    match ad {
-        AdType::C | AdType::A => Some(if has_hetero { 1 } else { 0 }),
-        AdType::N => Some(if has_hd { 3 } else { 2 }),
-        AdType::Na => Some(if has_hd { 5 } else { 4 }),
-        AdType::O => Some(if has_hd { 7 } else { 6 }),
-        AdType::Oa => Some(if has_hd { 9 } else { 8 }),
-        AdType::S | AdType::Sa => Some(10),
-        AdType::P => Some(11),
-        AdType::F => Some(12),
-        AdType::Cl => Some(13),
-        AdType::Br => Some(14),
-        AdType::I => Some(15),
-        AdType::Si => Some(16),
-        AdType::At => Some(17),
-        AdType::Mg | AdType::Mn | AdType::Zn | AdType::Ca | AdType::Fe => Some(18),
-        AdType::H | AdType::Hd => None,
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Vec3 {
-    x: f64,
-    y: f64,
-    z: f64,
-}
-
 impl Vec3 {
-    const ZERO: Self = Self {
-        x: 0.0,
-        y: 0.0,
-        z: 0.0,
-    };
-
-    fn new(x: f64, y: f64, z: f64) -> Self {
-        Self { x, y, z }
-    }
-
-    fn add(self, o: Self) -> Self {
-        Self::new(self.x + o.x, self.y + o.y, self.z + o.z)
-    }
-
-    fn sub(self, o: Self) -> Self {
-        Self::new(self.x - o.x, self.y - o.y, self.z - o.z)
-    }
-
-    fn scale(self, s: f64) -> Self {
-        Self::new(self.x * s, self.y * s, self.z * s)
-    }
-
-    fn dot(self, o: Self) -> f64 {
-        self.x * o.x + self.y * o.y + self.z * o.z
-    }
-
     fn cross(self, o: Self) -> Self {
         Self::new(
             self.y * o.z - self.z * o.y,
@@ -194,55 +83,6 @@ impl Vec3 {
             self.x * o.y - self.y * o.x,
         )
     }
-
-    fn norm_sq(self) -> f64 {
-        self.dot(self)
-    }
-
-    fn norm(self) -> f64 {
-        self.norm_sq().sqrt()
-    }
-}
-
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn next_f64(&mut self) -> f64 {
-        // [0, 1) with 53-bit precision
-        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
-    }
-
-    fn uniform(&mut self, lo: f64, hi: f64) -> f64 {
-        lo + (hi - lo) * self.next_f64()
-    }
-}
-
-#[derive(Clone, Copy)]
-struct RawAtom {
-    serial: u32,
-    pos: Vec3,
-    ad_type: AdType,
-}
-
-#[derive(Clone)]
-struct BranchDef {
-    parent_atom: usize,
-    child_atom: usize,
-    subtree_atoms: Vec<usize>,
 }
 
 struct PreparedFixture {
@@ -261,292 +101,9 @@ struct PreparedFixture {
     heavy_atom_indices: Vec<usize>,
     ref_coords: Vec<Vec3>,
     pivot_ref: Vec3,
-    branches: Vec<BranchDef>,
+    branches: Vec<fd_chem::PdbqtBranch>,
     box_center: Vec3,
     box_size: Vec3,
-}
-
-fn parse_box_json(path: &Path) -> (Vec3, Vec3) {
-    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let parse_vec = |key: &str| -> Vec3 {
-        let idx = text
-            .find(&format!("\"{key}\""))
-            .unwrap_or_else(|| panic!("missing {key} in {}", path.display()));
-        let after = &text[idx..];
-        let start = after.find('[').expect("[") + 1;
-        let end = after.find(']').expect("]");
-        let nums: Vec<f64> = after[start..end]
-            .split(',')
-            .map(|s| s.trim().parse::<f64>().expect("float"))
-            .collect();
-        assert_eq!(nums.len(), 3, "expected 3 values for {key}");
-        Vec3::new(nums[0], nums[1], nums[2])
-    };
-    (parse_vec("center"), parse_vec("size"))
-}
-
-fn parse_pdbqt_atom(line: &str) -> RawAtom {
-    let serial: u32 = line[6..11].trim().parse().expect("atom serial");
-    let x: f64 = line[30..38].trim().parse().expect("x");
-    let y: f64 = line[38..46].trim().parse().expect("y");
-    let z: f64 = line[46..54].trim().parse().expect("z");
-    let ad = line[77..].trim();
-    RawAtom {
-        serial,
-        pos: Vec3::new(x, y, z),
-        ad_type: AdType::parse(ad),
-    }
-}
-
-fn parse_fdmol_bonds(
-    path: &Path,
-    serial_to_index: &BTreeMap<u32, usize>,
-) -> Vec<(usize, usize, bool)> {
-    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let mut bonds = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if !line.starts_with("bond ") {
-            continue;
-        }
-        let parts: Vec<&str> = line.split_ascii_whitespace().collect();
-        let sa: u32 = parts[1].parse().expect("bond serial a");
-        let sb: u32 = parts[2].parse().expect("bond serial b");
-        let rot = parts
-            .iter()
-            .find_map(|p| p.strip_prefix("rotatable="))
-            .map(|v| v == "true")
-            .expect("rotatable flag");
-        bonds.push((serial_to_index[&sa], serial_to_index[&sb], rot));
-    }
-    bonds
-}
-
-fn compute_xs_types(atoms: &[RawAtom], bonds: &[(usize, usize, bool)]) -> Vec<Option<u32>> {
-    let mut has_hetero = vec![false; atoms.len()];
-    let mut has_hd = vec![false; atoms.len()];
-    for &(a, b, _) in bonds {
-        has_hetero[a] |= !atoms[b].ad_type.is_carbon_or_h();
-        has_hetero[b] |= !atoms[a].ad_type.is_carbon_or_h();
-        has_hd[a] |= atoms[b].ad_type == AdType::Hd;
-        has_hd[b] |= atoms[a].ad_type == AdType::Hd;
-    }
-    atoms
-        .iter()
-        .enumerate()
-        .map(|(i, a)| assign_xs_type_id(a.ad_type, has_hetero[i], has_hd[i]))
-        .collect()
-}
-
-fn parse_receptor(dir: &Path) -> (usize, Vec<(Vec3, u32)>) {
-    let pdbqt = fs::read_to_string(dir.join("receptor.pdbqt")).expect("receptor.pdbqt");
-    let mut atoms = Vec::new();
-    let mut serial_to_index = BTreeMap::new();
-    for line in pdbqt.lines() {
-        if line.starts_with("ATOM") || line.starts_with("HETATM") {
-            let atom = parse_pdbqt_atom(line);
-            let idx = atoms.len();
-            serial_to_index.insert(atom.serial, idx);
-            atoms.push(atom);
-        }
-    }
-    let bonds = parse_fdmol_bonds(&dir.join("receptor.fdmol"), &serial_to_index);
-    let xs = compute_xs_types(&atoms, &bonds);
-    let sites = atoms
-        .iter()
-        .zip(xs)
-        .filter_map(|(a, t)| t.map(|id| (a.pos, id)))
-        .collect();
-    (atoms.len(), sites)
-}
-
-struct ParsedLigand {
-    atoms: Vec<RawAtom>,
-    xs_types: Vec<Option<u32>>,
-    root_indices: Vec<usize>,
-    branches: Vec<BranchDef>,
-    intra_pairs: Vec<FdIntraPairU32>,
-    heavy_atom_indices: Vec<usize>,
-    templates: Vec<FdLigandAtomTemplateF32>,
-}
-
-fn ordered(a: usize, b: usize) -> (usize, usize) {
-    (a.min(b), a.max(b))
-}
-
-fn reachable(
-    adj: &[Vec<usize>],
-    start: usize,
-    allow: impl Fn(usize, usize) -> bool,
-) -> BTreeSet<usize> {
-    let mut seen = BTreeSet::from([start]);
-    let mut stack = vec![start];
-    while let Some(u) = stack.pop() {
-        for &v in &adj[u] {
-            if allow(u, v) && seen.insert(v) {
-                stack.push(v);
-            }
-        }
-    }
-    seen
-}
-
-fn parse_ligand(dir: &Path) -> ParsedLigand {
-    let pdbqt = fs::read_to_string(dir.join("ligand.pdbqt")).expect("ligand.pdbqt");
-    let mut atoms = Vec::new();
-    let mut serial_to_index = BTreeMap::new();
-    let mut root_open = false;
-    let mut root_indices = Vec::new();
-    let mut open_branches: Vec<usize> = Vec::new();
-    let mut branches: Vec<BranchDef> = Vec::new();
-
-    for line in pdbqt.lines() {
-        if line.starts_with("ATOM") || line.starts_with("HETATM") {
-            let atom = parse_pdbqt_atom(line);
-            let idx = atoms.len();
-            serial_to_index.insert(atom.serial, idx);
-            atoms.push(atom);
-            if root_open {
-                root_indices.push(idx);
-            }
-            for &b_idx in &open_branches {
-                branches[b_idx].subtree_atoms.push(idx);
-            }
-            continue;
-        }
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        match fields.first().copied() {
-            Some("ROOT") => root_open = true,
-            Some("ENDROOT") => root_open = false,
-            Some("BRANCH") => {
-                let ps: u32 = fields[1].parse().expect("branch parent");
-                let cs: u32 = fields[2].parse().expect("branch child");
-                let parent_atom = serial_to_index[&ps];
-                let child_atom = atoms.len(); // child is always the first atom inside the branch, or resolved at ENDBRANCH
-                let _ = cs;
-                let b_idx = branches.len();
-                branches.push(BranchDef {
-                    parent_atom,
-                    child_atom,
-                    subtree_atoms: Vec::new(),
-                });
-                open_branches.push(b_idx);
-            }
-            Some("ENDBRANCH") => {
-                let cs: u32 = fields[2].parse().expect("endbranch child");
-                let b_idx = open_branches.pop().expect("open branch");
-                branches[b_idx].child_atom = serial_to_index[&cs];
-            }
-            _ => {}
-        }
-    }
-
-    let bonds = parse_fdmol_bonds(&dir.join("ligand.fdmol"), &serial_to_index);
-    let xs_types = compute_xs_types(&atoms, &bonds);
-
-    let mut adj = vec![Vec::new(); atoms.len()];
-    let mut rotatable_map = BTreeMap::new();
-    for &(a, b, rot) in &bonds {
-        adj[a].push(b);
-        adj[b].push(a);
-        rotatable_map.insert(ordered(a, b), rot);
-    }
-
-    // Rigid fragments (connected components without rotatable bonds)
-    let mut frag = vec![usize::MAX; atoms.len()];
-    let mut frag_id = 0;
-    for start in 0..atoms.len() {
-        if frag[start] != usize::MAX {
-            continue;
-        }
-        for u in reachable(&adj, start, |a, b| {
-            rotatable_map.get(&ordered(a, b)) != Some(&true)
-        }) {
-            frag[u] = frag_id;
-        }
-        frag_id += 1;
-    }
-
-    // 1-2, 1-3, 1-4 bonded exclusions
-    let mut bonded_excl = BTreeSet::new();
-    for src in 0..atoms.len() {
-        let mut dist = BTreeMap::from([(src, 0u8)]);
-        let mut q = VecDeque::from([(src, 0u8)]);
-        while let Some((u, d)) = q.pop_front() {
-            if d == 3 {
-                continue;
-            }
-            for &v in &adj[u] {
-                if let std::collections::btree_map::Entry::Vacant(e) = dist.entry(v) {
-                    e.insert(d + 1);
-                    q.push_back((v, d + 1));
-                }
-            }
-        }
-        for (dst, _) in dist {
-            if dst > src {
-                bonded_excl.insert((src, dst));
-            }
-        }
-    }
-
-    let mut heavy_atom_indices = Vec::new();
-    let mut templates = Vec::new();
-    for (idx, (atom, xs)) in atoms.iter().zip(&xs_types).enumerate() {
-        assert_eq!(xs.is_none(), atom.ad_type.is_hydrogen());
-        if let Some(type_id) = *xs {
-            let (radius, hyd, don, acc) = XS_PROBE_PARAMETERS[type_id as usize];
-            let flags = u32::from(hyd) | (u32::from(don) << 1) | (u32::from(acc) << 2);
-            heavy_atom_indices.push(idx);
-            templates.push(FdLigandAtomTemplateF32 {
-                type_id,
-                radius: radius as f32,
-                flags,
-                _pad: 0,
-            });
-        }
-    }
-
-    let branch_subtrees: Vec<BTreeSet<usize>> = branches
-        .iter()
-        .map(|b| b.subtree_atoms.iter().copied().collect())
-        .collect();
-    let is_fixed_distance = |i: usize, j: usize| -> bool {
-        !branches.iter().zip(&branch_subtrees).any(|(b, sub)| {
-            let mi = sub.contains(&i);
-            let mj = sub.contains(&j);
-            let on_axis = |k| k == b.parent_atom || k == b.child_atom;
-            mi != mj && !on_axis(i) && !on_axis(j)
-        })
-    };
-
-    let mut intra_pairs = Vec::new();
-    for a in 0..heavy_atom_indices.len() {
-        for b in (a + 1)..heavy_atom_indices.len() {
-            let ia = heavy_atom_indices[a];
-            let ib = heavy_atom_indices[b];
-            let excluded = ia == ib
-                || bonded_excl.contains(&ordered(ia, ib))
-                || frag[ia] == frag[ib]
-                || is_fixed_distance(ia, ib);
-            if !excluded {
-                intra_pairs.push(FdIntraPairU32 {
-                    atom_a: a as u32,
-                    atom_b: b as u32,
-                });
-            }
-        }
-    }
-
-    ParsedLigand {
-        atoms,
-        xs_types,
-        root_indices,
-        branches,
-        intra_pairs,
-        heavy_atom_indices,
-        templates,
-    }
 }
 
 fn vina_energy_at_distance_f64(r: f64, left_type: usize, right_type: usize) -> f64 {
@@ -699,31 +256,37 @@ fn load_fixture(root: &Path, id: &'static str) -> PreparedFixture {
         build_receptor_grid_f32(&receptor_sites, box_center, box_size);
     let grid_build_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let ref_coords: Vec<Vec3> = ligand.atoms.iter().map(|a| a.pos).collect();
-    let pivot_ref = ligand
-        .root_indices
+    let ligand_templates: Vec<_> = ligand
+        .heavy_atom_indices
         .iter()
-        .fold(Vec3::ZERO, |acc, &i| acc.add(ref_coords[i]))
-        .scale(1.0 / ligand.root_indices.len() as f64);
-
-    let _ = &ligand.xs_types;
+        .map(|&idx| {
+            let type_id = ligand.mol.atoms[idx].xs_type.unwrap() as u32;
+            let (radius, hyd, don, acc) = XS_PROBE_PARAMETERS[type_id as usize];
+            FdLigandAtomTemplateF32 {
+                type_id,
+                radius: radius as f32,
+                flags: u32::from(hyd) | (u32::from(don) << 1) | (u32::from(acc) << 2),
+                _pad: 0,
+            }
+        })
+        .collect();
     PreparedFixture {
         id,
-        pdbqt_atoms: ligand.atoms.len(),
-        heavy_xs_atoms: ligand.templates.len(),
-        active_torsions: ligand.branches.len(),
+        pdbqt_atoms: ligand.mol.atoms.len(),
+        heavy_xs_atoms: ligand_templates.len(),
+        active_torsions: ligand.mol.branches.len(),
         intra_pairs_count: ligand.intra_pairs.len(),
         receptor_pdbqt_atoms,
         receptor_xs_sites: receptor_sites.len(),
         grid_header,
         grid_values_f32,
         grid_build_ms,
-        ligand_templates: ligand.templates,
+        ligand_templates,
         intra_pairs: ligand.intra_pairs,
         heavy_atom_indices: ligand.heavy_atom_indices,
-        ref_coords,
-        pivot_ref,
-        branches: ligand.branches,
+        ref_coords: ligand.ref_coords,
+        pivot_ref: ligand.pivot_ref,
+        branches: ligand.mol.branches,
         box_center,
         box_size,
     }
@@ -746,12 +309,12 @@ fn generate_pose_coords(fixture: &PreparedFixture, num_poses: usize, seed: u64) 
         if pose_idx > 0 {
             for branch in &fixture.branches {
                 let angle = rng.uniform(-PI, PI);
-                let axis = work[branch.child_atom].sub(work[branch.parent_atom]);
+                let axis = work[branch.child_atom_index].sub(work[branch.parent_atom_index]);
                 let len = axis.norm();
                 if len > 1e-6 {
                     let u = axis.scale(1.0 / len);
-                    let origin = work[branch.child_atom];
-                    for &a in &branch.subtree_atoms {
+                    let origin = work[branch.child_atom_index];
+                    for &a in &branch.subtree_atom_indices {
                         work[a] =
                             origin.add(rotate_around_unit_axis(work[a].sub(origin), u, angle));
                     }
@@ -1045,38 +608,6 @@ fn check_accuracy_against_fp64(
     }
 }
 
-#[derive(Clone)]
-struct DistStats {
-    median: f64,
-    p95: f64,
-    mean: f64,
-    min: f64,
-    max: f64,
-    sum: f64,
-}
-
-fn summarize(samples: &[f64]) -> DistStats {
-    let mut sorted = samples.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let n = sorted.len();
-    let median = if n % 2 == 1 {
-        sorted[n / 2]
-    } else {
-        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
-    };
-    let p95_idx = ((n as f64) * 0.95).ceil() as usize;
-    let p95 = sorted[p95_idx.saturating_sub(1).min(n - 1)];
-    let sum: f64 = sorted.iter().sum();
-    DistStats {
-        median,
-        p95,
-        mean: sum / n as f64,
-        min: sorted[0],
-        max: sorted[n - 1],
-        sum,
-    }
-}
-
 struct BenchmarkRow {
     complex_id: &'static str,
     pdbqt_atoms: usize,
@@ -1295,7 +826,7 @@ fn write_manifest_json(path: &Path, m: &ProfileManifest<'_>) {
             r.wall.median
         ));
         s.push_str(&format!("      \"wall_p95_ms\": {:.6},\n", r.wall.p95));
-        s.push_str(&format!("      \"wall_mean_ms\": {:.6},\n", r.wall.mean));
+        s.push_str(&format!("      \"wall_mean_ms\": {:.6},\n", r.wall.mean()));
         s.push_str(&format!("      \"wall_min_ms\": {:.6},\n", r.wall.min));
         s.push_str(&format!("      \"wall_max_ms\": {:.6},\n", r.wall.max));
         s.push_str(&format!("      \"wall_total_ms\": {:.6},\n", r.wall.sum));

@@ -1,0 +1,240 @@
+{
+  "schema": "fd-p4-fitting-artifact-v1",
+  "training_data_path": "data/local/adv_scoring_p3/sc05_features.tsv",
+  "training_data_sha256": "e9780344e4497f4ecde89aace8d0918cedb4172b7d98c46a9a3e698326a0e6c9",
+  "features": [
+    "vina_inter",
+    "vina_intra",
+    "hbond",
+    "pi_parallel",
+    "pi_tshaped",
+    "cation_pi",
+    "ionic_attract",
+    "ionic_repulse",
+    "hydrophobic_sat",
+    "torsion_strain",
+    "electrostatic",
+    "buried_polar",
+    "halogen_bond"
+  ],
+  "selected_family": "M4_phys_listwise",
+  "selected_lambda": 20.0,
+  "cv_folds": 5,
+  "cv_grouping": "target_id sha256 mod 5 (all 10 seeds together)",
+  "cv_seed": "p4-cv-v1",
+  "weights": {
+    "vina_inter": 1.0,
+    "vina_intra": 0.1745412823120357,
+    "hbond": 0.3510671809506692,
+    "pi_parallel": 0.42956892747036596,
+    "pi_tshaped": 0.06857211503507434,
+    "cation_pi": 0.05467564740716234,
+    "ionic_attract": 0.553307622942367,
+    "ionic_repulse": 0.58828456435097,
+    "hydrophobic_sat": 0.09796876235728365,
+    "torsion_strain": 0.14902151838598954,
+    "electrostatic": 0.040152559184774846,
+    "buried_polar": 0.0,
+    "halogen_bond": 0.9090820103323651
+  },
+  "cv_summary": {
+    "A00_published": {
+      "top1": 284,
+      "top1_pct": 34.63,
+      "top3": 356,
+      "top5": 379,
+      "top9": 394,
+      "top20": 408,
+      "mrr": 0.3962
+    },
+    "A03_vina_sum": {
+      "top1": 280,
+      "top1_pct": 34.15,
+      "top3": 358,
+      "top5": 381,
+      "top9": 394,
+      "top20": 408,
+      "mrr": 0.3945
+    },
+    "M0_unfitted": {
+      "top1": 280,
+      "top1_pct": 34.15,
+      "top3": 354,
+      "top5": 383,
+      "top9": 401,
+      "top20": 408,
+      "mrr": 0.3946,
+      "vs_published": {
+        "gains": 19,
+        "losses": 23,
+        "net": -4,
+        "delta_pp": -0.49,
+        "ci95_pp": [
+          -3.05,
+          1.71
+        ]
+      }
+    },
+    "M1_ridge_rmsd": {
+      "selected_lambda": 0.05,
+      "top1": 179,
+      "top1_pct": 21.83,
+      "top3": 301,
+      "top5": 348,
+      "top9": 388,
+      "top20": 408,
+      "mrr": 0.3064,
+      "vs_published": {
+        "gains": 21,
+        "losses": 126,
+        "net": -105,
+        "delta_pp": -12.8,
+        "ci95_pp": [
+          -18.78,
+          -7.07
+        ]
+      },
+      "vs_vina_sum": {
+        "gains": 22,
+        "losses": 123,
+        "net": -101,
+        "delta_pp": -12.32,
+        "ci95_pp": [
+          -18.17,
+          -6.71
+        ]
+      }
+    },
+    "M2_pairwise_logistic": {
+      "selected_lambda": 0.25,
+      "top1": 223,
+      "top1_pct": 27.2,
+      "top3": 326,
+      "top5": 360,
+      "top9": 391,
+      "top20": 408,
+      "mrr": 0.3426,
+      "vs_published": {
+        "gains": 21,
+        "losses": 82,
+        "net": -61,
+        "delta_pp": -7.44,
+        "ci95_pp": [
+          -12.56,
+          -2.56
+        ]
+      },
+      "vs_vina_sum": {
+        "gains": 22,
+        "losses": 79,
+        "net": -57,
+        "delta_pp": -6.95,
+        "ci95_pp": [
+          -11.83,
+          -2.2
+        ]
+      }
+    },
+    "M3_listwise_softmax": {
+      "selected_lambda": 0.05,
+      "top1": 267,
+      "top1_pct": 32.56,
+      "top3": 350,
+      "top5": 378,
+      "top9": 398,
+      "top20": 408,
+      "mrr": 0.3835,
+      "vs_published": {
+        "gains": 23,
+        "losses": 40,
+        "net": -17,
+        "delta_pp": -2.07,
+        "ci95_pp": [
+          -5.98,
+          1.59
+        ]
+      },
+      "vs_vina_sum": {
+        "gains": 22,
+        "losses": 35,
+        "net": -13,
+        "delta_pp": -1.59,
+        "ci95_pp": [
+          -5.24,
+          1.71
+        ]
+      }
+    },
+    "M4_phys_pairwise": {
+      "selected_lambda": 5.0,
+      "top1": 284,
+      "top1_pct": 34.63,
+      "top3": 352,
+      "top5": 381,
+      "top9": 399,
+      "top20": 408,
+      "mrr": 0.3974,
+      "vs_published": {
+        "gains": 17,
+        "losses": 17,
+        "net": 0,
+        "delta_pp": 0.0,
+        "ci95_pp": [
+          -1.34,
+          1.46
+        ]
+      },
+      "vs_vina_sum": {
+        "gains": 20,
+        "losses": 16,
+        "net": 4,
+        "delta_pp": 0.49,
+        "ci95_pp": [
+          -1.46,
+          3.29
+        ]
+      }
+    },
+    "M4_phys_listwise": {
+      "selected_lambda": 20.0,
+      "top1": 289,
+      "top1_pct": 35.24,
+      "top3": 352,
+      "top5": 379,
+      "top9": 397,
+      "top20": 408,
+      "mrr": 0.4004,
+      "vs_published": {
+        "gains": 18,
+        "losses": 13,
+        "net": 5,
+        "delta_pp": 0.61,
+        "ci95_pp": [
+          -0.85,
+          2.2
+        ]
+      },
+      "vs_vina_sum": {
+        "gains": 22,
+        "losses": 13,
+        "net": 9,
+        "delta_pp": 1.1,
+        "ci95_pp": [
+          -0.85,
+          3.9
+        ]
+      }
+    }
+  },
+  "full_dev_resubstitution": {
+    "top1": 291,
+    "top1_pct": 35.49,
+    "top3": 358,
+    "top5": 382,
+    "top9": 400,
+    "top20": 408,
+    "mrr": 0.4039
+  },
+  "exported_kv_path": "crates/fd-scoring/src/empirical/weights_rank_v2.kv",
+  "exported_kv_sha256": "0e3a542d32f10228f0fc03d9081014269e4604afdff468a93d6c0f2b6cca3c83"
+}
