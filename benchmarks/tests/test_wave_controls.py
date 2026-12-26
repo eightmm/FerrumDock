@@ -11,6 +11,7 @@ from compare_reuse import compare_builds
 from overlap_pairs import order, validate_receipt
 from cpu_cache_pairs import paired
 from recovery_wave import by_task, private_receptors, validate_execution
+from recover_scale import prefix
 from speed55 import signature
 from activity_report import reduce_activity
 from scale_wave import assign_receptors, execution_flags, journal_check, verify_readback
@@ -94,6 +95,17 @@ class WaveControls(unittest.TestCase):
             signature([line, line.replace('a', 'b'), line], {'a'})
         with self.assertRaises(ValueError):
             signature([], {'a'})
+
+    def test_restart_prefix_counts_only_open_intents(self):
+        events = [dict(kind='intent', task_id=k) for k in ('a', 'b')]
+        events += [dict(kind='observed', task_id='a'), dict(kind='db_commit', task_id='b')]
+        self.assertEqual(prefix(events, ['a', 'b', 'c']), (1, {'a'}))
+        for bad in [events + [events[-1]], events[:1] + events[2:], events + [events[0]],
+                    events + [dict(kind='db_commit', task_id='c')]]:
+            with self.assertRaises(ValueError):
+                prefix(bad, ['a', 'b'])
+        with self.assertRaises(ValueError):
+            prefix([dict(kind='intent', task_id=i) for i in range(33)], range(33))
 
     def test_recovery_probes_use_independent_private_files(self):
         with tempfile.TemporaryDirectory() as tmp:

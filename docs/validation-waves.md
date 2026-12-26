@@ -188,6 +188,19 @@ Ten of ten wins, five ABBA blocks, 10,000 paired bootstrap replicates (seed 2026
 
 Clean, SIGKILL-resumed and EFBIG-restored runs had 512, 502 and 510 verification calls respectively (twice the freshly processed task count). All three had 256 completed tasks, 768 poses and 1,078,042 evaluations with identical per-ID signatures and logical order. Physical Parquet order differed. The runner now shares cyclic fixture assignment with `scale_wave.py`; its mutation probes never edit the checked-in fixtures. The combined wave and replay unit suites passed 20 tests.
 
+### Overlap2 direct scale and recovery
+
+`Overlap2-direct-scale1`: clean 58cd8dc2, four cyclic receptor/box pairs, same binary and ordered CUDA policy for inline and overlap with weak reuse. The launch order was B/A at 10k and A/B at 100k, one monitored cold launch per arm and size with separate 32-task warm-ups. Signatures and effort matched within each pair. Neither comparison is a warm-resident measurement or a repeated timing gate.
+
+| Tasks | Wall A → B (s) | Tasks/s A → B | Change | Evaluations per arm |
+|---|---|---|---|---|
+| 10,000 | 347.573 → 277.931 | 28.77 → 35.98 | +25.06% | 20,447,882,825 |
+| 100,000 | 3501.387 → 2773.818 | 28.56 → 36.05 | +26.23% | 204,467,451,175 |
+
+100k saved 727.57 s. First visible commit 3.180 → 2.636 s, task p95 31.487 → 31.327 ms, sampled RSS 844.87 → 816.03 MiB, process VRAM 1016 → 896 MiB. Device-wide median power 228.61 → 280.19 W and median temperature 77 → 81 °C; device-wide usage exceeded 50,000 MiB. Not exclusive GPU or energy evidence. Summed preparation 408.597 → 160.844 s and residual overhead 797.018 → 262.098 s fell while summed search rose 2281.890 → 2336.928 s. No kernel speedup claim. Each arm had 101,243,596/102,400,000 completed chains, 99,643,063 failed local solves, no task failures and 300,000 stored poses. `Overlap2-export1`: full regular SDF exports passed independent Parquet payload verification and matched each other and Overlap1 byte for byte (SHA-256 `7ffa2e4913992cb4111ed2152bac5aff6a4f47e6df89ad1caa9988e682eae34c`). 40/s remains unmet.
+
+`Overlap2-recover-cuda1`: the 256-task CUDA counterpart to the mixed CPU fault test. Progress showed 161 completed when SIGKILL was requested; 174 commits were recovered and 18 open tasks retried. Resume, clean and EFBIG restart had 164/512/512 checks and identical 523,877,619 evaluations each. All seven rejection probes passed. CPU and CUDA each had byte-identical regular exports across clean, SIGKILL restart and EFBIG restart within backend, independently checked against all 768 stored records per export. Physical Parquet order differed. This is not proof of power-loss or ENOSPC safety.
+
 ### Overlap2 CPU baseline and replay hardening
 
 Detached `58cd8dc28867ee451f0fbfffd1d045d12f883c78`, tree `9a7bec0349ef399a8a54e8f9baaf2b74f49d716b`, separate `target-Overlap2-cpu`, Rust 1.100.1, locked/offline: fmt, workspace all-target clippy with warnings denied, workspace tests, examples fd009_optimizer_bench, search_policy_bench, p5_search_bench and staged_search, CLI status/help passed. `Overlap2-cpu.log` SHA-256 `f5827ec7fe535137a15cc6d7cc96b829b3f66705014a1a9f1075bc6f5720e369` contains 92 test summaries: 1,347 passed, zero failed, 104 ignored. This does not qualify the ignored GPU tests.

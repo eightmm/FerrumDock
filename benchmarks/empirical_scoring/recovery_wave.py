@@ -51,7 +51,7 @@ def validate_execution(m, events, backend, count):
                         for t in m['tasks']), 'missing or unexpected CUDA execution')
 
 
-def interrupt(cmd, log, timeout):
+def interrupt(cmd, log, timeout, *, minimum=1):
     # Trigger only on a real post-commit progress line, never on elapsed time alone.
     deadline = time.monotonic() + timeout
     with log.open('xb') as dest, selectors.DefaultSelector() as selector:
@@ -67,9 +67,11 @@ def interrupt(cmd, log, timeout):
                     captured += data
                     for match in re.finditer(rb'progress (\d+)/(\d+) completed=(\d+) ', captured):
                         n, total, complete = map(int, match.groups())
-                        if 0 < n < total and complete == n:
+                        if minimum <= n < total and complete == n:
                             os.killpg(proc.pid, signal.SIGKILL)
                             return proc.wait(), n
+                    # Keep a possible split line, not the full progress history.
+                    captured = captured[-256:]
             finally:
                 if proc.poll() is None:
                     os.killpg(proc.pid, signal.SIGKILL)
