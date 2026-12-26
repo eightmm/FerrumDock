@@ -309,7 +309,7 @@ pub(super) fn drive(
                     &tasks[index],
                     cfg.ragged_mc,
                     cfg.device_ordinal,
-                    &mut reuse.receptor,
+                    &mut reuse,
                 )?;
                 screen_journal::verify_inputs(&tasks[index], &mut reuse)?;
                 Ok(Some(prepared))

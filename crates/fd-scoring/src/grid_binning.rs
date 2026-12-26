@@ -27,6 +27,22 @@ pub struct ReceptorCellList {
 }
 
 impl ReceptorCellList {
+    /// Selected heap payload for admission; excludes hash-table control bytes.
+    pub(crate) fn payload_bytes(&self) -> Option<u64> {
+        let positions = self.positions.capacity().checked_mul(size_of::<Vec3>())?;
+        let table = self
+            .cells
+            .capacity()
+            .checked_mul(size_of::<([i64; 3], Vec<u32>)>())?;
+        let bytes = self
+            .cells
+            .values()
+            .try_fold(positions.checked_add(table)?, |total, cell| {
+                total.checked_add(cell.capacity().checked_mul(size_of::<u32>())?)
+            })?;
+        u64::try_from(bytes).ok()
+    }
+
     pub fn new(positions: &[Vec3], cutoff_angstrom: f64) -> Result<Self, EvalError> {
         if !(cutoff_angstrom.is_finite() && cutoff_angstrom > 0.0) {
             return Err(EvalError::NonFinite("binning cutoff"));

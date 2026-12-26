@@ -2496,10 +2496,54 @@ enum ParquetSources {
     Canonical([crate::result_dataset::VerifiedInput; 2]),
 }
 
+/// Convert original selected indices into swaps for every aligned column.
+/// Record coordinates and pose torsion vectors stay in their original allocations.
+fn selection_swaps(n: usize, selected: &[usize]) -> Result<Vec<usize>, (u8, String)> {
+    let mut at: Vec<_> = (0..n).collect();
+    let mut position = at.clone();
+    let mut swaps = Vec::with_capacity(selected.len());
+    for (dst, &old) in selected.iter().enumerate() {
+        let src = position
+            .get(old)
+            .copied()
+            .filter(|&p| p >= dst)
+            .ok_or_else(|| exec_err("invalid or duplicate empirical selection"))?;
+        swaps.push(src);
+        position.swap(old, at[dst]);
+        at.swap(dst, src);
+    }
+    Ok(swaps)
+}
+
+struct EmpiricalReceptor {
+    chemistry: fd_scoring::empirical::ReceptorChemCache,
+    charge: u64,
+}
+
+/// Only active screen tasks retain this data. The input loader authenticates
+/// both files before it reuses the exact same immutable molecule allocation.
+#[derive(Default)]
+pub(crate) struct EmpiricalReuse {
+    source: std::sync::Weak<PreparedMolecule>,
+    prior: std::sync::Weak<EmpiricalReceptor>,
+}
+
+fn empirical_receptor(
+    receptor: &PreparedMolecule,
+) -> Result<fd_scoring::empirical::ReceptorChemCache, (u8, String)> {
+    fd_chem::descriptors::build_receptor_chem_cache(
+        receptor,
+        fd_scoring::empirical::HydrogenGeometryMode::Explicit,
+        8.0,
+    )
+    .map_err(|e| exec_err(format!("empirical receptor cache: {e}")))
+}
+
 /// Everything one docking task needs before a receptor grid exists.
 pub(crate) struct PreparedDock {
     pub(crate) cfg: DockArgs,
     receptor: std::sync::Arc<PreparedMolecule>,
+    empirical_receptor: Option<std::sync::Arc<EmpiricalReceptor>>,
     ligand: PreparedMolecule,
     receptor_bytes: Vec<u8>,
     ligand_bytes: Vec<u8>,
@@ -3055,6 +3099,38 @@ fn pin_failure(message: impl std::fmt::Display) -> PreparationFailure {
 }
 
 impl PreparedDock {
+    pub(crate) fn share_empirical_receptor(
+        &mut self,
+        reuse: &mut EmpiricalReuse,
+    ) -> Result<(), (u8, String)> {
+        use std::sync::Arc;
+        // This work moved out of finish(). Include it in the preparation
+        // clock so prepare + empirical remains comparable across revisions.
+        let start = Instant::now();
+        let source = Arc::downgrade(&self.receptor);
+        if source.ptr_eq(&reuse.source) {
+            if let Some(cache) = reuse.prior.upgrade() {
+                self.empirical_receptor = Some(cache);
+                self.prepare_ms += start.elapsed().as_secs_f64() * 1000.0;
+                return Ok(());
+            }
+        }
+        let chemistry = empirical_receptor(&self.receptor)?;
+        let charge = chemistry
+            .payload_bytes()
+            .and_then(|b| b.checked_add(size_of::<[usize; 2]>() as u64))
+            .and_then(|b| b.checked_add(size_of::<u64>() as u64))
+            .ok_or_else(|| exec_err("empirical receptor charge overflow"))?;
+        let cache = Arc::new(EmpiricalReceptor { chemistry, charge });
+        *reuse = EmpiricalReuse {
+            source,
+            prior: Arc::downgrade(&cache),
+        };
+        self.empirical_receptor = Some(cache);
+        self.prepare_ms += start.elapsed().as_secs_f64() * 1000.0;
+        Ok(())
+    }
+
     pub(crate) fn enable_stage_profile(&mut self) {
         self.resident_candidate_ns = Some(AtomicU64::new(0));
     }
@@ -3349,6 +3425,7 @@ impl PreparedDock {
         Ok(Self {
             cfg,
             receptor,
+            empirical_receptor: None,
             ligand,
             receptor_bytes,
             ligand_bytes,
@@ -3503,6 +3580,7 @@ impl PreparedDock {
         Self {
             cfg,
             receptor: self.receptor.clone(),
+            empirical_receptor: self.empirical_receptor.clone(),
             ligand: self.ligand.clone(),
             receptor_bytes: self.receptor_bytes.clone(),
             ligand_bytes: self.ligand_bytes.clone(),
@@ -3567,6 +3645,11 @@ impl PreparedDock {
             u64::try_from(std::mem::size_of::<Self>()).ok(),
             // Charge the shared molecule and two Arc counters to every live task.
             Some(std::mem::size_of::<(PreparedMolecule, usize, usize)>() as u64),
+            Some(
+                self.empirical_receptor
+                    .as_ref()
+                    .map_or(0, |cache| cache.charge),
+            ),
             text(&self.box_source),
             slab(&self.receptor.remarks),
             slab(&self.ligand.remarks),
@@ -5723,7 +5806,7 @@ impl PreparedDock {
         rotor_weight: f64,
         empirical_evaluations: &mut usize,
     ) -> Result<Vec<f64>, (u8, String)> {
-        use fd_chem::descriptors::{build_receptor_chem_cache, build_static_chem_topology};
+        use fd_chem::descriptors::build_static_chem_topology;
         use fd_scoring::empirical::terms::eval_pb_wall;
         use fd_scoring::empirical::{
             EmpiricalEvalScratch, EmpiricalPoseEvalScratch, EmpiricalScoringProfile,
@@ -5745,8 +5828,13 @@ impl PreparedDock {
         };
         // Count calls in the caller's spend so errors retain work already spent.
         let h_mode = HydrogenGeometryMode::Explicit;
-        let rec_cache = build_receptor_chem_cache(&self.receptor, h_mode, 8.0)
-            .map_err(|e| exec_err(format!("empirical receptor cache: {e}")))?;
+        let owned;
+        let rec_cache = if let Some(cached) = &self.empirical_receptor {
+            &cached.chemistry
+        } else {
+            owned = empirical_receptor(&self.receptor)?;
+            &owned
+        };
         let lig_topo = build_static_chem_topology(&self.ligand, h_mode)
             .map_err(|e| exec_err(format!("empirical ligand descriptors: {e}")))?;
 
@@ -5845,7 +5933,7 @@ impl PreparedDock {
                     .update_from_coords(&lig_topo, &pose_records[idx].coords, h_mode)
                     .map_err(exec_err)?;
                 let (_wall76, rho0) = eval_pb_wall(
-                    &rec_cache,
+                    rec_cache,
                     &lig_topo,
                     &pb_scratch.lig_frame,
                     PB_POLISH_ACCEPT_RHO,
@@ -5886,7 +5974,7 @@ impl PreparedDock {
 
                 let mut polish_eval = PreparedPbClashPolishEvaluator::new(
                     &self.system,
-                    &rec_cache,
+                    rec_cache,
                     &lig_topo,
                     h_mode,
                     pose_records[idx].coords.clone(),
@@ -6004,7 +6092,7 @@ impl PreparedDock {
         // for offline Panel v2 ablation & per-term verification.
         if self.cfg.opt_ins.dump_empirical_pool {
             let core_v1_eval = PreparedEmpiricalEvaluator::new(
-                &rec_cache,
+                rec_cache,
                 &lig_topo,
                 EmpiricalScoringProfile::core_v1(),
                 h_mode,
@@ -6149,7 +6237,7 @@ impl PreparedDock {
             // energy on every retained pose, stably sort, optionally re-cluster
             // at canonical 2.0 A when fine pre-clustering or clash polish was
             // active, and truncate to `num_modes`.
-            let emp_eval = PreparedEmpiricalEvaluator::new(&rec_cache, &lig_topo, profile, h_mode)
+            let emp_eval = PreparedEmpiricalEvaluator::new(rec_cache, &lig_topo, profile, h_mode)
                 .map_err(exec_err)?;
             let mut scratch = EmpiricalEvalScratch::new(&lig_topo);
             let vinardo_sys_eval = if emp_eval.profile.uses_vinardo_blend() {
@@ -6273,7 +6361,7 @@ impl PreparedDock {
             }
             let mut emp_pose_eval = PreparedEmpiricalPoseEvaluator::new(
                 &self.system,
-                &rec_cache,
+                rec_cache,
                 &lig_topo,
                 profile,
                 h_mode,
@@ -6467,8 +6555,8 @@ impl PreparedDock {
 
         // Even an untouched pose needs a new Vina reference when empirical
         // ranking changes rank 1. Preserve its original grid/direct components.
-        let breakdown = |i: usize| {
-            let s = pose_records[i].score;
+        let breakdown = |i: usize, records: &[PoseOutputRecord]| {
+            let s = records[i].score;
             updated_breakdowns[i].unwrap_or(EnergyBreakdown {
                 intermolecular: s.intermolecular,
                 intramolecular: s.intramolecular,
@@ -6480,13 +6568,13 @@ impl PreparedDock {
         };
         let best_intra = kept_indices
             .first()
-            .map_or(0.0, |&i| breakdown(i).intramolecular);
-        let mut new_records = Vec::with_capacity(kept_indices.len());
-        let mut new_refs = Vec::new();
+            .map_or(0.0, |&i| breakdown(i, pose_records).intramolecular);
+        let swaps = selection_swaps(n_pool, &kept_indices)?;
         for &i in &kept_indices {
-            let mut rec = pose_records[i].clone();
+            let energy = breakdown(i, pose_records);
+            let rec = &mut pose_records[i];
             rec.score = report_score(
-                &breakdown(i),
+                &energy,
                 ReportingMode::Docking {
                     best_pose_intra_energy: best_intra,
                 },
@@ -6495,7 +6583,7 @@ impl PreparedDock {
             )
             .map_err(exec_err)?;
             if has_refs {
-                let mut r = pose_refinements[i];
+                let r = &mut pose_refinements[i];
                 r.direct_reported_score = rec.score.reported_score;
                 if updated_breakdowns[i].is_some() {
                     r.direct_intermolecular = rec.score.intermolecular;
@@ -6503,20 +6591,20 @@ impl PreparedDock {
                     r.direct_post_score = rec.score.search_objective;
                     r.energy_delta = rec.score.search_objective - r.direct_pre_score;
                 }
-                new_refs.push(r);
             }
-            new_records.push(rec);
         }
-        *pose_records = new_records;
-        if has_refs {
-            *pose_refinements = new_refs;
+        for (dst, src) in swaps.into_iter().enumerate() {
+            pose_records.swap(dst, src);
+            if has_refs {
+                pose_refinements.swap(dst, src);
+            }
+            if has_poses {
+                candidate_poses.swap(dst, src);
+            }
         }
-        if has_poses {
-            *candidate_poses = kept_indices
-                .iter()
-                .map(|&i| candidate_poses[i].clone())
-                .collect();
-        }
+        pose_records.truncate(kept_indices.len());
+        pose_refinements.truncate(kept_indices.len());
+        candidate_poses.truncate(kept_indices.len());
         let final_empirical_scores = kept_indices.iter().map(|&i| emp_scores[i]).collect();
 
         // Update 1-based ranks and recompute RMSD from the final rank-1 pose.

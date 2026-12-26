@@ -1316,6 +1316,60 @@ fn receptor_reuse_revalidates_both_files_and_retains_no_molecule() {
 }
 
 #[test]
+fn empirical_selection_swaps_preserve_source_indices_and_allocations() {
+    for selected in [&[][..], &[3], &[3, 0, 1], &[2, 3, 1, 0], &[0, 1, 2, 3]] {
+        let mut rows: Vec<_> = (0..4).map(|i| vec![i; 64]).collect();
+        let pointers: Vec<_> = rows.iter().map(Vec::as_ptr).collect();
+        for (dst, src) in selection_swaps(rows.len(), selected)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+        {
+            rows.swap(dst, src);
+        }
+        for (row, &idx) in rows.iter().zip(selected) {
+            assert_eq!(row.as_ptr(), pointers[idx]);
+            assert_eq!(row[0], idx);
+        }
+    }
+    assert!(selection_swaps(3, &[2, 0, 2]).is_err());
+    assert!(selection_swaps(3, &[3]).is_err());
+}
+
+#[test]
+fn empirical_reuse_is_weak_and_charged_per_live_task() {
+    use std::sync::Arc;
+    let cfg = cpu_3ptb_args(1, BudgetValue::Explicit(32));
+    let mut reuse = EmpiricalReuse::default();
+    let mut files = Default::default();
+    let mut prepare = || PreparedDock::prepare_reusing(&cfg, Some(&mut files), None, None).unwrap();
+    let mut first = prepare();
+    let mut second = prepare();
+    assert!(first.empirical_receptor.is_none());
+    let before = first.prepared_host_payload_bytes().unwrap();
+    first.share_empirical_receptor(&mut reuse).unwrap();
+    second.share_empirical_receptor(&mut reuse).unwrap();
+    let cache = first.empirical_receptor.as_ref().unwrap();
+    assert!(Arc::ptr_eq(
+        cache,
+        second.empirical_receptor.as_ref().unwrap()
+    ));
+    assert!(cache.charge > 0);
+    assert_eq!(
+        first.prepared_host_payload_bytes().unwrap(),
+        before + cache.charge
+    );
+    let mut distinct = PreparedDock::prepare(&cfg).unwrap();
+    distinct.share_empirical_receptor(&mut reuse).unwrap();
+    assert!(!Arc::ptr_eq(
+        cache,
+        distinct.empirical_receptor.as_ref().unwrap()
+    ));
+    drop(distinct);
+    assert!(reuse.prior.upgrade().is_none());
+}
+
+#[test]
 fn prepared_payload_charges_struct_preview_buffers_box_source_and_remarks() {
     let ligand = fixture("pdb_complexes/3ptb/ligand.fdmol");
     let receptor = fixture("pdb_complexes/3ptb/receptor.fdmol");

@@ -554,6 +554,58 @@ pub struct ReceptorChemCache {
 }
 
 impl ReceptorChemCache {
+    /// Selected cache payload, including spare capacity. Not allocator overhead or RSS.
+    pub fn payload_bytes(&self) -> Option<u64> {
+        fn slab<T>(v: &Vec<T>) -> Option<u64> {
+            u64::try_from(v.capacity().checked_mul(size_of::<T>())?).ok()
+        }
+        let t = &self.topology;
+        let f = &self.frame;
+        let slabs = [
+            slab(&t.atoms),
+            slab(&t.donors),
+            slab(&t.acceptors),
+            slab(&t.rings),
+            slab(&t.charge_groups),
+            slab(&t.hydrophobes),
+            slab(&t.halogen_donors),
+            slab(&t.torsions),
+            slab(&t.metals),
+            slab(&t.metal_ligators),
+            slab(&t.provenance.unsupported_flags),
+            slab(&t.provenance.notes),
+            slab(&f.coords),
+            slab(&f.donor_origins),
+            slab(&f.donor_dirs),
+            slab(&f.donor_dir_valid),
+            slab(&f.donor_is_cone),
+            slab(&f.acceptor_dirs),
+            slab(&f.acceptor_dir_valid),
+            slab(&f.ring_centers),
+            slab(&f.ring_normals),
+            slab(&f.ring_valid),
+            slab(&f.charge_centers),
+            slab(&self.heavy_indices),
+            slab(&self.metals),
+            self.atom_cells.payload_bytes(),
+            self.donor_cells.payload_bytes(),
+            self.acceptor_cells.payload_bytes(),
+            self.hydrophobe_cells.payload_bytes(),
+            self.heavy_cells.payload_bytes(),
+        ];
+        slabs
+            .into_iter()
+            .chain(
+                t.provenance
+                    .notes
+                    .iter()
+                    .map(|s| u64::try_from(s.capacity()).ok()),
+            )
+            .try_fold(size_of::<Self>() as u64, |total, bytes| {
+                total.checked_add(bytes?)
+            })
+    }
+
     pub fn build(
         topology: StaticChemTopology,
         coords: &[Vec3],

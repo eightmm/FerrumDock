@@ -2043,7 +2043,7 @@ fn prepare_one(
     def: &TaskDef,
     ragged: bool,
     device_ordinal: i32,
-    reuse: &mut fd_chem::molecule::PreparedFileReuse,
+    reuse: &mut screen_journal::InputReuse,
 ) -> Result<PreparedInput, (u8, String)> {
     let start = Instant::now();
     // Pack corruption is fatal, not a terminal ligand preparation result.
@@ -2059,7 +2059,12 @@ fn prepare_one(
         })
         .transpose()
         .map_err(exec_err)?;
-    let prepared = PreparedDock::prepare_reusing(&def.dock, Some(reuse), packed, def.pins.as_ref());
+    let prepared = PreparedDock::prepare_reusing(
+        &def.dock,
+        Some(&mut reuse.receptor),
+        packed,
+        def.pins.as_ref(),
+    );
     // A pin mismatch aborts the run; it is never recorded as a task result.
     let result = match prepared {
         Ok(prepared) => Ok(prepared),
@@ -2070,6 +2075,9 @@ fn prepare_one(
     }
     .and_then(|mut p| {
         p.cfg.device_ordinal = device_ordinal;
+        if p.cfg.opt_ins.pose_ranking.is_empirical() {
+            p.share_empirical_receptor(&mut reuse.empirical)?;
+        }
         let key = p.grid_identity()?;
         let grid_bytes = p.grid_bytes()?;
         let spec = task_spec(index, &p, &key, ragged)?;
@@ -2086,7 +2094,7 @@ fn prepare_checked(
     reuse: &mut screen_journal::InputReuse,
 ) -> Result<PreparedInput, (u8, String)> {
     screen_journal::verify_inputs(def, reuse)?;
-    let prepared = prepare_one(index, def, ragged, device_ordinal, &mut reuse.receptor)?;
+    let prepared = prepare_one(index, def, ragged, device_ordinal, reuse)?;
     screen_journal::verify_inputs(def, reuse)?;
     Ok(prepared)
 }

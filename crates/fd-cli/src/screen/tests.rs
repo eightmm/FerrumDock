@@ -3536,7 +3536,7 @@ fn pinned_preparation_aborts_on_changed_inputs_even_with_a_warm_cache() {
                 fixture.append(name);
             }
             // The loader itself, without the surrounding identity checks.
-            let (code, message) = prepare_one(1, &tasks[1], false, 0, &mut reuse.receptor)
+            let (code, message) = prepare_one(1, &tasks[1], false, 0, &mut reuse)
                 .err()
                 .expect("changed input must abort, not reject the task");
             assert_eq!(code, exec_err("").0, "{message}");

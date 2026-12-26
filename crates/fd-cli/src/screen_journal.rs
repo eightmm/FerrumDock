@@ -31,6 +31,7 @@ fn optional_identity(path: &Path, cap: u64) -> Result<Option<(Digest256, u64)>, 
 pub(super) struct InputReuse {
     pub(super) profile: super::RecoveryProfile,
     pub(super) receptor: fd_chem::molecule::PreparedFileReuse,
+    pub(super) empirical: crate::dock::EmpiricalReuse,
     companion: Option<(Digest256, String)>,
 }
 
