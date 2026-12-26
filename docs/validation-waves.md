@@ -70,6 +70,20 @@ Detached clean `63dad146e7f0d29a2b0a4d06cf0878b9b2f8f819`, release example SHA25
 
 Dev 2,870 attempts, 94,003,407 evaluations (32,286–32,768), 831.03 s. Held 1,365 attempts, 44,702,304 evaluations (32,252–32,768), 352.29 s. Overlapping CPU workers; not a throughput gate. Torsion-bank generation is timed outside the search+final evaluation cap. To isolate that initialization, compare S05r against S01r, not S00: Top1 +3.66 pp [−0.49,+7.80] dev and +3.08 [−4.62,+10.26] held; Top9 −0.24 [−4.63,+3.90] and +3.08 [−4.62,+10.77]. Paired target bootstrap, all five seeds together, 10,000 resamples, seed 20261224. Exploratory, not multiplicity-adjusted or independent validation. `P5brc1-report/{paired.csv,by-target.csv,attempts.csv,intervals.svg}`.
 
+### R0 four-receptor scale and separate CUPTI activity run
+
+`multirec1` used the `8071b5c2` version of `scale_wave.py --multi` (script SHA256 `6ac9b47c757a405833b62d1c5344b7b1e142aac6f35720bfdbbe38d974235dc8`), **32-task windows** cycling 3ptb/10gs/1stp/1hsg. Warm-up 32 used 3ptb only. This is not evidence of concurrent receptors, interleaved input or multiple GPUs. The newer runner interleaves receptors. Cold processes, single run per size, no `--verify-overlap` (single-receptor only), so throughput changes versus `scale-R0b` cannot be attributed to receptor count alone.
+
+| Tasks | Wall s | Tasks/s | Peak RSS MiB | Sampled process VRAM MiB | Task p50/p95 ms |
+|---:|---:|---:|---:|---:|---:|
+| 1,000 | 34.880 | 28.67 | 206.52 | 982 | 23.111/26.327 |
+| 10,000 | 335.525 | 29.80 | 255.92 | 1,016 | 24.390/30.991 |
+| 100,000 | 3,494.991 | 28.61 | 821.97 | 1,016 | 24.488/32.836 |
+
+`arrow-multirec1.json`: checked all 111,000 records against inputs, box, build binary, PTX, effort and pose artifacts. All tasks completed. Four grid misses and zero evictions per measured process, peak open intents 32. 100k: first visible journal commit 3.785 s, 300k stored poses, 204,471,335,970 evaluations, 101,245,475/102,400,000 completed chains and 99,602,905 failed local solves. `gpu-report1/by-receptor.csv` groups task times, not standalone throughput. Source fields null; external R0 build receipt required.
+
+`cupti3` used `profile_wave.py` with a separate local NVIDIA CUPTI collector (SHA256 `76c0592925267dc4133f81c94970ffda84d685965ef32772ad9b52da42182d10`). Prior queue failure and prelaunch Python `NameError` were not profiles. 3ptb, 256 tasks with overlap 16; 768 poses, 523,194,362 evaluations, native per-ID readback matched. `activity_report.py` replay matched the captured reduction; collector checks dropped records before successful flush. Monitored wall 7.482 s, process-reported 7.308 s, activity span 6.835 s. Kernel union 5.817 s, concurrent kernels for 5.472 s, peak eight. Copy union 12.16 ms including 7.47 ms overlapping kernels; not host synchronization time. MC warp 768 calls (grid 256 × block 128, 128 registers), summed 23.131 s versus 0.099 s for one grid build. Neither summed kernel time nor CUDA event totals are wall time. Prioritize MC profiling; no measured SM occupancy, spill rate or kernel speedup yet.
+
 ## Initial snapshots and gates
 
 Run root `data/local/wave-20261226T142448Z` (private). Start `b9a9cf85f6a853dc7ec4a3c1881d1ed15c823b51`, nine commits ahead of remote main. Preserve untracked evidence, running Q38/CR07 experiments, and local `51457143` separately. PR #317/#319/#374 open against main; review and check JSON recorded separately. No upstream changes. Each issue requires independent implementation and verification status. C0 is reserved for a fully corrected P0, not a synonym for HEAD. C1 follows commonization, C2 follows qualified optimization. Use separate detached worktrees and target directories. Do not silently repoint fixed labels.
