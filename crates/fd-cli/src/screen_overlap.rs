@@ -110,7 +110,7 @@ pub(super) fn partition<'a>(
 pub(super) fn check_scope<'a>(
     tasks: impl Iterator<Item = &'a TaskDef>,
     limit: usize,
-) -> Result<(), (u8, String)> {
+) -> Result<Vec<&'a str>, (u8, String)> {
     let mut paths = Vec::new();
     for task in tasks {
         if task.packed.is_none() {
@@ -130,7 +130,48 @@ pub(super) fn check_scope<'a>(
             paths.push(path);
         }
     }
-    Ok(())
+    Ok(paths)
+}
+
+/// Only the owner uses these slots. Paths select a weak cache, not an
+/// identity: load_pinned still reopens and hashes both files on every use.
+/// Slots hold no strong references beyond the live tasks charged by the owner.
+struct ReuseSlots<'a> {
+    paths: Vec<&'a str>,
+    first: screen_journal::InputReuse,
+    others: Vec<screen_journal::InputReuse>,
+}
+
+impl<'a> ReuseSlots<'a> {
+    fn new(paths: Vec<&'a str>, first: screen_journal::InputReuse) -> Self {
+        let others = (1..paths.len())
+            .map(|_| {
+                let mut extra = screen_journal::InputReuse::default();
+                extra.profile = first.profile.clone();
+                extra
+            })
+            .collect();
+        Self {
+            paths,
+            first,
+            others,
+        }
+    }
+
+    fn for_task(
+        &mut self,
+        task: &TaskDef,
+    ) -> Result<&mut screen_journal::InputReuse, (u8, String)> {
+        match self
+            .paths
+            .iter()
+            .position(|p| *p == task.dock.receptor_path)
+        {
+            Some(0) => Ok(&mut self.first),
+            Some(n) => Ok(&mut self.others[n - 1]),
+            None => Err(exec_err("unplanned receptor in verification overlap")),
+        }
+    }
 }
 
 /// A panic becomes the task's reply, so the owner receives it, or `halt`
@@ -290,7 +331,7 @@ pub(super) fn drive(
     tasks: TaskView<'_>,
     session: Option<&CudaSession>,
     cache: &mut WorkerGrids,
-    mut reuse: screen_journal::InputReuse,
+    reuse: screen_journal::InputReuse,
     limit: usize,
 ) -> Result<Outcome, (u8, String)> {
     // Without a journal there is no intent, and without an identity
@@ -306,26 +347,27 @@ pub(super) fn drive(
             "--verify-overlap requires a journal and an input identity for every task",
         ));
     }
-    check_scope(tasks.iter(), cfg.overlap_receptor_limit)?;
+    let paths = check_scope(tasks.iter(), cfg.overlap_receptor_limit)?;
     partition(cfg, tasks.iter())?;
+    let mut slots = ReuseSlots::new(paths, reuse);
     supervise(
         limit,
         |permitted, sender, stop| verify_permitted(cfg, tasks, permitted, sender, stop),
         |overlap| {
             drive_with_preparer(cfg, tasks, session, cache, Some(overlap), |index, _| {
+                let reuse = slots.for_task(&tasks[index])?;
                 let prepared = prepare_one(
                     index,
                     &tasks[index],
                     cfg.ragged_mc,
                     cfg.device_ordinal,
-                    &mut reuse,
+                    reuse,
                 )?;
                 if cfg.overlap_receptor_limit > 1 {
-                    // Interleaving defeats the owner's single parsed-name
-                    // cache. Re-read and hash using this task's pinned name.
+                    // Stream the second check independently of cache hits.
                     screen_journal::verify_pinned_inputs(&tasks[index], &cfg.recovery_profile)?;
                 } else {
-                    screen_journal::verify_inputs(&tasks[index], &mut reuse)?;
+                    screen_journal::verify_inputs(&tasks[index], reuse)?;
                 }
                 Ok(Some(prepared))
             })

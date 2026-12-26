@@ -299,6 +299,46 @@ fn overlap_interleaved_paths_require_explicit_bounds_and_recheck_each_pin() {
 }
 
 #[test]
+fn overlap_interleaved_reuse_is_weak_and_reauthenticates_live_entries() {
+    use std::sync::Arc;
+    let f = fixture("fd-overlap-multi-weak");
+    interleaved(&f);
+    let (_, tasks) = f.journaled("weak", &MULTI);
+    let paths = check_scope(tasks.iter(), 4).unwrap();
+    let mut slots = ReuseSlots::new(paths, Default::default());
+    let mut load = |i: usize| {
+        let task = &tasks[i];
+        slots
+            .for_task(task)
+            .unwrap()
+            .receptor
+            .load_pinned(
+                std::path::Path::new(&task.dock.receptor_path),
+                &task.pins.as_ref().unwrap().receptor,
+            )
+            .map(|(mol, _)| mol)
+    };
+    let live: Vec<_> = (0..4).map(|i| load(i).unwrap()).collect();
+    for i in 4..TASKS {
+        assert!(Arc::ptr_eq(&live[i % 4], &load(i).unwrap()));
+    }
+    let weak = Arc::downgrade(&live[2]);
+    for name in ["c.fdmol", "c.pdbqt"] {
+        let bytes = fs::read(f.path(name)).unwrap();
+        let mut changed = bytes.clone();
+        changed[0] ^= 1;
+        fs::write(f.path(name), changed).unwrap();
+        assert!(load(6).is_err());
+        assert!(Arc::ptr_eq(&live[0], &load(4).unwrap()));
+        fs::write(f.path(name), bytes).unwrap();
+        assert!(Arc::ptr_eq(&live[2], &load(6).unwrap()));
+    }
+    drop(live);
+    assert!(weak.upgrade().is_none());
+    assert!(!weak.ptr_eq(&Arc::downgrade(&load(6).unwrap())));
+}
+
+#[test]
 fn overlap_interleaved_recovery_matches_inline_and_preserves_credits() {
     let f = fixture("fd-overlap-multi-recovery");
     interleaved(&f);

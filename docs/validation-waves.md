@@ -140,6 +140,12 @@ B was faster in all ten pairs. Intervals resample pairs 10,000 times with seed 2
 
 Inline → overlap: 355.833 → 304.992 s, 28.103 → 32.788 tasks/s (+16.67%), first visible commit 1.933 → 1.396 s, sampled RSS 295.8 → 260.0 MiB and process VRAM 1012 → 896 MiB. Residual pipeline overhead fell 86.900 → 31.369 s while summed search **rose** 228.535 → 234.299 s. Summed verification was only 9.283 → 4.292 s. Do not attribute the wall difference to verification alone or GPU kernel acceleration. This single pair is not a repeat gate. The 37.412 s summed overlap preparation stage motivates testing bounded weak reuse when receptor paths alternate.
 
+### Overlap2 weak reuse candidate
+
+The overlap owner now keeps one weak reuse slot per admitted receptor path (up to four), selected from the checked task list. Path equality only selects a slot: the current manifest and companion still require length and digest verification before reuse. The live task owns the prepared molecule, and charges are not discounted on hits. Neither the worker nor the grid cache owns these slots. Single-path overlap keeps one slot; inline processing is unchanged.
+
+`weak-overlap1.log`: fmt and fd-cli all-target clippy clean, 286 binary and 39 screen CLI tests passed, 14 ignored. `weak-overlap-focused2.log`: all three interleaving tests passed again, including live same-length input mutations, weak expiration, per-path reuse and interrupted recovery. These checks do not establish a speedup. Compare the clean Overlap1 and Overlap2 executables with the same Overlap1 `scale_wave.py` and fixture paths, `--multi --multi-overlap`, then `compare_reuse.py ROOT BASE CANDIDATE READER OUT SIZE` after both source-bound PyArrow checks.
+
 ### Final rank output checks
 
 `cargo test --locked --offline -p fd-cli --test empirical_pose_ranking --test screen_result_db` passed 13 + 10 tests (`ranking-matrix2.log`). The CPU matrix covers 10gs/1stp × two search efforts × eight settings. Every SDF record and PDBQT rank/energy remark is checked against the TSV, including original candidate/chain/proposal, reference intra and final rank. Direct RMSD is checked from rounded heavy coordinates; symmetry is bounded by the identity permutation, not independently recomputed. Enabling polish does not guarantee an accepted polish step. The separate empirical-core-v1 regular/DOF export check now requires identical six-decimal score, inter, intra and RMSD plus rank for each exported mode of g1/s1. DOF-v1 does not store candidate IDs. This is not full coverage of all profile/storage combinations.
