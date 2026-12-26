@@ -6,6 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'empirical_scoring'))
 import replay_wave as replay
+from compare_p5_telemetry import compare_row
 
 
 class ReplayTests(unittest.TestCase):
@@ -22,6 +23,20 @@ class ReplayTests(unittest.TestCase):
                       dict(configuration=dict(cfg, seed=43)), dict(mode='batch'), dict(seed=43), dict(cap=123)):
             with self.subTest(patch=patch), self.assertRaises(ValueError):
                 replay.check_manifest(dict(r, **patch), manifest, plan)
+
+    def test_p5_comparison_ignores_only_timing_and_executable(self):
+        old = dict(command=['old', 'target', '10', '42'], first_hit=1, total_evals=10, wall_s=2.)
+        new = dict(old, command=['new', 'target', '10', '42'], wall_s=1., failed_solves=0,
+                   truncated_solves=2, unused_search_evals=0, unused_audit_evals=0,
+                   search_termination='search_budget_exhausted')
+        compare_row(old, new)
+        for change in (dict(first_hit=True), dict(total_evals=9), dict(extra=0),
+                       dict(command=['new', 'target', '10', '43'])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                compare_row(old, dict(new, **change))
+        del new['failed_solves']
+        with self.assertRaises(ValueError):
+            compare_row(old, new)
 
     def test_p5_raw_checks(self):
         raw = dict(seed=42, arm='test', max_evals=32768, screen_evals=3, fast_evals=3,
