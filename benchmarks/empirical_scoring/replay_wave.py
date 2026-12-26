@@ -8,7 +8,9 @@ import statistics
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from compare_engines import digest, atomic_json
+from compare_engines import digest, atomic_json, evaluate_poses, load_case, paired_json
+
+REPO = Path(__file__).resolve().parents[2]
 from run_p5_search_ablation import ARMS, ROLE_ARMS, SEEDS
 
 
@@ -46,12 +48,52 @@ def validate_p5(r, raw):
     return rank, work
 
 
-def cuda_result(r, folder):
+def cuda_cases(plan, targets_dir):
+    panel = REPO / 'benchmarks/panel_v2/manifest.json'
+    check(digest(panel) == plan['panel_sha256'], 'panel changed')
+    specs = load(panel.read_text())['targets']
+    cases = {}
+    for t in plan['targets']:
+        case = load_case(targets_dir / t)
+        pins = {k: v['sha256'] for k, v in specs[t]['files'].items()}
+        check({p.name: digest(p) for p in case[0].values()} == pins, f'{t}: changed reference inputs')
+        cases[t] = case, pins
+    return cases
+
+
+def check_manifest(r, m, plan):
+    for key in ('status', 'exit_code', 'effort', 'configuration', 'cuda_execution', 'objective', 'timing_ms'):
+        check(r[key] == m[key], f'attempt differs from manifest: {key}')
+    check(r['steric_cooperative'] == m.get('steric_cooperative'), 'steric counters differ from manifest')
+    check(m['build']['executable_sha256'] == plan['binary_sha256'] and
+          m['cuda_execution']['device_ordinal'] == plan['device_ordinal'], 'wrong binary or device')
+    cfg = m['configuration']
+    check(cfg['seed'] == r['seed'] and cfg['search_evaluation_budget'] == r['cap'] and
+          cfg['num_modes'] == plan['modes'] == 50 and cfg['exhaustiveness'] == 16 and
+          cfg['local_max_evaluations'] == 128 and cfg['optimizer'] == 'opt00' and
+          cfg['rmsd_metric'] == 'direct' and cfg['rmsd_cutoff_angstrom'] == 2.0, 'control policy drift')
+    check((r['mode'] == 'mc') == (m.get('steric_cooperative') is None) and
+          ('--benchmark-steric-control' in r['argv']) == (r['mode'] != 'batch'), 'wrong control arm')
+
+
+def cuda_result(r, folder, plan, inputs):
     check(r['exit_code'] == 0 and r['configuration']['backend'] == 'cuda', 'not a CUDA success')
     check(digest(folder / 'manifest.json') == r['manifest_sha256'], 'manifest drift')
+    m = paired_json((folder/'manifest.json').read_bytes())
+    check_manifest(r, m, plan)
+    (_, box, template, heavy, reference), pins = inputs
+    for role in ('ligand', 'receptor'):
+        check(m['inputs'][role]['fdmol_sha256'] == pins[role+'.fdmol'], 'wrong prepared input')
+    for k in ('center', 'size'):
+        check(all(abs(a-b) <= 5.01e-7 for a,b in zip(m['box'][k+'_angstrom'], box[k], strict=True)),
+              'physical box mismatch')
+    artifacts = {a['path']: a['sha256'] for a in m['artifacts']}
     for name in ('scores.tsv', 'poses.sdf', 'poses.pdbqt'):
-        check(digest(folder / name) == r['outputs'][name], 'output drift')
-    poses = r['metrics']['poses']
+        check(digest(folder / name) == r['outputs'][name] == artifacts[name], 'output drift')
+    poses = evaluate_poses(folder/'poses.pdbqt', template, heavy, reference, [heavy], False)['poses']
+    for actual, saved in zip(poses, r['metrics']['poses'], strict=True):
+        check(all(actual[k] == saved[k] for k in ('rank','reported_score','direct_rmsd_angstrom')),
+              'attempt differs from replayed PDBQT metrics')
     work = r['effort']['total_evaluations']
     check(0 < work <= r['cap'] and len(poses) == r['effort']['num_modes_written'], 'invalid CUDA work')
     for i, p in enumerate(poses, 1):
@@ -59,7 +101,7 @@ def cuda_result(r, folder):
     return next((p['rank'] for p in poses if p['direct_rmsd_angstrom'] <= 2), 0), work
 
 
-def reduce_run(root):
+def reduce_run(root, targets_dir=REPO/'data/local/panel_v2/targets'):
     plan = load((root / 'plan.json').read_text())
     cpu = 'cohort' in plan
     targets = plan['cohort' if cpu else 'targets']
@@ -74,6 +116,7 @@ def reduce_run(root):
     check(len(set(targets)) == len(targets) == (24 if cpu else 8) and plan['seeds'] == seeds,
           'unexpected target count or seeds')
     check(all(t.isalnum() and len(t) == 4 for t in targets), 'bad target ID')
+    inputs = {} if cpu else cuda_cases(plan, targets_dir)
     expected = {(t, s, a, cap) for t in targets for s in seeds for a, cap in cells}
     rows, records, issues, ptx = {}, [], [], set()
     for line in (root / 'attempts.jsonl').read_text().splitlines():
@@ -93,7 +136,7 @@ def reduce_run(root):
             text = (root / 'logs' / f'{t}-{s}-{a}.stdout').read_text()
             hit, work = validate_p5(r, load(text.strip().splitlines()[-1]))
         else:
-            hit, work = cuda_result(r, root / f'{t}-{s}-{a}-{cap}' / 'dock')
+            hit, work = cuda_result(r, root / f'{t}-{s}-{a}-{cap}' / 'dock', plan, inputs[t])
             ptx.add(r['cuda_execution']['ptx_sha256'])
         wall = r['wall_s' if cpu else 'process_wall_seconds']
         check(math.isfinite(wall) and wall >= 0, 'invalid wall time')
@@ -138,8 +181,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     parser.add_argument('out', type=Path)
+    parser.add_argument('--targets-dir', type=Path, default=REPO/'data/local/panel_v2/targets')
     args = parser.parse_args()
-    records, summary, issues, ptx = reduce_run(args.root)
+    records, summary, issues, ptx = reduce_run(args.root, args.targets_dir)
     out = args.out
     out.mkdir()
     blocked = any(x['status'] != 'no_valid_pose' for x in issues)

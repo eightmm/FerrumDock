@@ -9,6 +9,20 @@ import replay_wave as replay
 
 
 class ReplayTests(unittest.TestCase):
+    def test_controls_bind_counters_and_policy_to_raw_manifest(self):
+        plan = dict(binary_sha256='a'*64, device_ordinal=0, modes=50)
+        cfg = dict(seed=42, search_evaluation_budget=32768, optimizer='opt00', num_modes=50,
+                   exhaustiveness=16, local_max_evaluations=128, rmsd_metric='direct', rmsd_cutoff_angstrom=2.)
+        manifest = dict(status='completed', exit_code=0, effort={'total_evaluations': 32768},
+                        cuda_execution=dict(device_ordinal=0), configuration=cfg, objective={}, timing_ms={},
+                        steric_cooperative={'mutations_accepted': 100}, build=dict(executable_sha256='a'*64))
+        r = dict(manifest, mode='serial', seed=42, cap=32768, argv=['dock', '--benchmark-steric-control'])
+        replay.check_manifest(r, manifest, plan)
+        for patch in (dict(steric_cooperative={'mutations_accepted': 101}), dict(effort={}),
+                      dict(configuration=dict(cfg, seed=43)), dict(mode='batch'), dict(seed=43), dict(cap=123)):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                replay.check_manifest(dict(r, **patch), manifest, plan)
+
     def test_p5_raw_checks(self):
         raw = dict(seed=42, arm='test', max_evals=32768, screen_evals=3, fast_evals=3,
                    full_evals=4, emp_evals=0, audit_evals=1, audit_reserve=1, final_evals=0,
