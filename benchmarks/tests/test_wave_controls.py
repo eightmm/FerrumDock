@@ -14,8 +14,8 @@ from recovery_wave import by_task, private_receptors, validate_execution
 from recover_scale import prefix
 from speed55 import signature
 from activity_report import reduce_activity
-from scale_wave import assign_receptors, execution_flags, journal_check, verify_readback
-from verify_scale import check_inputs, verify_roster, digest
+from scale_wave import assign_receptors, execution_flags, journal_check, verify_readback, soak_steps
+from verify_scale import check_inputs, verify_roster, digest, restart_record
 from verify_sdf_export import expected, audit
 
 
@@ -95,6 +95,36 @@ class WaveControls(unittest.TestCase):
             signature([line, line.replace('a', 'b'), line], {'a'})
         with self.assertRaises(ValueError):
             signature([], {'a'})
+
+    def test_soak_effort_is_separate_from_speed_controls(self):
+        self.assertEqual((soak_steps(1), soak_steps(6)), (24, 160))
+        for bad in (True, 0, 2, 6.0):
+            with self.assertRaises(ValueError):
+                soak_steps(bad)
+        flags = execution_flags(True, False, True)
+        self.assertEqual(flags[flags.index('--mc-steps') + 1], '15')
+
+    def test_restart_receipt_rejects_unbalanced_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'resumed').mkdir()
+            (root/'interrupted.jsonl').write_text('prefix')
+            def write(name, **data):
+                (root/(name+'.json')).write_text(json.dumps(data))
+            write('plan', binary='b', roster='r', minimum=5)
+            write('summary', count=10, identical_per_id=True, progress=5, reused=6, retries=2,
+                  result_sha256='new', total_evaluations=90)
+            write('interrupted', returncode=-9, journal=digest(root/'interrupted.jsonl'),
+                  progress=5, committed=6, pending=['a','b'])
+            record = dict(count=10, manifest_sha256='r', result_sha256='old', stages=dict(total_evaluations=90))
+            for count in (8, 7):
+                write('resumed/batch_manifest', verified_tasks_reused=6, stage_timing_ms=record['stages'],
+                      recovery_profile=dict(verify_inputs=dict(count=count)))
+                if count == 8:
+                    self.assertEqual(restart_record(root, record, 'b')['result_sha256'], 'new')
+                else:
+                    with self.assertRaises(ValueError):
+                        restart_record(root, record, 'b')
 
     def test_restart_prefix_counts_only_open_intents(self):
         events = [dict(kind='intent', task_id=k) for k in ('a', 'b')]

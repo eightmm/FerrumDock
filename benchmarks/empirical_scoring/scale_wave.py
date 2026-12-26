@@ -99,13 +99,22 @@ def execution_flags(multi, inline_verify, multi_overlap=False):
     return flags
 
 
-def main(fd,local,reader,out,*sizes,multi=False,inline_verify=False,multi_overlap=False):
+def soak_steps(hours):
+    require(type(hours) is int and hours in (1, 6), 'unsupported soak duration')
+    # Fixed before launch; never retune the workload to reach a time threshold.
+    return {1: 24, 6: 160}[hours]
+
+
+def main(fd,local,reader,out,*sizes,multi=False,inline_verify=False,multi_overlap=False,soak_hours=None):
     if not __debug__:
         raise RuntimeError('assertions required')
     require(len(set(sizes)) == len(sizes) and all(0 < n <= 100000 for n in sizes), 'invalid scale sizes')
     require(not multi or min(sizes) >= 4, 'multi requires at least four tasks')
     out.mkdir()
-    runner = Runner(out,timeout_s=14400)
+    if soak_hours is not None:
+        require(multi_overlap and sizes == (100000,), 'soak needs one 100k mixed overlap run')
+        steps = soak_steps(soak_hours)
+    runner = Runner(out,timeout_s=43200 if soak_hours else 14400)
     library = local/'speed22'
     pack = library/'pack'
     require(sha(pack/'prepared-library.pack')=='1bf5dc03f14f8482b6e670905c3bea236cdb0e387a106db1825e6ee39a6841e5','library drift')
@@ -114,13 +123,16 @@ def main(fd,local,reader,out,*sizes,multi=False,inline_verify=False,multi_overla
     with (library/'ledger.csv').open() as f:
         molecules = {v['id']:v['connectivity'] for v in csv.DictReader(f) if v['atoms']}
     flags = execution_flags(multi, inline_verify, multi_overlap)
+    if soak_hours:
+        flags[flags.index('--mc-steps')+1] = str(steps)
+        flags.append('--progress')
     if multi:
         assign_receptors(source['tasks'])
     binary,read_sha = sha(fd),sha(reader)
     write = lambda v:json.dumps(v,allow_nan=False)+'\n'
     (out/'plan.json').write_text(write(dict(binary=binary,script=sha(Path(__file__)),reader=read_sha,
         library=sha(pack/'prepared-library.manifest'),source=sha(library/'screen.json'),flags=flags,sizes=sizes,
-        multi=multi,receptor_stride=1 if multi else None,
+        multi=multi,receptor_stride=1 if multi else None, soak_hours=soak_hours,
         inputs={p:sha(Path(p)) for p in sorted({t[k] for t in source['tasks'][:max(32,*sizes)]
                                                for k in ('receptor','box_json')})})))
     for name,n in [('warm',32),*[(str(s),s) for s in sizes]]:
@@ -154,7 +166,7 @@ def main(fd,local,reader,out,*sizes,multi=False,inline_verify=False,multi_overla
         with (out/(name+'.gpu.csv')).open('x') as log:
             watch = subprocess.Popen(['nvidia-smi','--query-gpu=timestamp,clocks.sm,power.draw,temperature.gpu,utilization.gpu,memory.used','--format=csv,nounits','-lms','500'],stdout=log)
             try:
-                record = runner.attempt(name,cmd,vram=True)
+                record = runner.attempt(name,cmd,vram=True,trace_memory=bool(soak_hours))
             finally:
                 done.set()
                 monitor.join()
@@ -185,6 +197,8 @@ def main(fd,local,reader,out,*sizes,multi=False,inline_verify=False,multi_overla
         with (out/'verified.jsonl').open('a') as f:
             f.write(write(row))
         print(name,row['throughput'],peak,record['peak_process_vram_mib'],flush=True)
+        if soak_hours and name != 'warm':
+            require(record['wall_ms'] >= soak_hours*3600000, 'soak duration not reached')
 
 
 if __name__=='__main__':
@@ -197,6 +211,8 @@ if __name__=='__main__':
                    help='verify synchronously as in the multi-receptor control; keep both input checks')
     p.add_argument('--multi-overlap', action='store_true',
                    help='opt in to bounded overlap across four receptor paths (requires --multi)')
+    p.add_argument('--soak-hours', type=int, choices=(1, 6), help='fixed deeper 100k workload; not a speed comparison')
     args = p.parse_args()
     main(*(v.resolve() for v in (args.fd,args.local,args.reader,args.out)), *args.sizes,
-         multi=args.multi, inline_verify=args.inline_verify, multi_overlap=args.multi_overlap)
+         multi=args.multi, inline_verify=args.inline_verify, multi_overlap=args.multi_overlap,
+         soak_hours=args.soak_hours)

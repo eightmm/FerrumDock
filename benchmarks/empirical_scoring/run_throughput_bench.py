@@ -82,6 +82,20 @@ def process_vram_mib(pgid: int) -> int:
     return total
 
 
+def child_rss_kib(time_pid: int):
+    """Current RSS of the single screen child of GNU time, not the wrapper."""
+    try:
+        children = Path(f'/proc/{time_pid}/task/{time_pid}/children').read_text().split()
+        if len(children) == 1 and os.getpgid(int(children[0])) == time_pid:
+            status = Path(f'/proc/{children[0]}/status').read_text()
+            match = re.search(r'^VmRSS:\s+(\d+) kB$', status, re.MULTILINE)
+            if match:
+                return int(match[1])
+    except OSError:
+        pass
+    return None
+
+
 class Runner:
     def __init__(self, out_dir: Path, timeout_s: float) -> None:
         self.out_dir = out_dir
@@ -90,7 +104,7 @@ class Runner:
         (out_dir / "attempts").mkdir(parents=True, exist_ok=True)
 
     def attempt(self, name: str, cmd: list[str], validate=None, *, vram: bool = False,
-                keep: tuple[Path, ...] = ()) -> dict:
+                keep: tuple[Path, ...] = (), trace_memory: bool = False) -> dict:
         """Run once, preserve the evidence, and raise unless it is valid."""
         self.count += 1
         stem = f"attempts/{self.count:04d}-{name}"
@@ -109,13 +123,28 @@ class Runner:
                 timed_out.set()
                 kill_group(proc.pid)
 
+            trace_errors = []
+
             def sample() -> None:
-                while True:
-                    used = process_vram_mib(proc.pid)
-                    if used:
-                        samples.append(used)
-                    if done.wait(VRAM_INTERVAL_S):
-                        return
+                try:
+                    trace = (self.out_dir / f'{stem}.memory.tsv').open('x') if trace_memory else None
+                    try:
+                        if trace:
+                            print('elapsed_s\trss_kib\tvram_mib', file=trace)
+                        while True:
+                            used = process_vram_mib(proc.pid)
+                            if used:
+                                samples.append(used)
+                            if trace:
+                                print(time.perf_counter()-t0, child_rss_kib(proc.pid) or '', used or '',
+                                      sep='\t', file=trace, flush=True)
+                            if done.wait(1.0 if trace else VRAM_INTERVAL_S):
+                                return
+                    finally:
+                        if trace:
+                            trace.close()
+                except OSError as exc:
+                    trace_errors.append(str(exc))
 
             timer = threading.Timer(self.timeout_s, expire)
             sampler = threading.Thread(target=sample)
@@ -151,6 +180,8 @@ class Runner:
                                 else "oom" if OOM_PATTERN.search(text) else "nonzero_exit")
         else:
             try:
+                if trace_memory and (trace_errors or not samples):
+                    raise ValueError(f'incomplete memory trace: {trace_errors}')
                 if not record["peak_rss_mib"]:
                     raise ValueError("peak RSS was not measured")
                 if validate:

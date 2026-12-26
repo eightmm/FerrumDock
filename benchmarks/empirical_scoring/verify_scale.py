@@ -47,7 +47,7 @@ def check_inputs(m, task, summary, library, receptors):
             and m['box']['size_angstrom'] == box['size'], f'{key}: receptor or physical box')
 
 
-def validate(row, task, binary, kernel):
+def validate(row, task, binary, kernel, steps=15):
     key = row['task_id']
     m = json.loads(row['manifest_json'])
     c, e, build = m['configuration'], m['effort'], m['build']
@@ -61,8 +61,8 @@ def validate(row, task, binary, kernel):
             cuda['kernel_mapping'] == c['cuda_mapping'] == 'ordered-pair-warp4-per-chain' and
             c['optimizer'] == 'opt00' and c['search_execution'] == 'resident-mc' and
             m['objective']['scorer'] == 'vina-pair-reference', f'{key}: wrong execution policy')
-    require((c['exhaustiveness'], c['mc_steps_per_chain'], c['local_max_evaluations']) == (1024, 15, 128)
-            and e['chains_requested'] == 1024 and e['mc_proposals_requested'] == 15360
+    require((c['exhaustiveness'], c['mc_steps_per_chain'], c['local_max_evaluations']) == (1024, steps, 128)
+            and e['chains_requested'] == 1024 and e['mc_proposals_requested'] == 1024 * steps
             and e['num_modes_requested'] == 9 and e['num_modes_written'] == row['modes_written'] == 3
             and row['total_evaluations'] == e['total_evaluations'] > 0, f'{key}: budget mismatch')
     require(len(m['artifacts']) == 3, f'{key}: artifact count')
@@ -83,7 +83,27 @@ def validate(row, task, binary, kernel):
     return m, build['source_revision'], build['source_dirty']
 
 
-def verify(root, size, binary, kernel, library, record, multi):
+def restart_record(path, record, binary):
+    request = json.loads((path/'plan.json').read_text())
+    summary = json.loads((path/'summary.json').read_text())
+    interrupted = json.loads((path/'interrupted.json').read_text())
+    n = record['count']
+    require(request['binary'] == binary and request['roster'] == record['manifest_sha256'] and
+            summary['count'] == n and summary['identical_per_id'] is True and
+            interrupted['returncode'] == -9 and interrupted['journal'] == digest(path/'interrupted.jsonl') and
+            0 < request['minimum'] <= interrupted['progress'] == summary['progress'] <=
+            interrupted['committed'] == summary['reused'] < n and
+            len(set(interrupted['pending'])) == len(interrupted['pending']) == summary['retries'] <= 32,
+            'invalid interrupted run receipt')
+    batch = json.loads((path/'resumed/batch_manifest.json').read_text())
+    require(batch['verified_tasks_reused'] == summary['reused'] and
+            batch['recovery_profile']['verify_inputs']['count'] == 2*(n-summary['reused']) and
+            batch['stage_timing_ms']['total_evaluations'] == summary['total_evaluations'] ==
+            record['stages']['total_evaluations'], 'wrong restart accounting')
+    return dict(record, result_sha256=summary['result_sha256'])
+
+
+def verify(root, size, binary, kernel, library, record, multi, restart=None, steps=15):
     import pyarrow.parquet as pq
     manifest = root/f'{size}.json'
     require(digest(manifest) == record['manifest_sha256'] and record['count'] == size, 'roster drift')
@@ -93,6 +113,9 @@ def verify(root, size, binary, kernel, library, record, multi):
     by_id = {t['task_id']: t for t in tasks}
     require(len(by_id) == len(tasks) == size and len({t['ligand_row'] for t in tasks}) == size, 'bad roster')
     directory = root/str(size)
+    if restart is not None:
+        record = restart_record(restart, record, binary)
+        directory = restart/'resumed'
     batch = json.loads((directory/'batch_manifest.json').read_text())
     require([r['task_id'] for r in batch['tasks']] == list(by_id), 'batch output order mismatch')
     summaries = {r['task_id']: r for r in batch['tasks']}
@@ -107,7 +130,7 @@ def verify(root, size, binary, kernel, library, record, multi):
         block.validate(full=True)
         for row in block.to_pylist():
             task = by_id.pop(row['task_id'])
-            m, revision, dirty = validate(row, task, binary, kernel)
+            m, revision, dirty = validate(row, task, binary, kernel, steps)
             summary = summaries[task['task_id']]
             e = m['effort']
             check_inputs(m, task, summary, library, receptors)
@@ -136,9 +159,18 @@ def main():
     p.add_argument('--library', type=Path, required=True, help='prepared-library.manifest used in this run')
     p.add_argument('--source', type=Path, help='original unmodified screen.json for independent prefix checks')
     p.add_argument('--fixtures', type=Path, help='pdb_complexes directory used to assign receptor paths')
+    p.add_argument('--restart', type=Path, help='check recovered output against the original single-size plan')
     args = p.parse_args()
     require(not args.out.exists(), 'provide a new output file')
     plan = json.loads((args.root/'plan.json').read_text())
+    if args.restart:
+        require(args.source and len(plan['sizes']) == 1, 'restart needs source and one size')
+    steps = 15
+    if plan.get('soak_hours') is not None:
+        from scale_wave import soak_steps
+        steps = soak_steps(plan['soak_hours'])
+        require(plan['sizes'] == [100000] and plan['multi'] and args.source and
+                plan['flags'][plan['flags'].index('--mc-steps')+1] == str(steps), 'wrong soak plan')
     kernel = digest(args.ptx)
     require(digest(args.library) == plan['library'], 'library manifest drift')
     library = {}
@@ -165,7 +197,9 @@ def main():
             require(len(tasks) == size, 'wrong prefix length')
             verify_roster(source, tasks, plan, fixtures)
     for size, record in zip(plan['sizes'], records[1:], strict=True):
-        rec = verify(args.root, size, plan['binary'], kernel, library, record, multi)
+        rec = verify(args.root, size, plan['binary'], kernel, library, record, multi, args.restart, steps)
+        if args.restart:
+            rec['restart_summary_sha256'] = digest(args.restart/'summary.json')
         print(size, rec['build'], rec['effort']['total_evaluations'], flush=True)
         reports.append(rec)
     atomic_json(args.out, dict(pyarrow=pyarrow.__version__, binary=plan['binary'], ptx=kernel,
