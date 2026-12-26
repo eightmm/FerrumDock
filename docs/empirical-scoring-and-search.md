@@ -210,6 +210,20 @@ zero cost in historical runs. Concurrent task times are not batch wall time.
 ranking signals on the frozen Q24 pool. Crystal contacts are diagnostics,
 not a production pose-selection input.
 
+### Experimental guarded ranking (G1.1)
+
+For Vina `dock` or `screen`, use `--pose-ranking empirical-core-v1-ms3
+--pose-ranking-pool 20 --num-modes 9`. This starts with the feasible-first
+Core v1 ordering and stably reranks at most its first three feasible poses
+by `core_v1 + 1.125 * metal_coord + 0.0625 * torsion_strain`. It neither
+moves atoms nor changes search acceptance. Reranking precedes output
+truncation; with fewer than three available feasible candidates it uses
+only those available. No PB polish or pre-RMSD overrides. The stored DOF
+`empirical_score` remains the Core v1 base, not a globally sortable MS3 key.
+Use rank for ordering. Vina reporting and search effort are separate.
+The profile was selected after examining PB2; it is not a default or
+independently validated. See [selection audit](near-native-selection.md).
+
 ### Opt-In CLI Exposure
 
 [Quality 24 experiments](quality-round-24.md): `--dump-empirical-pool` adds

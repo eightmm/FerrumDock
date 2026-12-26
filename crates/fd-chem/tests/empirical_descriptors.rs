@@ -71,6 +71,24 @@ fn real_complexes_build_descriptors_and_flag_metals() {
             "{name}: invalid breakdown"
         );
 
+        let core = PreparedEmpiricalEvaluator::new(
+            &rec_cache,
+            &lig_topo,
+            EmpiricalScoringProfile::core_v1(),
+            HydrogenGeometryMode::Explicit,
+        )
+        .unwrap();
+        let ms3 = core
+            .core_v1_ms3_key(-5.0, &lig_coords, &mut scratch)
+            .unwrap();
+        assert_eq!(
+            ms3.to_bits(),
+            (-5.0 + 1.125 * b.metal_coord + 0.0625 * b.torsion_strain).to_bits()
+        );
+        assert!(core
+            .core_v1_ms3_key(f64::NAN, &lig_coords, &mut scratch)
+            .is_err());
+
         // Frozen reranking must reproduce on-demand evaluation, including
         // the H-bond occupancy on which buried polar depends. Keep vdw off
         // for a Vina base, even when the diagnostic dump includes it.

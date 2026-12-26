@@ -858,6 +858,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
     } else {
         None
     };
+    pose_ranking.validate_ms3(pose_ranking_pre_rmsd, pb_clash_polish)?;
     if pb_clash_polish && !pose_ranking.is_empirical() {
         return Err(usage_err(
             "--pb-clash-polish requires an empirical --pose-ranking profile",

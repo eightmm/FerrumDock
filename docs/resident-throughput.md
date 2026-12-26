@@ -1513,6 +1513,12 @@ This is not a paired comparison against Speed50. Reaching 40/s requires
 194.482 s less wall (+7.78% throughput); profile current costs before
 choosing another kernel or host change.
 
+### Speed54T — isolated projection gate
+
+`data/local/speed54t` paired full-warp backward torsion projections in the staged ordered path only. Regenerated PTX `6b58462e7fa463b2e5cde499a9a263ac2d79a1b57725698b0aa967394c020ecc`, unchanged live bundle `4d26f6155d362eef8596b2852e1d666e58888b4dc565ae2eec45d196618d3af9`. The RTX PRO 6000 Blackwell Max-Q driver returned 128 registers/1,528 local bytes and a four-block occupancy ceiling (128 threads, 4,480 dynamic shared bytes) for both resident variants, 216 registers for both standalone Warp variants. Not measured occupancy or spill traffic. Matched 144 norm/work, 504 cap and 90 initial chart records. CR-06 passed 3 tests; CR-07 passed 6 and failed 2 (`live_blackwell_cr07_resident_mc_and_bench` chain 11, concurrent multistream vs solo 10GS chain 5). Both failing tests use ordinary workspace invocation, not the exercised staged ordered path. No change to assertions. The qualification chain stopped before the standalone boundary, full-nine and timing gates. No speedup claim or integration.
+
+Follow-up controls: stock CR-07 passed 8/8 once. An isolated staged-ordered diagnostic of the two failing scenarios passed 2/2. A separate ABBA repeat of the original two tests on bundled/candidate PTX passed all eight test invocations. Those repeats do not erase the initial failure or identify its cause. This was a correctness control, not throughput timing. Retain the original `qual.log` and control logs.
+
 ### Speed54 discussion — separate default search from empirical ranking
 
 No product/ABI/PTX change. Local `data/local/speed54-discussion/` holds

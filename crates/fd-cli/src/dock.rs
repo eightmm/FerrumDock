@@ -506,6 +506,7 @@ pub(crate) enum PoseRankingMode {
     #[default]
     Default,
     EmpiricalCoreV1,
+    EmpiricalCoreV1Ms3,
     EmpiricalCoreV2,
     EmpiricalRankV2Fitted,
     EmpiricalCoreV1Refine,
@@ -518,13 +519,14 @@ impl PoseRankingMode {
         match raw {
             "default" => Ok(Self::Default),
             "empirical-core-v1" => Ok(Self::EmpiricalCoreV1),
+            "empirical-core-v1-ms3" => Ok(Self::EmpiricalCoreV1Ms3),
             "empirical-core-v2" => Ok(Self::EmpiricalCoreV2),
             "empirical-rank-v2-fitted" => Ok(Self::EmpiricalRankV2Fitted),
             "empirical-core-v1-refine" => Ok(Self::EmpiricalCoreV1Refine),
             "empirical-core-v2-refine" => Ok(Self::EmpiricalCoreV2Refine),
             "empirical-rank-v2-fitted-refine" => Ok(Self::EmpiricalRankV2FittedRefine),
             other => Err(usage_err(format!(
-                "unsupported --pose-ranking '{other}'; choose default, empirical-core-v1, empirical-core-v2, empirical-rank-v2-fitted, empirical-core-v1-refine, empirical-core-v2-refine, empirical-rank-v2-fitted-refine"
+                "unsupported --pose-ranking '{other}'; choose default, empirical-core-v1, empirical-core-v1-ms3, empirical-core-v2, empirical-rank-v2-fitted, empirical-core-v1-refine, empirical-core-v2-refine, empirical-rank-v2-fitted-refine"
             ))),
         }
     }
@@ -533,12 +535,24 @@ impl PoseRankingMode {
         match self {
             Self::Default => "default",
             Self::EmpiricalCoreV1 => "empirical-core-v1",
+            Self::EmpiricalCoreV1Ms3 => "empirical-core-v1-ms3",
             Self::EmpiricalCoreV2 => "empirical-core-v2",
             Self::EmpiricalRankV2Fitted => "empirical-rank-v2-fitted",
             Self::EmpiricalCoreV1Refine => "empirical-core-v1-refine",
             Self::EmpiricalCoreV2Refine => "empirical-core-v2-refine",
             Self::EmpiricalRankV2FittedRefine => "empirical-rank-v2-fitted-refine",
         }
+    }
+
+    pub(crate) fn validate_ms3(
+        self,
+        pre_rmsd: Option<f64>,
+        polish: bool,
+    ) -> Result<(), (u8, String)> {
+        if self == Self::EmpiricalCoreV1Ms3 && (pre_rmsd.is_some() || polish) {
+            return Err(usage_err("empirical-core-v1-ms3 cannot be combined with --pose-ranking-pre-rmsd or --pb-clash-polish"));
+        }
+        Ok(())
     }
 
     pub(crate) fn is_empirical(self) -> bool {
@@ -560,7 +574,7 @@ impl PoseRankingMode {
         use fd_scoring::empirical::EmpiricalScoringProfile;
         match self {
             Self::Default => Ok(None),
-            Self::EmpiricalCoreV1 | Self::EmpiricalCoreV1Refine => {
+            Self::EmpiricalCoreV1 | Self::EmpiricalCoreV1Ms3 | Self::EmpiricalCoreV1Refine => {
                 Ok(Some(EmpiricalScoringProfile::core_v1()))
             }
             Self::EmpiricalCoreV2 | Self::EmpiricalCoreV2Refine => {
@@ -6157,6 +6171,24 @@ impl PreparedDock {
             let need_canonical_recluster = self.cfg.opt_ins.pose_ranking_pre_rmsd.is_some()
                 || self.cfg.opt_ins.pb_clash_polish;
             let mut order = empirical_order(&emp_scores, |i| pose_records[i].feasible);
+            if mode == PoseRankingMode::EmpiricalCoreV1Ms3 {
+                // Preserve G1 membership, ties and the base score stored in DOF.
+                let mut head = Vec::with_capacity(3);
+                for &i in order.iter().take(3) {
+                    if !pose_records[i].feasible {
+                        break;
+                    }
+                    *empirical_evaluations += 1;
+                    let key = emp_eval
+                        .core_v1_ms3_key(emp_scores[i], &pose_records[i].coords, &mut scratch)
+                        .map_err(exec_err)?;
+                    head.push((i, key));
+                }
+                head.sort_by(|a, b| a.1.total_cmp(&b.1));
+                for (dest, (i, _)) in order.iter_mut().zip(head) {
+                    *dest = i;
+                }
+            }
             let kept_indices: Vec<usize> = if need_canonical_recluster {
                 let mut heavy_list: Vec<Vec<Vec3>> = Vec::with_capacity(n_pool);
                 for rec in pose_records.iter() {
@@ -9305,6 +9337,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         None
     };
     let pb_clash_polish = flag_set.contains("--pb-clash-polish");
+    pose_ranking.validate_ms3(pose_ranking_pre_rmsd, pb_clash_polish)?;
     if pb_clash_polish && !pose_ranking.is_empirical() {
         return Err(usage_err(
             "--pb-clash-polish requires an empirical --pose-ranking profile",

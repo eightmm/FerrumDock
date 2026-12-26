@@ -192,6 +192,7 @@ fn empirical_pose_ranking_profiles_succeed_on_10gs_and_1stp() {
         let f = fixture(cpx);
         for profile in [
             "empirical-core-v1",
+            "empirical-core-v1-ms3",
             "empirical-rank-v2-fitted",
             "empirical-core-v1-refine",
             "empirical-rank-v2-fitted-refine",
@@ -235,6 +236,15 @@ fn empirical_pose_ranking_profiles_succeed_on_10gs_and_1stp() {
             assert!(manifest.contains(&format!(
                 "\"empirical_policy\": \"{profile};report=final-rank1-intra-v1;pool=20;"
             )));
+            if profile == "empirical-core-v1-ms3" {
+                let prior = root.join(format!("{cpx}-empirical-core-v1"));
+                let base = parse_pdbqt_models(&prior.join("poses.pdbqt"));
+                let ms3 = parse_pdbqt_models(&out.join("poses.pdbqt"));
+                assert_eq!(base.len(), ms3.len());
+                let k = base.len().min(3);
+                assert_eq!(base[k..], ms3[k..]);
+                assert!(base[..k].iter().all(|p| ms3[..k].contains(p)));
+            }
             let (header, rows) = parse_scores_tsv(&out.join("scores.tsv"));
             assert!(!rows.is_empty(), "empty scores.tsv for {cpx} {profile}");
             assert_eq!(rows[0][0], "1", "rank 1 missing for {cpx} {profile}");
@@ -644,6 +654,12 @@ fn invalid_or_incompatible_pose_ranking_fails_with_exit_2() {
     let root = tmp_dir("bad");
     let cases: &[(&str, &str, &[&str])] = &[
         ("vina", "nonexistent-profile", &[]),
+        ("vina", "empirical-core-v1-ms3", &["--pb-clash-polish"]),
+        (
+            "vina",
+            "empirical-core-v1-ms3",
+            &["--pose-ranking-pre-rmsd", "1.5"],
+        ),
         ("vinardo", "empirical-core-v1", &[]),
         ("vinardo", "empirical-core-v1-refine", &[]),
         ("ad4", "empirical-core-v1", &[]),

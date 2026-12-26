@@ -429,6 +429,26 @@ impl<'a> PreparedEmpiricalEvaluator<'a> {
             || self.ligand.provenance.unsupported_flags.contains(&flag)
     }
 
+    /// Experimental secondary ordering key, not a reported energy or gradient.
+    /// Call only on the leading feasible poses selected by Core v1.
+    pub fn core_v1_ms3_key(
+        &self,
+        core_score: f64,
+        coords: &[Vec3],
+        scratch: &mut EmpiricalEvalScratch,
+    ) -> Result<f64, EvalError> {
+        scratch
+            .lig_frame
+            .update_from_coords(self.ligand, coords, self.hydrogen_mode)?;
+        let (strain, _) = eval_torsion_strain(self.ligand, coords, None)?;
+        let (metal, _) = eval_metal_coord(self.receptor, self.ligand, &scratch.lig_frame, None);
+        let key = core_score + 1.125 * metal + 0.0625 * strain;
+        if !key.is_finite() {
+            return Err(EvalError::NonFinite("core-v1-ms3 ordering key"));
+        }
+        Ok(key)
+    }
+
     fn evaluate_inner(
         &self,
         lig_coords: &[Vec3],
