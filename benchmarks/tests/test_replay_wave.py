@@ -37,6 +37,21 @@ class ReplayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             replay.load('{"best_rmsd":1e999}')
 
+    def test_wide_replay_rejects_unpaid_checks_and_unreserved_work(self):
+        raw = dict(seed=42, arm='S01r_vina_mc_wide_emp_refine', max_evals=4096,
+                   screen_evals=0, fast_evals=0, full_evals=3416, emp_evals=0, audit_evals=0,
+                   search_evals=3416, final_evals=619, total_evals=4035, modes=9, first_hit=1,
+                   top1_rmsd=1.5, best_rmsd=1.4, baseline_evals=20, verification_evals=20,
+                   emp_refine_evals=579, emp_refine_accepted=18, post_evals=0, search_and_final_capped=True)
+        def verify(**patch):
+            data = dict(raw, **patch)
+            return replay.validate_p5(dict(data, status='ok', returncode=0), data, wide=True)
+        self.assertEqual(verify(), (1, 4035))
+        for patch in [dict(verification_evals=19), dict(emp_refine_accepted=21),
+                      dict(search_and_final_capped=False), dict(total_evals=4036, search_evals=3417, full_evals=3417)]:
+            with self.assertRaises(ValueError):
+                verify(**patch)
+
     def test_failed_attempts_stay_in_denominator_without_a_summary(self):
         targets = [f'{i:04d}' for i in range(24)]
         with tempfile.TemporaryDirectory() as d:

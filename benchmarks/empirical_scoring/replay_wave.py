@@ -12,6 +12,7 @@ from compare_engines import digest, atomic_json, evaluate_poses, load_case, pair
 
 REPO = Path(__file__).resolve().parents[2]
 from run_p5_search_ablation import ARMS, ROLE_ARMS, SEEDS
+from run_p5b_sampling_ablation import DEFAULT_ARMS as WIDE_ARMS
 
 
 def check(ok, message):
@@ -25,7 +26,7 @@ def load(text):
     return value
 
 
-def validate_p5(r, raw):
+def validate_p5(r, raw, *, wide=False):
     check(r['returncode'] == 0, 'successful P5 row with child error')
     check(all(r[k] == v for k, v in raw.items()), 'raw stdout mismatch')
     for field in ('seed', 'arm', 'max_evals'):
@@ -33,12 +34,30 @@ def validate_p5(r, raw):
     keys = ('screen_evals', 'fast_evals', 'full_evals', 'emp_evals', 'audit_evals', 'final_evals')
     check(all(type(raw[k]) is int and raw[k] >= 0 for k in keys), 'invalid evaluation count')
     work = sum(raw[k] for k in keys)
-    check(work == raw['total_evals'] <= 32768 and work > 0, 'wrong total work')
+    check(0 < work == raw['total_evals'] <= raw['max_evals'], 'wrong total work')
+    if wide:
+        check(raw['search_evals'] == work - raw['final_evals'], 'wrong search subtotal')
+        if raw['arm'] == 'S00_vina_mc':
+            check(raw['final_evals'] == raw['post_evals'] == raw['emp_refine_evals'] == 0, 'unexpected post work')
+        else:
+            check(raw['search_and_final_capped'] is True, 'uncapped wide arm')
+            baseline, verify = raw['baseline_evals'], raw['verification_evals']
+            refinement = raw['arm'].endswith('_emp_refine')
+            check(all(type(v) is int and v >= 0 for v in (baseline, verify, raw['emp_refine_evals'],
+                  raw['emp_refine_accepted'], raw['post_evals'])), 'bad final counter')
+            check(raw['emp_refine_accepted'] <= verify <= baseline <= 20 and
+                  raw['emp_refine_evals'] <= 32 * baseline, 'wrong refinement work')
+            check((raw['post_evals'] == 0 and baseline >= raw['modes']) if refinement else
+                  (baseline == 0 and raw['modes'] <= raw['post_evals'] <= 20), 'wrong post pool')
+            check(raw['final_evals'] == 2*raw['post_evals'] + raw['emp_refine_evals'] + baseline + verify,
+                  'wrong final subtotal')
+            check(raw['search_evals'] <= raw['max_evals'] - (680 if refinement else 40), 'unreserved final work')
     check(raw['audit_evals'] <= raw.get('audit_reserve', 32768), 'audit overrun')
     rank = raw['first_hit']
     check(0 <= rank <= raw['modes'] <= 9, 'bad rank')
     if raw['modes']:
-        check(r['status'] == 'completed' and 0 <= raw['best_rmsd'] <= raw['top1_rmsd'], 'invalid RMSD')
+        check(r['status'] == ('ok' if wide else 'completed') and
+              0 <= raw['best_rmsd'] <= raw['top1_rmsd'], 'invalid RMSD')
         # RMSD is printed at finite precision; do not infer a hit at rounded 2.000.
         for value, hit in [(raw['top1_rmsd'], rank == 1), (raw['best_rmsd'], rank != 0)]:
             check(abs(value - 2) <= 0.0005 or (value < 2) == hit, 'inconsistent RMSD and hit')
@@ -105,15 +124,23 @@ def reduce_run(root, targets_dir=REPO/'data/local/panel_v2/targets'):
     plan = load((root / 'plan.json').read_text())
     cpu = 'cohort' in plan
     targets = plan['cohort' if cpu else 'targets']
-    seeds = list(SEEDS) if cpu else [42, 43]
-    cells = [(a, 32768) for a in plan['arms']] if cpu else [
+    wide = cpu and 'cap_search_and_final' in plan
+    seeds = list(range(42, 47)) if wide else list(SEEDS) if cpu else [42, 43]
+    cells = [(a, plan['max_evals']) for a in plan['arms']] if cpu else [
         (mode, cap) for cap in (16384, 32768, 65536) for mode in ('mc', 'serial', 'batch')
     ] + [('mc', 131072)]
-    if cpu:
+    if wide:
+        panel = REPO/'benchmarks/panel_v2/manifest.json'
+        check(plan['split'] in ('dev', 'held_out') and plan['manifest'] == digest(panel), 'unverified split')
+        roster = sorted(k for k,v in load(panel.read_text())['targets'].items() if v['split'] == plan['split'])
+        check(targets == roster and plan['arms'] == WIDE_ARMS and plan['max_evals'] == 32768 and
+              plan['cap_search_and_final'] is True, 'unexpected P5b plan')
+    elif cpu:
         check(plan['arms'] in (ARMS, ROLE_ARMS) and plan['max_evals'] == 32768, 'unexpected P5 plan')
     else:
         check(plan['cells'] == [list(cell) for cell in cells], 'unexpected control plan')
-    check(len(set(targets)) == len(targets) == (24 if cpu else 8) and plan['seeds'] == seeds,
+    count = {'dev':82, 'held_out':39}[plan['split']] if wide else 24 if cpu else 8
+    check(len(set(targets)) == len(targets) == count and plan['seeds'] == seeds,
           'unexpected target count or seeds')
     check(all(t.isalnum() and len(t) == 4 for t in targets), 'bad target ID')
     inputs = {} if cpu else cuda_cases(plan, targets_dir)
@@ -127,6 +154,8 @@ def reduce_run(root, targets_dir=REPO/'data/local/panel_v2/targets'):
         check(key in expected and key not in rows, f'duplicate or unexpected {key}')
         rows[key] = r
         status = r['status']
+        if wide and status == 'ok':
+            status = 'completed'
         check(status in ('completed', 'no_valid_pose', 'failed', 'timeout', 'error'), 'invalid status')
         if status != 'completed':
             issues.append(dict(key=key, status=status, reason=r.get('reason') or status))
@@ -134,7 +163,7 @@ def reduce_run(root, targets_dir=REPO/'data/local/panel_v2/targets'):
             hit, work = 0, None
         elif cpu:
             text = (root / 'logs' / f'{t}-{s}-{a}.stdout').read_text()
-            hit, work = validate_p5(r, load(text.strip().splitlines()[-1]))
+            hit, work = validate_p5(r, load(text.strip().splitlines()[-1]), wide=wide)
         else:
             hit, work = cuda_result(r, root / f'{t}-{s}-{a}-{cap}' / 'dock', plan, inputs[t])
             ptx.add(r['cuda_execution']['ptx_sha256'])
