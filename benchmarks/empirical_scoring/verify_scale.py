@@ -13,6 +13,27 @@ from compare_engines import digest, atomic_json
 from run_throughput_bench import require
 
 
+def verify_roster(source, tasks, plan, fixtures):
+    """Check the original ligand prefix and expected physical assignment independently."""
+    require(0 < len(tasks) <= len(source), 'invalid source prefix length')
+    stride = plan.get('receptor_stride')
+    if plan.get('multi'):
+        require(type(stride) is int and stride in (1, 32), 'unknown multi-receptor assignment')
+    else:
+        require(stride is None, 'unexpected single-receptor stride')
+    pairs = set()
+    for i, task in enumerate(tasks):
+        expected = source[i].copy()
+        if stride:
+            folder = fixtures / ('3ptb', '10gs', '1stp', '1hsg')[(i // stride) % 4]
+            expected.update(receptor=str(folder/'receptor.fdmol'), box_json=str(folder/'box.json'))
+        require(task == expected, f'task {i} differs from source or expected receptor assignment')
+        pairs.add((task['receptor'], task['box_json']))
+    for pair in pairs:
+        for name in pair:
+            require(plan['inputs'].get(name) == digest(Path(name)), 'changed receptor or box')
+
+
 def check_inputs(m, task, summary, library, receptors):
     key = task['task_id']
     ligand, receptor = (m['inputs'][k] for k in ('ligand', 'receptor'))
@@ -113,6 +134,8 @@ def main():
     p.add_argument('out', type=Path)
     p.add_argument('--ptx', type=Path, required=True)
     p.add_argument('--library', type=Path, required=True, help='prepared-library.manifest used in this run')
+    p.add_argument('--source', type=Path, help='original unmodified screen.json for independent prefix checks')
+    p.add_argument('--fixtures', type=Path, help='pdb_complexes directory used to assign receptor paths')
     args = p.parse_args()
     require(not args.out.exists(), 'provide a new output file')
     plan = json.loads((args.root/'plan.json').read_text())
@@ -130,13 +153,24 @@ def main():
     multi = plan.get('multi', False)
     records = [json.loads(line) for line in (args.root/'verified.jsonl').read_text().splitlines()]
     require([r['name'] for r in records] == ['warm', *map(str, plan['sizes'])], 'wrong scale run roster')
+    if args.source:
+        require(digest(args.source) == plan['source'], 'source hash mismatch')
+        source = json.loads(args.source.read_text())['tasks']
+        require(not multi or args.fixtures is not None, 'multi source checks require --fixtures')
+        fixtures = args.fixtures.resolve() if args.fixtures else None
+        for size, record in zip([32, *plan['sizes']], records, strict=True):
+            path = args.root/(record['name']+'.json')
+            require(digest(path) == record['manifest_sha256'], 'manifest hash mismatch')
+            tasks = json.loads(path.read_text())['tasks']
+            require(len(tasks) == size, 'wrong prefix length')
+            verify_roster(source, tasks, plan, fixtures)
     for size, record in zip(plan['sizes'], records[1:], strict=True):
         rec = verify(args.root, size, plan['binary'], kernel, library, record, multi)
         print(size, rec['build'], rec['effort']['total_evaluations'], flush=True)
         reports.append(rec)
     atomic_json(args.out, dict(pyarrow=pyarrow.__version__, binary=plan['binary'], ptx=kernel,
                                library=plan['library'], verifier=digest(__file__), reports=reports,
-                               multi=multi, plan_sha256=digest(args.root/'plan.json'),
+                               multi=multi, source_verified=bool(args.source), plan_sha256=digest(args.root/'plan.json'),
                                records_sha256=digest(args.root/'verified.jsonl')))
 
 

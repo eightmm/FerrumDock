@@ -11,7 +11,7 @@ from recovery_wave import by_task, validate_execution
 from speed55 import signature
 from activity_report import reduce_activity
 from scale_wave import assign_receptors, execution_flags, journal_check, verify_readback
-from verify_scale import check_inputs
+from verify_scale import check_inputs, verify_roster, digest
 
 
 class WaveControls(unittest.TestCase):
@@ -46,6 +46,25 @@ class WaveControls(unittest.TestCase):
         accounting['credits_released'] = False
         with self.assertRaises(ValueError):
             validate_execution(m, [], 'cpu', 2)
+
+    def test_source_prefix_binds_every_receptor_box_and_seed(self):
+        fixtures = Path(__file__).resolve().parents[2]/'fixtures/pdb_complexes'
+        source = [dict(task_id=str(i), seed=42, ligand_row=i) for i in range(8)]
+        tasks = [r.copy() for r in source]
+        assign_receptors(tasks)
+        inputs = {r[k]: digest(Path(r[k])) for r in tasks for k in ('receptor', 'box_json')}
+        plan = dict(multi=True, receptor_stride=1, inputs=inputs)
+        verify_roster(source, tasks, plan, fixtures)
+        for field in ('receptor', 'box_json', 'seed', 'ligand_row', 'task_id'):
+            changed = [t.copy() for t in tasks]
+            changed[5][field] = 43 if field == 'seed' else tasks[6][field]
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify_roster(source, changed, plan, fixtures)
+        with self.assertRaises(ValueError):
+            verify_roster(source, tasks, dict(plan, receptor_stride=32), fixtures)
+        inputs[tasks[3]['box_json']] = 'stale'
+        with self.assertRaises(ValueError):
+            verify_roster(source, tasks, plan, fixtures)
 
     def test_embedded_identity_is_not_just_task_id(self):
         task = dict(task_id='a', ligand_row=7, receptor='r', box_json='b')
