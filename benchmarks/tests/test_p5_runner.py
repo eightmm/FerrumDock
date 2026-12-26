@@ -9,6 +9,25 @@ from benchmarks.empirical_scoring import run_p5_search_ablation as p5
 
 
 class P5RunnerTests(unittest.TestCase):
+    def test_wide_failure_remains_in_denominator_and_json_is_finite(self):
+        from benchmarks.empirical_scoring import run_p5b_sampling_ablation as wide
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'box.json').write_text('{"center":[1,2,3],"size":[12,14,16]}')
+            arm = wide.DEFAULT_ARMS[2]
+            request = (Path('fd'), root, '10gs', arm, 42, 4096)
+            with patch.object(p5.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, '', 'bad')):
+                failed = wide.run_one(request, strict=True)
+            self.assertEqual(failed['status'], 'failed')
+            self.assertIsNone(failed['top1_rmsd'])
+            self.assertIn('--cap-search-and-final', failed['command'])
+            summary = wide.summarize_arms(['10gs'], [arm], [failed], arm)[0]
+            self.assertEqual((summary['failures'], summary['n'], summary['top1']), (1, 1, 0))
+            self.assertIsNone(summary['median_total_evals'])
+            json.dumps([failed, summary], allow_nan=False)
+            with self.assertRaises(ValueError):
+                wide.summarize_arms(['10gs'], [arm], [failed, failed], arm)
+
     def execute(self, **updates):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -225,11 +225,28 @@ fn rmsd_heavy_coords(pose_coords: &[Vec3], ref_heavy: &[Vec3], heavy_idxs: &[usi
     (sum / heavy_idxs.len() as f64).sqrt()
 }
 
+fn search_allowance(cap: usize, modes: usize, refine: Option<usize>) -> Result<usize> {
+    // Rerank: direct + empirical. Refine: baseline + optimizer + independent
+    // endpoint verification. Unspent verification calls are not MC credit.
+    refine
+        .unwrap_or(0)
+        .checked_add(2)
+        .and_then(|calls| calls.checked_mul(modes))
+        .and_then(|reserve| cap.checked_sub(reserve))
+        .filter(|&search| search > 0)
+        .ok_or_else(|| "insufficient budget for search and final scoring".into())
+}
+
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let strict =
+        matches!(args.len(), 11 | 13) && args.last().is_some_and(|s| s == "--cap-search-and-final");
+    if strict {
+        args.pop();
+    }
     if args.len() < 10 || args.len() > 12 {
         return Err(
-            "usage: p5_search_bench <target_dir> <cx> <cy> <cz> <sx> <sy> <sz> <arm> <seed> <max_evals> [--ligand <path>]"
+            "usage: p5_search_bench <target_dir> <cx> <cy> <cz> <sx> <sy> <sz> <arm> <seed> <max_evals> [--ligand <path>] [--cap-search-and-final]"
                 .into(),
         );
     }
@@ -438,11 +455,13 @@ fn main() -> Result<()> {
     // In the six fixed-budget P5 arms a final rerank calls both the direct
     // evaluator and empirical scorer once per candidate. Reserve before MC;
     // the separate wide/refinement experiments retain their own budgets.
-    let capped_post = matches!(arm, "S01_vina_mc_emp_rank" | "S04_clash_fast_full_emp");
-    if capped_post {
-        cfg.max_evaluations = max_evals
-            .checked_sub(2 * cfg.num_modes)
-            .ok_or("insufficient budget for final scoring")?;
+    let capped_post = strict || matches!(arm, "S01_vina_mc_emp_rank" | "S04_clash_fast_full_emp");
+    if capped_post && (do_post_rerank || do_post_refine_evals.is_some()) {
+        let pool = cfg.pool_modes.unwrap_or(0).max(cfg.num_modes);
+        cfg.max_evaluations = search_allowance(max_evals, pool, do_post_refine_evals)?;
+        if let AcceptanceMode::LateMixed { after_evals, .. } = &mut cfg.acceptance_mode {
+            *after_evals = cfg.max_evaluations - cfg.max_evaluations.div_ceil(4);
+        }
     }
     let emp_cb = |coords: &[Vec3], e: PoseEnergy| -> f64 {
         let base = EnergyBreakdown {
@@ -479,6 +498,8 @@ fn main() -> Result<()> {
     let mut refine_ms = 0.0_f64;
     let mut emp_refine_evals = 0usize;
     let mut emp_refine_accepted = 0usize;
+    let mut baseline_evals = 0usize;
+    let mut verification_evals = 0usize;
 
     if let Some(ref_evals) = do_post_refine_evals {
         if !ranked.is_empty() {
@@ -519,6 +540,7 @@ fn main() -> Result<()> {
             let mut updated = Vec::with_capacity(ranked.len());
             for mut cand in ranked {
                 let shifted_start = shift_pose_to_kinematics(&system, &cand.pose);
+                baseline_evals += 1;
                 let base =
                     emp_pose_eval.evaluate_pose_with_scratch(&shifted_start, &mut eval_sc)?;
                 let base_heavy: Vec<Vec3> =
@@ -543,6 +565,7 @@ fn main() -> Result<()> {
                         && outcome.pose.torsions.len() == system.kinematics.joints().len()
                     {
                         let shifted_out = shift_pose_to_kinematics(&system, &outcome.pose);
+                        verification_evals += 1;
                         if let Ok(checked) =
                             emp_pose_eval.evaluate_pose_with_scratch(&shifted_out, &mut eval_sc)
                         {
@@ -623,13 +646,22 @@ fn main() -> Result<()> {
 
     // Late-acceptance arms publish unlabeled coordinates for a separate
     // chiral symmetry evaluation. Never substitute starting geometry as truth.
+    let final_evals = 2 * post_evals + baseline_evals + emp_refine_evals + verification_evals;
+    let total = res
+        .telemetry
+        .total_evaluations
+        .checked_add(final_evals)
+        .ok_or("P5 evaluation overflow")?;
+    if capped_post && total > max_evals {
+        return Err("P5 total work exceeded cap".into());
+    }
     if matches!(cfg.acceptance_mode, AcceptanceMode::LateMixed { .. }) {
         let poses: Vec<Vec<_>> = ranked
             .iter()
             .map(|c| c.heavy_coords.iter().map(|v| [v.x, v.y, v.z]).collect())
             .collect();
         let t = res.telemetry;
-        println!("{{\"arm\":\"{arm}\",\"seed\":{seed},\"search_evals\":{},\"acceptance_evals\":{},\"accepted\":{},\"proposals\":{},\"post_evals\":{},\"search_ms\":{search_ms},\"refine_ms\":{refine_ms},\"poses\":{poses:?}}}", t.total_evaluations,t.empirical_evaluations,t.accepted,t.proposals_total,post_evals);
+        println!("{{\"arm\":\"{arm}\",\"seed\":{seed},\"search_evals\":{},\"acceptance_evals\":{},\"accepted\":{},\"proposals\":{},\"post_evals\":{},\"final_evals\":{final_evals},\"total_evals\":{total},\"search_and_final_capped\":{capped_post},\"search_ms\":{search_ms},\"refine_ms\":{refine_ms},\"poses\":{poses:?}}}", t.total_evaluations,t.empirical_evaluations,t.accepted,t.proposals_total,post_evals);
         return Ok(());
     }
 
@@ -658,21 +690,17 @@ fn main() -> Result<()> {
     };
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
     let t = res.telemetry;
-    let final_evals = if do_post_refine_evals.is_none() {
-        2 * post_evals
+    let refinement_fields = if do_post_refine_evals.is_some() || cfg.pool_modes.is_some() {
+        format!("\"baseline_evals\":{baseline_evals},\"verification_evals\":{verification_evals},\"search_and_final_capped\":{capped_post},")
     } else {
-        emp_refine_evals
+        String::new()
     };
-    let total = t.total_evaluations + final_evals;
-    if capped_post && total > max_evals {
-        return Err("P5 total work exceeded cap".into());
-    }
     let first = t
         .first_feasible_proposal
         .map_or_else(|| "null".to_string(), |v| v.to_string());
     let pivot_mean = t.initial_pivot_distance_sum / t.initial_pivots as f64;
     println!(
-        "{{\"arm\":\"{arm}\",\"seed\":{seed},\"max_evals\":{max_evals},\"first_feasible_proposal\":{first},\"initial_pivot_mean_distance\":{pivot_mean},\"initial_pivot_max_distance\":{},\"max_local_box_violation\":{},\"infeasible\":{},\"fast_promotions\":{},\"audit_reserve\":{},\"audit_evals\":{},\"final_evals\":{final_evals},\"search_evals\":{}, \"first_hit\":{first_hit},\"top1_rmsd\":{top1_rmsd},\"best_rmsd\":{best_rmsd},\"reason\":{reason},\"post_evals\":{post_evals},\"modes\":{},\"total_evals\":{},\"screen_evals\":{},\"fast_evals\":{},\"full_evals\":{},\"emp_evals\":{},\"emp_refine_evals\":{emp_refine_evals},\"emp_refine_accepted\":{emp_refine_accepted},\"proposals\":{},\"clash_rejected\":{},\"clash_audit_checked\":{},\"clash_audit_better\":{},\"fast_min\":{},\"full_ref\":{},\"accepted\":{},\"admitted\":{},\"multiconf_init_ms\":{multiconf_init_ms:.2},\"search_ms\":{search_ms:.2},\"refine_ms\":{refine_ms:.2},\"total_ms\":{total_ms:.2}}}",
+        "{{\"arm\":\"{arm}\",\"seed\":{seed},\"max_evals\":{max_evals},\"first_feasible_proposal\":{first},\"initial_pivot_mean_distance\":{pivot_mean},\"initial_pivot_max_distance\":{},\"max_local_box_violation\":{},\"infeasible\":{},\"fast_promotions\":{},\"audit_reserve\":{},\"audit_evals\":{},\"final_evals\":{final_evals},\"search_evals\":{}, \"first_hit\":{first_hit},\"top1_rmsd\":{top1_rmsd},\"best_rmsd\":{best_rmsd},\"reason\":{reason},\"post_evals\":{post_evals},\"modes\":{},\"total_evals\":{},\"screen_evals\":{},\"fast_evals\":{},\"full_evals\":{},\"emp_evals\":{},\"emp_refine_evals\":{emp_refine_evals},\"emp_refine_accepted\":{emp_refine_accepted},{refinement_fields}\"proposals\":{},\"clash_rejected\":{},\"clash_audit_checked\":{},\"clash_audit_better\":{},\"fast_min\":{},\"full_ref\":{},\"accepted\":{},\"admitted\":{},\"multiconf_init_ms\":{multiconf_init_ms:.2},\"search_ms\":{search_ms:.2},\"refine_ms\":{refine_ms:.2},\"total_ms\":{total_ms:.2}}}",
         t.initial_pivot_distance_max,
         t.maximum_local_box_violation,
         t.candidates_infeasible,
@@ -700,6 +728,15 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reserve_all_final_calls_before_mc() {
+        assert_eq!(super::search_allowance(32768, 9, None).unwrap(), 32750);
+        assert_eq!(super::search_allowance(4096, 20, Some(32)).unwrap(), 3416);
+        assert!(super::search_allowance(680, 20, Some(32)).is_err());
+        assert!(super::search_allowance(usize::MAX, usize::MAX, None).is_err());
+        assert!(super::search_allowance(usize::MAX, 1, Some(usize::MAX)).is_err());
+    }
+
     use super::*;
     use fd_cli::cpu_runtime::{shift_pose_from_kinematics, to_pose_evaluation, CpuDirectEvaluator};
     use std::path::PathBuf;

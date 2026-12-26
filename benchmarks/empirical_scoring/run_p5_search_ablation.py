@@ -40,7 +40,7 @@ def bootstrap_ci_pp(
     return [round(draws[int(0.025 * (n_draws - 1))], 2), round(draws[int(0.975 * (n_draws - 1))], 2)]
 
 
-def run_one(args: tuple) -> dict:
+def run_one(args: tuple, *, cap_search_and_final=False, wide_control=False) -> dict:
     binary, tdir, tid, arm, seed, max_evals, *logs = args
     box = json.loads((tdir / "box.json").read_bytes())
     cmd = [
@@ -51,12 +51,14 @@ def run_one(args: tuple) -> dict:
         str(seed),
         str(max_evals),
     ]
+    if cap_search_and_final:
+        cmd.append('--cap-search-and-final')
     start = time.perf_counter()
     stdout,stderr,code = '', '', None
     rec = dict(target=tid,arm=arm,seed=seed,max_evals=max_evals,status='failed',first_hit=0,
                top1_rmsd=None,best_rmsd=None,modes=0)
     try:
-        proc = subprocess.run(cmd,capture_output=True,text=True,timeout=180)
+        proc = subprocess.run(cmd,capture_output=True,text=True,timeout=240 if wide_control else 180)
         stdout,stderr,code = proc.stdout,proc.stderr,proc.returncode
         if code:
             raise ValueError(f'child exit {code}')
@@ -73,7 +75,33 @@ def run_one(args: tuple) -> dict:
             raise ValueError('invalid evaluation breakdown')
         if sum(result[k] for k in calls[:-1])!=result['total_evals'] or result['fast_promotions']>result['fast_min']:
             raise ValueError('inconsistent evaluation or promotion count')
-        if result['total_evals']>max_evals or result['first_hit']>result['modes']:
+        work = result['total_evals']
+        if wide_control:
+            fields = ['search_evals', 'post_evals', 'emp_refine_evals', 'emp_refine_accepted']
+            if arm != 'S00_vina_mc':
+                fields.extend(['baseline_evals', 'verification_evals'])
+                if result['search_and_final_capped'] is not cap_search_and_final:
+                    raise ValueError('wrong budget policy')
+            if any(type(result[k]) is not int or result[k] < 0 for k in fields):
+                raise ValueError('invalid wide control counters')
+            checks = result.get('verification_evals', 0)
+            baselines = result.get('baseline_evals', 0)
+            final = 2*result['post_evals'] + result['emp_refine_evals'] + baselines + checks
+            if not (result['emp_refine_accepted'] <= checks <= baselines <= 20 and
+                    final == result['final_evals'] and result['search_evals'] + final == work):
+                raise ValueError('inconsistent final work')
+            if arm.endswith('_emp_refine'):
+                if result['post_evals'] or baselines < result['modes'] or result['emp_refine_evals'] > 32*baselines:
+                    raise ValueError('invalid refinement roster')
+            elif (baselines or result['emp_refine_evals'] or result['post_evals'] > 20 or
+                  (arm != 'S00_vina_mc' and result['post_evals'] < result['modes'])):
+                raise ValueError('invalid rerank roster')
+            for field in ('refine_ms', 'multiconf_init_ms'):
+                if type(result[field]) not in (int, float) or result[field] < 0:
+                    raise ValueError('invalid wide control timing')
+            if not cap_search_and_final:
+                work = result['search_evals']
+        if work>max_evals or result['first_hit']>result['modes'] or result['modes']>9:
             raise ValueError('evaluation cap or rank out of range')
         for k in ('search_ms','total_ms'):
             if type(result[k]) not in (float,int) or result[k]<0:

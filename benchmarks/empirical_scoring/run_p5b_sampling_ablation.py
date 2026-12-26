@@ -1,259 +1,138 @@
 #!/usr/bin/env python3
-"""Properly powered P5b matched-budget sampling ablation on Panel v2 dev & held-out.
+"""P5b: wide-pool and initialization controls on Panel v2.
 
-Compares under a strict 32,768 search evaluation cap (final output = 9 modes):
-  - S00_vina_mc:                    default Vina MC (9 modes)
-  - S01w_vina_mc_wide_emp_rank:     Vina MC + wide-pool (20) empirical-core-v1 -> 9 modes
-  - S01r_vina_mc_wide_emp_refine:   Vina MC + wide-pool (20) + short empirical BFGS (32 evals) -> 9 modes
-  - S02w_emp_accept_wide:           S02 empirical MC accept (T=1.5) + wide-pool (20) -> 9 modes
-  - S03w_mixed_accept_wide:         S03 mixed 50/50 MC accept (T=1.35) + wide-pool (20) -> 9 modes
-  - S05_multiconf_torsion_init:     low-strain diverse torsion conformer init + Vina MC + wide-pool -> 9 modes
-  - S05r_multiconf_wide_emp_refine: low-strain diverse torsion conformer init + Vina MC + wide-pool + emp BFGS -> 9 modes
+The historical budget is search-only. --cap-search-and-final reserves the
+worst-case final work before MC. Neither counts conformer construction as a
+search call; its elapsed time is included in the process wall measurement.
 """
-from __future__ import annotations
-
 import argparse
 import concurrent.futures
+from functools import partial
 import json
-import random
-import statistics
-import subprocess
-import time
 from pathlib import Path
+import statistics
+import sys
+import time
 
-REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import run_p5_search_ablation as p5
+
+REPO = p5.REPO
 DEFAULT_ARMS = [
-    "S00_vina_mc",
-    "S01w_vina_mc_wide_emp_rank",
-    "S01r_vina_mc_wide_emp_refine",
-    "S02w_emp_accept_wide",
-    "S03w_mixed_accept_wide",
-    "S05_multiconf_torsion_init",
-    "S05r_multiconf_wide_emp_refine",
+    'S00_vina_mc', 'S01w_vina_mc_wide_emp_rank', 'S01r_vina_mc_wide_emp_refine',
+    'S02w_emp_accept_wide', 'S03w_mixed_accept_wide', 'S05_multiconf_torsion_init',
+    'S05r_multiconf_wide_emp_refine',
 ]
 
 
-def bootstrap_ci_pp(
-    per_target_deltas: list[tuple[int, int]], n_draws: int = 10000, seed: int = 20261224
-) -> list[float]:
-    rng = random.Random(seed)
-    k = len(per_target_deltas)
-    means = [d / n for d, n in per_target_deltas]
-    draws = [100.0 * sum(means[rng.randrange(k)] for _ in range(k)) / k for _ in range(n_draws)]
-    draws.sort()
-    return [
-        round(draws[int(0.025 * (n_draws - 1))], 2),
-        round(draws[int(0.975 * (n_draws - 1))], 2),
-    ]
+def run_one(args, *, strict=False):
+    row = p5.run_one(args, cap_search_and_final=strict, wide_control=True)
+    if row['status'] == 'completed':
+        row['status'] = 'ok'
+    return row
 
 
-def run_one(args: tuple) -> dict:
-    binary, tdir, tid, arm, seed, max_evals = args
-    box = json.loads((tdir / "box.json").read_bytes())
-    cmd = [
-        str(binary),
-        str(tdir),
-        *map(str, box["center"] + box["size"]),
-        arm,
-        str(seed),
-        str(max_evals),
-    ]
-    t0 = time.perf_counter()
-    try:
-        proc = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=240
-        )
-        wall_ms = (time.perf_counter() - t0) * 1000.0
-        if proc.returncode != 0:
-            return {
-                "target": tid,
-                "arm": arm,
-                "seed": seed,
-                "status": "failed",
-                "error": proc.stderr.strip()[-300:],
-                "first_hit": 0,
-                "top1_rmsd": float("nan"),
-                "modes": 0,
-                "total_evals": 0,
-                "emp_evals": 0,
-                "emp_refine_evals": 0,
-                "emp_refine_accepted": 0,
-                "multiconf_init_ms": 0.0,
-                "search_ms": 0.0,
-                "refine_ms": 0.0,
-                "total_ms": round(wall_ms, 2),
-            }
-        rec = json.loads(proc.stdout.strip().splitlines()[-1])
-        rec["target"] = tid
-        rec["status"] = "ok"
-        return rec
-    except Exception as exc:
-        return {
-            "target": tid,
-            "arm": arm,
-            "seed": seed,
-            "status": "failed",
-            "error": repr(exc),
-            "first_hit": 0,
-            "top1_rmsd": float("nan"),
-            "modes": 0,
-            "total_evals": 0,
-            "emp_evals": 0,
-            "emp_refine_evals": 0,
-            "emp_refine_accepted": 0,
-            "multiconf_init_ms": 0.0,
-            "search_ms": 0.0,
-            "refine_ms": 0.0,
-            "total_ms": 0.0,
-        }
+def summarize_arms(cohort, arms, rows, baseline_arm):
+    seeds = sorted({r['seed'] for r in rows})
+    index = {(r['arm'], r['target'], r['seed']): r for r in rows}
+    expected = {(a, t, s) for a in arms for t in cohort for s in seeds}
+    if not expected or index.keys() != expected or len(index) != len(rows):
+        raise ValueError('missing, duplicate or unexpected attempt')
 
+    def hit(arm, t, s):
+        r = index[arm, t, s]
+        return int(r['status'] == 'ok' and r['first_hit'] == 1)
 
-def summarize_arms(cohort: list[str], arms: list[str], rows: list[dict], baseline_arm: str) -> list[dict]:
-    by_arm = {a: [r for r in rows if r["arm"] == a] for a in arms}
-    base_pt: dict[str, list[int]] = {}
-    for r in by_arm[baseline_arm]:
-        base_pt.setdefault(r["target"], []).append(1 if r["status"] == "ok" and r["first_hit"] == 1 else 0)
-    base_med_total = statistics.median(r["total_ms"] for r in by_arm[baseline_arm])
+    def wall(arm):
+        return statistics.median(index[arm, t, s]['wall_s'] for t in cohort for s in seeds)
 
+    baseline_wall = wall(baseline_arm)
     summary = []
     for arm in arms:
-        rs = by_arm[arm]
-        n = len(rs)
-        fails = sum(1 for r in rs if r["status"] != "ok")
-        t1 = sum(1 for r in rs if r["status"] == "ok" and r["first_hit"] == 1)
-        t3 = sum(1 for r in rs if r["status"] == "ok" and 0 < r["first_hit"] <= 3)
-        t9 = sum(1 for r in rs if r["status"] == "ok" and 0 < r["first_hit"] <= 9)
-        mrr = sum(
-            (1.0 / r["first_hit"]) if (r["status"] == "ok" and r["first_hit"] > 0) else 0.0
-            for r in rs
-        ) / n
-        med_search = statistics.median(r["search_ms"] for r in rs)
-        med_refine = statistics.median(r["refine_ms"] for r in rs)
-        med_total = statistics.median(r["total_ms"] for r in rs)
-        med_evals = statistics.median(r["total_evals"] for r in rs)
-        med_emp = statistics.median(r.get("emp_evals", 0) for r in rs)
-        med_ref_ev = statistics.median(r.get("emp_refine_evals", 0) for r in rs)
-        med_ref_acc = statistics.median(r.get("emp_refine_accepted", 0) for r in rs)
-        med_mc_ms = statistics.median(r.get("multiconf_init_ms", 0.0) for r in rs)
-        overhead_pct = 100.0 * (med_total - base_med_total) / base_med_total if base_med_total > 0 else 0.0
-
-        pt: dict[str, list[int]] = {}
-        for r in rs:
-            pt.setdefault(r["target"], []).append(1 if r["status"] == "ok" and r["first_hit"] == 1 else 0)
-        g = l = 0
-        per_t = []
-        for t in cohort:
-            dl = [a - b for a, b in zip(pt[t], base_pt[t], strict=True)]
-            g += sum(1 for x in dl if x == 1)
-            l += sum(1 for x in dl if x == -1)
-            per_t.append((sum(dl), len(dl)))
-        ci = bootstrap_ci_pp(per_t)
-        summary.append(
-            {
-                "arm": arm,
-                "n": n,
-                "failures": fails,
-                "top1": t1,
-                "top1_pct": round(100.0 * t1 / n, 2),
-                "top3": t3,
-                "top3_pct": round(100.0 * t3 / n, 2),
-                "top9": t9,
-                "top9_pct": round(100.0 * t9 / n, 2),
-                "mrr": round(mrr, 4),
-                "median_search_ms": round(med_search, 1),
-                "median_refine_ms": round(med_refine, 1),
-                "median_multiconf_init_ms": round(med_mc_ms, 2),
-                "median_total_ms": round(med_total, 1),
-                "wall_overhead_pct": round(overhead_pct, 2),
-                "median_total_evals": int(med_evals),
-                "median_emp_evals": int(med_emp),
-                "median_emp_refine_evals": int(med_ref_ev),
-                "median_emp_refine_accepted": round(med_ref_acc, 1),
-                f"vs_{baseline_arm}": {
-                    "gains": g,
-                    "losses": l,
-                    "delta_pp": round(100.0 * (g - l) / n, 2),
-                    "ci95_pp": ci,
-                },
-            }
-        )
+        attempts = [index[arm, t, s] for t in cohort for s in seeds]
+        n = len(attempts)
+        ranks = [r['first_hit'] if r['status'] == 'ok' else 0 for r in attempts]
+        failed = sum(r['status'] == 'failed' for r in attempts)
+        med = wall(arm)
+        rec = dict(arm=arm, n=n, failures=failed,
+                   no_pose=sum(r['status'] == 'no_valid_pose' for r in attempts),
+                   mrr=round(sum(1/k for k in ranks if k)/n, 4), median_wall_s=med,
+                   wall_overhead_pct=round(100*(med/baseline_wall-1), 2) if baseline_wall else None)
+        for depth in (1, 3, 9):
+            hits = sum(0 < k <= depth for k in ranks)
+            rec[f'top{depth}'] = hits
+            rec[f'top{depth}_pct'] = round(100*hits/n, 2)
+        for field in ('search_ms','refine_ms','multiconf_init_ms','total_ms','total_evals',
+                      'emp_evals','emp_refine_evals','emp_refine_accepted','search_evals','final_evals'):
+            rec['median_'+field] = None if failed else statistics.median(r[field] for r in attempts)
+        if failed:
+            rec['missing_medians_reason'] = 'incomplete attempt telemetry'
+        diffs = [[hit(arm, t, s) - hit(baseline_arm, t, s) for s in seeds] for t in cohort]
+        gains = sum(d.count(1) for d in diffs)
+        losses = sum(d.count(-1) for d in diffs)
+        rec['vs_'+baseline_arm] = dict(gains=gains, losses=losses, delta_pp=round(100*(gains-losses)/n, 2),
+            ci95_pp=p5.bootstrap_ci_pp([(sum(d), len(d)) for d in diffs], seed=20261224))
+        summary.append(rec)
     return summary
 
 
-def main() -> int:
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=REPO / "target/release/examples/p5_search_bench")
-    parser.add_argument("--manifest", type=Path, default=REPO / "benchmarks/panel_v2/manifest.json")
-    parser.add_argument("--targets-dir", type=Path, default=REPO / "data/local/panel_v2/targets")
-    parser.add_argument("--split", choices=["dev", "held_out"], required=True)
-    parser.add_argument("--seeds", type=str, default="42,43,44,45,46")
-    parser.add_argument("--arms", type=str, default=",".join(DEFAULT_ARMS))
-    parser.add_argument("--max-evals", type=int, default=32768)
-    parser.add_argument("--workers", type=int, default=16)
-    parser.add_argument("--out-json", type=Path, required=True)
+    parser.add_argument('--binary', type=Path, default=REPO/'target/release/examples/p5_search_bench')
+    parser.add_argument('--manifest', type=Path, default=REPO/'benchmarks/panel_v2/manifest.json')
+    parser.add_argument('--targets-dir', type=Path, default=REPO/'data/local/panel_v2/targets')
+    parser.add_argument('--split', choices=['dev','held_out'], required=True)
+    parser.add_argument('--seeds', default='42,43,44,45,46')
+    parser.add_argument('--arms', default=','.join(DEFAULT_ARMS))
+    parser.add_argument('--max-evals', type=int, default=32768)
+    parser.add_argument('--workers', type=int, default=16)
+    parser.add_argument('--out-json', type=Path, required=True)
+    parser.add_argument('--cap-search-and-final', action='store_true')
     args = parser.parse_args()
-
-    seeds = [int(s) for s in args.seeds.split(",") if s.strip()]
-    arms = [a.strip() for a in args.arms.split(",") if a.strip()]
-    man = json.loads(args.manifest.read_text())
-    cohort = sorted(k for k, v in man["targets"].items() if v["split"] == args.split)
-
-    jobs = [
-        (args.binary, args.targets_dir / t, t, arm, s, args.max_evals)
-        for t in cohort
-        for s in seeds
-        for arm in arms
-    ]
-    t0 = time.perf_counter()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
-        rows = list(ex.map(run_one, jobs))
-    elapsed = time.perf_counter() - t0
-
-    summary_s00 = summarize_arms(cohort, arms, rows, arms[0])
-    summary_s01w = (
-        summarize_arms(cohort, arms, rows, "S01w_vina_mc_wide_emp_rank")
-        if "S01w_vina_mc_wide_emp_rank" in arms
-        else None
-    )
-
-    print(
-        f"\n[P5b {args.split}] targets={len(cohort)} seeds={len(seeds)} attempts/arm={len(cohort)*len(seeds)} "
-        f"total_runs={len(rows)} wall={elapsed:.1f}s"
-    )
-    print(
-        f"{'Arm':30s} | {'T1':>4s} {'%':>6s} {'T3':>4s} {'T9':>4s} {'MRR':>6s} | "
-        f"{'Srch':>6s} {'Ref':>5s} {'Tot':>6s} {'Ovhd%':>6s} | {'vs S00 (G/L, d pp, CI95)':>28s}"
-    )
-    print("-" * 124)
-    for rec in summary_s00:
-        c = rec[f"vs_{arms[0]}"]
-        print(
-            f"{rec['arm']:30s} | {rec['top1']:4d} {rec['top1_pct']:6.2f} {rec['top3']:4d} {rec['top9']:4d} {rec['mrr']:6.4f} | "
-            f"{rec['median_search_ms']:6.1f} {rec['median_refine_ms']:5.1f} {rec['median_total_ms']:6.1f} {rec['wall_overhead_pct']:+6.1f} | "
-            f"{c['gains']:3d}/{c['losses']:<3d} {c['delta_pp']:+6.2f} [{c['ci95_pp'][0]:+5.2f},{c['ci95_pp'][1]:+5.2f}]"
-        )
-
-    args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    args.out_json.write_text(
-        json.dumps(
-            {
-                "split": args.split,
-                "cohort": cohort,
-                "seeds": seeds,
-                "arms": arms,
-                "max_evals": args.max_evals,
-                "wall_s": round(elapsed, 2),
-                "summary_vs_s00": summary_s00,
-                "summary_vs_s01w": summary_s01w,
-                "rows": rows,
-            },
-            indent=2,
-        )
-        + "\n"
-    )
-    print(f"Wrote {args.out_json}")
-    return 0
+    seeds = [int(s) for s in args.seeds.split(',')]
+    arms = [a.strip() for a in args.arms.split(',')]
+    if (not set(arms) <= set(DEFAULT_ARMS) or len(set(arms)) != len(arms) or
+            len(set(seeds)) != len(seeds) or min(seeds) < 0 or args.max_evals <= 0 or args.workers <= 0):
+        parser.error('invalid arm, seed, evaluation or worker setting')
+    targets = json.loads(args.manifest.read_text())['targets']
+    cohort = sorted(t for t, v in targets.items() if v['split'] == args.split)
+    if len(cohort) != {'dev':82, 'held_out':39}[args.split] or args.out_json.exists():
+        parser.error('expected complete split and new output path')
+    for t in cohort:
+        if not t.isalnum() or len(t) != 4:
+            parser.error('invalid target ID')
+        for name, info in targets[t]['files'].items():
+            if p5.digest(args.targets_dir/t/name) != info['sha256']:
+                parser.error(f'input drift: {t}/{name}')
+    root = args.out_json.with_name(args.out_json.name+'.run')
+    root.mkdir(parents=True)
+    logs = root/'logs'
+    logs.mkdir()
+    plan = dict(split=args.split, cohort=cohort, seeds=seeds, arms=arms, max_evals=args.max_evals,
+                cap_search_and_final=args.cap_search_and_final, binary=p5.digest(args.binary),
+                manifest=p5.digest(args.manifest), workers=args.workers)
+    p5.atomic_json(root/'plan.json', plan)
+    jobs = [(args.binary, args.targets_dir/t, t, a, s, args.max_evals, logs)
+            for t in cohort for s in seeds for a in arms]
+    start = time.perf_counter()
+    rows = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool, (root/'attempts.jsonl').open('x') as f:
+        for r in pool.map(partial(run_one, strict=args.cap_search_and_final), jobs):
+            print(json.dumps(r, allow_nan=False), file=f, flush=True)
+            rows.append(r)
+    elapsed = time.perf_counter()-start
+    if p5.digest(args.binary) != plan['binary'] or len(rows) != len(jobs):
+        raise ValueError('binary drift or incomplete attempts')
+    summary = summarize_arms(cohort, arms, rows, arms[0])
+    wide = 'S01w_vina_mc_wide_emp_rank'
+    other = summarize_arms(cohort, arms, rows, wide) if wide in arms else None
+    with args.out_json.open('x') as f:
+        json.dump(dict(plan, wall_s=elapsed, summary_vs_s00=summary, baseline=arms[0],
+                       summary_vs_s01w=other, rows=rows), f, indent=2, allow_nan=False)
+        f.write('\n')
+    print(json.dumps(summary, allow_nan=False))
+    return int(any(r['failures'] for r in summary))
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     raise SystemExit(main())
