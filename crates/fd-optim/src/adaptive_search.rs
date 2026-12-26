@@ -3,7 +3,7 @@
 //! Supports independent experiments on:
 //! - P5-01: fast/full two-stage selective local minimization
 //! - P5-02: single-evaluation pre-minimization clash filtering with optional
-//!   out-of-budget false-rejection auditing
+//!   budgeted false-rejection auditing
 //! - P5-04: independent Metropolis acceptance objectives (`VinaOnly`,
 //!   `EmpiricalOnly`, `Mixed`)
 //! - P5-05: stage-by-stage candidate retention telemetry
@@ -11,11 +11,15 @@
 //! Does not modify or replace existing `run_mc_search`, `csa`, or `lga`.
 
 use crate::mc_search::{
-    derive_stream_rng, optimize_pose_local_counted, CandidatePose, LocalOptConfig, Pcg64,
-    PoseEnergy, PoseSearchEvaluator, RngPhase, SearchBoxBounds, SearchError,
+    derive_stream_rng, extract_heavy_coords, optimize_pose_local_counted, CandidatePose,
+    LocalOptConfig, LocalOptOutcome, OptimizerVariant, Pcg64, PoseEnergy, PoseEvaluation,
+    PoseSearchEvaluator, RngPhase, SearchBoxBounds, SearchError,
 };
 use crate::rmsd::{cluster_top_k, ClusteringConfig};
-use fd_core::{wrap_angle_pi, Pose, UnitQuaternion, Vec3};
+use fd_core::{wrap_angle_pi, EvalError, Pose, UnitQuaternion, Vec3};
+use std::cell::Cell;
+
+const ARCHIVE_CAPACITY: usize = 512;
 
 /// Acceptance objective policy for Metropolis MC transitions (P5-04).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,6 +40,7 @@ pub enum AcceptanceMode {
 pub struct AdaptiveSearchConfig {
     pub seed: u64,
     pub num_chains: usize,
+    /// Hard cap on all search calls, including clash audits and empirical acceptance.
     pub max_evaluations: usize,
     pub num_modes: usize,
     pub mc_temperature: f64,
@@ -43,11 +48,14 @@ pub struct AdaptiveSearchConfig {
     pub rotation_step: f64,
     pub torsion_step: f64,
     /// P5-02: if `Some(thr)`, reject proposals whose initial single-eval
-    /// `search_objective > thr` (or is non-finite) before BFGS minimization.
+    /// `search_objective > thr` before BFGS minimization.
     pub clash_filter_threshold: Option<f64>,
-    /// P5-02 diagnostic: run out-of-budget full minimization on every Nth
+    /// P5-02 diagnostic: use remaining budget for full minimization on every Nth
     /// rejected clash candidate (`0` disables auditing).
     pub audit_clash_sample_every: usize,
+    /// Fixed audit partition of max_evaluations. Keep the same partition in
+    /// audit-off controls so logging cannot change the search horizon or RNG.
+    pub audit_reserve: usize,
     /// P5-01: optional fast first-pass BFGS budget.
     pub fast_local_evals: Option<usize>,
     /// P5-01: full refinement BFGS budget.
@@ -79,6 +87,7 @@ impl Default for AdaptiveSearchConfig {
             torsion_step: 1.0,
             clash_filter_threshold: None,
             audit_clash_sample_every: 0,
+            audit_reserve: 0,
             fast_local_evals: None,
             full_local_evals: 64,
             promotion_margin: 3.0,
@@ -94,11 +103,15 @@ impl Default for AdaptiveSearchConfig {
 /// Exact work accounting and stage-by-stage candidate retention telemetry.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AdaptiveSearchTelemetry {
+    /// Sum of screen, fast, full, empirical and clash audit evaluations.
     pub total_evaluations: usize,
     pub screen_evaluations: usize,
     pub fast_evaluations: usize,
     pub full_evaluations: usize,
     pub empirical_evaluations: usize,
+    pub clash_audit_evaluations: usize,
+    /// Post-search scoring belongs to the caller. Clustering uses cached scores.
+    pub final_evaluations: usize,
     pub proposals_total: usize,
     pub clash_rejected: usize,
     pub saved_local_evals_estimate: usize,
@@ -107,13 +120,34 @@ pub struct AdaptiveSearchTelemetry {
     pub fast_minimized: usize,
     pub full_refined: usize,
     pub accepted: usize,
+    /// Successful insertions, including replacements in the full archive.
     pub candidates_admitted: usize,
+    pub candidates_infeasible: usize,
+    pub candidates_archived: usize,
+    /// Proposal number (1-based), before archive pruning or RMSD selection.
+    pub first_feasible_proposal: Option<usize>,
+    pub initial_pivots: usize,
+    pub initial_pivot_distance_sum: f64,
+    pub initial_pivot_distance_max: f64,
+    pub maximum_local_box_violation: f64,
+    pub fast_promotions: usize,
     pub candidates_clustered: usize,
+}
+
+impl AdaptiveSearchTelemetry {
+    fn search_work(&self) -> usize {
+        self.screen_evaluations
+            + self.fast_evaluations
+            + self.full_evaluations
+            + self.empirical_evaluations
+            + self.clash_audit_evaluations
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct AdaptiveSearchResult {
     pub candidates: Vec<CandidatePose>,
+    /// Lowest search objective among feasible candidates before clustering.
     pub best_energy: Option<PoseEnergy>,
     pub telemetry: AdaptiveSearchTelemetry,
 }
@@ -169,17 +203,245 @@ fn mutate_pose(rng: &mut Pcg64, pose: &Pose, cfg: &AdaptiveSearchConfig) -> Pose
     next
 }
 
-fn acceptance_score(mode: AcceptanceMode, vina_obj: f64, emp_score: Option<f64>) -> (f64, f64) {
-    match mode {
-        AcceptanceMode::VinaOnly | AcceptanceMode::LateMixed { .. } => (vina_obj, 1.2),
-        AcceptanceMode::EmpiricalOnly { temperature } => {
-            (emp_score.unwrap_or(vina_obj), temperature)
+impl AdaptiveSearchConfig {
+    fn validate(&self, n_tors: usize, has_empirical: bool) -> Result<(), SearchError> {
+        self.local_opt.validate()?;
+        if self.num_chains == 0 || self.num_chains > self.max_evaluations {
+            return Err(SearchError::InvalidConfig(
+                "num_chains must be in 1..=max_evaluations",
+            ));
         }
-        AcceptanceMode::Mixed { alpha, temperature } => {
-            let e = emp_score.unwrap_or(vina_obj);
-            ((1.0 - alpha) * vina_obj + alpha * e, temperature)
+        if self.fast_local_evals == Some(0) || self.full_local_evals == 0 {
+            return Err(SearchError::InvalidConfig(
+                "local evaluation budgets must be positive",
+            ));
+        }
+        if self.num_modes == 0 || self.pool_modes == Some(0) {
+            return Err(SearchError::InvalidConfig("mode counts must be positive"));
+        }
+        if !self.mc_temperature.is_finite()
+            || self.mc_temperature < 0.0
+            || [self.translation_step, self.rotation_step, self.torsion_step]
+                .iter()
+                .any(|&v| !v.is_finite() || v <= 0.0)
+            || !self.promotion_margin.is_finite()
+            || self.promotion_margin < 0.0
+            || self.clash_filter_threshold.is_some_and(|v| !v.is_finite())
+        {
+            return Err(SearchError::InvalidConfig(
+                "invalid adaptive search parameters",
+            ));
+        }
+        if self.initial_torsions.as_ref().is_some_and(|bank| {
+            bank.is_empty()
+                || bank
+                    .iter()
+                    .any(|row| row.len() != n_tors || row.iter().any(|v| !v.is_finite()))
+        }) {
+            return Err(SearchError::InvalidConfig("invalid initial torsion bank"));
+        }
+        let dim = n_tors
+            .checked_add(6)
+            .ok_or(SearchError::InvalidConfig("too many torsions"))?;
+        if self.local_opt.variant == OptimizerVariant::Opt00Bfgs && dim > crate::MAX_BFGS_DIMENSION
+        {
+            return Err(crate::OptimizeError::DimensionLimit {
+                dimension: dim,
+                maximum: crate::MAX_BFGS_DIMENSION,
+            }
+            .into());
+        }
+        let (alpha, temperature) = match self.acceptance_mode {
+            AcceptanceMode::VinaOnly => return Ok(()),
+            AcceptanceMode::EmpiricalOnly { temperature } => (1.0, temperature),
+            AcceptanceMode::Mixed { alpha, temperature } => (alpha, temperature),
+            AcceptanceMode::LateMixed { after_evals, alpha } => {
+                if after_evals >= self.max_evaluations {
+                    return Err(SearchError::InvalidConfig(
+                        "late switch outside search budget",
+                    ));
+                }
+                (alpha, self.mc_temperature)
+            }
+        };
+        if !has_empirical
+            || !(0.0..=1.0).contains(&alpha)
+            || !temperature.is_finite()
+            || temperature <= 0.0
+        {
+            return Err(SearchError::InvalidConfig(
+                "invalid empirical acceptance policy",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validate every evaluator response, including line-search trials. The shared
+/// optimizers can backtrack on nonfinite trials, so retain the original error
+/// and stop the adaptive solve before another evaluator call.
+struct CheckedEvaluator<'a, E: ?Sized> {
+    inner: &'a E,
+    atom_count: Cell<Option<usize>>,
+    failure: Cell<Option<EvalError>>,
+}
+
+impl<E: PoseSearchEvaluator + ?Sized> PoseSearchEvaluator for CheckedEvaluator<'_, E> {
+    fn active_torsions(&self) -> usize {
+        self.inner.active_torsions()
+    }
+
+    fn heavy_atom_indices(&self) -> &[usize] {
+        self.inner.heavy_atom_indices()
+    }
+
+    fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+        let mut atom_coords = Vec::new();
+        let mut param_gradient = Vec::new();
+        let (energy, _) =
+            self.evaluate_pose_into_counted(pose, &mut atom_coords, &mut param_gradient);
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+        Ok(PoseEvaluation {
+            energy: energy?,
+            atom_coords,
+            param_gradient,
+        })
+    }
+
+    fn evaluate_pose_into_counted(
+        &self,
+        pose: &Pose,
+        coords: &mut Vec<Vec3>,
+        gradient: &mut Vec<f64>,
+    ) -> (Result<PoseEnergy, EvalError>, bool) {
+        let (result, started) = self
+            .inner
+            .evaluate_pose_into_counted(pose, coords, gradient);
+        let checked = result.and_then(|energy| {
+            if !started {
+                return Err(EvalError::InvalidInput("evaluation denied"));
+            }
+            if !energy.is_finite()
+                || coords.iter().any(|v| !v.is_finite())
+                || gradient.iter().any(|v| !v.is_finite())
+            {
+                return Err(EvalError::NonFinite("adaptive pose evaluation"));
+            }
+            if gradient.len() != pose.dof() {
+                return Err(EvalError::Dimension {
+                    expected: pose.dof(),
+                    actual: gradient.len(),
+                });
+            }
+            if self.atom_count.get().is_some_and(|n| n != coords.len())
+                || self.heavy_atom_indices().iter().any(|&i| i >= coords.len())
+            {
+                return Err(EvalError::InvalidInput("inconsistent ligand atom layout"));
+            }
+            self.atom_count.set(Some(coords.len()));
+            Ok(energy)
+        });
+        match checked {
+            Ok(energy) => (Ok(energy), started),
+            Err(error) => {
+                self.failure.set(Some(error));
+                (
+                    Err(EvalError::InvalidInput("adaptive evaluation failed")),
+                    started,
+                )
+            }
         }
     }
+}
+
+impl<E: PoseSearchEvaluator + ?Sized> CheckedEvaluator<'_, E> {
+    fn solve(
+        &self,
+        pose: &Pose,
+        cfg: &LocalOptConfig,
+        budget: usize,
+    ) -> Result<LocalOptOutcome, SearchError> {
+        let receipt = optimize_pose_local_counted(self, pose, cfg, budget);
+        if let Some(error) = self.failure.take() {
+            return Err(error.into());
+        }
+        let denied = receipt.evaluation_denied();
+        let outcome = receipt.result?;
+        if denied
+            || outcome.evaluations == 0
+            || outcome.evaluations > budget
+            || outcome.evaluations != receipt.work.joint_evaluations
+        {
+            return Err(SearchError::EvaluatorMismatch(
+                "invalid local evaluation count",
+            ));
+        }
+        outcome.pose.validate()?;
+        if !outcome.gradient_norm.is_finite() {
+            return Err(EvalError::NonFinite("local gradient norm").into());
+        }
+        Ok(outcome)
+    }
+
+    fn minimize_proposal(
+        &self,
+        start: &Pose,
+        cfg: &AdaptiveSearchConfig,
+        best_vina: f64,
+        mut available: usize,
+        telemetry: &mut AdaptiveSearchTelemetry,
+    ) -> Result<LocalOptOutcome, SearchError> {
+        let fast = if let Some(limit) = cfg.fast_local_evals {
+            let fast = self.solve(start, &cfg.local_opt, limit.min(available))?;
+            telemetry.fast_minimized += 1;
+            telemetry.fast_evaluations += fast.evaluations;
+            available -= fast.evaluations;
+            if !fast.termination.is_eligible()
+                || available == 0
+                || fast.energy.search_objective > best_vina + cfg.promotion_margin
+            {
+                return Ok(fast);
+            }
+            Some(fast)
+        } else {
+            None
+        };
+        let full_start = fast.as_ref().map_or(start, |out| &out.pose);
+        let mut full = self.solve(
+            full_start,
+            &cfg.local_opt,
+            cfg.full_local_evals.min(available),
+        )?;
+        telemetry.full_refined += 1;
+        telemetry.full_evaluations += full.evaluations;
+        if let Some(fast) = fast {
+            telemetry.fast_promotions += 1;
+            full.evaluations += fast.evaluations;
+            full.iterations += fast.iterations;
+        }
+        Ok(full)
+    }
+}
+
+fn admit(pool: &mut Vec<CandidatePose>, candidate: CandidatePose) -> bool {
+    // New IDs increase monotonically. Insert after equal scores to retain
+    // earlier candidates on ties, including at the capacity boundary.
+    let pos = pool.partition_point(|old| {
+        old.energy
+            .search_objective
+            .total_cmp(&candidate.energy.search_objective)
+            .is_le()
+    });
+    if pos == ARCHIVE_CAPACITY {
+        return false;
+    }
+    if pool.len() == ARCHIVE_CAPACITY {
+        pool.pop();
+    }
+    pool.insert(pos, candidate);
+    true
 }
 
 /// Greedily select up to `target_count` low-strain, torsionally diverse torsion
@@ -251,6 +513,11 @@ pub fn select_diverse_torsion_bank(
 }
 
 /// Run the opt-in adaptive search controller under a strict hard evaluation cap.
+///
+/// Each empirical callback costs one evaluation. All non-Vina policies require
+/// a finite callback result, including before a late switch. A residual budget
+/// too small for a local evaluation and its callback can remain unused.
+/// Final rescoring and refinement are external to this controller.
 pub fn run_adaptive_search<E, F>(
     evaluator: &E,
     search_box: &SearchBoxBounds,
@@ -261,291 +528,261 @@ where
     E: PoseSearchEvaluator + ?Sized,
     F: FnMut(&[Vec3], PoseEnergy) -> f64,
 {
-    if cfg.num_chains == 0 || cfg.max_evaluations == 0 || cfg.full_local_evals == 0 {
-        return Err(SearchError::InvalidConfig(
-            "num_chains, max_evaluations, and full_local_evals must be positive",
-        ));
+    search_box.validate()?;
+    if !search_box.min_corner().is_finite() || !search_box.max_corner().is_finite() {
+        return Err(SearchError::InvalidConfig("search box bounds overflow"));
     }
-    let late = match cfg.acceptance_mode {
-        AcceptanceMode::LateMixed { after_evals, alpha } => {
-            if after_evals >= cfg.max_evaluations
-                || !(0.0..=1.0).contains(&alpha)
-                || empirical_fn.is_none()
-                || !cfg.mc_temperature.is_finite()
-                || cfg.mc_temperature <= 0.0
-            {
-                return Err(SearchError::InvalidConfig(
-                    "invalid late mixed acceptance policy",
-                ));
-            }
-            Some((after_evals, alpha))
-        }
-        _ => None,
-    };
     let n_tors = evaluator.active_torsions();
     let heavy_idxs = evaluator.heavy_atom_indices();
+    if heavy_idxs.is_empty() {
+        return Err(SearchError::EvaluatorMismatch(
+            "evaluator must expose heavy atoms",
+        ));
+    }
+    cfg.validate(n_tors, empirical_fn.is_some())?;
+    let clustering = ClusteringConfig {
+        max_modes: cfg.pool_modes.unwrap_or(0).max(cfg.num_modes),
+        rmsd_cutoff: cfg.rmsd_cutoff,
+        ..ClusteringConfig::default()
+    };
+    clustering.validate()?;
+    let evaluator = CheckedEvaluator {
+        inner: evaluator,
+        atom_count: Cell::new(None),
+        failure: Cell::new(None),
+    };
+    let empirical_cost = usize::from(cfg.acceptance_mode != AcceptanceMode::VinaOnly);
+    // Screening can reject a proposal in a single call. Otherwise a proposal
+    // needs at least one local evaluation and its required acceptance score.
+    let minimum = if cfg.clash_filter_threshold.is_some() {
+        1
+    } else {
+        1 + empirical_cost
+    };
+    let search_limit =
+        cfg.max_evaluations
+            .checked_sub(cfg.audit_reserve)
+            .ok_or(SearchError::InvalidConfig(
+                "audit reserve exceeds total budget",
+            ))?;
+    if cfg.num_chains > search_limit / minimum {
+        return Err(SearchError::InvalidConfig(
+            "insufficient evaluations for initial chains",
+        ));
+    }
+
+    struct Chain {
+        rng: Pcg64,
+        pose: Option<Pose>,
+        best_vina: f64,
+        current: f64,
+        late_current: f64,
+    }
+    let mut chains = Vec::new();
+    chains
+        .try_reserve_exact(cfg.num_chains)
+        .map_err(|_| SearchError::InvalidConfig("too many adaptive chains"))?;
+    chains.extend((0..cfg.num_chains).map(|chain| Chain {
+        rng: derive_stream_rng(cfg.seed, 0, chain, RngPhase::Initialization, 0, 0),
+        pose: None,
+        best_vina: f64::INFINITY,
+        current: f64::INFINITY,
+        late_current: f64::INFINITY,
+    }));
+
     let mut telemetry = AdaptiveSearchTelemetry::default();
-    let mut pool: Vec<CandidatePose> = Vec::new();
-    let mut global_best_obj = f64::INFINITY;
+    let mut pool = Vec::with_capacity(ARCHIVE_CAPACITY);
     let mut global_best_energy: Option<PoseEnergy> = None;
     let mut next_cid = 1u64;
-
-    let mut chain_rngs: Vec<Pcg64> = (0..cfg.num_chains)
-        .map(|c| derive_stream_rng(cfg.seed, 0, c, RngPhase::Initialization, 0, 0))
-        .collect();
-    let mut chain_poses: Vec<Option<Pose>> = vec![None; cfg.num_chains];
-    let mut chain_best_vina: Vec<f64> = vec![f64::INFINITY; cfg.num_chains];
-    let mut chain_cur_accept: Vec<f64> = vec![f64::INFINITY; cfg.num_chains];
-
-    // Keep both values for the *same accepted pose*, including when its
-    // last update precedes the switch. Never compare unlike objectives.
-    let mut late_current = late.map(|_| vec![f64::INFINITY; cfg.num_chains]);
-    let mut proposal_round = 0usize;
-    while telemetry.total_evaluations < cfg.max_evaluations {
-        let mut made_progress = false;
-        for chain in 0..cfg.num_chains {
-            if telemetry.total_evaluations >= cfg.max_evaluations {
-                break;
+    let mut proposal_round = 0;
+    'search: loop {
+        for (chain_id, chain) in chains.iter_mut().enumerate() {
+            let spent = telemetry.search_work() - telemetry.clash_audit_evaluations;
+            let remaining = search_limit - spent;
+            if remaining < minimum {
+                break 'search;
             }
-            let remaining = cfg.max_evaluations - telemetry.total_evaluations;
-            let rng = &mut chain_rngs[chain];
-            let start = match &chain_poses[chain] {
+            // Leave enough for each remaining chain to attempt initialization.
+            let reserve = if proposal_round == 0 {
+                (cfg.num_chains - chain_id - 1) * minimum
+            } else {
+                0
+            };
+            let mut available = remaining - reserve;
+            let start = match &chain.pose {
                 None => {
-                    let mut p = random_initial_pose(rng, search_box, n_tors);
+                    let mut p = random_initial_pose(&mut chain.rng, search_box, n_tors);
                     if let Some(bank) = &cfg.initial_torsions {
-                        if !bank.is_empty() {
-                            let tors = &bank[chain % bank.len()];
-                            if tors.len() == n_tors {
-                                p.torsions.clone_from(tors);
-                            }
-                        }
+                        p.torsions.clone_from(&bank[chain_id % bank.len()]);
                     }
                     p
                 }
-                Some(cur) => mutate_pose(rng, cur, cfg),
+                Some(cur) => mutate_pose(&mut chain.rng, cur, cfg),
             };
+            start.validate()?;
+            if proposal_round == 0 {
+                let distance = (start.translation - search_box.center).norm();
+                telemetry.initial_pivots += 1;
+                telemetry.initial_pivot_distance_sum += distance;
+                telemetry.initial_pivot_distance_max =
+                    telemetry.initial_pivot_distance_max.max(distance);
+            }
             telemetry.proposals_total += 1;
-            made_progress = true;
 
-            // P5-02: Optional single-eval pre-minimization clash screen
-            if let Some(thr) = cfg.clash_filter_threshold {
-                if remaining == 0 {
-                    break;
-                }
+            if let Some(threshold) = cfg.clash_filter_threshold {
+                let screen = evaluator.evaluate_pose(&start)?;
                 telemetry.screen_evaluations += 1;
-                telemetry.total_evaluations += 1;
-                let screen_res = evaluator.evaluate_pose(&start);
-                let is_clash = match screen_res {
-                    Ok(ev) => {
-                        !ev.energy.search_objective.is_finite() || ev.energy.search_objective > thr
-                    }
-                    Err(_) => true,
-                };
-                if is_clash {
+                available -= 1;
+                if screen.energy.search_objective > threshold {
                     telemetry.clash_rejected += 1;
-                    telemetry.saved_local_evals_estimate +=
-                        cfg.fast_local_evals.unwrap_or(cfg.full_local_evals);
-                    // Out-of-budget false-rejection diagnostic sample
-                    if cfg.audit_clash_sample_every > 0
+                    telemetry.saved_local_evals_estimate = telemetry
+                        .saved_local_evals_estimate
+                        .saturating_add(cfg.fast_local_evals.unwrap_or(cfg.full_local_evals));
+                    let audit_left = cfg.audit_reserve - telemetry.clash_audit_evaluations;
+                    if audit_left > 0
+                        && cfg.audit_clash_sample_every > 0
                         && telemetry
                             .clash_rejected
                             .is_multiple_of(cfg.audit_clash_sample_every)
                     {
-                        telemetry.clash_audit_checked += 1;
-                        let audit = optimize_pose_local_counted(
-                            evaluator,
+                        let audit = evaluator.solve(
                             &start,
                             &cfg.local_opt,
-                            cfg.full_local_evals,
-                        );
-                        if let Ok(out) = audit.result {
-                            if out.energy.search_objective < global_best_obj {
-                                telemetry.clash_audit_recovered_better_than_best += 1;
-                            }
+                            cfg.full_local_evals.min(audit_left),
+                        )?;
+                        telemetry.clash_audit_checked += 1;
+                        telemetry.clash_audit_evaluations += audit.evaluations;
+                        if audit.termination.is_eligible()
+                            && global_best_energy.is_some_and(|best| {
+                                audit.energy.search_objective < best.search_objective
+                            })
+                            && search_box.max_violation(&extract_heavy_coords(
+                                &audit.atom_coords,
+                                heavy_idxs,
+                            )?) <= search_box.feasibility_tolerance_angstrom
+                        {
+                            telemetry.clash_audit_recovered_better_than_best += 1;
                         }
                     }
                     continue;
                 }
             }
-
-            let rem_after_screen = cfg
-                .max_evaluations
-                .saturating_sub(telemetry.total_evaluations);
-            if rem_after_screen == 0 {
-                break;
+            if available <= empirical_cost {
+                continue;
             }
+            available -= empirical_cost;
 
-            // P5-01: Optional fast -> selective full refinement
-            let outcome = if let Some(fast_budget) = cfg.fast_local_evals {
-                let b_fast = fast_budget.min(rem_after_screen);
-                let fast_res =
-                    optimize_pose_local_counted(evaluator, &start, &cfg.local_opt, b_fast);
-                let fast_evals = fast_res.work.joint_evaluations;
-                telemetry.fast_evaluations += fast_evals;
-                telemetry.total_evaluations += fast_evals;
-                telemetry.fast_minimized += 1;
-                let Ok(fast_out) = fast_res.result else {
-                    continue;
-                };
-                let promote = fast_out.energy.search_objective
-                    <= chain_best_vina[chain] + cfg.promotion_margin
-                    || fast_out.energy.search_objective <= global_best_obj + cfg.promotion_margin;
-                let rem_full = cfg
-                    .max_evaluations
-                    .saturating_sub(telemetry.total_evaluations);
-                if promote && rem_full > 0 {
-                    let b_full = cfg.full_local_evals.min(rem_full);
-                    let full_res = optimize_pose_local_counted(
-                        evaluator,
-                        &fast_out.pose,
-                        &cfg.local_opt,
-                        b_full,
-                    );
-                    let full_evals = full_res.work.joint_evaluations;
-                    telemetry.full_evaluations += full_evals;
-                    telemetry.total_evaluations += full_evals;
-                    telemetry.full_refined += 1;
-                    match full_res.result {
-                        Ok(full_out) => full_out,
-                        Err(_) => fast_out,
-                    }
-                } else {
-                    fast_out
-                }
-            } else {
-                let b_full = cfg.full_local_evals.min(rem_after_screen);
-                let full_res =
-                    optimize_pose_local_counted(evaluator, &start, &cfg.local_opt, b_full);
-                let full_evals = full_res.work.joint_evaluations;
-                telemetry.full_evaluations += full_evals;
-                telemetry.total_evaluations += full_evals;
-                telemetry.full_refined += 1;
-                let Ok(full_out) = full_res.result else {
-                    continue;
-                };
-                full_out
-            };
-
-            if !outcome.energy.search_objective.is_finite() {
+            // The global best is never worse than the chain best, so the
+            // chain threshold also covers every global promotion.
+            let outcome = evaluator.minimize_proposal(
+                &start,
+                cfg,
+                chain.best_vina,
+                available,
+                &mut telemetry,
+            )?;
+            if !outcome.termination.is_eligible() {
                 continue;
             }
 
-            // P5-04: Optional independent empirical acceptance evaluation
-            let emp_score = match (&cfg.acceptance_mode, empirical_fn.as_mut()) {
-                (AcceptanceMode::VinaOnly, _) => None,
-                (_, Some(f)) => {
-                    telemetry.empirical_evaluations += 1;
-                    let val = f(&outcome.atom_coords, outcome.energy);
-                    if val.is_finite() {
-                        Some(val)
-                    } else {
-                        None
-                    }
-                }
-                (_, None) => None,
-            };
-
             let vina = outcome.energy.search_objective;
-            let (normal, temp) = acceptance_score(cfg.acceptance_mode, vina, emp_score);
-            let mut acc_val = normal;
-            let mut cur_val = chain_cur_accept[chain];
-            let mut effective_temp = temp;
-            let mut mixed = None;
-            if let Some((after, alpha)) = late {
-                let empirical = emp_score
-                    .ok_or(SearchError::InvalidConfig("nonfinite late empirical score"))?;
-                let value = (1.0 - alpha) * vina + alpha * empirical;
-                if !value.is_finite() {
-                    return Err(SearchError::InvalidConfig("nonfinite late blend"));
+            let mut rank_energy = outcome.energy;
+            let mut normal = vina;
+            let mut late = vina;
+            let mut temperature = cfg.mc_temperature;
+            if cfg.acceptance_mode != AcceptanceMode::VinaOnly {
+                let score = empirical_fn.as_mut().ok_or(SearchError::InvalidConfig(
+                    "empirical acceptance requires a callback",
+                ))?(&outcome.atom_coords, outcome.energy);
+                telemetry.empirical_evaluations += 1;
+                if !score.is_finite() {
+                    return Err(EvalError::NonFinite("empirical acceptance score").into());
                 }
-                mixed = Some(value);
-                effective_temp = cfg.mc_temperature;
-                if cfg.max_evaluations - remaining >= after {
-                    acc_val = value;
-                    cur_val = late_current.as_ref().expect("late scores")[chain];
+                match cfg.acceptance_mode {
+                    AcceptanceMode::EmpiricalOnly { temperature: temp } => {
+                        normal = score;
+                        temperature = temp;
+                        rank_energy.search_objective = score;
+                    }
+                    AcceptanceMode::Mixed {
+                        alpha,
+                        temperature: temp,
+                    } => {
+                        normal = (1.0 - alpha) * vina + alpha * score;
+                        temperature = temp;
+                        rank_energy.search_objective = score;
+                    }
+                    AcceptanceMode::LateMixed { alpha, .. } => {
+                        late = (1.0 - alpha) * vina + alpha * score;
+                    }
+                    AcceptanceMode::VinaOnly => unreachable!(),
                 }
-            } else if matches!(cfg.acceptance_mode, AcceptanceMode::VinaOnly) {
-                effective_temp = cfg.mc_temperature;
+                if !normal.is_finite() || !late.is_finite() {
+                    return Err(EvalError::NonFinite("mixed acceptance score").into());
+                }
             }
-            let accept = chain_poses[chain].is_none()
-                || acc_val <= cur_val
-                || (effective_temp > 0.0
-                    && rng.next_f64_open01() < ((cur_val - acc_val) / effective_temp).exp());
-
-            if accept {
-                chain_poses[chain] = Some(outcome.pose.clone());
-                chain_cur_accept[chain] = normal;
-                if let (Some(curr), Some(value)) = (&mut late_current, mixed) {
-                    curr[chain] = value;
+            // Both scores refer to the same accepted pose across the switch.
+            let (acc_val, cur_val) = match cfg.acceptance_mode {
+                AcceptanceMode::LateMixed { after_evals, .. } if spent >= after_evals => {
+                    (late, chain.late_current)
                 }
+                _ => (normal, chain.current),
+            };
+            let accept = chain.pose.is_none()
+                || acc_val <= cur_val
+                || (temperature > 0.0
+                    && chain.rng.next_f64_open01() < ((cur_val - acc_val) / temperature).exp());
+            if accept {
+                chain.pose = Some(outcome.pose.clone());
+                chain.current = normal;
+                chain.late_current = late;
                 telemetry.accepted += 1;
             }
-            if outcome.energy.search_objective < chain_best_vina[chain] {
-                chain_best_vina[chain] = outcome.energy.search_objective;
-            }
-            if outcome.energy.search_objective < global_best_obj {
-                global_best_obj = outcome.energy.search_objective;
-                global_best_energy = Some(outcome.energy);
-            }
+            chain.best_vina = chain.best_vina.min(vina);
 
-            let rank_energy = match (cfg.acceptance_mode, emp_score) {
-                (AcceptanceMode::VinaOnly | AcceptanceMode::LateMixed { .. }, _) | (_, None) => {
-                    outcome.energy
-                }
-                (_, Some(e)) => PoseEnergy {
-                    search_objective: e,
-                    ..outcome.energy
-                },
-            };
-            let heavy_coords: Vec<Vec3> = heavy_idxs
-                .iter()
-                .filter_map(|&i| outcome.atom_coords.get(i).copied())
-                .collect();
-            pool.push(CandidatePose {
+            let heavy_coords = extract_heavy_coords(&outcome.atom_coords, heavy_idxs)?;
+            let violation = search_box.max_violation(&heavy_coords);
+            if !violation.is_finite() {
+                return Err(EvalError::NonFinite("box violation").into());
+            }
+            let candidate = CandidatePose {
                 candidate_id: next_cid,
-                chain_id: chain,
+                chain_id,
                 proposal_index: proposal_round,
                 pose: outcome.pose,
                 energy: rank_energy,
                 heavy_coords,
                 atom_coords: outcome.atom_coords,
                 local_termination: outcome.termination,
-                local_truncated: false,
+                local_truncated: outcome.termination.is_truncated(),
                 local_iterations: outcome.iterations,
                 local_evaluations: outcome.evaluations,
-                max_box_violation_angstrom: 0.0,
-                feasible: true,
-            });
+                max_box_violation_angstrom: violation,
+                feasible: violation <= search_box.feasibility_tolerance_angstrom,
+            };
             next_cid += 1;
-            telemetry.candidates_admitted += 1;
+            telemetry.maximum_local_box_violation =
+                telemetry.maximum_local_box_violation.max(violation);
+            if !candidate.feasible {
+                telemetry.candidates_infeasible += 1;
+                continue;
+            }
+            telemetry
+                .first_feasible_proposal
+                .get_or_insert(telemetry.proposals_total);
+            if global_best_energy.is_none_or(|best| vina < best.search_objective) {
+                global_best_energy = Some(outcome.energy);
+            }
+            if admit(&mut pool, candidate) {
+                telemetry.candidates_admitted += 1;
+            }
         }
         proposal_round += 1;
-        if !made_progress {
-            break;
-        }
     }
 
-    // Keep bounded candidate pool before greedy diversity clustering
-    pool.sort_by(|a, b| {
-        a.energy
-            .search_objective
-            .total_cmp(&b.energy.search_objective)
-            .then_with(|| a.candidate_id.cmp(&b.candidate_id))
-    });
-    pool.truncate(512);
-
-    let cluster_modes = cfg
-        .pool_modes
-        .map_or(cfg.num_modes, |p| p.max(cfg.num_modes));
-    let clustered = cluster_top_k(
-        &pool,
-        &ClusteringConfig {
-            max_modes: cluster_modes,
-            rmsd_cutoff: cfg.rmsd_cutoff,
-            ..ClusteringConfig::default()
-        },
-    )
-    .map_err(|_| SearchError::InvalidConfig("clustering error"))?;
+    telemetry.total_evaluations = telemetry.search_work();
+    telemetry.candidates_archived = pool.len();
+    let clustered = cluster_top_k(&pool, &clustering)?;
     telemetry.candidates_clustered = clustered.len();
 
     Ok(AdaptiveSearchResult {
@@ -558,7 +795,477 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mc_search::PoseEvaluation;
+    use crate::mc_search::{LocalTermination, PoseEvaluation};
+    use fd_core::EvalError;
+    use std::cell::Cell;
+
+    type Score = fn(&[Vec3], PoseEnergy) -> f64;
+
+    struct Probe {
+        calls: Cell<usize>,
+        heavy: Vec<usize>,
+        deny_first: bool,
+        fail_at: Option<usize>,
+        sample: fn(usize, &Pose) -> Result<PoseEvaluation, EvalError>,
+    }
+
+    impl PoseSearchEvaluator for Probe {
+        fn active_torsions(&self) -> usize {
+            0
+        }
+
+        fn heavy_atom_indices(&self) -> &[usize] {
+            &self.heavy
+        }
+
+        fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+            let call = self.calls.get() + 1;
+            self.calls.set(call);
+            if self.fail_at == Some(call) {
+                return Err(EvalError::InvalidInput("fixture failure"));
+            }
+            (self.sample)(call, pose)
+        }
+
+        fn evaluate_pose_counted(&self, pose: &Pose) -> (Result<PoseEvaluation, EvalError>, bool) {
+            if self.deny_first && self.calls.get() == 0 {
+                self.calls.set(1);
+                return (Err(EvalError::InvalidInput("denied")), false);
+            }
+            (self.evaluate_pose(pose), true)
+        }
+    }
+
+    fn flat_evaluation(pose: &Pose) -> PoseEvaluation {
+        PoseEvaluation {
+            energy: PoseEnergy::default(),
+            atom_coords: vec![pose.translation],
+            param_gradient: vec![0.0; 6],
+        }
+    }
+
+    fn probe() -> Probe {
+        Probe {
+            calls: Cell::new(0),
+            heavy: vec![0],
+            deny_first: false,
+            fail_at: None,
+            sample: |_, pose| Ok(flat_evaluation(pose)),
+        }
+    }
+
+    fn small_config() -> AdaptiveSearchConfig {
+        AdaptiveSearchConfig {
+            num_chains: 1,
+            max_evaluations: 4,
+            full_local_evals: 1,
+            rmsd_cutoff: 0.0,
+            ..Default::default()
+        }
+    }
+
+    fn bounds() -> SearchBoxBounds {
+        SearchBoxBounds::new(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap()
+    }
+
+    #[test]
+    fn zero_fast_budget_rejected_before_search() {
+        let eval = probe();
+        let cfg = AdaptiveSearchConfig {
+            fast_local_evals: Some(0),
+            ..small_config()
+        };
+        assert!(matches!(
+            run_adaptive_search(&eval, &bounds(), &cfg, None::<Score>),
+            Err(SearchError::InvalidConfig(_))
+        ));
+        assert_eq!(eval.calls.get(), 0);
+    }
+
+    #[test]
+    fn rejects_invalid_configuration_before_work() {
+        let eval = probe();
+        let mut cfg = small_config();
+        cfg.clash_filter_threshold = Some(-1.0);
+        for invalid in [
+            AdaptiveSearchConfig {
+                num_chains: 0,
+                ..cfg.clone()
+            },
+            AdaptiveSearchConfig {
+                max_evaluations: 0,
+                ..cfg.clone()
+            },
+            AdaptiveSearchConfig {
+                num_chains: 5,
+                ..cfg.clone()
+            },
+            AdaptiveSearchConfig {
+                full_local_evals: 0,
+                ..cfg.clone()
+            },
+            AdaptiveSearchConfig {
+                mc_temperature: f64::NAN,
+                ..cfg.clone()
+            },
+            AdaptiveSearchConfig {
+                translation_step: f64::INFINITY,
+                ..cfg.clone()
+            },
+            AdaptiveSearchConfig {
+                clash_filter_threshold: Some(f64::NAN),
+                ..cfg.clone()
+            },
+            AdaptiveSearchConfig {
+                promotion_margin: f64::NAN,
+                ..cfg.clone()
+            },
+            AdaptiveSearchConfig {
+                num_modes: 0,
+                ..cfg.clone()
+            },
+            AdaptiveSearchConfig {
+                pool_modes: Some(0),
+                ..cfg.clone()
+            },
+            AdaptiveSearchConfig {
+                initial_torsions: Some(vec![vec![0.0]]),
+                ..cfg.clone()
+            },
+        ] {
+            assert!(run_adaptive_search(&eval, &bounds(), &invalid, None::<Score>).is_err());
+            assert_eq!(eval.calls.get(), 0, "{invalid:?}");
+        }
+        cfg.local_opt.max_line_search_steps = 0;
+        assert!(run_adaptive_search(&eval, &bounds(), &cfg, None::<Score>).is_err());
+        assert_eq!(eval.calls.get(), 0);
+    }
+
+    #[test]
+    fn denied_calls_stop_without_retry() {
+        for screen in [None, Some(1.0)] {
+            let eval = Probe {
+                deny_first: true,
+                ..probe()
+            };
+            let cfg = AdaptiveSearchConfig {
+                clash_filter_threshold: screen,
+                ..small_config()
+            };
+            assert!(run_adaptive_search(&eval, &bounds(), &cfg, None::<Score>).is_err());
+            assert_eq!(eval.calls.get(), 1);
+        }
+    }
+
+    #[test]
+    fn nonfinite_trial_is_not_a_successful_local_solve() {
+        let eval = Probe {
+            sample: |call, pose| {
+                let mut ev = flat_evaluation(pose);
+                ev.param_gradient[0] = 1.0;
+                if call == 2 {
+                    ev.atom_coords[0].x = f64::INFINITY;
+                }
+                Ok(ev)
+            },
+            ..probe()
+        };
+        let cfg = AdaptiveSearchConfig {
+            full_local_evals: 2,
+            ..small_config()
+        };
+        assert!(run_adaptive_search(&eval, &bounds(), &cfg, None::<Score>).is_err());
+        assert_eq!(eval.calls.get(), 2);
+    }
+
+    #[test]
+    fn rejects_invalid_acceptance_parameters_before_work() {
+        for mode in [
+            AcceptanceMode::EmpiricalOnly { temperature: 0.0 },
+            AcceptanceMode::Mixed {
+                alpha: -0.1,
+                temperature: 1.0,
+            },
+            AcceptanceMode::Mixed {
+                alpha: 0.5,
+                temperature: f64::INFINITY,
+            },
+        ] {
+            let eval = probe();
+            let cfg = AdaptiveSearchConfig {
+                acceptance_mode: mode,
+                ..small_config()
+            };
+            assert!(run_adaptive_search(
+                &eval,
+                &bounds(),
+                &cfg,
+                Some(|_: &[Vec3], _: PoseEnergy| 0.0)
+            )
+            .is_err());
+            assert_eq!(eval.calls.get(), 0);
+        }
+    }
+
+    #[test]
+    fn rejects_missing_or_nonfinite_empirical_scores() {
+        for mode in [
+            AcceptanceMode::EmpiricalOnly { temperature: 1.0 },
+            AcceptanceMode::Mixed {
+                alpha: 0.5,
+                temperature: 1.0,
+            },
+            AcceptanceMode::LateMixed {
+                alpha: 0.0,
+                after_evals: 1,
+            },
+        ] {
+            let eval = probe();
+            let cfg = AdaptiveSearchConfig {
+                acceptance_mode: mode,
+                ..small_config()
+            };
+            assert!(run_adaptive_search(&eval, &bounds(), &cfg, None::<Score>).is_err());
+            assert_eq!(eval.calls.get(), 0);
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(run_adaptive_search(
+                    &eval,
+                    &bounds(),
+                    &cfg,
+                    Some(|_: &[Vec3], _: PoseEnergy| value)
+                )
+                .is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn errors_propagate_at_screen_fast_full_and_audit() {
+        for (screen, fast, audit, fail_at) in [
+            (None, None, 0, 1),
+            (Some(1.0), None, 0, 1),
+            (None, Some(1), 0, 1),
+            (None, Some(1), 0, 2),
+            (Some(-1.0), None, 1, 2),
+        ] {
+            let eval = Probe {
+                fail_at: Some(fail_at),
+                ..probe()
+            };
+            let cfg = AdaptiveSearchConfig {
+                clash_filter_threshold: screen,
+                fast_local_evals: fast,
+                audit_clash_sample_every: audit,
+                audit_reserve: audit,
+                ..small_config()
+            };
+            assert_eq!(
+                run_adaptive_search(&eval, &bounds(), &cfg, None::<Score>).unwrap_err(),
+                SearchError::Evaluation(EvalError::InvalidInput("fixture failure"))
+            );
+            assert_eq!(eval.calls.get(), fail_at);
+        }
+    }
+
+    #[test]
+    fn rejects_nonfinite_screen_and_invalid_heavy_indices() {
+        let cfg = AdaptiveSearchConfig {
+            clash_filter_threshold: Some(1.0),
+            ..small_config()
+        };
+        let eval = Probe {
+            sample: |_, pose| {
+                let mut ev = flat_evaluation(pose);
+                ev.energy.intramolecular = f64::NAN;
+                Ok(ev)
+            },
+            ..probe()
+        };
+        assert!(run_adaptive_search(&eval, &bounds(), &cfg, None::<Score>).is_err());
+        assert_eq!(eval.calls.get(), 1);
+        let eval = Probe {
+            heavy: vec![0, 1],
+            ..probe()
+        };
+        assert!(run_adaptive_search(&eval, &bounds(), &small_config(), None::<Score>).is_err());
+        assert_eq!(eval.calls.get(), 1);
+    }
+
+    #[test]
+    fn audits_obey_hard_cap_even_on_last_screen() {
+        for limit in 1..=5 {
+            let eval = probe();
+            let cfg = AdaptiveSearchConfig {
+                max_evaluations: limit,
+                clash_filter_threshold: Some(-1.0),
+                audit_clash_sample_every: 1,
+                audit_reserve: limit / 2,
+                ..small_config()
+            };
+            let result = run_adaptive_search(&eval, &bounds(), &cfg, None::<Score>).unwrap();
+            assert_eq!(eval.calls.get(), limit);
+            assert_eq!(result.telemetry.total_evaluations, limit);
+            assert_eq!(result.telemetry.clash_audit_checked, limit / 2);
+            assert_eq!(result.telemetry.clash_audit_evaluations, limit / 2);
+            assert_eq!(
+                result.telemetry.clash_audit_recovered_better_than_best, 0,
+                "audit without an incumbent cannot be an improvement"
+            );
+            assert_eq!(result.telemetry.screen_evaluations, limit.div_ceil(2));
+            assert_eq!(result.telemetry.full_evaluations, 0);
+        }
+    }
+
+    #[test]
+    fn fixed_audit_reserve_does_not_change_search_or_acceptance() {
+        let mut cfg = AdaptiveSearchConfig {
+            max_evaluations: 128,
+            audit_reserve: 20,
+            clash_filter_threshold: Some(0.0),
+            ..small_config()
+        };
+        let run = |settings: &AdaptiveSearchConfig| {
+            let eval = Probe {
+                sample: |_, pose| {
+                    let mut ev = flat_evaluation(pose);
+                    // Alternate narrow allowed/blocked strips across the box.
+                    ev.energy.search_objective = (pose.translation.x * 20.0).sin();
+                    Ok(ev)
+                },
+                ..probe()
+            };
+            run_adaptive_search(&eval, &bounds(), settings, None::<Score>).unwrap()
+        };
+        let off = run(&cfg);
+        cfg.audit_clash_sample_every = 1;
+        let on = run(&cfg);
+        assert_eq!(off.telemetry.clash_audit_evaluations, 0);
+        assert!(on.telemetry.clash_audit_evaluations > 0);
+        assert!(on.telemetry.total_evaluations <= 128);
+        assert_eq!(on.telemetry.proposals_total, off.telemetry.proposals_total);
+        assert_eq!(on.telemetry.accepted, off.telemetry.accepted);
+        assert!(!on.candidates.is_empty());
+        assert_eq!(on.candidates, off.candidates);
+    }
+
+    #[test]
+    fn empirical_and_local_work_fit_one_cap() {
+        let eval = probe();
+        let callbacks = Cell::new(0);
+        let cfg = AdaptiveSearchConfig {
+            max_evaluations: 8,
+            clash_filter_threshold: Some(1.0),
+            fast_local_evals: Some(1),
+            acceptance_mode: AcceptanceMode::EmpiricalOnly { temperature: 1.0 },
+            ..small_config()
+        };
+        let res = run_adaptive_search(
+            &eval,
+            &bounds(),
+            &cfg,
+            Some(|_: &[Vec3], _: PoseEnergy| {
+                callbacks.set(callbacks.get() + 1);
+                0.0
+            }),
+        )
+        .unwrap();
+        let t = res.telemetry;
+        assert_eq!(eval.calls.get() + callbacks.get(), cfg.max_evaluations);
+        assert_eq!(t.total_evaluations, cfg.max_evaluations);
+        assert_eq!(t.final_evaluations, 0);
+        assert_eq!(
+            (
+                t.screen_evaluations,
+                t.fast_evaluations,
+                t.full_evaluations,
+                t.empirical_evaluations
+            ),
+            (2, 2, 2, 2)
+        );
+    }
+
+    #[test]
+    fn retains_only_feasible_heavy_atoms_with_measured_violation() {
+        let eval = Probe {
+            sample: |call, pose| {
+                let mut ev = flat_evaluation(pose);
+                let excess = if call == 1 { 2.0 } else { 0.125 };
+                ev.atom_coords = vec![Vec3::new(5.0 + excess, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0)];
+                ev.energy.search_objective = -excess;
+                Ok(ev)
+            },
+            ..probe()
+        };
+        let mut box_bounds = bounds();
+        box_bounds.feasibility_tolerance_angstrom = 0.125;
+        let res = run_adaptive_search(&eval, &box_bounds, &small_config(), None::<Score>).unwrap();
+        assert_eq!(res.candidates.len(), 3);
+        assert_eq!(res.telemetry.candidates_infeasible, 1);
+        assert_eq!(res.best_energy.unwrap().search_objective, -0.125);
+        assert!(res
+            .candidates
+            .iter()
+            .all(|c| c.feasible && c.max_box_violation_angstrom == 0.125));
+    }
+
+    #[test]
+    fn promoted_candidate_counts_both_local_passes() {
+        let eval = probe();
+        let cfg = AdaptiveSearchConfig {
+            max_evaluations: 2,
+            fast_local_evals: Some(1),
+            ..small_config()
+        };
+        let res = run_adaptive_search(&eval, &bounds(), &cfg, None::<Score>).unwrap();
+        assert_eq!(res.candidates.len(), 1);
+        assert_eq!(res.candidates[0].local_evaluations, 2);
+        assert_eq!(res.telemetry.fast_evaluations, 1);
+        assert_eq!(res.telemetry.full_evaluations, 1);
+    }
+
+    #[test]
+    fn reports_actual_local_truncation() {
+        let eval = Probe {
+            sample: |_, pose| {
+                let mut ev = flat_evaluation(pose);
+                ev.param_gradient[0] = 1.0;
+                Ok(ev)
+            },
+            ..probe()
+        };
+        let res = run_adaptive_search(&eval, &bounds(), &small_config(), None::<Score>).unwrap();
+        for c in res.candidates {
+            assert_eq!(c.local_termination, LocalTermination::MaximumEvaluations);
+            assert!(c.local_truncated);
+        }
+    }
+
+    #[test]
+    fn archive_retains_best_512_with_stable_ties() {
+        let eval = Probe {
+            sample: |call, pose| {
+                let mut ev = flat_evaluation(pose);
+                ev.atom_coords = vec![Vec3::ZERO];
+                ev.energy.search_objective = if call == 520 { -1.0 } else { 0.0 };
+                Ok(ev)
+            },
+            ..probe()
+        };
+        let cfg = AdaptiveSearchConfig {
+            max_evaluations: 520,
+            num_modes: 520,
+            ..small_config()
+        };
+        let res = run_adaptive_search(&eval, &bounds(), &cfg, None::<Score>).unwrap();
+        assert_eq!(res.candidates.len(), 512);
+        assert_eq!(res.telemetry.candidates_archived, 512);
+        assert_eq!(res.candidates[0].candidate_id, 520);
+        assert!(res.candidates[1..]
+            .iter()
+            .map(|c| c.candidate_id)
+            .eq(1..=511));
+        assert_eq!(res.telemetry.candidates_admitted, 513);
+    }
 
     struct QuadraticEval {
         box_bounds: SearchBoxBounds,
@@ -677,6 +1384,9 @@ mod tests {
         )
         .unwrap();
         cfg.acceptance_mode = AcceptanceMode::VinaOnly;
+        // Match the grid work for this trajectory control. The late arm also
+        // pays for its callbacks, even at zero empirical weight.
+        cfg.max_evaluations = control.telemetry.full_evaluations;
         let vina =
             run_adaptive_search(&eval, &bounds, &cfg, None::<fn(&[Vec3], PoseEnergy) -> f64>)
                 .unwrap();

@@ -95,18 +95,15 @@ impl PoseSelectionOptions {
 }
 
 pub fn shift_pose_to_kinematics(system: &MolecularSystem, pose: &Pose) -> Pose {
-    Pose {
-        translation: pose.translation - system.kinematics.pivot_ref(),
-        orientation: pose.orientation,
-        torsions: pose.torsions.clone(),
-    }
+    system.kinematics.world_pose_to_kinematics(pose)
+}
+
+pub fn shift_pose_from_kinematics(system: &MolecularSystem, pose: &Pose) -> Pose {
+    system.kinematics.kinematics_pose_to_world(pose)
 }
 
 fn shift_pose_into(system: &MolecularSystem, pose: &Pose, out: &mut Pose) {
-    out.translation = pose.translation - system.kinematics.pivot_ref();
-    out.orientation = pose.orientation;
-    out.torsions.clear();
-    out.torsions.extend_from_slice(&pose.torsions);
+    system.kinematics.world_pose_to_kinematics_into(pose, out);
 }
 
 pub fn to_pose_evaluation(eval: fd_scoring::MolecularEvaluation) -> PoseEvaluation {
@@ -909,8 +906,7 @@ fn solve_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
         ));
     }
     let pivot = system.kinematics.pivot_ref();
-    let mut base = start.clone();
-    base.translation = base.translation - pivot;
+    let base = shift_pose_to_kinematics(system, start);
     let chart = LocalChart::new(base)?;
     let dim = chart.dimension();
     let zeros_fallback;
@@ -1317,6 +1313,140 @@ mod tests {
                 fast_direct.observed_evaluations.get(),
                 legacy_direct.calls.get()
             );
+        }
+    }
+
+    #[test]
+    fn world_pose_conversions_restore_coords_gradients_and_box_across_four_complexes() {
+        use fd_chem::{build_molecular_system, load_prepared_molecule};
+        use fd_scoring::{SearchBox, VinaPairScorer};
+        use std::fs;
+        use std::path::PathBuf;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes");
+        let load_box = |path: &std::path::Path| -> SearchBox {
+            let text = fs::read_to_string(path).unwrap();
+            let nums = |key: &str| -> [f64; 3] {
+                let start = text.find(key).unwrap();
+                let lb = text[start..].find('[').unwrap() + start + 1;
+                let rb = text[lb..].find(']').unwrap() + lb;
+                let vals: Vec<f64> = text[lb..rb]
+                    .split(',')
+                    .map(|s| s.trim().parse::<f64>().unwrap())
+                    .collect();
+                [vals[0], vals[1], vals[2]]
+            };
+            let c = nums("\"center\"");
+            let s = nums("\"size\"");
+            SearchBox::new(Vec3::new(c[0], c[1], c[2]), Vec3::new(s[0], s[1], s[2])).unwrap()
+        };
+
+        for name in ["10gs", "1hsg", "1stp", "3ptb"] {
+            let dir = root.join(name);
+            let receptor = load_prepared_molecule(&dir.join("receptor.fdmol")).unwrap();
+            let ligand = load_prepared_molecule(&dir.join("ligand.fdmol")).unwrap();
+            let search_box = load_box(&dir.join("box.json"));
+            let system =
+                build_molecular_system(&receptor, &ligand, search_box, VinaPairScorer::default())
+                    .unwrap();
+            let grid = ReceptorGrid::build(
+                &system,
+                &receptor.provenance.input_sha256,
+                &receptor.provenance.typing_policy,
+                0.5,
+            )
+            .unwrap();
+            let heavy = heavy_atom_indices(&ligand);
+            let grid_eval = CpuGridEvaluator::new(&system, &grid, &heavy, 1);
+            let direct_eval = CpuDirectEvaluator::new(&system, &heavy);
+            let pivot = system.kinematics.pivot_ref();
+            let n_tors = system.kinematics.joints().len();
+
+            // 1. Crystal identity world pose restores exact reference coordinates with zero box penalty.
+            let crystal_world = Pose {
+                translation: pivot,
+                orientation: UnitQuaternion::IDENTITY,
+                torsions: vec![0.0; n_tors],
+            };
+            let crystal_kin = shift_pose_to_kinematics(&system, &crystal_world);
+            assert_eq!(crystal_kin.translation, Vec3::ZERO);
+            assert_eq!(
+                shift_pose_from_kinematics(&system, &crystal_kin),
+                crystal_world
+            );
+            let g_crys = grid_eval.evaluate_pose(&crystal_world).unwrap();
+            let d_crys = direct_eval.evaluate_pose(&crystal_world).unwrap();
+            assert_eq!(g_crys.atom_coords, system.kinematics.reference_coords());
+            assert_eq!(d_crys.atom_coords, system.kinematics.reference_coords());
+            assert_eq!(g_crys.energy.box_penalty, 0.0);
+            assert_eq!(d_crys.energy.box_penalty, 0.0);
+
+            // 2. Nonzero translation + rotation + torsion + boundary pose:
+            //    world-frame round-trip and finite-difference gradient check.
+            let max_x_offset = system
+                .ligand_sites
+                .iter()
+                .map(|s| system.kinematics.reference_coords()[s.atom_index].x - pivot.x)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let poses = [
+                Pose {
+                    translation: search_box.center + Vec3::new(0.45, -0.35, 0.25),
+                    orientation: UnitQuaternion::from_rotation_vector(Vec3::new(0.30, -0.25, 0.20))
+                        .unwrap(),
+                    torsions: (0..n_tors)
+                        .map(|i| wrap_angle_pi(0.18 * ((i % 4) as f64 - 1.5)).unwrap())
+                        .collect(),
+                },
+                Pose {
+                    translation: Vec3::new(
+                        search_box.max_corner().x - max_x_offset + 0.4,
+                        search_box.center.y,
+                        search_box.center.z,
+                    ),
+                    orientation: UnitQuaternion::IDENTITY,
+                    torsions: vec![0.0; n_tors],
+                },
+            ];
+            let h = 1e-6;
+            for (idx, pose) in poses.iter().enumerate() {
+                let shifted = shift_pose_to_kinematics(&system, pose);
+                let restored = shift_pose_from_kinematics(&system, &shifted);
+                assert!((restored.translation - pose.translation).norm() < 1e-13);
+
+                let ev_direct = direct_eval.evaluate_pose(pose).unwrap();
+                let ev_grid = grid_eval.evaluate_pose(pose).unwrap();
+                assert_eq!(ev_direct.atom_coords, ev_grid.atom_coords);
+                if idx == 1 {
+                    assert!(ev_direct.energy.box_penalty > 0.0);
+                    assert!(ev_grid.energy.box_penalty > 0.0);
+                }
+
+                // Check world-frame tangent gradients against central finite differences.
+                for d in 0..pose.dof() {
+                    let mut dp = vec![0.0; pose.dof()];
+                    dp[d] = h;
+                    let mut dm = vec![0.0; pose.dof()];
+                    dm[d] = -h;
+                    let ep = direct_eval
+                        .evaluate_pose(&pose.retract(&dp).unwrap())
+                        .unwrap()
+                        .energy
+                        .search_objective;
+                    let em = direct_eval
+                        .evaluate_pose(&pose.retract(&dm).unwrap())
+                        .unwrap()
+                        .energy
+                        .search_objective;
+                    let fd = (ep - em) / (2.0 * h);
+                    let an = ev_direct.param_gradient[d];
+                    let abs = (an - fd).abs();
+                    let rel = abs / an.abs().max(fd.abs()).max(1.0);
+                    assert!(
+                        abs <= 1e-5 || rel <= 1e-5,
+                        "{name} pose {idx} dof {d}: analytic={an:.10e} fd={fd:.10e} abs={abs:.3e} rel={rel:.3e}"
+                    );
+                }
+            }
         }
     }
 }

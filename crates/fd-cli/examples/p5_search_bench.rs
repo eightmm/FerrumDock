@@ -19,16 +19,17 @@
 
 use fd_chem::descriptors::{build_receptor_chem_cache, build_static_chem_topology};
 use fd_chem::{build_molecular_system_with_profile, load_prepared_molecule, PreparedMolecule};
-use fd_cli::cpu_runtime::shift_pose_to_kinematics;
+use fd_cli::cpu_runtime::{
+    heavy_atom_indices, opt00_dof_exceeds_limit, shift_pose_to_kinematics, CpuGridEvaluator,
+};
 use fd_cli::finalization::validate_geometry;
-use fd_core::{MolecularKinematics, Pose, UnitQuaternion, Vec3};
+use fd_core::{Pose, UnitQuaternion, Vec3};
 use fd_optim::adaptive_search::{run_adaptive_search, AcceptanceMode, AdaptiveSearchConfig};
 use fd_optim::mc_search::{
     derive_stream_rng, optimize_pose_local, CandidatePose, LocalOptConfig, OptimizerVariant,
     PoseEnergy, PoseEvaluation, PoseSearchEvaluator, RngPhase, SearchBoxBounds,
 };
 use fd_optim::rmsd::{cluster_top_k, direct_rmsd, ClusteringConfig, GeometryCheckConfig};
-use fd_optim::MAX_BFGS_DIMENSION;
 use fd_scoring::empirical::{
     EmpiricalEvalScratch, EmpiricalPoseEvalScratch, EmpiricalScoringProfile, HydrogenGeometryMode,
     PreparedEmpiricalEvaluator, PreparedEmpiricalPoseEvaluator,
@@ -45,42 +46,16 @@ use std::time::Instant;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-struct GridEval<'a> {
+/// Validate and build the production single-threaded [`CpuGridEvaluator`] so P5
+/// shares the exact world-to-kinematics `pivot_ref` conversion and grid scratch
+/// path used by `dock`/`screen`.
+fn build_p5_grid_evaluator<'a>(
     system: &'a MolecularSystem,
-    eval: PreparedGridEvaluator<'a>,
-    scratch: RefCell<GridEvalScratch>,
-    heavy: Vec<usize>,
-    n_tors: usize,
-}
-
-impl<'a> PoseSearchEvaluator for GridEval<'a> {
-    fn active_torsions(&self) -> usize {
-        self.n_tors
-    }
-
-    fn heavy_atom_indices(&self) -> &[usize] {
-        &self.heavy
-    }
-
-    fn evaluate_pose(
-        &self,
-        pose: &Pose,
-    ) -> std::result::Result<PoseEvaluation, fd_core::EvalError> {
-        let shifted = shift_pose_to_kinematics(self.system, pose);
-        let mut sc = self.scratch.borrow_mut();
-        let res = self.eval.evaluate_pose_with_scratch(&shifted, &mut sc)?;
-        Ok(PoseEvaluation {
-            energy: PoseEnergy {
-                intermolecular: res.breakdown.intermolecular,
-                intramolecular: res.breakdown.intramolecular,
-                box_penalty: res.breakdown.box_penalty,
-                constraint_penalty: res.breakdown.constraint_penalty,
-                search_objective: res.breakdown.search_objective,
-            },
-            atom_coords: res.atom_coords.to_vec(),
-            param_gradient: res.param_gradient.to_vec(),
-        })
-    }
+    grid: &'a ReceptorGrid,
+    heavy: &'a [usize],
+) -> Result<CpuGridEvaluator<'a>> {
+    PreparedGridEvaluator::new(system, grid)?;
+    Ok(CpuGridEvaluator::new(system, grid, heavy, 1))
 }
 
 struct EmpPoseAdapter<'a> {
@@ -294,21 +269,9 @@ fn main() -> Result<()> {
         ScoringProfileId::Vina,
         1,
     )?;
-    let heavy_idxs: Vec<usize> = ligand
-        .atoms
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| a.element != fd_chem::Element::H)
-        .map(|(i, _)| i)
-        .collect();
+    let heavy_idxs = heavy_atom_indices(&ligand);
     let bounds = SearchBoxBounds::new(search_box.center, search_box.size)?;
-    let eval = GridEval {
-        system: &system,
-        eval: PreparedGridEvaluator::new(&system, &grid)?,
-        scratch: RefCell::new(GridEvalScratch::new()),
-        heavy: heavy_idxs.clone(),
-        n_tors: ligand.active_torsion_count,
-    };
+    let eval = build_p5_grid_evaluator(&system, &grid, &heavy_idxs)?;
 
     let h_mode = HydrogenGeometryMode::Explicit;
     let rec_cache = build_receptor_chem_cache(&receptor, h_mode, 8.0)?;
@@ -432,6 +395,8 @@ fn main() -> Result<()> {
         "S04_clash_fast_full_emp" => {
             cfg.clash_filter_threshold = Some(50.0);
             cfg.audit_clash_sample_every = 10;
+            // A fixed partition keeps audit results out of MC decisions.
+            cfg.audit_reserve = max_evals / 32;
             cfg.fast_local_evals = Some(16);
             cfg.full_local_evals = 64;
             cfg.promotion_margin = 4.0;
@@ -450,6 +415,15 @@ fn main() -> Result<()> {
         _ => return Err(format!("unknown arm '{arm}'").into()),
     };
 
+    // In the six fixed-budget P5 arms a final rerank calls both the direct
+    // evaluator and empirical scorer once per candidate. Reserve before MC;
+    // the separate wide/refinement experiments retain their own budgets.
+    let capped_post = matches!(arm, "S01_vina_mc_emp_rank" | "S04_clash_fast_full_emp");
+    if capped_post {
+        cfg.max_evaluations = max_evals
+            .checked_sub(2 * cfg.num_modes)
+            .ok_or("insufficient budget for final scoring")?;
+    }
     let emp_cb = |coords: &[Vec3], e: PoseEnergy| -> f64 {
         let base = EnergyBreakdown {
             intermolecular: e.intermolecular,
@@ -463,7 +437,7 @@ fn main() -> Result<()> {
         emp_eval
             .evaluate_energy(coords, Some(base), &mut sc)
             .map(|b| match cfg.acceptance_mode {
-                AcceptanceMode::LateMixed { .. } if !b.valid => f64::INFINITY,
+                _ if !b.valid => f64::INFINITY,
                 AcceptanceMode::LateMixed { .. } => {
                     b.empirical_total + e.box_penalty + e.constraint_penalty
                 }
@@ -476,7 +450,11 @@ fn main() -> Result<()> {
     let res = run_adaptive_search(&eval, &bounds, &cfg, use_emp_cb.then_some(emp_cb))?;
     let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
 
-    let post_evals = res.candidates.len();
+    let post_evals = if do_post_rerank {
+        res.candidates.len()
+    } else {
+        0
+    };
     let mut ranked: Vec<CandidatePose> = res.candidates;
     let mut refine_ms = 0.0_f64;
     let mut emp_refine_evals = 0usize;
@@ -499,7 +477,10 @@ fn main() -> Result<()> {
                 calls: Cell::new(0),
             };
             let mut opt_cfg = LocalOptConfig {
-                variant: if system.kinematics.joints().len() + 6 > MAX_BFGS_DIMENSION {
+                variant: if opt00_dof_exceeds_limit(
+                    OptimizerVariant::Opt00Bfgs,
+                    system.kinematics.joints().len(),
+                ) {
                     OptimizerVariant::Opt01Lbfgs
                 } else {
                     OptimizerVariant::Opt00Bfgs
@@ -595,13 +576,12 @@ fn main() -> Result<()> {
         }
     } else if do_post_rerank && !ranked.is_empty() {
         let t_ref = Instant::now();
-        let mut base_sys = system.clone();
+        let direct_eval = PreparedDirectEvaluator::new(&system)?;
+        let mut direct_sc = GridEvalScratch::new();
         let mut scored: Vec<(usize, f64)> = Vec::with_capacity(ranked.len());
         let mut sc = emp_scratch.borrow_mut();
         for (idx, c) in ranked.iter().enumerate() {
-            base_sys.kinematics =
-                MolecularKinematics::new(c.atom_coords.clone(), Vec3::ZERO, vec![])?;
-            let d = PreparedDirectEvaluator::new(&base_sys)?.evaluate_pose(&Pose::identity(0))?;
+            let d = direct_eval.evaluate_cartesian_with_scratch(&c.atom_coords, &mut direct_sc)?;
             let eb = emp_eval.evaluate_energy(&c.atom_coords, Some(d.breakdown), &mut sc)?;
             scored.push((idx, eb.empirical_total));
         }
@@ -628,26 +608,52 @@ fn main() -> Result<()> {
     // Label pass ONLY after final ordering is sealed
     let ref_heavy = load_reference_heavy_coords(dir, &ligand, &heavy_idxs)?;
     let mut first_hit = 0usize;
-    let mut top1_rmsd = f64::NAN;
-    let mut best_rmsd = f64::INFINITY;
+    let mut top1_rmsd = None;
+    let mut best_rmsd: Option<f64> = None;
     for (rk, c) in ranked.iter().enumerate() {
         let r = rmsd_heavy_coords(&c.atom_coords, &ref_heavy, &heavy_idxs);
-        if rk == 0 {
-            top1_rmsd = r;
+        if !r.is_finite() {
+            return Err("non-finite reference RMSD".into());
         }
-        if r < best_rmsd {
-            best_rmsd = r;
-        }
+        top1_rmsd.get_or_insert(r);
+        best_rmsd = Some(best_rmsd.map_or(r, |best| best.min(r)));
         if first_hit == 0 && r <= 2.0 {
             first_hit = rk + 1;
         }
     }
+    let [top1_rmsd, best_rmsd] = [top1_rmsd, best_rmsd]
+        .map(|value| value.map_or_else(|| "null".to_string(), |r| format!("{r:.4}")));
+    let reason = if ranked.is_empty() {
+        "\"empty candidate archive\""
+    } else {
+        "null"
+    };
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
     let t = res.telemetry;
+    let final_evals = if do_post_refine_evals.is_none() {
+        2 * post_evals
+    } else {
+        emp_refine_evals
+    };
+    let total = t.total_evaluations + final_evals;
+    if capped_post && total > max_evals {
+        return Err("P5 total work exceeded cap".into());
+    }
+    let first = t
+        .first_feasible_proposal
+        .map_or_else(|| "null".to_string(), |v| v.to_string());
+    let pivot_mean = t.initial_pivot_distance_sum / t.initial_pivots as f64;
     println!(
-        "{{\"arm\":\"{arm}\",\"seed\":{seed},\"max_evals\":{max_evals},\"first_hit\":{first_hit},\"top1_rmsd\":{top1_rmsd:.4},\"best_rmsd\":{best_rmsd:.4},\"modes\":{},\"total_evals\":{},\"screen_evals\":{},\"fast_evals\":{},\"full_evals\":{},\"emp_evals\":{},\"emp_refine_evals\":{emp_refine_evals},\"emp_refine_accepted\":{emp_refine_accepted},\"proposals\":{},\"clash_rejected\":{},\"clash_audit_checked\":{},\"clash_audit_better\":{},\"fast_min\":{},\"full_ref\":{},\"accepted\":{},\"admitted\":{},\"multiconf_init_ms\":{multiconf_init_ms:.2},\"search_ms\":{search_ms:.2},\"refine_ms\":{refine_ms:.2},\"total_ms\":{total_ms:.2}}}",
-        ranked.len(),
+        "{{\"arm\":\"{arm}\",\"seed\":{seed},\"max_evals\":{max_evals},\"first_feasible_proposal\":{first},\"initial_pivot_mean_distance\":{pivot_mean},\"initial_pivot_max_distance\":{},\"max_local_box_violation\":{},\"infeasible\":{},\"fast_promotions\":{},\"audit_reserve\":{},\"audit_evals\":{},\"final_evals\":{final_evals},\"search_evals\":{}, \"first_hit\":{first_hit},\"top1_rmsd\":{top1_rmsd},\"best_rmsd\":{best_rmsd},\"reason\":{reason},\"post_evals\":{post_evals},\"modes\":{},\"total_evals\":{},\"screen_evals\":{},\"fast_evals\":{},\"full_evals\":{},\"emp_evals\":{},\"emp_refine_evals\":{emp_refine_evals},\"emp_refine_accepted\":{emp_refine_accepted},\"proposals\":{},\"clash_rejected\":{},\"clash_audit_checked\":{},\"clash_audit_better\":{},\"fast_min\":{},\"full_ref\":{},\"accepted\":{},\"admitted\":{},\"multiconf_init_ms\":{multiconf_init_ms:.2},\"search_ms\":{search_ms:.2},\"refine_ms\":{refine_ms:.2},\"total_ms\":{total_ms:.2}}}",
+        t.initial_pivot_distance_max,
+        t.maximum_local_box_violation,
+        t.candidates_infeasible,
+        t.fast_promotions,
+        cfg.audit_reserve,
+        t.clash_audit_evaluations,
         t.total_evaluations,
+        ranked.len(),
+        total,
         t.screen_evaluations,
         t.fast_evaluations,
         t.full_evaluations,
@@ -662,4 +668,504 @@ fn main() -> Result<()> {
         t.candidates_admitted,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fd_cli::cpu_runtime::{shift_pose_from_kinematics, to_pose_evaluation, CpuDirectEvaluator};
+    use std::path::PathBuf;
+
+    const COMPLEXES: [&str; 4] = ["10gs", "1hsg", "1stp", "3ptb"];
+
+    fn fixture_dir(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/pdb_complexes")
+            .join(name)
+    }
+
+    fn load_box_json(path: &Path) -> SearchBox {
+        let text = fs::read_to_string(path).unwrap();
+        let nums = |key: &str| -> [f64; 3] {
+            let start = text.find(key).unwrap();
+            let bracket = text[start..].find('[').unwrap() + start + 1;
+            let end = text[bracket..].find(']').unwrap() + bracket;
+            let vals: Vec<f64> = text[bracket..end]
+                .split(',')
+                .map(|s| s.trim().parse::<f64>().unwrap())
+                .collect();
+            [vals[0], vals[1], vals[2]]
+        };
+        let c = nums("\"center\"");
+        let s = nums("\"size\"");
+        SearchBox::new(Vec3::new(c[0], c[1], c[2]), Vec3::new(s[0], s[1], s[2])).unwrap()
+    }
+
+    struct ComplexFixture {
+        receptor: PreparedMolecule,
+        ligand: PreparedMolecule,
+        search_box: SearchBox,
+        bounds: SearchBoxBounds,
+        system: MolecularSystem,
+        grid: ReceptorGrid,
+        heavy: Vec<usize>,
+    }
+
+    fn load_complex(name: &str) -> ComplexFixture {
+        let dir = fixture_dir(name);
+        let receptor = load_prepared_molecule(&dir.join("receptor.fdmol")).unwrap();
+        let ligand = load_prepared_molecule(&dir.join("ligand.fdmol")).unwrap();
+        let search_box = load_box_json(&dir.join("box.json"));
+        let system = build_molecular_system_with_profile(
+            &receptor,
+            &ligand,
+            search_box,
+            VinaPairScorer::for_profile(ScoringProfileId::Vina),
+            ScoringProfileId::Vina,
+        )
+        .unwrap();
+        let grid = ReceptorGrid::build_for_ligand_types(
+            &system,
+            &receptor.provenance.molecule_id,
+            &receptor.provenance.typing_policy,
+            0.375,
+            ScoringProfileId::Vina,
+            1,
+        )
+        .unwrap();
+        let heavy = heavy_atom_indices(&ligand);
+        let bounds = SearchBoxBounds::new(search_box.center, search_box.size).unwrap();
+        ComplexFixture {
+            receptor,
+            ligand,
+            search_box,
+            bounds,
+            system,
+            grid,
+            heavy,
+        }
+    }
+
+    fn test_poses(fx: &ComplexFixture) -> Vec<(&'static str, Pose)> {
+        let pivot = fx.system.kinematics.pivot_ref();
+        let n_tors = fx.system.kinematics.joints().len();
+        let zeros = vec![0.0; n_tors];
+        let mixed_torsions: Vec<f64> = (0..n_tors)
+            .map(|i| {
+                let raw = match i % 4 {
+                    0 => 0.45,
+                    1 => -1.15,
+                    2 => std::f64::consts::PI - 0.12,
+                    _ => -std::f64::consts::PI + 0.18,
+                };
+                fd_core::wrap_angle_pi(raw).unwrap()
+            })
+            .collect();
+        let boundary_torsions: Vec<f64> = (0..n_tors)
+            .map(|i| fd_core::wrap_angle_pi(0.25 * (i as f64 + 1.0)).unwrap())
+            .collect();
+        vec![
+            (
+                "crystal_identity",
+                Pose {
+                    translation: pivot,
+                    orientation: UnitQuaternion::IDENTITY,
+                    torsions: zeros.clone(),
+                },
+            ),
+            ("world_origin_identity", Pose::identity(n_tors)),
+            (
+                "nonzero_translation",
+                Pose {
+                    translation: fx.search_box.center + Vec3::new(1.25, -0.85, 0.60),
+                    orientation: UnitQuaternion::IDENTITY,
+                    torsions: zeros.clone(),
+                },
+            ),
+            (
+                "nonzero_rotation",
+                Pose {
+                    translation: pivot,
+                    orientation: UnitQuaternion::from_rotation_vector(Vec3::new(0.60, -0.45, 0.35))
+                        .unwrap(),
+                    torsions: zeros,
+                },
+            ),
+            (
+                "nonzero_translation_rotation_torsion",
+                Pose {
+                    translation: fx.search_box.center + Vec3::new(-0.70, 0.90, -0.50),
+                    orientation: UnitQuaternion::from_rotation_vector(Vec3::new(
+                        -0.40, 0.75, -0.55,
+                    ))
+                    .unwrap(),
+                    torsions: mixed_torsions,
+                },
+            ),
+            (
+                "box_face_boundary",
+                Pose {
+                    translation: fx.search_box.max_corner(),
+                    orientation: UnitQuaternion::from_rotation_vector(Vec3::new(0.25, 0.30, -0.20))
+                        .unwrap(),
+                    torsions: boundary_torsions.clone(),
+                },
+            ),
+            (
+                "outside_box_boundary",
+                Pose {
+                    translation: fx.search_box.max_corner() + Vec3::new(1.50, -0.50, 0.75),
+                    orientation: UnitQuaternion::from_rotation_vector(Vec3::new(-0.35, 0.20, 0.50))
+                        .unwrap(),
+                    torsions: boundary_torsions,
+                },
+            ),
+        ]
+    }
+
+    fn max_coord_diff(a: &[Vec3], b: &[Vec3]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (*x - *y).norm())
+            .fold(0.0_f64, f64::max)
+    }
+
+    fn rmsd_all(a: &[Vec3], b: &[Vec3]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let sum: f64 = a.iter().zip(b).map(|(x, y)| (*x - *y).norm_sq()).sum();
+        (sum / a.len() as f64).sqrt()
+    }
+
+    fn max_grad_diff(a: &[f64], b: &[f64]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0_f64, f64::max)
+    }
+
+    fn assert_pose_eval_bit_exact(label: &str, actual: &PoseEvaluation, expected: &PoseEvaluation) {
+        assert_eq!(
+            actual.energy.intermolecular.to_bits(),
+            expected.energy.intermolecular.to_bits(),
+            "{label}: intermolecular mismatch ({} vs {})",
+            actual.energy.intermolecular,
+            expected.energy.intermolecular
+        );
+        assert_eq!(
+            actual.energy.intramolecular.to_bits(),
+            expected.energy.intramolecular.to_bits(),
+            "{label}: intramolecular mismatch ({} vs {})",
+            actual.energy.intramolecular,
+            expected.energy.intramolecular
+        );
+        assert_eq!(
+            actual.energy.box_penalty.to_bits(),
+            expected.energy.box_penalty.to_bits(),
+            "{label}: box_penalty mismatch ({} vs {})",
+            actual.energy.box_penalty,
+            expected.energy.box_penalty
+        );
+        assert_eq!(
+            actual.energy.constraint_penalty.to_bits(),
+            expected.energy.constraint_penalty.to_bits(),
+            "{label}: constraint_penalty mismatch"
+        );
+        assert_eq!(
+            actual.energy.search_objective.to_bits(),
+            expected.energy.search_objective.to_bits(),
+            "{label}: search_objective mismatch ({} vs {})",
+            actual.energy.search_objective,
+            expected.energy.search_objective
+        );
+        assert_eq!(actual.atom_coords.len(), expected.atom_coords.len());
+        for (i, (a, e)) in actual
+            .atom_coords
+            .iter()
+            .zip(&expected.atom_coords)
+            .enumerate()
+        {
+            assert_eq!(
+                (a.x.to_bits(), a.y.to_bits(), a.z.to_bits()),
+                (e.x.to_bits(), e.y.to_bits(), e.z.to_bits()),
+                "{label}: atom {i} coord mismatch ({a:?} vs {e:?})"
+            );
+        }
+        assert_eq!(actual.param_gradient.len(), expected.param_gradient.len());
+        for (i, (a, e)) in actual
+            .param_gradient
+            .iter()
+            .zip(&expected.param_gradient)
+            .enumerate()
+        {
+            assert_eq!(
+                a.to_bits(),
+                e.to_bits(),
+                "{label}: grad dof {i} mismatch ({a} vs {e})"
+            );
+        }
+    }
+
+    #[test]
+    fn p5_grid_eval_matches_production_cpu_grid_evaluator_on_real_complexes() {
+        for name in COMPLEXES {
+            let fx = load_complex(name);
+            let p5_eval = build_p5_grid_evaluator(&fx.system, &fx.grid, &fx.heavy).unwrap();
+            let prod_eval = CpuGridEvaluator::new(&fx.system, &fx.grid, &fx.heavy, 1);
+            assert!(p5_eval.prepared.is_some() && prod_eval.prepared.is_some());
+
+            for (case, pose) in test_poses(&fx) {
+                let tag = format!("{name}/{case}");
+                let p5_res = p5_eval.evaluate_pose(&pose).unwrap();
+                let prod_res = prod_eval.evaluate_pose(&pose).unwrap();
+                let shifted = shift_pose_to_kinematics(&fx.system, &pose);
+                let checked_res =
+                    to_pose_evaluation(fx.system.evaluate_grid(&fx.grid, &shifted).unwrap());
+                assert_pose_eval_bit_exact(&tag, &p5_res, &prod_res);
+                assert_pose_eval_bit_exact(&format!("{tag}/checked"), &p5_res, &checked_res);
+
+                let restored = shift_pose_from_kinematics(&fx.system, &shifted);
+                assert!(
+                    (restored.translation - pose.translation).norm() < 1e-13,
+                    "{tag}: world-kinematics round-trip drift"
+                );
+
+                let p5_heavy: Vec<Vec3> = fx.heavy.iter().map(|&i| p5_res.atom_coords[i]).collect();
+                let prod_heavy: Vec<Vec3> =
+                    fx.heavy.iter().map(|&i| prod_res.atom_coords[i]).collect();
+                assert_eq!(
+                    fx.bounds.max_violation(&p5_heavy).to_bits(),
+                    fx.bounds.max_violation(&prod_heavy).to_bits(),
+                    "{tag}: box violation mismatch"
+                );
+
+                if case == "crystal_identity" {
+                    let ref_err = max_coord_diff(
+                        &p5_res.atom_coords,
+                        fx.system.kinematics.reference_coords(),
+                    );
+                    assert!(
+                        ref_err == 0.0,
+                        "{tag}: crystal identity failed to restore reference coords: max_err={ref_err}"
+                    );
+                    assert_eq!(
+                        p5_res.energy.box_penalty, 0.0,
+                        "{tag}: nonzero crystal box penalty"
+                    );
+                    assert_eq!(fx.bounds.max_violation(&p5_heavy), 0.0);
+                }
+                if case == "outside_box_boundary" {
+                    assert!(
+                        p5_res.energy.box_penalty > 0.0,
+                        "{tag}: expected positive box penalty outside box"
+                    );
+                    assert!(fx.bounds.max_violation(&p5_heavy) > 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn p5_empirical_adapter_and_refine_match_production_on_real_complexes() {
+        let h_mode = HydrogenGeometryMode::Explicit;
+        for name in COMPLEXES {
+            let fx = load_complex(name);
+            let rec_cache = build_receptor_chem_cache(&fx.receptor, h_mode, 8.0).unwrap();
+            let lig_topo = build_static_chem_topology(&fx.ligand, h_mode).unwrap();
+            let emp_pose_eval = PreparedEmpiricalPoseEvaluator::new(
+                &fx.system,
+                &rec_cache,
+                &lig_topo,
+                EmpiricalScoringProfile::core_v1(),
+                h_mode,
+            )
+            .unwrap();
+            let adapter = EmpPoseAdapter {
+                eval: &emp_pose_eval,
+                heavy: &fx.heavy,
+                scratch: RefCell::new(EmpiricalPoseEvalScratch::new(&lig_topo)),
+                calls: Cell::new(0),
+            };
+            let mut prod_sc = EmpiricalPoseEvalScratch::new(&lig_topo);
+
+            for (case, pose) in test_poses(&fx) {
+                let tag = format!("{name}/emp/{case}");
+                let actual = adapter.evaluate_pose(&pose).unwrap();
+                let shifted = shift_pose_to_kinematics(&fx.system, &pose);
+                let prod = emp_pose_eval
+                    .evaluate_pose_with_scratch(&shifted, &mut prod_sc)
+                    .unwrap();
+                let expected = PoseEvaluation {
+                    energy: PoseEnergy {
+                        intermolecular: prod.direct_breakdown.intermolecular,
+                        intramolecular: prod.direct_breakdown.intramolecular,
+                        box_penalty: prod.direct_breakdown.box_penalty,
+                        constraint_penalty: prod.direct_breakdown.constraint_penalty,
+                        search_objective: prod.total_objective,
+                    },
+                    atom_coords: prod.atom_coords,
+                    param_gradient: prod.param_gradient,
+                };
+                assert_pose_eval_bit_exact(&tag, &actual, &expected);
+
+                // Verify direct-mode Cartesian rerank matches production CpuDirectEvaluator.
+                let direct_prod = CpuDirectEvaluator::new(&fx.system, &fx.heavy)
+                    .evaluate_pose(&pose)
+                    .unwrap();
+                let mut direct_sc = GridEvalScratch::new();
+                let direct_cart = PreparedDirectEvaluator::new(&fx.system)
+                    .unwrap()
+                    .evaluate_cartesian_with_scratch(&actual.atom_coords, &mut direct_sc)
+                    .unwrap();
+                assert_eq!(
+                    direct_cart.breakdown.intermolecular.to_bits(),
+                    direct_prod.energy.intermolecular.to_bits(),
+                    "{tag}: direct Cartesian inter mismatch"
+                );
+                assert_eq!(
+                    direct_cart.breakdown.intramolecular.to_bits(),
+                    direct_prod.energy.intramolecular.to_bits(),
+                    "{tag}: direct Cartesian intra mismatch"
+                );
+                assert_eq!(
+                    direct_cart.breakdown.box_penalty.to_bits(),
+                    direct_prod.energy.box_penalty.to_bits(),
+                    "{tag}: direct Cartesian box_penalty mismatch"
+                );
+            }
+
+            // World-frame finite-difference gradient verification through EmpPoseAdapter
+            // (detects any missing or double pivot_ref conversion in lever arms or coords).
+            let fd_pose = Pose {
+                translation: fx.system.kinematics.pivot_ref() + Vec3::new(0.25, -0.20, 0.15),
+                orientation: UnitQuaternion::from_rotation_vector(Vec3::new(0.15, -0.10, 0.08))
+                    .unwrap(),
+                torsions: (0..fx.system.kinematics.joints().len())
+                    .map(|i| 0.05 * ((i % 3) as f64 - 1.0))
+                    .collect(),
+            };
+            let base_eval = adapter.evaluate_pose(&fd_pose).unwrap();
+            let h = 1e-6;
+            for d in 0..fd_pose.dof() {
+                let mut dp = vec![0.0; fd_pose.dof()];
+                dp[d] = h;
+                let mut dm = vec![0.0; fd_pose.dof()];
+                dm[d] = -h;
+                let ep = adapter
+                    .evaluate_pose(&fd_pose.retract(&dp).unwrap())
+                    .unwrap()
+                    .energy
+                    .search_objective;
+                let em = adapter
+                    .evaluate_pose(&fd_pose.retract(&dm).unwrap())
+                    .unwrap()
+                    .energy
+                    .search_objective;
+                let fd = (ep - em) / (2.0 * h);
+                let an = base_eval.param_gradient[d];
+                let abs = (an - fd).abs();
+                let rel = abs / an.abs().max(fd.abs()).max(1.0);
+                assert!(
+                    abs <= 1e-5 || rel <= 1e-5,
+                    "{name}/emp_fd dof {d}: analytic={an:.12e} fd={fd:.12e} abs={abs:.3e} rel={rel:.3e}"
+                );
+            }
+
+            // Local optimization round-trip from a nontrivial perturbed pose:
+            // outcome.pose (world frame) re-evaluated via shift_pose_to_kinematics
+            // must match outcome.atom_coords and outcome.energy.
+            let opt_cfg = LocalOptConfig {
+                variant: if opt00_dof_exceeds_limit(
+                    OptimizerVariant::Opt00Bfgs,
+                    fx.system.kinematics.joints().len(),
+                ) {
+                    OptimizerVariant::Opt01Lbfgs
+                } else {
+                    OptimizerVariant::Opt00Bfgs
+                },
+                max_evaluations: 8,
+                max_iterations: 8,
+                ..LocalOptConfig::default()
+            };
+            let outcome = optimize_pose_local(&adapter, &fd_pose, &opt_cfg, 8).unwrap();
+            let shifted_out = shift_pose_to_kinematics(&fx.system, &outcome.pose);
+            let checked = emp_pose_eval
+                .evaluate_pose_with_scratch(&shifted_out, &mut prod_sc)
+                .unwrap();
+            let coord_err = max_coord_diff(&outcome.atom_coords, &checked.atom_coords);
+            let obj_err = (outcome.energy.search_objective - checked.total_objective).abs();
+            assert!(
+                coord_err < 1e-12 && obj_err < 1e-10,
+                "{name}: refine round-trip drift coord_err={coord_err:.3e} obj_err={obj_err:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn quantify_10gs_pivot_ref_conversion_drift_before_and_after() {
+        let fx = load_complex("10gs");
+        let pivot = fx.system.kinematics.pivot_ref();
+        let prod_eval = CpuGridEvaluator::new(&fx.system, &fx.grid, &fx.heavy, 1);
+        let p5_eval = build_p5_grid_evaluator(&fx.system, &fx.grid, &fx.heavy).unwrap();
+        let raw_grid = PreparedGridEvaluator::new(&fx.system, &fx.grid).unwrap();
+        let mut sc = GridEvalScratch::new();
+
+        eprintln!(
+            "10gs pivot_ref=({:.6}, {:.6}, {:.6}) norm={:.6} A",
+            pivot.x,
+            pivot.y,
+            pivot.z,
+            pivot.norm()
+        );
+        for (case, pose) in test_poses(&fx) {
+            let prod = prod_eval.evaluate_pose(&pose).unwrap();
+            let current = p5_eval.evaluate_pose(&pose).unwrap();
+
+            // Pre-fix missing conversion (05a5e377/51457143 bug): pass world pose directly.
+            let missing_view = raw_grid.evaluate_pose_with_scratch(&pose, &mut sc).unwrap();
+            let missing_coords = missing_view.atom_coords.to_vec();
+            let missing_grad = missing_view.param_gradient.to_vec();
+            let missing_bd = missing_view.breakdown;
+
+            // Double conversion bug: subtract pivot_ref twice.
+            let double_pose =
+                shift_pose_to_kinematics(&fx.system, &shift_pose_to_kinematics(&fx.system, &pose));
+            let double_view = raw_grid
+                .evaluate_pose_with_scratch(&double_pose, &mut sc)
+                .unwrap();
+            let double_coords = double_view.atom_coords.to_vec();
+            let double_grad = double_view.param_gradient.to_vec();
+            let double_bd = double_view.breakdown;
+
+            eprintln!(
+                "10gs/{case}: \
+                 missing[rmsd={:.6}A max_coord={:.6}A d_box={:.3} d_obj={:.3} max_dgrad={:.3}] \
+                 double[rmsd={:.6}A max_coord={:.6}A d_box={:.3} d_obj={:.3} max_dgrad={:.3}] \
+                 current[rmsd={:.3e}A d_box={:.3e} d_obj={:.3e} max_dgrad={:.3e}]",
+                rmsd_all(&missing_coords, &prod.atom_coords),
+                max_coord_diff(&missing_coords, &prod.atom_coords),
+                missing_bd.box_penalty - prod.energy.box_penalty,
+                missing_bd.search_objective - prod.energy.search_objective,
+                max_grad_diff(&missing_grad, &prod.param_gradient),
+                rmsd_all(&double_coords, &prod.atom_coords),
+                max_coord_diff(&double_coords, &prod.atom_coords),
+                double_bd.box_penalty - prod.energy.box_penalty,
+                double_bd.search_objective - prod.energy.search_objective,
+                max_grad_diff(&double_grad, &prod.param_gradient),
+                rmsd_all(&current.atom_coords, &prod.atom_coords),
+                (current.energy.box_penalty - prod.energy.box_penalty).abs(),
+                (current.energy.search_objective - prod.energy.search_objective).abs(),
+                max_grad_diff(&current.param_gradient, &prod.param_gradient),
+            );
+
+            assert!((rmsd_all(&missing_coords, &prod.atom_coords) - pivot.norm()).abs() < 1e-9);
+            assert!((rmsd_all(&double_coords, &prod.atom_coords) - pivot.norm()).abs() < 1e-9);
+            assert_eq!(rmsd_all(&current.atom_coords, &prod.atom_coords), 0.0);
+            assert_eq!(
+                max_grad_diff(&current.param_gradient, &prod.param_gradient),
+                0.0
+            );
+        }
+    }
 }

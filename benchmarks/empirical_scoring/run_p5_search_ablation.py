@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
+import sys
 import random
 import statistics
 import subprocess
@@ -12,6 +14,9 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0,str(REPO/'benchmarks'))
+from compare_engines import atomic_json, digest
+
 ARMS = [
     "S00_vina_mc",
     "S01_vina_mc_emp_rank",
@@ -35,7 +40,7 @@ def bootstrap_ci_pp(
 
 
 def run_one(args: tuple) -> dict:
-    binary, tdir, tid, arm, seed, max_evals = args
+    binary, tdir, tid, arm, seed, max_evals, *logs = args
     box = json.loads((tdir / "box.json").read_bytes())
     cmd = [
         str(binary),
@@ -45,9 +50,52 @@ def run_one(args: tuple) -> dict:
         str(seed),
         str(max_evals),
     ]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True, timeout=180)
-    rec = json.loads(proc.stdout.strip().splitlines()[-1])
-    rec["target"] = tid
+    start = time.perf_counter()
+    stdout,stderr,code = '', '', None
+    rec = dict(target=tid,arm=arm,seed=seed,max_evals=max_evals,status='failed',first_hit=0,
+               top1_rmsd=None,best_rmsd=None,modes=0)
+    try:
+        proc = subprocess.run(cmd,capture_output=True,text=True,timeout=180)
+        stdout,stderr,code = proc.stdout,proc.stderr,proc.returncode
+        if code:
+            raise ValueError(f'child exit {code}')
+        result = json.loads(stdout.strip().splitlines()[-1])
+        if not isinstance(result,dict) or any(result.get(k)!=rec[k] for k in ('seed','arm','max_evals')):
+            raise ValueError('wrong arm, seed, or budget')
+        json.dumps(result,allow_nan=False)
+        for k in ('first_hit','modes','total_evals','proposals','clash_rejected','fast_min','full_ref',
+                  'emp_evals','clash_audit_checked','clash_audit_better'):
+            if type(result[k]) is not int or result[k]<0:
+                raise ValueError(f'invalid counter: {k}')
+        calls = ('screen_evals','fast_evals','full_evals','emp_evals','audit_evals','final_evals','fast_promotions')
+        if any(type(result[k]) is not int or result[k]<0 for k in calls):
+            raise ValueError('invalid evaluation breakdown')
+        if sum(result[k] for k in calls[:-1])!=result['total_evals'] or result['fast_promotions']>result['fast_min']:
+            raise ValueError('inconsistent evaluation or promotion count')
+        if result['total_evals']>max_evals or result['first_hit']>result['modes']:
+            raise ValueError('evaluation cap or rank out of range')
+        for k in ('search_ms','total_ms'):
+            if type(result[k]) not in (float,int) or result[k]<0:
+                raise ValueError('invalid timing')
+        for k in ('top1_rmsd','best_rmsd'):
+            if result['modes']:
+                if type(result[k]) not in (float,int) or not math.isfinite(result[k]) or result[k]<0:
+                    raise ValueError('invalid RMSD')
+            elif result[k] is not None:
+                raise ValueError('empty archive requires null RMSD')
+        rec.update(result,target=tid,status='completed' if result['modes'] else 'no_valid_pose')
+        if not result['modes']:
+            rec['reason'] = result.get('reason') or 'empty candidate archive'
+    except subprocess.TimeoutExpired as exc:
+        stdout,stderr = [(s.decode(errors='replace') if isinstance(s,bytes) else s or '') for s in (exc.stdout,exc.stderr)]
+        rec['reason'] = 'timeout'
+    except (ValueError,KeyError,IndexError,TypeError,OSError) as exc:
+        rec['reason'] = str(exc)
+    rec.update(returncode=code,wall_s=time.perf_counter()-start,command=cmd)
+    if logs:
+        stem = logs[0]/f'{tid}-{seed}-{arm}'
+        stem.with_suffix('.stdout').write_text(stdout)
+        stem.with_suffix('.stderr').write_text(stderr)
     return rec
 
 
@@ -67,15 +115,34 @@ def main() -> int:
     step = len(dev_targets) / 24.0
     cohort = [dev_targets[int(i * step)] for i in range(24)]
 
+    if len(set(cohort))!=24 or len(dev_targets)!=82 or args.max_evals<=0 or args.workers<=0:
+        parser.error('expected 24 unique targets of 82 dev and positive budget/workers')
+    for t in cohort:
+        for name,info in man['targets'][t]['files'].items():
+            if digest(args.targets_dir/t/name)!=info['sha256']:
+                raise ValueError(f'input drift: {t}/{name}')
+    args.out_dir.mkdir(parents=True,exist_ok=False)
+    logs = args.out_dir/'logs'
+    logs.mkdir()
+    binary_sha = digest(args.binary)
+    atomic_json(args.out_dir/'plan.json',dict(binary=binary_sha,manifest=digest(args.manifest),cohort=cohort,
+                arms=ARMS,seeds=SEEDS,max_evals=args.max_evals,workers=args.workers))
     jobs = [
-        (args.binary, args.targets_dir / t, t, arm, s, args.max_evals)
+        (args.binary, args.targets_dir / t, t, arm, s, args.max_evals, logs)
         for t in cohort
         for s in SEEDS
         for arm in ARMS
     ]
     t0 = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
-        rows = list(ex.map(run_one, jobs))
+        rows = []
+        with (args.out_dir/'attempts.jsonl').open('x') as stream:
+            for row in ex.map(run_one,jobs):
+                stream.write(json.dumps(row,allow_nan=False)+'\n')
+                stream.flush()
+                rows.append(row)
+    if len(rows)!=432 or len({(r['target'],r['arm'],r['seed']) for r in rows})!=432 or digest(args.binary)!=binary_sha:
+        raise ValueError('incomplete trial set or executable drift')
     elapsed = time.perf_counter() - t0
     print(f"[P5 DONE] runs={len(rows)} wall={elapsed:.1f}s targets={len(cohort)} seeds={SEEDS} cap={args.max_evals}")
 
@@ -97,17 +164,18 @@ def main() -> int:
         t3 = sum(1 for r in rs if 0 < r["first_hit"] <= 3)
         t9 = sum(1 for r in rs if 0 < r["first_hit"] <= 9)
         mrr = sum(1.0 / r["first_hit"] if r["first_hit"] > 0 else 0.0 for r in rs) / n
-        med_ms = statistics.median(r["search_ms"] for r in rs)
-        med_ev = statistics.median(r["total_evals"] for r in rs)
-        tot_prop = sum(r["proposals"] for r in rs)
-        tot_clash = sum(r["clash_rejected"] for r in rs)
-        tot_fast = sum(r["fast_min"] for r in rs)
-        tot_full = sum(r["full_ref"] for r in rs)
+        measured = [r for r in rs if r['status']!='failed']
+        med_ms = statistics.median(r['search_ms'] for r in measured) if measured else None
+        med_ev = statistics.median(r['total_evals'] for r in measured) if measured else None
+        tot_prop = sum(r['proposals'] for r in measured)
+        tot_clash = sum(r['clash_rejected'] for r in measured)
+        tot_fast = sum(r['fast_min'] for r in measured)
+        tot_full = sum(r['fast_promotions'] for r in measured)
         clash_pct = 100.0 * tot_clash / tot_prop if tot_prop else 0.0
-        promo_pct = 100.0 * tot_full / tot_fast if tot_fast else 100.0
-        med_emp = statistics.median(r["emp_evals"] for r in rs)
-        audit_chk = sum(r["clash_audit_checked"] for r in rs)
-        audit_bet = sum(r["clash_audit_better"] for r in rs)
+        promo_pct = 100.0 * tot_full / tot_fast if tot_fast else None
+        med_emp = statistics.median(r['emp_evals'] for r in measured) if measured else None
+        audit_chk = sum(r['clash_audit_checked'] for r in measured)
+        audit_bet = sum(r['clash_audit_better'] for r in measured)
 
         pt = {}
         for r in rs:
@@ -128,28 +196,27 @@ def main() -> int:
             "top3": t3,
             "top9": t9,
             "mrr": round(mrr, 4),
-            "median_search_ms": round(med_ms, 1),
-            "median_total_evals": int(med_ev),
+            'failed': n-len(measured),
+            'no_valid_pose':sum(r['status']=='no_valid_pose' for r in rs),
+            'median_search_ms':med_ms,
+            'median_total_evals':med_ev,
             "clash_reject_pct": round(clash_pct, 2),
             "clash_audit_checked": audit_chk,
             "clash_audit_better_than_best": audit_bet,
-            "fast_to_full_promo_pct": round(promo_pct, 2),
-            "median_emp_evals": int(med_emp),
+            'fast_to_full_promo_pct':promo_pct,
+            'median_emp_evals':med_emp,
             "vs_s00": {"gains": g, "losses": l, "delta_pp": round(100.0 * (g - l) / n, 2), "ci95_pp": ci},
         }
         summary.append(rec)
         print(
             f"{arm:25s} | {t1:4d} {rec['top1_pct']:6.2f} {t3:3d} {t9:3d} {mrr:6.4f} | "
-            f"{med_ms:6.1f} {int(med_ev):6d} {clash_pct:6.1f} {promo_pct:6.1f} {int(med_emp):5d} | "
+            f"{med_ms!s:>6} {med_ev!s:>6} {clash_pct:6.1f} {promo_pct!s:>6} {med_emp!s:>5} | "
             f"{g:3d}/{l:<3d} {rec['vs_s00']['delta_pp']:+6.2f} [{ci[0]:+5.2f},{ci[1]:+5.2f}]"
         )
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    (args.out_dir / "summary.json").write_text(
-        json.dumps({"cohort": cohort, "seeds": SEEDS, "max_evals": args.max_evals, "wall_s": round(elapsed, 2), "summary": summary, "rows": rows}, indent=2) + "\n"
-    )
-    print(f"Wrote {args.out_dir / 'summary.json'}")
-    return 0
+    atomic_json(args.out_dir/'summary.json',dict(cohort=cohort,seeds=SEEDS,max_evals=args.max_evals,
+                wall_s=elapsed,summary=summary,rows=rows))
+    return int(any(r['failed'] for r in summary))
 
 
 if __name__ == "__main__":

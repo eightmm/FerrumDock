@@ -649,6 +649,31 @@ impl MolecularKinematics {
     pub fn pivot_ref(&self) -> Vec3 {
         self.pivot_ref
     }
+    /// Convert a world-frame pose (`translation` = absolute root anchor position)
+    /// into the kinematics frame (`translation` = offset from `pivot_ref()`).
+    pub fn world_pose_to_kinematics(&self, world_pose: &Pose) -> Pose {
+        Pose {
+            translation: world_pose.translation - self.pivot_ref,
+            orientation: world_pose.orientation,
+            torsions: world_pose.torsions.clone(),
+        }
+    }
+    /// As [`Self::world_pose_to_kinematics`], reusing `out`'s torsion buffer.
+    pub fn world_pose_to_kinematics_into(&self, world_pose: &Pose, out: &mut Pose) {
+        out.translation = world_pose.translation - self.pivot_ref;
+        out.orientation = world_pose.orientation;
+        out.torsions.clear();
+        out.torsions.extend_from_slice(&world_pose.torsions);
+    }
+    /// Convert a kinematics-frame pose (`translation` = offset from `pivot_ref()`)
+    /// into the world frame (`translation` = absolute root anchor position).
+    pub fn kinematics_pose_to_world(&self, kinematics_pose: &Pose) -> Pose {
+        Pose {
+            translation: kinematics_pose.translation + self.pivot_ref,
+            orientation: kinematics_pose.orientation,
+            torsions: kinematics_pose.torsions.clone(),
+        }
+    }
     /// Joints in parent-before-child order.
     pub fn joints(&self) -> &[TorsionJoint] {
         &self.joints
@@ -1433,6 +1458,51 @@ mod fragment_tree_tests {
         k.apply_pose(&Pose::identity(k.joints.len()), &mut out)
             .unwrap();
         assert_eq!(out, k.reference_coords);
+    }
+
+    #[test]
+    fn world_and_kinematics_pose_conversions_round_trip_and_restore_reference() {
+        let k = MolecularKinematics::new(
+            vec![
+                Vec3::new(11.0, 7.5, 26.0),
+                Vec3::new(12.2, 7.8, 26.4),
+                Vec3::new(12.6, 8.9, 27.1),
+                Vec3::new(13.8, 9.2, 27.9),
+            ],
+            Vec3::new(11.6, 7.8, 26.4),
+            vec![TorsionJoint {
+                parent_atom: 1,
+                child_atom: 2,
+                moving_atoms: vec![3],
+            }],
+        )
+        .unwrap();
+
+        let crystal_world = Pose {
+            translation: k.pivot_ref(),
+            orientation: UnitQuaternion::IDENTITY,
+            torsions: vec![0.0],
+        };
+        let crystal_kin = k.world_pose_to_kinematics(&crystal_world);
+        assert_eq!(crystal_kin.translation, Vec3::ZERO);
+        let mut coords = vec![Vec3::ZERO; 4];
+        k.apply_pose(&crystal_kin, &mut coords).unwrap();
+        assert_eq!(coords, k.reference_coords());
+
+        let world = Pose {
+            translation: Vec3::new(14.25, 5.5, 29.75),
+            orientation: UnitQuaternion::from_rotation_vector(Vec3::new(0.4, -0.7, 0.3)).unwrap(),
+            torsions: vec![-1.25],
+        };
+        let kin = k.world_pose_to_kinematics(&world);
+        let mut kin_into = Pose::identity(0);
+        k.world_pose_to_kinematics_into(&world, &mut kin_into);
+        assert_eq!(kin, kin_into);
+
+        let restored = k.kinematics_pose_to_world(&kin);
+        assert!((restored.translation - world.translation).norm() < 1e-14);
+        assert_eq!(restored.orientation, world.orientation);
+        assert_eq!(restored.torsions, world.torsions);
     }
 
     #[test]
