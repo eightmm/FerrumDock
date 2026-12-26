@@ -588,6 +588,30 @@ fn finite_difference_gradients_all_terms_explicit_h() {
 }
 
 #[test]
+fn finite_difference_gradients_hbond_invalid_explicit_h() {
+    let mode = HydrogenGeometryMode::Explicit;
+    let (rec, lig, mut coords) = build_rich_pair(mode);
+    let donor = &lig.donors[0];
+    let h = donor.hydrogen_atom.unwrap();
+    // Place D on the falling radial slope of the receptor acceptor at (0, 4, 0).
+    let origin = Vec3::new(2.5, 4.3, 0.2);
+    coords[donor.heavy_atom] = origin;
+
+    for saturated in [true, false] {
+        let mut prof = EmpiricalScoringProfile::pure_v1();
+        prof.weights = EmpiricalTermWeights::default();
+        prof.weights.hbond = 1.0;
+        prof.params.hb_use_saturation = saturated;
+        let eval = PreparedEmpiricalEvaluator::new(&rec, &lig, prof, mode).unwrap();
+        for length in [0.2, 2.0] {
+            coords[h] = origin + Vec3::new(length, 0.0, 0.0);
+            let label = format!("invalid explicit D-H length={length} saturated={saturated}");
+            check_fd_grad(&label, &eval, &coords, 1e-6, 1e-6, 1e-5);
+        }
+    }
+}
+
+#[test]
 fn finite_difference_gradients_hbond_virtual_and_unsat() {
     let (rec, lig, coords) = build_rich_pair(HydrogenGeometryMode::DeterministicVirtual);
     let mut prof = EmpiricalScoringProfile::pure_v1();

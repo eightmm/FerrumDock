@@ -487,6 +487,18 @@ pub(crate) const DEFAULT_EMPIRICAL_RANKING_POOL_MIN: usize = 20;
 /// Default BFGS evaluation budget per candidate for post-search empirical local refinement.
 pub(crate) const DEFAULT_EMPIRICAL_REFINE_EVALS: usize = 32;
 pub(crate) const EMPIRICAL_REPORT_POLICY: &str = "final-rank1-intra-v1";
+pub(crate) const EMPIRICAL_SELECTION_POLICY: &str = "feasible-first-polish-v2";
+
+fn empirical_order(scores: &[f64], feasible: impl Fn(usize) -> bool) -> Vec<usize> {
+    let mut order: Vec<_> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| {
+        feasible(b)
+            .cmp(&feasible(a))
+            .then_with(|| scores[a].total_cmp(&scores[b]))
+            .then_with(|| a.cmp(&b))
+    });
+    order
+}
 
 /// Opt-in post-search pose reranking mode (`--pose-ranking`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -725,7 +737,7 @@ impl SearchOptIns {
             init_sampler: self.init_sampler.as_str().to_owned(),
             empirical_policy: self.pose_ranking.is_empirical().then(|| {
                 format!(
-                    "{};report={};pool={};pre_rmsd={};polish={};refine_k={};refine_evals={}",
+                    "{};report={};pool={};pre_rmsd={};polish={};refine_k={};refine_evals={};selection={EMPIRICAL_SELECTION_POLICY}",
                     self.pose_ranking.as_str(),
                     EMPIRICAL_REPORT_POLICY,
                     self.effective_search_modes(num_modes),
@@ -5727,6 +5739,9 @@ impl PreparedDock {
         let n_pool = pose_records.len();
         let has_refs = pose_refinements.len() == n_pool;
         let has_poses = candidate_poses.len() == n_pool;
+        if self.cfg.opt_ins.pb_clash_polish && !has_poses {
+            return Err(exec_err("PB clash polish requires every candidate pose"));
+        }
         let bonds: Vec<(usize, usize)> = self
             .ligand
             .bonds
@@ -5750,7 +5765,7 @@ impl PreparedDock {
 
         // R2: Conditional tethered direct-Vina + PoseBusters Pauli hard-wall polish.
         // Strictly inert (0 evals, 0.0 A drift) whenever pre_rho >= 0.77 or flag is off.
-        if self.cfg.opt_ins.pb_clash_polish && has_poses {
+        if self.cfg.opt_ins.pb_clash_polish {
             let mut pb_scratch = EmpiricalEvalScratch::new(&lig_topo);
             let mut polish_pose_scratch = EmpiricalPoseEvalScratch::new(&lig_topo);
             let mut opt_cfg = self.search_cfg.local_opt.clone();
@@ -6141,15 +6156,8 @@ impl PreparedDock {
 
             let need_canonical_recluster = self.cfg.opt_ins.pose_ranking_pre_rmsd.is_some()
                 || self.cfg.opt_ins.pb_clash_polish;
+            let mut order = empirical_order(&emp_scores, |i| pose_records[i].feasible);
             let kept_indices: Vec<usize> = if need_canonical_recluster {
-                let mut order: Vec<usize> = (0..n_pool).collect();
-                order.sort_by(|&a, &b| {
-                    pose_records[b]
-                        .feasible
-                        .cmp(&pose_records[a].feasible)
-                        .then_with(|| emp_scores[a].total_cmp(&emp_scores[b]))
-                        .then_with(|| a.cmp(&b))
-                });
                 let mut heavy_list: Vec<Vec<Vec3>> = Vec::with_capacity(n_pool);
                 for rec in pose_records.iter() {
                     heavy_list.push(extract_checked_heavy_coords(
@@ -6183,11 +6191,8 @@ impl PreparedDock {
                 }
                 selected
             } else {
-                let mut scored: Vec<(usize, f64)> =
-                    emp_scores.iter().copied().enumerate().collect();
-                scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-                scored.truncate(self.cfg.num_modes);
-                scored.into_iter().map(|(old_idx, _)| old_idx).collect()
+                order.truncate(self.cfg.num_modes);
+                order
             };
 
             (kept_indices, emp_scores)
@@ -7475,6 +7480,7 @@ impl PreparedDock {
         }
 
         let poses = if self.cfg.opt_ins.pose_ranking.refines_poses()
+            || self.cfg.opt_ins.pb_clash_polish
             || self.db_capture.as_ref().is_some_and(|db| db.is_dof())
         {
             refined.into_iter().map(|item| item.pose).collect()

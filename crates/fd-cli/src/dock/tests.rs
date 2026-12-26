@@ -3859,6 +3859,45 @@ fn empirical_accounting_args(out: &Path, extra: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn empirical_feasibility_precedes_score_and_stable_input_order() {
+    let feasible = [false, true, true, true, false];
+    assert_eq!(
+        empirical_order(&[-12.0, -2.0, -3.0, -3.0, -13.0], |i| feasible[i]),
+        [2, 3, 1, 4, 0]
+    );
+}
+
+#[test]
+fn empirical_polish_retains_poses_after_direct_processing() {
+    let scratch = Scratch::new("ferrumdock-empirical-polish-direct");
+    for direct in [RefineDirectMode::Rescore, RefineDirectMode::Minimize] {
+        let out = scratch.0.join(direct.as_str());
+        let cfg = parse_dock_args(&empirical_accounting_args(
+            &out,
+            &["--pose-ranking", "empirical-core-v1", "--pb-clash-polish"],
+        ))
+        .unwrap();
+        let prepared = PreparedDock::prepare(&cfg).unwrap();
+        let grid = DockGrid::build_for_dock(&prepared, None).unwrap();
+        let summary = prepared
+            .finish_nodes_with_refinement_spend(
+                grid.nodes(),
+                prepared.search(&grid, None, grid.charge).unwrap(),
+                "miss",
+                TotalClock::Phases,
+                direct,
+                None,
+                EnsemblePoses::Omit,
+                &mut RefinementSpend::default(),
+            )
+            .unwrap();
+        assert!(summary.empirical_evaluations > 0);
+        let manifest = fs::read_to_string(out.join("manifest.json")).unwrap();
+        assert!(manifest.contains(EMPIRICAL_SELECTION_POLICY));
+    }
+}
+
+#[test]
 fn empirical_stage_time_and_work_are_separate_from_search_and_direct_refine() {
     let scratch = Scratch::new("ferrumdock-empirical-accounting");
 

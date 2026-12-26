@@ -328,7 +328,8 @@ pub fn eval_directional_hbond(
         let d_dir = lig_frame.donor_dirs[di];
         let d_valid = lig_frame.donor_dir_valid[di];
         let d_cone = lig_frame.donor_is_cone[di];
-        let d_h_opt = if mode == HydrogenGeometryMode::Explicit {
+        // The explicit origin is H only when the descriptor accepted the D-H direction.
+        let d_h_opt = if mode == HydrogenGeometryMode::Explicit && d_valid {
             d.hydrogen_atom
         } else {
             None

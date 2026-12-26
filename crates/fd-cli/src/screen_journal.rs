@@ -352,7 +352,8 @@ fn request_header(
     if cfg.pose_ranking.is_empirical() {
         key = key
             .str("pose_ranking", cfg.pose_ranking.as_str())
-            .str("empirical_reporting", crate::dock::EMPIRICAL_REPORT_POLICY);
+            .str("empirical_reporting", crate::dock::EMPIRICAL_REPORT_POLICY)
+            .str("empirical_selection", crate::dock::EMPIRICAL_SELECTION_POLICY);
         if let Some(pool) = cfg.pose_ranking_pool {
             key = key.u64("pose_ranking_pool", pool as u64);
         }
