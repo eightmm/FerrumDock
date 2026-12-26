@@ -52,6 +52,22 @@ From the root, set `w=$PWD/data/local/wave-20261226T142448Z`, `b=benchmarks/empi
 - `6a55adfc` P0rc2: `python3 -B $b/default_wave.py "$w/target-B0/release/ferrumdock" "$w/target-P0rc2/release/ferrumdock" NEW` ran 24 CPU jobs (10gs, 1hsg, 1stp, 3ptb × Vina/Vinardo × B0, candidate omitted, candidate explicit default). All artifact hashes, pose records, effort, objective and box matched. Independent tampered SDF copy rejected. Not a CUDA or speed comparison.
 - `63dad146` and `8349adb0`: use `run_p5b_sampling_ablation.py --split dev --cap-search-and-final --out-json NEW.json` (and separately `held_out`) with the corresponding example binary. `replay_wave.py NEW.json.run NEW-replay` expects the complete seven-arm five-seed strict protocol. Uncapped historical wide runs cannot be substituted.
 
+### P5b strict CPU replay — no policy promotion
+
+Detached clean `63dad146e7f0d29a2b0a4d06cf0878b9b2f8f819`, release example SHA256 `5ed0eff7ce85d6a7eed0fa7262040043abe600090aceffcef409e6c86248e796`. Commands above with `--workers 7 --seeds 42,43,44,45,46 --max-evals 32768`. `P5brc1-{dev,held_out}.json.run` raw stdout independently replayed by `fd9ace87`, both replay checksums passed. No failed or empty attempts. The newer termination fields were not in this binary. Direct receptor-frame RMSD ≤2 Å; denominators per arm are 410 and 195.
+
+| Arm | Dev Top1/3/9 | Held Top1/3/9 |
+|---|---:|---:|
+| S00 | 111/148/168 | 59/68/75 |
+| S01w | 113/151/171 | 58/68/74 |
+| S01r | 108/147/166 | 59/68/77 |
+| S02w | 116/148/167 | 60/72/77 |
+| S03w | 117/149/171 | 59/70/75 |
+| S05 | 121/147/170 | 64/76/81 |
+| S05r | 123/148/165 | 65/77/83 |
+
+Dev 2,870 attempts, 94,003,407 evaluations (32,286–32,768), 831.03 s. Held 1,365 attempts, 44,702,304 evaluations (32,252–32,768), 352.29 s. Overlapping CPU workers; not a throughput gate. Torsion-bank generation is timed outside the search+final evaluation cap. To isolate that initialization, compare S05r against S01r, not S00: Top1 +3.66 pp [−0.49,+7.80] dev and +3.08 [−4.62,+10.26] held; Top9 −0.24 [−4.63,+3.90] and +3.08 [−4.62,+10.77]. Paired target bootstrap, all five seeds together, 10,000 resamples, seed 20261224. Exploratory, not multiplicity-adjusted or independent validation. `P5brc1-report/{paired.csv,by-target.csv,attempts.csv,intervals.svg}`.
+
 ## Initial snapshots and gates
 
 Run root `data/local/wave-20261226T142448Z` (private). Start `b9a9cf85f6a853dc7ec4a3c1881d1ed15c823b51`, nine commits ahead of remote main. Preserve untracked evidence, running Q38/CR07 experiments, and local `51457143` separately. PR #317/#319/#374 open against main; review and check JSON recorded separately. No upstream changes. Each issue requires independent implementation and verification status. C0 is reserved for a fully corrected P0, not a synonym for HEAD. C1 follows commonization, C2 follows qualified optimization. Use separate detached worktrees and target directories. Do not silently repoint fixed labels.
