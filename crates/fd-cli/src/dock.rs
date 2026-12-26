@@ -5863,6 +5863,7 @@ impl PreparedDock {
         });
         let mut components = dump.then(|| Vec::with_capacity(n_pool));
         let mut pool_json = None;
+        let mut ms3_head = [None; 3];
         let component_fields =
             |raw: &fd_scoring::empirical::EmpiricalTermBreakdown| -> Result<String, (u8, String)> {
                 let mut terms = String::new();
@@ -6130,7 +6131,11 @@ impl PreparedDock {
                 .map(|&i| self.ligand.atoms[i].raw.serial)
                 .collect();
             let _ = writeln!(json, "  \"heavy_serials\": {serials:?},");
-            json.push_str("  \"candidates\": [\n");
+            json.push_str(concat!(
+                "  \"input_rmsd_stage\": \"before-pb-polish-and-rerank\",\n",
+                "  \"heavy_coords_stage\": \"after-optional-pb-polish-before-empirical-refinement\",\n",
+                "  \"candidates\": [\n"
+            ));
 
             for (idx, rec) in pose_records.iter().enumerate() {
                 let vina_bd = if let Some(bd) = updated_breakdowns[idx] {
@@ -6307,8 +6312,9 @@ impl PreparedDock {
                     head.push((i, key));
                 }
                 head.sort_by(|a, b| a.1.total_cmp(&b.1));
-                for (dest, (i, _)) in order.iter_mut().zip(head) {
+                for (slot, (dest, (i, key))) in order.iter_mut().zip(head).enumerate() {
                     *dest = i;
+                    ms3_head[slot] = Some((i, key));
                 }
             }
             let kept_indices: Vec<usize> = if need_canonical_recluster {
@@ -6635,8 +6641,39 @@ impl PreparedDock {
         {
             for (rank, (&i, rec)) in kept_indices.iter().zip(pose_records.iter()).enumerate() {
                 let (before, reported, search) = original[i];
+                let ms3 = if mode != PoseRankingMode::EmpiricalCoreV1Ms3 {
+                    String::new()
+                } else if let Some((_, key)) = ms3_head.iter().flatten().find(|(idx, _)| *idx == i)
+                {
+                    format!("\"ms3_key\":{key:?},")
+                } else {
+                    "\"ms3_key\":null,\"ms3_key_reason\":\"outside-feasible-head\",".into()
+                };
                 let comma = if rank == 0 { "" } else { "," };
-                let _ = writeln!(json,"{comma}{{\"original_rank\":{before},\"original_reported_score\":{reported:?},\"final_rank\":{},\"pose_id\":{},\"search_score\":{search:?},\"refined_score\":{:?},\"empirical_total\":{:?},\"empirical_components\":{{{}}},\"rmsd_from_best\":{:?}}}",rec.rank,rec.candidate_id,rec.score.search_objective,emp_scores[i],components[i],rec.rmsd_from_best);
+                let _ = writeln!(
+                    json,
+                    concat!(
+                        "{}{{\"original_rank\":{},\"original_reported_score\":{:?},",
+                        "\"final_rank\":{},\"final_reported_score\":{:?},\"pose_id\":{},",
+                        "\"chain_id\":{},\"proposal_index\":{},\"search_score\":{:?},",
+                        "\"refined_score\":{:?},\"empirical_total\":{:?},{}",
+                        "\"empirical_components\":{{{}}},\"rmsd_from_best\":{:?}}}"
+                    ),
+                    comma,
+                    before,
+                    reported,
+                    rec.rank,
+                    rec.score.reported_score,
+                    rec.candidate_id,
+                    rec.chain_id,
+                    rec.proposal_index,
+                    search,
+                    rec.score.search_objective,
+                    emp_scores[i],
+                    ms3,
+                    components[i],
+                    rec.rmsd_from_best
+                );
             }
             json.push_str("  ]}\n}\n");
             write_atomic_artifact(out_dir, "empirical_pool.json", "json", json.as_bytes())

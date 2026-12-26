@@ -1459,6 +1459,9 @@ fn empirical_pool_dump_preserves_pre_rerank_rank_and_rmsd() {
         "fd-empirical-ranking-v1",
         "original_rank",
         "original_reported_score",
+        "final_reported_score",
+        "input_rmsd_stage",
+        "heavy_coords_stage",
         "final_rank",
         "pose_id",
         "search_score",
@@ -1471,7 +1474,7 @@ fn empirical_pool_dump_preserves_pre_rerank_rank_and_rmsd() {
         assert!(text.contains(field), "missing {field}");
     }
     let field = |line: &str, key: &str| -> f64 {
-        line.split(&format!("\"{key}\": "))
+        line.split(&format!("\"{key}\":"))
             .nth(1)
             .unwrap_or_else(|| panic!("missing {key} in {line}"))
             .split([',', '}'])
@@ -1498,6 +1501,40 @@ fn empirical_pool_dump_preserves_pre_rerank_rank_and_rmsd() {
         .filter(|l| l.starts_with("{\"pool_index\":"))
         .collect();
     assert!(lines.len() >= 2);
+    let final_rows: Vec<_> = text
+        .lines()
+        .filter(|l| l.contains("\"original_rank\":"))
+        .collect();
+    let (header, scores) = parse_scores_tsv(&out.join("scores.tsv"));
+    let col = |key: &str| header.iter().position(|k| k == key).unwrap();
+    assert_eq!(final_rows.len(), scores.len());
+    assert!(scores.len() >= 2);
+    for (metadata, score) in final_rows.iter().zip(&scores) {
+        let original = lines[field(metadata, "original_rank") as usize - 1];
+        for (name, key) in [
+            ("pose_id", "candidate_id"),
+            ("chain_id", "chain_id"),
+            ("proposal_index", "proposal_index"),
+        ] {
+            assert_eq!(field(metadata, name), field(original, key));
+            assert_eq!(
+                field(metadata, name),
+                score[col(key)].parse::<f64>().unwrap()
+            );
+        }
+        assert_eq!(
+            field(metadata, "final_rank"),
+            score[col("rank")].parse::<f64>().unwrap()
+        );
+        for (name, key) in [
+            ("final_reported_score", "reported_score"),
+            ("rmsd_from_best", "rmsd_from_best"),
+        ] {
+            assert!(
+                (field(metadata, name) - score[col(key)].parse::<f64>().unwrap()).abs() <= 5.001e-7
+            );
+        }
+    }
     let first = coords(lines[0]);
     for (i, line) in lines.iter().enumerate() {
         assert_eq!(field(line, "pool_index") as usize, i);
@@ -1556,7 +1593,14 @@ fn empirical_rerank_reports_rmsd_against_final_rank1_and_keeps_rows_aligned() {
                     "rescore",
                 ],
             ),
-            ("ms3", &["--pose-ranking", "empirical-core-v1-ms3"]),
+            (
+                "ms3",
+                &[
+                    "--pose-ranking",
+                    "empirical-core-v1-ms3",
+                    "--dump-empirical-pool",
+                ],
+            ),
         ];
         let mut default_winner = String::new();
         for (tag, extra) in cases {
@@ -1597,6 +1641,27 @@ fn empirical_rerank_reports_rmsd_against_final_rank1_and_keeps_rows_aligned() {
             assert!(status.success(), "dock failed for {cpx} {tag}");
             let (header, rows) = parse_scores_tsv(&out.join("scores.tsv"));
             let col = |n: &str| header.iter().position(|h| h == n).unwrap();
+            if tag == "ms3" {
+                let dump = fs::read_to_string(out.join("empirical_pool.json")).unwrap();
+                let keys: Vec<_> = dump
+                    .lines()
+                    .filter_map(|line| line.split_once("\"ms3_key\":"))
+                    .map(|(_, rest)| rest.split(',').next().unwrap())
+                    .collect();
+                assert_eq!(keys.len(), rows.len());
+                let head: Vec<f64> = keys
+                    .iter()
+                    .take_while(|s| **s != "null")
+                    .map(|s| s.parse().unwrap())
+                    .collect();
+                assert!(!head.is_empty() && head.len() <= 3);
+                assert!(head.windows(2).all(|w| w[0] <= w[1]));
+                assert!(keys[head.len()..].iter().all(|s| *s == "null"));
+                assert_eq!(
+                    dump.matches("outside-feasible-head").count(),
+                    keys.len() - head.len()
+                );
+            }
             let models = parse_pdbqt_heavy_models(&out.join("poses.pdbqt"));
             assert_eq!(models.len(), rows.len(), "{cpx} {tag}");
             let mut ids = std::collections::BTreeSet::new();

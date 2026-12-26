@@ -231,6 +231,16 @@ independently validated. See [selection audit](near-native-selection.md).
 frozen comparisons. Use named fields, not the legacy 16-feature fit vector
 or a positional zip with the profile weight iterator. Terms used for
 selection are not necessarily differentiable or enabled during search.
+In `empirical_pool.json`, `input_rank` and `input_rmsd_from_best` refer to
+the pool before optional PB polish and reranking. `heavy_coords` reflects
+any PB polish but precedes empirical local refinement. Do not reconstruct
+input RMSDs from polished coordinates. `ranking.poses` follows the final
+output order; join `pose_id` to `candidate_id` and check the chain and
+proposal. `final_reported_score` is the Vina score, not `empirical_total`.
+For MS3 the latter remains the base core score; only the feasible head is
+ordered by `ms3_key`. Outside that head the key is null with a reason.
+The dump is incompatible with `screen --result-db`.
+
 The standalone CPU P5 example's `L0`, `L50`, `L100` modes are late MC
 acceptance research arms, not product `dock` or `screen` options.
 
