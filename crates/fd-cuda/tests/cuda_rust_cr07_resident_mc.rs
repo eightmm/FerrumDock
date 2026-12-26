@@ -5,8 +5,8 @@ use fd_core::UnitQuaternion;
 use fd_cuda::{
     probe_cuda_devices, ChainInitSpec, CudaError, CudaLocalOptimizerVariant, CudaScoringProfile,
     CudaSession, GpuLocalOptWorkspace, GpuMcWorkspace, GpuReceptorGrid, GridKernelMapping,
-    LocalOptOptions, LocalOptPoseF32, LocalOptTermination, McChunkBufferTraffic, McChunkOptions,
-    McChunkResult,
+    LocalOptOptions, LocalOptPoseF32, LocalOptTermination, McChainSnapshot, McChunkBufferTraffic,
+    McChunkOptions, McChunkResult,
 };
 use fd_optim::mc_search::Pcg64;
 use fd_scoring::{GridEvalScratch, MolecularSystem, PreparedGridEvaluator};
@@ -1074,6 +1074,245 @@ fn live_resident_mc_concurrent_multistream_distinct_ligands_matches_solo_bit_for
             );
         }
     }
+}
+
+// Compare exported values exactly, including signed zero and NaN payloads.
+fn first_snapshot_difference(a: &McChainSnapshot, b: &McChainSnapshot) -> Option<String> {
+    macro_rules! compare {
+        ($($field:ident),+ $(,)?) => {
+            $(if a.state.$field.to_le_bytes() != b.state.$field.to_le_bytes() {
+                return Some(format!(
+                    "{}: {:?} vs {:?} (little-endian bytes {:02x?} vs {:02x?})",
+                    stringify!($field), a.state.$field, b.state.$field,
+                    a.state.$field.to_le_bytes(), b.state.$field.to_le_bytes()
+                ));
+            })+
+        };
+    }
+    compare!(
+        initialized,
+        proposal_index,
+        proposals_attempted,
+        rng_state,
+        rng_inc,
+        proposals_accepted_mc,
+        proposals_rejected_mc,
+        proposals_rejected_local,
+        proposals_truncated_local,
+        proposals_infeasible,
+        remaining_evals,
+        total_evaluations,
+        total_iterations,
+        budget_exhausted,
+        has_best,
+        best_feasible,
+        best_step,
+        cur_total_energy,
+        cur_inter_energy,
+        cur_intra_energy,
+        cur_box_penalty,
+        cur_max_box_violation,
+        cur_grad_norm,
+        best_total_energy,
+        best_inter_energy,
+        best_intra_energy,
+        best_box_penalty,
+        best_max_box_violation,
+    );
+    for (name, left, right) in [
+        ("cur_pose", &a.cur_pose, &b.cur_pose),
+        ("best_pose", &a.best_pose, &b.best_pose),
+    ] {
+        for (component, x, y) in [
+            ("translation", &left.translation[..], &right.translation[..]),
+            ("orientation", &left.orientation[..], &right.orientation[..]),
+            ("torsions", &left.torsions[..], &right.torsions[..]),
+        ] {
+            assert_eq!(x.len(), y.len(), "{name}.{component} length");
+            for (i, (u, v)) in x.iter().zip(y).enumerate() {
+                if u.to_bits() != v.to_bits() {
+                    return Some(format!(
+                        "{name}.{component}[{i}]: {u:?} ({:#010x}) vs {v:?} ({:#010x})",
+                        u.to_bits(),
+                        v.to_bits()
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+#[ignore = "live NVIDIA GPU diagnostic; run serialized with flock"]
+fn live_cr07_first_resident_mc_divergence() {
+    let session = CudaSession::new(0).unwrap();
+    let profile = CudaScoringProfile::Vina;
+    eprintln!("CR07 PTX {}", fd_cuda::grid_ptx_sha256());
+    let mut failures = 0;
+    // Mirror the two CR07 workloads. Compare only within a kernel and schedule.
+    for names in [
+        &["3ptb"][..],
+        &["1stp"][..],
+        &["3ptb", "1stp", "10gs", "1hsg"][..],
+    ] {
+        let concurrent = names.len() > 1;
+        let (chains, steps, iterations, evaluations) = if concurrent {
+            (8, 6, 20, 64)
+        } else {
+            (32, 8, 60, 180)
+        };
+        let fixtures: Vec<_> = names
+            .iter()
+            .map(|name| load_complex(&session, name, profile))
+            .collect();
+        let options = McChunkOptions {
+            chunk_steps: steps,
+            local_opt: LocalOptOptions {
+                max_iterations: iterations,
+                max_evaluations: evaluations,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for ordered in [false, true] {
+            for replay in [false, true] {
+                failures +=
+                    compare_resident_checkpoints(&fixtures, chains, options, ordered, replay);
+            }
+        }
+    }
+    assert_eq!(
+        failures, 0,
+        "divergent CR07 fixture comparisons; see checkpoints above"
+    );
+}
+
+fn compare_resident_checkpoints(
+    fixtures: &[cr_support::ComplexFixture],
+    chains: usize,
+    mut options: McChunkOptions,
+    ordered: bool,
+    replay: bool,
+) -> usize {
+    let concurrent = fixtures.len() > 1;
+    let mode = if ordered {
+        "staged ordered"
+    } else {
+        "ordinary"
+    };
+    let comparison = if concurrent {
+        "sequential vs concurrent"
+    } else {
+        "same seed"
+    };
+    let schedule = if replay {
+        "one proposal"
+    } else {
+        "original chunk"
+    };
+    let label = format!("{mode} {comparison} {schedule}");
+    let new_workspace = if ordered {
+        GpuMcWorkspace::new_rust_ordered
+    } else {
+        GpuMcWorkspace::new_rust
+    };
+    let make_workspaces = || {
+        fixtures
+            .iter()
+            .enumerate()
+            .map(|(i, fx)| {
+                let seed = 42 + i as u64;
+                let hash = if concurrent {
+                    0xCAFE_0000 + i as u64
+                } else {
+                    0x9e37
+                };
+                let initial =
+                    sample_initial_chain_poses(&fx.system, chains, fx.lig_desc.joints.len(), seed);
+                let weights = CudaScoringProfile::Vina.default_weights();
+                let mut ws = new_workspace(&fx.gpu_grid, &fx.lig_desc, weights, chains).unwrap();
+                ws.init_chains(&initial, seed, hash, (!concurrent).then_some(32 * 900))
+                    .unwrap();
+                ws
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut left = make_workspaces();
+    let mut right = make_workspaces();
+    let mut diverged = vec![false; fixtures.len()];
+    let steps = options.chunk_steps;
+    // A fresh replay changes launch boundaries. Its first differing
+    // snapshot cannot establish the first difference inside the original launch.
+    let checkpoints = if replay { 0..=steps } else { steps..=steps };
+    for checkpoint in checkpoints {
+        if replay {
+            options.chunk_steps = checkpoint.min(1);
+        }
+        let launch = |ws: &mut GpuMcWorkspace, i: usize| {
+            let grid = &fixtures[i].gpu_grid;
+            if ordered {
+                ws.launch_staged_ordered_chunk(grid, options)
+            } else {
+                ws.launch_chunk(grid, options)
+            }
+            .unwrap()
+        };
+        let baseline: Vec<_> = left
+            .iter_mut()
+            .enumerate()
+            .map(|(i, ws)| {
+                let pending = launch(ws, i);
+                ws.finish_chunk(pending).unwrap()
+            })
+            .collect();
+        // Launch every stream before collecting any concurrent snapshot.
+        let pending: Vec<_> = right
+            .iter_mut()
+            .enumerate()
+            .map(|(i, ws)| launch(ws, i))
+            .collect();
+        for (i, (ws, handle)) in right.iter_mut().zip(pending).enumerate() {
+            let b = ws.finish_chunk(handle).unwrap();
+            if diverged[i] {
+                continue;
+            }
+            let a = &baseline[i];
+            let name = fixtures[i].name;
+            assert_eq!(a.chains.len(), chains);
+            assert_eq!(b.chains.len(), chains);
+            let mismatch =
+                a.chains
+                    .iter()
+                    .zip(&b.chains)
+                    .enumerate()
+                    .find_map(|(chain, (x, y))| {
+                        first_snapshot_difference(x, y).map(|field| (chain, field, x, y))
+                    });
+            let totals = |r: &McChunkResult| {
+                (
+                    r.total_evaluations,
+                    r.total_iterations,
+                    r.best_feasible_chain,
+                )
+            };
+            if mismatch.is_some() || totals(a) != totals(&b) {
+                diverged[i] = true;
+                eprintln!(
+                    "{label} {name} seed={} first differing checkpoint after {checkpoint} requested proposals: (evaluations, iterations, best chain) {:?} vs {:?}",
+                    42 + i, totals(a), totals(&b)
+                );
+                if let Some((chain, field, x, y)) = mismatch {
+                    eprintln!(
+                        "chain {chain} first unequal field {field}\nleft: {x:?}\nright: {y:?}"
+                    );
+                }
+            } else if checkpoint == steps {
+                eprintln!("{label} {name}: matched through {steps} requested proposals");
+            }
+        }
+    }
+    diverged.into_iter().filter(|&different| different).count()
 }
 
 #[test]
