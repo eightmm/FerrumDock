@@ -9,7 +9,7 @@ from cpu_cache_pairs import paired
 from recovery_wave import by_task, validate_execution
 from speed55 import signature
 from activity_report import reduce_activity
-from scale_wave import assign_receptors, journal_check, verify_readback
+from scale_wave import assign_receptors, execution_flags, journal_check, verify_readback
 from verify_scale import check_inputs
 
 
@@ -49,6 +49,16 @@ class WaveControls(unittest.TestCase):
                     item[field] = 'different'
                     check_inputs(manifest, task, summary, library, refs)
                 item[field] = original
+
+    def test_inline_verification_changes_only_overlap(self):
+        default = execution_flags(False, False)
+        index = default.index('--verify-overlap')
+        self.assertEqual(default[index + 1], '16')
+        expected = default[:index] + default[index + 2:]
+        self.assertIn('--resume', expected)
+        for multi, inline in ((False, True), (True, False), (True, True)):
+            self.assertEqual(execution_flags(multi, inline), expected)
+        self.assertEqual(execution_flags(False, False), default)
 
     def test_receptor_assignment_and_budget(self):
         tasks = [dict(task_id=str(i), seed=42, ligand_row=i) for i in range(128)]

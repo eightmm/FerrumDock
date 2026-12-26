@@ -106,6 +106,12 @@ P4-03 `recovery-cpu4` / `recovery-cuda1` P0rc1: SIGKILL on progress 34/177, veri
 
 P4-01 `multirec2` R0 interleaved four receptors in input order, 250 tasks each, 1,000/1,000 complete. `arrow-mix2.json` independently verified 3,000 poses, 2,044,349,731 evaluations. 35.392 s, 28.26/s, 982 MiB sampled process VRAM, RSS 237.72 MiB, four misses, no evictions. This confirms input interleaving, not simultaneous receptor kernels. Assignment differs from `multirec1`.
 
+### R0 inline verification control
+
+`single-no-overlap1` omitted exactly `--verify-overlap 16` from `scale-R0b`; reproduce with `scale_wave.py FD LOCAL READER NEW 1000 10000 --inline-verify`. `arrow-no-overlap1.json` and direct native reader comparisons: identical input manifest hashes and every per-ID field at both sizes. Two input verifications per task in both modes, 2,041,956,052 and 20,423,123,657 evaluations. Process throughput inline → overlap: 29.84 → 38.11/s (+27.72%) at 1k and 30.63 → 37.13/s (+21.22%) at 10k. At 10k, wall 326.472 → 269.321 s, residual pipeline overhead 87.478 → 27.501 s, search sum 229.689 → 233.929 s. Overlap changes pending peak 32 → 16 and packed launches 313 → 625. This is not isolated verification time, a kernel speedup, or the repeated warm performance gate. Each point is one monitored cold run.
+
+Against the **inline** control, `multirec1` throughput differed by −3.92% at 1k and −2.70% at 10k. Receptor, box and work changed, so this does not measure receptor switching cost alone. Do not extrapolate to 100k. `inline-report/comparison.csv`.
+
 ## Initial snapshots and gates
 
 Run root `data/local/wave-20261226T142448Z` (private). Start `b9a9cf85f6a853dc7ec4a3c1881d1ed15c823b51`, nine commits ahead of remote main. Preserve untracked evidence, running Q38/CR07 experiments, and local `51457143` separately. PR #317/#319/#374 open against main; review and check JSON recorded separately. No upstream changes. Each issue requires independent implementation and verification status. C0 is reserved for a fully corrected P0, not a synonym for HEAD. C1 follows commonization, C2 follows qualified optimization. Use separate detached worktrees and target directories. Do not silently repoint fixed labels.

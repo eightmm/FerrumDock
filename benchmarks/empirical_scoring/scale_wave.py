@@ -96,7 +96,16 @@ def verify_readback(lines, manifest):
                 'wrong stored effort or modes')
 
 
-def main(fd,local,reader,out,*sizes,multi=False):
+def execution_flags(multi, inline_verify):
+    flags = list(FLAGS)
+    if multi or inline_verify:
+        # The overlapped verifier is intentionally restricted to one receptor.
+        offset = flags.index('--verify-overlap')
+        del flags[offset:offset+2]
+    return flags
+
+
+def main(fd,local,reader,out,*sizes,multi=False,inline_verify=False):
     if not __debug__:
         raise RuntimeError('assertions required')
     require(len(set(sizes)) == len(sizes) and all(0 < n <= 100000 for n in sizes), 'invalid scale sizes')
@@ -110,12 +119,9 @@ def main(fd,local,reader,out,*sizes,multi=False):
     source = json.loads((library/'screen.json').read_text())
     with (library/'ledger.csv').open() as f:
         molecules = {v['id']:v['connectivity'] for v in csv.DictReader(f) if v['atoms']}
-    flags = list(FLAGS)
+    flags = execution_flags(multi, inline_verify)
     if multi:
         assign_receptors(source['tasks'])
-        # The overlapped verifier is intentionally restricted to one receptor.
-        offset = flags.index('--verify-overlap')
-        del flags[offset:offset+2]
     binary,read_sha = sha(fd),sha(reader)
     write = lambda v:json.dumps(v,allow_nan=False)+'\n'
     (out/'plan.json').write_text(write(dict(binary=binary,script=sha(Path(__file__)),reader=read_sha,
@@ -189,5 +195,8 @@ if __name__=='__main__':
         p.add_argument(field, type=Path)
     p.add_argument('sizes',nargs='+',type=int)
     p.add_argument('--multi',action='store_true')
+    p.add_argument('--inline-verify',action='store_true',
+                   help='verify synchronously as in the multi-receptor control; keep both input checks')
     args = p.parse_args()
-    main(*(v.resolve() for v in (args.fd,args.local,args.reader,args.out)), *args.sizes, multi=args.multi)
+    main(*(v.resolve() for v in (args.fd,args.local,args.reader,args.out)), *args.sizes,
+         multi=args.multi, inline_verify=args.inline_verify)
