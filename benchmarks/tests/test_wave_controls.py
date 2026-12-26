@@ -47,6 +47,12 @@ class WaveControls(unittest.TestCase):
     def test_paired_order_and_receipts_fail_closed(self):
         lines = [f'time {i//2+1} {mode}' for i, mode in enumerate(['inline','overlap','overlap','inline']*5)]
         order(lines)
+        reuse = [line.replace('inline', 'base').replace('overlap', 'candidate') for line in lines]
+        order(reuse, ('base', 'candidate'))
+        with self.assertRaises(ValueError):
+            order(reuse, ('candidate', 'base'))
+        with self.assertRaises(ValueError):
+            order(reuse)
         for bad in (lines[:-1], lines[::-1], [*lines, lines[-1]]):
             with self.assertRaises(ValueError):
                 order(bad)

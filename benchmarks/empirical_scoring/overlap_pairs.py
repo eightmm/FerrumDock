@@ -9,10 +9,10 @@ from compare_overlap import compare, inspect, require, sha
 from cpu_cache_pairs import paired
 
 
-def order(lines):
+def order(lines, arms=('inline', 'overlap')):
     actual = [line.split()[1:] for line in lines]
     expected = [[str(i), mode] for i in range(1, 11) for mode in
-                (('inline', 'overlap') if i % 2 else ('overlap', 'inline'))]
+                (arms if i % 2 else arms[::-1])]
     require(actual == expected, 'wrong ABBA order or missing launches')
 
 
@@ -26,6 +26,15 @@ def validate_receipt(root, size, identity, proof):
             report['receptor_count'] == 4 and report['sha256'] == sha(root/str(size)/'results.parquet'),
             'wrong result receipt')
     return report['effort']
+
+
+def telemetry(path, size):
+    with (path/f'{size}.gpu.csv').open() as stream:
+        samples = list(csv.reader(stream))[1:]
+    require(samples and all(len(s) == 6 for s in samples), 'missing GPU telemetry')
+    values = {key: median(float(s[col]) for s in samples) for col, key in enumerate(
+        ('sm_mhz', 'power_w', 'temperature_c', 'utilization_pct', 'device_used_mib'), 1)}
+    return dict(samples=len(samples), **values)
 
 
 def analyze(root, reader, size):
@@ -43,12 +52,7 @@ def analyze(root, reader, size):
             if reference is None:
                 reference = science
             require(reference == science, f'{i} {mode}: across-launch scientific drift')
-            with (path/f'{size}.gpu.csv').open() as stream:
-                samples = list(csv.reader(stream))[1:]
-            require(samples and all(len(s) == 6 for s in samples), 'missing GPU telemetry')
-            telemetry = {key: median(float(s[col]) for s in samples) for col, key in enumerate(
-                ('sm_mhz', 'power_w', 'temperature_c', 'utilization_pct', 'device_used_mib'), 1)}
-            metrics.append(dict(pair=i, policy=mode, **run[2], samples=len(samples), **telemetry))
+            metrics.append(dict(pair=i, policy=mode, **run[2], **telemetry(path, size)))
             runs.append(run)
         result = compare(*runs)
         require(result == json.loads((root/f'pair-{i}.json').read_text()), 'pair replay drift')
@@ -60,17 +64,20 @@ def analyze(root, reader, size):
                          wins=sum(r['B']['wall_ms'] < r['A']['wall_ms'] for r in pairs), stats=stats)
 
 
+def write_report(out, rows, summary):
+    out.mkdir()
+    with (out/'launches.csv').open('x') as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    (out/'summary.json').write_text(json.dumps(summary, allow_nan=False, indent=2)+'\n')
+    print(summary['wins'], summary['stats'])
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ('root', 'reader', 'out'):
         parser.add_argument(key, type=Path)
     parser.add_argument('--size', type=int, default=1000)
     args = parser.parse_args()
-    rows, summary = analyze(args.root, args.reader.resolve(), args.size)
-    args.out.mkdir()
-    with (args.out/'launches.csv').open('x') as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
-    (args.out/'summary.json').write_text(json.dumps(summary, allow_nan=False, indent=2)+'\n')
-    print(summary['wins'], summary['stats'])
+    write_report(args.out, *analyze(args.root, args.reader.resolve(), args.size))

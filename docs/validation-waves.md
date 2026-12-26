@@ -154,6 +154,20 @@ The overlap owner now keeps one weak reuse slot per admitted receptor path (up t
 
 `weak-overlap1.log`: fmt and fd-cli all-target clippy clean, 286 binary and 39 screen CLI tests passed, 14 ignored. `weak-overlap-focused2.log`: all three interleaving tests passed again, including live same-length input mutations, weak expiration, per-path reuse and interrupted recovery. These checks do not establish a speedup. Compare the clean Overlap1 and Overlap2 executables with the same Overlap1 `scale_wave.py` and fixture paths, `--multi --multi-overlap`, then `compare_reuse.py ROOT BASE CANDIDATE READER OUT SIZE` after both source-bound PyArrow checks.
 
+### Overlap2 weak reuse — fixed overlap policy, 10 pairs
+
+`compare_reuse.py Overlap2-ABBA1 BASE CANDIDATE READER NEW_OUT 1000 --abba` rechecked 20 monitored cold launches (five ABBA blocks). A = 41ffda83, B = 58cd8dc2; both ran `--multi --multi-overlap` via the same Overlap1 launcher with identical flags, inputs, PTX and verification scripts. All 20 launches matched the same per-task signature set, including 2,044,349,731 evaluations and 3,000 stored poses per launch. Each completed 1,000 tasks with 998,750 failed local solves, 1,012,358/1,024,000 completed chains and peak 32 open intents. The same roster was repeated. The comparison measures host reuse while overlap is enabled, not the policy change from inline.
+
+| Median | A | B | Median paired change, 95% interval |
+|---|---:|---:|---:|
+| tasks/s | 32.36 | 35.00 | +8.15% [7.76, 8.54] |
+| process wall s | 30.907 | 28.571 | −7.54% [−7.87, −7.20] |
+| summed preparation s | 3.724 | 1.564 | −58.11% [−58.65, −57.38] |
+| sampled RSS MiB | 206.87 | 190.78 | −7.06% [−9.21, −6.46] |
+| sampled process VRAM MiB | 884 | 884 | 0% [0, 0] |
+
+All ten pairs favored B. Bootstrap: 10,000 replicates, each drawing 10 pairs with replacement, seed 20261226. Device-wide usage medians were 50,465–50,471 MiB; not an exclusive GPU or warm-resident result. Summed preparation is neither a wall-time breakdown nor empirical reranking time. Do not multiply this result by the prior overlap improvement: the combined switch requires its own matched test. `Overlap2-ABBA1-report/{launches.csv,summary.json}`; replay of the prior same-build Overlap1 comparison still produced identical reports.
+
 ### Overlap2 CPU baseline and replay hardening
 
 Detached `58cd8dc28867ee451f0fbfffd1d045d12f883c78`, tree `9a7bec0349ef399a8a54e8f9baaf2b74f49d716b`, separate `target-Overlap2-cpu`, Rust 1.100.1, locked/offline: fmt, workspace all-target clippy with warnings denied, workspace tests, examples fd009_optimizer_bench, search_policy_bench, p5_search_bench and staged_search, CLI status/help passed. `Overlap2-cpu.log` SHA-256 `f5827ec7fe535137a15cc6d7cc96b829b3f66705014a1a9f1075bc6f5720e369` contains 92 test summaries: 1,347 passed, zero failed, 104 ignored. This does not qualify the ignored GPU tests.

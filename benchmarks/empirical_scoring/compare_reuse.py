@@ -4,10 +4,11 @@ import json
 from pathlib import Path
 
 from compare_overlap import compare, inspect, require, sha
-from overlap_pairs import validate_receipt
+from overlap_pairs import order, telemetry, validate_receipt, write_report
+from cpu_cache_pairs import paired
 
 
-def compare_builds(root, binaries, reader, size):
+def compare_builds(root, binaries, reader, size, *, reference=None):
     hashes = {key: sha(path) for key, path in binaries.items()}
     require(set(hashes) == {'base', 'candidate'} and len(set(hashes.values())) == 2,
             'two distinct builds required')
@@ -27,6 +28,9 @@ def compare_builds(root, binaries, reader, size):
         # The executable is the sole allowed difference and both digests are
         # recorded separately. Never loosen the ordinary same-build guard.
         identity.pop('binary')
+        if reference is not None:
+            science = (identity, signatures, common, hashes)
+            require(reference.setdefault('science', science) == science, 'across-launch scientific drift')
         batch = json.loads((folder/str(size)/'batch_manifest.json').read_text())
         measures['prepare_ms_total'] = batch['stage_timing_ms']['prepare_ms_total']
         results[key] = identity, signatures, measures
@@ -37,14 +41,36 @@ def compare_builds(root, binaries, reader, size):
     return result
 
 
+def analyze(root, binaries, reader, size):
+    arms = ('base', 'candidate')
+    order((root/'order.log').read_text().splitlines(), arms)
+    reference, rows, pairs = {}, [], []
+    for i in range(1, 11):
+        folder = root/str(i)
+        report = compare_builds(folder, binaries, reader, size, reference=reference)
+        require(report == json.loads((folder/'pair.json').read_text()), 'pair replay drift')
+        for arm in arms:
+            rows.append(dict(pair=i, policy=arm, **report[arm], **telemetry(folder/arm, size)))
+        pairs.append(dict(A=report['base'], B=report['candidate']))
+    stats = {key: paired(pairs, key) for key in pairs[0]['A'] if key != 'peak_open'}
+    identity, _, common, builds = reference['science']
+    return rows, dict(identity=identity, builds=builds, effort_per_launch=common[0], tasks=size,
+                      launches=len(rows), baseline='base', candidate='candidate', stats=stats,
+                      wins=sum(r['B']['wall_ms'] < r['A']['wall_ms'] for r in pairs))
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for field in ('root', 'base', 'candidate', 'reader', 'out'):
         parser.add_argument(field, type=Path)
     parser.add_argument('size', type=int)
+    parser.add_argument('--abba', action='store_true', help='audit ten numbered pairs and write a report directory')
     args = parser.parse_args()
-    report = compare_builds(args.root, dict(base=args.base, candidate=args.candidate),
-                            args.reader.resolve(), args.size)
+    inputs = (args.root, dict(base=args.base, candidate=args.candidate), args.reader.resolve(), args.size)
+    if args.abba:
+        write_report(args.out, *analyze(*inputs))
+        raise SystemExit(0)
+    report = compare_builds(*inputs)
     with args.out.open('x') as stream:
         json.dump(report, stream, allow_nan=False, indent=2)
         print(file=stream)
