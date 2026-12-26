@@ -1,13 +1,61 @@
+import json
 from pathlib import Path
+import tempfile
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'empirical_scoring'))
 from cpu_cache_pairs import paired
 from recovery_wave import by_task
+from activity_report import reduce_activity
+from scale_wave import assign_receptors, journal_check, verify_readback
 
 
 class WaveControls(unittest.TestCase):
+    def test_receptor_assignment_and_budget(self):
+        tasks = [dict(task_id=str(i), seed=42, ligand_row=i) for i in range(128)]
+        assign_receptors(tasks)
+        self.assertEqual(len({t['receptor'] for t in tasks}), 4)
+        for i, task in enumerate(tasks):
+            self.assertEqual(Path(task['box_json']).parent, Path(task['receptor']).parent)
+            self.assertEqual((task['task_id'], task['ligand_row'], task['seed']), (str(i), i, 42))
+        manifest = dict(tasks=[dict(task_id='a', total_evaluations=10, modes_written=3)])
+        effort = dict(num_modes_requested=9, num_modes_written=3, total_evaluations=10, chains_requested=1024)
+        prefix = '\t'.join(['a', '0'*16, '3', '10', *(['a'*64]*3), ''])
+        verify_readback([prefix + json.dumps(effort)], manifest)
+        for k in effort:
+            with self.assertRaises(ValueError):
+                verify_readback([prefix + json.dumps({**effort, k: 0})], manifest)
+
+    def test_journal_completion_is_required_and_terminal(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)/'journal.jsonl'
+            def write(kinds):
+                path.write_text(''.join(json.dumps(dict(sequence=i, event=dict(kind=k, task_id='x',
+                    attempt=1, failed=0)))+'\n' for i,k in enumerate(kinds)))
+            good = ['header', 'intent', 'observed', 'db_commit', 'finalized']
+            write(good)
+            self.assertEqual(journal_check(path, {'x'}), 1)
+            for bad in [good[:-1], good + ['finalized'], good[:2] + good[3:], good[:4]+good[3:]]:
+                write(bad)
+                with self.assertRaises(ValueError):
+                    journal_check(path, {'x'})
+
+    def test_overlapping_activity_is_not_additive(self):
+        def row(start, end, stream, kind='kernel'):
+            return dict(start=start, end=end, stream=stream, kind=kind, device=0, context=1,
+                        name='example', bytes=0, grid_x=4, block_x=128, registers=96, local_bytes=8)
+        activity = [row(4, 12, 2), row(1, 6, 1), row(5, 15, 3, 'copy'), row(15, 16, 2)]
+        r = reduce_activity(activity)
+        self.assertEqual(r['kernel_union_ns'], 12)
+        self.assertEqual(r['by_name']['kernel:example']['sum_ns'], 14)
+        self.assertEqual(r['simultaneous_copy_kernel_ns'], 7)
+        self.assertEqual(r['activity_union_ns'], 15)
+        self.assertEqual(r['concurrent_kernels_ns'], 2)
+        for wrong in [[], [row(0, 1, 1)], [row(3, 2, 1)], [row(1, 2, 1, 'copy')]]:
+            with self.assertRaises(ValueError):
+                reduce_activity(wrong)
+
     def test_two_sided_bootstrap(self):
         trials = [{'A': {'wall': 100}, 'B': {'wall': value}} for value in (90, 110)]
         lo, hi = paired(trials, 'wall')['ci95']
