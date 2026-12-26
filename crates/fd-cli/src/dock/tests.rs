@@ -964,6 +964,50 @@ fn base_args(extra: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn final_pose_selection_validates_before_restraint_io_and_keeps_archive_defaults() {
+    for (flag, value) in [
+        ("--rmsd-cutoff", "0"),
+        ("--rmsd-cutoff", "NaN"),
+        ("--energy-window", "-1"),
+        ("--energy-window", "inf"),
+    ] {
+        let (code, message) = parse_dock_args(&base_args(&[
+            "--backend",
+            "cpu",
+            "--restraints-json",
+            "does-not-exist.json",
+            flag,
+            value,
+        ]))
+        .err()
+        .unwrap();
+        assert_eq!(code, 2);
+        assert!(message.contains(flag), "{message}");
+    }
+    let baseline = parse_dock_args(&base_args(&[])).unwrap();
+    assert!(baseline.opt_ins.pose_selection.is_default());
+    let bounds = SearchBoxBounds::new(Vec3::ZERO, Vec3::new(20., 20., 20.)).unwrap();
+    let mut cfg = base_search_config(bounds, 42, 1, 1, 1, 9);
+    let original = cfg.final_clustering();
+    baseline.opt_ins.pose_selection.apply(&mut cfg);
+    assert_eq!(original, cfg.final_clustering());
+    for window in ["-0.0", "0"] {
+        let explicit = parse_dock_args(&base_args(&[
+            "--rmsd-cutoff",
+            "0.75",
+            "--energy-window",
+            window,
+        ]))
+        .unwrap();
+        explicit.opt_ins.pose_selection.apply(&mut cfg);
+        assert_eq!(cfg.final_clustering().rmsd_cutoff, 0.75);
+        assert_eq!(cfg.final_clustering().energy_window.unwrap().to_bits(), 0);
+        assert_eq!(cfg.archive_rmsd_cutoff, DEFAULT_RMSD_CUTOFF_ANGSTROM);
+        assert_eq!(cfg.energy_window, None);
+    }
+}
+
+#[test]
 fn policy_preset_resident_wide_matches_resident_mc_flag() {
     let preset = parse_dock_args(&base_args(&[
         "--backend",

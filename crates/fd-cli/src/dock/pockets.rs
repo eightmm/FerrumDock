@@ -235,6 +235,8 @@ impl Request {
                 "--mc-steps",
                 "--local-evals",
                 "--num-modes",
+                "--rmsd-cutoff",
+                "--energy-window",
                 "--cpu-threads",
                 "--spacing",
                 "--seed",
@@ -243,6 +245,11 @@ impl Request {
             &[("--cpu", "--cpu-threads")],
         )
         .map_err(|e| usage_err(format!("multi-pocket dock: {}", e.message)))?;
+        let selection =
+            fd_cli::cpu_runtime::PoseSelectionOptions::parse(&opts.values).map_err(usage_err)?;
+        if selection.energy_window_kcal_mol.is_some() {
+            return Err(usage_err("--energy-window is unsupported for multi-pocket docking: pocket grids have different search objectives"));
+        }
         for (flag, allowed) in [
             ("--backend", "cpu"),
             ("--scoring", "vina"),
@@ -347,7 +354,10 @@ impl Request {
             scoring: ScoringKind::Vina,
             spacing,
             overwrite: false,
-            opt_ins: Default::default(),
+            opt_ins: SearchOptIns {
+                pose_selection: selection,
+                ..Default::default()
+            },
         };
         Ok(Self {
             cfg,
@@ -880,6 +890,7 @@ fn cluster(
     mut candidates: Vec<Candidate>,
     metric: &RmsdMetric,
     limit: usize,
+    cutoff: f64,
 ) -> CliResult<Vec<Candidate>> {
     candidates.sort_by(|a, b| {
         a.energy().total_cmp(&b.energy()).then_with(|| {
@@ -893,14 +904,7 @@ fn cluster(
     let mut selected: Vec<Candidate> = Vec::new();
     'candidate: for mut candidate in candidates {
         for retained in &mut selected {
-            if rmsd_is_below(
-                &retained.heavy,
-                &candidate.heavy,
-                metric,
-                DEFAULT_RMSD_CUTOFF_ANGSTROM,
-            )
-            .map_err(exec_err)?
-            {
+            if rmsd_is_below(&retained.heavy, &candidate.heavy, metric, cutoff).map_err(exec_err)? {
                 retained.contributors.insert(candidate.pocket);
                 continue 'candidate;
             }
@@ -982,6 +986,7 @@ fn plan_json(
     }
     let mut cpu_budget = String::new();
     write_cpu_thread_budget(&mut cpu_budget, "", task.cfg.cpu_budget);
+    let selection = task.cfg.opt_ins.pose_selection;
     Ok(format!(
         concat!(
             r#"{{"schema":"fd-pocket-plan-v1","pocket_set_sha256":{},"receptor_manifest_sha256":{},"receptor_pdbqt_sha256":{},"ligand_manifest_sha256":{},"ligand_pdbqt_sha256":{},"#,
@@ -1004,7 +1009,9 @@ fn plan_json(
         task.search_cfg.search_box.feasibility_tolerance_angstrom,
         task.search_box.penalty_stiffness,
         json_escape(task.rmsd_info.metric_name),
-        DEFAULT_RMSD_CUTOFF_ANGSTROM,
+        selection
+            .rmsd_cutoff_angstrom
+            .unwrap_or(DEFAULT_RMSD_CUTOFF_ANGSTROM),
         task.cfg.num_modes,
         output_cap,
         overlaps.join(","),
@@ -1317,7 +1324,12 @@ pub(super) fn run(args: &[String]) -> CliResult<()> {
     }
     let mut poses = Vec::new();
     let mut output_errors = Vec::new();
-    match cluster(candidates, &task.rmsd_info.metric, task.cfg.num_modes) {
+    match cluster(
+        candidates,
+        &task.rmsd_info.metric,
+        task.cfg.num_modes,
+        task.search_cfg.final_clustering().rmsd_cutoff,
+    ) {
         Ok(selected) => {
             for c in selected {
                 match publish_pose(&ledger, &task.ligand, &c) {
@@ -1336,8 +1348,12 @@ pub(super) fn run(args: &[String]) -> CliResult<()> {
     } else {
         "success"
     };
+    let selection = task.cfg.opt_ins.pose_selection;
+    let selection_field = selection.rmsd_cutoff_angstrom.map_or_else(String::new, |cutoff| {
+        format!(r#""pose_selection":{{"rmsd_cutoff_angstrom":{cutoff},"energy_window_kcal_mol":null,"energy_basis":"raw_direct_inter_plus_intra_kcal_mol"}},"#)
+    });
     ledger.append(format!(
-        r#"{{"event":"search_and_pose_output_finished","status":{},"artifact_errors":{}}}"#,
+        r#"{{{selection_field}"event":"search_and_pose_output_finished","status":{},"artifact_errors":{}}}"#,
         json_escape(status),
         string_array(output_errors.iter())
     ))?;
@@ -1351,7 +1367,7 @@ pub(super) fn run(args: &[String]) -> CliResult<()> {
     let mut cpu_budget = String::new();
     write_cpu_thread_budget(&mut cpu_budget, "", task.cfg.cpu_budget);
     let manifest = format!(
-        r#"{{"schema":"fd-dock-pockets-v1","status":{},"plan":{plan_ref},"start_allocation":{},{cpu_budget}"ranking":"raw_direct_inter_plus_intra_kcal_mol","work_ledger":{{"path":"work-ledger.jsonl","sha256":{},"bytes":{}}},"work":{},"pockets":[{}],"poses":[{}],"artifact_errors":{}}}"#,
+        r#"{{"schema":"fd-dock-pockets-v1","status":{},"plan":{plan_ref},{selection_field}"start_allocation":{},{cpu_budget}"ranking":"raw_direct_inter_plus_intra_kcal_mol","work_ledger":{{"path":"work-ledger.jsonl","sha256":{},"bytes":{}}},"work":{},"pockets":[{}],"poses":[{}],"artifact_errors":{}}}"#,
         json_escape(status),
         request.allocation.json(),
         json_escape(&sha256_hex(&ledger_bytes)),

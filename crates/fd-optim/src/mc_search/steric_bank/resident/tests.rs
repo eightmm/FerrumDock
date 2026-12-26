@@ -279,6 +279,28 @@ fn resident_matches_both_cpu_epochs_with_hard_promotion_and_unchanged_soft_walke
 }
 
 #[test]
+fn final_selection_keeps_hard_promotion_work_and_support_radius() {
+    let hard = Well::default();
+    let run = |cfg: &SearchConfig| {
+        run_steric_cooperative_resident(&mut Replay::default(), &hard, cfg, &|_| true, None, None)
+            .unwrap()
+    };
+    let mut cfg = config(2271);
+    let (baseline, diagnostics) = run(&cfg);
+    assert!(baseline.result.candidates.len() > 1);
+    cfg.final_rmsd_cutoff = Some(100.0);
+    let (selected, changed) = run(&cfg);
+    assert_eq!(changed, diagnostics);
+    assert_eq!(selected.work, baseline.work);
+    assert_eq!(selected.result.accounting, baseline.result.accounting);
+    assert_eq!(selected.result.candidates, baseline.result.candidates[..1]);
+    assert_eq!(
+        selected.result.candidate_supports,
+        baseline.result.candidate_supports[..1]
+    );
+}
+
+#[test]
 fn promotion_batches_reuse_only_returned_credit_in_scalar_order() {
     let mut s = config(180);
     s.local_opt.max_evaluations = 5;

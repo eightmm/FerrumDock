@@ -136,6 +136,20 @@ candidate generation, parent selection and the search ledger.
   only if separated by that RMSD cutoff under the run's `--rmsd-metric`
   (`ensemble_rank`, `seed`, `seed_rank`, `pooled_reported_score`,
   `seed_reported_score`, `rmsd_from_ensemble_best`, `out_dir`). Existing fields and `runs` are unchanged.
+- Final mode selection (`dock`, fresh unsharded `screen`, default pose ranking):
+  `--rmsd-cutoff ANGSTROM` sets the finite positive minimum heavy-atom
+  separation (default 2 Å); `--energy-window KCAL_MOL` sets a finite
+  nonnegative, inclusive window above the best search objective before direct
+  refinement (default off). A zero window admits exact ties. Neither changes
+  the search archive or recovers poses already pruned. Direct minimization
+  reapplies the cutoff after coordinates move. Multi-seed pooling applies the
+  window to the retained candidates' original search objectives across seeds.
+  Custom options are recorded in `pose_selection` and are incompatible with
+  empirical ranking, device diversity, AD4, conformer/receptor ensemble docking
+  and Parquet export. Multi-pocket docking only accepts the RMSD cutoff.
+  `screen` additionally rejects custom selection with resume, sharding, result
+  DB or result schema options. `--store-energy-window` is a different storage
+  filter. The research entry point is `dock_grid_with_pose_selection`.
 - `screen --manifest` accepts a JSON object with a `tasks` array and optional
   `schema_version` set to `fd-screen-manifest-v1`, or a bare task array. Relative
   task paths resolve from the manifest's directory. Task-level seeds and work

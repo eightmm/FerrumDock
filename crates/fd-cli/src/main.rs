@@ -90,6 +90,10 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   [--seed N] [--num-seeds N] [--seeds S1,S2,...]
                   [--parquet-dir NEW_DIR [--result-schema preview|v1]]
                   [--exhaustiveness N] [--num-modes N]
+                  [--rmsd-cutoff ANGSTROM] [--energy-window KCAL_MOL]
+                  (final modes: minimum heavy-atom RMSD, default 2.0; optional inclusive
+                   window above the best grid search objective before direct refinement, off by default;
+                   minimize reapplies the RMSD cutoff after coordinates move)
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N]
                   [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
                   [--resident-csa | --resident-lga]
@@ -133,6 +137,7 @@ const SCREEN_USAGE: &str = "  ferrumdock screen --manifest PATH --out-dir DIR [-
                   [--preset|--policy-preset|--search-policy legacy@1|resident-wide@1|resident-dof-v2]
                   [--scoring vina|vinardo] [--search-strategy mc|lga|csa]
                   [--rmsd-metric direct|symmetry] [--seed N] [--exhaustiveness N] [--num-modes N]
+                  [--rmsd-cutoff ANGSTROM] [--energy-window KCAL_MOL]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N]
                   [--spacing ANGSTROM] [--refine-direct none|rescore|minimize] [--refine-top-k N]
                   [--pose-ranking default|empirical-core-v1|empirical-core-v2|empirical-rank-v2-fitted|empirical-core-v1-refine|empirical-core-v2-refine|empirical-rank-v2-fitted-refine]
@@ -594,6 +599,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available");
     println!("Dock initialization: random or seeded Halton (CPU and CUDA MC); CPU search supports distance restraints and diagonal preconditioning");
     println!("Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available");
+    println!("Final pose selection: --rmsd-cutoff ANGSTROM and --energy-window KCAL_MOL");
     println!("CUDA screen: shared-grid batching for compatible mixed ligands");
     println!("CUDA screen grouping: single-device host-controlled MC with the default local solver automatically packs an eligible mixed subset when the planned group count falls");
     println!("CUDA population diversity: direct-RMSD CSA bank and LGA archive decisions with host-controlled rounds");

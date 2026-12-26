@@ -115,6 +115,67 @@ fn all_strategies_receive_the_same_ordered_raw_starts() {
 }
 
 #[test]
+fn final_selection_preserves_search_work_and_resolves_overrides_independently() {
+    let mut base = config();
+    assert_eq!(base.final_clustering().energy_window, None);
+    base.energy_window = Some(-0.0);
+    assert_eq!(base.final_clustering().energy_window.unwrap().to_bits(), 0);
+    base.energy_window = Some(36.0);
+    base.archive_rmsd_cutoff = 6.0;
+    let mut wide = base.clone();
+    wide.final_rmsd_cutoff = Some(7.0);
+    let mut narrow = base.clone();
+    narrow.final_energy_window = Some(-0.0);
+    assert_eq!(
+        narrow.final_clustering().energy_window.unwrap().to_bits(),
+        0
+    );
+    assert_eq!(narrow.final_clustering().rmsd_cutoff, 6.0);
+    assert_eq!(wide.final_clustering().energy_window, Some(36.0));
+
+    let configs = [base, wide, narrow];
+    let mixed = run_mc_search_batch(&RecordingEvaluator::default(), &configs, None).unwrap();
+    for strategy in strategies() {
+        let results = configs.each_ref().map(|c| {
+            let e = RecordingEvaluator::default();
+            let result = run_strategy(&e, c, &strategy, None).unwrap();
+            assert_eq!(
+                &*e.batches.borrow(),
+                std::slice::from_ref(c.initial_poses.as_ref().unwrap())
+            );
+            result
+        });
+        if matches!(strategy, StrategyConfig::McChains) {
+            assert_eq!(mixed, results);
+        }
+        let [default, cutoff, window] = results;
+        assert_eq!(default.candidates.len(), 3);
+        for selected in [cutoff, window] {
+            assert_eq!(selected.candidates, default.candidates[..1]);
+            assert_eq!(selected.candidate_supports, default.candidate_supports[..1]);
+            assert_eq!(selected.accounting, default.accounting);
+            assert_eq!(selected.best_search_pose, default.best_search_pose);
+        }
+    }
+}
+
+#[test]
+fn invalid_final_selection_is_rejected_before_backend_work() {
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, -0.0, 0.0] {
+        let mut c = config();
+        c.final_rmsd_cutoff = Some(value);
+        for strategy in strategies() {
+            let e = RecordingEvaluator::default();
+            assert!(run_strategy(&e, &c, &strategy, None).is_err());
+            assert!(e.batches.borrow().is_empty());
+        }
+        c.final_rmsd_cutoff = None;
+        c.final_energy_window = Some(value);
+        assert_eq!(c.validate().is_ok(), value == 0.0);
+    }
+}
+
+#[test]
 fn invalid_cohorts_are_rejected_before_backend_work() {
     for bad_case in 0..4 {
         let mut c = config();

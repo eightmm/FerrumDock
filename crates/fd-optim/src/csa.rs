@@ -26,8 +26,8 @@ use crate::mc_search::{
     SearchError, SearchStopReason,
 };
 use crate::rmsd::{
-    cluster_top_k, compute_rmsd, direct_rmsd, ordinary_rmsd_coords, ClusteringConfig,
-    DiversePoseCandidate, RmsdMetric, ValidatedAutomorphismGroup,
+    cluster_top_k, compute_rmsd, direct_rmsd, ordinary_rmsd_coords, DiversePoseCandidate,
+    RmsdMetric, ValidatedAutomorphismGroup,
 };
 use fd_core::{wrap_angle_pi, EvalError, Pose, UnitQuaternion, Vec3};
 use std::borrow::Cow;
@@ -825,12 +825,7 @@ fn finalize_csa_result(
             accounting: acct,
         });
     }
-    let final_cfg = ClusteringConfig {
-        rmsd_cutoff: search.archive_rmsd_cutoff,
-        max_modes: search.num_modes,
-        energy_window: search.energy_window,
-        metric: search.rmsd_metric.clone(),
-    };
+    let final_cfg = search.final_clustering();
     let candidates = cluster_top_k(bank.members(), &final_cfg)?;
     let stop_reason = if acct.cancelled {
         SearchStopReason::Cancelled

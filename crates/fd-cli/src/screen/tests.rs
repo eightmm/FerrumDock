@@ -1685,6 +1685,120 @@ fn manifest_args() -> ScreenArgs {
     parse_args(&["--manifest", "m.json", "--out-dir", "out"].map(String::from)).unwrap()
 }
 
+#[test]
+fn screen_pose_selection_reaches_each_task_and_batch_configuration() {
+    let cfg = parse_args(
+        &[
+            "--manifest",
+            "m.json",
+            "--out-dir",
+            "out",
+            "--pose-ranking",
+            "default",
+            "--rmsd-cutoff",
+            "1.25",
+            "--energy-window",
+            "0",
+        ]
+        .map(String::from),
+    )
+    .unwrap();
+    let rows = [synthetic_task("a", ""), synthetic_task("b", "")];
+    let tasks = parse_manifest(&format!("[{}]", rows.join(",")), Path::new("."), &cfg).unwrap();
+    assert_eq!(tasks.len(), 2);
+    for task in &tasks {
+        let selection = task.dock.opt_ins.pose_selection;
+        assert_eq!(selection.rmsd_cutoff_angstrom, Some(1.25));
+        assert_eq!(selection.energy_window_kcal_mol, Some(0.0));
+    }
+    let outcome = Outcome {
+        records: tasks
+            .iter()
+            .map(|task| TaskRecord::failed(&task.id, "search", "failed", Cache::Miss))
+            .collect(),
+        assigned_devices: vec![None; tasks.len()],
+        stats: Stats::default(),
+        credits_released: true,
+        drained: false,
+    };
+    let telemetry = summarize_telemetry(&outcome, 1.0);
+    let report = format_batch_json(&cfg, &tasks, &outcome, &telemetry, 1.0);
+    assert!(report.contains(&format!(
+        r#""pose_selection": {}"#,
+        cfg.pose_selection.metadata_json()
+    )));
+    let defaults = manifest_args();
+    assert!(defaults.pose_selection.is_default());
+    let report = format_batch_json(&defaults, &tasks, &outcome, &telemetry, 1.0);
+    assert!(!report.contains("pose_selection"));
+}
+
+#[test]
+fn screen_pose_selection_errors_precede_input_io() {
+    let scratch = Scratch::new("fd-screen-selection-errors");
+    let base = [
+        "--manifest".to_owned(),
+        scratch.0.join("missing.json").display().to_string(),
+        "--out-dir".to_owned(),
+        scratch.0.join("out").display().to_string(),
+        "--ligand-library".to_owned(),
+        scratch.0.join("missing-library").display().to_string(),
+    ];
+    for (flags, expected) in [
+        (&["--rmsd-cutoff", "0"][..], "--rmsd-cutoff"),
+        (&["--energy-window", "NaN"], "--energy-window"),
+        (&["--energy-window", "-1"], "--energy-window"),
+        (&["--rmsd-cutoff", "1", "--resume"], "fresh unsharded run"),
+        (
+            &[
+                "--energy-window",
+                "0",
+                "--shard-index",
+                "0",
+                "--shard-count",
+                "2",
+            ],
+            "fresh unsharded run",
+        ),
+        (
+            &["--rmsd-cutoff", "1", "--parquet-dir", "dataset"],
+            "fresh unsharded run",
+        ),
+        (
+            &["--energy-window", "0", "--result-schema", "v1"],
+            "fresh unsharded run",
+        ),
+        (&["--energy-window", "0", "--result-db"], "--result-db"),
+        (
+            &["--rmsd-cutoff", "1", "--result-db", "--pose-store", "dof"],
+            "--result-db",
+        ),
+        (
+            &["--rmsd-cutoff", "1", "--pose-ranking", "empirical-core-v1"],
+            "default --pose-ranking",
+        ),
+        (
+            &[
+                "--energy-window",
+                "0",
+                "--backend",
+                "cuda",
+                "--search-strategy",
+                "lga",
+                "--device-diversity",
+            ],
+            "--device-diversity",
+        ),
+    ] {
+        let mut args = base.to_vec();
+        args.extend(flags.iter().map(|flag| flag.to_string()));
+        let (code, message) = run(&args).unwrap_err();
+        assert_eq!(code, 2, "{flags:?}: {message}");
+        assert!(message.contains(expected), "{flags:?}: {message}");
+    }
+    assert!(!scratch.0.join("out").exists());
+}
+
 fn synthetic_task(id: &str, extra: &str) -> String {
     format!(r#"{{"task_id": "{id}", "receptor": "r", "ligand": "l", "box_json": "b"{extra}}}"#)
 }

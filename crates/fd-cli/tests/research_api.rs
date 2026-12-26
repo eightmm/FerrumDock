@@ -3,11 +3,15 @@
 
 use fd_chem::{load_prepared_molecule, PreparedMolecule};
 use fd_cli::research_api::{
-    dock, Backend, BoxSpec, DockError, DockRequest, DockResult, MoleculeSource,
+    dock, dock_grid, dock_grid_with_pose_selection, Backend, BoxSpec, DockError, DockRequest,
+    DockResult, MoleculeSource, PoseSelectionOptions,
 };
+use fd_cli::scientific_policy::{FieldOrigin, ResolvedScientificConfig};
 use fd_core::Vec3;
 use fd_optim::mc_search::{OptimizerVariant, SearchStopReason};
+use fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM;
 use fd_scoring::ScoringProfileId;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
@@ -45,6 +49,157 @@ fn same(a: &DockResult, b: &DockResult) -> bool {
         && a.stop_reason == b.stop_reason
         && a.accounting == b.accounting
         && a.provenance == b.provenance
+}
+
+#[test]
+fn final_pose_selection_preserves_search_effort_and_records_the_request() {
+    let req = request();
+    let legacy = dock(&req, None).unwrap();
+    let default =
+        dock_grid_with_pose_selection(&req, PoseSelectionOptions::default(), None).unwrap();
+    assert!(same(&legacy, &default));
+    assert!(same(&dock_grid(&req, None).unwrap(), &default));
+    assert_eq!(
+        default.provenance.rmsd_cutoff_angstrom,
+        DEFAULT_RMSD_CUTOFF_ANGSTROM
+    );
+    assert_eq!(default.provenance.energy_window_kcal_mol, None);
+    assert!(default.poses.len() > 1);
+    let options = PoseSelectionOptions {
+        rmsd_cutoff_angstrom: Some(100.0),
+        energy_window_kcal_mol: Some(0.0),
+    };
+    let selected = dock_grid_with_pose_selection(&req, options, None).unwrap();
+    assert_eq!(selected.poses, default.poses[..1]);
+    assert_eq!(selected.accounting, default.accounting);
+    assert_eq!(selected.provenance.rmsd_cutoff_angstrom, 100.0);
+    assert_eq!(selected.provenance.energy_window_kcal_mol, Some(0.0));
+    assert_ne!(
+        selected.provenance.request_digest,
+        default.provenance.request_digest
+    );
+
+    let mut mutated = options;
+    mutated.energy_window_kcal_mol = Some(-0.0);
+    let negative = dock_grid_with_pose_selection(&req, mutated, None).unwrap();
+    assert!(same(&selected, &negative));
+    assert_eq!(
+        negative
+            .provenance
+            .energy_window_kcal_mol
+            .unwrap()
+            .to_bits(),
+        0
+    );
+}
+
+#[test]
+fn pose_selection_preserves_default_identity_and_tracks_explicit_overrides() {
+    let base = request().scientific_config().unwrap();
+    let builder = || ResolvedScientificConfig::builder(base.search_box);
+    let omitted = builder().build().unwrap();
+    let default = builder()
+        .pose_selection(PoseSelectionOptions::default())
+        .build()
+        .unwrap();
+    assert_eq!(omitted.provenance(None), default.provenance(None));
+    assert_eq!(omitted.origin_summary(), default.origin_summary());
+    assert_eq!(omitted.origin("rmsd_cutoff_angstrom"), None);
+    assert_eq!(omitted.origin("energy_window_kcal_mol"), None);
+
+    let mut explicit = default;
+    explicit.pose_selection.rmsd_cutoff_angstrom = Some(DEFAULT_RMSD_CUTOFF_ANGSTROM);
+    assert_eq!(explicit.digest(), omitted.digest());
+    assert_eq!(
+        explicit.origin("rmsd_cutoff_angstrom"),
+        Some(FieldOrigin::Explicit)
+    );
+    explicit.pose_selection.rmsd_cutoff_angstrom = Some(1.25);
+    assert_ne!(explicit.digest(), omitted.digest());
+    explicit.pose_selection.energy_window_kcal_mol = Some(0.0);
+    assert_eq!(
+        explicit.origin("energy_window_kcal_mol"),
+        Some(FieldOrigin::Explicit)
+    );
+    assert!(explicit
+        .origin_summary()
+        .ends_with("rmsd_cutoff_angstrom=explicit,energy_window_kcal_mol=explicit"));
+    explicit.pose_selection = PoseSelectionOptions::default();
+    assert_eq!(explicit.provenance(None), omitted.provenance(None));
+}
+
+#[test]
+fn signed_zero_window_has_canonical_provenance_after_parsing_and_mutation() {
+    let parse = |value: &str| {
+        PoseSelectionOptions::parse(&BTreeMap::from([("--energy-window".into(), value.into())]))
+            .unwrap()
+    };
+    let positive = parse("+0.0");
+    let negative = parse("-0.0");
+    assert_eq!(negative.energy_window_kcal_mol.unwrap().to_bits(), 0);
+    let base = request().scientific_config().unwrap();
+    let build = |selection| {
+        ResolvedScientificConfig::builder(base.search_box)
+            .pose_selection(selection)
+            .build()
+            .unwrap()
+    };
+    let expected = build(positive);
+    assert_ne!(
+        expected.digest(),
+        build(PoseSelectionOptions::default()).digest()
+    );
+    assert!(expected
+        .provenance(None)
+        .to_json()
+        .contains(r#""energy_window_kcal_mol":{"value":"0","origin":"explicit"}"#));
+    let mut mutated = expected.clone();
+    mutated.pose_selection.energy_window_kcal_mol = Some(-0.0);
+    for cfg in [build(negative), mutated] {
+        assert_eq!(cfg.pose_selection.metadata_json(), positive.metadata_json());
+        assert_eq!(
+            cfg.provenance(None).fields,
+            expected.provenance(None).fields
+        );
+        assert_eq!(
+            cfg.provenance(None).to_json(),
+            expected.provenance(None).to_json()
+        );
+        assert_eq!(cfg.origin_summary(), expected.origin_summary());
+        assert_eq!(cfg.digest(), expected.digest());
+    }
+}
+
+#[test]
+fn invalid_pose_selection_fails_before_input_and_after_mutation() {
+    let mut missing = request();
+    missing.ligand = MoleculeSource::Manifest(fixture("missing.fdmol"));
+    let mut cfg = missing.scientific_config().unwrap();
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, -0.0, 0.0] {
+        for flag in ["--rmsd-cutoff", "--energy-window"] {
+            if flag == "--energy-window" && value == 0.0 {
+                continue;
+            }
+            let values = BTreeMap::from([(flag.into(), value.to_string())]);
+            assert!(PoseSelectionOptions::parse(&values).is_err());
+            let mut invalid = PoseSelectionOptions::default();
+            if flag == "--rmsd-cutoff" {
+                invalid.rmsd_cutoff_angstrom = Some(value);
+            } else {
+                invalid.energy_window_kcal_mol = Some(value);
+            }
+            cfg.pose_selection = invalid;
+            assert!(cfg.validate().is_err());
+            assert!(ResolvedScientificConfig::builder(cfg.search_box)
+                .pose_selection(invalid)
+                .build()
+                .is_err());
+            assert!(matches!(
+                dock_grid_with_pose_selection(&missing, invalid, None),
+                Err(DockError::InvalidRequest(message)) if message.contains(flag)
+            ));
+        }
+    }
 }
 
 #[test]

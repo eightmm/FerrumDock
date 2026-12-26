@@ -27,8 +27,7 @@ use super::{
 };
 use crate::csa::{BankDecision, CsaBank};
 use crate::rmsd::{
-    cluster_top_k_with_support, rmsd_is_below, ClusteringConfig, DiversePoseCandidate,
-    DEFAULT_RMSD_CUTOFF_ANGSTROM,
+    cluster_top_k_with_support, rmsd_is_below, DiversePoseCandidate, DEFAULT_RMSD_CUTOFF_ANGSTROM,
 };
 use fd_core::Pose;
 use lineage::LineageTracker;
@@ -1437,12 +1436,7 @@ fn run_factorial_inner(
         PromotionPass::Terminal,
     )?;
 
-    let final_cfg = ClusteringConfig {
-        rmsd_cutoff: search.archive_rmsd_cutoff,
-        max_modes: search.num_modes,
-        energy_window: search.energy_window,
-        metric: search.rmsd_metric.clone(),
-    };
+    let final_cfg = search.final_clustering();
     diag.detail.hard_archive_entries = pools.hard_archive.len();
     let (candidates, candidate_supports): (Vec<_>, Vec<_>) = cluster_top_k_with_support(
         &pools.hard_archive,

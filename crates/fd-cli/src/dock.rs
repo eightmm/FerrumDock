@@ -668,6 +668,7 @@ impl PreconditionKind {
 /// manifests, `config_sha256` and results identical to a run without them.
 #[derive(Clone, Default)]
 pub(crate) struct SearchOptIns {
+    pub(crate) pose_selection: fd_cli::cpu_runtime::PoseSelectionOptions,
     pub(crate) audit_resident_candidates: bool,
     pub(crate) audit_resident_work: bool,
     pub(crate) steric_control: bool,
@@ -729,6 +730,7 @@ impl SearchOptIns {
 
     pub(crate) fn summary(&self, num_modes: usize) -> SearchOptInSummary {
         SearchOptInSummary {
+            pose_selection: self.pose_selection,
             steric_control: self.steric_control,
             admit_final_current: self.admit_final_current,
             device_diversity: self.device_diversity,
@@ -1230,6 +1232,7 @@ impl DockArgs {
             .refine_direct(refine_direct.as_str(), Explicit)
             .refine_top_k(refine_top_k, Explicit)
             .num_modes(self.num_modes, Explicit)
+            .pose_selection(self.opt_ins.pose_selection)
             .build()
             .map_err(usage_err)
     }
@@ -1922,6 +1925,7 @@ impl From<SearchFailure> for (u8, String) {
 /// at most in `seed`), eligible for exact-parity single-launch GPU packing.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct HomogeneousBatchKey {
+    final_selection_bits: (Option<u64>, Option<u64>),
     receptor_sha256: String,
     receptor_pdbqt_sha256: String,
     ligand_sha256: String,
@@ -2763,6 +2767,7 @@ pub(crate) struct DockSummary {
 /// receptor-frame coordinates (for pooled diversity clustering across seeds).
 #[derive(Clone, Debug)]
 pub(crate) struct EnsemblePose {
+    search_objective: f64,
     pub(crate) rank: usize,
     /// The run's own reported score, relative to that run's best-pose
     /// intramolecular energy (so it is not comparable across seeds).
@@ -3307,6 +3312,7 @@ impl PreparedDock {
             search_num_modes,
         );
         search_cfg.rmsd_metric = rmsd_info.metric.clone();
+        cfg.opt_ins.pose_selection.apply(&mut search_cfg);
         search_cfg.max_total_evaluations = cfg.opt_ins.search_evaluation_budget;
         if let Some(pre_rmsd) = cfg.opt_ins.pose_ranking_pre_rmsd {
             search_cfg.archive_rmsd_cutoff = pre_rmsd;
@@ -3440,7 +3446,10 @@ impl PreparedDock {
             search_execution: cfg.search_execution().to_owned(),
             refine_direct: refine_direct.as_str().to_owned(),
             rmsd_metric: cfg.rmsd_metric.as_str().to_owned(),
-            rmsd_cutoff_angstrom: DEFAULT_RMSD_CUTOFF_ANGSTROM,
+            rmsd_cutoff_angstrom: self
+                .search_cfg
+                .final_rmsd_cutoff
+                .unwrap_or(DEFAULT_RMSD_CUTOFF_ANGSTROM),
             mc_temperature_kcal_mol: DEFAULT_MC_TEMP_KCAL_MOL,
             resolved_mc_steps: self.resolved_mc_steps,
             local_max_evaluations: self.resolved_local_evals,
@@ -4339,6 +4348,10 @@ impl PreparedDock {
             }
         };
         HomogeneousBatchKey {
+            final_selection_bits: (
+                self.search_cfg.final_rmsd_cutoff.map(bits),
+                self.search_cfg.final_energy_window.map(bits),
+            ),
             receptor_sha256: sha256_hex(&self.receptor_bytes),
             receptor_pdbqt_sha256: self.receptor.provenance.input_sha256.clone(),
             ligand_sha256: sha256_hex(&self.ligand_bytes),
@@ -4578,16 +4591,8 @@ impl PreparedDock {
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| completed_failure(error.to_string()))?;
-        let candidates = cluster_top_k(
-            &bank,
-            &ClusteringConfig {
-                rmsd_cutoff: cfg.archive_rmsd_cutoff,
-                max_modes: cfg.num_modes,
-                energy_window: cfg.energy_window,
-                metric: cfg.rmsd_metric.clone(),
-            },
-        )
-        .map_err(|error| completed_failure(error.to_string()))?;
+        let candidates = cluster_top_k(&bank, &cfg.final_clustering())
+            .map_err(|error| completed_failure(error.to_string()))?;
         let stop_reason = match device.stop {
             ResidentCsaStop::Cancelled => SearchStopReason::Cancelled,
             ResidentCsaStop::EmptyFeasibleBank => SearchStopReason::AllChainsFailedInitialization,
@@ -5591,12 +5596,7 @@ impl PreparedDock {
                             let (kept, supports): (Vec<_>, Vec<_>) =
                                 fd_optim::rmsd::cluster_top_k_with_support(
                                     &slot.pools[t_idx],
-                                    &ClusteringConfig {
-                                        rmsd_cutoff: tcfg.archive_rmsd_cutoff,
-                                        max_modes: tcfg.num_modes,
-                                        energy_window: tcfg.energy_window,
-                                        metric: tcfg.rmsd_metric.clone(),
-                                    },
+                                    &tcfg.final_clustering(),
                                     fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM,
                                 )
                                 .map_err(|e| SearchError::from(e).to_string())?
@@ -6685,7 +6685,10 @@ impl PreparedDock {
                 box_source: self.box_source.clone(),
                 resolved_mc_steps: self.resolved_mc_steps,
                 local_max_evaluations: self.resolved_local_evals,
-                rmsd_cutoff_angstrom: DEFAULT_RMSD_CUTOFF_ANGSTROM,
+                rmsd_cutoff_angstrom: self
+                    .search_cfg
+                    .final_rmsd_cutoff
+                    .unwrap_or(DEFAULT_RMSD_CUTOFF_ANGSTROM),
                 mc_temperature_kcal_mol: DEFAULT_MC_TEMP_KCAL_MOL,
                 receptor: receptor_summary.clone(),
                 ligand: ligand_summary.clone(),
@@ -7166,7 +7169,12 @@ impl PreparedDock {
                 EnsemblePoses::Collect => manifest
                     .poses
                     .iter()
-                    .map(|record| EnsemblePose {
+                    .enumerate()
+                    .map(|(i, record)| EnsemblePose {
+                        search_objective: manifest
+                            .pose_refinements
+                            .get(i)
+                            .map_or(record.score.search_objective, |r| r.search_score),
                         rank: record.rank,
                         reported_score: record.score.reported_score,
                         interaction_energy: record.score.intermolecular
@@ -7388,7 +7396,7 @@ impl PreparedDock {
                             ReclusterMetric::SymmetryRmsd(group.clone())
                         }
                     },
-                    rmsd_cutoff_angstrom: self.search_cfg.archive_rmsd_cutoff,
+                    rmsd_cutoff_angstrom: self.search_cfg.final_clustering().rmsd_cutoff,
                     max_modes: target_modes,
                     energy_window: self.search_cfg.energy_window,
                 };
@@ -7917,6 +7925,13 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .any(|w| w[0] == "--scoring" && w[1] == "ad4");
     let pockets = pockets::requested(args);
     let ensemble = crate::ensemble_dock::requested(args);
+    if (ad4 || ensemble)
+        && args
+            .iter()
+            .any(|s| matches!(s.as_str(), "--energy-window" | "--rmsd-cutoff"))
+    {
+        return Err(usage_err("--energy-window and --rmsd-cutoff are unsupported for AD4 and conformer/receptor ensemble docking"));
+    }
     if ad4 || pockets || ensemble {
         if args
             .windows(2)
@@ -8493,7 +8508,7 @@ fn run_multiseed_dock(
     // best pose's intramolecular energy, because each seed's own
     // `reported_score` is relative to that seed's best pose. Per-seed manifests
     // and `runs` are unchanged.
-    let pooled: Vec<PooledPose> = outcomes
+    let mut pooled: Vec<PooledPose> = outcomes
         .iter()
         .enumerate()
         .filter_map(|(i, o)| match o {
@@ -8507,18 +8522,42 @@ fn run_multiseed_dock(
             })
         })
         .collect();
+    let selection = cfg.opt_ins.pose_selection;
+    if let Some(window) = selection.energy_window_kcal_mol {
+        if let Some(best) = pooled
+            .iter()
+            .map(|p| p.pose.search_objective)
+            .min_by(f64::total_cmp)
+        {
+            pooled.retain(|p| p.pose.search_objective <= best + window);
+        }
+    }
+    let cutoff = selection
+        .rmsd_cutoff_angstrom
+        .unwrap_or(DEFAULT_RMSD_CUTOFF_ANGSTROM);
     let ensemble = cluster_top_k(
         &pooled,
         &ClusteringConfig {
             max_modes: cfg.num_modes,
-            rmsd_cutoff: DEFAULT_RMSD_CUTOFF_ANGSTROM,
+            rmsd_cutoff: cutoff,
             metric: prepared_seeds[0].search_cfg.rmsd_metric.clone(),
             ..ClusteringConfig::default()
         },
     )
     .map_err(exec_err)?;
+    if !selection.is_default() {
+        json.push_str(&format!(
+            "  \"pose_selection\": {},\n",
+            selection.metadata_json()
+        ));
+    }
+    let cutoff_text = if selection.is_default() {
+        format!("{cutoff:.6}")
+    } else {
+        cutoff.to_string()
+    };
     json.push_str(&format!(
-        "  \"ensemble_rmsd_cutoff_angstrom\": {DEFAULT_RMSD_CUTOFF_ANGSTROM:.6},\n  \"ensemble_poses\": [\n"
+        "  \"ensemble_rmsd_cutoff_angstrom\": {cutoff_text},\n  \"ensemble_poses\": [\n"
     ));
     for (i, entry) in ensemble.iter().enumerate() {
         let rmsd_from_best = if i == 0 {
@@ -8796,6 +8835,8 @@ fn parse_search_opt_ins(
             .map(String::as_str)
             .unwrap_or("none"),
     )?;
+    let pose_selection =
+        fd_cli::cpu_runtime::PoseSelectionOptions::parse(values).map_err(usage_err)?;
     let restraints_path = values.get("--restraints-json");
     let cuda_reject = |flag: &str| {
         usage_err(format!(
@@ -8827,6 +8868,7 @@ fn parse_search_opt_ins(
         None => None,
     };
     Ok(SearchOptIns {
+        pose_selection,
         audit_resident_candidates: false,
         audit_resident_work: false,
         steric_control: false,
@@ -8888,6 +8930,8 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--num-seeds",
         "--exhaustiveness",
         "--num-modes",
+        "--rmsd-cutoff",
+        "--energy-window",
         "--mc-steps",
         "--local-evals",
         "--cpu-threads",
@@ -9299,6 +9343,11 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     } else {
         None
     };
+    if !opt_ins.pose_selection.is_default()
+        && (pose_ranking.is_empirical() || flag_set.contains("--device-diversity"))
+    {
+        return Err(usage_err("--rmsd-cutoff and --energy-window cannot be combined with empirical ranking or --device-diversity"));
+    }
     opt_ins.pose_ranking = pose_ranking;
     opt_ins.pose_ranking_pool = pose_ranking_pool;
     opt_ins.pose_ranking_pre_rmsd = pose_ranking_pre_rmsd;
@@ -9381,6 +9430,11 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         vec![base_seed]
     };
     opt_ins.parquet_dir = values.get("--parquet-dir").map(PathBuf::from);
+    if opt_ins.parquet_dir.is_some() && !opt_ins.pose_selection.is_default() {
+        return Err(usage_err(
+            "--rmsd-cutoff and --energy-window are unsupported with --parquet-dir",
+        ));
+    }
     if let Some(path) = &opt_ins.parquet_dir {
         let canonical_multiseed = seeds.len() > 1 && backend == BackendKind::Cpu && canonical_v1;
         if canonical_multiseed

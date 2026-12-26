@@ -205,6 +205,11 @@ impl Collector {
         if self.tasks.contains_key(&ordinal) || self.pending.contains_key(&ordinal) {
             return Err("duplicate canonical screen task".into());
         }
+        if !run.opt_ins.pose_selection.is_default() {
+            return Err(
+                "canonical screen results do not support --rmsd-cutoff or --energy-window".into(),
+            );
+        }
         let rec_size = loaded_size(rec)?;
         let lig_size = loaded_size(lig)?;
         let saved = self.capacity.clone();
@@ -2643,6 +2648,29 @@ mod tests {
             .is_err());
         let t = terminal("/r", "/unmeasured", RequestedBox::Explicit([0.0; 6]));
         assert!(c.bind_preflight(&t, &(rec, lig)).is_err());
+    }
+
+    #[test]
+    fn canonical_capture_rejects_custom_pose_selection_before_retaining_rows() {
+        use super::canonical_dock::tests::{load_fixture_pair, run_record};
+        let ((rec, rec_ver), (lig, lig_ver)) = load_fixture_pair();
+        let mut run = run_record(7, lig.molecule.atoms.len(), 1);
+        run.opt_ins.pose_selection.energy_window_kcal_mol = Some(0.0);
+        let mut collector = Collector::new(Admitted::default());
+        let err = collector
+            .capture(
+                "run",
+                "task",
+                0,
+                &[],
+                &run,
+                "vina",
+                (&rec.molecule, &rec.manifest_bytes, &rec_ver),
+                (&lig.molecule, &lig.manifest_bytes, &lig_ver),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("--energy-window"));
+        assert!(collector.tasks.is_empty() && collector.pending.is_empty());
     }
 
     fn real_sealed_task(

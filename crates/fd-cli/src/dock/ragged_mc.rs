@@ -478,12 +478,7 @@ fn ragged_resident(
                 .measure_resident_candidates(|| {
                     fd_optim::rmsd::cluster_top_k_with_support(
                         &a.pool,
-                        &ClusteringConfig {
-                            rmsd_cutoff: cfg.archive_rmsd_cutoff,
-                            max_modes: cfg.num_modes,
-                            energy_window: cfg.energy_window,
-                            metric: cfg.rmsd_metric.clone(),
-                        },
+                        &cfg.final_clustering(),
                         fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM,
                     )
                 })

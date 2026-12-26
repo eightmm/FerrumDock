@@ -34,6 +34,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TryRecvError}
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use fd_cli::cpu_runtime::PoseSelectionOptions;
 use fd_core::Vec3;
 use fd_cuda::coop_dispatch::DeviceLaunchProfile;
 use fd_cuda::multi_gpu::{
@@ -243,6 +244,7 @@ struct ScreenArgs {
     devices: Vec<i32>,
     partition: PartitionMode,
     device_diversity: bool,
+    pose_selection: PoseSelectionOptions,
     optimizer: OptimizerVariant,
     scoring: ScoringKind,
     seed: u64,
@@ -373,6 +375,8 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--cuda-mapping",
         "--search-strategy",
         "--rmsd-metric",
+        "--rmsd-cutoff",
+        "--energy-window",
         "--optimizer",
         "--opt01-trial",
         "--scoring",
@@ -482,6 +486,27 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
                     ("--device-ordinals", "--devices"),
                 ],
             )));
+        }
+    }
+    let pose_selection = PoseSelectionOptions::parse(&values).map_err(usage_err)?;
+    if !pose_selection.is_default() {
+        if resume
+            || db_requested
+            || [
+                "--shard-index",
+                "--shard-count",
+                "--parquet-dir",
+                "--result-schema",
+            ]
+            .iter()
+            .any(|key| values.contains_key(*key))
+        {
+            return Err(usage_err("screen --rmsd-cutoff and --energy-window require a fresh unsharded run without Parquet output or --result-db"));
+        }
+        if device_diversity {
+            return Err(usage_err(
+                "screen --rmsd-cutoff and --energy-window cannot be combined with --device-diversity",
+            ));
         }
     }
     // Keep defaults separate from flags so optimizer and CUDA mapping
@@ -795,6 +820,11 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             .map(String::as_str)
             .unwrap_or("default"),
     )?;
+    if pose_ranking.is_empirical() && !pose_selection.is_default() {
+        return Err(usage_err(
+            "screen --rmsd-cutoff and --energy-window require default --pose-ranking",
+        ));
+    }
     if pose_ranking.is_empirical() && scoring != ScoringKind::Vina {
         return Err(usage_err(
             "--pose-ranking empirical profiles require --scoring vina",
@@ -1123,6 +1153,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             },
         )?,
         num_modes: parse_pos_usize(values.get("--num-modes"), "--num-modes", defaults.num_modes)?,
+        pose_selection,
         mc_steps,
         local_evals,
         cpu_budget,
@@ -1329,6 +1360,7 @@ fn task_parser<'a>(
             spacing: cfg.spacing,
             overwrite: cfg.overwrite,
             opt_ins: SearchOptIns {
+                pose_selection: cfg.pose_selection,
                 resident_pair_stage: matches!(cfg.trial, crate::dock::ResidentTrial::Ordered),
                 device_diversity: cfg.device_diversity,
                 parquet_dir: cfg.parquet_dir.clone(),
@@ -4361,6 +4393,9 @@ fn write_batch_json(
     );
     let _ = writeln!(out, "  \"configuration\": {{");
     out.json_field(4, "manifest", json_escape(&cfg.manifest));
+    if !cfg.pose_selection.is_default() {
+        out.json_field(4, "pose_selection", cfg.pose_selection.metadata_json());
+    }
     if let Some(head) = cfg.retry_head {
         out.json_field(
             4,
