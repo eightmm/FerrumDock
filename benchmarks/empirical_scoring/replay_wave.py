@@ -53,6 +53,20 @@ def validate_p5(r, raw, *, wide=False):
                   'wrong final subtotal')
             check(raw['search_evals'] <= raw['max_evals'] - (680 if refinement else 40), 'unreserved final work')
     check(raw['audit_evals'] <= raw.get('audit_reserve', 32768), 'audit overrun')
+    if 'search_termination' in raw:
+        remaining = raw['unused_search_evals']
+        audit_left = raw['unused_audit_evals']
+        check(remaining in (0, 1) and audit_left >= 0 and audit_left + raw['audit_evals'] == raw['audit_reserve'],
+              'invalid unused search or audit credits')
+        reason = 'insufficient_proposal_credit' if remaining else 'search_budget_exhausted'
+        check(raw['search_termination'] == reason, 'wrong budget termination')
+        reserve = (680 if raw['arm'].endswith('_emp_refine') else 40) if wide and raw['arm'] != 'S00_vina_mc' else (
+            18 if raw['arm'] in ('S01_vina_mc_emp_rank', 'S04_clash_fast_full_emp') else 0)
+        check(raw['search_evals'] == work - raw['final_evals'] and
+              raw['search_evals'] + remaining + audit_left + reserve == raw['max_evals'], 'unbalanced partitions')
+        solves = raw['fast_min'] + raw['full_ref'] + raw['clash_audit_checked']
+        check(0 <= raw['failed_solves'] <= solves and 0 <= raw['truncated_solves'] <= solves - raw['failed_solves'],
+              'inconsistent solve counts')
     rank = raw['first_hit']
     check(0 <= rank <= raw['modes'] <= 9, 'bad rank')
     if raw['modes']:

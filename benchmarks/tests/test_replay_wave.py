@@ -47,6 +47,14 @@ class ReplayTests(unittest.TestCase):
             data = dict(raw, **patch)
             return replay.validate_p5(dict(data, status='ok', returncode=0), data, wide=True)
         self.assertEqual(verify(), (1, 4035))
+        raw.update(search_termination='search_budget_exhausted', unused_search_evals=0,
+                   unused_audit_evals=0, audit_reserve=0, fast_min=2, full_ref=3,
+                   clash_audit_checked=0, failed_solves=1, truncated_solves=4)
+        self.assertEqual(verify(), (1, 4035))
+        for patch in [dict(search_termination='other'), dict(unused_search_evals=1),
+                      dict(unused_audit_evals=1), dict(failed_solves=2), dict(truncated_solves=-1)]:
+            with self.assertRaises(ValueError):
+                verify(**patch)
         for patch in [dict(verification_evals=19), dict(emp_refine_accepted=21),
                       dict(search_and_final_capped=False), dict(total_evals=4036, search_evals=3417, full_evals=3417)]:
             with self.assertRaises(ValueError):

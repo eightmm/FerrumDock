@@ -655,13 +655,24 @@ fn main() -> Result<()> {
     if capped_post && total > max_evals {
         return Err("P5 total work exceeded cap".into());
     }
+    let t = &res.telemetry;
+    if t.total_evaluations + t.unused_search_evaluations + t.unused_audit_evaluations
+        != cfg.max_evaluations
+    {
+        return Err("P5 unbalanced search partitions".into());
+    }
+    let stop = format!(
+        "\"search_termination\":\"{}\",\"truncated_solves\":{},\"failed_solves\":{},\"unused_search_evals\":{},\"unused_audit_evals\":{},",
+        t.search_termination(), t.truncated_solves, t.failed_solves,
+        t.unused_search_evaluations, t.unused_audit_evaluations
+    );
     if matches!(cfg.acceptance_mode, AcceptanceMode::LateMixed { .. }) {
         let poses: Vec<Vec<_>> = ranked
             .iter()
             .map(|c| c.heavy_coords.iter().map(|v| [v.x, v.y, v.z]).collect())
             .collect();
         let t = res.telemetry;
-        println!("{{\"arm\":\"{arm}\",\"seed\":{seed},\"search_evals\":{},\"acceptance_evals\":{},\"accepted\":{},\"proposals\":{},\"post_evals\":{},\"final_evals\":{final_evals},\"total_evals\":{total},\"search_and_final_capped\":{capped_post},\"search_ms\":{search_ms},\"refine_ms\":{refine_ms},\"poses\":{poses:?}}}", t.total_evaluations,t.empirical_evaluations,t.accepted,t.proposals_total,post_evals);
+        println!("{{\"arm\":\"{arm}\",\"seed\":{seed},{stop}\"search_evals\":{},\"acceptance_evals\":{},\"accepted\":{},\"proposals\":{},\"post_evals\":{},\"final_evals\":{final_evals},\"total_evals\":{total},\"search_and_final_capped\":{capped_post},\"search_ms\":{search_ms},\"refine_ms\":{refine_ms},\"poses\":{poses:?}}}", t.total_evaluations,t.empirical_evaluations,t.accepted,t.proposals_total,post_evals);
         return Ok(());
     }
 
@@ -700,7 +711,7 @@ fn main() -> Result<()> {
         .map_or_else(|| "null".to_string(), |v| v.to_string());
     let pivot_mean = t.initial_pivot_distance_sum / t.initial_pivots as f64;
     println!(
-        "{{\"arm\":\"{arm}\",\"seed\":{seed},\"max_evals\":{max_evals},\"first_feasible_proposal\":{first},\"initial_pivot_mean_distance\":{pivot_mean},\"initial_pivot_max_distance\":{},\"max_local_box_violation\":{},\"infeasible\":{},\"fast_promotions\":{},\"audit_reserve\":{},\"audit_evals\":{},\"final_evals\":{final_evals},\"search_evals\":{}, \"first_hit\":{first_hit},\"top1_rmsd\":{top1_rmsd},\"best_rmsd\":{best_rmsd},\"reason\":{reason},\"post_evals\":{post_evals},\"modes\":{},\"total_evals\":{},\"screen_evals\":{},\"fast_evals\":{},\"full_evals\":{},\"emp_evals\":{},\"emp_refine_evals\":{emp_refine_evals},\"emp_refine_accepted\":{emp_refine_accepted},{refinement_fields}\"proposals\":{},\"clash_rejected\":{},\"clash_audit_checked\":{},\"clash_audit_better\":{},\"fast_min\":{},\"full_ref\":{},\"accepted\":{},\"admitted\":{},\"multiconf_init_ms\":{multiconf_init_ms:.2},\"search_ms\":{search_ms:.2},\"refine_ms\":{refine_ms:.2},\"total_ms\":{total_ms:.2}}}",
+        "{{\"arm\":\"{arm}\",\"seed\":{seed},\"max_evals\":{max_evals},{stop}\"first_feasible_proposal\":{first},\"initial_pivot_mean_distance\":{pivot_mean},\"initial_pivot_max_distance\":{},\"max_local_box_violation\":{},\"infeasible\":{},\"fast_promotions\":{},\"audit_reserve\":{},\"audit_evals\":{},\"final_evals\":{final_evals},\"search_evals\":{}, \"first_hit\":{first_hit},\"top1_rmsd\":{top1_rmsd},\"best_rmsd\":{best_rmsd},\"reason\":{reason},\"post_evals\":{post_evals},\"modes\":{},\"total_evals\":{},\"screen_evals\":{},\"fast_evals\":{},\"full_evals\":{},\"emp_evals\":{},\"emp_refine_evals\":{emp_refine_evals},\"emp_refine_accepted\":{emp_refine_accepted},{refinement_fields}\"proposals\":{},\"clash_rejected\":{},\"clash_audit_checked\":{},\"clash_audit_better\":{},\"fast_min\":{},\"full_ref\":{},\"accepted\":{},\"admitted\":{},\"multiconf_init_ms\":{multiconf_init_ms:.2},\"search_ms\":{search_ms:.2},\"refine_ms\":{refine_ms:.2},\"total_ms\":{total_ms:.2}}}",
         t.initial_pivot_distance_max,
         t.maximum_local_box_violation,
         t.candidates_infeasible,

@@ -120,6 +120,13 @@ pub struct AdaptiveSearchTelemetry {
     pub full_evaluations: usize,
     pub empirical_evaluations: usize,
     pub clash_audit_evaluations: usize,
+    /// Counts all fast, full and audit solves, including discarded trials.
+    pub truncated_solves: usize,
+    pub failed_solves: usize,
+    /// Remaining credit below the minimum cost of a new search proposal.
+    pub unused_search_evaluations: usize,
+    /// Unspent audit credit cannot be used for ordinary proposals.
+    pub unused_audit_evaluations: usize,
     /// Post-search scoring belongs to the caller. Clustering uses cached scores.
     pub final_evaluations: usize,
     pub proposals_total: usize,
@@ -145,6 +152,20 @@ pub struct AdaptiveSearchTelemetry {
 }
 
 impl AdaptiveSearchTelemetry {
+    fn record_solve(&mut self, result: &LocalOptOutcome) {
+        self.truncated_solves += usize::from(result.termination.is_truncated());
+        self.failed_solves += usize::from(!result.termination.is_eligible());
+    }
+
+    /// Why the search loop stopped, independent of whether the archive is empty.
+    pub fn search_termination(&self) -> &'static str {
+        if self.unused_search_evaluations == 0 {
+            "search_budget_exhausted"
+        } else {
+            "insufficient_proposal_credit"
+        }
+    }
+
     fn search_work(&self) -> usize {
         self.screen_evaluations
             + self.fast_evaluations
@@ -412,6 +433,7 @@ impl<E: PoseSearchEvaluator + ?Sized> CheckedEvaluator<'_, E> {
     ) -> Result<LocalOptOutcome, SearchError> {
         let fast = if let Some(limit) = cfg.fast_local_evals {
             let fast = self.solve(start, &cfg.local_opt, limit.min(available))?;
+            telemetry.record_solve(&fast);
             telemetry.fast_minimized += 1;
             telemetry.fast_evaluations += fast.evaluations;
             available -= fast.evaluations;
@@ -431,6 +453,7 @@ impl<E: PoseSearchEvaluator + ?Sized> CheckedEvaluator<'_, E> {
             &cfg.local_opt,
             cfg.full_local_evals.min(available),
         )?;
+        telemetry.record_solve(&full);
         telemetry.full_refined += 1;
         telemetry.full_evaluations += full.evaluations;
         if let Some(fast) = fast {
@@ -634,6 +657,9 @@ where
             let spent = telemetry.search_work() - telemetry.clash_audit_evaluations;
             let remaining = search_limit - spent;
             if remaining < minimum {
+                telemetry.unused_search_evaluations = remaining;
+                telemetry.unused_audit_evaluations =
+                    cfg.audit_reserve - telemetry.clash_audit_evaluations;
                 break 'search;
             }
             // Leave enough for each remaining chain to attempt initialization.
@@ -684,6 +710,7 @@ where
                             &cfg.local_opt,
                             cfg.full_local_evals.min(audit_left),
                         )?;
+                        telemetry.record_solve(&audit);
                         telemetry.clash_audit_checked += 1;
                         telemetry.clash_audit_evaluations += audit.evaluations;
                         if audit.termination.is_eligible()
@@ -1309,10 +1336,34 @@ mod tests {
             ..probe()
         };
         let res = run_adaptive_search(&eval, &bounds(), &small_config(), None::<Score>).unwrap();
+        assert!(!res.candidates.is_empty());
+        assert_eq!(res.telemetry.truncated_solves, res.telemetry.full_refined);
+        assert_eq!(res.telemetry.failed_solves, 0);
+        assert_eq!(
+            res.telemetry.search_termination(),
+            "search_budget_exhausted"
+        );
         for c in res.candidates {
             assert_eq!(c.local_termination, LocalTermination::MaximumEvaluations);
             assert!(c.local_truncated);
         }
+    }
+
+    #[test]
+    fn unspent_search_and_audit_credits_are_separate() {
+        let cfg = AdaptiveSearchConfig {
+            max_evaluations: 7,
+            audit_reserve: 2,
+            acceptance_mode: AcceptanceMode::EmpiricalOnly { temperature: 1.0 },
+            ..small_config()
+        };
+        let result =
+            run_adaptive_search(&probe(), &bounds(), &cfg, Some(|_: &[Vec3], _| 0.0)).unwrap();
+        let t = result.telemetry;
+        assert_eq!(t.total_evaluations, 4);
+        assert_eq!(t.unused_search_evaluations, 1);
+        assert_eq!(t.unused_audit_evaluations, 2);
+        assert_eq!(t.search_termination(), "insufficient_proposal_credit");
     }
 
     #[test]
