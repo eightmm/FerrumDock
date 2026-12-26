@@ -853,6 +853,65 @@ pub struct CandidatePose {
     pub feasible: bool,
 }
 
+impl CandidatePose {
+    /// Common validated boundary between a local result and MC retention.
+    pub(super) fn from_local(
+        outcome: LocalOptOutcome,
+        heavy: &[usize],
+        bounds: &SearchBoxBounds,
+        candidate_id: u64,
+        chain_id: usize,
+        proposal_index: usize,
+    ) -> Result<Self, SearchError> {
+        if !outcome.termination.is_eligible() || !outcome.energy.is_finite() {
+            return Err(SearchError::EvaluatorMismatch("ineligible local result"));
+        }
+        let heavy_coords = extract_heavy_coords(&outcome.atom_coords, heavy)?;
+        let violation = bounds.max_violation(&heavy_coords);
+        if !violation.is_finite() {
+            return Err(EvalError::NonFinite("box violation").into());
+        }
+        Ok(Self {
+            candidate_id,
+            chain_id,
+            proposal_index,
+            pose: outcome.pose,
+            energy: outcome.energy,
+            heavy_coords,
+            atom_coords: outcome.atom_coords,
+            local_termination: outcome.termination,
+            local_truncated: outcome.termination.is_truncated(),
+            local_evaluations: outcome.evaluations,
+            local_iterations: outcome.iterations,
+            max_box_violation_angstrom: violation,
+            feasible: violation <= bounds.feasibility_tolerance_angstrom,
+        })
+    }
+}
+
+/// Preserve each controller's floating-point convention and lazy RNG draw.
+#[derive(Clone, Copy)]
+pub(super) enum MetropolisMath {
+    LogUniform,
+    Exponential,
+}
+
+impl MetropolisMath {
+    pub(super) fn accepts(self, delta: f64, temperature: f64, draw: impl FnOnce() -> f64) -> bool {
+        if delta <= 0.0 {
+            return true;
+        }
+        if temperature == 0.0 {
+            return false;
+        }
+        let uniform = draw();
+        match self {
+            Self::LogUniform => uniform.ln() < -delta / temperature,
+            Self::Exponential => uniform < (-delta / temperature).exp(),
+        }
+    }
+}
+
 impl DiversePoseCandidate for CandidatePose {
     fn sort_energy(&self) -> f64 {
         self.energy.search_objective
@@ -2032,36 +2091,21 @@ fn run_mc_search_mixed_batch_counted(
                     {
                         continue;
                     }
-                    let Ok(heavy_coords) = extract_heavy_coords(
-                        &outcome.atom_coords,
+                    let Ok(candidate) = CandidatePose::from_local(
+                        outcome,
                         layouts[task_idx].heavy_atom_indices,
+                        &task.config.search_box,
+                        task.next_candidate_id,
+                        chain_id,
+                        0,
                     ) else {
                         continue;
                     };
-                    if !outcome.termination.is_eligible() || !outcome.energy.is_finite() {
-                        continue;
-                    }
-                    if outcome.termination.is_truncated() {
-                        task.accounting.proposals_truncated_local += 1;
-                    }
-                    let violation = task.config.search_box.max_violation(&heavy_coords);
-                    let feasible =
-                        violation <= task.config.search_box.feasibility_tolerance_angstrom;
-                    let candidate = CandidatePose {
-                        candidate_id: task.next_candidate_id,
-                        chain_id,
-                        proposal_index: 0,
-                        pose: outcome.pose.clone(),
-                        energy: outcome.energy,
-                        heavy_coords,
-                        atom_coords: outcome.atom_coords,
-                        local_termination: outcome.termination,
-                        local_truncated: outcome.termination.is_truncated(),
-                        local_evaluations: outcome.evaluations,
-                        local_iterations: outcome.iterations,
-                        max_box_violation_angstrom: violation,
-                        feasible,
-                    };
+                    task.accounting.proposals_truncated_local +=
+                        usize::from(candidate.local_truncated);
+                    let feasible = candidate.feasible;
+                    let next_pose = candidate.pose.clone();
+                    let next_energy = candidate.energy;
                     task.next_candidate_id += 1;
                     if let Some(controller) = restart.as_deref_mut() {
                         controller.observe(&candidate)?;
@@ -2080,8 +2124,8 @@ fn run_mc_search_mixed_batch_counted(
                         task.accounting.proposals_infeasible += 1;
                     }
                     chain.initialized = true;
-                    chain.walker.pose = outcome.pose;
-                    chain.walker.energy = outcome.energy;
+                    chain.walker.pose = next_pose;
+                    chain.walker.energy = next_energy;
                     chain.walker.feasible = feasible;
                     task.accounting.chains_initialized += 1;
                 }
@@ -2197,39 +2241,22 @@ fn run_mc_search_mixed_batch_counted(
                                 continue;
                             }
 
-                            let Ok(heavy_coords) = extract_heavy_coords(
-                                &outcome.atom_coords,
+                            let Ok(candidate) = CandidatePose::from_local(
+                                outcome,
                                 layouts[task_idx].heavy_atom_indices,
+                                &task.config.search_box,
+                                task.next_candidate_id,
+                                chain_id,
+                                proposal_idx,
                             ) else {
                                 task.accounting.proposals_rejected_local_failure += 1;
                                 continue;
                             };
-                            if !outcome.termination.is_eligible() || !outcome.energy.is_finite() {
-                                task.accounting.proposals_rejected_local_failure += 1;
-                                continue;
-                            }
-                            if outcome.termination.is_truncated() {
-                                task.accounting.proposals_truncated_local += 1;
-                            }
-
-                            let violation = task.config.search_box.max_violation(&heavy_coords);
-                            let feasible =
-                                violation <= task.config.search_box.feasibility_tolerance_angstrom;
-                            let candidate = CandidatePose {
-                                candidate_id: task.next_candidate_id,
-                                chain_id,
-                                proposal_index: proposal_idx,
-                                pose: outcome.pose.clone(),
-                                energy: outcome.energy,
-                                heavy_coords,
-                                atom_coords: outcome.atom_coords,
-                                local_termination: outcome.termination,
-                                local_truncated: outcome.termination.is_truncated(),
-                                local_evaluations: outcome.evaluations,
-                                local_iterations: outcome.iterations,
-                                max_box_violation_angstrom: violation,
-                                feasible,
-                            };
+                            task.accounting.proposals_truncated_local +=
+                                usize::from(candidate.local_truncated);
+                            let feasible = candidate.feasible;
+                            let next_pose = candidate.pose.clone();
+                            let next_energy = candidate.energy;
                             task.next_candidate_id += 1;
                             let fresh_acceptance = if let Some(controller) = restart.as_deref_mut()
                             {
@@ -2254,8 +2281,8 @@ fn run_mc_search_mixed_batch_counted(
                                 task.accounting.proposals_infeasible += 1;
                             }
 
-                            let delta_e = outcome.energy.search_objective
-                                - chain.walker.energy.search_objective;
+                            let delta_e =
+                                next_energy.search_objective - chain.walker.energy.search_objective;
                             let accepted = if let Some(accepted) = fresh_acceptance {
                                 accepted
                             } else if let Some(controller) = replica.as_deref_mut() {
@@ -2265,25 +2292,26 @@ fn run_mc_search_mixed_batch_counted(
                                     proposal_idx,
                                     delta_e,
                                 )
-                            } else if delta_e <= 0.0 {
-                                true
-                            } else if task.config.temperature_energy == 0.0 {
-                                false
                             } else {
-                                let mut acc_rng = derive_stream_rng(
-                                    task.config.seed,
-                                    task.config.ligand_identity_hash,
-                                    chain_id,
-                                    RngPhase::Acceptance,
-                                    proposal_idx,
-                                    0,
-                                );
-                                acc_rng.next_f64_open01().ln()
-                                    < (-delta_e / task.config.temperature_energy)
+                                MetropolisMath::LogUniform.accepts(
+                                    delta_e,
+                                    task.config.temperature_energy,
+                                    || {
+                                        let mut acc_rng = derive_stream_rng(
+                                            task.config.seed,
+                                            task.config.ligand_identity_hash,
+                                            chain_id,
+                                            RngPhase::Acceptance,
+                                            proposal_idx,
+                                            0,
+                                        );
+                                        acc_rng.next_f64_open01()
+                                    },
+                                )
                             };
                             if accepted {
-                                chain.walker.pose = outcome.pose;
-                                chain.walker.energy = outcome.energy;
+                                chain.walker.pose = next_pose;
+                                chain.walker.energy = next_energy;
                                 chain.walker.feasible = feasible;
                                 task.accounting.proposals_accepted_mc +=
                                     usize::from(fresh_acceptance.is_none());
@@ -2691,6 +2719,17 @@ mod tests {
         assert!(out.candidates.is_empty());
         assert!(out.best_search_pose.is_some());
         assert!(!out.best_search_pose.unwrap().feasible);
+    }
+
+    #[test]
+    fn metropolis_consumes_rng_only_for_positive_temperature_uphill_moves() {
+        for math in [MetropolisMath::LogUniform, MetropolisMath::Exponential] {
+            assert!(math.accepts(-1.0, 1.0, || panic!("downhill draw")));
+            assert!(math.accepts(0.0, 0.0, || panic!("tie draw")));
+            assert!(!math.accepts(1.0, 0.0, || panic!("zero-temperature draw")));
+            assert!(math.accepts(1.0, 1.0, || 0.1));
+            assert!(!math.accepts(1.0, 1.0, || 0.5));
+        }
     }
 
     #[test]

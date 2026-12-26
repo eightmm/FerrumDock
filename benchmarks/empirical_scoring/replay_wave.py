@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from compare_engines import digest, atomic_json
-from run_p5_search_ablation import ARMS, SEEDS
+from run_p5_search_ablation import ARMS, ROLE_ARMS, SEEDS
 
 
 def check(ok, message):
@@ -64,11 +64,11 @@ def reduce_run(root):
     cpu = 'cohort' in plan
     targets = plan['cohort' if cpu else 'targets']
     seeds = list(SEEDS) if cpu else [42, 43]
-    cells = [(a, 32768) for a in ARMS] if cpu else [
+    cells = [(a, 32768) for a in plan['arms']] if cpu else [
         (mode, cap) for cap in (16384, 32768, 65536) for mode in ('mc', 'serial', 'batch')
     ] + [('mc', 131072)]
     if cpu:
-        check(plan['arms'] == list(ARMS) and plan['max_evals'] == 32768, 'unexpected P5 plan')
+        check(plan['arms'] in (ARMS, ROLE_ARMS) and plan['max_evals'] == 32768, 'unexpected P5 plan')
     else:
         check(plan['cells'] == [list(cell) for cell in cells], 'unexpected control plan')
     check(len(set(targets)) == len(targets) == (24 if cpu else 8) and plan['seeds'] == seeds,

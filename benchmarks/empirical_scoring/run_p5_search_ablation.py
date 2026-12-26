@@ -17,6 +17,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(REPO/'benchmarks'))
 from compare_engines import atomic_json, digest
 
+ROLE_ARMS = ['R0_score_control', 'R1_accept_only', 'R2_retain_only']
 ARMS = [
     "S00_vina_mc",
     "S01_vina_mc_emp_rank",
@@ -107,7 +108,10 @@ def main() -> int:
     parser.add_argument("--max-evals", type=int, default=32768)
     parser.add_argument("--workers", type=int, default=12)
     parser.add_argument("--out-dir", type=Path, default=REPO / "benchmarks/results/p5_search_ablation_2026-12-23")
+    parser.add_argument('--role-controls', action='store_true', help='run three equal-score-cost controls instead of the historical six arms')
     args = parser.parse_args()
+    arms = ROLE_ARMS if args.role_controls else ARMS
+    comparison = 'vs_r0' if args.role_controls else 'vs_s00'
 
     man = json.loads(args.manifest.read_text())
     dev_targets = sorted(k for k, v in man["targets"].items() if v["split"] == "dev")
@@ -126,12 +130,12 @@ def main() -> int:
     logs.mkdir()
     binary_sha = digest(args.binary)
     atomic_json(args.out_dir/'plan.json',dict(binary=binary_sha,manifest=digest(args.manifest),cohort=cohort,
-                arms=ARMS,seeds=SEEDS,max_evals=args.max_evals,workers=args.workers))
+                arms=arms,seeds=SEEDS,max_evals=args.max_evals,workers=args.workers))
     jobs = [
         (args.binary, args.targets_dir / t, t, arm, s, args.max_evals, logs)
         for t in cohort
         for s in SEEDS
-        for arm in ARMS
+        for arm in arms
     ]
     t0 = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
@@ -141,23 +145,24 @@ def main() -> int:
                 stream.write(json.dumps(row,allow_nan=False)+'\n')
                 stream.flush()
                 rows.append(row)
-    if len(rows)!=432 or len({(r['target'],r['arm'],r['seed']) for r in rows})!=432 or digest(args.binary)!=binary_sha:
+    expected = 24 * len(SEEDS) * len(arms)
+    if len(rows)!=expected or len({(r['target'],r['arm'],r['seed']) for r in rows})!=expected or digest(args.binary)!=binary_sha:
         raise ValueError('incomplete trial set or executable drift')
     elapsed = time.perf_counter() - t0
     print(f"[P5 DONE] runs={len(rows)} wall={elapsed:.1f}s targets={len(cohort)} seeds={SEEDS} cap={args.max_evals}")
 
-    by_arm = {a: [r for r in rows if r["arm"] == a] for a in ARMS}
+    by_arm = {a: [r for r in rows if r["arm"] == a] for a in arms}
     base_pt = {}
-    for r in by_arm["S00_vina_mc"]:
+    for r in by_arm[arms[0]]:
         base_pt.setdefault(r["target"], []).append(1 if r["first_hit"] == 1 else 0)
 
     summary = []
     print(
         f"{'Arm':25s} | {'T1':>4s} {'%':>6s} {'T3':>3s} {'T9':>3s} {'MRR':>6s} | "
-        f"{'Med ms':>6s} {'Evals':>6s} {'Clash%':>6s} {'Promo%':>6s} {'EmpEv':>5s} | {'vs S00 (G/L, d pp, CI95)':>28s}"
+        f"{'Med ms':>6s} {'Evals':>6s} {'Clash%':>6s} {'Promo%':>6s} {'EmpEv':>5s} | {comparison:>10s} (G/L, d pp, CI95)"
     )
     print("-" * 130)
-    for arm in ARMS:
+    for arm in arms:
         rs = by_arm[arm]
         n = len(rs)
         t1 = sum(1 for r in rs if r["first_hit"] == 1)
@@ -205,13 +210,13 @@ def main() -> int:
             "clash_audit_better_than_best": audit_bet,
             'fast_to_full_promo_pct':promo_pct,
             'median_emp_evals':med_emp,
-            "vs_s00": {"gains": g, "losses": l, "delta_pp": round(100.0 * (g - l) / n, 2), "ci95_pp": ci},
+            comparison: {"gains": g, "losses": l, "delta_pp": round(100.0 * (g - l) / n, 2), "ci95_pp": ci},
         }
         summary.append(rec)
         print(
             f"{arm:25s} | {t1:4d} {rec['top1_pct']:6.2f} {t3:3d} {t9:3d} {mrr:6.4f} | "
             f"{med_ms!s:>6} {med_ev!s:>6} {clash_pct:6.1f} {promo_pct!s:>6} {med_emp!s:>5} | "
-            f"{g:3d}/{l:<3d} {rec['vs_s00']['delta_pp']:+6.2f} [{ci[0]:+5.2f},{ci[1]:+5.2f}]"
+            f"{g:3d}/{l:<3d} {rec[comparison]['delta_pp']:+6.2f} [{ci[0]:+5.2f},{ci[1]:+5.2f}]"
         )
 
     atomic_json(args.out_dir/'summary.json',dict(cohort=cohort,seeds=SEEDS,max_evals=args.max_evals,

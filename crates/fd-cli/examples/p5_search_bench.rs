@@ -24,7 +24,9 @@ use fd_cli::cpu_runtime::{
 };
 use fd_cli::finalization::validate_geometry;
 use fd_core::{Pose, UnitQuaternion, Vec3};
-use fd_optim::adaptive_search::{run_adaptive_search, AcceptanceMode, AdaptiveSearchConfig};
+use fd_optim::adaptive_search::{
+    run_adaptive_search, AcceptanceMode, AdaptiveSearchConfig, RankedCandidate, RetentionMode,
+};
 use fd_optim::mc_search::{
     derive_stream_rng, optimize_pose_local, CandidatePose, LocalOptConfig, OptimizerVariant,
     PoseEnergy, PoseEvaluation, PoseSearchEvaluator, RngPhase, SearchBoxBounds,
@@ -336,6 +338,18 @@ fn main() -> Result<()> {
             do_post_rerank = true;
             true
         }
+        // The six historical P5 arms retain their original order. The new
+        // controls change one role while paying for one score per proposal.
+        "R0_score_control" | "R1_accept_only" | "R2_retain_only" => {
+            cfg.acceptance_mode = AcceptanceMode::Mixed {
+                alpha: if arm == "R1_accept_only" { 1.0 } else { 0.0 },
+                temperature: cfg.mc_temperature,
+            };
+            if arm == "R2_retain_only" {
+                cfg.retention_mode = RetentionMode::Empirical;
+            }
+            true
+        }
         "S02_emp_accept" => {
             cfg.acceptance_mode = AcceptanceMode::EmpiricalOnly { temperature: 1.5 };
             true
@@ -415,6 +429,12 @@ fn main() -> Result<()> {
         _ => return Err(format!("unknown arm '{arm}'").into()),
     };
 
+    if matches!(
+        arm,
+        "S02_emp_accept" | "S02w_emp_accept_wide" | "S03_mixed_accept" | "S03w_mixed_accept_wide"
+    ) {
+        cfg.retention_mode = RetentionMode::Empirical;
+    }
     // In the six fixed-budget P5 arms a final rerank calls both the direct
     // evaluator and empirical scorer once per candidate. Reserve before MC;
     // the separate wide/refinement experiments retain their own budgets.
@@ -496,7 +516,7 @@ fn main() -> Result<()> {
             let mut eval_sc = EmpiricalPoseEvalScratch::new(&lig_topo);
             let tol = bounds.feasibility_tolerance_angstrom;
 
-            let mut updated: Vec<CandidatePose> = Vec::with_capacity(ranked.len());
+            let mut updated = Vec::with_capacity(ranked.len());
             for mut cand in ranked {
                 let shifted_start = shift_pose_to_kinematics(&system, &cand.pose);
                 let base =
@@ -560,8 +580,10 @@ fn main() -> Result<()> {
                 cand.pose = chosen_pose;
                 cand.atom_coords = chosen_coords;
                 cand.heavy_coords = chosen_heavy;
-                cand.energy.search_objective = chosen_score;
-                updated.push(cand);
+                updated.push(RankedCandidate {
+                    candidate: cand,
+                    score: chosen_score,
+                });
             }
             emp_refine_evals = adapter.calls.get();
             ranked = cluster_top_k(
@@ -571,23 +593,29 @@ fn main() -> Result<()> {
                     rmsd_cutoff: cfg.rmsd_cutoff,
                     ..ClusteringConfig::default()
                 },
-            )?;
+            )?
+            .into_iter()
+            .map(|r| r.candidate)
+            .collect();
             refine_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
         }
     } else if do_post_rerank && !ranked.is_empty() {
         let t_ref = Instant::now();
         let direct_eval = PreparedDirectEvaluator::new(&system)?;
         let mut direct_sc = GridEvalScratch::new();
-        let mut scored: Vec<(usize, f64)> = Vec::with_capacity(ranked.len());
+        let mut scored = Vec::with_capacity(ranked.len());
         let mut sc = emp_scratch.borrow_mut();
-        for (idx, c) in ranked.iter().enumerate() {
+        for c in ranked {
             let d = direct_eval.evaluate_cartesian_with_scratch(&c.atom_coords, &mut direct_sc)?;
             let eb = emp_eval.evaluate_energy(&c.atom_coords, Some(d.breakdown), &mut sc)?;
-            scored.push((idx, eb.empirical_total));
+            if !eb.valid || !eb.empirical_total.is_finite() {
+                return Err("invalid final empirical score".into());
+            }
+            scored.push((c, eb.empirical_total));
         }
-        scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        scored.sort_by(|a, b| a.1.total_cmp(&b.1));
         scored.truncate(num_output_modes);
-        ranked = scored.into_iter().map(|(i, _)| ranked[i].clone()).collect();
+        ranked = scored.into_iter().map(|(candidate, _)| candidate).collect();
         refine_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
     } else {
         ranked.truncate(num_output_modes);

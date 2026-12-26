@@ -12,10 +12,10 @@
 
 use crate::mc_search::{
     derive_stream_rng, extract_heavy_coords, optimize_pose_local_counted, CandidatePose,
-    LocalOptConfig, LocalOptOutcome, OptimizerVariant, Pcg64, PoseEnergy, PoseEvaluation,
-    PoseSearchEvaluator, RngPhase, SearchBoxBounds, SearchError,
+    LocalOptConfig, LocalOptOutcome, MetropolisMath, OptimizerVariant, Pcg64, PoseEnergy,
+    PoseEvaluation, PoseSearchEvaluator, RngPhase, SearchBoxBounds, SearchError,
 };
-use crate::rmsd::{cluster_top_k, ClusteringConfig};
+use crate::rmsd::{cluster_top_k, ClusteringConfig, DiversePoseCandidate};
 use fd_core::{wrap_angle_pi, EvalError, Pose, UnitQuaternion, Vec3};
 use std::cell::Cell;
 
@@ -34,6 +34,14 @@ pub enum AcceptanceMode {
     /// Candidate retention stays Vina-based throughout. Callback returns the
     /// empirical objective including the same penalties as the search objective.
     LateMixed { after_evals: usize, alpha: f64 },
+}
+
+/// Ordering of the bounded archive and its diverse representatives. Independent
+/// of local optimization, promotion, Metropolis acceptance and reported affinity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetentionMode {
+    SearchObjective,
+    Empirical,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +72,7 @@ pub struct AdaptiveSearchConfig {
     /// `fast_energy <= chain_best_energy + promotion_margin`.
     pub promotion_margin: f64,
     pub acceptance_mode: AcceptanceMode,
+    pub retention_mode: RetentionMode,
     pub local_opt: LocalOptConfig,
     pub rmsd_cutoff: f64,
     /// Optional internal diverse pool size clustered before post-search
@@ -92,6 +101,7 @@ impl Default for AdaptiveSearchConfig {
             full_local_evals: 64,
             promotion_margin: 3.0,
             acceptance_mode: AcceptanceMode::VinaOnly,
+            retention_mode: RetentionMode::SearchObjective,
             local_opt: LocalOptConfig::default(),
             rmsd_cutoff: 2.0,
             pool_modes: None,
@@ -147,6 +157,8 @@ impl AdaptiveSearchTelemetry {
 #[derive(Clone, Debug)]
 pub struct AdaptiveSearchResult {
     pub candidates: Vec<CandidatePose>,
+    /// One ranking key per returned candidate, never a reported affinity.
+    pub retention_scores: Vec<f64>,
     /// Lowest search objective among feasible candidates before clustering.
     pub best_energy: Option<PoseEnergy>,
     pub telemetry: AdaptiveSearchTelemetry,
@@ -250,6 +262,11 @@ impl AdaptiveSearchConfig {
                 maximum: crate::MAX_BFGS_DIMENSION,
             }
             .into());
+        }
+        if self.retention_mode == RetentionMode::Empirical && !has_empirical {
+            return Err(SearchError::InvalidConfig(
+                "empirical retention requires a callback",
+            ));
         }
         let (alpha, temperature) = match self.acceptance_mode {
             AcceptanceMode::VinaOnly => return Ok(()),
@@ -425,15 +442,29 @@ impl<E: PoseSearchEvaluator + ?Sized> CheckedEvaluator<'_, E> {
     }
 }
 
-fn admit(pool: &mut Vec<CandidatePose>, candidate: CandidatePose) -> bool {
+/// Preserve evaluated components while clustering by an independent score.
+#[derive(Clone)]
+pub struct RankedCandidate {
+    pub candidate: CandidatePose,
+    pub score: f64,
+}
+
+impl DiversePoseCandidate for RankedCandidate {
+    fn sort_energy(&self) -> f64 {
+        self.score
+    }
+    fn heavy_coords(&self) -> &[Vec3] {
+        self.candidate.heavy_coords()
+    }
+    fn tie_break_key(&self) -> (usize, usize, u64) {
+        self.candidate.tie_break_key()
+    }
+}
+
+fn admit(pool: &mut Vec<RankedCandidate>, candidate: RankedCandidate) -> bool {
     // New IDs increase monotonically. Insert after equal scores to retain
     // earlier candidates on ties, including at the capacity boundary.
-    let pos = pool.partition_point(|old| {
-        old.energy
-            .search_objective
-            .total_cmp(&candidate.energy.search_objective)
-            .is_le()
-    });
+    let pos = pool.partition_point(|old| old.score.total_cmp(&candidate.score).is_le());
     if pos == ARCHIVE_CAPACITY {
         return false;
     }
@@ -551,7 +582,10 @@ where
         atom_count: Cell::new(None),
         failure: Cell::new(None),
     };
-    let empirical_cost = usize::from(cfg.acceptance_mode != AcceptanceMode::VinaOnly);
+    let empirical_cost = usize::from(
+        cfg.acceptance_mode != AcceptanceMode::VinaOnly
+            || cfg.retention_mode == RetentionMode::Empirical,
+    );
     // Screening can reject a proposal in a single call. Otherwise a proposal
     // needs at least one local evaluation and its required acceptance score.
     let minimum = if cfg.clash_filter_threshold.is_some() {
@@ -686,23 +720,25 @@ where
             }
 
             let vina = outcome.energy.search_objective;
-            let mut rank_energy = outcome.energy;
+            let mut retention = vina;
             let mut normal = vina;
             let mut late = vina;
             let mut temperature = cfg.mc_temperature;
-            if cfg.acceptance_mode != AcceptanceMode::VinaOnly {
+            if empirical_cost != 0 {
                 let score = empirical_fn.as_mut().ok_or(SearchError::InvalidConfig(
-                    "empirical acceptance requires a callback",
+                    "empirical scoring requires a callback",
                 ))?(&outcome.atom_coords, outcome.energy);
                 telemetry.empirical_evaluations += 1;
                 if !score.is_finite() {
                     return Err(EvalError::NonFinite("empirical acceptance score").into());
                 }
+                if cfg.retention_mode == RetentionMode::Empirical {
+                    retention = score;
+                }
                 match cfg.acceptance_mode {
                     AcceptanceMode::EmpiricalOnly { temperature: temp } => {
                         normal = score;
                         temperature = temp;
-                        rank_energy.search_objective = score;
                     }
                     AcceptanceMode::Mixed {
                         alpha,
@@ -710,12 +746,11 @@ where
                     } => {
                         normal = (1.0 - alpha) * vina + alpha * score;
                         temperature = temp;
-                        rank_energy.search_objective = score;
                     }
                     AcceptanceMode::LateMixed { alpha, .. } => {
                         late = (1.0 - alpha) * vina + alpha * score;
                     }
-                    AcceptanceMode::VinaOnly => unreachable!(),
+                    AcceptanceMode::VinaOnly => {}
                 }
                 if !normal.is_finite() || !late.is_finite() {
                     return Err(EvalError::NonFinite("mixed acceptance score").into());
@@ -729,9 +764,9 @@ where
                 _ => (normal, chain.current),
             };
             let accept = chain.pose.is_none()
-                || acc_val <= cur_val
-                || (temperature > 0.0
-                    && chain.rng.next_f64_open01() < ((cur_val - acc_val) / temperature).exp());
+                || MetropolisMath::Exponential.accepts(acc_val - cur_val, temperature, || {
+                    chain.rng.next_f64_open01()
+                });
             if accept {
                 chain.pose = Some(outcome.pose.clone());
                 chain.current = normal;
@@ -740,26 +775,15 @@ where
             }
             chain.best_vina = chain.best_vina.min(vina);
 
-            let heavy_coords = extract_heavy_coords(&outcome.atom_coords, heavy_idxs)?;
-            let violation = search_box.max_violation(&heavy_coords);
-            if !violation.is_finite() {
-                return Err(EvalError::NonFinite("box violation").into());
-            }
-            let candidate = CandidatePose {
-                candidate_id: next_cid,
+            let candidate = CandidatePose::from_local(
+                outcome,
+                heavy_idxs,
+                search_box,
+                next_cid,
                 chain_id,
-                proposal_index: proposal_round,
-                pose: outcome.pose,
-                energy: rank_energy,
-                heavy_coords,
-                atom_coords: outcome.atom_coords,
-                local_termination: outcome.termination,
-                local_truncated: outcome.termination.is_truncated(),
-                local_iterations: outcome.iterations,
-                local_evaluations: outcome.evaluations,
-                max_box_violation_angstrom: violation,
-                feasible: violation <= search_box.feasibility_tolerance_angstrom,
-            };
+                proposal_round,
+            )?;
+            let violation = candidate.max_box_violation_angstrom;
             next_cid += 1;
             telemetry.maximum_local_box_violation =
                 telemetry.maximum_local_box_violation.max(violation);
@@ -771,9 +795,15 @@ where
                 .first_feasible_proposal
                 .get_or_insert(telemetry.proposals_total);
             if global_best_energy.is_none_or(|best| vina < best.search_objective) {
-                global_best_energy = Some(outcome.energy);
+                global_best_energy = Some(candidate.energy);
             }
-            if admit(&mut pool, candidate) {
+            if admit(
+                &mut pool,
+                RankedCandidate {
+                    candidate,
+                    score: retention,
+                },
+            ) {
                 telemetry.candidates_admitted += 1;
             }
         }
@@ -786,7 +816,8 @@ where
     telemetry.candidates_clustered = clustered.len();
 
     Ok(AdaptiveSearchResult {
-        candidates: clustered,
+        retention_scores: clustered.iter().map(|c| c.score).collect(),
+        candidates: clustered.into_iter().map(|r| r.candidate).collect(),
         best_energy: global_best_energy,
         telemetry,
     })
@@ -1146,6 +1177,50 @@ mod tests {
         assert_eq!(on.telemetry.accepted, off.telemetry.accepted);
         assert!(!on.candidates.is_empty());
         assert_eq!(on.candidates, off.candidates);
+    }
+
+    #[test]
+    fn empirical_acceptance_never_relabels_the_grid_objective() {
+        let cfg = AdaptiveSearchConfig {
+            acceptance_mode: AcceptanceMode::EmpiricalOnly { temperature: 1.0 },
+            ..small_config()
+        };
+        let result = run_adaptive_search(
+            &probe(),
+            &bounds(),
+            &cfg,
+            Some(|_: &[Vec3], _: PoseEnergy| -42.0),
+        )
+        .unwrap();
+        assert!(!result.candidates.is_empty());
+        for c in result.candidates {
+            assert_eq!(c.energy.search_objective, 0.0);
+        }
+    }
+
+    #[test]
+    fn retention_only_scores_once_and_keeps_local_components() {
+        let cfg = AdaptiveSearchConfig {
+            retention_mode: RetentionMode::Empirical,
+            ..small_config()
+        };
+        assert!(run_adaptive_search(&probe(), &bounds(), &cfg, None::<Score>).is_err());
+        let mut calls = 0;
+        let result = run_adaptive_search(
+            &probe(),
+            &bounds(),
+            &cfg,
+            Some(|_: &[Vec3], _: PoseEnergy| {
+                calls += 1;
+                -f64::from(calls)
+            }),
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(result.telemetry.empirical_evaluations, 2);
+        assert_eq!(result.retention_scores, [-2.0, -1.0]);
+        assert_eq!(result.candidates[0].candidate_id, 2);
+        assert_eq!(result.candidates[0].energy.search_objective, 0.0);
     }
 
     #[test]
