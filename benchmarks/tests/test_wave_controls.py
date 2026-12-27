@@ -12,6 +12,7 @@ from overlap_pairs import order, validate_receipt
 from cpu_cache_pairs import paired
 from recovery_wave import by_task, private_receptors, validate_execution
 from recover_scale import prefix
+from soak_report import memory, progress_counts
 from speed55 import signature
 from activity_report import reduce_activity
 from scale_wave import assign_receptors, execution_flags, journal_check, verify_readback, soak_steps
@@ -95,6 +96,23 @@ class WaveControls(unittest.TestCase):
             signature([line, line.replace('a', 'b'), line], {'a'})
         with self.assertRaises(ValueError):
             signature([], {'a'})
+
+    def test_soak_uses_elapsed_time_and_preserves_missing_samples(self):
+        rows = [dict(elapsed_s=str(i+0.5), rss_kib=str(1024*(i+1)), vram_mib='900') for i in range(20)]
+        rows[0]['vram_mib'] = ''
+        windows, gap = memory(rows, 20)
+        self.assertEqual((gap, windows[0]['rss_median_mib'], windows[0]['vram_missing']), (1, 1.5, 1))
+        self.assertEqual(windows[-1]['rss_max_mib'], 20)
+        for bad in (rows[2:], rows[::-1], rows + rows[-1:], [dict(rows[0], elapsed_s='nan')] + rows[1:]):
+            with self.assertRaises(ValueError):
+                memory(bad, 20)
+
+    def test_soak_progress_requires_clean_endpoints(self):
+        lines = [f'progress {i}/100 completed={i} failed=0 reused=0 eta_s=unknown' for i in (0, 50, 100)]
+        self.assertEqual(progress_counts(lines, 100), [0, 50, 100])
+        for bad in (lines[1:], lines[:-1], lines[::-1], [lines[0], lines[1].replace('failed=0','failed=1'), lines[2]]):
+            with self.assertRaises(ValueError):
+                progress_counts(bad, 100)
 
     def test_soak_effort_is_separate_from_speed_controls(self):
         self.assertEqual((soak_steps(1), soak_steps(6)), (24, 160))
