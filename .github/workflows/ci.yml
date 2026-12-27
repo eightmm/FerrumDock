@@ -64,8 +64,17 @@ jobs:
           bash -n tools/release/install.sh
           bash -n tools/release/package.sh
           python3 -m unittest discover -s tools/release -v
-      - name: Build and inspect internal Linux CLI archive
-        run: python3 tools/stage_linux.py "$RUNNER_TEMP/ferrumdock-linux-x86_64-internal.tar.gz"
+      - name: Build and reproduce internal Linux CLI archive
+        run: |
+          set -euo pipefail
+          original="$RUNNER_TEMP/ferrumdock-linux-x86_64-internal.tar.gz"
+          rebuilt="$RUNNER_TEMP/ferrumdock-linux-x86_64-rebuilt.tar.gz"
+          python3 tools/stage_linux.py "$original"
+          CARGO_TARGET_DIR="$(mktemp -d "$RUNNER_TEMP/rebuild.XXXXXX")"
+          export CARGO_TARGET_DIR
+          python3 tools/stage_linux.py "$rebuilt"
+          sha256sum "$original" "$rebuilt"
+          cmp "$original" "$rebuilt"
       - name: Driver-free archive smoke in a minimal Linux root
         run: python3 tools/smoke_linux_archive.py "$RUNNER_TEMP/ferrumdock-linux-x86_64-internal.tar.gz"
       - name: Cross-read the release CLI's Parquet output with PyArrow

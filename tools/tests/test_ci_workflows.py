@@ -71,6 +71,13 @@ class CiWorkflowContractTests(unittest.TestCase):
         missing = EXPECTED_WORKFLOWS - actual
         self.assertEqual(missing, set(), f"missing workflow files: {sorted(missing)}")
 
+    def test_internal_archive_rebuild_uses_fresh_target_and_byte_comparison(self) -> None:
+        text = (WORKFLOWS_DIR / "ci.yml").read_text(encoding="utf-8")
+        self.assertEqual(text.count("python3 tools/stage_linux.py "), 2)
+        self.assertIn('CARGO_TARGET_DIR="$(mktemp -d "$RUNNER_TEMP/rebuild.XXXXXX")"', text)
+        self.assertIn('cmp "$original" "$rebuilt"', text)
+        self.assertLess(text.index('cmp "$original" "$rebuilt"'), text.index('tools/smoke_linux_archive.py'))
+
     def test_all_workflows_have_readonly_permissions_and_pinned_actions(self) -> None:
         for path in sorted(WORKFLOWS_DIR.glob("*.yml")):
             text = path.read_text(encoding="utf-8")
