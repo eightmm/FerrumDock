@@ -221,6 +221,18 @@ For the continuous GPU lane, `scale_wave.py FD LOCAL READER NEW 100000 --multi -
 
 The 58cd8dc2 control also verified copied finalized DB directories with the original `--resume` commands (`journal-finalized1`). All three returned `Verified finalized screen journal` and preserved every public file digest. GNU time peak RSS at 1k/10k/100k: 44,540/76,060/497,864 KiB. The corresponding preliminary read-only load-and-reject measurements were 9,208/40,284/350,656 KiB (`journal-mem1`). Finalized resume also plans all inputs and verifies the published DB; it does not exercise reconstruction of unfinished checkpoints. No heaptrack executable was available.
 
+### Journal1 repeated RSS results
+
+`Journal1-abba1`: clean 58cd8dc2 vs e55e98b9 (`89e84c5f1911…`), same finalized Overlap2 journals, one warm-up pair then 10 alternating pairs per size. The explicit unsupported-merge rejection was observed on all 66 invocations and no destination was published. The script verified source journal hashes and both executable hashes before and after. Recomputing the 30 measured pairs from the GNU time files matched the saved statistics. All 30 saw lower peak RSS. Intervals bootstrap ten pairs with replacement 10,000 times (seed 20261226).
+
+| Tasks | Median peak RSS before → after (MiB) | Median paired change [95% interval] |
+|---:|---:|---:|
+| 1,000 | 9.17 → 7.62 | −16.34% [−17.67, −12.42] |
+| 10,000 | 39.60 → 20.28 | −48.62% [−49.17, −48.43] |
+| 100,000 | 342.91 → 146.86 | −57.16% [−57.21, −57.10] |
+
+These are read-only journal-load and batch-verification process peaks, **not** live screen RSS savings. The timeout-based timer is unsuitable for fine timing claims. `Journal1-cpu1`: a fresh 256-task CPU run recovered six committed tasks after SIGKILL and retried five open intents. Clean, resumed and EFBIG-restored each had 768 poses and 1,078,042 evaluations. The three regular SDF exports passed independent record and rank verification against their own DBs and byte comparison to the prior CPU control (SHA-256 `cdce39cba81e03e4cbd50e7bcbc0c04f08a61eca479b509fd1775135f0e67fd4`). All seven negative probes passed. The earlier focused fd-cli tests on matching sources passed 335 with 14 ignored. For live RSS use `soak_report.py ROOT PROOF OUT --compare BASE BASE_PROOF READER`, requiring plans that differ only in binary, plus identical PTX, effort and per-ID readbacks.
+
 ### Overlap2 CPU baseline and replay hardening
 
 Detached `58cd8dc28867ee451f0fbfffd1d045d12f883c78`, tree `9a7bec0349ef399a8a54e8f9baaf2b74f49d716b`, separate `target-Overlap2-cpu`, Rust 1.100.1, locked/offline: fmt, workspace all-target clippy with warnings denied, workspace tests, examples fd009_optimizer_bench, search_policy_bench, p5_search_bench and staged_search, CLI status/help passed. `Overlap2-cpu.log` SHA-256 `f5827ec7fe535137a15cc6d7cc96b829b3f66705014a1a9f1075bc6f5720e369` contains 92 test summaries: 1,347 passed, zero failed, 104 ignored. This does not qualify the ignored GPU tests.
