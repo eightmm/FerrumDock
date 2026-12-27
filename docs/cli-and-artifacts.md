@@ -413,6 +413,15 @@ intervals in `batch_manifest.json` → `stage_profile_ms`. For the pooled path,
 `resident_plan`, `resident_setup`, `resident_submit`, `resident_wait_snapshot`
 and `resident_finalize` measure planning, workspace/input setup, submission,
 waiting plus host snapshot reconstruction, and final selection/release.
+`resident_fresh` and `resident_rebind` time constructor and rebind attempts
+separately. They overlap `resident_workspace`; a failed constructor that
+triggers a split contributes to `resident_fresh` before the retry. With
+profiling, `resident_workspace_profile` counts fresh/rebind attempts and
+failures, explicit idle discards and the highest estimated idle charge of
+one owner at settled wave boundaries. It is absent when the pool never
+attempted an allocation or rebind. `resident_drop_{unmatched,eviction,solo,grid_load,window_end}`
+measure host duration of clearing nonempty idle lists, not CUDA API-level
+free/synchronization counts. These are not process VRAM measurements.
 `resident_workspace` (allocation or rebind), `resident_starts` (pose and seed
 specifications) and `resident_init` (initialization including transfer) are
 subsets of setup. `resident_no_pending` counts gaps between the last successful

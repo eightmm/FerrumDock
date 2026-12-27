@@ -1718,6 +1718,7 @@ struct Live {
 
 #[derive(Default)]
 struct Stats {
+    workspace_profile: crate::dock::WorkspaceProfile,
     grid_cache_hits: usize,
     grid_cache_misses: usize,
     grid_evictions: usize,
@@ -3204,7 +3205,7 @@ fn drive_loop(
                 stats.max_batch_tasks = stats.max_batch_tasks.max(ticket.tasks.len());
                 stats.grid_evictions += ticket.evicted_grids.len();
                 if !ticket.evicted_grids.is_empty() {
-                    resident_pool.idle.clear();
+                    resident_pool.clear_idle("resident_drop_eviction");
                 }
                 for key in &ticket.evicted_grids {
                     grids.remove(key);
@@ -3357,7 +3358,7 @@ fn drive_loop(
                     }
                 } else {
                     // The solo path has its own workspace reservation.
-                    resident_pool.idle.clear();
+                    resident_pool.clear_idle("resident_drop_solo");
                     for g in group_metas {
                         sink.solo(
                             g.ticket_pos,
@@ -3610,7 +3611,7 @@ fn drive_loop(
             loads_started += 1;
             // Idle workspaces own grid leases. Release them before the
             // scheduler can evict a grid or reserve bytes for its replacement.
-            resident_pool.idle.clear();
+            resident_pool.clear_idle("resident_drop_grid_load");
             match pipeline.start_grid_load(device, &key, bytes) {
                 Ok(load) => {
                     let evicted_any = !load.evicted_grids().is_empty();
@@ -3740,6 +3741,8 @@ fn drive_loop(
         && usage.output_items == 0
         && usage.output_bytes == 0;
     if let Some((attempts, max)) = pipeline.ready_wait() {
+        resident_pool.clear_idle("resident_drop_window_end");
+        stats.workspace_profile = resident_pool.workspace_profile;
         stats.drain_samples = 1;
         stats.drain_max = pipeline.scheduler_usage();
         stats.ready_wait_attempts = attempts;
@@ -3797,6 +3800,7 @@ fn partition_indices(tasks: &[TaskDef], devices: usize) -> Vec<Vec<usize>> {
 }
 
 fn add_stats(total: &mut Stats, source: &Stats) {
+    total.workspace_profile.merge(source.workspace_profile);
     total.grid_cache_hits += source.grid_cache_hits;
     total.grid_cache_misses += source.grid_cache_misses;
     total.grid_evictions += source.grid_evictions;
@@ -4638,6 +4642,14 @@ fn write_batch_json(
     );
     let _ = writeln!(out, "  \"total_ms\": {:.3},", finite(total_ms));
     if cfg.profile_stages {
+        let wp = s.workspace_profile;
+        if wp.fresh_attempts > 0 || wp.rebind_attempts > 0 {
+            let _ = writeln!(out, concat!(
+                "  \"resident_workspace_profile\": {{\"fresh_attempts\": {}, \"fresh_failures\": {}, ",
+                "\"rebind_attempts\": {}, \"rebind_failures\": {}, \"idle_discards\": {}, \"peak_idle_estimated_bytes\": {}}},"),
+                wp.fresh_attempts, wp.fresh_failures, wp.rebind_attempts, wp.rebind_failures,
+                wp.idle_discards, wp.peak_idle_bytes);
+        }
         out.json_field(2, "scheduler_drain_samples", s.drain_samples);
         if s.drain_samples > 0 {
             let d = s.drain_max;

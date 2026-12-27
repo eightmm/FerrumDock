@@ -2979,6 +2979,29 @@ impl ResidentTrial {
     }
 }
 
+/// Host-side observations of the resident MC pool only. Byte values use
+/// the original scheduler charge, not the allocator or CUDA context size.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct WorkspaceProfile {
+    pub(crate) fresh_attempts: usize,
+    pub(crate) fresh_failures: usize,
+    pub(crate) rebind_attempts: usize,
+    pub(crate) rebind_failures: usize,
+    pub(crate) idle_discards: usize,
+    pub(crate) peak_idle_bytes: u64,
+}
+
+impl WorkspaceProfile {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.fresh_attempts += other.fresh_attempts;
+        self.fresh_failures += other.fresh_failures;
+        self.rebind_attempts += other.rebind_attempts;
+        self.rebind_failures += other.rebind_failures;
+        self.idle_discards += other.idle_discards;
+        self.peak_idle_bytes = self.peak_idle_bytes.max(other.peak_idle_bytes);
+    }
+}
+
 /// One owner thread, at most one settled wave. Each slot retains its
 /// original allocation charge even after rebinding to a smaller ligand.
 #[derive(Default)]
@@ -2995,6 +3018,7 @@ pub(crate) struct ResidentPool {
     pub(crate) peak_workspace_bytes: u64,
     pub(crate) trial: ResidentTrial,
     pub(crate) idle: Vec<(u64, GpuMcWorkspace)>,
+    pub(crate) workspace_profile: WorkspaceProfile,
     pub(crate) hits: usize,
     pub(crate) refills: usize,
     pub(crate) bypasses: usize,
@@ -3038,6 +3062,18 @@ fn defer_workspace_oom(error: &fd_cuda::CudaError, active: usize) -> bool {
 }
 
 impl ResidentPool {
+    pub(crate) fn clear_idle(&mut self, reason: &'static str) {
+        if self.idle.is_empty() {
+            return;
+        }
+        let start = self.mark();
+        if self.profile {
+            self.workspace_profile.idle_discards += self.idle.len();
+        }
+        self.idle.clear();
+        self.record(reason, start);
+    }
+
     fn mark(&self) -> Option<Instant> {
         self.profile.then(Instant::now)
     }
@@ -5318,7 +5354,7 @@ impl PreparedDock {
                     Some(entry)
                 })
                 .collect();
-            pool.idle.clear();
+            pool.clear_idle("resident_drop_unmatched");
             let mut remaining = wave.into_iter().zip(reuse);
             let mut split = false;
             while let Some((mut sc, cached)) = remaining.next() {
@@ -5327,12 +5363,24 @@ impl PreparedDock {
                 let slot_t0 = Instant::now();
                 let workspace = if let Some((bytes, ws)) = cached {
                     sc.est_ws_bytes = bytes;
-                    ws.rebind_ligand(sc.gpu_grid, &sc.desc, sc.weights, total_chains)
-                        .inspect(|_| pool.hits += 1)
+                    let result = ws
+                        .rebind_ligand(sc.gpu_grid, &sc.desc, sc.weights, total_chains)
+                        .inspect(|_| pool.hits += 1);
+                    if pool.profile {
+                        pool.workspace_profile.rebind_attempts += 1;
+                        pool.workspace_profile.rebind_failures += usize::from(result.is_err());
+                        pool.record("resident_rebind", Some(slot_t0));
+                    }
+                    result
                 } else {
                     let fresh =
                         pool.trial
                             .new_workspace(sc.gpu_grid, &sc.desc, sc.weights, total_chains);
+                    if pool.profile {
+                        pool.workspace_profile.fresh_attempts += 1;
+                        pool.workspace_profile.fresh_failures += usize::from(fresh.is_err());
+                        pool.record("resident_fresh", Some(slot_t0));
+                    }
                     if fresh
                         .as_ref()
                         .is_err_and(|e| defer_workspace_oom(e, active.len()))
@@ -5767,6 +5815,11 @@ impl PreparedDock {
                 }
             }
 
+            if pool.profile {
+                let retained = pool.idle.iter().map(|entry| entry.0).sum();
+                pool.workspace_profile.peak_idle_bytes =
+                    pool.workspace_profile.peak_idle_bytes.max(retained);
+            }
             pool.record("resident_finalize", finalize_start);
             if any_succeeded {
                 packed_waves += 1;

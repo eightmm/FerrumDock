@@ -1732,8 +1732,17 @@ fn live_gpu_screen_ordered_gradients_solo_and_packed_replay() {
             "stage_profile_ms",
         )
         .unwrap();
+        let mut workspaces = json_min::into_object(
+            json_min::take(&mut root, "resident_workspace_profile").unwrap(),
+            "resident_workspace_profile",
+        )
+        .unwrap();
+        assert!(batch_stat_u64(&mut workspaces, "fresh_attempts") > 0);
+        assert_eq!(batch_stat_u64(&mut workspaces, "fresh_failures"), 0);
+        assert_eq!(batch_stat_u64(&mut workspaces, "rebind_failures"), 0);
         for key in [
             "resident_plan",
+            "resident_fresh",
             "resident_setup",
             "resident_workspace",
             "resident_starts",

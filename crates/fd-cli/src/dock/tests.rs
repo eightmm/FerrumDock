@@ -53,6 +53,33 @@ fn only_the_ordered_trial_budgets_pair_staging() {
 }
 
 #[test]
+fn workspace_profile_merges_attempts_but_not_overlapping_owner_peaks() {
+    let mut profile = WorkspaceProfile {
+        fresh_attempts: 2,
+        fresh_failures: 1,
+        peak_idle_bytes: 80,
+        ..Default::default()
+    };
+    profile.merge(WorkspaceProfile {
+        fresh_attempts: 1,
+        fresh_failures: 0,
+        rebind_attempts: 4,
+        rebind_failures: 1,
+        idle_discards: 2,
+        peak_idle_bytes: 60,
+    });
+    assert_eq!((profile.fresh_attempts, profile.fresh_failures), (3, 1));
+    assert_eq!((profile.rebind_attempts, profile.rebind_failures), (4, 1));
+    assert_eq!((profile.idle_discards, profile.peak_idle_bytes), (2, 80));
+    let mut pool = ResidentPool {
+        profile: true,
+        ..Default::default()
+    };
+    pool.clear_idle("empty");
+    assert!(pool.stages.is_empty());
+}
+
+#[test]
 fn idle_workspace_selection_never_crosses_staging_modes() {
     // (charged bytes, has pair stage)
     let idle = [(100, false), (130, true), (120, true), (90, false)];
