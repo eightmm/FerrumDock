@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """P9 real GPU/CPU cold-process throughput, memory, and G0/G1 overhead benchmark.
 
-Measures on the actual RTX PRO 6000 Blackwell & Intel i5-14600KF:
+Requires GNU time (--time-bin, FD_GNU_TIME, or time on PATH, in that order).
+Use --cpu-only for an explicit CPU-only subset, never an implicit fallback.
+Measures:
   1. G0 OFF overhead: 5 interleaved repeats of pinned baseline binary vs new
      binary (`--pose-ranking default`) on CPU and CUDA `dock` (10gs, 1stp).
   2. G1 ON overhead: 5 interleaved repeats of `--pose-ranking default` vs
@@ -22,7 +24,9 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -96,16 +100,78 @@ def child_rss_kib(time_pid: int):
     return None
 
 
+def peak_rss_mib(path: Path):
+    text = path.read_text(errors='replace') if path.is_file() else ''
+    match = re.search(r'Maximum resident set size.*:\s*(\d+)', text)
+    return int(match[1]) / 1024 if match else None
+
+
+def timer_command(requested=None):
+    name = requested if requested is not None else os.environ.get('FD_GNU_TIME', 'time')
+    return shutil.which(name) or str(name)
+
+
 class Runner:
-    def __init__(self, out_dir: Path, timeout_s: float) -> None:
+    def __init__(self, out_dir: Path, timeout_s: float, time_bin=None) -> None:
         self.out_dir = out_dir
         self.timeout_s = timeout_s
         self.count = 0
+        self.timer = timer_command(time_bin)
+        self.timer_version = None
+        self.failed_attempts = []
         (out_dir / "attempts").mkdir(parents=True, exist_ok=True)
+
+    def publish(self, record):
+        if record['peak_rss_mib'] is None:
+            record['rss_reason'] = 'no-gnu-time-report'
+        if record['peak_process_vram_mib'] is None:
+            record['vram_reason'] = 'no-process-sample' if record['vram_requested'] else 'not-requested'
+        with (self.out_dir / 'attempts.jsonl').open('a') as log:
+            log.write(json.dumps(record, allow_nan=False) + '\n')
+        if record['status'] != 'ok':
+            self.failed_attempts.append(record)
+            raise AttemptFailed(f"{record['name']}: {record['status']} rc={record['returncode']} "
+                                f"{record['error']} (see {record['stderr']})")
+        return record
+
+    def failed_start(self, name, cmd, stem, exc, rc=None):
+        status = 'timeout' if isinstance(exc, subprocess.TimeoutExpired) else 'launch_error'
+        error = f'{type(exc).__name__}: {exc}'
+        (self.out_dir / f'{stem}.stderr').write_text(error + '\n')
+        if name == 'preflight-time':
+            self.count += 1
+        return self.publish(dict(name=name, cmd=cmd, status=status, error=error, returncode=rc,
+                                 stdout=None, stderr=f'{stem}.stderr', wall_ms=None, wall_reason='not-completed',
+                                 peak_rss_mib=None, peak_process_vram_mib=None, vram_samples=0, vram_requested=False))
+
+    def check_timer(self):
+        if self.timer_version is not None:
+            return
+        cmd = [self.timer, '--version']
+        rc = None
+        try:
+            def probe():
+                return subprocess.run(cmd, capture_output=True, text=True, timeout=5,
+                                      env={**os.environ, 'LC_ALL': 'C'})
+            result = probe()
+            rc = result.returncode
+            require(rc == 0 and 'gnu time' in result.stdout.lower(), 'GNU time required: ' + result.stderr)
+            version = result.stdout.splitlines()[0]
+            path = self.out_dir / 'attempts/preflight-time.time'
+            cmd = [self.timer, '-v', '-o', str(path), sys.executable, '-I', '-c', 'print(173)']
+            rc = None
+            result = probe()
+            rc = result.returncode
+            require(rc == 0 and result.stdout.strip() == '173' and peak_rss_mib(path),
+                    'GNU time -v -o did not report RSS: ' + result.stderr)
+            self.timer_version = version
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            self.failed_start('preflight-time', cmd, 'attempts/preflight-time', exc, rc)
 
     def attempt(self, name: str, cmd: list[str], validate=None, *, vram: bool = False,
                 keep: tuple[Path, ...] = (), trace_memory: bool = False) -> dict:
         """Run once, preserve the evidence, and raise unless it is valid."""
+        self.check_timer()
         self.count += 1
         stem = f"attempts/{self.count:04d}-{name}"
         stdout, stderr = self.out_dir / f"{stem}.stdout", self.out_dir / f"{stem}.stderr"
@@ -114,10 +180,12 @@ class Runner:
         done, timed_out = threading.Event(), threading.Event()
         with stdout.open("wb") as out, stderr.open("wb") as err:
             t0 = time.perf_counter()
-            proc = subprocess.Popen(
-                ["/usr/bin/time", "-v", "-o", str(rss_file), *cmd],
-                stdout=out, stderr=err, start_new_session=True,
-            )
+            launch = [self.timer, '-v', '-o', str(rss_file), *cmd]
+            try:
+                proc = subprocess.Popen(launch, stdout=out, stderr=err, start_new_session=True,
+                                        env={**os.environ, 'LC_ALL': 'C'})
+            except (OSError, ValueError) as exc:
+                return self.failed_start(name, launch, stem, exc)
 
             def expire() -> None:
                 timed_out.set()
@@ -163,25 +231,33 @@ class Runner:
                 if sampler.is_alive():
                     sampler.join()
 
-        rss = re.search(r"Maximum resident set size.*:\s*(\d+)",
-                        rss_file.read_text() if rss_file.exists() else "")
+        try:
+            rss = peak_rss_mib(rss_file)
+        except OSError as exc:
+            rss = None
+            trace_errors.append(str(exc))
         record = {
             "name": name, "cmd": cmd, "returncode": proc.returncode, "status": "ok",
             "wall_ms": wall_ms, "stdout": f"{stem}.stdout", "stderr": f"{stem}.stderr",
-            "peak_rss_mib": int(rss.group(1)) / 1024.0 if rss else None,
+            "peak_rss_mib": rss or None, "vram_requested": vram, "timer": self.timer,
             "peak_process_vram_mib": max(samples, default=None), "vram_samples": len(samples),
         }
         for path in keep:
-            if path.is_file():
-                shutil.copyfile(path, self.out_dir / f"{stem}.{path.name}")
-        if proc.returncode != 0:
+            try:
+                if path.is_file():
+                    shutil.copyfile(path, self.out_dir / f"{stem}.{path.name}")
+            except OSError as exc:
+                trace_errors.append(str(exc))
+        if timed_out.is_set() or proc.returncode != 0:
             text = stderr.read_text(errors="replace") + stdout.read_text(errors="replace")
             record["status"] = ("timeout" if timed_out.is_set()
                                 else "oom" if OOM_PATTERN.search(text) else "nonzero_exit")
+            record['error'] = (f'timeout after {self.timeout_s}s' if timed_out.is_set()
+                               else text.strip()[-512:] or f'exit {proc.returncode}')
         else:
             try:
-                if trace_memory and (trace_errors or not samples):
-                    raise ValueError(f'incomplete memory trace: {trace_errors}')
+                if trace_errors or (trace_memory and not samples):
+                    raise ValueError(f'incomplete evidence: {trace_errors}')
                 if not record["peak_rss_mib"]:
                     raise ValueError("peak RSS was not measured")
                 if validate:
@@ -189,13 +265,7 @@ class Runner:
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
                 record["status"] = "invalid_output"
                 record["error"] = f"{type(error).__name__}: {error}"
-        with (self.out_dir / "attempts.jsonl").open("a") as log:
-            log.write(json.dumps(record) + "\n")
-        if record["status"] != "ok":
-            raise AttemptFailed(
-                f"{name}: {record['status']} rc={proc.returncode} {record.get('error', '')} "
-                f"(see {stem}.stderr)")
-        return record
+        return self.publish(record)
 
 
 def require(condition: bool, message: str) -> None:
@@ -236,10 +306,21 @@ def check_screen(out: Path, task_ids: list[str], record: dict) -> None:
         rows = list(csv.DictReader(handle, delimiter="\t", quoting=csv.QUOTE_NONE))
     require(sorted(row["task_id"] for row in rows) == sorted(task_ids),
             f"batch_summary.tsv has {len(rows)} rows that do not match the {total} tasks")
-    require(all(row["status"] == "completed" and int(row["modes_written"]) > 0 for row in rows),
+    require(all(row["status"] == "completed" and int(row["modes_written"]) > 0
+                and math.isfinite(float(row['best_reported_score'])) for row in rows),
             "batch_summary.tsv has a task without completed poses")
-    require((out / "results.parquet").stat().st_size > 0, "results.parquet is empty")
-    record["workspace_oom_splits"] = int(batch["batches"]["workspace_oom_splits"])
+    db = out / 'results.parquet'
+    size = db.stat().st_size
+    with db.open('rb') as stream:
+        require(size > 12 and stream.read(4) == b'PAR1', 'missing or truncated Parquet header')
+        stream.seek(-8, 2)
+        footer = int.from_bytes(stream.read(4), 'little')
+        require(0 < footer <= size - 12 and stream.read(4) == b'PAR1', 'invalid Parquet footer')
+        stream.seek(0)
+        require(hashlib.file_digest(stream, 'sha256').hexdigest() == batch['result_db_sha256'], 'DB digest mismatch')
+    splits = batch['batches']['workspace_oom_splits']
+    require(type(splits) is int and splits >= 0, 'invalid split counter')
+    record['workspace_oom_splits'] = splits
 
 
 def dock_command(cpx: str, backend: str) -> list[str]:
@@ -361,6 +442,8 @@ def bench_screen(runner: Runner, args, tmp: Path, n_lig: int, repeats: int, resu
         "samples_wall_s": [round(x, 3) for x in wall_s],
         "med_wall_s": round(med_s, 3),
         "p95_wall_s": None if tail is None else round(tail, 3),
+        **({'p95_reason': 'fewer-than-100-launches'} if tail is None else {}),
+        **({'vram_reason': 'no-process-sample'} if vram is None else {}),
         "max_wall_s": round(max(wall_s), 3),
         "cold_process_ligands_per_s": round(lig_per_s, 2),
         "peak_rss_mib": round(rss, 1),
@@ -378,17 +461,19 @@ def main() -> int:
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     parser.add_argument("--out-dir", type=Path, default=REPO / f"benchmarks/results/p9_throughput_{stamp}",
                         help="new or empty directory")
+    parser.add_argument('--time-bin', help='GNU time executable (default FD_GNU_TIME or time on PATH)')
+    parser.add_argument('--cpu-only', action='store_true', help='explicit CPU dock-only validation; no CUDA statistics')
     parser.add_argument("--timeout-s", type=float, default=900.0, help="limit for each attempt")
     parser.add_argument("--screen-repeats", type=int,
                         help=f"samples per screen size (default 5, 5, 3; p95 needs {P95_MIN_SAMPLES})")
     args = parser.parse_args()
-    if not args.timeout_s > 0 or (args.screen_repeats is not None and args.screen_repeats < 1):
+    if not math.isfinite(args.timeout_s) or not args.timeout_s > 0 or (args.screen_repeats is not None and args.screen_repeats < 1):
         parser.error("--timeout-s and --screen-repeats must be positive")
 
     out_dir = args.out_dir
     if out_dir.exists() and any(out_dir.iterdir()):
         parser.error(f"--out-dir {out_dir} is not empty; earlier evidence is never overwritten")
-    runner = Runner(out_dir, args.timeout_s)
+    runner = Runner(out_dir, args.timeout_s, args.time_bin)
     failures: list[str] = []
     results = {
         "status": "failed", "failures": failures,
@@ -396,39 +481,53 @@ def main() -> int:
         "g0_off_overhead": [], "g1_on_overhead": [], "cuda_screen_throughput": [],
     }
 
-    with tempfile.TemporaryDirectory(prefix="fd-p9-bench-") as tmp_s:
-        tmp = Path(tmp_s)
-        dock = dock_command("10gs", "cpu")
-        for name, binary, command in (
-            ("base-dock", args.base_bin, [*dock, "--out-dir"]),
-            ("new-dock", args.new_bin, [*dock, *EMPIRICAL, "--out-dir"]),
-            ("new-screen", args.new_bin, [*screen_command(tmp / "unused"), "--out-dir"]),
-        ):
-            try:
-                preflight(runner, name, binary, command)
-            except AttemptFailed as error:
-                failures.append(str(error))
-
-        # A failed cell publishes no statistics; other cells still collect evidence.
-        if not failures:
-            for cpx in ("10gs", "1stp"):
-                for backend in ("cpu", "cuda"):
-                    try:
-                        bench_dock(runner, args, tmp, cpx, backend, results)
-                    except AttemptFailed as error:
-                        failures.append(str(error))
-            for n_lig, repeats in ((1, 5), (32, 5), (256, 3)):
-                try:
-                    bench_screen(runner, args, tmp, n_lig, args.screen_repeats or repeats, results)
-                except AttemptFailed as error:
-                    failures.append(str(error))
-
-    results["status"] = "failed" if failures else "ok"
-    (out_dir / "summary.json").write_text(json.dumps(results, indent=2) + "\n")
+    try:
+        runner.check_timer()
+        with tempfile.TemporaryDirectory(prefix='fd-p9-bench-') as tmp_s:
+            run_cells(runner, args, results, tmp_s)
+    except (AttemptFailed, OSError, ValueError) as error:
+        failures.append(str(error))
+    results.update(timer=runner.timer, timer_version=runner.timer_version, cpu_only=args.cpu_only,
+                   attempts=runner.count, status='failed' if failures else 'ok')
+    results['failed_attempts'] = runner.failed_attempts
+    results['missing_cells'] = (2 if args.cpu_only else 7) - len(results['g0_off_overhead']) - len(results['cuda_screen_throughput'])
+    (out_dir / 'summary.json').write_text(json.dumps(results, indent=2, allow_nan=False) + '\n')
     print(f"Wrote {out_dir / 'summary.json'}")
     for failure in failures:
-        print(f"[FAIL] {failure}", file=sys.stderr)
+        print(f'[FAIL] {failure}', file=sys.stderr)
     return 1 if failures else 0
+
+
+def run_cells(runner, args, results, tmp_s):
+    failures = results['failures']
+    tmp = Path(tmp_s)
+    dock = dock_command('10gs', 'cpu')
+    checks = [('base-dock', args.base_bin, [*dock, '--out-dir']),
+              ('new-dock', args.new_bin, [*dock, *EMPIRICAL, '--out-dir'])]
+    if not args.cpu_only:
+        checks.append(('new-screen', args.new_bin, [*screen_command(tmp / 'unused'), '--out-dir']))
+    for name, binary, command in checks:
+        try:
+            preflight(runner, name, binary, command)
+        except AttemptFailed as error:
+            failures.append(str(error))
+    if failures:
+        return
+
+    # A failed cell publishes no statistics; other cells still collect evidence.
+    backends = ('cpu',) if args.cpu_only else ('cpu', 'cuda')
+    for cpx in ('10gs', '1stp'):
+        for backend in backends:
+            try:
+                bench_dock(runner, args, tmp, cpx, backend, results)
+            except AttemptFailed as error:
+                failures.append(str(error))
+    if not args.cpu_only:
+        for n_lig, repeats in ((1, 5), (32, 5), (256, 3)):
+            try:
+                bench_screen(runner, args, tmp, n_lig, args.screen_repeats or repeats, results)
+            except AttemptFailed as error:
+                failures.append(str(error))
 
 
 if __name__ == "__main__":

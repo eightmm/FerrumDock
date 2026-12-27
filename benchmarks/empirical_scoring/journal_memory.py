@@ -11,14 +11,14 @@ import subprocess
 import time
 
 from cpu_cache_pairs import paired
-from run_throughput_bench import require
+from run_throughput_bench import require, timer_command
 from speed55 import sha
 
 
 def attempt(binary, source, root, name):
     dest = root/f'{name}.unexpected'
     metrics = root/f'{name}.time'
-    cmd = ['/usr/bin/time', '-f', '%M', '-o', str(metrics), str(binary), 'screen',
+    cmd = [timer_command(), '-f', '%M', '-o', str(metrics), str(binary), 'screen',
            '--merge-shards', str(source), '--out-dir', str(dest)]
     start = time.monotonic()
     with (root/f'{name}.log').open('xb') as log:

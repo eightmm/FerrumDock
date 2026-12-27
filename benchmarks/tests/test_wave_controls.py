@@ -98,11 +98,17 @@ class WaveControls(unittest.TestCase):
         with self.assertRaises(ValueError):
             signature([], {'a'})
 
-    @unittest.skipUnless(Path('/usr/bin/time').is_file(), 'GNU time is required for RSS probes')
     def test_journal_probe_requires_specific_post_load_rejection(self):
+        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             exe = root/'probe'
+            timer = root/'timer'
+            timer.write_text('#!/bin/sh\nshift 4\nexec "$@"\n')
+            timer.chmod(0o700)
+            override = patch('journal_memory.timer_command', return_value=str(timer))
+            self.addCleanup(override.stop)
+            override.start()
             for tag, rc, message in [('success', 0, 'done'), ('corrupt', 1, 'journal digest mismatch')]:
                 exe.write_text(f'#!/bin/sh\necho "{message}" >&2\nexit {rc}\n')
                 exe.chmod(0o700)

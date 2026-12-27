@@ -11,7 +11,7 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[1] / "empirical_scoring/run_throughput_bench.py"
 
 FAKE_BIN = r'''
-import json, os, sys, time
+import hashlib, json, os, sys, time
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -61,10 +61,11 @@ rows = ["task_id\tstatus\tfailure_kind\tbest_reported_score\tmodes_written"]
 if mode != "empty_rows":
     rows += ["%s\tcompleted\t\t-1.0\t3" % task["task_id"] for task in tasks]
 (out / "batch_summary.tsv").write_text("\n".join(rows) + "\n")
-(out / "results.parquet").write_bytes(b"PAR1")
+db = b'PAR1mock' + (4).to_bytes(4,'little') + b'PAR1'
+(out / 'results.parquet').write_bytes(db[:4] if mode == 'truncated' else db)
 if mode != "no_batch":
     (out / "batch_manifest.json").write_text(json.dumps({
-        "schema_version": "fd-screen-batch-v1",
+        "schema_version": "fd-screen-batch-v1", "result_db_sha256": hashlib.sha256(db).hexdigest(),
         "configuration": {"backend": recorded, "cuda_kernels": "k", "cuda_mapping": "warp-per-chain",
                           "device_ordinals": [0]},
         "accounting": {"tasks_total": len(tasks), "completed": len(tasks), "failed": 0, "cancelled": 0},
@@ -85,9 +86,22 @@ class ThroughputBench(unittest.TestCase):
         for path in (self.binary, smi):
             path.chmod(0o755)
         self.out = self.root / "out"
+        self.timer = self.root / 'fake time'
+        self.timer.write_text(f'#!{sys.executable}\n' + r'''
+import os, sys
+if sys.argv[1:] == ['--version']:
+    print('GNU Time test fixture')
+    sys.exit()
+assert sys.argv[1:3] == ['-v', '-o']
+with open(sys.argv[3], 'w') as f:
+    print('Maximum resident set size (kbytes): 1024', file=f)
+os.execvp(sys.argv[4], sys.argv[4:])
+''')
+        self.timer.chmod(0o755)
 
     def run_bench(self, mode="ok", *extra):
         env = dict(os.environ, FAKE_MODE=mode, FAKE_PIDFILE=str(self.root / "pid"),
+                   FD_GNU_TIME=str(self.timer),
                    PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}")
         return subprocess.run(
             [sys.executable, str(SCRIPT), "--base-bin", str(self.binary), "--new-bin",
@@ -108,6 +122,26 @@ class ThroughputBench(unittest.TestCase):
     def screen_failure_statuses(self):
         return {a["status"] for a in self.attempts()
                 if a["name"].startswith("screen-") and a["status"] != "ok"}
+
+    def test_missing_timer_fails_before_engine(self):
+        self.assert_failed(self.run_bench('ok', '--time-bin', str(self.root/'absent')))
+        attempt, = self.attempts()
+        self.assertEqual(attempt['name'], 'preflight-time')
+        self.assertIsNone(attempt['returncode'])
+        self.assertIsNone(attempt['wall_ms'])
+        self.assertIn('absent', attempt['error'])
+
+    def test_incompatible_timer_refused_even_when_version_claims_gnu(self):
+        self.timer.write_text('#!/bin/sh\necho GNU Time\n')
+        self.assert_failed(self.run_bench('no_result_db_flag'))
+        attempt, = self.attempts()
+        self.assertEqual(attempt['name'], 'preflight-time')
+        self.assertEqual(attempt['returncode'], 0)
+
+    def test_truncated_database_not_counted(self):
+        self.assert_failed(self.run_bench('truncated', '--screen-repeats', '1'))
+        self.assertEqual(self.screen_failure_statuses(), {'invalid_output'})
+        self.assertFalse(self.summary()['cuda_screen_throughput'])
 
     def test_all_screen_warmups_failing_is_not_success(self):
         result = self.run_bench("screen_fail")

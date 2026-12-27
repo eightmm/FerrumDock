@@ -5,11 +5,11 @@ import csv
 from itertools import combinations
 from pathlib import Path
 
-from replay_wave import (actually_grouped, atomic_json, check, cuda_science,
+from replay_wave import (REPO, actually_grouped, atomic_json, check, cuda_science,
                          digest, load, reduce_run)
 
 
-def audit(roots, out):
+def audit(roots, out, targets_dir=REPO/'data/local/panel_v2/targets'):
     runs, matrices, builds = {}, {}, {}
     baseline = None
     for index, folder in enumerate(roots):
@@ -23,7 +23,7 @@ def audit(roots, out):
         check(identity == baseline, 'inconsistent panel or controls')
         path = folder/'attempts.jsonl'
         before = digest(path)
-        records, _, issues, ptx = reduce_run(folder)
+        records, _, issues, ptx = reduce_run(folder, targets_dir)
         check(len(records) == 160 and len(ptx) == 1 and
               all(r['status'] == 'completed' for r in records), 'incomplete controls')
         build = (plan['binary_sha256'], ptx[0])
@@ -55,5 +55,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=Path)
     parser.add_argument('runs', nargs=6, type=Path, help='stock 1–3 followed by probe 1–3')
+    parser.add_argument('--targets-dir', type=Path, default=REPO/'data/local/panel_v2/targets')
     args = parser.parse_args()
-    raise SystemExit(3 if audit(args.runs, args.out) else 0)
+    raise SystemExit(3 if audit(args.runs, args.out, args.targets_dir.resolve()) else 0)
