@@ -11,6 +11,33 @@ Private evidence root `data/local/review-7ff794cc-20261227T040253Z` (R); `base` 
 5. Freeze G1 and distinguish coverage, selection, identity and optimizer limits. No default promotion on development data.
 6. Consolidate shared policies, rerun integrated checks, package on independent hosts when authorized, and document remaining blockers and rollback.
 
+## Follow-up verification (2026-12-27)
+
+- P0-05 **PASS for serialized outputs on the frozen panel**: detached `335a1aea`,
+  `R/full139-qualified1`, `R/maps139-qualified1`. `strict_progress.py RUN`
+  re-read input, wheel and stdout hashes and recomputed rank differences. All
+  139 targets, 1,250 emitted ranks and mode counts matched; 89 native outputs
+  unchanged, 50 corrected. 1,251 modes before suppression, 25,415,880 proposals,
+  1,237,801,853 search calls, 57,850 refinement calls. 139 matching atom types
+  and pair sets at the complex level, zero differences among 150,573,593 active
+  map values. Workspace tests 1,316 passed, 104 ignored. Not trajectory or
+  cross-platform equivalence. `strict_progress.py` exit 0 alone means no
+  **loss**; require `after.all_match == 139` for the panel pass.
+- P0-02 `R/p9-live1`: all 91 attempts completed, no missing cells. Cold only;
+  10GS CPU/CUDA G0-off deltas +54.26%/+5.50% exceed the 1% overhead limit.
+  Passing the harness is not passing that performance gate.
+- P1-07 `data/local/qual-ce142677-20261227T1703/live-recovery`: 256 CUDA tasks,
+  126 verified reuses, 18 retries, nine rejected probes, EFBIG recovery and
+  idempotent finalized resume. Per-ID signatures and manifest order matched;
+  physical order did not. The same checkout passed 248 fd-cuda and 23 CLI
+  single-device tests. This does not qualify multiple GPUs.
+- P1-06: `R/integrated-recovery1` exposed a telemetry defect: a live sample
+  reported 258 ready tasks with two host credits. `23e34bea` counts only
+  admitted tasks in Ready state, not the cumulative ordering ticket. Earlier
+  `ready` samples (including `314c38f1`) are invalid queue depths; do not
+  certify per-wave bounds using them. The regression reproduced 515 vs 0
+  before the fix and passed after it.
+
 ## First evidence
 
 - P0-01: `main` tracked `origin/main`, 16 untracked entries preserved. `R/environment.private`, `main.status`, `main.diff`; detached `Drain1` CLI SHA-256 `9a6f7603966afe87e63b54e4087d66d4edb786fba08478058f275938ebce695d`. The two hosted checks are not device tests or PTX regeneration.

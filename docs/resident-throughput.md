@@ -29,6 +29,35 @@ hardware is not process occupancy. The duration and result audit passed;
 no per-wave lease evidence, no leak conclusion and no comparison to the
 15-step throughput gate. Not a qualification of the current checkout.
 
+## Measured controls, 2026-12-27
+
+`data/local/qual-ce142677-20261227T1703/scale1-*`, detached `ce142677`,
+four mixed receptors. All rows use the same per-ID effort and output controls
+as the historical comparison; ABBA is only for 1k. Units are tasks/s.
+
+| Tasks | Pairs | Inline | Overlap | Paired gain |
+|---:|---:|---:|---:|---:|
+| 1,000 | 10 | 27.01 | 33.86 | +25.06% [23.11,26.85] |
+| 10,000 | 1 | 28.52 | 35.80 | +25.52% |
+| 100,000 | 1 | 28.15 | 33.88 | +20.32% |
+
+100k: 204,467,451,175 evaluations; 3,551.805 vs 2,951.933 s. Overlap
+had 0 failed/cancelled tasks, peak process VRAM 896 MiB, RSS 607.71 MiB,
+4 grid misses and 0 evictions. **Below both 36.05/s historical and 40/s
+requested**, not a paired cross-revision regression estimate. Cumulative
+profile: 100,000 fresh workspace attempts, 0 rebinds, 34.61 s fresh,
+499.06 s candidate selection, 1,802.23 s waiting for snapshots. Stages can
+overlap. `axes-ce1` passed 11 individual 512-task controls but none enabled
+reuse. Use the separate `--reuse-workspaces` or `--dynamic-slots` switches
+on `scale_wave.py`, not both. Compare to a same-binary stock run, never infer
+a speedup from a single width or budget measurement.
+
+`data/local/wave-20261226T142448Z/Journal1-soak-1h1-report` compared
+`e55e98b9` to `58cd8dc2` on the 24-step workload: per-ID signatures equal,
+4,377.016 s vs 4,064.968 s. GNU time peak RSS delta −207.94 MiB, last decile
+median delta −193.26 MiB. One pair only; this is a live memory reduction,
+not a throughput improvement, a leak test or constant memory proof.
+
 ## What is known
 
 - [Speed27](implementation-backlog.md#speed27-isolate-recovery-cost): same 512 ChEMBL tasks, 3PTB box, seed 42, 1024 chains × 15 proposals, 128 local evaluations, 32 streams / 32 inflight, 8 GiB budget, 9 requested modes, Top-3 DB. Grouping search observations and checkpoint flushes raised journaled throughput 15.28 → 17.71/s. Search still took about 19.8 s of 28.9 s. Without a journal an earlier pair measured 23.78/s. Even **zero** non-search cost at that search time would yield only ~25.9/s. Reaching 60/s requires at least 2.32× faster search, plus host improvements. This is a bound for that sample, not a hardware limit.
