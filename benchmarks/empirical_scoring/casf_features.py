@@ -28,10 +28,33 @@ def parse_features(text, row):
     return features,flags
 
 
+def stratify(series, flags_by_code, splits, draws=10000):
+    """Preserve missing scores in exposure panels; flag strata are scored-only."""
+    left, right = series['vina'], series['g1']
+    for a,b in zip(left,right,strict=True):
+        require(all(a[k]==b[k] for k in ('code','target','logKa')) and
+                (a['score'] is None)==(b['score'] is None), 'unpaired feature roster')
+    scored = {r['code'] for r in left if r['score'] is not None}
+    require(scored==flags_by_code.keys(), 'incomplete descriptor flags')
+    flagged = {code for code,flags in flags_by_code.items() if any(v!='[]' for v in flags.values())}
+    groups = dict(splits, scored_flagged=flagged, scored_unflagged=scored-flagged)
+    output = {}
+    for key,codes in groups.items():
+        a,b = ([r for r in arm if r['code'] in codes] for arm in (left,right))
+        require(len(a)==len(codes), 'stratum identity drift')
+        if not codes:
+            output[key] = dict(total=0,reason='empty stratum')
+            continue
+        output[key] = dict(vina=summarize(a,draws=draws),g1=summarize(b,draws=draws,energy=False),
+                           delta=paired_pearson(a,b,draws=draws))
+    return output
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ('root','run','binary','out'):
         parser.add_argument(key,type=lambda s:Path(s).resolve())
+    parser.add_argument('--overlap', type=Path, help='verify panel-v2 exposure and report paired strata')
     a = parser.parse_args()
     rows, plan = collect(a.root,a.run)
     a.out.mkdir()
@@ -40,6 +63,7 @@ def main():
                                       run=digest(a.run/'summary.json')))
     series = {p:[] for p in ('vina','g1')}
     flags, outcomes = Counter(),Counter()
+    flags_by_code = {}
     with (a.out/'attempts.jsonl').open('x') as stream:
         for row in rows:
             code = row['code']
@@ -55,8 +79,9 @@ def main():
                         record['returncode'] = subprocess.run(cmd,stdout=out,stderr=err,timeout=120).returncode
                     require(record['returncode']==0,'feature execution failed')
                     values,unsupported = parse_features(stdout.read_text(), row)
-                    score = values['g1_key']
                     record.update(status='scored',features=values,flags=unsupported,stdout=digest(stdout))
+                    score = values['g1_key']
+                    flags_by_code[code] = unsupported
                     for k,v in unsupported.items():
                         if v!='[]':
                             flags[k]+=1
@@ -70,6 +95,11 @@ def main():
     require(sha==digest(a.binary),'binary drift')
     result = dict(counts=outcomes,flagged=flags,g1=summarize(series['g1'],energy=False),
                   matched_vina=summarize(series['vina']),delta=paired_pearson(series['vina'],series['g1']))
+    if a.overlap:
+        from casf_contrasts import strict_ids
+        result['overlap'] = digest(a.overlap/'summary.json')
+        result['strata'] = stratify(series,flags_by_code,strict_ids(a.overlap,rows,a.root))
+        require(result['overlap']==digest(a.overlap/'summary.json'),'overlap changed')
     atomic_json(a.out/'summary.json',result)
     print(outcomes,flags,result['delta'])
     return 3 if outcomes['scored']!=len(rows) else 0

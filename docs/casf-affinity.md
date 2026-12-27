@@ -98,4 +98,16 @@ These are **not** 11,692 independent training examples. Rights, structural
 quality, affinity provenance, homologs and scaffolds remain separate gates.
 No fitting on CASF, no learned parameters or production changes.
 
+### G1 exposure and chemistry sensitivity
+
+Pass `--overlap OVERLAP_DIR` to `casf_features.py` to verify the Panel v2
+exposure receipt and recompute paired metrics. In `na1-strata1`, the full
+`na1-features1` metrics reproduced exactly. The strict Panel v2 filter retained
+104/118 scored (Vina/G1 Pearson 0.4931/0.5107; paired delta 95% CI
+[−0.0819,+0.1399]). Excluding whole exposed groups left 82/95 scored
+(0.4325/0.4737; [−0.0757,+0.1969]). These are sensitivity checks, not an
+independent training holdout. Among scored rows, 71 flagged receptor metal
+cases had r=0.5906/0.6026, 187 unflagged cases 0.5955/0.5895. Flag strata
+cannot classify the 27 unprepared cases. No evidence of G1 superiority.
+
 For a paired change of preparation run `casf_contrasts.py CASF FIRST SECOND OVERLAP NEW`. `cargo build -p fd-cli --release --locked --offline --example affinity_features` and `casf_features.py CASF RUN FEATURE_BINARY NEW` evaluate the existing G1 ranking key on the native coordinates, with per-profile reported-score cross-checks, feature diagnostics and unsupported flags. G1 contains uncorrected intra terms, has empirical units and is not a free-energy prediction. Raw apparent-pK metrics are disabled for it.

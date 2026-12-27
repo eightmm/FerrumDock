@@ -26,8 +26,25 @@ class AffinityStatsTests(unittest.TestCase):
         try:
             import affinity_stats
             cls.stats = affinity_stats
+            from casf_features import stratify
+            cls.stratify = staticmethod(stratify)
         finally:
             sys.path.pop(0)
+
+    def test_feature_strata_preserve_exposure_misses_and_pairing(self):
+        rows = group(1,[-1,-2,None])+group(2,[-3,-4,-5])
+        flags = {r['code']:{'receptor':'[]' if r['target']==1 else '[MetalAtom]'}
+                 for r in rows if r['score'] is not None}
+        series = dict(vina=rows,g1=rows)
+        report = self.stratify(series,flags,{'strict':{r['code'] for r in rows}},draws=16)
+        self.assertEqual(report['strict']['vina']['coverage']['missing'],1)
+        self.assertEqual(report['scored_flagged']['delta']['matched'],3)
+        self.assertEqual(report['scored_unflagged']['delta']['matched'],2)
+        self.assertIsNone(report['strict']['g1']['global']['rmse']['value'])
+        with self.assertRaises(ValueError):
+            self.stratify(series,{}, {},draws=16)
+        with self.assertRaises(ValueError):
+            self.stratify(dict(vina=rows,g1=rows[::-1]),flags,{},draws=16)
 
     def test_dimensionless_keys_do_not_become_pK(self):
         result = self.summarize(group(1, [-1,-2,-3]), energy=False, draws=16)
