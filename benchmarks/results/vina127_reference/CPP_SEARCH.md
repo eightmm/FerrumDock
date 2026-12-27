@@ -79,6 +79,19 @@ and 6,912 atom records matched serialized precision. These are independent
 seeds of one ligand, not 64 distinct ligands. Other panel runs overlapped;
 do not use the concurrent wall times to claim a speedup.
 
+## Strict CPU follow-up (2026-12-27)
+
+On the same frozen seed-42 panel (eight chains, full search, `--cpp-search
+--vina-finalize --grid-threads 8 --cpu-workers 8 --dock-only`), lower-plus-span
+endpoints and per-axis inverse steps (`24aaf6d3`) increased all-rank matches
+from 89 to 107. Ordering sibling torsions stably by attachment atom and moving
+whole subtrees (`67b6d019`) reached **137/139**, 1,232 matching ranks, no lost
+baseline matches. Both changes are confined to strict reference use and were
+integrated as `fd19f443` and `dbc0c390`. `full139-order1` completed all 139
+but exited 3: `5SB2_1K2` and `7VBU_6I4` still differ at rank one. Both have
+pair exclusions differing from the upstream topology probe. Matching serialized
+ranks alone does not prove identical internal trajectories or effort.
+
 ## Full PB2 pocket comparison
 
 Same 139/308 prepared pocket inputs and seed 42 settings as [DIRECT](DIRECT.md).
