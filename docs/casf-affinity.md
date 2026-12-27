@@ -26,6 +26,49 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 "$CHEM" -B -m unittest benchmarks.tests.test_affinity_stats benchmarks.tests.test_casf_native
 ```
 
+## Docking power is separate from affinity (2026-12-27)
+
+```sh
+cargo build -p fd-cli --example pose_panel --release --locked --offline
+B=benchmarks/empirical_scoring
+"$CHEM" -B "$B/casf_docking.py" "$CASF" "$RUN" target/release/examples/pose_panel "$NEW" --normalize
+```
+
+Use private paths; exit 3 means incomplete coverage. This is a CPU FP64
+fixed-pool diagnostic, **not a search** or an official comparator run. Reuse
+native typing, H and torsions from `na1`. Require indexed MOL2 atom types and
+bond endpoints/orders (display names may change). The optional normalized
+arm admits alternative encodings only if connectivity and sanitized indexed
+atom states and bonds agree, without moving or reordering atoms. This is not
+an independent stereo or strain validation. Use original MOL2 coordinates
+for all candidates, including the crystal. A separate unranked PDBQT-precision
+control checks Vina and Vinardo inter/intra against native scores. Fail the
+whole complex on missing candidates, graph drift or missing RMSD labels.
+The scorer never sees RMSDs. Sort ascending, ties by ID; threshold ≤2 Å on
+supplied CASF labels. `inter` excludes internal strain, `total` includes it;
+within one ligand a fixed divisor/reference does not change ordering.
+
+`docking1` scored 172 complete panels. `docking2` and `docking3` with
+normalization scored 246/285 (19,593 poses; 3,292 normalized). All 172 prior
+score outputs matched byte-for-byte, and both normalized runs agreed. Missing:
+27 native preparation, 11 sanitization, one connectivity mismatch. All 246
+contained a hit even without the crystal; no first-place ties.
+
+| Key | With crystal Top1/3/9 | Without crystal Top1/3/9 |
+|---|---|---|
+| Vina inter | 219/238/243 | 206/224/242 |
+| Vina total | 216/235/244 | 202/226/241 |
+| Vinardo inter | 219/238/244 | 205/228/239 |
+| Vinardo total | 216/235/245 | 201/229/241 |
+| G1 | 220/237/242 | 209/226/239 |
+
+Among the 246 scored panels, without crystal, G1 minus Vina total Top1
++2.85 pp [0.81,5.33] (7 gains, 0 losses); vs Vina inter +1.22 pp
+[−1.21,3.61]. Paired bootstrap, 56 target groups, 10,000 draws, seed
+20261226. Exploratory contrasts, no multiple-testing correction. G1 has
+fewer Top9 hits than Vina total; no promotion or general superiority claim.
+The 39 missing complexes remain misses for full-roster rates.
+
 ## Statistics control
 
 On the bundled AutoDock Vina example, 285/285: Pearson 0.604209 [0.522183, 0.682845], Spearman 0.604665, Kendall tau-b 0.431049. Mean within-group Spearman 0.528070. CASF descriptive SD 1.732527 versus uncalibrated apparent-pK RMSE 1.876898. This reproduces an **external score file**, not FerrumDock performance.
