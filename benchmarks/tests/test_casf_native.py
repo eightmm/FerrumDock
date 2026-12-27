@@ -93,6 +93,18 @@ class TestCasfNative(unittest.TestCase):
             with self.assertRaises(ValueError):
                 normalize_records(text+extra)
 
+    def test_sodium_annotation_is_explicit_and_reversible(self):
+        from casf_native import annotate_sodium
+        ion = 'HETATM25837 NA    NA A   1       1.000   2.000   3.000  1.00  0.00          NA  '
+        text, edits = annotate_sodium(ion+'\n')
+        self.assertEqual(text,ion[:78]+'1+\n')
+        self.assertEqual(edits,[dict(line=1,before=ion,after=text.rstrip())])
+        self.assertEqual(annotate_sodium(text),(text,[]))
+        for invalid in (ion[:78]+'2+',ion.replace('NA A','CA A'),ion+'\n'+ion,
+                        ion+'\nCONECT25837  123',ion+'\nCONECT  12325837'):
+            with self.assertRaises(ValueError):
+                annotate_sodium(invalid+'\n')
+
     def test_keep_heavy_and_metal_connectivity(self):
         def line(i,symbol):
             return f'HETATM{i:5}'.ljust(76)+symbol.rjust(2)

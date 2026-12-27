@@ -74,4 +74,28 @@ complete-group rho 0.64054 vs Vina 0.55135. G1 minus Vina paired Pearson
 +0.00354 [−0.05098,+0.06314]; 68 receptor flags. Not evidence of superiority.
 Private receipts: `ccd1-report1`, `contrast3`, `ccd1-upstream1`, `ccd1-features1`.
 
+### Explicit isolated sodium model and training-index audit (2026-12-27)
+
+`na1` adds `--ccd-sodium` to `ccd1`. This opt-in preparation **models** a
+missing formal charge from the pinned monatomic RCSB NA component, not from
+an experimental affinity or a generic atom-name guess. It requires an exact
+atom/residue/element match and singleton site, and sends edited cases through
+`fdprep --ion02` (experimental Vina metal donor convention). Preserve edits,
+verify all 40 source serials and Na+ charges across the three added cases,
+and reject connectivity conflicts. Do not enable this by default or interpret
+it as a general metal model. No prior score was lost or changed on the 255
+common Vina rows. 258/285 scored, 39 complete groups, 27 failures retained;
+no new upstream Vina failures. Vina r=0.59722, apparent pK RMSE=1.88557;
+G1 r=0.59578, paired delta −0.00143 [−0.05632,+0.05837]. No raw G1 pK.
+Private receipts: `na1-report1`, `na1-report2` (identical score CSV),
+`contrast4`, `na1-upstream1`, `na1-features1`.
+
+`python3 benchmarks/empirical_scoring/affinity_index.py INDEX_general_PL_data.2020 CASF_ROOT/power_scoring/CoreSet.dat`
+checks pinned local metadata only. Of 19,443 rows, 4,918 exact Ki, 7,059
+exact Kd, 6,962 exact IC50, 372 inequalities and 132 approximate. After
+excluding 285 exact CASF IDs, 4,740 Ki and 6,952 Kd pass these syntax checks.
+These are **not** 11,692 independent training examples. Rights, structural
+quality, affinity provenance, homologs and scaffolds remain separate gates.
+No fitting on CASF, no learned parameters or production changes.
+
 For a paired change of preparation run `casf_contrasts.py CASF FIRST SECOND OVERLAP NEW`. `cargo build -p fd-cli --release --locked --offline --example affinity_features` and `casf_features.py CASF RUN FEATURE_BINARY NEW` evaluate the existing G1 ranking key on the native coordinates, with per-profile reported-score cross-checks, feature diagnostics and unsupported flags. G1 contains uncorrected intra terms, has empirical units and is not a free-energy prediction. Raw apparent-pK metrics are disabled for it.

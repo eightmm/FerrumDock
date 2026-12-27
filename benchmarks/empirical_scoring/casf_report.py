@@ -36,6 +36,8 @@ def replay(folder, record, plan, sources):
             deadline = 1350 if stage=='receptor' and plan.get('repair_python') else 180
             require(item.get('timeout_s')==deadline, 'stage deadline drift')
         if stage=='receptor':
+            require(item.get('cmd',[]).count('--ion02')==int(bool(plan.get('sodium_ccd') and record.get('sodium_edits'))),
+                    'unexpected ion model')
             for key, flag in [('repair_carbonyl','--repair-carbonyl'), ('ccd','--ccd'),
                               ('repair_python','--repair-sidechains')]:
                 require(item.get('cmd',[]).count(flag)==int(bool(plan.get(key))), 'repair policy drift')
@@ -55,6 +57,11 @@ def replay(folder, record, plan, sources):
         if plan.get('normalize_records'):
             text, edits = normalize_records(text)
             require(record['record_edits']==edits, 'metadata changes not accounted for')
+        if plan.get('sodium_ccd'):
+            from casf_native import NA_CCD, annotate_sodium
+            require(plan['sodium_ccd']==NA_CCD and plan.get('ccd') and plan.get('normalize_records'), 'sodium CCD drift')
+            text, edits = annotate_sodium(text)
+            require(record['sodium_edits']==edits, 'sodium annotation drift')
         require(text==(folder/'heavy.pdb').read_text() and count==record['source_h_removed'], 'protein input drift')
     for role in ('ligand','receptor'):
         path = folder/role
@@ -65,6 +72,12 @@ def replay(folder, record, plan, sources):
             folder/'heavy.pdb' if 'source_h_removed' in record else sources[1])
         if role=='receptor':
             require(not receipt['removed'] and not receipt['omitted_residues'], 'unaccounted omission')
+            if record.get('sodium_edits'):
+                expected = sorted(int(edit['before'][6:11]) for edit in record['sodium_edits'])
+                ions = receipt['ions']
+                require(sorted(ion['source_serial'] for ion in ions)==expected and
+                        all(ion['element']=='Na' and type(ion['charge']) is int and ion['charge']==1
+                            for ion in ions), 'sodium model receipt drift')
             require(receipt['modeled_heavy_atoms']==record.get('modeled_heavy_atoms',0), 'model count drift')
             require(not receipt['modeled_heavy_atoms'] or plan.get('repair_python'), 'unrequested modeling')
         require(receipt['source_sha256']==digest(source) and receipt['binary_sha256']==binary and
@@ -137,7 +150,7 @@ def main():
         writer.writerows(rows)
     result = dict(binary=plan['binary'],protein_h=plan['protein_h'],repair_python=plan.get('repair_python'),
                   normalize_records=plan.get('normalize_records',False),ccd=plan.get('ccd'),
-                  repair_carbonyl=plan.get('repair_carbonyl',False),
+                  repair_carbonyl=plan.get('repair_carbonyl',False),sodium_ccd=plan.get('sodium_ccd'),
                   script=digest(__file__),stats=digest(Path(__file__).with_name('affinity_stats.py')),
                   run=digest(args.run/'summary.json'),
                   rows=digest(args.out/'scores.private.csv'),example=EXAMPLE,index=INDEX,

@@ -108,6 +108,34 @@ def normalize_records(text):
     return '\n'.join(lines)+'\n',edits
 
 
+# RCSB NA.cif: one atom, formal charge +1 in both component and atom tables.
+NA_CCD = '20217f27f1a323c0fca9496de452bff6823168bd91029c69525e61e90785048c'
+
+
+def annotate_sodium(text):
+    """Explicit CCD model on the working copy; never infer Na from a name alone."""
+    lines = text.splitlines()
+    atoms = [line for line in lines if line.startswith(('ATOM  ','HETATM'))]
+    counts = Counter(line[21:27] for line in atoms)
+    edits, ids = [], set()
+    for i,line in enumerate(lines):
+        if not line.startswith('HETATM') or line[76:78].strip().upper()!='NA':
+            continue
+        require(line[12:16].strip()==line[17:20].strip()=='NA' and counts[line[21:27]]==1
+                and line[16]==' ' and line[78:80].strip() in ('','1+'), 'ambiguous sodium site')
+        ids.add(int(line[6:11]))
+        if not line[78:80].strip():
+            lines[i] = line[:78]+'1+'+line[80:]
+            edits.append(dict(line=i+1,before=line,after=lines[i]))
+    if ids:
+        for line in lines:
+            if line.startswith('CONECT'):
+                require(not ids.intersection(int(line[i:i+5]) for i in range(6,len(line),5)
+                                             if line[i:i+5].strip()), 'bonded sodium')
+    # fdprep --ion02 independently rejects links, close contacts and charge mismatches.
+    return '\n'.join(lines)+'\n', edits
+
+
 def parse_score(text, profile):
     fields = {}
     for line in text.splitlines():
@@ -201,9 +229,13 @@ def run_one(args, code, inputs):
             text, record['source_h_removed'] = protein_heavy(protein.read_text(encoding='ascii'))
             if args.normalize_records:
                 text,record['record_edits'] = normalize_records(text)
+            if args.ccd_sodium:
+                text,record['sodium_edits'] = annotate_sodium(text)
             protein = folder/'heavy.pdb'
             protein.write_text(text,encoding='ascii')
         receptor_flags = ['--preset','biological','--water','none']
+        if args.ccd_sodium and record['sodium_edits']:
+            receptor_flags.append('--ion02')
         if args.repair_carbonyl:
             receptor_flags.append('--repair-carbonyl')
         if args.ccd:
@@ -246,11 +278,16 @@ def main():
         p.add_argument(name,type=lambda s:Path(s).resolve())
     p.add_argument('--workers',type=int,choices=range(1,17),default=4)
     p.add_argument('--protein-h',choices=['rebuild','source'],required=True)
+    p.add_argument('--ccd-sodium',action='store_true',help='experimental CCD Na+ model for isolated blank-charge sodium')
     p.add_argument('--repair-carbonyl',action='store_true',help='explicit fdprep peptide oxygen repair arm')
     p.add_argument('--normalize-records',action='store_true',help='disambiguate singleton ion IDs and expand SSBOND tabs')
     p.add_argument('--ccd',type=Path,help='local pinned component cache for fdprep')
     p.add_argument('--repair-python',type=Path,help='separate modeled-receptor arm, pinned PDBFixer Python')
     args = p.parse_args()
+    if args.ccd_sodium:
+        require(args.normalize_records and args.ccd and digest(args.ccd/'ccd/NA.cif')==NA_CCD
+                and json.loads((args.ccd/'ccd.json').read_text())['NA']['sha256']==NA_CCD,
+                'sodium model requires normalized records and pinned NA CCD')
     require(not args.repair_carbonyl or args.repair_python, 'carbonyl arm requires side-chain repair')
     require(not args.normalize_records or args.protein_h=='rebuild','record normalization requires rebuild arm')
     if args.ccd:
@@ -271,6 +308,7 @@ def main():
         inputs=digest(args.out/'inputs.json'),binary=args.sha,prep=digest(args.prep),argv=sys.argv,
         python=sys.version,rdkit=rdkit.__version__,meeko=meeko.__version__,affinity=sorted(os.sched_getaffinity(0)),
         protein_h=args.protein_h,workers=args.workers,
+        sodium_ccd=NA_CCD if args.ccd_sodium else None,
         repair_carbonyl=args.repair_carbonyl,normalize_records=args.normalize_records,ccd=digest(args.ccd/'ccd.json') if args.ccd else None,
         repair_python=digest(args.repair_python) if args.repair_python else None))
     counts = Counter()
