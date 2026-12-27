@@ -663,13 +663,18 @@ fn prelaunch_oom_splits_without_repeating_width_or_changing_task_rng_and_budget(
     assert_eq!(keys.values().copied().collect::<BTreeSet<_>>().len(), 4);
     baseline.close();
     drained(&baseline);
+    assert_eq!(baseline.ready_wait(), None);
 
     let mut p = pipeline(config(4), vec![device(3, 1, 256)], 1..=4);
+    p.enable_ready_wait().unwrap();
     load(&mut p, 3, "a", 0);
     for id in 1..=4 {
         prepare(&mut p, task(id, "a"), 1);
     }
+    assert!(p.enable_ready_wait().is_err());
     let original = dispatch(&mut p, 6);
+    let (count, first_wait) = p.ready_wait().unwrap();
+    assert_eq!(count, 4);
     assert_eq!(original.tasks.len(), 4);
     assert_eq!(ids(&original), BTreeSet::from([1, 2, 3, 4]));
     for attempt in &original.tasks {
@@ -737,6 +742,9 @@ fn prelaunch_oom_splits_without_repeating_width_or_changing_task_rng_and_budget(
         BTreeSet::from([TaskId(1), TaskId(2), TaskId(3), TaskId(4)])
     );
     assert!(p.dispatch(6).unwrap().is_none());
+    let (count, retry_wait) = p.ready_wait().unwrap();
+    assert_eq!(count, 8);
+    assert!(retry_wait >= first_wait);
     p.close();
     for id in 1..=4 {
         terminal(&p, id, TerminalStatus::Completed);

@@ -9,6 +9,7 @@
 use std::collections::{btree_map::Entry, BTreeMap};
 use std::fmt;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TaskId(pub u64);
@@ -516,6 +517,7 @@ struct LiveTask {
     state: TaskState,
     prepared_order: usize,
     ready_since: Option<(u64, usize)>,
+    ready_wall: Option<Instant>,
     retry_width: usize,
 }
 
@@ -657,6 +659,7 @@ pub struct StreamingPipeline {
     now: u64,
     prepared_count: usize,
     ready_count: usize,
+    ready_wait: Option<(u64, Duration)>,
     last_load: u64,
     last_batch: u64,
     last_attempt: u64,
@@ -711,6 +714,7 @@ impl StreamingPipeline {
             now: 0,
             prepared_count: 0,
             ready_count: 0,
+            ready_wait: None,
             last_load: 0,
             last_batch: 0,
             last_attempt: 0,
@@ -777,6 +781,7 @@ impl StreamingPipeline {
                 state: TaskState::Preparing,
                 prepared_order: 0,
                 ready_since: None,
+                ready_wall: None,
                 retry_width: self.config.target_batch,
             },
         );
@@ -1023,6 +1028,7 @@ impl StreamingPipeline {
         let staging = self.credits.reserve_staging(plan.staging_bytes);
         let mut running = Vec::with_capacity(plan.tasks.len());
         let mut tasks = Vec::with_capacity(plan.tasks.len());
+        let dispatched = self.ready_wait.is_some().then(Instant::now);
         for (id, number) in plan
             .tasks
             .into_iter()
@@ -1036,6 +1042,12 @@ impl StreamingPipeline {
                 rng_key: task_rng_key(self.config.seed, id),
                 budget: task.spec.budget,
             };
+            if let (Some((count, max)), Some(end)) = (&mut self.ready_wait, dispatched) {
+                // Bounded by the checked last_attempt above.
+                *count += 1;
+                *max =
+                    (*max).max(end.duration_since(task.ready_wall.expect("profiled ready task")));
+            }
             task.state = TaskState::Executing;
             self.ledger
                 .rows
@@ -1257,6 +1269,22 @@ impl StreamingPipeline {
         self.credits.usage
     }
 
+    /// Enable monotonic wall timing before any work becomes eligible. This
+    /// never changes the logical clock used to select or retry a batch.
+    pub fn enable_ready_wait(&mut self) -> Result<(), PipelineError> {
+        if self.ready_count != 0 {
+            return Err(PipelineError::InvalidState);
+        }
+        self.ready_wait = Some((0, Duration::ZERO));
+        Ok(())
+    }
+
+    /// Dispatched attempts and maximum time from first grid eligibility to
+    /// dispatch, including retries. None means instrumentation was disabled.
+    pub fn ready_wait(&self) -> Option<(u64, Duration)> {
+        self.ready_wait
+    }
+
     fn check_time(&self, now: u64) -> Result<(), PipelineError> {
         if now < self.now {
             return Err(PipelineError::InvalidState);
@@ -1291,9 +1319,11 @@ impl StreamingPipeline {
             self.finish_task(id, TerminalStatus::Failed(failure));
         }
         newly_ready.sort_unstable();
+        let eligible = (self.ready_wait.is_some() && !newly_ready.is_empty()).then(Instant::now);
         for (_, id) in newly_ready {
-            self.tasks.get_mut(&id).expect("ready task").ready_since =
-                Some((self.now, self.ready_count));
+            let task = self.tasks.get_mut(&id).expect("ready task");
+            task.ready_since = Some((self.now, self.ready_count));
+            task.ready_wall = eligible;
             // Each indexed task receives a ready order at most once.
             self.ready_count += 1;
         }

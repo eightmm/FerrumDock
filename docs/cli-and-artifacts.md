@@ -432,6 +432,16 @@ including applicable durability barriers, not just sync time.
 `result_db_append` measures artifact-bearing writer appends, including lock
 wait and any checkpoint writes, excluding the later checkpoint sync.
 
+On CPU and CUDA, `--profile-stages` also reports `ready_wait_attempts` and
+`max_ready_wait_ms` at the top level. The latter measures monotonic wall time
+from first eligibility (prepared with a usable grid) to scheduler dispatch,
+not to CUDA submission. It includes any intervening eviction and retry delay.
+Each dispatched attempt contributes once; maxima combine by maximum across
+workers. Tasks restored without dispatch and tasks that fail preparation do
+not contribute. With no dispatch, the maximum is null with `ready_wait_reason`
+`no-dispatched-attempts`. These are invocation statistics, not per-wave drain
+proof. Timing does not supply the scheduler's logical deadline clock.
+
 With `--resume --profile-stages`, `recovery_profile` adds per-invocation
 `count` and cumulative `ms` for sampled operations, not prior replayed work.
 `journal_{intent,observe,seal,commit}_sync` time only event-file `sync_all`

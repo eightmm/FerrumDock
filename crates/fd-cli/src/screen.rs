@@ -1731,6 +1731,8 @@ struct Stats {
     workspace_oom_splits: usize,
     slot_refills: usize,
     ready_bypasses: usize,
+    ready_wait_attempts: u64,
+    max_ready_wait: Duration,
     peak_pending: usize,
     peak_workspace_bytes: u64,
     packed_tasks: usize,
@@ -2954,6 +2956,11 @@ fn drive_loop(
     let pipe_err = |what: &str, e: fd_optim::streaming::PipelineError| {
         exec_err(format!("streaming pipeline {what}: {e}"))
     };
+    if cfg.profile_stages {
+        pipeline
+            .enable_ready_wait()
+            .map_err(|e| pipe_err("profile ready wait", e))?;
+    }
     let mut pending: VecDeque<usize> = (0..count).collect();
     let mut deferred: Option<PreparedInput> = None;
     let mut live: BTreeMap<usize, Live> = BTreeMap::new();
@@ -3730,6 +3737,10 @@ fn drive_loop(
         && usage.staging_bytes == 0
         && usage.output_items == 0
         && usage.output_bytes == 0;
+    if let Some((attempts, max)) = pipeline.ready_wait() {
+        stats.ready_wait_attempts = attempts;
+        stats.max_ready_wait = max;
+    }
     for (&stage, &elapsed) in writer.stage_profile.iter().chain(&resident_pool.stages) {
         *stats.stage_profile.entry(stage).or_default() += elapsed;
     }
@@ -3797,6 +3808,8 @@ fn add_stats(total: &mut Stats, source: &Stats) {
     total.peak_workspace_bytes = total.peak_workspace_bytes.max(source.peak_workspace_bytes);
     total.slot_refills += source.slot_refills;
     total.ready_bypasses += source.ready_bypasses;
+    total.ready_wait_attempts += source.ready_wait_attempts;
+    total.max_ready_wait = total.max_ready_wait.max(source.max_ready_wait);
     total.packed_tasks += source.packed_tasks;
     total.ragged_launches += source.ragged_launches;
     total.prep_backpressure_deferrals += source.prep_backpressure_deferrals;
@@ -4612,6 +4625,17 @@ fn write_batch_json(
     );
     let _ = writeln!(out, "  \"total_ms\": {:.3},", finite(total_ms));
     if cfg.profile_stages {
+        out.json_field(2, "ready_wait_attempts", s.ready_wait_attempts);
+        if s.ready_wait_attempts > 0 {
+            out.json_field(
+                2,
+                "max_ready_wait_ms",
+                s.max_ready_wait.as_secs_f64() * 1000.0,
+            );
+        } else {
+            out.json_field(2, "max_ready_wait_ms", "null");
+            out.json_field(2, "ready_wait_reason", "\"no-dispatched-attempts\"");
+        }
         if cfg.devices.len() <= 1 {
             out.json_field(
                 2,

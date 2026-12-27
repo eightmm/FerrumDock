@@ -308,7 +308,19 @@ fn recovery_profile_counts_barriers_without_changing_results_or_resume_identity(
     run_screen(&manifest, &timed, &format!("{flags} --profile-stages"), 0);
     let batch = |dir: &Path| fs::read_to_string(dir.join("batch_manifest.json")).unwrap();
     assert!(!batch(&plain).contains("recovery_profile"));
+    assert!(!batch(&plain).contains("ready_wait"));
     let profile = batch(&timed);
+    assert!(profile.contains("\"ready_wait_attempts\": 1,"));
+    let wait = profile
+        .split_once("\"max_ready_wait_ms\": ")
+        .unwrap()
+        .1
+        .split_once(',')
+        .unwrap()
+        .0
+        .parse::<f64>()
+        .unwrap();
+    assert!(wait.is_finite() && wait >= 0.0);
     assert!(profile.contains("\"result_db_append\""));
     for (key, count) in [
         ("journal_intent_sync", 1),
@@ -373,6 +385,23 @@ fn result_db_resume_finalized_is_unchanged_and_guarded() {
     let (code, err) = screen_status(&manifest, &out, "--result-db --store-modes 1 --resume");
     assert!(code != Some(0), "{err}");
     assert!(!out.join("tasks").exists());
+}
+
+#[test]
+fn profile_without_dispatch_reports_missing_wait_not_zero() {
+    let root = Scratch::new("fd-screen-no-ready");
+    let missing = task(
+        "missing",
+        "missing.fdmol",
+        &format!(r#""box_json":"{}""#, f3("box.json")),
+    );
+    let manifest = write_manifest(&root.0, "missing.json", &[missing]);
+    let out = root.0.join("out");
+    run_screen(&manifest, &out, "--result-db --resume --profile-stages", 1);
+    let batch = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
+    assert!(batch.contains("\"ready_wait_attempts\": 0,"));
+    assert!(batch.contains("\"max_ready_wait_ms\": null,"));
+    assert!(batch.contains("\"ready_wait_reason\": \"no-dispatched-attempts\""));
 }
 
 #[test]
