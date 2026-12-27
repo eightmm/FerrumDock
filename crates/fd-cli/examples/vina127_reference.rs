@@ -172,8 +172,9 @@ fn check_cuda<'a>(_: Reference<'a>, _: &[Pose], _: i32) -> Result<Reference<'a>>
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let path=PathBuf::from(args.next().ok_or("usage: vina127_reference FIXTURE [--chains N] [--steps N] [--seed N] [--seed-count N] [--dock-only] [--vina-finalize] [--grid-threads N] [--cpu-workers N] [--check-cuda DEVICE | --resident-cuda DEVICE [--mapping warp32|pairs256|trials64|combo192] [--also FIXTURE ...] [--mixed-maps] [--best-only]] [--trace-prefix] [--cpp-order | --cpp-search]")?);
+    let path=PathBuf::from(args.next().ok_or("usage: vina127_reference FIXTURE [--chains N] [--steps N] [--seed N] [--seed-count N] [--dock-only] [--vina-finalize] [--grid-threads N] [--cpu-workers N] [--check-cuda DEVICE | --resident-cuda DEVICE [--mapping warp32|pairs256|trials64|combo192] [--also FIXTURE ...] [--mixed-maps] [--best-only]] [--trace-prefix] [--cpp-order | --cpp-search [--audit-maps FILE | --audit-topology]]")?);
     let mut paths = vec![path];
+    let mut audit_maps = None;
     let mut mapping = String::from("warp32");
     let mut seed_count = 1usize;
     let mut grid_threads = 1usize;
@@ -194,6 +195,7 @@ fn main() -> Result<()> {
         if matches!(
             flag.as_str(),
             "--trace-prefix"
+                | "--audit-topology"
                 | "--mixed-maps"
                 | "--best-only"
                 | "--cpp-order"
@@ -209,6 +211,7 @@ fn main() -> Result<()> {
             "--steps" => steps = Some(arg.parse()?),
             "--seed" => seed = arg.parse()?,
             "--seed-count" => seed_count = arg.parse()?,
+            "--audit-maps" => audit_maps = Some(PathBuf::from(arg)),
             "--mapping" => mapping = arg,
             "--grid-threads" => grid_threads = arg.parse()?,
             "--cpu-workers" => cpu_workers = arg.parse()?,
@@ -304,6 +307,58 @@ fn main() -> Result<()> {
         .iter()
         .map(|p| load_fixture(p))
         .collect::<Result<Vec<_>>>()?;
+    if seen.contains("--audit-topology") {
+        if !cpp_search || paths.len() != 1 || seen.len() != 2 {
+            return Err("--audit-topology requires only --cpp-search".into());
+        }
+        let (sys, ligand) = &inputs[0];
+        let serial = |i: usize| ligand.atoms[sys.ligand_sites[i].atom_index].raw.serial;
+        for (i, site) in sys.ligand_sites.iter().enumerate() {
+            println!("atom {} {}", serial(i), site.xs_type_id);
+        }
+        for &(a, b) in &sys.intra_pairs {
+            println!("pair {} {}", serial(a), serial(b));
+        }
+        return Ok(());
+    }
+    if let Some(dest) = audit_maps {
+        use std::io::{BufWriter, Write};
+        if !cpp_search
+            || paths.len() != 1
+            || seen.iter().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "--cpp-search" | "--grid-threads" | "--audit-maps"
+                )
+            })
+        {
+            return Err(
+                "--audit-maps requires only --cpp-search and optional --grid-threads".into(),
+            );
+        }
+        let sys = &inputs[0].0;
+        let model = Reference::with_cpp_search(sys, grid_threads)?;
+        let active: std::collections::BTreeSet<_> =
+            sys.ligand_sites.iter().map(|s| s.xs_type_id).collect();
+        let stride = model.map_values().len() / fd_scoring::XS_TYPE_COUNT;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest)?;
+        let mut out = BufWriter::new(file);
+        for ty in &active {
+            let start = usize::from(*ty) * stride;
+            for value in &model.map_values()[start..start + stride] {
+                out.write_all(&value.to_le_bytes())?;
+            }
+        }
+        out.flush()?;
+        println!(
+            "channels={:?} stride={stride}",
+            active.into_iter().collect::<Vec<_>>()
+        );
+        return Ok(());
+    }
     let build = |threads| {
         let mut models = Vec::new();
         let mut values = 0;

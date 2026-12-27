@@ -1,8 +1,15 @@
+from contextlib import redirect_stdout
+from io import StringIO
+import json
 import sys
+import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'empirical_scoring'))
+import strict_panel
 from strict_panel import compare
 
 
@@ -30,3 +37,68 @@ class StrictPanelTests(unittest.TestCase):
                          ('2.0005, 0, 1', '2.0005, 0'), ('rank=1', 'rank=2')]:
             with self.subTest(old=old), self.assertRaises(ValueError):
                 compare(self.raw.replace(old, new), {2: None, 1: None}, [(self.atoms, -3.002)])
+
+    def test_reject_incomplete_or_inconsistent_records(self):
+        lines = self.raw.splitlines(keepends=True)
+        for raw in (''.join(lines[:-1]), self.raw[:-1], self.raw + lines[-1],
+                    self.raw + 'task=0 error=failed\n', self.raw + lines[2]):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                compare(raw, {2: None, 1: None}, [(self.atoms, -3.002)])
+        for old, new in [('cpu_mc', 'cuda_resident_mc_host_refine'), ('cpu_workers=8', 'cpu_workers=1'),
+                         ('outside_energy_range=2', 'outside_energy_range=1'), ('affinity=150', 'affinity=5'),
+                         ('penalty=151', 'penalty=nan'), ('outside=1', 'outside=0'), ('best_penalty=0', 'best_penalty=1'),
+                         ('energy_range=100', 'energy_range=10'), ('total=2', 'total=1'),
+                         ('proposals: 16000', 'proposals: 16001'), ('accepted: 3000', 'accepted: 16001'),
+                         ('extra_solves: 10', 'extra_solves: 0'), ('search_calls: 400000', 'search_calls: 1'),
+                         ('refinement_calls: 51', 'refinement_calls: 0'), ('score_calls: 2', 'score_calls: 1'),
+                         ('accepted: 3000, ', ''), ('accepted: 3000', 'accepted: 3000, accepted: 1')]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                compare(self.raw.replace(old, new), {2: None, 1: None}, [(self.atoms, -3.002)])
+
+    def test_validate_unpaired_wheel_mode(self):
+        with self.assertRaises(ValueError):
+            compare(self.raw, {2: None, 1: None}, [(self.atoms, -3.002), (self.atoms, None)])
+
+    def test_fresh_attempt_failure_is_retained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for name in strict_panel.INPUTS:
+                (folder/name).write_text('fixture')
+            ligand = folder/'ligand.pdbqt'
+            ligand.write_text(''.join(
+                f'ATOM  {i:5d} {name:4s}{"":14s}{x:8.3f}{y:8.3f}{z:8.3f}{"":23s}{kind}\n'
+                for i, ((name, kind), (x, y, z)) in reversed(self.atoms.items())))
+            ref = folder/'wheel'
+            ref.write_text('MODEL 1\nREMARK VINA RESULT: -3.002 0 0\n' + ligand.read_text() + 'ENDMDL\n')
+            binary = folder/'binary'
+            binary.write_text('fixture')
+            hashes = {name: strict_panel.digest(folder/name) for name in strict_panel.INPUTS}
+            source = dict(directory=str(folder), inputs=hashes, reference=str(ref),
+                          wheel_sha=strict_panel.digest(ref), previous_sha='', previous={'all_match': 1})
+            raw = self.raw.replace('16000', str(8 * 105 * 112))
+            for failure in ('valid', 'exit', 'stderr', 'truncated', 'budget', 'drift'):
+                out = folder/failure
+
+                def run(cmd, stdout, stderr, timeout):
+                    output = {'truncated': raw[:-1], 'budget': self.raw}.get(failure, raw)
+                    stdout.write(output.encode())
+                    stderr.write(b'timing setup_s=1 dock_and_output_s=2\n')
+                    if failure == 'stderr':
+                        stderr.write(b'task=0 error=failed\n')
+                    if failure == 'drift':
+                        (folder/'receptor.fdmol').write_text('changed')
+                    return SimpleNamespace(returncode=int(failure == 'exit'))
+
+                argv = ['strict_panel', str(ref), str(folder), str(folder), str(out), '--binary', str(binary)]
+                with self.subTest(failure=failure), patch.object(sys, 'argv', argv), \
+                        patch.object(strict_panel, 'freeze', return_value={'case': source}), \
+                        patch.object(strict_panel.subprocess, 'run', run), redirect_stdout(StringIO()):
+                    self.assertEqual(strict_panel.main(), 1)
+                    record = json.loads((out/'attempts.jsonl').read_text())
+                    valid = failure == 'valid'
+                    self.assertEqual(record['status'], 'completed' if valid else 'failed', record.get('error'))
+                    self.assertEqual('error' in record, not valid)
+                    self.assertEqual(json.loads((out/'summary.json').read_text())['completed'], int(valid))
+            del hashes['ligand.fdmol']
+            with self.assertRaises(ValueError):
+                strict_panel.check_inputs(folder, hashes)

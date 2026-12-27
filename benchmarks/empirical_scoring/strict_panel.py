@@ -16,6 +16,10 @@ from run_throughput_bench import require
 
 LIMIT = 0.00050001  # historical per-axis and affinity serialized comparison
 FLAGS = '--cpp-search --vina-finalize --seed 42 --chains 8 --grid-threads 8 --cpu-workers 8 --dock-only'.split()
+INPUTS = {'receptor.pdbqt', 'receptor.fdmol', 'ligand.pdbqt', 'ligand.fdmol', 'box.json'}
+COUNTERS = ('proposals', 'accepted', 'extra_solves', 'search_calls', 'refinement_calls', 'score_calls')
+WORK = (r'cpu_mc rng=mt19937-boost182-gcc-v1 seed=42 chains=8 probe_steps=None Work \{ '
+        + ', '.join(k + r': ([0-9]+)' for k in COUNTERS) + r' \}')
 
 
 def historical(folder, arm):
@@ -25,45 +29,103 @@ def historical(folder, arm):
     files = {}
     for r in rows:
         target = r['target']
-        require(re.fullmatch(r'[A-Za-z0-9_-]+', target) and
+        require(re.fullmatch(r'[A-Za-z0-9_-]+', target) and re.fullmatch('[1-9]', r['ranks']) and
                 [r[k] for k in ('repeat','seeds','chains','steps','exit')] == ['0','1','8','0','0'],
                 'not full search')
         path = folder/f'{target}.{arm}.0'
-        normalized = '\n'.join(path.read_text().splitlines()).encode()
+        raw = path.read_text()
+        require(raw.endswith('\n'), f'truncated history {target}')
+        normalized = '\n'.join(raw.splitlines()).encode()
         require(hashlib.sha256(normalized).hexdigest() == r['hash'], f'history drift {target}')
+        if arm == 'native':
+            require(re.findall(r'search_calls: ([0-9]+)', raw) == [r['calls']]
+                    and int(r['ranks']) == raw.count('rank='), f'native receipt drift {target}')
+        else:
+            markers = [line for line in raw.splitlines() if line.startswith(('MODEL', 'REMARK VINA RESULT:', 'ENDMDL'))]
+            require(len(markers) == 3 * int(r['ranks']) and all(
+                markers[i] == f'MODEL {i//3+1}' and markers[i+1].startswith('REMARK VINA RESULT:')
+                and markers[i+2] == 'ENDMDL' for i in range(0, len(markers), 3)), f'wheel mode drift {target}')
         files[target] = path
     return files
 
 
-def compare(raw, order, upstream):
-    require('numerics=cpp-search-audit\n' in raw and 'seed=42 chains=8 probe_steps=None Work {' in raw
-            and 'finalization=vina127 ' in raw, 'not strict full search')
-    work = dict((k,int(v)) for k,v in re.findall(r'(\w+): (\d+)', raw.split('Work {',1)[1].split('}',1)[0]))
-    require(work['proposals'] > 0 and work['search_calls'] > 0, 'missing search effort')
-    lines = [line for line in raw.splitlines() if line.startswith('rank=')]
-    total = re.search(r'\btotal=(\d+)', raw)
-    require(total and 0 < len(lines) <= int(total[1]) <= 9 and 0 < len(upstream) <= 9,
-            'bad rank count')
+def compare(raw, order, upstream, expected_proposals=None):
+    lines = raw.splitlines()
+    require(raw.endswith('\n') and len(lines) >= 5 and
+            lines[:2] == ['numerics=cpp-search-audit', 'cpu_workers=8'], 'not strict full search')
+    counters = re.fullmatch(WORK, lines[2])
+    header = re.fullmatch(r'finalization=vina127 margin=0\.0001 slope=1000000 energy_range=100 '
+                          r'outside=([0-9]) total=([1-9]) best_penalty=(\S+)', lines[3])
+    require(counters and header, 'invalid CPU search or finalization header')
+    work = dict(zip(COUNTERS, map(int, counters.groups())))
+    outside, total, best_penalty = int(header[1]), int(header[2]), float(header[3])
+    proposals, accepted, saves, searches, refinements, scores = work.values()
+    # Each chain accepts and saves its first proposal. Each solve evaluates
+    # the initial pose and at least one trial. Direct scoring includes suppressed poses.
+    # At most ten trials per local step, with up to five refinement passes.
+    max_calls = 1 + 10 * ((25 + len(order)) // 3)
+    require(max(8, total) <= saves <= accepted <= proposals < 2**64 and proposals % 8 == 0
+            and (expected_proposals is None or proposals == expected_proposals)
+            and 2 * (proposals + saves) <= searches <= max_calls * (proposals + saves)
+            and 2 * total <= refinements <= 5 * max_calls * total and scores == total, 'invalid search effort')
+    require(len(lines) == 4 + total and 0 < len(upstream) <= 9 and order, 'bad rank count')
+    for atoms, ref in upstream:
+        require(atoms.keys() == order.keys() and ref is not None and math.isfinite(ref)
+                and all(len(v[1]) == 3 and all(map(math.isfinite, v[1])) for v in atoms.values()),
+                'atom serial or score drift')
     deltas = []
-    for i, line in enumerate(lines, 1):
-        rank, affinity, _, coords = line.split(maxsplit=3)
-        require(rank == f'rank={i}' and affinity.startswith('affinity=') and coords.startswith('coords='), 'bad rank')
-        score = float(affinity.split('=')[1])
-        xyz = json.loads(coords[7:])
-        require(math.isfinite(score) and len(xyz) == len(order) and all(len(v) == 3 and
+    emitted = rejected = 0
+    for i, line in enumerate(lines[4:], 1):
+        record = re.fullmatch(r'(rank|outside_energy_range)=([1-9]) affinity=(-?[0-9]+(?:\.[0-9]+)?) '
+                              r'penalty=([0-9]+(?:\.[0-9]+)?)(?: coords=(.+))?', line)
+        require(record and int(record[2]) == i, 'bad rank')
+        score, penalty = float(record[3]), float(record[4])
+        require(math.isfinite(score) and math.isfinite(penalty) and penalty >= 0, 'invalid affinity or penalty')
+        rejected += penalty > 0
+        if i == 1:
+            best = score
+            require(penalty == best_penalty, 'best penalty drift')
+        # Affinities are rounded to eight decimals after the producer applies the cutoff.
+        if record[1] == 'outside_energy_range':
+            require(i > 1 and record[5] is None and score >= best + 100 - 1e-8, 'invalid suppression')
+            continue
+        require(i == emitted + 1 and record[5] and score <= best + 100 + 1e-8, 'invalid emitted rank')
+        emitted += 1
+        xyz = json.loads(record[5])
+        require(isinstance(xyz, list) and len(xyz) == len(order) and all(isinstance(v, list) and len(v) == 3 and
                 all(type(x) in (int,float) and math.isfinite(x) for x in v) for v in xyz), 'invalid pose')
         if i <= len(upstream):
             atoms, ref = upstream[i-1]
-            require(atoms.keys() == order.keys() and ref is not None, 'atom serial or score drift')
             axis = max(abs(x-y) for serial,v in zip(order, xyz, strict=True)
                        for x,y in zip(v, atoms[serial][1], strict=True))
-            deltas.append((axis, abs(score-ref)))
+            delta = abs(score-ref)
+            require(math.isfinite(axis) and math.isfinite(delta), 'nonfinite comparison')
+            deltas.append((axis, delta))
+    require(rejected == outside, 'outside penalty count drift')
     matches = [max(pair) <= LIMIT for pair in deltas]
     first = next((i for i,x in enumerate(matches,1) if not x), None)
-    if first is None and len(lines) != len(upstream):
+    if first is None and emitted != len(upstream):
         first = len(matches)+1
-    return dict(stock_modes=len(upstream), rust_modes=len(lines), finalization_total=int(total[1]), matching_ranks=sum(matches),
+    return dict(stock_modes=len(upstream), rust_modes=emitted, finalization_total=total, matching_ranks=sum(matches),
                 all_match=int(first is None), first_output_difference=first, rank_deltas=deltas, work=work)
+
+
+def check_inputs(folder, hashes):
+    require(INPUTS <= hashes.keys() and all(Path(name).name == name and name != '..' and
+            digest(folder/name) == h for name, h in hashes.items()), f'input drift: {folder.name}')
+
+
+def compare_files(raw, folder, ref):
+    ligand = folder/'ligand.pdbqt'
+    order = parse_poses(ligand)[0][0]
+    upstream = parse_poses(ref)
+    require(all(atoms.keys() == order.keys() and all(atoms[k][0] == order[k][0] for k in order)
+                for atoms, _ in upstream), 'wheel atom identity drift')
+    # fd_optim::vina127::steps uses active branches, not reported TORSDOF.
+    branches = sum(line.startswith('BRANCH ') for line in ligand.read_text().splitlines())
+    require(1 <= len(order) <= 1024 and branches <= 64, 'unsupported reference dimensions')
+    proposals = 8 * 105 * (50 + len(order) + 10 * (6 + branches))
+    return compare(raw, order, upstream, proposals)
 
 
 def freeze(manifest, old, wheel):
@@ -74,13 +136,15 @@ def freeze(manifest, old, wheel):
         folder = Path(row['target_dir'])
         target = folder.name
         hashes = row['prepared_sha256']
-        require(target not in frozen and {'receptor.pdbqt','ligand.pdbqt','box.json'} <= hashes.keys()
-                and all(digest(folder/name) == h for name,h in hashes.items()), f'input drift: {target}')
+        require(target not in frozen and target in native and target in stock, f'wrong target: {target}')
+        check_inputs(folder, hashes)
         prev = native[target]
         ref = stock[target]
-        report = compare(prev.read_text(), parse_poses(folder/'ligand.pdbqt')[0][0], parse_poses(ref))
-        frozen[target] = dict(directory=str(folder), inputs=hashes, reference=str(ref), wheel_sha=digest(ref),
-                              previous_sha=digest(prev), previous=report)
+        previous_sha, wheel_sha = digest(prev), digest(ref)
+        report = compare_files(prev.read_text(), folder, ref)
+        require(digest(prev) == previous_sha and digest(ref) == wheel_sha, f'history drift {target}')
+        frozen[target] = dict(directory=str(folder), inputs=hashes, reference=str(ref), wheel_sha=wheel_sha,
+                              previous_sha=previous_sha, previous=report)
     require(len(frozen) == 139 and [sum(r['previous'][k] for r in frozen.values()) for k in
             ('stock_modes','rust_modes','matching_ranks','all_match')] == [1250,1249,801,89], 'baseline changed')
     return frozen
@@ -92,12 +156,14 @@ def main():
         parser.add_argument(key, type=Path)
     parser.add_argument('--binary', type=Path, help='omit to verify and freeze only')
     a = parser.parse_args()
+    manifest_sha = digest(a.manifest)
     frozen = freeze(a.manifest, a.old, a.wheel)
+    require(digest(a.manifest) == manifest_sha, 'manifest drift')
     a.out.mkdir()
     binary = a.binary.resolve() if a.binary else None
     sha = digest(binary) if binary else None
     atomic_json(a.out/'plan.json', dict(script=digest(__file__), binary=sha, flags=FLAGS,
-                manifest=digest(a.manifest), targets=frozen, tolerance=LIMIT))
+                manifest=manifest_sha, targets=frozen, tolerance=LIMIT))
     if not binary:
         print('verified 139 historical rows; 89 exact targets at serialized precision')
         return 0
@@ -106,19 +172,25 @@ def main():
         folder, ref = Path(source['directory']), Path(source['reference'])
         cmd = [str(binary), str(folder), *FLAGS]
         rec = dict(target=target, cmd=cmd, returncode=None, status='failed', previous=source['previous']['all_match'])
-        stdout = a.out/f'{target}.stdout'
+        stdout, stderr = a.out/f'{target}.stdout', a.out/f'{target}.stderr'
         try:
-            require(digest(binary) == sha and digest(ref) == source['wheel_sha'] and all(
-                    digest(folder/name) == h for name,h in source['inputs'].items()), 'input drift')
-            with stdout.open('xb') as out, (a.out/f'{target}.stderr').open('xb') as err:
+            check_inputs(folder, source['inputs'])
+            require(digest(binary) == sha and digest(ref) == source['wheel_sha'], 'binary or wheel drift')
+            with stdout.open('xb') as out, stderr.open('xb') as err:
                 start = time.monotonic()
                 try:
                     rec['returncode'] = subprocess.run(cmd, stdout=out, stderr=err, timeout=900).returncode
                 finally:
                     rec['wall_s'] = time.monotonic() - start
             require(rec['returncode'] == 0, 'nonzero exit')
-            rec.update(compare(stdout.read_text(), parse_poses(folder/'ligand.pdbqt')[0][0], parse_poses(ref)))
-            rec.update(status='completed', sha=digest(stdout), same_as_previous=digest(stdout)==source['previous_sha'])
+            timing = re.fullmatch(r'timing setup_s=(\S+) dock_and_output_s=(\S+)\n', stderr.read_text())
+            require(timing and all(math.isfinite(float(v)) and float(v) >= 0 for v in timing.groups()),
+                    'missing timing or unexpected stderr')
+            report = compare_files(stdout.read_text(), folder, ref)
+            check_inputs(folder, source['inputs'])
+            require(digest(binary) == sha and digest(ref) == source['wheel_sha'], 'binary or wheel drift')
+            output_sha = digest(stdout)
+            rec.update(report, status='completed', sha=output_sha, same_as_previous=output_sha == source['previous_sha'])
         except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
             rec['error'] = str(exc)
         records.append(rec)
