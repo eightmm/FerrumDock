@@ -22,6 +22,7 @@ OVERRIDES = {
     'streams': ('--resident-streams', 'resident_stream_limit', 1),
     'verify_overlap': ('--verify-overlap', 'verify_overlap', 1),
 }
+SWITCHES = {'reuse_workspaces': '--reuse-workspaces', 'dynamic_slots': '--dynamic-slots'}
 # verify_overlap has no fixed list: its range depends on max-inflight.
 OVERRIDE_CHOICES = {'device_budget_mib': (4096, 8192, 16384), 'max_inflight': (4, 8, 16, 32),
                     'streams': (16, 32, 64, 128)}
@@ -112,6 +113,9 @@ def apply_override(flags, override):
     """Replace exactly one execution setting; never adjust a second one to make it fit."""
     require(len(override) == 1, 'exactly one override axis is allowed')
     (name, value), = override.items()
+    if name in SWITCHES:
+        require(value is True and SWITCHES[name] not in flags, 'invalid boolean override')
+        return [*flags, SWITCHES[name]]
     require(name in OVERRIDES and type(value) is int and
             (name not in OVERRIDE_CHOICES or value in OVERRIDE_CHOICES[name]), 'unsupported override')
     flag = OVERRIDES[name][0]
@@ -127,6 +131,9 @@ def apply_override(flags, override):
 
 def check_override_receipt(configuration, override):
     (name, value), = override.items()
+    if name in SWITCHES:
+        require(value is True and configuration.get(name) is True, f'missing switch: {name}')
+        return
     _, key, scale = OVERRIDES[name]
     require(type(configuration.get(key)) is int and configuration[key] == value * scale, f'override not recorded in manifest: {key}')
 
@@ -280,12 +287,14 @@ if __name__=='__main__':
     p.add_argument('--width-series', action='store_true',
                    help='separate inflight sweep control: default streams, overlap 2, four receptors')
     axis = p.add_mutually_exclusive_group()
+    for name, flag in SWITCHES.items():
+        axis.add_argument(flag, dest=name, action='store_true', default=None)
     for name, (flag, _, _) in OVERRIDES.items():
         option = '--streams' if name == 'streams' else flag
         axis.add_argument(option, dest=name, type=int, choices=OVERRIDE_CHOICES.get(name),
                           help=f'opt-in single-axis override of screen {flag}')
     args = p.parse_args()
-    override = {name: getattr(args, name) for name in OVERRIDES if getattr(args, name) is not None}
+    override = {name: getattr(args, name) for name in (*OVERRIDES, *SWITCHES) if getattr(args, name) is not None}
     main(*(v.resolve() for v in (args.fd,args.local,args.reader,args.out)), *args.sizes,
          multi=args.multi, inline_verify=args.inline_verify, multi_overlap=args.multi_overlap,
          soak_hours=args.soak_hours, override=override or None, width_series=args.width_series)

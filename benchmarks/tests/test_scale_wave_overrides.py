@@ -43,6 +43,19 @@ class ScaleWaveOverrides(unittest.TestCase):
                 self.assertEqual(changed(mode, 'verify_overlap', value),
                                  {'--verify-overlap': str(value)})
 
+    def test_workspace_and_dynamic_are_independent_boolean_axes(self):
+        for name in ('reuse_workspaces','dynamic_slots'):
+            flag = '--'+name.replace('_','-')
+            self.assertEqual(changed(MULTI_OVERLAP,name,True),{flag:True})
+            check_override_receipt({name:True},{name:True})
+            for invalid in (1,False,None):
+                with self.assertRaises(ValueError):
+                    execution_flags(*MULTI_OVERLAP,override={name:invalid})
+                with self.assertRaises(ValueError):
+                    check_override_receipt({name:invalid},{name:True})
+        with self.assertRaises(ValueError):
+            execution_flags(*MULTI_OVERLAP,override={'reuse_workspaces':True,'dynamic_slots':True})
+
     def test_cli_limits_reject_without_adjusting_other_axes(self):
         bad = [('max_inflight', v) for v in (4, 8, 16, 64)]
         bad += [('streams', v) for v in (8, 64, 128)]
