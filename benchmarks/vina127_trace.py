@@ -47,9 +47,14 @@ def instrument(source, dest):
         out.writelines(lines)
 
 
-def read(path, upstream):
+def read(path, upstream, *, dock_only=False):
     chains, work = [], []
-    for line in path.read_text().splitlines():
+    lines = path.read_text().splitlines()
+    if dock_only and not upstream:
+        if not lines or not re.fullmatch(r'timing setup_s=[0-9.]+ dock_and_output_s=[0-9.]+', lines[-1]):
+            raise ValueError('missing dock timing footer')
+        lines.pop()
+    for line in lines:
         fields = line.partition('#')[0].split()
         if not fields:
             continue
