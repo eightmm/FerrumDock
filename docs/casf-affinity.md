@@ -46,4 +46,32 @@ Matched Pearson Δ(Vinardo−Vina) = −0.0810 [−0.1383, −0.0290]; Δ(FD Vin
 
 `rebuild1-upstream1`: the same PDBQTs produced 157/157 score pairs per profile and no further upstream failures; the benchmark returned 3 because the original 128 missing inputs remain missing. FD versus Vina 1.2.7 Pearson 0.592570 vs 0.592549 (Vina), 0.511529 vs 0.511329 (Vinardo). Mean/max absolute reported-score differences were 0.002983/0.013010 and 0.002996/0.010269 kcal/mol. This is not exact equality or a new pass tolerance. Matching an upstream approximation does not establish absolute affinity accuracy.
 
+## Side-chain and record normalization arms (2026-12-27)
+
+Using the same `7f4b6e0c` binary and inputs, explicit side-chain repair (`repair1`) scored 237/285, Pearson 0.61942. Adding `--normalize-records` (`normal1`) scored 245/285 across 55 groups, 33 complete. The latter added 89 vs `rebuild1` but lost one, with **zero Vina score changes on 156 common cases**. 81 successful complexes used 1,749 modeled receptor heavy atoms in aggregate. This is a coverage result, not proof of better affinity prediction. No best-of-arm pooling. `normal1` has 40 failures including two timeouts and one unresolved stereochemistry case. The separate `--ccd LOCAL_CACHE --repair-carbonyl` arm also allows a longer outer timeout for the 1,200-second repair worker. It does not override unsupported valence or stereochemistry.
+
+| Same 245 native poses | Pearson | global Spearman | mean group Spearman | apparent pK RMSE |
+|---|---:|---:|---:|---:|
+| FD Vina | 0.61806 | 0.61468 | 0.52424 | 1.87542 |
+| Vina 1.2.7, same PDBQT | 0.61795 | 0.61466 | 0.52424 | 1.87613 |
+| FD Vinardo | 0.55241 | 0.54997 | 0.43636 | 2.85589 |
+| G1 ranking key | 0.60523 | 0.61888 | 0.63939 | not an energy |
+
+FD Vina Pearson CI [0.5321,0.7012]; same-input Vina mean/max score gap 0.003227/0.013010 kcal/mol. All 245 upstream pairs per profile succeeded. G1−Vina ΔPearson −0.01283 [−0.06672,+0.04622], receptor flags on 67 G1 cases. No promotion. Panel-v2-strict subset 97/118 scored, FD Vina r=0.53499 [0.3779,0.6789]. Private receipts `normal1-report1`, `normal1-upstream1`, `normal1-features1`, `contrast2`.
+
+### Offline CCD and carbonyl arm (2026-12-27)
+
+`ccd1` added `--ccd LOCAL_CACHE --repair-carbonyl` and a 1,350 s outer
+receptor deadline. All 245 prior Vina scores were unchanged and ten were
+added (no losses). 255/285 scored, 56 represented groups, 37 complete;
+29 receptor and one ligand failure remain. Exit 3 denotes partial coverage.
+No single-factor attribution: this arm changed both resources and timeout.
+On these 255, FD Vina r=0.59977 [0.5100,0.6868], rho=0.59879, apparent pK
+MAE/RMSE 1.4911/1.8797. Same-PDBQT upstream Vina r=0.59960, RMSE=1.8805,
+no additional failures, mean/max absolute score gap 0.00323/0.01301 kcal/mol.
+FD Vinardo r=0.53198, RMSE=2.8099. G1 r=0.60331, rho=0.61776; mean
+complete-group rho 0.64054 vs Vina 0.55135. G1 minus Vina paired Pearson
++0.00354 [−0.05098,+0.06314]; 68 receptor flags. Not evidence of superiority.
+Private receipts: `ccd1-report1`, `contrast3`, `ccd1-upstream1`, `ccd1-features1`.
+
 For a paired change of preparation run `casf_contrasts.py CASF FIRST SECOND OVERLAP NEW`. `cargo build -p fd-cli --release --locked --offline --example affinity_features` and `casf_features.py CASF RUN FEATURE_BINARY NEW` evaluate the existing G1 ranking key on the native coordinates, with per-profile reported-score cross-checks, feature diagnostics and unsupported flags. G1 contains uncorrected intra terms, has empirical units and is not a free-energy prediction. Raw apparent-pK metrics are disabled for it.

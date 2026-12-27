@@ -32,6 +32,13 @@ def replay(folder, record, plan, sources):
         stage = item['stage']
         require(stage in (*PROFILES,'receptor','ligand') and stage not in commands, 'invalid stage')
         commands[stage] = item
+        if 'repair_carbonyl' in plan:  # first plan version recording stage deadlines
+            deadline = 1350 if stage=='receptor' and plan.get('repair_python') else 180
+            require(item.get('timeout_s')==deadline, 'stage deadline drift')
+        if stage=='receptor':
+            for key, flag in [('repair_carbonyl','--repair-carbonyl'), ('ccd','--ccd'),
+                              ('repair_python','--repair-sidechains')]:
+                require(item.get('cmd',[]).count(flag)==int(bool(plan.get(key))), 'repair policy drift')
         for stream in ('stdout','stderr'):
             if stream in item:
                 require(digest(folder/f'{stage}.{stream}')==item[stream], 'command log drift')
@@ -59,8 +66,7 @@ def replay(folder, record, plan, sources):
         if role=='receptor':
             require(not receipt['removed'] and not receipt['omitted_residues'], 'unaccounted omission')
             require(receipt['modeled_heavy_atoms']==record.get('modeled_heavy_atoms',0), 'model count drift')
-            require(bool(plan.get('repair_python')) == ('--repair-sidechains' in commands[role]['cmd']) and
-                    (not receipt['modeled_heavy_atoms'] or plan.get('repair_python')), 'repair policy drift')
+            require(not receipt['modeled_heavy_atoms'] or plan.get('repair_python'), 'unrequested modeling')
         require(receipt['source_sha256']==digest(source) and receipt['binary_sha256']==binary and
                 all(digest(path/f'{role}.{k}')==receipt[k+'_sha256'] for k in ('fdmol','pdbqt')), 'prepared input drift')
     for profile in scores:
@@ -131,6 +137,7 @@ def main():
         writer.writerows(rows)
     result = dict(binary=plan['binary'],protein_h=plan['protein_h'],repair_python=plan.get('repair_python'),
                   normalize_records=plan.get('normalize_records',False),ccd=plan.get('ccd'),
+                  repair_carbonyl=plan.get('repair_carbonyl',False),
                   script=digest(__file__),stats=digest(Path(__file__).with_name('affinity_stats.py')),
                   run=digest(args.run/'summary.json'),
                   rows=digest(args.out/'scores.private.csv'),example=EXAMPLE,index=INDEX,

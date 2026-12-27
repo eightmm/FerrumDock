@@ -44,6 +44,22 @@ class TestCasfNative(unittest.TestCase):
             with self.assertRaises(ValueError):
                 replay(folder,record,{'binary':'x'},[])
 
+    def test_failed_repair_cannot_hide_policy_or_timeout_drift(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            plan = dict(binary='x',repair_carbonyl=True,repair_python='worker',ccd='index')
+            flags = ['--repair-carbonyl','--repair-sidechains','--ccd']
+            command = dict(stage='receptor',returncode=1,cmd=flags,timeout_s=1350)
+            record = dict(code='abcd',scores={},failures=[dict(stage='receptor')],commands=[command])
+            def check():
+                (folder/'result.json').write_text(json.dumps(record))
+                return replay(folder,record,plan,[])
+            self.assertEqual(check(),{})
+            for patch in (dict(cmd=flags[1:]),dict(cmd=flags[:-1]),dict(timeout_s=180)):
+                record['commands'] = [{**command,**patch}]
+                with self.assertRaises(ValueError):
+                    check()
+
     def test_upstream_box_is_a_padded_native_envelope(self):
         a = 'ATOM  '.ljust(30)+'  -2.000   0.000   7.000'
         b = 'HETATM'.ljust(30)+'   3.000   1.000   1.000'

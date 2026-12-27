@@ -170,14 +170,16 @@ def run_one(args, code, inputs):
 
     def run(command):
         cmd = list(map(str,command))
-        item = dict(stage=stage,cmd=cmd,returncode=None)
+        # Include the repair worker's own 1200s limit plus validation and I/O.
+        limit = 1350 if stage=='receptor' and args.repair_python else 180
+        item = dict(stage=stage,cmd=cmd,returncode=None,timeout_s=limit)
         record['commands'].append(item)
         start = time.monotonic()
         output = folder/f'{stage}.stdout'
         error = folder/f'{stage}.stderr'
         try:
             with output.open('xb') as stdout, error.open('xb') as stderr:
-                item['returncode'] = subprocess.run(cmd, stdout=stdout, stderr=stderr, timeout=180).returncode
+                item['returncode'] = subprocess.run(cmd, stdout=stdout, stderr=stderr, timeout=limit).returncode
         finally:
             item['wall_s'] = time.monotonic()-start
         item.update(stdout=digest(output),stderr=digest(error))
@@ -202,6 +204,8 @@ def run_one(args, code, inputs):
             protein = folder/'heavy.pdb'
             protein.write_text(text,encoding='ascii')
         receptor_flags = ['--preset','biological','--water','none']
+        if args.repair_carbonyl:
+            receptor_flags.append('--repair-carbonyl')
         if args.ccd:
             receptor_flags.extend(['--ccd',args.ccd])
         if args.repair_python:
@@ -242,10 +246,12 @@ def main():
         p.add_argument(name,type=lambda s:Path(s).resolve())
     p.add_argument('--workers',type=int,choices=range(1,17),default=4)
     p.add_argument('--protein-h',choices=['rebuild','source'],required=True)
+    p.add_argument('--repair-carbonyl',action='store_true',help='explicit fdprep peptide oxygen repair arm')
     p.add_argument('--normalize-records',action='store_true',help='disambiguate singleton ion IDs and expand SSBOND tabs')
     p.add_argument('--ccd',type=Path,help='local pinned component cache for fdprep')
     p.add_argument('--repair-python',type=Path,help='separate modeled-receptor arm, pinned PDBFixer Python')
     args = p.parse_args()
+    require(not args.repair_carbonyl or args.repair_python, 'carbonyl arm requires side-chain repair')
     require(not args.normalize_records or args.protein_h=='rebuild','record normalization requires rebuild arm')
     if args.ccd:
         args.ccd = args.ccd.resolve()
@@ -265,7 +271,7 @@ def main():
         inputs=digest(args.out/'inputs.json'),binary=args.sha,prep=digest(args.prep),argv=sys.argv,
         python=sys.version,rdkit=rdkit.__version__,meeko=meeko.__version__,affinity=sorted(os.sched_getaffinity(0)),
         protein_h=args.protein_h,workers=args.workers,
-        normalize_records=args.normalize_records,ccd=digest(args.ccd/'ccd.json') if args.ccd else None,
+        repair_carbonyl=args.repair_carbonyl,normalize_records=args.normalize_records,ccd=digest(args.ccd/'ccd.json') if args.ccd else None,
         repair_python=digest(args.repair_python) if args.repair_python else None))
     counts = Counter()
     failures = []
