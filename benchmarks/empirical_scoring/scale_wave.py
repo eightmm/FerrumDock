@@ -15,6 +15,18 @@ from speed55 import sha, signature
 
 
 
+# Opt-in one-axis override: name -> (screen flag, manifest key, manifest units per flag unit).
+OVERRIDES = {
+    'device_budget_mib': ('--device-budget-mib', 'device_budget_bytes', 1024 * 1024),
+    'max_inflight': ('--max-inflight', 'max_inflight', 1),
+    'streams': ('--resident-streams', 'resident_stream_limit', 1),
+    'verify_overlap': ('--verify-overlap', 'verify_overlap', 1),
+}
+# verify_overlap has no fixed list: its range depends on max-inflight.
+OVERRIDE_CHOICES = {'device_budget_mib': (4096, 8192, 16384), 'max_inflight': (4, 8, 16, 32),
+                    'streams': (16, 32, 64, 128)}
+
+
 def journal_check(path, ids):
     pending = {}
     finished = set()
@@ -87,7 +99,39 @@ def verify_readback(lines, manifest):
                 'wrong stored effort or modes')
 
 
-def execution_flags(multi, inline_verify, multi_overlap=False):
+def check_cli_limits(flags):
+    """Mirror the `screen` parser's cross-flag limits, so a bad override fails before launch."""
+    value = lambda flag: int(flags[flags.index(flag)+1]) if flag in flags else None
+    inflight, streams, overlap = map(value, ('--max-inflight', '--resident-streams', '--verify-overlap'))
+    require(streams is None or streams <= inflight, f'--resident-streams {streams} exceeds --max-inflight {inflight}')
+    require(overlap is None or (0 < overlap < inflight <= 32),
+            f'--verify-overlap {overlap} must be positive and below --max-inflight {inflight}, at most 32')
+
+
+def apply_override(flags, override):
+    """Replace exactly one execution setting; never adjust a second one to make it fit."""
+    require(len(override) == 1, 'exactly one override axis is allowed')
+    (name, value), = override.items()
+    require(name in OVERRIDES and type(value) is int and
+            (name not in OVERRIDE_CHOICES or value in OVERRIDE_CHOICES[name]), 'unsupported override')
+    flag = OVERRIDES[name][0]
+    flags = list(flags)
+    if flag in flags:
+        flags[flags.index(flag)+1] = str(value)
+    else:
+        # Only verification overlap can be absent from a base command.
+        flags.extend([flag, str(value)])
+    check_cli_limits(flags)
+    return flags
+
+
+def check_override_receipt(configuration, override):
+    (name, value), = override.items()
+    _, key, scale = OVERRIDES[name]
+    require(type(configuration.get(key)) is int and configuration[key] == value * scale, f'override not recorded in manifest: {key}')
+
+
+def execution_flags(multi, inline_verify, multi_overlap=False, override=None, width_series=False):
     flags = list(FLAGS)
     if multi_overlap:
         require(multi and not inline_verify, 'multi-overlap requires multi without inline verification')
@@ -96,6 +140,20 @@ def execution_flags(multi, inline_verify, multi_overlap=False):
         # Keep the original multi-receptor control synchronous.
         offset = flags.index('--verify-overlap')
         del flags[offset:offset+2]
+    if width_series:
+        # A distinct control cohort: the explicit 32-stream setting is illegal
+        # at smaller widths. Use default streams and the same overlap at every
+        # width, including the 32-task control. Never compare to stock as one axis.
+        require(override and set(override)=={'max_inflight'} and multi_overlap,
+                'width series requires --multi --multi-overlap and --max-inflight')
+        offset = flags.index('--resident-streams')
+        del flags[offset:offset+2]
+        flags[flags.index('--verify-overlap')+1] = '2'
+    if override:
+        if 'verify_overlap' in override:
+            require(not inline_verify, 'verify-overlap override conflicts with inline verification')
+            require(multi_overlap or not multi, 'multi verify-overlap override requires --multi-overlap')
+        flags = apply_override(flags, override)
     return flags
 
 
@@ -105,11 +163,13 @@ def soak_steps(hours):
     return {1: 24, 6: 160}[hours]
 
 
-def main(fd,local,reader,out,*sizes,multi=False,inline_verify=False,multi_overlap=False,soak_hours=None):
+def main(fd,local,reader,out,*sizes,multi=False,inline_verify=False,multi_overlap=False,soak_hours=None,override=None,width_series=False):
     if not __debug__:
         raise RuntimeError('assertions required')
     require(len(set(sizes)) == len(sizes) and all(0 < n <= 100000 for n in sizes), 'invalid scale sizes')
     require(not multi or min(sizes) >= 4, 'multi requires at least four tasks')
+    require(not override or soak_hours is None, 'soak is a fixed workload; no overrides')
+    flags = execution_flags(multi, inline_verify, multi_overlap, override, width_series)
     out.mkdir()
     if soak_hours is not None:
         require(multi_overlap and sizes == (100000,), 'soak needs one 100k mixed overlap run')
@@ -122,7 +182,6 @@ def main(fd,local,reader,out,*sizes,multi=False,inline_verify=False,multi_overla
     source = json.loads((library/'screen.json').read_text())
     with (library/'ledger.csv').open() as f:
         molecules = {v['id']:v['connectivity'] for v in csv.DictReader(f) if v['atoms']}
-    flags = execution_flags(multi, inline_verify, multi_overlap)
     if soak_hours:
         flags[flags.index('--mc-steps')+1] = str(steps)
         flags.append('--progress')
@@ -133,6 +192,7 @@ def main(fd,local,reader,out,*sizes,multi=False,inline_verify=False,multi_overla
     (out/'plan.json').write_text(write(dict(binary=binary,script=sha(Path(__file__)),reader=read_sha,
         library=sha(pack/'prepared-library.manifest'),source=sha(library/'screen.json'),flags=flags,sizes=sizes,
         multi=multi,receptor_stride=1 if multi else None, soak_hours=soak_hours,
+        **({'override': override, 'width_series': width_series} if override else {}),
         inputs={p:sha(Path(p)) for p in sorted({t[k] for t in source['tasks'][:max(32,*sizes)]
                                                for k in ('receptor','box_json')})})))
     for name,n in [('warm',32),*[(str(s),s) for s in sizes]]:
@@ -174,8 +234,13 @@ def main(fd,local,reader,out,*sizes,multi=False,inline_verify=False,multi_overla
                 watch.wait()
         m = json.loads((dest/'batch_manifest.json').read_text())
         groups = summarize(m,tasks)
+        if override:
+            check_override_receipt(m['configuration'], override)
         if multi_overlap:
-            require(m['configuration'].get('verify_overlap') == 16 and
+            expected_overlap = int(flags[flags.index('--verify-overlap')+1])
+            if width_series:
+                require(m['configuration'].get('resident_stream_limit') == 16, 'default stream limit changed')
+            require(m['configuration'].get('verify_overlap') == expected_overlap and
                     m['configuration'].get('verify_overlap_receptors') == 4,
                     'missing multi-receptor overlap receipt')
         require(sha(dest/'results.parquet')==m['result_db_sha256'],'DB hash mismatch')
@@ -212,7 +277,15 @@ if __name__=='__main__':
     p.add_argument('--multi-overlap', action='store_true',
                    help='opt in to bounded overlap across four receptor paths (requires --multi)')
     p.add_argument('--soak-hours', type=int, choices=(1, 6), help='fixed deeper 100k workload; not a speed comparison')
+    p.add_argument('--width-series', action='store_true',
+                   help='separate inflight sweep control: default streams, overlap 2, four receptors')
+    axis = p.add_mutually_exclusive_group()
+    for name, (flag, _, _) in OVERRIDES.items():
+        option = '--streams' if name == 'streams' else flag
+        axis.add_argument(option, dest=name, type=int, choices=OVERRIDE_CHOICES.get(name),
+                          help=f'opt-in single-axis override of screen {flag}')
     args = p.parse_args()
+    override = {name: getattr(args, name) for name in OVERRIDES if getattr(args, name) is not None}
     main(*(v.resolve() for v in (args.fd,args.local,args.reader,args.out)), *args.sizes,
          multi=args.multi, inline_verify=args.inline_verify, multi_overlap=args.multi_overlap,
-         soak_hours=args.soak_hours)
+         soak_hours=args.soak_hours, override=override or None, width_series=args.width_series)

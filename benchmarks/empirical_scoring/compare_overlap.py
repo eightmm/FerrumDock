@@ -4,14 +4,16 @@ import json
 from pathlib import Path
 import subprocess
 
-from scale_wave import (execution_flags, journal_check, require, sha, signature,
+from scale_wave import (OVERRIDES, check_override_receipt, execution_flags, journal_check, require, sha, signature,
                         summarize, verify_readback)
 
 
-def inspect(root, reader, size, overlap):
+def inspect(root, reader, size, overlap, *, override=None, width_series=False):
     plan = json.loads((root/'plan.json').read_text())
     multi = plan.get('multi', False)
-    expected = execution_flags(multi, not overlap, multi and overlap)
+    require(plan.get('override') == override and plan.get('width_series', False) is width_series,
+            'wrong override cohort')
+    expected = execution_flags(multi, not overlap, multi and overlap, override, width_series)
     require(plan['flags'] == expected and plan['reader'] == sha(reader), 'execution control drift')
     records = [json.loads(line) for line in (root/'verified.jsonl').read_text().splitlines()]
     require([r['name'] for r in records] == ['warm', *map(str, plan['sizes'])], 'partial run')
@@ -24,7 +26,14 @@ def inspect(root, reader, size, overlap):
     require(len(ids) == size == rec['count'], 'wrong task count')
     batch = json.loads((dest/'batch_manifest.json').read_text())
     cfg = batch['configuration']
-    require(cfg.get('verify_overlap') == (16 if overlap else None) and
+    if override:
+        for name,(flag,_,_) in OVERRIDES.items():
+            if flag in expected:
+                check_override_receipt(cfg, {name:int(expected[expected.index(flag)+1])})
+            elif name == 'streams' and width_series:
+                check_override_receipt(cfg, {name:16})
+    limit = int(expected[expected.index('--verify-overlap')+1]) if overlap else None
+    require(cfg.get('verify_overlap') == limit and
             cfg.get('verify_overlap_receptors') == (4 if overlap and multi else None), 'wrong policy')
     require(summarize(batch, tasks) == rec['groups'], 'changed batch')
     require(journal_check(dest/'journal.jsonl', ids) == rec['peak_open'], 'credit drift')

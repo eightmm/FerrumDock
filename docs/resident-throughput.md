@@ -2,6 +2,33 @@
 
 Scope: Linux NVIDIA, native FP32 Vina, ordered resident independent MC, OPT00 dense BFGS/Armijo. Not the FP64 Vina reference. No change to scoring, chains, iteration caps, accepted step order, seeds, clustering, ranking or output precision. Do not promote the experimental ordered path to the default. Scale ceiling: 100,000 unique ligands.
 
+## Controlled execution sweeps (2026-12-27)
+
+`benchmarks/empirical_scoring/scale_wave.py FD LOCAL READER NEW 256 --multi --multi-overlap`
+keeps the 1024 × 15 × 128 ordered OPT00 workload, 9 modes computed and 3
+stored. Compare `--device-budget-mib 4096|8192|16384`, `--streams 16|32`
+or `--verify-overlap 4|8|16|24` one axis at a time against the default
+**benchmark** control (8192 MiB, 32 explicit streams, 32 in-flight, overlap 16).
+This is different from the CLI's default scheduling budget of 4096 MiB.
+`--width-series --max-inflight 4|8|16|32` forms a separate control cohort:
+no explicit stream count (default limit 16), fixed overlap 2. The stock
+explicit 32-stream argument cannot be used at narrower widths. Compare only
+to the width-series 32 control. The independent reader and source proof
+remain mandatory. These cold probes are neither matched ABBA evidence nor
+proof of warm-resident throughput. No production defaults change.
+
+Historical six-hour validation: `58cd8dc2` CLI with `39d3e84c` runner,
+`data/local/wave-20261226T142448Z/Overlap2-soak-6h1-report`, RTX PRO 6000
+Blackwell Max-Q. 100k distinct tasks, four receptors, 1024 × **160** × 128,
+23,381.971 s, 2,049,134,152,920 evaluations, 300k poses, 0 task failures,
+559,545,061 failed local solves. 200k input checks; 4 grid misses, 0 evictions.
+VRAM decile medians 854–856 MiB (sampled max 896 MiB); RSS medians 353.88,
+392.28, 429.61, 466.00, 504.32, 535.20, 317.29, 204.92, 244.86, 301.82 MiB,
+sampled peak 763.13 MiB. Device-wide median utilization 100% on shared
+hardware is not process occupancy. The duration and result audit passed;
+no per-wave lease evidence, no leak conclusion and no comparison to the
+15-step throughput gate. Not a qualification of the current checkout.
+
 ## What is known
 
 - [Speed27](implementation-backlog.md#speed27-isolate-recovery-cost): same 512 ChEMBL tasks, 3PTB box, seed 42, 1024 chains × 15 proposals, 128 local evaluations, 32 streams / 32 inflight, 8 GiB budget, 9 requested modes, Top-3 DB. Grouping search observations and checkpoint flushes raised journaled throughput 15.28 → 17.71/s. Search still took about 19.8 s of 28.9 s. Without a journal an earlier pair measured 23.78/s. Even **zero** non-search cost at that search time would yield only ~25.9/s. Reaching 60/s requires at least 2.32× faster search, plus host improvements. This is a bound for that sample, not a hardware limit.
