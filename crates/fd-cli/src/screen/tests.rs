@@ -17,6 +17,128 @@ fn profile_stages_is_opt_in_and_rejects_duplicates() {
         .contains("duplicate option"));
 }
 
+#[test]
+fn wave_history_tracks_terminal_failures_and_bounds_retention() {
+    let mut cfg = manifest_args();
+    let count = WAVE_INTERVAL * 3 + 1;
+    let rows = (0..count)
+        .map(|i| synthetic_task(&format!("task-{i}"), ""))
+        .collect::<Vec<_>>();
+    let tasks = parse_manifest(&format!("[{}]", rows.join(",")), Path::new("."), &cfg).unwrap();
+    let run = |cfg: &ScreenArgs| {
+        let outcome = drive_with_preparer(
+            cfg,
+            TaskView::whole(&tasks),
+            None,
+            &mut WorkerGrids::default(),
+            None,
+            |_, _| Ok(Some((Err((1, "preparation failed".into())), 0.0))),
+        )
+        .unwrap();
+        let telemetry = summarize_telemetry(&outcome, 1.0);
+        let json = format_batch_json(cfg, &tasks, &outcome, &telemetry, 1.0);
+        (outcome.stats, json)
+    };
+    let (disabled, json) = run(&cfg);
+    assert!(disabled.waves.recent.is_empty());
+    assert!(!json.contains("scheduler_wave_history"));
+
+    cfg.profile_stages = true;
+    let (stats, json) = run(&cfg);
+    assert_eq!(stats.waves.live_samples, 3);
+    assert_eq!(stats.waves.recent.len(), 4);
+    assert_eq!(stats.waves.recent.front().unwrap().terminal, WAVE_INTERVAL);
+    assert!(stats.waves.recent.iter().map(|s| s.elapsed).is_sorted());
+    let exit = stats.waves.recent.back().unwrap();
+    assert!(exit.exit);
+    assert_eq!(exit.terminal, count);
+    assert_eq!(exit.scheduler, SchedulerUsage::default());
+    assert_eq!(exit.credits, ResourceUsage::default());
+    assert_eq!(stats.drain_samples, 1);
+    parse_json(&json).unwrap();
+    assert!(json.contains(r#""max_ready_wait_ms_so_far": null"#));
+    assert!(json.contains(r#""device_ordinal": null"#));
+    assert!(json.contains(r#""phase": "live""#));
+    assert!(json.contains(r#""phase": "exit""#));
+
+    let mut merged = Stats::default();
+    add_stats(&mut merged, &stats);
+    add_stats(&mut merged, &stats);
+    assert_eq!(merged.waves.live_samples, 2 * stats.waves.live_samples);
+    assert_eq!(merged.waves.recent.len(), 8);
+    for i in 0..=WAVE_HISTORY_LIMIT {
+        merged.waves.push(WaveSample {
+            terminal: i,
+            ..*exit
+        });
+    }
+    assert_eq!(merged.waves.recent.len(), WAVE_HISTORY_LIMIT);
+    assert_eq!(merged.waves.recent.front().unwrap().terminal, 1);
+    assert_eq!(merged.drain_samples, 2);
+}
+
+#[test]
+fn wave_history_counts_writer_acks_and_observes_live_leases_once_per_crossing() {
+    let mut cfg = manifest_args();
+    cfg.profile_stages = true;
+    let n = 2 * WAVE_INTERVAL + 3;
+    let config = PipelineConfig {
+        target_batch: n,
+        max_wait: 0,
+        host_items: n,
+        output_items: n,
+        host_bytes: 65536,
+        output_bytes: 65536,
+        staging_bytes: 16384,
+        alignment: 1,
+        seed: 1,
+    };
+    let device = DeviceCapacity {
+        ordinal: 0,
+        slots: 1,
+        bytes: 65536,
+        grid_entries: 1,
+    };
+    let mut pipe = StreamingPipeline::new(config, vec![device], (0..n as u64).map(TaskId)).unwrap();
+    pipe.enable_ready_wait().unwrap();
+    let mut history = WaveHistory::default();
+    let pool = crate::dock::ResidentPool::default();
+    for i in 0..n {
+        let mut spec = placeholder_spec(i);
+        spec.key.grid_key = "g".into();
+        pipe.admit(spec).unwrap();
+        pipe.finish_preparation(TaskId(i as u64), Ok(()), 0)
+            .unwrap();
+    }
+    let load = pipe.start_grid_load(0, "g", 16).unwrap();
+    pipe.finish_grid_load(load, Ok(()), 0).unwrap();
+    let ticket = pipe.dispatch(0).unwrap().unwrap();
+    assert_eq!(pipe.scheduler_usage().grid_pins, 1);
+    let completed = ticket
+        .tasks
+        .iter()
+        .map(|a| (a.id, a.attempt, Ok(())))
+        .collect();
+    let writes = pipe
+        .complete_batch(ticket.id, BatchOutcome::Finished(completed))
+        .unwrap();
+    history.observe(&cfg, &pipe, &pool, false);
+    assert!(history.recent.is_empty());
+    for a in &writes[..n - 1] {
+        pipe.finish_write(a.id, a.attempt, Ok(())).unwrap();
+    }
+    history.observe(&cfg, &pipe, &pool, false);
+    history.observe(&cfg, &pipe, &pool, false);
+    assert_eq!(history.live_samples, 1);
+    let sample = history.recent.front().unwrap();
+    assert_eq!(sample.terminal, n - 1);
+    assert_eq!(sample.scheduler.unfinished, 1);
+    assert_eq!(sample.scheduler.grid_pins, 0);
+    assert_eq!(sample.credits.host_items, 1);
+    assert_eq!(sample.credits.output_items, 1);
+    assert_eq!(sample.ready_wait.unwrap().0, n as u64);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn interrupted_screen_reuses_a_durable_commit_and_retries_an_uncommitted_task() {

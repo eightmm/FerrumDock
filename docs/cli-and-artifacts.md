@@ -459,6 +459,20 @@ with `scheduler_drain_reason`. The counters overlap: a running batch owns a
 slot and grid pin. These are owner-side scheduler counts, not CUDA driver
 allocations, in-flight peaks, idle cached grids or proof of process teardown.
 
+`--profile-stages` also records `scheduler_wave_history` at 256-terminal-task
+thresholds and owner exits. Only the most recent 512 records are retained;
+`scheduler_wave_samples` counts live observations before trimming, not exits.
+A burst crossing multiple thresholds creates one actual observation. Counts
+are local to one pipeline (including terminal failures and cancellations), not
+cumulative across shards/windows. `owner_elapsed_ms` starts at the first
+observation check, not process launch; merged records are in merge order.
+`max_ready_wait_ms_so_far` is cumulative per owner, not a per-window quantile.
+`grid_charge_bytes` includes pending reservations, `work_bytes` is scheduler
+work charged to active leases, and `idle_workspace_charge_bytes` counts
+settled pool slots at observation. These are nominal charges, not sampled
+process VRAM. Idle workspaces are cleared before the exit observation.
+A live snapshot can legitimately have outstanding work or writer credits.
+
 With `--resume --profile-stages`, `recovery_profile` adds per-invocation
 `count` and cumulative `ms` for sampled operations, not prior replayed work.
 `journal_{intent,observe,seal,commit}_sync` time only event-file `sync_all`

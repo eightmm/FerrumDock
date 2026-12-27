@@ -44,8 +44,9 @@ use fd_cuda::multi_gpu::{
 use fd_cuda::{probe_cuda_devices, CudaSession};
 use fd_optim::mc_search::OptimizerVariant;
 use fd_optim::streaming::{
-    BatchCompatibilityKey, BatchOutcome, DeviceCapacity, Failure, PipelineConfig, ScientificBudget,
-    ShapeClass, StreamingPipeline, TaskAttempt, TaskId, TaskSpec, TerminalStatus, WorkEstimate,
+    BatchCompatibilityKey, BatchOutcome, DeviceCapacity, Failure, PipelineConfig, ResourceUsage,
+    SchedulerUsage, ScientificBudget, ShapeClass, StreamingPipeline, TaskAttempt, TaskId, TaskSpec,
+    TerminalStatus, WorkEstimate,
 };
 
 use fd_scoring::CpuThreadBudget;
@@ -1716,6 +1717,81 @@ struct Live {
     ligand_bucket: String,
 }
 
+const WAVE_INTERVAL: usize = 256;
+// Covers a complete 100k single-owner run, without unbounded history.
+const WAVE_HISTORY_LIMIT: usize = 512;
+
+#[derive(Clone, Copy)]
+struct WaveSample {
+    device: Option<i32>,
+    terminal: usize,
+    exit: bool,
+    scheduler: SchedulerUsage,
+    ready: usize,
+    grid_bytes: u128,
+    idle_bytes: u128,
+    elapsed: Duration,
+    credits: ResourceUsage,
+    ready_wait: Option<(u64, Duration)>,
+}
+
+#[derive(Default)]
+struct WaveHistory {
+    start: Option<Instant>,
+    live_samples: usize,
+    recent: VecDeque<WaveSample>,
+}
+
+impl WaveHistory {
+    // A burst crossing multiple thresholds yields one observation at the
+    // actual ledger count. The final threshold is covered by the exit sample.
+    fn observe(
+        &mut self,
+        cfg: &ScreenArgs,
+        pipeline: &StreamingPipeline,
+        pool: &crate::dock::ResidentPool,
+        exit: bool,
+    ) {
+        if !cfg.profile_stages {
+            return;
+        }
+        let start = *self.start.get_or_insert_with(Instant::now);
+        let terminal = pipeline.ledger().terminal_count();
+        if !exit {
+            let previous = self.recent.back().map_or(0, |s| s.terminal);
+            if terminal / WAVE_INTERVAL == previous / WAVE_INTERVAL {
+                return;
+            }
+        }
+        let (scheduler, ready, grid_bytes) = pipeline.wave_usage();
+        if !exit && scheduler.unfinished == 0 {
+            return;
+        }
+        if !exit {
+            self.live_samples += 1;
+        }
+        self.push(WaveSample {
+            device: (cfg.backend == BackendKind::Cuda).then_some(cfg.device_ordinal),
+            terminal,
+            exit,
+            scheduler,
+            ready,
+            grid_bytes,
+            idle_bytes: pool.idle.iter().map(|(bytes, _)| u128::from(*bytes)).sum(),
+            elapsed: start.elapsed(),
+            credits: pipeline.resources(),
+            ready_wait: pipeline.ready_wait(),
+        });
+    }
+
+    fn push(&mut self, sample: WaveSample) {
+        if self.recent.len() == WAVE_HISTORY_LIMIT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(sample);
+    }
+}
+
 #[derive(Default)]
 struct Stats {
     workspace_profile: crate::dock::WorkspaceProfile,
@@ -1733,7 +1809,8 @@ struct Stats {
     slot_refills: usize,
     ready_bypasses: usize,
     drain_samples: usize,
-    drain_max: fd_optim::streaming::SchedulerUsage,
+    drain_max: SchedulerUsage,
+    waves: WaveHistory,
     ready_wait_attempts: u64,
     max_ready_wait: Duration,
     peak_pending: usize,
@@ -2995,6 +3072,7 @@ fn drive_loop(
 
     loop {
         let mut progress = writer.drain(&mut pipeline, &mut records, (cfg, tasks), false)?;
+        stats.waves.observe(cfg, &pipeline, &resident_pool, false);
 
         // A. Admit and prepare tasks while credits remain. At most
         // `max_inflight` prepared payloads are ever held.
@@ -3132,6 +3210,7 @@ fn drive_loop(
                     }
                 }
             }
+            stats.waves.observe(cfg, &pipeline, &resident_pool, false);
         }
 
         // Issue permits before the search, so verification overlaps it.
@@ -3215,6 +3294,7 @@ fn drive_loop(
                 ready_tickets.push(ticket);
             }
 
+            stats.waves.observe(cfg, &pipeline, &resident_pool, false);
             if ready_tickets.is_empty() {
                 break;
             }
@@ -3665,6 +3745,7 @@ fn drive_loop(
             }
         }
 
+        stats.waves.observe(cfg, &pipeline, &resident_pool, false);
         // E. Termination and stall protection.
         if pending.is_empty() && !closed {
             pipeline.close();
@@ -3745,6 +3826,7 @@ fn drive_loop(
         stats.workspace_profile = resident_pool.workspace_profile;
         stats.drain_samples = 1;
         stats.drain_max = pipeline.scheduler_usage();
+        stats.waves.observe(cfg, &pipeline, &resident_pool, true);
         stats.ready_wait_attempts = attempts;
         stats.max_ready_wait = max;
     }
@@ -3817,6 +3899,11 @@ fn add_stats(total: &mut Stats, source: &Stats) {
     total.slot_refills += source.slot_refills;
     total.ready_bypasses += source.ready_bypasses;
     total.drain_samples += source.drain_samples;
+    // Merge in shard/window order, not wall-clock order across workers.
+    total.waves.live_samples += source.waves.live_samples;
+    for &sample in &source.waves.recent {
+        total.waves.push(sample);
+    }
     let dst = &mut total.drain_max;
     let src = source.drain_max;
     dst.unfinished = dst.unfinished.max(src.unfinished);
@@ -4377,6 +4464,42 @@ fn opt_json_ms(v: Option<f64>) -> String {
     v.map_or_else(|| "null".to_owned(), |x| format!("{:.3}", finite(x)))
 }
 
+fn write_wave_history(out: &mut dyn std::fmt::Write, history: &WaveHistory) {
+    out.json_field(2, "scheduler_wave_interval_tasks", WAVE_INTERVAL);
+    out.json_field(2, "scheduler_wave_samples", history.live_samples);
+    let _ = writeln!(out, "  \"scheduler_wave_history\": [");
+    for (index, sample) in history.recent.iter().enumerate() {
+        let d = sample.scheduler;
+        let c = sample.credits;
+        let phase = if sample.exit { "exit" } else { "live" };
+        let device = sample
+            .device
+            .map_or_else(|| "null".to_owned(), |n| n.to_string());
+        let wait = sample.ready_wait.filter(|(attempts, _)| *attempts > 0);
+        let wait_ms = opt_json_ms(wait.map(|(_, max)| max.as_secs_f64() * 1000.0));
+        let attempts = sample
+            .ready_wait
+            .map_or_else(|| "null".to_owned(), |(n, _)| n.to_string());
+        let comma = if index + 1 < history.recent.len() {
+            ","
+        } else {
+            ""
+        };
+        let _ = writeln!(out, concat!(
+            "    {{\"phase\": \"{}\", \"device_ordinal\": {}, \"terminal\": {}, \"unfinished\": {}, ",
+            "\"owner_elapsed_ms\": {:.3}, \"ready\": {}, \"grid_charge_bytes\": {}, \"idle_workspace_charge_bytes\": {}, ",
+            "\"running_batches\": {}, \"occupied_slots\": {}, \"grid_pins\": {}, \"pending_loads\": {}, ",
+            "\"work_bytes\": {}, \"host_items\": {}, \"host_bytes\": {}, \"staging_bytes\": {}, ",
+            "\"output_items\": {}, \"output_bytes\": {}, \"ready_wait_attempts\": {}, ",
+            "\"max_ready_wait_ms_so_far\": {}}}{}"),
+            phase, device, sample.terminal, d.unfinished, sample.elapsed.as_secs_f64()*1000.,
+            sample.ready, sample.grid_bytes, sample.idle_bytes, d.running_batches, d.occupied_slots,
+            d.grid_pins, d.pending_loads, d.work_bytes, c.host_items, c.host_bytes,
+            c.staging_bytes, c.output_items, c.output_bytes, attempts, wait_ms, comma);
+    }
+    let _ = writeln!(out, "  ],");
+}
+
 fn format_batch_json(
     cfg: &ScreenArgs,
     tasks: &[TaskDef],
@@ -4650,6 +4773,7 @@ fn write_batch_json(
                 wp.fresh_attempts, wp.fresh_failures, wp.rebind_attempts, wp.rebind_failures,
                 wp.idle_discards, wp.peak_idle_bytes);
         }
+        write_wave_history(out, &s.waves);
         out.json_field(2, "scheduler_drain_samples", s.drain_samples);
         if s.drain_samples > 0 {
             let d = s.drain_max;

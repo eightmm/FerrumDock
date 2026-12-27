@@ -181,6 +181,11 @@ pub struct TaskLedger {
 }
 
 impl TaskLedger {
+    /// Includes failures and cancellations, but excludes outstanding writes.
+    pub fn terminal_count(&self) -> usize {
+        self.rows.len() - self.unfinished
+    }
+
     pub fn terminal(&self, id: TaskId) -> Option<TerminalStatus> {
         self.rows.get(&id).and_then(|row| row.terminal)
     }
@@ -308,6 +313,7 @@ pub struct ReceptorGridCache {
     bytes: u64,
     resident: usize,
     pending: usize,
+    pins: usize,
 }
 
 impl ReceptorGridCache {
@@ -378,6 +384,7 @@ impl ReceptorGridCache {
             unreachable!("dispatch checked grid readiness");
         };
         *pins += 1;
+        self.pins += 1;
         PinLease {
             key: key.to_owned(),
             generation: *generation,
@@ -391,9 +398,11 @@ impl ReceptorGridCache {
         };
         assert_eq!(*generation, pin.generation);
         *pins -= 1;
+        self.pins -= 1;
     }
 
     fn retire(&mut self) {
+        debug_assert_eq!(self.pins, 0);
         self.bytes = 0;
         self.resident = 0;
         self.pending = 0;
@@ -1282,16 +1291,12 @@ impl StreamingPipeline {
         self.credits.usage
     }
 
-    /// Snapshot at an owner boundary, not in the dispatch hot path.
+    /// Independent drain check from the actual leases, not just the live counters.
     pub fn scheduler_usage(&self) -> SchedulerUsage {
-        let mut usage = SchedulerUsage {
-            unfinished: self.ledger.unfinished,
-            running_batches: self.batches.len(),
-            ..Default::default()
-        };
+        let mut usage = self.wave_usage().0;
+        usage.grid_pins = 0;
+        usage.pending_loads = 0;
         for device in self.router.devices.values() {
-            usage.occupied_slots += device.occupied_slots;
-            usage.work_bytes += u128::from(device.work_bytes);
             for entry in device.cache.entries.values() {
                 match &entry.state {
                     GridState::Ready { pins, .. } => usage.grid_pins += pins,
@@ -1300,7 +1305,27 @@ impl StreamingPipeline {
                 }
             }
         }
+        debug_assert_eq!(usage, self.wave_usage().0);
         usage
+    }
+
+    /// Owner-local counts, ready queue depth and charged grid bytes (including
+    /// pending reservations). No ledger scan or driver synchronization.
+    pub fn wave_usage(&self) -> (SchedulerUsage, usize, u128) {
+        let mut grid_bytes = 0;
+        let mut usage = SchedulerUsage {
+            unfinished: self.ledger.unfinished,
+            running_batches: self.batches.len(),
+            ..Default::default()
+        };
+        for device in self.router.devices.values() {
+            usage.occupied_slots += device.occupied_slots;
+            usage.work_bytes += u128::from(device.work_bytes);
+            usage.grid_pins += device.cache.pins;
+            usage.pending_loads += device.cache.pending;
+            grid_bytes += u128::from(device.cache.bytes);
+        }
+        (usage, self.ready_count, grid_bytes)
     }
 
     /// Enable monotonic wall timing before any work becomes eligible. This
