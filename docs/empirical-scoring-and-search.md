@@ -40,7 +40,7 @@ Pinned baseline receipt saved at `data/local/adv_scoring_baseline/baseline_recei
 | Bundled PTX SHA-256 | `4d26f6155d362eef8596b2852e1d666e58888b4dc565ae2eec45d196618d3af9` (`sm_75`, ISA 7.0) |
 | CPU / RAM | `Intel(R) Core(TM) i5-14600KF` (20 threads), 125 GiB RAM |
 | OS | Linux `7.0.0-44-generic` x86_64 |
-| GPU 0 | `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`, CC `12.0`, 188 SMs, 97,887 MiB VRAM, driver `580.178.04` (API `13000`), UUID `GPU-0fd33b38-8199-8283-5177-c497fac6a191` |
+| GPU 0 | `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`, CC `12.0`, 188 SMs, 97,887 MiB VRAM, driver `580.178.04` (API `13000`) |
 | `doctor --backend cuda --smoke` | **PASSED** (`module_load: "loaded"`, `pair_smoke: "passed"`) |
 | Multi-GPU (2/4 GPU) | **BLOCKED** (single visible NVIDIA GPU on this host) |
 | `panel_v2/manifest.json` SHA-256 | `1e3efe273d3f11529335f95a720cebcac003a24024434ccb36332d29017624cb` |

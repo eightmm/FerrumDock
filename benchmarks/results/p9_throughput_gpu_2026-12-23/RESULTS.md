@@ -4,7 +4,7 @@ Status: **GPU VERIFIED / BENCHMARKED (single-GPU RTX PRO 6000 Blackwell)**
 
 ## 1. Environment & Provenance
 
-- GPU 0: `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition` (CC `12.0`, 188 SMs, 97,887 MiB VRAM, driver `580.178.04`, UUID `GPU-0fd33b38-8199-8283-5177-c497fac6a191`)
+- GPU 0: `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition` (CC `12.0`, 188 SMs, 97,887 MiB VRAM, driver `580.178.04`)
 - CPU / Host: `Intel(R) Core(TM) i5-14600KF` (20 threads), 125 GiB RAM, Linux `7.0.0-44-generic` x86_64
 - Baseline binary (pinned): `data/local/adv_scoring_baseline/ferrumdock-baseline` (SHA-256 `c3cb0bf45bf5335565c93c27135a0075cfbf8200c1c0ad2897294d58294c242c`)
 - New release binary: `target/release/ferrumdock` (SHA-256 `dfe322006aed732f2c39f54cea08181f97419f043cfc90dbc9f4f35af5840474`)
