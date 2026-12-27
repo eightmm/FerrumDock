@@ -319,7 +319,7 @@ New release binary SHA-256: `dfe322006aed732f2c39f54cea08181f97419f043cfc90dbc9f
 | PTX regeneration (`cuda-oxide`) | — | Historical P9 environment lacked tools; not needed for host-only reporting fix | — | No PTX change in round 23 |
 | 2/4-GPU scaling (`live_two_device_screen`) | — | Only 1 visible GPU on host | Single GPU host | **BLOCKED** |
 | External comparators (Protenix-Dock, Uni-Dock) | Not installed on host | — | — | **BLOCKED** |
-| Sustained 1h/6h screen & 10k–100k lig | Not run | Not run | — | **NOT STARTED** |
+| 10k–100k distinct ligand screens and soak | CPU recovery controls | `58cd8dc2`, RTX PRO 6000 Blackwell Max-Q, four alternating receptors, ordered opt00 1024×15×128: 35.98/36.05 tasks/s with overlap; separate 1024×24×128 100k run lasted 4064.97 s | Single device | [Historical measurements](validation-waves.md), not empirical throughput or current-SHA qualification. RSS grew; 6h and per-wave qualification tracked [separately](review-7ff794cc.md). |
 
 ### Reproduction Commands
 
