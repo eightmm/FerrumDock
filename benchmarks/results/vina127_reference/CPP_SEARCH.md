@@ -92,6 +92,18 @@ but exited 3: `5SB2_1K2` and `7VBU_6I4` still differ at rank one. Both have
 pair exclusions differing from the upstream topology probe. Matching serialized
 ranks alone does not prove identical internal trajectories or effort.
 
+### Three-membered ring exclusions
+
+`full139-combined1` repeated the full schedule with one additional strict-only
+scoring mask: omit the uniquely longest edge in a covalent triangle when
+checking whether a variable 1–4 pair remains excluded. Preserve ties and
+never change the chemical graph, typing, or production exclusions. Only the
+two previously mismatched targets changed output hashes vs `full139-integrated1`.
+All 139 counts and 1,250 emitted ranks matched the archived wheel at the fixed
+serialization limits. Rust recorded 25,415,880 proposals, 1,237,801,853 search
+calls and 57,850 refinement calls. This is a frozen-panel result, not a proof
+of general bond inference, bitwise trajectories or production parity.
+
 ## Full PB2 pocket comparison
 
 Same 139/308 prepared pocket inputs and seed 42 settings as [DIRECT](DIRECT.md).

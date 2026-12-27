@@ -314,6 +314,17 @@ fn main() -> Result<()> {
                     k.pivot_ref(),
                     strict_joints(k),
                 )?;
+                let mut slots = vec![None; ligand.atoms.len()];
+                for (i, site) in sys.ligand_sites.iter().enumerate() {
+                    slots[site.atom_index] = Some(i);
+                }
+                for (a, b) in fd_chem::molecule::triangle_exclusion_candidates(&ligand)? {
+                    if let (Some(i), Some(j)) = (slots[a], slots[b]) {
+                        sys.intra_pairs.push((i, j));
+                    }
+                }
+                sys.intra_pairs.sort_unstable();
+                sys.validate()?;
             }
             Ok((sys, ligand))
         })

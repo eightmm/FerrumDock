@@ -1369,6 +1369,69 @@ pub(crate) fn rigid_fragments(
     fragments.into_iter().flatten().collect()
 }
 
+/// Strict CPU reference experiment only: report 1–4 exclusions that depend
+/// on a uniquely longest side of a three-membered ring. This is a scoring
+/// mask, not a chemistry edit. Preserve bonds, types, branches and atom IDs.
+pub fn triangle_exclusion_candidates(
+    ligand: &PreparedMolecule,
+) -> Result<Vec<(usize, usize)>, PrepareError> {
+    let coords: Vec<_> = ligand
+        .atoms
+        .iter()
+        .map(|a| a.raw.position_angstrom)
+        .collect();
+    let mut graph = vec![Vec::new(); coords.len()];
+    for b in &ligand.bonds {
+        graph[b.atom_a].push(b.atom_b);
+        graph[b.atom_b].push(b.atom_a);
+    }
+    let mask = triangle_mask(&graph, &coords);
+    let remaining = bonded_exclusions(&mask, Some(ligand.bonded_exclusions.len()))?;
+    Ok(ligand
+        .bonded_exclusions
+        .iter()
+        .filter_map(|(&(a, b), &depth)| {
+            (depth == 3 && !remaining.contains_key(&(a, b)) && !ligand.is_fixed_distance_pair(a, b))
+                .then_some((a, b))
+        })
+        .collect())
+}
+
+fn triangle_mask(graph: &[Vec<usize>], xyz: &[Vec3]) -> Vec<Vec<usize>> {
+    let d = |a: usize, b: usize| (xyz[a] - xyz[b]).norm_sq();
+    let mut result = graph.to_vec();
+    for (a, neighbors) in result.iter_mut().enumerate() {
+        neighbors.retain(|&b| {
+            !graph[a]
+                .iter()
+                .any(|&c| graph[b].contains(&c) && d(a, c) < d(a, b) && d(b, c) < d(a, b))
+        });
+    }
+    result
+}
+
+#[test]
+fn triangle_audit_keeps_ties_and_external_links() {
+    let graph = vec![vec![1, 2], vec![0, 2], vec![0, 1, 3], vec![2]];
+    let coords = [
+        Vec3::ZERO,
+        Vec3::new(1., 0., 0.),
+        Vec3::new(0., 1., 0.),
+        Vec3::new(0., 2., 0.),
+    ];
+    assert_eq!(
+        triangle_mask(&graph, &coords),
+        vec![vec![1, 2], vec![0], vec![0, 3], vec![2]]
+    );
+    let tied = [
+        Vec3::ZERO,
+        Vec3::new(2., 0., 0.),
+        Vec3::new(1., 2., 0.),
+        Vec3::new(1., 3., 0.),
+    ];
+    assert_eq!(triangle_mask(&graph, &tied), graph);
+}
+
 pub(crate) fn bonded_exclusions(
     adjacency: &[Vec<usize>],
     limit: Option<usize>,
