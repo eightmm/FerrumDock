@@ -36,6 +36,7 @@ checklist records the measured hardware and software boundaries.
 | [Optimizer experiments](optimizers.md) | Full-BFGS baseline and separate L-BFGS, line-search and ADADELTA comparisons | FD-006, FD-009 |
 | [Focused search/optimizer experiments](focused-search-optimizer-experiments.md) | Proposed bounded sequential selection of L-BFGS, geometric scaling, LGA and CSA; no Cartesian-product sweep | FD-007, FD-009 |
 | [Compatibility and validation](compatibility-and-validation.md) | Support matrix, fixture provenance, verification layers and numerical tolerance policy | FD-001 through FD-008 |
+| [CASF native affinity](casf-affinity.md) | Crystal-pose scoring power, experimental logKa, coverage and target-cluster uncertainty | FD-003, FD-008 |
 | [Benchmark protocol](benchmarks.md) | Comparable workloads, timing boundaries, quality metrics, seed variation and result evidence | FD-005, FD-008 through FD-011 |
 | [Runtime and release](runtime-and-release.md) | Optional builds, environment matrix, bounded execution, packaging, versions and release gates | FD-004, FD-008, FD-010, FD-013 |
 

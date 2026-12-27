@@ -3,6 +3,7 @@
 - [Qualification waves](validation-waves.md): P0rc1 clean CPU evidence, independent P5/PR371 replay, cache and all-pair cohort gates. R0 serial/batch CUDA comparison blocked. [CI lanes](ci-lanes.md) require private runner provisioning.
 - [Q38–39](quality-38.md): suffix transfer, state-preserving symmetry and protected-three replay; no production policy change.
 
+- [CASF-2016 fixed-pose affinity](casf-affinity.md): CPU Vina/Vinardo scoring power and paired target bootstrap separate from docking. Partial coverage; no affinity training or production parameter changes.
 - [Q34–37 pooling, ring geometry and stream allocation](conformer-34.md): score offset, agreement, symmetry and pruning controls on Q33; distinguish first-hit suppression from ranking below nine. Research scripts only; no production policy change.
 - [Q33 conformers](conformer-33.md): opt-in MMFF94s before state-library deduplication; typed candidate strain and paired four-conformer CUDA benchmark. Panel and PB2 pilot outcomes diverge; no automatic multi-start or rescoring change.
 

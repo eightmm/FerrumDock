@@ -1,0 +1,143 @@
+"""Replay native CPU receipts against the private CASF-2016 scoring-power roster."""
+import argparse
+from collections import Counter
+import csv
+import json
+import math
+from pathlib import Path
+
+from casf_native import INDEX, PROFILES, atomic_json, digest, parse_score, require, roster
+
+EXAMPLE = '9010710df6b947f1a3356e39e4e03d501f8ff2b6670694503ef4da6499cef8ee'
+
+
+def example_scores(root, panel):
+    path = root/'power_scoring/examples/AutodockVina.dat'
+    require(digest(path)==EXAMPLE, 'wrong CASF example')
+    examples = {}
+    for line in path.read_text().splitlines()[1:]:
+        code, value = line.split()
+        require(code not in examples and math.isfinite(float(value)), 'invalid example')
+        examples[code] = float(value)
+    require(examples.keys()==panel.keys(), 'incomplete examples')
+    return examples
+
+
+def replay(folder, record, plan, sources):
+    code = record['code']
+    binary = plan['binary']
+    require(json.loads((folder/'result.json').read_text())==record, 'attempt record drift')
+    commands = {}
+    for item in record['commands']:
+        stage = item['stage']
+        require(stage in (*PROFILES,'receptor','ligand') and stage not in commands, 'invalid stage')
+        commands[stage] = item
+        for stream in ('stdout','stderr'):
+            if stream in item:
+                require(digest(folder/f'{stage}.{stream}')==item[stream], 'command log drift')
+    scores = record['scores']
+    require(set(scores)<=set(PROFILES) and bool(record['failures'])==(len(scores)<len(PROFILES)),
+            'missing or unaccounted score')
+    if not scores:
+        return {}
+    require(0<=record['max_heavy_axis_delta']<=0.00050001, 'ligand displacement')
+    require((plan['protein_h']=='rebuild')==('source_h_removed' in record), 'receptor H policy drift')
+    if plan['protein_h']=='rebuild':
+        from casf_native import normalize_records, protein_heavy
+        text, count = protein_heavy(sources[1].read_text(encoding='ascii'))
+        if plan.get('normalize_records'):
+            text, edits = normalize_records(text)
+            require(record['record_edits']==edits, 'metadata changes not accounted for')
+        require(text==(folder/'heavy.pdb').read_text() and count==record['source_h_removed'], 'protein input drift')
+    for role in ('ligand','receptor'):
+        path = folder/role
+        require(commands[role]['returncode']==0 and digest(path/'receipt.json')==record[role+'_receipt'],
+                'prep command or receipt drift')
+        receipt = json.loads((path/'receipt.json').read_text())
+        source = folder/'native.sdf' if role=='ligand' else (
+            folder/'heavy.pdb' if 'source_h_removed' in record else sources[1])
+        if role=='receptor':
+            require(not receipt['removed'] and not receipt['omitted_residues'], 'unaccounted omission')
+            require(receipt['modeled_heavy_atoms']==record.get('modeled_heavy_atoms',0), 'model count drift')
+            require(bool(plan.get('repair_python')) == ('--repair-sidechains' in commands[role]['cmd']) and
+                    (not receipt['modeled_heavy_atoms'] or plan.get('repair_python')), 'repair policy drift')
+        require(receipt['source_sha256']==digest(source) and receipt['binary_sha256']==binary and
+                all(digest(path/f'{role}.{k}')==receipt[k+'_sha256'] for k in ('fdmol','pdbqt')), 'prepared input drift')
+    for profile in scores:
+        cmd = commands[profile]
+        require(cmd['returncode']==0 and cmd['cmd'][1:]==['score-complex','--mode','direct','--backend','cpu',
+                '--scoring',profile,'--receptor',str(folder/'receptor/receptor.fdmol'),
+                '--ligand',str(folder/'ligand/ligand.fdmol')], f'{code}: invalid command')
+        require(parse_score((folder/f'{profile}.stdout').read_text(),profile)==scores[profile], 'score drift')
+    return {p:s['reported_score'] for p,s in scores.items()}
+
+
+def collect(root, run):
+    panel = roster(root)
+    examples = example_scores(root,panel)
+    plan, summary, inputs = [json.loads((run/f'{key}.json').read_text()) for key in ('plan','summary','inputs')]
+    require(plan['index']==INDEX and plan['inputs']==digest(run/'inputs.json') and inputs.keys()==panel.keys()
+            and summary['planned']==len(panel) and summary['unchanged'] is True
+            and summary['attempts']==digest(run/'attempts.jsonl'), 'run identity drift')
+    seen, counts, failures = set(), Counter(), []
+    for line in (run/'attempts.jsonl').read_text().splitlines():
+        record = json.loads(line)
+        code = record['code']
+        require(code in panel and code not in seen, 'duplicate or unplanned attempt')
+        seen.add(code)
+        paths = [root/'coreset'/code/f'{code}_{suffix}' for suffix in ('ligand.mol2','protein.pdb')]
+        require(inputs[code]=={str(p):digest(p) for p in paths}, 'native input drift')
+        scores = replay(run/code,record,plan,paths)
+        counts.update(scores.keys())
+        stages = [row['stage'] for row in record['failures']]
+        if stages:
+            failures.append(dict(code=code,failures=record['failures']))
+        panel[code].update({p:scores.get(p) for p in PROFILES},example=examples[code],failed_stages=';'.join(stages))
+    require(seen==panel.keys() and summary['completed']=={k:counts[k] for k in PROFILES}
+            and summary['failed_complexes']==len(failures) and failures==json.loads((run/'failures.json').read_text()),
+            'denominator or failure drift')
+    return list(panel.values()), plan
+
+
+def report(rows, draws):
+    from affinity_stats import paired_pearson, summarize
+    def series(profile, eligible=lambda r:True):
+        return [dict(code=r['code'],target=r['target'],logKa=r['logKa'],
+                     score=r[profile] if eligible(r) else None) for r in rows]
+    def metric(profile, eligible=lambda r:True):
+        return summarize(series(profile,eligible),draws=draws,seed=20261226)
+    # The legacy CASF script drops non-favorable scores; never do this in the main estimates.
+    common = lambda r:all(r[k] is not None for k in PROFILES)
+    return dict(all_available={p:metric(p) for p in (*PROFILES,'example')},
+                matched={p:metric(p,common) for p in (*PROFILES,'example')},
+                paired_pearson={f'{b}_minus_{a}':paired_pearson(series(a),series(b),draws=draws)
+                                for a,b in [('vina','vinardo'),('example','vina'),('example','vinardo')]},
+                by_assay={assay:{p:summarize([s for s,r in zip(series(p),rows,strict=True) if r['assay']==assay],
+                                             draws=draws,seed=20261226) for p in PROFILES}
+                          for assay in sorted({r['assay'] for r in rows})},
+                legacy_favorable_only={p:metric(p,lambda r:r[p] is not None and r[p]<0) for p in PROFILES})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('root','run','out'):
+        parser.add_argument(name,type=lambda p:Path(p).resolve())
+    args = parser.parse_args()
+    rows, plan = collect(args.root,args.run)
+    args.out.mkdir()
+    with (args.out/'scores.private.csv').open('x',newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    result = dict(binary=plan['binary'],protein_h=plan['protein_h'],repair_python=plan.get('repair_python'),
+                  normalize_records=plan.get('normalize_records',False),ccd=plan.get('ccd'),
+                  script=digest(__file__),stats=digest(Path(__file__).with_name('affinity_stats.py')),
+                  run=digest(args.run/'summary.json'),
+                  rows=digest(args.out/'scores.private.csv'),example=EXAMPLE,index=INDEX,
+                  failure_stages=Counter(r['failed_stages'] for r in rows if r['failed_stages']),
+                  **report(rows,10000))
+    atomic_json(args.out/'summary.json',result)
+
+
+if __name__=='__main__':
+    main()

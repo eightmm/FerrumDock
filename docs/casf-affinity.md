@@ -1,0 +1,49 @@
+# Experimental CASF-2016 native-pose affinity evaluation
+
+**Goal:** measure scoring power separately from docking pose recovery, screening enrichment and within-target ranking. A low ligand RMSD, a high within-pocket rank correlation or faster search does not establish an affinity predictor. This evaluation does not authorize parameter selection on CASF or turn Vina scores into measured binding free energies.
+
+## Protocol fixed before comparison (2026-12-27)
+
+- Local CASF-2016 `power_scoring/CoreSet.dat` (SHA-256 `16d21363f368b0d92fca3c70c35627d11efa2ed5169b7c97e21cdf9aca80d9da`) and `coreset/`, Su et al., J. Chem. Inf. Model. 2019, 59, 895–913. 285 complexes, 57 target groups of five; 178 Ki and 107 Kd. Use the table's logKa without reinterpreting Ki as a measured Kd. Report both assay subsets. No IC50 conversion. Local data only: no structures, labels, example scores or per-complex records in Git or public archives.
+- Original `<code>_ligand.mol2`, **not** `_ligand_opt`, redocked or generated molecules. The pinned RDKit read 285/285 MOL2 inputs vs 193/285 SDF inputs in a parser-only pilot. Use the same MOL2 path for all cases. Preserve atom order and coordinates through SDF conversion, compare the parsed graph and audit the Meeko serial mapping and every heavy coordinate to PDBQT precision. Preparation is not a search. The input structure is the pose under test.
+- Whole `<code>_protein.pdb`, `fdprep receptor --preset biological --water none`. Primary `--protein-h rebuild` explicitly removes input H and H-only connectivity from the working copy before template H assignment. The source is immutable. Separate `--protein-h source` passes the original file to the same preparer. Neither policy requests missing-heavy repair or bad-residue deletion. Keep failures separate; these are not a combined best-of-two protocol.
+- `score-complex --mode direct --backend cpu --scoring vina` and `vinardo` on **identity**, FP64 analytic `ScoreOnly`, no minimization. Intra cancels against its own reference, no search/constraint penalty; the evaluated response is `reported_score`, never `search_objective`. Compare the same prepared PDBQT with upstream Vina 1.2.7 CPU `score()` (default current intra reference). Separately, the distributed `AutodockVina.dat` example is a statistics control, not a same-preparation engine comparison.
+- Primary Pearson is `corr(-reported_score, logKa)` on all successfully scored complexes, with the full failures denominator and a paired common-ID comparison. Spearman and Kendall tau-b global correlations are separate from the mean of complete five-ligand groups. The strong/weak strict hit requires the unique observed extreme to be uniquely predicted. Inclusive allows prediction ties. This is not CASF ranking-power predictive index. Tied measured extremes are undefined. The legacy scoring script excludes nonfavorable scores; reproduce this filter separately, never silently in the primary estimate.
+- Raw apparent pK proxy = `-score / (RT ln 10)` at 298.15 K; bias, MAE, RMSE in log10 units are diagnostics **without** fitting. Vina is not an absolute ΔG model. Also report descriptive on-sample regression residual SD with `n−1` (CASF) and `n−2`; neither is held-out RMSE. Bootstrap whole target groups 10,000 times, seed 20261226, percentile 95% CI. Paired ΔPearson reuses target draw indices for both arms. Undefined samples and incomplete groups remain counted.
+- Panel v2 already contains five exact CASF PDB IDs. Do not claim full-panel blindness. `casf_overlap.py` checks all 121 previous Panel v2 systems, including its held split, against each CASF entry by ID, connectivity SMILES, nonempty Murcko scaffold and global chain identity with paired coverage. A ≥30% identity hit or incomplete evidence excludes a strict candidate. This does not by itself certify independence from every previous study. A future calibration requires separately authorized development data and training/exposure audit per [FerrumScore](ferrumscore-calibration.md); no CASF-driven weights, cutoffs or model selection.
+
+## Replay
+
+Use fresh private output directories, an independently built CPU binary and the same revision of `tools/fdprep`. `CHEM` is the pinned RDKit/Meeko/Vina Python; `ALIGN` needs Biopython and RDKit. Limit numerical-library threads to one. Preserve exit 3 (partial) and inspect failures before interpretation.
+
+```sh
+B=benchmarks/empirical_scoring
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+"$CHEM" -B "$B/casf_native.py" "$CASF" "$FD" "$PREP" "$RUN" --protein-h rebuild --workers 5
+"$CHEM" -B "$B/casf_report.py" "$CASF" "$RUN" "$REPORT"
+"$CHEM" -B "$B/casf_compare.py" "$CASF" "$RUN" "$UPSTREAM" --workers 3
+"$ALIGN" -B "$B/casf_overlap.py" "$CASF" benchmarks/panel_v2/manifest.json "$PANEL_TARGETS" "$OVERLAP"
+"$CHEM" -B -m unittest benchmarks.tests.test_affinity_stats benchmarks.tests.test_casf_native
+```
+
+## Statistics control
+
+On the bundled AutoDock Vina example, 285/285: Pearson 0.604209 [0.522183, 0.682845], Spearman 0.604665, Kendall tau-b 0.431049. Mean within-group Spearman 0.528070. CASF descriptive SD 1.732527 versus uncalibrated apparent-pK RMSE 1.876898. This reproduces an **external score file**, not FerrumDock performance.
+
+## CPU observation: partial coverage, not a 285-case pass
+
+`data/local/affinity-20261227/`, detached `7f4b6e0c`, CLI SHA-256 `164d344a92b0085dec318719f1e5a0c3411ce47f79a0beb9a2a85964608e96d9`. Both original arms exited 3. No scoring failures after preparation. `rebuild1` scored 157/285 across 51 groups (13 complete), excluding 127 receptor preparation failures and one ligand with unresolved stereo. `source1` scored 77/285 (3 complete). On those 77 common inputs, Vina Pearson Δ(rebuild−source) = −0.0038 [−0.0210, +0.0091]. The very different unmatched estimates (0.5926 vs 0.3010) are not evidence of an H-policy scoring improvement.
+
+| `rebuild1` common 157 | Pearson (95% target CI) | Spearman | Kendall tau-b | apparent pK MAE / RMSE | descriptive SD | mean group Spearman |
+|---|---|---:|---:|---:|---:|---:|
+| FD Vina | 0.5926 [0.4766, 0.6997] | 0.5948 | 0.4205 | 1.5180 / 1.9673 | 1.7981 | 0.5231 |
+| FD Vinardo | 0.5115 [0.3786, 0.6335] | 0.4986 | 0.3538 | 2.3834 / 2.9177 | 1.9181 | 0.4231 |
+| CASF example Vina | 0.5825 [0.4687, 0.6903] | 0.5880 | 0.4154 | 1.5483 / 2.0054 | 1.8145 | 0.5231 |
+
+Matched Pearson Δ(Vinardo−Vina) = −0.0810 [−0.1383, −0.0290]; Δ(FD Vina−example) = +0.0101 [−0.0059, +0.0276]. This does not establish superiority. FD Vina Ki 92/178 r=0.6402, Kd 65/107 r=0.5120; the panels differ. The 10,000-draw intervals do not capture selection bias from failed preparation.
+
+`overlap1` vs the union of Panel v2 dev and held: 5 exact IDs, 4 connectivity SMILES, 36 scaffolds, 157 ≥30% chain identity, 95 ≥50% (overlapping). 118 strict complexes, 19 fully strict groups. On just 65/118 successfully scored strict complexes FD Vina r=0.5358 [0.3389, 0.7052]. Not independent of other development data. A separate `--protein-h rebuild --repair-python "$REPAIR"` arm explicitly enables PDBFixer side-chain modeling; never pool it into the original denominator. `--normalize-records` is another opt-in arm for header whitespace and disambiguating singleton CA/MG/ZN/NA heterogen site IDs, recording each changed line. It does not change serials, coordinates, chemical names, charges or CONECT edges. An optional local `--ccd` index is not a network fallback.
+
+`rebuild1-upstream1`: the same PDBQTs produced 157/157 score pairs per profile and no further upstream failures; the benchmark returned 3 because the original 128 missing inputs remain missing. FD versus Vina 1.2.7 Pearson 0.592570 vs 0.592549 (Vina), 0.511529 vs 0.511329 (Vinardo). Mean/max absolute reported-score differences were 0.002983/0.013010 and 0.002996/0.010269 kcal/mol. This is not exact equality or a new pass tolerance. Matching an upstream approximation does not establish absolute affinity accuracy.
+
+For a paired change of preparation run `casf_contrasts.py CASF FIRST SECOND OVERLAP NEW`. `cargo build -p fd-cli --release --locked --offline --example affinity_features` and `casf_features.py CASF RUN FEATURE_BINARY NEW` evaluate the existing G1 ranking key on the native coordinates, with per-profile reported-score cross-checks, feature diagnostics and unsupported flags. G1 contains uncorrected intra terms, has empirical units and is not a free-energy prediction. Raw apparent-pK metrics are disabled for it.
