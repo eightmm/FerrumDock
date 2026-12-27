@@ -13,7 +13,7 @@ from overlap_pairs import order, validate_receipt
 from cpu_cache_pairs import paired
 from recovery_wave import by_task, private_receptors, validate_execution
 from recover_scale import prefix
-from soak_report import memory, progress_counts
+from soak_report import matched_plans, memory, progress_counts
 from speed55 import signature
 from activity_report import reduce_activity
 from scale_wave import assign_receptors, execution_flags, journal_check, verify_readback, soak_steps
@@ -108,6 +108,15 @@ class WaveControls(unittest.TestCase):
                 exe.chmod(0o700)
                 with self.assertRaisesRegex(ValueError, 'unexpected outcome'):
                     measure_journal(exe, root, root, tag)
+
+    def test_soak_memory_comparison_only_allows_build_change(self):
+        base = dict(binary='a', flags=['--mc-steps', '24'], sizes=[100000], reader='r', script='s')
+        candidate = dict(base, binary='b')
+        matched_plans(base, candidate)
+        for bad in (base, dict(candidate, flags=['--mc-steps', '15']), dict(candidate, reader='other'),
+                    dict(candidate, extra=True), dict(candidate, sizes=[1000])):
+            with self.assertRaises(ValueError):
+                matched_plans(base, bad)
 
     def test_soak_uses_elapsed_time_and_preserves_missing_samples(self):
         rows = [dict(elapsed_s=str(i+0.5), rss_kib=str(1024*(i+1)), vram_mib='900') for i in range(20)]

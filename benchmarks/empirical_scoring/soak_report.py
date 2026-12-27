@@ -6,7 +6,9 @@ import math
 from pathlib import Path
 import re
 from statistics import median
+import subprocess
 
+from recovery_wave import by_task
 from overlap_pairs import telemetry, validate_receipt
 from scale_wave import execution_flags, journal_check, require, sha, soak_steps, summarize
 
@@ -94,12 +96,40 @@ def audit(root, proof):
         proof_sha256=sha(proof), device=telemetry(root,size), lease_and_wait_qualified=False)
 
 
+def matched_plans(base, candidate):
+    require(base['binary'] != candidate['binary'], 'expected distinct builds')
+    require({k: v for k, v in base.items() if k != 'binary'} ==
+            {k: v for k, v in candidate.items() if k != 'binary'}, 'unmatched soak plans')
+
+
+def compare_memory(base, proof, candidate, reader, windows, report):
+    plans = [json.loads((folder/'plan.json').read_text()) for folder in (base, candidate)]
+    matched_plans(*plans)
+    require(sha(reader) == plans[0]['reader'], 'reader drift')
+    prior, old = audit(base, proof)
+    require(old['effort'] == report['effort'] and old['identity']['ptx'] == report['identity']['ptx'] and
+            old['identity']['roster'] == report['identity']['roster'], 'work or input drift')
+    size, = plans[0]['sizes']
+    ids = {t['task_id'] for t in json.loads((base/f'{size}.json').read_text())['tasks']}
+    def signatures(folder):
+        return by_task(subprocess.check_output([reader, str(size)], cwd=folder/str(size)), ids)
+    require(signatures(base) == signatures(candidate), 'per-task payload drift')
+    return dict(base=old['identity']['binary'], base_proof=old['proof_sha256'], identical_per_id=True,
+                delta_peak_rss_mib=report['gnu_time_peak_rss_mib'] - old['gnu_time_peak_rss_mib'],
+                delta_decile_median_rss_mib=[b['rss_median_mib'] - a['rss_median_mib']
+                                             for a, b in zip(prior, windows, strict=True)])
+
+
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('root', 'proof', 'out'):
         p.add_argument(name, type=Path)
+    p.add_argument('--compare', type=Path, nargs=3, metavar=('BASE', 'BASE_PROOF', 'READER'))
     args = p.parse_args()
     windows, report = audit(args.root, args.proof)
+    if args.compare:
+        base, proof, reader = args.compare
+        report['memory_comparison'] = compare_memory(base, proof, args.root, reader.resolve(), windows, report)
     args.out.mkdir()
     with (args.out/'windows.csv').open('x') as f:
         writer = csv.DictWriter(f, fieldnames=list(windows[0]))
