@@ -305,7 +305,18 @@ fn main() -> Result<()> {
     };
     let inputs = paths
         .iter()
-        .map(|p| load_fixture(p))
+        .map(|p| {
+            let (mut sys, ligand) = load_fixture(p)?;
+            if cpp_search {
+                let k = &sys.kinematics;
+                sys.kinematics = fd_core::MolecularKinematics::new(
+                    k.reference_coords().to_vec(),
+                    k.pivot_ref(),
+                    strict_joints(k),
+                )?;
+            }
+            Ok((sys, ligand))
+        })
         .collect::<Result<Vec<_>>>()?;
     if seen.contains("--audit-topology") {
         if !cpp_search || paths.len() != 1 || seen.len() != 2 {
@@ -557,6 +568,59 @@ fn main() -> Result<()> {
         return Err(format!("{failures} failed fixtures").into());
     }
     Ok(())
+}
+
+// Strict CPU search consumes a depth-first torsion vector. At each frame
+// sibling branches follow their attachment atom in source order. A stable
+// tie keeps multiple branches on one atom in their original declaration order.
+fn strict_joints(k: &fd_core::MolecularKinematics) -> Vec<fd_core::TorsionJoint> {
+    let mut owner = vec![0; k.reference_coords().len()];
+    let mut children = vec![Vec::new(); k.joints().len() + 1];
+    for (i, joint) in k.joints().iter().enumerate() {
+        children[owner[joint.parent_atom]].push(i);
+        for &atom in &joint.moving_atoms {
+            owner[atom] = i + 1;
+        }
+    }
+    for group in &mut children {
+        group.sort_by_key(|&i| k.joints()[i].parent_atom);
+    }
+    let mut stack: Vec<_> = children[0].iter().copied().rev().collect();
+    let mut ordered = Vec::with_capacity(k.joints().len());
+    while let Some(i) = stack.pop() {
+        ordered.push(k.joints()[i].clone());
+        stack.extend(children[i + 1].iter().copied().rev());
+    }
+    ordered
+}
+
+#[test]
+fn strict_branch_order_moves_entire_subtrees_and_keeps_sibling_ties() {
+    use fd_core::{MolecularKinematics, TorsionJoint};
+    let joint = |parent_atom, child_atom, moving_atoms| TorsionJoint {
+        parent_atom,
+        child_atom,
+        moving_atoms,
+    };
+    let xyz = (0..8).map(|i| Vec3::new(i as f64, 0., 0.)).collect();
+    let k = MolecularKinematics::new(
+        xyz,
+        Vec3::ZERO,
+        vec![
+            joint(1, 2, vec![2, 3, 4]),
+            joint(3, 4, vec![4]),
+            joint(0, 5, vec![5, 6]),
+            joint(5, 6, vec![6]),
+            joint(0, 7, vec![7]),
+        ],
+    )
+    .unwrap();
+    let ordered = strict_joints(&k);
+    assert_eq!(
+        ordered.iter().map(|j| j.child_atom).collect::<Vec<_>>(),
+        [5, 6, 7, 2, 4]
+    );
+    assert_eq!(k.joints()[0].child_atom, 2);
 }
 
 fn load_fixture(
