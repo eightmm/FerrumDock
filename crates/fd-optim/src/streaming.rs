@@ -1325,7 +1325,14 @@ impl StreamingPipeline {
             usage.pending_loads += device.cache.pending;
             grid_bytes += u128::from(device.cache.bytes);
         }
-        (usage, self.ready_count, grid_bytes)
+        // ready_count assigns cumulative ordering tickets, not queue depth.
+        // Only admitted, nonterminal tasks are present in this bounded map.
+        let ready = self
+            .tasks
+            .values()
+            .filter(|task| matches!(task.state, TaskState::Ready))
+            .count();
+        (usage, ready, grid_bytes)
     }
 
     /// Enable monotonic wall timing before any work becomes eligible. This

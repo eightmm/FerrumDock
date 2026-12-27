@@ -136,6 +136,8 @@ fn wave_history_counts_writer_acks_and_observes_live_leases_once_per_crossing() 
     assert_eq!(sample.scheduler.grid_pins, 0);
     assert_eq!(sample.credits.host_items, 1);
     assert_eq!(sample.credits.output_items, 1);
+    // The last task is writing; previously dispatched tasks are not queued.
+    assert_eq!(sample.ready, 0);
     assert_eq!(sample.ready_wait.unwrap().0, n as u64);
 }
 
