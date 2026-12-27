@@ -19,6 +19,20 @@ pub const MAX_BATCH_CHAINS: usize = 4096;
 const SCALE: f64 = 32.;
 const END: usize = 2048;
 
+// A one-ULP difference in the upper corner changes both the random
+// initialization interval and the interpolation derivative in strict search.
+fn strict_end(bounds: &crate::SearchBox) -> Vec3 {
+    bounds.min_corner() + bounds.size
+}
+
+#[test]
+fn upper_corner_uses_rounded_lower_plus_span() {
+    let bounds =
+        crate::SearchBox::new(Vec3::new(0., 0., -24.2445), Vec3::new(20.25, 20.25, 20.25)).unwrap();
+    assert_ne!(bounds.max_corner().z, strict_end(&bounds).z);
+    assert_eq!((strict_end(&bounds) - bounds.min_corner()).z, 20.25);
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Stage {
     Hunt,
@@ -200,6 +214,13 @@ impl<'a> Reference<'a> {
         let stride = nx * ny * nz;
         let mut values = vec![0.; count];
         let origin = system.search_box.min_corner();
+        let step = if cpp {
+            let range = strict_end(&system.search_box) - origin;
+            let spans = [range.x, range.y, range.z];
+            std::array::from_fn(|axis| 1. / ((nodes[axis] - 1) as f64 / spans[axis]))
+        } else {
+            [SPACING; 3]
+        };
         let build = |begin: usize, mut channels: Vec<&mut [f64]>| -> Result<(), EvalError> {
             let mut near = Vec::new();
             let mut previous = None;
@@ -208,10 +229,10 @@ impl<'a> Reference<'a> {
                 let k = begin + local;
                 let pos = origin
                     + Vec3::new(
-                        (k % nx) as f64,
-                        ((k / nx) % ny) as f64,
-                        (k / (nx * ny)) as f64,
-                    ) * SPACING;
+                        (k % nx) as f64 * step[0],
+                        ((k / nx) % ny) as f64 * step[1],
+                        (k / (nx * ny)) as f64 * step[2],
+                    );
                 // Consecutive x nodes share a sorted candidate superset. Refresh
                 // on every row, cell transition and worker's first partial row.
                 let cell = cells.cell_of(pos)?;
@@ -344,6 +365,14 @@ impl<'a> Reference<'a> {
         }
         self.frames = Some(Arc::new(frames::Plan::new(&self.system.kinematics)?));
         Ok(self)
+    }
+    /// Search-space upper endpoint in the selected arithmetic convention.
+    pub fn search_end(&self) -> Vec3 {
+        if self.ranks.is_some() {
+            strict_end(&self.system.search_box)
+        } else {
+            self.system.search_box.max_corner()
+        }
     }
     pub fn cpp_atom_ranks(&self) -> Option<&[usize]> {
         self.ranks.as_deref()
@@ -514,7 +543,7 @@ impl<'a> Reference<'a> {
         }
         let mut ordered = 0.;
         let lo = sys.search_box.min_corner();
-        let range = sys.search_box.max_corner() - lo;
+        let range = self.search_end() - lo;
         let factor = [range.x, range.y, range.z];
         let factor: [f64; 3] = std::array::from_fn(|i| (self.nodes[i] - 1) as f64 / factor[i]);
         let mut near = Vec::new();

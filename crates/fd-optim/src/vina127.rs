@@ -250,7 +250,7 @@ fn mutate(
 fn initial(model: &Reference<'_>, master: &mut Stream) -> Result<(Pose, Stream), EvalError> {
     let sys = model.system();
     let lo = sys.search_box.min_corner();
-    let hi = sys.search_box.max_corner();
+    let hi = model.search_end();
     let mut rng = Stream::new(master.index(1_000_001));
     let pose = Pose {
         translation: Vec3::new(
@@ -573,7 +573,7 @@ fn finish(
                     &m.eval.coords,
                     heavy,
                     bounds.min_corner(),
-                    bounds.max_corner(),
+                    model.search_end(),
                 )
             } else {
                 m.eval.penalty == 0.
