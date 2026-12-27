@@ -645,6 +645,19 @@ impl<'a> MicrobatchAssembler<'a> {
     }
 }
 
+/// Independently counted scheduler state. One running batch normally owns
+/// both a device slot and a grid pin: the counters are not additive. Idle
+/// cached grids are not pins. This does not measure CUDA driver allocations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SchedulerUsage {
+    pub unfinished: usize,
+    pub running_batches: usize,
+    pub occupied_slots: usize,
+    pub grid_pins: usize,
+    pub pending_loads: usize,
+    pub work_bytes: u128,
+}
+
 /// Single-owner runtime driven by events supplied by the caller.
 #[derive(Debug)]
 pub struct StreamingPipeline {
@@ -1267,6 +1280,27 @@ impl StreamingPipeline {
 
     pub fn resources(&self) -> ResourceUsage {
         self.credits.usage
+    }
+
+    /// Snapshot at an owner boundary, not in the dispatch hot path.
+    pub fn scheduler_usage(&self) -> SchedulerUsage {
+        let mut usage = SchedulerUsage {
+            unfinished: self.ledger.unfinished,
+            running_batches: self.batches.len(),
+            ..Default::default()
+        };
+        for device in self.router.devices.values() {
+            usage.occupied_slots += device.occupied_slots;
+            usage.work_bytes += u128::from(device.work_bytes);
+            for entry in device.cache.entries.values() {
+                match &entry.state {
+                    GridState::Ready { pins, .. } => usage.grid_pins += pins,
+                    GridState::Loading(_) => usage.pending_loads += 1,
+                    GridState::Failed | GridState::Unloaded => {}
+                }
+            }
+        }
+        usage
     }
 
     /// Enable monotonic wall timing before any work becomes eligible. This

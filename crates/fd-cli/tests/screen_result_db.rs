@@ -309,8 +309,14 @@ fn recovery_profile_counts_barriers_without_changing_results_or_resume_identity(
     let batch = |dir: &Path| fs::read_to_string(dir.join("batch_manifest.json")).unwrap();
     assert!(!batch(&plain).contains("recovery_profile"));
     assert!(!batch(&plain).contains("ready_wait"));
+    assert!(!batch(&plain).contains("scheduler_drain"));
     let profile = batch(&timed);
     assert!(profile.contains("\"ready_wait_attempts\": 1,"));
+    assert!(profile.contains("\"scheduler_drain_samples\": 1,"));
+    assert!(profile.contains(concat!(
+        "\"scheduler_drain_max\": {\"unfinished\": 0, \"running_batches\": 0, ",
+        "\"occupied_slots\": 0, \"grid_pins\": 0, \"pending_loads\": 0, \"work_bytes\": 0}"
+    )));
     let wait = profile
         .split_once("\"max_ready_wait_ms\": ")
         .unwrap()

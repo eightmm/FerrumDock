@@ -134,6 +134,7 @@ fn terminal(p: &StreamingPipeline, id: u64, status: TerminalStatus) {
 
 fn drained(p: &StreamingPipeline) {
     assert!(p.is_drained());
+    assert_eq!(p.scheduler_usage(), Default::default());
     assert_eq!(usage(p), (0, 0, 0, 0, 0));
 }
 
@@ -926,6 +927,12 @@ fn cancellation_keeps_prep_device_grid_and_writer_credits_until_safe_ack() {
         terminal(&p, 3, TerminalStatus::Cancelled);
         assert!(p.ledger().attempts(TaskId(3)).is_empty());
         assert_eq!(usage(&p), (3, 76, 16, 2, 24));
+        let active_usage = p.scheduler_usage();
+        assert_eq!(active_usage.unfinished, 3);
+        assert_eq!(active_usage.running_batches, 1);
+        assert_eq!(active_usage.grid_pins, 1);
+        assert_eq!(active_usage.occupied_slots, 1);
+        assert!(active_usage.work_bytes > 0);
         assert!(p.invalidate_grid(3, "a").is_err());
         assert!(!p.is_drained());
 
@@ -941,6 +948,8 @@ fn cancellation_keeps_prep_device_grid_and_writer_credits_until_safe_ack() {
             assert!(finish(&mut p, &active).is_empty());
         }
         terminal(&p, 4, TerminalStatus::Cancelled);
+        assert_eq!(p.scheduler_usage().grid_pins, 0);
+        assert_eq!(p.scheduler_usage().unfinished, 1);
         assert_eq!(usage(&p), (1, 20, 0, 1, 12));
         assert_eq!(p.ledger().terminal(TaskId(5)), None);
         assert!(!p.is_drained());
@@ -1035,7 +1044,9 @@ fn pending_grid_is_drained_by_ack_or_confirmed_device_teardown() {
     let retired = p.start_grid_load(7, "a", 16).unwrap();
     p.cancel();
     assert!(!p.is_drained());
+    assert_eq!(p.scheduler_usage().pending_loads, 2);
     p.finish_grid_load(acked, Ok(()), 1).unwrap();
+    assert_eq!(p.scheduler_usage().pending_loads, 1);
     assert!(!p.is_drained());
     p.fail_device(7).unwrap();
     drained(&p);

@@ -3,6 +3,7 @@ from pathlib import Path
 import argparse
 import collections
 import json
+import math
 import os
 import re
 import selectors
@@ -37,6 +38,20 @@ def private_receptors(tasks, root):
         folder.mkdir(parents=True)
         for name in ('receptor.fdmol', 'receptor.pdbqt', 'box.json'):
             shutil.copyfile(REPO/'fixtures/pdb_complexes'/folder.name/name, folder/name)
+
+
+def validate_drain(m, count):
+    samples = m.get('scheduler_drain_samples')
+    peaks = m.get('scheduler_drain_max')
+    keys = {'unfinished', 'running_batches', 'occupied_slots', 'grid_pins', 'pending_loads', 'work_bytes'}
+    require(type(samples) is int and samples > 0 and isinstance(peaks, dict) and peaks.keys() == keys
+            and all(type(v) is int and v == 0 for v in peaks.values()), 'missing or nonempty scheduler drain')
+    reused, attempts = m.get('verified_tasks_reused'), m.get('ready_wait_attempts')
+    wait = m.get('max_ready_wait_ms')
+    require(type(reused) is int and 0 <= reused < count and type(attempts) is int
+            and attempts == count - reused and type(wait) in (int, float) and math.isfinite(wait)
+            and wait >= 0 and 'ready_wait_reason' not in m, 'missing ready wait or unexpected dispatch count')
+    return dict(samples=samples, attempts=attempts, max_ready_wait_ms=wait)
 
 
 def validate_execution(m, events, backend, count):
@@ -107,6 +122,7 @@ def main():
     p.add_argument('--count', type=int, default=256)
     p.add_argument('--backend', choices=('cpu', 'cuda'), default='cpu')
     p.add_argument('--multi-overlap', action='store_true', help='four interleaved private receptor copies and mutation probes')
+    p.add_argument('--require-drain', action='store_true', help='require measured scheduler drains and one dispatch per fresh task')
     args = p.parse_args()
     out, library, fd, reader = [v.resolve() for v in (args.out, args.library, args.binary, args.reader)]
     out.mkdir()
@@ -128,7 +144,10 @@ def main():
         if args.backend == 'cpu':
             flags.extend(['--verify-overlap', '4', '--profile-stages'])
         flags.extend(['--verify-overlap-receptors', '4'])
-    atomic_json(out/'plan.json', dict(binary=digest(fd), manifest=digest(manifest), reader=digest(reader),
+    if args.require_drain and '--profile-stages' not in flags:
+        flags.append('--profile-stages')
+    drains = {}
+    atomic_json(out/'plan.json', dict(binary=digest(fd), require_drain=args.require_drain, manifest=digest(manifest), reader=digest(reader),
                 library=digest(library/'pack/prepared-library.pack'), flags=flags, script=digest(__file__)))
 
     def run(name, folder, src=manifest, expected=0, *, limit=False, diagnostic=None):
@@ -182,6 +201,8 @@ def main():
         m = json.loads((folder/'batch_manifest.json').read_text())
         events = journal(folder)
         validate_execution(m, events, args.backend, args.count)
+        if args.require_drain:
+            drains[folder.name] = validate_drain(m, args.count)
         require([t['task_id'] for t in m['tasks']] == ids and [t['seed'] for t in m['tasks']] ==
                 [t['seed'] for t in tasks], 'order or seed drift')
         if args.multi_overlap:
@@ -226,6 +247,8 @@ def main():
     run('file-limit-recovery', limited)
     recovered = json.loads((limited/'batch_manifest.json').read_text())
     validate_execution(recovered, journal(limited), args.backend, args.count)
+    if args.require_drain:
+        drains[limited.name] = validate_drain(recovered, args.count)
     require(digest(limited/'results.parquet') == recovered['result_db_sha256'] and
             [t['task_id'] for t in recovered['tasks']] == ids, 'restored DB digest or order drift')
     restored = subprocess.check_output([reader, str(args.count)], cwd=limited)
@@ -233,7 +256,8 @@ def main():
     atomic_json(out/'summary.json', dict(count=args.count, progress=n, reused=len(commits),
                 same_physical_order=outputs[0] == outputs[1], identical_per_id=True, retries=len(open_ids),
                 same_manifest_order=True, rejection_checks=7 if args.multi_overlap else 4,
-                multi_overlap=args.multi_overlap, recovered_efbig=True, backend=args.backend))
+                multi_overlap=args.multi_overlap, recovered_efbig=True, backend=args.backend,
+                **({'scheduler_drains': drains} if args.require_drain else {})))
     print((out/'summary.json').read_text())
 
 

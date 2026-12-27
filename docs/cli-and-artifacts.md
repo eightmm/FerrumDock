@@ -442,6 +442,14 @@ not contribute. With no dispatch, the maximum is null with `ready_wait_reason`
 `no-dispatched-attempts`. These are invocation statistics, not per-wave drain
 proof. Timing does not supply the scheduler's logical deadline clock.
 
+`scheduler_drain_samples` counts scheduler exits observed with profiling.
+`scheduler_drain_max` gives the largest remaining unfinished task count,
+running batch count, occupied device slots, grid pins, pending grid loads
+and charged device work bytes across those exits. Zero samples yield null
+with `scheduler_drain_reason`. The counters overlap: a running batch owns a
+slot and grid pin. These are owner-side scheduler counts, not CUDA driver
+allocations, in-flight peaks, idle cached grids or proof of process teardown.
+
 With `--resume --profile-stages`, `recovery_profile` adds per-invocation
 `count` and cumulative `ms` for sampled operations, not prior replayed work.
 `journal_{intent,observe,seal,commit}_sync` time only event-file `sync_all`

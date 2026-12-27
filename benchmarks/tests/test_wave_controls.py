@@ -11,7 +11,7 @@ from journal_memory import attempt as measure_journal
 from compare_reuse import compare_builds
 from overlap_pairs import order, validate_receipt
 from cpu_cache_pairs import paired
-from recovery_wave import by_task, private_receptors, validate_execution
+from recovery_wave import by_task, private_receptors, validate_drain, validate_execution
 from recover_scale import prefix
 from soak_report import matched_plans, memory, progress_counts
 from speed55 import signature
@@ -192,6 +192,21 @@ class WaveControls(unittest.TestCase):
                     self.assertEqual(digest(src), digest(folder/name))
             with self.assertRaises(FileExistsError):
                 private_receptors(tasks, root)
+
+    def test_recovery_requires_measured_drains_and_fresh_dispatches(self):
+        peaks = dict(unfinished=0, running_batches=0, occupied_slots=0, grid_pins=0, pending_loads=0, work_bytes=0)
+        valid = dict(scheduler_drain_samples=1, scheduler_drain_max=peaks, verified_tasks_reused=2,
+                     ready_wait_attempts=3, max_ready_wait_ms=1.2)
+        self.assertEqual(validate_drain(valid, 5)['attempts'], 3)
+        for key in peaks:
+            for bad in (1, False, None):
+                with self.assertRaises(ValueError):
+                    validate_drain(dict(valid, scheduler_drain_max={**peaks, key: bad}), 5)
+        for change in (dict(scheduler_drain_samples=0), dict(scheduler_drain_max={}),
+                       dict(ready_wait_attempts=5), dict(max_ready_wait_ms=float('nan')),
+                       dict(max_ready_wait_ms=False), dict(max_ready_wait_ms=-1)):
+            with self.assertRaises(ValueError):
+                validate_drain({**valid, **change}, 5)
 
     def test_recovery_rejects_fallback_and_leaked_credits(self):
         accounting = dict(completed=2, tasks_total=2, pipeline_drained=True, credits_released=True,

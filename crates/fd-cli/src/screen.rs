@@ -1731,6 +1731,8 @@ struct Stats {
     workspace_oom_splits: usize,
     slot_refills: usize,
     ready_bypasses: usize,
+    drain_samples: usize,
+    drain_max: fd_optim::streaming::SchedulerUsage,
     ready_wait_attempts: u64,
     max_ready_wait: Duration,
     peak_pending: usize,
@@ -3738,6 +3740,8 @@ fn drive_loop(
         && usage.output_items == 0
         && usage.output_bytes == 0;
     if let Some((attempts, max)) = pipeline.ready_wait() {
+        stats.drain_samples = 1;
+        stats.drain_max = pipeline.scheduler_usage();
         stats.ready_wait_attempts = attempts;
         stats.max_ready_wait = max;
     }
@@ -3808,6 +3812,15 @@ fn add_stats(total: &mut Stats, source: &Stats) {
     total.peak_workspace_bytes = total.peak_workspace_bytes.max(source.peak_workspace_bytes);
     total.slot_refills += source.slot_refills;
     total.ready_bypasses += source.ready_bypasses;
+    total.drain_samples += source.drain_samples;
+    let dst = &mut total.drain_max;
+    let src = source.drain_max;
+    dst.unfinished = dst.unfinished.max(src.unfinished);
+    dst.running_batches = dst.running_batches.max(src.running_batches);
+    dst.occupied_slots = dst.occupied_slots.max(src.occupied_slots);
+    dst.grid_pins = dst.grid_pins.max(src.grid_pins);
+    dst.pending_loads = dst.pending_loads.max(src.pending_loads);
+    dst.work_bytes = dst.work_bytes.max(src.work_bytes);
     total.ready_wait_attempts += source.ready_wait_attempts;
     total.max_ready_wait = total.max_ready_wait.max(source.max_ready_wait);
     total.packed_tasks += source.packed_tasks;
@@ -4625,6 +4638,17 @@ fn write_batch_json(
     );
     let _ = writeln!(out, "  \"total_ms\": {:.3},", finite(total_ms));
     if cfg.profile_stages {
+        out.json_field(2, "scheduler_drain_samples", s.drain_samples);
+        if s.drain_samples > 0 {
+            let d = s.drain_max;
+            let _ = writeln!(out, concat!(
+                "  \"scheduler_drain_max\": {{\"unfinished\": {}, \"running_batches\": {}, ",
+                "\"occupied_slots\": {}, \"grid_pins\": {}, \"pending_loads\": {}, \"work_bytes\": {}}},"),
+                d.unfinished, d.running_batches, d.occupied_slots, d.grid_pins, d.pending_loads, d.work_bytes);
+        } else {
+            out.json_field(2, "scheduler_drain_max", "null");
+            out.json_field(2, "scheduler_drain_reason", "\"no-scheduler-samples\"");
+        }
         out.json_field(2, "ready_wait_attempts", s.ready_wait_attempts);
         if s.ready_wait_attempts > 0 {
             out.json_field(
