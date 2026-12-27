@@ -7,6 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'empirical_scoring'))
 from compare_overlap import compare
+from journal_memory import attempt as measure_journal
 from compare_reuse import compare_builds
 from overlap_pairs import order, validate_receipt
 from cpu_cache_pairs import paired
@@ -96,6 +97,17 @@ class WaveControls(unittest.TestCase):
             signature([line, line.replace('a', 'b'), line], {'a'})
         with self.assertRaises(ValueError):
             signature([], {'a'})
+
+    @unittest.skipUnless(Path('/usr/bin/time').is_file(), 'GNU time is required for RSS probes')
+    def test_journal_probe_requires_specific_post_load_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root/'probe'
+            for tag, rc, message in [('success', 0, 'done'), ('corrupt', 1, 'journal digest mismatch')]:
+                exe.write_text(f'#!/bin/sh\necho "{message}" >&2\nexit {rc}\n')
+                exe.chmod(0o700)
+                with self.assertRaisesRegex(ValueError, 'unexpected outcome'):
+                    measure_journal(exe, root, root, tag)
 
     def test_soak_uses_elapsed_time_and_preserves_missing_samples(self):
         rows = [dict(elapsed_s=str(i+0.5), rss_kib=str(1024*(i+1)), vram_mib='900') for i in range(20)]

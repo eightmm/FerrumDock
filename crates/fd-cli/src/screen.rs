@@ -5235,7 +5235,13 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
                         .terminal(task.ordinal)
                         .filter(|r| r.id == task.id)
                         .ok_or_else(|| exec_err("retry source task mismatch"))?;
-                    if row.record.string("status").map_err(exec_err)? == "failed" {
+                    if row
+                        .record()
+                        .map_err(exec_err)?
+                        .string("status")
+                        .map_err(exec_err)?
+                        == "failed"
+                    {
                         task.ordinal = retry.len();
                         retry.push(task);
                     }

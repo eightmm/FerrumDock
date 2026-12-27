@@ -350,10 +350,10 @@ pub(super) fn resume(
         if !row.has_artifacts() {
             continue;
         }
-        let obj = &journal
+        let obj = journal
             .terminal(ordinal)
             .ok_or("missing sealed row")?
-            .record;
+            .record()?;
         let len = obj.usize("db_length")?;
         if !(32..=MAX_ROW_BYTES + 32).contains(&len) {
             return Err("invalid database checkpoint length".into());

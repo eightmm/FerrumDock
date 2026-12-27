@@ -491,12 +491,32 @@ pub(super) struct Terminal {
     pub ordinal: usize,
     pub id: String,
     pub attempt: usize,
-    pub record: Object,
+    record: TerminalRecord,
+    completed: bool,
     seal_digest: Digest256,
     artifacts: Vec<Artifact>,
 }
 
+// A DB commit is validated eagerly, but its per-field JSON allocations
+// are only needed again for recovery. Keep the exact event bytes, not a
+// reserialization (which could change number types or escaped strings).
+#[derive(Clone)]
+enum TerminalRecord {
+    Parsed(Object),
+    Database(Box<str>),
+}
+
 impl Terminal {
+    pub(super) fn record(&self) -> Result<std::borrow::Cow<'_, Object>> {
+        use std::borrow::Cow;
+        match &self.record {
+            TerminalRecord::Parsed(record) => Ok(Cow::Borrowed(record)),
+            TerminalRecord::Database(raw) => {
+                Ok(Cow::Owned(Object::parse(raw)?.take_object("record")?))
+            }
+        }
+    }
+
     fn names(record: &Object, plan: &Plan) -> Result<&'static [&'static str]> {
         let names: &'static [&str] =
             match (record.string("status")?, record.string("failure_kind")?) {
@@ -578,7 +598,8 @@ impl State {
         })
     }
 
-    fn apply(&mut self, mut event: Object, event_digest: Digest256) -> Result<()> {
+    fn apply(&mut self, raw: &str, event_digest: Digest256) -> Result<()> {
+        let mut event = Object::parse(raw)?;
         if self.finalized.is_some() {
             return Err("event follows finalized journal".into());
         }
@@ -596,7 +617,7 @@ impl State {
                     .as_ref()
                     .filter(|_| entry.committed)
                     .ok_or_else(|| "finalized journal has uncommitted tasks".to_owned())?;
-                expected_failed += usize::from(terminal.record.string("status")? != "completed");
+                expected_failed += usize::from(!terminal.completed);
             }
             if self.entries.len() != self.plan.len() || expected_failed != failed {
                 return Err("finalized journal task totals disagree with the shard plan".into());
@@ -663,7 +684,12 @@ impl State {
                         ordinal,
                         id: entry.id.clone(),
                         attempt,
-                        record,
+                        completed: record.string("status")? == "completed",
+                        record: if db_commit {
+                            TerminalRecord::Database(raw.into())
+                        } else {
+                            TerminalRecord::Parsed(record)
+                        },
                         seal_digest: event_digest,
                         artifacts: Artifact::decode_list(&event, names)?,
                     });
@@ -755,7 +781,7 @@ impl Object {
     }
 }
 
-fn parse_event(line: &str, sequence: u64, previous: Digest256) -> Result<(Object, Digest256)> {
+fn parse_event(line: &str, sequence: u64, previous: Digest256) -> Result<(&str, Digest256)> {
     let (_, raw) = line
         .split_once(",\"event\":")
         .ok_or_else(|| "malformed screen journal line".to_owned())?;
@@ -768,7 +794,7 @@ fn parse_event(line: &str, sequence: u64, previous: Digest256) -> Result<(Object
             "journal digest or sequence mismatch at event {sequence}"
         ));
     }
-    Ok((Object::parse(raw)?, digest))
+    Ok((raw, digest))
 }
 
 fn frame(event: &str, sequence: u64, previous: Digest256) -> (String, Digest256) {
@@ -829,7 +855,8 @@ impl Journal {
             if let Some(state) = &mut state {
                 state.apply(event, digest).map_err(|e| fs_error(&path, e))?;
             } else {
-                state = Some(State::new(&event).map_err(|e| fs_error(&path, e))?);
+                let header = Object::parse(event).map_err(|e| fs_error(&path, e))?;
+                state = Some(State::new(&header).map_err(|e| fs_error(&path, e))?);
             }
             bytes += len;
             sequence += 1;
@@ -1091,7 +1118,7 @@ impl Journal {
             if line.len() as u64 > LIMIT {
                 return Err("screen journal event exceeds size limit".into());
             }
-            self.state.apply(Object::parse(&raw)?, digest)?;
+            self.state.apply(&raw, digest)?;
             self.file
                 .write_all(line.as_bytes())
                 .map_err(|e| fs_error(&self.root.join(JOURNAL), e))?;
@@ -1632,7 +1659,7 @@ pub(super) fn merge(roots: &[PathBuf], destination: &Path) -> Result<usize> {
             let source = &sources[row.payload];
             let entry = &source.state.entries[&row.manifest_index];
             let terminal = entry.sealed.as_ref().expect("verified terminal row");
-            failed += usize::from(terminal.record.string("status")? != "completed");
+            failed += usize::from(!terminal.completed);
             let work = entry
                 .attempts
                 .iter()
@@ -1640,7 +1667,7 @@ pub(super) fn merge(roots: &[PathBuf], destination: &Path) -> Result<usize> {
                 .collect::<Vec<_>>()
                 .join(",");
             record.clear();
-            write_object(&mut record, &terminal.record.0);
+            write_object(&mut record, &terminal.record()?.0);
             writeln!(
                 file, "{{\"ordinal\":{},\"task_id\":{},\"attempt\":{},\"origin_run_id\":{},\"origin_shard_index\":{},\"origin_journal_head_sha256\":\"{}\",\"attempt_work\":[{work}],\"record\":{},\"artifacts\":[{}]}}",
                 terminal.ordinal, json_escape(&terminal.id), terminal.attempt,
@@ -1741,7 +1768,7 @@ mod tests {
             refinement_complete: true,
         };
         let records = TASKS.map(|(_, id)| {
-            format!(r#"{{"task_id":"{id}","status":"failed","failure_kind":"test"}}"#)
+            format!(r#"{{"task_id":"{id}","status":"failed","failure_kind":"test","message":"x\n\"quoted\"","exact":9007199254740993,"score":-0.0}}"#)
         });
         for point in [None, Some("before_db_commit_sync"), Some("after_commit")] {
             let tmp = Scratch::new("fd-db-group");
@@ -1785,7 +1812,19 @@ mod tests {
                 fs::write(&file, &text[..text.len() - 1 - tail.len() / 2]).unwrap();
             }
             let replay = Journal::open(&tmp.0, &plan, &TASKS).unwrap();
-            assert!(replay.terminal(0).is_some());
+            let first = replay.terminal(0).unwrap();
+            assert!(matches!(first.record, TerminalRecord::Database(_)));
+            assert!(!first.completed);
+            let decoded = first.record().unwrap();
+            assert_eq!(decoded.string("status").unwrap(), "failed");
+            assert_eq!(decoded.string("message").unwrap(), "x\n\"quoted\"");
+            assert!(matches!(
+                decoded.get("exact"),
+                Ok(Json::Uint(9007199254740993))
+            ));
+            assert!(
+                matches!(decoded.get("score"), Ok(Json::Number(n)) if n.to_bits() == (-0.0_f64).to_bits())
+            );
             assert_eq!(replay.terminal(1).is_some(), !before);
             if before {
                 assert_eq!(replay.next_attempt(1), 2);

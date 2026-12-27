@@ -870,7 +870,7 @@ fn sealed_task(
         .terminal(ordinal)
         .ok_or("sealed canonical task has no committed terminal")?;
     let dir = journal.verified_task_dir(terminal)?;
-    let record = &terminal.record;
+    let record = terminal.record()?;
     let status = record.string("status")?;
     parquet::read_task(
         &dir,
@@ -889,7 +889,7 @@ fn sealed_task(
                 .collect(),
             preflight,
         },
-        decode_sizes(record)?,
+        decode_sizes(&record)?,
     )
 }
 
@@ -1029,7 +1029,7 @@ fn encode(row: &TaskRecord, device: Option<i32>, sizes: Option<&Sizes>) -> Strin
 }
 
 pub(super) fn decode(terminal: &journal::Terminal) -> Result<(TaskRecord, Option<i32>), String> {
-    let obj = &terminal.record;
+    let obj = terminal.record()?;
     let float =
         |key| json_f64(obj.get(key)?).ok_or_else(|| format!("invalid journal number {key}"));
     let opt_usize = |key| match obj.get(key)? {
