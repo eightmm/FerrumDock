@@ -20,6 +20,14 @@ class TraceAuditTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             first_difference(events[:-2],events)
 
+    def test_serialized_origin_difference_below_pose_threshold(self):
+        state = [0.,0.,0.,0.,1.,1.,0.,0.,0.]
+        events = [('init',state)]+[('trial',state),('hunt',state)]*16
+        changed = events.copy()
+        changed[0] = ('init',[*state[:4],1.0000000000000002,*state[5:]])
+        self.assertNotIn('event',first_difference(events,changed))
+        self.assertEqual(first_difference(events,changed,exact=True)['stage'],'init')
+
     def test_allow_only_explicit_dock_timing_footer(self):
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)/'trace'

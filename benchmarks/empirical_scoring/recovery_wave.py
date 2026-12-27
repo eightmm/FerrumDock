@@ -18,6 +18,10 @@ from compare_engines import digest, atomic_json
 from run_throughput_bench import require, REPO
 
 
+REQUEST_MISMATCH = 'screen resume request or shard digest mismatch'
+FINAL_FILES = ('journal.jsonl', 'results.parquet', 'batch_summary.tsv', 'batch_manifest.json')
+
+
 CUDA_FLAGS = ('--backend cuda --scoring vina --optimizer opt00 --search-strategy mc --seed 42 --num-modes 9 '
               '--profile-stages --output-worker --max-inflight 32 --result-db --store-modes 3 --resume '
               '--device-ordinal 0 --resident-mc --ordered-pair-gradients --mc-steps 15 --exhaustiveness 1024 '
@@ -115,6 +119,37 @@ def by_task(data, ids):
     return result
 
 
+def probe_requests(run, manifest, resumed, interrupted_hash):
+    # Start both probes from the same full checkpoint, including any torn tail.
+    data = json.loads(manifest.read_text())
+    tasks = data['tasks']
+    require(len(tasks) >= 2, 'need two tasks for order probe')
+    seed = tasks[0]['seed']
+    changed = int(seed) ^ 1  # Stay in range even at the maximum u64 seed.
+    seeded = [dict(tasks[0], seed=str(changed) if isinstance(seed, str) else changed), *tasks[1:]]
+    reordered = [tasks[1], tasks[0], *tasks[2:]]
+    for name, roster in (('reject-changed-seed', seeded), ('reject-task-order', reordered)):
+        src = manifest.with_name(name + '.json')
+        atomic_json(src, dict(data, tasks=roster))
+        folder = resumed.with_name(name)
+        shutil.copytree(resumed, folder)
+        require(digest(folder/'journal.jsonl') == interrupted_hash, f'{name}: wrong copied journal')
+        try:
+            run(name, folder, src, expected=None, diagnostic=REQUEST_MISMATCH)
+        finally:
+            require(digest(folder/'journal.jsonl') == interrupted_hash, f'{name}: modified copied journal')
+            require(digest(resumed/'journal.jsonl') == interrupted_hash, f'{name}: modified original journal')
+        require(not (folder/'batch_manifest.json').exists(), f'{name}: unexpectedly finalized')
+
+
+def verify_finalized_resume(run, resumed):
+    before = {name: digest(resumed/name) for name in FINAL_FILES}
+    run('sealed', resumed)
+    for name, expected in before.items():
+        require(digest(resumed/name) == expected, f'finalized resume modified {name}')
+    return before
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for field in ('binary', 'library', 'reader', 'out'):
@@ -122,6 +157,8 @@ def main():
     p.add_argument('--count', type=int, default=256)
     p.add_argument('--backend', choices=('cpu', 'cuda'), default='cpu')
     p.add_argument('--multi-overlap', action='store_true', help='four interleaved private receptor copies and mutation probes')
+    p.add_argument('--negative-probes', action='store_true',
+                   help='reject changed task seed and order on separate copies of the interrupted output')
     p.add_argument('--require-drain', action='store_true', help='require measured scheduler drains and one dispatch per fresh task')
     args = p.parse_args()
     out, library, fd, reader = [v.resolve() for v in (args.out, args.library, args.binary, args.reader)]
@@ -147,7 +184,8 @@ def main():
     if args.require_drain and '--profile-stages' not in flags:
         flags.append('--profile-stages')
     drains = {}
-    atomic_json(out/'plan.json', dict(binary=digest(fd), require_drain=args.require_drain, manifest=digest(manifest), reader=digest(reader),
+    atomic_json(out/'plan.json', dict(binary=digest(fd), require_drain=args.require_drain,
+                negative_probes=args.negative_probes, manifest=digest(manifest), reader=digest(reader),
                 library=digest(library/'pack/prepared-library.pack'), flags=flags, script=digest(__file__)))
 
     def run(name, folder, src=manifest, expected=0, *, limit=False, diagnostic=None):
@@ -179,6 +217,9 @@ def main():
     require(n <= len(commits) < args.count and len(set(commits)) == len(commits), 'bad commit prefix')
     open_ids = {e['task_id'] for e in before if e['kind'] == 'intent'} - set(commits)
     shutil.copyfile(resumed/'journal.jsonl', out/'interrupted.jsonl')
+    interrupted_hash = digest(out/'interrupted.jsonl')
+    if args.negative_probes:
+        probe_requests(run, manifest, resumed, interrupted_hash)
     if args.multi_overlap:
         # Change only freshly copied files, never the repository fixtures. Probe
         # one different path per type and restore before the genuine restart.
@@ -189,8 +230,8 @@ def main():
             try:
                 path.write_bytes(original[:-1] + b' ')
                 run('reject-changed-'+name, resumed, expected=None,
-                    diagnostic='screen resume request or shard digest mismatch')
-                require(digest(resumed/'journal.jsonl') == digest(out/'interrupted.jsonl'),
+                    diagnostic=REQUEST_MISMATCH)
+                require(digest(resumed/'journal.jsonl') == interrupted_hash,
                         'mismatched resume modified journal')
             finally:
                 path.write_bytes(original)
@@ -222,13 +263,19 @@ def main():
     # Physical Parquet row groups follow completion order. Require exact logical
     # order in both batch manifests above, and exact per-ID payloads here.
     require(by_task(outputs[0], ids) == by_task(outputs[1], ids), 'per-task rank/effort drift')
-    run('sealed', resumed)
+    finalized_hashes = verify_finalized_resume(run, resumed)
     for filename in ('journal.jsonl', 'results.parquet'):
         folder = out / ('corrupt-' + filename)
         shutil.copytree(resumed, folder)
         path = folder / filename
         content = bytearray(path.read_bytes())
-        content[len(content)//2] ^= 1
+        if filename == 'journal.jsonl':
+            # Keep the framing valid so the digest check sees the corruption.
+            marker = b'"sha256":"'
+            offset = content.index(marker) + len(marker)
+            content[offset] = ord('1') if content[offset] == ord('0') else ord('0')
+        else:
+            content[len(content)//2] ^= 1
         path.write_bytes(content)
         run('reject-'+filename, folder, expected=None, diagnostic='journal digest or sequence mismatch'
             if filename == 'journal.jsonl' else 'published result database digest mismatch')
@@ -255,7 +302,9 @@ def main():
     require(by_task(restored, ids) == by_task(outputs[1], ids), 'write failure recovery drift')
     atomic_json(out/'summary.json', dict(count=args.count, progress=n, reused=len(commits),
                 same_physical_order=outputs[0] == outputs[1], identical_per_id=True, retries=len(open_ids),
-                same_manifest_order=True, rejection_checks=7 if args.multi_overlap else 4,
+                same_manifest_order=True, rejection_checks=4 + 3*args.multi_overlap + 2*args.negative_probes,
+                negative_probes=args.negative_probes, interrupted_journal_sha256=interrupted_hash,
+                finalized_resume_idempotent=True, finalized_sha256=finalized_hashes,
                 multi_overlap=args.multi_overlap, recovered_efbig=True, backend=args.backend,
                 **({'scheduler_drains': drains} if args.require_drain else {})))
     print((out/'summary.json').read_text())

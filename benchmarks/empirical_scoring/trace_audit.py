@@ -10,7 +10,7 @@ from strict_panel import atomic_json, digest, require, parse_poses
 from vina127_trace import read, pose_delta
 
 
-def first_difference(cpp, rust):
+def first_difference(cpp, rust, *, exact=False):
     for events in (cpp,rust):
         require(re.fullmatch(r'init(?:trialhunt(?:save)?){16}', ''.join(k for k,_ in events)),
                 'incomplete 16-proposal prefix')
@@ -18,7 +18,9 @@ def first_difference(cpp, rust):
     for i, ((stage, a),(other,b)) in enumerate(zip(cpp,rust)):
         step += stage == 'trial'
         delta = pose_delta(a,b)
-        if stage != other or a[:2] != b[:2] or delta > 1e-12:
+        # Raw serialized values include the observer's relative-to-absolute
+        # origin conversion. An ULP here is not proof of an RNG mismatch.
+        if stage != other or a[:2] != b[:2] or (a != b if exact else delta > 1e-12):
             return dict(event=i, proposal=step, stage=stage, native_stage=other,
                         cpp_calls=int(a[0]), rust_calls=int(b[0]), cpp_energy=a[1], rust_energy=b[1],
                         max_pose_delta=delta)
@@ -57,7 +59,9 @@ def analyze(full, traces):
         rust, _ = read(traces/f'{t}.observed.stderr',False,dock_only=True)
         require(len(cpp)==len(rust)==8,'missing chain')
         for i, (left,right) in enumerate(zip(cpp,rust,strict=True)):
-            chains.append(dict(target=t,chain=i,**first_difference(left,right)))
+            raw = first_difference(left, right, exact=True)
+            chains.append(dict(target=t,chain=i,**first_difference(left,right),
+                               **{'raw_'+k:v for k,v in raw.items()}))
         scores = [float(line) for line in (traces/f'{t}.cpp').read_text().splitlines() if line.strip()]
         wheel = [s for _,s in parse_poses(reference['reference'])]
         targets.append(dict(target=t,all_ranks_match=refs[t]['all_match'],cpu_trace_exact=True,
@@ -80,6 +84,7 @@ if __name__=='__main__':
             writer.writeheader()
             writer.writerows(rows)
     report=dict(targets=len(targets),chains=len(chains),stages=Counter(r['stage'] for r in chains),
+                raw_stages=Counter(r['raw_stage'] for r in chains),
                 cpp_wheel_scores=sum(t['cpp_scores_match_wheel'] for t in targets),
                 full_calls_equal=sum(t['cpp_calls']==t['rust_calls'] for t in targets),
                 trace_plan=digest(args.traces/'plan.json'),trace_attempts=digest(args.traces/'attempts.jsonl'))
