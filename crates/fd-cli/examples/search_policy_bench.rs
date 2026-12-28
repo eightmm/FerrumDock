@@ -37,9 +37,9 @@ use fd_optim::mc_search::restart::{
     MultiEpochConfig, MultiEpochDiagnostics,
 };
 use fd_optim::mc_search::steric_bank::{
-    run_steric_bank_factorial_with_observer, run_steric_cooperative_re,
-    run_steric_cooperative_stalled_re8, run_steric_cooperative_with_lineage, StericBankCell,
-    STERIC_COOPERATIVE_V1,
+    run_steric_bank_factorial_with_observer, run_steric_cooperative_crossover_re8,
+    run_steric_cooperative_re, run_steric_cooperative_stalled_re8,
+    run_steric_cooperative_with_lineage, StericBankCell, STERIC_COOPERATIVE_V1,
 };
 use fd_optim::mc_search::{
     derive_stream_rng, optimize_pose_local_counted, CandidatePose, CountedLocalOptResult,
@@ -101,6 +101,7 @@ const NATIVE_CSA_CHUNK_ROUNDS: usize = 8;
 enum ReChange {
     Every(usize),
     Stalled,
+    Crossover,
     SoftPercent([u8; 3]),
     TemperatureTenths(u8),
 }
@@ -110,6 +111,7 @@ const RE_ARMS: &[(&str, ReChange)] = &[
     ("coop_re16", ReChange::Every(16)),
     ("coop_re32", ReChange::Every(32)),
     ("coop_stalled_re8", ReChange::Stalled),
+    ("coop_csa_re8", ReChange::Crossover),
     ("coop_re2", ReChange::Every(2)),
     ("coop_re4", ReChange::Every(4)),
     ("coop_re8_weak", ReChange::SoftPercent([90, 80, 70])),
@@ -300,7 +302,7 @@ impl Options {
                      --arms factorial_h0,factorial_h1,factorial_s0,factorial_s1\n\
                      Append ,steric-cooperative-v1 to compare checkpoint promotion against S1.\n\
                      With both controls, append ,coop_re8,coop_re16,coop_re32 for research-only exchange.\n\
-                     With coop_re8: coop_stalled_re8,coop_re2,coop_re4,coop_re8_weak,coop_re8_strong,\n\
+                     With coop_re8: coop_csa_re8,coop_stalled_re8,coop_re2,coop_re4,coop_re8_weak,coop_re8_strong,\n\
                      coop_re8_nonlinear,coop_re8_cold,coop_re8_hot (one change per arm).\n\
                      Native CUDA CSA, fixed evaluation budgets only:\n\
                      --arms native_csa --cuda-device-ordinal 0\n\
@@ -2426,15 +2428,14 @@ fn run_one(
                 &capture,
                 Some(&cancel),
             )
-        } else if matches!(spec.arm, Arm::Exchange(_, ReChange::Stalled)) {
-            run_steric_cooperative_stalled_re8(
-                handles,
-                &promotion,
-                &cfg,
-                &valid,
-                &capture,
-                Some(&cancel),
-            )
+        } else if let Arm::Exchange(_, change @ (ReChange::Stalled | ReChange::Crossover)) =
+            spec.arm
+        {
+            let run = match change {
+                ReChange::Crossover => run_steric_cooperative_crossover_re8,
+                _ => run_steric_cooperative_stalled_re8,
+            };
+            run(handles, &promotion, &cfg, &valid, &capture, Some(&cancel))
         } else if let Some(interval) = spec.arm.exchange_interval() {
             run_steric_cooperative_re(
                 handles,
@@ -2898,6 +2899,11 @@ fn run_one(
         fb.number("fresh_restarts_applied", diag.fresh_restarts_applied);
         fb.number("soft_promotions_attempted", diag.soft_promotions_attempted);
         fb.number("soft_promotions_qualified", diag.soft_promotions_qualified);
+        if let Some(work) = diag.crossover {
+            fb.number("crossover_attempted", work.attempted);
+            fb.number("crossover_installed", work.installed);
+            fb.number("crossover_evaluations", work.evaluations);
+        }
         if let Some(skips) = diag.progress_skips {
             fb.number("progress_skips", skips);
         }
@@ -3875,6 +3881,10 @@ mod tests {
                 assert!(run.contains(&format!(r#""resolved_native_policy":"{}""#, arm.name())));
                 if let Some(n) = arm.exchange_interval() {
                     assert_eq!(evaluations(bank, "exchange_interval"), n.get());
+                    assert_eq!(
+                        bank.contains("crossover_attempted"),
+                        matches!(arm, Arm::Exchange(_, ReChange::Crossover))
+                    );
                     assert!(bank.contains(r#""lambdas":[1,"#));
                     assert!(bank.contains(r#""temperature_energy":"#));
                     assert_eq!(

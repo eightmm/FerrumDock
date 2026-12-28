@@ -661,6 +661,7 @@ fn write_cooperative_summary(
         || d.cell != fd_optim::StericBankCell::StericBank
         || !matches!(d.exchange_interval, 0 | 8)
         || d.progress_skips.is_some()
+        || d.crossover.is_some()
         || (d.exchange_interval == 0 && d.exchange_attempts != 0)
         || (d.exchange_interval == 8 && summary.transfers.is_none())
         || d.exchange_attempts.checked_mul(2) != Some(d.cross_joint_evaluations)
@@ -1807,6 +1808,7 @@ mod tests {
                 soft_promotions_qualified: 2,
                 exchange_interval: 0,
                 progress_skips: None,
+                crossover: None,
                 cross_joint_evaluations: 0,
                 cross_invalid_outcomes: 0,
                 exchange_attempts: 0,

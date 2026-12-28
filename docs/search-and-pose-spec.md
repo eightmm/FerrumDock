@@ -512,6 +512,27 @@ timer covers each contiguous block separately, so the second exploration
 epoch counts toward search time. The cooperative arm also pays for its
 lineage observer. Interpret timings with that overhead in mind.
 
+### Cooperative CSA crossover (CPU research, 2026-12-28)
+
+`search_policy_bench --arms factorial_s1,steric-cooperative-v1,coop_re8,coop_csa_re8`
+changes only the two fresh starts of the fixed RE/8 checkpoint. Freeze the two
+lowest-energy geometry-qualified hard bank members after promotion. Slot 0
+uses the first rigid frame with the second torsion vector; slot 4 takes the
+reciprocal child. The shared CSA operator transfers no energy. Missing parents,
+rigid ligands and identical torsion vectors preserve the original fresh starts.
+Slots 8 and 12 still receive unchanged bank donors. Hard local optimization,
+geometry checks and suffix quota charging are the same as for fresh starts.
+`crossover_attempted`, `crossover_installed` and `crossover_evaluations` are
+subsets of fresh-slot work, **not** extra calls or replica cross-evaluations.
+This is one checkpoint, not repeated CSA generations or cutoff annealing.
+No production preset, CUDA crossover or screening integration is implied.
+
+Two CPU pilot runs (10gs, 1xjd, 1tlp, 1hsg; seeds 42–44; cap 32768, local
+128) agreed on all non-timing run fields. Of 24 children, 16 were installed;
+2,213 child evaluations were included in 393,216 total per arm. Common Top-1
+and Top-9 were both 4/12 for both RE/8 arms. This is a replay and accounting
+check, not a quality or throughput win.
+
 ### Cooperative replica exchange (CPU research only)
 
 `search_policy_bench` accepts `--arms factorial_s1,steric-cooperative-v1,coop_re8,coop_re16,coop_re32`.

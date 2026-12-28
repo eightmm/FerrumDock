@@ -429,6 +429,16 @@ impl CsaBank {
     }
 }
 
+/// Both parents belong to the same ligand. A child has no inherited energy.
+pub(crate) fn crossover(frame: &Pose, partner: &Pose) -> Pose {
+    debug_assert_eq!(frame.torsions.len(), partner.torsions.len());
+    Pose {
+        translation: frame.translation,
+        orientation: frame.orientation,
+        torsions: partner.torsions.clone(),
+    }
+}
+
 fn mutate(
     pose: &Pose,
     rng_sel: &mut Pcg64,
@@ -932,11 +942,7 @@ fn run_csa<E: PoseSearchEvaluator + ?Sized>(
                     // Partner: any other member, uniformly.
                     let off = 1 + (val_rng.next_u64() as usize) % (bank_len - 1);
                     let partner = &bank.members()[(p + off) % bank_len].pose;
-                    Pose {
-                        translation: seed_pose.translation,
-                        orientation: seed_pose.orientation,
-                        torsions: partner.torsions.clone(),
-                    }
+                    crossover(seed_pose, partner)
                 } else {
                     mutate(seed_pose, &mut op_rng, &mut val_rng, search)?
                 };

@@ -131,6 +131,8 @@ pub struct StericBankDiagnostics {
     pub exchange_interval: usize,
     /// Present only for the stalled RE/8 experiment. Skips cost no evaluations.
     pub progress_skips: Option<usize>,
+    /// Subset of fresh-slot restarts in the experimental crossover policy only.
+    pub crossover: Option<CrossoverWork>,
     pub cross_joint_evaluations: usize,
     pub cross_invalid_outcomes: usize,
     pub exchange_attempts: usize,
@@ -169,6 +171,13 @@ pub struct StericWork {
 struct HardBank {
     csa: CsaBank,
     gradients: [(u64, f64); BANK_CAPACITY],
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CrossoverWork {
+    pub attempted: usize,
+    pub installed: usize,
+    pub evaluations: usize,
 }
 
 impl StericWork {
@@ -563,6 +572,30 @@ enum BankPolicy {
     Cooperative,
     Fixed(std::num::NonZeroUsize),
     Stalled8,
+    Crossover8,
+}
+
+/// RE/8 with reciprocal CSA children instead of the two fresh checkpoint starts.
+/// Children always pay for a hard local solve out of the receiving slot's quota.
+pub fn run_steric_cooperative_crossover_re8(
+    evaluators: [&dyn PoseSearchEvaluator; WIDTH],
+    promotion: &dyn PoseSearchEvaluator,
+    search: &SearchConfig,
+    geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    observe_hard: &dyn Fn(&CandidatePose),
+    cancel: Option<&AtomicBool>,
+) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
+    run_steric_bank_policy(
+        evaluators,
+        promotion,
+        search,
+        BankPolicy::Crossover8,
+        geometry_valid,
+        observe_hard,
+        &mut LineageTracker::off(),
+        cancel,
+        None,
+    )
 }
 
 /// RE/8 ablation: only attempt an eligible edge after four proposals without
@@ -610,6 +643,7 @@ fn run_steric_bank_policy(
         BankPolicy::Cooperative => (StericBankCell::StericBank, true, 0, None),
         BankPolicy::Fixed(n) => (StericBankCell::StericBank, true, n.get(), None),
         BankPolicy::Stalled8 => (StericBankCell::StericBank, true, 8, Some(0)),
+        BankPolicy::Crossover8 => (StericBankCell::StericBank, true, 8, None),
     };
     let fail_early = |err: SearchError| CountedBatchSearchError {
         error: err,
@@ -673,6 +707,7 @@ fn run_steric_bank_policy(
         soft_promotions_qualified: 0,
         exchange_interval,
         progress_skips,
+        crossover: matches!(policy, BankPolicy::Crossover8).then(CrossoverWork::default),
         cross_joint_evaluations: 0,
         cross_invalid_outcomes: 0,
         exchange_attempts: 0,
@@ -1247,6 +1282,17 @@ fn run_factorial_inner(
             fresh_poses.push(sample_initial_pose(&mut rng, &search.search_box, torsions)?);
         }
 
+        // Freeze both parents before any checkpoint solve. Rigid ligands, identical
+        // torsions and underfilled banks keep the original preassigned fresh starts.
+        let cross = diag.crossover.is_some()
+            && sorted_bank.len() >= 2
+            && sorted_bank[0].1.pose.torsions != sorted_bank[1].1.pose.torsions;
+        if cross {
+            let a = &sorted_bank[0].1.pose;
+            let b = &sorted_bank[1].1.pose;
+            fresh_poses[0] = crate::csa::crossover(a, b);
+            fresh_poses[1] = crate::csa::crossover(b, a);
+        }
         let mut bank_cursor = 0usize;
         for (idx, &slot) in RECIPIENT_SLOTS.iter().enumerate() {
             if is_cancelled() {
@@ -1309,6 +1355,12 @@ fn run_factorial_inner(
             charge_work(&mut diag.detail.fresh_restart, receipt.work);
             sw.remaining_suffix -= spent;
             diag.fresh_restarts_applied += 1;
+            let child = cross && !try_bank;
+            if child {
+                let work = diag.crossover.as_mut().expect("crossover policy");
+                work.attempted += 1;
+                work.evaluations += spent;
+            }
             let restart = if resident {
                 restarts.push(resident::HardRestart {
                     slot,
@@ -1356,6 +1408,9 @@ fn run_factorial_inner(
                 sw.pose = cand.pose;
                 sw.energy = cand.energy;
                 diag.detail.fresh_restarts_installed += 1;
+                if child {
+                    diag.crossover.as_mut().expect("crossover policy").installed += 1;
+                }
                 acct.proposals_accepted_mc += 1;
             } else {
                 if !cand.feasible {
@@ -1842,6 +1897,58 @@ mod tests {
     }
 
     #[test]
+    fn csa_children_pay_for_hard_solves_and_replay_at_fixed_cap() {
+        struct Flexible;
+        impl PoseSearchEvaluator for Flexible {
+            fn active_torsions(&self) -> usize {
+                1
+            }
+            fn heavy_atom_indices(&self) -> &[usize] {
+                &[0]
+            }
+            fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+                let x = pose.translation.x;
+                let t = pose.torsions[0];
+                let e = x.cos() + t.cos();
+                Ok(PoseEvaluation {
+                    energy: PoseEnergy {
+                        intermolecular: e,
+                        search_objective: e,
+                        ..Default::default()
+                    },
+                    atom_coords: vec![pose.translation],
+                    param_gradient: vec![-x.sin(), 0., 0., 0., 0., 0., -t.sin()],
+                })
+            }
+        }
+        let s = base_search(42, 8192);
+        let run = || {
+            run_steric_cooperative_crossover_re8(
+                [&Flexible; WIDTH],
+                &Flexible,
+                &s,
+                &|_| true,
+                &|_| {},
+                None,
+            )
+            .unwrap()
+        };
+        let (a, d) = run();
+        let work = d.crossover.unwrap();
+        assert_eq!(work.attempted, 2);
+        assert_eq!(work.installed, 2);
+        assert_eq!(work.evaluations, d.detail.fresh_restart.joint_evaluations);
+        assert!(work.evaluations >= 2 && a.work.checked_total().unwrap() <= 8192);
+        assert_eq!(d.cross_joint_evaluations, 2 * d.exchange_attempts);
+        for c in &a.result.candidates {
+            assert_eq!(c.energy, Flexible.evaluate_pose(&c.pose).unwrap().energy);
+        }
+        let (b, again) = run();
+        assert_eq!(a.result.candidates, b.result.candidates);
+        assert_eq!(d, again);
+    }
+
+    #[test]
     fn cooperative_exchange_replays_charges_cross_work_and_only_reports_hard_energies() {
         let evals = lambda_wells(true);
         let handles = std::array::from_fn(|i| &evals[i] as &dyn PoseSearchEvaluator);
@@ -1877,6 +1984,18 @@ mod tests {
         for c in &res.result.candidates {
             assert_eq!(c.energy, evals[0].evaluate_pose(&c.pose).unwrap().energy);
         }
+        let (rigid, mut fallback) = run_steric_cooperative_crossover_re8(
+            handles,
+            &evals[0],
+            &search,
+            &|_| true,
+            &|_| {},
+            None,
+        )
+        .unwrap();
+        assert_eq!(fallback.crossover.take(), Some(CrossoverWork::default()));
+        assert_eq!(fallback, d);
+        assert_eq!(rigid.result.candidates, res.result.candidates);
         let (again, diag) = run(&search).unwrap();
         assert_eq!(d, diag);
         assert_eq!(res.result.candidates, again.result.candidates);

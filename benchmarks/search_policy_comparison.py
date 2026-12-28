@@ -55,7 +55,8 @@ RE_LADDERS = {
     'coop_re8_nonlinear': [1., .9, .65, .3],
 }
 RE_TEMPERATURES = {'coop_re8_cold': .6, 'coop_re8_hot': 2.4}
-RE_SWEEP = {'coop_re2': 2, 'coop_re4': 4, **dict.fromkeys((*RE_LADDERS, *RE_TEMPERATURES), 8)}
+CROSSOVER_RE = 'coop_csa_re8'
+RE_SWEEP = {CROSSOVER_RE: 8, 'coop_re2': 2, 'coop_re4': 4, **dict.fromkeys((*RE_LADDERS, *RE_TEMPERATURES), 8)}
 COOP_RE.update(RE_SWEEP)
 COOPERATIVE_ARMS = (COOPERATIVE, *COOP_RE)
 BANK_ARMS = FACTORIAL_ARMS + COOPERATIVE_ARMS
@@ -64,6 +65,7 @@ MULTI_EPOCH_ARMS = ("mc-multi-epoch-e3-csa", "mc-multi-epoch-e4-csa")
 CUSTOM_ARMS = CSA_TRAJECTORY_ARMS + ("mc-adaptive-v1",) + MULTI_EPOCH_ARMS + BANK_ARMS
 ARM_NAMES[COOPERATIVE] = "Steric cooperative v1"
 ARM_NAMES[STALLED_RE] = 'Steric cooperative stalled RE/8'
+ARM_NAMES[CROSSOVER_RE] = 'Steric cooperative CSA crossover RE/8'
 for _arm in (*RE_LADDERS, *RE_TEMPERATURES):
     ARM_NAMES[_arm] += ' ' + _arm.rsplit('_', 1)[1]
 ALL_REPLICA_ARMS = REPLICA_ARMS + STERIC_ARMS
@@ -484,6 +486,15 @@ def validate_factorial_bank(run, require_conditions=False):
     require(bank["soft_promotions_qualified"] <= bank["soft_promotions_attempted"]
             and (run["strategy"] in BANK_ARMS[2:] or bank["soft_promotions_attempted"] == 0),
             label + ": inconsistent promotion counts")
+    child_fields = ('crossover_attempted', 'crossover_installed', 'crossover_evaluations')
+    if run['strategy'] == CROSSOVER_RE:
+        attempted, installed, spent = (integer(bank.get(k), label + '.' + k) for k in child_fields)
+        require(installed <= attempted <= min(2, bank['fresh_restarts_applied'])
+                and (not attempted or bank['bank_size_at_checkpoint'] >= 2)
+                and installed <= spent <= bank['search_joint_evaluations'] - bank['checkpoint_evals']
+                and (attempted or not spent), label + ': inconsistent crossover work')
+    else:
+        require(not any(k in bank for k in child_fields), label + ': unexpected crossover work')
     if run['strategy'] == STALLED_RE:
         skips = integer(bank.get('progress_skips'), label + '.progress_skips')
         require(skips <= bank['search_joint_evaluations'], label + ': impossible progress_skips')
@@ -1521,6 +1532,9 @@ def self_test():
                                              soft_promotions_attempted=0, soft_promotions_qualified=0,
                                              exchange_attempts=0, exchange_accepts=0, promotion_budget=9,
                                              search_joint_evaluations=20, promotion_joint_evaluations=4)
+                if arm == CROSSOVER_RE:
+                    run['factorial_bank'].update(crossover_attempted=1, crossover_installed=1,
+                                                 crossover_evaluations=2, fresh_restarts_applied=1)
                 if arm == STALLED_RE:
                     run['factorial_bank']['progress_skips'] = 0
                 if arm in COOP_RE:
@@ -1536,6 +1550,15 @@ def self_test():
                                                  soft_promotions_attempted=2)
                 records.append(run)
             return records + [self.rows[-1]]
+
+        def test_crossover_is_charged_inside_suffix_only(self):
+            arms = (FACTORIAL_ARMS[3], COOPERATIVE, 'coop_re8', CROSSOVER_RE)
+            for k, value in [('crossover_evaluations', 4), ('bank_size_at_checkpoint', 1),
+                             ('crossover_attempted', 0), ('crossover_installed', 2)]:
+                records = self.factorial_panel(arms)
+                records[-2]['factorial_bank'][k] = value
+                with self.assertRaisesRegex(ValueError, 'crossover'):
+                    validate_records(records)
 
         def test_exchange_requires_control_and_two_charged_calls(self):
             with self.assertRaisesRegex(ValueError, 'v1 control'):
