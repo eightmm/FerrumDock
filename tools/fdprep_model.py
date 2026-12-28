@@ -27,6 +27,39 @@ def xyz(line):
     return tuple(float(line[k:k+8]) for k in (30, 38, 46))
 
 
+def check_thiol_links(lines, target):
+    """Only unrelated, directly observed and reciprocal disulfides are admissible."""
+    if any(l.startswith(('LINK  ', 'MODRES')) for l in lines):
+        raise ValueError(f'unresolved cysteine chemistry {target}')
+    bridges = [l.rstrip('\r\n') for l in lines if l.startswith('SSBOND')]
+    if not bridges:
+        return
+    edges = set()
+    sulfur = {}
+    for line in lines:
+        if line.startswith('CONECT'):
+            src = int(line[6:11])
+            edges.update((src,int(line[j:j+5])) for j in range(11,31,5) if line[j:j+5].strip())
+        if line.startswith('ATOM  ') and line[12:20]==' SG  CYS':
+            key = source_key(line)
+            if (key in sulfur or line[16]!=' ' or line[76:78].strip()!='S'
+                    or float(line[54:60])!=1.0):
+                raise ValueError('ambiguous disulfide sulfur')
+            sulfur[key] = (int(line[6:11]),xyz(line))
+    used = set()
+    for line in bridges:
+        if len(line)<35 or line[11:14]!='CYS' or line[25:28]!='CYS' or line[59:72].strip():
+            raise ValueError('unsupported SSBOND')
+        ends = [(line[j].strip(),int(line[j+2:j+6]),line[j+6:j+7].strip(),'CYS') for j in (15,29)]
+        for k in ends:
+            if k==target or k in used or k not in sulfur:
+                raise ValueError(f'unresolved cysteine chemistry {target}')
+            used.add(k)
+        (a,x),(b,y) = (sulfur[k] for k in ends)
+        if (a,b) not in edges or (b,a) not in edges or not 1.8<=math.dist(x,y)<=2.3:
+            raise ValueError('unconfirmed disulfide bond')
+
+
 def model(source, *, allow_complete=False, free_thiol=False):
     from openmm import Platform, unit
     from pdbfixer import PDBFixer
@@ -59,8 +92,8 @@ def model(source, *, allow_complete=False, free_thiol=False):
         names = [lines[i][12:16].strip() for i in indices]
         missing = {a.name for a in atoms}
         if r.name == 'CYS':
-            if (missing != {'SG'} or 'CB' not in names or 'HG' in names
-                    or any(l.startswith(('SSBOND', 'LINK  ', 'MODRES')) for l in lines)):
+            check_thiol_links(lines, k)
+            if missing != {'SG'} or 'CB' not in names or 'HG' in names:
                 raise ValueError(f'unresolved cysteine chemistry {k}')
             cb = xyz(lines[indices[names.index('CB')]])
             for site, group in records.items():

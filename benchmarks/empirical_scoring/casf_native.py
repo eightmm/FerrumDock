@@ -190,6 +190,60 @@ def audit_ligand(mol, folder):
     return delta
 
 
+STEREO_SOURCE = 'fc905161455c43d84bdbb90ee750476239f5ccfa7a198422512bc23643f18396'
+
+
+def audit_stereo(source, sdf, receipt):
+    # Run outside the thread pool's RDKit process. Never set stereo tags manually.
+    require(digest(source)==STEREO_SOURCE and 'stereo=rdkit-modern' in receipt['options'], 'stereo scope drift')
+    proc = subprocess.run([sys.executable,'-B','-c', '''
+import sys,json
+from rdkit import Chem
+Chem.SetUseLegacyStereoPerception(False)
+for m in (Chem.MolFromMol2File(sys.argv[1],removeHs=False),Chem.MolFromMolFile(sys.argv[2],removeHs=False)):
+    if m is None or not m.GetConformer().Is3D(): raise ValueError('missing stereo coordinates')
+    print(json.dumps([Chem.MolToSmiles(Chem.RemoveHs(m),isomericSmiles=True),
+                      [[s.centeredOn,str(s.specified),str(m.GetAtomWithIdx(s.centeredOn).GetChiralTag())]
+                       for s in Chem.FindPotentialStereo(m)]]))
+''',str(source),str(sdf)],capture_output=True,text=True,timeout=30)
+    require(proc.returncode==0,'stereo replay failed')
+    raw,converted = map(json.loads,proc.stdout.splitlines())
+    require(raw==converted and raw[0]==receipt['isomeric_smiles'] and
+            [i for i,state,tag in raw[1] if state=='Specified' and tag.startswith('CHI_TETRAHEDRAL_')]==[1,2,4,6,10]
+            and len(raw[1])==5,'stereo identity drift')
+    return raw[1]
+
+
+THIOL_CODES = ('1owh','1sqa')
+GRAPH_CODES = ('4k18','1pxn')
+
+
+def audit_thiol(folder,receipt):
+    """A133 is a modeled neutral thiol, not a disulfide or an observed SG."""
+    model = receipt['repair']
+    require(model['free_thiol'] is True and receipt['modeled_heavy_atoms']==1 and
+            len(model['added'])==1 and receipt['templates']['A:133']=='CYS','thiol template drift')
+    added = model['added'][0]
+    require(added['residue']==['A',133,'','CYS'] and added['atom']=='SG', 'thiol site drift')
+    mapped = receipt['heavy_serial_map']
+    atoms = [l for l in (folder/'receptor.pdbqt').read_text().splitlines() if l.startswith('ATOM  ')]
+    ids = {l[12:16].strip():int(l[6:11]) for l in atoms if l[17:27]=='CYS A 133 '}
+    sg = ids['SG']
+    require(mapped[str(added['serial'])]==sg,'modeled sulfur identity drift')
+    lines = (folder/'receptor.fdmol').read_text().splitlines()
+    bonds = {tuple(sorted(map(int,l.split()[1:3]))):l.split()[3] for l in lines if l.startswith('bond ')}
+    require(f'atom {sg} formal_charge=0' in lines and
+            {b if a==sg else a:order for (a,b),order in bonds.items() if sg in (a,b)}==
+            {ids['CB']:'single',ids['HG']:'single'}, 'thiol bond drift')
+    source = (folder.parent/'heavy.pdb').read_text().splitlines()
+    sulfurs = {(l[21],int(l[22:26])):mapped[str(int(l[6:11]))] for l in source
+               if l.startswith('ATOM  ') and l[12:20]==' SG  CYS'}
+    for line in source:
+        if line.startswith('SSBOND'):
+            edge = tuple(sorted(sulfurs[line[i],int(line[i+2:i+6])] for i in (15,29)))
+            require(bonds.get(edge)=='single','lost source disulfide')
+
+
 def run_one(args, code, inputs):
     folder = args.out/code
     folder.mkdir()
@@ -242,7 +296,14 @@ def run_one(args, code, inputs):
             receptor_flags.extend(['--ccd',args.ccd])
         if args.repair_python:
             receptor_flags.extend(['--repair-sidechains','--repair-python',args.repair_python])
-        for role,source,flags in [('ligand',sdf,[]),('receptor',protein,receptor_flags)]:
+        if args.protein_graph and code in GRAPH_CODES:
+            graph = args.root/'coreset'/code/f'{code}_protein.mol2'
+            record['protein_graph'] = digest(graph)
+            receptor_flags.extend(['--casf-protein-mol2',graph])
+        if args.model_thiol and code in THIOL_CODES:
+            receptor_flags.append('--free-thiol')
+        ligand_flags = ['--modern-stereo'] if args.modern_stereo and code=='2wvt' else []
+        for role,source,flags in [('ligand',sdf,ligand_flags),('receptor',protein,receptor_flags)]:
             stage = role
             dest = folder/role
             run([sys.executable,'-B',args.prep,role,source,'--binary',args.binary,'-o',dest,*flags])
@@ -253,8 +314,15 @@ def run_one(args, code, inputs):
             record[role+'_receipt'] = digest(dest/'receipt.json')
             if role=='ligand':
                 record['max_heavy_axis_delta'] = audit_ligand(mol,dest)
+                if ligand_flags:
+                    record['modern_stereo'] = audit_stereo(ligand,sdf,receipt)
             else:
                 require(not receipt['removed'] and not receipt['omitted_residues'], 'unexpected receptor omission')
+                if '--casf-protein-mol2' in flags:
+                    require(receipt['casf_graph']['mol2_sha256']==record['protein_graph']==digest(graph)
+                            and not receipt['modeled_heavy_atoms'],'companion graph drift')
+                if '--free-thiol' in flags:
+                    audit_thiol(dest,receipt)
                 record['modeled_heavy_atoms'] = receipt['modeled_heavy_atoms']
                 require(not record['modeled_heavy_atoms'] or args.repair_python, 'unrequested modeling')
         for profile in PROFILES:
@@ -283,7 +351,12 @@ def main():
     p.add_argument('--normalize-records',action='store_true',help='disambiguate singleton ion IDs and expand SSBOND tabs')
     p.add_argument('--ccd',type=Path,help='local pinned component cache for fdprep')
     p.add_argument('--repair-python',type=Path,help='separate modeled-receptor arm, pinned PDBFixer Python')
+    p.add_argument('--model-thiol',action='store_true',help='experimental CYS A133 SG model for 1owh and 1sqa only')
+    p.add_argument('--modern-stereo',action='store_true',help='use modern RDKit stereo perception for pinned 2wvt only')
+    p.add_argument('--protein-graph',action='store_true',help='pinned companion connectivity for 4k18 and 1pxn only')
     args = p.parse_args()
+    require(not args.protein_graph or args.protein_h=='rebuild','graph arm requires rebuilt hydrogen')
+    require(not args.model_thiol or args.repair_python,'thiol modeling requires side-chain repair')
     if args.ccd_sodium:
         require(args.normalize_records and args.ccd and digest(args.ccd/'ccd/NA.cif')==NA_CCD
                 and json.loads((args.ccd/'ccd.json').read_text())['NA']['sha256']==NA_CCD,
@@ -309,6 +382,11 @@ def main():
         python=sys.version,rdkit=rdkit.__version__,meeko=meeko.__version__,affinity=sorted(os.sched_getaffinity(0)),
         protein_h=args.protein_h,workers=args.workers,
         sodium_ccd=NA_CCD if args.ccd_sodium else None,
+        thiol_codes=THIOL_CODES if args.model_thiol else [],
+        graph_codes=GRAPH_CODES if args.protein_graph else [],
+        modern_stereo=STEREO_SOURCE if args.modern_stereo else None,
+        graph_script=digest(args.prep.with_name('fdprep_casf_graph.py')) if args.protein_graph else None,
+        repair_script=digest(args.prep.with_name('fdprep_model.py')) if args.repair_python else None,
         repair_carbonyl=args.repair_carbonyl,normalize_records=args.normalize_records,ccd=digest(args.ccd/'ccd.json') if args.ccd else None,
         repair_python=digest(args.repair_python) if args.repair_python else None))
     counts = Counter()

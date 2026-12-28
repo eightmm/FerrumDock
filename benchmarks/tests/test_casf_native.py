@@ -55,10 +55,29 @@ class TestCasfNative(unittest.TestCase):
                 (folder/'result.json').write_text(json.dumps(record))
                 return replay(folder,record,plan,[])
             self.assertEqual(check(),{})
-            for patch in (dict(cmd=flags[1:]),dict(cmd=flags[:-1]),dict(timeout_s=180)):
+            for patch in (dict(cmd=flags[1:]),dict(cmd=flags[:-1]),dict(timeout_s=180),
+                          dict(cmd=flags+['--free-thiol']),dict(cmd=flags+['--casf-protein-mol2','other'])):
                 record['commands'] = [{**command,**patch}]
                 with self.assertRaises(ValueError):
                     check()
+
+    def test_thiol_receipt_and_final_graph_must_agree(self):
+        from casf_native import audit_thiol
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/'receptor'
+            path.mkdir()
+            (path.parent/'heavy.pdb').write_text('')
+            (path/'receptor.pdbqt').write_text('ATOM      1  CB  CYS A 133 \nATOM      2  SG  CYS A 133 \nATOM      3  HG  CYS A 133 \n')
+            graph = 'atom 2 formal_charge=0\nbond 1 2 single\nbond 2 3 single\n'
+            receipt = dict(repair=dict(free_thiol=True,added=[dict(residue=['A',133,'','CYS'],atom='SG',serial=9)]),
+                           templates={'A:133':'CYS'},modeled_heavy_atoms=1,heavy_serial_map={'9':2})
+            output = path/'receptor.fdmol'
+            output.write_text(graph)
+            audit_thiol(path,receipt)
+            for bad in [graph.replace('charge=0','charge=-1'),graph.replace('2 3','2 4'),graph+'bond 2 5 single\n']:
+                output.write_text(bad)
+                with self.assertRaises(ValueError):
+                    audit_thiol(path,receipt)
 
     def test_upstream_box_is_a_padded_native_envelope(self):
         a = 'ATOM  '.ljust(30)+'  -2.000   0.000   7.000'

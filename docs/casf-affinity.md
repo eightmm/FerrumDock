@@ -69,6 +69,40 @@ Among the 246 scored panels, without crystal, G1 minus Vina total Top1
 fewer Top9 hits than Vina total; no promotion or general superiority claim.
 The 39 missing complexes remain misses for full-roster rates.
 
+## Opt-in preparation recovery (2026-12-28)
+
+```sh
+"$CHEM" -B "$B/casf_native.py" "$CASF" "$FD" tools/fdprep "$NEW" \
+  --workers 5 --protein-h rebuild --normalize-records --repair-python "$REPAIR" \
+  --ccd "$CCD" --repair-carbonyl --ccd-sodium --model-thiol --protein-graph --modern-stereo
+"$CHEM" -B "$B/casf_report.py" "$CASF" "$NEW" "$NEW_REPORT"
+```
+
+Three separate additions to the 258/285 `na1` protocol, never selected by score:
+
+- `--model-thiol`: A133 in 1owh and 1sqa only. Model one missing SG as a
+  reduced thiol with `fdprep --free-thiol`. Reject implicated or ambiguous
+  SSBOND records, require reciprocal source SG connectivity and compatible
+  distance for unrelated declared bridges. Check preserved disulfide edges and
+  new neutral SG bonded to CB and HG. This is a **hypothesis**, not observed SG.
+- `--protein-graph`: 4k18 and 1pxn only. Preserve severe clashes (1.581 and
+  1.694 Å). The pinned companion protein MOL2 has no edge between these
+  residues. Exclude the spurious proximity guess in the Meeko parser only;
+  require the entire final heavy connectivity to agree (2,313 and 2,427 edges).
+  This does not establish bond-order identity or fix the underlying geometry.
+- `--modern-stereo`: 2wvt only. The legacy RDKit reader lost a stereocenter.
+  Compare modern perception on original MOL2 and supplied-coordinate SDF in
+  a separate process. Require all five tetrahedral tags and isomeric identity;
+  no stereoisomer enumeration, embedding, manual tag or coordinate edits.
+
+`graph-pilot1` and `stereo-pilot2` passed per-case CPU Vina/Vinardo replay
+for all five. Initial `stereo-pilot1` exceeded a 30 s outer diagnostic timeout;
+the longer replay retained the original input and showed zero heavy-axis drift.
+These pilots do not replace a full-panel rerun or establish improved affinity.
+The multiple-carbonyl failures include two N-only residues per complex; simply
+allowing more missing oxygens would not restore their backbones. Do not infer
+calcium from isolated `CAS` records or sever sodium CONECT edges.
+
 ## Holo redocking pilot (2026-12-28)
 
 ```sh

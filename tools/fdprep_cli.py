@@ -38,6 +38,8 @@ def ligand(data, fmt, stage, name, *, embed=False, seed=42, record=None):
     meta = {s: (mol.GetAtomWithIdx(i).GetFormalCharge(), mol.GetAtomWithIdx(i).GetIsotope())
             for i, s in serials.items()}
     options = f'fdprep-v1 rigid-macrocycles alkyne-single-v1 embed={int(embed)} seed={seed}'
+    if not pi.Chem.GetUseLegacyStereoPerception():
+        options += ' stereo=rdkit-modern'
     files = emit(stage, name, 'ligand', text, options, parents, bonds, meta)
     return dict(record=index, input_atoms=count, isomeric_smiles=smiles, formal_charge=charge,
                 torsions=torsions, rdkit_index_to_serial=serials, axis_changes=axes, options=options, **files)
@@ -701,6 +703,13 @@ def receptor(data, stage, args):
     decisions = []
     if args.his_ph is not None and not 0 <= args.his_ph <= 14:
         raise ValueError('--his-ph must be in [0, 14]')
+    casf_graph = None
+    if getattr(args, 'casf_protein_mol2', None):
+        import fdprep_casf_graph
+        if (args.role!='receptor' or args.preset!='biological' or polymer!=data or working!=data
+                or ions or variants or extra_templates or scoped or args.his_ph is not None):
+            raise ValueError('CASF graph requires unmodified biological receptor')
+        casf_edges, casf_graph = fdprep_casf_graph.prepare(data, args.casf_protein_mol2.read_bytes())
     with patch.object(chemtempgen, 'fetch_from_pdb', local):
         if rzl or w06:
             if w06 and (variants or scoped):
@@ -716,7 +725,7 @@ def receptor(data, stage, args):
             while True:
                 try:
                     text, bonds, parents, metadata, info = convert(polymer, variants=variants, extra_templates=extra_templates,
-                                                                   scoped_padders=scoped)
+                                                                   scoped_padders=scoped, casf_graph=casf_graph)
                     break
                 except ValueError as exc:
                     if args.his_ph is None or len(decisions) >= 16:
@@ -1014,6 +1023,10 @@ def receptor(data, stage, args):
                f'drop_orphan_h={int(args.drop_orphan_h)} carbonyl={int(args.repair_carbonyl)} '
                f'alpha={int(args.repair_alpha)} his_ph={args.his_ph} free_thiol={int(args.free_thiol)} linked={int(args.linked_components)} '
                f'n_glycans={int(args.n_glycans)} selection={policy["sha256"]}')
+    if casf_graph:
+        fdprep_casf_graph.validate(casf_edges, serial_map, bonds)
+        info['casf_graph'] = casf_graph
+        options += ' casf-clash-v1=' + casf_graph['mol2_sha256']
     if policy['version'] == 'fdprep-filter-v3':
         evidence = dict(selected_sha256=pi.sha256(selected), ligand_name=args.ligand_name,
                         histidine=sorted(args.histidine), ccd=used, ion02=bool(args.ion02 or xrl or b2c))
@@ -1264,6 +1277,8 @@ def arguments(argv):
             cmd.add_argument('--histidine', action='append', default=[], metavar='A:80=HIE')
             cmd.add_argument('--his-ph', type=float, help='OpenMM resolution of ambiguous His only; not global pKa')
             cmd.add_argument('--repair-alpha', action='store_true', help='experimental internal N/C/O-only CA fit before side-chain repair')
+            if name == 'receptor':
+                cmd.add_argument('--casf-protein-mol2', type=Path, help='pinned CASF 4k18/1pxn graph; retains severe source clash')
             cmd.add_argument('--repair-carbonyl', action='store_true', help='eligible missing peptide oxygen only')
             cmd.add_argument('--repair-sidechains', action='store_true')
             cmd.add_argument('--kdo-links', type=Path,
@@ -1283,6 +1298,7 @@ def arguments(argv):
             cmd.add_argument('--seed', type=int, default=42)
             if name == 'ligand':
                 cmd.add_argument('--record', type=int, help='zero-based SDF record')
+                cmd.add_argument('--modern-stereo', action='store_true', help='use modern RDKit stereo perception on supplied 3D SDF; no enumeration')
     return parser.parse_args(argv)
 
 
@@ -1364,8 +1380,20 @@ def run(args):
             if args.role == 'receptor':
                 receipt = receptor(data, stage, args)
             else:
-                receipt = ligand(data, args.source.suffix.lower()[1:], stage, 'ligand',
-                                 embed=args.embed, seed=args.seed, record=args.record)
+                fmt = args.source.suffix.lower()[1:]
+                if args.modern_stereo and (fmt!='sdf' or args.embed):
+                    raise ValueError('--modern-stereo requires supplied SDF coordinates without embedding')
+                # Stereo perception is process-wide. fdprep handles one ligand
+                # here, never switch this setting in a parallel library worker.
+                original = pi.Chem.GetUseLegacyStereoPerception()
+                try:
+                    if args.modern_stereo:
+                        pi.Chem.SetUseLegacyStereoPerception(False)
+                    receipt = ligand(data, fmt, stage, 'ligand',
+                                     embed=args.embed, seed=args.seed, record=args.record)
+                finally:
+                    if args.modern_stereo:
+                        pi.Chem.SetUseLegacyStereoPerception(original)
             receipt['source_sha256'] = pi.sha256(data)
             proc = subprocess.run([binary, 'inspect-prepared', stage / (args.role + '.fdmol')],
                                   text=True, capture_output=True)

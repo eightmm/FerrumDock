@@ -47,7 +47,8 @@ def check_atom_types(monomers):
                                  f'setup_index={index} atomic_number={atom.atomic_num}')
 
 
-def convert(data, *, audit=None, rigid_macrocycles=True, variants=None, extra_templates=None, scoped_padders=None):
+def convert(data, *, audit=None, rigid_macrocycles=True, variants=None, extra_templates=None, scoped_padders=None,
+            casf_graph=None):
     """Strict unless a benchmark explicitly supplies an omission auditor."""
     text = data.decode('ascii')
     heavy = [line for line in text.splitlines() if line.startswith(('ATOM  ', 'HETATM'))
@@ -66,7 +67,8 @@ def convert(data, *, audit=None, rigid_macrocycles=True, variants=None, extra_te
     try:
         polymer = pi.Polymer.from_pdb_string(
             text, templates, pi.MoleculePreparation(rigid_macrocycles=rigid_macrocycles),
-            allow_bad_res=audit is not None, set_template=variants)
+            allow_bad_res=audit is not None, set_template=variants,
+            bonds_to_delete=[casf_graph['residues']] if casf_graph else None)
     except Exception as exc:
         msg = ' '.join(str(exc).split())
         hint = ''

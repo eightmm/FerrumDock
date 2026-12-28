@@ -24,7 +24,15 @@ def example_scores(root, panel):
 
 
 def replay(folder, record, plan, sources):
+    from casf_native import THIOL_CODES, GRAPH_CODES, STEREO_SOURCE, audit_thiol, audit_stereo
     code = record['code']
+    require(plan.get('modern_stereo') in (None,STEREO_SOURCE),'invalid stereo policy')
+    modern = bool(plan.get('modern_stereo') and code=='2wvt')
+    graphs = plan.get('graph_codes',[])
+    require(graphs==[] or (graphs==list(GRAPH_CODES) and plan.get('graph_script')), 'invalid graph scope')
+    thiols = plan.get('thiol_codes',[])
+    require(thiols==[] or (thiols==list(THIOL_CODES) and plan.get('repair_python') and
+                           plan.get('repair_script')), 'invalid thiol scope')
     binary = plan['binary']
     require(json.loads((folder/'result.json').read_text())==record, 'attempt record drift')
     commands = {}
@@ -32,10 +40,18 @@ def replay(folder, record, plan, sources):
         stage = item['stage']
         require(stage in (*PROFILES,'receptor','ligand') and stage not in commands, 'invalid stage')
         commands[stage] = item
+        require(item.get('cmd',[]).count('--modern-stereo')==int(stage=='ligand' and modern),'stereo flag drift')
         if 'repair_carbonyl' in plan:  # first plan version recording stage deadlines
             deadline = 1350 if stage=='receptor' and plan.get('repair_python') else 180
             require(item.get('timeout_s')==deadline, 'stage deadline drift')
         if stage=='receptor':
+            flags = item.get('cmd',[])
+            require(flags.count('--casf-protein-mol2')==int(code in graphs),'graph policy drift')
+            if code in graphs:
+                graph = sources[1].with_name(f'{code}_protein.mol2')
+                i = flags.index('--casf-protein-mol2')
+                require(flags[i+1:i+2]==[str(graph)] and digest(graph)==record['protein_graph'], 'graph input drift')
+            require(item.get('cmd',[]).count('--free-thiol')==int(code in thiols),'thiol policy drift')
             require(item.get('cmd',[]).count('--ion02')==int(bool(plan.get('sodium_ccd') and record.get('sodium_edits'))),
                     'unexpected ion model')
             for key, flag in [('repair_carbonyl','--repair-carbonyl'), ('ccd','--ccd'),
@@ -70,8 +86,17 @@ def replay(folder, record, plan, sources):
         receipt = json.loads((path/'receipt.json').read_text())
         source = folder/'native.sdf' if role=='ligand' else (
             folder/'heavy.pdb' if 'source_h_removed' in record else sources[1])
+        if role=='ligand' and modern:
+            require(audit_stereo(sources[0],source,receipt)==record['modern_stereo'],'stereo replay drift')
         if role=='receptor':
             require(not receipt['removed'] and not receipt['omitted_residues'], 'unaccounted omission')
+            if code in graphs:
+                evidence = receipt['casf_graph']
+                require(evidence['mol2_sha256']==record['protein_graph'] and
+                        evidence['policy']=='casf-clash-v1' and not receipt['modeled_heavy_atoms'] and
+                        evidence['heavy_atoms']==receipt['retained_heavy_atoms'], 'graph receipt drift')
+            if code in thiols:
+                audit_thiol(path,receipt)
             if record.get('sodium_edits'):
                 expected = sorted(int(edit['before'][6:11]) for edit in record['sodium_edits'])
                 ions = receipt['ions']
