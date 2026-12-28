@@ -69,6 +69,40 @@ Among the 246 scored panels, without crystal, G1 minus Vina total Top1
 fewer Top9 hits than Vina total; no promotion or general superiority claim.
 The 39 missing complexes remain misses for full-roster rates.
 
+## Holo redocking pilot (2026-12-28)
+
+```sh
+B=benchmarks/empirical_scoring
+"$CHEM" -B "$B/casf_redock.py" "$CASF" "$RUN" "$FD" "$SEARCH" --workers 5
+"$CHEM" -B "$B/casf_redock_report.py" "$CASF" "$RUN" "$SEARCH" "$NEW"
+```
+
+Private `na1` → `redock1` → `redock1-report3`, CLI SHA-256
+`164d344a92b0085dec318719f1e5a0c3411ce47f79a0beb9a2a85964608e96d9`.
+This diagnostic intentionally retains crystal internal geometry and a holo
+box (prepared ligand bounding span + 8 Å, minimum side 20 Å). Not a blind or
+unbound-conformer test. No decoys or labels enter MC. Eight CPU chains,
+30 proposals, local cap 128, OPT00, single CPU thread per trial, seeds 42–46,
+G1 pool 20, nine saved. 258 complexes × five attempts all completed;
+27 missing complexes (135 trials) retained, exit 3. 34,293,591 evaluations;
+319,921 local solves, 319,872 truncated, 43 failed and six converged.
+
+| Receptor-frame RMSD ≤2 Å | Input rank 1 | G1 Top1 | Top3 | Top9 | Pool |
+|---|---:|---:|---:|---:|---:|
+| Direct | 504 | 508 | 602 | 645 | 662 |
+| Chiral, state-preserving symmetry | 511 | 516 | 615 | 663 | 681 |
+
+Symmetry Top1 516/1,290 (40.0%) or 516/1,425 (36.2%) including missing.
+14 gains and nine losses vs input rank one in the same pool, +0.39 pp
+[−0.38,+1.16], resampling 56 represented target groups, not individual seeds.
+165 ranking misses vs 609 misses already absent from the retained pool.
+For ≥8 active torsions only 69/400 Top1 and 111/400 pool hits. Pool absence
+cannot separate sampling, archive and clustering losses. Top1 for 0–3 and
+4–7 was 191/375 and 256/515. Do not compare to fixed-decoy power as a speed
+or accuracy improvement. Alternate arms `--chains 32` and `--chains 32
+--local-evals 32` test greater effort and an equal nominal local cap product,
+respectively. Actual evaluations and time still need separate comparison.
+
 ## Statistics control
 
 On the bundled AutoDock Vina example, 285/285: Pearson 0.604209 [0.522183, 0.682845], Spearman 0.604665, Kendall tau-b 0.431049. Mean within-group Spearman 0.528070. CASF descriptive SD 1.732527 versus uncalibrated apparent-pK RMSE 1.876898. This reproduces an **external score file**, not FerrumDock performance.
