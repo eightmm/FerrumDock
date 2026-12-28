@@ -3993,6 +3993,44 @@ fn empirical_feasibility_precedes_score_and_stable_input_order() {
 }
 
 #[test]
+fn multiseed_feasibility_precedes_the_window_and_reference_choice() {
+    let pose = |seed_index, feasible, energy| PooledPose {
+        seed_index,
+        pose: EnsemblePose {
+            feasible,
+            search_objective: energy,
+            rank: 1,
+            reported_score: energy,
+            interaction_energy: energy,
+            intramolecular: 0.,
+            divisor: 1.,
+            heavy_coords: vec![Vec3::ZERO],
+        },
+    };
+    for window in [None, Some(0.)] {
+        let mut mixed = vec![pose(0, false, -12.), pose(1, true, -7.)];
+        filter_pooled_poses(&mut mixed, window);
+        assert_eq!(mixed.len(), 1);
+        assert!(mixed[0].pose.feasible);
+        assert_eq!(mixed[0].seed_index, 1);
+    }
+    let mut fallback = vec![pose(0, false, -12.), pose(1, false, -7.)];
+    filter_pooled_poses(&mut fallback, None);
+    assert_eq!(fallback.len(), 2);
+    filter_pooled_poses(&mut fallback, Some(0.));
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].seed_index, 0);
+}
+
+#[test]
+fn empirical_recluster_never_fills_spare_modes_with_infeasible_poses() {
+    let scores = [-5., -4., -9.];
+    assert_eq!(empirical_recluster_order(&scores, |i| i != 2), [0, 1]);
+    assert_eq!(empirical_recluster_order(&scores, |_| false), [2, 0, 1]);
+    assert_eq!(empirical_order(&scores, |i| i != 2), [0, 1, 2]);
+}
+
+#[test]
 fn empirical_order_handles_empty_single_and_all_tied_pools() {
     assert!(empirical_order(&[], |_| true).is_empty());
     assert_eq!(empirical_order(&[1.0], |_| false), [0]);
@@ -4025,7 +4063,11 @@ fn empirical_polish_retains_poses_after_direct_processing() {
             .unwrap();
         assert!(summary.empirical_evaluations > 0);
         let manifest = fs::read_to_string(out.join("manifest.json")).unwrap();
-        assert!(manifest.contains(EMPIRICAL_SELECTION_POLICY));
+        assert!(manifest.contains("feasible-recluster-net-rmsd-v3"));
+        assert_eq!(
+            cfg.opt_ins.pose_ranking.selection_policy(None, false),
+            EMPIRICAL_SELECTION_POLICY
+        );
     }
 }
 

@@ -500,6 +500,16 @@ fn empirical_order(scores: &[f64], feasible: impl Fn(usize) -> bool) -> Vec<usiz
     order
 }
 
+fn empirical_recluster_order(scores: &[f64], feasible: impl Fn(usize) -> bool) -> Vec<usize> {
+    let mut order = empirical_order(scores, &feasible);
+    // Match the post-minimization archive policy. Preserve the original
+    // empirical order and its ties, including the all-infeasible fallback.
+    if order.first().is_some_and(|&i| feasible(i)) {
+        order.retain(|&i| feasible(i));
+    }
+    order
+}
+
 /// Opt-in post-search pose reranking mode (`--pose-ranking`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PoseRankingMode {
@@ -557,6 +567,14 @@ impl PoseRankingMode {
 
     pub(crate) fn is_empirical(self) -> bool {
         self != Self::Default
+    }
+
+    pub(crate) fn selection_policy(self, pre_rmsd: Option<f64>, polish: bool) -> &'static str {
+        if self.refines_poses() || pre_rmsd.is_some() || polish {
+            "feasible-recluster-net-rmsd-v3"
+        } else {
+            EMPIRICAL_SELECTION_POLICY
+        }
     }
 
     pub(crate) fn refines_poses(self) -> bool {
@@ -753,7 +771,7 @@ impl SearchOptIns {
             init_sampler: self.init_sampler.as_str().to_owned(),
             empirical_policy: self.pose_ranking.is_empirical().then(|| {
                 format!(
-                    "{};report={};pool={};pre_rmsd={};polish={};refine_k={};refine_evals={};selection={EMPIRICAL_SELECTION_POLICY}",
+                    "{};report={};pool={};pre_rmsd={};polish={};refine_k={};refine_evals={};selection={}",
                     self.pose_ranking.as_str(),
                     EMPIRICAL_REPORT_POLICY,
                     self.effective_search_modes(num_modes),
@@ -764,6 +782,7 @@ impl SearchOptIns {
                         .map_or_else(|| "all".to_owned(), |k| k.to_string()),
                     self.empirical_refine_evals
                         .unwrap_or(DEFAULT_EMPIRICAL_REFINE_EVALS),
+                    self.pose_ranking.selection_policy(self.pose_ranking_pre_rmsd, self.pb_clash_polish),
                 )
             }),
             precondition: self.precondition.as_str().to_owned(),
@@ -2825,6 +2844,7 @@ pub(crate) struct DockSummary {
 /// receptor-frame coordinates (for pooled diversity clustering across seeds).
 #[derive(Clone, Debug)]
 pub(crate) struct EnsemblePose {
+    feasible: bool,
     search_objective: f64,
     pub(crate) rank: usize,
     /// The run's own reported score, relative to that run's best-pose
@@ -2843,6 +2863,23 @@ pub(crate) struct EnsemblePose {
 struct PooledPose {
     seed_index: usize,
     pose: EnsemblePose,
+}
+
+fn filter_pooled_poses(pooled: &mut Vec<PooledPose>, window: Option<f64>) {
+    // A seed's all-infeasible fallback must not set the interaction-energy
+    // reference or window for other seeds with valid poses.
+    if pooled.iter().any(|p| p.pose.feasible) {
+        pooled.retain(|p| p.pose.feasible);
+    }
+    if let Some(window) = window {
+        if let Some(best) = pooled
+            .iter()
+            .map(|p| p.pose.search_objective)
+            .min_by(f64::total_cmp)
+        {
+            pooled.retain(|p| p.pose.search_objective <= best + window);
+        }
+    }
 }
 
 impl DiversePoseCandidate for PooledPose {
@@ -6106,10 +6143,6 @@ impl PreparedDock {
                                         pose_records[idx].feasible = feasible;
                                         updated_breakdowns[idx] = Some(checked.direct_breakdown);
                                         candidate_poses[idx] = outcome.pose;
-                                        if has_refs {
-                                            pose_refinements[idx].refinement_rmsd_delta_angstrom +=
-                                                rmsd_shift;
-                                        }
                                         polished_flags[idx] = true;
                                         polish_rmsd_shifts[idx] = rmsd_shift;
                                         polish_delta_vinas[idx] = post_vina_sum - pre_vina_sum;
@@ -6350,7 +6383,12 @@ impl PreparedDock {
 
             let need_canonical_recluster = self.cfg.opt_ins.pose_ranking_pre_rmsd.is_some()
                 || self.cfg.opt_ins.pb_clash_polish;
-            let mut order = empirical_order(&emp_scores, |i| pose_records[i].feasible);
+            let feasible = |i: usize| pose_records[i].feasible;
+            let mut order = if need_canonical_recluster {
+                empirical_recluster_order(&emp_scores, feasible)
+            } else {
+                empirical_order(&emp_scores, feasible)
+            };
             if mode == PoseRankingMode::EmpiricalCoreV1Ms3 {
                 // Preserve G1 membership, ties and the base score stored in DOF.
                 let mut head = Vec::with_capacity(3);
@@ -6547,17 +6585,11 @@ impl PreparedDock {
                                             )
                                             .is_ok_and(|g| g.feasible());
                                         if box_ok && geom_ok {
-                                            let delta_rmsd =
-                                                direct_rmsd(&accepted_heavy, &heavy).unwrap_or(0.0);
                                             pose_records[idx].coords = checked.atom_coords;
                                             pose_records[idx].max_box_violation = violation;
                                             pose_records[idx].feasible = feasible;
                                             updated_breakdowns[idx] =
                                                 Some(checked.direct_breakdown);
-                                            if has_refs {
-                                                pose_refinements[idx]
-                                                    .refinement_rmsd_delta_angstrom += delta_rmsd;
-                                            }
                                             accepted_terms = checked.empirical_breakdown;
                                             accepted_heavy = heavy;
                                             accepted_pose = outcome.pose;
@@ -7196,9 +7228,38 @@ impl PreparedDock {
                 );
                 // Direct refinement has already finished, so this interval is
                 // disjoint from `refine_direct_ms`, search and artifact writing.
+                spend.empirical_ms = empirical_start.elapsed().as_secs_f64() * 1000.0;
+                let reranked = reranked?;
+                // Reranking may reorder or discard candidates. Summing the
+                // individual stage displacements measures path length, not
+                // receptor-frame RMSD from the original search candidate.
+                if !pose_refinements.is_empty()
+                    && (cfg.opt_ins.pb_clash_polish || cfg.opt_ins.pose_ranking.refines_poses())
+                {
+                    if pose_records.len() != pose_refinements.len() {
+                        return Err(exec_err("refinement record count mismatch"));
+                    }
+                    for (record, refinement) in pose_records.iter().zip(&mut pose_refinements) {
+                        let start = search
+                            .candidates
+                            .iter()
+                            .find(|c| {
+                                c.candidate_id == record.candidate_id as u64
+                                    && c.chain_id == record.chain_id
+                                    && c.proposal_index == record.proposal_index
+                            })
+                            .ok_or_else(|| exec_err("missing refinement start candidate"))?;
+                        let end = extract_checked_heavy_coords(
+                            &record.coords,
+                            &self.heavy_indices,
+                            self.ligand.atoms.len(),
+                        )?;
+                        refinement.refinement_rmsd_delta_angstrom =
+                            direct_rmsd(&start.heavy_coords, &end).map_err(exec_err)?;
+                    }
+                }
                 let empirical_ms = empirical_start.elapsed().as_secs_f64() * 1000.0;
                 spend.empirical_ms = empirical_ms;
-                let reranked = reranked?;
                 empirical_stage.set(Some(EmpiricalStageAccounting {
                     evaluations: spend.empirical_evaluations,
                     ms: empirical_ms,
@@ -7429,6 +7490,7 @@ impl PreparedDock {
                     .iter()
                     .enumerate()
                     .map(|(i, record)| EnsemblePose {
+                        feasible: record.feasible,
                         search_objective: manifest
                             .pose_refinements
                             .get(i)
@@ -8781,15 +8843,7 @@ fn run_multiseed_dock(
         })
         .collect();
     let selection = cfg.opt_ins.pose_selection;
-    if let Some(window) = selection.energy_window_kcal_mol {
-        if let Some(best) = pooled
-            .iter()
-            .map(|p| p.pose.search_objective)
-            .min_by(f64::total_cmp)
-        {
-            pooled.retain(|p| p.pose.search_objective <= best + window);
-        }
-    }
+    filter_pooled_poses(&mut pooled, selection.energy_window_kcal_mol);
     let cutoff = selection
         .rmsd_cutoff_angstrom
         .unwrap_or(DEFAULT_RMSD_CUTOFF_ANGSTROM);

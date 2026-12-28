@@ -1413,6 +1413,83 @@ fn direct_heavy_rmsd(a: &[Vec3], b: &[Vec3]) -> f64 {
     (sum / a.len() as f64).sqrt()
 }
 
+#[test]
+fn multistage_refinement_reports_endpoint_rmsd_by_candidate() {
+    let root = tmp_dir("refinement-endpoints");
+    let f = fixture("10gs");
+    let run = |tag: &str, flags: &[&str]| {
+        let dest = root.join(tag);
+        let result = Command::new(bin())
+            .args([
+                "dock",
+                "--backend",
+                "cpu",
+                "--cpu-threads",
+                "1",
+                "--seed",
+                "42",
+                "--exhaustiveness",
+                "2",
+                "--mc-steps",
+                "4",
+                "--local-evals",
+                "64",
+                "--num-modes",
+                "6",
+            ])
+            .arg("--receptor")
+            .arg(f.join("receptor.fdmol"))
+            .arg("--ligand")
+            .arg(f.join("ligand.fdmol"))
+            .arg("--box-json")
+            .arg(f.join("box.json"))
+            .arg("--out-dir")
+            .arg(&dest)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let (header, rows) = parse_scores_tsv(&dest.join("scores.tsv"));
+        (
+            header,
+            rows,
+            parse_pdbqt_heavy_models(&dest.join("poses.pdbqt")),
+        )
+    };
+    let (_, start, before) = run("base", &["--pose-ranking", "empirical-core-v1"]);
+    let (header, rows, after) = run(
+        "combined",
+        &[
+            "--pose-ranking",
+            "empirical-core-v1-refine",
+            "--refine-direct",
+            "minimize",
+        ],
+    );
+    let delta = header
+        .iter()
+        .position(|h| h == "refinement_rmsd_delta_angstrom")
+        .unwrap();
+    assert_eq!(after.len(), rows.len());
+    assert!(!rows.is_empty());
+    for (row, xyz) in rows.iter().zip(after) {
+        let i = start.iter().position(|s| s[1..4] == row[1..4]).unwrap();
+        let expected = direct_heavy_rmsd(&before[i], &xyz);
+        let reported = row[delta].parse::<f64>().unwrap();
+        // Each endpoint is rounded independently to 0.001 A per axis.
+        assert!(
+            (expected - reported).abs() <= 3f64.sqrt() * 0.001 + 0.0000005,
+            "candidate {}: {expected} vs {reported}",
+            row[1]
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// P0-02: the opt-in pool dump keeps the pre-rerank rank and RMSD of every
 /// candidate (taken against the pre-rerank rank 1), so a changed winner stays
 /// auditable next to the final, re-referenced `scores.tsv`.

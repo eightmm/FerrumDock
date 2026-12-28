@@ -76,6 +76,12 @@ candidate generation, parent selection and the search ledger.
   records grid and direct scores (`direct_refine_evaluations`, `refine_direct_ms`)
   separately in `manifest.json`. `rank` and `rmsd_from_best` describe the
   written poses with the requested receptor-frame heavy-atom RMSD metric.
+  For multiple refinement stages, displacement is the direct heavy-atom RMSD
+  between the original search candidate and the final pose, not the sum of
+  individual movements. Empirical refinement, polish and pre-RMSD reclustering
+  record `feasible-recluster-net-rmsd-v3`; earlier journals for these policies
+  must not be resumed with the new selection policy. Empirical reclustering
+  excludes infeasible candidates when any feasible candidate is available.
   `refinement_rmsd_delta_angstrom` measures the same pose before and after
   refinement in direct atom order. All direct evaluations, including failed
   trials and the final pose check, count toward `direct_refine_evaluations`.
@@ -132,7 +138,10 @@ candidate generation, parent selection and the search ledger.
   `fd_optim::rmsd::validate_pose_geometry`; box feasibility stays per pose in
   `max_box_violation`. `multi_seed_manifest.json` adds
   `ensemble_rmsd_cutoff_angstrom` and `ensemble_poses`: the pooled top
-  `--num-modes` poses of all completed seeds, ranked by the seed-independent interaction energy (inter + intra; `pooled_reported_score` re-references it to the pooled best pose, while `seed_reported_score` is each seed's own score, relative to that seed's best pose, and not comparable across seeds) and kept
+  `--num-modes` poses of all completed seeds. If any pooled pose is feasible,
+  discard infeasible fallbacks before applying the optional window or choosing
+  a reference. If none is feasible, retain the all-infeasible fallback. Pooling
+  is ranked by the seed-independent interaction energy (inter + intra; `pooled_reported_score` re-references it to the pooled best pose, while `seed_reported_score` is each seed's own score, relative to that seed's best pose, and not comparable across seeds) and kept
   only if separated by that RMSD cutoff under the run's `--rmsd-metric`
   (`ensemble_rank`, `seed`, `seed_rank`, `pooled_reported_score`,
   `seed_reported_score`, `rmsd_from_ensemble_best`, `out_dir`). Existing fields and `runs` are unchanged.
