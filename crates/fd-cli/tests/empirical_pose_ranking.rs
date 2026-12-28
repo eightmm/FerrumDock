@@ -1435,7 +1435,11 @@ fn multistage_refinement_reports_endpoint_rmsd_by_candidate() {
                 "--local-evals",
                 "64",
                 "--num-modes",
-                "6",
+                // Keep the complete start pool: refinement can promote a
+                // candidate from outside the original top six on other CPUs.
+                if tag == "base" { "20" } else { "6" },
+                "--pose-ranking-pool",
+                "20",
             ])
             .arg("--receptor")
             .arg(f.join("receptor.fdmol"))
@@ -1475,9 +1479,13 @@ fn multistage_refinement_reports_endpoint_rmsd_by_candidate() {
         .position(|h| h == "refinement_rmsd_delta_angstrom")
         .unwrap();
     assert_eq!(after.len(), rows.len());
+    assert_eq!(before.len(), start.len());
     assert!(!rows.is_empty());
     for (row, xyz) in rows.iter().zip(after) {
-        let i = start.iter().position(|s| s[1..4] == row[1..4]).unwrap();
+        let i = start
+            .iter()
+            .position(|s| s[1..4] == row[1..4])
+            .unwrap_or_else(|| panic!("missing start identity {:?} in {start:?}", &row[1..4]));
         let expected = direct_heavy_rmsd(&before[i], &xyz);
         let reported = row[delta].parse::<f64>().unwrap();
         // Each endpoint is rounded independently to 0.001 A per axis.
