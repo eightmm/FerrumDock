@@ -85,7 +85,7 @@ def normalized_graph(block):
     return atoms,edges
 
 
-def pose_rows(root, run, code, normalize=False):
+def pose_rows(root, run, code, normalize=False, *, screen_target=None):
     folder = run/code/'ligand'
     receipt = json.loads((folder/'receipt.json').read_text())
     mapping = {int(i):v for i,v in receipt['rdkit_index_to_serial'].items()}
@@ -112,9 +112,16 @@ def pose_rows(root, run, code, normalize=False):
     # including the native use the original MOL2 coordinates without rounding.
     names = [code+'_ligand']
     rows = [render(control),render({s:xyz[i] for i,s in mapping.items()})]
-    for block in (decoys/f'{code}_decoys.mol2').read_text().split(MARKER)[1:]:
+    path = decoys/f'{code}_decoys.mol2'
+    pattern = code+r'_\d+'
+    if screen_target is not None:
+        path = root/'decoys_screening'/screen_target/f'{screen_target}_{code}.mol2'
+        pattern = code+r'_ligand_\d+'
+        # No native or crystal control coordinates in the cross-target screen.
+        names,rows = [],[]
+    for block in path.read_text().split(MARKER)[1:]:
         name, candidate, points = molecule(block)
-        require(re.fullmatch(code+r'_\d+',name) and name not in names,'invalid decoy ID')
+        require(re.fullmatch(pattern,name) and name not in names,'invalid decoy ID')
         if candidate!=graph:
             require(normalize,'decoy atom type or bond mismatch')
             require(len(points)==len(xyz) and candidate[1].keys()==graph[1].keys(), 'connectivity mismatch')
@@ -125,6 +132,9 @@ def pose_rows(root, run, code, normalize=False):
             normalized += 1
         names.append(name)
         rows.append(render({s:points[i] for i,s in mapping.items()}))
+    if screen_target is not None:
+        require(len(names)==100,'incomplete screen panel')
+        rows.insert(0,rows[0])  # unranked repeat for process consistency
     require(len(names)>1,'no decoys')
     return names,''.join(rows),normalized
 
@@ -139,7 +149,10 @@ def score_rows(text,names,control):
         a,b,c,d,g = map(float,fields)
         require(all(map(math.isfinite,(a,b,c,d,g))),'nonfinite score')
         if not i:
-            require(all(abs(x-y)<=1e-10 for x,y in zip((a,b,c,d),control,strict=True)), 'native replay drift')
+            if control is None:
+                require(fields==lines[1].split()[1:], 'screen repeat drift')
+            else:
+                require(all(abs(x-y)<=1e-10 for x,y in zip((a,b,c,d),control,strict=True)), 'native replay drift')
             continue
         for key,value in zip(METHODS,(a,a+b,c,c+d,g),strict=True):
             result[key][names[i-1]] = value

@@ -42,12 +42,18 @@ fn run(
     input: impl BufRead,
     mut output: impl Write,
 ) -> Result<()> {
-    let center = ligand
+    // Cartesian screen candidates are in the target receptor frame, not
+    // necessarily the frame of the original prepared ligand.
+    if receptor.atoms.is_empty() {
+        return Err("empty receptor".into());
+    }
+    let center = receptor
         .atoms
-        .first()
-        .ok_or("empty ligand")?
-        .raw
-        .position_angstrom;
+        .iter()
+        .fold(Vec3::new(0., 0., 0.), |sum, atom| {
+            sum + atom.raw.position_angstrom
+        })
+        * (1. / receptor.atoms.len() as f64);
     // The box must not contribute to the direct score. Reject outside candidates.
     let bounds = SearchBox::new(center, Vec3::new(256., 256., 256.))?;
     let build = |p| {
@@ -144,6 +150,15 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0], lines[2]);
         assert_ne!(lines[0], lines[1]);
+        // Prepared coordinates may come from a distant source receptor.
+        // Only the supplied Cartesian poses belong to the scoring frame.
+        let mut remote = l.clone();
+        for atom in &mut remote.atoms {
+            atom.raw.position_angstrom.x += 400.;
+        }
+        let mut replay = Vec::new();
+        run(&r, &remote, input.as_bytes(), &mut replay)?;
+        assert_eq!(text.as_bytes(), replay);
         let xyz = coordinates(&s, &l)?;
         assert_eq!(xyz, l.to_kinematics()?.reference_coords());
         for bad in [

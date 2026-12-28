@@ -145,6 +145,26 @@ EF0.5/1/5% 8.385/7.317/3.983. Cutoffs round up, ties averaged over permutations.
 These are diagnostic metrics, not official challenge results or a FerrumDock run.
 Keep inputs and per-target reports private.
 
+## FerrumDock cross-target fixed-pose pilot
+
+`casf_screen_pilot.py CASF_ROOT NATIVE_RUN POSE_PANEL NEW [--all]` uses the
+first listed target by default. Only the 100 supplied screening poses enter the
+minimum for each ligand. A duplicate first-pose consistency check is not ranked.
+Retain only complete pools, using the native paired-preparation cohort and
+indexed graph checks from fixed-pool docking. Labels are applied after scoring.
+Raw inter, inter + intra and G1 are diagnostics, not calibrated affinities.
+`--all` keeps unavailable targets and reports available-only macro metrics.
+
+`screen-pilot1` exposed an example-only reference-frame bug: the rejection
+box was centered on the ligand's original preparation rather than the target.
+A 400 Å translated source fixture reproduced the failure. `screen-pilot2`
+centers the same 256 Å box on the target receptor centroid, still rejecting
+any nonzero penalty. All four failures recovered with the original 244 score
+streams unchanged; `docking4` vs `docking3` also preserved 246 score streams
+and all 285 statuses. First target: 248/285, four of five known binders,
+27 unavailable native pairs and ten graph failures. Vina inter ROC AUC .4488,
+G1 .3678, both EF5% zero. Not comparable to the bundled full-panel control.
+
 ## Statistics control
 
 On the bundled AutoDock Vina example, 285/285: Pearson 0.604209 [0.522183, 0.682845], Spearman 0.604665, Kendall tau-b 0.431049. Mean within-group Spearman 0.528070. CASF descriptive SD 1.732527 versus uncalibrated apparent-pK RMSE 1.876898. This reproduces an **external score file**, not FerrumDock performance.

@@ -38,6 +38,24 @@ class DockingPower(unittest.TestCase):
             with self.assertRaises(ValueError):
                 labels(invalid,['a_1','a_ligand'],'a_ligand')
 
+    def test_screen_repeat_and_partial_class_accounting(self):
+        from casf_screen_pilot import report
+        text = '0 -4 3 -2 1 -8\n1 -4 3 -2 1 -8\n2 -3 0 -1 0 -1\n'
+        scores = score_rows(text,['one','two'],None)
+        self.assertEqual(scores['g1'],{'one':-8,'two':-1})
+        with self.assertRaisesRegex(ValueError,'screen repeat drift'):
+            score_rows(text.replace('-8','-9',1),['one','two'],None)
+        rows = [dict(code=c,status='scored',stage='complete',best={k:v[c] for k,v in scores.items()})
+                for c in ('one','two')]
+        rows.append(dict(code='three',status='failed',stage='identity'))
+        summary = report(rows,{'one','three'})
+        self.assertEqual((summary['total'],summary['scored'],summary['binders'],summary['scored_binders']),
+                         (3,2,2,1))
+        self.assertEqual(summary['available_only']['g1']['roc_auc'],1)
+        self.assertEqual(report(rows,{'three'})['reason'],'missing class')
+        with self.assertRaisesRegex(ValueError,'duplicate ligand'):
+            report(rows+rows,{'one'})
+
     def test_control_is_never_ranked_and_intra_is_separate(self):
         text = '0 -10 0 -11 0 -20\n1 -4 3 -2 1 -8\n2 -3 0 -1 0 -1\n'
         scores = score_rows(text,['native','pose'],[-10,0,-11,0])
