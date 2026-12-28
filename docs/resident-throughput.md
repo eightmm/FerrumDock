@@ -58,6 +58,25 @@ a speedup from a single width or budget measurement.
 median delta −193.26 MiB. One pair only; this is a live memory reduction,
 not a throughput improvement, a leak test or constant memory proof.
 
+## Follow-up (2026-12-28)
+
+- Original `7ff794cc` mixed 100k rerun: 27.96 → 35.30 tasks/s, 3,576.275 →
+  2,832.874 s, same 204,467,451,175 evaluations. One pair, below 40/s.
+- `23e34bea` with `94735e76` harness, `switch-results1`: 256-task pilot then
+  ten 1k pairs per switch. Reuse 34.70 → 35.06/s, +0.97% [0.72,1.13],
+  median process VRAM 884 → 958 MiB. Dynamic slots 34.04 → 33.92/s,
+  −0.40% [−1.62,+0.71]. Do not change defaults on these cold runs.
+- `314c38f1` `qual-314c38f1-20261227/soak{1,6}h-2-report`: each 100k,
+  0 failures/cancellations, pipeline drained and credits returned. 24 steps:
+  4,349.382 s, 318,736,783,048 evaluations, 603.50 MiB peak RSS. 160 steps:
+  23,233.558 s, 2,049,134,152,920 evaluations, 613.25 MiB peak RSS. Duration
+  passes, lease/wait qualification false; this binary predates the ready-count fix.
+- `23e34bea` `waves3-cpu` and `waves3-cuda`: 1,024 tasks each, clean,
+  SIGKILL resume and EFBIG recovery, `--require-drain --require-wave-history`,
+  3 live observations per run plus exit. 7/174 reused, 7/18 retries, nine
+  rejection checks each, finalized resume idempotent, per-ID signatures and
+  logical order equal. These snapshots are not independent long-soak proof.
+
 ## What is known
 
 - [Speed27](implementation-backlog.md#speed27-isolate-recovery-cost): same 512 ChEMBL tasks, 3PTB box, seed 42, 1024 chains × 15 proposals, 128 local evaluations, 32 streams / 32 inflight, 8 GiB budget, 9 requested modes, Top-3 DB. Grouping search observations and checkpoint flushes raised journaled throughput 15.28 → 17.71/s. Search still took about 19.8 s of 28.9 s. Without a journal an earlier pair measured 23.78/s. Even **zero** non-search cost at that search time would yield only ~25.9/s. Reaching 60/s requires at least 2.32× faster search, plus host improvements. This is a bound for that sample, not a hardware limit.

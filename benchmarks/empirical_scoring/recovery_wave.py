@@ -20,6 +20,18 @@ from run_throughput_bench import require, REPO
 
 REQUEST_MISMATCH = 'screen resume request or shard digest mismatch'
 FINAL_FILES = ('journal.jsonl', 'results.parquet', 'batch_summary.tsv', 'batch_manifest.json')
+WAVE_HISTORY_LIMIT = 512
+DRAIN_KEYS = frozenset({'unfinished', 'running_batches', 'occupied_slots', 'grid_pins', 'pending_loads', 'work_bytes'})
+WAVE_INT_KEYS = frozenset({
+    'terminal', 'unfinished', 'ready', 'grid_charge_bytes', 'idle_workspace_charge_bytes',
+    'running_batches', 'occupied_slots', 'grid_pins', 'pending_loads', 'work_bytes',
+    'host_items', 'host_bytes', 'staging_bytes', 'output_items', 'output_bytes', 'ready_wait_attempts',
+})
+WAVE_SAMPLE_KEYS = WAVE_INT_KEYS | {'phase', 'device_ordinal', 'owner_elapsed_ms', 'max_ready_wait_ms_so_far'}
+WAVE_EXIT_ZERO_KEYS = DRAIN_KEYS | {
+    'ready', 'idle_workspace_charge_bytes', 'host_items', 'host_bytes',
+    'staging_bytes', 'output_items', 'output_bytes',
+}
 
 
 CUDA_FLAGS = ('--backend cuda --scoring vina --optimizer opt00 --search-strategy mc --seed 42 --num-modes 9 '
@@ -42,6 +54,237 @@ def private_receptors(tasks, root):
         folder.mkdir(parents=True)
         for name in ('receptor.fdmol', 'receptor.pdbqt', 'box.json'):
             shutil.copyfile(REPO/'fixtures/pdb_complexes'/folder.name/name, folder/name)
+
+
+def _is_uint(value):
+    return type(value) is int and value >= 0
+
+
+def _is_pos_int(value):
+    return type(value) is int and value > 0
+
+
+def _is_nonneg_num(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def validate_wave_history(m, count, *, min_live_samples=0):
+    require(isinstance(m, dict) and _is_pos_int(count) and _is_uint(min_live_samples),
+            'invalid manifest or task count')
+    cfg = m.get('configuration')
+    require(isinstance(cfg, dict), 'missing configuration')
+    backend, routing = cfg.get('backend'), cfg.get('routing')
+    devices, ordinals = cfg.get('devices'), cfg.get('device_ordinals')
+    if backend == 'cpu':
+        require(routing == 'cpu' and type(devices) is int and devices == 0 and ordinals == [],
+                'wave history validator requires single-owner cpu configuration')
+        expected_device = None
+    elif backend == 'cuda':
+        require(routing == 'single-device' and type(devices) is int and devices == 1
+                and isinstance(ordinals, list) and len(ordinals) == 1 and _is_uint(ordinals[0]),
+                'wave history validator requires single-owner cuda configuration')
+        expected_device = ordinals[0]
+    else:
+        raise ValueError('unsupported backend for wave history')
+
+    max_inflight = cfg.get('max_inflight')
+    host_budget = cfg.get('host_budget_bytes')
+    device_budget = cfg.get('device_budget_bytes')
+    grid_cache_entries = cfg.get('grid_cache_entries')
+    resident_mc = cfg.get('resident_mc')
+    ragged_mc = cfg.get('ragged_mc')
+    reuse_workspaces = cfg.get('reuse_workspaces')
+    dynamic_slots = cfg.get('dynamic_slots')
+    require(_is_pos_int(max_inflight) and _is_pos_int(host_budget) and _is_pos_int(device_budget)
+            and _is_pos_int(grid_cache_entries)
+            and all(type(flag) is bool for flag in (resident_mc, ragged_mc, reuse_workspaces, dynamic_slots)),
+            'missing or invalid configuration bounds')
+    if 'max_inflight_per_device' in cfg:
+        require(type(cfg['max_inflight_per_device']) is int and cfg['max_inflight_per_device'] == max_inflight,
+                'mismatched max_inflight_per_device')
+    verify_overlap = cfg.get('verify_overlap')
+    if verify_overlap is not None:
+        require(_is_pos_int(verify_overlap), 'invalid verify_overlap')
+    if backend == 'cuda' and resident_mc and not ragged_mc:
+        stream_limit = cfg.get('resident_stream_limit')
+        require(_is_pos_int(stream_limit), 'missing resident_stream_limit')
+        device_slots = min(max_inflight, stream_limit * (2 if dynamic_slots else 1))
+    else:
+        device_slots = 1
+    allow_idle_workspaces = backend == 'cuda' and resident_mc and not ragged_mc and reuse_workspaces
+
+    reused = m.get('verified_tasks_reused', 0)
+    require(_is_uint(reused) and reused < count, 'invalid verified_tasks_reused')
+    fresh = count - reused
+
+    host_peak = None
+    if 'managed_host_charge_peak_bytes' in m:
+        host_peak = m['managed_host_charge_peak_bytes']
+        require(_is_uint(host_peak) and host_peak <= host_budget, 'invalid managed_host_charge_peak_bytes')
+    idle_peak = None
+    if 'resident_workspace_profile' in m:
+        profile = m['resident_workspace_profile']
+        require(isinstance(profile, dict), 'invalid resident_workspace_profile')
+        idle_peak = profile.get('peak_idle_estimated_bytes')
+        require(_is_uint(idle_peak) and idle_peak <= device_budget, 'invalid peak_idle_estimated_bytes')
+    total_ms = None
+    if 'total_ms' in m:
+        total_ms = m['total_ms']
+        require(_is_nonneg_num(total_ms), 'invalid total_ms')
+
+    interval = m.get('scheduler_wave_interval_tasks')
+    live_samples = m.get('scheduler_wave_samples')
+    history = m.get('scheduler_wave_history')
+    require(_is_pos_int(interval) and _is_uint(live_samples) and isinstance(history, list) and len(history) > 0,
+            'missing or invalid scheduler_wave_history envelope')
+    require(live_samples >= min_live_samples, 'too few live wave samples')
+    require(live_samples <= (fresh - 1) // interval, 'live wave sample count exceeds threshold crossings')
+    require(len(history) == min(live_samples + 1, WAVE_HISTORY_LIMIT),
+            'scheduler_wave_history length does not match bounded single-owner retention')
+
+    live = history[:-1]
+    exit_sample = history[-1]
+    dropped_live = live_samples - len(live)
+    prev_live_terminal = None
+    prev_elapsed = None
+    prev_attempts = None
+    prev_wait = None
+
+    for idx, sample in enumerate(history):
+        is_exit = idx == len(history) - 1
+        require(isinstance(sample, dict) and sample.keys() == WAVE_SAMPLE_KEYS,
+                'invalid wave sample schema')
+        require(sample['phase'] == ('exit' if is_exit else 'live'), 'invalid wave sample phase order')
+        dev = sample['device_ordinal']
+        require(dev is None if expected_device is None else (type(dev) is int and dev == expected_device),
+                'wave sample device_ordinal mismatch')
+        require(all(_is_uint(sample[k]) for k in WAVE_INT_KEYS), 'invalid integer counter in wave sample')
+
+        elapsed = sample['owner_elapsed_ms']
+        require(_is_nonneg_num(elapsed), 'invalid owner_elapsed_ms')
+        if prev_elapsed is not None:
+            require(elapsed >= prev_elapsed, 'non-monotonic owner_elapsed_ms')
+        prev_elapsed = elapsed
+
+        attempts = sample['ready_wait_attempts']
+        wait_ms = sample['max_ready_wait_ms_so_far']
+        if attempts == 0:
+            require(wait_ms is None, 'unexpected max_ready_wait_ms_so_far with zero attempts')
+        else:
+            require(_is_nonneg_num(wait_ms) and wait_ms <= elapsed + 0.002,
+                    'invalid or out-of-range max_ready_wait_ms_so_far')
+        if prev_attempts is not None:
+            require(attempts >= prev_attempts, 'non-monotonic ready_wait_attempts')
+        if prev_wait is not None:
+            require(wait_ms is not None and wait_ms >= prev_wait, 'non-monotonic max_ready_wait_ms_so_far')
+        prev_attempts, prev_wait = attempts, wait_ms
+
+        terminal, unfinished = sample['terminal'], sample['unfinished']
+        require(terminal + unfinished == fresh, 'wave sample terminal/unfinished conservation mismatch')
+        if is_exit:
+            require(terminal == fresh and unfinished == 0, 'exit wave sample is not terminal')
+            require(all(sample[k] == 0 for k in WAVE_EXIT_ZERO_KEYS),
+                    'exit wave sample did not drain all leases and credits')
+        else:
+            require(unfinished > 0 and interval <= terminal < fresh, 'live wave sample out of range')
+            if prev_live_terminal is None:
+                require(terminal // interval >= dropped_live + 1,
+                        'first retained live wave sample below dropped threshold bound')
+            else:
+                require(terminal > prev_live_terminal and terminal // interval > prev_live_terminal // interval,
+                        'live wave sample did not cross a new threshold')
+            prev_live_terminal = terminal
+
+        # Bounds and credit invariants on both live and exit samples.
+        host_items, output_items, ready = sample['host_items'], sample['output_items'], sample['ready']
+        host_bytes, output_bytes, staging_bytes = sample['host_bytes'], sample['output_bytes'], sample['staging_bytes']
+        running, slots, pins = sample['running_batches'], sample['occupied_slots'], sample['grid_pins']
+        pending_loads = sample['pending_loads']
+        grid_bytes, work_bytes = sample['grid_charge_bytes'], sample['work_bytes']
+        idle_bytes = sample['idle_workspace_charge_bytes']
+
+        require(host_items <= max_inflight and host_items <= unfinished
+                and output_items <= max_inflight and ready + output_items <= host_items,
+                'wave sample host/output/ready item bound exceeded')
+        require(host_bytes <= host_budget and output_bytes <= host_budget
+                and staging_bytes <= host_budget // 4 and staging_bytes <= host_bytes,
+                'wave sample host/output/staging byte bound exceeded')
+        if verify_overlap is not None:
+            require(host_bytes + output_bytes <= host_budget, 'wave sample overlap host budget exceeded')
+        if host_peak is not None:
+            require(host_bytes <= host_peak, 'wave sample host_bytes exceeds managed_host_charge_peak_bytes')
+        if host_items == 0:
+            require(host_bytes == 0 and ready == 0 and staging_bytes == 0, 'leaked host credits with zero host_items')
+        if output_items == 0:
+            require(output_bytes == 0, 'leaked output_bytes with zero output_items')
+
+        require(running == slots == pins and slots <= device_slots and running <= output_items,
+                'wave sample batch/slot/pin invariant violated')
+        require(pending_loads <= grid_cache_entries, 'wave sample pending_loads exceeds grid_cache_entries')
+        require(grid_bytes + work_bytes <= device_budget, 'wave sample device budget exceeded')
+        require(idle_bytes <= device_budget, 'wave sample idle_workspace_charge_bytes exceeds device budget')
+        if not allow_idle_workspaces:
+            require(idle_bytes == 0, 'unexpected idle_workspace_charge_bytes')
+        if idle_peak is not None:
+            require(idle_bytes <= idle_peak, 'wave sample idle_workspace_charge_bytes exceeds profile peak')
+        if running == 0:
+            require(work_bytes == 0 and staging_bytes == 0, 'leaked work or staging bytes with zero running batches')
+
+    if total_ms is not None:
+        require(exit_sample['owner_elapsed_ms'] <= total_ms + 0.002,
+                'exit owner_elapsed_ms exceeds manifest total_ms')
+
+    # Cross-check single-owner drain, ready-wait and accounting receipts at exit.
+    drain_samples = m.get('scheduler_drain_samples')
+    drain_max = m.get('scheduler_drain_max')
+    require(type(drain_samples) is int and drain_samples == 1 and 'scheduler_drain_reason' not in m
+            and isinstance(drain_max, dict) and drain_max.keys() == DRAIN_KEYS
+            and all(type(v) is int and v == 0 for v in drain_max.values()),
+            'single-owner scheduler drain receipt missing or nonempty')
+
+    top_attempts = m.get('ready_wait_attempts')
+    require(type(top_attempts) is int and top_attempts == exit_sample['ready_wait_attempts'],
+            'exit ready_wait_attempts disagrees with manifest')
+    if top_attempts == 0:
+        require(m.get('max_ready_wait_ms') is None and m.get('ready_wait_reason') == 'no-dispatched-attempts',
+                'manifest ready_wait fields disagree with zero attempts')
+    else:
+        top_wait = m.get('max_ready_wait_ms')
+        require('ready_wait_reason' not in m and _is_nonneg_num(top_wait)
+                and abs(exit_sample['max_ready_wait_ms_so_far'] - top_wait) <= 0.0015,
+                'exit max_ready_wait_ms_so_far disagrees with manifest max_ready_wait_ms')
+
+    accounting = m.get('accounting')
+    if accounting is not None:
+        require(isinstance(accounting, dict) and accounting.get('pipeline_drained') is True
+                and accounting.get('credits_released') is True, 'manifest accounting did not drain')
+        if (accounting.get('completed') == count and accounting.get('failed') == 0
+                and accounting.get('cancelled') == 0):
+            require(exit_sample['ready_wait_attempts'] >= fresh,
+                    'completed fresh tasks missing ready_wait dispatch attempts')
+
+    return dict(
+        interval_tasks=interval,
+        live_samples=live_samples,
+        retained_samples=len(history),
+        retained_live_samples=len(live),
+        truncated=live_samples + 1 > WAVE_HISTORY_LIMIT,
+        fresh_tasks=fresh,
+        device_ordinal=expected_device,
+        owner_elapsed_ms=exit_sample['owner_elapsed_ms'],
+        ready_wait_attempts=exit_sample['ready_wait_attempts'],
+        max_ready_wait_ms_so_far=exit_sample['max_ready_wait_ms_so_far'],
+        peak_ready=max(s['ready'] for s in history),
+        peak_host_items=max(s['host_items'] for s in history),
+        peak_host_bytes=max(s['host_bytes'] for s in history),
+        peak_output_items=max(s['output_items'] for s in history),
+        peak_output_bytes=max(s['output_bytes'] for s in history),
+        peak_staging_bytes=max(s['staging_bytes'] for s in history),
+        peak_running_batches=max(s['running_batches'] for s in history),
+        peak_grid_charge_bytes=max(s['grid_charge_bytes'] for s in history),
+        peak_work_bytes=max(s['work_bytes'] for s in history),
+        peak_idle_workspace_charge_bytes=max(s['idle_workspace_charge_bytes'] for s in history),
+    )
 
 
 def validate_drain(m, count):
@@ -160,6 +403,8 @@ def main():
     p.add_argument('--negative-probes', action='store_true',
                    help='reject changed task seed and order on separate copies of the interrupted output')
     p.add_argument('--require-drain', action='store_true', help='require measured scheduler drains and one dispatch per fresh task')
+    p.add_argument('--require-wave-history', action='store_true',
+                   help='require valid single-owner scheduler_wave_history receipts on live and exit samples')
     args = p.parse_args()
     out, library, fd, reader = [v.resolve() for v in (args.out, args.library, args.binary, args.reader)]
     out.mkdir()
@@ -181,12 +426,13 @@ def main():
         if args.backend == 'cpu':
             flags.extend(['--verify-overlap', '4', '--profile-stages'])
         flags.extend(['--verify-overlap-receptors', '4'])
-    if args.require_drain and '--profile-stages' not in flags:
+    if (args.require_drain or args.require_wave_history) and '--profile-stages' not in flags:
         flags.append('--profile-stages')
-    drains = {}
+    drains, waves = {}, {}
     atomic_json(out/'plan.json', dict(binary=digest(fd), require_drain=args.require_drain,
                 negative_probes=args.negative_probes, manifest=digest(manifest), reader=digest(reader),
-                library=digest(library/'pack/prepared-library.pack'), flags=flags, script=digest(__file__)))
+                library=digest(library/'pack/prepared-library.pack'), flags=flags, script=digest(__file__),
+                **({'require_wave_history': True} if args.require_wave_history else {})))
 
     def run(name, folder, src=manifest, expected=0, *, limit=False, diagnostic=None):
         cmd = [str(fd), *flags, '--manifest', str(src), '--out-dir', str(folder)]
@@ -244,6 +490,8 @@ def main():
         validate_execution(m, events, args.backend, args.count)
         if args.require_drain:
             drains[folder.name] = validate_drain(m, args.count)
+        if args.require_wave_history:
+            waves[folder.name] = validate_wave_history(m, args.count)
         require([t['task_id'] for t in m['tasks']] == ids and [t['seed'] for t in m['tasks']] ==
                 [t['seed'] for t in tasks], 'order or seed drift')
         if args.multi_overlap:
@@ -296,6 +544,8 @@ def main():
     validate_execution(recovered, journal(limited), args.backend, args.count)
     if args.require_drain:
         drains[limited.name] = validate_drain(recovered, args.count)
+    if args.require_wave_history:
+        waves[limited.name] = validate_wave_history(recovered, args.count)
     require(digest(limited/'results.parquet') == recovered['result_db_sha256'] and
             [t['task_id'] for t in recovered['tasks']] == ids, 'restored DB digest or order drift')
     restored = subprocess.check_output([reader, str(args.count)], cwd=limited)
@@ -306,7 +556,8 @@ def main():
                 negative_probes=args.negative_probes, interrupted_journal_sha256=interrupted_hash,
                 finalized_resume_idempotent=True, finalized_sha256=finalized_hashes,
                 multi_overlap=args.multi_overlap, recovered_efbig=True, backend=args.backend,
-                **({'scheduler_drains': drains} if args.require_drain else {})))
+                **({'scheduler_drains': drains} if args.require_drain else {}),
+                **({'scheduler_waves': waves} if args.require_wave_history else {})))
     print((out/'summary.json').read_text())
 
 
