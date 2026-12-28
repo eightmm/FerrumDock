@@ -101,7 +101,17 @@ cannot separate sampling, archive and clustering losses. Top1 for 0–3 and
 4–7 was 191/375 and 256/515. Do not compare to fixed-decoy power as a speed
 or accuracy improvement. Alternate arms `--chains 32` and `--chains 32
 --local-evals 32` test greater effort and an equal nominal local cap product,
-respectively. Actual evaluations and time still need separate comparison.
+respectively. `casf_redock_pairs.py BASE BASE_REPORT ARM ARM_REPORT NEW.json`
+checks the matched input, binary, trial identities and budgets. Both arms also
+completed all 1,290 prepared trials, with the same 135 missing:
+
+| Chains × local cap | Actual evaluations | Sym Top1 / Top9 / pool | Top1 delta vs 8×128 (pp, 95% CI) |
+|---|---:|---:|---:|
+| 32×128 | 137,111,412 | 732 / 943 / 988 | +16.74 [13.13,20.40] |
+| 32×32 | 23,899,420 | 424 / 604 / 636 | −7.13 [−10.27,−4.06] |
+
+Neither is a matched-evaluation or matched-time improvement. Do not use these
+CASF results to select production settings.
 
 ## Statistics control
 

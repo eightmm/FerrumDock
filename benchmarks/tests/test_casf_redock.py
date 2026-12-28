@@ -20,6 +20,15 @@ class RedockTests(unittest.TestCase):
         self.assertEqual((result['gains'],result['losses']),(1,1))
         self.assertEqual((result['hits']['top1'],result['ranking_miss'],result['pool_miss']),(1,1,1))
 
+    def test_paired_seed_and_identity(self):
+        from casf_redock_pairs import paired
+        a = [dict(code=str(i),seed=42,target=i,dof=0,automorphisms=1,sym={'top1':False}) for i in (1,2)]
+        b = [dict(x,sym={'top1':True}) for x in a]
+        self.assertEqual(paired(a,b,'sym','top1')['ci95_pp'],(100.,100.))
+        for tamper in (dict(seed=43),dict(target=2),dict(sym={'top1':1})):
+            with self.assertRaises(ValueError):
+                paired(a,[dict(b[0],**tamper),b[1]],'sym','top1')
+
     def test_explicit_budget_arms_do_not_mutate_default(self):
         base = search_flags(8)
         for width,cap in [(32,32),(32,128)]:

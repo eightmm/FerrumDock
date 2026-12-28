@@ -65,7 +65,10 @@ not a throughput improvement, a leak test or constant memory proof.
 - `23e34bea` with `94735e76` harness, `switch-results1`: 256-task pilot then
   ten 1k pairs per switch. Reuse 34.70 → 35.06/s, +0.97% [0.72,1.13],
   median process VRAM 884 → 958 MiB. Dynamic slots 34.04 → 33.92/s,
-  −0.40% [−1.62,+0.71]. Do not change defaults on these cold runs.
+  −0.40% [−1.62,+0.71]. `switch-scale1` reuse at 10k reversed direction:
+  35.743 → 34.587/s, peak process VRAM 896 → 974 MiB. One pair, 30k poses,
+  20,447,882,825 evaluations each; comparison passed but the nonpositive
+  speed gate stopped the 100k arm (exit 3). Do not change defaults.
 - `314c38f1` `qual-314c38f1-20261227/soak{1,6}h-2-report`: each 100k,
   0 failures/cancellations, pipeline drained and credits returned. 24 steps:
   4,349.382 s, 318,736,783,048 evaluations, 603.50 MiB peak RSS. 160 steps:
