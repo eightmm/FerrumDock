@@ -533,6 +533,44 @@ Two CPU pilot runs (10gs, 1xjd, 1tlp, 1hsg; seeds 42–44; cap 32768, local
 and Top-9 were both 4/12 for both RE/8 arms. This is a replay and accounting
 check, not a quality or throughput win.
 
+### Fragment, restart and epoch controls (CPU research, 2026-12-28)
+
+Append `,coop_fragment_re8,coop_restart_re8` to the four-arm list above.
+Each variation requires the whole-vector `coop_csa_re8` control.
+
+- `coop_fragment_re8` swaps a joint and **all** its descendant torsions,
+  retaining the rigid frame and all other angles. Minimize `abs(n - 2*size)`
+  over proper subtrees, breaking ties by prepared joint index. Decode the
+  16-hex-digit mask with bit zero for joint zero. A zero/one-torsion ligand
+  or identical selected angles keeps fresh draws. Reject an unavailable
+  strict fragment tree or mismatched width before search. No new RNG calls.
+- `coop_restart_re8` keeps the whole-vector operator but preserves checkpoint
+  recipients with fewer than four consecutive proposals without an accepted
+  best improvement. Accepted exchanges reset progress. Skips cost no calls;
+  unused quota stays with the same slot for suffix MC. This is different from
+  `coop_stalled_re8`, which gates exchange, not checkpoint restarts.
+- Run hard-only MC separately with `--arms mc,mc_multi_epoch_e3_csa,mc_multi_epoch_e4_csa,mc_multi_epoch_e4_anneal`.
+  The E4 comparator uses a fixed 2 Å bank. The annealed treatment selects from
+  3, 2.5 and 2 Å banks at successive checkpoints. Each bank sees every prior
+  eligible candidate until retired, so early wide-cutoff rejections can still
+  enter later banks. Only the last crossed boundary fires per batch. These
+  are bank restarts, **not** repeated steric exchanges or CSA crossover.
+
+`python3 -B benchmarks/empirical_scoring/cooperative_panel.py SHARDS FIXTURES NEW.csv`
+checks each dev `<id>.jsonl` via `search_policy_comparison.py` and verifies
+six input hashes per target. Seeds 42–46, 82 targets, cap 32768, 16 starts,
+local 128, no repeats. Report common retained-graph RMSD ≤2 Å, not PB2;
+`joint1` uses only the harness geometry checks. Paired 95% intervals resample
+whole targets 10,000 times (seed 20261226); no adjustment for multiple arms.
+Search milliseconds under concurrent CPU load do not measure isolated speed.
+Use `--split held_out` for the 39 remaining Panel v2 targets. To isolate
+local depth, use the same E4 executable and `--arms mc,mc_multi_epoch_e4_csa`
+with `--local-evals 64` or `192` instead of `128`, keeping the total cap.
+Pass `--depth 64|192 --baseline128 EPOCH_ROOT` to the panel audit. Each root
+must contain an identical `binary.sha256` (digest only) of `EPOCH_ROOT/bench`.
+Check `differing_effort_pairs`; matching the cap is not matching actual calls.
+The harness ties the local iteration ceiling to the local evaluation limit.
+
 ### Cooperative replica exchange (CPU research only)
 
 `search_policy_bench` accepts `--arms factorial_s1,steric-cooperative-v1,coop_re8,coop_re16,coop_re32`.

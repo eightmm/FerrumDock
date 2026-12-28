@@ -175,6 +175,10 @@ struct HardBank {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CrossoverWork {
+    /// None selects all torsions. Some(0) means no proper subtree is possible.
+    pub fragment_mask: Option<u64>,
+    /// When enabled, hard restart slots showing recent progress are preserved.
+    pub restart_skips: Option<usize>,
     pub attempted: usize,
     pub installed: usize,
     pub evaluations: usize,
@@ -567,12 +571,62 @@ pub fn run_steric_cooperative_re(
 }
 
 // A factorial cell cannot accidentally enable cooperative promotion or exchange.
-enum BankPolicy {
+enum BankPolicy<'a> {
     Factorial(StericBankCell),
     Cooperative,
     Fixed(std::num::NonZeroUsize),
     Stalled8,
-    Crossover8,
+    Crossover8(CrossoverMode<'a>),
+}
+
+/// Single-factor controls relative to the whole-vector crossover arm.
+#[derive(Clone, Copy)]
+pub enum CrossoverMode<'a> {
+    Whole,
+    Fragment(&'a fd_core::MolecularKinematics),
+    StalledRestarts,
+}
+
+// Parent indices precede their descendants, but sibling branches may interleave.
+// Select the most balanced proper subtree, breaking ties by prepared joint order.
+fn fragment_mask(parents: &[u32]) -> Option<u64> {
+    let n = parents.len();
+    if n > 64 {
+        return None;
+    }
+    let mut masks = [0u64; 64];
+    for (i, &p) in parents.iter().enumerate().rev() {
+        masks[i] |= 1u64 << i;
+        let p = p as usize;
+        if p < i {
+            masks[p] |= masks[i];
+        } else if p != n {
+            return None;
+        }
+    }
+    Some(
+        masks[..n]
+            .iter()
+            .copied()
+            .filter(|m| (m.count_ones() as usize) < n)
+            .min_by_key(|m| n.abs_diff(2 * m.count_ones() as usize))
+            .unwrap_or(0),
+    )
+}
+
+fn reciprocal_children(a: &Pose, b: &Pose, mask: Option<u64>) -> Option<[Pose; 2]> {
+    if let Some(mask) = mask {
+        let (mut x, mut y) = (a.clone(), b.clone());
+        for (i, (u, v)) in x.torsions.iter_mut().zip(&mut y.torsions).enumerate() {
+            if mask & (1u64 << i) != 0 {
+                std::mem::swap(u, v);
+            }
+        }
+        (x.torsions != a.torsions).then_some([x, y])
+    } else {
+        (a.torsions != b.torsions)
+            .then(|| [crate::csa::crossover(a, b), crate::csa::crossover(b, a)])
+    }
 }
 
 /// RE/8 with reciprocal CSA children instead of the two fresh checkpoint starts.
@@ -585,11 +639,32 @@ pub fn run_steric_cooperative_crossover_re8(
     observe_hard: &dyn Fn(&CandidatePose),
     cancel: Option<&AtomicBool>,
 ) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
+    run_crossover_ablation(
+        evaluators,
+        promotion,
+        search,
+        CrossoverMode::Whole,
+        geometry_valid,
+        observe_hard,
+        cancel,
+    )
+}
+
+/// Run a controlled variation of the RE/8 CSA checkpoint.
+pub fn run_crossover_ablation(
+    evaluators: [&dyn PoseSearchEvaluator; WIDTH],
+    promotion: &dyn PoseSearchEvaluator,
+    search: &SearchConfig,
+    mode: CrossoverMode<'_>,
+    geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    observe_hard: &dyn Fn(&CandidatePose),
+    cancel: Option<&AtomicBool>,
+) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
     run_steric_bank_policy(
         evaluators,
         promotion,
         search,
-        BankPolicy::Crossover8,
+        BankPolicy::Crossover8(mode),
         geometry_valid,
         observe_hard,
         &mut LineageTracker::off(),
@@ -626,7 +701,7 @@ fn run_steric_bank_policy(
     evaluators: [&dyn PoseSearchEvaluator; WIDTH],
     promotion: &dyn PoseSearchEvaluator,
     search: &SearchConfig,
-    policy: BankPolicy,
+    policy: BankPolicy<'_>,
     geometry_valid: &dyn Fn(&CandidatePose) -> bool,
     observe_hard: &dyn Fn(&CandidatePose),
     lineage: &mut LineageTracker<'_>,
@@ -643,7 +718,7 @@ fn run_steric_bank_policy(
         BankPolicy::Cooperative => (StericBankCell::StericBank, true, 0, None),
         BankPolicy::Fixed(n) => (StericBankCell::StericBank, true, n.get(), None),
         BankPolicy::Stalled8 => (StericBankCell::StericBank, true, 8, Some(0)),
-        BankPolicy::Crossover8 => (StericBankCell::StericBank, true, 8, None),
+        BankPolicy::Crossover8(_) => (StericBankCell::StericBank, true, 8, None),
     };
     let fail_early = |err: SearchError| CountedBatchSearchError {
         error: err,
@@ -707,7 +782,27 @@ fn run_steric_bank_policy(
         soft_promotions_qualified: 0,
         exchange_interval,
         progress_skips,
-        crossover: matches!(policy, BankPolicy::Crossover8).then(CrossoverWork::default),
+        crossover: if let BankPolicy::Crossover8(mode) = policy {
+            let mut work = CrossoverWork::default();
+            match mode {
+                CrossoverMode::Whole => (),
+                CrossoverMode::StalledRestarts => work.restart_skips = Some(0),
+                CrossoverMode::Fragment(kin) => {
+                    work.fragment_mask = kin
+                        .fragment_tree_indices()
+                        .filter(|(p, _)| p.len() == torsions)
+                        .and_then(|(p, _)| fragment_mask(p));
+                    if work.fragment_mask.is_none() {
+                        return Err(fail_early(SearchError::EvaluatorMismatch(
+                            "CSA fragment needs matching prepared torsion tree",
+                        )));
+                    }
+                }
+            }
+            Some(work)
+        } else {
+            None
+        },
         cross_joint_evaluations: 0,
         cross_invalid_outcomes: 0,
         exchange_attempts: 0,
@@ -1053,7 +1148,8 @@ fn run_factorial_inner(
                             lineage: &mut LineageTracker<'_>,
                             next_id: &mut u64|
      -> Result<(), SearchError> {
-        let gated = diag.progress_skips.is_some();
+        let gated = diag.progress_skips.is_some()
+            || diag.crossover.is_some_and(|w| w.restart_skips.is_some());
         if gated {
             for sw in slots.iter_mut() {
                 sw.progress = Progress::new(sw.energy.search_objective);
@@ -1284,14 +1380,17 @@ fn run_factorial_inner(
 
         // Freeze both parents before any checkpoint solve. Rigid ligands, identical
         // torsions and underfilled banks keep the original preassigned fresh starts.
-        let cross = diag.crossover.is_some()
-            && sorted_bank.len() >= 2
-            && sorted_bank[0].1.pose.torsions != sorted_bank[1].1.pose.torsions;
-        if cross {
-            let a = &sorted_bank[0].1.pose;
-            let b = &sorted_bank[1].1.pose;
-            fresh_poses[0] = crate::csa::crossover(a, b);
-            fresh_poses[1] = crate::csa::crossover(b, a);
+        let children = diag.crossover.and_then(|work| {
+            reciprocal_children(
+                &sorted_bank.first()?.1.pose,
+                &sorted_bank.get(1)?.1.pose,
+                work.fragment_mask,
+            )
+        });
+        let cross = children.is_some();
+        if let Some([x, y]) = children {
+            fresh_poses[0] = x;
+            fresh_poses[1] = y;
         }
         let mut bank_cursor = 0usize;
         for (idx, &slot) in RECIPIENT_SLOTS.iter().enumerate() {
@@ -1301,6 +1400,16 @@ fn run_factorial_inner(
             }
             if !slots[slot].initialized || (diag.cooperative && slots[slot].remaining_suffix == 0) {
                 continue;
+            }
+            if let Some(skips) = diag
+                .crossover
+                .as_mut()
+                .and_then(|w| w.restart_skips.as_mut())
+            {
+                if slots[slot].progress.stale < 4 {
+                    *skips += 1;
+                    continue;
+                }
             }
             // In H1/S1, slots index 0 and 1 (slots 0, 4) restart fresh; indices 2 and 3 (slots 8, 12) use bank.
             let try_bank = cell.uses_bank() && idx >= FRESH_PREFIX;
@@ -1716,7 +1825,9 @@ fn exchange_sweep(
                 std::mem::swap(&mut a.pose, &mut b.pose);
                 a.energy = ea;
                 b.energy = eb;
-                if diag.progress_skips.is_some() {
+                if diag.progress_skips.is_some()
+                    || diag.crossover.is_some_and(|w| w.restart_skips.is_some())
+                {
                     a.progress = Progress::new(ea.search_objective);
                     b.progress = Progress::new(eb.search_objective);
                 }
@@ -1897,6 +2008,25 @@ mod tests {
     }
 
     #[test]
+    fn fragment_exchange_respects_interleaved_descendants_and_frame() {
+        assert_eq!(fragment_mask(&[1]), Some(0));
+        assert_eq!(fragment_mask(&[0]), None);
+        assert_eq!(fragment_mask(&[65; 65]), None);
+        let mask = fragment_mask(&[5, 5, 0, 1, 2]);
+        assert_eq!(mask, Some(0b10101));
+        let mut a = Pose::identity(5);
+        let mut b = Pose::identity(5);
+        a.translation.x = 2.;
+        b.torsions.fill(1.);
+        let [x, y] = reciprocal_children(&a, &b, mask).unwrap();
+        assert_eq!(x.translation, a.translation);
+        assert_eq!(y.translation, b.translation);
+        assert_eq!(x.torsions, [1., 0., 1., 0., 1.]);
+        assert_eq!(y.torsions, [0., 1., 0., 1., 0.]);
+        assert!(reciprocal_children(&a, &y, mask).is_none());
+    }
+
+    #[test]
     fn csa_children_pay_for_hard_solves_and_replay_at_fixed_cap() {
         struct Flexible;
         impl PoseSearchEvaluator for Flexible {
@@ -1946,6 +2076,27 @@ mod tests {
         let (b, again) = run();
         assert_eq!(a.result.candidates, b.result.candidates);
         assert_eq!(d, again);
+    }
+
+    #[test]
+    fn recent_progress_preserves_all_four_slots_without_debiting_restarts() {
+        let evals = lambda_wells(false);
+        let handles = std::array::from_fn(|i| &evals[i] as &dyn PoseSearchEvaluator);
+        let s = base_search(42, 128);
+        let (result, diag) = run_crossover_ablation(
+            handles,
+            &evals[0],
+            &s,
+            CrossoverMode::StalledRestarts,
+            &|_| true,
+            &|_| {},
+            None,
+        )
+        .unwrap();
+        assert_eq!(diag.crossover.unwrap().restart_skips, Some(4));
+        assert_eq!(diag.bank_restarts_applied + diag.fresh_restarts_applied, 0);
+        assert_eq!(diag.detail.fresh_restart, LocalOptWork::default());
+        assert!(result.work.checked_total().unwrap() <= 128);
     }
 
     #[test]

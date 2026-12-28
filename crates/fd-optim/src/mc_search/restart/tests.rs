@@ -325,6 +325,11 @@ fn multi_epoch_config_validation_rejects_out_of_bounds_parameters() {
             ..valid.clone()
         },
         MultiEpochConfig {
+            bank_restart_slots: usize::MAX,
+            fresh_restart_slots: 1,
+            ..valid.clone()
+        },
+        MultiEpochConfig {
             bank_restart_slots: 12,
             fresh_restart_slots: 5,
             ..valid
@@ -463,6 +468,117 @@ fn multi_epoch_e3_and_e4_trigger_exact_boundaries_rotate_parents_and_account_wor
         diag_e4.triggered_epochs[0].parent_ids,
         diag_e4.triggered_epochs[1].parent_ids
     );
+}
+
+#[test]
+fn annealed_csa_recovers_earlier_offers_at_each_tighter_cutoff() {
+    let mut cfg = config(11);
+    let poses = cfg.initial_poses.as_mut().unwrap();
+    for (pose, x) in poses.iter_mut().zip([0.0, 2.0, 4.5, 7.25]) {
+        pose.translation.x = x;
+    }
+    let multi_cfg = MultiEpochConfig {
+        num_epochs: 4,
+        ..Default::default()
+    };
+    let eligible = |c: &CandidatePose| c.candidate_id <= 4;
+    let run = || {
+        run_multi_epoch_mc_with_diversity_annealing(
+            &Recorder::default(),
+            &cfg,
+            &multi_cfg,
+            &eligible,
+            None,
+        )
+    };
+    let (result, diag) = run();
+    assert_eq!(result.as_ref().unwrap().work, LocalOptWork::joint(192));
+    assert_eq!(diag.total_eligible_candidates, 4);
+    assert_eq!(diag.total_fresh_attempts, 6);
+    assert_eq!(diag.final_bank_size, 4);
+    let events = &diag.triggered_epochs;
+    assert_eq!(events.len(), 3);
+    // At 3.0, 2.5 and 2.0 the strict RMSD comparison admits successively
+    // more of the same four initial poses. Prior parents rotate to the back.
+    assert_eq!(
+        (events[0].bank_size, &events[0].parent_ids[..]),
+        (2, &[1, 3][..])
+    );
+    assert_eq!(
+        (events[1].bank_size, &events[1].parent_ids[..]),
+        (3, &[4, 1][..])
+    );
+    assert_eq!(
+        (events[2].bank_size, &events[2].parent_ids[..]),
+        (4, &[2, 3][..])
+    );
+    assert_eq!(run(), (result, diag));
+
+    let (_, fixed) = run_multi_epoch_mc(&Recorder::default(), &cfg, &multi_cfg, &eligible, None);
+    assert_eq!(fixed.triggered_epochs[0].parent_ids, [1, 2]);
+    assert!(fixed
+        .triggered_epochs
+        .iter()
+        .all(|event| event.bank_size == 4));
+}
+
+#[test]
+fn annealing_uses_latest_crossed_boundary_when_batches_skip_checkpoints() {
+    let mut cfg = config(2);
+    let poses = cfg.initial_poses.as_mut().unwrap();
+    for (pose, x) in poses.iter_mut().zip([0.0, 2.9, 5.4]) {
+        pose.translation.x = x;
+    }
+    let multi_cfg = MultiEpochConfig {
+        num_epochs: 8,
+        ..Default::default()
+    };
+    let (result, diag) = run_multi_epoch_mc_with_diversity_annealing(
+        &Recorder::default(),
+        &cfg,
+        &multi_cfg,
+        &|c| c.candidate_id <= 3 || c.candidate_id == 24,
+        None,
+    );
+    assert_eq!(result.unwrap().work, LocalOptWork::joint(48));
+    let events = &diag.triggered_epochs;
+    assert_eq!(events.len(), 2);
+    assert_eq!((events[0].epoch_index, events[0].bank_size), (2, 2));
+    // The fifth boundary admits both the earlier 2.5 Å neighbor and
+    // candidate 24 from the proposal batch after the second boundary.
+    assert_eq!((events[1].epoch_index, events[1].bank_size), (5, 4));
+    assert_eq!(events[1].parent_ids, [3, 24]);
+}
+
+#[test]
+fn annealing_replays_fixed_control_for_at_most_one_checkpoint_and_non_csa() {
+    let cfg = config(5);
+    for (num_epochs, policy) in [
+        (1, CheckpointPolicy::Csa),
+        (2, CheckpointPolicy::Csa),
+        (3, CheckpointPolicy::Continue),
+        (3, CheckpointPolicy::Fresh),
+        (3, CheckpointPolicy::Energy),
+    ] {
+        let multi_cfg = MultiEpochConfig {
+            num_epochs,
+            policy,
+            ..Default::default()
+        };
+        let fixed = Recorder::default();
+        let annealed = Recorder::default();
+        assert_eq!(
+            run_multi_epoch_mc_with_diversity_annealing(
+                &annealed,
+                &cfg,
+                &multi_cfg,
+                &|_| true,
+                None
+            ),
+            run_multi_epoch_mc(&fixed, &cfg, &multi_cfg, &|_| true, None)
+        );
+        assert_eq!(annealed.starts, fixed.starts);
+    }
 }
 
 #[test]

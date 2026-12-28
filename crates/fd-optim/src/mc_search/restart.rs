@@ -1,4 +1,4 @@
-//! Single-checkpoint hard-objective MC experiments. The output archive stays
+//! Checkpoint hard-objective MC experiments. The output archive stays
 //! independent of either sampling bank, including for Metropolis-rejected poses.
 use super::{
     derive_domain_rng, run_mc_search_mixed_batch_counted, sample_initial_pose, CandidatePose,
@@ -13,6 +13,7 @@ const FIRST_RESTART: usize = 12;
 const FIRST_FRESH: usize = 14;
 const BANK_SIZE: usize = 16;
 const BANK_CUTOFF: f64 = 2.0;
+const ANNEAL_INITIAL_CUTOFF: f64 = 3.0;
 const FRESH_DOMAIN: u64 = u64::from_be_bytes(*b"MCRest01");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -80,7 +81,11 @@ impl MultiEpochConfig {
                 "multi-epoch MC requires finite positive bank_rmsd_cutoff_angstrom",
             ));
         }
-        if self.bank_restart_slots + self.fresh_restart_slots > SLOTS {
+        if self
+            .bank_restart_slots
+            .saturating_add(self.fresh_restart_slots)
+            > SLOTS
+        {
             return Err(SearchError::InvalidConfig(
                 "multi-epoch MC bank_restart_slots + fresh_restart_slots exceeds 16 slots",
             ));
@@ -198,6 +203,52 @@ pub fn run_multi_epoch_mc<E: PoseSearchEvaluator + ?Sized>(
     Result<CountedMcSearchResult, CountedBatchSearchError>,
     MultiEpochDiagnostics,
 ) {
+    run_multi_epoch_mc_impl(evaluator, config, multi_cfg, geometry_valid, cancel, false)
+}
+
+/// Planned CSA cutoff at a one-based checkpoint. The final epoch has no restart.
+pub fn annealed_bank_cutoff(epochs: usize, checkpoint: usize) -> Option<f64> {
+    if !(2..=8).contains(&epochs) || !(1..epochs).contains(&checkpoint) {
+        return None;
+    }
+    let fraction = if epochs == 2 {
+        1.0
+    } else {
+        (checkpoint - 1) as f64 / (epochs - 2) as f64
+    };
+    Some(ANNEAL_INITIAL_CUTOFF - fraction * (ANNEAL_INITIAL_CUTOFF - BANK_CUTOFF))
+}
+
+/// Run multi-epoch MC with a linearly decreasing CSA bank cutoff in angstroms.
+/// The first scheduled checkpoint uses 3.0 and the last uses 2.0. A single
+/// checkpoint uses 2.0. With no checkpoints or a non-CSA policy this is
+/// equivalent to [`run_multi_epoch_mc`]. The schedule overrides the configured
+/// bank cutoff for CSA checkpoints. Each bank sees all eligible offers through
+/// its checkpoint, including candidates rejected at a wider cutoff.
+pub fn run_multi_epoch_mc_with_diversity_annealing<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    config: &SearchConfig,
+    multi_cfg: &MultiEpochConfig,
+    geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    cancel: Option<&AtomicBool>,
+) -> (
+    Result<CountedMcSearchResult, CountedBatchSearchError>,
+    MultiEpochDiagnostics,
+) {
+    run_multi_epoch_mc_impl(evaluator, config, multi_cfg, geometry_valid, cancel, true)
+}
+
+fn run_multi_epoch_mc_impl<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    config: &SearchConfig,
+    multi_cfg: &MultiEpochConfig,
+    geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    cancel: Option<&AtomicBool>,
+    anneal_diversity: bool,
+) -> (
+    Result<CountedMcSearchResult, CountedBatchSearchError>,
+    MultiEpochDiagnostics,
+) {
     let base_diag = MultiEpochDiagnostics {
         config_num_epochs: multi_cfg.num_epochs,
         ..Default::default()
@@ -235,6 +286,24 @@ pub fn run_multi_epoch_mc<E: PoseSearchEvaluator + ?Sized>(
             .map(|k| (cap as u128 * k as u128 / multi_cfg.num_epochs as u128) as usize)
             .collect()
     };
+    let new_bank = || {
+        CsaBank::new(multi_cfg.bank_capacity, config.rmsd_metric.clone())
+            .expect("positive capacity")
+    };
+    let mut bank_cutoff = multi_cfg.bank_rmsd_cutoff_angstrom;
+    let mut future_banks = Vec::new();
+    let checkpoints = boundaries.len();
+    if anneal_diversity && multi_cfg.policy == CheckpointPolicy::Csa && checkpoints > 0 {
+        let scheduled = |checkpoint| {
+            annealed_bank_cutoff(multi_cfg.num_epochs, checkpoint).expect("valid checkpoint")
+        };
+        bank_cutoff = scheduled(1);
+        // Keep bounded banks in parallel so a tighter cutoff can recover
+        // earlier offers without retaining the full candidate history.
+        for index in (1..checkpoints).rev() {
+            future_banks.push((scheduled(index + 1), new_bank()));
+        }
+    }
     let mut controller = RestartController {
         rule: match multi_cfg.policy {
             CheckpointPolicy::Continue => RestartRule::Continue,
@@ -242,18 +311,16 @@ pub fn run_multi_epoch_mc<E: PoseSearchEvaluator + ?Sized>(
             CheckpointPolicy::Energy => {
                 RestartRule::Energy(Vec::with_capacity(multi_cfg.bank_capacity))
             }
-            CheckpointPolicy::Csa => RestartRule::Csa(
-                CsaBank::new(multi_cfg.bank_capacity, config.rmsd_metric.clone())
-                    .expect("positive capacity"),
-            ),
+            CheckpointPolicy::Csa => RestartRule::Csa(new_bank()),
         },
         bank_capacity: multi_cfg.bank_capacity,
-        bank_cutoff: multi_cfg.bank_rmsd_cutoff_angstrom,
+        bank_cutoff,
         geometry_valid,
         fresh_slots: [false; SLOTS],
         schedule: Schedule::MultiEpoch {
             config: multi_cfg.clone(),
             boundaries,
+            future_banks,
             next_boundary_idx: 0,
             active_fresh_round: None,
             last_epoch_parent_ids: Vec::new(),
@@ -311,6 +378,7 @@ enum Schedule<'a> {
     MultiEpoch {
         config: MultiEpochConfig,
         boundaries: Vec<usize>,
+        future_banks: Vec<(f64, CsaBank)>,
         next_boundary_idx: usize,
         active_fresh_round: Option<usize>,
         last_epoch_parent_ids: Vec<u64>,
@@ -354,6 +422,11 @@ impl RestartController<'_> {
             }
             RestartRule::Csa(bank) => {
                 bank.offer_borrowed(candidate, self.bank_cutoff)?;
+                if let Schedule::MultiEpoch { future_banks, .. } = &mut self.schedule {
+                    for (cutoff, bank) in future_banks {
+                        bank.offer_borrowed(candidate, *cutoff)?;
+                    }
+                }
             }
             RestartRule::Fresh | RestartRule::Continue => {}
         }
@@ -409,6 +482,7 @@ impl RestartController<'_> {
             Schedule::MultiEpoch {
                 config,
                 boundaries,
+                future_banks,
                 next_boundary_idx,
                 active_fresh_round,
                 last_epoch_parent_ids,
@@ -427,6 +501,13 @@ impl RestartController<'_> {
                     *next_boundary_idx += 1;
                 }
                 let epoch_index = *next_boundary_idx + 1;
+                // Advance through skipped checkpoints as well as the one
+                // triggering this restart. The next bank is last in the stack.
+                while future_banks.len() > boundaries.len() - epoch_index {
+                    let (cutoff, bank) = future_banks.pop().expect("remaining bank");
+                    self.bank_cutoff = cutoff;
+                    self.rule = RestartRule::Csa(bank);
+                }
                 *next_boundary_idx += 1;
 
                 let mut event = EpochEvent {

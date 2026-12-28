@@ -102,6 +102,8 @@ enum ReChange {
     Every(usize),
     Stalled,
     Crossover,
+    Fragment,
+    AdaptiveRestart,
     SoftPercent([u8; 3]),
     TemperatureTenths(u8),
 }
@@ -112,6 +114,8 @@ const RE_ARMS: &[(&str, ReChange)] = &[
     ("coop_re32", ReChange::Every(32)),
     ("coop_stalled_re8", ReChange::Stalled),
     ("coop_csa_re8", ReChange::Crossover),
+    ("coop_fragment_re8", ReChange::Fragment),
+    ("coop_restart_re8", ReChange::AdaptiveRestart),
     ("coop_re2", ReChange::Every(2)),
     ("coop_re4", ReChange::Every(4)),
     ("coop_re8_weak", ReChange::SoftPercent([90, 80, 70])),
@@ -139,6 +143,7 @@ enum Arm {
     Exchange(&'static str, ReChange),
     McMultiEpochE3Csa,
     McMultiEpochE4Csa,
+    McMultiEpochE4Anneal,
 }
 
 const LEGACY_ARMS: [Arm; 3] = [Arm::Mc, Arm::Lga, Arm::Csa];
@@ -171,6 +176,7 @@ impl Arm {
             STERIC_COOPERATIVE_V1 => Ok(Self::StericCooperative),
             "mc_multi_epoch_e3_csa" => Ok(Self::McMultiEpochE3Csa),
             "mc_multi_epoch_e4_csa" => Ok(Self::McMultiEpochE4Csa),
+            "mc_multi_epoch_e4_anneal" => Ok(Self::McMultiEpochE4Anneal),
             _ => RE_ARMS.iter().find(|(name, _)| *name == value)
                 .map(|&(name, change)| Self::Exchange(name, change))
                 .ok_or_else(|| format!("unknown search arm {value:?}").into()),
@@ -198,6 +204,7 @@ impl Arm {
             Self::Exchange(name, _) => name,
             Self::McMultiEpochE3Csa => "mc-multi-epoch-e3-csa",
             Self::McMultiEpochE4Csa => "mc-multi-epoch-e4-csa",
+            Self::McMultiEpochE4Anneal => "mc-multi-epoch-e4-anneal",
         }
     }
 
@@ -297,11 +304,13 @@ impl Options {
                      Default arms: mc,lga,csa. Replica comparison:\n\
                      --arms mc,lga,csa,rebh_noswap,rebh_swap,rebh_r2_noswap,rebh_r2_swap\n\
                      CPU MC checkpoint comparison (evaluation or search-time budgets):\n\
+                     --arms mc,mc_multi_epoch_e3_csa,mc_multi_epoch_e4_csa,mc_multi_epoch_e4_anneal\n\
                      --arms mc_checkpoint_continue,mc_checkpoint_fresh,mc_checkpoint_energy,mc_checkpoint_csa\n\
                      Standalone steric bank factorial comparison, fixed evaluation budgets only:\n\
                      --arms factorial_h0,factorial_h1,factorial_s0,factorial_s1\n\
                      Append ,steric-cooperative-v1 to compare checkpoint promotion against S1.\n\
                      With both controls, append ,coop_re8,coop_re16,coop_re32 for research-only exchange.\n\
+                     With coop_csa_re8: coop_fragment_re8,coop_restart_re8.\n\
                      With coop_re8: coop_csa_re8,coop_stalled_re8,coop_re2,coop_re4,coop_re8_weak,coop_re8_strong,\n\
                      coop_re8_nonlinear,coop_re8_cold,coop_re8_hot (one change per arm).\n\
                      Native CUDA CSA, fixed evaluation budgets only:\n\
@@ -371,10 +380,23 @@ impl Options {
         if o.has_factorial_arms() && o.arms.iter().any(|arm| !arm.is_bank_arm()) {
             return Err("steric bank factorial arms require a standalone factorial panel".into());
         }
+        if o.arms.contains(&Arm::McMultiEpochE4Anneal) && !o.arms.contains(&Arm::McMultiEpochE4Csa)
+        {
+            return Err("annealing requires the fixed E4 CSA control".into());
+        }
         let needs_re8 = o.arms.iter().any(|arm| match arm {
             Arm::Exchange(_, change) => !matches!(change, ReChange::Every(8 | 16 | 32)),
             _ => false,
         });
+        if o.arms.iter().any(|a| {
+            matches!(
+                a,
+                Arm::Exchange(_, ReChange::Fragment | ReChange::AdaptiveRestart)
+            )
+        }) && !o.arms.iter().any(|a| a.name() == "coop_csa_re8")
+        {
+            return Err("CSA ablations require the coop_csa_re8 control".into());
+        }
         if needs_re8 && !o.arms.iter().any(|a| a.name() == "coop_re8") {
             return Err("RE ablations require the coop_re8 control".into());
         }
@@ -533,9 +555,12 @@ impl Options {
     }
 
     fn has_multi_epoch_arms(&self) -> bool {
-        self.arms
-            .iter()
-            .any(|arm| matches!(arm, Arm::McMultiEpochE3Csa | Arm::McMultiEpochE4Csa))
+        self.arms.iter().any(|arm| {
+            matches!(
+                arm,
+                Arm::McMultiEpochE3Csa | Arm::McMultiEpochE4Csa | Arm::McMultiEpochE4Anneal
+            )
+        })
     }
 
     fn native_csa(&self) -> bool {
@@ -1675,7 +1700,8 @@ fn legacy_strategy(arm: Arm, budget: usize) -> Option<StrategyConfig> {
         | Arm::StericCooperative
         | Arm::Exchange(..)
         | Arm::McMultiEpochE3Csa
-        | Arm::McMultiEpochE4Csa => None,
+        | Arm::McMultiEpochE4Csa
+        | Arm::McMultiEpochE4Anneal => None,
     }
 }
 
@@ -2428,6 +2454,24 @@ fn run_one(
                 &capture,
                 Some(&cancel),
             )
+        } else if let Arm::Exchange(_, change @ (ReChange::Fragment | ReChange::AdaptiveRestart)) =
+            spec.arm
+        {
+            use fd_optim::mc_search::steric_bank::{run_crossover_ablation, CrossoverMode};
+            let mode = if matches!(change, ReChange::Fragment) {
+                CrossoverMode::Fragment(&f.system.kinematics)
+            } else {
+                CrossoverMode::StalledRestarts
+            };
+            run_crossover_ablation(
+                handles,
+                &promotion,
+                &cfg,
+                mode,
+                &valid,
+                &capture,
+                Some(&cancel),
+            )
         } else if let Arm::Exchange(_, change @ (ReChange::Stalled | ReChange::Crossover)) =
             spec.arm
         {
@@ -2475,18 +2519,26 @@ fn run_one(
                 (Err(failed.error), None)
             }
         }
-    } else if matches!(spec.arm, Arm::McMultiEpochE3Csa | Arm::McMultiEpochE4Csa) {
+    } else if matches!(
+        spec.arm,
+        Arm::McMultiEpochE3Csa | Arm::McMultiEpochE4Csa | Arm::McMultiEpochE4Anneal
+    ) {
         csa_traj_label = Some(spec.arm.name());
         let num_epochs = match spec.arm {
             Arm::McMultiEpochE3Csa => 3,
-            Arm::McMultiEpochE4Csa => 4,
+            Arm::McMultiEpochE4Csa | Arm::McMultiEpochE4Anneal => 4,
             _ => unreachable!(),
         };
         let multi_cfg = MultiEpochConfig {
             num_epochs,
             ..Default::default()
         };
-        let (run, diag) = run_multi_epoch_mc(
+        let run_epochs = if spec.arm == Arm::McMultiEpochE4Anneal {
+            fd_optim::mc_search::restart::run_multi_epoch_mc_with_diversity_annealing
+        } else {
+            run_multi_epoch_mc
+        };
+        let (run, diag) = run_epochs(
             &eval,
             &cfg,
             &multi_cfg,
@@ -2903,6 +2955,12 @@ fn run_one(
             fb.number("crossover_attempted", work.attempted);
             fb.number("crossover_installed", work.installed);
             fb.number("crossover_evaluations", work.evaluations);
+            if let Some(mask) = work.fragment_mask {
+                fb.string("fragment_mask", &format!("{mask:016x}"));
+            }
+            if let Some(skips) = work.restart_skips {
+                fb.number("restart_skips", skips);
+            }
         }
         if let Some(skips) = diag.progress_skips {
             fb.number("progress_skips", skips);
@@ -2933,6 +2991,34 @@ fn run_one(
     if let Some(diag) = &multi_epoch_diag {
         let mut me = Json::new();
         me.number("config_num_epochs", diag.config_num_epochs);
+        if spec.arm == Arm::McMultiEpochE4Anneal {
+            let epochs = diag.config_num_epochs;
+            me.raw(
+                "scheduled_cutoffs_angstrom",
+                array((1..epochs).map(|i| {
+                    number(
+                        fd_optim::mc_search::restart::annealed_bank_cutoff(epochs, i)
+                            .expect("scheduled E4 checkpoint"),
+                    )
+                })),
+            );
+        }
+        me.raw(
+            "checkpoint_indices",
+            array(
+                diag.triggered_epochs
+                    .iter()
+                    .map(|e| e.epoch_index.to_string()),
+            ),
+        );
+        me.raw(
+            "checkpoint_evaluations",
+            array(
+                diag.triggered_epochs
+                    .iter()
+                    .map(|e| e.work_at_checkpoint.joint_evaluations.to_string()),
+            ),
+        );
         me.number("triggered_epochs", diag.triggered_epochs.len());
         me.number("total_eligible_candidates", diag.total_eligible_candidates);
         me.number("total_bank_installed", diag.total_bank_installed);
@@ -3791,7 +3877,11 @@ mod tests {
             "steric-cooperative-v1,factorial_s1",
         ];
         let exchange = RE_ARMS.iter().map(|&(name, _)| {
-            let baseline = if name == "coop_re8" { "" } else { ",coop_re8" };
+            let baseline = match name {
+                "coop_re8" => "",
+                "coop_fragment_re8" | "coop_restart_re8" => ",coop_re8,coop_csa_re8",
+                _ => ",coop_re8",
+            };
             format!("{name}{baseline},{STERIC_COOPERATIVE_V1},factorial_s1")
         });
         for selector in controls.into_iter().map(String::from).chain(exchange) {
@@ -3883,7 +3973,15 @@ mod tests {
                     assert_eq!(evaluations(bank, "exchange_interval"), n.get());
                     assert_eq!(
                         bank.contains("crossover_attempted"),
-                        matches!(arm, Arm::Exchange(_, ReChange::Crossover))
+                        matches!(
+                            arm,
+                            Arm::Exchange(
+                                _,
+                                ReChange::Crossover
+                                    | ReChange::Fragment
+                                    | ReChange::AdaptiveRestart
+                            )
+                        )
                     );
                     assert!(bank.contains(r#""lambdas":[1,"#));
                     assert!(bank.contains(r#""temperature_energy":"#));

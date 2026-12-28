@@ -294,6 +294,44 @@ Keep continuation; no evidence to justify device-side relocation.
 
 ### Cooperative search and bank replay
 
+**2026-12-28 — CPU search controls.** The [crossover and epoch arms](search-and-pose-spec.md#cooperative-csa-crossover-cpu-research-2026-12-28)
+are opt-in `search_policy_bench` experiments, not a new default. Panel v2
+82 dev targets × seeds 42–46, 16 starts, cap 32,768, local cap 128:
+all 1,640 runs verified and each arm used 13,433,151 actual joint evaluations.
+Common Top-1 / Top-9 hits were S1 159/218, cooperative v1 157/214,
+RE8 163/224, whole-vector CSA RE8 168/226. CSA installed 755/820 children,
+spending 80,214 evaluations inside the total. Paired Top-1 change vs RE8
++1.22 pp [0.24, 2.20] using `cooperative_panel.py` (target bootstrap, not
+independent seeds). This development result does not qualify a held-out win,
+CUDA crossover, a speedup or a change to production MC. Earlier ad hoc CSV
+used a different resampling implementation; use the checked panel export.
+
+A second six-arm run matched all 1,640 common non-time run records (apart
+from arm rotation). Fragment exchange gave 168/227 (6 gains and 6 losses at
+Top-1 vs whole exchange, 741/790 children installed). Progress-gated restarts
+skipped 314 interventions, 167/225. Neither established a gain. A separate
+hard-only four-arm run used 13,430,802 calls per arm: independent MC 149/216,
+E3 156/218, E4 165/224, E4 annealed 162/224. Fixed E4 minus independent MC
+Top-1: 27 gains, 11 losses, +3.90 pp [1.22, 6.83]; Top-9 +1.95 pp
+[−1.22, 5.12]. All 4,100 runs passed effort checks. Do not rank the two
+protocols as if their hard pool admission and budgets were identical. Timing
+under concurrent panel jobs is descriptive. Rerun with `--split held_out`
+for the 39-target Panel v2 split, previously exposed in other studies.
+
+**Held split check.** Copied the two development executables byte-for-byte
+(SHA256 `a0d0d92fd4b7058eb8f53f4446e347db9d6c4b9e8976da5128fcda483af1fa10`
+for steric, `bd1228458b552f17e62e26288603fe75e117359969685e0a34e74de5626d1479`
+for epochs). All 1,950 runs completed, 6,389,760 evaluations per arm.
+S1, v1, RE8, whole, fragment, restart Top-1/9: 86/107, 87/111,
+84/111, 83/111, 84/111, 83/110 (195 per arm). Whole vs RE8 −0.51 pp
+[−2.05, 1.03]. Independent MC, E3, E4 and annealed E4: 76/100, 76/102,
+78/101 and 78/101. E4 vs MC +1.03 pp [−2.56, 5.13]. Neither development
+Top-1 advantage was established on this split. No default promotion.
+
+`MultiEpochConfig::validate` now rejects a restart count sum overflowing
+`usize` before dispatch. An extreme-count test reproduced a debug panic
+before the fix. No selection thresholds or production defaults changed.
+
 [GPU v1/RE8 vs Vina](../benchmarks/results/vina127_reference/STERIC_VINA.md)
 and [ordered MC + RE8 replay](../benchmarks/results/vina127_reference/HYBRID.md)
 use the same 121 redocking cases. Seed 42 found four extra recoverable

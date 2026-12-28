@@ -56,16 +56,22 @@ RE_LADDERS = {
 }
 RE_TEMPERATURES = {'coop_re8_cold': .6, 'coop_re8_hot': 2.4}
 CROSSOVER_RE = 'coop_csa_re8'
-RE_SWEEP = {CROSSOVER_RE: 8, 'coop_re2': 2, 'coop_re4': 4, **dict.fromkeys((*RE_LADDERS, *RE_TEMPERATURES), 8)}
+FRAGMENT_RE = 'coop_fragment_re8'
+RESTART_RE = 'coop_restart_re8'
+CSA_VARIANTS = (FRAGMENT_RE, RESTART_RE)
+RE_SWEEP = {FRAGMENT_RE: 8, RESTART_RE: 8, CROSSOVER_RE: 8, 'coop_re2': 2, 'coop_re4': 4, **dict.fromkeys((*RE_LADDERS, *RE_TEMPERATURES), 8)}
 COOP_RE.update(RE_SWEEP)
 COOPERATIVE_ARMS = (COOPERATIVE, *COOP_RE)
 BANK_ARMS = FACTORIAL_ARMS + COOPERATIVE_ARMS
 ARM_NAMES.update({arm: f'Steric cooperative RE/{n}' for arm, n in COOP_RE.items()})
 MULTI_EPOCH_ARMS = ("mc-multi-epoch-e3-csa", "mc-multi-epoch-e4-csa")
-CUSTOM_ARMS = CSA_TRAJECTORY_ARMS + ("mc-adaptive-v1",) + MULTI_EPOCH_ARMS + BANK_ARMS
+E4_ANNEAL = 'mc-multi-epoch-e4-anneal'
+CUSTOM_ARMS = CSA_TRAJECTORY_ARMS + ("mc-adaptive-v1", E4_ANNEAL) + MULTI_EPOCH_ARMS + BANK_ARMS
 ARM_NAMES[COOPERATIVE] = "Steric cooperative v1"
 ARM_NAMES[STALLED_RE] = 'Steric cooperative stalled RE/8'
 ARM_NAMES[CROSSOVER_RE] = 'Steric cooperative CSA crossover RE/8'
+ARM_NAMES[FRAGMENT_RE] = 'Steric cooperative fragment crossover RE/8'
+ARM_NAMES[RESTART_RE] = 'Steric cooperative selective restart RE/8'
 for _arm in (*RE_LADDERS, *RE_TEMPERATURES):
     ARM_NAMES[_arm] += ' ' + _arm.rsplit('_', 1)[1]
 ALL_REPLICA_ARMS = REPLICA_ARMS + STERIC_ARMS
@@ -79,6 +85,7 @@ ARM_NAMES.update(
     )
 )
 ARM_NAMES.update(zip(MULTI_EPOCH_ARMS, ("MC multi-epoch E3", "MC multi-epoch E4")))
+ARM_NAMES[E4_ANNEAL] = 'MC multi-epoch E4 annealed bank'
 CHECKPOINT_ARMS = tuple("mc_checkpoint_" + policy for policy in ("continue", "fresh", "energy", "csa"))
 ARM_NAMES.update(zip(CHECKPOINT_ARMS, ("Continue MC", "Fresh starts", "Energy bank", "CSA bank")))
 CHECKPOINT_SCHEMA = "fd-search-policy-cpu-checkpoint-v1"
@@ -461,7 +468,32 @@ def checkpoint_group(run):
     return tuple(RE_LADDERS[arm])
 
 
-def validate_factorial_bank(run, require_conditions=False):
+def validate_epoch_pair(run):
+    label = run['run_id'] + '.multi_epoch_mc'
+    d = run.get('multi_epoch_mc')
+    require(isinstance(d,dict) and d.get('config_num_epochs') == 4, label + ': missing E4 receipt')
+    if run['strategy'] == E4_ANNEAL:
+        require(d.get('scheduled_cutoffs_angstrom') == [3.,2.5,2.], label + ': annealing schedule drift')
+    else:
+        require('scheduled_cutoffs_angstrom' not in d, label + ': unexpected annealing')
+    count = integer(d.get('triggered_epochs'), label + '.triggered_epochs')
+    indices, work = d.get('checkpoint_indices'), d.get('checkpoint_evaluations')
+    require(isinstance(indices,list) and isinstance(work,list) and len(indices)==len(work)==count<=3,
+            label + ': invalid checkpoint lengths')
+    prior = 0
+    for index, used in zip(indices,work):
+        require(prior < integer(index,label+'.index') < 4 and
+                integer(used,label+'.used') <= run['measured_joint_evaluations'] and
+                index == sum(used >= run['evaluation_cap']*i//4 for i in (1,2,3)),
+                label + ': checkpoint budget drift')
+        prior = index
+    for field in ('total_bank_installed','total_fresh_attempts'):
+        require(integer(d.get(field),label+'.'+field) <= count*2, label + ': restart overflow')
+    require(integer(d.get('total_fresh_installed'),label+'.installed') <= d['total_fresh_attempts'] and
+            integer(d.get('final_bank_size'),label+'.final_bank_size')<=16, label + ': invalid installation count')
+
+
+def validate_factorial_bank(run, require_conditions=False, torsions=None):
     label = run["run_id"] + ".factorial_bank"
     bank = run.get("factorial_bank")
     require(isinstance(bank, dict) and bank.get("cell") == run["strategy"],
@@ -487,7 +519,7 @@ def validate_factorial_bank(run, require_conditions=False):
             and (run["strategy"] in BANK_ARMS[2:] or bank["soft_promotions_attempted"] == 0),
             label + ": inconsistent promotion counts")
     child_fields = ('crossover_attempted', 'crossover_installed', 'crossover_evaluations')
-    if run['strategy'] == CROSSOVER_RE:
+    if run['strategy'] in (CROSSOVER_RE, *CSA_VARIANTS):
         attempted, installed, spent = (integer(bank.get(k), label + '.' + k) for k in child_fields)
         require(installed <= attempted <= min(2, bank['fresh_restarts_applied'])
                 and (not attempted or bank['bank_size_at_checkpoint'] >= 2)
@@ -495,6 +527,22 @@ def validate_factorial_bank(run, require_conditions=False):
                 and (attempted or not spent), label + ': inconsistent crossover work')
     else:
         require(not any(k in bank for k in child_fields), label + ': unexpected crossover work')
+    if run['strategy'] == FRAGMENT_RE:
+        mask = bank.get('fragment_mask')
+        require(isinstance(mask,str) and len(mask)==16 and all(c in '0123456789abcdef' for c in mask),
+                label + ': malformed fragment mask')
+        bits = int(mask,16)
+        require(torsions is not None and 0 <= torsions <= 64 and
+                (0 < bits < (1 << torsions)-1 if torsions > 1 else not bits and not attempted),
+                label + ': invalid fragment mask')
+    else:
+        require('fragment_mask' not in bank, label + ': unexpected fragment mask')
+    if run['strategy'] == RESTART_RE:
+        skips = integer(bank.get('restart_skips'), label + '.restart_skips')
+        require(skips + bank['bank_restarts_applied'] + bank['fresh_restarts_applied'] <= 4,
+                label + ': inconsistent restart skips')
+    else:
+        require('restart_skips' not in bank, label + ': unexpected restart skips')
     if run['strategy'] == STALLED_RE:
         skips = integer(bank.get('progress_skips'), label + '.progress_skips')
         require(skips <= bank['search_joint_evaluations'], label + ': impossible progress_skips')
@@ -775,6 +823,8 @@ def validate_records(records):
         if set(arms).intersection(BANK_ARMS):
             require(set(arms) <= set(BANK_ARMS), "factorial arms require a standalone panel")
             require(not set(arms).intersection(COOP_RE) or COOPERATIVE in arms, 'RE requires v1 control')
+            require(not set(arms).intersection(CSA_VARIANTS) or CROSSOVER_RE in arms,
+                    'CSA ablations require whole-vector control')
             require(not set(arms).intersection((*RE_SWEEP, STALLED_RE)) or 'coop_re8' in arms,
                     'RE ablations require fixed RE/8 control')
             require(COOPERATIVE not in arms or FACTORIAL_ARMS[3] in arms,
@@ -796,6 +846,7 @@ def validate_records(records):
             require(p.get("steric_exchange") == STERIC_CONFIG, "unsupported steric controller configuration")
     elif "arms" in p:
         require(all(arm in ARMS + CUSTOM_ARMS for arm in arms), "unsupported custom CPU search arm")
+        require(E4_ANNEAL not in arms or MULTI_EPOCH_ARMS[1] in arms, 'missing fixed E4 control')
     require(isinstance(p.get("source_revision"), str) and p["source_revision"], "missing source revision")
     digest(p.get("harness_source_sha256"), "protocol.harness_source_sha256")
     complexes = unique(p.get("complexes"), "protocol.complexes")
@@ -907,6 +958,8 @@ def validate_records(records):
             integer(run.get(field), run_id + "." + field)
         calls = run["measured_joint_evaluations"]
         require(calls <= cap and run["unused_evaluation_cap"] == cap - calls, run_id + ": hard evaluation cap violated")
+        if E4_ANNEAL in arms and arm in (E4_ANNEAL, MULTI_EPOCH_ARMS[1]):
+            validate_epoch_pair(run)
         if arm in BANK_ARMS and (arm in COOPERATIVE_ARMS or "resolved_native_policy" in run):
             require(run.get("resolved_native_policy") == arm, run_id + ": inconsistent bank policy identity")
         if arm in BANK_ARMS and run["status"] == "search_error" and run.get("controller_joint_evaluations") is None:
@@ -1001,7 +1054,7 @@ def validate_records(records):
                         and run.get("factorial_bank") is None,
                         run_id + ": inconsistent factorial failure receipt")
             else:
-                validate_factorial_bank(run, bool(set(arms).intersection(RE_SWEEP)))
+                validate_factorial_bank(run, bool(set(arms).intersection(RE_SWEEP)), fixtures[name]['active_torsions'])
                 if run["status"] in COMPLETE_STATUSES:
                     require(run["controller_matches_measured"],
                             run_id + ": factorial controller disagrees with measured calls")
@@ -1249,9 +1302,12 @@ def aggregate(audit):
     for no_swap, swap in (REPLICA_ARMS, STERIC_ARMS, CSA_TRAJECTORY_ARMS, MULTI_EPOCH_ARMS):
         if no_swap in arms and swap in arms:
             references.append((swap, no_swap))
+    if E4_ANNEAL in arms:
+        references.append((E4_ANNEAL, MULTI_EPOCH_ARMS[1]))
     h0, h1, s0, s1 = FACTORIAL_ARMS
     references.extend((arm, COOPERATIVE) for arm in COOP_RE if arm in arms)
     references.extend((arm, 'coop_re8') for arm in (*RE_SWEEP, STALLED_RE) if arm in arms)
+    references.extend((arm, CROSSOVER_RE) for arm in CSA_VARIANTS if arm in arms)
     for arm_a, arm_b in ((h1, h0), (s1, s0), (s0, h0), (s1, h1), (COOPERATIVE, s1)):
         if arm_a in arms and arm_b in arms:
             references.append((arm_a, arm_b))
@@ -1532,7 +1588,12 @@ def self_test():
                                              soft_promotions_attempted=0, soft_promotions_qualified=0,
                                              exchange_attempts=0, exchange_accepts=0, promotion_budget=9,
                                              search_joint_evaluations=20, promotion_joint_evaluations=4)
-                if arm == CROSSOVER_RE:
+                if arm == FRAGMENT_RE:
+                    run['factorial_bank'].update(crossover_attempted=0, crossover_installed=0,
+                                                 crossover_evaluations=0, fragment_mask='0'*16)
+                if arm == RESTART_RE:
+                    run['factorial_bank']['restart_skips'] = 1
+                if arm in (CROSSOVER_RE, RESTART_RE):
                     run['factorial_bank'].update(crossover_attempted=1, crossover_installed=1,
                                                  crossover_evaluations=2, fresh_restarts_applied=1)
                 if arm == STALLED_RE:
@@ -1550,6 +1611,27 @@ def self_test():
                                                  soft_promotions_attempted=2)
                 records.append(run)
             return records + [self.rows[-1]]
+
+        def test_annealing_schedule_and_skipped_boundaries(self):
+            d = dict(config_num_epochs=4,scheduled_cutoffs_angstrom=[3.,2.5,2.],triggered_epochs=2,
+                     checkpoint_indices=[1,3],checkpoint_evaluations=[26,80],total_bank_installed=4,
+                     total_fresh_attempts=3,total_fresh_installed=2,final_bank_size=16)
+            r = dict(run_id='e4',strategy=E4_ANNEAL,evaluation_cap=100,measured_joint_evaluations=92,multi_epoch_mc=d)
+            validate_epoch_pair(r)
+            for k,v in [('scheduled_cutoffs_angstrom',[2.,2.,2.]),('checkpoint_indices',[1,2]),
+                        ('checkpoint_evaluations',[20,80]),('total_bank_installed',5)]:
+                with self.assertRaises(ValueError):
+                    validate_epoch_pair(dict(r,multi_epoch_mc={**d,k:v}))
+
+        def test_csa_variations_require_receipts_and_whole_control(self):
+            arms = (FACTORIAL_ARMS[3], COOPERATIVE, 'coop_re8')
+            for arm,key,value in [(FRAGMENT_RE,'fragment_mask','0'*15+'1'), (RESTART_RE,'restart_skips',4)]:
+                with self.assertRaisesRegex(ValueError, 'whole-vector'):
+                    validate_records(self.factorial_panel((*arms,arm)))
+                records = self.factorial_panel((*arms,CROSSOVER_RE,arm))
+                records[-2]['factorial_bank'][key] = value
+                with self.assertRaisesRegex(ValueError, 'fragment mask|restart skips'):
+                    validate_records(records)
 
         def test_crossover_is_charged_inside_suffix_only(self):
             arms = (FACTORIAL_ARMS[3], COOPERATIVE, 'coop_re8', CROSSOVER_RE)
