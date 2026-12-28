@@ -129,7 +129,8 @@ pub struct StericBankDiagnostics {
     pub soft_promotions_qualified: usize,
     /// Zero for v1 and all factorial controls.
     pub exchange_interval: usize,
-    /// Present only for the stalled RE/8 experiment. Skips cost no evaluations.
+    /// Skipped exchange edges for stalled RE/8 or skipped donor slots for CH16.
+    /// Skips cost no evaluations.
     pub progress_skips: Option<usize>,
     /// Subset of fresh-slot restarts in the experimental crossover policy only.
     pub crossover: Option<CrossoverWork>,
@@ -156,6 +157,10 @@ pub struct StericWork {
     pub failed_solves: usize,
     pub truncated_solves: usize,
     pub fresh_restarts_installed: usize,
+    /// Distinguish research policies even when no donation is installed.
+    pub island_mode: Option<IslandMode>,
+    /// One-based bank energy rank installed into island slot 12, if any.
+    pub island_second_rank: Option<usize>,
     /// Infeasible or invalid fresh poses counted in the legacy MC rejection total.
     pub fresh_restarts_rejected: usize,
     pub fresh_restarts_failed_local: usize,
@@ -269,6 +274,10 @@ impl Progress {
         if energy < self.best - 1e-6 {
             *self = Self::new(energy);
         }
+    }
+
+    fn stalled(self) -> bool {
+        self.stale >= 4
     }
 }
 
@@ -573,10 +582,77 @@ pub fn run_steric_cooperative_re(
 // A factorial cell cannot accidentally enable cooperative promotion or exchange.
 enum BankPolicy<'a> {
     Factorial(StericBankCell),
+    Islands(IslandMode),
     Cooperative,
     Fixed(std::num::NonZeroUsize),
     Stalled8,
     Crossover8(CrossoverMode<'a>),
+}
+
+/// CPU controls with four hard and twelve soft walkers, no replica swaps.
+/// Early variants may spend half the hard promotion reserve before donation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IslandMode {
+    /// All walkers continue through the checkpoint.
+    Ch14,
+    /// Install the two best hard bank poses in slots 8 and 12, respectively.
+    Ch15,
+    /// Same donor assignments as CH15, restricted to stalled recipients.
+    /// A stall means four attempts without improving the best accepted
+    /// objective by more than 1e-6.
+    Ch16,
+    /// Choose the second donor by distance to the best among four hard elites.
+    Novelty,
+    /// Admit checkpoint-promoted soft walkers to the hard donor bank.
+    Early,
+    /// Combine early promotion and distance-based second donor selection.
+    EarlyNovelty,
+}
+
+// The list is energy ordered. Equal distances retain the cheaper donor. No
+// reference ligand, terminal information, or lower-ranked member is consulted.
+fn novel_donor(
+    sorted: &[(usize, &CandidatePose)],
+    metric: &crate::rmsd::RmsdMetric,
+) -> Result<usize, SearchError> {
+    let mut rank = 1;
+    let mut distance = -1.;
+    for (i, (_, candidate)) in sorted.iter().take(4).enumerate().skip(1) {
+        let d =
+            crate::rmsd::compute_rmsd(&sorted[0].1.heavy_coords, &candidate.heavy_coords, metric)?
+                .rmsd_angstrom;
+        if d > distance {
+            distance = d;
+            rank = i;
+        }
+    }
+    Ok(rank)
+}
+
+/// Run a matched island control with the evaluator order and hard geometry
+/// contract of [`run_steric_cooperative`]. Only initialized recipients with
+/// suffix quota can receive a donor. Missing donors leave walkers in place.
+/// Bind the mode to the run receipt: all three use the StericBank cell.
+pub fn run_steric_islands(
+    evaluators: [&dyn PoseSearchEvaluator; WIDTH],
+    promotion: &dyn PoseSearchEvaluator,
+    search: &SearchConfig,
+    mode: IslandMode,
+    geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    observe_hard: &dyn Fn(&CandidatePose),
+    cancel: Option<&AtomicBool>,
+) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
+    run_steric_bank_policy(
+        evaluators,
+        promotion,
+        search,
+        BankPolicy::Islands(mode),
+        geometry_valid,
+        observe_hard,
+        &mut LineageTracker::off(),
+        cancel,
+        None,
+    )
 }
 
 /// Single-factor controls relative to the whole-vector crossover arm.
@@ -715,6 +791,12 @@ fn run_steric_bank_policy(
     );
     let (cell, cooperative, exchange_interval, progress_skips) = match policy {
         BankPolicy::Factorial(cell) => (cell, false, 0, None),
+        BankPolicy::Islands(mode) => (
+            StericBankCell::StericBank,
+            matches!(mode, IslandMode::Early | IslandMode::EarlyNovelty),
+            0,
+            (mode == IslandMode::Ch16).then_some(0),
+        ),
         BankPolicy::Cooperative => (StericBankCell::StericBank, true, 0, None),
         BankPolicy::Fixed(n) => (StericBankCell::StericBank, true, n.get(), None),
         BankPolicy::Stalled8 => (StericBankCell::StericBank, true, 8, Some(0)),
@@ -810,7 +892,13 @@ fn run_steric_bank_policy(
         promotion_budget,
         search_work: LocalOptWork::default(),
         promotion_work: LocalOptWork::default(),
-        detail: StericWork::default(),
+        detail: StericWork {
+            island_mode: match policy {
+                BankPolicy::Islands(mode) => Some(mode),
+                _ => None,
+            },
+            ..Default::default()
+        },
     };
 
     let mut acct = SearchAccounting {
@@ -823,7 +911,7 @@ fn run_steric_bank_policy(
         evaluators,
         promotion,
         search,
-        cell,
+        diag.detail.island_mode,
         torsions,
         heavy,
         epoch,
@@ -956,7 +1044,7 @@ fn run_factorial_inner(
     evaluators: [&dyn PoseSearchEvaluator; WIDTH],
     promotion: &dyn PoseSearchEvaluator,
     search: &SearchConfig,
-    cell: StericBankCell,
+    islands: Option<IslandMode>,
     torsions: usize,
     heavy: &[usize],
     epoch: EpochBudget,
@@ -969,6 +1057,7 @@ fn run_factorial_inner(
     acct: &mut SearchAccounting,
     mut explorer: Option<&mut dyn resident::ResidentExplorer>,
 ) -> Result<McSearchResult, SearchError> {
+    let cell = diag.cell;
     let is_cancelled = || cancel.is_some_and(|f| f.load(Ordering::Relaxed));
     let slot_eval = |slot: usize| -> &dyn PoseSearchEvaluator {
         if cell.is_steric() {
@@ -1361,21 +1450,32 @@ fn run_factorial_inner(
 
     let mut restarts = Vec::new();
     // Stage 2b: Checkpoint intervention on RECIPIENT_SLOTS ([0, 4, 8, 12]).
-    if !acct.cancelled && !is_cancelled() {
+    if islands != Some(IslandMode::Ch14) && !acct.cancelled && !is_cancelled() {
         let mut sorted_bank: Vec<_> = pools.hard_bank.csa.members().iter().enumerate().collect();
         sorted_bank.sort_by(|(_, a), (_, b)| bank_energy_order(a, b));
+        let mut second_rank = 1;
+        if sorted_bank.len() > 2
+            && matches!(
+                islands,
+                Some(IslandMode::Novelty | IslandMode::EarlyNovelty)
+            )
+        {
+            second_rank = novel_donor(&sorted_bank, &search.rmsd_metric)?;
+        }
 
         let mut fresh_poses = Vec::with_capacity(RECIPIENT_SLOTS.len());
-        for (i, &slot) in RECIPIENT_SLOTS.iter().enumerate() {
-            let mut rng = derive_domain_rng(
-                search.seed,
-                search.ligand_identity_hash,
-                slot,
-                CHECKPOINT_FRESH_DOMAIN,
-                0,
-                i,
-            );
-            fresh_poses.push(sample_initial_pose(&mut rng, &search.search_box, torsions)?);
+        if islands.is_none() {
+            for (i, &slot) in RECIPIENT_SLOTS.iter().enumerate() {
+                let mut rng = derive_domain_rng(
+                    search.seed,
+                    search.ligand_identity_hash,
+                    slot,
+                    CHECKPOINT_FRESH_DOMAIN,
+                    0,
+                    i,
+                );
+                fresh_poses.push(sample_initial_pose(&mut rng, &search.search_box, torsions)?);
+            }
         }
 
         // Freeze both parents before any checkpoint solve. Rigid ligands, identical
@@ -1393,20 +1493,26 @@ fn run_factorial_inner(
             fresh_poses[1] = y;
         }
         let mut bank_cursor = 0usize;
-        for (idx, &slot) in RECIPIENT_SLOTS.iter().enumerate() {
+        let first = if islands.is_some() { FRESH_PREFIX } else { 0 };
+        for (idx, &slot) in RECIPIENT_SLOTS.iter().enumerate().skip(first) {
             if is_cancelled() {
                 acct.cancelled = true;
                 break;
             }
-            if !slots[slot].initialized || (diag.cooperative && slots[slot].remaining_suffix == 0) {
+            if !slots[slot].initialized
+                || ((diag.cooperative || islands.is_some()) && slots[slot].remaining_suffix == 0)
+            {
                 continue;
             }
-            if let Some(skips) = diag
-                .crossover
-                .as_mut()
-                .and_then(|w| w.restart_skips.as_mut())
-            {
-                if slots[slot].progress.stale < 4 {
+            let restart_skips = if islands.is_some() {
+                diag.progress_skips.as_mut()
+            } else {
+                diag.crossover
+                    .as_mut()
+                    .and_then(|w| w.restart_skips.as_mut())
+            };
+            if let Some(skips) = restart_skips {
+                if !slots[slot].progress.stalled() {
                     *skips += 1;
                     continue;
                 }
@@ -1414,7 +1520,20 @@ fn run_factorial_inner(
             // In H1/S1, slots index 0 and 1 (slots 0, 4) restart fresh; indices 2 and 3 (slots 8, 12) use bank.
             let try_bank = cell.uses_bank() && idx >= FRESH_PREFIX;
             if try_bank {
-                if let Some(&(index, donor)) = sorted_bank.get(bank_cursor) {
+                // Keep each recipient's donor rank fixed across CH15 and CH16.
+                let rank = if islands.is_some() {
+                    if idx == FRESH_PREFIX {
+                        0
+                    } else {
+                        second_rank
+                    }
+                } else {
+                    bank_cursor
+                };
+                if let Some(&(index, donor)) = sorted_bank.get(rank) {
+                    if islands.is_some() && slot == 12 {
+                        diag.detail.island_second_rank = Some(rank + 1);
+                    }
                     bank_cursor += 1;
                     slots[slot].pose = donor.pose.clone();
                     slots[slot].energy = donor.energy;
@@ -1436,6 +1555,9 @@ fn run_factorial_inner(
                     continue;
                 }
                 diag.bank_underfill += 1;
+                if islands.is_some() {
+                    continue;
+                }
             }
 
             let fresh_source = if try_bank {
@@ -1773,7 +1895,7 @@ fn exchange_sweep(
                 return false;
             }
             if let Some(skips) = &mut diag.progress_skips {
-                if a.progress.stale < 4 {
+                if !a.progress.stalled() {
                     *skips += 1;
                     continue;
                 }
@@ -2076,6 +2198,139 @@ mod tests {
         let (b, again) = run();
         assert_eq!(a.result.candidates, b.result.candidates);
         assert_eq!(d, again);
+    }
+
+    #[test]
+    fn island_controls_share_quotas_and_only_replace_assigned_hard_walkers() {
+        let evals = lambda_wells(true);
+        let handles = std::array::from_fn(|i| &evals[i] as &dyn PoseSearchEvaluator);
+        // Eight exploration calls per slot, including initialization and
+        // exactly four prefix moves. Rotation leaves the wells unchanged.
+        let mut search = base_search(42, 150);
+        search.local_opt.max_evaluations = 1;
+        search.archive_rmsd_cutoff = 0.0;
+        search.mutation_probs.translation = 0.0;
+        search.initial_poses = Some(
+            (0..SLOTS)
+                .map(|slot| {
+                    let mut pose = Pose::identity(0);
+                    pose.translation = Vec3::new(-5.0 + 3.0 * (slot / WIDTH) as f64, 1.0, 1.0);
+                    pose
+                })
+                .collect(),
+        );
+        let run = |search: &SearchConfig, mode, donors| {
+            let cap = search.max_total_evaluations.unwrap();
+            let epoch = EpochBudget::new(cap);
+            let seen = std::cell::RefCell::new(Vec::new());
+            let (result, d) = run_steric_islands(
+                handles,
+                &evals[0],
+                search,
+                mode,
+                &|c| {
+                    !c.chain_id.is_multiple_of(WIDTH)
+                        || c.chain_id < donors * WIDTH
+                        || c.proposal_index >= epoch.slot_quota(c.chain_id).unwrap().0
+                },
+                &|c| seen.borrow_mut().push(c.clone()),
+                None,
+            )
+            .unwrap();
+            assert_eq!(result.work, LocalOptWork::joint(cap));
+            assert_eq!(
+                d.search_work,
+                LocalOptWork::joint(cap - reference_reserve_v2(cap))
+            );
+            assert_eq!(d.promotion_budget, reference_reserve_v2(cap));
+            assert_eq!(d.promotion_work, LocalOptWork::joint(d.promotion_budget));
+            assert_eq!(d.detail.checkpoint_promotions_attempted, 0);
+            assert_eq!(d.fresh_restarts_applied, 0);
+            assert_eq!(d.detail.fresh_restart, LocalOptWork::default());
+            assert_eq!(d.exchange_attempts, 0);
+            assert_eq!(d.cross_joint_evaluations, 0);
+            assert_eq!(d.bank_size_at_checkpoint, donors);
+            let seen = seen.into_inner();
+            assert!(seen
+                .iter()
+                .all(|c| evals[0].evaluate_pose(&c.pose).unwrap().energy == c.energy));
+            let suffix = RECIPIENT_SLOTS.map(|slot| {
+                let (prefix, _) = epoch.slot_quota(slot).unwrap();
+                seen.iter()
+                    .find(|c| c.chain_id == slot && c.proposal_index == prefix)
+                    .unwrap()
+                    .pose
+                    .translation
+                    .x
+            });
+            (result.result, d, suffix)
+        };
+        let (baseline, d, suffix) = run(&search, IslandMode::Ch14, 2);
+        assert_eq!(d.checkpoint_evals, 80);
+        assert_eq!(d.bank_restarts_applied, 0);
+        assert_eq!(suffix, [-5., -2., 1., 4.]);
+        assert_eq!(baseline, run(&search, IslandMode::Ch14, 2).0);
+        for mode in [IslandMode::Ch15, IslandMode::Ch16] {
+            let (result, d, suffix) = run(&search, mode, 2);
+            assert_eq!(d.bank_restarts_applied, 2);
+            assert_eq!(d.bank_underfill, 0);
+            assert_eq!(suffix, [-5., -2., -2., -5.]);
+            assert_eq!(result, run(&search, mode, 2).0);
+            let (_, d, suffix) = run(&search, mode, 1);
+            assert_eq!(d.bank_restarts_applied, 1);
+            assert_eq!(d.bank_underfill, 1);
+            assert_eq!(suffix, [-5., -2., -5., 4.]);
+        }
+        let (_, d, normal) = run(&search, IslandMode::Ch15, 4);
+        let (novel_result, novel_diag, novel) = run(&search, IslandMode::Novelty, 4);
+        assert_eq!(d.search_work, novel_diag.search_work);
+        assert_eq!(normal[2], novel[2]);
+        assert_ne!(normal[3], novel[3]);
+        assert_eq!(novel[3], -5.);
+        assert_eq!(novel_result, run(&search, IslandMode::Novelty, 4).0);
+        // Slot 12 now has only three prefix moves. Slot 8 still has four.
+        search.max_total_evaluations = Some(145);
+        let (_, d, suffix) = run(&search, IslandMode::Ch16, 2);
+        assert_eq!(d.progress_skips, Some(1));
+        assert_eq!(d.bank_restarts_applied, 1);
+        assert_eq!(suffix, [-5., -2., -2., 4.]);
+    }
+
+    #[test]
+    fn early_island_donations_use_only_promoted_hard_work() {
+        let evals = lambda_wells(true);
+        let handles = std::array::from_fn(|i| &evals[i] as &dyn PoseSearchEvaluator);
+        let search = base_search(42, 8192);
+        for mode in [IslandMode::Early, IslandMode::EarlyNovelty] {
+            let (r, d) =
+                run_steric_islands(handles, &evals[0], &search, mode, &|_| true, &|_| {}, None)
+                    .unwrap();
+            assert_eq!(d.detail.island_mode, Some(mode));
+            assert!(d.cooperative && d.detail.checkpoint_promotions_attempted > 0);
+            assert!(d.checkpoint_promotion_work.joint_evaluations <= d.promotion_budget / 2);
+            assert!(d.promotion_work.joint_evaluations <= d.promotion_budget);
+            assert_eq!(d.fresh_restarts_applied + d.exchange_attempts, 0);
+            assert!(r.work.checked_total().unwrap() <= 8192);
+            for c in &r.result.candidates {
+                assert_eq!(c.energy, evals[0].evaluate_pose(&c.pose).unwrap().energy);
+            }
+        }
+    }
+
+    #[test]
+    fn island_stall_gate_preserves_recent_walkers() {
+        let evals = lambda_wells(false);
+        let handles = std::array::from_fn(|i| &evals[i] as &dyn PoseSearchEvaluator);
+        let search = base_search(42, 128);
+        let run = |mode| {
+            run_steric_islands(handles, &evals[0], &search, mode, &|_| true, &|_| {}, None).unwrap()
+        };
+        let (baseline, _) = run(IslandMode::Ch14);
+        let (gated, d) = run(IslandMode::Ch16);
+        assert_eq!(d.progress_skips, Some(2));
+        assert_eq!(d.bank_restarts_applied + d.bank_underfill, 0);
+        assert_eq!(gated.result, baseline.result);
+        assert_eq!(gated.work, baseline.work);
     }
 
     #[test]

@@ -143,15 +143,15 @@ fn bank_parent_geometry_and_cost_are_isolated_from_the_common_fresh_control() {
     }
     assert_eq!(
         elite[1][12],
-        propose_move(&cfg, &starts[0], 12, 1, 0).unwrap()
+        propose_move(&cfg, &starts[0], 12, 1, 0, None).unwrap()
     );
     assert_eq!(
         elite[1][13],
-        propose_move(&cfg, &starts[1], 13, 1, 0).unwrap()
+        propose_move(&cfg, &starts[1], 13, 1, 0, None).unwrap()
     );
     assert_eq!(
         diverse[1][13],
-        propose_move(&cfg, &starts[2], 13, 1, 0).unwrap()
+        propose_move(&cfg, &starts[2], 13, 1, 0, None).unwrap()
     );
     // If the copied pose retained the slot's old (higher) energy, an uphill
     // move could be accepted erroneously. Compare follow-on trial to an
@@ -188,7 +188,15 @@ fn unusable_parents_and_rejected_fresh_draws_leave_original_walkers_intact() {
     for slot in 14..16 {
         assert_eq!(
             eval.starts.borrow()[2][slot],
-            propose_move(&cfg, &cfg.initial_poses.as_ref().unwrap()[slot], slot, 2, 0).unwrap()
+            propose_move(
+                &cfg,
+                &cfg.initial_poses.as_ref().unwrap()[slot],
+                slot,
+                2,
+                0,
+                None
+            )
+            .unwrap()
         );
     }
 }
@@ -247,7 +255,7 @@ fn rejected_hard_minimum_can_seed_the_bank_without_becoming_the_walker() {
     let initial = cfg.initial_poses.as_ref().unwrap();
     let uphill = (0..12)
         .find(|&slot| {
-            propose_move(&cfg, &initial[slot], slot, 1, 0)
+            propose_move(&cfg, &initial[slot], slot, 1, 0, None)
                 .unwrap()
                 .translation
                 .x
@@ -269,11 +277,11 @@ fn rejected_hard_minimum_can_seed_the_bank_without_becoming_the_walker() {
     let trace = eval.starts.borrow();
     assert_eq!(
         trace[2][uphill],
-        propose_move(&cfg, &initial[uphill], uphill, 2, 0).unwrap()
+        propose_move(&cfg, &initial[uphill], uphill, 2, 0, None).unwrap()
     );
     assert_eq!(
         trace[2][12],
-        propose_move(&cfg, &trace[1][uphill], 12, 2, 0).unwrap()
+        propose_move(&cfg, &trace[1][uphill], 12, 2, 0, None).unwrap()
     );
 }
 

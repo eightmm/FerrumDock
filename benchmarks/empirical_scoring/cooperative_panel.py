@@ -9,11 +9,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from search_policy_comparison import (ARMS, COMPLETE_STATUSES, COOPERATIVE, CROSSOVER_RE,
-    CSA_VARIANTS, E4_ANNEAL, FACTORIAL_ARMS, MULTI_EPOCH_ARMS, load_records, require, validate_records)
+    CSA_VARIANTS, E4_ANNEAL, FACTORIAL_ARMS, ISLANDS, ISLAND_CONTROLS, MULTI_EPOCH_ARMS, PROPOSALS,
+    load_records, require, validate_records)
 from run_frozen_ablation import bootstrap_ci_pp
 
 BASE = (FACTORIAL_ARMS[3], COOPERATIVE, 'coop_re8', CROSSOVER_RE)
 EPOCHS = (ARMS[0], *MULTI_EPOCH_ARMS, E4_ANNEAL)
+ISLAND_PANEL = (FACTORIAL_ARMS[3], *ISLANDS)
 SEEDS = list(range(42,47))
 
 
@@ -31,7 +33,7 @@ def read_panel(root, fixtures, ids, local=128):
                 p['optimizer']=='opt00_bfgs_armijo_frozen_exploratory_baseline', code+': protocol drift')
         if protocol is None:
             protocol = p
-            allowed = (BASE, BASE+CSA_VARIANTS, EPOCHS) if local==128 else ((ARMS[0],MULTI_EPOCH_ARMS[1]),)
+            allowed = (BASE, BASE+CSA_VARIANTS, EPOCHS, ISLAND_PANEL, ISLAND_PANEL[:4], (ARMS[0],*PROPOSALS)) if local==128 else ((ARMS[0],MULTI_EPOCH_ARMS[1]),)
             require(audit['arms'] in allowed, 'unrecognized contrast')
             panel = {arm:{} for arm in audit['arms']}
         require(p==protocol, code+': mixed protocols')
@@ -41,7 +43,7 @@ def read_panel(root, fixtures, ids, local=128):
             rows = panel[r['strategy']]
             key = code,r['seed']
             require(key not in rows and r['controller_matches_measured'], code+': duplicate or unverified effort')
-            rows[key] = r
+            rows[key] = dict(r,fixture_torsions=audit['fixtures'][code]['active_torsions'])
     expected = {(c,s) for c in ids for s in SEEDS}
     require(all(set(rows)==expected for rows in panel.values()), 'incomplete target/seed denominator')
     return panel
@@ -60,7 +62,9 @@ def contrast(control, treatment, ids, metric):
 def summarize(panel, ids, baseline=None):
     for arm, rows in panel.items():
         control = (CROSSOVER_RE if arm in CSA_VARIANTS else MULTI_EPOCH_ARMS[1] if arm==E4_ANNEAL
-                   else ARMS[0] if arm in EPOCHS else 'coop_re8')
+                   else ARMS[0] if arm in EPOCHS or arm in PROPOSALS else 'coop_re8')
+        if ISLANDS[0] in panel:
+            control = ISLAND_CONTROLS[ISLANDS.index(arm)] if arm in ISLANDS else arm
         if baseline is not None:
             control = arm
             reference = baseline[arm]
@@ -76,7 +80,13 @@ def summarize(panel, ids, baseline=None):
                       maximum_evaluations=sum(r['local_terminations'].get('MaximumEvaluations',0) for r in rows.values()),
                       local_errors=sum(r['local_errors'] for r in rows.values()),
                       median_search_ms=statistics.median(r['search_ms'] for r in rows.values()))
-        for key in ('crossover_attempted','crossover_installed','crossover_evaluations','restart_skips'):
+        if ISLANDS[0] in panel:
+            output['nonsecond_donors'] = sum((r.get('factorial_bank') or {}).get('island_second_rank',0)>2 for r in rows.values())
+        if set(panel).intersection(PROPOSALS):
+            for field in PROPOSALS.values():
+                output[field] = sum(r.get('proposal_work',{}).get(field,0) for r in rows.values())
+        for key in ('crossover_attempted','crossover_installed','crossover_evaluations','restart_skips',
+                    'bank_restarts_applied','bank_underfill','fresh_restarts_applied','progress_skips'):
             output[key] = sum((r.get('factorial_bank') or {}).get(key,0) for r in rows.values())
         for label,metric in [('top1','top1_success_2a'),('top9','topk_success_2a'),('joint1','top1_valid_success_2a')]:
             output[label] = sum(r['status'] in COMPLETE_STATUSES and r['common_output'][metric] for r in rows.values())
@@ -85,11 +95,27 @@ def summarize(panel, ids, baseline=None):
         yield output
 
 
+def by_flexibility(panel, ids, baseline=None):
+    """Exploratory strata only, with the entire split kept as the primary result."""
+    first = next(iter(panel.values()))
+    for code in ids:
+        require(len({first[code,s]['fixture_torsions'] for s in SEEDS})==1, 'inconsistent flexibility')
+    for label in ('all','0-7','8+'):
+        selected = [c for c in ids if label=='all' or (first[c,SEEDS[0]]['fixture_torsions']>=8)==(label=='8+')]
+        if not selected:
+            continue
+        def subset(group):
+            return {arm:{(c,s):rows[c,s] for c in selected for s in SEEDS} for arm,rows in group.items()}
+        for row in summarize(subset(panel),selected,subset(baseline) if baseline else None):
+            yield dict(row,torsion_group=label)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ('shards','fixtures','output'):
         parser.add_argument(key,type=Path)
     parser.add_argument('--split',choices=['dev','held_out'],default='dev')
+    parser.add_argument('--by-flexibility',action='store_true',help='also report 0–7 and ≥8 active torsion strata')
     parser.add_argument('--depth',type=int,choices=(64,128,192),default=128)
     parser.add_argument('--baseline128',type=Path,help='fixed 128 epoch panel; required for local depth contrasts')
     args = parser.parse_args()
@@ -105,7 +131,8 @@ def main():
                 'depth comparison binary mismatch')
         baseline = read_panel(args.baseline128,args.fixtures,ids)
         require(tuple(baseline)==EPOCHS, 'depth comparison requires the complete epoch panel')
-    rows = list(summarize(read_panel(args.shards,args.fixtures,ids,args.depth),ids,baseline))
+    report = by_flexibility if args.by_flexibility else summarize
+    rows = list(report(read_panel(args.shards,args.fixtures,ids,args.depth),ids,baseline))
     for r in rows:
         r.update(split=args.split,local_cap=args.depth,control_local_cap=128)
     with args.output.open('x',newline='') as stream:

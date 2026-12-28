@@ -571,6 +571,53 @@ must contain an identical `binary.sha256` (digest only) of `EPOCH_ROOT/bench`.
 Check `differing_effort_pairs`; matching the cap is not matching actual calls.
 The harness ties the local iteration ceiling to the local evaluation limit.
 
+### Proposal and island experiments (2026-12-28)
+
+Two separate CPU FP64 Vina `search_policy_bench` panels use the same 16
+starts, OPT00, 32768 cap, local 128, seeds 42–46 and common retained-graph
+RMSD as above. Run one `<id>.jsonl` per target, then `cooperative_panel.py`.
+Keep `--split dev` and `--split held_out` separate. These are ablations,
+not CLI docking presets. Do not pool the two panels: eligible archives differ.
+
+```
+--arms mc,mc_lever,mc_parent_pair,mc_stale_depth,mc_rigid_first
+--arms factorial_s1,island_continue,island_donate,island_stalled,island_novel,island_early,island_early_novel
+```
+
+* CH11 `mc_lever`: scale each torsion step by `1/clamp(r,1,4)`, with `r`
+  the RMS perpendicular distance (Å) to its axis among moving heavy atoms
+  in the prepared reference geometry. Zero moving heavy atoms keep scale 1.
+* CH12 `mc_parent_pair`: after the usual torsion draw, independently perturb
+  its immediate enclosing joint if present. Only this proposal's RNG is used.
+  A missing strict fragment tree fails admission. No bond graph changes.
+* CH17 `mc_stale_depth`: after four consecutive attempts without improving
+  a chain's best accepted objective, cap every other local solve at half the
+  configured evaluations (round up). Initialization stays full; unused budget
+  stays with the chain. This tests progress, not gradient convergence.
+* CH18 `mc_rigid_first`: sample only translation and orientation until the
+  first third of each chain quota is spent, including initialization. Local
+  solves remain fully flexible. This is not a rigid ligand approximation.
+* CH14–16: four hard and twelve softened walkers, no replica exchange. All
+  soft candidates require hard promotion. At the checkpoint, continue all
+  walkers, donate the two best hard bank poses to slots 8 and 12, or restrict
+  these donations to recipients stalled for four attempts. Preserve donor
+  ranks on skips; no fresh fallback or extra local solve. Without early
+  promotion there is no soft-to-hard donation at this checkpoint.
+* CH19–20: `island_novel` selects slot 12's donor by greatest receptor-frame
+  RMSD to the best within the four lowest-energy hard bank members. Ties
+  retain energy order. `island_early` allows v1's checkpoint promotion from
+  the same 15% reserve, without fresh starts. `island_early_novel` combines
+  the two. `island_second_rank` is one-based, zero for no second installation.
+  This is one migration boundary, not repeated population evolution.
+
+For CH13 `conformer_axes.py LOCAL NEW.csv` audits historical Q33 `pilot1`
+plus `rest1`. First rerun `conf33.py coverage` on a separate copy and compare
+coverage CSVs bytewise. The axis audit checks the pinned inputs, mapped AD
+atom types, attached retained H counts, heavy bond records and rotatable
+edges, not formal charge equality (the panel has sparse metadata), chiral
+identity or the torsion zero point. Do not copy angle arrays between files.
+The pooled GPU results are descriptive and are not new CPU proposal arms.
+
 ### Cooperative replica exchange (CPU research only)
 
 `search_policy_bench` accepts `--arms factorial_s1,steric-cooperative-v1,coop_re8,coop_re16,coop_re32`.

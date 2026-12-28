@@ -32,6 +32,7 @@ use fd_optim::csa::{
     OperatorWeights,
 };
 use fd_optim::lga::LgaConfig;
+use fd_optim::mc_search::proposal::{run_proposal_control, ProposalPolicy};
 use fd_optim::mc_search::restart::{
     run_checkpoint_mc, run_multi_epoch_mc, CheckpointDiagnostics, CheckpointPolicy,
     MultiEpochConfig, MultiEpochDiagnostics,
@@ -39,7 +40,8 @@ use fd_optim::mc_search::restart::{
 use fd_optim::mc_search::steric_bank::{
     run_steric_bank_factorial_with_observer, run_steric_cooperative_crossover_re8,
     run_steric_cooperative_re, run_steric_cooperative_stalled_re8,
-    run_steric_cooperative_with_lineage, StericBankCell, STERIC_COOPERATIVE_V1,
+    run_steric_cooperative_with_lineage, run_steric_islands, IslandMode, StericBankCell,
+    STERIC_COOPERATIVE_V1,
 };
 use fd_optim::mc_search::{
     derive_stream_rng, optimize_pose_local_counted, CandidatePose, CountedLocalOptResult,
@@ -128,6 +130,7 @@ const RE_ARMS: &[(&str, ReChange)] = &[
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Arm {
     Mc,
+    Proposal(ProposalPolicy),
     Checkpoint(CheckpointPolicy),
     Lga,
     Csa,
@@ -139,6 +142,7 @@ enum Arm {
     CsaIndep4,
     CsaShortMc4,
     Factorial(StericBankCell),
+    Island(IslandMode),
     StericCooperative,
     Exchange(&'static str, ReChange),
     McMultiEpochE3Csa,
@@ -152,6 +156,10 @@ impl Arm {
     fn from_arg(value: &str) -> AnyResult<Self> {
         match value {
             "mc" => Ok(Self::Mc),
+            "mc_lever" => Ok(Self::Proposal(ProposalPolicy::Lever)),
+            "mc_parent_pair" => Ok(Self::Proposal(ProposalPolicy::ParentPair)),
+            "mc_stale_depth" => Ok(Self::Proposal(ProposalPolicy::StaleDepth)),
+            "mc_rigid_first" => Ok(Self::Proposal(ProposalPolicy::RigidFirst)),
             "mc_checkpoint_continue" => Ok(Self::Checkpoint(CheckpointPolicy::Continue)),
             "mc_checkpoint_fresh" => Ok(Self::Checkpoint(CheckpointPolicy::Fresh)),
             "mc_checkpoint_energy" => Ok(Self::Checkpoint(CheckpointPolicy::Energy)),
@@ -173,6 +181,12 @@ impl Arm {
             "factorial_h1" => Ok(Self::Factorial(StericBankCell::HardBank)),
             "factorial_s0" => Ok(Self::Factorial(StericBankCell::StericFresh)),
             "factorial_s1" => Ok(Self::Factorial(StericBankCell::StericBank)),
+            "island_continue" => Ok(Self::Island(IslandMode::Ch14)),
+            "island_donate" => Ok(Self::Island(IslandMode::Ch15)),
+            "island_stalled" => Ok(Self::Island(IslandMode::Ch16)),
+            "island_novel" => Ok(Self::Island(IslandMode::Novelty)),
+            "island_early" => Ok(Self::Island(IslandMode::Early)),
+            "island_early_novel" => Ok(Self::Island(IslandMode::EarlyNovelty)),
             STERIC_COOPERATIVE_V1 => Ok(Self::StericCooperative),
             "mc_multi_epoch_e3_csa" => Ok(Self::McMultiEpochE3Csa),
             "mc_multi_epoch_e4_csa" => Ok(Self::McMultiEpochE4Csa),
@@ -186,6 +200,10 @@ impl Arm {
     fn name(self) -> &'static str {
         match self {
             Self::Mc => "mc-chains-v1",
+            Self::Proposal(ProposalPolicy::Lever) => "mc-lever-v1",
+            Self::Proposal(ProposalPolicy::ParentPair) => "mc-parent-pair-v1",
+            Self::Proposal(ProposalPolicy::StaleDepth) => "mc-stale-depth-v1",
+            Self::Proposal(ProposalPolicy::RigidFirst) => "mc-rigid-first-v1",
             Self::Checkpoint(CheckpointPolicy::Continue) => "mc_checkpoint_continue",
             Self::Checkpoint(CheckpointPolicy::Fresh) => "mc_checkpoint_fresh",
             Self::Checkpoint(CheckpointPolicy::Energy) => "mc_checkpoint_energy",
@@ -200,6 +218,12 @@ impl Arm {
             Self::CsaIndep4 => "csa-indep4-v1",
             Self::CsaShortMc4 => "csa-short-mc4-v1",
             Self::Factorial(cell) => cell.name(),
+            Self::Island(IslandMode::Ch14) => "island-continue-v1",
+            Self::Island(IslandMode::Ch15) => "island-donate-v1",
+            Self::Island(IslandMode::Ch16) => "island-stalled-v1",
+            Self::Island(IslandMode::Novelty) => "island-novel-v1",
+            Self::Island(IslandMode::Early) => "island-early-v1",
+            Self::Island(IslandMode::EarlyNovelty) => "island-early-novel-v1",
             Self::StericCooperative => STERIC_COOPERATIVE_V1,
             Self::Exchange(name, _) => name,
             Self::McMultiEpochE3Csa => "mc-multi-epoch-e3-csa",
@@ -227,6 +251,7 @@ impl Arm {
     fn is_steric(self) -> bool {
         match self {
             Self::Factorial(cell) => cell.is_steric(),
+            Self::Island(_) => true,
             Self::RebhR2NoSwap
             | Self::RebhR2Swap
             | Self::StericCooperative
@@ -238,7 +263,7 @@ impl Arm {
     fn is_bank_arm(self) -> bool {
         matches!(
             self,
-            Self::Factorial(_) | Self::StericCooperative | Self::Exchange(..)
+            Self::Factorial(_) | Self::Island(_) | Self::StericCooperative | Self::Exchange(..)
         )
     }
 }
@@ -304,9 +329,11 @@ impl Options {
                      Default arms: mc,lga,csa. Replica comparison:\n\
                      --arms mc,lga,csa,rebh_noswap,rebh_swap,rebh_r2_noswap,rebh_r2_swap\n\
                      CPU MC checkpoint comparison (evaluation or search-time budgets):\n\
+                     --arms mc,mc_lever,mc_parent_pair,mc_stale_depth,mc_rigid_first\n\
                      --arms mc,mc_multi_epoch_e3_csa,mc_multi_epoch_e4_csa,mc_multi_epoch_e4_anneal\n\
                      --arms mc_checkpoint_continue,mc_checkpoint_fresh,mc_checkpoint_energy,mc_checkpoint_csa\n\
                      Standalone steric bank factorial comparison, fixed evaluation budgets only:\n\
+                     --arms factorial_s1,island_continue,island_donate,island_stalled,island_novel,island_early,island_early_novel\n\
                      --arms factorial_h0,factorial_h1,factorial_s0,factorial_s1\n\
                      Append ,steric-cooperative-v1 to compare checkpoint promotion against S1.\n\
                      With both controls, append ,coop_re8,coop_re16,coop_re32 for research-only exchange.\n\
@@ -407,6 +434,24 @@ impl Options {
                 "cooperative RE requires steric-cooperative-v1 as the no-swap control".into(),
             );
         }
+        if o.arms.contains(&Arm::Island(IslandMode::EarlyNovelty))
+            && ![IslandMode::Early, IslandMode::Novelty]
+                .iter()
+                .all(|m| o.arms.contains(&Arm::Island(*m)))
+        {
+            return Err("early novelty requires both single-factor island controls".into());
+        }
+        if o.arms.iter().any(|arm| matches!(arm, Arm::Island(_)))
+            && ![
+                Arm::Factorial(StericBankCell::StericBank),
+                Arm::Island(IslandMode::Ch14),
+                Arm::Island(IslandMode::Ch15),
+            ]
+            .iter()
+            .all(|a| o.arms.contains(a))
+        {
+            return Err("island panel requires factorial_s1,island_continue,island_donate".into());
+        }
         if o.arms.contains(&Arm::StericCooperative)
             && !o.arms.contains(&Arm::Factorial(StericBankCell::StericBank))
         {
@@ -455,6 +500,18 @@ impl Options {
             }
         } else if o.cuda_device_ordinal.is_some() {
             return Err("--cuda-device-ordinal requires --arms native_csa or --matched-lga".into());
+        } else if o.has_proposal_arms() {
+            if !arms.contains(&Arm::Mc)
+                || !o.time_budgets_ms.is_empty()
+                || !o
+                    .arms
+                    .iter()
+                    .all(|a| matches!(a, Arm::Mc | Arm::Proposal(_)))
+            {
+                return Err(
+                    "proposal controls require a standalone fixed-cap CPU panel with mc".into(),
+                );
+            }
         } else if o.has_checkpoint_arms() {
             if !o.arms.iter().all(|arm| matches!(arm, Arm::Checkpoint(_))) {
                 return Err("checkpoint MC arms use a standalone CPU panel".into());
@@ -554,6 +611,9 @@ impl Options {
         self.arms.iter().any(|arm| arm.is_bank_arm())
     }
 
+    fn has_proposal_arms(&self) -> bool {
+        self.arms.iter().any(|a| matches!(a, Arm::Proposal(_)))
+    }
     fn has_multi_epoch_arms(&self) -> bool {
         self.arms.iter().any(|arm| {
             matches!(
@@ -1678,6 +1738,7 @@ fn config(
 fn legacy_strategy(arm: Arm, budget: usize) -> Option<StrategyConfig> {
     match arm {
         Arm::Mc => Some(StrategyConfig::McChains),
+        Arm::Proposal(_) => None,
         Arm::Lga => Some(StrategyConfig::Lga(LgaConfig {
             population_size: STARTS,
             generations: budget,
@@ -1697,6 +1758,7 @@ fn legacy_strategy(arm: Arm, budget: usize) -> Option<StrategyConfig> {
         | Arm::CsaIndep4
         | Arm::CsaShortMc4
         | Arm::Factorial(_)
+        | Arm::Island(_)
         | Arm::StericCooperative
         | Arm::Exchange(..)
         | Arm::McMultiEpochE3Csa
@@ -2418,6 +2480,7 @@ fn run_one(
     let mut checkpoint = None;
     let mut csa_traj_label: Option<&'static str> = None;
     let mut multi_epoch_diag: Option<MultiEpochDiagnostics> = None;
+    let mut proposal_work = None;
     let mut factorial_diag = None;
     let mut factorial_failure = None;
     let condition = |lambda, promotion| ConditionEvaluator {
@@ -2431,6 +2494,17 @@ fn run_one(
     let valid = |c: &CandidatePose| fixture_geometry_valid(f, &c.pose, &c.atom_coords);
     let (mut result, mut replica) = if let Some(policy) = &policy {
         (run_strategy(&eval, &cfg, policy, Some(&cancel)), None)
+    } else if let Arm::Proposal(rule) = spec.arm {
+        csa_traj_label = Some(spec.arm.name());
+        let run = run_proposal_control(&eval, &cfg, &f.system.kinematics, rule, Some(&cancel));
+        (
+            run.map(|(r, work)| {
+                proposal_work = Some(work);
+                r.result
+            })
+            .map_err(|e| e.error),
+            None,
+        )
     } else if spec.arm.is_bank_arm() {
         csa_traj_label = Some(name);
         let capture = |candidate: &CandidatePose| {
@@ -2444,7 +2518,17 @@ fn run_one(
             }
             eval.pool.borrow_mut().push(candidate.clone());
         };
-        let run = if let Arm::Factorial(cell) = spec.arm {
+        let run = if let Arm::Island(mode) = spec.arm {
+            run_steric_islands(
+                handles,
+                &promotion,
+                &cfg,
+                mode,
+                &valid,
+                &capture,
+                Some(&cancel),
+            )
+        } else if let Arm::Factorial(cell) = spec.arm {
             run_steric_bank_factorial_with_observer(
                 handles,
                 &promotion,
@@ -2921,14 +3005,7 @@ fn run_one(
     }
     if let Some(diag) = factorial_diag {
         let mut fb = Json::new();
-        fb.string(
-            "cell",
-            if diag.cooperative {
-                spec.arm.name()
-            } else {
-                diag.cell.name()
-            },
-        );
+        fb.string("cell", spec.arm.name());
         if diag.cooperative {
             fb.number(
                 "checkpoint_promotion_joint_evaluations",
@@ -2946,6 +3023,12 @@ fn run_one(
         }
         fb.number("checkpoint_evals", diag.checkpoint_evals);
         fb.number("bank_size_at_checkpoint", diag.bank_size_at_checkpoint);
+        if matches!(spec.arm, Arm::Island(_)) {
+            fb.number(
+                "island_second_rank",
+                diag.detail.island_second_rank.unwrap_or(0),
+            );
+        }
         fb.number("bank_restarts_applied", diag.bank_restarts_applied);
         fb.number("bank_underfill", diag.bank_underfill);
         fb.number("fresh_restarts_applied", diag.fresh_restarts_applied);
@@ -2987,6 +3070,14 @@ fn run_one(
     }
     if let Some(checkpoint_json) = checkpoint_json {
         j.raw("checkpoint_mc", checkpoint_json);
+    }
+    if let Some(w) = proposal_work {
+        let mut info = Json::new();
+        info.number("scaled_torsions", w.scaled_torsions);
+        info.number("adjacent_pairs", w.adjacent_pairs);
+        info.number("shortened_solves", w.shortened_solves);
+        info.number("rigid_phase_proposals", w.rigid_phase_proposals);
+        j.raw("proposal_work", info.finish());
     }
     if let Some(diag) = &multi_epoch_diag {
         let mut me = Json::new();
@@ -3278,10 +3369,14 @@ fn run(options: Options) -> AnyResult<()> {
         header.string("initial_slot_accounting_scope", "raw CPU cohort and packed FP32 start fingerprints name the submitted inputs; initial_attempts counts admitted rows and initial_slots_initialized is seed-bank occupancy");
         header.string("timing_design", "CUDA session and shared fixture grid build precede search; each repeat packs starts and allocates a fresh workspace; search includes upload, all resident rounds and final device readback; final host reconstruction, clustering, metrics and JSONL output are outside search");
     } else {
-        header.string("common_output_policy", if options.arms.contains(&Arm::StericCooperative) {
+        let early = options
+            .arms
+            .iter()
+            .any(|a| matches!(a, Arm::Island(IslandMode::Early | IslandMode::EarlyNovelty)));
+        header.string("common_output_policy", if early || options.arms.contains(&Arm::StericCooperative) {
             "eligible position-zero hard minima and qualified terminal promotions, plus checkpoint promotions for cooperative arms only. Common output uses objective-sorted retained-graph 2A clustering, K=9, no energy window"
         } else if options.has_factorial_arms() { "factorial cells capture eligible position-zero hard minima and qualified terminal hard promotions before native clustering; common output uses objective-sorted retained-graph 2A clustering, K=9, no energy window" } else if options.has_checkpoint_arms() { "geometry-checked hard local outcomes, including Metropolis-rejected proposals; objective-sorted retained-graph 2A clustering, K=9, no energy window; separate from restart banks" } else if options.has_steric_arms() { "geometry-checked hard local outcomes and qualified hard promotions; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window; never feeds back" } else { "all eligible finite feasible local minima, including native-rejected proposals; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window, no pool truncation; never feeds back" });
-        header.string("native_policy_scope", if options.arms.contains(&Arm::StericCooperative) {
+        header.string("native_policy_scope", if early || options.arms.contains(&Arm::StericCooperative) {
             "16 CPU slots with a shared hard promotion reserve. Cooperative arms may spend reserve before restart. v1 includes passive lineage tracking; coop_reN trades two exploration evaluations per completed exchange attempt every N phase-local sweeps; no lineage tracking"
         } else if options.has_checkpoint_arms() { "16 hard-objective MC chains with native output retention; fixed restart slots and per-slot evaluation quotas" } else { "complete untuned policies; MC chain quotas, LGA population with local rate 1, CSA bank and default cutoff schedule differ; native retention remains different" });
         header.string("counter_scope", "independent attempted backend energy+gradient calls including failures; hard cap prevents excess calls; no unmeasured evaluator work");
@@ -3314,6 +3409,7 @@ fn run(options: Options) -> AnyResult<()> {
         || options.has_replica_arms()
         || options.has_csa_trajectory_arms()
         || options.has_factorial_arms()
+        || options.has_proposal_arms()
         || options.has_multi_epoch_arms()
     {
         header.raw(
@@ -3875,6 +3971,10 @@ mod tests {
             "factorial_s0",
             "factorial_s1",
             "steric-cooperative-v1,factorial_s1",
+            "island_continue,island_donate,factorial_s1",
+            "island_donate,island_continue,factorial_s1",
+            "island_stalled,island_continue,island_donate,factorial_s1",
+            "island_early_novel,island_early,island_novel,island_continue,island_donate,factorial_s1",
         ];
         let exchange = RE_ARMS.iter().map(|&(name, _)| {
             let baseline = match name {
@@ -3959,7 +4059,11 @@ mod tests {
             assert_eq!(search_work + promotion_work, work);
             assert_eq!(evaluations(bank, "promotion_budget"), reserve);
             assert_eq!(evaluations(bank, "search_joint_evaluations"), search_work);
-            if arm == Arm::StericCooperative || arm.exchange_interval().is_some() {
+            if matches!(
+                arm,
+                Arm::StericCooperative | Arm::Island(IslandMode::Early | IslandMode::EarlyNovelty)
+            ) || arm.exchange_interval().is_some()
+            {
                 let checkpoint = evaluations(bank, "checkpoint_promotion_joint_evaluations");
                 assert!(checkpoint > 0 && checkpoint <= reserve / 2);
                 assert!(promotion_work > checkpoint);

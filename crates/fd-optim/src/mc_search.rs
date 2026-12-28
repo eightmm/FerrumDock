@@ -3,6 +3,7 @@
 //! molecular local optimization (`Opt00Bfgs`, `Opt01Lbfgs`, `Opt02CautiousLbfgs`,
 //! `Opt03Adadelta`).
 
+pub mod proposal;
 pub(crate) mod replica;
 pub mod restart;
 pub mod steric_bank;
@@ -1536,6 +1537,11 @@ pub(super) fn select_move(
     }
 }
 
+fn perturb_torsion(angle: &mut f64, rng: &mut Pcg64, step: f64) -> Result<(), EvalError> {
+    *angle = wrap_angle_pi(*angle + rng.uniform_range(-step, step))?;
+    Ok(())
+}
+
 pub(super) fn mutate_pose(
     pose: &Pose,
     kind: MoveKind,
@@ -1558,8 +1564,7 @@ pub(super) fn mutate_pose(
         MoveKind::Torsion => {
             if !trial.torsions.is_empty() {
                 let idx = (rng.next_u64() as usize) % trial.torsions.len();
-                let delta = rng.uniform_range(-config.torsion_step_rad, config.torsion_step_rad);
-                trial.torsions[idx] = wrap_angle_pi(trial.torsions[idx] + delta)?;
+                perturb_torsion(&mut trial.torsions[idx], rng, config.torsion_step_rad)?;
             }
         }
     }
@@ -1623,6 +1628,7 @@ fn propose_move(
     chain_id: usize,
     proposal_idx: usize,
     torsions: usize,
+    control: Option<&mut proposal::Controller>,
 ) -> Result<Pose, EvalError> {
     let mut sel_rng = derive_stream_rng(
         cfg.seed,
@@ -1641,6 +1647,9 @@ fn propose_move(
         proposal_idx,
         0,
     );
+    if let (MoveKind::Torsion, Some(ctrl)) = (move_kind, control) {
+        return ctrl.torsion(pose, &mut val_rng, cfg);
+    }
     mutate_pose(pose, move_kind, &mut val_rng, cfg)
 }
 
@@ -1868,8 +1877,24 @@ fn run_mc_search_mixed_batch_counted(
     configs: &[SearchConfig],
     layouts: &[McTaskLayout<'_>],
     cancel: Option<&AtomicBool>,
+    replica: Option<&mut replica::ReplicaController<'_>>,
+    restart: Option<&mut restart::RestartController<'_>>,
+    optimize: impl FnMut(
+        &[(usize, usize)],
+        &[Pose],
+        &[usize],
+    ) -> Result<Vec<CountedLocalOptResult>, SearchError>,
+) -> Result<Vec<CountedMcSearchResult>, CountedBatchSearchError> {
+    run_mc_search_controlled(configs, layouts, cancel, replica, restart, None, optimize)
+}
+
+fn run_mc_search_controlled(
+    configs: &[SearchConfig],
+    layouts: &[McTaskLayout<'_>],
+    cancel: Option<&AtomicBool>,
     mut replica: Option<&mut replica::ReplicaController<'_>>,
     mut restart: Option<&mut restart::RestartController<'_>>,
+    mut control: Option<&mut proposal::Controller>,
     mut optimize: impl FnMut(
         &[(usize, usize)],
         &[Pose],
@@ -2184,6 +2209,15 @@ fn run_mc_search_mixed_batch_counted(
                                 }
                                 None => None,
                             };
+                            let budget = task
+                                .config
+                                .local_opt
+                                .max_evaluations
+                                .min(chain.remaining_quota);
+                            let (budget, rigid) = match control.as_deref_mut() {
+                                Some(c) => c.prepare(task.config, chain_id, chain, budget),
+                                None => (budget, false),
+                            };
                             let trial = match fresh {
                                 Some(start) => start,
                                 None => propose_move(
@@ -2191,17 +2225,13 @@ fn run_mc_search_mixed_batch_counted(
                                     &chain.walker.pose,
                                     chain_id,
                                     proposal_idx,
-                                    torsions,
+                                    if rigid { 0 } else { torsions },
+                                    control.as_deref_mut(),
                                 )?,
                             };
                             batch_owners.push((task_idx, chain_id));
                             batch_starts.push(trial);
-                            batch_budgets.push(
-                                task.config
-                                    .local_opt
-                                    .max_evaluations
-                                    .min(chain.remaining_quota),
-                            );
+                            batch_budgets.push(budget);
                             task_attempted += 1;
                         }
                     }

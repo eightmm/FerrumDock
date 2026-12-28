@@ -350,6 +350,63 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### Proposal and island follow-up — 2026-12-28
+
+[CH11–20 definitions and replay](search-and-pose-spec.md#proposal-and-island-experiments-2026-12-28).
+Panel v2 82 dev × 5 + 39 held × 5. CPU common Top-1/9 (≤2 Å).
+All five proposal arms completed, 13,430,802 / 6,389,760 evaluations each,
+zero pairwise effort mismatches. Independent MC reproduced all 605 earlier
+run receipts apart from execution order and timing. Dev / held hits:
+
+| CPU proposal | dev /410 | held /195 |
+|---|---:|---:|
+| MC |149/216|76/100|
+| lever |147/202|74/91|
+| adjacent pair |152/213|74/100|
+| progress-based local cap |153/217|75/100|
+| rigid proposals first |141/207|71/87|
+
+The progress rule shortened 21,511 / 10,478 solves and increased solve count
+from 161,820 to 174,109 on dev, but did not improve held accuracy. None of
+these arms qualified for promotion. This is not evidence for reducing effort.
+
+**Island controls.** All seven arms completed with zero local errors and
+13,433,151 / 6,389,760 measured calls per arm, identical within each pair.
+The four original arms replayed across 2,420 runs excluding timing, execution
+order and the newly added second donor rank. The 605 S1 runs also reproduced
+the earlier S1 panel. Separate admission rules from the MC panel apply.
+
+| CPU island | dev /410 | held /195 |
+|---|---:|---:|
+| S1 |159/218|86/107|
+| continue |156/217|86/110|
+| donate |157/216|86/106|
+| stalled |157/216|86/106|
+| novel |157/217|86/107|
+| early |155/213|87/109|
+| early + novel |158/216|87/110|
+
+Early + novel replaced the second-ranked donor with rank 3 or 4 in 281 / 143
+runs. Against early alone, Top-9 gained 3 / 1 hits net, with target-bootstrap
+95% intervals [0,1.71] / [0,1.54] pp including zero. In the exploratory ≥8
+active torsion held stratum (`--by-flexibility`), early + novel and continue
+both reached 30/70 Top-9, versus 27/70 S1. No promotion or speed claim.
+The final receipt guard also rejects island diagnostics on production paths,
+even if the second donation was skipped; the panel predates this guard.
+
+**CH13 historical replay, not a new docking run.** Q33 sealed GPU pools
+regenerated both coverage CSVs byte-for-byte. Among 344 selected conformers
+from 86/121 eligible targets, the heavy rotatable edges agreed after mapping.
+Only 31 targets kept the same ordered directed axes across all four inputs;
+50 reordered axes and 5 had at least one reversal. No torsion vectors were
+transferred. Among 56 dev targets, single→multi Top-1 147→154/280, Top-9
+209→209. Among 30 held targets, Top-1 79→98/150 (+12.67 pp [3.33,24.00]),
+Top-9 114→129 (+10 pp [1.33,20.67]). These are descriptive, post hoc splits
+of previously examined data with 35 exclusions, unequal actual effort, a
+different search budget and ranking policy; not a blind test or comparison
+to the CPU arms. A transfer requires fully checked chemical identity, axes
+and reference frames, or direct use of separately prepared conformers.
+
 ### Ordered search budget measurements
 
 [Budget sweep](../benchmarks/results/vina127_reference/BUDGET.md) separates

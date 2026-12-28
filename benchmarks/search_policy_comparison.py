@@ -62,11 +62,19 @@ CSA_VARIANTS = (FRAGMENT_RE, RESTART_RE)
 RE_SWEEP = {FRAGMENT_RE: 8, RESTART_RE: 8, CROSSOVER_RE: 8, 'coop_re2': 2, 'coop_re4': 4, **dict.fromkeys((*RE_LADDERS, *RE_TEMPERATURES), 8)}
 COOP_RE.update(RE_SWEEP)
 COOPERATIVE_ARMS = (COOPERATIVE, *COOP_RE)
-BANK_ARMS = FACTORIAL_ARMS + COOPERATIVE_ARMS
+ISLANDS = ('island-continue-v1','island-donate-v1','island-stalled-v1',
+           'island-novel-v1','island-early-v1','island-early-novel-v1')
+EARLY_ISLANDS = ISLANDS[4:]
+ISLAND_CONTROLS = (FACTORIAL_ARMS[3], ISLANDS[0], ISLANDS[1], ISLANDS[1], ISLANDS[1], ISLANDS[4])
+BANK_ARMS = FACTORIAL_ARMS + COOPERATIVE_ARMS + ISLANDS
+ARM_NAMES.update(zip(ISLANDS, ('Continue islands','Hard bank donation','Stalled bank donation',
+                              'Novel donor','Early promotion','Early promotion + novel donor')))
 ARM_NAMES.update({arm: f'Steric cooperative RE/{n}' for arm, n in COOP_RE.items()})
 MULTI_EPOCH_ARMS = ("mc-multi-epoch-e3-csa", "mc-multi-epoch-e4-csa")
 E4_ANNEAL = 'mc-multi-epoch-e4-anneal'
-CUSTOM_ARMS = CSA_TRAJECTORY_ARMS + ("mc-adaptive-v1", E4_ANNEAL) + MULTI_EPOCH_ARMS + BANK_ARMS
+PROPOSALS = {'mc-lever-v1':'scaled_torsions', 'mc-parent-pair-v1':'adjacent_pairs',
+             'mc-stale-depth-v1':'shortened_solves', 'mc-rigid-first-v1':'rigid_phase_proposals'}
+CUSTOM_ARMS = CSA_TRAJECTORY_ARMS + ("mc-adaptive-v1", E4_ANNEAL, *PROPOSALS) + MULTI_EPOCH_ARMS + BANK_ARMS
 ARM_NAMES[COOPERATIVE] = "Steric cooperative v1"
 ARM_NAMES[STALLED_RE] = 'Steric cooperative stalled RE/8'
 ARM_NAMES[CROSSOVER_RE] = 'Steric cooperative CSA crossover RE/8'
@@ -86,6 +94,7 @@ ARM_NAMES.update(
 )
 ARM_NAMES.update(zip(MULTI_EPOCH_ARMS, ("MC multi-epoch E3", "MC multi-epoch E4")))
 ARM_NAMES[E4_ANNEAL] = 'MC multi-epoch E4 annealed bank'
+ARM_NAMES.update({arm:arm.replace('-', ' ') for arm in PROPOSALS})
 CHECKPOINT_ARMS = tuple("mc_checkpoint_" + policy for policy in ("continue", "fresh", "energy", "csa"))
 ARM_NAMES.update(zip(CHECKPOINT_ARMS, ("Continue MC", "Fresh starts", "Energy bank", "CSA bank")))
 CHECKPOINT_SCHEMA = "fd-search-policy-cpu-checkpoint-v1"
@@ -468,6 +477,22 @@ def checkpoint_group(run):
     return tuple(RE_LADDERS[arm])
 
 
+def validate_proposals(run, torsions):
+    arm = run['strategy']
+    work = run.get('proposal_work')
+    if arm not in PROPOSALS or run['status'] not in COMPLETE_STATUSES:
+        require(work is None, 'unexpected proposal receipt')
+        return
+    require(run.get('resolved_native_policy')==arm and isinstance(work,dict) and
+            set(work)==set(PROPOSALS.values()), 'invalid proposal policy or counters')
+    for key in PROPOSALS.values():
+        count = integer(work[key],key)
+        require(count <= run['proposals_attempted'] and (not count or key==PROPOSALS[arm]),
+                'inconsistent proposal counts')
+    require((torsions or not work['scaled_torsions']) and (torsions>1 or not work['adjacent_pairs']),
+            'impossible torsion proposal')
+
+
 def validate_epoch_pair(run):
     label = run['run_id'] + '.multi_epoch_mc'
     d = run.get('multi_epoch_mc')
@@ -508,7 +533,17 @@ def validate_factorial_bank(run, require_conditions=False, torsions=None):
             and bank["promotion_joint_evaluations"] == stage["reference_joint_evaluations"]
             and bank["search_joint_evaluations"] == stage["search_joint_evaluations"],
             label + ": factorial work disagrees with measured stage decomposition")
-    bank_slots = 2 if run["strategy"] in (*FACTORIAL_ARMS[1::2], *COOPERATIVE_ARMS) else 0
+    bank_slots = 2 if run["strategy"] in (*FACTORIAL_ARMS[1::2], *COOPERATIVE_ARMS, *ISLANDS[1:]) else 0
+    if run['strategy'] in ISLANDS:
+        require(bank['fresh_restarts_applied']==0, label + ': unexpected island fresh restart')
+        if 'island_second_rank' in bank or run['strategy'] in ISLANDS[3:]:
+            rank = integer(bank.get('island_second_rank'), label + '.island_second_rank')
+            limit = 4 if run['strategy'] in (ISLANDS[3],ISLANDS[5]) else 2
+            require((rank==0 and bank['bank_restarts_applied']<=1) or
+                    (bank['bank_restarts_applied'] and 2<=rank<=min(limit,bank['bank_size_at_checkpoint'])),
+                    label + ': inconsistent island donor rank')
+    else:
+        require('island_second_rank' not in bank, label + ': unexpected island donor')
     require(bank["checkpoint_evals"] <= bank["search_joint_evaluations"]
             and bank["bank_size_at_checkpoint"] <= 16
             and bank["bank_restarts_applied"] <= bank["bank_size_at_checkpoint"]
@@ -543,7 +578,11 @@ def validate_factorial_bank(run, require_conditions=False, torsions=None):
                 label + ': inconsistent restart skips')
     else:
         require('restart_skips' not in bank, label + ': unexpected restart skips')
-    if run['strategy'] == STALLED_RE:
+    if run['strategy'] == ISLANDS[2]:
+        skips = integer(bank.get('progress_skips'), label + '.progress_skips')
+        require(skips + bank['bank_restarts_applied'] + bank['bank_underfill'] <= 2,
+                label + ': island interventions exceed recipients')
+    elif run['strategy'] == STALLED_RE:
         skips = integer(bank.get('progress_skips'), label + '.progress_skips')
         require(skips <= bank['search_joint_evaluations'], label + ': impossible progress_skips')
     else:
@@ -570,7 +609,7 @@ def validate_factorial_bank(run, require_conditions=False, torsions=None):
                 and not any(k in bank for k in cross_fields), label + ': unexpected exchange')
     checkpoint_fields = ("checkpoint_promotion_joint_evaluations", "checkpoint_promotions_attempted",
                          "checkpoint_promotions_qualified", "hard_archive_entries")
-    if run["strategy"] not in COOPERATIVE_ARMS:
+    if run["strategy"] not in (*COOPERATIVE_ARMS, *EARLY_ISLANDS):
         require(not any(key in bank for key in checkpoint_fields),
                 label + ": unexpected cooperative receipt in terminal-only cell")
         return
@@ -822,6 +861,9 @@ def validate_records(records):
         arms = tuple(unique(p.get("arms"), "protocol.arms"))
         if set(arms).intersection(BANK_ARMS):
             require(set(arms) <= set(BANK_ARMS), "factorial arms require a standalone panel")
+            require(ISLANDS[5] not in arms or set(ISLANDS[3:5])<=set(arms),'missing early novelty controls')
+            require(not set(arms).intersection(ISLANDS) or {FACTORIAL_ARMS[3], *ISLANDS[:2]}<=set(arms),
+                    'islands require S1, continuation and donation controls')
             require(not set(arms).intersection(COOP_RE) or COOPERATIVE in arms, 'RE requires v1 control')
             require(not set(arms).intersection(CSA_VARIANTS) or CROSSOVER_RE in arms,
                     'CSA ablations require whole-vector control')
@@ -847,6 +889,9 @@ def validate_records(records):
     elif "arms" in p:
         require(all(arm in ARMS + CUSTOM_ARMS for arm in arms), "unsupported custom CPU search arm")
         require(E4_ANNEAL not in arms or MULTI_EPOCH_ARMS[1] in arms, 'missing fixed E4 control')
+        if set(arms).intersection(PROPOSALS):
+            require(ARMS[0] in arms and set(arms)<=set(PROPOSALS)|{ARMS[0]} and p['budget_mode']=='evaluations',
+                    'proposal panel needs standalone fixed-cap MC control')
     require(isinstance(p.get("source_revision"), str) and p["source_revision"], "missing source revision")
     digest(p.get("harness_source_sha256"), "protocol.harness_source_sha256")
     complexes = unique(p.get("complexes"), "protocol.complexes")
@@ -958,6 +1003,7 @@ def validate_records(records):
             integer(run.get(field), run_id + "." + field)
         calls = run["measured_joint_evaluations"]
         require(calls <= cap and run["unused_evaluation_cap"] == cap - calls, run_id + ": hard evaluation cap violated")
+        validate_proposals(run, fixtures[name]['active_torsions'])
         if E4_ANNEAL in arms and arm in (E4_ANNEAL, MULTI_EPOCH_ARMS[1]):
             validate_epoch_pair(run)
         if arm in BANK_ARMS and (arm in COOPERATIVE_ARMS or "resolved_native_policy" in run):
@@ -1306,6 +1352,9 @@ def aggregate(audit):
         references.append((E4_ANNEAL, MULTI_EPOCH_ARMS[1]))
     h0, h1, s0, s1 = FACTORIAL_ARMS
     references.extend((arm, COOPERATIVE) for arm in COOP_RE if arm in arms)
+    references.extend((arm, ref) for arm,ref in zip(ISLANDS,ISLAND_CONTROLS) if arm in arms)
+    if ISLANDS[5] in arms:
+        references.append((ISLANDS[5],ISLANDS[3]))
     references.extend((arm, 'coop_re8') for arm in (*RE_SWEEP, STALLED_RE) if arm in arms)
     references.extend((arm, CROSSOVER_RE) for arm in CSA_VARIANTS if arm in arms)
     for arm_a, arm_b in ((h1, h0), (s1, s0), (s0, h0), (s1, h1), (COOPERATIVE, s1)):
@@ -1596,14 +1645,16 @@ def self_test():
                 if arm in (CROSSOVER_RE, RESTART_RE):
                     run['factorial_bank'].update(crossover_attempted=1, crossover_installed=1,
                                                  crossover_evaluations=2, fresh_restarts_applied=1)
-                if arm == STALLED_RE:
+                if arm in (STALLED_RE,ISLANDS[2]):
                     run['factorial_bank']['progress_skips'] = 0
                 if arm in COOP_RE:
                     run['factorial_bank'].update(lambdas=RE_LADDERS.get(arm, STERIC_CONFIG['lambdas']),
                                                  temperature_energy=RE_TEMPERATURES.get(arm, 1.2),
                                                  exchange_interval=COOP_RE[arm], exchange_attempts=1,
                                                  exchange_accepts=1, cross_joint_evaluations=2, cross_invalid_outcomes=0)
-                if arm in COOPERATIVE_ARMS:
+                if arm in ISLANDS:
+                    run['factorial_bank']['island_second_rank']=0
+                if arm in (*COOPERATIVE_ARMS,*EARLY_ISLANDS):
                     run["resolved_native_policy"] = arm
                     run["factorial_bank"].update(checkpoint_promotion_joint_evaluations=2,
                                                  checkpoint_promotions_attempted=1,
@@ -1611,6 +1662,27 @@ def self_test():
                                                  soft_promotions_attempted=2)
                 records.append(run)
             return records + [self.rows[-1]]
+
+        def test_island_controls_forbid_fresh_and_excess_restarts(self):
+            arms=(FACTORIAL_ARMS[3],*ISLANDS)
+            validate_records(self.factorial_panel(arms))
+            for field in ['fresh_restarts_applied','progress_skips']:
+                rows=self.factorial_panel(arms)
+                row = next(r for r in rows if r.get('strategy')==ISLANDS[2])
+                row['factorial_bank'][field]=3
+                with self.assertRaisesRegex(ValueError,'island'):
+                    validate_records(rows)
+
+        def test_proposal_receipt_enforces_layout_policy_and_work(self):
+            work = dict.fromkeys(PROPOSALS.values(),0)
+            work['adjacent_pairs']=2
+            row = dict(strategy='mc-parent-pair-v1',resolved_native_policy='mc-parent-pair-v1',
+                       status='ok',proposal_work=work,proposals_attempted=2)
+            validate_proposals(row,2)
+            for change,n in [({},1),({'proposals_attempted':1},2),({'proposal_work':None},2),
+                             ({'proposal_work':dict(work,scaled_torsions=1)},2)]:
+                with self.assertRaises(ValueError):
+                    validate_proposals(dict(row,**change),n)
 
         def test_annealing_schedule_and_skipped_boundaries(self):
             d = dict(config_num_epochs=4,scheduled_cutoffs_angstrom=[3.,2.5,2.],triggered_epochs=2,
