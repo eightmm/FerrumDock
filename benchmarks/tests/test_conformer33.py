@@ -23,6 +23,27 @@ class ConformerTests(unittest.TestCase):
         finally:
             sys.path.pop(0)
 
+    def test_bounded_ensemble_underfill_requires_matching_effort(self):
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'empirical_scoring'))
+        try:
+            try:
+                from pool34 import validate_width
+            except ModuleNotFoundError as exc:
+                if exc.name=='scipy':
+                    self.skipTest('SciPy required')
+                raise
+        finally:
+            sys.path.pop(0)
+        m = dict(configuration=dict(empirical_policy='empirical-core-v1;pool=20;pre_rmsd=default'),
+                 effort=dict(empirical_evaluations=80))
+        validate_width(m,16,True)
+        for size,allow in [(16,False),(15,True),(20,True),(0,True),(21,True)]:
+            with self.assertRaises(ValueError):
+                validate_width(m,size,allow)
+        m['configuration']['empirical_policy']='empirical-core-v1;pool=16;pre_rmsd=default'
+        with self.assertRaises(ValueError):
+            validate_width(m,16,True)
+
     def test_graph_rejections(self):
         for smiles in ('CC.O','CC(O)F','FC=CCl','CB(O)O'):
             with self.subTest(smiles=smiles),self.assertRaises(self.strain.Unavailable):

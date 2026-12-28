@@ -14,7 +14,11 @@ from strain33 import graph, identity, check, minimize, Unavailable
 from screen32 import save
 
 
-def prepare(binary, local, out, remainder=False, pb2=False, shard=None, strict_matches=False):
+def prepare(binary, local, out, remainder=False, pb2=False, shard=None, strict_matches=False, *, expand_split=None, stereo_h_only=False):
+    if stereo_h_only and not expand_split:
+        raise ValueError('retained-H supplement requires expanded sampling')
+    if expand_split is not None and (not __debug__ or expand_split not in ('dev','held_out') or pb2 or remainder or not strict_matches):
+        raise ValueError('expanded sampling requires checked Panel v2 symmetry and a single split')
     sys.path.insert(0,str(Path('tools').resolve()))
     import fdprep_cli as cli
     import fdprep_states as states
@@ -31,9 +35,11 @@ def prepare(binary, local, out, remainder=False, pb2=False, shard=None, strict_m
         import pbconf33
         from frozen24 import EXCLUDED
         cohort = pbconf33.inputs(local,remainder)
+    if expand_split:
+        cohort = sorted(t for t,v in meta.items() if v['split']==expand_split)
     if shard is not None:
         index,count = shard
-        if not (pb2 and remainder and 0<=index<count<=len(cohort)):
+        if not ((expand_split or (pb2 and remainder)) and 0<=index<count<=len(cohort)):
             raise ValueError('invalid PB2 remainder shard')
         cohort = cohort[index::count]
     for t in cohort:
@@ -53,7 +59,10 @@ def prepare(binary, local, out, remainder=False, pb2=False, shard=None, strict_m
         error = ''
         try:
             mol = graph(smiles)
-            if mol.GetNumAtoms()!=mol.GetNumHeavyAtoms():
+            heavy = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum()!=1]
+            if stereo_h_only and len(heavy)==mol.GetNumAtoms():
+                continue
+            if len(heavy)!=mol.GetNumAtoms() and not stereo_h_only:
                 raise Unavailable('retained stereo H')
             n = mol.GetNumAtoms()
             expected = identity(mol)
@@ -68,11 +77,20 @@ def prepare(binary, local, out, remainder=False, pb2=False, shard=None, strict_m
                 perms = library.state_preserving_matches(mol,mol,perms)
                 if not perms:
                     raise Unavailable('no state-preserving symmetry')
-            for seed in range(3330,3338):
+            if stereo_h_only:
+                atoms = {int(l[6:11]):l[77:].strip() for l in text if l.startswith(('ATOM  ','HETATM'))}
+                if any(atoms.get(refs[i+1])!='HD' for i in range(n) if i not in heavy):
+                    raise Unavailable('stereo-defining H not retained')
+                perms = library._heavy_automorphisms(mol)
+            for seed in range(3330,3394 if expand_split else 3338):
                 item = dict(target=t,seed=seed,energy='',result='')
                 attempts.append(item)
                 full = Chem.AddHs(mol)
-                p = AllChem.ETKDGv3()
+                variant = (seed-3330)//16
+                p = AllChem.srETKDGv3() if variant>=2 else AllChem.ETKDGv3()
+                if expand_split:
+                    p.useRandomCoords = bool(variant%2)
+                    item['sampler'] = ('small-ring' if variant>=2 else 'standard') + ('-random' if variant%2 else '-distance')
                 p.numThreads = 1
                 p.randomSeed = seed
                 p.enforceChirality = True
@@ -98,19 +116,26 @@ def prepare(binary, local, out, remainder=False, pb2=False, shard=None, strict_m
                         raise Unavailable('state changed in preparation')
                     mapping = info['rdkit_index_to_serial']
                     states.check_export(block,(dest/'ligand.pdbqt').read_text(),mapping,expected)
+                    if stereo_h_only and not set(range(n))<=mapping.keys():
+                        raise Unavailable('stereo-defining H lost on export')
                     subprocess.run([binary,'inspect-prepared',dest/'ligand.fdmol'],check=True,capture_output=True,timeout=30)
                     kept.append(dict(coords=xyz,energy=energy,seed=seed,path=str(dest/'ligand.fdmol'),
-                                     serials=[mapping[i] for i in range(n)],receipt=info))
+                                     serials=[mapping[i] for i in heavy],receipt=info))
                     item['result']='accepted'
                 except (ValueError,RuntimeError,subprocess.CalledProcessError) as exc:
                     item['result']=str(exc)[:180]
-            if len(kept)<4:
-                raise Unavailable('fewer than four conformers')
-            selected = sorted(kept,key=lambda x:(x['energy'],x['seed']))[:4]
+            if not kept or (not expand_split and len(kept)<4):
+                raise Unavailable('no conformers' if expand_split else 'fewer than four conformers')
+            selected = sorted(kept,key=lambda x:(x['energy'],x['seed']))
+            if not expand_split:
+                selected = selected[:4]
             if len({c['receipt']['torsions'] for c in selected})!=1:
                 raise Unavailable('torsion count drift')
-            prepared[t] = dict(selected=selected,smiles=smiles,source_serials=[refs[j+1] for j in range(n)],
+            prepared[t] = dict(selected=selected,smiles=smiles,source_serials=[refs[j+1] for j in heavy],
                                receptor=str(receptor),box=str(box),receptor_sha=sha(receptor),box_sha=sha(box))
+            if stereo_h_only:
+                prepared[t]['heavy_indices'] = heavy
+                prepared[t]['source_h'] = {str(j):refs[j+1] for j in range(n) if j not in heavy}
         except Unavailable as exc:
             error = str(exc)
         roster.append(dict(target=t,retained=len(kept),eligible=int(t in prepared),reason=error))
@@ -118,12 +143,19 @@ def prepare(binary, local, out, remainder=False, pb2=False, shard=None, strict_m
     save(out/'attempts.csv',attempts)
     flags = original['flags']+[original['profiles']['G1'],'--dump-empirical-pool']
     flags[flags.index('--exhaustiveness')+1]='256'
-    (out/'plan.json').write_text(json.dumps(dict(binary=sha(binary),panel=sha(src),prepared=prepared,flags=flags,rdkit=rdBase.rdkitVersion,pb2=pb2)))
+    plan = dict(binary=sha(binary),panel=sha(src),prepared=prepared,flags=flags,rdkit=rdBase.rdkitVersion,pb2=pb2)
+    if expand_split:
+        plan.update(expand_split=expand_split,shard=shard,sampler='4x16-mmff94s-state-v1')
+        if stereo_h_only:
+            plan['stereo_h_only'] = True
+    (out/'plan.json').write_text(json.dumps(plan,allow_nan=False))
     print('eligible',len(prepared),'of',len(roster),'attempts',len(attempts))
 
 
 def dock(binary, local, out):
     plan = read(out/'plan.json')
+    if 'expand_split' in plan:
+        raise ValueError('expanded libraries require explicit stream assignment')
     assert sha(binary)==plan['binary']
     src = Path('benchmarks/panel_v2/manifest.json')
     assert sha(src)==plan['panel']
@@ -145,6 +177,12 @@ def dock(binary, local, out):
                     assert sha(p)==conf['receipt']['fdmol_sha256'] and sha(p.with_suffix('.pdbqt'))==conf['receipt']['pdbqt_sha256']
                     tasks.append(dict(task_id=f'{t}_s{seed}_r{j}_c{c}',ligand=str(p),receptor=v['receptor'],box_json=v['box'],seed=seed+1000*j))
     assert tasks and len(tasks)==35*len(plan['prepared'])
+    launch(binary, out, plan, tasks)
+
+
+def launch(binary, out, plan, tasks):
+    if not __debug__ or not tasks or sha(binary)!=plan['binary'] or plan!=read(out/'plan.json'):
+        raise ValueError('unchecked launch or changed plan')
     for name,items in [('warm',tasks[:5]),('all',tasks)]:
         path = out/(name+'.json')
         with path.open('x') as stream:

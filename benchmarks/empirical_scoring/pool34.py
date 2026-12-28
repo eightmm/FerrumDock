@@ -73,21 +73,32 @@ def policies(xyz, perms, streams, score, intra, input_energy, baseline_only=Fals
             yield f'i{i}_e{e}_v{v}_d{d}',greedy(key,distance)
 
 
-def stream(root,seal,key,conf,seed):
+def validate_width(m, size, allow_underfill):
+    if allow_underfill:
+        # Q33 G1 records five empirical evaluations per admitted candidate.
+        if (';pool=20;' not in m['configuration']['empirical_policy'] or not 0<size<=20 or
+                m['effort']['empirical_evaluations']!=5*size):
+            raise ValueError('invalid empirical pool or effort')
+    elif size!=20:
+        raise ValueError('expected full 20-candidate pool')
+
+
+def stream(root,seal,key,conf,seed,*,chains=256,allow_underfill=False):
     folder = root/'all/tasks'/key
     assert [sha(folder/file) for file in ('manifest.json','empirical_pool.json')]==seal['hashes'][key]
     m = read(folder/'manifest.json')
     pool = read(folder/'empirical_pool.json')
-    assert m['configuration']['seed']==seed and m['configuration']['exhaustiveness']==256
+    assert m['configuration']['seed']==seed and m['configuration']['exhaustiveness']==chains
     assert m['status']=='completed' and m['inputs']['ligand']['fdmol_sha256']==conf['receipt']['fdmol_sha256']
     assert pool['pose_ranking']=='empirical-core-v1' and not pool['pb_clash_polish']
     serials = pool['heavy_serials']
     assert len(set(serials))==len(serials)==len(conf['serials']) and set(serials)==set(conf['serials'])
     mapping = [serials.index(s) for s in conf['serials']]
     raw = pool['candidates']
-    assert len(raw)==20 and all(a['feasible'] and not a['polished'] for a in raw)
+    validate_width(m,len(raw),allow_underfill)
+    assert all(a['feasible'] and not a['polished'] for a in raw)
     ids = [a['candidate_id'] for a in raw]
-    assert len(set(ids))==20
+    assert len(set(ids))==len(raw)
     x,order = features(raw)
     native = [v['candidate_id'] for v in m['poses']]
     assert [ids[i] for i in order[:len(native)]]==native
@@ -107,7 +118,7 @@ def references(local,block,t,meta,mol,perms):
     assert sha(p)==panel[t]['files'][p.name]['sha256']
     serials,ref,elements,_ = load_heavy_crystal(p)
     indices = [serials.index(i) for i in meta['source_serials']]
-    assert [elements[i].upper() for i in indices]==[a.GetSymbol().upper() for a in mol.GetAtoms()]
+    assert [elements[i].upper() for i in indices]==[a.GetSymbol().upper() for a in mol.GetAtoms() if a.GetAtomicNum()!=1]
     return np.array(ref)[indices][np.asarray(perms)]
 
 

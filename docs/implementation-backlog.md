@@ -350,6 +350,14 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### Expanded conformer generation — 2026-12-28
+
+[Ensemble64](ensemble-64.md): 121/121 Panel v2 ligands prepared, including
+13 separate stereo-H cases. 4,031 nonduplicate conformers from 7,744 attempts;
+2,558 inside the ligand-relative 10 kcal/mol window. Fixed chain allocation,
+energy versus diversity controls, and separate primary/supplement replay.
+Generation coverage does not establish improved docking accuracy.
+
 ### Proposal and island follow-up — 2026-12-28
 
 [CH11–20 definitions and replay](search-and-pose-spec.md#proposal-and-island-experiments-2026-12-28).

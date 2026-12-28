@@ -1,0 +1,128 @@
+# Ensemble64: fixed-state conformer sampling (2026-12-28)
+
+Research extension of [Q33](conformer-33.md), not a production default. The
+experimental unit is a Panel v2 target, not an individual conformer or seed.
+The existing held split is not blind. No CASF fitting or changes to native
+search, scoring or preparation defaults. No copying of torsion arrays between
+independently prepared graphs. This experiment uses independent resident MC,
+not CSA or replica exchange.
+
+## Generation
+
+Use the existing Q33 external environment (RDKit 2026.09.3, Meeko 0.8.0)
+and the pinned `panel-ms3/fd` binary with SHA-256
+`0b92342bb1a7a201a3ecc7ae7957b4795bdebb1dc33f5492d9ac35c6aaf15518`.
+Start from each prepared ligand's indexed isomeric SMILES. No crystal
+coordinates enter embedding, minimization, filtering or selection. Use four
+successive blocks of 16 attempts (seeds 3330–3393): ETKDGv3 and srETKDGv3,
+each with distance and random-coordinate initialization. Minimize explicit-H
+molecules with MMFF94s and the existing Q33 convergence and stereo checks.
+Keep the first accepted structure within each 0.5 Å exclusion neighborhood
+using proper-rotation, state-preserving symmetry RMSD. Earlier blocks have
+priority, so per-block yields do not establish sampler superiority.
+
+The separate supplement retains explicit stereo-defining H on the graph
+through embedding, 3D stereo verification, preparation and export. Check
+source stereo from the mapped input PDBQT; project chiral graph permutations
+to dense heavy indices only for distances. No change of E/Z state or charge.
+Check every exported conformer's mapped heavy bonds, types, retained H counts
+and undirected axes against the input. The 10GS pilot and sharded generation
+agreed on all 63 retained conformers excluding absolute paths.
+
+| Split | Targets | Attempts | Prepared | Within 10 kcal/mol | At least eight within window |
+|---|---:|---:|---:|---:|---:|
+| Dev |72|4608|2294|1462|50|
+| Dev stereo H |10|640|509|326|9|
+| Held |36|2304|1094|675|24|
+| Held stereo H |3|192|134|95|3|
+| Total |121|7744|4031|2558|86|
+
+3,692 duplicate attempts, 10 embedding failures and 11 unconverged solves.
+104 targets had ≥4 within the window and 10 had only one. These are library
+counts, **not** docking hits. A missing or changed graph fails validation.
+
+## CUDA comparison
+
+Freeze the minimum-energy conformer first. Compare single, energy-ordered
+4/8, and greedy farthest-first 2/4/8 (maximize the minimum aligned RMSD to
+already chosen structures; break ties by energy then seed). All arms restrict
+selection to ≤10 kcal/mol above this ligand's lowest observed MMFF94s energy.
+Reuse the available set cyclically when fewer structures qualify. No forced
+high-strain fill. Use eight 128-chain streams per seed, seeds 42–46 plus
+1000 × stream index, 30 proposals and local cap 128, ordered Vina OPT00.
+Reuse only identical target/seed/stream/conformer jobs across policies. These
+are logical streams, not a guarantee of concurrent kernel launches. Realized
+evaluations and completed chains can differ. Do not interpret shared execution
+wall time as per-arm performance.
+
+Pool up to 20 feasible candidates per stream; apply the same empirical-core-v1
+ordering and direct 2 Å greedy clustering, returning up to nine poses. Only
+then evaluate chiral symmetry-aware receptor-frame RMSD ≤2 Å. Report Top-1,
+Top-3, Top-9 and pooled coverage separately. This is not PoseBusters validity.
+Target bootstrap: 10,000 draws, seed 20261226, exploratory contrasts without
+multiplicity adjustment. Replay rejects incomplete target/seed/arm blocks or
+mixed PTX, rather than dropping errors. Keep failed job logs for diagnosis.
+
+## Initial development run and replay
+
+The dev primary CUDA batch completed 8,980 unique jobs in 385.249 s (five
+warm-up jobs excluded). Initial evaluation failed: the earlier Q33 reader
+required exactly 20 poses. Nine `1t5z` jobs emitted 16–19 feasible candidates.
+The new opt-in reader accepts a nonempty underfilled pool only with the same
+20-candidate policy, five recorded empirical evaluations per admitted pose,
+unique IDs, feasible unpolished poses and verified native ranking. No padding,
+new search, dropped target or change to the default Q33 width check. All six
+arms have 57,582 candidates each, with underfill in the same four cases.
+
+Primary dev only (72 × 5, **not** the combined panel): single Top-1/9/pool
+201/283/338; energy4 203/286/344; energy8 202/292/347; diverse2 203/289/344;
+diverse4 204/286/346; diverse8 199/281/347. Both eight-conformer policies
+find hits in 347 pools but differ by eleven Top-9 hits. More diversity alone
+is not a demonstrated ranking improvement. No default change.
+
+## Combined replay (2026-12-28)
+
+15,395 unique CUDA tasks excluding warm-up (8,980 + 1,365 dev; 4,610 +
+440 held), all completed and verified. The held primary evaluator initially
+failed the same fixed-width assumption (eight jobs with 16–19 candidates).
+Both primary batches were replayed from sealed outputs, not re-docked.
+All policies underfilled on four cases per split. PTX SHA-256
+`4d26f6155d362eef8596b2852e1d666e58888b4dc565ae2eec45d196618d3af9`.
+
+| Policy | Dev Top-1/3/9/pool of 410 | Held Top-1/3/9/pool of 195 |
+|---|---:|---:|
+| single |236/277/326/384|114/135/151/164|
+| energy4 |235/281/329/387|122/139/155/173|
+| energy8 |238/285/334/391|125/143/159/178|
+| diverse2 |239/278/330/392|130/143/156/172|
+| diverse4 |238/282/328/391|127/145/160/181|
+| diverse8 |235/280/323/392|126/151/162/181|
+
+Versus single, diverse2 Top-1 +0.73 pp [−1.95,3.90] dev, +8.21
+[0.51,17.95] held. Energy8 Top-9 +1.95 [−1.95,6.10] dev, +4.10
+[1.03,8.21] held. Diverse8 Top-9 −0.73 [−4.39,2.93] dev, +5.64
+[−1.03,13.85] held. Single comparisons are exploratory; no multiplicity
+adjustment. Actual evaluation totals differed from single in 370/410 and
+185/195 cases. No speed or matched-evaluation claim. The existing production
+policy remains unchanged; independent validation and integration into a
+cooperative controller are outstanding.
+
+## Reproduction
+
+From repository root with the pinned private inputs, `P` the chemistry
+Python and `L` the absolute local input directory, use a fresh `D` for each
+split `S=dev` or `S=held_out`. Restrict GPU commands to an authorized device
+and serialize via the existing benchmark lock. Every output must be new.
+
+```sh
+B=benchmarks/empirical_scoring/ensemble64.py
+mkdir "$D"
+for i in 0 1 2 3 4 5 6 7; do
+  "$P" -B "$B" generate "$L" "$D" "$D/part$i" --split "$S" --part "$i"
+done
+"$P" -B "$B" generate "$L" "$D" "$D/h1" --split "$S" --supplement
+N=gpu1; if test "$S" = dev; then N=gpu2; fi
+flock /tmp/fd-gpu-bench.lock "$P" -B "$B" "$S" "$L" "$D" "$D/$N"
+flock /tmp/fd-gpu-bench.lock "$P" -B "$B" "$S" "$L" "$D" "$D/hgpu1" --supplement
+"$P" -B "$B" replay "$L" "$D" "$D/replay" --split "$S"
+```
