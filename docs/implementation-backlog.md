@@ -328,6 +328,17 @@ S1, v1, RE8, whole, fragment, restart Top-1/9: 86/107, 87/111,
 78/101 and 78/101. E4 vs MC +1.03 pp [−2.56, 5.13]. Neither development
 Top-1 advantage was established on this split. No default promotion.
 
+**Local depth screen.** Reused the epoch executable, starts and total cap on
+82 dev × 5 seeds, varying both local iteration and evaluation ceilings. All
+1,640 additional runs completed. Per-arm totals for 64/128/192 were
+13,434,880 / 13,430,802 / 13,422,654 calls (2/410 and 4/410 paired effort
+mismatches vs 128). Independent MC Top-1/9: 133/194, 149/216, 133/189;
+fixed E4: 134/200, 165/224, 137/197. E4 Top-1 vs 128 fell 7.56 pp
+[−12.93, −2.68] at 64 and 6.83 pp [−11.46, −2.44] at 192. Although
+161,800/161,820 baseline MC solves hit evaluation limits, increasing that
+limit reduces exploration under a total cap. Keep 128 as the comparator;
+this is not an equal-time or fully equal-actual-work experiment.
+
 `MultiEpochConfig::validate` now rejects a restart count sum overflowing
 `usize` before dispatch. An extreme-count test reproduced a debug panic
 before the fix. No selection thresholds or production defaults changed.
