@@ -216,6 +216,7 @@ for m in (Chem.MolFromMol2File(sys.argv[1],removeHs=False),Chem.MolFromMolFile(s
 
 THIOL_CODES = ('1owh','1sqa')
 GRAPH_CODES = ('4k18','1pxn')
+TOPOLOGY_CODES = ('1gpn','1e66','2p15','2wer')
 
 
 def audit_thiol(folder,receipt):
@@ -242,6 +243,20 @@ def audit_thiol(folder,receipt):
         if line.startswith('SSBOND'):
             edge = tuple(sorted(sulfurs[line[i],int(line[i+2:i+6])] for i in (15,29)))
             require(bonds.get(edge)=='single','lost source disulfide')
+
+
+def audit_topology(code,receipt):
+    graph = receipt['casf_graph']
+    terminal = code=='1gpk'
+    require(graph['policy']=='casf-topology-v1' and
+            graph['modeled_edges']==len(receipt['repair']['added_edges'])+terminal and
+            receipt['modeled_heavy_atoms']==len(receipt['repair']['added'])+terminal and
+            ('terminal' in graph)==terminal,'modeled graph drift')
+    if terminal:
+        t = graph['terminal']
+        require(t['policy']=='oxt-anchored-v1' and t['edge']==[8172,8186] and
+                t['anchors']==[8171,8172,8177] and t['xyz']==[15.748,37.284,68.774] and
+                receipt['carbonyl']==[t], 'terminal model drift')
 
 
 def run_one(args, code, inputs):
@@ -296,10 +311,13 @@ def run_one(args, code, inputs):
             receptor_flags.extend(['--ccd',args.ccd])
         if args.repair_python:
             receptor_flags.extend(['--repair-sidechains','--repair-python',args.repair_python])
-        if args.protein_graph and code in GRAPH_CODES:
+        terminal = args.terminal_oxygen and code=='1gpk'
+        if (args.protein_graph and code in GRAPH_CODES) or (args.topology and code in TOPOLOGY_CODES) or terminal:
             graph = args.root/'coreset'/code/f'{code}_protein.mol2'
             record['protein_graph'] = digest(graph)
             receptor_flags.extend(['--casf-protein-mol2',graph])
+            if terminal:
+                receptor_flags.append('--casf-terminal-oxygen')
         if args.model_thiol and code in THIOL_CODES:
             receptor_flags.append('--free-thiol')
         ligand_flags = ['--modern-stereo'] if args.modern_stereo and code=='2wvt' else []
@@ -319,8 +337,13 @@ def run_one(args, code, inputs):
             else:
                 require(not receipt['removed'] and not receipt['omitted_residues'], 'unexpected receptor omission')
                 if '--casf-protein-mol2' in flags:
-                    require(receipt['casf_graph']['mol2_sha256']==record['protein_graph']==digest(graph)
-                            and not receipt['modeled_heavy_atoms'],'companion graph drift')
+                    evidence = receipt['casf_graph']
+                    require(evidence['mol2_sha256']==record['protein_graph']==digest(graph) and
+                            evidence['heavy_atoms']==receipt['retained_heavy_atoms'], 'companion graph drift')
+                    if code in TOPOLOGY_CODES or terminal:
+                        audit_topology(code,receipt)
+                    else:
+                        require(not receipt['modeled_heavy_atoms'],'unexpected graph repair')
                 if '--free-thiol' in flags:
                     audit_thiol(dest,receipt)
                 record['modeled_heavy_atoms'] = receipt['modeled_heavy_atoms']
@@ -354,7 +377,11 @@ def main():
     p.add_argument('--model-thiol',action='store_true',help='experimental CYS A133 SG model for 1owh and 1sqa only')
     p.add_argument('--modern-stereo',action='store_true',help='use modern RDKit stereo perception for pinned 2wvt only')
     p.add_argument('--protein-graph',action='store_true',help='pinned companion connectivity for 4k18 and 1pxn only')
+    p.add_argument('--topology',action='store_true',help='pinned observed MOL2 edges plus modeled side chains on four cases')
+    p.add_argument('--terminal-oxygen',action='store_true',help='1gpk OXT-anchored terminal O model')
     args = p.parse_args()
+    require(not args.terminal_oxygen or (args.topology and args.repair_carbonyl),'terminal requires topology and carbonyl')
+    require(not args.topology or (args.protein_graph and args.repair_python),'topology requires --protein-graph and repair')
     require(not args.protein_graph or args.protein_h=='rebuild','graph arm requires rebuilt hydrogen')
     require(not args.model_thiol or args.repair_python,'thiol modeling requires side-chain repair')
     if args.ccd_sodium:
@@ -383,7 +410,8 @@ def main():
         protein_h=args.protein_h,workers=args.workers,
         sodium_ccd=NA_CCD if args.ccd_sodium else None,
         thiol_codes=THIOL_CODES if args.model_thiol else [],
-        graph_codes=GRAPH_CODES if args.protein_graph else [],
+        graph_codes=(GRAPH_CODES+TOPOLOGY_CODES+(('1gpk',) if args.terminal_oxygen else ())
+                     if args.topology else GRAPH_CODES if args.protein_graph else []),
         modern_stereo=STEREO_SOURCE if args.modern_stereo else None,
         graph_script=digest(args.prep.with_name('fdprep_casf_graph.py')) if args.protein_graph else None,
         repair_script=digest(args.prep.with_name('fdprep_model.py')) if args.repair_python else None,

@@ -477,7 +477,15 @@ def receptor(data, stage, args):
         from fdprep_alpha import repair as repair_alpha
         normalized, alpha = repair_alpha(normalized)
     carbonyl = []
-    if args.repair_carbonyl:
+    terminal = None
+    if getattr(args,'casf_terminal_oxygen',False):
+        if (not args.casf_protein_mol2 or normalized!=data or not args.repair_sidechains
+                or not args.repair_carbonyl):
+            raise ValueError('terminal model requires pinned CASF graph and side-chain/carbonyl repair')
+        import fdprep_casf_graph
+        normalized, terminal = fdprep_casf_graph.terminal_oxygen(data)
+        carbonyl = [terminal]
+    elif args.repair_carbonyl:
         from fdprep_carbonyl import repair_missing_oxygen
         normalized, carbonyl = repair_missing_oxygen(normalized, repair_sidechains=args.repair_sidechains)
     if args.free_thiol and not args.repair_sidechains:
@@ -490,6 +498,8 @@ def receptor(data, stage, args):
         worker = [args.repair_python, Path(__file__).with_name('fdprep_model.py'), src, dest]
         if args.free_thiol:
             worker.append('--free-thiol')
+        if getattr(args, 'casf_protein_mol2', None):
+            worker.append('--graph-edges')
         proc = subprocess.run(worker,
                               capture_output=True, text=True, timeout=1200,
                               env={**os.environ, 'OPENMM_CPU_THREADS': '1', 'OPENBLAS_NUM_THREADS': '1'})
@@ -703,13 +713,21 @@ def receptor(data, stage, args):
     decisions = []
     if args.his_ph is not None and not 0 <= args.his_ph <= 14:
         raise ValueError('--his-ph must be in [0, 14]')
-    casf_graph = None
+    casf_graph = casf_edges = None
     if getattr(args, 'casf_protein_mol2', None):
         import fdprep_casf_graph
-        if (args.role!='receptor' or args.preset!='biological' or polymer!=data or working!=data
+        if (args.role!='receptor' or args.preset!='biological' or polymer!=working or (not terminal and normalized!=data)
                 or ions or variants or extra_templates or scoped or args.his_ph is not None):
-            raise ValueError('CASF graph requires unmodified biological receptor')
+            raise ValueError('CASF graph requires unmodified observed biological receptor')
         casf_edges, casf_graph = fdprep_casf_graph.prepare(data, args.casf_protein_mol2.read_bytes())
+        if terminal:
+            casf_graph['terminal'] = terminal
+            casf_edges.add(tuple(terminal['edge']))
+        if working!=normalized:
+            if not model or casf_graph['policy']!='casf-topology-v1':
+                raise ValueError('unexpected CASF modeling')
+            casf_edges = fdprep_casf_graph.extend_model(normalized,working,casf_edges,model)
+            casf_graph['modeled_edges'] = len(casf_edges)-casf_graph['heavy_edges']
     with patch.object(chemtempgen, 'fetch_from_pdb', local):
         if rzl or w06:
             if w06 and (variants or scoped):
@@ -725,7 +743,8 @@ def receptor(data, stage, args):
             while True:
                 try:
                     text, bonds, parents, metadata, info = convert(polymer, variants=variants, extra_templates=extra_templates,
-                                                                   scoped_padders=scoped, casf_graph=casf_graph)
+                                                                   scoped_padders=scoped, casf_graph=casf_graph,
+                                                                   casf_edges=casf_edges)
                     break
                 except ValueError as exc:
                     if args.his_ph is None or len(decisions) >= 16:
@@ -1026,7 +1045,7 @@ def receptor(data, stage, args):
     if casf_graph:
         fdprep_casf_graph.validate(casf_edges, serial_map, bonds)
         info['casf_graph'] = casf_graph
-        options += ' casf-clash-v1=' + casf_graph['mol2_sha256']
+        options += ' ' + casf_graph['policy'] + '=' + casf_graph['mol2_sha256']
     if policy['version'] == 'fdprep-filter-v3':
         evidence = dict(selected_sha256=pi.sha256(selected), ligand_name=args.ligand_name,
                         histidine=sorted(args.histidine), ccd=used, ion02=bool(args.ion02 or xrl or b2c))
@@ -1278,7 +1297,8 @@ def arguments(argv):
             cmd.add_argument('--his-ph', type=float, help='OpenMM resolution of ambiguous His only; not global pKa')
             cmd.add_argument('--repair-alpha', action='store_true', help='experimental internal N/C/O-only CA fit before side-chain repair')
             if name == 'receptor':
-                cmd.add_argument('--casf-protein-mol2', type=Path, help='pinned CASF 4k18/1pxn graph; retains severe source clash')
+                cmd.add_argument('--casf-terminal-oxygen',action='store_true',help='pinned 1gpk OXT-anchored O hypothesis')
+            cmd.add_argument('--casf-protein-mol2', type=Path, help='pinned CASF companion heavy graph; retains source geometry defects')
             cmd.add_argument('--repair-carbonyl', action='store_true', help='eligible missing peptide oxygen only')
             cmd.add_argument('--repair-sidechains', action='store_true')
             cmd.add_argument('--kdo-links', type=Path,

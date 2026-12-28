@@ -60,7 +60,7 @@ def check_thiol_links(lines, target):
             raise ValueError('unconfirmed disulfide bond')
 
 
-def model(source, *, allow_complete=False, free_thiol=False):
+def model(source, *, allow_complete=False, free_thiol=False, graph_edges=False):
     from openmm import Platform, unit
     from pdbfixer import PDBFixer
     versions = {k: version(k) for k in ('pdbfixer', 'openmm')}
@@ -144,14 +144,27 @@ def model(source, *, allow_complete=False, free_thiol=False):
     for i in sorted(inserts, reverse=True):
         lines[i+1:i+1] = inserts[i]
     result = ''.join(lines).encode('ascii')
-    return result, dict(tools=versions, seed=42, platform='CPU', added=additions,
+    extra = {}
+    if graph_edges:
+        # Only the inserted side chains may acquire template edges. Observed
+        # connectivity is supplied and audited separately by the parent.
+        added = {a['serial'] for a in additions}
+        names = {(source_key(l),l[12:16].strip()):int(l[6:11]) for l in lines if l.startswith('ATOM  ')}
+        edges = []
+        for residue in {a['residue'] for a in additions}:
+            for a,b in fixer.templates[residue[-1]].topology.bonds():
+                i,j = (names.get((residue,x.name)) for x in (a,b))
+                if i is not None and j is not None and (i in added or j in added):
+                    edges.append(sorted((i,j)))
+        extra['added_edges'] = sorted(edges)
+    return result, dict(tools=versions, seed=42, platform='CPU', added=additions, **extra,
                         source_sha256=hashlib.sha256(source).hexdigest(),
                         modeled_sha256=hashlib.sha256(result).hexdigest())
 
 
 if __name__ == '__main__':
     src, dest = map(Path, sys.argv[1:3])
-    if sys.argv[3:] not in ([], ['--free-thiol']):
+    if sys.argv[3:] not in ([], ['--free-thiol'], ['--graph-edges']):
         raise ValueError('unexpected repair worker arguments')
     import socket
 
@@ -159,7 +172,8 @@ if __name__ == '__main__':
         raise RuntimeError('network access disabled for receptor repair')
 
     socket.socket.connect = offline
-    result, receipt = model(src.read_bytes(), allow_complete=True, free_thiol='--free-thiol' in sys.argv)
+    result, receipt = model(src.read_bytes(), allow_complete=True, free_thiol='--free-thiol' in sys.argv,
+                            graph_edges='--graph-edges' in sys.argv)
     receipt['free_thiol'] = '--free-thiol' in sys.argv
     if receipt['added']:
         from fdprep_geometry import refine

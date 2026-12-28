@@ -48,7 +48,7 @@ def check_atom_types(monomers):
 
 
 def convert(data, *, audit=None, rigid_macrocycles=True, variants=None, extra_templates=None, scoped_padders=None,
-            casf_graph=None):
+            casf_graph=None, casf_edges=None):
     """Strict unless a benchmark explicitly supplies an omission auditor."""
     text = data.decode('ascii')
     heavy = [line for line in text.splitlines() if line.startswith(('ATOM  ', 'HETATM'))
@@ -65,10 +65,14 @@ def convert(data, *, audit=None, rigid_macrocycles=True, variants=None, extra_te
             raise ValueError(f'reserved Meeko template name: {name}')
         templates.residue_templates[name] = template
     try:
-        polymer = pi.Polymer.from_pdb_string(
-            text, templates, pi.MoleculePreparation(rigid_macrocycles=rigid_macrocycles),
-            allow_bad_res=audit is not None, set_template=variants,
-            bonds_to_delete=[casf_graph['residues']] if casf_graph else None)
+        prep = pi.MoleculePreparation(rigid_macrocycles=rigid_macrocycles)
+        if casf_graph and casf_graph['policy']=='casf-topology-v1':
+            from fdprep_casf_graph import polymer_from_graph
+            polymer = polymer_from_graph(heavy,casf_edges,templates,prep)
+        else:
+            polymer = pi.Polymer.from_pdb_string(
+                text, templates, prep, allow_bad_res=audit is not None, set_template=variants,
+                bonds_to_delete=[casf_graph['residues']] if casf_graph else None)
     except Exception as exc:
         msg = ' '.join(str(exc).split())
         hint = ''

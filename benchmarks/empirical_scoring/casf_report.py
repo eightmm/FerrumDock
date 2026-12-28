@@ -23,13 +23,45 @@ def example_scores(root, panel):
     return examples
 
 
+def verify_companion_graph(source, graph, path, receipt):
+    """Compare exported FDMOL heavy edges to source MOL2 plus explicit repair edges."""
+    lines = [l for l in source.read_text().splitlines() if l.startswith('ATOM  ')]
+    block = graph.read_text().split('@<TRIPOS>ATOM')[1]
+    sites, bonds = block.split('@<TRIPOS>BOND')
+    atoms = [l.split() for l in sites.splitlines() if l.strip() and l.split()[5]!='H']
+    mapping = {int(k):v for k,v in receipt['heavy_serial_map'].items()}
+    ids = {int(a[0]):mapping[int(l[6:11])] for a,l in zip(atoms,lines,strict=True)}
+    expected = set()
+    for line in bonds.split('@<TRIPOS>')[0].splitlines():
+        if line.strip():
+            i,j = map(int,line.split()[1:3])
+            if i in ids and j in ids:
+                expected.add(tuple(sorted((ids[i],ids[j]))))
+    require(len(expected)==receipt['casf_graph']['heavy_edges'],'observed edge count drift')
+    if 'terminal' in receipt['casf_graph']:
+        i,j = receipt['casf_graph']['terminal']['edge']
+        expected.add(tuple(sorted((mapping[i],mapping[j]))))
+    for i,j in (receipt.get('repair') or {}).get('added_edges',[]):
+        expected.add(tuple(sorted((mapping[i],mapping[j]))))
+    heavy = set(mapping.values())
+    actual = set()
+    for line in (path/'receptor.fdmol').read_text().splitlines():
+        if line.startswith('bond '):
+            edge = tuple(sorted(map(int,line.split()[1:3])))
+            if set(edge)<=heavy:
+                actual.add(edge)
+    require(expected==actual,'exported heavy connectivity drift')
+
+
 def replay(folder, record, plan, sources):
-    from casf_native import THIOL_CODES, GRAPH_CODES, STEREO_SOURCE, audit_thiol, audit_stereo
+    from casf_native import THIOL_CODES, GRAPH_CODES, TOPOLOGY_CODES, STEREO_SOURCE, audit_thiol, audit_stereo, audit_topology
     code = record['code']
     require(plan.get('modern_stereo') in (None,STEREO_SOURCE),'invalid stereo policy')
     modern = bool(plan.get('modern_stereo') and code=='2wvt')
     graphs = plan.get('graph_codes',[])
-    require(graphs==[] or (graphs==list(GRAPH_CODES) and plan.get('graph_script')), 'invalid graph scope')
+    require(graphs==[] or (graphs in (list(GRAPH_CODES),list(GRAPH_CODES+TOPOLOGY_CODES),
+                                    list(GRAPH_CODES+TOPOLOGY_CODES+('1gpk',))) and
+                           plan.get('graph_script')), 'invalid graph scope')
     thiols = plan.get('thiol_codes',[])
     require(thiols==[] or (thiols==list(THIOL_CODES) and plan.get('repair_python') and
                            plan.get('repair_script')), 'invalid thiol scope')
@@ -46,7 +78,8 @@ def replay(folder, record, plan, sources):
             require(item.get('timeout_s')==deadline, 'stage deadline drift')
         if stage=='receptor':
             flags = item.get('cmd',[])
-            require(flags.count('--casf-protein-mol2')==int(code in graphs),'graph policy drift')
+            require(flags.count('--casf-protein-mol2')==int(code in graphs) and
+                    flags.count('--casf-terminal-oxygen')==int(code in graphs and code=='1gpk'),'graph policy drift')
             if code in graphs:
                 graph = sources[1].with_name(f'{code}_protein.mol2')
                 i = flags.index('--casf-protein-mol2')
@@ -93,8 +126,12 @@ def replay(folder, record, plan, sources):
             if code in graphs:
                 evidence = receipt['casf_graph']
                 require(evidence['mol2_sha256']==record['protein_graph'] and
-                        evidence['policy']=='casf-clash-v1' and not receipt['modeled_heavy_atoms'] and
                         evidence['heavy_atoms']==receipt['retained_heavy_atoms'], 'graph receipt drift')
+                if code in TOPOLOGY_CODES or code=='1gpk':
+                    audit_topology(code,receipt)
+                else:
+                    require(evidence['policy']=='casf-clash-v1' and not receipt['modeled_heavy_atoms'], 'clash drift')
+                verify_companion_graph(source,graph,path,receipt)
             if code in thiols:
                 audit_thiol(path,receipt)
             if record.get('sodium_edits'):
@@ -167,6 +204,8 @@ def main():
     for name in ('root','run','out'):
         parser.add_argument(name,type=lambda p:Path(p).resolve())
     args = parser.parse_args()
+    import affinity_stats
+    stats_hash = digest(affinity_stats.__file__)
     rows, plan = collect(args.root,args.run)
     args.out.mkdir()
     with (args.out/'scores.private.csv').open('x',newline='') as f:
@@ -176,7 +215,9 @@ def main():
     result = dict(binary=plan['binary'],protein_h=plan['protein_h'],repair_python=plan.get('repair_python'),
                   normalize_records=plan.get('normalize_records',False),ccd=plan.get('ccd'),
                   repair_carbonyl=plan.get('repair_carbonyl',False),sodium_ccd=plan.get('sodium_ccd'),
-                  script=digest(__file__),stats=digest(Path(__file__).with_name('affinity_stats.py')),
+                  thiol_codes=plan.get('thiol_codes',[]),graph_codes=plan.get('graph_codes',[]),
+                  modern_stereo=plan.get('modern_stereo'),
+                  script=digest(__file__),stats=stats_hash,
                   run=digest(args.run/'summary.json'),
                   rows=digest(args.out/'scores.private.csv'),example=EXAMPLE,index=INDEX,
                   failure_stages=Counter(r['failed_stages'] for r in rows if r['failed_stages']),

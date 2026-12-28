@@ -61,6 +61,37 @@ class TestCasfNative(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check()
 
+    def test_terminal_model_requires_exact_anchors_and_count(self):
+        from casf_native import audit_topology
+        t = dict(policy='oxt-anchored-v1',edge=[8172,8186],anchors=[8171,8172,8177],xyz=[15.748,37.284,68.774])
+        r = dict(casf_graph=dict(policy='casf-topology-v1',terminal=t,modeled_edges=2),
+                 carbonyl=[t],repair=dict(added=[{}],added_edges=[[8,9]]),modeled_heavy_atoms=2)
+        audit_topology('1gpk',r)
+        with self.assertRaises(ValueError):
+            audit_topology('2wer',r)
+        with self.assertRaises(ValueError):
+            audit_topology('1gpk',dict(r,modeled_heavy_atoms=1))
+        t['anchors'][2] += 1
+        with self.assertRaises(ValueError):
+            audit_topology('1gpk',r)
+
+    def test_topology_replay_requires_observed_and_added_edges(self):
+        from casf_report import verify_companion_graph
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)
+            source,graph = path/'heavy.pdb',path/'protein.mol2'
+            source.write_text('ATOM      8  CA  SER A   7\nATOM      9  CB  SER A   7\n')
+            graph.write_text('@<TRIPOS>ATOM\n1 CA 0 0 0 C.3\n2 CB 0 0 0 C.3\n@<TRIPOS>BOND\n1 1 2 1\n')
+            receipt = dict(heavy_serial_map={'8':2,'9':1,'10':4},casf_graph={'heavy_edges':1},
+                           repair={'added_edges':[[9,10]]})
+            out = path/'receptor.fdmol'
+            out.write_text('bond 1 2 single\nbond 1 4 single\nbond 4 5 single\n')
+            verify_companion_graph(source,graph,path,receipt)
+            for text in ['bond 1 2 single\n','bond 1 4 single\n','bond 1 2 single\nbond 2 4 single\n']:
+                out.write_text(text)
+                with self.assertRaises(ValueError):
+                    verify_companion_graph(source,graph,path,receipt)
+
     def test_thiol_receipt_and_final_graph_must_agree(self):
         from casf_native import audit_thiol
         with tempfile.TemporaryDirectory() as d:

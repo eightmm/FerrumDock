@@ -98,7 +98,44 @@ Three separate additions to the 258/285 `na1` protocol, never selected by score:
 `graph-pilot1` and `stereo-pilot2` passed per-case CPU Vina/Vinardo replay
 for all five. Initial `stereo-pilot1` exceeded a 30 s outer diagnostic timeout;
 the longer replay retained the original input and showed zero heavy-axis drift.
-These pilots do not replace a full-panel rerun or establish improved affinity.
+The three subsequent full 285-entry runs finished with unchanged inputs. The
+first report attempts failed *after* writing the private CSV because the frozen
+runner imported statistics via PYTHONPATH rather than a sibling file. Hashing
+the imported module fixed reporting. All three replay CSVs match the initial
+exports byte for byte. Both score dictionaries match exactly on every shared
+successive case; this changes coverage, not the scoring function.
+
+| cumulative arm | both scored | complete / 57 | Vina r | Spearman | apparent pK RMSE | Vinardo r |
+|---|---:|---:|---:|---:|---:|---:|
+| na1 | 258 | 39 | .59722 | .59603 | 1.88557 | .52822 |
+| thiol1 | 260 | 40 | .59422 | .59237 | 1.89530 | .52369 |
+| graph1 | 262 | 42 | .59497 | .59323 | 1.89469 | .52388 |
+| stereo1 | 263 | 43 | .59365 | .59229 | 1.89709 | .52375 |
+
+`stereo1`: Vina target-bootstrap 95% CI [.50469,.67865], tau-b .42004;
+22 failures remain. No imputation or fitting.
+
+### Companion topology and terminal model (opt-in)
+
+Append `--topology` to the above protocol for 1gpn, 1e66, 2p15 and 2wer.
+Only SHA-pinned PDB/MOL2 pairs qualify. Supply observed heavy adjacency to
+Meeko instead of relying on distance perception. Check CONECT and disulfides;
+retain peptide links even when another close contact joins the same residues.
+Only PDBFixer template edges incident to modeled atoms in the same residue
+may extend the graph. Meeko templates assign orders and charges. Check the
+whole heavy adjacency again from the exported FDMOL. This does **not** fix
+severe observed geometry, establish bond-order parity or make modeled atoms
+observations. The four cases respectively add 86, 176, 39 and 48 heavy atoms.
+
+Further `--terminal-oxygen` enables only 1gpk. Original CA/C/OXT define the
+plane and external bisector for one missing A535 O at 1.231 Å, occupancy zero;
+57 other heavy atoms are modeled by the side-chain policy. No TER-only inference.
+O alone failed template matching; the combined model and topology succeeded.
+All five new individual CPU Vina and Vinardo pilots passed replay. The full
+`topology1` arm (without terminal modeling) scored **267/285**, 45 complete
+groups; all 263 common score dictionaries matched. Vina r .60293, Spearman
+.59779, apparent pK RMSE 1.88580; Vinardo r .53505. The separate 1gpk pilot
+is not counted in those numbers.
 The multiple-carbonyl failures include two N-only residues per complex; simply
 allowing more missing oxygens would not restore their backbones. Do not infer
 calcium from isolated `CAS` records or sever sodium CONECT edges.

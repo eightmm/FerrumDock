@@ -25,6 +25,26 @@ class CompanionGraph(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check(src,companion)
 
+    def test_sidechain_edges_never_replace_observed_edges(self):
+        src = (b'ATOM      1  CA  SER A   7\nATOM      2  CB  SER A   7\n'
+               b'ATOM      3  N   VAL A   8\n')
+        model = src + b'ATOM      4  OG  SER A   7\n'
+        def check(edges, working=model):
+            return graph.extend_model(src,working,{(1,2)},dict(added=[dict(serial=4)],added_edges=edges))
+        self.assertEqual(check([[2,4]]),{(1,2),(2,4)})
+        for edges in [[],[[1,2]],[[2,4],[2,4]],[[3,4]],[[2,5]]]:
+            with self.assertRaises(ValueError):
+                check(edges)
+        with self.assertRaises(ValueError):
+            check([[2,4]],model.replace(b' CB ',b' XX '))
+
+    def test_disulfide_and_conect_are_both_evidence(self):
+        lines = ['SSBOND   1 CYS A   34    CYS A   55', 'ATOM    486  SG  CYS A  34',
+                 'ATOM    704  SG  CYS A  55','CONECT  486  485']
+        self.assertEqual(graph.explicit_edges(lines),{(486,704),(485,486)})
+        with self.assertRaises(ValueError):
+            graph.explicit_edges(lines[:2])
+
     def test_exact_connectivity_after_serial_permutation(self):
         sources = {(1,2),(1,3)}
         serials = {1:8,2:4,3:3}
