@@ -113,6 +113,38 @@ completed all 1,290 prepared trials, with the same 135 missing:
 Neither is a matched-evaluation or matched-time improvement. Do not use these
 CASF results to select production settings.
 
+## Within-target ranking and screening control (2026-12-28)
+
+```sh
+B=benchmarks/empirical_scoring
+"$CHEM" -B "$B/casf_ranking.py" "$CASF" "$RUN" "$NEW_RANK" \
+  --overlap "$OVERLAP" --g1 "$FEATURE_RUN" "$FEATURE_BINARY"
+python3 -B "$B/casf_screen_control.py" "$CASF" "$NEW_CONTROL"
+```
+
+`na1` + `na1-features1` → `ranking1`: G1 replay required identical stdout
+and native score checks. 258/285 scored, 39/57 complete groups; partial exit 3.
+Each complete group gets equal weight. PI weights pair concordance by absolute
+experimental logKa gaps. Exact order and unique strongest are extra diagnostics.
+
+| Native profile | Spearman | Kendall tau-b | PI | Exact order | Unique strongest |
+|---|---:|---:|---:|---:|---:|
+| Vina | .5487 | .4718 | .5749 | 5/39 | 18/39 |
+| Vinardo | .4410 | .3744 | .4644 | 4/39 | 18/39 |
+| G1 | .6487 | .5692 | .6534 | 9/39 | 23/39 |
+
+G1 minus Vina Spearman +.1000 [−.0359,.2333] by paired target bootstrap;
+whole Panel-v2-strict groups 13/19, +.1077 [−.1000,.3385]. Not evidence of
+superiority or independent model validation. No fitting or calibration.
+
+`screen-control1` uses **distributed AutoDock Vina example scores only**.
+57 targets × 285 ligands × 100 poses; minimum score per ligand, all known
+binders from TargetInfo including cognate, remaining library treated as negatives
+(not confirmed inactive). Macro ROC AUC .6389, AP .1321, BEDROC20 .2100,
+EF0.5/1/5% 8.385/7.317/3.983. Cutoffs round up, ties averaged over permutations.
+These are diagnostic metrics, not official challenge results or a FerrumDock run.
+Keep inputs and per-target reports private.
+
 ## Statistics control
 
 On the bundled AutoDock Vina example, 285/285: Pearson 0.604209 [0.522183, 0.682845], Spearman 0.604665, Kendall tau-b 0.431049. Mean within-group Spearman 0.528070. CASF descriptive SD 1.732527 versus uncalibrated apparent-pK RMSE 1.876898. This reproduces an **external score file**, not FerrumDock performance.
