@@ -165,6 +165,38 @@ and all 285 statuses. First target: 248/285, four of five known binders,
 27 unavailable native pairs and ten graph failures. Vina inter ROC AUC .4488,
 G1 .3678, both EF5% zero. Not comparable to the bundled full-panel control.
 
+## Vina scoring experiments (2026-12-28)
+
+`vina_competition.py CASF_ROOT NATIVE_RUN AFFINITY_FEATURES NEW` runs the
+CPU example with `--vina-competition`. It bypasses empirical ranking. Raw
+Gauss1, Gauss2, repulsion, hydrophobic and hydrogen-bond sums are recorded
+separately for inter and intra, with effective torsions. The existing pair
+oracle provides an independent check; the runner reconstructs both energies
+and the score-only divisor before accepting a row. `competition2` reproduced
+`competition1` on all 258 evaluable native pairs (27 missing). Maximum
+absolute inter/intra discrepancies 5.33e−14 versus oracle, 4.27e−14 versus
+term reconstruction. This checks arithmetic, not preparation or affinity truth.
+
+For each nonmetal XS site, replace the sum of radial H-bond contacts h by
+`1 − product(1 − h)` and average the ligand and receptor endpoint estimates.
+Metal edges are unchanged. A single contact is unchanged; multi-contact
+occupancy is not a valence or directional model. This CPU-only additive
+correction includes an analytic Cartesian derivative, not a grid/search path.
+No fitting. 181 scores changed. Pearson .5972 → .5982 (paired difference
++.0010 [−.0219,.0237]); Spearman .5960 → .6026; mean complete-target rho
+.5487 → .5436. Apparent pK MAE 1.4943 → 1.5513, RMSE 1.8856 → 1.9756.
+**Rejected as a default.** Do not tune the penalty using CASF.
+
+Separate reporting control: `vina_screen_reporting.py CASF_ROOT NATIVE_RUN
+SCREEN57 NEW` replays `screen57-1` → `vina-report1` using only raw Vina inter
+and the verified native Vina conformational divisor. No competition adjustment.
+For each ligand the divisor is constant across its 100 poses; it can change
+between-ligand rankings. 12,400/16,245 pairs (274/336 known binders), 50/57
+available targets. Macro inter → score-only: AUC .6312 → .6365, AP .1082 →
+.1326, BEDROC20 .1591 → .2023, EF1% 4.56 → 6.47. All paired target 95%
+intervals for differences include zero. This is a replay of a diagnostic
+raw-energy baseline, not a change to production scoring or a docking run.
+
 ## Statistics control
 
 On the bundled AutoDock Vina example, 285/285: Pearson 0.604209 [0.522183, 0.682845], Spearman 0.604665, Kendall tau-b 0.431049. Mean within-group Spearman 0.528070. CASF descriptive SD 1.732527 versus uncalibrated apparent-pK RMSE 1.876898. This reproduces an **external score file**, not FerrumDock performance.

@@ -26,10 +26,36 @@ class AffinityStatsTests(unittest.TestCase):
         try:
             import affinity_stats
             cls.stats = affinity_stats
+            from vina_competition import parse
+            cls.parse_competition = staticmethod(parse)
+            import vina_screen_reporting
+            cls.screen = vina_screen_reporting
             from casf_features import stratify
             cls.stratify = staticmethod(stratify)
         finally:
             sys.path.pop(0)
+
+    def test_torsion_reporting_changes_between_ligand_order_only(self):
+        scores = {'active':-6.,'other':-7.}
+        divisors = {'active':1.,'other':2.}
+        pair = self.screen.contrast(scores,divisors,{'active','missing'})
+        self.assertEqual([arm['roc_auc'] for arm in pair],[0.,1.])
+        self.assertIsNone(self.screen.contrast(scores,divisors,{'missing'}))
+        self.assertEqual(self.screen.aggregate([pair,pair])['roc_auc']['ci95'],[1.,1.])
+        for bad in (0.,float('inf'),float('nan')):
+            with self.assertRaises(ValueError):
+                self.screen.contrast(scores,dict(divisors,other=bad),{'active'})
+
+    def test_competition_reconstructs_score_only_and_checks_each_channel(self):
+        text = ('-1.174878 -0.8811585 1 2 2 0.5 0.2937195\n'
+                'inter -1.174878 -1.174878 0 0 0 0 2\n'
+                'intra 0.840245 0.840245 0 0 1 0 0\nrotors 0\n')
+        parsed = self.parse_competition(text,-1.174878)
+        self.assertEqual(parsed['terms']['intra']['raw']['repulsion'],1)
+        for old,new in [('rotors 0','rotors 1'),('0 0 1','0 0 2'),('0 0 0 0 2','0 0 0 0 3'),
+                        ('-0.8811585','nan'),('0.2937195','0.3'),('intra','inter')]:
+            with self.assertRaises(ValueError):
+                self.parse_competition(text.replace(old,new),-1.174878)
 
     def test_feature_strata_preserve_exposure_misses_and_pairing(self):
         rows = group(1,[-1,-2,None])+group(2,[-3,-4,-5])

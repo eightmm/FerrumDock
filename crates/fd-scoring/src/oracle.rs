@@ -978,6 +978,9 @@ pub struct SystemDecompositionDiff {
     pub box_penalty_oracle: f64,
     pub objective_scorer: f64,
     pub objective_oracle: f64,
+    /// Scorer-side sums before weighting, including terms with zero weights.
+    pub inter_raw_terms: PairTerms,
+    pub intra_raw_terms: PairTerms,
     pub inter_weighted_terms_oracle: TermDecompositionDiff,
     pub intra_weighted_terms_oracle: TermDecompositionDiff,
     pub max_unweighted_term_abs_err: TermDecompositionDiff,
@@ -1004,6 +1007,15 @@ pub fn compare_system_decomposition(
     let mut inter_oracle_total = 0.0_f64;
     let mut intra_oracle_total = 0.0_f64;
     let mut box_penalty_oracle = 0.0_f64;
+    let mut inter_raw_terms = PairTerms::default();
+    let mut intra_raw_terms = PairTerms::default();
+    let accumulate = |sum: &mut PairTerms, t: PairTerms| {
+        sum.gauss1 += t.gauss1;
+        sum.gauss2 += t.gauss2;
+        sum.repulsion += t.repulsion;
+        sum.hydrophobic += t.hydrophobic;
+        sum.hydrogen_bond += t.hydrogen_bond;
+    };
     let mut inter_weighted_terms = TermDecompositionDiff::default();
     let mut intra_weighted_terms = TermDecompositionDiff::default();
     let mut max_unweighted = TermDecompositionDiff::default();
@@ -1036,6 +1048,7 @@ pub fn compare_system_decomposition(
             if record.within_cutoff {
                 active_inter_pairs += 1;
             }
+            accumulate(&mut inter_raw_terms, record.scorer_terms);
             inter_oracle_total += record.oracle_weighted.total;
             inter_weighted_terms = inter_weighted_terms.add(record.oracle_weighted);
             max_unweighted = max_unweighted.max_abs(record.unweighted_diff);
@@ -1078,6 +1091,7 @@ pub fn compare_system_decomposition(
         if record.within_cutoff {
             active_intra_pairs += 1;
         }
+        accumulate(&mut intra_raw_terms, record.scorer_terms);
         intra_oracle_total += record.oracle_weighted.total;
         intra_weighted_terms = intra_weighted_terms.add(record.oracle_weighted);
         max_unweighted = max_unweighted.max_abs(record.unweighted_diff);
@@ -1122,6 +1136,8 @@ pub fn compare_system_decomposition(
         box_penalty_oracle,
         objective_scorer: eval.breakdown.search_objective,
         objective_oracle: inter_oracle_total + intra_oracle_total + box_penalty_oracle,
+        inter_raw_terms,
+        intra_raw_terms,
         inter_weighted_terms_oracle: inter_weighted_terms,
         intra_weighted_terms_oracle: intra_weighted_terms,
         max_unweighted_term_abs_err: max_unweighted,

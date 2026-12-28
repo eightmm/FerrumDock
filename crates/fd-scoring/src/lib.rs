@@ -23,6 +23,7 @@ pub mod empirical;
 pub mod ferrumscore;
 pub mod grid;
 pub mod grid_binning;
+pub mod hbond_competition;
 pub mod interaction_fingerprint;
 pub mod molecular;
 pub mod oracle;

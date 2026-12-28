@@ -20,11 +20,11 @@ use std::path::Path;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn direct(
+fn native_system(
     receptor: &PreparedMolecule,
     ligand: &PreparedMolecule,
     profile: ScoringProfileId,
-) -> Result<MolecularEvaluation> {
+) -> Result<fd_scoring::MolecularSystem> {
     // A padded cube around the native ligand works in any receptor frame.
     let center = ligand
         .atoms
@@ -46,6 +46,15 @@ fn direct(
         VinaPairScorer::for_profile(profile),
         profile,
     )?;
+    Ok(system)
+}
+
+fn direct(
+    receptor: &PreparedMolecule,
+    ligand: &PreparedMolecule,
+    profile: ScoringProfileId,
+) -> Result<MolecularEvaluation> {
+    let system = native_system(receptor, ligand, profile)?;
     let evaluation = system.evaluate_direct(&Pose::identity(ligand.active_torsion_count))?;
     if evaluation.breakdown.box_penalty != 0.0 {
         return Err("native pose incurred a box penalty".into());
@@ -129,11 +138,65 @@ fn write_features(
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [receptor, ligand] = args.as_slice() else {
-        return Err("usage: affinity_features RECEPTOR.fdmol LIGAND.fdmol".into());
+    let (receptor, ligand, competition) = match args.as_slice() {
+        [r, l] => (r, l, false),
+        [r, l, flag] if flag == "--vina-competition" => (r, l, true),
+        _ => {
+            return Err(
+                "usage: affinity_features RECEPTOR.fdmol LIGAND.fdmol [--vina-competition]".into(),
+            )
+        }
     };
     let receptor = load_prepared_molecule(Path::new(receptor))?;
     let ligand = load_prepared_molecule(Path::new(ligand))?;
+    if competition {
+        let profile = ScoringProfileId::Vina;
+        let system = native_system(&receptor, &ligand, profile)?;
+        let mut e = system.evaluate_direct(&Pose::identity(ligand.active_torsion_count))?;
+        if e.breakdown.box_penalty != 0. {
+            return Err("native box penalty".into());
+        }
+        let base = score_only(&e, &ligand, profile)?;
+        let decomposition = fd_scoring::oracle::compare_system_decomposition(
+            &system,
+            &Pose::identity(ligand.active_torsion_count),
+        )?;
+        let c = fd_scoring::hbond_competition::evaluate(&system, &e.atom_coords)?;
+        e.breakdown.intermolecular += c.correction;
+        e.breakdown.search_objective += c.correction;
+        let adjusted = score_only(&e, &ligand, profile)?;
+        println!(
+            "{} {} {} {} {} {} {}",
+            base.reported_score,
+            adjusted.reported_score,
+            base.conformational_divisor,
+            c.contacts,
+            c.pair_sum,
+            c.excess,
+            c.correction
+        );
+        for (name, terms, total, oracle) in [
+            (
+                "inter",
+                decomposition.inter_raw_terms,
+                base.intermolecular,
+                decomposition.inter_oracle_total,
+            ),
+            (
+                "intra",
+                decomposition.intra_raw_terms,
+                base.intramolecular,
+                decomposition.intra_oracle_total,
+            ),
+        ] {
+            println!(
+                "{name} {total} {oracle} {} {} {} {} {}",
+                terms.gauss1, terms.gauss2, terms.repulsion, terms.hydrophobic, terms.hydrogen_bond
+            );
+        }
+        println!("rotors {}", ligand.vina_effective_torsions);
+        return Ok(());
+    }
     write_features(&receptor, &ligand, &mut io::stdout().lock())
 }
 
@@ -150,6 +213,47 @@ mod tests {
             load_prepared_molecule(&dir.join("receptor.fdmol"))?,
             load_prepared_molecule(&dir.join("ligand.fdmol"))?,
         ))
+    }
+
+    #[test]
+    fn competition_cartesian_derivative_and_metal_exclusion() -> Result<()> {
+        use fd_scoring::{hbond_competition::evaluate, XsSiteTemplate as Site};
+        let (r, l) = fixture("3ptb")?;
+        let mut s = native_system(&r, &l, ScoringProfileId::Vina)?;
+        s.intra_pairs.clear();
+        s.ligand_sites = vec![Site::from_type_id(0, 8)?, Site::from_type_id(1, 8)?];
+        s.receptor_sites = vec![
+            (Vec3::ZERO, Site::from_type_id(0, 3)?),
+            (Vec3::new(3.1, 3.2, 0.), Site::from_type_id(1, 3)?),
+        ];
+        let mut coords = s.kinematics.reference_coords().to_vec();
+        coords[0] = Vec3::new(3.1, 0., 0.);
+        coords[1] = Vec3::new(-3., 0., 0.);
+        let value = evaluate(&s, &coords)?;
+        assert_eq!(value.contacts, 3);
+        assert!(value.correction > 0.);
+        for i in 0..2 {
+            for axis in [
+                Vec3::new(1., 0., 0.),
+                Vec3::new(0., 1., 0.),
+                Vec3::new(0., 0., 1.),
+            ] {
+                let mut shifted = coords.clone();
+                let h = 1e-6;
+                shifted[i] = coords[i] + axis * h;
+                let plus = evaluate(&s, &shifted)?.correction;
+                shifted[i] = coords[i] - axis * h;
+                let minus = evaluate(&s, &shifted)?.correction;
+                assert!(((plus - minus) / (2. * h) - value.gradient[i].dot(axis)).abs() < 1e-8);
+            }
+        }
+        s.receptor_sites[0].1 = Site::from_type_id(0, 18)?;
+        coords[0] = Vec3::new(2.5, 0., 0.);
+        coords[1] = Vec3::new(-2.5, 0., 0.);
+        let metal = evaluate(&s, &coords)?;
+        assert_eq!(metal.contacts, 1);
+        assert_eq!(metal.correction, 0.);
+        Ok(())
     }
 
     #[test]
