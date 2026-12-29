@@ -418,8 +418,8 @@ fixed cohort, not variation across targets.
   paired −4.28% [−6.10,−3.30]. All runs matched, 31,587,643 calls.
   Writer commit acknowledgement still accounted for a median 2,888 ms
   of recorded intervals with overlap. Preserve durability; this is not
-  Result DB group commit. The CLI rejects `--dump-empirical-pool` with
-  `--result-db`; dropping the pools would change the selection problem.
+  Result DB group commit. The CH60 binary rejected `--dump-empirical-pool`
+  with `--result-db`; dropping the pools would change the selection problem.
 * **CH61:** same eight targets as CH59 × five seeds. Initial 320-task
   check reduced dispatches 104→16 with eight grid misses in either arm;
   158,025,851 calls and identical 360-entry ranked index. The subsequent
@@ -478,6 +478,35 @@ No comparison drift on either cohort. Two offline replays matched. Neither
 arm reached 10 ligands/s. Prepared inputs, no claim about untested chemistry,
 100k scale, durable output cost or scoring accuracy. Private evidence:
 `coop-speed-62/run{16,64}`, `report{16,64}-{1,2}`.
+
+## CH63: preserving full empirical pools in the text Result DB
+
+The opt-in `text-empirical-pool-v1` format adds a fifth diagnostic to the
+existing bounded Zstd writer, checkpoint and export path. Ordinary text DB
+and DOF schemas do not gain columns. See [storage](cli-and-artifacts.md#compressed-screen-results).
+This stores per-stream candidate pools; the final cross-conformer selector
+is still an offline research tool, not a native DB ranking query.
+
+CPU packed smoke on 16 stream tasks (two source ligands, 10GS receptor,
+4 chains, 4 proposals, local 32, 3 modes, pool 12): 4,500 evaluations in
+either run. PyArrow 27 read back matching per-ID poses, counters, inputs
+and payload hashes. CLI extraction reproduced 64/64 SDF/PDBQT/TSV/pool
+files byte-for-byte. Per-task files 1,079,434 bytes vs `results.parquet`
+246,129 bytes; excludes journal and batch metadata, not a speed measurement.
+Both finalized journals verified. `db_process_recovery` also interrupts
+after commit, flips a byte of the fifth field, rejects the checkpoint,
+restores it, resumes and exports both pools. A separate no-pose test checks
+that diagnostic exports do not invent candidates.
+
+GPU comparison procedure (not established by CPU tests):
+`diversity_database.py ROOT BINARY RAW [--smoke]`, then in the pinned PyArrow
+environment `diversity_db_report.py RAW NEW --digest SHA [--smoke]`.
+Held constant: 16 shared-receptor ligands, 128 total stream tasks, ordered
+resident-wide, width/streams 32, packed rows, resume and verification overlap
+16. Check all five fields, work, grid and device provenance before comparing.
+File and DB manifests can differ in timing and publication paths. Private
+CPU evidence `coop-speed-62/cpu1`. A reservation timeout is not a failed
+scientific run or evidence for a GPU speedup.
 
 ## Reproduction
 

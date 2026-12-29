@@ -344,8 +344,7 @@ impl Plan {
                 Some(_) => return Err("unsupported journal result schema".into()),
             },
         };
-        if (plan.database && plan.empirical_pool)
-            || plan.total == 0
+        if plan.total == 0
             || plan.total > MAX_TASKS
             || plan.count == 0
             || plan.count > MAX_TASKS
@@ -1399,6 +1398,10 @@ impl Journal {
         self.root
             .join(PRIVATE)
             .join(format!("{}-{name}", self.run_id()))
+    }
+
+    pub(super) fn db_has_pool(&self) -> bool {
+        self.state.plan.empirical_pool
     }
 
     /// One append-only checkpoint for all tasks. Only sealed spans are read;

@@ -6761,8 +6761,7 @@ impl PreparedDock {
                 );
             }
             json.push_str("  ]}\n}\n");
-            write_atomic_artifact(out_dir, "empirical_pool.json", "json", json.as_bytes())
-                .map_err(exec_err)?;
+            self.emit_text(out_dir, "empirical_pool.json", "json", json)?;
         }
         Ok(final_empirical_scores)
     }

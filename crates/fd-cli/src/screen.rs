@@ -879,11 +879,6 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             "--dump-empirical-pool requires an empirical --pose-ranking profile",
         ));
     }
-    if dump_empirical_pool && db_requested {
-        return Err(usage_err(
-            "--dump-empirical-pool cannot be combined with --result-db",
-        ));
-    }
     let empirical_refine_top_k = if let Some(raw) = values.get("--empirical-refine-top-k") {
         let top_k = parse_pos_usize(Some(raw), "--empirical-refine-top-k", 1)?;
         if !pose_ranking.refines_poses() {
@@ -994,6 +989,11 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             PoseStoreMode::parse(raw)?
         }
     };
+    if pose_store == PoseStoreMode::Dof && dump_empirical_pool {
+        return Err(usage_err(
+            "--dump-empirical-pool requires text pose storage, not --pose-store dof",
+        ));
+    }
     if pose_store == PoseStoreMode::Dof && resume {
         return Err(usage_err(
             "--pose-store dof does not currently support --resume; use --pose-store text for journaled resume",
@@ -2018,6 +2018,18 @@ fn task_output_bytes(num_modes: usize, atoms: usize) -> Option<u64> {
         .checked_add(65_536)
 }
 
+// Reserve the complete pre-clustering diagnostic, independent of --store-modes.
+// Include room for the captured text and a checkpoint copy during publication.
+fn screen_output_bytes(cfg: &DockArgs, atoms: usize) -> Option<u64> {
+    let base = task_output_bytes(cfg.num_modes, atoms)?;
+    if !cfg.opt_ins.dump_empirical_pool {
+        return Some(base);
+    }
+    let rows = cfg.opt_ins.effective_search_modes(cfg.num_modes) as u64;
+    let per_row = (atoms as u64).checked_mul(160)?.checked_add(16_384)?;
+    base.checked_add(rows.checked_mul(per_row)?.checked_mul(2)?)
+}
+
 pub(super) fn task_spec(
     index: usize,
     prepared: &PreparedDock,
@@ -2054,7 +2066,7 @@ pub(super) fn task_spec(
         .and_then(|n| n.checked_add(prepared.population_host_bytes()?))
         .and_then(|n| n.checked_add(TASK_HOST_OVERHEAD_BYTES))
         .ok_or_else(|| overflow("host workspace size"))?;
-    let output_bytes = task_output_bytes(cfg.num_modes, prepared.ligand_atom_count())
+    let output_bytes = screen_output_bytes(cfg, prepared.ligand_atom_count())
         .ok_or_else(|| overflow("output size"))?;
     Ok(TaskSpec {
         id: TaskId(index as u64),
@@ -4545,6 +4557,9 @@ fn write_batch_json(
     out.json_field(2, "schema_version", json_escape(BATCH_SCHEMA));
     if let Some(digest) = cfg.db_digest {
         out.json_field(2, "result_db_sha256", json_escape(&digest.to_string()));
+        if cfg.dump_empirical_pool {
+            out.json_field(2, "result_db_format", json_escape(result_db::POOL_FORMAT));
+        }
     }
     if let Some(d) = cfg.dof_digests {
         out.json_field(2, "result_db_format", json_escape(result_db::DOF_FORMAT));
@@ -5570,7 +5585,9 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     if cfg.db_requested && !cfg.resume {
         match cfg.pose_store {
             PoseStoreMode::Text => {
-                cfg.result_db = Some(result_db::open(&out_dir).map_err(exec_err)?);
+                cfg.result_db = Some(
+                    result_db::open_text(&out_dir, cfg.dump_empirical_pool).map_err(exec_err)?,
+                );
             }
             PoseStoreMode::Dof => {
                 cfg.result_db_dof = Some(result_db::open_dof(&out_dir).map_err(exec_err)?);

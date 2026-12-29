@@ -33,12 +33,18 @@ const DOF_GROUP_ROWS: usize = 4096;
 const GROUP_BYTES: usize = 8 << 20;
 const MAX_ROW_BYTES: usize = 256 << 20;
 /// Artifact map keys, in column order.
-const ARTIFACTS: [(&str, &str); 4] = [
+pub(super) const POOL_FORMAT: &str = "text-empirical-pool-v1";
+const ARTIFACTS: [(&str, &str); 5] = [
     ("poses.sdf", "poses_sdf"),
     ("poses.pdbqt", "poses_pdbqt"),
     ("scores.tsv", "scores_tsv"),
     ("manifest.json", "manifest_json"),
+    ("empirical_pool.json", "empirical_pool_json"),
 ];
+
+fn artifact_count(pool: bool) -> usize {
+    4 + usize::from(pool)
+}
 
 pub(super) type Shared = Arc<Mutex<Writer>>;
 
@@ -59,7 +65,7 @@ struct Columns {
     best_score: Float64Builder,
     /// modes_written, total_evaluations
     counts: [UInt64Builder; 2],
-    artifacts: [StringBuilder; 4],
+    artifacts: [StringBuilder; 5],
     rows: usize,
     bytes: usize,
 }
@@ -70,6 +76,7 @@ struct Sink {
     temp: Temp,
     schema: SchemaRef,
     columns: Columns,
+    pool: bool,
     rows: usize,
 }
 
@@ -87,7 +94,7 @@ impl Sink {
         for builder in &mut columns.counts {
             arrays.push(Arc::new(builder.finish()));
         }
-        for builder in &mut columns.artifacts {
+        for builder in &mut columns.artifacts[..artifact_count(self.pool)] {
             arrays.push(Arc::new(builder.finish()));
         }
         columns.rows = 0;
@@ -100,11 +107,13 @@ impl Sink {
     fn append(
         &mut self,
         row: &super::TaskRecord,
-        artifacts: [Option<&str>; 4],
+        artifacts: [Option<&str>; 5],
     ) -> Result<(), String> {
         let poses = row.status == "completed";
         let diagnostics = poses || row.failure_kind == "no_valid_pose";
-        if artifacts.map(|a| a.is_some()) != [poses, poses, diagnostics, diagnostics] {
+        if artifacts.map(|a| a.is_some())
+            != [poses, poses, diagnostics, diagnostics, poses && self.pool]
+        {
             return Err(format!(
                 "task '{}': artifacts do not match its status",
                 row.id
@@ -132,7 +141,10 @@ impl Sink {
         columns.best_score.append_option(row.best_score);
         columns.counts[0].append_value(row.modes_written as u64);
         columns.counts[1].append_value(row.total_evaluations as u64);
-        for (builder, value) in columns.artifacts.iter_mut().zip(artifacts) {
+        for (builder, value) in columns.artifacts[..artifact_count(self.pool)]
+            .iter_mut()
+            .zip(artifacts)
+        {
             builder.append_option(value);
         }
         columns.rows += 1;
@@ -183,7 +195,7 @@ fn error(e: impl std::fmt::Display) -> String {
     format!("result database: {e}")
 }
 
-fn schema() -> SchemaRef {
+fn schema(pool: bool) -> SchemaRef {
     let text = |name: &str| Field::new(name, DataType::Utf8, false);
     let count = |name: &str| Field::new(name, DataType::UInt64, false);
     let mut fields = vec![
@@ -195,11 +207,21 @@ fn schema() -> SchemaRef {
         count("modes_written"),
         count("total_evaluations"),
     ];
-    fields.extend(ARTIFACTS.map(|(_, name)| Field::new(name, DataType::Utf8, true)));
+    fields.extend(
+        ARTIFACTS
+            .into_iter()
+            .take(artifact_count(pool))
+            .map(|(_, name)| Field::new(name, DataType::Utf8, true)),
+    );
     Arc::new(Schema::new(fields))
 }
 
-pub(super) fn open(root: &Path) -> Result<Shared, String> {
+#[cfg(test)]
+fn open(root: &Path) -> Result<Shared, String> {
+    open_text(root, false)
+}
+
+pub(super) fn open_text(root: &Path, pool: bool) -> Result<Shared, String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let destination = root.join(FILE_NAME);
     // Fail before any work; `publish` enforces no-clobber atomically.
@@ -213,10 +235,10 @@ pub(super) fn open(root: &Path) -> Result<Shared, String> {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    open_at(destination, path)
+    open_at(destination, path, pool)
 }
 
-fn open_at(destination: PathBuf, path: PathBuf) -> Result<Shared, String> {
+fn open_at(destination: PathBuf, path: PathBuf, pool: bool) -> Result<Shared, String> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -230,7 +252,7 @@ fn open_at(destination: PathBuf, path: PathBuf) -> Result<Shared, String> {
         .set_statistics_enabled(EnabledStatistics::None)
         .set_dictionary_enabled(false)
         .build();
-    let schema = schema();
+    let schema = schema(pool);
     let writer = ArrowWriter::try_new(file, schema.clone(), Some(properties)).map_err(error)?;
     Ok(Arc::new(Mutex::new(Writer {
         destination,
@@ -241,6 +263,7 @@ fn open_at(destination: PathBuf, path: PathBuf) -> Result<Shared, String> {
             writer,
             temp,
             schema,
+            pool,
             columns: Columns::default(),
             rows: 0,
         }),
@@ -268,9 +291,10 @@ pub(super) fn append(
     }
     sink.append(row, fields)?;
     if let Some(file) = guard.checkpoint.as_mut().filter(|_| row.has_artifacts()) {
-        let mut bytes =
-            Vec::with_capacity(32 + fields.iter().flatten().map(|v| v.len()).sum::<usize>());
-        for field in fields {
+        let mut bytes = Vec::with_capacity(
+            8 * artifact_count(sink.pool) + fields.iter().flatten().map(|v| v.len()).sum::<usize>(),
+        );
+        for field in fields.into_iter().take(artifact_count(sink.pool)) {
             let text = field.unwrap_or_default();
             bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
             bytes.extend_from_slice(text.as_bytes());
@@ -343,7 +367,9 @@ pub(super) fn resume(
     if super::journal::exists(&tmp)? {
         fs::remove_file(&tmp).map_err(error)?;
     }
-    let db = open_at(destination, tmp)?;
+    let pool = journal.db_has_pool();
+    let prefix_bytes = 8 * artifact_count(pool);
+    let db = open_at(destination, tmp, pool)?;
     let mut guard = lock(&db)?;
     let mut bytes = Vec::new();
     for (&ordinal, (row, _)) in records {
@@ -355,7 +381,7 @@ pub(super) fn resume(
             .ok_or("missing sealed row")?
             .record()?;
         let len = obj.usize("db_length")?;
-        if !(32..=MAX_ROW_BYTES + 32).contains(&len) {
+        if !(prefix_bytes..=MAX_ROW_BYTES + prefix_bytes).contains(&len) {
             return Err("invalid database checkpoint length".into());
         }
         file.seek(SeekFrom::Start(obj.usize("db_offset")? as u64))
@@ -366,8 +392,8 @@ pub(super) fn resume(
             return Err(format!("database checkpoint mismatch for {}", row.id));
         }
         let mut cursor = bytes.as_slice();
-        let mut files = [None; 4];
-        for field in &mut files {
+        let mut files = [None; 5];
+        for field in &mut files[..artifact_count(pool)] {
             let mut n = [0; 8];
             cursor.read_exact(&mut n).map_err(error)?;
             let (text, rest) = cursor
@@ -1589,9 +1615,12 @@ pub(crate) fn extract(
         .read_to_end(&mut header)?;
     // Read only the fixed receipt prefix, not the potentially huge task list.
     let header = String::from_utf8_lossy(&header);
-    if header_field(&header, "result_db_format").as_deref() == Some(DOF_FORMAT) {
-        return extract_dof(&root, &header, selection, dest, filter);
-    }
+    let pool = match header_field(&header, "result_db_format").as_deref() {
+        Some(DOF_FORMAT) => return extract_dof(&root, &header, selection, dest, filter),
+        Some(POOL_FORMAT) => true,
+        None => false,
+        Some(_) => return Err("unsupported result database format".into()),
+    };
     let mut file = open_snapshot_file(&root, Path::new(FILE_NAME))?;
     let digest = header
         .lines()
@@ -1608,7 +1637,7 @@ pub(crate) fn extract(
     }
     file.rewind()?;
     let reader = ParquetRecordBatchReaderBuilder::try_new(file.try_clone()?)?;
-    if reader.schema() != &schema() {
+    if reader.schema() != &schema(pool) {
         return Err("unexpected screen result schema".into());
     }
     let parent = dest
@@ -1720,11 +1749,11 @@ pub(crate) fn extract(
             if !complete && column("failure_kind")?.value(i) != "no_valid_pose" {
                 return Err("task has no artifacts; see batch_summary.tsv".into());
             }
-            let mut raw = [None; 4];
-            for (idx, (name, key)) in ARTIFACTS.iter().enumerate() {
+            let mut raw = [None; 5];
+            for (idx, (name, key)) in ARTIFACTS.iter().take(artifact_count(pool)).enumerate() {
                 let values = column(key)?;
                 if values.is_null(i) {
-                    if !complete && name.starts_with("poses.") {
+                    if !complete && (name.starts_with("poses.") || *name == "empirical_pool.json") {
                         continue;
                     }
                     return Err("missing stored artifact".into());
@@ -1738,6 +1767,7 @@ pub(crate) fn extract(
                 ("poses.pdbqt", pdbqt_f.as_deref()),
                 ("scores.tsv", scores_f.as_deref()),
                 ("manifest.json", raw[3]),
+                ("empirical_pool.json", raw[4]),
             ] {
                 if let Some(text) = content {
                     fs::write(dir.join(name), text)?;
@@ -1795,7 +1825,7 @@ mod tests {
         let file = File::open(root.join(FILE_NAME)).unwrap();
         let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
         assert_eq!(builder.metadata().num_row_groups(), 2);
-        assert_eq!(builder.schema(), &schema());
+        assert_eq!(builder.schema(), &schema(false));
         let batches: Vec<_> = builder.build().unwrap().map(Result::unwrap).collect();
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
         let sdf = batches[0].column(7).as_any();
@@ -1860,30 +1890,35 @@ mod tests {
                 .unwrap();
             let tasks=["first","second"].map(|id|format!(r#"{{"task_id":"{id}","ligand":"{0}/ligand.fdmol","receptor":"{0}/receptor.fdmol","box_json":"{0}/box.json"}}"#,fixtures.display()));
             fs::write(&input, format!("[{}]", tasks.join(","))).unwrap();
-            super::super::run(
-                &[
-                    "--manifest",
-                    input.to_str().unwrap(),
-                    "--out-dir",
-                    root.to_str().unwrap(),
-                    "--resume",
-                    "--result-db",
-                    "--store-modes",
-                    "1",
-                    "--output-worker",
-                    "--backend",
-                    "cpu",
-                    "--exhaustiveness",
-                    "2",
-                    "--local-evals",
-                    "32",
-                    "--mc-steps",
-                    "2",
-                    "--spacing",
-                    "1",
-                ]
-                .map(String::from),
-            )
+            let mut args = vec![
+                "--manifest",
+                input.to_str().unwrap(),
+                "--out-dir",
+                root.to_str().unwrap(),
+                "--resume",
+                "--result-db",
+                "--store-modes",
+                "1",
+                "--output-worker",
+                "--backend",
+                "cpu",
+                "--exhaustiveness",
+                "2",
+                "--local-evals",
+                "32",
+                "--mc-steps",
+                "2",
+                "--spacing",
+                "1",
+            ];
+            if root.join("pool-case").exists() {
+                args.extend([
+                    "--pose-ranking",
+                    "empirical-core-v1",
+                    "--dump-empirical-pool",
+                ]);
+            }
+            super::super::run(&args.into_iter().map(String::from).collect::<Vec<_>>())
         };
         if let Some(path) = std::env::var_os("FD_DB_CRASH_ROOT") {
             run(Path::new(&path)).unwrap();
@@ -1900,9 +1935,13 @@ mod tests {
             "before_finalized",
             "after_finalized",
             "after_dataset",
+            "pool_after_commit",
         ] {
             let path = root(point);
-            let crash = if point == "torn_commit" {
+            let crash = if point == "pool_after_commit" {
+                fs::write(path.join("pool-case"), b"").unwrap();
+                "after_commit"
+            } else if point == "torn_commit" {
                 "before_finalized"
             } else {
                 point
@@ -1914,7 +1953,7 @@ mod tests {
                 .output()
                 .unwrap();
             assert_eq!(output.status.code(), Some(91), "{point} {output:?}");
-            if point == "after_commit" {
+            if crash == "after_commit" {
                 let spool = fs::read_dir(&path)
                     .unwrap()
                     .flatten()
@@ -1924,10 +1963,21 @@ mod tests {
                     .unwrap()
                     .path();
                 let mut bytes = fs::read(&spool).unwrap();
-                bytes[0] ^= 1;
+                let flip = if point == "pool_after_commit" {
+                    let mut pos = 0;
+                    for _ in 0..4 {
+                        let len = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+                        pos += 8 + len as usize;
+                    }
+                    assert_eq!(bytes[pos + 8], b'{');
+                    pos + 8
+                } else {
+                    0
+                };
+                bytes[flip] ^= 1;
                 fs::write(&spool, &bytes).unwrap();
                 assert!(run(&path).unwrap_err().1.contains("checkpoint mismatch"));
-                bytes[0] ^= 1;
+                bytes[flip] ^= 1;
                 fs::write(&spool, bytes).unwrap();
             }
             let log = path.join("journal.jsonl");
@@ -1968,7 +2018,7 @@ mod tests {
             run(&path).unwrap();
             assert_eq!(fs::read_to_string(&log).unwrap(), journal);
             let batch = fs::read_to_string(path.join("batch_manifest.json")).unwrap();
-            if matches!(point, "after_commit" | "before_db_commit_sync") {
+            if matches!(crash, "after_commit" | "before_db_commit_sync") {
                 assert!((1..=2).contains(&committed_before));
                 assert!(batch.contains(&format!("\"verified_tasks_reused\": {committed_before}")));
             }
@@ -2015,6 +2065,10 @@ mod tests {
                     ExportFilter::default(),
                 )
                 .unwrap();
+                assert_eq!(
+                    path.join(id).join("empirical_pool.json").is_file(),
+                    point == "pool_after_commit"
+                );
             }
             fs::remove_dir_all(path).unwrap();
         }

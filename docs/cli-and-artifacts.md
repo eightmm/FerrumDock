@@ -537,6 +537,19 @@ original batch receipt: extraction checks the database SHA-256 before reading
 Parquet. This is an integrity check, not authentication. Extraction scans the
 file and does not accept `--top-k`.
 
+With text storage, `--pose-ranking empirical-core-v1 --dump-empirical-pool
+--result-db` opts into `result_db_format: text-empirical-pool-v1`. It adds a
+nullable UTF-8 `empirical_pool_json` column to the four regular artifact
+columns. A completed task retains its full pre-reclustering diagnostic,
+including coordinates and features, even with `--store-modes 1`. This can
+substantially increase row size. Failed/no-pose rows have no pool. Directory
+exports restore `empirical_pool.json` unfiltered; pose filters and SDF-only
+exports do not operate on this diagnostic. Journaled DB runs include the
+fifth field in the same checksummed checkpoint and commit protocol. Use a
+new output root, not a previous build's checkpoint. Export requires a reader
+that understands the new format. No format change without the opt-in.
+`--pose-store dof` remains incompatible with this diagnostic.
+
 For a separate retry, repeat the original `screen --result-db --resume`
 command with `--retry-failed PREVIOUS_DIR` and a **different, separate**
 `--out-dir NEW_DIR`. The previous run must be finalized, not a partial run.
@@ -1439,8 +1452,9 @@ completed observation is durable. The journal captures task-level restart
 and contains no saved Monte Carlo chain, optimizer or RNG state.
 
 For file output, `--dump-empirical-pool` adds `empirical_pool.json` to
-**completed** tasks' required artifact set, including canonical runs. A
-missing or changed pool fails verification. Failed/no-pose tasks do not
+**completed** tasks' required artifact set. Empirical ranking is not
+supported by canonical `--result-schema v1`. A missing or changed pool
+fails verification. Failed/no-pose tasks do not
 require a pool. Earlier journals without the `empirical_pool` header flag
 do not authenticate this file; they cannot be upgraded by adding it to the
 directory. Use a fresh output root for the new build.

@@ -350,6 +350,17 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### Text Result DB candidate preservation — 2026-12-29
+
+[CH63](ensemble-64.md#ch63-preserving-full-empirical-pools-in-the-text-result-db):
+opt-in full empirical pool column, checkpoint recovery and directory export.
+16 CPU stream tasks verified via PyArrow and CLI extraction. GPU DB cost,
+independent-scale qualification and native cross-stream selection remain open.
+On the earlier `8b41483b` file-output test build two live GPU comparisons
+failed: concurrent 10GS PDBQT and ragged mixed-256 task 115 best score
+−3.129791 vs −3.630971. Preserve exact checks (`coop-speed-62/live.log`);
+these are separate from the ordered CH62 lane. No global repeatability claim.
+
 ### Shared receptor and pool integrity — 2026-12-29
 
 [CH62](ensemble-64.md#ch62-different-ligands-at-one-receptor-2026-12-29):
@@ -368,8 +379,8 @@ when amortizing grids over five seeds (3.22→5.81 target-seed trials/s).
 Unchanged ranked index, artifacts, effort and pool bytes. Packed four-receptor
 journal verification overlap separately saved 4.28%. Next gate: matched
 unique ligands at shared receptors, preserving pool and journal durability;
-measure final publication, not just screen. Result DB cannot yet retain
-these empirical pools. Do not extrapolate to the 100k workload.
+measure final publication, not just screen. CH63 adds opt-in text DB storage
+for the per-stream pools. Do not extrapolate to the 100k workload.
 
 ### Diversity per unit time — 2026-12-29
 

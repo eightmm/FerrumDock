@@ -254,7 +254,9 @@ max(num_modes, 20) (configurable via --pose-ranking-pool N and
 --pose-ranking-pre-rmsd FLOAT) before CPU empirical reranking (with optional
 --pb-clash-polish, --dump-empirical-pool, and *-refine BFGS refinement) and
 truncation to --num-modes; incompatible with --scoring vinardo and
---result-schema v1.
+--result-schema v1. With --result-db and text storage, --dump-empirical-pool
+stores the full diagnostic pool in results.parquet, independently of --store-modes.
+Task export restores empirical_pool.json. DOF storage cannot retain this pool.
 Canonical screen datasets cannot be exported. Exit 0 means all tasks completed,
 exit 1 indicates an execution failure and exit 2 indicates a usage error.
 ";

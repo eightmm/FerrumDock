@@ -2410,6 +2410,103 @@ fn resumable_screen_verifies_request_and_keeps_terminal_failures_immutable() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn empirical_pool_database_preserves_candidates_across_storage_and_resume() {
+    let fd = PinnedScreen::new();
+    let dir = Scratch::new("ferrumdock-screen-pool-db");
+    let manifest = write_manifest(&dir.0, &[task("case", "10gs", "")]);
+    let base = [
+        &FAST[..],
+        &[
+            "--cpu-threads",
+            "1",
+            "--pose-ranking",
+            "empirical-core-v1",
+            "--pose-ranking-pool",
+            "12",
+            "--dump-empirical-pool",
+        ],
+    ]
+    .concat();
+    let loose = dir.0.join("files");
+    fd.run_ok(&manifest, &loose, &base);
+    let original = fs::read(loose.join("tasks/case/empirical_pool.json")).unwrap();
+    assert!(!original.is_empty());
+    for resume in [false, true] {
+        let root = dir.0.join(format!("db-{resume}"));
+        let dest = dir.0.join(format!("export-{resume}"));
+        let mut args = base.clone();
+        args.extend(["--result-db", "--store-modes", "1"]);
+        if resume {
+            args.push("--resume");
+        }
+        fd.run_ok(&manifest, &root, &args);
+        if resume {
+            fd.run_verified(&manifest, &root, &args, 0);
+        }
+        assert!(!root.join("tasks").exists());
+        assert!(batch_manifest(&root).contains("text-empirical-pool-v1"));
+        assert_success(&fd.command(&[
+            "export",
+            root.to_str().unwrap(),
+            "--task-id",
+            "case",
+            "--out",
+            dest.to_str().unwrap(),
+        ]));
+        assert_eq!(
+            fs::read(dest.join("empirical_pool.json")).unwrap(),
+            original
+        );
+    }
+    let args = [&base[..], &["--result-db", "--pose-store", "dof"]].concat();
+    fd.run_reject(
+        &manifest,
+        &dir.0.join("dof"),
+        &args,
+        2,
+        "--dump-empirical-pool",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn database_pool_no_pose_keeps_diagnostics_without_fabricating_candidates() {
+    let fd = PinnedScreen::new();
+    let dir = Scratch::new("ferrumdock-screen-pool-no-pose");
+    let manifest = mixed_manifest(&dir.0);
+    let out = dir.0.join("db");
+    let args = [
+        &FAST[..],
+        &[
+            "--cpu-threads",
+            "1",
+            "--pose-ranking",
+            "empirical-core-v1",
+            "--dump-empirical-pool",
+            "--result-db",
+            "--resume",
+        ],
+    ]
+    .concat();
+    fd.run_exit(&manifest, &out, &args, 1);
+    fd.run_verified(&manifest, &out, &args, 1);
+    assert_eq!(summary_rows(&out)[1]["failure_kind"], "no_valid_pose");
+    let dest = dir.0.join("diagnostics");
+    assert_success(&fd.command(&[
+        "export",
+        out.to_str().unwrap(),
+        "--task-id",
+        "tiny",
+        "--out",
+        dest.to_str().unwrap(),
+    ]));
+    assert!(dest.join("manifest.json").is_file());
+    assert!(dest.join("scores.tsv").is_file());
+    assert!(!dest.join("empirical_pool.json").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn resumable_screen_seals_empirical_pool() {
     let fd = PinnedScreen::new();
     let dir = Scratch::new("ferrumdock-screen-resume-pool");

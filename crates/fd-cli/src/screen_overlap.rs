@@ -81,17 +81,18 @@ pub(super) fn partition<'a>(
     tasks: impl Iterator<Item = &'a TaskDef>,
 ) -> Result<Partition, (u8, String)> {
     let overflow = || usage_err("--verify-overlap task bounds overflow 64 bits");
-    let (mut row_bytes, mut modes) = (0_u64, 0_usize);
+    let (mut row_bytes, mut output) = (0_u64, task_output_bytes(0, 0).ok_or_else(overflow)?);
     for task in tasks {
         let row = task
             .packed
             .as_ref()
             .ok_or_else(|| usage_err("--verify-overlap requires packed ligands"))?;
         row_bytes = row_bytes.max(row.byte_len().ok_or_else(overflow)?);
-        modes = modes.max(task.dock.num_modes);
+        output = output.max(
+            screen_output_bytes(&task.dock, fd_chem::ensemble::MAX_LIGAND_ATOMS_PER_MEMBER)
+                .ok_or_else(overflow)?,
+        );
     }
-    let output = task_output_bytes(modes, fd_chem::ensemble::MAX_LIGAND_ATOMS_PER_MEMBER)
-        .ok_or_else(overflow)?;
     split(cfg.host_budget_bytes, cfg.max_inflight, row_bytes, output).ok_or_else(|| {
         let needed = scratch_bytes(row_bytes)
             .and_then(|n| n.checked_add(output))

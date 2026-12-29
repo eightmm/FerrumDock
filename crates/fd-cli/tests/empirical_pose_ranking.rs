@@ -1347,6 +1347,39 @@ fn r1_r2_r4_r5_screen_cli_end_to_end_and_negative_controls() {
     assert!(batch_manifest.contains("\"pb_clash_polish\": true"));
     assert!(batch_manifest.contains("\"dump_empirical_pool\": true"));
 
+    // The formerly rejected text-DB combination now stores and exports the pool.
+    let db = root.join("screen-v2-pool-db");
+    let exported = root.join("screen-v2-pool-export");
+    assert!(Command::new(bin())
+        .args([
+            "screen",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--out-dir",
+            db.to_str().unwrap(),
+            "--pose-ranking",
+            "empirical-core-v2",
+            "--dump-empirical-pool",
+            "--result-db",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(bin())
+        .args([
+            "export",
+            db.to_str().unwrap(),
+            "--task-id",
+            "t1",
+            "--out",
+            exported.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let pool = fs::read_to_string(exported.join("empirical_pool.json")).unwrap();
+    assert!(pool.contains("empirical-core-v2") && pool.contains("\"candidates\""));
+
     // Negative controls on screen (must exit 2).
     let bad_cases: &[&[&str]] = &[
         &["--backend", "cpu", "--policy-preset", "resident-dof-v2"],
@@ -1372,6 +1405,8 @@ fn r1_r2_r4_r5_screen_cli_end_to_end_and_negative_controls() {
             "empirical-core-v2",
             "--dump-empirical-pool",
             "--result-db",
+            "--pose-store",
+            "dof",
         ],
     ];
     for (i, extra) in bad_cases.iter().enumerate() {
