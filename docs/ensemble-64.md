@@ -312,6 +312,76 @@ Top-1 and Top-9 intervals included zero. Against fixed diverse8, held Top-1
 was unchanged and Top-9 lost one net hit. Do not promote. This policy is
 separate from [CPU frame migration](cooperative-ensemble.md).
 
+## CH57: measured diversity and prepared-input GPU cost (2026-12-29)
+
+`diversity_audit.py audit LOCAL COOP_ROOT NEW` reconstructs the four sealed
+Ensemble64 GPU pools (including stereo-H supplements). Count greedy centers
+in stable G1 order with **no** nine-pose ceiling. A pose within <2 Å of an
+existing center is redundant under the allowed heavy-atom symmetries in the
+receptor frame. Also measure the best 20 before suppression and the actual
+legacy output after its direct-only suppression. These counts are order
+sensitive, not exhaustive conformational coverage or PB validity.
+
+|split, single → diverse2|mean pool centers|mean centers in first 20|mean centers in final output|Top-1/9/pool hits|
+|---|---:|---:|---:|---|
+|dev, 410|43.89 → 45.95|5.05 → 5.35|7.97 → 8.00|236/326/384 → 239/330/392|
+|exposed held, 195|41.98 → 44.91|4.97 → 5.52|7.96 → 7.81|114/151/164 → 130/156/172|
+
+Mean pool gains +2.06 [1.15,3.11] and +2.92 [1.56,4.49] centers. Top-9
+intervals include zero on both splits (−1.71 to +4.39 and −6.15 to +11.79
+pp). Target bootstrap, all five seeds together, 10k draws seed 20261226,
+no multiplicity adjustment. Requested work fixed, actual evaluation counts
+differ in 370/410 and 185/195 pairs. Changing conformer identity can change
+RNG streams. The extra pool diversity did not reliably survive selection.
+
+**Separate time pilot:** `diversity_timing.py COOP_ROOT BINARY RAW` followed
+by `diversity_audit.py report LOCAL COOP_ROOT NEW RAW BINARY --digest SHA`
+using the printed attempts SHA. First eight sorted primary dev targets,
+seed 42, eight streams each, 128 chains × 30 proposals, OPT00 cap 128.
+Five alternating ABBA/BAAB blocks, A single, B diverse2. Each process-wall
+sample includes 64 screen tasks and output; five-task warm-up runs in a
+separate process and is excluded. No conformer generation, offline pooling
+or symmetry selection in these times. GPU RTX PRO 6000 Blackwell Max-Q,
+driver 580.196.07, stock ordered PTX `4d26f615…`, binary `00ca6ae7…`.
+
+Median adjacent-pair overhead **+0.39%** [−6.81,+3.33%] (resample five
+whole blocks 10k times). Separate marginal medians 3.704 and 3.598 s are
+not a paired estimator. Each A/B run actually completed 8,076/8,065 chains,
+31,612,157/31,570,999 calls; 11,292/11,175 failed local solves included.
+No within-arm pool hash or trial-summary drift across ten runs each.
+Not a 5% guarantee for other workloads, an equal-actual-work speedup,
+production CSA timing or clearance of prior CUDA reproducibility failures.
+Private evidence `ch57-1798541160/{run1,report1,audit1}`. Both reports
+replayed byte-identically. Historical accuracy and new wall times are not
+joint observations on the same panel or binary.
+
+## CH58: symmetry-aware fill on the same retained candidates
+
+`diversity_fill.py LOCAL COOP_ROOT NEW` keeps the G1 leader and stable
+score order. After each winner, suppress candidates whose minimum heavy
+RMSD over state-preserving atom permutations is strictly below 2 Å. Continue
+until nine are selected or the bank runs out. Never pad. The reference is
+used only to label hits. Compare the selected identities with a full
+pairwise matrix; the timed implementation computes distances one winner
+at a time in blocks of up to 32 permutations. No new search or scoring.
+
+|split and arm|changed lists|mean unique before → after|Top-9 before → after|gains/losses|
+|---|---:|---:|---:|---:|
+|dev single|175/410|7.97 → 9|326 → 333|11/4|
+|dev diverse2|178/410|8.00 → 9|330 → 335|7/2|
+|held single|75/195|7.96 → 9|151 → 153|3/1|
+|held diverse2|88/195|7.81 → 9|156 → 160|5/1|
+
+All 1,210 lists filled; Top-1 unchanged within arm. Identical non-timing
+trials on two replays. Held diverse2 median selection time 417 → 211 µs
+(first replay; second 433 → 219 µs). CPU microbenchmark only: two adjacent
+pairs per trial, automorphisms and pools already available. This compares
+vectorized SciPy with the original Python loop, not Rust or GPU throughput.
+Post hoc combined single/direct → diverse2/symmetric Top-9 difference
++2.20 pp [−1.46,6.34] dev and +4.62 [−2.05,12.82] exposed held. No blind
+accuracy claim, no production change. Keep the original direct mode until
+prepared serial/stereo mapping and timing are qualified end to end.
+
 ## Reproduction
 
 From repository root with the pinned private inputs, `P` the chemistry

@@ -154,14 +154,19 @@ def tasks(plan):
 EFFORT = ('chains_completed','mc_proposals_completed','total_evaluations','empirical_evaluations','failed_local_solves')
 
 
-def evaluate(local,out,*,destination=None,comparison=None):
+def validated_trials(local,out,*,observe=None,timing_plan=None):
+    """Reconstruct and verify each GPU pool before optional offline diagnostics."""
     import numpy as np
-    from conf33 import read,sha,save,select
+    from conf33 import read,sha,select
     from pool34 import stream,references
     import fdprep_state_library as lib
     lib.pi.load_backend()
     plan,seal = read(out/'plan.json'),read(out/'all.seal.json')
-    require(sha(out/'plan.json')==seal['plan'] and sha(out/'coverage.csv')==plan['coverage'] and
+    if timing_plan is None:
+        require(sha(out/'coverage.csv')==plan['coverage'],'coverage drift')
+    else:
+        require(timing_plan==plan,'paired timing plan drift')
+    require(sha(out/'plan.json')==seal['plan'] and
             read(out/'all.json')['tasks']==list(tasks(plan)) and set(seal['hashes'])=={t['task_id'] for t in tasks(plan)},'seal mismatch')
     batch = read(out/'all/batch_manifest.json')
     counts = batch['accounting']
@@ -211,11 +216,19 @@ def evaluate(local,out,*,destination=None,comparison=None):
                 hits = [rms(p)<=2 for p in chosen]
                 results[t,s,arm] = dict(target=t,seed=s,arm=arm,distinct=len(set(indices)),candidates=len(pool),**effort,
                     top1=int(hits[0]),top3=int(any(hits[:3])),top9=int(any(hits)),pool=int(any(hits) or any(rms(p)<=2 for p in pool)))
+                if observe is not None:
+                    observe(t,s,arm,pool,perms,chosen)
+    return results,next(iter(ptx)),plan
+
+
+def evaluate(local,out,*,destination=None,comparison=None):
+    from conf33 import save
+    results,ptx,plan = validated_trials(local,out)
     destination = destination or out
-    summary = summarize(results,split,sorted(plan['prepared']),plan['seeds'],plan['roster'],next(iter(ptx)),comparison=comparison)
+    summary = summarize(results,plan.get('split','dev'),sorted(plan['prepared']),plan['seeds'],plan['roster'],ptx,comparison=comparison)
     save(destination/'trials.csv',list(results.values()))
     save(destination/'summary.csv',summary)
-    return results,next(iter(ptx))
+    return results,ptx
 
 
 def adaptive_arm(torsions):

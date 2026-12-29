@@ -350,7 +350,17 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
-### Cooperative search follow-up — 2026-12-29
+### Diversity per unit time — 2026-12-29
+
+[CH57–58](ensemble-64.md#ch57-measured-diversity-and-prepared-input-gpu-cost-2026-12-29):
+two-conformer prepared screening pilot +0.39% median paired wall overhead
+on eight dev targets. Separate frozen GPU pools: symmetry-aware fill recovered
+nine distinct poses in all 1,210 lists without additional docking. Exposed
+held diverse2 Top-9 156→160/195; CI includes zero. Next: verify on independent
+targets, including flexible ligands, and time preparation, screen, selection
+and final publication together. Do not promote from the pilot alone.
+
+### Cooperative CPU controls — 2026-12-29
 
 [CH33, CH43 and CH45–56 research controls](cooperative-ensemble.md#cooperative-follow-up-2026-12-29):
 PB2 CPU retained-graph Top-9 was 846→859/1,515 for RE8→CSA+RE8,
