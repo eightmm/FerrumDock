@@ -154,7 +154,7 @@ def tasks(plan):
 EFFORT = ('chains_completed','mc_proposals_completed','total_evaluations','empirical_evaluations','failed_local_solves')
 
 
-def validated_trials(local,out,*,observe=None,timing_plan=None):
+def validated_trials(local,out,*,observe=None,timing_plan=None,packed_rows=None):
     """Reconstruct and verify each GPU pool before optional offline diagnostics."""
     import numpy as np
     from conf33 import read,sha,select
@@ -166,8 +166,13 @@ def validated_trials(local,out,*,observe=None,timing_plan=None):
         require(sha(out/'coverage.csv')==plan['coverage'],'coverage drift')
     else:
         require(timing_plan==plan,'paired timing plan drift')
+    expected = list(tasks(plan))
+    if packed_rows is not None:
+        require(timing_plan is not None and len(set(packed_rows))==len(packed_rows),'invalid packed timing plan')
+        for task in expected:
+            task['ligand_row'] = packed_rows.index(task.pop('ligand'))
     require(sha(out/'plan.json')==seal['plan'] and
-            read(out/'all.json')['tasks']==list(tasks(plan)) and set(seal['hashes'])=={t['task_id'] for t in tasks(plan)},'seal mismatch')
+            read(out/'all.json')['tasks']==expected and set(seal['hashes'])=={t['task_id'] for t in expected},'seal mismatch')
     batch = read(out/'all/batch_manifest.json')
     counts = batch['accounting']
     require(counts['tasks_total']==counts['completed']==len(seal['hashes']) and

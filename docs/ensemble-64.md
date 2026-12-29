@@ -382,6 +382,76 @@ Post hoc combined single/direct → diverse2/symmetric Top-9 difference
 accuracy claim, no production change. Keep the original direct mode until
 prepared serial/stereo mapping and timing are qualified end to end.
 
+## CH59–61: high-throughput admission with diverse2 (2026-12-29)
+
+The original `--max-inflight 5` cuts through each eight-stream group.
+`diversity_screen.py` now drives the existing resident CUDA path with a
+choice of 5 or 32 credits. No change to the production preset. Keep eight
+streams per target-seed, alternate the same two input conformers, retain
+128 chains × 30 proposals × local 128 per stream, ordered gradients, G1
+pool 20 and nine reported modes. A target-seed is **one** docking trial,
+not eight independent ligands. Each stream uses its own prepared tree.
+`ranked.csv` indexes the actual selected coordinates by stream task ID and
+candidate ID after CH58 symmetry suppression. It does not copy torsions,
+assign an affinity, or replace the per-task result files. `trials.csv`
+retains the original direct-selector diagnostic for historical comparison.
+
+The comparisons below use the CH57 executable and GPU, not the old 100k
+screen. Process wall includes stream artifacts. Exclude packing, five-task
+warm-up in another process, independent CPU readback and final index
+creation. Check all task IDs, poses, effort counters, empirical-pool bytes,
+PDBQT/SDF/TSV checksums, final selected IDs and scheduler drain. Five
+ABBA/BAAB blocks give ten adjacent pairs, 95% percentile intervals over
+10,000 block resamples. These intervals describe run noise on the small
+fixed cohort, not variation across targets.
+
+* **CH59:** first eight primary dev targets, seed 42, loose files. Width
+  5→32 with unchanged 16-stream limit reduced batches 16→8 (maximum actual
+  tasks 5→8). Median time 3.694→2.769 s for eight trials, paired wall
+  change −21.87% [−24.48,−19.82]. Median wait-snapshot interval
+  1,826→670 ms, grid build 1,045→1,038 ms. These are stage counters,
+  not additive critical-path times. All 20 runs matched, 31,570,999 calls.
+* **CH60:** different cohort, first four targets × seeds 42/43, eight
+  packed ligand rows reused for 64 tasks. Both arms use `--resume`,
+  width/streams 32 and individual files. Adding `--verify-overlap 16
+  --verify-overlap-receptors 4` changed median wall 5.527→5.175 s,
+  paired −4.28% [−6.10,−3.30]. All runs matched, 31,587,643 calls.
+  Writer commit acknowledgement still accounted for a median 2,888 ms
+  of recorded intervals with overlap. Preserve durability; this is not
+  Result DB group commit. The CLI rejects `--dump-empirical-pool` with
+  `--result-db`; dropping the pools would change the selection problem.
+* **CH61:** same eight targets as CH59 × five seeds. Initial 320-task
+  check reduced dispatches 104→16 with eight grid misses in either arm;
+  158,025,851 calls and identical 360-entry ranked index. The subsequent
+  ten pairs reproduced these counts and all per-task checks across 6,400
+  stream tasks. Median wall per 40 trials 12.389→6.801 s, paired change
+  −45.51% [−46.26,−43.50]. Dividing 400 trials by summed wall per arm
+  gives 3.219→5.808 trials/s (311→172 ms amortized, not latency). This
+  reuses eight grids across seeds; it is **not** 400 distinct ligands.
+  Three separate fresh-process wide replays of the initial data, including
+  imports, receipt checks, reference diagnostics and selection, took
+  0.71/0.71/0.75 s per 40 trials, outside the screen timing. The paired
+  report reproduced byte-for-byte. No inference about 100k throughput.
+
+```sh
+# B=benchmarks/empirical_scoring, P=pinned chemistry Python,
+# K=absolute coop-csa-20261228, L=absolute data/local, FD=release binary.
+# Run GPU commands only inside the assigned device reservation.
+$P -B $B/diversity_screen.py "$L" "$K" "$FD" NARROW --width 5
+$P -B $B/diversity_screen.py "$L" "$K" "$FD" WIDE --width 32 --against NARROW
+# Add --replay RAW --digest SHA for offline screen replay to a new output.
+$P -B $B/diversity_batch.py "$K" "$FD" RAW59
+$P -B $B/diversity_packed.py "$K" "$FD" RAW60
+$P -B $B/diversity_batch_report.py "$L" "$K" "$FD" RAW59 REPORT59 --mode width --digest SHA59
+$P -B $B/diversity_batch_report.py "$L" "$K" "$FD" RAW60 REPORT60 --mode packed --digest SHA60
+$P -B $B/diversity_scale.py "$L" "$K" "$FD" RAW61
+$P -B $B/diversity_scale.py "$L" "$K" "$FD" REPORT61 --raw RAW61 --digest SHA61
+```
+
+Private raw `coop-speed-59/{run1,pack1,pack2,screen5,screen32,scale1}`.
+Use each printed seal separately. These scripts are for the pinned panel,
+not arbitrary input libraries. No generic production speed guarantee.
+
 ## Reproduction
 
 From repository root with the pinned private inputs, `P` the chemistry

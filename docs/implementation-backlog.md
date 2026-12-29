@@ -350,6 +350,17 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### Diverse2 batching — 2026-12-29
+
+[CH59–61](ensemble-64.md#ch5961-high-throughput-admission-with-diverse2-2026-12-29):
+width 5→32 cut paired process wall by 21.87% on eight dev targets, 45.51%
+when amortizing grids over five seeds (3.22→5.81 target-seed trials/s).
+Unchanged ranked index, artifacts, effort and pool bytes. Packed four-receptor
+journal verification overlap separately saved 4.28%. Next gate: matched
+unique ligands at shared receptors, preserving pool and journal durability;
+measure final publication, not just screen. Result DB cannot yet retain
+these empirical pools. Do not extrapolate to the 100k workload.
+
 ### Diversity per unit time — 2026-12-29
 
 [CH57–58](ensemble-64.md#ch57-measured-diversity-and-prepared-input-gpu-cost-2026-12-29):
