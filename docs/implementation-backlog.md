@@ -350,6 +350,17 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### Energy and frame diversity controls — 2026-12-29
+
+[Generation and selection](ensemble-64.md#energydiversity-tradeoff-and-generation-depth-2026-12-29):
+repeatable 8-target 512-attempt depth pilot and 7,470 CUDA jobs on Panel v2.
+Pareto8 lowered mean relative energy for 74/86 full-width sets. Held Top-1/9
+126/162→131/165 but dev 235/323→234/323, unequal realized work. [CPU CSA+RE8](cooperative-ensemble.md#conformer-and-frame-controls-2026-12-29):
+changing only the second conformer was neutral on held Top-1/9; spreading two
+hard starts improved the separation metric but not reliably hit rates. No
+promotion. Check pocket occupancy versus boundary-seeking starts and use an
+independent evaluation cohort before choosing an initialization policy.
+
 ### Hybrid starting conformers — 2026-12-29
 
 [External state-library](ensemble-64.md#opt-in-library-selection-2026-12-29)

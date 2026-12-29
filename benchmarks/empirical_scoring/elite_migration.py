@@ -94,6 +94,46 @@ def schedule(history,receiver,seeds,perms):
     return '\n'.join(lines)+'\n',fitted
 
 
+def spread_schedule(receiver,seeds):
+    """Maximize the worst changed-pair heavy RMSD among eight zero-offset starts."""
+    f,indices,starts,_ = receiver
+    digest = f['input_sha256']['ligand.fdmol']
+    center,size = np.asarray(f['box_center_angstrom']),np.asarray(f['box_size_angstrom'])
+    lines, fitted, gaps = [digest], {}, {}
+    for seed in seeds:
+        recipient = seed+1000
+        cohort = starts[recipient]['raw_starts'][:8]
+        require(len(cohort)==8 and all(not any(p['pose']['torsions_rad']) for p in cohort),'unprepared starts')
+        rng = np.random.default_rng([int(digest[:16],16),recipient])
+        fixed = np.array([p['atom_coords_angstrom'] for i,p in enumerate(cohort) if i not in (0,4)])[:,indices]
+        candidates = []
+        for slot in (0,4):
+            start = cohort[slot]
+            anchor = np.asarray(start['pose']['translation_angstrom'])
+            original = np.asarray(start['atom_coords_angstrom'])
+            rotation = Rotation.from_quat(np.roll(start['pose']['quaternion_wxyz'],-1))
+            delta = Rotation.random(64,random_state=rng)
+            anchors = center+(rng.random((64,3))-0.5)*size
+            xyz = (original-anchor)@delta.as_matrix().transpose(0,2,1)+anchors[:,None,:]
+            frames = np.column_stack((anchors,np.roll((delta*rotation).as_quat(),1,axis=1)))
+            candidates.append((frames,np.concatenate((original[None],xyz))))
+        def squared(a,b):
+            return np.square(a-b).sum(axis=-1).mean(axis=-1)
+        a,b = [x[:,indices] for _,x in candidates]
+        worst = squared(a,b)
+        for x in (a,b):
+            worst = np.minimum(worst,squared(x[:,None],fixed).min(axis=1))
+        pick = int(worst.argmax())
+        gaps[recipient] = float(np.sqrt(worst[0])),float(np.sqrt(worst[pick]))
+        for slot,(frames,xyz) in zip((0,4),candidates,strict=True):
+            value = 'keep'
+            if pick:
+                value = ' '.join(format(v,'.17g') for v in frames[pick-1])
+                fitted[recipient,slot] = xyz[pick],pick
+            lines.append(f'{recipient} {slot} {value}')
+    return '\n'.join(lines)+'\n',fitted,gaps
+
+
 def verify_frames(before,after,fitted):
     require(set(before)==set(after),'cohort mismatch')
     for seed,prior in before.items():
@@ -152,7 +192,9 @@ def launch(folder,label,directory,t,job,conf,seeds,text,replay):
     return checked_stream(output,check['output'],directory/t,job,conf,seeds,check['frames'])
 
 
-def study(local,root,raw,out,workers,replay,prefix=None):
+def study(local,root,raw,out,workers,replay,prefix=None,spread=False):
+    require(not (prefix and spread),'spread is a two-stream control only')
+    method_name = 'spread' if spread else 'migrate'
     import fdprep_state_library as lib
     lib.pi.load_backend()
     plan = read(raw/'plan.json')
@@ -168,6 +210,8 @@ def study(local,root,raw,out,workers,replay,prefix=None):
     if not replay:
         shutil.copy2(ROOT/'target/release/examples/search_policy_bench',binary)
     config = dict(baseline=sha(raw/'seal.json'),binary=sha(binary),targets=ids,seeds=seeds,split=plan['split'])
+    if spread:
+        config.update(policy='paired-rigid-maxmin64-v1',numpy=np.__version__)
     if prefix:
         require(read(prefix/'plan.json')==config and sha(prefix/'bench')==config['binary'],'incompatible generation prefix')
         config.update(generations=4,prefix=sha(prefix/'plan.json'))
@@ -197,7 +241,10 @@ def study(local,root,raw,out,workers,replay,prefix=None):
             directory = raw/'fixtures'/str(idx)
             args = (directory,t,job,v['selected'][idx],[s+1000*j for s in seeds])
             receiver = load(c,1) if j==1 else launch(run,f'{t}-{j}-plain',*args,None,replay)
-            text,fitted = schedule(history,receiver,seeds,perms)
+            if spread:
+                text,fitted,gaps = spread_schedule(receiver,seeds)
+            else:
+                text,fitted = schedule(history,receiver,seeds,perms)
             if j==1 and prefix:
                 migrated = launch(prefix,t,*args,text,True)
             else:
@@ -210,10 +257,12 @@ def study(local,root,raw,out,workers,replay,prefix=None):
         ref = references(local,'panel',t,v,mol,perms)
         rows = []
         for s in seeds:
-            for method,streams in [('continue',control),('migrate',history)]:
+            for method,streams in [('continue',control),(method_name,history)]:
                 parts = [stream[-1][s+1000*j] for j,stream in enumerate(streams)]
                 r = outcome(t,s,method,parts,perms,ref)
-                r.update(distinct=1+int(c!=0),frames=frames[s] if method=='migrate' else 0,
+                if spread:
+                    r['start_gap_A'] = gaps[s+1000][int(method==method_name)]
+                r.update(distinct=1+int(c!=0),frames=frames[s] if method==method_name else 0,
                          initial_failed=sum(p[0]['initial_slots_failed'] for p in parts),
                          incomplete_starts=sum(not p[0]['initial_starts_match'] for p in parts))
                 rows.append(r)
@@ -221,7 +270,10 @@ def study(local,root,raw,out,workers,replay,prefix=None):
     with ThreadPoolExecutor(workers) as pool:
         rows = [row for batch in pool.map(one,ids) for row in batch]
     a,b = rows[1::2],rows[::2]
-    summary = contrast(a,b,seeds,'pilot' if plan['pilot'] else plan['split'],BASE[-1],'migrate',BASE[-1],'continue')
+    summary = contrast(a,b,seeds,'pilot' if plan['pilot'] else plan['split'],BASE[-1],method_name,BASE[-1],'continue')
+    if spread:
+        summary.update(median_start_gap_A=float(np.median([r['start_gap_A'] for r in a])),
+                       control_median_start_gap_A=float(np.median([r['start_gap_A'] for r in b])))
     summary.update(generations=4 if prefix else 2,frames=sum(x['frames'] for x in a),
                    initial_failed=sum(x['initial_failed'] for x in a),incomplete_starts=sum(x['incomplete_starts'] for x in a),
                    **{'control_'+k:sum(x[k] for x in b) for k in
@@ -240,6 +292,7 @@ if __name__=='__main__':
     parser.add_argument('--workers',type=int,default=6)
     parser.add_argument('--replay',type=Path)
     parser.add_argument('--prefix',type=Path,help='reuse a sealed two-stream run and extend to four generations')
+    parser.add_argument('--spread',action='store_true',help='diversify two prepared hard starts without donors')
     args = parser.parse_args()
     study(args.local.resolve(),args.root.resolve(),args.raw.resolve(),args.out.resolve(),args.workers,
-          args.replay.resolve() if args.replay else None,args.prefix.resolve() if args.prefix else None)
+          args.replay.resolve() if args.replay else None,args.prefix.resolve() if args.prefix else None,args.spread)

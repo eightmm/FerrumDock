@@ -206,6 +206,54 @@ E=benchmarks/empirical_scoring/elite_migration.py
 "$P" -B "$E" "$L" "$D" "$R" "$G-replay" --prefix "$M" --replay "$G"
 ```
 
+## Conformer and frame controls (2026-12-29)
+
+Two separate comparisons against `diverse2` with two prepared ladders per
+stream. Both retain eight prepared torsion starts and eight uniform starts
+per 16,384-call search. No torsions frozen during MC. No elite donation between
+streams. The common first stream and any identical second streams are reused;
+only CSA+RE8 is evaluated here. Trial tables and summaries replayed bytewise.
+Historical controls matched by target, seed, hits, calls and children.
+
+* `pareto_csa.py` replaces **only** the second conformer with the second pick
+  of [pareto8](ensemble-64.md#energydiversity-tradeoff-and-generation-depth-2026-12-29).
+  The choice changes for 42/82 dev and 19/39 held targets. Use the original
+  two-ladder binary for new streams. This also changes ligand-bound RNG.
+* `elite_migration.py --spread` keeps the ligands. For hard slots 0 and 4
+  of the second stream, generate 64 paired world-space frames using uniform
+  anchors in the box and Haar rotations seeded by the ligand digest prefix
+  and stream seed. Include the original pair first. Maximize the smallest
+  receptor-frame heavy RMSD over pairs involving either changed slot among
+  the eight prepared starts, with fixed atom correspondence. No crystal,
+  receptor energy or search outcomes used. Replay verifies the anchor/rotation
+  transform of every atom and all other starts unchanged. Root inside the box
+  does not imply the whole ligand fits or avoids clashes. Frame generation is
+  additional host work. This is not device-resident initialization.
+
+| Split | Arm | Top-1/3/9/pool | Search / post calls |
+|---|---|---|---|
+| Dev | diverse2 |148/187/214/242|13,434,880 / 66,778|
+| Dev | pareto2 |138/186/212/241|13,434,880 / 66,700|
+| Dev | spread |147/188/217/243|13,434,880 / 66,506|
+| Held | diverse2 |81/97/110/115|6,388,895 / 32,909|
+| Held | pareto2 |81/98/110/116|6,389,760 / 32,883|
+| Held | spread |80/98/111/116|6,388,895 / 32,803|
+
+No failed or empty combinations. One held initialization failure for control
+and spread, none for pareto2. Only one unequal search-effort pair (held pareto2).
+Spread replaced 806/382 starts; median affected-pair gap rose 7.71→12.56 Å
+and 7.51→12.28 Å. Held Top-9 +0.51 pp [−1.03,2.05]; pareto2 held Top-9
+0 pp [−3.59,3.59]. No promotion. Spatial separation alone need not improve
+pocket occupancy. Use the existing `L`, `D`, `R`, `P` inputs and new paths:
+
+```sh
+B=benchmarks/empirical_scoring
+"$P" -B "$B/pareto_csa.py" "$L" "$D" "$R" "$C"
+"$P" -B "$B/pareto_csa.py" "$L" "$D" "$R" "$C-replay" --replay "$C"
+"$P" -B "$B/elite_migration.py" "$L" "$D" "$R" "$S" --spread
+"$P" -B "$B/elite_migration.py" "$L" "$D" "$R" "$S-replay" --spread --replay "$S"
+```
+
 ## Resident checkpoint
 
 `run_resident_crossover_re8` uses the existing exchange-capable resident

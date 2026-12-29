@@ -52,6 +52,24 @@ class EliteMigrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.fit(target)
 
+    def test_spread_replay_anchors_and_atom_coordinates(self):
+        f = dict(input_sha256={'ligand.fdmol':'a'*64},box_center_angstrom=[1,2,3],box_size_angstrom=[20,16,12])
+        receiver = (f,self.indices,{1042:dict(raw_starts=[self.start]*16)},None)
+        text,fitted,gaps = self.m.spread_schedule(receiver,[42])
+        self.assertEqual(text,self.m.spread_schedule(receiver,[42])[0])
+        self.assertEqual(gaps[1042][0],0)
+        self.assertGreater(gaps[1042][1],0)
+        for line in text.splitlines()[1:]:
+            seed,slot,*frame = line.split()
+            a = np.array(list(map(float,frame)))
+            self.assertTrue(np.all(np.abs(a[:3]-[1,2,3])<=[10,8,6]))
+            delta = Rotation.from_quat(np.roll(a[3:],-1))*self.q.inv()
+            expected = delta.apply(self.xyz-[1,-2,.5])+a[:3]
+            np.testing.assert_allclose(fitted[int(seed),int(slot)][0],expected,rtol=0,atol=1e-12)
+        self.start['pose']['torsions_rad'][0]=.1
+        with self.assertRaises(ValueError):
+            self.m.spread_schedule(receiver,[42])
+
     def test_archive_revisits_earlier_elites_and_excludes_failed_history(self):
         donor = self.xyz[self.indices]
         # Same candidate ID in two generations must not collapse distinct poses.

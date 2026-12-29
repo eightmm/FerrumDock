@@ -12,6 +12,24 @@ import fdprep_state_library as lib
 import fdprep_diversity as hy
 
 
+def pareto8(energies, rmsd):
+    """Epsilon constraint: buy lower strain with at most 10% local separation loss."""
+    import math
+    require(energies and all(map(math.isfinite, energies)) and energies==sorted(energies), 'invalid energies')
+    chosen = [0]
+    nearest = {i:math.inf for i in range(1,len(energies)) if energies[i]<=energies[0]+10}
+    while nearest and len(chosen)<8:
+        for i in nearest:
+            d = rmsd(i,chosen[-1])
+            require(math.isfinite(d) and d>=0.5, 'expected a deduplicated library')
+            nearest[i] = min(nearest[i], d)
+        floor = 0.9*max(nearest.values())
+        pick = min((i for i in nearest if nearest[i]>=floor),key=lambda i:(energies[i],-nearest[i],i))
+        chosen.append(pick)
+        del nearest[pick]
+    return chosen
+
+
 def measure(v):
     from rdkit.Chem import TorsionFingerprints as tf
     mol, perms = symmetry(v['smiles'])
@@ -26,7 +44,8 @@ def measure(v):
     eligible = [i for i, e in enumerate(energies) if e <= energies[0]+10]
     arms = dict(first8=sorted(eligible, key=lambda i: choices[i]['seed'])[:8],
                 energy8=list(dict.fromkeys(v['arms']['energy8'])),
-                diverse8=list(dict.fromkeys(v['arms']['diverse8'])), hybrid8=hybrid)
+                diverse8=list(dict.fromkeys(v['arms']['diverse8'])), hybrid8=hybrid,
+                pareto8=pareto8(energies,lambda i,j:rmsd(xyz[i],xyz[j])))
     for name, ids in arms.items():
         require(len(set(ids)) == min(8, len(eligible)) and set(ids) <= set(eligible), 'eligibility drift')
         pairs = list(itertools.combinations(ids, 2))
@@ -75,7 +94,7 @@ def run(root, out):
             summary.append(result)
     save(out/'summary.csv', summary)
     (out/'receipt.json').write_text(json.dumps(dict(inputs=hashes, policy=hy.POLICY,
-        selector=sha(Path(hy.__file__)), targets=sha(out/'targets.csv'), summary=sha(out/'summary.csv'))))
+        selector=sha(Path(hy.__file__)), analysis=sha(Path(__file__)), targets=sha(out/'targets.csv'), summary=sha(out/'summary.csv'))))
 
 
 if __name__ == '__main__':

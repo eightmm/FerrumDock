@@ -81,6 +81,60 @@ B=benchmarks/empirical_scoring
 "$P" -B "$B/hybrid_dock.py" "$L" "$K" "$K/selection" "$K/h-replay" --split dev --replay "$K/h-dev"
 ```
 
+## Energy–diversity tradeoff and generation depth (2026-12-29)
+
+Research only. `pareto8` starts at the lowest-energy eligible conformer in
+the same deduplicated Ensemble64 library as `diverse8`. At each step compute
+each candidate's nearest symmetry RMSD to the selected set. Among candidates
+at ≥90% of the largest such distance take the lowest MMFF94s energy (tie:
+larger distance then lower index). The constraint is **local to this step**,
+not a guarantee about the final minimum distance or a global Pareto optimum.
+As before, cycle if fewer than eight qualify. No docking labels enter selection.
+
+Across the 86 full-width libraries the median within-target mean energy above
+the minimum fell from 4.606 to 3.591 kcal/mol (74 lower, 10 equal, 2 higher;
+median paired change −0.793). Median minimum RMSD fell from 1.543 to 1.413 Å,
+mean pair RMSD from 2.251 to 2.227 Å. These are isolated-molecule energies,
+not binding scores. The selector is not the `fdprep` default or `hybrid8`.
+
+| GPU split | Top-1/3/9/pool diverse8 → pareto8 | Actual evaluations | Unequal pairs |
+|---|---|---|---:|
+| Dev |235/280/323/392 → 234/283/323/389|1,616,080,563 → 1,615,978,504|330/410|
+| Held |126/151/162/181 → 131/151/165/182|765,460,113 → 765,786,936|160/195|
+
+5,115 + 2,355 unique ordered CUDA jobs, separate warm-ups, no task failures.
+Four underfilled cases per split per arm; failed local solves (dev 592,600 vs
+592,556; held 306,775 vs 306,606) are not failed tasks. Sealed summaries and
+trial tables replayed exactly; all 605 historical control records reproduced.
+Held Top-1 +2.56 pp [0,5.64], Top-9 +1.54 [−4.62,7.18]; dev −0.24 [−3.17,1.95]
+and 0 [−2.20,2.44]. Same requested budget, not matched realized work or wall
+time. Changing prepared input can change RNG streams. No consistent gain.
+
+**Generation depth pilot.** Take the first two dev IDs alphabetically in each
+prepared torsion band 0–2, 3–5, 6–8, ≥9. Generate 512 attempts per target
+(seeds 3330–3841, interleaved four embedding modes, explicit-H MMFF94s). At
+each prefix apply `hybrid-maxmin-v1` to converged attempts using that prefix's
+own floor and at most eight centers. No native export, scoring or docking.
+Two independent runs reproduced every raw hash (4,096 attempts each, zero
+failures). At depths 8/16/32/64/128/256/512 the total selected counts were
+40/41/42/43/43/43/43. Only four of eight targets supplied eight conformers at
+512. The two ≥9-torsion targets improved their minimum energy from 64 to 512
+by 3.41 and 1.58 kcal/mol; changes on the other six were <0.000001 kcal/mol.
+The fraction of the final within-window samples within 1 Å of a center, averaged
+over targets, was 68.21% at 64 and 66.94% at 512. This descriptive proxy counts
+repeated samples and includes the discovery set; it is **not** independent
+coverage of minima, a stopping rule, or pose recovery. The CLI cap stays 128.
+
+```sh
+# Same L/K/P/B as above; regenerate the selection table with pareto8 included.
+"$P" -B "$B/pool_depth.py" "$K" "$K/new-depth"
+"$P" -B "$B/start_diversity.py" "$K" "$K/new-selection"
+"$P" -B "$B/hybrid_dock.py" "$L" "$K" "$K/new-selection" "$K/new-gpu" --split dev --policy pareto8
+"$P" -B "$B/hybrid_dock.py" "$L" "$K" "$K/new-selection" "$K/new-report" --split dev --policy pareto8 --replay "$K/new-gpu"
+```
+
+See the [separate CPU comparison](cooperative-ensemble.md#conformer-and-frame-controls-2026-12-29).
+
 ## Generation
 
 Use the existing Q33 external environment (RDKit 2026.09.3, Meeko 0.8.0)
