@@ -48,6 +48,38 @@ class PocketTests(unittest.TestCase):
         self.assertEqual(seen,['A','A','B','A'])
         self.assertEqual((archive.changed,archive.older),(1,1))
 
+    def test_surface_preserves_distance_floor_before_maximizing_worse_fit(self):
+        from cooperative_donors import Surface
+        guide = Surface.__new__(Surface)
+        guide.changed = 0
+        scores = iter((np.array([10,8,4,5]),np.array([10,0,4,5])))
+        guide.assess = lambda *args: next(scores)
+        candidates = [(None,np.zeros((4,1,3)))]*2
+        # First pair misses the spread floor, second has one poor fit.
+        self.assertEqual(guide.spread(candidates,[0],None,None,np.array([80.,100.,95.,81.])),3)
+        self.assertEqual(guide.changed,1)
+
+    def test_radius_finds_widest_low_energy_pair_without_padding(self):
+        from cooperative_donors import adaptive_bank
+        perms = np.array([[0]])
+        def pose(i,x,e):
+            return e,0,i,np.array([[x,0.,0.]])
+        a,b,c = pose(0,0,0),pose(1,1.5,1),pose(2,3.,2.01)
+        bank,radius = adaptive_bank([c,b,a],perms)
+        self.assertEqual((radius,bank[1][2]),(1.,1))
+        self.assertEqual(adaptive_bank([a,pose(1,3.,2.)],perms)[1],3.)
+        self.assertEqual(len(adaptive_bank([a],perms)[0]),1)
+        self.assertEqual(adaptive_bank([],perms)[0],[])
+
+    def test_balanced_partner_retains_leader_and_energy_band(self):
+        from cooperative_donors import Balanced
+        guide = Balanced.__new__(Balanced)
+        guide.changed,guide.donor,guide.perms = 0,None,np.array([[0]])
+        guide.fp = lambda xyz,lig: {int(xyz[0,0])//4}
+        bank = [(e,0,i,np.array([[x,0.,0.]])) for i,(x,e) in enumerate([(0,0),(2,1),(4,3),(12,3.01)])]
+        self.assertEqual([x[2] for x in guide.novel(bank)],[0,2])
+        self.assertEqual(guide.changed,1)
+
     def test_pocket_avoids_overlap_and_box_excursions_before_spread(self):
         xyz = np.array([[[0.,0.,0.]],[[3.,0.,0.]],[[4.,0.,0.]],[[12.,0.,0.]]])
         pick = self.p.spread([(None,xyz)]*2,[0],np.zeros(3),np.full(3,16),np.array([1,2,3,10]))

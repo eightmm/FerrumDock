@@ -2106,6 +2106,12 @@ fn run_mc_search_controlled(
                 for ((task_idx, chain_id), outcome_res) in batch_owners.into_iter().zip(outcomes) {
                     let task = &mut tasks[task_idx];
                     let chain = &mut task.chains[chain_id];
+                    if let Some(controller) = control.as_deref_mut() {
+                        controller.observe_solve(
+                            chain_id,
+                            outcome_res.result.as_ref().ok().map(|o| o.termination),
+                        );
+                    }
                     let Ok(outcome) = outcome_res.result else {
                         continue;
                     };
@@ -2254,6 +2260,12 @@ fn run_mc_search_controlled(
                     touched_tasks[task_idx] = true;
                     let task = &mut tasks[task_idx];
                     let chain = &mut task.chains[chain_id];
+                    if let Some(controller) = control.as_deref_mut() {
+                        controller.observe_solve(
+                            chain_id,
+                            outcome_res.result.as_ref().ok().map(|o| o.termination),
+                        );
+                    }
                     if let Some(controller) = replica.as_deref_mut() {
                         controller.attempted(chain_id);
                     }

@@ -59,8 +59,11 @@ CROSSOVER_RE = 'coop_csa_re8'
 FRAGMENT_RE = 'coop_fragment_re8'
 RESTART_RE = 'coop_restart_re8'
 HEAVY_FRAGMENT_RE = 'coop_heavy_fragment_re8'
-CSA_VARIANTS = (FRAGMENT_RE, RESTART_RE, HEAVY_FRAGMENT_RE)
+PARTIAL_RE = 'coop_partial_re8'
+CSA_VARIANTS = (FRAGMENT_RE, RESTART_RE, HEAVY_FRAGMENT_RE, PARTIAL_RE)
 RE_SWEEP = {**dict.fromkeys(CSA_VARIANTS,8), CROSSOVER_RE: 8, 'coop_re2': 2, 'coop_re4': 4, **dict.fromkeys((*RE_LADDERS, *RE_TEMPERATURES), 8)}
+FEEDBACK_RE = 'coop_feedback_re8'
+RE_SWEEP[FEEDBACK_RE] = 8
 COOP_RE.update(RE_SWEEP)
 COOPERATIVE_ARMS = (COOPERATIVE, *COOP_RE)
 ISLANDS = ('island-continue-v1','island-donate-v1','island-stalled-v1',
@@ -73,14 +76,18 @@ ARM_NAMES.update(zip(ISLANDS, ('Continue islands','Hard bank donation','Stalled 
 ARM_NAMES.update({arm: f'Steric cooperative RE/{n}' for arm, n in COOP_RE.items()})
 MULTI_EPOCH_ARMS = ("mc-multi-epoch-e3-csa", "mc-multi-epoch-e4-csa")
 E4_ANNEAL = 'mc-multi-epoch-e4-anneal'
-PROPOSALS = {'mc-lever-v1':'scaled_torsions', 'mc-parent-pair-v1':'adjacent_pairs',
-             'mc-stale-depth-v1':'shortened_solves', 'mc-rigid-first-v1':'rigid_phase_proposals'}
+LEGACY_PROPOSALS = {'mc-lever-v1':'scaled_torsions', 'mc-parent-pair-v1':'adjacent_pairs',
+                    'mc-stale-depth-v1':'shortened_solves', 'mc-rigid-first-v1':'rigid_phase_proposals'}
+ADAPTIVE_BFGS = 'mc-adaptive-bfgs-v1'
+PROPOSALS = {**LEGACY_PROPOSALS, ADAPTIVE_BFGS:'adaptive_shortened_solves'}
 CUSTOM_ARMS = CSA_TRAJECTORY_ARMS + ("mc-adaptive-v1", E4_ANNEAL, *PROPOSALS) + MULTI_EPOCH_ARMS + BANK_ARMS
 ARM_NAMES[COOPERATIVE] = "Steric cooperative v1"
 ARM_NAMES[STALLED_RE] = 'Steric cooperative stalled RE/8'
+ARM_NAMES[FEEDBACK_RE] = 'Steric cooperative acceptance feedback RE/8'
 ARM_NAMES[CROSSOVER_RE] = 'Steric cooperative CSA crossover RE/8'
 ARM_NAMES[FRAGMENT_RE] = 'Steric cooperative fragment crossover RE/8'
 ARM_NAMES[HEAVY_FRAGMENT_RE] = 'Heavy-balanced fragment crossover RE/8'
+ARM_NAMES[PARTIAL_RE] = 'Partial subtree restart RE/8'
 ARM_NAMES[RESTART_RE] = 'Steric cooperative selective restart RE/8'
 for _arm in (*RE_LADDERS, *RE_TEMPERATURES):
     ARM_NAMES[_arm] += ' ' + _arm.rsplit('_', 1)[1]
@@ -485,10 +492,12 @@ def validate_proposals(run, torsions):
     if arm not in PROPOSALS or run['status'] not in COMPLETE_STATUSES:
         require(work is None, 'unexpected proposal receipt')
         return
+    allowed_keys = ((set(PROPOSALS.values()),) if arm == ADAPTIVE_BFGS
+                    else (set(LEGACY_PROPOSALS.values()), set(PROPOSALS.values())))
     require(run.get('resolved_native_policy')==arm and isinstance(work,dict) and
-            set(work)==set(PROPOSALS.values()), 'invalid proposal policy or counters')
-    for key in PROPOSALS.values():
-        count = integer(work[key],key)
+            set(work) in allowed_keys, 'invalid proposal policy or counters')
+    for key, raw in work.items():
+        count = integer(raw,key)
         require(count <= run['proposals_attempted'] and (not count or key==PROPOSALS[arm]),
                 'inconsistent proposal counts')
     require((torsions or not work['scaled_torsions']) and (torsions>1 or not work['adjacent_pairs']),
@@ -572,12 +581,12 @@ def validate_factorial_bank(run, require_conditions=False, torsions=None):
     if run['strategy'] in (CROSSOVER_RE, *CSA_VARIANTS):
         attempted, installed, spent = (integer(bank.get(k), label + '.' + k) for k in child_fields)
         require(installed <= attempted <= min(2, bank['fresh_restarts_applied'])
-                and (not attempted or bank['bank_size_at_checkpoint'] >= 2)
+                and (not attempted or bank['bank_size_at_checkpoint'] >= (1 if run['strategy']==PARTIAL_RE else 2))
                 and installed <= spent <= bank['search_joint_evaluations'] - bank['checkpoint_evals']
                 and (attempted or not spent), label + ': inconsistent crossover work')
     else:
         require(not any(k in bank for k in child_fields), label + ': unexpected crossover work')
-    if run['strategy'] in (FRAGMENT_RE,HEAVY_FRAGMENT_RE):
+    if run['strategy'] in (FRAGMENT_RE,HEAVY_FRAGMENT_RE,PARTIAL_RE):
         mask = bank.get('fragment_mask')
         require(isinstance(mask,str) and len(mask)==16 and all(c in '0123456789abcdef' for c in mask),
                 label + ': malformed fragment mask')
@@ -604,6 +613,14 @@ def validate_factorial_bank(run, require_conditions=False, torsions=None):
         require('progress_skips' not in bank, label + ': unexpected progress_skips')
     cross_fields = ('exchange_interval', 'cross_joint_evaluations', 'cross_invalid_outcomes')
     arm = run['strategy']
+    if arm==FEEDBACK_RE:
+        gaps = bank.get('feedback_sweeps')
+        require(isinstance(gaps,list) and len(gaps)==3 and all(type(n) is int and n>=0 for n in gaps)
+                and (not sum(gaps) or gaps[1]>0) and bank['exchange_attempts']<=8*sum(gaps)
+                and sum(n*gap for n,gap in zip(gaps,(4,8,16)))<=bank['search_joint_evaluations'],
+                label+': invalid feedback sweep counts')
+    else:
+        require('feedback_sweeps' not in bank,label+': unexpected feedback receipt')
     has_conditions = 'lambdas' in bank or 'temperature_energy' in bank
     if arm not in COOP_RE:
         require(not has_conditions, label + ': unexpected exchange conditions')
@@ -1673,7 +1690,7 @@ def self_test():
                                              soft_promotions_attempted=0, soft_promotions_qualified=0,
                                              exchange_attempts=0, exchange_accepts=0, promotion_budget=9,
                                              search_joint_evaluations=20, promotion_joint_evaluations=4)
-                if arm in (FRAGMENT_RE,HEAVY_FRAGMENT_RE):
+                if arm in (FRAGMENT_RE,HEAVY_FRAGMENT_RE,PARTIAL_RE):
                     run['factorial_bank'].update(crossover_attempted=0, crossover_installed=0,
                                                  crossover_evaluations=0, fragment_mask='0'*16)
                 if arm == RESTART_RE:
@@ -1681,6 +1698,8 @@ def self_test():
                 if arm in (CROSSOVER_RE, RESTART_RE):
                     run['factorial_bank'].update(crossover_attempted=1, crossover_installed=1,
                                                  crossover_evaluations=2, fresh_restarts_applied=1)
+                if arm==FEEDBACK_RE:
+                    run['factorial_bank']['feedback_sweeps']=[0,1,0]
                 if arm in (STALLED_RE,ISLANDS[2]):
                     run['factorial_bank']['progress_skips'] = 0
                 if arm in COOP_RE:
@@ -1738,15 +1757,27 @@ def self_test():
                     validate_records(rows)
 
         def test_proposal_receipt_enforces_layout_policy_and_work(self):
-            work = dict.fromkeys(PROPOSALS.values(),0)
-            work['adjacent_pairs']=2
+            legacy = dict.fromkeys(LEGACY_PROPOSALS.values(),0)
+            legacy['adjacent_pairs']=2
             row = dict(strategy='mc-parent-pair-v1',resolved_native_policy='mc-parent-pair-v1',
-                       status='ok',proposal_work=work,proposals_attempted=2)
+                       status='ok',proposal_work=legacy,proposals_attempted=2)
             validate_proposals(row,2)
             for change,n in [({},1),({'proposals_attempted':1},2),({'proposal_work':None},2),
-                             ({'proposal_work':dict(work,scaled_torsions=1)},2)]:
+                             ({'proposal_work':dict(legacy,scaled_torsions=1)},2),
+                             ({'proposal_work':dict(legacy,adaptive_shortened_solves=1)},2)]:
                 with self.assertRaises(ValueError):
                     validate_proposals(dict(row,**change),n)
+
+            adaptive = dict.fromkeys(PROPOSALS.values(),0)
+            adaptive['adaptive_shortened_solves']=2
+            arow = dict(strategy=ADAPTIVE_BFGS,resolved_native_policy=ADAPTIVE_BFGS,
+                        status='ok',proposal_work=adaptive,proposals_attempted=2)
+            validate_proposals(arow,0)
+            for change in [{'proposals_attempted':1},{'proposal_work':None},
+                           {'proposal_work':dict.fromkeys(LEGACY_PROPOSALS.values(),0)},
+                           {'proposal_work':dict(adaptive,shortened_solves=1)}]:
+                with self.assertRaises(ValueError):
+                    validate_proposals(dict(arow,**change),2)
 
         def test_annealing_schedule_and_skipped_boundaries(self):
             d = dict(config_num_epochs=4,scheduled_cutoffs_angstrom=[3.,2.5,2.],triggered_epochs=2,
@@ -1762,13 +1793,24 @@ def self_test():
         def test_csa_variations_require_receipts_and_whole_control(self):
             arms = (FACTORIAL_ARMS[3], COOPERATIVE, 'coop_re8')
             for arm,key,value in [(FRAGMENT_RE,'fragment_mask','0'*15+'1'),
-                                  (HEAVY_FRAGMENT_RE,'fragment_mask','0'*15+'1'), (RESTART_RE,'restart_skips',4)]:
+                                  (HEAVY_FRAGMENT_RE,'fragment_mask','0'*15+'1'),
+                                  (PARTIAL_RE,'fragment_mask','0'*15+'1'), (RESTART_RE,'restart_skips',4)]:
                 with self.assertRaisesRegex(ValueError, 'whole-vector'):
                     validate_records(self.factorial_panel((*arms,arm)))
                 records = self.factorial_panel((*arms,CROSSOVER_RE,arm))
                 records[-2]['factorial_bank'][key] = value
                 with self.assertRaisesRegex(ValueError, 'fragment mask|restart skips'):
                     validate_records(records)
+
+        def test_feedback_requires_initial_interval_and_bounded_counts(self):
+            arms=(FACTORIAL_ARMS[3],COOPERATIVE,'coop_re8',FEEDBACK_RE)
+            validate_records(self.factorial_panel(arms))
+            for gaps in ([1,0,0],[1,1,1],[0,True,0],[0,0,0],None):
+                rows=self.factorial_panel(arms)
+                row=next(x for x in rows if x.get('strategy')==FEEDBACK_RE)
+                row['factorial_bank']['feedback_sweeps']=gaps
+                with self.assertRaisesRegex(ValueError,'feedback'):
+                    validate_records(rows)
 
         def test_crossover_is_charged_inside_suffix_only(self):
             arms = (FACTORIAL_ARMS[3], COOPERATIVE, 'coop_re8', CROSSOVER_RE)

@@ -8,8 +8,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from search_policy_comparison import (ARMS, COMPLETE_STATUSES, COOPERATIVE, CROSSOVER_RE,
-    CSA_VARIANTS, FRAGMENT_RE, HEAVY_FRAGMENT_RE, E4_ANNEAL, FACTORIAL_ARMS, ISLANDS, ISLAND_CONTROLS, MULTI_EPOCH_ARMS, PROPOSALS,
+from search_policy_comparison import (ADAPTIVE_BFGS, LEGACY_PROPOSALS, ARMS, COMPLETE_STATUSES, COOPERATIVE, CROSSOVER_RE,
+    CSA_VARIANTS, FRAGMENT_RE, HEAVY_FRAGMENT_RE, PARTIAL_RE, FEEDBACK_RE, E4_ANNEAL, FACTORIAL_ARMS, ISLANDS, ISLAND_CONTROLS, MULTI_EPOCH_ARMS, PROPOSALS,
     load_records, require, validate_records)
 from run_frozen_ablation import bootstrap_ci_pp
 
@@ -33,9 +33,11 @@ def read_panel(root, fixtures, ids, local=128):
                 p['optimizer']=='opt00_bfgs_armijo_frozen_exploratory_baseline', code+': protocol drift')
         if protocol is None:
             protocol = p
-            allowed = (BASE, BASE+CSA_VARIANTS[:2], BASE+CSA_VARIANTS, BASE+(FRAGMENT_RE,HEAVY_FRAGMENT_RE),
+            allowed = (BASE, BASE[:3]+(FEEDBACK_RE,), BASE+CSA_VARIANTS[:2], BASE+CSA_VARIANTS[:3], BASE+CSA_VARIANTS,
+                       BASE+(FRAGMENT_RE,HEAVY_FRAGMENT_RE), BASE+(FRAGMENT_RE,PARTIAL_RE),
                        EPOCHS, ISLAND_PANEL, ISLAND_PANEL[:-1], ISLAND_PANEL[:4], (*ISLAND_PANEL[:3],ISLANDS[6]),
-                       (ARMS[0],*PROPOSALS)) if local==128 else ((ARMS[0],MULTI_EPOCH_ARMS[1]),BASE)
+                       (ARMS[0],*LEGACY_PROPOSALS), (ARMS[0],ADAPTIVE_BFGS),
+                       (ARMS[0],'mc-stale-depth-v1',ADAPTIVE_BFGS), (ARMS[0],*PROPOSALS)) if local==128 else ((ARMS[0],MULTI_EPOCH_ARMS[1]),BASE)
             require(audit['arms'] in allowed, 'unrecognized contrast')
             panel = {arm:{} for arm in audit['arms']}
         require(p==protocol, code+': mixed protocols')
@@ -65,7 +67,7 @@ def summarize(panel, ids, baseline=None):
     for arm, rows in panel.items():
         control = (CROSSOVER_RE if arm in CSA_VARIANTS else MULTI_EPOCH_ARMS[1] if arm==E4_ANNEAL
                    else ARMS[0] if arm in EPOCHS or arm in PROPOSALS else 'coop_re8')
-        if arm == HEAVY_FRAGMENT_RE:
+        if arm in (HEAVY_FRAGMENT_RE,PARTIAL_RE):
             control = FRAGMENT_RE
         if ISLANDS[0] in panel:
             control = ISLAND_CONTROLS[ISLANDS.index(arm)] if arm in ISLANDS else arm
@@ -96,13 +98,20 @@ def summarize(panel, ids, baseline=None):
                 output['redistributed'] = sum(len(set((r.get('factorial_bank') or {}).get('hard_suffix',[])))>1
                                               for r in rows.values())
             output['nonsecond_donors'] = sum((r.get('factorial_bank') or {}).get('island_second_rank',0)>2 for r in rows.values())
+        if FEEDBACK_RE in panel:
+            for j,gap in enumerate((4,8,16)):
+                output[f'sweeps_{gap}'] = sum((r.get('factorial_bank') or {}).get('feedback_sweeps',[0]*3)[j]
+                                             for r in rows.values())
+            for k in ('exchange_attempts','exchange_accepts','cross_joint_evaluations'):
+                output[k] = sum((r.get('factorial_bank') or {}).get(k,0) for r in rows.values())
         if HEAVY_FRAGMENT_RE in panel:
             output['changed_cut'] = sum((r.get('factorial_bank') or {}).get('fragment_mask') !=
                                         (reference[k].get('factorial_bank') or {}).get('fragment_mask')
                                         for k,r in rows.items()) if arm==HEAVY_FRAGMENT_RE else 0
         if set(panel).intersection(PROPOSALS):
-            for field in PROPOSALS.values():
-                output[field] = sum(r.get('proposal_work',{}).get(field,0) for r in rows.values())
+            fields = PROPOSALS if ADAPTIVE_BFGS in panel else LEGACY_PROPOSALS
+            for field in fields.values():
+                output[field] = sum((r.get('proposal_work') or {}).get(field,0) for r in rows.values())
         for key in ('crossover_attempted','crossover_installed','crossover_evaluations','restart_skips',
                     'bank_restarts_applied','bank_underfill','fresh_restarts_applied','progress_skips'):
             output[key] = sum((r.get('factorial_bank') or {}).get(key,0) for r in rows.values())

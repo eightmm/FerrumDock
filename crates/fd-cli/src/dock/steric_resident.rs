@@ -295,6 +295,104 @@ impl ResidentExplorer for Explorer<'_> {
     }
 }
 
+/// Bound a historical slot-8 initialization discrepancy by replaying a
+/// fixed upload with progressively larger evaluation quotas. Each replay
+/// gets a fresh workspace, but keeps the same grid and the other 15 starts.
+/// A truncated solve exposes its returned best state, not every trial.
+#[cfg(test)]
+fn probe_initialization(prepared: &PreparedDock, grids: &GpuStericGrid) -> usize {
+    let cfg = &prepared.search_cfg;
+    assert_eq!(cfg.seed, 3042);
+    let ligand = build_cuda_ligand_desc(
+        &prepared.ligand,
+        &prepared.system,
+        prepared.cfg.scoring.profile(),
+    )
+    .unwrap();
+    let mut starts: [_; SLOTS] = resident_chain_starts(cfg, &prepared.system)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    // Earlier populations can diverge across builds and donate different
+    // poses to 0/4. Remove that confound only for this diagnostic control.
+    if std::env::var_os("FD_TEST_PREFIX_NO_CARRY").is_some() {
+        let mut original = cfg.clone();
+        original.initial_poses = None;
+        let raw = resident_chain_starts(&original, &prepared.system).unwrap();
+        for slot in [0, 4] {
+            starts[slot] = raw[slot].clone();
+        }
+    }
+    let bits = |pose: &fd_cuda::LocalOptPoseF32| {
+        pose.translation
+            .iter()
+            .chain(&pose.orientation)
+            .chain(&pose.torsions)
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    };
+    let input: Vec<_> = starts
+        .iter()
+        .flat_map(bits)
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let options = build_resident_chunk_options(cfg).unwrap();
+    eprintln!(
+        "prefix_input {} {}",
+        sha256_hex(&input),
+        grids.reference().ptx_source()
+    );
+    let mut differences = 0;
+    for cap in 1..=48 {
+        let mut baseline = None;
+        for repeat in 0..32 {
+            let mut epoch = GpuStericEpoch::new(
+                grids,
+                &ligand,
+                cfg.seed,
+                cfg.ligand_identity_hash,
+                &starts,
+                [cap; SLOTS],
+                options.local_opt,
+            )
+            .unwrap()
+            .with_search_limits(1, options.feasibility_tolerance)
+            .unwrap();
+            let run = epoch.advance_observed(0).unwrap();
+            assert_eq!(run.observations.len(), SLOTS);
+            let row = run.observations.iter().find(|o| o.slot == 8).unwrap();
+            assert_eq!((row.initialization, row.proposal), (Some(0), 0));
+            let s = &row.summary;
+            assert!((1..=cap).contains(&s.evaluations));
+            let energy = [
+                s.inter_energy,
+                s.intra_energy,
+                s.box_penalty,
+                s.total_energy,
+                s.gradient_norm,
+                s.max_box_violation,
+            ]
+            .map(f32::to_bits);
+            let work = [s.iterations, s.evaluations, s.line_search_steps, s.status];
+            let signature = (energy, work, row.accepted, row.pose.as_ref().map(bits));
+            if let Some(reference) = &baseline {
+                if reference != &signature {
+                    differences += 1;
+                    eprintln!("prefix_drift {cap} {repeat} {signature:?}");
+                }
+            } else {
+                eprintln!("prefix_reference {cap} {signature:?}");
+                baseline = Some(signature);
+            }
+        }
+    }
+    eprintln!(
+        "prefix_complete comparisons={} differences={differences}",
+        48 * 31
+    );
+    differences
+}
+
 #[cfg(test)]
 fn crossover_fixture(name: &str, cap: &str) -> PreparedDock {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -458,6 +556,17 @@ fn live_resident_re8_four_populations_recharge_elites() {
                 }
                 cfg.initial_poses = Some(starts);
                 prepared.search_cfg = cfg;
+                if name == "10gs"
+                    && carry == "novel"
+                    && epoch == 3
+                    && std::env::var_os("FD_TEST_PREFIX_PROBE").is_some()
+                {
+                    assert_eq!(
+                        probe_initialization(&prepared, grids),
+                        0,
+                        "initialization trace drift"
+                    );
+                }
                 if std::env::var_os("FD_TEST_POPULATION_TRACE").is_some() {
                     eprintln!("trace_begin {name} {carry} {epoch}");
                 }

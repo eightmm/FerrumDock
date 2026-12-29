@@ -9,6 +9,7 @@ pub enum ProposalPolicy {
     ParentPair,
     StaleDepth,
     RigidFirst,
+    AdaptiveBfgs,
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
@@ -17,6 +18,7 @@ pub struct ProposalWork {
     pub adjacent_pairs: usize,
     pub shortened_solves: usize,
     pub rigid_phase_proposals: usize,
+    pub adaptive_shortened_solves: usize,
 }
 
 struct Progress {
@@ -24,11 +26,19 @@ struct Progress {
     stale: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SolveStatus {
+    Unobserved,
+    Converged,
+    NonConverged,
+}
+
 pub(super) struct Controller {
     policy: ProposalPolicy,
     scales: Vec<f64>,
     parents: Vec<u32>,
     progress: Vec<Progress>,
+    last_solve: Vec<SolveStatus>,
     work: ProposalWork,
 }
 
@@ -98,7 +108,27 @@ impl Controller {
                 }
                 (budget, false)
             }
+            ProposalPolicy::AdaptiveBfgs => {
+                // Adapt per-proposal BFGS cap from the chain's observed prior
+                // solve convergence/termination. Initialization stays full and
+                // remaining quota is never increased.
+                if self.last_solve[id] == SolveStatus::NonConverged {
+                    let cap = budget.min(cfg.local_opt.max_evaluations.div_ceil(2));
+                    self.work.adaptive_shortened_solves += usize::from(cap < budget);
+                    return (cap, false);
+                }
+                (budget, false)
+            }
             _ => (budget, false),
+        }
+    }
+
+    pub(super) fn observe_solve(&mut self, id: usize, termination: Option<LocalTermination>) {
+        if let Some(slot) = self.last_solve.get_mut(id) {
+            *slot = match termination {
+                Some(LocalTermination::GradientConverged) => SolveStatus::Converged,
+                _ => SolveStatus::NonConverged,
+            };
         }
     }
 
@@ -149,6 +179,7 @@ pub fn run_proposal_control<E: PoseSearchEvaluator + ?Sized>(
         scales: vec![],
         parents: vec![],
         progress: vec![],
+        last_solve: vec![],
         work: ProposalWork::default(),
     };
     match policy {
@@ -181,6 +212,11 @@ pub fn run_proposal_control<E: PoseSearchEvaluator + ?Sized>(
                 )));
             }
         }
+        ProposalPolicy::AdaptiveBfgs => {
+            controller
+                .last_solve
+                .resize(cfg.num_chains, SolveStatus::Unobserved);
+        }
     }
     let layout = McTaskLayout {
         active_torsions: eval.active_torsions(),
@@ -212,6 +248,7 @@ mod tests {
                 best: f64::INFINITY,
                 stale: 0,
             }],
+            last_solve: vec![SolveStatus::Unobserved],
             work: ProposalWork::default(),
         }
     }
@@ -298,5 +335,148 @@ mod tests {
         assert_eq!(c.prepare(&cfg, 0, &chain, 128), (128, true));
         chain.remaining_quota = 200;
         assert_eq!(c.prepare(&cfg, 0, &chain, 128), (128, false));
+    }
+
+    #[test]
+    fn adaptive_bfgs_uses_observed_termination_not_stale_count() {
+        let mut c = controller(ProposalPolicy::AdaptiveBfgs);
+        let cfg = config();
+        let chain = ChainState {
+            initialized: true,
+            walker: WalkerState {
+                pose: Pose::identity(0),
+                energy: PoseEnergy::default(),
+                feasible: true,
+                id: 0,
+            },
+            remaining_quota: 201,
+            unresolved_evaluations: 0,
+        };
+        // Unobserved and repeated GradientConverged stay at full cap even
+        // without energy improvement (unlike StaleDepth).
+        assert_eq!(c.prepare(&cfg, 0, &chain, 128), (128, false));
+        for _ in 0..8 {
+            c.observe_solve(0, Some(LocalTermination::GradientConverged));
+            assert_eq!(c.prepare(&cfg, 0, &chain, 128), (128, false));
+        }
+        assert_eq!(c.work.adaptive_shortened_solves, 0);
+
+        // Non-converged terminations and errors shorten the next solve.
+        for term in [
+            Some(LocalTermination::MaximumEvaluations),
+            Some(LocalTermination::MaximumIterations),
+            Some(LocalTermination::BestStateNotConverged),
+            Some(LocalTermination::LineSearchFailed),
+            None,
+        ] {
+            c.observe_solve(0, term);
+            assert_eq!(c.prepare(&cfg, 0, &chain, 128), (64, false));
+        }
+        assert_eq!(c.work.adaptive_shortened_solves, 5);
+
+        // Remaining quota smaller than the shortened cap is never increased
+        // and does not count as shortened.
+        assert_eq!(c.prepare(&cfg, 0, &chain, 17), (17, false));
+        assert_eq!(c.work.adaptive_shortened_solves, 5);
+
+        // Observing GradientConverged restores the full cap immediately.
+        c.observe_solve(0, Some(LocalTermination::GradientConverged));
+        assert_eq!(c.prepare(&cfg, 0, &chain, 128), (128, false));
+        assert_eq!(c.work.adaptive_shortened_solves, 5);
+    }
+
+    #[test]
+    fn adaptive_bfgs_run_keeps_full_init_and_conserves_quota() {
+        use std::cell::RefCell;
+
+        struct ScriptedEvaluator {
+            script: Vec<(usize, LocalTermination)>,
+            seen_budgets: RefCell<Vec<usize>>,
+        }
+
+        impl PoseSearchEvaluator for ScriptedEvaluator {
+            fn active_torsions(&self) -> usize {
+                0
+            }
+
+            fn heavy_atom_indices(&self) -> &[usize] {
+                &[0]
+            }
+
+            fn evaluate_pose(&self, _pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+                unreachable!("optimize_batch_counted handles all solves")
+            }
+
+            fn optimize_batch_counted(
+                &self,
+                starts: &[Pose],
+                _local_opt: &LocalOptConfig,
+                max_evaluations_per_start: &[usize],
+            ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
+                let mut seen = self.seen_budgets.borrow_mut();
+                let mut out = Vec::with_capacity(starts.len());
+                for (pose, &budget) in starts.iter().zip(max_evaluations_per_start) {
+                    let idx = seen.len();
+                    seen.push(budget);
+                    let (want_spend, term) = self
+                        .script
+                        .get(idx)
+                        .copied()
+                        .unwrap_or((budget, LocalTermination::GradientConverged));
+                    let spent = want_spend.min(budget);
+                    let outcome = LocalOptOutcome {
+                        pose: pose.clone(),
+                        energy: PoseEnergy {
+                            search_objective: -(idx as f64),
+                            ..PoseEnergy::default()
+                        },
+                        atom_coords: vec![Vec3::new(5., 5., 5.)],
+                        gradient_norm: if term == LocalTermination::GradientConverged {
+                            0.0
+                        } else {
+                            1.0
+                        },
+                        iterations: spent.min(1),
+                        evaluations: spent,
+                        termination: term,
+                    };
+                    out.push(CountedLocalOptResult::complete(
+                        Ok(outcome),
+                        LocalOptWork::joint(spent),
+                    ));
+                }
+                Ok(out)
+            }
+        }
+
+        let eval = ScriptedEvaluator {
+            // Init (full 128, hits MaxEval -> spends 128, remaining 172),
+            // Proposal 1 (shortened 64, converges in 20 -> remaining 152),
+            // Proposal 2 (restored 128, hits MaxIter -> spends 128, remaining 24),
+            // Proposal 3 (budget 24 < 64 -> keeps 24, spends 24, remaining 0).
+            script: vec![
+                (128, LocalTermination::MaximumEvaluations),
+                (20, LocalTermination::GradientConverged),
+                (128, LocalTermination::MaximumIterations),
+                (24, LocalTermination::GradientConverged),
+            ],
+            seen_budgets: RefCell::new(Vec::new()),
+        };
+        let kin =
+            MolecularKinematics::new(vec![Vec3::new(5., 5., 5.)], Vec3::default(), vec![]).unwrap();
+        let mut cfg = config();
+        cfg.proposals_per_chain = 10;
+        let (res, work) =
+            run_proposal_control(&eval, &cfg, &kin, ProposalPolicy::AdaptiveBfgs, None).unwrap();
+        assert_eq!(*eval.seen_budgets.borrow(), vec![128, 64, 128, 24]);
+        assert_eq!(res.work.joint_evaluations, 300);
+        assert!(res.work.joint_evaluations <= cfg.max_total_evaluations.unwrap());
+        assert_eq!(
+            work,
+            ProposalWork {
+                adaptive_shortened_solves: 1,
+                ..ProposalWork::default()
+            }
+        );
     }
 }

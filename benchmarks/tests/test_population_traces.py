@@ -8,6 +8,20 @@ import population_traces as pt
 
 
 class PopulationTraces(unittest.TestCase):
+    def test_prefix_validates_bits_work_and_pose_dimensions(self):
+        import initial_prefix as probe
+        def row(energy=0,n=23,calls=1):
+            return f'prefix_reference 1 ({[energy]*6}, [0, {calls}, 0, 2], true, Some({[0]*n}))'
+        self.assertEqual(probe.decode(row())[0],1)
+        for bad in (row(0x7f800000),row(2**32),row(n=22),row(calls=2)):
+            with self.assertRaises(ValueError):
+                probe.decode(bad)
+        def series(x):
+            return 'upload',{i:probe.decode(row(x))[1] for i in range(1,49)}
+        first = next(probe.compare(series(0),series(1<<31)))
+        self.assertEqual(first['total_base'],first['total_probe'])
+        self.assertFalse(first['total_equal'])
+
     def test_first_record_and_shorter_runs(self):
         a = ('s',['observed 3 0 a','observed 1 4 b'],'z')
         self.assertEqual(pt.first_difference(a,a)[0],'equal')

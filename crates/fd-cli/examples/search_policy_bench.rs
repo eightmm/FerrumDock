@@ -103,9 +103,11 @@ const NATIVE_CSA_CHUNK_ROUNDS: usize = 8;
 enum ReChange {
     Every(usize),
     Stalled,
+    Feedback,
     Crossover,
     Fragment,
     HeavyFragment,
+    PartialRestart,
     AdaptiveRestart,
     SoftPercent([u8; 3]),
     TemperatureTenths(u8),
@@ -116,9 +118,11 @@ const RE_ARMS: &[(&str, ReChange)] = &[
     ("coop_re16", ReChange::Every(16)),
     ("coop_re32", ReChange::Every(32)),
     ("coop_stalled_re8", ReChange::Stalled),
+    ("coop_feedback_re8", ReChange::Feedback),
     ("coop_csa_re8", ReChange::Crossover),
     ("coop_fragment_re8", ReChange::Fragment),
     ("coop_heavy_fragment_re8", ReChange::HeavyFragment),
+    ("coop_partial_re8", ReChange::PartialRestart),
     ("coop_restart_re8", ReChange::AdaptiveRestart),
     ("coop_re2", ReChange::Every(2)),
     ("coop_re4", ReChange::Every(4)),
@@ -162,6 +166,7 @@ impl Arm {
             "mc_parent_pair" => Ok(Self::Proposal(ProposalPolicy::ParentPair)),
             "mc_stale_depth" => Ok(Self::Proposal(ProposalPolicy::StaleDepth)),
             "mc_rigid_first" => Ok(Self::Proposal(ProposalPolicy::RigidFirst)),
+            "mc_adaptive_bfgs" => Ok(Self::Proposal(ProposalPolicy::AdaptiveBfgs)),
             "mc_checkpoint_continue" => Ok(Self::Checkpoint(CheckpointPolicy::Continue)),
             "mc_checkpoint_fresh" => Ok(Self::Checkpoint(CheckpointPolicy::Fresh)),
             "mc_checkpoint_energy" => Ok(Self::Checkpoint(CheckpointPolicy::Energy)),
@@ -207,6 +212,7 @@ impl Arm {
             Self::Proposal(ProposalPolicy::ParentPair) => "mc-parent-pair-v1",
             Self::Proposal(ProposalPolicy::StaleDepth) => "mc-stale-depth-v1",
             Self::Proposal(ProposalPolicy::RigidFirst) => "mc-rigid-first-v1",
+            Self::Proposal(ProposalPolicy::AdaptiveBfgs) => "mc-adaptive-bfgs-v1",
             Self::Checkpoint(CheckpointPolicy::Continue) => "mc_checkpoint_continue",
             Self::Checkpoint(CheckpointPolicy::Fresh) => "mc_checkpoint_fresh",
             Self::Checkpoint(CheckpointPolicy::Energy) => "mc_checkpoint_energy",
@@ -285,6 +291,7 @@ struct Options {
     grid_threads: usize,
     cuda_device_ordinal: Option<i32>,
     matched_lga: bool,
+    coarse_prefix: bool,
     capture_hard_pool: bool,
     prepared_ladders: usize,
     elite_frames: Option<PathBuf>,
@@ -293,6 +300,14 @@ struct Options {
 }
 
 impl Options {
+    fn spacing(&self) -> f64 {
+        if self.coarse_prefix {
+            0.75
+        } else {
+            GRID_SPACING
+        }
+    }
+
     fn parse() -> AnyResult<Option<Self>> {
         Self::parse_args(std::env::args().skip(1))
     }
@@ -319,6 +334,7 @@ impl Options {
             output: None,
             prepared_ladders: 0,
             elite_frames: None,
+            coarse_prefix: false,
             source_revision: "unspecified".into(),
         };
         let mut explicit_eval_budgets = false;
@@ -333,13 +349,14 @@ impl Options {
                      OR --time-budgets-ms 500,2000 --time-eval-cap 4194304\n\
                      --fixtures PATH --grid-threads 1 --output FILE\n\
                      --source-revision COMMIT\n\
+                     --coarse-prefix (0.75 A CPU bank with --prepared-ladders 2, no incoming frames)\n\
                      --capture-hard-pool (CPU bank or legacy MC; saves coordinates and post-search direct scores)\n\
                      --prepared-ladders 2|4 (CPU bank capture; retain input torsions for 8 or 16 starts)\n\
                      --elite-frames FILE (one prepared CPU fixture, hard slots 0 and 4 only)\n\
                      Default arms: mc,lga,csa. Replica comparison:\n\
                      --arms mc,lga,csa,rebh_noswap,rebh_swap,rebh_r2_noswap,rebh_r2_swap\n\
                      CPU MC checkpoint comparison (evaluation or search-time budgets):\n\
-                     --arms mc,mc_lever,mc_parent_pair,mc_stale_depth,mc_rigid_first\n\
+                     --arms mc,mc_lever,mc_parent_pair,mc_stale_depth,mc_rigid_first,mc_adaptive_bfgs\n\
                      --arms mc,mc_multi_epoch_e3_csa,mc_multi_epoch_e4_csa,mc_multi_epoch_e4_anneal\n\
                      --arms mc_checkpoint_continue,mc_checkpoint_fresh,mc_checkpoint_energy,mc_checkpoint_csa\n\
                      Standalone steric bank factorial comparison, fixed evaluation budgets only:\n\
@@ -347,8 +364,8 @@ impl Options {
                      --arms factorial_h0,factorial_h1,factorial_s0,factorial_s1\n\
                      Append ,steric-cooperative-v1 to compare checkpoint promotion against S1.\n\
                      With both controls, append ,coop_re8,coop_re16,coop_re32 for research-only exchange.\n\
-                     With coop_csa_re8: coop_fragment_re8,coop_restart_re8,coop_heavy_fragment_re8.\n\
-                     With coop_re8: coop_csa_re8,coop_stalled_re8,coop_re2,coop_re4,coop_re8_weak,coop_re8_strong,\n\
+                     With coop_csa_re8: coop_fragment_re8,coop_restart_re8,coop_heavy_fragment_re8,coop_partial_re8.\n\
+                     With coop_re8: coop_csa_re8,coop_stalled_re8,coop_feedback_re8,coop_re2,coop_re4,coop_re8_weak,coop_re8_strong,\n\
                      coop_re8_nonlinear,coop_re8_cold,coop_re8_hot (one change per arm).\n\
                      Native CUDA CSA, fixed evaluation budgets only:\n\
                      --arms native_csa --cuda-device-ordinal 0\n\
@@ -361,6 +378,13 @@ impl Options {
                      an incomplete initialization remains a reported failure. Existing output files are rejected."
                 );
                 return Ok(None);
+            }
+            if key == "--coarse-prefix" {
+                if o.coarse_prefix {
+                    return Err("duplicate --coarse-prefix".into());
+                }
+                o.coarse_prefix = true;
+                continue;
             }
             if key == "--capture-hard-pool" {
                 if std::mem::replace(&mut o.capture_hard_pool, true) {
@@ -441,7 +465,10 @@ impl Options {
                 a,
                 Arm::Exchange(
                     _,
-                    ReChange::Fragment | ReChange::HeavyFragment | ReChange::AdaptiveRestart
+                    ReChange::Fragment
+                        | ReChange::HeavyFragment
+                        | ReChange::PartialRestart
+                        | ReChange::AdaptiveRestart
                 )
             )
         }) && !o.arms.iter().any(|a| a.name() == "coop_csa_re8")
@@ -490,6 +517,11 @@ impl Options {
         let arms: BTreeSet<_> = o.arms.iter().copied().collect();
         if o.elite_frames.is_some() && (o.prepared_ladders == 0 || o.complexes.len() != 1) {
             return Err("--elite-frames needs one complex and --prepared-ladders".into());
+        }
+        if o.coarse_prefix && (o.prepared_ladders != 2 || o.elite_frames.is_some()) {
+            return Err(
+                "--coarse-prefix requires --prepared-ladders 2 and no incoming frames".into(),
+            );
         }
         if o.prepared_ladders != 0
             && (!o.capture_hard_pool || !o.has_factorial_arms() || o.cuda_device_ordinal.is_some())
@@ -887,7 +919,7 @@ impl Fixture {
                     &system,
                     &receptor.provenance.input_sha256,
                     &receptor.provenance.typing_policy,
-                    GRID_SPACING,
+                    options.spacing(),
                     ScoringProfileId::Vina,
                     options.grid_threads,
                 )?;
@@ -2572,7 +2604,10 @@ fn run_one(
             )
         } else if let Arm::Exchange(
             _,
-            change @ (ReChange::Fragment | ReChange::HeavyFragment | ReChange::AdaptiveRestart),
+            change @ (ReChange::Fragment
+            | ReChange::HeavyFragment
+            | ReChange::PartialRestart
+            | ReChange::AdaptiveRestart),
         ) = spec.arm
         {
             use fd_optim::mc_search::steric_bank::{run_crossover_ablation, CrossoverMode};
@@ -2580,6 +2615,8 @@ fn run_one(
                 CrossoverMode::Fragment(&f.system.kinematics)
             } else if matches!(change, ReChange::HeavyFragment) {
                 CrossoverMode::HeavyFragment(&f.system.kinematics)
+            } else if matches!(change, ReChange::PartialRestart) {
+                CrossoverMode::PartialRestart(&f.system.kinematics)
             } else {
                 CrossoverMode::StalledRestarts
             };
@@ -2592,11 +2629,14 @@ fn run_one(
                 &capture,
                 Some(&cancel),
             )
-        } else if let Arm::Exchange(_, change @ (ReChange::Stalled | ReChange::Crossover)) =
-            spec.arm
+        } else if let Arm::Exchange(
+            _,
+            change @ (ReChange::Stalled | ReChange::Feedback | ReChange::Crossover),
+        ) = spec.arm
         {
             let run = match change {
                 ReChange::Crossover => run_steric_cooperative_crossover_re8,
+                ReChange::Feedback => fd_optim::mc_search::steric_bank::run_feedback_re8,
                 _ => run_steric_cooperative_stalled_re8,
             };
             run(handles, &promotion, &cfg, &valid, &capture, Some(&cancel))
@@ -3087,6 +3127,12 @@ fn run_one(
                 fb.number("restart_skips", skips);
             }
         }
+        if let Some(counts) = diag.detail.feedback_sweeps {
+            fb.raw(
+                "feedback_sweeps",
+                array(counts.into_iter().map(|v| v.to_string())),
+            );
+        }
         if let Some(skips) = diag.progress_skips {
             fb.number("progress_skips", skips);
         }
@@ -3119,6 +3165,9 @@ fn run_one(
         info.number("adjacent_pairs", w.adjacent_pairs);
         info.number("shortened_solves", w.shortened_solves);
         info.number("rigid_phase_proposals", w.rigid_phase_proposals);
+        if spec.arm == Arm::Proposal(ProposalPolicy::AdaptiveBfgs) {
+            info.number("adaptive_shortened_solves", w.adaptive_shortened_solves);
+        }
         j.raw("proposal_work", info.finish());
     }
     if let Some(diag) = &multi_epoch_diag {
@@ -3439,7 +3488,7 @@ fn run(options: Options) -> AnyResult<()> {
     if cuda.is_none() {
         header.number("grid_threads", options.grid_threads);
     }
-    header.float("grid_spacing_angstrom", GRID_SPACING);
+    header.float("grid_spacing_angstrom", options.spacing());
     header.number("top_k", MODES);
     header.float("cluster_cutoff_angstrom", CLUSTER_CUTOFF);
     header.float("success_rmsd_angstrom", SUCCESS_RMSD);
@@ -4139,9 +4188,10 @@ mod tests {
         let exchange = RE_ARMS.iter().map(|&(name, _)| {
             let baseline = match name {
                 "coop_re8" => "",
-                "coop_fragment_re8" | "coop_heavy_fragment_re8" | "coop_restart_re8" => {
-                    ",coop_re8,coop_csa_re8"
-                }
+                "coop_fragment_re8"
+                | "coop_heavy_fragment_re8"
+                | "coop_partial_re8"
+                | "coop_restart_re8" => ",coop_re8,coop_csa_re8",
                 _ => ",coop_re8",
             };
             format!("{name}{baseline},{STERIC_COOPERATIVE_V1},factorial_s1")
@@ -4246,6 +4296,7 @@ mod tests {
                                 ReChange::Crossover
                                     | ReChange::Fragment
                                     | ReChange::HeavyFragment
+                                    | ReChange::PartialRestart
                                     | ReChange::AdaptiveRestart
                             )
                         )
@@ -4316,6 +4367,7 @@ mod tests {
             output: None,
             prepared_ladders: 0,
             elite_frames: None,
+            coarse_prefix: false,
             source_revision: "test".into(),
         };
         let mut prefixes = BTreeSet::new();
@@ -4559,6 +4611,69 @@ mod tests {
             "--prepared-ladders 1 --capture-hard-pool --arms factorial_s1",
         ] {
             assert!(Options::parse_args(args.split_whitespace().map(str::to_owned)).is_err());
+        }
+    }
+
+    #[test]
+    fn coarse_grid_is_opt_in_and_requires_prepared_prefix() {
+        let parse = |line: &str| Options::parse_args(line.split_whitespace().map(str::to_string));
+        assert_eq!(parse("").unwrap().unwrap().spacing(), 0.375);
+        assert!(parse("--coarse-prefix").is_err());
+        let args = "--arms factorial_s1 --capture-hard-pool --prepared-ladders 2 --coarse-prefix";
+        assert_eq!(parse(args).unwrap().unwrap().spacing(), 0.75);
+        assert!(parse(&format!("{args} --coarse-prefix")).is_err());
+        assert!(parse(&format!("{args} --elite-frames f")).is_err());
+    }
+
+    #[test]
+    fn adaptive_bfgs_proposal_arm_requires_fixed_cap_cpu_mc_control() {
+        let defaults = Options::parse_args(std::iter::empty()).unwrap().unwrap();
+        assert_eq!(defaults.arms, LEGACY_ARMS);
+
+        let opts = Options::parse_args(
+            ["--arms", "mc,mc_adaptive_bfgs"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            opts.arms,
+            vec![Arm::Mc, Arm::Proposal(ProposalPolicy::AdaptiveBfgs)]
+        );
+        assert_eq!(opts.arms[1].name(), "mc-adaptive-bfgs-v1");
+
+        let paired = Options::parse_args(
+            ["--arms", "mc,mc_stale_depth,mc_adaptive_bfgs"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            paired.arms,
+            vec![
+                Arm::Mc,
+                Arm::Proposal(ProposalPolicy::StaleDepth),
+                Arm::Proposal(ProposalPolicy::AdaptiveBfgs),
+            ]
+        );
+
+        for bad in [
+            vec!["--arms", "mc_adaptive_bfgs"],
+            vec!["--arms", "mc,mc_adaptive_bfgs", "--time-budgets-ms", "500"],
+            vec![
+                "--arms",
+                "mc,mc_adaptive_bfgs",
+                "--cuda-device-ordinal",
+                "0",
+            ],
+            vec!["--arms", "mc,lga,mc_adaptive_bfgs"],
+        ] {
+            assert!(
+                Options::parse_args(bad.into_iter().map(String::from)).is_err(),
+                "expected rejection"
+            );
         }
     }
 

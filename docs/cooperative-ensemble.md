@@ -535,3 +535,111 @@ cargo build --release --locked --offline -p fd-cli --example cooperative_refine
 Private evidence: `coop-main-20261229/ch41-{64,192}-{dev,held_out}`,
 `cluster41-{dev,held_out}-{3,4}`, `direct42-{dev,held_out}-{1,2}`. Direct
 example SHA-256 `9e253f0b648b57bbb2d8cbf479be640912807bd084f672d302a4fdb0ac47a7f2`.
+
+## Cooperative follow-up (2026-12-29)
+
+Research only, based on `db51e87c` plus the experimental diff. No changes to
+production defaults or bundled PTX. Private evidence under
+`data/local/coop-next-20261229/`. Panels use the same 82 dev and 39 exposed
+held targets, seeds 42–46, 32,768 search calls **cap**, local 128. The rows
+below are separate paired comparisons, not a ranking across controllers.
+Intervals resample targets with all seeds, 10,000 draws, seed 20261226;
+no correction for multiple comparisons. Parallel CPU timings do not
+establish a speedup.
+
+### CH45, CH50/54, CH53: CPU controller comparisons
+
+|treatment vs control|dev Top-1/9 control → treatment|exposed held Top-1/9|
+|---|---|---|
+|adaptive BFGS vs MC|149/216 → 140/200|76/100 → 69/89|
+|partial restart vs fragment RE8|168/227 → 168/228|84/111 → 83/110|
+|feedback vs RE8|163/224 → 161/225|84/111 → 87/113|
+
+Zero unequal measured-call pairs in these contrasts. CH45 leaves init full,
+then halves the next proposal cap after anything other than gradient
+convergence (including errors); 275,429/132,341 shortened solves. This
+aggressive rule does not distinguish a promising truncated solve from a
+failed one. CH50/54 uses the prepared joint-balanced proper subtree, but
+injects the slot's fresh torsions into a bank parent instead of borrowing
+from another parent. It is a decomposition control, not independent fragment
+docking. CH53 adjusts the next gap only: at least four attempts with ≤25%
+acceptance → 16, ≥75% → 4, otherwise 8. Sweeps after gaps 4/8/16:
+274/1175/4 dev, 140/539/4 held. Held Top-9 difference CI −1.03 to +3.08 pp.
+Use `cooperative_wave.py` then `cooperative_panel.py --by-flexibility`;
+`adapt-*`, `partial2-*`, `re-*` contain commands, exits, binary and seals.
+First partial launcher left an empty directory; fresh run `partial2` passed.
+
+### CH46–49, CH51–52, CH55–56: conformers and migration
+
+`conformer_width.py` follows the hybrid trajectory of the sealed CH34
+prefixes to at most 32. Stop on exhaustion or ≥95% coverage, complete
+coverage within 3 kcal/mol of the floor and next novelty ≤0.25. No suffix
+or crystal information in decisions. Fixed 8/16/32 vs adaptive selected
+556/1013/1783/1657 centers dev and 272/477/827/772 held. Mean per-target
+prefix coverage held 61.59/72.98/82.80/82.80%; dev 59.73/74.45/86.33/86.33%.
+Coverage of sampled geometries is not docking recall or a new pharmacophore
+model. The general preparation caps are unchanged.
+
+Two-stage CSA+RE8, hard direct ranking and symmetry-aware 2 Å suppression:
+
+|policy vs reference|dev Top-1/9/pool|held Top-1/9/pool|
+|---|---|---|
+|surface vs spread|147/217/243 → 148/213/241|80/111/116 → 81/111/116|
+|0.75 Å prefix vs 0.375 Å|151/220/249 → 149/208/238|83/110/116 → 82/109/114|
+|adaptive radius vs migration|151/220/249 → 152/220/251|83/110/116 → 83/111/116|
+|balanced vs migration|151/220/249 → 153/220/251|83/110/116 → 83/113/117|
+
+`cooperative_donors.py` surface keeps ≥90% of maximum frame separation then
+maximizes the worse proximity score. Radius tries 3/2/1 Å to admit a
+second donor within 2 kcal/mol of the leader. Balanced keeps the leader,
+considers ranks 2–4 within 2 kcal/mol of rank 2 and maximizes contact
+Jaccard distance plus d/(d+2) for symmetry RMSD d. Held Top-9 CI [0,3.59]
+pp, dev [−0.98,0.98]. `coarse_prefix.py` keeps the second grid fine and
+rechecks the original fine-prefix pool. One held effort mismatch, total
+6,388,895 → 6,388,029. Other table rows match search calls, not post-search
+calls. `contact_budget.py` retains first-half fingerprints and routes the
+second half to a different conformer only below structure/contact diversity
+thresholds. 33,406/16,551 contact probes, **zero** diverse routes across
+605 trials; no evidence of adaptive benefit. This CPU replay is not a
+persistent device archive. Replays matched trials and summary CSVs.
+
+### CH43: PB2 fixed prepared CPU diagnostic
+
+`cooperative_pb.py prepare LOCAL FIXTURES`, then `launch FIXTURES BINARY RAW
+--digest INPUT_SHA`, `report FIXTURES RAW CSV --digest RUN_SHA` (digests
+printed on preparation/launch). Q23 native holo box, one prepared start
+structure per target, 16 randomized starts per seed. Map start heavy atom
+serials to reference with the existing chiral identity gate. The five known
+mismatches remain 25 misses per arm. 303 × 5 × 5 runs complete; no run
+failures. 49,641,783 measured calls per arm. Binary SHA-256
+`8f4360383a518260da0d38bf94bfdb404045ffe6da14162fa56ff0bc5479ae04`.
+
+|arm|Top-1/9 out of 1,540 (1,515 mapped)|≥8 torsions, 680 mapped|
+|---|---|---|
+|factorial S1|584/845|203/278|
+|steric v1|585/850|208/280|
+|RE8|577/846|207/284|
+|CSA+RE8|581/859|207/288|
+|feedback|573/844|203/283|
+
+CSA+RE8 vs RE8, identity subset: Top-9 +0.86 pp [−0.07,1.85], 29 gains
+and 16 losses, no effort differences. Flexible subset +0.59 [−0.74,1.91].
+These are **direct retained-graph** common-output hits, not chiral symmetry
+RMSD, PB-valid, Joint, or an independent quality qualification. Do not
+compare with the GPU G1 results. Full CH43 and production CH44 remain open.
+
+### CH33: initialization probe and screen failure
+
+`FD_TEST_PREFIX_PROBE=1 FD_TEST_PREFIX_NO_CARRY=1` with the ignored
+four-population test replays 10GS seed 3042 slot 8 initialization over caps
+1–48, 32 fresh workspaces each. `initial_prefix.py` compares float bits.
+Removing earlier donations to 0/4 gives identical uploads across stock and
+private ordered builds. Three processes per build: first returned pose
+change at cap 8 (component 21, one ULP), inter/intra also differ; total and
+gradient norm at 15, box violation at 16, work at 32 (288 vs 287). Not the
+first differing instruction, not a reproduction of historical same-build
+drift. A separate live stock screen test failed exact ledger agreement on
+`mixed-256-device-split/task-129`, −3.630882 vs −3.630971 (`cli.log`).
+The test also reverses task order and changes device budget; cause unknown.
+Three isolated repeats passed, as did two resident RE8 tests. Keep the
+original failure and exact comparison; no promotion.

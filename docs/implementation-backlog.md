@@ -350,6 +350,16 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### Cooperative search follow-up — 2026-12-29
+
+[CH33, CH43 and CH45–56 research controls](cooperative-ensemble.md#cooperative-follow-up-2026-12-29):
+PB2 CPU retained-graph Top-9 was 846→859/1,515 for RE8→CSA+RE8,
+29 gains and 16 losses. All five unresolved identities still count as misses
+on 1,540. This is not a symmetry/PoseBusters or production GPU comparison.
+No default change. Investigate the new mixed-width CUDA ledger mismatch,
+then qualify repeatability, independent quality, time, and recovery before
+CH44. CH52/55 is a first-half CPU replay, not a persistent GPU archive.
+
 ### Cooperative depth and final-stage controls — 2026-12-29
 
 [CH41–42](cooperative-ensemble.md#local-depth-and-hard-refinement-ch4142-2026-12-29):

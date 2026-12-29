@@ -163,6 +163,8 @@ pub struct StericWork {
     pub island_second_rank: Option<usize>,
     /// CH39 suffix after optional redistribution, ordered by hard slot.
     pub hard_suffix: Option<[usize; 4]>,
+    /// CH53: completed exchange sweeps following gaps of 4, 8 or 16 rounds.
+    pub feedback_sweeps: Option<[usize; 3]>,
     /// Infeasible or invalid fresh poses counted in the legacy MC rejection total.
     pub fresh_restarts_rejected: usize,
     pub fresh_restarts_failed_local: usize,
@@ -588,6 +590,7 @@ enum BankPolicy<'a> {
     Cooperative,
     Fixed(std::num::NonZeroUsize),
     Stalled8,
+    Feedback8,
     Crossover8(CrossoverMode<'a>),
 }
 
@@ -692,6 +695,10 @@ pub enum CrossoverMode<'a> {
     Fragment(&'a fd_core::MolecularKinematics),
     /// CH40: balance the cut by prepared moving heavy atoms, not joint count.
     HeavyFragment(&'a fd_core::MolecularKinematics),
+    /// CH50+54: replace only a distal subtree of a bank parent with random
+    /// fresh torsions per slot, retaining the parent rigid frame and other
+    /// torsions.
+    PartialRestart(&'a fd_core::MolecularKinematics),
     StalledRestarts,
 }
 
@@ -743,6 +750,19 @@ fn reciprocal_children(a: &Pose, b: &Pose, mask: Option<u64>) -> Option<[Pose; 2
         (a.torsions != b.torsions)
             .then(|| [crate::csa::crossover(a, b), crate::csa::crossover(b, a)])
     }
+}
+
+fn partial_restart_child(parent: &Pose, fresh: &Pose, mask: u64) -> Option<Pose> {
+    if mask == 0 {
+        return None;
+    }
+    let mut child = parent.clone();
+    for (i, (dst, &src)) in child.torsions.iter_mut().zip(&fresh.torsions).enumerate() {
+        if mask & (1u64 << i) != 0 {
+            *dst = src;
+        }
+    }
+    (child.torsions != parent.torsions).then_some(child)
 }
 
 /// RE/8 with reciprocal CSA children instead of the two fresh checkpoint starts.
@@ -812,6 +832,42 @@ pub fn run_steric_cooperative_stalled_re8(
     )
 }
 
+/// CPU-only feedback controller. Adjust the proposal gap, never lambdas,
+/// temperature, quotas, stream identities or the acceptance formula.
+pub fn run_feedback_re8(
+    evaluators: [&dyn PoseSearchEvaluator; WIDTH],
+    promotion: &dyn PoseSearchEvaluator,
+    search: &SearchConfig,
+    geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    observe_hard: &dyn Fn(&CandidatePose),
+    cancel: Option<&AtomicBool>,
+) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
+    run_steric_bank_policy(
+        evaluators,
+        promotion,
+        search,
+        BankPolicy::Feedback8,
+        geometry_valid,
+        observe_hard,
+        &mut LineageTracker::off(),
+        cancel,
+        None,
+    )
+}
+
+fn feedback_gap(attempts: usize, accepts: usize) -> usize {
+    // A sweep has at most eight disjoint pairs. Avoid extrapolating from tails.
+    if attempts < 4 {
+        8
+    } else if 4 * accepts <= attempts {
+        16
+    } else if 4 * accepts >= 3 * attempts {
+        4
+    } else {
+        8
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_steric_bank_policy(
     evaluators: [&dyn PoseSearchEvaluator; WIDTH],
@@ -843,6 +899,7 @@ fn run_steric_bank_policy(
         ),
         BankPolicy::Cooperative => (StericBankCell::StericBank, true, 0, None),
         BankPolicy::Fixed(n) => (StericBankCell::StericBank, true, n.get(), None),
+        BankPolicy::Feedback8 => (StericBankCell::StericBank, true, 8, None),
         BankPolicy::Stalled8 => (StericBankCell::StericBank, true, 8, Some(0)),
         BankPolicy::Crossover8(_) => (StericBankCell::StericBank, true, 8, None),
     };
@@ -913,12 +970,17 @@ fn run_steric_bank_policy(
             match mode {
                 CrossoverMode::Whole => (),
                 CrossoverMode::StalledRestarts => work.restart_skips = Some(0),
-                CrossoverMode::Fragment(kin) | CrossoverMode::HeavyFragment(kin) => {
+                CrossoverMode::Fragment(kin)
+                | CrossoverMode::HeavyFragment(kin)
+                | CrossoverMode::PartialRestart(kin) => {
                     work.fragment_mask = kin
                         .fragment_tree_indices()
                         .filter(|(p, _)| p.len() == torsions)
                         .and_then(|(p, _)| {
-                            if matches!(mode, CrossoverMode::Fragment(_)) {
+                            if matches!(
+                                mode,
+                                CrossoverMode::Fragment(_) | CrossoverMode::PartialRestart(_)
+                            ) {
                                 return fragment_mask(p);
                             }
                             if heavy
@@ -955,6 +1017,7 @@ fn run_steric_bank_policy(
         search_work: LocalOptWork::default(),
         promotion_work: LocalOptWork::default(),
         detail: StericWork {
+            feedback_sweeps: matches!(policy, BankPolicy::Feedback8).then_some([0; 3]),
             island_mode: match policy {
                 BankPolicy::Islands(mode) => Some(mode),
                 _ => None,
@@ -968,12 +1031,17 @@ fn run_steric_bank_policy(
         ..SearchAccounting::default()
     };
 
+    let partial_restart = matches!(
+        policy,
+        BankPolicy::Crossover8(CrossoverMode::PartialRestart(_))
+    );
     let mut outstanding = OutstandingSolve::default();
     let res = run_factorial_inner(
         evaluators,
         promotion,
         search,
         diag.detail.island_mode,
+        partial_restart,
         torsions,
         heavy,
         epoch,
@@ -1107,6 +1175,7 @@ fn run_factorial_inner(
     promotion: &dyn PoseSearchEvaluator,
     search: &SearchConfig,
     islands: Option<IslandMode>,
+    partial_restart: bool,
     torsions: usize,
     heavy: &[usize],
     epoch: EpochBudget,
@@ -1308,6 +1377,8 @@ fn run_factorial_inner(
             }
         }
         let mut proposal_step = 0usize;
+        let mut gap = diag.exchange_interval;
+        let mut last_exchange = 0;
         loop {
             if acct.cancelled || is_cancelled() {
                 acct.cancelled = true;
@@ -1439,10 +1510,11 @@ fn run_factorial_inner(
             if !ran_any || acct.cancelled {
                 break;
             }
-            if diag.exchange_interval != 0
-                && proposal_step.is_multiple_of(diag.exchange_interval)
+            if gap != 0
+                && proposal_step - last_exchange == gap
                 && acct.proposals_attempted < max_proposals
             {
+                let before = (diag.exchange_attempts, diag.exchange_accepts);
                 if !exchange_sweep(
                     slots,
                     evaluators,
@@ -1456,6 +1528,19 @@ fn run_factorial_inner(
                     break;
                 }
                 exchange_round += 1;
+                last_exchange = proposal_step;
+                if let Some(counts) = &mut diag.detail.feedback_sweeps {
+                    counts[match gap {
+                        4 => 0,
+                        8 => 1,
+                        16 => 2,
+                        _ => unreachable!(),
+                    }] += 1;
+                    gap = feedback_gap(
+                        diag.exchange_attempts - before.0,
+                        diag.exchange_accepts - before.1,
+                    );
+                }
             }
         }
         Ok(())
@@ -1559,19 +1644,31 @@ fn run_factorial_inner(
             }
         }
 
-        // Freeze both parents before any checkpoint solve. Rigid ligands, identical
-        // torsions and underfilled banks keep the original preassigned fresh starts.
-        let children = diag.crossover.and_then(|work| {
+        // Freeze bank parents before any checkpoint solve. Rigid ligands,
+        // identical torsions and underfilled banks keep preassigned fresh starts.
+        let mut child_slots = [false; FRESH_PREFIX];
+        if partial_restart {
+            let mask = diag.crossover.and_then(|w| w.fragment_mask).unwrap_or(0);
+            for idx in 0..FRESH_PREFIX {
+                let Some(parent) = sorted_bank.get(idx).or_else(|| sorted_bank.first()) else {
+                    break;
+                };
+                if let Some(child) = partial_restart_child(&parent.1.pose, &fresh_poses[idx], mask)
+                {
+                    fresh_poses[idx] = child;
+                    child_slots[idx] = true;
+                }
+            }
+        } else if let Some([x, y]) = diag.crossover.and_then(|work| {
             reciprocal_children(
                 &sorted_bank.first()?.1.pose,
                 &sorted_bank.get(1)?.1.pose,
                 work.fragment_mask,
             )
-        });
-        let cross = children.is_some();
-        if let Some([x, y]) = children {
+        }) {
             fresh_poses[0] = x;
             fresh_poses[1] = y;
+            child_slots = [true; FRESH_PREFIX];
         }
         let mut bank_cursor = 0usize;
         let first = if islands.is_some() { FRESH_PREFIX } else { 0 };
@@ -1667,7 +1764,7 @@ fn run_factorial_inner(
             charge_work(&mut diag.detail.fresh_restart, receipt.work);
             sw.remaining_suffix -= spent;
             diag.fresh_restarts_applied += 1;
-            let child = cross && !try_bank;
+            let child = !try_bank && child_slots.get(idx).copied().unwrap_or(false);
             if child {
                 let work = diag.crossover.as_mut().expect("crossover policy");
                 work.attempted += 1;
@@ -2102,6 +2199,31 @@ mod tests {
         s.local_opt.max_evaluations = 8;
         s.local_opt.max_iterations = 8;
         s
+    }
+
+    #[test]
+    fn feedback_resets_short_sweeps_and_charges_both_crosses() {
+        assert_eq!(
+            [
+                feedback_gap(3, 3),
+                feedback_gap(8, 2),
+                feedback_gap(8, 3),
+                feedback_gap(4, 3)
+            ],
+            [8, 16, 8, 4]
+        );
+        let evals = lambda_wells(false);
+        let handles = std::array::from_fn(|i| &evals[i] as &dyn PoseSearchEvaluator);
+        let cfg = base_search(42, 32768);
+        let run = || run_feedback_re8(handles, &evals[0], &cfg, &|_| true, &|_| {}, None).unwrap();
+        let (first, diag) = run();
+        assert_eq!(first, run().0);
+        assert!(diag.detail.feedback_sweeps.unwrap()[1] > 0);
+        assert!(diag.exchange_attempts > 0);
+        assert_eq!(diag.cross_joint_evaluations, 2 * diag.exchange_attempts);
+        assert!(
+            diag.search_work.joint_evaluations + diag.promotion_work.joint_evaluations <= 32768
+        );
     }
 
     #[test]
@@ -3295,5 +3417,381 @@ mod tests {
         assert!(trace.iter().any(|t| t.2.event == LineageEvent::SuffixMc
             && t.2.source == LineageSource::FreshFallback
             && t.2.root_id == *fid));
+    }
+
+    fn linear_tree_kinematics(torsions: usize) -> fd_core::MolecularKinematics {
+        let coords = (0..=torsions + 1)
+            .map(|i| Vec3::new(i as f64, (i % 2) as f64 * 0.5, 0.0))
+            .collect();
+        let joints = (0..torsions)
+            .map(|j| fd_core::TorsionJoint {
+                parent_atom: j,
+                child_atom: j + 1,
+                moving_atoms: (j + 1..=torsions + 1).collect(),
+            })
+            .collect();
+        fd_core::MolecularKinematics::new(coords, Vec3::ZERO, joints).unwrap()
+    }
+
+    #[test]
+    fn partial_restart_child_replaces_only_distal_subtree_and_keeps_rigid_frame() {
+        let mut parent = Pose::identity(5);
+        parent.translation = Vec3::new(1.5, -2.0, 3.25);
+        parent.orientation =
+            fd_core::UnitQuaternion::from_rotation_vector(Vec3::new(0.0, 0.0, 0.7)).unwrap();
+        parent.torsions = vec![0.1, 0.2, 0.3, 0.4, 0.5];
+
+        let mut fresh = Pose::identity(5);
+        fresh.translation = Vec3::new(-4.0, 5.0, -6.0);
+        fresh.orientation =
+            fd_core::UnitQuaternion::from_rotation_vector(Vec3::new(1.2, 0.0, 0.0)).unwrap();
+        fresh.torsions = vec![-1.1, -1.2, -1.3, -1.4, -1.5];
+
+        // Interleaved sibling branches: distal subtree mask 0b10101 (joints 0, 2, 4).
+        let mask = fragment_mask(&[5, 5, 0, 1, 2]).unwrap();
+        assert_eq!(mask, 0b10101);
+        let child = partial_restart_child(&parent, &fresh, mask).unwrap();
+        assert_eq!(child.translation, parent.translation);
+        assert_eq!(child.orientation, parent.orientation);
+        assert_eq!(child.torsions, [-1.1, 0.2, -1.3, 0.4, -1.5]);
+
+        // No proper subtree (mask == 0) or identical masked torsions returns None.
+        assert!(partial_restart_child(&parent, &fresh, 0).is_none());
+        let mut same = fresh.clone();
+        same.torsions[0] = parent.torsions[0];
+        same.torsions[2] = parent.torsions[2];
+        same.torsions[4] = parent.torsions[4];
+        assert!(partial_restart_child(&parent, &same, mask).is_none());
+    }
+
+    #[test]
+    fn partial_restart_validates_strict_tree_and_falls_back_without_proper_subtree() {
+        struct FixedTorsions(usize);
+        impl PoseSearchEvaluator for FixedTorsions {
+            fn active_torsions(&self) -> usize {
+                self.0
+            }
+            fn heavy_atom_indices(&self) -> &[usize] {
+                &[0]
+            }
+            fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+                let x = pose.translation.x;
+                let t_sum: f64 = pose.torsions.iter().map(|t| t.cos()).sum();
+                let e = x.cos() + t_sum;
+                let mut grad = vec![-x.sin(), 0.0, 0.0, 0.0, 0.0, 0.0];
+                grad.extend(pose.torsions.iter().map(|t| -t.sin()));
+                Ok(PoseEvaluation {
+                    energy: PoseEnergy {
+                        intermolecular: e,
+                        search_objective: e,
+                        ..Default::default()
+                    },
+                    atom_coords: vec![pose.translation],
+                    param_gradient: grad,
+                })
+            }
+        }
+
+        let search = base_search(42, 512);
+        // Mismatched torsion count fails early with zero work.
+        let eval3 = FixedTorsions(3);
+        let kin2 = linear_tree_kinematics(2);
+        let err = run_crossover_ablation(
+            [&eval3; WIDTH],
+            &eval3,
+            &search,
+            CrossoverMode::PartialRestart(&kin2),
+            &|_| true,
+            &|_| {},
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err.error, SearchError::EvaluatorMismatch(_)));
+        assert_eq!(err.task_work, [LocalOptWork::default()]);
+
+        // Over-cap (>64 torsions, fragment_tree_indices() == None) fails early with zero work.
+        let eval65 = FixedTorsions(65);
+        let coords = (0..130).map(|i| Vec3::new(i as f64, 0.0, 0.0)).collect();
+        let joints = (0..65)
+            .map(|j| fd_core::TorsionJoint {
+                parent_atom: 2 * j,
+                child_atom: 2 * j + 1,
+                moving_atoms: vec![2 * j + 1],
+            })
+            .collect();
+        let wide = fd_core::MolecularKinematics::new(coords, Vec3::ZERO, joints).unwrap();
+        assert!(wide.fragment_tree_indices().is_none());
+        let err = run_crossover_ablation(
+            [&eval65; WIDTH],
+            &eval65,
+            &search,
+            CrossoverMode::PartialRestart(&wide),
+            &|_| true,
+            &|_| {},
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err.error, SearchError::EvaluatorMismatch(_)));
+        assert_eq!(err.task_work, [LocalOptWork::default()]);
+
+        // 1-torsion ligand has no proper subtree (mask == Some(0)) and falls back to fresh starts.
+        let eval1 = FixedTorsions(1);
+        let kin1 = linear_tree_kinematics(1);
+        let (partial, diag) = run_crossover_ablation(
+            [&eval1; WIDTH],
+            &eval1,
+            &search,
+            CrossoverMode::PartialRestart(&kin1),
+            &|_| true,
+            &|_| {},
+            None,
+        )
+        .unwrap();
+        let (baseline, mut base_diag) = run_steric_cooperative_re(
+            [&eval1; WIDTH],
+            &eval1,
+            &search,
+            8.try_into().unwrap(),
+            &|_| true,
+            &|_| {},
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            diag.crossover,
+            Some(CrossoverWork {
+                fragment_mask: Some(0),
+                ..Default::default()
+            })
+        );
+        base_diag.crossover = diag.crossover;
+        assert_eq!(diag, base_diag);
+        assert_eq!(partial.result.candidates, baseline.result.candidates);
+    }
+
+    #[test]
+    fn partial_restart_preserves_parent_frame_charges_solves_and_has_no_energy_inheritance() {
+        struct ThreeTorsionEval;
+        impl PoseSearchEvaluator for ThreeTorsionEval {
+            fn active_torsions(&self) -> usize {
+                3
+            }
+            fn heavy_atom_indices(&self) -> &[usize] {
+                &[0]
+            }
+            fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+                // Energy depends on translation x and every torsion so any distal
+                // change produces a distinct hard energy.
+                let x = pose.translation.x;
+                let t = &pose.torsions;
+                let e = (x - 1.0).powi(2) + 2.0 * t[0].sin() + 3.0 * t[1].cos() + 4.0 * t[2].sin();
+                Ok(PoseEvaluation {
+                    energy: PoseEnergy {
+                        intermolecular: e,
+                        search_objective: e,
+                        ..Default::default()
+                    },
+                    atom_coords: vec![pose.translation],
+                    param_gradient: vec![
+                        2.0 * (x - 1.0),
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        2.0 * t[0].cos(),
+                        -3.0 * t[1].sin(),
+                        4.0 * t[2].cos(),
+                    ],
+                })
+            }
+        }
+
+        // Linear 3-torsion chain: parents = [3, 0, 1] -> fragment_mask = 0b110
+        // (distal subtree joints 1 and 2; root joint 0 and rigid frame retained).
+        let kin = linear_tree_kinematics(3);
+        let expected_mask = 0b110u64;
+        let eval = ThreeTorsionEval;
+        let mut search = base_search(42, 150);
+        // Single evaluation per local solve so checkpoint starts are directly
+        // observable as the returned candidate poses (zero gradient steps).
+        search.local_opt.max_evaluations = 1;
+        search.local_opt.max_iterations = 1;
+        search.mutation_probs.translation = 0.0;
+        search.mutation_probs.torsion = 0.0;
+        search.initial_poses = Some(
+            (0..SLOTS)
+                .map(|slot| {
+                    let mut p = Pose::identity(3);
+                    // Distinct rigid frames and root torsions per hard slot so
+                    // bank parents are unambiguous and > 2 Å apart.
+                    p.translation = Vec3::new(-4.0 + 2.5 * (slot / WIDTH) as f64, 0.5, -0.5);
+                    p.orientation = fd_core::UnitQuaternion::from_rotation_vector(Vec3::new(
+                        0.0,
+                        0.0,
+                        0.2 * (slot / WIDTH) as f64,
+                    ))
+                    .unwrap();
+                    p.torsions = vec![0.15 * (slot / WIDTH + 1) as f64, 0.5, -0.5];
+                    p
+                })
+                .collect(),
+        );
+
+        let expected_fresh: [Pose; FRESH_PREFIX] = std::array::from_fn(|i| {
+            let mut rng = derive_domain_rng(
+                search.seed,
+                search.ligand_identity_hash,
+                RECIPIENT_SLOTS[i],
+                CHECKPOINT_FRESH_DOMAIN,
+                0,
+                i,
+            );
+            sample_initial_pose(&mut rng, &search.search_box, 3).unwrap()
+        });
+
+        let observed = std::cell::RefCell::new(Vec::<CandidatePose>::new());
+        let (res, diag) = run_crossover_ablation(
+            [&eval; WIDTH],
+            &eval,
+            &search,
+            CrossoverMode::PartialRestart(&kin),
+            &|_| true,
+            &|c| observed.borrow_mut().push(c.clone()),
+            None,
+        )
+        .unwrap();
+        let work = diag.crossover.unwrap();
+        assert_eq!(work.fragment_mask, Some(expected_mask));
+        assert_eq!(work.restart_skips, None);
+        assert_eq!(work.attempted, 2);
+        assert_eq!(work.installed, 2);
+        assert_eq!(
+            work.evaluations,
+            diag.detail.fresh_restart.joint_evaluations
+        );
+        assert_eq!(work.evaluations, 2);
+        assert!(res.work.checked_total().unwrap() <= 150);
+
+        let epoch = EpochBudget::new(150);
+        let seen = observed.into_inner();
+        // Identify the two best bank parents from the prefix (slots 0, 4, 8, 12).
+        let mut hard_parents: Vec<&CandidatePose> = seen
+            .iter()
+            .filter(|c| c.chain_id.is_multiple_of(WIDTH) && c.proposal_index == 0)
+            .collect();
+        hard_parents.sort_by(|a, b| bank_energy_order(a, b));
+        assert!(hard_parents.len() >= 2);
+
+        for (idx, &slot) in RECIPIENT_SLOTS[..FRESH_PREFIX].iter().enumerate() {
+            let (prefix, _) = epoch.slot_quota(slot).unwrap();
+            // Prefix ran 1 init + (prefix - 1) mutations, so checkpoint solve has proposal_index == prefix.
+            let child = seen
+                .iter()
+                .find(|c| c.chain_id == slot && c.proposal_index == prefix)
+                .expect("checkpoint partial-restart child observed");
+            let parent = hard_parents[idx];
+            // Rigid frame and non-mask torsion 0 match bank parent identically.
+            assert_eq!(child.pose.translation, parent.pose.translation);
+            assert_eq!(child.pose.orientation, parent.pose.orientation);
+            assert_eq!(child.pose.torsions[0], parent.pose.torsions[0]);
+            // Distal subtree torsions (1, 2) match this slot's fresh checkpoint stream.
+            assert_eq!(child.pose.torsions[1], expected_fresh[idx].torsions[1]);
+            assert_eq!(child.pose.torsions[2], expected_fresh[idx].torsions[2]);
+            // No energy inheritance: child energy equals exact hard evaluation of child pose.
+            let exact = eval.evaluate_pose(&child.pose).unwrap().energy;
+            assert_eq!(child.energy, exact);
+            assert_ne!(
+                child.energy.search_objective,
+                parent.energy.search_objective
+            );
+        }
+
+        // Deterministic replay.
+        let (replay, replay_diag) = run_crossover_ablation(
+            [&eval; WIDTH],
+            &eval,
+            &search,
+            CrossoverMode::PartialRestart(&kin),
+            &|_| true,
+            &|_| {},
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.result, replay.result);
+        assert_eq!(res.work, replay.work);
+        assert_eq!(diag, replay_diag);
+
+        // Single-parent bank: both slots 0 and 4 restart from rank-1 bank parent with
+        // distinct per-slot random fresh distal torsions.
+        let one_parent_seen = std::cell::RefCell::new(Vec::<CandidatePose>::new());
+        let (_, one_diag) = run_crossover_ablation(
+            [&eval; WIDTH],
+            &eval,
+            &search,
+            CrossoverMode::PartialRestart(&kin),
+            &|c| {
+                // Only allow slot 0 during prefix (so bank has exactly 1 member),
+                // then allow checkpoint children on slots 0 and 4.
+                let (prefix, _) = epoch.slot_quota(c.chain_id).unwrap();
+                c.chain_id == 0 || (c.chain_id == 4 && c.proposal_index >= prefix)
+            },
+            &|c| one_parent_seen.borrow_mut().push(c.clone()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(one_diag.bank_size_at_checkpoint, 1);
+        assert_eq!(one_diag.bank_restarts_applied, 1);
+        assert_eq!(one_diag.bank_underfill, 1);
+        let one_work = one_diag.crossover.unwrap();
+        assert_eq!(one_work.attempted, 2);
+        assert_eq!(one_work.installed, 2);
+        // Slot 12 underfilled into a regular fresh fallback (not a child), so fresh_restart == 3 while child evaluations == 2.
+        assert_eq!(one_work.evaluations, 2);
+        assert_eq!(one_diag.detail.fresh_restart.joint_evaluations, 3);
+        let one_seen = one_parent_seen.into_inner();
+        let sole_parent = one_seen
+            .iter()
+            .find(|c| c.chain_id == 0 && c.proposal_index == 0)
+            .unwrap();
+        let child0 = one_seen
+            .iter()
+            .find(|c| c.chain_id == 0 && c.proposal_index == epoch.slot_quota(0).unwrap().0)
+            .unwrap();
+        let child4 = one_seen
+            .iter()
+            .find(|c| c.chain_id == 4 && c.proposal_index == epoch.slot_quota(4).unwrap().0)
+            .unwrap();
+        for (idx, child) in [child0, child4].into_iter().enumerate() {
+            assert_eq!(child.pose.translation, sole_parent.pose.translation);
+            assert_eq!(child.pose.orientation, sole_parent.pose.orientation);
+            assert_eq!(child.pose.torsions[0], sole_parent.pose.torsions[0]);
+            assert_eq!(child.pose.torsions[1], expected_fresh[idx].torsions[1]);
+            assert_eq!(child.pose.torsions[2], expected_fresh[idx].torsions[2]);
+        }
+        assert_ne!(child0.pose.torsions[1..], child4.pose.torsions[1..]);
+
+        // Rejected child local solve: charged to crossover.attempted & evaluations,
+        // NOT installed, and walker does not inherit parent energy/pose.
+        let (_, rej_diag) = run_crossover_ablation(
+            [&eval; WIDTH],
+            &eval,
+            &search,
+            CrossoverMode::PartialRestart(&kin),
+            &|c| {
+                let (prefix, _) = epoch.slot_quota(c.chain_id).unwrap();
+                !(RECIPIENT_SLOTS[..FRESH_PREFIX].contains(&c.chain_id)
+                    && c.proposal_index == prefix)
+            },
+            &|_| {},
+            None,
+        )
+        .unwrap();
+        let rej_work = rej_diag.crossover.unwrap();
+        assert_eq!(rej_work.attempted, 2);
+        assert_eq!(rej_work.installed, 0);
+        assert_eq!(rej_work.evaluations, 2);
+        assert_eq!(rej_diag.detail.fresh_restarts_rejected, 2);
+        assert_eq!(rej_diag.detail.fresh_restarts_installed, 0);
     }
 }
