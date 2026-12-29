@@ -76,6 +76,13 @@ const DEFAULT_GRID_CACHE_ENTRIES: usize = 4;
 const HOST_BUDGET_BYTES: u64 = 1 << 36;
 const DEVICE_BUDGET_BYTES: u64 = 4 << 30;
 const TASK_ARTIFACTS: [&str; 4] = ["manifest.json", "poses.pdbqt", "poses.sdf", "scores.tsv"];
+const SCREEN_OUTPUT_FILES: [&str; 5] = [
+    TASK_ARTIFACTS[0],
+    TASK_ARTIFACTS[1],
+    TASK_ARTIFACTS[2],
+    TASK_ARTIFACTS[3],
+    "empirical_pool.json",
+];
 const BATCH_SCHEMA: &str = "fd-screen-batch-v1";
 const MANIFEST_SCHEMA: &str = "fd-screen-manifest-v1";
 
@@ -5102,7 +5109,7 @@ fn check_legacy_output(
     for task in tasks {
         check_output_dir_writable(
             Path::new(&task.dock.out_dir),
-            &TASK_ARTIFACTS,
+            &SCREEN_OUTPUT_FILES,
             cfg.overwrite,
         )
         .map_err(|e| usage_err(e.to_string()))?;
@@ -5556,7 +5563,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     if cfg.overwrite {
         remove_stale_artifacts(&out_dir, &["batch_manifest.json", "batch_summary.tsv"])?;
         for def in &tasks {
-            remove_stale_artifacts(Path::new(&def.dock.out_dir), &TASK_ARTIFACTS)?;
+            remove_stale_artifacts(Path::new(&def.dock.out_dir), &SCREEN_OUTPUT_FILES)?;
         }
     }
 

@@ -350,6 +350,16 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### Shared receptor and pool integrity — 2026-12-29
+
+[CH62](ensemble-64.md#ch62-different-ligands-at-one-receptor-2026-12-29):
+10GS cross-target throughput 1.36→3.39/s (16 distinct strings, 10 pairs),
+1.82→4.69/s (64 strings, one pair). No drift or 10/s qualification.
+A separate file-output regression reproduced `--resume` accepting a pool
+replaced by `{}`. Journal the requested pool on successful tasks, check it
+on resume and protect the path on output preflight. Do not claim historical
+pool integrity from the old journal alone.
+
 ### Diverse2 batching — 2026-12-29
 
 [CH59–61](ensemble-64.md#ch5961-high-throughput-admission-with-diverse2-2026-12-29):

@@ -452,6 +452,33 @@ Private raw `coop-speed-59/{run1,pack1,pack2,screen5,screen32,scale1}`.
 Use each printed seal separately. These scripts are for the pinned panel,
 not arbitrary input libraries. No generic production speed guarantee.
 
+## CH62: different ligands at one receptor (2026-12-29)
+
+`diversity_shared.py ROOT BINARY RAW [--pilot]` uses the pinned primary
+dev generation plan, sorted by target ID, with two distinct diverse2 centers
+and unique source SMILES strings. Use the same prepared 10GS receptor and
+box throughout. This is a throughput stress test, **not redocking accuracy**;
+no native labels are transferred. `diversity_shared_report.py ROOT BINARY
+RAW NEW --digest SHA [--pilot]` checks the external seal, per-stream identities,
+ordered execution, accounting, one grid miss, and full per-task artifacts,
+empirical pools, work and selected index. CPU pooling/selection is outside
+process wall. RTX PRO 6000 Blackwell Max-Q, 580.196.07, CH57 executable,
+1,024 chains per ligand, 30 proposals, OPT00 cap 128. No journal in this arm.
+
+* 16 distinct inputs repeated ten times per width in five crossover blocks:
+  1.36→3.39 ligands/s, median paired wall −58.92% [−61.43,−57.93].
+  Per run 63,310,343 evaluations, 22,951 failed local solves included,
+  144 selected poses. This is 16 distinct ligands, not 160.
+* `--pilot` uses all 64 eligible distinct strings once per width. 35.176→
+  13.638 s, 1.82→4.69 ligands/s. 212→76 batches, maximum actual width
+  5→8, 253,413,392 evaluations, 87,833 failed local solves included,
+  576 selected poses. This single pair is not a repeatability gate.
+
+No comparison drift on either cohort. Two offline replays matched. Neither
+arm reached 10 ligands/s. Prepared inputs, no claim about untested chemistry,
+100k scale, durable output cost or scoring accuracy. Private evidence:
+`coop-speed-62/run{16,64}`, `report{16,64}-{1,2}`.
+
 ## Reproduction
 
 From repository root with the pinned private inputs, `P` the chemistry

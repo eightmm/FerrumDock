@@ -479,6 +479,7 @@ fn finish_plan(
         count: cfg.shard_count,
         canonical: cfg.canonical_results,
         database: cfg.db_requested,
+        empirical_pool: cfg.dump_empirical_pool,
     }
 }
 

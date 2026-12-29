@@ -1438,6 +1438,13 @@ after search preserves its count and marks refinement unknown until the
 completed observation is durable. The journal captures task-level restart
 and contains no saved Monte Carlo chain, optimizer or RNG state.
 
+For file output, `--dump-empirical-pool` adds `empirical_pool.json` to
+**completed** tasks' required artifact set, including canonical runs. A
+missing or changed pool fails verification. Failed/no-pose tasks do not
+require a pool. Earlier journals without the `empirical_pool` header flag
+do not authenticate this file; they cannot be upgraded by adding it to the
+directory. Use a fresh output root for the new build.
+
 With `--result-db`, use the [single checkpoint and database publication
 protocol](#compressed-screen-results) instead of task directories. Physical
 row order and file hashes can differ across independent runs and restarts.

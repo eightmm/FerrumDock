@@ -1,5 +1,6 @@
 //! Coordinator for task commits and recoverable batch publication.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -278,6 +279,7 @@ pub(super) struct Plan {
     pub count: usize,
     pub canonical: bool,
     pub database: bool,
+    pub empirical_pool: bool,
 }
 
 impl Plan {
@@ -291,7 +293,7 @@ impl Plan {
 
     fn encode(&self) -> String {
         format!(
-            r#"{{"kind":"header","schema":"{SCHEMA}","run_id":"{}","request_sha256":"{}","build_sha256":"{}","kernel_sha256":{},"tasks":{},"shard_index":{},"shard_count":{}{}}}"#,
+            r#"{{"kind":"header","schema":"{SCHEMA}","run_id":"{}","request_sha256":"{}","build_sha256":"{}","kernel_sha256":{},"tasks":{},"shard_index":{},"shard_count":{}{}{}}}"#,
             nonce(),
             self.digest,
             self.build,
@@ -300,6 +302,11 @@ impl Plan {
             self.total,
             self.index,
             self.count,
+            if self.empirical_pool {
+                r#","empirical_pool":true"#
+            } else {
+                ""
+            },
             if self.database {
                 r#","result_schema":"screen-db-v1""#.to_owned()
             } else if self.canonical {
@@ -324,6 +331,11 @@ impl Plan {
             total: event.usize("tasks")?,
             index: event.usize("shard_index")?,
             count: event.usize("shard_count")?,
+            empirical_pool: match event.optional("empirical_pool") {
+                None => false,
+                Some(Json::Bool(true)) => true,
+                Some(_) => return Err("invalid journal empirical pool flag".into()),
+            },
             database: matches!(event.optional("result_schema"),Some(Json::String(schema)) if schema=="screen-db-v1"),
             canonical: match event.optional("result_schema") {
                 Some(Json::String(schema)) if schema == "screen-db-v1" => false,
@@ -332,7 +344,8 @@ impl Plan {
                 Some(_) => return Err("unsupported journal result schema".into()),
             },
         };
-        if plan.total == 0
+        if (plan.database && plan.empirical_pool)
+            || plan.total == 0
             || plan.total > MAX_TASKS
             || plan.count == 0
             || plan.count > MAX_TASKS
@@ -507,8 +520,7 @@ enum TerminalRecord {
 }
 
 impl Terminal {
-    pub(super) fn record(&self) -> Result<std::borrow::Cow<'_, Object>> {
-        use std::borrow::Cow;
+    pub(super) fn record(&self) -> Result<Cow<'_, Object>> {
         match &self.record {
             TerminalRecord::Parsed(record) => Ok(Cow::Borrowed(record)),
             TerminalRecord::Database(raw) => {
@@ -517,7 +529,7 @@ impl Terminal {
         }
     }
 
-    fn names(record: &Object, plan: &Plan) -> Result<&'static [&'static str]> {
+    fn names(record: &Object, plan: &Plan) -> Result<Cow<'static, [&'static str]>> {
         let names: &'static [&str] =
             match (record.string("status")?, record.string("failure_kind")?) {
                 ("completed", "") if plan.canonical => &COMPLETED_CANONICAL,
@@ -537,9 +549,14 @@ impl Terminal {
             record.usize("db_offset")?;
             record.usize("db_length")?;
             record.digest("db_sha256")?;
-            return Ok(&[]);
+            return Ok(Cow::Borrowed(&[]));
         }
-        Ok(names)
+        // A failed/no-pose terminal has no completed empirical ranking.
+        let mut artifacts = Cow::Borrowed(names);
+        if plan.empirical_pool && record.string("status")? == "completed" {
+            artifacts.to_mut().push("empirical_pool.json");
+        }
+        Ok(artifacts)
     }
 
     fn verify(&self, path: &Path) -> Result<()> {
@@ -691,7 +708,7 @@ impl State {
                             TerminalRecord::Parsed(record)
                         },
                         seal_digest: event_digest,
-                        artifacts: Artifact::decode_list(&event, names)?,
+                        artifacts: Artifact::decode_list(&event, &names)?,
                     });
                 }
             }
@@ -1262,7 +1279,7 @@ impl Journal {
         let artifacts = if names.is_empty() {
             Vec::new()
         } else {
-            Artifact::collect(&stage, names, true)?
+            Artifact::collect(&stage, &names, true)?
         };
         let files = Artifact::encode_list(&artifacts);
         self.task_event(
@@ -1585,6 +1602,9 @@ pub(super) fn merge(roots: &[PathBuf], destination: &Path) -> Result<usize> {
     let mut outputs = Vec::with_capacity(sources.len());
     for (source_index, source) in sources.iter().enumerate() {
         let local = &source.state.plan;
+        if local.empirical_pool != plan.empirical_pool {
+            return Err(fs_error(&source.root, "foreign empirical pool policy"));
+        }
         if local.total != plan.total || local.build != plan.build || local.kernel != plan.kernel {
             return Err(fs_error(
                 &source.root,
@@ -1703,6 +1723,7 @@ mod tests {
             count: 1,
             canonical: false,
             database: false,
+            empirical_pool: false,
         }
     }
 

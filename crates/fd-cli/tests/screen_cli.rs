@@ -2410,6 +2410,37 @@ fn resumable_screen_verifies_request_and_keeps_terminal_failures_immutable() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn resumable_screen_seals_empirical_pool() {
+    let fd = PinnedScreen::new();
+    let dir = Scratch::new("ferrumdock-screen-resume-pool");
+    let manifest = write_manifest(&dir.0, &[task("case", "10gs", "")]);
+    let out = dir.0.join("out");
+    let args = [
+        &FAST[..],
+        &[
+            "--resume",
+            "--cpu-threads",
+            "1",
+            "--pose-ranking",
+            "empirical-core-v1",
+            "--dump-empirical-pool",
+        ],
+    ]
+    .concat();
+    fd.run_ok(&manifest, &out, &args);
+    fd.run_ok(&manifest, &out, &args);
+    let path = out.join("tasks/case/empirical_pool.json");
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, b"{}").unwrap();
+    fd.run_reject(&manifest, &out, &args, 1, "empirical_pool.json");
+    fs::remove_file(&path).unwrap();
+    fd.run_reject(&manifest, &out, &args, 1, "empirical_pool.json");
+    fs::write(&path, original).unwrap();
+    fd.run_ok(&manifest, &out, &args);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn resumable_screen_rejects_tampered_terminal_artifacts() {
     let ferrumdock = PinnedScreen::new();
     let dir = Scratch::new("ferrumdock-screen-resume-tamper");
