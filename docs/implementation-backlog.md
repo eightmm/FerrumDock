@@ -350,12 +350,22 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### CH64 Vina routes — 2026-12-29
+
+[Fixed-roster checks](ensemble-64.md#ch64-use-the-simple-vina-route-first):
+keep single-row ordered analytic Vina as the practical control. Shared 64
+plain 30-step 16.02/s vs two/eight G1 streams 10.85/5.70. Native Top9
+52/50/49. Strict CPU measured separately on 16. No default change. Next:
+independent multi-seed recovery, harder flexible cases and matched-time tests;
+repeat 1k DB on isolated hardware. These runs do not clear CUDA drift below.
+
 ### Text Result DB candidate preservation — 2026-12-29
 
 [CH63](ensemble-64.md#ch63-preserving-full-empirical-pools-in-the-text-result-db):
 opt-in full empirical pool column, checkpoint recovery and directory export.
-16 CPU stream tasks verified via PyArrow and CLI extraction. GPU DB cost,
-independent-scale qualification and native cross-stream selection remain open.
+16 CPU stream tasks verified via PyArrow and CLI extraction. GPU DB 10 pairs
+verified: resumable files 1.24 → DB 3.38 ligands/s, zero artifact drift.
+Independent-scale qualification and native cross-stream selection remain open.
 On the earlier `8b41483b` file-output test build two live GPU comparisons
 failed: concurrent 10GS PDBQT and ragged mixed-256 task 115 best score
 −3.129791 vs −3.630971. Preserve exact checks (`coop-speed-62/live.log`);

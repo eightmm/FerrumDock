@@ -508,6 +508,74 @@ File and DB manifests can differ in timing and publication paths. Private
 CPU evidence `coop-speed-62/cpu1`. A reservation timeout is not a failed
 scientific run or evidence for a GPU speedup.
 
+CH63 live GPU comparison (2026-12-29): `coop-speed-62/dbfull1`, seal
+`f53e74f4dd8af9c0973fcacaa7d1728ff0dd8ccf99c91b17ed0ab65bf8e4b8d9`.
+Ten file/DB pairs (16 ligands × 8 streams per run), 63,310,343 calls per run,
+zero drift, two identical PyArrow reports. Effective rate 1.241 → 3.385
+ligands/s, paired wall change −60.66% [−65.46, −58.90] by block bootstrap.
+Median payload 19,385,090.5 → 3,922,730 bytes, median writer commit ack
+7,484 → 370 ms. Both routes include recovery. Not a comparison to CH62's
+non-resumable file path or a change to search speed.
+
+## CH64: use the simple Vina route first
+
+For screening start with **one prepared row per ligand**, independent ordered
+analytic MC and OPT00. This is not `vina127_reference --cpp-search` (strict
+Vina 1.2.7 CPU). For a file manifest with one task per ligand:
+
+```sh
+ferrumdock screen --manifest tasks.json --out-dir run --backend cuda \
+  --device-ordinal 0 --policy-preset resident-wide@1 --scoring vina \
+  --optimizer opt00 --ordered-pair-gradients --exhaustiveness 1024 \
+  --mc-steps 30 --local-evals 128 --num-modes 9 --max-inflight 32 \
+  --device-budget-mib 8192 --profile-stages
+```
+
+On a shared RTX PRO 6000 Blackwell Max-Q, 64 distinct eligible dev SMILES,
+seed 42, fixed 10GS receptor for throughput (four runs), then **different**
+experiment using each ligand's native receptor for pose recovery (two runs):
+
+| GPU policy | Shared ligands/s | Native Top1/9 counts of 64 | Shared first run calls |
+|---|---:|---:|---:|
+| plain 1024 × 30 | 16.02 | 36 / 52 | 253,453,119 |
+| plain 1024 × 15 | 27.03 | 36 / 50 | 131,232,789 |
+| two G1 streams 2 × 512 × 30 | 10.85 | 35 / 50 | 253,415,403 |
+| eight G1 streams 8 × 128 × 30 | 5.70 | 35 / 49 | 253,413,392 |
+
+All runs completed; no within-policy repeat differences in task work, PTX,
+pose artifacts or optional pool hashes. Same requested chains does not mean
+same seeds, completed chains, pool depth, ranking, or actual calls. Changing
+the stream count is **not** a lossless optimization. G1 streams alternate
+two conformers; the reported modes use offline CH58 fill. Shared rate is
+completed ligand runs / total screen wall including file outputs, excluding
+preparation, separate warmup, readback and offline selection. Rates are not
+single-request latency. Hit counts use the first run only, heavy symmetry
+RMSD ≤2 Å, no fit, coordinates rounded to PDBQT precision. No PB-valid gate,
+blind test or noninferiority claim. Do not replace 30 with 15 for free.
+
+On the first 16 of these ligands, strict native Rust CPU full search (8 workers,
+8 chains, fresh process and maps per ligand) took 117.518 s on the shared
+receptor vs 5.064 s for **four** plain GPU 16-ligand batches. With each native
+receptor, CPU took 113.513 s and both strict and plain scored 7/16 Top1,
+10/16 Top9. This is not CPU batching, matched work, proof of equivalent
+quality, or exact GPU Vina parity. CPU and GPU pilots ran concurrently.
+
+Separate `scale_wave.py` 1,000 unique ChEMBL35 connectivity keys, 3PTB,
+1024 × 15, local 128, nine requested / three stored, packed input, resume,
+overlap 16, 32 streams, DB: 55.856 s (17.90/s), first journal commit 1.470 s,
+999 grid hits, one miss. `verify_scale.py` PyArrow 27 checked 3,000 poses,
+2,041,956,052 evaluations and 1,013,100/1,024,000 completed chains. One run,
+not exclusive hardware or a comparison to historical four-receptor results.
+
+Private evidence `coop-speed-64/{cpu,gpu,large}-{shared,native}`, `screen1k`.
+Run `vina_routes.py ROOT FD RAW [--native] [--large | --reference REF]`, then
+`vina_route_report.py LOCAL ROOT FD RAW NEW --digest SHA [--reference REF]`
+with absolute input paths and pinned chemistry Python, assertions enabled.
+`ROOT` is `coop-csa-20261228`. `--large` runs the table policies; default
+16 includes extra controls. Pilot launcher hash pinned before adding `--large`.
+Binary `d4a104c05961f118cfa3a236b57558174ee20986f4cb116b322663580d87bbf0`,
+reference `c94871b769c99446fee088b781ccf28635c22546862511a7053a02911a29f2c9`.
+
 ## Reproduction
 
 From repository root with the pinned private inputs, `P` the chemistry
