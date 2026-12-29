@@ -952,12 +952,24 @@ def validate_records(records):
             candidates[run_id][selection].append(record["candidate"])
     require(set(fixtures) == set(complexes), "missing fixture records")
     require(set(cohorts) == set(itertools.product(complexes, seeds)), "missing cohort records")
+    prepared = 0
+    if 'prepared_ladders' in p:
+        prepared = integer(p['prepared_ladders'], 'prepared_ladders')
+        require(prepared in (2,4) and p['starts']==16 and mode=='evaluations' and
+                p.get('pool_schema')=='fd-hard-pool-v1' and set(arms)<=set(BANK_ARMS) and
+                p['backend']=='single_thread_cpu_fp64_vina_grid','invalid prepared ladder scope')
     for (name, seed), cohort in cohorts.items():
         raw = cohort.get("raw_starts")
+        suffix = f'; reset first {prepared} complete four-slot ladders to zero torsion offsets'
+        rng = cohort.get('rng','')
+        require(isinstance(rng,str) and (rng.endswith(suffix) if prepared else '; reset first ' not in rng),
+                'prepared ladder receipt mismatch')
         require(isinstance(raw, list) and len(raw) == p["starts"], f"{name}/{seed}: wrong raw start count")
         for slot, start in enumerate(raw):
             require(integer(start.get("slot"), "cohort slot") == slot, "cohort start slot order mismatch")
             pose(start.get("pose"), fixtures[name]["active_torsions"], "cohort pose")
+            if slot < 4*prepared:
+                require(not any(start['pose']['torsions_rad']), 'prepared torsion offset drift')
             coords(start.get("atom_coords_angstrom"), fixtures[name]["atom_count"], "cohort coordinates")
         require(digest(cohort.get("cohort_sha256"), "cohort digest") == cohort_digest(fixtures[name]["input_sha256"], raw),
                 f"{name}/{seed}: raw starts do not reproduce cohort hash")

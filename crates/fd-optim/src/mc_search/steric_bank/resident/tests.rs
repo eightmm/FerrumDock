@@ -573,6 +573,18 @@ fn run_re(
 }
 
 #[test]
+fn rigid_resident_crossover_exactly_falls_back_to_re8() {
+    let s = config(2271);
+    let baseline = run_re(&mut Replay::default(), &s, None).unwrap();
+    let mut r = Replay::default();
+    let (out, mut d) =
+        run_resident_crossover_re8(&mut r, &Well::default(), &s, &|_| true, None).unwrap();
+    assert_eq!(d.crossover.take(), Some(CrossoverWork::default()));
+    assert_eq!((out, d), baseline);
+    assert_eq!(r.remain, [0; SLOTS]);
+}
+
+#[test]
 fn resident_exchange_charges_cross_work_and_continues_parity_across_epochs() {
     let s = config(2271);
     let mut r = Replay::default();

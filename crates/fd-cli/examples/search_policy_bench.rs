@@ -282,6 +282,7 @@ struct Options {
     cuda_device_ordinal: Option<i32>,
     matched_lga: bool,
     capture_hard_pool: bool,
+    prepared_ladders: usize,
     output: Option<PathBuf>,
     source_revision: String,
 }
@@ -311,6 +312,7 @@ impl Options {
             matched_lga: false,
             capture_hard_pool: false,
             output: None,
+            prepared_ladders: 0,
             source_revision: "unspecified".into(),
         };
         let mut explicit_eval_budgets = false;
@@ -326,6 +328,7 @@ impl Options {
                      --fixtures PATH --grid-threads 1 --output FILE\n\
                      --source-revision COMMIT\n\
                      --capture-hard-pool (CPU bank or legacy MC; saves coordinates and post-search direct scores)\n\
+                     --prepared-ladders 2|4 (CPU bank capture; retain input torsions for 8 or 16 starts)\n\
                      Default arms: mc,lga,csa. Replica comparison:\n\
                      --arms mc,lga,csa,rebh_noswap,rebh_swap,rebh_r2_noswap,rebh_r2_swap\n\
                      CPU MC checkpoint comparison (evaluation or search-time budgets):\n\
@@ -368,6 +371,12 @@ impl Options {
                 .next()
                 .ok_or_else(|| format!("missing value for {key}"))?;
             match key.as_str() {
+                "--prepared-ladders" => {
+                    if o.prepared_ladders != 0 || !matches!(value.as_str(), "2" | "4") {
+                        return Err("expected --prepared-ladders 2|4 once".into());
+                    }
+                    o.prepared_ladders = value.parse()?;
+                }
                 "--fixtures" => o.fixtures = value.into(),
                 "--complexes" => o.complexes = value.split(',').map(str::to_string).collect(),
                 "--seeds" => {
@@ -464,6 +473,11 @@ impl Options {
             return Err("--time-eval-cap requires --time-budgets-ms".into());
         }
         let arms: BTreeSet<_> = o.arms.iter().copied().collect();
+        if o.prepared_ladders != 0
+            && (!o.capture_hard_pool || !o.has_factorial_arms() || o.cuda_device_ordinal.is_some())
+        {
+            return Err("--prepared-ladders requires fixed-cap CPU bank capture".into());
+        }
         if o.capture_hard_pool
             && (o.matched_lga
                 || !o.time_budgets_ms.is_empty()
@@ -3277,6 +3291,9 @@ fn run(options: Options) -> AnyResult<()> {
     );
     header.string("budget_mode", options.budget_mode());
     header.string("source_revision", &options.source_revision);
+    if options.prepared_ladders != 0 {
+        header.number("prepared_ladders", options.prepared_ladders);
+    }
     header.string(
         "harness_source_sha256",
         &harness_source_digest(HARNESS_SOURCES),
@@ -3496,7 +3513,8 @@ fn run(options: Options) -> AnyResult<()> {
         writeln!(out, "{}", record.finish())?;
         out.flush()?;
         for (seed_index, &seed) in options.seeds.iter().enumerate() {
-            let cohort = f.cohort(seed)?;
+            let mut cohort = f.cohort(seed)?;
+            preserve_prepared_torsions(&mut cohort, options.prepared_ladders);
             let digest = f.cohort_digest(&cohort);
             let mut raw = Vec::new();
             for (slot, pose) in cohort.iter().enumerate() {
@@ -3516,7 +3534,18 @@ fn run(options: Options) -> AnyResult<()> {
             record.number("seed", seed);
             record.string("cohort_sha256", &digest);
             record.string("pose_translation_convention", "absolute root-anchor position in receptor frame; evaluator subtracts kinematics pivot_ref");
-            record.string("rng", "derive_stream_rng(seed, first64bits_ligand_input_sha256, slot, Initialization, 0, 0); uniform box/root, Haar rotation, uniform torsions");
+            let rng = "derive_stream_rng(seed, first64bits_ligand_input_sha256, slot, Initialization, 0, 0); uniform box/root, Haar rotation, uniform torsions";
+            if options.prepared_ladders == 0 {
+                record.string("rng", rng);
+            } else {
+                record.string(
+                    "rng",
+                    &format!(
+                        "{rng}; reset first {} complete four-slot ladders to zero torsion offsets",
+                        options.prepared_ladders
+                    ),
+                );
+            }
             record.raw("raw_starts", array(raw));
             writeln!(out, "{}", record.finish())?;
             for (budget_index, (budget, time_budget_ms)) in
@@ -3551,6 +3580,13 @@ fn run(options: Options) -> AnyResult<()> {
     writeln!(out, "{}", end.finish())?;
     out.flush()?;
     Ok(())
+}
+
+// Draw every start first. Each complete ladder has one slot per steric level.
+fn preserve_prepared_torsions(cohort: &mut [Pose], ladders: usize) {
+    for pose in cohort.iter_mut().take(4 * ladders) {
+        pose.torsions.fill(0.0);
+    }
 }
 
 fn elapsed_ms(start: Instant) -> f64 {
@@ -4151,6 +4187,7 @@ mod tests {
             matched_lga: false,
             capture_hard_pool: false,
             output: None,
+            prepared_ladders: 0,
             source_revision: "test".into(),
         };
         let mut prefixes = BTreeSet::new();
@@ -4345,6 +4382,37 @@ mod tests {
         assert!(hard_pool_json(&f, &[candidate]).is_err());
         for (&actual, &reference) in outcome.atom_coords.iter().zip(&f.all_reference) {
             assert!((actual - reference).norm() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn prepared_starts_only_change_the_selected_ladders() {
+        let mut poses = tiny_fixture().cohort(42).unwrap();
+        for p in &mut poses {
+            p.torsions = vec![0.7, -1.2];
+        }
+        let raw = poses.clone();
+        for ladders in [0, 2, 4] {
+            preserve_prepared_torsions(&mut poses, ladders);
+            for (i, p) in poses.iter().enumerate() {
+                assert_eq!(p.translation, raw[i].translation);
+                assert_eq!(p.orientation, raw[i].orientation);
+                assert_eq!(
+                    p.torsions,
+                    if i < 4 * ladders {
+                        vec![0., 0.]
+                    } else {
+                        raw[i].torsions.clone()
+                    }
+                );
+            }
+        }
+        for args in [
+            "--prepared-ladders 2",
+            "--prepared-ladders 4 --capture-hard-pool",
+            "--prepared-ladders 1 --capture-hard-pool --arms factorial_s1",
+        ] {
+            assert!(Options::parse_args(args.split_whitespace().map(str::to_owned)).is_err());
         }
     }
 

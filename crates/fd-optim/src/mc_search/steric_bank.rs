@@ -787,7 +787,11 @@ fn run_steric_bank_policy(
     debug_assert!(
         (!lineage.active() && explorer.is_none())
             || matches!(policy, BankPolicy::Cooperative)
-            || (!lineage.active() && matches!(policy, BankPolicy::Fixed(_)))
+            || (!lineage.active()
+                && matches!(
+                    policy,
+                    BankPolicy::Fixed(_) | BankPolicy::Crossover8(CrossoverMode::Whole)
+                ))
     );
     let (cell, cooperative, exchange_interval, progress_skips) = match policy {
         BankPolicy::Factorial(cell) => (cell, false, 0, None),

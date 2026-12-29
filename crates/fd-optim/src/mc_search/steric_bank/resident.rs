@@ -148,6 +148,47 @@ pub fn run_steric_cooperative_resident_re(
     cancel: Option<&AtomicBool>,
     interval: std::num::NonZeroUsize,
 ) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
+    resident_exchange_policy(
+        explorer,
+        hard,
+        search,
+        geometry_valid,
+        observe,
+        cancel,
+        BankPolicy::Fixed(interval),
+    )
+}
+
+/// Research only: RE8 with reciprocal hard-bank children in the two fresh slots.
+/// The host constructs each proposal; the hard evaluator pays for its suffix
+/// solve. No energy or gradient crosses between parent and child. No lineage.
+pub fn run_resident_crossover_re8(
+    explorer: &mut dyn ResidentExplorer,
+    hard: &dyn PoseSearchEvaluator,
+    search: &SearchConfig,
+    geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
+    resident_exchange_policy(
+        explorer,
+        hard,
+        search,
+        geometry_valid,
+        None,
+        cancel,
+        BankPolicy::Crossover8(CrossoverMode::Whole),
+    )
+}
+
+fn resident_exchange_policy(
+    explorer: &mut dyn ResidentExplorer,
+    hard: &dyn PoseSearchEvaluator,
+    search: &SearchConfig,
+    geometry_valid: &dyn Fn(&CandidatePose) -> bool,
+    observe: Option<HardObserver<'_>>,
+    cancel: Option<&AtomicBool>,
+    policy: BankPolicy<'_>,
+) -> Result<(CountedMcSearchResult, StericBankDiagnostics), CountedBatchSearchError> {
     if observe.is_some() || !explorer.supports_exchange() {
         return Err(CountedBatchSearchError {
             error: SearchError::InvalidConfig(
@@ -162,7 +203,7 @@ pub fn run_steric_cooperative_resident_re(
         [hard; WIDTH],
         hard,
         search,
-        BankPolicy::Fixed(interval),
+        policy,
         geometry_valid,
         &|_| {},
         &mut LineageTracker::off(),

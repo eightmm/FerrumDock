@@ -268,6 +268,76 @@ impl ResidentExplorer for Explorer<'_> {
 
 #[cfg(test)]
 #[test]
+#[ignore = "requires one NVIDIA CUDA device"]
+fn live_resident_re8_crossover_debits_hard_suffix() {
+    let session = CudaSession::new(0).unwrap();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/10gs");
+    let cfg = parse_dock_args(
+        &[
+            "--backend",
+            "cuda",
+            "--receptor",
+            dir.join("receptor.fdmol").to_str().unwrap(),
+            "--ligand",
+            dir.join("ligand.fdmol").to_str().unwrap(),
+            "--box-json",
+            dir.join("box.json").to_str().unwrap(),
+            "--out-dir",
+            "unused-re8-crossover",
+            "--policy-preset",
+            "steric-cooperative-v1",
+            "--benchmark-steric-re8",
+            "--search-evaluation-budget",
+            "32768",
+            "--local-evals",
+            "48",
+            "--seed",
+            "42",
+        ]
+        .map(str::to_owned),
+    )
+    .unwrap();
+    let prepared = PreparedDock::prepare(&cfg).unwrap();
+    let budget = MULTISEED_DEVICE_BUDGET_BYTES;
+    let grid = DockGrid::build_internal(&prepared, Some(&session), true, budget).unwrap();
+    let GridData::Cooperative(grids) = &grid.data else {
+        panic!("expected paired CUDA grids")
+    };
+    for crossover in [false, true] {
+        let run = prepared
+            .resident_search_impl(grids, &session, grid.charge, budget, crossover)
+            .unwrap();
+        let summary = run.cooperative.unwrap();
+        let d = &summary.diagnostics;
+        let work = summary.accounting.total_joint_evaluations;
+        assert!(summary.transfers.is_some() && !run.search.candidates.is_empty());
+        assert!(d.exchange_attempts > 0 && d.exchange_interval == 8);
+        assert_eq!(d.cross_joint_evaluations, 2 * d.exchange_attempts);
+        assert_eq!(
+            work,
+            d.search_work.joint_evaluations + d.promotion_work.joint_evaluations
+        );
+        assert!(work <= 32768);
+        eprintln!(
+            "10gs work={work} exchanges={} children={:?} fresh_calls={} modes={}",
+            d.exchange_attempts,
+            d.crossover,
+            d.detail.fresh_restart.joint_evaluations,
+            run.search.candidates.len()
+        );
+        if crossover {
+            let c = d.crossover.unwrap();
+            assert_eq!(c.attempted, 2);
+            assert!(c.installed <= c.attempted);
+            assert_eq!(c.evaluations, d.detail.fresh_restart.joint_evaluations);
+            assert!(c.evaluations > 0 && c.evaluations <= 96);
+        } else {
+            assert!(d.crossover.is_none());
+        }
+    }
+}
+
+#[test]
 fn hard_restart_keeps_the_device_total_across_the_fp64_controller() {
     use fd_optim::mc_search::steric_bank::resident::HardMinimum;
 
@@ -407,6 +477,24 @@ impl PreparedDock {
         charge: GridCharge,
         device_budget: u64,
     ) -> Result<SearchRun, SearchFailure> {
+        self.resident_search_impl(
+            grids,
+            session,
+            charge,
+            device_budget,
+            #[cfg(test)]
+            false,
+        )
+    }
+
+    fn resident_search_impl(
+        &self,
+        grids: &GpuStericGrid,
+        session: &CudaSession,
+        charge: GridCharge,
+        device_budget: u64,
+        #[cfg(test)] crossover: bool,
+    ) -> Result<SearchRun, SearchFailure> {
         let search = &self.search_cfg;
         let cap = search
             .max_total_evaluations
@@ -447,6 +535,17 @@ impl PreparedDock {
         };
         let valid = self.cooperative_geometry();
         let (run, lineage_note) = self.with_cooperative_trace(|observer| {
+            #[cfg(test)]
+            if crossover {
+                assert!(self.cfg.opt_ins.steric_re8 && observer.is_none());
+                return fd_optim::mc_search::steric_bank::resident::run_resident_crossover_re8(
+                    &mut explorer,
+                    &hard,
+                    search,
+                    &valid,
+                    None,
+                );
+            }
             if self.cfg.opt_ins.steric_re8 {
                 run_steric_cooperative_resident_re(
                     &mut explorer,

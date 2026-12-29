@@ -350,6 +350,15 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### Cooperative conformers and resident checkpoint — 2026-12-29
+
+[Protocol and evidence](cooperative-ensemble.md). A two-stream CPU ensemble
+uses separate prepared trees, shared hard-pool selection, and uniform vs
+prepared torsion controls. Three-target wiring checks passed. A separate
+10GS live CUDA test installed two reciprocal children in each of three RE8
+runs within the unchanged cap. No production preset, cross-conformer exchange,
+repeated migration or GPU ensemble claim.
+
 ### Expanded conformer generation — 2026-12-28
 
 [Ensemble64](ensemble-64.md): 121/121 Panel v2 ligands prepared, including
