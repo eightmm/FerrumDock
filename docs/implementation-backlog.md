@@ -350,6 +350,21 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### Cooperative search follow-up — 2026-12-29
+
+[CH33/36](cooperative-ensemble.md#ordering-probe-and-continuation-ch3336-2026-12-29):
+new stock and diagnostic ordered traces each matched 216/216 within build,
+but all 24 cross-build populations diverged and historical stock failures
+remain. Live test-only continuation at two exact proposal boundaries passed.
+[CH34–35](ensemble-64.md#adaptive-generation-and-suffix-audit-ch3435-2026-12-29):
+44,544/61,952 attempts on 121 ligands, 137 failed attempts; two held ligands
+lost a center. [CH37–39](cooperative-ensemble.md#repeated-archive-and-adaptive-quota-ch3739-2026-12-29):
+repeated contact donors improved held Top-9 by three but lost four Top-1;
+adaptive hard quotas had no ≥8-torsion Top-9 gain. [CH40](cooperative-ensemble.md#heavy-balanced-fragment-crossover-ch40-2026-12-29)
+changed 300/605 subtree masks but lost four dev Top-1 hits. No production promotion.
+Resolve the CUDA divergence before integrating the generations, local and
+final refinement studies, independent qualification and CLI/DB support.
+
 ### Receptor-guided starts and population diagnostics — 2026-12-29
 
 [Live early stopping](ensemble-64.md#adaptive-prefix-pilot-2026-12-29)

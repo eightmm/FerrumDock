@@ -58,17 +58,18 @@ RE_TEMPERATURES = {'coop_re8_cold': .6, 'coop_re8_hot': 2.4}
 CROSSOVER_RE = 'coop_csa_re8'
 FRAGMENT_RE = 'coop_fragment_re8'
 RESTART_RE = 'coop_restart_re8'
-CSA_VARIANTS = (FRAGMENT_RE, RESTART_RE)
-RE_SWEEP = {FRAGMENT_RE: 8, RESTART_RE: 8, CROSSOVER_RE: 8, 'coop_re2': 2, 'coop_re4': 4, **dict.fromkeys((*RE_LADDERS, *RE_TEMPERATURES), 8)}
+HEAVY_FRAGMENT_RE = 'coop_heavy_fragment_re8'
+CSA_VARIANTS = (FRAGMENT_RE, RESTART_RE, HEAVY_FRAGMENT_RE)
+RE_SWEEP = {**dict.fromkeys(CSA_VARIANTS,8), CROSSOVER_RE: 8, 'coop_re2': 2, 'coop_re4': 4, **dict.fromkeys((*RE_LADDERS, *RE_TEMPERATURES), 8)}
 COOP_RE.update(RE_SWEEP)
 COOPERATIVE_ARMS = (COOPERATIVE, *COOP_RE)
 ISLANDS = ('island-continue-v1','island-donate-v1','island-stalled-v1',
-           'island-novel-v1','island-early-v1','island-early-novel-v1')
-EARLY_ISLANDS = ISLANDS[4:]
-ISLAND_CONTROLS = (FACTORIAL_ARMS[3], ISLANDS[0], ISLANDS[1], ISLANDS[1], ISLANDS[1], ISLANDS[4])
+           'island-novel-v1','island-early-v1','island-early-novel-v1','island-adaptive-v1')
+EARLY_ISLANDS = ISLANDS[4:6]
+ISLAND_CONTROLS = (FACTORIAL_ARMS[3], ISLANDS[0], ISLANDS[1], ISLANDS[1], ISLANDS[1], ISLANDS[4], ISLANDS[0])
 BANK_ARMS = FACTORIAL_ARMS + COOPERATIVE_ARMS + ISLANDS
 ARM_NAMES.update(zip(ISLANDS, ('Continue islands','Hard bank donation','Stalled bank donation',
-                              'Novel donor','Early promotion','Early promotion + novel donor')))
+                              'Novel donor','Early promotion','Early promotion + novel donor','Adaptive hard quota')))
 ARM_NAMES.update({arm: f'Steric cooperative RE/{n}' for arm, n in COOP_RE.items()})
 MULTI_EPOCH_ARMS = ("mc-multi-epoch-e3-csa", "mc-multi-epoch-e4-csa")
 E4_ANNEAL = 'mc-multi-epoch-e4-anneal'
@@ -79,6 +80,7 @@ ARM_NAMES[COOPERATIVE] = "Steric cooperative v1"
 ARM_NAMES[STALLED_RE] = 'Steric cooperative stalled RE/8'
 ARM_NAMES[CROSSOVER_RE] = 'Steric cooperative CSA crossover RE/8'
 ARM_NAMES[FRAGMENT_RE] = 'Steric cooperative fragment crossover RE/8'
+ARM_NAMES[HEAVY_FRAGMENT_RE] = 'Heavy-balanced fragment crossover RE/8'
 ARM_NAMES[RESTART_RE] = 'Steric cooperative selective restart RE/8'
 for _arm in (*RE_LADDERS, *RE_TEMPERATURES):
     ARM_NAMES[_arm] += ' ' + _arm.rsplit('_', 1)[1]
@@ -533,7 +535,20 @@ def validate_factorial_bank(run, require_conditions=False, torsions=None):
             and bank["promotion_joint_evaluations"] == stage["reference_joint_evaluations"]
             and bank["search_joint_evaluations"] == stage["search_joint_evaluations"],
             label + ": factorial work disagrees with measured stage decomposition")
-    bank_slots = 2 if run["strategy"] in (*FACTORIAL_ARMS[1::2], *COOPERATIVE_ARMS, *ISLANDS[1:]) else 0
+    bank_slots = 2 if run["strategy"] in (*FACTORIAL_ARMS[1::2], *COOPERATIVE_ARMS, *ISLANDS[1:6]) else 0
+    if run['strategy']==ISLANDS[6] and run['status'] in COMPLETE_STATUSES:
+        base,rem = divmod(run['evaluation_cap']-bank['promotion_budget'],16)
+        quotas = [(base+int(i<rem)+2)//3 for i in (0,4,8,12)]
+        actual = bank.get('hard_suffix')
+        require(isinstance(actual,list) and len(actual)==4 and all(type(x) is int for x in actual)
+                and sum(actual)==sum(quotas) and all(q-q//2<=x<=q+max(quotas)//2 for q,x in zip(quotas,actual)),
+                label+': invalid adaptive hard suffix')
+        debits = [q-x for q,x in zip(quotas,actual) if q>x]
+        credits = [x-q for q,x in zip(quotas,actual) if q<x]
+        require(sorted(debits)==sorted(credits) and all(x>=q or q-x==q//2 for q,x in zip(quotas,actual)),
+                label+': invalid adaptive transfer')
+    elif run['strategy']!=ISLANDS[6]:
+        require('hard_suffix' not in bank,label+': unexpected quota redistribution')
     if run['strategy'] in ISLANDS:
         require(bank['fresh_restarts_applied']==0, label + ': unexpected island fresh restart')
         if 'island_second_rank' in bank or run['strategy'] in ISLANDS[3:]:
@@ -562,7 +577,7 @@ def validate_factorial_bank(run, require_conditions=False, torsions=None):
                 and (attempted or not spent), label + ': inconsistent crossover work')
     else:
         require(not any(k in bank for k in child_fields), label + ': unexpected crossover work')
-    if run['strategy'] == FRAGMENT_RE:
+    if run['strategy'] in (FRAGMENT_RE,HEAVY_FRAGMENT_RE):
         mask = bank.get('fragment_mask')
         require(isinstance(mask,str) and len(mask)==16 and all(c in '0123456789abcdef' for c in mask),
                 label + ': malformed fragment mask')
@@ -1658,7 +1673,7 @@ def self_test():
                                              soft_promotions_attempted=0, soft_promotions_qualified=0,
                                              exchange_attempts=0, exchange_accepts=0, promotion_budget=9,
                                              search_joint_evaluations=20, promotion_joint_evaluations=4)
-                if arm == FRAGMENT_RE:
+                if arm in (FRAGMENT_RE,HEAVY_FRAGMENT_RE):
                     run['factorial_bank'].update(crossover_attempted=0, crossover_installed=0,
                                                  crossover_evaluations=0, fragment_mask='0'*16)
                 if arm == RESTART_RE:
@@ -1675,6 +1690,8 @@ def self_test():
                                                  exchange_accepts=1, cross_joint_evaluations=2, cross_invalid_outcomes=0)
                 if arm in ISLANDS:
                     run['factorial_bank']['island_second_rank']=0
+                if arm==ISLANDS[6]:
+                    run['factorial_bank']['hard_suffix']=[2,2,1,1]
                 if arm in (*COOPERATIVE_ARMS,*EARLY_ISLANDS):
                     run["resolved_native_policy"] = arm
                     run["factorial_bank"].update(checkpoint_promotion_joint_evaluations=2,
@@ -1710,6 +1727,16 @@ def self_test():
                 with self.assertRaisesRegex(ValueError,'island'):
                     validate_records(rows)
 
+        def test_adaptive_quota_is_conserved_and_nonadaptive_arms_reject_it(self):
+            arms=(FACTORIAL_ARMS[3],*ISLANDS[:2],ISLANDS[6])
+            for arm,quotas in [(ISLANDS[6],[2,2,2,1]),(ISLANDS[6],[2,2,1,True]),
+                               (ISLANDS[0],[2,2,1,1]),(ISLANDS[6],None)]:
+                rows=self.factorial_panel(arms)
+                row=next(r for r in rows if r.get('strategy')==arm)
+                row['factorial_bank']['hard_suffix']=quotas
+                with self.assertRaisesRegex(ValueError,'suffix|quota redistribution'):
+                    validate_records(rows)
+
         def test_proposal_receipt_enforces_layout_policy_and_work(self):
             work = dict.fromkeys(PROPOSALS.values(),0)
             work['adjacent_pairs']=2
@@ -1734,7 +1761,8 @@ def self_test():
 
         def test_csa_variations_require_receipts_and_whole_control(self):
             arms = (FACTORIAL_ARMS[3], COOPERATIVE, 'coop_re8')
-            for arm,key,value in [(FRAGMENT_RE,'fragment_mask','0'*15+'1'), (RESTART_RE,'restart_skips',4)]:
+            for arm,key,value in [(FRAGMENT_RE,'fragment_mask','0'*15+'1'),
+                                  (HEAVY_FRAGMENT_RE,'fragment_mask','0'*15+'1'), (RESTART_RE,'restart_skips',4)]:
                 with self.assertRaisesRegex(ValueError, 'whole-vector'):
                     validate_records(self.factorial_panel((*arms,arm)))
                 records = self.factorial_panel((*arms,CROSSOVER_RE,arm))

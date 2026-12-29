@@ -32,6 +32,22 @@ class PocketTests(unittest.TestCase):
         self.assertEqual(rank([{1,2},{1},set(),{3}]),3)
         self.assertEqual(rank([{1,2},{2,3},{1,3}]),1)
 
+    def test_archive_uses_each_generation_graph_and_counts_old_donors(self):
+        from shared_archive import Archive
+        archive = Archive.__new__(Archive)
+        archive.stage, archive.older, archive.changed = 3, 0, 0
+        archive.donor, archive.receiver = 'A', 'B'
+        seen = []
+        def fp(x, ligand):
+            seen.append(ligand)
+            return {x}
+        archive.fp = fp
+        bank = [(0,2,0,1),(1,0,1,1),(2,1,2,2),(3,2,3,3),(4,1,4,4)]
+        self.assertEqual(archive.novel(bank[:1]),bank[:1])
+        self.assertEqual(archive.novel(bank),[bank[0],bank[2]])
+        self.assertEqual(seen,['A','A','B','A'])
+        self.assertEqual((archive.changed,archive.older),(1,1))
+
     def test_pocket_avoids_overlap_and_box_excursions_before_spread(self):
         xyz = np.array([[[0.,0.,0.]],[[3.,0.,0.]],[[4.,0.,0.]],[[12.,0.,0.]]])
         pick = self.p.spread([(None,xyz)]*2,[0],np.zeros(3),np.full(3,16),np.array([1,2,3,10]))

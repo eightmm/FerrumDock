@@ -664,6 +664,7 @@ fn write_cooperative_summary(
         || d.crossover.is_some()
         || d.detail.island_mode.is_some()
         || d.detail.island_second_rank.is_some()
+        || d.detail.hard_suffix.is_some()
         || (d.exchange_interval == 0 && d.exchange_attempts != 0)
         || (d.exchange_interval == 8 && summary.transfers.is_none())
         || d.exchange_attempts.checked_mul(2) != Some(d.cross_joint_evaluations)
@@ -1896,6 +1897,7 @@ mod tests {
                     Some(fd_optim::mc_search::steric_bank::IslandMode::Early)
             },
             |s| s.diagnostics.detail.island_second_rank = Some(2),
+            |s| s.diagnostics.detail.hard_suffix = Some([1; 4]),
             |s| s.diagnostics.detail.hard_archive_entries = 2,
             |s| {
                 s.diagnostics.detail.failed_solves = 1;

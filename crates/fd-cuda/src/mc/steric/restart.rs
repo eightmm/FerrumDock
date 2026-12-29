@@ -49,6 +49,7 @@ fn prepare(
     updates: &[StericRestart],
     nt: usize,
     tolerance: f32,
+    require_restarts: bool,
 ) -> Result<([FdMcChainStateF32; SLOTS], [u32; SLOTS]), CudaError> {
     if updates.len() > HARD_SLOTS.len() {
         return Err(INVALID);
@@ -117,7 +118,7 @@ fn prepare(
             s.cur_grad_norm = m.gradient_norm;
         }
     }
-    if HARD_SLOTS.iter().any(|&i| quotas[i] != 0 && !touched[i]) {
+    if require_restarts && HARD_SLOTS.iter().any(|&i| quotas[i] != 0 && !touched[i]) {
         return Err(INVALID);
     }
     Ok((states, caps))
@@ -138,6 +139,51 @@ impl GpuStericEpoch<'_> {
         if self.suffix || self.workspace.in_flight || self.workspace.poisoned {
             return Err(INVALID);
         }
+        self.upload_checkpoint(quotas, updates, true)
+    }
+
+    /// Research only: retain a drained suffix, including soft walkers, across
+    /// further quota boundaries. No simulated host proposals: only a previously
+    /// charged hard minimum can change a walker, and only in donation slots.
+    #[cfg(test)]
+    pub(super) fn extend_population(
+        &mut self,
+        quotas: [u32; SLOTS],
+        updates: &[StericRestart],
+        ceilings: &[u32; SLOTS],
+    ) -> Result<StericCheckpointTraffic, CudaError> {
+        if !self.suffix
+            || self.workspace.in_flight
+            || self.workspace.poisoned
+            || quotas == [0; SLOTS]
+            || updates.iter().any(|u| {
+                !matches!(u.slot, 8 | 12)
+                    || u.minimum.is_none()
+                    || quotas[u.slot] == 0
+                    || self.last_states[u.slot].proposal_index != u.proposal_index
+            })
+        {
+            return Err(INVALID);
+        }
+        for (i, s) in self.last_states.iter().enumerate() {
+            if s.total_evaluations
+                .checked_add(quotas[i])
+                .is_none_or(|n| n > ceilings[i])
+                || s.proposal_index.checked_add(quotas[i]).is_none()
+                || s.total_iterations.checked_add(quotas[i]).is_none()
+            {
+                return Err(INVALID);
+            }
+        }
+        self.upload_checkpoint(quotas, updates, false)
+    }
+
+    fn upload_checkpoint(
+        &mut self,
+        quotas: [u32; SLOTS],
+        updates: &[StericRestart],
+        require_restarts: bool,
+    ) -> Result<StericCheckpointTraffic, CudaError> {
         let nt = self.workspace.num_torsions as usize;
         let (states, caps) = prepare(
             self.last_states,
@@ -145,6 +191,7 @@ impl GpuStericEpoch<'_> {
             updates,
             nt,
             self.options.feasibility_tolerance,
+            require_restarts,
         )?;
         let cuda = self.workspace.cuda.as_ref().ok_or(INVALID)?;
         self.workspace.context.ensure_submissions()?;
@@ -221,7 +268,7 @@ mod tests {
             proposal_index: 2 + u32::from(slot < 8),
             minimum: (slot != 0).then(|| donor.clone()),
         });
-        let check = |s, q, changes: &[_]| prepare(s, q, changes, 1, 0.001);
+        let check = |s, q, changes: &[_]| prepare(s, q, changes, 1, 0.001, true);
         let (got, caps) = check(states, quotas, &valid).unwrap();
         assert_eq!(caps[15], 9);
         assert_eq!(got[15].remaining_evals, 0);

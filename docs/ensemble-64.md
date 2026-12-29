@@ -164,6 +164,41 @@ independent ligand coverage, a wall-time gain or a docking result. The rule
 was studied on only eight already inspected targets; it is not enabled in
 `fdprep` and does not change the 128-attempt parent guard.
 
+## Adaptive generation and suffix audit (CH34–35, 2026-12-29)
+
+The pilot rule above now runs against pinned Panel v2 source plans, including
+retained stereo-H supplements. Generate only through the stopping point,
+seal the results, replay stopping and selection, then separately regenerate
+all 512 attempts for the 47 early stops. Require exact prefix identity before
+measuring the omitted samples. All split reports replayed byte-for-byte.
+
+|split|stops at 128 / 256 / 512|attempts / cap|failed|selected / full bank selection|eligible suffix covered within 1 Å|
+|---|---:|---:|---:|---:|---:|
+|dev 82|30 / 3 / 49|29,696 / 41,984|115|556 / 556|11,307 / 11,643|
+|exposed held 39|12 / 2 / 25|14,848 / 19,968|22|272 / 274|4,661 / 4,662|
+
+No target failed entirely. 17,408 fewer attempts than a fixed 512 per ligand
+(28.10%); this excludes audit work, not a measured wall-time saving. No
+suffix failures. Maximum energy-floor gap 0.892 kcal/mol dev and <1e-7 held.
+Two held ligands lost one representative each. By the original prepared panel
+strata, 49/50 targets with ≥8 active torsions used all 512 attempts, and the
+one early stop in this group covered just 145/256 eligible omitted samples.
+All 50 reached eight representatives, so width alone misses this limitation.
+In contrast all nine 0–2 torsion ligands stopped at 128. Full-512 selection covered
+11,297 and 4,662 eligible suffix samples respectively. Repeated samples count;
+this is not coverage of unique minima, proof of docking accuracy or a change
+to `fdprep` limits. On both splits, using pinned Python, fresh directories and
+retaining the printed seal hashes separately:
+
+```sh
+B=benchmarks/empirical_scoring
+S=dev # repeat with held_out
+seal=$("$P" -B "$B/adaptive_panel.py" generate "$K" "$OUT" --split "$S" --workers 8)
+"$P" -B "$B/adaptive_panel.py" replay "$K" "$OUT-replay" "$OUT" --split "$S" --seal "$seal" --workers 8
+suffix=$("$P" -B "$B/adaptive_suffix.py" "$K" "$OUT" "$OUT-full" --split "$S" --digest "$seal" --workers 8)
+"$P" -B "$B/adaptive_suffix.py" "$K" "$OUT" "$OUT-check" --split "$S" --digest "$seal" --replay "$OUT-full" --seal "$suffix" --workers 8
+```
+
 ## Generation
 
 Use the existing Q33 external environment (RDKit 2026.09.3, Meeko 0.8.0)

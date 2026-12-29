@@ -572,6 +572,74 @@ pub(super) fn check_device(
     let one_chunk = replay.advance(4).unwrap();
     assert_eq!(one_chunk.chains, last.snapshot.chains);
     assert!(replay.with_initial_attempts(3).is_err());
+
+    // Same population, no new initialization or recycled failed-slot work.
+    // A one-evaluation solve makes the boundaries exact proposal boundaries.
+    let extra: [u32; SLOTS] = std::array::from_fn(|i| u32::from(i != 15));
+    let ceilings = std::array::from_fn(|i| prefix[i] + suffix[i] + 2 * extra[i]);
+    let mut reference = new().with_initial_attempts(5).unwrap();
+    assert!(reference.extend_population(extra, &[], &ceilings).is_err());
+    reference.advance(0).unwrap();
+    let whole = std::array::from_fn(|i| suffix[i] + 2 * extra[i]);
+    reference.begin_suffix(whole, &changes).unwrap();
+    let expected = reference.advance(6).unwrap();
+    for round in 1..=2 {
+        let traffic = resumed.extend_population(extra, &[], &ceilings).unwrap();
+        assert_eq!(traffic.copies, 1);
+        assert!(resumed.extend_population(extra, &[], &ceilings).is_err());
+        let observed = resumed.advance_observed(1).unwrap();
+        assert_eq!(observed.observations.len(), 15);
+        assert!(observed
+            .observations
+            .iter()
+            .all(|r| r.initialization.is_none()));
+        assert_eq!(
+            observed.snapshot.total_evaluations,
+            last.snapshot.total_evaluations + round * 15
+        );
+        if round == 2 {
+            assert_eq!(observed.snapshot.chains, expected.chains);
+        }
+    }
+    assert!(resumed.extend_population(extra, &[], &ceilings).is_err());
+    assert!(resumed.begin_suffix(extra, &changes).is_err());
+
+    // Separate donation control: replace only a hard walker after the drain.
+    let limits = std::array::from_fn(|i| ceilings[i] + extra[i]);
+    let slot = 8;
+    let mut update = restart::StericRestart {
+        slot,
+        proposal_index: expected.chains[slot].state.proposal_index,
+        minimum: Some(minimum.clone()),
+    };
+    update.proposal_index += 1;
+    assert!(resumed
+        .extend_population(extra, std::slice::from_ref(&update), &limits)
+        .is_err());
+    update.proposal_index -= 1;
+    resumed
+        .extend_population(extra, &[update], &limits)
+        .unwrap();
+    let pending = resumed.advance(0).unwrap();
+    for (i, chain) in pending.chains.iter().enumerate() {
+        let prev = &expected.chains[i];
+        assert_eq!(chain.state.rng_state, prev.state.rng_state);
+        assert_eq!(chain.state.proposal_index, prev.state.proposal_index);
+        assert_eq!(chain.state.total_evaluations, prev.state.total_evaluations);
+        assert_eq!(chain.best_pose, prev.best_pose);
+        assert_eq!(
+            &chain.cur_pose,
+            if i == slot {
+                &minimum.pose
+            } else {
+                &prev.cur_pose
+            }
+        );
+    }
+    assert_eq!(
+        resumed.advance(1).unwrap().total_evaluations,
+        expected.total_evaluations + 15
+    );
     eprintln!(
         "steric checkpoint: {traffic:?}, {} device evaluations",
         one_chunk.total_evaluations

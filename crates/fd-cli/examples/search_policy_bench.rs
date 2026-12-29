@@ -105,6 +105,7 @@ enum ReChange {
     Stalled,
     Crossover,
     Fragment,
+    HeavyFragment,
     AdaptiveRestart,
     SoftPercent([u8; 3]),
     TemperatureTenths(u8),
@@ -117,6 +118,7 @@ const RE_ARMS: &[(&str, ReChange)] = &[
     ("coop_stalled_re8", ReChange::Stalled),
     ("coop_csa_re8", ReChange::Crossover),
     ("coop_fragment_re8", ReChange::Fragment),
+    ("coop_heavy_fragment_re8", ReChange::HeavyFragment),
     ("coop_restart_re8", ReChange::AdaptiveRestart),
     ("coop_re2", ReChange::Every(2)),
     ("coop_re4", ReChange::Every(4)),
@@ -182,6 +184,7 @@ impl Arm {
             "factorial_s0" => Ok(Self::Factorial(StericBankCell::StericFresh)),
             "factorial_s1" => Ok(Self::Factorial(StericBankCell::StericBank)),
             "island_continue" => Ok(Self::Island(IslandMode::Ch14)),
+            "island_adaptive" => Ok(Self::Island(IslandMode::Adaptive)),
             "island_donate" => Ok(Self::Island(IslandMode::Ch15)),
             "island_stalled" => Ok(Self::Island(IslandMode::Ch16)),
             "island_novel" => Ok(Self::Island(IslandMode::Novelty)),
@@ -219,6 +222,7 @@ impl Arm {
             Self::CsaShortMc4 => "csa-short-mc4-v1",
             Self::Factorial(cell) => cell.name(),
             Self::Island(IslandMode::Ch14) => "island-continue-v1",
+            Self::Island(IslandMode::Adaptive) => "island-adaptive-v1",
             Self::Island(IslandMode::Ch15) => "island-donate-v1",
             Self::Island(IslandMode::Ch16) => "island-stalled-v1",
             Self::Island(IslandMode::Novelty) => "island-novel-v1",
@@ -339,11 +343,11 @@ impl Options {
                      --arms mc,mc_multi_epoch_e3_csa,mc_multi_epoch_e4_csa,mc_multi_epoch_e4_anneal\n\
                      --arms mc_checkpoint_continue,mc_checkpoint_fresh,mc_checkpoint_energy,mc_checkpoint_csa\n\
                      Standalone steric bank factorial comparison, fixed evaluation budgets only:\n\
-                     --arms factorial_s1,island_continue,island_donate,island_stalled,island_novel,island_early,island_early_novel\n\
+                     --arms factorial_s1,island_continue,island_donate,island_stalled,island_novel,island_early,island_early_novel,island_adaptive\n\
                      --arms factorial_h0,factorial_h1,factorial_s0,factorial_s1\n\
                      Append ,steric-cooperative-v1 to compare checkpoint promotion against S1.\n\
                      With both controls, append ,coop_re8,coop_re16,coop_re32 for research-only exchange.\n\
-                     With coop_csa_re8: coop_fragment_re8,coop_restart_re8.\n\
+                     With coop_csa_re8: coop_fragment_re8,coop_restart_re8,coop_heavy_fragment_re8.\n\
                      With coop_re8: coop_csa_re8,coop_stalled_re8,coop_re2,coop_re4,coop_re8_weak,coop_re8_strong,\n\
                      coop_re8_nonlinear,coop_re8_cold,coop_re8_hot (one change per arm).\n\
                      Native CUDA CSA, fixed evaluation budgets only:\n\
@@ -435,7 +439,10 @@ impl Options {
         if o.arms.iter().any(|a| {
             matches!(
                 a,
-                Arm::Exchange(_, ReChange::Fragment | ReChange::AdaptiveRestart)
+                Arm::Exchange(
+                    _,
+                    ReChange::Fragment | ReChange::HeavyFragment | ReChange::AdaptiveRestart
+                )
             )
         }) && !o.arms.iter().any(|a| a.name() == "coop_csa_re8")
         {
@@ -2563,12 +2570,16 @@ fn run_one(
                 &capture,
                 Some(&cancel),
             )
-        } else if let Arm::Exchange(_, change @ (ReChange::Fragment | ReChange::AdaptiveRestart)) =
-            spec.arm
+        } else if let Arm::Exchange(
+            _,
+            change @ (ReChange::Fragment | ReChange::HeavyFragment | ReChange::AdaptiveRestart),
+        ) = spec.arm
         {
             use fd_optim::mc_search::steric_bank::{run_crossover_ablation, CrossoverMode};
             let mode = if matches!(change, ReChange::Fragment) {
                 CrossoverMode::Fragment(&f.system.kinematics)
+            } else if matches!(change, ReChange::HeavyFragment) {
+                CrossoverMode::HeavyFragment(&f.system.kinematics)
             } else {
                 CrossoverMode::StalledRestarts
             };
@@ -3052,6 +3063,12 @@ fn run_one(
             fb.number(
                 "island_second_rank",
                 diag.detail.island_second_rank.unwrap_or(0),
+            );
+        }
+        if let Some(quotas) = diag.detail.hard_suffix {
+            fb.raw(
+                "hard_suffix",
+                array(quotas.into_iter().map(|v| v.to_string())),
             );
         }
         fb.number("bank_restarts_applied", diag.bank_restarts_applied);
@@ -4114,6 +4131,7 @@ mod tests {
             "factorial_s1",
             "steric-cooperative-v1,factorial_s1",
             "island_continue,island_donate,factorial_s1",
+            "island_adaptive,island_continue,island_donate,factorial_s1",
             "island_donate,island_continue,factorial_s1",
             "island_stalled,island_continue,island_donate,factorial_s1",
             "island_early_novel,island_early,island_novel,island_continue,island_donate,factorial_s1",
@@ -4121,7 +4139,9 @@ mod tests {
         let exchange = RE_ARMS.iter().map(|&(name, _)| {
             let baseline = match name {
                 "coop_re8" => "",
-                "coop_fragment_re8" | "coop_restart_re8" => ",coop_re8,coop_csa_re8",
+                "coop_fragment_re8" | "coop_heavy_fragment_re8" | "coop_restart_re8" => {
+                    ",coop_re8,coop_csa_re8"
+                }
                 _ => ",coop_re8",
             };
             format!("{name}{baseline},{STERIC_COOPERATIVE_V1},factorial_s1")
@@ -4225,6 +4245,7 @@ mod tests {
                                 _,
                                 ReChange::Crossover
                                     | ReChange::Fragment
+                                    | ReChange::HeavyFragment
                                     | ReChange::AdaptiveRestart
                             )
                         )

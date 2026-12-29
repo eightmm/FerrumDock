@@ -379,3 +379,92 @@ FD_TEST_POPULATION_TRACE=1 cargo test --locked --offline -p fd-cli --bin ferrumd
 python3 -B benchmarks/empirical_scoring/population_traces.py new.csv trace1.log trace2.log
 # Exit 3 for any observed difference, nonzero for invalid evidence.
 ```
+
+## Ordering probe and continuation (CH33/36, 2026-12-29)
+
+At `8caccc7d` on RTX PRO 6000 Blackwell Max-Q, compare stock to a private
+build forcing the existing ordered pair-gradient path for non-block steric MC
+(`!BLOCK && (C::STERIC || flag30)`). PTX SHA-256 respectively
+`4d26f6155d362eef8596b2852e1d666e58888b4dc565ae2eec45d196618d3af9` and
+`9c7f8c4e1bfd885a5c48d2162925a2ed45f5f1dd7a90350bb6c76a4322cc826a`.
+One warm-up each, five ABBA blocks of separate debug test processes with
+tracing, same fixtures as above. Within each build 216/216 comparisons to its
+first measured process matched. But comparing the nine earlier stock traces
+to the new stock reference still finds eight observation differences and one
+changed start. **Repeatability remains unresolved.** Between builds, 12/24
+populations first differed at observations and 12 at starts. Per process,
+6,588→6,592 observations, 346,729→346,780 evaluations, 130→142 failed solves.
+Median traced process wall 9.880→4.475 s includes I/O and setup, not a matched
+work production speedup. No kernel or default change. This does not isolate
+the first divergent instruction or qualify grouped/concurrent execution.
+
+A separate live `fd-cuda` test extended a drained suffix twice without a new
+epoch. With one evaluation per proposal, 15 live slots and one failed slot,
+all chain snapshots matched a continuous suffix; one subsequent slot-8
+replacement preserved proposal indices, RNG, best poses and device counters.
+Each extension charged 15 calls. Test-only; no general multi-boundary RE8,
+lineage or device archive, no mid-solve continuation. `begin_suffix` remains
+one-shot. Private logs: `coop-main-20261229/{repeat1,across.csv,persistent.log}`.
+
+## Repeated archive and adaptive quota (CH37–39, 2026-12-29)
+
+`benchmarks/empirical_scoring/shared_archive.py LOCAL K OUT --split dev`
+(also `held_out`; add `--replay RAW` with a fresh OUT) takes the four-stage
+A/B/A/B migration study above. At each boundary retain the best and choose
+the least overlapping typed-contact partner among the next three eligible
+representatives. Fingerprint using the originating prepared ligand; only
+rigid frames transfer. Rebuild from accumulated hard outcomes on CPU, not a
+persistent GPU bank. Replaying both splits reproduced trials, archive counts
+and summaries. Compare energy-only → contact selection:
+
+|split|Top-1|Top-3|Top-9|pool|search calls each|post calls|
+|---|---:|---:|---:|---:|---:|---:|
+|dev 410|179→184|231→233|264→268|307→309|26,868,032|136,305→136,153|
+|exposed held 195|102→98|117→116|128→131|140→140|12,778,655|66,850→66,704|
+
+4,920/2,340 additional contact probes; 839/415 changed partner ranks.
+No missing outcomes, two/one failed initial slots per policy. Held Top-9
++1.54 pp [0,4.10] but Top-1 −2.05 [−4.10,−0.51] (paired target bootstrap,
+10,000 draws, unadjusted). By original panel ligand active torsions, all
+three net held Top-9 gains came from the 0–7 stratum. In the ≥8 stratum
+contact donors had 22 Top-1, 11 more at ranks 2–9, five pool-only and 32
+absent from the captured pool (70 total). Pool absence need not mean absence
+from the full trajectory. Do not promote.
+
+Separate `search_policy_bench` panel: `--arms factorial_s1,island_continue,island_donate,island_adaptive`
+with 16 starts, seeds 42–46, 32,768 cap, local 128, one grid thread and repeat.
+At the checkpoint rank hard slots by best accepted energy (then slot); pair
+worst stalled with best recently improving, once each. Transfer floor(half)
+of the stale suffix. Require four proposals, a live slot and positive suffix;
+no fresh starts, bank restarts, soft transfers or reserve changes. The
+`hard_suffix` receipt records slots 0/4/8/12. This is not `mc_adaptive`.
+
+Redistribution occurred in 150/410 dev and 77/195 held runs. Against continue,
+Top-1/9 stayed 156/217 dev, 86/110→87/111 held; ≥8 torsions unchanged at
+46/60 and 17/30. All pairs matched measured calls (13,433,151 and 6,389,760
+per arm); no incomplete runs. No speed inference from concurrent CPU jobs.
+All 1,815 shared control run records reproduced the earlier `island2` panels
+excluding timings and execution order. Only 8/410 and 6/195 adaptive common
+output records changed from continue. Adaptive local terminations: 273,643
+maximum evaluations, 25 gradient convergence, 30 line-search failures. The
+cap includes truncated local budgets; these counts do not show that deeper
+solves or earlier stops would improve quality. No default change. Private
+`coop-main-20261229/{novel4,quota}-{dev,held_out}`.
+
+## Heavy-balanced fragment crossover (CH40, 2026-12-29)
+
+With the same CPU budget and roster as the quota panel run
+`--arms factorial_s1,steric-cooperative-v1,coop_re8,coop_csa_re8,coop_fragment_re8,coop_heavy_fragment_re8`.
+The new control chooses a proper subtree minimizing `abs(Nheavy - 2*moving_heavy)`
+using membership in the prepared joint's moving list, not geometric displacement.
+Ties retain the first joint. Descendants, fresh fallback, receiving hard solves
+and accounting are unchanged. The panel CSV compares to the joint-balanced
+fragment arm, not whole-vector crossover. Masks changed in 220/410 dev and
+80/195 exposed held runs. Matched measured calls for every pair, no incomplete
+runs; both summary replays exact. Top-1/9 dev 168/227→164/225, held
+84/111→85/112. At ≥8 torsions dev 53/66→49/64, held 17/28→17/29. Dev
+Top-1 −0.98 pp [−1.95,−0.24]; held +0.51 [0,1.54]. Do not promote.
+Two repeats at 10GS and 1XJD, seeds 42/43, passed repeat validation.
+Private `coop-main-20261229/frag-{dev,held_out}`. The single-device lane
+also passed 248 fd-cuda and 23 CLI tests; neither those nor the CPU panel
+qualifies deterministic cooperative GPU docking.

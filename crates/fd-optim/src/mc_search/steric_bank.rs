@@ -161,6 +161,8 @@ pub struct StericWork {
     pub island_mode: Option<IslandMode>,
     /// One-based bank energy rank installed into island slot 12, if any.
     pub island_second_rank: Option<usize>,
+    /// CH39 suffix after optional redistribution, ordered by hard slot.
+    pub hard_suffix: Option<[usize; 4]>,
     /// Infeasible or invalid fresh poses counted in the legacy MC rejection total.
     pub fresh_restarts_rejected: usize,
     pub fresh_restarts_failed_local: usize,
@@ -607,6 +609,34 @@ pub enum IslandMode {
     Early,
     /// Combine early promotion and distance-based second donor selection.
     EarlyNovelty,
+    /// CH39: no restart, move half of one stale slot's suffix to each improving peer.
+    Adaptive,
+}
+
+/// Match the worst stalled hard slots to the best recently improving hard
+/// slots once each. The prefix is unchanged, and no failed initialization,
+/// soft slot, or previously spent call can fund a transfer. Four proposals
+/// are required so a short prefix cannot be mistaken for improvement.
+fn rebalance_suffix(mut quotas: [usize; 4], progress: [Option<Progress>; 4]) -> [usize; 4] {
+    let mut ranked = [0, 1, 2, 3];
+    let best = |i: usize| progress[i].map_or(f64::INFINITY, |p| p.best);
+    ranked.sort_unstable_by(|&a, &b| best(a).total_cmp(&best(b)).then(a.cmp(&b)));
+    let stalled = ranked
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&i| progress[i].is_some_and(Progress::stalled));
+    let improving = ranked
+        .iter()
+        .copied()
+        .filter(|&i| progress[i].is_some_and(|p| !p.stalled()));
+    for (from, to) in stalled.zip(improving) {
+        let give = quotas[from] / 2;
+        // Sum is bounded by the already validated exploration cap.
+        quotas[from] -= give;
+        quotas[to] += give;
+    }
+    quotas
 }
 
 // The list is energy ordered. Equal distances retain the cheaper donor. No
@@ -660,12 +690,20 @@ pub fn run_steric_islands(
 pub enum CrossoverMode<'a> {
     Whole,
     Fragment(&'a fd_core::MolecularKinematics),
+    /// CH40: balance the cut by prepared moving heavy atoms, not joint count.
+    HeavyFragment(&'a fd_core::MolecularKinematics),
     StalledRestarts,
 }
 
 // Parent indices precede their descendants, but sibling branches may interleave.
 // Select the most balanced proper subtree, breaking ties by prepared joint order.
 fn fragment_mask(parents: &[u32]) -> Option<u64> {
+    ranked_fragment(parents, |_, mask| {
+        parents.len().abs_diff(2 * mask.count_ones() as usize)
+    })
+}
+
+fn ranked_fragment(parents: &[u32], cost: impl Fn(usize, u64) -> usize) -> Option<u64> {
     let n = parents.len();
     if n > 64 {
         return None;
@@ -684,8 +722,10 @@ fn fragment_mask(parents: &[u32]) -> Option<u64> {
         masks[..n]
             .iter()
             .copied()
-            .filter(|m| (m.count_ones() as usize) < n)
-            .min_by_key(|m| n.abs_diff(2 * m.count_ones() as usize))
+            .enumerate()
+            .filter(|(_, m)| (m.count_ones() as usize) < n)
+            .min_by_key(|&(i, m)| cost(i, m))
+            .map(|(_, m)| m)
             .unwrap_or(0),
     )
 }
@@ -873,11 +913,29 @@ fn run_steric_bank_policy(
             match mode {
                 CrossoverMode::Whole => (),
                 CrossoverMode::StalledRestarts => work.restart_skips = Some(0),
-                CrossoverMode::Fragment(kin) => {
+                CrossoverMode::Fragment(kin) | CrossoverMode::HeavyFragment(kin) => {
                     work.fragment_mask = kin
                         .fragment_tree_indices()
                         .filter(|(p, _)| p.len() == torsions)
-                        .and_then(|(p, _)| fragment_mask(p));
+                        .and_then(|(p, _)| {
+                            if matches!(mode, CrossoverMode::Fragment(_)) {
+                                return fragment_mask(p);
+                            }
+                            if heavy
+                                .iter()
+                                .any(|&atom| atom >= kin.reference_coords().len())
+                            {
+                                return None;
+                            }
+                            ranked_fragment(p, |i, _| {
+                                let joint = &kin.joints()[i];
+                                let moved = heavy
+                                    .iter()
+                                    .filter(|&&a| joint.moving_atoms.contains(&a))
+                                    .count();
+                                heavy.len().abs_diff(2 * moved)
+                            })
+                        });
                     if work.fragment_mask.is_none() {
                         return Err(fail_early(SearchError::EvaluatorMismatch(
                             "CSA fragment needs matching prepared torsion tree",
@@ -1242,6 +1300,7 @@ fn run_factorial_inner(
                             next_id: &mut u64|
      -> Result<(), SearchError> {
         let gated = diag.progress_skips.is_some()
+            || (prefix_phase && islands == Some(IslandMode::Adaptive))
             || diag.crossover.is_some_and(|w| w.restart_skips.is_some());
         if gated {
             for sw in slots.iter_mut() {
@@ -1454,7 +1513,25 @@ fn run_factorial_inner(
 
     let mut restarts = Vec::new();
     // Stage 2b: Checkpoint intervention on RECIPIENT_SLOTS ([0, 4, 8, 12]).
-    if islands != Some(IslandMode::Ch14) && !acct.cancelled && !is_cancelled() {
+    if islands == Some(IslandMode::Adaptive) && !acct.cancelled && !is_cancelled() {
+        let quotas = RECIPIENT_SLOTS.map(|i| slots[i].remaining_suffix);
+        let progress = RECIPIENT_SLOTS.map(|i| {
+            let s = &slots[i];
+            (s.initialized
+                && s.proposals_run >= 4
+                && s.remaining_suffix > 0
+                && s.progress.best.is_finite())
+            .then_some(s.progress)
+        });
+        let after = rebalance_suffix(quotas, progress);
+        for (i, q) in RECIPIENT_SLOTS.into_iter().zip(after) {
+            slots[i].remaining_suffix = q;
+        }
+        diag.detail.hard_suffix = Some(after);
+    } else if !matches!(islands, Some(IslandMode::Ch14 | IslandMode::Adaptive))
+        && !acct.cancelled
+        && !is_cancelled()
+    {
         let mut sorted_bank: Vec<_> = pools.hard_bank.csa.members().iter().enumerate().collect();
         sorted_bank.sort_by(|(_, a), (_, b)| bank_energy_order(a, b));
         let mut second_rank = 1;
@@ -2138,6 +2215,14 @@ mod tests {
         assert_eq!(fragment_mask(&[1]), Some(0));
         assert_eq!(fragment_mask(&[0]), None);
         assert_eq!(fragment_mask(&[65; 65]), None);
+        // The heavy-balanced cut can be a different proper subtree. Include
+        // all descendants even when sibling branches interleave.
+        let parents = [5, 5, 0, 1, 2];
+        assert_eq!(
+            ranked_fragment(&parents, |i, _| [4, 2, 0, 2, 6][i]),
+            Some(0b10100)
+        );
+        assert_eq!(ranked_fragment(&[3, 0, 1], |_, _| 0), Some(0b110));
         let mask = fragment_mask(&[5, 5, 0, 1, 2]);
         assert_eq!(mask, Some(0b10101));
         let mut a = Pose::identity(5);
@@ -2202,6 +2287,24 @@ mod tests {
         let (b, again) = run();
         assert_eq!(a.result.candidates, b.result.candidates);
         assert_eq!(d, again);
+    }
+
+    #[test]
+    fn adaptive_suffix_conserves_odd_quotas_and_never_harvests_ineligible_slots() {
+        let stale = |best| Some(Progress { best, stale: 4 });
+        let recent = |best| Some(Progress { best, stale: 3 });
+        let q = [9, 11, 11, 10];
+        assert_eq!(
+            rebalance_suffix(q, [None, stale(0.), recent(-2.), recent(-1.)]),
+            [9, 6, 16, 10]
+        );
+        assert_eq!(
+            rebalance_suffix(q, [stale(1.), stale(4.), recent(-2.), recent(-2.)]),
+            [5, 6, 16, 14]
+        );
+        assert_eq!(rebalance_suffix(q, [stale(1.); 4]), q);
+        assert_eq!(rebalance_suffix(q, [recent(1.); 4]), q);
+        assert_eq!(rebalance_suffix(q, [None; 4]), q);
     }
 
     #[test]
