@@ -101,6 +101,25 @@ Top-9 +1.95 pp [−2.44,6.59] also used more direct calls. RE8 without
 crossover reached 158/222 Top-1/9 on split. These are not grounds to enable
 multi-conformer initialization or crossover by default.
 
+On the previously used held split, CSA+RE8 results reversed part of the
+development trend. No failed or empty combinations in 195 cases per method:
+
+| CSA+RE8 | Held Top-1/3/9/pool | Search calls | Post-search direct calls |
+|---|---|---:|---:|
+| full |58/79/85/95|6,389,760|25,865|
+| split |75/92/105/113|6,388,898|32,857|
+| energy2 |80/95/107/113|6,389,760|32,940|
+| diverse2 |75/91/102/109|6,388,895|32,775|
+
+Split versus full gained 8.72 pp Top-1 [2.56,15.38] and 10.26 pp Top-9
+[4.62,16.41]. The additional change from split to energy2 was +2.56 pp
+Top-1 [−4.10,9.23] and +1.03 pp Top-9 [−4.62,6.67]. Thus most of the
+observed improvement over full was already present with the same conformer.
+Changing to diverse2 yielded no net Top-1 gain over split. Without crossover,
+RE8 split had 73/100 Top-1/9 and RE8 energy2 had 80/108. No consistent
+crossover benefit. These results use much less search than the earlier GPU
+Ensemble64 and a different selector; the percentages are not interchangeable.
+
 ## Resident checkpoint
 
 `run_resident_crossover_re8` uses the existing exchange-capable resident
