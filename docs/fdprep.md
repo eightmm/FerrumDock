@@ -503,7 +503,8 @@ Additional opt-in routes (`--preset biological`, matching pinned inputs and
 ### Multi-ligand state-library and screen aggregation
 
 `tools/fdprep state-library SOURCE -o OUT_DIR [--enumerate-stereo]
-[--tautomers] [--conformers N] [--conformer-rmsd A] [--conformer-relax none|mmff94s] [--seed N]
+[--tautomers] [--conformers N] [--conformer-rmsd A] [--conformer-relax none|mmff94s]
+[--conformer-pool N|auto] [--seed N]
 [--receptor REC.fdmol --box-json BOX.json [--screen-seed N]]` expands a
 multi-record `.smi` (`SMILES` or `SMILES ID`) or `.sdf` into a single native
 verified `prepared-library` (`prepared-library.{manifest,pack}`) plus full
@@ -535,9 +536,16 @@ referencing zero-based `ligand_row` indices for simultaneous shared-grid
   there is no UFF fallback. Each attempt has a relaxation report, including
   before/after energies in kcal/mol when available, in the opt-in receipt.
   A parent without surviving conformers blocks publication. These energies
-  are not binding scores or cross-state relative populations. The preparer
-  keeps first accepted representatives, not necessarily the lowest-energy
+  are not binding scores or cross-state relative populations. Without pooling,
+  keep first accepted representatives, not necessarily the lowest-energy
   member. [Q33 diagnostics](conformer-33.md) separately study energy-sorted banks.
+- **Optional diverse starts**: `--conformer-relax mmff94s --conformer-pool auto
+  --conformers 8` tries 16, 64 or 128 structures per state based on RDKit
+  flexibility, then exports **up to** eight without repeating structures.
+  Alternatively specify an integer pool at least as large as the output limit.
+  Requires positive RMSD threshold. Total attempts across all states must not
+  exceed 128 per parent. [Selection and receipt details](ensemble-64.md#opt-in-library-selection-2026-12-29).
+  Attempt IDs may exceed 99 and have gaps. Use `row` for prepared-library order.
 - **Limits and validation**:
   The parent input is bounded at 64 MiB and 10,000 parents; this is not
   constant-memory streaming. Deterministic task IDs (`<parent_id>__s<state:03d>_c<conf:02d>`),

@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import fdprep_cli as cli
+import fdprep_diversity as diversity
 import fdprep_relax as relax
 import fdprep_state_library as library
 import fdprep_states as states
@@ -34,6 +35,24 @@ class RelaxPolicyTests(unittest.TestCase):
             with patch('sys.stderr'), self.assertRaises(SystemExit):
                 parse(args + ['--conformer-relax', 'uff'])
 
+    def test_selection_limits_and_both_parsers(self):
+        args = ['input.smi', '-o', 'out']
+        for parse in (library._arguments, lambda argv: cli.arguments(['state-library', *argv])):
+            self.assertIsNone(parse(args).conformer_pool)
+            self.assertEqual(parse(args + ['--conformer-pool', 'auto']).conformer_pool, 'auto')
+        for bad in ['bad', '0', '7', '129']:
+            with self.assertRaisesRegex(ValueError, 'conformer-pool'):
+                diversity.budget(bad, 8, None)
+        self.assertEqual(diversity.budget('128', 8, None), 128)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)/'test.smi'
+            source.write_text('CCO ethanol\n')
+            stage = Path(tmp)/'out'
+            stage.mkdir()
+            for opts in ({}, {'conformer_relax':'mmff94s', 'conformer_rmsd':0}):
+                with self.assertRaisesRegex(ValueError, 'conformer-pool requires'):
+                    library.build_state_library(source, stage, sys.executable, Mock(), conformer_pool='16', **opts)
+
     def test_api_rejects_unknown_method_before_preparation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -51,6 +70,49 @@ class RelaxChemistryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         pi.load_backend()
+
+    def test_hybrid_energy_window_and_failed_export_do_not_suppress_fallback(self):
+        mol = pi.Chem.MolFromSmiles('CC')
+        xyz = [[(0.,0.,0.),(d,0.,0.)] for d in (1.,1.1,3.,9.,4.)]
+        def select(accepted=None):
+            return list(diversity.select(mol, [0.,0.,1.,10.001,10.], xyz,
+                                         library.kabsch_rmsd, 4, .5, accepted))
+        self.assertEqual(select(), [0,4,2])
+        self.assertEqual(select(lambda i: i!=0), [0,1,4,2])
+        with self.assertRaisesRegex(ValueError, 'invalid conformer pool'):
+            list(diversity.select(mol,[math.nan],xyz[:1],library.kabsch_rmsd,1,.5))
+
+    @unittest.skipUnless(BINARY.is_file(), 'requires built ferrumdock')
+    def test_hybrid_live_receipts_per_state_cap_replay_and_no_padding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root/'test.smi'
+            source.write_text('CCO rigid\nCCCCCCC mobile\n')
+            def build(name):
+                args = cli.arguments(['state-library', str(source), '-o', str(root/name),
+                                      '--binary', str(BINARY), '--conformers', '4',
+                                      '--conformer-pool','auto','--conformer-relax','mmff94s'])
+                return json.loads((cli.run(args)/library.RECEIPT_NAME).read_text())
+            receipt = build('first')
+            self.assertEqual(receipt, build('second'))
+            self.assertEqual(receipt['options']['selection'], diversity.POLICY)
+            self.assertEqual([p['attempts_per_state'] for p in receipt['parents']], [[16],[64]])
+            self.assertEqual([p['prepared_rows'] for p in receipt['parents']], [1,4])
+            attempts = receipt['records'] + receipt['unselected'] + receipt['rejected']
+            self.assertEqual(len(attempts), receipt['counts']['attempts_total'])
+            self.assertEqual(len({r['task_id'] for r in attempts}), 80)
+            self.assertEqual(len({r['seed'] for r in attempts}), 80)
+            for pid in ('rigid','mobile'):
+                selected = [r for r in receipt['records'] if r['parent_id']==pid]
+                floor = min(r['relaxation']['energy_after'] for r in attempts if r['parent_id']==pid)
+                self.assertEqual(selected[0]['relaxation']['energy_after'], floor)
+                self.assertTrue(all(r['relaxation']['energy_after']<=floor+10 for r in selected))
+            source.write_text('CC(O)F stereo\n')
+            (root/'empty').mkdir()
+            with self.assertRaisesRegex(ValueError, 'per-parent cap'):
+                library.build_state_library(source, root/'empty', str(BINARY),
+                                            Mock(), enumerate_stereo=True, conformer_pool='128',
+                                            conformer_relax='mmff94s')
 
     def test_deterministic_all_atom_relaxation_preserves_state(self):
         for smiles in ('C[C@H](O)F', 'C/C=C/Cl', 'C/C=N/[H]', 'C[NH3+]', 'c1ccoc1'):

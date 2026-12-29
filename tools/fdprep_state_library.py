@@ -26,6 +26,7 @@ import tempfile
 import meeko_offline as pi
 import fdprep_library as lib
 import fdprep_relax as relax
+import fdprep_diversity as diversity
 import fdprep_states as states
 
 SCHEMA = 'fdprep-state-library-v1'
@@ -346,6 +347,24 @@ def _heavy_automorphisms(mol) -> list[tuple[int, ...]]:
     return list(dict.fromkeys(tuple(dense[match[i]] for i in indices) for match in matches))
 
 
+def _selected_attempts(st, attempts, kept, perms, threshold, limit, unselected):
+    pool = list(attempts)
+    energies = [lineage['relaxation']['energy_after'] for lineage, _, _ in pool]
+    coords = [xyz for _, _, xyz in pool]
+    attempted = set()
+    for i in diversity.select(st['mol'], energies, coords,
+                              lambda a, b: symmetry_rmsd(a, b, perms), limit, threshold,
+                              accepted=lambda i: bool(kept and kept[-1][0] == pool[i][0]['task_id'])):
+        attempted.add(i)
+        pool[i][0]['selection_rank'] = len(kept) + 1
+        yield pool[i]
+    floor = min(energies, default=math.inf)
+    for i, (lineage, _, _) in enumerate(pool):
+        if i not in attempted:
+            reason = 'energy-window' if energies[i] > floor + diversity.WINDOW else 'diversity-or-limit'
+            unselected.append(dict(lineage, reason=reason))
+
+
 def build_state_library(
     source: Path,
     stage: Path,
@@ -358,6 +377,7 @@ def build_state_library(
     seed: int = 42,
     conformer_rmsd: float = DEFAULT_CONFORMER_RMSD,
     conformer_relax: str = 'none',
+    conformer_pool=None,
     receptor: Path | None = None,
     box_json: Path | None = None,
     screen_seed: int | None = None,
@@ -379,6 +399,8 @@ def build_state_library(
         raise ValueError('conformer-rmsd must be finite and >= 0.0')
     if conformer_relax not in ('none', relax.METHOD):
         raise ValueError('conformer-relax must be none or mmff94s')
+    if conformer_pool is not None and (conformer_relax != relax.METHOD or conformer_rmsd <= 0):
+        raise ValueError('conformer-pool requires --conformer-relax mmff94s and positive conformer-rmsd')
     if (receptor is None) != (box_json is None):
         raise ValueError('provide both --receptor and --box-json to write screen-manifest.json')
     if receptor is not None:
@@ -404,6 +426,7 @@ def build_state_library(
     parent_summaries = []
     all_deduplicated = []
     all_rejected = []
+    unselected = []
     all_reviews = []
     attempts_total = 0
     states_total = 0
@@ -445,25 +468,27 @@ def build_state_library(
                             tautomer=(cand_smiles != iso_smiles),
                         ))
 
-            if len(chem_states) * conformers > MAX_ATTEMPTS_PER_PARENT:
+            budgets = [diversity.budget(conformer_pool, conformers, st['mol']) for st in chem_states]
+            if sum(budgets) > MAX_ATTEMPTS_PER_PARENT:
                 raise ValueError(
-                    f'parent {pid!r}: {len(chem_states) * conformers} conformer attempts exceed '
-                    f'per-parent cap {MAX_ATTEMPTS_PER_PARENT}; reduce --conformers'
+                    f'parent {pid!r}: {sum(budgets)} conformer attempts exceed '
+                    f'per-parent cap {MAX_ATTEMPTS_PER_PARENT}; reduce --conformers or --conformer-pool'
                 )
+            unselected_start = len(unselected)
 
             states_total += len(chem_states)
             p_prepared = 0
             p_dedup = 0
-            p_rejected = 0
+            rejected_start = len(all_rejected)
 
             for st_idx, st in enumerate(chem_states):
                 automorphisms = (_heavy_automorphisms(st['mol'])
-                                 if conformer_rmsd > 0 and conformers > 1 else None)
+                                 if conformer_rmsd > 0 and budgets[st_idx] > 1 else None)
                 kept_coords_for_state = []  # list of (task_id, heavy_coords)
+                offset = sum(budgets[:st_idx])
 
-                for conf_idx in range(conformers):
-                    attempts_total += 1
-                    attempt_seed = (seed + p_rec['record'] * 1009 + st_idx * conformers + conf_idx) % (1 << 31)
+                def generate(conf_idx):
+                    attempt_seed = (seed + p_rec['record'] * 1009 + offset + conf_idx) % (1 << 31)
                     tid = make_task_id(pid, st_idx, conf_idx)
                     lineage = dict(
                         parent_id=pid, task_id=tid, isomer_index=st['isomer_index'],
@@ -473,7 +498,12 @@ def build_state_library(
                     if conformer_relax == relax.METHOD:
                         lineage.update(relaxation=relax.attempt(), formal_charge=st['formal_charge'])
                     try:
-                        block = states.embed(st['mol'], attempt_seed)
+                        if conformer_pool is None:
+                            block = states.embed(st['mol'], attempt_seed)
+                        else:
+                            small, random = bool(conf_idx & 2), bool(conf_idx & 1)
+                            lineage.update(embedding='srETKDGv3' if small else 'ETKDGv3', random_coords=random)
+                            block = states.embed(st['mol'], attempt_seed, small_ring=small, random_coords=random)
                         if conformer_relax == relax.METHOD:
                             block = relax.relax(block, st['mol'], lineage['relaxation'])
                         heavy_coords = _heavy_coords_from_sdf_block(block)
@@ -482,12 +512,18 @@ def build_state_library(
                             raise
                         if conformer_relax == relax.METHOD:
                             lineage['relaxation']['error'] = str(exc)
-                        p_rejected += 1
                         all_rejected.append(dict(lineage, reason=str(exc)))
-                        continue
+                        return None
+                    return lineage, block, heavy_coords
 
-                    # Deterministic heavy-atom conformer deduplication within (parent_id, state).
-                    if conformer_rmsd > 0.0 and kept_coords_for_state:
+                attempts_total += budgets[st_idx]
+                candidates = filter(None, map(generate, range(budgets[st_idx])))
+                if conformer_pool is not None:
+                    candidates = _selected_attempts(st, candidates, kept_coords_for_state, automorphisms,
+                                                    conformer_rmsd, conformers, unselected)
+                for lineage, block, heavy_coords in candidates:
+                    tid, attempt_seed = lineage['task_id'], lineage['seed']
+                    if conformer_pool is None and conformer_rmsd > 0.0 and kept_coords_for_state:
                         nearest_id, nearest_rmsd = None, math.inf
                         for kept_tid, kept_xyz in kept_coords_for_state:
                             d = symmetry_rmsd(heavy_coords, kept_xyz, automorphisms=automorphisms)
@@ -524,7 +560,6 @@ def build_state_library(
                             raise ValueError('native rejection: ' + check.stderr.strip()[-500:])
                     except Exception as exc:
                         shutil.rmtree(folder, ignore_errors=True)
-                        p_rejected += 1
                         all_rejected.append(dict(lineage, reason=str(exc)))
                         continue
 
@@ -561,9 +596,11 @@ def build_state_library(
                 states=len(chem_states),
                 prepared_rows=p_prepared,
                 deduplicated=p_dedup,
-                rejected=p_rejected,
+                rejected=len(all_rejected)-rejected_start,
                 reviews=len(parent_reviews),
             ))
+            if conformer_pool is not None:
+                parent_summaries[-1].update(attempts_per_state=budgets, unselected=len(unselected)-unselected_start)
 
         if not accepted_records:
             raise ValueError('no prepared state-library rows produced')
@@ -647,6 +684,11 @@ def build_state_library(
             )
             if conformer_relax == relax.METHOD:
                 receipt['options'].update(conformer_relax=conformer_relax, relaxation=relax.settings())
+            if conformer_pool is not None:
+                receipt['options'].update(conformer_pool=conformer_pool, selection=diversity.POLICY,
+                                          method='ETKDGv3+srETKDGv3', energy_window_kcal_mol=diversity.WINDOW)
+                receipt['counts']['unselected'] = len(unselected)
+                receipt['unselected'] = unselected
             with open(stage / RECEIPT_NAME, 'x', encoding='utf-8') as stream:
                 json.dump(receipt, stream, indent=2, sort_keys=True, allow_nan=False)
                 stream.write('\n')
@@ -670,8 +712,9 @@ def _arguments(argv):
     parser.add_argument('--binary', default='ferrumdock', help='native ferrumdock executable')
     parser.add_argument('--enumerate-stereo', action='store_true', help='expand unassigned R/S and E/Z sites only')
     parser.add_argument('--tautomers', action='store_true', help='expand same-charge tautomers only (no pKa)')
-    parser.add_argument('--conformers', type=int, default=1, help='ETKDGv3 attempts per chemical state (1..16)')
+    parser.add_argument('--conformers', type=int, default=1, help='attempts per state (1..16); with --conformer-pool, maximum exported per state')
     relax.add_argument(parser)
+    diversity.add_argument(parser)
     parser.add_argument('--conformer-rmsd', type=float, default=DEFAULT_CONFORMER_RMSD,
                         help='heavy-atom Kabsch RMSD deduplication threshold in A within each state (0 disables)')
     parser.add_argument('--seed', type=int, default=42, help='base deterministic RNG seed')
@@ -704,6 +747,7 @@ def run(args, ligand_fn=None):
             seed=args.seed,
             conformer_rmsd=args.conformer_rmsd,
             conformer_relax=getattr(args, 'conformer_relax', 'none'),
+            conformer_pool=getattr(args, 'conformer_pool', None),
             receptor=args.receptor,
             box_json=args.box_json,
             screen_seed=args.screen_seed,

@@ -1189,13 +1189,15 @@ def arguments(argv):
         cmd.add_argument('--binary', default='ferrumdock', help='native validation executable')
         if name == 'state-library':
             import fdprep_relax
+            import fdprep_diversity
             fdprep_relax.add_argument(cmd)
+            fdprep_diversity.add_argument(cmd)
             cmd.add_argument('--enumerate-stereo', action='store_true',
                              help='expand unassigned R/S and E/Z sites only')
             cmd.add_argument('--tautomers', action='store_true',
                              help='expand same-charge tautomers only (no pKa)')
             cmd.add_argument('--conformers', type=int, default=1,
-                             help='ETKDGv3 attempts per chemical state (1..16)')
+                             help='attempts per state (1..16); with --conformer-pool, maximum exported per state')
             cmd.add_argument('--conformer-rmsd', type=float, default=0.5,
                              help='heavy-atom Kabsch RMSD deduplication threshold in A within each state (0 disables)')
             cmd.add_argument('--seed', type=int, default=42, help='base deterministic RNG seed')
@@ -1389,6 +1391,7 @@ def run(args):
                 seed=args.seed,
                 conformer_rmsd=args.conformer_rmsd,
                 conformer_relax=getattr(args, 'conformer_relax', 'none'),
+                conformer_pool=getattr(args, 'conformer_pool', None),
                 receptor=args.receptor,
                 box_json=args.box_json,
                 screen_seed=args.screen_seed,

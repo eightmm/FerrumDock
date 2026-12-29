@@ -37,6 +37,19 @@ class EnsembleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 summarize({},'dev',ids,[42],2,'hash')
 
+    def test_hybrid_comparison_requires_both_arms_and_keeps_effort_drift(self):
+        from ensemble64 import EFFORT
+        rows = {('t',42,arm): dict(distinct=8, candidates=160, top1=i, top3=1, top9=1, pool=1,
+                                  **dict.fromkeys(EFFORT,100+i))
+                for i,arm in enumerate(('diverse8','hybrid8'))}
+        def report():
+            return summarize(rows,'dev',['t'],[42],1,'hash',hybrid=True)
+        control, hybrid = report()
+        self.assertEqual((control['top1'],hybrid['top1_gains'],hybrid['different_effort']),(0,1,1))
+        del rows['t',42,'diverse8']
+        with self.assertRaisesRegex(ValueError,'incomplete trials'):
+            report()
+
     def test_task_reuse_does_not_drop_or_merge_stream_seeds(self):
         for n in (1,3,8):
             arms = assign(list(range(n)),lambda i,j:abs(i-j))

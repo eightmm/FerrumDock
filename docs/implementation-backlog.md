@@ -350,6 +350,20 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### Hybrid starting conformers — 2026-12-29
+
+[External state-library](ensemble-64.md#opt-in-library-selection-2026-12-29)
+can oversample up to the existing 128-attempt parent cap and export a bounded
+energy-windowed set by shape, chain/ring torsions and polar distance changes.
+Synthetic native round trip: auto 288 attempts across four parents → 8/1/1/8
+rows, zero rejected, 270 unselected. Fixed 8/16/32/64/128 attempts per parent
+also verified these widths. The auto library (including original attempt IDs
+above 99) completed 18/18 mini-receptor CPU tasks and aggregated to four parents
+in JSON, TSV and SQLite. This is not evidence for an optimal generation
+budget. Panel selection replay improves chain TFD but not minimum RMSD vs
+shape-only selection. No default change; adaptive early stopping, larger
+research budgets and MC starting-frame design are separate work.
+
 ### Conformer flexibility and elite transfer — 2026-12-29
 
 [CH23 replay](ensemble-64.md#ch23-flexibility-replay-2026-12-29) retained 183/195

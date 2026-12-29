@@ -154,7 +154,7 @@ def tasks(plan):
 EFFORT = ('chains_completed','mc_proposals_completed','total_evaluations','empirical_evaluations','failed_local_solves')
 
 
-def evaluate(local,out,*,destination=None):
+def evaluate(local,out,*,destination=None,hybrid=False):
     import numpy as np
     from conf33 import read,sha,save,select
     from pool34 import stream,references
@@ -212,7 +212,7 @@ def evaluate(local,out,*,destination=None):
                 results[t,s,arm] = dict(target=t,seed=s,arm=arm,distinct=len(set(indices)),candidates=len(pool),**effort,
                     top1=int(hits[0]),top3=int(any(hits[:3])),top9=int(any(hits)),pool=int(any(hits) or any(rms(p)<=2 for p in pool)))
     destination = destination or out
-    summary = summarize(results,split,sorted(plan['prepared']),plan['seeds'],plan['roster'],next(iter(ptx)))
+    summary = summarize(results,split,sorted(plan['prepared']),plan['seeds'],plan['roster'],next(iter(ptx)),hybrid=hybrid)
     save(destination/'trials.csv',list(results.values()))
     save(destination/'summary.csv',summary)
     return results,next(iter(ptx))
@@ -224,14 +224,17 @@ def adaptive_arm(torsions):
     return 'diverse2' if torsions<5 else 'diverse4' if torsions<8 else 'diverse8'
 
 
-def summarize(results,split,ids,seeds,roster,ptx,*,torsions=None):
+def summarize(results,split,ids,seeds,roster,ptx,*,torsions=None,hybrid=False):
     summary = []
     require(ids and len(set(ids))==len(ids)<=roster and len(set(seeds))==len(seeds)>0,'invalid denominator')
-    require(set(results)=={(t,s,a) for t in ids for s in seeds for a in
-                           ('single','energy4','energy8','diverse2','diverse4','diverse8')},'incomplete trials')
+    arms = ('diverse8','hybrid8') if hybrid else ('single','energy4','energy8','diverse2','diverse4','diverse8')
+    require(set(results)=={(t,s,a) for t in ids for s in seeds for a in arms},'incomplete trials')
     pairs = [('single','single'),('energy4','single'),('energy8','energy4'),
              ('diverse2','single'),('diverse4','energy4'),('diverse8','energy8'),('diverse8','diverse4'),
              ('energy8','single'),('diverse4','single'),('diverse8','single')]
+    if hybrid:
+        require(torsions is None, 'hybrid comparison requires fixed width')
+        pairs = [('diverse8','diverse8'),('hybrid8','diverse8')]
     if torsions is not None:
         require(set(torsions)==set(ids),'incomplete flexibility roster')
         results = dict(results)

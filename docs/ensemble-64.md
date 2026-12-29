@@ -7,6 +7,80 @@ search, scoring or preparation defaults. No copying of torsion arrays between
 independently prepared graphs. This experiment uses independent resident MC,
 not CSA or replica exchange.
 
+## Opt-in library selection (2026-12-29)
+
+```sh
+tools/fdprep state-library parents.smi -o library --binary /path/to/ferrumdock \
+  --conformer-relax mmff94s --conformer-pool auto --conformers 8
+```
+
+Use the pinned preparation environment. Without `--conformer-pool` the old
+attempt count, seeds, first-accepted deduplication and receipt are unchanged.
+With it, `--conformers` is the **maximum number exported per chemical state**
+(1–16), not the number of attempts. Give a fixed pool from that limit to 128,
+or `auto`: 16/64/128 attempts for 0–2/3–5/≥6 strict RDKit rotatable bonds.
+This is not the prepared docking torsion count. The **sum** across states of
+one parent must still fit 128; lower the explicit pool if necessary. No
+implicit reduction, UFF fallback, cross-state energy comparison or padding.
+
+`hybrid-maxmin-v1` cycles ETKDGv3 and srETKDGv3, each distance then random
+initialization. Validate and minimize every generated conformer. Within 10
+kcal/mol of the lowest converged MMFF94s energy, select the lowest energy
+first. Next maximize the minimum distance to already exported conformers;
+break ties by lower energy then attempt index. Require a positive symmetry
+RMSD threshold (default 0.5 Å); failed exports never become centers. Distance
+is 0.5 f(heavy symmetry RMSD) + 0.25 chain TFD + 0.125 ring TFD + 0.125 f(polar
+distance change), where f(x)=x/(1+x) in Å, TFD is RDKit unweighted capped at
+one, missing components contribute zero, and the final input is the mean
+absolute change of sorted pair distances among N/O/S/charged heavy atoms.
+These proxies do not classify ring families or perceive pharmacophores.
+
+`conformer_index` and task ID identify the original attempt (possibly ≥100),
+not row or `selection_rank`. Per-parent `attempts_per_state` records resolved
+budgets. The receipt accounts for prepared, rejected, deduplicated and
+`unselected` attempts; the latter includes RMSD exclusions and the selection
+limit as well as out-of-window candidates. Aggregate counts and screening use
+only prepared rows. Each is still an independent task; this option does not
+freeze torsions during MC or activate a cooperative search.
+
+## Selection-only comparison on Ensemble64
+
+Compare on the *same* already deduplicated pools below, not freshly generated
+CLI inputs. Across 86/121 targets with eight eligible structures, median
+within-target mean chain TFD was 0.300 (energy8), 0.330 (diverse8), 0.345
+(hybrid8); median minimum pair RMSD 0.743/1.543/1.381 Å; median mean relative
+energy 1.83/4.61/4.83 kcal/mol. Shape separation and energy therefore do not
+uniformly improve. Two replays produced identical target and summary CSVs.
+The geometry-only table does not measure docking success.
+
+A separate RTX PRO 6000 Blackwell Max-Q run compared these two selections
+with the same requested independent MC schedule as below. Repeated indices
+fill eight streams for the benchmark only. Exact shared stream jobs ran once.
+5,045 dev + 2,420 held jobs completed, excluding warm-ups. Both trial and
+summary CSVs replayed bytewise, and all 605 diverse8 control records agreed
+with the earlier experiment. The first held replay was requested before its
+seal was available and rejected; only the sealed replay is reported.
+
+| Split | Top-1/3/9/pool diverse8 → hybrid8 | Actual evaluations | Pairs with different effort |
+|---|---|---|---:|
+| Dev |235/280/323/392 → 241/286/331/387|1,616,080,563 → 1,615,824,309|315/410|
+| Held |126/151/162/181 → 128/146/160/179|765,460,113 → 765,325,241|160/195|
+
+Held Top-1 +1.03 pp [−2.56,5.64], Top-3 −2.56 [−5.13,−0.51], Top-9
+−1.03 [−5.13,2.56]. These exploratory target-bootstrap intervals are not
+adjusted for multiple comparisons. The selection changes ligand files and
+therefore may also change RNG streams. No promotion or matched-cost claim.
+This does **not** evaluate the new auto pool budgets or a new MC initializer.
+
+```sh
+# L=data/local, K contains expand1 and expand-held1, P=pinned Python
+B=benchmarks/empirical_scoring
+"$P" -B "$B/start_diversity.py" "$K" "$K/selection"
+# Authorized GPU; run separately for each split. Replay does not launch CUDA.
+"$P" -B "$B/hybrid_dock.py" "$L" "$K" "$K/selection" "$K/h-dev" --split dev
+"$P" -B "$B/hybrid_dock.py" "$L" "$K" "$K/selection" "$K/h-replay" --split dev --replay "$K/h-dev"
+```
+
 ## Generation
 
 Use the existing Q33 external environment (RDKit 2026.09.3, Meeko 0.8.0)

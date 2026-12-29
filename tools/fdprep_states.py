@@ -125,10 +125,12 @@ def hypotheses(mol, tautomers):
             yield item, None
 
 
-def embed(mol, seed):
+def embed(mol, seed, *, small_ring=False, random_coords=False):
     Chem = pi.Chem
     m = Chem.AddHs(mol)
-    params = pi.AllChem.ETKDGv3()
+    params = pi.AllChem.srETKDGv3() if small_ring else pi.AllChem.ETKDGv3()
+    if random_coords:
+        params.useRandomCoords = True
     params.numThreads = 1
     params.randomSeed = seed
     params.enforceChirality = True
