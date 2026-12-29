@@ -655,13 +655,12 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
     if ordered_pairs
         && (backend != BackendKind::Cuda
             || !resident_mc
-            || ragged_mc
             || search_strategy != SearchStrategyKind::Mc
             || optimizer != OptimizerVariant::Opt00Bfgs
             || !values.contains_key("--optimizer")
             || std::env::var_os("FD_CUDA_MC_WARPS_PER_BLOCK").is_some_and(|v| v != "4"))
     {
-        return Err(usage_err("--ordered-pair-gradients requires ordinary CUDA --resident-mc --optimizer opt00, with auto or four warps"));
+        return Err(usage_err("--ordered-pair-gradients requires CUDA --resident-mc --optimizer opt00, with auto or four warps"));
     }
     use crate::dock::ResidentTrial;
     let trial = if let Some(value) = values.get("--opt01-trial") {
@@ -1384,7 +1383,10 @@ fn task_parser<'a>(
             overwrite: cfg.overwrite,
             opt_ins: SearchOptIns {
                 pose_selection: cfg.pose_selection,
-                resident_pair_stage: matches!(cfg.trial, crate::dock::ResidentTrial::Ordered),
+                resident_pair_stage: !cfg.ragged_mc
+                    && matches!(cfg.trial, crate::dock::ResidentTrial::Ordered),
+                ragged_ordered: cfg.ragged_mc
+                    && matches!(cfg.trial, crate::dock::ResidentTrial::Ordered),
                 device_diversity: cfg.device_diversity,
                 parquet_dir: cfg.parquet_dir.clone(),
                 canonical_results: cfg.canonical_results,
@@ -4660,6 +4662,8 @@ fn write_batch_json(
     let trial_mapping;
     let cuda_mapping = if cfg.backend != BackendKind::Cuda {
         "none"
+    } else if cfg.ragged_mc && matches!(cfg.trial, crate::dock::ResidentTrial::Ordered) {
+        crate::dock::RAGGED_ORDERED_MAPPING
     } else if !matches!(cfg.trial, crate::dock::ResidentTrial::Standard) {
         trial_mapping = cfg.trial.mapping();
         &trial_mapping

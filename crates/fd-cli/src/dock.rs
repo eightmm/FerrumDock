@@ -7,6 +7,7 @@ mod candidate_audit;
 mod pockets;
 mod population;
 mod ragged_mc;
+pub(crate) const RAGGED_ORDERED_MAPPING: &str = "ragged-ordered-pair-warp-per-chain";
 mod resident_lga;
 mod steric_cooperative;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -719,6 +720,8 @@ pub(crate) struct SearchOptIns {
     pub(crate) resident_lga: bool,
     /// Explicit ordered resident MC, whose workspace also holds pair staging.
     pub(crate) resident_pair_stage: bool,
+    /// Ordered mixed-ligand MC folds pairs in-loop; no staging buffer.
+    pub(crate) ragged_ordered: bool,
     pub(crate) init_sampler: InitSamplerKind,
     pub(crate) precondition: PreconditionKind,
     pub(crate) auto_budget: AutoBudgetPolicy,
@@ -9194,6 +9197,7 @@ fn parse_search_opt_ins(
         resident_csa: false,
         resident_lga: false,
         resident_pair_stage: false,
+        ragged_ordered: false,
         restraints,
         require_restraints: false,
         init_sampler,
@@ -10417,15 +10421,26 @@ fn resident_pose_geometry(
 }
 
 #[derive(Clone, Copy)]
-enum SnapshotPose {
+enum SnapshotPose<'a> {
     Best,
-    Current,
+    // Only a feasible best from this very snapshot may supply geometry.
+    Current(Option<&'a CandidatePose>),
+}
+
+fn same_pose_bits(a: &LocalOptPoseF32, b: &LocalOptPoseF32) -> bool {
+    a.translation.map(f32::to_bits) == b.translation.map(f32::to_bits)
+        && a.orientation.map(f32::to_bits) == b.orientation.map(f32::to_bits)
+        && a.torsions.len() == b.torsions.len()
+        && a.torsions
+            .iter()
+            .zip(&b.torsions)
+            .all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
 fn resident_snapshot_candidate(
     task: ResidentTask<'_>,
     snapshot: &fd_cuda::McChainSnapshot,
-    source: SnapshotPose,
+    source: SnapshotPose<'_>,
     pivot: Vec3,
     tolerance: f32,
     candidate_id: u64,
@@ -10443,7 +10458,7 @@ fn resident_snapshot_candidate(
             st.best_feasible != 0,
         ),
         // The current snapshot carries the last attempted proposal index, including rejections.
-        SnapshotPose::Current => (
+        SnapshotPose::Current(_) => (
             &snapshot.cur_pose,
             st.cur_inter_energy,
             st.cur_intra_energy,
@@ -10453,7 +10468,6 @@ fn resident_snapshot_candidate(
             st.cur_max_box_violation <= tolerance,
         ),
     };
-    let (pose, atom_coords, heavy_coords) = resident_pose_geometry(task.prepared, raw)?;
     let energy = PoseEnergy {
         intermolecular: f64::from(inter),
         intramolecular: f64::from(intra),
@@ -10464,6 +10478,21 @@ fn resident_snapshot_candidate(
     if !energy.is_finite() {
         return None;
     }
+    // A new best often is also the accepted current. Keep both admissions,
+    // IDs, proposal indices and independent feasibility/energy records, but
+    // don't reconstruct identical FP64 coordinates or add the pivot twice.
+    if let SnapshotPose::Current(Some(best)) = source {
+        if same_pose_bits(raw, &snapshot.best_pose) {
+            return Some(CandidatePose {
+                candidate_id,
+                proposal_index: index as usize,
+                energy,
+                feasible: device_feasible && best.feasible,
+                ..best.clone()
+            });
+        }
+    }
+    let (pose, atom_coords, heavy_coords) = resident_pose_geometry(task.prepared, raw)?;
     let bounds = &task.config.search_box;
     let violation = bounds.max_violation(&heavy_coords);
     Some(CandidatePose {
@@ -10503,7 +10532,7 @@ fn admit_final_currents(
         if let Some(c) = resident_snapshot_candidate(
             task,
             snapshot,
-            SnapshotPose::Current,
+            SnapshotPose::Current(None),
             pivot,
             tolerance,
             id,
@@ -10543,7 +10572,13 @@ fn extract_resident_chunk_candidates(
         let slice = &chains[t_idx * num_chains..(t_idx + 1) * num_chains];
         for (chain_id, snapshot) in slice.iter().enumerate() {
             let st = &snapshot.state;
-            let mut push_pose = |source| {
+            let before_best = pools[t_idx].len();
+            let mut push_pose = |current: bool| {
+                let source = if current {
+                    SnapshotPose::Current(pools[t_idx].get(before_best))
+                } else {
+                    SnapshotPose::Best
+                };
                 let Some(candidate) = resident_snapshot_candidate(
                     ResidentTask {
                         prepared: lead,
@@ -10574,7 +10609,7 @@ fn extract_resident_chunk_candidates(
                 let best_key = (st.best_step, st.best_total_energy.to_bits());
                 if prev_best_keys[t_idx][chain_id] != Some(best_key) {
                     prev_best_keys[t_idx][chain_id] = Some(best_key);
-                    push_pose(SnapshotPose::Best);
+                    push_pose(false);
                 }
             }
             let exact_cur_accept = chunk_steps == 1
@@ -10582,7 +10617,7 @@ fn extract_resident_chunk_candidates(
                 && st.proposals_accepted_mc > prev_accepts[t_idx][chain_id];
             let exact_cur_init = chunk_steps == 0 && st.initialized == 1;
             if exact_cur_accept || exact_cur_init {
-                push_pose(SnapshotPose::Current);
+                push_pose(true);
             }
             prev_accepts[t_idx][chain_id] = st.proposals_accepted_mc;
         }

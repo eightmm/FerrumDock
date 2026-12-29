@@ -1607,12 +1607,15 @@ pub(crate) fn ordered_for_clustering<'a, T: DiversePoseCandidate>(
     if expected_len == 0 {
         return Err(RmsdError::EmptyCoordinates);
     }
+    let mut best = f64::INFINITY;
     for item in candidates {
-        if !item.sort_energy().is_finite() {
+        let energy = item.sort_energy();
+        if !energy.is_finite() {
             return Err(RmsdError::InvalidInput(
                 "candidate energy must be finite before clustering",
             ));
         }
+        best = best.min(energy);
         let coords = item.heavy_coords();
         if coords.len() != expected_len {
             return Err(RmsdError::LengthMismatch {
@@ -1625,17 +1628,21 @@ pub(crate) fn ordered_for_clustering<'a, T: DiversePoseCandidate>(
         }
     }
 
-    let mut ordered: Vec<&T> = candidates.iter().collect();
+    // Only sort the survivors of the inclusive energy window. Validate every
+    // input first, including rejected rows. Keep the original order for ties.
+    let mut ordered: Vec<&T> = Vec::with_capacity(candidates.len());
+    if let Some(window) = config.energy_window {
+        let limit = best + window;
+        ordered.extend(candidates.iter().filter(|c| c.sort_energy() <= limit));
+    } else {
+        ordered.extend(candidates);
+    }
     ordered.sort_by(|a, b| {
         canonical_f64(a.sort_energy())
             .total_cmp(&canonical_f64(b.sort_energy()))
             .then_with(|| a.tie_break_key().cmp(&b.tie_break_key()))
     });
 
-    if let Some(window) = config.energy_window {
-        let limit = ordered[0].sort_energy() + window;
-        ordered.truncate(ordered.partition_point(|pose| pose.sort_energy() <= limit));
-    }
     Ok(ordered)
 }
 
@@ -2259,6 +2266,47 @@ mod tests {
             AutomorphismGroup::compute(&labels, &bonds, 6).unwrap(),
             stereo
         );
+    }
+
+    #[test]
+    fn prefiltered_order_matches_sort_then_window_and_validates_discarded_rows() {
+        let mut rows: Vec<_> = (0..1024)
+            .map(|i| DummyCandidate {
+                id: (i % 11) as u64,
+                chain: i % 4,
+                prop: i % 3,
+                energy: [3.0, 3.0_f64.next_up(), -0.0, 0.0, f64::MAX][i % 5],
+                coords: vec![Vec3::new(i as f64, 0., 0.)],
+            })
+            .collect();
+        for window in [None, Some(0.), Some(3.), Some(f64::MAX)] {
+            let cfg = ClusteringConfig {
+                energy_window: window,
+                ..Default::default()
+            };
+            let mut reference: Vec<_> = rows.iter().collect();
+            reference.sort_by(|a, b| {
+                a.energy
+                    .partial_cmp(&b.energy)
+                    .unwrap()
+                    .then_with(|| a.tie_break_key().cmp(&b.tie_break_key()))
+            });
+            if let Some(w) = window {
+                let limit = reference[0].energy + w;
+                reference.retain(|r| r.energy <= limit);
+            }
+            let ordered = ordered_for_clustering(&rows, &cfg).unwrap();
+            assert_eq!(ordered.len(), reference.len());
+            assert!(ordered
+                .into_iter()
+                .zip(reference)
+                .all(|(a, b)| std::ptr::eq(a, b)));
+        }
+        rows[4].coords[0].x = f64::NAN;
+        assert!(matches!(
+            ordered_for_clustering(&rows, &ClusteringConfig::default()),
+            Err(RmsdError::NonFiniteCoordinates)
+        ));
     }
 
     #[test]

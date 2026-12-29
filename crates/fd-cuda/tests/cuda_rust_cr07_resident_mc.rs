@@ -663,6 +663,55 @@ fn live_ordered_pair_gradient_tail_replay_and_cpu_endpoints() {
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+fn live_ordered_cr07_split_preserves_every_chain() {
+    // Keep the original atomic control below. Compare its exact 32-chain
+    // workload and split boundary under both ordered storage policies.
+    let session = CudaSession::new(0).unwrap();
+    let profile = CudaScoringProfile::Vina;
+    for name in ["3ptb", "1stp"] {
+        let fx = load_complex(&session, name, profile);
+        let starts = sample_initial_chain_poses(&fx.system, 32, fx.lig_desc.joints.len(), 42);
+        let mut reference = None;
+        for staged in [false, true] {
+            let create = if staged {
+                GpuMcWorkspace::new_rust_ordered
+            } else {
+                GpuMcWorkspace::new_rust
+            };
+            let mut ws = create(&fx.gpu_grid, &fx.lig_desc, profile.default_weights(), 32).unwrap();
+            assert_eq!(ws.has_ordered_pair_stage(), staged);
+            for steps in [&[8][..], &[4, 4][..], &[8][..]] {
+                ws.init_chains(&starts, 42, 0x9e37, Some(32 * 900)).unwrap();
+                let mut last = None;
+                for &chunk_steps in steps {
+                    let opts = McChunkOptions {
+                        optimizer: CudaLocalOptimizerVariant::Opt00Bfgs,
+                        chunk_steps,
+                        local_opt: LocalOptOptions {
+                            max_iterations: 60,
+                            max_evaluations: 180,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let handle = ws.launch_ordered_chunk(&fx.gpu_grid, opts).unwrap();
+                    last = Some(ws.finish_chunk(handle).unwrap().chains);
+                }
+                let chains = last.unwrap();
+                assert_eq!(chains.len(), 32);
+                assert!(chains.iter().any(|s| s.state.has_best != 0));
+                assert_eq!(
+                    reference.get_or_insert_with(|| chains.clone()),
+                    &chains,
+                    "{name}: staged={staged} steps={steps:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
 fn live_blackwell_cr07_resident_mc_and_bench() {
     let devices = probe_cuda_devices().expect("probe GPU");
     let d0 = &devices[0];

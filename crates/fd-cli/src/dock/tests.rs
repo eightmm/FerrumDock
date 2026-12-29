@@ -3314,6 +3314,29 @@ fn extract_resident_chunk_candidates_dedups_best_and_bounds_pool() {
     let mut prev_accepts = vec![vec![0u32]];
     let mut prev_best_keys = vec![vec![None]];
 
+    // Identical geometry does not imply identical energy, step or feasibility.
+    let mut same = make_chunk(0.0, 1, -2.0, 0.0, 1).chains.remove(0);
+    let decode = |s: &fd_cuda::McChainSnapshot, source, id| {
+        resident_snapshot_candidate(tasks[0], s, source, pivot, 1e-4, id, 0).unwrap()
+    };
+    let best = decode(&same, SnapshotPose::Best, 1);
+    assert!(best.feasible);
+    for violation in [0.0, 1.0] {
+        same.state.cur_max_box_violation = violation;
+        let current = decode(&same, SnapshotPose::Current(Some(&best)), 2);
+        assert_eq!(current, decode(&same, SnapshotPose::Current(None), 2));
+        assert_eq!(current.feasible, violation == 0.0);
+        assert_eq!(current.proposal_index, 5);
+        assert_eq!(current.energy.search_objective, -0.5);
+    }
+    same.cur_pose.translation[0] = -0.0;
+    assert!(!same_pose_bits(&same.cur_pose, &same.best_pose));
+    same.cur_pose.translation[0] = 0.25;
+    assert_eq!(
+        decode(&same, SnapshotPose::Current(Some(&best)), 2),
+        decode(&same, SnapshotPose::Current(None), 2)
+    );
+
     // Chunk 1 (1 step): pushes both best_pose and cur_pose (since accepted incremented).
     let c1 = make_chunk(0.0, 1, -2.0, 2.5, 1);
     extract_resident_chunk_candidates(

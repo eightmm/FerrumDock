@@ -1452,7 +1452,7 @@ fn resident_and_ragged_mc_validate_before_io() {
     for extra in [
         &[][..],
         &["--optimizer", "opt01"],
-        &["--optimizer", "opt00", "--ragged-mc"],
+        &["--optimizer", "opt01", "--ragged-mc"],
     ] {
         let flags = [
             &[
@@ -1613,17 +1613,7 @@ fn screen_auto_budget_scales_per_ligand_in_manifest() {
 #[ignore = "requires live NVIDIA GPU ordinal 0"]
 fn live_gpu_screen_concurrent_distinct_ligands_resident_mc_matches_sequential() {
     let dir = Scratch::new("ferrumdock-screen-gpu-concurrent-distinct");
-    // Retire a stream early; another has multiple suffix chunks to refill.
-    let manifest = write_manifest(
-        &dir.0,
-        &[
-            task("3ptb", "3ptb", r#", "seed": 42, "mc_steps": 36"#),
-            task("short", "3ptb", r#", "seed": 17, "mc_steps": 1"#),
-            task("1stp", "1stp", r#", "seed": 43"#),
-            task("10gs", "10gs", r#", "seed": 44"#),
-            task("1hsg", "1hsg", r#", "seed": 45"#),
-        ],
-    );
+    let manifest = concurrent_distinct_manifest(&dir.0);
     let common = [
         &["--backend", "cuda", "--resident-mc"][..],
         &budget("8", "6", "128", "5", "0.5"),
@@ -1643,6 +1633,66 @@ fn live_gpu_screen_concurrent_distinct_ligands_resident_mc_matches_sequential() 
         5,
         &["poses.pdbqt"],
     );
+}
+
+fn concurrent_distinct_manifest(dir: &Path) -> String {
+    // Retire a stream early; another has multiple suffix chunks to refill.
+    write_manifest(
+        dir,
+        &[
+            task("3ptb", "3ptb", r#", "seed": 42, "mc_steps": 36"#),
+            task("short", "3ptb", r#", "seed": 17, "mc_steps": 1"#),
+            task("1stp", "1stp", r#", "seed": 43"#),
+            task("10gs", "10gs", r#", "seed": 44"#),
+            task("1hsg", "1hsg", r#", "seed": 45"#),
+        ],
+    )
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU ordinal 0"]
+fn live_gpu_screen_ordered_distinct_ligands_match_sequential() {
+    let dir = Scratch::new("ferrumdock-screen-gpu-ordered-distinct");
+    let input = concurrent_distinct_manifest(&dir.0);
+    let solo = dir.0.join("solo");
+    let mixed = dir.0.join("mixed");
+    let common = [
+        "--backend",
+        "cuda",
+        "--resident-mc",
+        "--optimizer",
+        "opt00",
+        "--ordered-pair-gradients",
+        "--grid-cache-entries",
+        "4",
+    ];
+    for (out, flags) in [
+        (&solo, &["--max-inflight", "1"][..]),
+        (
+            &mixed,
+            &[
+                "--max-inflight",
+                "16",
+                "--output-worker",
+                "--reuse-workspaces",
+            ][..],
+        ),
+    ] {
+        let run = screen_ok(
+            &input,
+            out,
+            &[&common, &budget("8", "6", "128", "5", "0.5"), flags],
+        );
+        assert_eq!(stdout_count(&run, "tasks_completed"), 5);
+        assert_eq!(stdout_count(&run, "packed_tasks"), 5);
+    }
+    let baseline = summary_rows(&solo);
+    let rows = summary_rows(&mixed);
+    assert_eq!((baseline.len(), rows.len()), (5, 5));
+    for (a, b) in baseline.iter().zip(&rows) {
+        assert_eq!(a["task_id"], b["task_id"]);
+        assert_resident_screen_task_parity(&solo, &mixed, a, b, "ordered distinct");
+    }
 }
 
 #[test]
@@ -2060,6 +2110,21 @@ fn assert_resident_screen_task_parity(
 #[test]
 #[ignore = "requires live NVIDIA GPU ordinal 0"]
 fn live_gpu_screen_resident_ragged_widths_preserve_terminal_ledger() {
+    check_resident_ragged_widths(false);
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU ordinal 0"]
+fn live_gpu_screen_ordered_ragged_widths_preserve_terminal_ledger() {
+    check_resident_ragged_widths(true);
+}
+
+fn check_resident_ragged_widths(ordered_pairs: bool) {
+    let pair_flags: &[&str] = if ordered_pairs {
+        &["--ordered-pair-gradients"]
+    } else {
+        &[]
+    };
     // Reuse two prepared ligand layouts and small search budgets. A common
     // 257-task manifest leaves work after a full window at each mixed width.
     const TASKS: usize = 257;
@@ -2110,6 +2175,7 @@ fn live_gpu_screen_resident_ragged_widths_preserve_terminal_ledger() {
                 &["--max-inflight", &width_arg],
                 ragged_flag,
                 split_flag,
+                pair_flags,
             ],
         );
         assert_eq!(stdout_count(&output, "tasks_failed"), 0, "{label}");
@@ -2124,7 +2190,9 @@ fn live_gpu_screen_resident_ragged_widths_preserve_terminal_ledger() {
         let packed_launches = stdout_count(&output, "packed_launches");
         let packed_tasks = stdout_count(&output, "packed_tasks");
         let batch = batch_manifest(&out_dir);
-        let max_tasks = check_batch_stats(&batch, packed_launches);
+        // Ordered singleton dispatch is a one-task homogeneous wave, not a
+        // ragged launch. Unordered solo still bypasses the pooled path.
+        let max_tasks = check_batch_stats(&batch, if width == 1 { 0 } else { packed_launches });
         let batch_stats = format!("batches={batches}, max_tasks={max_tasks}, packed_launches={packed_launches}, packed_tasks={packed_tasks}");
         eprintln!("{label}: {batch_stats}");
         assert!((1..=width).contains(&max_tasks), "{label}: {batch_stats}");
@@ -2133,7 +2201,11 @@ fn live_gpu_screen_resident_ragged_widths_preserve_terminal_ledger() {
             "{label}: {batch_stats}"
         );
         if width == 1 {
-            assert_eq!((batches, packed_launches, packed_tasks), (TASKS, 0, 0));
+            let waves = if ordered_pairs { TASKS } else { 0 };
+            assert_eq!(
+                (batches, packed_launches, packed_tasks),
+                (TASKS, waves, waves)
+            );
         } else {
             assert!(
                 (2..=TASKS).contains(&packed_tasks),
@@ -2182,6 +2254,19 @@ fn live_gpu_screen_resident_ragged_widths_preserve_terminal_ledger() {
                     r#""device_ordinal": 0,"#,
                 ],
             );
+            if ordered_pairs {
+                let mapping = if width > 1 {
+                    "ragged-ordered-pair-warp-per-chain"
+                } else {
+                    "ordered-pair-warp4-per-chain"
+                };
+                assert!(
+                    task_manifest(&out_dir, id)
+                        .contains(&format!(r#""kernel_mapping": "{mapping}""#)),
+                    "{label}/{id}"
+                );
+                assert!(batch.contains(mapping));
+            }
             if width > 1 {
                 assert_resident_screen_task_parity(&solo, &out_dir, &baseline_rows[i], row, label);
             }

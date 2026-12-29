@@ -7,6 +7,7 @@ try:
     import numpy as np
     import vina_route_report as report
     import vina_routes as routes
+    import vina_held_routes as held
 except ModuleNotFoundError as exc:
     if exc.name not in ('numpy','scipy','rdkit','meeko'):
         raise
@@ -28,6 +29,21 @@ class VinaRouteTests(unittest.TestCase):
             self.assertEqual('--dump-empirical-pool' in flags,width>1)
             self.assertIn('--ordered-pair-gradients',flags)
         self.assertNotEqual(routes.flags('plain15'),routes.flags('plain'))
+
+    def test_paired_build_order_and_target_bootstrap(self):
+        pairs = list(held.order())
+        self.assertEqual(len(pairs),30)
+        for a,b in zip(pairs[::2],pairs[1::2],strict=True):
+            self.assertEqual(a[:2],b[:2])
+            self.assertEqual({a[2],b[2]},{0,1})
+        rows = [dict(target=t,seed=s,policy=p,top1=int(t=='a' and p=='two_g1'),top9=1)
+                for t in ('a','b') for s in held.SEEDS for p in held.ARMS]
+        summary = held.summarize(rows,['a','b'])
+        row, = [r for r in summary if r['metric']=='top1' and r['policy']=='two_g1']
+        self.assertEqual((row['trials'],row['hits'],row['vs_plain_pp'],row['lo'],row['hi']),
+                         (10,5,50,0,100))
+        with self.assertRaises(ValueError):
+            held.summarize(rows[:-1]+rows[:1],['a','b'])
 
     def test_hits_use_receptor_frame_and_explicit_permutations(self):
         x = np.array([[0.,0.,0.],[5.,0.,0.]])

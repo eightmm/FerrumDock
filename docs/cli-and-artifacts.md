@@ -1304,11 +1304,14 @@ promotion only. Exchange launches and traffic are included in interval totals.
 
 `screen --ordered-pair-gradients` selects the experimental four-warp
 `ordered-pair-warp4-per-chain` kernel for ordinary CUDA `--resident-mc`
-with explicit `--optimizer opt00`. Do not combine with `--ragged-mc` or
+with explicit `--optimizer opt00`. With `--ragged-mc`, the mixed-ligand
+entry instead uses `ragged-ordered-pair-warp-per-chain`: the same ordered
+FP32 endpoint fold inside the pair loop, without the ordinary per-chain pair
+staging buffer. This includes singleton tails. Do not combine either mode with
 an `FD_CUDA_MC_WARPS_PER_BLOCK` override other than `4`. The option records
 its own mapping and resume identity. It orders FP32 intramolecular gradient
 additions within each tile; it does not guarantee identical output to the
-atomic path. Even a singleton tail uses the ordered mode of the same warp entry.
+atomic path. This is opt-in and does not change steric/exchange kernels.
 
 `screen --backend cuda --resident-mc --optimizer opt01 --opt01-trial normalized-3`
 selects the experimental resident L-BFGS comparison. Use `1`, `3`, `5` or `7`

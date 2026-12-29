@@ -302,6 +302,22 @@ fn ragged_resident(
 ) -> (Vec<Result<SearchRun, SearchFailure>>, usize) {
     use fd_cuda::cross_ligand::resident::{RaggedMcWorkspace, ResidentRequest};
 
+    let ordered = tasks[0].cfg.opt_ins.ragged_ordered;
+    if tasks
+        .iter()
+        .any(|t| t.cfg.opt_ins.ragged_ordered != ordered)
+    {
+        return (
+            zero_eval_batch_failures(tasks.len(), 1, "mixed ragged gradient policies".into()),
+            0,
+        );
+    }
+    let workspace = if ordered {
+        RaggedMcWorkspace::new_ordered
+    } else {
+        RaggedMcWorkspace::new
+    };
+
     struct Archive {
         schedule: ResidentChunkSchedule,
         tolerance: f32,
@@ -373,9 +389,7 @@ fn ragged_resident(
         max_total_poses: u32::MAX as usize,
         max_workspace_bytes: budget_bytes,
     };
-    let mut ws = match requests
-        .and_then(|r| RaggedMcWorkspace::new(session, grid, r, &spec).map_err(exec_err))
-    {
+    let mut ws = match requests.and_then(|r| workspace(session, grid, r, &spec).map_err(exec_err)) {
         Ok(w) => w,
         Err((c, m)) => return (zero_eval_batch_failures(tasks.len(), c, m), 0),
     };
@@ -514,7 +528,12 @@ fn ragged_resident(
                     driver_version: info.driver_version,
                     compute_capability: (info.compute_major, info.compute_minor),
                     ptx_source: CUDA_PTX_SOURCE.into(),
-                    kernel_mapping: "ragged-warp-per-chain".into(),
+                    kernel_mapping: if ordered {
+                        RAGGED_ORDERED_MAPPING
+                    } else {
+                        "ragged-warp-per-chain"
+                    }
+                    .into(),
                     batches_executed: a.launches,
                     grid_upload_ms: charge.htod_ms,
                     grid_kernel_ms: charge.kernel_ms,

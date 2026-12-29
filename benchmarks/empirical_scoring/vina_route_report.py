@@ -42,9 +42,9 @@ def outcome(xyz,ref):
     return int(bool(hits) and hits[0]),int(any(hits))
 
 
-def decode_gpu(folder,policy,data,graphs,rep,refs):
+def decode_gpu(folder,policy,data,graphs,rep,refs,*,seed=42):
     width,chains,steps,g1 = routes.POLICIES[policy]
-    jobs = list(routes.jobs(data,policy,42))
+    jobs = list(routes.jobs(data,policy,seed))
     ids = [r['task_id'] for r in jobs]
     require(read(folder/'all.json')==dict(tasks=jobs),'manifest drift')
     m = read(folder/'all/batch_manifest.json')
@@ -58,13 +58,13 @@ def decode_gpu(folder,policy,data,graphs,rep,refs):
         calls = proposals = 0
         for j in range(width):
             c = v['arms']['diverse2'][j]
-            key = f'{t}_s42_r{j}_c{c}'
+            key = f'{t}_s{seed}_r{j}_c{c}'
             d = folder/'all/tasks'/key
             a = read(d/'manifest.json')
             cfg,w = a['configuration'],a['effort']
             conf = v['selected'][c]
             require(a['exit_code']==0 and a['status']=='completed' and cfg['backend']=='cuda' and cfg['optimizer']=='opt00'
-                    and cfg['seed']==42+1000*j and cfg['local_max_evaluations']==128 and cfg['mc_steps_per_chain']==steps
+                    and cfg['seed']==seed+1000*j and cfg['local_max_evaluations']==128 and cfg['mc_steps_per_chain']==steps
                     and w['chains_requested']==chains and w['mc_proposals_requested']==chains*steps and
                     a['inputs']['receptor']['fdmol_sha256']==v['receptor_sha'] and
                     a['inputs']['ligand']['fdmol_sha256']==conf['receipt']['fdmol_sha256'] and
@@ -79,7 +79,7 @@ def decode_gpu(folder,policy,data,graphs,rep,refs):
             artifacts = [sha(d/name) for name in names]
             require(dict(zip(names,artifacts))=={x['name']:x['sha256'] for x in a['artifacts']},'pose file drift')
             if g1:
-                coords,scores,_,cids,_,_,_ = stream(folder,seal,key,conf,42+1000*j,chains=chains,allow_underfill=True)
+                coords,scores,_,cids,_,_,_ = stream(folder,seal,key,conf,seed+1000*j,chains=chains,allow_underfill=True)
                 pool.extend((score,x,c,key,cid) for score,x,cid in zip(scores,coords,cids,strict=True))
                 artifacts.append(sha(d/'empirical_pool.json'))
             else:

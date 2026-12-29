@@ -95,6 +95,27 @@ impl RaggedMcWorkspace {
         requests: Vec<ResidentRequest>,
         spec: &BucketSpec,
     ) -> Result<Self, BatchError> {
+        Self::build(session, grid, requests, spec, false)
+    }
+
+    /// Use the bundled warp kernel's in-loop ordered pair fold, without
+    /// allocating the per-chain pair staging used by homogeneous launches.
+    pub fn new_ordered(
+        session: &CudaSession,
+        grid: &GpuReceptorGrid,
+        requests: Vec<ResidentRequest>,
+        spec: &BucketSpec,
+    ) -> Result<Self, BatchError> {
+        Self::build(session, grid, requests, spec, true)
+    }
+
+    fn build(
+        session: &CudaSession,
+        grid: &GpuReceptorGrid,
+        requests: Vec<ResidentRequest>,
+        spec: &BucketSpec,
+        ordered: bool,
+    ) -> Result<Self, BatchError> {
         if !Arc::ptr_eq(&session.context, grid.context()) {
             return Err(
                 CudaError::InvalidInput("ragged MC grid belongs to a different context").into(),
@@ -118,7 +139,17 @@ impl RaggedMcWorkspace {
                     reason: "one seed/quota is required per resident start".into(),
                 });
             }
-            configs.push(r.options.device_config(r.ligand.pivot_ref, r.profile));
+            let mut config = r.options.device_config(r.ligand.pivot_ref, r.profile);
+            if ordered {
+                if r.options.optimizer != crate::CudaLocalOptimizerVariant::Opt00Bfgs {
+                    return Err(CudaError::InvalidInput(
+                        "ordered ragged pair gradients require opt00",
+                    )
+                    .into());
+                }
+                config.opt.lbfgs_history |= crate::mc::ORDERED_PAIR_FLAG;
+            }
+            configs.push(config);
             for chain in r.chains {
                 let (rng_state, rng_inc) = crate::derive_chain_rng_seed(
                     chain.seed,

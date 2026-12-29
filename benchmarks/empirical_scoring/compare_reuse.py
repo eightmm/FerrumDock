@@ -1,6 +1,7 @@
 """Compare two explicit binaries under the same multi-receptor overlap policy."""
 import argparse
 import json
+import math
 from pathlib import Path
 
 from compare_overlap import compare, inspect, require, sha
@@ -41,7 +42,17 @@ def compare_builds(root, binaries, reader, size, *, reference=None):
     return result
 
 
-def analyze(root, binaries, reader, size):
+def selection_stages(batch):
+    # These counters overlap. Never sum them or substitute them for wall time.
+    names = ('resident_candidate_selection', 'resident_wait_snapshot', 'resident_workspace',
+             'resident_tail', 'resident_no_pending', 'writer_commit_ack')
+    profile = batch['stage_profile_ms']
+    require(all(type(profile.get(k)) in (int,float) and math.isfinite(profile[k]) and
+                profile[k]>0 for k in names), 'missing or invalid selection stage')
+    return {k+'_ms':profile[k] for k in names}
+
+
+def analyze(root, binaries, reader, size, *, stages=False):
     arms = ('base', 'candidate')
     order((root/'order.log').read_text().splitlines(), arms)
     reference, rows, pairs = {}, [], []
@@ -50,6 +61,9 @@ def analyze(root, binaries, reader, size):
         report = compare_builds(folder, binaries, reader, size, reference=reference)
         require(report == json.loads((folder/'pair.json').read_text()), 'pair replay drift')
         for arm in arms:
+            if stages:
+                batch = json.loads((folder/arm/str(size)/'batch_manifest.json').read_text())
+                report[arm].update(selection_stages(batch))
             rows.append(dict(pair=i, policy=arm, **report[arm], **telemetry(folder/arm, size)))
         pairs.append(dict(A=report['base'], B=report['candidate']))
     stats = {key: paired(pairs, key) for key in pairs[0]['A'] if key != 'peak_open'}
@@ -65,10 +79,13 @@ if __name__ == '__main__':
         parser.add_argument(field, type=Path)
     parser.add_argument('size', type=int)
     parser.add_argument('--abba', action='store_true', help='audit ten numbered pairs and write a report directory')
+    parser.add_argument('--selection-stages', action='store_true', help='include positive profiled selection/wait stages in ABBA reports')
     args = parser.parse_args()
+    if args.selection_stages and not args.abba:
+        parser.error('--selection-stages requires --abba')
     inputs = (args.root, dict(base=args.base, candidate=args.candidate), args.reader.resolve(), args.size)
     if args.abba:
-        write_report(args.out, *analyze(*inputs))
+        write_report(args.out, *analyze(*inputs, stages=args.selection_stages))
         raise SystemExit(0)
     report = compare_builds(*inputs)
     with args.out.open('x') as stream:

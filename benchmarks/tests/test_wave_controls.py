@@ -8,7 +8,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'empirical_scoring'))
 from compare_overlap import compare
 from journal_memory import attempt as measure_journal
-from compare_reuse import compare_builds
+from compare_reuse import compare_builds, selection_stages
 from overlap_pairs import order, validate_receipt
 from cpu_cache_pairs import paired
 from recovery_wave import by_task, private_receptors, validate_drain, validate_execution
@@ -22,6 +22,15 @@ from verify_sdf_export import expected, audit
 
 
 class WaveControls(unittest.TestCase):
+    def test_selection_stages_are_separate_positive_measurements(self):
+        profile = dict(resident_candidate_selection=13., resident_wait_snapshot=9., resident_workspace=2.,
+                       resident_tail=10., resident_no_pending=3., writer_commit_ack=1.)
+        self.assertEqual(selection_stages(dict(stage_profile_ms=profile)),
+                         {k+'_ms':v for k,v in profile.items()})
+        for invalid in [0, -1, True, float('nan'), float('inf'), None]:
+            with self.assertRaises(ValueError):
+                selection_stages(dict(stage_profile_ms=dict(profile,resident_tail=invalid)))
+
     def test_full_sdf_export_preserves_records_and_orders_ties_by_id(self):
         def row(name, score):
             return dict(task_id=name, best_score=score, status='completed', modes_written=1,

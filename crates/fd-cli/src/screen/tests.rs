@@ -3008,6 +3008,16 @@ fn only_ordered_screen_tasks_request_pair_staging() {
         (
             &[
                 "--resident-mc",
+                "--ragged-mc",
+                "--optimizer",
+                "opt00",
+                "--ordered-pair-gradients",
+            ],
+            false,
+        ),
+        (
+            &[
+                "--resident-mc",
                 "--optimizer",
                 "opt00",
                 "--ordered-pair-gradients",
@@ -3104,6 +3114,29 @@ fn resident_wide_replay_identity() {
     assert_eq!(explicit_global, explicit_task);
     assert_eq!(auto, digest(&[], ""));
     assert_eq!(explicit_global, digest(&global, ""));
+}
+
+#[test]
+fn ordered_ragged_is_a_distinct_replay_policy_without_pair_staging() {
+    let mut keys = std::collections::HashSet::new();
+    for ragged in [false, true] {
+        for ordered in [false, true] {
+            let mut args = vec!["--resident-mc", "--optimizer", "opt00"];
+            if ragged {
+                args.push("--ragged-mc");
+            }
+            if ordered {
+                args.push("--ordered-pair-gradients");
+            }
+            let (cfg, mut tasks) = prepared_wide_tasks(&args, "");
+            assert_eq!(tasks[0].dock.opt_ins.ragged_ordered, ordered && ragged);
+            assert_eq!(
+                tasks[0].dock.opt_ins.resident_pair_stage,
+                ordered && !ragged
+            );
+            assert!(keys.insert(screen_journal::plan(&cfg, &mut tasks).unwrap().digest));
+        }
+    }
 }
 
 #[test]

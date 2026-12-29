@@ -350,6 +350,17 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### CH65–67 selection and ordered ragged MC — 2026-12-29
+
+[Evidence](ensemble-64.md#ch6567-host-selection-route-check-and-ordered-mixed-ligand-execution):
+window prefilter and same-snapshot geometry reuse cut paired host selection
+23.77% without an established wall gain. ABBA 128 × 20 and held 39 × 5 × 3
+comparisons preserved task outputs and work. G1 Top1 130 vs 116 on exposed
+held, but 35 vs 36 on 8+ torsions. No new default. Explicit ordered ragged
+OPT00 uses the existing in-loop warp fold; four live ordered parity sweeps
+passed. Unordered mixed-16 score drift reproduced; causal tracing and
+steric/exchange, independent-panel and multi-device qualification remain open.
+
 ### CH64 Vina routes — 2026-12-29
 
 [Fixed-roster checks](ensemble-64.md#ch64-use-the-simple-vina-route-first):

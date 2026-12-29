@@ -312,6 +312,9 @@ fn request_header(
     // Keep the original key layout when neither option was requested.
     match cfg.trial {
         crate::dock::ResidentTrial::Standard => (),
+        crate::dock::ResidentTrial::Ordered if cfg.ragged_mc => {
+            key = key.str("pair_gradient_policy", crate::dock::RAGGED_ORDERED_MAPPING)
+        }
         crate::dock::ResidentTrial::Ordered => {
             key = key.str("pair_gradient_policy", &cfg.trial.mapping())
         }

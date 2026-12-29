@@ -576,6 +576,86 @@ with absolute input paths and pinned chemistry Python, assertions enabled.
 Binary `d4a104c05961f118cfa3a236b57558174ee20986f4cb116b322663580d87bbf0`,
 reference `c94871b769c99446fee088b781ccf28635c22546862511a7053a02911a29f2c9`.
 
+## CH65–67: host selection, route check and ordered mixed-ligand execution
+
+2026-12-29, RTX PRO 6000 Blackwell Max-Q, nonexclusive. CH65 changes only
+host selection. Validate all rows, then apply the inclusive minimum-plus-window
+cutoff **before** the stable energy/tie sort. If a just-admitted feasible best
+and current have bit-identical FP32 translation, quaternion and torsions,
+reuse that snapshot's geometry only. Keep separate candidate IDs, proposal
+indices, energies, feasibility decisions, and counters. Do not skip admissions
+or assume equivalent torsions across different prepared molecules.
+
+Four receptors, 128 distinct ChEMBL connectivity keys per launch, 1024 × 15,
+local 128, ordered, 32 streams, overlap 16/4, resume, nine modes requested,
+three stored. Five ABBA blocks, ten adjacent pairs. 261,952,127 evaluations
+and 384 stored poses per launch. Reader, PyArrow, effort and task signatures
+matched across all 20 launches. Median host selection 629.09 → 447.56 ms,
+paired median −23.77% [−33.88, −17.03]. Snapshot waits 5.074 → 5.375 s.
+Total wall change **+1.16% [−0.80, +4.48]**, 3/10 wins, aggregate rates
+13.44 → 13.23 tasks/s. These are separate overlapping stage counters and a
+paired bootstrap (10,000 draws, seed 20261226), **not** an end-to-end speedup.
+Median peak process VRAM 866 MiB in both arms. The final ordered-ragged-capable
+release also passed a separate 128-task normal ordered parity check.
+
+CH66 switches back to native receptors. All 39 previously exposed held targets
+× seeds 42–46, two executables per arm, 1,170 target-seed runs. Two targets
+reuse their sole conformer. Two builds produced identical per-task work, PTX,
+pose files and optional full pool hashes in all 585 paired trials. Report each
+target-seed once, not twice. Same receptor-frame hit convention as CH64:
+
+| Route | Top1 /195 | Top9 /195 | Top1 /70 (8+ torsions) | Top9 /70 (8+) | Calls per build |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| plain 1024 × 30 | 116 | 147 | 36 | 47 | 765,441,095 |
+| plain 1024 × 15 | 113 | 147 | 33 | 48 | 396,597,238 |
+| two G1 2 × 512 × 30 | 130 | 154 | 35 | 45 | 765,611,588 |
+
+Two G1 vs plain 30: Top1 +7.18 pp [−0.51, +16.92], Top9 +3.59 pp
+[−3.08, +12.31]. Whole-target bootstrap, five seeds kept together, 10,000
+resamples, seed 20261226, no multiplicity correction. The observed gains are
+confined to less flexible ligands and do not replicate the CH64 dev direction.
+Not blind, not PB-valid, not evidence to promote either a torsion gate or G1.
+Native screen-only rates on the CH65 build were 2.23, 2.76 and 2.15 trials/s
+respectively; these 39 separate receptors are not a fixed-receptor benchmark.
+
+CH67: an unordered live check reproduced `mixed-16/task-029` −3.639087 vs
+−3.630971 on the third invocation (the source tree was being rebuilt between
+invocations, so this is not a same-binary frequency estimate). The existing
+PTX supports an in-loop ordered pair fold. Explicitly request `--ragged-mc
+--resident-mc --ordered-pair-gradients --optimizer opt00` in CUDA `screen`.
+This has its own mapping and journal identity and does not allocate a pair
+stage. `live_gpu_screen_ordered` passed four processes, each testing 257 tasks
+in solo, 16, 64, 256 and reversed 128 MiB split configurations, plus distinct
+and homogeneous comparisons. The mixed tests compare effort, scores and all
+pose artifacts against ordered solo. No PTX changes. This is a tested alternative,
+not a fix for the atomic path or proof of steric/RE8 determinism.
+
+The final single-device lane still failed the unmodified atomic controls:
+CR07 split 4+4 vs 8 chain 5; 10GS seed 44 chain 0 sequential/concurrent
+current energy −4.5940986 vs −4.5972805 after one proposal, same aggregate
+953 evaluations/256 iterations; mixed-64 task-143 `scores.tsv`. These are
+observed checkpoints, not the first divergent instruction. The CUDA suite
+stopped at CR07; live dock 11 passed, screen 13 passed / 1 failed. The new
+`live_ordered_cr07_split_preserves_every_chain` separately passed three
+processes (32 chains each on 3PTB/1STP; in-loop and staged, 8 vs 4+4 vs 8).
+The first reservation timed out before launch. No atomic check was relaxed.
+
+Additional release check `ragged-real2`: first 64 CH64 3PTB ChEMBL rows,
+1024 × 15, local 128, nine requested modes, width 32, files, one ABBA block.
+All task identities, inputs, work, modes and artifacts matched, 130,815,224
+calls and 64,875 completed chains per run. Ordinary staged ordered averaged
+17.20/s vs in-loop ragged ordered 13.36/s. Keep ragged explicit, not a speed
+recommendation. `ragged-real1` at 32 chains also matched solo vs widths 32/15.
+
+Private evidence `coop-speed-65`: `ab1`, `check1`, `check2`, `final1`,
+`stock{1,2,3}.log`, `ordered{1,2,3}.log`, `release-test1.log`, `held1`,
+`held1-check`, `held1-replay`. Base `d4a104c0…`, CH65 `850f8f46…`, final
+`ca8ffd0c…`. Reproduce ABBA using `scale_wave.py --multi --multi-overlap`,
+`verify_scale.py`, and `compare_reuse.py ROOT BASE CH65 READER OUT 128
+--abba --selection-stages`. Run `vina_held_routes.py LOCAL BASE CH65 RAW`,
+then repeat with `--report NEW --digest SHA` in chemistry Python. Held seal
+`2486f401ee1c0a9c39b0a6b20bdf0bc5fd7f52dffa9cb1a3eb1c866758fbaab9`.
+
 ## Reproduction
 
 From repository root with the pinned private inputs, `P` the chemistry
