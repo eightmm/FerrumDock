@@ -118,11 +118,12 @@ def run(local,root,out,split,pilot,workers,ladders,executable):
     require(not errors,'failed search; inspect logs')
 
 
-def select(candidates,perms):
+def select(candidates,perms,*,cutoff=2.0):
     """Receptor-frame (no fit) symmetry clustering, deterministic stream/ID ties."""
+    require(np.isfinite(cutoff) and cutoff>=0, 'invalid cluster cutoff')
     chosen = []
     for pose in sorted(candidates,key=lambda c:c[:3]):
-        if all(np.square(pose[3][perms]-other[3]).sum(axis=2).mean(axis=1).min()>=4 for other in chosen):
+        if all(np.square(pose[3][perms]-other[3]).sum(axis=2).mean(axis=1).min()>=cutoff**2 for other in chosen):
             chosen.append(pose)
             if len(chosen)==9:
                 break

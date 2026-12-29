@@ -350,6 +350,20 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### Cooperative depth and final-stage controls — 2026-12-29
+
+[CH41–42](cooperative-ensemble.md#local-depth-and-hard-refinement-ch4142-2026-12-29):
+CSA+RE8 held Top-9 at local 64/128/192 was 110/111/99 of 195. On separate
+frozen CE pools, direct OPT00 reduced the objective for 5,378/5,445 poses
+but cost 171,696 extra calls and lost one held Top-9. Keep the defaults.
+CH43 input preflight only: verified the Q23 paired prepared hashes and
+`inspect-prepared` on 308 ligands + 308 receptors, checked source reference
+and receptor hashes, and confirmed the holo box policy. 140/308 ligands
+have ≥8 prepared active torsions (136/303 after the five existing identity
+exclusions). `coop-main-20261229/ch43-preflight1` is **not** new docking,
+PB-valid evidence or a blind panel. GPU repeatability, integrated redocking,
+independent validation and production CLI/DB qualification remain open.
+
 ### Cooperative search follow-up — 2026-12-29
 
 [CH33/36](cooperative-ensemble.md#ordering-probe-and-continuation-ch3336-2026-12-29):

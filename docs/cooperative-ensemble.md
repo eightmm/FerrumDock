@@ -468,3 +468,70 @@ Two repeats at 10GS and 1XJD, seeds 42/43, passed repeat validation.
 Private `coop-main-20261229/frag-{dev,held_out}`. The single-device lane
 also passed 248 fd-cuda and 23 CLI tests; neither those nor the CPU panel
 qualifies deterministic cooperative GPU docking.
+
+## Local depth and hard refinement (CH41–42, 2026-12-29)
+
+**CH41.** Keep the CH40 CPU fixtures, binary, starts, seeds, 32,768 joint-call
+cap and 15% promotion reserve. Vary OPT00 local evaluation and iteration caps
+together for S1, v1, RE8 and CSA+RE8. This affects promotion and crossover
+solves too. The sealed 128 control includes two additional fragment arms;
+execution order differs. 4,840 new arm runs, no incomplete results. Below:
+CSA+RE8 Top-1/9, not the separate two-stream or ordered GPU protocol.
+
+|split|64|128|192|proposals at 64 / 128 / 192|
+|---|---:|---:|---:|---:|
+|dev 410|184/241|168/226|136/193|290,655 / 159,862 / 125,296|
+|exposed held 195|85/110|83/111|80/99|139,301 / 76,536 / 59,797|
+
+Dev actual evaluations 13,434,880 / 13,433,151 / 13,431,428 (one unequal
+pair for each comparison to 128); held 6,389,760 each, every pair matched.
+64 vs 128 Top-9 dev +3.66 pp [−1.22,8.78], held −0.51 [−7.18,6.15].
+On ≥8 torsions, 64 vs 128 Top-9 unchanged at 65/180 and 27/70. 192 vs 128
+dev −8.05 pp [−12.44,−3.66], held −6.15 [−12.82,0.51]. Keep 128.
+Neither equal wall time nor independent validation; target bootstrap as above.
+
+**CH42.** Use the *different*, sealed CE diverse2 prepared-ladders=2
+CSA+RE8 hard pools (two 16,384-call streams). Reproduce each prior trial
+before comparison. Keep direct ranking and the symmetry-aware 2 Å hit
+criterion fixed. Vary only receptor-frame symmetry suppression radius:
+
+|radius Å|0|1|1.5|2|2.5|3|
+|---|---:|---:|---:|---:|---:|---:|
+|dev Top-9|183|218|215|214|210|207|
+|exposed held Top-9|99|109|109|110|107|105|
+
+No suppression permits redundant poses. Top-1 remains 148/81. At fixed
+2 Å suppression separately minimize the nine selected poses on the hard
+analytic CPU Vina direct objective, using their own prepared systems. Verify
+initial objective exactly and all retained coordinates within 1e−9 Å.
+Replace only with a strictly lower objective passing the harness geometry
+checks; recluster the entire resulting pool. This is not PoseBusters or a
+change to the search promotion reserve. Two independent launches gave
+identical raw replies and summaries on both splits.
+
+|split|lower objective / attempts|extra direct calls|Top-1/3/9/pool before → after|
+|---|---:|---:|---|
+|dev|3,643/3,690|116,362|148/187/214/242 → 148/188/214/241|
+|exposed held|1,735/1,755|55,334|81/97/110/115 → 80/97/109/115|
+
+Zero solve errors. Extra calls include one replay plus up to 32 OPT00 calls
+per pose, **outside** search and existing post-search scoring. Lower objective
+was not a reliable indication of improved RMSD. No policy promoted.
+
+```sh
+B=benchmarks/empirical_scoring
+L=$PWD/data/local; K=$L/coop-csa-20261228; W=$L/coop-main-20261229
+P=$L/chem-venv/bin/python
+S=dev # repeat with held_out, fresh output paths
+D=64  # repeat with 192
+A=(python3 -B "$B/cooperative_depth.py" "$W/frag-$S" "$L/panel_v2/targets" "$OUT" --split "$S" --depth "$D")
+seal=$("${A[@]}" --workers 10)
+"${A[@]}" --replay "$seal" --output "$OUT.csv"
+cargo build --release --locked --offline -p fd-cli --example cooperative_refine
+"$P" -B "$B/cooperative_clusters.py" "$L" "$K" "$OUT-cluster" --split "$S"
+"$P" -B "$B/cooperative_clusters.py" "$L" "$K" "$OUT-refine" --split "$S" --binary target/release/examples/cooperative_refine
+```
+
+Private evidence: `coop-main-20261229/ch41-{64,192}-{dev,held_out}`,
+`cluster41-{dev,held_out}-{3,4}`, `direct42-{dev,held_out}-{1,2}`. Direct
+example SHA-256 `9e253f0b648b57bbb2d8cbf479be640912807bd084f672d302a4fdb0ac47a7f2`.

@@ -58,6 +58,7 @@ jobs:
         run: |
           cargo test -p fd-cuda --example fd009_optimizer_bench --locked --offline
           cargo test -p fd-cli --example search_policy_bench --locked --offline
+          cargo test -p fd-cli --example cooperative_refine --locked --offline
       - name: Release installer and notices checks
         run: |
           python3 -m py_compile tools/release/notices.py tools/release/package.py

@@ -35,7 +35,7 @@ def read_panel(root, fixtures, ids, local=128):
             protocol = p
             allowed = (BASE, BASE+CSA_VARIANTS[:2], BASE+CSA_VARIANTS, BASE+(FRAGMENT_RE,HEAVY_FRAGMENT_RE),
                        EPOCHS, ISLAND_PANEL, ISLAND_PANEL[:-1], ISLAND_PANEL[:4], (*ISLAND_PANEL[:3],ISLANDS[6]),
-                       (ARMS[0],*PROPOSALS)) if local==128 else ((ARMS[0],MULTI_EPOCH_ARMS[1]),)
+                       (ARMS[0],*PROPOSALS)) if local==128 else ((ARMS[0],MULTI_EPOCH_ARMS[1]),BASE)
             require(audit['arms'] in allowed, 'unrecognized contrast')
             panel = {arm:{} for arm in audit['arms']}
         require(p==protocol, code+': mixed protocols')
@@ -84,6 +84,13 @@ def summarize(panel, ids, baseline=None):
                       maximum_evaluations=sum(r['local_terminations'].get('MaximumEvaluations',0) for r in rows.values()),
                       local_errors=sum(r['local_errors'] for r in rows.values()),
                       median_search_ms=statistics.median(r['search_ms'] for r in rows.values()))
+        if baseline is not None and tuple(panel)==BASE:
+            for prefix,source in (('',rows),('control_',reference)):
+                for field in ('search_joint_evaluations','reference_joint_evaluations','reference_evaluation_reserve'):
+                    output[prefix+field] = sum(r['reference_stage'][field] for r in source.values())
+                for field in ('proposals_attempted','unused_evaluation_cap'):
+                    output[prefix+field] = sum(r[field] for r in source.values())
+            output['control_joint_evals'] = sum(r['measured_joint_evaluations'] for r in reference.values())
         if ISLANDS[0] in panel:
             if ISLANDS[6] in panel:
                 output['redistributed'] = sum(len(set((r.get('factorial_bank') or {}).get('hard_suffix',[])))>1
@@ -101,6 +108,9 @@ def summarize(panel, ids, baseline=None):
             output[key] = sum((r.get('factorial_bank') or {}).get(key,0) for r in rows.values())
         for label,metric in [('top1','top1_success_2a'),('top9','topk_success_2a'),('joint1','top1_valid_success_2a')]:
             output[label] = sum(r['status'] in COMPLETE_STATUSES and r['common_output'][metric] for r in rows.values())
+            if baseline is not None and tuple(panel)==BASE:
+                output['control_'+label] = sum(r['status'] in COMPLETE_STATUSES and r['common_output'][metric]
+                                               for r in reference.values())
             effect = contrast(reference,rows,ids,metric)
             output.update({label+'_'+k:v for k,v in effect.items()})
         yield output
@@ -143,7 +153,9 @@ def main():
         baseline = read_panel(args.baseline128,args.fixtures,ids)
         require(tuple(baseline)==EPOCHS, 'depth comparison requires the complete epoch panel')
     report = by_flexibility if args.by_flexibility else summarize
-    rows = list(report(read_panel(args.shards,args.fixtures,ids,args.depth),ids,baseline))
+    panel = read_panel(args.shards,args.fixtures,ids,args.depth)
+    require(not baseline or tuple(panel)==(ARMS[0],MULTI_EPOCH_ARMS[1]), 'expected epoch depth controls')
+    rows = list(report(panel,ids,baseline))
     for r in rows:
         r.update(split=args.split,local_cap=args.depth,control_local_cap=128)
     with args.output.open('x',newline='') as stream:

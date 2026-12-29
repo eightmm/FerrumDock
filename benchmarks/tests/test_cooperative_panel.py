@@ -48,6 +48,34 @@ class CooperativePanelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'inconsistent flexibility'):
             list(panel.by_flexibility(inp,['a','b']))
 
+    def test_cooperative_depth_seal_binds_binary_and_every_shard(self):
+        import json
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        import cooperative_depth as depth
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            binary, shard, seal = root/'bench',root/'a.jsonl',root/'seal.json'
+            binary.write_bytes(b'bench')
+            shard.write_bytes(b'sample')
+            seal.write_text(json.dumps({p.name:depth.sha(p) for p in (binary,shard)}))
+            digest = depth.sha(seal)
+            with patch.object(depth,'BINARY',depth.sha(binary)):
+                depth.verify(root,digest)
+                shard.write_bytes(b'different')
+                with self.assertRaisesRegex(ValueError,'content drift'):
+                    depth.verify(root,digest)
+                binary.write_bytes(b'other')
+                with self.assertRaisesRegex(ValueError,'binary drift'):
+                    depth.verify(root,digest)
+
+    def test_cooperative_depth_only_changes_local_cap(self):
+        import cooperative_depth as depth
+        a,b = [depth.command('bench','fixtures',Path('out'),'target',n) for n in (64,192)]
+        self.assertEqual([(x,y) for x,y in zip(a,b,strict=True) if x!=y],[('64','192')])
+        self.assertEqual(a[a.index('--budgets')+1],'32768')
+        self.assertEqual(a[a.index('--seeds')+1],'42,43,44,45,46')
+
     def test_missing_shards_fail_before_statistics(self):
         with self.assertRaisesRegex(ValueError,'incomplete panel'):
             panel.read_panel(Path(__file__).parent,Path('.'),['missing'])
