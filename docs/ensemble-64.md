@@ -107,6 +107,19 @@ adjustment. Actual evaluation totals differed from single in 370/410 and
 policy remains unchanged; independent validation and integration into a
 cooperative controller are outstanding.
 
+## CH23 flexibility replay (2026-12-29)
+
+`replay` also reports a post-hoc policy using only prepared active torsions:
+0–4 → diverse2, 5–7 → diverse4, ≥8 → diverse8. Reuse the corresponding
+sealed results, without choosing by score or success. All original ten summary
+rows per split reproduced. No new GPU docking or lower-cost execution claim.
+
+Dev Top-1/3/9/pool: 236/280/325/393 of 410. Held: 126/148/161/183 of 195.
+Compared with single, held pool coverage rose by 9.74 pp [2.05,19.49], but
+Top-1 and Top-9 intervals included zero. Against fixed diverse8, held Top-1
+was unchanged and Top-9 lost one net hit. Do not promote. This policy is
+separate from [CPU frame migration](cooperative-ensemble.md).
+
 ## Reproduction
 
 From repository root with the pinned private inputs, `P` the chemistry

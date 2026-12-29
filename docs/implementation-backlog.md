@@ -350,6 +350,15 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### Conformer flexibility and elite transfer — 2026-12-29
+
+[CH23 replay](ensemble-64.md#ch23-flexibility-replay-2026-12-29) retained 183/195
+held pool hits but no Top-1 gain over fixed diverse8. [CH24–26](cooperative-ensemble.md#prepared-starts-and-frame-migration-2026-12-29)
+add prepared-torsion controls and cross-conformer rigid-frame transfer at CPU
+stage boundaries. Two-stage held Top-1 81→83 and Top-9 110→110, with equal
+measured search calls and different post-search direct calls. The four-stage
+control doubles the cap and is a separate comparison. No default change.
+
 ### Cooperative conformers and resident checkpoint — 2026-12-29
 
 [Protocol and evidence](cooperative-ensemble.md). A two-stream CPU ensemble

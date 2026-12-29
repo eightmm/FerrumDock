@@ -3,8 +3,8 @@
 Research only. These experiments implement two different pieces. The first
 combines independent per-conformer **CPU** CSA/RE8 searches at final selection.
 The second tests the **CUDA** checkpoint with reciprocal children on one
-ligand. Neither implements cross-conformer migration, repeated generations,
-a screening preset, or an end-to-end GPU ensemble.
+ligand. The subsequent CPU migration study below passes rigid frames between
+search stages. This is not a screening preset or an end-to-end GPU ensemble.
 
 ## CPU panel
 
@@ -119,6 +119,92 @@ Changing to diverse2 yielded no net Top-1 gain over split. Without crossover,
 RE8 split had 73/100 Top-1/9 and RE8 energy2 had 80/108. No consistent
 crossover benefit. These results use much less search than the earlier GPU
 Ensemble64 and a different selector; the percentages are not interchangeable.
+
+## Prepared starts and frame migration (2026-12-29)
+
+CH24 uses two separate CPU conformer searches. For diverse2 CSA+RE8, retaining
+0/8/16 of the starting torsion vectors gave Top-1/9 of 141/211, 148/214 and
+135/210 on dev (410 cases); 75/102, 81/110 and 87/109 on held (195). All
+three use random rigid frames. Retaining all torsions did not reproduce the
+held Top-1 increase on dev. Use eight prepared starts for the following
+research control, not as a new default.
+
+CH25 changes **only** the second search's hard slots 0 and 4. Cluster the
+first search's geometry-valid hard outcomes by direct objective and 2 Å
+state-preserving symmetry RMSD. Take the two best cluster representatives.
+Map both conformers to the same dense heavy-atom order, then fit a proper
+Kabsch rotation using that fixed correspondence (not a minimum over symmetry
+mappings). Apply it to the receiver's original world coordinates, root anchor
+and orientation, never the donor's torsion array, charges, energy or gradient.
+Keep a start unchanged for a missing donor, collinear fit or out-of-box
+anchor. Score the new start in the receiver's own system. The fit does not
+guarantee clash-free initialization. Check all transferred atom coordinates
+within 1e−9 Å and unassigned raw starts exactly. No crystal coordinates enter
+selection, fit or search. Seeds differ by 1000 between consecutive stages.
+
+`search_policy_bench --elite-frames FILE` is restricted to one CPU bank fixture
+with prepared ladders. The first line is the receiver FDMOL SHA-256; each seed
+needs exactly one row per hard slot 0 and 4, `seed slot keep` or
+`seed slot x y z qw qx qy qz` (absolute anchor Å, unit quaternion). Protocol
+and cohort bind the frame file digest. Only the Python replay checks the
+whole paired experiment including PDBQT, unmoved slots, reconstructed frames,
+reference identities and post-search work. The harness runs four arms per
+command with one shared cohort. **Only CSA+RE8 supplies donors and contributes
+to the comparison.** Other arms consume the same frames, so their runs are
+not independent evidence for migration. The seven pilot receiver streams
+without overrides reproduced prior non-time records except the source digest.
+
+| Split | Top-1/3/9/pool control → transfer | Total search calls per arm | Direct calls control → transfer |
+|---|---|---:|---:|
+| Dev |148/187/214/242 → 151/191/220/249|13,434,880|66,778 → 67,496|
+| Held |81/97/110/115 → 83/97/110/116|6,388,895|32,909 → 33,220|
+
+820/390 frame transfers; every paired search used equal measured calls.
+All 605 no-transfer outcomes reproduced the prior two-ladder diverse2 trials.
+No empty combinations. One failed initialization slot in each held arm; no
+missing cohort starts. Target-bootstrap Top-1 changes +0.73 pp [−1.22,2.68]
+and +1.03 [−1.54,3.59]; Top-9 +1.46 [−0.24,3.17] and 0 [−2.05,2.05].
+No qualification. Where diverse2 repeats a single available conformer, this
+is within-conformer migration (40 dev and 10 held cases).
+
+The exploratory ≥8-active-torsion stratum had dev Top-9 49→56/180
+(+3.89 pp [1.67,6.67]) but held 24→24/70 (0 pp [−4.29,4.29]). No
+flexibility-specific promotion. Lower-flexibility Top-9 was 165→164/230 and
+86→86/125 respectively.
+
+CH26 repeats the same policy over four stages A→B→A→B. At each boundary,
+reselect the best two representatives from the accumulated earlier hard pools,
+using stage and candidate ID to break ties. The control uses the same seed
+schedule and conformer assignments without transfer. Each stage receives
+16,384 search calls; contrast **only** against the 65,536 control, not CH25.
+These are sequential fixed-budget restarts, not continuous device-resident
+chains. The CPU controller does not retain optimizer or RNG state across stages.
+
+Both four-stage reports and private trial tables replayed byte-for-byte.
+
+| Split | Top-1/3/9/pool control → transfer | Search calls control → transfer | Direct calls control → transfer |
+|---|---|---|---|
+| Dev |179/223/257/294 → 179/231/264/307|26,868,032 both|133,273 → 136,305|
+| Held |98/114/130/139 → 102/117/128/140|12,777,789 → 12,778,655|65,926 → 66,850|
+
+2,460/1,170 transferred starts; no failed or empty combined outcomes. Dev
+had two failed initialization slots per arm. Held had two versus one. The
+only unequal search effort pair (64,670 vs 65,536) hit Top-1 in both arms.
+Dev pool coverage gained 3.17 pp [0.24,6.10] but held gained just 0.51 pp
+[−1.03,2.56]. Held Top-1 +2.05 pp [−1.54,6.15], Top-9 −1.03 pp
+[−3.59,1.54]. Do not infer sustained improvement or a speed benefit.
+
+Use the two-prepared-ladder run `R` above, with its original absolute paths.
+`M`, `G` and replay destinations must be new. Preserve the same binary for
+all stages. Each replay regenerates schedules and checks raw receipts.
+
+```sh
+E=benchmarks/empirical_scoring/elite_migration.py
+"$P" -B "$E" "$L" "$D" "$R" "$M"
+"$P" -B "$E" "$L" "$D" "$R" "$M-replay" --replay "$M"
+"$P" -B "$E" "$L" "$D" "$R" "$G" --prefix "$M"
+"$P" -B "$E" "$L" "$D" "$R" "$G-replay" --prefix "$M" --replay "$G"
+```
 
 ## Resident checkpoint
 

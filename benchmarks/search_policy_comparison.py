@@ -957,8 +957,17 @@ def validate_records(records):
         prepared = integer(p['prepared_ladders'], 'prepared_ladders')
         require(prepared in (2,4) and p['starts']==16 and mode=='evaluations' and
                 p.get('pool_schema')=='fd-hard-pool-v1' and set(arms)<=set(BANK_ARMS) and
-                p['backend']=='single_thread_cpu_fp64_vina_grid','invalid prepared ladder scope')
+                p.get('backend')=='single_thread_cpu_fp64_vina_grid','invalid prepared ladder scope')
+    if 'elite_frames_sha256' in p:
+        require(prepared and len(complexes)==1, 'invalid elite frame scope')
+        digest(p['elite_frames_sha256'],'elite frame digest')
     for (name, seed), cohort in cohorts.items():
+        if 'elite_frames_sha256' in p:
+            slots = cohort.get('elite_slots')
+            require(cohort.get('elite_frames_sha256')==p['elite_frames_sha256'] and
+                    slots in ([],[0],[4],[0,4]) and all(type(i) is int for i in slots), 'elite frame receipt mismatch')
+        else:
+            require('elite_slots' not in cohort and 'elite_frames_sha256' not in cohort,'unexpected elite frames')
         raw = cohort.get("raw_starts")
         suffix = f'; reset first {prepared} complete four-slot ladders to zero torsion offsets'
         rng = cohort.get('rng','')
@@ -1674,6 +1683,22 @@ def self_test():
                                                  soft_promotions_attempted=2)
                 records.append(run)
             return records + [self.rows[-1]]
+
+        def test_elite_frames_bind_digest_and_recipient_slots(self):
+            rows = self.factorial_panel()
+            rows[0].update(prepared_ladders=2, pool_schema='fd-hard-pool-v1',elite_frames_sha256='a'*64,
+                           backend='single_thread_cpu_fp64_vina_grid')
+            rows[2].update(elite_frames_sha256='a'*64,elite_slots=[0,4],
+                           rng='uniform; reset first 2 complete four-slot ladders to zero torsion offsets')
+            for r in rows[3:-1]:
+                r.update(hard_pool=[],post_search_direct_calls=0,pool_direct_and_serialization_ms=0)
+            validate_records(rows)
+            for update in (dict(elite_frames_sha256='b'*64),dict(elite_slots=[0,0]),
+                           dict(elite_slots=[False]),dict(elite_slots=[8])):
+                bad = copy.deepcopy(rows)
+                bad[2].update(update)
+                with self.assertRaisesRegex(ValidationError,'elite frame receipt'):
+                    validate_records(bad)
 
         def test_island_controls_forbid_fresh_and_excess_restarts(self):
             arms=(FACTORIAL_ARMS[3],*ISLANDS)

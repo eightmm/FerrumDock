@@ -283,6 +283,7 @@ struct Options {
     matched_lga: bool,
     capture_hard_pool: bool,
     prepared_ladders: usize,
+    elite_frames: Option<PathBuf>,
     output: Option<PathBuf>,
     source_revision: String,
 }
@@ -313,6 +314,7 @@ impl Options {
             capture_hard_pool: false,
             output: None,
             prepared_ladders: 0,
+            elite_frames: None,
             source_revision: "unspecified".into(),
         };
         let mut explicit_eval_budgets = false;
@@ -329,6 +331,7 @@ impl Options {
                      --source-revision COMMIT\n\
                      --capture-hard-pool (CPU bank or legacy MC; saves coordinates and post-search direct scores)\n\
                      --prepared-ladders 2|4 (CPU bank capture; retain input torsions for 8 or 16 starts)\n\
+                     --elite-frames FILE (one prepared CPU fixture, hard slots 0 and 4 only)\n\
                      Default arms: mc,lga,csa. Replica comparison:\n\
                      --arms mc,lga,csa,rebh_noswap,rebh_swap,rebh_r2_noswap,rebh_r2_swap\n\
                      CPU MC checkpoint comparison (evaluation or search-time budgets):\n\
@@ -371,6 +374,11 @@ impl Options {
                 .next()
                 .ok_or_else(|| format!("missing value for {key}"))?;
             match key.as_str() {
+                "--elite-frames" => {
+                    if o.elite_frames.replace(value.into()).is_some() {
+                        return Err("duplicate --elite-frames".into());
+                    }
+                }
                 "--prepared-ladders" => {
                     if o.prepared_ladders != 0 || !matches!(value.as_str(), "2" | "4") {
                         return Err("expected --prepared-ladders 2|4 once".into());
@@ -473,6 +481,9 @@ impl Options {
             return Err("--time-eval-cap requires --time-budgets-ms".into());
         }
         let arms: BTreeSet<_> = o.arms.iter().copied().collect();
+        if o.elite_frames.is_some() && (o.prepared_ladders == 0 || o.complexes.len() != 1) {
+            return Err("--elite-frames needs one complex and --prepared-ladders".into());
+        }
         if o.prepared_ladders != 0
             && (!o.capture_hard_pool || !o.has_factorial_arms() || o.cuda_device_ordinal.is_some())
         {
@@ -3253,6 +3264,70 @@ fn run_one(
     Ok(())
 }
 
+struct EliteFrames {
+    digest: String,
+    frames: BTreeMap<(u64, usize), Option<(Vec3, fd_core::UnitQuaternion)>>,
+}
+
+impl EliteFrames {
+    fn parse(text: &str, seeds: &[u64], ligand: &str) -> AnyResult<Self> {
+        let mut lines = text.lines();
+        if lines.next() != Some(ligand) {
+            return Err("elite frame ligand mismatch".into());
+        }
+        let mut frames = BTreeMap::new();
+        for line in lines {
+            let mut fields = line.split_whitespace();
+            let seed = fields.next().ok_or("missing seed")?.parse()?;
+            let slot = fields.next().ok_or("missing slot")?.parse()?;
+            if !seeds.contains(&seed) || !matches!(slot, 0 | 4) {
+                return Err("unexpected elite recipient".into());
+            }
+            let values: Vec<_> = fields.collect();
+            let frame = if values == ["keep"] {
+                None
+            } else {
+                let v = values
+                    .iter()
+                    .map(|s| s.parse::<f64>())
+                    .collect::<Result<Vec<_>, _>>()?;
+                if v.len() != 7 || !v.iter().all(|x| x.is_finite()) {
+                    return Err("invalid elite frame".into());
+                }
+                Some((
+                    Vec3::new(v[0], v[1], v[2]),
+                    fd_core::UnitQuaternion::from_unit_components([v[3], v[4], v[5], v[6]])?,
+                ))
+            };
+            if frames.insert((seed, slot), frame).is_some() {
+                return Err("duplicate elite recipient".into());
+            }
+        }
+        if frames.len() != seeds.len() * 2 {
+            return Err("incomplete elite frame schedule".into());
+        }
+        Ok(Self {
+            digest: sha256_hex(text.as_bytes()),
+            frames,
+        })
+    }
+
+    fn apply(&self, seed: u64, cohort: &mut [Pose], fixture: &Fixture) -> AnyResult<()> {
+        for slot in [0, 4] {
+            if let Some((translation, orientation)) = self.frames[&(seed, slot)] {
+                if fixture.bounds.max_violation(&[translation]) > 0.
+                    || cohort[slot].torsions.iter().any(|&a| a != 0.)
+                {
+                    return Err("invalid elite receiver pose".into());
+                }
+                cohort[slot].translation = translation;
+                cohort[slot].orientation = orientation;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn run(options: Options) -> AnyResult<()> {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     if options.matched_lga {
@@ -3262,6 +3337,19 @@ fn run(options: Options) -> AnyResult<()> {
         let start = Instant::now();
         let session = CudaSession::new(options.cuda_device_ordinal.unwrap_or(0))?;
         Some((session, elapsed_ms(start)))
+    } else {
+        None
+    };
+    let elite = if let Some(path) = &options.elite_frames {
+        let ligand = options
+            .fixtures
+            .join(&options.complexes[0])
+            .join("ligand.fdmol");
+        Some(EliteFrames::parse(
+            &fs::read_to_string(path)?,
+            &options.seeds,
+            &sha256_hex(&fs::read(ligand)?),
+        )?)
     } else {
         None
     };
@@ -3291,6 +3379,9 @@ fn run(options: Options) -> AnyResult<()> {
     );
     header.string("budget_mode", options.budget_mode());
     header.string("source_revision", &options.source_revision);
+    if let Some(frames) = &elite {
+        header.string("elite_frames_sha256", &frames.digest);
+    }
     if options.prepared_ladders != 0 {
         header.number("prepared_ladders", options.prepared_ladders);
     }
@@ -3515,6 +3606,9 @@ fn run(options: Options) -> AnyResult<()> {
         for (seed_index, &seed) in options.seeds.iter().enumerate() {
             let mut cohort = f.cohort(seed)?;
             preserve_prepared_torsions(&mut cohort, options.prepared_ladders);
+            if let Some(frames) = &elite {
+                frames.apply(seed, &mut cohort, &f)?;
+            }
             let digest = f.cohort_digest(&cohort);
             let mut raw = Vec::new();
             for (slot, pose) in cohort.iter().enumerate() {
@@ -3535,6 +3629,18 @@ fn run(options: Options) -> AnyResult<()> {
             record.string("cohort_sha256", &digest);
             record.string("pose_translation_convention", "absolute root-anchor position in receptor frame; evaluator subtracts kinematics pivot_ref");
             let rng = "derive_stream_rng(seed, first64bits_ligand_input_sha256, slot, Initialization, 0, 0); uniform box/root, Haar rotation, uniform torsions";
+            if let Some(frames) = &elite {
+                record.string("elite_frames_sha256", &frames.digest);
+                record.raw(
+                    "elite_slots",
+                    array(
+                        [0, 4]
+                            .into_iter()
+                            .filter(|&slot| frames.frames[&(seed, slot)].is_some())
+                            .map(|slot| slot.to_string()),
+                    ),
+                );
+            }
             if options.prepared_ladders == 0 {
                 record.string("rng", rng);
             } else {
@@ -4188,6 +4294,7 @@ mod tests {
             capture_hard_pool: false,
             output: None,
             prepared_ladders: 0,
+            elite_frames: None,
             source_revision: "test".into(),
         };
         let mut prefixes = BTreeSet::new();
@@ -4382,6 +4489,24 @@ mod tests {
         assert!(hard_pool_json(&f, &[candidate]).is_err());
         for (&actual, &reference) in outcome.atom_coords.iter().zip(&f.all_reference) {
             assert!((actual - reference).norm() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn elite_frames_are_complete_and_bound_to_prepared_ligand() {
+        let text = "hash\n42 0 1 2 3 1 0 0 0\n42 4 keep\n";
+        let frames = EliteFrames::parse(text, &[42], "hash").unwrap();
+        assert!(frames.frames[&(42, 4)].is_none());
+        assert_eq!(frames.frames[&(42, 0)].unwrap().0, Vec3::new(1., 2., 3.));
+        for bad in [
+            text.replace("hash", "wrong"),
+            text.replace("42 4", "42 0"),
+            text.replace("42 4", "42 8"),
+            text.replace("1 2", "NaN 2"),
+            text.replace("1 0 0 0", "2 0 0 0"),
+            text.replace("42 4 keep", ""),
+        ] {
+            assert!(EliteFrames::parse(&bad, &[42], "hash").is_err());
         }
     }
 

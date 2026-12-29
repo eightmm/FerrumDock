@@ -218,14 +218,29 @@ def evaluate(local,out,*,destination=None):
     return results,next(iter(ptx))
 
 
-def summarize(results,split,ids,seeds,roster,ptx):
+def adaptive_arm(torsions):
+    """Exploratory CH23: choose a fixed policy using only prepared flexibility."""
+    require(type(torsions) is int and torsions>=0,'invalid active torsion count')
+    return 'diverse2' if torsions<5 else 'diverse4' if torsions<8 else 'diverse8'
+
+
+def summarize(results,split,ids,seeds,roster,ptx,*,torsions=None):
     summary = []
     require(ids and len(set(ids))==len(ids)<=roster and len(set(seeds))==len(seeds)>0,'invalid denominator')
     require(set(results)=={(t,s,a) for t in ids for s in seeds for a in
                            ('single','energy4','energy8','diverse2','diverse4','diverse8')},'incomplete trials')
-    for arm,control in [('single','single'),('energy4','single'),('energy8','energy4'),
-                        ('diverse2','single'),('diverse4','energy4'),('diverse8','energy8'),('diverse8','diverse4'),
-                        ('energy8','single'),('diverse4','single'),('diverse8','single')]:
+    pairs = [('single','single'),('energy4','single'),('energy8','energy4'),
+             ('diverse2','single'),('diverse4','energy4'),('diverse8','energy8'),('diverse8','diverse4'),
+             ('energy8','single'),('diverse4','single'),('diverse8','single')]
+    if torsions is not None:
+        require(set(torsions)==set(ids),'incomplete flexibility roster')
+        results = dict(results)
+        for t in ids:
+            policy = adaptive_arm(torsions[t])
+            for seed in seeds:
+                results[t,seed,'adaptive'] = results[t,seed,policy]
+        pairs.extend(('adaptive',control) for control in ('single','diverse2','diverse4','diverse8'))
+    for arm,control in pairs:
         a = [results[t,s,arm] for t in ids for s in seeds]
         b = [results[t,s,control] for t in ids for s in seeds]
         row = dict(split=split,arm=arm,control=control,planned=roster*len(seeds),eligible=len(a),
@@ -251,7 +266,7 @@ def replay(local,root,out,split):
     out.mkdir()
     panel = read(ROOT/'benchmarks/panel_v2/manifest.json')['targets']
     ids = sorted(t for t,v in panel.items() if v['split']==split)
-    results,hashes = {},set()
+    results,hashes,torsions = {},set(),{}
     for name in ('gpu2' if split=='dev' else 'gpu1','hgpu1'):
         source = root/name
         plan = read(source/'plan.json')
@@ -263,8 +278,12 @@ def replay(local,root,out,split):
         require(not results.keys() & rows.keys(),'overlapping supplement')
         hashes.add(ptx)
         results.update(rows)
+        for t,v in plan['prepared'].items():
+            counts = {c['receipt']['torsions'] for c in v['selected']}
+            require(len(counts)==1,'conformer torsion count drift')
+            torsions[t] = counts.pop()
     require(len(hashes)==1,'different PTX')
-    save(out/'summary.csv',summarize(results,split,ids,SEEDS,len(ids),next(iter(hashes))))
+    save(out/'summary.csv',summarize(results,split,ids,SEEDS,len(ids),next(iter(hashes)),torsions=torsions))
 
 
 if __name__=='__main__':

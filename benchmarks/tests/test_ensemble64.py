@@ -3,10 +3,17 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'empirical_scoring'))
-from ensemble64 import assign, tasks, summarize
+from ensemble64 import adaptive_arm, assign, tasks, summarize
 
 
 class EnsembleTests(unittest.TestCase):
+    def test_adaptive_uses_only_active_torsions(self):
+        self.assertEqual([adaptive_arm(n) for n in (0,4,5,7,8,40)],
+                         ['diverse2','diverse2','diverse4','diverse4','diverse8','diverse8'])
+        for invalid in (-1,True,3.2,None):
+            with self.assertRaises(ValueError):
+                adaptive_arm(invalid)
+
     def test_nested_energy_window_and_ties(self):
         xyz = [0,1,2,9,-9,100]
         arms = assign([-5,-4,-3,4,5,5.01],lambda i,j:abs(xyz[i]-xyz[j]))
