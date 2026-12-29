@@ -70,7 +70,7 @@ def checked_stream(path,hash_value,fixture_dir,job,conf,seeds,frame_sha=None):
     return f,indices,starts,runs
 
 
-def schedule(history,receiver,seeds,perms):
+def schedule(history,receiver,seeds,perms,*,novel=None,guide=None):
     f,indices,starts,_ = receiver
     lines = [f['input_sha256']['ligand.fdmol']]
     fitted = {}
@@ -78,13 +78,18 @@ def schedule(history,receiver,seeds,perms):
         parts = [stream[-1][seed+1000*i] for i,stream in enumerate(history)]
         pool = [x for _,candidates in parts for x in candidates]
         good = all(r['status'] in COMPLETE_STATUSES for r,_ in parts)
-        best = select(pool,perms)[:2] if good else []
+        bank = select(pool,perms) if good else []
+        best = novel.novel(bank) if novel else bank[:2]
         for rank,slot in enumerate((0,4)):
             recipient = seed+1000*len(history)
             frame = None
             if rank<len(best):
                 frame = rigid_transfer(starts[recipient]['raw_starts'][slot],indices,best[rank][3],
                                        np.array(f['box_center_angstrom']),np.array(f['box_size_angstrom']))
+                if guide and frame is not None:
+                    rng = np.random.default_rng([int(lines[0][:16],16),recipient,slot])
+                    frame = guide.mutate(frame,best[rank][3],indices,np.array(f['box_center_angstrom']),
+                                         np.array(f['box_size_angstrom']),rng)
             if frame is None:
                 value = 'keep'
             else:
@@ -94,7 +99,7 @@ def schedule(history,receiver,seeds,perms):
     return '\n'.join(lines)+'\n',fitted
 
 
-def spread_schedule(receiver,seeds):
+def spread_schedule(receiver,seeds,pocket=None):
     """Maximize the worst changed-pair heavy RMSD among eight zero-offset starts."""
     f,indices,starts,_ = receiver
     digest = f['input_sha256']['ligand.fdmol']
@@ -123,7 +128,7 @@ def spread_schedule(receiver,seeds):
         worst = squared(a,b)
         for x in (a,b):
             worst = np.minimum(worst,squared(x[:,None],fixed).min(axis=1))
-        pick = int(worst.argmax())
+        pick = pocket.spread(candidates,indices,center,size,worst) if pocket else int(worst.argmax())
         gaps[recipient] = float(np.sqrt(worst[0])),float(np.sqrt(worst[pick]))
         for slot,(frames,xyz) in zip((0,4),candidates,strict=True):
             value = 'keep'
@@ -192,9 +197,10 @@ def launch(folder,label,directory,t,job,conf,seeds,text,replay):
     return checked_stream(output,check['output'],directory/t,job,conf,seeds,check['frames'])
 
 
-def study(local,root,raw,out,workers,replay,prefix=None,spread=False):
-    require(not (prefix and spread),'spread is a two-stream control only')
-    method_name = 'spread' if spread else 'migrate'
+def study(local,root,raw,out,workers,replay,prefix=None,spread=False,policy=None):
+    require(not (prefix and (spread or policy)) and not (spread and policy),'incompatible start policies')
+    method_name = policy or ('spread' if spread else 'migrate')
+    spread = spread or policy=='pocket'
     import fdprep_state_library as lib
     lib.pi.load_backend()
     plan = read(raw/'plan.json')
@@ -210,7 +216,13 @@ def study(local,root,raw,out,workers,replay,prefix=None,spread=False):
     if not replay:
         shutil.copy2(ROOT/'target/release/examples/search_policy_bench',binary)
     config = dict(baseline=sha(raw/'seal.json'),binary=sha(binary),targets=ids,seeds=seeds,split=plan['split'])
-    if spread:
+    if policy:
+        import pocket_frames
+        import scipy
+        config.update(policy=policy, numpy=np.__version__,scipy=scipy.__version__,
+                      frames=sha(Path(pocket_frames.__file__)),runner=sha(Path(__file__)),
+                      contacts=sha(Path(__file__).with_name('contacts25.py')))
+    elif spread:
         config.update(policy='paired-rigid-maxmin64-v1',numpy=np.__version__)
     if prefix:
         require(read(prefix/'plan.json')==config and sha(prefix/'bench')==config['binary'],'incompatible generation prefix')
@@ -233,6 +245,7 @@ def study(local,root,raw,out,workers,replay,prefix=None,spread=False):
             return checked_stream(raw/(label+'.jsonl'),hashes[label],directory,job,v['selected'][c],[s+1000*j for s in seeds])
         donor = load(0,0)
         c = recipes(v)['diverse2'][1][0]
+        pocket = pocket_frames.Pocket(raw/'fixtures'/'0'/t,v['selected'][0],v['selected'][c]) if policy else None
         control,history = [donor],[donor]
         frames = {s:0 for s in seeds}
         for j in range(1,4 if prefix else 2):
@@ -242,9 +255,11 @@ def study(local,root,raw,out,workers,replay,prefix=None,spread=False):
             args = (directory,t,job,v['selected'][idx],[s+1000*j for s in seeds])
             receiver = load(c,1) if j==1 else launch(run,f'{t}-{j}-plain',*args,None,replay)
             if spread:
-                text,fitted,gaps = spread_schedule(receiver,seeds)
+                text,fitted,gaps = spread_schedule(receiver,seeds,pocket)
             else:
-                text,fitted = schedule(history,receiver,seeds,perms)
+                text,fitted = schedule(history,receiver,seeds,perms,
+                                       novel=pocket if policy=='novel' else None,
+                                       guide=pocket if policy=='contact' else None)
             if j==1 and prefix:
                 migrated = launch(prefix,t,*args,text,True)
             else:
@@ -266,9 +281,11 @@ def study(local,root,raw,out,workers,replay,prefix=None,spread=False):
                          initial_failed=sum(p[0]['initial_slots_failed'] for p in parts),
                          incomplete_starts=sum(not p[0]['initial_starts_match'] for p in parts))
                 rows.append(r)
-        return rows
+        telemetry = dict(target=t,probes=pocket.probes,contacts=pocket.contacts,changed=pocket.changed) if pocket else None
+        return rows,telemetry
     with ThreadPoolExecutor(workers) as pool:
-        rows = [row for batch in pool.map(one,ids) for row in batch]
+        batches = list(pool.map(one,ids))
+    rows = [row for batch,_ in batches for row in batch]
     a,b = rows[1::2],rows[::2]
     summary = contrast(a,b,seeds,'pilot' if plan['pilot'] else plan['split'],BASE[-1],method_name,BASE[-1],'continue')
     if spread:
@@ -278,6 +295,9 @@ def study(local,root,raw,out,workers,replay,prefix=None,spread=False):
                    initial_failed=sum(x['initial_failed'] for x in a),incomplete_starts=sum(x['incomplete_starts'] for x in a),
                    **{'control_'+k:sum(x[k] for x in b) for k in
                    ('evals','post','failed','errors','empty','top1','top3','top9','pool','initial_failed','incomplete_starts')})
+    if policy:
+        save(out/'probes.csv',[stats for _,stats in batches])
+        summary.update({k:sum(stats[k] for _,stats in batches) for k in ('probes','contacts','changed')})
     save(out/'trials.csv',rows)
     save(out/'summary.csv',[summary])
     print(summary)
@@ -293,6 +313,7 @@ if __name__=='__main__':
     parser.add_argument('--replay',type=Path)
     parser.add_argument('--prefix',type=Path,help='reuse a sealed two-stream run and extend to four generations')
     parser.add_argument('--spread',action='store_true',help='diversify two prepared hard starts without donors')
+    parser.add_argument('--policy',choices=('pocket','novel','contact'),help='two-stream receptor-guided start control')
     args = parser.parse_args()
     study(args.local.resolve(),args.root.resolve(),args.raw.resolve(),args.out.resolve(),args.workers,
-          args.replay.resolve() if args.replay else None,args.prefix.resolve() if args.prefix else None,args.spread)
+          args.replay.resolve() if args.replay else None,args.prefix.resolve() if args.prefix else None,args.spread,args.policy)

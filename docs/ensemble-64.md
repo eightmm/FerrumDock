@@ -135,6 +135,35 @@ coverage of minima, a stopping rule, or pose recovery. The CLI cap stays 128.
 
 See the [separate CPU comparison](cooperative-ensemble.md#conformer-and-frame-controls-2026-12-29).
 
+## Adaptive prefix pilot (2026-12-29)
+
+`adaptive_depth.py` validates the original `depth512-1` seal, runner, module
+hashes, seeds, convergence and dev roster. Starting with 32 attempts, double
+up to 512. Stop after two consecutive intervals with cumulative minimum-energy
+improvement ≤0.01 kcal/mol and no new eligible sample farther than 1 Å from
+all prior eligible samples (proper symmetry RMSD). Both sets use the current
+prefix floor +10 kcal/mol. Empty eligible batches reset stability. This test
+uses the **whole prior sample bank** to assess novelty; the final selection
+still uses at most eight hybrid centers. No suffix is used to stop.
+
+```sh
+"$P" -B "$B/adaptive_depth.py" "$K" "$K/new-stop-replay"
+"$P" -B "$B/adaptive_depth.py" "$K" "$K/new-stop-live" --generate
+```
+
+The second command actually stops embedding and minimizing at the decision,
+then verifies every generated attempt and selected center against the sealed
+prefix. Four targets stopped at 128, one at 256, three ran to 512: **2,304 vs
+4,096 attempts** (−43.75%). Zero rejected attempts; 43 selected in either
+case, maximum missed energy improvement 1.81e−8 kcal/mol. The initial live
+check compared in-memory point tuples with JSON lists; after normalizing
+only container types, both trial CSVs matched without a tolerance. On the
+five early stops, 1,746/1,746 eligible unused samples fell within 1 Å of a
+selected center. Repeats count; the other three have no suffix. This is not
+independent ligand coverage, a wall-time gain or a docking result. The rule
+was studied on only eight already inspected targets; it is not enabled in
+`fdprep` and does not change the 128-attempt parent guard.
+
 ## Generation
 
 Use the existing Q33 external environment (RDKit 2026.09.3, Meeko 0.8.0)

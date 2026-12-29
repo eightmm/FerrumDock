@@ -22,6 +22,8 @@ struct Explorer<'a> {
     timing: CudaExecutionSummary,
     device_error: Option<String>,
     serial_promotion: bool,
+    #[cfg(test)]
+    initial_calls: [usize; SLOTS],
 }
 
 fn require_recipe(cfg: &SearchConfig) -> Result<(), SearchError> {
@@ -177,6 +179,13 @@ impl ResidentExplorer for Explorer<'_> {
                 .map_err(|_| INVALID)?
                 .try_into()
                 .map_err(|_| INVALID)?;
+            #[cfg(test)]
+            if std::env::var_os("FD_TEST_POPULATION_TRACE").is_some() {
+                eprintln!(
+                    "start_hash {}",
+                    sha256_hex(format!("{starts:?}").as_bytes())
+                );
+            }
             let resolved = build_resident_chunk_options(cfg).map_err(|_| INVALID)?;
             let n = u32::try_from(
                 cfg.max_init_retries_per_chain
@@ -257,6 +266,26 @@ impl ResidentExplorer for Explorer<'_> {
             interval.observation_bytes as u64,
         )
         .map_err(&mut error)?;
+        #[cfg(test)]
+        if std::env::var_os("FD_TEST_POPULATION_TRACE").is_some() {
+            for row in &interval.observations {
+                eprintln!(
+                    "observed {} {} {:?} {} {:?} {}",
+                    row.slot,
+                    row.proposal,
+                    row.initialization,
+                    row.accepted,
+                    row.summary,
+                    sha256_hex(format!("{:?}", row.pose).as_bytes())
+                );
+            }
+        }
+        #[cfg(test)]
+        for row in &interval.observations {
+            if row.initialization.is_some() {
+                self.initial_calls[row.slot] += row.summary.evaluations as usize;
+            }
+        }
         interval
             .observations
             .into_iter()
@@ -267,11 +296,10 @@ impl ResidentExplorer for Explorer<'_> {
 }
 
 #[cfg(test)]
-#[test]
-#[ignore = "requires one NVIDIA CUDA device"]
-fn live_resident_re8_crossover_debits_hard_suffix() {
-    let session = CudaSession::new(0).unwrap();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/10gs");
+fn crossover_fixture(name: &str, cap: &str) -> PreparedDock {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/pdb_complexes")
+        .join(name);
     let cfg = parse_dock_args(
         &[
             "--backend",
@@ -288,7 +316,7 @@ fn live_resident_re8_crossover_debits_hard_suffix() {
             "steric-cooperative-v1",
             "--benchmark-steric-re8",
             "--search-evaluation-budget",
-            "32768",
+            cap,
             "--local-evals",
             "48",
             "--seed",
@@ -297,7 +325,15 @@ fn live_resident_re8_crossover_debits_hard_suffix() {
         .map(str::to_owned),
     )
     .unwrap();
-    let prepared = PreparedDock::prepare(&cfg).unwrap();
+    PreparedDock::prepare(&cfg).unwrap()
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires one NVIDIA CUDA device"]
+fn live_resident_re8_crossover_debits_hard_suffix() {
+    let session = CudaSession::new(0).unwrap();
+    let prepared = crossover_fixture("10gs", "32768");
     let budget = MULTISEED_DEVICE_BUDGET_BYTES;
     let grid = DockGrid::build_internal(&prepared, Some(&session), true, budget).unwrap();
     let GridData::Cooperative(grids) = &grid.data else {
@@ -333,6 +369,144 @@ fn live_resident_re8_crossover_debits_hard_suffix() {
             assert!(c.evaluations > 0 && c.evaluations <= 96);
         } else {
             assert!(d.crossover.is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+fn contact_partner(system: &MolecularSystem, bank: &[&CandidatePose]) -> usize {
+    use fd_scoring::interaction_fingerprint::{contact_fingerprint, ContactBudget, HeavyAtomSite};
+    let receptor: Vec<_> = system
+        .receptor_sites
+        .iter()
+        .map(|(p, site)| HeavyAtomSite::new(site.atom_index, *p))
+        .collect();
+    let fingerprint = |pose: &CandidatePose| {
+        let ligand: Vec<_> = system
+            .ligand_sites
+            .iter()
+            .map(|site| HeavyAtomSite::new(site.atom_index, pose.atom_coords[site.atom_index]))
+            .collect();
+        contact_fingerprint(
+            &receptor,
+            &ligand,
+            4.5,
+            ContactBudget::new(16384, 1_000_000, 65536),
+        )
+        .unwrap()
+        .contacts()
+        .iter()
+        .map(|c| (c.receptor_atom_id, c.ligand_atom_id))
+        .collect::<std::collections::BTreeSet<_>>()
+    };
+    let first = fingerprint(bank[0]);
+    let mut best = 1;
+    let mut similarity = f64::INFINITY;
+    if !first.is_empty() {
+        for (rank, pose) in bank.iter().enumerate().skip(1) {
+            let other = fingerprint(pose);
+            if !other.is_empty() {
+                let score =
+                    first.intersection(&other).count() as f64 / first.union(&other).count() as f64;
+                if score < similarity {
+                    best = rank;
+                    similarity = score;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// A fresh population owns each epoch. Only poses from the same prepared
+/// ligand cross the boundary; never reuse energies, gradients or walker state.
+#[cfg(test)]
+#[test]
+#[ignore = "requires one NVIDIA CUDA device"]
+fn live_resident_re8_four_populations_recharge_elites() {
+    const CAP: usize = 16_384;
+    let session = CudaSession::new(0).unwrap();
+    let budget = MULTISEED_DEVICE_BUDGET_BYTES;
+    for name in ["10gs", "1hsg"] {
+        let mut prepared = crossover_fixture(name, &CAP.to_string());
+        let grid = DockGrid::build_internal(&prepared, Some(&session), true, budget).unwrap();
+        let GridData::Cooperative(grids) = &grid.data else {
+            panic!("expected paired CUDA grids")
+        };
+        let template = prepared.search_cfg.clone();
+        for carry in ["none", "elite", "novel"] {
+            let mut total = 0usize;
+            let mut partner_rank = 0;
+            let mut previous: Vec<Pose> = Vec::new();
+            for epoch in 0..4 {
+                let mut cfg = template.clone();
+                cfg.seed += 1000 * epoch;
+                cfg.max_init_retries_per_chain = 0;
+                let mut starts: Vec<_> = resident_chain_starts(&cfg, &prepared.system)
+                    .unwrap()
+                    .iter()
+                    .map(|raw| {
+                        fd_cli::cuda_runtime::cuda_pose_geometry(raw, &prepared.system)
+                            .unwrap()
+                            .0
+                    })
+                    .collect();
+                assert_eq!(starts.len(), SLOTS);
+                let inserted = if carry != "none" { previous.len() } else { 0 };
+                for (i, elite) in previous.iter().take(inserted).enumerate() {
+                    starts[4 * i] = elite.clone();
+                }
+                cfg.initial_poses = Some(starts);
+                prepared.search_cfg = cfg;
+                if std::env::var_os("FD_TEST_POPULATION_TRACE").is_some() {
+                    eprintln!("trace_begin {name} {carry} {epoch}");
+                }
+                let run = prepared
+                    .resident_search_impl(grids, &session, grid.charge, budget, true)
+                    .unwrap();
+                let summary = run.cooperative.unwrap();
+                let d = &summary.diagnostics;
+                let work = summary.accounting.total_joint_evaluations;
+                assert!(summary.transfers.is_some() && work <= CAP);
+                assert_eq!(
+                    work,
+                    d.search_work.joint_evaluations + d.promotion_work.joint_evaluations
+                );
+                assert_eq!(d.cross_joint_evaluations, 2 * d.exchange_attempts);
+                assert_eq!(d.exchange_interval, 8);
+                assert!(d.detail.initialization.joint_evaluations >= SLOTS);
+                let children = d.crossover.unwrap();
+                assert!(children.installed <= children.attempted);
+                assert!(children.evaluations <= d.detail.fresh_restart.joint_evaluations);
+                total = total.checked_add(work).unwrap();
+                let bank: Vec<_> = run
+                    .search
+                    .candidates
+                    .iter()
+                    .filter(|x| x.feasible)
+                    .take(4)
+                    .collect();
+                assert!(bank.len() >= 2);
+                let bits: Vec<_> = run
+                    .search
+                    .candidates
+                    .iter()
+                    .flat_map(|c| c.heavy_coords.iter())
+                    .flat_map(|p| [p.x, p.y, p.z])
+                    .flat_map(f64::to_le_bytes)
+                    .collect();
+                eprintln!("population {name} carry={carry} epoch={epoch} seed={} inserted={inserted} partner_rank={partner_rank} work={work} init={} exchange={} children={} child_calls={} failed_solves={} modes={} coords={}",prepared.search_cfg.seed,d.detail.initialization.joint_evaluations,d.exchange_attempts,children.installed,children.evaluations,d.detail.failed_solves,run.search.candidates.len(),sha256_hex(&bits));
+                if carry != "none" && epoch < 3 {
+                    let partner = if carry == "novel" {
+                        contact_partner(&prepared.system, &bank)
+                    } else {
+                        1
+                    };
+                    partner_rank = partner + 1;
+                    previous = vec![bank[0].pose.clone(), bank[partner].pose.clone()];
+                }
+            }
+            assert!(total <= 4 * CAP);
         }
     }
 }
@@ -532,6 +706,8 @@ impl PreparedDock {
             },
             device_error: None,
             serial_promotion: self.cfg.opt_ins.steric_control,
+            #[cfg(test)]
+            initial_calls: [0; SLOTS],
         };
         let valid = self.cooperative_geometry();
         let (run, lineage_note) = self.with_cooperative_trace(|observer| {
@@ -605,6 +781,22 @@ impl PreparedDock {
             failure(format!("{}{lineage_note}", e.error), complete)
         })?;
         let work = &diagnostics.detail;
+        #[cfg(test)]
+        if crossover && search.initial_poses.is_some() {
+            assert_eq!(search.max_init_retries_per_chain, 0);
+            assert_eq!(
+                explorer.initial_calls.iter().sum::<usize>(),
+                work.initialization.joint_evaluations
+            );
+            for slot in [0, 4] {
+                assert!(explorer.initial_calls[slot] > 0);
+                assert_eq!(GpuStericEpoch::lambda(slot), Some(1.0));
+            }
+            eprintln!(
+                "hard initialization calls: {},{}",
+                explorer.initial_calls[0], explorer.initial_calls[4]
+            );
+        }
         if observed > cap
             || counted.work != LocalOptWork::joint(observed)
             || work

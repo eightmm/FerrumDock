@@ -254,6 +254,67 @@ B=benchmarks/empirical_scoring
 "$P" -B "$B/elite_migration.py" "$L" "$D" "$R" "$S-replay" --spread --replay "$S"
 ```
 
+## Pocket and contact controls (2026-12-29)
+
+Three two-stream CPU CSA+RE8 experiments, changing **only** the frame policy
+for receiver slots 0 and 4. The eight prepared starts keep zero torsion offsets;
+all later solves remain flexible. Reuse the checked two-ladder inputs. Raw and
+replayed trial tables, probe counters and summaries matched. The common
+unmodified stream comparison matched the previous control for every trial.
+
+* `pocket` ranks the same 65 pairs as `spread` by a receptor proximity proxy,
+  breaking ties by spread. Per ligand heavy atom count +1 at 2.5–4.5 Å from
+  its nearest receptor heavy atom, −4 below 2 Å, −2 if outside the box. This
+  is not an exclusion rule, a physical force or a Vina term.
+* `novel` keeps the energy leader and chooses a second donor among the next
+  three symmetry-clustered hard representatives by minimum positive typed
+  contact Jaccard similarity to the leader. Empty fingerprints are not evidence
+  of novelty; fall back to energy order. Ties retain energy order. This is a
+  bounded one-boundary archive, not a continuous interaction history.
+* `contact` perturbs each transferred rigid frame eight times with Gaussian
+  rotation-vector components (σ=0.12 rad) and uniform shifts ±0.75 Å per axis.
+  Compare in-box anchors and the original by proximity plus twice the number
+  of shared donor contacts, then by Jaccard. Keep the fit without donor contacts.
+  This changes initialization, not the MC acceptance law or mutation kernels.
+  Both contact controls use `contacts25` residue proxies, excluding short and
+  ionic features. They are neither PLIP nor evidence of protonation state.
+
+| Split | Start policy | Top-1/3/9/pool | Post-search direct calls | Additional geometry / fingerprint probes |
+|---|---|---|---:|---:|
+| Dev | spread |147/188/217/243|66,506|0 / 0|
+| Dev | pocket |150/186/215/241|66,609|53,300 / 0|
+| Dev | migrate |151/191/220/249|67,496|0 / 0|
+| Dev | novel |153/193/220/252|67,498|0 / 1,640|
+| Dev | contact |156/195/218/249|67,625|7,378 / 8,198|
+| Held | spread |80/98/111/116|32,803|0 / 0|
+| Held | pocket |80/98/108/115|32,879|25,350 / 0|
+| Held | migrate |83/97/110/116|33,220|0 / 0|
+| Held | novel |84/99/113/117|33,258|0 / 780|
+| Held | contact |82/97/110/115|33,328|3,510 / 3,900|
+
+Equal measured search calls per pair (13,434,880 dev and 6,388,895 held per
+arm); no failed/empty combinations. One failed initialization slot per held
+arm. Additional work above excludes ordinary Kabsch, spread and clustering.
+`changed` counts changed pair choices for pocket, changed second donor ranks
+for novel, and changed individual frames for contact. Held novel Top-9 +1.54
+pp [0,3.59], three gains and no losses, but dev zero net change. No promotion.
+The same exposed splits and multiple unadjusted contrasts preclude a blind
+quality claim. No comparison here establishes equal runtime.
+
+Use `K` as the historical experiment root and the earlier `spread1-{split}`
+and `migrate-{split}-1` replays. For both splits, set `D` to `expand1` or
+`expand-held1`, `R` to `ce-l2-{split}-1` and `split` to dev or held_out.
+
+```sh
+for m in pocket novel contact; do
+  x="$K/cf-$m-1-$split"
+  "$P" -B "$B/elite_migration.py" "$L" "$D" "$R" "$x" --policy "$m"
+  "$P" -B "$B/elite_migration.py" "$L" "$D" "$R" "$x-replay" --policy "$m" --replay "$x"
+done
+# Once both splits and the earlier controls are present:
+"$P" -B "$B/pocket_pairs.py" "$K" "$K/new-pairs.csv"
+```
+
 ## Resident checkpoint
 
 `run_resident_crossover_re8` uses the existing exchange-capable resident
@@ -276,3 +337,45 @@ ran ordinary RE8 then crossover. Both used 32,768 calls, 16 exchange attempts,
 two of two children installed in each crossover run. Child work is a **subset**
 of fresh work. Counters were repeatable here; no bitwise pose equivalence,
 multi-device qualification, speedup or accuracy improvement is claimed.
+
+## Resident population restarts and repeatability (2026-12-29)
+
+Test-only four-population crossover+RE8 on the same GPU model and bundled
+PTX, local cap 48, per-population cap 16,384, seeds 42/1042/2042/3042. Each
+population gets a fresh explorer and one suffix; the paired receptor grids
+persist. All arms round-trip starts through the same world-coordinate path
+and disable initialization retries. `none` uses independent populations,
+`elite` transfers the first two feasible modes and `novel` retains the first
+and minimizes heavy-atom contact Jaccard among the next three (4.5 Å XS-active
+atom pairs, not CPU typed residue contacts). Selection is host-side. Slots 0
+and 4 receive **poses only** on the same prepared ligand, not gradients or
+energies. Explicit observed hard initialization calls are included, not added
+twice. There is no continuous device bank, cross-ligand migration, pooled final
+ranking, new production flag, or kernel change.
+
+**Accounting PASS, deterministic repeatability FAIL.** Three untraced runs
+of the instrumented fixture each completed 24 populations. Six transfers per
+carry arm per ligand cost 288 hard initialization calls. 10GS used 60,459 joint
+calls per arm, 1HSG used 54,546/55,403/55,403. Unused quotas and failed solves
+are not rerouted. In run three the 10GS novel population at seed 2042 had a
+different heavy-coordinate digest and 0 rather than 1 failed solve. The next
+partner rank changed from 3 to 4 even though the last coordinate digest matched.
+
+Nine additional traced processes recorded 6,588 local observation rows each.
+Of 192 population comparisons to the first process, 183 matched, eight had
+matching start hashes but changed observations, and one started differently
+following a changed donor population. Six differed at the population summary.
+One divergence was already visible at 10GS novel seed 3042, hard slot 8,
+initialization attempt 0 (repeat 8): identical start hash and total 10.128722,
+but gradient norm 56.237713 vs 56.23773 and different pose digest. This bounds
+the first *observed* difference to a local solve, not a particular instruction.
+The untraced and traced runs are distinct experiments. Do not interpret this
+as proving atomic reduction order, a fix, or universal device behavior.
+
+```sh
+# Run serially under the assigned GPU lock, new file per process.
+FD_TEST_POPULATION_TRACE=1 cargo test --locked --offline -p fd-cli --bin ferrumdock \
+  live_resident_re8_four -- --ignored --nocapture --test-threads=1 > trace1.log 2>&1
+python3 -B benchmarks/empirical_scoring/population_traces.py new.csv trace1.log trace2.log
+# Exit 3 for any observed difference, nonzero for invalid evidence.
+```

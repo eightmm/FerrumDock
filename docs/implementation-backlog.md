@@ -350,6 +350,18 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### Receptor-guided starts and population diagnostics — 2026-12-29
+
+[Live early stopping](ensemble-64.md#adaptive-prefix-pilot-2026-12-29)
+reproduced the chosen prefixes in 2,304/4,096 attempts on eight dev targets.
+[CPU controls](cooperative-ensemble.md#pocket-and-contact-controls-2026-12-29):
+matched search calls, held Top-9 spread→pocket 111→108, migrate→novel/contact
+110→113/110. No confirmed benefit. [Four GPU populations](cooperative-ensemble.md#resident-population-restarts-and-repeatability-2026-12-29)
+re-evaluated carried elites on 10GS and 1HSG. Work accounting passed, but
+nine of 192 traced population comparisons differed. Isolate the earliest
+initialization-solve gradient/pose discrepancy before considering a persistent
+bank or any promotion. Keep adaptive depth and all start policies experimental.
+
 ### Energy and frame diversity controls — 2026-12-29
 
 [Generation and selection](ensemble-64.md#energydiversity-tradeoff-and-generation-depth-2026-12-29):
