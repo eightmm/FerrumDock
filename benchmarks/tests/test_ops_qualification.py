@@ -358,6 +358,56 @@ class EvidenceTest(unittest.TestCase):
         self.assertTrue(summary["gate_passed"])
         self.assertIn("Sustained memory", ops.markdown(summary))
 
+    def native_receipts(self, data, history, drain):
+        screen = data["rows"][0]["screen"]
+        path = self.root / screen["out_dir"] / "batch_manifest.json"
+        batch = json.loads(path.read_text(encoding="utf-8"))
+        batch.update(scheduler_wave_history=history, scheduler_drain_max=drain)
+        screen["batch_manifest_sha256"] = emit(path, batch)
+
+    @staticmethod
+    def wave_sample(phase, terminal, **overrides):
+        # Counter names written by write_wave_history in crates/fd-cli/src/screen.rs.
+        sample = dict.fromkeys(
+            ("unfinished", "ready", "running_batches", "occupied_slots", "grid_pins", "pending_loads",
+             "work_bytes", "idle_workspace_charge_bytes", "host_items", "host_bytes", "staging_bytes",
+             "output_items", "output_bytes"), 0)
+        sample.update(phase=phase, terminal=terminal, **overrides)
+        return sample
+
+    def test_sustained_native_wave_history(self):
+        data = self.sustained()
+        sample = self.wave_sample
+        drained = dict.fromkeys(("unfinished", "running_batches", "occupied_slots", "grid_pins",
+                                 "pending_loads", "work_bytes"), 0)
+        live = sample("live", 1, unfinished=2, host_items=2)
+        later = sample("live", 2, unfinished=1)
+        exit_sample = sample("exit", 3)
+        # Exit-only short run, merged owners/windows whose counts restart, and no samples.
+        for history in ([exit_sample], [live, sample("exit", 2), live, sample("exit", 1)], []):
+            self.native_receipts(data, history, drained if history else None)
+            with self.subTest(valid=history):
+                self.assertTrue(self.validate(data, "sustained")["gate_passed"])
+        for history, error in (
+            ([live, live, exit_sample], "duplicate or decreasing"),
+            ([later, live, exit_sample], "duplicate or decreasing"),
+            ([later, sample("exit", 1)], "duplicate or decreasing"),
+            ([sample("exit", 4)], "exceeds planned tasks"),
+            ([live], "does not end with an exit"),
+            ([exit_sample, live], "does not end with an exit"),
+            ([sample("other", 3)], "phase"),
+            ([sample("exit", 3, host_items=1)], "did not drain"),
+            ([sample("exit", 3, output_bytes=1)], "did not drain"),
+            ([sample("exit", 3, grid_pins=1)], "did not drain"),
+        ):
+            self.native_receipts(data, history, drained)
+            with self.subTest(error=error, history=history), self.assertRaisesRegex(ValueError, error):
+                self.validate(data, "sustained")
+        for drain in ({}, dict(drained, running_batches=1), dict(drained, grid_pins=False)):
+            self.native_receipts(data, [exit_sample], drain)
+            with self.assertRaisesRegex(ValueError, "scheduler drain"):
+                self.validate(data, "sustained")
+
     def test_sustained_drain_cannot_substitute_for_work(self):
         data = self.sustained()
         waves = data['rows'][0]['waves']

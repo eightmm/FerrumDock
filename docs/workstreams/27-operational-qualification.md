@@ -195,6 +195,13 @@ from every selected GPU for a passing measured row. It checks supplied
 telemetry and does not sample the machine. A schema-valid export provides
 auditable evidence when its producer and preserved original files are trusted.
 
+For sustained rows the validator also checks available native scheduler
+receipts in the hashed batch manifest. Drain maxima must be complete and zero.
+Live terminal counts increase within each retained owner/window segment;
+exit counts may tie the last live sample, then reset for the next segment.
+Exits must release work, slots, leases and credits; cached grid bytes may remain.
+Missing optional profiling history is not evidence of a clean native drain.
+
 The sustained gate compares first-to-peak and net RSS and VRAM growth across waves
 against their configured growth limits (failing closed even when transient dips
 occur between waves). Record all waves at the same boundary

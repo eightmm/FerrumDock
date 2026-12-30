@@ -27,6 +27,11 @@ TERMINAL = ("completed", "failed", "cancelled")
 PHASE_TIMINGS = tuple(f"{name}_ms_total" for name in (
     "prepare", "grid_build", "grid_build_failed", "search", "refine_direct", "write", "task_phases",
     "cuda_kernel", "cuda_htod", "cuda_dtoh", "cuda_grid_kernel"))
+# scheduler_wave_history counters that must be zero once an owner has drained.
+WAVE_EXIT_ZERO = (
+    "unfinished", "ready", "running_batches", "occupied_slots", "grid_pins", "pending_loads",
+    "work_bytes", "idle_workspace_charge_bytes", "host_items", "host_bytes", "staging_bytes",
+    "output_items", "output_bytes")
 
 
 def require(condition, message):
@@ -360,6 +365,8 @@ def audit_screen(root, row, host, ptx, request, tasks, gpu):
         check_identity(accounting[key], expected, f"native screen {key}")
     require(accounting["pipeline_drained"] is True and accounting["credits_released"] is True,
             "native screen pipeline did not drain or release credits")
+    if row['kind'] == 'sustained':
+        validate_native_waves(batch, len(tasks))
     return counts, loads, failures, signatures, stage_profile(batch, len(gpu))
 
 
@@ -383,6 +390,32 @@ def validate_metrics(row, tasks, counts, gpu):
     return {key: value for key, value in metrics.items() if key != "task_latency_ms"} | {
         "gpu": list(gpu.values())
     }
+
+
+def validate_native_waves(batch, planned):
+    """Check the scheduler receipts that screen --profile-stages adds, when present."""
+    drain = batch.get("scheduler_drain_max")
+    if drain is not None:
+        required = {'unfinished','running_batches','occupied_slots','grid_pins','pending_loads','work_bytes'}
+        require(required <= object_value(drain, 'scheduler drain').keys(), 'incomplete scheduler drain')
+        require(all(integer(value, "scheduler drain counter") == 0 for value in drain.values()),
+                "native scheduler drain is not empty")
+    # Owners and task windows are concatenated: live samples, then that segment's exit.
+    # Terminal counts restart after each exit. Retention may trim the oldest samples.
+    previous = None
+    for sample in array(batch.get("scheduler_wave_history", []), "scheduler wave history"):
+        object_value(sample, "wave sample")
+        phase = sample["phase"]
+        require(phase in ("live", "exit"), "invalid wave sample phase")
+        terminal = integer(sample["terminal"], "wave sample terminal count")
+        require(terminal <= planned, "wave sample terminal count exceeds planned tasks")
+        require(previous is None or terminal > previous or (phase == "exit" and terminal == previous),
+                "duplicate or decreasing wave terminal checkpoint")
+        if phase == "exit":
+            require(all(integer(sample[key], f"wave sample {key}") == 0 for key in WAVE_EXIT_ZERO),
+                    "exit wave sample did not drain all leases and credits")
+        previous = None if phase == "exit" else terminal
+    require(previous is None, "scheduler wave history does not end with an exit sample")
 
 
 def validate_sustained(row, tasks, metrics, gpu):
