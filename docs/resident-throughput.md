@@ -43,6 +43,72 @@ all four builds. Function-specific compiler diagnostics are not additive or
 measurements of dynamic traffic. No variant has passed live numerical,
 synchronization or throughput gates. No bundled PTX or default change.
 
+## Full-stack resident screening optimization (2026-12-30, `66605131..33d4f19f`)
+
+Integrated nine commits on top of `66605131` with CLI defaults unchanged
+(`--reuse-workspaces`, `--verify-overlap`, and `--ordered-pair-gradients`
+remain opt-in). Baseline reference: `data/local/ch74-cfd2a429/profile`
+(PTX `4d26f6155d362eef8596b2852e1d666e58888b4dc565ae2eec45d196618d3af9`).
+Hardware: RTX PRO 6000 Blackwell Max-Q (`sm_120`), driver 580.196.07,
+CUDA 13.0, serialized under `flock /tmp/fd-gpu-bench.lock`. Timed 1k ABBA
+and 10k runs used a dedicated warm `CUDA_CACHE_PATH`
+(`data/local/swarm-opt-20261230/cuda-cache`) to exclude one-time cold PTX
+JIT on `3ptb` (~11–12 s; e.g. `11,075.6 ms` baseline, `12,301.0 ms` `K3a`
+on first compile vs `121.9–139.3 ms` warm). Local evidence:
+`data/local/swarm-opt-20261230/{ch75-abba-1000,final-0d7ccb2f,final-33d4f19f}`.
+
+### Landed commits
+
+- `744c8a3b` CH75 host snapshot storage reuse (`finish_chunk_reusing`, `decode_snapshots`). 10-pair 1k ABBA `resident_snapshot_decode_ms` **−27.83%** (CI95 `[−36.61%, −0.39%]`, `162.00 → 120.41 ms`, zero drift across 20 runs).
+- `7f2ae03c` Host CPU paths: flat/bounded `rmsd.rs` clustering & shared automorphism group, zero-alloc `writer.rs` buffers, `finalization.rs` pre-filter, `result_db.rs` checkpoint buffer/offset reuse and pre-sized Arrow builders, `pose.rs` (`apply_pose` exact restored + `apply_pose_fast` + `wrap_angle_pi` fast path), `mc_search.rs` (`SearchBoxBounds::max_violation` in-box fast path).
+- `db08b267` Specialized `fd_vina_mc_chunk_warp_opt00_f32` (`K3a`, same ABI as `fd_vina_mc_chunk_warp_f32`; all 42 legacy entries retained). PTX `a7c479bc1ee530ebe5ff09ae6982b5ba825e6661fec7ed8cff1b9b4449c6f15b`, source `c28120e1aaf1403f62c9efd2be5a0f4f0a0a4ca90e4ef4b33a56ffb3453b90b4`, `sm_75` PTX ISA 7.0.
+- `24b86a5f` `ContinuousResident` cross-wave refill, pinned async H2D setup, zero-sync `init_chains_with_specs_async`, bucketed cross-grid reusable workspace pool (`min_by_key` under slot pressure, `max_by_key` under byte pressure), deferred `pending_drop`, `ChunkEvents` recycling, P3b skip `cur_*` D2H on suffix chunks, dropped duplicate `.canonicalize()`.
+- `03dfa597` `McChunkMode::Warp4Opt00` host dispatch hook (`ordered_pairs && !steric && !exchange && Opt00Bfgs && Vina`).
+- `622e033d` Use `apply_pose_fast` during candidate selection and exact `apply_pose` for final stored modes (eliminates a 1-in-10,000 midpoint rounding flip observed on `CHEMBL5016184` rank 2 atom 0 `z`: `6.1622` vs `6.1623`).
+- `0d7ccb2f` Update `bundle_entries_match_the_bundle_manifest` expected entry count `42 → 43`.
+- `b410a73b` Update `THIRD_PARTY_NOTICES` and `docs/third-party-notices.md` PTX SHA-256 `4d26f615… → a7c479bc…`.
+- `33d4f19f` Detach `PendingMcChunk::end` weak handle before `drop(pending)` in `finish_chunk_reusing` to eliminate redundant `cuEventSynchronize` (`event_syncs: 1 → 0`).
+
+### `K3a` `ptxas -v` diagnostics and rejected kernel probes
+
+| Target | Entry | Regs (blks/SM) | Stack frame | Entry spill st / ld | Eval spill st / ld | `ptxas` ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `sm_75` | `warp_f32` (baseline `4d26f615`) | 128 (4) | 1256 B | 948 / 1036 B | 40 / 16 B | 5549 |
+| `sm_75` | `warp_opt00_f32` (`K3a`, `a7c479bc`) | 128 (4) | **552 B (−56%)** | **488 / 1160 B (−49% st)** | **4 / 0 B** | **1329** |
+| `sm_120` | `warp_f32` (baseline `4d26f615`) | 128 (4) | 1528 B | 1180 / 1412 B | 36 / 12 B | 1803 |
+| `sm_120` | `warp_opt00_f32` (`K3a`, `a7c479bc`) | 128 (4) | **624 B (−59%)** | **528 / 1280 B (−55% st)** | 68 / 56 B | **534** |
+
+Rejected on live `sm_120` GPU A/B (all 0/1,000 diff, not merged):
+- `C1` (`fns.b32` + 2× unrolled `ordered_add` + `ld.global.nc.f32` + `r2 >= 64.0` early-out in `warp_f32`): **+11.6%** `cuda_kernel_ms_total` (`148.5 → 165.7 s`).
+- `K3b` (dropped uniform pointer/weight hoisting in `eval_opt00_bounded`): **+10.0% to +12.5%** wall (`+11.3% to +19.5%` kernel) despite lower static spills.
+- `K3c` (`K3a` + `launch_bounds(128, 5)`, 96 regs / 5 blks/SM): **−3.0%** (`ov8`, `45.81 vs 47.21/s`) and **−9.6%** (16 slots) from extra spills (`104/124 B`).
+- `K4_typed` (`ptx_asm!` typed `LDS`/`STS` + SoA + `LDG.NC`, `LD.E/ST.E 274/56 → 23/0`): **−3.3%** (`ov8`, `46.41 vs 47.93/s`) and **−5.2%** (16 slots) due to `eval` spills rising `68/56 → 108/164 B`.
+
+*(Untested follow-up noted: `K3a` with `launch_bounds(128, 3)`, 168 regs / 3 blks/SM.)*
+
+### Measured end-to-end throughput and parity (`0d7ccb2f`, warm `CUDA_CACHE_PATH`)
+
+| Run | Readback diff | `wall_ms` (A → B) | Tasks/s (A → B) | Paired delta (CI95) | Wins | Peak RSS (A → B) | Peak VRAM (A → B) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10-pair 1k ABBA — Stock flags | **0 / 20,000** | 29,438.3 → **24,136.5** | 33.97 → **41.43** | **+21.96%** `[+19.99%, +22.89%]` *(internal +22.21%)* | **10/10** | 190.8 → 305.1 MiB | 884 → 3,224 MiB |
+| 10-pair 1k ABBA — `--reuse-workspaces --verify-overlap 8` | **0 / 20,000** | 29,551.9 → **21,810.6** | 33.84 → **45.85** | **+35.25%** `[+34.67%, +38.30%]` *(internal +35.58%)* | **10/10** | 190.1 → **212.8 MiB** | 884 → **1,029 MiB** |
+| 10k confirmation — `--reuse-workspaces --verify-overlap 8` vs `ce142677` | **0 / 10,000** *(incl. `CHEMBL5016184`)* | 279,136.2 → **210,073.6** *(tot 209,862.1)* | 35.82 → **47.60** *(int 47.65)* | **+33.0%** *(single 10k pair)* | — | **245.0 MiB** | **1,168 MiB** |
+| 1k SIGKILL recovery — `--reuse-workspaces --verify-overlap 8` | **0 / 1,000** vs clean | killed at 122 commits, resumed | — | `unique_commits=1000`, `max_dup=1`, `verified_tasks_reused=122`, drained | — | — | — |
+| 1k smoke (`33d4f19f`) — `--reuse-workspaces --verify-overlap 8` | **0 / 1,000** | **21,378.2** *(tot 21,187.9)* | **46.78** *(int 47.20)* | — | — | — | — |
+
+Stage deltas (10-pair 1k ABBA, `--reuse-workspaces --verify-overlap 8`):
+`resident_tail` **−97.72%** (`15,197.6 → 345.4 ms`), `resident_stream_sync` **−99.98%** (`20,030.6 → 3.1 ms`), `resident_finalize` **−83.24%**, `resident_candidate_selection` **−37.38%** `[−43.12%, −33.45%]`, `resident_workspace` **−35.87%** (`247.5 → 171.8 ms`), `resident_setup` **−25.70%**, `artifact_format` **−18.74%**, `resident_snapshot_decode` **−14.45%** `[−22.07%, −8.43%]`, `cuda_kernel_ms_total` **−1.97%** `[−3.76%, −1.05%]` (at 24 slots; stock 16 slots **−12.94%** `[−14.75%, −10.43%]`). At 10k: `9,956 / 10,000` (**99.56%**) workspace reuses, `ws_drop = 2.3 ms`. Note: stock mode without `--reuse-workspaces` buffers up to 2 GiB (quarter of 8 GiB budget) of deferred `pending_drop` workspaces before flush, raising peak VRAM to 3,224 MiB vs 1,029 MiB with `--reuse-workspaces --verify-overlap 8`. This is a single-GPU qualification up to 10,000 tasks, not a 100,000-task or multi-GPU qualification.
+
+### Verification summary (`0d7ccb2f` + `b410a73b` + `33d4f19f`)
+
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`, `cargo build --release --locked --offline -p fd-cli`, `status`, `--help`: **pass**
+- `cargo test --workspace --locked --offline` (`0d7ccb2f`): **1,354 passed, 0 failed, 109 ignored**
+- `fd009_optimizer_bench` and `search_policy_bench`: **pass**
+- `tools/tests`: **338 passed, 0 failed, 85 skipped**
+- `benchmarks/tests` (`33d4f19f`, after `b410a73b` notice update): **834 passed, 0 failed, 119 skipped** (`test_release_notices.py` 4/4)
+- `fd-cli` live GPU (`dock_real_pdb`, `screen_cli`, `0d7ccb2f`): **25 passed, 0 failed** (`11/11 + 14/14`)
+- `fd-cuda` live GPU (`--include-ignored --test-threads=1`, `33d4f19f` / `9b9b9f76` source): **157 passed, 0 failed** plus all **24** `fd-cuda` integration binaries passed
+
 ## Controlled execution sweeps (2026-12-27)
 
 `benchmarks/empirical_scoring/scale_wave.py FD LOCAL READER NEW 256 --multi --multi-overlap`
