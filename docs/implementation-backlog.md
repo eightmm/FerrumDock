@@ -420,6 +420,14 @@ checkpoint of a divergent run. The first unequal snapshot only bounds the
 observed divergence; invisible rejected solves and intermittent differences
 can escape detection. Queueing distinct streams does not prove kernel overlap.
 The CPU schedule regression covers prefix order, not device determinism.
+For the direct test executable's merged `--exact --nocapture` log, run
+`python3 -B benchmarks/empirical_scoring/cr07_receipt.py LOG --ptx-sha256 SHA --replays 4 --exit-code CODE`
+using the independently recorded command exit code and intended PTX digest.
+Require 408 prefix groups and 804 fixture comparisons in order, not merely
+one prefix marker and a libtest success line. With prefixes disabled, pass
+`--replays 0` (36 comparisons). All eight archived `4d26f615…` no-prefix logs
+matched this schedule; this says nothing about `d0a2dd3a…` or fresh prefixes.
+A reservation timeout before process start is NOT_RUN, not a diagnostic log.
 
 ### CH65–67 selection and ordered ragged MC — 2026-12-29
 
