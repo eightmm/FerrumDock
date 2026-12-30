@@ -10,6 +10,7 @@ from compare_overlap import compare
 from journal_memory import attempt as measure_journal
 from compare_reuse import compare_builds, selection_stages
 from overlap_pairs import order, validate_receipt
+from overlap_pilot import stages as pilot_stages
 from cpu_cache_pairs import paired
 from recovery_wave import by_task, private_receptors, validate_drain, validate_execution
 from recover_scale import prefix
@@ -30,6 +31,24 @@ class WaveControls(unittest.TestCase):
         for invalid in [0, -1, True, float('nan'), float('inf'), None]:
             with self.assertRaises(ValueError):
                 selection_stages(dict(stage_profile_ms=dict(profile,resident_tail=invalid)))
+
+    def test_snapshot_breakdown_is_optional_but_complete_and_nested(self):
+        profile = dict(resident_candidate_selection=13., resident_wait_snapshot=9., resident_workspace=2.,
+                       resident_tail=10., resident_no_pending=3., writer_commit_ack=1.)
+        batch = dict(stage_profile_ms=profile, batches=dict(peak_pending_chunks=16, packed_launches=1),
+                     recovery_profile=dict(verify_overlap_wait=dict(count=16, ms=1.)))
+        self.assertNotIn('resident_stream_sync_ms', pilot_stages(batch, 16))
+        profile['resident_stream_sync'] = 8.
+        with self.assertRaises(ValueError):
+            pilot_stages(batch, 16)
+        for value in (-1, True, float('nan'), float('inf'), 1.1):
+            profile['resident_snapshot_decode'] = value
+            with self.assertRaises(ValueError):
+                pilot_stages(batch, 16)
+        profile['resident_snapshot_decode'] = 1.
+        self.assertEqual(pilot_stages(batch, 16)['resident_stream_sync_ms'], 8.)
+        with self.assertRaises(ValueError):
+            pilot_stages(batch, 15)
 
     def test_full_sdf_export_preserves_records_and_orders_ties_by_id(self):
         def row(name, score):

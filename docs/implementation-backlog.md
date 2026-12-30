@@ -350,6 +350,21 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### CH69 verification-depth pilot — 2026-12-30
+
+Replayed `data/local/fix-1798601095/pilot1` with
+`benchmarks/empirical_scoring/overlap_pilot.py ROOT READER OUT`. Four
+receptors, same 256 tasks each run, ordered OPT00 1024 × 15 × 128, 9 modes
+requested / 3 stored. The binary was `ca8ffd0c…` (before CH68), not a
+comparison of CH68 builds. ABBA, 32 credits, verification depth A=16 vs
+B=8: peak pending 16 → 24, total verification wait per run ~86 → ~933 ms.
+Pooled throughput 32.21 → 29.63 tasks/s (−8.01%; pairs −6.94/−9.08%).
+All four independent receipts and per-ID signatures matched, 523,877,619
+evaluations and 768 stored poses per launch; 259,301/262,144 requested
+chains completed. Reject this tuning change, not a scale qualification.
+The separate Warp4 checkpoint diagnostic passed eight processes; a prior
+intermittent default-path failure is not resolved by those clean repeats.
+
 ### CH68 recovery test isolation and resident snapshot decoding — 2026-12-30
 
 `42e6f8f7` serializes the Result DB crash-test parent with the journal
