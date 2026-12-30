@@ -139,6 +139,7 @@ ENTRY_POINTS=(
     "fd_vina_steric_mc_chunk_f32"
     "fd_vina_steric_exchange_f32"
     "fd_vina_mc_chunk_warp_f32"
+    "fd_vina_mc_chunk_warp_opt00_f32"
     "fd_vina_population_solve_bfgs_thread_f32"
     "fd_population_csa_bank_update_f64"
     "fd_population_csa_prepare_accepted_f64"

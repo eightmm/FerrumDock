@@ -1749,6 +1749,137 @@ mc_chunk_kernel!(
     torsion_plan = torsion_plan
 );
 
+/// Dedicated OPT00 ordered BFGS warp MC entry with the exact parameter ABI of
+/// `fd_vina_mc_chunk_warp_f32`.
+///
+/// Omits L-BFGS, steric, atomic, and unstaged ordered paths to shrink stack
+/// frame and register spills while keeping identical ordered FP32 arithmetic
+/// and reduction order.
+///
+/// # Safety
+/// Same launch and buffer preconditions as `fd_vina_mc_chunk_warp_f32`, and
+/// additionally requires non-null `pair_stage` and `torsion_plan`,
+/// `mc_config.optimizer_variant == FD_MC_OPT_BFGS`, and
+/// `mc_config.opt.lbfgs_history & (1 << 30) != 0`.
+#[kernel]
+#[cuda_device::launch_contract(
+    domain = 1,
+    dynamic_shared_range = (0, 18432),
+    dynamic_shared_alignment = 16
+)]
+#[cuda_device::launch_bounds(256, 2)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn fd_vina_mc_chunk_warp_opt00_f32(
+    grid: *const f32,
+    header: *const FdGridHeaderF32,
+    atoms: *const FdLocalOptAtomF32,
+    joints: *const FdTorsionJointU32,
+    moving_atoms: *const u32,
+    pairs: *const FdIntraPairU32,
+    weights: *const FdVinaWeightsF32,
+    mc_config: *const FdMcConfigF32,
+    chain_states: *mut FdMcChainStateF32,
+    cur_trans: *mut FdVec3F32,
+    cur_quat: *mut FdVec4F32,
+    cur_torsions: *mut f32,
+    best_trans: *mut FdVec3F32,
+    best_quat: *mut FdVec4F32,
+    best_torsions: *mut f32,
+    trial_in_trans: *mut FdVec3F32,
+    trial_in_quat: *mut FdVec4F32,
+    trial_in_torsions: *mut f32,
+    trial_out_trans: *mut FdVec3F32,
+    trial_out_quat: *mut FdVec4F32,
+    trial_out_torsions: *mut f32,
+    trial_out_summary: *mut FdLocalOptSummaryF32,
+    work_coords: *mut FdVec3F32,
+    work_atom_grads: *mut FdVec3F32,
+    work_vecs: *mut f32,
+    work_hessian: *mut f32,
+    num_atoms: u32,
+    num_torsions: u32,
+    num_pairs: u32,
+    num_chains: u32,
+    pair_stage: *mut f32,
+    torsion_plan: *const u32,
+) {
+    let lane = warp::lane_id();
+    let warp_in_block = warp::warp_id() as usize;
+    let warps_per_block: usize = (thread::blockDim_x() / 32) as usize;
+    let chain = (thread::blockIdx_x() as usize) * warps_per_block + warp_in_block;
+    let na = num_atoms as usize;
+    let shared_atoms = if num_atoms > 0 && num_atoms <= 64 {
+        let base = DynamicSharedArray::<FdLocalOptAtomF32, 16>::get();
+        let mut atom = thread::threadIdx_x() as usize;
+        while atom < na {
+            unsafe { *base.add(atom) = *atoms.add(atom) };
+            atom += warps_per_block * 32;
+        }
+        // Tail warps must participate in the descriptor copy and publication.
+        thread::sync_threads();
+        Some(base)
+    } else {
+        None
+    };
+    if chain >= num_chains as usize {
+        return;
+    }
+    unsafe {
+        let (atoms, coords, atom_grads) = if let Some(base) = shared_atoms {
+            let all_coords = base.add(na).cast::<FdVec3F32>();
+            let all_grads = all_coords.add(warps_per_block * na);
+            let warp_offset = warp_in_block * na;
+            (
+                base.cast_const(),
+                all_coords.add(warp_offset),
+                all_grads.add(warp_offset),
+            )
+        } else {
+            let chain_offset = chain * na;
+            (
+                atoms,
+                work_coords.add(chain_offset),
+                work_atom_grads.add(chain_offset),
+            )
+        };
+        local_opt::run_mc_chunk_opt00_warp(
+            chain,
+            lane,
+            grid,
+            header,
+            atoms,
+            joints,
+            moving_atoms,
+            pairs,
+            weights,
+            mc_config,
+            chain_states,
+            cur_trans,
+            cur_quat,
+            cur_torsions,
+            best_trans,
+            best_quat,
+            best_torsions,
+            trial_in_trans,
+            trial_in_quat,
+            trial_in_torsions,
+            trial_out_trans,
+            trial_out_quat,
+            trial_out_torsions,
+            trial_out_summary,
+            coords,
+            atom_grads,
+            work_vecs,
+            work_hessian,
+            num_atoms,
+            num_torsions,
+            num_pairs,
+            pair_stage,
+            torsion_plan,
+        );
+    }
+}
+
 /// One warp per chain, with checked disjoint topology, pose and scratch
 /// spans from the shared-grid ragged packing. Completed task slots may be
 /// masked at a chunk boundary using a zero max_init_attempts in their config.
@@ -6872,6 +7003,1217 @@ mod local_opt {
             st.rng_state = rng.state;
             st.rng_inc = rng.inc;
             unsafe { *chain_states.add(chain) = st };
+        }
+    }
+
+    // Compact context for the dedicated ordered OPT00 BFGS warp entry: stores
+    // only read-only pointers to uniform structs (header/weights/opt_cfg) plus
+    // per-chain pose pointers, avoiding per-thread `.local` struct copies.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Opt00Ctx {
+        grid: *const f32,
+        header: *const FdGridHeaderF32,
+        weights: *const FdVinaWeightsF32,
+        opt_cfg: *const FdLocalOptConfigF32,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        pairs: *const FdIntraPairU32,
+        coords: *mut FdVec3F32,
+        atom_grads: *mut FdVec3F32,
+        pair_stage: *mut f32,
+        torsion_plan: *const u32,
+        theta0: *const f32,
+        t0: FdVec3F32,
+        q0: FdVec4F32,
+        num_atoms: u32,
+        num_torsions: u32,
+        num_pairs: u32,
+        dim: u32,
+    }
+
+    #[inline(never)]
+    unsafe fn write_opt00_failure(
+        c: &Opt00Ctx,
+        chain: usize,
+        q_out: FdVec4F32,
+        wrap: bool,
+        evaluations: u32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+    ) {
+        unsafe {
+            *out_trans.add(chain) = c.t0;
+            *out_quat.add(chain) = q_out;
+            let nt = c.num_torsions as usize;
+            let mut j = 0usize;
+            while j < nt {
+                let t = *c.theta0.add(j);
+                *out_torsions.add(chain * nt + j) = if wrap { wrap_angle_pi_f32(t) } else { t };
+                j += 1;
+            }
+            *out_summary.add(chain) = FdLocalOptSummaryF32 {
+                inter_energy: 0.0,
+                intra_energy: 0.0,
+                box_penalty: 0.0,
+                total_energy: 0.0,
+                gradient_norm: 0.0,
+                max_box_violation: 0.0,
+                iterations: 0,
+                evaluations,
+                line_search_steps: 0,
+                status: FD_OPT_NUMERICAL_FAILURE,
+            };
+        }
+    }
+
+    #[inline(always)]
+    fn pair_eval_vina_grad(
+        ar: f32,
+        af: u32,
+        br: f32,
+        bf: u32,
+        pa: FdVec3F32,
+        pb: FdVec3F32,
+        w: FdVinaWeightsF32,
+        hb_slope: f32,
+    ) -> FdPairEvalOutF32 {
+        let mut result = FdPairEvalOutF32 {
+            energy: 0.0,
+            grad_x: 0.0,
+            grad_y: 0.0,
+            grad_z: 0.0,
+            status: FD_PAIR_OK,
+            _pad: 0,
+        };
+        let x = pa.x - pb.x;
+        let y = pa.y - pb.y;
+        let z = pa.z - pb.z;
+        let r2 = x * x + y * y + z * z;
+        if !r2.is_finite() {
+            result.status = FD_PAIR_NONFINITE;
+            return result;
+        }
+        let r = float::sqrt_rn_f32(r2);
+        if !r.is_finite() {
+            result.status = FD_PAIR_NONFINITE;
+            return result;
+        }
+        if r == 0.0 {
+            result.status = FD_PAIR_SINGULAR;
+            return result;
+        }
+        if r < w.cutoff {
+            let d = r - ar - br;
+            let d2 = d * d;
+            if !d.is_finite() || !d2.is_finite() {
+                result.status = FD_PAIR_NONFINITE;
+                return result;
+            }
+            let q = d - 3.0;
+            let q2 = q * q;
+            if !q.is_finite() || !q2.is_finite() {
+                result.status = FD_PAIR_NONFINITE;
+                return result;
+            }
+            let g1 = exp_f32_ptx(-4.0 * d2);
+            let g2 = exp_f32_ptx(-0.25 * q2);
+            let mut e = w.gauss1 * g1 + w.gauss2 * g2;
+            let mut deriv = w.gauss1 * (-8.0 * d * g1) + w.gauss2 * (-0.5 * q * g2);
+            if d < 0.0 {
+                e += w.repulsion * d2;
+                deriv += w.repulsion * 2.0 * d;
+            }
+            if (af & bf & FD_HYDROPHOBIC) != 0 {
+                if d <= 0.5 {
+                    e += w.hydrophobic;
+                } else if d < 1.5 {
+                    e += w.hydrophobic * (1.5 - d);
+                    deriv -= w.hydrophobic;
+                }
+            }
+            let hbond = ((af & FD_DONOR) != 0 && (bf & FD_ACCEPTOR) != 0)
+                || ((bf & FD_DONOR) != 0 && (af & FD_ACCEPTOR) != 0);
+            if hbond {
+                if d <= -0.7 {
+                    e += w.hydrogen_bond;
+                } else if d < 0.0 {
+                    e += w.hydrogen_bond * (-d / 0.7);
+                    deriv -= hb_slope;
+                }
+            }
+            result.energy = e;
+            result.grad_x = (x / r) * deriv;
+            result.grad_y = (y / r) * deriv;
+            result.grad_z = (z / r) * deriv;
+        }
+        result
+    }
+
+    #[inline(never)]
+    unsafe fn eval_opt00_bounded(
+        c: &Opt00Ctx,
+        lane: u32,
+        z: *const f32,
+        grad_z: *mut f32,
+        upper: f32,
+    ) -> Option<OptEval> {
+        let na = c.num_atoms as usize;
+        let nt = c.num_torsions as usize;
+        let np = c.num_pairs as usize;
+        let l = lane as usize;
+        let atoms = c.atoms;
+        let joints = c.joints;
+        let moving_atoms = c.moving_atoms;
+        let pairs = c.pairs;
+        let theta0 = c.theta0;
+        let coords = c.coords;
+        let atom_grads = c.atom_grads;
+
+        // 1. Reference coordinates (skip unused _pad write).
+        let mut i = l;
+        while i < na {
+            let a = unsafe { atoms.add(i) };
+            let rx = unsafe { (*a).ref_x };
+            let ry = unsafe { (*a).ref_y };
+            let rz = unsafe { (*a).ref_z };
+            unsafe {
+                let cp = coords.add(i);
+                (*cp).x = rx;
+                (*cp).y = ry;
+                (*cp).z = rz;
+            }
+            i += 32;
+        }
+        warp::sync_mask(u32::MAX);
+
+        // 2. Torsions (staged dependency rounds; serial fallback when rounds == 0).
+        let plan = c.torsion_plan;
+        if plan.is_null() {
+            return None;
+        }
+        let rounds = unsafe { *plan as usize };
+        if rounds > nt {
+            return None;
+        }
+        if rounds != 0 {
+            let items = unsafe { plan.add(1 + nt) };
+            let angle_at = |j: usize| unsafe { *theta0.add(j) + *z.add(6 + j) };
+            let mut begin = 0usize;
+            let mut r = 0usize;
+            while r < rounds {
+                let end = unsafe { *plan.add(1 + r) } as usize;
+                let read =
+                    unsafe { torsion_round_read(items, begin, end, l, joints, angle_at, coords) };
+                if !warp::all_sync(u32::MAX, read.is_some()) {
+                    return None;
+                }
+                warp::sync_mask(u32::MAX);
+                if let Some(Some(rotation)) = read {
+                    unsafe { torsion_round_write(items, begin, end, l, rotation, coords) };
+                }
+                warp::sync_mask(u32::MAX);
+                begin = end;
+                r += 1;
+            }
+        } else {
+            let mut j = 0usize;
+            while j < nt {
+                let jt = unsafe { *joints.add(j) };
+                let angle = unsafe { *theta0.add(j) + *z.add(6 + j) };
+                if let Some(rotation) = unsafe { torsion_rotation(coords, jt, angle) }? {
+                    warp::sync_mask(u32::MAX);
+                    let mut m = l;
+                    while m < jt.moving_len as usize {
+                        let a_idx =
+                            unsafe { *moving_atoms.add(jt.moving_offset as usize + m) } as usize;
+                        unsafe { rotate_torsion_atom(coords, a_idx, rotation) };
+                        m += 32;
+                    }
+                    warp::sync_mask(u32::MAX);
+                }
+                j += 1;
+            }
+        }
+
+        // 3. Global rigid transformation in fixed local chart (exact q.x rounding).
+        let q_delta = unsafe { quat_exp(*z.add(3), *z.add(4), *z.add(5)) }?;
+        let mut q = quat_mul(q_delta, c.q0);
+        {
+            let a = q_delta;
+            let b = c.q0;
+            let x = float::fma_rn_f32(a.w, b.x, a.x * b.w);
+            let x = float::fma_rn_f32(a.y, b.z, x);
+            q.x = float::fma_rn_f32(-a.z, b.y, x);
+        }
+        if !quat_normalize(&mut q) {
+            return None;
+        }
+        let piv_wx = unsafe { (*c.opt_cfg).pivot_x + (c.t0.x + *z) };
+        let piv_wy = unsafe { (*c.opt_cfg).pivot_y + (c.t0.y + *z.add(1)) };
+        let piv_wz = unsafe { (*c.opt_cfg).pivot_z + (c.t0.z + *z.add(2)) };
+        if !piv_wx.is_finite() || !piv_wy.is_finite() || !piv_wz.is_finite() {
+            return None;
+        }
+        let mut local_ok = true;
+        let mut i = l;
+        while i < na {
+            let cp = unsafe { coords.add(i) };
+            let (cx, cy, cz) = unsafe { ((*cp).x, (*cp).y, (*cp).z) };
+            let (rx, ry, rz) = rotate_vec(
+                q,
+                cx - unsafe { (*c.opt_cfg).pivot_x },
+                cy - unsafe { (*c.opt_cfg).pivot_y },
+                cz - unsafe { (*c.opt_cfg).pivot_z },
+            );
+            let wx = rx + piv_wx;
+            let wy = ry + piv_wy;
+            let wz = rz + piv_wz;
+            if !wx.is_finite() || !wy.is_finite() || !wz.is_finite() {
+                local_ok = false;
+            }
+            unsafe {
+                (*cp).x = wx;
+                (*cp).y = wy;
+                (*cp).z = wz;
+            }
+            i += 32;
+        }
+        if !warp::all_sync(u32::MAX, local_ok) {
+            return None;
+        }
+        warp::sync_mask(u32::MAX);
+
+        // 4. Grid lookup (read-only cache via ld_nc_f32).
+        let mut inter_lane = 0.0_f32;
+        let mut box_lane = 0.0_f32;
+        let mut viol_lane = 0.0_f32;
+        let mut grid_ok = true;
+        let mut i = l;
+        while i < na {
+            let type_id = unsafe { (*atoms.add(i)).type_id };
+            let gp = unsafe { atom_grads.add(i) };
+            if type_id == FD_NO_XS_TYPE {
+                unsafe {
+                    (*gp).x = 0.0;
+                    (*gp).y = 0.0;
+                    (*gp).z = 0.0;
+                }
+            } else {
+                let cp = unsafe { coords.add(i) };
+                let coord = unsafe {
+                    FdVec3F32 {
+                        x: (*cp).x,
+                        y: (*cp).y,
+                        z: (*cp).z,
+                        _pad: 0.0,
+                    }
+                };
+                let a = FdLocalOptAtomF32 {
+                    type_id,
+                    ..FdLocalOptAtomF32::default()
+                };
+                let (e, p, viol, g) = unsafe { atom_eval::<true>(c.grid, *c.header, a, coord) };
+                if !e.is_finite()
+                    || !p.is_finite()
+                    || !viol.is_finite()
+                    || !g.x.is_finite()
+                    || !g.y.is_finite()
+                    || !g.z.is_finite()
+                {
+                    grid_ok = false;
+                }
+                inter_lane += e;
+                box_lane += p;
+                if viol > viol_lane {
+                    viol_lane = viol;
+                }
+                unsafe {
+                    (*gp).x = g.x;
+                    (*gp).y = g.y;
+                    (*gp).z = g.z;
+                }
+            }
+            i += 32;
+        }
+        if !warp::all_sync(u32::MAX, grid_ok) {
+            return None;
+        }
+        warp::sync_mask(u32::MAX);
+
+        // 4a. Intra-pair energy + stage gradients.
+        // For np <= 1024, lane `tile` holds that tile's nonzero ballot mask in
+        // a single register so zero-gradient pairs skip both global stage
+        // stores and replay loads, and empty tiles skip ordered_add entirely.
+        let pair_stage = c.pair_stage;
+        let use_mask = np <= 1024;
+        let mut my_nz_mask = 0u32;
+        let mut intra_lane = 0.0_f32;
+        let mut pair_ok = true;
+        // Hot Vina loop with zero ABI calls inside `while k - l < np`.
+        // Dispatch restricts this entry to Vina; non-Vina returns None defensively.
+        if unsafe { (*c.opt_cfg).profile_id } == FD_PROFILE_VINARDO {
+            return None;
+        }
+        let w = unsafe { *c.weights };
+        let hb_slope = w.hydrogen_bond / 0.7_f32;
+        let mut k = l;
+        let mut tile = 0usize;
+        while k - l < np {
+            let mut nz = false;
+            if k < np {
+                let pair = unsafe { *pairs.add(k) };
+                let a_idx = pair.atom_a as usize;
+                let b_idx = pair.atom_b as usize;
+                let (ar, af) = unsafe { ((*atoms.add(a_idx)).radius, (*atoms.add(a_idx)).flags) };
+                let (br, bf) = unsafe { ((*atoms.add(b_idx)).radius, (*atoms.add(b_idx)).flags) };
+                let pa = unsafe {
+                    let p = coords.add(a_idx);
+                    FdVec3F32 {
+                        x: (*p).x,
+                        y: (*p).y,
+                        z: (*p).z,
+                        _pad: 0.0,
+                    }
+                };
+                let pb = unsafe {
+                    let p = coords.add(b_idx);
+                    FdVec3F32 {
+                        x: (*p).x,
+                        y: (*p).y,
+                        z: (*p).z,
+                        _pad: 0.0,
+                    }
+                };
+                let v = pair_eval_vina_grad(ar, af, br, bf, pa, pb, w, hb_slope);
+                if v.status != FD_PAIR_OK
+                    || !v.energy.is_finite()
+                    || !v.grad_x.is_finite()
+                    || !v.grad_y.is_finite()
+                    || !v.grad_z.is_finite()
+                {
+                    pair_ok = false;
+                } else {
+                    intra_lane += v.energy;
+                    nz = v.grad_x != 0.0 || v.grad_y != 0.0 || v.grad_z != 0.0;
+                    if !use_mask || nz {
+                        let (gx, gy, gz) = if nz {
+                            (v.grad_x, v.grad_y, v.grad_z)
+                        } else {
+                            (0.0, 0.0, 0.0)
+                        };
+                        unsafe {
+                            *pair_stage.add(k) = gx;
+                            *pair_stage.add(np + k) = gy;
+                            *pair_stage.add(2 * np + k) = gz;
+                        }
+                    }
+                }
+            }
+            if use_mask {
+                let mask = warp::ballot_sync(u32::MAX, nz);
+                if l == tile {
+                    my_nz_mask = mask;
+                }
+            }
+            k += 32;
+            tile += 1;
+        }
+        if !warp::all_sync(u32::MAX, pair_ok) {
+            return None;
+        }
+        warp::sync_mask(u32::MAX);
+
+        let inter = warp_sum_f32(inter_lane);
+        let intra = warp_sum_f32(intra_lane);
+        let box_pen = warp_sum_f32(box_lane);
+        let max_viol = warp_max_f32(viol_lane);
+        let total = inter + intra + box_pen;
+        if !inter.is_finite() || !intra.is_finite() || !box_pen.is_finite() || !total.is_finite() {
+            return None;
+        }
+        if !upper.is_finite() || total > upper {
+            return None;
+        }
+
+        // 4b. Replay staged ordered folds (A then B, ascending lane order).
+        let mut k = l;
+        let mut tile = 0usize;
+        while k - l < np {
+            let tile_mask = if use_mask {
+                warp::shuffle_sync(u32::MAX, my_nz_mask, tile as u32)
+            } else {
+                u32::MAX
+            };
+            if tile_mask != 0 {
+                let (mut a, mut b) = (u32::MAX, u32::MAX);
+                let (mut gx, mut gy, mut gz) = (0.0_f32, 0.0_f32, 0.0_f32);
+                let lane_active = if use_mask {
+                    (tile_mask & (1u32 << lane)) != 0
+                } else {
+                    k < np
+                };
+                if lane_active {
+                    let sx = unsafe { *pair_stage.add(k) };
+                    let sy = unsafe { *pair_stage.add(np + k) };
+                    let sz = unsafe { *pair_stage.add(2 * np + k) };
+                    if use_mask || sx != 0.0 || sy != 0.0 || sz != 0.0 {
+                        let pair = unsafe { *pairs.add(k) };
+                        (a, b) = (pair.atom_a, pair.atom_b);
+                        (gx, gy, gz) = (sx, sy, sz);
+                    }
+                }
+                unsafe {
+                    ordered_add(atom_grads, a, gx, gy, gz, lane);
+                    ordered_add(atom_grads, b, -gx, -gy, -gz, lane);
+                }
+            }
+            k += 32;
+            tile += 1;
+        }
+        warp::sync_mask(u32::MAX);
+
+        // 5. Project Cartesian gradients into fixed local chart.
+        let (mut gtx_l, mut gty_l, mut gtz_l) = (0.0_f32, 0.0_f32, 0.0_f32);
+        let (mut gwx_l, mut gwy_l, mut gwz_l) = (0.0_f32, 0.0_f32, 0.0_f32);
+        let mut grad_ok = true;
+        let mut i = l;
+        while i < na {
+            let gp = unsafe { atom_grads.add(i) };
+            let (gx, gy, gz) = unsafe { ((*gp).x, (*gp).y, (*gp).z) };
+            if !gx.is_finite() || !gy.is_finite() || !gz.is_finite() {
+                grad_ok = false;
+            }
+            gtx_l += gx;
+            gty_l += gy;
+            gtz_l += gz;
+            let cp = unsafe { coords.add(i) };
+            let rx = unsafe { (*cp).x } - piv_wx;
+            let ry = unsafe { (*cp).y } - piv_wy;
+            let rz = unsafe { (*cp).z } - piv_wz;
+            gwx_l += ry * gz - rz * gy;
+            gwy_l += rz * gx - rx * gz;
+            gwz_l += rx * gy - ry * gx;
+            i += 32;
+        }
+        if !warp::all_sync(u32::MAX, grad_ok) {
+            return None;
+        }
+        let gtx = warp_sum_f32(gtx_l);
+        let gty = warp_sum_f32(gty_l);
+        let gtz = warp_sum_f32(gtz_l);
+        let gwx = warp_sum_f32(gwx_l);
+        let gwy = warp_sum_f32(gwy_l);
+        let gwz = warp_sum_f32(gwz_l);
+        if lane == 0 {
+            let (gpx, gpy, gpz) =
+                unsafe { j_left_transpose_mul(*z.add(3), *z.add(4), *z.add(5), gwx, gwy, gwz) };
+            unsafe {
+                *grad_z = gtx;
+                *grad_z.add(1) = gty;
+                *grad_z.add(2) = gtz;
+                *grad_z.add(3) = gpx;
+                *grad_z.add(4) = gpy;
+                *grad_z.add(5) = gpz;
+            }
+        }
+        let mut j = 0usize;
+        while j < nt {
+            let jt = unsafe { *joints.add(j) };
+            let p = unsafe { coords.add(jt.parent_atom as usize) };
+            let ch = unsafe { coords.add(jt.child_atom as usize) };
+            let (chx, chy, chz) = unsafe { ((*ch).x, (*ch).y, (*ch).z) };
+            let ax = chx - unsafe { (*p).x };
+            let ay = chy - unsafe { (*p).y };
+            let az = chz - unsafe { (*p).z };
+            let len = float::sqrt_rn_f32(ax * ax + ay * ay + az * az);
+            if !len.is_finite() || len <= 1e-6 {
+                return None;
+            }
+            let inv = 1.0 / len;
+            let (ux, uy, uz) = (ax * inv, ay * inv, az * inv);
+            let (mut tqx_l, mut tqy_l, mut tqz_l) = (0.0_f32, 0.0_f32, 0.0_f32);
+            let mut m = l;
+            while m < jt.moving_len as usize {
+                let a_idx = unsafe { *moving_atoms.add(jt.moving_offset as usize + m) } as usize;
+                let ca = unsafe { coords.add(a_idx) };
+                let rx = unsafe { (*ca).x } - chx;
+                let ry = unsafe { (*ca).y } - chy;
+                let rz = unsafe { (*ca).z } - chz;
+                let g = unsafe { atom_grads.add(a_idx) };
+                let (gx, gy, gz) = unsafe { ((*g).x, (*g).y, (*g).z) };
+                tqx_l += ry * gz - rz * gy;
+                tqy_l += rz * gx - rx * gz;
+                tqz_l += rx * gy - ry * gx;
+                m += 32;
+            }
+            let proj = warp_sum_f32(ux * tqx_l + uy * tqy_l + uz * tqz_l);
+            if lane == 0 {
+                unsafe { *grad_z.add(6 + j) = proj };
+            }
+            j += 1;
+        }
+        warp::sync_mask(u32::MAX);
+
+        let mut gz_ok = true;
+        let mut k = l;
+        while k < c.dim as usize {
+            if !unsafe { *grad_z.add(k) }.is_finite() {
+                gz_ok = false;
+            }
+            k += 32;
+        }
+        if !warp::all_sync(u32::MAX, gz_ok) {
+            return None;
+        }
+        Some(OptEval {
+            inter,
+            intra,
+            box_pen,
+            total,
+            viol: max_viol,
+        })
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_bfgs_opt00_warp(
+        c: &mut Opt00Ctx,
+        chain: usize,
+        lane: u32,
+        max_evaluations: u32,
+        in_trans: *const FdVec3F32,
+        in_quat: *const FdVec4F32,
+        in_torsions: *const f32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        work_vecs: *mut f32,
+        work_hessian: *mut f32,
+    ) {
+        let dim = c.dim;
+        let dim_us = dim as usize;
+        let nt = c.num_torsions as usize;
+        let l = lane as usize;
+        let mut q0 = unsafe { *in_quat.add(chain) };
+        let t0 = unsafe { *in_trans.add(chain) };
+        let theta0 = unsafe { in_torsions.add(chain * nt) };
+        c.t0 = t0;
+        c.theta0 = theta0;
+
+        let vecs = unsafe { work_vecs.add(chain * 8 * dim_us) };
+        let hessian = unsafe { work_hessian.add(chain * local_opt_aux_stride(dim_us)) };
+
+        if !t0.x.is_finite() || !t0.y.is_finite() || !t0.z.is_finite() || !quat_normalize(&mut q0) {
+            if lane == 0 {
+                unsafe {
+                    write_opt00_failure(
+                        c,
+                        chain,
+                        *in_quat.add(chain),
+                        false,
+                        0,
+                        out_trans,
+                        out_quat,
+                        out_torsions,
+                        out_summary,
+                    );
+                }
+            }
+            return;
+        }
+        c.q0 = q0;
+
+        let z = vecs;
+        let grad = unsafe { vecs.add(2 * dim_us) };
+        let mut k = l;
+        while k < dim_us {
+            unsafe { *z.add(k) = 0.0 };
+            k += 32;
+        }
+        warp::sync_mask(u32::MAX);
+
+        let Some(mut cur) = (unsafe { eval_opt00_bounded(c, lane, z, grad, f32::MAX) }) else {
+            if lane == 0 {
+                unsafe {
+                    write_opt00_failure(
+                        c,
+                        chain,
+                        c.q0,
+                        true,
+                        1,
+                        out_trans,
+                        out_quat,
+                        out_torsions,
+                        out_summary,
+                    );
+                }
+            }
+            return;
+        };
+
+        let cfg_ptr = c.opt_cfg;
+        let z_trial = unsafe { vecs.add(dim_us) };
+        let grad_trial = unsafe { vecs.add(3 * dim_us) };
+        let direction = unsafe { vecs.add(4 * dim_us) };
+        let s_vec = unsafe { vecs.add(5 * dim_us) };
+        let y_vec = unsafe { vecs.add(6 * dim_us) };
+        let hy_vec = unsafe { vecs.add(7 * dim_us) };
+        unsafe { reset_identity_group::<false>(hessian, dim, lane) };
+
+        let mut iterations = 0u32;
+        let mut evaluations = 1u32;
+        let mut line_search_steps = 0u32;
+        let status;
+        let mut grad_norm: f32;
+
+        loop {
+            grad_norm = unsafe { vec_norm_group::<false>(grad, dim, lane) };
+            if !grad_norm.is_finite() {
+                status = FD_OPT_NUMERICAL_FAILURE;
+                break;
+            }
+            if grad_norm <= unsafe { (*cfg_ptr).gradient_tolerance } {
+                status = FD_OPT_CONVERGED;
+                break;
+            }
+            if iterations >= unsafe { (*cfg_ptr).max_iterations } {
+                status = FD_OPT_MAX_ITERATIONS;
+                break;
+            }
+            if evaluations >= max_evaluations {
+                status = FD_OPT_MAX_EVALUATIONS;
+                break;
+            }
+
+            let mut local_dir_ok = true;
+            let mut i = l;
+            while i < dim_us {
+                let mut sum = 0.0_f32;
+                let row = unsafe { hessian.add(i * dim_us) };
+                let mut j = 0usize;
+                while j < dim_us {
+                    sum += unsafe { *row.add(j) * *grad.add(j) };
+                    j += 1;
+                }
+                let d = -sum;
+                unsafe { *direction.add(i) = d };
+                if !d.is_finite() {
+                    local_dir_ok = false;
+                }
+                i += 32;
+            }
+            warp::sync_mask(u32::MAX);
+            let dir_ok = warp::all_sync(u32::MAX, local_dir_ok);
+
+            let mut dir_deriv = if dir_ok {
+                unsafe { vec_dot_group::<false>(grad, direction, dim, lane) }
+            } else {
+                0.0
+            };
+            if !dir_ok || !dir_deriv.is_finite() || dir_deriv >= 0.0 {
+                unsafe { reset_identity_group::<false>(hessian, dim, lane) };
+                let mut i = l;
+                while i < dim_us {
+                    unsafe { *direction.add(i) = -*grad.add(i) };
+                    i += 32;
+                }
+                warp::sync_mask(u32::MAX);
+                dir_deriv = unsafe { vec_dot_group::<false>(grad, direction, dim, lane) };
+            }
+            if !dir_deriv.is_finite() || dir_deriv >= 0.0 {
+                status = FD_OPT_NUMERICAL_FAILURE;
+                break;
+            }
+
+            let mut step = unsafe { (*cfg_ptr).initial_step };
+            let mut accepted = false;
+            let mut trial = OptEval::default();
+            let mut ls = 0u32;
+            while ls < unsafe { (*cfg_ptr).max_line_search_steps } {
+                if step < unsafe { (*cfg_ptr).min_step } || evaluations >= max_evaluations {
+                    break;
+                }
+                line_search_steps += 1;
+                let mut local_finite = true;
+                let mut local_changed = false;
+                let mut k = l;
+                warp::sync_mask(u32::MAX);
+                while k < dim_us {
+                    let zk = unsafe { *z.add(k) };
+                    let cand = zk + step * unsafe { *direction.add(k) };
+                    unsafe { *z_trial.add(k) = cand };
+                    if !cand.is_finite() {
+                        local_finite = false;
+                    }
+                    if cand != zk {
+                        local_changed = true;
+                    }
+                    k += 32;
+                }
+                warp::sync_mask(u32::MAX);
+                let finite = warp::all_sync(u32::MAX, local_finite);
+                let any_changed = warp::any_sync(u32::MAX, local_changed);
+                let chart_ok = if finite {
+                    let (p3, p4, p5) =
+                        unsafe { (*z_trial.add(3), *z_trial.add(4), *z_trial.add(5)) };
+                    let phi_norm = float::sqrt_rn_f32(p3 * p3 + p4 * p4 + p5 * p5);
+                    phi_norm.is_finite() && phi_norm < unsafe { (*cfg_ptr).max_chart_rotation_rad }
+                } else {
+                    false
+                };
+                if chart_ok && any_changed {
+                    evaluations += 1;
+                    let upper = cur.total + unsafe { (*cfg_ptr).armijo_c1 } * step * dir_deriv;
+                    if let Some(ev) =
+                        unsafe { eval_opt00_bounded(c, lane, z_trial, grad_trial, upper) }
+                    {
+                        trial = ev;
+                        accepted = true;
+                        break;
+                    }
+                }
+                step *= unsafe { (*cfg_ptr).backtrack_factor };
+                ls += 1;
+            }
+            if !accepted {
+                status = if evaluations >= max_evaluations {
+                    FD_OPT_MAX_EVALUATIONS
+                } else {
+                    FD_OPT_LINE_SEARCH_FAILED
+                };
+                break;
+            }
+
+            let mut k = l;
+            while k < dim_us {
+                unsafe {
+                    *s_vec.add(k) = *z_trial.add(k) - *z.add(k);
+                    *y_vec.add(k) = *grad_trial.add(k) - *grad.add(k);
+                }
+                k += 32;
+            }
+            warp::sync_mask(u32::MAX);
+
+            let ys = unsafe { vec_dot_group::<false>(y_vec, s_vec, dim, lane) };
+            let norm_s = unsafe { vec_norm_group::<false>(s_vec, dim, lane) };
+            let norm_y = unsafe { vec_norm_group::<false>(y_vec, dim, lane) };
+            let curvature_floor = 1e-7_f32 * norm_s * norm_y;
+            if !ys.is_finite() || !curvature_floor.is_finite() || ys <= 0.0 || ys <= curvature_floor
+            {
+                unsafe { reset_identity_group::<false>(hessian, dim, lane) };
+            } else {
+                let mut i = l;
+                while i < dim_us {
+                    let mut sum = 0.0_f32;
+                    let row = unsafe { hessian.add(i * dim_us) };
+                    let mut j = 0usize;
+                    while j < dim_us {
+                        sum += unsafe { *row.add(j) * *y_vec.add(j) };
+                        j += 1;
+                    }
+                    unsafe { *hy_vec.add(i) = sum };
+                    i += 32;
+                }
+                warp::sync_mask(u32::MAX);
+                let yhy = unsafe { vec_dot_group::<false>(y_vec, hy_vec, dim, lane) };
+                let coeff = (1.0 + yhy / ys) / ys;
+                if !yhy.is_finite() || !coeff.is_finite() {
+                    unsafe { reset_identity_group::<false>(hessian, dim, lane) };
+                } else {
+                    let mut local_h_finite = true;
+                    let total_elems = dim_us * dim_us;
+                    let mut idx = l;
+                    while idx < total_elems {
+                        let i = idx / dim_us;
+                        let j = idx % dim_us;
+                        let si = unsafe { *s_vec.add(i) };
+                        let sj = unsafe { *s_vec.add(j) };
+                        let hyi = unsafe { *hy_vec.add(i) };
+                        let hyj = unsafe { *hy_vec.add(j) };
+                        let updated = unsafe { *hessian.add(idx) } + coeff * si * sj
+                            - (hyi * sj + si * hyj) / ys;
+                        unsafe { *hessian.add(idx) = updated };
+                        if !updated.is_finite() {
+                            local_h_finite = false;
+                        }
+                        idx += 32;
+                    }
+                    warp::sync_mask(u32::MAX);
+                    if !warp::all_sync(u32::MAX, local_h_finite) {
+                        unsafe { reset_identity_group::<false>(hessian, dim, lane) };
+                    }
+                }
+            }
+            let mut k = l;
+            while k < dim_us {
+                unsafe {
+                    *z.add(k) = *z_trial.add(k);
+                    *grad.add(k) = *grad_trial.add(k);
+                }
+                k += 32;
+            }
+            warp::sync_mask(u32::MAX);
+            cur = trial;
+            iterations += 1;
+        }
+
+        if lane == 0 {
+            let mut q = c.q0;
+            if let Some(qd) = unsafe { quat_exp(*z.add(3), *z.add(4), *z.add(5)) } {
+                let mut q_next = quat_mul(qd, c.q0);
+                if quat_normalize(&mut q_next) {
+                    q = q_next;
+                }
+            }
+            unsafe {
+                *out_trans.add(chain) = FdVec3F32 {
+                    x: c.t0.x + *z,
+                    y: c.t0.y + *z.add(1),
+                    z: c.t0.z + *z.add(2),
+                    _pad: 0.0,
+                };
+                *out_quat.add(chain) = q;
+                let db = out_torsions.add(chain * nt);
+                let mut j = 0usize;
+                while j < nt {
+                    *db.add(j) = wrap_angle_pi_f32(*c.theta0.add(j) + *z.add(6 + j));
+                    j += 1;
+                }
+                *out_summary.add(chain) = FdLocalOptSummaryF32 {
+                    inter_energy: cur.inter,
+                    intra_energy: cur.intra,
+                    box_penalty: cur.box_pen,
+                    total_energy: cur.total,
+                    gradient_norm: grad_norm,
+                    max_box_violation: cur.viol,
+                    iterations,
+                    evaluations,
+                    line_search_steps,
+                    status,
+                };
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_mc_chunk_opt00_warp(
+        chain: usize,
+        lane: u32,
+        grid: *const f32,
+        header: *const FdGridHeaderF32,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        pairs: *const FdIntraPairU32,
+        weights: *const FdVinaWeightsF32,
+        mc_config: *const FdMcConfigF32,
+        chain_states: *mut FdMcChainStateF32,
+        cur_trans: *mut FdVec3F32,
+        cur_quat: *mut FdVec4F32,
+        cur_torsions: *mut f32,
+        best_trans: *mut FdVec3F32,
+        best_quat: *mut FdVec4F32,
+        best_torsions: *mut f32,
+        trial_in_trans: *mut FdVec3F32,
+        trial_in_quat: *mut FdVec4F32,
+        trial_in_torsions: *mut f32,
+        trial_out_trans: *mut FdVec3F32,
+        trial_out_quat: *mut FdVec4F32,
+        trial_out_torsions: *mut f32,
+        trial_out_summary: *mut FdLocalOptSummaryF32,
+        coords: *mut FdVec3F32,
+        atom_grads: *mut FdVec3F32,
+        work_vecs: *mut f32,
+        work_hessian: *mut f32,
+        num_atoms: u32,
+        num_torsions: u32,
+        num_pairs: u32,
+        pair_stage_base: *mut f32,
+        torsion_plan: *const u32,
+    ) {
+        let nt = num_torsions as usize;
+        let pair_stage = unsafe { pair_stage_chain(pair_stage_base, chain, num_pairs) };
+        let st_ptr = unsafe { chain_states.add(chain) };
+        let mut ctx = Opt00Ctx {
+            grid,
+            header,
+            weights,
+            opt_cfg: unsafe { core::ptr::addr_of!((*mc_config).opt) },
+            atoms,
+            joints,
+            moving_atoms,
+            pairs,
+            coords,
+            atom_grads,
+            pair_stage,
+            torsion_plan,
+            theta0: core::ptr::null(),
+            t0: FdVec3F32::default(),
+            q0: FdVec4F32::default(),
+            num_atoms,
+            num_torsions,
+            num_pairs,
+            dim: 6u32 + num_torsions,
+        };
+        let max_init = unsafe { (*mc_config).max_init_attempts };
+        let chunk_steps = unsafe { (*mc_config).chunk_steps };
+        let max_evals_cfg = unsafe { (*mc_config).opt.max_evaluations };
+        let total_slots = max_init + chunk_steps;
+        let mut iter = 0u32;
+        while iter < total_slots {
+            let is_init = iter < max_init;
+            let mut active = 0u32;
+            let mut step_budget = 0u32;
+            if lane == 0 {
+                let st = unsafe { &mut *st_ptr };
+                if is_init {
+                    if st.initialized == 0 {
+                        if st.remaining_evals == 0 {
+                            st.budget_exhausted = 1;
+                        } else {
+                            active = 1;
+                            step_budget = if max_evals_cfg < st.remaining_evals {
+                                max_evals_cfg
+                            } else {
+                                st.remaining_evals
+                            };
+                            if iter == 0 {
+                                unsafe {
+                                    copy_chain_pose(
+                                        chain,
+                                        nt,
+                                        cur_trans,
+                                        cur_quat,
+                                        cur_torsions,
+                                        trial_in_trans,
+                                        trial_in_quat,
+                                        trial_in_torsions,
+                                    );
+                                }
+                            } else {
+                                let mut rng = Pcg32 {
+                                    state: st.rng_state,
+                                    inc: st.rng_inc | 1,
+                                };
+                                unsafe {
+                                    mutate_chain_pose(
+                                        chain,
+                                        nt,
+                                        &*mc_config,
+                                        &mut rng,
+                                        cur_trans,
+                                        cur_quat,
+                                        cur_torsions,
+                                        trial_in_trans,
+                                        trial_in_quat,
+                                        trial_in_torsions,
+                                    );
+                                }
+                                st.rng_state = rng.state;
+                                st.rng_inc = rng.inc;
+                            }
+                        }
+                    }
+                } else {
+                    if st.initialized == 0 {
+                        st.initialized = 2;
+                    }
+                    if st.initialized == 1 && st.remaining_evals > 0 {
+                        active = 1;
+                        step_budget = if max_evals_cfg < st.remaining_evals {
+                            max_evals_cfg
+                        } else {
+                            st.remaining_evals
+                        };
+                        st.proposals_attempted += 1;
+                        st.proposal_index += 1;
+                        let mut rng = Pcg32 {
+                            state: st.rng_state,
+                            inc: st.rng_inc | 1,
+                        };
+                        unsafe {
+                            mutate_chain_pose(
+                                chain,
+                                nt,
+                                &*mc_config,
+                                &mut rng,
+                                cur_trans,
+                                cur_quat,
+                                cur_torsions,
+                                trial_in_trans,
+                                trial_in_quat,
+                                trial_in_torsions,
+                            );
+                        }
+                        st.rng_state = rng.state;
+                        st.rng_inc = rng.inc;
+                    } else if st.remaining_evals == 0 {
+                        st.budget_exhausted = 1;
+                    }
+                }
+            }
+            warp::sync_mask(u32::MAX);
+            active = warp::shuffle_sync(u32::MAX, active, 0);
+            if active == 0 {
+                if is_init {
+                    iter = max_init;
+                    continue;
+                }
+                break;
+            }
+            step_budget = warp::shuffle_sync(u32::MAX, step_budget, 0);
+
+            unsafe {
+                run_bfgs_opt00_warp(
+                    &mut ctx,
+                    chain,
+                    lane,
+                    step_budget,
+                    trial_in_trans,
+                    trial_in_quat,
+                    trial_in_torsions,
+                    trial_out_trans,
+                    trial_out_quat,
+                    trial_out_torsions,
+                    trial_out_summary,
+                    work_vecs,
+                    work_hessian,
+                );
+            }
+            warp::sync_mask(u32::MAX);
+
+            if lane == 0 {
+                let st = unsafe { &mut *st_ptr };
+                let sum = unsafe { *trial_out_summary.add(chain) };
+                let used = sum.evaluations.min(st.remaining_evals);
+                st.remaining_evals -= used;
+                st.total_evaluations += used;
+                st.total_iterations += sum.iterations;
+                let feas_tol = unsafe { (*mc_config).feasibility_tolerance };
+                if !opt_status_is_eligible(sum.status) || !sum.total_energy.is_finite() {
+                    st.proposals_rejected_local += 1;
+                } else {
+                    if sum.status == FD_OPT_MAX_ITERATIONS || sum.status == FD_OPT_MAX_EVALUATIONS {
+                        st.proposals_truncated_local += 1;
+                    }
+                    let feasible = sum.max_box_violation <= feas_tol;
+                    if !feasible {
+                        st.proposals_infeasible += 1;
+                    }
+                    if is_init {
+                        unsafe {
+                            copy_chain_pose(
+                                chain,
+                                nt,
+                                trial_out_trans,
+                                trial_out_quat,
+                                trial_out_torsions,
+                                cur_trans,
+                                cur_quat,
+                                cur_torsions,
+                            );
+                        }
+                        st.cur_total_energy = sum.total_energy;
+                        st.cur_inter_energy = sum.inter_energy;
+                        st.cur_intra_energy = sum.intra_energy;
+                        st.cur_box_penalty = sum.box_penalty;
+                        st.cur_max_box_violation = sum.max_box_violation;
+                        st.cur_grad_norm = sum.gradient_norm;
+                        st.initialized = 1;
+                        unsafe {
+                            update_best_from_summary(
+                                chain,
+                                nt,
+                                st,
+                                sum,
+                                feasible,
+                                0,
+                                trial_out_trans,
+                                trial_out_quat,
+                                trial_out_torsions,
+                                best_trans,
+                                best_quat,
+                                best_torsions,
+                            );
+                        }
+                    } else {
+                        let step_idx = st.proposal_index;
+                        unsafe {
+                            update_best_from_summary(
+                                chain,
+                                nt,
+                                st,
+                                sum,
+                                feasible,
+                                step_idx,
+                                trial_out_trans,
+                                trial_out_quat,
+                                trial_out_torsions,
+                                best_trans,
+                                best_quat,
+                                best_torsions,
+                            );
+                        }
+                        let temp_e = unsafe { (*mc_config).temperature_energy };
+                        let delta_e = sum.total_energy - st.cur_total_energy;
+                        let accepted = if delta_e <= 0.0 {
+                            true
+                        } else if temp_e <= 0.0 {
+                            false
+                        } else {
+                            let mut rng = Pcg32 {
+                                state: st.rng_state,
+                                inc: st.rng_inc | 1,
+                            };
+                            let u = rng.next_f32_open01();
+                            st.rng_state = rng.state;
+                            st.rng_inc = rng.inc;
+                            let exponent = -delta_e / temp_e;
+                            exponent > -88.0 && u < exp_f32_ptx(exponent)
+                        };
+                        if accepted {
+                            unsafe {
+                                copy_chain_pose(
+                                    chain,
+                                    nt,
+                                    trial_out_trans,
+                                    trial_out_quat,
+                                    trial_out_torsions,
+                                    cur_trans,
+                                    cur_quat,
+                                    cur_torsions,
+                                );
+                            }
+                            st.cur_total_energy = sum.total_energy;
+                            st.cur_inter_energy = sum.inter_energy;
+                            st.cur_intra_energy = sum.intra_energy;
+                            st.cur_box_penalty = sum.box_penalty;
+                            st.cur_max_box_violation = sum.max_box_violation;
+                            st.cur_grad_norm = sum.gradient_norm;
+                            st.proposals_accepted_mc += 1;
+                        } else {
+                            st.proposals_rejected_mc += 1;
+                        }
+                    }
+                }
+                if st.remaining_evals == 0 {
+                    st.budget_exhausted = 1;
+                }
+            }
+            warp::sync_mask(u32::MAX);
+            iter += 1;
+        }
+        if lane == 0 {
+            let st = unsafe { &mut *st_ptr };
+            if st.initialized == 0 {
+                st.initialized = 2;
+            }
+            st.rng_inc |= 1;
         }
     }
 
