@@ -129,6 +129,20 @@ three use random rigid frames. Retaining all torsions did not reproduce the
 held Top-1 increase on dev. Use eight prepared starts for the following
 research control, not as a new default.
 
+Paired replay of the saved CH24 CSA+RE8 diverse2 trials (target bootstrap,
+95% intervals in percentage points; no multiplicity adjustment):
+
+| Split / prepared starts | Top-1 vs uniform diverse2 | Top-9 vs uniform diverse2 | Top-1 vs same-depth split | Unequal search calls vs uniform / split |
+|---|---:|---:|---:|---:|
+| dev / 8 | +1.71 [−1.95,5.37] | +0.73 [−3.17,4.63] | −0.98 [−3.90,2.20] | 2 / 1 |
+| dev / 16 | −1.46 [−5.37,2.44] | −0.24 [−5.12,4.39] | −2.20 [−5.85,1.46] | 3 / 2 |
+| held / 8 | +3.08 [−2.05,7.69] | +4.10 [−0.51,8.72] | +3.59 [−1.54,9.74] | 0 / 2 |
+| held / 16 | +6.15 [−0.51,13.33] | +3.59 [−2.56,10.26] | +5.64 [−1.54,13.33] | 2 / 1 |
+
+Even for held / 8 versus uniform, where all 195 search-call counts matched,
+post-search direct calls differed (32,909 versus 32,775). These are fixed-cap
+comparisons, not equal-time or equal-total-work results.
+
 CH25 changes **only** the second search's hard slots 0 and 4. Cluster the
 first search's geometry-valid hard outcomes by direct objective and 2 Å
 state-preserving symmetry RMSD. Take the two best cluster representatives.
