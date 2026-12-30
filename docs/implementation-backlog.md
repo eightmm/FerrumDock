@@ -410,6 +410,15 @@ replay on the same Warp4 kernel and unstaged workspace. Staged ordered is
 a separate control. Compare each arm against itself, not against a different
 FP32 sum order. A clean run does not resolve prior intermittent failures.
 
+Set `FD_CR07_PREFIX_REPLAYS=4` (optional, 1–32) to add fresh single-launch
+comparisons at initialization caps 1–4 with zero proposals, then at each
+proposal prefix with the normal initialization cap. The original unsplit and
+stepwise comparisons still run. Each prefix starts from new workspaces, not a
+checkpoint of a divergent run. The first unequal snapshot only bounds the
+observed divergence; invisible rejected solves and intermittent differences
+can escape detection. Queueing distinct streams does not prove kernel overlap.
+The CPU schedule regression covers prefix order, not device determinism.
+
 ### CH65–67 selection and ordered ragged MC — 2026-12-29
 
 [Evidence](ensemble-64.md#ch6567-host-selection-route-check-and-ordered-mixed-ligand-execution):

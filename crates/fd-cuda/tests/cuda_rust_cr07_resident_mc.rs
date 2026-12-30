@@ -1192,9 +1192,48 @@ fn first_snapshot_difference(a: &McChainSnapshot, b: &McChainSnapshot) -> Option
     None
 }
 
+// A fresh single launch per prefix avoids adding proposal boundaries. A
+// mismatch only bounds the first *visible* difference: rejected solves can be
+// invisible, and independent launches can diverge intermittently.
+fn solve_prefixes(options: McChunkOptions) -> impl Iterator<Item = McChunkOptions> {
+    (1..=options.max_init_attempts)
+        .map(move |max_init_attempts| McChunkOptions {
+            max_init_attempts,
+            chunk_steps: 0,
+            ..options
+        })
+        .chain(
+            (1..=options.chunk_steps).map(move |chunk_steps| McChunkOptions {
+                chunk_steps,
+                ..options
+            }),
+        )
+}
+
+#[test]
+fn solve_prefixes_finish_initialization_before_proposals() {
+    let options = McChunkOptions {
+        chunk_steps: 2,
+        ..Default::default()
+    };
+    let prefixes: Vec<_> = solve_prefixes(options)
+        .map(|o| (o.max_init_attempts, o.chunk_steps))
+        .collect();
+    assert_eq!(prefixes, [(1, 0), (2, 0), (3, 0), (4, 0), (4, 1), (4, 2)]);
+}
+
 #[test]
 #[ignore = "live NVIDIA GPU diagnostic; run serialized with flock"]
 fn live_cr07_first_resident_mc_divergence() {
+    let prefix_replays = std::env::var_os("FD_CR07_PREFIX_REPLAYS").map(|v| {
+        let n = v
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .expect("integer replay count");
+        assert!((1..=32).contains(&n), "expected 1..=32 prefix replays");
+        n
+    });
     let session = CudaSession::new(0).unwrap();
     let profile = CudaScoringProfile::Vina;
     eprintln!("CR07 PTX {}", fd_cuda::grid_ptx_sha256());
@@ -1230,6 +1269,18 @@ fn live_cr07_first_resident_mc_divergence() {
         for mode in [PairFold::Atomic, PairFold::InLoop, PairFold::Staged] {
             for replay in [false, true] {
                 failures += compare_resident_checkpoints(&fixtures, chains, options, mode, replay);
+            }
+            if let Some(n) = prefix_replays {
+                for prefix in solve_prefixes(options) {
+                    for trial in 1..=n {
+                        eprintln!(
+                            "fresh prefix init_cap={} proposals={} replay={trial}/{n}",
+                            prefix.max_init_attempts, prefix.chunk_steps
+                        );
+                        failures +=
+                            compare_resident_checkpoints(&fixtures, chains, prefix, mode, false);
+                    }
+                }
             }
         }
     }
