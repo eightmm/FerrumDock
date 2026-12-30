@@ -5380,7 +5380,7 @@ impl PreparedDock {
                             &mut slot.pools[t_idx],
                         )
                     });
-                    let (mut kept, supports): (Vec<_>, Vec<_>) =
+                    let (kept, supports): (Vec<_>, Vec<_>) =
                         fd_optim::rmsd::cluster_top_k_with_support(
                             &slot.pools[t_idx],
                             &tcfg.final_clustering(),
@@ -5389,7 +5389,6 @@ impl PreparedDock {
                         .map_err(|e| SearchError::from(e).to_string())?
                         .into_iter()
                         .unzip();
-                    recompute_exact_candidate_coords(task.prepared, slot.sc.pivot, &mut kept)?;
                     if task.prepared.cfg.opt_ins.audit_resident_candidates {
                         candidate_audit::finish(tcfg, &kept)?;
                     }
@@ -6707,7 +6706,7 @@ impl ContinuousResident {
                         &mut slot.pool,
                     )
                 });
-                let (mut kept, supports): (Vec<_>, Vec<_>) =
+                let (kept, supports): (Vec<_>, Vec<_>) =
                     fd_optim::rmsd::cluster_top_k_with_support(
                         &slot.pool,
                         &tcfg.final_clustering(),
@@ -6716,7 +6715,6 @@ impl ContinuousResident {
                     .map_err(|e| SearchError::from(e).to_string())?
                     .into_iter()
                     .unzip();
-                recompute_exact_candidate_coords(prepared, slot.pivot, &mut kept)?;
                 if prepared.cfg.opt_ins.audit_resident_candidates {
                     candidate_audit::finish(tcfg, &kept)?;
                 }
@@ -11395,30 +11393,6 @@ fn build_resident_chunk_options(config: &SearchConfig) -> Result<McChunkOptions,
     })
 }
 
-fn recompute_exact_candidate_coords(
-    lead: &PreparedDock,
-    pivot: Vec3,
-    kept: &mut [CandidatePose],
-) -> Result<(), String> {
-    for cand in kept {
-        let kin_pose = Pose {
-            translation: cand.pose.translation - pivot,
-            orientation: cand.pose.orientation,
-            torsions: cand.pose.torsions.clone(),
-        };
-        lead.system
-            .kinematics
-            .apply_pose(&kin_pose, &mut cand.atom_coords)
-            .map_err(|e| e.to_string())?;
-        cand.heavy_coords = lead
-            .heavy_indices
-            .iter()
-            .map(|&i| cand.atom_coords[i])
-            .collect();
-    }
-    Ok(())
-}
-
 fn resident_pose_geometry(
     lead: &PreparedDock,
     raw: &LocalOptPoseF32,
@@ -11444,10 +11418,9 @@ fn resident_pose_geometry(
     let mut coords = vec![Vec3::ZERO; lead.system.kinematics.reference_coords().len()];
     // Both tree and reference apply_pose validate the pose and every output
     // atom (including H). Do not scan the entire output a second time.
-    lead.system
-        .kinematics
-        .apply_pose_fast(&pose, &mut coords)
-        .ok()?;
+    // Exact coordinates are needed before feasibility and strict RMSD tests.
+    // Recovering the displacement from the stored absolute pivot loses bits.
+    lead.system.kinematics.apply_pose(&pose, &mut coords).ok()?;
     let heavy = lead.heavy_indices.iter().map(|&i| coords[i]).collect();
     Some((pose, coords, heavy))
 }

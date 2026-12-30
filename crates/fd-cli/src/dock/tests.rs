@@ -3245,6 +3245,28 @@ fn candidate_audit_requires_its_bounded_single_seed_resident_configuration() {
 }
 
 #[test]
+fn resident_geometry_preserves_strict_rmsd_boundary_before_clustering() {
+    let mut prepared =
+        PreparedDock::prepare(&cpu_3ptb_args(2, BudgetValue::Explicit(128))).unwrap();
+    let atoms = vec![Vec3::new(0.001, 0., 0.), Vec3::new(1.501, 0., 0.)];
+    let pivot = (atoms[0] + atoms[1]) * 0.5;
+    prepared.system.kinematics = fd_core::MolecularKinematics::new(atoms, pivot, vec![]).unwrap();
+    prepared.heavy_indices = vec![0, 1];
+    let coords = |dx| {
+        let raw = LocalOptPoseF32 {
+            translation: [dx, 0., 0.],
+            orientation: [1., 0., 0., 0.],
+            torsions: vec![],
+        };
+        resident_pose_geometry(&prepared, &raw).unwrap().2
+    };
+    assert_eq!(
+        fd_optim::rmsd::direct_rmsd(&coords(2.), &coords(4.)).unwrap(),
+        2.0
+    );
+}
+
+#[test]
 fn extract_resident_chunk_candidates_dedups_best_and_bounds_pool() {
     let mut cfg = parse_dock_args(&[
         "--receptor".into(),
