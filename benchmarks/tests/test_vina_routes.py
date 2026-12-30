@@ -86,6 +86,10 @@ class VinaRouteTests(unittest.TestCase):
         self.assertEqual(summary[-1]['targets_always_absent'],1)
         with self.assertRaises(ValueError):
             list(summarize(rows[:-1]+rows[:1]))
+        dev = [dict(target=t,seed=42,torsions=t,absent=0) for t in range(64)]
+        self.assertEqual(list(summarize(dev,dev=True))[0]['trials'],64)
+        with self.assertRaises(ValueError):
+            list(summarize(dev+dev,dev=True))
 
     def test_hits_use_receptor_frame_and_explicit_permutations(self):
         x = np.array([[0.,0.,0.],[5.,0.,0.]])

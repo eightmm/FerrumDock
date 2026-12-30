@@ -651,6 +651,14 @@ fill gained one hit and lost three on 8+ (gained six and lost zero on 0–7).
 These are exposed-panel diagnostics, not an independent selector comparison.
 A retained-pool miss cannot distinguish generation failure from earlier pruning.
 
+For CH64 use `--dev` with `large-native` and `large-native-check5/trials.csv`.
+Count only the first repeat at seed 42. On 64 dev targets the same diagnostic
+gave 50 Top9, nine pool-only and five absent. On 28 targets with 8+ torsions:
+19 Top9 vs 24 plain, five pool-only (one suppressed, four beyond cutoff) and
+four absent. Symmetric fill gained one and lost zero relative to the score-only
+nine on those 28. Both exposed panels point to low retained hit ranks, but
+neither supports defaulting to two G1 or dropping symmetry checks.
+
 CH67: an unordered live check reproduced `mixed-16/task-029` −3.639087 vs
 −3.630971 on the third invocation (the source tree was being rebuilt between
 invocations, so this is not a same-binary frequency estimate). The existing
