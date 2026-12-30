@@ -22,6 +22,27 @@ against the enclosing interval (0.000002 ms rounding allowance). If a baseline
 counter is zero in any pair, the relative change and interval are null with a
 reason; absolute medians remain available.
 
+## CH76: Warp OPT00 reduction probes (compile only)
+
+At `31a1d195`, generated a single experimental translation unit at a time for
+non-steric Warp OPT00. Instead of lane 0 plus broadcast, each lane evaluated
+the existing serial dot loop, norm loop, or both. No new reduction order was
+requested. Baseline generation reproduced the entire checked-in manifest and
+PTX `4d26f615…`. Rust 1.99.1, pinned cargo-oxide, sm_75 PTX, `ptxas` 13.2.78
+`-arch=sm_120 -v`. Local evidence: `ch75-1798624010/warp1`.
+
+| Variant | PTX prefix | MC stack B | Deferred BFGS spill store/load B | Standalone Warp BFGS registers |
+| --- | --- | ---: | ---: | ---: |
+| Control | `4d26f615` | 1528 | 540/1316 | 216 |
+| Dot | `cc2ac1f6` | 1528 | 532/1300 | 214 |
+| Norm | `a2fb0ac9` | 1520 | 536/1300 | 212 |
+| Both | `5557c9dd` | 1528 | 532/1308 | 214 |
+
+The MC Warp entry used 128 registers and reported 1180/1412 spill bytes in
+all four builds. Function-specific compiler diagnostics are not additive or
+measurements of dynamic traffic. No variant has passed live numerical,
+synchronization or throughput gates. No bundled PTX or default change.
+
 ## Controlled execution sweeps (2026-12-27)
 
 `benchmarks/empirical_scoring/scale_wave.py FD LOCAL READER NEW 256 --multi --multi-overlap`
