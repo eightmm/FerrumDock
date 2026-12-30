@@ -49,6 +49,17 @@ def historical(folder, arm):
     return files
 
 
+def search_schedule(ligand, atoms):
+    # fd_optim::vina127::steps uses active branches, not reported TORSDOF.
+    branches = sum(line.startswith('BRANCH ') for line in ligand.read_text().splitlines())
+    require(1 <= atoms <= 1024 and branches <= 64, 'unsupported reference dimensions')
+    return 105 * (50 + atoms + 10 * (6 + branches)), branches
+
+
+def max_solve_calls(atoms):
+    return 1 + 10 * ((25 + atoms) // 3)
+
+
 def compare(raw, order, upstream, expected_proposals=None):
     lines = raw.splitlines()
     require(raw.endswith('\n') and len(lines) >= 5 and
@@ -63,7 +74,7 @@ def compare(raw, order, upstream, expected_proposals=None):
     # Each chain accepts and saves its first proposal. Each solve evaluates
     # the initial pose and at least one trial. Direct scoring includes suppressed poses.
     # At most ten trials per local step, with up to five refinement passes.
-    max_calls = 1 + 10 * ((25 + len(order)) // 3)
+    max_calls = max_solve_calls(len(order))
     require(max(8, total) <= saves <= accepted <= proposals < 2**64 and proposals % 8 == 0
             and (expected_proposals is None or proposals == expected_proposals)
             and 2 * (proposals + saves) <= searches <= max_calls * (proposals + saves)
@@ -121,11 +132,8 @@ def compare_files(raw, folder, ref):
     upstream = parse_poses(ref)
     require(all(atoms.keys() == order.keys() and all(atoms[k][0] == order[k][0] for k in order)
                 for atoms, _ in upstream), 'wheel atom identity drift')
-    # fd_optim::vina127::steps uses active branches, not reported TORSDOF.
-    branches = sum(line.startswith('BRANCH ') for line in ligand.read_text().splitlines())
-    require(1 <= len(order) <= 1024 and branches <= 64, 'unsupported reference dimensions')
-    proposals = 8 * 105 * (50 + len(order) + 10 * (6 + branches))
-    return compare(raw, order, upstream, proposals)
+    steps, _ = search_schedule(ligand, len(order))
+    return compare(raw, order, upstream, 8 * steps)
 
 
 def freeze(manifest, old, wheel):
