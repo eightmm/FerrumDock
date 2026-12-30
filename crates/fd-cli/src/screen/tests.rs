@@ -1215,6 +1215,22 @@ fn dynamic_windows_keep_manifest_identity_and_worker_cache_after_device_init_fai
     assert!(outage.records.iter().all(|row| row.failure_kind == "device"
         && row.message.contains("unavailable-0")
         && row.message.contains("unavailable-1")));
+    let static_outage = drive_multi(&cfg, &tasks, |ordinal| {
+        Err(format!("unavailable-{ordinal}"))
+    })
+    .unwrap();
+    assert!(static_outage.credits_released && static_outage.drained);
+    assert_eq!(static_outage.records.len(), tasks.len());
+    for (row, device) in static_outage
+        .records
+        .iter()
+        .zip(static_outage.assigned_devices)
+    {
+        assert_eq!(row.failure_kind, "device");
+        assert!(row
+            .message
+            .contains(&format!("unavailable-{}", device.unwrap())));
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -3792,6 +3808,57 @@ fn journal_commits(dir: &Path) -> usize {
             line.contains(r#""kind":"committed""#) || line.contains(r#""kind":"db_commit""#)
         })
         .count()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resume_keeps_unstarted_device_work_pending_and_reuses_completed_shards() {
+    let _guard = journal::JOURNAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for db in [false, true] {
+        let tmp = Scratch::new("fd-device-init-resume");
+        let (mut cfg, tasks) = journaled_wave(&tmp.0, 2, db);
+        // Use the CPU evaluator for a healthy worker and inject session failures.
+        cfg.devices = vec![0, 1];
+        let unavailable = |ordinal| Err(format!("unavailable-{ordinal}"));
+        let error = drive_dynamic(&cfg, &tasks, unavailable).err().unwrap();
+        assert_eq!(error.0, 1);
+        assert!(error.1.contains("unavailable-0") && error.1.contains("unavailable-1"));
+        assert_eq!(journal_commits(&tmp.0), 0);
+
+        let error = drive_multi(&cfg, &tasks, |ordinal| match ordinal {
+            0 => Ok(None),
+            _ => unavailable(ordinal),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(error.0, 1);
+        assert!(error.1.contains("unavailable-1"));
+        assert_eq!(journal_commits(&tmp.0), 1);
+        {
+            let journal = cfg.journal.as_ref().unwrap().lock().unwrap();
+            let (row, _) = screen_journal::decode(journal.terminal(0).unwrap()).unwrap();
+            assert_eq!(row.status, "completed");
+            assert!(row.total_evaluations > 0);
+            assert!(journal.attempt_work(1).is_empty());
+            assert!(journal.terminal(1).is_none());
+        }
+        assert!(!tmp.0.join("batch_manifest.json").exists());
+        assert!(!tmp.0.join("results.parquet").exists());
+
+        let retry = drive_dynamic(&cfg, &tasks[1..], |ordinal| match ordinal {
+            0 => unavailable(ordinal),
+            _ => Ok(None),
+        })
+        .unwrap();
+        assert_eq!(retry.assigned_devices, vec![Some(1)]);
+        assert!(retry.credits_released && retry.drained);
+        assert_eq!(retry.records[0].id, tasks[1].id);
+        assert_eq!(retry.records[0].status, "completed");
+        assert!(retry.records[0].total_evaluations > 0);
+        assert_eq!(journal_commits(&tmp.0), 2);
+    }
 }
 
 #[cfg(target_os = "linux")]

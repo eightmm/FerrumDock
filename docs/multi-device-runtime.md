@@ -12,11 +12,14 @@ it finishes its current one. Each window contains consecutive manifest entries,
 up to the smaller of `--max-inflight` and the task count divided by the device
 count (rounded down, with a minimum width of one). A worker retains its grid allocations between windows.
 An ordinal that fails initialization leaves unclaimed windows to its peers.
-If no worker can initialize, every unclaimed task gets a failed row. Global
-output uses original manifest order and records device assignment. Device
-initialization failures produce explicit failed rows. Normal task failures
-remain isolated, and fatal worker or invariant failures prevent publication of
-the global completion manifest.
+Without `--resume`, a static shard whose worker cannot initialize, or a
+dynamic window left without any healthy worker, gets failed device rows.
+With `--resume`, either condition instead stops batch publication with an
+execution error. Unstarted tasks remain pending; already committed results
+are reusable on retry with the same request. A healthy dynamic worker can
+still claim the remaining windows. Normal task failures remain isolated.
+Global output preserves manifest order and records device assignment;
+fatal worker or invariant failures prevent publication of the completion manifest.
 
 ```bash
 ferrumdock screen --backend cuda --devices 0,1,2,3 --manifest jobs.json \

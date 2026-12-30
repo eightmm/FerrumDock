@@ -4045,6 +4045,11 @@ fn drive_dynamic(
             }
             Err(error) if error.kind == FailureKind::NoHealthyDevice => {
                 let message = format!("{} ({})", error.message, unavailable.join(", "));
+                // No worker claimed this window. A terminal row would prevent
+                // resume from ever dispatching its tasks.
+                if cfg.resume {
+                    return Err(exec_err(message));
+                }
                 for task in window {
                     total.records.push(TaskRecord::failed(
                         &task.id,
@@ -4066,7 +4071,11 @@ fn drive_dynamic(
     Ok(total)
 }
 
-fn drive_multi(cfg: &ScreenArgs, tasks: &[TaskDef]) -> Result<Outcome, (u8, String)> {
+fn drive_multi(
+    cfg: &ScreenArgs,
+    tasks: &[TaskDef],
+    open_session: impl Fn(i32) -> Result<Option<CudaSession>, String> + Sync,
+) -> Result<Outcome, (u8, String)> {
     let shards = partition_indices(tasks, cfg.devices.len());
     let mut records: Vec<Option<TaskRecord>> = (0..tasks.len()).map(|_| None).collect();
     let mut assigned_devices = vec![None; tasks.len()];
@@ -4086,22 +4095,21 @@ fn drive_multi(cfg: &ScreenArgs, tasks: &[TaskDef]) -> Result<Outcome, (u8, Stri
                 tasks,
                 shard: Some(indices),
             };
+            let open_session = &open_session;
             let handle = scope.spawn(move || {
-                let session = match CudaSession::new(ordinal) {
+                let session = match open_session(ordinal) {
                     Ok(session) => session,
                     Err(error) => {
+                        let message =
+                            format!("CUDA device {ordinal} initialization failed: {error}");
+                        if local_cfg.resume {
+                            return Err(exec_err(message));
+                        }
                         return Ok(Outcome {
                             records: local_tasks
                                 .iter()
                                 .map(|task| {
-                                    TaskRecord::failed(
-                                        &task.id,
-                                        "device",
-                                        format!(
-                                            "CUDA device {ordinal} initialization failed: {error}"
-                                        ),
-                                        Cache::None,
-                                    )
+                                    TaskRecord::failed(&task.id, "device", &message, Cache::None)
                                 })
                                 .collect(),
                             assigned_devices: vec![Some(ordinal); local_tasks.len()],
@@ -4114,7 +4122,7 @@ fn drive_multi(cfg: &ScreenArgs, tasks: &[TaskDef]) -> Result<Outcome, (u8, Stri
                 drive_cached(
                     &local_cfg,
                     local_tasks,
-                    Some(&session),
+                    session.as_ref(),
                     &mut WorkerGrids::default(),
                 )
             });
@@ -5608,13 +5616,14 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             drained: true,
         }
     } else if cfg.devices.len() > 1 {
+        let open_session = |ordinal| {
+            CudaSession::new(ordinal)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        };
         match cfg.partition {
-            PartitionMode::Static => drive_multi(&cfg, pending)?,
-            PartitionMode::WorkQueue => drive_dynamic(&cfg, pending, |ordinal| {
-                CudaSession::new(ordinal)
-                    .map(Some)
-                    .map_err(|e| e.to_string())
-            })?,
+            PartitionMode::Static => drive_multi(&cfg, pending, open_session)?,
+            PartitionMode::WorkQueue => drive_dynamic(&cfg, pending, open_session)?,
         }
     } else {
         drive(&cfg, pending, session.as_ref())?
