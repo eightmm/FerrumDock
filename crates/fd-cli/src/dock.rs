@@ -10404,18 +10404,23 @@ fn resident_pose_geometry(
         orientation: UnitQuaternion::new_normalized(w, qx, qy, qz)
             .ok()?
             .canonicalize(),
-        torsions: raw
-            .torsions
-            .iter()
-            .map(|&v| wrap_angle_pi(f64::from(v)))
-            .collect::<Result<_, _>>()
-            .ok()?,
+        torsions: {
+            // A fallible collect loses the exact size hint and can grow the
+            // buffer repeatedly for flexible ligands. Reject wrong sizes first.
+            if raw.torsions.len() != lead.system.kinematics.joints().len() {
+                return None;
+            }
+            let mut angles = Vec::with_capacity(raw.torsions.len());
+            for &v in &raw.torsions {
+                angles.push(wrap_angle_pi(f64::from(v)).ok()?);
+            }
+            angles
+        },
     };
     let mut coords = vec![Vec3::ZERO; lead.system.kinematics.reference_coords().len()];
+    // Both tree and reference apply_pose validate the pose and every output
+    // atom (including H). Do not scan the entire output a second time.
     lead.system.kinematics.apply_pose(&pose, &mut coords).ok()?;
-    if !pose.translation.is_finite() || coords.iter().any(|p| !p.is_finite()) {
-        return None;
-    }
     let heavy = lead.heavy_indices.iter().map(|&i| coords[i]).collect();
     Some((pose, coords, heavy))
 }

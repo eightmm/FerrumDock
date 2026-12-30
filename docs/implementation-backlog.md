@@ -350,6 +350,31 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### CH68 recovery test isolation and resident snapshot decoding — 2026-12-30
+
+`42e6f8f7` serializes the Result DB crash-test parent with the journal
+reopen tests, not the child or production writer. Delayed `execve` (750 ms)
+and `flock` return (160/380/500 ms) reproduced sibling inherited-lock
+contention in 3/3 runs before the guard and 0/3 after. The unmodified
+`14fd7dc6` CI rerun also passed; rerunning alone was not a fix.
+
+The host snapshot decoder reserves the exact torsion count and relies on
+both `apply_pose` implementations checking the pose and all atom coordinates.
+Malformed dimensions and nonfinite values still fail closed. Local
+`data/local/fix-1798601095/geometry.py` compared the old and new functions
+with fd-core, rustc opt-level 3, CPU 2, 40 synthetic atoms, 512 poses per
+shape, 32 passes per timing, one warm pair and five ABBA/BAAB blocks. All
+2,560 decoded poses agreed, including atom coordinate bits. Median paired
+time change for 0/4/8/12/20 torsions: −28.14/−8.50/−9.22/−6.67/−7.34%.
+The 4-torsion block bootstrap interval crosses zero. This is an isolated
+CPU decode measurement, not a docking or GPU throughput result.
+
+For `live_cr07_first_resident_mc_divergence`, set
+`FD_CUDA_MC_WARPS_PER_BLOCK=4` to compare ordinary and in-loop ordered
+replay on the same Warp4 kernel and unstaged workspace. Staged ordered is
+a separate control. Compare each arm against itself, not against a different
+FP32 sum order. A clean run does not resolve prior intermittent failures.
+
 ### CH65–67 selection and ordered ragged MC — 2026-12-29
 
 [Evidence](ensemble-64.md#ch6567-host-selection-route-check-and-ordered-mixed-ligand-execution):

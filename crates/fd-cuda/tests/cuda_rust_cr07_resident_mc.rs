@@ -1224,10 +1224,12 @@ fn live_cr07_first_resident_mc_divergence() {
             },
             ..Default::default()
         };
-        for ordered in [false, true] {
+        // With FD_CUDA_MC_WARPS_PER_BLOCK=4, Atomic and InLoop use the
+        // same kernel, launch shape and unstaged workspace. Only the ordered
+        // gradient flag changes. Each arm must reproduce its own snapshots.
+        for mode in [PairFold::Atomic, PairFold::InLoop, PairFold::Staged] {
             for replay in [false, true] {
-                failures +=
-                    compare_resident_checkpoints(&fixtures, chains, options, ordered, replay);
+                failures += compare_resident_checkpoints(&fixtures, chains, options, mode, replay);
             }
         }
     }
@@ -1237,18 +1239,25 @@ fn live_cr07_first_resident_mc_divergence() {
     );
 }
 
+#[derive(Clone, Copy)]
+enum PairFold {
+    Atomic,
+    InLoop,
+    Staged,
+}
+
 fn compare_resident_checkpoints(
     fixtures: &[cr_support::ComplexFixture],
     chains: usize,
     mut options: McChunkOptions,
-    ordered: bool,
+    fold: PairFold,
     replay: bool,
 ) -> usize {
     let concurrent = fixtures.len() > 1;
-    let mode = if ordered {
-        "staged ordered"
-    } else {
-        "ordinary"
+    let mode = match fold {
+        PairFold::Atomic => "ordinary",
+        PairFold::InLoop => "in-loop ordered",
+        PairFold::Staged => "staged ordered",
     };
     let comparison = if concurrent {
         "sequential vs concurrent"
@@ -1261,7 +1270,7 @@ fn compare_resident_checkpoints(
         "original chunk"
     };
     let label = format!("{mode} {comparison} {schedule}");
-    let new_workspace = if ordered {
+    let new_workspace = if matches!(fold, PairFold::Staged) {
         GpuMcWorkspace::new_rust_ordered
     } else {
         GpuMcWorkspace::new_rust
@@ -1300,10 +1309,10 @@ fn compare_resident_checkpoints(
         }
         let launch = |ws: &mut GpuMcWorkspace, i: usize| {
             let grid = &fixtures[i].gpu_grid;
-            if ordered {
-                ws.launch_staged_ordered_chunk(grid, options)
-            } else {
-                ws.launch_chunk(grid, options)
+            match fold {
+                PairFold::Atomic => ws.launch_chunk(grid, options),
+                PairFold::InLoop => ws.launch_ordered_chunk(grid, options),
+                PairFold::Staged => ws.launch_staged_ordered_chunk(grid, options),
             }
             .unwrap()
         };

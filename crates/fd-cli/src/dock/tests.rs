@@ -3321,6 +3321,16 @@ fn extract_resident_chunk_candidates_dedups_best_and_bounds_pool() {
     };
     let best = decode(&same, SnapshotPose::Best, 1);
     assert!(best.feasible);
+    let raw = &same.best_pose;
+    let mut invalid = raw.clone();
+    invalid.translation[0] = f32::INFINITY;
+    assert!(resident_pose_geometry(&prepared, &invalid).is_none());
+    let mut invalid = raw.clone();
+    invalid.torsions.push(0.0);
+    assert!(resident_pose_geometry(&prepared, &invalid).is_none());
+    let mut invalid = raw.clone();
+    invalid.torsions[0] = f32::NAN;
+    assert!(resident_pose_geometry(&prepared, &invalid).is_none());
     for violation in [0.0, 1.0] {
         same.state.cur_max_box_violation = violation;
         let current = decode(&same, SnapshotPose::Current(Some(&best)), 2);
