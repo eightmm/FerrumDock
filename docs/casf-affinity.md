@@ -136,6 +136,16 @@ All five new individual CPU Vina and Vinardo pilots passed replay. The full
 groups; all 263 common score dictionaries matched. Vina r .60293, Spearman
 .59779, apparent pK RMSE 1.88580; Vinardo r .53505. The separate 1gpk pilot
 is not counted in those numbers.
+
+The full `terminal1` run (`--topology --terminal-oxygen`) scored **268/285**
+with 45 complete groups. The saved ledger and CSV replay on 2026-12-30
+confirmed exact Vina and Vinardo score preservation for all 263 `stereo1`
+and all 267 `topology1` successes. Only 1gpk was added over `topology1`.
+The 17 failures (15 receptor, two protein-H) remain in the coverage denominator.
+On the 268 scored cases, Vina Pearson r was .59938 (10,000 target bootstrap
+95% interval [.51158, .68220]), Spearman .59301 and apparent pK RMSE 1.88648;
+Vinardo r was .53149. These changes reflect coverage, not a scoring change.
+
 The multiple-carbonyl failures include two N-only residues per complex; simply
 allowing more missing oxygens would not restore their backbones. Do not infer
 calcium from isolated `CAS` records or sever sodium CONECT edges.
