@@ -19,6 +19,8 @@ class ConformerTests(unittest.TestCase):
             import strain33
             import conf33
             import eval33
+            import pair33
+            cls.pair = pair33
             cls.strain,cls.conf,cls.report = strain33,conf33,eval33
         finally:
             sys.path.pop(0)
@@ -43,6 +45,25 @@ class ConformerTests(unittest.TestCase):
         m['configuration']['empirical_policy']='empirical-core-v1;pool=16;pre_rmsd=default'
         with self.assertRaises(ValueError):
             validate_width(m,16,True)
+
+    def test_joint_replay_preserves_trials_and_same_pose_hit(self):
+        a = dict(target='x', seed='42', arm='single', candidate_id='4', total_evaluations='78',
+                 top1='0', top3='1', top9='1', rmsd='2.01')
+        b = dict(a, arm='multi', top1='1', rmsd='2')
+        first = dict(a, valid='1', joint='0', failed='')
+        second = dict(b, valid='1', joint='1', failed='')
+        check = self.pair.validate_trials
+        check([a, b], [second, first])
+        for change in [dict(joint='1'), dict(valid='2'), dict(failed='bond'),
+                       dict(total_evaluations='1'), dict(candidate_id='9')]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check([a, b], [dict(first, **change), second])
+        for rows in ([first], [first, first, second]):
+            with self.assertRaises(ValueError):
+                check([a, b], rows)
+        for change in [dict(top9='0'), dict(rmsd='nan'), dict(top3='2'), dict(rmsd='2')]:
+            with self.assertRaises(ValueError):
+                check([dict(a, **change)])
 
     def test_graph_rejections(self):
         for smiles in ('CC.O','CC(O)F','FC=CCl','CB(O)O'):

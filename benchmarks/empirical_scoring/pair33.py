@@ -6,6 +6,33 @@ from screen32 import load, save
 from frozen24 import read, sha
 
 
+def validate_trials(trials, joint=None):
+    def index(rows):
+        by_id = {(r['target'], r['seed'], r['arm']): r for r in rows}
+        if len(by_id) != len(rows):
+            raise ValueError('duplicate target/seed/arm')
+        return by_id
+
+    original = index(trials)
+    checked = index(joint) if joint is not None else original
+    if checked.keys() != original.keys():
+        raise ValueError('PB check roster drift')
+    for key, row in checked.items():
+        if not original[key].items() <= row.items():
+            raise ValueError(f'{key}: PB check changed a docking trial')
+        hits = [row[f'top{k}'] for k in (1, 3, 9)]
+        rmsd = float(row['rmsd'])
+        if (not np.isfinite(rmsd) or rmsd < 0 or hits != sorted(hits)
+                or not set(hits) <= {'0', '1'} or (hits[0] == '1') != (rmsd <= 2)):
+            raise ValueError(f'{key}: inconsistent hit metrics')
+        if joint is not None:
+            valid = row['valid']
+            expected = '1' if valid == hits[0] == '1' else '0'
+            if (valid not in ('0', '1') or row['joint'] != expected
+                    or bool(row['failed']) != (valid == '0')):
+                raise ValueError(f'{key}: inconsistent PB check or joint hit')
+
+
 def main(work,out):
     if not __debug__:
         raise RuntimeError('assertions required')
@@ -26,7 +53,10 @@ def main(work,out):
             if name in ('panel','pb2'):
                 roster.extend(dict(group=name,**r) for r in table)
             ids.extend(t['target'] for t in table)
-            entries = load(path/('joint.csv' if name=='pb2' else 'trials.csv'))
+            docking = load(path/'trials.csv')
+            checks = load(path/'joint.csv') if name=='pb2' else None
+            validate_trials(docking, checks)
+            entries = checks if checks is not None else docking
             assert len(entries)==10*len(eligible)
             assert {(r['target'],int(r['seed']),r['arm']) for r in entries}=={(t,s,a) for t in eligible for s in range(42,47) for a in ('single','multi')}
             assert all(int(r['mc_proposals_completed'])==30*int(r['chains_completed']) and 0<int(r['chains_completed'])<=1024 for r in entries)

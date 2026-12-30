@@ -22,6 +22,18 @@ After coverage replay found PB2 10/11 Top9 losses still contained a hit among th
 
 **Fixed pose strain:** `data/local/quality33/strain2` used 6,435 native poses and checked SDF serial maps and heavy xyz against the Q26 sources. First pass omitted 225 poses with stereo-defining H. Corrected by carrying those H through the heavy-coordinate update and validating stereo before and after force-field relaxation. 6,298 successful energies; 135 Panel poses on nine legacy inputs rejected by RDKit valence/kekulization or state checks, two isolated relaxations did not converge. No charge invention. An incomplete triple receives unchanged MS3 for all candidates. Complete PB2/Panel slots 1,538/1,540 and 560/605. Full PB2/Panel symmetry Top1 hits: MS3 890/371, bounded strain 884/371, linear strain 857/376, centered bounded 873/378. PB2 Joint1 862/856/829/845 respectively. Large common strain offsets saturate tanh; centering did not fix transfer. On 305 complete slots with a sampled free-state reference, subtracting a shared reference did not change any linear energy ordering. No scoring adoption.
 
+### CH84–95 replay controls
+
+`pair33.py` now joins PB checks by target, seed and arm, preserving every
+original docking column including winner, candidate and effort. It rejects
+duplicate, missing or changed trials, inconsistent nested hits, nonfinite RMSD,
+and Joint1 not equal to the **same winner's** Top1 and PB-valid conjunction.
+A corrupted nonhit with `joint=1` and one evaluation previously passed.
+`check33.py` rechecked 840 + 2,170 + 1,260 archived tasks and reproduced the
+verification CSV; all four paired tables also replayed byte-for-byte. This
+checks archived outcomes, not a fresh PB calculation, new GPU run or blind
+validation. Do not transfer the later PB308 leakage subset across preparations.
+
 ### Matched-limit CUDA pilot
 
 Seed schedules 42–46 plus 1,000 times stream number. Same requested chains 4×256, local 128, MC 30, ordered OPT00, 4×20 G1 candidates then common 2 Å greedy direct heavy diversity. First stream is shared: seven unique tasks, not eight, per pair. Numerical effort is close, **not identical**; changing conformer changes the input digest and may change initialization streams. Rigid and flexible geometry can change together. These are not the original crystal starts. All 4,270 unique measured tasks passed native local winner graph, stereo, serial, coordinate and input checks. Three 5-task warmups excluded. No throughput conclusion.
