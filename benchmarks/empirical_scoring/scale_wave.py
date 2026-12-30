@@ -1,10 +1,13 @@
 """Cold-process, distinct ligand qualification using the existing P9 runner and Speed55 reader."""
 import argparse
 import csv
+import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import statistics
+import struct
 import subprocess
 import threading
 import time
@@ -33,11 +36,19 @@ def journal_check(path, ids):
     finished = set()
     peak = 0
     finalized = False
-    with path.open() as stream:
+    # Match journal.rs::frame byte-for-byte, including the final LF. Re-encoding
+    # parsed JSON could mask altered whitespace, escapes or a torn last record.
+    previous = '0' * 64
+    with path.open('rb') as stream:
         for seq,line in enumerate(stream):
-            obj = json.loads(line)
-            require(obj['sequence']==seq,'journal gap')
-            event = obj['event']
+            prefix, marker, suffix = line.partition(b',"event":')
+            require(marker and suffix.endswith(b'}\n'), f'incomplete journal frame {seq}')
+            raw = suffix[:-2]
+            digest = hashlib.sha256(f'{previous}:{seq}:'.encode() + raw).hexdigest()
+            expected = f'{{"previous_sha256":"{previous}","sequence":{seq},"sha256":"{digest}"'
+            require(prefix == expected.encode(), f'journal digest or sequence mismatch at {seq}')
+            previous = digest
+            event = json.loads(raw)
             kind = event['kind']
             if seq==0:
                 require(kind=='header','missing header')
@@ -45,6 +56,12 @@ def journal_check(path, ids):
             require(not finalized,'events after finalization')
             if kind=='finalized':
                 require(not pending and finished==ids and event['failed']==0,'invalid finalization')
+                artifacts = event['artifacts']
+                require(sorted(a['name'] for a in artifacts) == ['batch_manifest.json', 'batch_summary.tsv'],
+                        'unexpected finalized batch artifacts')
+                for artifact in artifacts:
+                    require(sha(path.parent/artifact['name']) == artifact['sha256'], 'batch artifact drift')
+                require(sha(path.parent/'results.parquet') == event['dataset_sha256'], 'published DB drift')
                 finalized = True
                 continue
             key = event['task_id']
@@ -92,7 +109,12 @@ def verify_readback(lines, manifest):
     parsed = by_task(('\n'.join(lines)+'\n').encode(), [r['task_id'] for r in tasks])
     for r in tasks:
         bits, modes, calls, *hashes, effort = parsed[r['task_id']].split('\t')
-        require(len(bits)==16 and all(len(s)==64 for s in hashes), 'result digest shape')
+        require(re.fullmatch('[0-9a-f]{16}', bits) and
+                all(re.fullmatch('[0-9a-f]{64}', s) for s in hashes), 'result digest shape')
+        score, = struct.unpack('>d', bytes.fromhex(bits))
+        # The summary is rounded to six decimals, the DB retains the FP64 score.
+        require(math.isfinite(score) and abs(score - r['best_reported_score']) <= 5.001e-7,
+                'nonfinite or inconsistent rank one score')
         metrics = json.loads(effort)
         require(int(calls)==r['total_evaluations']==metrics['total_evaluations'] and
                 int(modes)==r['modes_written']==metrics['num_modes_written'] and

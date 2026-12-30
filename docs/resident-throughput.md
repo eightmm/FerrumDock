@@ -90,6 +90,19 @@ checked 51,000 task rows (repeated inputs), 153,000 stored modes and
 fields. Their executable and PTX fingerprints matched, but **none** passes
 the clean revision gate. This was not a new performance measurement.
 
+The cold scale reader also verifies every original journal frame against
+`journal.rs::frame` (including the final LF), not merely its parsed state
+transitions. The finalized event must bind `batch_summary.tsv`,
+`batch_manifest.json` and `results.parquet`. Readback checks hexadecimal
+artifact digests and a finite FP64 rank-one score against the six-decimal
+summary. These are offline integrity checks, not signatures of origin.
+The fresh-run verifier still rejects retries and missing finalization; a
+recoverable torn in-flight journal is not a finished benchmark. Replay of
+the same 42 archives verified 153,084 frames. A separate historical
+`ce142677` 100k overlap replay passed journal, DB and rank-one readback
+(peak 32 open tasks, 300,000 stored poses, 204,467,451,175 evaluations).
+No runtime or timing change.
+
 **Snapshot traffic and retry contract.** `McChunkResult::include_current`
 distinguishes actual current poses from placeholders. For `n` active chains
 and `t` torsions per ligand, inferred snapshot D2H is `n*(184+8*t)` bytes

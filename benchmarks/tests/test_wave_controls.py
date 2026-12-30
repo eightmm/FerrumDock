@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -430,10 +431,15 @@ class WaveControls(unittest.TestCase):
         for i, task in enumerate(tasks):
             self.assertEqual(Path(task['box_json']).parent, Path(task['receptor']).parent)
             self.assertEqual((task['task_id'], task['ligand_row'], task['seed']), (str(i), i, 42))
-        manifest = dict(tasks=[dict(task_id='a', total_evaluations=10, modes_written=3)])
+        manifest = dict(tasks=[dict(task_id='a', total_evaluations=10, modes_written=3, best_reported_score=0.0)])
         effort = dict(num_modes_requested=9, num_modes_written=3, total_evaluations=10, chains_requested=1024)
         prefix = '\t'.join(['a', '0'*16, '3', '10', *(['a'*64]*3), ''])
         verify_readback([prefix + json.dumps(effort)], manifest)
+        for corrupt in [prefix.replace('0'*16, bits) for bits in ('g'*16, '7ff8000000000000',
+                                                                   '7ff0000000000000', '3ff0000000000000')] + [
+                prefix.replace('a'*64, 'z'*64, 1)]:
+            with self.assertRaises(ValueError):
+                verify_readback([corrupt + json.dumps(effort)], manifest)
         for k in effort:
             with self.assertRaises(ValueError):
                 verify_readback([prefix + json.dumps({**effort, k: 0})], manifest)
@@ -441,12 +447,40 @@ class WaveControls(unittest.TestCase):
     def test_journal_completion_is_required_and_terminal(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root)/'journal.jsonl'
+            outputs = ['results.parquet', 'batch_manifest.json', 'batch_summary.tsv']
+            for name in outputs:
+                (path.parent/name).write_bytes(name.encode())
             def write(kinds):
-                path.write_text(''.join(json.dumps(dict(sequence=i, event=dict(kind=k, task_id='x',
-                    attempt=1, failed=0)))+'\n' for i,k in enumerate(kinds)))
+                previous = '0'*64
+                with path.open('wb') as stream:
+                    for i,k in enumerate(kinds):
+                        event = dict(kind=k, task_id='x', attempt=1, failed=0)
+                        if k == 'finalized':
+                            event.update(dataset_sha256=digest(path.parent/outputs[0]),
+                                         artifacts=[dict(name=n, sha256=digest(path.parent/n)) for n in outputs[1:]])
+                        raw = json.dumps(event, separators=(',', ':'))
+                        value = hashlib.sha256(f'{previous}:{i}:{raw}'.encode()).hexdigest()
+                        record = dict(previous_sha256=previous, sequence=i, sha256=value, event=event)
+                        stream.write((json.dumps(record, separators=(',', ':'))+'\n').encode())
+                        previous = value
             good = ['header', 'intent', 'observed', 'db_commit', 'finalized']
             write(good)
             self.assertEqual(journal_check(path, {'x'}), 1)
+            original = path.read_bytes()
+            for damaged in (original[:-1], original.replace(b'\n', b'\r\n'),
+                            original.replace(b'"failed":0', b'"failed":1', 1),
+                            original.replace(b'"sha256":"', b'"sha256":"0', 1),
+                            original.replace(b'"previous_sha256":"0', b'"previous_sha256":"1', 1)):
+                path.write_bytes(damaged)
+                with self.assertRaises(ValueError):
+                    journal_check(path, {'x'})
+            path.write_bytes(original)
+            for name in outputs:
+                output = path.parent/name
+                output.write_bytes(b'corrupt')
+                with self.assertRaises(ValueError):
+                    journal_check(path, {'x'})
+                output.write_bytes(name.encode())
             for bad in [good[:-1], good + ['finalized'], good[:2] + good[3:], good[:4]+good[3:]]:
                 write(bad)
                 with self.assertRaises(ValueError):
