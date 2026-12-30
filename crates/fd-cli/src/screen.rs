@@ -3018,8 +3018,12 @@ fn drive_loop(
                 .max(pipeline.resources().host_bytes);
         }
     };
+    let continuous_mode = cfg.backend == BackendKind::Cuda
+        && cfg.resident_mc
+        && !cfg.ragged_mc
+        && !matches!(cfg.trial, crate::dock::ResidentTrial::Standard);
     let config = PipelineConfig {
-        target_batch: cfg.max_inflight,
+        target_batch: if continuous_mode { 1 } else { cfg.max_inflight },
         max_wait: 0,
         host_items: cfg.max_inflight,
         host_bytes,
@@ -3037,6 +3041,7 @@ fn drive_loop(
         trial: cfg.trial,
         ..Default::default()
     };
+    let max_active_slots = wave_items.clamp(1, resident_pool.stream_width());
     let device_slots = if cfg.backend == BackendKind::Cuda && cfg.resident_mc && !cfg.ragged_mc {
         cfg.max_inflight.clamp(1, resident_pool.staging_limit())
     } else {
@@ -3087,6 +3092,27 @@ fn drive_loop(
     let mut now = 0_u64;
     let mut closed = false;
     let mut idle_rounds = 0;
+    struct ActiveContinuousTicket {
+        ticket: fd_optim::streaming::BatchTicket,
+        grid: Rc<DockGrid>,
+        miss: bool,
+    }
+    struct CompletedContinuous {
+        ticket: fd_optim::streaming::BatchTicket,
+        grid: Rc<DockGrid>,
+        attempt: TaskAttempt,
+        run: SearchRun,
+        cache: Cache,
+    }
+    let mut continuous_tickets: BTreeMap<usize, ActiveContinuousTicket> = BTreeMap::new();
+    let mut deferred_launch: VecDeque<ActiveContinuousTicket> = VecDeque::new();
+    let mut completed_observe: Vec<CompletedContinuous> = Vec::new();
+    // Declared before `overlap` so `overlap` stops first, then `continuous`
+    // drains every active CUDA stream before `continuous_tickets`, `grids` and
+    // `session` are dropped.
+    let mut continuous =
+        continuous_mode.then(|| crate::dock::ContinuousResident::new(max_active_slots));
+    let db_wave = cfg.db_requested && cfg.journal.is_some();
     // Declared last so it drops first: any error return stops the worker before
     // the pipeline and workspaces are torn down.
     let mut overlap = overlap;
@@ -3232,6 +3258,11 @@ fn drive_loop(
                 }
             }
             stats.waves.observe(cfg, &pipeline, &resident_pool, false);
+            // In continuous resident mode, dispatch and launch each admitted
+            // task immediately so the GPU executes task 0 while task 1 prepares.
+            if continuous_mode && progress {
+                break;
+            }
         }
 
         // Issue permits before the search, so verification overlaps it.
@@ -3244,7 +3275,7 @@ fn drive_loop(
                 }
                 if live.len() + writer.len() + held < cfg.max_inflight {
                     overlap.permit();
-                } else if writer.len() > 0 {
+                } else if writer.len() > 0 && continuous.as_ref().is_none_or(|c| c.is_empty()) {
                     // No permit can be issued during the search, so wait for
                     // pending outputs to sync and return their credits.
                     progress |= writer.drain(&mut pipeline, &mut records, (cfg, tasks), true)?;
@@ -3285,19 +3316,280 @@ fn drive_loop(
             }
         }
 
-        // C. Drain all ready batches before any grid is loaded, so a load
-        // never evicts a grid that a ready task is about to use. Loop until no
-        // dispatchable batch remains (serial slots=1 paths also drain all
-        // remaining ready batches on a resident grid before Step D).
-        loop {
-            let mut ready_tickets = Vec::new();
-            while let Some(ticket) = (if cfg.ragged_mc || cfg.auto_ragged {
-                pipeline.dispatch_mixed_shapes(now)
-            } else {
-                pipeline.dispatch(now)
-            })
-            .map_err(|e| pipe_err("dispatch", e))?
-            {
+        // C. Continuous resident slot refill or legacy batch-wave dispatch.
+        if let Some(cont) = continuous.as_mut() {
+            let total_resident_grid_bytes: u64 = resident_grid_bytes.values().copied().sum();
+            let total_ws_budget_bytes = cfg
+                .device_budget_bytes
+                .saturating_sub(total_resident_grid_bytes);
+
+            let settle_continuous = |res: crate::dock::ContinuousTaskResult,
+                                     continuous_tickets: &mut BTreeMap<
+                usize,
+                ActiveContinuousTicket,
+            >,
+                                     completed_observe: &mut Vec<CompletedContinuous>,
+                                     live: &mut BTreeMap<usize, Live>,
+                                     pipeline: &mut StreamingPipeline,
+                                     records: &mut [Option<TaskRecord>],
+                                     stats: &mut Stats|
+             -> Result<(), (u8, String)> {
+                let active_ticket =
+                    continuous_tickets.remove(&res.task_index).ok_or_else(|| {
+                        exec_err("missing active ticket for continuous resident task")
+                    })?;
+                let attempt = active_ticket.ticket.tasks[0];
+                let (cache, charge) = grid_access(stats, active_ticket.miss, &active_ticket.grid);
+                match res.outcome {
+                    Ok(run) => {
+                        stats.packed_tasks += 1;
+                        completed_observe.push(CompletedContinuous {
+                            ticket: active_ticket.ticket,
+                            grid: active_ticket.grid,
+                            attempt,
+                            run,
+                            cache,
+                        });
+                    }
+                    Err(failure) => {
+                        let task = &tasks[res.task_index];
+                        let entry = live.remove(&res.task_index).ok_or_else(|| {
+                            exec_err("missing live payload for failed continuous task")
+                        })?;
+                        let search_ms = failure.search_ms;
+                        let mut record =
+                            TaskRecord::failed(&task.id, "search", failure.message.clone(), cache);
+                        record.attempts = 1;
+                        record.total_evaluations = failure.total_evaluations;
+                        record.evaluations_complete = failure.evaluations_complete;
+                        if !record.evaluations_complete {
+                            record
+                                .message
+                                .push_str(" (reported evaluation count is a lower bound)");
+                        }
+                        record.ligand_atoms = Some(entry.ligand_atoms);
+                        record.torsions = Some(entry.torsions);
+                        record.ligand_bucket = entry.ligand_bucket;
+                        record.prepare_ms = entry.prepared.prepare_ms();
+                        record.grid_build_ms = charge.build_ms;
+                        record.search_ms = search_ms;
+                        record.cuda_timings =
+                            (cfg.backend == BackendKind::Cuda).then_some(CudaTaskTimings {
+                                kernel_ms: failure.cuda_kernel_ms,
+                                htod_ms: failure.cuda_htod_ms,
+                                dtoh_ms: failure.cuda_dtoh_ms,
+                                grid_kernel_ms: charge.kernel_ms,
+                            });
+                        record.total_ms =
+                            failed_search_total_ms(record.prepare_ms, charge.build_ms, search_ms);
+                        commit_record(cfg, task, &mut records[res.task_index], record)?;
+                        let _ = pipeline
+                            .complete_batch(
+                                active_ticket.ticket.id,
+                                BatchOutcome::Finished(vec![(
+                                    attempt.id,
+                                    attempt.attempt,
+                                    Err(Failure::Toolkit),
+                                )]),
+                            )
+                            .map_err(|e| pipe_err("complete_batch", e))?;
+                    }
+                }
+                Ok(())
+            };
+
+            let flush_completed = |completed_observe: &mut Vec<CompletedContinuous>,
+                                   live: &mut BTreeMap<usize, Live>,
+                                   pipeline: &mut StreamingPipeline,
+                                   writer: &mut OutputQueue,
+                                   records: &mut [Option<TaskRecord>],
+                                   stats: &mut Stats|
+             -> Result<bool, (u8, String)> {
+                if completed_observe.is_empty() {
+                    return Ok(false);
+                }
+                if db_wave {
+                    screen_journal::observe(
+                        cfg,
+                        completed_observe.iter().map(|item| {
+                            (
+                                &tasks[item.attempt.id.0 as usize],
+                                item.run.total_evaluations(),
+                            )
+                        }),
+                    )?;
+                }
+                for item in completed_observe.drain(..) {
+                    let index = item.attempt.id.0 as usize;
+                    if cfg.profile_stages {
+                        if let Some(elapsed) = live[&index].prepared.resident_candidate_time() {
+                            *stats
+                                .stage_profile
+                                .entry("resident_candidate_selection")
+                                .or_default() += elapsed;
+                        }
+                    }
+                    let writes = pipeline
+                        .complete_batch(
+                            item.ticket.id,
+                            BatchOutcome::Finished(vec![(
+                                item.attempt.id,
+                                item.attempt.attempt,
+                                Ok(()),
+                            )]),
+                        )
+                        .map_err(|e| pipe_err("complete_batch", e))?;
+                    if let Some(attempt) = writes.into_iter().next() {
+                        let idx = attempt.id.0 as usize;
+                        let entry = live.remove(&idx).ok_or_else(|| {
+                            exec_err("missing prepared payload for continuous output ticket")
+                        })?;
+                        if !db_wave {
+                            screen_journal::observe(
+                                cfg,
+                                std::iter::once((&tasks[idx], item.run.total_evaluations())),
+                            )?;
+                        }
+                        let prior = screen_journal::prior_attempts(cfg, &tasks[idx])?;
+                        let job = WriteJob {
+                            database: if let Some(db) = cfg.result_db.as_ref() {
+                                Some((
+                                    WriteDb::Text(Arc::clone(db)),
+                                    cfg.store_modes.unwrap_or(usize::MAX),
+                                    cfg.store_energy_window,
+                                ))
+                            } else {
+                                cfg.result_db_dof.as_ref().map(|db| {
+                                    (
+                                        WriteDb::Dof(Arc::clone(db)),
+                                        cfg.store_modes.unwrap_or(usize::MAX),
+                                        cfg.store_energy_window,
+                                    )
+                                })
+                            },
+                            parquet: cfg
+                                .parquet_preview
+                                .as_ref()
+                                .map(|preview| (Arc::clone(preview), tasks[idx].ordinal, prior)),
+                            attempt,
+                            id: tasks[idx].id.clone(),
+                            prepared: entry.prepared,
+                            run: item.run,
+                            cache: item.cache,
+                            grid_nodes: item.grid.nodes(),
+                            backend: cfg.backend,
+                            ligand_atoms: entry.ligand_atoms,
+                            torsions: entry.torsions,
+                            ligand_bucket: entry.ligand_bucket,
+                            refine_direct: cfg.refine_direct,
+                            refine_selection: cfg.refine_selection,
+                            profile_submitted: cfg.profile_stages.then(Instant::now),
+                            claim_output_dir: cfg.parallel_output,
+                        };
+                        writer.submit(job, pipeline, records, (cfg, tasks))?;
+                    }
+                }
+                writer.drain(pipeline, records, (cfg, tasks), false)
+            };
+
+            let try_admit = |item: ActiveContinuousTicket,
+                             cont: &mut crate::dock::ContinuousResident,
+                             continuous_tickets: &mut BTreeMap<usize, ActiveContinuousTicket>,
+                             deferred_launch: &mut VecDeque<ActiveContinuousTicket>,
+                             completed_observe: &mut Vec<CompletedContinuous>,
+                             live: &mut BTreeMap<usize, Live>,
+                             pipeline: &mut StreamingPipeline,
+                             records: &mut [Option<TaskRecord>],
+                             stats: &mut Stats,
+                             resident_pool: &mut crate::dock::ResidentPool|
+             -> Result<(), (u8, String)> {
+                let attempt = item.ticket.tasks[0];
+                let index = attempt.id.0 as usize;
+                let entry = &live[&index];
+                let gpu_grid = item.grid.gpu_grid().expect("cuda screen has gpu grid");
+                let first_charge = if item.miss {
+                    item.grid.charge
+                } else {
+                    GridCharge::default()
+                };
+                let group_budget_bytes = cfg.device_budget_bytes.saturating_sub(entry.grid_bytes);
+                match cont.admit_task(
+                    index,
+                    &entry.prepared,
+                    gpu_grid,
+                    first_charge,
+                    group_budget_bytes,
+                    total_ws_budget_bytes,
+                    resident_pool,
+                ) {
+                    crate::dock::ContinuousAdmit::Launched => {
+                        stats.packed_launches += 1;
+                        stats.workspace_reuses += std::mem::take(&mut resident_pool.hits);
+                        stats.workspace_oom_splits +=
+                            std::mem::take(&mut resident_pool.workspace_oom_splits);
+                        stats.peak_pending = stats.peak_pending.max(resident_pool.peak_pending);
+                        stats.peak_workspace_bytes = stats
+                            .peak_workspace_bytes
+                            .max(resident_pool.peak_workspace_bytes);
+                        stats.ready_bypasses += std::mem::take(&mut resident_pool.bypasses);
+                        continuous_tickets.insert(index, item);
+                    }
+                    crate::dock::ContinuousAdmit::DeferredOom => {
+                        stats.workspace_oom_splits +=
+                            std::mem::take(&mut resident_pool.workspace_oom_splits);
+                        deferred_launch.push_back(item);
+                    }
+                    crate::dock::ContinuousAdmit::Failed(failure) => {
+                        continuous_tickets.insert(index, item);
+                        settle_continuous(
+                            crate::dock::ContinuousTaskResult {
+                                task_index: index,
+                                outcome: Err(failure),
+                            },
+                            continuous_tickets,
+                            completed_observe,
+                            live,
+                            pipeline,
+                            records,
+                            stats,
+                        )?;
+                    }
+                }
+                Ok(())
+            };
+
+            // Retry any OOM-deferred launches before admitting new tickets.
+            while cont.active_len() < max_active_slots {
+                let Some(item) = deferred_launch.pop_front() else {
+                    break;
+                };
+                let before = deferred_launch.len();
+                try_admit(
+                    item,
+                    cont,
+                    &mut continuous_tickets,
+                    &mut deferred_launch,
+                    &mut completed_observe,
+                    &mut live,
+                    &mut pipeline,
+                    &mut records,
+                    &mut stats,
+                    &mut resident_pool,
+                )?;
+                progress = true;
+                if deferred_launch.len() > before {
+                    break;
+                }
+            }
+
+            // Dispatch any ready 1-task tickets and launch Round 0 immediately.
+            while cont.active_len() + deferred_launch.len() < max_active_slots {
+                let Some(ticket) = pipeline
+                    .dispatch(now)
+                    .map_err(|e| pipe_err("dispatch", e))?
+                else {
+                    break;
+                };
                 observe_host_peak(&mut stats, &pipeline);
                 progress = true;
                 now += 1;
@@ -3305,6 +3597,7 @@ fn drive_loop(
                 stats.max_batch_tasks = stats.max_batch_tasks.max(ticket.tasks.len());
                 stats.grid_evictions += ticket.evicted_grids.len();
                 if !ticket.evicted_grids.is_empty() {
+                    cont.flush_pending_drop(&mut resident_pool);
                     resident_pool.clear_idle("resident_drop_eviction");
                 }
                 for key in &ticket.evicted_grids {
@@ -3312,363 +3605,522 @@ fn drive_loop(
                     resident_grid_bytes.remove(key);
                     fresh.remove(key);
                 }
-                ready_tickets.push(ticket);
-            }
-
-            stats.waves.observe(cfg, &pipeline, &resident_pool, false);
-            if ready_tickets.is_empty() {
-                break;
-            }
-            let mut ticket_grids: Vec<Rc<DockGrid>> = Vec::with_capacity(ready_tickets.len());
-            let mut ticket_misses: Vec<bool> = Vec::with_capacity(ready_tickets.len());
-            for ticket in &ready_tickets {
                 let grid = grids.get(&ticket.grid_key).cloned().ok_or_else(|| {
                     exec_err("pipeline dispatched a batch whose grid is not resident")
                 })?;
-                ticket_grids.push(grid);
-                ticket_misses.push(fresh.remove(&ticket.grid_key));
+                let miss = fresh.remove(&ticket.grid_key);
+                let item = ActiveContinuousTicket { ticket, grid, miss };
+                try_admit(
+                    item,
+                    cont,
+                    &mut continuous_tickets,
+                    &mut deferred_launch,
+                    &mut completed_observe,
+                    &mut live,
+                    &mut pipeline,
+                    &mut records,
+                    &mut stats,
+                    &mut resident_pool,
+                )?;
             }
 
-            let mut sink = SearchSink {
-                cfg,
-                tasks,
-                records: &mut records,
-                runs: ready_tickets.iter().map(|_| BTreeMap::new()).collect(),
-                acks: ready_tickets
-                    .iter()
-                    .map(|t| Vec::with_capacity(t.tasks.len()))
-                    .collect(),
-            };
+            let no_more_refill =
+                pending.is_empty() && deferred.is_none() && deferred_launch.is_empty();
+            // Non-blocking advance of any chunks already finished on the GPU.
+            let done_ready = cont.poll_ready(
+                |idx| &live[&idx].prepared,
+                |idx| {
+                    continuous_tickets[&idx]
+                        .grid
+                        .gpu_grid()
+                        .expect("cuda screen has gpu grid")
+                },
+                total_ws_budget_bytes,
+                no_more_refill,
+                &mut resident_pool,
+            );
+            for done in done_ready {
+                progress = true;
+                settle_continuous(
+                    done,
+                    &mut continuous_tickets,
+                    &mut completed_observe,
+                    &mut live,
+                    &mut pipeline,
+                    &mut records,
+                    &mut stats,
+                )?;
+            }
+            stats.peak_pending = stats.peak_pending.max(resident_pool.peak_pending);
+            stats.peak_workspace_bytes = stats
+                .peak_workspace_bytes
+                .max(resident_pool.peak_workspace_bytes);
+            stats.ready_bypasses += std::mem::take(&mut resident_pool.bypasses);
 
-            if cfg.backend == BackendKind::Cuda && cfg.resident_mc && !cfg.ragged_mc {
-                struct TicketGroupMeta<'a> {
-                    ticket_pos: usize,
-                    attempts: Vec<&'a TaskAttempt>,
-                    first_miss: bool,
+            let observe_batch = 8.min(wave_items.max(1));
+            let should_flush = !completed_observe.is_empty()
+                && (!db_wave
+                    || completed_observe.len() >= observe_batch
+                    || no_more_refill
+                    || cont.is_empty());
+            if should_flush {
+                progress |= flush_completed(
+                    &mut completed_observe,
+                    &mut live,
+                    &mut pipeline,
+                    writer,
+                    &mut records,
+                    &mut stats,
+                )?;
+            }
+
+            let can_admit_more = !pending.is_empty()
+                && deferred.is_none()
+                && live.len() < wave_items
+                && (live.len() + writer.len() < cfg.max_inflight
+                    || overlap
+                        .as_ref()
+                        .is_some_and(|o| pending.front().is_some_and(|&idx| o.issued() > idx)));
+            let need_wait = cont.has_pending()
+                && (cont.active_len() >= max_active_slots
+                    || !can_admit_more
+                    || !deferred_launch.is_empty());
+            if need_wait {
+                progress = true;
+                if let Some(done) = cont.wait_one(
+                    |idx| &live[&idx].prepared,
+                    |idx| {
+                        continuous_tickets[&idx]
+                            .grid
+                            .gpu_grid()
+                            .expect("cuda screen has gpu grid")
+                    },
+                    total_ws_budget_bytes,
+                    no_more_refill,
+                    &mut resident_pool,
+                ) {
+                    settle_continuous(
+                        done,
+                        &mut continuous_tickets,
+                        &mut completed_observe,
+                        &mut live,
+                        &mut pipeline,
+                        &mut records,
+                        &mut stats,
+                    )?;
                 }
-                let mut group_metas: Vec<TicketGroupMeta<'_>> = Vec::new();
-                for (ticket_pos, ticket) in ready_tickets.iter().enumerate() {
-                    let mut first_of_miss = ticket_misses[ticket_pos];
-                    let mut grouped_order: Vec<HomogeneousBatchKey> = Vec::new();
-                    let mut groups: BTreeMap<HomogeneousBatchKey, Vec<&TaskAttempt>> =
-                        BTreeMap::new();
-                    for attempt in &ticket.tasks {
-                        let index = attempt.id.0 as usize;
-                        let key = live[&index].prepared.homogeneous_batch_key();
-                        if !groups.contains_key(&key) {
-                            grouped_order.push(key.clone());
-                        }
-                        groups.entry(key).or_default().push(attempt);
+                stats.peak_pending = stats.peak_pending.max(resident_pool.peak_pending);
+                stats.peak_workspace_bytes = stats
+                    .peak_workspace_bytes
+                    .max(resident_pool.peak_workspace_bytes);
+                stats.ready_bypasses += std::mem::take(&mut resident_pool.bypasses);
+                let flush_after = !completed_observe.is_empty()
+                    && (!db_wave
+                        || completed_observe.len() >= observe_batch
+                        || no_more_refill
+                        || cont.is_empty());
+                if flush_after {
+                    progress |= flush_completed(
+                        &mut completed_observe,
+                        &mut live,
+                        &mut pipeline,
+                        writer,
+                        &mut records,
+                        &mut stats,
+                    )?;
+                }
+            }
+            stats.waves.observe(cfg, &pipeline, &resident_pool, false);
+        } else {
+            // Drain all ready batches before any grid is loaded, so a load
+            // never evicts a grid that a ready task is about to use. Loop until no
+            // dispatchable batch remains (serial slots=1 paths also drain all
+            // remaining ready batches on a resident grid before Step D).
+            loop {
+                let mut ready_tickets = Vec::new();
+                while let Some(ticket) = (if cfg.ragged_mc || cfg.auto_ragged {
+                    pipeline.dispatch_mixed_shapes(now)
+                } else {
+                    pipeline.dispatch(now)
+                })
+                .map_err(|e| pipe_err("dispatch", e))?
+                {
+                    observe_host_peak(&mut stats, &pipeline);
+                    progress = true;
+                    now += 1;
+                    stats.batches += 1;
+                    stats.max_batch_tasks = stats.max_batch_tasks.max(ticket.tasks.len());
+                    stats.grid_evictions += ticket.evicted_grids.len();
+                    if !ticket.evicted_grids.is_empty() {
+                        resident_pool.clear_idle("resident_drop_eviction");
                     }
-                    for key in grouped_order {
-                        let attempts = groups.remove(&key).expect("group key present");
-                        let first_miss = std::mem::take(&mut first_of_miss);
-                        group_metas.push(TicketGroupMeta {
-                            ticket_pos,
-                            attempts,
-                            first_miss,
-                        });
+                    for key in &ticket.evicted_grids {
+                        grids.remove(key);
+                        resident_grid_bytes.remove(key);
+                        fresh.remove(key);
                     }
+                    ready_tickets.push(ticket);
                 }
 
-                let use_concurrent_wave =
-                    !matches!(cfg.trial, crate::dock::ResidentTrial::Standard)
-                        || group_metas.len() >= 2
-                        || group_metas.iter().any(|g| g.attempts.len() >= 2);
-                if use_concurrent_wave {
-                    let total_resident_grid_bytes: u64 =
-                        resident_grid_bytes.values().copied().sum();
-                    let total_ws_budget_bytes = cfg
-                        .device_budget_bytes
-                        .saturating_sub(total_resident_grid_bytes);
-                    let group_inputs: Vec<ResidentGroupInput<'_>> = group_metas
+                stats.waves.observe(cfg, &pipeline, &resident_pool, false);
+                if ready_tickets.is_empty() {
+                    break;
+                }
+                let mut ticket_grids: Vec<Rc<DockGrid>> = Vec::with_capacity(ready_tickets.len());
+                let mut ticket_misses: Vec<bool> = Vec::with_capacity(ready_tickets.len());
+                for ticket in &ready_tickets {
+                    let grid = grids.get(&ticket.grid_key).cloned().ok_or_else(|| {
+                        exec_err("pipeline dispatched a batch whose grid is not resident")
+                    })?;
+                    ticket_grids.push(grid);
+                    ticket_misses.push(fresh.remove(&ticket.grid_key));
+                }
+
+                let mut sink = SearchSink {
+                    cfg,
+                    tasks,
+                    records: &mut records,
+                    runs: ready_tickets.iter().map(|_| BTreeMap::new()).collect(),
+                    acks: ready_tickets
                         .iter()
-                        .map(|g| {
-                            let grid = &ticket_grids[g.ticket_pos];
-                            let gpu_grid = grid.gpu_grid().expect("cuda screen has gpu grid");
-                            let first_charge = if g.first_miss {
-                                grid.charge
-                            } else {
-                                GridCharge::default()
-                            };
-                            let first_idx = g.attempts[0].id.0 as usize;
-                            let group_budget_bytes = cfg
-                                .device_budget_bytes
-                                .saturating_sub(live[&first_idx].grid_bytes);
-                            let prep_refs = g
-                                .attempts
-                                .iter()
-                                .map(|a| (&live[&(a.id.0 as usize)].prepared).into())
-                                .collect();
-                            ResidentGroupInput {
-                                tasks: prep_refs,
-                                gpu_grid,
-                                first_charge,
-                                group_budget_bytes,
-                            }
-                        })
-                        .collect();
+                        .map(|t| Vec::with_capacity(t.tasks.len()))
+                        .collect(),
+                };
 
-                    let wave_start = Instant::now();
-                    if let Some(last) = resident_pool.last_return {
-                        *resident_pool
-                            .stages
-                            .entry("resident_between_calls")
-                            .or_default() += wave_start.duration_since(last);
+                if cfg.backend == BackendKind::Cuda && cfg.resident_mc && !cfg.ragged_mc {
+                    struct TicketGroupMeta<'a> {
+                        ticket_pos: usize,
+                        attempts: Vec<&'a TaskAttempt>,
+                        first_miss: bool,
                     }
-                    let (group_outcomes, launches) = PreparedDock::search_pooled_resident_groups(
-                        &group_inputs,
-                        total_ws_budget_bytes,
-                        &mut resident_pool,
-                    );
-                    resident_pool.last_return = cfg.profile_stages.then(Instant::now);
-                    stats.workspace_reuses += std::mem::take(&mut resident_pool.hits);
-                    stats.workspace_oom_splits +=
-                        std::mem::take(&mut resident_pool.workspace_oom_splits);
-                    stats.peak_pending = stats.peak_pending.max(resident_pool.peak_pending);
-                    stats.peak_workspace_bytes = stats
-                        .peak_workspace_bytes
-                        .max(resident_pool.peak_workspace_bytes);
-                    stats.slot_refills += std::mem::take(&mut resident_pool.refills);
-                    stats.ready_bypasses += std::mem::take(&mut resident_pool.bypasses);
-                    let wave_elapsed_ms = wave_start.elapsed().as_secs_f64() * 1000.0;
-                    let total_wave_tasks: usize =
-                        group_metas.iter().map(|g| g.attempts.len()).sum();
-                    let wave_inv = 1.0 / (total_wave_tasks.max(1) as f64);
-                    stats.packed_launches += launches;
-
-                    for (g, outcomes) in group_metas.into_iter().zip(group_outcomes) {
-                        let grid = &ticket_grids[g.ticket_pos];
-                        for (pos, (attempt, outcome)) in g.attempts.iter().zip(outcomes).enumerate()
-                        {
+                    let mut group_metas: Vec<TicketGroupMeta<'_>> = Vec::new();
+                    for (ticket_pos, ticket) in ready_tickets.iter().enumerate() {
+                        let mut first_of_miss = ticket_misses[ticket_pos];
+                        let mut grouped_order: Vec<HomogeneousBatchKey> = Vec::new();
+                        let mut groups: BTreeMap<HomogeneousBatchKey, Vec<&TaskAttempt>> =
+                            BTreeMap::new();
+                        for attempt in &ticket.tasks {
                             let index = attempt.id.0 as usize;
-                            let (cache, charge) =
-                                grid_access(&mut stats, g.first_miss && pos == 0, grid);
-                            if outcome.is_ok() {
-                                stats.packed_tasks += 1;
+                            let key = live[&index].prepared.homogeneous_batch_key();
+                            if !groups.contains_key(&key) {
+                                grouped_order.push(key.clone());
                             }
-                            sink.settle(
+                            groups.entry(key).or_default().push(attempt);
+                        }
+                        for key in grouped_order {
+                            let attempts = groups.remove(&key).expect("group key present");
+                            let first_miss = std::mem::take(&mut first_of_miss);
+                            group_metas.push(TicketGroupMeta {
+                                ticket_pos,
+                                attempts,
+                                first_miss,
+                            });
+                        }
+                    }
+
+                    let use_concurrent_wave =
+                        !matches!(cfg.trial, crate::dock::ResidentTrial::Standard)
+                            || group_metas.len() >= 2
+                            || group_metas.iter().any(|g| g.attempts.len() >= 2);
+                    if use_concurrent_wave {
+                        let total_resident_grid_bytes: u64 =
+                            resident_grid_bytes.values().copied().sum();
+                        let total_ws_budget_bytes = cfg
+                            .device_budget_bytes
+                            .saturating_sub(total_resident_grid_bytes);
+                        let group_inputs: Vec<ResidentGroupInput<'_>> = group_metas
+                            .iter()
+                            .map(|g| {
+                                let grid = &ticket_grids[g.ticket_pos];
+                                let gpu_grid = grid.gpu_grid().expect("cuda screen has gpu grid");
+                                let first_charge = if g.first_miss {
+                                    grid.charge
+                                } else {
+                                    GridCharge::default()
+                                };
+                                let first_idx = g.attempts[0].id.0 as usize;
+                                let group_budget_bytes = cfg
+                                    .device_budget_bytes
+                                    .saturating_sub(live[&first_idx].grid_bytes);
+                                let prep_refs = g
+                                    .attempts
+                                    .iter()
+                                    .map(|a| (&live[&(a.id.0 as usize)].prepared).into())
+                                    .collect();
+                                ResidentGroupInput {
+                                    tasks: prep_refs,
+                                    gpu_grid,
+                                    first_charge,
+                                    group_budget_bytes,
+                                }
+                            })
+                            .collect();
+
+                        let wave_start = Instant::now();
+                        if let Some(last) = resident_pool.last_return {
+                            *resident_pool
+                                .stages
+                                .entry("resident_between_calls")
+                                .or_default() += wave_start.duration_since(last);
+                        }
+                        let (group_outcomes, launches) =
+                            PreparedDock::search_pooled_resident_groups(
+                                &group_inputs,
+                                total_ws_budget_bytes,
+                                &mut resident_pool,
+                            );
+                        resident_pool.last_return = cfg.profile_stages.then(Instant::now);
+                        stats.workspace_reuses += std::mem::take(&mut resident_pool.hits);
+                        stats.workspace_oom_splits +=
+                            std::mem::take(&mut resident_pool.workspace_oom_splits);
+                        stats.peak_pending = stats.peak_pending.max(resident_pool.peak_pending);
+                        stats.peak_workspace_bytes = stats
+                            .peak_workspace_bytes
+                            .max(resident_pool.peak_workspace_bytes);
+                        stats.slot_refills += std::mem::take(&mut resident_pool.refills);
+                        stats.ready_bypasses += std::mem::take(&mut resident_pool.bypasses);
+                        let wave_elapsed_ms = wave_start.elapsed().as_secs_f64() * 1000.0;
+                        let total_wave_tasks: usize =
+                            group_metas.iter().map(|g| g.attempts.len()).sum();
+                        let wave_inv = 1.0 / (total_wave_tasks.max(1) as f64);
+                        stats.packed_launches += launches;
+
+                        for (g, outcomes) in group_metas.into_iter().zip(group_outcomes) {
+                            let grid = &ticket_grids[g.ticket_pos];
+                            for (pos, (attempt, outcome)) in
+                                g.attempts.iter().zip(outcomes).enumerate()
+                            {
+                                let index = attempt.id.0 as usize;
+                                let (cache, charge) =
+                                    grid_access(&mut stats, g.first_miss && pos == 0, grid);
+                                if outcome.is_ok() {
+                                    stats.packed_tasks += 1;
+                                }
+                                sink.settle(
+                                    g.ticket_pos,
+                                    attempt,
+                                    &live[&index],
+                                    outcome,
+                                    (cache, charge),
+                                    wave_elapsed_ms * wave_inv,
+                                )?;
+                            }
+                        }
+                    } else {
+                        // The solo path has its own workspace reservation.
+                        resident_pool.clear_idle("resident_drop_solo");
+                        for g in group_metas {
+                            sink.solo(
                                 g.ticket_pos,
-                                attempt,
-                                &live[&index],
-                                outcome,
-                                (cache, charge),
-                                wave_elapsed_ms * wave_inv,
+                                g.attempts,
+                                g.first_miss,
+                                &live,
+                                &ticket_grids[g.ticket_pos],
+                                session,
+                                &mut stats,
                             )?;
                         }
                     }
                 } else {
-                    // The solo path has its own workspace reservation.
-                    resident_pool.clear_idle("resident_drop_solo");
-                    for g in group_metas {
+                    for (ticket_pos, ticket) in ready_tickets.iter().enumerate() {
+                        let grid = &ticket_grids[ticket_pos];
+                        let mut first_of_miss = ticket_misses[ticket_pos];
+                        let mut single_attempts: Vec<&TaskAttempt> = Vec::new();
+                        if cfg.backend == BackendKind::Cuda
+                            && (ticket.tasks.len() >= 2 || cfg.ragged_mc)
+                        {
+                            let launch_profile = session.map(CudaSession::launch_profile);
+                            for (ragged, attempts) in cuda_batch_groups(
+                                cfg,
+                                &ticket.tasks,
+                                &live,
+                                launch_profile,
+                                ticket.reserved_device_bytes,
+                            ) {
+                                if attempts.len() == 1 && !ragged {
+                                    single_attempts.push(attempts[0]);
+                                    continue;
+                                }
+                                let first_miss = std::mem::take(&mut first_of_miss);
+                                let first_charge = if first_miss {
+                                    grid.charge
+                                } else {
+                                    GridCharge::default()
+                                };
+                                let prep_refs: Vec<&PreparedDock> = attempts
+                                    .iter()
+                                    .map(|a| &live[&(a.id.0 as usize)].prepared)
+                                    .collect();
+                                let gpu_grid = grid.gpu_grid().expect("cuda screen has gpu grid");
+                                let cuda_session =
+                                    session.expect("cuda screen has owning cuda session");
+                                let ws_budget_bytes = if ragged {
+                                    ticket.reserved_device_bytes
+                                } else {
+                                    cfg.device_budget_bytes.saturating_sub(
+                                        live[&(attempts[0].id.0 as usize)].grid_bytes,
+                                    )
+                                };
+                                let search_start = Instant::now();
+                                let search_batch = if ragged {
+                                    PreparedDock::search_ragged_mc
+                                } else {
+                                    PreparedDock::search_homogeneous_batch_cuda
+                                };
+                                let (batch_outcomes, launches) = search_batch(
+                                    &prep_refs,
+                                    gpu_grid,
+                                    cuda_session,
+                                    first_charge,
+                                    ws_budget_bytes,
+                                );
+                                let search_ms = search_start.elapsed().as_secs_f64() * 1000.0;
+                                let inv = 1.0 / (attempts.len() as f64);
+                                stats.packed_launches += launches;
+                                if ragged {
+                                    stats.ragged_launches += launches;
+                                }
+                                for (pos, (attempt, outcome)) in
+                                    attempts.iter().zip(batch_outcomes).enumerate()
+                                {
+                                    let index = attempt.id.0 as usize;
+                                    let (cache, charge) =
+                                        grid_access(&mut stats, first_miss && pos == 0, grid);
+                                    if outcome.is_ok() {
+                                        if ragged && cfg.auto_ragged {
+                                            live.get_mut(&index)
+                                                .expect("dispatched task")
+                                                .prepared
+                                                .automatic_ragged_packing = true;
+                                        }
+                                        if launches > 0 {
+                                            stats.packed_tasks += 1;
+                                        }
+                                    }
+                                    sink.settle(
+                                        ticket_pos,
+                                        attempt,
+                                        &live[&index],
+                                        outcome,
+                                        (cache, charge),
+                                        search_ms * inv,
+                                    )?;
+                                }
+                            }
+                        } else {
+                            single_attempts.extend(ticket.tasks.iter());
+                        }
+
                         sink.solo(
-                            g.ticket_pos,
-                            g.attempts,
-                            g.first_miss,
+                            ticket_pos,
+                            single_attempts,
+                            first_of_miss,
                             &live,
-                            &ticket_grids[g.ticket_pos],
+                            grid,
                             session,
                             &mut stats,
                         )?;
                     }
                 }
-            } else {
-                for (ticket_pos, ticket) in ready_tickets.iter().enumerate() {
-                    let grid = &ticket_grids[ticket_pos];
-                    let mut first_of_miss = ticket_misses[ticket_pos];
-                    let mut single_attempts: Vec<&TaskAttempt> = Vec::new();
-                    if cfg.backend == BackendKind::Cuda
-                        && (ticket.tasks.len() >= 2 || cfg.ragged_mc)
-                    {
-                        let launch_profile = session.map(CudaSession::launch_profile);
-                        for (ragged, attempts) in cuda_batch_groups(
-                            cfg,
-                            &ticket.tasks,
-                            &live,
-                            launch_profile,
-                            ticket.reserved_device_bytes,
-                        ) {
-                            if attempts.len() == 1 && !ragged {
-                                single_attempts.push(attempts[0]);
-                                continue;
-                            }
-                            let first_miss = std::mem::take(&mut first_of_miss);
-                            let first_charge = if first_miss {
-                                grid.charge
-                            } else {
-                                GridCharge::default()
-                            };
-                            let prep_refs: Vec<&PreparedDock> = attempts
-                                .iter()
-                                .map(|a| &live[&(a.id.0 as usize)].prepared)
-                                .collect();
-                            let gpu_grid = grid.gpu_grid().expect("cuda screen has gpu grid");
-                            let cuda_session =
-                                session.expect("cuda screen has owning cuda session");
-                            let ws_budget_bytes = if ragged {
-                                ticket.reserved_device_bytes
-                            } else {
-                                cfg.device_budget_bytes
-                                    .saturating_sub(live[&(attempts[0].id.0 as usize)].grid_bytes)
-                            };
-                            let search_start = Instant::now();
-                            let search_batch = if ragged {
-                                PreparedDock::search_ragged_mc
-                            } else {
-                                PreparedDock::search_homogeneous_batch_cuda
-                            };
-                            let (batch_outcomes, launches) = search_batch(
-                                &prep_refs,
-                                gpu_grid,
-                                cuda_session,
-                                first_charge,
-                                ws_budget_bytes,
-                            );
-                            let search_ms = search_start.elapsed().as_secs_f64() * 1000.0;
-                            let inv = 1.0 / (attempts.len() as f64);
-                            stats.packed_launches += launches;
-                            if ragged {
-                                stats.ragged_launches += launches;
-                            }
-                            for (pos, (attempt, outcome)) in
-                                attempts.iter().zip(batch_outcomes).enumerate()
-                            {
-                                let index = attempt.id.0 as usize;
-                                let (cache, charge) =
-                                    grid_access(&mut stats, first_miss && pos == 0, grid);
-                                if outcome.is_ok() {
-                                    if ragged && cfg.auto_ragged {
-                                        live.get_mut(&index)
-                                            .expect("dispatched task")
-                                            .prepared
-                                            .automatic_ragged_packing = true;
-                                    }
-                                    if launches > 0 {
-                                        stats.packed_tasks += 1;
-                                    }
-                                }
-                                sink.settle(
-                                    ticket_pos,
-                                    attempt,
-                                    &live[&index],
-                                    outcome,
-                                    (cache, charge),
-                                    search_ms * inv,
-                                )?;
-                            }
-                        }
-                    } else {
-                        single_attempts.extend(ticket.tasks.iter());
-                    }
 
-                    sink.solo(
-                        ticket_pos,
-                        single_attempts,
-                        first_of_miss,
-                        &live,
-                        grid,
-                        session,
-                        &mut stats,
+                let SearchSink { runs, acks, .. } = sink;
+                // Every successful search in this wave has settled. Durably log
+                // the entire wave before submitting even the first output job.
+                let db_wave = cfg.db_requested && cfg.journal.is_some();
+                if db_wave {
+                    screen_journal::observe(
+                        cfg,
+                        runs.iter()
+                            .flatten()
+                            .map(|(&i, (run, _))| (&tasks[i], run.total_evaluations())),
                     )?;
                 }
-            }
-
-            let SearchSink { runs, acks, .. } = sink;
-            // Every successful search in this wave has settled. Durably log
-            // the entire wave before submitting even the first output job.
-            let db_wave = cfg.db_requested && cfg.journal.is_some();
-            if db_wave {
-                screen_journal::observe(
-                    cfg,
-                    runs.iter()
-                        .flatten()
-                        .map(|(&i, (run, _))| (&tasks[i], run.total_evaluations())),
-                )?;
-            }
-            for (((ticket, grid), mut runs), acks) in ready_tickets
-                .into_iter()
-                .zip(ticket_grids)
-                .zip(runs)
-                .zip(acks)
-            {
-                for attempt in ticket.tasks.iter().filter(|_| cfg.profile_stages) {
-                    if let Some(elapsed) = live[&(attempt.id.0 as usize)]
-                        .prepared
-                        .resident_candidate_time()
-                    {
-                        *stats
-                            .stage_profile
-                            .entry("resident_candidate_selection")
-                            .or_default() += elapsed;
+                for (((ticket, grid), mut runs), acks) in ready_tickets
+                    .into_iter()
+                    .zip(ticket_grids)
+                    .zip(runs)
+                    .zip(acks)
+                {
+                    for attempt in ticket.tasks.iter().filter(|_| cfg.profile_stages) {
+                        if let Some(elapsed) = live[&(attempt.id.0 as usize)]
+                            .prepared
+                            .resident_candidate_time()
+                        {
+                            *stats
+                                .stage_profile
+                                .entry("resident_candidate_selection")
+                                .or_default() += elapsed;
+                        }
                     }
-                }
-                let writes = pipeline
-                    .complete_batch(ticket.id, BatchOutcome::Finished(acks))
-                    .map_err(|e| pipe_err("complete_batch", e))?;
-                for attempt in writes {
-                    let index = attempt.id.0 as usize;
-                    let (run, cache) = runs.remove(&index).expect("successful search");
-                    let entry = live
-                        .remove(&index)
-                        .ok_or_else(|| exec_err("missing prepared payload for output ticket"))?;
-                    if !db_wave {
-                        screen_journal::observe(
-                            cfg,
-                            std::iter::once((&tasks[index], run.total_evaluations())),
-                        )?;
-                    }
-                    let prior = screen_journal::prior_attempts(cfg, &tasks[index])?;
-                    let job = WriteJob {
-                        database: if let Some(db) = cfg.result_db.as_ref() {
-                            Some((
-                                WriteDb::Text(Arc::clone(db)),
-                                cfg.store_modes.unwrap_or(usize::MAX),
-                                cfg.store_energy_window,
-                            ))
-                        } else {
-                            cfg.result_db_dof.as_ref().map(|db| {
-                                (
-                                    WriteDb::Dof(Arc::clone(db)),
+                    let writes = pipeline
+                        .complete_batch(ticket.id, BatchOutcome::Finished(acks))
+                        .map_err(|e| pipe_err("complete_batch", e))?;
+                    for attempt in writes {
+                        let index = attempt.id.0 as usize;
+                        let (run, cache) = runs.remove(&index).expect("successful search");
+                        let entry = live.remove(&index).ok_or_else(|| {
+                            exec_err("missing prepared payload for output ticket")
+                        })?;
+                        if !db_wave {
+                            screen_journal::observe(
+                                cfg,
+                                std::iter::once((&tasks[index], run.total_evaluations())),
+                            )?;
+                        }
+                        let prior = screen_journal::prior_attempts(cfg, &tasks[index])?;
+                        let job = WriteJob {
+                            database: if let Some(db) = cfg.result_db.as_ref() {
+                                Some((
+                                    WriteDb::Text(Arc::clone(db)),
                                     cfg.store_modes.unwrap_or(usize::MAX),
                                     cfg.store_energy_window,
-                                )
-                            })
-                        },
-                        parquet: cfg
-                            .parquet_preview
-                            .as_ref()
-                            .map(|preview| (Arc::clone(preview), tasks[index].ordinal, prior)),
-                        attempt,
-                        id: tasks[index].id.clone(),
-                        prepared: entry.prepared,
-                        run,
-                        cache,
-                        grid_nodes: grid.nodes(),
-                        backend: cfg.backend,
-                        ligand_atoms: entry.ligand_atoms,
-                        torsions: entry.torsions,
-                        ligand_bucket: entry.ligand_bucket,
-                        refine_direct: cfg.refine_direct,
-                        refine_selection: cfg.refine_selection,
-                        profile_submitted: cfg.profile_stages.then(Instant::now),
-                        claim_output_dir: cfg.parallel_output,
-                    };
-                    writer.submit(job, &mut pipeline, &mut records, (cfg, tasks))?;
+                                ))
+                            } else {
+                                cfg.result_db_dof.as_ref().map(|db| {
+                                    (
+                                        WriteDb::Dof(Arc::clone(db)),
+                                        cfg.store_modes.unwrap_or(usize::MAX),
+                                        cfg.store_energy_window,
+                                    )
+                                })
+                            },
+                            parquet: cfg
+                                .parquet_preview
+                                .as_ref()
+                                .map(|preview| (Arc::clone(preview), tasks[index].ordinal, prior)),
+                            attempt,
+                            id: tasks[index].id.clone(),
+                            prepared: entry.prepared,
+                            run,
+                            cache,
+                            grid_nodes: grid.nodes(),
+                            backend: cfg.backend,
+                            ligand_atoms: entry.ligand_atoms,
+                            torsions: entry.torsions,
+                            ligand_bucket: entry.ligand_bucket,
+                            refine_direct: cfg.refine_direct,
+                            refine_selection: cfg.refine_selection,
+                            profile_submitted: cfg.profile_stages.then(Instant::now),
+                            claim_output_dir: cfg.parallel_output,
+                        };
+                        writer.submit(job, &mut pipeline, &mut records, (cfg, tasks))?;
+                    }
+                    if !db_wave {
+                        progress |=
+                            writer.drain(&mut pipeline, &mut records, (cfg, tasks), false)?;
+                    }
+                    let done: Vec<usize> = live
+                        .keys()
+                        .copied()
+                        .filter(|i| pipeline.ledger().terminal(TaskId(*i as u64)).is_some())
+                        .collect();
+                    for index in done {
+                        live.remove(&index);
+                    }
                 }
-                if !db_wave {
+                if db_wave {
                     progress |= writer.drain(&mut pipeline, &mut records, (cfg, tasks), false)?;
                 }
-                let done: Vec<usize> = live
-                    .keys()
-                    .copied()
-                    .filter(|i| pipeline.ledger().terminal(TaskId(*i as u64)).is_some())
-                    .collect();
-                for index in done {
-                    live.remove(&index);
-                }
-            }
-            if db_wave {
-                progress |= writer.drain(&mut pipeline, &mut records, (cfg, tasks), false)?;
             }
         }
 
@@ -3712,6 +4164,9 @@ fn drive_loop(
             loads_started += 1;
             // Idle workspaces own grid leases. Release them before the
             // scheduler can evict a grid or reserve bytes for its replacement.
+            if let Some(cont) = continuous.as_mut() {
+                cont.flush_pending_drop(&mut resident_pool);
+            }
             resident_pool.clear_idle("resident_drop_grid_load");
             match pipeline.start_grid_load(device, &key, bytes) {
                 Ok(load) => {
@@ -3773,11 +4228,17 @@ fn drive_loop(
             closed = true;
             progress = true;
         }
-        if live.is_empty() && pending.is_empty() && writer.len() == 0 {
+        if live.is_empty()
+            && pending.is_empty()
+            && writer.len() == 0
+            && continuous.as_ref().is_none_or(|c| c.is_empty())
+            && completed_observe.is_empty()
+            && deferred_launch.is_empty()
+        {
             break;
         }
         // A slow writer is backpressure, not a scheduler stall.
-        if !progress && writer.len() > 0 {
+        if !progress && writer.len() > 0 && continuous.as_ref().is_none_or(|c| c.is_empty()) {
             progress |= writer.drain(&mut pipeline, &mut records, (cfg, tasks), true)?;
         }
         if progress {
@@ -3789,6 +4250,12 @@ fn drive_loop(
                 if let Some(overlap) = overlap.as_mut() {
                     overlap.halt()?;
                 }
+                if let Some(cont) = continuous.as_mut() {
+                    cont.drain_all();
+                }
+                continuous_tickets.clear();
+                deferred_launch.clear();
+                completed_observe.clear();
                 pipeline.cancel();
                 for (index, record) in records.iter_mut().enumerate() {
                     if record.is_none() {
@@ -3843,6 +4310,9 @@ fn drive_loop(
         && usage.output_items == 0
         && usage.output_bytes == 0;
     if let Some((attempts, max)) = pipeline.ready_wait() {
+        if let Some(cont) = continuous.as_mut() {
+            cont.flush_pending_drop(&mut resident_pool);
+        }
         resident_pool.clear_idle("resident_drop_window_end");
         stats.workspace_profile = resident_pool.workspace_profile;
         stats.drain_samples = 1;

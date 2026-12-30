@@ -5341,6 +5341,86 @@ impl PreparedDock {
             waves.push(cur_wave);
         }
 
+        struct FinalizedTask {
+            candidates: Vec<CandidatePose>,
+            candidate_supports: Vec<usize>,
+            accounting: SearchAccounting,
+            stop_reason: SearchStopReason,
+        }
+
+        type SlotFinalizeOutcome = Result<FinalizedTask, (u8, String, SearchAccounting)>;
+
+        fn finalize_slot_tasks(slot: &mut ActiveSlot<'_>) -> Vec<SlotFinalizeOutcome> {
+            let c_tasks = slot.sc.tasks.len();
+            let num_chains = slot.sc.num_chains;
+            let final_result = slot
+                .last_result
+                .as_ref()
+                .expect("at least one resident MC chunk executed");
+            let mut out = Vec::with_capacity(c_tasks);
+            for t_idx in 0..c_tasks {
+                let task = slot.sc.tasks[t_idx];
+                let tcfg = task.config;
+                let slice = &final_result.chains[t_idx * num_chains..(t_idx + 1) * num_chains];
+                let accounting = resident_accounting(slice);
+                let result = task.prepared.measure_resident_candidates(|| {
+                    fd_cuda::McLocalSolveCounts::from_chain_states(
+                        slice.iter().map(|c| &c.state),
+                        slot.sc.options.max_init_attempts,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let first_id = slot.next_ids[t_idx];
+                    let additional = task.prepared.cfg.opt_ins.admit_final_current.then(|| {
+                        admit_final_currents(
+                            task,
+                            slice,
+                            slot.sc.pivot,
+                            slot.sc.options.feasibility_tolerance,
+                            first_id,
+                            &mut slot.pools[t_idx],
+                        )
+                    });
+                    let (kept, supports): (Vec<_>, Vec<_>) =
+                        fd_optim::rmsd::cluster_top_k_with_support(
+                            &slot.pools[t_idx],
+                            &tcfg.final_clustering(),
+                            fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM,
+                        )
+                        .map_err(|e| SearchError::from(e).to_string())?
+                        .into_iter()
+                        .unzip();
+                    if task.prepared.cfg.opt_ins.audit_resident_candidates {
+                        candidate_audit::finish(tcfg, &kept)?;
+                    }
+                    if let Some(added) = additional {
+                        candidate_audit::final_bank(first_id, added, &kept)?;
+                    }
+                    Ok::<_, String>((kept, supports))
+                });
+                match result {
+                    Ok((candidates, candidate_supports)) => {
+                        let stop_reason = resident_stop_reason(
+                            slice.iter().map(|c| &c.state),
+                            slot.sc.budget.is_some(),
+                            accounting.chains_initialized,
+                            !candidates.is_empty(),
+                        );
+                        out.push(Ok(FinalizedTask {
+                            candidates,
+                            candidate_supports,
+                            accounting,
+                            stop_reason,
+                        }));
+                    }
+                    Err(e) => {
+                        let (exit_code, message) = exec_err(e);
+                        out.push(Err((exit_code, message, accounting)));
+                    }
+                }
+            }
+            out
+        }
+
         struct ActiveSlot<'a> {
             sc: ResidentSubchunk<'a>,
             ws: GpuMcWorkspace,
@@ -5354,6 +5434,7 @@ impl PreparedDock {
             total_dtoh_ms: f64,
             chunks_executed: usize,
             last_result: Option<fd_cuda::McChunkResult>,
+            finalized: Option<Vec<SlotFinalizeOutcome>>,
             exec_err: Option<(u8, String)>,
             unknown_chunk: bool,
         }
@@ -5500,6 +5581,7 @@ impl PreparedDock {
                     total_dtoh_ms: 0.0,
                     chunks_executed: 0,
                     last_result: None,
+                    finalized: None,
                     exec_err: None,
                     unknown_chunk: false,
                 });
@@ -5567,6 +5649,8 @@ impl PreparedDock {
             }
             let mut staged = 0;
             let mut drain_start = None;
+            let mut ready_to_finalize: std::collections::VecDeque<usize> =
+                std::collections::VecDeque::new();
             loop {
                 let submit_start = pool.mark();
                 while pending.len() < width && staged < active.len() {
@@ -5581,6 +5665,16 @@ impl PreparedDock {
                 pool.record("resident_submit", submit_start);
                 if pending.is_empty() {
                     break;
+                }
+                // Overlap CPU candidate clustering of already-completed slots
+                // while GPU work is guaranteed in flight on other streams.
+                if let Some(done_idx) = ready_to_finalize.pop_front() {
+                    let overlap_fin = pool.mark();
+                    let slot = &mut active[done_idx];
+                    if slot.exec_err.is_none() && slot.finalized.is_none() {
+                        slot.finalized = Some(finalize_slot_tasks(slot));
+                    }
+                    pool.record("resident_finalize", overlap_fin);
                 }
                 let wait_start = pool.mark();
                 // One bounded scan. If nothing is ready, block on the oldest
@@ -5629,12 +5723,25 @@ impl PreparedDock {
                 if pending.is_empty() && finished.is_ok() {
                     pool.drained_at = pool.mark();
                 }
+                let mut next = None;
                 match finished {
                     Ok(result) => {
                         slot.chunks_executed += 1;
                         slot.total_htod_ms += result.htod_ms;
                         slot.total_kernel_ms += result.kernel_ms;
                         slot.total_dtoh_ms += result.dtoh_ms;
+                        let quota_spent = slot.sc.budget.is_some()
+                            && resident_quota_spent(result.chains.iter().map(|s| &s.state));
+                        // Launch the next chunk before CPU pose reconstruction
+                        // and archive clustering so this stream stays busy.
+                        if !quota_spent {
+                            let start = pool.mark();
+                            next = launch(s_idx, round + 1, slot, pool.trial);
+                            pool.record("resident_submit", start);
+                            if next.is_some() {
+                                pool.before_submission(start);
+                            }
+                        }
                         let schedule = slot.sc.chunk_schedule;
                         let extract_res = (|| {
                             if schedule.observe_every_step {
@@ -5677,6 +5784,10 @@ impl PreparedDock {
                         })();
                         slot.last_result = Some(result);
                         if let Err(e) = extract_res {
+                            if let Some((_, _, handle)) = next.take() {
+                                drop(handle);
+                                let _ = slot.ws.abort_in_flight();
+                            }
                             slot.exec_err = Some(exec_err(e));
                         }
                     }
@@ -5686,11 +5797,8 @@ impl PreparedDock {
                             Some(exec_err(format!("CUDA resident MC execution failed: {e}")));
                     }
                 }
-                let start = pool.mark();
-                let next = launch(s_idx, round + 1, slot, pool.trial);
-                pool.record("resident_submit", start);
-                if next.is_some() {
-                    pool.before_submission(start);
+                if next.is_none() && slot.exec_err.is_none() {
+                    ready_to_finalize.push_back(s_idx);
                 }
                 // First permanently vacated slot to last observed completion.
                 // This overlaps host waits and is NOT a GPU idle measurement.
@@ -5763,77 +5871,38 @@ impl PreparedDock {
                 }
 
                 any_succeeded = true;
+                let finalized_tasks = slot
+                    .finalized
+                    .take()
+                    .unwrap_or_else(|| finalize_slot_tasks(&mut slot));
                 if pool.enabled && !split {
                     pool.idle.push((slot.sc.est_ws_bytes, slot.ws));
                 }
-                let final_result = slot
-                    .last_result
-                    .expect("at least one resident MC chunk executed");
                 let num_chunks = slot.chunks_executed;
-                for t_idx in 0..c_tasks {
+                for (t_idx, finalized) in finalized_tasks.into_iter().enumerate() {
+                    let FinalizedTask {
+                        candidates,
+                        candidate_supports,
+                        accounting,
+                        stop_reason,
+                    } = match finalized {
+                        Ok(item) => item,
+                        Err((exit_code, message, accounting)) => {
+                            results[g_idx][offset + t_idx] = Some(Err(SearchFailure {
+                                resident_proposals: Some(accounting.proposals_attempted),
+                                evaluations_complete: true,
+                                exit_code,
+                                message,
+                                total_evaluations: accounting.total_joint_evaluations,
+                                search_ms: wave_per_task_ms,
+                                cuda_kernel_ms: slot.total_kernel_ms * inv,
+                                cuda_htod_ms: slot.total_htod_ms * inv,
+                                cuda_dtoh_ms: slot.total_dtoh_ms * inv,
+                            }));
+                            continue;
+                        }
+                    };
                     let task = slot.sc.tasks[t_idx];
-                    let tcfg = task.config;
-                    let slice = &final_result.chains[t_idx * num_chains..(t_idx + 1) * num_chains];
-                    let accounting = resident_accounting(slice);
-                    let (candidates, candidate_supports) =
-                        match task.prepared.measure_resident_candidates(|| {
-                            fd_cuda::McLocalSolveCounts::from_chain_states(
-                                slice.iter().map(|c| &c.state),
-                                slot.sc.options.max_init_attempts,
-                            )
-                            .map_err(|e| e.to_string())?;
-                            let first_id = slot.next_ids[t_idx];
-                            let additional =
-                                task.prepared.cfg.opt_ins.admit_final_current.then(|| {
-                                    admit_final_currents(
-                                        task,
-                                        slice,
-                                        slot.sc.pivot,
-                                        slot.sc.options.feasibility_tolerance,
-                                        first_id,
-                                        &mut slot.pools[t_idx],
-                                    )
-                                });
-                            let (kept, supports): (Vec<_>, Vec<_>) =
-                                fd_optim::rmsd::cluster_top_k_with_support(
-                                    &slot.pools[t_idx],
-                                    &tcfg.final_clustering(),
-                                    fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM,
-                                )
-                                .map_err(|e| SearchError::from(e).to_string())?
-                                .into_iter()
-                                .unzip();
-                            if task.prepared.cfg.opt_ins.audit_resident_candidates {
-                                candidate_audit::finish(tcfg, &kept)?;
-                            }
-                            if let Some(added) = additional {
-                                candidate_audit::final_bank(first_id, added, &kept)?;
-                            }
-                            Ok::<_, String>((kept, supports))
-                        }) {
-                            Ok(pair) => pair,
-                            Err(e) => {
-                                let (exit_code, message) = exec_err(e);
-                                results[g_idx][offset + t_idx] = Some(Err(SearchFailure {
-                                    resident_proposals: Some(accounting.proposals_attempted),
-                                    evaluations_complete: true,
-                                    exit_code,
-                                    message,
-                                    total_evaluations: accounting.total_joint_evaluations,
-                                    search_ms: wave_per_task_ms,
-                                    cuda_kernel_ms: slot.total_kernel_ms * inv,
-                                    cuda_htod_ms: slot.total_htod_ms * inv,
-                                    cuda_dtoh_ms: slot.total_dtoh_ms * inv,
-                                }));
-                                continue;
-                            }
-                        };
-                    let stop_reason = resident_stop_reason(
-                        slice.iter().map(|c| &c.state),
-                        slot.sc.budget.is_some(),
-                        accounting.chains_initialized,
-                        !candidates.is_empty(),
-                    );
                     let task_charge = if slot.sc.is_first_subchunk && t_idx == 0 {
                         slot.sc.first_charge
                     } else {
@@ -5894,7 +5963,922 @@ impl PreparedDock {
             .collect();
         (finalized, packed_waves)
     }
+}
 
+pub(crate) struct ContinuousTaskResult {
+    pub(crate) task_index: usize,
+    pub(crate) outcome: Result<SearchRun, SearchFailure>,
+}
+
+pub(crate) enum ContinuousAdmit {
+    Launched,
+    DeferredOom,
+    Failed(SearchFailure),
+}
+
+struct ContinuousSlot {
+    ws: GpuMcWorkspace,
+    options: McChunkOptions,
+    chunk_schedule: ResidentChunkSchedule,
+    budget: Option<u32>,
+    num_chains: usize,
+    pivot: Vec3,
+    est_ws_bytes: u64,
+    first_charge: GridCharge,
+    device_name: String,
+    driver_version: i32,
+    compute_capability: (i32, i32),
+    pool: Vec<CandidatePose>,
+    best: Option<CandidatePose>,
+    next_id: u64,
+    prev_accepts: Vec<u32>,
+    prev_best_keys: Vec<Option<(u32, u32)>>,
+    total_htod_ms: f64,
+    total_kernel_ms: f64,
+    total_dtoh_ms: f64,
+    chunks_executed: usize,
+    last_result: Option<fd_cuda::McChunkResult>,
+    exec_err: Option<(u8, String)>,
+    unknown_chunk: bool,
+    admit_final_current: bool,
+    audit_resident_work: bool,
+    pending: Option<(usize, PendingMcChunk<'static>)>,
+    started_at: Instant,
+}
+
+/// Owner-thread continuous resident MC executor. Keeps compatible GPU slots
+/// busy across task boundaries without waiting for whole waves to drain.
+pub(crate) struct ContinuousResident {
+    slots: std::collections::BTreeMap<usize, ContinuousSlot>,
+    pending_order: std::collections::VecDeque<usize>,
+    // Defer destroying finished workspaces when `--reuse-workspaces` is off so
+    // `cuMemFree_v2` / `cuMemFreeHost` does not stall active GPU streams on
+    // every completed task. Bounded strictly by `max_slots` and byte budget.
+    pending_drop: Vec<(u64, GpuMcWorkspace)>,
+    max_slots: usize,
+    drain_start: Option<Instant>,
+}
+
+impl ContinuousResident {
+    pub(crate) fn new(max_slots: usize) -> Self {
+        Self {
+            slots: std::collections::BTreeMap::new(),
+            pending_order: std::collections::VecDeque::new(),
+            pending_drop: Vec::new(),
+            max_slots: max_slots.max(1),
+            drain_start: None,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub(crate) fn active_len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending_order.is_empty()
+    }
+
+    pub(crate) fn active_ws_bytes(&self) -> u64 {
+        self.slots
+            .values()
+            .fold(0u64, |acc, s| acc.saturating_add(s.est_ws_bytes))
+    }
+
+    pub(crate) fn flush_pending_drop(&mut self, pool: &mut ResidentPool) {
+        if self.pending_drop.is_empty() {
+            return;
+        }
+        let t0 = pool.mark();
+        self.pending_drop.clear();
+        pool.record("resident_ws_drop", t0);
+    }
+
+    fn trim_idle_for(
+        &mut self,
+        pool: &mut ResidentPool,
+        need_bytes: u64,
+        total_ws_budget_bytes: u64,
+    ) {
+        let drop_bytes: u64 = self.pending_drop.iter().map(|(b, _)| *b).sum();
+        let mut idle_bytes: u64 = pool.idle.iter().map(|(b, _)| *b).sum();
+        let active = self.active_ws_bytes();
+        // Free already-retired workspaces before evicting reusable idle ones,
+        // and only when total memory exceeds budget or retired exceeds 1/4 budget.
+        if !self.pending_drop.is_empty()
+            && (active
+                .saturating_add(idle_bytes)
+                .saturating_add(drop_bytes)
+                .saturating_add(need_bytes)
+                > total_ws_budget_bytes
+                || drop_bytes > total_ws_budget_bytes / 4)
+        {
+            self.flush_pending_drop(pool);
+        }
+        while !pool.idle.is_empty()
+            && active.saturating_add(idle_bytes).saturating_add(need_bytes) > total_ws_budget_bytes
+        {
+            if let Some((pos, _)) = pool.idle.iter().enumerate().max_by_key(|(_, (b, _))| *b) {
+                let (dropped, ws) = pool.idle.swap_remove(pos);
+                self.pending_drop.push((dropped, ws));
+                idle_bytes = idle_bytes.saturating_sub(dropped);
+                if pool.profile {
+                    pool.workspace_profile.idle_discards += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let drop_bytes: u64 = self.pending_drop.iter().map(|(b, _)| *b).sum();
+        if !self.pending_drop.is_empty()
+            && (self.slots.is_empty()
+                || active
+                    .saturating_add(idle_bytes)
+                    .saturating_add(drop_bytes)
+                    .saturating_add(need_bytes)
+                    > total_ws_budget_bytes
+                || drop_bytes > total_ws_budget_bytes / 4)
+        {
+            self.flush_pending_drop(pool);
+        }
+    }
+
+    fn return_idle(
+        &mut self,
+        pool: &mut ResidentPool,
+        bytes: u64,
+        ws: GpuMcWorkspace,
+        total_ws_budget_bytes: u64,
+    ) {
+        if !pool.enabled {
+            self.pending_drop.push((bytes, ws));
+            let drop_bytes: u64 = self.pending_drop.iter().map(|(b, _)| *b).sum();
+            let active = self.active_ws_bytes();
+            if self.slots.is_empty()
+                || drop_bytes > total_ws_budget_bytes / 4
+                || active.saturating_add(drop_bytes) > total_ws_budget_bytes
+            {
+                self.flush_pending_drop(pool);
+            }
+            return;
+        }
+        let active = self.active_ws_bytes();
+        let mut idle_bytes: u64 = pool.idle.iter().map(|(b, _)| *b).sum();
+        while !pool.idle.is_empty()
+            && active.saturating_add(idle_bytes).saturating_add(bytes) > total_ws_budget_bytes
+        {
+            if let Some((pos, _)) = pool.idle.iter().enumerate().max_by_key(|(_, (b, _))| *b) {
+                let (dropped, evicted) = pool.idle.swap_remove(pos);
+                // Defer `cuMemFree_v2` / `cuMemFreeHost` off the active stream path
+                // so evicting a workspace never stalls running GPU streams.
+                self.pending_drop.push((dropped, evicted));
+                idle_bytes = idle_bytes.saturating_sub(dropped);
+                if pool.profile {
+                    pool.workspace_profile.idle_discards += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        // Under slot-count pressure (budget still roomy), keep the largest,
+        // most universally reusable bucket workspaces and retire the smallest.
+        if !pool.idle.is_empty() && self.slots.len() + pool.idle.len() >= self.max_slots {
+            if let Some((pos, &(smallest, _))) =
+                pool.idle.iter().enumerate().min_by_key(|(_, (b, _))| *b)
+            {
+                if bytes >= smallest {
+                    let (dropped, evicted) = pool.idle.swap_remove(pos);
+                    self.pending_drop.push((dropped, evicted));
+                    idle_bytes = idle_bytes.saturating_sub(dropped);
+                    if pool.profile {
+                        pool.workspace_profile.idle_discards += 1;
+                    }
+                }
+            }
+        }
+        if self.slots.len() + pool.idle.len() < self.max_slots
+            && active.saturating_add(idle_bytes).saturating_add(bytes) <= total_ws_budget_bytes
+        {
+            pool.idle.push((bytes, ws));
+            if pool.profile {
+                let retained = pool.idle.iter().map(|entry| entry.0).sum();
+                pool.workspace_profile.peak_idle_bytes =
+                    pool.workspace_profile.peak_idle_bytes.max(retained);
+            }
+        } else {
+            self.pending_drop.push((bytes, ws));
+            if pool.profile {
+                pool.workspace_profile.idle_discards += 1;
+            }
+        }
+        let drop_bytes: u64 = self.pending_drop.iter().map(|(b, _)| *b).sum();
+        if !self.pending_drop.is_empty()
+            && (self.slots.is_empty()
+                || drop_bytes > total_ws_budget_bytes / 4
+                || active.saturating_add(idle_bytes).saturating_add(drop_bytes)
+                    > total_ws_budget_bytes)
+        {
+            self.flush_pending_drop(pool);
+        }
+    }
+
+    fn launch_round(
+        slot: &mut ContinuousSlot,
+        round: usize,
+        gpu_grid: &GpuReceptorGrid,
+        trial: ResidentTrial,
+    ) -> Option<(usize, PendingMcChunk<'static>)> {
+        let chunk_steps = slot.chunk_schedule.steps_at(round)?;
+        if slot.exec_err.is_some()
+            || (slot.budget.is_some()
+                && slot.last_result.as_ref().is_some_and(|result| {
+                    resident_quota_spent(result.chains.iter().map(|s| &s.state))
+                }))
+        {
+            return None;
+        }
+        let mut chunk_opts = slot.options;
+        chunk_opts.chunk_steps = match u32::try_from(chunk_steps) {
+            Ok(v) => v,
+            Err(e) => {
+                slot.exec_err = Some(exec_err(e));
+                return None;
+            }
+        };
+        let launched = match trial {
+            ResidentTrial::Ordered => {
+                let include_current = slot.chunk_schedule.observe_every_step
+                    || slot.audit_resident_work
+                    || chunk_steps <= 1
+                    || (round + 1 == slot.chunk_schedule.len() && slot.admit_final_current);
+                slot.ws.launch_leased_staged_ordered_chunk_mode(
+                    gpu_grid,
+                    chunk_opts,
+                    include_current,
+                )
+            }
+            ResidentTrial::Standard => slot.ws.launch_leased_chunk(gpu_grid, chunk_opts),
+            ResidentTrial::Opt01 { history, policy } => {
+                chunk_opts.local_opt_params.lbfgs_history = history;
+                slot.ws
+                    .launch_leased_opt01_trial(gpu_grid, chunk_opts, policy)
+            }
+        };
+        match launched {
+            Ok(handle) => Some((round, handle)),
+            Err(e) => {
+                slot.unknown_chunk = true;
+                slot.exec_err = Some(exec_err(format!("CUDA resident MC launch failed: {e}")));
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_task(
+        &mut self,
+        task_index: usize,
+        prepared: &PreparedDock,
+        gpu_grid: &GpuReceptorGrid,
+        first_charge: GridCharge,
+        group_budget_bytes: u64,
+        total_ws_budget_bytes: u64,
+        pool: &mut ResidentPool,
+    ) -> ContinuousAdmit {
+        let slot_t0 = Instant::now();
+        self.drain_start = None;
+        let info = match gpu_grid.device_info() {
+            Some(info) if info.ordinal == prepared.cfg.device_ordinal => info,
+            Some(_) => {
+                return ContinuousAdmit::Failed(
+                    exec_err("CUDA grid device does not match the task device").into(),
+                );
+            }
+            None => {
+                return ContinuousAdmit::Failed(
+                    exec_err(fd_cuda::CudaError::DriverLibraryUnavailable).into(),
+                );
+            }
+        };
+
+        let config = &prepared.search_cfg;
+        let num_chains = config.num_chains;
+        let weights = prepared.cfg.scoring.cuda().default_weights();
+        let plan_start = pool.mark();
+        let plan = (|| {
+            let desc = build_cuda_ligand_desc(
+                &prepared.ligand,
+                &prepared.system,
+                prepared.cfg.scoring.profile(),
+            )?;
+            let total_moving: usize = desc.joints.iter().map(|j| j.moving_atoms.len()).sum();
+            let cap_budget = group_budget_bytes.min(total_ws_budget_bytes);
+            let _ = max_tasks_for_device_budget(1, num_chains, cap_budget, |chains| {
+                pool.trial.estimate_workspace_device_bytes(
+                    chains,
+                    desc.atoms.len(),
+                    desc.joints.len(),
+                    total_moving,
+                    desc.intra_pairs.len(),
+                )
+            })?;
+            let est_ws_bytes = pool
+                .trial
+                .estimate_workspace_device_bytes(
+                    num_chains,
+                    desc.atoms.len(),
+                    desc.joints.len(),
+                    total_moving,
+                    desc.intra_pairs.len(),
+                )
+                .ok_or_else(|| exec_err("CUDA resident MC workspace byte estimate overflow"))?;
+            let budget =
+                resident_group_budget(num_chains, std::iter::once(config.max_total_evaluations))?;
+            let options = build_resident_chunk_options(config)?;
+            Ok::<_, (u8, String)>((desc, est_ws_bytes, budget, options))
+        })();
+        pool.record("resident_plan", plan_start);
+        let (desc, mut est_ws_bytes, budget, options) = match plan {
+            Ok(p) => p,
+            Err((exit_code, message)) => {
+                return ContinuousAdmit::Failed(SearchFailure {
+                    search_ms: slot_t0.elapsed().as_secs_f64() * 1000.0,
+                    ..(exit_code, message).into()
+                });
+            }
+        };
+
+        let bucket_cap = |actual: [usize; 4]| -> [usize; 4] {
+            let atoms = actual[0].next_multiple_of(32).max(32);
+            let torsions = match actual[1] {
+                0..=8 => 8,
+                9..=16 => 16,
+                17..=24 => 24,
+                n => n.next_multiple_of(16),
+            };
+            let moving = actual[2].next_multiple_of(128).max(128);
+            let pairs = match actual[3] {
+                0..=256 => 256,
+                257..=512 => 512,
+                513..=1024 => 1024,
+                n => n.next_multiple_of(512),
+            };
+            [atoms, torsions, moving, pairs]
+        };
+        let actual_cap = [
+            desc.atoms.len(),
+            desc.joints.len(),
+            desc.joints.iter().map(|j| j.moving_atoms.len()).sum(),
+            desc.intra_pairs.len(),
+        ];
+        let active_bytes = self.active_ws_bytes();
+        let slack = total_ws_budget_bytes
+            .saturating_sub(active_bytes)
+            .saturating_sub(est_ws_bytes);
+        let setup_start = pool.mark();
+        let ws_start = Instant::now();
+        let cached = select_idle_workspace(
+            &pool.idle,
+            pool.trial,
+            est_ws_bytes,
+            group_budget_bytes,
+            slack,
+            GpuMcWorkspace::has_ordered_pair_stage,
+            |ws| ws.fits_ligand_any_grid(gpu_grid, &desc, weights, num_chains),
+        )
+        .map(|idx| pool.idle.swap_remove(idx));
+
+        let workspace = if let Some((bytes, ws)) = cached {
+            est_ws_bytes = bytes;
+            let result = ws
+                .rebind_ligand_and_grid(gpu_grid, &desc, weights, num_chains)
+                .inspect(|_| pool.hits += 1);
+            if pool.profile {
+                pool.workspace_profile.rebind_attempts += 1;
+                pool.workspace_profile.rebind_failures += usize::from(result.is_err());
+                pool.record("resident_rebind", Some(ws_start));
+            }
+            result
+        } else {
+            let alloc_cap = if pool.enabled && matches!(pool.trial, ResidentTrial::Ordered) {
+                let b = bucket_cap(actual_cap);
+                let bucket_bytes = pool
+                    .trial
+                    .estimate_workspace_device_bytes(num_chains, b[0], b[1], b[2], b[3]);
+                let fits_budget = bucket_bytes.is_some_and(|bb| {
+                    bb <= group_budget_bytes.min(total_ws_budget_bytes)
+                        && active_bytes.saturating_add(bb) <= total_ws_budget_bytes
+                });
+                if fits_budget {
+                    est_ws_bytes = bucket_bytes.expect("checked");
+                    Some(b)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            self.trim_idle_for(pool, est_ws_bytes, total_ws_budget_bytes);
+            let fresh = match alloc_cap {
+                Some(cap) => GpuMcWorkspace::new_rust_ordered_with_capacity(
+                    gpu_grid, &desc, weights, num_chains, cap,
+                ),
+                None => pool
+                    .trial
+                    .new_workspace(gpu_grid, &desc, weights, num_chains),
+            };
+            if pool.profile {
+                pool.workspace_profile.fresh_attempts += 1;
+                pool.workspace_profile.fresh_failures += usize::from(fresh.is_err());
+                pool.record("resident_fresh", Some(ws_start));
+            }
+            if fresh
+                .as_ref()
+                .is_err_and(|e| defer_workspace_oom(e, self.slots.len()))
+            {
+                pool.workspace_oom_splits += 1;
+                pool.record("resident_workspace", pool.profile.then_some(ws_start));
+                pool.record("resident_setup", setup_start);
+                return ContinuousAdmit::DeferredOom;
+            }
+            fresh
+        };
+        pool.record("resident_workspace", pool.profile.then_some(ws_start));
+
+        let init_res = (|| {
+            let starts = pool.mark();
+            let mut ws = workspace
+                .map_err(|e| exec_err(format!("CUDA resident MC workspace failed: {e}")))?;
+            let poses = resident_chain_starts(config, &prepared.system)?;
+            let mut specs = Vec::with_capacity(num_chains);
+            for chain_id in 0..num_chains {
+                let eval_budget = budget.map(|total| {
+                    let base = total / (num_chains as u32);
+                    let rem = total % (num_chains as u32);
+                    base + u32::from((chain_id as u32) < rem)
+                });
+                specs.push(ChainInitSpec {
+                    seed: config.seed,
+                    ligand_identity_hash: config.ligand_identity_hash,
+                    logical_chain_id: chain_id,
+                    eval_budget,
+                });
+            }
+            pool.record("resident_starts", starts);
+            let init = pool.mark();
+            let ms = ws
+                .init_chains_with_specs_async(&poses, &specs)
+                .map_err(|e| exec_err(format!("CUDA resident MC initialization failed: {e}")))?;
+            pool.record("resident_init", init);
+            Ok::<_, (u8, String)>((ws, ms))
+        })();
+        pool.record("resident_setup", setup_start);
+
+        let (ws, init_ms) = match init_res {
+            Ok(pair) => pair,
+            Err((exit_code, message)) => {
+                return ContinuousAdmit::Failed(SearchFailure {
+                    search_ms: slot_t0.elapsed().as_secs_f64() * 1000.0,
+                    ..(exit_code, message).into()
+                });
+            }
+        };
+
+        let mut chunk_schedule =
+            ResidentChunkSchedule::new(config.num_modes, num_chains, config.proposals_per_chain);
+        chunk_schedule.observe_every_step = prepared.cfg.opt_ins.audit_every_step;
+        let pivot = prepared.system.kinematics.pivot_ref();
+
+        let mut slot = ContinuousSlot {
+            ws,
+            options,
+            chunk_schedule,
+            budget,
+            num_chains,
+            pivot,
+            est_ws_bytes,
+            first_charge,
+            device_name: info.name.clone(),
+            driver_version: info.driver_version,
+            compute_capability: (info.compute_major, info.compute_minor),
+            pool: Vec::new(),
+            best: None,
+            next_id: 1,
+            prev_accepts: vec![0u32; num_chains],
+            prev_best_keys: vec![None; num_chains],
+            total_htod_ms: init_ms,
+            total_kernel_ms: 0.0,
+            total_dtoh_ms: 0.0,
+            chunks_executed: 0,
+            last_result: None,
+            exec_err: None,
+            unknown_chunk: false,
+            admit_final_current: prepared.cfg.opt_ins.admit_final_current,
+            audit_resident_work: prepared.cfg.opt_ins.audit_resident_work,
+            pending: None,
+            started_at: slot_t0,
+        };
+
+        let submit_start = pool.mark();
+        let launched = Self::launch_round(&mut slot, 0, gpu_grid, pool.trial);
+        pool.record("resident_submit", submit_start);
+        match launched {
+            Some(pending) => {
+                pool.before_submission(submit_start);
+                slot.pending = Some(pending);
+                self.pending_order.push_back(task_index);
+                pool.peak_pending = pool.peak_pending.max(self.pending_order.len());
+                self.slots.insert(task_index, slot);
+                pool.peak_workspace_bytes = pool.peak_workspace_bytes.max(self.active_ws_bytes());
+                ContinuousAdmit::Launched
+            }
+            None => {
+                let (exit_code, message) = slot
+                    .exec_err
+                    .unwrap_or_else(|| exec_err("CUDA resident MC failed to launch round 0"));
+                ContinuousAdmit::Failed(SearchFailure {
+                    resident_proposals: (!slot.unknown_chunk).then_some(0),
+                    evaluations_complete: !slot.unknown_chunk,
+                    search_ms: slot_t0.elapsed().as_secs_f64() * 1000.0,
+                    cuda_htod_ms: slot.total_htod_ms,
+                    ..(exit_code, message).into()
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_finished_chunk(
+        &mut self,
+        task_index: usize,
+        query_error: Option<fd_cuda::CudaError>,
+        prepared: &PreparedDock,
+        gpu_grid: &GpuReceptorGrid,
+        total_ws_budget_bytes: u64,
+        no_more_refill: bool,
+        pool: &mut ResidentPool,
+    ) -> Option<ContinuousTaskResult> {
+        let slot = self.slots.get_mut(&task_index)?;
+        let (round, handle) = slot.pending.take()?;
+        let wait_start = pool.mark();
+        let mut timing = pool.profile.then(fd_cuda::McFinishProfile::default);
+        let finished = if let Some(e) = query_error {
+            drop(handle);
+            let _ = slot.ws.abort_in_flight();
+            Err(e)
+        } else {
+            let mut fresh = None;
+            let previous = if slot.chunk_schedule.observe_every_step {
+                &mut fresh
+            } else {
+                &mut slot.last_result
+            };
+            slot.ws
+                .finish_chunk_reusing(handle, previous, timing.as_mut())
+        };
+        pool.record("resident_wait_snapshot", wait_start);
+        if let (Ok(_), Some(t)) = (&finished, timing) {
+            *pool.stages.entry("resident_stream_sync").or_default() += t.stream_sync;
+            *pool.stages.entry("resident_snapshot_decode").or_default() += t.snapshot_decode;
+        }
+        if self.pending_order.is_empty() && finished.is_ok() {
+            pool.drained_at = pool.mark();
+        }
+        let mut next = None;
+        match finished {
+            Ok(result) => {
+                slot.chunks_executed += 1;
+                slot.total_htod_ms += result.htod_ms;
+                slot.total_kernel_ms += result.kernel_ms;
+                slot.total_dtoh_ms += result.dtoh_ms;
+                let quota_spent = slot.budget.is_some()
+                    && resident_quota_spent(result.chains.iter().map(|s| &s.state));
+                if !quota_spent {
+                    let start = pool.mark();
+                    next = Self::launch_round(slot, round + 1, gpu_grid, pool.trial);
+                    pool.record("resident_submit", start);
+                    if next.is_some() {
+                        pool.before_submission(start);
+                    }
+                }
+                let task = ResidentTask {
+                    prepared,
+                    config: &prepared.search_cfg,
+                };
+                let schedule = slot.chunk_schedule;
+                let extract_res = (|| {
+                    if schedule.observe_every_step {
+                        candidate_audit::observe(
+                            task,
+                            round,
+                            &result.chains,
+                            slot.last_result.as_ref().map(|last| last.chains.as_slice()),
+                            slot.options.feasibility_tolerance,
+                        )?;
+                    }
+                    let Some(chunk_steps) = schedule.archive_steps_at(round) else {
+                        return Ok(());
+                    };
+                    if prepared.cfg.opt_ins.audit_resident_work {
+                        candidate_audit::write_work(
+                            std::io::stderr().lock(),
+                            prepared.search_cfg.seed,
+                            round,
+                            chunk_steps,
+                            &result.chains,
+                        )
+                        .map_err(|e| format!("resident MC work trace failed: {e}"))?;
+                    }
+                    extract_resident_chunk_candidates(
+                        &[task],
+                        slot.num_chains,
+                        slot.pivot,
+                        slot.options.feasibility_tolerance,
+                        chunk_steps,
+                        &result.chains,
+                        std::slice::from_mut(&mut slot.pool),
+                        std::slice::from_mut(&mut slot.best),
+                        std::slice::from_mut(&mut slot.next_id),
+                        std::slice::from_mut(&mut slot.prev_accepts),
+                        std::slice::from_mut(&mut slot.prev_best_keys),
+                    )
+                })();
+                slot.last_result = Some(result);
+                if let Err(e) = extract_res {
+                    if let Some((_, handle)) = next.take() {
+                        drop(handle);
+                        let _ = slot.ws.abort_in_flight();
+                    }
+                    slot.exec_err = Some(exec_err(e));
+                }
+            }
+            Err(e) => {
+                slot.unknown_chunk = true;
+                slot.exec_err = Some(exec_err(format!("CUDA resident MC execution failed: {e}")));
+            }
+        }
+        if let Some(pending) = next {
+            slot.pending = Some(pending);
+            self.pending_order.push_back(task_index);
+            pool.peak_pending = pool.peak_pending.max(self.pending_order.len());
+            return None;
+        }
+        if no_more_refill && self.drain_start.is_none() {
+            self.drain_start = pool.mark();
+        }
+        let mut slot = self.slots.remove(&task_index)?;
+        if self.slots.is_empty() {
+            pool.record("resident_tail", self.drain_start.take());
+        }
+        let search_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+        let outcome = if let Some((exit_code, message)) = slot.exec_err {
+            let t0 = pool.mark();
+            drop(slot.ws);
+            pool.record("resident_ws_drop", t0);
+            let finalize_start = pool.mark();
+            let err = if let Some(prev) = slot.last_result.as_ref() {
+                let evals: usize = prev
+                    .chains
+                    .iter()
+                    .map(|c| c.state.total_evaluations as usize)
+                    .sum();
+                Err(SearchFailure {
+                    resident_proposals: (!slot.unknown_chunk).then(|| {
+                        prev.chains
+                            .iter()
+                            .map(|c| c.state.proposals_attempted as usize)
+                            .sum()
+                    }),
+                    evaluations_complete: !slot.unknown_chunk,
+                    exit_code,
+                    message,
+                    total_evaluations: evals,
+                    search_ms,
+                    cuda_kernel_ms: slot.total_kernel_ms,
+                    cuda_htod_ms: slot.total_htod_ms,
+                    cuda_dtoh_ms: slot.total_dtoh_ms,
+                })
+            } else {
+                Err(SearchFailure {
+                    resident_proposals: (!slot.unknown_chunk).then_some(0),
+                    evaluations_complete: !slot.unknown_chunk,
+                    exit_code,
+                    message,
+                    total_evaluations: 0,
+                    search_ms,
+                    cuda_kernel_ms: slot.total_kernel_ms,
+                    cuda_htod_ms: slot.total_htod_ms,
+                    cuda_dtoh_ms: slot.total_dtoh_ms,
+                })
+            };
+            pool.record("resident_finalize", finalize_start);
+            err
+        } else {
+            self.return_idle(pool, slot.est_ws_bytes, slot.ws, total_ws_budget_bytes);
+            let finalize_start = pool.mark();
+            let final_result = slot
+                .last_result
+                .expect("at least one resident MC chunk executed");
+            let slice = &final_result.chains[..slot.num_chains];
+            let accounting = resident_accounting(slice);
+            let task = ResidentTask {
+                prepared,
+                config: &prepared.search_cfg,
+            };
+            let tcfg = task.config;
+            let clustered = prepared.measure_resident_candidates(|| {
+                fd_cuda::McLocalSolveCounts::from_chain_states(
+                    slice.iter().map(|c| &c.state),
+                    slot.options.max_init_attempts,
+                )
+                .map_err(|e| e.to_string())?;
+                let first_id = slot.next_id;
+                let additional = prepared.cfg.opt_ins.admit_final_current.then(|| {
+                    admit_final_currents(
+                        task,
+                        slice,
+                        slot.pivot,
+                        slot.options.feasibility_tolerance,
+                        first_id,
+                        &mut slot.pool,
+                    )
+                });
+                let (kept, supports): (Vec<_>, Vec<_>) =
+                    fd_optim::rmsd::cluster_top_k_with_support(
+                        &slot.pool,
+                        &tcfg.final_clustering(),
+                        fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM,
+                    )
+                    .map_err(|e| SearchError::from(e).to_string())?
+                    .into_iter()
+                    .unzip();
+                if prepared.cfg.opt_ins.audit_resident_candidates {
+                    candidate_audit::finish(tcfg, &kept)?;
+                }
+                if let Some(added) = additional {
+                    candidate_audit::final_bank(first_id, added, &kept)?;
+                }
+                Ok::<_, String>((kept, supports))
+            });
+            let res = match clustered {
+                Ok((candidates, candidate_supports)) => {
+                    let stop_reason = resident_stop_reason(
+                        slice.iter().map(|c| &c.state),
+                        slot.budget.is_some(),
+                        accounting.chains_initialized,
+                        !candidates.is_empty(),
+                    );
+                    Ok(SearchRun {
+                        cooperative: None,
+                        search: McSearchResult {
+                            candidates,
+                            candidate_supports,
+                            best_search_pose: slot.best.take(),
+                            stop_reason,
+                            accounting,
+                        },
+                        failed_energy_only_evaluations: 0,
+                        search_ms,
+                        cuda: Some(CudaExecutionSummary {
+                            device_ordinal: prepared.cfg.device_ordinal,
+                            device_name: slot.device_name,
+                            driver_version: slot.driver_version,
+                            compute_capability: slot.compute_capability,
+                            ptx_source: CUDA_PTX_SOURCE.to_owned(),
+                            kernel_mapping: pool.trial.mapping(),
+                            batches_executed: slot.chunks_executed,
+                            grid_upload_ms: slot.first_charge.htod_ms,
+                            grid_kernel_ms: slot.first_charge.kernel_ms,
+                            grid_validate_dtoh_ms: slot.first_charge.dtoh_ms,
+                            htod_ms: slot.total_htod_ms,
+                            kernel_ms: slot.total_kernel_ms,
+                            dtoh_ms: slot.total_dtoh_ms,
+                        }),
+                        charge: slot.first_charge,
+                    })
+                }
+                Err(e) => {
+                    let (exit_code, message) = exec_err(e);
+                    Err(SearchFailure {
+                        resident_proposals: Some(accounting.proposals_attempted),
+                        evaluations_complete: true,
+                        exit_code,
+                        message,
+                        total_evaluations: accounting.total_joint_evaluations,
+                        search_ms,
+                        cuda_kernel_ms: slot.total_kernel_ms,
+                        cuda_htod_ms: slot.total_htod_ms,
+                        cuda_dtoh_ms: slot.total_dtoh_ms,
+                    })
+                }
+            };
+            pool.record("resident_finalize", finalize_start);
+            res
+        };
+        Some(ContinuousTaskResult {
+            task_index,
+            outcome,
+        })
+    }
+
+    pub(crate) fn poll_ready<'a>(
+        &mut self,
+        prepared_of: impl Fn(usize) -> &'a PreparedDock,
+        grid_of: impl Fn(usize) -> &'a GpuReceptorGrid,
+        total_ws_budget_bytes: u64,
+        no_more_refill: bool,
+        pool: &mut ResidentPool,
+    ) -> Vec<ContinuousTaskResult> {
+        let mut ready = Vec::new();
+        let mut keep = std::collections::VecDeque::with_capacity(self.pending_order.len());
+        while let Some(task_index) = self.pending_order.pop_front() {
+            let query = self
+                .slots
+                .get(&task_index)
+                .and_then(|s| s.pending.as_ref())
+                .map(|(_, h)| h.snapshot_ready());
+            match query {
+                Some(Ok(true)) => ready.push((task_index, None)),
+                Some(Err(e)) => ready.push((task_index, Some(e))),
+                Some(Ok(false)) => keep.push_back(task_index),
+                None => {}
+            }
+        }
+        self.pending_order = keep;
+        let mut completed = Vec::new();
+        for (task_index, query_error) in ready {
+            if let Some(done) = self.settle_finished_chunk(
+                task_index,
+                query_error,
+                prepared_of(task_index),
+                grid_of(task_index),
+                total_ws_budget_bytes,
+                no_more_refill,
+                pool,
+            ) {
+                completed.push(done);
+            }
+        }
+        completed
+    }
+
+    pub(crate) fn wait_one<'a>(
+        &mut self,
+        prepared_of: impl Fn(usize) -> &'a PreparedDock,
+        grid_of: impl Fn(usize) -> &'a GpuReceptorGrid,
+        total_ws_budget_bytes: u64,
+        no_more_refill: bool,
+        pool: &mut ResidentPool,
+    ) -> Option<ContinuousTaskResult> {
+        if self.pending_order.is_empty() {
+            return None;
+        }
+        let mut query_error = None;
+        let mut index = 0usize;
+        if pool.dynamic && self.pending_order.len() > 1 {
+            index = self
+                .pending_order
+                .iter()
+                .position(|task_idx| {
+                    let Some((_, handle)) =
+                        self.slots.get(task_idx).and_then(|s| s.pending.as_ref())
+                    else {
+                        return false;
+                    };
+                    match handle.snapshot_ready() {
+                        Ok(ready) => ready,
+                        Err(e) => {
+                            query_error = Some(e);
+                            true
+                        }
+                    }
+                })
+                .unwrap_or(0);
+            pool.bypasses += usize::from(index != 0);
+        }
+        let task_index = self.pending_order.remove(index)?;
+        self.settle_finished_chunk(
+            task_index,
+            query_error,
+            prepared_of(task_index),
+            grid_of(task_index),
+            total_ws_budget_bytes,
+            no_more_refill,
+            pool,
+        )
+    }
+
+    pub(crate) fn drain_all(&mut self) {
+        self.pending_order.clear();
+        self.slots.clear();
+        self.pending_drop.clear();
+    }
+}
+
+impl PreparedDock {
     /// CPU-only output path; a writer never receives CUDA handles.
     ///
     /// Performs optional R2 conditional tethered PB clash polish, optional R4
@@ -10417,9 +11401,7 @@ fn resident_pose_geometry(
     let [w, qx, qy, qz] = raw.orientation.map(f64::from);
     let pose = Pose {
         translation: Vec3::new(x, y, z),
-        orientation: UnitQuaternion::new_normalized(w, qx, qy, qz)
-            .ok()?
-            .canonicalize(),
+        orientation: UnitQuaternion::new_normalized(w, qx, qy, qz).ok()?,
         torsions: {
             // A fallible collect loses the exact size hint and can grow the
             // buffer repeatedly for flexible ligands. Reject wrong sizes first.

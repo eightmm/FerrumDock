@@ -268,13 +268,27 @@ struct SnapshotPoses<'a> {
     torsions: &'a [f32],
 }
 
-// The caller has synchronized the stream and borrowed all seven host slices.
-// Only now may the previous result surrender its storage.
-#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+// The caller has synchronized the stream and borrowed all active host slices.
+// Only now may the previous result surrender its storage. When `current` is
+// `None`, the caller skipped the `cur_*` D2H copies and `cur_pose` is cleared.
+#[cfg(test)]
 #[inline]
 fn decode_snapshots(
     states: &[FdMcChainStateF32],
     current: SnapshotPoses<'_>,
+    best: SnapshotPoses<'_>,
+    nt: usize,
+    chains: Vec<McChainSnapshot>,
+    rankable: impl Fn(usize) -> bool,
+) -> (Vec<McChainSnapshot>, Option<usize>, u64, u64) {
+    decode_snapshots_opt(states, Some(current), best, nt, chains, rankable)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+#[inline]
+fn decode_snapshots_opt(
+    states: &[FdMcChainStateF32],
+    current: Option<SnapshotPoses<'_>>,
     best: SnapshotPoses<'_>,
     nt: usize,
     mut chains: Vec<McChainSnapshot>,
@@ -304,9 +318,24 @@ fn decode_snapshots(
             )
         };
         let mut old = chains.get_mut(i);
+        let cur_pose = match &current {
+            Some(poses) => decode(poses, old.as_deref_mut().map(|c| &mut c.cur_pose)),
+            None => {
+                let mut torsions = old
+                    .as_deref_mut()
+                    .map(|c| std::mem::take(&mut c.cur_pose.torsions))
+                    .unwrap_or_default();
+                torsions.clear();
+                LocalOptPoseF32 {
+                    translation: [0.0; 3],
+                    orientation: [0.0; 4],
+                    torsions,
+                }
+            }
+        };
         let snapshot = McChainSnapshot {
             state: st,
-            cur_pose: decode(&current, old.as_deref_mut().map(|c| &mut c.cur_pose)),
+            cur_pose,
             best_pose: decode(&best, old.as_deref_mut().map(|c| &mut c.best_pose)),
         };
         if let Some(chain) = old {
@@ -550,6 +579,8 @@ pub struct PendingMcChunk<'grid> {
     htod_ms: f64,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     total_start: std::time::Instant,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    include_current: bool,
     _grid: std::marker::PhantomData<&'grid GpuReceptorGrid>,
 }
 
@@ -806,6 +837,10 @@ pub struct GpuMcWorkspace {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     active_chains: usize,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    desc_upload_pending: bool,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    init_upload_pending: bool,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     in_flight: bool,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     launch_generation: u64,
@@ -827,6 +862,7 @@ struct McCudaResources {
     device_shape: (i32, i32),
     stream: crate::CudaStream,
     timing_events: Option<ChunkEvents>,
+    cached_events: Option<ChunkEvents>,
     // The workspace retains its immutable grid inputs across chunk launches.
     grid: crate::grid::GpuGridBufferLease,
     repulsion: Option<crate::grid::GpuGridBufferLease>,
@@ -867,6 +903,32 @@ struct McCudaResources {
     pinned_best_t: crate::CudaHostPinned<FdVec3F32>,
     pinned_best_q: crate::CudaHostPinned<FdVec4F32>,
     pinned_best_tor: crate::CudaHostPinned<f32>,
+    // Single reusable staging buffer for async stream-ordered descriptor uploads
+    // on create/rebind, avoiding legacy-stream cuMemcpyHtoD_v2 stalls.
+    desc_staging: crate::CudaHostPinned<u8>,
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn aligned_end<T>(offset: usize, count: usize) -> Option<usize> {
+    let align = std::mem::align_of::<T>();
+    let aligned = offset.checked_add(align - 1)? & !(align - 1);
+    aligned.checked_add(count.checked_mul(std::mem::size_of::<T>())?)
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn desc_staging_capacity(
+    atoms: usize,
+    joints: usize,
+    moving: usize,
+    pairs: usize,
+    plan_words: usize,
+) -> Option<usize> {
+    let off = aligned_end::<FdLocalOptAtomF32>(0, atoms)?;
+    let off = aligned_end::<FdTorsionJointU32>(off, joints)?;
+    let off = aligned_end::<u32>(off, moving)?;
+    let off = aligned_end::<FdIntraPairU32>(off, pairs)?;
+    let off = aligned_end::<FdVinaWeightsF32>(off, 1)?;
+    aligned_end::<u32>(off, plan_words)
 }
 
 /// Buffers only the ordered policy reads; bound together or not at all.
@@ -951,40 +1013,38 @@ impl GpuMcWorkspace {
         weights: FdVinaWeightsF32,
         max_chains: usize,
     ) -> Result<Self, CudaError> {
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        {
-            let mut workspace = Self::new_rust(grid, ligand, weights, max_chains)?;
-            // Capacity for both ordered buffers comes from the same immutable
-            // capacity that `fits_ligand` compares a rebind against.
-            let [_, torsions, total_moving, pairs] = workspace.ligand_capacity;
-            let elements = ordered_pair_stage_elements(max_chains, pairs)
-                .ok_or(CudaError::InvalidInput("pair stage workspace overflow"))?;
-            let words = torsion_plan_words(torsions, total_moving)
-                .ok_or(CudaError::InvalidInput("torsion plan overflow"))?;
-            let plan = uploadable_torsion_plan(&ligand.joints)
-                .ok_or(CudaError::InvalidInput("torsion plan overflow"))?;
-            let ordered = OrderedBuffers {
-                pair_stage: crate::CudaBuffer::alloc(
-                    std::sync::Arc::clone(&workspace.context),
-                    elements,
-                )?,
-                torsion_plan: crate::CudaBuffer::alloc(
-                    std::sync::Arc::clone(&workspace.context),
-                    words,
-                )?,
-            };
-            ordered.torsion_plan.copy_from_slice(&plan)?;
-            workspace
-                .cuda
-                .as_mut()
-                .ok_or(CudaError::DriverLibraryUnavailable)?
-                .ordered = Some(ordered);
-            Ok(workspace)
-        }
-        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-        {
-            Self::new_rust(grid, ligand, weights, max_chains)
-        }
+        let warp_policy = McWarpPolicy::parse(std::env::var_os(MC_WARPS_ENV).as_deref())?;
+        Self::with_warp_policy_and_ordered(
+            grid,
+            ligand,
+            weights,
+            max_chains,
+            warp_policy,
+            true,
+            None,
+        )
+    }
+
+    /// Like [`Self::new_rust_ordered`], allocating workspace buffers up to the
+    /// requested `[atoms, torsions, moving, pairs]` bucket capacity so pooled
+    /// reuse stays resident across varying ligand sizes without `cuMemFree_v2`.
+    pub fn new_rust_ordered_with_capacity(
+        grid: &GpuReceptorGrid,
+        ligand: &LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+        max_chains: usize,
+        capacity: [usize; 4],
+    ) -> Result<Self, CudaError> {
+        let warp_policy = McWarpPolicy::parse(std::env::var_os(MC_WARPS_ENV).as_deref())?;
+        Self::with_warp_policy_and_ordered(
+            grid,
+            ligand,
+            weights,
+            max_chains,
+            warp_policy,
+            true,
+            Some(capacity),
+        )
     }
 
     /// Whether this workspace holds the preallocated ordered staging.
@@ -1009,7 +1069,15 @@ impl GpuMcWorkspace {
         max_chains: usize,
     ) -> Result<Self, CudaError> {
         let warp_policy = McWarpPolicy::parse(std::env::var_os(MC_WARPS_ENV).as_deref())?;
-        Self::with_warp_policy(grid, ligand, weights, max_chains, warp_policy)
+        Self::with_warp_policy_and_ordered(
+            grid,
+            ligand,
+            weights,
+            max_chains,
+            warp_policy,
+            false,
+            None,
+        )
     }
 
     fn with_warp_policy(
@@ -1018,6 +1086,26 @@ impl GpuMcWorkspace {
         weights: FdVinaWeightsF32,
         max_chains: usize,
         warp_policy: McWarpPolicy,
+    ) -> Result<Self, CudaError> {
+        Self::with_warp_policy_and_ordered(
+            grid,
+            ligand,
+            weights,
+            max_chains,
+            warp_policy,
+            false,
+            None,
+        )
+    }
+
+    fn with_warp_policy_and_ordered(
+        grid: &GpuReceptorGrid,
+        ligand: &LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+        max_chains: usize,
+        warp_policy: McWarpPolicy,
+        with_ordered: bool,
+        capacity_override: Option<[usize; 4]>,
     ) -> Result<Self, CudaError> {
         ligand.validate()?;
         validate_weights(weights)?;
@@ -1048,16 +1136,38 @@ impl GpuMcWorkspace {
 
             let num_atoms = ligand.atoms.len();
             let num_torsions = ligand.joints.len();
+            let (flat_joints, flat_moving) = ligand.flatten_joints();
+            let total_moving = flat_moving.len();
+            let [cap_atoms, cap_torsions, cap_moving, cap_pairs] = match capacity_override {
+                Some(cap) => {
+                    if cap[0] < num_atoms
+                        || cap[1] < num_torsions
+                        || cap[2] < total_moving
+                        || cap[3] < ligand.intra_pairs.len()
+                    {
+                        return Err(CudaError::InvalidInput(
+                            "workspace bucket capacity smaller than ligand",
+                        ));
+                    }
+                    cap
+                }
+                None => [
+                    num_atoms,
+                    num_torsions,
+                    total_moving,
+                    ligand.intra_pairs.len(),
+                ],
+            };
             let dim = 6usize
-                .checked_add(num_torsions)
+                .checked_add(cap_torsions)
                 .ok_or(CudaError::InvalidInput("dimension overflow"))?;
             let atom_work = max_chains
-                .checked_mul(num_atoms)
+                .checked_mul(cap_atoms)
                 .ok_or(CudaError::InvalidInput("atom workspace overflow"))?;
             let _ = u32::try_from(atom_work)
                 .map_err(|_| CudaError::InvalidInput("atom workspace > u32"))?;
             let tor_work = max_chains
-                .checked_mul(num_torsions)
+                .checked_mul(cap_torsions)
                 .ok_or(CudaError::InvalidInput("torsion buffer overflow"))?;
             let vec_work = max_chains
                 .checked_mul(8)
@@ -1067,29 +1177,93 @@ impl GpuMcWorkspace {
                 .and_then(|n| n.checked_mul(max_chains))
                 .ok_or(CudaError::InvalidInput("hessian workspace overflow"))?;
 
-            let (flat_joints, flat_moving) = ligand.flatten_joints();
-            let total_moving = flat_moving.len();
+            let ordered_plan = if with_ordered {
+                let elements = ordered_pair_stage_elements(max_chains, cap_pairs)
+                    .ok_or(CudaError::InvalidInput("pair stage workspace overflow"))?;
+                let words = torsion_plan_words(cap_torsions, cap_moving)
+                    .ok_or(CudaError::InvalidInput("torsion plan overflow"))?;
+                let plan = uploadable_torsion_plan(&ligand.joints)
+                    .ok_or(CudaError::InvalidInput("torsion plan overflow"))?;
+                Some((elements, words, plan))
+            } else {
+                None
+            };
+            let plan_words = ordered_plan.as_ref().map_or(0, |(_, words, _)| *words);
+            let staging_bytes =
+                desc_staging_capacity(cap_atoms, cap_torsions, cap_moving, cap_pairs, plan_words)
+                    .ok_or(CudaError::InvalidInput("descriptor staging overflow"))?;
+            let mut desc_staging =
+                crate::CudaHostPinned::<u8>::alloc_zeroed(Arc::clone(&context), staging_bytes)?;
 
-            let atoms_buf = crate::CudaBuffer::alloc(Arc::clone(&context), num_atoms)?;
-            let joints_buf =
-                crate::CudaBuffer::alloc(Arc::clone(&context), flat_joints.len().max(1))?;
-            let moving_buf = crate::CudaBuffer::alloc(Arc::clone(&context), total_moving.max(1))?;
-            let pairs_buf =
-                crate::CudaBuffer::alloc(Arc::clone(&context), ligand.intra_pairs.len().max(1))?;
+            let atoms_buf = crate::CudaBuffer::alloc(Arc::clone(&context), cap_atoms)?;
+            let joints_buf = crate::CudaBuffer::alloc(Arc::clone(&context), cap_torsions.max(1))?;
+            let moving_buf = crate::CudaBuffer::alloc(Arc::clone(&context), cap_moving.max(1))?;
+            let pairs_buf = crate::CudaBuffer::alloc(Arc::clone(&context), cap_pairs.max(1))?;
             let weights_buf = crate::CudaBuffer::alloc(Arc::clone(&context), 1)?;
             let mc_config = crate::CudaBuffer::alloc(Arc::clone(&context), 1)?;
+            let ordered = match ordered_plan {
+                Some((elements, words, plan)) => Some((
+                    OrderedBuffers {
+                        pair_stage: crate::CudaBuffer::alloc(Arc::clone(&context), elements)?,
+                        torsion_plan: crate::CudaBuffer::alloc(Arc::clone(&context), words)?,
+                    },
+                    plan,
+                )),
+                None => None,
+            };
 
-            atoms_buf.copy_from_slice(&ligand.atoms)?;
-            if !flat_joints.is_empty() {
-                joints_buf.copy_from_slice(&flat_joints)?;
-            }
-            if !flat_moving.is_empty() {
-                moving_buf.copy_from_slice(&flat_moving)?;
-            }
-            if !ligand.intra_pairs.is_empty() {
-                pairs_buf.copy_from_slice(&ligand.intra_pairs)?;
-            }
-            weights_buf.copy_from_slice(&[weights])?;
+            // Stage every descriptor before enqueueing the first async upload so
+            // `desc_staging` remains idle across all staging calls, then submit
+            // on `stream` to avoid legacy-stream cross-stream stalls.
+            let (atoms_off, atoms_len) = desc_staging.stage_slice(0, &ligand.atoms)?;
+            let mut cursor = atoms_off + atoms_len * std::mem::size_of::<FdLocalOptAtomF32>();
+            let (joints_off, joints_len) = desc_staging.stage_slice(cursor, &flat_joints)?;
+            cursor = joints_off + joints_len * std::mem::size_of::<FdTorsionJointU32>();
+            let (moving_off, moving_len) = desc_staging.stage_slice(cursor, &flat_moving)?;
+            cursor = moving_off + moving_len * std::mem::size_of::<u32>();
+            let (pairs_off, pairs_len) = desc_staging.stage_slice(cursor, &ligand.intra_pairs)?;
+            cursor = pairs_off + pairs_len * std::mem::size_of::<FdIntraPairU32>();
+            let weight_slice = [weights];
+            let (weights_off, weights_len) = desc_staging.stage_slice(cursor, &weight_slice)?;
+            cursor = weights_off + weights_len * std::mem::size_of::<FdVinaWeightsF32>();
+            let plan_span = if let Some((_, plan)) = &ordered {
+                Some(desc_staging.stage_slice(cursor, plan)?)
+            } else {
+                None
+            };
+
+            atoms_buf.copy_from_pinned_bytes_async(&desc_staging, atoms_off, atoms_len, &stream)?;
+            joints_buf.copy_from_pinned_bytes_async(
+                &desc_staging,
+                joints_off,
+                joints_len,
+                &stream,
+            )?;
+            moving_buf.copy_from_pinned_bytes_async(
+                &desc_staging,
+                moving_off,
+                moving_len,
+                &stream,
+            )?;
+            pairs_buf.copy_from_pinned_bytes_async(&desc_staging, pairs_off, pairs_len, &stream)?;
+            weights_buf.copy_from_pinned_bytes_async(
+                &desc_staging,
+                weights_off,
+                weights_len,
+                &stream,
+            )?;
+            let ordered =
+                if let (Some((ordered, _)), Some((plan_off, plan_len))) = (ordered, plan_span) {
+                    ordered.torsion_plan.copy_from_pinned_bytes_async(
+                        &desc_staging,
+                        plan_off,
+                        plan_len,
+                        &stream,
+                    )?;
+                    Some(ordered)
+                } else {
+                    None
+                };
 
             Ok(Self {
                 workspace_id: NEXT_WORKSPACE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -1101,6 +1275,7 @@ impl GpuMcWorkspace {
                     device_shape,
                     stream,
                     timing_events: None,
+                    cached_events: None,
                     grid: grid.buffer_lease(),
                     repulsion: None,
                     observations: None,
@@ -1135,7 +1310,7 @@ impl GpuMcWorkspace {
                     work_atom_grads: crate::CudaBuffer::alloc(Arc::clone(&context), atom_work)?,
                     work_vecs: crate::CudaBuffer::alloc(Arc::clone(&context), vec_work)?,
                     work_hessian: crate::CudaBuffer::alloc(Arc::clone(&context), hess_work)?,
-                    ordered: None,
+                    ordered,
                     pinned_mc_cfg: crate::CudaHostPinned::alloc_zeroed(Arc::clone(&context), 1)?,
                     pinned_states: crate::CudaHostPinned::alloc_zeroed(
                         Arc::clone(&context),
@@ -1165,6 +1340,7 @@ impl GpuMcWorkspace {
                         Arc::clone(&context),
                         tor_work.max(1),
                     )?,
+                    desc_staging,
                 }),
                 profile: grid.profile(),
                 weights_host: weights,
@@ -1174,13 +1350,10 @@ impl GpuMcWorkspace {
                 num_pairs: ligand.intra_pairs.len() as u32,
                 total_moving,
                 max_chains,
-                ligand_capacity: [
-                    num_atoms,
-                    num_torsions,
-                    total_moving,
-                    ligand.intra_pairs.len(),
-                ],
+                ligand_capacity: [cap_atoms, cap_torsions, cap_moving, cap_pairs],
                 active_chains: 0,
+                desc_upload_pending: true,
+                init_upload_pending: false,
                 in_flight: false,
                 launch_generation: 0,
                 poisoned: false,
@@ -1206,10 +1379,30 @@ impl GpuMcWorkspace {
     ) -> bool {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
+            self.grid_id == grid.grid_id()
+                && self.fits_ligand_any_grid(grid, ligand, weights, chains)
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            let _ = (grid, ligand, weights, chains);
+            false
+        }
+    }
+
+    /// Like [`Self::fits_ligand`], permitting rebinding to a different grid on
+    /// the same CUDA context, scoring profile, and weights.
+    pub fn fits_ligand_any_grid(
+        &self,
+        grid: &GpuReceptorGrid,
+        ligand: &LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+        chains: usize,
+    ) -> bool {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
             let [atoms, torsions, moving, pairs] = self.ligand_capacity;
             !self.in_flight
                 && !self.poisoned
-                && self.grid_id == grid.grid_id()
                 && std::sync::Arc::ptr_eq(&self.context, grid.context())
                 && self.profile == grid.profile()
                 && self.weights_host == weights
@@ -1239,13 +1432,30 @@ impl GpuMcWorkspace {
     /// Consume a settled workspace. A partial upload drops it rather than
     /// exposing mixed topology. The returned workspace requires fresh seeds.
     pub fn rebind_ligand(
-        mut self,
+        self,
         grid: &GpuReceptorGrid,
         ligand: &LocalOptLigandDesc,
         weights: FdVinaWeightsF32,
         chains: usize,
     ) -> Result<Self, CudaError> {
         if !self.fits_ligand(grid, ligand, weights, chains) {
+            return Err(CudaError::InvalidInput(
+                "incompatible resident MC workspace",
+            ));
+        }
+        self.rebind_ligand_and_grid(grid, ligand, weights, chains)
+    }
+
+    /// Like [`Self::rebind_ligand`], also swapping the workspace's immutable
+    /// receptor grid lease when `grid` lives on the same context/profile/weights.
+    pub fn rebind_ligand_and_grid(
+        mut self,
+        grid: &GpuReceptorGrid,
+        ligand: &LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+        chains: usize,
+    ) -> Result<Self, CudaError> {
+        if !self.fits_ligand_any_grid(grid, ligand, weights, chains) {
             return Err(CudaError::InvalidInput(
                 "incompatible resident MC workspace",
             ));
@@ -1259,24 +1469,71 @@ impl GpuMcWorkspace {
                 .cuda
                 .as_mut()
                 .ok_or(CudaError::DriverLibraryUnavailable)?;
+            if self.grid_id != grid.grid_id() {
+                cuda.grid = grid.buffer_lease();
+                self.grid_id = grid.grid_id();
+            }
             cuda.warp_policy = McWarpPolicy::parse(std::env::var_os(MC_WARPS_ENV).as_deref())?;
             let (joints, moving) = ligand.flatten_joints();
+            let plan = if cuda.ordered.is_some() {
+                Some(
+                    uploadable_torsion_plan(&ligand.joints)
+                        .ok_or(CudaError::InvalidInput("torsion plan overflow"))?,
+                )
+            } else {
+                None
+            };
             self.active_chains = 0;
             self.launch_generation = self.launch_generation.wrapping_add(1);
-            cuda.atoms.copy_from_slice(&ligand.atoms)?;
-            if !joints.is_empty() {
-                cuda.joints.copy_from_slice(&joints)?;
+            if self.desc_upload_pending {
+                cuda.stream.synchronize()?;
+                self.desc_upload_pending = false;
             }
-            if !moving.is_empty() {
-                cuda.moving_atoms.copy_from_slice(&moving)?;
-            }
-            if !ligand.intra_pairs.is_empty() {
-                cuda.pairs.copy_from_slice(&ligand.intra_pairs)?;
-            }
-            if let Some(ordered) = &cuda.ordered {
-                let plan = uploadable_torsion_plan(&ligand.joints)
-                    .ok_or(CudaError::InvalidInput("torsion plan overflow"))?;
-                ordered.torsion_plan.copy_from_slice(&plan)?;
+            let (atoms_off, atoms_len) = cuda.desc_staging.stage_slice(0, &ligand.atoms)?;
+            let mut cursor = atoms_off + atoms_len * std::mem::size_of::<FdLocalOptAtomF32>();
+            let (joints_off, joints_len) = cuda.desc_staging.stage_slice(cursor, &joints)?;
+            cursor = joints_off + joints_len * std::mem::size_of::<FdTorsionJointU32>();
+            let (moving_off, moving_len) = cuda.desc_staging.stage_slice(cursor, &moving)?;
+            cursor = moving_off + moving_len * std::mem::size_of::<u32>();
+            let (pairs_off, pairs_len) =
+                cuda.desc_staging.stage_slice(cursor, &ligand.intra_pairs)?;
+            cursor = pairs_off + pairs_len * std::mem::size_of::<FdIntraPairU32>();
+            let plan_span = match &plan {
+                Some(plan) => Some(cuda.desc_staging.stage_slice(cursor, plan)?),
+                None => None,
+            };
+            self.desc_upload_pending = true;
+            cuda.atoms.copy_from_pinned_bytes_async(
+                &cuda.desc_staging,
+                atoms_off,
+                atoms_len,
+                &cuda.stream,
+            )?;
+            cuda.joints.copy_from_pinned_bytes_async(
+                &cuda.desc_staging,
+                joints_off,
+                joints_len,
+                &cuda.stream,
+            )?;
+            cuda.moving_atoms.copy_from_pinned_bytes_async(
+                &cuda.desc_staging,
+                moving_off,
+                moving_len,
+                &cuda.stream,
+            )?;
+            cuda.pairs.copy_from_pinned_bytes_async(
+                &cuda.desc_staging,
+                pairs_off,
+                pairs_len,
+                &cuda.stream,
+            )?;
+            if let (Some(ordered), Some((plan_off, plan_len))) = (&cuda.ordered, plan_span) {
+                ordered.torsion_plan.copy_from_pinned_bytes_async(
+                    &cuda.desc_staging,
+                    plan_off,
+                    plan_len,
+                    &cuda.stream,
+                )?;
             }
             self.pivot_ref = ligand.pivot_ref;
             self.num_atoms = ligand.atoms.len() as u32;
@@ -1325,6 +1582,27 @@ impl GpuMcWorkspace {
         initial_poses: &[LocalOptPoseF32],
         specs: &[ChainInitSpec],
     ) -> Result<f64, CudaError> {
+        self.init_chains_with_specs_mode(initial_poses, specs, true)
+    }
+
+    /// Like [`Self::init_chains_with_specs`], enqueuing the initial pose/state
+    /// H2D uploads on this workspace's FIFO stream without calling
+    /// `cuStreamSynchronize`. The immediately following launch on the same
+    /// stream orders `H2D -> kernel -> snapshot D2H` safely on device.
+    pub fn init_chains_with_specs_async(
+        &mut self,
+        initial_poses: &[LocalOptPoseF32],
+        specs: &[ChainInitSpec],
+    ) -> Result<f64, CudaError> {
+        self.init_chains_with_specs_mode(initial_poses, specs, false)
+    }
+
+    fn init_chains_with_specs_mode(
+        &mut self,
+        initial_poses: &[LocalOptPoseF32],
+        specs: &[ChainInitSpec],
+        synchronize: bool,
+    ) -> Result<f64, CudaError> {
         if initial_poses.is_empty() {
             return Err(CudaError::InvalidInput(
                 "initial_poses count must be positive",
@@ -1356,44 +1634,7 @@ impl GpuMcWorkspace {
             let nt = self.num_torsions as usize;
             validate_poses(initial_poses, nt, self.num_atoms as usize)?;
             let nchains = initial_poses.len();
-
-            let trans: Vec<FdVec3F32> = initial_poses
-                .iter()
-                .map(|p| FdVec3F32 {
-                    x: p.translation[0],
-                    y: p.translation[1],
-                    z: p.translation[2],
-                    _pad: 0.0,
-                })
-                .collect();
-            let quats: Vec<FdVec4F32> = initial_poses
-                .iter()
-                .map(|p| FdVec4F32 {
-                    w: p.orientation[0],
-                    x: p.orientation[1],
-                    y: p.orientation[2],
-                    z: p.orientation[3],
-                })
-                .collect();
-            let mut torsions = Vec::with_capacity(nchains * nt);
-            for p in initial_poses {
-                torsions.extend_from_slice(&p.torsions);
-            }
-
-            let mut states = Vec::with_capacity(nchains);
-            for spec in specs {
-                let (rng_state, rng_inc) = derive_chain_rng_seed(
-                    spec.seed,
-                    spec.ligand_identity_hash,
-                    spec.logical_chain_id,
-                );
-                states.push(FdMcChainStateF32 {
-                    rng_state,
-                    rng_inc,
-                    remaining_evals: spec.eval_budget.unwrap_or(u32::MAX),
-                    ..FdMcChainStateF32::default()
-                });
-            }
+            let tor_len = nchains * nt;
 
             let cuda = self.cuda.as_mut().ok_or(CudaError::InvalidInput(
                 "MC workspace is poisoned after a failed stream synchronization",
@@ -1403,33 +1644,102 @@ impl GpuMcWorkspace {
             // can be reused because its state may have been partially overwritten.
             self.active_chains = 0;
             let t0 = Instant::now();
-            // No snapshot is live during initialization. Lease each existing
-            // pinned buffer once as an upload source; one stream barrier frees
-            // all leases before the buffers change direction on the first D2H.
-            macro_rules! upload {
-                ($device:ident, $host:ident, $values:ident) => {{
-                    let n = $values.len();
-                    if n != 0 {
-                        cuda.$host.as_mut_slice()?[..n].copy_from_slice(&$values);
-                        cuda.$device
-                            .copy_from_pinned_async(&cuda.$host, n, &cuda.stream)?;
+            // No snapshot is live during initialization. Write directly into
+            // the workspace's pinned buffers (zero intermediate Vecs), then
+            // lease each buffer once as an upload source; one stream barrier
+            // completes both any pending descriptor upload and these copies.
+            {
+                let states = &mut cuda.pinned_states.as_mut_slice()?[..nchains];
+                let cur_t = &mut cuda.pinned_cur_t.as_mut_slice()?[..nchains];
+                let cur_q = &mut cuda.pinned_cur_q.as_mut_slice()?[..nchains];
+                let best_t = &mut cuda.pinned_best_t.as_mut_slice()?[..nchains];
+                let best_q = &mut cuda.pinned_best_q.as_mut_slice()?[..nchains];
+                for (i, (pose, spec)) in initial_poses.iter().zip(specs).enumerate() {
+                    let (rng_state, rng_inc) = derive_chain_rng_seed(
+                        spec.seed,
+                        spec.ligand_identity_hash,
+                        spec.logical_chain_id,
+                    );
+                    states[i] = FdMcChainStateF32 {
+                        rng_state,
+                        rng_inc,
+                        remaining_evals: spec.eval_budget.unwrap_or(u32::MAX),
+                        ..FdMcChainStateF32::default()
+                    };
+                    let t = FdVec3F32 {
+                        x: pose.translation[0],
+                        y: pose.translation[1],
+                        z: pose.translation[2],
+                        _pad: 0.0,
+                    };
+                    let q = FdVec4F32 {
+                        w: pose.orientation[0],
+                        x: pose.orientation[1],
+                        y: pose.orientation[2],
+                        z: pose.orientation[3],
+                    };
+                    cur_t[i] = t;
+                    best_t[i] = t;
+                    cur_q[i] = q;
+                    best_q[i] = q;
+                }
+                if nt != 0 {
+                    let cur_tor = &mut cuda.pinned_cur_tor.as_mut_slice()?[..tor_len];
+                    let best_tor = &mut cuda.pinned_best_tor.as_mut_slice()?[..tor_len];
+                    for (i, pose) in initial_poses.iter().enumerate() {
+                        let dst = i * nt..(i + 1) * nt;
+                        cur_tor[dst.clone()].copy_from_slice(&pose.torsions);
+                        best_tor[dst].copy_from_slice(&pose.torsions);
                     }
-                }};
+                }
             }
             let upload_result = (|| {
-                upload!(chain_states, pinned_states, states);
-                upload!(cur_trans, pinned_cur_t, trans);
-                upload!(cur_quat, pinned_cur_q, quats);
-                upload!(cur_torsions, pinned_cur_tor, torsions);
-                upload!(best_trans, pinned_best_t, trans);
-                upload!(best_quat, pinned_best_q, quats);
-                upload!(best_torsions, pinned_best_tor, torsions);
-                cuda.stream.synchronize()
+                cuda.chain_states.copy_from_pinned_async(
+                    &cuda.pinned_states,
+                    nchains,
+                    &cuda.stream,
+                )?;
+                cuda.cur_trans
+                    .copy_from_pinned_async(&cuda.pinned_cur_t, nchains, &cuda.stream)?;
+                cuda.cur_quat
+                    .copy_from_pinned_async(&cuda.pinned_cur_q, nchains, &cuda.stream)?;
+                cuda.cur_torsions.copy_from_pinned_async(
+                    &cuda.pinned_cur_tor,
+                    tor_len,
+                    &cuda.stream,
+                )?;
+                cuda.best_trans.copy_from_pinned_async(
+                    &cuda.pinned_best_t,
+                    nchains,
+                    &cuda.stream,
+                )?;
+                cuda.best_quat.copy_from_pinned_async(
+                    &cuda.pinned_best_q,
+                    nchains,
+                    &cuda.stream,
+                )?;
+                cuda.best_torsions.copy_from_pinned_async(
+                    &cuda.pinned_best_tor,
+                    tor_len,
+                    &cuda.stream,
+                )?;
+                if synchronize {
+                    cuda.stream.synchronize()?;
+                }
+                Ok::<(), CudaError>(())
             })();
             if let Err(err) = upload_result {
                 self.in_flight = !cuda.stream.drain();
+                self.desc_upload_pending = false;
+                self.init_upload_pending = false;
                 self.poisoned = true;
                 return Err(err);
+            }
+            if synchronize {
+                self.desc_upload_pending = false;
+                self.init_upload_pending = false;
+            } else {
+                self.init_upload_pending = true;
             }
             self.active_chains = nchains;
             Ok(t0.elapsed().as_secs_f64() * 1000.0)
@@ -1450,7 +1760,7 @@ impl GpuMcWorkspace {
         grid: &'grid GpuReceptorGrid,
         options: McChunkOptions,
     ) -> Result<PendingMcChunk<'grid>, CudaError> {
-        self.launch_impl(grid, options, None)
+        self.launch_impl(grid, options, None, true)
     }
 
     /// Research path: four warps per block, ordered intramolecular gradient
@@ -1468,7 +1778,7 @@ impl GpuMcWorkspace {
                 "ordered pair gradients require opt00",
             ));
         }
-        self.launch_impl(grid, options, Some(ORDERED_PAIR_FLAG))
+        self.launch_impl(grid, options, Some(ORDERED_PAIR_FLAG), true)
     }
 
     /// [`Self::launch_ordered_chunk`] that refuses to run without the
@@ -1497,15 +1807,74 @@ impl GpuMcWorkspace {
         if options.optimizer != CudaLocalOptimizerVariant::Opt01Lbfgs {
             return Err(CudaError::InvalidInput("OPT-01 trial requires opt01"));
         }
-        self.launch_impl(grid, options, Some(trial.flags()))
+        self.launch_impl(grid, options, Some(trial.flags()), true)
     }
 
-    fn launch_impl<'grid>(
+    /// Like [`Self::launch_chunk`], but returns an owned handle backed by the
+    /// workspace's existing `GpuGridBufferLease` so callers can manage multiple
+    /// independently admitted resident slots without holding `&'grid` borrows.
+    pub fn launch_leased_chunk(
         &mut self,
-        grid: &'grid GpuReceptorGrid,
+        grid: &GpuReceptorGrid,
+        options: McChunkOptions,
+    ) -> Result<PendingMcChunk<'static>, CudaError> {
+        self.launch_impl(grid, options, None, true)
+    }
+
+    /// Like [`Self::launch_staged_ordered_chunk`], returning a lease-backed
+    /// `'static` handle backed by this workspace's `GpuGridBufferLease`.
+    pub fn launch_leased_staged_ordered_chunk(
+        &mut self,
+        grid: &GpuReceptorGrid,
+        options: McChunkOptions,
+    ) -> Result<PendingMcChunk<'static>, CudaError> {
+        self.launch_leased_staged_ordered_chunk_mode(grid, options, true)
+    }
+
+    /// Like [`Self::launch_leased_staged_ordered_chunk`], allowing callers
+    /// that never read `cur_pose` on multi-step suffix chunks to skip its D2H
+    /// transfers and host decode. When `include_current` is `false`, returned
+    /// `cur_pose` fields are zeroed/empty rather than stale.
+    pub fn launch_leased_staged_ordered_chunk_mode(
+        &mut self,
+        grid: &GpuReceptorGrid,
+        options: McChunkOptions,
+        include_current: bool,
+    ) -> Result<PendingMcChunk<'static>, CudaError> {
+        if options.optimizer != CudaLocalOptimizerVariant::Opt00Bfgs {
+            return Err(CudaError::InvalidInput(
+                "ordered pair gradients require opt00",
+            ));
+        }
+        if !self.has_ordered_pair_stage() {
+            return Err(CudaError::InvalidInput(
+                "staged ordered MC requires a workspace with preallocated pair staging",
+            ));
+        }
+        self.launch_impl(grid, options, Some(ORDERED_PAIR_FLAG), include_current)
+    }
+
+    /// Like [`Self::launch_opt01_trial`], returning a lease-backed `'static`
+    /// handle backed by this workspace's `GpuGridBufferLease`.
+    pub fn launch_leased_opt01_trial(
+        &mut self,
+        grid: &GpuReceptorGrid,
+        options: McChunkOptions,
+        trial: crate::Opt01Trial,
+    ) -> Result<PendingMcChunk<'static>, CudaError> {
+        if options.optimizer != CudaLocalOptimizerVariant::Opt01Lbfgs {
+            return Err(CudaError::InvalidInput("OPT-01 trial requires opt01"));
+        }
+        self.launch_impl(grid, options, Some(trial.flags()), true)
+    }
+
+    fn launch_impl<'pending>(
+        &mut self,
+        grid: &GpuReceptorGrid,
         options: McChunkOptions,
         warp4_flags: Option<u32>,
-    ) -> Result<PendingMcChunk<'grid>, CudaError> {
+        include_current: bool,
+    ) -> Result<PendingMcChunk<'pending>, CudaError> {
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         options.validate()?;
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -1602,10 +1971,14 @@ impl GpuMcWorkspace {
                 cuda.mc_config
                     .copy_from_pinned_async(&cuda.pinned_mc_cfg, 1, &cuda.stream)?;
                 let htod_ms = htod_start.elapsed().as_secs_f64() * 1000.0;
-                let begin = crate::CudaEvent::create(Arc::clone(&self.context))?;
-                let kernel_end = crate::CudaEvent::create(Arc::clone(&self.context))?;
-                let snapshot_ready =
-                    std::rc::Rc::new(crate::CudaEvent::create(Arc::clone(&self.context))?);
+                let (begin, kernel_end, snapshot_ready) = match cuda.cached_events.take() {
+                    Some(events) => (events.begin, events.kernel_end, events.snapshot_ready),
+                    None => (
+                        crate::CudaEvent::create(Arc::clone(&self.context))?,
+                        crate::CudaEvent::create(Arc::clone(&self.context))?,
+                        std::rc::Rc::new(crate::CudaEvent::create(Arc::clone(&self.context))?),
+                    ),
+                };
                 begin.record(&cuda.stream)?;
                 let launch = cuda.kernel.launch_mc_chunk(
                     &cuda.stream,
@@ -1664,26 +2037,83 @@ impl GpuMcWorkspace {
                 // expose pinned storage until finish_chunk drains the stream.
                 let n = num_chains as usize;
                 let tor_len = n * self.num_torsions as usize;
-                cuda.chain_states
-                    .copy_to_pinned_async(&mut cuda.pinned_states, n, &cuda.stream)?;
-                cuda.cur_trans
-                    .copy_to_pinned_async(&mut cuda.pinned_cur_t, n, &cuda.stream)?;
-                cuda.cur_quat
-                    .copy_to_pinned_async(&mut cuda.pinned_cur_q, n, &cuda.stream)?;
-                cuda.cur_torsions.copy_to_pinned_async(
-                    &mut cuda.pinned_cur_tor,
-                    tor_len,
-                    &cuda.stream,
-                )?;
-                cuda.best_trans
-                    .copy_to_pinned_async(&mut cuda.pinned_best_t, n, &cuda.stream)?;
-                cuda.best_quat
-                    .copy_to_pinned_async(&mut cuda.pinned_best_q, n, &cuda.stream)?;
-                cuda.best_torsions.copy_to_pinned_async(
-                    &mut cuda.pinned_best_tor,
-                    tor_len,
-                    &cuda.stream,
-                )?;
+                if self.init_upload_pending {
+                    cuda.chain_states.copy_to_pinned_same_stream_async(
+                        &mut cuda.pinned_states,
+                        n,
+                        &cuda.stream,
+                    )?;
+                    if include_current {
+                        cuda.cur_trans.copy_to_pinned_same_stream_async(
+                            &mut cuda.pinned_cur_t,
+                            n,
+                            &cuda.stream,
+                        )?;
+                        cuda.cur_quat.copy_to_pinned_same_stream_async(
+                            &mut cuda.pinned_cur_q,
+                            n,
+                            &cuda.stream,
+                        )?;
+                        cuda.cur_torsions.copy_to_pinned_same_stream_async(
+                            &mut cuda.pinned_cur_tor,
+                            tor_len,
+                            &cuda.stream,
+                        )?;
+                    }
+                    cuda.best_trans.copy_to_pinned_same_stream_async(
+                        &mut cuda.pinned_best_t,
+                        n,
+                        &cuda.stream,
+                    )?;
+                    cuda.best_quat.copy_to_pinned_same_stream_async(
+                        &mut cuda.pinned_best_q,
+                        n,
+                        &cuda.stream,
+                    )?;
+                    cuda.best_torsions.copy_to_pinned_same_stream_async(
+                        &mut cuda.pinned_best_tor,
+                        tor_len,
+                        &cuda.stream,
+                    )?;
+                } else {
+                    cuda.chain_states.copy_to_pinned_async(
+                        &mut cuda.pinned_states,
+                        n,
+                        &cuda.stream,
+                    )?;
+                    if include_current {
+                        cuda.cur_trans.copy_to_pinned_async(
+                            &mut cuda.pinned_cur_t,
+                            n,
+                            &cuda.stream,
+                        )?;
+                        cuda.cur_quat.copy_to_pinned_async(
+                            &mut cuda.pinned_cur_q,
+                            n,
+                            &cuda.stream,
+                        )?;
+                        cuda.cur_torsions.copy_to_pinned_async(
+                            &mut cuda.pinned_cur_tor,
+                            tor_len,
+                            &cuda.stream,
+                        )?;
+                    }
+                    cuda.best_trans.copy_to_pinned_async(
+                        &mut cuda.pinned_best_t,
+                        n,
+                        &cuda.stream,
+                    )?;
+                    cuda.best_quat.copy_to_pinned_async(
+                        &mut cuda.pinned_best_q,
+                        n,
+                        &cuda.stream,
+                    )?;
+                    cuda.best_torsions.copy_to_pinned_async(
+                        &mut cuda.pinned_best_tor,
+                        tor_len,
+                        &cuda.stream,
+                    )?;
+                }
                 snapshot_ready.record(&cuda.stream)?;
                 Ok((
                     ChunkEvents {
@@ -1706,6 +2136,7 @@ impl GpuMcWorkspace {
                         end: pending_end,
                         htod_ms,
                         total_start,
+                        include_current,
                         _grid: std::marker::PhantomData,
                     })
                 }
@@ -1768,6 +2199,10 @@ impl GpuMcWorkspace {
             let tor_len = n * nt;
             let total_start = pending.total_start;
             let htod_ms = pending.htod_ms;
+            let include_current = pending.include_current;
+            // Drop the caller's weak event handle now so `events` can be safely
+            // recycled once the stream finishes with zero aliasing weak refs.
+            drop(pending);
 
             let cuda = self.cuda.as_mut().ok_or(CudaError::InvalidInput(
                 "MC workspace is poisoned after a failed stream synchronization",
@@ -1789,10 +2224,14 @@ impl GpuMcWorkspace {
             let (stream_sync, kernel_ms, dtoh_ms) = match finish_io() {
                 Ok(times) => {
                     self.in_flight = false;
+                    self.desc_upload_pending = false;
+                    self.init_upload_pending = false;
                     times
                 }
                 Err(err) => {
                     self.in_flight = !cuda.stream.drain();
+                    self.desc_upload_pending = false;
+                    self.init_upload_pending = false;
                     self.poisoned = true;
                     return Err(err);
                 }
@@ -1800,21 +2239,23 @@ impl GpuMcWorkspace {
 
             let decode = stream_sync.map(|_| std::time::Instant::now());
             let host_states = &cuda.pinned_states.as_slice()?[..n];
-            let host_cur_t = &cuda.pinned_cur_t.as_slice()?[..n];
-            let host_cur_q = &cuda.pinned_cur_q.as_slice()?[..n];
-            let host_cur_tor = &cuda.pinned_cur_tor.as_slice()?[..tor_len];
+            let current = if include_current {
+                Some(SnapshotPoses {
+                    translations: &cuda.pinned_cur_t.as_slice()?[..n],
+                    orientations: &cuda.pinned_cur_q.as_slice()?[..n],
+                    torsions: &cuda.pinned_cur_tor.as_slice()?[..tor_len],
+                })
+            } else {
+                None
+            };
             let host_best_t = &cuda.pinned_best_t.as_slice()?[..n];
             let host_best_q = &cuda.pinned_best_q.as_slice()?[..n];
             let host_best_tor = &cuda.pinned_best_tor.as_slice()?[..tor_len];
 
             let (chains, best_feasible_chain, total_evaluations, total_iterations) =
-                decode_snapshots(
+                decode_snapshots_opt(
                     host_states,
-                    SnapshotPoses {
-                        translations: host_cur_t,
-                        orientations: host_cur_q,
-                        torsions: host_cur_tor,
-                    },
+                    current,
                     SnapshotPoses {
                         translations: host_best_t,
                         orientations: host_best_q,
@@ -1824,6 +2265,11 @@ impl GpuMcWorkspace {
                     previous.take().map(|r| r.chains).unwrap_or_default(),
                     |i| cuda.repulsion.is_none() || steric::GpuStericEpoch::lambda(i) == Some(1.0),
                 );
+            if std::rc::Rc::strong_count(&events.snapshot_ready) == 1
+                && std::rc::Rc::weak_count(&events.snapshot_ready) == 0
+            {
+                cuda.cached_events = Some(events);
+            }
 
             if let (Some(out), Some(stream_sync), Some(start)) = (profile, stream_sync, decode) {
                 *out = McFinishProfile {
@@ -1869,6 +2315,8 @@ impl GpuMcWorkspace {
                 match wait {
                     Ok(()) => {
                         self.in_flight = false;
+                        self.desc_upload_pending = false;
+                        self.init_upload_pending = false;
                     }
                     Err(err) => {
                         self.in_flight = !cuda.stream.drain();
@@ -1902,6 +2350,65 @@ impl GpuMcWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_best_only_clears_current_and_keeps_best_exact() {
+        let states = [FdMcChainStateF32 {
+            total_evaluations: 42,
+            total_iterations: 7,
+            best_total_energy: -5.0,
+            has_best: 1,
+            best_feasible: 1,
+            ..Default::default()
+        }];
+        let t = [FdVec3F32 {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+            _pad: 0.0,
+        }];
+        let q = [FdVec4F32 {
+            w: 1.0,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        }];
+        let angles = [0.25f32, -0.5];
+        let prior = vec![McChainSnapshot {
+            state: states[0],
+            cur_pose: LocalOptPoseF32 {
+                translation: [99.0; 3],
+                orientation: [99.0; 4],
+                torsions: vec![9.0, 8.0],
+            },
+            best_pose: LocalOptPoseF32 {
+                translation: [0.0; 3],
+                orientation: [0.0; 4],
+                torsions: Vec::new(),
+            },
+        }];
+        let cur_ptr = prior[0].cur_pose.torsions.as_ptr();
+        let (chains, winner, evals, iters) = decode_snapshots_opt(
+            &states,
+            None,
+            SnapshotPoses {
+                translations: &t,
+                orientations: &q,
+                torsions: &angles,
+            },
+            2,
+            prior,
+            |_| true,
+        );
+        assert_eq!((winner, evals, iters), (Some(0), 42, 7));
+        assert_eq!(chains[0].cur_pose.translation, [0.0; 3]);
+        assert_eq!(chains[0].cur_pose.orientation, [0.0; 4]);
+        assert!(chains[0].cur_pose.torsions.is_empty());
+        assert_eq!(chains[0].cur_pose.torsions.as_ptr(), cur_ptr);
+        assert_eq!(chains[0].best_pose.translation, [1.0, 2.0, 3.0]);
+        assert_eq!(chains[0].best_pose.orientation, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(chains[0].best_pose.torsions, angles);
+    }
 
     #[test]
     fn snapshot_batch_reuse_preserves_slices_effort_and_ranking() {

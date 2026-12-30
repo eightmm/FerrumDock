@@ -722,6 +722,12 @@ mod linux {
             self.0.borrow().iter().all(|lease| lease.is_complete(epoch))
         }
 
+        fn is_complete_or_on_stream(&self, stream: &CudaStream, epoch: u64) -> bool {
+            self.0.borrow().iter().all(|lease| {
+                lease.is_complete(epoch) || Rc::ptr_eq(&lease.progress, &stream.progress)
+            })
+        }
+
         fn track(&self, lease: &CompletionLease) {
             let mut uses = self.0.borrow_mut();
             uses.retain(|previous| {
@@ -1422,6 +1428,130 @@ mod linux {
             reserve_block_incident(&context, &empty, 3, 0, &mut slot).unwrap();
             assert_eq!(UPLOADED.take(), [0; 4]);
             assert_eq!(copy_trace::take().sync_dtoh_copies, 0);
+        }
+
+        #[test]
+        fn pinned_byte_staging_aligns_checks_bounds_and_submits_async() {
+            static mut BUF: [u8; 64] = [0; 64];
+            unsafe extern "C" fn static_alloc_host(ptr: *mut *mut c_void, len: usize) -> c_int {
+                assert!(len <= 64);
+                *ptr = std::ptr::addr_of_mut!(BUF).cast();
+                0
+            }
+            unsafe extern "C" fn noop_free_host(_: *mut c_void) -> c_int {
+                0
+            }
+            unsafe extern "C" fn htod_async(
+                _: u64,
+                _: *const c_void,
+                _: usize,
+                _: *mut c_void,
+            ) -> c_int {
+                0
+            }
+            unsafe extern "C" fn stream_sync(_: *mut c_void) -> c_int {
+                0
+            }
+            let mut driver = failing_dma_driver();
+            let mock = Arc::get_mut(&mut driver).unwrap();
+            mock.alloc_host = static_alloc_host;
+            mock.free_host = noop_free_host;
+            mock.htod_async = htod_async;
+            mock.stream_sync = stream_sync;
+            let context = mock_context(driver);
+            let stream = CudaStream {
+                context: Arc::clone(&context),
+                handle: std::ptr::null_mut(),
+                progress: Rc::default(),
+            };
+            let mut staging = CudaHostPinned::<u8>::alloc_zeroed(Arc::clone(&context), 32).unwrap();
+            let (off_u8, len_u8) = staging.stage_slice(0, &[0xAAu8]).unwrap();
+            assert_eq!((off_u8, len_u8), (0, 1));
+            let (off_u32, len_u32) = staging
+                .stage_slice(1, &[0x11223344u32, 0x55667788])
+                .unwrap();
+            assert_eq!((off_u32, len_u32), (4, 2));
+            let dev: CudaBuffer<u32> = buffer(&context, 2);
+            let _ = copy_trace::take();
+            dev.copy_from_pinned_bytes_async(&staging, off_u32, 0, &stream)
+                .unwrap();
+            assert_eq!(copy_trace::take().async_htod_copies, 0);
+            assert!(dev
+                .copy_from_pinned_bytes_async(&staging, off_u32, 3, &stream)
+                .is_err());
+            assert!(dev
+                .copy_from_pinned_bytes_async(&staging, 28, 2, &stream)
+                .is_err());
+            dev.copy_from_pinned_bytes_async(&staging, off_u32, len_u32, &stream)
+                .unwrap();
+            let trace = copy_trace::take();
+            assert_eq!((trace.async_htod_copies, trace.async_htod_bytes), (1, 8));
+            assert!(staging.stage_slice(0, &[0u8]).is_err());
+            stream.synchronize().unwrap();
+            assert_eq!(staging.stage_slice(0, &[0xBBu8]).unwrap(), (0, 1));
+        }
+
+        #[test]
+        fn same_stream_pinned_reuse_allows_own_stream_and_rejects_other_stream() {
+            static mut BUF: [u32; 4] = [0; 4];
+            unsafe extern "C" fn static_alloc_host(ptr: *mut *mut c_void, len: usize) -> c_int {
+                assert!(len <= 16);
+                *ptr = std::ptr::addr_of_mut!(BUF).cast();
+                0
+            }
+            unsafe extern "C" fn noop_free_host(_: *mut c_void) -> c_int {
+                0
+            }
+            unsafe extern "C" fn htod_async(
+                _: u64,
+                _: *const c_void,
+                _: usize,
+                _: *mut c_void,
+            ) -> c_int {
+                0
+            }
+            unsafe extern "C" fn dtoh_async(
+                _: *mut c_void,
+                _: u64,
+                _: usize,
+                _: *mut c_void,
+            ) -> c_int {
+                0
+            }
+            unsafe extern "C" fn stream_sync(_: *mut c_void) -> c_int {
+                0
+            }
+            let mut driver = failing_dma_driver();
+            let mock = Arc::get_mut(&mut driver).unwrap();
+            mock.alloc_host = static_alloc_host;
+            mock.free_host = noop_free_host;
+            mock.htod_async = htod_async;
+            mock.dtoh_async = dtoh_async;
+            mock.stream_sync = stream_sync;
+            let context = mock_context(driver);
+            let s1 = CudaStream {
+                context: Arc::clone(&context),
+                handle: std::ptr::null_mut(),
+                progress: Rc::default(),
+            };
+            let s2 = CudaStream {
+                context: Arc::clone(&context),
+                handle: std::ptr::null_mut(),
+                progress: Rc::default(),
+            };
+            let dev: CudaBuffer<u32> = buffer(&context, 2);
+            let mut pinned = CudaHostPinned::<u32>::alloc_zeroed(Arc::clone(&context), 2).unwrap();
+            dev.copy_from_pinned_async(&pinned, 2, &s1).unwrap();
+            assert!(pinned.as_slice().is_err());
+            assert!(dev.copy_to_pinned_async(&mut pinned, 2, &s1).is_err());
+            assert!(dev
+                .copy_to_pinned_same_stream_async(&mut pinned, 2, &s2)
+                .is_err());
+            dev.copy_to_pinned_same_stream_async(&mut pinned, 2, &s1)
+                .unwrap();
+            assert!(pinned.as_slice().is_err());
+            s1.synchronize().unwrap();
+            assert_eq!(pinned.as_slice().unwrap().len(), 2);
         }
 
         #[test]
@@ -2843,6 +2973,19 @@ mod linux {
             Ok(())
         }
 
+        fn ensure_idle_or_on_stream(&self, stream: &CudaStream) -> Result<(), CudaError> {
+            self.context.ensure_submissions()?;
+            if !self
+                .uses
+                .is_complete_or_on_stream(stream, self.context.drain_epoch.get())
+            {
+                return Err(CudaError::InvalidInput(
+                    "pinned buffer has pending DMA on another stream",
+                ));
+            }
+            Ok(())
+        }
+
         pub fn as_slice(&self) -> Result<&[T], CudaError> {
             self.ensure_idle()?;
             // SAFETY: The allocation is initialized and no pending DMA can write
@@ -2854,6 +2997,44 @@ mod linux {
             self.ensure_idle()?;
             // SAFETY: No DMA is pending and the exclusive borrow prevents new copies.
             Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) })
+        }
+    }
+    impl CudaHostPinned<u8> {
+        /// Stage a slice of `CudaValue` records into an idle byte-pinned buffer,
+        /// returning the `(byte_offset, element_len)` span for
+        /// [`CudaBuffer::copy_from_pinned_bytes_async`]. Callers must stage every
+        /// slice before enqueueing the first async upload from this buffer.
+        pub(crate) fn stage_slice<T: CudaValue>(
+            &mut self,
+            offset_bytes: usize,
+            values: &[T],
+        ) -> Result<(usize, usize), CudaError> {
+            self.ensure_idle()?;
+            let align = mem::align_of::<T>();
+            let aligned = offset_bytes
+                .checked_add(align - 1)
+                .map(|n| n & !(align - 1))
+                .ok_or(CudaError::InvalidInput("pinned staging offset overflow"))?;
+            let bytes = mem::size_of_val(values);
+            let end = aligned
+                .checked_add(bytes)
+                .ok_or(CudaError::InvalidInput("pinned staging end overflow"))?;
+            if end > self.len {
+                return Err(CudaError::InvalidInput("pinned staging buffer too small"));
+            }
+            if bytes != 0 {
+                // SAFETY: `self` is idle, uniquely borrowed, initialized, and
+                // `[aligned, aligned + bytes)` lies within `self.len`.
+                // `values` is a valid initialized slice of plain `CudaValue` ABI records.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        values.as_ptr().cast::<u8>(),
+                        self.ptr.add(aligned),
+                        bytes,
+                    );
+                }
+            }
+            Ok((aligned, values.len()))
         }
     }
     impl<T: CudaValue> Drop for CudaHostPinned<T> {
@@ -3015,11 +3196,88 @@ mod linux {
             });
             Ok(())
         }
+        /// Enqueue an async H2D copy from a byte range staged in `src` via
+        /// [`CudaHostPinned<u8>::stage_slice`]. Does not check `src.ensure_idle`
+        /// so multiple disjoint ranges staged before the first upload can be
+        /// submitted back-to-back on the same stream; callers must still ensure
+        /// `src` is idle before mutating it again.
+        pub(crate) fn copy_from_pinned_bytes_async(
+            &self,
+            src: &CudaHostPinned<u8>,
+            offset_bytes: usize,
+            len: usize,
+            stream: &CudaStream,
+        ) -> Result<(), CudaError> {
+            if len == 0 {
+                return Ok(());
+            }
+            if len > self.len {
+                return Err(CudaError::InvalidInput("copy exceeds device buffer"));
+            }
+            let bytes = len
+                .checked_mul(mem::size_of::<T>())
+                .ok_or(CudaError::InvalidInput("copy byte size overflow"))?;
+            let end = offset_bytes
+                .checked_add(bytes)
+                .ok_or(CudaError::InvalidInput("pinned copy range overflow"))?;
+            if end > src.len {
+                return Err(CudaError::InvalidInput("copy exceeds pinned buffer"));
+            }
+            if !Arc::ptr_eq(&self.context, &stream.context)
+                || !Arc::ptr_eq(&self.context, &src.context)
+            {
+                return Err(CudaError::InvalidInput(
+                    "pinned buffer, device buffer, and stream must share one CUDA context",
+                ));
+            }
+            self.context.set_current()?;
+            stream.track_submission(&[&self.uses, &src.uses])?;
+            // SAFETY: `[offset_bytes, offset_bytes + bytes)` lies within page-locked
+            // `src`, `len` elements lie within `self`, and both remain leased until
+            // `stream` completes.
+            check("cuMemcpyHtoDAsync_v2", unsafe {
+                (self.context.driver.htod_async)(
+                    self.ptr,
+                    src.ptr.add(offset_bytes).cast(),
+                    bytes,
+                    stream.handle,
+                )
+            })?;
+            #[cfg(test)]
+            copy_trace::record(|t| {
+                t.async_htod_bytes += bytes as u64;
+                t.async_htod_copies += 1;
+            });
+            Ok(())
+        }
         pub fn copy_to_pinned_async(
             &self,
             dst: &mut CudaHostPinned<T>,
             len: usize,
             stream: &CudaStream,
+        ) -> Result<(), CudaError> {
+            self.copy_to_pinned_async_impl(dst, len, stream, false)
+        }
+
+        /// Like [`Self::copy_to_pinned_async`], permitting `dst` to carry a
+        /// pending lease on the *same* FIFO `stream` (e.g. an H2D init upload
+        /// enqueued immediately before the kernel on this stream). Host reads
+        /// and writes still require full stream completion via `ensure_idle`.
+        pub(crate) fn copy_to_pinned_same_stream_async(
+            &self,
+            dst: &mut CudaHostPinned<T>,
+            len: usize,
+            stream: &CudaStream,
+        ) -> Result<(), CudaError> {
+            self.copy_to_pinned_async_impl(dst, len, stream, true)
+        }
+
+        fn copy_to_pinned_async_impl(
+            &self,
+            dst: &mut CudaHostPinned<T>,
+            len: usize,
+            stream: &CudaStream,
+            allow_same_stream: bool,
         ) -> Result<(), CudaError> {
             if len == 0 {
                 return Ok(());
@@ -3037,7 +3295,11 @@ mod linux {
             let bytes = len
                 .checked_mul(mem::size_of::<T>())
                 .ok_or(CudaError::InvalidInput("copy byte size overflow"))?;
-            dst.ensure_idle()?;
+            if allow_same_stream {
+                dst.ensure_idle_or_on_stream(stream)?;
+            } else {
+                dst.ensure_idle()?;
+            }
             self.context.set_current()?;
             stream.track_submission(&[&self.uses, &dst.uses])?;
             // SAFETY: `dst` is page-locked CUDA host memory with at least `len` elements,
