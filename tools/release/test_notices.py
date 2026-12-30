@@ -100,7 +100,8 @@ class NoticesTest(unittest.TestCase):
         members, _ = third_party(self.root, TARGET, self.metadata)
         archive = self.root / "archive.tar.gz"
         with tarfile.open(archive, "w:gz") as out:
-            for name in ("ferrumdock", "provenance.json", "SHA256SUMS", *members):
+            for name in ("ferrumdock", "kernel-manifest.json", "provenance.json",
+                         "SHA256SUMS", *members):
                 if name != "licenses/cuda-rust/LICENSE":
                     out.addfile(tarfile.TarInfo(name))
         with self.assertRaisesRegex(ValueError,
@@ -157,7 +158,8 @@ class NoticesTest(unittest.TestCase):
                                    (True, f"differs from the pinned text: {target}$")):
                 with self.subTest(name=name, altered=altered):
                     with tarfile.open(archive, "w:gz") as out:
-                        for member in ("ferrumdock", "provenance.json", "SHA256SUMS", *members):
+                        for member in ("ferrumdock", "kernel-manifest.json",
+                                       "provenance.json", "SHA256SUMS", *members):
                             if member == target and not altered:
                                 continue
                             data = members.get(member, (b"", 0))[0]

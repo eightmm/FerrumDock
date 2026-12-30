@@ -350,6 +350,22 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### CH73 and CH99 verification — 2026-12-30
+
+`strict_traces.py` now checks each of eight C++ chain footers against the
+ligand schedule, prefix shape, per-solve call bounds and remaining work.
+Replaying archived `trace36-span1` and `trace54-1` stderr against the saved
+hashes passed 36/36 and 54/54 logs (290,804,266 and 437,837,874 calls).
+These are two historical cohorts, not 90 independent targets. Only the first
+16 proposals are traced per chain; this does not prove full trajectory parity.
+
+Linux internal staging now records the kernel manifest digest too. Archive
+smoke checks compare manifest source-file hashes in builder order, source and
+PTX identities, and the CPU doctor's embedded PTX digest. The bundled source
+list reproduced its digest; 24 focused packaging tests passed. This is an
+internal consistency check, not independent authentication, a second-host
+rehearsal or a public release qualification.
+
 ### CH69 verification-depth pilot — 2026-12-30
 
 Replayed `data/local/fix-1798601095/pilot1` with

@@ -16,6 +16,47 @@ from stage_linux import FIXTURE, SYSTEM_LIBS, check_fixture_score, file_digest
 from release.notices import BYTEMUCK_LICENSE_SHA256, BYTEMUCK_VERSION
 
 
+def _sha256_hex(value, label):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError(f"{label} must be a lowercase SHA-256 digest")
+    return value
+
+
+def verify_kernel_consistency(manifest, kernel_manifest_bytes):
+    if not isinstance(manifest, dict):
+        raise ValueError("provenance.json must be a JSON object")
+    kernel_manifest = json.loads(kernel_manifest_bytes.decode("utf-8"))
+    if not isinstance(kernel_manifest, dict):
+        raise ValueError("kernel-manifest.json must be a JSON object")
+    if type(kernel_manifest.get("schema_version")) is not int or kernel_manifest["schema_version"] != 1:
+        raise ValueError("unsupported kernel-manifest.json schema_version")
+    ptx_sha = _sha256_hex(kernel_manifest.get("ptx_sha256"), "kernel-manifest.json ptx_sha256")
+    source_sha = _sha256_hex(kernel_manifest.get("source_sha256"), "kernel-manifest.json source_sha256")
+    if _sha256_hex(manifest.get("ptx_sha256"), "provenance.json ptx_sha256") != ptx_sha:
+        raise ValueError("kernel-manifest.json ptx_sha256 differs from staging provenance")
+    if _sha256_hex(manifest.get("kernel_source_sha256"), "provenance.json kernel_source_sha256") != source_sha:
+        raise ValueError("kernel-manifest.json source_sha256 differs from staging provenance")
+    if "kernel_manifest_sha256" in manifest:
+        expected_manifest_sha = _sha256_hex(
+            manifest["kernel_manifest_sha256"], "provenance.json kernel_manifest_sha256"
+        )
+        if hashlib.sha256(kernel_manifest_bytes).hexdigest() != expected_manifest_sha:
+            raise ValueError("kernel-manifest.json differs from staging provenance")
+    source_files = kernel_manifest.get("source_files")
+    if not isinstance(source_files, dict) or not source_files:
+        raise ValueError("kernel-manifest.json source_files must be a non-empty object")
+    source_lines = []
+    for name, digest in source_files.items():
+        if not isinstance(name, str) or not name or "\\" in name or any(
+                part in ("", ".", "..") for part in name.split("/")):
+            raise ValueError(f"invalid kernel-manifest.json source_files path: {name!r}")
+        source_lines.append(
+            f"{_sha256_hex(digest, f'kernel-manifest.json source_files[{name}]')}  {name}\n"
+        )
+    if hashlib.sha256("".join(source_lines).encode("utf-8")).hexdigest() != source_sha:
+        raise ValueError("kernel-manifest.json source_files differ from source_sha256")
+
+
 def prepare(archive, root):
     binary = root / "ferrumdock"
     with tarfile.open(archive, "r:gz") as src:
@@ -26,9 +67,9 @@ def prepare(archive, root):
             raise ValueError("archive must contain unique regular-file members")
         bytemuck = {f"licenses/bytemuck-{BYTEMUCK_VERSION}/{name}": digest
                     for name, digest in BYTEMUCK_LICENSE_SHA256.items()}
-        required = {"ferrumdock", "provenance.json", "SHA256SUMS", "LICENSE",
-                    "THIRD_PARTY_NOTICES", "third-party-licenses.json",
-                    "licenses/cuda-rust/LICENSE", *bytemuck}
+        required = {"ferrumdock", "kernel-manifest.json", "provenance.json",
+                    "SHA256SUMS", "LICENSE", "THIRD_PARTY_NOTICES",
+                    "third-party-licenses.json", "licenses/cuda-rust/LICENSE", *bytemuck}
         if required - names:
             raise ValueError(f"missing archive members: {', '.join(sorted(required - names))}")
         for name, digest in bytemuck.items():
@@ -45,7 +86,8 @@ def prepare(archive, root):
             raise ValueError("archive members differ from SHA256SUMS")
         binary.write_bytes(src.extractfile("ferrumdock").read())
         manifest = json.load(src.extractfile("provenance.json"))
-    if manifest["binary_sha256"] != file_digest(binary):
+        verify_kernel_consistency(manifest, src.extractfile("kernel-manifest.json").read())
+    if manifest.get("binary_sha256") != file_digest(binary):
         raise ValueError("binary differs from staging provenance")
     binary.chmod(0o555)
     ldd = subprocess.check_output(["ldd", binary], env={**os.environ, "LC_ALL": "C"}, text=True)
@@ -78,8 +120,11 @@ def exercise(prefix, manifest):
     check(prefix, "--help")
     check(prefix, "status")
     cpu = json.loads(check(prefix, "doctor", "--backend", "cpu", "--json"))
-    if cpu["discovery"] != "not_probed" or cpu["source_revision"] != manifest["revision"]:
-        raise ValueError("unexpected CPU diagnosis or build identity")
+    if (cpu.get("discovery") != "not_probed"
+            or cpu.get("source_revision") != manifest["revision"]
+            or not isinstance(cpu.get("ptx"), dict)
+            or cpu["ptx"].get("sha256") != manifest["ptx_sha256"]):
+        raise ValueError("unexpected CPU diagnosis, build identity, or bundled PTX digest")
     for args, code in [((), 0), (("--backend", "cuda"), 1), (("--smoke",), 1)]:
         report = json.loads(check(prefix, "doctor", "--json", *args, code=code))
         if report["problem"]["kind"] != "missing_driver" or report["module_load"] != "not_probed":

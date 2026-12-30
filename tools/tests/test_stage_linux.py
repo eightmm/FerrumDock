@@ -1,14 +1,19 @@
+import hashlib
+import io
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import smoke_linux_archive  # noqa: E402
 import stage_linux  # noqa: E402
-from release import package  # noqa: E402
+from release import notices, package  # noqa: E402
 
 
 class BuildReached(Exception):
@@ -113,6 +118,124 @@ class PackageSourceLabel(unittest.TestCase):
 
     def test_source_root_reaches_build(self):
         self.assertIsInstance(self.build(package.ROOT)[0], BuildReached)
+
+
+class SmokeArchiveKernelConsistency(unittest.TestCase):
+    def build_archive(self, path, *, kernel_manifest=None, provenance_overrides=None,
+                      omit=(), include_manifest_sha=False):
+        km_bytes = (
+            (stage_linux.ROOT / "kernels/rust-ptx/manifest.json").read_bytes()
+            if kernel_manifest is None
+            else json.dumps(kernel_manifest).encode("utf-8")
+        )
+        km_obj = json.loads(km_bytes.decode("utf-8")) if isinstance(kernel_manifest, (type(None), dict)) else {}
+        binary = b"stub-elf-binary"
+        provenance = {
+            "revision": "a" * 40,
+            "binary_sha256": hashlib.sha256(binary).hexdigest(),
+            "kernel_source_sha256": km_obj.get("source_sha256", "b" * 64),
+            "ptx_sha256": km_obj.get("ptx_sha256", "c" * 64),
+        }
+        if include_manifest_sha:
+            provenance["kernel_manifest_sha256"] = hashlib.sha256(km_bytes).hexdigest()
+        if provenance_overrides:
+            provenance.update(provenance_overrides)
+
+        members = {
+            "ferrumdock": binary,
+            "kernel-manifest.json": km_bytes,
+            "provenance.json": json.dumps(provenance).encode("utf-8"),
+            "LICENSE": b"Apache-2.0\n",
+            "THIRD_PARTY_NOTICES": b"notices\n",
+            "third-party-licenses.json": b"{}\n",
+            "licenses/cuda-rust/LICENSE": b"cuda-rust\n",
+        }
+        for name in notices.BYTEMUCK_LICENSE_SHA256:
+            members[f"licenses/bytemuck-{notices.BYTEMUCK_VERSION}/{name}"] = (
+                stage_linux.ROOT / notices.BYTEMUCK_LICENSE_DIR / name
+            ).read_bytes()
+        for name in omit:
+            members.pop(name, None)
+        sums = "".join(
+            f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+            for name, data in sorted(members.items())
+        )
+        members["SHA256SUMS"] = sums.encode("ascii")
+        with tarfile.open(path, "w:gz") as out:
+            for name, data in sorted(members.items()):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                out.addfile(info, io.BytesIO(data))
+        return provenance
+
+    def test_prepare_accepts_consistent_kernel_manifest_and_provenance(self):
+        for include_manifest_sha in (False, True):
+            with self.subTest(include_manifest_sha=include_manifest_sha), \
+                    tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch) / "root"
+                root.mkdir()
+                archive = Path(scratch) / "archive.tar.gz"
+                expected = self.build_archive(archive, include_manifest_sha=include_manifest_sha)
+                with mock.patch.object(subprocess, "check_output", return_value="linux-vdso.so.1 (0x0)\n"):
+                    manifest = smoke_linux_archive.prepare(archive, root)
+                self.assertEqual(manifest["ptx_sha256"], expected["ptx_sha256"])
+                self.assertEqual(manifest["kernel_source_sha256"], expected["kernel_source_sha256"])
+
+    def test_prepare_rejects_missing_kernel_manifest(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch) / "root"
+            root.mkdir()
+            archive = Path(scratch) / "archive.tar.gz"
+            self.build_archive(archive, omit=("kernel-manifest.json",))
+            with self.assertRaisesRegex(ValueError, "missing archive members: kernel-manifest.json$"):
+                smoke_linux_archive.prepare(archive, root)
+
+    def test_prepare_rejects_kernel_manifest_and_provenance_mismatches(self):
+        base_km = json.loads((stage_linux.ROOT / "kernels/rust-ptx/manifest.json").read_text(encoding="utf-8"))
+        tampered_source_files = json.loads(json.dumps(base_km))
+        first_file = next(iter(tampered_source_files["source_files"]))
+        tampered_source_files["source_files"][first_file] = "0" * 64
+        bad_schema = {**base_km, "schema_version": 2}
+
+        cases = [
+            ("ptx_mismatch", None, {"ptx_sha256": "0" * 64}, False, "ptx_sha256 differs"),
+            ("source_mismatch", None, {"kernel_source_sha256": "0" * 64}, False, "source_sha256 differs"),
+            ("manifest_sha_mismatch", None, {"kernel_manifest_sha256": "0" * 64}, True,
+             "kernel-manifest.json differs from staging provenance"),
+            ("source_files_tampered", tampered_source_files, None, False,
+             "source_files differ from source_sha256"),
+            ("unsupported_schema", bad_schema, None, False, "unsupported kernel-manifest.json schema_version"),
+        ]
+        for label, km, overrides, include_manifest_sha, pattern in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch) / "root"
+                root.mkdir()
+                archive = Path(scratch) / "archive.tar.gz"
+                self.build_archive(
+                    archive,
+                    kernel_manifest=km,
+                    provenance_overrides=overrides,
+                    include_manifest_sha=include_manifest_sha,
+                )
+                with self.assertRaisesRegex(ValueError, pattern):
+                    smoke_linux_archive.prepare(archive, root)
+
+    def test_exercise_rejects_mismatched_embedded_ptx_digest(self):
+        manifest = {"revision": "a" * 40, "ptx_sha256": "b" * 64}
+        bad_doctor = json.dumps({
+            "discovery": "not_probed",
+            "source_revision": "a" * 40,
+            "ptx": {"sha256": "c" * 64},
+        })
+
+        def fake_check(_prefix, *args, code=0):
+            if args == ("doctor", "--backend", "cpu", "--json"):
+                return bad_doctor
+            return ""
+
+        with mock.patch.object(smoke_linux_archive, "check", side_effect=fake_check), \
+                self.assertRaisesRegex(ValueError, "bundled PTX digest"):
+            smoke_linux_archive.exercise(["stub"], manifest)
 
 
 if __name__ == "__main__":

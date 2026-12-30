@@ -131,6 +131,7 @@ def stage(path):
                 "build_flags": {key: env[key] for key in ("RUSTFLAGS", "CFLAGS", "CXXFLAGS")},
                 "runtime_linkage": linkage, "binary_sha256": file_digest(binary),
                 "lock_sha256": file_digest(ROOT / "Cargo.lock"), "kernel_source_sha256": source_hash,
+                "kernel_manifest_sha256": hashlib.sha256(members["kernel-manifest.json"][0]).hexdigest(),
                 "ptx_sha256": ptx_hash, "cargo_packages": sorted(packages, key=lambda p: (p["name"], p["version"]))}
     members["provenance.json"] = (json_bytes(manifest), 0o644)
     members["README.txt"] = (b"FerrumDock internal Linux x86_64 validation artifact.\n"
