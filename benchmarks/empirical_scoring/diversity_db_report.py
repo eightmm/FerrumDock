@@ -3,6 +3,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 import numpy as np
@@ -36,7 +37,15 @@ def validate(files):
     hashes = {name:hashlib.sha256(files[k].encode()).hexdigest() for k,name in FILES.items() if k!='manifest_json'}
     require({a['name']:a['sha256'] for a in m['artifacts']}=={name:d for name,d in hashes.items() if name!='empirical_pool.json'},
             'pose payload digest drift')
-    return dict(poses=m['poses'],effort=m['effort'],hashes=hashes,inputs=[m['inputs'][k]['fdmol_sha256'] for k in ('ligand','receptor')],
+    # Box, objective, configuration and provenance are task identity too. Only timings may differ.
+    identity = {k:v for k,v in m.items() if k!='timing_ms'}
+    if m['cuda_execution']:
+        timings = {'grid_upload_ms','grid_kernel_ms','grid_validate_dtoh_ms','htod_ms','kernel_ms','dtoh_ms'}
+        identity['cuda_execution'] = {k:v for k,v in m['cuda_execution'].items() if k not in timings}
+    # Canonical JSON distinguishes false from 0 and preserves signed zero.
+    manifest = hashlib.sha256(json.dumps(identity,sort_keys=True,allow_nan=False).encode()).hexdigest()
+    return dict(poses=m['poses'],effort=m['effort'],hashes=hashes,manifest=manifest,
+                inputs=[m['inputs'][k]['fdmol_sha256'] for k in ('ligand','receptor')],
                 ptx=(m['cuda_execution'] or {}).get('ptx_sha256'),seed=m['configuration']['seed'])
 
 
@@ -49,7 +58,14 @@ def rows(directory,database):
             for row in batch.to_pylist():
                 result = validate(row)
                 require(row['status']=='completed' and row['modes_written']==len(result['poses']) and
-                        row['total_evaluations']==result['effort']['total_evaluations'],'invalid DB metadata')
+                        row['total_evaluations']==result['effort']['total_evaluations'] and
+                        row['failure_kind']=='' and row['message']=='','invalid DB metadata')
+                # The column is full precision; the manifest, like the file arm, records six decimals.
+                score = row['best_score']
+                reported = result['poses'][0]['reported_score']
+                require(type(score) is float and math.isfinite(score) and type(reported) in (int,float)
+                        and float(f'{score:.6f}')==reported,
+                        'DB best score drift')
                 yield row['task_id'],result
     else:
         for d in (directory/'tasks').iterdir():

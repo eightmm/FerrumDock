@@ -2,11 +2,13 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'empirical_scoring'))
 try:
     import diversity_db_report as audit
+    import pyarrow as pa
 except ModuleNotFoundError as exc:
     if exc.name not in ('numpy','pyarrow'):
         raise
@@ -24,6 +26,51 @@ class DatabaseAudit(unittest.TestCase):
         files['empirical_pool_json'] = json.dumps(dict(pose_ranking='empirical-core-v1',
             candidates=[dict(candidate_id=10),dict(candidate_id=11)]))
         return files
+
+    def manifest_edit(self,files,path,value):
+        data = json.loads(files['manifest_json'])
+        node = data
+        for key in path[:-1]:
+            if node.get(key) is None:
+                node[key] = {}
+            node = node[key]
+        node[path[-1]] = value
+        return dict(files,manifest_json=json.dumps(data))
+
+    def test_task_manifest_drift_changes_record(self):
+        f = self.fixture()
+        old = audit.validate(f)
+        for path in (('box','center'),('objective','grid_spacing'),('configuration','config_sha256'),
+                     ('inputs','receptor','molecule_id'),('code_build','profile'),('cuda_execution','device')):
+            with self.subTest(path=path):
+                self.assertNotEqual(old,audit.validate(self.manifest_edit(f,path,'other')))
+
+    def test_only_timings_may_differ(self):
+        f = self.manifest_edit(self.fixture(),('cuda_execution','ptx_sha256'),'p')
+        first = self.manifest_edit(self.manifest_edit(f,('timing_ms','total_ms'),1.0),('cuda_execution','kernel_ms'),2.0)
+        second = self.manifest_edit(self.manifest_edit(f,('timing_ms','total_ms'),3.0),('cuda_execution','kernel_ms'),4.0)
+        self.assertEqual(audit.validate(first),audit.validate(second))
+        for path in [('cuda_execution','timeout_ms'), ('configuration','audit')]:
+            self.assertNotEqual(audit.validate(self.manifest_edit(f,path,False)),
+                                audit.validate(self.manifest_edit(f,path,0)))
+
+    def database_rows(self,**changes):
+        f = self.fixture()
+        f = self.manifest_edit(f,('poses',),[dict(candidate_id=11,reported_score=-6.924675)])
+        f = self.manifest_edit(f,('effort','total_evaluations'),7)
+        row = dict(task_id='t',status='completed',failure_kind='',message='',best_score=-6.9246751,
+                   modes_written=1,total_evaluations=7,**f)
+        row.update(changes)
+        with tempfile.TemporaryDirectory() as tmp:
+            audit.pq.write_table(pa.Table.from_pylist([row]),Path(tmp)/'results.parquet')
+            return list(audit.rows(Path(tmp),True))
+
+    def test_database_columns_must_match_manifest(self):
+        self.assertEqual([key for key,_ in self.database_rows()],['t'])
+        for changes in (dict(best_score=-6.924677),dict(best_score=None),dict(best_score=float('nan')),
+                        dict(failure_kind='no_valid_pose'),dict(message='late failure')):
+            with self.subTest(changes=changes),self.assertRaises(ValueError):
+                self.database_rows(**changes)
 
     def test_full_pool_not_just_stored_winners(self):
         f = self.fixture()

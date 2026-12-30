@@ -517,6 +517,13 @@ Median payload 19,385,090.5 → 3,922,730 bytes, median writer commit ack
 7,484 → 370 ms. Both routes include recovery. Not a comparison to CH62's
 non-resumable file path or a change to search speed.
 
+A stricter offline replay compared each full task manifest except `timing_ms`
+and the six CUDA timing counters. It also checked empty failure fields and
+rank-1 score agreement at manifest precision (six decimals), not full-precision
+score equality. The ten pairs retained zero drift and byte-identical `runs.csv`
+and `summary.csv`. The historical seal does not independently hash `all.json`;
+the replay checks task IDs and seeds against it, not its original bytes.
+
 ## CH64: use the simple Vina route first
 
 For screening start with **one prepared row per ligand**, independent ordered
