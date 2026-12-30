@@ -2175,7 +2175,7 @@ impl GpuMcWorkspace {
     /// Optional profiling uses the same barrier and transfers; no extra queries.
     pub fn finish_chunk_reusing(
         &mut self,
-        pending: PendingMcChunk<'_>,
+        mut pending: PendingMcChunk<'_>,
         previous: &mut Option<McChunkResult>,
         profile: Option<&mut McFinishProfile>,
     ) -> Result<McChunkResult, CudaError> {
@@ -2208,8 +2208,11 @@ impl GpuMcWorkspace {
             let total_start = pending.total_start;
             let htod_ms = pending.htod_ms;
             let include_current = pending.include_current;
-            // Drop the caller's weak event handle now so `events` can be safely
-            // recycled once the stream finishes with zero aliasing weak refs.
+            // Detach the caller's weak event handle without triggering
+            // `PendingMcChunk::drop`'s fallback `event.synchronize()`. The
+            // stream barrier below completes the chunk and lets `events` be
+            // recycled safely with zero aliasing weak refs.
+            pending.end = std::rc::Weak::new();
             drop(pending);
 
             let cuda = self.cuda.as_mut().ok_or(CudaError::InvalidInput(
