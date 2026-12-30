@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 import sys
 
@@ -103,7 +104,21 @@ def restart_record(path, record, binary):
     return dict(record, result_sha256=summary['result_sha256'])
 
 
-def verify(root, size, binary, kernel, library, record, multi, restart=None, steps=15):
+def check_build(revision, dirty, expected_revision=None):
+    # Archived binaries may predate embedded provenance. Keep that explicit
+    # rather than inferring a clean build from the directory name or HEAD.
+    require(revision is None or (isinstance(revision, str) and
+            re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', revision)), 'invalid embedded revision')
+    require(dirty is None or type(dirty) is bool, 'invalid source_dirty')
+    require(dirty is not True, 'dirty build')
+    clean = revision is not None and dirty is False
+    if expected_revision is not None:
+        require(clean and revision == expected_revision, 'expected clean revision not verified')
+    return clean
+
+
+def verify(root, size, binary, kernel, library, record, multi, restart=None, steps=15,
+           expected_revision=None):
     import pyarrow.parquet as pq
     manifest = root/f'{size}.json'
     require(digest(manifest) == record['manifest_sha256'] and record['count'] == size, 'roster drift')
@@ -139,14 +154,16 @@ def verify(root, size, binary, kernel, library, record, multi, restart=None, ste
                     summary['modes_written'] == e['num_modes_written'] and
                     summary['seed'] == task['seed'] and summary['status'] == 'completed',
                     f"{task['task_id']}: inconsistent batch result")
+            # Validate before set insertion: Python otherwise collapses 0 and False.
+            check_build(revision, dirty, expected_revision)
             builds.add((revision, dirty))
             effort.update(e)
     require(not by_id and len(builds) == 1 and effort['total_evaluations'] ==
             batch['stage_timing_ms']['total_evaluations'], 'missing records or mixed builds')
     revision, dirty = builds.pop()
-    require(dirty is not True, 'dirty build')
+    clean = check_build(revision, dirty, expected_revision)
     return dict(n=size, row_groups=file.metadata.num_row_groups, effort=dict(effort),
-                build=(revision, dirty), embedded_clean_revision=bool(revision) and dirty is False,
+                build=(revision, dirty), embedded_clean_revision=clean,
                 roster=record['manifest_sha256'], receptor_count=receptor_count, sha256=batch['result_db_sha256'])
 
 
@@ -160,9 +177,12 @@ def main():
     p.add_argument('--source', type=Path, help='original unmodified screen.json for independent prefix checks')
     p.add_argument('--fixtures', type=Path, help='pdb_complexes directory used to assign receptor paths')
     p.add_argument('--restart', type=Path, help='check recovered output against the original single-size plan')
+    p.add_argument('--expected-revision', help='require exact full Git SHA and clean provenance on every measured row')
     args = p.parse_args()
     require(not args.out.exists(), 'provide a new output file')
     plan = json.loads((args.root/'plan.json').read_text())
+    if args.expected_revision is not None:
+        require(args.source and plan['sizes'], 'revision gate needs source and measured rows')
     if args.restart:
         require(args.source and len(plan['sizes']) == 1, 'restart needs source and one size')
     steps = 15
@@ -197,7 +217,8 @@ def main():
             require(len(tasks) == size, 'wrong prefix length')
             verify_roster(source, tasks, plan, fixtures)
     for size, record in zip(plan['sizes'], records[1:], strict=True):
-        rec = verify(args.root, size, plan['binary'], kernel, library, record, multi, args.restart, steps)
+        rec = verify(args.root, size, plan['binary'], kernel, library, record, multi, args.restart, steps,
+                     args.expected_revision)
         if args.restart:
             rec['restart_summary_sha256'] = digest(args.restart/'summary.json')
         print(size, rec['build'], rec['effort']['total_evaluations'], flush=True)

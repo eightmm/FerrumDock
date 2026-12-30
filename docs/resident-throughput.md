@@ -80,6 +80,16 @@ corrected PTX `d0a2dd3a…` (source `04b9ae6d…`). Offline sm_120 ptxas still
 reports 128 registers, 624 B stack, 528/1280 B spill stores/loads. That is
 not live numerical or throughput evidence for the corrected kernel.
 
+**CH97 provenance.** `verify_scale.py --source ... --expected-revision <full-sha>`
+requires the exact embedded Git revision and a boolean clean flag on every
+measured row, in addition to executable and PTX digests. Without the flag,
+unknown provenance may be replayed but is not a certified build. A second
+PyArrow pass over 40 paired 1k launches, one 1k smoke and one 10k confirmation
+checked 51,000 task rows (repeated inputs), 153,000 stored modes and
+104,266,221,796 evaluations. All 42 archives had null revision and dirty
+fields. Their executable and PTX fingerprints matched, but **none** passes
+the clean revision gate. This was not a new performance measurement.
+
 **Snapshot traffic and retry contract.** `McChunkResult::include_current`
 distinguishes actual current poses from placeholders. For `n` active chains
 and `t` torsions per ligand, inferred snapshot D2H is `n*(184+8*t)` bytes

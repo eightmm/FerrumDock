@@ -142,6 +142,14 @@ python3 tools/stage_linux.py /tmp/ferrumdock-linux-x86_64-internal.tar.gz
 python3 tools/smoke_linux_archive.py /tmp/ferrumdock-linux-x86_64-internal.tar.gz
 ```
 
+Local CH99 check at `02f40b73`: staging correctly refused the non-clean
+checkout. No files were hidden or removed. A separately identified non-clean
+release-profile executable (`4e6ccad3…`, PTX `d0a2dd3a…`) passed the empty-PATH
+3PTB direct CPU check and the Bubblewrap `exercise` checks with only system
+ELF dependencies and fixtures mounted: CPU did not probe CUDA, and explicit
+CUDA failed without a driver. This tested the executable only, **not** archive
+creation, extraction, a second host or public release readiness.
+
 Before extracting the executable, smoke validation requires a known archive
 schema and a well-formed lock digest. Internal archives must carry `Cargo.lock`
 matching that digest. Versioned packages may omit the file; if present it is

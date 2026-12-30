@@ -18,7 +18,7 @@ from soak_report import matched_plans, memory, progress_counts
 from speed55 import signature
 from activity_report import reduce_activity
 from scale_wave import assign_receptors, execution_flags, journal_check, verify_readback, soak_steps
-from verify_scale import check_inputs, verify_roster, digest, restart_record
+from verify_scale import check_build, check_inputs, verify_roster, digest, restart_record
 from verify_sdf_export import expected, audit
 
 
@@ -408,6 +408,19 @@ class WaveControls(unittest.TestCase):
         for multi, inline in [(False, False), (True, True)]:
             with self.assertRaises(ValueError):
                 execution_flags(multi, inline, True)
+
+    def test_scale_build_gate_rejects_unknown_dirty_or_mismatched_provenance(self):
+        sha = 'ab' * 20
+        self.assertFalse(check_build(None, None))  # archive replay, not qualified
+        self.assertFalse(check_build(sha, None))
+        for clean in (sha, 'f'*64):
+            self.assertTrue(check_build(clean, False, clean))
+        for revision, dirty in [(None, None), (sha, None), (sha, True), ('a'*40, False)]:
+            with self.assertRaisesRegex(ValueError, 'dirty build|expected clean revision'):
+                check_build(revision, dirty, sha)
+        for revision, dirty in [(sha[:8], False), (sha.upper(), False), (sha, 0), (sha, 'false')]:
+            with self.assertRaises(ValueError):
+                check_build(revision, dirty)
 
     def test_receptor_assignment_and_budget(self):
         tasks = [dict(task_id=str(i), seed=42, ligand_row=i) for i in range(128)]
