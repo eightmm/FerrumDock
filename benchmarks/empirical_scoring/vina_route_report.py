@@ -42,7 +42,7 @@ def outcome(xyz,ref):
     return int(bool(hits) and hits[0]),int(any(hits))
 
 
-def decode_gpu(folder,policy,data,graphs,rep,refs,*,seed=42):
+def decode_gpu(folder,policy,data,graphs,rep,refs,*,seed=42,observe_pool=None):
     width,chains,steps,g1 = routes.POLICIES[policy]
     jobs = list(routes.jobs(data,policy,seed))
     ids = [r['task_id'] for r in jobs]
@@ -91,9 +91,12 @@ def decode_gpu(folder,policy,data,graphs,rep,refs,*,seed=42):
                 xyz = [np.array([atoms[s][1] for s in conf['serials']]) for atoms,_ in poses]
             signature.append([a['cuda_execution']['ptx_sha256'],w,artifacts])
         if g1:
-            xyz = [p[1] for p in fill(pool,np.asarray(graphs[t][1]))]
+            chosen = fill(pool,np.asarray(graphs[t][1]))
+            xyz = [p[1] for p in chosen]
         require(0<len(xyz)<=9,'no poses')
         top1,top9 = outcome(xyz,refs.get(t))
+        if g1 and observe_pool is not None:
+            observe_pool(t,pool,chosen)
         stats.append(dict(target=t,policy=policy,rep=rep,calls=calls,proposals=proposals,top1=top1,top9=top9,signature=signature))
     return stats
 

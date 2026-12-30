@@ -634,6 +634,19 @@ Not blind, not PB-valid, not evidence to promote either a torsion gate or G1.
 Native screen-only rates on the CH65 build were 2.23, 2.76 and 2.15 trials/s
 respectively; these 39 separate receptors are not a fixed-receptor benchmark.
 
+`vina_pool_gaps.py LOCAL RAW TRIALS NEW` replays the first build's five
+sealed `two_g1` launches (held1 seal `2486f401ee1c0a9c39b0a6b20bdf0bc5fd7f52dffa9cb1a3eb1c866758fbaab9`).
+It checks the frozen trial table and scores the reference only after selection.
+Of 195 trials, 154 hit Top9, 18 more hit only in the retained 40-candidate
+pool and 23 had no retained hit. On 8+ torsions these counts were 45, 11 and
+14 of 70. Four of 14 flexible targets accounted for all 14 absent trials;
+two missed in all five seeds. No absent trial hit the plain Top9. The three
+flexible plain Top9 hits lost by two G1 were all still in the retained pool.
+Compared with taking the first nine G1 scores on that same pool, symmetric
+fill gained one hit and lost three on 8+ (gained six and lost zero on 0–7).
+These are exposed-panel diagnostics, not an independent selector comparison.
+A retained-pool miss cannot distinguish generation failure from earlier pruning.
+
 CH67: an unordered live check reproduced `mixed-16/task-029` −3.639087 vs
 −3.630971 on the third invocation (the source tree was being rebuilt between
 invocations, so this is not a same-binary frequency estimate). The existing
