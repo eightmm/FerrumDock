@@ -72,6 +72,28 @@ class DatabaseAudit(unittest.TestCase):
             with self.subTest(changes=changes),self.assertRaises(ValueError):
                 self.database_rows(**changes)
 
+    def test_packed_tasks_are_derived_from_the_sealed_plan(self):
+        ligand = dict(arms={'diverse2':[0,1]*4},selected=[dict(path='first'),dict(path='second')],
+                      receptor='protein',box='box')
+        meta = dict(plan=dict(prepared={'x':ligand},seeds=[42]), rows=['first','second'])
+        expected = [dict(task_id=f'x_s42_r{i}_c{i%2}',receptor='protein',box_json='box',
+                         seed=42+1000*i,ligand_row=i%2) for i in range(8)]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def write(name, rows):
+                (root/name).write_bytes(json.dumps(dict(tasks=rows)).encode())
+            write('warm.json',expected[:5])
+            write('all.json',expected)
+            self.assertEqual(audit.packed_tasks(root,meta),expected)
+            for name,rows in [('warm.json',expected[:5]),('all.json',expected)]:
+                for field,value in [('ligand_row',1),('ligand_row',False),('box_json','other'),('seed',43)]:
+                    with self.subTest(name=name,field=field,value=value),self.assertRaises(ValueError):
+                        write(name,[{**rows[0],field:value},*rows[1:]])
+                        audit.packed_tasks(root,meta)
+                    write(name,rows)
+            with self.assertRaises(ValueError):
+                audit.packed_tasks(root,dict(meta,rows=['second','first']))
+
     def test_full_pool_not_just_stored_winners(self):
         f = self.fixture()
         old = audit.validate(f)

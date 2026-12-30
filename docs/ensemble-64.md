@@ -521,8 +521,10 @@ A stricter offline replay compared each full task manifest except `timing_ms`
 and the six CUDA timing counters. It also checked empty failure fields and
 rank-1 score agreement at manifest precision (six decimals), not full-precision
 score equality. The ten pairs retained zero drift and byte-identical `runs.csv`
-and `summary.csv`. The historical seal does not independently hash `all.json`;
-the replay checks task IDs and seeds against it, not its original bytes.
+and `summary.csv`. The historical seal does not independently hash `all.json`
+or `warm.json`. Replay instead reconstructs both from the sealed plan and
+first-seen ligand row order, requiring byte equality before comparing results.
+These are checks on the archived input files, not proof of runtime file access.
 
 ## CH64: use the simple Vina route first
 

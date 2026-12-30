@@ -79,15 +79,34 @@ def save(path,records):
         w.writerows(records)
 
 
+def packed_tasks(raw,meta):
+    # CH63 recorded the plan and row order in run.json, but not separate
+    # manifest hashes. Reproduce the pinned runner's first-seen packing.
+    from ensemble64 import tasks
+    indices = {}
+    items = list(tasks(meta['plan']))
+    for item in items:
+        item['ligand_row'] = indices.setdefault(item.pop('ligand'),len(indices))
+    require(list(indices)==meta['rows'],'packed ligand order drift')
+    for name,group in [('warm',items[:5]),('all',items)]:
+        require((raw/(name+'.json')).read_bytes()==json.dumps(dict(tasks=group)).encode(),
+                f'{name} task manifest drift')
+    return items
+
+
 def report(raw,out,digest,smoke):
     log = raw/'attempts.jsonl'
-    meta = read(raw/'run.json')
+    meta_bytes = (raw/'run.json').read_bytes()
+    meta = json.loads(meta_bytes)
     order = 'AB' if smoke else 'ABBABAABABBABAABABBA'
-    require(sha(log)==digest and meta['order']==order and meta['source']==sha(Path(__file__).with_name('diversity_database.py')),
-            'run identity drift')
-    records = [json.loads(line) for line in log.read_text().splitlines()]
+    attempts = log.read_bytes()
+    require(hashlib.sha256(attempts).hexdigest()==digest and meta['order']==order and
+            meta['source']==sha(Path(__file__).with_name('diversity_database.py')), 'run identity drift')
+    records = [json.loads(line) for line in attempts.splitlines()]
     require(len(records)==2*len(order) and meta['library']=={p.name:sha(p) for p in (raw/'library').iterdir()},'incomplete run')
-    tasks = read(raw/'all.json')['tasks']
+    meta_hash = hashlib.sha256(meta_bytes).hexdigest()
+    require(all(r['meta']==meta_hash for r in records),'run metadata drift')
+    tasks = packed_tasks(raw,meta)
     expected = {t['task_id']:t for t in tasks}
     require(len(tasks)==len(expected)==128 and len({t['ligand_row'] for t in tasks})==32,'unexpected cohort')
     result = []
@@ -98,7 +117,7 @@ def report(raw,out,digest,smoke):
         for j,name in enumerate(('warm','all')):
             r = records[2*i+j]
             d = directory/name
-            require((r['index'],r['label'],r['name'],r['exit'])==(i,label,name,0) and r['meta']==sha(raw/'run.json')
+            require((r['index'],r['label'],r['name'],r['exit'])==(i,label,name,0)
                     and r['batch']==sha(d/'batch_manifest.json') and r['journal']==sha(d/'journal.jsonl')
                     and ('--result-db' in r['cmd'])==db and 0<r['wall']<300,'attempt drift')
             m = read(d/'batch_manifest.json')
