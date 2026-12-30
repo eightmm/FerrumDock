@@ -358,6 +358,27 @@ class EvidenceTest(unittest.TestCase):
         self.assertTrue(summary["gate_passed"])
         self.assertIn("Sustained memory", ops.markdown(summary))
 
+    def test_sustained_drain_cannot_substitute_for_work(self):
+        data = self.sustained()
+        waves = data['rows'][0]['waves']
+        for key in ('planned_task_ids', 'terminal_task_ids'):
+            waves[1][key].extend(waves[2][key])
+            waves[2][key].clear()
+        with self.assertRaisesRegex(ValueError, 'three non-empty'):
+            self.validate(data, 'sustained')
+
+    def test_sustained_impossible_wait_and_missing_gpu_measurement(self):
+        data = self.sustained()
+        row = data['rows'][0]
+        row['limits']['max_ready_wait_ms'] = 5000
+        row['waves'][1]['max_ready_wait_ms'] = 2001
+        with self.assertRaisesRegex(ValueError, 'wall time'):
+            self.validate(data, 'sustained')
+        row['waves'][1]['max_ready_wait_ms'] = 10
+        row['waves'][1]['gpu_high_water_bytes']['0'] = 0
+        with self.assertRaisesRegex(ValueError, 'GPU high-water'):
+            self.validate(data, 'sustained')
+
     def test_sustained_memory_credit_starvation_and_tail_gates(self):
         data = self.sustained()
         for key, value, error in (

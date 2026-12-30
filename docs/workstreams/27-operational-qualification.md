@@ -173,7 +173,7 @@ numbers are rejected.
 | `metrics` | Integer `planned`, `completed`, `failed`, `cancelled`, `host_rss_bytes` (peak RSS), `wall_seconds` (synchronized full run), `tasks_per_s`, `task_latency_ms` (task ID to actual elapsed milliseconds for every terminal outcome), `p50_task_ms`, and `p95_task_ms`. |
 | Each `gpu_metrics` entry | CUDA-local `ordinal`, `high_water_bytes`, `min_free_bytes`, `h2d_ms`, `d2h_ms` and `compute_ms`. Stage totals can overlap. Collect device samples on the selected physical boards and identify the sampling boundary in the run notes. |
 | Scaling row | `comparison` (a cohort label shared by arms that differ in width, such as `static-warm`). Strong arms retain identical task/seed/input identities. Weak arms extend the same workload at constant tasks per GPU. Compare only cohorts with a 1-GPU baseline. |
-| Sustained row | `limits` with `host_rss_growth_bytes`, `vram_growth_bytes` and `max_ready_wait_ms`; `waves` is an ordered array of at least three samples. |
+| Sustained row | `limits` with `host_rss_growth_bytes`, `vram_growth_bytes` and `max_ready_wait_ms`; `waves` must include at least three non-empty workload waves in order. An optional final empty drain does not count. Each sample must report positive high-water bytes per selected GPU and a maximum ready wait no longer than the run wall time (0.001 ms rounding allowance). |
 | Each wave | One-based `wave`, `planned_task_ids`, `terminal_task_ids`, `tail_flushed`, `pending_tasks`, `outstanding_credits`, `outstanding_leases`, `max_ready_wait_ms`, `host_rss_bytes`, and `gpu_high_water_bytes` (ordinal strings mapped to per-wave peaks, empty on CPU). |
 
 Use the SHA-256 of Python's

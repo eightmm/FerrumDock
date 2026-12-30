@@ -415,17 +415,21 @@ def validate_sustained(row, tasks, metrics, gpu):
             require(integer(wave[key], key) == 0, f"wave {index}: leaked {key}")
         wait = number(wave["max_ready_wait_ms"], "wave ready queue wait")
         require(wait <= wait_limit, f"wave {index}: ready queue starvation bound exceeded")
+        require(wait <= metrics["wall_seconds"] * 1000 + 0.001,
+                f"wave {index}: ready queue wait exceeds run wall time")
         rss.append(integer(wave["host_rss_bytes"], "wave host RSS", 1))
         require(rss[-1] <= metrics["host_rss_bytes"], f"wave {index}: host RSS exceeds run peak")
         peaks = object_value(wave["gpu_high_water_bytes"], "wave GPU high-water bytes")
         require(peaks.keys() == {str(ordinal) for ordinal in gpu}, f"wave {index}: missing GPU samples")
         for ordinal, device in gpu.items():
-            peak = integer(peaks[str(ordinal)], "wave GPU high-water bytes")
+            peak = integer(peaks[str(ordinal)], "wave GPU high-water bytes", 1)
             require(peak <= device["high_water_bytes"], f"wave {index}: GPU memory exceeds run peak")
             vram[ordinal].append(peak)
         summary.append(dict(wave=index, tasks=len(planned), host_rss_bytes=rss[-1],
                             gpu_high_water_bytes=peaks, max_ready_wait_ms=wait))
     require(seen == tasks.keys(), "sustained waves do not cover all logical task IDs")
+    require(sum(wave["tasks"] > 0 for wave in summary) >= 3,
+            "sustained evidence requires at least three non-empty workload waves")
     for name, series, limit in [
         ("host RSS", rss, rss_limit),
         *((f"GPU {ordinal} VRAM", values, vram_limit) for ordinal, values in vram.items()),
