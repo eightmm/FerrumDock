@@ -47,6 +47,7 @@ from freeze_sources import ID_RE as ROSTER_ID_RE, parse_roster  # noqa: E402
 import run_journal as RJ  # noqa: E402
 
 RMSD_THRESHOLD = 2.0
+TORSION_STRATA = ("0-2", "3-6", "7-12", "13+", "unknown")
 DEFAULT_SEEDS = (42, 43, 44, 45, 46)
 FULL_COHORT_TARGETS = 308
 PREPARED_FILES = ("receptor.pdbqt", "receptor.fdmol", "ligand.pdbqt", "ligand.fdmol", "box.json")
@@ -187,7 +188,16 @@ def _validate_records(records: list[dict], targets: list[dict], seeds: list[int]
 
 
 def _torsion_stratum(row: dict) -> str:
-    return str(row.get("torsion_stratum") or "unknown")
+    st = row.get("torsion_stratum", "unknown")
+    if st not in TORSION_STRATA:
+        raise ValueError("invalid torsion stratum")
+    return st
+
+
+def _overlap(row: dict) -> bool | None:
+    if "exact_pdb_overlap" in row and type(row["exact_pdb_overlap"]) is not bool:
+        raise ValueError("invalid exact PDB overlap flag")
+    return row.get("exact_pdb_overlap")
 
 
 def _load_target_geometry(
@@ -757,6 +767,19 @@ def summarize_records(records: list[dict], expected_pb: bool = True) -> dict:
     completed = [r for r in records if r["status"] == "completed"]
     by_target: dict[str, list[dict]] = defaultdict(list)
     for r in records:
+        for key in ("top1_sym_rmsd", "top9_sym_rmsd", "top1_direct_rmsd", "wall_seconds", "search_seconds"):
+            value = r.get(key)
+            if value is None:
+                continue
+            try:
+                valid = type(value) in (int, float) and math.isfinite(value) and value >= 0
+            except OverflowError:
+                valid = False
+            if not valid:
+                raise ValueError(f"invalid nonnegative measurement: {key}")
+        for key in ("top1_pb_valid", "top9_joint"):
+            if r.get(key) is not None and type(r[key]) is not bool:
+                raise ValueError(f"invalid boolean endpoint: {key}")
         by_target[r["target_id"]].append(r)
 
     def rate_stats(pred_fn, measured_fn=None) -> dict:
@@ -822,18 +845,26 @@ def summarize_records(records: list[dict], expected_pb: bool = True) -> dict:
 
 def aggregate_all(records: list[dict], expected_pb: bool = True) -> dict:
     """Compute overall, non-overlap, preparation-success and torsion-stratum summaries."""
+    strata = {name: [] for name in TORSION_STRATA}
+    by_target = {}
+    for r in records:
+        # Historical rows may omit metadata. Keep them in the denominator,
+        # but missing overlap information cannot establish non-overlap.
+        st = _torsion_stratum(r)
+        metadata = (st, _overlap(r), _is_prepared_row(r))
+        if by_target.setdefault(r["target_id"], metadata) != metadata:
+            raise ValueError("target subgroup changed across seeds")
+        strata[st].append(r)
     return {
         "overall": summarize_records(records, expected_pb=expected_pb),
         "exact_pdb_nonoverlap": summarize_records(
-            [r for r in records if not r.get("exact_pdb_overlap", False)], expected_pb=expected_pb
+            [r for r in records if r.get("exact_pdb_overlap") is False], expected_pb=expected_pb
         ),
         "prepared_only": summarize_records(
             [r for r in records if _is_prepared_row(r)], expected_pb=expected_pb
         ),
         "by_torsion_stratum": {
-            st: summarize_records([r for r in records if r.get("torsion_stratum") == st], expected_pb=expected_pb)
-            for st in ("0-2", "3-6", "7-12", "13+", "unknown")
-            if any(r.get("torsion_stratum") == st for r in records)
+            st: summarize_records(rows, expected_pb=expected_pb) for st, rows in strata.items() if rows
         },
     }
 
@@ -912,7 +943,7 @@ def _new_row(row: dict, tid: str, seed: int, args, resident: dict, prepared_hash
         "pdb_id": row.get("pdb_id"),
         "ccd_id": row.get("ccd_id"),
         "seed": seed,
-        "exact_pdb_overlap": bool(row.get("exact_pdb_overlap", False)),
+        **({"exact_pdb_overlap": _overlap(row)} if "exact_pdb_overlap" in row else {}),
         "active_torsions": row.get("active_torsions"),
         "torsion_stratum": _torsion_stratum(row),
         "prep_status": row["prep_status"],

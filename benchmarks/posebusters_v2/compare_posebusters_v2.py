@@ -346,6 +346,11 @@ def load_receipt(
     if manifest.get("schema") != MANIFEST_SCHEMA:
         raise ReceiptError(f"unexpected prepared manifest schema: {manifest.get('schema')!r}")
     roster_rows = manifest.get("targets") or []
+    for t in roster_rows:
+        if t.get("torsion_stratum", "unknown") not in STRATA:
+            raise ReceiptError("invalid torsion stratum in prepared manifest")
+        if "exact_pdb_overlap" in t and type(t["exact_pdb_overlap"]) is not bool:
+            raise ReceiptError("invalid overlap flag in prepared manifest")
     roster = [t["target_id"] for t in roster_rows]
     if len(roster) != len(set(roster)):
         raise ReceiptError("duplicate target_id in prepared manifest")
@@ -553,7 +558,7 @@ def compare_receipts(a: dict, b: dict, *, n_draws: int = 10000) -> dict:
     roster = a["roster"]
     ids = [t["target_id"] for t in roster]
     stratum = {t["target_id"]: t.get("torsion_stratum") or "unknown" for t in roster}
-    nonoverlap = [t for t in roster if not t.get("exact_pdb_overlap", False)]
+    nonoverlap = [t for t in roster if t.get("exact_pdb_overlap") is False]
 
     endpoints = {name: _paired(a, b, pred, ids, n_draws) for name, pred in ENDPOINTS.items()}
     primary = ENDPOINTS["top1_joint"]

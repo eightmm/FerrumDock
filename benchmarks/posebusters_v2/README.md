@@ -356,6 +356,12 @@ result/manifest/PB evaluation failures are `dock_failed`, `timeout` and
 denominators to which its target belongs. `prepared_only` uses preparation
 status, so it includes every failure after successful preparation. A terminal
 identity check detects missing, duplicate, substituted or nonterminal records.
+Only explicit `exact_pdb_overlap: false` establishes nonoverlap. Absent flags
+stay out of that subgroup; omitted torsion strata count as `unknown` rather
+than disappearing from the stratified denominator. The runner rejects
+inconsistent subgroup assignments across seeds, malformed boolean endpoints,
+and negative or nonfinite RMSDs and durations. Missing measurements remain
+unavailable, not successful observations.
 
 The summary keeps schema `fd-posebusters-v2-summary-v1` and declares endpoint
 semantics as `fd-posebusters-v2-metrics-v2`. It records scope, requested options,

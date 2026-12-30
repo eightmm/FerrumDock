@@ -177,6 +177,21 @@ class Base(unittest.TestCase):
 
 
 class TestPairedReceipts(Base):
+    def test_unknown_overlap_is_not_a_nonoverlap_control(self):
+        manifest = json.loads(self.env.manifest.read_text())
+        for target in manifest['targets']:
+            target.pop('exact_pdb_overlap')
+        self.env.manifest.write_text(json.dumps(manifest))
+        out = self.env.cmp(self.env.receipt('a'), self.env.receipt('b'))
+        self.assertEqual(out['exact_pdb_nonoverlap_top1_joint']['n_targets'], 0)
+        self.assertEqual(out['endpoints']['top1_joint']['n_targets'], len(TARGETS))
+        for i, (key, bad) in enumerate([('exact_pdb_overlap', 0), ('torsion_stratum', '8+')]):
+            manifest['targets'][0][key] = bad
+            self.env.manifest.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(CMP.ReceiptError, 'invalid .* in prepared manifest'):
+                self.env.cmp(self.env.receipt(f'a{i}'), self.env.receipt(f'b{i}'))
+            del manifest['targets'][0][key]
+
     def test_signed_target_level_differences_and_strata(self):
         a = self.env.receipt("a", {(T1, 42), (T2, 42)})
         b = self.env.receipt("b", {(T1, 42), (T1, 43), (T3, 42), (T3, 43)}, failed={(T4, 42)})

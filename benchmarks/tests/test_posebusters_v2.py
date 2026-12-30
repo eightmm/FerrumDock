@@ -159,6 +159,39 @@ class TestPoseBustersSources(unittest.TestCase):
         self.assertEqual(agg["exact_pdb_nonoverlap"]["n_planned"], 3)
         self.assertEqual(agg["exact_pdb_nonoverlap"]["top1_joint"]["hits"], 1)
 
+    def test_aggregate_legacy_unknowns_and_stratum_consistency(self):
+        legacy = {"target_id": "legacy", "status": "timeout"}
+        agg = RUN.aggregate_all([legacy])
+        self.assertEqual(agg["by_torsion_stratum"]["unknown"]["n_planned"], 1)
+        self.assertEqual(agg["exact_pdb_nonoverlap"]["n_planned"], 0)
+        self.assertNotIn("torsion_stratum", legacy)
+        first = self._summary_rows()[0]
+        for change in ({"torsion_stratum": "8+"}, {"torsion_stratum": None},
+                       {"exact_pdb_overlap": 0}, {"torsion_stratum": "7-12"},
+                       {"exact_pdb_overlap": True}, {"prep_status": "prep_failed"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                RUN.aggregate_all([dict(first, seed=42), dict(first, seed=43, **change)])
+
+    def test_runner_does_not_invent_nonoverlap(self):
+        def make(**metadata):
+            return RUN._new_row(dict(prep_status="missing_source", **metadata), "t", 42,
+                                mock.Mock(), {"resolved": False}, {}, {})
+        self.assertNotIn("exact_pdb_overlap", make())
+        self.assertIs(make(exact_pdb_overlap=False)["exact_pdb_overlap"], False)
+        for bad in (0, None, "false"):
+            with self.assertRaises(ValueError):
+                make(exact_pdb_overlap=bad)
+
+    def test_summary_invalid_values_cannot_be_hits_or_times(self):
+        first = self._summary_rows()[0]
+        for key in ("top1_sym_rmsd", "top9_sym_rmsd", "top1_direct_rmsd", "wall_seconds", "search_seconds"):
+            for bad in (False, -0.1, float("nan"), float("inf"), 10**400, "1"):
+                with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                    RUN.summarize_records([{**first, key: bad}])
+        for key in ("top1_pb_valid", "top9_joint"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                RUN.summarize_records([{**first, key: 1}])
+
     def test_summary_ci_reuses_exact_bootstrap_only_for_equal_ordered_pairs(self):
         rows = self._summary_rows()
         metrics = ("top1_sym_le_2", "top9_sym_le_2", "top1_direct_le_2", "top1_pb_valid", "top1_joint", "top9_joint")
