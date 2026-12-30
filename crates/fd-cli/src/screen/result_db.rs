@@ -3,7 +3,8 @@
 //! atomically without replacing an existing file.
 
 use fd_optim::cache::{sha256_reader, Digest256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -80,22 +81,35 @@ struct Sink {
     rows: usize,
 }
 
+struct CheckpointSpan {
+    offset: u64,
+    length: usize,
+    sha256: Digest256,
+}
+
 impl Sink {
     fn flush(&mut self) -> Result<(), String> {
         if self.columns.rows == 0 {
             return Ok(());
         }
         let columns = &mut self.columns;
+        let rows = columns.rows;
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.schema.fields().len());
         for builder in &mut columns.text {
-            arrays.push(Arc::new(builder.finish()));
+            let bytes = builder.values_slice().len().min(GROUP_BYTES);
+            let mut next = StringBuilder::with_capacity(rows, bytes);
+            std::mem::swap(builder, &mut next);
+            arrays.push(Arc::new(next.finish()));
         }
         arrays.push(Arc::new(columns.best_score.finish()));
         for builder in &mut columns.counts {
             arrays.push(Arc::new(builder.finish()));
         }
         for builder in &mut columns.artifacts[..artifact_count(self.pool)] {
-            arrays.push(Arc::new(builder.finish()));
+            let bytes = builder.values_slice().len().min(GROUP_BYTES);
+            let mut next = StringBuilder::with_capacity(rows, bytes);
+            std::mem::swap(builder, &mut next);
+            arrays.push(Arc::new(next.finish()));
         }
         columns.rows = 0;
         columns.bytes = 0;
@@ -185,8 +199,10 @@ impl Sink {
 pub(super) struct Writer {
     destination: PathBuf,
     checkpoint: Option<File>,
+    checkpoint_offset: u64,
+    checkpoint_buf: Vec<u8>,
     checkpoint_dirty: bool,
-    pending: BTreeMap<String, String>,
+    pending: BTreeMap<String, CheckpointSpan>,
     /// `None` once published or after any error.
     sink: Option<Sink>,
 }
@@ -257,6 +273,8 @@ fn open_at(destination: PathBuf, path: PathBuf, pool: bool) -> Result<Shared, St
     Ok(Arc::new(Mutex::new(Writer {
         destination,
         checkpoint: None,
+        checkpoint_offset: 0,
+        checkpoint_buf: Vec::new(),
         checkpoint_dirty: false,
         pending: BTreeMap::new(),
         sink: Some(Sink {
@@ -283,35 +301,56 @@ pub(super) fn append(
     artifacts: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     let mut guard = lock(db)?;
+    let Writer {
+        checkpoint,
+        checkpoint_offset,
+        checkpoint_buf,
+        checkpoint_dirty,
+        pending,
+        sink: sink_slot,
+        ..
+    } = &mut *guard;
     // Taking the sink poisons on error or unwind and removes the temporary.
-    let mut sink = guard.sink.take().ok_or(CLOSED)?;
+    let mut sink = sink_slot.take().ok_or(CLOSED)?;
     let fields = ARTIFACTS.map(|(name, _)| artifacts.get(name).map(String::as_str));
     if fields.iter().flatten().count() != artifacts.len() {
         return Err("unexpected database artifact".into());
     }
     sink.append(row, fields)?;
-    if let Some(file) = guard.checkpoint.as_mut().filter(|_| row.has_artifacts()) {
-        let mut bytes = Vec::with_capacity(
-            8 * artifact_count(sink.pool) + fields.iter().flatten().map(|v| v.len()).sum::<usize>(),
-        );
-        for field in fields.into_iter().take(artifact_count(sink.pool)) {
-            let text = field.unwrap_or_default();
-            bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
-            bytes.extend_from_slice(text.as_bytes());
+    if let Some(file) = checkpoint.as_mut().filter(|_| row.has_artifacts()) {
+        let count = artifact_count(sink.pool);
+        let needed = 8 * count
+            + fields
+                .iter()
+                .take(count)
+                .flatten()
+                .map(|v| v.len())
+                .sum::<usize>();
+        checkpoint_buf.clear();
+        if checkpoint_buf.capacity() < needed {
+            checkpoint_buf.reserve(needed - checkpoint_buf.capacity());
         }
-        let offset = file.seek(SeekFrom::End(0)).map_err(error)?;
-        file.write_all(&bytes).map_err(error)?;
-        guard.checkpoint_dirty = true;
-        let receipt = format!(
-            r#","db_offset":{offset},"db_length":{},"db_sha256":"{}"}}"#,
-            bytes.len(),
-            fd_optim::cache::sha256(&bytes)
-        );
-        if guard.pending.insert(row.id.clone(), receipt).is_some() {
+        for field in fields.into_iter().take(count) {
+            let text = field.unwrap_or_default();
+            checkpoint_buf.extend_from_slice(&(text.len() as u64).to_le_bytes());
+            checkpoint_buf.extend_from_slice(text.as_bytes());
+        }
+        let offset = *checkpoint_offset;
+        file.write_all(checkpoint_buf).map_err(error)?;
+        *checkpoint_offset = offset
+            .checked_add(checkpoint_buf.len() as u64)
+            .ok_or("database checkpoint offset overflow")?;
+        *checkpoint_dirty = true;
+        let span = CheckpointSpan {
+            offset,
+            length: checkpoint_buf.len(),
+            sha256: fd_optim::cache::sha256(checkpoint_buf),
+        };
+        if pending.insert(row.id.clone(), span).is_some() {
             return Err("duplicate checkpoint task".into());
         }
     }
-    guard.sink = Some(sink);
+    *sink_slot = Some(sink);
     Ok(())
 }
 
@@ -349,7 +388,11 @@ pub(super) fn seal_group<'a>(
             .remove(id)
             .ok_or("missing database checkpoint")?;
         record.pop();
-        record.push_str(&span);
+        let _ = write!(
+            record,
+            r#","db_offset":{},"db_length":{},"db_sha256":"{}"}}"#,
+            span.offset, span.length, span.sha256
+        );
     }
     Ok(())
 }
@@ -409,6 +452,7 @@ pub(super) fn resume(
         }
         guard.sink.as_mut().ok_or(CLOSED)?.append(row, files)?;
     }
+    guard.checkpoint_offset = file.seek(SeekFrom::End(0)).map_err(error)?;
     guard.checkpoint = Some(file);
     drop(guard);
     Ok(db)
@@ -574,7 +618,7 @@ struct DofSink {
     mol_dest: PathBuf,
     mol_schema: SchemaRef,
     mol_cols: DofMoleculeCols,
-    seen_molecules: std::collections::BTreeSet<String>,
+    seen_molecules: HashSet<String>,
 
     poses_writer: ArrowWriter<File>,
     poses_temp: Temp,
@@ -633,10 +677,18 @@ impl DofSink {
             return Ok(());
         }
         let c = &mut self.poses_cols;
+        let len_cap = c.torsion_lengths.len();
+        let val_cap = c.torsion_values.len();
         let torsions = ListArray::try_new(
             Arc::new(Field::new("item", DataType::Float32, false)),
-            OffsetBuffer::from_lengths(std::mem::take(&mut c.torsion_lengths)),
-            Arc::new(Float32Array::from(std::mem::take(&mut c.torsion_values))),
+            OffsetBuffer::from_lengths(std::mem::replace(
+                &mut c.torsion_lengths,
+                Vec::with_capacity(len_cap),
+            )),
+            Arc::new(Float32Array::from(std::mem::replace(
+                &mut c.torsion_values,
+                Vec::with_capacity(val_cap),
+            ))),
             None,
         )
         .map_err(error)?;
@@ -866,7 +918,7 @@ pub(super) fn open_dof(root: &Path) -> Result<DofShared, String> {
             mol_dest,
             mol_schema,
             mol_cols: DofMoleculeCols::default(),
-            seen_molecules: std::collections::BTreeSet::new(),
+            seen_molecules: HashSet::new(),
             poses_writer,
             poses_temp,
             poses_dest,

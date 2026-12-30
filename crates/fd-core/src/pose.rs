@@ -4,7 +4,11 @@ use crate::{EvalError, Vec3};
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
+#[inline]
 pub fn wrap_angle_pi(angle: f64) -> Result<f64, EvalError> {
+    if angle > -PI && angle <= PI {
+        return Ok(angle);
+    }
     if !angle.is_finite() {
         return Err(EvalError::NonFinite("angle"));
     }
@@ -453,14 +457,25 @@ struct FragmentTree {
     enclosing: Vec<u32>,
     /// Deepest joint whose moving set contains each atom (`joints.len()` = root).
     owner: Vec<u32>,
+    /// Precomputed reference-frame `(unit_axis, child_origin)` per joint.
+    local_axes: Vec<(Vec3, Vec3)>,
 }
 
 impl FragmentTree {
     /// Build the tree, or return `None` when the moving sets are not strictly
     /// nested the way a bond tree is (the reference path stays exact).
-    fn build(atoms: usize, joints: &[TorsionJoint]) -> Option<Self> {
+    fn build(reference_coords: &[Vec3], joints: &[TorsionJoint]) -> Option<Self> {
+        let atoms = reference_coords.len();
         if joints.len() > TREE_MAX_JOINTS {
             return None;
+        }
+        let mut local_axes = Vec::with_capacity(joints.len());
+        for j in joints {
+            let o = reference_coords[j.child_atom];
+            let u = (o - reference_coords[j.parent_atom])
+                .try_normalize(1e-6)
+                .ok()?;
+            local_axes.push((u, o));
         }
         let moving: Vec<BTreeSet<usize>> = joints
             .iter()
@@ -499,20 +514,24 @@ impl FragmentTree {
                 }
             }
         }
-        Some(Self { enclosing, owner })
+        Some(Self {
+            enclosing,
+            owner,
+            local_axes,
+        })
     }
 }
 
 /// `x -> m x + t`; `identity` marks the exact identity so untouched fragments
-/// are copied bit-for-bit.
+/// are copied bit-for-bit (matches baseline `apply_pose` FP64 order exactly).
 #[derive(Clone, Copy)]
-struct Affine {
+struct ExactAffine {
     m: [[f64; 3]; 3],
     t: Vec3,
     identity: bool,
 }
 
-impl Affine {
+impl ExactAffine {
     const IDENTITY: Self = Self {
         m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         t: Vec3::ZERO,
@@ -542,6 +561,42 @@ impl Affine {
     }
 }
 
+/// `x -> m x + t` without an identity flag for `apply_pose_fast`.
+#[derive(Clone, Copy)]
+struct Affine {
+    m: [[f64; 3]; 3],
+    t: Vec3,
+}
+
+impl Affine {
+    const IDENTITY: Self = Self {
+        m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        t: Vec3::ZERO,
+    };
+
+    #[inline(always)]
+    fn apply(&self, x: Vec3) -> Vec3 {
+        mat_vec(&self.m, x) + self.t
+    }
+
+    /// Compose on the right with a local rotation `R` about reference point `o`:
+    /// `p -> self(o + R (p - o)) = (self.m * R) p + (self(o) - (self.m * R) o)`.
+    #[inline]
+    fn mul_local_rot(&self, r: &[[f64; 3]; 3], o: Vec3) -> Self {
+        let mut m = [[0.0; 3]; 3];
+        for (i, row) in m.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v = self.m[i][0] * r[0][j] + self.m[i][1] * r[1][j] + self.m[i][2] * r[2][j];
+            }
+        }
+        Self {
+            m,
+            t: self.apply(o) - mat_vec(&m, o),
+        }
+    }
+}
+
+#[inline(always)]
 fn mat_vec(m: &[[f64; 3]; 3], v: Vec3) -> Vec3 {
     Vec3::new(
         m[0][0] * v.x + m[0][1] * v.y + m[0][2] * v.z,
@@ -633,7 +688,7 @@ impl MolecularKinematics {
                 }
             }
         }
-        let tree = FragmentTree::build(reference_coords.len(), &joints);
+        let tree = FragmentTree::build(&reference_coords, &joints);
         Ok(Self {
             reference_coords,
             pivot_ref,
@@ -879,6 +934,30 @@ impl MolecularKinematics {
         }
     }
 
+    /// Faster root-first variant of [`Self::apply_pose`] using precomputed
+    /// reference-frame torsion axes and single-pass composition (`G * R_local`).
+    /// Intended for high-volume candidate selection; agrees with
+    /// [`Self::apply_pose`] and [`Self::apply_pose_reference`] to FP64 roundoff,
+    /// copies the reference bit-for-bit on the identity pose, and falls back to
+    /// [`Self::apply_pose_reference`] on non-finite intermediates.
+    pub fn apply_pose_fast(&self, pose: &Pose, out_coords: &mut [Vec3]) -> Result<(), EvalError> {
+        let result = match &self.tree {
+            None => return self.apply_pose_reference(pose, out_coords),
+            Some(t) if self.joints.len() < 8 => self.apply_pose_tree_fast::<9>(t, pose, out_coords),
+            Some(t) if self.joints.len() < 16 => {
+                self.apply_pose_tree_fast::<17>(t, pose, out_coords)
+            }
+            Some(t) if self.joints.len() < 24 => {
+                self.apply_pose_tree_fast::<25>(t, pose, out_coords)
+            }
+            Some(t) => self.apply_pose_tree_fast::<{ TREE_MAX_JOINTS + 1 }>(t, pose, out_coords),
+        };
+        match result {
+            Err(EvalError::NonFinite(_)) => self.apply_pose_reference(pose, out_coords),
+            other => other,
+        }
+    }
+
     fn apply_pose_tree<const SLOTS: usize>(
         &self,
         tree: &FragmentTree,
@@ -891,7 +970,7 @@ impl MolecularKinematics {
         let n = self.joints.len();
         // Position of an axis atom just before joint `k` acts: an atom owned
         // by `k` itself still sits in the enclosing fragment's frame.
-        let before = |cum: &[Affine], k: usize, a: usize| {
+        let before = |cum: &[ExactAffine], k: usize, a: usize| {
             let owner = match tree.owner[a] {
                 o if o as usize == k => tree.enclosing[k],
                 o => o,
@@ -900,7 +979,7 @@ impl MolecularKinematics {
         };
         // `cum[k]` is the torsion-only transform of fragment `k`; `cum[n]` is
         // the root body and stays the identity.
-        let mut cum = [Affine::IDENTITY; SLOTS];
+        let mut cum = [ExactAffine::IDENTITY; SLOTS];
         for (k, (j, &angle)) in self.joints.iter().zip(&pose.torsions).enumerate() {
             let base = cum[tree.enclosing[k] as usize];
             cum[k] = if angle == 0.0 {
@@ -938,6 +1017,75 @@ impl MolecularKinematics {
             *out = cum[owner as usize].apply(x);
         }
         if !out_coords.iter().all(|v| v.is_finite()) {
+            return Err(EvalError::NonFinite("transformed coordinates"));
+        }
+        Ok(())
+    }
+
+    fn apply_pose_tree_fast<const SLOTS: usize>(
+        &self,
+        tree: &FragmentTree,
+        pose: &Pose,
+        out_coords: &mut [Vec3],
+    ) -> Result<(), EvalError> {
+        pose.validate()?;
+        dimension(self.joints.len(), pose.torsions.len())?;
+        dimension(self.reference_coords.len(), out_coords.len())?;
+        if pose.orientation == UnitQuaternion::IDENTITY
+            && pose.translation == Vec3::ZERO
+            && pose.torsions.iter().all(|&a| a == 0.0)
+        {
+            out_coords.copy_from_slice(&self.reference_coords);
+            return Ok(());
+        }
+        let n = self.joints.len();
+        // Start with the rigid-body transform at the root fragment `cum[n]`
+        // and right-multiply each joint's precomputed reference-frame rotation:
+        // `G * R_local(u_ref, o_ref, angle) == R(G.m*u_ref, G(o_ref), angle) * G`.
+        let mut cum = [Affine::IDENTITY; SLOTS];
+        if pose.orientation != UnitQuaternion::IDENTITY || pose.translation != Vec3::ZERO {
+            let (w, x, y, z) = (
+                pose.orientation.w(),
+                pose.orientation.x(),
+                pose.orientation.y(),
+                pose.orientation.z(),
+            );
+            let (xx, yy, zz) = (x * x, y * y, z * z);
+            let (xy, xz, yz) = (x * y, x * z, y * z);
+            let (wx, wy, wz) = (w * x, w * y, w * z);
+            let g = [
+                [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
+                [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
+                [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
+            ];
+            cum[n] = Affine {
+                m: g,
+                t: (self.pivot_ref + pose.translation) - mat_vec(&g, self.pivot_ref),
+            };
+        }
+        for k in 0..n {
+            let base = cum[tree.enclosing[k] as usize];
+            let angle = pose.torsions[k];
+            cum[k] = if angle == 0.0 {
+                base
+            } else {
+                let (u, o) = tree.local_axes[k];
+                let (s, c) = angle.sin_cos();
+                base.mul_local_rot(&axis_angle_matrix(u, s, c), o)
+            };
+        }
+        for ((out, &x), &owner) in out_coords
+            .iter_mut()
+            .zip(&self.reference_coords)
+            .zip(&tree.owner)
+        {
+            *out = cum[owner as usize].apply(x);
+        }
+        let mut all_finite = true;
+        for v in out_coords.iter() {
+            all_finite &= v.x.is_finite() & v.y.is_finite() & v.z.is_finite();
+        }
+        if !all_finite {
             return Err(EvalError::NonFinite("transformed coordinates"));
         }
         Ok(())
@@ -1458,6 +1606,29 @@ mod fragment_tree_tests {
         k.apply_pose(&Pose::identity(k.joints.len()), &mut out)
             .unwrap();
         assert_eq!(out, k.reference_coords);
+        out.fill(Vec3::ZERO);
+        k.apply_pose_fast(&Pose::identity(k.joints.len()), &mut out)
+            .unwrap();
+        assert_eq!(out, k.reference_coords);
+    }
+
+    #[test]
+    fn apply_pose_fast_matches_apply_pose_on_random_trees() {
+        let mut rng = Lcg(0xfeed);
+        for case in 0..100 {
+            let atoms = 2 + rng.index(40);
+            let chance = rng.range(0.0, 1.0);
+            let k = random_molecule(&mut rng, atoms, chance, case % 3 == 0);
+            let pose = random_pose(&mut rng, &k, case % 2 * 2);
+            let mut exact = vec![Vec3::ZERO; atoms];
+            let mut fast = vec![Vec3::ZERO; atoms];
+            k.apply_pose(&pose, &mut exact).unwrap();
+            k.apply_pose_fast(&pose, &mut fast).unwrap();
+            for (a, b) in exact.iter().zip(&fast) {
+                let scale = 1.0 + a.norm();
+                assert!((*a - *b).norm() <= 1e-11 * scale);
+            }
+        }
     }
 
     #[test]

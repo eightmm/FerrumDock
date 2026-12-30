@@ -5,7 +5,6 @@
 //! and torsion tree hierarchy without inventing missing chemistry.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use fd_chem::{BondOrder, BondSource, HydrogenPolicy, MoleculeRole, PreparedMolecule};
@@ -151,39 +150,57 @@ fn clean_zero(val: f64, eps: f64) -> f64 {
     }
 }
 
+fn write_fixed_coord(
+    out: &mut String,
+    val: f64,
+    eps: f64,
+    width: usize,
+    prec: usize,
+    atom_index: usize,
+    axis: &'static str,
+) -> Result<(), WriterError> {
+    let cleaned = clean_zero(val, eps);
+    let start = out.len();
+    let _ = write!(out, "{cleaned:>width$.prec$}");
+    if out.len() - start != width {
+        out.truncate(start);
+        return Err(WriterError::CoordinateOutOfRange { atom_index, axis });
+    }
+    Ok(())
+}
+
 pub(crate) fn format_pdbqt_coord(
     val: f64,
     atom_index: usize,
     axis: &'static str,
 ) -> Result<String, WriterError> {
-    let cleaned = clean_zero(val, 0.0005);
-    let formatted = format!("{cleaned:8.3}");
-    if formatted.len() != 8 {
-        return Err(WriterError::CoordinateOutOfRange { atom_index, axis });
-    }
+    let mut formatted = String::with_capacity(8);
+    write_fixed_coord(&mut formatted, val, 0.0005, 8, 3, atom_index, axis)?;
     Ok(formatted)
 }
 
-pub(crate) fn format_pdbqt_atom_line(
+fn write_pdbqt_atom_line(
+    out: &mut String,
     raw_record: &str,
     pos: Vec3,
     atom_index: usize,
-) -> Result<String, WriterError> {
+) -> Result<(), WriterError> {
     if raw_record.len() < 78 || !raw_record.is_ascii() {
         return Err(WriterError::InvalidMolecule(
             "prepared atom raw_record is not a valid >=78-column ASCII PDBQT record",
         ));
     }
-    let x = format_pdbqt_coord(pos.x, atom_index, "x")?;
-    let y = format_pdbqt_coord(pos.y, atom_index, "y")?;
-    let z = format_pdbqt_coord(pos.z, atom_index, "z")?;
-    let mut line = String::with_capacity(raw_record.len());
-    line.push_str(&raw_record[..30]);
-    line.push_str(&x);
-    line.push_str(&y);
-    line.push_str(&z);
-    line.push_str(&raw_record[54..]);
-    Ok(line)
+    let start = out.len();
+    out.push_str(&raw_record[..30]);
+    if let Err(err) = write_fixed_coord(out, pos.x, 0.0005, 8, 3, atom_index, "x")
+        .and_then(|()| write_fixed_coord(out, pos.y, 0.0005, 8, 3, atom_index, "y"))
+        .and_then(|()| write_fixed_coord(out, pos.z, 0.0005, 8, 3, atom_index, "z"))
+    {
+        out.truncate(start);
+        return Err(err);
+    }
+    out.push_str(&raw_record[54..]);
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -240,9 +257,18 @@ fn format_pdbqt(
 ) -> Result<String, WriterError> {
     validate_ligand_and_poses(ligand, poses)?;
 
-    let root_set: BTreeSet<_> = ligand.root_atom_indices.iter().copied().collect();
+    let mut is_root = vec![false; ligand.atoms.len()];
+    for &idx in &ligand.root_atom_indices {
+        if let Some(slot) = is_root.get_mut(idx) {
+            *slot = true;
+        }
+    }
     let branch_bounds = branch_bounds(ligand)?;
-    let mut out = String::new();
+    let estimated_per_pose = 512
+        + ligand.atoms.len() * 88
+        + ligand.branches.len() * 36
+        + ligand.remarks.iter().map(|r| r.len() + 1).sum::<usize>();
+    let mut out = String::with_capacity(poses.len().saturating_mul(estimated_per_pose));
     let torsdof = ligand
         .reported_torsdof
         .unwrap_or(ligand.active_torsion_count);
@@ -335,7 +361,7 @@ fn format_pdbqt(
             &mut out,
             ligand,
             &pose.coords,
-            &root_set,
+            &is_root,
             &branch_bounds,
             torsdof,
         )?;
@@ -369,26 +395,27 @@ fn write_pdbqt_body(
     out: &mut String,
     ligand: &PreparedMolecule,
     coords: &[Vec3],
-    root_set: &BTreeSet<usize>,
+    is_root: &[bool],
     branch_bounds: &[(usize, usize)],
     torsdof: usize,
 ) -> Result<(), WriterError> {
     let mut emitted = 0_usize;
     let _ = writeln!(out, "ROOT");
     for &atom_index in &ligand.root_atom_indices {
-        let line = format_pdbqt_atom_line(
+        write_pdbqt_atom_line(
+            out,
             &ligand.atoms[atom_index].raw.raw_record,
             coords[atom_index],
             atom_index,
         )?;
-        let _ = writeln!(out, "{line}");
+        out.push('\n');
         emitted += 1;
     }
     let _ = writeln!(out, "ENDROOT");
 
-    let mut open_branches: Vec<usize> = Vec::new();
+    let mut open_branches: Vec<usize> = Vec::with_capacity(ligand.branches.len().min(16));
     for (atom_index, &coord) in coords.iter().enumerate() {
-        if root_set.contains(&atom_index) {
+        if is_root[atom_index] {
             continue;
         }
         while let Some(&top) = open_branches.last() {
@@ -415,9 +442,13 @@ fn write_pdbqt_body(
                 open_branches.push(branch_idx);
             }
         }
-        let line =
-            format_pdbqt_atom_line(&ligand.atoms[atom_index].raw.raw_record, coord, atom_index)?;
-        let _ = writeln!(out, "{line}");
+        write_pdbqt_atom_line(
+            out,
+            &ligand.atoms[atom_index].raw.raw_record,
+            coord,
+            atom_index,
+        )?;
+        out.push('\n');
         emitted += 1;
     }
     while let Some(top) = open_branches.pop() {
@@ -435,19 +466,6 @@ fn write_pdbqt_body(
     }
     let _ = writeln!(out, "TORSDOF {torsdof}");
     Ok(())
-}
-
-fn format_sdf_coord(
-    val: f64,
-    atom_index: usize,
-    axis: &'static str,
-) -> Result<String, WriterError> {
-    let cleaned = clean_zero(val, 0.00005);
-    let formatted = format!("{cleaned:10.4}");
-    if formatted.len() != 10 {
-        return Err(WriterError::CoordinateOutOfRange { atom_index, axis });
-    }
-    Ok(formatted)
 }
 
 fn sdf_atom_charge_code(formal_charge: Option<i8>) -> u8 {
@@ -506,15 +524,17 @@ pub(crate) fn format_pose_sdf_with_tags(
     meta: &OutputMetadata,
     extra_tags: &[(&str, String)],
 ) -> Result<String, WriterError> {
-    let base = format_poses_sdf(ligand, std::slice::from_ref(pose), meta)?;
+    let mut out = format_poses_sdf(ligand, std::slice::from_ref(pose), meta)?;
     if extra_tags.is_empty() {
-        return Ok(base);
+        return Ok(out);
     }
-    let body = base
-        .strip_suffix("$$$$\n")
-        .ok_or_else(|| WriterError::InvalidPose("missing SDF terminator".to_owned()))?;
-    let mut out = String::with_capacity(base.len() + extra_tags.len() * 48);
-    out.push_str(body);
+    if !out.ends_with("$$$$\n") {
+        return Err(WriterError::InvalidPose(
+            "missing SDF terminator".to_owned(),
+        ));
+    }
+    out.truncate(out.len() - "$$$$\n".len());
+    out.reserve(extra_tags.len() * 48 + 5);
     for (name, value) in extra_tags {
         let _ = writeln!(out, ">  <{name}>");
         let _ = writeln!(out, "{value}");
@@ -609,21 +629,110 @@ fn dataset_pdbqt_value(value: &str) -> Result<&str, WriterError> {
     Ok(value)
 }
 
+#[cfg(test)]
 fn dataset_sdf_number(value: f64) -> String {
-    let decimal = value.to_string();
-    if decimal.len() > 200 {
-        format!("{value:e}")
+    let mut out = String::new();
+    write_sdf_score_number(
+        &mut out,
+        value,
+        Some(DatasetSdfTag {
+            pose_id: "",
+            run_id: "",
+            metric: "",
+            task_id: "",
+            attempt_id: "",
+            rank_scope: "",
+            receptor_conformer_id: "",
+            ligand_conformer_id: "",
+            ligand_prepared_id: "",
+            frame_id: "",
+            scoring_profile: "",
+            score_direction: "",
+            evaluation_mode: "",
+            refinement: &[],
+        }),
+    );
+    out
+}
+
+#[cfg(test)]
+fn sdf_score_number(value: f64, dataset: Option<DatasetSdfTag<'_>>) -> String {
+    let mut out = String::new();
+    write_sdf_score_number(&mut out, value, dataset);
+    out
+}
+
+fn write_sdf_score_number(out: &mut String, value: f64, dataset: Option<DatasetSdfTag<'_>>) {
+    if dataset.is_some() {
+        let start = out.len();
+        let _ = write!(out, "{value}");
+        if out.len() - start > 200 {
+            out.truncate(start);
+            let _ = write!(out, "{value:e}");
+        }
     } else {
-        decimal
+        let _ = write!(out, "{value:.6}");
     }
 }
 
-fn sdf_score_number(value: f64, dataset: Option<DatasetSdfTag<'_>>) -> String {
-    if dataset.is_some() {
-        dataset_sdf_number(value)
-    } else {
-        format!("{value:.6}")
+fn write_atom_serial_map(out: &mut String, ligand: &PreparedMolecule) {
+    for (idx, atom) in ligand.atoms.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{}:{}", idx + 1, atom.raw.serial);
     }
+}
+
+fn write_sdf_tag_header(out: &mut String, name: &str) {
+    out.push_str(">  <");
+    out.push_str(name);
+    out.push_str(">\n");
+}
+
+fn write_sdf_str_tag(out: &mut String, name: &str, value: &str) {
+    write_sdf_tag_header(out, name);
+    out.push_str(value);
+    out.push_str("\n\n");
+}
+
+fn write_sdf_score_tag(
+    out: &mut String,
+    name: &str,
+    value: f64,
+    dataset: Option<DatasetSdfTag<'_>>,
+) {
+    write_sdf_tag_header(out, name);
+    write_sdf_score_number(out, value, dataset);
+    out.push_str("\n\n");
+}
+
+fn write_sdf_title(out: &mut String, molecule_id: &str, rank: usize) {
+    let mut remaining = 80usize;
+    for ch in molecule_id.chars() {
+        if remaining == 0 {
+            break;
+        }
+        out.push(ch);
+        remaining -= 1;
+    }
+    if remaining > 0 {
+        for ch in "_mode_".chars() {
+            if remaining == 0 {
+                break;
+            }
+            out.push(ch);
+            remaining -= 1;
+        }
+    }
+    if remaining > 0 {
+        let mut buf = String::with_capacity(20);
+        let _ = write!(buf, "{rank}");
+        for ch in buf.chars().take(remaining) {
+            out.push(ch);
+        }
+    }
+    out.push('\n');
 }
 
 fn format_sdf(
@@ -643,13 +752,8 @@ fn format_sdf(
         });
     }
 
-    let atom_serial_map: String = ligand
-        .atoms
-        .iter()
-        .enumerate()
-        .map(|(idx, atom)| format!("{}:{}", idx + 1, atom.raw.serial))
-        .collect::<Vec<_>>()
-        .join(",");
+    let mut atom_serial_map = String::with_capacity(ligand.atoms.len() * 6);
+    write_atom_serial_map(&mut atom_serial_map, ligand);
 
     let (chg_entries, iso_entries) = atom_properties(ligand);
 
@@ -665,13 +769,13 @@ fn format_sdf(
         [&meta.molecule_id, &meta.backend, &meta.optimizer].map(String::as_str)
     };
 
-    let mut out = String::new();
+    let estimated_per_pose =
+        1024 + atom_serial_map.len() + ligand.atoms.len() * 72 + ligand.bonds.len() * 24;
+    let mut out = String::with_capacity(poses.len().saturating_mul(estimated_per_pose));
     for pose in poses {
         let s = &pose.score;
-        let title = format!("{molecule_id}_mode_{}", pose.rank);
-        let title_trimmed: String = title.chars().take(80).collect();
-        let _ = writeln!(out, "{title_trimmed}");
-        let _ = writeln!(out, "  FerrumDk          3D");
+        write_sdf_title(&mut out, molecule_id, pose.rank);
+        out.push_str("  FerrumDk          3D\n");
         let _ = writeln!(
             out,
             "hydrogen_policy={h_policy} bond_source={b_source} rank={}",
@@ -701,100 +805,109 @@ fn format_sdf(
                 ("FERRUMDOCK_RANK_ROLE", "retained"),
             ] {
                 let value = dataset_sdf_value(value)?;
-                let _ = writeln!(out, ">  <{name}>\n{value}\n");
+                write_sdf_str_tag(&mut out, name, value);
             }
         }
-        let tags: [(&str, String); 15] = [
-            ("FERRUMDOCK_MOLECULE_ID", molecule_id.to_string()),
-            ("FERRUMDOCK_RANK", pose.rank.to_string()),
-            ("FERRUMDOCK_CANDIDATE_ID", pose.candidate_id.to_string()),
-            ("FERRUMDOCK_CHAIN_ID", pose.chain_id.to_string()),
-            ("FERRUMDOCK_PROPOSAL_INDEX", pose.proposal_index.to_string()),
-            (
-                "FERRUMDOCK_REPORTED_SCORE",
-                sdf_score_number(s.reported_score, dataset),
-            ),
-            (
-                "FERRUMDOCK_INTERMOLECULAR",
-                sdf_score_number(s.intermolecular, dataset),
-            ),
-            (
-                "FERRUMDOCK_INTRAMOLECULAR",
-                sdf_score_number(s.intramolecular, dataset),
-            ),
-            (
-                "FERRUMDOCK_INTRA_REFERENCE",
-                sdf_score_number(s.intramolecular_reference, dataset),
-            ),
-            (
-                "FERRUMDOCK_BOX_PENALTY",
-                sdf_score_number(s.box_penalty, dataset),
-            ),
-            (
-                "FERRUMDOCK_SEARCH_OBJECTIVE",
-                sdf_score_number(s.search_objective, dataset),
-            ),
-            (
-                "FERRUMDOCK_RMSD_FROM_BEST",
-                sdf_score_number(pose.rmsd_from_best, dataset),
-            ),
-            ("FERRUMDOCK_HYDROGEN_POLICY", h_policy.to_owned()),
-            ("FERRUMDOCK_ATOM_SERIAL_MAP", atom_serial_map.clone()),
-            (
-                "FERRUMDOCK_EXECUTION",
-                format!("backend={backend} optimizer={optimizer} seed={}", meta.seed),
-            ),
-        ];
-        for (name, value) in tags {
-            let _ = writeln!(out, ">  <{name}>");
-            let _ = writeln!(out, "{value}");
-            let _ = writeln!(out);
-        }
+        write_sdf_str_tag(&mut out, "FERRUMDOCK_MOLECULE_ID", molecule_id);
+        let _ = writeln!(out, ">  <FERRUMDOCK_RANK>\n{}\n", pose.rank);
+        let _ = writeln!(out, ">  <FERRUMDOCK_CANDIDATE_ID>\n{}\n", pose.candidate_id);
+        let _ = writeln!(out, ">  <FERRUMDOCK_CHAIN_ID>\n{}\n", pose.chain_id);
+        let _ = writeln!(
+            out,
+            ">  <FERRUMDOCK_PROPOSAL_INDEX>\n{}\n",
+            pose.proposal_index
+        );
+        write_sdf_score_tag(
+            &mut out,
+            "FERRUMDOCK_REPORTED_SCORE",
+            s.reported_score,
+            dataset,
+        );
+        write_sdf_score_tag(
+            &mut out,
+            "FERRUMDOCK_INTERMOLECULAR",
+            s.intermolecular,
+            dataset,
+        );
+        write_sdf_score_tag(
+            &mut out,
+            "FERRUMDOCK_INTRAMOLECULAR",
+            s.intramolecular,
+            dataset,
+        );
+        write_sdf_score_tag(
+            &mut out,
+            "FERRUMDOCK_INTRA_REFERENCE",
+            s.intramolecular_reference,
+            dataset,
+        );
+        write_sdf_score_tag(&mut out, "FERRUMDOCK_BOX_PENALTY", s.box_penalty, dataset);
+        write_sdf_score_tag(
+            &mut out,
+            "FERRUMDOCK_SEARCH_OBJECTIVE",
+            s.search_objective,
+            dataset,
+        );
+        write_sdf_score_tag(
+            &mut out,
+            "FERRUMDOCK_RMSD_FROM_BEST",
+            pose.rmsd_from_best,
+            dataset,
+        );
+        write_sdf_str_tag(&mut out, "FERRUMDOCK_HYDROGEN_POLICY", h_policy);
+        write_sdf_str_tag(&mut out, "FERRUMDOCK_ATOM_SERIAL_MAP", &atom_serial_map);
+        let _ = writeln!(
+            out,
+            ">  <FERRUMDOCK_EXECUTION>\nbackend={backend} optimizer={optimizer} seed={}\n",
+            meta.seed
+        );
         if let Some(tag) = dataset {
             for (name, value) in [
-                (
-                    "FERRUMDOCK_CONSTRAINT_PENALTY",
-                    dataset_sdf_number(s.constraint_penalty),
-                ),
-                (
-                    "FERRUMDOCK_ROTATIONAL_WEIGHT",
-                    dataset_sdf_number(s.rotational_weight),
-                ),
+                ("FERRUMDOCK_CONSTRAINT_PENALTY", s.constraint_penalty),
+                ("FERRUMDOCK_ROTATIONAL_WEIGHT", s.rotational_weight),
                 (
                     "FERRUMDOCK_CONFORMATIONAL_DIVISOR",
-                    dataset_sdf_number(s.conformational_divisor),
+                    s.conformational_divisor,
                 ),
-                (
-                    "FERRUMDOCK_EFFECTIVE_TORSIONS",
-                    dataset_sdf_number(s.vina_effective_torsions),
-                ),
-                (
-                    "FERRUMDOCK_ACTIVE_TORSION_COUNT",
-                    s.active_torsion_count.to_string(),
-                ),
-                (
-                    "FERRUMDOCK_REPORTED_TORSDOF",
-                    s.reported_torsdof
-                        .map_or_else(|| "unavailable".to_owned(), |n| n.to_string()),
-                ),
-                (
-                    "FERRUMDOCK_MAX_BOX_VIOLATION",
-                    dataset_sdf_number(pose.max_box_violation),
-                ),
-                ("FERRUMDOCK_FEASIBLE", pose.feasible.to_string()),
+                ("FERRUMDOCK_EFFECTIVE_TORSIONS", s.vina_effective_torsions),
             ] {
-                let _ = writeln!(out, ">  <{name}>\n{value}\n");
+                write_sdf_score_tag(&mut out, name, value, dataset);
             }
+            let _ = writeln!(
+                out,
+                ">  <FERRUMDOCK_ACTIVE_TORSION_COUNT>\n{}\n",
+                s.active_torsion_count
+            );
+            write_sdf_tag_header(&mut out, "FERRUMDOCK_REPORTED_TORSDOF");
+            match s.reported_torsdof {
+                Some(n) => {
+                    let _ = writeln!(out, "{n}\n");
+                }
+                None => out.push_str("unavailable\n\n"),
+            }
+            write_sdf_score_tag(
+                &mut out,
+                "FERRUMDOCK_MAX_BOX_VIOLATION",
+                pose.max_box_violation,
+                dataset,
+            );
+            let _ = writeln!(out, ">  <FERRUMDOCK_FEASIBLE>\n{}\n", pose.feasible);
             for (name, value) in tag.refinement {
-                let serialized = value.map_or_else(|| "unavailable".to_owned(), dataset_sdf_number);
-                let _ = writeln!(
-                    out,
-                    ">  <FERRUMDOCK_HISTORICAL_{}>\n{serialized}\n",
-                    name.to_ascii_uppercase()
-                );
+                out.push_str(">  <FERRUMDOCK_HISTORICAL_");
+                for ch in name.chars() {
+                    out.push(ch.to_ascii_uppercase());
+                }
+                out.push_str(">\n");
+                match value {
+                    Some(v) => {
+                        write_sdf_score_number(&mut out, *v, dataset);
+                        out.push_str("\n\n");
+                    }
+                    None => out.push_str("unavailable\n\n"),
+                }
             }
         }
-        let _ = writeln!(out, "$$$$");
+        out.push_str("$$$$\n");
     }
 
     Ok(out)
@@ -833,15 +946,12 @@ fn write_sdf_body(
     );
 
     for (idx, (atom, &pos)) in ligand.atoms.iter().zip(coords).enumerate() {
-        let x = format_sdf_coord(pos.x, idx, "x")?;
-        let y = format_sdf_coord(pos.y, idx, "y")?;
-        let z = format_sdf_coord(pos.z, idx, "z")?;
+        write_fixed_coord(out, pos.x, 0.00005, 10, 4, idx, "x")?;
+        write_fixed_coord(out, pos.y, 0.00005, 10, 4, idx, "y")?;
+        write_fixed_coord(out, pos.z, 0.00005, 10, 4, idx, "z")?;
         let sym = atom.element.symbol();
         let chg = sdf_atom_charge_code(atom.formal_charge);
-        let _ = writeln!(
-            out,
-            "{x}{y}{z} {sym:<3} 0{chg:>3}  0  0  0  0  0  0  0  0  0  0"
-        );
+        let _ = writeln!(out, " {sym:<3} 0{chg:>3}  0  0  0  0  0  0  0  0  0  0");
     }
 
     for bond in &ligand.bonds {
@@ -933,29 +1043,34 @@ pub(crate) fn profile_structures(
             let _ = writeln!(pdbqt, "{remark}");
         }
     }
+    let mut is_root = vec![false; ligand.atoms.len()];
+    for &idx in &ligand.root_atom_indices {
+        if let Some(slot) = is_root.get_mut(idx) {
+            *slot = true;
+        }
+    }
     write_pdbqt_body(
         &mut pdbqt,
         ligand,
         coords,
-        &ligand.root_atom_indices.iter().copied().collect(),
+        &is_root,
         &branch_bounds(ligand)?,
         ligand
             .reported_torsdof
             .unwrap_or(ligand.active_torsion_count),
     )?;
     pdbqt.push_str("ENDMDL\n");
-    let title: String = ligand.provenance.molecule_id.chars().take(80).collect();
+    let mut sdf = String::with_capacity(256 + ligand.atoms.len() * 72 + ligand.bonds.len() * 24);
+    for ch in ligand.provenance.molecule_id.chars().take(80) {
+        sdf.push(ch);
+    }
     let policy = hydrogen_policy_label(ligand.provenance.hydrogen_policy);
-    let mut sdf =
-        format!("{title}\n  FerrumDk          3D\nhydrogen_policy={policy} profile={profile}\n");
+    let _ = writeln!(
+        sdf,
+        "\n  FerrumDk          3D\nhydrogen_policy={policy} profile={profile}"
+    );
     let (charge, isotope) = atom_properties(ligand);
     write_sdf_body(&mut sdf, ligand, coords, &charge, &isotope)?;
-    let serials: Vec<_> = ligand
-        .atoms
-        .iter()
-        .enumerate()
-        .map(|(i, a)| format!("{}:{}", i + 1, a.raw.serial))
-        .collect();
     let _ = writeln!(sdf, ">  <FERRUMDOCK_PROFILE>\n{profile}\n");
     let _ = writeln!(sdf, ">  <FERRUMDOCK_REPORTED_SCORE_KCAL_MOL>\n{score:.8}\n");
     if let Some(pose) = dock {
@@ -981,11 +1096,9 @@ pub(crate) fn profile_structures(
         )
         .unwrap();
     }
-    let _ = writeln!(
-        sdf,
-        ">  <FERRUMDOCK_ATOM_SERIAL_MAP>\n{}\n\n$$$$",
-        serials.join(",")
-    );
+    sdf.push_str(">  <FERRUMDOCK_ATOM_SERIAL_MAP>\n");
+    write_atom_serial_map(&mut sdf, ligand);
+    sdf.push_str("\n\n$$$$\n");
     Ok((pdbqt, sdf))
 }
 

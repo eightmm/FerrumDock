@@ -431,23 +431,26 @@ pub fn select_ranked_poses(
     recluster: Option<&ArchiveReclusterSpec>,
     pool_policy: InfeasiblePool,
 ) -> Result<RankedSelection, FinalizationError> {
-    let mut order: Vec<usize> = (0..poses.len()).collect();
-    order.sort_by(|&a, &b| {
+    let any_feasible = poses.iter().any(|p| p.feasible);
+    let strict = pool_policy == InfeasiblePool::StrictFeasible;
+    let infeasible_fallback = !strict && !any_feasible && !poses.is_empty();
+    let keep_all = infeasible_fallback
+        || (recluster.is_none() && pool_policy == InfeasiblePool::FeasibleFirst);
+    let mut pool: Vec<usize> = if keep_all {
+        (0..poses.len()).collect()
+    } else {
+        poses
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.feasible.then_some(i))
+            .collect()
+    };
+    pool.sort_by(|&a, &b| {
         (!poses[a].feasible)
             .cmp(&!poses[b].feasible)
             .then_with(|| (poses[a].score + 0.0).total_cmp(&(poses[b].score + 0.0)))
             .then_with(|| poses[a].tie.cmp(&poses[b].tie))
     });
-    let any_feasible = poses.iter().any(|p| p.feasible);
-    let strict = pool_policy == InfeasiblePool::StrictFeasible;
-    let infeasible_fallback = !strict && !any_feasible && !poses.is_empty();
-    let pool: Vec<usize> = if infeasible_fallback
-        || (recluster.is_none() && pool_policy == InfeasiblePool::FeasibleFirst)
-    {
-        order
-    } else {
-        order.into_iter().filter(|&i| poses[i].feasible).collect()
-    };
     let Some(spec) = recluster else {
         return Ok(RankedSelection {
             indices: pool.into_iter().take(max_modes).collect(),

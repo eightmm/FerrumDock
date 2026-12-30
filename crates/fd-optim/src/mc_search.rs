@@ -594,6 +594,17 @@ impl SearchBoxBounds {
         let max_c = self.max_corner();
         let mut max_v = 0.0_f64;
         for &x in coords {
+            // Comparing against finite bounds rejects NaN/Inf as well, so
+            // in-box atoms skip `norm()`/`sqrt()` completely (bit-identical).
+            let inside = (x.x >= min_c.x)
+                & (x.x <= max_c.x)
+                & (x.y >= min_c.y)
+                & (x.y <= max_c.y)
+                & (x.z >= min_c.z)
+                & (x.z <= max_c.z);
+            if inside {
+                continue;
+            }
             if !x.is_finite() {
                 return f64::INFINITY;
             }
