@@ -242,6 +242,82 @@ pub struct McChainSnapshot {
     pub best_pose: LocalOptPoseF32,
 }
 
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+fn snapshot_pose(
+    t: FdVec3F32,
+    q: FdVec4F32,
+    angles: &[f32],
+    previous: Option<&mut LocalOptPoseF32>,
+) -> LocalOptPoseF32 {
+    let mut torsions = previous
+        .map(|p| std::mem::take(&mut p.torsions))
+        .unwrap_or_default();
+    torsions.clear();
+    torsions.extend_from_slice(angles);
+    LocalOptPoseF32 {
+        translation: [t.x, t.y, t.z],
+        orientation: [q.w, q.x, q.y, q.z],
+        torsions,
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+struct SnapshotPoses<'a> {
+    translations: &'a [FdVec3F32],
+    orientations: &'a [FdVec4F32],
+    torsions: &'a [f32],
+}
+
+// The caller has synchronized the stream and borrowed all seven host slices.
+// Only now may the previous result surrender its storage.
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+#[inline]
+fn decode_snapshots(
+    states: &[FdMcChainStateF32],
+    current: SnapshotPoses<'_>,
+    best: SnapshotPoses<'_>,
+    nt: usize,
+    mut chains: Vec<McChainSnapshot>,
+    rankable: impl Fn(usize) -> bool,
+) -> (Vec<McChainSnapshot>, Option<usize>, u64, u64) {
+    chains.truncate(states.len());
+    chains.reserve(states.len() - chains.len());
+    let mut winner: Option<usize> = None;
+    let mut evaluations = 0u64;
+    let mut iterations = 0u64;
+    for (i, &st) in states.iter().enumerate() {
+        evaluations += u64::from(st.total_evaluations);
+        iterations += u64::from(st.total_iterations);
+        if rankable(i)
+            && st.has_best != 0
+            && st.best_feasible != 0
+            && winner.is_none_or(|prev| st.best_total_energy < states[prev].best_total_energy)
+        {
+            winner = Some(i);
+        }
+        let decode = |poses: &SnapshotPoses<'_>, old: Option<&mut LocalOptPoseF32>| {
+            snapshot_pose(
+                poses.translations[i],
+                poses.orientations[i],
+                &poses.torsions[i * nt..(i + 1) * nt],
+                old,
+            )
+        };
+        let mut old = chains.get_mut(i);
+        let snapshot = McChainSnapshot {
+            state: st,
+            cur_pose: decode(&current, old.as_deref_mut().map(|c| &mut c.cur_pose)),
+            best_pose: decode(&best, old.as_deref_mut().map(|c| &mut c.best_pose)),
+        };
+        if let Some(chain) = old {
+            *chain = snapshot;
+        } else {
+            chains.push(snapshot);
+        }
+    }
+    (chains, winner, evaluations, iterations)
+}
+
 /// Termination classes of every device local solve recorded in cumulative
 /// [`FdMcChainStateF32`] counters of the generic resident MC kernel.
 ///
@@ -1652,14 +1728,16 @@ impl GpuMcWorkspace {
         &mut self,
         pending: PendingMcChunk<'_>,
     ) -> Result<McChunkResult, CudaError> {
-        self.finish_chunk_with_profile(pending, None)
+        self.finish_chunk_reusing(pending, &mut None, None)
     }
 
-    /// Like [`Self::finish_chunk`], optionally replacing `profile` on success.
-    /// Uses the same barrier and transfers; no additional CUDA queries.
-    pub fn finish_chunk_with_profile(
+    /// Like [`Self::finish_chunk`], consuming the previous result for host storage
+    /// only on success. Errors leave the last completed work receipt intact.
+    /// Optional profiling uses the same barrier and transfers; no extra queries.
+    pub fn finish_chunk_reusing(
         &mut self,
         pending: PendingMcChunk<'_>,
+        previous: &mut Option<McChunkResult>,
         profile: Option<&mut McFinishProfile>,
     ) -> Result<McChunkResult, CudaError> {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -1729,57 +1807,23 @@ impl GpuMcWorkspace {
             let host_best_q = &cuda.pinned_best_q.as_slice()?[..n];
             let host_best_tor = &cuda.pinned_best_tor.as_slice()?[..tor_len];
 
-            let mut chains = Vec::with_capacity(n);
-            let mut best_feasible_chain: Option<usize> = None;
-            let mut total_evaluations = 0u64;
-            let mut total_iterations = 0u64;
-
-            for i in 0..n {
-                let st = host_states[i];
-                total_evaluations += u64::from(st.total_evaluations);
-                total_iterations += u64::from(st.total_iterations);
-                let rankable =
-                    cuda.repulsion.is_none() || steric::GpuStericEpoch::lambda(i) == Some(1.0);
-                if rankable && st.has_best != 0 && st.best_feasible != 0 {
-                    let replace = match best_feasible_chain {
-                        None => true,
-                        Some(prev) => st.best_total_energy < host_states[prev].best_total_energy,
-                    };
-                    if replace {
-                        best_feasible_chain = Some(i);
-                    }
-                }
-                let tor_slice = |buf: &[f32]| {
-                    if nt == 0 {
-                        Vec::new()
-                    } else {
-                        buf[i * nt..(i + 1) * nt].to_vec()
-                    }
-                };
-                chains.push(McChainSnapshot {
-                    state: st,
-                    cur_pose: LocalOptPoseF32 {
-                        translation: [host_cur_t[i].x, host_cur_t[i].y, host_cur_t[i].z],
-                        orientation: [
-                            host_cur_q[i].w,
-                            host_cur_q[i].x,
-                            host_cur_q[i].y,
-                            host_cur_q[i].z,
-                        ],
-                        torsions: tor_slice(host_cur_tor),
+            let (chains, best_feasible_chain, total_evaluations, total_iterations) =
+                decode_snapshots(
+                    host_states,
+                    SnapshotPoses {
+                        translations: host_cur_t,
+                        orientations: host_cur_q,
+                        torsions: host_cur_tor,
                     },
-                    best_pose: LocalOptPoseF32 {
-                        translation: [host_best_t[i].x, host_best_t[i].y, host_best_t[i].z],
-                        orientation: [
-                            host_best_q[i].w,
-                            host_best_q[i].x,
-                            host_best_q[i].y,
-                            host_best_q[i].z,
-                        ],
-                        torsions: tor_slice(host_best_tor),
+                    SnapshotPoses {
+                        translations: host_best_t,
+                        orientations: host_best_q,
+                        torsions: host_best_tor,
                     },
-                });
-            }
+                    nt,
+                    previous.take().map(|r| r.chains).unwrap_or_default(),
+                    |i| cuda.repulsion.is_none() || steric::GpuStericEpoch::lambda(i) == Some(1.0),
+                );
 
             if let (Some(out), Some(stream_sync), Some(start)) = (profile, stream_sync, decode) {
                 *out = McFinishProfile {
@@ -1800,7 +1844,7 @@ impl GpuMcWorkspace {
         }
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         {
-            let _ = (pending, profile);
+            let _ = (pending, previous, profile);
             Err(CudaError::DriverLibraryUnavailable)
         }
     }
@@ -1858,6 +1902,111 @@ impl GpuMcWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_batch_reuse_preserves_slices_effort_and_ranking() {
+        let states: Vec<_> = [-2., -9., -12., -11., -2.]
+            .into_iter()
+            .enumerate()
+            .map(|(i, energy)| FdMcChainStateF32 {
+                total_evaluations: u32::MAX - i as u32,
+                total_iterations: i as u32,
+                best_total_energy: energy,
+                has_best: u32::from(i != 2),
+                best_feasible: u32::from(i != 3),
+                ..Default::default()
+            })
+            .collect();
+        let t: Vec<_> = (0..10)
+            .map(|i| FdVec3F32 {
+                x: i as f32,
+                ..Default::default()
+            })
+            .collect();
+        let q: Vec<_> = (0..10)
+            .map(|i| FdVec4F32 {
+                w: -(i as f32),
+                ..Default::default()
+            })
+            .collect();
+        let angles: Vec<_> = (0..30).map(|i| i as f32 + 0.5).collect();
+        let mut previous = Vec::new();
+        for (n, nt, filtered, expected) in [
+            (5, 3, false, 1),
+            (2, 0, true, 0),
+            (5, 2, true, 0),
+            (1, 1, false, 0),
+        ] {
+            let poses = |start: usize| SnapshotPoses {
+                translations: &t[start..start + n],
+                orientations: &q[start..start + n],
+                torsions: &angles[start * nt..(start + n) * nt],
+            };
+            let ptr = previous.as_ptr();
+            let reuse = !previous.is_empty();
+            let (chains, winner, evals, iters) =
+                decode_snapshots(&states[..n], poses(0), poses(5), nt, previous, |i| {
+                    !filtered || i % 4 == 0
+                });
+            assert_eq!(chains.len(), n);
+            if reuse {
+                assert_eq!(chains.as_ptr(), ptr);
+            }
+            assert_eq!(winner, Some(expected));
+            let steps = (n * (n - 1) / 2) as u64;
+            assert_eq!(
+                (evals, iters),
+                (n as u64 * u64::from(u32::MAX) - steps, steps)
+            );
+            for (i, c) in chains.iter().enumerate() {
+                assert_eq!(c.state, states[i]);
+                for (index, pose) in [(i, &c.cur_pose), (5 + i, &c.best_pose)] {
+                    assert_eq!(pose.translation[0], index as f32);
+                    assert_eq!(pose.orientation[0].to_bits(), (-(index as f32)).to_bits());
+                    assert_eq!(pose.torsions, angles[index * nt..(index + 1) * nt]);
+                }
+            }
+            previous = chains;
+        }
+    }
+
+    #[test]
+    fn snapshot_reuse_replaces_every_component_and_retains_angle_storage() {
+        let t = FdVec3F32 {
+            x: -0.0,
+            y: 2.0,
+            z: -3.0,
+            _pad: 0.0,
+        };
+        let q = FdVec4F32 {
+            w: 0.5,
+            x: -0.5,
+            y: 0.5,
+            z: -0.5,
+        };
+        let mut pose = LocalOptPoseF32 {
+            translation: [99.; 3],
+            orientation: [99.; 4],
+            torsions: vec![99.; 64],
+        };
+        let storage = pose.torsions.as_ptr();
+        for n in [64, 3, 0, 8, 32, 64] {
+            let angles: Vec<_> = (0..n).map(|i| -(i as f32)).collect();
+            pose = snapshot_pose(t, q, &angles, Some(&mut pose));
+            assert_eq!(pose.torsions.as_ptr(), storage);
+            assert_eq!(
+                pose.translation.map(f32::to_bits),
+                [-0.0, 2., -3.].map(f32::to_bits)
+            );
+            assert_eq!(pose.orientation, [0.5, -0.5, 0.5, -0.5]);
+            assert!(pose
+                .torsions
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(angles.iter().map(|x| x.to_bits())));
+            assert_eq!(pose, snapshot_pose(t, q, &angles, None));
+        }
+    }
     use std::mem::{align_of, offset_of, size_of};
 
     #[test]
@@ -2749,15 +2898,22 @@ mod tests {
         assert_eq!(copies.async_dtoh_copies, 5); // no torsions
         assert!(ws.launch_chunk(&grid, opts).is_err());
         ws.abort_in_flight().unwrap();
-        assert!(ws.finish_chunk(pending).is_err());
+        let mut previous = Some(first.clone());
+        let storage = previous.as_ref().unwrap().chains.as_ptr();
+        assert!(ws
+            .finish_chunk_reusing(pending, &mut previous, None)
+            .is_err());
+        assert_eq!(previous.as_ref().unwrap().chains, first.chains);
         let next = ws.launch_chunk(&grid, opts).unwrap();
         let _ = take();
         let _ = crate::driver::copy_trace::take_activity();
         let mut profile = McFinishProfile::default();
         let start = std::time::Instant::now();
         let actual = ws
-            .finish_chunk_with_profile(next, Some(&mut profile))
+            .finish_chunk_reusing(next, &mut previous, Some(&mut profile))
             .unwrap();
+        assert!(previous.is_none());
+        assert_eq!(actual.chains.as_ptr(), storage);
         assert!(profile.stream_sync + profile.snapshot_decode <= start.elapsed());
         assert!(!profile.snapshot_decode.is_zero());
         assert_eq!(crate::driver::copy_trace::take_activity().event_syncs, 0);

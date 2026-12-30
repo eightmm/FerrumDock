@@ -5608,7 +5608,16 @@ impl PreparedDock {
                     let _ = slot.ws.abort_in_flight();
                     Err(e)
                 } else {
-                    slot.ws.finish_chunk_with_profile(handle, timing.as_mut())
+                    // Step-by-step audits compare adjacent snapshots. Otherwise
+                    // the prior receipt is only needed if collection fails.
+                    let mut fresh = None;
+                    let previous = if slot.sc.chunk_schedule.observe_every_step {
+                        &mut fresh
+                    } else {
+                        &mut slot.last_result
+                    };
+                    slot.ws
+                        .finish_chunk_reusing(handle, previous, timing.as_mut())
                 };
                 pool.record("resident_wait_snapshot", wait_start);
                 // Nested in resident_wait_snapshot; never add these to wall time.
