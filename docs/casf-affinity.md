@@ -163,6 +163,13 @@ G1 pool 20, nine saved. 258 complexes × five attempts all completed;
 | Direct | 504 | 508 | 602 | 645 | 662 |
 | Chiral, state-preserving symmetry | 511 | 516 | 615 | 663 | 681 |
 
+The 2026-12-30 offline replay checked the search ledger, artifact hashes,
+atom mapping, ranks and effort. It reproduced report 3 byte-for-byte
+(trials SHA-256 `c8ba2e034ba8649de9517ed1f0cf61e0cbeedbe6d11bc6a0d74ebd37a7a47dfa`).
+All 1,290 rows matched report 2 after excluding the later `dof` field.
+This was not a new search. Including missing trials as misses, symmetry
+Top9 was 663/1,425 (46.5%) and pool coverage was 681/1,425 (47.8%).
+
 Symmetry Top1 516/1,290 (40.0%) or 516/1,425 (36.2%) including missing.
 14 gains and nine losses vs input rank one in the same pool, +0.39 pp
 [−0.38,+1.16], resampling 56 represented target groups, not individual seeds.
