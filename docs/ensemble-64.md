@@ -642,6 +642,10 @@ pool and 23 had no retained hit. On 8+ torsions these counts were 45, 11 and
 14 of 70. Four of 14 flexible targets accounted for all 14 absent trials;
 two missed in all five seeds. No absent trial hit the plain Top9. The three
 flexible plain Top9 hits lost by two G1 were all still in the retained pool.
+Among the 11 flexible pool-only misses, three had a hit visited but
+suppressed during greedy fill. In the other eight, **all** hits were below
+the last visited G1 rank when the ninth diverse pose was selected. Merely
+relaxing the diversity radius cannot bring these eight forward in score order.
 Compared with taking the first nine G1 scores on that same pool, symmetric
 fill gained one hit and lost three on 8+ (gained six and lost zero on 0–7).
 These are exposed-panel diagnostics, not an independent selector comparison.

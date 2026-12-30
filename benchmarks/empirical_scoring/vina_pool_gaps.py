@@ -26,8 +26,17 @@ def gaps(pool, chosen, ref, keys):
     selected = any(id(p) in hits for p in chosen)
     raw = any(id(p) in hits for p in ranked[:9])
     streams = {p[3] for p in pool if id(p) in hits}
+    # Greedy fill visits candidates in stable score order and stops at nine.
+    # For a pool-only miss, was a hit visited and suppressed, or never reached?
+    ranks = {id(p):i for i,p in enumerate(ranked)}
+    chosen_ranks = [ranks[id(p)] for p in chosen]
+    require(chosen_ranks == sorted(chosen_ranks), 'nonmonotone selection')
+    visited = chosen_ranks[-1]+1 if len(chosen)==9 else len(ranked)
+    pool_only = bool(hits) and not selected
+    suppressed = pool_only and any(ranks[key] < visited for key in hits)
     return dict(top1=int(id(chosen[0]) in hits), top9=int(selected), pool_hit=int(bool(hits)),
-                pool_only=int(bool(hits) and not selected), absent=int(not hits),
+                pool_only=int(pool_only), absent=int(not hits),
+                hit_suppressed=int(suppressed), all_hits_beyond_cut=int(pool_only and not suppressed),
                 fill_gain=int(selected and not raw), fill_loss=int(raw and not selected),
                 first_only=int(streams == {keys[0]}), second_only=int(streams == {keys[1]}),
                 both=int(len(streams) == 2), candidates=len(pool), selected=len(chosen))

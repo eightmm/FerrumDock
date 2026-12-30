@@ -68,11 +68,15 @@ class VinaRouteTests(unittest.TestCase):
         pool = [(i,np.array([[2.0 if i==9 else 3.,0.,0.]]),0,'ab'[i//5],i%5) for i in range(10)]
         lost = gaps(pool,pool[:9],ref,'ab')
         self.assertEqual((lost['pool_only'],lost['second_only'],lost['fill_loss']), (1,1,0))
+        self.assertEqual((lost['hit_suppressed'],lost['all_hits_beyond_cut']), (0,1))
         gained = gaps(pool,pool[:1]+pool[9:],ref,'ab')
         self.assertEqual((gained['top1'],gained['top9'],gained['fill_gain']), (0,1,1))
         pool[3][1][0,0] = 1.
         blocked = gaps(pool,pool[:2],ref,'ab')
         self.assertEqual((blocked['both'],blocked['fill_loss'],blocked['absent']), (1,1,0))
+        self.assertEqual((blocked['hit_suppressed'],blocked['all_hits_beyond_cut']), (1,0))
+        with self.assertRaises(ValueError):
+            gaps(pool,[pool[0],pool[2],pool[1]],ref,'ab')
         with self.assertRaises(ValueError):
             gaps(pool,pool[1:3],ref,'ab')
         with self.assertRaises(ValueError):
