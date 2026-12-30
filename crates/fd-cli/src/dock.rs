@@ -446,6 +446,21 @@ impl ResidentChunkSchedule {
         }
     }
 
+    fn needs_current(
+        self,
+        round: usize,
+        audit_work: bool,
+        final_bank: bool,
+        counted: bool,
+    ) -> bool {
+        // A counted walk may exhaust its quota on any suffix chunk. We
+        // cannot tell until after the snapshot has already been copied.
+        self.observe_every_step
+            || audit_work
+            || self.steps_at(round).is_some_and(|n| n <= 1)
+            || (final_bank && (counted || round + 1 == self.len()))
+    }
+
     fn steps_at(self, round: usize) -> Option<usize> {
         if round >= self.len() {
             return None;
@@ -5785,6 +5800,8 @@ impl PreparedDock {
                         slot.last_result = Some(result);
                         if let Err(e) = extract_res {
                             if let Some((_, _, handle)) = next.take() {
+                                // Draining an unobserved launch does not recover its effort.
+                                slot.unknown_chunk = true;
                                 drop(handle);
                                 let _ = slot.ws.abort_in_flight();
                             }
@@ -6210,10 +6227,12 @@ impl ContinuousResident {
         };
         let launched = match trial {
             ResidentTrial::Ordered => {
-                let include_current = slot.chunk_schedule.observe_every_step
-                    || slot.audit_resident_work
-                    || chunk_steps <= 1
-                    || (round + 1 == slot.chunk_schedule.len() && slot.admit_final_current);
+                let include_current = slot.chunk_schedule.needs_current(
+                    round,
+                    slot.audit_resident_work,
+                    slot.admit_final_current,
+                    slot.budget.is_some(),
+                );
                 slot.ws.launch_leased_staged_ordered_chunk_mode(
                     gpu_grid,
                     chunk_opts,
@@ -6609,6 +6628,7 @@ impl ContinuousResident {
                 slot.last_result = Some(result);
                 if let Err(e) = extract_res {
                     if let Some((_, handle)) = next.take() {
+                        slot.unknown_chunk = true;
                         drop(handle);
                         let _ = slot.ws.abort_in_flight();
                     }

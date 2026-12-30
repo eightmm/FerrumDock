@@ -2989,6 +2989,18 @@ impl SearchSink<'_> {
     }
 }
 
+fn wait_for_resident_chunk(
+    has_pending: bool,
+    at_capacity: bool,
+    can_admit_more: bool,
+    deferred_launch: bool,
+    progress: bool,
+) -> bool {
+    // An available slot is not proof that the non-blocking preparer
+    // delivered anything. Block on one GPU completion rather than spin.
+    has_pending && (!progress || at_capacity || !can_admit_more || deferred_launch)
+}
+
 fn drive_loop(
     cfg: &ScreenArgs,
     tasks: TaskView<'_>,
@@ -3681,10 +3693,13 @@ fn drive_loop(
                     || overlap
                         .as_ref()
                         .is_some_and(|o| pending.front().is_some_and(|&idx| o.issued() > idx)));
-            let need_wait = cont.has_pending()
-                && (cont.active_len() >= max_active_slots
-                    || !can_admit_more
-                    || !deferred_launch.is_empty());
+            let need_wait = wait_for_resident_chunk(
+                cont.has_pending(),
+                cont.active_len() >= max_active_slots,
+                can_admit_more,
+                !deferred_launch.is_empty(),
+                progress,
+            );
             if need_wait {
                 progress = true;
                 if let Some(done) = cont.wait_one(
@@ -4160,6 +4175,7 @@ fn drive_loop(
                     break;
                 }
             }
+            let progress_before_load = progress;
             progress = true;
             loads_started += 1;
             // Idle workspaces own grid leases. Release them before the
@@ -4212,9 +4228,7 @@ fn drive_loop(
                     break;
                 }
                 Err(fd_optim::streaming::PipelineError::Backpressure) => {
-                    if loads_started == 1 {
-                        progress = false;
-                    }
+                    progress = progress_before_load;
                     break;
                 }
                 Err(error) => return Err(pipe_err("start_grid_load", error)),
@@ -4253,9 +4267,16 @@ fn drive_loop(
                 if let Some(cont) = continuous.as_mut() {
                     cont.drain_all();
                 }
-                continuous_tickets.clear();
-                deferred_launch.clear();
-                completed_observe.clear();
+                if !continuous_tickets.is_empty()
+                    || !deferred_launch.is_empty()
+                    || !completed_observe.is_empty()
+                {
+                    // cancel() cannot settle Executing tickets. Keep durable
+                    // intents open for replay, never publish fake cancellations.
+                    return Err(exec_err(
+                        "scheduler stalled with unsettled resident tickets",
+                    ));
+                }
                 pipeline.cancel();
                 for (index, record) in records.iter_mut().enumerate() {
                     if record.is_none() {

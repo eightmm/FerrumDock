@@ -2493,6 +2493,16 @@ fn summarize_telemetry_retains_cuda_timings_from_failed_search_tasks() {
 }
 
 #[test]
+fn slow_preparation_during_resident_refill_waits_instead_of_stalling() {
+    // A free slot does not mean try_recv delivered the next input.
+    assert!(wait_for_resident_chunk(true, false, true, false, false));
+    assert!(!wait_for_resident_chunk(true, false, true, false, true));
+    assert!(!wait_for_resident_chunk(false, true, false, true, false));
+    assert!(wait_for_resident_chunk(true, true, true, false, true));
+    assert!(wait_for_resident_chunk(true, false, true, true, true));
+}
+
+#[test]
 fn auto_output_worker_respects_available_cores_and_admission() {
     let base = ["--manifest", "m", "--out-dir", "o"];
     for (options, tasks, cores, expected) in [

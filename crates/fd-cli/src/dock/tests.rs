@@ -3128,6 +3128,19 @@ fn gpu_grid_evaluator_evaluate_batch_matches_cpu_without_mutation() {
 }
 
 #[test]
+fn counted_final_bank_keeps_current_at_early_suffix_exhaustion() {
+    let s = ResidentChunkSchedule::new(9, 1024, 66);
+    assert_eq!(s.steps_at(2), Some(32));
+    assert_eq!(s.len(), 4);
+    assert!(s.needs_current(2, false, true, true));
+    assert!(!s.needs_current(2, false, false, true));
+    assert!(!s.needs_current(2, false, true, false));
+    assert!(s.needs_current(3, false, true, false));
+    assert!(s.needs_current(2, true, false, false));
+    assert!(s.needs_current(0, false, false, false));
+}
+
+#[test]
 fn resident_chunk_schedule_is_o1_and_sums_to_proposals() {
     for (modes, chains, proposals) in [
         (9, 8, 0),

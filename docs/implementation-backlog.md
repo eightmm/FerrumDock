@@ -1,5 +1,7 @@
 # Implementation backlog
 
+- [CH74–83 resident review](resident-throughput.md#review-and-revalidation): two CPU regressions reproduced before correction. With free capacity but no input progress, wait for a pending chunk; grid backpressure must not erase earlier progress. Never commit cancellations for unsettled executing tickets. Aborted, unobserved launches leave effort incomplete. Preserve the current pose on any counted suffix that might terminate an opt-in final bank. These are scheduler and snapshot-policy tests, not a live CUDA stall or early-stop replay. Continuous task latency includes overlapping work; sum neither task latencies nor nested wait timers as wall. Async initialization reports host submission time, not GPU transfer duration; the kernel start event follows the uploads on the same stream.
+
 - [Qualification waves](validation-waves.md): P0rc1 clean CPU evidence, independent P5/PR371 replay, cache and all-pair cohort gates. R0 serial/batch CUDA comparison blocked. [CI lanes](ci-lanes.md) require private runner provisioning.
 - [Q38–39](quality-38.md): suffix transfer, state-preserving symmetry and protected-three replay; no production policy change.
 
