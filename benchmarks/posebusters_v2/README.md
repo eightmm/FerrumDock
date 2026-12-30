@@ -84,6 +84,28 @@ standard amino acid template. Only incomplete standard ATOM residues with
 unambiguous names, all observed heavy atoms **strictly farther than 8 Å from
 the closest point of the final box**, are eligible for omission. This is not
 a guarantee of identical energetics: truncation changes the receptor model.
+**CH94–95: full-roster leakage audit.** From the repository root, use the
+explicit 308 manifest, not the legacy prepared-only default:
+
+```sh
+python -B benchmarks/empirical_scoring/leakage_audit.py \
+  --pb2-manifest data/local/pb2-308-v1/pb2_308_bench_2026-12-24/prepared_manifest.json \
+  --out data/local/pb308-leakage.json
+```
+
+The loader verifies the frozen ID set, row digest and both PDBQT digests
+per target. RDKit 2025.09.5 / Biopython 1.88 replay: 25,256 dev and 12,012
+held-out comparisons. Strict separation requires no matching PDB, ligand
+connectivity or nonempty Murcko scaffold, best global chain identity below
+30%, and complete evidence. Of 308, 196 passed against dev, 206 against
+held-out and **182 against both** (`pb2_strict_against_both`). Five unresolved
+ligand identities and 31 unknown-residue cases remained in the denominator
+but could not qualify. These are prepared-chain comparisons (including two
+cropped receptors), not full-sequence or binding-site independence. PB2 and
+both Panel splits have already been examined; this is an overlap diagnostic,
+not a blind test, a quality score or permission to shrink the 308 denominator.
+Keep pair-level results private. A different preparation requires a fresh audit.
+
 **Separate side-chain recovery experiment (Speed37).** Keep the frozen 139-target
 pocket comparison unchanged. For rejected inputs only, test offline PDBFixer
 1.12.0 / OpenMM 8.6.0 CPU with fixed existing atoms and seed 42. No reference

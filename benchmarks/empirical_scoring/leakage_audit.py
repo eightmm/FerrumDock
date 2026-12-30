@@ -11,6 +11,7 @@ blocks certification, including missing fields on the training side.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 from functools import lru_cache
@@ -43,10 +44,14 @@ def pdb_code(tid: str) -> str:
 
 
 def receptor_chains(pdbqt_path: Path, *, protein_only: bool = True) -> dict[str, str]:
-    residues = {}
     if not pdbqt_path.is_file():
         return {}
-    for line in pdbqt_path.read_text().splitlines():
+    return _chains(pdbqt_path.read_text(), protein_only)
+
+
+def _chains(text: str, protein_only: bool) -> dict[str, str]:
+    residues = {}
+    for line in text.splitlines():
         if not line.startswith("ATOM  "):
             continue
         chain = line[21:22]
@@ -74,7 +79,11 @@ def extract_receptor_seq(pdbqt_path: Path) -> str:
 def extract_ligand_smiles(pdbqt_path: Path) -> str:
     if not pdbqt_path.is_file():
         return ""
-    for line in pdbqt_path.read_text().splitlines():
+    return _smiles(pdbqt_path.read_text())
+
+
+def _smiles(text: str) -> str:
+    for line in text.splitlines():
         if line.startswith("REMARK SMILES "):
             value = line[len("REMARK SMILES "):].strip()
             if value and value.split()[0] != "IDX":
@@ -141,8 +150,47 @@ def load_panel_v2(manifest_path: Path, targets_root: Path) -> tuple[list[dict], 
     return splits["dev"], splits["held_out"]
 
 
+# Sorted, LF-joined target IDs (no trailing LF) from Q33's pinned source.json.
+PB308_IDS_SHA256 = '1afa060af2a2c597ec4192da200bcf5a55ea3fb870a0b2b142aab6831541c3d8'
+
+
+def _pb308(doc: dict) -> list[dict]:
+    rows = doc['targets']
+    blob = json.dumps(rows, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+    if hashlib.sha256(blob).hexdigest() != doc['targets_sha256']:
+        raise ValueError('PB2 roster digest mismatch')
+    if len(rows) != 308 or doc['roster_count'] != 308 or any(
+            type(r['ligand_identity_match']) is not bool for r in rows):
+        raise ValueError('invalid PB2-308 roster')
+    ids = '\n'.join(sorted(r['target_id'] for r in rows)).encode()
+    if hashlib.sha256(ids).hexdigest() != PB308_IDS_SHA256:
+        raise ValueError('PB2 target IDs differ from the frozen 308')
+    unresolved = sorted(r['target_id'] for r in rows if not r['ligand_identity_match'])
+    if len(unresolved) != 5 or unresolved != sorted(doc['identity_mismatch_targets']):
+        raise ValueError('PB2 identity exclusions drifted')
+    result = []
+    for row in rows:
+        tid = row['target_id']
+        text = {}
+        for kind in ('receptor', 'ligand'):
+            path = Path(row[kind + '_pdbqt'])
+            data = path.read_bytes()
+            if path.parent.name != tid or hashlib.sha256(data).hexdigest() != row[kind + '_sha256']:
+                raise ValueError(f'{tid}: {kind} identity or digest mismatch')
+            text[kind] = data.decode()
+        # Never substitute an unsealed SDF or certify a mismatched graph.
+        canon, scaffold, error = (ligand_keys(_smiles(text['ligand'])) if row['ligand_identity_match']
+                                  else ('', '', 'unresolved_ligand_identity'))
+        result.append(dict(target_id=tid, pdb=pdb_code(tid), chains=_chains(text['receptor'], True),
+                           smiles=canon, scaffold=scaffold, ligand_error=error))
+    return result
+
+
 def load_pb2(manifest_path: Path) -> list[dict]:
-    raw = json.loads(manifest_path.read_text())["targets"]
+    doc = json.loads(manifest_path.read_text())
+    if doc.get('schema_version') == 'pb2-308-prepared-manifest-v1':
+        return _pb308(doc)
+    raw = doc['targets']
     return [
         load_target(t, Path(t["target_dir"]) if t.get("target_dir") else manifest_path.parent / t["target_id"])
         for t in raw if t["prep_status"] == "prepared"
@@ -207,6 +255,9 @@ def missing_fields(target: dict) -> list[str]:
 
 
 def audit_pair(train: list[dict], test: list[dict], label: str) -> dict:
+    for side, rows in [('train', train), ('test', test)]:
+        if len({row['target_id'] for row in rows}) != len(rows):
+            raise ValueError(f'{label}: duplicate {side} target ID')
     train = sorted(train, key=lambda row: row["target_id"])
     test = sorted(test, key=lambda row: row["target_id"])
     missing_train = {r["target_id"]: fields for r in train if (fields := missing_fields(r))}
@@ -290,6 +341,11 @@ def main() -> int:
         "dev_vs_pb2": audit_pair(dev, pb2, "panel_v2_dev_vs_pb2"),
         "held_out_vs_pb2": audit_pair(held, pb2, "panel_v2_held_out_vs_pb2"),
     }
+    # Both splits have been inspected. Exclusion against dev alone cannot
+    # establish separation from the combined exposed panel.
+    strict = sorted(set(report['dev_vs_pb2']['clean_strict_ids'])
+                    & set(report['held_out_vs_pb2']['clean_strict_ids']))
+    report['pb2_strict_against_both'] = {'count': len(strict), 'ids': strict}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n")
 

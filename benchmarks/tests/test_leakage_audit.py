@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import subprocess
@@ -21,6 +22,54 @@ def target(tid, seq, smiles="CC", scaffold=""):
 
 
 class LeakageAuditTests(unittest.TestCase):
+    def test_duplicate_target_cannot_inflate_clean_counts(self):
+        row = target('1abc', 'AAAA')
+        other = target('2abc', 'GGGG', 'CN')
+        for a, b in [([row, row], [other]), ([row], [other, other])]:
+            with self.assertRaisesRegex(ValueError, 'duplicate'):
+                audit.audit_pair(a, b, 'duplicate')
+
+    def test_pb308_preserves_unresolved_identity_and_checks_input_hashes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = []
+            for i in range(308):
+                tid = f'1{i:03d}_AAA'
+                folder = root / tid
+                folder.mkdir()
+                row = dict(target_id=tid, ligand_identity_match=i >= 5)
+                for name, text in [('ligand', 'REMARK SMILES CC\n'),
+                                   ('receptor', 'ATOM      1  CA  ALA A   1\n')]:
+                    path = folder / (name + '.pdbqt')
+                    path.write_text(text)
+                    row[name + '_pdbqt'] = str(path)
+                    row[name + '_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+                rows.append(row)
+            manifest = root / 'prepared_manifest.json'
+            doc = dict(schema_version='pb2-308-prepared-manifest-v1', roster_count=308,
+                       targets=rows, identity_mismatch_targets=[r['target_id'] for r in rows[:5]],
+                       targets_sha256=hashlib.sha256(json.dumps(rows, sort_keys=True,
+                                                               separators=(',', ':')).encode()).hexdigest())
+            manifest.write_text(json.dumps(doc))
+            with self.assertRaisesRegex(ValueError, 'frozen 308'):
+                audit.load_pb2(manifest)
+            fixture_ids = '\n'.join(row['target_id'] for row in rows).encode()
+            ids_patch = patch.object(audit, 'PB308_IDS_SHA256', hashlib.sha256(fixture_ids).hexdigest())
+            ids_patch.start()
+            self.addCleanup(ids_patch.stop)
+            with patch.object(audit, 'ligand_keys', return_value=('CC', '', '')):
+                loaded = audit.load_pb2(manifest)
+            report = audit.audit_pair([target('2abc', 'G', 'CO')], loaded, 'fixture')
+            self.assertEqual((report['test_count'], report['clean_strict_count']), (308, 303))
+            self.assertEqual(report['missing_test']['1000_AAA'], ['unresolved_ligand_identity'])
+            Path(rows[6]['receptor_pdbqt']).write_text('changed')
+            with self.assertRaisesRegex(ValueError, 'receptor.*digest'):
+                audit.load_pb2(manifest)
+            rows[0]['ligand_identity_match'] = True
+            manifest.write_text(json.dumps(doc))
+            with self.assertRaisesRegex(ValueError, 'roster digest'):
+                audit.load_pb2(manifest)
+
     def test_all_pairs_and_inclusive_thresholds(self):
         # Six shared 5-mers would crowd out the best match in a top-five search.
         train = [target(f"1aa{i}", "AAAAA" + "G" * 20) for i in range(6)]
@@ -109,6 +158,7 @@ class LeakageAuditTests(unittest.TestCase):
             self.assertEqual(*results)
             report = json.loads(results[0])
             self.assertEqual(report["pb2_count"], 2)
+            self.assertEqual(report['pb2_strict_against_both'], {'count': 0, 'ids': []})
             held = report["dev_vs_held_out"]
             self.assertEqual(held["seq_ratio_ge_0_50"][0]["best_train"], "1abc")
             self.assertIn("missing_receptor", held["missing_test"]["4abc"])
