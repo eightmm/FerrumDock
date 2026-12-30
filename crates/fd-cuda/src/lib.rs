@@ -893,7 +893,7 @@ mod ptx_launch_interface_tests {
         names.sort_unstable();
         listed.sort_unstable();
         assert_eq!(names, listed);
-        assert_eq!(interface.entry_count, 42);
+        assert_eq!(interface.entry_count, 43);
     }
 
     #[test]
