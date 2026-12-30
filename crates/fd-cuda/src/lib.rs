@@ -701,8 +701,8 @@ pub use mc::steric::{
 };
 pub use mc::{
     derive_chain_rng_seed, ChainInitSpec, FdMcChainStateF32, FdMcConfigF32, GpuMcWorkspace,
-    McChainSnapshot, McChunkBufferTraffic, McChunkOptions, McChunkResult, McLocalSolveCounts,
-    PendingMcChunk,
+    McChainSnapshot, McChunkBufferTraffic, McChunkOptions, McChunkResult, McFinishProfile,
+    McLocalSolveCounts, PendingMcChunk,
 };
 
 /// SHA-256 of the bundled Rust PTX module containing the grid kernels.

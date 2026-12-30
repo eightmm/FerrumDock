@@ -355,6 +355,16 @@ impl McLocalSolveCounts {
     }
 }
 
+/// Host wall intervals within one successful resident snapshot collection.
+/// These are not CUDA event durations or measurements of device idle time.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct McFinishProfile {
+    /// Time inside the existing stream synchronization call only.
+    pub stream_sync: std::time::Duration,
+    /// Reading completed pinned buffers and constructing host chain snapshots.
+    pub snapshot_decode: std::time::Duration,
+}
+
 /// Aggregate result and timings of one resident MC chunk invocation.
 #[derive(Debug, Clone)]
 pub struct McChunkResult {
@@ -1642,6 +1652,16 @@ impl GpuMcWorkspace {
         &mut self,
         pending: PendingMcChunk<'_>,
     ) -> Result<McChunkResult, CudaError> {
+        self.finish_chunk_with_profile(pending, None)
+    }
+
+    /// Like [`Self::finish_chunk`], optionally replacing `profile` on success.
+    /// Uses the same barrier and transfers; no additional CUDA queries.
+    pub fn finish_chunk_with_profile(
+        &mut self,
+        pending: PendingMcChunk<'_>,
+        profile: Option<&mut McFinishProfile>,
+    ) -> Result<McChunkResult, CudaError> {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
             if self.poisoned {
@@ -1675,18 +1695,20 @@ impl GpuMcWorkspace {
                 "MC workspace is poisoned after a failed stream synchronization",
             ))?;
             let events = cuda.timing_events.take().expect("active chunk owns events");
-            let finish_io = || -> Result<(f64, f64), CudaError> {
+            let finish_io = || -> Result<_, CudaError> {
                 // The workspace stream owns the kernel, D2H transfers and
                 // snapshot marker. This barrier also retires pinned leases.
                 // Do not wait separately on the marker in the normal path.
+                let sync = profile.is_some().then(std::time::Instant::now);
                 cuda.stream.synchronize()?;
                 Ok((
+                    sync.map(|start| start.elapsed()),
                     f64::from(events.begin.elapsed_ms(&events.kernel_end)?),
                     f64::from(events.kernel_end.elapsed_ms(&events.snapshot_ready)?),
                 ))
             };
 
-            let (kernel_ms, dtoh_ms) = match finish_io() {
+            let (stream_sync, kernel_ms, dtoh_ms) = match finish_io() {
                 Ok(times) => {
                     self.in_flight = false;
                     times
@@ -1698,6 +1720,7 @@ impl GpuMcWorkspace {
                 }
             };
 
+            let decode = stream_sync.map(|_| std::time::Instant::now());
             let host_states = &cuda.pinned_states.as_slice()?[..n];
             let host_cur_t = &cuda.pinned_cur_t.as_slice()?[..n];
             let host_cur_q = &cuda.pinned_cur_q.as_slice()?[..n];
@@ -1758,6 +1781,12 @@ impl GpuMcWorkspace {
                 });
             }
 
+            if let (Some(out), Some(stream_sync), Some(start)) = (profile, stream_sync, decode) {
+                *out = McFinishProfile {
+                    stream_sync,
+                    snapshot_decode: start.elapsed(),
+                };
+            }
             Ok(McChunkResult {
                 chains,
                 best_feasible_chain,
@@ -1771,7 +1800,7 @@ impl GpuMcWorkspace {
         }
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         {
-            let _ = pending;
+            let _ = (pending, profile);
             Err(CudaError::DriverLibraryUnavailable)
         }
     }
@@ -2724,7 +2753,13 @@ mod tests {
         let next = ws.launch_chunk(&grid, opts).unwrap();
         let _ = take();
         let _ = crate::driver::copy_trace::take_activity();
-        let actual = ws.finish_chunk(next).unwrap();
+        let mut profile = McFinishProfile::default();
+        let start = std::time::Instant::now();
+        let actual = ws
+            .finish_chunk_with_profile(next, Some(&mut profile))
+            .unwrap();
+        assert!(profile.stream_sync + profile.snapshot_decode <= start.elapsed());
+        assert!(!profile.snapshot_decode.is_zero());
         assert_eq!(crate::driver::copy_trace::take_activity().event_syncs, 0);
         assert_eq!(take().async_dtoh_copies, 0);
         assert_eq!(actual.chains, expected.chains);

@@ -1800,6 +1800,8 @@ fn live_gpu_screen_ordered_gradients_solo_and_packed_replay() {
             "resident_tail",
             "resident_submit",
             "resident_wait_snapshot",
+            "resident_stream_sync",
+            "resident_snapshot_decode",
             "resident_finalize",
         ] {
             match json_min::take(&mut stage_profile, key).unwrap() {

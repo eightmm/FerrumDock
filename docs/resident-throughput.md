@@ -2,6 +2,19 @@
 
 Scope: Linux NVIDIA, native FP32 Vina, ordered resident independent MC, OPT00 dense BFGS/Armijo. Not the FP64 Vina reference. No change to scoring, chains, iteration caps, accepted step order, seeds, clustering, ranking or output precision. Do not promote the experimental ordered path to the default. Scale ceiling: 100,000 unique ligands.
 
+## Host snapshot timing (CH74)
+
+In a profiled pooled resident run, `resident_wait_snapshot` includes queue
+selection, synchronization, event timing and host snapshot construction.
+Two nested host durations in `stage_profile_ms` separate successful chunks:
+`resident_stream_sync` measures the existing CUDA stream barrier, and
+`resident_snapshot_decode` measures pinned-buffer access, chain materialization
+and aggregation after completion. The latter does not include downstream
+pose reconstruction or clustering. Neither duration measures GPU idleness.
+Do not sum either into the enclosing wait, kernel events or wall time.
+Failed chunks may contribute to the outer wait only. Older builds omit both
+fields; missing counters are not zero-duration observations.
+
 ## Controlled execution sweeps (2026-12-27)
 
 `benchmarks/empirical_scoring/scale_wave.py FD LOCAL READER NEW 256 --multi --multi-overlap`

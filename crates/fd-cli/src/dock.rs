@@ -5602,14 +5602,21 @@ impl PreparedDock {
                 }
                 let (s_idx, round, handle) = pending.remove(index).expect("selected pending slot");
                 let slot = &mut active[s_idx];
+                let mut timing = pool.profile.then(fd_cuda::McFinishProfile::default);
                 let finished = if let Some(e) = query_error {
                     drop(handle);
                     let _ = slot.ws.abort_in_flight();
                     Err(e)
                 } else {
-                    slot.ws.finish_chunk(handle)
+                    slot.ws.finish_chunk_with_profile(handle, timing.as_mut())
                 };
                 pool.record("resident_wait_snapshot", wait_start);
+                // Nested in resident_wait_snapshot; never add these to wall time.
+                if let (Ok(_), Some(t)) = (&finished, timing) {
+                    *pool.stages.entry("resident_stream_sync").or_default() += t.stream_sync;
+                    *pool.stages.entry("resident_snapshot_decode").or_default() +=
+                        t.snapshot_decode;
+                }
                 if pending.is_empty() && finished.is_ok() {
                     pool.drained_at = pool.mark();
                 }
