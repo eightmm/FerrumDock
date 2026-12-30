@@ -8,7 +8,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'empirical_scoring'))
 from compare_overlap import compare
 from journal_memory import attempt as measure_journal
-from compare_reuse import compare_builds, selection_stages
+from compare_reuse import analyze as reuse_analyze, compare_builds, parse_args as reuse_parse_args, selection_stages, snapshot_stages
 from overlap_pairs import order, validate_receipt
 from overlap_pilot import stages as pilot_stages
 from cpu_cache_pairs import paired
@@ -49,6 +49,112 @@ class WaveControls(unittest.TestCase):
         self.assertEqual(pilot_stages(batch, 16)['resident_stream_sync_ms'], 8.)
         with self.assertRaises(ValueError):
             pilot_stages(batch, 15)
+
+    def test_snapshot_stages_guards_enclosing_wait_types_and_finiteness(self):
+        good = dict(resident_wait_snapshot=9., resident_stream_sync=8., resident_snapshot_decode=1.)
+        self.assertEqual(snapshot_stages(dict(stage_profile_ms=good)),
+                         dict(resident_stream_sync_ms=8., resident_snapshot_decode_ms=1.))
+        self.assertEqual(snapshot_stages(dict(stage_profile_ms=dict(resident_wait_snapshot=0.,
+                                                                    resident_stream_sync=0.,
+                                                                    resident_snapshot_decode=0.))),
+                         dict(resident_stream_sync_ms=0., resident_snapshot_decode_ms=0.))
+        self.assertEqual(snapshot_stages(dict(stage_profile_ms=dict(resident_wait_snapshot=9.)), required=False), {})
+        with self.assertRaises(ValueError):
+            snapshot_stages(dict(stage_profile_ms=dict(resident_wait_snapshot=9.)))
+        for bad_batch in ({}, dict(stage_profile_ms=None), dict(stage_profile_ms=[])):
+            with self.assertRaises(ValueError):
+                snapshot_stages(bad_batch)
+        for bad_wait in (None, True, False, '9', -1, float('nan'), float('inf'), float('-inf')):
+            with self.assertRaises(ValueError):
+                snapshot_stages(dict(stage_profile_ms=dict(good, resident_wait_snapshot=bad_wait)))
+        for key in ('resident_stream_sync', 'resident_snapshot_decode'):
+            for bad in (None, True, False, '1', -0.1, float('nan'), float('inf'), float('-inf')):
+                with self.assertRaises(ValueError):
+                    snapshot_stages(dict(stage_profile_ms=dict(good, **{key: bad})))
+        with self.assertRaises(ValueError):
+            snapshot_stages(dict(stage_profile_ms=dict(good, resident_snapshot_decode=1.00001)))
+
+    def test_abba_compare_reuse_snapshot_stages_and_zero_safe_stats(self):
+        from contextlib import redirect_stderr
+        from unittest.mock import patch
+        base_argv = ['root', 'base', 'cand', 'reader', 'out', '100']
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            reuse_parse_args([*base_argv, '--snapshot-stages'])
+        parsed = reuse_parse_args([*base_argv, '--abba', '--snapshot-stages'])
+        self.assertTrue(parsed.abba and parsed.snapshot_stages and not parsed.selection_stages)
+        self.assertFalse(reuse_parse_args([*base_argv, '--abba']).snapshot_stages)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            order_lines = [f't {i//2+1} {arm}' for i, arm in enumerate(['base', 'candidate', 'candidate', 'base'] * 5)]
+            (root/'order.log').write_text('\n'.join(order_lines) + '\n')
+            size = 100
+            selection = dict(resident_candidate_selection=13., resident_wait_snapshot=9., resident_workspace=2.,
+                             resident_tail=10., resident_no_pending=3., writer_commit_ack=1.)
+            reports = {}
+            for i in range(1, 11):
+                pair = root/str(i)
+                pair.mkdir()
+                rep = dict(
+                    identity=dict(roster='r'), tasks=size, evaluations=1000,
+                    base=dict(wall_ms=100. + i, throughput=100000./(100. + i), peak_open=4),
+                    candidate=dict(wall_ms=95. + i, throughput=100000./(95. + i), peak_open=4),
+                    throughput_delta_pct=100 * ((100. + i)/(95. + i) - 1),
+                    builds=dict(base='a', candidate='b'),
+                )
+                (pair/'pair.json').write_text(json.dumps(rep))
+                reports[pair] = rep
+                for arm in ('base', 'candidate'):
+                    dest = pair/arm/str(size)
+                    dest.mkdir(parents=True)
+                    (dest/'batch_manifest.json').write_text(json.dumps(dict(stage_profile_ms=dict(selection))))
+
+            def fake_compare(folder, binaries, reader, sz, *, reference=None):
+                if reference is not None:
+                    reference.setdefault('science', (dict(roster='r'), {}, (dict(calls=1),), dict(base='a', candidate='b')))
+                return json.loads(json.dumps(reports[folder]))
+
+            with patch('compare_reuse.compare_builds', side_effect=fake_compare), \
+                 patch('compare_reuse.telemetry', return_value=dict(samples=1)):
+                # Old receipts without snapshot fields remain backward compatible when opt-in flag is off.
+                rows, summary = reuse_analyze(root, {}, Path('r'), size)
+                self.assertEqual(len(rows), 20)
+                self.assertNotIn('resident_stream_sync_ms', summary['stats'])
+                with self.assertRaises(ValueError):
+                    reuse_analyze(root, {}, Path('r'), size, snapshot=True)
+
+                # Add valid nested snapshot timings to all 20 launches.
+                for i in range(1, 11):
+                    for arm, sync, dec in (('base', 5. + i*0.1, 1. + i*0.05), ('candidate', 4. + i*0.1, 1. + i*0.05)):
+                        path = root/str(i)/arm/str(size)/'batch_manifest.json'
+                        profile = dict(selection, resident_stream_sync=sync, resident_snapshot_decode=dec)
+                        path.write_text(json.dumps(dict(stage_profile_ms=profile)))
+
+                rows, summary = reuse_analyze(root, {}, Path('r'), size, stages=True, snapshot=True)
+                self.assertEqual(len(rows), 20)
+                for key in ('resident_stream_sync_ms', 'resident_snapshot_decode_ms'):
+                    self.assertIn(key, rows[0])
+                    self.assertIsNotNone(summary['stats'][key]['paired_delta_pct'])
+                json.dumps(summary, allow_nan=False)
+
+                # Zero base duration must not trigger ZeroDivisionError.
+                zero_path = root/'3'/'base'/str(size)/'batch_manifest.json'
+                zero_profile = dict(selection, resident_stream_sync=0., resident_snapshot_decode=1.)
+                zero_path.write_text(json.dumps(dict(stage_profile_ms=zero_profile)))
+                _, zero_summary = reuse_analyze(root, {}, Path('r'), size, snapshot=True)
+                sync_stat = zero_summary['stats']['resident_stream_sync_ms']
+                self.assertIsNone(sync_stat['paired_delta_pct'])
+                self.assertIsNone(sync_stat['ci95'])
+                self.assertIn('zero baseline', sync_stat['reason'])
+                self.assertGreater(sync_stat['medians']['A'], 0)
+                json.dumps(zero_summary, allow_nan=False)
+
+                # Corrupting the 20th launch fails closed.
+                bad_path = root/'10'/'base'/str(size)/'batch_manifest.json'
+                bad_profile = dict(selection, resident_stream_sync=8.5, resident_snapshot_decode=1.)
+                bad_path.write_text(json.dumps(dict(stage_profile_ms=bad_profile)))
+                with self.assertRaises(ValueError):
+                    reuse_analyze(root, {}, Path('r'), size, snapshot=True)
 
     def test_full_sdf_export_preserves_records_and_orders_ties_by_id(self):
         def row(name, score):

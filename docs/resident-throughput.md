@@ -15,6 +15,13 @@ Do not sum either into the enclosing wait, kernel events or wall time.
 Failed chunks may contribute to the outer wait only. Older builds omit both
 fields; missing counters are not zero-duration observations.
 
+Use `compare_reuse.py ROOT BASE CANDIDATE READER OUT SIZE --abba
+--selection-stages --snapshot-stages` on ten matched pairs. The snapshot
+option requires both nested counters in all 20 launches and checks their sum
+against the enclosing interval (0.000002 ms rounding allowance). If a baseline
+counter is zero in any pair, the relative change and interval are null with a
+reason; absolute medians remain available.
+
 ## Controlled execution sweeps (2026-12-27)
 
 `benchmarks/empirical_scoring/scale_wave.py FD LOCAL READER NEW 256 --multi --multi-overlap`

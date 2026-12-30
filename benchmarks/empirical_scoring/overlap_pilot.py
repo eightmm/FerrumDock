@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 
 from compare_overlap import compare, inspect, require
-from compare_reuse import selection_stages
+from compare_reuse import selection_stages, snapshot_stages
 from overlap_pairs import telemetry, validate_receipt
 
 
@@ -16,15 +16,7 @@ def stages(batch, size):
             type(wait['ms']) in (float, int) and math.isfinite(wait['ms']) and wait['ms'] >= 0,
             'invalid verification wait')
     result = selection_stages(batch)
-    profile = batch['stage_profile_ms']
-    nested = ('resident_stream_sync', 'resident_snapshot_decode')
-    if any(k in profile for k in nested):
-        require(all(type(profile.get(k)) in (float, int) and math.isfinite(profile[k]) and
-                    profile[k] >= 0 for k in nested), 'invalid snapshot breakdown')
-        # Each manifest duration is independently rounded to micro-millisecond precision.
-        require(sum(profile[k] for k in nested) <= profile['resident_wait_snapshot'] + 0.000002,
-                'snapshot subintervals exceed enclosing wait')
-        result.update({k+'_ms': profile[k] for k in nested})
+    result.update(snapshot_stages(batch, required=False))
     return dict(result, verify_wait_ms=wait['ms'], peak_pending=batch['batches']['peak_pending_chunks'],
                 launches=batch['batches']['packed_launches'])
 
