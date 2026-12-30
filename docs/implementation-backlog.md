@@ -305,6 +305,10 @@ spending 80,214 evaluations inside the total. Paired Top-1 change vs RE8
 independent seeds). This development result does not qualify a held-out win,
 CUDA crossover, a speedup or a change to production MC. Earlier ad hoc CSV
 used a different resampling implementation; use the checked panel export.
+The 2026-12-30 replay matched all prior checked columns across all four arms.
+CSA vs RE8 had zero differing-effort pairs, five Top-1 gains and no losses.
+Top-9 had five gains and three losses (+0.49 pp [−0.98, 1.95]); the interval
+includes zero. The expanded CSV adds 11 accounting and protocol columns.
 
 A second six-arm run matched all 1,640 common non-time run records (apart
 from arm rotation). Fragment exchange gave 168/227 (6 gains and 6 losses at
