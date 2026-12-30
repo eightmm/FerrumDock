@@ -45,6 +45,23 @@ class VinaRouteTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             held.summarize(rows[:-1]+rows[:1],['a','b'])
 
+    def test_flex_strata_preserve_pair_effort_and_reject_drift(self):
+        from vina_flex_report import aggregate
+        data = {t: dict(arms={'diverse2':[0,1]*4}, selected=[dict(receipt=dict(torsions=n))
+                for _ in range(2)]) for t,n in [('a',7),('b',8)]}
+        rows = [dict(target=t,seed=s,policy=p,top1=int(t=='a' and p=='two_g1'),top9=1,
+                     calls=10+(s-44 if p=='two_g1' else 0),proposals=3)
+                for t in data for s in held.SEEDS for p in held.ARMS]
+        results = [r for r in aggregate(rows,data) if r['metric']=='top1' and r['policy']=='two_g1']
+        self.assertEqual([(r['stratum'],r['hits'],r['unequal_calls']) for r in results],
+                         [('all',5,8),('0-7',5,4),('8+',0,4)])
+        self.assertEqual(results[0]['plain_calls'],results[0]['calls'])
+        with self.assertRaises(ValueError):
+            list(aggregate(rows[:-1]+rows[:1],data))
+        data['b']['selected'][1]['receipt']['torsions'] = 7
+        with self.assertRaises(ValueError):
+            list(aggregate(rows,data))
+
     def test_hits_use_receptor_frame_and_explicit_permutations(self):
         x = np.array([[0.,0.,0.],[5.,0.,0.]])
         refs = np.array([x,x[::-1]])

@@ -614,6 +614,13 @@ Two G1 vs plain 30: Top1 +7.18 pp [−0.51, +16.92], Top9 +3.59 pp
 [−3.08, +12.31]. Whole-target bootstrap, five seeds kept together, 10,000
 resamples, seed 20261226, no multiplicity correction. The observed gains are
 confined to less flexible ligands and do not replicate the CH64 dev direction.
+`vina_flex_report.py ROOT TRIALS NEW` replays the pinned `held1-replay/trials.csv`
+with prepared conformer receipts from `ROOT/expand-held1`. Two G1 vs plain 30
+on 0–7 torsions (25 targets) gave Top1 +12.00 pp [0.00,24.00], Top9 +7.20
+[−3.20,20.00]. On 8+ (14 targets), Top1 −1.43 [−4.29,0.00], Top9 −2.86
+[−7.14,0.00]. All 195 pairs differed in actual calls and 173 in completed
+proposals. This contrast changes conformer assignment, stream seeds and ranking
+together, so it does not isolate the effect of conformers.
 Not blind, not PB-valid, not evidence to promote either a torsion gate or G1.
 Native screen-only rates on the CH65 build were 2.23, 2.76 and 2.15 trials/s
 respectively; these 39 separate receptors are not a fixed-receptor benchmark.
