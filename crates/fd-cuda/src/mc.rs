@@ -1951,7 +1951,15 @@ impl GpuMcWorkspace {
                     ));
                 }
                 mc_cfg.opt.lbfgs_history |= flags;
-                McChunkMode::Warp4
+                if ordered_pairs
+                    && cuda.ordered.is_some()
+                    && options.optimizer == CudaLocalOptimizerVariant::Opt00Bfgs
+                    && self.profile == CudaScoringProfile::Vina
+                {
+                    McChunkMode::Warp4Opt00
+                } else {
+                    McChunkMode::Warp4
+                }
             } else if cuda.exchange.is_some() {
                 McChunkMode::Exchange
             } else {

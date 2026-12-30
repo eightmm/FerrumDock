@@ -125,6 +125,7 @@ pub(crate) enum McChunkMode {
     Warp1,
     Warp2,
     Warp4,
+    Warp4Opt00,
     Warp8,
 }
 
@@ -132,7 +133,7 @@ pub(crate) enum McChunkMode {
 impl McChunkMode {
     pub(crate) fn warps_per_block(self) -> u32 {
         match self {
-            Self::Legacy | Self::Steric | Self::Exchange | Self::Warp4 => 4,
+            Self::Legacy | Self::Steric | Self::Exchange | Self::Warp4 | Self::Warp4Opt00 => 4,
             Self::Warp1 => 1,
             Self::Warp2 => 2,
             Self::Warp8 => 8,
@@ -5135,6 +5136,7 @@ mod linux {
                 Self::Legacy => "fd_vina_mc_chunk_f32",
                 Self::Steric => "fd_vina_steric_mc_chunk_f32",
                 Self::Exchange => "fd_vina_steric_exchange_f32",
+                Self::Warp4Opt00 => "fd_vina_mc_chunk_warp_opt00_f32",
                 Self::Warp1 | Self::Warp2 | Self::Warp4 | Self::Warp8 => {
                     "fd_vina_mc_chunk_warp_f32"
                 }
@@ -5414,6 +5416,7 @@ mod linux {
                     McChunkMode::Warp1
                         | McChunkMode::Warp2
                         | McChunkMode::Warp4
+                        | McChunkMode::Warp4Opt00
                         | McChunkMode::Warp8
                 ) || repulsion.is_some()
                     || observations.is_some()
@@ -5637,11 +5640,13 @@ mod linux {
                 (McChunkMode::Warp1, 9, 32, 4096),
                 (McChunkMode::Warp2, 5, 64, 6144),
                 (McChunkMode::Warp4, 3, 128, 10240),
+                (McChunkMode::Warp4Opt00, 3, 128, 10240),
                 (McChunkMode::Warp8, 2, 256, 18432),
             ];
             for (mode, blocks, threads, bytes_at_64) in cases {
                 let expected_symbol = match mode {
                     McChunkMode::Legacy => "fd_vina_mc_chunk_f32",
+                    McChunkMode::Warp4Opt00 => "fd_vina_mc_chunk_warp_opt00_f32",
                     _ => "fd_vina_mc_chunk_warp_f32",
                 };
                 assert_eq!(mode.symbol(), expected_symbol);
