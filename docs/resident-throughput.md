@@ -57,7 +57,30 @@ JIT on `3ptb` (~11–12 s; e.g. `11,075.6 ms` baseline, `12,301.0 ms` `K3a`
 on first compile vs `121.9–139.3 ms` warm). Local evidence:
 `data/local/swarm-opt-20261230/{ch75-abba-1000,final-0d7ccb2f,final-33d4f19f}`.
 
-### Landed commits
+### Review and revalidation
+
+These are **historical timings**, not qualification of the corrected build.
+Replaying the CH75 20-launch archive reproduced both aggregate files byte for
+byte. Each launch had 2,044,349,731 evaluations, 1,012,358 completed chains
+and 3,000 stored poses. Faster host decoding did not establish a wall gain:
+stream sync medians were 19.510 → 19.597 s, throughput 24.70 → 24.79 tasks/s
+(paired −0.62%, CI95 [−7.94, +2.88]). The nested sync and decode timers are
+not additive with the wait timer. The subsequent full-stack runs below
+verify stored top-three poses, not all nine computed modes.
+
+The `622e033d` geometry shortcut moved an exact 2 Å RMSD to
+1.9999999999999996 Å on a two-atom regression. Reverting to the original
+FP64 `apply_pose` **before** filtering and clustering preserves strict
+boundary decisions; recomputing only selected coordinates was too late.
+The reviewed K3a also initializes vector padding before whole-vector reads,
+checks the staged Vina OPT00 launch contract, and rejects overflow in
+initialization slots plus proposals before upload. Pinned regeneration
+reproduced the original PTX and manifest, then independently reproduced
+corrected PTX `d0a2dd3a…` (source `04b9ae6d…`). Offline sm_120 ptxas still
+reports 128 registers, 624 B stack, 528/1280 B spill stores/loads. That is
+not live numerical or throughput evidence for the corrected kernel.
+
+### Historical commits
 
 - `744c8a3b` CH75 host snapshot storage reuse (`finish_chunk_reusing`, `decode_snapshots`). 10-pair 1k ABBA `resident_snapshot_decode_ms` **−27.83%** (CI95 `[−36.61%, −0.39%]`, `162.00 → 120.41 ms`, zero drift across 20 runs).
 - `7f2ae03c` Host CPU paths: flat/bounded `rmsd.rs` clustering & shared automorphism group, zero-alloc `writer.rs` buffers, `finalization.rs` pre-filter, `result_db.rs` checkpoint buffer/offset reuse and pre-sized Arrow builders, `pose.rs` (`apply_pose` exact restored + `apply_pose_fast` + `wrap_angle_pi` fast path), `mc_search.rs` (`SearchBoxBounds::max_violation` in-box fast path).

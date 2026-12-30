@@ -5143,6 +5143,26 @@ mod linux {
             }
         }
 
+        fn validate_specialization(
+            self,
+            config: &crate::FdMcConfigF32,
+            staged: bool,
+        ) -> Result<(), CudaError> {
+            if self == Self::Warp4Opt00
+                && (!staged
+                    || config.optimizer_variant != 0
+                    || config.opt.profile_id != crate::CudaScoringProfile::Vina as u32
+                    || config.opt.lbfgs_history & crate::mc::ORDERED_PAIR_FLAG == 0
+                    || config
+                        .max_init_attempts
+                        .checked_add(config.chunk_steps)
+                        .is_none())
+            {
+                return Err(CudaError::InvalidInput("invalid staged Vina OPT00 launch"));
+            }
+            Ok(())
+        }
+
         fn geometry(self, num_atoms: u32, num_chains: u32) -> Result<McLaunchGeometry, CudaError> {
             use std::mem::{align_of, size_of};
             const ATOM_BYTES: u32 = size_of::<crate::FdLocalOptAtomF32>() as u32;
@@ -5253,6 +5273,8 @@ mod linux {
             num_chains: u32,
             total_moving: usize,
         ) -> Result<(), CudaError> {
+            self.mode
+                .validate_specialization(config, ordered.is_some())?;
             let context = &self.function.context;
             let dim = 6usize
                 .checked_add(num_torsions as usize)
@@ -5632,6 +5654,26 @@ mod linux {
     #[cfg(test)]
     mod mc_launch_tests {
         use super::*;
+
+        #[test]
+        fn specialized_mc_refuses_mismatched_launch_contracts() {
+            let mode = McChunkMode::Warp4Opt00;
+            let mut config = crate::FdMcConfigF32::default();
+            config.opt.lbfgs_history = crate::mc::ORDERED_PAIR_FLAG;
+            config.max_init_attempts = 4;
+            mode.validate_specialization(&config, true).unwrap();
+            assert!(mode.validate_specialization(&config, false).is_err());
+            for bad in 0..4 {
+                let mut other = config;
+                match bad {
+                    0 => other.opt.lbfgs_history = 0,
+                    1 => other.opt.profile_id = crate::CudaScoringProfile::Vinardo as u32,
+                    2 => other.optimizer_variant = 1,
+                    _ => other.chunk_steps = u32::MAX,
+                }
+                assert!(mode.validate_specialization(&other, true).is_err());
+            }
+        }
 
         #[test]
         fn mc_launch_geometry_matches_each_entry_and_shared_layout() {

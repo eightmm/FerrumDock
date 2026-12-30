@@ -7173,7 +7173,7 @@ mod local_opt {
         let coords = c.coords;
         let atom_grads = c.atom_grads;
 
-        // 1. Reference coordinates (skip unused _pad write).
+        // 1. Torsion helpers load whole vectors, including their ABI pad.
         let mut i = l;
         while i < na {
             let a = unsafe { atoms.add(i) };
@@ -7185,6 +7185,7 @@ mod local_opt {
                 (*cp).x = rx;
                 (*cp).y = ry;
                 (*cp).z = rz;
+                (*cp)._pad = 0.0;
             }
             i += 32;
         }
@@ -7296,6 +7297,8 @@ mod local_opt {
         while i < na {
             let type_id = unsafe { (*atoms.add(i)).type_id };
             let gp = unsafe { atom_grads.add(i) };
+            // ordered_add reads the complete gradient, not only x/y/z.
+            unsafe { (*gp)._pad = 0.0 };
             if type_id == FD_NO_XS_TYPE {
                 unsafe {
                     (*gp).x = 0.0;
@@ -7355,7 +7358,9 @@ mod local_opt {
         let mut pair_ok = true;
         // Hot Vina loop with zero ABI calls inside `while k - l < np`.
         // Dispatch restricts this entry to Vina; non-Vina returns None defensively.
-        if unsafe { (*c.opt_cfg).profile_id } == FD_PROFILE_VINARDO {
+        if unsafe { (*c.opt_cfg).profile_id } != crate::abi::FD_PROFILE_VINA
+            || (np != 0 && pair_stage.is_null())
+        {
             return None;
         }
         let w = unsafe { *c.weights };

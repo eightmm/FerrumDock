@@ -183,6 +183,15 @@ impl McChunkOptions {
                 "steric MC max_init_attempts must be in 1..=5"
             }));
         }
+        // The specialized Warp OPT00 loop indexes initialization attempts
+        // and proposals together. Never let a wrapped count shorten the run.
+        if self
+            .max_init_attempts
+            .checked_add(self.chunk_steps)
+            .is_none()
+        {
+            return Err(CudaError::InvalidInput("MC chunk slot count overflow"));
+        }
         self.local_opt.validate()?;
         self.local_opt_params
             .validate(self.optimizer, &self.local_opt)?;
@@ -2419,6 +2428,20 @@ mod tests {
         assert_eq!(chains[0].best_pose.translation, [1.0, 2.0, 3.0]);
         assert_eq!(chains[0].best_pose.orientation, [1.0, 0.0, 0.0, 0.0]);
         assert_eq!(chains[0].best_pose.torsions, angles);
+    }
+
+    #[test]
+    fn mc_chunk_slot_count_must_fit_before_upload() {
+        let mut options = McChunkOptions {
+            chunk_steps: u32::MAX - 4,
+            ..Default::default()
+        };
+        options.validate().unwrap();
+        options.chunk_steps += 1;
+        assert!(matches!(
+            options.validate(),
+            Err(CudaError::InvalidInput(_))
+        ));
     }
 
     #[test]
