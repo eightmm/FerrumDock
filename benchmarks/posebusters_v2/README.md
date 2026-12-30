@@ -363,6 +363,14 @@ inconsistent subgroup assignments across seeds, malformed boolean endpoints,
 and negative or nonfinite RMSDs and durations. Missing measurements remain
 unavailable, not successful observations.
 
+The paired reader recomputes modern summary values using the runner's
+aggregation and deterministic target bootstrap. It checks supplied counters,
+subgroup membership, percentages, intervals and timing summaries. Abbreviated
+receipts may omit optional metrics; a supplied null is not an omitted field.
+Legacy receipt mode checks planned/status counts but does not reinterpret
+historical endpoint denominators. Replaying aggregate values does not rerun
+docking or re-evaluate PoseBusters.
+
 The summary keeps schema `fd-posebusters-v2-summary-v1` and declares endpoint
 semantics as `fd-posebusters-v2-metrics-v2`. It records scope, requested options,
 resolved resident policy, PB version, plan coverage, executable/prepared-manifest

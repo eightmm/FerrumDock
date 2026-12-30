@@ -90,6 +90,7 @@ def _is_num(v) -> bool:
 def _top1_joint(r: dict) -> bool:
     return (
         r.get("status") == "completed"
+        and _symmetry_measured(r)
         and _is_num(r.get("top1_sym_rmsd"))
         and r["top1_sym_rmsd"] <= RUN.RMSD_THRESHOLD
         and r.get("top1_pb_valid") is True
@@ -98,8 +99,9 @@ def _top1_joint(r: dict) -> bool:
 
 ENDPOINTS = {
     "top1_joint": _top1_joint,
-    "top9_joint": lambda r: r.get("status") == "completed" and r.get("top9_joint") is True,
+    "top9_joint": lambda r: r.get("status") == "completed" and _symmetry_measured(r) and r.get("top9_joint") is True,
     "top1_sym_le_2": lambda r: r.get("status") == "completed"
+    and _symmetry_measured(r)
     and _is_num(r.get("top1_sym_rmsd")) and r["top1_sym_rmsd"] <= RUN.RMSD_THRESHOLD,
     "top1_pb_valid": lambda r: r.get("status") == "completed" and r.get("top1_pb_valid") is True,
 }
@@ -124,6 +126,18 @@ def _nonneg_finite(v) -> bool:
 
 def _is_count(v) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _count_eq(v, expected: int) -> bool:
+    return _is_count(v) and v == expected
+
+
+def _count_map_eq(v, expected: dict[str, int]) -> bool:
+    return (
+        isinstance(v, dict)
+        and all(isinstance(k, str) and _is_count(val) for k, val in v.items())
+        and v == expected
+    )
 
 
 def _basename_only(v) -> bool:
@@ -157,6 +171,10 @@ def _validate_modern_row(r: dict, mrow: dict, summary: dict) -> None:
     mp = mrow.get("prep_status")
     if r.get("prep_status") != mp:
         raise ReceiptError(f"record prep_status {r.get('prep_status')!r} differs from manifest {mp!r}")
+    if "torsion_stratum" in r and r["torsion_stratum"] != mrow.get("torsion_stratum", "unknown"):
+        raise ReceiptError(f"record torsion_stratum {r['torsion_stratum']!r} differs from manifest")
+    if "exact_pdb_overlap" in r and r["exact_pdb_overlap"] is not mrow.get("exact_pdb_overlap"):
+        raise ReceiptError(f"record exact_pdb_overlap {r['exact_pdb_overlap']!r} differs from manifest")
     if r.get("resident_mc") is not summary.get("resident_mc"):
         raise ReceiptError("record resident_mc disagrees with summary")
     if r.get("prepared_sha256") != _declared_hashes(mrow):
@@ -274,13 +292,61 @@ def _modern_summary_gates(summary: dict, expected_targets: int) -> None:
     for key in ("manifest_path", "ferrumdock_bin"):
         if not _basename_only(summary.get(key)):
             raise ReceiptError(f"modern summary {key} must be a basename only, got {summary.get(key)!r}")
-    if summary.get("selected_target_count") != expected_targets \
-            or summary.get("full_cohort_target_count") != expected_targets:
+    if not _count_eq(summary.get("selected_target_count"), expected_targets) \
+            or not _count_eq(summary.get("full_cohort_target_count"), expected_targets):
         raise ReceiptError("summary target counts differ from the expected cohort size")
     cov = summary.get("plan_coverage")
     if not isinstance(cov, dict) or cov.get("exact_roster_checked") is not True \
-            or cov.get("selected_targets") != expected_targets:
+            or not _count_eq(cov.get("selected_targets"), expected_targets):
         raise ReceiptError("summary plan_coverage does not attest the exact frozen roster")
+
+
+def _validate_aggregates(aggregates: dict, records: list[dict], roster_rows: list[dict], modern: bool) -> None:
+    overall = aggregates['overall']
+    if not _count_eq(overall.get('n_planned'), len(records)) or not _count_map_eq(
+            overall.get('status_counts'), dict(Counter(r['status'] for r in records))):
+        raise ReceiptError('summary aggregates disagree with the record file')
+    if not modern:
+        return  # Earlier metrics used different endpoint denominators.
+
+    # Reuse the producer, including its deterministic target bootstrap, rather
+    # than maintaining a second implementation of hits and subgroup membership.
+    roster = {t['target_id']: t for t in roster_rows}
+    rows = []
+    for record in records:
+        target = roster[record['target_id']]
+        row = dict(record)
+        for key in ('torsion_stratum', 'exact_pdb_overlap'):
+            if key in target:
+                row.setdefault(key, target[key])
+        rows.append(row)
+    try:
+        expected = RUN.aggregate_all(rows)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ReceiptError(f'invalid records for summary aggregates: {exc}') from exc
+
+    # Some receipts contain only a subset of counters. Supplied distributions
+    # and stratum memberships, however, must have exactly the recomputed keys.
+    def check(actual, wanted, path):
+        if isinstance(wanted, dict):
+            if not isinstance(actual, dict):
+                raise ReceiptError(f'summary aggregates {path} must be a JSON object')
+            if path.rsplit('.', 1)[-1] in ('status_counts', 'symmetry_methods', 'top1_pb_failed_checks',
+                                            'by_torsion_stratum') and actual.keys() != wanted.keys():
+                raise ReceiptError(f'summary aggregates {path} keys disagree with records')
+            for key, value in actual.items():
+                if key not in wanted:
+                    raise ReceiptError(f'unknown summary aggregates field {path}.{key}')
+                check(value, wanted[key], f'{path}.{key}')
+        elif isinstance(wanted, list):
+            if not isinstance(actual, list) or len(actual) != len(wanted):
+                raise ReceiptError(f'summary aggregates {path} has invalid length')
+            for i, value in enumerate(actual):
+                check(value, wanted[i], f'{path}[{i}]')
+        elif actual != wanted or (type(wanted) is int and type(actual) is not int) or isinstance(actual, bool):
+            raise ReceiptError(f'summary aggregates {path} disagrees with records')
+
+    check(aggregates, expected, 'aggregates')
 
 
 def load_receipt(
@@ -304,16 +370,28 @@ def load_receipt(
     """
     summary_path = Path(summary_path)
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    if not isinstance(summary, dict):
+        raise ReceiptError("summary must be a JSON object")
     if summary.get("schema") != SUMMARY_SCHEMA:
         raise ReceiptError(f"unexpected summary schema: {summary.get('schema')!r}")
     if summary.get("optimizer") != REQUIRED_OPTIMIZER:
         raise ReceiptError(f"optimizer must be {REQUIRED_OPTIMIZER!r}, got {summary.get('optimizer')!r}")
-    seeds = tuple(summary.get("seeds") or ())
+    raw_seeds = summary.get("seeds")
+    if not isinstance(raw_seeds, list) or any(isinstance(s, bool) or not isinstance(s, int) for s in raw_seeds):
+        raise ReceiptError(f"seeds {raw_seeds!r} != expected {tuple(expected_seeds)} (partial/different cohort)")
+    seeds = tuple(raw_seeds)
     if seeds != tuple(expected_seeds):
         raise ReceiptError(f"seeds {seeds} != expected {tuple(expected_seeds)} (partial/different cohort)")
-    overall = (summary.get("aggregates") or {}).get("overall") or {}
-    if overall.get("top1_joint") is None:
+    aggregates = summary.get("aggregates")
+    if not isinstance(aggregates, dict):
+        raise ReceiptError("summary aggregates must be a JSON object")
+    overall = aggregates.get("overall")
+    if not isinstance(overall, dict):
+        raise ReceiptError("summary aggregates overall must be a JSON object")
+    if "top1_joint" not in overall or overall["top1_joint"] is None:
         raise ReceiptError("receipt has no PoseBusters-scored joint endpoints (skip-pb run)")
+    if not isinstance(overall["top1_joint"], dict):
+        raise ReceiptError("summary aggregates overall.top1_joint must be a JSON object")
 
     declared = summary.get("records_sha256")
     modern = declared is not None
@@ -376,11 +454,12 @@ def load_receipt(
             f"record identities != roster x seeds: missing={len(want - got)} extra={len(got - want)}"
         )
     _validate_records(records, roster_rows, modern, summary)
-    if overall.get("n_planned") != len(records) or overall.get("status_counts") != dict(
-        Counter(r["status"] for r in records)
+    _validate_aggregates(aggregates, records, roster_rows, modern)
+    if modern and (
+        not _count_eq(summary["plan_coverage"].get("records"), len(records))
+        or ("planned_rows" in summary["plan_coverage"]
+            and not _count_eq(summary["plan_coverage"]["planned_rows"], len(records)))
     ):
-        raise ReceiptError("summary aggregates disagree with the record file")
-    if modern and (summary["plan_coverage"].get("records") != len(records)):
         raise ReceiptError("summary plan_coverage records differ from the record file")
 
     content_sha = hashlib.sha256(

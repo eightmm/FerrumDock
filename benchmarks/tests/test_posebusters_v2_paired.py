@@ -580,6 +580,228 @@ class TestModernRunnerContract(Base):
         return sp
 
 
+class TestSummaryAggregateHonesty(Base):
+    def _full_receipt(self, name, hits=(), *, failed=(), record_over=None, agg_fn=None):
+        """Modern receipt with full RUN.aggregate_all blocks and row subgroup metadata."""
+        meta = {t: {"torsion_stratum": st, "exact_pdb_overlap": ov} for t, st, ov in TARGETS}
+        merged = {(t, s): {**meta[t], **(record_over or {}).get((t, s), {})}
+                  for t, _, _ in TARGETS for s in SEEDS}
+        sp = self.env.receipt(name, hits, failed=failed, record_over=merged)
+        recs = [json.loads(line) for line in lzma.open(sp.parent / "runs.jsonl.xz", "rt")]
+        s = json.loads(sp.read_text())
+        s["aggregates"] = CMP.RUN.aggregate_all(recs, expected_pb=True)
+        if agg_fn is not None:
+            agg_fn(s["aggregates"])
+        sp.write_text(json.dumps(s))
+        return sp
+
+    def test_honest_full_aggregates_and_symmetry_conventions(self):
+        a = self._full_receipt("a", {(T1, 42)})
+        # Completed row with unmeasured symmetry is a non-hit and increments unavailable,
+        # while top1_pb_valid stays measured; failed check counts are preserved.
+        b = self._full_receipt(
+            "b", {(T1, 42), (T2, 42)}, failed={(T4, 43)},
+            record_over={
+                (T3, 42): {"symmetry_method": "identity_only", "top1_sym_rmsd": None, "top9_joint": None,
+                           "top1_pb_valid": True},
+                (T3, 43): {"top1_pb_valid": False, "top1_pb_failed_checks": ["clash"]},
+            },
+        )
+        out = self.env.cmp(a, b)
+        self.assertEqual(out["arms"]["b"]["symmetry_unmeasured_completed_rows"], 1)
+
+        # Dishonest symmetry accounting: hiding unavailable or counting unmeasured row as hit fails closed.
+        for name, mutate in (
+            ("unavail", lambda agg: agg["overall"]["top1_joint"].update(unavailable=0)),
+            ("sym_hit", lambda agg: agg["overall"]["top1_joint"].update(hits=3, pct=37.5)),
+            ("sym_map", lambda agg: agg["overall"]["symmetry_methods"].update(identity_only=0)),
+            ("pb_fail", lambda agg: agg["overall"]["top1_pb_failed_checks"].update(clash=2)),
+        ):
+            bad = self._full_receipt(
+                "bad_" + name, {(T1, 42), (T2, 42)}, failed={(T4, 43)},
+                record_over={
+                    (T3, 42): {"symmetry_method": "identity_only", "top1_sym_rmsd": None, "top9_joint": None,
+                               "top1_pb_valid": True},
+                    (T3, 43): {"top1_pb_valid": False, "top1_pb_failed_checks": ["clash"]},
+                },
+                agg_fn=mutate,
+            )
+            with self.assertRaisesRegex(CMP.ReceiptError, "summary aggregates", msg=name):
+                self.env.cmp(a, bad)
+
+        # Omitted symmetry_method on a row preserves legacy-measured convention ("unrecorded" in symmetry_methods).
+        def drop_sym(recs):
+            recs[0].pop("symmetry_method", None)
+        c = self.mutate("c", drop_sym, hits={(T1, 42)})
+        recs = [json.loads(line) for line in lzma.open(c.parent / "runs.jsonl.xz", "rt")]
+        s = json.loads(c.read_text())
+        s["aggregates"] = {"overall": CMP.RUN.summarize_records(recs, expected_pb=True)}
+        c.write_text(json.dumps(s))
+        self.assertEqual(self.env.cmp(a, c)["arms"]["b"]["symmetry_unmeasured_completed_rows"], 0)
+
+    def test_dishonest_counts_endpoints_and_subgroups_rejected(self):
+        a = self._full_receipt("a", {(T1, 42)})
+        cases = (
+            ("n_targets", lambda agg: agg["overall"].update(n_targets=3)),
+            ("n_completed", lambda agg: agg["overall"].update(n_completed=7)),
+            ("n_failed", lambda agg: agg["overall"].update(n_failed=1)),
+            ("search_timed", lambda agg: agg["overall"].update(search_timed=0)),
+            ("search_unavail", lambda agg: agg["overall"].update(search_unavailable=1)),
+            ("hits", lambda agg: agg["overall"]["top1_joint"].update(hits=2)),
+            ("planned", lambda agg: agg["overall"]["top1_joint"].update(planned=7)),
+            ("pct", lambda agg: agg["overall"]["top1_joint"].update(pct=25.0)),
+            ("ci_inv", lambda agg: agg["overall"]["top1_joint"].update(ci95_pct=[50.0, 10.0])),
+            ("ci_hi", lambda agg: agg["overall"]["top1_joint"].update(ci95_pct=[0.0, 101.0])),
+            ("ci_plausible", lambda agg: agg["overall"]["top1_joint"].update(ci95_pct=[1.0, 31.0])),
+            ("time", lambda agg: agg["overall"].update(wall_median_s=0.0001)),
+            ("top9_hits", lambda agg: agg["overall"]["top9_joint"].update(hits=2)),
+            ("sym_hits", lambda agg: agg["overall"]["top1_sym_le_2"].update(hits=2)),
+            ("pb_hits", lambda agg: agg["overall"]["top1_pb_valid"].update(hits=7)),
+            ("direct_unavail", lambda agg: agg["overall"]["top1_direct_le_2"].update(unavailable=1)),
+            ("nonoverlap_hits", lambda agg: agg["exact_pdb_nonoverlap"]["top1_joint"].update(hits=2)),
+            ("nonoverlap_n", lambda agg: agg["exact_pdb_nonoverlap"].update(n_planned=8)),
+            ("prepared_only", lambda agg: agg["prepared_only"].update(n_planned=7)),
+            ("stratum_hits", lambda agg: agg["by_torsion_stratum"]["0-2"]["top1_joint"].update(hits=2)),
+            ("stratum_missing", lambda agg: agg["by_torsion_stratum"].pop("13+")),
+            ("stratum_extra", lambda agg: agg["by_torsion_stratum"].update({"7-12": {}})),
+        )
+        for name, mutate in cases:
+            bad = self._full_receipt("b_" + name, {(T1, 42)}, agg_fn=mutate)
+            with self.assertRaisesRegex(CMP.ReceiptError, "summary aggregates", msg=name):
+                self.env.cmp(a, bad)
+
+        # Record subgroup metadata cannot disagree with the manifest on modern rows.
+        for name, upd in (("stratum", {"torsion_stratum": "13+"}), ("overlap", {"exact_pdb_overlap": True})):
+            bad = self.mutate("rec_" + name, lambda recs, upd=upd: recs[0].update(upd))
+            with self.assertRaisesRegex(CMP.ReceiptError, "differs from manifest", msg=name):
+                self.env.cmp(a, bad)
+
+    def test_malformed_blocks_and_null_distinguished_from_missing(self):
+        a = self.env.receipt("a", {(T1, 42)})
+        for name, over, pat in (
+            ("agg_list", {"aggregates": ["bad"]}, "aggregates must be a JSON object"),
+            ("agg_null", {"aggregates": None}, "aggregates must be a JSON object"),
+            ("overall_list", {"aggregates": {"overall": ["bad"]}}, "overall must be a JSON object"),
+            ("overall_null", {"aggregates": {"overall": None}}, "overall must be a JSON object"),
+            ("top1_skip", {"aggregates": {"overall": {"n_planned": 8, "status_counts": {"completed": 8},
+                                                      "top1_joint": None}}}, "skip-pb"),
+            ("top1_str", {"aggregates": {"overall": {"n_planned": 8, "status_counts": {"completed": 8},
+                                                     "top1_joint": "fake"}}}, "top1_joint must be a JSON object"),
+            ("n_comp_null", {"aggregates": {"overall": {"n_planned": 8, "status_counts": {"completed": 8},
+                                                        "top1_joint": {}, "n_completed": None}}}, "n_completed"),
+            ("top9_null", {"aggregates": {"overall": {"n_planned": 8, "status_counts": {"completed": 8},
+                                                      "top1_joint": {}, "top9_joint": None}}}, "top9_joint"),
+            ("hits_null", {"aggregates": {"overall": {"n_planned": 8, "status_counts": {"completed": 8},
+                                                      "top1_joint": {"hits": None}}}}, "top1_joint.hits"),
+            ("planned_null", {"aggregates": {"overall": {"n_planned": 8, "status_counts": {"completed": 8},
+                                                         "top1_joint": {"planned": None}}}}, "top1_joint.planned"),
+            ("pct_null", {"aggregates": {"overall": {"n_planned": 8, "status_counts": {"completed": 8},
+                                                     "top1_joint": {"pct": None}}}}, "top1_joint.pct"),
+            ("nonov_null", {"aggregates": {"overall": {"n_planned": 8, "status_counts": {"completed": 8},
+                                                       "top1_joint": {}}, "exact_pdb_nonoverlap": None}}, "nonoverlap"),
+            ("prep_null", {"aggregates": {"overall": {"n_planned": 8, "status_counts": {"completed": 8},
+                                                      "top1_joint": {}}, "prepared_only": None}}, "prepared_only"),
+            ("strata_null", {"aggregates": {"overall": {"n_planned": 8, "status_counts": {"completed": 8},
+                                                        "top1_joint": {}}, "by_torsion_stratum": None}}, "stratum"),
+            ("stratum_val", {"aggregates": {"overall": {"n_planned": 8, "status_counts": {"completed": 8},
+                                                        "top1_joint": {}},
+                                            "by_torsion_stratum": {"0-2": None, "3-6": {}, "13+": {}}}}, "0-2"),
+        ):
+            b = self.env.receipt("m_" + name, over=over)
+            with self.assertRaisesRegex(CMP.ReceiptError, pat, msg=name):
+                self.env.cmp(a, b)
+
+    def test_bool_counts_rejected_everywhere(self):
+        a = self._full_receipt("a", {(T1, 42)})
+        # 1 hit and 1 timeout so True == 1 and False == 0 would pass plain == checks.
+        for name, mutate in (
+            ("status_bool", lambda agg: agg["overall"]["status_counts"].update(timeout=True)),
+            ("hits_bool", lambda agg: agg["overall"]["top1_joint"].update(hits=True)),
+            ("unavail_bool", lambda agg: agg["overall"]["top1_joint"].update(unavailable=False)),
+            ("n_failed_bool", lambda agg: agg["overall"].update(n_failed=True)),
+            ("search_unavail_bool", lambda agg: agg["overall"].update(search_unavailable=False)),
+        ):
+            bad = self._full_receipt("bool_" + name, {(T1, 42)}, failed={(T4, 43)}, agg_fn=mutate)
+            with self.assertRaisesRegex(CMP.ReceiptError, "summary aggregates", msg=name):
+                self.env.cmp(a, bad)
+
+        # 1-target x 1-seed cohort: True == 1 on top-level/plan_coverage/overall counts must still fail.
+        one_dir = self.root / "one"
+        one_dir.mkdir()
+        roster = one_dir / "roster.txt"
+        roster.write_bytes(f"{T1}\n".encode())
+        manifest = one_dir / "manifest.json"
+        manifest.write_text(json.dumps({
+            "schema": CMP.MANIFEST_SCHEMA, "prep_arm": "rust_native",
+            "targets": [{"target_id": T1, "torsion_stratum": "0-2", "exact_pdb_overlap": False,
+                         "prep_status": "prepared", "prepared_sha256": prepared_digests(T1)}],
+        }))
+
+        def make_one(name, over):
+            d = one_dir / name
+            d.mkdir()
+            r = rec(T1, 42, hit=True, wall=1.5 if name == "a" else 2.5)
+            rp = d / "runs.jsonl.xz"
+            with lzma.open(rp, "wt") as fh:
+                fh.write(json.dumps(r, sort_keys=True) + "\n")
+            s = {
+                "schema": CMP.SUMMARY_SCHEMA, "backend": "cpu", "scoring": "vina", "optimizer": "opt00",
+                "seeds": [42], "posebusters_version": "0.6.0", "prep_arm": "rust_native", "resident_mc": False,
+                "metrics_version": CMP.METRICS_VERSION, "manifest_path": manifest.name,
+                "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                "ferrumdock_bin": "ferrumdock", "ferrumdock_bin_sha256": d64("bin", name),
+                "records_sha256": hashlib.sha256(rp.read_bytes()).hexdigest(),
+                "expected_roster": {"name": roster.name, "count": 1,
+                                    "sha256": hashlib.sha256(roster.read_bytes()).hexdigest()},
+                "run_scope": "full_cohort", "full_cohort_target_count": 1, "selected_target_count": 1,
+                "num_modes": 9,
+                "plan_coverage": {"exact_roster_checked": True, "selected_targets": 1, "records": 1, "planned_rows": 1},
+                "aggregates": {"overall": {"n_planned": 1, "n_targets": 1, "n_completed": 1, "n_failed": 0,
+                                           "status_counts": {"completed": 1},
+                                           "top1_joint": {"hits": 1, "planned": 1, "pct": 100.0}}},
+            }
+            over(s)
+            sp = d / "summary.json"
+            sp.write_text(json.dumps(s))
+            return sp
+
+        a1 = make_one("a", lambda s: None)
+        for name, mutate in (
+            ("sel", lambda s: s.update(selected_target_count=True)),
+            ("full", lambda s: s.update(full_cohort_target_count=True)),
+            ("cov_sel", lambda s: s["plan_coverage"].update(selected_targets=True)),
+            ("cov_rec", lambda s: s["plan_coverage"].update(records=True)),
+            ("cov_plan", lambda s: s["plan_coverage"].update(planned_rows=True)),
+            ("n_planned", lambda s: s["aggregates"]["overall"].update(n_planned=True)),
+            ("planned", lambda s: s["aggregates"]["overall"]["top1_joint"].update(planned=True)),
+        ):
+            b1 = make_one("b_" + name, mutate)
+            with self.assertRaises(CMP.ReceiptError, msg=name):
+                CMP.compare(a1, b1, prepared_manifest=manifest, expected_roster=roster,
+                            expected_targets=1, expected_seeds=(42,), n_draws=20)
+
+    def test_historical_receipts_keep_legacy_flexibility_but_reject_malformed_and_bool(self):
+        # Legit historical receipt with pre-metrics-v2 top1_joint denominator still loads with allow_historical.
+        a = self.env.receipt("ha", {(T1, 42)}, modern=False, over={"aggregates": {"overall": {
+            "n_planned": 8, "status_counts": {"completed": 8},
+            "top1_joint": {"hits": 1, "planned": 7, "pct": 14.29},
+        }}})
+        b = self.env.receipt("hb", {(T1, 42), (T2, 42)}, modern=False, failed={(T4, 42)})
+        out = self.env.cmp(a, b, allow_historical=True, prepared_manifest=None, expected_roster=None)
+        self.assertTrue(out["pairing"]["legacy_receipt_present"])
+
+        # Malformed blocks and bool status counts fail closed even on historical receipts.
+        bad_struct = self.env.receipt("hc", modern=False, over={"aggregates": []})
+        with self.assertRaisesRegex(CMP.ReceiptError, "aggregates must be a JSON object"):
+            self.env.cmp(a, bad_struct, allow_historical=True, prepared_manifest=None, expected_roster=None)
+        bad_bool = self.env.receipt("hd", modern=False, failed={(T4, 42)})
+        s = json.loads(bad_bool.read_text())
+        s["aggregates"]["overall"]["status_counts"] = {"completed": 7, "timeout": True}
+        bad_bool.write_text(json.dumps(s))
+        with self.assertRaisesRegex(CMP.ReceiptError, "summary aggregates"):
+            self.env.cmp(a, bad_bool, allow_historical=True, prepared_manifest=None, expected_roster=None)
+
+
 class TestCli(Base):
     def run_cli(self, a, b, *extra):
         cwd = tempfile.TemporaryDirectory()
