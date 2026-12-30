@@ -1924,6 +1924,12 @@ mod tests {
             run(Path::new(&path)).unwrap();
             return;
         }
+        // Like the other recovery tests, serialize the parent across both
+        // spawn and reopen: a sibling child can inherit a locked descriptor
+        // until exec closes it, even after the original owner drops it.
+        let _guard = super::super::journal::JOURNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for point in [
             "after_intent",
             "after_observed",
