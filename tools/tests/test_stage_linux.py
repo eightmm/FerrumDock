@@ -122,7 +122,7 @@ class PackageSourceLabel(unittest.TestCase):
 
 class SmokeArchiveKernelConsistency(unittest.TestCase):
     def build_archive(self, path, *, kernel_manifest=None, provenance_overrides=None,
-                      omit=(), include_manifest_sha=False):
+                      omit=(), include_manifest_sha=False, staged_lock=None):
         km_bytes = (
             (stage_linux.ROOT / "kernels/rust-ptx/manifest.json").read_bytes()
             if kernel_manifest is None
@@ -138,6 +138,9 @@ class SmokeArchiveKernelConsistency(unittest.TestCase):
         }
         if include_manifest_sha:
             provenance["kernel_manifest_sha256"] = hashlib.sha256(km_bytes).hexdigest()
+        if staged_lock is not None:
+            provenance["schema"] = "fd-linux-internal-stage-v1"
+            provenance["lock_sha256"] = hashlib.sha256(staged_lock).hexdigest()
         if provenance_overrides:
             provenance.update(provenance_overrides)
 
@@ -150,6 +153,8 @@ class SmokeArchiveKernelConsistency(unittest.TestCase):
             "third-party-licenses.json": b"{}\n",
             "licenses/cuda-rust/LICENSE": b"cuda-rust\n",
         }
+        if staged_lock is not None:
+            members["Cargo.lock"] = staged_lock
         for name in notices.BYTEMUCK_LICENSE_SHA256:
             members[f"licenses/bytemuck-{notices.BYTEMUCK_VERSION}/{name}"] = (
                 stage_linux.ROOT / notices.BYTEMUCK_LICENSE_DIR / name
@@ -175,11 +180,45 @@ class SmokeArchiveKernelConsistency(unittest.TestCase):
                 root = Path(scratch) / "root"
                 root.mkdir()
                 archive = Path(scratch) / "archive.tar.gz"
-                expected = self.build_archive(archive, include_manifest_sha=include_manifest_sha)
+                expected = self.build_archive(
+                    archive, include_manifest_sha=include_manifest_sha,
+                    provenance_overrides={"schema": "fd-linux-package-v1", "lock_sha256": "d" * 64},
+                )
                 with mock.patch.object(subprocess, "check_output", return_value="linux-vdso.so.1 (0x0)\n"):
                     manifest = smoke_linux_archive.prepare(archive, root)
                 self.assertEqual(manifest["ptx_sha256"], expected["ptx_sha256"])
                 self.assertEqual(manifest["kernel_source_sha256"], expected["kernel_source_sha256"])
+
+    def test_prepare_accepts_staged_lock_matching_provenance(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch) / "root"
+            root.mkdir()
+            archive = Path(scratch) / "archive.tar.gz"
+            expected = self.build_archive(archive, staged_lock=b"version = 4\n")
+            with mock.patch.object(subprocess, "check_output", return_value="linux-vdso.so.1 (0x0)\n"):
+                manifest = smoke_linux_archive.prepare(archive, root)
+            self.assertEqual(manifest["lock_sha256"], expected["lock_sha256"])
+
+    def test_prepare_rejects_inconsistent_staged_lock_with_valid_checksums(self):
+        cases = [
+            ("missing", ("Cargo.lock",), {}, "missing archive members: Cargo.lock"),
+            ("mismatch", (), {"lock_sha256": "0" * 64}, "Cargo.lock differs from staging provenance"),
+            ("invalid", (), {"lock_sha256": None}, "provenance.json lock_sha256"),
+            ("untyped", ("Cargo.lock",), {"schema": None}, "unsupported provenance.json schema"),
+            ("package", ("Cargo.lock",), {"schema": "fd-linux-package-v1", "lock_sha256": "bad"},
+             "provenance.json lock_sha256"),
+        ]
+        for label, omit, overrides, error in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch) / "root"
+                root.mkdir()
+                archive = Path(scratch) / "archive.tar.gz"
+                self.build_archive(archive, staged_lock=b"version = 4\n",
+                                   omit=omit, provenance_overrides=overrides)
+                with mock.patch.object(subprocess, "check_output", return_value="linux-vdso.so.1 (0x0)\n") as ldd:
+                    with self.assertRaisesRegex(ValueError, error):
+                        smoke_linux_archive.prepare(archive, root)
+                    ldd.assert_not_called()
 
     def test_prepare_rejects_missing_kernel_manifest(self):
         with tempfile.TemporaryDirectory() as scratch:

@@ -76,17 +76,26 @@ def prepare(archive, root):
             if hashlib.sha256(src.extractfile(name).read()).hexdigest() != digest:
                 raise ValueError(f"archive member differs from the pinned text: {name}")
         checksums = src.extractfile("SHA256SUMS").read().decode("ascii").splitlines()
-        expected = []
+        digests = {}
         for member in entries:
             if member.name == "SHA256SUMS":
                 continue
-            digest = hashlib.sha256(src.extractfile(member).read()).hexdigest()
-            expected.append(f"{digest}  {member.name}")
+            digests[member.name] = hashlib.sha256(src.extractfile(member).read()).hexdigest()
+        expected = [f"{digest}  {name}" for name, digest in digests.items()]
         if sorted(checksums) != sorted(expected):
             raise ValueError("archive members differ from SHA256SUMS")
-        binary.write_bytes(src.extractfile("ferrumdock").read())
         manifest = json.load(src.extractfile("provenance.json"))
         verify_kernel_consistency(manifest, src.extractfile("kernel-manifest.json").read())
+        # The versioned package records the lock digest but omits the lockfile.
+        schema = manifest.get("schema")
+        if schema not in ("fd-linux-internal-stage-v1", "fd-linux-package-v1"):
+            raise ValueError("unsupported provenance.json schema")
+        lock_sha = _sha256_hex(manifest.get("lock_sha256"), "provenance.json lock_sha256")
+        if schema == "fd-linux-internal-stage-v1" and "Cargo.lock" not in digests:
+            raise ValueError("missing archive members: Cargo.lock")
+        if "Cargo.lock" in digests and digests["Cargo.lock"] != lock_sha:
+            raise ValueError("Cargo.lock differs from staging provenance")
+        binary.write_bytes(src.extractfile("ferrumdock").read())
     if manifest.get("binary_sha256") != file_digest(binary):
         raise ValueError("binary differs from staging provenance")
     binary.chmod(0o555)

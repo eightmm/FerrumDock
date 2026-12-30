@@ -142,6 +142,11 @@ python3 tools/stage_linux.py /tmp/ferrumdock-linux-x86_64-internal.tar.gz
 python3 tools/smoke_linux_archive.py /tmp/ferrumdock-linux-x86_64-internal.tar.gz
 ```
 
+Before extracting the executable, smoke validation requires a known archive
+schema and a well-formed lock digest. Internal archives must carry `Cargo.lock`
+matching that digest. Versioned packages may omit the file; if present it is
+checked too. These checks establish consistency, not publisher authenticity.
+
 The [versioned package and user-level installer](install.md) extend these
 internal checks. The package reuses the ELF, kernel identity, and prepared
 3ptb reference checks and adds a stripped executable, build provenance,
