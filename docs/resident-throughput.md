@@ -80,6 +80,17 @@ corrected PTX `d0a2dd3a…` (source `04b9ae6d…`). Offline sm_120 ptxas still
 reports 128 registers, 624 B stack, 528/1280 B spill stores/loads. That is
 not live numerical or throughput evidence for the corrected kernel.
 
+**Snapshot traffic and retry contract.** `McChunkResult::include_current`
+distinguishes actual current poses from placeholders. For `n` active chains
+and `t` torsions per ligand, inferred snapshot D2H is `n*(184+8*t)` bytes
+for full snapshots and `n*(152+4*t)` for best-only (5/3 copies for rigid,
+7/4 for flexible). This is payload arithmetic, not measured bandwidth. A
+rejected launch may still have pending asynchronous initialization uploads:
+abort, reinitialization and ligand rebind must settle these before host reuse.
+No extra barrier is needed between successful async initialization and launch.
+The ignored `live_async_init_recovers_after_prelaunch_rejection` test requires
+real hardware; a CPU build cannot qualify that recovery path.
+
 ### Historical commits
 
 - `744c8a3b` CH75 host snapshot storage reuse (`finish_chunk_reusing`, `decode_snapshots`). 10-pair 1k ABBA `resident_snapshot_decode_ms` **−27.83%** (CI95 `[−36.61%, −0.39%]`, `162.00 → 120.41 ms`, zero drift across 20 runs).

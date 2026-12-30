@@ -682,6 +682,7 @@ fn hard_restart_keeps_the_device_total_across_the_fp64_controller() {
 #[test]
 fn malformed_readback_keeps_measured_work_and_the_driver_diagnostic() {
     let chunk = fd_cuda::McChunkResult {
+        include_current: true,
         chains: Vec::new(),
         best_feasible_chain: None,
         total_evaluations: 37,

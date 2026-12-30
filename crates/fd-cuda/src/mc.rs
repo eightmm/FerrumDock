@@ -482,6 +482,8 @@ pub struct McFinishProfile {
 /// Aggregate result and timings of one resident MC chunk invocation.
 #[derive(Debug, Clone)]
 pub struct McChunkResult {
+    /// False for best-only snapshots; current poses are then placeholders.
+    pub include_current: bool,
     pub chains: Vec<McChainSnapshot>,
     pub best_feasible_chain: Option<usize>,
     pub total_evaluations: u64,
@@ -498,7 +500,7 @@ pub struct McChunkResult {
 ///
 /// Derived arithmetically from a result's snapshot shape (see
 /// [`McChunkResult::successful_buffer_traffic`]), not read from driver counters.
-/// Counts only the per-chunk config upload and the seven state/pose downloads;
+/// Counts only the per-chunk config upload and up to seven state/pose downloads;
 /// zero-length copies, tail capacity and grid/initialization transfers are excluded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McChunkBufferTraffic {
@@ -512,8 +514,9 @@ impl McChunkResult {
     /// Buffer traffic implied by this result, assuming it came from a successful
     /// `launch_chunk` + `finish_chunk` pair (`run_chunk` included).
     ///
-    /// H2D is the single [`FdMcConfigF32`] copy. D2H is chain states, current/best
-    /// translation and orientation for the active chains, plus current/best torsions
+    /// H2D is the single [`FdMcConfigF32`] copy. D2H is chain states, best pose
+    /// and, when `include_current`, current pose. Each pose contributes translation,
+    /// orientation for the active chains and torsions
     /// (`chains * torsions` elements each, skipped when zero because the driver returns
     /// early). Failed operations produce no result, so none is inferred. Because the
     /// result type is public, shape is validated (non-empty, uniform torsion count);
@@ -526,22 +529,23 @@ impl McChunkResult {
         let first = self.chains.first().ok_or(CudaError::InvalidInput(
             "MC chunk result has no chains to account",
         ))?;
-        let nt = first.cur_pose.torsions.len();
+        let nt = first.best_pose.torsions.len();
+        let current_nt = if self.include_current { nt } else { 0 };
         if self
             .chains
             .iter()
-            .any(|c| c.cur_pose.torsions.len() != nt || c.best_pose.torsions.len() != nt)
+            .any(|c| c.cur_pose.torsions.len() != current_nt || c.best_pose.torsions.len() != nt)
         {
             return Err(CudaError::InvalidInput(
                 "MC chunk result has inconsistent torsion counts",
             ));
         }
-        McChunkBufferTraffic::for_shape(n, nt)
+        McChunkBufferTraffic::for_shape(n, nt, self.include_current)
     }
 }
 
 impl McChunkBufferTraffic {
-    fn for_shape(n: usize, nt: usize) -> Result<Self, CudaError> {
+    fn for_shape(n: usize, nt: usize, include_current: bool) -> Result<Self, CudaError> {
         use std::mem::size_of;
         const OVERFLOW: CudaError = CudaError::InvalidInput("MC chunk traffic size overflow");
         let tor = n.checked_mul(nt).ok_or(OVERFLOW)?;
@@ -556,7 +560,8 @@ impl McChunkBufferTraffic {
             (n, size_of::<FdVec4F32>()),
             (tor, size_of::<f32>()),
         ];
-        for (len, elem) in arrays {
+        let count = if include_current { arrays.len() } else { 4 };
+        for &(len, elem) in &arrays[..count] {
             if len == 0 {
                 continue;
             }
@@ -1474,6 +1479,9 @@ impl GpuMcWorkspace {
             ligand.validate()?;
             validate_ligand_profile(ligand, self.profile)?;
             self.context.ensure_submissions()?;
+            if self.init_upload_pending {
+                self.abort_in_flight()?;
+            }
             let cuda = self
                 .cuda
                 .as_mut()
@@ -1642,6 +1650,11 @@ impl GpuMcWorkspace {
             }
             let nt = self.num_torsions as usize;
             validate_poses(initial_poses, nt, self.num_atoms as usize)?;
+            // An asynchronous initialization may have been followed by a
+            // rejected launch. Its pinned sources must be idle before refill.
+            if self.init_upload_pending {
+                self.abort_in_flight()?;
+            }
             let nchains = initial_poses.len();
             let tor_len = nchains * nt;
 
@@ -2298,6 +2311,7 @@ impl GpuMcWorkspace {
                 };
             }
             Ok(McChunkResult {
+                include_current,
                 chains,
                 best_feasible_chain,
                 total_evaluations,
@@ -2326,7 +2340,7 @@ impl GpuMcWorkspace {
                 ));
             }
             self.launch_generation = self.launch_generation.wrapping_add(1);
-            if self.in_flight {
+            if self.in_flight || self.init_upload_pending {
                 let cuda = self.cuda.as_mut().ok_or(CudaError::InvalidInput(
                     "MC workspace is poisoned after a failed stream synchronization",
                 ))?;
@@ -3181,6 +3195,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn best_only_traffic_excludes_current_pose_arrays() {
+        for nt in [0, 3] {
+            let mut result = synthetic_chunk(7, nt);
+            result.include_current = false;
+            for chain in &mut result.chains {
+                chain.cur_pose.orientation = [0.0; 4];
+                chain.cur_pose.torsions.clear();
+            }
+            let traffic = result.successful_buffer_traffic().unwrap();
+            assert_eq!(traffic.dtoh_copies, if nt == 0 { 3 } else { 4 });
+            assert_eq!(traffic.dtoh_bytes, 7 * (152 + 4 * nt as u64));
+            result.chains[0].cur_pose.torsions.push(0.0);
+            assert!(result.successful_buffer_traffic().is_err());
+        }
+    }
+
     fn synthetic_chunk(chains: usize, torsions: usize) -> McChunkResult {
         let pose = LocalOptPoseF32 {
             translation: [0.0; 3],
@@ -3193,6 +3224,7 @@ mod tests {
             best_pose: pose,
         };
         McChunkResult {
+            include_current: true,
             chains: vec![chain; chains],
             best_feasible_chain: None,
             total_evaluations: 0,
@@ -3240,7 +3272,7 @@ mod tests {
         // Overflow in turn: torsion element count, one array's bytes, summed bytes.
         for (n, nt) in [(usize::MAX, 2), (usize::MAX, 0), (usize::MAX / 120, 0)] {
             assert_eq!(
-                McChunkBufferTraffic::for_shape(n, nt),
+                McChunkBufferTraffic::for_shape(n, nt, true),
                 Err(CudaError::InvalidInput("MC chunk traffic size overflow")),
                 "{n} chains, {nt} torsions"
             );
@@ -3401,6 +3433,50 @@ mod tests {
         assert!(ws.finish_chunk(stale).is_err());
         ws.poisoned = true;
         assert!(!ws.fits_ligand(&grid, &small, w, 4));
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_async_init_recovers_after_prelaunch_rejection() {
+        let session = crate::CudaSession::new(0).unwrap();
+        let (grid, ligand, pose) = live_mc_fixture(&session);
+        let weights = grid.profile().default_weights();
+        let mut ws = GpuMcWorkspace::new_rust(&grid, &ligand, weights, 1).unwrap();
+        let specs = [ChainInitSpec {
+            seed: 42,
+            ligand_identity_hash: 17,
+            logical_chain_id: 0,
+            eval_budget: None,
+        }];
+        let poses = [pose];
+        let bad = McChunkOptions {
+            max_init_attempts: 0,
+            ..Default::default()
+        };
+        let opts = McChunkOptions {
+            chunk_steps: 1,
+            ..Default::default()
+        };
+        ws.init_chains_with_specs(&poses, &specs).unwrap();
+        let expected = ws.run_chunk(&grid, opts).unwrap();
+        for recovery in 0..3 {
+            ws.init_chains_with_specs_async(&poses, &specs).unwrap();
+            assert!(ws.launch_chunk(&grid, bad).is_err());
+            assert!(ws.init_upload_pending && !ws.in_flight);
+            match recovery {
+                0 => ws.abort_in_flight().unwrap(),
+                1 => {
+                    ws = ws
+                        .rebind_ligand_and_grid(&grid, &ligand, weights, 1)
+                        .unwrap()
+                }
+                _ => (), // Direct reinitialization must also settle the upload.
+            }
+            ws.init_chains_with_specs(&poses, &specs).unwrap();
+            assert!(!ws.init_upload_pending);
+            assert_eq!(ws.run_chunk(&grid, opts).unwrap().chains, expected.chains);
+        }
     }
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]

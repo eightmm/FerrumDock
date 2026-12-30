@@ -3307,6 +3307,7 @@ fn extract_resident_chunk_candidates_dedups_best_and_bounds_pool() {
     let make_chunk =
         |best_dx: f32, best_step: u32, best_energy: f32, cur_dx: f32, accepted: u32| {
             fd_cuda::McChunkResult {
+                include_current: true,
                 chains: vec![fd_cuda::McChainSnapshot {
                     state: fd_cuda::FdMcChainStateF32 {
                         initialized: 1,
