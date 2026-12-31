@@ -522,22 +522,36 @@ pub fn select_diverse_torsion_bank(
             .then_with(|| a.cmp(&b))
     });
 
-    let angular_rms = |a: &[f64], b: &[f64]| -> f64 {
-        if a.is_empty() || a.len() != b.len() {
-            return 0.0;
-        }
-        let s: f64 = a
+    // Only skip a suffix when its contributions cannot be NaN. Reuse the
+    // exact rounded sqrt boundary rather than squaring the user's threshold.
+    let n = candidates[0].1.len();
+    let limit = (n != 0
+        && min_angular_rmsd_rad.is_finite()
+        && min_angular_rmsd_rad > 0.
+        && candidates
             .iter()
-            .zip(b)
-            .map(|(x, y)| {
-                let mut d = (x - y).abs();
-                if d > std::f64::consts::PI {
-                    d = std::f64::consts::TAU - d;
-                }
-                d * d
-            })
-            .sum();
-        (s / a.len() as f64).sqrt()
+            .all(|(_, angles)| angles.len() == n && angles.iter().all(|x| x.is_finite())))
+    .then(|| crate::rmsd::exact_threshold_sq_cutoff(min_angular_rmsd_rad, n as f64));
+    let distinct = |a: &[f64], b: &[f64]| {
+        if a.is_empty() || a.len() != b.len() {
+            return 0.0 >= min_angular_rmsd_rad;
+        }
+        let add = |sum: f64, (&x, &y): (&f64, &f64)| {
+            let mut d = (x - y).abs();
+            if d > std::f64::consts::PI {
+                d = std::f64::consts::TAU - d;
+            }
+            sum + d * d
+        };
+        let Some(limit) = limit else {
+            let sum = a.iter().zip(b).fold(0., add);
+            return (sum / a.len() as f64).sqrt() >= min_angular_rmsd_rad;
+        };
+        // One branch after a short prefix avoids a hard-to-predict branch per angle.
+        let (head_a, tail_a) = a.split_at(a.len().min(6));
+        let (head_b, tail_b) = b.split_at(b.len().min(6));
+        let sum = head_a.iter().zip(head_b).fold(0., add);
+        sum >= limit || tail_a.iter().zip(tail_b).fold(sum, add) >= limit
     };
 
     let mut selected: Vec<Vec<f64>> = Vec::with_capacity(target_count);
@@ -547,10 +561,7 @@ pub fn select_diverse_torsion_bank(
             break;
         }
         let tors = &candidates[idx].1;
-        if selected
-            .iter()
-            .all(|s| angular_rms(s, tors) >= min_angular_rmsd_rad)
-        {
+        if selected.iter().all(|s| distinct(s, tors)) {
             selected.push(tors.clone());
             used[pos] = true;
         }
@@ -1518,6 +1529,43 @@ mod tests {
                 .unwrap();
         assert_eq!(control.candidates, vina.candidates);
         assert_eq!(control.telemetry.accepted, vina.telemetry.accepted);
+    }
+
+    #[test]
+    fn torsion_bank_prefix_preserves_rounded_cutoffs_and_nonfinite_suffixes() {
+        // With room for two rows, a rejected middle row must lose to the
+        // distant last row. All three have distinct, ordered finite energies.
+        for n in [1, 5, 6, 7, 8, 13, 32] {
+            for angle in [
+                0.0,
+                f64::from_bits(1),
+                1e-155,
+                0.6,
+                std::f64::consts::TAU - 0.3,
+            ] {
+                let mut test = vec![angle; n];
+                test[n - 1] = -angle * 0.5;
+                let sum: f64 = test
+                    .iter()
+                    .map(|v| {
+                        let d = v.abs().min(std::f64::consts::TAU - v.abs());
+                        d * d
+                    })
+                    .sum();
+                let boundary = (sum / n as f64).sqrt();
+                let input = [(0., vec![0.; n]), (1., test.clone()), (2., vec![3.; n])];
+                for cutoff in [boundary.next_down(), boundary, boundary.next_up(), 0.6] {
+                    let got = select_diverse_torsion_bank(&input, 2, cutoff);
+                    assert_eq!(got[1], input[if boundary >= cutoff { 1 } else { 2 }].1);
+                }
+            }
+        }
+        let mut bad = vec![2.; 7];
+        bad[6] = f64::NAN;
+        let rows = [(0., vec![0.; 7]), (1., bad), (2., vec![1.; 7])];
+        assert_eq!(select_diverse_torsion_bank(&rows, 2, 0.6)[1], rows[2].1);
+        let mixed = [(0., vec![0.; 7]), (1., vec![2.; 6]), (2., vec![1.; 7])];
+        assert_eq!(select_diverse_torsion_bank(&mixed, 2, 0.6)[1], mixed[2].1);
     }
 
     #[test]

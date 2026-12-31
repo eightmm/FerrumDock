@@ -2,6 +2,19 @@
 
 Scope: Linux NVIDIA, native FP32 Vina, ordered resident independent MC, OPT00 dense BFGS/Armijo. Not the FP64 Vina reference. No change to scoring, chains, iteration caps, accepted step order, seeds, clustering, ranking or output precision. Do not promote the experimental ordered path to the default. Scale ceiling: 100,000 unique ligands.
 
+## Torsion-bank selection (opt-in CPU stage, 2026-12-31)
+
+Against `f5e487df`, compare the original and candidate Rust selection functions
+on 4,096 synthetic rows, retaining 1,024 with a 0.6 rad cutoff. CPU 8, `rustc -O`,
+two series each with one warm pair and ten alternating AB/BA pairs, comparing
+all selected vectors every time. A branch after every angle **regressed** the
+4/8/12/16-angle cases by 63/74/34/10%. Instead, compare the first six squared
+terms against the exact rounded RMS threshold, continuing the same sum only
+when necessary. Nonfinite or mixed-width inputs retain full evaluation.
+Paired median cost at 8 angles fell 27.08% and 26.77%, at 16 angles 58.10%
+and 58.08%, and at 32 angles 62.50% and 62.55%. These figures exclude generating
+and scoring the bank; they are not default MC or docking speedups.
+
 ## Host snapshot timing (CH74)
 
 In a profiled pooled resident run, `resident_wait_snapshot` includes queue

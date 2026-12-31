@@ -150,7 +150,7 @@ fn max_coord_magnitude(a: &[Vec3], b: &[Vec3]) -> f64 {
 /// Monotonicity of IEEE-754 division and square root guarantees an exact single
 /// bit-boundary over `0..=f64::MAX`, matching `(sum_sq / count).sqrt() >= threshold`
 /// bit-for-bit across subnormals, normals, and threshold ties.
-fn exact_threshold_sq_cutoff(threshold: f64, count: f64) -> f64 {
+pub(crate) fn exact_threshold_sq_cutoff(threshold: f64, count: f64) -> f64 {
     if threshold <= 0.0 {
         return 0.0;
     }
