@@ -339,8 +339,21 @@ The strict intersection in this audit contained 182 targets; on G0 the
 the other 89. These are historical labels, not recomputed RMSDs, independent
 blind results or matched-effort comparisons. The tool checks roster and
 intersection consistency but does not recompute alignments or chemistry.
-Initialization/proposal failure splits are blank for torsion-bank starts;
-the random-start retry policy does not apply to those arms.
+For these unbudgeted ordinary MC runs each proposal uses one local solve
+and each completed chain has one successful initialization. Thus initial
+attempts = solves − completed proposals, initial failures = attempts −
+completed chains, and proposal failures = failures − initial failures.
+These totals do not identify the per-chain retry distribution. Only random
+starts are checked against the fixed four-attempt policy.
+
+Among the 93 flexible targets (285,696 chains per arm across three seeds),
+G2 recorded exactly 285,696 starts, 80,112 missing chains (28.04%) and
+197,055 failed proposal solves. G3 had 412,428 starts, 6,171 missing
+chains (2.16%) and 266,309 failed proposal solves. G0 had 411,300 starts,
+6,125 missing chains (2.14%) and 268,359 failed proposal solves. G2 and
+G3 both declare `torsion-bank` but used different executables. Do not infer
+the historical retry policy from that label or compare raw proposal failure
+counts as if all arms attempted the same number of proposals.
 
 ### Reproduction Commands
 

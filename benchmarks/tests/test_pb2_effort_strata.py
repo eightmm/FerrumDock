@@ -346,9 +346,9 @@ class Pb2EffortStrataTests(unittest.TestCase):
             init_sampler="torsion-bank", targets=2, unresolved_targets=0, tasks=4,
             top1_sym_hits=3, top9_sym_hits=4, top1_joint_hits=2,
             missing_chains=100, missing_proposals=3000, total_evaluations=760_000,
-            init_attempts="", init_failures="", proposal_failures="",
+            init_attempts=400, init_failures=100, proposal_failures=16,
         )
-        check(("full", "all", "G3_deep_v2_promoted"), init_attempts="", init_failures="", proposal_failures="")
+        check(("full", "all", "G3_deep_v2_promoted"), init_attempts=1110, init_failures=140, proposal_failures=60)
 
         # lt8 + ge8 == all for every additive count column across all cohorts and arms.
         additive = (
@@ -431,6 +431,19 @@ class Pb2EffortStrataTests(unittest.TestCase):
         fx = self._fixture("failed")
         self._edit_sealed(fx, lambda item: item.update(status="dock_failed"))
         self._assert_rejects(fx, "unsupported non-ok task status")
+
+    def test_torsion_bank_rejects_impossible_phase_totals_without_assuming_retry_cap(self):
+        for idx, failures in enumerate((-1, 30 * 75 + 1)):
+            with self.subTest(proposal_failures=failures):
+                fx = self._fixture(f"phase{idx}")
+                effort = _make_effort(
+                    requested=100, completed=75, steps=30, init_attempts=100,
+                    proposal_failures=failures, total_evals=190_000,
+                )
+                self._edit_manifest(
+                    fx, lambda m: m.update(effort=effort), ("G2_deep_s05_wide_core", "T1_LOW_STRICT", 42)
+                )
+                self._assert_rejects(fx, "torsion-bank proposal failures")
 
     def test_random_start_rejects_single_start_effort_and_leakage_checks_fail_closed(self):
         # Random-start G0 with single-start effort must fail decompose_effort.

@@ -9,8 +9,8 @@ active torsion count (`all`, `lt8`, `ge8`).
 
 Historical hit labels are preserved as-is without recomputing RMSD or chemistry.
 `scale_effort.decompose_effort` is applied only to random-start arms (`random`);
-torsion-bank arms (`torsion-bank`) report exact chain/proposal/evaluation counts
-without inferring initialization vs. proposal failures.
+torsion-bank arms (`torsion-bank`) use only the ordinary unbudgeted MC
+solve identities, without inferring a retry cap or per-chain distribution.
 """
 from __future__ import annotations
 
@@ -430,12 +430,22 @@ def _task_counts(manifest: dict, rec: dict, hit: int, joint: bool, sampler: str,
             raise ValueError(f"{label}: {exc}") from exc
         counts.update((key, phases[key]) for key in INIT_FIELDS)
     else:
-        # Torsion-bank arms (including single-start G2) do not share
-        # random-start's 4-attempt policy; do not infer init failures.
+        # Each attempted proposal pays for one solve, and each completed
+        # chain has one successful initialization. Neither identity needs
+        # the retry cap (which differs across these historical binaries).
+        proposals = effort["mc_proposals_completed"]
+        attempts = solves - proposals
         _require(
-            solves >= effort["mc_proposals_completed"] + requested,
+            attempts >= requested,
             f"{label}: torsion-bank total_local_solves below minimum chain starts",
         )
+        init_failures = attempts - completed
+        proposal_failures = effort["failed_local_solves"] - init_failures
+        _require(
+            0 <= proposal_failures <= proposals,
+            f"{label}: inconsistent torsion-bank proposal failures",
+        )
+        counts.update(init_attempts=attempts, init_failures=init_failures, proposal_failures=proposal_failures)
     return counts
 
 
@@ -522,8 +532,6 @@ def build_report(
                     unresolved_targets=len(band_ids & unresolved_ids),
                     max_missing_chains=max_missing,
                 )
-                if samplers[arm] != "random":
-                    out.update(dict.fromkeys(INIT_FIELDS, ""))
                 out_rows.append(out)
     return out_rows
 
