@@ -200,6 +200,17 @@ accounted for 66.31% of all evaluations below eight active torsions and
 does not show that any of that work can be skipped safely, or that other
 inputs cannot fail earlier or later in the evaluator.
 
+`shadow-live1` computed a static pair-energy lower bound in a diagnostic
+build and checked it **after** evaluating every pair. For finite trial
+bounds other than `f32::MAX`, the prediction was `(inter + lower) + box >
+upper`, using the same lane accumulation and warp reduction order. No
+stamp failures from a violated lower bound or false reject at this check.
+All 1k counters from the first census and stored signatures matched. It
+predicted 479,148,364 rejections (23.44% of evaluations; 22.18% below
+eight torsions, 26.98% at eight or more). Weighting calls by each task's
+pair count gives 25.48% of nominal pair visits, not elapsed time. Nothing
+was skipped. This observation does not prove safety outside the sample.
+
 `late1-live1` delayed only the maximum box violation reduction until after
 this branch. Four-fixture isolated state and effort checks passed. Across
 ten pairs, summed kernel time was 1,059.76 → 1,076.23 ms (+1.38% paired
@@ -227,6 +238,15 @@ resource gate. Outlining the serial fallback reduced evaluator spill loads
 Delaying `1 − cos` raised evaluator spill loads to 60 B on sm_120; the
 combination raised entry stack 624 → 632 B. These are ptxas reports, not
 measured traffic. No live timing, adoption or bundled PTX change.
+
+`alloc-live1` replayed fresh and preallocated candidate construction on
+identical GPU snapshots (64 tasks twice, 3 chunks, opposite order on the
+second pass). All 543,804 replayed outputs matched, including repeats.
+Construction totals 410.00 → 341.29 ms (−16.76%, −16.69% fresh first and
+−16.83% reuse first). The separate 37.96 ms to drop fresh inner vectors
+is excluded. Scratch creation, pre-touch and disposal are outside the reuse
+timer. Both replays precede actual extraction. This measures neither a
+bounded production pool nor a wall-time speedup.
 
 `elide-live1` compared `ff2fd164` with an isolated candidate that skipped
 cloning a feasible Current identical to its just-inserted Best (same step,
