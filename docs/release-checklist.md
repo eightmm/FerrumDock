@@ -150,6 +150,17 @@ ELF dependencies and fixtures mounted: CPU did not probe CUDA, and explicit
 CUDA failed without a driver. This tested the executable only, **not** archive
 creation, extraction, a second host or public release readiness.
 
+Local versioned-package rehearsal, `ed24afd6` (2026-12-31): the same
+host built from two fresh target directories. Both archives were byte-identical
+(`5c48261be5feb823261c787ec6965792617b8a7e7b7f117ba9d88374ce86b539`),
+including identical checksums and provenance. Both passed driver-free
+Bubblewrap smoke. Installer install, reinstall, binary digest comparison,
+CPU doctor and uninstall passed in a private bin directory. Archive smoke
+now cross-checks embedded `status` revision and dirty flag as well as CPU
+`doctor` identity. This internal package explicitly reported **dirty=true**;
+it is not a clean stage, CI reproducibility or second-machine qualification.
+Pinned cuda-rust and device lockfile notices remain under review.
+
 Before extracting the executable, smoke validation requires a known archive
 schema and a well-formed lock digest. Internal archives must carry `Cargo.lock`
 matching that digest. Versioned packages may omit the file; if present it is
