@@ -541,6 +541,39 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "device_ordinal"):
             self.validate(cpu_data, "sustained")
 
+    def test_each_gpu_drains_the_tasks_it_completed(self):
+        row = self.measured("per-gpu", 2, kind="sustained", size=4)
+        row["limits"] = dict(host_rss_growth_bytes=30, vram_growth_bytes=30, max_ready_wait_ms=20)
+        template = self.sustained(tag="template")["rows"][0]["waves"][0]
+        row["waves"] = [dict(template, wave=i + 1,
+                             planned_task_ids=[f"task-{i}"], terminal_task_ids=[f"task-{i}"],
+                             gpu_high_water_bytes={"0": 2000, "1": 2000}) for i in range(4)]
+        data = self.evidence(2, [row])
+        drained = dict.fromkeys(("unfinished", "running_batches", "occupied_slots", "grid_pins",
+                                 "pending_loads", "work_bytes"), 0)
+        sample = self.wave_sample
+        # Two completions on each GPU. Correct aggregate totals can hide a missing owner.
+        for history, reused in (([sample("exit", 4)], 0),
+                                ([sample("exit", 3), sample("exit", 1, device_ordinal=1)], 0),
+                                ([sample("exit", 3)], 1)):
+            self.native_receipts(data, history, drained, verified_tasks_reused=reused)
+            with self.subTest(history=history), self.assertRaisesRegex(ValueError, "GPU.*drain"):
+                self.validate(data, "sustained")
+        history = [sample("exit", 1), sample("exit", 1, device_ordinal=1)] * 2
+        self.native_receipts(data, history, drained)
+        self.assertTrue(self.validate(data, "sustained")["gate_passed"])
+        self.native_receipts(data, [sample("exit", 2)], drained, verified_tasks_reused=2)
+        self.assertTrue(self.validate(data, "sustained")["gate_passed"])
+
+        # Two evicted tasks can explain two missing completions, not three across two GPUs.
+        batch = self.envelope([sample("exit", 1)] * 512, drained, scheduler_drain_samples=514,
+                              ready_wait_attempts=514, tasks=[dict(status="completed", device_ordinal=i)
+                                                            for i in (1, 2)])
+        ops.validate_native_waves(batch, 514, {0, 1, 2, 3})
+        batch['tasks'].append(dict(status="completed", device_ordinal=1))
+        with self.assertRaisesRegex(ValueError, "GPU.*drain"):
+            ops.validate_native_waves(batch, 514, {0, 1, 2, 3})
+
     def test_native_interval_receipts_conserve_segment_and_retention_counts(self):
         def sample(phase, terminal, unfinished=0):
             return self.wave_sample(phase, terminal, unfinished=unfinished, device_ordinal=0,

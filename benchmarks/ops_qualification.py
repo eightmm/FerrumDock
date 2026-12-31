@@ -615,6 +615,17 @@ def validate_native_waves(batch, planned, gpu=None, *, wait_limit=None, wall_ms=
         require(wave_samples == 0 or bool(history),
                 "nonzero scheduler_wave_samples with empty scheduler_wave_history")
         _check_interval_history(batch, history, scheduled)
+        if gpu:
+            # Each exit covers just its owner's tasks. Reused completions and
+            # evicted exits can explain deficits, but only once across all GPUs.
+            missing = Counter(task["device_ordinal"] for task in batch.get("tasks", ())
+                              if task.get("status") == "completed")
+            for sample in history:
+                if sample["phase"] == "exit":
+                    missing[sample["device_ordinal"]] -= sample["terminal"]
+            unobserved = reused + scheduled - exit_terminal_total
+            require(sum(max(0, count) for count in missing.values()) <= unobserved,
+                    "GPU completions exceed per-device scheduler drain receipts")
         if "accounting" in batch:
             # Each freshly completed task was dispatched at least once.
             completed = integer(batch["accounting"]["completed"], "native screen completed")

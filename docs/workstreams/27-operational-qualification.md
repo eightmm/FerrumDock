@@ -205,9 +205,19 @@ samples against untrimmed live and drain counts, dispatch attempts, device
 ordinals, host and output credits, slot leases and maximum waits. Compare
 exit totals exactly when all exits survive, otherwise bound the retained
 counts. Exclude reused tasks and pre-dispatch multi-device outages from the
-scheduler total, not from the request or failure denominator. Exits must
-release work, slots, leases and credits; cached grid bytes may remain.
+scheduler total, not from the request or failure denominator. For each GPU,
+count completions beyond its retained exit total. The sum of these deficits
+must fit within the reused tasks plus scheduled tasks missing from retained
+exits. A surplus on one device cannot cover another device's completions.
+Exits must release work, slots, leases and credits; cached grid bytes may remain.
 Missing optional profiling history is not evidence of a clean native drain.
+
+2027-01-01 validator check: four malformed ownership cases passed before
+this check and failed afterwards. An independent enumeration of 16,530
+synthetic two- and four-device completion distributions agreed with the
+validator (0–2 retained tasks per device and 0–2 reused tasks, all completed).
+All 60 archived single-device 1k receipts from `ordered-panel1` passed.
+Neither check is a live multi-GPU qualification.
 
 The sustained gate compares first-to-peak and net RSS and VRAM growth across waves
 against their configured growth limits (failing closed even when transient dips
