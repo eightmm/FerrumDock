@@ -7,6 +7,7 @@ mod candidate_audit;
 mod pockets;
 mod population;
 mod ragged_mc;
+use ragged_mc::audit_resident_effort;
 pub(crate) const RAGGED_ORDERED_MAPPING: &str = "ragged-ordered-pair-warp-per-chain";
 mod resident_lga;
 mod steric_cooperative;
@@ -5542,7 +5543,8 @@ impl PreparedDock {
             stop_reason: SearchStopReason,
         }
 
-        type SlotFinalizeOutcome = Result<FinalizedTask, (u8, String, SearchAccounting)>;
+        // Failures carry no timing; the wave drain charges it.
+        type SlotFinalizeOutcome = Result<FinalizedTask, SearchFailure>;
 
         fn finalize_slot_tasks(slot: &mut ActiveSlot<'_>) -> Vec<SlotFinalizeOutcome> {
             let c_tasks = slot.sc.tasks.len();
@@ -5558,14 +5560,15 @@ impl PreparedDock {
             for (t_idx, mut archive) in std::mem::take(&mut slot.pools).into_iter().enumerate() {
                 let task = slot.sc.tasks[t_idx];
                 let tcfg = task.config;
-                let slice = &final_result.chains[t_idx * num_chains..(t_idx + 1) * num_chains];
-                let accounting = resident_accounting(slice);
+                let slice = final_result
+                    .chains
+                    .get(t_idx * num_chains..(t_idx + 1) * num_chains)
+                    .unwrap_or_default();
+                let audit = audit_resident_effort(Some(slice), tcfg, None, false);
                 let result = task.prepared.measure_resident_candidates(|| {
-                    fd_cuda::McLocalSolveCounts::from_chain_states(
-                        slice.iter().map(|c| &c.state),
-                        slot.sc.options.max_init_attempts,
-                    )
-                    .map_err(|e| e.to_string())?;
+                    if let Err(rejected) = &audit {
+                        return Err(rejected.message.clone());
+                    }
                     let first_id = slot.next_ids[t_idx];
                     let additional = task.prepared.cfg.opt_ins.admit_final_current.then(|| {
                         admit_final_currents(
@@ -5591,6 +5594,13 @@ impl PreparedDock {
                     }
                     Ok::<_, String>((kept, supports))
                 });
+                let accounting = match audit {
+                    Ok(accounting) => accounting,
+                    Err(failure) => {
+                        out.push(Err(failure));
+                        continue;
+                    }
+                };
                 match result {
                     Ok((candidates, candidate_supports)) => {
                         let stop_reason = resident_stop_reason(
@@ -5606,10 +5616,11 @@ impl PreparedDock {
                             stop_reason,
                         }));
                     }
-                    Err(e) => {
-                        let (exit_code, message) = exec_err(e);
-                        out.push(Err((exit_code, message, accounting)));
-                    }
+                    Err(e) => out.push(Err(SearchFailure {
+                        resident_proposals: Some(accounting.proposals_attempted),
+                        total_evaluations: accounting.total_joint_evaluations,
+                        ..exec_err(e).into()
+                    })),
                 }
             }
             out
@@ -6023,49 +6034,28 @@ impl PreparedDock {
                 let offset = slot.sc.task_offset;
 
                 if let Some((exit_code, message)) = slot.exec_err {
-                    if let Some(prev) = slot.last_result.as_ref() {
-                        for t_idx in 0..c_tasks {
-                            let slice = &prev.chains[t_idx * num_chains..(t_idx + 1) * num_chains];
-                            let evals: usize = slice
-                                .iter()
-                                .map(|c| c.state.total_evaluations as usize)
-                                .sum();
-                            results[g_idx][offset + t_idx] = Some(Err(SearchFailure {
-                                resident_proposals: (!slot.unknown_chunk).then(|| {
-                                    slice
-                                        .iter()
-                                        .map(|c| c.state.proposals_attempted as usize)
-                                        .sum()
-                                }),
-                                evaluations_complete: !slot.unknown_chunk,
-                                exit_code,
-                                message: message.clone(),
-                                total_evaluations: evals,
-                                search_ms: wave_per_task_ms,
-                                cuda_kernel_ms: slot.total_kernel_ms * inv,
-                                cuda_htod_ms: slot.total_htod_ms * inv,
-                                cuda_dtoh_ms: slot.total_dtoh_ms * inv,
-                            }));
-                        }
-                    } else {
-                        for (t_idx, fail) in zero_eval_batch_failures_with_timing(
-                            c_tasks,
+                    for t_idx in 0..c_tasks {
+                        let readback = slot.last_result.as_ref().map(|prev| {
+                            prev.chains
+                                .get(t_idx * num_chains..(t_idx + 1) * num_chains)
+                                .unwrap_or_default()
+                        });
+                        let Err(failure) = audit_resident_effort(
+                            readback,
+                            slot.sc.tasks[t_idx].config,
+                            Some(message.clone()),
+                            slot.unknown_chunk,
+                        ) else {
+                            unreachable!("an execution error always fails the audit")
+                        };
+                        results[g_idx][offset + t_idx] = Some(Err(SearchFailure {
                             exit_code,
-                            message,
-                            wave_per_task_ms,
-                            slot.total_kernel_ms * inv,
-                            slot.total_htod_ms * inv,
-                            slot.total_dtoh_ms * inv,
-                        )
-                        .into_iter()
-                        .enumerate()
-                        {
-                            results[g_idx][offset + t_idx] = Some(fail.map_err(|mut failure| {
-                                failure.evaluations_complete = !slot.unknown_chunk;
-                                failure.resident_proposals = (!slot.unknown_chunk).then_some(0);
-                                failure
-                            }));
-                        }
+                            search_ms: wave_per_task_ms,
+                            cuda_kernel_ms: slot.total_kernel_ms * inv,
+                            cuda_htod_ms: slot.total_htod_ms * inv,
+                            cuda_dtoh_ms: slot.total_dtoh_ms * inv,
+                            ..failure
+                        }));
                     }
                     continue;
                 }
@@ -6091,17 +6081,13 @@ impl PreparedDock {
                         stop_reason,
                     } = match finalized {
                         Ok(item) => item,
-                        Err((exit_code, message, accounting)) => {
+                        Err(failure) => {
                             results[g_idx][offset + t_idx] = Some(Err(SearchFailure {
-                                resident_proposals: Some(accounting.proposals_attempted),
-                                evaluations_complete: true,
-                                exit_code,
-                                message,
-                                total_evaluations: accounting.total_joint_evaluations,
                                 search_ms: wave_per_task_ms,
                                 cuda_kernel_ms: slot.total_kernel_ms * inv,
                                 cuda_htod_ms: slot.total_htod_ms * inv,
                                 cuda_dtoh_ms: slot.total_dtoh_ms * inv,
+                                ..failure
                             }));
                             continue;
                         }
@@ -6990,43 +6976,24 @@ impl ContinuousResident {
             drop(slot.ws);
             pool.record("resident_ws_drop", t0);
             let finalize_start = pool.mark();
-            let err = if let Some(prev) = slot.last_result.as_ref() {
-                let evals: usize = prev
-                    .chains
-                    .iter()
-                    .map(|c| c.state.total_evaluations as usize)
-                    .sum();
-                Err(SearchFailure {
-                    resident_proposals: (!slot.unknown_chunk).then(|| {
-                        prev.chains
-                            .iter()
-                            .map(|c| c.state.proposals_attempted as usize)
-                            .sum()
-                    }),
-                    evaluations_complete: !slot.unknown_chunk,
-                    exit_code,
-                    message,
-                    total_evaluations: evals,
-                    search_ms,
-                    cuda_kernel_ms: slot.total_kernel_ms,
-                    cuda_htod_ms: slot.total_htod_ms,
-                    cuda_dtoh_ms: slot.total_dtoh_ms,
-                })
-            } else {
-                Err(SearchFailure {
-                    resident_proposals: (!slot.unknown_chunk).then_some(0),
-                    evaluations_complete: !slot.unknown_chunk,
-                    exit_code,
-                    message,
-                    total_evaluations: 0,
-                    search_ms,
-                    cuda_kernel_ms: slot.total_kernel_ms,
-                    cuda_htod_ms: slot.total_htod_ms,
-                    cuda_dtoh_ms: slot.total_dtoh_ms,
-                })
+            let readback = slot.last_result.as_ref().map(|r| r.chains.as_slice());
+            let Err(failure) = audit_resident_effort(
+                readback,
+                &prepared.search_cfg,
+                Some(message),
+                slot.unknown_chunk,
+            ) else {
+                unreachable!("an execution error always fails the audit")
             };
             pool.record("resident_finalize", finalize_start);
-            err
+            Err(SearchFailure {
+                exit_code,
+                search_ms,
+                cuda_kernel_ms: slot.total_kernel_ms,
+                cuda_htod_ms: slot.total_htod_ms,
+                cuda_dtoh_ms: slot.total_dtoh_ms,
+                ..failure
+            })
         } else {
             self.return_idle(
                 pool,
@@ -7039,19 +7006,17 @@ impl ContinuousResident {
             let final_result = slot
                 .last_result
                 .expect("at least one resident MC chunk executed");
-            let slice = &final_result.chains[..slot.num_chains];
-            let accounting = resident_accounting(slice);
+            let slice = final_result.chains.as_slice();
             let task = ResidentTask {
                 prepared,
                 config: &prepared.search_cfg,
             };
             let tcfg = task.config;
+            let audit = audit_resident_effort(Some(slice), tcfg, None, false);
             let clustered = prepared.measure_resident_candidates(|| {
-                fd_cuda::McLocalSolveCounts::from_chain_states(
-                    slice.iter().map(|c| &c.state),
-                    slot.options.max_init_attempts,
-                )
-                .map_err(|e| e.to_string())?;
+                if let Err(rejected) = &audit {
+                    return Err(rejected.message.clone());
+                }
                 if prepared.cfg.opt_ins.admit_final_current {
                     require_current_snapshot(&final_result)?;
                 }
@@ -7080,8 +7045,15 @@ impl ContinuousResident {
                 }
                 Ok::<_, String>((kept, supports))
             });
-            let res = match clustered {
-                Ok((candidates, candidate_supports)) => {
+            let res = match audit.map(|accounting| (accounting, clustered)) {
+                Err(failure) => Err(SearchFailure {
+                    search_ms,
+                    cuda_kernel_ms: slot.total_kernel_ms,
+                    cuda_htod_ms: slot.total_htod_ms,
+                    cuda_dtoh_ms: slot.total_dtoh_ms,
+                    ..failure
+                }),
+                Ok((accounting, Ok((candidates, candidate_supports)))) => {
                     let stop_reason = resident_stop_reason(
                         slice.iter().map(|c| &c.state),
                         slot.budget.is_some(),
@@ -7117,20 +7089,15 @@ impl ContinuousResident {
                         charge: slot.first_charge,
                     })
                 }
-                Err(e) => {
-                    let (exit_code, message) = exec_err(e);
-                    Err(SearchFailure {
-                        resident_proposals: Some(accounting.proposals_attempted),
-                        evaluations_complete: true,
-                        exit_code,
-                        message,
-                        total_evaluations: accounting.total_joint_evaluations,
-                        search_ms,
-                        cuda_kernel_ms: slot.total_kernel_ms,
-                        cuda_htod_ms: slot.total_htod_ms,
-                        cuda_dtoh_ms: slot.total_dtoh_ms,
-                    })
-                }
+                Ok((accounting, Err(e))) => Err(SearchFailure {
+                    resident_proposals: Some(accounting.proposals_attempted),
+                    total_evaluations: accounting.total_joint_evaluations,
+                    search_ms,
+                    cuda_kernel_ms: slot.total_kernel_ms,
+                    cuda_htod_ms: slot.total_htod_ms,
+                    cuda_dtoh_ms: slot.total_dtoh_ms,
+                    ..exec_err(e).into()
+                }),
             };
             pool.record("resident_finalize", finalize_start);
             res

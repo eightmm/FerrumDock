@@ -458,15 +458,72 @@ impl McLocalSolveCounts {
         })
     }
 
+    /// Validate a completed ordinary MC chunk, not a pre-launch or steric snapshot.
+    pub fn from_terminal_chain_states<'a>(
+        states: impl IntoIterator<Item = &'a FdMcChainStateF32>,
+        max_init_attempts: u32,
+    ) -> Result<Self, CudaError> {
+        if !(1..=4).contains(&max_init_attempts) {
+            return Err(CudaError::InvalidInput(
+                "ordinary MC init cap must be in 1..=4",
+            ));
+        }
+        let mut states = states.into_iter().peekable();
+        if states.peek().is_none() {
+            return Err(CudaError::InvalidInput("empty terminal MC readback"));
+        }
+        Self::sum_counts(states.map(|st| {
+            let counts = Self::from_chain_state(st, max_init_attempts)?;
+            let eligible = counts.converged + counts.truncated;
+            let decisions = st.proposals_accepted_mc + st.proposals_rejected_mc;
+            // Both MC kernels latch an initial best on success. They may
+            // abandon initialization early only when the chain runs out of work.
+            if !matches!(st.initialized, 1 | 2)
+                || st.has_best != u32::from(st.initialized == 1)
+                || st.proposal_index != st.proposals_attempted
+                || st.best_feasible != u32::from(eligible > counts.infeasible)
+                || st.best_step > st.proposal_index
+                || (decisions == 0 && st.best_step != 0)
+                || st.total_evaluations.checked_add(st.remaining_evals).is_none()
+                // A zero allocation cannot start even a failed solve. With
+                // positive quota a setup failure can still cost zero.
+                || (st.remaining_evals == 0 && st.total_evaluations == 0 && counts.init_attempts != 0)
+                // Each eligible solve and any solve reaching an iteration
+                // must first have evaluated its starting pose.
+                || u64::from(st.total_evaluations)
+                    < u64::from(st.total_iterations) + eligible.max(u64::from(st.total_iterations != 0))
+                || st.budget_exhausted != u32::from(st.remaining_evals == 0)
+                || (st.initialized == 2
+                    && counts.init_failures < u64::from(max_init_attempts)
+                    && st.remaining_evals != 0)
+            {
+                return Err(CudaError::InvalidInput(
+                    "inconsistent terminal MC chain state",
+                ));
+            }
+            Ok(counts)
+        }))
+    }
+
     /// Classify and sum chains with checked totals.
     pub fn from_chain_states<'a>(
         states: impl IntoIterator<Item = &'a FdMcChainStateF32>,
         max_init_attempts: u32,
     ) -> Result<Self, CudaError> {
+        Self::sum_counts(
+            states
+                .into_iter()
+                .map(|st| Self::from_chain_state(st, max_init_attempts)),
+        )
+    }
+
+    fn sum_counts(
+        counts: impl Iterator<Item = Result<Self, CudaError>>,
+    ) -> Result<Self, CudaError> {
         const OVERFLOW: CudaError = CudaError::InvalidInput("MC local solve count overflow");
         let mut total = Self::default();
-        for st in states {
-            let c = Self::from_chain_state(st, max_init_attempts)?;
+        for item in counts {
+            let c = item?;
             for (sum, add) in [
                 (&mut total.init_attempts, c.init_attempts),
                 (&mut total.init_failures, c.init_failures),
@@ -3411,6 +3468,123 @@ mod tests {
     }
 
     #[test]
+    fn terminal_counts_distinguish_budget_stops_from_incomplete_initialization() {
+        let failed = FdMcChainStateF32 {
+            initialized: 2,
+            proposals_rejected_local: 4,
+            total_evaluations: 94,
+            remaining_evals: 20,
+            ..Default::default()
+        };
+        let spent = FdMcChainStateF32 {
+            proposals_rejected_local: 2,
+            remaining_evals: 0,
+            budget_exhausted: 1,
+            ..failed
+        };
+        let ok = FdMcChainStateF32 {
+            initialized: 1,
+            has_best: 1,
+            best_feasible: 1,
+            proposals_rejected_local: 0,
+            proposals_accepted_mc: 1,
+            proposals_attempted: 1,
+            proposal_index: 1,
+            ..failed
+        };
+        let states = [&failed, &spent, &ok];
+        let counts = McLocalSolveCounts::from_terminal_chain_states(states, 4).unwrap();
+        assert_eq!(
+            counts,
+            McLocalSolveCounts::from_chain_states(states, 4).unwrap()
+        );
+        assert_eq!((counts.init_attempts, counts.init_failures), (7, 6));
+        for bad in [
+            FdMcChainStateF32::default(),
+            FdMcChainStateF32 {
+                proposals_rejected_local: 3,
+                ..failed
+            },
+            FdMcChainStateF32 {
+                has_best: 1,
+                ..failed
+            },
+            FdMcChainStateF32 { has_best: 0, ..ok },
+            FdMcChainStateF32 {
+                proposal_index: 2,
+                ..ok
+            },
+            FdMcChainStateF32 {
+                total_iterations: 93,
+                ..ok
+            },
+            FdMcChainStateF32 {
+                budget_exhausted: 0,
+                ..spent
+            },
+            FdMcChainStateF32 {
+                budget_exhausted: 1,
+                ..failed
+            },
+        ] {
+            assert!(McLocalSolveCounts::from_chain_state(&bad, 4).is_ok());
+            assert!(McLocalSolveCounts::from_terminal_chain_states([&ok, &bad], 4).is_err());
+        }
+        let zero = FdMcChainStateF32 {
+            total_evaluations: 0,
+            proposals_rejected_local: 0,
+            ..spent
+        };
+        let setup_failed = FdMcChainStateF32 {
+            total_evaluations: 0,
+            ..failed
+        };
+        McLocalSolveCounts::from_terminal_chain_states([&zero, &setup_failed], 4).unwrap();
+        let invalid = [
+            FdMcChainStateF32 {
+                proposals_rejected_local: 1,
+                ..zero
+            },
+            FdMcChainStateF32 {
+                best_feasible: 0,
+                ..ok
+            },
+            FdMcChainStateF32 {
+                best_feasible: 2,
+                ..ok
+            },
+            FdMcChainStateF32 { best_step: 2, ..ok },
+            FdMcChainStateF32 {
+                best_step: 1,
+                proposals_accepted_mc: 0,
+                proposals_rejected_local: 1,
+                ..ok
+            },
+            FdMcChainStateF32 {
+                remaining_evals: u32::MAX,
+                ..ok
+            },
+            FdMcChainStateF32 {
+                total_iterations: 94,
+                ..failed
+            },
+        ];
+        let accepted: Vec<_> = invalid
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                McLocalSolveCounts::from_terminal_chain_states([s], 4)
+                    .is_ok()
+                    .then_some(i)
+            })
+            .collect();
+        assert!(accepted.is_empty(), "invalid states accepted: {accepted:?}");
+        for cap in [0, 4, 5] {
+            assert!(McLocalSolveCounts::from_terminal_chain_states([], cap).is_err());
+        }
+    }
+
+    #[test]
     fn ordered_pair_stage_spans_cover_every_chain_and_tile_slot() {
         // One addressable element even without pairs, and the exact product
         // otherwise: three planes of `pairs` floats per chain.
@@ -4583,7 +4757,9 @@ mod tests {
                         assert_eq!(got.total_iterations, want.total_iterations);
                         for (chain, (want, got)) in want.chains.iter().zip(&got.chains).enumerate()
                         {
-                            let context = format!("{mode:?} {optimizer:?}, {num_atoms} atoms, {num_torsions} torsions, chunk {chunk}, chain {chain}");
+                            let context = format!(
+                                "{mode:?} {optimizer:?}, {num_atoms} atoms, {num_torsions} torsions, chunk {chunk}, chain {chain}"
+                            );
                             assert_eq!(state_bits(got.state), state_bits(want.state), "{context}");
                             assert_eq!(
                                 pose_bits(&got.cur_pose),

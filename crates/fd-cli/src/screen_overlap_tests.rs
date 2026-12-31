@@ -130,15 +130,24 @@ impl Fixture {
         (cfg, tasks)
     }
 
-    /// `(intents, commits, peak open)` over every prefix of the journal.
+    /// Peak is meaningful only within a single invocation. A retry adds a
+    /// new intent without a commit for the interrupted attempt.
     fn ledger(&self, out: &str) -> (usize, usize, usize) {
+        self.ledger_since(out, "")
+    }
+
+    fn ledger_since(&self, out: &str, prefix: &str) -> (usize, usize, usize) {
         let text = fs::read_to_string(self.scratch.0.join(out).join("journal.jsonl")).unwrap();
+        let text = text
+            .strip_prefix(prefix)
+            .expect("changed durable journal prefix");
         let (mut intents, mut commits, mut peak) = (0, 0, 0);
         for line in text.lines() {
             intents += usize::from(line.contains(r#""kind":"intent""#));
             commits += usize::from(
                 line.contains(r#""kind":"committed""#) || line.contains(r#""kind":"db_commit""#),
             );
+            assert!(commits <= intents, "commit without an intent in {out}");
             peak = peak.max(intents - commits);
         }
         (intents, commits, peak)
@@ -394,6 +403,8 @@ fn overlap_interleaved_recovery_matches_inline_and_preserves_credits() {
 
 #[test]
 fn refill_before_observe_respects_writer_and_slot_limits() {
+    assert_eq!(refill_window(2, 4, 4, 1, 0), 3);
+    assert_eq!(refill_window(2, 4, 4, 1, 1), 2);
     assert_eq!(refill_window(16, 32, 32, 7, 0), 23);
     assert_eq!(refill_window(24, 32, 32, 7, 0), 31);
     assert_eq!(refill_window(24, 32, 32, 7, 4), 27);
@@ -444,10 +455,40 @@ fn refill_before_observe_is_opt_in_and_changes_replay_identity() {
         let args: Vec<_> = enabled.iter().copied().filter(|x| *x != missing).collect();
         assert!(parse_args(&f.args("out", &args)).is_err());
     }
+    let implicit: Vec<_> = enabled
+        .iter()
+        .copied()
+        .filter(|a| *a != "--resident-mc")
+        .collect();
+    let no_overlap: Vec<_> = enabled
+        .iter()
+        .copied()
+        .filter(|a| !matches!(*a, "--verify-overlap" | "2"))
+        .collect();
+    for invalid in [
+        no_overlap,
+        [&implicit[..], &["--init-sampler", "halton"]].concat(),
+        [&implicit[..], &["--policy-preset", "resident-wide@1"]].concat(),
+        [&enabled[..], &["--scoring", "vinardo"]].concat(),
+    ] {
+        let err = parse_args(&f.args("out", &invalid)).err().unwrap();
+        assert_eq!(err.0, 2);
+        assert!(
+            err.1.contains("--refill-before-observe requires"),
+            "{err:?}"
+        );
+    }
     let mut no_spare = f.args("out", &enabled);
     let inflight = no_spare.iter().position(|s| s == "--max-inflight").unwrap();
     no_spare[inflight + 1] = "18".into(); // depth 2, default 16 streams
     let err = parse_args(&no_spare).err().unwrap();
+    assert!(err.1.contains("minus verify-overlap"), "{err:?}");
+    let mut wider = no_spare;
+    wider[inflight + 1] = "32".into();
+    wider.extend(["--resident-streams".into(), "32".into()]);
+    assert!(parse_args(&wider).unwrap().refill_before_observe);
+    *wider.last_mut().unwrap() = "16".into();
+    let err = parse_args(&wider).err().unwrap();
     assert!(err.1.contains("minus verify-overlap"), "{err:?}");
     let mut shallow = enabled;
     shallow[base.len() - 1] = "1";
@@ -1128,4 +1169,277 @@ fn poisoned_journal_keeps_the_worker_intent_sync_error() {
         )
     );
     assert_eq!(f.ledger("out").1, 0);
+}
+
+/// Journal frames of one kind for each task, in manifest order.
+fn frames(f: &Fixture, out: &str, kind: &str) -> Vec<usize> {
+    let text = fs::read_to_string(f.path(&format!("{out}/journal.jsonl"))).unwrap();
+    let kind = format!(r#""kind":"{kind}""#);
+    (0..TASKS)
+        .map(|row| {
+            let id = format!(r#""task_id":"t{row}""#);
+            text.lines()
+                .filter(|line| line.contains(&kind) && line.contains(&id))
+                .count()
+        })
+        .collect()
+}
+
+/// Compare the stored science, including effort, poses and artifact digests,
+/// independently of completion order and per-task timing.
+fn database(f: &Fixture, out: &str) -> Vec<Vec<String>> {
+    use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use arrow_array::{Array, Float64Array, StringArray, UInt64Array};
+    let file = fs::File::open(f.path(&format!("{out}/results.parquet"))).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    let mut rows = Vec::new();
+    for batch in reader.build().unwrap() {
+        let batch = batch.unwrap();
+        for row in 0..batch.num_rows() {
+            let schema = batch.schema();
+            let cells = schema
+                .fields()
+                .iter()
+                .zip(batch.columns())
+                .map(|(field, column)| {
+                    let any = column.as_any();
+                    if field.name() == "manifest_json" {
+                        assert!(!column.is_null(row));
+                        let raw = any.downcast_ref::<StringArray>().unwrap().value(row);
+                        let manifest =
+                            journal::Object::from_json(super::super::parse_json(raw).unwrap())
+                                .unwrap();
+                        format!(
+                            "{:?}",
+                            ["effort", "poses", "artifacts"].map(|key| manifest.get(key).unwrap())
+                        )
+                    } else if column.is_null(row) {
+                        "NULL".to_owned()
+                    } else if let Some(text) = any.downcast_ref::<StringArray>() {
+                        text.value(row).to_owned()
+                    } else if let Some(count) = any.downcast_ref::<UInt64Array>() {
+                        count.value(row).to_string()
+                    } else if let Some(score) = any.downcast_ref::<Float64Array>() {
+                        score.value(row).to_bits().to_string()
+                    } else {
+                        panic!("unexpected column {}", field.name())
+                    }
+                });
+            rows.push(cells.collect::<Vec<_>>());
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// The batch summary without timings or cache warmth, which a restart loses.
+fn science(f: &Fixture, out: &str) -> Vec<Vec<String>> {
+    let mut rows = f.summary(out);
+    let cache = rows[0].iter().position(|s| s == "grid_cache").unwrap();
+    for row in &mut rows {
+        row.remove(cache);
+    }
+    rows
+}
+
+/// The first unsigned value of `"key": N` in a batch manifest.
+fn counter(report: &str, key: &str) -> u64 {
+    let (_, rest) = report
+        .split_once(&format!(r#""{key}": "#))
+        .unwrap_or_else(|| panic!("no {key} in {report}"));
+    let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap();
+    rest[..digits].parse().unwrap()
+}
+
+fn check_resumed_attempts(f: &Fixture, prefix: &str, prior: &[usize], committed: &[usize]) {
+    // In this single-owner ordered fixture, a retry replaces an interrupted
+    // attempt for the same task. Count distinct open tasks across the restart.
+    let mut open = [false; TASKS];
+    let mut attempts = [0; TASKS];
+    let mut observed = [false; TASKS];
+    let journal = fs::read_to_string(f.path("resumed/journal.jsonl")).unwrap();
+    for line in journal.lines() {
+        let frame = journal::Object::from_json(super::super::parse_json(line).unwrap()).unwrap();
+        let event = journal::Object::from_json(frame.get("event").unwrap().clone()).unwrap();
+        let kind = event.string("kind").unwrap();
+        if !matches!(kind, "intent" | "db_commit" | "observed") {
+            continue;
+        }
+        let row = event.usize("ordinal").unwrap();
+        assert_eq!(event.string("task_id").unwrap(), format!("t{row}"));
+        if kind == "intent" {
+            assert!(attempts[row] == 0 || open[row], "reopened committed t{row}");
+            attempts[row] += 1;
+            open[row] = true;
+            observed[row] = false;
+        } else {
+            assert!(open[row], "{kind} without open t{row}");
+            if kind == "db_commit" {
+                assert!(
+                    observed[row],
+                    "commit without observing this attempt of t{row}"
+                );
+                open[row] = false;
+            } else {
+                assert!(!observed[row], "duplicate observation of t{row}");
+                observed[row] = true;
+            }
+        }
+        assert_eq!(event.usize("attempt").unwrap(), attempts[row]);
+        assert!(open.iter().filter(|&&v| v).count() <= 4);
+    }
+    assert_eq!(open, [false; TASKS]);
+    let (intents, commits, peak) = f.ledger_since("resumed", prefix);
+    assert_eq!(commits + committed.iter().sum::<usize>(), TASKS);
+    assert_eq!(intents, commits);
+    assert!(peak <= 4, "restart peak: {peak}");
+    for (row, count) in attempts.into_iter().enumerate() {
+        assert!(committed[row] <= prior[row] && prior[row] <= 1);
+        assert_eq!(
+            count,
+            prior[row] + usize::from(committed[row] == 0),
+            "t{row}"
+        );
+    }
+}
+
+/// The readers the live test relies on, checked without a GPU.
+#[test]
+fn overlap_database_and_ledger_readers_match_a_resumed_cpu_run() {
+    let f = fixture("fd-overlap-db-replay");
+    let extra = ["--verify-overlap", "2", "--result-db", "--profile-stages"];
+    run(&f.args("full", &extra)).unwrap();
+    let expected = database(&f, "full");
+    assert_eq!(expected.len(), TASKS);
+    journal::FAIL_AT.with(|point| point.set(Some("after_commit")));
+    let error = run(&f.args("resumed", &extra)).unwrap_err();
+    assert!(error.1.contains("after_commit"), "{error:?}");
+    let committed = frames(&f, "resumed", "db_commit");
+    let done = committed.iter().sum::<usize>();
+    assert!(done > 0 && done < TASKS, "{committed:?}");
+    let prefix = fs::read_to_string(f.path("resumed/journal.jsonl")).unwrap();
+    let prior = frames(&f, "resumed", "intent");
+    assert!(f.ledger("resumed").2 <= 4);
+    run(&f.args("resumed", &extra)).unwrap();
+    check_resumed_attempts(&f, &prefix, &prior, &committed);
+    assert_eq!(frames(&f, "resumed", "db_commit"), [1; TASKS]);
+    assert_eq!(frames(&f, "full", "intent"), [1; TASKS]);
+    assert_eq!(frames(&f, "full", "observed"), [1; TASKS]);
+    assert_eq!(database(&f, "resumed"), expected);
+    assert_eq!(science(&f, "resumed"), science(&f, "full"));
+    let report = fs::read_to_string(f.path("full/batch_manifest.json")).unwrap();
+    assert_eq!(counter(&report, "completed"), TASKS as u64);
+    let (_, profile) = report.split_once(r#""db_observe_group""#).unwrap();
+    assert!(counter(profile, "count") > 0, "{report}");
+
+    // Replaying a finished run adds no work to the ledger.
+    let ledger = || ["intent", "observed", "db_commit"].map(|k| frames(&f, "full", k));
+    let finished = ledger();
+    run(&f.args("full", &extra)).unwrap();
+    assert_eq!(ledger(), finished);
+    assert_eq!(database(&f, "full"), expected);
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU ordinal 0"]
+fn live_gpu_overlap_early_refill_matches_baseline_and_replays() {
+    let f = fixture("fd-overlap-live-refill");
+    let args = |out: &str, refill: bool| {
+        let mut args = f.args(
+            out,
+            &[
+                "--backend",
+                "cuda",
+                "--resident-mc",
+                "--optimizer",
+                "opt00",
+                "--ordered-pair-gradients",
+                "--reuse-workspaces",
+                "--result-db",
+                "--verify-overlap",
+                "2",
+                "--output-worker",
+                "--profile-stages",
+            ],
+        );
+        if refill {
+            args.push("--refill-before-observe".into());
+        }
+        // Give the host a chance to overlap preparations. The GPU may still
+        // settle a whole wave in one poll; the window itself is tested above.
+        let steps = args.iter().position(|a| a == "--mc-steps").unwrap() + 1;
+        args[steps] = "2000".into();
+        args
+    };
+    // Checks one complete run and returns its batch manifest.
+    let check = |out: &str| {
+        assert_eq!(f.ledger(out).1, TASKS, "{out}");
+        assert_eq!(frames(&f, out, "db_commit"), [1; TASKS], "{out}");
+        let report = fs::read_to_string(f.path(&format!("{out}/batch_manifest.json"))).unwrap();
+        assert!(report.contains(r#""backend": "cuda""#), "{report}");
+        assert!(
+            report.contains(r#""credits_released": true"#)
+                && report.contains(r#""pipeline_drained": true"#),
+            "{report}"
+        );
+        report
+    };
+
+    for (out, refill) in [("baseline", false), ("refill", true)] {
+        run(&args(out, refill)).unwrap();
+        let report = check(out);
+        let (intents, _, peak) = f.ledger(out);
+        assert_eq!(intents, TASKS, "{out}");
+        assert!(peak <= 4, "{out}: {peak}");
+        assert_eq!(frames(&f, out, "intent"), [1; TASKS], "{out}");
+        assert_eq!(frames(&f, out, "observed"), [1; TASKS], "{out}");
+        assert_eq!(counter(&report, "completed"), TASKS as u64);
+        assert_eq!(counter(&report, "packed_tasks"), TASKS as u64);
+        assert!(counter(&report, "workspace_reuses") > 0, "{report}");
+        assert_eq!(
+            report.contains(r#""refill_before_observe": true"#),
+            refill,
+            "{report}"
+        );
+        // A poll can settle both slots with one observation already waiting
+        // under refill. Singletons are legal when the other slot is idle.
+        let (_, profile) = report.split_once(r#""db_observe_group""#).unwrap();
+        let observes = counter(profile, "count");
+        let max_group = if refill { 3 } else { 2 };
+        assert!(
+            (TASKS.div_ceil(max_group) as u64..=TASKS as u64).contains(&observes),
+            "{out}: {observes} observes"
+        );
+        let peak_bytes = counter(&report, "managed_host_charge_peak_bytes");
+        assert!(peak_bytes > 0);
+        eprintln!("{out}: {observes} observe groups, peak host charge {peak_bytes} bytes");
+    }
+    let expected = database(&f, "baseline");
+    assert_eq!(expected.len(), TASKS);
+    assert_eq!(expected, database(&f, "refill"));
+    assert_eq!(science(&f, "baseline"), science(&f, "refill"));
+
+    // Replaying a finished run adds no work to the ledger.
+    let ledger = |out: &str| ["intent", "observed", "db_commit"].map(|k| frames(&f, out, k));
+    let finished = ledger("refill");
+    run(&args("refill", true)).unwrap();
+    assert_eq!(ledger("refill"), finished);
+    assert_eq!(database(&f, "refill"), expected);
+
+    // Interrupt after the first durable commit, then resume.
+    let resumed = args("resumed", true);
+    journal::FAIL_AT.with(|point| point.set(Some("after_commit")));
+    let error = run(&resumed).unwrap_err();
+    assert!(error.1.contains("after_commit"), "{error:?}");
+    let committed = frames(&f, "resumed", "db_commit");
+    let done = committed.iter().sum::<usize>();
+    assert!(done > 0 && done < TASKS, "{committed:?}");
+    assert!(f.ledger("resumed").2 <= 4);
+    let prefix = fs::read_to_string(f.path("resumed/journal.jsonl")).unwrap();
+    let prior = frames(&f, "resumed", "intent");
+    run(&resumed).unwrap();
+    check("resumed");
+    check_resumed_attempts(&f, &prefix, &prior, &committed);
+    assert_eq!(database(&f, "resumed"), expected);
+    assert_eq!(science(&f, "resumed"), science(&f, "baseline"));
 }

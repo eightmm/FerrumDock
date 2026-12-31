@@ -292,6 +292,122 @@ impl PreparedDock {
     }
 }
 
+/// Check against the original per-task allocation, not a pooled launch's
+/// aggregate. A failed later launch may leave a valid, shorter prefix.
+fn check_resident_readback(
+    chains: &[fd_cuda::McChainSnapshot],
+    cfg: &SearchConfig,
+    completed: bool,
+) -> Result<(), String> {
+    let n = cfg.num_chains;
+    if n == 0 || chains.len() != n {
+        return Err(format!(
+            "resident MC readback has {} of {n} chain counters",
+            chains.len()
+        ));
+    }
+    let cap = resident_init_attempts(cfg.initial_poses.is_some());
+    fd_cuda::McLocalSolveCounts::from_terminal_chain_states(chains.iter().map(|c| &c.state), cap)
+        .map_err(|e| e.to_string())?;
+    let (base, extra) = cfg
+        .max_total_evaluations
+        .map_or((u32::MAX as usize, 0), |b| (b / n, b % n));
+    // At a chunk boundary every still-active chain has reached the same
+    // round. An exhausted chain can lag but cannot be ahead of that round.
+    let mut furthest = 0;
+    let mut active_round = cfg.proposals_per_chain;
+    let per_solve_iterations = cfg
+        .local_opt
+        .max_iterations
+        .min(cfg.local_opt.max_evaluations.saturating_sub(1));
+    for (i, chain) in chains.iter().enumerate() {
+        let s = &chain.state;
+        let proposals = s.proposals_attempted as usize;
+        furthest = furthest.max(proposals);
+        if !completed && s.initialized == 1 && s.remaining_evals > 0 {
+            active_round = active_round.min(proposals);
+        }
+        let eligible = usize::from(s.initialized == 1)
+            + s.proposals_accepted_mc as usize
+            + s.proposals_rejected_mc as usize;
+        let solves = eligible + s.proposals_rejected_local as usize;
+        // Each eligible solve paid for its starting pose. A truncation also
+        // paid for at least min(iterations cap, evaluation cap - 1) trials,
+        // except possibly the last solve when it depleted the chain quota.
+        // Count actual iterations OR that floor, not both: they overlap.
+        let full_truncations = (s.proposals_truncated_local as usize)
+            .saturating_sub(usize::from(s.remaining_evals == 0));
+        let min_trials = full_truncations.saturating_mul(per_solve_iterations);
+        let min_evals = eligible.saturating_add(min_trials.max(s.total_iterations as usize));
+        if s.total_evaluations
+            .checked_add(s.remaining_evals)
+            .map(|x| x as usize)
+            != Some(base + usize::from(i < extra))
+            || furthest > active_round
+            || (completed
+                && s.initialized == 1
+                && s.remaining_evals > 0
+                && proposals != cfg.proposals_per_chain)
+            || s.total_evaluations as usize > solves.saturating_mul(cfg.local_opt.max_evaluations)
+            || (s.total_evaluations as usize) < min_evals
+            || s.total_iterations as usize > solves.saturating_mul(per_solve_iterations)
+        {
+            return Err(format!(
+                "inconsistent resident MC charge or best state on chain {i}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Decide what a resident task's last chain readback is allowed to claim.
+/// Each readback closes an ordinary chunk, so it must pass the terminal counter
+/// audit. Rejected counters claim no evaluations or proposals. An execution
+/// `error` keeps the effort of an earlier valid readback, or none if the task
+/// never had one (`chains` is `None`; an empty readback is malformed);
+/// `unknown` marks launched work that no readback covers.
+pub(super) fn audit_resident_effort(
+    chains: Option<&[fd_cuda::McChainSnapshot]>,
+    cfg: &SearchConfig,
+    error: Option<String>,
+    unknown: bool,
+) -> Result<SearchAccounting, SearchFailure> {
+    let failure = |message, total_evaluations, resident_proposals: Option<usize>| SearchFailure {
+        exit_code: 1,
+        message,
+        total_evaluations,
+        evaluations_complete: !unknown && resident_proposals.is_some(),
+        resident_proposals,
+        search_ms: 0.,
+        cuda_kernel_ms: 0.,
+        cuda_htod_ms: 0.,
+        cuda_dtoh_ms: 0.,
+    };
+    // A failure before the first readback has no counters to audit.
+    if chains.is_none() {
+        if let Some(error) = error {
+            return Err(failure(error, 0, (!unknown).then_some(0)));
+        }
+    }
+    let chains = chains.unwrap_or_default();
+    if let Err(rejected) = check_resident_readback(chains, cfg, error.is_none()) {
+        let message = match error {
+            Some(error) => format!("{error}; {rejected}"),
+            None => rejected,
+        };
+        return Err(failure(message, 0, None));
+    }
+    let accounting = resident_accounting(chains);
+    match error {
+        Some(error) => Err(failure(
+            error,
+            accounting.total_joint_evaluations,
+            (!unknown).then_some(accounting.proposals_attempted),
+        )),
+        None => Ok(accounting),
+    }
+}
+
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn ragged_resident(
     tasks: &[&PreparedDock],
@@ -416,7 +532,9 @@ fn ragged_resident(
                     if step.is_some() {
                         a.unknown = err.work_unknown;
                         a.error = Some(if err.work_unknown {
-                            format!("ragged resident MC chunk failed: {err} (affected chunk work unknown)")
+                            format!(
+                                "ragged resident MC chunk failed: {err} (affected chunk work unknown)"
+                            )
                         } else {
                             format!("ragged resident MC chunk rejected before launch: {err}")
                         });
@@ -465,10 +583,20 @@ fn ragged_resident(
         .iter()
         .zip(archives)
         .enumerate()
-        .map(|(i, (task, a))| {
+        .map(|(i, (task, a))| -> Result<SearchRun, SearchFailure> {
             let cfg = &task.search_cfg;
-            let accounting = resident_accounting(&a.chains);
             let (htod_ms, kernel_ms, dtoh_ms) = a.timing;
+            let readback = (a.launches > 0).then_some(a.chains.as_slice());
+            let accounting =
+                audit_resident_effort(readback, cfg, a.error, a.unknown).map_err(|failure| {
+                    SearchFailure {
+                        search_ms: wall,
+                        cuda_kernel_ms: kernel_ms,
+                        cuda_htod_ms: htod_ms,
+                        cuda_dtoh_ms: dtoh_ms,
+                        ..failure
+                    }
+                })?;
             let fail = |message| SearchFailure {
                 exit_code: 1,
                 message,
@@ -480,14 +608,6 @@ fn ragged_resident(
                 cuda_htod_ms: htod_ms,
                 cuda_dtoh_ms: dtoh_ms,
             };
-            if let Some(error) = a.error {
-                return Err(fail(error));
-            }
-            fd_cuda::McLocalSolveCounts::from_chain_states(
-                a.chains.iter().map(|c| &c.state),
-                resident_init_attempts(cfg.initial_poses.is_some()),
-            )
-            .map_err(|e| fail(e.to_string()))?;
             let (candidates, candidate_supports) = task
                 .measure_resident_candidates(|| {
                     fd_optim::rmsd::into_cluster_top_k_with_support(
@@ -551,6 +671,235 @@ fn ragged_resident(
 mod tests {
     use super::*;
     use fd_cuda::cross_ligand::{LigandOutcome, LigandSolve};
+
+    #[test]
+    fn rejected_resident_counters_claim_no_effort() {
+        let pose = || LocalOptPoseF32 {
+            translation: [0.0; 3],
+            orientation: [1.0, 0.0, 0.0, 0.0],
+            torsions: vec![],
+        };
+        let chain = |state| fd_cuda::McChainSnapshot {
+            state,
+            cur_pose: pose(),
+            best_pose: pose(),
+        };
+        let ok = fd_cuda::FdMcChainStateF32 {
+            initialized: 1,
+            has_best: 1,
+            proposal_index: 1,
+            proposals_attempted: 1,
+            proposals_accepted_mc: 1,
+            total_evaluations: 10,
+            remaining_evals: 5,
+            best_feasible: 1,
+            ..Default::default()
+        };
+        // One has more decisions than proposals. The other passes the basic
+        // counter split but cannot be the end of a chunk.
+        let impossible = fd_cuda::FdMcChainStateF32 {
+            proposals_accepted_mc: 2,
+            ..ok
+        };
+        let unfinished = fd_cuda::FdMcChainStateF32 {
+            proposal_index: 2,
+            ..ok
+        };
+        let mut cfg =
+            SearchConfig::new(SearchBoxBounds::new(Vec3::ZERO, Vec3::new(20., 20., 20.)).unwrap());
+        cfg.num_chains = 2;
+        cfg.proposals_per_chain = 1;
+        cfg.max_total_evaluations = Some(30);
+        let audit = |chains: &[fd_cuda::McChainSnapshot], error: Option<&str>, unknown| {
+            let readback = (!chains.is_empty()).then_some(chains);
+            audit_resident_effort(readback, &cfg, error.map(str::to_owned), unknown)
+        };
+        let assert_rejected = |failure: SearchFailure| {
+            assert_eq!(failure.total_evaluations, 0);
+            assert_eq!(failure.resident_proposals, None);
+            assert!(!failure.evaluations_complete);
+        };
+
+        // A completed task without counters is rejected, and an empty readback
+        // is malformed rather than the same as no readback.
+        assert_rejected(audit(&[], None, false).unwrap_err());
+        assert_rejected(
+            audit_resident_effort(Some(&[]), &cfg, Some("chunk failed".into()), false).unwrap_err(),
+        );
+        for chains in [
+            vec![chain(ok)],
+            vec![chain(ok), chain(impossible)],
+            vec![chain(ok), chain(unfinished)],
+        ] {
+            assert_rejected(audit(&chains, None, false).unwrap_err());
+            let failure = audit(&chains, Some("chunk failed"), false).unwrap_err();
+            assert!(failure.message.starts_with("chunk failed; "));
+            assert_rejected(failure);
+        }
+
+        for bad in [
+            fd_cuda::FdMcChainStateF32 {
+                remaining_evals: 4,
+                ..ok
+            },
+            fd_cuda::FdMcChainStateF32 {
+                remaining_evals: u32::MAX,
+                ..ok
+            },
+            fd_cuda::FdMcChainStateF32 { best_step: 2, ..ok },
+            fd_cuda::FdMcChainStateF32 {
+                best_feasible: 0,
+                ..ok
+            },
+            fd_cuda::FdMcChainStateF32 {
+                proposals_attempted: 2,
+                proposal_index: 2,
+                proposals_accepted_mc: 2,
+                ..ok
+            },
+        ] {
+            assert_rejected(audit(&[chain(ok), chain(bad)], None, false).unwrap_err());
+        }
+        let partial = fd_cuda::FdMcChainStateF32 {
+            proposals_attempted: 0,
+            proposal_index: 0,
+            proposals_accepted_mc: 0,
+            ..ok
+        };
+        let prefix = [chain(partial), chain(partial)];
+        let exhausted = fd_cuda::FdMcChainStateF32 {
+            total_evaluations: 15,
+            remaining_evals: 0,
+            budget_exhausted: 1,
+            ..ok
+        };
+        let earlier = fd_cuda::FdMcChainStateF32 {
+            proposals_attempted: 0,
+            proposal_index: 0,
+            proposals_accepted_mc: 0,
+            ..exhausted
+        };
+        check_resident_readback(&[chain(earlier), chain(ok)], &cfg, false).unwrap();
+        for other in [ok, exhausted] {
+            for bad in [
+                [chain(partial), chain(other)],
+                [chain(other), chain(partial)],
+            ] {
+                assert_rejected(audit(&bad, Some("interrupted"), true).unwrap_err());
+            }
+        }
+        assert_rejected(audit(&prefix, None, false).unwrap_err());
+        assert_eq!(
+            audit(&prefix, Some("next chunk failed"), true)
+                .unwrap_err()
+                .total_evaluations,
+            20
+        );
+        // A full truncated solve needs min(eval cap, iteration cap + 1)
+        // evaluations. Only one solve per depleted chain can be clamped.
+        let mut limits = cfg.clone();
+        limits.local_opt.max_iterations = 5;
+        limits.local_opt.max_evaluations = 10;
+        let truncated = fd_cuda::FdMcChainStateF32 {
+            proposals_truncated_local: 2,
+            ..ok
+        };
+        let full = fd_cuda::FdMcChainStateF32 {
+            total_evaluations: 12,
+            total_iterations: 10,
+            remaining_evals: 3,
+            ..truncated
+        };
+        check_resident_readback(&[chain(full), chain(full)], &limits, true).unwrap();
+        assert!(check_resident_readback(&[chain(full), chain(truncated)], &limits, true).is_err());
+        let depleted = |spent| fd_cuda::FdMcChainStateF32 {
+            total_evaluations: spent,
+            total_iterations: 5,
+            remaining_evals: 0,
+            budget_exhausted: 1,
+            ..truncated
+        };
+        limits.max_total_evaluations = Some(14);
+        check_resident_readback(&[chain(depleted(7)), chain(depleted(7))], &limits, true).unwrap();
+        limits.max_total_evaluations = Some(12);
+        let short = fd_cuda::FdMcChainStateF32 {
+            total_iterations: 4,
+            ..depleted(6)
+        };
+        assert!(check_resident_readback(&[chain(short), chain(short)], &limits, true).is_err());
+        let valid = [chain(ok), chain(ok)];
+        let mut capped = cfg.clone();
+        capped.local_opt.max_iterations = 1;
+        let iterated = fd_cuda::FdMcChainStateF32 {
+            total_iterations: 3,
+            ..ok
+        };
+        assert!(check_resident_readback(&[chain(ok), chain(iterated)], &capped, true).is_err());
+        let zero = fd_cuda::FdMcChainStateF32 {
+            initialized: 2,
+            budget_exhausted: 1,
+            ..Default::default()
+        };
+        capped.max_total_evaluations = Some(0);
+        check_resident_readback(&[chain(zero), chain(zero)], &capped, true).unwrap();
+        capped.max_total_evaluations = Some(1);
+        let one = fd_cuda::FdMcChainStateF32 {
+            total_evaluations: 1,
+            proposals_rejected_local: 1,
+            ..zero
+        };
+        check_resident_readback(&[chain(one), chain(zero)], &capped, true).unwrap();
+        capped.max_total_evaluations = None;
+        let mixed = fd_cuda::FdMcChainStateF32 {
+            remaining_evals: u32::MAX - 10,
+            proposals_infeasible: 1,
+            ..ok
+        };
+        let outside = fd_cuda::FdMcChainStateF32 {
+            best_feasible: 0,
+            proposals_infeasible: 2,
+            ..mixed
+        };
+        check_resident_readback(&[chain(mixed), chain(outside)], &capped, true).unwrap();
+        capped.proposals_per_chain = 0;
+        let init = fd_cuda::FdMcChainStateF32 {
+            remaining_evals: u32::MAX - 10,
+            ..partial
+        };
+        check_resident_readback(&[chain(init), chain(init)], &capped, true).unwrap();
+        let mut uneven = cfg.clone();
+        uneven.max_total_evaluations = Some(31);
+        let first = fd_cuda::FdMcChainStateF32 {
+            remaining_evals: 6,
+            ..ok
+        };
+        check_resident_readback(&[chain(first), chain(ok)], &uneven, true).unwrap();
+        assert!(check_resident_readback(&[chain(ok), chain(first)], &uneven, true).is_err());
+        let mut low = cfg.clone();
+        low.local_opt.max_evaluations = 4;
+        assert!(check_resident_readback(&valid, &low, true).is_err());
+        let exhausted = fd_cuda::FdMcChainStateF32 {
+            remaining_evals: 0,
+            budget_exhausted: 1,
+            total_evaluations: 15,
+            ..partial
+        };
+        check_resident_readback(&[chain(exhausted), chain(ok)], &cfg, true).unwrap();
+        let accounting = audit(&valid, None, false).unwrap();
+        assert_eq!(accounting.total_joint_evaluations, 20);
+        assert_eq!(accounting.proposals_attempted, 2);
+        // An execution failure keeps the effort of an earlier valid readback,
+        // and claims none if the first chunk failed.
+        for (chains, evaluations, proposals) in [(&valid[..], 20, 2), (&[], 0, 0)] {
+            for unknown in [false, true] {
+                let failure = audit(chains, Some("chunk failed"), unknown).unwrap_err();
+                assert_eq!(failure.message, "chunk failed");
+                assert_eq!(failure.total_evaluations, evaluations);
+                assert_eq!(failure.resident_proposals, (!unknown).then_some(proposals));
+                assert_eq!(failure.evaluations_complete, !unknown);
+            }
+        }
+    }
 
     #[test]
     fn failed_readback_keeps_its_counter_and_only_excludes_its_owner() {
