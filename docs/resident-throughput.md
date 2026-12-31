@@ -322,7 +322,16 @@ isolated `radial1_both` with 32-task AB warmup and 64-task ABBA check:
 paired +6.22% [4.90, 7.22] across five crossover blocks, 10/10 positive.
 All 20,320 measured, check and warmup rows matched the corresponding
 reference signatures; 2,044,349,731 evaluations and 3,000 stored poses per
-1k run. This is not a 10k or sustained result. No default change.
+1k run. No default change.
+
+`re10-radial1` retained this reuse-on configuration for separate 32-task
+AB warmup and 10k ABBA (47.68, 49.17, 50.45, 47.53 tasks/s). Median rates
+47.61 → 49.81/s, equivalent task costs 21.01 → 20.08 ms. Paired +4.64%
+(+3.12%, +6.15%); only two pairs, no interval. Snapshot wait fell 16.25%
+paired, while selection rose 5.37%. All 40,064 records matched reference
+signatures; each measured run had zero failed tasks, 20,447,882,825
+evaluations and 30,000 stored poses. The one run above 50/s is not a
+sustained result. Keep the separate staged-only reversal below visible.
 
 `rsc10-live1`: **direction reversed** at 10k, still depth 8 staged,
 reuse off. Separate 32-task AB warmup, then ABBA (40.11, 35.50, 30.73,
