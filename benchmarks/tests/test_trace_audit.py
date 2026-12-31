@@ -1,10 +1,165 @@
+import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'empirical_scoring'))
-from trace_audit import first_difference, read
+import strict_panel
+from trace_audit import analyze, first_difference, read
+
+
+def _ligand_text():
+    def atom(i):
+        return f'ATOM  {i:5d} C{"":17s}{4:8.3f}{1:8.3f}{3:8.3f}{"":23s}C\n'
+    return atom(1) + 'BRANCH 1 2\n' + atom(2) + 'ENDBRANCH 1 2\nTORSDOF 0\n'
+
+
+def _wheel_text(score=-7.5):
+    return (f'MODEL 1\nREMARK VINA RESULT: {score:8.3f}      0.000      0.000\n'
+            + _ligand_text() + 'ENDMDL\n')
+
+
+def _cpp_chain(calls, steps, *, diverge_step2=False):
+    pose = ' 0 0 0 0 1 0 0 0 0\n'
+    lines = ['init 0' + pose]
+    count = 0
+    for i in range(16):
+        lines.append(f'trial {count}' + pose)
+        count += 3 if (diverge_step2 and i == 1) else 2
+        energy = -1.0 if (diverge_step2 and i == 1) else 0.0
+        lines.append(f'hunt {count} {energy} 0 0 0 1 0 0 0 0\n')
+        if i == 0:
+            count += 2
+            lines.append(f'save {count}' + pose)
+    lines.append(f'calls {calls} {steps}\n')
+    return ''.join(lines)
+
+
+def _rust_chain(chain_index):
+    pose = f' 0 0 0 0 1 0 0 0 0 # chain={chain_index}\n'
+    lines = ['init 0' + pose]
+    count = 0
+    for i in range(16):
+        lines.append(f'trial {count}' + pose)
+        count += 2
+        lines.append(f'hunt {count}' + pose)
+        if i == 0:
+            count += 2
+            lines.append(f'save {count}' + pose)
+    return ''.join(lines)
+
+
+def _build_fixture(root, *, mismatch_diverges=True, cpp_steps_override=None,
+                   legacy_cpp_row=False, mutate_attempt=None, mutate_full=None):
+    steps = 105 * 122  # 2 atoms, 1 active branch
+    calls = 2 * steps + 2
+    base_flags = strict_panel.FLAGS.copy()
+    idx = base_flags.index('--cpu-workers')
+    del base_flags[idx:idx + 2]
+
+    full = root / 'full'
+    traces = root / 'traces'
+    full.mkdir()
+    traces.mkdir()
+
+    ref_bin = root / 'ref_bin'
+    cpp_bin = root / 'cpp_bin'
+    ref_bin.write_text('ref-binary')
+    cpp_bin.write_text('cpp-binary')
+
+    specs = [('mismatch_t', 0), ('control_t', 1)]
+    plan_targets = {}
+    full_rows = []
+    trace_rows = []
+
+    for name, all_match in specs:
+        tdir = root / name
+        tdir.mkdir()
+        (tdir / 'ligand.pdbqt').write_text(_ligand_text())
+        (tdir / 'box.json').write_text('{"center":[1,2,3],"size":[10,10,10]}')
+        for fname in strict_panel.INPUTS - {'ligand.pdbqt', 'box.json'}:
+            (tdir / fname).write_text(f'{name}:{fname}\n')
+        wheel = root / f'{name}.wheel.pdbqt'
+        wheel.write_text(_wheel_text(-7.5))
+        inputs = {fname: strict_panel.digest(tdir / fname) for fname in strict_panel.INPUTS}
+        plan_targets[name] = dict(
+            directory=str(tdir),
+            inputs=inputs,
+            reference=str(wheel),
+            wheel_sha=strict_panel.digest(wheel),
+        )
+
+        serial_out = b'numerics=cpp-search-audit\nrank=1 affinity=-7.5\n'
+        parallel_out = b'numerics=cpp-search-audit\ncpu_workers=8\nrank=1 affinity=-7.5\n'
+        (full / f'{name}.stdout').write_bytes(parallel_out)
+        rust_search_calls = 8 * calls
+        full_row = dict(
+            target=name,
+            status='completed', returncode=0,
+            all_match=all_match,
+            sha=strict_panel.digest(full / f'{name}.stdout'),
+            work=dict(search_calls=rust_search_calls),
+        )
+        if mutate_full:
+            mutate_full(name, full_row)
+        full_rows.append(full_row)
+
+        # Write trace outputs
+        diverge = (all_match == 0 and mismatch_diverges)
+        eff_steps = steps if cpp_steps_override is None else cpp_steps_override
+        chain_call_list = [calls + (1 if (diverge and i == 0) else 0) for i in range(8)]
+        cpp_stderr = ''.join(
+            _cpp_chain(chain_call_list[i], eff_steps, diverge_step2=(diverge and i == 0))
+            for i in range(8)
+        )
+        rust_stderr = ''.join(_rust_chain(i) for i in range(8)) + 'timing setup_s=0.1 dock_and_output_s=1.0\n'
+
+        arm_files = {
+            'cpp': ('-7.5\n', cpp_stderr),
+            'serial': (serial_out.decode(), 'timing setup_s=0.1 dock_and_output_s=1.0\n'),
+            'observed': (serial_out.decode(), rust_stderr),
+        }
+        arm_cmds = {
+            'cpp': [str(cpp_bin), str(tdir), '42', '1', '2', '3', '10', '10', '10', '8', '0'],
+            'serial': [str(ref_bin), str(tdir), *base_flags],
+            'observed': [str(ref_bin), str(tdir), *base_flags, '--trace-prefix'],
+        }
+        for arm in ('cpp', 'serial', 'observed'):
+            out_path = traces / f'{name}.{arm}'
+            err_path = traces / f'{name}.{arm}.stderr'
+            out_path.write_text(arm_files[arm][0])
+            err_path.write_text(arm_files[arm][1])
+            row = dict(
+                target=name,
+                arm=arm,
+                cmd=arm_cmds[arm],
+                returncode=0,
+                stdout_sha=strict_panel.digest(out_path),
+                stderr_sha=strict_panel.digest(err_path),
+            )
+            if arm == 'cpp' and not legacy_cpp_row:
+                row.update(steps_per_chain=eff_steps, chain_calls=chain_call_list)
+            if mutate_attempt:
+                mutate_attempt(name, arm, row, tdir)
+            trace_rows.append(row)
+
+    strict_panel.atomic_json(full / 'plan.json', dict(
+        binary=strict_panel.digest(ref_bin),
+        flags=strict_panel.FLAGS,
+        targets=plan_targets,
+    ))
+    (full / 'attempts.jsonl').write_text('\n'.join(json.dumps(r) for r in full_rows) + '\n')
+    strict_panel.atomic_json(traces / 'plan.json', dict(
+        full=strict_panel.digest(full / 'plan.json'),
+        attempts=strict_panel.digest(full / 'attempts.jsonl'),
+        binary=strict_panel.digest(ref_bin),
+        driver=strict_panel.digest(cpp_bin),
+        mismatches=['mismatch_t'],
+        controls=['control_t'],
+    ))
+    (traces / 'attempts.jsonl').write_text('\n'.join(json.dumps(r) for r in trace_rows) + '\n')
+    return full, traces, steps, calls
 
 
 class TraceAuditTest(unittest.TestCase):
@@ -39,3 +194,137 @@ class TraceAuditTest(unittest.TestCase):
             path.write_text(trace+'unrelated failure\n')
             with self.assertRaises(ValueError):
                 read(path,False,dock_only=True)
+
+    def test_analyze_accepts_valid_run_and_preserves_mismatch_reporting(self):
+        with tempfile.TemporaryDirectory() as d:
+            full, traces, _, calls = _build_fixture(Path(d))
+            targets, chains = analyze(full, traces)
+            by_target = {row['target']: row for row in targets}
+            self.assertEqual(by_target['mismatch_t']['all_ranks_match'], 0)
+            self.assertEqual(by_target['mismatch_t']['divergent_chains'], 1)
+            self.assertEqual(by_target['mismatch_t']['cpp_calls'], 8 * calls + 1)
+            self.assertEqual(by_target['mismatch_t']['rust_calls'], 8 * calls)
+            self.assertTrue(by_target['mismatch_t']['cpp_scores_match_wheel'])
+            self.assertEqual(by_target['control_t']['all_ranks_match'], 1)
+            self.assertEqual(by_target['control_t']['divergent_chains'], 0)
+            self.assertEqual(by_target['control_t']['cpp_calls'], 8 * calls)
+            mismatch_c0 = next(c for c in chains if c['target'] == 'mismatch_t' and c['chain'] == 0)
+            self.assertEqual((mismatch_c0['stage'], mismatch_c0['proposal']), ('hunt', 2))
+            self.assertEqual(mismatch_c0['cpp_calls'], 7)
+            self.assertEqual(mismatch_c0['rust_calls'], 6)
+            control_stages = {c['stage'] for c in chains if c['target'] == 'control_t'}
+            self.assertEqual(control_stages, {'no-observed-prefix-difference'})
+
+    def test_analyze_rejects_failed_receipt_including_error_with_zero_returncode(self):
+        for arm in ('cpp', 'serial', 'observed'):
+            with self.subTest(arm=arm), tempfile.TemporaryDirectory() as d:
+                def add_error(name, a, row, _tdir):
+                    if name == 'control_t' and a == arm:
+                        row['error'] = 'post-run validation failed'
+                full, traces, _, _ = _build_fixture(Path(d), mutate_attempt=add_error)
+                with self.assertRaises(ValueError):
+                    analyze(full, traces)
+
+        for code in (False, 3):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as d:
+                full, traces, _, _ = _build_fixture(
+                    Path(d), mutate_full=lambda name, row: row.update(returncode=code))
+                with self.assertRaises(ValueError):
+                    analyze(full, traces)
+
+        with self.subTest(case='failed_full_receipt'), tempfile.TemporaryDirectory() as d:
+            def fail_full(name, row):
+                if name == 'control_t':
+                    row['error'] = 'full failure'
+            full, traces, _, _ = _build_fixture(Path(d), mutate_full=fail_full)
+            with self.assertRaises(ValueError):
+                analyze(full, traces)
+
+    def test_analyze_revalidates_cpp_log_and_compares_reported_counters(self):
+        with self.subTest(case='legacy_missing_both_valid_log'), tempfile.TemporaryDirectory() as d:
+            full, traces, _, _ = _build_fixture(Path(d), legacy_cpp_row=True)
+            targets, _ = analyze(full, traces)
+            self.assertEqual(len(targets), 2)
+
+        with self.subTest(case='legacy_missing_both_short_schedule'), tempfile.TemporaryDirectory() as d:
+            full, traces, _, _ = _build_fixture(Path(d), legacy_cpp_row=True, cpp_steps_override=16)
+            with self.assertRaises(ValueError):
+                analyze(full, traces)
+
+        with self.subTest(case='modern_row_with_short_schedule_log'), tempfile.TemporaryDirectory() as d:
+            full, traces, _, _ = _build_fixture(Path(d), cpp_steps_override=16)
+            with self.assertRaises(ValueError):
+                analyze(full, traces)
+
+        for drop_key in ('steps_per_chain', 'chain_calls'):
+            with self.subTest(case=f'partial_missing_{drop_key}'), tempfile.TemporaryDirectory() as d:
+                def drop(name, arm, row, _tdir):
+                    if name == 'control_t' and arm == 'cpp':
+                        del row[drop_key]
+                full, traces, _, _ = _build_fixture(Path(d), mutate_attempt=drop)
+                with self.assertRaises(ValueError):
+                    analyze(full, traces)
+
+        with self.subTest(case='mismatched_steps_per_chain'), tempfile.TemporaryDirectory() as d:
+            def bad_steps(name, arm, row, _tdir):
+                if name == 'control_t' and arm == 'cpp':
+                    row['steps_per_chain'] += 1
+            full, traces, _, _ = _build_fixture(Path(d), mutate_attempt=bad_steps)
+            with self.assertRaises(ValueError):
+                analyze(full, traces)
+
+        with self.subTest(case='mismatched_chain_calls'), tempfile.TemporaryDirectory() as d:
+            def bad_calls(name, arm, row, _tdir):
+                if name == 'control_t' and arm == 'cpp':
+                    row['chain_calls'][0] += 1
+                    row['chain_calls'][1] -= 1
+            full, traces, _, _ = _build_fixture(Path(d), mutate_attempt=bad_calls)
+            with self.assertRaises(ValueError):
+                analyze(full, traces)
+
+    def test_analyze_binds_ligand_inputs_and_commands_to_planned_source(self):
+        with self.subTest(case='drifted_ligand_input'), tempfile.TemporaryDirectory() as d:
+            full, traces, _, _ = _build_fixture(Path(d))
+            (Path(d) / 'control_t' / 'ligand.pdbqt').write_text(_ligand_text() + 'REMARK drift\n')
+            with self.assertRaises(ValueError):
+                analyze(full, traces)
+
+        with self.subTest(case='drifted_serial_cmd_dir'), tempfile.TemporaryDirectory() as d:
+            def bad_serial_dir(name, arm, row, _tdir):
+                if name == 'control_t' and arm == 'serial':
+                    row['cmd'][1] = str(Path(d) / 'mismatch_t')
+            full, traces, _, _ = _build_fixture(Path(d), mutate_attempt=bad_serial_dir)
+            with self.assertRaises(ValueError):
+                analyze(full, traces)
+
+        with self.subTest(case='drifted_serial_cmd_flags'), tempfile.TemporaryDirectory() as d:
+            def bad_serial_flags(name, arm, row, _tdir):
+                if name == 'control_t' and arm == 'serial':
+                    row['cmd'].extend(['--cpu-workers', '8'])
+            full, traces, _, _ = _build_fixture(Path(d), mutate_attempt=bad_serial_flags)
+            with self.assertRaises(ValueError):
+                analyze(full, traces)
+
+        with self.subTest(case='drifted_observed_cmd'), tempfile.TemporaryDirectory() as d:
+            def bad_observed(name, arm, row, _tdir):
+                if name == 'control_t' and arm == 'observed':
+                    row['cmd'].pop()
+            full, traces, _, _ = _build_fixture(Path(d), mutate_attempt=bad_observed)
+            with self.assertRaises(ValueError):
+                analyze(full, traces)
+
+        with self.subTest(case='drifted_observed_binary'), tempfile.TemporaryDirectory() as d:
+            def bad_observed_bin(name, arm, row, _tdir):
+                if name == 'control_t' and arm == 'observed':
+                    row['cmd'][0] = str(Path(d) / 'other_ref_bin')
+            full, traces, _, _ = _build_fixture(Path(d), mutate_attempt=bad_observed_bin)
+            with self.assertRaises(ValueError):
+                analyze(full, traces)
+
+        with self.subTest(case='drifted_cpp_cmd'), tempfile.TemporaryDirectory() as d:
+            def bad_cpp(name, arm, row, _tdir):
+                if name == 'control_t' and arm == 'cpp':
+                    row['cmd'][-1] = '16'
+            full, traces, _, _ = _build_fixture(Path(d), mutate_attempt=bad_cpp)
+            with self.assertRaises(ValueError):
+                analyze(full, traces)

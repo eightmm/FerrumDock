@@ -6,8 +6,9 @@ import json
 from pathlib import Path
 import re
 
-from strict_panel import atomic_json, digest, require, parse_poses
-from vina127_trace import read, pose_delta
+from strict_panel import FLAGS, atomic_json, check_inputs, digest, parse_poses, require
+from strict_traces import cpp_effort
+from vina127_trace import pose_delta, read
 
 
 def first_difference(cpp, rust, *, exact=False):
@@ -33,29 +34,72 @@ def analyze(full, traces):
     plan = json.loads((traces/'plan.json').read_text())
     original = json.loads((full/'plan.json').read_text())
     require(plan['full']==digest(full/'plan.json') and plan['attempts']==digest(full/'attempts.jsonl')
-            and plan['binary']==original['binary'], 'full run drift')
-    refs = {x['target']:x for x in map(json.loads,(full/'attempts.jsonl').read_text().splitlines())}
+            and plan['binary']==original['binary'] and original.get('flags')==FLAGS, 'full run drift')
+    ref_rows = list(map(json.loads,(full/'attempts.jsonl').read_text().splitlines()))
+    refs = {x['target']:x for x in ref_rows}
+    require(refs and len(ref_rows)==len(refs) and refs.keys()==original['targets'].keys(),
+            'missing or duplicate full run target')
+    require(all(r.get('status')=='completed' and 'error' not in r
+                and type(r.get('returncode')) is int and r['returncode']==0
+                for r in refs.values()), 'failed full run')
     require(plan['mismatches']==sorted(k for k,r in refs.items() if not r['all_match']) and
             plan['controls']==sorted(k for k,r in refs.items() if r['all_match'])[:4], 'roster drift')
     keys = plan['mismatches']+plan['controls']
     attempts = list(map(json.loads,(traces/'attempts.jsonl').read_text().splitlines()))
     require(Counter((a['target'],a['arm']) for a in attempts)==Counter((t,k) for t in keys
             for k in ('cpp','serial','observed')), 'wrong attempts')
+    by_arm = {}
     for row in attempts:
         path = traces/(row['target']+'.'+row['arm'])
-        require(row['returncode']==0 and digest(path)==row['stdout_sha']
+        require('error' not in row and type(row.get('returncode')) is int and row['returncode']==0
+                and 'stdout_sha' in row and 'stderr_sha' in row
+                and digest(path)==row['stdout_sha']
                 and digest(Path(str(path)+'.stderr'))==row['stderr_sha'], 'failed or changed trace')
+        by_arm[(row['target'],row['arm'])] = row
+    base = FLAGS.copy()
+    index = base.index('--cpu-workers')
+    del base[index:index+2]
     chains, targets = [], []
+    ref_bins, cpp_bins = set(), set()
     for t in keys:
         first = len(chains)
         parallel = full/f'{t}.stdout'
         reference = original['targets'][t]
         require(digest(parallel)==refs[t]['sha'] and digest(reference['reference'])==reference['wheel_sha'], 'reference drift')
+        folder = Path(reference['directory'])
+        check_inputs(folder, reference['inputs'])
+        box = json.loads((folder/'box.json').read_text())
+        require(isinstance(box, dict) and isinstance(box.get('center'), list) and isinstance(box.get('size'), list)
+                and len(box['center'])==len(box['size'])==3, f'{t}: invalid box')
+        expected_args = {
+            'cpp': [str(folder), '42', *map(str, box['center']+box['size']), '8', '0'],
+            'serial': [str(folder), *base],
+            'observed': [str(folder), *base, '--trace-prefix'],
+        }
+        for arm, expected in expected_args.items():
+            cmd = by_arm[(t, arm)].get('cmd')
+            require(isinstance(cmd, list) and len(cmd)>=1 and isinstance(cmd[0], str) and bool(cmd[0])
+                    and cmd[1:]==expected, f'{t}: {arm} command drift')
+        ref_bins.update((by_arm[(t, 'serial')]['cmd'][0], by_arm[(t, 'observed')]['cmd'][0]))
+        cpp_bins.add(by_arm[(t, 'cpp')]['cmd'][0])
         plain = (traces/f'{t}.serial').read_bytes()
         observed = (traces/f'{t}.observed').read_bytes()
         require(plain==observed, f'{t}: trace changes Rust output')
         require(parallel.read_bytes().replace(b'cpu_workers=8\n',b'',1)==plain, f'{t}: parallel output drift')
-        cpp, calls = read(traces/f'{t}.cpp.stderr',True)
+        cpp_log = traces/f'{t}.cpp.stderr'
+        effort = cpp_effort(cpp_log, folder/'ligand.pdbqt')
+        cpp_row = by_arm[(t, 'cpp')]
+        has_steps, has_calls = 'steps_per_chain' in cpp_row, 'chain_calls' in cpp_row
+        require(has_steps==has_calls, f'{t}: incomplete C++ effort receipt')
+        if has_steps:
+            require(type(cpp_row['steps_per_chain']) is int
+                    and cpp_row['steps_per_chain']==effort['steps_per_chain']
+                    and isinstance(cpp_row['chain_calls'], list)
+                    and all(type(c) is int for c in cpp_row['chain_calls'])
+                    and cpp_row['chain_calls']==effort['chain_calls'],
+                    f'{t}: C++ effort receipt mismatch')
+        cpp, calls = read(cpp_log, True)
+        require(calls==sum(effort['chain_calls']), f'{t}: C++ call total drift')
         rust, _ = read(traces/f'{t}.observed.stderr',False,dock_only=True)
         require(len(cpp)==len(rust)==8,'missing chain')
         for i, (left,right) in enumerate(zip(cpp,rust,strict=True)):
@@ -68,6 +112,7 @@ def analyze(full, traces):
             parallel_exact=True,cpp_calls=calls,rust_calls=refs[t]['work']['search_calls'],
             cpp_scores_match_wheel=len(scores)==len(wheel) and all(abs(a-b)<=0.00050001 for a,b in zip(scores,wheel)),
             divergent_chains=sum('event' in c for c in chains[first:])))
+    require(len(ref_bins)<=1 and len(cpp_bins)<=1, 'mixed trace binaries')
     return targets,chains
 
 
