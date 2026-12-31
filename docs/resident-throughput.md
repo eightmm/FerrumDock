@@ -186,6 +186,15 @@ paired +6.37% [−5.61%, +14.19%], 7/10 wins, range −29.50% to +14.99%.
 All 20,256 stored task signatures matched. There was no dedicated warmup.
 The isolated four-fixture kernel win did not establish a screening gain.
 
+`rsc8-live1` repeated that isolated staged comparison at depth 8 (reuse
+still off). The 64 ABBA pilot was +2.23%. At 1k, 41.26 → 43.50/s
+(24.24 → 22.99 ms/task), paired +5.32% [+4.07%, +5.93%], 10/10 wins,
+range +0.47% to +9.15%. Snapshot wait fell 14.61% paired. All 20,256
+records matched on actual effort, stored poses and artifact hashes. No
+dedicated warmup. This clears the 1k comparison for a larger experiment,
+not for promotion. Neither staged comparison is against the reuse-on
+100k control; do not add these gains or extrapolate its throughput.
+
 `torsion-jan-audit1`: compile-only staged probes failed the cross-target
 resource gate. Outlining the serial fallback reduced evaluator spill loads
 56 → 52 B on sm_120 but increased entry spill loads/stores on sm_75/89.
