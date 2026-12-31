@@ -3650,6 +3650,86 @@ fn resident_extraction_keeps_first_winner_across_feasibility_and_clustering() {
 }
 
 #[test]
+fn resident_extraction_isolates_tasks_and_decodes_current_after_infeasible_best() {
+    let prepared = PreparedDock::prepare(&cpu_3ptb_args(9, BudgetValue::Explicit(48))).unwrap();
+    let pivot = prepared.system.kinematics.pivot_ref();
+    let task = ResidentTask::from(&prepared);
+    let decode = |s: &fd_cuda::McChainSnapshot, source, id, chain_id| {
+        resident_snapshot_candidate(task, s, source, pivot, 1e-4, id, chain_id).unwrap()
+    };
+    let prior = |dx: f32, energy: f32, id: u64, chain_id: usize| {
+        let mut s = extraction_snapshot(&prepared, energy, true);
+        s.best_pose.translation[0] = dx;
+        decode(&s, SnapshotPose::Best, id, chain_id)
+    };
+    let snap = |best_e, feasible, step, best_dx, cur_dx, cur_e, accepted, prop| {
+        let mut s = extraction_snapshot(&prepared, best_e, feasible);
+        s.best_pose.translation[0] = best_dx;
+        s.cur_pose.translation[0] = cur_dx;
+        s.state.best_step = step;
+        s.state.initialized = 1;
+        s.state.proposal_index = prop;
+        s.state.proposals_accepted_mc = accepted;
+        s.state.cur_total_energy = cur_e;
+        s.state.cur_inter_energy = cur_e;
+        s
+    };
+
+    let p0 = prior(-1.5, -1.0, 1, 0);
+    let mut p0_best = p0.clone();
+    p0_best.energy.search_objective = -2.0;
+    let (p1_a, p1_b) = (prior(-1.0, -4.0, 2, 0), prior(-0.5, -1.5, 3, 1));
+    let (key0, key1) = ((3u32, (-5.0_f32).to_bits()), (4u32, (-3.0_f32).to_bits()));
+
+    // Task 0 chain 0: improving infeasible best + accepted feasible current with same pose bits.
+    // Task 0 chain 1: seen key and unchanged accept count; task 1 swaps key/accept outcomes.
+    let chains = [
+        snap(-5.0, false, key0.0, 0.75, 0.75, -5.0, 3, 6),
+        snap(-3.0, true, key1.0, 1.25, 1.5, -6.0, 1, 5),
+        snap(-5.0, false, key0.0, 0.75, 0.75, -9.0, 4, 6),
+        snap(-3.0, true, key1.0, 1.25, 1.75, -4.0, 1, 9),
+    ];
+    assert!(same_pose_bits(&chains[0].cur_pose, &chains[0].best_pose));
+
+    let mut pools = [vec![p0.clone()], vec![p1_a.clone(), p1_b.clone()]];
+    let mut bests = [Some(p0_best), Some(p1_a.clone())];
+    let mut next_ids = [10u64, 100u64];
+    let mut prev_accepts = [vec![2u32, 1], vec![4u32, 0]];
+    let mut prev_best_keys = [vec![None, Some(key1)], vec![Some(key0), None]];
+
+    extract_resident_chunk_candidates(
+        &[task, task],
+        2,
+        pivot,
+        1e-4,
+        1,
+        &chains,
+        &mut pools,
+        &mut bests,
+        &mut next_ids,
+        &mut prev_accepts,
+        &mut prev_best_keys,
+    )
+    .unwrap();
+
+    let t0_best = decode(&chains[0], SnapshotPose::Best, 10, 0);
+    let t0_cur = decode(&chains[0], SnapshotPose::Current(None), 11, 0);
+    let t1_best = decode(&chains[3], SnapshotPose::Best, 100, 1);
+    let t1_cur = decode(&chains[3], SnapshotPose::Current(None), 101, 1);
+    assert!(!t0_best.feasible && t0_cur.feasible);
+    assert_ne!(t0_cur.pose.translation, p0.pose.translation);
+    assert_eq!(pools[0], [p0, t0_cur]);
+    assert_eq!(pools[1], [p1_a.clone(), p1_b, t1_best, t1_cur]);
+    assert_eq!(bests, [Some(t0_best), Some(p1_a)]);
+    assert_eq!(next_ids, [12, 102]);
+    assert_eq!(prev_accepts, [vec![3, 1], vec![4, 1]]);
+    assert_eq!(
+        prev_best_keys,
+        [vec![Some(key0), Some(key1)], vec![Some(key0), Some(key1)]]
+    );
+}
+
+#[test]
 #[ignore = "CPU extraction microbenchmark, run with --release --ignored --nocapture"]
 fn benchmark_resident_chunk_extraction() {
     use std::hint::black_box;
