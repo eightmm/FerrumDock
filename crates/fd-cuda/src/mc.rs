@@ -948,6 +948,7 @@ fn desc_staging_capacity(
 /// Buffers only the ordered policy reads; bound together or not at all.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 struct OrderedBuffers {
+    staged_only: bool,
     // Experimental deferred ordered pair-gradient staging.
     pair_stage: crate::CudaBuffer<f32>,
     // [`torsion_plan`] of the bound ligand, rewritten on every rebind.
@@ -963,6 +964,26 @@ impl Drop for GpuMcWorkspace {
             cuda.stream.drain();
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum McStorage {
+    Ordinary,
+    Ordered,
+    StagedOpt00,
+}
+
+/// K3a uses shared coordinates and gradients for the entire small-atom
+/// bucket. Keep distinct addressable buffers for the unchanged kernel ABI.
+pub(crate) fn mc_atom_scratch(chains: usize, atoms: usize, staged_opt00: bool) -> Option<usize> {
+    let full = chains.checked_mul(atoms)?;
+    Some(
+        if staged_opt00 && (1..=64).contains(&atoms) && chains != 0 {
+            1
+        } else {
+            full
+        },
+    )
 }
 
 impl GpuMcWorkspace {
@@ -1018,6 +1039,56 @@ impl GpuMcWorkspace {
             .checked_add(u64::try_from(stage.checked_add(plan)?).ok()?)
     }
 
+    /// Requested device bytes for [`Self::new_staged_opt00`]. Use the
+    /// bucket capacity, not the first ligand, when reserving for reuse.
+    pub fn estimate_staged_opt00_bytes(
+        chains: usize,
+        atoms: usize,
+        torsions: usize,
+        moving: usize,
+        pairs: usize,
+    ) -> Option<u64> {
+        let full =
+            Self::estimate_ordered_workspace_device_bytes(chains, atoms, torsions, moving, pairs)?;
+        let unused = mc_atom_scratch(chains, atoms, false)?
+            .checked_sub(mc_atom_scratch(chains, atoms, true)?)?;
+        full.checked_sub(
+            u64::try_from(unused.checked_mul(2 * std::mem::size_of::<FdVec3F32>())?).ok()?,
+        )
+    }
+
+    /// Experimental staged Vina OPT00 workspace. Small buckets reserve no
+    /// per-chain global atom scratch; use only with staged ordered launches.
+    /// Other entry points still require full spans in the checked driver.
+    pub fn new_staged_opt00(
+        grid: &GpuReceptorGrid,
+        ligand: &LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+        max_chains: usize,
+        capacity: Option<[usize; 4]>,
+    ) -> Result<Self, CudaError> {
+        let policy = McWarpPolicy::parse(std::env::var_os(MC_WARPS_ENV).as_deref())?;
+        if grid.profile() != CudaScoringProfile::Vina
+            || !matches!(
+                policy,
+                McWarpPolicy::Auto | McWarpPolicy::Fixed(McChunkMode::Warp4)
+            )
+        {
+            return Err(CudaError::InvalidInput(
+                "staged OPT00 requires Vina and auto or four warps",
+            ));
+        }
+        Self::with_warp_policy_and_ordered(
+            grid,
+            ligand,
+            weights,
+            max_chains,
+            policy,
+            McStorage::StagedOpt00,
+            capacity,
+        )
+    }
+
     /// [`Self::new_rust`] with the deferred ordered pair-gradient staging and
     /// torsion plan preallocated, for [`Self::launch_staged_ordered_chunk`]. An allocation
     /// failure is returned; there is no unstaged substitute.
@@ -1034,7 +1105,7 @@ impl GpuMcWorkspace {
             weights,
             max_chains,
             warp_policy,
-            true,
+            McStorage::Ordered,
             None,
         )
     }
@@ -1056,7 +1127,7 @@ impl GpuMcWorkspace {
             weights,
             max_chains,
             warp_policy,
-            true,
+            McStorage::Ordered,
             Some(capacity),
         )
     }
@@ -1089,7 +1160,7 @@ impl GpuMcWorkspace {
             weights,
             max_chains,
             warp_policy,
-            false,
+            McStorage::Ordinary,
             None,
         )
     }
@@ -1107,7 +1178,7 @@ impl GpuMcWorkspace {
             weights,
             max_chains,
             warp_policy,
-            false,
+            McStorage::Ordinary,
             None,
         )
     }
@@ -1118,7 +1189,7 @@ impl GpuMcWorkspace {
         weights: FdVinaWeightsF32,
         max_chains: usize,
         warp_policy: McWarpPolicy,
-        with_ordered: bool,
+        storage: McStorage,
         capacity_override: Option<[usize; 4]>,
     ) -> Result<Self, CudaError> {
         ligand.validate()?;
@@ -1175,9 +1246,9 @@ impl GpuMcWorkspace {
             let dim = 6usize
                 .checked_add(cap_torsions)
                 .ok_or(CudaError::InvalidInput("dimension overflow"))?;
-            let atom_work = max_chains
-                .checked_mul(cap_atoms)
-                .ok_or(CudaError::InvalidInput("atom workspace overflow"))?;
+            let atom_work =
+                mc_atom_scratch(max_chains, cap_atoms, storage == McStorage::StagedOpt00)
+                    .ok_or(CudaError::InvalidInput("atom workspace overflow"))?;
             let _ = u32::try_from(atom_work)
                 .map_err(|_| CudaError::InvalidInput("atom workspace > u32"))?;
             let tor_work = max_chains
@@ -1191,7 +1262,7 @@ impl GpuMcWorkspace {
                 .and_then(|n| n.checked_mul(max_chains))
                 .ok_or(CudaError::InvalidInput("hessian workspace overflow"))?;
 
-            let ordered_plan = if with_ordered {
+            let ordered_plan = if storage != McStorage::Ordinary {
                 let elements = ordered_pair_stage_elements(max_chains, cap_pairs)
                     .ok_or(CudaError::InvalidInput("pair stage workspace overflow"))?;
                 let words = torsion_plan_words(cap_torsions, cap_moving)
@@ -1218,6 +1289,7 @@ impl GpuMcWorkspace {
             let ordered = match ordered_plan {
                 Some((elements, words, plan)) => Some((
                     OrderedBuffers {
+                        staged_only: storage == McStorage::StagedOpt00,
                         pair_stage: crate::CudaBuffer::alloc(Arc::clone(&context), elements)?,
                         torsion_plan: crate::CudaBuffer::alloc(Arc::clone(&context), words)?,
                     },
@@ -1961,6 +2033,15 @@ impl GpuMcWorkspace {
             // Only the ordered OPT-00 policy reads the ordered buffers, so only
             // that launch leases them to the stream.
             let ordered_pairs = warp4_flags.is_some_and(|f| f & ORDERED_PAIR_FLAG != 0);
+            if cuda.ordered.as_ref().is_some_and(|o| o.staged_only)
+                && (!ordered_pairs
+                    || options.optimizer != CudaLocalOptimizerVariant::Opt00Bfgs
+                    || self.profile != CudaScoringProfile::Vina)
+            {
+                return Err(CudaError::InvalidInput(
+                    "compact workspace requires staged Vina OPT00",
+                ));
+            }
             cuda.kernel.select(if let Some(flags) = warp4_flags {
                 if cuda.repulsion.is_some()
                     || cuda.exchange.is_some()
@@ -2849,6 +2930,36 @@ mod tests {
                 "chains={chains} pairs={pairs} staging coverage: {writes:?}"
             );
         }
+    }
+
+    #[test]
+    fn staged_scratch_tracks_capacity_and_only_skips_shared_atoms() {
+        for atoms in [1, 32, 63, 64, 65, 128] {
+            for chains in [1, 7, 1024] {
+                let full = GpuMcWorkspace::estimate_ordered_workspace_device_bytes(
+                    chains, atoms, 8, 42, 96,
+                )
+                .unwrap();
+                let compact =
+                    GpuMcWorkspace::estimate_staged_opt00_bytes(chains, atoms, 8, 42, 96).unwrap();
+                let saved = if atoms <= 64 {
+                    (chains * atoms - 1) * 32
+                } else {
+                    0
+                };
+                assert_eq!(full - compact, saved as u64);
+                assert_eq!(mc_atom_scratch(chains, atoms, false), Some(chains * atoms));
+                assert_eq!(
+                    mc_atom_scratch(chains, atoms, true),
+                    Some(if atoms <= 64 { 1 } else { chains * atoms })
+                );
+            }
+        }
+        assert_eq!(mc_atom_scratch(usize::MAX, 64, true), None);
+        assert_eq!(
+            GpuMcWorkspace::estimate_staged_opt00_bytes(usize::MAX, 64, 0, 0, 0),
+            None
+        );
     }
 
     #[test]

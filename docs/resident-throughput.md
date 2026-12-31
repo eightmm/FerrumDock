@@ -127,6 +127,20 @@ the same 42 archives verified 153,084 frames. A separate historical
 (peak 32 open tasks, 300,000 stored poses, 204,467,451,175 evaluations).
 No runtime or timing change.
 
+**Experimental K3a scratch capacity.** `GpuMcWorkspace::new_staged_opt00`
+uses the existing Warp4Opt00 kernel, not a new ABI. At bucket capacities
+1–64 atoms it allocates two distinct one-vector placeholders for the unused
+global coordinate and gradient buffers. The entry uses per-warp dynamic
+shared memory for these arrays. The driver still requires full global spans
+for other entries and larger actual atom counts. Buckets over 64 always keep
+full storage, even if their first ligand is smaller. Rebinding cannot enlarge
+the bucket. `estimate_staged_opt00_bytes` reflects the requested payload:
+1024 chains at capacity 64 save 2,097,120 bytes per workspace vs ordinary
+staging. This is arithmetic, not observed free VRAM or a speed measurement.
+CPU boundary and overflow tests passed. The CR07 full-chain comparison
+includes compact initialization and rebind. Live parity is required before
+routing screen through it; the general constructor stays unchanged.
+
 **Prelaunch memory recovery.** Continuous admission may reserve spare
 capacity for a future ligand. If the fresh constructor reports only
 `cuMemAlloc_v2` code 2 and there are retired/idle workspaces or a smaller

@@ -647,6 +647,16 @@ fn live_ordered_pair_gradient_tail_replay_and_cpu_endpoints() {
             .unwrap();
         init(&mut staged);
         assert_eq!(full.chains, staged_run(&mut staged, opts).chains);
+        let mut compact =
+            GpuMcWorkspace::new_staged_opt00(&fx.gpu_grid, &fx.lig_desc, weights, 9, None).unwrap();
+        init(&mut compact);
+        assert!(compact.launch_chunk(&fx.gpu_grid, opts).is_err());
+        assert_eq!(full.chains, staged_run(&mut compact, opts).chains);
+        let mut rebound = compact
+            .rebind_ligand(&fx.gpu_grid, &fx.lig_desc, weights, 9)
+            .unwrap();
+        init(&mut rebound);
+        assert_eq!(full.chains, staged_run(&mut rebound, opts).chains);
         assert!(full.chains.iter().any(|s| s.state.has_best != 0));
         assert_resident_scores(
             PreparedGridEvaluator::new(&system, &cpu_grid).unwrap(),

@@ -5279,9 +5279,15 @@ mod linux {
             let dim = 6usize
                 .checked_add(num_torsions as usize)
                 .ok_or(CudaError::InvalidInput("mc dimension overflow"))?;
-            let atom_work = (num_atoms as usize)
-                .checked_mul(num_chains as usize)
-                .ok_or(CudaError::InvalidInput("mc atom work overflow"))?;
+            let geometry = self.mode.geometry(num_atoms, num_chains)?;
+            // Only the checked K3a specialization with its full dynamic
+            // shared layout can use the two one-element ABI placeholders.
+            let atom_work = crate::mc::mc_atom_scratch(
+                num_chains as usize,
+                num_atoms as usize,
+                self.mode == McChunkMode::Warp4Opt00 && geometry.shared_bytes != 0,
+            )
+            .ok_or(CudaError::InvalidInput("mc atom work overflow"))?;
             let tor_work = (num_torsions as usize)
                 .checked_mul(num_chains as usize)
                 .ok_or(CudaError::InvalidInput("mc torsion work overflow"))?;
@@ -5454,7 +5460,6 @@ mod linux {
                     ));
                 }
             }
-            let geometry = self.mode.geometry(num_atoms, num_chains)?;
             context.set_current()?;
             let (
                 mut p_grid,
