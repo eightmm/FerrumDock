@@ -2,6 +2,24 @@
 
 Scope: Linux NVIDIA, native FP32 Vina, ordered resident independent MC, OPT00 dense BFGS/Armijo. Not the FP64 Vina reference. No change to scoring, chains, iteration caps, accepted step order, seeds, clustering, ranking or output precision. Do not promote the experimental ordered path to the default. Scale ceiling: 100,000 unique ligands.
 
+## Exact axis reuse in candidate geometry (2026-12-31)
+
+The FP64 tree transform can reuse the reference origin and normalized axis
+only when **both** endpoint frames still return reference coordinates exactly.
+This includes inherited identity after zero torsions. If either endpoint has
+moved, recompute the transformed axis as before. This is not the approximate
+`apply_pose_fast` path. A regression compares every coordinate bit with cache
+reuse compiled out; an unconditional-reuse mutation failed that test.
+
+CPU pilot against `ea84dd7d`: first 1,000 prepared library rows, 64 synthetic
+poses each, every XYZ bit matched before timing. Rust 1.100.1 optimized,
+CPU 6, two repetitions of the same cases, ten pairs each, alternating
+ABBA/BAAB blocks. Median time per isolated transform was 503 → 445 and
+504 → 444 ns (paired −11.55% and −11.88%). On the 262 rows with at least
+eight active torsions the corresponding paired changes were −8.74% and
+−8.64%. Preallocated outputs, no candidate allocation, clustering, GPU or
+publication. These are not end-to-end docking speedups.
+
 ## Bounded retirement and actual work (2026-12-31)
 
 Same four-receptor ordered 1k workload as below. Each comparison used five

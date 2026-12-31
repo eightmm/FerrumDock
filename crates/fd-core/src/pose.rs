@@ -921,9 +921,13 @@ impl MolecularKinematics {
     pub fn apply_pose(&self, pose: &Pose, out_coords: &mut [Vec3]) -> Result<(), EvalError> {
         let result = match &self.tree {
             None => return self.apply_pose_reference(pose, out_coords),
-            Some(t) if self.joints.len() < 8 => self.apply_pose_tree::<9>(t, pose, out_coords),
-            Some(t) if self.joints.len() < 24 => self.apply_pose_tree::<25>(t, pose, out_coords),
-            Some(t) => self.apply_pose_tree::<{ TREE_MAX_JOINTS + 1 }>(t, pose, out_coords),
+            Some(t) if self.joints.len() < 8 => {
+                self.apply_pose_tree::<9, true>(t, pose, out_coords)
+            }
+            Some(t) if self.joints.len() < 24 => {
+                self.apply_pose_tree::<25, true>(t, pose, out_coords)
+            }
+            Some(t) => self.apply_pose_tree::<{ TREE_MAX_JOINTS + 1 }, true>(t, pose, out_coords),
         };
         // Composed transforms can overflow for coordinates near `f64::MAX`
         // where the sequential rotations stay finite; the reference path then
@@ -958,7 +962,7 @@ impl MolecularKinematics {
         }
     }
 
-    fn apply_pose_tree<const SLOTS: usize>(
+    fn apply_pose_tree<const SLOTS: usize, const CACHE_AXES: bool>(
         &self,
         tree: &FragmentTree,
         pose: &Pose,
@@ -968,14 +972,14 @@ impl MolecularKinematics {
         dimension(self.joints.len(), pose.torsions.len())?;
         dimension(self.reference_coords.len(), out_coords.len())?;
         let n = self.joints.len();
-        // Position of an axis atom just before joint `k` acts: an atom owned
+        // Frame of an axis atom just before joint `k` acts: an atom owned
         // by `k` itself still sits in the enclosing fragment's frame.
-        let before = |cum: &[ExactAffine], k: usize, a: usize| {
+        let before = |k: usize, a: usize| {
             let owner = match tree.owner[a] {
                 o if o as usize == k => tree.enclosing[k],
                 o => o,
             };
-            cum[owner as usize].apply(self.reference_coords[a])
+            owner as usize
         };
         // `cum[k]` is the torsion-only transform of fragment `k`; `cum[n]` is
         // the root body and stays the identity.
@@ -985,8 +989,17 @@ impl MolecularKinematics {
             cum[k] = if angle == 0.0 {
                 base
             } else {
-                let o = before(&cum, k, j.child_atom);
-                let u = (o - before(&cum, k, j.parent_atom)).try_normalize(1e-6)?;
+                let child = &cum[before(k, j.child_atom)];
+                let parent = &cum[before(k, j.parent_atom)];
+                let (u, o) = if CACHE_AXES && child.identity && parent.identity {
+                    // Identity returns reference coordinates bit-for-bit. The
+                    // cached axis uses the same normalization as the branch below.
+                    tree.local_axes[k]
+                } else {
+                    let o = child.apply(self.reference_coords[j.child_atom]);
+                    let p = parent.apply(self.reference_coords[j.parent_atom]);
+                    ((o - p).try_normalize(1e-6)?, o)
+                };
                 let (s, c) = angle.sin_cos();
                 base.rotated_about(&axis_angle_matrix(u, s, c), o)
             };
@@ -1567,6 +1580,53 @@ mod fragment_tree_tests {
                 (a - b).abs() <= 1e-11 * (1.0 + b.abs()),
                 "dof {i}: {a} vs {b}"
             );
+        }
+    }
+
+    #[test]
+    fn cached_axis_matches_recomputed_tree_bits() {
+        // The sequential reference agrees only to roundoff. Compare against
+        // the exact same tree composition with axis reuse compiled out.
+        let mut rng = Lcg(0x51de);
+        for n in [1, 7, 8, 23, 24, 64] {
+            for deep in [false, true] {
+                let original = random_molecule(&mut rng, n + 1, 1.0, deep);
+                let mut coords = original.reference_coords;
+                coords[0].x = -0.0;
+                let k =
+                    MolecularKinematics::new(coords, original.pivot_ref, original.joints).unwrap();
+                let tree = k.tree.as_ref().unwrap();
+                let mut actual = vec![Vec3::ZERO; n + 1];
+                let mut expected = actual.clone();
+                for parent in [-0.0, 1e-300, -PI, PI, 0.73] {
+                    for rigid in [false, true] {
+                        let mut pose = if rigid {
+                            random_pose(&mut rng, &k, 0)
+                        } else {
+                            Pose::identity(n)
+                        };
+                        pose.torsions.fill(0.37);
+                        for a in pose.torsions.iter_mut().step_by(2) {
+                            *a = parent;
+                        }
+                        k.apply_pose(&pose, &mut actual).unwrap();
+                        k.apply_pose_tree::<{ TREE_MAX_JOINTS + 1 }, false>(
+                            tree,
+                            &pose,
+                            &mut expected,
+                        )
+                        .unwrap();
+                        let bits = |v: &Vec3| [v.x, v.y, v.z].map(f64::to_bits);
+                        for (a, b) in actual.iter().zip(&expected) {
+                            assert_eq!(
+                                bits(a),
+                                bits(b),
+                                "n={n} deep={deep} parent={parent} rigid={rigid}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
