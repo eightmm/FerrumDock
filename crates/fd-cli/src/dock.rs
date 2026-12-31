@@ -5504,8 +5504,11 @@ impl PreparedDock {
                 .last_result
                 .as_ref()
                 .expect("at least one resident MC chunk executed");
+            // This terminal step consumes every archive, even on audit error.
+            // A second call must not silently report a set of empty pools.
+            assert_eq!(slot.pools.len(), c_tasks);
             let mut out = Vec::with_capacity(c_tasks);
-            for t_idx in 0..c_tasks {
+            for (t_idx, mut archive) in std::mem::take(&mut slot.pools).into_iter().enumerate() {
                 let task = slot.sc.tasks[t_idx];
                 let tcfg = task.config;
                 let slice = &final_result.chains[t_idx * num_chains..(t_idx + 1) * num_chains];
@@ -5524,11 +5527,11 @@ impl PreparedDock {
                             slot.sc.pivot,
                             slot.sc.options.feasibility_tolerance,
                             first_id,
-                            &mut slot.pools[t_idx],
+                            &mut archive,
                         )
                     });
                     let (kept, supports) = fd_optim::rmsd::into_cluster_top_k_with_support(
-                        std::mem::take(&mut slot.pools[t_idx]),
+                        archive,
                         &tcfg.final_clustering(),
                         fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM,
                     )

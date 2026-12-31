@@ -488,17 +488,15 @@ fn ragged_resident(
                 resident_init_attempts(cfg.initial_poses.is_some()),
             )
             .map_err(|e| fail(e.to_string()))?;
-            let (candidates, candidate_supports): (Vec<_>, Vec<_>) = task
+            let (candidates, candidate_supports) = task
                 .measure_resident_candidates(|| {
-                    fd_optim::rmsd::cluster_top_k_with_support(
-                        &a.pool,
+                    fd_optim::rmsd::into_cluster_top_k_with_support(
+                        a.pool,
                         &cfg.final_clustering(),
                         fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM,
                     )
                 })
-                .map_err(|e| fail(e.to_string()))?
-                .into_iter()
-                .unzip();
+                .map_err(|e| fail(e.to_string()))?;
             let stop_reason = if candidates.is_empty() {
                 SearchStopReason::NoFeasiblePoses
             } else if a.chains.iter().any(|s| s.state.budget_exhausted != 0) {

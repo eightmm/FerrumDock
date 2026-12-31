@@ -2163,6 +2163,8 @@ pub fn cluster_top_k_with_support<T: Clone + DiversePoseCandidate>(
 /// Like [`cluster_top_k_with_support`], consuming a finished archive and
 /// moving each selected pose instead of cloning its coordinate buffers.
 /// Support is still counted against the full input before compaction.
+/// The result requests a shrink to the retained size. Errors drop the input
+/// too; only use this for terminal selection, not a retryable archive.
 pub fn into_cluster_top_k_with_support<T: DiversePoseCandidate>(
     mut candidates: Vec<T>,
     config: &ClusteringConfig,
