@@ -548,6 +548,49 @@ pub struct TorsionJointDesc {
     pub moving_atoms: Vec<u32>,
 }
 
+/// Indices below this are tracked in bit masks during ligand validation.
+const MASK_BITS: usize = u64::BITS as usize;
+
+fn mask_bit(index: usize) -> Option<u64> {
+    (index < MASK_BITS).then(|| 1u64 << index)
+}
+
+/// Atom index set: a bit mask for small indices and a sparse tree for the rest.
+#[derive(Default, PartialEq)]
+struct AtomSet {
+    low: u64,
+    high: BTreeSet<usize>,
+}
+
+impl AtomSet {
+    /// Returns `false` if `index` was already present.
+    fn insert(&mut self, index: usize) -> bool {
+        match mask_bit(index) {
+            Some(bit) => {
+                let fresh = self.low & bit == 0;
+                self.low |= bit;
+                fresh
+            }
+            None => self.high.insert(index),
+        }
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        match mask_bit(index) {
+            Some(bit) => self.low & bit != 0,
+            None => self.high.contains(&index),
+        }
+    }
+
+    fn is_subset(&self, other: &Self) -> bool {
+        self.low & !other.low == 0 && self.high.is_subset(&other.high)
+    }
+
+    fn is_disjoint(&self, other: &Self) -> bool {
+        self.low & other.low == 0 && self.high.is_disjoint(&other.high)
+    }
+}
+
 /// Prepared flexible ligand topology, reference coordinates, and intra pairs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalOptLigandDesc {
@@ -632,7 +675,7 @@ impl LocalOptLigandDesc {
             if !axis_len.is_finite() || axis_len <= 1e-6 {
                 return Err(CudaError::InvalidInput("degenerate torsion axis"));
             }
-            let mut set = BTreeSet::new();
+            let mut set = AtomSet::default();
             for &m in &joint.moving_atoms {
                 let idx = m as usize;
                 if idx >= num_atoms || idx == p || !set.insert(idx) {
@@ -658,11 +701,10 @@ impl LocalOptLigandDesc {
                 let ci = self.joints[i].child_atom as usize;
                 let pj = self.joints[j].parent_atom as usize;
                 let cj = self.joints[j].child_atom as usize;
-                let nested = a.contains(&pj) || a.contains(&cj);
-                let reverse = b.contains(&pi) || b.contains(&ci);
+                let nested = a.contains(pj) || a.contains(cj);
+                let reverse = b.contains(pi) || b.contains(ci);
                 if reverse
-                    || (nested
-                        && (!a.contains(&pj) || !a.contains(&cj) || !b.is_subset(a) || a == b))
+                    || (nested && (!a.contains(pj) || !a.contains(cj) || !b.is_subset(a) || a == b))
                     || (!nested && !a.is_disjoint(b))
                 {
                     return Err(CudaError::InvalidInput(
@@ -675,7 +717,9 @@ impl LocalOptLigandDesc {
         if u32::try_from(self.intra_pairs.len()).is_err() {
             return Err(CudaError::InvalidInput("too many intra pairs"));
         }
-        let mut seen_pairs = BTreeSet::new();
+        // Canonical `(low, high)` pairs: fixed rows while both fit, else sparse.
+        let mut seen_rows = [0u64; MASK_BITS];
+        let mut seen_sparse = BTreeSet::new();
         for pair in &self.intra_pairs {
             let a = pair.atom_a as usize;
             let b = pair.atom_b as usize;
@@ -687,8 +731,17 @@ impl LocalOptLigandDesc {
                     "intra pairs may only reference XS-active atoms",
                 ));
             }
-            let key = (a.min(b), a.max(b));
-            if !seen_pairs.insert(key) {
+            let (low, high) = (a.min(b), a.max(b));
+            let fresh = match mask_bit(high) {
+                Some(bit) => {
+                    // `low < high < MASK_BITS`, so the row exists.
+                    let fresh = seen_rows[low] & bit == 0;
+                    seen_rows[low] |= bit;
+                    fresh
+                }
+                None => seen_sparse.insert((low, high)),
+            };
+            if !fresh {
                 return Err(CudaError::InvalidInput("duplicate intramolecular pair"));
             }
         }
@@ -2503,6 +2556,235 @@ pub(crate) mod tests {
         let mut p = identity_pose(2);
         p.translation[0] = f32::NAN;
         assert!(validate_poses(&[p], 2, 5).is_err());
+    }
+
+    /// Tree-set reference for the joint and pair checks of
+    /// `LocalOptLigandDesc::validate`. Atom templates and counts must be valid.
+    fn tree_topology_oracle(lig: &LocalOptLigandDesc) -> Result<(), &'static str> {
+        let n = lig.atoms.len();
+        let mut subtrees = Vec::new();
+        for joint in &lig.joints {
+            let p = joint.parent_atom as usize;
+            let c = joint.child_atom as usize;
+            if p >= n || c >= n || p == c {
+                return Err("torsion joint parent/child atom indices invalid");
+            }
+            if lig.atoms[p].ref_x == lig.atoms[c].ref_x {
+                return Err("degenerate torsion axis");
+            }
+            let mut set = BTreeSet::new();
+            for &m in &joint.moving_atoms {
+                let idx = m as usize;
+                if idx >= n || idx == p || !set.insert(idx) {
+                    return Err("invalid moving atom index in torsion joint");
+                }
+            }
+            set.insert(c);
+            subtrees.push(set);
+        }
+        for i in 0..lig.joints.len() {
+            for j in i + 1..lig.joints.len() {
+                let (a, b) = (&subtrees[i], &subtrees[j]);
+                let has = |set: &BTreeSet<usize>, atom: u32| set.contains(&(atom as usize));
+                let (first, second) = (&lig.joints[i], &lig.joints[j]);
+                let nested = has(a, second.parent_atom) || has(a, second.child_atom);
+                let reverse = has(b, first.parent_atom) || has(b, first.child_atom);
+                if reverse
+                    || (nested
+                        && (!has(a, second.parent_atom)
+                            || !has(a, second.child_atom)
+                            || !b.is_subset(a)
+                            || a == b))
+                    || (!nested && !a.is_disjoint(b))
+                {
+                    return Err("non-laminar or unordered torsion tree");
+                }
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for pair in &lig.intra_pairs {
+            let a = pair.atom_a as usize;
+            let b = pair.atom_b as usize;
+            if a == b || a >= n || b >= n {
+                return Err("intra pair atom out of range");
+            }
+            if lig.atoms[a].type_id == FD_NO_XS_TYPE || lig.atoms[b].type_id == FD_NO_XS_TYPE {
+                return Err("intra pairs may only reference XS-active atoms");
+            }
+            if !seen.insert((a.min(b), a.max(b))) {
+                return Err("duplicate intramolecular pair");
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_matches_tree_oracle(lig: &LocalOptLigandDesc) -> Result<(), &'static str> {
+        let actual = match lig.validate() {
+            Ok(()) => Ok(()),
+            Err(CudaError::InvalidInput(message)) => Err(message),
+            Err(other) => panic!("unexpected error {other:?}"),
+        };
+        assert_eq!(actual, tree_topology_oracle(lig), "{lig:?}");
+        actual
+    }
+
+    /// `n` XS-active atoms with distinct x coordinates and no topology.
+    fn line_ligand(n: usize) -> LocalOptLigandDesc {
+        let mut lig = sample_ligand();
+        let template = lig.atoms[0];
+        lig.atoms = (0..n)
+            .map(|i| FdLocalOptAtomF32 {
+                ref_x: i as f32 * 1.5,
+                ..template
+            })
+            .collect();
+        lig.joints.clear();
+        lig.intra_pairs.clear();
+        lig
+    }
+
+    fn joint(parent_atom: u32, child_atom: u32, moving_atoms: &[u32]) -> TorsionJointDesc {
+        TorsionJointDesc {
+            parent_atom,
+            child_atom,
+            moving_atoms: moving_atoms.to_vec(),
+        }
+    }
+
+    #[test]
+    fn validate_matches_tree_oracle_at_mask_boundaries() {
+        let tree = Err("non-laminar or unordered torsion tree");
+        let moving = Err("invalid moving atom index in torsion joint");
+        let duplicate = Err("duplicate intramolecular pair");
+        let range = Err("intra pair atom out of range");
+        for n in [64usize, 65, 130] {
+            let base = line_ligand(n);
+            let last = n as u32 - 1;
+            for atom in [62, 63, last] {
+                let mut lig = base.clone();
+                lig.joints = vec![joint(0, 1, &[atom, atom])];
+                assert_eq!(assert_matches_tree_oracle(&lig), moving);
+
+                // Equal subtrees, one through implicit child insertion.
+                lig.joints = vec![joint(0, atom, &[]), joint(1, atom, &[atom])];
+                assert_eq!(assert_matches_tree_oracle(&lig), tree);
+
+                // Nested through the implicit child.
+                lig.joints = vec![joint(0, 1, &[2, atom]), joint(2, atom, &[])];
+                assert_eq!(assert_matches_tree_oracle(&lig), Ok(()));
+                lig.joints.reverse();
+                assert_eq!(assert_matches_tree_oracle(&lig), tree);
+
+                // Overlap without nesting.
+                lig.joints = vec![joint(0, 1, &[atom]), joint(2, 3, &[atom])];
+                assert_eq!(assert_matches_tree_oracle(&lig), tree);
+            }
+            for atom in [n as u32, u32::MAX] {
+                let mut lig = base.clone();
+                lig.joints = vec![joint(0, 1, &[atom])];
+                assert_eq!(assert_matches_tree_oracle(&lig), moving);
+                lig.joints = vec![joint(0, atom, &[])];
+                assert!(assert_matches_tree_oracle(&lig).is_err());
+                lig.joints.clear();
+                lig.intra_pairs = vec![FdIntraPairU32 {
+                    atom_a: atom,
+                    atom_b: 0,
+                }];
+                assert_eq!(assert_matches_tree_oracle(&lig), range);
+            }
+            for (a, b) in [(0, 63), (62, 63), (63, last), (0, last), (last - 1, last)] {
+                if a == b {
+                    continue;
+                }
+                let mut lig = base.clone();
+                lig.intra_pairs = vec![FdIntraPairU32 {
+                    atom_a: a,
+                    atom_b: b,
+                }];
+                assert_eq!(assert_matches_tree_oracle(&lig), Ok(()));
+                lig.intra_pairs.push(FdIntraPairU32 {
+                    atom_a: b,
+                    atom_b: a,
+                });
+                assert_eq!(assert_matches_tree_oracle(&lig), duplicate);
+            }
+        }
+    }
+
+    #[test]
+    fn validate_matches_tree_oracle_on_random_topologies() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let mut seen = BTreeSet::new();
+        for case in 0..20_000 {
+            let n = [3, 8, 63, 64, 65, 130][case % 6];
+            let mut lig = line_ligand(n);
+            if rand(8) == 0 {
+                let atom = &mut lig.atoms[rand(n)];
+                (atom.radius, atom.type_id, atom.flags) = (0.0, FD_NO_XS_TYPE, 0);
+            }
+            if lig.atoms.iter().all(|a| a.type_id == FD_NO_XS_TYPE) {
+                continue;
+            }
+            // Indices cluster around the mask boundary and go past the end.
+            let index = |rand: &mut dyn FnMut(usize) -> usize| match rand(4) {
+                0 => (60 + rand(8)) as u32,
+                1 => (n - 1 - rand(3)) as u32,
+                _ => rand(n) as u32,
+            };
+            // A valid nested chain, then a few random mutations.
+            let mut start = 1;
+            while start < n && lig.joints.len() < 4 {
+                let moving: Vec<u32> = (start as u32..n as u32).collect();
+                lig.joints
+                    .push(joint(start as u32 - 1, start as u32, &moving));
+                start += 1 + rand(n / 2 + 1);
+            }
+            for _ in 0..rand(3) {
+                let k = rand(lig.joints.len());
+                match rand(7) {
+                    0 => lig.joints[k].parent_atom = index(&mut rand),
+                    1 => lig.joints[k].child_atom = index(&mut rand),
+                    2 => lig.joints[k].moving_atoms.push(index(&mut rand)),
+                    3 => {
+                        let moving = &mut lig.joints[k].moving_atoms;
+                        if !moving.is_empty() {
+                            moving.remove(rand(moving.len()));
+                        }
+                    }
+                    4 => {
+                        let copy = lig.joints[k].clone();
+                        lig.joints.push(copy);
+                    }
+                    5 => {
+                        let other = rand(lig.joints.len());
+                        lig.joints.swap(k, other);
+                    }
+                    _ => lig.joints[k].moving_atoms = vec![index(&mut rand)],
+                }
+            }
+            for _ in 0..rand(6) {
+                let pair = FdIntraPairU32 {
+                    atom_a: index(&mut rand),
+                    atom_b: index(&mut rand),
+                };
+                lig.intra_pairs.push(pair);
+                if rand(8) == 0 {
+                    lig.intra_pairs.push(FdIntraPairU32 {
+                        atom_a: pair.atom_b,
+                        atom_b: pair.atom_a,
+                    });
+                }
+            }
+            seen.insert(assert_matches_tree_oracle(&lig));
+        }
+        // Success and every topology and pair error must have been exercised.
+        assert_eq!(seen.len(), 7, "{seen:?}");
     }
 
     // -------------------------------------------------------------------------
