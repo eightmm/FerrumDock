@@ -318,6 +318,18 @@ on the same four fixtures are not independent replications or a proof that
 all FP32 contractions and exceptional inputs agree across devices.
 None establishes faster end-to-end screening. Bundled PTX unchanged.
 
+### 64-task staged screen follow-up: pilot only
+
+`pilot-three1` ran one ABBA block per isolated candidate at depth 16 with
+reuse off and no dedicated warmup. Twelve DBs replayed: each 64 tasks, 192
+stored poses, 131,062,826 evaluations, matching task signatures. The host
+allocation experiment (`ea84dd7d`, paired buffers in one allocation) passed
+24 focused GPU tests but gave 26.47 → 26.47 tasks/s (−0.004%). The PTX
+experiments (`f06f1163`) gave 26.75 → 27.91/s for `radial1_col` (+4.31%)
+and 27.03 → 27.61/s for `radial2_col` (+2.14%). Two pairs per comparison;
+not the reuse-enabled 1k policy, not independent confirmation and not a
+basis for replacing bundled PTX. Prioritize `radial1_col` for a larger test.
+
 ### 1k staged workspace: no promotion
 
 Same `f5e487df` binary (`16b2a2b6…`) and bundled PTX (`d0a2dd3a…`),
