@@ -1986,15 +1986,13 @@ impl GpuMcWorkspace {
             self.active_chains = 0;
             let t0 = Instant::now();
             // No snapshot is live during initialization. Write directly into
-            // the workspace's pinned buffers (zero intermediate Vecs), then
-            // lease each buffer once as an upload source; one stream barrier
-            // completes both any pending descriptor upload and these copies.
+            // the workspace's pinned buffers (zero intermediate Vecs). Current
+            // and best start identical, so upload both from the same immutable
+            // source. Separate best staging is only needed for snapshot D2H.
             {
                 let states = &mut cuda.pinned_states.as_mut_slice()?[..nchains];
                 let cur_t = &mut cuda.pinned_cur_t.as_mut_slice()?[..nchains];
                 let cur_q = &mut cuda.pinned_cur_q.as_mut_slice()?[..nchains];
-                let best_t = &mut cuda.pinned_best_t.as_mut_slice()?[..nchains];
-                let best_q = &mut cuda.pinned_best_q.as_mut_slice()?[..nchains];
                 for (i, (pose, spec)) in initial_poses.iter().zip(specs).enumerate() {
                     let (rng_state, rng_inc) = derive_chain_rng_seed(
                         spec.seed,
@@ -2020,17 +2018,13 @@ impl GpuMcWorkspace {
                         z: pose.orientation[3],
                     };
                     cur_t[i] = t;
-                    best_t[i] = t;
                     cur_q[i] = q;
-                    best_q[i] = q;
                 }
                 if nt != 0 {
                     let cur_tor = &mut cuda.pinned_cur_tor.as_mut_slice()?[..tor_len];
-                    let best_tor = &mut cuda.pinned_best_tor.as_mut_slice()?[..tor_len];
                     for (i, pose) in initial_poses.iter().enumerate() {
                         let dst = i * nt..(i + 1) * nt;
-                        cur_tor[dst.clone()].copy_from_slice(&pose.torsions);
-                        best_tor[dst].copy_from_slice(&pose.torsions);
+                        cur_tor[dst].copy_from_slice(&pose.torsions);
                     }
                 }
             }
@@ -2049,18 +2043,18 @@ impl GpuMcWorkspace {
                     tor_len,
                     &cuda.stream,
                 )?;
-                cuda.best_trans.copy_from_pinned_async(
-                    &cuda.pinned_best_t,
+                cuda.best_trans.copy_from_pinned_same_stream_async(
+                    &cuda.pinned_cur_t,
                     nchains,
                     &cuda.stream,
                 )?;
-                cuda.best_quat.copy_from_pinned_async(
-                    &cuda.pinned_best_q,
+                cuda.best_quat.copy_from_pinned_same_stream_async(
+                    &cuda.pinned_cur_q,
                     nchains,
                     &cuda.stream,
                 )?;
-                cuda.best_torsions.copy_from_pinned_async(
-                    &cuda.pinned_best_tor,
+                cuda.best_torsions.copy_from_pinned_same_stream_async(
+                    &cuda.pinned_cur_tor,
                     tor_len,
                     &cuda.stream,
                 )?;

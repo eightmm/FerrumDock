@@ -1588,8 +1588,33 @@ mod linux {
             };
             let dev: CudaBuffer<u32> = buffer(&context, 2);
             let mut pinned = CudaHostPinned::<u32>::alloc_zeroed(Arc::clone(&context), 2).unwrap();
+            let _ = copy_trace::take();
             dev.copy_from_pinned_async(&pinned, 2, &s1).unwrap();
             assert!(pinned.as_slice().is_err());
+            let mut best: CudaBuffer<u32> = buffer(&context, 2);
+            best.ptr = 2;
+            assert!(best.copy_from_pinned_async(&pinned, 2, &s1).is_err());
+            assert!(best
+                .copy_from_pinned_same_stream_async(&pinned, 2, &s2)
+                .is_err());
+            assert!(best
+                .copy_from_pinned_same_stream_async(&pinned, 3, &s1)
+                .is_err());
+            best.copy_from_pinned_same_stream_async(&pinned, 2, &s1)
+                .unwrap();
+            assert!(pinned.as_mut_slice().is_err());
+            best.copy_from_pinned_same_stream_async(&pinned, 0, &s2)
+                .unwrap();
+            let trace = copy_trace::take();
+            assert_eq!(trace.async_htod_copies, 2);
+            assert_eq!(trace.async_htod_bytes, 16);
+            assert_eq!(s1.progress.submitted.get(), 2);
+            assert_eq!(s2.progress.submitted.get(), 0);
+            // Completing only the first copy must not release its shared source.
+            s1.progress.completed.set(1);
+            assert!(dev.uses.is_complete(context.drain_epoch.get()));
+            assert!(!best.uses.is_complete(context.drain_epoch.get()));
+            assert!(pinned.as_mut_slice().is_err());
             assert!(dev.copy_to_pinned_async(&mut pinned, 2, &s1).is_err());
             assert!(dev
                 .copy_to_pinned_same_stream_async(&mut pinned, 2, &s2)
@@ -3212,6 +3237,27 @@ mod linux {
             len: usize,
             stream: &CudaStream,
         ) -> Result<(), CudaError> {
+            self.copy_from_pinned_async_impl(src, len, stream, false)
+        }
+
+        /// Reuse immutable initialization data for a second upload on the
+        /// same FIFO. The source stays leased through the later submission.
+        pub(crate) fn copy_from_pinned_same_stream_async(
+            &self,
+            src: &CudaHostPinned<T>,
+            len: usize,
+            stream: &CudaStream,
+        ) -> Result<(), CudaError> {
+            self.copy_from_pinned_async_impl(src, len, stream, true)
+        }
+
+        fn copy_from_pinned_async_impl(
+            &self,
+            src: &CudaHostPinned<T>,
+            len: usize,
+            stream: &CudaStream,
+            same_stream: bool,
+        ) -> Result<(), CudaError> {
             if len == 0 {
                 return Ok(());
             }
@@ -3228,7 +3274,11 @@ mod linux {
             let bytes = len
                 .checked_mul(mem::size_of::<T>())
                 .ok_or(CudaError::InvalidInput("copy byte size overflow"))?;
-            src.ensure_idle()?;
+            if same_stream {
+                src.ensure_idle_or_on_stream(stream)?;
+            } else {
+                src.ensure_idle()?;
+            }
             self.context.set_current()?;
             stream.track_submission(&[&self.uses, &src.uses])?;
             // SAFETY: `src` is page-locked CUDA host memory with at least `len` elements,
