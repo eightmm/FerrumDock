@@ -3070,6 +3070,7 @@ pub(crate) struct ResidentPool {
     pub(crate) stream_limit: Option<usize>,
     pub(crate) peak_pending: usize,
     pub(crate) workspace_oom_splits: usize,
+    pub(crate) workspace_oom_exact_retries: usize,
     pub(crate) peak_workspace_bytes: u64,
     pub(crate) trial: ResidentTrial,
     pub(crate) idle: Vec<(u64, GpuMcWorkspace)>,
@@ -3105,15 +3106,18 @@ fn select_idle_workspace<W>(
 
 /// Called only for a fresh workspace constructor, before this subchunk's
 /// starts, RNG, or MC initialization. Never classify launch/sync errors here.
+fn workspace_allocation_oom(error: &fd_cuda::CudaError) -> bool {
+    matches!(
+        error,
+        fd_cuda::CudaError::DriverCallFailed {
+            fn_name: "cuMemAlloc_v2",
+            code: 2
+        }
+    )
+}
+
 fn defer_workspace_oom(error: &fd_cuda::CudaError, active: usize) -> bool {
-    active > 0
-        && matches!(
-            error,
-            fd_cuda::CudaError::DriverCallFailed {
-                fn_name: "cuMemAlloc_v2",
-                code: 2
-            }
-        )
+    active > 0 && workspace_allocation_oom(error)
 }
 
 impl ResidentPool {
@@ -6074,6 +6078,39 @@ impl ContinuousResident {
         pool.record("resident_ws_drop", t0);
     }
 
+    fn allocate_fresh<W>(
+        &mut self,
+        pool: &mut ResidentPool,
+        bucket: Option<[usize; 4]>,
+        exact_bytes: u64,
+        requested_bytes: u64,
+        mut allocate: impl FnMut(Option<[usize; 4]>) -> Result<W, fd_cuda::CudaError>,
+    ) -> Result<(W, u64), fd_cuda::CudaError> {
+        let mut attempt = |pool: &mut ResidentPool, cap| {
+            let start = pool.mark();
+            let fresh = allocate(cap);
+            if pool.profile {
+                pool.workspace_profile.fresh_attempts += 1;
+                pool.workspace_profile.fresh_failures += usize::from(fresh.is_err());
+                pool.record("resident_fresh", start);
+            }
+            fresh
+        };
+        let first = attempt(pool, bucket);
+        // Only retry the constructor, before any chain starts or RNG draws.
+        // Never touch active buffers or retry an unchanged allocation in place.
+        let can_reclaim = !pool.idle.is_empty()
+            || !self.pending_drop.is_empty()
+            || (bucket.is_some() && requested_bytes > exact_bytes);
+        if can_reclaim && first.as_ref().is_err_and(workspace_allocation_oom) {
+            self.flush_pending_drop(pool);
+            pool.clear_idle("resident_drop_oom");
+            pool.workspace_oom_exact_retries += 1;
+            return attempt(pool, None).map(|ws| (ws, exact_bytes));
+        }
+        first.map(|ws| (ws, requested_bytes))
+    }
+
     fn trim_idle_for(
         &mut self,
         pool: &mut ResidentPool,
@@ -6382,6 +6419,7 @@ impl ContinuousResident {
             }
             result
         } else {
+            let exact_bytes = est_ws_bytes;
             let alloc_cap = if pool.enabled && matches!(pool.trial, ResidentTrial::Ordered) {
                 let b = bucket_cap(actual_cap);
                 let bucket_bytes = pool
@@ -6401,19 +6439,24 @@ impl ContinuousResident {
                 None
             };
             self.trim_idle_for(pool, est_ws_bytes, total_ws_budget_bytes);
-            let fresh = match alloc_cap {
-                Some(cap) => GpuMcWorkspace::new_rust_ordered_with_capacity(
-                    gpu_grid, &desc, weights, num_chains, cap,
-                ),
-                None => pool
-                    .trial
-                    .new_workspace(gpu_grid, &desc, weights, num_chains),
-            };
-            if pool.profile {
-                pool.workspace_profile.fresh_attempts += 1;
-                pool.workspace_profile.fresh_failures += usize::from(fresh.is_err());
-                pool.record("resident_fresh", Some(ws_start));
-            }
+            let trial = pool.trial;
+            let fresh = self
+                .allocate_fresh(
+                    pool,
+                    alloc_cap,
+                    exact_bytes,
+                    est_ws_bytes,
+                    |cap| match cap {
+                        Some(cap) => GpuMcWorkspace::new_rust_ordered_with_capacity(
+                            gpu_grid, &desc, weights, num_chains, cap,
+                        ),
+                        None => trial.new_workspace(gpu_grid, &desc, weights, num_chains),
+                    },
+                )
+                .map(|(ws, bytes)| {
+                    est_ws_bytes = bytes;
+                    ws
+                });
             if fresh
                 .as_ref()
                 .is_err_and(|e| defer_workspace_oom(e, self.slots.len()))

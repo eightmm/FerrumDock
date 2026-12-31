@@ -118,6 +118,18 @@ the same 42 archives verified 153,084 frames. A separate historical
 (peak 32 open tasks, 300,000 stored poses, 204,467,451,175 evaluations).
 No runtime or timing change.
 
+**Prelaunch memory recovery.** Continuous admission may reserve spare
+capacity for a future ligand. If the fresh constructor reports only
+`cuMemAlloc_v2` code 2 and there are retired/idle workspaces or a smaller
+exact allocation, drop retired and idle allocations, then retry once at
+exact ligand size. Do not touch active slots, chain count, steps, RNG or
+precision. This occurs before initialization. If allocation still fails,
+retain the existing active-prefix deferral or explicit single-task failure.
+`batches.workspace_oom_exact_retries` is emitted when nonzero and is separate
+from splits and task attempts. Fresh profile counters include both calls.
+CPU injected-constructor checks exercise retry, repeat failure, no savings
+and unrelated errors. These are not live device memory-pressure results.
+
 **Snapshot traffic and retry contract.** `McChunkResult::include_current`
 distinguishes actual current poses from placeholders. For `n` active chains
 and `t` torsions per ligand, inferred snapshot D2H is `n*(184+8*t)` bytes

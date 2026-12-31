@@ -1815,6 +1815,7 @@ struct Stats {
     packed_launches: usize,
     workspace_reuses: usize,
     workspace_oom_splits: usize,
+    workspace_oom_exact_retries: usize,
     slot_refills: usize,
     ready_bypasses: usize,
     drain_samples: usize,
@@ -4330,6 +4331,7 @@ fn drive_loop(
         && usage.staging_bytes == 0
         && usage.output_items == 0
         && usage.output_bytes == 0;
+    stats.workspace_oom_exact_retries = resident_pool.workspace_oom_exact_retries;
     if let Some((attempts, max)) = pipeline.ready_wait() {
         if let Some(cont) = continuous.as_mut() {
             cont.flush_pending_drop(&mut resident_pool);
@@ -4406,6 +4408,7 @@ fn add_stats(total: &mut Stats, source: &Stats) {
     total.packed_launches += source.packed_launches;
     total.workspace_reuses += source.workspace_reuses;
     total.workspace_oom_splits += source.workspace_oom_splits;
+    total.workspace_oom_exact_retries += source.workspace_oom_exact_retries;
     total.peak_pending = total.peak_pending.max(source.peak_pending);
     total.peak_workspace_bytes = total.peak_workspace_bytes.max(source.peak_workspace_bytes);
     total.slot_refills += source.slot_refills;
@@ -5283,9 +5286,17 @@ fn write_batch_json(
         finite(s.grid_build_ms)
     );
     let _ = writeln!(out, "  }},");
+    let retries = if s.workspace_oom_exact_retries == 0 {
+        String::new()
+    } else {
+        format!(
+            "\"workspace_oom_exact_retries\": {}, ",
+            s.workspace_oom_exact_retries
+        )
+    };
     let _ = writeln!(
         out,
-        "  \"batches\": {{ \"dispatched\": {}, \"max_tasks\": {}, \"packed_launches\": {}, \"packed_tasks\": {}, \"ragged_packed_launches\": {}, \"workspace_reuses\": {}, \"workspace_oom_splits\": {}, \"slot_refills\": {}, \"ready_bypasses\": {}, \"peak_pending_chunks\": {}, \"peak_estimated_workspace_bytes\": {} }},",
+        "  \"batches\": {{ \"dispatched\": {}, \"max_tasks\": {}, \"packed_launches\": {}, \"packed_tasks\": {}, \"ragged_packed_launches\": {}, \"workspace_reuses\": {}, \"workspace_oom_splits\": {}, {retries}\"slot_refills\": {}, \"ready_bypasses\": {}, \"peak_pending_chunks\": {}, \"peak_estimated_workspace_bytes\": {} }},",
         s.batches, s.max_batch_tasks, s.packed_launches, s.packed_tasks, s.ragged_launches, s.workspace_reuses, s.workspace_oom_splits, s.slot_refills, s.ready_bypasses, s.peak_pending, s.peak_workspace_bytes
     );
     let _ = writeln!(out, "  \"total_ms\": {:.3},", finite(total_ms));

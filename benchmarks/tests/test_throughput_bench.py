@@ -69,7 +69,7 @@ if mode != "no_batch":
         "configuration": {"backend": recorded, "cuda_kernels": "k", "cuda_mapping": "warp-per-chain",
                           "device_ordinals": [0]},
         "accounting": {"tasks_total": len(tasks), "completed": len(tasks), "failed": 0, "cancelled": 0},
-        "batches": {"workspace_oom_splits": 2 if mode == "oom_split" else 0},
+        "batches": {"workspace_oom_splits": 2, "workspace_oom_exact_retries": 3} if mode == "oom_split" else {"workspace_oom_splits": 0},
     }))
 '''
 
@@ -224,6 +224,7 @@ os.execvp(sys.argv[4], sys.argv[4:])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for row in self.summary()["cuda_screen_throughput"]:
             self.assertEqual(row["workspace_oom_splits"], 2 * row["repeats"])
+            self.assertEqual(row["workspace_oom_exact_retries"], 3 * row["repeats"])
 
     def test_previous_evidence_is_not_overwritten(self):
         self.out.mkdir()

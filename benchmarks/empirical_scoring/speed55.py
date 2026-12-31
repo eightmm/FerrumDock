@@ -69,6 +69,7 @@ def main(fd, local, reader, dest, size=256):
         assert [t['task_id'] for t in m['tasks']] == [t['task_id'] for t in tasks]
         assert sha(d/'results.parquet') == m['result_db_sha256']
         assert m['batches']['workspace_oom_splits']==0 and p['verify_inputs']['count']==count*2
+        assert m['batches'].get('workspace_oom_exact_retries',0)==0
         outstanding = peak = 0
         with (d/'journal.jsonl').open() as stream:
             events = [json.loads(line)['event']['kind'] for line in stream]

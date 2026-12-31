@@ -3,6 +3,36 @@ use crate::dock::checked_effort;
 use crate::scratch::Scratch;
 
 #[test]
+fn exact_oom_retry_is_counted_separately_from_splits_and_task_attempts() {
+    let cfg = manifest_args();
+    let tasks = parse_manifest(
+        &format!("[{}]", synthetic_task("a", "")),
+        Path::new("."),
+        &cfg,
+    )
+    .unwrap();
+    let mut outcome = Outcome {
+        records: vec![TaskRecord::failed("a", "search", "failed", Cache::Miss)],
+        assigned_devices: vec![None],
+        stats: Stats::default(),
+        credits_released: true,
+        drained: false,
+    };
+    let telemetry = summarize_telemetry(&outcome, 1.0);
+    assert!(!format_batch_json(&cfg, &tasks, &outcome, &telemetry, 1.0)
+        .contains("workspace_oom_exact_retries"));
+    let worker = Stats {
+        workspace_oom_exact_retries: 1,
+        ..Default::default()
+    };
+    add_stats(&mut outcome.stats, &worker);
+    add_stats(&mut outcome.stats, &worker);
+    let report = format_batch_json(&cfg, &tasks, &outcome, &telemetry, 1.0);
+    parse_json(&report).unwrap();
+    assert!(report.contains(r#""workspace_oom_splits": 0, "workspace_oom_exact_retries": 2"#));
+}
+
+#[test]
 fn profile_stages_is_opt_in_and_rejects_duplicates() {
     let args = ["--manifest", "unused", "--out-dir", "unused"].map(str::to_owned);
     assert!(!parse_args(&args).unwrap().profile_stages);

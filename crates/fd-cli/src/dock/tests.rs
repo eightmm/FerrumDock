@@ -191,6 +191,53 @@ fn screen_admission_adds_pair_staging_only_for_ordered_resident_mc() {
 }
 
 #[test]
+fn oversized_reuse_bucket_oom_retries_once_at_exact_ligand_size_before_initialization() {
+    let mut resident = ContinuousResident::new(2);
+    let mut pool = ResidentPool {
+        profile: true,
+        ..Default::default()
+    };
+    let bucket = Some([32, 8, 128, 256]);
+    let oom = || fd_cuda::CudaError::DriverCallFailed {
+        fn_name: "cuMemAlloc_v2",
+        code: 2,
+    };
+    let mut calls = Vec::new();
+    let result = resident.allocate_fresh(&mut pool, bucket, 80, 128, |cap| {
+        calls.push(cap);
+        if cap.is_some() {
+            Err(oom())
+        } else {
+            Ok(17)
+        }
+    });
+    assert_eq!(calls, [bucket, None]);
+    assert_eq!(result.unwrap(), (17, 80));
+    assert_eq!(pool.workspace_profile.fresh_attempts, 2);
+    assert_eq!(pool.workspace_profile.fresh_failures, 1);
+    assert_eq!(pool.workspace_oom_splits, 0);
+    assert_eq!(pool.workspace_oom_exact_retries, 1);
+    for (cap, bytes, name, code, attempts) in [
+        (bucket, 128, "cuMemAlloc_v2", 2, 2),
+        (None, 80, "cuMemAlloc_v2", 2, 1),
+        (bucket, 128, "cuMemAllocHost_v2", 2, 1),
+        (bucket, 128, "cuStreamSynchronize", 2, 1),
+        (bucket, 128, "cuMemAlloc_v2", 700, 1),
+    ] {
+        let mut count = 0;
+        let result = resident.allocate_fresh(&mut pool, cap, 80, bytes, |_| {
+            count += 1;
+            Err::<(), _>(fd_cuda::CudaError::DriverCallFailed {
+                fn_name: name,
+                code,
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(count, attempts);
+    }
+}
+
+#[test]
 fn workspace_retry_requires_a_releasable_prefix_and_device_allocation_oom() {
     let failure = |fn_name, code| fd_cuda::CudaError::DriverCallFailed { fn_name, code };
     let oom = failure("cuMemAlloc_v2", 2);

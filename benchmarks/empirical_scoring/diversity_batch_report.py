@@ -31,7 +31,8 @@ def check_batch(m,expected,width,streams,overlap):
             for r in m['tasks']) and m['accounting']['completed']==len(expected) and
             m['accounting']['pipeline_drained'] and m['accounting']['credits_released'] and
             m['scheduler_drain_samples']>0 and not any(m['scheduler_drain_max'].values()) and
-            m['batches']['workspace_oom_splits']==0,'incomplete or retried batch')
+            m['batches']['workspace_oom_splits']==0 and
+            m['batches'].get('workspace_oom_exact_retries',0)==0,'incomplete or retried batch')
 
 
 def report(local,root,binary,raw,digest,out,mode):

@@ -54,7 +54,8 @@ class DiversityBatchTests(unittest.TestCase):
         check(sample)
         for field,k,value in [('configuration','max_inflight',5),('configuration','verify_overlap',8),
                                ('scheduler_drain_max','grid_pins',1),('accounting','credits_released',False),
-                               ('batches','workspace_oom_splits',1)]:
+                               ('batches','workspace_oom_splits',1),
+                               ('batches','workspace_oom_exact_retries',1)]:
             bad = copy.deepcopy(sample)
             bad[field][k] = value
             with self.assertRaises(ValueError):
