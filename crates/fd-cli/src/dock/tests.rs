@@ -2410,11 +2410,15 @@ fn resident_manifest_solve_split_matches_native_termination_counts() {
             proposals_rejected_local: 3,
             proposals_truncated_local: 4,
             proposals_infeasible: 2,
+            total_evaluations: 41,
+            total_iterations: 19,
             ..base
         }),
         chain(fd_cuda::FdMcChainStateF32 {
             initialized: 2,
             proposals_rejected_local: 4,
+            total_evaluations: 15,
+            total_iterations: 9,
             ..base
         }),
         chain(fd_cuda::FdMcChainStateF32 {
@@ -2425,6 +2429,19 @@ fn resident_manifest_solve_split_matches_native_termination_counts() {
     let native =
         fd_cuda::McLocalSolveCounts::from_chain_states(chains.iter().map(|c| &c.state), 4).unwrap();
     let acc = resident_accounting(&chains);
+    // The manifest total alone would hide a failure charged to the wrong phase.
+    assert_eq!(
+        decompose_resident_chain_accounting(&chains[0].state),
+        (2, 2, 1)
+    );
+    assert_eq!(
+        decompose_resident_chain_accounting(&chains[1].state),
+        (4, 0, 4)
+    );
+    assert_eq!(acc.init_attempts - acc.chains_initialized, 1 + 4);
+    assert_eq!(acc.proposals_rejected_local_failure, 2);
+    assert_eq!(acc.total_local_iterations, 19 + 9);
+    assert_eq!(acc.total_joint_evaluations, 41 + 15);
     // The same derivation `finish_nodes` writes into the effort manifest.
     let total = acc.init_attempts + acc.proposals_attempted;
     let failed = acc.proposals_rejected_local_failure
