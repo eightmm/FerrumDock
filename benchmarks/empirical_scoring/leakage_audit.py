@@ -52,7 +52,9 @@ def receptor_chains(pdbqt_path: Path, *, protein_only: bool = True) -> dict[str,
 def _chains(text: str, protein_only: bool) -> dict[str, str]:
     residues = {}
     for line in text.splitlines():
-        if not line.startswith("ATOM  "):
+        # Prepared proteins can contain HETATM residues such as MSE. Keep
+        # file order and use the same backbone filter on the verified bytes.
+        if not (line.startswith("ATOM  ") or (protein_only and line.startswith("HETATM"))):
             continue
         chain = line[21:22]
         resnum = line[22:27].strip()

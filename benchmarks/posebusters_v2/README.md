@@ -106,6 +106,11 @@ both Panel splits have already been examined; this is an overlap diagnostic,
 not a blind test, a quality score or permission to shrink the 308 denominator.
 Keep pair-level results private. A different preparation requires a fresh audit.
 
+Protein overlap checks include both `ATOM` and `HETATM` records in file
+order from the same digest-verified receptor bytes. This includes MSE chains
+formerly missed by the ATOM-only parser. Unknown residues with a backbone
+still block certification. Recheck older rosters before claiming independence.
+
 **CH95 external roster preflight.** `benchmarks/empirical_scoring/independent_panel.py`
 checks a named external roster against both frozen Panel splits and PB2-308.
 Use `--external-manifest FILE --external-targets DIR --panel-v2-targets DIR
