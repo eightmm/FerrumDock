@@ -1831,6 +1831,129 @@ fn screen_finish_omits_ensemble_poses_and_preserves_published_pose_artifacts() {
     fs::remove_dir_all(output).unwrap();
 }
 
+fn start_fixture(name: &str) -> PreparedDock {
+    let mut cfg = parse_dock_args(&base_args(&["--backend", "cpu"])).unwrap();
+    let path = |file: &str| {
+        fixture(&format!("pdb_complexes/{name}/{file}"))
+            .display()
+            .to_string()
+    };
+    cfg.receptor_path = path("receptor.fdmol");
+    cfg.ligand_path = path("ligand.fdmol");
+    cfg.box_spec = BoxSpec::JsonFile(path("box.json"));
+    PreparedDock::prepare(&cfg).unwrap()
+}
+
+#[test]
+fn polling_preserves_pending_storage_and_fifo_across_wraparound() {
+    let mut q = std::collections::VecDeque::from([1, 2, 3, 4, 5]);
+    q.pop_front();
+    q.push_back(6);
+    let ptr = q.as_slices().0.as_ptr();
+    let capacity = q.capacity();
+    assert!(poll_pending_slots(&mut q, |_| Some(Ok(false))).is_empty());
+    assert_eq!(q.as_slices().0.as_ptr(), ptr);
+    let mut visited = Vec::new();
+    let ready = poll_pending_slots(&mut q, |id| {
+        visited.push(id);
+        match id {
+            3 => Some(Ok(true)),
+            4 => Some(Err(fd_cuda::CudaError::InvalidInput("query"))),
+            5 => None,
+            _ => Some(Ok(false)),
+        }
+    });
+    assert_eq!(visited, [2, 3, 4, 5, 6]);
+    assert_eq!(
+        ready,
+        [
+            (3, None),
+            (4, Some(fd_cuda::CudaError::InvalidInput("query")))
+        ]
+    );
+    assert_eq!(q, [2, 6]);
+    assert_eq!(q.capacity(), capacity);
+}
+
+#[test]
+fn reused_starts_replace_every_angle_and_preserve_signed_zero() {
+    let mut scratch = Vec::new();
+    for (name, width, seed) in [
+        ("1hsg", 1024, 42),
+        ("3ptb", 1024, 44),
+        ("1stp", 3, 46),
+        ("10gs", 17, 42),
+    ] {
+        let task = start_fixture(name);
+        let mut cfg = task.search_cfg.clone();
+        cfg.num_chains = width;
+        cfg.seed = seed;
+        let nt = task.system.kinematics.joints().len();
+        for bank in [true, false] {
+            cfg.initial_torsions = bank.then(|| vec![vec![-0.; nt]; width]);
+            let fresh = resident_chain_starts(&cfg, &task.system).unwrap();
+            let prev = (!bank).then(|| {
+                scratch
+                    .iter()
+                    .map(|p: &LocalOptPoseF32| p.torsions.as_ptr())
+                    .collect::<Vec<_>>()
+            });
+            scratch = resident_chain_starts_reusing(&cfg, &task.system, scratch).unwrap();
+            if let Some(ptrs) = prev {
+                assert!(scratch
+                    .iter()
+                    .zip(ptrs)
+                    .all(|(p, ptr)| p.torsions.as_ptr() == ptr));
+            }
+            assert_eq!(fresh.len(), width);
+            assert_eq!(scratch.len(), width);
+            for (a, b) in scratch.iter().zip(&fresh) {
+                assert!(same_pose_bits(a, b));
+                if bank {
+                    assert!(a
+                        .torsions
+                        .iter()
+                        .all(|v| v.to_bits() == (-0.0f32).to_bits()));
+                }
+            }
+        }
+        cfg.initial_torsions = Some(vec![vec![f64::NAN; nt + 1]; width]);
+        assert_eq!(
+            resident_chain_starts(&cfg, &task.system).unwrap_err(),
+            resident_chain_starts_reusing(&cfg, &task.system, scratch.clone()).unwrap_err()
+        );
+    }
+}
+
+#[test]
+#[ignore = "release CPU MC start generation timing"]
+fn benchmark_resident_starts() {
+    for name in ["1hsg", "3ptb", "10gs", "1stp"] {
+        let task = start_fixture(name);
+        let mut cfg = task.search_cfg.clone();
+        cfg.num_chains = 1024;
+        let mut scratch = Vec::new();
+        for (i, arm) in "ABABBABAABABBABAABABBA".chars().enumerate() {
+            let mut ns = 0;
+            for seed in 42..106 {
+                cfg.seed = seed;
+                let now = Instant::now();
+                if arm == 'A' {
+                    let starts = resident_chain_starts(&cfg, &task.system).unwrap();
+                    std::hint::black_box(&starts);
+                } else {
+                    scratch = resident_chain_starts_reusing(&cfg, &task.system, scratch).unwrap();
+                    std::hint::black_box(&scratch);
+                }
+                ns += now.elapsed().as_nanos();
+            }
+            if i >= 2 {
+                eprintln!("STARTS {name} {arm} {ns}");
+            }
+        }
+    }
+}
+
 #[test]
 fn cuda_halton_automatically_uses_resident_starts_with_one_attempt() {
     let cfg = parse_dock_args(&base_args(&[

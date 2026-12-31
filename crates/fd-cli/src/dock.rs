@@ -2337,7 +2337,7 @@ fn build_torsion_bank_vectors(
         let probe = Pose {
             translation: Vec3::ZERO,
             orientation: UnitQuaternion::IDENTITY,
-            torsions: torsions.clone(),
+            torsions,
         };
         if system.kinematics.apply_pose(&probe, &mut coords).is_err() {
             continue;
@@ -2365,12 +2365,15 @@ fn build_torsion_bank_vectors(
             .unwrap_or(f64::INFINITY);
         let score = intra + 0.25 * strain;
         if score.is_finite() {
-            scored.push((score, torsions));
+            scored.push((score, probe.torsions));
         }
     }
     let bank = select_diverse_torsion_bank(&scored, num_starts, 0.6);
     if bank.is_empty() {
         return Ok(None);
+    }
+    if bank.len() == num_starts {
+        return Ok(Some(bank));
     }
     Ok(Some(
         (0..num_starts)
@@ -2382,6 +2385,26 @@ fn build_torsion_bank_vectors(
 fn resident_chain_starts(
     config: &SearchConfig,
     system: &MolecularSystem,
+) -> Result<Vec<LocalOptPoseF32>, (u8, String)> {
+    generate_resident_starts::<false>(config, system, Vec::new())
+}
+
+fn resident_chain_starts_reusing(
+    config: &SearchConfig,
+    system: &MolecularSystem,
+    poses: Vec<LocalOptPoseF32>,
+) -> Result<Vec<LocalOptPoseF32>, (u8, String)> {
+    if poses.len() != config.num_chains {
+        return resident_chain_starts(config, system);
+    }
+    generate_resident_starts::<true>(config, system, poses)
+}
+
+// Specialize the cold path so it does not branch on reuse inside the chain loop.
+fn generate_resident_starts<const REUSE: bool>(
+    config: &SearchConfig,
+    system: &MolecularSystem,
+    mut poses: Vec<LocalOptPoseF32>,
 ) -> Result<Vec<LocalOptPoseF32>, (u8, String)> {
     if let Some(starts) = &config.initial_poses {
         if starts.len() != config.num_chains || config.max_init_retries_per_chain != 0 {
@@ -2409,7 +2432,9 @@ fn resident_chain_starts(
     }
     let min = config.search_box.min_corner();
     let max = config.search_box.max_corner();
-    let mut poses = Vec::with_capacity(config.num_chains);
+    if !REUSE {
+        poses = Vec::with_capacity(config.num_chains);
+    }
     for chain in 0..config.num_chains {
         let mut rng = derive_stream_rng(
             config.seed,
@@ -2425,17 +2450,33 @@ fn resident_chain_starts(
             rng.uniform_range(min.z, max.z),
         ) - pivot;
         let q = rng.uniform_rotation().map_err(exec_err)?.canonicalize();
-        let chain_torsions = match &config.initial_torsions {
-            Some(bank) => bank[chain].iter().map(|&angle| angle as f32).collect(),
-            None => (0..torsions)
-                .map(|_| rng.uniform_range(-std::f64::consts::PI, std::f64::consts::PI) as f32)
-                .collect(),
+        let angles = (0..torsions)
+            .map(|_| rng.uniform_range(-std::f64::consts::PI, std::f64::consts::PI) as f32);
+        let chain_torsions = if REUSE {
+            let mut values = std::mem::take(&mut poses[chain].torsions);
+            values.clear();
+            values.reserve_exact(torsions);
+            match &config.initial_torsions {
+                Some(bank) => values.extend(bank[chain].iter().map(|&angle| angle as f32)),
+                None => values.extend(angles),
+            }
+            values
+        } else {
+            match &config.initial_torsions {
+                Some(bank) => bank[chain].iter().map(|&angle| angle as f32).collect(),
+                None => angles.collect(),
+            }
         };
-        poses.push(LocalOptPoseF32 {
+        let pose = LocalOptPoseF32 {
             translation: [pos.x as f32, pos.y as f32, pos.z as f32],
             orientation: [q.w() as f32, q.x() as f32, q.y() as f32, q.z() as f32],
             torsions: chain_torsions,
-        });
+        };
+        if REUSE {
+            poses[chain] = pose;
+        } else {
+            poses.push(pose);
+        }
     }
     Ok(poses)
 }
@@ -6167,6 +6208,10 @@ struct ContinuousSlot {
 /// Owner-thread continuous resident MC executor. Keeps compatible GPU slots
 /// busy across task boundaries without waiting for whole waves to drain.
 pub(crate) struct ContinuousResident {
+    // Opportunistic owner-local scratch, discarded on admission failure.
+    // Never a DMA source. Retain at most
+    // 1024 pose headers and 32 f32 angles each, independent of slot count.
+    starts_scratch: Vec<LocalOptPoseF32>,
     slots: std::collections::BTreeMap<usize, ContinuousSlot>,
     pending_order: std::collections::VecDeque<usize>,
     // Defer destroying finished workspaces when `--reuse-workspaces` is off so
@@ -6177,9 +6222,29 @@ pub(crate) struct ContinuousResident {
     drain_start: Option<Instant>,
 }
 
+// Query the original FIFO exactly once. Settlement can requeue a slot, so
+// collect completions first and retain the unfinished slots in place.
+fn poll_pending_slots(
+    pending: &mut std::collections::VecDeque<usize>,
+    mut query: impl FnMut(usize) -> Option<Result<bool, fd_cuda::CudaError>>,
+) -> Vec<(usize, Option<fd_cuda::CudaError>)> {
+    let mut ready = Vec::new();
+    pending.retain(|&id| {
+        match query(id) {
+            Some(Ok(true)) => ready.push((id, None)),
+            Some(Err(e)) => ready.push((id, Some(e))),
+            Some(Ok(false)) => return true,
+            None => {}
+        }
+        false
+    });
+    ready
+}
+
 impl ContinuousResident {
     pub(crate) fn new(max_slots: usize) -> Self {
         Self {
+            starts_scratch: Vec::new(),
             slots: std::collections::BTreeMap::new(),
             pending_order: std::collections::VecDeque::new(),
             pending_drop: Vec::new(),
@@ -6608,7 +6673,19 @@ impl ContinuousResident {
             let starts = pool.mark();
             let mut ws = workspace
                 .map_err(|e| exec_err(format!("CUDA resident MC workspace failed: {e}")))?;
-            let poses = resident_chain_starts(config, &prepared.system)?;
+            let reuse_starts = pool.enabled
+                && config.initial_poses.is_none()
+                && num_chains <= 1024
+                && desc.joints.len() <= 32;
+            let poses = if reuse_starts {
+                resident_chain_starts_reusing(
+                    config,
+                    &prepared.system,
+                    std::mem::take(&mut self.starts_scratch),
+                )?
+            } else {
+                resident_chain_starts(config, &prepared.system)?
+            };
             let mut specs = Vec::with_capacity(num_chains);
             for chain_id in 0..num_chains {
                 let eval_budget = budget.map(|total| {
@@ -6629,6 +6706,12 @@ impl ContinuousResident {
                 .init_chains_with_specs_async(&poses, &specs)
                 .map_err(|e| exec_err(format!("CUDA resident MC initialization failed: {e}")))?;
             pool.record("resident_init", init);
+            if reuse_starts
+                && poses.capacity() <= 1024
+                && poses.iter().all(|p| p.torsions.capacity() <= 32)
+            {
+                self.starts_scratch = poses;
+            }
             Ok::<_, (u8, String)>((ws, ms))
         })();
         pool.record("resident_setup", setup_start);
@@ -7002,22 +7085,12 @@ impl ContinuousResident {
         no_more_refill: bool,
         pool: &mut ResidentPool,
     ) -> Vec<ContinuousTaskResult> {
-        let mut ready = Vec::new();
-        let mut keep = std::collections::VecDeque::with_capacity(self.pending_order.len());
-        while let Some(task_index) = self.pending_order.pop_front() {
-            let query = self
-                .slots
-                .get(&task_index)
+        let ready = poll_pending_slots(&mut self.pending_order, |id| {
+            self.slots
+                .get(&id)
                 .and_then(|s| s.pending.as_ref())
-                .map(|(_, h)| h.snapshot_ready());
-            match query {
-                Some(Ok(true)) => ready.push((task_index, None)),
-                Some(Err(e)) => ready.push((task_index, Some(e))),
-                Some(Ok(false)) => keep.push_back(task_index),
-                None => {}
-            }
-        }
-        self.pending_order = keep;
+                .map(|(_, h)| h.snapshot_ready())
+        });
         let mut completed = Vec::new();
         for (task_index, query_error) in ready {
             if let Some(done) = self.settle_finished_chunk(
