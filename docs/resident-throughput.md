@@ -404,6 +404,25 @@ and 27.03 → 27.61/s for `radial2_col` (+2.14%). Two pairs per comparison;
 not the reuse-enabled 1k policy, not independent confirmation and not a
 basis for replacing bundled PTX. Prioritize `radial1_col` for a larger test.
 
+`radial-jan2` (2027-01-01) extended this comparison at depth 16, staged
+ordered OPT00, reuse off. The first attempt combining reuse and staging
+failed the sole-switch check and is not a timing. The separate 64-task
+ABBA pilot gave +3.32%; at 1k, median throughput 38.48 → 39.30/s, paired
++2.69% [1.74%, 3.81%], 9/10 wins (range −4.62% to +17.00%). Stored
+poses, artifacts and actual effort matched by task. Experimental dirty
+image, no dedicated warmup, not a comparison to the reuse-on control.
+
+`rsc-live2` combined radial changes with tiled BFGS loads. Isolated
+single-stream, single-chunk staged ordered OPT00, four fixtures, seed 40
+warm then 42/44 timed, 1024 chains × 15 proposals, 128 local limits.
+All three candidates passed edge checks and matched state/effort across
+five crossover blocks each. Paired changes in summed timed kernel ms:
+`radial1_both` −4.51% [−4.58%, −4.36%] (497.10 → 475.05 ms medians),
+`radial1_dot` −2.39% [−2.58%, −2.29%], `radial2_both` −3.60%
+[−3.73%, −3.54%]. Each won 10/10 pairs. These descriptive whole-block
+intervals are not independent hardware qualification or end-to-end gains.
+No bundled image change.
+
 ### 1k staged workspace: no promotion
 
 Same `f5e487df` binary (`16b2a2b6…`) and bundled PTX (`d0a2dd3a…`),
