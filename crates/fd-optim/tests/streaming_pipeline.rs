@@ -445,6 +445,53 @@ fn oversize_and_overflow_do_not_reserve_resources() {
 }
 
 #[test]
+fn pending_admission_only_consumes_keys_and_aligns_work_on_success() {
+    let mut p = pipeline(
+        PipelineConfig {
+            host_items: 1,
+            ..config(1)
+        },
+        vec![device(3, 2, 128)],
+        1..=3,
+    );
+    load(&mut p, 3, "a", 0);
+    prepare(&mut p, task(1, "a"), 0);
+    let first = dispatch(&mut p, 0);
+    let mut pending = Some(task(2, "a"));
+    let key = pending.as_ref().unwrap().key.grid_key.as_ptr();
+    assert_eq!(
+        p.admit_pending(&mut pending),
+        Err(PipelineError::Backpressure)
+    );
+    assert_eq!(pending, Some(task(2, "a")));
+    assert_eq!(pending.as_ref().unwrap().key.grid_key.as_ptr(), key);
+    assert_eq!(usage(&p), (1, 36, 16, 1, 12));
+    succeed(&mut p, &first);
+    p.admit_pending(&mut pending).unwrap();
+    assert!(pending.is_none());
+    assert_eq!(
+        p.admit_pending(&mut pending),
+        Err(PipelineError::InvalidState)
+    );
+    p.finish_preparation(TaskId(2), Ok(()), 1).unwrap();
+    let second = dispatch(&mut p, 1);
+    assert_eq!(usage(&p), (1, 36, 16, 1, 12));
+    succeed(&mut p, &second);
+
+    let mut bad = task(3, "a");
+    bad.work.device_bytes = u64::MAX;
+    let mut pending = Some(bad.clone());
+    assert_eq!(p.admit_pending(&mut pending), Err(PipelineError::Overflow));
+    assert_eq!(pending, Some(bad));
+    assert_eq!(
+        p.ledger().terminal(TaskId(3)),
+        Some(TerminalStatus::Failed(Failure::Capacity))
+    );
+    p.close();
+    drained(&p);
+}
+
+#[test]
 fn host_item_and_byte_backpressure_last_until_the_writer_acknowledges() {
     for (host_items, host_bytes) in [(1, 128), (8, 36)] {
         let c = PipelineConfig {

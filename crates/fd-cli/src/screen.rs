@@ -3282,7 +3282,8 @@ fn drive_loop(
                     let torsions = prepared.torsion_count();
                     let ligand_bucket = ligand_bucket_name(ligand_atoms, torsions);
                     let prepare_ms = prepared.prepare_ms();
-                    match pipeline.admit(spec.clone()) {
+                    let mut pending_spec = Some(spec);
+                    match pipeline.admit_pending(&mut pending_spec) {
                         Ok(()) => {
                             observe_host_peak(&mut stats, &pipeline);
                             if cfg.profile_stages {
@@ -3318,6 +3319,7 @@ fn drive_loop(
                                 record.total_ms = prepare_ms;
                                 commit_record(cfg, &tasks[index], &mut records[index], record)?;
                             } else {
+                                let spec = pending_spec.expect("failed admission retains task");
                                 deferred =
                                     Some((Ok((prepared, key, grid_bytes, spec)), prep_elapsed_ms));
                                 pending.push_front(index);

@@ -745,7 +745,14 @@ impl StreamingPipeline {
 
     /// On success the preparation worker owns a host lease until it acknowledges
     /// failure or transfers the prepared payload to the pipeline.
-    pub fn admit(&mut self, mut spec: TaskSpec) -> Result<(), PipelineError> {
+    pub fn admit(&mut self, spec: TaskSpec) -> Result<(), PipelineError> {
+        self.admit_pending(&mut Some(spec))
+    }
+
+    /// Take the pending task only on success. On error the caller keeps the
+    /// original unaligned estimate and owned keys; only backpressure is retryable.
+    pub fn admit_pending(&mut self, pending: &mut Option<TaskSpec>) -> Result<(), PipelineError> {
+        let spec = pending.as_ref().ok_or(PipelineError::InvalidState)?;
         if self.closed {
             return Err(PipelineError::InvalidState);
         }
@@ -759,14 +766,15 @@ impl StreamingPipeline {
             return Err(PipelineError::DuplicateTask(id));
         }
 
-        if let Err(error) = self.check_work(&mut spec.work) {
+        let mut work = spec.work;
+        if let Err(error) = self.check_work(&mut work) {
             self.ledger
                 .settle(id, TerminalStatus::Failed(Failure::Capacity));
             return Err(error);
         }
         let dependency = self
             .router
-            .dependency(&spec.key.grid_key, spec.work.device_bytes);
+            .dependency(&spec.key.grid_key, work.device_bytes);
         if let Dependency::Failed(failure) = dependency {
             self.ledger.settle(id, TerminalStatus::Failed(failure));
             return Err(match failure {
@@ -784,17 +792,19 @@ impl StreamingPipeline {
             .map(|task| task.spec.work.staging_bytes)
             .max()
             .unwrap_or(0)
-            .max(spec.work.staging_bytes);
+            .max(work.staging_bytes);
         let usage = self.credits.usage;
         if usage.output_items == self.config.output_items
-            || spec.work.output_bytes > self.config.output_bytes - usage.output_bytes
+            || work.output_bytes > self.config.output_bytes - usage.output_bytes
         {
             return Err(PipelineError::Backpressure);
         }
 
         let host = self
             .credits
-            .try_reserve(spec.work.host_bytes, staging_headroom, self.config)?;
+            .try_reserve(work.host_bytes, staging_headroom, self.config)?;
+        let mut spec = pending.take().expect("checked pending task");
+        spec.work = work;
         self.tasks.insert(
             id,
             LiveTask {
