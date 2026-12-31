@@ -139,6 +139,20 @@ then 10 adjacent pairs (`ABBABAABABBABAABABBA`), four-run block bootstrap
 to −47.49). Repeat −49.89% and −48.58%; all pairs faster. Host decoding
 only; no CUDA transfer, stream wait or end-to-end speed claim.
 
+**Host archive and torsion setup (2026-12-31).** The resident chunk archive
+now moves selected poses to the front after the same checked greedy clustering,
+retaining vector capacity but dropping discarded payloads. `cargo run --release
+--locked --offline -p fd-optim --example archive_compaction` checks all retained
+fields, excluding input construction. Two synthetic CPU series, ten paired
+comparisons each, 40 atoms/32 heavy, eight torsions, 1,088 input candidates,
+192 distinct, 64 kept: paired time −24.26% and −13.77%. With just 12 distinct
+out of 192 inputs the two intervals included zero. The schedule builder now
+tracks the latest dependent level by atom rather than building a set per joint
+and testing all pairs. An isolated release replay of nested 60-atom, 18-joint
+plans (603 moving indices) against `635ecd53` matched all words; 17.66→1.83
+and 17.94→1.93 µs median. This is per plan, not per chain. Neither experiment
+measures end-to-end screening or GPU performance.
+
 **Workspace accounting.** Run `cargo run --locked --offline -p fd-cuda
 --example mc_workspace_memory -- 1024 64 8 42 96` to inspect requests for
 one workspace (chains, atoms, torsions, moving indices, intra pairs). The

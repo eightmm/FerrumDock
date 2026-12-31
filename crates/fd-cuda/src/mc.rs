@@ -724,21 +724,10 @@ const TORSION_ROUND_ITEMS: usize = 32;
 /// their original order.
 #[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
 fn torsion_plan(joints: &[crate::TorsionJointDesc]) -> Option<Vec<u32>> {
-    let moving: Vec<std::collections::BTreeSet<u32>> = joints
-        .iter()
-        .map(|j| j.moving_atoms.iter().copied().collect())
-        .collect();
-    let moves_axis = |i: usize, j: usize| {
-        moving[i].contains(&joints[j].parent_atom) || moving[i].contains(&joints[j].child_atom)
-    };
-    let mut levels = vec![0usize; joints.len()];
-    for j in 0..joints.len() {
-        for i in 0..j {
-            if !moving[i].is_disjoint(&moving[j]) || moves_axis(i, j) || moves_axis(j, i) {
-                levels[j] = levels[j].max(levels[i] + 1);
-            }
-        }
+    if joints.is_empty() {
+        return Some(vec![0]);
     }
+    let levels = torsion_levels(joints);
     let mut order: Vec<usize> = (0..joints.len())
         .filter(|&j| !joints[j].moving_atoms.is_empty())
         .collect();
@@ -768,6 +757,52 @@ fn torsion_plan(joints: &[crate::TorsionJointDesc]) -> Option<Vec<u32>> {
     }
     ends[0] = u32::try_from(rounds).ok()?;
     Some(plan)
+}
+
+// Per atom, store one plus the highest prior level that moved it or used it
+// as an axis. Axis reads conflict only with moves; moves conflict with both.
+// Read all dependencies before publishing a joint, including its child atom.
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+fn torsion_levels(joints: &[crate::TorsionJointDesc]) -> Vec<usize> {
+    #[derive(Default, Clone, Copy)]
+    struct History {
+        moved: usize,
+        accessed: usize,
+    }
+    let mut small = [History::default(); 64];
+    let mut other = std::collections::BTreeMap::<u32, History>::new();
+    let mut levels = Vec::with_capacity(joints.len());
+    for joint in joints {
+        let history = |atom: u32| {
+            small
+                .get(atom as usize)
+                .or_else(|| other.get(&atom))
+                .copied()
+                .unwrap_or_default()
+        };
+        let mut level = history(joint.parent_atom)
+            .moved
+            .max(history(joint.child_atom).moved);
+        for &atom in &joint.moving_atoms {
+            level = level.max(history(atom).accessed);
+        }
+        levels.push(level);
+        let mut record = |atom: u32, moved: bool| {
+            let h = small
+                .get_mut(atom as usize)
+                .unwrap_or_else(|| other.entry(atom).or_default());
+            h.accessed = h.accessed.max(level + 1);
+            if moved {
+                h.moved = level + 1;
+            }
+        };
+        record(joint.parent_atom, false);
+        record(joint.child_atom, false);
+        for &atom in &joint.moving_atoms {
+            record(atom, true);
+        }
+    }
+    levels
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3745,6 +3780,41 @@ mod tests {
             plan_rounds(&[span(0, 20, 1), empty, joint(4, 5, &[21])]),
             [items(0, 20..21), items(2, 21..22)]
         );
+    }
+
+    #[test]
+    fn torsion_levels_match_pairwise_conflict_oracle() {
+        let mut seed = 0xaa55_u64;
+        for n in 0..96 {
+            let mut atom = || match splitmix64(&mut seed) % 25 {
+                0 => u32::MAX,
+                1 => 63,
+                2 => 64,
+                x => x as u32,
+            };
+            let joints: Vec<_> = (0..n)
+                .map(|i| {
+                    let moving: Vec<_> = (0..i % 9).map(|_| atom()).collect();
+                    joint(atom(), atom(), &moving)
+                })
+                .collect();
+            let mut expected = vec![0; n];
+            for (i, a) in joints.iter().enumerate() {
+                for (j, b) in joints[..i].iter().enumerate() {
+                    let touches = |x: &crate::TorsionJointDesc, y: &crate::TorsionJointDesc| {
+                        x.moving_atoms.contains(&y.parent_atom)
+                            || x.moving_atoms.contains(&y.child_atom)
+                    };
+                    if touches(a, b)
+                        || touches(b, a)
+                        || a.moving_atoms.iter().any(|x| b.moving_atoms.contains(x))
+                    {
+                        expected[i] = expected[i].max(expected[j] + 1);
+                    }
+                }
+            }
+            assert_eq!(torsion_levels(&joints), expected, "n={n}");
+        }
     }
 
     #[test]
