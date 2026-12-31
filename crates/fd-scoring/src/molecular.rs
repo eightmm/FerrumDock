@@ -79,15 +79,17 @@ const PAIR_FEATURES: [[(bool, bool); XS_TYPE_COUNT]; XS_TYPE_COUNT] = {
 pub fn probe_parameters_for_profile(
     profile: ScoringProfileId,
 ) -> [(f64, bool, bool, bool); XS_TYPE_COUNT] {
-    let profile = profile_for(profile);
-    ScorerSiteType::ALL.map(|site| {
-        (
-            profile.radius_angstrom(site),
-            site.hydrophobic(),
-            site.donor(),
-            site.acceptor(),
-        )
-    })
+    ScorerSiteType::ALL.map(|site| probe_parameters(profile, site))
+}
+
+// A single template lookup must not build the other 18 probes.
+fn probe_parameters(profile: ScoringProfileId, site: ScorerSiteType) -> (f64, bool, bool, bool) {
+    (
+        profile_for(profile).radius_angstrom(site),
+        site.hydrophobic(),
+        site.donor(),
+        site.acceptor(),
+    )
 }
 
 /// Radius of the XS type with ID `index` under `profile`; `None` if the ID is
@@ -127,10 +129,10 @@ impl XsSiteTemplate {
         xs_type_id: u8,
         profile: ScoringProfileId,
     ) -> Result<Self, EvalError> {
-        let &(radius_angstrom, hydrophobic, donor, acceptor) =
-            probe_parameters_for_profile(profile)
-                .get(usize::from(xs_type_id))
-                .ok_or(EvalError::InvalidInput("unknown XS type ID"))?;
+        let &site = ScorerSiteType::ALL
+            .get(usize::from(xs_type_id))
+            .ok_or(EvalError::InvalidInput("unknown XS type ID"))?;
+        let (radius_angstrom, hydrophobic, donor, acceptor) = probe_parameters(profile, site);
         Ok(Self {
             atom_index,
             xs_type_id,

@@ -693,6 +693,31 @@ fn invalid_inputs_fail_the_whole_call() {
 }
 
 #[test]
+fn individual_templates_match_the_full_probe_table_for_every_byte() {
+    use fd_scoring::{probe_parameters_for_profile, ScoringProfileId, XsSiteTemplate};
+    for id in [ScoringProfileId::Vina, ScoringProfileId::Vinardo] {
+        let table = probe_parameters_for_profile(id);
+        for code in 0..=u8::MAX {
+            let actual = XsSiteTemplate::from_type_id_with_profile(917, code, id);
+            if let Some(&(radius, hydrophobic, donor, acceptor)) = table.get(usize::from(code)) {
+                let site = actual.unwrap();
+                assert_eq!((site.atom_index, site.xs_type_id), (917, code));
+                assert_eq!(site.radius_angstrom.to_bits(), radius.to_bits());
+                assert_eq!(
+                    (site.hydrophobic, site.donor, site.acceptor),
+                    (hydrophobic, donor, acceptor)
+                );
+            } else {
+                assert_eq!(
+                    actual,
+                    Err(fd_core::EvalError::InvalidInput("unknown XS type ID"))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn vinardo_profile_equals_profile_routed_scorer_for_all_type_pairs() {
     use fd_scoring::{probe_parameters_for_profile, ScoringProfileId};
     let id = ScoringProfileId::Vinardo;
