@@ -327,9 +327,8 @@ pub(super) fn append(
                 .map(|v| v.len())
                 .sum::<usize>();
         checkpoint_buf.clear();
-        if checkpoint_buf.capacity() < needed {
-            checkpoint_buf.reserve(needed - checkpoint_buf.capacity());
-        }
+        // reserve counts from the current length, which is zero after clear.
+        checkpoint_buf.reserve(needed);
         for field in fields.into_iter().take(count) {
             let text = field.unwrap_or_default();
             checkpoint_buf.extend_from_slice(&(text.len() as u64).to_le_bytes());
@@ -1860,6 +1859,45 @@ mod tests {
 
     fn entries(root: &Path) -> usize {
         fs::read_dir(root).unwrap().count()
+    }
+
+    #[test]
+    fn checkpoint_bytes_and_spans_match_across_buffer_growth_and_reuse() {
+        for pool in [false, true] {
+            let dir = root("checkpoint");
+            let db = open_text(&dir, pool).unwrap();
+            let path = dir.join("checkpoint");
+            lock(&db).unwrap().checkpoint = Some(File::create(&path).unwrap());
+            let mut expected = Vec::new();
+            for (id, size) in [("first", 256), ("larger", 384), ("short", 1)] {
+                let mut row = TaskRecord::failed(id, "search", "", Cache::None);
+                row.status = "completed";
+                row.failure_kind = "";
+                let fields = [
+                    ("poses.sdf", "s".repeat(size)),
+                    ("poses.pdbqt", "p".repeat(size)),
+                    ("scores.tsv", "é".to_owned()),
+                    ("manifest.json", "{}".to_owned()),
+                    ("empirical_pool.json", "[]".to_owned()),
+                ];
+                let start = expected.len();
+                let mut artifacts = BTreeMap::new();
+                for (name, text) in fields.into_iter().take(if pool { 5 } else { 4 }) {
+                    expected.extend_from_slice(&(text.len() as u64).to_le_bytes());
+                    expected.extend_from_slice(text.as_bytes());
+                    artifacts.insert(name.to_owned(), text);
+                }
+                append(&db, &row, &artifacts).unwrap();
+                let guard = lock(&db).unwrap();
+                let span = &guard.pending[id];
+                assert_eq!(span.offset, start as u64);
+                assert_eq!(span.length, expected.len() - start);
+                assert_eq!(span.sha256, fd_optim::cache::sha256(&expected[start..]));
+            }
+            drop(db);
+            assert_eq!(fs::read(path).unwrap(), expected);
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
