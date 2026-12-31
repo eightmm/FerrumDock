@@ -15,10 +15,13 @@ finally:
     sys.path.pop(0)
 
 
-LOG = f"""ptxas info    : Compiling entry function '{probe.ENTRY}' for 'sm_120'
+SUMMARY = 'ptxas info    : Used 128 registers, used 1 barriers, 624 bytes cumulative stack size'
+LOG = f"""ptxas info    : 772 bytes gmem
+ptxas info    : Compiling entry function '{probe.ENTRY}' for 'sm_120'
 ptxas info    : Function properties for {probe.ENTRY}
     624 bytes stack frame, 528 bytes spill stores, 1280 bytes spill loads
-ptxas info    : Used 128 registers, used 1 barriers, 624 bytes cumulative stack size
+{SUMMARY}
+ptxas info    : Compile time = 481.944 ms
 ptxas info    : Function properties for {probe.EVAL}
     0 bytes stack frame, 68 bytes spill stores, 56 bytes spill loads
 """
@@ -78,7 +81,10 @@ class SassTests(unittest.TestCase):
             def run(cmd, cwd, **kwargs):
                 if cmd[0] == str(compiler):
                     (cwd / 'kernel.cubin').write_bytes((cwd / 'kernel.ptx').read_bytes())
-                    return subprocess.CompletedProcess(cmd, 0, LOG.encode())
+                    log = LOG
+                    if cwd.name == 'candidate':
+                        log = log.replace(SUMMARY, SUMMARY + ', 4096 bytes smem')
+                    return subprocess.CompletedProcess(cmd, 0, log.encode())
                 self.assertEqual(cmd, [str(dump), '--dump-sass', 'kernel.cubin'])
                 arm = (cwd / cmd[-1]).read_text()
                 self.assertEqual(arm, cwd.name)
@@ -103,7 +109,9 @@ class SassTests(unittest.TestCase):
             default = json.loads((root / 'default/comparison.json').read_text())
             static = json.loads((root / 'static/comparison.json').read_text())
             self.assertEqual(default['scope'], 'offline-static-only')
-            self.assertEqual(default['increased'], [])
+            self.assertEqual(default['baseline']['entry']['static_shared_bytes'], 0)
+            self.assertEqual(default['candidate']['entry']['static_shared_bytes'], 4096)
+            self.assertEqual(default['increased'], ['entry.static_shared_bytes'])
             self.assertNotIn('cuobjdump_sha256', default)
             tool_digest = hashlib.sha256(b'disassembler').hexdigest()
             self.assertEqual(static.pop('cuobjdump_sha256'), tool_digest)
@@ -145,8 +153,41 @@ class ResourceTests(unittest.TestCase):
     def test_entry_and_helper_are_distinct(self):
         got = probe.resources(LOG, 'sm_120')
         self.assertEqual(got['entry'], dict(stack_bytes=624, spill_store_bytes=528,
-                                             spill_load_bytes=1280, registers=128))
+                                            spill_load_bytes=1280, registers=128, static_shared_bytes=0))
         self.assertEqual(got['evaluator'], dict(stack_bytes=0, spill_store_bytes=68, spill_load_bytes=56))
+
+    def test_static_shared_memory_with_optional_stack_and_constant_banks(self):
+        for counters, expected in [
+            ('used 1 barriers', 0),
+            ('used 1 barriers, 0 bytes smem', 0),
+            ('used 1 barriers, 512 bytes cumulative stack size, 4096 bytes smem', 4096),
+            ('used 1 barriers, 616 bytes cumulative stack size, 592 bytes cmem[0], 272 bytes cmem[2]', 0),
+            ('used 1 barriers, 472 bytes cumulative stack size, 6144 bytes smem, '
+             '592 bytes cmem[0], 272 bytes cmem[2]', 6144),
+        ]:
+            with self.subTest(counters=counters):
+                log = LOG.replace(SUMMARY, 'ptxas info    : Used 128 registers, ' + counters)
+                entry = probe.resources(log, 'sm_120')['entry']
+                self.assertEqual(entry['static_shared_bytes'], expected)
+                self.assertNotIn('dynamic_shared_bytes', entry)
+
+    def test_missing_duplicate_or_malformed_entry_counters(self):
+        for summary in [
+            '', SUMMARY + '\n' + SUMMARY, SUMMARY + '\n' + SUMMARY + ', 32 bytes smem',
+            SUMMARY.replace('128 registers', 'registers'),
+            SUMMARY + ', 128 registers',
+            SUMMARY + ', 32 bytes smem, 32 bytes smem',
+            SUMMARY + ', 0 bytes smem, 32 bytes smem',
+            SUMMARY + '\nptxas info    : 32 bytes smem',
+            SUMMARY + ', bytes smem', SUMMARY + ', -1 bytes smem',
+            SUMMARY + ', 1.5 bytes smem', SUMMARY + ', 32 smem',
+            SUMMARY + ', 32 bytes smem[0]', SUMMARY + ', 32 bytes smem,',
+            SUMMARY + ', 32 bytes dynamic smem', SUMMARY + ', 32 bytes smem extra',
+        ]:
+            with self.subTest(summary=summary), self.assertRaises(ValueError):
+                probe.resources(LOG.replace(SUMMARY, summary), 'sm_120')
+        with self.assertRaises(ValueError):
+            probe.resources(LOG.replace(SUMMARY, '') + SUMMARY + '\n', 'sm_120')
 
     def test_malformed_or_mixed_report_cannot_pass(self):
         for text in [LOG * 2, LOG.replace('sm_120', 'sm_89'), LOG.replace(probe.EVAL, 'other'),

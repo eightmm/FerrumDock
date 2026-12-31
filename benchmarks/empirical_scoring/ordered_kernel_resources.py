@@ -1,5 +1,8 @@
 """Offline K3a compiler resource comparison. Never loads a CUDA driver or launches a kernel.
 
+Entry static_shared_bytes is the ptxas smem counter. Dynamic shared memory
+is specified at launch and cannot be inferred from this report.
+
 Optional SASS counts describe static instructions in the compiled entry, including
 predicated sites and embedded routines. They cannot establish executed traffic,
 performance, or kernel qualification.
@@ -88,6 +91,30 @@ def disassemble(tool, arch, out, tool_digest):
                 counts=sass_counts(run.stdout.decode('ascii'), arch))
 
 
+def entry_resources(log, tail):
+    # With --entry there must be exactly one Used summary, immediately after
+    # the entry frame. Helpers have their own frames but no Used summary.
+    summaries = re.findall(r'^ptxas info +: Used\b.*$', log, re.M)
+    if len(summaries) != 1 or summaries[0] != tail.partition('\n')[0]:
+        raise ValueError('missing, duplicate or misplaced entry resource summary')
+
+    # Validate the complete line before treating an omitted smem field as zero.
+    # Older targets also report constant memory banks on the same line.
+    match = re.fullmatch(
+        r'ptxas info +: Used ([1-9][0-9]*) registers'
+        r'(?:, used [0-9]+ barriers)?'
+        r'(?:, [0-9]+ bytes cumulative stack size)?'
+        r'(?:, ([0-9]+) bytes smem)?'
+        r'(?:, [0-9]+ bytes cmem\[[0-9]+\])*',
+        summaries[0],
+    )
+    if not match:
+        raise ValueError('malformed entry resource summary')
+    if len(re.findall(r'\bsmem\b', log)) != int(match[2] is not None):
+        raise ValueError('unexpected smem counter outside the entry summary')
+    return dict(registers=int(match[1]), static_shared_bytes=int(match[2] or 0))
+
+
 def resources(log, arch):
     """Read one ptxas verbose report, not concatenated launches or mixed targets."""
     headers = re.findall(r"^ptxas info +: Compiling entry function '([^']+)' for '([^']+)'$", log, re.M)
@@ -105,10 +132,7 @@ def resources(log, arch):
             raise ValueError(f'malformed {role} resource report')
         result[role] = dict(zip(('stack_bytes', 'spill_store_bytes', 'spill_load_bytes'), map(int, frame.groups())))
         if role == 'entry':
-            registers = re.match(r'ptxas info +: Used ([1-9][0-9]*) registers\b', tail[frame.end():])
-            if not registers:
-                raise ValueError('missing entry register count')
-            result[role]['registers'] = int(registers[1])
+            result[role].update(entry_resources(log, tail[frame.end():]))
     return result
 
 

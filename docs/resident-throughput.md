@@ -244,6 +244,10 @@ sites in each single-entry cubin. The comparison includes the embedded
 evaluator and predicated sites. Each arm keeps disassembly, stderr, tool and
 artifact digests, command and exit. The parser requires the observed two-word
 instruction format; do not interpret missing or unsupported dumps as zero.
+`entry.static_shared_bytes` counts only the ptxas `smem` field (zero when
+omitted from a valid summary). The `increased` array includes increases in
+this field. A successful run means the report was produced, not that the
+array is empty. Add launch-time dynamic shared memory separately.
 
 On sm_120, ptxas 13.2.78, baseline `d0a2dd3a…` used 128 registers,
 624 B stack and 528/1280 B spill stores/loads. Hoisting grid headers
@@ -315,6 +319,25 @@ static synchronization sites do not imply less dynamic work. Live checks
 must cover rejected trials, reinitialization, repeated endpoints, partial
 tiles, 1,023/1,024/1,025 pairs and both sides of 64 atoms. No change to
 bundled PTX. Local probes: `data/local/six-e976c1c0/{radial1,radial_column1,direct1}`.
+
+**Shared pair prefixes (offline experiments only, 2026-12-31).**
+On top of the explicitly rounded one-word + column variant, cache the first
+256 or 384 derivatives per warp in shared memory and index the remaining
+global words at `chain * max(np - cap, 0) + k - cap` only when `k >= cap`.
+Both packed probes at sm_120 used 128 registers, 512 B stack, 412/1144 B
+spill stores/loads and 40/40 B evaluator spills. Both increased static shared
+memory on all three architectures (4,096 / 6,144 B per block). With four warps
+and 64 atoms, add 10,240 B dynamic for totals of 14,336 / 16,384 B per block,
+before hardware rounding and reservations. The latter leaves no headroom for
+four blocks in 64 KiB. This is arithmetic, not observed occupancy.
+
+For 24,282,371 pairs in 100k rows the prefixes cover 76.543% / 90.389% of
+pair indices, **not** measured cache hits. A separately right-sized bucketed
+host would request mean global workspace 2.57 / 2.37 MB versus 3.62 MB
+for one word and 6.80 MB for XYZ. Current allocation is unchanged. A fixed
+four-warp cache needs a matching launch bound, static plus dynamic admission,
+separate OPT00 global sizing with a non-null empty allocation and live checks.
+The generic ordered route still needs three words. No speed or parity claim.
 
 **Prelaunch memory recovery.** Continuous admission may reserve spare
 capacity for a future ligand. If the fresh constructor reports only
