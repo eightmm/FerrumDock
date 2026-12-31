@@ -1175,8 +1175,8 @@ fn header_field(header: &str, key: &str) -> Option<String> {
     })
 }
 
-struct StoredDofPose {
-    task_id: String,
+struct StoredDofPose<'a> {
+    task_id: &'a str,
     ligand_key: String,
     rank: u32,
     reported_score: f64,
@@ -1195,12 +1195,22 @@ struct StoredDofPose {
 }
 
 struct StoredDofTask {
-    task_id: String,
     status: String,
     best_score: Option<f64>,
     seed: u64,
     backend: String,
     optimizer: String,
+}
+
+/// Order the best `count` DOF rows by (score `total_cmp`, task ID), partitioning
+/// first so that rows outside the requested prefix are never sorted.
+fn select_top_dof(rows: &mut Vec<(f64, &str)>, count: usize) {
+    let compare = |a: &(f64, &str), b: &(f64, &str)| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1));
+    if count < rows.len() {
+        rows.select_nth_unstable_by(count, compare);
+        rows.truncate(count);
+    }
+    rows.sort_unstable_by(compare);
 }
 
 fn extract_dof(
@@ -1259,7 +1269,6 @@ fn extract_dof(
 
     // 1. Read task metadata (compact) and check uniqueness.
     let mut tasks_by_id: HashMap<String, StoredDofTask> = HashMap::new();
-    let mut completed_scores: Vec<(f64, String)> = Vec::new();
     for batch in tasks_reader.build()? {
         let batch = batch?;
         let s = |name: &str| {
@@ -1290,17 +1299,13 @@ fn extract_dof(
             }
             let status = statuses.value(i).to_owned();
             let best_score = (!scores.is_null(i)).then(|| scores.value(i));
-            if status == "completed" {
-                let sc = best_score
-                    .filter(|v| v.is_finite())
-                    .ok_or("invalid completed score in tasks.parquet")?;
-                completed_scores.push((sc, id.to_owned()));
+            if status == "completed" && !best_score.is_some_and(f64::is_finite) {
+                return Err("invalid completed score in tasks.parquet".into());
             }
             if tasks_by_id
                 .insert(
                     id.to_owned(),
                     StoredDofTask {
-                        task_id: id.to_owned(),
                         status,
                         best_score,
                         seed: seeds.value(i),
@@ -1315,15 +1320,23 @@ fn extract_dof(
         }
     }
 
-    let wanted_order: Vec<(f64, String)> = match selection {
+    // Ranked rows and everything keyed by them borrow the IDs owned by `tasks_by_id`.
+    let wanted_order: Vec<(f64, &str)> = match selection {
         Selection::Task(id) => {
-            let t = tasks_by_id.get(id).ok_or("unknown screen task ID")?;
+            let (id, t) = tasks_by_id
+                .get_key_value(id)
+                .ok_or("unknown screen task ID")?;
             if t.status != "completed" {
                 return Err("task has no poses; see batch_summary.tsv".into());
             }
-            vec![(t.best_score.unwrap_or(0.0), t.task_id.clone())]
+            vec![(t.best_score.unwrap_or(0.0), id.as_str())]
         }
         Selection::Top { count, .. } => {
+            let mut completed_scores: Vec<(f64, &str)> = tasks_by_id
+                .iter()
+                .filter(|(_, t)| t.status == "completed")
+                .filter_map(|(id, t)| Some((t.best_score?, id.as_str())))
+                .collect();
             if completed_scores.is_empty() {
                 return Err("no completed screen tasks".into());
             }
@@ -1333,16 +1346,14 @@ fn extract_dof(
                     return Err("no poses matched export filters".into());
                 }
             }
-            completed_scores
-                .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            completed_scores.truncate(count);
+            select_top_dof(&mut completed_scores, count);
             completed_scores
         }
     };
-    let wanted_ids: BTreeSet<String> = wanted_order.iter().map(|(_, id)| id.clone()).collect();
+    let wanted_ids: BTreeSet<&str> = wanted_order.iter().map(|&(_, id)| id).collect();
 
     // 2. Scan poses.parquet and retain ONLY poses matching wanted_ids + ExportFilter.
-    let mut poses_by_task: BTreeMap<String, Vec<StoredDofPose>> = BTreeMap::new();
+    let mut poses_by_task: BTreeMap<&str, Vec<StoredDofPose<'_>>> = BTreeMap::new();
     let mut needed_ligands: BTreeSet<String> = BTreeSet::new();
     for batch in poses_reader.build()? {
         let batch = batch?;
@@ -1387,10 +1398,9 @@ fn extract_dof(
             .and_then(|c| c.as_any().downcast_ref::<ListArray>())
             .ok_or("missing torsions column")?;
         for i in 0..batch.num_rows() {
-            let tid = ids.value(i);
-            if !wanted_ids.contains(tid) {
+            let Some(&tid) = wanted_ids.get(ids.value(i)) else {
                 continue;
-            }
+            };
             let rank = ranks.value(i);
             if filter.modes_per_ligand.is_some_and(|k| rank as usize > k) {
                 continue;
@@ -1407,27 +1417,24 @@ fn extract_dof(
             let torsions: Vec<f32> = (0..t_f32.len()).map(|j| t_f32.value(j)).collect();
             let lk = lig_keys.value(i).to_owned();
             needed_ligands.insert(lk.clone());
-            poses_by_task
-                .entry(tid.to_owned())
-                .or_default()
-                .push(StoredDofPose {
-                    task_id: tid.to_owned(),
-                    ligand_key: lk,
-                    rank,
-                    reported_score,
-                    vina_inter: inter.value(i),
-                    vina_intra: intra.value(i),
-                    empirical_score: (!emp.is_null(i)).then(|| emp.value(i)),
-                    rmsd_from_best: rmsd.value(i),
-                    tx: tx.value(i),
-                    ty: ty.value(i),
-                    tz: tz.value(i),
-                    qx: qx.value(i),
-                    qy: qy.value(i),
-                    qz: qz.value(i),
-                    qw: qw.value(i),
-                    torsions,
-                });
+            poses_by_task.entry(tid).or_default().push(StoredDofPose {
+                task_id: tid,
+                ligand_key: lk,
+                rank,
+                reported_score,
+                vina_inter: inter.value(i),
+                vina_intra: intra.value(i),
+                empirical_score: (!emp.is_null(i)).then(|| emp.value(i)),
+                rmsd_from_best: rmsd.value(i),
+                tx: tx.value(i),
+                ty: ty.value(i),
+                tz: tz.value(i),
+                qx: qx.value(i),
+                qy: qy.value(i),
+                qz: qz.value(i),
+                qw: qw.value(i),
+                torsions,
+            });
         }
     }
     if poses_by_task.is_empty() {
@@ -1467,7 +1474,7 @@ fn extract_dof(
         let path = stage.path.join("hits.sdf");
         let mut out = std::io::BufWriter::new(File::create(&path)?);
         let mut emitted = 0usize;
-        for (task_rank_0, (_, tid)) in wanted_order.iter().enumerate() {
+        for (task_rank_0, &(_, tid)) in wanted_order.iter().enumerate() {
             let Some(poses) = poses_by_task.get_mut(tid) else {
                 continue;
             };
@@ -1488,7 +1495,7 @@ fn extract_dof(
                     seed: task.seed,
                 };
                 let mut tags = dof_sd_tags(p);
-                tags.push(("FD_TASK_ID", p.task_id.clone()));
+                tags.push(("FD_TASK_ID", p.task_id.to_owned()));
                 tags.push(("FD_TASK_RANK", (task_rank_0 + 1).to_string()));
                 tags.push(("FD_MODE", (mode_0 + 1).to_string()));
                 let sdf = format_pose_sdf_with_tags(mol, &rec, &meta, &tags)?;
@@ -1518,7 +1525,7 @@ fn extract_dof(
         fs::create_dir(stage.path.join("tasks"))?;
     }
 
-    for (_, tid) in &wanted_order {
+    for &(_, tid) in &wanted_order {
         let Some(poses) = poses_by_task.get_mut(tid) else {
             continue;
         };
@@ -1572,9 +1579,9 @@ fn extract_dof(
     Ok(())
 }
 
-fn dof_sd_tags(p: &StoredDofPose) -> Vec<(&'static str, String)> {
+fn dof_sd_tags(p: &StoredDofPose<'_>) -> Vec<(&'static str, String)> {
     let mut tags = vec![
-        ("task_id", p.task_id.clone()),
+        ("task_id", p.task_id.to_owned()),
         ("rank", p.rank.to_string()),
         ("reported_score", format!("{:.6}", p.reported_score)),
         ("vina_inter", format!("{:.6}", p.vina_inter)),
@@ -1590,7 +1597,7 @@ fn dof_sd_tags(p: &StoredDofPose) -> Vec<(&'static str, String)> {
 fn reconstruct_pose_record(
     mol: &fd_chem::PreparedMolecule,
     kin: &fd_core::MolecularKinematics,
-    p: &StoredDofPose,
+    p: &StoredDofPose<'_>,
 ) -> Result<crate::writer::PoseOutputRecord, Box<dyn std::error::Error>> {
     use fd_core::{Pose, ScoreDirection, UnitQuaternion, Vec3};
     use fd_scoring::{EvaluationMode, ReportedScore};
@@ -2145,5 +2152,117 @@ mod tests {
         drop(open(&root).unwrap());
         assert_eq!(entries(&root), 0);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn next_random(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Unique IDs in an order unrelated to their lexicographic order.
+    fn shuffled_ids(n: usize, state: &mut u64) -> Vec<String> {
+        let mut ids: Vec<String> = (0..n).map(|i| format!("task-{i}")).collect();
+        for i in (1..n).rev() {
+            ids.swap(i, next_random(state) as usize % (i + 1));
+        }
+        ids
+    }
+
+    /// Reference ranking: full sort, then truncate.
+    fn full_sort_top(rows: &mut Vec<(f64, String)>, count: usize) {
+        rows.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        rows.truncate(count);
+    }
+
+    #[test]
+    fn dof_top_selection_matches_full_sort_oracle() {
+        // Heavy ties and both signed zeros, so the ID order and total_cmp matter.
+        const SCORES: [f64; 7] = [-7.5, -1.0, -0.0, 0.0, 1.0, f64::MIN, f64::MAX];
+        let mut state = 0x9e37_79b9_7f4a_7c15;
+        for n in [0, 1, 2, 3, 7, 32, 257, 1000] {
+            for round in 0..8 {
+                let ids = shuffled_ids(n, &mut state);
+                let rows: Vec<(f64, &str)> = ids
+                    .iter()
+                    .map(|id| {
+                        let r = next_random(&mut state) as usize;
+                        // Even rounds are tie-heavy; odd rounds are mostly distinct.
+                        let score = if round % 2 == 0 {
+                            SCORES[r % SCORES.len()]
+                        } else {
+                            (r % 100_000) as f64 / -100.0
+                        };
+                        (score, id.as_str())
+                    })
+                    .collect();
+                for count in [0, 1, 2, n / 2, n.saturating_sub(1), n, n + 1, usize::MAX] {
+                    let mut actual = rows.clone();
+                    select_top_dof(&mut actual, count);
+                    let mut expected: Vec<_> = rows
+                        .iter()
+                        .map(|&(score, id)| (score, id.to_owned()))
+                        .collect();
+                    full_sort_top(&mut expected, count);
+                    let actual: Vec<_> = actual.iter().map(|&(s, id)| (s.to_bits(), id)).collect();
+                    let expected: Vec<_> = expected
+                        .iter()
+                        .map(|(s, id)| (s.to_bits(), id.as_str()))
+                        .collect();
+                    assert_eq!(actual, expected, "n={n} round={round} count={count}");
+                }
+            }
+        }
+        let mut zeros = vec![(0.0, "a"), (-0.0, "c"), (0.0, "b"), (-0.0, "d")];
+        select_top_dof(&mut zeros, 3);
+        let ids: Vec<_> = zeros.iter().map(|&(_, id)| id).collect();
+        assert_eq!(ids, ["c", "d", "a"]);
+    }
+
+    /// CPU-only: cargo test --release -p fd-cli --bin ferrumdock
+    /// dof_top_selection_microbenchmark -- --ignored --nocapture
+    #[test]
+    #[ignore = "synthetic timing, run manually in release mode"]
+    fn dof_top_selection_microbenchmark() {
+        use std::collections::BTreeSet;
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+        const ROUNDS: usize = 15;
+        let median = |run: &dyn Fn() -> Duration| {
+            let mut times: Vec<_> = (0..ROUNDS).map(|_| run()).collect();
+            times.sort_unstable();
+            times[ROUNDS / 2]
+        };
+        for n in [10_000, 100_000, 1_000_000] {
+            let mut state = 0x2545_f491_4f6c_dd1d;
+            let source: Vec<(f64, String)> = shuffled_ids(n, &mut state)
+                .into_iter()
+                .map(|id| ((next_random(&mut state) % 2000) as f64 / -100.0, id))
+                .collect();
+            for count in [1, 100, 10_000] {
+                // Previous strategy: owned IDs, full sort, cloned wanted set.
+                let full = median(&|| {
+                    let start = Instant::now();
+                    let mut rows = black_box(&source).clone();
+                    full_sort_top(&mut rows, count);
+                    let wanted: BTreeSet<String> = rows.iter().map(|(_, id)| id.clone()).collect();
+                    black_box((&rows, &wanted));
+                    start.elapsed()
+                });
+                let partition = median(&|| {
+                    let start = Instant::now();
+                    let mut rows: Vec<(f64, &str)> = black_box(&source)
+                        .iter()
+                        .map(|(score, id)| (*score, id.as_str()))
+                        .collect();
+                    select_top_dof(&mut rows, count);
+                    let wanted: BTreeSet<&str> = rows.iter().map(|&(_, id)| id).collect();
+                    black_box((&rows, &wanted));
+                    start.elapsed()
+                });
+                println!("n={n} count={count} full_sort={full:?} partition={partition:?}");
+            }
+        }
     }
 }

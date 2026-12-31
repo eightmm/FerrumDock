@@ -689,6 +689,59 @@ fn max_coord_diff(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
 }
 
 #[test]
+fn dof_top_export_breaks_cutoff_ties_by_id_not_input_order() {
+    let root = Scratch::new("fd-screen-dof-ties");
+    let manifest = write_manifest(
+        &root.0,
+        "ties.json",
+        &["z", "x2", "x10", "a"].map(|id| cpx_task(id, "3ptb", 42)),
+    );
+    let db = root.0.join("db");
+    run_screen(
+        &manifest,
+        &db,
+        "--result-db --pose-store dof --store-modes 1",
+        0,
+    );
+    let reader =
+        ParquetRecordBatchReaderBuilder::try_new(File::open(db.join("tasks.parquet")).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+    let mut bits = Vec::new();
+    for batch in reader {
+        let batch = batch.unwrap();
+        let scores = col::<arrow_array::Float64Array>(&batch, "best_score");
+        assert_eq!(scores.null_count(), 0);
+        bits.extend(scores.values().iter().map(|s| s.to_bits()));
+    }
+    assert_eq!(bits.len(), 4);
+    assert_eq!(bits, [bits[0]; 4]);
+    let out = root.0.join("top.sdf");
+    let result = support::run(&[
+        "export",
+        db.to_str().unwrap(),
+        "--top-ligands",
+        "2",
+        "--sdf",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let text = fs::read_to_string(out).unwrap();
+    let records = sdf_records(&text);
+    assert_eq!(records.len(), 2);
+    for (rec, (id, rank)) in records.iter().zip([("a", "1"), ("x10", "2")]) {
+        assert_eq!(sdf_field(rec, "FD_TASK_ID").unwrap(), id);
+        assert_eq!(sdf_field(rec, "FD_TASK_RANK").unwrap(), rank);
+    }
+}
+
+#[test]
 fn dof_pose_store_matches_text_store_compresses_and_supports_lazy_export_filters() {
     let root = Scratch::new("fd-screen-dof-parity");
     // 6 tasks sharing 2 unique ligands (3 seeds each) with up to 10 stored modes.
