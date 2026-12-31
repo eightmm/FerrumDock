@@ -140,6 +140,22 @@ descriptive whole-block 95% [−0.013%, +19.64%]. Median process VRAM 990 →
 2,013.5 MHz). The interval includes zero. Not evidence of a gain over the
 depth-8 control; no change to defaults.
 
+## Archive ordering only: synthetic CPU experiment (2027-01-01)
+
+`cargo run --release --locked --offline -p fd-optim --example archive_compaction -- --order`
+compares full stable sorting, doubling sorted prefixes and heap extraction.
+The prefix is rows consumed, **not** the number of representatives. Validate
+full order against zero-cutoff clustering and every timed prefix by input
+identity, including ties and signed zeros. CPU 6, two runs, three warmups
+then 21 balanced rounds of 20 iterations per arm. At 1,024 and 2,048 rows
+with scrambled distinct, eight-level or signed-zero energies, median paired
+prefix-selection/full-sort time ratios ranged 0.21–0.27 at 64 rows read,
+0.61–0.82 at 256, 0.85–1.30 at 512 and 1.15–1.84 at 1,024. Consuming all
+rows cost 3.54–6.47× with duplicate keys and 10.71–14.87× when presorted.
+The experiment excludes geometry, validation, energy windows and RMSD.
+Keep the production stable sort until real consumption and ordering are
+measured and the whole extraction path improves.
+
 ## Exact axis reuse in candidate geometry: test only (2026-12-31)
 
 The FP64 tree transform can reuse the reference origin and normalized axis
