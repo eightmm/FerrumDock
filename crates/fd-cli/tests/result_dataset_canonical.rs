@@ -72,6 +72,55 @@ fn pose_decode_preserves_coordinate_bits_across_sliced_batches() {
     }
 }
 
+#[test]
+fn validate_interleaved_task_poses_and_cross_task_parent() {
+    let mut chunk = fixture::chunk();
+    let scope = chunk.tasks[0].record.rank_scopes[0].clone();
+    chunk.tasks.clear();
+    chunk.poses.clear();
+    let bench = std::env::var_os("FD_BENCH_CHUNK_VALIDATE").is_some();
+    let count = if bench { 250 } else { 4 };
+    for i in 0..count {
+        let id = format!("task-{i}");
+        let mut task = fixture::task(&id, i, TaskStatus::Completed, rs::AttemptStatus::Succeeded);
+        task.record.requested_modes = 10;
+        task.record.retained_count = 10;
+        task.record.rank_scopes.push(rs::RankScope {
+            scope_id: format!("{id}/final"),
+            ..scope.clone()
+        });
+        chunk.tasks.push(task);
+    }
+    for rank in 1..=10 {
+        for task in &chunk.tasks {
+            chunk.poses.push(fixture::pose(
+                &chunk,
+                &task.record.task_id,
+                rank,
+                rank,
+                rank as f64,
+            ));
+        }
+    }
+    chunk.validate(fixture::RUN).unwrap();
+    if bench {
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            std::hint::black_box(&chunk).validate(fixture::RUN).unwrap();
+        }
+        eprintln!("chunk_validate_25000_ns={}", start.elapsed().as_nanos());
+    }
+    chunk.poses[0].record.parent = Some(rs::PoseParent {
+        pose_id: chunk.poses[1].record.pose_id.clone(),
+        persisted: true,
+    });
+    assert!(chunk
+        .validate(fixture::RUN)
+        .unwrap_err()
+        .to_string()
+        .contains("different task"));
+}
+
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut out, b| {

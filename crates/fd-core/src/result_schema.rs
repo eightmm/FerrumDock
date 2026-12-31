@@ -1844,6 +1844,13 @@ impl TaskRecord {
 
 /// A task with all of its persisted poses: ownership, attempts, ranks.
 pub fn validate_task_poses(task: &TaskRecord, poses: &[PoseRecord]) -> Result<(), SchemaError> {
+    validate_task_pose_refs(task, poses.iter())
+}
+
+fn validate_task_pose_refs<'a>(
+    task: &TaskRecord,
+    mut poses: impl Iterator<Item = &'a PoseRecord> + Clone,
+) -> Result<(), SchemaError> {
     task.validate()?;
     let is_retained_pose = |p: &PoseRecord| -> bool {
         match task.operation {
@@ -1853,12 +1860,12 @@ pub fn validate_task_poses(task: &TaskRecord, poses: &[PoseRecord]) -> Result<()
             }
         }
     };
-    let retained_count_actual = poses.iter().filter(|p| is_retained_pose(p)).count() as u64;
+    let retained_count_actual = poses.clone().filter(|p| is_retained_pose(p)).count() as u64;
     if retained_count_actual != task.retained_count {
         return invalid("retained_count differs from the number of retained poses");
     }
     let mut ids = BTreeSet::new();
-    for p in poses {
+    for p in poses.clone() {
         p.validate()?;
         if p.task_id != task.task_id {
             return invalid("a pose belongs to another task");
@@ -1897,7 +1904,7 @@ pub fn validate_task_poses(task: &TaskRecord, poses: &[PoseRecord]) -> Result<()
         let mut baseline_eval: Option<(&EvaluationRecord, &str)> = None;
         let mut members: Vec<ScopedRank> = Vec::new();
         for p in poses
-            .iter()
+            .clone()
             .filter(|p| p.rank_scope_id.as_deref() == Some(scope.scope_id.as_str()))
         {
             if scope.primary && !is_retained_pose(p) {
@@ -1940,7 +1947,7 @@ pub fn validate_task_poses(task: &TaskRecord, poses: &[PoseRecord]) -> Result<()
             return invalid("every retained pose is ranked in the primary scope");
         }
     }
-    if poses.iter().any(|p| {
+    if poses.any(|p| {
         p.rank_scope_id
             .as_ref()
             .is_some_and(|id| !task.rank_scopes.iter().any(|s| &s.scope_id == id))
@@ -1976,47 +1983,67 @@ pub struct ChunkRows {
     pub poses: Vec<PoseRecord>,
 }
 
-fn unique<'a>(ids: impl Iterator<Item = &'a String>, what: &str) -> Result<(), SchemaError> {
-    let mut seen = BTreeSet::new();
-    for id in ids {
-        if !seen.insert(id) {
+fn index_unique<'a, V>(
+    rows: impl Iterator<Item = (&'a str, V)>,
+    what: &str,
+) -> Result<BTreeMap<&'a str, V>, SchemaError> {
+    let mut index = BTreeMap::new();
+    for (id, value) in rows {
+        if index.insert(id, value).is_some() {
             return invalid(format!("duplicate {what} id {id}"));
         }
     }
-    Ok(())
+    Ok(index)
 }
 
 /// Local foreign-key and invariant check of one chunk.
 pub fn validate_chunk(chunk: &ChunkRows) -> Result<(), SchemaError> {
-    unique(chunk.molecules.iter().map(|m| &m.molecule_id), "molecule")?;
-    for m in &chunk.molecules {
+    validate_chunk_records(
+        &chunk.molecules,
+        &chunk.conformers,
+        chunk.tasks.iter(),
+        chunk.poses.iter(),
+    )
+}
+
+/// Validate borrowed records in input order. Index foreign keys once and
+/// retain references, not copies of pose coordinates and score components.
+pub fn validate_chunk_records<'a>(
+    molecules: &[MoleculeRef],
+    conformers: &[ConformerRef],
+    tasks: impl Iterator<Item = &'a TaskRecord>,
+    poses: impl Iterator<Item = &'a PoseRecord>,
+) -> Result<(), SchemaError> {
+    let molecules_by_id = index_unique(
+        molecules.iter().map(|m| (m.molecule_id.as_str(), m)),
+        "molecule",
+    )?;
+    for m in molecules {
         non_empty("chemical_state_id", &m.chemical_state_id)?;
     }
-    unique(
-        chunk.conformers.iter().map(|c| &c.conformer_id),
+    let conformers_by_id = index_unique(
+        conformers.iter().map(|c| (c.conformer_id.as_str(), c)),
         "conformer",
     )?;
-    unique(chunk.tasks.iter().map(|t| &t.task_id), "task")?;
-    unique(chunk.poses.iter().map(|p| &p.pose_id), "pose")?;
-    for c in &chunk.conformers {
-        let Some(m) = chunk
-            .molecules
-            .iter()
-            .find(|m| m.molecule_id == c.molecule_id)
-        else {
+    // Consume each caller iterator only once so identity and ownership
+    // checks cannot see different streams of records.
+    let tasks: Vec<_> = tasks.collect();
+    let poses: Vec<_> = poses.collect();
+    let mut by_task = index_unique(
+        tasks.iter().map(|t| (t.task_id.as_str(), Vec::new())),
+        "task",
+    )?;
+    let poses_by_id = index_unique(poses.iter().map(|&p| (p.pose_id.as_str(), p)), "pose")?;
+    for c in conformers {
+        let Some(m) = molecules_by_id.get(c.molecule_id.as_str()) else {
             return invalid("a conformer references a molecule missing from its chunk");
         };
         if m.atom_count != c.atom_count {
             return invalid("conformer and molecule atom counts differ");
         }
     }
-    let conformer = |id: &str| chunk.conformers.iter().find(|c| c.conformer_id == id);
-    let poses_by_id: BTreeMap<&str, &PoseRecord> = chunk
-        .poses
-        .iter()
-        .map(|p| (p.pose_id.as_str(), p))
-        .collect();
-    for p in &chunk.poses {
+    let conformer = |id: &str| conformers_by_id.get(id).copied();
+    for p in poses {
         let (Some(lig), Some(rec)) = (
             conformer(&p.ligand_conformer_id),
             conformer(&p.receptor_conformer_id),
@@ -2063,18 +2090,14 @@ pub fn validate_chunk(chunk: &ChunkRows) -> Result<(), SchemaError> {
         if lig.atom_count != p.atom_count {
             return invalid("pose and ligand conformer atom counts differ");
         }
-        if !chunk.tasks.iter().any(|t| t.task_id == p.task_id) {
+        let Some(group) = by_task.get_mut(p.task_id.as_str()) else {
             return invalid("a pose references a task missing from its chunk");
-        }
+        };
+        group.push(p);
     }
-    for t in &chunk.tasks {
-        let poses: Vec<PoseRecord> = chunk
-            .poses
-            .iter()
-            .filter(|p| p.task_id == t.task_id)
-            .cloned()
-            .collect();
-        validate_task_poses(t, &poses)?;
+    for t in tasks {
+        let poses = &by_task[t.task_id.as_str()];
+        validate_task_pose_refs(t, poses.iter().copied())?;
         for scope in &t.rank_scopes {
             let mut scope_molecule: Option<&str> = None;
             for p in poses
@@ -2082,12 +2105,7 @@ pub fn validate_chunk(chunk: &ChunkRows) -> Result<(), SchemaError> {
                 .filter(|p| p.rank_scope_id.as_deref() == Some(scope.scope_id.as_str()))
             {
                 let lig_mol = conformer(&p.ligand_conformer_id)
-                    .and_then(|c| {
-                        chunk
-                            .molecules
-                            .iter()
-                            .find(|m| m.molecule_id == c.molecule_id)
-                    })
+                    .and_then(|c| molecules_by_id.get(c.molecule_id.as_str()))
                     .ok_or_else(|| {
                         SchemaError::Invalid(
                             "ranked pose references a ligand molecule missing from chunk".into(),

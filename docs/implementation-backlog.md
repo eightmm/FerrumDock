@@ -366,6 +366,14 @@ seeds before changing candidate selection or allocating more replicas.
 - CH99: reject missing/altered Top8000 license, README or checksum inventory
   despite regenerated package checksums (12 negative controls, two layouts).
   Two existing local archives passed the new check, not a second-host test.
+- Canonical validation: index each chunk's foreign keys once and group
+  borrowed poses in input order instead of rescanning and copying them for
+  each task. Release `validate_interleaved_task_poses_and_cross_task_parent`
+  with `FD_BENCH_CHUNK_VALIDATE=1`, 250 synthetic tasks × 10 two-atom poses,
+  ten validations per process, same paired protocol as below. 73.21 → 27.89 ms
+  (paired −63.28%, interval −65.10 to −56.61, 10/10); repeat 71.77 → 34.68 ms
+  (−57.32%, −62.77 to −2.97, 9/10). Second series noisy. Excludes decoding,
+  I/O and docking; percentages cannot be added to codec improvements.
 - Canonical result codec: move list children and transpose columns without
   cloning nested cells. Keep schema-driven decoding and all null checks rather
   than adding four parallel decoders. Release `result_dataset_canonical`

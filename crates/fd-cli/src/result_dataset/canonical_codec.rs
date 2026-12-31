@@ -1272,30 +1272,31 @@ impl Chunk {
                 return fail("an empty error_message is not a message");
             }
         }
-        let chunk = rs::ChunkRows {
-            molecules: self
-                .molecules
-                .iter()
-                .map(|m| MoleculeRef {
-                    molecule_id: m.molecule_id.clone(),
-                    chemical_state_id: m.identity.chemical_state_id.clone(),
-                    atom_count: m.identity.atoms.len() as u64,
-                })
-                .collect(),
-            conformers: self
-                .conformers
-                .iter()
-                .map(|c| ConformerRef {
-                    conformer_id: c.conformer_id.clone(),
-                    molecule_id: c.molecule_id.clone(),
-                    frame_id: c.frame_id.clone(),
-                    atom_count: c.atom_count,
-                })
-                .collect(),
-            tasks: self.tasks.iter().map(|t| t.record.clone()).collect(),
-            poses: self.poses.iter().map(|p| p.record.clone()).collect(),
-        };
-        rs::validate_chunk(&chunk)?;
+        let molecules: Vec<_> = self
+            .molecules
+            .iter()
+            .map(|m| MoleculeRef {
+                molecule_id: m.molecule_id.clone(),
+                chemical_state_id: m.identity.chemical_state_id.clone(),
+                atom_count: m.identity.atoms.len() as u64,
+            })
+            .collect();
+        let conformers: Vec<_> = self
+            .conformers
+            .iter()
+            .map(|c| ConformerRef {
+                conformer_id: c.conformer_id.clone(),
+                molecule_id: c.molecule_id.clone(),
+                frame_id: c.frame_id.clone(),
+                atom_count: c.atom_count,
+            })
+            .collect();
+        rs::validate_chunk_records(
+            &molecules,
+            &conformers,
+            self.tasks.iter().map(|t| &t.record),
+            self.poses.iter().map(|p| &p.record),
+        )?;
         for p in &self.poses {
             if let (Some(scope), Some(group)) =
                 (p.record.rank_scope_id.as_deref(), &p.comparison_group_id)
