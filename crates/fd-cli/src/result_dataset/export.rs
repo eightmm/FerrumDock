@@ -728,7 +728,12 @@ pub(crate) fn export(root: &Path, path: &Path, top: usize) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(&staged)?;
-    visit(root, Some(&format), top, &mut f)?;
+    {
+        let mut out = io::BufWriter::new(&mut f);
+        visit(root, Some(&format), top, &mut out)?;
+        // Drop suppresses delayed write errors. Never publish a partial export.
+        out.flush()?;
+    }
     f.sync_all()?;
     fs::hard_link(&staged, path)?;
     File::open(parent)?.sync_all()?;
