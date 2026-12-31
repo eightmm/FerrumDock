@@ -225,6 +225,26 @@ poses per 10k run. Median sampled SM clocks were 1,987, 2,032, 2,025,
 1,980 MHz respectively. This compares a compound kernel against stock,
 not the incremental contribution of the bound or a sustained-speed test.
 
+`jg100-live1` (2027-01-01) extended this configuration to one 100k A/B
+pair, host `ff2fd164`, stock `d0a2dd3a…` then private `73116441…` PTX,
+separate 32-task pilots. Screen wall including DB publication fell from
+2,158.037 to 1,867.512 s, **46.34 → 53.55 tasks/s** (+15.56%), 21.58 →
+18.68 ms/task amortized. `jg100-proof1` verified both 344-group DBs:
+zero failures, 204,467,451,175 evaluations and 300,000 stored poses each;
+per-task effort, stored poses and artifact metadata matched the depth-8
+reference. It did not compare the six unstored modes. Neither timed arm
+intersected the flagged worker window in `rad100ba-live1`.
+
+`jg-regime1` checked paired timer and telemetry exports. Mean CUDA kernel
+event intervals fell 146.60 → 134.57 ms (−8.21%, lower in all ten 10k
+manifest slices); D2H intervals rose 17.09 → 20.99 ms. Median SM clocks
+were 2,017 → 2,025 MHz. Intent sync fell 8.52 → 5.18 ms/call and mean
+observe, checkpoint and commit sync times also fell 38–40% per call.
+The two earlier radial comparisons also had faster syncs in the candidate
+arm, including in reverse order. These are overlapping timers, not costs
+to subtract from wall. Do not attribute the 290.53 s difference solely to
+the kernel or treat slices as independent repetitions. No default change.
+
 `tight-live1` evaluated a **different**, default-coefficient-only bound
 without skipping any pair calculation. On 1k tasks, 490,687,510 of
 2,044,349,731 evaluations predicted rejection before pairs (24.00%, up
@@ -556,6 +576,24 @@ intervals, not isolated kernel costs or independent repetitions. Median
 sampled SM clocks were 1,987 → 2,017 MHz, temperature 87 °C both. This
 single fixed-order comparison crosses 50/s but cannot separate order and
 clock effects, qualify sustained speed, or justify a default change.
+
+`rad100ba-live1` reversed the order on a separate lease. B then A took
+2,026.367 and 2,166.625 s; in control → candidate order **46.15 → 49.35 tasks/s**
+(+6.92%, saving 140.26 s), 21.67 → 20.26 ms/task amortized.
+Both runners reported 344 DB groups, 300,000 poses, 204,467,451,175
+evaluations, zero failures and the same task signature as the first pair.
+`radial-lease2` matched both binary hashes, roster, flags and logs across
+orders. For the repeated roster, summed walls A 4,283.437 s vs B 3,999.989 s
+correspond to 46.69 vs 50.00 tasks/s. The candidate cleared the combined
+4,000 s threshold by only **11 ms**, and one of two runs missed 50/s.
+This is neither a sustained pass nor 200,000 unique inputs per arm.
+
+The reverse candidate includes 153 seconds (06:14:33–06:17:06 KST) when
+a worker may have used the GPU: two ignored live tests failed; actual
+concurrent use is unknown. No exclusion or correction. Median whole-device
+SM clocks were 2,032 / 2,025 / 2,017 MHz in equal preceding, flagged and
+following windows. Full-run medians were 2,032 MHz B vs 2,025 MHz A. The
+telemetry cannot establish isolation or attribute the change to that worker.
 
 `rsc10-live1`: **direction reversed** at 10k, still depth 8 staged,
 reuse off. Separate 32-task AB warmup, then ABBA (40.11, 35.50, 30.73,
