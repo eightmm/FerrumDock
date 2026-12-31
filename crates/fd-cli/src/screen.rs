@@ -3046,6 +3046,20 @@ impl SearchSink<'_> {
     }
 }
 
+// A reservation only changes scheduler bookkeeping. Release workspace
+// leases on success, before the caller removes grids or builds a replacement.
+fn reserve_grid_load(
+    pipeline: &mut StreamingPipeline,
+    device: u32,
+    key: &str,
+    bytes: u64,
+    release_workspaces: impl FnOnce(),
+) -> Result<fd_optim::streaming::GridLoad, fd_optim::streaming::PipelineError> {
+    let load = pipeline.start_grid_load(device, key, bytes)?;
+    release_workspaces();
+    Ok(load)
+}
+
 fn release_dispatch_grids(
     resident: &mut BTreeMap<String, u64>,
     evicted: &[String],
@@ -4303,13 +4317,12 @@ fn drive_loop(
             let progress_before_load = progress;
             progress = true;
             loads_started += 1;
-            // Idle workspaces own grid leases. Release them before the
-            // scheduler can evict a grid or reserve bytes for its replacement.
-            if let Some(cont) = continuous.as_mut() {
-                cont.flush_pending_drop(&mut resident_pool);
-            }
-            resident_pool.clear_idle("resident_drop_grid_load");
-            match pipeline.start_grid_load(device, &key, bytes) {
+            match reserve_grid_load(&mut pipeline, device, &key, bytes, || {
+                if let Some(cont) = continuous.as_mut() {
+                    cont.flush_pending_drop(&mut resident_pool);
+                }
+                resident_pool.clear_idle("resident_drop_grid_load");
+            }) {
                 Ok(load) => {
                     let evicted_any = !load.evicted_grids().is_empty();
                     stats.grid_evictions += load.evicted_grids().len();

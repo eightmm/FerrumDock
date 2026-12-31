@@ -171,6 +171,61 @@ fn wave_history_counts_writer_acks_and_observes_live_leases_once_per_crossing() 
     assert_eq!(sample.ready_wait.unwrap().0, n as u64);
 }
 
+#[test]
+fn grid_load_reports_rejection_before_any_eviction() {
+    use fd_optim::streaming::PipelineError;
+
+    let config = PipelineConfig {
+        target_batch: 1,
+        max_wait: 0,
+        host_items: 1,
+        host_bytes: 65536,
+        output_items: 1,
+        output_bytes: 65536,
+        staging_bytes: 16384,
+        alignment: 1,
+        seed: 1,
+    };
+    let device = DeviceCapacity {
+        ordinal: 0,
+        slots: 1,
+        bytes: 65536,
+        grid_entries: 1,
+    };
+    let mut pipe = StreamingPipeline::new(config, vec![device], [TaskId(0)]).unwrap();
+    let mut spec = placeholder_spec(0);
+    spec.key.grid_key = "g".into();
+    pipe.admit(spec).unwrap();
+    pipe.finish_preparation(TaskId(0), Ok(()), 0).unwrap();
+    let load = pipe.start_grid_load(0, "g", 16).unwrap();
+    pipe.finish_grid_load(load, Ok(()), 0).unwrap();
+    let ticket = pipe.dispatch(0).unwrap().unwrap();
+
+    let mut releases = 0;
+    assert!(matches!(
+        reserve_grid_load(&mut pipe, 0, "next", 16, || releases += 1),
+        Err(PipelineError::Backpressure)
+    ));
+    assert!(matches!(
+        reserve_grid_load(&mut pipe, 0, "huge", 65537, || releases += 1),
+        Err(PipelineError::Oversize)
+    ));
+    assert_eq!(releases, 0);
+    assert_eq!(pipe.scheduler_usage().grid_pins, 1);
+
+    let completed = ticket
+        .tasks
+        .iter()
+        .map(|a| (a.id, a.attempt, Ok(())))
+        .collect();
+    pipe.complete_batch(ticket.id, BatchOutcome::Finished(completed))
+        .unwrap();
+    let load = reserve_grid_load(&mut pipe, 0, "next", 16, || releases += 1).unwrap();
+    assert_eq!(releases, 1);
+    assert_eq!(load.evicted_grids(), ["g"]);
+    pipe.finish_grid_load(load, Ok(()), 0).unwrap();
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn interrupted_screen_reuses_a_durable_commit_and_retries_an_uncommitted_task() {
