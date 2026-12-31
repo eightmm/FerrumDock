@@ -122,6 +122,19 @@ of the library and CLI lanes and a four-replay CR07 prefix receipt (408
 launch groups, 804 comparisons). This does **not** invalidate earlier atomic
 counterexamples or establish the first divergent instruction.
 
+A subsequent `83914918` suite on that GPU passed 21/22 invocations, **failed
+CR07** (exit 101). With the same `d0a2dd3a…` PTX, four warps per block and
+four fresh prefix repeats, ordinary atomic gradients differed twice in 268
+fixture comparisons. Both were 1STP, seed 42, original chunks. At eight
+requested proposals, both runs used 28,800 evaluations but 9,585 vs 9,528
+iterations; chain 27 had proposal index 6 vs 5. A fresh four-proposal prefix
+(init cap 4, replay 4) used 26,064 vs 26,041 evaluations and 8,783 vs 8,769
+iterations; chain 22 differed in RNG state. Best chain 31 in all four outputs
+did not imply equal trajectories. These are distinct executions, not a
+bisection of one launch. No discrepancies were logged in the 268 in-loop
+ordered or 268 staged ordered comparisons. Counts include related prefixes,
+not independent trials. Neither ordered result overrides the failed receipt.
+
 Three ABBA comparisons: `21f0ac80` vs `f5e487df` ordinary ordered and staged
 ordered, plus ordinary vs staged at `f5e487df`. Four fixtures × three seeds,
 17 chains × five proposals, local cap 64, five modes. Every launch had 12
@@ -190,6 +203,25 @@ ABBA edge and rebind comparisons. Its isolated builds failed the stock
 layout assertion (14,476 vs 23,656 bytes). A separate oracle checked the
 intended delta across 2,200 capacity combinations per image, preserving
 the stock assertion for unmodified code. None of the six is promoted.
+
+### Chart and identity probes: isolated times only
+
+Same staged ordered four-fixture event protocol. Relative paired median cost
+and whole-block 95% intervals, without multiple-comparison adjustment. All
+six variants matched the tested snapshots and effort. The chart job timed
+out acquiring a subsequent lease **after** chart replay completed. No timings
+from the timed-out follow-on were counted.
+
+| Isolated variant | Kernel cost change (%) |
+|---|---:|
+| Shuffle trial rotation | +0.247 [+0.171, +0.323] |
+| Guard trial rotation | −0.450 [−0.519, −0.387] |
+| Cache trial rotation | −0.537 [−0.614, −0.447] |
+| Lazy initial identity | +0.237 [+0.015, +0.332] |
+| Lazy identity including resets | −0.001 [−0.026, +0.050] |
+| Lazy identity including resets, column storage | −0.287 [−0.357, −0.255] |
+
+None establishes faster end-to-end screening. Bundled PTX unchanged.
 
 ### 1k staged workspace: no promotion
 
