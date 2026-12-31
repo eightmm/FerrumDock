@@ -127,13 +127,22 @@ def check(prefix, *args, code=0):
 
 def exercise(prefix, manifest):
     check(prefix, "--help")
-    check(prefix, "status")
+    status = check(prefix, "status").splitlines()
     cpu = json.loads(check(prefix, "doctor", "--backend", "cpu", "--json"))
     if (cpu.get("discovery") != "not_probed"
             or cpu.get("source_revision") != manifest["revision"]
             or not isinstance(cpu.get("ptx"), dict)
             or cpu["ptx"].get("sha256") != manifest["ptx_sha256"]):
         raise ValueError("unexpected CPU diagnosis, build identity, or bundled PTX digest")
+    # Internal staging always requires a clean tree. The versioned package
+    # permits explicitly dirty builds for validation, never relabel them clean.
+    internal = manifest.get('schema') == 'fd-linux-internal-stage-v1'
+    dirty = manifest.get('dirty', False if internal else None)
+    identity = [line for line in status if line.startswith(('build_revision = ', 'build_dirty = '))]
+    if (type(dirty) is not bool or (internal and dirty)
+            or not re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', str(manifest['revision']))
+            or identity != [f"build_revision = {manifest['revision']}", f"build_dirty = {str(dirty).lower()}"]):
+        raise ValueError('binary build status differs from archive provenance')
     for args, code in [((), 0), (("--backend", "cuda"), 1), (("--smoke",), 1)]:
         report = json.loads(check(prefix, "doctor", "--json", *args, code=code))
         if report["problem"]["kind"] != "missing_driver" or report["module_load"] != "not_probed":

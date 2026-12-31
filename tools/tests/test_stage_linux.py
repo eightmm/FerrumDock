@@ -259,6 +259,22 @@ class SmokeArchiveKernelConsistency(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, pattern):
                     smoke_linux_archive.prepare(archive, root)
 
+    def test_smoke_rejects_false_clean_claim_before_driver_checks(self):
+        rev = 'a' * 40
+        manifest = dict(schema='fd-linux-package-v1', revision=rev, dirty=False, ptx_sha256='b'*64)
+        def fake_check(_prefix, *args, code=0):
+            if args == ('status',):
+                return f'build_revision = {rev}\nbuild_dirty = true\n'
+            if args == ('doctor', '--backend', 'cpu', '--json'):
+                return json.dumps(dict(discovery='not_probed', source_revision=rev,
+                                       ptx=dict(sha256=manifest['ptx_sha256'])))
+            if args != ('--help',):
+                self.fail('continued despite false clean claim')
+            return ''
+        with mock.patch.object(smoke_linux_archive, 'check', side_effect=fake_check), \
+                self.assertRaisesRegex(ValueError, 'build status'):
+            smoke_linux_archive.exercise(['stub'], manifest)
+
     def test_exercise_rejects_mismatched_embedded_ptx_digest(self):
         manifest = {"revision": "a" * 40, "ptx_sha256": "b" * 64}
         bad_doctor = json.dumps({
