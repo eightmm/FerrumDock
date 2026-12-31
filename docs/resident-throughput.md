@@ -84,6 +84,21 @@ zero proposals. For each of atomic and ordered, four fixtures × seeds
 45,056 matches. This does not locate the first later divergence or clear
 CR07. Require explicit device export and positive write checks for atom data.
 
+## Pair-distance rounding check (2027-01-01)
+
+`radius-jan2` checked a specific contraction risk in the private ordered
+OPT00 experiments. The stock PTX at the pair square root (line 86536,
+`eval_opt00_bounded`) uses `mul.f32` on y, then RN FMAs for x and z:
+`sqrt.rn(fma(z,z,fma(x,x,y*y)))`. The two sites (forward and replay) in
+each of `radial1_both`, `joint_guard`, `full_exp`, `cold_diag`,
+`replay_viol` and `quarters` have the same operand order. The last four
+explicitly round the multiply to nearest. Tracing through the subtracts
+checked offsets 0/4/8 on the same two base registers per site. An outer
+FMA rounding mutation was rejected. The first checker missed the longer
+`replay_viol` gap; the repeat checked all 13 sites. This addresses the
+emitted PTX expression only, not equality of values reaching each site,
+JIT code, pruning safety or performance. No kernel promotion.
+
 ## Early rejection experiments (2027-01-01)
 
 `jg1-scale1`, private radial replay plus pre-pair rejection versus stock,
@@ -401,6 +416,27 @@ paired, while selection rose 5.37%. All 40,064 records matched reference
 signatures; each measured run had zero failed tasks, 20,447,882,825
 evaluations and 30,000 stored poses. The one run above 50/s is not a
 sustained result. Keep the separate staged-only reversal below visible.
+
+`rad100-live2` (2027-01-01) extended **reuse on**, depth 8, to one
+100k A/B pair on the RTX PRO 6000 Blackwell Max-Q. Same `ff2fd164` host,
+stock embedded PTX then private `radial1_both`, separate 32-task pilots.
+Screen wall including DB publication: 2,116.812 → 1,973.621 s, **47.24 →
+50.67 tasks/s** (+7.26%, saving 143.19 s), 21.17 → 19.74 ms/task
+amortized. Excludes input preparation and independent replay. Both arms
+completed 100,000 tasks once, 300,000 stored poses, 204,467,451,175
+evaluations each. `rad100-proof1` independently reread both databases
+(344 row groups each), checked stored payload hashes, scores, preparation,
+build, execution policy, journal and drain; per-task effort, stored poses
+and artifact metadata matched the prior depth-8 reference. Nine modes
+requested; only three stored. Peak pending 24, open intents 32, process
+RSS 627 → 613 MiB. Whole-device memory is not process VRAM.
+
+Mean concurrent kernel event intervals fell 149.85 → 140.06 ms and were
+lower in each corresponding 10k manifest slice. These are overlapping
+intervals, not isolated kernel costs or independent repetitions. Median
+sampled SM clocks were 1,987 → 2,017 MHz, temperature 87 °C both. This
+single fixed-order comparison crosses 50/s but cannot separate order and
+clock effects, qualify sustained speed, or justify a default change.
 
 `rsc10-live1`: **direction reversed** at 10k, still depth 8 staged,
 reuse off. Separate 32-task AB warmup, then ABBA (40.11, 35.50, 30.73,

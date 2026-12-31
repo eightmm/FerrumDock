@@ -23,6 +23,17 @@ Private evidence root `data/local/review-7ff794cc-20261227T040253Z` (R); `base` 
   map values. Workspace tests 1,316 passed, 104 ignored. Not trajectory or
   cross-platform equivalence. `strict_progress.py` exit 0 alone means no
   **loss**; require `after.all_match == 139` for the panel pass.
+- P0-05 serial replay (2027-01-01): `serial139-jan1` completed 139 native
+  runs with zero exits, but the runner exited 3: the parallel-only parser
+  required `cpu_workers=8` on every serial output. Retained those failures.
+  `serial139-proof1` independently verified inputs, timing lines and exact
+  serial stdout against archived `full139-qualified1` minus only the worker
+  line. Rechecking the actual parallel stdout against the pinned wheel gave
+  139/139 targets, 1,250 ranks, 1,237,801,853 search calls, 25,415,880
+  proposals and 57,850 refinement calls. The serial diagnostic was built at
+  `5365cb21` with unrelated CLI grid edits; strict reference sources and
+  lockfile matched the revision. Old parallel binary unavailable. This is
+  output and aggregate effort agreement, not complete trajectory parity.
 - P0-02 `R/p9-live1`: all 91 attempts completed, no missing cells. Cold only;
   10GS CPU/CUDA G0-off deltas +54.26%/+5.50% exceed the 1% overhead limit.
   Passing the harness is not passing that performance gate.
