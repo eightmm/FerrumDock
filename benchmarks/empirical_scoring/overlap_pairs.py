@@ -3,10 +3,24 @@ import argparse
 import csv
 import json
 from pathlib import Path
-from statistics import median
+from statistics import median, variance
 
 from compare_overlap import compare, inspect, require, sha
 from cpu_cache_pairs import paired
+
+
+def paired_metric(pairs, key):
+    if key == 'first_visible_journal_commit_s':
+        missing = {arm: sum(row[arm][key] is None for row in pairs) for arm in 'AB'}
+        if any(missing.values()):
+            # Do not silently drop pairs where the observer missed a short run.
+            return dict(paired_delta_pct=None, ci95=None, missing=missing,
+                        reason='first journal commit not observed before process exit')
+    if not any(r['A'][key] == 0 for r in pairs):
+        return paired(pairs, key)
+    return dict(paired_delta_pct=None, ci95=None, reason='zero baseline in at least one pair',
+                medians={k: median(r[k][key] for r in pairs) for k in 'AB'},
+                variance={k: variance(r[k][key] for r in pairs) for k in 'AB'})
 
 
 def order(lines, arms=('inline', 'overlap')):
@@ -59,7 +73,7 @@ def analyze(root, reader, size):
         result = compare(*runs)
         require(result == json.loads((root/f'pair-{i}.json').read_text()), 'pair replay drift')
         pairs.append(dict(A=result['inline'], B=result['overlap']))
-    stats = {k: paired(pairs, k) for k in ('throughput', 'wall_ms', 'peak_rss_mib',
+    stats = {k: paired_metric(pairs, k) for k in ('throughput', 'wall_ms', 'peak_rss_mib',
                                            'peak_process_vram_mib', 'first_visible_journal_commit_s')}
     return metrics, dict(identity=reference[0], effort_per_launch=reference[2], tasks=size,
                          launches=len(metrics), baseline='inline', candidate='overlap',

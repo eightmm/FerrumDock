@@ -3,11 +3,9 @@ import argparse
 import json
 import math
 from pathlib import Path
-import statistics
 
 from compare_overlap import compare, inspect, require, sha
-from overlap_pairs import order, telemetry, validate_receipt, write_report
-from cpu_cache_pairs import paired
+from overlap_pairs import order, paired_metric, telemetry, validate_receipt, write_report
 from verify_scale import check_build, check_oom_counters
 
 
@@ -106,14 +104,6 @@ def snapshot_stages(batch, *, required=True):
     require(sum(profile[k] for k in nested) <= wait + 0.000002,
             'snapshot subintervals exceed enclosing wait')
     return {k+'_ms': profile[k] for k in nested}
-
-
-def paired_metric(pairs, key):
-    if not any(r['A'][key] == 0 for r in pairs):
-        return paired(pairs, key)
-    return dict(paired_delta_pct=None, ci95=None, reason='zero baseline in at least one pair',
-                medians={k: statistics.median(r[k][key] for r in pairs) for k in 'AB'},
-                variance={k: statistics.variance(r[k][key] for r in pairs) for k in 'AB'})
 
 
 def analyze(root, binaries, reader, size, *, stages=False, snapshot=False, staged_trial=False, reuse_trial=False):

@@ -97,13 +97,13 @@ def make_scale_run(root, *, staged_plan=False, staged_warm=False, staged_measure
     manifest = json.loads(row['manifest_json'])
     manifest['cuda_execution']['ptx_sha256'] = verify_scale.digest(ptx)
     manifest['inputs'] = dict(
-        ligand=dict(molecule_id='t', fdmol_path='library#row=0', fdmol_sha256='ligand',
+        ligand=dict(molecule_id='t', active_torsion_count=8, fdmol_path='library#row=0', fdmol_sha256='ligand',
                     pdbqt_sha256='pdbqt'),
         receptor=dict(fdmol_path=str(library), fdmol_sha256=plan['library']))
     manifest['box'] = dict(center_angstrom=[0]*3, size_angstrom=[20]*3)
     row['manifest_json'] = json.dumps(manifest)
     batch = dict(configuration=batch_config(staged_measured), batches=dict(workspace_oom_splits=0),
-                 tasks=[dict(task, ligand='library#row=0', status='completed', modes_written=3,
+                 tasks=[dict(task, ligand='library#row=0', torsions=8, status='completed', modes_written=3,
                              total_evaluations=20000, best_reported_score=-3)],
                  result_db_sha256=record['result_sha256'], stage_timing_ms=dict(total_evaluations=20000))
     (folder / 'batch_manifest.json').write_text(json.dumps(batch))
@@ -125,6 +125,25 @@ def run_cli(root, library, ptx, row, extra_args=(), out_name='report.json'):
 
 
 class VerifyScaleWorkspace(unittest.TestCase):
+    def test_report_active_torsions_and_shortfall_from_cross_checked_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = make_scale_run(root)
+            report = run_cli(root, *args)['reports'][0]['effort_by_active_torsions']
+            self.assertEqual(set(report), {'8-11', '8+', 'all'})
+            for group in report.values():
+                self.assertEqual(group['tasks'], 1)
+                self.assertEqual(group['chains_requested'], 1024)
+                self.assertEqual(group['missing_chains'], 1)
+                self.assertEqual(group['missing_proposals'], 15)
+            path = root/'1/batch_manifest.json'
+            batch = json.loads(path.read_text())
+            for bad in (7, False, 8.0, None):
+                batch['tasks'][0]['torsions'] = bad
+                path.write_text(json.dumps(batch))
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'torsion'):
+                    run_cli(root, *args, out_name=f'bad-{bad}.json')
+
     def test_validate_rejects_false_effort_and_wrong_start_policy(self):
         for mapping in (ORDERED, STAGED):
             for group, key, value in [('configuration', 'init_sampler', 'halton'),

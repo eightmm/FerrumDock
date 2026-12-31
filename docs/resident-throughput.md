@@ -53,6 +53,12 @@ initialized chains to get failed initialization solves. Every initialized
 chain must attempt every step. The four-attempt limit gives aggregate bounds
 only; a receipt cannot prove each chain's retry history. Do not apply these
 identities to cooperative, energy-only, budgeted or explicit-start runs.
+The verifier cross-checks `inputs.ligand.active_torsion_count` against each
+batch task and emits `effort_by_active_torsions` for nonempty bands 0–3,
+4–7, 8–11 and 12+, plus `all` and the overlapping `8+` subtotal. These
+counts matched the original table on all 40 staged/reuse replay databases.
+If the journal observer misses a first commit, the paired report retains
+all launches and marks that metric unavailable with per-arm missing counts.
 
 ## Torsion-bank selection (opt-in CPU stage, 2026-12-31)
 

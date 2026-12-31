@@ -24,6 +24,18 @@ from verify_sdf_export import expected, audit
 
 
 class WaveControls(unittest.TestCase):
+    def test_unobserved_commit_keeps_every_pair_without_imputing_a_timestamp(self):
+        from compare_reuse import paired_metric
+        key = 'first_visible_journal_commit_s'
+        for arm in 'AB':
+            pairs = [{a: {key: 1.0} for a in 'AB'} for _ in range(10)]
+            pairs[4][arm][key] = None
+            result = paired_metric(pairs, key)
+            self.assertIsNone(result['paired_delta_pct'])
+            self.assertIsNone(result['ci95'])
+            self.assertEqual(result['missing'][arm], 1)
+            self.assertIn('not observed', result['reason'])
+
     def test_selection_stages_are_separate_positive_measurements(self):
         profile = dict(resident_candidate_selection=13., resident_wait_snapshot=9., resident_workspace=2.,
                        resident_tail=10., resident_no_pending=3., writer_commit_ack=1.)

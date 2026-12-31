@@ -138,7 +138,8 @@ def check_warm_batch(root, expect_staged_opt00_workspace, *, record=None, allow_
     return hashlib.sha256(data).hexdigest()
 
 
-def validate(row, task, binary, kernel, steps=15, *, expect_staged_opt00_workspace=False):
+def validate(row, task, binary, kernel, steps=15, *, expect_staged_opt00_workspace=False,
+             phase_counts=None):
     mapping = ordered_mapping(expect_staged_opt00_workspace)
     key = row['task_id']
     m = json.loads(row['manifest_json'])
@@ -160,7 +161,7 @@ def validate(row, task, binary, kernel, steps=15, *, expect_staged_opt00_workspa
             and e['num_modes_requested'] == 9 and e['num_modes_written'] == row['modes_written'] == 3
             and row['total_evaluations'] == e['total_evaluations'] > 0, f'{key}: budget mismatch')
     try:
-        decompose_effort(e, steps)
+        phases = decompose_effort(e, steps)
     except ValueError as error:
         raise ValueError(f'{key}: {error}') from error
     require(len(m['artifacts']) == 3, f'{key}: artifact count')
@@ -178,7 +179,26 @@ def validate(row, task, binary, kernel, steps=15, *, expect_staged_opt00_workspa
                 all(int(score[k]) == pose[k] for k in ('candidate_id', 'chain_id', 'proposal_index')) and
                 float(score['reported_score']) == pose['reported_score'], f'{key}: mismatched mode {i}')
     require(abs(row['best_score'] - m['poses'][0]['reported_score']) <= 5.001e-7, f'{key}: rank one score')
+    if phase_counts is not None:
+        phase_counts.update(phases)
     return m, build['source_revision'], build['source_dirty']
+
+
+def add_torsion_effort(groups, manifest, summary, phases):
+    n = manifest['inputs']['ligand'].get('active_torsion_count')
+    require(type(n) is int and n >= 0 and type(summary.get('torsions')) is int and summary['torsions'] == n,
+            'batch and result active torsion count missing or inconsistent')
+    band = '0-3' if n < 4 else '4-7' if n < 8 else '8-11' if n < 12 else '12+'
+    # The 8+ subtotal overlaps two bands. Never add it to the mutually exclusive bins.
+    labels = (band, 'all', '8+') if n >= 8 else (band, 'all')
+    missing = phases['missing_chains']
+    for label in labels:
+        counts = groups.setdefault(label, Counter())
+        counts.update(phases)
+        counts.update(tasks=1, with_chain_shortfall=int(missing > 0))
+        counts['max_missing_chains'] = max(counts['max_missing_chains'], missing)
+        for field in ('chains_requested', 'total_evaluations', 'total_local_solves', 'failed_local_solves'):
+            counts[field] += manifest['effort'][field]
 
 
 def restart_record(path, record, binary):
@@ -285,12 +305,13 @@ def verify(root, size, binary, kernel, library, record, multi, restart=None, ste
     require(digest(path) == batch['result_db_sha256'] == record['result_sha256'], 'bad Parquet digest')
     file = pq.ParquetFile(path)
     require(file.metadata.num_rows == size, 'Parquet count')
-    builds, effort = set(), Counter()
+    builds, effort, groups = set(), Counter(), {}
     for block in file.iter_batches(batch_size=128):
         block.validate(full=True)
         for row in block.to_pylist():
             task = by_id.pop(row['task_id'])
-            m, revision, dirty = validate(row, task, binary, kernel, steps,
+            phases = {}
+            m, revision, dirty = validate(row, task, binary, kernel, steps, phase_counts=phases,
                                           expect_staged_opt00_workspace=expect_staged_opt00_workspace)
             summary = summaries[task['task_id']]
             e = m['effort']
@@ -303,12 +324,14 @@ def verify(root, size, binary, kernel, library, record, multi, restart=None, ste
             # Validate before set insertion: Python otherwise collapses 0 and False.
             check_build(revision, dirty, expected_revision)
             builds.add((revision, dirty))
+            add_torsion_effort(groups, m, summary, phases)
             effort.update(e)
     require(not by_id and len(builds) == 1 and effort['total_evaluations'] ==
             batch['stage_timing_ms']['total_evaluations'], 'missing records or mixed builds')
     revision, dirty = builds.pop()
     clean = check_build(revision, dirty, expected_revision)
     return dict(n=size, row_groups=file.metadata.num_row_groups, effort=dict(effort),
+                effort_by_active_torsions=groups,
                 build=(revision, dirty), embedded_clean_revision=clean,
                 workspace_oom_splits=splits, workspace_oom_exact_retries=exact_retries,
                 oom_recovery_allowed=allow_oom_recovery,
