@@ -40,6 +40,38 @@ tasks/s (22.01 → 19.61 ms/task amortized), paired +11.80% [11.55, 12.34],
 had higher SM clocks in every pair. Separate comparisons against stock do
 not establish a gain from index stepping over `full_exp`.
 
+`cold1-scale1` (`cold_diag`) gave 45.42 → 50.95 tasks/s, 22.02 → 19.63
+ms/task, paired +11.72% [11.01, 12.56], 10/10 wins. `ordered-panel1`
+recomputed these three 1k comparisons. Candidate SM clocks were higher in
+30/30 pairs (paired medians +1.79%, +2.17%, +2.44% respectively). The
+three samples use the same 1,000-task roster, not independent panels.
+
+Additional compound probes, four-fixture CUDA intervals only: `tcold1-live1`
+496.93 → 441.26 ms (−11.25%), `widebase1-live1` 497.18 → 440.88 ms
+(−11.31%), `violgrid1-live1` 497.22 → 455.71 ms (−8.37%), `quarter1-live1`
+497.18 → 441.84 ms (−11.05%). Each won ten paired intervals vs stock;
+none cleared the 15% gate. No single-change attribution.
+
+`recovery-timing2` linked all 60 measured runs above to finalized batch
+manifest digests. Across the six arm medians, intent sync took 5.06–5.22
+ms/task on the verification worker, but the owner's verification wait was
+only 0.024–0.037 ms/task. This does not bound contention elsewhere.
+Writer commit acknowledgement took 2.62–2.72 ms/task with 3.96–4.01 tasks
+per journal commit sync. These are overlapping or nested stage timings,
+not available wall savings. An isolated ready-permit grouping prototype
+was rejected: writing several durable intents before checking the first
+input can leave later unstarted attempts open on verification failure.
+Keep the worker's first-error boundary and per-attempt durability.
+
+`norm-ptx1` checked the stock, `joint_guard`, `full_exp` and `cold_diag`
+OPT00 MC entry images. Each had three self-accumulating square FMAs fed by
+`div.rn.f32` and consumed by `sqrt.rn.f32`, and six other self-accumulating
+products including matrix work. The candidates shuffled operands at seven
+of those nine sites. All 36 isolated `fma.rn` → `fma.rz` mutations failed
+the static check. Both source norm helpers return the absolute-value
+expression at the first nonfinite input. This is not proof of matching
+runtime operands, NaN payloads, JIT code or iteration histories.
+
 ## Stock repeatability diagnostic (2027-01-01)
 
 `many-first1` used stock PTX, Warp4, 1STP and 10GS, seeds 42/44, eight
@@ -55,7 +87,32 @@ is one outlying launch, not 11 independent failures. Atomic width 32
 and both ordered paths at both widths had 0/352 differences each. This
 does not locate the first divergent operation or prove determinism.
 
+`shared-cross1` exported the actual per-warp shared coordinates and atom
+gradients with diagnostic PTX `d07caf52e5bf`, not the unused global scratch.
+Four fixtures, seeds 32–63, 32 chains, 12 repeats, first evaluation only.
+Against stock, chart gradients, RNG, energy fields and norm matched in
+49,152 comparisons per path. Within each path 0/45,056 repeats differed.
+Between atomic and in-loop ordered, coordinates, energies and RNG matched,
+but 32,736/49,152 atom gradients, 28,824 chart gradients and 5,064 norms
+differed bitwise. Counts include repeats. Mapping differences do not
+explain the isolated within-path disagreement above.
+
+`stock-prefix1` tested 1STP and 10GS with stock PTX, the two seeds and
+widths above, one initialization attempt and **no proposals**. Across 12
+local evaluation caps, 0/557,568 repeat comparisons differed per path.
+This includes failed starts (42,216 atomic, 43,884 ordered including first
+runs), with unavailable vector fields left absent. Not every cap was reached.
+
 ## Recovery and isolated controls (2027-01-01)
+
+`wave-sim-live2` **failed exact equivalence**. In a 96-task atomic ABBA
+check both simulated failures reclaimed 15 reserved suffix workspaces and
+retried once. All arms completed with 96 attempts and 288 stored poses.
+The second injected run differed on one task: +123 evaluations (196,198,799
+vs 196,198,676), +2 truncated and −2 failed local solves, +3 feasible
+candidates observed. Only candidate IDs changed in the three pose metadata
+records, but all three artifact digests changed. `wave-diff1` retained the
+failure. Not physical memory exhaustion or evidence that retry caused it.
 
 `recovery-jan-cpu1`, clean `01ec7f71` (CLI `65ad644b…`), ran
 `recovery_wave.py` with `--backend cpu --count 768 --multi-overlap
