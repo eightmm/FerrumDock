@@ -2,6 +2,37 @@
 
 Scope: Linux NVIDIA, native FP32 Vina, ordered resident independent MC, OPT00 dense BFGS/Armijo. Not the FP64 Vina reference. No change to scoring, chains, iteration caps, accepted step order, seeds, clustering, ranking or output precision. Do not promote the experimental ordered path to the default. Scale ceiling: 100,000 unique ligands.
 
+## Recovery and isolated controls (2027-01-01)
+
+`recovery-jan-cpu1`, clean `01ec7f71` (CLI `65ad644b…`), ran
+`recovery_wave.py` with `--backend cpu --count 768 --multi-overlap
+--negative-probes --require-drain --require-wave-history`. Clean, SIGKILL
+restart and EFBIG recovery each completed 768 tasks, 2,304 stored poses,
+3,222,051 evaluations. Restart reused four commits and retried seven open
+intents; EFBIG recovery reused one and retried eight. Each arm recorded two
+live samples and a clean exit drain. Nine negative checks rejected changed
+requests/inputs, corruption, duplicate IDs or a blocked path. Reopening the
+finalized result changed none of the four checked hashes. Independent
+readback and all 2,304 Parquet rows matched by task for stored payloads,
+manifest effort, poses and artifact metadata (logical digest `b3c42d6a…`);
+physical order differed. This tests neither power loss nor ENOSPC.
+
+`rec1-live1`, experimental reuse of host candidate buffers against `ff2fd164`,
+kept 20,256 task records equivalent (64 ABBA and 1k × 20, depth 8).
+Selection fell from 4.614 to 4.388 ms/task (paired median −7.95%), but
+throughput was 45.21 vs 45.25/s (paired −0.18%, block interval −1.81 to
++2.58%, 5/10 wins). RSS rose from 220.09 to 260.65 MiB and the retained
+buffers were not charged to the host budget. Rejected.
+
+`split64-jan1` checked the isolated ordered launch with stock, radial replay
+and radial plus the pre-pair guard, in ABCCBA order. Four fixtures × 64 seeds
+× 65 chains gave 16,640 distinct fixture/seed/chain cases (16,383 initialized).
+For each image and repetition, compare 15 proposals to compact 4+4+7 using
+state and current/best pose bit digests. The 6,144 groups (399,360 chain
+observations including repetitions and both schedules) agreed. This is not a
+proof of atomic reproducibility, of the numerical bound for arbitrary inputs,
+or of end-to-end speed. No bundled PTX change.
+
 ## 100k verification depth 8 with reuse (2027-01-01)
 
 `jan100-depth8-1`, clean `83914918d942bcad943c430f1bcee4d3a7cbe200`,
