@@ -78,6 +78,22 @@ All 44 DBs including pilot and warmups (20,832 rows) replayed against
 source and matched the same stored outputs and actual evaluation counts.
 No extrapolation to 100k or change to defaults.
 
+The 10k direction check `jan84-10k1` **reversed** this gain: one AB pair
+42.36 → 40.95 tasks/s (23.61 → 24.42 ms/task equivalent, −3.32%).
+Four databases including warmups replayed against source (20,064 rows).
+Both timed runs stored 30,000 poses and charged 20,447,882,825 evaluations.
+Snapshot wait fell 85.36 → 36.84 s, but verification wait rose 6.68 →
+41.39 s, candidate selection 33.87 → 39.25 s and journal intent sync
+116.41 → 126.76 s. These overlapping stages cannot be added or used to
+infer causality. Keep depth 8 as a performance control, not a new default.
+
+`jan82-live1`, depth 8 → 2, independently replayed 44 databases (20,832
+rows). Median 1k throughput 44.67 → 45.09/s (22.40 → 22.19 ms/task),
+paired +0.92%, five-block descriptive 95% [−5.04%, +7.13%]. Both arms
+matched the same per-task effort and stored pose/artifact signatures.
+The depth-2 setting did not establish a gain. Shared hardware; no isolated
+GPU or identical all-nine-mode claim for either experiment.
+
 ### Earlier refill while awaiting durable observe (experimental)
 
 `refill-live2`, `ea84dd7d` vs a dirty scheduler overlay, same ordered DB
