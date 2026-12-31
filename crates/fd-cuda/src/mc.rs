@@ -306,6 +306,7 @@ fn decode_snapshots_opt(
     chains.truncate(states.len());
     chains.reserve(states.len() - chains.len());
     let mut winner: Option<usize> = None;
+    let mut best_energy = 0.0;
     let mut evaluations = 0u64;
     let mut iterations = 0u64;
     for (i, &st) in states.iter().enumerate() {
@@ -314,43 +315,57 @@ fn decode_snapshots_opt(
         if rankable(i)
             && st.has_best != 0
             && st.best_feasible != 0
-            && winner.is_none_or(|prev| st.best_total_energy < states[prev].best_total_energy)
+            && (winner.is_none() || st.best_total_energy < best_energy)
         {
             winner = Some(i);
+            best_energy = st.best_total_energy;
         }
-        let decode = |poses: &SnapshotPoses<'_>, old: Option<&mut LocalOptPoseF32>| {
-            snapshot_pose(
-                poses.translations[i],
-                poses.orientations[i],
-                &poses.torsions[i * nt..(i + 1) * nt],
-                old,
-            )
-        };
-        let mut old = chains.get_mut(i);
-        let cur_pose = match &current {
-            Some(poses) => decode(poses, old.as_deref_mut().map(|c| &mut c.cur_pose)),
-            None => {
-                let mut torsions = old
-                    .as_deref_mut()
-                    .map(|c| std::mem::take(&mut c.cur_pose.torsions))
-                    .unwrap_or_default();
-                torsions.clear();
-                LocalOptPoseF32 {
-                    translation: [0.0; 3],
-                    orientation: [0.0; 4],
-                    torsions,
+        let range = i * nt..(i + 1) * nt;
+        if let Some(chain) = chains.get_mut(i) {
+            // Reuse both pose headers and their angle allocations in place.
+            let update = |dst: &mut LocalOptPoseF32, poses: &SnapshotPoses<'_>| {
+                let t = poses.translations[i];
+                let q = poses.orientations[i];
+                dst.translation = [t.x, t.y, t.z];
+                dst.orientation = [q.w, q.x, q.y, q.z];
+                let angles = &poses.torsions[range.clone()];
+                if dst.torsions.len() == nt {
+                    dst.torsions.copy_from_slice(angles);
+                } else {
+                    dst.torsions.clear();
+                    dst.torsions.extend_from_slice(angles);
                 }
+            };
+            chain.state = st;
+            update(&mut chain.best_pose, &best);
+            if let Some(poses) = &current {
+                update(&mut chain.cur_pose, poses);
+            } else {
+                chain.cur_pose.translation = [0.0; 3];
+                chain.cur_pose.orientation = [0.0; 4];
+                chain.cur_pose.torsions.clear();
             }
-        };
-        let snapshot = McChainSnapshot {
-            state: st,
-            cur_pose,
-            best_pose: decode(&best, old.as_deref_mut().map(|c| &mut c.best_pose)),
-        };
-        if let Some(chain) = old {
-            *chain = snapshot;
         } else {
-            chains.push(snapshot);
+            let decode = |poses: &SnapshotPoses<'_>| {
+                snapshot_pose(
+                    poses.translations[i],
+                    poses.orientations[i],
+                    &poses.torsions[range.clone()],
+                    None,
+                )
+            };
+            chains.push(McChainSnapshot {
+                state: st,
+                cur_pose: current
+                    .as_ref()
+                    .map(decode)
+                    .unwrap_or_else(|| LocalOptPoseF32 {
+                        translation: [0.; 3],
+                        orientation: [0.; 4],
+                        torsions: Vec::new(),
+                    }),
+                best_pose: decode(&best),
+            });
         }
     }
     (chains, winner, evaluations, iterations)
@@ -2541,6 +2556,74 @@ mod tests {
     }
 
     #[test]
+    fn best_only_snapshot_clears_current_and_preserves_storage() {
+        let n = 1024;
+        let nt = 8;
+        let states: Vec<_> = (0..n)
+            .map(|i| FdMcChainStateF32 {
+                total_evaluations: 101,
+                total_iterations: 16,
+                has_best: 1,
+                best_feasible: 1,
+                best_total_energy: -(i as f32),
+                ..Default::default()
+            })
+            .collect();
+        let t = vec![
+            FdVec3F32 {
+                x: -0.0,
+                y: 1.,
+                ..Default::default()
+            };
+            n
+        ];
+        let q = vec![
+            FdVec4F32 {
+                w: 1.,
+                ..Default::default()
+            };
+            n
+        ];
+        let angles = vec![-0.0; n * nt];
+        let poses = || SnapshotPoses {
+            translations: &t,
+            orientations: &q,
+            torsions: &angles,
+        };
+        let decode = |chains, full: bool| {
+            decode_snapshots_opt(&states, full.then(poses), poses(), nt, chains, |_| true)
+        };
+        let (first, ..) = decode(Vec::new(), true);
+        let ptr = first[0].cur_pose.torsions.as_ptr();
+        let (mut chains, winner, evals, iters) = decode(first, false);
+        assert_eq!(
+            (winner, evals, iters),
+            (Some(n - 1), 101 * n as u64, 16 * n as u64)
+        );
+        for c in &chains {
+            assert_eq!(c.cur_pose.translation, [0.; 3]);
+            assert_eq!(c.cur_pose.orientation, [0.; 4]);
+            assert!(c.cur_pose.torsions.is_empty());
+            assert_eq!(c.best_pose.torsions[7].to_bits(), (-0.0f32).to_bits());
+        }
+        (chains, ..) = decode(chains, true);
+        assert_eq!(chains[0].cur_pose.torsions.as_ptr(), ptr);
+        assert_eq!(
+            chains[0].cur_pose.translation[0].to_bits(),
+            (-0.0f32).to_bits()
+        );
+        if std::env::var_os("FD_BENCH_SNAPSHOT_REUSE").is_some() {
+            for full in [false, true] {
+                let start = std::time::Instant::now();
+                for _ in 0..2000 {
+                    (chains, ..) = std::hint::black_box(decode(chains, full));
+                }
+                eprintln!("snapshot_full_{full}_ns={}", start.elapsed().as_nanos());
+            }
+        }
+    }
+
+    #[test]
     fn snapshot_batch_reuse_preserves_slices_effort_and_ranking() {
         let states: Vec<_> = [-2., -9., -12., -11., -2.]
             .into_iter()
@@ -2642,6 +2725,227 @@ mod tests {
                 .map(|x| x.to_bits())
                 .eq(angles.iter().map(|x| x.to_bits())));
             assert_eq!(pose, snapshot_pose(t, q, &angles, None));
+        }
+    }
+
+    #[test]
+    fn decode_snapshots_opt_matches_reference_across_reuse_and_edge_cases() {
+        fn pose_bits(p: &LocalOptPoseF32) -> Vec<u32> {
+            p.translation
+                .iter()
+                .chain(&p.orientation)
+                .chain(&p.torsions)
+                .map(|x| x.to_bits())
+                .collect()
+        }
+
+        fn reference_decode(
+            states: &[FdMcChainStateF32],
+            current: Option<SnapshotPoses<'_>>,
+            best: SnapshotPoses<'_>,
+            nt: usize,
+            rankable: impl Fn(usize) -> bool,
+        ) -> (Vec<McChainSnapshot>, Option<usize>, u64, u64) {
+            let mut chains = Vec::with_capacity(states.len());
+            let mut winner: Option<usize> = None;
+            let mut evals = 0u64;
+            let mut iters = 0u64;
+            for (i, &st) in states.iter().enumerate() {
+                evals += u64::from(st.total_evaluations);
+                iters += u64::from(st.total_iterations);
+                if rankable(i)
+                    && st.has_best != 0
+                    && st.best_feasible != 0
+                    && winner
+                        .is_none_or(|prev| st.best_total_energy < states[prev].best_total_energy)
+                {
+                    winner = Some(i);
+                }
+                let cur_pose = match &current {
+                    Some(p) => snapshot_pose(
+                        p.translations[i],
+                        p.orientations[i],
+                        &p.torsions[i * nt..(i + 1) * nt],
+                        None,
+                    ),
+                    None => LocalOptPoseF32 {
+                        translation: [0.0; 3],
+                        orientation: [0.0; 4],
+                        torsions: Vec::new(),
+                    },
+                };
+                let best_pose = snapshot_pose(
+                    best.translations[i],
+                    best.orientations[i],
+                    &best.torsions[i * nt..(i + 1) * nt],
+                    None,
+                );
+                chains.push(McChainSnapshot {
+                    state: st,
+                    cur_pose,
+                    best_pose,
+                });
+            }
+            (chains, winner, evals, iters)
+        }
+
+        let energies = [
+            -0.0f32,
+            f32::NAN,
+            -4.5,
+            -4.5,
+            -9.25,
+            -9.25,
+            f32::NEG_INFINITY,
+            -1.0,
+        ];
+        let mut reused: Vec<McChainSnapshot> = Vec::new();
+        for (step, &(n, nt, include_current, nan_first, filtered)) in [
+            (0usize, 0usize, false, false, false),
+            (5, 4, true, false, false),
+            (5, 4, false, false, true),
+            (5, 4, false, true, false),
+            (3, 0, false, false, false),
+            (3, 0, true, false, true),
+            (8, 3, true, false, false),
+            (8, 3, false, false, true),
+            (8, 3, false, true, false),
+            (0, 5, true, false, false),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let states: Vec<_> = (0..n)
+                .map(|i| FdMcChainStateF32 {
+                    total_evaluations: u32::MAX - (i as u32 + step as u32),
+                    total_iterations: (i as u32 + 1) * (step as u32 + 1),
+                    best_total_energy: if nan_first && i == 0 {
+                        f32::NAN
+                    } else {
+                        energies[(i + step) % energies.len()]
+                    },
+                    has_best: u32::from(!(i == 2 && !nan_first)),
+                    best_feasible: u32::from(!(i == 6 && !nan_first)),
+                    ..Default::default()
+                })
+                .collect();
+            let cur_t: Vec<_> = (0..n)
+                .map(|i| FdVec3F32 {
+                    x: if i % 2 == 0 { -0.0 } else { i as f32 },
+                    y: step as f32,
+                    z: -(i as f32),
+                    _pad: 0.0,
+                })
+                .collect();
+            let cur_q: Vec<_> = (0..n)
+                .map(|i| FdVec4F32 {
+                    w: 1.0,
+                    x: -(i as f32) * 0.25,
+                    y: 0.0,
+                    z: -0.0,
+                })
+                .collect();
+            let cur_tor: Vec<f32> = (0..n * nt)
+                .map(|k| if k == 0 { -0.0 } else { k as f32 + step as f32 })
+                .collect();
+            let best_t: Vec<_> = cur_t
+                .iter()
+                .map(|t| FdVec3F32 {
+                    x: t.x + 10.0,
+                    y: -t.y,
+                    z: t.z - 0.5,
+                    _pad: 0.0,
+                })
+                .collect();
+            let best_q: Vec<_> = cur_q
+                .iter()
+                .map(|q| FdVec4F32 {
+                    w: -q.w,
+                    x: q.x,
+                    y: 0.5,
+                    z: q.z,
+                })
+                .collect();
+            let best_tor: Vec<f32> = cur_tor.iter().map(|&v| -v).collect();
+
+            let prev_best_ptrs: Vec<(*const f32, usize)> = reused
+                .iter()
+                .map(|c| {
+                    (
+                        c.best_pose.torsions.as_ptr(),
+                        c.best_pose.torsions.capacity(),
+                    )
+                })
+                .collect();
+            let prev_cur_ptrs: Vec<(*const f32, usize)> = reused
+                .iter()
+                .map(|c| (c.cur_pose.torsions.as_ptr(), c.cur_pose.torsions.capacity()))
+                .collect();
+
+            let make_cur = || {
+                include_current.then_some(SnapshotPoses {
+                    translations: &cur_t,
+                    orientations: &cur_q,
+                    torsions: &cur_tor,
+                })
+            };
+            let make_best = || SnapshotPoses {
+                translations: &best_t,
+                orientations: &best_q,
+                torsions: &best_tor,
+            };
+            let rankable = |i: usize| !filtered || i % 2 == 1;
+
+            let (want_chains, want_winner, want_evals, want_iters) =
+                reference_decode(&states, make_cur(), make_best(), nt, rankable);
+            let (got_chains, got_winner, got_evals, got_iters) =
+                decode_snapshots_opt(&states, make_cur(), make_best(), nt, reused, rankable);
+
+            assert_eq!(
+                (got_winner, got_evals, got_iters),
+                (want_winner, want_evals, want_iters),
+                "step {step}"
+            );
+            assert_eq!(got_chains.len(), want_chains.len(), "step {step}");
+            for (i, (got, want)) in got_chains.iter().zip(&want_chains).enumerate() {
+                assert_eq!(
+                    got.state.best_total_energy.to_bits(),
+                    want.state.best_total_energy.to_bits(),
+                    "step {step} chain {i} energy bits"
+                );
+                assert_eq!(got.state.total_evaluations, want.state.total_evaluations);
+                assert_eq!(got.state.total_iterations, want.state.total_iterations);
+                assert_eq!(
+                    pose_bits(&got.cur_pose),
+                    pose_bits(&want.cur_pose),
+                    "step {step} chain {i} cur_pose"
+                );
+                assert_eq!(
+                    pose_bits(&got.best_pose),
+                    pose_bits(&want.best_pose),
+                    "step {step} chain {i} best_pose"
+                );
+                if let Some(&(ptr, cap)) = prev_best_ptrs.get(i) {
+                    if cap >= nt && cap > 0 {
+                        assert_eq!(
+                            got.best_pose.torsions.as_ptr(),
+                            ptr,
+                            "step {step} chain {i} best_pose storage reused"
+                        );
+                    }
+                }
+                if let Some(&(ptr, cap)) = prev_cur_ptrs.get(i) {
+                    let cur_need = if include_current { nt } else { 0 };
+                    if cap >= cur_need && cap > 0 {
+                        assert_eq!(
+                            got.cur_pose.torsions.as_ptr(),
+                            ptr,
+                            "step {step} chain {i} cur_pose storage reused"
+                        );
+                    }
+                }
+            }
+            reused = got_chains;
         }
     }
     use std::mem::{align_of, offset_of, size_of};

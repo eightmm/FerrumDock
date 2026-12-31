@@ -127,6 +127,18 @@ the same 42 archives verified 153,084 frames. A separate historical
 (peak 32 open tasks, 300,000 stored poses, 204,467,451,175 evaluations).
 No runtime or timing change.
 
+**In-place snapshot decode (2026-12-31).** After synchronized readback,
+update reused chain records and their torsion vectors in place, clearing all
+current-pose fields for best-only payloads. CPU release test
+`best_only_snapshot_clears_current_and_preserves_storage` with
+`FD_BENCH_SNAPSHOT_REUSE=1`, 1024 chains × 8 torsions, 2000 iterations
+per mode, CPU 4. Two independent process series, each one warmup per arm,
+then 10 adjacent pairs (`ABBABAABABBABAABABBA`), four-run block bootstrap
+10k seed 20261226. Best-only median 32.74 → 16.61 µs (paired −49.26%,
+95% interval −51.72 to −47.50), full 39.11 → 20.13 µs (−49.18%, −49.86
+to −47.49). Repeat −49.89% and −48.58%; all pairs faster. Host decoding
+only; no CUDA transfer, stream wait or end-to-end speed claim.
+
 **Experimental K3a scratch capacity.** `GpuMcWorkspace::new_staged_opt00`
 uses the existing Warp4Opt00 kernel, not a new ABI. At bucket capacities
 1–64 atoms it allocates two distinct one-vector placeholders for the unused
