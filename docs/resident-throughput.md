@@ -17,6 +17,24 @@ readback and all 2,304 Parquet rows matched by task for stored payloads,
 manifest effort, poses and artifact metadata (logical digest `b3c42d6a…`);
 physical order differed. This tests neither power loss nor ENOSPC.
 
+`recovery-jan-refill1`, same clean revision and four-receptor recovery
+harness, CUDA ordered reuse with depth 8 and refill enabled. The three
+DBs each passed independent readback (768 tasks, 2,304 stored poses,
+1,570,290,558 evaluations, logical digest `08efeea4…`), despite different
+physical ordering. SIGKILL recovery reused 219 commits and retried 26
+open intents; EFBIG recovery reused none and retried 32. Each arm had two
+live samples and an exit drain. This does not count discarded computation
+as completed work. Separately, `lane-01ec7f71-1` passed the CUDA smoke and
+30 ignored library tests; this is not the complete integration suite.
+
+`sim-oom-live1` used a private host overlay for the continuous path, not
+the wave reservation fix. Before Hessian allocation, return CUDA allocation
+error 2 on fresh call 3, or calls 3 and 4. The first case retried exactly
+once; the second also deferred once. Both and the uninjected GPU control
+completed 64 tasks with 64 logical attempts, 192 stored poses and
+131,062,826 evaluations, logical signature `fd8eab91…`. The error was
+injected, not physical device exhaustion.
+
 `rec1-live1`, experimental reuse of host candidate buffers against `ff2fd164`,
 kept 20,256 task records equivalent (64 ABBA and 1k × 20, depth 8).
 Selection fell from 4.614 to 4.388 ms/task (paired median −7.95%), but
@@ -32,6 +50,30 @@ state and current/best pose bit digests. The 6,144 groups (399,360 chain
 observations including repetitions and both schedules) agreed. This is not a
 proof of atomic reproducibility, of the numerical bound for arbitrary inputs,
 or of end-to-end speed. No bundled PTX change.
+
+`atom-first1` compared initial coordinates, atom gradients, chart gradients,
+energy fields and RNG at **one** evaluation, zero proposals. For each of
+atomic and ordered, 4 fixtures × seeds 32–63 × 32 chains × 11 comparisons
+against the first of 12 runs gave 45,056 matches, no failed initializations.
+This does not locate the first later divergence or clear the CR07 failures.
+
+## Early rejection experiments (2027-01-01)
+
+`jg1-scale1`, private radial replay plus pre-pair rejection versus stock,
+ordered Warp4 depth 8 with reuse, 32 AB warm-up, 64 ABBA, 1k × 20. All
+20,320 task records matched for recorded effort and stored results. Median
+throughput 45.24 to 50.06/s (22.105 to 19.978 ms/task equivalent), paired
++10.54% (five-block bootstrap +9.88 to +11.16%, 10/10). The separate
+four-fixture kernel time fell 8.50% (`jg1-live1`). Not sustained performance
+or an approved change to the bundled PTX.
+
+`tight-live1` evaluated a **different**, default-coefficient-only bound
+without skipping any pair calculation. On 1k tasks, 490,687,510 of
+2,044,349,731 evaluations predicted rejection before pairs (24.00%, up
+from 23.44%); 27.72% for ≥8 active torsions. No observed false rejection
+in the instrumented checks. This fraction is not a time saving or proof for
+all inputs. The candidate depends on the exponential implementation, the
+combined repulsion/H-bond floor, and identical FP32 reduction order.
 
 ## 100k verification depth 8 with reuse (2027-01-01)
 
