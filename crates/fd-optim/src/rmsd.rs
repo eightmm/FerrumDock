@@ -1878,7 +1878,7 @@ fn ordinary_cluster_pair_below_bounded(
     b: &[Vec3],
     a_bounds: &PoseBounds,
     b_bounds: &PoseBounds,
-    group: Option<&ValidatedAutomorphismGroup>,
+    group: Option<&AutomorphismGroup>,
     thresh: PairThreshold,
 ) -> bool {
     let Some(group) = group else {
@@ -1891,12 +1891,30 @@ fn ordinary_cluster_pair_below_bounded(
     {
         return false;
     }
-    for perm in group.flat_perms.chunks_exact(group.atom_count) {
+    for perm in &group.permutations {
         if sum_below_limit_perm(a, b, perm, thresh.limit) {
             return true;
         }
     }
     false
+}
+
+// Validate once per clustering call and borrow the permutations in their original order.
+fn clustering_group(
+    metric: &RmsdMetric,
+    atoms: usize,
+) -> Result<Option<&AutomorphismGroup>, RmsdError> {
+    let RmsdMetric::SymmetryAware(group) = metric else {
+        return Ok(None);
+    };
+    if atoms != group.atom_count {
+        return Err(RmsdError::LengthMismatch {
+            expected: group.atom_count,
+            actual: atoms,
+        });
+    }
+    group.validate()?;
+    Ok(Some(group))
 }
 
 /// Energy-sorted greedy Top-K diversity clustering using receptor-frame RMSD.
@@ -1914,56 +1932,40 @@ pub fn cluster_top_k<T: Clone + DiversePoseCandidate>(
         return Ok(ordered.first().map(|&c| c.clone()).into_iter().collect());
     }
     let atoms = ordered[0].heavy_coords().len();
-    let validated_group = match &config.metric {
-        RmsdMetric::SymmetryAware(group) => {
-            if atoms != group.atom_count {
-                return Err(RmsdError::LengthMismatch {
-                    expected: group.atom_count,
-                    actual: atoms,
-                });
-            }
-            Some(ValidatedAutomorphismGroup::new(group)?)
-        }
-        RmsdMetric::DirectAtomOrder => None,
-    };
-    let (retained, _) = cluster_top_k_inner(
-        ordered,
-        all_ordinary,
-        atoms,
-        config,
-        validated_group.as_ref(),
-        false,
-    )?;
+    let validated_group = clustering_group(&config.metric, atoms)?;
+    let (retained, _) =
+        cluster_top_k_inner(ordered, all_ordinary, atoms, config, validated_group, false)?;
     Ok(retained)
 }
 
 fn cluster_top_k_inner<T: Clone + DiversePoseCandidate>(
-    ordered: Vec<&T>,
+    mut ordered: Vec<&T>,
     all_ordinary: bool,
     atoms: usize,
     config: &ClusteringConfig,
-    validated_group: Option<&ValidatedAutomorphismGroup>,
+    validated_group: Option<&AutomorphismGroup>,
     want_bounds: bool,
 ) -> Result<(Vec<T>, Vec<PoseBounds>), RmsdError> {
     let n_f = atoms as f64;
     let limit = exact_threshold_sq_cutoff(config.rmsd_cutoff, n_f);
     let with_radius = validated_group.is_some();
     let use_bounds = config.rmsd_cutoff.is_finite() && config.rmsd_cutoff > 1e-150;
-    let active_bounds = use_bounds && all_ordinary;
-    let store_bounds = active_bounds || want_bounds;
+    // Direct comparisons only consult centroid bounds beyond the first 16 poses.
+    const DIRECT_LAZY_BOUNDS_THRESHOLD: usize = 16;
     let cap = config.max_modes.min(ordered.len());
-    let mut retained_refs: Vec<&T> = Vec::with_capacity(cap);
+    let active_bounds =
+        use_bounds && all_ordinary && (with_radius || cap > DIRECT_LAZY_BOUNDS_THRESHOLD);
+    let store_bounds = active_bounds || want_bounds;
     let mut retained_coords: Vec<&[Vec3]> = Vec::with_capacity(cap);
     let mut retained_bounds: Vec<PoseBounds> = if store_bounds {
         Vec::with_capacity(cap)
     } else {
         Vec::new()
     };
-    // Number of leading retained poses checked directly for DirectAtomOrder
-    // before spending a full pass to compute `CentroidBound`.
-    const DIRECT_LAZY_BOUNDS_THRESHOLD: usize = 16;
     let mut ordinary_retained = true;
-    for candidate in ordered {
+    // Compact retained references into the consumed prefix of the sorted input.
+    for i in 0..ordered.len() {
+        let candidate = ordered[i];
         let coords = candidate.heavy_coords();
         let ordinary = all_ordinary || (ordinary_retained && ordinary_rmsd_coords(coords));
         let mut cand_bounds: Option<PoseBounds> = None;
@@ -1995,7 +1997,7 @@ fn cluster_top_k_inner<T: Clone + DiversePoseCandidate>(
                 } else {
                     for &other in &retained_coords {
                         let mut matched = false;
-                        for perm in group.flat_perms.chunks_exact(group.atom_count) {
+                        for perm in &group.permutations {
                             if sum_below_limit_perm(coords, other, perm, limit) {
                                 matched = true;
                                 break;
@@ -2018,9 +2020,8 @@ fn cluster_top_k_inner<T: Clone + DiversePoseCandidate>(
                 if distinct && retained_coords.len() > direct_head {
                     let cb = PoseBounds::from_coords(coords, false);
                     cand_bounds = Some(cb);
-                    for (&other, other_bounds) in retained_coords[direct_head..]
-                        .iter()
-                        .zip(&retained_bounds[direct_head..])
+                    for (&other, other_bounds) in
+                        retained_coords[direct_head..].iter().zip(&retained_bounds)
                     {
                         if cb
                             .centroid
@@ -2044,21 +2045,19 @@ fn cluster_top_k_inner<T: Clone + DiversePoseCandidate>(
             }
         } else {
             for &other in &retained_coords {
-                let below = if let Some(group) = validated_group {
-                    group.is_below(coords, other, config.rmsd_cutoff)?
-                } else {
-                    direct_rmsd(coords, other)? < config.rmsd_cutoff
-                };
-                if below {
+                if rmsd_is_below(coords, other, &config.metric, config.rmsd_cutoff)? {
                     distinct = false;
                     break;
                 }
             }
         }
         if distinct {
-            retained_refs.push(candidate);
+            ordered[retained_coords.len()] = candidate;
             retained_coords.push(coords);
-            if store_bounds {
+            // Direct checks never consult the first 16 centroids, even for
+            // larger archives. Their bounds vector starts at index 16.
+            if store_bounds && (with_radius || retained_coords.len() > DIRECT_LAZY_BOUNDS_THRESHOLD)
+            {
                 let cb = match cand_bounds {
                     Some(cb) => cb,
                     None if ordinary => PoseBounds::from_coords(coords, with_radius),
@@ -2071,12 +2070,13 @@ fn cluster_top_k_inner<T: Clone + DiversePoseCandidate>(
                 retained_bounds.push(cb);
             }
             ordinary_retained &= ordinary;
-            if retained_refs.len() == config.max_modes {
+            if retained_coords.len() == config.max_modes {
                 break;
             }
         }
     }
-    let retained = retained_refs.into_iter().cloned().collect();
+    ordered.truncate(retained_coords.len());
+    let retained = ordered.into_iter().cloned().collect();
     Ok((retained, retained_bounds))
 }
 
@@ -2101,18 +2101,7 @@ pub fn cluster_top_k_with_support<T: Clone + DiversePoseCandidate>(
         return Ok(Vec::new());
     }
     let atoms = ordered[0].heavy_coords().len();
-    let validated_group = match &config.metric {
-        RmsdMetric::SymmetryAware(group) => {
-            if atoms != group.atom_count {
-                return Err(RmsdError::LengthMismatch {
-                    expected: group.atom_count,
-                    actual: atoms,
-                });
-            }
-            Some(ValidatedAutomorphismGroup::new(group)?)
-        }
-        RmsdMetric::DirectAtomOrder => None,
-    };
+    let validated_group = clustering_group(&config.metric, atoms)?;
     let n_f = atoms as f64;
     let use_support_bounds = validated_group.is_some()
         && support_rmsd_cutoff.is_finite()
@@ -2132,7 +2121,7 @@ pub fn cluster_top_k_with_support<T: Clone + DiversePoseCandidate>(
             all_ordinary,
             atoms,
             config,
-            validated_group.as_ref(),
+            validated_group,
             use_support_bounds && all_ordinary,
         )?
     };
@@ -2208,13 +2197,11 @@ pub fn cluster_top_k_with_support<T: Clone + DiversePoseCandidate>(
                             r_coords,
                             &c_bounds,
                             rb,
-                            validated_group.as_ref(),
+                            validated_group,
                             thresh,
                         )
-                    } else if let Some(group) = &validated_group {
-                        group.is_below(c_coords, r_coords, support_rmsd_cutoff)?
                     } else {
-                        direct_rmsd(c_coords, r_coords)? < support_rmsd_cutoff
+                        rmsd_is_below(c_coords, r_coords, &config.metric, support_rmsd_cutoff)?
                     };
                     if below {
                         seen_mask[cid] |= 1u64 << ri;
@@ -2261,13 +2248,11 @@ pub fn cluster_top_k_with_support<T: Clone + DiversePoseCandidate>(
                     rep_coords,
                     &cb,
                     rb,
-                    validated_group.as_ref(),
+                    validated_group,
                     thresh,
                 )
-            } else if let Some(group) = &validated_group {
-                group.is_below(c_coords, rep_coords, support_rmsd_cutoff)?
             } else {
-                direct_rmsd(c_coords, rep_coords)? < support_rmsd_cutoff
+                rmsd_is_below(c_coords, rep_coords, &config.metric, support_rmsd_cutoff)?
             };
             if below {
                 chain_set.insert(cid);
@@ -2544,6 +2529,101 @@ mod tests {
         fn tie_break_key(&self) -> (usize, usize, u64) {
             (self.chain, self.prop, self.id)
         }
+    }
+
+    #[test]
+    fn clustering_preserves_stable_ties_and_ordered_sum_at_strict_cutoff() {
+        let pose = |chain, energy, xs: [f64; 5]| DummyCandidate {
+            id: 0,
+            chain,
+            prop: 0,
+            energy,
+            coords: xs.into_iter().map(|x| Vec3::new(x, 0.0, 0.0)).collect(),
+        };
+        let small = 2.0_f64.powi(-27);
+        let first = pose(0, 0.0, [0.0, 0.0, 0.0, 2.0, -2.0]);
+        let swapped = pose(0, -0.0, [0.0, 0.0, 0.0, -2.0, 2.0]);
+        let near = pose(1, -0.0, [1.0, small, small, -2.0 + small, 2.0 + small]);
+        let far = pose(2, 0.0, [4.0; 5]);
+        let candidates = [far, near, first, swapped];
+        let group = AutomorphismGroup {
+            atom_count: 5,
+            permutations: vec![vec![0, 1, 2, 3, 4], vec![0, 1, 2, 4, 3]],
+            exact: true,
+        };
+        // Each of the four 2^-54 terms rounds away when added individually to 1.
+        let cutoff = (1.0_f64 / 5.0).sqrt();
+        assert_eq!(cutoff.next_up(), (1.0_f64.next_up() / 5.0).sqrt());
+        let mut cfg = ClusteringConfig {
+            metric: RmsdMetric::SymmetryAware(group),
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_rmsd(&candidates[1].coords, &candidates[2].coords, &cfg.metric)
+                .unwrap()
+                .rmsd_angstrom
+                .to_bits(),
+            cutoff.to_bits()
+        );
+        for (threshold, expected) in [
+            (cutoff.next_down(), vec![(0, 1), (1, 1), (2, 1)]),
+            (cutoff, vec![(0, 1), (1, 1), (2, 1)]),
+            (cutoff.next_up(), vec![(0, 2), (2, 1)]),
+        ] {
+            cfg.rmsd_cutoff = threshold;
+            let plain = cluster_top_k(&candidates, &cfg).unwrap();
+            let supported = cluster_top_k_with_support(&candidates, &cfg, threshold).unwrap();
+            assert_eq!(plain[0].coords, candidates[2].coords);
+            assert_eq!(supported[0].0.coords, candidates[2].coords);
+            assert_eq!(plain[0].energy.to_bits(), 0.0_f64.to_bits());
+            assert_eq!(
+                supported
+                    .iter()
+                    .map(|(c, n)| (c.chain, *n))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                plain.iter().map(|c| c.chain).collect::<Vec<_>>(),
+                expected.iter().map(|(chain, _)| *chain).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn direct_bounds_start_at_seventeenth_representative() {
+        let candidates: Vec<_> = (0..20)
+            .map(|id| DummyCandidate {
+                id,
+                chain: id as usize,
+                prop: 0,
+                energy: id as f64,
+                coords: vec![Vec3::new(
+                    match id {
+                        17 => 32.5, // Too close to the first bounded representative.
+                        19 => 36.5, // Too close to the second bounded representative.
+                        _ => 2.0 * id as f64,
+                    },
+                    0.,
+                    0.,
+                )],
+            })
+            .collect();
+        let cfg = ClusteringConfig {
+            max_modes: 20,
+            rmsd_cutoff: 2.,
+            energy_window: None,
+            metric: RmsdMetric::DirectAtomOrder,
+        };
+        let reps = cluster_top_k(&candidates, &cfg).unwrap();
+        assert_eq!(
+            reps.iter().map(|c| c.id).collect::<Vec<_>>(),
+            (0..=16).chain([18]).collect::<Vec<_>>()
+        );
+        let counted = cluster_top_k_with_support(&candidates, &cfg, 2.).unwrap();
+        assert_eq!(counted.len(), 18);
+        assert_eq!(counted[16].1, 2);
+        assert_eq!(counted[17].1, 2);
     }
 
     #[test]

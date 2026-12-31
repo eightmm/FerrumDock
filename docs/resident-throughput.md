@@ -80,6 +80,21 @@ corrected PTX `d0a2dd3a…` (source `04b9ae6d…`). Offline sm_120 ptxas still
 reports 128 registers, 624 B stack, 528/1280 B spill stores/loads. That is
 not live numerical or throughput evidence for the corrected kernel.
 
+**CPU clustering replay (2026-12-31).** `cargo run --release --locked --offline
+-p fd-optim --example cluster_replay` measures a synthetic 64-pose, 32-atom
+cohort with tied scores and 256 permutations. Compare the same example against
+`ed24afd6`'s `fd-optim` and the revised borrowed permutation and compacted
+reference buffers. Direct distance checks skip the unused first 16 centroid
+bounds, including for archives larger than 16. IDs and distinct-chain supports
+matched across both sets of 20 processes pinned to logical CPU 4. Each used
+`ABBABAABABBABAABABBA`, 20 warm calls and 2,000 direct or 100 symmetric calls
+per case. Direct 9-mode median paired time fell 37.14% and 37.83% (repeat:
+3.346 → 2.101 µs, whole-block bootstrap change [−38.23, −37.45]%, seed
+20261226, 10k draws); 18-mode fell 42.95% and 42.81%. With support, reductions
+were 20–23%. Symmetric 9-mode without support fell 2.97% and 2.15%; no
+consistent gain with support. This is neither docking throughput nor a
+chemical benchmark. Boundary and naive-oracle release tests also passed.
+
 **CH97 provenance.** `verify_scale.py --source ... --expected-revision <full-sha>`
 requires the exact embedded Git revision and a boolean clean flag on every
 measured row, in addition to executable and PTX digests. Without the flag,
