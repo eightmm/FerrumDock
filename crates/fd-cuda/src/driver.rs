@@ -1465,6 +1465,11 @@ mod linux {
                 handle: std::ptr::null_mut(),
                 progress: Rc::default(),
             };
+            let other_stream = CudaStream {
+                context: Arc::clone(&context),
+                handle: std::ptr::null_mut(),
+                progress: Rc::default(),
+            };
             let mut staging = CudaHostPinned::<u8>::alloc_zeroed(Arc::clone(&context), 32).unwrap();
             let (off_u8, len_u8) = staging.stage_slice(0, &[0xAAu8]).unwrap();
             assert_eq!((off_u8, len_u8), (0, 1));
@@ -1473,6 +1478,7 @@ mod linux {
                 .unwrap();
             assert_eq!((off_u32, len_u32), (4, 2));
             let dev: CudaBuffer<u32> = buffer(&context, 2);
+            let dev_u8: CudaBuffer<u8> = buffer(&context, 1);
             let _ = copy_trace::take();
             dev.copy_from_pinned_bytes_async(&staging, off_u32, 0, &stream)
                 .unwrap();
@@ -1487,9 +1493,49 @@ mod linux {
                 .unwrap();
             let trace = copy_trace::take();
             assert_eq!((trace.async_htod_copies, trace.async_htod_bytes), (1, 8));
+            // Same-stream successive disjoint upload is permitted.
+            dev_u8
+                .copy_from_pinned_bytes_async(&staging, off_u8, len_u8, &stream)
+                .unwrap();
+            let trace = copy_trace::take();
+            assert_eq!((trace.async_htod_copies, trace.async_htod_bytes), (1, 1));
+            // Validation still runs before the cross-stream idle check.
+            assert_eq!(
+                dev.copy_from_pinned_bytes_async(&staging, off_u32, 3, &other_stream),
+                Err(CudaError::InvalidInput("copy exceeds device buffer"))
+            );
+            // Cross-stream upload is rejected before submission while `stream` is pending.
+            assert_eq!(
+                dev_u8.copy_from_pinned_bytes_async(&staging, off_u8, len_u8, &other_stream),
+                Err(CudaError::InvalidInput(
+                    "pinned buffer has pending DMA on another stream",
+                ))
+            );
+            assert_eq!(copy_trace::take().async_htod_copies, 0);
+            assert_eq!(other_stream.progress.submitted.get(), 0);
             assert!(staging.stage_slice(0, &[0u8]).is_err());
             stream.synchronize().unwrap();
             assert_eq!(staging.stage_slice(0, &[0xBBu8]).unwrap(), (0, 1));
+            // After stream completion, another stream may use `staging`.
+            dev_u8
+                .copy_from_pinned_bytes_async(&staging, off_u8, len_u8, &other_stream)
+                .unwrap();
+            let trace = copy_trace::take();
+            assert_eq!((trace.async_htod_copies, trace.async_htod_bytes), (1, 1));
+            assert_eq!(
+                dev.copy_from_pinned_bytes_async(&staging, off_u32, len_u32, &stream),
+                Err(CudaError::InvalidInput(
+                    "pinned buffer has pending DMA on another stream",
+                ))
+            );
+            // Context drain also clears pending cross-stream leases.
+            TEST_DRAIN_CODE.set(0);
+            context.synchronize().unwrap();
+            dev.copy_from_pinned_bytes_async(&staging, off_u32, len_u32, &stream)
+                .unwrap();
+            let trace = copy_trace::take();
+            assert_eq!((trace.async_htod_copies, trace.async_htod_bytes), (1, 8));
+            stream.synchronize().unwrap();
         }
 
         #[test]
@@ -3198,10 +3244,11 @@ mod linux {
             Ok(())
         }
         /// Enqueue an async H2D copy from a byte range staged in `src` via
-        /// [`CudaHostPinned<u8>::stage_slice`]. Does not check `src.ensure_idle`
-        /// so multiple disjoint ranges staged before the first upload can be
-        /// submitted back-to-back on the same stream; callers must still ensure
-        /// `src` is idle before mutating it again.
+        /// [`CudaHostPinned<u8>::stage_slice`]. Enforces
+        /// `src.ensure_idle_or_on_stream(stream)` so multiple disjoint ranges
+        /// staged before the first upload can be submitted back-to-back on the
+        /// same stream while rejecting concurrent cross-stream use; callers
+        /// must still ensure `src` is idle before mutating it again.
         pub(crate) fn copy_from_pinned_bytes_async(
             &self,
             src: &CudaHostPinned<u8>,
@@ -3231,6 +3278,7 @@ mod linux {
                     "pinned buffer, device buffer, and stream must share one CUDA context",
                 ));
             }
+            src.ensure_idle_or_on_stream(stream)?;
             self.context.set_current()?;
             stream.track_submission(&[&self.uses, &src.uses])?;
             // SAFETY: `[offset_bytes, offset_bytes + bytes)` lies within page-locked
